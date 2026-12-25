@@ -104,7 +104,7 @@ impl<'a> Asker<'a> {
         }
         let group = &self.seat.group;
         let by = match whom {
-            Whom::Window(id) if id != TOP => group.inside(self.seat.me, id),
+            Whom::Window(id) if id != TOP => group.inside(self.seat.me, self.seat.document, id),
             _ => None,
         };
         (by != Some(0)).then(|| Lead { whom, to, step, at: group.tick(), by, made: None })

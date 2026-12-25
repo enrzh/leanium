@@ -431,7 +431,9 @@ impl Birth {
             return None;
         }
         let mail = self.mail.clone();
-        arrived.sit(self.seat.clone());
+        if mail.is_ended() {
+            return None;
+        }
         if let Some(size) = state.size {
             arrived.set_viewport(size);
         }
@@ -439,6 +441,8 @@ impl Birth {
         // Its scripts may ask for something right away.
         let number = DOCUMENTS.fetch_add(1, Ordering::Relaxed);
         mail.set_document(number);
+        let seat = Seat { document: number, ..self.seat.clone() };
+        arrived.sit(seat.clone());
         let session = match host {
             Some((js, adopts)) => PageSession::open_guest(arrived, fragment.as_deref(), state.visible, js, adopts),
             None => PageSession::open_whole(arrived, fragment.as_deref(), state.visible, &mail.cancel),
@@ -461,7 +465,7 @@ impl Birth {
             focused: false,
             weighed: false,
             held: false,
-            seat: self.seat.clone(),
+            seat,
             frame_at: Instant::now(),
         };
         if let Some(y) = page.session.anchor() {

@@ -460,3 +460,26 @@ fn a_blob_gets_the_right_to_fill_the_screen() {
         p.until("heard.at(-1)", "http://b.test blob full true");
     });
 }
+
+/// The document that leaves is still in `pagehide` when the page empties the
+/// frame. Its thread was about to begin the next one, which is not there then:
+/// the frame has the origin of the page.
+#[test]
+fn a_thread_that_ends_does_not_enter_an_empty_frame() {
+    let leaves = "addEventListener('pagehide', () => { const e = performance.now() + 45; while (performance.now() < e); }); location = '/next'";
+    let mut late = Vec::new();
+    for wait in (0..=100).step_by(4) {
+        let (client, _) = serve(&framed("src=http://b.test/old"));
+        visit(&client, |p| {
+            p.until("heard.length", "1");
+            p.say(leaves);
+            p.live(wait);
+            p.eval("f.src = 'about:blank'; 0");
+            p.live(400);
+            if p.eval("f.contentDocument ? 'mine' : 'not mine'") != "mine" {
+                late.push(wait);
+            }
+        });
+    }
+    assert!(late.is_empty(), "the empty frame is that of b.test after waits of {late:?} ms");
+}

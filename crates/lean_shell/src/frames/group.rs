@@ -154,12 +154,18 @@ impl Group {
         (tree.version, out)
     }
 
-    /// Adds a frame to the document `around`.
+    /// Adds a frame to the document that `around` has now.
+    #[cfg(test)]
     pub fn add(&self, around: u32, name: &str) -> u32 {
+        let within = self.lock().members.get(&around).map_or(0, Member::document);
+        self.add_to(around, within, name)
+    }
+
+    /// Adds a frame to the document of `around` with the number `within`.
+    pub fn add_to(&self, around: u32, within: u64, name: &str) -> u32 {
         let mut tree = self.lock();
         tree.last += 1;
         let id = tree.last;
-        let within = tree.members.get(&around).map_or(0, Member::document);
         tree.members.insert(id, Member { around: Some(around), within, name: name.to_owned(), ..Member::default() });
         id
     }
@@ -176,10 +182,10 @@ impl Group {
         self.stir(tree, None);
     }
 
-    /// The frames of a document, in order.
-    pub fn arrange(&self, id: u32, children: Vec<u32>) {
+    /// The frames of a document, in order. `document` is its number.
+    pub fn arrange(&self, id: u32, document: u64, children: Vec<u32>) {
         let mut tree = self.lock();
-        if let Some(m) = tree.members.get_mut(&id).filter(|m| m.children != children) {
+        if let Some(m) = tree.members.get_mut(&id).filter(|m| m.document() == document && m.children != children) {
             m.children = children;
             self.stir(tree, Some(id));
         }
@@ -191,10 +197,12 @@ impl Group {
         }
     }
 
-    /// A document has begun: letters go to it from now on.
-    pub fn enter(&self, id: u32, origin: Option<String>, bell: Bell) {
+    /// A document has begun: letters go to it from now on. Not to one that comes
+    /// late: its frame may be empty by now, or show another one. That is told
+    /// by `document`, its number, as both can have the same thread or not.
+    pub fn enter(&self, id: u32, document: u64, origin: Option<String>, bell: Bell) {
         let mut tree = self.lock();
-        if let Some(m) = tree.members.get_mut(&id) {
+        if let Some(m) = tree.members.get_mut(&id).filter(|m| m.document() == document) {
             m.close_box();
             (m.origin, m.bell, m.entered, m.reads) = (origin, bell, true, true);
             self.stir(tree, Some(id));
@@ -299,10 +307,10 @@ impl Group {
     }
 
     /// The letters to a document. Those that are meant for another origin than
-    /// it has now are lost.
-    pub fn letters(&self, id: u32) -> Vec<Letter> {
+    /// it has now are lost. The one before does not get them.
+    pub fn letters(&self, id: u32, document: u64) -> Vec<Letter> {
         let mut tree = self.lock();
-        let Some(m) = tree.members.get_mut(&id).filter(|m| !m.inbox.is_empty()) else { return Vec::new() };
+        let Some(m) = tree.members.get_mut(&id).filter(|m| m.document() == document && !m.inbox.is_empty()) else { return Vec::new() };
         m.inbox_bytes = 0;
         let own = m.origin.clone();
         let mine = |l: &Letter| l.target == "*" || own.as_ref() == Some(&l.target);
@@ -358,12 +366,13 @@ impl Group {
         false
     }
 
-    /// The document of `to`, a frame, that `from` is, or is somewhere in; 0 if
-    /// that is not there any more. `None` if `from` is outside of the frame.
-    pub fn inside(&self, from: u32, to: u32) -> Option<u64> {
+    /// The document of `to`, a frame, that the one of `from` with the number
+    /// `own` is, or is somewhere in; 0 if that is not there any more. `None` if
+    /// `from` is outside of the frame.
+    pub fn inside(&self, from: u32, own: u64, to: u32) -> Option<u64> {
         let tree = self.lock();
         let document = |id| tree.members.get(&id).map_or(0, Member::document);
-        let (mut at, mut lives) = (from, true);
+        let (mut at, mut lives) = (from, document(from) == own);
         while at != to {
             let Some(m) = tree.members.get(&at) else { return Some(0) };
             let around = m.around?;
@@ -437,15 +446,15 @@ mod tests {
         let g = Group::default();
         let (a, b) = (g.add(TOP, "a"), g.add(TOP, "b"));
         let inner = g.add(a, "x");
-        g.arrange(TOP, vec![b, a]);
-        g.arrange(a, vec![inner]);
+        g.arrange(TOP, 0, vec![b, a]);
+        g.arrange(a, 0, vec![inner]);
         let ids = |me, wanted: &[u32]| {
             g.sight(me, &wanted.iter().copied().collect()).1.iter().map(|s| s.id).collect::<Vec<_>>()
         };
         assert_eq!((ids(TOP, &[]), ids(b, &[]), ids(inner, &[])), (vec![TOP, b, a], vec![TOP, b, a], vec![TOP, b, a, inner]));
         assert_eq!(ids(b, &[inner]), [TOP, b, a, inner]);
         let before = g.version();
-        g.arrange(TOP, vec![b, a]);
+        g.arrange(TOP, 0, vec![b, a]);
         assert_eq!(g.version(), before);
         assert_eq!((g.around(inner), g.around(a), g.around(TOP)), (Some(a), Some(TOP), Some(TOP)));
         assert_eq!((g.named(TOP, "a"), g.named(TOP, "x"), g.find(TOP, "x")), (Some(a), None, Some(inner)));
@@ -458,14 +467,14 @@ mod tests {
     #[test]
     fn letters_reach_the_origin_they_are_for() {
         let g = Group::default();
-        g.enter(TOP, Some("https://a.test".into()), Bell::default());
+        g.enter(TOP, 0, Some("https://a.test".into()), Bell::default());
         for target in ["*", "https://a.test", "https://b.test", "null"] {
             assert!(g.post(TOP, letter(1, target)));
         }
-        assert_eq!(g.letters(TOP).len(), 2);
-        g.enter(TOP, None, Bell::default());
+        assert_eq!(g.letters(TOP, 0).len(), 2);
+        g.enter(TOP, 0, None, Bell::default());
         g.post(TOP, letter(1, "null"));
-        assert!(g.letters(TOP).is_empty(), "an opaque origin has no name");
+        assert!(g.letters(TOP, 0).is_empty(), "an opaque origin has no name");
         assert!(!(0..=MAX_LETTERS).all(|_| g.post(TOP, letter(1, "*"))));
     }
 
@@ -487,13 +496,13 @@ mod tests {
         assert!(!writes(), "without a frame");
         let first = show(a);
         assert!(!writes(), "the first answer has no content, or is not there yet");
-        g.enter(a, origin(), Bell::default());
+        g.enter(a, 0, origin(), Bell::default());
         assert!(writes());
         g.fail(a, &first);
         assert_eq!((g.is_writing(), writes(), g.origin(a), g.weight().0), (false, false, Some(None), 1));
         // Something else is shown there.
-        g.enter(a, origin(), Bell::default());
-        assert!(writes() && g.letters(a).len() == 1 && writes());
+        g.enter(a, 0, origin(), Bell::default());
+        assert!(writes() && g.letters(a, 0).len() == 1 && writes());
         g.empty(a);
         assert_eq!((g.is_writing(), writes(), g.origin(a), g.weight().0), (false, false, None, 0));
         // Emptied while it waits.
@@ -502,9 +511,46 @@ mod tests {
         assert_eq!(g.weight().0, 0);
         // What becomes of the old request is nothing to the new frame.
         show(a);
-        g.enter(a, origin(), Bell::default());
+        g.enter(a, 0, origin(), Bell::default());
         g.fail(a, &first);
         assert_eq!((g.origin(a), writes()), (Some(origin()), true));
+    }
+
+    /// The thread of a frame may still be about to begin a document when the
+    /// frame is emptied, or shows something else already.
+    #[test]
+    fn who_comes_late_does_not_enter() {
+        let g = Group::default();
+        let a = g.add(TOP, "");
+        let show = |document| {
+            let mail = Arc::new(Mailbox::new(Arc::default(), TOP));
+            mail.set_document(document);
+            g.set_mail(a, mail.clone());
+            mail
+        };
+        g.arrange(TOP, 0, vec![a]);
+        let enter = |document, origin: &str| g.enter(a, document, Some(origin.into()), Bell::default());
+        let old = show(5);
+        old.end();
+        enter(5, "old");
+        assert_eq!(g.origin(a), None, "it has ended");
+        g.empty(a);
+        enter(5, "old");
+        assert_eq!(g.origin(a), None, "the frame is empty");
+        let new = show(6);
+        enter(5, "old");
+        assert_eq!(g.origin(a), None, "somebody else is to come");
+        enter(6, "new");
+        enter(5, "old");
+        assert_eq!(g.origin(a), Some(Some("new".into())));
+        assert!(g.post(a, letter(TOP, "new")) && g.letters(a, 5).is_empty());
+        g.arrange(a, 5, vec![9]);
+        assert!(g.at([0, 0].into_iter()).is_none());
+        assert_eq!(g.letters(a, 6).len(), 1);
+        // The same thread goes on with the next one.
+        new.set_document(7);
+        enter(7, "next");
+        assert_eq!(g.origin(a), Some(Some("next".into())));
     }
 
     /// Whoever was in a document has nothing to say when that is gone, and does
@@ -524,7 +570,7 @@ mod tests {
         show(inner, 6);
         let asks = |by| g.ask(a, Wish { to: Navigation::default(), inline: None, maker: None, step: super::super::Step::New, at: g.tick(), by });
         let left = || g.wishes(TOP).iter().map(|w| w.1.by).collect::<Vec<_>>();
-        assert_eq!((g.inside(a, a), g.inside(inner, a), g.inside(TOP, a), g.inside(a, inner)), (Some(5), Some(5), None, None));
+        assert_eq!((g.inside(a, 5, a), g.inside(inner, 6, a), g.inside(TOP, 0, a), g.inside(a, 5, inner)), (Some(5), Some(5), None, None));
         asks(None);
         asks(Some(5));
         assert!(g.is_asking(TOP));
@@ -532,16 +578,16 @@ mod tests {
         assert!(!g.is_asking(TOP));
         // The next document of the same frame.
         first.set_document(7);
-        assert_eq!((g.inside(a, a), g.inside(inner, a), g.inside(inner, inner)), (Some(7), Some(0), Some(6)));
+        assert_eq!((g.inside(a, 7, a), g.inside(a, 5, a), g.inside(inner, 6, a), g.inside(inner, 6, inner)), (Some(7), Some(0), Some(0), Some(6)));
         asks(None);
         asks(Some(5));
         assert_eq!(left(), [None]);
         first.end();
-        assert_eq!((g.inside(a, a), g.inside(inner, a)), (Some(0), Some(0)));
+        assert_eq!((g.inside(a, 7, a), g.inside(inner, 6, a)), (Some(0), Some(0)));
         show(a, 8);
         asks(Some(7));
         g.remove(a);
-        assert_eq!((left().len(), g.inside(a, a), g.inside(inner, a)), (0, Some(0), Some(0)));
+        assert_eq!((left().len(), g.inside(a, 8, a), g.inside(inner, 6, a)), (0, Some(0), Some(0)));
     }
 
     #[test]
@@ -549,7 +595,7 @@ mod tests {
         let g = Group::default();
         let (a, b) = (g.add(TOP, ""), g.add(TOP, ""));
         let inner = g.add(a, "");
-        let enter = |id, origin: &str| g.enter(id, Some(origin.into()), Bell::default());
+        let enter = |id, origin: &str| g.enter(id, 0, Some(origin.into()), Bell::default());
         enter(TOP, "t");
         enter(a, "a");
         enter(b, "b");

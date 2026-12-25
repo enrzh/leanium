@@ -89,6 +89,9 @@ pub(crate) const ACTIVATION: Duration = Duration::from_secs(5);
 pub(crate) struct Seat {
     pub group: Arc<Group>,
     pub me: u32,
+    /// Which one of the documents that its frame shows one after the other, see
+    /// [`Mailbox::document`]. 0 for the page.
+    pub document: u64,
     pub depth: usize,
     /// `window.name`.
     pub name: String,
@@ -241,7 +244,7 @@ impl Frames {
     /// The document of this seat has begun.
     pub fn enter(&mut self, page: &PageSecurity, bell: &Bell) {
         let origin = (!page.origin().is_opaque()).then(|| page.origin().to_string());
-        self.seat.group.enter(self.seat.me, origin, bell.clone());
+        self.seat.group.enter(self.seat.me, self.seat.document, origin, bell.clone());
         // Sandboxed or not is decided, and does not change.
         self.origin = Some(page.origin().clone());
     }
@@ -330,7 +333,7 @@ impl Frames {
                 None => {
                     self.list.push(Frame {
                         node,
-                        id: group.add(self.seat.me, name),
+                        id: group.add_to(self.seat.me, self.seat.document, name),
                         source,
                         lazy: doc.attr_by_name(node, "loading").is_some_and(|l| l.trim().eq_ignore_ascii_case("lazy")),
                         waiting: None,
@@ -351,7 +354,7 @@ impl Frames {
         }
         if changed {
             self.list.sort_by_key(|f| nodes.iter().position(|n| *n == f.node));
-            group.arrange(self.seat.me, self.list.iter().map(|f| f.id).collect());
+            group.arrange(self.seat.me, self.seat.document, self.list.iter().map(|f| f.id).collect());
         }
         for node in wanted {
             let Some(index) = self.list.iter().position(|f| f.node == node) else { continue };
@@ -537,7 +540,7 @@ impl Frames {
         let birth = Birth {
             client: launch.client.clone(),
             options,
-            seat: Seat { group: group.clone(), me: f.id, depth: self.seat.depth + 1, name: group.name(f.id) },
+            seat: Seat { group: group.clone(), me: f.id, document: 0, depth: self.seat.depth + 1, name: group.name(f.id) },
             mail: mail.clone(),
             around: Around { origin, hosts: self.hosts.clone() },
         };
@@ -808,7 +811,7 @@ impl Frames {
     }
 
     pub fn take_letters(&self) -> Vec<Letter> {
-        self.seat.group.letters(self.seat.me)
+        self.seat.group.letters(self.seat.me, self.seat.document)
     }
 
     /// Whether `load` of the document has to wait for a frame.
