@@ -1,8 +1,8 @@
 //! Finding text in the page.
 //!
 //! Matches go across elements as long as these are parts of one line of text.
-//! They are looked for anew when the page has a new layout, but only while the
-//! search is open. So long its text is kept, up to a limit, and a thread.
+//! They are looked for anew when the text of the page has changed, but only while
+//! the search is open. So long its text is kept, and a thread.
 //!
 //! The page learns nothing of what is typed: neither events nor scrolling nor
 //! any change of the document. As script can measure how long its thread was
@@ -11,8 +11,20 @@
 //! - The page thread reads the whole text ([`Folded`]) and where each character
 //!   around what is in sight is ([`Area`]). Neither knows of the word.
 //! - Another thread looks for matches and makes the marks out of these two.
-//! - The page thread takes the answer at a time that only the length of the text
-//!   decides, not when it is ready. If it is late, the wait is doubled.
+//! - The page thread looks for the answer at times that only the question and the
+//!   length of the text decide ([`Coming`]), not when it is ready.
+//!
+//! What a page can still see with that is that something is searched, and when: a
+//! key has the thread look at the page, longest if its text has changed. So it can
+//! count the keys and learn their rhythm, but not which they are.
+//!
+//! Memory, for the largest pages: [`TEXT`] bytes are read, which are up to half as
+//! many more in lower case; 12 bytes for each of [`RUNS`] pieces, and 8 for each
+//! text node, of which there are not more than pieces; a byte per node of the
+//! document; about 1 MB for an area. That is 45 MB and the byte per node, and up to
+//! twice that for a moment while it is read. Looking for places in a long node takes
+//! layout another 16 bytes for each of up to [`LONG_TEXT`], for as long. The last
+//! text may be there until the other thread has looked at [`STEP`] bytes more.
 //!
 //! Only when the user goes to a match that is not in sight, what it is in is
 //! opened, with a `beforematch`, and the page scrolls there, as after a click on a
@@ -23,6 +35,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, Document, NodeId};
@@ -42,8 +55,8 @@ const MOST: usize = 10_000;
 const MARKS: usize = 300;
 /// More of a page is not searched: bytes of its text, and pieces of it that are
 /// not simply the text of a node.
-const TEXT: usize = 32 << 20;
-const RUNS: usize = 2_000_000;
+const TEXT: usize = 16 << 20;
+const RUNS: usize = 1_000_000;
 /// The answer is taken after this time, and a millisecond more for so many bytes.
 const WAIT: Duration = Duration::from_millis(10);
 const BYTES_PER_MS: usize = 64 << 10;
@@ -62,7 +75,7 @@ const AREA_TEXT: usize = 40_000;
 /// Text nodes longer than this are looked at in such pieces first, and so many
 /// bytes of them at most: layout goes through the whole node.
 const LONG: usize = 1024;
-const LONG_TEXT: usize = 8 << 20;
+const LONG_TEXT: usize = 2 << 20;
 /// Where things are is looked up again after this time at the earliest, and after
 /// so many times what it took. If the page was only scrolled, at once.
 const AREA_GAP: Duration = Duration::from_millis(50);
@@ -198,6 +211,7 @@ struct Finder {
     answer: Arc<Mutex<Option<Answer>>>,
     /// That of the matches that are wanted now.
     stop: Arc<AtomicBool>,
+    thread: JoinHandle<()>,
 }
 
 impl Drop for Finder {
@@ -213,11 +227,11 @@ impl Finder {
         let answer = Arc::new(Mutex::new(None));
         let theirs = answer.clone();
         let work = lean_sys::same_job(move || answer_all(&inbox, &theirs));
-        std::thread::Builder::new().name("find".into()).spawn(work).ok()?;
-        Some(Finder { jobs, answer, stop: Arc::default() })
+        let thread = std::thread::Builder::new().name("find".into()).spawn(work).ok()?;
+        Some(Finder { jobs, answer, stop: Arc::default(), thread })
     }
 
-    /// If the thread is gone, there is just no answer.
+    /// If the thread is gone, that is noticed when there is no answer.
     fn send(&self, job: Option<Job>) {
         let _ = self.jobs.send((job, self.stop.clone()));
     }
@@ -812,8 +826,7 @@ impl PageSession<'_> {
     pub(super) fn find(&mut self, what: &str) {
         let what = folded(what);
         if what.is_empty() {
-            self.search = None;
-            self.view.borrow_mut().heard = Heard::Off;
+            self.end_search();
             self.updates.push(Update::Found(Found::default()));
             return;
         }
@@ -831,6 +844,11 @@ impl PageSession<'_> {
             self.updates.push(Update::Found(Found::default()));
         }
         self.ask();
+    }
+
+    fn end_search(&mut self) {
+        self.search = None;
+        self.view.borrow_mut().heard = Heard::Off;
     }
 
     /// Sees to it that the search has the text of the document as it is, and the
@@ -976,6 +994,11 @@ impl PageSession<'_> {
         }
         if over && !s.is_owed() {
             s.coming = None;
+        }
+        if s.is_owed() && s.finder.thread.is_finished() {
+            // There will be no answer. The next key tries another thread.
+            self.end_search();
+            return self.updates.push(Update::Found(Found::default()));
         }
         // Else that is told after the steps.
         if news && s.steps.is_empty() {
@@ -1576,6 +1599,7 @@ mod tests {
         assert!(page.matches("zzz", &GO).1);
         let page = page_of(&[(1, &"\u{2019}".repeat(RUNS + 10))]);
         assert!(page.cut && page.runs.len() == RUNS);
+        assert_eq!(std::mem::size_of::<Run>(), 12);
     }
 
     /// All that the page can measure is the same for any word: how much of it is
@@ -1694,6 +1718,32 @@ mod tests {
         finder.renew();
         finder.send(job(3, "o"));
         assert_eq!(wait(&finder).all.len(), 2);
+    }
+
+    /// If the other thread is gone, that is said once, and nobody waits for it.
+    #[test]
+    fn a_thread_that_is_gone_is_not_asked_again() {
+        with("<p>needle</p>", |s| {
+            assert_eq!(find(s, "n").count, 1);
+            let finder = &mut s.search.as_mut().unwrap().finder;
+            // Without the other end of this it ends.
+            finder.jobs = channel().0;
+            let start = Instant::now();
+            while !finder.thread.is_finished() {
+                assert!(start.elapsed() < Duration::from_secs(20), "it does not end");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            s.command(Command::Find("ne".into()), Instant::now());
+            assert_eq!(answer(s), Found::default());
+            assert!(s.search.is_none() && s.search_at(Instant::now()).is_none() && s.view.borrow().heard.is_empty());
+            for _ in 0..5 {
+                s.run(Instant::now());
+                s.overlay();
+            }
+            assert!(!s.take_updates().iter().any(|u| matches!(u, Update::Found(_))));
+            // Another key, another thread.
+            assert_eq!(find(s, "nee").count, 1);
+        });
     }
 
     /// The text is read once for all keys, and given back.
