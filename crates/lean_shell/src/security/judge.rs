@@ -23,6 +23,16 @@ impl Judge {
         self.security.url().as_str()
     }
 
+    /// How a dialog names it.
+    pub fn site(&self) -> String {
+        crate::dialogs::named(self.security.origin())
+    }
+
+    /// Whether scripts may show dialogs.
+    pub fn may_ask(&self) -> bool {
+        !self.security.is_sandboxed("allow-modals")
+    }
+
     /// The network that it came from.
     pub fn space(&self) -> AddressSpace {
         self.security.space()

@@ -66,7 +66,7 @@ fn read(mut from: Receiver, to: mpsc::Sender<(u64, Down)>, dialogs: Dialogs, req
             Sent::Control(Control::Stop) => break,
             Sent::Control(_) => {}
             // The main thread waits for this one.
-            Sent::Own(Down::Answer { number, accept }) => dialogs.answer(number, Answer { accept, ..Answer::default() }),
+            Sent::Own(Down::Answer(r)) => dialogs.answer(r.number, Answer { accept: r.accept, text: r.text, stop: r.stop }),
             Sent::Own(Down::Got(got)) => requests.got(envelope.about, got),
             Sent::Own(Down::Piece(bytes)) => requests.piece(envelope.about, &bytes),
             Sent::Own(Down::Refused(why)) => requests.end(envelope.about, Err(why)),
@@ -198,7 +198,7 @@ fn serve() -> Result<(), String> {
     let asks = port.clone();
     let dialogs = Dialogs::new(move |question| {
         // If it cannot be said, the connection is over and the dialog is closed.
-        let _ = send(&asks, 0, Up::Ask(question.number));
+        let _ = send(&asks, 0, Up::Ask(favors::question(question)));
     });
     let theirs = dialogs.clone();
     let answers = requests.clone();
@@ -308,7 +308,7 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, messages: &Messages, dialogs: D
             }
             Some((_, Down::Open(_) | Down::Data(_))) => return Err("a second document".into()),
             // Taken by the reading thread.
-            Some((_, Down::Answer { .. } | Down::Got(_) | Down::Piece(_) | Down::Refused(_) | Down::Bytes(_))) => {}
+            Some((_, Down::Answer(_) | Down::Got(_) | Down::Piece(_) | Down::Refused(_) | Down::Bytes(_))) => {}
             None => {}
         }
         page.run(Instant::now());

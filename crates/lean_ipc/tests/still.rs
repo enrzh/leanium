@@ -1,6 +1,6 @@
 //! The messages of a page as still pictures.
 
-use lean_ipc::favor::{Deed, Favor, List, Picked, Post};
+use lean_ipc::favor::{Ask, Deed, Favor, List, Picked, Post, Question, Reply};
 use lean_ipc::still::{Down, Laid, Open, Up, Window};
 use lean_ipc::want::{Got, Want};
 use lean_ipc::{frame, Frames, Message};
@@ -73,6 +73,16 @@ fn favors_and_deeds_arrive_as_sent() {
     there_and_back(Down::Deed(Deed::Files { ask: 7, files: vec![file.clone(), Picked { modified: None, ..file }] }));
     there_and_back(Down::Bytes(Some(vec![1, 2])));
     there_and_back(Down::Bytes(None));
+}
+
+#[test]
+fn dialogs_arrive_as_sent() {
+    for ask in [Ask::Alert, Ask::Confirm, Ask::Prompt, Ask::Leave] {
+        there_and_back(Up::Ask(Question { number: 3, ask, message: "m".into(), default: "d".into() }));
+    }
+    there_and_back(Down::Answer(Reply { number: 3, accept: true, text: "t".into(), stop: true }));
+    let long = Up::Ask(Question { number: 3, ask: Ask::Alert, message: "ä".repeat(50_000), default: String::new() });
+    assert!(matches!(hostile(&long, |_| {}), Ok(Up::Ask(q)) if q.message.len() == 16 << 10));
 }
 
 #[test]

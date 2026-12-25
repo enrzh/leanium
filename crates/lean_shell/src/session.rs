@@ -91,7 +91,6 @@ use crate::canvas::SharedCanvases;
 use crate::images::{self, asset_fetcher, font_job, image_job, Asset, AssetFetcher, Body};
 use crate::incremental::{for_layout, Look, MANY_CHANGES};
 use crate::codestore::SiteCode;
-use crate::dialogs::DialogKind;
 use crate::options::{Budget, LoadOptions, Viewport};
 use crate::page::{PageError, PendingFont, ResourceError};
 use crate::pictures;
@@ -2515,9 +2514,8 @@ impl<'a> PageSession<'a> {
             return false;
         }
         let origin = crate::dialogs::named(self.security.origin());
-        let question = "Leave this page? Changes that you have made may not be saved.";
         // Time the user takes is not that of a script, and none runs.
-        self.options.load.dialogs.ask(DialogKind::Confirm, question, "", origin).is_none()
+        !self.options.load.dialogs.confirm_leave(origin)
     }
 
     fn update_listens(&mut self) {

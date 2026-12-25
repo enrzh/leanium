@@ -1,5 +1,6 @@
-//! What a page asks of the user by way of the browser ([`Favor`]), and what the
-//! browser says to that ([`Deed`]): lists of `<select>` and files.
+//! What a page asks of the user by way of the browser ([`Favor`], and
+//! [`Question`] for dialogs of scripts), and what the browser says to that
+//! ([`Deed`], [`Reply`]): lists of `<select>` and files.
 //!
 //! A page process never hears where a file is. It gets a number, a name, a size
 //! and a time, and asks for the bytes with [`Favor::Read`]; the browser reads
@@ -19,6 +20,9 @@ pub const MAX_FILES: usize = 1000;
 pub const MAX_NAME: usize = 1024;
 /// Most bytes of a file that are asked for at once.
 pub const MAX_READ: usize = 1 << 20;
+/// Longest message of a dialog, and text of a prompt.
+const MAX_WORDS: usize = 16 << 10;
+const MAX_REPLY: usize = 8 << 10;
 /// Places are not further out than this.
 const FAR: f32 = 1e8;
 
@@ -106,6 +110,91 @@ pub enum Deed {
         /// The files.
         files: Vec<Picked>,
     },
+}
+
+/// Kinds of dialogs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+    /// `alert`
+    Alert,
+    /// `confirm`
+    Confirm,
+    /// `prompt`
+    Prompt,
+    /// Whether the page may be left. The words are those of the browser.
+    Leave,
+}
+
+/// A script waits for the answer to a dialog. It does not say who asks: the
+/// browser knows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Question {
+    /// For the answer.
+    pub number: u32,
+    /// The kind.
+    pub ask: Ask,
+    /// The words of the page.
+    pub message: String,
+    /// What a prompt offers as answer.
+    pub default: String,
+}
+
+/// The answer to a [`Question`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Reply {
+    /// From the question.
+    pub number: u32,
+    /// OK, not cancel.
+    pub accept: bool,
+    /// What a prompt was given.
+    pub text: String,
+    /// The user wants no more dialogs of this page.
+    pub stop: bool,
+}
+
+impl Question {
+    /// Longest body.
+    pub const MAX: usize = MAX_WORDS + MAX_REPLY + 16;
+
+    pub(crate) fn write(&self, to: &mut Writer) {
+        to.u32(self.number);
+        to.u8(match self.ask {
+            Ask::Alert => 0,
+            Ask::Confirm => 1,
+            Ask::Prompt => 2,
+            Ask::Leave => 3,
+        });
+        to.text(cut(&self.message, MAX_WORDS));
+        to.text(cut(&self.default, MAX_REPLY));
+    }
+
+    pub(crate) fn read(from: &mut Reader<'_>) -> Result<Question, Fault> {
+        let number = from.u32()?;
+        let ask = match from.u8()? {
+            0 => Ask::Alert,
+            1 => Ask::Confirm,
+            2 => Ask::Prompt,
+            3 => Ask::Leave,
+            _ => return Err(Fault::Value("dialog")),
+        };
+        Ok(Question { number, ask, message: text(from, MAX_WORDS)?, default: text(from, MAX_REPLY)? })
+    }
+}
+
+impl Reply {
+    /// Longest body.
+    pub const MAX: usize = MAX_REPLY + 16;
+
+    pub(crate) fn write(&self, to: &mut Writer) {
+        to.u32(self.number);
+        to.bool(self.accept);
+        to.text(cut(&self.text, MAX_REPLY));
+        to.bool(self.stop);
+    }
+
+    pub(crate) fn read(from: &mut Reader<'_>) -> Result<Reply, Fault> {
+        Ok(Reply { number: from.u32()?, accept: from.bool()?, text: text(from, MAX_REPLY)?, stop: from.bool()? })
+    }
 }
 
 fn cut(text: &str, max: usize) -> &str {

@@ -220,3 +220,74 @@ fn a_script_alone_gets_no_files() {
     }
     assert_eq!(t.eval("f.files.length"), "0");
 }
+
+const ASKS: &str = "<title>-</title><script>
+setTimeout(() => {
+  alert('one');
+  const two = confirm('two');
+  const three = prompt('three', 'old');
+  const four = confirm('four');
+  document.title = [two, three, four].join();
+}, 50);
+</script>";
+
+#[test]
+fn a_script_waits_for_each_answer() {
+    let (at, _) = serve(&[("/asks", ASKS)]);
+    let mut t = Bench::new("asks");
+    t.b.navigate(&format!("{at}/asks"), Instant::now());
+    let asks = |t: &mut Bench, message: &str| t.until(message, |b| b.dialog().is_some_and(|d| d.1 == message));
+    asks(&mut t, "one");
+    // Who asks is known to the browser.
+    assert_eq!(t.b.dialog().map(|d| format!("http://{}", d.0)), Some(at));
+    t.key("Enter");
+    asks(&mut t, "two");
+    t.key("Enter");
+    asks(&mut t, "three");
+    t.key("n");
+    t.key("Enter");
+    asks(&mut t, "four");
+    t.key("Escape");
+    t.titled("true,n,false");
+}
+
+const LOOPS: &str = "<title>-</title><script>
+setTimeout(() => { for (let i = 0; i < 100; i++) alert('again'); document.title = 'out'; }, 50);
+</script>";
+
+#[test]
+fn the_user_can_have_no_more_dialogs() {
+    let (at, _) = serve(&[("/loops", LOOPS)]);
+    let mut t = Bench::new("loops");
+    t.b.navigate(&format!("{at}/loops"), Instant::now());
+    t.until("the dialog", |b| b.dialog().is_some());
+    assert!(t.b.answer_dialog(false, true));
+    t.titled("out");
+    assert!(t.b.dialog().is_none());
+}
+
+const MINDS: &str = "<title>minds</title><p style='height:100px'>x</p><script>
+onbeforeunload = (e) => { alert('not now'); e.preventDefault(); };</script>";
+
+#[test]
+fn a_page_that_was_used_is_asked_before_it_is_left() {
+    let (at, _) = serve(&[("/minds", MINDS), ("/next", "<title>next</title>")]);
+    let mut t = Bench::new("minds");
+    // One that nobody has used is not.
+    t.open(&format!("{at}/minds"));
+    t.b.navigate(&format!("{at}/next"), Instant::now());
+    t.titled("next");
+    t.open(&format!("{at}/minds"));
+    t.click(20.0, 20.0);
+    t.b.navigate(&format!("{at}/next"), Instant::now());
+    t.until("the question", |b| b.dialog().is_some_and(|d| d.1.starts_with("Leave this page?")));
+    t.key("Escape");
+    for _ in 0..40 {
+        t.step();
+    }
+    assert_eq!(t.b.title(), "minds");
+    t.b.navigate(&format!("{at}/next"), Instant::now());
+    t.until("the question again", |b| b.dialog().is_some());
+    t.key("Enter");
+    t.titled("next");
+}

@@ -8,9 +8,9 @@
 //! does the checks with what the browser knows of the document.
 //!
 //! What a page in a process of its own does not do yet: scrolling boxes, boxes
-//! that are fixed or stick, the caret and the selection, full screen, dialogs of
-//! scripts, frames that load, web sockets, answers that arrive in parts, freezing
-//! and memory figures.
+//! that are fixed or stick, the caret and the selection, full screen, frames
+//! that load, web sockets, answers that arrive in parts, freezing and memory
+//! figures.
 //!
 //! | from the window        | here                                        |
 //! |------------------------|---------------------------------------------|
@@ -148,10 +148,9 @@ struct Process {
     /// What came while something else was waited for.
     backlog: VecDeque<(u64, Up)>,
     mailbox: Arc<Mailbox>,
-    /// For the question before the page is left: who asks the user, the address
-    /// that it is about, and whether the user has pressed anything in the page.
+    /// Who asks the user.
     dialogs: Dialogs,
-    address: String,
+    /// The user has pressed something in the page.
     used: bool,
     /// A `beforeunload` is under way.
     leaving: bool,
@@ -191,7 +190,6 @@ impl Process {
             backlog: VecDeque::new(),
             mailbox: mailbox.clone(),
             dialogs: dialogs.clone(),
-            address: judge.url().to_owned(),
             used: false,
             leaving: false,
             asking: Arc::default(),
@@ -229,7 +227,7 @@ impl Process {
                 return Err("the page is dropped".into());
             }
             match self.from.recv_timeout(LOOK) {
-                Ok((_, Up::Ask(number))) => self.consent(number)?,
+                Ok((_, Up::Ask(question))) => self.consent(question)?,
                 Ok((about, Up::Want(want))) => self.fetch(about, want)?,
                 Ok((about, Up::Favor(Favor::Read { file, start, length }))) => {
                     self.read_file(about, file, start, length)?;
@@ -250,7 +248,7 @@ impl Process {
         }
         loop {
             match self.from.try_recv() {
-                Ok((_, Up::Ask(number))) => self.consent(number)?,
+                Ok((_, Up::Ask(question))) => self.consent(question)?,
                 Ok((about, Up::Want(want))) => self.fetch(about, want)?,
                 Ok((about, Up::Favor(Favor::Read { file, start, length }))) => self.read_file(about, file, start, length)?,
                 Ok(message) => return Ok(Some(message)),
@@ -278,27 +276,6 @@ impl Process {
             loading.fetch_sub(1, Ordering::AcqRel);
             mailbox.lock().news = true;
             mailbox.wake.notify_one();
-        });
-        spawned.map(drop).map_err(told)
-    }
-
-    /// Answers a script of the page that waits for a dialog. The user is only
-    /// asked before a page that he has used is left; `alert` and `confirm` are
-    /// dismissed.
-    fn consent(&mut self, number: u32) -> Result<(), String> {
-        if !(self.leaving && self.used) {
-            return self.send(0, Down::Answer { number, accept: self.leaving });
-        }
-        if self.asking.load(Ordering::Acquire) > 0 {
-            return Err("the page process asks again".into());
-        }
-        let (dialogs, port, address, asking) = (self.dialogs.clone(), self.port.clone(), self.address.clone(), self.asking.clone());
-        asking.fetch_add(1, Ordering::AcqRel);
-        let thread = std::thread::Builder::new().name("page-leave".into()).stack_size(128 << 10);
-        let spawned = thread.spawn(move || {
-            let accept = dialogs.confirm_leave(&address);
-            asking.fetch_sub(1, Ordering::AcqRel);
-            let _ = send(&port, 0, Down::Answer { number, accept });
         });
         spawned.map(drop).map_err(told)
     }

@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use lean_ipc::favor::{Deed, Favor, List, Post, MAX_READ};
+use lean_ipc::favor::{Ask, Deed, Favor, List, Post, Question, MAX_READ};
 use lean_paint::Rect;
+use lean_shell::dialogs::{self, DialogKind};
 use lean_shell::session::{Command, PickedFile, Update};
 
 /// What becomes of an update.
@@ -48,6 +49,17 @@ pub fn outgoing(update: Update) -> Outgoing {
         other => return Outgoing::Other(other),
     };
     favor.map_or(Outgoing::Nothing, Outgoing::Favor)
+}
+
+/// What the browser is told of a dialog.
+pub fn question(q: dialogs::Question) -> Question {
+    let ask = match q.kind {
+        _ if q.leaves => Ask::Leave,
+        DialogKind::Alert => Ask::Alert,
+        DialogKind::Confirm => Ask::Confirm,
+        DialogKind::Prompt => Ask::Prompt,
+    };
+    Question { number: q.number, ask, message: q.message, default: q.default }
 }
 
 /// The command of what the browser has said.

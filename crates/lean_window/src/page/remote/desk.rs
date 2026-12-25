@@ -7,13 +7,16 @@
 //! | files                | the same, once for each press                      |
 //! | bytes of a file      | the user has chosen that file for this page        |
 //! | a form with files    | the same, for each of them                         |
+//! | dialogs of scripts   | no other is open, and no sandbox forbids it        |
+//! | the one before the page is left | the browser wants to leave it, and the user has used it |
 //!
 //! Whether the user has pressed something is what the browser has seen, not
 //! what the page says. Paths stay here.
 
 use std::collections::HashMap;
 
-use lean_ipc::favor::{Deed, Favor, List, Picked, Post, MAX_FILES};
+use lean_ipc::favor::{Ask, Deed, Favor, List, Picked, Post, Question, Reply, MAX_FILES};
+use lean_shell::dialogs::DialogKind;
 use lean_shell::session::{PickedFile, Popup};
 
 use super::*;
@@ -86,6 +89,42 @@ impl Process {
     /// be slow, but only this page waits for it.
     pub(super) fn read_file(&self, about: u64, file: u64, start: u64, length: u32) -> Result<(), String> {
         self.send(about, Down::Bytes(self.desk.bytes(file, start, length)))
+    }
+}
+
+impl Process {
+    /// Has the user answer a script of the page that waits for a dialog. Who asks
+    /// is what the browser knows of the document.
+    pub(super) fn consent(&mut self, question: Question) -> Result<(), String> {
+        if self.asking.load(Ordering::Acquire) > 0 {
+            return Err("the page process asks again".into());
+        }
+        let number = question.number;
+        let kind = match question.ask {
+            // A page that the user has not used cannot keep him.
+            Ask::Leave if self.leaving && self.used => None,
+            Ask::Leave => return self.send(0, Down::Answer(Reply { number, accept: self.leaving, ..Reply::default() })),
+            // Nor can one that is being left ask anything else.
+            _ if self.leaving || !self.judge.may_ask() => return self.send(0, Down::Answer(Reply { number, ..Reply::default() })),
+            Ask::Alert => Some(DialogKind::Alert),
+            Ask::Confirm => Some(DialogKind::Confirm),
+            Ask::Prompt => Some(DialogKind::Prompt),
+        };
+        let (dialogs, port, asking, site) = (self.dialogs.clone(), self.port.clone(), self.asking.clone(), self.judge.site());
+        asking.fetch_add(1, Ordering::AcqRel);
+        let thread = std::thread::Builder::new().name("page-dialog".into()).stack_size(128 << 10);
+        let spawned = thread.spawn(move || {
+            let reply = match kind {
+                None => Reply { number, accept: dialogs.confirm_leave(site), ..Reply::default() },
+                Some(kind) => {
+                    let answer = dialogs.relay(kind, &question.message, &question.default, site);
+                    Reply { number, accept: answer.accept, text: answer.text, stop: answer.stop }
+                }
+            };
+            asking.fetch_sub(1, Ordering::AcqRel);
+            let _ = send(&port, 0, Down::Answer(reply));
+        });
+        spawned.map(drop).map_err(told)
     }
 }
 
