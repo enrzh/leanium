@@ -889,6 +889,10 @@ fn main() -> ExitCode {
             }
         };
     }
+    // A script drives the window in tests, which are not to be heard.
+    if args.script.is_none() {
+        lean_shell::use_sound();
+    }
     let mut builder = EventLoop::<Wake>::with_user_event();
     #[cfg(target_os = "macos")]
     if args.script.is_some() {

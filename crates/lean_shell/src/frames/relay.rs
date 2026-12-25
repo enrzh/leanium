@@ -308,8 +308,8 @@ impl JsHost for Relay {
         self.0.borrow_mut().can_play_type(mime)
     }
 
-    fn media_may_play(&mut self, view: &DomView, element: NodeId, silent: bool) -> bool {
-        self.0.borrow_mut().media_may_play(view, element, silent)
+    fn media_may_play(&mut self, view: &DomView, element: NodeId, silent: bool, gesture: bool) -> bool {
+        self.0.borrow_mut().media_may_play(view, element, silent, gesture)
     }
 
     fn media_open(&mut self, view: &DomView, request: MediaRequest) -> bool {

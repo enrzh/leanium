@@ -165,6 +165,10 @@ impl PageSecurity {
     }
 
     /// Whether the picture of a `blob:` URL may be shown.
+    pub(crate) fn allows_media(&self, url: &Url) -> bool {
+        self.check_url(CspUse::Media, url, CspSubject::default()).is_ok()
+    }
+
     pub(crate) fn allows_blob(&self, url: &Url) -> bool {
         self.check_url(CspUse::Image, url, CspSubject::default()).is_ok()
     }

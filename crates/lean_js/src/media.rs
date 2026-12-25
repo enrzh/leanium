@@ -640,9 +640,11 @@ fn may_play(scope: Scope, args: Args, mut rv: Ret) {
         return;
     };
     let shared = ffi::shared(scope);
+    let now = shared.now();
     let state = &mut *shared.state.borrow_mut();
+    let gesture = state.live.activation(now).0;
     let mut host = shared.host.borrow_mut();
-    rv.set_bool(host.media_may_play(&state.view(), node, args.get(2).is_true()));
+    rv.set_bool(host.media_may_play(&state.view(), node, args.get(2).is_true(), gesture));
 }
 
 /// `player(4, title, artist, album, artwork, playback, actions, position)`

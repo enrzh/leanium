@@ -23,6 +23,8 @@ pub enum CspUse {
     StyleAttribute,
     /// Images.
     Image,
+    /// `<audio>` and `<video>`.
+    Media,
     /// `fetch` and `XMLHttpRequest`.
     Connect,
     /// Fonts.
@@ -49,6 +51,7 @@ impl CspUse {
             CspUse::Style => &["style-src-elem", "style-src", "default-src"],
             CspUse::StyleAttribute => &["style-src-attr", "style-src", "default-src"],
             CspUse::Image => &["img-src", "default-src"],
+            CspUse::Media => &["media-src", "default-src"],
             CspUse::Connect => &["connect-src", "default-src"],
             CspUse::Font => &["font-src", "default-src"],
             CspUse::Object => &["object-src", "default-src"],
@@ -522,7 +525,7 @@ mod tests {
         let page = Origin::of(&u("https://a.test/"));
         let all = [
             CspUse::Script, CspUse::ScriptAttribute, CspUse::Style, CspUse::StyleAttribute, CspUse::Image,
-            CspUse::Connect, CspUse::Font, CspUse::Object, CspUse::Frame, CspUse::Worker,
+            CspUse::Media, CspUse::Connect, CspUse::Font, CspUse::Object, CspUse::Frame, CspUse::Worker,
         ];
         for kind in all {
             for (i, name) in kind.directives().iter().enumerate() {

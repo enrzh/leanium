@@ -1171,10 +1171,11 @@ pub trait JsHost {
     }
 
     /// Whether an `<audio>` or `<video>` may begin to play without the user:
-    /// from `autoplay` or `play()`. `silent` if it is muted. If not, `play()`
-    /// fails with a `NotAllowedError`.
-    fn media_may_play(&mut self, view: &DomView, element: NodeId, silent: bool) -> bool {
-        let _ = (view, element, silent);
+    /// from `autoplay` or `play()`. `silent` if it is muted, `gesture` if the
+    /// user has done something in the document before. If not, `play()` fails
+    /// with a `NotAllowedError`.
+    fn media_may_play(&mut self, view: &DomView, element: NodeId, silent: bool, gesture: bool) -> bool {
+        let _ = (view, element, silent, gesture);
         true
     }
 

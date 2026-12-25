@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use lean_dom::{Document, NodeId};
 use lean_js::{
-    AnimationClock, AnimationComposite, AnimationInfo, AnimationKeyframe, AnimationNumber, AnimationRequest, AnimationTiming, CssValue,
+    AnimationClock, AnimationComposite, AnimationInfo, AnimationKeyframe, AnimationNumber, AnimationRequest, AnimationTiming, CssValue, MediaId, MediaRequest, MediaSupport,
 };
 use lean_js::{ChosenFile, Databases, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsValue};
 use lean_net::Profile;
@@ -40,6 +40,7 @@ use crate::session::Navigation;
 use crate::frames::{windows, Frames, Place};
 use crate::images::{self, body_of, font_job, Asset, Tried};
 use crate::incremental::Look;
+use crate::media::MediaOrder;
 use crate::page::ResourceError;
 use crate::past::Past;
 use crate::pictures::{self, Asks, Pictures};
@@ -196,6 +197,8 @@ pub(crate) struct Services {
     pub aborted: Vec<u32>,
     /// What script does with WebSockets.
     pub sockets: Vec<SocketOrder>,
+    /// What script does with the players of `<audio>`.
+    pub media: Vec<MediaOrder>,
     /// Scripts that workers need.
     pub worker_scripts: Vec<WorkerRequest>,
     /// What came with the scripts of workers from the network.
@@ -505,6 +508,7 @@ impl Services {
             requests: Vec::new(),
             aborted: Vec::new(),
             sockets: Vec::new(),
+            media: Vec::new(),
             worker_scripts: Vec::new(),
             worker_pages: HashMap::new(),
             bell: Bell::default(),
@@ -1238,6 +1242,48 @@ impl JsHost for ShellHost {
 
     fn drop_socket(&mut self, id: u32) {
         self.services.borrow_mut().sockets.push(SocketOrder::Drop(id));
+    }
+
+    fn can_play_type(&mut self, mime: &str) -> MediaSupport {
+        crate::media::can_play_type(mime)
+    }
+
+    // Never to be heard before the user has done something here.
+    fn media_may_play(&mut self, _: &DomView, _: NodeId, silent: bool, gesture: bool) -> bool {
+        silent || gesture
+    }
+
+    fn media_open(&mut self, view: &DomView, request: MediaRequest) -> bool {
+        // Films have no players yet.
+        if view.document.tag(request.element) == Some(lean_dom::atoms::VIDEO) {
+            return false;
+        }
+        self.services.borrow_mut().media.push(MediaOrder::Open(request));
+        true
+    }
+
+    fn media_play(&mut self, id: MediaId) {
+        self.services.borrow_mut().media.push(MediaOrder::Play(id));
+    }
+
+    fn media_pause(&mut self, id: MediaId) {
+        self.services.borrow_mut().media.push(MediaOrder::Pause(id));
+    }
+
+    fn media_seek(&mut self, id: MediaId, seconds: f64) {
+        self.services.borrow_mut().media.push(MediaOrder::Seek(id, seconds));
+    }
+
+    fn media_rate(&mut self, id: MediaId, rate: f64, keeps_pitch: bool) {
+        self.services.borrow_mut().media.push(MediaOrder::Rate(id, rate, keeps_pitch));
+    }
+
+    fn media_volume(&mut self, id: MediaId, volume: f64) {
+        self.services.borrow_mut().media.push(MediaOrder::Volume(id, volume));
+    }
+
+    fn media_close(&mut self, id: MediaId) {
+        self.services.borrow_mut().media.push(MediaOrder::Close(id));
     }
 
     fn worker_script(&mut self, request: &WorkerRequest) -> Result<(), String> {

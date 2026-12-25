@@ -84,6 +84,7 @@ impl PageSecurity {
             Destination::Style => "link",
             Destination::Image => "img",
             Destination::Font => "css",
+            Destination::Media => "audio",
             Destination::Object => "object",
             Destination::Connect => "fetch",
             Destination::Worker | Destination::WorkerImport => "other",

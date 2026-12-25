@@ -125,7 +125,7 @@ impl Driver {
 
     /// Whether the page is not finished because of a request or a worker.
     pub(super) fn awaits(&mut self) -> bool {
-        self.awaits_pictures() || self.orders.awaited() > 0 || self.sockets.awaited() || self.services.borrow().frames.is_busy() || self.workers_work()
+        self.awaits_pictures() || self.orders.awaited() > 0 || self.sockets.awaited() || self.media.awaited() || self.services.borrow().frames.is_busy() || self.workers_work()
     }
 
     /// Before `load` a page waits for all pictures, later only a while: pages

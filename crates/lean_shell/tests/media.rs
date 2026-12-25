@@ -1,0 +1,99 @@
+//! `<audio>` and `new Audio()` against a server on 127.0.0.1. No sound is
+//! made: a clock stands in for the output.
+#![cfg(target_os = "macos")]
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use lean_dom::atoms;
+use lean_shell::{LoadOptions, PageLoader};
+
+/// A fifth of a second of silence.
+fn wav() -> Vec<u8> {
+    let data = 3200u32;
+    let mut out = b"RIFF".to_vec();
+    out.extend((36 + data).to_le_bytes());
+    out.extend(b"WAVEfmt ");
+    out.extend(16u32.to_le_bytes());
+    out.extend([1, 0, 1, 0]);
+    out.extend(8000u32.to_le_bytes());
+    out.extend(16000u32.to_le_bytes());
+    out.extend([2, 0, 16, 0]);
+    out.extend(b"data");
+    out.extend(data.to_le_bytes());
+    out.resize(out.len() + data as usize, 0);
+    out
+}
+
+/// Serves `html` as `/` and the sound as `/beep.wav`. Returns what the page has
+/// written into `#log` and how often the sound was asked for.
+fn run(html: &'static str) -> (String, usize) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!(
+        "http://127.0.0.1:{}/",
+        listener.local_addr().unwrap().port()
+    );
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut head = [0; 4096];
+            let n = stream.read(&mut head).unwrap_or(0);
+            let sound = head[..n].starts_with(b"GET /beep.wav ");
+            let (kind, body) = if sound {
+                count.fetch_add(1, Ordering::SeqCst);
+                ("audio/wav", wav())
+            } else {
+                ("text/html", html.as_bytes().to_vec())
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(&body);
+        }
+    });
+    let page = PageLoader::new()
+        .load(&url, &LoadOptions::default())
+        .unwrap();
+    let doc = &page.document;
+    let log = doc
+        .descendants(doc.root())
+        .find(|&n| doc.attr(n, atoms::ID) == Some("log"))
+        .unwrap();
+    (doc.text_content(log), asked.load(Ordering::SeqCst))
+}
+
+#[test]
+fn plays_to_the_end_and_needs_a_gesture_to_be_heard() {
+    let (log, asked) = run(r#"<!doctype html><p id=log></p><script>
+        const note = (t) => { document.getElementById('log').textContent += t + ';' };
+        new Audio('/beep.wav').play().catch((e) => note(e.name));
+        const quiet = new Audio();
+        quiet.muted = true;
+        quiet.src = '/beep.wav';
+        quiet.onloadedmetadata = () => note('length ' + quiet.duration.toFixed(1));
+        quiet.onended = () => note('ended ' + quiet.paused);
+        quiet.play();
+        </script>"#);
+    for part in ["NotAllowedError;", "length 0.2;", "ended true;"] {
+        assert!(log.contains(part), "{log}");
+    }
+    assert!(asked >= 1);
+}
+
+#[test]
+fn media_src_is_obeyed() {
+    let (log, asked) = run(r#"<!doctype html>
+        <meta http-equiv=content-security-policy content="media-src 'none'"><p id=log></p><script>
+        const note = (t) => { document.getElementById('log').textContent += t + ';' };
+        const a = new Audio('/beep.wav');
+        a.muted = true;
+        a.play().catch((e) => note(e.name));
+        </script>"#);
+    assert!(log.contains("NotSupportedError;"), "{log}");
+    assert_eq!(asked, 0);
+}
