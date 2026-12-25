@@ -2,6 +2,7 @@
 //! thread of [`media`](crate::media); the clock is that of the sound.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use lean_sys::video::{Decoder, Picture};
 
@@ -13,6 +14,20 @@ const MAX_SHOWN: u32 = 1920;
 const MAX_STEP: usize = 600;
 const MAX_WAITING: usize = 16;
 const NEAR: f64 = 1e-4;
+/// Time that one call decodes: all players share one thread, and the others
+/// want their turn.
+const BUDGET: Duration = Duration::from_millis(10);
+
+/// Calls `step` until it has nothing more to do, at most `most` times and no
+/// longer than `budget`, but once in any case.
+fn within(budget: Duration, most: usize, mut step: impl FnMut() -> bool) {
+    let start = Instant::now();
+    for _ in 0..most {
+        if !step() || start.elapsed() >= budget {
+            break;
+        }
+    }
+}
 
 /// Pixels to put on the page.
 pub(crate) struct Frame {
@@ -33,6 +48,8 @@ pub(crate) struct Film {
     /// The time of the picture given out last.
     given: Option<f64>,
     last: f64,
+    /// The last call ran out of time before it was through.
+    behind: bool,
 }
 
 impl Film {
@@ -67,6 +84,7 @@ impl Film {
             waiting: Vec::new(),
             given: None,
             last: 0.0,
+            behind: false,
         }))
     }
 
@@ -76,6 +94,12 @@ impl Film {
 
     pub fn size(&self) -> (u32, u32) {
         (self.track.width, self.track.height)
+    }
+
+    /// Whether [`frame_at`](Self::frame_at) has to be called again, also for
+    /// the same time.
+    pub fn behind(&self) -> bool {
+        self.behind
     }
 
     /// The picture that is due at `time`, if it is another one than before.
@@ -94,12 +118,12 @@ impl Film {
         }
         self.last = time;
         // What is shown by now has been decoded by now.
-        for _ in 0..MAX_STEP {
+        within(BUDGET, MAX_STEP, || {
             let Some(&sample) = self.track.samples.get(self.next) else {
-                break;
+                return false;
             };
             if sample.decoded > time {
-                break;
+                return false;
             }
             self.next += 1;
             let data = sample
@@ -110,7 +134,10 @@ impl Film {
                 self.waiting.push((sample.shown, picture));
                 self.prune(time);
             }
-        }
+            true
+        });
+        let due = self.track.samples.get(self.next);
+        self.behind = due.is_some_and(|sample| sample.decoded <= time);
         let (shown, picture) = self
             .waiting
             .iter()
@@ -140,5 +167,26 @@ impl Film {
         if self.waiting.len() > MAX_WAITING {
             self.waiting.remove(0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_call_ends_with_its_time() {
+        let mut steps = 0;
+        let mut count = |budget, most| {
+            steps = 0;
+            within(budget, most, || {
+                steps += 1;
+                steps < 5
+            });
+            steps
+        };
+        assert_eq!(count(Duration::ZERO, 100), 1);
+        assert_eq!(count(Duration::from_secs(60), 100), 5);
+        assert_eq!(count(Duration::from_secs(60), 3), 3);
     }
 }

@@ -626,6 +626,11 @@ impl Player {
         }
     }
 
+    /// Whether a picture that is due is still being decoded.
+    fn catches_up(&self) -> bool {
+        !self.suspended && self.film.as_ref().is_some_and(Film::behind)
+    }
+
     fn runs(&self) -> bool {
         self.want && !self.suspended && !self.ended && self.rate > 0.0 && self.has_content()
     }
@@ -667,6 +672,10 @@ impl Player {
 
     fn step(&mut self, id: MediaId) {
         if !self.runs() {
+            // Also of one that stands still, after a seek.
+            if self.catches_up() {
+                self.draw();
+            }
             return;
         }
         if self.since.is_none() {
@@ -753,8 +762,10 @@ impl Player {
 fn play(commands: &Receiver<Command>) {
     let mut players: HashMap<MediaId, Player> = HashMap::new();
     loop {
-        let first = if players.values().any(Player::runs) {
-            let films = players.values().any(|p| p.runs() && p.film.is_some());
+        let first = if players.values().any(|p| p.runs() || p.catches_up()) {
+            let films = players
+                .values()
+                .any(|p| p.runs() && p.film.is_some() || p.catches_up());
             match commands.recv_timeout(if films { FILM_TICK } else { TICK }) {
                 Ok(command) => Some(command),
                 Err(RecvTimeoutError::Timeout) => None,
