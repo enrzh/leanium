@@ -959,7 +959,7 @@ impl Driver {
         self.report.mutations += new.records.len();
         {
             let services = &mut *self.services.borrow_mut();
-            services.forget_nodes(&new);
+            services.forget_nodes(&new.freed);
             self.js.with_document(|doc| services.follow_pictures(doc, &new));
             if !services.files.is_empty() {
                 self.js.with_view(|view| services.files.tidy(view));

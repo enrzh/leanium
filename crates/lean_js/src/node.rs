@@ -747,6 +747,7 @@ impl State {
                 }
             }
         }
+        self.mutations.note_freed(nodes);
         self.collections.freed(nodes);
         self.memo.freed(nodes);
         for &node in nodes {

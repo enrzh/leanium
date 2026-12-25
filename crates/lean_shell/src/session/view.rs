@@ -1064,6 +1064,10 @@ impl JsHost for LiveHost {
         None
     }
 
+    fn nodes_freed(&mut self, nodes: &[NodeId]) {
+        self.shell.nodes_freed(nodes);
+    }
+
     fn load_image(&mut self, dom: &DomView, request: ImageRequest) -> bool {
         // What it shows until the page has looked at it again is old.
         self.view.borrow_mut().images.by_node.remove(&request.element);

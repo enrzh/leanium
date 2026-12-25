@@ -1108,6 +1108,14 @@ pub trait JsHost {
         None
     }
 
+    /// These nodes are gone, and others may have their ids by now. Says so
+    /// before the next call that is about a node by itself, such as
+    /// [`load_image`](JsHost::load_image); what is left is in
+    /// [`Mutations::freed`](crate::Mutations::freed).
+    fn nodes_freed(&mut self, nodes: &[NodeId]) {
+        let _ = nodes;
+    }
+
     /// Script has set `src` or `srcset` of an `<img>`, which need not be in the
     /// document: `new Image()`. A host that fetches the picture now, or has it
     /// already, returns true and calls

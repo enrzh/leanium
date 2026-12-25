@@ -884,3 +884,33 @@ fn a_box_that_is_scaled_scrolls_by_more() {
         assert_eq!((p.eval(y), p.eval("turned.scrollLeft = 50; 0"), p.eval(y)), ("0".into(), "0".into(), "-50".into()));
     });
 }
+
+/// What is known of a node ends with it, also if too much has changed to list
+/// it: others get its id.
+#[test]
+fn freed_pictures_are_forgotten() {
+    let server = Server::start(vec![route("/p.html", "text/html", "<!doctype html><p id=p></p><script>var ok = 0, bad = 0</script>"), route("/a.png", "image/png", png(5, 5)), route("/b.png", "image/png", png(9, 9))]);
+    open(&Arc::new(Client::new(Default::default())), server.url("/p.html"), |p| {
+        // More nodes go at once than changes are listed.
+        p.eval("{ const t = document.createElement('div'); t.innerHTML = '<b><i></i><u></u></b>';
+            for (let k = 0; k < 100000; k++) { const c = t.firstChild.cloneNode(true), m = new Image; m.onload = () => ok++; m.onerror = () => bad++; c.append(m); m.src = '/a.png' } } 0");
+        let end = Instant::now() + Duration::from_secs(60);
+        while p.eval("ok") != "100000" {
+            assert!(Instant::now() < end, "{}", p.eval("ok + ' ' + bad"));
+            p.s.run(Instant::now());
+            p.s.refresh();
+        }
+        for _ in 0..4 {
+            p.s.low_memory(lean_mem::MemoryPressure::Critical);
+            p.s.run(Instant::now());
+            p.s.refresh();
+        }
+        p.eval("ok = bad = 0; p.innerHTML = '<img src=/b.png onload=ok++ onerror=bad++>'.repeat(50); var hold = []; for (let k = 0; k < 500; k++) { const m = new Image; m.onload = () => ok++; m.onerror = () => bad++; m.src = '/a.png'; hold.push(m) } 0");
+        let end = Instant::now() + Duration::from_secs(5);
+        while p.eval("ok + bad") != "550" && Instant::now() < end {
+            p.s.run(Instant::now());
+            p.s.refresh();
+        }
+        assert_eq!(p.eval("ok + ' ' + bad + ' ' + [...p.children].filter((i) => i.naturalWidth !== 9).length + ' ' + hold.filter((i) => i.naturalWidth !== 5).length"), "550 0 0 0");
+    });
+}

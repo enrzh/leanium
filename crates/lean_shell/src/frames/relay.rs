@@ -284,6 +284,10 @@ impl JsHost for Relay {
         self.0.borrow_mut().image_size(node)
     }
 
+    fn nodes_freed(&mut self, nodes: &[NodeId]) {
+        self.0.borrow_mut().nodes_freed(nodes);
+    }
+
     fn load_image(&mut self, view: &DomView, request: ImageRequest) -> bool {
         self.0.borrow_mut().load_image(view, request)
     }

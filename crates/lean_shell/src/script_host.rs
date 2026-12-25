@@ -361,17 +361,15 @@ impl Services {
         self.pictures.found = nodes;
     }
 
-    /// Drops what is known about nodes that are gone, as others get their names.
-    pub fn forget_nodes(&mut self, news: &lean_js::Mutations) {
+    /// Drops what is known about nodes that are gone, as others get their ids.
+    pub fn forget_nodes(&mut self, gone: &[NodeId]) {
         if self.pictures.is_empty() && self.canvases.borrow().is_empty() && self.states.memory_usage() == 0 {
             return;
         }
-        for record in &news.records {
-            if let lean_js::MutationRecord::Freed { node } = record {
-                self.states.remove(*node);
-                self.pictures.forget(*node);
-                self.canvases.borrow_mut().forget(*node);
-            }
+        for &node in gone {
+            self.states.remove(node);
+            self.pictures.forget(node);
+            self.canvases.borrow_mut().forget(node);
         }
     }
 
@@ -1403,6 +1401,10 @@ impl JsHost for ShellHost {
 
     fn image_size(&mut self, node: NodeId) -> Option<(u32, u32)> {
         self.services.borrow().pictures.size(node)
+    }
+
+    fn nodes_freed(&mut self, nodes: &[NodeId]) {
+        self.services.borrow_mut().forget_nodes(nodes);
     }
 
     fn load_image(&mut self, view: &DomView, request: ImageRequest) -> bool {

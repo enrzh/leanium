@@ -268,6 +268,15 @@ pub(crate) fn is_source(tag: Option<Atom>, name: Atom) -> bool {
         )
 }
 
+/// Tells the host which nodes are gone, before it hears of one that may have the
+/// id of another. Called with nothing borrowed.
+pub(crate) fn tell_freed(shared: &Shared) {
+    let freed = std::mem::take(&mut shared.state.borrow_mut().mutations.freed);
+    if !freed.is_empty() {
+        shared.host.borrow_mut().nodes_freed(&freed);
+    }
+}
+
 /// Script has set `src` or `srcset`, perhaps to what it was. Called with
 /// nothing borrowed.
 pub(crate) fn source_set(scope: &mut v8::PinScope, node: NodeId, name: Atom) {
@@ -282,6 +291,7 @@ pub(crate) fn source_set(scope: &mut v8::PinScope, node: NodeId, name: Atom) {
             }
         }
         Some(atoms::IMG) => {
+            tell_freed(shared);
             let url = {
                 let state = &mut *shared.state.borrow_mut();
                 let src = state.doc.attr(node, atoms::SRC).map(str::to_owned);
@@ -518,6 +528,7 @@ fn image_state(scope: Scope, args: Args, mut rv: Ret) {
         return;
     };
     let shared = ffi::shared(scope);
+    tell_freed(shared);
     let state = {
         let state = &mut *shared.state.borrow_mut();
         let mut host = shared.host.borrow_mut();
