@@ -2,9 +2,11 @@
 //! moving pictures and refreshes in the real browser.
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
+use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
@@ -21,13 +23,14 @@ const WINDOW: &str = env!("CARGO_BIN_EXE_leanium-window");
 
 // ----- a window that crashes -----
 
-struct Dir(PathBuf);
+/// A folder, and the process groups of the windows that work in it.
+struct Dir(PathBuf, RefCell<Vec<u32>>);
 
 impl Dir {
     fn new(name: &str) -> Dir {
         let dir = std::env::temp_dir().join(format!("lean_window-review39-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        Dir(dir.canonicalize().unwrap())
+        Dir(dir.canonicalize().unwrap(), RefCell::default())
     }
 
     fn write(&self, name: &str, text: &str) -> String {
@@ -45,9 +48,31 @@ impl Dir {
         self.write(&format!("{name}.html"), &format!("<!doctype html><title>{name}</title><body style='margin:0'>{body}"));
     }
 
-    /// Processes with the folder in their arguments: number and command.
+    /// Starts a window in a process group of its own, in which its watcher and
+    /// the windows after it are as well.
+    fn start(&self, window: &mut Command) -> Child {
+        let child = window.process_group(0).spawn().unwrap();
+        self.1.borrow_mut().push(child.id());
+        child
+    }
+
+    /// Processes of these windows with the folder in their arguments: number
+    /// and command. Only those are asked for: to read the arguments of any
+    /// process of the system may take as long as that one is stuck.
     fn left(&self) -> Vec<(u32, String)> {
-        let all = Command::new("ps").args(["-axo", "pid=,command="]).output().unwrap().stdout;
+        let groups: Vec<String> = self.1.borrow().iter().map(u32::to_string).collect();
+        if groups.is_empty() {
+            return Vec::new();
+        }
+        let mut ps = Command::new("ps");
+        ps.args(["-o", "pid=,command="]);
+        if cfg!(target_os = "macos") {
+            ps.args(["-g", &groups.join(",")]);
+        } else {
+            // There `-g` is for sessions.
+            ps.arg("-ax");
+        }
+        let all = ps.output().unwrap().stdout;
         let all = String::from_utf8_lossy(&all).into_owned();
         let mine = all.lines().filter(|l| l.contains(self.0.to_str().unwrap()));
         mine.filter_map(|l| l.trim().split_once(' ')).map(|(p, c)| (p.parse().unwrap(), c.to_owned())).collect()
@@ -68,11 +93,11 @@ impl Dir {
         let second = self.write("2", second);
         let again = self.write("window", &format!("#!/bin/sh\nexec {WINDOW} \"$@\" --script {second}\n"));
         std::fs::set_permissions(&again, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut w = Command::new(WINDOW)
-            .args(["--offscreen", "--local-only", "--recover", &again, "--script", &first])
-            .stdin(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut w = self.start(
+            Command::new(WINDOW)
+                .args(["--offscreen", "--local-only", "--recover", &again, "--script", &first])
+                .stdin(Stdio::null()),
+        );
         if from_outside {
             std::thread::sleep(Duration::from_millis(2500));
             assert!(Command::new("kill").args(["-ABRT", &w.id().to_string()]).status().unwrap().success());
@@ -170,12 +195,12 @@ fn the_next_window_owns_the_profile() {
     for round in 0..4 {
         let mut owners = Vec::new();
         // Without a program of the shell in between, which would take time.
-        let mut w = Command::new(WINDOW)
-            .args(["--offscreen", "--local-only", "--profile", profile.to_str().unwrap(), "--recover", WINDOW, "--script", &script])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut w = dir.start(
+            Command::new(WINDOW)
+                .args(["--offscreen", "--local-only", "--profile", profile.to_str().unwrap(), "--recover", WINDOW, "--script", &script])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null()),
+        );
         let start = Instant::now();
         let mut seen = Vec::new();
         // Between two programs `ps` may show neither.
@@ -202,11 +227,11 @@ fn the_next_window_owns_the_profile() {
 fn idle_window(dir: &Dir) -> Child {
     dir.page("a", "a");
     let script = dir.write("script", "open DIR/a.html\nwait-loaded\nwait 1500\nnew-tab DIR/a.html?2\nwait-loaded\nwait 500\nexpect-tabs 2\nwait 1500");
-    Command::new(WINDOW)
-        .args(["--offscreen", "--local-only", "--recover", "/nowhere", "--script", &script])
-        .stdin(Stdio::null())
-        .spawn()
-        .unwrap()
+    dir.start(
+        Command::new(WINDOW)
+            .args(["--offscreen", "--local-only", "--recover", "/nowhere", "--script", &script])
+            .stdin(Stdio::null()),
+    )
 }
 
 fn watcher_of(dir: &Dir) -> u32 {
