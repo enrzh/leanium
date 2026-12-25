@@ -210,6 +210,23 @@ fn code_of(doc: &Document, node: NodeId, base: &Url) -> Option<Url> {
     crate::session::code_in(base, src)
 }
 
+/// Whether a `blob:` URL has the origin of the document that has it. A worker
+/// from a `data:` URL has one of its own, and so has what it makes, but the
+/// document knows its URLs too.
+fn is_blob_of(url: &Url, by: &PageSecurity) -> bool {
+    // One without an origin has nothing to give away.
+    by.origin().is_opaque() || Url::parse(url.path()).is_ok_and(|made| Origin::of(&made) == *by.origin())
+}
+
+/// The same sandbox for a document that must not have the origin of anyone. All
+/// that asks for an origin, for script, cookies and requests, goes by that.
+fn without_origin(sandbox: Option<&str>) -> String {
+    const ALL: &str = "allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals \
+        allow-top-navigation allow-top-navigation-by-user-activation allow-downloads allow-pointer-lock allow-presentation";
+    let left = sandbox.unwrap_or(ALL).split_ascii_whitespace().filter(|t| !t.eq_ignore_ascii_case("allow-same-origin"));
+    left.collect::<Vec<_>>().join(" ")
+}
+
 fn source_of(doc: &Document, node: NodeId) -> u64 {
     let mut h = DefaultHasher::new();
     (doc.attr(node, a::SRC), doc.attr_by_name(node, "srcdoc")).hash(&mut h);
@@ -384,12 +401,16 @@ impl Frames {
     }
 
     pub fn embedding(&self, doc: &Document, node: NodeId, page: &PageSecurity) -> Embedding {
+        self.embedding_in(doc, node, page, doc.attr_by_name(node, "sandbox"))
+    }
+
+    fn embedding_in(&self, doc: &Document, node: NodeId, page: &PageSecurity, sandbox: Option<&str>) -> Embedding {
         let attr = |name| doc.attr_by_name(node, name);
         let src = || {
             let src = attr("src").filter(|_| attr("srcdoc").is_none())?;
             page.base(doc).join(src).ok()
         };
-        Embedding::new(page, attr("sandbox")).with_fullscreen(attr("allow"), attr("allowfullscreen").is_some(), src)
+        Embedding::new(page, sandbox).with_fullscreen(attr("allow"), attr("allowfullscreen").is_some(), src)
     }
 
     fn set_at(&self, node: NodeId) -> Option<u64> {
@@ -399,8 +420,13 @@ impl Frames {
     /// What a frame is to show, under what its element and the document allow
     /// at this moment. Whoever asks for it, nothing is shown but through here.
     fn target(&self, doc: &Document, node: NodeId, page: &PageSecurity, wish: Wish) -> Target {
-        let embedding = self.embedding(doc, node, page);
         let Wish { to, inline, maker, step, .. } = wish;
+        let sandbox = doc.attr_by_name(node, "sandbox");
+        let by = maker.as_deref().unwrap_or(page);
+        let embedding = match inline.as_deref() {
+            Some(Inline::Blob(url, _)) if !is_blob_of(url, by) => self.embedding_in(doc, node, page, Some(&without_origin(sandbox))),
+            _ => self.embedding(doc, node, page),
+        };
         let admits = |url: &Url| match &maker {
             // Where others lead the frame is not for this document to know.
             Some(by) if by.origin() != page.origin() => self.embedding(doc, node, &page.silent()).admits_blob(url),

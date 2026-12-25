@@ -376,3 +376,39 @@ fn blobs_of_others_stay_closed() {
         assert_eq!(p.eval("heard.some((h) => h.includes('blob'))"), "false");
     });
 }
+
+/// A worker from a `data:` URL has an origin of its own, and so has what it
+/// makes, whoever shows that. Others have the origin of their document.
+#[test]
+fn a_blob_has_the_origin_of_the_worker_that_made_it() {
+    let made = "<script>const got = (f) => { try { return f() } catch (e) { return e.name } };
+        const cookie = got(() => { document.cookie = 'k=1'; return document.cookie });
+        top.postMessage(['made', origin, got(() => top.document.URL), cookie].join(' '), '*');
+        fetch('http://HOST/data').then(() => 'read', () => 'refused').then((t) => top.postMessage('made fetch ' + t, '*'))</script>";
+    for host in ["a.test", "b.test"] {
+        // The text of a script must not end the one it is in.
+        let make = format!("postMessage(URL.createObjectURL(new Blob([{:?}], {{ type: 'text/html' }})))", made.replace("HOST", host));
+        let worker = |url: &str| format!("self.w = new Worker({url}); w.onmessage = (e) => {{ GO }}; 0").replace("CODE", &format!("{make:?}"));
+        let opaque = worker("'data:text/javascript,' + encodeURIComponent(CODE)");
+        let own = worker("URL.createObjectURL(new Blob([CODE], { type: 'text/javascript' }))");
+        let (client, _) = serve(&framed(&format!("src=http://{host}/old")));
+        visit(&client, |p| {
+            p.until("heard.length", "1");
+            p.say(&opaque.replace("GO", "location = e.data"));
+            p.until("heard.at(-1)", "null made fetch refused");
+            let first = p.eval("heard.at(-2)");
+            assert!(first.starts_with("null made null SecurityError") && !first.contains("k=1"), "{host}: {first}");
+            p.eval("heard.length = 0; f.src = f.src + '?again'; 0");
+            p.until("heard.length", "1");
+            p.say(&own.replace("GO", "location = e.data"));
+            p.until("heard.at(-1)", &format!("http://{host} made fetch read"));
+        });
+    }
+    // The page shows it itself.
+    let make = format!("postMessage(URL.createObjectURL(new Blob([{made:?}], {{ type: 'text/html' }})))");
+    let (client, _) = serve(&framed(""));
+    visit(&client, |p| {
+        p.eval(&format!("var w = new Worker('data:text/javascript,' + encodeURIComponent({make:?})); w.onmessage = (e) => {{ f.src = e.data }}; 0"));
+        p.until("heard[0]?.split(' ').slice(0, 4).join(' ') ?? ''", "null made null SecurityError");
+    });
+}
