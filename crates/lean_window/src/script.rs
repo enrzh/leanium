@@ -10,6 +10,7 @@
 //! | `background-tab URL` | opens a URL in a background tab |
 //! | `tab N` | shows tab N, counted from 1 |
 //! | `close-tab` | closes the active tab |
+//! | `close-window` | closes the window as the user does, which ends the script unless a page holds it back |
 //! | `freeze-tabs`, `discard-tabs` | does that with all background tabs that allow it (within 2 s) |
 //! | `expect-tab N STATE` | fails unless tab N is `active`, `hidden`, `frozen` or `discarded` |
 //! | `wait-loaded` | waits until the page is loaded and painted (60 s at most) |
@@ -73,6 +74,7 @@ pub enum Command {
     BackgroundTab(String),
     Tab(usize),
     CloseTab,
+    CloseWindow,
     Retire(TabState),
     ExpectTab(usize, String),
     WaitLoaded,
@@ -144,6 +146,7 @@ fn parse_line(line: &str) -> Option<Command> {
         "background-tab" => Command::BackgroundTab(text()?),
         "tab" => Command::Tab(rest.parse().ok().filter(|n| *n > 0)?),
         "close-tab" => Command::CloseTab,
+        "close-window" => Command::CloseWindow,
         "freeze-tabs" => Command::Retire(TabState::Frozen),
         "discard-tabs" => Command::Retire(TabState::Discarded),
         "expect-tab" => {
@@ -308,7 +311,7 @@ impl Runner {
                 if let Command::Resize(w, h) = command {
                     return Ok(Step::Resize(w, h));
                 }
-                if command == Command::Quit {
+                if command == Command::Quit || command == Command::CloseWindow && b.may_close(now) {
                     return Ok(Step::Done);
                 }
                 self.start(b, &command, now)
@@ -460,6 +463,7 @@ impl Runner {
             | Command::Screenshot(_)
             | Command::Resize(..)
             | Command::DragSize(_)
+            | Command::CloseWindow
             | Command::Quit => {}
         }
         Ok(())

@@ -33,6 +33,10 @@ pub fn run(
     loop {
         let now = Instant::now();
         browser.update(now);
+        // All pages have agreed to the window being closed.
+        if browser.wants_quit() {
+            return Ok(());
+        }
         if browser.needs_frame() && now >= frame_due {
             pixels.resize(size.0 as usize * size.1 as usize, 0);
             browser.draw(&mut pixels, now);
