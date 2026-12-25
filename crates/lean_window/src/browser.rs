@@ -44,6 +44,8 @@ use crate::tiles::TILE;
 use crate::ui::{self, Toolbar, Zone};
 use crate::urlbar::{interpret, LineEdit, Motion};
 
+mod dialogs;
+
 /// After this long without movement, tiles outside the view are dropped.
 const TIDY_DELAY: Duration = Duration::from_secs(2);
 /// A key that is held down is heard of again before that.
@@ -198,6 +200,8 @@ struct Live {
     link: Option<String>,
     overlay: Overlay,
     popup: Option<Popup>,
+    /// The script waits for an answer to this.
+    dialog: Option<Box<dialogs::Asked>>,
     /// The entry of the list that Enter chooses, and the first one in sight.
     marked: (usize, usize),
 }
@@ -1422,6 +1426,8 @@ impl Browser {
         if index == self.active {
             self.leave_fullscreen();
         }
+        // The user, or the page, is on the way elsewhere.
+        self.dismiss_dialog(index);
         let viewport = self.viewport();
         let visible = index == self.active;
         let Some(t) = self.tabs.get_mut(index) else {
@@ -2115,6 +2121,7 @@ impl Browser {
                 }
             }
             PageEvent::Update(command, update) => self.on_update(index, from_loading, command, update, now),
+            PageEvent::Dialog(question) => self.on_dialog(index, id, *question),
             PageEvent::LinkRect(r) => self.found_link = Some(r),
             PageEvent::Frozen(frozen) if !active && !from_loading => {
                 t.frozen = frozen;
@@ -2603,6 +2610,14 @@ impl Browser {
             self.hover = zone;
             self.toolbar_dirty = true;
         }
+        if self.asked().is_some() {
+            // The page does not get to know.
+            self.hover_at = None;
+            if let Some(s) = self.shown_mut() {
+                (s.live.cursor, s.live.link) = (None, None);
+            }
+            return;
+        }
         if self.point_at_bars(Instant::now()) {
             return;
         }
@@ -2683,6 +2698,12 @@ impl Browser {
         if self.tab().is_some_and(Tab::waits) {
             if button == 0 {
                 self.wake(now);
+            }
+            return;
+        }
+        if self.asked().is_some() {
+            if button == 0 {
+                self.click_dialog();
             }
             return;
         }
@@ -2869,6 +2890,9 @@ impl Browser {
 
     fn wheel(&mut self, delta: (f32, f32), notched: bool, now: Instant) {
         self.input_at.get_or_insert(now);
+        if self.asked().is_some() {
+            return;
+        }
         if self.shown().is_some_and(|s| s.live.popup.is_some()) {
             return self.mark(if delta.1 > 0.0 { 1 } else { -1 });
         }
@@ -3011,6 +3035,8 @@ impl Browser {
             self.find_key(key, mods, now);
         } else if self.focused {
             self.edit_key(key, mods, now);
+        } else if self.asked().is_some() {
+            self.dialog_key(key, mods, again);
         } else {
             self.page_key(key, mods, now);
         }
@@ -3067,7 +3093,7 @@ impl Browser {
 
     /// Whether typed text goes into a field, so that an input method is of use.
     pub fn takes_text(&self) -> bool {
-        self.in_field() || self.shown().is_some_and(|s| s.live.listens.editing)
+        self.in_field() || self.asked().is_some_and(|a| a.takes_text()) || self.shown().is_some_and(|s| s.live.listens.editing)
     }
 
     /// Where the caret is in the window (CSS px), for the list of an input
@@ -3102,6 +3128,12 @@ impl Browser {
     }
 
     fn send_text(&mut self, text: &str, caret: Option<usize>, done: bool, now: Instant) {
+        if !self.focused && !self.finds() && self.asked().is_some() {
+            if done {
+                self.dialog_text(text);
+            }
+            return;
+        }
         // The end of it may come by itself, without any key.
         let before = text == self.preedit || self.composed_before.iter().any(|b| b == text);
         let acts = !text.is_empty() && !before && !self.is_escaping(true, now);
@@ -3439,6 +3471,7 @@ impl Browser {
                 above.push(Above::new((px(r.x), px(r.y)), pixels, size.0));
             }
         }
+        above.extend(self.dialog_picture());
         if let Some((x, y)) = self.list_at().filter(|_| self.listing) {
             let (pixels, size) = self.toolbar.downloads(&self.downloads.rows(), self.scale);
             above.push(Above::new((px(x), px(y)), pixels, size.0));
@@ -3508,6 +3541,7 @@ impl Browser {
         gpu.resize(w, h);
         let plain = !self.panel_on
             && !self.listing
+            && self.asked().is_none()
             && self.popup_rect().is_none()
             && !self.toolbar_dirty
             && gpu.has_toolbar()

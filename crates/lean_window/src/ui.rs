@@ -24,7 +24,7 @@ pub const HEIGHT: f32 = TABS + TOOLBAR;
 /// Height of an entry in the list of a `<select>`.
 pub const ROW: f32 = 22.0;
 
-const TEXT: f32 = 13.0;
+pub(crate) const TEXT: f32 = 13.0;
 const TAB_MAX: f32 = 220.0;
 const NEW_TAB: f32 = 34.0;
 /// Width of a button of the toolbar.
@@ -32,11 +32,11 @@ pub(crate) const BUTTON: f32 = 32.0;
 const URL_X: f32 = 8.0 + 3.0 * BUTTON + 8.0;
 
 const STRIP: Color = Color::rgb(222, 225, 230);
-const SURFACE: Color = Color::rgb(255, 255, 255);
-const FIELD: Color = Color::rgb(241, 243, 244);
-const INK: Color = Color::rgb(32, 33, 36);
-const FAINT: Color = Color::rgb(150, 153, 158);
-const ACCENT: Color = Color::rgb(26, 115, 232);
+pub(crate) const SURFACE: Color = Color::rgb(255, 255, 255);
+pub(crate) const FIELD: Color = Color::rgb(241, 243, 244);
+pub(crate) const INK: Color = Color::rgb(32, 33, 36);
+pub(crate) const FAINT: Color = Color::rgb(150, 153, 158);
+pub(crate) const ACCENT: Color = Color::rgb(26, 115, 232);
 const HOVER: Color = Color::rgba(0, 0, 0, 20);
 
 const ESCAPE: &str = "fills the screen. Press Esc to leave.";
@@ -240,7 +240,7 @@ impl Toolbar {
         self.size
     }
 
-    fn width_of(&self, text: &str) -> f32 {
+    pub(crate) fn width_of(&self, text: &str) -> f32 {
         self.fonts
             .shape(text, &self.request, TEXT)
             .iter()
@@ -248,7 +248,7 @@ impl Toolbar {
             .sum()
     }
 
-    fn text(
+    pub(crate) fn text(
         &self,
         list: &mut DisplayList,
         text: &str,
@@ -266,7 +266,7 @@ impl Toolbar {
         }
     }
 
-    fn centered(&self, list: &mut DisplayList, text: &str, size: f32, r: Rect, color: Color) {
+    pub(crate) fn centered(&self, list: &mut DisplayList, text: &str, size: f32, r: Rect, color: Color) {
         let w: f32 = self
             .fonts
             .shape(text, &self.request, size)
@@ -441,7 +441,7 @@ impl Toolbar {
 
     /// The end of a host, as much as there is room for: that is what says who
     /// it belongs to.
-    fn end_of(&self, host: &str, room: f32) -> String {
+    pub(crate) fn end_of(&self, host: &str, room: f32) -> String {
         if self.width_of(host) <= room {
             return host.to_owned();
         }
@@ -531,6 +531,15 @@ impl Toolbar {
         self.text(&mut l, "Open folder", TEXT, 12.0, height - 16.0, ACCENT);
         let (w, h) = ((width * scale).ceil() as u32, (height * scale).ceil() as u32);
         match render(&l, &self.images, &self.fonts, w, h, scale, Color::TRANSPARENT) {
+            Ok(p) => (to_argb(p.data()), (w, h)),
+            Err(_) => (PageVec::new(), (0, 0)),
+        }
+    }
+
+    /// The pixels of a list that is `width` by `height` CSS px.
+    pub(crate) fn picture(&self, l: &DisplayList, width: f32, height: f32, scale: f32) -> (PageVec<u32>, (u32, u32)) {
+        let (w, h) = ((width * scale).ceil() as u32, (height * scale).ceil() as u32);
+        match render(l, &self.images, &self.fonts, w, h, scale, Color::TRANSPARENT) {
             Ok(p) => (to_argb(p.data()), (w, h)),
             Err(_) => (PageVec::new(), (0, 0)),
         }
