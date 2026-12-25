@@ -466,6 +466,9 @@ pub struct Tree {
     pub bars: f32,
     /// The top layer, topmost last.
     pub tops: Vec<Top>,
+    /// Bytes of text that the style made since the page was built as a whole,
+    /// also for boxes that are gone.
+    pub made: usize,
     /// The tracks of grid containers, by box.
     pub grids: HashMap<u32, Rc<Tracks>>,
     /// What subgrids take from the grids around them, by box.

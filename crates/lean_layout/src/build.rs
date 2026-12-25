@@ -35,10 +35,6 @@ const MAX_DEPTH: usize = 512;
 /// counters and markers. The rest is cut off. A rule can put a long text
 /// into each of very many elements. A million numbered lines take 7 MB.
 pub const MAX_MADE: usize = if cfg!(test) { 256 << 10 } else { 16 << 20 };
-/// What was there before an update stays in the list of texts. If that has got
-/// this long, an element with much text from the style is not built alone.
-const MAX_LEFT: usize = 4 * MAX_MADE;
-const MUCH_MADE: usize = 64 << 10;
 /// The most bytes of all text, whose places are kept in 32 bits. More is not
 /// shown.
 const MAX_TEXT: usize = u32::MAX as usize / 2;
@@ -255,9 +251,11 @@ struct Builder<'a> {
     /// Where the current generated text belongs, and how many counters it has
     /// shown already.
     place: (u64, usize),
-    /// Bytes of text that the style made, and of all text.
+    /// Bytes of text that the style made, see [`Tree::made`], and of all text.
     made: usize,
     texts_len: usize,
+    /// Text from the style was asked for.
+    took: bool,
     /// Only one element is built.
     part: bool,
     /// With `part`, what [`Part`] says.
@@ -410,6 +408,7 @@ impl<'a> Builder<'a> {
             place: (0, 0),
             made: 0,
             texts_len: 0,
+            took: false,
             part: false,
             numbers: None,
             texts: None,
@@ -454,7 +453,7 @@ pub fn build_part(
     b.part = true;
     (b.numbers, b.texts) = (Some(p.numbers), Some(p.texts));
     b.tree = std::mem::take(p.tree);
-    b.texts_len = b.tree.text.len();
+    (b.made, b.texts_len) = (b.tree.made.min(MAX_MADE), b.tree.text.len());
     b.styles = std::mem::take(p.styles);
     b.derived = std::mem::take(p.derived);
     b.known = std::mem::take(p.known);
@@ -497,7 +496,10 @@ pub fn build_part(
     b.run(1);
     find_leads(&mut b.tree, &mut b.styles, &b.heads);
     b.entangled |= b.shown.odd_quotes || !b.quotes.is_empty();
-    b.entangled |= b.made > MUCH_MADE && b.texts_len > MAX_LEFT;
+    // Something may be cut off, although much of the rest is gone by now. A
+    // new page counts from the start.
+    b.entangled |= b.took && b.made == MAX_MADE;
+    b.tree.made = b.made;
     let mut ok = !b.entangled && b.ctx.len() == 1;
     if p.atomic {
         let text = b.ctx.first().and_then(|c| c.buf.as_ref());
@@ -566,6 +568,7 @@ pub fn build(
     crate::trims::find_trims(&mut b.tree, &b.styles);
     find_leads(&mut b.tree, &mut b.styles, &b.heads);
     b.shown.odd_quotes |= !b.quotes.is_empty();
+    b.tree.made = b.made;
     let mut images = HashMap::new();
     style_images(&b.styles, b.images, &mut images);
     Built {
@@ -2312,6 +2315,7 @@ impl<'a> Builder<'a> {
     fn take(&mut self, text: &str) -> usize {
         let n = cut(text, MAX_MADE - self.made);
         self.made += n;
+        self.took = true;
         n
     }
 

@@ -742,3 +742,32 @@ fn stand_ins_behind_a_thousand_tracks() {
                 <b id=x style='grid-column:-2'></b></div>";
     assert_eq!(page(html).rect("x").x, 1_499.0 * 7.0);
 }
+
+/// Updates add up: what they leave behind is only gone with a new page.
+#[test]
+fn text_from_the_style_in_many_updates() {
+    let long = "abc ".repeat(12_000);
+    let items = "<p>x</p>".repeat(60);
+    let mut live = Live::new(&format!(
+        "<style>.a::before{{content:'{long}'}}</style><div>{items}</div>"
+    ));
+    let all = live.doc.descendants(live.doc.root());
+    let all: Vec<NodeId> = all.filter(|n| live.doc.tag_name(*n) == Some("p")).collect();
+    let set = |live: &mut Live, p: NodeId, class: &str| {
+        live.change(|doc| {
+            let c = StyleChange::attribute(doc, p, "class");
+            doc.set_attr(p, "class", class).unwrap();
+            vec![c]
+        });
+        assert!(live.page.tree.text.len() < 2 * MAX_MADE + 1_000);
+        assert!(live.page.tree.made <= MAX_MADE);
+    };
+    // The same one again and again is always whole.
+    for i in 0..40 {
+        set(&mut live, all[0], ["a", ""][i % 2]);
+        assert_eq!(live.difference(), None, "{i}");
+    }
+    for p in all {
+        set(&mut live, p, "a");
+    }
+}
