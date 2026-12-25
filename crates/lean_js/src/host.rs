@@ -708,7 +708,8 @@ pub trait JsHost {
 
     /// A worker needs a script: the one it consists of, one it imports, or a
     /// module. Return `Ok(())` if the request is allowed (`worker-src` of the
-    /// content policy, and `script-src` for what it imports) and has been
+    /// content policy, `script-src` for what it imports, and `connect-src` for
+    /// [`JsonImport`](crate::WorkerScriptKind::JsonImport)) and has been
     /// started, and answer it later with
     /// [`JsRuntime::complete_worker_script`](crate::JsRuntime::complete_worker_script),
     /// or return why not.
