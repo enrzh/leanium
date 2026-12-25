@@ -447,6 +447,19 @@ impl Plan {
         }
         if let Some(r) = usual {
             let l = Rc::make_mut(&mut new.layout);
+            // Automatic margins would take the room that it is aligned in.
+            let margins = [
+                [&mut l.margin_left, &mut l.margin_right],
+                [&mut l.margin_top, &mut l.margin_bottom],
+            ];
+            for (a, margins) in align.iter().zip(margins) {
+                if spans.is_none() && *a != Align::AnchorCenter {
+                    continue;
+                }
+                for v in margins.into_iter().filter(|v| **v == LengthOrAuto::Auto) {
+                    *v = LengthOrAuto::Length(LengthPercentage::ZERO);
+                }
+            }
             let axes = [
                 (&mut l.left, &mut l.right, r.x, r.width, room.x, room.width),
                 (

@@ -240,6 +240,17 @@ fn the_middle_of_anchors() {
 }
 
 #[test]
+fn automatic_margins_are_nothing_next_to_anchors() {
+    let p = two("", "position-area:bottom right;margin:auto");
+    at(&p, "b", [140.0, 120.0, 10.0, 10.0]);
+    let own = "justify-self:anchor-center;margin:auto;left:0;right:0;top:0";
+    at(&two("", own), "b", [115.0, 0.0, 10.0, 10.0]);
+    // Without that anchor they are what they always were.
+    let own = "position-anchor:--none;position-area:bottom;margin:auto;inset:0";
+    at(&two("", own), "b", [195.0, 145.0, 10.0, 10.0]);
+}
+
+#[test]
 fn anchors_with_vertical_lines() {
     for mode in ["vertical-rl", "vertical-lr", "sideways-lr"] {
         let around = format!("writing-mode:{mode}");
