@@ -1400,22 +1400,32 @@ impl Document {
         }
     }
 
-    /// Gives `to` the prefixes and unusual namespaces of `from`, a node of
-    /// `doc` or, if that is `None`, of this document.
-    pub(crate) fn copy_names(&mut self, doc: Option<&Document>, from: NodeId, to: NodeId) {
-        let source = doc.unwrap_or(self);
+    /// Gives `to` the prefixes and unusual namespaces of `from`, a node of this
+    /// document or of `other`. That comes with the names that were looked up so
+    /// far, because the URL of a namespace may be long and used often.
+    pub(crate) fn copy_names(
+        &mut self,
+        other: Option<(&Document, &mut HashMap<Atom, Atom>)>,
+        from: NodeId,
+        to: NodeId,
+    ) {
+        let source = other.as_ref().map_or(&*self, |o| o.0);
         if source.node(from).flags & NAMED == 0 {
             return;
         }
         let names = std::iter::once(Atom::EMPTY).chain(source.attrs(from).map(|a| a.name));
-        let found: Vec<[String; 3]> = names
+        let mut found: Vec<[Atom; 3]> = names
             .filter_map(|n| {
                 let rare = source.names.get(&(from, n))?;
-                Some([n, rare.prefix, rare.uri].map(|a| source.atom_str(a).to_owned()))
+                Some([n, rare.prefix, rare.uri])
             })
             .collect();
+        if let Some((source, known)) = other {
+            for a in found.iter_mut().flatten() {
+                *a = *known.entry(*a).or_insert_with(|| self.intern(source.atom_str(*a)));
+            }
+        }
         for [name, prefix, uri] in found {
-            let [name, prefix, uri] = [name, prefix, uri].map(|s| self.intern(&s));
             self.names.insert((to, name), RareName { prefix, uri });
         }
         self.node_mut(to).flags |= NAMED;

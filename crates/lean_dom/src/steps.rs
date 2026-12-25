@@ -98,8 +98,24 @@ mod tests {
     fn a_long_namespace_is_read_once() {
         let uri = "u".repeat(200_000);
         let items = "<b/><c p:x='' p:y=''/>".repeat(2_000);
-        let (n, doc) = steps(|| xml(&format!("<a xmlns='{uri}' xmlns:p='{uri}'>{items}</a>")));
-        assert_eq!(doc.namespace_uri(first(&doc, "b")), Some(&uri[..]));
-        assert!(n < 200_000, "{n}");
+        let text = format!("<a xmlns='{uri}' xmlns:p='{uri}'>{items}</a>");
+        let (parsed, mut doc) = steps(|| xml(&text));
+        let a = first(&doc, "a");
+        let (cloned, _) = steps(|| doc.clone_node(a, true));
+        let mut other = Document::new();
+        let (imported, copy) = steps(|| other.import_node(&doc, a, true));
+        let c = other.last_child(copy).unwrap();
+        let x = other.attrs(c).next().unwrap();
+        for found in [
+            doc.namespace_uri(first(&doc, "b")),
+            other.namespace_uri(c),
+            other.attr_namespace_uri(c, x.namespace, x.name),
+        ] {
+            assert!(found == Some(&uri[..]));
+        }
+        // To read it once is 25,000.
+        for n in [parsed, cloned, imported] {
+            assert!(n < 200_000, "{n}");
+        }
     }
 }

@@ -1084,6 +1084,7 @@ impl Document {
         adopt: bool,
     ) -> Vec<(NodeId, NodeId)> {
         let mut pairs = Vec::new();
+        let mut names = HashMap::new();
         // Node, new parent, and whether to go into it.
         let mut stack = vec![(node, None, deep)];
         while let Some((src, parent, deep)) = stack.pop() {
@@ -1094,7 +1095,7 @@ impl Document {
                     let copy = self.create_element_ns(n.ns, tag);
                     let attrs = from.attrs(src).map(|a| (a.namespace, a.name, a.value));
                     self.init_attrs(copy, attrs, |doc, name| doc.intern(from.atom_str(name)));
-                    self.copy_names(Some(from), src, copy);
+                    self.copy_names(Some((from, &mut names)), src, copy);
                     if from.is_integration_point(src) {
                         self.mark_integration_point(copy);
                     }
