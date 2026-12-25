@@ -18,7 +18,7 @@ use lean_style::Url;
 use crate::bars::Bar;
 use crate::download::Save;
 use crate::options::Viewport;
-use crate::security::Embedding;
+use crate::security::{Embedding, PageSecurity};
 use crate::session::{Cancel, Command, FullscreenAsk, FullscreenName, Key, Mods, Navigation, Popup};
 
 /// News kept until the document around takes them.
@@ -51,6 +51,8 @@ pub(crate) enum Step {
 pub(crate) struct Wish {
     pub to: Navigation,
     pub inline: Option<Arc<Inline>>,
+    /// See [`Target::maker`].
+    pub maker: Option<Arc<PageSecurity>>,
     pub step: Step,
     /// When, see [`Group::tick`].
     pub at: u64,
@@ -65,7 +67,12 @@ pub(crate) struct Target {
     pub to: Navigation,
     /// The document, instead of what is at the URL.
     pub inline: Option<Arc<Inline>>,
+    /// The document that has made `inline`, if that is not the one around the
+    /// frame: a document has led itself to a `blob:` URL of its own. What is
+    /// there has the origin and the policies of this one.
+    pub maker: Option<Arc<PageSecurity>>,
     pub step: Step,
+    /// With a maker, it is by that.
     pub embedding: Embedding,
 }
 
@@ -540,7 +547,7 @@ mod tests {
         let page = crate::security::PageSecurity::new(&Url::parse("http://a.test/").unwrap(), &[], None);
         let go = |url: &str| {
             let embedding = Embedding::new(&page, None);
-            mail.order(Order::Go(Box::new(Target { to: Navigation::to(url), inline: None, step: Step::New, embedding })));
+            mail.order(Order::Go(Box::new(Target { to: Navigation::to(url), inline: None, maker: None, step: Step::New, embedding })));
         };
         let request = mail.begin_request();
         go("http://a.test/1");
@@ -570,7 +577,7 @@ mod tests {
         let page = crate::security::PageSecurity::new(&Url::parse("http://a.test/").unwrap(), &[], None);
         let go = || {
             let embedding = Embedding::new(&page, None);
-            mail.order(Order::Go(Box::new(Target { to: Navigation::to("http://a.test/"), inline: None, step: Step::New, embedding })));
+            mail.order(Order::Go(Box::new(Target { to: Navigation::to("http://a.test/"), inline: None, maker: None, step: Step::New, embedding })));
         };
         let nothing = || Ok(crate::session::Reply::Nothing);
         let (first, request) = mail.ask().unwrap();

@@ -20,8 +20,9 @@ const OBEYS: &str = "<script>const tell = (t) => top.postMessage(location.pathna
     onmessage = (e) => { try { eval(e.data) } catch (x) { tell('threw ' + x) } }; tell('here')</script>";
 const HEAR: &str = "<script>const heard = []; onmessage = (e) => heard.push(e.origin + ' ' + e.data)</script>";
 
-/// Serves `page` at `/`, something that may not be framed at `/refuses`, and a
-/// document that [`OBEYS`] at any other path.
+/// Serves `page` at `/`, something that may not be framed at `/refuses`, a
+/// document that may not connect to anything at `/strict`, and one that
+/// [`OBEYS`] at any other path, as that does too.
 fn serve(page: &str) -> (Arc<Client>, Asked) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -44,6 +45,7 @@ fn serve(page: &str) -> (Arc<Client>, Asked) {
                 log.lock().unwrap().push(format!("{}{path}", host.map_or("", |h| h.1.trim())));
                 let (status, extra, body) = match path.as_str() {
                     "/" => ("200 OK", "", page.as_str()),
+                    "/strict" => ("200 OK", "content-security-policy: connect-src 'none'\r\n", OBEYS),
                     "/refuses" => ("200 OK", "x-frame-options: DENY\r\n", OBEYS),
                     _ => ("200 OK", "", OBEYS),
                 };
@@ -286,4 +288,91 @@ fn nobody_waits_for_letters_to_a_frame_that_failed() {
     PageLoader::with_client(client).load("http://a.test/", &options).unwrap();
     assert!(asked.lock().unwrap().iter().any(|u| u == "b.test/refuses"));
     assert!(began.elapsed() < Duration::from_secs(8), "{:?}", began.elapsed());
+}
+
+// ----- blobs -----
+
+/// What a frame makes for itself. It obeys too, and tells whose it is and
+/// whether the page is within its reach.
+const MADE: &str = "<script>const tell = (t) => top.postMessage('blob ' + t, '*');
+    onmessage = (e) => { try { eval(e.data) } catch (x) { tell('threw ' + x) } };
+    let reach; try { reach = top.document.URL } catch (e) { reach = e.name }
+    tell([origin, location.protocol, reach].join(' '))</script>";
+
+/// Leads the document it runs in to a blob with this text.
+fn to_blob(text: &str) -> String {
+    format!("location = URL.createObjectURL(new Blob([{text:?}], {{ type: 'text/html' }}))")
+}
+
+/// By the standard, the document has the origin of the one that has made the
+/// URL, and not that of the page around the frame. It can be loaded again as
+/// long as it is in the history.
+#[test]
+fn a_frame_leads_itself_to_its_own_blob() {
+    let boxed = "sandbox=allow-scripts";
+    for (attrs, host, origin, reach) in [
+        ("", "b.test", "http://b.test", "SecurityError"),
+        ("", "a.test", "http://a.test", "http://a.test/"),
+        (boxed, "b.test", "null", "SecurityError"),
+        (boxed, "a.test", "null", "SecurityError"),
+    ] {
+        let (client, _) = serve(&framed(&format!("{attrs} src=http://{host}/old")));
+        visit(&client, |p| {
+            p.until("heard.join(';')", &format!("{origin} /old here"));
+            let made = format!("{origin} blob {origin} blob: {reach}");
+            p.say(&to_blob(MADE));
+            p.until("heard.at(-1)", &made);
+            assert_eq!(p.eval("f.contentDocument === null"), (reach == "SecurityError").to_string(), "{attrs} {host}");
+            p.eval("heard.length = 0; 0");
+            p.say("location.reload()");
+            p.until("heard.at(-1)", &made);
+            p.say(&format!("location = 'http://{host}/next'"));
+            p.until("heard.at(-1)", &format!("{origin} /next here"));
+            p.say("history.back()");
+            p.until("heard.at(-1)", &made);
+        });
+    }
+}
+
+/// The policies of the document that has made the blob hold in it, and so do
+/// those of the page about what is in its frames.
+#[test]
+fn a_blob_in_a_frame_escapes_no_policy() {
+    let made = MADE.replace("tell([", "fetch('http://b.test/secret').then(() => tell('got'), () => tell('refused')); tell([");
+    for (path, what) in [("/old", "got"), ("/strict", "refused")] {
+        let (client, asked) = serve(&framed(&format!("src=http://b.test{path}")));
+        visit(&client, |p| {
+            p.until("heard.join(';')", &format!("http://b.test {path} here"));
+            p.say(&to_blob(&made));
+            p.until("heard.at(-1)", &format!("http://b.test blob {what}"));
+            assert_eq!(asked.lock().unwrap().iter().any(|u| u == "b.test/secret"), what == "got", "{path}");
+        });
+    }
+    let policy = "<meta http-equiv=content-security-policy content='frame-src http:'>";
+    for host in ["a.test", "b.test"] {
+        let (client, _) = serve(&format!("{policy}{}", framed(&format!("src=http://{host}/old"))));
+        visit(&client, |p| {
+            p.until("heard.join(';')", &format!("http://{host} /old here"));
+            p.say(&to_blob(MADE));
+            p.live(500);
+            assert_eq!(p.eval("heard.join(';')"), format!("http://{host} /old here"));
+        });
+    }
+}
+
+/// Who knows the URL of a blob has not got it, nor can anyone be led to one of
+/// somebody else.
+#[test]
+fn blobs_of_others_stay_closed() {
+    let (client, _) = serve(&framed("src=http://b.test/old"));
+    visit(&client, |p| {
+        p.until("heard.length", "1");
+        p.eval(&format!("var url = URL.createObjectURL(new Blob([{MADE:?}], {{ type: 'text/html' }})); f.contentWindow.location = url; 0"));
+        p.live(300);
+        p.say("tell('is')");
+        p.until("heard.at(-1)", "http://b.test /old is");
+        p.eval("f.contentWindow.postMessage(`location = '${url}'`, '*'); 0");
+        p.live(500);
+        assert_eq!(p.eval("heard.some((h) => h.includes('blob'))"), "false");
+    });
 }

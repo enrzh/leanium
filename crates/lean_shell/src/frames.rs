@@ -400,9 +400,24 @@ impl Frames {
     /// at this moment. Whoever asks for it, nothing is shown but through here.
     fn target(&self, doc: &Document, node: NodeId, page: &PageSecurity, wish: Wish) -> Target {
         let embedding = self.embedding(doc, node, page);
-        let Wish { to, inline, step, .. } = wish;
-        let inline = inline.filter(|i| !matches!(&**i, Inline::Blob(url, _) if !embedding.admits_blob(url)));
-        Target { to, inline, step, embedding }
+        let Wish { to, inline, maker, step, .. } = wish;
+        let admits = |url: &Url| match &maker {
+            // Where others lead the frame is not for this document to know.
+            Some(by) if by.origin() != page.origin() => self.embedding(doc, node, &page.silent()).admits_blob(url),
+            _ => embedding.admits_blob(url),
+        };
+        let inline = inline.filter(|i| !matches!(&**i, Inline::Blob(url, _) if !admits(url)));
+        let maker = maker.filter(|_| inline.is_some());
+        let embedding = match &maker {
+            // In this frame, with its sandbox, but not of this document.
+            Some(by) => {
+                let mut own = Embedding::new(by, None);
+                own.framing = embedding.framing;
+                own
+            }
+            None => embedding,
+        };
+        Target { to, inline, maker, step, embedding }
     }
 
     /// What a `blob:` URL stands for.
@@ -437,7 +452,7 @@ impl Frames {
         };
         let to = Navigation { url: url.into(), initiator: Some(initiator), ..Navigation::default() };
         let at = self.list.iter().find(|f| f.node == node).map_or(0, |f| f.asked);
-        Some(Wish { to, inline: inline.map(Arc::new), step: Step::New, at, by: None })
+        Some(Wish { to, inline: inline.map(Arc::new), maker: None, step: Step::New, at, by: None })
     }
 
     /// Has a frame show something.
@@ -508,7 +523,7 @@ impl Frames {
     /// thread that waits for it.
     fn show(&mut self, index: usize, birth: Birth, state: State, target: Target) {
         let f = &mut self.list[index];
-        let guest = target.inline.is_some() && target.embedding.keeps_origin() && self.hosts.load(Ordering::Acquire);
+        let guest = target.inline.is_some() && target.maker.is_none() && target.embedding.keeps_origin() && self.hosts.load(Ordering::Acquire);
         birth.mail.set_near(guest);
         if guest {
             f.near = Some(Box::new(Near::inline(birth, state, target)));
@@ -561,7 +576,7 @@ impl Frames {
     fn adopt(&mut self, doc: &Document, node: NodeId, page: Arc<PageSecurity>, around: &PageSecurity) {
         let Some(index) = self.list.iter().position(|f| f.node == node && f.mail.is_none()) else { return };
         let to = Navigation { initiator: Some(around.as_initiator()), ..Navigation::to("about:blank") };
-        let target = Target { to, inline: None, step: Step::New, embedding: self.embedding(doc, node, around) };
+        let target = Target { to, inline: None, maker: None, step: Step::New, embedding: self.embedding(doc, node, around) };
         self.start(index, target, Some(page));
     }
 
@@ -843,13 +858,16 @@ impl Frames {
     /// Passes on that a document is led elsewhere. If it is the page itself,
     /// and this is its document, returns where.
     pub fn lead(&self, lead: Lead) -> Option<(Navigation, Step)> {
-        let Lead { whom, to, step, at, by } = lead;
+        let Lead { whom, to, step, at, by, made } = lead;
         let id = match whom {
             Whom::Window(id) => id,
             Whom::Within(_, node) => self.list.iter().find(|f| f.node == node)?.id,
         };
         if id != TOP {
-            self.seat.group.ask(id, Wish { to, inline: None, step, at, by });
+            // Without what it stands for, a `blob:` URL is one that cannot be
+            // loaded.
+            let (inline, maker) = made.and_then(|m| Some((m.inline?, m.maker))).unzip();
+            self.seat.group.ask(id, Wish { to, inline, maker, step, at, by });
         } else if self.seat.me == TOP {
             return Some((to, step));
         } else {
@@ -880,6 +898,8 @@ impl Frames {
 /// Gives those empty documents in a document a session that script has filled,
 /// by `document.write` or otherwise. `js` is the document around them.
 pub(crate) fn adopt_filled(services: &RefCell<Services>, js: &Js) {
+    let desk = js.windows().borrow().desk.clone();
+    windows::find_made(&desk, js);
     let empty = services.borrow_mut().frames.unlooked(js.ran());
     if empty.is_empty() {
         return;

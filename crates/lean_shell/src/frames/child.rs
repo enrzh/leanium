@@ -248,6 +248,8 @@ pub(super) struct State {
 
 /// Most entries of the history of a frame.
 const MAX_PAST: usize = 50;
+/// Most bytes in the blobs among them.
+const MAX_KEPT: usize = 32 << 20;
 
 /// An entry in the history of a frame.
 struct Entry {
@@ -255,6 +257,8 @@ struct Entry {
     number: u64,
     to: Navigation,
     inline: Option<Arc<Inline>>,
+    /// See [`Target::maker`].
+    maker: Option<Arc<PageSecurity>>,
     /// The document that it belongs to, by number, and which one of its
     /// entries it is. Entries of a document that is gone load it again.
     document: u32,
@@ -285,14 +289,14 @@ impl State {
         if let Step::To(number) = target.step {
             self.at = self.place(number).unwrap_or(self.at);
         }
-        let (to, inline, document) = (target.to.clone(), target.inline.clone(), self.next);
-        self.note(to, inline, document, 0, target.step != Step::New);
+        let (to, inline, maker) = (target.to.clone(), target.inline.clone(), target.maker.clone());
+        self.note(to, inline, maker, self.next, 0, target.step != Step::New);
     }
 
     /// There is another entry, after the current one or instead of it.
-    fn note(&mut self, to: Navigation, inline: Option<Arc<Inline>>, document: u32, state: u32, replace: bool) {
+    fn note(&mut self, to: Navigation, inline: Option<Arc<Inline>>, maker: Option<Arc<PageSecurity>>, document: u32, state: u32, replace: bool) {
         self.entries += 1;
-        let entry = Entry { number: self.entries, to, inline, document, state };
+        let entry = Entry { number: self.entries, to, inline, maker, document, state };
         if !replace || self.past.is_empty() {
             if !self.past.is_empty() {
                 self.at += 1;
@@ -305,6 +309,31 @@ impl State {
             }
         } else if let Some(e) = self.past.get_mut(self.at) {
             *e = entry;
+        }
+        self.slim();
+    }
+
+    /// Lets go of old blobs if there is too much in them: they count for no heap
+    /// of a script. What is gone cannot be loaded again, as if it was revoked.
+    fn slim(&mut self) {
+        let mut left = MAX_KEPT;
+        // Entries of one document have the same.
+        let mut last: Option<(*const Inline, bool)> = None;
+        for e in self.past.iter_mut().rev() {
+            let Some(inline) = &e.inline else { continue };
+            let Inline::Blob(_, data) = &**inline else { continue };
+            let blob = Arc::as_ptr(inline);
+            let stays = match last {
+                Some((known, stays)) if known == blob => stays,
+                _ => data.bytes.len() <= left,
+            };
+            if stays && last.is_none_or(|l| l.0 != blob) {
+                left -= data.bytes.len();
+            }
+            last = Some((blob, stays));
+            if !stays {
+                e.inline = None;
+            }
         }
     }
 }
@@ -572,8 +601,8 @@ impl Page {
 
     /// Wants to show something else. The document around has the last word: its
     /// element and policies may be others by now.
-    fn ask(&self, to: Navigation, inline: Option<Arc<Inline>>, step: Step) {
-        self.seat.group.ask(self.seat.me, Wish { to, inline, step, at: self.seat.group.tick(), by: Some(self.number) });
+    fn ask(&self, to: Navigation, inline: Option<Arc<Inline>>, maker: Option<Arc<PageSecurity>>, step: Step) {
+        self.seat.group.ask(self.seat.me, Wish { to, inline, maker, step, at: self.seat.group.tick(), by: Some(self.number) });
     }
 
     /// Does what is due. Returns when there is more to do, or what comes after
@@ -747,7 +776,7 @@ impl Page {
                         }
                     }
                     Update::Navigate { to, replace, .. } => {
-                        self.ask(to, None, if replace { Step::Same } else { Step::New });
+                        self.ask(to, None, None, if replace { Step::Same } else { Step::New });
                     }
                     Update::SameDocument { url, state: number, push } => {
                         let Some(now) = state.past.get(state.at) else { continue };
@@ -755,8 +784,8 @@ impl Page {
                         if let Some(by) = &mut to.initiator {
                             by.rewritten |= by.origin != *self.session.security().origin();
                         }
-                        let inline = now.inline.clone();
-                        state.note(to, inline, state.next, number, !push);
+                        let (inline, maker) = (now.inline.clone(), now.maker.clone());
+                        state.note(to, inline, maker, state.next, number, !push);
                     }
                     Update::Travel(by) => {
                         // Not beyond the first one: that is the history of the page.
@@ -765,7 +794,7 @@ impl Page {
                         if entry.document != state.next {
                             // Nothing is sent twice.
                             let target = Navigation { post: None, ..entry.to.clone() };
-                            self.ask(target, entry.inline.clone(), Step::To(entry.number));
+                            self.ask(target, entry.inline.clone(), entry.maker.clone(), Step::To(entry.number));
                             continue;
                         }
                         let travel = Command::Travel { url: entry.to.url.clone(), state: entry.state };
@@ -775,7 +804,7 @@ impl Page {
                     Update::Reload(_) => {
                         let Some(now) = state.past.get(state.at) else { continue };
                         let to = Navigation { cache_mode: lean_net::CacheMode::NoCache, ..now.to.clone() };
-                        self.ask(to, now.inline.clone(), Step::Same);
+                        self.ask(to, now.inline.clone(), now.maker.clone(), Step::Same);
                     }
                     Update::Hover { cursor, link } => self.mail.news(News::Hover(cursor, link)),
                     Update::Popup(popup) => {
@@ -938,7 +967,7 @@ mod tests {
 
     fn target(step: Step) -> Target {
         let page = PageSecurity::new(&lean_style::Url::parse("http://a.test/").unwrap(), &[], None);
-        Target { to: Navigation::to("http://a.test/"), inline: None, step, embedding: crate::security::Embedding::new(&page, None) }
+        Target { to: Navigation::to("http://a.test/"), inline: None, maker: None, step, embedding: crate::security::Embedding::new(&page, None) }
     }
 
     /// A place in the history is that of an entry, not of a number of steps.
@@ -953,10 +982,26 @@ mod tests {
         assert_eq!((state.at, state.past.len()), (0, 3));
         assert!(state.has(&second) && state.has(&last) && !state.has(&first), "the first was loaded again");
         // As with `pushState`: it is where the second was.
-        state.note(Navigation::to("http://a.test/pushed"), None, state.next, 1, false);
+        state.note(Navigation::to("http://a.test/pushed"), None, None, state.next, 1, false);
         assert_eq!((state.at, state.past.len()), (1, 2));
         assert!(!state.has(&second) && !state.has(&last) && state.has(&target(Step::New)));
         state.begin(&second);
         assert_eq!((state.at, state.past.len()), (1, 2));
+    }
+
+    /// A frame cannot pile up blobs in its history.
+    #[test]
+    fn old_blobs_are_let_go() {
+        let mut state = State::default();
+        let url = lean_style::Url::parse("blob:http://a.test/1").unwrap();
+        for _ in 0..4 {
+            let data = lean_js::BlobData { mime: String::new(), bytes: vec![0; MAX_KEPT / 5 * 2] };
+            let inline = Some(Arc::new(Inline::Blob(url.clone(), data)));
+            state.begin(&Target { inline: inline.clone(), ..target(Step::New) });
+            // As with a fragment: this costs nothing more.
+            state.note(Navigation::to(url.as_str()), inline, None, state.next, 1, false);
+        }
+        let kept: Vec<bool> = state.past.iter().map(|e| e.inline.is_some()).collect();
+        assert_eq!(kept, [false, false, false, false, true, true, true, true]);
     }
 }

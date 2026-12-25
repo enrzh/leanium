@@ -522,7 +522,7 @@ mod tests {
         let first = show(a, 5);
         let inner = g.add(a, "");
         show(inner, 6);
-        let asks = |by| g.ask(a, Wish { to: Navigation::default(), inline: None, step: super::super::Step::New, at: g.tick(), by });
+        let asks = |by| g.ask(a, Wish { to: Navigation::default(), inline: None, maker: None, step: super::super::Step::New, at: g.tick(), by });
         let left = || g.wishes(TOP).iter().map(|w| w.1.by).collect::<Vec<_>>();
         assert_eq!((g.inside(a, a), g.inside(inner, a), g.inside(TOP, a), g.inside(a, inner)), (Some(5), Some(5), None, None));
         asks(None);
