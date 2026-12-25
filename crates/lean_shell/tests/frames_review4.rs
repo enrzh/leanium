@@ -589,7 +589,7 @@ fn a_blob_in_several_frames() {
     visit(&client, |p| {
         p.eval(&format!("const u = URL.createObjectURL(new Blob([{MADE:?}], {{ type: 'text/html' }})); for (let i = 0; i < 4; i++) {{ const g = document.createElement('iframe'); g.src = u + '#' + i; document.body.append(g) }} 0"));
         p.until("heard.join(';')", &["http://a.test blob http://a.test blob: http://a.test/"; 4].join(";"));
-        assert_eq!(p.eval("[...frames].slice(1).map((w) => w.location.hash).join()"), "#0,#1,#2,#3");
+        assert_eq!(p.eval("Array.from(frames).slice(1).map((w) => w.location.hash).join()"), "#0,#1,#2,#3");
     });
 }
 
