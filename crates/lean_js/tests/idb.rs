@@ -1366,6 +1366,30 @@ fn keys_of_one_value_are_bounded() {
     );
 }
 
+/// A page can make the list of entries for the indexes as long as it likes.
+#[test]
+fn forged_lists_of_entries_are_bounded() {
+    let limits = JsLimits {
+        transaction: 1_000_000,
+        ..JsLimits::default()
+    };
+    Page::with(None, limits, PAGE).check(
+        r#"
+        const db = await open('e', 1, (db) => { db.createObjectStore('s').createIndex('i', 'n'); });
+        const s = db.transaction('s', 'readwrite').objectStore('s');
+        const { push } = Array.prototype;
+        Array.prototype.push = function (...items) {
+          if (items.length !== 3 || items[1] !== false || typeof items[2] !== 'string') return Reflect.apply(push, this, items);
+          Array.prototype.push = push;
+          return this.length = 3 * 40_000;
+        };
+        const request = s.put({ n: 1 }, 1);
+        same(Array.prototype.push === push, true);
+        same(await rejection(ask(request)), 'QuotaExceededError');
+        "#,
+    );
+}
+
 /// Many random operations, compared with a simple model in script.
 #[test]
 fn agrees_with_a_model() {

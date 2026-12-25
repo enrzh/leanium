@@ -711,24 +711,32 @@ fn with<R>(
     }
 }
 
-/// `[index, unique, key, …]`
-fn entries(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Vec<Entry> {
+/// `[index, unique, key, …]`, or `None` after throwing. Script can change how
+/// the prelude makes that list, so no more is read than fits in a transaction.
+fn entries(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Option<Vec<Entry>> {
     let Ok(list) = v8::Local::<v8::Array>::try_from(value) else {
-        return Vec::new();
+        return Some(Vec::new());
     };
+    let mut room = ffi::shared(scope).limits.transaction;
     let mut found = Vec::new();
     for i in 0..list.length() / 3 {
         let part = |j| list.get_index(scope, i * 3 + j);
         let (Some(index), Some(unique), Some(key)) = (part(0), part(1), part(2)) else {
             break;
         };
+        let key = bytes_from_js(scope, key);
+        let Some(left) = room.checked_sub(key.len() + ENTRY) else {
+            throw(scope, Fail::Full);
+            return None;
+        };
+        room = left;
         found.push(Entry {
             index: index.uint32_value(scope).unwrap_or(0),
             unique: unique.is_true(),
-            key: bytes_from_js(scope, key),
+            key,
         });
     }
-    found
+    Some(found)
 }
 
 /// `idbPack(0, plain)`: the bytes of a value, see `pack` in `prelude_work.js`.
@@ -770,7 +778,9 @@ fn put(scope: Scope, args: Args, _rv: Ret) {
     let store = args.get(1).uint32_value(scope).unwrap_or(0);
     let key = bytes_from_js(scope, args.get(2));
     let data = taken(scope, args.get(3));
-    let entries = entries(scope, args.get(4));
+    let Some(entries) = entries(scope, args.get(4)) else {
+        return;
+    };
     let add = args.get(5).is_true();
     with(scope, &args, |t, room| {
         t.put(store, &key, data, &entries, add, room)
@@ -782,7 +792,9 @@ fn put(scope: Scope, args: Args, _rv: Ret) {
 fn index(scope: Scope, args: Args, _rv: Ret) {
     let store = args.get(1).uint32_value(scope).unwrap_or(0);
     let key = bytes_from_js(scope, args.get(2));
-    let entries = entries(scope, args.get(3));
+    let Some(entries) = entries(scope, args.get(3)) else {
+        return;
+    };
     with(scope, &args, |t, room| {
         t.add_entries(store, &key, &entries, room)
     });
