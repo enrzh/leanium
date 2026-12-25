@@ -606,8 +606,9 @@ fn many_staircases_of_rowspans() {
     let steps = "<tr><td rowspan=0>".repeat(899);
     let table =
         |id: &str| format!("<table cellspacing=0 cellpadding=0>{steps}<tr><td id={id}></table>");
+    // Wide enough for the columns, which shrink otherwise.
     let html = format!(
-        "<style>tr{{height:1px}}td{{padding:0;width:1px}}</style>{}{}{}",
+        "<style>table{{width:900px}}tr{{height:1px}}td{{padding:0;width:1px}}</style>{}{}{}",
         table("a"),
         table("b"),
         table("c")
