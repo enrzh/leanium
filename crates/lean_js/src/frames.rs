@@ -1752,14 +1752,17 @@ fn may_navigate(frames: &Frames, home: &Rc<Shared>, target: &Rc<Shared>) -> Resu
     if sandbox.is_some() {
         return Err(());
     }
+    // The target itself or a frame around it has the origin of the source.
     let mut at = target.clone();
-    while let Some(parent) = at.place.element.and_then(|_| frames.get(at.place.parent)) {
-        if parent.same_origin(home) {
+    loop {
+        if at.same_origin(home) {
             return Ok(false);
         }
-        at = parent;
+        match at.place.element.and_then(|_| frames.get(at.place.parent)) {
+            Some(parent) => at = parent,
+            None => return Err(()),
+        }
     }
-    Err(())
 }
 
 /// `navigate(id, url, kind)`: 0 with a new entry in the history, 1 without, 2
