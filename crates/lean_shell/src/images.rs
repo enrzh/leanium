@@ -122,6 +122,8 @@ pub(crate) enum Asset {
     },
     /// A font from a `<link rel=preload>`, by URL.
     EarlyFont(String),
+    /// The picture of the tab, by URL.
+    Icon(String),
 }
 
 /// The contents of a file.
@@ -533,7 +535,7 @@ pub(crate) fn load_images(
                     return;
                 }
             },
-            Asset::EarlyFont(_) | Asset::Drawing(_) => false,
+            Asset::EarlyFont(_) | Asset::Drawing(_) | Asset::Icon(_) => false,
         };
         *in_flight += 1;
         if known {
@@ -610,7 +612,7 @@ pub(crate) fn load_images(
             early_images.remove(url);
         }
         match asset {
-            Asset::EarlyFont(_) => {}
+            Asset::EarlyFont(_) | Asset::Icon(_) => {}
             Asset::Drawing(url) => match result {
                 Ok(body) => drop(images.drawings.borrow_mut().arrived(&url, &body.bytes)),
                 Err(why) => fail(&url, ResourceKind::Image, why),

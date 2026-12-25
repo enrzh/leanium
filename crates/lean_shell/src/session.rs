@@ -32,6 +32,7 @@ pub(crate) mod forms;
 mod frames;
 mod freeze;
 mod glide;
+mod icon;
 mod hit;
 mod input;
 pub(crate) use input::content_box;
@@ -40,6 +41,7 @@ mod layers;
 mod moves;
 mod order;
 mod play;
+mod presence;
 mod screen;
 mod sheets;
 mod states;
@@ -154,6 +156,13 @@ pub struct SessionOptions {
     /// The user wants less motion, as pages see it in
     /// `prefers-reduced-motion`. [`Command::ReduceMotion`] tells of changes.
     pub reduced_motion: bool,
+    /// The system is in dark mode, as pages see it in `prefers-color-scheme`.
+    /// [`Command::DarkMode`] tells of changes.
+    pub dark: bool,
+    /// Someone shows the page and says when, with [`PageSession::painted`]:
+    /// `first-paint` and `first-contentful-paint` wait for that. Otherwise they
+    /// are reported with the first layout.
+    pub painted_is_told: bool,
 }
 
 impl Default for SessionOptions {
@@ -170,6 +179,8 @@ impl Default for SessionOptions {
             refreshes: 0,
             animations: true,
             reduced_motion: false,
+            dark: false,
+            painted_is_told: false,
         }
     }
 }
@@ -251,6 +262,10 @@ impl Cancel {
 pub enum Command {
     /// Whether the user wants less motion.
     ReduceMotion(bool),
+    /// Whether the system is in dark mode.
+    DarkMode(bool),
+    /// The window is minimized or covered, or not any more.
+    Covered(bool),
     /// The pointer moved or a button changed.
     Mouse {
         /// What happened.
@@ -371,6 +386,9 @@ pub enum Update {
     ScrollTo(f32, f32),
     /// The title changed.
     Title(String),
+    /// The picture of the tab changed: an image file, or none. See
+    /// [`PageSession::follow_icon`].
+    Icon(Option<Arc<[u8]>>),
     /// What is under the pointer.
     Hover {
         /// The shape of the pointer.
@@ -1132,6 +1150,7 @@ impl<'a> PageSession<'a> {
         let mut cx = StyleContext::new(vp.width, vp.height).with_base_url(base.as_str());
         cx.device_pixel_ratio = vp.device_pixel_ratio;
         cx.reduced_motion = options.reduced_motion;
+        cx.color_scheme = presence::scheme(options.dark);
         let cookies = options.script_cookies.clone();
         let third = security.is_third_party();
         let page = ScriptContext { security: security.clone(), cookies };
@@ -1170,6 +1189,7 @@ impl<'a> PageSession<'a> {
             computed: false,
             look: Look::default(),
             shown: (false, false),
+            presence: Default::default(),
             touched: None,
             states_changed: Vec::new(),
             states_told: Vec::new(),
@@ -1499,7 +1519,8 @@ impl<'a> PageSession<'a> {
             probe: format!("key{}", random_name()),
         };
         let text = |s: &str| lean_js::JsValue::String(s.to_owned());
-        let mut hooks = vec![("bridge", vec![text(&bridge.name), text(&bridge.probe)])];
+        let seen = if self.visible { "visible" } else { "hidden" };
+        let mut hooks = vec![("bridge", vec![text(&bridge.name), text(&bridge.probe), text(seen)])];
         if self.inputs.is_some() {
             hooks.push(("test_input", Vec::new()));
         }
@@ -1598,7 +1619,7 @@ impl<'a> PageSession<'a> {
                     }
                 }
                 Asset::EarlyFont(url) => self.assets.early.flies(url),
-                Asset::Font { .. } | Asset::Drawing(_) => {}
+                Asset::Font { .. } | Asset::Drawing(_) | Asset::Icon(_) => {}
             }
             self.fetch(asset, job);
         }
@@ -1831,7 +1852,7 @@ impl<'a> PageSession<'a> {
         }
         match &self.engine {
             Engine::Live(l) => {
-                self.visible && !self.parked && (l.wants_frame() || self.view.borrow().scrolls_on() || self.wants_observers())
+                self.visible && !self.parked && !self.view.borrow().presence.covered && (l.wants_frame() || self.view.borrow().scrolls_on() || self.wants_observers())
             }
             Engine::Still(_) => false,
         }
@@ -2087,6 +2108,12 @@ impl<'a> PageSession<'a> {
             // Not worth to thaw a page for.
             return self.reduce_motion(on);
         }
+        if let Command::DarkMode(on) = command {
+            return self.dark_mode(on);
+        }
+        if let Command::Covered(on) = command {
+            return self.cover(on);
+        }
         self.pace.urgent |= !matches!(command, Command::Eval(_));
         if !matches!(command, Command::Freeze | Command::Visible(false)) {
             self.thaw();
@@ -2096,7 +2123,7 @@ impl<'a> PageSession<'a> {
             self.touch(now);
         }
         match command {
-            Command::ReduceMotion(_) => {}
+            Command::ReduceMotion(_) | Command::Covered(_) | Command::DarkMode(_) => {}
             Command::Mouse { kind, point, mods } => self.mouse(kind, point, mods, now),
             Command::Wheel { point, delta, mods, notched } => self.wheel(point, delta, mods, notched, now),
             Command::Key { key, mods, down, paste } => {
@@ -2806,6 +2833,17 @@ impl<'a> PageSession<'a> {
                 below(doc, body).any(|n| matches!(doc.tag(n), Some(a::IMG | a::CANVAS | a::SVG)) || text(n) && !hidden(n))
             })
         });
+        if self.options.painted_is_told {
+            self.view.borrow_mut().presence.unpainted = Some(content);
+        } else {
+            self.report_paint(content);
+        }
+    }
+
+    /// Makes the entries for what is shown, with or without content.
+    fn report_paint(&mut self, content: bool) {
+        let shown = self.view.borrow().shown;
+        let Engine::Live(l) = &mut self.engine else { return };
         for contentful in [false, true] {
             if if contentful { content && !shown.1 } else { !shown.0 } {
                 l.run(|js| {
@@ -2815,6 +2853,18 @@ impl<'a> PageSession<'a> {
             }
         }
         self.view.borrow_mut().shown = (true, content);
+    }
+
+    /// The newest layout is on the screen. Returns whether scripts have heard
+    /// of that, after which there may be something to send.
+    pub fn painted(&mut self) -> bool {
+        if !self.visible || self.frozen || self.is_covered() {
+            return false;
+        }
+        let Some(content) = self.view.borrow_mut().presence.unpainted.take() else { return false };
+        self.report_paint(content);
+        self.after_script();
+        true
     }
 
     /// Applies the changes to the styles. Returns what that means for the
@@ -3126,6 +3176,7 @@ impl<'a> PageSession<'a> {
             self.assets.in_flight = self.assets.in_flight.saturating_sub(1);
             match asset {
                 Asset::Image(url) => self.image_arrived(url, result),
+                Asset::Icon(url) => self.icon_arrived(&url, result),
                 Asset::Drawing(url) => {
                     let Ok(body) = result else { continue };
                     let v = &mut *self.view.borrow_mut();
@@ -3244,6 +3295,10 @@ impl<'a> PageSession<'a> {
         self.pending.size = true;
         self.assets.sheets.check = true;
         self.restate();
+        if let Engine::Live(l) = &mut self.engine {
+            let size = (to.width.round() as u32, to.height.round() as u32);
+            l.run(|js| js.set_viewport(size, f64::from(to.device_pixel_ratio)));
+        }
         self.call(&format!(
             "resized({},{},{})",
             to.width.round(),
@@ -3340,9 +3395,10 @@ impl<'a> PageSession<'a> {
                 l.keep_code(SLICE);
             }
         }
-        self.call(&format!("seen({on})"));
-        let root = self.engine.doc(|d| d.root());
-        self.fire_plain(root, "visibilitychange", true);
+        // A covered page was hidden before and stays so.
+        if !self.is_covered() {
+            self.tell_seen(on);
+        }
     }
 
     /// Drops everything that can be made again: decoded images, fonts, shaped

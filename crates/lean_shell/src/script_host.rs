@@ -395,6 +395,7 @@ impl Services {
         budget: Duration,
     ) -> BlankOrigin {
         let ratio = cx.device_pixel_ratio;
+        let outer_scheme = cx.color_scheme;
         let layout = self.boxes.layout.as_ref();
         let size = layout.zip(self.boxes.styles.as_ref()).and_then(|(layout, styles)| {
             let r = crate::session::content_box(layout.node_rect(element)?, styles.get(element)?);
@@ -410,6 +411,7 @@ impl Services {
         let shown = Url::parse("about:blank").unwrap_or_else(|_| base.clone());
         let mut cx = StyleContext::new(size.0, size.1).with_base_url(base.as_str());
         cx.device_pixel_ratio = ratio;
+        cx.color_scheme = outer_scheme;
         BlankOrigin {
             page: ScriptContext { security: Arc::new(embedding.inline(shown, base)), cookies: None },
             cx,

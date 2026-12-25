@@ -181,6 +181,8 @@ pub(crate) struct Frames {
     loads: Vec<NodeId>,
     news: Vec<(NodeId, News)>,
     hidden: bool,
+    /// See [`cover`](Self::cover).
+    covered: bool,
     /// The origin of the document, and whether it has an engine for guests.
     origin: Option<Origin>,
     hosts: Arc<AtomicBool>,
@@ -562,8 +564,13 @@ impl Frames {
         if self.hidden {
             mail.order(Order::Visible(false));
         }
+        if self.covered {
+            mail.order(Order::Covered(true));
+        }
         let Some(origin) = self.origin.clone() else { return };
         let mut options = launch.options.clone();
+        // Nobody tells a frame.
+        options.painted_is_told = false;
         let load = &mut options.load;
         load.scripts.max_heap = load.scripts.max_heap.min(MAX_HEAP);
         load.image_decoded_budget = load.image_decoded_budget.min(MAX_IMAGES);
@@ -897,6 +904,22 @@ impl Frames {
         self.hidden = hidden;
         for mail in self.list.iter().filter_map(|f| f.mail.as_ref()) {
             mail.order(Order::Visible(!hidden));
+        }
+    }
+
+    pub fn cover(&mut self, on: bool) {
+        self.covered = on;
+        for mail in self.list.iter().filter_map(|f| f.mail.as_ref()) {
+            mail.order(Order::Covered(on));
+        }
+    }
+
+    pub fn dark_mode(&mut self, on: bool) {
+        if let Some(launch) = &mut self.launch {
+            launch.options.dark = on;
+        }
+        for mail in self.list.iter().filter_map(|f| f.mail.as_ref()) {
+            mail.order(Order::DarkMode(on));
         }
     }
 

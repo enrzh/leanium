@@ -23,7 +23,7 @@ use winit::event_loop::{
     ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy, OwnedDisplayHandle,
 };
 use winit::keyboard::{Key as WinitKey, NamedKey, PhysicalKey};
-use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
+use winit::window::{CursorIcon, Fullscreen, Theme, Window, WindowId};
 
 #[cfg(target_os = "macos")]
 mod mac;
@@ -427,6 +427,7 @@ impl App {
         let now = Instant::now();
         if !scripted {
             browser.set_reduced_motion(lean_sys::reduces_motion());
+            browser.set_dark_mode(window.theme() == Some(Theme::Dark));
         }
         // What the application was started to open; `tick` takes it.
         #[cfg(target_os = "macos")]
@@ -517,6 +518,7 @@ impl App {
         if self.runner.is_none() && self.asked.is_none_or(|t| now >= t + ASKING) {
             self.asked = Some(now);
             o.browser.set_reduced_motion(lean_sys::reduces_motion());
+            o.browser.set_dark_mode(o.window.theme() == Some(Theme::Dark));
         }
         // A moving page is advanced once per frame.
         if !o.browser.moving() || now >= self.frame_due {
@@ -756,6 +758,9 @@ impl ApplicationHandler<Wake> for App {
             }
             // While a script runs, only the script operates the browser.
             _ if self.runner.is_some() => {}
+            // A scripted window may well be behind others.
+            WindowEvent::Occluded(on) => b.set_covered(on),
+            WindowEvent::ThemeChanged(theme) => b.set_dark_mode(theme == Theme::Dark),
             WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
                 // Shortcuts go by the key; text goes by what it produces.
                 let typed = event

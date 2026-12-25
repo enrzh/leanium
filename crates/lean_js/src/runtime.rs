@@ -1087,6 +1087,14 @@ impl JsRuntime {
         self.fire(Target::Node(node), name, bubbles, true)
     }
 
+    /// The window has another size, or is on a screen with another ratio. This
+    /// is for what native code reports; script is told by the embedder.
+    pub fn set_viewport(&mut self, viewport: (u32, u32), device_pixel_ratio: f64) {
+        let mut state = self.shared.state.borrow_mut();
+        state.viewport = viewport;
+        state.device_pixel_ratio = device_pixel_ratio;
+    }
+
     /// Whether fonts of the page are on their way, for `document.fonts`: its
     /// `ready` waits until the document has loaded and none is. Call it when
     /// the first one is asked for, and when the last one is there or has

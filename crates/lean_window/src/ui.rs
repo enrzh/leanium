@@ -3,10 +3,12 @@
 //! Lengths are CSS px. The result is kept as pixels and drawn again only when
 //! something on it changes.
 
+use std::sync::Arc;
+
 use lean_mem::PageVec;
 use lean_paint::{
     render, Color, CornerRadii, DisplayList, FontContext, FontFamily, FontRequest, GenericFamily,
-    ImageStore, Point, Rect,
+    ImageId, ImageStore, Point, Rect, Sampling,
 };
 use lean_shell::session::{Found, FullscreenName};
 
@@ -66,6 +68,8 @@ pub enum Zone {
 pub struct State<'a> {
     /// Tab titles.
     pub tabs: &'a [String],
+    /// Their pictures, as image files.
+    pub icons: &'a [Option<Arc<[u8]>>],
     /// Index of the active tab.
     pub active: usize,
     /// There is a page to go back to.
@@ -203,6 +207,8 @@ pub(crate) fn list_part(rows: &[Row], x: f32, y: f32) -> Option<ListPart> {
 pub struct Toolbar {
     fonts: FontContext,
     images: ImageStore,
+    /// The tab pictures that are in the store.
+    icons: Vec<(Arc<[u8]>, ImageId)>,
     request: FontRequest,
     pixels: PageVec<u32>,
     size: (u32, u32),
@@ -223,7 +229,8 @@ impl Toolbar {
     pub fn new() -> Self {
         Toolbar {
             fonts: FontContext::new(),
-            images: ImageStore::new(0),
+            images: ImageStore::new(1 << 20),
+            icons: Vec::new(),
             request: FontRequest::new([FontFamily::Generic(GenericFamily::SystemUi)]),
             pixels: PageVec::new(),
             size: (0, 0),
@@ -309,8 +316,28 @@ impl Toolbar {
         of(&page, &self.end_of(frame, half.max(2.0 * half - a)))
     }
 
+    /// Adds new tab pictures to the store and drops those of no tab.
+    fn keep_icons(&mut self, used: &[Option<Arc<[u8]>>]) {
+        let images = &self.images;
+        self.icons.retain(|(bytes, id)| {
+            let kept = used.iter().flatten().any(|u| Arc::ptr_eq(u, bytes));
+            if !kept {
+                images.remove(*id);
+            }
+            kept
+        });
+        for icon in used.iter().flatten() {
+            if !self.icons.iter().any(|(b, _)| Arc::ptr_eq(b, icon)) {
+                if let Ok(id) = self.images.add(icon.clone()) {
+                    self.icons.push((icon.clone(), id));
+                }
+            }
+        }
+    }
+
     /// Draws everything for a window `width` device pixels wide.
     pub fn draw(&mut self, s: &State, width: u32, scale: f32) {
+        self.keep_icons(s.icons);
         let w = width as f32 / scale;
         let mut l = DisplayList::new();
         if let Some(name) = s.full {
@@ -340,7 +367,14 @@ impl Toolbar {
             let close = tw >= 60.0;
             let room = tw - if close { 36.0 } else { 14.0 };
             l.push_clip_rect(Rect::new(r.x + 10.0, r.y, room.max(0.0), r.height));
-            self.text(&mut l, title, 12.0, r.x + 10.0, r.y + r.height / 2.0, INK);
+            let mut left = r.x + 10.0;
+            let icon = s.icons.get(i).and_then(Option::as_ref);
+            if let Some((_, id)) = icon.and_then(|icon| self.icons.iter().find(|(b, _)| Arc::ptr_eq(b, icon))) {
+                let at = Rect::new(left, r.y + (r.height - 16.0) / 2.0, 16.0, 16.0);
+                l.image(*id, at, None, Sampling::default());
+                left += 22.0;
+            }
+            self.text(&mut l, title, 12.0, left, r.y + r.height / 2.0, INK);
             l.pop_clip();
             if close {
                 let c = Rect::new(r.x + tw - 24.0, r.y + 6.0, 18.0, 18.0);
@@ -651,6 +685,7 @@ mod tests {
         edit.set("example.org");
         let state = State {
             tabs: &["One".into(), "Two".into()],
+            icons: &[None, None],
             active: 1,
             back: true,
             forward: false,

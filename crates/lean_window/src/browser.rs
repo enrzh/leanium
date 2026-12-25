@@ -200,6 +200,8 @@ struct Live {
     popup: Option<Popup>,
     /// The entry of the list that Enter chooses, and the first one in sight.
     marked: (usize, usize),
+    /// The picture for the tab.
+    icon: Option<Arc<[u8]>>,
 }
 
 /// A page on its way. The current page stays visible until it can be shown.
@@ -323,6 +325,10 @@ impl Tab {
             _ => self.rest.as_ref().map_or("", |r| &r.title),
         };
         title.chars().take(100).collect()
+    }
+
+    fn icon(&self) -> Option<Arc<[u8]>> {
+        self.shown.as_ref().and_then(|s| s.live.icon.clone())
     }
 
     /// The pages that run in it, for the record of a crash.
@@ -703,6 +709,8 @@ pub struct Browser {
     listing: bool,
     toolbar: Toolbar,
     toolbar_dirty: bool,
+    /// Nothing of the window can be seen.
+    covered: bool,
     dirty: bool,
     drawn: Drawn,
     edit: LineEdit,
@@ -840,7 +848,7 @@ impl Browser {
             })
         });
         let raster = Raster::new(options.raster_threads, session.load.image_decoded_budget, waker.clone());
-        let shared = Shared { client: Arc::new(client), threads: Threads::default(), raster, session, reduces_motion: AtomicBool::new(false), pages: Arc::default() };
+        let shared = Shared { client: Arc::new(client), threads: Threads::default(), raster, session, reduces_motion: AtomicBool::new(false), dark: AtomicBool::new(false), pages: Arc::default() };
         let downloads = Downloads::new(options.downloads.clone(), shared.client.clone(), shared.session.clone(), waker.clone());
         let saved = std::mem::take(&mut options.saved);
         let keeper = options.recovery.take().map(|r| Keeper::new(r, saved.crashes));
@@ -867,6 +875,7 @@ impl Browser {
             tiles: Tiles { cache: TileCache::new(0), layers: HashMap::new(), moving: Moving::default(), keep: HashSet::new() },
             toolbar: Toolbar::new(),
             toolbar_dirty: true,
+            covered: false,
             dirty: true,
             drawn: Drawn::default(),
             edit: LineEdit::default(),
@@ -1037,6 +1046,33 @@ impl Browser {
             let pages = t.shown.iter().map(|s| &s.page).chain(t.loading.iter().map(|l| &l.page));
             for p in pages {
                 p.send(Command::ReduceMotion(on));
+            }
+        }
+    }
+
+    /// Whether the system is in dark mode, which all pages are told.
+    pub fn set_dark_mode(&mut self, on: bool) {
+        if self.shared.dark.swap(on, Ordering::AcqRel) == on {
+            return;
+        }
+        for t in &self.tabs {
+            let pages = t.shown.iter().map(|s| &s.page).chain(t.loading.iter().map(|l| &l.page));
+            for p in pages {
+                p.send(Command::DarkMode(on));
+            }
+        }
+    }
+
+    /// The window is minimized or covered by others, or not any more. The page
+    /// in front is told; those of other tabs are hidden anyway.
+    pub fn set_covered(&mut self, on: bool) {
+        if std::mem::replace(&mut self.covered, on) == on {
+            return;
+        }
+        if let Some(t) = self.tabs.get(self.active) {
+            let pages = t.shown.iter().map(|s| &s.page).chain(t.loading.iter().map(|l| &l.page));
+            for p in pages {
+                p.send(Command::Covered(on));
             }
         }
     }
@@ -1348,6 +1384,7 @@ impl Browser {
             t.unseen = None;
             if let Some(s) = &mut t.shown {
                 s.page.set_visible(true);
+                s.page.send(Command::Covered(self.covered));
                 if s.asked != viewport {
                     s.asked = viewport;
                     s.page.send(Command::Resize(viewport));
@@ -1355,6 +1392,7 @@ impl Browser {
             }
             if let Some(l) = &t.loading {
                 l.page.set_visible(true);
+                l.page.send(Command::Covered(self.covered));
             }
             if !t.waits() {
                 self.wake(now);
@@ -1459,6 +1497,9 @@ impl Browser {
             moves: Vec::new(),
         });
         if visible {
+            if let Some(l) = t.loading.as_ref().filter(|_| self.covered) {
+                l.page.send(Command::Covered(true));
+            }
             self.loading_at = Some(now + LOADING_FRAME);
             self.sync_address();
         }
@@ -2150,6 +2191,10 @@ impl Browser {
         };
         match update {
             Update::Listens(l) => live.listens = l,
+            Update::Icon(icon) => {
+                live.icon = icon;
+                self.toolbar_dirty = true;
+            }
             Update::Hover { cursor, link } => (live.cursor, live.link) = (Some(cursor), link),
             Update::Popup(p) => {
                 live.marked = p.as_ref().and_then(|p| p.selected).map_or((0, 0), |i| (i, i.saturating_sub(5)));
@@ -3387,12 +3432,14 @@ impl Browser {
         let w = self.size.0;
         if std::mem::take(&mut self.toolbar_dirty) {
             let titles: Vec<String> = self.tabs.iter().map(Tab::title).collect();
+            let icons: Vec<Option<Arc<[u8]>>> = self.tabs.iter().map(Tab::icon).collect();
             let history = self.tab().map(|t| (t.history.position(), &t.history));
             let can = |d| history.is_some_and(|(at, h)| h.offset(at, d).is_some());
             let (back, forward) = (can(-1), can(1));
             let full = self.fullscreen().cloned();
             let state = ui::State {
                 tabs: &titles,
+                icons: &icons,
                 active: self.active,
                 back,
                 forward,

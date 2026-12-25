@@ -140,6 +140,7 @@ pub(crate) struct View {
     pub touched: Option<Vec<Change>>,
     /// Script knows that something was shown, and that it had content.
     pub shown: (bool, bool),
+    pub presence: super::presence::Presence,
     /// States that the styles do not know yet.
     pub states_changed: Vec<StyleChange>,
     /// Those that scripts have changed, until the session has taken them over.
