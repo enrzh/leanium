@@ -706,8 +706,9 @@ impl Windows {
         k.stirs = true;
     }
 
-    /// Has the stand-ins pass on what was posted to them. No real document does
-    /// anything meanwhile.
+    /// Has the stand-ins pass on what was posted to them. No task or timer of a
+    /// real document runs meanwhile; microtasks that are left over do, as
+    /// documents that can reach each other have one queue for these.
     pub fn hear_out(&self, js: &mut JsRuntime, most: Duration) {
         let end = Instant::now() + most;
         for (id, k) in &self.known {
