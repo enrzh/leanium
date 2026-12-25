@@ -306,7 +306,7 @@ impl Area {
     /// Whether this will do for what is in sight. What comes into sight is there
     /// before.
     fn covers(&self, geometry: u64, scroll: (f32, f32), height: f32) -> bool {
-        self.geometry == geometry && self.scroll.0 == scroll.0 && self.height == height && (self.scroll.1 - scroll.1).abs() < height / 2.0
+        self.geometry == geometry && self.scroll.0 == scroll.0 && self.height == height && (self.scroll.1 == scroll.1 || (self.scroll.1 - scroll.1).abs() < height / 2.0)
     }
 
     /// What a match covers, one or more per line, as far as it is in here.
@@ -864,7 +864,11 @@ impl PageSession<'_> {
             s.forget();
             let page = {
                 let v = self.view.borrow();
-                let Some(styles) = &v.styles else { return false };
+                let Some(styles) = &v.styles else {
+                    // Until something else happens to the page.
+                    s.pace.outdated = None;
+                    return false;
+                };
                 self.engine.doc(|doc| fold_document(doc, styles))
             };
             (s.page, s.stale, s.pace.outdated) = (Some(Arc::new(page)), false, None);
@@ -1919,6 +1923,20 @@ mod tests {
             let search = s.search.as_ref().unwrap();
             assert_eq!(search.area.as_ref().unwrap().scroll.1, 10_000.0);
             until(s, "no marks", |s| s.overlay().found.iter().any(|r| (10_000.0..10_100.0).contains(&r.y)));
+        });
+    }
+
+    /// A window without a height, as while it is made, is looked at once.
+    #[test]
+    fn nothing_turns_in_circles_without_a_height() {
+        let area = Area { scroll: (0.0, 10.0), ..Area::default() };
+        assert!(area.covers(0, (0.0, 10.0), 0.0) && !area.covers(0, (0.0, 11.0), 0.0) && !area.covers(1, (0.0, 10.0), 0.0));
+        with("<p>needle</p>", |s| {
+            find(s, "needle");
+            s.view.borrow_mut().styles = None;
+            s.search.as_mut().unwrap().forget();
+            assert!(!s.read_page());
+            assert!(s.search_at(Instant::now()).is_none());
         });
     }
 
