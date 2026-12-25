@@ -328,15 +328,13 @@ impl Cache {
 /// Merges the headers of a `304` into the stored ones (RFC 9111 3.2): representation metadata
 /// and framing stay as stored.
 pub(crate) fn merge_not_modified(stored: &mut Vec<(String, String)>, not_modified: &[(String, String)]) {
-    for (k, v) in not_modified {
-        if matches!(k.as_str(), "content-length" | "content-encoding" | "content-type" | "content-range" | "transfer-encoding" | "set-cookie") {
-            continue;
-        }
-        match stored.iter_mut().find(|(sk, _)| sk == k) {
-            Some(slot) => slot.1 = v.clone(),
-            None => stored.push((k.clone(), v.clone())),
-        }
-    }
+    let told: Vec<&(String, String)> = not_modified
+        .iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "content-length" | "content-encoding" | "content-type" | "content-range" | "transfer-encoding" | "set-cookie"))
+        .collect();
+    // A header may have several lines: all the new ones take the place of all the old ones.
+    stored.retain(|(sk, _)| !told.iter().any(|(k, _)| k == sk));
+    stored.extend(told.into_iter().cloned());
 }
 
 /// How a response may be stored.
@@ -389,6 +387,8 @@ pub(crate) fn policy(headers: &[(String, String)], now: SystemTime) -> Option<Po
 /// [`policy`], optionally ignoring `Set-Cookie` (the caller strips it from what it stores).
 pub(crate) fn policy_with(headers: &[(String, String)], now: SystemTime, allow_set_cookie: bool) -> Option<Policy> {
     let get = |n: &str| headers.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
+    // Lists may be spread over several lines (RFC 9110 5.3), all of which count.
+    let lines = |n: &'static str| headers.iter().filter(move |(k, _)| k == n).map(|(_, v)| v.as_str());
     vary_names(headers)?;
     if !allow_set_cookie && get("set-cookie").is_some() {
         return None;
@@ -398,7 +398,7 @@ pub(crate) fn policy_with(headers: &[(String, String)], now: SystemTime, allow_s
     let mut no_cache = false;
     let mut must_revalidate = false;
     let mut swr: Option<u64> = None;
-    if let Some(cc) = get("cache-control") {
+    for cc in lines("cache-control") {
         for d in cc.split(',') {
             let d = d.trim().to_ascii_lowercase();
             let (name, val) = match d.split_once('=') {
@@ -411,7 +411,11 @@ pub(crate) fn policy_with(headers: &[(String, String)], now: SystemTime, allow_s
                 "no-cache" => no_cache = true,
                 "must-revalidate" | "proxy-revalidate" => must_revalidate = true,
                 "stale-while-revalidate" => swr = val.and_then(|v| v.parse::<u64>().ok()),
-                "max-age" => max_age = Some(val.and_then(|v| v.parse::<u64>().ok()).unwrap_or(0)),
+                "max-age" => {
+                    // Of several the shortest.
+                    let secs = val.and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                    max_age = Some(max_age.map_or(secs, |m| m.min(secs)));
+                }
                 _ => {}
             }
         }
@@ -427,7 +431,7 @@ pub(crate) fn policy_with(headers: &[(String, String)], now: SystemTime, allow_s
     } else if let Some(exp) = get("expires") {
         // An invalid Expires (such as "0") means already expired.
         parse_http_date(exp).and_then(|e| e.duration_since(base).ok()).unwrap_or(Duration::ZERO).saturating_sub(Duration::from_secs(age))
-    } else if get("pragma").is_some_and(|p| p.to_ascii_lowercase().contains("no-cache")) {
+    } else if lines("pragma").any(|p| p.to_ascii_lowercase().contains("no-cache")) {
         Duration::ZERO
     } else if let Some(lm) = get("last-modified").and_then(parse_http_date) {
         // Heuristic freshness: a tenth of the time since the last modification.
@@ -648,6 +652,25 @@ mod tests {
         assert_eq!(fresh_for(&[("cache-control", "max-age=0"), ("etag", "\"x\"")], now), Some(Duration::ZERO));
         assert_eq!(fresh_for(&[("cache-control", "max-age=100"), ("pragma", "no-cache")], now), Some(Duration::from_secs(100)));
         assert_eq!(fresh_for(&[("pragma", "no-cache"), ("etag", "\"x\"")], now), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn every_line_of_a_list_header_counts() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let cc = "cache-control";
+        assert_eq!(fresh_for(&[(cc, "max-age=60"), (cc, "no-store"), ("etag", "\"x\"")], now), None);
+        assert_eq!(fresh_for(&[(cc, "public"), (cc, "max-age=60")], now), Some(Duration::from_secs(60)));
+        assert_eq!(fresh_for(&[(cc, "max-age=60"), (cc, "no-cache"), ("etag", "\"x\"")], now), Some(Duration::ZERO));
+        assert_eq!(fresh_for(&[(cc, "max-age=60"), (cc, "max-age=5"), (cc, "max-age=30")], now), Some(Duration::from_secs(5)));
+        let swr = policy(&h(&[(cc, "max-age=1, stale-while-revalidate=9"), (cc, "must-revalidate"), ("etag", "\"x\"")]), now);
+        assert_eq!(swr.map(|p| p.swr), Some(Duration::ZERO));
+        assert_eq!(fresh_for(&[(cc, "max-age=60"), ("vary", "accept"), ("vary", "*")], now), None);
+        let modified = ("last-modified", "Sun, 06 Nov 1994 08:49:37 GMT");
+        assert_eq!(fresh_for(&[("pragma", "x"), ("pragma", "no-cache"), modified], now), Some(Duration::ZERO));
+        // A 304 replaces a header with all of its lines.
+        let mut stored = h(&[(cc, "max-age=60"), ("etag", "\"x\""), (cc, "public"), ("content-type", "a/b")]);
+        merge_not_modified(&mut stored, &h(&[(cc, "no-store"), (cc, "max-age=9"), ("content-type", "c/d")]));
+        assert_eq!(stored, h(&[("etag", "\"x\""), ("content-type", "a/b"), (cc, "no-store"), (cc, "max-age=9")]));
     }
 
     #[test]
