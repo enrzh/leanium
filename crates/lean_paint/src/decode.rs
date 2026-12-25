@@ -6,12 +6,15 @@
 //! (see [`crate::vp8`]). A GIF frame is read whole (one byte per pixel).
 //! Interlaced files need one buffer in the format of the file, and
 //! progressive JPEG its coefficients, of which [`crate::jpeg`] keeps only a
-//! part. Damage in the middle of a file leaves the rows before it.
+//! part. Damage in the middle of a file leaves the rows before it. AVIF files
+//! are read by the system (see [`crate::avif`]), whole.
 //!
 //! All threads together hold a limited amount of such buffers; see [`Live`].
 
+use crate::avif;
 use crate::color::{to_srgb, Profile};
 use crate::images::{ImageError, Pixels, MAX_DECODE_BYTES, MAX_SIDE};
+use crate::isobmff;
 use crate::jpeg;
 use crate::shrink::{Scale, Shrink};
 use crate::vp8;
@@ -33,13 +36,13 @@ const MAX_LIVE: u64 = 64 << 20;
 
 /// The part of the budget for decoding that one picture uses. Taking it waits
 /// until there is room.
-struct Live(u64);
+pub(crate) struct Live(u64);
 
 static BUDGET: Mutex<(usize, u64)> = Mutex::new((0, 0));
 static ROOM: Condvar = Condvar::new();
 
 impl Live {
-    fn new(bytes: u64) -> Live {
+    pub(crate) fn new(bytes: u64) -> Live {
         let mut now = BUDGET.lock().unwrap_or_else(|e| e.into_inner());
         while now.0 > 0 && (now.0 >= MAX_DECODES || now.1 + bytes > MAX_LIVE) {
             now = ROOM.wait(now).unwrap_or_else(|e| e.into_inner());
@@ -65,6 +68,7 @@ enum Format {
     Png,
     Gif,
     WebP,
+    Avif,
 }
 
 fn format(data: &[u8]) -> Option<Format> {
@@ -73,6 +77,7 @@ fn format(data: &[u8]) -> Option<Format> {
         [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', ..] => Some(Format::Png),
         [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => Some(Format::Gif),
         [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some(Format::WebP),
+        _ if isobmff::is_avif(data) => Some(Format::Avif),
         _ => None,
     }
 }
@@ -162,6 +167,12 @@ pub(crate) fn size(data: &[u8]) -> Result<(u32, u32), ImageError> {
                 AnyWebP::CutOff(c) => (c.size, exif(c.exif)),
             }
         }
+        Format::Avif => {
+            if !lean_sys::reads_avif() {
+                return Err(unsupported("no AVIF decoder"));
+            }
+            (isobmff::avif(data).ok_or(ImageError::BadSize)?.size, Orientation::NoTransforms)
+        }
     };
     let size = if swaps_axes(orientation) { (size.1, size.0) } else { size };
     if size.0 == 0 || size.1 == 0 || size.0 > MAX_SIDE || size.1 > MAX_SIDE {
@@ -186,6 +197,8 @@ pub(crate) fn decode(data: &[u8], scale: Scale) -> Option<Pixels> {
         Format::Png => read_png(data, scale)?,
         Format::Gif => (read_gif(data, scale)?, None, None),
         Format::WebP => read_webp(data, scale)?,
+        // Turned and in sRGB already.
+        Format::Avif => (avif::read(data, scale)?, None, None),
     };
     if let Some(profile) = profile {
         to_srgb(&mut pixels.data, &profile);
@@ -209,7 +222,7 @@ pub(crate) fn decode_within(data: &[u8], most: u64) -> Option<Pixels> {
 type Picture = (Pixels, Option<Profile>, Option<Vec<u8>>);
 
 /// Bytes of the result, and of what is needed besides.
-fn cost((w, h): (u32, u32), scale: Scale, besides: u64) -> Option<u64> {
+pub(crate) fn cost((w, h): (u32, u32), scale: Scale, besides: u64) -> Option<u64> {
     let all = scale.columns(scale.of(w)).len() as u64 * u64::from(scale.of(h)) * 4 + besides;
     (all <= MAX_DECODE_BYTES).then_some(all)
 }

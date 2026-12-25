@@ -67,6 +67,7 @@
 #![warn(missing_docs)]
 
 mod anim;
+mod avif;
 mod canvas;
 mod canvas2d;
 mod clip_path;
@@ -81,6 +82,7 @@ mod glyphs;
 mod images;
 mod ink;
 mod installed;
+mod isobmff;
 mod jpeg;
 mod nested;
 mod opened;

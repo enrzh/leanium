@@ -436,7 +436,8 @@ impl ImageStore {
         }
     }
 
-    /// Adds a PNG, JPEG, GIF (first frame), WebP or SVG file. Only the header
+    /// Adds a PNG, JPEG, GIF (first frame), WebP, AVIF (still, where the
+    /// system reads it) or SVG file. Only the header
     /// is read; damage further on leaves out the rows after it, or all of them.
     ///
     /// Colours with an ICC profile, or as a PNG describes them, become sRGB.
