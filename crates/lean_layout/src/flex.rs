@@ -36,6 +36,40 @@ type Lpa = taffy::LengthPercentageAuto;
 const MAX_LINE: i32 = 1000;
 /// Grids with more rows than this are stacked instead.
 const MAX_ROWS: u32 = 20_000;
+/// `taffy` has no more explicit tracks than this, so further ones of a template
+/// are not even handed over. It ends the process if there are 65,536 of them in
+/// one repetition with names.
+const MAX_TRACKS: usize = 10_000;
+/// The most names of lines that an axis of a grid has, repetitions counted:
+/// 20 for each line.
+pub const MAX_NAMES: usize = 200_000;
+/// Longer names, in bytes, are like none: `taffy` copies some for each grid.
+pub const MAX_NAME: usize = 1_000;
+/// The most areas of a grid.
+pub const MAX_AREAS: usize = 2_000;
+/// Half of what the tracks of all grids that are kept may take together, more
+/// or less: see [`Container::keep`].
+const MAX_KEPT: usize = if cfg!(test) { 400_000 } else { 4_000_000 };
+/// The most tracks, and names of lines, of a grid together with all grids
+/// around it. All of them are in memory while the innermost one is laid out,
+/// with some 200 bytes each. A hundred grids in each other can have
+/// [`MAX_TRACKS`]. Those further inside are laid out as if they were blocks.
+const MAX_NESTED: usize = if cfg!(test) { 100_000 } else { 1_000_000 };
+/// Grids with fewer tracks do not count: there are no more than 512 in each
+/// other.
+const FEW_TRACKS: usize = 1_000;
+/// Some containers are laid out twice, the first time only for a size that the
+/// second time needs. What is inside gets another size each time, so nothing
+/// that is remembered helps, and the time doubles with each of them inside of
+/// another. Further inside than this many they are laid out once.
+const MAX_TWICE: u32 = 8;
+/// Lines of more items than this are not balanced. `taffy` needs 4 bytes for
+/// each item times each line, which are at most 36 MB then.
+const MAX_BALANCED: usize = 3_000;
+/// The same for the time that all containers of a page take together: the sum
+/// of the squares of their items. Those with few do not count.
+const MAX_BALANCING: usize = if cfg!(test) { 10_000_000 } else { 100_000_000 };
+const FEW_BALANCED: usize = 100;
 
 /// Height of the items that [`settle_rows`] adds: practically nothing.
 const SPECK: f32 = 0.004;
@@ -222,6 +256,23 @@ impl Container<'_, '_> {
             i => self.items.style(i - 1).unwrap_or(&self.style),
         }
     }
+
+    /// Keeps where the tracks are for boxes out of the flow and for scripts.
+    /// If there are many grids, those with very many tracks and names are left
+    /// out: 4,000 of them after 1,000 grids, 500 after 8,000, and all when there
+    /// is no more room. Boxes out of the flow are placed there as if the
+    /// container was no grid.
+    fn keep(&mut self, weight: usize, tracks: Tracks) {
+        let areas = self.style.grid_template_areas.as_ref();
+        let weight = weight + areas.map_or(0, |a| a.areas.len() * 8);
+        let t = &mut *self.engine.t;
+        t.drop_tracks(self.id);
+        let most = (MAX_KEPT / (1 + t.grids.len())).max(500);
+        if weight <= most.min((2 * MAX_KEPT).saturating_sub(t.kept)) {
+            t.kept += weight;
+            t.grids.insert(self.id, (Rc::new(tracks), weight as u32));
+        }
+    }
 }
 
 impl taffy::TraversePartialTree for Container<'_, '_> {
@@ -346,8 +397,8 @@ impl taffy::LayoutGridContainer for Container<'_, '_> {
             info.items = Vec::new();
             info.rows.positions.shrink_to_fit();
             info.columns.positions.shrink_to_fit();
-            let tracks = Rc::new(Tracks::Grid(info));
-            self.engine.t.grids.insert(self.id, tracks);
+            let weight = weight(&info.rows) + weight(&info.columns);
+            self.keep(weight, Tracks::Grid(info));
         }
     }
 
@@ -364,8 +415,7 @@ impl taffy::LayoutGridContainer for Container<'_, '_> {
             // Where the items are says which one is the last in a track.
             info.items.shrink_to_fit();
             info.tracks.positions.shrink_to_fit();
-            let tracks = Rc::new(Tracks::Lanes(info));
-            self.engine.t.grids.insert(self.id, tracks);
+            self.keep(weight(&info.tracks), Tracks::Lanes(info));
         }
     }
 
@@ -510,6 +560,72 @@ fn track(t: &TrackSize, basis: Option<f32>) -> TrackSizingFunction {
     }
 }
 
+/// A flex or grid container together with all those around it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Nested {
+    /// Tracks and names, or a little more than there really are.
+    tracks: usize,
+    /// Containers that are laid out twice, or would be without a height.
+    twice: u32,
+}
+
+/// The most tracks and names that a template can have.
+fn most_tracks(list: &[GridTrack]) -> usize {
+    let (mut tracks, mut names) = (0usize, 0usize);
+    for t in list {
+        match t {
+            GridTrack::Size(_) => tracks += 1,
+            GridTrack::LineNames(n) => names += n.len(),
+            // It has those of the grid around, which can be as many.
+            GridTrack::Subgrid => tracks += MAX_TRACKS,
+            GridTrack::Repeat(count, l) => {
+                let (mut sizes, mut named) = (0usize, 0usize);
+                for t in l.iter() {
+                    match t {
+                        GridTrack::Size(_) => sizes += 1,
+                        GridTrack::LineNames(n) => named += n.len(),
+                        _ => {}
+                    }
+                }
+                let times = match count {
+                    GridRepeat::Count(n) => (*n).min(MAX_LINE as u16) as usize,
+                    _ => MAX_TRACKS / sizes.max(1) + 1,
+                };
+                tracks += sizes * times;
+                names += named * times;
+            }
+        }
+    }
+    tracks.min(MAX_TRACKS) + names.min(MAX_NAMES)
+}
+
+/// Adds names to those of a line, as long as there are some `left`.
+pub fn add_names(line: &mut Vec<Name>, new: &[Name], left: &mut usize) {
+    let before = line.len();
+    let new = new.iter().filter(|n| n.len() <= MAX_NAME);
+    line.extend(new.take(*left).cloned());
+    *left -= line.len() - before;
+}
+
+/// Leaves `most` names of lines, the first ones. Returns how many there are.
+pub fn cut_names(lines: &mut [Vec<Name>], most: usize) -> usize {
+    let mut left = most;
+    for l in lines {
+        if l.len() > left {
+            l.truncate(left);
+            l.shrink_to_fit();
+        }
+        left -= l.len();
+    }
+    most - left
+}
+
+/// About how many words of memory it takes to keep the tracks of an axis.
+fn weight(t: &taffy::DetailedGridTracksInfo<Name>) -> usize {
+    let names = t.iter_line_names().flatten();
+    t.positions.len() + names.map(|n| 4 + n.len() / 8).sum::<usize>()
+}
+
 /// Tracks of a template and the names of the lines around them.
 fn template(
     list: &[GridTrack],
@@ -517,30 +633,38 @@ fn template(
 ) -> (Vec<GridTemplateComponent<Name>>, Vec<Vec<Name>>) {
     let (mut tracks, mut names) = (Vec::new(), vec![Vec::new()]);
     let mut named = false;
+    // So many more tracks matter, and so many names.
+    let (mut room, mut left) = (MAX_TRACKS, MAX_NAMES);
     for t in list {
         match t {
             GridTrack::LineNames(n) => {
                 named = true;
                 if let Some(last) = names.last_mut() {
-                    last.extend(n.iter().cloned());
+                    add_names(last, n, &mut left);
                 }
                 continue;
             }
             // Of a box whose parent is no grid; it is like `none`.
             GridTrack::Subgrid => return (Vec::new(), Vec::new()),
-            GridTrack::Size(s) => tracks.push(GridTemplateComponent::Single(track(s, basis))),
+            _ if room == 0 => break,
+            GridTrack::Size(s) => {
+                room -= 1;
+                tracks.push(GridTemplateComponent::Single(track(s, basis)));
+            }
             GridTrack::Repeat(count, list) => {
                 let mut sizes = Vec::new();
                 let mut line_names = vec![Vec::new()];
                 for t in list.iter() {
                     match t {
+                        // The names in front of it are those of the last line.
+                        GridTrack::Size(_) if sizes.len() == room => break,
                         GridTrack::Size(s) => {
                             sizes.push(track(s, basis));
                             line_names.push(Vec::new());
                         }
                         GridTrack::LineNames(n) => {
                             if let Some(last) = line_names.last_mut() {
-                                last.extend(n.iter().cloned());
+                                add_names(last, n, &mut { MAX_NAMES });
                             }
                         }
                         GridTrack::Repeat(..) | GridTrack::Subgrid => {}
@@ -549,12 +673,19 @@ fn template(
                 if sizes.is_empty() {
                     continue;
                 }
-                named |= line_names.iter().any(|n| !n.is_empty());
-                let count = match count {
-                    GridRepeat::Count(n) => RepetitionCount::Count((*n).clamp(1, MAX_LINE as u16)),
-                    GridRepeat::AutoFill => RepetitionCount::AutoFill,
-                    GridRepeat::AutoFit => RepetitionCount::AutoFit,
+                // The most and the least number of repetitions.
+                let most = room.div_ceil(sizes.len());
+                let (count, most, least) = match count {
+                    GridRepeat::Count(n) => {
+                        let n = (*n).clamp(1, most.min(MAX_LINE as usize) as u16);
+                        (RepetitionCount::Count(n), usize::from(n), usize::from(n))
+                    }
+                    GridRepeat::AutoFill => (RepetitionCount::AutoFill, most, 1),
+                    GridRepeat::AutoFit => (RepetitionCount::AutoFit, most, 1),
                 };
+                room = room.saturating_sub(sizes.len() * least);
+                left -= cut_names(&mut line_names, left / most) * most;
+                named |= line_names.iter().any(|n| !n.is_empty());
                 tracks.push(GridTemplateComponent::Repeat(GridTemplateRepetition {
                     count,
                     tracks: sizes,
@@ -729,6 +860,24 @@ impl<'a> Engine<'a> {
         self.container_with(id, w, h, e, self.shared(id).map(|s| &**s))
     }
 
+    /// Whether a container has more items than can be balanced. The answer
+    /// stays the same.
+    #[cold]
+    fn many_items(&self, id: u32) -> bool {
+        let items = self.t.children(id).filter(|&c| !self.t.b(c).has(ABS));
+        let n = items.take(MAX_BALANCED + 1).count();
+        if n <= FEW_BALANCED || n > MAX_BALANCED {
+            return n > MAX_BALANCED;
+        }
+        let mut known = self.balanced.borrow_mut();
+        let (all, used) = &mut *known;
+        *all.entry(id).or_insert_with(|| {
+            let many = *used + n * n > MAX_BALANCING;
+            *used += if many { 0 } else { n * n };
+            many
+        })
+    }
+
     /// The style of a container with tracks from outside.
     pub fn container_with(
         &self,
@@ -791,6 +940,8 @@ impl<'a> Engine<'a> {
                 FlexWrap::Nowrap => taffy::FlexWrap::NoWrap,
                 FlexWrap::Wrap => taffy::FlexWrap::Wrap,
                 FlexWrap::WrapReverse => taffy::FlexWrap::WrapReverse,
+                FlexWrap::Balance if self.many_items(id) => taffy::FlexWrap::Wrap,
+                FlexWrap::BalanceReverse if self.many_items(id) => taffy::FlexWrap::WrapReverse,
                 FlexWrap::Balance => taffy::FlexWrap::Balance,
                 FlexWrap::BalanceReverse => taffy::FlexWrap::BalanceReverse,
             },
@@ -823,8 +974,12 @@ impl<'a> Engine<'a> {
             (s.grid_template_columns, s.grid_template_column_names) = (columns, names);
             let (rows, names) = template(rows, h);
             (s.grid_template_rows, s.grid_template_row_names) = (rows, names);
-            s.grid_auto_columns = r.grid_auto_columns.iter().map(|t| track(t, w)).collect();
-            s.grid_auto_rows = r.grid_auto_rows.iter().map(|t| track(t, h)).collect();
+            let auto = |l: &[TrackSize], basis| {
+                let some = l.iter().take(MAX_TRACKS);
+                some.map(|t| track(t, basis)).collect()
+            };
+            s.grid_auto_columns = auto(&r.grid_auto_columns, w);
+            s.grid_auto_rows = auto(&r.grid_auto_rows, h);
             s.grid_auto_flow = match (r.grid_auto_flow.column, r.grid_auto_flow.dense) {
                 (false, false) => taffy::GridAutoFlow::Row,
                 (false, true) => taffy::GridAutoFlow::RowDense,
@@ -854,6 +1009,8 @@ impl<'a> Engine<'a> {
                 areas: a
                     .areas
                     .iter()
+                    .filter(|k| k.name.len() <= MAX_NAME)
+                    .take(MAX_AREAS)
                     .map(|k| GridTemplateArea {
                         name: k.name.clone(),
                         row_start: cut(k.row_start),
@@ -1696,6 +1853,89 @@ impl<'a> Engine<'a> {
             || items.iter().map(rows).fold(0, u32::saturating_add) > MAX_ROWS
     }
 
+    /// About how many tracks and names a grid has at most, whatever its size.
+    fn tracks_of(&self, id: u32, items: &[u32]) -> usize {
+        let r = &self.st(id).rare;
+        let areas = r.grid_template_areas.as_ref().map_or(0, |a| {
+            (a.rows as usize + a.columns as usize).min(2 * MAX_TRACKS)
+                + a.areas.len().min(MAX_AREAS)
+        });
+        // Tracks that there are only because items are in them, which can be
+        // on both sides.
+        let (mut line, mut spans) = (0u32, 0usize);
+        for &c in items {
+            let r = &self.st(c).rare;
+            for l in [
+                &r.grid_row_start,
+                &r.grid_row_end,
+                &r.grid_column_start,
+                &r.grid_column_end,
+            ] {
+                match l {
+                    GridLine::Auto => {}
+                    GridLine::Line(n) | GridLine::Named(_, n) => line = line.max(n.unsigned_abs()),
+                    GridLine::Span(n) | GridLine::SpanNamed(_, n) => {
+                        spans += (*n).min(MAX_LINE as u32) as usize
+                    }
+                }
+            }
+        }
+        let tracks = most_tracks(&r.grid_template_rows) + most_tracks(&r.grid_template_columns);
+        // Stand-ins in lanes, which are larger than tracks.
+        let lanes = crate::subgrid::is_lanes(self.st(id));
+        let subs = items
+            .iter()
+            .filter(|c| lanes && self.takes(**c) != [false; 2]);
+        let ghosts = 3 * (subs.count() * tracks).min(crate::subgrid::MAX_STAND_INS);
+        tracks
+            + ghosts
+            + areas
+            + 4 * line.min(MAX_LINE as u32) as usize
+            + (spans + items.len()).min(MAX_ROWS as usize)
+    }
+
+    /// Adds up what is in [`Nested`] for a container and those around it. This
+    /// is the same however layout got there.
+    fn nested(&mut self, id: u32) -> Nested {
+        let (mut way, mut at, mut sum) = (Vec::new(), id, Nested::default());
+        while at != NONE {
+            let b = self.t.b(at);
+            if matches!(b.kind, Kind::Flex | Kind::Grid) {
+                if let Some(known) = self.nested.get(&at) {
+                    sum = *known;
+                    break;
+                }
+                way.push(at);
+            }
+            at = b.parent;
+        }
+        for c in way.into_iter().rev() {
+            let twice = match self.t.b(c).kind {
+                Kind::Grid => {
+                    sum.tracks += self.tracks_of(c, &self.flex_items(c));
+                    parts_of_height(self.st(c)) || thin_rows(self.st(c))
+                }
+                _ => self.flex_items(c).iter().any(|k| self.collapsed(*k)),
+            };
+            sum.twice += u32::from(twice);
+            self.nested.insert(c, sum);
+        }
+        sum
+    }
+
+    /// Whether a container that is laid out twice is inside of too many others.
+    #[cold]
+    fn too_often(&mut self, id: u32) -> bool {
+        self.nested(id).twice > MAX_TWICE
+    }
+
+    /// Whether a grid cannot be laid out as one: `taffy` cannot number its
+    /// tracks, or they are too many together with those around.
+    fn no_grid(&mut self, id: u32, items: &[u32]) -> bool {
+        self.huge(items)
+            || self.tracks_of(id, items) >= FEW_TRACKS && self.nested(id).tracks > MAX_NESTED
+    }
+
     /// Lays out the content of a flex or grid container of width `w`.
     pub fn layout_flex(
         &mut self,
@@ -1711,9 +1951,17 @@ impl<'a> Engine<'a> {
             // Such rows are as high as their content first, and then refer to
             // the height that comes from that.
             self.open = true;
+            if self.too_often(id) {
+                // The rows stay as high as their content.
+                return self.layout_flex_once(id, w, None, limits, basis, full);
+            }
             h = Some(self.layout_flex_once(id, w, None, limits, basis, false).h);
         }
-        if h.is_none() && self.t.b(id).kind == Kind::Grid && thin_rows(self.st(id)) {
+        if h.is_none()
+            && self.t.b(id).kind == Kind::Grid
+            && thin_rows(self.st(id))
+            && !self.too_often(id)
+        {
             // Fractions that are less than one together refer to the height
             // that comes from them.
             h = Some(self.layout_flex_once(id, w, None, limits, basis, false).h);
@@ -1745,7 +1993,8 @@ impl<'a> Engine<'a> {
         // Struts (CSS Flexbox 1 section 4.4): collapsed items with the size
         // they have before they collapse.
         let mut struts: Vec<(u32, f32, f32)> = Vec::new();
-        if !grid && !whole && list.iter().any(|c| self.collapsed(*c)) {
+        // Too far inside they are like others.
+        if !grid && !whole && list.iter().any(|c| self.collapsed(*c)) && !self.too_often(id) {
             self.whole = true;
             let laid = self.layout_flex_once(id, w, h, limits, basis, false);
             let gone = list.iter().filter(|c| self.collapsed(**c));
@@ -1762,7 +2011,9 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        if grid && self.huge(&list) {
+        if grid && self.no_grid(id, &list) {
+            // They are for this one.
+            (self.open, self.loose) = (false, false);
             let mut fl = crate::flow::Flow::new(e.top());
             self.flow_inside(id, &mut fl, 0.0, e.left(), cw, ch, full);
             fl.settle();
@@ -1791,6 +2042,8 @@ impl<'a> Engine<'a> {
             }
         }
         let mut items = Items::default();
+        // In the order of the items.
+        let mut struts = struts.into_iter().peekable();
         let loose = std::mem::take(&mut self.loose);
         let mut odd = false;
         let cross = if grid { None } else { self.flex_cross_axis(id) };
@@ -1804,7 +2057,7 @@ impl<'a> Engine<'a> {
             if loose {
                 s.align_self = Some(AlignItems::START);
             }
-            if let Some(strut) = struts.iter().find(|s| s.0 == c) {
+            if let Some(strut) = struts.next_if(|s| s.0 == c) {
                 let zero = taffy::LengthPercentageAuto::length(0.0);
                 s = Style {
                     flex_basis: Dimension::length(0.0),
@@ -2093,7 +2346,7 @@ impl<'a> Engine<'a> {
             list.retain(|c| !self.collapsed(*c));
         }
         if self.t.b(id).kind == Kind::Grid {
-            if self.huge(&list) {
+            if self.no_grid(id, &list) {
                 let mut out = (0.0f32, 0.0f32);
                 for c in list {
                     let (a, z) = self.contribution(c);

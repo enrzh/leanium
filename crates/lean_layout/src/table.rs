@@ -14,6 +14,11 @@ use crate::engine::{finite, Cb, Edges, Engine, Laid};
 
 /// Columns made by `colspan` alone.
 const MAX_COLUMNS: u32 = 1000;
+/// The most slots of all tables that are looked at because of `rowspan`, and
+/// the most rows that all cells with one have together. Without a limit both
+/// grow with the square of the number of cells. A thousand cells over fifty
+/// thousand rows are within it.
+const MAX_SPANNED: usize = if cfg!(test) { 500_000 } else { 50_000_000 };
 
 #[derive(Clone, Copy, Debug)]
 struct Cell {
@@ -64,6 +69,14 @@ struct Side {
     from: (u32, u8),
 }
 
+/// Lets cells end in front of a row at the latest. Each has one row at least.
+fn end_spans(cells: &mut [Cell], spans: &mut Vec<usize>, end: u32) {
+    for i in spans.drain(..) {
+        let c = &mut cells[i];
+        c.rows = c.rows.min(end - c.row).max(1);
+    }
+}
+
 impl Engine<'_> {
     fn collapses(&self, id: u32) -> bool {
         self.st(id).text.border_collapse == BorderCollapse::Collapse
@@ -77,7 +90,7 @@ impl Engine<'_> {
         (finite(s.x).max(0.0), finite(s.y).max(0.0))
     }
 
-    fn slots(&self, id: u32) -> Grid {
+    fn slots(&mut self, id: u32) -> Grid {
         let mut g = Grid::default();
         // Header rows come first and footer rows last, wherever they are.
         let mut groups: [Vec<u32>; 3] = Default::default();
@@ -119,6 +132,8 @@ impl Engine<'_> {
         // Per column, the first row that is free again.
         let mut busy: Vec<u32> = Vec::new();
         let mut spans: Vec<usize> = Vec::new();
+        // Slots that were taken, and whether some cell has several rows.
+        let (mut taken, mut spanned) = (self.spanned.0, false);
         for c in groups.iter().flatten().copied() {
             let grouped = self.t.b(c).kind == Kind::RowGroup;
             let mut row = if grouped { self.t.b(c).first } else { c };
@@ -138,18 +153,29 @@ impl Engine<'_> {
                         }
                         while busy.get(col as usize).is_some_and(|v| *v > r) {
                             col += 1;
+                            taken += 1;
+                        }
+                        if taken > MAX_SPANNED && !spans.is_empty() {
+                            // All end here, as they do with their row group.
+                            end_spans(&mut g.cells, &mut spans, r);
+                            busy.fill(0);
                         }
                         let (cols, rows) = match self.t.span(k) {
                             None => (1, 1),
                             Some(v) => (v >> 16, v & 0xFFFF),
                         };
                         let cols = cols.min(MAX_COLUMNS.saturating_sub(col)).max(1);
-                        let rows = if rows == 0 { 65534 } else { rows };
+                        let rows = match rows {
+                            _ if taken > MAX_SPANNED => 1,
+                            0 => 65534,
+                            n => n,
+                        };
                         if busy.len() < (col + cols) as usize {
                             busy.resize((col + cols) as usize, 0);
                         }
                         busy[col as usize..(col + cols) as usize].fill(r + rows);
                         if rows > 1 {
+                            spanned = true;
                             spans.push(g.cells.len());
                         }
                         g.cells.push(Cell {
@@ -169,17 +195,22 @@ impl Engine<'_> {
             // neighbours; only real groups end a rowspan.
             if grouped {
                 let end = g.rows.len() as u32;
-                for i in spans.drain(..) {
-                    let c = &mut g.cells[i];
-                    c.rows = c.rows.min(end - c.row).max(1);
-                }
+                end_spans(&mut g.cells, &mut spans, end);
                 busy.iter_mut().for_each(|v| *v = (*v).min(end));
             }
         }
         let end = g.rows.len() as u32;
-        for i in spans {
-            let c = &mut g.cells[i];
-            c.rows = c.rows.min(end - c.row).max(1);
+        end_spans(&mut g.cells, &mut spans, end);
+        self.spanned.0 = taken;
+        if spanned {
+            let mut left = MAX_SPANNED - self.spanned.1;
+            for c in g.cells.iter_mut().filter(|c| c.rows > 1) {
+                match left.checked_sub(c.rows as usize) {
+                    Some(n) => left = n,
+                    None => c.rows = 1,
+                }
+            }
+            self.spanned.1 = MAX_SPANNED - left;
         }
         let count = count.max(column.min(MAX_COLUMNS));
         g.columns = vec![Column::default(); count as usize];

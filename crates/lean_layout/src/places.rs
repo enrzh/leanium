@@ -115,7 +115,7 @@ impl LayoutResult {
                 return text;
             }
         }
-        let tracks = self.tree.grids.get(&id)?;
+        let (tracks, _) = self.tree.grids.get(&id)?;
         // Scripts see lengths as they are without `zoom`.
         let zoom = st.extra().zoom;
         let text = match (&**tracks, rows) {

@@ -10,9 +10,11 @@ use lean_dom::NodeId;
 use lean_paint::{Point, Rect};
 use lean_style::StyleChange;
 
-use crate::boxes::Kind;
+use crate::boxes::{Kind, Tracks};
+use crate::build::{cut, MAX_MADE};
+use crate::flex::{add_names, cut_names, Name, MAX_NAME, MAX_NAMES};
 use crate::random::{random_html, smallest, Live, Random, PROPS};
-use crate::tests::fonts;
+use crate::tests::{fonts, page};
 use crate::{BoxIndex, Size, TextPosition, View};
 
 /// Lengths that are put into every property of [`LONG`].
@@ -370,4 +372,457 @@ fn hostile_sizes_do_not_end_the_process() {
     drop(std::panic::take_hook());
     let all: Vec<_> = failed.into_values().collect();
     assert!(all.is_empty(), "{}", all.join("\n\n"));
+}
+
+// ----- products of two numbers that a page chooses -----
+
+/// The names of the lines are counted against the tracks of a repetition, of
+/// which `taffy` counts no more than 65,535.
+#[test]
+fn more_tracks_in_a_repetition_than_can_be_counted() {
+    let tracks = "1px ".repeat(65_536);
+    for axis in ["columns", "rows"] {
+        for count in ["2", "auto-fill"] {
+            let html = format!(
+                "<div style='display:grid;width:99px;height:99px;grid-template-{axis}:\
+                 5px [a] repeat({count},{tracks}) [b]'><div id=x style='grid-{side}:a'></div></div>",
+                side = &axis[..axis.len() - 1],
+            );
+            let r = page(&html).rect("x");
+            let at = if axis == "columns" { r.x } else { r.y };
+            assert_eq!(at, 5.0, "{axis} {count}");
+        }
+    }
+}
+
+/// Balancing takes memory for each item times each line.
+#[test]
+fn too_many_items_to_balance() {
+    // Three boxes fit into a line. This is where the last four are.
+    let last = |n: usize, wrap: &str| {
+        let items = "<i style='flex:none;width:30px;height:9px'></i>".repeat(n - 4);
+        let html = format!(
+            "<div style='display:flex;flex-wrap:{wrap};width:100px'>\
+             {items}<b id=a style='width:30px'></b><b id=b style='width:30px'></b>\
+             <b id=c style='width:30px'></b><b id=d style='width:30px'></b></div>"
+        );
+        let p = page(&html);
+        ["a", "b", "c", "d"].map(|i| p.rect(i).x)
+    };
+    // Four boxes: two and two, or three and one.
+    assert_eq!(last(4, "balance"), [0.0, 30.0, 0.0, 30.0]);
+    assert_eq!(last(4, "wrap"), [0.0, 30.0, 60.0, 0.0]);
+    for (wrap, plain) in [
+        ("balance", "wrap"),
+        ("wrap-reverse balance", "wrap-reverse"),
+    ] {
+        assert_eq!(last(3_001, wrap), last(3_001, plain));
+        assert_ne!(last(2_998, wrap), last(2_998, plain));
+    }
+}
+
+/// Every name counts as often as it is repeated.
+#[test]
+fn very_many_names_of_lines() {
+    let names = "a ".repeat(20_000);
+    let html = format!(
+        "<div style='display:grid;grid-template-columns:repeat(1000,[{names}] 1px)'>\
+         <div id=x style='grid-column:a 2'></div>\
+         <div id=y style='display:grid;grid-row:2;grid-column:1/-1;\
+         grid-template-columns:subgrid repeat(1000,[b {names}])'>\
+         <div id=z style='grid-column:b 3'></div></div></div>"
+    );
+    let p = page(&html);
+    // What there is still works.
+    assert_eq!(p.rect("x").x, 1.0);
+    assert_eq!(p.rect("z").x, 2.0);
+    for t in p.out.tree.grids.values() {
+        let Tracks::Grid(t) = &*t.0 else { continue };
+        let all: usize = t.columns.iter_line_names().map(|n| n.len()).sum();
+        assert!(all <= MAX_NAMES);
+    }
+    for s in p.out.tree.shared.values() {
+        let lines = s.columns.iter().flat_map(|l| &l.names);
+        assert!(lines.map(Vec::len).sum::<usize>() <= MAX_NAMES);
+    }
+}
+
+#[test]
+fn names_are_cut_where_they_become_too_many() {
+    let name = |s: &str| Name::from(s);
+    let mut lines = vec![vec![name("a"), name("b")], vec![], vec![name("c"); 3]];
+    assert_eq!(cut_names(&mut lines, 9), 5);
+    assert_eq!(cut_names(&mut lines, 3), 3);
+    assert_eq!(lines, [vec![name("a"), name("b")], vec![], vec![name("c")]]);
+    let (mut line, mut left) = (Vec::new(), 2);
+    let long = name(&"x".repeat(MAX_NAME + 1));
+    add_names(
+        &mut line,
+        &[long, name("a"), name("b"), name("c")],
+        &mut left,
+    );
+    assert_eq!((line, left), (vec![name("a"), name("b")], 0));
+}
+
+/// Where the tracks of all grids are is kept, so not all of them can have ten
+/// thousand.
+#[test]
+fn very_many_tracks_in_very_many_grids() {
+    let tracks = "1px ".repeat(10);
+    let grid =
+        format!("<div style='display:grid;grid-template-columns:repeat(1000,{tracks})'></div>");
+    let p = page(&grid.repeat(60));
+    let tracks = |t: &Tracks| match t {
+        Tracks::Grid(t) => t.columns.positions.len(),
+        Tracks::Lanes(_) => 0,
+    };
+    let all: Vec<usize> = p.out.tree.grids.values().map(|t| tracks(&t.0)).collect();
+    assert!(all.iter().all(|n| *n == 10_000));
+    // There is less room in tests.
+    assert!((30..=40).contains(&all.len()), "{}", all.len());
+}
+
+/// All text that the style makes has one limit, wherever it is from.
+#[test]
+fn very_much_text_from_the_style() {
+    // Words, as a single one takes long. There are 40 KB of them.
+    let long = "\u{E9}\u{E9}\u{E9} ".repeat(5_800);
+    let attribute = format!("<i class=c title='{long}'></i>").repeat(20);
+    let (open, close) = ("<div>".repeat(40), "</div>".repeat(40));
+    let texts = [
+        "<i class=a></i>".repeat(20),
+        "<ol class=b><li>x</ol>".repeat(20),
+        "<ol class=o><li>x</ol>".repeat(20),
+        attribute,
+        "<q>x</q>".repeat(20),
+        format!("{open}x{close}"),
+    ];
+    let style = format!(
+        "<style>.a::before{{content:'{long}'}}.b{{list-style-type:'{long}'}}\
+         .o{{list-style:'{long}' inside}}.c::after{{content:attr(title)}}\
+         q{{quotes:'{long}' ''}}div{{counter-reset:n}}\
+         div::before{{content:counters(n,'{long}')}}</style>"
+    );
+    for (i, text) in texts.iter().enumerate() {
+        // The end is there, whatever was cut.
+        let p = page(&format!("{style}{text}<p id=end>end</p>"));
+        let all = p.out.tree.text.len();
+        assert!(all > MAX_MADE * 9 / 10, "{i}: {all}");
+        assert!(all < MAX_MADE + 1_000, "{i}: {all}");
+        assert!(p.rect("end").height > 0.0, "{i}");
+    }
+}
+
+#[test]
+fn texts_are_cut_between_letters() {
+    let t = "a\u{E9}\u{20AC}";
+    let cuts = [0, 1, 2, 3, 4, 5, 6, 9].map(|n| cut(t, n));
+    assert_eq!(cuts, [0, 1, 1, 3, 3, 3, 6, 6]);
+}
+
+/// Names of counters cost memory for each open element.
+#[test]
+fn very_many_counters() {
+    let names = |k: usize| (0..200).map(|i| format!("c{k}-{i} 1 ")).collect::<String>();
+    let open: String = (0..60)
+        .map(|k| format!("<div style='counter-reset:{}'>", names(k)))
+        .collect();
+    let html = format!(
+        "<style>#x::before{{content:counter(c0-7) counter(c59-7)}}</style>\
+         {open}<b id=x></b>"
+    );
+    let p = page(&html);
+    // The last ones are too many, and like those that nobody has set.
+    assert_eq!(&p.out.tree.text[..], "10");
+}
+
+/// Each row has a cell that goes on to the end, so that each has to go past all
+/// that began above.
+#[test]
+fn a_staircase_of_rowspans() {
+    let table = |rows: usize| {
+        let steps = "<tr><td rowspan=0>".repeat(rows - 1);
+        let html = format!(
+            "<style>tr{{height:1px}}td{{padding:0;width:1px}}</style>\
+             <table cellspacing=0 cellpadding=0>{steps}<tr><td id=x></table>"
+        );
+        page(&html).rect("x")
+    };
+    // It is a real staircase as long as it is not too long.
+    assert_eq!((table(100).x, table(100).y), (99.0, 99.0));
+    // Those that are open end somewhere, and the rest is in the first column.
+    let r = table(1_500);
+    assert_eq!((r.x, r.y), (0.0, 1_499.0));
+}
+
+/// No slot is looked at twice here, but all rows of every cell are added up.
+#[test]
+fn many_cells_over_many_rows() {
+    let html = format!(
+        "<style>td{{padding:0}}tr{{height:1px}}</style>\
+         <table cellspacing=0 cellpadding=0><tr><td id=a rowspan=0>{}<td id=b rowspan=0>{}</table>",
+        "<td rowspan=0>".repeat(898),
+        "<tr>".repeat(1_500),
+    );
+    let p = page(&html);
+    // There is room for the first ones only.
+    assert_eq!((p.rect("a").height, p.rect("b").height), (1_501.0, 1.0));
+}
+
+/// Subgrids of lanes without a place count in every track.
+#[test]
+fn many_subgrids_that_can_be_anywhere() {
+    let sub = |w: u32| {
+        format!(
+            "<div style='display:grid;grid-template-columns:subgrid'>\
+             <b style='width:{w}px'></b></div>"
+        )
+    };
+    let subs: String = (0..300).map(|i| sub(1 + i % 7)).collect();
+    let html = format!(
+        "<div style='display:grid-lanes;width:0;grid-template-columns:repeat(300,auto)'>\
+         {subs}<b id=x style='grid-column:300'></b></div>"
+    );
+    // The widest one counts everywhere.
+    assert_eq!(page(&html).rect("x").x, 299.0 * 7.0);
+}
+
+/// Each collapsed item is found at once.
+#[test]
+fn many_collapsed_items() {
+    let item = "<i style='visibility:collapse;width:9px;height:3px'></i>\
+                <b style='width:1px;height:1px'></b>";
+    let html = format!(
+        "<div style='display:flex;flex-wrap:wrap;width:600px'>{}<b id=x style='width:5px'></b></div>",
+        item.repeat(500)
+    );
+    let r = page(&html).rect("x");
+    assert_eq!((r.x, r.height), (500.0, 3.0));
+}
+
+/// Tables that are small enough one by one.
+#[test]
+fn many_staircases_of_rowspans() {
+    let steps = "<tr><td rowspan=0>".repeat(899);
+    let table =
+        |id: &str| format!("<table cellspacing=0 cellpadding=0>{steps}<tr><td id={id}></table>");
+    let html = format!(
+        "<style>tr{{height:1px}}td{{padding:0;width:1px}}</style>{}{}{}",
+        table("a"),
+        table("b"),
+        table("c")
+    );
+    let p = page(&html);
+    assert_eq!(p.rect("a").x, 899.0);
+    // The second one is cut on its way, and the third one is none.
+    assert_eq!((p.rect("b").x, p.rect("c").x), (0.0, 0.0));
+    assert_eq!(p.rect("c").y, 2_699.0);
+}
+
+/// The tracks of all grids around are in memory while the innermost one is laid
+/// out.
+#[test]
+fn very_many_tracks_in_nested_grids() {
+    let nest = |n: usize, style: &str| {
+        let open = format!("<div style='display:grid;{style}'>").repeat(n);
+        let p = page(&format!("{open}<b id=x style='width:5px;height:7px'></b>"));
+        assert_eq!(
+            (p.rect("x").width, p.rect("x").height),
+            (5.0, 7.0),
+            "{style}"
+        );
+        p.out.tree.grids.len()
+    };
+    // There is less room in tests.
+    let many = "1px ".repeat(10);
+    assert_eq!(
+        nest(30, &format!("grid-template-columns:repeat(1000,{many})")),
+        9
+    );
+    assert_eq!(nest(30, "grid-template-rows:repeat(auto-fill,9px)"), 9);
+    assert_eq!(nest(30, "grid-row:900/901"), 28);
+    // Few tracks do not count.
+    assert_eq!(nest(200, "grid-template-columns:repeat(500,auto)"), 200);
+}
+
+/// What is around a box may give it more than one size. If each of those led to
+/// several sizes of the box inside, time would grow by a factor per level, and
+/// remembered results would not help. The sizes here are all different, as the
+/// padding and the part do not commute.
+#[test]
+fn nested_containers_are_not_laid_out_exponentially_often() {
+    let count = |style: &str, before: &str, n: usize| {
+        let open = format!("<div style='{style}'>{before}").repeat(n);
+        let close = "</div>".repeat(n);
+        crate::engine::LAID.with(|n| n.set(0));
+        page(&format!(
+            "<div style='display:grid;align-items:start;width:1000000px;height:1000000px'>\
+             {open}<b style='width:5px;height:5px'></b>{close}</div>"
+        ));
+        crate::engine::LAID.with(|n| n.get())
+    };
+    let gone = "<i style='visibility:collapse;flex:1'></i>";
+    let mut slow = Vec::new();
+    for (style, before) in [
+        // Twice for the rows, with a height that comes from the least one.
+        ("display:grid;align-items:start;min-height:99%;grid-template-rows:99%;padding:1px", ""),
+        ("display:grid;align-items:start;min-height:99%;grid-template-rows:.9fr;padding:1px", ""),
+        ("display:grid;align-items:start;min-height:99%;row-gap:9%;padding:1px", "<i></i>"),
+        // Twice for the struts.
+        ("display:flex;flex:1;padding:1px", gone),
+        ("display:flex;flex:1;flex-direction:column;height:99%;padding:1px", gone),
+        ("display:flex;flex:1;flex-wrap:wrap;padding:1px", gone),
+        // Only `taffy` decides how often.
+        ("display:grid;grid-template-rows:99%;padding:1px", ""),
+        ("display:grid;height:99%;grid-template-rows:99%;padding:1px", ""),
+        ("display:grid;height:99%;grid-template:1fr/1fr;padding:1px", ""),
+        ("display:grid;height:99%;grid-template:minmax(9%,1fr)/minmax(9%,1fr);padding:1px", ""),
+        ("display:grid;justify-items:start;grid-template-columns:99%;padding:1px", ""),
+        ("display:grid;justify-items:start;width:99%;grid-template-columns:99%;padding:1px", ""),
+        ("display:grid;height:99%;aspect-ratio:1;padding:1px", ""),
+        ("display:grid;justify-items:start;height:99%;aspect-ratio:1;grid-template:99%/auto;padding:1px", ""),
+        ("display:flex;flex:1;flex-direction:column;min-height:99%;padding:1px", ""),
+        ("display:flex;flex-wrap:wrap;height:99%;padding:1px", ""),
+        ("display:flex;height:99%;aspect-ratio:1;padding:1px", ""),
+        ("display:grid;align-items:baseline;min-height:99%;grid-template-rows:99%;padding:1px", "a"),
+        ("display:grid-lanes;height:99%;grid-template-columns:99%;padding:1px", ""),
+    ] {
+        let all = [4, 8, 16].map(|n| count(style, before, n));
+        // 65,536 is what doubling leads to. With 8 of them there are 256 for
+        // each of the others, and some more.
+        if all[2] > 20_000 {
+            slow.push(format!("{all:?} {style}"));
+        }
+    }
+    assert!(slow.is_empty(), "{}", slow.join("\n"));
+}
+
+/// Every subgrid has all lines of the grid around it for itself.
+#[test]
+fn very_many_lines_of_subgrids() {
+    let sub = |id: &str, inside: &str| {
+        format!(
+            "<div id={id} style='grid-column:1/-1;display:grid;\
+             grid-template-columns:subgrid'>{inside}</div>"
+        )
+    };
+    let html = format!(
+        "<div style='display:grid;width:4000px;gap:0 1px;\
+         grid-template-columns:repeat(1000,1px 1px 1px 1px)'>{}{}{}</div>",
+        sub("a", "<b id=x style='grid-column:-2'></b>"),
+        sub("", "").repeat(500),
+        sub(
+            "z",
+            "<b id=y style='grid-column:3'></b><b id=v style='grid-column:-2'></b>"
+        )
+    );
+    let p = page(&html);
+    let shared = &p.out.tree.shared;
+    let lines: usize = (shared.values())
+        .filter_map(|s| s.columns.as_ref())
+        .map(|l| l.sizes.len())
+        .sum();
+    // There is less room in tests. Some always have a few.
+    assert!((50_000..=110_000).contains(&lines), "{lines}");
+    assert!(p.out.tree.memory() > lines * 28);
+    // The first ones are whole. In the others the last track is the rest.
+    assert_eq!((p.rect("x").x, p.rect("x").width), (7_998.0, 1.0));
+    assert_eq!((p.rect("y").x, p.rect("y").width), (4.0, 1.0));
+    assert_eq!((p.rect("v").x, p.rect("v").width), (30.0, 7_969.0));
+    assert_eq!(p.rect("a").width, p.rect("z").width);
+}
+
+/// Lines that a page asks for end at 1,000, but not the tracks that there are.
+#[test]
+fn stand_ins_behind_a_thousand_tracks() {
+    let html = "<div style='display:grid-lanes;width:0;\
+                grid-template-columns:repeat(1000,auto) repeat(500,auto)'>\
+                <div style='display:grid;grid-template-columns:subgrid'>\
+                <b style='width:7px'></b></div>\
+                <b id=x style='grid-column:-2'></b></div>";
+    assert_eq!(page(html).rect("x").x, 1_499.0 * 7.0);
+}
+
+/// Updates add up: what they leave behind is only gone with a new page.
+#[test]
+fn text_from_the_style_in_many_updates() {
+    let long = "abc ".repeat(12_000);
+    let items = "<p>x</p>".repeat(60);
+    let mut live = Live::new(&format!(
+        "<style>.a::before{{content:'{long}'}}</style><div>{items}</div>"
+    ));
+    let all = live.doc.descendants(live.doc.root());
+    let all: Vec<NodeId> = all.filter(|n| live.doc.tag_name(*n) == Some("p")).collect();
+    let set = |live: &mut Live, p: NodeId, class: &str| {
+        live.change(|doc| {
+            let c = StyleChange::attribute(doc, p, "class");
+            doc.set_attr(p, "class", class).unwrap();
+            vec![c]
+        });
+        assert!(live.page.tree.text.len() < 2 * MAX_MADE + 1_000);
+        assert!(live.page.tree.made <= MAX_MADE);
+    };
+    // The same one again and again is always whole.
+    for i in 0..40 {
+        set(&mut live, all[0], ["a", ""][i % 2]);
+        assert_eq!(live.difference(), None, "{i}");
+    }
+    for p in all {
+        set(&mut live, p, "a");
+    }
+}
+
+/// Grids with few enough tracks one by one.
+#[test]
+fn some_tracks_in_very_many_grids() {
+    let grid = "<div style='display:grid;grid-template-columns:repeat(450,1px)'></div>";
+    let p = page(&grid.repeat(3_000));
+    let t = &p.out.tree;
+    let all: usize = t.grids.values().map(|g| g.1 as usize).sum();
+    assert_eq!(all, t.kept);
+    // There is less room in tests.
+    assert!((799_000..=800_000).contains(&all), "{all}");
+}
+
+/// Containers with few enough items one by one.
+#[test]
+fn many_containers_to_balance() {
+    let flex = |id: &str| {
+        let items = "<i style='flex:none;width:30px;height:9px'></i>".repeat(2_496);
+        format!(
+            "<div style='display:flex;flex-wrap:balance;width:100px'>{items}\
+             <i id={id} style='flex:none;width:30px;height:9px'></i></div>"
+        )
+    };
+    // 2,497 are one more than fill lines of three.
+    let few = "<div style='display:flex;flex-wrap:balance;width:100px'>\
+               <b style='width:30px'></b><b style='width:30px'></b>\
+               <b style='width:30px'></b><b id=few style='width:30px'></b></div>";
+    let p = page(&format!("{}{}{few}", flex("a"), flex("b")));
+    let y = |id: &str| p.rect(id).y;
+    // Both have as many lines, but the last one of the second has one item.
+    assert_eq!(y("b") - y("a"), 833.0 * 9.0);
+    assert!(p.rect("a").x > 0.0);
+    assert_eq!(p.rect("b").x, 0.0);
+    // Those with few items always are.
+    assert_eq!(p.rect("few").x, 30.0);
+}
+
+/// Every element looks through the counters around it.
+#[test]
+fn many_elements_that_look_for_counters() {
+    let set: String = (0..5_000).map(|i| format!("c{i} ")).collect();
+    let html = |set: &str| {
+        format!(
+            "<style>p{{counter-increment:c0}}p::before{{content:counter(c0) ' '}}</style>\
+             <div style='counter-reset:{set}'>{}</div>",
+            "<p>x</p>".repeat(3_000)
+        )
+    };
+    // With few of them all count.
+    let p = page(&html("c0 c1 c2"));
+    assert!(p.out.tree.text.contains("3000 x"));
+    // Setting up so many is 25 million already, and there is less room in tests.
+    let p = page(&html(&set));
+    assert!(p.out.tree.text.ends_with("0 x") && !p.out.tree.text.contains("3000 x"));
 }

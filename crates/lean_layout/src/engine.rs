@@ -1,6 +1,6 @@
 //! Shared state of layout, box sizing and independent formatting contexts.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -412,12 +412,28 @@ pub struct Engine<'a> {
     /// Containing blocks of absolutely positioned boxes that are not what they
     /// would be, see `anchor.rs`.
     pub areas: HashMap<u32, crate::abs::Area>,
+    /// What cells with a `rowspan` have cost in all tables so far: slots that
+    /// were passed, and rows.
+    pub spanned: (usize, usize),
+    /// Whether flex containers with many items are too much to balance, and
+    /// what the others cost.
+    pub balanced: RefCell<(HashMap<u32, bool>, usize)>,
+    /// The lines that subgrids have.
+    pub lines: crate::subgrid::Given,
+    /// What is known about containers and those around them.
+    pub nested: HashMap<u32, crate::flex::Nested>,
     pub pace: Option<Pace<'a>>,
     /// The block around that shows only some of its lines.
     pub clamp: Option<crate::clamp::Clamp>,
     /// Time is up: everything returns as fast as it can, and nothing that is
     /// computed on the way counts.
     pub stopped: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often the inside of a box was laid out on its own.
+    pub static LAID: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Runs `f` with enough stack. Nesting is capped at build time, so this only
@@ -471,6 +487,10 @@ impl<'a> Engine<'a> {
             scratch: Vec::new(),
             grids: HashMap::new(),
             areas: HashMap::new(),
+            spanned: (0, 0),
+            balanced: Default::default(),
+            lines: Default::default(),
+            nested: HashMap::new(),
             pace: None,
             clamp: None,
             stopped: false,
@@ -1607,6 +1627,8 @@ impl<'a> Engine<'a> {
                 if self.pause() {
                     return Laid::default();
                 }
+                #[cfg(test)]
+                LAID.with(|n| n.set(n.get() + 1));
                 let outer = self.across.take();
                 // Rare, and large to move.
                 let clamp = match self.clamp.is_some() {

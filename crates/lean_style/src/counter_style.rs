@@ -11,6 +11,15 @@ use crate::parse::{self as p, err, Res};
 
 /// Longer numbers are shown in the fallback style.
 const MAX_SYMBOLS: usize = 200;
+/// And those with more bytes than this. Numbers in a style can be made from
+/// those of others several times over, for each item of a list.
+const MAX_BYTES: usize = 4_096;
+
+/// A symbol several times, if that is not too long.
+fn repeat(symbol: &str, times: usize) -> Option<String> {
+    let fits = times <= MAX_SYMBOLS && symbol.len().saturating_mul(times) <= MAX_BYTES;
+    fits.then(|| symbol.repeat(times))
+}
 
 /// How the symbols of a [`CounterStyle`] make numbers.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -91,7 +100,7 @@ impl CounterStyle {
         let sign = value < 0 && (self.has_sign() || extends);
         let n = value.unsigned_abs() as usize;
         let len = self.symbols.len();
-        let symbol = |i: usize| self.symbols.get(i).map(|s| s.to_string());
+        let symbol = |i: usize| repeat(self.symbols.get(i)?, 1);
         let mut out = match &self.system {
             _ if len == 0 && !extends && self.system != CounterSystem::Additive => return None,
             CounterSystem::Cyclic => {
@@ -104,21 +113,22 @@ impl CounterStyle {
             }
             CounterSystem::Symbolic => {
                 let i = n.checked_sub(1)?;
-                let times = i / len + 1;
-                if times > MAX_SYMBOLS {
-                    return None;
-                }
-                symbol(i % len)?.repeat(times)
+                repeat(self.symbols.get(i % len)?, i / len + 1)?
             }
             CounterSystem::Numeric | CounterSystem::Alphabetic => {
                 let letters = self.system == CounterSystem::Alphabetic;
                 if len < 2 || letters && n == 0 {
                     return None;
                 }
-                let (mut n, mut all) = (n, Vec::new());
+                let (mut n, mut all, mut bytes) = (n, Vec::new(), 0);
                 while n > 0 || all.is_empty() {
                     n -= usize::from(letters);
-                    all.push(&*self.symbols[n % len]);
+                    let s = &*self.symbols[n % len];
+                    bytes += s.len();
+                    if bytes > MAX_BYTES {
+                        return None;
+                    }
+                    all.push(s);
                     n /= len;
                 }
                 all.iter().rev().copied().collect()
@@ -126,20 +136,20 @@ impl CounterStyle {
             CounterSystem::Additive => {
                 let (mut n, mut out, mut count) = (n, String::new(), 0);
                 if n == 0 {
-                    return self
-                        .additive
-                        .iter()
-                        .find(|a| a.0 == 0)
-                        .map(|a| a.1.to_string());
+                    let zero = self.additive.iter().find(|a| a.0 == 0)?;
+                    return repeat(&zero.1, 1);
                 }
                 for (weight, s) in self.additive.iter().filter(|a| a.0 > 0) {
                     let times = n / *weight as usize;
                     count += times;
-                    if count > MAX_SYMBOLS {
+                    out.push_str(&repeat(s, times)?);
+                    if count > MAX_SYMBOLS || out.len() > MAX_BYTES {
                         return None;
                     }
-                    out.push_str(&s.repeat(times));
                     n %= *weight as usize;
+                    if n == 0 {
+                        break;
+                    }
                 }
                 if n > 0 {
                     return None;
@@ -158,10 +168,11 @@ impl CounterStyle {
         };
         if let Some((least, fill)) = &self.pad {
             let missing = (*least as usize).saturating_sub(out.chars().count() + edges);
-            if missing > MAX_SYMBOLS {
-                return None;
-            }
-            out.insert_str(0, &fill.repeat(missing));
+            out.insert_str(0, &repeat(fill, missing)?);
+        }
+        let signs = if sign { before.len() + after.len() } else { 0 };
+        if out.len() + signs > MAX_BYTES {
+            return None;
         }
         Some(match sign {
             true => format!("{before}{out}{after}"),
@@ -369,6 +380,34 @@ mod tests {
             ("system:cyclic;symbols:a", i32::MIN, Some("a")),
         ] {
             assert_eq!(text(css, value).as_deref(), want, "{css} {value}");
+        }
+    }
+
+    /// Those are in the fallback style.
+    #[test]
+    fn numbers_that_are_too_long() {
+        let long = "x".repeat(100);
+        for (css, last) in [
+            ("symbols:'@'", 40),
+            ("system:additive;additive-symbols:1 '@'", 40),
+            ("system:extends decimal;pad:1 '@'", i32::MAX),
+            ("system:extends decimal;pad:40 '@'", 9),
+        ] {
+            let css = css.replace('@', &long);
+            assert!(text(&css, last).is_some(), "{css}");
+        }
+        for (css, value) in [
+            ("symbols:'@'", 41),
+            ("system:additive;additive-symbols:1 '@'", 41),
+            ("system:additive;additive-symbols:0 '@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@'", 0),
+            ("system:cyclic;symbols:'@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@'", 1),
+            ("system:numeric;symbols:'@@' '@@'", i32::MAX),
+            ("system:alphabetic;symbols:'@@' '@@'", i32::MAX),
+            ("system:extends decimal;pad:60 '@'", 9),
+            ("system:numeric;symbols:'0' '1';negative:'@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@'", -1),
+        ] {
+            let css = css.replace('@', &long);
+            assert_eq!(text(&css, value), None, "{value}");
         }
     }
 }

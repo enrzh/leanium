@@ -6,6 +6,7 @@
 //! items of subgrids; the rows likewise; and then everything, while each
 //! subgrid gets the tracks it covers as a fixed template.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use lean_style::{
@@ -16,7 +17,14 @@ use taffy::{GridPlacement, LayoutInput, Line};
 
 use crate::boxes::*;
 use crate::engine::{finite, Engine};
-use crate::flex::{template_of, Items, Name, Style, GHOSTS};
+use crate::flex::{
+    add_names, cut_names, template_of, Items, Name, Style, GHOSTS, MAX_AREAS, MAX_NAME, MAX_NAMES,
+};
+
+/// The most lines that all subgrids of a page keep together, 28 bytes each
+/// without names. A subgrid gets what is left, and always a few.
+const MAX_LINES: usize = if cfg!(test) { 100_000 } else { 4_000_000 };
+const FEW_LINES: usize = 16;
 
 /// The part of a grid's lines that a subgrid covers, in its own order.
 #[derive(Clone, Debug, PartialEq)]
@@ -35,6 +43,23 @@ pub struct Shared {
     pub rows: Option<Lines>,
 }
 
+impl Shared {
+    /// How many lines there are along an axis.
+    fn lines(&self, axis: usize) -> usize {
+        let lines = if axis == 0 { &self.columns } else { &self.rows };
+        lines.as_ref().map_or(0, |l| l.sizes.len())
+    }
+
+    pub fn bytes(&self) -> usize {
+        let of = |l: &Lines| {
+            let names = |n: &Vec<Name>| size_of::<Vec<Name>>() + n.capacity() * size_of::<Name>();
+            l.sizes.capacity() * 4 + l.names.iter().map(names).sum::<usize>()
+        };
+        let lines = self.columns.iter().chain(&self.rows);
+        size_of::<Shared>() + 32 + lines.map(of).sum::<usize>()
+    }
+}
+
 /// Takes the place of an item of a subgrid while the tracks are sized.
 #[derive(Clone, Copy, Debug)]
 pub struct Ghost {
@@ -51,6 +76,15 @@ pub struct Ghost {
 pub struct Slot {
     pub rows: (usize, usize),
     pub columns: (usize, usize),
+}
+
+/// What [`Engine::most_lines`] has given away.
+#[derive(Default)]
+pub struct Given {
+    /// By subgrid and axis.
+    known: HashMap<(u32, usize), usize>,
+    /// All of them. `None` until somebody asks.
+    used: Option<usize>,
 }
 
 /// Areas along one axis: name, first and last line, counted from 1.
@@ -140,7 +174,7 @@ fn keep_inside(line: &mut Line<taffy::GridPlacement<Name>>, lines: &Lines, areas
     };
     let z = z.clamp(1, n.max(1));
     let a = a.clamp(0, z - 1);
-    let to = |v: i32| crate::flex::placement(&GridLine::Line(v + 1));
+    let to = |v: i32| line_at(v + 1);
     *line = Line {
         start: to(a),
         end: to(z),
@@ -156,6 +190,13 @@ pub struct Axis {
     /// Start and end of each track.
     tracks: Vec<Line<f32>>,
     names: Vec<Vec<Name>>,
+}
+
+/// A line that is known to be there, counted from 1 or backwards from -1. Those
+/// that a page asks for end at 1,000, but there can be more tracks.
+fn line_at(n: i32) -> taffy::GridPlacement<Name> {
+    let most = i16::MAX as i32;
+    taffy::GridPlacement::Line((n.clamp(-most, most) as i16).into())
 }
 
 impl Axis {
@@ -177,10 +218,10 @@ impl Axis {
         }
     }
 
-    /// A line as it is written in CSS.
-    fn line(&self, i: usize) -> GridLine {
+    /// A line that exists, for an item.
+    fn line(&self, i: usize) -> taffy::GridPlacement<Name> {
         let at = i as i32 - self.before as i32;
-        GridLine::Line(match at {
+        line_at(match at {
             0.. => at + 1,
             _ => at - self.explicit as i32 - 1,
         })
@@ -355,15 +396,11 @@ pub fn mirror_align(a: Align, yes: bool) -> Align {
 }
 
 /// The names that a subgrid gives to its `n + 1` lines.
-fn own_names(list: &[GridTrack], n: usize) -> Vec<Vec<Name>> {
+fn own_names<'a>(list: &'a [GridTrack], n: usize) -> Vec<Vec<Name>> {
     let mut out = vec![Vec::new(); n + 1];
-    let names = |l: &[GridTrack]| -> Vec<Vec<Name>> {
-        l.iter()
-            .filter_map(|t| match t {
-                GridTrack::LineNames(n) => Some(n.to_vec()),
-                _ => None,
-            })
-            .collect()
+    let names = |t: &'a GridTrack| match t {
+        GridTrack::LineNames(n) => Some(&**n),
+        _ => None,
     };
     let fixed: usize = list
         .iter()
@@ -373,27 +410,33 @@ fn own_names(list: &[GridTrack], n: usize) -> Vec<Vec<Name>> {
             _ => 0,
         })
         .sum();
-    let mut at = 0;
-    let mut put = |n: Vec<Name>| {
-        if let Some(l) = out.get_mut(at) {
-            l.extend(n);
+    let mut lines = out.iter_mut();
+    let mut left = MAX_NAMES;
+    // Whether there may be more lines.
+    let mut put = |n: &[Name]| match lines.next() {
+        Some(l) => {
+            add_names(l, n, &mut left);
+            true
         }
-        at += 1;
+        None => false,
     };
     for t in list {
-        match t {
-            GridTrack::LineNames(n) => put(n.to_vec()),
+        let more = match t {
+            GridTrack::LineNames(n) => put(n),
             GridTrack::Repeat(count, l) => {
-                let l = names(l);
                 let times = match count {
-                    GridRepeat::Count(k) => (*k as usize).min(n + 1),
-                    _ => (n + 1).saturating_sub(fixed) / l.len().max(1),
+                    GridRepeat::Count(k) => *k as usize,
+                    _ => {
+                        let len = l.iter().filter_map(names).count();
+                        (n + 1).saturating_sub(fixed) / len.max(1)
+                    }
                 };
-                for _ in 0..times {
-                    l.iter().for_each(|n| put(n.clone()));
-                }
+                (0..times).all(|_| l.iter().filter_map(names).all(&mut put))
             }
-            _ => {}
+            _ => true,
+        };
+        if !more {
+            break;
         }
     }
     out
@@ -432,9 +475,23 @@ fn own_span(list: &[GridTrack]) -> u32 {
 /// Stand-ins and the tracks they are in.
 type Ghosts = Vec<(Ghost, (usize, usize))>;
 
-/// One stand-in for all that are in as many tracks.
-fn largest(all: &Ghosts) -> Ghosts {
+/// The most stand-ins in lanes for subgrids that can be anywhere.
+pub const MAX_STAND_INS: usize = 20_000;
+
+/// Where those of [`largest`] are if they count in each of `n` tracks. If they
+/// are too many, only the first ones ask for room.
+fn everywhere(all: &Ghosts, n: usize) -> Ghosts {
+    let most = (MAX_STAND_INS / n.max(1)).max(1);
     let mut out = Ghosts::new();
+    for (g, at) in all.iter().take(most) {
+        let span = at.1 - at.0;
+        out.extend((0..n.saturating_sub(span) + 1).map(|p| (*g, (p, p + span))));
+    }
+    out
+}
+
+/// Keeps one stand-in in `out` for all that are in as many tracks.
+fn largest(all: &Ghosts, out: &mut Ghosts) {
     for (g, at) in all {
         let same = |o: &&mut (Ghost, (usize, usize))| {
             o.1 .1 - o.1 .0 == at.1 - at.0 && o.0.shrinks == g.shrinks
@@ -448,7 +505,6 @@ fn largest(all: &Ghosts) -> Ghosts {
             None => out.push((*g, *at)),
         }
     }
-    out
 }
 
 /// The heights of rows and the gap between them.
@@ -526,7 +582,45 @@ impl Engine<'_> {
         free(a) && free(z)
     }
 
-    fn share(&mut self, id: u32, new: Shared) {
+    /// How many of the `n` tracks that a subgrid covers it gets for itself. If
+    /// that is not all, the last one stands for the rest. The answer does not
+    /// get less for the same subgrid.
+    fn most_lines(&mut self, id: u32, axis: usize, n: usize) -> usize {
+        if n <= FEW_LINES {
+            return n;
+        }
+        let known = self.lines.known.get(&(id, axis)).copied();
+        let mut most = known.unwrap_or(0);
+        if n > most {
+            let shared = &self.t.shared;
+            let old = || {
+                shared
+                    .values()
+                    .map(|s| s.lines(0) + s.lines(1))
+                    .sum::<usize>()
+            };
+            let used = self.lines.used.get_or_insert_with(old);
+            if known.is_none() {
+                // What it has from before is replaced.
+                *used -= shared.get(&id).map_or(0, |s| s.lines(axis)).min(*used);
+            }
+            let more = (n - most).min(MAX_LINES.saturating_sub(*used));
+            *used += more;
+            most = (most + more).max(FEW_LINES);
+            self.lines.known.insert((id, axis), most);
+        }
+        n.min(most)
+    }
+
+    fn share(&mut self, id: u32, mut new: Shared) {
+        // Each subgrid copies the names of the grid around it. If there are
+        // many, each has only few: still 800 after 1,000 subgrids, and always
+        // four for each line.
+        let most = MAX_NAMES / (1 + self.t.shared.len() / 4);
+        for l in [&mut new.columns, &mut new.rows].into_iter().flatten() {
+            let most = most.max(4 * l.names.len());
+            cut_names(&mut l.names, most);
+        }
         let old = self.t.shared.get(&id).map(|s| &**s);
         let none = new == Shared::default();
         if old == Some(&new) || old.is_none() && none {
@@ -664,8 +758,8 @@ impl Engine<'_> {
             items.pin(|i, s| {
                 let Some(at) = found.slots.get(i) else { return };
                 let line = |a: &Axis, at: (usize, usize)| Line {
-                    start: crate::flex::placement(&a.line(at.0)),
-                    end: crate::flex::placement(&a.line(at.1)),
+                    start: a.line(at.0),
+                    end: a.line(at.1),
                 };
                 s.grid_row = line(&found.rows, at.rows);
                 s.grid_column = line(&found.columns, at.columns);
@@ -677,7 +771,7 @@ impl Engine<'_> {
         for &(i, c, takes) in &subs {
             // How many rows there are matters for its width.
             let rows = found.slots.get(i).filter(|_| takes[1]).map(|s| {
-                let n = s.rows.1 - s.rows.0;
+                let n = self.most_lines(c, 1, s.rows.1 - s.rows.0);
                 let names = own_names(&self.st(c).rare.grid_template_rows, n);
                 Lines {
                     sizes: vec![0.0; n],
@@ -785,6 +879,9 @@ impl Engine<'_> {
         };
         let at = axis(&first);
         let mut with = items.clone();
+        // Those that count in every track, of all subgrids: there can be many
+        // subgrids, and many tracks.
+        let mut free = Ghosts::new();
         for &&(i, c, _) in &subs {
             let own = if rows {
                 first.slots[i].rows
@@ -808,20 +905,16 @@ impl Engine<'_> {
             }
             // Without a place of its own it counts in every one, and so does
             // what is in it.
-            let anywhere = self.is_free(c, k);
-            if anywhere {
-                ghosts = largest(&ghosts);
+            if self.is_free(c, k) {
+                largest(&ghosts, &mut free);
+                continue;
             }
             for (g, slot) in ghosts {
-                let span = slot.1 - slot.0;
-                let places = match anywhere {
-                    true => 0..at.tracks.len().saturating_sub(span) + 1,
-                    false => slot.0..slot.0 + 1,
-                };
-                for p in places {
-                    self.haunt(g, (p, p + span), &at, k, &mut with);
-                }
+                self.haunt(g, slot, &at, k, &mut with);
             }
+        }
+        for (g, slot) in everywhere(&free, at.tracks.len()) {
+            self.haunt(g, slot, &at, k, &mut with);
         }
         if widths && !rows {
             *items = with;
@@ -851,7 +944,7 @@ impl Engine<'_> {
                 true => (&mut s.grid_row, slot.rows),
                 false => (&mut s.grid_column, slot.columns),
             };
-            let to = |v: usize| crate::flex::placement(&GridLine::Line(v as i32 + 1));
+            let to = |v: usize| line_at(v as i32 + 1);
             let free = |l: &taffy::GridPlacement<Name>| {
                 use taffy::GridPlacement as At;
                 matches!(l, At::Auto | At::Span(_) | At::NamedSpan(..))
@@ -943,7 +1036,9 @@ impl Engine<'_> {
         let mut names: Vec<Vec<Name>> = (at.0..=at.1)
             .map(|i| axis.names.get(i).cloned().unwrap_or_default())
             .collect();
-        for a in r.grid_template_areas.iter().flat_map(|a| &a.areas) {
+        let areas = r.grid_template_areas.iter().flat_map(|a| &a.areas);
+        let areas = areas.filter(|a| a.name.len() <= MAX_NAME);
+        for a in areas.take(MAX_AREAS) {
             let (s, e) = match k {
                 0 => (a.column_start, a.column_end),
                 _ => (a.row_start, a.row_end),
@@ -960,11 +1055,25 @@ impl Engine<'_> {
 
     /// The lines of `axis` between the ones in `at`, as the subgrid `id` of
     /// the grid `outer` sees them.
-    fn lines_of(&self, outer: u32, id: u32, axis: &Axis, at: (usize, usize), k: usize) -> Lines {
-        let n = at.1 - at.0;
+    fn lines_of(
+        &mut self,
+        outer: u32,
+        id: u32,
+        axis: &Axis,
+        at: (usize, usize),
+        k: usize,
+    ) -> Lines {
+        let (n, end) = (self.most_lines(id, k, at.1 - at.0), at.1);
+        let at = (at.0, at.0 + n);
         let mut sizes: Vec<f32> = (at.0..at.1)
             .map(|i| axis.tracks.get(i).map_or(0.0, |t| (t.end - t.start).abs()))
             .collect();
+        if let (true, Some(size)) = (at.1 < end, sizes.last_mut()) {
+            // The last one goes on to the end, in either direction.
+            if let (Some(a), Some(z)) = (axis.tracks.get(at.1 - 1), axis.tracks.get(end - 1)) {
+                *size = (z.end - a.start).max(a.end - z.start);
+            }
+        }
         let gaps: Vec<f32> = (at.0..at.1 - 1).map(|i| axis.gap(i)).collect();
         let around = gaps.iter().copied().fold(0.0, f32::max);
         let around = if gaps.is_empty() {
@@ -1074,7 +1183,9 @@ impl Engine<'_> {
                 (&mut shared.rows, &real.rows),
             ] {
                 if let (Some(to), Some(from)) = (to, from) {
+                    let lines = to.names.len();
                     to.names = from.names.clone();
+                    to.names.resize(lines, Vec::new());
                 }
             }
         }
@@ -1230,6 +1341,11 @@ impl Engine<'_> {
         heights: Option<&Heights>,
         to: &mut Ghosts,
     ) {
+        let n = at.columns.1 - at.columns.0;
+        if self.most_lines(id, 0, n) < n {
+            // There are too many. The items take the room that there is.
+            return;
+        }
         self.bare(id, at.columns, ends, 0, to);
         let slots = self.inner_slots(id, at, ends, 0);
         let rows = match self.t.turns {
@@ -1316,6 +1432,10 @@ impl Engine<'_> {
 
     /// The same for rows. The subgrid already has its width.
     fn row_ghosts(&mut self, id: u32, at: Slot, ends: Ends, to: &mut Ghosts) {
+        let n = at.rows.1 - at.rows.0;
+        if self.most_lines(id, 1, n) < n {
+            return;
+        }
         self.bare(id, at.rows, ends, 1, to);
         let slots = self.inner_slots(id, at, ends, 1);
         // Its items at the heights they have by themselves.
@@ -1346,8 +1466,8 @@ impl Engine<'_> {
 
     fn haunt(&self, ghost: Ghost, at: (usize, usize), axis: &Axis, k: usize, to: &mut Items) {
         let line = |at: (usize, usize)| Line {
-            start: crate::flex::placement(&axis.line(at.0)),
-            end: crate::flex::placement(&axis.line(at.1)),
+            start: axis.line(at.0),
+            end: axis.line(at.1),
         };
         let mut s = Style {
             align_self: Some(crate::flex::items(Align::Start)),
@@ -1371,5 +1491,40 @@ impl Engine<'_> {
             _ => (other, line(at)),
         };
         to.push_ghost(ghost, s);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stand_ins_everywhere() {
+        let ghost = |min: f32| Ghost {
+            min,
+            max: min,
+            height: 0.0,
+            shrinks: false,
+        };
+        let mut all = Ghosts::new();
+        largest(&vec![(ghost(1.0), (0, 1)), (ghost(5.0), (2, 4))], &mut all);
+        largest(&vec![(ghost(3.0), (7, 8)), (ghost(4.0), (0, 2))], &mut all);
+        let at = |g: &Ghosts| -> Vec<_> { g.iter().map(|g| (g.0.min, g.1)).collect() };
+        assert_eq!(at(&all), [(3.0, (0, 1)), (5.0, (2, 4))]);
+        let some = everywhere(&all, 3);
+        let want = [
+            (3.0, (0, 1)),
+            (3.0, (1, 2)),
+            (3.0, (2, 3)),
+            (5.0, (0, 2)),
+            (5.0, (1, 3)),
+        ];
+        assert_eq!(at(&some), want);
+        // Spans times tracks have a limit.
+        let many: Ghosts = (1..=1_000).map(|n| (ghost(1.0), (0, n))).collect();
+        for tracks in [1, 100, 10_000, 30_000] {
+            let n = everywhere(&many, tracks).len();
+            assert!(n <= MAX_STAND_INS.max(tracks), "{tracks}: {n}");
+        }
     }
 }

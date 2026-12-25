@@ -350,7 +350,7 @@ impl Engine<'_> {
         if area.grid == NONE || lines.iter().all(|l| **l == GridLine::Auto) {
             return;
         }
-        let Some(tracks) = self.t.grids.get(&area.grid) else {
+        let Some((tracks, _)) = self.t.grids.get(&area.grid) else {
             return;
         };
         let [top, bottom, left, right] = lines.map(crate::flex::placement);
