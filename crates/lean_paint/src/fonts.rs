@@ -16,6 +16,7 @@ use fontique::{
     FontStyle, FontWeight, FontWidth, Language, ScriptExt,
 };
 use harfrust::Buffer;
+use skrifa::raw::TableProvider;
 use skrifa::Font;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -455,7 +456,9 @@ impl FontContext {
         let blob: Arc<dyn AsRef<[u8]> + Send + Sync> = data.clone();
         let font = Font::new(blob, 0).ok_or(FontError::Unsupported)?;
         // Fewer than 16 are invalid, and `usvg` panics below 12.
-        if font.num_glyphs() == 0 || font.units_per_em() < 16 {
+        // `units_per_em` puts a default in the place of 0.
+        let stated = skrifa::raw::FontRef::from_index(&data, 0).ok().and_then(|f| f.head().ok()).map(|h| h.units_per_em());
+        if font.num_glyphs() == 0 || font.units_per_em() < 16 || stated.is_some_and(|u| u < 16) {
             return Err(FontError::Unsupported);
         }
         let axis = |tag: &[u8; 4]| {
