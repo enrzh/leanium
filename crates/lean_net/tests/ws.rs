@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use lean_net::{AddressPolicy, AddressSpace, Client, ClientConfig, CookieContext, NetError, RequestCookies, WebSocket, WsEvent, WsLimits, WsRequest, WsSendError, WsState};
+use lean_net::{AddressPolicy, AddressSpace, Client, ClientConfig, CookieContext, NetError, RequestCookies, WebSocket, WsBudget, WsEvent, WsLimits, WsRequest, WsSendError, WsState};
 
 // ---------------------------------------------------------------- helpers
 
@@ -936,6 +936,89 @@ fn inbound_back_pressure_stops_reading_until_the_host_drains() {
     assert!(n > 100, "{n}");
     drop(ws);
     srv.join().unwrap();
+}
+
+/// A server that offers 32 MiB in messages of 16 KiB; counts what it could send.
+fn flood() -> (SocketAddr, Arc<AtomicUsize>, thread::JoinHandle<()>) {
+    let sent = Arc::new(AtomicUsize::new(0));
+    let s2 = sent.clone();
+    let (addr, srv) = serve1(move |mut s| {
+        accept(&mut s, "");
+        let m = frame(true, false, 2, &vec![9u8; 16 * 1024]);
+        s.set_write_timeout(Some(Duration::from_secs(20))).ok();
+        for _ in 0..2048 {
+            if s.write_all(&m).is_err() {
+                break;
+            }
+            s2.fetch_add(m.len(), Ordering::SeqCst);
+        }
+    });
+    (addr, sent, srv)
+}
+
+#[test]
+fn sockets_share_a_budget() {
+    let budget = Arc::new(WsBudget::new(2 << 20));
+    let c = client();
+    let all: Vec<_> = (0..4)
+        .map(|_| {
+            let (addr, _, srv) = flood();
+            let mut req = WsRequest::new(format!("ws://{addr}/"));
+            req.budget = Some(budget.clone());
+            (c.websocket(req, None).unwrap(), srv)
+        })
+        .collect();
+    for (ws, _) in &all {
+        expect_open(ws);
+    }
+    thread::sleep(Duration::from_millis(1000));
+    // Half of it, and a message of each that was on its way.
+    let used = budget.used();
+    assert!(used > 1 << 20 && used <= (1 << 20) + 4 * 40 * 1024, "{used}");
+    // One gets everything while nobody looks after the others.
+    let (first, _) = &all[0];
+    for i in 0..2048 {
+        assert!(matches!(next(first), WsEvent::Binary(b) if b.len() == 16 * 1024), "message {i}");
+    }
+    for (ws, srv) in all {
+        drop(ws);
+        srv.join().unwrap();
+    }
+    // The task of a dropped socket ends on its own thread.
+    let end = Instant::now() + Duration::from_secs(5);
+    while budget.used() > 0 && Instant::now() < end {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn a_message_without_room_ends_its_socket() {
+    let budget = Arc::new(WsBudget::new(256 * 1024));
+    for compressed in [false, true] {
+        let (addr, srv) = serve1(move |mut s| {
+            accept(&mut s, if compressed { "Sec-WebSocket-Extensions: permessage-deflate\r\n" } else { "" });
+            let data = vec![0u8; 1 << 20];
+            let _ = match compressed {
+                true => s.write_all(&frame(true, true, 2, &deflate_raw(&data))),
+                false => s.write_all(&frame(true, false, 2, &data)),
+            };
+            if !compressed {
+                return; // the reset by what was not read may take the closing frame with it
+            }
+            s.set_read_timeout(Some(Duration::from_secs(3))).ok();
+            let f = read_cframe(&mut s).unwrap();
+            assert_eq!((f.op, &f.payload[..2]), (8, &1009u16.to_be_bytes()[..]));
+        });
+        let mut req = WsRequest::new(format!("ws://{addr}/"));
+        req.budget = Some(budget.clone());
+        let ws = client().websocket(req, None).unwrap();
+        expect_open(&ws);
+        let ev = until_closed(&ws);
+        assert!(ev.iter().any(|e| matches!(e, WsEvent::Error(NetError::Protocol(_)))), "{ev:?}");
+        drop(ws);
+        srv.join().unwrap();
+    }
 }
 
 #[test]

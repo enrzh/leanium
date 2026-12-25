@@ -12,7 +12,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use lean_ipc::socket::{SocketAct, SocketNews, EACH, MAX_MESSAGE, MAX_PART, WINDOW};
 use lean_ipc::still::Down;
-use lean_net::{WebSocket, WsEvent};
+use lean_net::{WebSocket, WsBudget, WsEvent};
 use lean_shell::security::Documents;
 
 /// Most sockets of a page at once.
@@ -61,6 +61,8 @@ pub(super) struct Sockets {
     documents: Arc<Documents>,
     bell: Arc<Bell>,
     all: Arc<Mutex<All>>,
+    /// For what comes in.
+    budget: Arc<WsBudget>,
     /// Until the thread has begun.
     tell: Option<Tell>,
 }
@@ -165,7 +167,7 @@ impl Socket {
 
 impl Sockets {
     pub fn new(documents: Arc<Documents>, tell: impl Fn(u64, Down) -> bool + Send + 'static) -> Sockets {
-        Sockets { documents, bell: Arc::default(), all: Arc::default(), tell: Some(Box::new(tell)) }
+        Sockets { documents, bell: Arc::default(), all: Arc::default(), budget: Arc::default(), tell: Some(Box::new(tell)) }
     }
 
     /// Does what the page wants. After an error the page process is not to be
@@ -215,7 +217,7 @@ impl Sockets {
         let net = match self.documents.get(document) {
             _ if lock(&self.all).len() >= MOST => Err("too many sockets at once".into()),
             None => Err("the document is gone".into()),
-            Some(judge) => judge.socket(url, protocols, Arc::new(move || bell.ring())),
+            Some(judge) => judge.socket(url, protocols, self.budget.clone(), Arc::new(move || bell.ring())),
         };
         lock(&self.all).insert(id, Socket::new(net));
         self.bell.ring();

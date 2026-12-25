@@ -6,12 +6,13 @@
 //! has one thread for all sockets, which rings the [`Bell`](crate::script_host::Bell)
 //! of the page when something has arrived; nobody polls. While script has not
 //! dealt with [`ENOUGH`] bytes, the page takes no more, the queue of the network
-//! fills up and it stops reading.
+//! fills up and it stops reading. All sockets of a page share one
+//! [`WsBudget`], and at [`ALL`] bytes those that script is behind with wait.
 
 use super::streams::{ENOUGH, LULL};
 use super::*;
 use lean_js::{SocketClose, SocketMessage, SocketRequest};
-use lean_net::{WsEvent, WsFlushed};
+use lean_net::{WsBudget, WsEvent, WsFlushed};
 
 use crate::far::socket::Wire;
 
@@ -19,6 +20,10 @@ use crate::far::socket::Wire;
 /// something going on, but no longer than this after it was opened: the same as
 /// for a `fetch`.
 const PATIENCE: Duration = Duration::from_millis(1500);
+
+/// When script has not dealt with so much of all sockets of a document, those
+/// that it has something of take no more.
+const ALL: usize = 8 << 20;
 
 /// What script wants done, in order.
 pub(crate) enum SocketOrder {
@@ -43,7 +48,7 @@ struct Socket {
 }
 
 #[derive(Default)]
-pub(super) struct Sockets(HashMap<u32, Socket>);
+pub(super) struct Sockets(HashMap<u32, Socket>, Option<Arc<WsBudget>>);
 
 impl Sockets {
     pub fn is_empty(&self) -> bool {
@@ -57,8 +62,25 @@ impl Sockets {
 
     /// Whether script has caught up, so that there is more for it.
     pub fn has_room(&self, js: &Js) -> bool {
-        self.0.iter().any(|(id, s)| s.paused && js.socket_backlog(*id) < ENOUGH)
+        let all = self.backlog(js);
+        self.0.iter().any(|(id, s)| s.paused && !is_behind(js.socket_backlog(*id), all))
     }
+
+    /// What script has not dealt with yet, of all sockets.
+    fn backlog(&self, js: &Js) -> usize {
+        self.0.keys().map(|id| js.socket_backlog(*id)).fold(0, usize::saturating_add)
+    }
+
+    /// The room of the page in the network, which its frames share.
+    fn budget(&mut self) -> Arc<WsBudget> {
+        self.1.get_or_insert_with(|| WsBudget::of_page(lean_sys::current_job())).clone()
+    }
+}
+
+/// Whether script has so much of a socket, or of all of them, that this one has
+/// to wait. One that it has nothing of goes on, whatever becomes of the others.
+fn is_behind(own: usize, all: usize) -> bool {
+    own >= ENOUGH || own > 0 && all >= ALL
 }
 
 impl Driver {
@@ -102,8 +124,10 @@ impl Driver {
         let wake = Arc::new(move || bell.ring());
         // `bufferedAmount` falls when something has left.
         let left = wake.clone();
+        let budget = self.sockets.budget();
         let net = page.socket_request(self.orders.client.profile(), &request.url, request.protocols).map(|mut r| {
             r.on_flushed = Some(WsFlushed(Arc::new(move |_| left())));
+            r.budget = Some(budget);
             r
         });
         let net = net.and_then(|r| Wire::open(&self.orders.client, &page, r, wake));
@@ -122,6 +146,7 @@ impl Driver {
     pub(super) fn read_sockets(&mut self) -> bool {
         let mut any = false;
         let js = &mut self.js;
+        let mut all = self.sockets.backlog(js);
         self.sockets.0.retain(|&id, s| {
             let left = s.net.buffered_amount();
             let mut sent = 0;
@@ -133,7 +158,8 @@ impl Driver {
                 js.socket_sent(id, sent);
             }
             loop {
-                s.paused = js.socket_backlog(id) >= ENOUGH;
+                let own = js.socket_backlog(id);
+                s.paused = is_behind(own, all);
                 if s.paused {
                     return true;
                 }
@@ -142,8 +168,14 @@ impl Driver {
                 s.active = Some(Instant::now());
                 match event {
                     WsEvent::Open { protocol, extensions, .. } => js.socket_opened(id, &protocol, &extensions),
-                    WsEvent::Text(text) => drop(js.socket_message(id, SocketMessage::Text(text))),
-                    WsEvent::Binary(bytes) => drop(js.socket_message(id, SocketMessage::Binary(bytes))),
+                    WsEvent::Text(text) => {
+                        let now = js.socket_message(id, SocketMessage::Text(text));
+                        all = all.saturating_add(now.saturating_sub(own));
+                    }
+                    WsEvent::Binary(bytes) => {
+                        let now = js.socket_message(id, SocketMessage::Binary(bytes));
+                        all = all.saturating_add(now.saturating_sub(own));
+                    }
                     WsEvent::Error(e) => s.error = Some(e.to_string()),
                     WsEvent::Closed { code, reason, was_clean } => {
                         match s.error.take() {
@@ -165,5 +197,16 @@ impl Driver {
         for (id, _) in self.sockets.0.drain() {
             self.js.socket_failed(id, "the page was frozen");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_socket_waits_for_script_but_not_for_the_others() {
+        assert!(!is_behind(ENOUGH - 1, ENOUGH) && is_behind(ENOUGH, ENOUGH));
+        assert!(is_behind(1, ALL) && !is_behind(0, ALL) && !is_behind(1, ALL - 1));
     }
 }

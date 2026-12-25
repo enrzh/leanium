@@ -65,6 +65,10 @@
 //!   number of fragments of a message, time to finish a frame once it has begun (slow-loris), time to
 //!   wait for the server's close frame after ours, time to write. No length taken from the wire is
 //!   used to allocate; memory grows with bytes received.
+//! * Sockets that belong together can share a budget for what was received ([`WsBudget`]): when it is
+//!   half used, those with something to take are not read, and a message without room fails its
+//!   connection. After a long compressed message the other sockets have their turn first, as all of
+//!   them share one thread.
 //! * A protocol violation, an oversized message or invalid UTF-8 fails the connection: a closing frame
 //!   with 1002, 1009 or 1007 is sent best-effort, the host sees `Error` then `Closed` with code 1006
 //!   (no closing handshake took place, `was_clean` false), as the WebSocket API says.
@@ -95,6 +99,7 @@ use url::Url;
 use crate::address::AddressPolicy;
 use crate::client::{Client, CookieView, RequestCookies};
 use crate::cookies::{CookieContext, CookiePartition};
+use crate::ws_budget::{Held, WsBudget};
 use crate::NetError;
 
 /// Callback that tells the host that [`WebSocket::try_recv`] has something. See the module documentation of `ws.rs`.
@@ -109,6 +114,10 @@ const READ_START: usize = 4 * 1024;
 const DEFLATE_MIN: usize = 128;
 const DEFLATE_MAX: usize = 1 << 20;
 const MAX_CONTROL: usize = 125;
+/// A message is counted against the budget in parts of this size.
+const COUNTED: u64 = 64 << 10;
+/// After a compressed message that was longer than this, other sockets have their turn.
+const LONG_WORK: usize = 256 << 10;
 
 /// Size caps and timeouts of one WebSocket. See the module documentation of `ws.rs`.
 #[derive(Debug, Clone)]
@@ -176,6 +185,9 @@ pub struct WsRequest {
     pub deflate: bool,
     /// Size caps and timeouts.
     pub limits: WsLimits,
+    /// Room for received messages that this socket shares with others. Default `None`: only
+    /// `limits` count.
+    pub budget: Option<Arc<WsBudget>>,
     /// Called on the `lean-ws` thread, with no lock held, each time a queued message has been
     /// completely written (and flushed) to the connection. It gets what is still queued, so a
     /// host can lower `bufferedAmount` and fire `bufferedamountlow` without polling. Keep it
@@ -215,6 +227,7 @@ impl WsRequest {
             cache_partition: None,
             deflate: true,
             limits: WsLimits::default(),
+            budget: None,
             on_flushed: None,
             ping_interval: None,
             ping_timeout: Duration::from_secs(20),
@@ -318,12 +331,15 @@ struct Out {
 
 #[derive(Default)]
 struct Inbox {
-    q: VecDeque<(WsEvent, usize)>,
+    q: VecDeque<(WsEvent, usize, Held)>,
     bytes: usize,
 }
 
 struct Inner {
     limits: WsLimits,
+    budget: Option<Arc<WsBudget>>,
+    /// The reader waits, or is about to, until the host has taken what is in the inbox.
+    waits: AtomicBool,
     state: AtomicU8,
     out: Mutex<Out>,
     out_bytes: AtomicUsize,
@@ -348,12 +364,18 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Inner {
     fn push(&self, ev: WsEvent) {
+        self.push_held(ev, Held::new(self.budget.clone()));
+    }
+
+    /// `held` is what is counted for the event so far.
+    fn push_held(&self, ev: WsEvent, mut held: Held) {
         let size = ev.size();
+        held.set(size);
         let was_empty = {
             let mut i = lock(&self.inbox);
             let e = i.q.is_empty();
             i.bytes += size;
-            i.q.push_back((ev, size));
+            i.q.push_back((ev, size, held));
             e
         };
         self.inbox_cv.notify_all();
@@ -364,8 +386,17 @@ impl Inner {
         }
     }
 
-    fn inbox_bytes(&self) -> usize {
-        lock(&self.inbox).bytes
+    /// Whether the socket is not to be read: the host has too much to take, or something while
+    /// the budget is short. If so, [`WebSocket::try_recv`] pokes the reader in time.
+    fn is_full(&self) -> bool {
+        // Before the look at the inbox, so that a host that empties it afterwards sees it.
+        self.waits.store(true, Ordering::SeqCst);
+        let bytes = lock(&self.inbox).bytes;
+        let full = bytes > self.limits.max_inbound_queue_bytes || (bytes > 0 && self.budget.as_ref().is_some_and(|b| b.is_short()));
+        if !full {
+            self.waits.store(false, Ordering::SeqCst);
+        }
+        full
     }
 
     /// Ends the socket's life with `Closed`, once.
@@ -461,11 +492,11 @@ impl WebSocket {
     pub fn try_recv(&self) -> Option<WsEvent> {
         let (ev, poke) = {
             let mut i = lock(&self.inner.inbox);
-            let (ev, size) = i.q.pop_front()?;
+            let (ev, size, _held) = i.q.pop_front()?;
             let half = self.inner.limits.max_inbound_queue_bytes / 2;
             let before = i.bytes;
             i.bytes -= size;
-            (ev, before > half && i.bytes <= half)
+            (ev, (before > half && i.bytes <= half) || (i.q.is_empty() && self.inner.waits.load(Ordering::SeqCst)))
         };
         if poke {
             self.inner.poke_r.notify_one();
@@ -606,6 +637,8 @@ impl Client {
         };
         let inner = Arc::new(Inner {
             limits: req.limits.clone(),
+            budget: req.budget.clone(),
+            waits: AtomicBool::new(false),
             state: AtomicU8::new(S_CONNECTING),
             out: Mutex::new(Out::default()),
             out_bytes: AtomicUsize::new(0),
@@ -1532,6 +1565,7 @@ struct Assembly {
     buf: Vec<u8>,
     frames: usize,
     compressed: bool,
+    held: Held,
 }
 
 async fn read_loop(inner: &Arc<Inner>, rd: tokio::io::ReadHalf<Box<dyn Stream>>, leftover: Vec<u8>, deflate: Option<DeflateParams>) -> Result<Finish, NetError> {
@@ -1576,7 +1610,7 @@ async fn frames<R: AsyncRead + Unpin>(inner: &Arc<Inner>, rx: &mut Rx<R>, inflat
     let mut ctrl: Vec<u8> = Vec::with_capacity(MAX_CONTROL);
     loop {
         // Back-pressure: while the host has a full queue, the socket is not read.
-        while inner.inbox_bytes() > lim.max_inbound_queue_bytes {
+        while inner.is_full() {
             let dl = *lock(&inner.close_deadline);
             let n = inner.poke_r.notified();
             match dl {
@@ -1632,7 +1666,7 @@ async fn frames<R: AsyncRead + Unpin>(inner: &Arc<Inner>, rx: &mut Rx<R>, inflat
                 let a = match (&mut asm, continuation) {
                     (None, true) => return Err(Fail::Proto(1002, "continuation without a message".into())),
                     (Some(_), false) => return Err(Fail::Proto(1002, "new message inside a fragmented one".into())),
-                    (None, false) => asm.insert(Assembly { binary: op == 2, buf: Vec::new(), frames: 0, compressed: head.rsv1 }),
+                    (None, false) => asm.insert(Assembly { binary: op == 2, buf: Vec::new(), frames: 0, compressed: head.rsv1, held: Held::new(inner.budget.clone()) }),
                     (Some(a), true) => a,
                 };
                 a.frames += 1;
@@ -1642,11 +1676,19 @@ async fn frames<R: AsyncRead + Unpin>(inner: &Arc<Inner>, rx: &mut Rx<R>, inflat
                 if (a.buf.len() as u64).saturating_add(head.len) > lim.max_message_bytes as u64 {
                     return Err(Fail::Proto(1009, "message is over the limit".into()));
                 }
-                rx.take_into(&mut a.buf, head.len, inner, frame_deadline).await?;
+                let mut rest = head.len;
+                while rest > 0 {
+                    let part = rest.min(COUNTED);
+                    if !a.held.grow(part as usize) {
+                        return Err(Fail::Proto(1009, "the sockets of the page hold too much".into()));
+                    }
+                    rx.take_into(&mut a.buf, part, inner, frame_deadline).await?;
+                    rest -= part;
+                }
                 if head.fin {
                     let Some(a) = asm.take() else { continue };
                     let data = if a.compressed {
-                        match inflater.as_mut().map(|i| i.inflate(&a.buf, lim.max_message_bytes)) {
+                        match inflater.as_mut().map(|i| i.inflate(&a.buf, lim.max_message_bytes.min(a.held.left()))) {
                             Some(Ok(d)) => d,
                             Some(Err(InflateError::TooBig)) => return Err(Fail::Proto(1009, "decompressed message is over the limit".into())),
                             _ => return Err(Fail::Proto(1007, "damaged compressed message".into())),
@@ -1654,16 +1696,20 @@ async fn frames<R: AsyncRead + Unpin>(inner: &Arc<Inner>, rx: &mut Rx<R>, inflat
                     } else {
                         a.buf
                     };
+                    let worked = a.compressed && data.len() > LONG_WORK;
                     if inner.state.load(Ordering::SeqCst) == S_CLOSING {
                         continue; // after our closing frame messages are not delivered
                     }
                     if a.binary {
-                        inner.push(WsEvent::Binary(data));
+                        inner.push_held(WsEvent::Binary(data), a.held);
                     } else {
                         match String::from_utf8(data) {
-                            Ok(t) => inner.push(WsEvent::Text(t)),
+                            Ok(t) => inner.push_held(WsEvent::Text(t), a.held),
                             Err(_) => return Err(Fail::Proto(1007, "text message is not valid UTF-8".into())),
                         }
+                    }
+                    if worked {
+                        tokio::task::yield_now().await;
                     }
                 }
             }
