@@ -147,14 +147,15 @@ anything (`lean_sys::fence`). What they send is checked and bounded by `lean_ipc
   judged by. Frames of another site have a process for each site (`remote/far.rs`,
   `far_page`, `lean_ipc::far_frame`): the browser puts their pictures below what
   covers them in the page, gives them input, and writes the origin on letters
-  between the processes. A page shares its limits for requests, sockets,
+  between the processes. Such a frame can have others in it, also one of the site of
+  the page, up to four deep (`remote/far/nest.rs`). A page shares its limits for requests, sockets,
   loudspeakers and decoders with these frames. Scrollbars of boxes and the
   controls of players go to the window as marks (`lean_ipc::favor::Marks`). What
-  does not work there yet: frames of another site inside of such ones (they stay
-  empty), and in such ones scrollbars, files, downloads, find and print; in any
+  does not work there yet: frames of another site inside of a frame of the same one
+  (they stay empty), and in those of another site find, print and full screen; in any
   page process fixed and sticky boxes, full screen, answers in parts, freezing
   and memory figures. The list is at the top of `remote.rs`. *Merged with wave38
-  and wave39, not built yet.*
+  and wave39, not built yet; nor is wave40.*
 - `leanium-decode` (`lean_decode`): AVIF, sound and H.264. Each film and each sound
   has a process of its own; pictures share one only within one site on pages
   of one site. If the process or its fence cannot be had, the medium fails;

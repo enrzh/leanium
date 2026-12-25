@@ -486,3 +486,20 @@ fn a_frame_goes_back_over_changes_of_site() {
     t.eval("frames[0].history.forward(); 0");
     t.titled("one");
 }
+
+const CLEAR: Pages = &[
+    ("/", "", "<title>-</title><body style='background:#00f'><iframe src='FAR/clear' width=300 height=200></iframe>"),
+    ("/clear", "", "<div style='width:100px;height:100px;background:#f00'></div><div style='width:100px;height:50px;background:rgba(255,0,0,0.5)'>"),
+];
+
+#[test]
+fn the_page_is_seen_through_a_far_frame() {
+    let mut t = Bench::open(CLEAR);
+    t.colored((50, 50), 0xff_0000);
+    t.colored((200, 50), 0x00_00ff);
+    t.until("half of each", |t| {
+        let c = t.pixels[((120 + HEIGHT as u32) * SIZE.0 + 50) as usize];
+        let (red, blue) = (c >> 16 & 0xff, c & 0xff);
+        c >> 8 & 0xff == 0 && (125..=130).contains(&red) && (125..=130).contains(&blue)
+    });
+}

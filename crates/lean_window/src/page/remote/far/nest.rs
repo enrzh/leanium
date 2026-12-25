@@ -256,7 +256,11 @@ impl Far {
     /// The documents that write from the process of the page, or of a far frame.
     /// `from` is the frame whose document says that it writes, or in which one does;
     /// none is the page.
-    pub(super) fn write(&self, from: Option<u32>, letter: Letter) {
+    pub(super) fn write(&mut self, from: Option<u32>, letter: Letter) {
+        // Else the reader may not know the writer yet. This goes in the faster lane.
+        if std::mem::take(&mut self.moved) {
+            self.tell_around();
+        }
         let is_far = self.frames.values().any(|f| f.me == Some(letter.from));
         let (documents, writer) = match from.map(|n| self.frames.get(&n)) {
             // Far frames write for themselves.
