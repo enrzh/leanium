@@ -146,8 +146,8 @@ struct Frame {
     /// Where it is on the page, in CSS px.
     area: Option<[f32; 4]>,
     /// Width, height and pixels; and those that are on their way.
-    picture: Option<(u32, u32, Vec<u8>)>,
-    coming: Option<(u32, u32, Vec<u8>)>,
+    picture: Option<Image>,
+    coming: Option<Image>,
     /// What the process knows of the documents around it.
     told: Vec<Near>,
     /// As in [`Remote`], for this frame alone.
@@ -174,6 +174,26 @@ impl Frame {
         let State { settled, busy, editing, loads, .. } = self.state;
         State { settled, busy, editing, loads: self.loads.saturating_add(loads), ..State::default() }
     }
+}
+
+/// Width, height and pixels.
+type Image = (u32, u32, Vec<u8>);
+
+/// What the pictures of a frame take: the one that is there, and the one that is
+/// announced as if it had come.
+fn weight(picture: Option<&Image>, coming: Option<&Image>) -> usize {
+    let announced = coming.map_or(0, |(width, height, _)| (*width as usize).saturating_mul(*height as usize).saturating_mul(4));
+    picture.map_or(0, |p| p.2.len()).saturating_add(announced)
+}
+
+/// Whether there is room for a frame with this picture and the next one beside the
+/// `others`, and whether it can keep the old one until then.
+fn room_for(others: usize, picture: Option<&Image>, coming: Option<&Image>) -> Option<bool> {
+    let fits = |own: usize| others.saturating_add(own) <= MAX_PICTURES;
+    if fits(weight(picture, coming)) {
+        return Some(true);
+    }
+    fits(weight(None, coming)).then_some(false)
 }
 
 /// All far frames of a page.
@@ -848,12 +868,16 @@ impl Far {
                 None => self.say_to(number, Word::Choose(None)),
             },
             Word::Picture(width, height) => {
-                let own = width as usize * height as usize * 4;
                 frame.coming = Some((width, height, Vec::new()));
+                // What the others have announced comes, too.
                 let others = self.frames.iter().filter(|(n, _)| **n != number);
-                let others: usize = others.map(|(_, f)| f.picture.as_ref().map_or(0, |p| p.2.len())).sum();
-                if others + own > MAX_PICTURES {
-                    self.fail(number, "the pictures of all frames are too large");
+                let others = others.map(|(_, f)| weight(f.picture.as_ref(), f.coming.as_ref())).fold(0, usize::saturating_add);
+                let Some(frame) = self.frames.get_mut(&number) else { return Ok(()) };
+                match room_for(others, frame.picture.as_ref(), frame.coming.as_ref()) {
+                    Some(true) => {}
+                    // If it has to be put together meanwhile, it is white.
+                    Some(false) => frame.picture = None,
+                    None => self.fail(number, "the pictures of all frames are too large"),
                 }
             }
             Word::Pixels(bytes) => {
@@ -1055,6 +1079,26 @@ mod tests {
         assert_eq!(all.len(), MAX_PROCESSES);
         all.pop();
         assert!(Slot::take().is_some());
+    }
+
+    #[test]
+    fn announced_pictures_take_room() {
+        // First all are announced, then all come.
+        const SIDE: u32 = 4096;
+        let mut coming: Vec<Option<Image>> = Vec::new();
+        for _ in 0..MAX_FRAMES {
+            let others = coming.iter().map(|c| weight(None, c.as_ref())).sum();
+            let next = Some((SIDE, SIDE, Vec::new()));
+            if room_for(others, None, next.as_ref()).is_some() {
+                coming.push(next);
+            }
+        }
+        assert_eq!(coming.len(), MAX_PICTURES / (SIDE as usize * SIDE as usize * 4));
+        // The old picture goes if there is no room for both.
+        let (old, new) = (Some((10, 10, vec![0; 400])), Some((10, 10, Vec::new())));
+        assert_eq!(room_for(MAX_PICTURES - 800, old.as_ref(), new.as_ref()), Some(true));
+        assert_eq!(room_for(MAX_PICTURES - 799, old.as_ref(), new.as_ref()), Some(false));
+        assert_eq!(room_for(MAX_PICTURES - 399, old.as_ref(), new.as_ref()), None);
     }
 
     #[test]
