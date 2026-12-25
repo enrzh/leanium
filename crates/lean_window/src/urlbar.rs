@@ -5,6 +5,12 @@ use lean_style::Url;
 
 pub use lean_shell::session::{resolve_link, Motion, TextEdit as LineEdit};
 
+/// An address as the parser writes it: its host is punycode, so that no letter
+/// looks like another one. What is no URL stays as it is.
+pub(crate) fn written(address: String) -> String {
+    Url::parse(&address).map_or(address, Into::into)
+}
+
 /// Percent-encodes a query value.
 fn encode_query(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -149,6 +155,14 @@ mod tests {
         for input in ["\u{430}pple.com", "https://\u{430}pple.com/", "%D0%B0pple.com"] {
             assert_eq!(interpret(input, SEARCH).as_deref(), Some("https://xn--pple-43d.com/"), "{input}");
         }
+    }
+
+    #[test]
+    fn what_is_handed_in_is_written_as_the_parser_does() {
+        let is = |input: &str, want: &str| assert_eq!(written(input.into()), want, "{input}");
+        is("https://\u{430}pple.com/x", "https://xn--pple-43d.com/x");
+        is("about:newtab", "about:newtab");
+        is("no address", "no address");
     }
 
     #[test]
