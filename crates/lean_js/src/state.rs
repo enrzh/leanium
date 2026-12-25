@@ -693,11 +693,12 @@ impl SelectorCache {
     pub fn get(
         &mut self,
         src: &str,
-        doc: &mut Document,
+        doc: &Document,
         custom: &FastSet<Atom>,
         live: &Rc<crate::events::Live>,
     ) -> Result<Rc<SelectorList>, String> {
         if let Some(hit) = self.0.get(src) {
+            hit.look_up(doc);
             return Ok(hit.clone());
         }
         let list = Rc::new(crate::selector::parse(src, doc, custom, live)?);

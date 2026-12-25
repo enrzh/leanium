@@ -101,6 +101,7 @@ mod memo;
 mod messages;
 mod modules;
 mod mutation;
+mod names;
 mod node;
 mod observer;
 mod parsing;

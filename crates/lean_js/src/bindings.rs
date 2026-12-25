@@ -9,14 +9,16 @@ use std::rc::Rc;
 use lean_dom::{atoms, DomError, Namespace, NodeId, NodeKind};
 
 use crate::collect::maybe_collect;
-use crate::collections::{self, Collections, Key, Kind};
+use crate::collections::{self, Key, Kind};
 use crate::event_loop::{now, Call};
 use crate::ffi::{self, Quick, Slot};
 use crate::host::{
     ContentKind, FetchCache, FetchCredentials, FetchMode, FetchOptions, FetchRedirect,
     FetchRequest, LogLevel,
 };
-use crate::limits::{may_compile, reserve_nodes, throw_too_many_nodes, TOO_MUCH_SOURCE};
+use crate::limits::{
+    may_compile, may_name, reserve_nodes, throw_too_many_names, throw_too_many_nodes, TOO_MANY_NAMES, TOO_MUCH_SOURCE,
+};
 use crate::messages;
 use crate::node::CloneError;
 use crate::policy;
@@ -1794,6 +1796,10 @@ fn create_element(scope: Scope, args: Args, mut rv: Ret) {
     let Some(name) = to_js_string(scope, args.get(0)) else {
         return;
     };
+    let lower = |state: &State| !state.keeps_case(this(&args).unwrap_or(state.doc.root()));
+    if !may_name(scope, name, lower) {
+        return;
+    }
     let created = {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
         let document = this(&args).unwrap_or(state.doc.root());
@@ -1835,17 +1841,20 @@ fn create_element_ns(scope: Scope, args: Args, mut rv: Ret) {
     };
     let failed = {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
-        let node = check_qualified(&ns, &name, false).map(|()| {
-            if name.contains(':') {
-                return state.doc.create_element_qualified(&ns, &name);
+        let node = check_qualified(&ns, &name, false).and_then(|()| {
+            if !state.may_name(&names_in(&ns, &name)) {
+                return Err(TOO_MANY_NAMES);
             }
-            match Namespace::from_url(&ns) {
+            if name.contains(':') {
+                return Ok(state.doc.create_element_qualified(&ns, &name));
+            }
+            Ok(match Namespace::from_url(&ns) {
                 Some(known) => {
                     let tag = state.doc.intern(&name);
                     state.doc.create_element_ns(known, tag)
                 }
                 None => state.doc.create_element_qualified(&ns, &name),
-            }
+            })
         });
         match node {
             Ok(node) => {
@@ -1868,6 +1877,14 @@ fn qualified_name(doc: &lean_dom::Document, node: NodeId) -> String {
         Some(prefix) => format!("{prefix}:{local}"),
         None => local.to_owned(),
     }
+}
+
+/// The names that a document gets from a namespace and a qualified name. Those
+/// of HTML, SVG and the like are no new ones.
+fn names_in<'a>(ns: &'a str, name: &'a str) -> [&'a str; 3] {
+    let (prefix, local) = name.split_once(':').unwrap_or(("", name));
+    let known = Namespace::from_url(ns).is_some();
+    [prefix, local, if known { "" } else { ns }]
 }
 
 /// Checks a qualified name with its namespace, as `createElementNS` and
@@ -2055,7 +2072,13 @@ fn set_attribute_ns<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, _rv: Ret) {
     let Some(node) = still(scope, args.get(0)) else { return };
     let result = {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
-        check_qualified(&ns, &name, true).map(|()| {
+        check_qualified(&ns, &name, true).and_then(|()| {
+            let [prefix, local, uri] = names_in(&ns, &name);
+            // In a namespace of its own it is stored with the prefix.
+            let whole: &str = if uri.is_empty() { "" } else { &name };
+            if !state.may_name(&[prefix, local, uri, whole]) {
+                return Err(TOO_MANY_NAMES);
+            }
             // One that is there keeps its prefix.
             let local = name.rsplit(':').next().unwrap_or(&name);
             let found = find_qualified(&state.doc, node, &ns, local);
@@ -2065,6 +2088,7 @@ fn set_attribute_ns<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, _rv: Ret) {
                 Some((Namespace::Other, _, name)) => state.set_attribute_ns(node, &ns, &name, value),
                 _ => state.set_attribute_ns(node, &ns, &name, value),
             });
+            Ok(())
         })
     };
     if let Err((name, message)) = result {
@@ -2351,6 +2375,9 @@ fn set_attribute_of<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, own: bool) {
         return;
     };
     let Some(node) = receiver(scope, &args, &[0, 1]) else { return };
+    if !may_name(scope, name, |state| state.doc.is_html_element(node)) {
+        return;
+    }
     let (mut source, mut handler) = (None, None);
     let valid = {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
@@ -2660,9 +2687,8 @@ fn select(state: &mut State, list: &SelectorList, root: NodeId, all: bool) -> Rc
     if list.asked.get() == Some(root) {
         // Script asks this repeatedly. For names there are lists that follow
         // the changes in between.
-        if let Some((kind, name)) = list.as_name() {
-            let name = state.doc.atom_str(name).to_owned();
-            let arg = Collections::arg(&mut state.collections, &mut state.doc, &name);
+        let name = list.as_name();
+        if let Some((kind, arg)) = name.and_then(|(kind, name)| Some((kind, collections::arg(state, name)?))) {
             return collections::with_nodes(state, Key { root, kind, arg }, |n| {
                 if all { n } else { &n[..n.len().min(1)] }.into()
             });
@@ -2865,11 +2891,10 @@ fn named_collection(scope: Scope, args: &Args, rv: Ret, kind: Kind) {
     };
     let Some(root) = receiver(scope, args, &[0]) else { return };
     let arg = {
-        let State {
-            doc, collections, ..
-        } = &mut *ffi::shared(scope).state.borrow_mut();
-        with_str(scope, name, |name| Collections::arg(collections, doc, name))
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        with_str(scope, name, |name| collections::arg(state, name))
     };
+    let Some(arg) = arg else { return throw_too_many_names(scope) };
     return_collection(scope, args, rv, Key { root, kind, arg });
 }
 
@@ -2888,8 +2913,9 @@ fn by_namespace(scope: Scope, args: Args, rv: Ret) {
     };
     let arg = {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
-        state.collections.ns_arg(&mut state.doc, &namespace, &name)
+        collections::ns_arg(state, &namespace, &name)
     };
+    let Some(arg) = arg else { return throw_too_many_names(scope) };
     let kind = Kind::TagNs;
     return_collection_of(scope, args.get(0), rv, Key { root, kind, arg });
 }
@@ -2904,8 +2930,9 @@ fn by_name(scope: Scope, args: Args, rv: Ret) {
     };
     let arg = {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
-        state.collections.arg(&mut state.doc, &name)
+        collections::arg(state, &name)
     };
+    let Some(arg) = arg else { return throw_too_many_names(scope) };
     let kind = Kind::Name;
     return_collection_of(scope, args.get(0), rv, Key { root, kind, arg });
 }
