@@ -2759,8 +2759,9 @@
     constructing().push({ definition, element, fresh });
     try {
       // In a construction that is only stood for, this is not an error of the page.
+      // Elements that extend one of HTML are upgraded there too, where it is one.
       if (new definition.constructor() !== element) {
-        if (fresh) return;
+        if (fresh && definition.localName === definition.name) return;
         throw new TypeError('the constructor returned another element');
       }
     } catch (e) {
