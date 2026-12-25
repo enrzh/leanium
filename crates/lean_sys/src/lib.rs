@@ -13,6 +13,8 @@
 //! - [`reduces_motion`] asks whether the user wants less motion.
 //! - [`tell_crashes`] sends a [`Crash`] through a pipe before a signal ends the
 //!   process, with the [`Job`] of the thread.
+//! - [`send_with_handles`] and [`receive_with_handles`] pass open files to
+//!   another process, for `lean_ipc`.
 //! - `WindowSurface` is the picture of a window that the system shows without
 //!   a copy; only on macOS.
 //! - `watch_escape` (macOS) tells of the Escape key also when the input method keeps it.
@@ -30,6 +32,7 @@ mod crash;
 mod escape;
 mod fonts;
 mod frozen;
+mod handles;
 mod motion;
 mod pages;
 mod pressure;
@@ -42,6 +45,7 @@ pub use crash::{close_inherited, current_job, keep_crashes_quiet, same_job, tell
 pub use escape::{watch_escape, EscapeWatch};
 pub use fonts::{fallback_font, font_families};
 pub use frozen::{Arena, Freeze, Frozen, FrozenArenas, ThawError};
+pub use handles::{receive_with_handles, send_with_handles, MAX_HANDLES};
 pub use motion::reduces_motion;
 pub use pages::{page_size, PageString, PageVec, HEAP_LIMIT};
 pub use pressure::{OsPressure, OsPressureConfig, PressureLevel};
