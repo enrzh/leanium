@@ -620,6 +620,7 @@ impl Runner {
                 .uint("fonts", t.page.fonts as u64)
                 .uint("script", t.page.script as u64)
                 .uint("frames", t.page.frames as u64)
+                .uint("decoders", t.page.decoders as u64)
                 .uint("tiles", t.tiles as u64);
             let usage = t.account.usage();
             let kinds = usage.largest().into_iter().fold(JsonObject::new(), |o, (kind, bytes)| o.uint(kind.name(), bytes));

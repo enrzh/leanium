@@ -484,13 +484,16 @@ pub struct SessionMemory {
     /// Everything that the documents in its frames hold, except for their
     /// pictures, which are among the canvases.
     pub frames: usize,
+    /// The processes that decode its pictures, sounds and films, and those of
+    /// its frames. A document in a frame leaves them to the page.
+    pub decoders: usize,
 }
 
 impl SessionMemory {
     /// All of it.
     pub fn total(&self) -> usize {
         let images = self.images_encoded + self.images_decoded + self.canvases;
-        self.dom + self.styles + self.layout + images + self.fonts + self.script + self.frames
+        self.dom + self.styles + self.layout + images + self.fonts + self.script + self.frames + self.decoders
     }
 }
 
@@ -2100,6 +2103,7 @@ impl<'a> PageSession<'a> {
             images_decoded: images.decoded_bytes,
             canvases,
             frames: self.services.borrow().frames.bytes(),
+            decoders: if self.is_framed() { 0 } else { lean_decode::memory() },
             fonts: v.fonts.as_ref().map_or(0, |f| {
                 let m = f.memory_usage();
                 m.registered_font_bytes + m.glyph_cache_bytes + m.lookup_bytes
@@ -3178,7 +3182,7 @@ impl<'a> PageSession<'a> {
                 let known = self.security.allows_blob(&job.request.url, job.request.destination);
                 let blob = if let (true, Engine::Live(l)) = (known, &self.engine) { l.js().blob(pictures::url_of(url)) } else { None };
                 // One that is gone fails, as somebody may wait for it.
-                blobs.push((url.clone(), blob.map(|b| Body { bytes: b.bytes, readable: true }).ok_or_else(|| "there is no such blob".to_owned())));
+                blobs.push((url.clone(), blob.map(|b| Body { bytes: b.bytes, readable: true, site: None }).ok_or_else(|| "there is no such blob".to_owned())));
                 false
             }
             _ => true,

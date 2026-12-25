@@ -78,7 +78,7 @@ impl Holding {
             (MemoryKind::Images, m.images_encoded + m.images_decoded + m.canvases),
             (MemoryKind::Fonts, m.fonts),
             (MemoryKind::Script, m.script),
-            (MemoryKind::Other, m.frames),
+            (MemoryKind::Other, m.frames + m.decoders),
         ] {
             self.charge(kind, bytes);
         }
