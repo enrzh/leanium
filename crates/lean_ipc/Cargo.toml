@@ -1,0 +1,11 @@
+[package]
+name = "lean_ipc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Messages between the browser and the processes that work for it, checked as if each came from an attacker"
+
+[dependencies]
+# Open files through a socket; all the unsafe stays in lean_sys.
+lean_sys = { path = "../lean_sys" }
