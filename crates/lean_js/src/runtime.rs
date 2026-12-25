@@ -411,6 +411,13 @@ impl JsRuntime {
         self.run_while(|scope| event_loop::now(scope) < end)
     }
 
+    /// Runs what is due in the [current frame](Self::current_frame) alone, for
+    /// `budget` at most. All other documents wait, also if this is the main one.
+    pub fn run_alone(&mut self, budget: Duration) {
+        let end = event_loop::now(&self.isolate) + budget.as_secs_f64() * 1e3;
+        while self.with_scope(|scope| event_loop::now(scope) < end && event_loop::run_one(scope)) {}
+    }
+
     fn run_while(&mut self, go_on: impl Fn(&v8::Isolate) -> bool) -> IdleState {
         self.announce();
         loop {
