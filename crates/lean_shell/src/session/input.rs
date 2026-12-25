@@ -376,6 +376,18 @@ impl PageSession<'_> {
         matches!(&self.engine, Engine::Live(l) if !l.js().top_layer().is_empty())
     }
 
+    /// Whether the pointer is at the backdrop of the modal dialog that `node`
+    /// is: hits there are reported as ones on the dialog.
+    fn is_backdrop(&self, node: NodeId) -> bool {
+        if self.modal() != Some(node) {
+            return false;
+        }
+        let Some((r, fixed)) = self.rect_of(node) else { return false };
+        let scroll = if fixed { (0.0, 0.0) } else { self.view.borrow().scroll };
+        let (x, y) = (self.input.point.0 + scroll.0, self.input.point.1 + scroll.1);
+        x < r.x || y < r.y || x >= r.x + r.width || y >= r.y + r.height
+    }
+
     /// With a modal dialog, what can be used all the same: that and what is
     /// above it.
     fn usable(&self) -> Option<Vec<NodeId>> {
@@ -564,7 +576,9 @@ impl PageSession<'_> {
         let up = self.point(PointerAction::Up, target, button.into(), mods);
         let Some((down, _)) = self.input.pressed.take().filter(|p| p.1 == button) else { return };
         if self.bridge.is_some() && target == Some(down) {
-            self.stir(|js| js.light_dismiss(target));
+            // What is beside a modal dialog is its backdrop, outside of it.
+            let on = target.filter(|&t| !self.is_backdrop(t));
+            self.stir(|js| js.light_dismiss(on));
         }
         let target = if self.bridge.is_some() {
             // Script may have kept the pointer to an element.
@@ -1097,6 +1111,10 @@ impl PageSession<'_> {
     /// Moves the focus to the next element in the order of the Tab key.
     pub(super) fn focus_next(&mut self, back: bool) {
         let usable = self.usable();
+        let invoked = match &self.engine {
+            Engine::Live(l) => l.js().popover_invokers(),
+            _ => Vec::new(),
+        };
         let order: Vec<NodeId> = {
             let v = self.view.borrow();
             let Some(styles) = &v.styles else { return };
@@ -1107,6 +1125,7 @@ impl PageSession<'_> {
                     boxed: &|n| has_box(styles, n),
                     from: self.input.focus,
                     back,
+                    invoked: &invoked,
                 })
             })
         };
@@ -1230,8 +1249,13 @@ impl PageSession<'_> {
 
     /// What the browser does with a key. Returns whether it did anything.
     fn key_default(&mut self, key: &Key, mods: Mods, paste: Option<String>) -> bool {
-        if *key == Key::Escape && self.input.popup.is_none() && self.modal_or_popover() {
-            return self.stir(|js| js.close_request()) == Some(true);
+        if *key == Key::Escape && self.input.popup.is_none() {
+            if self.stir(|js| js.close_request()) == Some(true) {
+                return true;
+            }
+            if self.modal_or_popover() {
+                return false;
+            }
         }
         if *key == Key::Tab && !mods.ctrl && !mods.alt && !mods.meta {
             self.focus_next(mods.shift);

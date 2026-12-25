@@ -697,6 +697,36 @@ fn commands() {
 }
 
 #[test]
+fn invoker_elements_and_closedby() {
+    let mut page = Page::new("<button id=b>x</button><input id=i type=text popovertarget=p><div popover id=p>1</div><dialog id=d closedby=any>x</dialog><p id=o>out</p>");
+    assert_eq!(
+        page.run("$('b').popoverTargetElement = $('p'); [$('b').getAttribute('popovertarget'), $('b').popoverTargetElement === $('p'), $('i').popoverTargetElement === $('p')].join()"),
+        ",true,true"
+    );
+    let [b, i, d, o] = ["b", "i", "d", "o"].map(|id| page.id(id));
+    assert!(!page.js.activate(i));
+    assert!(page.js.activate(b));
+    assert_eq!(page.js.popover_invokers().len(), 1);
+    // A click on the button leaves it to the button.
+    page.js.light_dismiss(Some(b));
+    assert_eq!(page.js.top_layer().len(), 1);
+    page.js.light_dismiss(Some(o));
+    assert_eq!((page.js.top_layer().len(), page.js.popover_invokers().len()), (0, 0));
+    assert_eq!(page.run("[$('d').closedBy, $('d').open].join()"), "any,false");
+    page.run("$('d').show()");
+    page.js.light_dismiss(Some(d));
+    assert_eq!(page.run("$('d').open"), "true");
+    page.js.light_dismiss(Some(o));
+    assert_eq!(page.run("$('d').open"), "false");
+    page.run("$('d').setAttribute('open', '')");
+    assert!(page.js.close_request());
+    assert_eq!(page.run("$('d').open"), "false");
+    page.run("$('d').closedBy = 'none'; $('d').showModal()");
+    assert!(!page.js.close_request());
+    assert_eq!(page.run("$('d').open"), "true");
+}
+
+#[test]
 fn hostile_popovers() {
     let mut page = Page::new("<div popover id=a>x</div><div popover id=b>y</div><dialog id=d>");
     // They open each other for ever.

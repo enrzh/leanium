@@ -186,7 +186,8 @@
       }
       const first = autoPopovers().length === 0;
       if (opener) openers.set(element, opener);
-      native.setTop(element, kind);
+      // The browser wants to know the button, for the order of the Tab key.
+      native.setTop(element, kind, opener);
       const old = takeFocus(element, false);
       if (first && kind === AUTO && old) before.set(element, old);
       queueToggle(element, true);
@@ -207,6 +208,25 @@
     // ----- dialogs -----
 
     const returnValues = new WeakMap();
+    // In the order of `show`. Those that open by their attribute are looked up.
+    const shownDialogs = new Set();
+    // What closes a dialog: a close request (the escape key), a click outside
+    // too, or only script.
+    const closedByOf = (dialog) => {
+      const value = (ownAttr(dialog, 'closedby') ?? '').toLowerCase();
+      if (value === 'any' || value === 'closerequest' || value === 'none') return value;
+      return kindOf(dialog) === MODAL ? 'closerequest' : 'none';
+    };
+    // The open dialogs that are not modal, the topmost last.
+    const plainDialogs = () => {
+      const all = new Set();
+      for (const dialog of shownDialogs) {
+        if (dialog.isConnected && dialog.open) all.add(dialog);
+        else shownDialogs.delete(dialog);
+      }
+      for (const dialog of document.querySelectorAll('dialog[open]')) all.add(dialog);
+      return [...all].filter((dialog) => kindOf(dialog) === 0);
+    };
     const showDialog = (dialog, modal) => {
       const now = kindOf(dialog);
       if (dialog.open) {
@@ -219,6 +239,7 @@
       queueToggle(dialog, true);
       putAttr(dialog, 'open', '');
       if (modal) native.setTop(dialog, MODAL);
+      shownDialogs.add(dialog);
       hideAbove(popoverAround(autoPopovers(), dialog), false, true);
       const old = takeFocus(dialog, true);
       if (old) before.set(dialog, old);
@@ -229,6 +250,7 @@
       if (!dialog.open) return;
       queueToggle(dialog, false);
       dropAttr(dialog, 'open');
+      shownDialogs.delete(dialog);
       if (kindOf(dialog) === MODAL) native.setTop(dialog, 0);
       if (value !== undefined) returnValues.set(dialog, `${value}`);
       giveBack(dialog);
@@ -238,6 +260,8 @@
       if (dialog.open && dispatch(dialog, new Event('cancel', { cancelable: true }), true)) closeDialog(dialog, value);
     };
     dialogMembers = {
+      get closedBy() { return closedByOf(this); },
+      set closedBy(v) { putAttr(this, 'closedby', `${v}`); },
       get returnValue() { return returnValues.get(this) ?? ''; },
       set returnValue(v) { returnValues.set(this, `${v}`); },
       show() { showDialog(this, false); },
@@ -251,9 +275,9 @@
     // A button for another element: does what it says.
     const activateButton = (button) => {
       if (button.disabled || !/^(button|input)$/.test(button.localName)) return false;
-      const root = button.getRootNode();
-      const find = (name) => root.getElementById?.(ownAttr(button, name) ?? '') ?? null;
-      const target = find('commandfor');
+      // Of the inputs, only buttons are for this.
+      if (button.localName === 'input' && !/^(button|reset|submit|image)$/.test(button.type)) return false;
+      const target = internals.elementNamed(button, 'commandfor');
       if (target !== null && button.localName === 'button') {
         const command = (ownAttr(button, 'command') ?? '').toLowerCase();
         if (command === '') return true;
@@ -270,7 +294,7 @@
         }
         return true;
       }
-      const popover = find('popovertarget');
+      const popover = internals.elementNamed(button, 'popovertarget');
       if (popover === null || popoverKind(popover) === 0) return false;
       const action = (ownAttr(button, 'popovertargetaction') ?? '').toLowerCase();
       const open = kindOf(popover) > MODAL;
@@ -304,16 +328,34 @@
         for (let i = top.length - 2; i >= 0; i -= 2) {
           if (top[i + 1] === MANUAL) continue;
           if (top[i + 1] === AUTO) hidePopover(top[i], true);
+          // Nothing below a modal dialog closes.
+          else if (closedByOf(top[i]) === 'none') return false;
           else requestClose(top[i]);
           return true;
         }
-        return false;
+        const dialog = plainDialogs().reverse().find((d) => closedByOf(d) !== 'none');
+        if (dialog === undefined) return false;
+        requestClose(dialog);
+        return true;
       },
       (target) => {
         const list = autoPopovers();
         let keep = -1;
         list.forEach((p, i) => { if (target && (holds(p, target) || holds(openers.get(p), target))) keep = i; });
+        // Nor does a click close what a button under it is for: the button
+        // does that, or leaves it open.
+        for (let x = target; x; x = parentOf(x)) {
+          if (x.localName !== 'button' && x.localName !== 'input') continue;
+          keep = Math.max(keep, list.indexOf(internals.elementNamed(x, 'popovertarget')));
+          break;
+        }
+        // The dialog is found first, as closing the popovers runs script.
+        const top = native.topLayer(0);
+        let dialog;
+        for (let i = top.length - 2; i >= 0 && dialog === undefined; i -= 2) if (top[i + 1] === MODAL) dialog = top[i];
+        dialog ??= plainDialogs().pop();
         hideAbove(keep, false, true);
+        if (dialog !== undefined && closedByOf(dialog) === 'any' && !(target && holds(dialog, target))) requestClose(dialog);
       },
       activateButton,
     ];

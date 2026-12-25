@@ -1952,6 +1952,12 @@
       if (of === undefined) referred.set(e, of = create(null));
       of[attribute] = list.map((x) => new WeakRef(x));
     };
+    // For `popoverTargetElement` and `commandForElement` too.
+    internals.elementNamed = (e, attribute) => named(e, attribute)?.[0] ?? null;
+    internals.nameElement = (e, attribute, to) => {
+      if (to === null || to === undefined) dropAttr(e, attribute);
+      else refer(e, attribute, [to]);
+    };
     let shown;
     const attribute = 'aria-activedescendant';
     accessor(proto, 'ariaActiveDescendantElement',

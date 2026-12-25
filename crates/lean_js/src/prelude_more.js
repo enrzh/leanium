@@ -265,12 +265,6 @@
     define(p, formOf);
     define(p, { get contentDocument() { return null; }, get contentWindow() { return null; } });
   });
-  extend('HTMLButtonElement', (p) => {
-    define(p, {
-      get popoverTargetElement() { return document.getElementById(ownAttr(this, 'popovertarget') ?? ''); },
-      get commandForElement() { return document.getElementById(ownAttr(this, 'commandfor') ?? ''); },
-    });
-  });
 
   define(Document.prototype, {
     createAttributeNS(ns, name) { return new (the('Attr'))(only, null, `${name}`, '', ns === '' ? null : ns); },
