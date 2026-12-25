@@ -118,6 +118,7 @@ mod snapshot;
 mod sockets;
 mod state;
 mod states;
+mod stores;
 mod streams;
 mod strings;
 mod timing;

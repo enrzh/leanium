@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use v8::PagePermission;
 
 use crate::error::{JsError, JsErrorKind};
-use crate::ffi;
+use crate::{ffi, stores};
 
 /// How V8 executes code.
 ///
@@ -69,6 +69,9 @@ pub(crate) fn ensure_initialized(mode: JsMode, stack_size: Option<usize>) -> Res
         if !crate::snapshot::is_made() {
             v8::V8::set_flags_from_string("--no-enable-lazy-source-positions");
         }
+        // 512 MB for one memory of WebAssembly. What all of a page have together
+        // is limited by `stores`.
+        v8::V8::set_flags_from_string("--wasm-max-mem-pages=8192");
         // What a closed page leaves behind goes back to the system at once. V8
         // would keep it for other isolates, and only ever clean up when one of
         // them is told of memory pressure.
@@ -267,22 +270,31 @@ impl v8::PlatformImpl for Platform {
     fn wrap_page_allocator(&self) -> bool {
         cfg!(unix)
     }
+    fn on_allocate_pages(&self, _length: usize, alignment: usize, _: PagePermission) -> bool {
+        stores::reserving(alignment);
+        true
+    }
     fn on_pages_allocated(&self, at: *mut c_void, length: usize, access: PagePermission) {
         use PagePermission::{NoAccessWillJitLater, ReadExecute, ReadWriteExecute};
         let code = matches!(access, NoAccessWillJitLater | ReadWriteExecute | ReadExecute);
         if code && !at.is_null() {
             code_ranges().push(at as usize..at as usize + length);
         }
+        if access == PagePermission::NoAccess {
+            stores::reserved(at as usize);
+        }
     }
     fn on_free_pages(&self, at: *mut c_void, _length: usize) {
         code_ranges().retain(|range| range.start != at as usize);
+        stores::freed(at as usize);
     }
     fn on_set_permissions(&self, at: *mut c_void, length: usize, access: PagePermission) -> bool {
         if access == PagePermission::NoAccess
             && !code_ranges().iter().any(|range| range.contains(&(at as usize)))
         {
+            stores::decommit(at as usize);
             ffi::give_back(at, length);
         }
-        true
+        access != PagePermission::ReadWrite || stores::commit(at as usize, length)
     }
 }
