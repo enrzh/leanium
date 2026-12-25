@@ -640,7 +640,7 @@ pub(crate) fn check_base(shared: &Shared, state: &mut State, node: NodeId) {
         return;
     };
     let own = url::Url::parse(&state.url);
-    let Some(target) = own.ok().and_then(|u| u.join(href.trim()).ok()) else {
+    let Some(target) = own.ok().and_then(|u| u.join(href).ok()) else {
         return;
     };
     if !allows(shared, ContentKind::BaseUrl, target.as_str()) {

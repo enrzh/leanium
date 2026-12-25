@@ -200,13 +200,19 @@ fn a_policy_counts_whenever_the_heap_is_full() {
     let mut on = 0;
     let mut ended = 0;
     let config = JsConfig { max_old_space: Some(24 << 20), ..JsConfig::default() };
-    // How much fits, roughly.
-    let (mut js, _) = with_meta(config.clone());
-    run(&mut js, "most = 0; (() => { const all = []; for (;;) { all.push(new Array(1000).fill(most)); most++ } })()");
-    let most: i32 = run(&mut js, "most").parse().unwrap();
-    for less in 0..60 {
+    let fill = |most: i32, small: i32| {
         let (mut js, world) = with_meta(config.clone());
-        let said = run(&mut js, &format!("(() => {{ const all = []; for (let i = 0; i < {}; i++) all.push(new Array(1000).fill(i)); const small = []; for (let i = 0; i < {}; i++) small.push([i]); document.head.append(m); for (;;) all.push([1]) }})()", most - less / 4, less * 211));
+        let said = run(&mut js, &format!("(() => {{ const all = []; for (let i = 0; i < {}; i++) all.push(new Array(1000).fill(i)); const small = []; for (let i = 0; i < {}; i++) small.push([i]); document.head.append(m); for (;;) all.push([1]) }})()", most, small));
+        (js, world, said)
+    };
+    // How much fits so that the policy just gets in.
+    let (mut fits, mut full) = (0, 4000);
+    while full - fits > 1 {
+        let most = (fits + full) / 2;
+        if fill(most, 0).1.types.get() == Required { fits = most } else { full = most }
+    }
+    for less in 0..60 {
+        let (mut js, world, said) = fill(fits + 4 - less / 4, less * 211);
         ended += i32::from(said.starts_with('!'));
         if world.types.get() == Required {
             on += 1;
@@ -214,7 +220,7 @@ fn a_policy_counts_whenever_the_heap_is_full() {
             assert_eq!(said, "TypeError,EvalError,TypeError", "{less}");
         }
     }
-    assert!(on > 0 && ended == 60, "{on} {ended}");
+    assert!(fits > 0 && on > 0 && ended == 60, "{fits} {on} {ended}");
 }
 
 /// The same as a frame gets its context, which is when script first looks.

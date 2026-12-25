@@ -531,7 +531,7 @@ impl State {
             .descendants(doc.root())
             .filter(|&n| doc.tag(n) == Some(lean_dom::atoms::BASE) && doc.is_html_element(n))
             .find_map(|n| doc.attr(n, lean_dom::atoms::HREF))
-            .and_then(|href| own.join(href.trim()).ok())
+            .and_then(|href| own.join(href).ok())
             .filter(|u| !matches!(u.scheme(), "data" | "javascript"))
             .unwrap_or(own);
         self.base = Some((version, base.clone()));

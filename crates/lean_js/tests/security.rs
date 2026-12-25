@@ -486,6 +486,26 @@ fn modules_inherit_the_nonce_and_ask() {
 
 // ----- Navigation and other windows -----
 
+/// Only control characters and the space of ASCII are cut off an address. Other
+/// white space is a part of it, so what follows is not a scheme.
+#[test]
+fn white_space_before_an_address() {
+    let (mut js, _) = policed("", &[]);
+    js.eval(
+        r"ran = '';
+        const b = document.createElement('base'); document.head.append(b);
+        const based = (href) => { b.setAttribute('href', href); return new URL(document.baseURI).host };
+        bases = [' ', '\n\t', '\u0001', '\u00a0', '\u2003', '\ufeff', '\u0085', '\u000b\u3000'].map((c) => based(c + 'https://b.example/')).join();
+        based('');
+        for (const c of ['\u00a0', '\u2003', '\ufeff', '\u3000']) { location.href = '#' ; location.href = `${c}javascript:ran += 'bad'`; }
+        location.href = ` \u0001\njavascript:ran += 'ok'`;",
+        "a",
+    )
+    .unwrap();
+    js.run_until_idle(LONG);
+    check(&mut js, &[("bases", "b.example,b.example,b.example,example.com,example.com,example.com,example.com,example.com"), ("ran", "ok")]);
+}
+
 #[test]
 fn javascript_urls_run_as_checked_tasks() {
     let (mut js, host) = policed("", &["bad"]);

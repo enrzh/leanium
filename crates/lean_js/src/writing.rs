@@ -594,7 +594,7 @@ pub(crate) fn frame_arrived(scope: &mut v8::PinScope, node: NodeId) {
         if !state.is_connected(node) || state.doc.attr(node, atoms::SRCDOC).is_some() {
             return;
         }
-        let src = state.doc.attr(node, atoms::SRC).unwrap_or("").trim().to_owned();
+        let src = state.doc.attr(node, atoms::SRC).unwrap_or("").trim_matches(|c| c <= ' ').to_owned();
         let blank = src.is_empty() || {
             let url = state.resolve(&src);
             url.is_some_and(|u| u.scheme() == "about" && u.path() == "blank")

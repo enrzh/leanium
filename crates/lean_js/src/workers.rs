@@ -800,7 +800,7 @@ fn guard(
     }
     let allowed = response.headers.iter().any(|(name, value)| {
         name.eq_ignore_ascii_case("access-control-allow-origin")
-            && matches!(value.trim(), "*" | "null")
+            && matches!(value.trim_matches([' ', '\t']), "*" | "null")
     });
     if !allowed {
         return Err("the server does not allow it for a worker without an origin".to_owned());
