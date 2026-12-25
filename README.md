@@ -14,8 +14,18 @@ On a machine with a shared target directory, use your own:
 
     CARGO_TARGET_DIR=/Volumes/Predator/Caches/cargo-target/leanium-<name> cargo build -j 3 --release -p lean_shell -p lean_window -p lean_decode
 
-This produces two binaries in `<target>/release/`: `leanium` (headless) and
-`leanium-window`. The first build downloads and unpacks V8 through the `v8`
+This produces in `<target>/release/`:
+
+| Program | What it is |
+|---|---|
+| `leanium` | headless: loads a page and writes a picture |
+| `leanium-window` | the browser with its window |
+| `leanium-watch` | started by the window; brings the tabs back after a crash |
+| `leanium-page` | one page in a fenced process, only with `--page-processes` |
+| `leanium-decode` | decodes AVIF, sound and H.264 with the decoders of macOS, in a fenced process |
+
+The last three have to be next to the program that starts them. Without
+`leanium-decode` there are no AVIF pictures, no sound and no films. The first build downloads and unpacks V8 through the `v8`
 crate; builds with and without the `pointer-compression` feature must not share
 a target directory. Tests: `cargo test -p <crate>`.
 
@@ -39,15 +49,22 @@ Window:
     leanium-window [OPTIONS] [URL]
 
 Options: `--size WxH`, `--scale N`, `--search-url URL`, `--http-cache-mb N`,
-`--no-images`, `--console`, `--freeze-after S`, `--discard-after S`,
-`--memory-budget MB`, `--raster-threads N`, `--profile DIR`, `--incognito`,
-`--clear-data`, `--script FILE`, `--compositor cpu|gpu`, `--offscreen`.
+`--no-images`, `--local-only`, `--page-processes`, `--console`, `--freeze-after S`, `--discard-after S`,
+`--memory-budget MB`, `--raster-threads N`, `--profile DIR`, `--downloads DIR`,
+`--incognito`, `--clear-data`, `--script FILE`, `--compositor cpu|gpu`,
+`--offscreen`, `--recover PROGRAM`. `leanium-window --help` is the reference.
+`--page-processes` is an experiment and off by default; "Processes" in
+`ARCHITECTURE.md` says what does not work with it.
 Tabs in the background are frozen and discarded in steps; see "Tab lifecycle"
 in `ARCHITECTURE.md`. `--script FILE` drives the browser from a text file
 (commands are listed in `crates/lean_window/src/script.rs`) and works with
 `--offscreen` without a window. `--compositor gpu` needs a build with the
 cargo feature `gpu`. By default the window keeps a profile in the user's data
 directory; `--incognito` keeps nothing.
+
+As an app: `tools/make-app OUTDIR [--bin DIR]` makes `Leanium.app` from a release
+build of the four programs that belong to the window. It is signed ad hoc, for
+this machine, and neither installed nor registered.
 
 ## Tools
 
@@ -67,13 +84,16 @@ directory; `--incognito` keeps nothing.
     crates/lean_mem     budgeted caches, compression, pressure controller
     crates/lean_dom     arena DOM, HTML parser
     crates/lean_net     HTTP/1.1 and HTTP/2, TLS, cache, cookies, WebSocket, profile
+    crates/lean_ipc     messages between the browser and its helper processes
+    crates/lean_decode  decoders of the system behind a fence, `leanium-decode`
     crates/lean_style   CSS, selectors, cascade
     crates/lean_paint   fonts, images, SVG, display lists, software raster
     crates/lean_layout  box tree and layout
     crates/lean_js      V8 embedding and web APIs
     crates/lean_shell   page loading, security model, `leanium` binary
-    crates/lean_window  window, tabs, tiles, `leanium-window` binary
-    tools/              lt, bench, corpus, refpages
+    crates/lean_window  window, tabs, tiles, `leanium-window`, `leanium-watch`
+                        and `leanium-page` binaries
+    tools/              lt, make-app, bench, corpus, refpages
     ARCHITECTURE.md     design and rules
     MILESTONES.md       status and how to verify
     AGENTS.md           working rules for contributors and agents

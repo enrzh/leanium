@@ -4,7 +4,8 @@ Leanium is an independent browser engine with two equal goals: low memory and
 full speed. Rust for everything that touches untrusted input (parsing, DOM, style,
 layout, paint, network); proven C/C++ components where rewriting makes no sense
 (V8 for JavaScript, system or FFmpeg codecs for media, optionally Skia GPU).
-Today only V8 is in the build; media codecs and Skia are not (see "Not there yet").
+Today that is V8, and on macOS the decoders of the system for AVIF, sound and
+H.264. FFmpeg and Skia are not in the build.
 
 It is written from the web specifications and from first principles. No code
 from other browser projects is copied in. Third-party code enters only as a
@@ -13,14 +14,15 @@ MPL-2.0 is accepted for unmodified dependencies such as `cssparser`/`selectors`)
 
 ## Crates
 
-Ten crates in one workspace. Dependencies point one way only; a crate never
+Twelve crates in one workspace. Dependencies point one way only; a crate never
 reaches back. (`lean_mem` lists `lean_dom`, `lean_style`, `lean_layout` and
 `lean_paint` only as dev-dependencies, for tests.)
 
 | Crate | Owns | Main entry points | Depends on |
 |---|---|---|---|
-| `lean_sys` | The small OS calls, and the only `unsafe` outside the V8 FFI: freeing heap pages, memory figures, OS memory-pressure signal, page-backed arrays | `release_free_memory`, `memory`, `OsPressure`, `PageVec`, `PageString`; optional `MiMalloc` (feature `mimalloc`, off) | libc |
+| `lean_sys` | The small OS calls, and the only `unsafe` outside the V8 FFI: freeing heap pages, memory figures, OS memory-pressure signal, page-backed arrays, decoders and sound output of macOS, fences for helper processes | `release_free_memory`, `memory`, `OsPressure`, `PageVec`, `PageString`; optional `MiMalloc` (feature `mimalloc`, off) | libc |
 | `lean_mem` | Compaction and compression: budgeted caches, compressed text, pressure controller, snapshot container, string pool | `BudgetedCache`, `CompressedStr`, `PressureController`, `Reclaimable`, `SnapshotWriter`, `StrPool`, `ChunkedVec` | `lean_sys` |
+| `lean_ipc` | What the browser and its helper processes say to each other: messages with limits, starting and ending a process | `helper`, `control`, `want`, `scene`, `media` | `lean_sys` |
 | `lean_dom` | Arena DOM (32-byte nodes, interned atoms), HTML parsing, serialisation, shadow trees, mutation log | `Document`, `NodeId`, `Atom`, `parse_html`, `HtmlParser`, `ParseLimits` | `lean_sys`, `html5ever` |
 | `lean_net` | Blocking network layer: HTTP/1.1 and HTTP/2, TLS, cache, cookies, WebSocket, persistent profile | `Client`, `Request`, `fetch`, `fetch_many`, `fetch_streaming`, `Profile`, `AddressPolicy` | `lean_mem`, `lean_sys` |
 | `lean_style` | CSS parsing, selectors, cascade, computed styles, incremental restyle | `compute_styles`, `StyleMap`, `ComputedStyle`, `StyleMap::restyle`, `StylesheetLoader` | `lean_dom`, `lean_sys` |
@@ -29,7 +31,7 @@ reaches back. (`lean_mem` lists `lean_dom`, `lean_style`, `lean_layout` and
 | `lean_js` | V8 embedding: DOM and web-platform bindings, event loop, modules, workers, WebSocket, canvas commands, startup snapshots, code cache | `JsRuntime`, `JsConfig`, `JsHost` (what the runtime needs from its embedder) | `lean_dom`, `lean_sys`, `v8` |
 | `lean_decode` | AVIF, sound (files, AAC in packets) and H.264 by the decoders of the system, each in a fenced process (`leanium-decode`); no fence, no medium | `decode_avif`, `audio::Decoder`, `aac::Decoder`, `video::Decoder`, `end_idle`, `memory` | `lean_ipc`, `lean_sys` |
 | `lean_shell` | Page loading and the security model; the headless `leanium` binary; live page sessions | `PageLoader::load`, `capture`, `stats_json`, `security`, `session::PageSession`, `relieve` | all of the above except `lean_window` |
-| `lean_window` | The window: tabs, input, scrolling, tiles, raster threads, tab lifecycle; the `leanium-window` binary | `Browser`, `Options`, `TabState`, `script` | `lean_shell` and the crates under it |
+| `lean_window` | The window: tabs, input, scrolling, tiles, raster threads, tab lifecycle; the `leanium-window`, `leanium-watch` and `leanium-page` binaries | `Browser`, `Options`, `TabState`, `script` | `lean_shell` and the crates under it |
 
 `lean_js` does not depend on style, layout or network: what it needs from them
 (geometry, requests, storage estimates) it asks of the embedder through `JsHost`.
@@ -124,7 +126,29 @@ The rules are the target; the notes say what the code does today.
    (`lean_shell::session::freeze`, `lean_sys::FrozenArenas`) and keeps its script
    heap. The snapshot container (`SnapshotWriter`, `tree`) exists in `lean_mem`,
    but `lean_shell` and `lean_window` do not use it.
-8. One process per browser. Process isolation does not exist yet.
+8. Processes only where they are needed: see the next section.
+
+### Processes
+
+By default all pages are in the process of the window, each on a thread of its
+own. Two kinds of helper process exist. Both have a socket to the browser as
+their only connection and put up a fence of the macOS sandbox before they take
+anything (`lean_sys::fence`). What they send is checked and bounded by `lean_ipc`.
+
+- `leanium-page` (experiment, `leanium-window --page-processes`): the document,
+  its scripts, layout and raster of one page. It has no network, no profile
+  and no cookies. The browser fetches for it and applies the rules of the
+  security layer itself (`lean_ipc::want`, `lean_window::page::remote`). What it
+  does not do yet: scrolling boxes, fixed and sticky boxes, the caret and the
+  selection, lists of `<select>`, file choosers, full screen, dialogs, frames
+  that load, WebSockets, answers in parts, freezing, find and printing. The
+  list is at the top of `remote.rs`.
+- `leanium-decode` (`lean_decode`): AVIF, sound and H.264. Each film and each sound
+  has a process of its own; pictures share one only within one site on pages
+  of one site. If the process or its fence cannot be had, the medium fails;
+  nothing falls back to decoding in the process of the page. *Merged with
+  wave37, not built yet*: in the last built state (0b04684b) these decoders run in
+  the process that shows the page.
 
 ### Tab lifecycle and pressure
 
@@ -201,19 +225,53 @@ mechanisms. Every request but the document itself goes through one gate
 - Untrusted input: no `unsafe` outside `lean_sys` and the V8 FFI; parse errors
   are values; `lean_dom` and `lean_js` have hostile-input tests and a fuzz test.
 
+Merged with wave37 and *not built yet*:
+
+- Known HSTS hosts are asked over https before policies, origin, CORS and
+  cookies are judged (09ce29af).
+- An insecure origin cannot set a cookie beside a `Secure` one (761aa95a); all
+  lines of `Cache-Control` count (ed77c5ed); at most two content encodings, with
+  the limits holding between them (14013be3).
+- WebAssembly memories count for the limit of the page (6a7bfe84), and so do the
+  texts of the variables of an element (109ac94d).
+- With `--page-processes`, a page process gets the sandbox of its tab (9790efb7)
+  and of opaque responses only what they are for (4528362d).
+
+## Media
+
+`<video>`, `<audio>` and `new Audio()` play on macOS (`lean_shell::media`): MP3, AAC,
+WAV and FLAC, and H.264 in MP4. A file is fetched through the same gate as every
+sub-resource, in ranges, and only a window of it is kept. The tables of an MP4
+are read by our own code (`mp4.rs`); the player thread drives the pictures by the
+clock of the sound (`film.rs`). `controls` are drawn by the window (`controls.rs`).
+The headless binary and the tests use a clock in place of the sound output.
+
+`MediaSource` (*merged with wave37, not built yet*): script appends fragmented
+MP4, `fmp4.rs` takes samples out of it, `mse.rs` keeps them within a limit, and
+`mse_play.rs` plays them. H.264 and AAC only. There is no WebM, no Opus, no VP8,
+VP9 or AV1 film, no HLS and no DRM.
+
 ## Not there yet
 
-Audio and video playback (the elements and their script side exist; `<video
-poster>` is loaded), WebGL, service and shared workers, dialogs (`alert`,
-`confirm` and `prompt` only write to the console), permission questions, page
-zoom, context menu, printing, accessibility tree, spell check, settings,
-bookmarks, password storage, DevTools, extensions, Linux and Windows builds (the
+WebGL, service and shared workers, permission questions (full screen needs a
+click, notifications are denied), page zoom, context menu, accessibility tree,
+spell check, password storage, DevTools, extensions, Linux and Windows builds (the
 repository records builds and tests on macOS only; `lean_sys` has Linux branches
 for memory and pressure, the window has Linux and Windows data-directory paths,
-the clipboard and the allocator switch are macOS code), process isolation. HTTP/3
-and GPU compositing are behind cargo features that are off by default. A page can
-still end the process; `MILESTONES.md` has these findings, and the evidence for
-each feature.
+the clipboard and the allocator switch are macOS code), pages in processes of
+their own by default. HTTP/3 and GPU compositing are behind cargo features that are
+off by default. A page can still end the process it is in; `MILESTONES.md` has
+the findings, and the evidence for each feature.
+
+Hosts: the crates `url` 2.5.9 and `idna` 1.1.0 refuse a host in ASCII whose `xn--`
+label is not valid Punycode or not a valid name, where the URL standard only
+makes it lower case. `url::Host::parse_cow` (`host.rs`) calls `idna` for every
+host, and no public function makes a `Url` of a special scheme any other way, so
+this cannot be solved around the crate. It takes a `url` with a way past `idna`
+for ASCII hosts, as a patched copy or a newer release (whether there is one has
+not been checked). Measured with the build of join46 on the three data files of
+`url/` in the web platform tests, by a page of our own and not by the runner: 764
+of 2,783 entries are refused wrongly, all of this kind, and none is accepted wrongly.
 
 ## Engineering rules
 

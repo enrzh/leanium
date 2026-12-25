@@ -7,9 +7,38 @@ done unless a recorded result exists; the repository records none for the
 Leanium side (results go to git-ignored directories), so those are **open**
 until `tools/lt bench run` is run and its `results.md` says otherwise.
 
-Checked against the code of 4a72eea on 25 December 2026, by reading. That state
-had not been built or tested then, and its V8 snapshots were still those of
-ff673ad. A test named here exists; that it passes there is not claimed.
+## State of this branch
+
+Three states are told apart here, all of 25 December 2026:
+
+| State | Commit | What is known |
+|---|---|---|
+| join46 | 0b04684b | **Built and tested**, see below. |
+| join47 | cf1b4463 | join46 and wave37 (security, network, decoder processes, `MediaSource`). **Merged, not built.** Marked "not built yet" in this file. |
+| wave38-docs | this file | On top of cf1b4463: `place-content`, ellipsis. **Not built.** |
+
+Tests of join46 (`cargo test --release -p <crate>`, logs in
+`/Volumes/Predator/Caches/tmp/leanium/join46/`). The first run began on ecc36bb2, before
+the last eight commits; the parts that had failures were run again with the
+repairs. So the crates in the first two rows, `lean_js` and most tests of
+`lean_net` and `lean_shell` were not run on the final commit:
+
+| Crate | Passed | Failed | Log |
+|---|---:|---:|---|
+| `lean_sys`, `lean_mem`, `lean_dom` | 52, 42, 144 | 0 | `test-*.log` |
+| `lean_layout`, `lean_paint`, `lean_ipc` | 361, 335, 29 | 0 | `test-*.log` |
+| `lean_js` | 554 | 0 | `test-lean_js.log` |
+| `lean_net` | 366 | 1 | `test-lean_net.log`: `preconnect_parks_connections_that_requests_then_use`; `--test pool` alone passed later, 22 of 22 (`test2-net_pool.log`) |
+| `lean_style` | 283 | 0 | `test2-lean_style.log`; 2 failures in the first run |
+| `lean_shell` | 739 | 1 | `test-lean_shell.log`: `the_parts_of_a_bar`; its library, animation, session and media tests passed after the repair, 275 (`test2-shell_lib.log`) |
+| `lean_window` | 194 | 1 | `test2-lean_window.log`: `a_page_is_shown_from_its_own_process`; passed after the repair in 0b04684b (`test3-pp.log`) |
+
+`tools/lt refcheck` against
+the references of 24 December: 47 of 48 pages identical, `multicol` differs
+(`refcheck-w46/report.json`).
+
+What the tables below say was read in the code of cf1b4463. A test named there
+exists; the runs above say whether it passed.
 
 Reference numbers for Chrome (headless, 1280x720, one page, macOS arm64,
 Chrome for Testing 158 summed over all processes): example.com 502 MB, Hacker
@@ -54,7 +83,11 @@ Frames and canvas are drawn, too. Older reference sets still show them empty (`t
 | Cookies | done | `lean_net` `MemoryCookieJar` and `Profile::cookie_jar`; `crates/lean_net/tests/cookies.rs` |
 | HTTP cache | done | memory and disk tiers, partitioned by site: `crates/lean_net/tests/{cache,cachemode,cachepass}.rs` |
 | Downloads, file inputs | done | `lean_shell/src/download.rs`, `lean_window/src/downloads.rs`, `lean_shell/src/session/files.rs`; `crates/lean_window/tests/downloads.rs` |
-| Find in page, full screen | done | `lean_shell/src/session/find.rs`; `crates/lean_window/tests/{find,fullscreen}.rs`, `crates/lean_shell/tests/fullscreen.rs`. Review findings on both are open, see below. |
+| Find in page, full screen | done | `lean_shell/src/session/find.rs`; `crates/lean_window/tests/{find,fullscreen}.rs`, `crates/lean_shell/tests/fullscreen.rs`. |
+| Dialogs, `beforeunload` | done | `lean_shell/src/dialogs.rs`, `lean_window/src/browser/{dialogs,leave}.rs`; `crates/lean_window/tests/dialogs.rs` |
+| Settings, bookmarks | done | `lean_window/src/{settings,bookmarks,import}.rs`: search engine, start page, tabs to open again; bookmarks with import of an exported file |
+| Printing | partly | "Save as PDF", on A4, at most 40 sheets, text as pictures: `lean_shell/src/{pdf,session/print}.rs`; `crates/lean_shell/tests/print.rs`. No printer. |
+| An app to start | done | `tools/make-app` makes `Leanium.app`, signed ad hoc. Not notarized, no updates. |
 | Tabs come back after a crash | done | `leanium-watch`, `lean_window/src/{keep,recover}.rs`; `crates/lean_window/tests/recover.rs` |
 | Private window, deleting browsing data | done | `--incognito`, `--clear-data`; `a_private_window_leaves_nothing` in `crates/lean_shell/tests/databases.rs`, `browsing_data_goes_with_two_presses` in `crates/lean_window/tests/browser.rs` |
 | Persistent storage | done | Profile on disk keeps cookies with an expiry, HTTP cache, HSTS, protocol memory, V8 code caches (`crates/lean_net/tests/profile.rs`, `lean_shell/tests/profile.rs`). `localStorage` and IndexedDB are kept in the profile, by origin and top-level site (`lean_shell/src/{web_storage,databases}.rs`, `tests/{storage,databases}.rs`); `sessionStorage` lasts as long as its tab. On macOS the window encrypts its own profile with a key from the keychain (`lean_window/src/sealed.rs`); a profile given with `--profile` is not encrypted. |
@@ -63,9 +96,11 @@ Frames and canvas are drawn, too. Older reference sets still show them empty (`t
 
 | Criterion | Status | Where to look |
 |---|---|---|
-| Media | open | The script side of `<video>` and `<audio>` exists (`lean_js` `prelude_media.js`, `tests/media.rs`), and `poster` is shown. No decoder, no sound, no playback. |
+| Audio and video files | partly | MP3, AAC, WAV, FLAC, and H.264 in MP4, on macOS, with `controls`: `lean_shell/src/{media,film,mp4,controls}.rs`; `crates/lean_shell/tests/media.rs`, `crates/lean_window/tests/media.rs` (built and tested in join46). No WebM, VP9, AV1 film, Opus, HLS or DRM. |
+| `MediaSource` | partly, not built yet | H.264 and AAC in fragmented MP4: `lean_shell/src/{mse,mse_play,fmp4}.rs`, `lean_sys/src/aac.rs` (8f1c58ad, fa01e118, af87594a, d227d04e). |
+| Decoders of the system in fenced processes | not built yet | `lean_decode`, `leanium-decode`; `crates/lean_decode/tests/decode.rs` (9ab8e9f7, c411f481, 7b82e9e6). In join46 they still run in the process of the page. |
 | Canvas | done | 2D: `lean_js` records the commands, `lean_paint` draws them, `lean_shell/src/canvas.rs` connects the two; `crates/lean_shell/tests/canvas.rs`. |
-| Nested documents (`<iframe>`) | done | `lean_shell/src/frames.rs`: a frame of another origin has a thread and a script engine of its own, in the same process; `crates/lean_shell/tests/frames*.rs`. Review findings are open, see below. |
+| Nested documents (`<iframe>`) | done | `lean_shell/src/frames.rs`: a frame of another origin has a thread and a script engine of its own, in the same process; `crates/lean_shell/tests/frames*.rs`. |
 | IndexedDB | done | `lean_shell/src/databases.rs`; `crates/lean_js/tests/idb.rs`, `crates/lean_shell/tests/databases.rs` |
 | Trusted types, `BroadcastChannel` | done | `crates/lean_shell/tests/{trusted_types,workers}.rs`, `crates/lean_js/tests/trusted.rs` |
 | HTTP/3 | partly | In `lean_net` behind the cargo feature `http3`, which is off by default; `crates/lean_net/tests/h3.rs` |
@@ -73,14 +108,14 @@ Frames and canvas are drawn, too. Older reference sets still show them empty (`t
 | Service workers, shared workers | open | No service workers. `SharedWorker` is a stub that ends with an error event. (Dedicated workers exist.) |
 | DevTools protocol | later | No code. `--js-console` and `--stats` are the only inspection tools. Not a criterion, see "Scope". |
 | Extensions | later | No code. Not a criterion, see "Scope". |
-| Process isolation | open | One process per browser; no mode for more. |
+| Process isolation | partly | `leanium-window --page-processes`, an experiment that is off by default: a page in a fenced process without network and profile (`leanium-page`, `lean_ipc`; `crates/lean_window/tests/page_process.rs`). Much of a page does not work there yet, see "Processes" in `ARCHITECTURE.md`. By default all pages share one process. |
 | web-platform-tests in CI | partly | `tools/lt wpt` runs and compares them (`tools/wpt/README.md`; first results in `tools/wpt/BASELINE.md`). There is no CI configuration. |
 
 ## Scope
 
 Leanium is a whole browser, engine and window together. Not decided by Enrico,
-but **assumed here**: settings, bookmarks and password storage belong to it and are
-open; DevTools and extensions come later and are not a criterion.
+but **assumed here**: settings, bookmarks and password storage belong to it, of
+which password storage is open; DevTools and extensions come later and are not a criterion.
 
 ## Criteria for the whole browser
 
@@ -90,37 +125,33 @@ proposals, not agreed.
 | Criterion | Status | Decided by |
 |---|---|---|
 | Nothing gets worse | open for this state | `cargo test`; `tools/lt refcheck compare`; `tools/lt stats compare` (5 % time, 3 % memory); `tools/lt wpt compare` |
-| Web platform tests, share of subtests passed | open | `tools/lt wpt run`. 23 December, earlier state: 61.6 % outside of `encoding` (`tools/wpt/BASELINE.md`). Goal 90 %* in every directory run there. Results of another browser over the same checkout are missing, and so are most CSS directories (values, variables, color, nesting, pseudo, multicol, writing modes, media queries) |
+| Web platform tests, share of subtests passed | open | `tools/lt wpt run`. 23 December, earlier state: 61.6 % outside of `encoding` (`tools/wpt/BASELINE.md`). Goal 90 %* in every directory run there. 25 December, a state before join46 (binary 1d45a24a), only `custom-elements`, `shadow-dom`, four CSS directories and parts of `web-animations` and `dom`: 28,785 of 32,605, 88.3 % (`join44fix/f/summary.md`). The two runs cover other directories and cannot be compared. No run of join46. Results of another browser over the same checkout are missing |
 | Memory and time of single pages | open | M1 and M2: `tools/lt bench run` |
 | Window against window: memory, scrolling, key to frame, no worse than Chrome | open | No tool here yet; `bench.py versus` on the branch `bench-chrome` has not been run |
 | JavaScript against Chrome | open | M2; `bench.py js` has to start Leanium as well |
 | Real pages load without a crash | open | `tools/lt corpus run`, about 45 pages; the pictures are judged by eye |
 | Hostile and random input ends no process | open | `lean_dom/tests/hostile.rs`, `lean_js/tests/{fuzz,limits,security}.rs`, `lean_layout/src/{hostile,random}.rs`, `lean_net/tests/{hostile,random}.rs`. They exist, but see the findings below. No coverage-guided fuzzing |
-| A crash ends one tab, not the browser | open | Needs process isolation. Until then `leanium-watch` brings the tabs back (`lean_window/tests/recover.rs`) |
+| A crash ends one tab, not the browser | open | Needs process isolation by default. Until then `leanium-watch` brings the tabs back (`lean_window/tests/recover.rs`) |
 | Process isolation: at most 8 MB more for a Wikipedia tab, 22 MB for the window at rest | open | Sum over all processes. `tools/lt bench run` reads the peak of one Leanium process only and has to be changed first |
-| Media, accessibility, dialogs, permissions, page zoom, context menu, printing, spell check | open | No tool yet; a window script (`leanium-window --script`) for most, VoiceOver for accessibility |
-| Settings, bookmarks, password storage (assumed, see "Scope") | open | No tool yet |
+| Accessibility, permissions, page zoom, context menu, spell check | open | No tool yet; a window script (`leanium-window --script`) for most, VoiceOver for accessibility |
+| Password storage (assumed, see "Scope") | open | No tool yet |
 | Linux and Windows | open | Build and `cargo test` there |
 
-## Open review findings
+## Review findings
 
-Faults of this state that reading the code has found. For all but the first there is a
-repair on the branch named; none of these is merged, and none has been tested
-with this state. The lists are those known on 25 December 2026, not a full audit.
+Faults that reading the code has found, with the lists known on 25 December
+2026, not a full audit. The repairs of the earlier list are all merged and in
+the built state join46: `wave24-anim`, `wave25-js-heaps`, `wave25-js-r3`,
+`wave30-find`, `wave30-frames`, `wave31-dom`, `wave31-limits`, `wave31-svg`. Those of
+wave37 (`ARCHITECTURE.md`, "Security layer") are merged and not built.
+
+Open:
 
 | Finding | Repair |
 |---|---|
 | A page can end the process: V8 aborts when one call makes an array of more than 2^27 - 1 elements, as `split` does with a string of 134 MB (`lean_js/src/limits.rs`) | none; process isolation confines it |
-| While a heap limit is lowered V8 has no callback for a moment; a full heap ends the process then | `wave25-js-heaps` |
-| Each callback of a batch has a time budget of its own, so 2,000 hold a page for minutes | `wave25-js-r3` |
-| Grid templates with more tracks than `taffy` counts end the process | `wave31-limits` |
-| Layout: time that doubles with each level of nested grids and flex containers; gigabytes for repeated line names, nested grids, balanced flex lines and text from style; billions of steps for `rowspan` | `wave31-limits` |
-| SVG: definitions that use each other, selectors inside of a drawing, and patterns, masks and filters have no limit on work or memory | `wave31-svg` |
-| Fonts: point counts of WOFF2, sizes of glyph pictures and lines of a glyph are not checked before memory or time is spent | `wave31-svg` |
-| Parser: attributes and namespaces are compared one by one, copies for `<selectedcontent>` come before the limit, names of ids and classes are kept without a limit | `wave31-dom` |
-| Selectors nested in `:is()`, `:not()`, `:has()` are limited one by one, not together | `wave24-anim` |
-| Frames: a blob made by a `data:` worker gets the origin of the document, so it can reach the page and its cookies; a removed document can lead its frame again; a failed frame keeps its old origin; blobs and `srcdoc` texts in the histories of frames have no common limit | `wave30-frames` |
-| Find in page: script can tell from the pauses of its thread where a word is; matches cut off by a scrolling box are marked outside of it | `wave30-find` |
+| The optimizing compilers of V8 work on the thread of the page (dba6bf08, e540f5b3), because a compiler thread that finds the heap limit reached ends the process. This costs the page their time; how much is not recorded | `wave36-v8` (d5b950ac) lets them have their threads again. Not merged. Tried on top of join46, `a_page_cannot_raise_its_limit` of `lean_js/tests/limits.rs` failed in 7 of the first 8 runs (`join46/v8.out`) |
+| Hosts in ASCII with an invalid `xn--` label are refused | needs another `url` crate, see `ARCHITECTURE.md`, "Not there yet" |
 
 ## Not yet
 
@@ -128,14 +159,13 @@ with this state. The lists are those known on 25 December 2026, not a full audit
 
 | Feature | State |
 |---|---|
-| Media playback, WebGL, service and shared workers, process isolation | See M4. |
-| Dialogs | `alert`, `confirm` and `prompt` only write to the console; `confirm` answers no. No `beforeunload` question. |
+| WebGL, service and shared workers, other media formats, process isolation by default | See M4. |
 | Permission questions | Only for full screen (a click is needed) and for files. `Notification` is always denied. |
 | Page zoom, context menu | No code; the `contextmenu` event is sent. |
-| Printing | No code; `print()` does nothing. |
+| Printing | Only as a PDF file, see M3. |
 | Accessibility tree | No code. |
 | Spell check | No code (`spellcheck` is only an attribute name). |
-| Settings, bookmarks, password storage | No code. |
+| Password storage | No code. |
 | GPU compositing | An experiment, see M3. |
 | Linux and Windows builds | No build or test elsewhere than macOS is recorded. `lean_sys` has Linux branches for memory and pressure, the window has Linux and Windows data-directory paths; the window clipboard and the allocator switch are macOS code. |
 | DevTools, extensions | No code; later, see "Scope". |
