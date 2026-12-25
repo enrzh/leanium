@@ -192,7 +192,9 @@ mod tests {
         assert_eq!(c.part_at(10.0, 10.0), Some(Part::Picture));
         assert_eq!(c.part_at(10.0, 130.0), Some(Part::PlayPause));
         assert!(matches!(c.part_at(100.0, 130.0), Some(Part::Seek(s)) if s > 0.0 && s < 1.0));
-        assert_eq!(c.part_at(290.0, 130.0), Some(Part::Volume(1.0)));
+        // The slider is from 236 to 292.
+        assert_eq!(c.part_at(264.0, 130.0), Some(Part::Volume(0.5)));
+        assert_eq!(c.part_at(236.0, 130.0), Some(Part::Volume(0.0)));
         assert_eq!(c.part_at(400.0, 130.0), None);
         let mut filled = 0;
         c.draw(|r, _| {
