@@ -129,14 +129,21 @@ pub(crate) fn fetch_document(
     let mut current = url.clone();
     let mut cross_site = false;
     let mut tainted_origin = false;
+    let mut before: Option<Origin> = None;
     for hop in 0..=MAX_REDIRECTS {
+        // All that follows is about where the request really goes. In a frame, the
+        // page around it has a say before that.
+        match frame {
+            Some(frame) => frame.admit(client.profile(), &mut current, (hop > 0).then_some(url))?,
+            None => current = client.profile().hsts_upgrade(&current).unwrap_or(current),
+        }
+        if let Some(here) = before.take() {
+            tainted_origin |= !here.is_origin_of(&current) && from.as_ref().is_some_and(|(origin, _)| here != *origin);
+        }
         if let Some(rules) = initiator.and_then(|i| i.form.as_ref()) {
             if !rules.policies.iter().all(|p| p.allows_form_action(&current, &rules.origin, hop > 0)) {
                 return Err("the content security policy of the page forbids sending the form there (form-action)".into());
             }
-        }
-        if let Some(frame) = frame {
-            frame.admit(&mut current, (hop > 0).then_some(url))?;
         }
         cross_site |= from.as_ref().is_some_and(|(origin, _)| !origin.same_site(&Origin::of(&current)));
         let mut request = Request::get(current.as_str());
@@ -195,7 +202,9 @@ pub(crate) fn fetch_document(
             if leads_on.get() {
                 return true;
             }
-            if let Some(Err(why)) = frame.map(|f| f.accepts(&current, head)) {
+            // The client may have learned a moment ago that the host wants https.
+            let answered = Url::parse(&head.final_url).unwrap_or_else(|_| current.clone());
+            if let Some(Err(why)) = frame.map(|f| f.accepts(&answered, head)) {
                 unwanted.replace(Some(why));
                 return false;
             }
@@ -224,8 +233,7 @@ pub(crate) fn fetch_document(
         if matches!(response.status, 301..=303) {
             post = None;
         }
-        let here = Origin::of(&current);
-        tainted_origin |= !here.is_origin_of(&next) && from.as_ref().is_some_and(|(origin, _)| here != *origin);
+        before = Some(Origin::of(&current));
         policy = response.header("referrer-policy").and_then(ReferrerPolicy::parse).unwrap_or(policy);
         current = next;
     }

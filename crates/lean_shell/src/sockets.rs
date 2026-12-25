@@ -99,7 +99,7 @@ impl Driver {
         let wake = Arc::new(move || bell.ring());
         // `bufferedAmount` falls when something has left.
         let left = wake.clone();
-        let net = page.socket_request(&request.url, request.protocols).map(|mut r| {
+        let net = page.socket_request(self.orders.client.profile(), &request.url, request.protocols).map(|mut r| {
             r.on_flushed = Some(WsFlushed(Arc::new(move |_| left())));
             r
         });

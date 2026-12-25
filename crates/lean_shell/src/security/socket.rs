@@ -1,7 +1,7 @@
 //! The rules for WebSockets: those for requests of `fetch`, as far as they
 //! apply. There is no CORS and no redirect; the server decides by the `Origin`.
 
-use lean_net::{AddressPolicy, CookieContext, RequestCookies, WsRequest};
+use lean_net::{AddressPolicy, CookieContext, Profile, RequestCookies, WsRequest};
 use lean_style::Url;
 
 use super::csp::{CspSubject, CspUse};
@@ -10,14 +10,15 @@ use super::page::{short, PageSecurity};
 
 impl PageSecurity {
     /// What to ask the network for, for a `new WebSocket()` of the page or of a
-    /// worker. The error is for the developer.
-    pub(crate) fn socket_request(&self, url: &str, protocols: Vec<String>) -> Result<WsRequest, String> {
-        self.check_socket(url).inspect_err(|why| self.warn(format!("{}: {why}", short(url)))).map(|request| {
+    /// worker. `profile` knows which hosts are only to be asked securely. The
+    /// error is for the developer.
+    pub(crate) fn socket_request(&self, profile: &Profile, url: &str, protocols: Vec<String>) -> Result<WsRequest, String> {
+        self.check_socket(profile, url).inspect_err(|why| self.warn(format!("{}: {why}", short(url)))).map(|request| {
             WsRequest { protocols, ..request }
         })
     }
 
-    fn check_socket(&self, url: &str) -> Result<WsRequest, String> {
+    fn check_socket(&self, profile: &Profile, url: &str) -> Result<WsRequest, String> {
         let mut url = Url::parse(url).map_err(|e| e.to_string())?;
         if !matches!(url.scheme(), "ws" | "wss") {
             return Err("the URL is not one of a WebSocket".into());
@@ -35,6 +36,10 @@ impl PageSecurity {
             } else if self.is_secure() {
                 return Err("mixed content: the page is secure, the WebSocket is not".into());
             }
+        }
+        // After the rule for mixed content, as for other requests.
+        if let Some(secure) = profile.hsts_upgrade(&url) {
+            url = secure;
         }
         self.check_url(CspUse::Connect, &url, CspSubject::default())?;
         // Of the same site if a request over HTTP would be.
@@ -65,7 +70,13 @@ mod tests {
         const LAX: CookieContext = CookieContext::SameSite;
         const CROSS: CookieContext = CookieContext::CrossSiteSubresource;
         // page, policy, URL, URL connected to with the cookies
+        let profile = Profile::ephemeral();
+        profile.hsts_note(&Url::parse("https://safe.test/").unwrap(), "max-age=100");
         let cases = [
+            // The host wants to be asked securely, so it is another site than the page.
+            ("http://safe.test/", "", "ws://safe.test/", Some(("wss://safe.test/", CROSS))),
+            ("http://a.test/", "connect-src wss:", "ws://safe.test/", Some(("wss://safe.test/", CROSS))),
+            ("https://a.test/", "", "ws://safe.test/", None),
             ("https://a.test/", "", "wss://a.test/x#f", Some(("wss://a.test/x", LAX))),
             ("https://a.test/", "", "wss://ws.a.test/", Some(("wss://ws.a.test/", LAX))),
             ("https://a.test/", "", "wss://b.test/", Some(("wss://b.test/", CROSS))),
@@ -90,7 +101,7 @@ mod tests {
         for (page, policy, url, want) in cases {
             let headers = [("Content-Security-Policy".to_owned(), policy.to_owned())];
             let page = PageSecurity::new(&Url::parse(page).unwrap(), &headers, Some(AddressSpace::Public));
-            let got = page.socket_request(url, vec!["p".into()]);
+            let got = page.socket_request(&profile, url, vec!["p".into()]);
             match want {
                 None => assert!(got.is_err() && page.warnings().len() == 1, "{policy} {url}"),
                 Some((to, cookies)) => {
@@ -103,8 +114,8 @@ mod tests {
             }
         }
         let page = PageSecurity::new(&Url::parse("https://a.test/").unwrap(), &[], None).of_opaque_worker();
-        assert!(page.socket_request("ws://a.test/", Vec::new()).is_err(), "still a part of a secure page");
-        let got = page.socket_request("wss://a.test/", Vec::new()).unwrap();
+        assert!(page.socket_request(&profile, "ws://a.test/", Vec::new()).is_err(), "still a part of a secure page");
+        let got = page.socket_request(&profile, "wss://a.test/", Vec::new()).unwrap();
         assert_eq!((got.origin.as_deref(), got.cookies), (Some("null"), RequestCookies::Send(CROSS)));
     }
 }

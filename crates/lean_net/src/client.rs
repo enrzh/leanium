@@ -105,7 +105,9 @@ pub enum RedirectMode {
     /// Follow, up to [`MAX_REDIRECTS`] times.
     #[default]
     Follow,
-    /// Return the 3xx response with its `Location`; the caller decides.
+    /// Return the 3xx response with its `Location`; the caller decides. It also decides by the URL
+    /// who may read the answer, so it should ask [`Profile::hsts_upgrade`] first: if the client
+    /// has to upgrade such a request itself, no same-site cookies take part, and `final_url` tells.
     Manual,
 }
 
@@ -1442,7 +1444,14 @@ impl Client {
 
     fn fetch_http(&self, req: &Request, start: Url, limit: usize, sink: &mut Sink<'_>, timer: &mut Timer) -> Result<Fetched, NetError> {
         // HSTS: a known host is never contacted over plain http (also the cache key is the https one).
-        let start = self.profile.hsts_upgrade(&start).unwrap_or(start);
+        let upgraded = self.profile.hsts_upgrade(&start);
+        let mut narrowed = None;
+        if upgraded.is_some() && req.redirects == RedirectMode::Manual && req.cookies == RequestCookies::Send(CookieContext::SameSite) {
+            // Judged as a request to the insecure origin, which is another site.
+            narrowed = Some(Request { cookies: RequestCookies::Send(CookieContext::CrossSiteSubresource), ..req.clone() });
+        }
+        let req = narrowed.as_ref().unwrap_or(req);
+        let start = upgraded.unwrap_or(start);
         let method = req.method.to_ascii_uppercase();
         let cacheable_req = method == "GET"
             && req.body.is_empty()
