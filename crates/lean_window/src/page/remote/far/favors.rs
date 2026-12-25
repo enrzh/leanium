@@ -81,7 +81,7 @@ impl Far {
             let clip = rect(clip);
             let bars = frame.marks.bars.iter().map(|b| Bar { fixed: false, ..*b }.moved(area[0], area[1]).clipped(&clip));
             over.bars.extend(bars.filter(|b| b.clip.width > 0.0 && b.clip.height > 0.0));
-            let players = frame.marks.players.iter().map(|p| PlayerControls { fixed: false, ..*p }.moved(area[0], area[1]));
+            let players = frame.marks.players.iter().map(|p| PlayerControls::of(p.rect, false, p.now()).moved(area[0], area[1]));
             over.players.extend(players.filter(|p| p.is_within(&clip)));
         }
     }
