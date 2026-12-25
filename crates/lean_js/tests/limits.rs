@@ -500,3 +500,113 @@ fn much_machine_code_ends_only_the_script() {
         check(&mut js, &[("a = f = null; /a+/.test('caat')", "true")]);
     }
 }
+
+/// The heap is cleaned up after a script that filled it, while V8 still
+/// compiles functions of that script on other threads.
+#[test]
+fn a_heap_fills_while_functions_are_compiled() {
+    let fill = || {
+        for round in 0..12 {
+            let config = JsConfig {
+                max_old_space: Some(32 << 20),
+                ..JsConfig::default()
+            };
+            let (mut js, _) = page_with(config, "");
+            for part in 0..3 {
+                let source = format!(
+                    "var a = [], s = 0;
+                     for (let i = 0; i < {}; i++) {{
+                         const f = new Function('n', `let t = {part}; for (let k = 0; k < n; k++) t = (t * 31 + k + ${{i}}) | 0; return t`);
+                         for (let k = 0; k < 40; k++) s += f(100);
+                         a.push(f);
+                     }}
+                     for (;;) a.push(new Array(1e4).fill({{}}))",
+                    20 + round * 40
+                );
+                let full = js.eval(&source, "");
+                assert_eq!(full.unwrap_err().kind, JsErrorKind::OutOfMemory);
+                js.memory_usage();
+                check(&mut js, &[("a = null; 1 + 1", "2")]);
+            }
+        }
+    };
+    std::thread::scope(|scope| (0..4).for_each(|_| _ = scope.spawn(fill)));
+}
+
+/// Several pages of a process have their heap full at once, and keep it. V8 has
+/// two threads for all of them, so what it does there takes long.
+#[test]
+fn several_heaps_are_full_at_once() {
+    // Arrays alone, and functions that all three compilers are busy with.
+    const ARRAYS: &str = "for (;;) a.push(new Array(1e4).fill({}))";
+    const FUNCTIONS: &str = "for (let i = a.length;; i++) {
+        const f = new Function('n', `let t = ${i}; for (let k = 0; k < n; k++) t = (t * 31 + k) | 0; return t`);
+        for (let k = 0; k < 60; k++) f(300);
+        a.push(f, new Array(1e4).fill({}));
+    }";
+    let live = |fill: &str| {
+        for _ in 0..3 {
+            let config = JsConfig {
+                max_old_space: Some(48 << 20),
+                ..JsConfig::default()
+            };
+            let (mut js, _) = page_with(config, "");
+            js.eval("var a = []", "").unwrap();
+            for _ in 0..5 {
+                let full = js.eval(fill, "");
+                assert_eq!(full.unwrap_err().kind, JsErrorKind::OutOfMemory);
+                // What handles are for: they would show if they were overwritten.
+                js.memory_usage();
+                js.with_document(|d| assert!(d.is_alive(d.root())));
+            }
+            js.replace_document(lean_dom::Document::new(), "https://example.com/").unwrap();
+            check(&mut js, &[("var b = [1, { c: 'x' }]; b.push(typeof a); JSON.stringify(b)", "[1,{\"c\":\"x\"},\"undefined\"]")]);
+        }
+    };
+    let live = &live;
+    std::thread::scope(|scope| {
+        for fill in [ARRAYS, FUNCTIONS, FUNCTIONS] {
+            scope.spawn(move || live(fill));
+        }
+    });
+}
+
+/// V8 gives a heap that is still full after it was cleaned up a higher limit.
+/// All heaps of a process share 4 GB, and it ends when they are used up.
+#[test]
+fn a_page_cannot_raise_its_limit() {
+    const FILL: &str = "for (;;) a.push(new Array(1e4).fill({}))";
+    let config = || JsConfig {
+        max_old_space: Some(32 << 20),
+        ..JsConfig::default()
+    };
+    // By filling the heap time and again,
+    let (mut js, _) = page_with(config(), "");
+    for i in 0..15 {
+        let full = js.eval(&format!("var a = []; {FILL}"), "");
+        assert_eq!(full.unwrap_err().kind, JsErrorKind::OutOfMemory);
+        let m = js.memory_usage();
+        assert!(m.heap_used < 200 << 20, "{i}: {} MB", m.heap_used >> 20);
+        check(&mut js, &[("a = null; 1 + 1", "2")]);
+    }
+    js.collect_garbage();
+    js.collect_garbage();
+    assert!(js.memory_usage().heap_limit < 200 << 20);
+    // nor by keeping all of it: no script runs any more then.
+    let (mut js, _) = page_with(config(), "");
+    js.eval("var a = [], ran = 0; setInterval(() => ran++, 1)", "").unwrap();
+    let mut most = 0;
+    for _ in 0..40 {
+        assert_eq!(js.eval(FILL, "").unwrap_err().kind, JsErrorKind::OutOfMemory);
+        most = js.memory_usage().heap_used >> 20;
+    }
+    assert!((500..900).contains(&most), "{most} MB");
+    assert_eq!(js.eval("1", "").unwrap_err().kind, JsErrorKind::OutOfMemory);
+    js.run_until_idle(Duration::from_millis(50));
+    js.collect_garbage();
+    // The next document has nothing to do with it.
+    js.replace_document(lean_dom::Document::new(), "https://example.com/").unwrap();
+    check(&mut js, &[("1 + 1", "2")]);
+    assert!(js.eval(&format!("var a = []; {FILL}"), "").is_err());
+    check(&mut js, &[("a = null; 1 + 1", "2")]);
+}

@@ -2,9 +2,10 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::ops::Deref;
 use std::rc::Rc;
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use lean_dom::{Atom, Document, NodeId};
 
@@ -101,17 +102,54 @@ pub(crate) struct Shared {
     pub limits: JsLimits,
 }
 
-/// What the heap limit of an isolate needs to know.
+/// A heap limit, or none, that any thread may read and set.
 #[derive(Default)]
-pub(crate) struct Heap {
-    pub interrupt: OnceCell<v8::IsolateHandle>,
+pub(crate) struct Limit(AtomicUsize);
+
+impl Limit {
+    pub fn get(&self) -> Option<usize> {
+        Some(self.0.load(Ordering::Acquire)).filter(|&limit| limit != 0)
+    }
+
+    pub fn set(&self, limit: Option<usize>) {
+        self.0.store(limit.unwrap_or(0), Ordering::Release);
+    }
+
+    pub fn take(&self) -> Option<usize> {
+        Some(self.0.swap(0, Ordering::AcqRel)).filter(|&limit| limit != 0)
+    }
+}
+
+/// The part of [`Heap`] that V8 leads to when a heap is full. That may be on a
+/// thread that compiles, while the page runs on its own.
+#[derive(Default)]
+pub(crate) struct Alarm {
+    pub interrupt: OnceLock<v8::IsolateHandle>,
     /// Set to the original heap limit when the limit was hit.
-    pub out_of_memory: Cell<Option<usize>>,
+    pub out_of_memory: Limit,
     /// Set by the allocator when an array buffer is refused. V8 then collects
     /// garbage as if the heap were full and reports that it is.
     pub buffer_refused: Arc<AtomicBool>,
     /// The heap limit to restore after such a false alarm.
-    pub limit_raised: Cell<Option<usize>>,
+    pub limit_raised: Limit,
+}
+
+const _: () = {
+    const fn for_all_threads<T: Send + Sync>() {}
+    for_all_threads::<Alarm>();
+};
+
+/// What the heap limit of an isolate needs to know.
+#[derive(Default)]
+pub(crate) struct Heap {
+    pub alarm: Alarm,
+    /// The heap limit to go back to, if the present one is higher since more
+    /// than that was in use when the heap was cleaned up.
+    pub limit_above: Cell<Option<usize>>,
+    /// Whether the page holds on to far more than it may have. None of
+    /// its scripts runs then: each could only fill the heap further, until
+    /// there is nothing left of the 4 GB that all heaps of a process share.
+    pub lost: Cell<bool>,
     /// Whether the machine code is about to be looked at.
     pub code_checked: Cell<bool>,
     /// The number of the run of script, see `event_loop::runs`. There is none
@@ -123,6 +161,20 @@ pub(crate) struct Heap {
     /// The types of events that script has listened to, and whether it could
     /// prevent something.
     pub listened: RefCell<HashMap<String, bool>>,
+}
+
+impl Heap {
+    pub fn new(buffer_refused: Arc<AtomicBool>) -> Heap {
+        let alarm = Alarm { buffer_refused, ..Alarm::default() };
+        Heap { alarm, ..Heap::default() }
+    }
+}
+
+impl Deref for Heap {
+    type Target = Alarm;
+    fn deref(&self) -> &Alarm {
+        &self.alarm
+    }
 }
 
 impl Shared {

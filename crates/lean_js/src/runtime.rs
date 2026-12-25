@@ -291,10 +291,7 @@ impl JsRuntime {
         isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
         isolate.set_capture_stack_trace_for_uncaught_exceptions(true, 10);
 
-        let heap = Rc::new(Heap {
-            buffer_refused,
-            ..Heap::default()
-        });
+        let heap = Rc::new(Heap::new(buffer_refused));
         let shared = new_shared(&config, host, document, url, heap, inside, link);
         Frames::plant(&shared, &config);
         workers::unpack_port(&shared);
@@ -364,7 +361,11 @@ impl JsRuntime {
             frames::forget_askers(scope);
             let before = frames::answer_for(scope, answers);
             crate::animations::begin_task(scope);
-            event_loop::make_up(scope);
+            // A page that is lost runs nothing at all, not even what makes up for
+            // an interrupt.
+            if !ffi::stop_if_lost(scope, &self.shared.heap) {
+                event_loop::make_up(scope);
+            }
             let result = f(scope);
             frames::answer_for(scope, before);
             frames::each(scope, crate::canvas::finish);
@@ -372,15 +373,20 @@ impl JsRuntime {
         };
         let heap = &self.shared.heap;
         if let Some(limit) = heap.out_of_memory.get().or(heap.limit_raised.take()) {
-            // Still marked as full, so that this is not taken for a script that
-            // has filled it once more.
-            entered.0.low_memory_notification();
-            ffi::reset_heap_limit(entered.0, &self.shared, limit);
-        }
-        if self.shared.heap.out_of_memory.take().is_some() {
-            // The script may have ended before it noticed; the next one has
-            // nothing to do with it.
-            entered.0.cancel_terminate_execution();
+            // V8 ends the process if something in there makes a handle and
+            // there is no scope for it, so not even this goes without.
+            v8::scope!(let scope, &mut *entered.0);
+            if !heap.lost.get() {
+                // Still marked as full, so that this is not taken for a script
+                // that has filled it once more.
+                scope.low_memory_notification();
+                ffi::reset_heap_limit(scope, &self.shared, limit);
+            }
+            if heap.out_of_memory.take().is_some() {
+                // The script may have ended before it noticed; the next one has
+                // nothing to do with it.
+                scope.cancel_terminate_execution();
+            }
         }
         result
     }
@@ -1235,6 +1241,7 @@ impl JsRuntime {
         self.drop_children(0);
         let now = self.shared.now();
         self.shared.time_origin.set(now);
+        self.shared.heap.lost.set(false);
         let old = self.with_scope(|scope| {
             clear(scope, document, url)
         });
@@ -1672,7 +1679,9 @@ impl JsRuntime {
     /// files, to see what takes the memory.
     pub fn heap_snapshot(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
-        Entered::new(&mut self.isolate).0.take_heap_snapshot(|piece| {
+        let entered = Entered::new(&mut self.isolate);
+        v8::scope!(let scope, &mut *entered.0);
+        scope.take_heap_snapshot(|piece| {
             out.extend_from_slice(piece);
             true
         });
@@ -1683,9 +1692,10 @@ impl JsRuntime {
     /// system, which are whole pages of 256 KB.
     pub fn heap_spaces(&mut self) -> Vec<(String, usize, usize)> {
         let entered = Entered::new(&mut self.isolate);
-        let count = entered.0.number_of_heap_spaces();
+        v8::scope!(let scope, &mut *entered.0);
+        let count = scope.number_of_heap_spaces();
         (0..count)
-            .filter_map(|i| entered.0.get_heap_space_statistics(i))
+            .filter_map(|i| scope.get_heap_space_statistics(i))
             .map(|s| {
                 let name = s.space_name().to_string_lossy().into_owned();
                 (name, s.space_used_size(), s.space_size())
@@ -1697,8 +1707,9 @@ impl JsRuntime {
     pub fn memory_usage(&mut self) -> JsMemory {
         let (heap, code) = {
             let entered = Entered::new(&mut self.isolate);
-            let heap = entered.0.get_heap_statistics();
-            (heap, entered.0.get_heap_code_and_metadata_statistics())
+            v8::scope!(let scope, &mut *entered.0);
+            let heap = scope.get_heap_statistics();
+            (heap, scope.get_heap_code_and_metadata_statistics())
         };
         let workers = self.workers();
         let (mut wrappers, mut wrapper_table) = (0, 0);

@@ -493,3 +493,22 @@ fn items_are_painted_in_their_order() {
     assert_eq!(both("position:relative", "z-index:1"), "b");
     assert_eq!(both("", "position:relative"), "b");
 }
+
+#[test]
+fn one_direction_can_be_clipped_alone() {
+    let p = page(
+        "<style>body{margin:0}.o{width:100px;height:100px;border-radius:20px}
+         .o div{width:200px;height:200px;background:#010000}</style>
+         <div class=o style='overflow-y:clip'><div id=a></div></div>
+         <div class=o style='overflow-x:clip'><div id=b></div></div>
+         <div class=o style='margin-top:500px;overflow-x:clip'><div></div></div>",
+    );
+    assert_eq!(id_at(&p, 150.0, 50.0), "a");
+    assert_ne!(id_at(&p, 50.0, 250.0), "a");
+    assert_eq!(id_at(&p, 50.0, 250.0), "b");
+    assert_ne!(id_at(&p, 150.0, 250.0), "b");
+    // What is only seen because of that is painted as well.
+    assert_eq!(fills(&p, Rect::new(120.0, 0.0, 50.0, 50.0), 1).len(), 1);
+    // And it can be scrolled to.
+    assert_eq!(p.out.content.height, 900.0);
+}

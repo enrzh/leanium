@@ -520,7 +520,7 @@ impl Engine<'_> {
         }
         while c != NONE {
             let b = *self.t.b(c);
-            if self.clamp.as_ref().is_some_and(|c| c.done) {
+            if !b.has(ABS) && self.clamp.as_ref().is_some_and(|c| c.done) {
                 self.hide(c);
                 c = b.next;
                 continue;

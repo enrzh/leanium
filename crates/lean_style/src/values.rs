@@ -31,7 +31,7 @@ macro_rules! hash_fields {
         fn feed<H: Hasher>(&self, h: &mut H) { self.hash(h) }
     })*};
 }
-hash_fields!(bool, u8, u16, u32, i32);
+hash_fields!(bool, u8, u16, u32, i32, MaxLines);
 
 macro_rules! summary_fields {
     ($($t:ty),* $(,)?) => {$(impl Field for $t {
@@ -379,7 +379,7 @@ keywords! {
     /// `Legacy` is `-webkit-legacy`, which only does something in a box with
     /// `-webkit-box-orient: vertical`.
     Continue {
-        Auto = "auto", Collapse = "collapse", Discard = "discard", Legacy = "-webkit-legacy",
+        Normal = "normal", Collapse = "collapse", Discard = "discard", Legacy = "-webkit-legacy",
     }
     /// `-webkit-box-orient`.
     BoxOrient { Horizontal = "horizontal" | "inline-axis", Vertical = "vertical" | "block-axis", }
@@ -696,6 +696,20 @@ impl CalcNode {
         }
     }
 
+    /// The bytes of all of it.
+    fn bytes(&self) -> usize {
+        size_of::<CalcNode>()
+            + match self {
+                CalcNode::Linear { .. } => 0,
+                CalcNode::Sum(v) | CalcNode::Min(v) | CalcNode::Max(v) => {
+                    v.iter().map(CalcNode::bytes).sum()
+                }
+                CalcNode::Scale(_, n) => n.bytes(),
+                CalcNode::Math(m) => m.parts().into_iter().map(CalcNode::bytes).sum(),
+                CalcNode::Within(_, l) => l.heap(),
+            }
+    }
+
     /// Whether there are percentages only, and no lengths.
     pub(crate) fn is_relative(&self) -> bool {
         match self {
@@ -876,7 +890,7 @@ impl Field for LengthPercentage {
     }
     fn heap(&self) -> usize {
         match self {
-            LengthPercentage::Calc(_) => 16 + size_of::<CalcNode>(),
+            LengthPercentage::Calc(n) => 16 + n.bytes(),
             _ => 0,
         }
     }
@@ -1007,6 +1021,41 @@ pub enum LineHeight {
     Number(f32),
     /// Absolute.
     Px(f32),
+}
+
+/// `max-lines`: after how many lines the rest is left out, if `continue` asks
+/// for that.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MaxLines {
+    /// `auto`: after those that fit into the height.
+    #[default]
+    Auto,
+    /// After this many, however high the box is.
+    Count(u32),
+    /// Whichever comes first.
+    CountOrAuto(u32),
+}
+
+impl MaxLines {
+    /// The number, if there is one.
+    pub fn count(self) -> Option<u32> {
+        match self {
+            MaxLines::Auto => None,
+            MaxLines::Count(n) | MaxLines::CountOrAuto(n) => Some(n),
+        }
+    }
+}
+
+impl LineHeight {
+    /// About how high a line is in px, for lengths in `lh`. What fonts ask for
+    /// is not known here, but nearly always close to this.
+    pub(crate) fn px(self, font_size: f32) -> f32 {
+        match self {
+            LineHeight::Normal => font_size * 1.2,
+            LineHeight::Number(n) => font_size * n,
+            LineHeight::Px(px) => px,
+        }
+    }
 }
 
 /// An sRGB colour, 8 bits per channel, not premultiplied.

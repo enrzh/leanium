@@ -176,6 +176,10 @@ pub struct Scratch {
     rtl: bool,
     /// The text has soft hyphens.
     soft: bool,
+    /// There may be tabs in the text.
+    tabs: bool,
+    /// Spaces at the end of a line may take room.
+    keeps: bool,
     /// Where boxes with `box-decoration-break: clone` start and end. Their
     /// edges are on each of their lines.
     clones: Vec<Around>,
@@ -204,6 +208,8 @@ impl Scratch {
         self.frags.clear();
         self.bidi = false;
         self.rtl = false;
+        self.tabs = false;
+        self.keeps = false;
         self.next = 0;
     }
 
@@ -215,7 +221,7 @@ impl Scratch {
         std::mem::swap(&mut self.clones, &mut o.clones);
         std::mem::swap(&mut self.breaks, &mut o.breaks);
         std::mem::swap(&mut self.sums, &mut o.sums);
-        self.lead = o.lead;
+        (self.lead, self.tabs, self.keeps) = (o.lead, o.tabs, o.keeps);
     }
 
     /// Whether text in `p..q` may be cut between any two characters.
@@ -573,6 +579,10 @@ impl Engine<'_> {
                 Kind::Text | Kind::Break => {
                     let st = self.st(at);
                     let ws = st.text.white_space;
+                    s.keeps |= matches!(
+                        ws,
+                        WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces
+                    );
                     item.nowrap = nowrap(ws);
                     item.nowrap_before = nowrap(self.st(around).text.white_space);
                     item.break_any = match (st.text.word_break, st.text.overflow_wrap) {
@@ -608,7 +618,7 @@ impl Engine<'_> {
                             item.level = l;
                             s.items.push(item);
                             item.nowrap_before = item.nowrap;
-                            self.measure_text(
+                            s.tabs |= self.measure_text(
                                 (style, b.style),
                                 base,
                                 off,
@@ -793,6 +803,9 @@ impl Engine<'_> {
 
     /// With `white-space: break-spaces` a line can end after every space.
     fn space_breaks(&self, text: &str, s: &mut Scratch) {
+        if !s.keeps {
+            return;
+        }
         let own = |k: &&Item| {
             k.is == Is::Text && self.st(k.id).text.white_space == WhiteSpace::BreakSpaces
         };
@@ -876,15 +889,16 @@ impl Engine<'_> {
         level: u8,
         sums: &mut Vec<f64>,
         line_at: &mut f64,
-    ) {
+    ) -> bool {
         let info = self.texts.index(style, self.styles, self.fonts);
         let (off, end) = (off as usize, end as usize);
         let text = self.t.text.get(base + off..base + end).unwrap_or("");
         if level.is_multiple_of(2) {
-            if self.texts.widths(info, text, sums, self.fonts) {
+            let tabs = self.texts.widths(info, text, sums, self.fonts);
+            if tabs {
                 self.widen_tabs((style, root), off, end, base, sums, line_at);
             }
-            return;
+            return tabs || self.texts.letters(info) == Letters::Combined;
         }
         let runs = self.texts.shape(info, true, text, self.fonts);
         let mut x = sums.last().copied().unwrap_or(0.0);
@@ -933,6 +947,7 @@ impl Engine<'_> {
             last = *v;
         }
         self.widen_tabs((style, root), off, end, base, sums, line_at);
+        true
     }
 
     /// Moves what follows a tab to the next tab stop.
@@ -1083,7 +1098,25 @@ impl Engine<'_> {
     }
 
     /// `q` moved back over spaces that take no room at the end of a line.
+    #[inline]
     fn trimmed(&self, base: u32, p: u32, q: u32, s: &Scratch) -> u32 {
+        let text = self.t.text.as_bytes();
+        let last = text.get((base + q).wrapping_sub(1) as usize);
+        if p >= q || last.is_some_and(|b| *b > b' ' && *b < 0x80) {
+            return q;
+        }
+        // Most other pieces of text end with one space.
+        if q > p + 1 && !s.keeps && last == Some(&b' ') {
+            let before = text.get((base + q - 2) as usize);
+            if before.is_some_and(|b| *b > b' ' && *b < 0x80) {
+                return q - 1;
+            }
+        }
+        self.trim_end(base, p, q, s)
+    }
+
+    #[inline(never)]
+    fn trim_end(&self, base: u32, p: u32, q: u32, s: &Scratch) -> u32 {
         let text = self.t.text.as_bytes();
         let mut e = q;
         while e > p {
@@ -1099,8 +1132,8 @@ impl Engine<'_> {
                 _ => break,
             }
         }
-        if e == q {
-            return q;
+        if e == q || !s.keeps {
+            return e;
         }
         match self.space_before(q, s) {
             Some(WhiteSpace::Pre | WhiteSpace::BreakSpaces) => {
@@ -1120,7 +1153,7 @@ impl Engine<'_> {
     }
 
     fn ends_wrapped(&self, q: u32, s: &Scratch) -> bool {
-        self.space_before(q, s) == Some(WhiteSpace::PreWrap)
+        s.keeps && self.space_before(q, s) == Some(WhiteSpace::PreWrap)
     }
 
     /// How far spaces in `e..q` show at the end of a line with some room
@@ -1607,7 +1640,7 @@ impl Engine<'_> {
             least = f32::INFINITY;
         }
         if lines == clamp {
-            self.leave_out(s, float_at);
+            self.leave_out(s, float_at, (cx - px, fl.y));
         }
         if s.next < s.items.len() && lines < clamp {
             let (a, z) = inside(l, r, indent);
@@ -1619,7 +1652,7 @@ impl Engine<'_> {
             self.finish_line(&cx_lines, s, fl, start, to, end, a, z);
             self.clear_after_break(s, fl);
             if end == End::Clamped(false) {
-                self.leave_out(s, float_at);
+                self.leave_out(s, float_at, (cx - px, fl.y));
             }
         }
         for f in late {
@@ -1685,12 +1718,18 @@ impl Engine<'_> {
     }
 
     /// What is cut off has no place, whatever it had before.
-    fn leave_out(&mut self, s: &Scratch, float_at: usize) {
+    /// Boxes without a line are where the next one would begin.
+    fn leave_out(&mut self, s: &Scratch, float_at: usize, (x, y): (f32, f32)) {
         for (i, k) in s.items.iter().enumerate().skip(s.next) {
             match k.is {
                 Is::Float if i >= float_at => self.hide(k.id),
-                Is::Abs | Is::Atom => self.hide(k.id),
+                Is::Atom => self.hide(k.id),
+                Is::Abs => {
+                    let b = self.t.m(k.id);
+                    (b.x, b.y) = (x, y);
+                }
                 Is::Open => {
+                    self.t.hidden.insert(k.id);
                     let b = self.t.m(k.id);
                     (b.x, b.y, b.w, b.h) = (0.0, 0.0, 0.0, 0.0);
                 }
@@ -1928,9 +1967,11 @@ impl Engine<'_> {
             };
             matches!(align, TextAlign::Justify | TextAlign::JustifyAll)
         };
-        if counted < end && !justify {
+        let text = self.t.text.as_bytes();
+        // One ordinary space does not matter.
+        let plain = |i: u32| !s.keeps && text.get((base + i) as usize) == Some(&b' ');
+        if counted < end && !justify && !(counted + 1 == end && plain(counted)) {
             let ws = self.space_before(end, s);
-            let text = self.t.text.as_bytes();
             let odd = |b: &u8| !matches!(b, b' ' | b'\n');
             let part = text.get((base + counted) as usize..(base + end) as usize);
             if ws == Some(WhiteSpace::PreWrap) || part.is_some_and(|p| p.iter().any(odd)) {
@@ -2231,8 +2272,9 @@ impl Engine<'_> {
             let rtl = |id: u32| self.st(id).text.direction == Direction::Rtl;
             reorder(&mut s.entries, rtl);
         }
-        if (cx.ellipsis && pen > room + 0.5) || matches!(how, End::Clamped(_)) {
-            self.cut(cx, s, base, room, &mut pen);
+        let clamped = matches!(how, End::Clamped(_));
+        if (cx.ellipsis && pen > room + 0.5) || clamped {
+            self.cut(cx, s, base, room, clamped, &mut pen);
         }
         let slack = (room - (pen - hangs)).max(0.0);
         let mut x0 = if s.rtl { l - hangs } else { l };
@@ -2413,21 +2455,22 @@ impl Engine<'_> {
 
     /// Adds the text `a..z` of an item, split at tabs.
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     fn place_text(
         &self,
         s: &mut Scratch,
         base: u32,
         k: &Item,
         o: &Open,
-        a: u32,
+        mut a: u32,
         z: u32,
         pen: &mut f32,
     ) {
         let text = self.t.text.as_bytes();
-        let mut a = a;
         while a < z {
             let tab = |i: &u32| text.get((base + i) as usize) == Some(&b'\t');
-            let stop = (a..z).find(tab).unwrap_or(z);
+            let stop = if s.tabs { (a..z).find(tab) } else { None };
+            let stop = stop.unwrap_or(z);
             if stop > a {
                 let w = s.width(a, stop);
                 s.entries.push(Entry {
@@ -2458,7 +2501,16 @@ impl Engine<'_> {
     /// Cuts a line where what stands for the rest needs room, and marks the text
     /// before it. The entries are where they are seen; from right to left the
     /// left end is cut.
-    fn cut(&mut self, cx: &Lines, s: &mut Scratch, base: u32, room: f32, pen: &mut f32) {
+    /// After the last line of several no space is left before it.
+    fn cut(
+        &mut self,
+        cx: &Lines,
+        s: &mut Scratch,
+        base: u32,
+        room: f32,
+        clamped: bool,
+        pen: &mut f32,
+    ) {
         if cx.dots.as_deref() == Some("") {
             return;
         }
@@ -2506,7 +2558,13 @@ impl Engine<'_> {
                     true => (e.a + 1..=e.b).rev().find(fits).map(|b| (e.a, b)),
                     false => (e.a..e.b).find(fits).map(|a| (a, e.b)),
                 };
-                if let Some((a, b)) = part {
+                if let Some((a, mut b)) = part {
+                    let spaces = self.st(e.id).text.white_space;
+                    if clamped && first && !matches!(spaces, WhiteSpace::Pre | WhiteSpace::PreWrap)
+                    {
+                        let text = &self.t.text[(base + a) as usize..(base + b) as usize];
+                        b = a + text.trim_end_matches(' ').len() as u32;
+                    }
                     let w = s.width(a, b);
                     let e = &mut s.entries[i];
                     (e.a, e.b, e.w) = (a, b, w);
@@ -2519,35 +2577,54 @@ impl Engine<'_> {
             }
             break;
         }
+        if let (false, None, Some(&i)) = (clamped, last, order.first()) {
+            // What is first in a line is never left out for that.
+            let e = s.entries[i];
+            let from = span(&e).0;
+            let ends = |b: &u32| self.t.text.is_char_boundary((base + b) as usize);
+            let (a, b) = match (e.part, (e.level % 2 == 1) == left) {
+                (Part::Text, true) => {
+                    let mut to = (e.a + 1..e.b).filter(ends);
+                    (e.a, to.find(|b| s.width(e.a, *b) > 0.0).unwrap_or(e.b))
+                }
+                (Part::Text, false) => {
+                    let mut to = (e.a + 1..e.b).rev().filter(ends);
+                    (to.find(|a| s.width(*a, e.b) > 0.0).unwrap_or(e.a), e.b)
+                }
+                _ => (e.a, e.b),
+            };
+            let w = match e.part {
+                Part::Text => s.width(a, b),
+                _ => e.w,
+            };
+            let e = &mut s.entries[i];
+            (e.a, e.b, e.w) = (a, b, w);
+            if left {
+                e.x = all - from - w;
+            }
+            (last, end, rest) = (Some(i), from + w, 1);
+        }
         for i in &order[rest..] {
             self.skip(&mut s.entries[*i..*i + 1]);
         }
         let mark = if left { Dots::Left } else { Dots::Right };
-        let id = match last.filter(|i| s.entries[*i].part == Part::Text) {
+        // It has the looks of the block, not of boxes inside.
+        let plain = |e: &Entry| e.part == Part::Text && self.t.b(e.id).parent == cx.id;
+        let id = match last.filter(|i| plain(&s.entries[*i])) {
             Some(i) => {
                 s.entries[i].ellipsis = mark;
-                Some(s.entries[i].id)
+                s.entries[i].id
             }
             None => {
-                // After a box, or alone: with the looks of the nearest text.
-                let texts = |i: &&usize| s.entries[**i].part == Part::Text;
-                let near = order[..rest].iter().rev().find(texts);
-                let any = s.items.iter().find(|k| k.is == Is::Text).map(|k| k.id);
-                let id = near.map(|i| s.entries[*i].id).or(any);
-                if let Some(id) = id {
-                    s.entries.push(Entry {
-                        part: Part::Text,
-                        ellipsis: mark,
-                        id,
-                        x: if left { all - end } else { end },
-                        ..Entry::NEW
-                    });
-                }
-                id
+                s.entries.push(Entry {
+                    part: Part::Text,
+                    ellipsis: mark,
+                    id: cx.id,
+                    x: if left { all - end } else { end },
+                    ..Entry::NEW
+                });
+                cx.id
             }
-        };
-        let Some(id) = id else {
-            return;
         };
         match &cx.dots {
             Some(d) => drop(self.t.dots.insert(id, d.clone())),

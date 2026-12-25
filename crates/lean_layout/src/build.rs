@@ -1807,6 +1807,9 @@ impl<'a> Builder<'a> {
     /// Finds the place for a new box of a class and links it there.
     fn add(&mut self, mut rec: BoxRec, class: Class) -> u32 {
         let i = self.place(class);
+        if class == Class::Block && rec.node != 0 && i + 1 < self.ctx.len() {
+            rec.flags |= NO_START;
+        }
         let atomic = class == Class::Inline && rec.kind != Kind::Inline;
         if atomic {
             self.no_letter();

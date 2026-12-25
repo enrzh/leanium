@@ -429,6 +429,20 @@ fn lines_that_end_at_their_letters() {
     ));
     let r = p.rect("a");
     assert!(r.y > plain.y && r.height < h * 0.6 && r.bottom() < plain.bottom());
+    // Not through borders and padding.
+    for inside in [
+        "<div style='padding:1px'><span id=a>x</span></div>",
+        "<div style='border:1px solid'><span id=a>x</span></div>",
+    ] {
+        let p = page(&format!(
+            "{sheet}<div id=o style='text-box:text'>{inside}</div>"
+        ));
+        assert!(
+            p.rect("o").height >= 60.0,
+            "{inside}: {}",
+            p.rect("o").height
+        );
+    }
 }
 
 #[test]
@@ -591,6 +605,35 @@ fn ellipsis_and_clamp() {
     assert_eq!(p.lines().len(), 2);
 }
 
+#[test]
+fn an_ellipsis_leaves_what_is_first_in_a_line() {
+    let first = |style: &str, inside: &str| {
+        let p = page(&format!(
+            "<div style='font:100px serif;width:30px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;{style}'>{inside}</div>"
+        ));
+        let tree = &p.out.tree;
+        let shown = tree
+            .frags
+            .iter()
+            .filter(|f| f.kind == FragKind::Text && f.w > 0.0);
+        let shown: Vec<_> = shown.map(|f| (f.x, f.w)).collect();
+        let dots = tree
+            .frags
+            .iter()
+            .find(|f| f.ellipsis != Dots::No)
+            .map(|f| f.x + f.w);
+        (shown, dots.unwrap())
+    };
+    let (one, dots) = first("", "<b>Wab</b>");
+    assert!(one.len() == 1 && one[0].0 == 0.0 && (60.0..130.0).contains(&one[0].1));
+    assert_eq!(dots, one[0].1);
+    let (one, _) = first("direction:rtl", "<b>\u{5E9}\u{5DC}\u{5D5}\u{5DD}</b>");
+    assert!(one.len() == 1 && one[0].1 > 30.0, "{one:?}");
+    assert!((one[0].0 + one[0].1 - 30.0).abs() < 0.1, "{one:?}");
+    let (none, dots) = first("", "<i style='display:inline-block;width:50px'></i>text");
+    assert_eq!((none.len(), dots), (0, 50.0));
+}
+
 /// Where the text of the last line ends for each kind of line limit: the old
 /// one cuts between letters as other browsers do, the new one at the last
 /// opportunity (CSS Overflow 4 section 5.2 and its tests).
@@ -704,6 +747,11 @@ fn blocks_with_some_of_their_lines() {
     // As many as fit, with the edges below.
     let p = clamp("max-height:75px;padding-bottom:5px;line-clamp:auto", some);
     assert_eq!(p.lines(), ["one", "two"]);
+    // A number alone does not look at the height.
+    let p = clamp("max-height:70px;line-clamp:3", some);
+    assert_eq!(p.lines(), ["one", "two", "three"]);
+    let p = clamp("max-height:70px;line-clamp:auto 3", some);
+    assert_eq!(p.lines(), ["one", "two"]);
     // Not in blocks that keep their content together.
     let inner = "<section style='overflow:hidden'>x<br>y</section>one<br>two<br>three";
     let p = clamp("line-clamp:2", inner);
@@ -717,12 +765,29 @@ fn blocks_with_some_of_their_lines() {
         "aaa bbb ccc",
     );
     assert!(p.lines()[0].starts_with("aaa") && !p.lines()[0].contains("bbb"));
-    // Positioned boxes after it do not show.
-    let p = clamp(
-        "line-clamp:1",
-        "one<br><i id=i style='position:absolute;width:9px;height:9px'></i>two",
+    // Positioned boxes after it show if what holds them does.
+    let i = "<i id=i style='position:absolute;width:9px;height:9px'></i>";
+    let after = |rest: &str| {
+        clamp("line-clamp:1", &format!("one<br>{rest}"))
+            .rect("i")
+            .width
+    };
+    assert_eq!(after(&format!("{i}two")), 9.0);
+    assert_eq!(after(&format!("<p>two{i}</p>")), 9.0);
+    assert_eq!(
+        after(&format!("<p style='position:relative'>two{i}</p>")),
+        0.0
     );
-    assert_eq!(p.rect("i").width, 0.0);
+    // Floats before it do not make it higher, and end with it.
+    let float = "<i id=f style='float:left;width:9px;height:200px;background:red'></i>";
+    let p = clamp("line-clamp:2", &format!("{float}one<br>two<br>three"));
+    let (box_, f) = (p.rect("a"), p.rect("f"));
+    assert!(box_.height < 100.0 && f.height == 200.0);
+    let ends = |c: &Command| match c {
+        Command::PushClipRect(r) => (r.bottom() - box_.bottom()).abs() < 0.1,
+        _ => false,
+    };
+    assert_eq!(p.paint().commands().iter().filter(|c| ends(c)).count(), 1);
 }
 
 #[test]
@@ -1109,6 +1174,33 @@ fn stacking_contexts_contain_their_layers() {
          <div style='position:relative'><div style='position:relative;z-index:3;{BOX}lime'></div></div>"
     ));
     assert_eq!(p.fills(), [RED, BLUE, LIME]);
+}
+
+#[test]
+fn boxes_that_are_not_positioned_have_no_z_index() {
+    let of = |style: &str| {
+        let p = page(&format!(
+            "<div style='height:0'><div style='z-index:10;will-change:z-index;{style};{BOX}red'></div></div>
+             <div style='position:relative;{BOX}blue'></div>"
+        ));
+        p.fills()
+    };
+    assert_eq!(of(""), [RED, BLUE]);
+    assert_eq!(of("position:relative"), [BLUE, RED]);
+}
+
+#[test]
+fn paddings_in_percent_go_by_the_content_around() {
+    let p = page(
+        "<div style='width:200px'><div style='padding:0 10%'>
+         <div style='padding-left:10%;height:10px;background:red content-box'></div></div></div>",
+    );
+    let list = p.paint();
+    let commands = list.commands();
+    let Command::FillRect(r, _) = commands[0] else {
+        panic!("{commands:?}")
+    };
+    assert_eq!(r, Rect::new(36.0, 0.0, 144.0, 10.0));
 }
 
 #[test]
@@ -1803,6 +1895,23 @@ fn everything_in_an_element_is_larger() {
         let n = n.unwrap();
         live.update(&doc, &styles, &fonts(), &NoImages, &[Change::Inserted(n)]);
         assert_eq!(live.node_rect(n).unwrap().width, w, "{z}");
+    }
+}
+
+/// More margin that is negative than there is float, or none of it at all.
+#[test]
+fn a_float_without_a_place_has_no_shape() {
+    for side in ["left", "right"] {
+        for shape in ["circle()", "polygon(0 0,100% 0,0 100%)", "border-box", "margin-box"] {
+            for more in ["margin:0 -100px 0 0", "margin:0 0 0 -100px", "margin:-100px 0", "margin:-100px", "width:0;height:0"] {
+                let p = page(&format!(
+                    "<body style='margin:0;width:300px'>
+                     <div style='float:{side};width:50px;height:50px;shape-outside:{shape};{more}'></div>
+                     <b id=l style='display:inline-block;width:5px;height:5px'></b>"
+                ));
+                assert_eq!(p.rect("l").x, 0.0, "{side} {shape} {more}");
+            }
+        }
     }
 }
 

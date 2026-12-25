@@ -62,6 +62,7 @@ pub const PROPS: &[&str] = &[
     "position:relative",
     "position:fixed",
     "overflow:hidden",
+    "overflow:visible clip",
     "width:50%",
     "width:120px",
     "width:min-content",

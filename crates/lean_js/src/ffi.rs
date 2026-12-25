@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use lean_dom::NodeId;
 
-use crate::state::{Heap, Shared, State};
+use crate::state::{Alarm, Heap, Shared, State};
 
 /// Isolate data slot holding `*const Shared`.
 const SHARED_SLOT: u32 = 0;
@@ -182,7 +182,7 @@ fn code_may_fill(isolate: &mut v8::Isolate, limit: usize) -> bool {
 
 unsafe extern "C" fn after_gc(
     mut isolate: v8::UnsafeRawIsolatePtr,
-    _: v8::GCType,
+    kind: v8::GCType,
     _: v8::GCCallbackFlags,
     data: *mut c_void,
 ) {
@@ -194,6 +194,12 @@ unsafe extern "C" fn after_gc(
             &*(data as *const Heap),
         )
     };
+    let whole = kind == v8::GCType::kGCTypeMarkSweepCompact;
+    if whole && heap.out_of_memory.get().is_none() && heap.limit_raised.get().is_none() {
+        if let Some(limit) = heap.limit_above.get() {
+            lower_limit(isolate, heap, limit);
+        }
+    }
     let limit = heap.limit_raised.get().unwrap_or(isolate.get_heap_statistics().heap_size_limit());
     if heap.out_of_memory.get().is_some() || heap.code_checked.get() || !code_may_fill(isolate, limit) {
         return;
@@ -225,16 +231,48 @@ unsafe extern "C" fn check_code(mut isolate: v8::UnsafeRawIsolatePtr, data: *mut
     heap.code_checked.set(false);
 }
 
-/// Puts the heap limit back after [`near_heap_limit`] raised it.
+/// Puts the heap limit back after [`near_heap_limit`] raised it, when the heap
+/// was just cleaned up.
 pub(crate) fn reset_heap_limit(isolate: &mut v8::Isolate, shared: &Rc<Shared>, limit: usize) {
-    isolate.remove_near_heap_limit_callback(near_heap_limit, limit);
-    watch_heap_limit(isolate, shared);
+    lower_limit(isolate, &shared.heap, limit);
+    // One large array may well be more than a small limit.
+    const MORE: usize = 512 << 20;
+    let used = isolate.get_heap_statistics().used_heap_size();
+    shared.heap.lost.set(used > limit.saturating_add(limit.max(MORE)));
 }
 
+/// Sets the heap limit to `limit`, or as near to it as V8 does: a quarter more
+/// than what is in use. What is left to do then is done after a later
+/// collection, or a page could fill the heap and empty it time and again, and
+/// have a higher limit each time.
+fn lower_limit(isolate: &mut v8::Isolate, heap: &Heap, limit: usize) {
+    let data = std::ptr::from_ref(heap) as *mut c_void;
+    isolate.remove_near_heap_limit_callback(near_heap_limit, limit);
+    isolate.add_near_heap_limit_callback(near_heap_limit, data);
+    let used = isolate.get_heap_statistics().used_heap_size();
+    heap.limit_above.set((used + used / 4 > limit).then_some(limit));
+}
+
+/// Stops script before it starts if the heap is [lost](Heap::lost). Returns
+/// whether it is.
+pub(crate) fn stop_if_lost(isolate: &v8::Isolate, heap: &Heap) -> bool {
+    let lost = heap.limit_above.get().filter(|_| heap.lost.get());
+    if lost.is_some() {
+        heap.out_of_memory.set(lost);
+        isolate.terminate_execution();
+    }
+    lost.is_some()
+}
+
+/// V8 calls it on whatever thread runs into the limit, so it makes no handles and
+/// touches nothing but the [`Alarm`]. That is not enough for it to be called
+/// elsewhere than on the thread of the isolate: V8 opens a scope for handles
+/// around it, which is that thread's. `platform` keeps other threads away.
 unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial: usize) -> usize {
     // SAFETY: `data` is the `Heap` passed in `watch_heap_limit`. The `Shared`
-    // it belongs to outlives the isolate and never lets go of it.
-    let heap = unsafe { &*(data as *const Heap) };
+    // it belongs to outlives the isolate and never lets go of it. Only the part
+    // that may be shared between threads is borrowed.
+    let heap: &Alarm = unsafe { &(*(data as *const Heap)).alarm };
     // Perhaps not the heap but an array buffer hit its limit, and script gets
     // an exception for that. The refusal may also be an old one, so the heap is
     // looked at before script goes on.
@@ -277,8 +315,7 @@ unsafe extern "C" fn after_refusal(mut isolate: v8::UnsafeRawIsolatePtr, data: *
         heap.out_of_memory.set(Some(limit));
         isolate.terminate_execution();
     } else {
-        isolate.remove_near_heap_limit_callback(near_heap_limit, limit);
-        isolate.add_near_heap_limit_callback(near_heap_limit, data);
+        lower_limit(isolate, heap, limit);
     }
 }
 
