@@ -27,6 +27,7 @@
 #![warn(missing_docs)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod alone;
 mod crash;
 #[cfg(target_os = "macos")]
 mod escape;
@@ -42,6 +43,7 @@ pub mod probe;
 mod surface;
 mod thread_clock;
 mod watch;
+pub use alone::{start_alone, Process};
 pub use crash::{close_inherited, current_job, keep_crashes_quiet, same_job, tell_crashes, Crash, Job, CRASH_RECORD, KEY};
 #[cfg(target_os = "macos")]
 pub use escape::{watch_escape, EscapeWatch};
