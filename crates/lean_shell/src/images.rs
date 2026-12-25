@@ -91,6 +91,11 @@ fn pick(doc: &Document, img: NodeId, cx: &StyleContext) -> Option<(String, f32)>
     select_candidate(&cands, cx.device_pixel_ratio, slot).map(|c| (c.url.clone(), density(c, slot)))
 }
 
+/// Whatever a page says, a picture with fewer pixels per CSS px than this
+/// would be larger than any page, and sizes without an end break what adds
+/// them up.
+const MIN_DENSITY: f32 = 1.0 / 65536.0;
+
 /// Pixels per CSS px of a chosen candidate.
 fn density(c: &Candidate, slot: f32) -> f32 {
     let density = match c.descriptor {
@@ -98,7 +103,7 @@ fn density(c: &Candidate, slot: f32) -> f32 {
         Descriptor::Width(w) => w as f32 / slot,
         Descriptor::None => 1.0,
     };
-    if density.is_finite() && density > 0.0 { density } else { 1.0 }
+    if density.is_finite() && density > 0.0 { density.max(MIN_DENSITY) } else { 1.0 }
 }
 
 /// An image or a font on its way.

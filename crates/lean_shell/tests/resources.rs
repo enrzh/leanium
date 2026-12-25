@@ -1049,3 +1049,19 @@ fn a_blob_that_is_gone_fails() {
         assert_eq!(p.eval("L.join() + ' ' + document.readyState"), "error,window complete");
     });
 }
+
+/// Densities that make a picture larger than anything end somewhere.
+#[test]
+fn sizes_of_pictures_are_finite() {
+    let server = Server::start(vec![route("/p.html", "text/html", "<!doctype html><p id=p></p><script>var n = 0</script>"), route("/a.svg", "image/svg+xml", svg_of("red"))]);
+    open(&Arc::new(Client::new(Default::default())), server.url("/p.html"), |p| {
+        for (set, sizes) in [("/a.svg 1e-38x", ""), ("/a.svg 1e-45x", ""), ("/a.svg 1w", "3e38px"), ("/a.svg 1w", "1e30px")] {
+            p.eval(&format!("n = 0; p.innerHTML = '<img onload=n++>'; p.firstChild.sizes = '{sizes}'; p.firstChild.srcset = '{set}'; 0"));
+            p.until(set, |p| p.eval("n") == "1");
+            let size = "(() => { const r = p.firstChild.getBoundingClientRect(); return [r.width, r.height, p.firstChild.naturalWidth, document.documentElement.scrollWidth].every((v) => Number.isFinite(v) && v < 1e9) })()";
+            assert_eq!(p.eval(size), "true", "{set} {sizes}: {}", p.eval("p.firstChild.getBoundingClientRect().width"));
+            p.eval("document.createElement('canvas').getContext('2d').drawImage(p.firstChild, 0, 0); 0");
+        }
+        assert_eq!(p.eval("1 + 1"), "2");
+    });
+}
