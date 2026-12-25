@@ -904,7 +904,9 @@ pub(crate) fn asks_for_scope(s: &Selector<Selectors>) -> bool {
         Component::Is(l) | Component::Where(l) | Component::Negation(l) => any(l.slice()),
         Component::NthOf(n) => any(n.selectors()),
         Component::Host(Some(s)) | Component::Slotted(s) => asks_for_scope(s),
-        Component::NonTSPseudoClass(PseudoClass::HostContext(l)) => any(l.slice()),
+        Component::NonTSPseudoClass(PseudoClass::HostContext(l) | PseudoClass::HostHas(l)) => {
+            any(l.slice())
+        }
         _ => false,
     })
 }
@@ -966,8 +968,8 @@ impl<Q: Copy + Eq + Hash> Answers<Q> {
 
 thread_local! {
     /// Whether something in the shadow tree of a host matches a list, which
-    /// is known by its address.
-    static ANSWERS: RefCell<Answers<usize>> = RefCell::default();
+    /// is known by its address, with what `:scope` is there.
+    static ANSWERS: RefCell<Answers<(usize, Option<OpaqueElement>)>> = RefCell::default();
     /// What the pseudo-classes of form controls say.
     static FORMS: RefCell<Answers<FormState>> = RefCell::default();
 }
@@ -1158,7 +1160,7 @@ impl<'a, const FLAT: bool> ElementRef<'a, FLAT> {
         let Some(root) = doc.shadow_root(self.id) else {
             return false;
         };
-        let key = (self.id, list.slice().as_ptr() as usize);
+        let key = (self.id, (list.slice().as_ptr() as usize, cx.scope_element));
         let session = self.tree.session.0;
         if let Some(known) = ANSWERS.with_borrow(|a| a.get(session, key)) {
             return known;
@@ -1646,7 +1648,7 @@ mod tests {
         let node = doc.document_element().unwrap();
         let count = || ANSWERS.with_borrow(|a| a.all.capacity());
         let tree = Tree::new(&doc, None);
-        ANSWERS.with_borrow_mut(|a| a.add(tree.session.0, (node, 1), true));
+        ANSWERS.with_borrow_mut(|a| a.add(tree.session.0, (node, (1, None)), true));
         assert!(count() > 0);
         drop(Tree::new(&doc, None));
         assert!(count() > 0, "that was another one");

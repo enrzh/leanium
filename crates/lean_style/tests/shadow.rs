@@ -1213,3 +1213,16 @@ fn paint_of_drawings_is_carried_by_custom_properties() {
     assert_eq!(of("a", "stroke").as_deref(), Some("red"));
     assert_eq!(of("b", "fill"), None);
 }
+
+/// The same question about a host has another answer for another `:scope`.
+#[test]
+fn what_a_host_has_depends_on_the_scope() {
+    check(
+        "<x-a><template><style>\
+           @scope (.r) { :host:has(:scope > .x) .t { color: rgb(1 0 0) } }\
+           </style><div class=r><b class=x>x</b><i class=t id=one>x</i></div>\
+           <div class=r><i class=t id=two>x</i></div>\
+           <div class=r><b class=x>x</b><i class=t id=three>x</i></div></template></x-a>",
+        &[("one", 1), ("two", 0), ("three", 1)],
+    );
+}
