@@ -5,7 +5,7 @@ use std::rc::Rc;
 use lean_dom::{HtmlOptions, NodeId, ShadowRootInit, ShadowRootMode, SlotAssignment};
 
 use crate::bindings::{
-    check, node_arg, return_node, throw_dom, wrap, Args, Ret, Scope, Natives};
+    check, list_length, node_arg, return_node, throw_dom, wrap, Args, Ret, Scope, Natives};
 use crate::event_loop;
 use crate::fastmap::FastMap;
 use crate::ffi;
@@ -160,7 +160,7 @@ fn assigned(scope: Scope, args: Args, mut rv: Ret) {
 /// What is in an array. Reading it may run script, so nodes are looked up
 /// afterwards.
 fn items<'s>(scope: &mut v8::PinScope<'s, '_>, list: v8::Local<v8::Array>) -> Vec<v8::Local<'s, v8::Value>> {
-    (0..list.length()).filter_map(|i| list.get_index(scope, i)).collect()
+    (0..list_length(list)).filter_map(|i| list.get_index(scope, i)).collect()
 }
 
 /// `assignSlot(slot, nodes)`

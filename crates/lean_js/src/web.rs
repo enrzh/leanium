@@ -5,7 +5,7 @@ use lean_dom::{Atom, DomError, NodeId, NodeKind, ParseLimits, XmlError};
 use url::Url;
 
 use crate::bindings::{
-    check, node_arg, return_node, this, throw_dom, wrap, Args, Ret, Scope, Natives};
+    check, list_length, node_arg, return_node, this, throw_dom, wrap, Args, Ret, Scope, Natives};
 use crate::ffi;
 use crate::host::WriteOutcome;
 use crate::limits::{throw_too_many_names, throw_too_many_nodes};
@@ -1149,7 +1149,7 @@ fn observe(scope: Scope, args: Args, mut rv: Ret) {
     let id = args.get(0).uint32_value(scope).unwrap_or(0);
     let options = args.get(2).uint32_value(scope).unwrap_or(0);
     let names: Option<Vec<String>> = v8::Local::<v8::Array>::try_from(args.get(3)).ok().map(|a| {
-        (0..a.length())
+        (0..list_length(a))
             .filter_map(|i| a.get_index(scope, i))
             .map(|v| v.to_rust_string_lossy(scope))
             .collect()

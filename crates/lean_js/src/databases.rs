@@ -41,7 +41,7 @@ const PIECE: usize = 256 << 10;
 const BATCH: usize = 256;
 const BATCH_BYTES: usize = 1 << 20;
 /// What an entry costs on top of its bytes, in memory and for the quota.
-const ENTRY: usize = 32;
+pub(crate) const ENTRY: usize = 32;
 
 /// Why a store could not do something.
 #[derive(Clone, Debug, PartialEq, Eq)]

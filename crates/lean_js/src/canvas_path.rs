@@ -574,7 +574,11 @@ impl Numbers<'_> {
     }
 }
 
-/// Reads the `d` of an SVG path, up to the first error.
+/// Parts of an SVG path that are read; as many as a canvas takes by default.
+const MAX_PARTS: usize = 1 << 20;
+
+/// Reads the `d` of an SVG path, up to the first error or [`MAX_PARTS`]: a part
+/// takes many times the memory of its text.
 pub(crate) fn from_svg(text: &str) -> Outline {
     let mut out = Outline::default();
     let mut n = Numbers {
@@ -587,6 +591,9 @@ pub(crate) fn from_svg(text: &str) -> Outline {
     let mut command = 0u8;
     loop {
         n.space();
+        if out.verbs.len() > MAX_PARTS {
+            break;
+        }
         let Some(&b) = n.text.get(n.at) else { break };
         let fresh = b.is_ascii_alphabetic();
         if fresh {
@@ -775,6 +782,8 @@ mod tests {
         assert_eq!(ops("m1,1 2,2"), [41.0, 1.0, 1.0, 42.0, 3.0, 3.0]);
         assert_eq!(ops("L1 1"), [0.0; 0]);
         assert_eq!(ops("M0 0 L5"), ops("M0 0"));
+        let long = from_svg(&format!("M0 0{}", "h1".repeat(MAX_PARTS + 100)));
+        assert_eq!(long.verbs.len(), MAX_PARTS + 1);
         let arc = from_svg("M0 0a5 5 0 0110 0");
         assert!(close(arc.last().unwrap(), [10.0, 0.0]));
         assert!(close(arc.points[3], [5.0, -5.0]), "{:?}", arc.points);

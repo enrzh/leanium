@@ -14,11 +14,11 @@
 //! No key is the beginning of another one, so two of them can follow each
 //! other, as in the entries of an index.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use crate::bindings::{add_native, throw_dom, throw_type_error, Args, Ret, Scope, Natives};
-use crate::databases::{Databases, Detached, Entry, Fail, Handle, Progress, Room, Source, Transaction};
+use crate::bindings::{add_native, list_length, throw_dom, throw_type_error, Args, Ret, Scope, Natives};
+use crate::databases::{Databases, Detached, Entry, Fail, Handle, Progress, Room, Source, Transaction, ENTRY};
 use crate::ffi;
 use crate::messages;
 use crate::state::Shared;
@@ -252,7 +252,9 @@ fn encode<'s>(
     Ok(())
 }
 
-/// The length of the key at the beginning, 0 if there is none.
+/// The length of the key at the beginning, 0 if there is none. Script can change
+/// what the prelude holds a key in, so any bytes may come here: arrays are not
+/// deeper than `encode` makes them, and `decode` relies on that.
 fn key_length(bytes: &[u8]) -> usize {
     let mut depth = 0;
     let mut at = 0;
@@ -277,7 +279,7 @@ fn key_length(bytes: &[u8]) -> usize {
                 }
             }
             Some(0x40) => end(at),
-            Some(0x50) => {
+            Some(0x50) if depth < MAX_DEPTH => {
                 depth += 1;
                 Some(at + 1)
             }
@@ -359,7 +361,7 @@ fn decode<'s>(
             v8::ArrayBuffer::with_backing_store(scope, &store).into()
         }
         _ => {
-            // Not deeper than `encode` went.
+            // Not deeper than `key_length` allows.
             let mut items = Vec::new();
             let mut rest = &own[1..];
             while rest.first().is_some_and(|&b| b != 0) {
@@ -387,26 +389,38 @@ fn bytes_from_js(scope: &v8::PinScope, value: v8::Local<v8::Value>) -> Vec<u8> {
 }
 
 /// `idbKey(0, value, multi)`: the key of a value; `undefined` if it is none. If
-/// `multi` and the value is an array, a list of the keys in it, each once.
+/// `multi` and the value is an array, a list of the keys in it, each once. They
+/// are all to be stored in one transaction, so there are not more than fit.
 fn key<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, mut rv: Ret) {
     let value = args.get(1);
     let mut out = Vec::new();
     let array = v8::Local::<v8::Array>::try_from(value);
     if let Some(array) = array.ok().filter(|_| args.get(2).is_true()) {
-        let mut all = Vec::new();
+        let mut all = BTreeSet::new();
+        let mut room = ffi::shared(scope).limits.transaction;
         for i in 0..array.length() {
+            // It may have billions of holes.
+            v8::scope!(let scope, scope);
+            if scope.is_execution_terminating() {
+                return;
+            }
             let Some(item) = array.get_index(scope, i) else {
                 return;
             };
             out.clear();
             match encode(scope, item, &mut out, &mut Vec::new()) {
-                Ok(()) => all.push(out.clone()),
+                Ok(()) if all.contains(&out) => {}
+                Ok(()) => {
+                    let Some(left) = room.checked_sub(out.len() + ENTRY) else {
+                        return throw(scope, Fail::Full);
+                    };
+                    room = left;
+                    all.insert(out.clone());
+                }
                 Err(Bad::Thrown) => return,
                 Err(Bad::Invalid) => {}
             }
         }
-        all.sort_unstable();
-        all.dedup();
         let all: Vec<_> = all.iter().map(|k| bytes_to_js(scope, k)).collect();
         return rv.set(v8::Array::new_with_elements(scope, &all).into());
     }
@@ -418,6 +432,9 @@ fn key<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, mut rv: Ret) {
 /// `idbValue(0, key)`: undoes `idbKey`.
 fn value(scope: Scope, args: Args, mut rv: Ret) {
     let bytes = bytes_from_js(scope, args.get(1));
+    if bytes.len() > MAX_KEY {
+        return;
+    }
     if let Some(value) = decode(scope, &mut &bytes[..]) {
         rv.set(value);
     }
@@ -635,7 +652,7 @@ fn numbers(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Vec<u32> {
     let Ok(list) = v8::Local::<v8::Array>::try_from(value) else {
         return Vec::new();
     };
-    (0..list.length())
+    (0..list_length(list))
         .filter_map(|i| list.get_index(scope, i)?.uint32_value(scope))
         .collect()
 }
@@ -694,24 +711,32 @@ fn with<R>(
     }
 }
 
-/// `[index, unique, key, …]`
-fn entries(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Vec<Entry> {
+/// `[index, unique, key, …]`, or `None` after throwing. Script can change how
+/// the prelude makes that list, so no more is read than fits in a transaction.
+fn entries(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Option<Vec<Entry>> {
     let Ok(list) = v8::Local::<v8::Array>::try_from(value) else {
-        return Vec::new();
+        return Some(Vec::new());
     };
+    let mut room = ffi::shared(scope).limits.transaction;
     let mut found = Vec::new();
     for i in 0..list.length() / 3 {
         let part = |j| list.get_index(scope, i * 3 + j);
         let (Some(index), Some(unique), Some(key)) = (part(0), part(1), part(2)) else {
             break;
         };
+        let key = bytes_from_js(scope, key);
+        let Some(left) = room.checked_sub(key.len() + ENTRY) else {
+            throw(scope, Fail::Full);
+            return None;
+        };
+        room = left;
         found.push(Entry {
             index: index.uint32_value(scope).unwrap_or(0),
             unique: unique.is_true(),
-            key: bytes_from_js(scope, key),
+            key,
         });
     }
-    found
+    Some(found)
 }
 
 /// `idbPack(0, plain)`: the bytes of a value, see `pack` in `prelude_work.js`.
@@ -753,7 +778,9 @@ fn put(scope: Scope, args: Args, _rv: Ret) {
     let store = args.get(1).uint32_value(scope).unwrap_or(0);
     let key = bytes_from_js(scope, args.get(2));
     let data = taken(scope, args.get(3));
-    let entries = entries(scope, args.get(4));
+    let Some(entries) = entries(scope, args.get(4)) else {
+        return;
+    };
     let add = args.get(5).is_true();
     with(scope, &args, |t, room| {
         t.put(store, &key, data, &entries, add, room)
@@ -765,7 +792,9 @@ fn put(scope: Scope, args: Args, _rv: Ret) {
 fn index(scope: Scope, args: Args, _rv: Ret) {
     let store = args.get(1).uint32_value(scope).unwrap_or(0);
     let key = bytes_from_js(scope, args.get(2));
-    let entries = entries(scope, args.get(3));
+    let Some(entries) = entries(scope, args.get(3)) else {
+        return;
+    };
     with(scope, &args, |t, room| {
         t.add_entries(store, &key, &entries, room)
     });
