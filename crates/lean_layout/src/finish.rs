@@ -686,7 +686,14 @@ fn open(t: &Tree, styles: &[Rc<ComputedStyle>], id: u32, context: u32) -> Open {
     };
     let (mut spread, mut more, mut known) = (0.0f32, 0.0, (NONE, NONE));
     if b.has(INLINE_KIDS) {
+        let cut = match t.cuts.is_empty() {
+            true => None,
+            false => t.cuts.get(&id).copied(),
+        };
         for l in t.lines_of(id) {
+            if let Some((from, to)) = cut {
+                scroll.add(from, l.y, to, l.y + l.h);
+            }
             for f in t.frags_of(l) {
                 let k = t.b(f.id);
                 let size = styles[k.style as usize].text.font_size;

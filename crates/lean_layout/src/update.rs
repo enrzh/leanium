@@ -1750,6 +1750,7 @@ impl<'a> Update<'a> {
         t.leads.retain(|id, _| (*id as usize) < m.boxes);
         t.hidden.retain(|id| (*id as usize) < m.boxes);
         t.dots.retain(|id, _| (*id as usize) < m.boxes);
+        t.cuts.retain(|id, _| (*id as usize) < m.boxes);
         t.text.truncate(m.text);
         t.ifcs.truncate(m.ifcs);
         t.lines.truncate(m.lines);
