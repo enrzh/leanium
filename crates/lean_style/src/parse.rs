@@ -5,6 +5,7 @@
 //! distinct style (see `declarations::Late`).
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use cssparser::{ParseError, Parser, Token};
@@ -3162,6 +3163,9 @@ fn area_cells(row: &str) -> Res<Vec<&str>> {
 /// Builds the areas from one string per row.
 pub(crate) fn areas_from_rows(rows: &[String]) -> Res<Rc<GridAreas>> {
     let mut areas: Vec<GridArea> = Vec::new();
+    // Where the area of each name is.
+    let mut known: HashMap<&str, usize> = HashMap::new();
+    let mut counts: Vec<u32> = Vec::new();
     let mut columns = 0;
     for (r, row) in rows.iter().enumerate() {
         let cells = area_cells(row)?;
@@ -3174,32 +3178,32 @@ pub(crate) fn areas_from_rows(rows: &[String]) -> Res<Rc<GridAreas>> {
                 continue;
             }
             let (r, c) = (r as u32 + 1, c as u32 + 1);
-            match areas.iter_mut().find(|a| &*a.name == *name) {
-                Some(a) => {
+            match known.get(name) {
+                Some(&i) => {
+                    counts[i] += 1;
+                    let a = &mut areas[i];
                     a.row_end = r + 1;
                     a.column_end = a.column_end.max(c + 1);
                     a.column_start = a.column_start.min(c);
                 }
-                None => areas.push(GridArea {
-                    name: (*name).into(),
-                    row_start: r,
-                    row_end: r + 1,
-                    column_start: c,
-                    column_end: c + 1,
-                }),
+                None => {
+                    known.insert(name, areas.len());
+                    counts.push(1);
+                    areas.push(GridArea {
+                        name: (*name).into(),
+                        row_start: r,
+                        row_end: r + 1,
+                        column_start: c,
+                        column_end: c + 1,
+                    });
+                }
             }
         }
     }
     // Every area must be a filled rectangle.
-    let mut cells = vec![0u32; areas.len()];
-    for name in rows.iter().flat_map(|r| area_cells(r).unwrap_or_default()) {
-        if let Some(i) = areas.iter().position(|a| &*a.name == name) {
-            cells[i] += 1;
-        }
-    }
     let rectangular = areas
         .iter()
-        .zip(&cells)
+        .zip(&counts)
         .all(|(a, &n)| (a.row_end - a.row_start) * (a.column_end - a.column_start) == n);
     if rows.is_empty() || !rectangular {
         return err();
@@ -3281,5 +3285,60 @@ impl Blanks for str {
 
     fn css_trim_start(&self) -> &str {
         self.trim_start_matches(BLANKS)
+    }
+}
+
+#[cfg(test)]
+mod area_tests {
+    use super::*;
+
+    fn areas(rows: &[&str]) -> Option<Rc<GridAreas>> {
+        let rows: Vec<String> = rows.iter().map(|r| r.to_string()).collect();
+        areas_from_rows(&rows).ok()
+    }
+
+    #[test]
+    fn areas_are_rectangles() {
+        let a = areas(&["a a . b", "a a ... b", ". c . b"]).unwrap();
+        assert_eq!((a.rows, a.columns), (3, 4));
+        let all: Vec<_> = (a.areas.iter())
+            .map(|a| {
+                (
+                    &*a.name,
+                    a.row_start,
+                    a.row_end,
+                    a.column_start,
+                    a.column_end,
+                )
+            })
+            .collect();
+        assert_eq!(
+            all,
+            [("a", 1, 3, 1, 3), ("b", 1, 4, 4, 5), ("c", 3, 4, 2, 3)]
+        );
+        for wrong in [
+            &["a a", "a ."][..],
+            &["a b a"],
+            &["a", "b", "a"],
+            &["a .", ". a"],
+            &["a b", "a"],
+            &["a", ""],
+            &["a !"],
+            &[],
+        ] {
+            assert!(areas(wrong).is_none(), "{wrong:?}");
+        }
+    }
+
+    /// Names are not searched one by one.
+    #[test]
+    fn very_many_areas() {
+        let row: String = (0..200_000).map(|i| format!("a{i} ")).collect();
+        let a = areas(&[&row, &row]).unwrap();
+        assert_eq!(a.areas.len(), 200_000);
+        assert_eq!(
+            (a.areas[199_999].row_end, a.areas[199_999].column_start),
+            (3, 200_000)
+        );
     }
 }

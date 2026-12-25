@@ -143,6 +143,21 @@ fn balance(pieces: &mut [Piece], from: f32, n: u32, most: f32, step: f32) -> f32
     high
 }
 
+/// For each piece the highest top of it and all that follow. It never gets
+/// less, although the pieces may not be in order.
+fn lows(pieces: &[Piece]) -> Vec<f32> {
+    let mut out: Vec<f32> = pieces.iter().map(|p| p.top).collect();
+    for i in (1..out.len()).rev() {
+        out[i - 1] = out[i - 1].min(out[i]);
+    }
+    out
+}
+
+/// The last piece that starts above `y`.
+fn last_above(lows: &[f32], y: f32) -> Option<usize> {
+    lows.partition_point(|v| v + 0.01 < y).checked_sub(1)
+}
+
 impl Engine<'_> {
     /// Lays out the inside of a box with columns. Its height may be known, or
     /// at least a limit for it.
@@ -214,9 +229,10 @@ impl Engine<'_> {
         let cut = Cut { pieces, parts };
         self.move_pieces(id, &cut, &mut (0, 0), (0.0, 0.0));
         // The highest line and the lowest one of all columns.
+        let lows = lows(&cut.pieces);
         let mut lines = fl.lines.iter().flatten().map(|v| {
             // One at the very top of a piece stands on the end of the last.
-            let at = cut.pieces.iter().rposition(|p| p.top + 0.01 < *v);
+            let at = last_above(&lows, *v);
             v + cut.pieces.get(at.unwrap_or(0)).map_or(e.top(), |p| p.dy)
         });
         let first = lines.next();
@@ -362,6 +378,28 @@ impl Engine<'_> {
             }
             if b.kind == Kind::Inline {
                 stack.extend(self.t.children(k));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_last_piece_above_a_line() {
+        let mut rng = crate::random::Random(7);
+        for n in 0..60 {
+            let piece = |top: usize| Piece {
+                top: top as f32 * 0.5,
+                ..Default::default()
+            };
+            let pieces: Vec<Piece> = (0..n).map(|_| piece(rng.below(40))).collect();
+            let lows = lows(&pieces);
+            for y in (0..90).map(|y| y as f32 * 0.25) {
+                let want = pieces.iter().rposition(|p| p.top + 0.01 < y);
+                assert_eq!(last_above(&lows, y), want, "{y}");
             }
         }
     }
