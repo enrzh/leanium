@@ -82,6 +82,19 @@ impl fmt::Display for LinkError {
 
 impl std::error::Error for LinkError {}
 
+impl LinkError {
+    /// The same once more, for whoever asks again.
+    fn again(&self) -> LinkError {
+        match self {
+            LinkError::Fault(fault) => LinkError::Fault(*fault),
+            LinkError::Gone => LinkError::Gone,
+            LinkError::Late => LinkError::Late,
+            LinkError::Refused(why) => LinkError::Refused(why.clone()),
+            LinkError::Io(error) => LinkError::Io(error.raw_os_error().map_or(error.kind().into(), io::Error::from_raw_os_error)),
+        }
+    }
+}
+
 impl From<Fault> for LinkError {
     fn from(fault: Fault) -> Self {
         LinkError::Fault(fault)
@@ -264,6 +277,8 @@ pub struct Receiver {
     buffer: Box<[u8]>,
     /// There is a time limit on the socket.
     limited: bool,
+    /// What has ended it.
+    failed: Option<LinkError>,
 }
 
 /// Makes a connection of one end of a pair of sockets. If the other end reads
@@ -276,6 +291,7 @@ pub fn connect(socket: UnixStream, patience: Duration) -> io::Result<(Port, Rece
         frames: Frames::default(),
         buffer: vec![0; READ].into(),
         limited: true,
+        failed: None,
     };
     let shared = Arc::new(Shared { socket, queue: Mutex::default(), news: Condvar::new() });
     let port = Port(Arc::new(Alive(shared.clone())));
@@ -292,15 +308,31 @@ fn unless_gone(set: io::Result<()>) -> io::Result<()> {
 
 impl Receiver {
     /// Waits for the next message. `None` if the other end has closed the
-    /// connection properly, between two messages. After an error there is never
-    /// another message.
+    /// connection properly, between two messages. Any error closes the
+    /// connection, also for the [`Port`], and from then on only that error comes.
     pub fn next<M: Message>(&mut self) -> Result<Option<Envelope<M>>, LinkError> {
         self.next_until(None)
     }
 
     /// The same, but [`LinkError::Late`] if there is none by then, however busy
-    /// the other end looks.
+    /// the other end looks. That is an error like any other: this is for a
+    /// greeting, not for looking whether something is there.
     pub fn next_until<M: Message>(&mut self, end: Option<Instant>) -> Result<Option<Envelope<M>>, LinkError> {
+        if let Some(error) = &self.failed {
+            return Err(error.again());
+        }
+        let next = self.read(end);
+        if let Err(error) = &next {
+            self.failed = Some(error.again());
+            // Open files that have come go with these.
+            self.frames = Frames::default();
+            // Fails if the other end is gone.
+            let _ = self.socket.shutdown(Shutdown::Both);
+        }
+        next
+    }
+
+    fn read<M: Message>(&mut self, end: Option<Instant>) -> Result<Option<Envelope<M>>, LinkError> {
         loop {
             if let Some(message) = self.frames.next()? {
                 return Ok(Some(message));

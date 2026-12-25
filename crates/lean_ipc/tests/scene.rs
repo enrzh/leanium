@@ -4,7 +4,7 @@ mod common;
 
 use common::{change, Random};
 use lean_ipc::scene::{Change, Head, Painting, Part, Pixels, PxRect, Row, View, MAX_PIECE};
-use lean_ipc::{Credit, Fault, Incoming, Table};
+use lean_ipc::{Credit, Fault, Incoming, Numbers, Table};
 
 fn row(row: u32, look: u64) -> Row {
     Row { row, looks: vec![look, look, look], before: vec![], fresh: true }
@@ -60,6 +60,14 @@ fn rows_do_not_pile_up() {
         view.apply(Change { revision: n + 2, rows: vec![full(n as u32)], ..long.clone() }).err()
     });
     assert_eq!(fault, Some(Fault::Long("tiles")));
+    // Rows without tiles take memory as well.
+    let mut view = View::default();
+    let bare = |row| Row { row, looks: vec![], before: vec![], fresh: true };
+    let fault = (0..128).find_map(|n| {
+        let rows = (0..16_000).map(|i| bare(n as u32 * 16_000 + i)).collect();
+        view.apply(Change { revision: n + 1, rows, ..long.clone() }).err()
+    });
+    assert_eq!(fault, Some(Fault::Long("tiles")));
 }
 
 #[test]
@@ -93,21 +101,47 @@ fn pictures_have_the_size_that_was_asked_for() {
     let mut p = Painting::new(size);
     assert!(p.piece(&[1]).is_err());
     p.head(&head(Pixels::Lz4(3))).unwrap();
+    // All of what is left, or a full one.
+    assert!(p.piece(&[1; 2]).is_err());
     assert!(p.head(&head(Pixels::Lz4(3))).is_err() && p.piece(&[]).is_err() && p.piece(&[1; 4]).is_err());
     assert_eq!(p.piece(&[1; 3]).unwrap().unwrap().bytes, [1; 3]);
 }
 
 #[test]
 fn numbers_are_given_once() {
-    let mut t = Table::new(2);
+    let numbers = Numbers::of_browser(7);
+    let base = 7 << 32;
+    let mut t = Table::new(&numbers, 2);
     let (a, b) = (t.insert('a').unwrap(), t.insert('b').unwrap());
-    assert_eq!((a, b, t.insert('c')), (1, 2, Err('c')));
+    assert_eq!((a, b, t.insert('c')), (base + 1, base + 2, Err('c')));
     assert_eq!(t.remove(a), Ok('a'));
     assert!(t.remove(a).is_err() && t.get(a).is_err() && t.get(0).is_err());
-    assert_eq!((t.is_past(a), t.is_past(b), t.is_past(0), t.is_past(3)), (true, false, false, false));
-    assert_eq!(t.insert('c'), Ok(3));
-    assert_eq!(t.drain().collect::<Vec<_>>(), [(2, 'b'), (3, 'c')]);
-    assert!(t.is_empty() && t.is_past(3));
+    assert_eq!((t.is_past(a), t.is_past(b), t.is_past(0), t.is_past(base + 3)), (true, false, false, false));
+    assert_eq!(t.insert('c'), Ok(base + 3));
+    assert_eq!(t.drain().collect::<Vec<_>>(), [(base + 2, 'b'), (base + 3, 'c')]);
+    assert!(t.is_empty() && t.is_past(base + 3));
+}
+
+#[test]
+fn a_number_means_one_thing() {
+    let numbers = Numbers::of_browser(1);
+    let (mut questions, mut streams) = (Table::new(&numbers, 8), Table::new(&numbers, 8));
+    let mut other_tab = Table::new(&Numbers::of_browser(2), 8);
+    let mut helper = Table::new(&Numbers::of_helper(1), 8);
+    let all = [questions.insert(()), streams.insert(()), other_tab.insert(()), helper.insert(())].map(Result::unwrap);
+    for (i, n) in all.into_iter().enumerate() {
+        let found = [questions.get(n), streams.get(n), other_tab.get(n), helper.get(n)].map(|f| f.is_ok());
+        assert_eq!(found, [i == 0, i == 1, i == 2, i == 3]);
+    }
+    assert!(!questions.is_past(all[2]) && !questions.is_past(all[3]) && !other_tab.is_past(all[0]));
+}
+
+#[test]
+fn tiny_pieces_cost_more_than_their_bytes() {
+    let mut stream = Incoming::default();
+    stream.granted(1 << 20);
+    let pieces = std::iter::from_fn(|| stream.data(1).ok()).count();
+    assert!((1 << 13..1 << 15).contains(&pieces), "{pieces}");
 }
 
 #[test]

@@ -6,11 +6,13 @@
 
 use std::ffi::OsStr;
 use std::io;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::ExitStatus;
 use std::time::{Duration, Instant};
+
+use lean_sys::Process;
 
 /// Time between two looks whether it has ended.
 const LOOK: Duration = Duration::from_millis(5);
@@ -21,27 +23,20 @@ const LOOK: Duration = Duration::from_millis(5);
 /// If the browser itself is killed, nobody does that. A helper ends when its
 /// socket is closed, but one that was taken over need not.
 #[derive(Debug)]
-pub struct Helper(Child);
+pub struct Helper(Process);
 
 impl Helper {
     /// Starts a program with a new pair of sockets and returns this end. It
     /// gets no variables but those for the allocator, which it would otherwise
-    /// have to start itself again for, and `errors` as the place for what it
-    /// prints.
-    pub fn start<S: AsRef<OsStr>>(program: &Path, args: &[S], errors: Stdio) -> io::Result<(Helper, UnixStream)> {
+    /// have to start itself again for, no other open files, and `errors` as the
+    /// place for what it prints.
+    pub fn start<S: AsRef<OsStr>>(program: &Path, args: &[S], errors: Option<BorrowedFd<'_>>) -> io::Result<(Helper, UnixStream)> {
         let (ours, theirs) = UnixStream::pair()?;
-        // The command holds the other end until it is dropped; as long as there
-        // is a copy here nobody would hear that the process is gone.
-        let child = Command::new(program)
-            .args(args)
-            .env_clear()
-            .envs(lean_sys::ALLOCATOR_ENV.iter().copied())
-            .current_dir("/")
-            .stdin(OwnedFd::from(theirs))
-            .stdout(Stdio::null())
-            .stderr(errors)
-            .spawn()?;
-        Ok((Helper(child), ours))
+        let args: Vec<&OsStr> = args.iter().map(AsRef::as_ref).collect();
+        let process = lean_sys::start_alone(program, &args, lean_sys::ALLOCATOR_ENV, theirs.as_fd(), errors)?;
+        // Our copy of the other end closes here, or nobody would hear that the
+        // process is gone.
+        Ok((Helper(process), ours))
     }
 
     /// Number of the process, valid as long as this exists.

@@ -36,5 +36,5 @@ pub mod wire;
 pub use control::{Answer, Control, FromBrowser, FromHelper, Role, Welcome, FIRST_OWN, PROTOCOL};
 pub use frame::{Envelope, Frames, Lane, Message, Rule};
 pub use link::{connect, LinkError, Port, Receiver, SendError};
-pub use table::{Credit, Incoming, Table};
+pub use table::{Credit, Incoming, Numbers, Table};
 pub use wire::{Fault, Reader, Wire, Writer};

@@ -41,9 +41,11 @@ const MAX_CHANGE: usize = 2 << 20;
 const MAX_ROWS: usize = 1 << 14;
 /// Columns of a page 262,144 pixels wide.
 const MAX_COLUMNS: usize = 1024;
-/// Tiles that a view knows of at once: 64 MB of pixels each thousand, so far
-/// more than anybody shows.
+/// Tiles that a view knows of at once: 256 MB of pixels each thousand, so far
+/// more than anybody shows. See [`Row::cost`].
 const MAX_TILES: usize = 1 << 18;
+/// What a row counts on top of its tiles, as it takes memory without any, too.
+const ROW: usize = 8;
 const MAX_LAYERS: usize = 1024;
 const MAX_MOVING: usize = 4096;
 
@@ -132,6 +134,13 @@ pub struct Row {
     pub before: Vec<u64>,
     /// Recorded from the current layout.
     pub fresh: bool,
+}
+
+impl Row {
+    /// What it counts of [`MAX_TILES`].
+    fn cost(&self) -> usize {
+        self.looks.len() + ROW
+    }
 }
 
 impl Wire for Row {
@@ -341,7 +350,7 @@ pub enum News {
     Change(Change),
     /// A picture begins.
     Head(Head),
-    /// The next bytes of it.
+    /// The next bytes of it: [`MAX_PIECE`], or what is left.
     Piece(Vec<u8>),
     /// There is no such look any more; this ends the question, too.
     Nothing,
@@ -502,7 +511,8 @@ pub struct View {
     layout: u64,
     geometry: Option<Geometry>,
     rows: BTreeMap<u32, Row>,
-    tiles: usize,
+    /// The cost of all rows.
+    cost: usize,
     layers: Option<Vec<Layer>>,
     moving: Vec<Moving>,
 }
@@ -521,21 +531,21 @@ impl View {
         let fits = |r: &Row| r.row < rows && r.looks.len() <= columns;
         check(change.rows.iter().all(fits), "row outside of the page")?;
         // More than there will be, as some may replace others.
-        let new: usize = change.rows.iter().map(|r| r.looks.len()).sum();
-        let old = if same { self.tiles } else { 0 };
+        let new: usize = change.rows.iter().map(Row::cost).sum();
+        let old = if same { self.cost } else { 0 };
         if old.saturating_add(new) > MAX_TILES {
             return Err(Fault::Long("tiles"));
         }
         if !same {
             self.rows.clear();
-            self.tiles = 0;
+            self.cost = 0;
         }
         for row in &change.gone {
-            self.tiles -= self.rows.remove(row).map_or(0, |r| r.looks.len());
+            self.cost -= self.rows.remove(row).map_or(0, |r| r.cost());
         }
         for row in change.rows {
-            self.tiles += row.looks.len();
-            self.tiles -= self.rows.insert(row.row, row).map_or(0, |r| r.looks.len());
+            self.cost += row.cost();
+            self.cost -= self.rows.insert(row.row, row).map_or(0, |r| r.cost());
         }
         self.layers = change.layers.or(self.layers.take());
         self.moving = change.moving.unwrap_or_else(|| std::mem::take(&mut self.moving));
@@ -647,10 +657,12 @@ impl Painting {
     /// More of it has arrived. Returns the picture if that was the last piece.
     pub fn piece(&mut self, bytes: &[u8]) -> Result<Option<Picture>, Fault> {
         let (_, length) = self.head.ok_or(Fault::Order("a piece before the beginning"))?;
-        check(!bytes.is_empty(), "empty piece")?;
-        if bytes.len() > length.saturating_sub(self.bytes.len()) {
+        let left = length.saturating_sub(self.bytes.len());
+        if bytes.len() > left {
             return Err(Fault::Long("picture"));
         }
+        // Or one picture could come as millions of messages.
+        check(!bytes.is_empty() && bytes.len() == left.min(MAX_PIECE), "length of a piece")?;
         self.bytes.extend_from_slice(bytes);
         Ok(self.done())
     }

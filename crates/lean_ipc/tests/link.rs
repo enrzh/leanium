@@ -5,7 +5,6 @@ mod common;
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -101,6 +100,24 @@ fn rubbish_and_half_messages() {
 }
 
 #[test]
+fn nothing_comes_after_an_error() {
+    let (a, mut b) = UnixStream::pair().unwrap();
+    let (port, mut from) = connect(a, PATIENCE).unwrap();
+    assert!(matches!(from.next_until::<Up>(Some(Instant::now())), Err(LinkError::Late)));
+    // It is closed, so this may fail already.
+    let _ = b.write_all(&bytes(1, &from_helper()[6]));
+    assert!(matches!(from.next::<Up>(), Err(LinkError::Late)));
+    // One that is read already does not come either.
+    let (a, mut b) = UnixStream::pair().unwrap();
+    let (_port, mut from) = connect(a, PATIENCE).unwrap();
+    b.write_all(&[&[0xFF; 16][..], &bytes(1, &from_helper()[6])].concat()).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(from.next::<Up>(), Err(LinkError::Fault(Fault::Kind(0xFFFF)))));
+    }
+    drop(port);
+}
+
+#[test]
 fn nobody_waits_for_one_that_does_not_read() {
     // The other end is only a socket that nobody looks at.
     let (a, b) = UnixStream::pair().unwrap();
@@ -148,7 +165,7 @@ fn urgent_ones_pass_the_others() {
 
 #[test]
 fn processes_end() {
-    let start = |program: &str, args: &[&str]| Helper::start(Path::new(program), args, Stdio::null()).unwrap();
+    let start = |program: &str, args: &[&str]| Helper::start(Path::new(program), args, None).unwrap();
     // One that is gone is heard of, also if it was before anybody listened.
     let (helper, socket) = start("/usr/bin/true", &[]);
     thread::sleep(Duration::from_millis(300));

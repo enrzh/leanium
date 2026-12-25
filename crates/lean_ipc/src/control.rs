@@ -69,8 +69,9 @@ pub struct Welcome {
     pub build: u64,
     /// What the helper is to be.
     pub role: Role,
-    /// Its number, which no other helper has had since the browser started.
-    pub instance: u64,
+    /// Its number, which no other helper has had since the browser started. All
+    /// [`Numbers`](crate::Numbers) of the connection contain it.
+    pub instance: u32,
 }
 
 impl Message for Welcome {
@@ -82,15 +83,15 @@ impl Message for Welcome {
         to.u32(self.protocol);
         to.u64(self.build);
         self.role.write(to);
-        to.u64(self.instance);
+        to.u32(self.instance);
     }
 
     fn rule(kind: u16) -> Option<Rule> {
-        (kind == WELCOME).then_some(Rule::urgent(21))
+        (kind == WELCOME).then_some(Rule::urgent(17))
     }
 
     fn read(_: u16, from: &mut Reader<'_>) -> Result<Self, Fault> {
-        Ok(Welcome { protocol: from.u32()?, build: from.u64()?, role: Role::read(from)?, instance: from.u64()? })
+        Ok(Welcome { protocol: from.u32()?, build: from.u64()?, role: Role::read(from)?, instance: from.u32()? })
     }
 }
 
@@ -192,7 +193,7 @@ fn send<M: Message>(port: &Port, message: &M) -> Result<(), LinkError> {
 pub enum Control {
     /// From the browser: finish and end. It does not wait for long.
     Stop,
-    /// There is room for so many more bytes of the stream that this is about;
+    /// There is room for so much more of the stream that this is about;
     /// see [`Credit`](crate::Credit).
     Grant(u64),
     /// Nobody wants the question, or the rest of the stream, that this is about.
