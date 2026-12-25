@@ -242,6 +242,15 @@ fn entity_bombs_are_bounded() {
 }
 
 #[test]
+fn attribute_lists_for_one_element_add_up() {
+    let doc = good(
+        "<!DOCTYPE a [<!ATTLIST a x CDATA '1' y NMTOKENS #IMPLIED><!ATTLIST b x CDATA '2'>\
+         <!ATTLIST a x CDATA '3' z CDATA '4'>]><a y=' 5  6 '><b/></a>",
+    );
+    assert_eq!(serialize_xml(&doc, root(&doc)), "<a y=\"5 6\" x=\"1\" z=\"4\"><b x=\"2\"/></a>");
+}
+
+#[test]
 fn hostile_shapes() {
     let n = 200_000;
     let doc = good(&format!("{}{}", "<a>".repeat(n), "</a>".repeat(n)));

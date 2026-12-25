@@ -5,6 +5,8 @@ use std::sync::OnceLock;
 
 use lean_sys::{PageString, PageVec};
 
+use crate::steps;
+
 /// An interned string: a tag name, attribute name, id or class.
 ///
 /// Two atoms of the same [`Document`](crate::Document) are equal exactly when
@@ -618,6 +620,8 @@ impl Interner {
         if s.is_empty() {
             return Atom::EMPTY;
         }
+        // It is hashed eight bytes at a time.
+        steps::add(s.len() / 8);
         let hash = shared().hasher.hash_one(s);
         let mut slot = match self.find(s, hash) {
             Ok(a) => return a,

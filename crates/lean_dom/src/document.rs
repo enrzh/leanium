@@ -13,6 +13,7 @@ use crate::mutation::{Mutation, MutationKind};
 use crate::parse::ParseReport;
 use crate::shadow::ShadowStore;
 use crate::storage::{SlicePool, Span, StrArena, ValueArena};
+use crate::steps;
 
 /// Index of a node in its [`Document`].
 ///
@@ -182,6 +183,21 @@ struct RareName {
     prefix: Atom,
     /// `EMPTY` if the namespace is one of [`Namespace`].
     uri: Atom,
+}
+
+/// A namespace URL that has been looked up: it can be long, and there is no need
+/// to read it again for each element and attribute.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Uri {
+    pub known: Option<Namespace>,
+    /// `EMPTY` if it is known.
+    pub atom: Atom,
+}
+
+impl Uri {
+    pub fn known(namespace: Namespace) -> Uri {
+        Uri { known: Some(namespace), atom: Atom::EMPTY }
+    }
 }
 
 /// Bytes held by a document, by category. Counts heap blocks and pages in use,
@@ -1230,12 +1246,24 @@ impl Document {
     /// and [`Document::namespace_uri`] has the URL. An empty `uri` stands for
     /// no namespace. Names are not checked.
     pub fn create_element_qualified(&mut self, uri: &str, qualified: &str) -> NodeId {
+        let uri = self.intern_uri(uri);
+        self.create_element_in(uri, qualified)
+    }
+
+    pub(crate) fn intern_uri(&mut self, uri: &str) -> Uri {
+        match Namespace::from_url(uri) {
+            Some(known) => Uri::known(known),
+            None => Uri { known: None, atom: self.intern(uri) },
+        }
+    }
+
+    /// [`Document::create_element_qualified`] without looking at the URL.
+    pub(crate) fn create_element_in(&mut self, uri: Uri, qualified: &str) -> NodeId {
         let (prefix, local) = qualified.split_once(':').unwrap_or(("", qualified));
-        let known = Namespace::from_url(uri);
         let local = self.intern(local);
-        let id = self.create_element_ns(known.unwrap_or_default(), local);
-        if known.is_none() || !prefix.is_empty() {
-            let uri = if known.is_none() { self.intern(uri) } else { Atom::EMPTY };
+        let id = self.create_element_ns(uri.known.unwrap_or_default(), local);
+        if uri.known.is_none() || !prefix.is_empty() {
+            let uri = uri.atom;
             let prefix = self.intern(prefix);
             self.names.insert((id, Atom::EMPTY), RareName { prefix, uri });
             self.node_mut(id).flags |= NAMED;
@@ -1305,6 +1333,7 @@ impl Document {
             }
             None => {
                 let uri = self.intern(uri);
+                steps::add(self.attrs(id).len());
                 // One that is there keeps its prefix.
                 let old = self.attrs(id).find(|a| {
                     let name = self.atom_str(a.name);
@@ -1320,6 +1349,29 @@ impl Document {
                 Ok(())
             }
         }
+    }
+
+    /// Sets the attributes of a new element, given with namespace, qualified and
+    /// local name, like one call of [`Document::set_attr_qualified`] for each.
+    /// Those make as many steps as there are attributes, every time. No two may
+    /// have the same qualified name, or namespace and local name.
+    pub(crate) fn init_attrs_qualified<'a>(
+        &mut self,
+        id: NodeId,
+        attrs: impl ExactSizeIterator<Item = (Uri, &'a str, &'a str, &'a str)>,
+    ) {
+        let attrs = attrs.map(|(uri, qualified, local, value)| {
+            let name = if uri.known.is_some() { local } else { qualified };
+            (uri.known.unwrap_or(Namespace::Other), (uri, name), value)
+        });
+        self.init_attrs(id, attrs, |doc, (uri, name)| {
+            let name = doc.intern(name);
+            if uri.known.is_none() {
+                doc.names.insert((id, name), RareName { prefix: Atom::EMPTY, uri: uri.atom });
+                doc.node_mut(id).flags |= NAMED;
+            }
+            name
+        });
     }
 
     /// The namespace URL of an attribute, given as [`Document::attrs`] has it;
@@ -1608,6 +1660,7 @@ impl Document {
         value: &str,
     ) -> Result<(), DomError> {
         let e = self.element_slot(id)?;
+        steps::add(self.elements[e].attrs_len as usize);
         let key = AttrSlot::key(namespace, name);
         let noted = self.shadow.is_some()
             && [atoms::SLOT.0, atoms::NAME.0].contains(&key)

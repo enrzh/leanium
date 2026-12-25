@@ -1092,11 +1092,8 @@ impl Document {
                 Some(NodeKind::Element) => {
                     let tag = self.intern(from.atom_str(Atom(n.b)));
                     let copy = self.create_element_ns(n.ns, tag);
-                    for a in from.attrs(src) {
-                        let name = self.intern(from.atom_str(a.name));
-                        // Cannot fail: `copy` is a live element.
-                        let _ = self.put_attr(copy, a.namespace, name, a.value);
-                    }
+                    let attrs = from.attrs(src).map(|a| (a.namespace, a.name, a.value));
+                    self.init_attrs(copy, attrs, |doc, name| doc.intern(from.atom_str(name)));
                     self.copy_names(Some(from), src, copy);
                     if from.is_integration_point(src) {
                         self.mark_integration_point(copy);
