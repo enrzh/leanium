@@ -19,6 +19,8 @@ use crate::scene::News;
 use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
+/// Names these messages in the greeting; change it with them.
+pub const BUILD: u64 = 1;
 /// Longest piece of a document.
 pub const MAX_DATA: usize = 64 << 10;
 /// Longest document.

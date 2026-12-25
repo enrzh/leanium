@@ -39,6 +39,8 @@ usage: leanium-window [OPTIONS] [URL]
   --no-images         do not load images
   --local-only        contact this machine only; no other host is found (for
                       benchmarks on saved pages)
+  --page-processes    experiment, off by default: show each page in a fenced
+                      process of its own, as a still picture (leanium-page)
   --console           print what pages write to the console
   --freeze-after S    freeze pages in background tabs after S seconds (default 30)
   --discard-after S   drop pages of tabs not used for S seconds and load them
@@ -168,6 +170,7 @@ fn parse_args() -> Result<Args, String> {
                 a.script = Some(script::parse(&text).map_err(|e| format!("{file}: {e}"))?);
             }
             "--local-only" => a.options.local_only = true,
+            "--page-processes" => a.options.page_processes = true,
             "--offscreen" => a.offscreen = true,
             "--profile" => a.profile = Some(value()?.into()),
             "--downloads" => a.options.downloads = Some(value()?.into()),

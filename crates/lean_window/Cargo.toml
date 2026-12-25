@@ -15,6 +15,10 @@ name = "leanium-window"
 path = "src/main.rs"
 
 [[bin]]
+name = "leanium-page"
+path = "src/bin/leanium-page.rs"
+
+[[bin]]
 name = "leanium-watch"
 path = "src/bin/leanium-watch.rs"
 
@@ -24,6 +28,8 @@ gpu = ["dep:wgpu", "dep:pollster"]
 
 [dependencies]
 lean_dom = { path = "../lean_dom" }
+# Messages to the process of a page (--page-processes).
+lean_ipc = { path = "../lean_ipc" }
 lean_layout = { path = "../lean_layout" }
 lean_mem = { path = "../lean_mem" }
 lean_net = { path = "../lean_net" }
