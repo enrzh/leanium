@@ -10,6 +10,7 @@
 //!   and unmap them when dropped.
 //! - [`Freeze`] and [`Frozen`] pack those arrays while a document is not used.
 //! - [`fallback_font`] asks the font service of the system.
+//! - [`decode_avif`] lets the system read an AVIF picture; only on macOS.
 //! - [`reduces_motion`] asks whether the user wants less motion.
 //! - [`tell_crashes`] sends a [`Crash`] through a pipe before a signal ends the
 //!   process, with the [`Job`] of the thread.
@@ -30,6 +31,7 @@ mod crash;
 mod escape;
 mod fonts;
 mod frozen;
+mod imageio;
 mod motion;
 mod pages;
 mod pressure;
@@ -42,6 +44,7 @@ pub use crash::{close_inherited, current_job, keep_crashes_quiet, same_job, tell
 pub use escape::{watch_escape, EscapeWatch};
 pub use fonts::{fallback_font, font_families};
 pub use frozen::{Arena, Freeze, Frozen, FrozenArenas, ThawError};
+pub use imageio::{decode_avif, reads_avif};
 pub use motion::reduces_motion;
 pub use pages::{page_size, PageString, PageVec, HEAP_LIMIT};
 pub use pressure::{OsPressure, OsPressureConfig, PressureLevel};
