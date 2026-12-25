@@ -85,6 +85,12 @@ impl lean_layout::ImageResolver for Resolver<'_> {
         if matches!(doc.tag(element), Some(atoms::CANVAS | atoms::IFRAME)) {
             return self.0.canvases.borrow().picture(doc, element);
         }
+        // A film that has begun is before the poster.
+        if doc.tag(element) == Some(atoms::VIDEO) {
+            if let Some(frame) = self.0.canvases.borrow().picture(doc, element) {
+                return Some(frame);
+            }
+        }
         let (url, density) = self.0.by_node.get(&element)?;
         self.0.at(url).map(|i| resolved(i, *density))
     }

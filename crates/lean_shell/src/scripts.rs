@@ -41,7 +41,7 @@ use crate::pictures;
 use crate::page::{ResourceError, ResourceKind};
 use crate::pool::{Fetcher, Job};
 use crate::images::{self, ahead, has_lazy};
-use crate::media::PageMedia;
+use crate::media::{MediaOrder, PageMedia};
 use crate::script_host::{too_deep, LayoutCost, Need, Services, ShellHost};
 use crate::security::{
     element_nonce, CspUse, Destination, PageSecurity, RequestMode, SubresourceRequest, SubresourceResponse, Tainting,
@@ -1351,6 +1351,9 @@ impl Driver {
             (std::mem::take(&mut services.media), services.bell.clone())
         };
         for order in orders {
+            if let MediaOrder::Close(id) = order {
+                self.services.borrow().canvases.borrow_mut().close_film(id.0);
+            }
             self.media.obey(order, &self.orders.client, &self.security, &bell);
         }
     }
@@ -1362,7 +1365,11 @@ impl Driver {
         for (id, update) in &news {
             self.js.media_update(*id, update);
         }
-        !news.is_empty()
+        let frames = self.media.frames();
+        for (node, id, frame) in &frames {
+            self.services.borrow().canvases.borrow_mut().show_film(*node, id.0, frame);
+        }
+        !news.is_empty() || !frames.is_empty()
     }
 
     fn resource_error(&mut self, url: String, kind: ResourceKind, message: String) {

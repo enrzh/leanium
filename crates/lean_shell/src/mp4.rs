@@ -1,0 +1,302 @@
+//! The tables of the H.264 track of an MP4 file (ISO/IEC 14496-12 and -15):
+//! where its samples are and when they are shown. Only files with one sample
+//! table; fragmented ones are for Media Source Extensions, which there are not.
+//! Every number comes from the page: all reads are checked.
+
+/// Boxes that are looked at in one place, and samples of a track.
+const MAX_BOXES: usize = 1024;
+const MAX_SAMPLES: usize = 500_000;
+
+/// What the file has for pictures.
+pub(crate) enum Video {
+    /// No film: sound only, or not an MP4 file at all.
+    None,
+    /// A film that cannot be shown: another codec, fragments, or damage.
+    Unsupported,
+    Track(Box<Track>),
+}
+
+/// One picture. Times are in seconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Sample {
+    pub offset: usize,
+    pub size: usize,
+    /// When it is decoded; never later than `shown`.
+    pub decoded: f64,
+    pub shown: f64,
+    /// Decoding can start here.
+    pub key: bool,
+}
+
+pub(crate) struct Track {
+    /// As the file says, turning aside.
+    pub width: u32,
+    pub height: u32,
+    /// Bytes of the length in front of each NAL unit.
+    pub length: u8,
+    pub sps: Vec<Vec<u8>>,
+    pub pps: Vec<Vec<u8>>,
+    pub duration: f64,
+    /// In the order of decoding.
+    pub samples: Vec<Sample>,
+}
+
+/// The kinds and contents of the boxes in `data`.
+fn boxes(mut data: &[u8]) -> impl Iterator<Item = (&[u8; 4], &[u8])> {
+    std::iter::from_fn(move || {
+        let (short, rest) = data.split_first_chunk::<4>()?;
+        let (kind, mut rest) = rest.split_first_chunk::<4>()?;
+        let mut head = 8;
+        let size = match u32::from_be_bytes(*short) {
+            0 => u64::MAX,
+            1 => {
+                let (long, after) = rest.split_first_chunk::<8>()?;
+                (rest, head) = (after, 16);
+                u64::from_be_bytes(*long)
+            }
+            n => n.into(),
+        };
+        let len = usize::try_from(size.checked_sub(head)?)
+            .unwrap_or(usize::MAX)
+            .min(rest.len());
+        let (body, after) = rest.split_at(len);
+        data = after;
+        Some((kind, body))
+    })
+    .take(MAX_BOXES)
+}
+
+fn child<'a>(data: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
+    boxes(data).find(|b| b.0 == kind).map(|b| b.1)
+}
+
+/// A number of `n` bytes, at most 8, at `at`.
+fn number(data: &[u8], at: usize, n: usize) -> Option<u64> {
+    let bytes = data.get(at..at.checked_add(n)?)?;
+    Some(bytes.iter().fold(0, |v, b| v << 8 | u64::from(*b)))
+}
+
+fn number32(data: &[u8], at: usize) -> Option<u32> {
+    number(data, at, 4).map(|n| n as u32)
+}
+
+/// The entries of a table: after version, flags and, `before` bytes further,
+/// their count, `width` bytes each.
+fn table(data: &[u8], before: usize, width: usize) -> Option<impl Iterator<Item = &[u8]>> {
+    let count = number32(data, 4 + before)? as usize;
+    let all = data.get(8 + before..)?;
+    (count <= all.len() / width).then(|| all.chunks_exact(width).take(count))
+}
+
+/// The pictures of a file.
+pub(crate) fn video(file: &[u8]) -> Video {
+    if file.get(4..8) != Some(&b"ftyp"[..]) {
+        return Video::None;
+    }
+    let Some(moov) = child(file, b"moov") else {
+        return Video::None;
+    };
+    let film = boxes(moov)
+        .filter(|b| b.0 == b"trak")
+        .find_map(|(_, trak)| {
+            let media = child(trak, b"mdia")?;
+            // Version and flags, a zero, then the kind of the track.
+            (child(media, b"hdlr")?.get(8..12)? == b"vide").then_some(media)
+        });
+    let Some(media) = film else {
+        return Video::None;
+    };
+    if child(moov, b"mvex").is_some() {
+        return Video::Unsupported;
+    }
+    match track(media, file.len()) {
+        Some(track) => Video::Track(Box::new(track)),
+        None => Video::Unsupported,
+    }
+}
+
+fn track(media: &[u8], file: usize) -> Option<Track> {
+    let header = child(media, b"mdhd")?;
+    // Times of 4 or of 8 bytes come before the scale.
+    let scale = f64::from(number32(
+        header,
+        if header.first() == Some(&1) { 20 } else { 12 },
+    )?);
+    if scale <= 0.0 {
+        return None;
+    }
+    let stbl = child(child(media, b"minf")?, b"stbl")?;
+    // Version, flags, a count, then the first description.
+    let (kind, entry) = boxes(child(stbl, b"stsd")?.get(8..)?).next()?;
+    if kind != b"avc1" && kind != b"avc3" {
+        return None;
+    }
+    let width = number(entry, 24, 2)? as u32;
+    let height = number(entry, 26, 2)? as u32;
+    let config = child(entry.get(78..)?, b"avcC")?;
+    let length = (config.get(4)? & 3) + 1;
+    let mut at = 6;
+    let mut sets = |count: u8| -> Option<Vec<Vec<u8>>> {
+        let mut out = Vec::new();
+        for _ in 0..count {
+            let len = number(config, at, 2)? as usize;
+            out.push(config.get(at + 2..at + 2 + len)?.to_vec());
+            at += 2 + len;
+        }
+        Some(out)
+    };
+    let sps = sets(config.get(5)? & 31)?;
+    let count = *config.get(at)?;
+    let mut at = at + 1;
+    let mut pps = Vec::new();
+    for _ in 0..count {
+        let len = number(config, at, 2)? as usize;
+        pps.push(config.get(at + 2..at + 2 + len)?.to_vec());
+        at += 2 + len;
+    }
+
+    // Sizes: one for all, or one each.
+    let sizes = child(stbl, b"stsz")?;
+    let same = number32(sizes, 4)? as usize;
+    let count = number32(sizes, 8)? as usize;
+    if count == 0 || count > MAX_SAMPLES {
+        return None;
+    }
+    let mut samples = Vec::new();
+    samples.try_reserve_exact(count).ok()?;
+    for i in 0..count {
+        let size = match same {
+            0 => number32(sizes, 12 + i * 4)? as usize,
+            n => n,
+        };
+        samples.push(Sample {
+            offset: 0,
+            size,
+            decoded: 0.0,
+            shown: 0.0,
+            key: false,
+        });
+    }
+
+    // Where they are: chunks, and how many samples each has.
+    let chunks: Vec<u64> = match child(stbl, b"stco") {
+        Some(t) => table(t, 0, 4)?.filter_map(|e| number(e, 0, 4)).collect(),
+        None => table(child(stbl, b"co64")?, 0, 8)?
+            .filter_map(|e| number(e, 0, 8))
+            .collect(),
+    };
+    let mut runs = table(child(stbl, b"stsc")?, 0, 12)?
+        .filter_map(|e| Some((number32(e, 0)? as usize, number32(e, 4)? as usize)))
+        .peekable();
+    let (mut at, mut each) = (0, 0);
+    for (i, &start) in chunks.iter().enumerate() {
+        while let Some((_, n)) = runs.next_if(|r| r.0 <= i + 1) {
+            each = n;
+        }
+        let mut offset = usize::try_from(start).ok()?;
+        for _ in 0..each {
+            let Some(sample) = samples.get_mut(at) else {
+                break;
+            };
+            sample.offset = offset;
+            offset = offset.checked_add(sample.size)?;
+            if offset > file {
+                return None;
+            }
+            at += 1;
+        }
+    }
+    if at != count {
+        return None;
+    }
+
+    // When they are decoded.
+    let (mut at, mut time, mut last) = (0, 0u64, 0);
+    for run in table(child(stbl, b"stts")?, 0, 8)? {
+        let (n, delta) = (number32(run, 0)? as usize, number32(run, 4)?);
+        for sample in samples.iter_mut().skip(at).take(n) {
+            sample.decoded = time as f64;
+            sample.shown = sample.decoded;
+            time = time.saturating_add(delta.into());
+        }
+        at = at.saturating_add(n).min(count);
+        last = delta;
+    }
+    // How much later they are shown.
+    if let Some(offsets) = child(stbl, b"ctts") {
+        let mut at = 0;
+        for run in table(offsets, 0, 8)? {
+            let n = number32(run, 0)? as usize;
+            // Signed in version 1, and in practice in version 0 too.
+            let by = f64::from(number32(run, 4)? as i32);
+            for sample in samples.iter_mut().skip(at).take(n) {
+                sample.shown = sample.decoded + by;
+            }
+            at = at.saturating_add(n).min(count);
+        }
+    }
+    // Without a table of key samples every one is.
+    match child(stbl, b"stss") {
+        Some(keys) => {
+            for entry in table(keys, 0, 4)? {
+                let index = (number32(entry, 0)? as usize).checked_sub(1)?;
+                samples.get_mut(index)?.key = true;
+            }
+        }
+        None => samples.iter_mut().for_each(|s| s.key = true),
+    }
+
+    // The first picture is shown at 0.
+    let start = samples
+        .iter()
+        .map(|s| s.shown)
+        .fold(f64::INFINITY, f64::min);
+    let mut end = 0.0f64;
+    for s in &mut samples {
+        s.shown = (s.shown - start) / scale;
+        s.decoded = ((s.decoded - start) / scale).min(s.shown);
+        end = end.max(s.shown);
+    }
+    Some(Track {
+        width,
+        height,
+        length,
+        sps,
+        pps,
+        duration: end + f64::from(last) / scale,
+        samples,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RED: &[u8] = include_bytes!("../tests/data/red.mp4");
+
+    #[test]
+    fn the_tables_of_a_small_film() {
+        let Video::Track(t) = video(RED) else {
+            panic!("no track")
+        };
+        assert_eq!((t.width, t.height, t.samples.len()), (64, 32, 4));
+        assert!((t.duration - 0.4).abs() < 0.01, "{}", t.duration);
+        assert!(t.samples[0].key && t.samples[0].shown.abs() < 1e-9);
+        assert!(t
+            .samples
+            .iter()
+            .all(|s| s.decoded <= s.shown && s.offset + s.size <= RED.len()));
+    }
+
+    #[test]
+    fn damage_never_panics() {
+        for i in 0..RED.len() {
+            video(&RED[..i]);
+            for flip in [1 << (i % 8), 0x80, 0xff] {
+                let mut data = RED.to_vec();
+                data[i] ^= flip;
+                video(&data);
+            }
+        }
+    }
+}

@@ -1,18 +1,21 @@
-//! The players of `<audio>` elements and `new Audio()`: `lean_js` says what is
-//! wanted, this fetches the file through the gate of every sub-resource and one
-//! thread for the whole process decodes and plays it with `lean_sys::audio`.
-//! Neither the thread nor the decoder of the system exists before the first
+//! The players of `<audio>`, `<video>` and `new Audio()`: `lean_js` says what
+//! is wanted, this fetches the file through the gate of every sub-resource and
+//! one thread for the whole process decodes and plays it with `lean_sys`.
+//! Neither the thread nor the decoders of the system exist before the first
 //! player. No player of the system ever gets a URL.
 //!
-//! A file is fetched as a whole, up to [`MAX_FILE`]. Video has no players yet;
-//! frames would be one more [`MediaUpdate`] path beside this one.
+//! A file is held as a whole, up to [`MAX_FILE`]; large ones come in ranges of
+//! [`PIECE`] bytes, each with its own time limit. The frames of a film
+//! ([`film`](crate::film)) wait in one place per player, where a newer one
+//! takes that of an older one.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use lean_dom::NodeId;
 use lean_js::{
     MediaFailure, MediaId, MediaPreload, MediaReadiness, MediaRequest, MediaSupport, MediaUpdate,
 };
@@ -20,6 +23,7 @@ use lean_net::{CancelHandle, Client};
 use lean_style::Url;
 use lean_sys::audio::{Decoder, Speaker};
 
+use crate::film::{Film, Frame};
 use crate::script_host::Bell;
 use crate::security::{
     stream_subresource, Carriage, Credentials, Destination, PageSecurity, Part, RequestMode,
@@ -29,15 +33,18 @@ use crate::security::{
 /// Players that a document has at once.
 const MAX_PLAYERS: usize = 32;
 /// Bytes of one file, and of those that all players hold together.
-const MAX_FILE: usize = 48 << 20;
-const MAX_HELD: usize = 160 << 20;
-/// How long a file may take.
+const MAX_FILE: usize = 128 << 20;
+const MAX_HELD: usize = 256 << 20;
+/// What one request asks for.
+const PIECE: usize = 8 << 20;
+/// How long a piece of a file may take.
 const TIMEOUT: Duration = Duration::from_secs(120);
 /// A captured page is not finished while a file is on its way or a sound has
 /// just begun, but no longer than this.
 const PATIENCE: Duration = Duration::from_millis(1500);
 /// How often the player thread looks after what plays, and tells the time.
 const TICK: Duration = Duration::from_millis(30);
+const FILM_TICK: Duration = Duration::from_millis(12);
 const TELL: Duration = Duration::from_millis(250);
 
 static SOUND: AtomicBool = AtomicBool::new(false);
@@ -67,12 +74,20 @@ pub(crate) fn can_play_type(mime: &str) -> MediaSupport {
         "audio/aac" => &["mp4a.40.2", "mp4a.40.5", "mp4a.40.29"],
         "audio/wav" | "audio/wave" | "audio/x-wav" => &["1"],
         "audio/flac" | "audio/x-flac" => &["flac"],
+        // And H.264, see below.
+        "video/mp4" | "video/x-m4v" => &["mp4a.40.2", "mp4a.40.5", "mp4a.40.29"],
         _ => return MediaSupport::No,
     };
     match codecs {
         None if essence == "audio/mpeg" => MediaSupport::Probably,
         None => MediaSupport::Maybe,
-        Some(list) if list.split(',').all(|c| allowed.contains(&c.trim())) => {
+        Some(list)
+            if list.split(',').all(|c| {
+                let c = c.trim();
+                let h264 = c.starts_with("avc1.") || c.starts_with("avc3.");
+                allowed.contains(&c) || h264 && essence.starts_with("video/")
+            }) =>
+        {
             MediaSupport::Probably
         }
         Some(_) => MediaSupport::No,
@@ -81,7 +96,8 @@ pub(crate) fn can_play_type(mime: &str) -> MediaSupport {
 
 /// What script wants done, in order.
 pub(crate) enum MediaOrder {
-    Open(MediaRequest),
+    /// And whether it is a `<video>`.
+    Open(MediaRequest, bool),
     Play(MediaId),
     Pause(MediaId),
     Seek(MediaId, f64),
@@ -97,9 +113,18 @@ type News = (MediaId, MediaUpdate);
 struct Link {
     news: Sender<News>,
     bell: Bell,
+    /// The newest frame that the page has not taken.
+    frame: Arc<Mutex<Option<Frame>>>,
 }
 
 impl Link {
+    fn show(&self, frame: Frame) {
+        let mut slot = self.frame.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.replace(frame).is_none() {
+            self.bell.ring();
+        }
+    }
+
     fn tell(&self, id: MediaId, update: MediaUpdate) {
         if self.news.send((id, update)).is_ok() {
             self.bell.ring();
@@ -108,7 +133,7 @@ impl Link {
 }
 
 enum Command {
-    Open(MediaId, Link),
+    Open(MediaId, Link, bool),
     Loaded(MediaId, Result<Vec<u8>, String>),
     Play(MediaId),
     Pause(MediaId),
@@ -125,7 +150,7 @@ fn send(command: Command) {
     let thread = THREAD.get_or_init(|| {
         let (tx, rx) = channel();
         let spawned = std::thread::Builder::new()
-            .name("audio".into())
+            .name("media".into())
             .spawn(move || play(&rx));
         spawned.ok().map(|_| tx)
     });
@@ -152,6 +177,8 @@ struct Own {
     playing: Option<Instant>,
     audible: bool,
     ended: bool,
+    element: NodeId,
+    frame: Arc<Mutex<Option<Frame>>>,
 }
 
 /// The players of a document. Dropping it ends them all.
@@ -172,7 +199,7 @@ impl PageMedia {
         bell: &Bell,
     ) {
         match order {
-            MediaOrder::Open(request) => self.open(request, client, page, bell),
+            MediaOrder::Open(request, film) => self.open(request, film, client, page, bell),
             MediaOrder::Play(id) => {
                 let Some(own) = self.players.get_mut(&id) else {
                     return;
@@ -215,6 +242,7 @@ impl PageMedia {
     fn open(
         &mut self,
         request: MediaRequest,
+        film: bool,
         client: &Arc<Client>,
         page: &Arc<PageSecurity>,
         bell: &Bell,
@@ -223,6 +251,7 @@ impl PageMedia {
         let link = Link {
             news: news.clone(),
             bell: bell.clone(),
+            frame: Arc::default(),
         };
         let id = request.id;
         if self.players.len() >= MAX_PLAYERS {
@@ -250,7 +279,10 @@ impl PageMedia {
                     };
                 }
                 wanted.parser_inserted = false;
-                wanted.accept = "audio/*;q=0.9,*/*;q=0.5";
+                wanted.accept = match film {
+                    true => "video/*;q=0.9,audio/*;q=0.6,*/*;q=0.5",
+                    false => "audio/*;q=0.9,*/*;q=0.5",
+                };
                 Source::Web(Box::new(wanted))
             }
             (None, None) => Source::Refused,
@@ -262,8 +294,10 @@ impl PageMedia {
             playing: None,
             audible: true,
             ended: false,
+            element: request.element,
+            frame: link.frame.clone(),
         };
-        send(Command::Open(id, link));
+        send(Command::Open(id, link, film));
         if request.preload != MediaPreload::None {
             load(id, &mut own);
         }
@@ -288,6 +322,19 @@ impl PageMedia {
             }
         }
         news
+    }
+
+    /// The frames that have come since the last call.
+    pub fn frames(&mut self) -> Vec<(NodeId, MediaId, Frame)> {
+        let take = |(&id, own): (&MediaId, &Own)| {
+            let frame = own
+                .frame
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()?;
+            Some((own.element, id, frame))
+        };
+        self.players.iter().filter_map(take).collect()
     }
 
     /// Whether there may be anything to read.
@@ -364,11 +411,83 @@ fn fetch(
     request: &SubresourceRequest,
     cancel: CancelHandle,
 ) -> Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    let first = piece(client, page, request, &cancel, 0, PIECE - 1, &mut body)?;
+    // An empty file has no first byte to give.
+    if first.status == 416 {
+        body.clear();
+        let all = piece(client, page, request, &cancel, 0, usize::MAX, &mut body)?;
+        return match all.status {
+            200..=299 => Ok(body),
+            status => Err(format!("HTTP status {status}")),
+        };
+    }
+    match first.status {
+        206 => {}
+        // The server has no ranges and sends all of it.
+        200..=299 => return Ok(body),
+        status => return Err(format!("HTTP status {status}")),
+    }
+    let total = match first.range {
+        Some((0, last, Some(total))) if usize::try_from(last).ok() == body.len().checked_sub(1) => {
+            usize::try_from(total).unwrap_or(usize::MAX)
+        }
+        _ => return Err("the server sent another range".into()),
+    };
+    if total > MAX_FILE {
+        return Err("the file is too large".into());
+    }
+    body.try_reserve_exact(total.saturating_sub(body.len()))
+        .map_err(|_| "no memory".to_owned())?;
+    while body.len() < total {
+        let from = body.len();
+        let to = from.saturating_add(PIECE - 1).min(total - 1);
+        let next = piece(client, page, request, &cancel, from, to, &mut body)?;
+        // Every piece is of the same file from the same place.
+        let same = next.status == 206
+            && next.url == first.url
+            && next.validator == first.validator
+            && next.range == Some((from as u64, to as u64, Some(total as u64)))
+            && body.len() == to + 1;
+        if !same {
+            return Err("the file has changed on its way".into());
+        }
+    }
+    Ok(body)
+}
+
+/// What the head of an answer says.
+#[derive(Default)]
+struct Head {
+    status: u16,
+    url: String,
+    /// `ETag`, or else `Last-Modified`.
+    validator: Option<String>,
+    range: Option<(u64, u64, Option<u64>)>,
+}
+
+/// Asks for the bytes `from` to `to`, both included (all of them with
+/// `usize::MAX`), and appends what comes to `body`.
+fn piece(
+    client: &Client,
+    page: &PageSecurity,
+    request: &SubresourceRequest,
+    cancel: &CancelHandle,
+    from: usize,
+    to: usize,
+    body: &mut Vec<u8>,
+) -> Result<Head, String> {
+    let mut request = request.clone();
+    if to != usize::MAX {
+        request
+            .headers
+            .push(("Range".into(), format!("bytes={from}-{to}")));
+    }
     let how = Carriage {
-        cancel,
+        cancel: cancel.clone(),
         ..Carriage::default()
     };
-    let (mut body, mut status, mut over) = (Vec::new(), 0, false);
+    let (mut head, mut over) = (Head::default(), false);
     let mut take = |bytes: &[u8], body: &mut Vec<u8>| {
         over |= bytes.len() > MAX_FILE.saturating_sub(body.len())
             || body.try_reserve(bytes.len()).is_err();
@@ -380,26 +499,43 @@ fn fetch(
     stream_subresource(
         client,
         page,
-        request,
+        &request,
         (TIMEOUT, MAX_FILE),
         &how,
         &mut |part| match part {
-            Part::Head(head) => {
+            Part::Head(answer) => {
                 // The page never reads these bytes, so opaque ones can be played.
-                let response = head.into_internal();
-                status = response.status;
-                (200..300).contains(&status) && take(&response.body, &mut body)
+                let response = answer.into_internal();
+                head = Head {
+                    status: response.status,
+                    url: response.final_url.clone(),
+                    validator: response
+                        .header("etag")
+                        .or_else(|| response.header("last-modified"))
+                        .map(str::to_owned),
+                    range: response.header("content-range").and_then(content_range),
+                };
+                (200..300).contains(&head.status) && take(&response.body, body)
             }
-            Part::Data(data) => take(data, &mut body),
+            Part::Data(data) => take(data, body),
         },
     )?;
     if over {
         return Err("the file is too large".into());
     }
-    if !(200..300).contains(&status) {
-        return Err(format!("HTTP status {status}"));
-    }
-    Ok(body)
+    Ok(head)
+}
+
+/// `bytes 5-9/10` as (first, last, total).
+fn content_range(v: &str) -> Option<(u64, u64, Option<u64>)> {
+    let (range, total) = v.trim().strip_prefix("bytes ")?.split_once('/')?;
+    let (first, last) = range.trim().split_once('-')?;
+    let (first, last) = (first.trim().parse().ok()?, last.trim().parse().ok()?);
+    let total = match total.trim() {
+        "*" => None,
+        t => Some(t.parse().ok()?),
+    };
+    Some((first, last, total))
 }
 
 // ----- the player thread -----
@@ -407,6 +543,11 @@ fn fetch(
 struct Player {
     link: Link,
     clip: Option<Decoder>,
+    film: Option<Film>,
+    /// Of a `<video>`.
+    shows: bool,
+    /// The sound has ended before the film.
+    tail: bool,
     /// Only while it plays with sound.
     speaker: Option<Speaker>,
     /// Bytes of the file.
@@ -425,10 +566,13 @@ struct Player {
 }
 
 impl Player {
-    fn new(link: Link) -> Player {
+    fn new(link: Link, shows: bool) -> Player {
         Player {
             link,
             clip: None,
+            film: None,
+            shows,
+            tail: false,
             speaker: None,
             held: 0,
             want: false,
@@ -443,14 +587,32 @@ impl Player {
         }
     }
 
-    fn duration(&self) -> f64 {
+    fn sound_duration(&self) -> f64 {
         self.clip
             .as_ref()
             .map_or(0.0, |c| c.frames() as f64 / c.rate())
     }
 
+    fn duration(&self) -> f64 {
+        let film = self.film.as_ref().map_or(0.0, Film::duration);
+        self.sound_duration().max(film)
+    }
+
+    fn has_content(&self) -> bool {
+        self.clip.is_some() || self.film.is_some()
+    }
+
+    /// Puts up the picture that is due.
+    fn draw(&mut self) {
+        let at = self.position();
+        // The end shows the last picture.
+        if let Some(frame) = self.film.as_mut().and_then(|film| film.frame_at(at)) {
+            self.link.show(frame);
+        }
+    }
+
     fn runs(&self) -> bool {
-        self.want && !self.suspended && !self.ended && self.rate > 0.0 && self.clip.is_some()
+        self.want && !self.suspended && !self.ended && self.rate > 0.0 && self.has_content()
     }
 
     fn position(&self) -> f64 {
@@ -473,9 +635,8 @@ impl Player {
     }
 
     fn begin(&mut self) {
-        let sound = self.volume > 0.0 && SOUND.load(Ordering::Relaxed);
-        let Some(clip) = &mut self.clip else { return };
-        if sound {
+        let sound = self.volume > 0.0 && !self.tail && SOUND.load(Ordering::Relaxed);
+        if let Some(clip) = self.clip.as_mut().filter(|_| sound) {
             // Without a device the clock stands in.
             self.speaker = Speaker::open(clip.rate(), clip.channels()).and_then(|mut speaker| {
                 clip.seek((self.at * clip.rate()) as u64);
@@ -498,10 +659,21 @@ impl Player {
         } else if let (Some(speaker), Some(clip)) = (&mut self.speaker, &mut self.clip) {
             speaker.fill(clip);
         }
-        let done = match &self.speaker {
+        let mut done = match &self.speaker {
             Some(speaker) => speaker.is_empty(),
             None => self.position() >= self.duration(),
         };
+        // A film that is longer than its sound goes on by the clock.
+        let longer = self
+            .film
+            .as_ref()
+            .is_some_and(|f| f.duration() > self.position() + 0.1);
+        if done && self.speaker.is_some() && longer {
+            self.halt();
+            self.tail = true;
+            done = false;
+        }
+        self.draw();
         if done {
             self.halt();
             self.at = self.duration();
@@ -516,10 +688,11 @@ impl Player {
 
     fn seek(&mut self, id: MediaId, to: f64) {
         self.halt();
-        self.ended = false;
+        (self.ended, self.tail) = (false, false);
         self.at = to.max(0.0);
-        if self.clip.is_some() {
+        if self.has_content() {
             self.at = self.at.min(self.duration());
+            self.draw();
             self.link.tell(id, MediaUpdate::Seeked(self.at));
         }
     }
@@ -532,32 +705,37 @@ impl Player {
             _ => {
                 return self.link.tell(
                     id,
-                    failed(MediaFailure::Network, "the sound could not be fetched"),
+                    failed(MediaFailure::Network, "the media could not be fetched"),
                 )
             }
         };
         let held = bytes.len();
-        let Some(clip) = Decoder::open(bytes) else {
-            return self.link.tell(
-                id,
-                failed(MediaFailure::NotSupported, "the sound cannot be decoded"),
-            );
+        let bytes = Arc::new(bytes);
+        let film = match self.shows {
+            true => Film::open(&bytes),
+            false => Ok(None),
         };
-        (self.clip, self.held) = (Some(clip), held);
+        let clip = Decoder::open(bytes);
+        let (film, clip) = match film {
+            Ok(film) if film.is_some() || clip.is_some() => (film, clip),
+            _ => {
+                return self.link.tell(
+                    id,
+                    failed(MediaFailure::NotSupported, "the media cannot be decoded"),
+                )
+            }
+        };
+        let size = film.as_ref().map_or((0, 0), Film::size);
+        (self.clip, self.film, self.held) = (clip, film, held);
         let duration = self.duration();
         self.at = self.at.min(duration);
-        self.link.tell(
-            id,
-            MediaUpdate::Metadata {
-                duration,
-                size: (0, 0),
-            },
-        );
+        self.link.tell(id, MediaUpdate::Metadata { duration, size });
         self.link
             .tell(id, MediaUpdate::Buffered(vec![(0.0, duration)]));
         self.link
             .tell(id, MediaUpdate::Ready(MediaReadiness::EnoughData));
         self.link.tell(id, MediaUpdate::Idle);
+        self.draw();
     }
 }
 
@@ -565,7 +743,8 @@ fn play(commands: &Receiver<Command>) {
     let mut players: HashMap<MediaId, Player> = HashMap::new();
     loop {
         let first = if players.values().any(Player::runs) {
-            match commands.recv_timeout(TICK) {
+            let films = players.values().any(|p| p.runs() && p.film.is_some());
+            match commands.recv_timeout(if films { FILM_TICK } else { TICK }) {
                 Ok(command) => Some(command),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -588,8 +767,8 @@ fn play(commands: &Receiver<Command>) {
 fn obey(players: &mut HashMap<MediaId, Player>, command: Command) {
     let held: usize = players.values().map(|p| p.held).sum();
     let id = match &command {
-        Command::Open(id, link) => {
-            players.insert(*id, Player::new(link.clone()));
+        Command::Open(id, link, shows) => {
+            players.insert(*id, Player::new(link.clone(), *shows));
             return;
         }
         Command::Close(id) => {
@@ -611,7 +790,7 @@ fn obey(players: &mut HashMap<MediaId, Player>, command: Command) {
         Command::Loaded(_, bytes) => player.loaded(id, bytes, MAX_HELD.saturating_sub(held)),
         Command::Play(_) => {
             if player.ended {
-                (player.ended, player.at) = (false, 0.0);
+                (player.ended, player.tail, player.at) = (false, false, 0.0);
             }
             player.want = true;
         }
@@ -654,7 +833,12 @@ mod tests {
         assert_eq!(says("audio/mpeg"), mac);
         assert_eq!(says("audio/mp4; codecs=\"mp4a.40.2\""), mac);
         assert!(!says("audio/ogg"));
-        assert!(!says("video/mp4"));
+        assert_eq!(says("video/mp4; codecs=\"avc1.42E01E, mp4a.40.2\""), mac);
+        assert!(!says("video/mp4; codecs=\"hvc1\""));
+        assert!(!says("audio/mp4; codecs=\"avc1.42E01E\""));
+        assert!(!says("video/webm"));
         assert!(!says("audio/mp4; codecs=\"opus\""));
+        assert_eq!(content_range("bytes 0-9/10"), Some((0, 9, Some(10))));
+        assert_eq!(content_range("bytes 0-9"), None);
     }
 }

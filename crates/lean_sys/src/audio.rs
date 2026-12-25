@@ -42,7 +42,7 @@ mod none {
 
     impl Decoder {
         /// Always `None`.
-        pub fn open(bytes: Vec<u8>) -> Option<Decoder> {
+        pub fn open(bytes: std::sync::Arc<Vec<u8>>) -> Option<Decoder> {
             let _ = super::file_type(&bytes);
             None
         }
@@ -263,7 +263,7 @@ mod mac {
         into: *mut c_void,
         got: *mut u32,
     ) -> Status {
-        // SAFETY: `data` is the boxed `Vec` of the decoder, which outlives the
+        // SAFETY: `data` is the shared `Vec` of the decoder, which outlives the
         // file that calls this.
         let bytes: &Vec<u8> = unsafe { &*data.cast::<Vec<u8>>() };
         let from = usize::try_from(position)
@@ -294,13 +294,13 @@ mod mac {
         rate: f64,
         channels: u32,
         frames: u64,
-        /// What `file` reads; a raw box, as the file holds the address.
-        bytes: *mut Vec<u8>,
+        /// What `file` reads; the file holds its address.
+        bytes: std::sync::Arc<Vec<u8>>,
     }
 
     impl Decoder {
         /// Opens a file of one of the kinds that are allowed.
-        pub fn open(bytes: Vec<u8>) -> Option<Decoder> {
+        pub fn open(bytes: std::sync::Arc<Vec<u8>>) -> Option<Decoder> {
             let kind = super::file_type(&bytes)?;
             let api = api()?;
             let mut this = Decoder {
@@ -310,13 +310,13 @@ mod mac {
                 rate: 0.0,
                 channels: 0,
                 frames: 0,
-                bytes: Box::into_raw(Box::new(bytes)),
+                bytes,
             };
             // SAFETY: the callbacks match the types; `this.bytes` lives until
             // the file is closed in `drop`.
             let status = unsafe {
                 (api.open)(
-                    this.bytes.cast(),
+                    std::sync::Arc::as_ptr(&this.bytes).cast_mut().cast(),
                     read_file,
                     null(),
                     file_size,
@@ -425,8 +425,8 @@ mod mac {
 
     impl Drop for Decoder {
         fn drop(&mut self) {
-            // SAFETY: each handle is closed once, the wrapper first, and the
-            // bytes are freed when nothing reads them any more.
+            // SAFETY: each handle is closed once, the wrapper first; the
+            // bytes are freed after this, when nothing reads them any more.
             unsafe {
                 if !self.ext.is_null() {
                     (self.api.dispose)(self.ext);
@@ -434,7 +434,6 @@ mod mac {
                 if !self.file.is_null() {
                     (self.api.close)(self.file);
                 }
-                drop(Box::from_raw(self.bytes));
             }
         }
     }

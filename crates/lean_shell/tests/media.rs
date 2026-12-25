@@ -1,4 +1,4 @@
-//! `<audio>` and `new Audio()` against a server on 127.0.0.1. No sound is
+//! `<audio>`, `<video>` and `new Audio()` against a server on 127.0.0.1. No sound is
 //! made: a clock stands in for the output.
 #![cfg(target_os = "macos")]
 
@@ -42,7 +42,11 @@ fn run(html: &'static str) -> (String, usize) {
             let mut head = [0; 4096];
             let n = stream.read(&mut head).unwrap_or(0);
             let sound = head[..n].starts_with(b"GET /beep.wav ");
-            let (kind, body) = if sound {
+            let film = head[..n].starts_with(b"GET /red.mp4 ");
+            let (kind, body) = if film {
+                count.fetch_add(1, Ordering::SeqCst);
+                ("video/mp4", include_bytes!("data/red.mp4").to_vec())
+            } else if sound {
                 count.fetch_add(1, Ordering::SeqCst);
                 ("audio/wav", wav())
             } else {
@@ -96,4 +100,23 @@ fn media_src_is_obeyed() {
         </script>"#);
     assert!(log.contains("NotSupportedError;"), "{log}");
     assert_eq!(asked, 0);
+}
+
+#[test]
+fn a_muted_film_plays_to_the_end() {
+    let (log, asked) = run(
+        r#"<!doctype html><p id=log></p><video id=v muted></video><script>
+        const note = (t) => { document.getElementById('log').textContent += t + ';' };
+        const v = document.getElementById('v');
+        v.muted = true;
+        v.onloadedmetadata = () => note('size ' + v.videoWidth + 'x' + v.videoHeight);
+        v.onended = () => note('ended');
+        v.src = '/red.mp4';
+        v.play().catch((e) => note(e.name));
+        </script>"#,
+    );
+    for part in ["size 64x32;", "ended;"] {
+        assert!(log.contains(part), "{log}");
+    }
+    assert!(asked >= 1);
 }

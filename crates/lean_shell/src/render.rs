@@ -50,6 +50,12 @@ impl lean_layout::ImageResolver for PageImages<'_> {
         if matches!(doc.tag(element), Some(a::CANVAS | a::IFRAME)) {
             return images.canvases.borrow().picture(doc, element);
         }
+        // A film that has begun is before the poster.
+        if doc.tag(element) == Some(a::VIDEO) {
+            if let Some(frame) = images.canvases.borrow().picture(doc, element) {
+                return Some(frame);
+            }
+        }
         images.for_node(element).map(|i| resolved(i, images.density(element)))
     }
 
