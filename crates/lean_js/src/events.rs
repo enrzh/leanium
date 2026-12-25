@@ -505,7 +505,7 @@ impl Live {
     }
 
     /// Whether the user has ever done something, and whether just now.
-    fn activation(&self, now: f64) -> (bool, bool) {
+    pub(crate) fn activation(&self, now: f64) -> (bool, bool) {
         let at = self.activated.get();
         (at.is_some(), at.is_some_and(|at| now - at < ACTIVATION))
     }

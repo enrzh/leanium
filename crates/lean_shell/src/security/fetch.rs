@@ -38,6 +38,8 @@ pub enum Destination {
     Image,
     /// A font of an `@font-face` rule.
     Font,
+    /// What `<audio>` or `<video>` plays.
+    Media,
     /// What `<object>` or `<embed>` shows.
     Object,
     /// `fetch` and `XMLHttpRequest`: the page's own code reads it.
@@ -56,7 +58,7 @@ impl Destination {
             Destination::Style => Priority::Style,
             Destination::Font => Priority::Font,
             Destination::Image => Priority::Image,
-            Destination::Object | Destination::Connect => Priority::Default,
+            Destination::Media | Destination::Object | Destination::Connect => Priority::Default,
         }
     }
 
@@ -66,6 +68,7 @@ impl Destination {
             Destination::Style => CspUse::Style,
             Destination::Image => CspUse::Image,
             Destination::Font => CspUse::Font,
+            Destination::Media => CspUse::Media,
             Destination::Object => CspUse::Object,
             Destination::Connect => CspUse::Connect,
             Destination::Worker => CspUse::Worker,
@@ -667,7 +670,7 @@ fn has_credentials(url: &Url) -> bool {
     !url.username().is_empty() || url.password().is_some()
 }
 
-/// Mixed Content: on a secure page, images are fetched over https instead, and
+/// Mixed Content: on a secure page, images and media are fetched over https instead, and
 /// everything else that is not secure is refused. With
 /// `upgrade-insecure-requests` all of it is upgraded.
 fn upgrade(page: &PageSecurity, url: &mut Url, destination: Destination) -> Result<(), Failure> {
@@ -676,7 +679,7 @@ fn upgrade(page: &PageSecurity, url: &mut Url, destination: Destination) -> Resu
     }
     let mixed = page.is_secure() && !is_trustworthy(url);
     let named = url.domain().is_some();
-    if page.upgrades_requests() && !is_trustworthy(url) || (mixed && named && destination == Destination::Image) {
+    if page.upgrades_requests() && !is_trustworthy(url) || (mixed && named && matches!(destination, Destination::Image | Destination::Media)) {
         if url.set_scheme("https").is_err() {
             return refuse("mixed content: the page is secure, the resource is not");
         }
@@ -750,7 +753,7 @@ fn type_check(response: &Response, destination: Destination) -> Result<(), Strin
             never || (nosniff && !is_javascript(kind))
         }
         Destination::Style => nosniff && kind != "text/css",
-        Destination::Image | Destination::Font | Destination::Object | Destination::Connect => false,
+        Destination::Image | Destination::Media | Destination::Font | Destination::Object | Destination::Connect => false,
     };
     if !bad {
         return Ok(());

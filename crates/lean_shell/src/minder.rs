@@ -109,7 +109,7 @@ impl Driver {
 
     /// Whether the page is not finished because of a request or a worker.
     pub(super) fn awaits(&mut self) -> bool {
-        self.orders.awaited() > 0 || self.sockets.awaited() || self.services.borrow().frames.is_busy() || self.workers_work()
+        self.orders.awaited() > 0 || self.sockets.awaited() || self.media.awaited() || self.services.borrow().frames.is_busy() || self.workers_work()
     }
 
     /// Whether a worker starts, computes, or has a message to deal with, or the

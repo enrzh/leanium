@@ -69,7 +69,9 @@ impl Frost {
 }
 
 /// Something that is asked of the scripts: whether anything plays.
-const PLAYING: &str = "[...document.querySelectorAll('audio,video')].some(m=>!m.paused&&!m.ended)";
+/// Those without sound may stop with the page.
+const PLAYING: &str =
+    "[...document.querySelectorAll('audio,video')].some(m=>!m.paused&&!m.ended&&!m.muted&&m.volume>0)";
 
 fn name_of(doc: &Document, node: NodeId) -> [String; 4] {
     let attr = |name| doc.attr(node, name).unwrap_or("").to_owned();
@@ -130,6 +132,10 @@ impl PageSession<'_> {
         });
         if edited {
             return Some(Hold::Edited);
+        }
+        // Also players that are in no document: `new Audio()`.
+        if matches!(&self.engine, Engine::Live(l) if !self.frozen && l.is_heard()) {
+            return Some(Hold::Playing);
         }
         let media = |doc: &Document| {
             below(doc, doc.root()).any(|n| matches!(doc.tag_name(n), Some("audio" | "video")))

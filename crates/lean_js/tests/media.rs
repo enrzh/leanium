@@ -75,7 +75,7 @@ impl JsHost for Host {
             _ => MediaSupport::No,
         }
     }
-    fn media_may_play(&mut self, _: &DomView, _: NodeId, silent: bool) -> bool {
+    fn media_may_play(&mut self, _: &DomView, _: NodeId, silent: bool, _: bool) -> bool {
         silent || !self.0.borrow().silent_only
     }
     fn media_open(&mut self, _: &DomView, request: MediaRequest) -> bool {

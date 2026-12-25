@@ -357,6 +357,8 @@
         if (Number.isFinite(s.duration)) updates[2](el, s, s.duration);
         if (ownAttr(el, 'loop') !== null) return seek(el, s, 0);
         s.ended = true;
+        // A seek is not to make it go on.
+        tell(s, PAUSE);
         event(el, s, 'timeupdate');
         queue(s, () => {
           if (!s.ended) return;
@@ -385,6 +387,8 @@
     const volume = (el, s) => {
       event(el, s, 'volumechange');
       tell(s, VOLUME, s.muted ? 0 : s.volume);
+      // What began without sound does not get one without the user.
+      if (!s.paused && !s.muted && s.volume > 0 && !rare(8).player(3, el, false)) stop(el, s);
     };
     const finite = (v) => {
       v = Number(v);

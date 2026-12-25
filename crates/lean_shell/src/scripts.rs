@@ -40,6 +40,7 @@ use crate::options::{Budget, LoadOptions, Until};
 use crate::page::{LoadedImage, ResourceError, ResourceKind};
 use crate::pool::{Fetcher, Job};
 use crate::images::{self, ahead, has_lazy};
+use crate::media::PageMedia;
 use crate::script_host::{too_deep, LayoutCost, Need, Services, ShellHost};
 use crate::security::{
     element_nonce, CspUse, Destination, PageSecurity, RequestMode, SubresourceRequest, SubresourceResponse, Tainting,
@@ -512,6 +513,7 @@ struct Driver {
     minder: Minder,
     streams: Streams,
     sockets: Sockets,
+    media: PageMedia,
     /// What is left of the time budget.
     left: Duration,
     report: ScriptReport,
@@ -723,6 +725,7 @@ impl Driver {
             minder: Minder::default(),
             streams,
             sockets: Sockets::default(),
+            media: PageMedia::default(),
             report: ScriptReport::default(),
             mutations: Mutations::default(),
         };
@@ -959,6 +962,7 @@ impl Driver {
         self.send_for_workers();
         self.send_requests();
         self.obey_sockets();
+        self.obey_media();
         self.send_for_drawn();
         let violations = self.security.take_violations(self.services.borrow().referrer.as_deref());
         self.answers.extend(violations.into_iter().map(|v| Answer::Violation(Box::new(v))));
@@ -1042,7 +1046,7 @@ impl Driver {
     /// Takes one result from the network, if there is one within `wait`.
     /// Returns whether there was.
     fn receive(&mut self, wait: Duration) -> bool {
-        if self.read_streams() | self.read_sockets() | self.read_frames() | self.read_storage() {
+        if self.read_streams() | self.read_sockets() | self.read_media() | self.read_frames() | self.read_storage() {
             self.received += 1;
             return true;
         }
@@ -1282,12 +1286,33 @@ impl Driver {
 
     /// Whether something may arrive for scripts.
     fn is_expecting(&self) -> bool {
-        self.orders.in_flight > 0 || self.hears()
+        self.orders.in_flight > 0 || self.hears() || self.media.expects()
     }
 
     /// Whether something may arrive that rings the bell.
     fn hears(&self) -> bool {
         !self.streams.is_empty() || !self.sockets.is_empty()
+    }
+
+    /// Does what script has asked of its players.
+    fn obey_media(&mut self) {
+        let (orders, bell) = {
+            let services = &mut *self.services.borrow_mut();
+            (std::mem::take(&mut services.media), services.bell.clone())
+        };
+        for order in orders {
+            self.media.obey(order, &self.orders.client, &self.security, &bell);
+        }
+    }
+
+    /// Tells script what its players have done. That only queues tasks.
+    /// Returns whether there was anything.
+    fn read_media(&mut self) -> bool {
+        let news = self.media.read();
+        for (id, update) in &news {
+            self.js.media_update(*id, update);
+        }
+        !news.is_empty()
     }
 
     fn resource_error(&mut self, url: String, kind: ResourceKind, message: String) {

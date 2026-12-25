@@ -340,7 +340,7 @@ impl Live {
 
     /// Whether messages may arrive that nobody tells the owner of the page about.
     pub fn is_deaf(&self) -> bool {
-        !self.d.guest && !self.d.services.borrow().bell.has_outer() && (!self.d.js.workers().is_empty() || self.d.hears())
+        !self.d.guest && !self.d.services.borrow().bell.has_outer() && (!self.d.js.workers().is_empty() || self.d.hears() || self.d.media.is_busy())
     }
 
     /// Stores code caches for about `most`, or plans to go on.
@@ -368,6 +368,7 @@ impl Live {
             }
             _ => None,
         };
+        self.d.media.suspend(activity == Activity::Frozen);
         if activity == Activity::Frozen {
             self.d.end_sockets();
             self.d.end_streams();
@@ -408,6 +409,11 @@ impl Live {
     /// time.
     pub fn is_connected(&self) -> bool {
         self.d.hears()
+    }
+
+    /// Whether a player is to be heard.
+    pub fn is_heard(&self) -> bool {
+        self.d.media.is_heard()
     }
 
     /// Requests under way for scripts and style sheets.

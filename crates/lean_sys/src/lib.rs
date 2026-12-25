@@ -6,6 +6,7 @@
 //! - [`memory`] reports resident and footprint bytes without spawning `ps`.
 //! - [`OsPressure`] reads the OS memory-pressure signal and the footprint.
 //! - [`PressureWatch`] calls back when that signal changes.
+//! - [`audio`] decodes and plays sound with the system.
 //! - [`PageVec`] and [`PageString`] are growable arrays that own whole pages
 //!   and unmap them when dropped.
 //! - [`Freeze`] and [`Frozen`] pack those arrays while a document is not used.
@@ -21,6 +22,7 @@
 #![warn(missing_docs)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod audio;
 mod crash;
 mod fonts;
 mod frozen;

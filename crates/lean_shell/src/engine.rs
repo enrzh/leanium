@@ -18,7 +18,7 @@ use lean_dom::{Document, NodeId};
 use lean_js::{
     BlobData,
     Activity, CodeCacheStats, DomView, FetchResponse, FrameId, InterruptHandle, JsMemory, JsRuntime, Listening, MemoryPressure,
-    ModuleScript, Mutations, Pending, ResourceRequest, SocketClose, SocketMessage, TopLayerKind, WorkerHandle,
+    ModuleScript, Mutations, Pending, ResourceRequest, SocketClose, SocketMessage, TopLayerKind, WorkerHandle, MediaId, MediaUpdate,
 };
 
 use crate::frames::windows::{Left, Windows};
@@ -207,6 +207,7 @@ pass! { on_or_default:
     socket_sent(id: u32, count: usize);
     socket_closed(id: u32, close: SocketClose);
     socket_failed(id: u32, reason: &str);
+    media_update(id: MediaId, update: &MediaUpdate);
 }
 
 impl Js {

@@ -43,6 +43,7 @@ mod images;
 mod incremental;
 mod json;
 mod loader;
+mod media;
 mod options;
 mod page;
 mod past;
@@ -80,6 +81,7 @@ pub use pipeline::{capture, Capture, CaptureError, CaptureOptions, CaptureTiming
 pub use relief::{relieve, relieve_with, Relief, Reliever};
 pub use render::{default_renderer, placeholder_renderer, RenderOutput, Renderer};
 pub use script_host::LayoutCost;
+pub use media::use_sound;
 pub use scripts::{left_behind, ScriptReport, SettleReport, SettleRequest};
 pub use shadow::ScopeCounts;
 pub use stats::{stats_json, ProcessMemory, StatsInput};
