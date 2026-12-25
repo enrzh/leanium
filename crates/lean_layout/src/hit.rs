@@ -865,7 +865,8 @@ impl LayoutResult {
         );
         let turn = self.turn_around(id);
         let first = turn.matrix().apply(Point::new(s.x, s.y));
-        let last = turn.matrix().apply(Point::new(s.w - port.width, s.h - port.height));
+        let last = Point::new(s.w - port.width, s.h - port.height);
+        let last = turn.matrix().apply(last);
         if turn != Turn::None {
             content = Size::new(h, w);
             moves = (moves.1, moves.0);
