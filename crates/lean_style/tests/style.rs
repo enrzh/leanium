@@ -4844,3 +4844,114 @@ fn calc_has_a_limit_of_levels() {
     let p = Page::new(&format!("<div id=a style='width: {long}'>x"));
     assert_ne!(read(&p, "width"), "auto");
 }
+
+#[test]
+fn anchors_and_areas() {
+    let valid = |property: &str, value: &str, want: &str| {
+        let has = check_declaration(property, value);
+        let want = DeclarationCheck::Valid(want.into());
+        assert_eq!(has, want, "{property}: {value}");
+    };
+    let computed = |css: &str, property: &str| property_value(&inline(css), property).unwrap();
+    for (property, initial) in [
+        ("anchor-name", "none"),
+        ("anchor-scope", "none"),
+        ("position-anchor", "normal"),
+        ("position-area", "none"),
+    ] {
+        assert_eq!(computed("", property), initial);
+        valid(property, initial, initial);
+    }
+    for (property, value) in [
+        ("anchor-name", "--Foo, --bar"),
+        ("anchor-scope", "all"),
+        ("anchor-scope", "--a, --b"),
+        ("position-anchor", "auto"),
+        ("position-anchor", "--foo"),
+    ] {
+        valid(property, value, value);
+        assert_eq!(computed(&format!("{property}: {value}"), property), value);
+    }
+    // As written, and computed.
+    for (value, want, own) in [
+        ("left", "left", "left"),
+        ("center center", "center", "center"),
+        ("span-all", "span-all", "span-all"),
+        ("top left", "left top", "left top"),
+        ("top span-all", "top", "top"),
+        ("top center", "center top", "center top"),
+        ("start start", "start", "start"),
+        ("start end", "start end", "start end"),
+        ("start span-all", "start span-all", "block-start"),
+        ("span-all start", "span-all start", "inline-start"),
+        (
+            "inline-end block-start",
+            "block-start inline-end",
+            "start end",
+        ),
+        ("inline-start", "inline-start", "inline-start"),
+        (
+            "self-inline-start center",
+            "center self-inline-start",
+            "center self-start",
+        ),
+        ("left self-y-end", "left self-y-end", "left self-y-end"),
+    ] {
+        valid("position-area", value, want);
+        let css = format!("position-area: {value}");
+        assert_eq!(computed(&css, "position-area"), own, "{value}");
+    }
+    let many = vec!["--a"; 1000].join(",");
+    for (property, value) in [
+        ("anchor-name", "foo"),
+        ("anchor-name", "--foo --bar"),
+        ("anchor-name", &many),
+        ("anchor-scope", "none, --a"),
+        ("position-anchor", "--a, --b"),
+        ("position-area", "none none"),
+        ("position-area", "left right"),
+        ("position-area", "left start"),
+        ("position-area", "start self-end"),
+        ("position-area", "block-start self-inline-end"),
+        ("position-area", "top left top"),
+    ] {
+        let has = check_declaration(property, value);
+        assert_eq!(has, DeclarationCheck::Invalid, "{property}");
+    }
+}
+
+#[test]
+fn areas_on_the_screen() {
+    use AreaSpan::*;
+    let lines = |css: &str| {
+        let s = inline(css);
+        Lines {
+            mode: s.text.writing_mode,
+            direction: s.text.direction,
+        }
+    };
+    let ltr = lines("");
+    let rtl = lines("direction: rtl");
+    let right_left = lines("writing-mode: vertical-rl");
+    let up = lines("writing-mode: sideways-lr");
+    for (value, container, own, want) in [
+        ("none", ltr, ltr, None),
+        ("left", ltr, ltr, Some([Start, All])),
+        ("top", ltr, ltr, Some([All, Start])),
+        ("left", rtl, rtl, Some([Start, All])),
+        ("x-start", rtl, ltr, Some([End, All])),
+        ("self-x-start", rtl, ltr, Some([Start, All])),
+        ("start end", ltr, ltr, Some([End, Start])),
+        ("start end", rtl, ltr, Some([Start, Start])),
+        ("start end", right_left, ltr, Some([End, End])),
+        ("self-start self-end", ltr, right_left, Some([End, End])),
+        ("start", up, ltr, Some([Start, End])),
+        ("span-inline-start", rtl, ltr, Some([ToEnd, All])),
+        ("span-all center", ltr, ltr, Some([Center, All])),
+        ("span-all center", right_left, ltr, Some([All, Center])),
+    ] {
+        let area = inline(&format!("position-area: {value}"));
+        let area = area.extra().position_area;
+        assert_eq!(area.spans(container, own), want, "{value}");
+    }
+}

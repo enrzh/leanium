@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use cssparser::Parser;
 
+use crate::anchor::{self as a, AnchorScope, PositionAnchor, PositionArea};
 use crate::color::ExactColor;
 use crate::easing::Easing;
 use crate::more::{self as x, *};
@@ -797,6 +798,14 @@ longhands! {
         "shape-image-threshold" shape_image_threshold: f32 = 0.0, ShapeImageThreshold, p::opacity;
         /// Which line of an inline block is on the line.
         "baseline-source" baseline_source: BaselineSource = BaselineSource::Auto, BaselineSource, p::baseline_source;
+        /// The names that the box has as an anchor for others; empty is `none`.
+        "anchor-name" anchor_name: List<Rc<str>> = List::EMPTY, AnchorName, a::anchor_name;
+        /// Names of anchors that end at the element.
+        "anchor-scope" anchor_scope: AnchorScope = AnchorScope::None, AnchorScope, a::anchor_scope;
+        /// The anchor of the box where none is named.
+        "position-anchor" position_anchor: PositionAnchor = PositionAnchor::Normal, PositionAnchor, a::position_anchor;
+        /// Where around the anchor the box goes.
+        "position-area" position_area: PositionArea = PositionArea::NONE, PositionArea, a::position_area;
     }
 
     ;
@@ -1254,3 +1263,5 @@ impl ComputedStyle {
 
 // Every declaration has one: what is larger needs a box.
 const _: () = assert!(size_of::<Value>() <= 40);
+// All of them fit into an `IdSet`.
+const _: () = assert!(PropertyId::ALL.len() <= 5 * 64);

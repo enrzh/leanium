@@ -25,6 +25,7 @@
 #[macro_use]
 mod values;
 
+mod anchor;
 mod animate;
 mod attr;
 mod calc;
@@ -69,6 +70,7 @@ mod within;
 mod wpt_values;
 mod zoom;
 
+pub use anchor::{AnchorScope, AreaSpan, Lines, PositionAnchor, PositionArea};
 pub use animate::{
     AnimatedPart, AnimationError, AnimationEvent, AnimationEventKind, AnimationFrame, AnimationId,
     AnimationInfo, AnimationSource, Composited, PlayState, ReplaceState, Tick,

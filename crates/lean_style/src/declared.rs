@@ -577,6 +577,10 @@ fn join_positions(parts: Vec<String>) -> Vec<String> {
 /// The shortest form of shorthands with sides, and the order of those with
 /// parts of different kinds.
 fn shorten(name: &str, mut parts: Vec<String>) -> String {
+    if name == "position-area" {
+        let text = join(&parts);
+        return crate::anchor::area_text(&text).unwrap_or(text);
+    }
     let plain = !parts.iter().any(|p| p == "," || p == "/");
     let sides = matches!(
         name,

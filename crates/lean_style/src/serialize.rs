@@ -609,6 +609,10 @@ pub(crate) fn value_text(style: &ComputedStyle, value: Value) -> Option<String> 
         FontVariationSettings(v) => crate::more::settings_text(&v, false);
         FontLanguageOverride(v) => v.map_or("normal".into(), |v| string(&v));
         HyphenateCharacter(v) => v.map_or("auto".into(), |v| string(&v));
+        AnchorName(v) => crate::anchor::anchor_name_text(&v);
+        AnchorScope(v) => v.to_css();
+        PositionAnchor(v) => v.to_css();
+        PositionArea(v) => v.to_css();
         ViewTransitionName(v) => v.map_or("none".into(), |v| ident(&v));
         Perspective(v) => v.map_or("none".into(), px);
         BackgroundBlendMode(v) => keywords!(v, "normal");
