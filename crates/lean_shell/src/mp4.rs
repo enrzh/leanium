@@ -88,14 +88,32 @@ fn table(data: &[u8], before: usize, width: usize) -> Option<impl Iterator<Item 
     (count <= all.len() / width).then(|| all.chunks_exact(width).take(count))
 }
 
-/// The pictures of a file.
-pub(crate) fn video(file: &[u8]) -> Video {
+/// What the head of a box says: its kind, the bytes of the head, and those of
+/// the whole box, `None` if it goes to the end.
+pub(crate) fn box_head(data: &[u8]) -> Option<([u8; 4], usize, Option<u64>)> {
+    let short = number32(data, 0)?;
+    let kind = data.get(4..8)?.try_into().ok()?;
+    Some(match short {
+        0 => (kind, 8, None),
+        1 => (kind, 16, Some(number(data, 8, 8)?)),
+        n => (kind, 8, Some(n.into())),
+    })
+}
+
+/// The pictures of a file that is all here.
+#[cfg(test)]
+fn video(file: &[u8]) -> Video {
     if file.get(4..8) != Some(&b"ftyp"[..]) {
         return Video::None;
     }
-    let Some(moov) = child(file, b"moov") else {
-        return Video::None;
-    };
+    match child(file, b"moov") {
+        Some(moov) => video_of(moov, file.len()),
+        None => Video::None,
+    }
+}
+
+/// The pictures of a file of `len` bytes, by the content of its `moov` box.
+pub(crate) fn video_of(moov: &[u8], len: usize) -> Video {
     let film = boxes(moov)
         .filter(|b| b.0 == b"trak")
         .find_map(|(_, trak)| {
@@ -109,7 +127,7 @@ pub(crate) fn video(file: &[u8]) -> Video {
     if child(moov, b"mvex").is_some() {
         return Video::Unsupported;
     }
-    match track(media, file.len()) {
+    match track(media, len) {
         Some(track) => Video::Track(Box::new(track)),
         None => Video::Unsupported,
     }

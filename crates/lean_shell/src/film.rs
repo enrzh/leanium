@@ -6,6 +6,13 @@ use std::sync::Arc;
 use lean_sys::video::{Decoder, Picture};
 
 use crate::mp4::{Track, Video};
+use crate::stream::{Stream, PICTURES};
+
+/// Top-level boxes that are looked at, and the bytes of the tables and of one
+/// picture.
+const MAX_BOXES: usize = 4096;
+const MAX_TABLES: usize = 16 << 20;
+const MAX_SAMPLE: usize = 16 << 20;
 
 /// Longer sides are made smaller by the decoder.
 const MAX_SHOWN: u32 = 1920;
@@ -23,7 +30,7 @@ pub(crate) struct Frame {
 }
 
 pub(crate) struct Film {
-    bytes: Arc<Vec<u8>>,
+    source: Arc<Stream>,
     track: Box<Track>,
     decoder: Decoder,
     /// The sample that is decoded next.
@@ -38,11 +45,13 @@ pub(crate) struct Film {
 impl Film {
     /// The film of a file, `None` if it has none. An error is what cannot be
     /// shown.
-    pub fn open(bytes: &Arc<Vec<u8>>) -> Result<Option<Film>, ()> {
-        let track = match crate::mp4::video(bytes) {
-            Video::None => return Ok(None),
-            Video::Unsupported => return Err(()),
-            Video::Track(track) => track,
+    pub fn open(source: &Arc<Stream>) -> Result<Option<Film>, ()> {
+        let found = tables(source);
+        if !matches!(found, Ok(Some(_))) {
+            source.release(PICTURES);
+        }
+        let Some(track) = found? else {
+            return Ok(None);
         };
         let long = track.width.max(track.height).max(1);
         let fit = |side: u32| match long > MAX_SHOWN {
@@ -60,7 +69,7 @@ impl Film {
         )
         .ok_or(())?;
         Ok(Some(Film {
-            bytes: bytes.clone(),
+            source: source.clone(),
             track,
             decoder,
             next: 0,
@@ -102,11 +111,10 @@ impl Film {
                 break;
             }
             self.next += 1;
-            let data = sample
-                .offset
-                .checked_add(sample.size)
-                .and_then(|end| self.bytes.get(sample.offset..end));
-            if let Some(picture) = data.and_then(|data| self.decoder.decode(data)) {
+            let data = (sample.size <= MAX_SAMPLE)
+                .then(|| self.source.exact(PICTURES, sample.offset, sample.size))
+                .flatten();
+            if let Some(picture) = data.and_then(|data| self.decoder.decode(&data)) {
                 self.waiting.push((sample.shown, picture));
                 self.prune(time);
             }
@@ -128,6 +136,12 @@ impl Film {
         })
     }
 
+    /// Bytes that one second takes, about.
+    pub fn rate(&self) -> f64 {
+        let bytes: usize = self.track.samples.iter().map(|s| s.size).sum();
+        bytes as f64 / self.track.duration.max(0.1)
+    }
+
     /// Drops what has been overtaken.
     fn prune(&mut self, time: f64) {
         let due = self
@@ -140,5 +154,68 @@ impl Film {
         if self.waiting.len() > MAX_WAITING {
             self.waiting.remove(0);
         }
+    }
+}
+
+/// Where a top-level box is: its kind, its start, the bytes of its head and of
+/// all of it.
+struct Place {
+    kind: [u8; 4],
+    at: usize,
+    head: usize,
+    size: usize,
+}
+
+/// The top-level boxes of the file. Only their heads are read.
+fn places(source: &Stream) -> impl Iterator<Item = Place> + '_ {
+    let len = source.len().unwrap_or(0);
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        if at >= len {
+            return None;
+        }
+        let mut bytes = [0; 16];
+        let n = source.read(PICTURES, at, &mut bytes).min(bytes.len());
+        let (kind, head, size) = crate::mp4::box_head(&bytes[..n])?;
+        let size = size.map_or(len - at, |s| usize::try_from(s).unwrap_or(usize::MAX));
+        let place = Place {
+            kind,
+            at,
+            head,
+            size: size.min(len - at),
+        };
+        if size < head {
+            return None;
+        }
+        at = at.saturating_add(size);
+        Some(place)
+    })
+    .take(MAX_BOXES)
+}
+
+fn body(source: &Stream, place: &Place) -> Result<Vec<u8>, ()> {
+    if place.size > MAX_TABLES || place.size < place.head {
+        return Err(());
+    }
+    let at = place.at.saturating_add(place.head);
+    source
+        .exact(PICTURES, at, place.size - place.head)
+        .ok_or(())
+}
+
+/// The pictures of the file, `None` if it has none.
+fn tables(source: &Stream) -> Result<Option<Box<Track>>, ()> {
+    let len = source.len().ok_or(())?;
+    let mut boxes = places(source);
+    if boxes.next().is_none_or(|first| &first.kind != b"ftyp") {
+        return Ok(None);
+    }
+    let Some(moov) = boxes.find(|b| &b.kind == b"moov") else {
+        return Ok(None);
+    };
+    match crate::mp4::video_of(&body(source, &moov)?, len) {
+        Video::None => Ok(None),
+        Video::Unsupported => Err(()),
+        Video::Track(track) => Ok(Some(track)),
     }
 }

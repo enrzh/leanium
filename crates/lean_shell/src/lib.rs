@@ -59,6 +59,7 @@ mod relief;
 mod render;
 mod scan;
 mod script_host;
+mod stream;
 mod scripts;
 pub mod security;
 pub mod session;
