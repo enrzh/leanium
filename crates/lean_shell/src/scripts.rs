@@ -801,7 +801,7 @@ impl Driver {
 
     fn script_failed(&mut self, error: &JsError) {
         self.report.out_of_memory |= error.kind == JsErrorKind::OutOfMemory;
-        let new = self.services.borrow_mut().count_error(&error.message);
+        let new = self.services.borrow_mut().count_error(error);
         if new && self.opts.scripts.console {
             eprintln!("leanium: script error: {error}");
         }

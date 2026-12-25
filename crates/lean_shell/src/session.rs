@@ -1177,6 +1177,7 @@ impl<'a> PageSession<'a> {
         let page = ScriptContext { security: security.clone(), cookies };
         let mut services = Services::new(page, opts.image_decoded_budget);
         services.dialogs = opts.dialogs.clone();
+        services.gone = cancel.clone();
         if let Some(drawn) = drawn {
             services.canvases = drawn;
         }

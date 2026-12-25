@@ -16,7 +16,7 @@ use lean_js::{ChosenFile, Databases, FrameInit, HostArg, ImageRequest, ImageStat
 use lean_net::Profile;
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchMode, FetchOptions, FetchRequest,
-    JsError, JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, Waker,
+    JsError, JsErrorKind, JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, Waker,
     WorkerRequest, WorkerScriptKind, TopLayerKind, TrustedTypes, UserState, WriteOutcome,
 };
 use lean_layout::{BoxIndex, LayoutResult, Size, Updated};
@@ -36,7 +36,7 @@ use crate::web_storage::{WebStorage, Whose};
 use crate::frames::{blank, Asker, BlankOrigin, Goal, Step, Whom};
 use crate::session::files::Chosen;
 use crate::session::forms::{self, Submission};
-use crate::session::Navigation;
+use crate::session::{Cancel, Navigation};
 use crate::frames::{windows, Frames, Place};
 use crate::images::{self, body_of, font_job, Asset, Tried};
 use crate::incremental::Look;
@@ -214,6 +214,8 @@ pub(crate) struct Services {
     pub code: Option<SiteCode>,
     /// Where the databases of the page are.
     pub profile: Option<Profile>,
+    /// Set when nobody wants the page any more, which stops its scripts.
+    pub gone: Cancel,
     pub exceptions: usize,
     /// Uncaught errors by message, with counts.
     pub messages: HashMap<String, usize>,
@@ -574,6 +576,7 @@ impl Services {
             group: BroadcastGroup::default(),
             code: None,
             profile: None,
+            gone: Cancel::default(),
             exceptions: 0,
             messages: HashMap::new(),
             layouts: 0,
@@ -971,7 +974,12 @@ impl Services {
     }
 
     /// Counts an error. Returns whether it is new.
-    pub fn count_error(&mut self, message: &str) -> bool {
+    pub fn count_error(&mut self, error: &JsError) -> bool {
+        // The end of the page stops what runs, which is no fault of the script.
+        if error.kind == JsErrorKind::Terminated && self.gone.is_cancelled() {
+            return false;
+        }
+        let message = error.message.as_str();
         self.exceptions += 1;
         if let Some(n) = self.messages.get_mut(message) {
             *n += 1;
@@ -1596,7 +1604,7 @@ impl JsHost for ShellHost {
     }
 
     fn uncaught(&mut self, error: &JsError) {
-        let new = self.services.borrow_mut().count_error(&error.message);
+        let new = self.services.borrow_mut().count_error(error);
         if self.console && new {
             eprintln!("leanium: script error: {error}");
             if let Some(stack) = Some(&error.stack).filter(|s| !s.is_empty()) {
