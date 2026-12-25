@@ -1487,6 +1487,12 @@ impl Browser {
         }
         // The user, or the page, is on the way elsewhere.
         self.dismiss_dialog(index);
+        // The address bar shows this while the page loads. As the parser writes
+        // it, a host is punycode, and no letter looks like another one.
+        let mut to = to;
+        if let Ok(url) = lean_style::Url::parse(&to.url) {
+            to.url = url.into();
+        }
         let viewport = self.viewport();
         let visible = index == self.active;
         let Some(t) = self.tabs.get_mut(index) else {

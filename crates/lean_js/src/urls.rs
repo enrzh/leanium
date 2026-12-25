@@ -352,6 +352,21 @@ mod tests {
     }
 
     #[test]
+    fn international_hosts() {
+        for (host, wanted) in [
+            ("fa\u{df}.de", Some("xn--fa-hia.de")),
+            ("B\u{fc}cher.de", Some("xn--bcher-kva.de")),
+            ("gOoGle.com", Some("google.com")),
+            ("a\u{ad}b", Some("ab")),
+            ("xn--a.\u{df}", None),
+            ("\u{200d}.example", None),
+        ] {
+            let url = parse(&format!("https://{host}/x"), None);
+            assert_eq!(url.as_ref().and_then(Url::host_str), wanted, "{host:?}");
+        }
+    }
+
+    #[test]
     fn a_query_is_written_in_the_encoding_of_the_document() {
         let base = Url::parse("https://a.test/d/").unwrap();
         let to = |href, encoding| String::from(join_in(Some(&base), href, encoding).unwrap());

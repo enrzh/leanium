@@ -144,6 +144,14 @@ mod tests {
     }
 
     #[test]
+    fn a_host_is_shown_in_punycode() {
+        // The first letter is Cyrillic.
+        for input in ["\u{430}pple.com", "https://\u{430}pple.com/", "%D0%B0pple.com"] {
+            assert_eq!(interpret(input, SEARCH).as_deref(), Some("https://xn--pple-43d.com/"), "{input}");
+        }
+    }
+
+    #[test]
     fn links() {
         let web = Url::parse("https://a.test/dir/page").unwrap();
         assert_eq!(
