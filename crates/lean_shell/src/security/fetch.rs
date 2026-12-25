@@ -220,6 +220,11 @@ impl SubresourceResponse {
         self.response.body.len()
     }
 
+    /// Where it came from after redirects. Not for script either.
+    pub(crate) fn final_url(&self) -> &str {
+        &self.response.final_url
+    }
+
     /// The whole response, for the engine's own use (drawing, running). Must
     /// not be handed to script; that is what [`filtered`](Self::filtered) is for.
     pub fn into_internal(self) -> Response {
@@ -383,7 +388,7 @@ fn run(
     let options: FetchOptions = options.unwrap_or_default();
     let request = &request;
     if broker::installed() && matches!(request.url.scheme(), "http" | "https") {
-        return broker::through(page, request, &options, id, (timeout, max_bytes), sink);
+        return broker::through(client, page, request, &options, id, (timeout, max_bytes), sink);
     }
     let cache_mode = match options.cache {
         FetchCache::Default => page.cache_mode(),

@@ -1275,7 +1275,7 @@ impl Driver {
             let blob = if known { self.js.blob(&url) } else { None };
             let services = &mut *self.services.borrow_mut();
             let store = services.canvases.borrow().images.clone();
-            let image = blob.and_then(|b| images::add(&store, images::Body { bytes: b.bytes, readable: true }).ok());
+            let image = blob.and_then(|b| images::add(&store, images::Body { bytes: b.bytes, readable: true, site: None }).ok());
             services.pictures.landed(&url, image);
         }
         let services = &mut *self.services.borrow_mut();

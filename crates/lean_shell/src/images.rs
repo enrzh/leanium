@@ -22,7 +22,7 @@ use crate::page::{LoadedImage, LoadedImages, PendingFont, ResourceError, Resourc
 use crate::pictures::{is_lazy, key_of, url_of};
 use crate::places::Places;
 use crate::pool::{Fetcher, Job, Wake};
-use crate::security::{Credentials, Destination, PageSecurity, RequestMode, SubresourceRequest, SubresourceResponse, Tainting};
+use crate::security::{Credentials, Destination, Origin, PageSecurity, RequestMode, SubresourceRequest, SubresourceResponse, Tainting};
 use crate::shadow::{around, below};
 use crate::svg::without_fragment;
 use crate::urls::{parse_srcset, resolve_url, select_candidate, slot_width, Candidate, Descriptor};
@@ -137,6 +137,9 @@ pub(crate) struct Body {
     pub bytes: Vec<u8>,
     /// Whether script may see them; see [`Tainting`].
     pub readable: bool,
+    /// For a picture from the web: the site of the page and its own, see
+    /// [`ImageStore::add_of`].
+    pub site: Option<String>,
 }
 
 /// Fetches images and fonts and hands over their contents, fonts unpacked.
@@ -149,7 +152,7 @@ pub(crate) fn body_of(response: SubresourceResponse) -> Result<Body, String> {
     if !(200..300).contains(&response.status) {
         return Err(format!("HTTP {}", response.status));
     }
-    Ok(Body { bytes: response.body, readable })
+    Ok(Body { bytes: response.body, readable, site: None })
 }
 
 /// The same for a picture, which counts whatever the status says: servers have
@@ -165,7 +168,7 @@ fn picture_of(response: SubresourceResponse) -> Result<Body, String> {
     if !(200..300).contains(&response.status) && !is_picture {
         return Err(format!("HTTP {}", response.status));
     }
-    Ok(Body { bytes: response.body, readable })
+    Ok(Body { bytes: response.body, readable, site: None })
 }
 
 /// See [`AssetFetcher`].
@@ -176,11 +179,20 @@ pub(crate) fn asset_fetcher(
     workers: usize,
     wake: &Wake,
 ) -> AssetFetcher {
-    Fetcher::with(client, page, budget, workers, wake, |job, response| {
-        let mut body = match job.request.destination {
-            Destination::Image => picture_of(response),
-            _ => body_of(response),
+    Fetcher::with(client, page, budget, workers, wake, |job, page, response| {
+        let picture = job.request.destination == Destination::Image;
+        // Where it comes from in the end, not where it was asked for.
+        let site = match job.request.url.scheme() {
+            "http" | "https" if picture => {
+                Url::parse(response.final_url()).ok().map(|u| format!("{}|{}", page.cache_site(), Origin::of(&u).site()))
+            }
+            _ => None,
+        };
+        let mut body = match picture {
+            true => picture_of(response),
+            false => body_of(response),
         }?;
+        body.site = site;
         if job.request.destination == Destination::Font {
             body.bytes = unpack_font(body.bytes).map_err(|e| e.to_string())?;
         }
@@ -365,7 +377,7 @@ pub(crate) fn blobs(
         if has(&key) || !page.allows_blob(&Url::parse(url).ok()?, what) {
             return None;
         }
-        let image = add(store, Body { bytes: js.blob(url)?.bytes, readable: true }).ok()?;
+        let image = add(store, Body { bytes: js.blob(url)?.bytes, readable: true, site: None }).ok()?;
         Some((key, image))
     };
     urls.into_iter().filter_map(find).collect()
@@ -540,7 +552,7 @@ pub(crate) fn load_images(
                 Known::No => false,
                 Known::Here(result) => {
                     *in_flight += 1;
-                    here.push_back((asset, result.map(|bytes| Body { bytes, readable: false })));
+                    here.push_back((asset, result.map(|bytes| Body { bytes, readable: false, site: None })));
                     return;
                 }
             },
@@ -600,7 +612,7 @@ pub(crate) fn load_images(
         };
         let (asset, result) = match asset {
             Asset::EarlyFont(url) => match early_fonts.arrived(&url, result.map(|b| b.bytes)) {
-                Some((rule, source, result)) => (Asset::Font { rule, source, url }, result.map(|bytes| Body { bytes, readable: false })),
+                Some((rule, source, result)) => (Asset::Font { rule, source, url }, result.map(|bytes| Body { bytes, readable: false, site: None })),
                 None => continue,
             },
             Asset::Image(url) if was_early && !wanted.contains(&url) => {
@@ -659,7 +671,7 @@ pub(crate) fn load_images(
 /// Registers a picture.
 pub(crate) fn add(store: &ImageStore, body: Body) -> Result<LoadedImage, String> {
     let (bytes, readable) = (body.bytes.len(), body.readable);
-    let id = store.add(Arc::<[u8]>::from(body.bytes)).map_err(|e| match e {
+    let id = store.add_of(Arc::<[u8]>::from(body.bytes), body.site.as_deref()).map_err(|e| match e {
         ImageError::Unsupported(why) => format!("unsupported image: {why}"),
         e => e.to_string(),
     })?;

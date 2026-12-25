@@ -8,13 +8,13 @@ use crate::isobmff;
 use crate::shrink::Scale;
 use lean_sys::PageVec;
 
-pub(crate) fn read(data: &[u8], scale: Scale) -> Option<Pixels> {
+pub(crate) fn read(data: &[u8], scale: Scale, site: Option<&str>) -> Option<Pixels> {
     let header = isobmff::avif(data)?;
     let (width, height) = (scale.of(header.size.0), scale.of(header.size.1));
     // The planes of the decoder, at the size of the file, and what it turns
     // them into.
     let _live = Live::new(cost(header.size, scale, header.coded.saturating_mul(6))?);
-    let all = lean_decode::decode_avif(data, width, height, header.coded)?;
+    let all = lean_decode::decode_avif(data, width, height, header.coded, site)?;
     let columns = scale.columns(width);
     if columns == (0..width) {
         return Some(Pixels { cut: None, width, height, data: all });

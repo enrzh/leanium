@@ -169,6 +169,8 @@ pub(crate) struct Entry {
     fonts: Option<Arc<SvgFonts>>,
     /// The frames of an animated GIF, PNG or WebP.
     animation: Option<Arc<FrameIndex>>,
+    /// See [`ImageStore::add_of`].
+    site: Option<Arc<str>>,
 }
 
 impl Entry {
@@ -185,6 +187,7 @@ impl Entry {
             vector: None,
             fonts: None,
             animation: None,
+            site: None,
         }
     }
 }
@@ -228,7 +231,7 @@ enum Form {
 impl Form {
     fn make(&self, file: &[u8], entry: &Entry) -> Option<Pixels> {
         match self {
-            Form::Reduced(scale) => decode::decode(file, *scale),
+            Form::Reduced(scale) => decode::decode_of(file, *scale, entry.site.as_deref()),
             Form::Drawing(request) => svg::rasterize(file, request, entry.fonts.as_deref()),
         }
     }
@@ -446,6 +449,14 @@ impl ImageStore {
     /// SVG documents are drawn at the size they are painted at, so they stay
     /// sharp at any scale. Text in them needs [`load_svg_fonts`](Self::load_svg_fonts).
     pub fn add(&self, encoded: impl Into<Arc<[u8]>>) -> Result<ImageId, ImageError> {
+        self.add_of(encoded, None)
+    }
+
+    /// The same for a file of a known site: `site` names it together with the
+    /// site of the page that shows it. Pictures that the system decodes, in
+    /// processes of their own, only share one with others that have the same
+    /// name here, and with none if they have no name.
+    pub fn add_of(&self, encoded: impl Into<Arc<[u8]>>, site: Option<&str>) -> Result<ImageId, ImageError> {
         let encoded = encoded.into();
         if svg::looks_like_svg(&encoded) {
             return self.add_svg(encoded);
@@ -456,7 +467,7 @@ impl ImageStore {
             .filter(|i| (i.width, i.height) == (width, height))
             .map(Arc::new);
         let inner = &mut *self.inner.borrow_mut();
-        Ok(inner.insert(Entry { animation, ..Entry::new(Source::File(encoded), width, height) }))
+        Ok(inner.insert(Entry { animation, site: site.map(Arc::from), ..Entry::new(Source::File(encoded), width, height) }))
     }
 
     fn add_svg(&self, encoded: Arc<[u8]>) -> Result<ImageId, ImageError> {

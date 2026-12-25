@@ -191,6 +191,11 @@ fn swaps_axes(o: Orientation) -> bool {
 /// Decodes to premultiplied RGBA in sRGB. Blocks while too much is decoded on
 /// other threads.
 pub(crate) fn decode(data: &[u8], scale: Scale) -> Option<Pixels> {
+    decode_of(data, scale, None)
+}
+
+/// The same for a picture of a known site, see [`ImageStore::add_of`](crate::ImageStore::add_of).
+pub(crate) fn decode_of(data: &[u8], scale: Scale, site: Option<&str>) -> Option<Pixels> {
     size(data).ok()?;
     let (mut pixels, profile, exif) = match format(data)? {
         Format::Jpeg => read_jpeg(data, scale)?,
@@ -198,7 +203,7 @@ pub(crate) fn decode(data: &[u8], scale: Scale) -> Option<Pixels> {
         Format::Gif => (read_gif(data, scale)?, None, None),
         Format::WebP => read_webp(data, scale)?,
         // Turned and in sRGB already.
-        Format::Avif => (avif::read(data, scale)?, None, None),
+        Format::Avif => (avif::read(data, scale, site)?, None, None),
     };
     if let Some(profile) = profile {
         to_srgb(&mut pixels.data, &profile);
@@ -206,7 +211,7 @@ pub(crate) fn decode(data: &[u8], scale: Scale) -> Option<Pixels> {
     match exif.as_deref().and_then(Orientation::from_exif_chunk) {
         None | Some(Orientation::NoTransforms) => Some(pixels),
         // Its columns are others.
-        Some(_) if pixels.cut.is_some() => decode(data, scale.whole()),
+        Some(_) if pixels.cut.is_some() => decode_of(data, scale.whole(), site),
         Some(o) => Some(turn(&pixels, o)),
     }
 }

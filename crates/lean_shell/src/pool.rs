@@ -79,7 +79,7 @@ impl<T: Send + 'static, R: Send + 'static> Fetcher<T, R> {
         budget: &Arc<Budget>,
         workers: usize,
         wake: &Wake,
-        prepare: fn(&Job, SubresourceResponse) -> Result<R, String>,
+        prepare: fn(&Job, &PageSecurity, SubresourceResponse) -> Result<R, String>,
     ) -> Self {
         let (jobs, queue) = mpsc::channel::<(T, Job, Arc<PageSecurity>)>();
         let (tx, results) = mpsc::channel();
@@ -98,7 +98,7 @@ impl<T: Send + 'static, R: Send + 'static> Fetcher<T, R> {
                 if over.load(Ordering::Relaxed) {
                     break;
                 }
-                let result = fetch_one(&client, &page, &job, &budget).and_then(|r| prepare(&job, r));
+                let result = fetch_one(&client, &page, &job, &budget).and_then(|r| prepare(&job, &page, r));
                 busy.fetch_sub(1, Ordering::Relaxed);
                 if tx.send((tag, result)).is_err() {
                     break;

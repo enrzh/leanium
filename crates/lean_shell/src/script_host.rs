@@ -1249,7 +1249,7 @@ impl ShellHost {
         let at = Asks { doc, cx: &self.cx, base: &|| page.base(doc), src: pictures::plain(doc, node, &request.url) };
         // One that is forbidden is as if it were broken.
         let blob = request.blob.filter(|_| Url::parse(&request.url).is_ok_and(|u| page.allows_blob(&u, Destination::Image)));
-        let blob = blob.map(|b| images::Body { bytes: b.bytes, readable: true });
+        let blob = blob.map(|b| images::Body { bytes: b.bytes, readable: true, site: None });
         services.pictures.load(&at, node, blob, &self.canvases.borrow().images)
     }
 
