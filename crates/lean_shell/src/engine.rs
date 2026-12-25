@@ -189,7 +189,7 @@ pass! { on_or_default:
     top_layer() -> Vec<(NodeId, TopLayerKind)>;
     take_mutations() -> Mutations;
     take_resource_requests() -> Vec<ResourceRequest>;
-    take_module_requests() -> Vec<String>;
+    take_module_requests() -> Vec<lean_js::ModuleRequest>;
     script_text(node: NodeId) -> String;
     blob(url: &str) -> Option<BlobData>;
     is_module_ready(script: &ModuleScript) -> bool;

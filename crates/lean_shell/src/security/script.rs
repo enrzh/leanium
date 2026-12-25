@@ -121,6 +121,7 @@ impl PageSecurity {
             WorkerScriptKind::Module => (Destination::Worker, RequestMode::SameOrigin, credentials),
             WorkerScriptKind::Import => (Destination::WorkerImport, RequestMode::NoCors, Credentials::SameOrigin),
             WorkerScriptKind::ModuleImport => (Destination::WorkerImport, RequestMode::Cors, credentials),
+            WorkerScriptKind::JsonImport => (Destination::Connect, RequestMode::Cors, credentials),
         };
         SubresourceRequest { mode, credentials, parser_inserted: false, ..SubresourceRequest::new(url, destination) }
     }
@@ -170,7 +171,7 @@ impl PageSecurity {
     /// of `eval`, which script sees itself and often only tries out.
     pub(crate) fn allows_content(&self, check: &ContentCheck) -> bool {
         let inline = |kind, what| self.allows_inline(kind, check.nonce, check.text, what);
-        let script_url = || {
+        let url_for = |used| {
             let Ok(url) = Url::parse(check.text) else { return false };
             let subject = CspSubject {
                 nonce: check.nonce,
@@ -178,12 +179,13 @@ impl PageSecurity {
                 parser_inserted: check.parser_inserted,
                 ..CspSubject::default()
             };
-            let result = self.check_url(CspUse::Script, &url, subject);
+            let result = self.check_url(used, &url, subject);
             if let Err(why) = &result {
                 self.warn(format!("{}: {why}", super::page::short(check.text)));
             }
             result.is_ok()
         };
+        let script_url = || url_for(CspUse::Script);
         let compiles = |blocked: &str, allows: fn(&Policy) -> bool| {
             let mut allowed = true;
             for policy in self.policies().iter().filter(|p| !allows(p)) {
@@ -215,6 +217,8 @@ impl PageSecurity {
                 }
                 allowed
             }
+            ContentKind::JsonUrl => url_for(CspUse::Connect),
+            ContentKind::StyleUrl => url_for(CspUse::Style),
             ContentKind::Handler => inline(CspUse::ScriptAttribute, "an inline event handler"),
             ContentKind::JavascriptUrl => inline(CspUse::JavascriptUrl, "a javascript: URL"),
             ContentKind::Style => inline(CspUse::Style, "an inline style sheet"),
@@ -294,6 +298,20 @@ impl PageSecurity {
             return Err(format!("the type is {:?}, which is no script", super::page::short(&blob.mime)));
         }
         Ok(encoding_rs::UTF_8.decode(&blob.bytes).0.into_owned())
+    }
+
+    /// The type and text of a `blob:` that a module wants as data.
+    pub(crate) fn data_of_blob(
+        &self,
+        url: &Url,
+        destination: Destination,
+        blob: impl FnOnce() -> Option<BlobData>,
+    ) -> Result<(String, String), String> {
+        let used = if destination == Destination::Style { CspUse::Style } else { CspUse::Connect };
+        self.check_url(used, url, CspSubject::default())?;
+        let blob = blob().ok_or("there is no such blob")?;
+        let text = encoding_rs::UTF_8.decode_with_bom_removal(&blob.bytes).0.into_owned();
+        Ok((blob.mime, text))
     }
 
     /// Completes a request with what script said about it. Returns its number
