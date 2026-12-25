@@ -335,6 +335,8 @@ struct Frame {
     exact: Option<Box<Exact>>,
     /// It is a keyword that is kept as a number.
     word: bool,
+    /// See [`sides_of`].
+    sides: u8,
 }
 
 /// The keyframes of one property.
@@ -369,8 +371,8 @@ impl Frame {
         self.value == other.value
             && self.easing == other.easing
             && self.exact == other.exact
-            && (self.composite, self.modern, self.word)
-                == (other.composite, other.modern, other.word)
+            && (self.composite, self.modern, self.word, self.sides)
+                == (other.composite, other.modern, other.word, other.sides)
     }
 
     fn bytes(&self) -> usize {
@@ -785,6 +787,31 @@ fn is_word(prop: &Prop, style: &ComputedStyle) -> bool {
         Prop::Long(P::RowGap) => style.rare.row_gap_normal,
         Prop::Long(P::ColumnGap) => style.rare.column_gap_normal,
         _ => false,
+    }
+}
+
+/// The bits of `flow_sides` that are about `float` or `clear`.
+fn side_bits(id: P) -> u8 {
+    match id {
+        P::Float => 3,
+        P::Clear => 12,
+        _ => 0,
+    }
+}
+
+/// For `float` and `clear`: whether it was written as a side of the text.
+fn sides_of(prop: &Prop, style: &ComputedStyle) -> u8 {
+    match prop {
+        Prop::Long(id) => style.rare.flow_sides & side_bits(*id),
+        Prop::Custom(_) => 0,
+    }
+}
+
+/// After a value was set by an animation: the same for it.
+fn put_sides(style: &mut ComputedStyle, id: P, sides: u8) {
+    let new = style.rare.flow_sides & !side_bits(id) | sides;
+    if new != style.rare.flow_sides {
+        style.set(&Value::FlowSides(new));
     }
 }
 
@@ -1679,6 +1706,25 @@ fn fold(
     value.unwrap_or_else(|| stack.prop.of(base))
 }
 
+/// What [`sides_of`] is for the value that [`fold`] gives. There is nothing
+/// between two sides, so it is always the one of a keyframe or of `base`.
+fn fold_sides(all: &[Option<Animation>], list: &[u32], stack: &Stack, base: &ComputedStyle) -> u8 {
+    if !matches!(stack.prop, Prop::Long(P::Float | P::Clear)) {
+        return 0;
+    }
+    let own = stack.by.iter().rev().find_map(|(n, k)| {
+        let a = all.get(*list.get(*n as usize)? as usize)?.as_ref()?;
+        let (track, p) = (a.tracks.as_ref()?.get(*k as usize)?, a.moment.progress?);
+        let (x, y) = track.segment(p);
+        let frame = match track.way(p, (x, y)) {
+            Some(t) if t >= 0.5 => &track.frames[y],
+            _ => &track.frames[x],
+        };
+        frame.value.as_ref().map(|_| frame.sides)
+    });
+    own.unwrap_or_else(|| sides_of(&stack.prop, base))
+}
+
 /// The same for a colour, with what scripts read.
 fn fold_color(
     all: &[Option<Animation>],
@@ -2121,7 +2167,8 @@ impl Styler {
             }
             stop(all);
             let [from, to] = exacts;
-            let frame = |at, value, exact| Frame {
+            let sides = [sides_of(&prop, &live), sides_of(&prop, new)];
+            let frame = |at, value, exact, sides| Frame {
                 at,
                 easing: easing.clone(),
                 composite: Composite::Replace,
@@ -2129,11 +2176,15 @@ impl Styler {
                 modern,
                 exact,
                 word,
+                sides,
             };
             all.waiting |= self.between_frames;
             let track = Track {
                 prop: prop.clone(),
-                frames: vec![frame(0.0, start, from), frame(1.0, end.clone(), to)],
+                frames: vec![
+                    frame(0.0, start, from, sides[0]),
+                    frame(1.0, end.clone(), to, sides[1]),
+                ],
                 skipped: List::EMPTY,
             };
             let mut share = Share::new(&all.budget);
@@ -2422,6 +2473,7 @@ impl Styler {
                     modern: is_modern(&prop, &c.style),
                     exact: exact_of(&prop, &c.style).map(Box::new),
                     word: is_word(&prop, &c.style),
+                    sides: sides_of(&prop, &c.style),
                 };
                 if !share.try_add(frame.bytes()) {
                     return Tracks::refused(budget, budget.0.get() - share.bytes);
@@ -2475,6 +2527,7 @@ impl Styler {
                 modern: false,
                 exact: None,
                 word: false,
+                sides: 0,
             };
             if t.frames.first().is_none_or(|f| f.at > 0.0) {
                 t.frames.insert(0, below(0.0));
@@ -2625,6 +2678,8 @@ impl Styler {
                     let v = snapped(v, self.pixel_ratio);
                     style.set(&v);
                     color::put(&mut style, &v, exact);
+                    let sides = fold_sides(list_all, &t.animations, s, &again);
+                    put_sides(&mut style, *id, sides);
                 }
             }
         }
@@ -2927,6 +2982,11 @@ impl StyleMap {
                     }
                     if exact.is_some() || !same {
                         color::put(Rc::make_mut(style), &v, exact);
+                    }
+                    let sides = fold_sides(list, &t.animations, s, &base);
+                    if sides != sides_of(&s.prop, style) {
+                        put_sides(Rc::make_mut(style), id, sides);
+                        differs = true;
                     }
                 }
             }
@@ -3637,6 +3697,9 @@ impl StyleMap {
                         let mut own = base.map_or_else(Default::default, |b| (**b).clone());
                         own.set(&v);
                         color::put(&mut own, &v, f.exact.as_deref().copied());
+                        if f.value.is_some() {
+                            put_sides(&mut own, *id, f.sides);
+                        }
                         crate::serialize::property_value(&own, id.name())
                             .map(|v| format!("{}: {v};", id.name()))
                     }
@@ -3719,6 +3782,8 @@ impl StyleMap {
                 (Prop::Long(id), Val::Long(v)) => {
                     let mut own = (**style).clone();
                     own.set(&v);
+                    let sides = fold_sides(&all.all, &t.animations, &below, base);
+                    put_sides(&mut own, *id, sides);
                     if let Some(text) = crate::serialize::property_value(&own, id.name()) {
                         out.push((id.name().into(), text));
                     }

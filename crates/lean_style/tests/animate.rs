@@ -1938,3 +1938,30 @@ fn a_clock_that_lags_does_not_go_back_before_the_start() {
     p.tick(12.0);
     assert_eq!(p.map.animation(&p.cx, id).unwrap().current_time, Some(50.0));
 }
+
+#[test]
+fn an_animated_float_says_what_the_keyframe_says() {
+    let mut p = Page::new(
+        "<style>@keyframes side { from, to { float: right; clear: left } }
+         @keyframes text { from { float: left; clear: both } to { float: inline-end; clear: inline-start } }
+         @keyframes last { to { float: right } }
+         p { animation: 1s linear } #a { float: inline-start; clear: inline-end; animation-name: side }
+         #b { float: left; animation-name: text } #c { float: inline-start; animation-name: last }</style>
+         <p id=a>x<p id=b>x<p id=c>x",
+    );
+    let both = |p: &Page, id: &str| p.get(id, "float") + " " + &p.get(id, "clear");
+    p.tick(250.0);
+    assert_eq!(p.style("a").layout.float, Float::Right);
+    assert_eq!(both(&p, "a"), "right left");
+    assert_eq!(both(&p, "b"), "left both");
+    // Of this one there is only an end.
+    assert_eq!(both(&p, "c"), "inline-start none");
+    p.tick(750.0);
+    assert_eq!(p.style("b").layout.float, Float::Right);
+    assert_eq!(both(&p, "b"), "inline-end inline-start");
+    assert_eq!(both(&p, "c"), "right none");
+    p.tick(1100.0);
+    assert_eq!(both(&p, "a"), "inline-start inline-end");
+    assert_eq!(both(&p, "b"), "left none");
+    assert_eq!(both(&p, "c"), "inline-start none");
+}
