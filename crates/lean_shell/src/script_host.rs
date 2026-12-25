@@ -1329,11 +1329,8 @@ impl JsHost for ShellHost {
     }
 
     fn media_open(&mut self, view: &DomView, request: MediaRequest) -> bool {
-        // Films have no players yet.
-        if view.document.tag(request.element) == Some(lean_dom::atoms::VIDEO) {
-            return false;
-        }
-        self.services.borrow_mut().media.push(MediaOrder::Open(request));
+        let film = view.document.tag(request.element) == Some(lean_dom::atoms::VIDEO);
+        self.services.borrow_mut().media.push(MediaOrder::Open(request, film));
         true
     }
 

@@ -488,6 +488,10 @@ fn run(
             req.headers.push(("Origin".into(), origin.clone()));
         }
         req.headers.extend(referer.map(|r| ("Referer".into(), r)));
+        // Ranges count the bytes of the file, not of a packed form of it.
+        if request.destination == Destination::Media {
+            req.headers.push(("Accept-Encoding".into(), "identity".into()));
+        }
         req.body.clone_from(&body);
         req.redirects = RedirectMode::Manual;
         req.cookies = match (include, cross_site) {

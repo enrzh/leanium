@@ -84,6 +84,35 @@ impl Canvases {
         self.nodes.retain(|_, c| *c != id.0);
     }
 
+    // ----- pictures of players, see `media.rs` -----
+
+    /// The number of the canvas of a player; those of script count from one.
+    fn film(player: u32) -> u32 {
+        player | 1 << 30
+    }
+
+    /// A `<video>` shows this picture from now on.
+    pub fn show_film(&mut self, node: NodeId, player: u32, frame: &crate::film::Frame) {
+        let surface = Self::film(player);
+        let (width, height) = (frame.width, frame.height);
+        if self.nodes.get(&node) != Some(&surface) {
+            self.store.open(surface, width, height, &self.images);
+            self.store.set_hidden(surface, self.hidden);
+            self.nodes.insert(node, surface);
+            self.shown.push(node);
+        }
+        self.store.write(surface, [0, 0, width, height], &frame.pixels);
+        self.drawn = true;
+    }
+
+    /// The player is gone, and its picture with it.
+    pub fn close_film(&mut self, player: u32) {
+        let surface = Self::film(player);
+        self.shown.extend(self.nodes.iter().filter(|(_, c)| **c == surface).map(|(n, _)| *n));
+        self.store.close(surface, &self.images);
+        self.nodes.retain(|_, c| *c != surface);
+    }
+
     // ----- pictures of frames, see `frames.rs` -----
 
     /// An `<iframe>` shows this from now on. For the layout it has an image of
@@ -189,6 +218,11 @@ impl Canvases {
         let id = self.store.image(*self.nodes.get(&node)?)?;
         if doc.tag(node) == Some(a::IFRAME) {
             return Some(ResolvedImage { id, size: Size { width: 300.0, height: 150.0 } });
+        }
+        if doc.tag(node) == Some(a::VIDEO) {
+            // The size of the film, not that of the attributes.
+            let (width, height) = self.images.size(id)?;
+            return Some(ResolvedImage { id, size: Size { width: width as f32, height: height as f32 } });
         }
         let side = |name, default| {
             let value = doc.attr(node, name).and_then(|v| v.trim().parse::<f32>().ok());

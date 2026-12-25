@@ -7,6 +7,7 @@
 //! - [`OsPressure`] reads the OS memory-pressure signal and the footprint.
 //! - [`PressureWatch`] calls back when that signal changes.
 //! - [`audio`] decodes and plays sound with the system.
+//! - [`video`] decodes H.264 pictures with the system.
 //! - [`PageVec`] and [`PageString`] are growable arrays that own whole pages
 //!   and unmap them when dropped.
 //! - [`Freeze`] and [`Frozen`] pack those arrays while a document is not used.
@@ -44,6 +45,7 @@ mod pressure;
 #[cfg(target_os = "macos")]
 mod surface;
 mod thread_clock;
+pub mod video;
 mod watch;
 pub use crash::{close_inherited, current_job, keep_crashes_quiet, same_job, tell_crashes, Crash, Job, CRASH_RECORD, KEY};
 #[cfg(target_os = "macos")]
