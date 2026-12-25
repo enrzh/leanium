@@ -414,10 +414,10 @@ impl Batch {
 }
 
 /// Queues a task for what an interrupt has cut off in the current document. A
-/// page that is [lost](Heap::lost) never gets to it, and would be asked for ever.
+/// page whose [heap is full](crate::state::Heap::is_full) gets no such task.
 pub(crate) fn put_off(scope: &v8::Isolate) {
     let shared = ffi::shared(scope);
-    if !shared.heap.lost.get() && !shared.ended() && !shared.put_off.replace(true) {
+    if !shared.heap.is_full() && !shared.ended() && !shared.put_off.replace(true) {
         shared.mail.push(Mail::Rest);
     }
 }
@@ -438,8 +438,7 @@ pub(crate) fn run_frame(scope: &mut v8::PinScope, time: f64) {
         if batch.is_cut(scope) {
             let q = &mut *shared.queues.borrow_mut();
             let left = std::mem::take(&mut q.running_frames);
-            // A lost page would ask for frames for ever.
-            if !shared.heap.lost.get() {
+            if !shared.heap.is_full() {
                 q.frames.splice(0..0, left);
             }
             break;
@@ -504,7 +503,13 @@ pub(crate) fn checkpoint(scope: &mut v8::PinScope) {
         });
         if batch.is_cut(scope) {
             frames::each(scope, |scope| {
-                if waits_for_checkpoint(ffi::shared(scope)) {
+                let shared = ffi::shared(scope);
+                if shared.heap.is_full() {
+                    shared.state.borrow_mut().slot_signals.clear();
+                    let queues = &mut *shared.queues.borrow_mut();
+                    queues.rejections.clear();
+                    queues.rejected.clear();
+                } else if waits_for_checkpoint(shared) {
                     put_off(scope);
                 }
             });

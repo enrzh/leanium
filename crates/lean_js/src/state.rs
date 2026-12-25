@@ -173,6 +173,13 @@ impl Heap {
         let alarm = Alarm { buffer_refused, ..Alarm::default() };
         Heap { alarm, ..Heap::default() }
     }
+
+    /// Whether script has filled the heap in this task, or the page is
+    /// [lost](Heap::lost). What is left of the task is dropped then and not put
+    /// off, as each callback could fill the heap once more.
+    pub fn is_full(&self) -> bool {
+        self.lost.get() || self.out_of_memory.get().is_some()
+    }
 }
 
 impl Deref for Heap {

@@ -653,7 +653,7 @@ pub(crate) fn settle_dynamic(scope: &mut v8::PinScope) {
     for d in waiting {
         if batch.is_cut(scope) {
             // The others have a task of their own.
-            shared.modules.borrow_mut().dynamic_ready = !shared.heap.lost.get();
+            shared.modules.borrow_mut().dynamic_ready = !shared.heap.is_full();
             left.push(d);
             continue;
         }

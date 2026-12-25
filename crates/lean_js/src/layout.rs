@@ -522,8 +522,7 @@ fn tell<T>(
 
 /// An interrupt came: the observers that are left are told the next time.
 fn tell_later(shared: &Shared, left: impl Iterator<Item = (u32, HashSet<NodeId>)>) {
-    // A page that is lost never hears of them.
-    if !shared.heap.lost.get() {
+    if !shared.heap.is_full() {
         let layout = &mut shared.state.borrow_mut().layout;
         left.for_each(|(id, nodes)| layout.forget_reports(id, &nodes));
         layout.ask_again();
