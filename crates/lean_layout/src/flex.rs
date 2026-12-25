@@ -50,6 +50,14 @@ pub const MAX_AREAS: usize = 2_000;
 /// What the tracks of all grids that are kept may take together, more or less:
 /// see [`Container::keep`].
 const MAX_KEPT: usize = if cfg!(test) { 400_000 } else { 4_000_000 };
+/// The most tracks, and names of lines, of a grid together with all grids
+/// around it. All of them are in memory while the innermost one is laid out,
+/// with some 200 bytes each. A hundred grids in each other can have
+/// [`MAX_TRACKS`]. Those further inside are laid out as if they were blocks.
+const MAX_NESTED: usize = if cfg!(test) { 100_000 } else { 1_000_000 };
+/// Grids with fewer tracks do not count: there are no more than 512 in each
+/// other.
+const FEW_TRACKS: usize = 1_000;
 /// Lines of more items than this are not balanced. `taffy` needs 4 bytes for
 /// each item times each line, which are at most 36 MB then.
 const MAX_BALANCED: usize = 3_000;
@@ -538,6 +546,43 @@ fn track(t: &TrackSize, basis: Option<f32>) -> TrackSizingFunction {
             },
         },
     }
+}
+
+/// A flex or grid container together with all those around it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Nested {
+    /// Tracks and names, or a little more than there really are.
+    tracks: usize,
+}
+
+/// The most tracks and names that a template can have.
+fn most_tracks(list: &[GridTrack]) -> usize {
+    let (mut tracks, mut names) = (0usize, 0usize);
+    for t in list {
+        match t {
+            GridTrack::Size(_) => tracks += 1,
+            GridTrack::LineNames(n) => names += n.len(),
+            // It has those of the grid around, which can be as many.
+            GridTrack::Subgrid => tracks += MAX_TRACKS,
+            GridTrack::Repeat(count, l) => {
+                let (mut sizes, mut named) = (0, 0);
+                for t in l.iter() {
+                    match t {
+                        GridTrack::Size(_) => sizes += 1,
+                        GridTrack::LineNames(n) => named += n.len(),
+                        _ => {}
+                    }
+                }
+                let times = match count {
+                    GridRepeat::Count(n) => (*n).min(MAX_LINE as u16) as usize,
+                    _ => MAX_TRACKS / sizes.max(1) + 1,
+                };
+                tracks += sizes * times;
+                names += named * times;
+            }
+        }
+    }
+    tracks.min(MAX_TRACKS) + names.min(MAX_NAMES)
 }
 
 /// Adds names to those of a line, as long as there are some `left`.
@@ -1783,6 +1828,71 @@ impl<'a> Engine<'a> {
             || items.iter().map(rows).fold(0, u32::saturating_add) > MAX_ROWS
     }
 
+    /// About how many tracks and names a grid has at most, whatever its size.
+    fn tracks_of(&self, id: u32, items: &[u32]) -> usize {
+        let r = &self.st(id).rare;
+        let areas = r.grid_template_areas.as_ref().map_or(0, |a| {
+            (a.rows as usize + a.columns as usize).min(2 * MAX_TRACKS)
+                + a.areas.len().min(MAX_AREAS)
+        });
+        // Tracks that there are only because items are in them, which can be
+        // on both sides.
+        let (mut line, mut spans) = (0, 0);
+        for &c in items {
+            let r = &self.st(c).rare;
+            for l in [
+                &r.grid_row_start,
+                &r.grid_row_end,
+                &r.grid_column_start,
+                &r.grid_column_end,
+            ] {
+                match l {
+                    GridLine::Auto => {}
+                    GridLine::Line(n) | GridLine::Named(_, n) => line = line.max(n.unsigned_abs()),
+                    GridLine::Span(n) | GridLine::SpanNamed(_, n) => {
+                        spans += (*n).min(MAX_LINE as u32) as usize
+                    }
+                }
+            }
+        }
+        most_tracks(&r.grid_template_rows)
+            + most_tracks(&r.grid_template_columns)
+            + areas
+            + 4 * line.min(MAX_LINE as u32) as usize
+            + (spans + items.len()).min(MAX_ROWS as usize)
+    }
+
+    /// Adds up what is in [`Nested`] for a container and those around it. This
+    /// is the same however layout got there.
+    fn nested(&mut self, id: u32) -> Nested {
+        let (mut way, mut at, mut sum) = (Vec::new(), id, Nested::default());
+        while at != NONE {
+            let b = self.t.b(at);
+            if matches!(b.kind, Kind::Flex | Kind::Grid) {
+                if let Some(known) = self.nested.get(&at) {
+                    sum = *known;
+                    break;
+                }
+                way.push(at);
+            }
+            at = b.parent;
+        }
+        for c in way.into_iter().rev() {
+            if self.t.b(c).kind == Kind::Grid {
+                sum.tracks += self.tracks_of(c, &self.flex_items(c));
+            }
+            self.nested.insert(c, sum);
+        }
+        sum
+    }
+
+    /// Whether a grid cannot be laid out as one: `taffy` cannot number its
+    /// tracks, or they are too many together with those around.
+    fn no_grid(&mut self, id: u32, items: &[u32]) -> bool {
+        self.huge(items)
+            || self.tracks_of(id, items) >= FEW_TRACKS && self.nested(id).tracks > MAX_NESTED
+    }
+
     /// Lays out the content of a flex or grid container of width `w`.
     pub fn layout_flex(
         &mut self,
@@ -1849,7 +1959,9 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        if grid && self.huge(&list) {
+        if grid && self.no_grid(id, &list) {
+            // They are for this one.
+            (self.open, self.loose) = (false, false);
             let mut fl = crate::flow::Flow::new(e.top());
             self.flow_inside(id, &mut fl, 0.0, e.left(), cw, ch, full);
             fl.settle();
@@ -2184,7 +2296,7 @@ impl<'a> Engine<'a> {
             list.retain(|c| !self.collapsed(*c));
         }
         if self.t.b(id).kind == Kind::Grid {
-            if self.huge(&list) {
+            if self.no_grid(id, &list) {
                 let mut out = (0.0f32, 0.0f32);
                 for c in list {
                     let (a, z) = self.contribution(c);

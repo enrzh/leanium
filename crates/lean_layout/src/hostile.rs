@@ -618,3 +618,29 @@ fn many_staircases_of_rowspans() {
     assert_eq!((p.rect("b").x, p.rect("c").x), (0.0, 0.0));
     assert_eq!(p.rect("c").y, 2_699.0);
 }
+
+/// The tracks of all grids around are in memory while the innermost one is laid
+/// out.
+#[test]
+fn very_many_tracks_in_nested_grids() {
+    let nest = |n: usize, style: &str| {
+        let open = format!("<div style='display:grid;{style}'>").repeat(n);
+        let p = page(&format!("{open}<b id=x style='width:5px;height:7px'></b>"));
+        assert_eq!(
+            (p.rect("x").width, p.rect("x").height),
+            (5.0, 7.0),
+            "{style}"
+        );
+        p.out.tree.grids.len()
+    };
+    // There is less room in tests.
+    let many = "1px ".repeat(10);
+    assert_eq!(
+        nest(30, &format!("grid-template-columns:repeat(1000,{many})")),
+        9
+    );
+    assert_eq!(nest(30, "grid-template-rows:repeat(auto-fill,9px)"), 9);
+    assert_eq!(nest(30, "grid-row:900/901"), 28);
+    // Few tracks do not count.
+    assert_eq!(nest(200, "grid-template-columns:repeat(500,auto)"), 200);
+}
