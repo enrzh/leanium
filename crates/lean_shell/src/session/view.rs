@@ -884,6 +884,13 @@ impl JsHost for LiveHost {
         self.view.borrow_mut().with_web(None, |web, styles, cx| web.drop(styles, cx, id));
     }
 
+    fn is_skipped(&mut self, dom: &DomView, node: NodeId) -> bool {
+        self.update(dom, true);
+        let v = self.view.borrow();
+        let (Some(styles), Some(layout)) = (&v.styles, &v.layout) else { return false };
+        layout.skipped_by(dom.document, styles, node).is_some_and(|(_, how)| how == ContentVisibility::Auto)
+    }
+
     fn layout_rect(&mut self, dom: &DomView, node: NodeId) -> Option<[f64; 4]> {
         self.reveal(dom, node);
         self.ask(dom, |p| p.bounds(node))

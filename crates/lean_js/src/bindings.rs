@@ -903,7 +903,7 @@ const ABOUT_A_NODE: &[&str] = &[
     "chosenFiles", "filesSet", "frameDocument", "globalOf", "nodeKind", "submitForm",
     // Layout and media
     "computed", "imageSize", "imageSource", "list", "offset", "offsetParent", "offsetSize", "playing", "rect", "scrollBox",
-    "scrollIntoView", "scrollTo", "setTop", "start",
+    "scrollIntoView", "scrollTo", "setTop", "skipped", "start",
 ];
 
 /// What [`crate::frames::routed`] finds with a function that has nothing to do

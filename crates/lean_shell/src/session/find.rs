@@ -959,8 +959,10 @@ impl PageSession<'_> {
         if self.is_mapped() || self.is_outdated() {
             return None;
         }
-        let moved = s.area.as_ref().is_some_and(|a| a.geometry != self.place().0);
-        Some(if moved { s.area_at.max(now) } else { now })
+        // A page that keeps moving things is looked at once in a while. Where the
+        // user has scrolled to is looked at at once.
+        let waits = s.area.as_ref().is_some_and(|a| a.geometry != self.place().0 && a.covers(a.geometry, self.scroll(), self.height()));
+        Some(if waits { s.area_at.max(now) } else { now })
     }
 
     /// Asks the other thread for matches, if there are to be others, and marks.
