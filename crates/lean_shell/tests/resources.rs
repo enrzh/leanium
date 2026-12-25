@@ -864,3 +864,23 @@ fn lazy_pictures_in_boxes_that_scroll() {
         });
     }
 }
+
+/// In a box that is scaled, scrolling moves what is in it as much more.
+#[test]
+fn a_box_that_is_scaled_scrolls_by_more() {
+    let body = "<!doctype html><style>body{margin:0}</style>
+        <div id=box style='width:100px;height:100px;overflow:scroll;transform:scale(2);transform-origin:0 0'>
+        <div style='height:10000px'></div><img id=i loading=lazy src=/deep.png width=5 height=5 style='display:block'></div>
+        <div id=turned style='width:100px;height:100px;overflow:scroll;transform:rotate(90deg)'><div id=t style='width:300px;height:10px'></div></div>";
+    let server = Server::start(vec![route("/p.html", "text/html", format!("{body}<script>0</script>")), route("/deep.png", "image/png", png(5, 5))]);
+    open(&Arc::new(Client::new(Default::default())), server.url("/p.html"), |p| {
+        let at = "(() => { const r = i.getBoundingClientRect(); return [r.x, r.y, r.width].join() })()";
+        assert_eq!((p.eval(at).as_str(), server.hits("/deep.png")), ("0,20000,10", 0));
+        assert_eq!(p.eval("box.scrollTop = 1e7; box.scrollTop").as_str(), "9905");
+        assert_eq!(p.eval(at), "0,190,10");
+        p.until("the picture", |_| server.hits("/deep.png") == 1);
+        // Turned to the right, what is scrolled to the left goes up.
+        let y = "Math.round(t.getBoundingClientRect().y - turned.getBoundingClientRect().y)";
+        assert_eq!((p.eval(y), p.eval("turned.scrollLeft = 50; 0"), p.eval(y)), ("0".into(), "0".into(), "-50".into()));
+    });
+}
