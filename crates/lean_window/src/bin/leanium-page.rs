@@ -322,7 +322,8 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
         }
     }));
     // Timers come after the first picture: a script may open a dialog, and then
-    // nothing is painted before that is answered.
+    // nothing is painted before that is answered. One that a script opens while the
+    // document is read comes before any picture, as in a page without a process.
     session.refresh();
     let mut page = Page {
         session,
@@ -411,6 +412,8 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
                 page.tell(is_brief(later.front()))?;
                 let area = page.session.find_link(&text).map(|r| [r.x, r.y, r.width, r.height]);
                 send(port, number, Up::Link(area))?;
+                // It is done only now.
+                page.answered = None;
             }
             Some((_, Down::Open(_) | Down::Data(_))) => return Err("a second document".into()),
             // Taken by the reading thread.

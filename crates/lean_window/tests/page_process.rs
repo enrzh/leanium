@@ -57,6 +57,32 @@ fn a_page_is_shown_from_its_own_process() {
     let _ = (std::fs::remove_file(&file), std::fs::remove_file(&shot));
 }
 
+/// The page is loaded although a script waits for the user.
+#[test]
+fn an_early_dialog_does_not_hold_up_the_page() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            while lines.next().is_some_and(|l| l.is_ok_and(|l| !l.is_empty())) {}
+            let body = "<title>page</title><p>text</p><script>setTimeout(() => { alert('early'); document.title = 'answered' }, 200)</script>";
+            let head = "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: text/html";
+            let _ = write!(stream, "{head}\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+        }
+    });
+    let file = std::env::temp_dir().join(format!("lean_window-early-{}.txt", std::process::id()));
+    std::fs::write(&file, format!("open {url}\nexpect-dialog early\nwait-loaded\nexpect-title page\ndialog accept\nwait-idle\nexpect-title answered\nquit\n")).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_leanium-window"))
+        .args(["--offscreen", "--page-processes", "--local-only", "--size", "640x480", "--script"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&file);
+    let errors = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && !errors.contains("is given up"), "{:?}: {errors}", out.status);
+}
+
 /// The browser alone sees where a script is redirected to. It refuses a place that
 /// only the `<meta>` of the page forbids.
 #[test]

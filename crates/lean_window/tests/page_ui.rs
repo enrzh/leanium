@@ -260,9 +260,10 @@ fn a_script_waits_for_each_answer() {
     t.titled("true,n,false");
 }
 
-/// Two colours: that of the first layout, and that of the one when the button is down.
-const BEHIND: &str = "<title>-</title><style>body { background: #123456; height: 300px } button { display: block; width: 200px; height: 100px }</style>
-<button onmousedown='document.body.style.background = `#654321`' onclick='alert(`pressed`)'>x</button>
+/// The strip has another colour once the button is down. The page itself is white, and
+/// so is a row that is missing.
+const BEHIND: &str = "<title>-</title><style>#s { position: absolute; left: 0; top: 200px; width: 50px; height: 120px; background: #123456 } button { display: block; width: 200px; height: 100px }</style>
+<button onmousedown='s.style.background = `#654321`' onclick='alert(`pressed`)'>x</button><div id=s></div>
 <script>setTimeout(() => alert('early'), 300)</script>";
 
 #[test]
@@ -270,7 +271,7 @@ fn the_page_is_seen_behind_a_dialog() {
     let (at, _) = serve(&[("/behind", BEHIND)]);
     let mut t = Bench::new("behind");
     t.b.navigate(&format!("{at}/behind"), Instant::now());
-    // Near the lower left corner, beside the dialog.
+    // In the strip, beside the dialog.
     let color = |t: &Bench| t.pixels[(290 + HEIGHT as usize) * SIZE.0 as usize + 5] & 0xff_ffff;
     // The window may be darker behind the dialog, but the channels keep their order.
     let ordered = |c: u32, up: bool| {
