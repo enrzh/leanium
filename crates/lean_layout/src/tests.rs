@@ -2031,6 +2031,34 @@ fn column_fill_and_height() {
 }
 
 #[test]
+fn an_empty_block_is_cut_between_columns() {
+    let p = page(&format!(
+        "{COLUMNS}<div class=c id=c><div id=a style='height:90px;background:green'></div></div>"
+    ));
+    assert_eq!(p.rect("c").height, 30.0);
+    p.at("a", [0.0, 0.0, 100.0, 30.0]);
+    // The other two thirds of it are painted by the box around.
+    assert_eq!(p.fills().iter().filter(|c| **c == (0, 128, 0)).count(), 3);
+}
+
+#[test]
+fn flex_boxes_and_tables_are_cut_in_columns() {
+    let kids = "<div id=a class=h></div><div id=b class=h></div><div id=d class=h></div>";
+    let p = page(&format!(
+        "{COLUMNS}<div class=c><div style='display:flex;flex-direction:column'>{kids}</div></div>"
+    ));
+    p.at("b", [100.0, 0.0, 100.0, 30.0]);
+    p.at("d", [200.0, 0.0, 100.0, 30.0]);
+    let p = page(&format!(
+        "{COLUMNS}<div class=c><table style='width:100%;border-spacing:0'>
+         <tr id=a style='height:30px'><td></td></tr><tr id=b style='height:30px'><td></td></tr>
+         <tr id=d style='height:30px'><td></td></tr></table></div>"
+    ));
+    assert_eq!(p.rect("b").x, 100.0);
+    assert_eq!(p.rect("d").y, 0.0);
+}
+
+#[test]
 fn column_span_all() {
     for (open, close) in [("", ""), ("<section>", "</section>")] {
         let p = page(&format!(

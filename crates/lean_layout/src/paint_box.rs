@@ -307,7 +307,7 @@ impl Painter<'_> {
         }
         self.border(id, r, corners, &e);
         if b.kind == Kind::Block && crate::update::has_columns(st) {
-            self.column_rules(id, r, &e);
+            self.columned(id, r, &e);
         }
     }
 
@@ -325,63 +325,6 @@ impl Painter<'_> {
                 blank
             }
             None => false,
-        }
-    }
-
-    /// The lines between columns.
-    fn column_rules(&mut self, id: u32, r: Rect, e: &Edges) {
-        let st = self.st(id);
-        let v = &st.rare;
-        let c = color(v.column_rule_color, st);
-        let side = border_side(v.column_rule_width, v.column_rule_style, c, 3);
-        if side.width <= 0.0 || side.color.a == 0 || r.height <= e.y() {
-            return;
-        }
-        let cw = r.width - e.x();
-        let (n, w, gap) = crate::columns::columns(st, cw);
-        // Only between columns that have something in them.
-        let reach = |t: &Tree, k: u32| match t.b(k).has(INLINE_KIDS) {
-            true => {
-                t.lines_of(k)
-                    .iter()
-                    .flat_map(|l| {
-                        let all = t.frags_of(l);
-                        all.iter().map(|f| f.x)
-                    })
-                    .fold(0.0, f32::max)
-                    + t.b(k).x
-            }
-            false => t.b(k).x,
-        };
-        let mut last = 0.0f32;
-        let mut stack = vec![(id, 0.0)];
-        while let Some((at, x)) = stack.pop() {
-            let own = if at == id { 0.0 } else { x + self.t.b(at).x };
-            last = last.max(own).max(own - self.t.b(at).x + reach(self.t, at));
-            if !self.t.b(at).has(INLINE_KIDS) && stack.len() < 1000 {
-                stack.extend(self.t.children(at).map(|k| (k, own)));
-            }
-        }
-        for i in 1..n {
-            let x = e.left() + i as f32 * (w + gap) - gap / 2.0;
-            if x > last {
-                break;
-            }
-            self.list.border(Border {
-                rect: Rect::new(
-                    r.x + x - side.width / 2.0,
-                    r.y + e.top(),
-                    side.width,
-                    r.height - e.y(),
-                ),
-                radii: CornerRadii::ZERO,
-                sides: [
-                    BorderSide::new(0.0, side.color, side.style),
-                    BorderSide::new(0.0, side.color, side.style),
-                    BorderSide::new(0.0, side.color, side.style),
-                    side,
-                ],
-            });
         }
     }
 
@@ -732,7 +675,7 @@ pub fn place(p: &Position2D, dx: f32, dy: f32) -> (f32, f32) {
     (f(&p.x, dx), f(&p.y, dy))
 }
 
-fn border_side(width: f32, style: BorderStyle, c: Color, side: u8) -> BorderSide {
+pub fn border_side(width: f32, style: BorderStyle, c: Color, side: u8) -> BorderSide {
     let dark = side == 0 || side == 3;
     let (line, c) = match style {
         BorderStyle::None | BorderStyle::Hidden => {
