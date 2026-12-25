@@ -91,7 +91,8 @@ fn preconnect_parks_connections_that_requests_then_use() {
     let c = Arc::new(Client::new(no_cache()));
     c.preconnect_many(&srv.url("/anything?x=1#f"), 3);
     wait_until("3 preconnections", || c.stats().preconnects_ready == 3);
-    assert_eq!(srv.conns(), 3);
+    // The system connects before the server has accepted.
+    wait_until("the server to accept them", || srv.conns() == 3);
     assert_eq!(srv.hits(), 0, "preconnect must not send a request");
     assert_eq!(c.parked_connections(), 3);
     // Asking again for the same warm count opens nothing more.
