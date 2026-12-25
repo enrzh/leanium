@@ -396,7 +396,7 @@ pub fn build(mode: JsMode) -> Result<Vec<u8>, JsError> {
     next(Some(Rehearsal::Done(rehearse(mode)?)));
     let refused = Arc::new(AtomicBool::new(false));
     let params = v8::CreateParams::default()
-        .array_buffer_allocator(ffi::limited_allocator(64 << 20, refused.clone()));
+        .array_buffer_allocator(ffi::limited_allocator(ffi::BufferBudget::new(64 << 20, refused.clone())));
     let mut isolate = v8::Isolate::snapshot_creator(Some(Cow::Borrowed(refs)), Some(params));
     let shared = runtime::new_shared(
         &crate::JsConfig::default(),
