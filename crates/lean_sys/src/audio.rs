@@ -129,14 +129,22 @@ mod mac {
         reserved: u32,
     }
 
-    /// An `AudioBufferList` with one buffer.
+    /// `AudioBuffer`
+    #[allow(dead_code)] // Read by the system.
+    #[repr(C)]
+    struct Buffer {
+        channels: u32,
+        size: u32,
+        data: *mut c_void,
+    }
+
+    /// An `AudioBufferList` with one buffer. The buffer is a struct of its own
+    /// so that it begins where C puts it, after padding.
     #[allow(dead_code)] // Read by the system.
     #[repr(C)]
     struct BufferList {
         count: u32,
-        channels: u32,
-        size: u32,
-        data: *mut c_void,
+        buffers: [Buffer; 1],
     }
 
     /// `AudioQueueBuffer`
@@ -411,9 +419,11 @@ mod mac {
             }
             let mut list = BufferList {
                 count: 1,
-                channels: self.channels,
-                size: frames * self.channels * 2,
-                data: into.as_mut_ptr().cast(),
+                buffers: [Buffer {
+                    channels: self.channels,
+                    size: frames * self.channels * 2,
+                    data: into.as_mut_ptr().cast(),
+                }],
             };
             // SAFETY: the list names `size` bytes, which are within `into`.
             if unsafe { (self.api.read)(self.ext, &mut frames, &mut list) } != 0 {
@@ -611,6 +621,26 @@ mod mac {
                 }
                 drop(Box::from_raw(self.shared));
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod layouts {
+        use super::*;
+        use std::mem::{offset_of, size_of};
+
+        /// As the headers of the SDK have them on a machine of 64 bits.
+        #[test]
+        fn structs_are_those_of_c() {
+            assert_eq!(offset_of!(BufferList, buffers), 8);
+            assert_eq!(offset_of!(Buffer, size), 4);
+            assert_eq!(offset_of!(Buffer, data), 8);
+            assert_eq!(size_of::<BufferList>(), 24);
+            assert_eq!(size_of::<Format>(), 40);
+            assert_eq!(offset_of!(QueueBuffer, data), 8);
+            assert_eq!(offset_of!(QueueBuffer, size), 16);
+            assert_eq!(offset_of!(QueueBuffer, descriptions_count), 48);
+            assert_eq!(size_of::<QueueBuffer>(), 56);
         }
     }
 }
