@@ -12,6 +12,7 @@
 //! - [`Freeze`] and [`Frozen`] pack those arrays while a document is not used.
 //! - [`fallback_font`] asks the font service of the system.
 //! - [`decode_avif`] lets the system read an AVIF picture; only on macOS.
+//! - [`confine_page`] fences in a process that works on a page (provisional).
 //! - [`reduces_motion`] asks whether the user wants less motion.
 //! - [`tell_crashes`] sends a [`Crash`] through a pipe before a signal ends the
 //!   process, with the [`Job`] of the thread.
@@ -36,6 +37,7 @@ pub mod audio;
 mod crash;
 #[cfg(target_os = "macos")]
 mod escape;
+mod fence;
 mod fonts;
 mod frozen;
 mod handles;
@@ -55,6 +57,7 @@ pub use alone::{start_alone, Process};
 pub use crash::{close_inherited, current_job, keep_crashes_quiet, same_job, tell_crashes, Crash, Job, CRASH_RECORD, KEY};
 #[cfg(target_os = "macos")]
 pub use escape::{watch_escape, EscapeWatch};
+pub use fence::confine_page;
 pub use fonts::{fallback_font, font_families};
 pub use frozen::{Arena, Freeze, Frozen, FrozenArenas, ThawError};
 pub use handles::{receive_with_handles, send_with_handles, MAX_HANDLES};
