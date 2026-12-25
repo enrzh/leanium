@@ -97,6 +97,10 @@ impl Painter<'_> {
         let half = (thickness * 2.0).max(1.0);
         // Bounds the work for absurdly long runs.
         let steps = (width / half).ceil().min(20_000.0) as u32;
+        if !self.budget.lines(steps as usize) {
+            let r = Rect::new(x, y - thickness / 2.0, width, thickness);
+            return self.fill_box(r, CornerRadii::ZERO, color);
+        }
         let mut path = PathBuilder::new();
         path.move_to(x, y);
         for i in 0..steps {
@@ -202,10 +206,12 @@ impl Painter<'_> {
             // Corners reach out by the miter limit at most.
             let around = Rect::new(at.x, at.y, 0.0, 0.0).inflate(run.size * 2.0 + run.stroke * 2.0);
             let seen = self.ts.map_rect(&around).round_out().intersect(&self.clip.rect);
-            if seen.is_empty() || !(at.x.is_finite() && at.y.is_finite()) || font.has_bitmap(g.id) {
+            if seen.is_empty() || self.budget.lines == 0 || !(at.x.is_finite() && at.y.is_finite()) || font.has_bitmap(g.id) {
                 continue;
             }
-            if let Some(path) = font.glyph_path(g.id, run.size) {
+            // A line has two sides.
+            let path = font.glyph_path(g.id, run.size);
+            if let Some(path) = path.filter(|p| self.budget.lines(2 * p.len())) {
                 let place = self.ts.concat(&Affine::translate(at.x, at.y));
                 self.stroke(&path, &stroke, color, &place);
             }

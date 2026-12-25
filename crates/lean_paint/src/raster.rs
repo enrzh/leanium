@@ -64,6 +64,59 @@ const STRIP: i32 = 256;
 /// Largest blur, as the standard deviation in device pixels.
 pub(crate) const MAX_SIGMA: f32 = 250.0;
 
+/// Lines (and curves) of dashes, waves, outlines, clip paths and glyphs that
+/// are too large for the cache, for each region: some seconds if all of them
+/// are as high as it. A letter has about 30, and a long text a few 100,000.
+const MAX_LINES: u64 = 1 << 22;
+/// Work of groups, filters and shadows in pixels times their cost, for each
+/// region: 500 blurs of a megapixel.
+const MAX_WORK: u64 = 1 << 33;
+/// Pixels that groups in each other may hold, 1 GB.
+const MAX_HELD: u64 = 1 << 28;
+
+/// What the painting of a region may still take. Every number in it is chosen
+/// by the page, and so are their products. Afterwards the rest is painted in
+/// a simpler way: lines without dashes, groups without effects.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Budget {
+    lines: u64,
+    work: u64,
+    /// What groups hold now.
+    held: u64,
+}
+
+impl Budget {
+    fn new(region: &IRect) -> Self {
+        // More for a picture of a whole page, which is many tiles at once.
+        let times = 1 + (pixels_in(region) >> 22);
+        Self {
+            lines: MAX_LINES * times,
+            work: MAX_WORK * times,
+            held: 0,
+        }
+    }
+
+    /// Whether so many lines can be drawn. If not, there will be no more.
+    fn lines(&mut self, count: usize) -> bool {
+        spend(&mut self.lines, count as u64)
+    }
+
+    /// The same for work on the pixels of an area.
+    fn work(&mut self, area: &IRect, cost: u64) -> bool {
+        spend(&mut self.work, pixels_in(area).saturating_mul(cost))
+    }
+}
+
+fn spend(left: &mut u64, amount: u64) -> bool {
+    let rest = left.checked_sub(amount);
+    *left = rest.unwrap_or(0);
+    rest.is_some()
+}
+
+fn pixels_in(area: &IRect) -> u64 {
+    u64::from(area.width()) * u64::from(area.height())
+}
+
 /// Paints a list into a new `width` x `height` pixmap.
 ///
 /// `width` and `height` are in device pixels; `scale` is device pixels per
@@ -108,15 +161,29 @@ pub(crate) fn paint(
     background: Color,
     region: DeviceRect,
 ) -> Result<Pixmap, RenderError> {
-    if !(scale.is_finite() && scale > 0.0) {
-        return Err(RenderError::BadScale);
-    }
     let rect = IRect {
         l: region.x,
         t: region.y,
         r: region.x.saturating_add_unsigned(region.width),
         b: region.y.saturating_add_unsigned(region.height),
     };
+    let (picture, _) = paint_within(list, images, fonts, scale, background, rect, Budget::new(&rect))?;
+    Ok(picture)
+}
+
+/// The same with a budget, and with what is left of it.
+fn paint_within(
+    list: &DisplayList,
+    images: &dyn Images,
+    fonts: &dyn Fonts,
+    scale: f32,
+    background: Color,
+    rect: IRect,
+    budget: Budget,
+) -> Result<(Pixmap, Budget), RenderError> {
+    if !(scale.is_finite() && scale > 0.0) {
+        return Err(RenderError::BadScale);
+    }
     let ts = Affine::scale(scale, scale);
     let (whole, beyond) = with_backdrops(list, ts, rect);
     let mut surface = Surface::new(whole).ok_or(RenderError::BadSize)?;
@@ -139,6 +206,7 @@ pub(crate) fn paint(
         beyond,
         blurred: None,
         depth: 0,
+        budget,
     };
     // Groups are as large as what is visible of them, so a tall picture is
     // painted in strips. Backdrops may need what is in other strips.
@@ -162,10 +230,12 @@ pub(crate) fn paint(
         top = bottom;
     }
     scratch::put_scanner(painter.scanner);
+    let budget = painter.budget;
     if whole == rect {
-        return Ok(painter.surface.pixmap);
+        return Ok((painter.surface.pixmap, budget));
     }
-    painter.surface.cut(&rect).ok_or(RenderError::BadSize)
+    let picture = painter.surface.cut(&rect).ok_or(RenderError::BadSize)?;
+    Ok((picture, budget))
 }
 
 /// Encodes a pixmap as PNG. Fully opaque images are written without alpha.
@@ -243,6 +313,7 @@ struct Painter<'a> {
     blurred: Option<(BlurKey, Rc<Blurred>)>,
     /// How many lists this one is nested in.
     depth: usize,
+    budget: Budget,
 }
 
 /// The region with what gets into it through blurred backdrops: boxes that
@@ -719,8 +790,10 @@ impl Painter<'_> {
                     beyond: if n.list.has_backdrops() { self.beyond } else { 0 },
                     blurred: self.blurred.take(),
                     depth: self.depth + 1,
+                    budget: self.budget,
                 };
                 painter.run();
+                self.budget = painter.budget;
                 self.scanner = painter.scanner;
                 self.blurred = painter.blurred;
                 surface = Some(painter.surface);
@@ -767,6 +840,12 @@ impl Painter<'_> {
         self.clip.rect = self.clip.rect.intersect(&path.bounds(&self.ts));
         let area = self.clip.rect;
         if area.is_empty() {
+            return;
+        }
+        // Several parts are put together row by row.
+        let points = path.parts.iter().map(|p| p.path.points.len() + 256);
+        if !self.budget.lines(points.sum()) {
+            self.clip = Clip::new(IRect::EMPTY);
             return;
         }
         let outer = self.clip.mask.as_deref();
@@ -1136,13 +1215,20 @@ impl Painter<'_> {
     }
 
     fn stroke(&mut self, path: &Path, stroke: &Stroke, color: Color, ts: &Affine) {
+        // Corners reach out by the miter limit at most.
+        let (b, around) = (path.bounds(), stroke.width * stroke.miter_limit.max(2.0));
+        let b = Rect::from_edges(b.left(), b.top(), b.right(), b.bottom()).inflate(around);
+        if ts.map_rect(&b).round_out().inflate(1).intersect(&self.clip.rect).is_empty() {
+            return;
+        }
         let scale = ts.mean_scale().max(1e-3);
         let dashed = match &stroke.dash {
-            Some(dash) => match path.dash(dash, scale) {
-                Some(p) => p,
+            Some(dash) if self.budget.lines > 0 => match path.dash(dash, scale) {
+                Some(p) if self.budget.lines(p.len()) => p,
+                Some(_) => path.clone(),
                 None => return,
             },
-            None => path.clone(),
+            _ => path.clone(),
         };
         if let Some(outline) = dashed.stroke(stroke, scale) {
             self.fill_path(&outline, color, ts);
@@ -1918,6 +2004,12 @@ impl Painter<'_> {
 
     /// Draws a glyph that is too large to cache, or rotated or skewed.
     fn large_glyph(&mut self, run: &TextRun, glyph: u16, at: Point, color: Color) {
+        // As for the others, see `key`.
+        let around = Rect::new(at.x, at.y, 0.0, 0.0).inflate(run.size * 4.0);
+        let seen = self.ts.map_rect(&around).round_out().intersect(&self.clip.rect);
+        if seen.is_empty() || self.budget.lines == 0 {
+            return;
+        }
         let place = self.ts.concat(&Affine::translate(at.x, at.y));
         let fonts = self.fonts;
         let Some(font) = fonts.face(run.font) else {
@@ -1925,7 +2017,8 @@ impl Painter<'_> {
         };
         if !font.has_bitmap(glyph) {
             // The curves are exact at any scale, so the CSS size will do.
-            if let Some(path) = font.glyph_path(glyph, run.size) {
+            let path = font.glyph_path(glyph, run.size);
+            if let Some(path) = path.filter(|p| self.budget.lines(p.len())) {
                 self.fill_path(&path, color, &place);
             }
             return;
@@ -2444,6 +2537,62 @@ fn box_filter<const N: usize>(src: &[[u8; N]], (left, right): (usize, usize), ou
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Paints 64 x 64 pixels with a budget and returns what is left of it.
+    fn spent(list: &DisplayList, budget: Budget) -> (Pixmap, Budget) {
+        let fonts = FontContext::without_system_fonts(crate::FontBudget::default());
+        let images = ImageStore::default();
+        paint_within(list, &images, &fonts, 1.0, Color::WHITE, TILE, budget).unwrap()
+    }
+
+    const TILE: IRect = IRect { l: 0, t: 0, r: 64, b: 64 };
+
+    fn dashed(list: &mut DisplayList, rect: Rect) {
+        let side = BorderSide::new(1.0, Color::BLACK, LineStyle::Dashed);
+        list.border(Border {
+            rect,
+            radii: CornerRadii::ZERO,
+            sides: [side; 4],
+        });
+    }
+
+    #[test]
+    fn dashes_have_a_limit_for_all_boxes_together() {
+        // 50,000 dashes for each of the two sides that are seen.
+        let mut list = DisplayList::new();
+        for _ in 0..5 {
+            dashed(&mut list, Rect::new(2.0, 2.0, 1e6, 1e6));
+        }
+        let full = Budget::new(&TILE);
+        let (_, left) = spent(&list, full);
+        let one = (full.lines - left.lines) / 10;
+        assert!((90_000..=110_000).contains(&one), "{one}");
+        // Then the sides are there without dashes.
+        let (picture, left) = spent(&list, Budget { lines: 1000, ..full });
+        assert_eq!(left.lines, 0);
+        let row = &picture.data().as_chunks::<4>().0[2 * 64 + 2..3 * 64];
+        assert!(row.iter().all(|p| *p == [0, 0, 0, 255]));
+        // Sides that cannot be seen take nothing.
+        let mut list = DisplayList::new();
+        dashed(&mut list, Rect::new(-1e5, -1e5, 1e6, 1e6));
+        assert_eq!(spent(&list, full).1.lines, full.lines);
+    }
+
+    #[test]
+    fn clip_paths_have_a_limit_for_all_boxes_together() {
+        let points: Vec<Point> = (0..1000).map(|i| Point::new((i % 60) as f32, (i % 59) as f32)).collect();
+        let path = Shared::new(ClipPath::polygon(&points, false));
+        let mut list = DisplayList::new();
+        for _ in 0..10 {
+            list.push_clip_path(path.clone());
+            list.fill_rect(Rect::new(0.0, 0.0, 64.0, 64.0), Color::BLACK);
+            list.pop_clip();
+        }
+        let full = Budget::new(&TILE);
+        assert_eq!(full.lines - spent(&list, full).1.lines, 12_560);
+        let (picture, _) = spent(&list, Budget { lines: 0, ..full });
+        assert!(picture.data().iter().all(|v| *v == 255));
+    }
 
     #[test]
     fn box_filter_is_a_centred_average() {
