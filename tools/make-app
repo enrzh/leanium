@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Makes Leanium.app from built binaries: tools/make-app OUTDIR [--bin DIR]
 
-Takes leanium-window and leanium-watch from DIR (default: target/release, or
+Takes leanium-window, leanium-watch and leanium-page from DIR (default: target/release, or
 $CARGO_TARGET_DIR/release), draws the icon, takes the version from Cargo.toml
 and signs ad hoc (no identity, nothing from the keychain). It only writes into
 OUTDIR: nothing is installed, registered or made the default browser.
@@ -22,7 +22,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 IDENTIFIER = "de.aiity.leanium"
-PROGRAMS = ["leanium-window", "leanium-watch"]
+PROGRAMS = ["leanium-window", "leanium-watch", "leanium-page"]
 
 
 def version():
@@ -168,9 +168,10 @@ def main():
         with open(new / "Contents/Info.plist", "wb") as file:
             plistlib.dump(info(version()), file)
         make_icns(work, resources / "Leanium.icns")
-        # Inside out: the helper first, then the bundle with its main program.
+        # Inside out: the helpers first, then the bundle with its main program.
         sign = ["codesign", "--force", "--sign", "-"]
-        subprocess.run(sign + [str(programs / PROGRAMS[1])], check=True)
+        for name in PROGRAMS[1:]:
+            subprocess.run(sign + [str(programs / name)], check=True)
         subprocess.run(sign + [str(new)], check=True)
         subprocess.run(["codesign", "--verify", "--deep", "--strict", str(new)], check=True)
         if app.exists():
