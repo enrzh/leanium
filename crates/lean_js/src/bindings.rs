@@ -2493,8 +2493,10 @@ fn remove_attribute(scope: Scope, args: Args, _rv: Ret) {
         let State { doc, strings, .. } = state;
         let lower = doc.is_html_element(node);
         if let Some(name) = strings.atom(scope, doc, name, lower, false) {
-            // What waits for a picture that nobody wants any more is to know.
-            if doc.tag(node) == Some(atoms::IMG) && doc.attr(node, name).is_some() && crate::media::is_source(Some(atoms::IMG), name) {
+            // What waits for a picture that nobody wants any more is to know,
+            // and a frame notes when its page last said what it shows.
+            let tag = doc.tag(node);
+            if matches!(tag, Some(atoms::IMG | atoms::IFRAME)) && doc.attr(node, name).is_some() && crate::media::is_source(tag, name) {
                 source = Some(name);
             }
             handler = doc.attr(node, name).and_then(|_| body_handler(doc, node, name));
