@@ -54,6 +54,14 @@ fn viewport(w: lean_ipc::still::Window) -> Viewport {
     Viewport { width: w.width, height: w.height, device_pixel_ratio: w.scale }
 }
 
+/// A letter from the browser. That has compared the origin that it is for with the
+/// one that it knows of the frame. By now there may be another document of the same
+/// site, so the group compares it once more with that.
+fn received(letter: wire::Letter) -> Letter {
+    let wire::Letter { from, origin, target, port, text, .. } = letter;
+    Letter { from, origin, target, port, text }
+}
+
 impl FarPage {
     /// Shows a document whose bytes are here. `room` is the number of the frame in
     /// this process. `ring` is called on any thread when there is something to
@@ -145,9 +153,7 @@ impl FarPage {
             Word::Choose(entry) => Order::Command(Command::Choose(entry.map(|e| e as usize))),
             Word::Around(all) => return self.group.reflect(spots(all)),
             Word::Letter(letter) => {
-                let wire::Letter { from, origin, port, text, .. } = *letter;
-                // Whom it is for the browser has looked at.
-                self.group.post(self.me, Letter { from, origin, target: "*".into(), port, text });
+                self.group.post(self.me, received(*letter));
                 return;
             }
             // Nobody says these here.
@@ -235,5 +241,22 @@ impl Drop for FarPage {
         self.mail.end();
         // Group and mailbox hold each other.
         self.group.remove(self.me);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_letter_is_not_for_the_document_that_came_meanwhile() {
+        let group = Group::default();
+        group.enter(TOP, 0, Some("https://two.shared.test".into()), Bell::default());
+        for target in ["https://one.shared.test", "https://two.shared.test", "*"] {
+            let letter = wire::Letter { target: target.into(), text: target.into(), ..wire::Letter::default() };
+            assert!(group.post(TOP, received(letter)));
+        }
+        let read: Vec<String> = group.letters(TOP, 0).into_iter().map(|l| l.text).collect();
+        assert_eq!(read, ["https://two.shared.test", "*"]);
     }
 }
