@@ -250,6 +250,21 @@ fn a_fragment_with_too_many_nodes_does_not_make_them_first() {
 }
 
 #[test]
+fn names_of_html_are_not_dearer_when_others_are_kept() {
+    // Nearly all of the elements are closed early, and their names are kept.
+    let page = |tag: &dyn Fn(usize) -> String| {
+        "<div>".repeat(40_000) + &(0..10_000).map(tag).collect::<String>()
+    };
+    let all = ParseLimits::default();
+    // These two share a place in the tokenizer's cache, so each is looked up
+    // every time, but not in the table with the names that are kept.
+    let known = page(&|_| "<br maxlength=1 minlength=2>".to_owned());
+    assert_eq!(limited(&known, all).parse_report().stopped, None);
+    let new = page(&|i| format!("<br data-a{i}=1 data-b{i}=2>"));
+    assert_eq!(limited(&new, all).parse_report().stopped, Some(LimitHit::Work));
+}
+
+#[test]
 fn classes_of_elements_that_are_made_again_are_work() {
     // The `<b>` is made again in each paragraph.
     let page = |name: &str| {
