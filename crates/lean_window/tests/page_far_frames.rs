@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use lean_window::input::{parse_key, Mods};
 use lean_window::ui::HEIGHT;
-use lean_window::{Browser, Options};
+use lean_window::{Browser, Chooser, Options};
 
 const SIZE: (u32, u32) = (600, 400);
 
@@ -63,6 +63,10 @@ struct Bench {
 impl Bench {
     /// Opens the first page.
     fn open(pages: Pages) -> Bench {
+        Bench::with(pages, Options::default())
+    }
+
+    fn with(pages: Pages, options: Options) -> Bench {
         let alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
         let sent = Sent::default();
         let at = serve(pages, sent.clone());
@@ -70,7 +74,7 @@ impl Bench {
         let waker = Arc::new(move || {
             let _ = tx.send(());
         });
-        let options = Options { page_processes: true, page_program: Some(env!("CARGO_BIN_EXE_leanium-page").into()), ..Options::default() };
+        let options = Options { page_processes: true, page_program: Some(env!("CARGO_BIN_EXE_leanium-page").into()), ..options };
         let mut t = Bench { b: Browser::new(options, SIZE, 1.0, waker), pixels: vec![0; (SIZE.0 * SIZE.1) as usize], wake, sent, _alone: alone };
         t.b.navigate(&format!("{at}{}", pages[0].0), Instant::now());
         t.step();
@@ -382,4 +386,56 @@ fn far_frames_are_only_so_deep() {
         t.step();
     }
     assert_eq!(t.b.title(), "1,2,3,4");
+}
+
+const ASKS: Pages = &[
+    ("/", "", "<title>-</title><iframe id=f src='FAR/asks' width=300 height=200></iframe>
+        <iframe src='FAR/boxed' sandbox='allow-scripts' width=200 height=200></iframe><script>
+        onmessage = (e) => document.title = e.data</script>"),
+    // Nothing of this comes to anything before there is a click.
+    ("/asks", "", "<input id=i type=file style='display:none'><a id=a download='made.txt'></a><script>
+        const save = (text) => { a.href = URL.createObjectURL(new Blob([text])); a.click() };
+        save('unasked');
+        const ask = confirm('unasked');
+        parent.postMessage('begins ' + ask, '*');
+        i.onchange = async () => parent.postMessage(i.files[0].name + ' ' + await i.files[0].text(), '*');
+        onclick = (e) => {
+            if (e.target === a || e.target === i) return;
+            if (e.clientY < 50) parent.postMessage('said ' + confirm('really?'), '*');
+            else if (e.clientY < 100) i.click();
+            else { save('asked'); save('too much') }
+        }</script>"),
+    ("/boxed", "", "<script>onclick = () => parent.postMessage('boxed ' + confirm('no'), '*')</script>"),
+];
+
+#[test]
+fn a_far_frame_asks_only_after_a_click_in_it() {
+    let dir = std::env::temp_dir().join(format!("lean_window-far-asks-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let chosen = dir.join("chosen.txt");
+    std::fs::write(&chosen, "content").unwrap();
+    let options = Options {
+        downloads: Some(dir.join("saved")),
+        chooser: Some(Chooser(Arc::new(move |_| vec![chosen.clone()]))),
+        ..Options::default()
+    };
+    let mut t = Bench::with(ASKS, options);
+    t.titled("begins false");
+    t.click(20.0, 20.0);
+    t.until("the dialog", |t| t.b.dialog().is_some());
+    let (who, what) = t.b.dialog().map(|d| (d.0.to_owned(), d.1.to_owned())).unwrap();
+    assert!(who.starts_with("localhost:") && what == "really?", "{who} {what}");
+    assert!(t.b.answer_dialog(true, false));
+    t.titled("said true");
+    t.click(20.0, 70.0);
+    t.titled("chosen.txt content");
+    t.click(20.0, 150.0);
+    let made = dir.join("saved/made.txt");
+    t.until("the file", |t| made.is_file() && t.b.downloads().running() == 0);
+    assert_eq!(std::fs::read_to_string(&made).unwrap(), "asked");
+    assert_eq!(t.b.downloads().rows().len(), 1);
+    // The sandbox forbids it, click or not.
+    t.click(350.0, 20.0);
+    t.titled("boxed false");
+    std::fs::remove_dir_all(dir).unwrap();
 }

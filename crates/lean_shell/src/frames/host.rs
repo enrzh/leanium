@@ -3,8 +3,8 @@
 //! ordinary frame ([`super::child`]); what the document around it would do is
 //! done here, with what the browser says of that.
 //!
-//! What a far frame cannot do yet: fill the screen, have files chosen or saved, and
-//! lead other frames than its own elsewhere.
+//! What a far frame cannot do yet: fill the screen, and lead other frames than its own
+//! elsewhere.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock, Weak};
@@ -195,15 +195,13 @@ impl FarPage {
                 News::Key(key, mods) => FarNews::Unused(Command::Key { key, mods, down: true, paste: None }),
                 News::Out(back) => FarNews::Word(Word::Out(back)),
                 News::Open(to) => FarNews::Update(Update::Navigate { to, new_tab: true, replace: false }),
-                News::Files(ask, _) => {
-                    self.mail.order(Order::Command(Command::Files { ask, paths: Vec::new() }));
-                    continue;
-                }
+                News::Files(ask, multiple) => FarNews::Update(Update::Files { ask, multiple }),
+                News::Save(what) => FarNews::Update(Update::Save(what)),
                 News::Fullscreen(_, Some(ask)) => {
                     self.mail.order(Order::Command(Command::Fullscreen(FullscreenAnswer::Refused(ask.number))));
                     continue;
                 }
-                News::Fullscreen(_, None) | News::FullscreenName(_) | News::Save(_) | News::Console(_) => continue,
+                News::Fullscreen(_, None) | News::FullscreenName(_) | News::Console(_) => continue,
             });
         }
         let inner = child::near(self.group.own());

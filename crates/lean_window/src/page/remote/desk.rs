@@ -19,6 +19,10 @@
 //! For files that the user chooses no sandbox counts, so a frame gets them as the
 //! page does.
 //!
+//! The process of far frames has a desk of its own, and gets less: whatever it asks for
+//! needs a press in one of its frames, as the browser has passed it on. That also goes
+//! for dialogs and for all that is to be saved, see `far::favors`.
+//!
 //! What is saved without a press waits for the user in the list of downloads. That
 //! list also says what was too large or could not be read.
 //!
@@ -51,6 +55,8 @@ struct Asked {
     /// The browser's number for the question, and the one of the page process.
     number: u64,
     theirs: u64,
+    /// The far frame that it is about, by its room; 0 for the page.
+    about: u64,
     multiple: bool,
 }
 
@@ -66,6 +72,8 @@ struct Made {
     kept: bool,
     /// It is too much by itself.
     large: bool,
+    /// The press that it is for, in a far frame.
+    touched: Option<Instant>,
     bytes: Vec<u8>,
 }
 
@@ -94,6 +102,10 @@ pub(super) struct Desk {
     lost: Vec<Lost>,
     /// When the user has asked for a PDF of the page that is not here yet.
     printing: Option<Instant>,
+    /// It is that of far frames, and nothing is saved without a press.
+    pub(super) is_strict: bool,
+    /// The press that the next file is for, in a far frame.
+    pub(super) press: Option<Instant>,
 }
 
 impl Desk {
@@ -102,9 +114,11 @@ impl Desk {
         let mut made = match (saved, self.coming.take()) {
             (Saved::Head { name, mime, length, by }, None) => {
                 let held: usize = self.made.iter().map(|m| m.bytes.len()).sum();
-                let kept = self.made.len() < MAX_DONE && usize::try_from(length).is_ok_and(|l| l <= MAX_FILE.saturating_sub(held));
+                let touched = self.press.take();
+                let may = touched.is_some() || !self.is_strict;
+                let kept = may && self.made.len() < MAX_DONE && usize::try_from(length).is_ok_and(|l| l <= MAX_FILE.saturating_sub(held));
                 let large = length > MAX_FILE as u64;
-                Made { name, mime, by, left: length, kept, large, bytes: Vec::new() }
+                Made { name, mime, by, left: length, kept, large, touched, bytes: Vec::new() }
             }
             (Saved::Piece(bytes), Some(mut made)) => {
                 made.left = made.left.checked_sub(bytes.len() as u64).ok_or("a file is longer than it said")?;
@@ -114,6 +128,9 @@ impl Desk {
                 made
             }
             (Saved::Lost { name, by, large }, None) => {
+                if self.press.take().is_none() && self.is_strict {
+                    return Ok(());
+                }
                 self.lose(name, by, if large { LARGE } else { UNFIT });
                 return Ok(());
             }
@@ -124,7 +141,7 @@ impl Desk {
         } else if made.kept {
             made.bytes.shrink_to_fit();
             self.made.push(made);
-        } else {
+        } else if made.touched.is_some() || !self.is_strict {
             self.lose(made.name, made.by, if made.large { LARGE } else { CROWDED });
         }
         Ok(())
@@ -134,12 +151,6 @@ impl Desk {
         if self.lost.len() < MAX_DONE {
             self.lost.push(Lost { name, by, why });
         }
-    }
-
-    /// Drops the files that have arrived, and those that will not.
-    pub(super) fn forget(&mut self) {
-        self.made.clear();
-        self.lost.clear();
     }
 
     /// Takes files that the user has chosen, and says what the page may know.
@@ -186,6 +197,32 @@ pub(super) fn popup(list: List) -> Popup {
 }
 
 impl Process {
+    /// The page, or the far frame in the room `about`, wants files of the user. It only
+    /// waits for the last ones.
+    pub(super) fn ask_files(&mut self, about: u64, theirs: u64, multiple: bool) -> Update {
+        let number = next_id();
+        self.desk.asked = Some(Asked { number, theirs, about, multiple });
+        Update::Files { ask: number, multiple }
+    }
+
+    /// The user has chosen files, if they were asked for from here. Returns what to say,
+    /// and about which room.
+    pub(super) fn hand(&mut self, ask: u64, paths: &[std::path::PathBuf]) -> Option<(u64, Deed)> {
+        let asked = self.desk.asked.take_if(|a| a.number == ask)?;
+        Some((asked.about, Deed::Files { ask: asked.theirs, files: self.desk.take(paths, asked.multiple) }))
+    }
+
+    /// The files of far frames that have arrived meanwhile, each for a press.
+    pub(super) fn saved_there(&mut self) -> Vec<Save> {
+        let documents = &self.documents;
+        let may = |by: u32| documents.get(by).is_some_and(|who| who.may_save());
+        let made = std::mem::take(&mut self.desk.made).into_iter().filter(|m| may(m.by));
+        let mut out: Vec<Save> = made.map(|m| Save::Take(Offer::from(Answer::of(&m.name, &m.mime, m.bytes, m.touched)))).collect();
+        let lost = std::mem::take(&mut self.desk.lost).into_iter().filter(|l| may(l.by));
+        out.extend(lost.map(|l| Save::Failed { name: l.name, why: l.why.to_owned() }));
+        out
+    }
+
     /// Answers a thread of the page that waits for bytes of a file. The disk may
     /// be slow, but only this page waits for it.
     pub(super) fn read_file(&self, about: u64, file: u64, start: u64, length: u32) -> Result<(), String> {
@@ -255,10 +292,7 @@ impl Remote<'_> {
                     return Ok(None);
                 }
                 self.pressed = None;
-                let number = next_id();
-                // The page only waits for the last one.
-                self.process.desk.asked = Some(Asked { number, theirs: ask, multiple });
-                Update::Files { ask: number, multiple }
+                self.process.ask_files(0, ask, multiple)
             }
             Favor::Post(post) => {
                 let Some(update) = self.post(post) else { return Ok(None) };
@@ -325,11 +359,7 @@ impl Remote<'_> {
     pub(super) fn deed(&mut self, command: &Command) -> Option<Deed> {
         Some(match command {
             Command::Choose(entry) => Deed::Choose(entry.and_then(|e| u32::try_from(e).ok())),
-            Command::Files { ask, paths } => {
-                let desk = &mut self.process.desk;
-                let asked = desk.asked.take_if(|a| a.number == *ask)?;
-                Deed::Files { ask: asked.theirs, files: desk.take(paths, asked.multiple) }
-            }
+            Command::Files { ask, paths } => self.process.hand(*ask, paths)?.1,
             Command::Find(words) => Deed::Find(words.clone()),
             Command::FindNext { back } => Deed::FindNext { back: *back },
             Command::Print => {
@@ -392,6 +422,18 @@ mod tests {
         assert_eq!((desk.made.len(), desk.lost.len()), (2, MAX_DONE));
         desk.save(head(2)).unwrap();
         assert!(desk.save(head(1)).is_err(), "one after the other");
+    }
+
+    #[test]
+    fn far_frames_save_one_file_for_each_press() {
+        let mut desk = Desk { is_strict: true, press: Some(Instant::now()), ..Desk::default() };
+        let head = |length| Saved::Head { name: "a".into(), mime: String::new(), length, by: FIRST };
+        (0..3).for_each(|_| desk.save(head(0)).unwrap());
+        desk.save(Saved::Lost { name: "b".into(), by: FIRST, large: true }).unwrap();
+        desk.save(head(2)).unwrap();
+        desk.save(Saved::Piece(vec![1])).unwrap();
+        assert_eq!((desk.made.len(), desk.lost.len()), (1, 0));
+        assert!(desk.made[0].touched.is_some() && desk.coming.is_some_and(|m| m.bytes.is_empty()));
     }
 
     #[test]

@@ -303,6 +303,8 @@ impl Process {
     /// Returns every other message.
     fn serve(&mut self, message: (u64, Up)) -> Result<Option<(u64, Up)>, String> {
         match message {
+            // Whether these may is for `far` to say.
+            other @ (_, Up::Ask(_) | Up::Saved(_)) if self.desk.is_strict => return Ok(Some(other)),
             (_, Up::Ask(question)) => self.consent(question)?,
             (about, Up::Want(want)) => self.fetch(about, want)?,
             (about, Up::Favor(Favor::Read { file, start, length })) => self.read_file(about, file, start, length)?,

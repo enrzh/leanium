@@ -14,6 +14,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use lean_ipc::favor::{Deed, Favor, Saved, MAX_SAVED};
 use lean_ipc::far_frame::{Opened, State, Word, MAX_CHUNK, MAX_FRAMES, MAX_PIXELS};
 use lean_ipc::still::{Down, Up, Window, MAX_DOCUMENT};
 use lean_net::Client;
@@ -22,7 +23,7 @@ use lean_shell::dialogs::Dialogs;
 use lean_shell::far::{FarNews, FarPage, FarPicture};
 use lean_shell::session::{SessionOptions, Update};
 
-use crate::favors::{self, Outgoing};
+use crate::favors::{self, File, Outgoing};
 use crate::hand;
 
 /// Words that wait for a document that is still arriving.
@@ -139,6 +140,15 @@ impl Rooms {
 
     /// Takes in what the browser says.
     pub fn hear(&mut self, about: u64, message: Down) -> Result<(), String> {
+        if let Down::Deed(deed @ Deed::Files { .. }) = message {
+            if let Some(room) = u32::try_from(about).ok().and_then(|n| self.all.get_mut(&n)) {
+                room.told = None;
+                if let Some(page) = &mut room.page {
+                    page.command(favors::command(deed));
+                }
+            }
+            return Ok(());
+        }
         let Down::Far(word) = message else { return Err("something about a page, of which there is none".into()) };
         let number = u32::try_from(about).map_err(|_| "a frame that cannot be")?;
         match word {
@@ -228,8 +238,8 @@ impl Rooms {
                             }
                         }
                         FarNews::Update(update) => {
-                            if let Some(word) = word(update) {
-                                say(word)?;
+                            for message in said(update) {
+                                (self.send)(u64::from(number), message)?;
                             }
                         }
                     }
@@ -287,13 +297,18 @@ fn obey(page: &mut FarPage, word: Word) {
 }
 
 /// How an update is told, if the browser does anything about it for a far frame.
-fn word(update: Update) -> Option<Word> {
-    match update {
-        Update::Popup(_) => match favors::outgoing(update) {
-            Outgoing::Favor(lean_ipc::favor::Favor::List(list)) => Some(Word::List(list)),
-            _ => None,
-        },
-        update => hand::tell(update).map(Word::Tell),
+fn said(update: Update) -> Vec<Up> {
+    match favors::outgoing(update) {
+        Outgoing::Favor(Favor::List(list)) => vec![Up::Far(Word::List(list))],
+        Outgoing::Favor(favor @ (Favor::Files { .. } | Favor::Save { .. })) => vec![Up::Favor(favor)],
+        Outgoing::Lost { name, by, large } => vec![Up::Saved(Saved::Lost { name, by, large })],
+        Outgoing::File(File { name, mime, bytes, by }) => {
+            let head = Saved::Head { name, mime, length: bytes.len() as u64, by };
+            let pieces = bytes.chunks(MAX_SAVED).map(|piece| Saved::Piece(piece.to_vec()));
+            std::iter::once(head).chain(pieces).map(Up::Saved).collect()
+        }
+        Outgoing::Favor(_) | Outgoing::Nothing => Vec::new(),
+        Outgoing::Other(update) => hand::tell(update).map(|tell| Up::Far(Word::Tell(tell))).into_iter().collect(),
     }
 }
 

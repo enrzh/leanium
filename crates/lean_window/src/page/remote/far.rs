@@ -32,6 +32,7 @@ use lean_shell::security::{Away, Embedder, Landed};
 use super::*;
 use crate::far_page::{ground, Under};
 
+mod favors;
 mod nest;
 
 /// Most processes for frames of one page, and of all pages.
@@ -556,6 +557,7 @@ impl Far {
                     process.loading = self.loading.clone();
                     // One that does not read must not hold the page up.
                     process.patience = Duration::ZERO;
+                    process.desk.is_strict = true;
                     // Else nobody needs it any more.
                     if let Some(site) = self.sites.iter_mut().find(|s| s.number == number) {
                         site.port = Some(process.port.clone());
@@ -570,8 +572,7 @@ impl Far {
         for number in numbers {
             let Some(mut process) = self.sites.iter_mut().find(|s| s.number == number).and_then(|s| s.process.take()) else { continue };
             let heard = self.listen(number, &mut process);
-            // It has nothing to save.
-            process.desk.forget();
+            self.out.extend(process.saved_there().into_iter().map(Update::Save));
             if let Some(site) = self.sites.iter_mut().find(|s| s.number == number) {
                 site.process = Some(process);
             }
@@ -599,7 +600,7 @@ impl Far {
                         None => self.from_around(Some(site), about, word),
                     }
                 }
-                Some(_) => return Err("it speaks like a page".into()),
+                Some((about, message)) => self.favor(site, process, about, message)?,
                 None => return Ok(()),
             }
         }
@@ -815,6 +816,9 @@ impl Far {
             self.out.push(Update::Popup(None));
             self.say_to(number, Word::Choose(entry.and_then(|e| u32::try_from(e).ok())));
             return true;
+        }
+        if let Command::Files { ask, paths } = command {
+            return self.hand(*ask, paths);
         }
         let Some(number) = self.focus else { return false };
         let Some(frame) = self.frames.get_mut(&number).filter(|f| f.open) else { return false };
