@@ -688,6 +688,9 @@ struct Fail {
     goaway: bool,
 }
 
+/// Heads of a response before the final one, such as `103 Early Hints`.
+const MAX_INTERIM: u8 = 32;
+
 /// Forget an origin that has nothing in it (no session, no attempt, nobody waiting), so the table
 /// does not grow with every origin ever visited.
 fn prune(st: &mut State, key: &str) {
@@ -1157,15 +1160,16 @@ impl Inner {
         let mut hinted = 0u8;
         let mut poll_head = |cx: &mut std::task::Context<'_>| {
             // `103 Early Hints` (and other interim heads) come before the final one.
-            if let Some(h) = &cmd.hints {
-                while let Poll::Ready(Some(Ok(info))) = resp.poll_informational(cx) {
-                    if info.status().as_u16() == 103 && hinted < 8 {
-                        hinted += 1;
-                        (h.0)(&header_list(info.headers(), 64));
-                    }
+            while let Poll::Ready(Some(Ok(info))) = resp.poll_informational(cx) {
+                hinted += 1;
+                if hinted > MAX_INTERIM {
+                    return Poll::Ready(Err(Fail::never(NetError::Protocol("HTTP/2: too many interim responses".into()))));
+                }
+                if let (Some(h), 103, true) = (&cmd.hints, info.status().as_u16(), hinted <= 8) {
+                    (h.0)(&header_list(info.headers(), 64));
                 }
             }
-            std::pin::Pin::new(&mut resp).poll(cx)
+            std::pin::Pin::new(&mut resp).poll(cx).map_err(|e| Fail::after_send(&e))
         };
         let mut early = None;
         if has_body {
@@ -1201,7 +1205,7 @@ impl Inner {
             Some(r) => r,
             None => poll_fn(poll_head).await,
         };
-        let resp = resp.map_err(|e| Fail::after_send(&e))?;
+        let resp = resp?;
         // Kept open for as long as the response is read: dropping it earlier would reset the
         // stream if the body was not sent in full.
         let _out = out;

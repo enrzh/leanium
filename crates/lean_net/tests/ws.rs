@@ -850,6 +850,27 @@ fn hostile_server_never_answers_our_close() {
 }
 
 #[test]
+fn hostile_server_goes_on_sending_after_our_close() {
+    let (addr, srv) = serve1(|mut s| {
+        accept(&mut s, "");
+        let _ = read_cframe(&mut s);
+        let many: Vec<u8> = (0..1000).flat_map(|_| frame(true, false, 2, &[7; 100])).collect();
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(8) && s.write_all(&many).is_ok() {}
+    });
+    let mut req = WsRequest::new(format!("ws://{addr}/"));
+    req.limits = small_limits();
+    let ws = client().websocket(req, None).unwrap();
+    expect_open(&ws);
+    let t = Instant::now();
+    ws.close(Some(1000), "bye").unwrap();
+    assert!(matches!(next(&ws), WsEvent::Closed { code: 1006, was_clean: false, .. }));
+    assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+    drop(ws);
+    srv.join().unwrap();
+}
+
+#[test]
 fn hostile_ping_flood_is_answered_boundedly() {
     let (addr, srv) = serve1(|mut s| {
         accept(&mut s, "");

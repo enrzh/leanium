@@ -1011,10 +1011,12 @@ async fn serve(inner: &Arc<Inner>, plan: Plan, env: WsEnv) -> Result<Finish, Net
     }
     let mut head = Vec::with_capacity(1024);
     let mut chunk = [0u8; 2048];
+    let mut searched = 0;
     let end = loop {
-        if let Some(p) = head.windows(4).position(|w| w == b"\r\n\r\n") {
-            break p;
+        if let Some(p) = head[searched..].windows(4).position(|w| w == b"\r\n\r\n") {
+            break searched + p;
         }
+        searched = head.len().saturating_sub(3);
         if head.len() > MAX_HEAD {
             return Err(proto("response head is too large"));
         }
@@ -1582,6 +1584,10 @@ async fn frames<R: AsyncRead + Unpin>(inner: &Arc<Inner>, rx: &mut Rx<R>, inflat
         }
         if !rx.need(2, inner, true, None).await? {
             continue;
+        }
+        // `need` does not look at the time if the server never pauses.
+        if lock(&inner.close_deadline).is_some_and(|d| tokio::time::Instant::now() >= d) {
+            return Err(Fail::Timeout);
         }
         let frame_deadline = tokio::time::Instant::now() + lim.frame_timeout;
         // The header: at most 14 bytes; ask for more as the first two say.

@@ -1176,6 +1176,25 @@ fn h2_early_hints_arrive_before_the_final_head_and_priority_is_sent() {
 }
 
 #[test]
+fn h2_interim_heads_are_limited() {
+    let srv = start(Config::h2(|seen| {
+        let n: usize = seen.path[1..].parse().unwrap();
+        let mut r = Reply::ok(b"x");
+        r.headers = vec![("x-send-103".into(), "</a.css>".into()); n];
+        r
+    }));
+    let c = srv.client();
+    for hints in [None, Some(lean_net::EarlyHints(Arc::new(|_: &[(String, String)]| ())))] {
+        let get = |n: usize| c.fetch(&Request { early_hints: hints.clone(), ..Request::get(srv.url(&format!("/{n}"))) });
+        assert_eq!(get(32).unwrap().body, b"x");
+        assert!(matches!(get(33), Err(NetError::Protocol(_))));
+        // Only that stream is over.
+        assert_eq!(get(1).unwrap().body, b"x");
+    }
+    assert_eq!(srv.accepted.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn h2_cancel_returns_quickly_while_waiting_for_the_head_and_in_a_quiet_body() {
     let srv = start(Config::h2(|seen| {
         let mut r = Reply::ok(&vec![7u8; 2000]);
