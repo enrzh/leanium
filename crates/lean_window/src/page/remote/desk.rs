@@ -9,6 +9,7 @@
 //! | a form with files    | the same, for each of them                         |
 //! | saving an address    | it is of the origin of the page, or `data:`        |
 //! | saving bytes         | no sandbox forbids it, as for the one above        |
+//! | results of a search  | the user searches the page                         |
 //! | dialogs of scripts   | no other is open, and no sandbox forbids it        |
 //! | the one before the page is left | the browser wants to leave it, and the user has used it |
 //!
@@ -22,10 +23,10 @@ use std::collections::HashMap;
 use lean_ipc::favor::{Ask, Deed, Favor, List, Picked, Post, Question, Reply, Saved, MAX_FILES};
 use lean_shell::dialogs::DialogKind;
 use lean_shell::download::{Answer, Offer, Save};
-use lean_shell::session::{PickedFile, Popup};
+use lean_shell::session::{Found, PickedFile, Popup};
 
 use super::*;
-use crate::favors::MAX_FILE;
+use crate::favors::{self, MAX_FILE};
 
 /// Most files that one page may read at a time. No more can be chosen then.
 const MAX_KEPT: usize = 10_000;
@@ -215,6 +216,19 @@ impl Remote<'_> {
                 to.touched = self.pressed.take().filter(|at| at.elapsed() < ACTIVATION);
                 Update::Save(Save::Fetch(to))
             }
+            Favor::Marks(marks) => {
+                self.overlay = favors::overlay(marks);
+                if !self.finding {
+                    self.overlay.found.clear();
+                    self.overlay.found_now.clear();
+                }
+                return Ok(Some(PageEvent::Overlay(self.overlay.clone())));
+            }
+            // A count of nothing also ends a search.
+            Favor::Found { count, more, at } if self.finding || count == 0 => {
+                Update::Found(Found { count: count as usize, more, at: at.map(|at| at as usize) })
+            }
+            Favor::Found { .. } => return Ok(None),
             // Answered where it arrives.
             Favor::Read { .. } => return Ok(None),
         };
@@ -254,6 +268,8 @@ impl Remote<'_> {
                 let asked = desk.asked.take_if(|a| a.number == *ask)?;
                 Deed::Files { ask: asked.theirs, files: desk.take(paths, asked.multiple) }
             }
+            Command::Find(words) => Deed::Find(words.clone()),
+            Command::FindNext { back } => Deed::FindNext { back: *back },
             _ => return None,
         })
     }

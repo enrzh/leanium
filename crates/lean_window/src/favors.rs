@@ -8,11 +8,11 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use lean_ipc::act::MAX_PASTE;
-use lean_ipc::favor::{Ask, Deed, Favor, List, Post, Question, MAX_NAME, MAX_READ};
+use lean_ipc::favor::{Ask, Deed, Favor, List, Marks, Post, Question, MAX_NAME, MAX_READ};
 use lean_paint::Rect;
 use lean_shell::dialogs::{self, DialogKind};
 use lean_shell::download::Save;
-use lean_shell::session::{Command, PickedFile, Update};
+use lean_shell::session::{Command, Overlay, PickedFile, Update};
 
 /// Most bytes of a file that a page has made.
 pub const MAX_FILE: usize = 128 << 20;
@@ -50,6 +50,10 @@ pub fn outgoing(update: Update) -> Outgoing {
             let file = offer.take().and_then(|a| a.into_bytes(MAX_FILE));
             return file.map_or(Outgoing::Nothing, |(name, mime, bytes)| Outgoing::File(name, mime, bytes));
         }
+        Update::Found(f) => {
+            let small = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+            Some(Favor::Found { count: small(f.count), more: f.more, at: f.at.filter(|&at| at < f.count).map(small) })
+        }
         Update::Files { ask, multiple } => Some(Favor::Files { ask, multiple }),
         Update::Navigate { to, new_tab, replace } if to.post.as_ref().is_some_and(|b| !b.files.is_empty()) => {
             to.post.and_then(|body| {
@@ -64,6 +68,40 @@ pub fn outgoing(update: Update) -> Outgoing {
         other => return Outgoing::Other(other),
     };
     favor.map_or(Outgoing::Nothing, Outgoing::Favor)
+}
+
+/// What is drawn over the page, but for scrollbars and players.
+pub fn marks(o: &Overlay) -> Marks {
+    let all = |v: &[Rect]| v.iter().map(area).collect();
+    Marks {
+        fixed: o.fixed,
+        caret: o.caret.as_ref().map(area),
+        caret_ink: o.caret_ink,
+        ink: o.ink,
+        ring: o.ring.as_ref().map(area),
+        selection: all(&o.selection),
+        found: all(&o.found),
+        found_now: all(&o.found_now),
+        composed: all(&o.composed),
+    }
+}
+
+/// The same back, in the browser.
+pub fn overlay(m: Marks) -> Overlay {
+    let rect = |[x, y, width, height]: [f32; 4]| Rect::new(x, y, width, height);
+    let all = |v: Vec<[f32; 4]>| v.into_iter().map(rect).collect();
+    Overlay {
+        fixed: m.fixed,
+        caret: m.caret.map(rect),
+        caret_ink: m.caret_ink,
+        ink: m.ink,
+        ring: m.ring.map(rect),
+        selection: all(m.selection),
+        found: all(m.found),
+        found_now: all(m.found_now),
+        composed: all(m.composed),
+        ..Overlay::default()
+    }
 }
 
 /// What the browser is told of a dialog.
@@ -85,6 +123,8 @@ pub fn command(deed: Deed) -> Command {
             let files = files.into_iter().map(|f| PickedFile::handed(f.number, f.name, f.size, f.modified)).collect();
             Command::Handed { ask, files }
         }
+        Deed::Find(words) => Command::Find(words),
+        Deed::FindNext { back } => Command::FindNext { back },
     }
 }
 
@@ -168,6 +208,24 @@ mod tests {
         let path = PickedFile::new("/nowhere".into());
         assert!(matches!(outgoing(form(vec![(2, path)])), Outgoing::Nothing));
         assert!(matches!(outgoing(form(Vec::new())), Outgoing::Other(_)));
+    }
+
+    #[test]
+    fn marks_come_back_as_they_were() {
+        let r = |x| Rect::new(x, 2.0, 3.0, 4.0);
+        let from = Overlay {
+            fixed: true,
+            caret: Some(r(1.0)),
+            caret_ink: [1, 2, 3, 4],
+            ink: [5, 6, 7],
+            ring: Some(r(2.0)),
+            selection: vec![r(3.0)],
+            found: vec![r(4.0), r(5.0)],
+            found_now: vec![r(6.0)],
+            composed: vec![r(7.0)],
+            ..Overlay::default()
+        };
+        assert_eq!(overlay(marks(&from)), from);
     }
 
     #[test]

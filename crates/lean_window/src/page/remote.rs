@@ -8,7 +8,7 @@
 //! does the checks with what the browser knows of the document.
 //!
 //! What a page in a process of its own does not do yet: scrolling boxes, boxes
-//! that are fixed or stick, the caret and the selection, full screen, frames
+//! that are fixed or stick, controls of players, full screen, frames
 //! that load, web sockets, answers that arrive in parts, freezing and memory
 //! figures.
 //!
@@ -16,8 +16,8 @@
 //! |------------------------|---------------------------------------------|
 //! | `Command::Resize`      | laid out again in the page process          |
 //! | input, scroll, visible | passed on, see `lean_ipc::act`              |
-//! | lists, files, saving   | see `remote/desk.rs`                        |
-//! | find, print            | dropped                                     |
+//! | lists, files, find     | see `remote/desk.rs`                        |
+//! | print                  | dropped                                     |
 //! | `FindLink`             | answered with "none"                        |
 //! | `Part`                 | nothing to lose                             |
 //! | `Freeze`               | refused                                     |
@@ -378,6 +378,10 @@ struct Remote<'a> {
     copies: bool,
     evals: usize,
     searches: usize,
+    /// What is drawn over the page.
+    overlay: Overlay,
+    /// The user looks for something in the page.
+    finding: bool,
     /// When the user has last pressed something in it, until that is used.
     pressed: Option<Instant>,
     /// Pages that have led here by themselves.
@@ -447,7 +451,7 @@ impl Remote<'_> {
             url: self.url.clone(),
             title: laid.title.clone(),
             anchor: None,
-            overlay: Overlay::default(),
+            overlay: self.overlay.clone(),
             failed: false,
             time,
         })))
@@ -571,6 +575,7 @@ impl Remote<'_> {
             Command::Leave => self.process.leaving = true,
             Command::Eval(_) => self.evals += 1,
             Command::Contains(_) => self.searches += 1,
+            Command::Find(words) => self.finding = !words.is_empty(),
             _ => {}
         }
     }
@@ -665,6 +670,8 @@ pub(super) fn show(
         copies: false,
         evals: 0,
         searches: 0,
+        overlay: Overlay::default(),
+        finding: false,
         pressed: None,
         refreshes: to.refreshes,
     };

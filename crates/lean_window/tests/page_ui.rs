@@ -1,5 +1,5 @@
 //! What a page in a process of its own asks of the user or the window: lists,
-//! files, dialogs, downloads.
+//! files, dialogs, downloads, find.
 #![cfg(target_os = "macos")]
 
 use std::io::{Read, Write};
@@ -9,7 +9,8 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use lean_window::input::{parse_key, Mods};
+use lean_shell::session::Found;
+use lean_window::input::{parse_key, Key, Mods};
 use lean_window::ui::HEIGHT;
 use lean_window::{Browser, Chooser, Options};
 
@@ -335,4 +336,29 @@ fn what_a_script_saves_waits_for_the_user() {
     assert!(!t.dir.join("saved/made.txt").exists());
     t.b.downloads().act(0, lean_window::downloads::Act::Save);
     assert_eq!(t.saved("made.txt").len(), 1_000_000);
+}
+
+const NEEDLES: &str = "<title>needles</title><style>p { font: 20px/30px sans-serif; margin-bottom: 700px }</style>
+<p>One needle</p><p>nee<b>dle</b> two</p>";
+
+#[test]
+fn the_user_finds_text() {
+    let (at, _) = serve(&[("/needles", NEEDLES)]);
+    let mut t = Bench::new("find");
+    t.open(&format!("{at}/needles"));
+    let finds = |t: &mut Bench, count, at| {
+        t.until("matches", |b| b.found() == Some(Found { count, more: false, at }));
+    };
+    t.key("cmd+f");
+    for c in "needle".chars() {
+        t.b.key(&Key::Text(c.to_string()), Mods::default(), Instant::now());
+    }
+    finds(&mut t, 2, None);
+    t.key("Enter");
+    finds(&mut t, 2, Some(0));
+    t.key("Enter");
+    finds(&mut t, 2, Some(1));
+    t.until("the second one", |b| b.scroll().0.1 > 300.0);
+    t.key("Escape");
+    assert_eq!(t.b.found(), None);
 }

@@ -1,6 +1,7 @@
 //! What a page asks of the user by way of the browser ([`Favor`], and
 //! [`Question`] for dialogs of scripts), and what the browser says to that
-//! ([`Deed`], [`Reply`]): lists of `<select>`, files, and what is to be saved.
+//! ([`Deed`], [`Reply`]): lists of `<select>`, files, what is to be saved, and the
+//! search in the page with its marks.
 //!
 //! A page process never hears where a file is. It gets a number, a name, a size
 //! and a time, and asks for the bytes with [`Favor::Read`]; the browser reads
@@ -20,6 +21,8 @@ pub const MAX_FILES: usize = 1000;
 pub const MAX_NAME: usize = 1024;
 /// Most bytes of a file that are asked for at once.
 pub const MAX_READ: usize = 1 << 20;
+/// Most rectangles of a kind in [`Marks`].
+const MAX_MARKS: usize = 2000;
 /// Most bytes of one [`Saved::Piece`].
 pub const MAX_SAVED: usize = 256 << 10;
 /// Longest message of a dialog, and text of a prompt.
@@ -42,6 +45,29 @@ pub struct List {
     pub options: Vec<(String, bool)>,
     /// The current entry, which is one of these.
     pub selected: Option<u32>,
+}
+
+/// What is drawn over the page, as [`List::area`] says where.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Marks {
+    /// They do not scroll with the page; not for `found` and `found_now`.
+    pub fixed: bool,
+    /// The caret.
+    pub caret: Option<Area>,
+    /// Its colour as red, green, blue, alpha.
+    pub caret_ink: [u8; 4],
+    /// The colour of the text there.
+    pub ink: [u8; 3],
+    /// Around the element with the focus.
+    pub ring: Option<Area>,
+    /// Selected text.
+    pub selection: Vec<Area>,
+    /// Matches of the search.
+    pub found: Vec<Area>,
+    /// The one that the user has gone to.
+    pub found_now: Vec<Area>,
+    /// Lines under what an input method is working on.
+    pub composed: Vec<Area>,
 }
 
 /// A file that the user has chosen.
@@ -103,6 +129,17 @@ pub enum Favor {
         url: String,
         /// What the page would call the file; may be empty.
         name: String,
+    },
+    /// What is drawn over the page from now on.
+    Marks(Marks),
+    /// How the search stands that the browser has asked for.
+    Found {
+        /// Matches.
+        count: u32,
+        /// There are more than that.
+        more: bool,
+        /// The one that the user has gone to, from 0: one of these.
+        at: Option<u32>,
     },
 }
 
@@ -166,6 +203,13 @@ pub enum Deed {
         ask: u64,
         /// The files.
         files: Vec<Picked>,
+    },
+    /// Look for this in the page; empty at the end of the search.
+    Find(String),
+    /// Go to the next match, or the one before.
+    FindNext {
+        /// Before.
+        back: bool,
     },
 }
 
@@ -273,6 +317,32 @@ fn area_in(from: &mut Reader<'_>) -> Result<Area, Fault> {
     Ok([x, y, width.max(0.0), height.max(0.0)])
 }
 
+impl Marks {
+    fn write(&self, to: &mut Writer) {
+        to.bool(self.fixed);
+        for area in [&self.caret, &self.ring] {
+            to.option(area.as_ref(), area_out);
+        }
+        self.caret_ink.iter().chain(&self.ink).for_each(|v| to.u8(*v));
+        for all in [&self.selection, &self.found, &self.found_now, &self.composed] {
+            to.list(&all[..all.len().min(MAX_MARKS)], area_out);
+        }
+    }
+
+    fn read(from: &mut Reader<'_>) -> Result<Marks, Fault> {
+        let fixed = from.bool()?;
+        let (caret, ring) = (from.option(area_in)?, from.option(area_in)?);
+        let mut ink = [0; 7];
+        for v in &mut ink {
+            *v = from.u8()?;
+        }
+        let [a, b, c, d, e, f, g] = ink;
+        let mut areas = || from.list(MAX_MARKS, "marks", area_in);
+        let (selection, found, found_now, composed) = (areas()?, areas()?, areas()?, areas()?);
+        Ok(Marks { fixed, caret, caret_ink: [a, b, c, d], ink: [e, f, g], ring, selection, found, found_now, composed })
+    }
+}
+
 impl List {
     fn write(&self, to: &mut Writer) {
         area_out(to, &self.area);
@@ -365,6 +435,16 @@ impl Favor {
                 to.text(url);
                 to.text(cut(name, MAX_NAME));
             }
+            Favor::Marks(marks) => {
+                to.u8(5);
+                marks.write(to);
+            }
+            Favor::Found { count, more, at } => {
+                to.u8(6);
+                to.u32(*count);
+                to.bool(*more);
+                to.option(*at, Writer::u32);
+            }
         }
     }
 
@@ -381,6 +461,14 @@ impl Favor {
             }
             3 => Favor::Post(Post::read(from)?),
             4 => Favor::Save { url: text(from, MAX_PASTE)?, name: text(from, MAX_NAME)? },
+            5 => Favor::Marks(Marks::read(from)?),
+            6 => {
+                let (count, more, at) = (from.u32()?, from.bool()?, from.option(Reader::u32)?);
+                if at.is_some_and(|at| at >= count) {
+                    return Err(Fault::Value("match"));
+                }
+                Favor::Found { count, more, at }
+            }
             _ => return Err(Fault::Value("favor")),
         })
     }
@@ -406,6 +494,14 @@ impl Deed {
                     to.option(f.modified, Writer::u64);
                 });
             }
+            Deed::Find(words) => {
+                to.u8(2);
+                to.text(cut(words, MAX_WORDS));
+            }
+            Deed::FindNext { back } => {
+                to.u8(3);
+                to.bool(*back);
+            }
         }
     }
 
@@ -419,6 +515,8 @@ impl Deed {
                     Ok(Picked { number, name, size: from.u64()?, modified: from.option(Reader::u64)? })
                 })?,
             },
+            2 => Deed::Find(text(from, MAX_WORDS)?),
+            3 => Deed::FindNext { back: from.bool()? },
             _ => return Err(Fault::Value("deed")),
         })
     }

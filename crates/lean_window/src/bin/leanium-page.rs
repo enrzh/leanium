@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use lean_ipc::act::Act;
 use lean_ipc::control::{self, Control, FromBrowser, FromHelper, Role, Sent};
-use lean_ipc::favor::{Saved, MAX_SAVED};
+use lean_ipc::favor::{Favor, Marks, Saved, MAX_SAVED};
 use lean_ipc::scene::{Head, News, Pixels, MAX_PIECE};
 use lean_ipc::still::{Down, Laid, Open, Up, Window, BUILD, MAX_DOCUMENT, MAX_HEIGHT, MAX_WIDTH};
 use lean_ipc::want::{Got, Want};
@@ -258,6 +258,7 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, messages: &Messages, dialogs: D
         window,
         rasterizer: Rasterizer::new(GLYPHS, DecodedImages::new(IMAGES)),
         laid: None,
+        marks: Marks::default(),
         generation: 0,
         unsent: true,
         awaiting: false,
@@ -326,6 +327,8 @@ struct Page<'a, 'p> {
     rasterizer: Rasterizer,
     /// The layout that was sent last.
     laid: Option<Laid>,
+    /// What was sent last of what is drawn over the page.
+    marks: Marks,
     /// The one of the session that it is of.
     generation: u64,
     /// The page has changed since.
@@ -379,6 +382,12 @@ impl Page<'_, '_> {
             (self.unsent, self.awaiting) = (false, true);
             send(self.port, 0, Up::Laid(laid.clone()))?;
             self.laid = Some(laid);
+        }
+        // The search goes on with this, too, whether or not it is sent.
+        let marks = favors::marks(&self.session.overlay());
+        if !self.unsent && marks != self.marks {
+            send(self.port, self.command, Up::Favor(Favor::Marks(marks.clone())))?;
+            self.marks = marks;
         }
         for update in self.session.take_updates() {
             match favors::outgoing(update) {

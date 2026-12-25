@@ -1,6 +1,6 @@
 //! The messages of a page as still pictures.
 
-use lean_ipc::favor::{Ask, Deed, Favor, List, Picked, Post, Question, Reply, Saved};
+use lean_ipc::favor::{Ask, Deed, Favor, List, Marks, Picked, Post, Question, Reply, Saved};
 use lean_ipc::still::{Down, Laid, Open, Up, Window};
 use lean_ipc::want::{Got, Want};
 use lean_ipc::{frame, Frames, Message};
@@ -65,6 +65,13 @@ fn favors_and_deeds_arrive_as_sent() {
     let list = List { area: [1.0, 2.0, 3.0, 4.0], fixed: true, options: vec![("a".into(), true), ("b".into(), false)], selected: Some(1) };
     there_and_back(Up::Favor(Favor::List(Some(list))));
     there_and_back(Up::Favor(Favor::List(None)));
+    let area = [1.0, 2.0, 3.0, 4.0];
+    let marks = Marks { fixed: true, caret: Some(area), caret_ink: [1, 2, 3, 4], ink: [5, 6, 7], ring: None, selection: vec![area], found: vec![area; 3], found_now: vec![area], composed: Vec::new() };
+    there_and_back(Up::Favor(Favor::Marks(marks)));
+    there_and_back(Up::Favor(Favor::Found { count: 3, more: true, at: Some(2) }));
+    assert!(hostile(&Up::Favor(Favor::Found { count: 3, more: true, at: Some(3) }), |_| {}).is_err());
+    there_and_back(Down::Deed(Deed::Find("words".into())));
+    there_and_back(Down::Deed(Deed::FindNext { back: true }));
     there_and_back(Up::Favor(Favor::Save { url: "data:,a".into(), name: "a".into() }));
     there_and_back(Up::Saved(Saved::Head { name: "a".into(), mime: "text/plain".into(), length: 1 }));
     there_and_back(Up::Saved(Saved::Piece(vec![1])));
