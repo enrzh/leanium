@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use lean_dom::NodeId;
 use lean_decode::audio::Decoder;
+use lean_decode::Denied;
 use lean_js::{
     MediaFailure, MediaId, MediaPreload, MediaReadiness, MediaRequest, MediaSupport, MediaUpdate,
 };
@@ -743,13 +744,19 @@ impl Player {
             && self.has_content()
     }
 
+    /// After an error. Its processes end now, not with the element.
+    fn give_up(&mut self) {
+        self.halt();
+        (self.broken, self.buffering) = (true, false);
+        (self.clip, self.film) = (None, None);
+    }
+
     /// Whether the process of the sound or of the film is lost, which is the end:
     /// the element has an `error` then.
     fn lost(&mut self, id: MediaId) -> bool {
         let lost = self.clip.as_ref().is_some_and(Decoder::is_lost) || self.film.as_ref().is_some_and(Film::is_lost);
         if lost && !self.broken {
-            self.halt();
-            (self.broken, self.buffering) = (true, false);
+            self.give_up();
             let why = "the media cannot be decoded".to_owned();
             self.link.tell(id, MediaUpdate::Failed(MediaFailure::Decode, why));
         }
@@ -766,8 +773,7 @@ impl Player {
             return;
         }
         if stream.failed() {
-            self.halt();
-            (self.broken, self.buffering) = (true, false);
+            self.give_up();
             let why = "the media could not be fetched".to_owned();
             return self
                 .link
@@ -898,6 +904,8 @@ impl Player {
         if self.has_content() {
             self.at = self.at.min(self.duration());
             self.draw();
+        }
+        if self.has_content() || self.broken {
             self.link.tell(id, MediaUpdate::Seeked(self.at));
         }
     }
@@ -913,19 +921,18 @@ impl Player {
             true => Film::open(&stream),
             false => Ok(None),
         };
-        let clip = Decoder::open(Arc::new(Reader(stream.clone(), CLIP)));
-        if clip.is_none() {
+        let silent = matches!(&film, Ok(Some(film)) if !film.has_sound());
+        let clip = match silent {
+            true => Ok(None),
+            false => Decoder::open(Arc::new(Reader(stream.clone(), CLIP))).map(Some),
+        };
+        if !matches!(clip, Ok(Some(_))) {
             stream.release(CLIP);
         }
-        let (film, clip) = match film {
-            Ok(film) if film.is_some() || clip.is_some() => (film, clip),
-            _ if stream.failed() => return self.link.tell(id, network),
-            _ => {
-                return self.link.tell(
-                    id,
-                    failed(MediaFailure::NotSupported, "the media cannot be decoded"),
-                )
-            }
+        let (film, clip) = match content(film, clip) {
+            Ok(content) => content,
+            Err(_) if stream.failed() => return self.link.tell(id, network),
+            Err(why) => return self.link.tell(id, failed(MediaFailure::NotSupported, why)),
         };
         let size = film.as_ref().map_or((0, 0), Film::size);
         (self.clip, self.film, self.stream) = (clip, film, Some(stream));
@@ -937,6 +944,19 @@ impl Player {
         self.buffering = true;
         self.draw();
         self.mind(id);
+    }
+}
+
+/// What is played of a file, given what came of its film and of its sound. An
+/// error is why nothing is. A film is only silent if it has no sound, or one of a
+/// kind that is not decoded; if the decoder was lost or there was none to be had,
+/// that says nothing about the file.
+fn content<F, C>(film: Result<Option<F>, ()>, clip: Result<Option<C>, Denied>) -> Result<(Option<F>, Option<C>), &'static str> {
+    match (film, clip) {
+        (Ok(film), Ok(clip)) if film.is_some() || clip.is_some() => Ok((film, clip)),
+        (Ok(Some(film)), Err(Denied::Unfit)) => Ok((Some(film), None)),
+        (_, Err(Denied::Busy)) => Err("the page plays too much at once"),
+        _ => Err("the media cannot be decoded"),
     }
 }
 
@@ -1008,6 +1028,21 @@ fn obey(player: &mut Player, id: MediaId, command: Command) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_film_is_only_silent_without_a_sound() {
+        let film = || Ok(Some('f'));
+        let none: Result<Option<char>, ()> = Ok(None);
+        let sound = || Ok(Some('s'));
+        assert_eq!(content(film(), sound()), Ok((Some('f'), Some('s'))));
+        assert_eq!(content(none, sound()), Ok((None, Some('s'))));
+        assert_eq!(content::<_, char>(film(), Ok(None)), Ok((Some('f'), None)));
+        assert_eq!(content::<_, char>(film(), Err(Denied::Unfit)), Ok((Some('f'), None)));
+        assert!(content::<_, char>(film(), Err(Denied::Lost)).is_err());
+        assert!(content::<_, char>(film(), Err(Denied::Busy)).is_err());
+        assert!(content::<char, _>(Err(()), sound()).is_err());
+        assert!(content::<_, char>(none, Err(Denied::Unfit)).is_err());
+    }
 
     #[test]
     fn types() {

@@ -35,6 +35,8 @@ pub(crate) struct Frame {
 pub(crate) struct Film {
     source: Arc<Stream>,
     track: Box<Track>,
+    /// The file has a track of sound, whether that can be decoded or not.
+    sounds: bool,
     decoder: Decoder,
     /// The sample that is decoded next.
     next: usize,
@@ -53,7 +55,7 @@ impl Film {
         if !matches!(found, Ok(Some(_))) {
             source.release(PICTURES);
         }
-        let Some(track) = found? else {
+        let Some((track, sounds)) = found? else {
             return Ok(None);
         };
         let size = (track.width, track.height);
@@ -61,6 +63,7 @@ impl Film {
         Ok(Some(Film {
             source: source.clone(),
             track,
+            sounds,
             decoder,
             next: 0,
             waiting: Vec::new(),
@@ -75,6 +78,11 @@ impl Film {
 
     pub fn size(&self) -> (u32, u32) {
         (self.track.width, self.track.height)
+    }
+
+    /// Whether the file says that there is sound, too.
+    pub fn has_sound(&self) -> bool {
+        self.sounds
     }
 
     /// Whether the process that decodes it is gone for good.
@@ -215,8 +223,8 @@ fn body(source: &Stream, place: &Place) -> Result<Vec<u8>, ()> {
         .ok_or(())
 }
 
-/// The pictures of the file, `None` if it has none.
-fn tables(source: &Stream) -> Result<Option<Box<Track>>, ()> {
+/// The pictures of the file, `None` if it has none, and whether it has sound.
+fn tables(source: &Stream) -> Result<Option<(Box<Track>, bool)>, ()> {
     let len = source.len().ok_or(())?;
     let mut boxes = places(source);
     if boxes.next().is_none_or(|first| &first.kind != b"ftyp") {
@@ -226,10 +234,11 @@ fn tables(source: &Stream) -> Result<Option<Box<Track>>, ()> {
         return Ok(None);
     };
     let movie = body(source, &moov)?;
+    let sounds = crate::mp4::media_of(&movie, b"soun").is_some();
     match crate::mp4::video_of(&movie, len) {
         Video::None => Ok(None),
         Video::Unsupported => Err(()),
-        Video::Track(track) => Ok(Some(track)),
+        Video::Track(track) => Ok(Some((track, sounds))),
         Video::Fragmented if len <= MAX_FRAGMENTED => {
             let mut demuxer = Demuxer::new(&movie).ok_or(())?;
             for moof in boxes.filter(|b| &b.kind == b"moof") {
@@ -237,8 +246,27 @@ fn tables(source: &Stream) -> Result<Option<Box<Track>>, ()> {
                     return Err(());
                 }
             }
-            demuxer.finish().map(|t| Some(Box::new(t))).ok_or(())
+            demuxer.finish().map(|t| Some((Box::new(t), sounds))).ok_or(())
         }
         Video::Fragmented => Err(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_film_knows_whether_there_is_sound() {
+        let files: [(&[u8], bool); 2] = [
+            (include_bytes!("../tests/data/red-frag.mp4"), false),
+            (include_bytes!("../tests/data/both-frag.mp4"), true),
+        ];
+        for (file, sounds) in files {
+            let stream = Stream::new();
+            assert!(stream.start(Some(file.len()), false) && stream.append(0, file));
+            stream.finish();
+            assert_eq!(tables(&stream).unwrap().unwrap().1, sounds);
+        }
     }
 }
