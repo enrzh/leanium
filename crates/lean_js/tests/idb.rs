@@ -1303,6 +1303,45 @@ fn hostile_pages() {
     );
 }
 
+/// The next list from the database that `fits` is gone through as `made` says:
+/// a page can change how the prelude takes its own lists apart.
+const FORGE: &str = r#"
+const forge = (fits, made) => {
+  const proto = Array.prototype;
+  const real = proto[Symbol.iterator];
+  proto[Symbol.iterator] = function () {
+    if (!fits(this)) return Reflect.apply(real, this, []);
+    proto[Symbol.iterator] = real;
+    return Reflect.apply(real, made, []);
+  };
+};
+"#;
+
+/// Too many arrays in each other would end the process, as reading them needs
+/// the stack.
+#[test]
+fn forged_keys_are_not_deeper_than_real_ones() {
+    check(&format!(
+        r#"{FORGE}
+        const db = await open('f', 1, (db) => {{ db.createObjectStore('s').put(1, 1); }});
+        const store = () => db.transaction('s', 'readwrite').objectStore('s');
+        const nested = (n) => '\x50'.repeat(n) + '\0'.repeat(n);
+        const depth = (v) => {{ let n = 0; for (; Array.isArray(v); v = v[0]) n++; return n; }};
+        const read = async (n) => {{
+          forge((list) => list.length === 3 && typeof list[0] === 'string' && list[0][0] === '\x10', [nested(n), nested(n)]);
+          return (await ask(store().openKeyCursor())).key;
+        }};
+        same(depth(await read(256)), 256);
+        same(await read(257) === undefined, true);
+        // What a page may store is as deep as before.
+        let key = [];
+        for (let i = 1; i < 256; i++) key = [key];
+        same(depth(await ask(store().put(1, key))), 256);
+        same(nameOf(() => store().put(1, [key])), 'DataError');
+        "#
+    ));
+}
+
 /// Many random operations, compared with a simple model in script.
 #[test]
 fn agrees_with_a_model() {

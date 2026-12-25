@@ -252,7 +252,9 @@ fn encode<'s>(
     Ok(())
 }
 
-/// The length of the key at the beginning, 0 if there is none.
+/// The length of the key at the beginning, 0 if there is none. Script can change
+/// what the prelude holds a key in, so any bytes may come here: arrays are not
+/// deeper than `encode` makes them, and `decode` relies on that.
 fn key_length(bytes: &[u8]) -> usize {
     let mut depth = 0;
     let mut at = 0;
@@ -277,7 +279,7 @@ fn key_length(bytes: &[u8]) -> usize {
                 }
             }
             Some(0x40) => end(at),
-            Some(0x50) => {
+            Some(0x50) if depth < MAX_DEPTH => {
                 depth += 1;
                 Some(at + 1)
             }
@@ -359,7 +361,7 @@ fn decode<'s>(
             v8::ArrayBuffer::with_backing_store(scope, &store).into()
         }
         _ => {
-            // Not deeper than `encode` went.
+            // Not deeper than `key_length` allows.
             let mut items = Vec::new();
             let mut rest = &own[1..];
             while rest.first().is_some_and(|&b| b != 0) {
@@ -418,6 +420,9 @@ fn key<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, mut rv: Ret) {
 /// `idbValue(0, key)`: undoes `idbKey`.
 fn value(scope: Scope, args: Args, mut rv: Ret) {
     let bytes = bytes_from_js(scope, args.get(1));
+    if bytes.len() > MAX_KEY {
+        return;
+    }
     if let Some(value) = decode(scope, &mut &bytes[..]) {
         rv.set(value);
     }
