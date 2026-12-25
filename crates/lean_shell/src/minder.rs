@@ -51,6 +51,7 @@ impl Driver {
             };
             let job = script_job(PageSecurity::worker_request(&request, url), &self.opts);
             let rules = match self.minder.rules.get(&request.worker) {
+                Some(rules) if request.kind == WorkerScriptKind::JsonImport => rules.requests.clone(),
                 Some(rules) => rules.imports.clone(),
                 // The page starts it.
                 None if first => self.security.clone(),
@@ -110,9 +111,10 @@ impl Driver {
                 self.services.borrow_mut().worker_pages.insert(worker, own);
             }
         }
+        let mime = crate::security::declared_type(&response.headers).unwrap_or_default();
         // Scripts of workers are always UTF-8.
         let (source, _) = encoding_rs::UTF_8.decode_with_bom_removal(&response.body);
-        Ok(WorkerSource { url: response.final_url, source: source.into_owned(), allow_eval })
+        Ok(WorkerSource { url: response.final_url, mime, source: source.into_owned(), allow_eval })
     }
 
     /// Whether the page is not finished because of a request or a worker.
