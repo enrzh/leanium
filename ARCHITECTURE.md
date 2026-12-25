@@ -72,7 +72,8 @@ Steps, with where each is:
    (`tiles.rs`) and never waits for the page, so scrolling goes on while scripts run.
    `position: fixed` boxes are painted as a separate layer (`fixed.rs`).
    Tiles off screen are kept LZ4-packed.
-6. Script engine (`lean_js`): one V8 isolate per page, one wrapper per node,
+6. Script engine (`lean_js`): one V8 isolate per page, and one for each frame
+   of another origin (`lean_shell::frames`), one wrapper per node,
    wrappers of detached trees freed by a collection pass (`collect.rs`). Startup
    uses a snapshot of the context made once and embedded in the binary, one per
    mode (JIT, jitless; `snapshot.rs`). V8 code caches of scripts seen twice are
@@ -118,11 +119,11 @@ The rules are the target; the notes say what the code does today.
      pointer compression (default feature, limits the heap to 4 GB).
 7. Compaction and compression (`lean_mem`). Implemented: compressed style
    sheet sources (`CompressedStr`), packed tiles, and the pressure ladder below.
-   The snapshot container (`SnapshotWriter`, `tree`) exists in `lean_mem`, but
-   `lean_shell` and `lean_window` do not use it: a frozen page keeps its
-   document and scripts in memory.
-8. One process per browser by default; process isolation is a later, opt-in
-   mode. It does not exist yet.
+   A frozen page has the arrays of its document packed
+   (`lean_shell::session::freeze`, `lean_sys::FrozenArenas`) and keeps its script
+   heap. The snapshot container (`SnapshotWriter`, `tree`) exists in `lean_mem`,
+   but `lean_shell` and `lean_window` do not use it.
+8. One process per browser. Process isolation does not exist yet.
 
 ### Tab lifecycle and pressure
 
@@ -132,7 +133,7 @@ The rules are the target; the notes say what the code does today.
 |---|---|---|
 | active | nothing | |
 | hidden | tiles, display lists, decoded images; timers slowed, no animations | picture shown at once, painted again meanwhile |
-| frozen | also styles, layout, parsed sheets, unused script memory; no script runs | layout is redone |
+| frozen | also parsed sheets and unused script memory; the document is packed; no script runs. Styles and layout only if memory is short | what was dropped is made again |
 | discarded | the page; address, history, scroll position, form values are kept | page loaded again |
 
 Hidden becomes frozen after `--freeze-after` (default 30 s) and discarded after
@@ -155,7 +156,8 @@ and its own tab states.
 2. Everything is incremental where it was built to be: restyle, layout update,
    tile stamps (an unchanged band keeps its tiles across layouts).
 3. Parallel where it pays: sub-resource fetching on a bounded pool, page
-   thread, UI thread and raster thread(s) separate. `lean_style` starts no threads.
+   thread, UI thread and raster thread(s) separate. `lean_style` matches selectors
+   on up to eight threads in documents of 12,000 nodes and more.
 4. GPU compositing exists only as an experiment (`lean_window` feature `gpu`,
    `--compositor gpu`). Software raster is the path in use.
 5. Cache-friendly data: arenas, indices instead of pointers.
@@ -190,8 +192,9 @@ mechanisms. Every request but the document itself goes through one gate
   limits, timeouts (`lean_net/tests/hostile.rs`).
 - Profile: `--profile DIR` keeps cookies and the HTTP cache on disk with `0700`/`0600`
   permissions, CRC-checked files, one writer at a time. `Profile::open_with_key`
-  can encrypt every file, but neither binary calls it, and keychain integration
-  is not written; profiles are therefore stored unencrypted today. The headless
+  encrypts every file. On macOS the window does that for the profile in the
+  user's data directory, with a key from the keychain (`lean_window::sealed`).
+  A profile given with `--profile` is not encrypted. The headless
   binary keeps nothing without `--profile`. The window keeps a profile in the
   user's data directory unless `--incognito` or `--script` is given.
 - Untrusted input: no `unsafe` outside `lean_sys` and the V8 FFI; parse errors
@@ -199,17 +202,17 @@ mechanisms. Every request but the document itself goes through one gate
 
 ## Not there yet
 
-Nested documents (`<iframe>` is a replaced box of default size with no content;
-`lean_dom` has a design note), canvas display (2D commands are produced by
-`lean_js` and `lean_paint` can draw them, but `lean_shell` does not connect
-them, so `getContext` returns null), audio and video playback (the elements
-exist; `<video poster>` is loaded), WebGL, IndexedDB, service workers,
-persistent `localStorage`, extensions, printing, accessibility tree, DevTools,
-spell check, a downloads interface, Linux and Windows builds (the repository
-records builds and tests on macOS only; `lean_sys` has Linux branches for
-memory and pressure, the window has Linux and Windows data-directory paths, the
-clipboard and the allocator switch are macOS code), HTTP/3, process isolation,
-GPU raster. `MILESTONES.md` lists the evidence for each.
+Audio and video playback (the elements and their script side exist; `<video
+poster>` is loaded), WebGL, service and shared workers, dialogs (`alert`,
+`confirm` and `prompt` only write to the console), permission questions, page
+zoom, context menu, printing, accessibility tree, spell check, settings,
+bookmarks, password storage, DevTools, extensions, Linux and Windows builds (the
+repository records builds and tests on macOS only; `lean_sys` has Linux branches
+for memory and pressure, the window has Linux and Windows data-directory paths,
+the clipboard and the allocator switch are macOS code), process isolation. HTTP/3
+and GPU compositing are behind cargo features that are off by default. A page can
+still end the process; `MILESTONES.md` has these findings, and the evidence for
+each feature.
 
 ## Engineering rules
 
