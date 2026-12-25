@@ -41,6 +41,10 @@ fn flow(t: &Tree, styles: &[Rc<ComputedStyle>], id: u32, scroller: bool) -> Reac
             continue;
         }
         let st = &styles[c.style as usize];
+        // Where a transform takes a box is in what is painted.
+        if st.is_transformed() {
+            continue;
+        }
         let (mut x, mut y) = (c.x, c.y);
         if st.layout.position == Position::Relative {
             let i = st.inset();
@@ -208,7 +212,8 @@ fn open(t: &Tree, styles: &[Rc<ComputedStyle>], id: u32, own: bool) -> Open {
             }
         }
     }
-    if own {
+    // A box without a size is nothing to scroll to.
+    if own && (b.w > 0.0 || b.h > 0.0) {
         reach.add(0.0, 0.0, b.w, b.h);
     }
     Open {
