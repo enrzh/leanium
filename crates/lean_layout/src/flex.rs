@@ -40,6 +40,9 @@ const MAX_ROWS: u32 = 20_000;
 /// are not even handed over. It ends the process if there are 65,536 of them in
 /// one repetition with names.
 const MAX_TRACKS: usize = 10_000;
+/// Lines of more items than this are not balanced. `taffy` needs 4 bytes for
+/// each item times each line, which are at most 36 MB then.
+const MAX_BALANCED: usize = 3_000;
 
 /// Height of the items that [`settle_rows`] adds: practically nothing.
 const SPECK: f32 = 0.004;
@@ -746,6 +749,13 @@ impl<'a> Engine<'a> {
         self.container_with(id, w, h, e, self.shared(id).map(|s| &**s))
     }
 
+    /// Whether a container has more items than can be balanced.
+    #[cold]
+    fn many_items(&self, id: u32) -> bool {
+        let items = self.t.children(id).filter(|&c| !self.t.b(c).has(ABS));
+        items.take(MAX_BALANCED + 1).count() > MAX_BALANCED
+    }
+
     /// The style of a container with tracks from outside.
     pub fn container_with(
         &self,
@@ -808,6 +818,8 @@ impl<'a> Engine<'a> {
                 FlexWrap::Nowrap => taffy::FlexWrap::NoWrap,
                 FlexWrap::Wrap => taffy::FlexWrap::Wrap,
                 FlexWrap::WrapReverse => taffy::FlexWrap::WrapReverse,
+                FlexWrap::Balance if self.many_items(id) => taffy::FlexWrap::Wrap,
+                FlexWrap::BalanceReverse if self.many_items(id) => taffy::FlexWrap::WrapReverse,
                 FlexWrap::Balance => taffy::FlexWrap::Balance,
                 FlexWrap::BalanceReverse => taffy::FlexWrap::BalanceReverse,
             },

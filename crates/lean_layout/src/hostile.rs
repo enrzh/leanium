@@ -392,3 +392,29 @@ fn more_tracks_in_a_repetition_than_can_be_counted() {
         }
     }
 }
+
+/// Balancing takes memory for each item times each line.
+#[test]
+fn too_many_items_to_balance() {
+    // Three boxes fit into a line. This is where the last four are.
+    let last = |n: usize, wrap: &str| {
+        let items = "<i style='flex:none;width:30px;height:9px'></i>".repeat(n - 4);
+        let html = format!(
+            "<div style='display:flex;flex-wrap:{wrap};width:100px'>\
+             {items}<b id=a style='width:30px'></b><b id=b style='width:30px'></b>\
+             <b id=c style='width:30px'></b><b id=d style='width:30px'></b></div>"
+        );
+        let p = page(&html);
+        ["a", "b", "c", "d"].map(|i| p.rect(i).x)
+    };
+    // Four boxes: two and two, or three and one.
+    assert_eq!(last(4, "balance"), [0.0, 30.0, 0.0, 30.0]);
+    assert_eq!(last(4, "wrap"), [0.0, 30.0, 60.0, 0.0]);
+    for (wrap, plain) in [
+        ("balance", "wrap"),
+        ("wrap-reverse balance", "wrap-reverse"),
+    ] {
+        assert_eq!(last(3_001, wrap), last(3_001, plain));
+        assert_ne!(last(2_998, wrap), last(2_998, plain));
+    }
+}
