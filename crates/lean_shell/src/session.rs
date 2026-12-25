@@ -46,6 +46,8 @@ mod screen;
 mod sheets;
 mod states;
 pub(crate) mod view;
+mod whole;
+pub use whole::Whole;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -513,6 +515,8 @@ pub struct Arrived {
     may_seek: bool,
     /// Those that the URL was about; it does not show them any more.
     passages: Vec<find::Passage>,
+    /// Those of the response, for [`Arrived::into_whole`].
+    headers: Vec<(String, String)>,
 }
 
 impl std::fmt::Debug for Arrived {
@@ -617,6 +621,7 @@ impl Arrived {
             framed: frame.is_some(),
             may_seek,
             passages,
+            headers: response.headers,
         })))
     }
 
@@ -652,6 +657,7 @@ impl Arrived {
             framed: true,
             may_seek: false,
             passages: Vec::new(),
+            headers: Vec::new(),
         }
     }
 
