@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use lean_dom::NodeId;
 
-use crate::state::{Heap, Shared, State};
+use crate::state::{Alarm, Heap, Shared, State};
 
 /// Isolate data slot holding `*const Shared`.
 const SHARED_SLOT: u32 = 0;
@@ -261,10 +261,15 @@ pub(crate) fn stop_if_lost(isolate: &v8::Isolate, heap: &Heap) {
     }
 }
 
+/// V8 calls it on whatever thread runs into the limit, so it makes no handles and
+/// touches nothing but the [`Alarm`]. That is not enough for it to be called
+/// elsewhere than on the thread of the isolate: V8 opens a scope for handles
+/// around it, which is that thread's. `platform` keeps other threads away.
 unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial: usize) -> usize {
     // SAFETY: `data` is the `Heap` passed in `watch_heap_limit`. The `Shared`
-    // it belongs to outlives the isolate and never lets go of it.
-    let heap = unsafe { &*(data as *const Heap) };
+    // it belongs to outlives the isolate and never lets go of it. Only the part
+    // that may be shared between threads is borrowed.
+    let heap: &Alarm = unsafe { &(*(data as *const Heap)).alarm };
     // Perhaps not the heap but an array buffer hit its limit, and script gets
     // an exception for that. The refusal may also be an old one, so the heap is
     // looked at before script goes on.

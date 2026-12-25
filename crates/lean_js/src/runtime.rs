@@ -291,10 +291,7 @@ impl JsRuntime {
         isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
         isolate.set_capture_stack_trace_for_uncaught_exceptions(true, 10);
 
-        let heap = Rc::new(Heap {
-            buffer_refused,
-            ..Heap::default()
-        });
+        let heap = Rc::new(Heap::new(buffer_refused));
         let shared = new_shared(&config, host, document, url, heap, inside, link);
         Frames::plant(&shared, &config);
         workers::unpack_port(&shared);
