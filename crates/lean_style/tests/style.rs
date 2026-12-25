@@ -5115,6 +5115,7 @@ fn aligned_to_the_middle_of_anchors() {
     }
     let has = |css: &str| Page::new(&format!("<p style='{css}'>")).map.has_anchors();
     assert!(has("position-area: top") && has("top: anchor(top)"));
+    assert!(has("position-try-fallbacks: flip-x"));
     assert!(!has(
         "anchor-name: --a; position-anchor: --a; align-self: center"
     ));
