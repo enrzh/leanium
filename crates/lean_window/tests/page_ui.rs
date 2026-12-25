@@ -333,9 +333,12 @@ fn links_save_files() {
     t.open(&format!("{at}/links"));
     t.click(20.0, 20.0);
     assert!(t.saved("mine.txt").ends_with(b"the data"));
+    // What comes within 50 ms counts as the same press, which saves one file.
+    std::thread::sleep(Duration::from_millis(80));
     t.click(20.0, 60.0);
     let made = t.saved("made.txt");
     assert!(made.len() == 1_000_000 && made.iter().all(|b| *b == b'a'));
+    std::thread::sleep(Duration::from_millis(80));
     t.click(20.0, 100.0);
     assert_eq!(t.saved("a.bin"), b"attached");
     assert_eq!(t.b.title(), "links", "the page stays");
@@ -381,9 +384,12 @@ fn the_user_finds_text() {
     assert_eq!(t.b.found(), None);
 }
 
+/// With a script, or nothing could be asked of the page afterwards.
+const PRINTED: &str = "<title>needles</title><p>One needle</p><p>nee<b>dle</b> two</p><script>0</script>";
+
 #[test]
 fn the_user_saves_a_page_as_pdf() {
-    let (at, _) = serve(&[("/needles", NEEDLES)]);
+    let (at, _) = serve(&[("/needles", PRINTED)]);
     let mut t = Bench::new("print");
     t.open(&format!("{at}/needles"));
     t.key("cmd+p");
