@@ -319,24 +319,41 @@ impl Services {
         }
         for record in &news.records {
             let before = nodes.len();
+            // Whether they load anew if they have it already.
+            let mut again = true;
             let node = match *record {
                 lean_js::MutationRecord::ChildInserted { child: node, .. } if doc.is_alive(node) => {
                     pictures::within(doc, node, &mut seen, &mut nodes);
+                    let new = nodes.split_off(before);
+                    nodes.extend(new.into_iter().filter(|&n| !self.pictures.stays(doc, n)));
+                    again = nodes.get(before) == Some(&node);
                     pictures::beside(doc, node, &mut nodes);
+                    again |= doc.tag(node) == Some(a::SOURCE);
                     node
                 }
-                // A `<source>` may be gone.
-                lean_js::MutationRecord::ChildRemoved { parent: node, .. } if doc.is_alive(node) && doc.tag(node) == Some(a::PICTURE) => {
-                    nodes.extend(doc.children(node).filter(|&n| doc.tag(n) == Some(a::IMG)));
-                    node
+                // A `<source>` may be gone, or what it was for.
+                lean_js::MutationRecord::ChildRemoved { parent, child } if doc.is_alive(parent) && doc.tag(parent) == Some(a::PICTURE) => {
+                    if !doc.is_alive(child) || doc.tag(child) == Some(a::SOURCE) {
+                        // Nobody knows any more whether it was before them.
+                        again = false;
+                        nodes.extend(doc.children(parent).filter(|&n| doc.tag(n) == Some(a::IMG)));
+                        parent
+                    } else {
+                        nodes.extend((doc.tag(child) == Some(a::IMG)).then_some(child));
+                        child
+                    }
                 }
                 lean_js::MutationRecord::Attribute { element: node, name } if doc.is_alive(node) && pictures::counts(doc, node, name) => {
+                    again = matches!(doc.atom_str(name), "src" | "srcset" | "sizes" | "media" | "type");
                     pictures::beside(doc, node, &mut nodes);
                     nodes.extend((doc.tag(node) == Some(a::IMG)).then_some(node));
                     node
                 }
                 _ => continue,
             };
+            if again {
+                nodes[before..].iter().for_each(|&n| self.pictures.load_again(n));
+            }
             if nodes.len() > before && pictures::is_inert(doc, node) {
                 nodes.truncate(before);
             }

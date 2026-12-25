@@ -86,6 +86,7 @@ fn serve(mut stream: TcpStream, hits: &Hits, routes: &[Route]) {
     }
     let missing = route("", "text/plain", "nope");
     let (status, r) = match routes.iter().find(|r| r.path == path) {
+        Some(r) if path == "/404.png" => ("404 Not Found", r),
         Some(r) => ("200 OK", r),
         None => ("404 Not Found", &missing),
     };
@@ -612,6 +613,7 @@ fn an_element_hears_of_its_last_picture() {
         route("/p.html", "text/html", "<!doctype html><img id=a><picture id=p><img id=b src=/b.png></picture><script>
             var L = []; for (const i of [a, b]) { i.onload = () => L.push(i.id + i.naturalWidth); i.onerror = () => L.push(i.id + '!') }</script>"),
         route("/b.png", "image/png", png(7, 5)),
+        route("/404.png", "image/png", png(7, 5)),
         route("/slow.png", "image/png", png(9, 5)).after(300),
         route("/c.png", "image/png", png(8, 5)),
     ]);
@@ -634,7 +636,29 @@ fn an_element_hears_of_its_last_picture() {
         // Whoever tries once more asks once more.
         then("a.src = '/none.png'", "a!");
         then("a.src = ''; L.push(a.complete)", "true,a!");
-        then("a.removeAttribute('src'); L.push(a.complete, a.naturalWidth)", "true,0");
+        // What is there no more is gone at once, and nobody waits for it.
+        then("a.src = '/b.png'", "a7");
+        then("a.removeAttribute('src'); L.push(a.complete, a.naturalWidth, a.width, a.currentSrc)", "true,0,0,");
+        then("a.src = '/slow.png?1'; const w = a.decode().catch((e) => L.push(e.name)); a.removeAttribute('src'); L.push(a.complete)", "true,EncodingError");
+        then("a.decode().catch((e) => L.push(e.name)); new Image().decode().catch((e) => L.push(e.name))", "EncodingError,EncodingError");
+        then("const i = document.implementation.createHTMLDocument().createElement('img'); i.src = '/b.png'; i.decode().catch((e) => L.push(e.name))", "EncodingError");
+        // Broken from the start, but nobody sees that before the event.
+        then("a.src = 'http://['; L.push(a.complete)", "false,a!");
+        // The size is that of the picture, without what is around it.
+        then("b.style = 'padding: 5px; border: 2px solid'; L.push(b.width, b.height)", "7,5");
+        // Each of these asks anew; another base or place does not.
+        then("b.crossOrigin = 'use-credentials'", "b7");
+        then("b.crossOrigin = 'use-credentials'; L.push(0)", "0");
+        then("b.referrerPolicy = 'no-referrer'", "b7");
+        then("b.sizes = '7px'", "b7");
+        then("const e = document.createElement('base'); e.href = '/elsewhere/'; document.head.append(e); a.setAttribute('src', '/b.png')", "a7");
+        then("document.body.append(a); L.push(0)", "0");
+        then("document.querySelector('base').remove()", "");
+        then("b.removeAttribute('crossorigin'); b.removeAttribute('sizes')", "b7");
+        then("a.removeAttribute('src')", "");
+        // Some servers say that there is none with a picture.
+        then("a.src = '/404.png'; ", "a7");
+        then("a.removeAttribute('src')", "");
         then("a.srcset = '/c.png'", "a8");
         // A `<source>` that comes and goes.
         then("const s = document.createElement('source'); s.srcset = '/c.png'; p.prepend(s)", "b8");
@@ -744,4 +768,50 @@ fn a_picture_that_is_here_can_be_shown() {
         });
     }
     assert_eq!(server.hits("/r.png"), 2, "once for each page");
+}
+
+/// Events come without anybody painting: in a page in the background, and in a
+/// frame far below. Afterwards nobody has anything to do.
+#[test]
+fn pictures_load_where_nobody_looks() {
+    let body = "<!doctype html><img src=/a.png onload=\"n('markup')\"><img src=/none.png onerror=\"n('error')\"><img hidden srcset=/a.png onload=\"n('hidden')\">
+        <script>const L = []; function n(w) { L.push(w) }
+        const i = new Image; i.onload = () => n('new'); i.src = '/a.png?2'; onload = () => { n('window'); (parent.told || (parent.told = [])).push(L.sort().join()) }</script>";
+    let server = Server::start(vec![
+        route("/in.html", "text/html", body),
+        route("/around.html", "text/html", "<!doctype html><div style=height:20000px></div><iframe src=/in.html></iframe><script>var around; onload = () => around = 1</script>"),
+        route("/a.png", "image/png", png(7, 5)).after(50),
+        route("/a.png?2", "image/png", png(7, 5)).after(100),
+    ]);
+    let client = Arc::new(Client::new(Default::default()));
+    for (path, visible) in [("/in.html", false), ("/around.html", true), ("/around.html", false)] {
+        let mut arrived = Arrived::fetch(&client, &Navigation::to(server.url(path)), options()).unwrap();
+        let mut s = PageSession::open(&mut arrived, None, None, visible, &Cancel::default()).unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut eval = |s: &mut PageSession, js: &str| {
+            s.command(Command::Eval(js.into()), Instant::now());
+            s.take_updates().into_iter().find_map(|u| if let Update::Evaluated(v) = u { Some(v.unwrap()) } else { None }).unwrap()
+        };
+        // Only what `wake_at` asks for, and no layout.
+        let idle = |s: &mut PageSession, until: Instant| {
+            let mut runs = 0;
+            while Instant::now() < until {
+                let now = Instant::now();
+                if s.wake_at(now).is_some_and(|t| t <= now) {
+                    s.run(now);
+                    runs += 1;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            runs
+        };
+        let done = if path == "/in.html" { "String(self.told)" } else { "around ? String(self.told) : ''" };
+        while eval(&mut s, done) != "error,hidden,markup,new,window" {
+            assert!(Instant::now() < end, "{path} {visible}: {}", eval(&mut s, done));
+            idle(&mut s, Instant::now() + Duration::from_millis(20));
+        }
+        idle(&mut s, Instant::now() + Duration::from_millis(400));
+        let runs = idle(&mut s, Instant::now() + Duration::from_millis(400));
+        assert!(runs < 40, "{path} {visible}: {runs} runs in 400 ms of rest");
+    }
 }

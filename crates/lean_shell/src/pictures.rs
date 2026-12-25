@@ -65,6 +65,35 @@ struct Picture {
     state: State,
     /// Only the page can say when it is time, and `load` does not wait for it.
     lazy: bool,
+    /// The element has heard of it.
+    told: bool,
+    how: How,
+}
+
+/// What an element says about how to ask, and where it is. Another answer means
+/// another request.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct How {
+    /// 0 without CORS, 2 with cookies.
+    cors: u8,
+    referrer: u8,
+    /// A `<source>` may choose for it.
+    in_picture: bool,
+}
+
+impl How {
+    fn of(doc: &Document, node: NodeId) -> How {
+        const POLICIES: [&str; 8] = [
+            "no-referrer", "no-referrer-when-downgrade", "same-origin", "origin", "strict-origin", "origin-when-cross-origin",
+            "strict-origin-when-cross-origin", "unsafe-url",
+        ];
+        let referrer = doc.attr_by_name(node, "referrerpolicy").and_then(|v| POLICIES.iter().position(|p| v.eq_ignore_ascii_case(p)));
+        How {
+            cors: doc.attr(node, a::CROSSORIGIN).map_or(0, |v| 1 + u8::from(v.eq_ignore_ascii_case("use-credentials"))),
+            referrer: referrer.map_or(0, |i| i as u8 + 1),
+            in_picture: is_in_picture(doc, node),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -128,6 +157,8 @@ pub(crate) struct Pictures {
     pub live: bool,
     /// Elements that the parser has made, until somebody looks at them.
     pub found: Vec<NodeId>,
+    /// Those of them that load again, even if it is what they have.
+    again: HashSet<NodeId>,
     /// Elements whose file is to be sent for, in order.
     queue: VecDeque<NodeId>,
     /// `blob:` files that only the engine knows.
@@ -158,7 +189,8 @@ impl Pictures {
 
     /// Looks what an element asks for now, which may be what it did before.
     pub fn look(&mut self, at: &Asks, node: NodeId) {
-        self.ask(at, node, false);
+        let again = self.again.remove(&node);
+        self.ask(at, node, again);
     }
 
     /// Script has set the `src` or `srcset` of an element, perhaps to what it
@@ -190,7 +222,7 @@ impl Pictures {
             self.forget(node);
             return None;
         }
-        let lazy = is_lazy(doc, node);
+        let (lazy, how) = (is_lazy(doc, node), How::of(doc, node));
         let (key, density) = match shown {
             Some((url, density)) => (key(url.as_str(), doc.attr(node, a::CROSSORIGIN).is_some()), density),
             None => (String::new(), 1.0),
@@ -198,10 +230,16 @@ impl Pictures {
         if let Some(old) = self.of.get_mut(&node).filter(|p| *p.key == *key) {
             let coming = matches!(old.state, State::Coming);
             old.density = density;
+            let again = again || old.how != how;
+            old.how = how;
             if coming && old.lazy && !lazy {
                 old.lazy = false;
                 self.coming += 1;
                 self.queue.push_back(node);
+            } else if coming && !old.lazy && lazy && self.files.get(&*key).is_some_and(|f| f.stage == Stage::Idle) {
+                // It has become one before anybody has sent for it.
+                old.lazy = true;
+                self.coming -= 1;
             }
             // `src` and `srcset` are set one after the other.
             if coming || !again {
@@ -244,15 +282,31 @@ impl Pictures {
         if !matches!(state, State::Coming) {
             self.ready.push((node, key.clone(), matches!(state, State::Here(_))));
         }
-        self.of.insert(node, Picture { key: key.clone(), density, state, lazy });
+        self.of.insert(node, Picture { key: key.clone(), density, state, lazy, told: false, how });
         Some(key)
+    }
+
+    /// Script has changed an attribute that makes an element load anew.
+    pub fn load_again(&mut self, node: NodeId) {
+        if self.of.contains_key(&node) {
+            self.again.insert(node);
+        }
+    }
+
+    /// Whether an element that script has put somewhere has what it needs. Only
+    /// a `<picture>` makes a difference, not another base of the document.
+    pub fn stays(&self, doc: &Document, node: NodeId) -> bool {
+        self.of.get(&node).is_some_and(|p| !p.how.in_picture && !is_in_picture(doc, node))
     }
 
     /// How far the picture of an element is, if that is known.
     pub fn state(&self, node: NodeId) -> Option<js::ImageState> {
-        Some(match self.of.get(&node)?.state {
+        let picture = self.of.get(&node)?;
+        Some(match picture.state {
             State::Coming => js::ImageState::Loading,
             State::Here(_) => js::ImageState::Loaded,
+            // One that is no URL fails at once, and nobody is to see that.
+            State::Failed if !picture.told => js::ImageState::Loading,
             State::Failed => js::ImageState::Broken,
         })
     }
@@ -404,7 +458,7 @@ impl Pictures {
     pub fn send(&mut self, doc: &Document, may: impl Fn(&Url) -> bool) {
         while self.flying < MAX_FLYING {
             let Some(node) = self.queue.pop_front() else { break };
-            let Some(p) = self.of.get(&node).filter(|p| matches!(p.state, State::Coming)) else { continue };
+            let Some(p) = self.of.get(&node).filter(|p| matches!(p.state, State::Coming) && !p.lazy) else { continue };
             let key = p.key.clone();
             let Some(file) = self.files.get_mut(&key).filter(|f| f.stage == Stage::Idle) else { continue };
             let Some(opts) = self.loader.as_ref().map(|l| &l.opts) else { break };
@@ -428,8 +482,11 @@ impl Pictures {
     /// The elements that are to hear `load` or `error` now.
     pub fn take_ready(&mut self) -> Vec<(NodeId, bool)> {
         let ready = std::mem::take(&mut self.ready);
-        let still = |(node, key, _): &(NodeId, Rc<str>, bool)| match self.of.get(node) {
-            Some(p) => p.key == *key,
+        let mut still = |(node, key, _): &(NodeId, Rc<str>, bool)| match self.of.get_mut(node) {
+            Some(p) => {
+                p.told |= p.key == *key;
+                p.key == *key
+            }
             // One too many, see `MAX_PICTURES`.
             None => key.is_empty(),
         };
@@ -466,10 +523,14 @@ pub(crate) fn shown(doc: &Document, node: NodeId, base: &Url, cx: &StyleContext)
     Some(key(url.as_str(), doc.attr(node, a::CROSSORIGIN).is_some()))
 }
 
+fn is_in_picture(doc: &Document, node: NodeId) -> bool {
+    doc.parent(node).is_some_and(|p| doc.tag(p) == Some(a::PICTURE))
+}
+
 /// The attributes that can mean another picture.
 pub(crate) fn counts(doc: &Document, element: NodeId, name: Atom) -> bool {
     matches!(doc.tag(element), Some(a::IMG | a::SOURCE))
-        && matches!(doc.atom_str(name), "src" | "srcset" | "sizes" | "crossorigin" | "loading" | "media" | "type")
+        && matches!(doc.atom_str(name), "src" | "srcset" | "sizes" | "crossorigin" | "referrerpolicy" | "loading" | "media" | "type")
 }
 
 /// Whether a node is in what a `<template>` holds, where nothing loads.
@@ -509,11 +570,11 @@ pub(crate) fn within(doc: &Document, node: NodeId, seen: &mut HashSet<NodeId>, o
     }
 }
 
-/// Those that a `<source>` is for.
+/// Those that a `<source>` is for: they come after it.
 pub(crate) fn beside(doc: &Document, source: NodeId, out: &mut Vec<NodeId>) {
     let is = |n: NodeId, tag| doc.tag(n) == Some(tag);
     let picture = doc.parent(source).filter(|&p| is(source, a::SOURCE) && is(p, a::PICTURE));
-    out.extend(picture.into_iter().flat_map(|p| doc.children(p)).filter(|&n| is(n, a::IMG)));
+    out.extend(picture.into_iter().flat_map(|p| doc.children(p).skip_while(|&n| n != source)).filter(|&n| is(n, a::IMG)));
 }
 
 /// What the `src` of an element means, which script has set, if neither a

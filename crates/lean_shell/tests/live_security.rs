@@ -548,6 +548,7 @@ fn mixed_content_after_the_load() {
           add('script', { src: 'http://b.test/s.js' }); add('link', { rel: 'stylesheet', href: 'http://b.test/l.css' });
           add('img', { src: 'http://b.test/i.png' }); add('script', { type: 'module', src: 'http://b.test/m.js' });
           fetch('http://b.test/f').catch(() => ran.push('refused')); add('script', { src: '/own.js' });
+          const i = new Image; i.onload = () => ran.push('loaded'); i.onerror = () => ran.push('broken'); i.src = 'http://b.test/new.png';
         };
         p.onclick = () => setTimeout(all, 10);</script>";
     let (client, secure, plain) = secure_world(move |r| match r.url.rsplit('/').next() {
@@ -557,9 +558,9 @@ fn mixed_content_after_the_load() {
     visit(&client, &Navigation::to("https://a.test/"), |p| {
         p.click("p");
         p.settle();
-        assert_eq!(p.eval("ran.sort().join()"), "ran,refused");
+        assert_eq!(p.eval("ran.sort().join()"), "broken,ran,refused");
         assert!(p.warned("mixed content"));
-        assert!(p.warned("i.png: fetched over https"), "{:?}", p.s.security().warnings());
+        assert!(p.warned("i.png: fetched over https") && p.warned("new.png: fetched over https"), "{:?}", p.s.security().warnings());
     });
     assert!(plain.take().is_empty(), "nothing went out in the clear");
     assert_eq!(secure.urls(), ["GET https://a.test/", "GET https://a.test/own.js"]);

@@ -137,6 +137,20 @@ pub(crate) fn body_of(response: SubresourceResponse) -> Result<Body, String> {
     Ok(Body { bytes: response.body, readable })
 }
 
+/// The same for a picture, which counts whatever the status says: servers have
+/// one that says that there is none.
+fn picture_of(response: SubresourceResponse) -> Result<Body, String> {
+    let readable = response.tainting != Tainting::Opaque;
+    let response = response.into_internal();
+    let start = &response.body[..response.body.len().min(1024)];
+    let known: [&[u8]; 4] = [b"\x89PNG", b"GIF8", b"\xff\xd8\xff", b"RIFF"];
+    let is_picture = known.iter().any(|k| start.starts_with(k)) || start.windows(4).any(|w| w == b"<svg");
+    if !(200..300).contains(&response.status) && !is_picture {
+        return Err(format!("HTTP {}", response.status));
+    }
+    Ok(Body { bytes: response.body, readable })
+}
+
 /// See [`AssetFetcher`].
 pub(crate) fn asset_fetcher(
     client: &Arc<Client>,
@@ -146,7 +160,10 @@ pub(crate) fn asset_fetcher(
     wake: &Wake,
 ) -> AssetFetcher {
     Fetcher::with(client, page, budget, workers, wake, |job, response| {
-        let mut body = body_of(response)?;
+        let mut body = match job.request.destination {
+            Destination::Image => picture_of(response),
+            _ => body_of(response),
+        }?;
         if job.request.destination == Destination::Font {
             body.bytes = unpack_font(body.bytes).map_err(|e| e.to_string())?;
         }
