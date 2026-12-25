@@ -6,6 +6,7 @@
 //! are, each as often as references lead to it. The number is an upper bound,
 //! except for the time to paint pixels, which depends on the scale.
 
+use crate::svg_css::{steps, MAX_STEPS};
 use std::collections::HashMap;
 use usvg::roxmltree::{Document, Node};
 
@@ -39,9 +40,10 @@ pub(crate) fn measure(doc: &Document) -> Option<Load> {
     let text = doc.input_text();
     if !text.contains('#') {
         // Without references all is visited once.
-        let elements = doc.descendants().filter(Node::is_element).count() as u64;
-        let work = elements * UNIT + text.len() as u64 / 8;
-        return Some(Load { work, repeats: 1 });
+        let elements: Vec<Node> = doc.descendants().filter(Node::is_element).collect();
+        let work = elements.len() as u64 * UNIT + text.len() as u64 / 8;
+        let fine = steps(&elements, |_| 1) <= MAX_STEPS;
+        return fine.then_some(Load { work, repeats: 1 });
     }
     let sum = Drawing::new(doc).sum()?;
     sum.is_fine().then_some(sum.load)
@@ -52,11 +54,13 @@ struct Sum {
     /// The part of the work that is due to references.
     extra: u64,
     copies: u64,
+    /// To match style sheets.
+    steps: u64,
 }
 
 impl Sum {
     fn is_fine(&self) -> bool {
-        self.extra <= MAX_WORK && self.copies <= MAX_COPIES
+        self.extra <= MAX_WORK && self.copies <= MAX_COPIES && self.steps <= MAX_STEPS
     }
 }
 
@@ -327,7 +331,7 @@ fn declarations<'a>(css: &'a str, mut f: impl FnMut(usize, &'a str)) {
 
 /// The class, id or tag that an element must have to match a selector, or
 /// `None` if that is not obvious.
-fn required_name(selector: &str) -> Option<&str> {
+pub(crate) fn required_name(selector: &str) -> Option<&str> {
     if selector.contains(['[', '"', '\'', '\\', '/', '(', '@']) {
         return None;
     }
@@ -627,8 +631,9 @@ impl<'a, 'input> Drawing<'a, 'input> {
     }
 
     /// How many elements, shapes and points of these each element stands for
-    /// with all copies that `<use>` makes. And what each `<use>` refers to.
-    fn copies(&mut self) -> Option<(Vec<Cost>, Vec<u32>)> {
+    /// with all copies that `<use>` makes. And what each `<use>` refers to,
+    /// and the steps to match style sheets.
+    fn copies(&mut self) -> Option<(Vec<Cost>, Vec<u32>, u64)> {
         let count_points = self
             .elements
             .first()?
@@ -670,7 +675,21 @@ impl<'a, 'input> Drawing<'a, 'input> {
             used[i as usize] = target;
             copies.link(i, target, 1);
         }
-        Some((copies.solve()?, used))
+        let costs = copies.solve()?;
+        // Each copy is matched as well.
+        let all: Vec<usize> = (0..self.elements.len()).collect();
+        let mut times = vec![1u64; all.len()];
+        if used.iter().any(|u| *u != NONE) {
+            times[1..].fill(0);
+            for v in copies.sorted(&all)?.into_iter().rev() {
+                for e in copies.edges(v) {
+                    let sum = &mut times[e.to as usize];
+                    *sum = add([*sum, 0, 0], [times[v], 0, 0], e.times)[0];
+                }
+            }
+        }
+        let steps = steps(&self.elements, |i| times[i]);
+        Some((costs, used, steps))
     }
 
     /// Adds the costs that grow with the square of something, and those of
@@ -696,7 +715,7 @@ impl<'a, 'input> Drawing<'a, 'input> {
 
     fn sum(mut self) -> Option<Sum> {
         let parents = self.nest();
-        let (copies, used) = self.copies()?;
+        let (copies, used, steps) = self.copies()?;
         let rules = self.rules();
         // What each element hands down to its children.
         let mut inherited = vec![[NONE; INHERITED]; self.elements.len()];
@@ -781,6 +800,7 @@ impl<'a, 'input> Drawing<'a, 'input> {
             },
             extra: root[0].saturating_sub(self.plain),
             copies: root[2],
+            steps,
         })
     }
 
@@ -963,6 +983,28 @@ mod tests {
             work("<g id='fff'><rect/></g><a href='#fff'><rect fill='#fff' mask='url(#fff)'/></a>"),
             5
         );
+    }
+
+    #[test]
+    fn style_sheets_are_matched_with_each_copy() {
+        let steps = |uses: usize| {
+            let body = "<style>rect{x:y}</style><g id='a'><rect/></g>".to_owned();
+            sum(&(body + &"<use href='#a'/>".repeat(uses)))
+                .unwrap()
+                .steps
+        };
+        // Two for all of them, and three more for a `<rect>`.
+        assert_eq!(steps(200) - steps(100), 100 * (1 + 1 + 4));
+        let many = " g".repeat(12);
+        let deep = "<g>".repeat(100) + "<g id='a'/>" + &"</g>".repeat(100);
+        assert!(!is_fine(&format!(
+            "<style>x{many}{{fill:red}}</style>{deep}"
+        )));
+        let text = format!(
+            "<svg><style>x{many}{{fill:red}}</style>{}</svg>",
+            deep.replace(" id='a'", "")
+        );
+        assert!(measure(&Document::parse(&text).unwrap()).is_none());
     }
 
     #[test]

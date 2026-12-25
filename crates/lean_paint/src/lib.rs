@@ -97,6 +97,7 @@ mod shape;
 mod shared;
 mod shrink;
 mod svg;
+mod svg_css;
 mod svg_depth;
 mod svg_text;
 mod svg_work;
