@@ -6,7 +6,10 @@
 //! had asked for some of an anchor, and is laid out like any other. Most pages
 //! need one round, and one more for each box that is the anchor of the next.
 //!
-//! Scrolling, `position-try` and `position-visibility` are not known here.
+//! A box with `position-try-fallbacks` is laid out in one place after the other
+//! until it fits.
+//!
+//! Scrolling, `@position-try` and `position-visibility` are not known here.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -15,12 +18,13 @@ use lean_dom::{Document, NodeId};
 use lean_paint::{FontContext, Rect};
 use lean_style::{
     Align, AnchorFn, AnchorPart, AnchorRoom, AnchorScope, AnchorSide, AnchorSize, AreaSpan,
-    ComputedStyle, LengthOrAuto, LengthPercentage, Lines, Position, PositionAnchor, PropertyId,
+    BoxStyle, ComputedStyle, LengthOrAuto, LengthPercentage, Lines, Position, PositionAnchor,
+    PositionTryOrder, PropertyId, TryFlip, TryOption,
 };
 
 use crate::abs::Area;
 use crate::boxes::*;
-use crate::engine::{Engine, Memory};
+use crate::engine::{finite, Engine, Memory};
 use crate::turn::Turn;
 use crate::LayoutResult;
 
@@ -37,6 +41,8 @@ const STEPS: usize = 1 << 25;
 const KNOWN: usize = 1 << 20;
 /// Boxes in all of [`Plan::rows`].
 const ENTRIES: usize = 1 << 22;
+/// Places that a box may be tried in, `position-try-fallbacks`.
+const TRIES: usize = 16;
 
 /// Boxes that are in the flow have no anchors: what stands in for them.
 pub fn forget_in_flow(styles: &mut [Rc<ComputedStyle>]) {
@@ -57,6 +63,7 @@ pub fn settle(
 ) -> Memory {
     let mut plan = Plan::new(doc, &page.tree, &page.styles);
     let mut round = Round::default();
+    let mut dropped = Vec::new();
     loop {
         let next = {
             let mut en = Engine::new(
@@ -68,34 +75,120 @@ pub fn settle(
                 doc.quirks_mode(),
             );
             en.memory = memory;
-            en.areas = std::mem::take(&mut round.areas);
-            for i in std::mem::take(&mut round.boxes) {
-                en.layout_out(i);
+            for (i, tries) in std::mem::take(&mut round.boxes) {
+                let unused = place(&mut en, i, tries);
+                dropped.extend(unused);
                 plan.state[i] = State::Placed;
             }
             let next = plan.next(&en);
             memory = std::mem::take(&mut en.memory);
             next
         };
+        // What the places that were tried in vain asked for is not needed.
+        for i in dropped.drain(..) {
+            page.styles[i as usize] = page.styles[0].clone();
+        }
         round = next;
         if round.boxes.is_empty() {
             return memory;
         }
-        for (id, style) in round.styles.drain(..) {
-            page.tree.m(id).style = page.styles.len() as u32;
-            page.styles.push(Rc::new(style));
+        for t in round.boxes.iter_mut().flat_map(|b| &mut b.1) {
+            t.number = page.styles.len() as u32;
+            page.styles.push(t.style.clone());
         }
     }
+}
+
+/// Lays out a box where it fits, or else in the first of these places. Returns
+/// the numbers of the styles for the others.
+fn place(en: &mut Engine, i: usize, tries: Vec<Try>) -> Vec<u32> {
+    let id = en.t.abs[i].id;
+    if tries.is_empty() {
+        en.layout_out(i);
+        return Vec::new();
+    }
+    let at = (en.t.b(id).x, en.t.b(id).y);
+    let mut lay_out = |t: &Try, again: bool| {
+        if again {
+            en.memory.forget(id);
+        }
+        let b = en.t.m(id);
+        (b.x, b.y) = at;
+        b.style = t.number;
+        if let Some(area) = &t.area {
+            en.areas.insert(id, area.clone());
+        }
+        en.layout_out(i);
+        tries.len() == 1 || t.fits(en, id)
+    };
+    let mut good = None;
+    for (k, t) in tries.iter().enumerate() {
+        if lay_out(t, k > 0) {
+            good = Some(k);
+            break;
+        }
+    }
+    let good = good.unwrap_or_else(|| {
+        lay_out(&tries[0], true);
+        0
+    });
+    let unused = tries.iter().enumerate().filter(|t| t.0 != good);
+    unused.map(|t| t.1.number).collect()
 }
 
 /// Boxes that can be laid out next.
 #[derive(Default)]
 struct Round {
-    /// Places in `Tree::abs`, in their order.
-    boxes: Vec<usize>,
-    styles: Vec<(u32, ComputedStyle)>,
-    /// What boxes with a `position-area` have for a containing block.
-    areas: HashMap<u32, Area>,
+    /// Places in `Tree::abs`, in their order, and where they may go; nothing
+    /// for those that have nothing to do with anchors.
+    boxes: Vec<(usize, Vec<Try>)>,
+}
+
+/// A place that a box may go to.
+struct Try {
+    style: Rc<ComputedStyle>,
+    /// That of the style, once it is one of the page.
+    number: u32,
+    /// The containing block, if there is a `position-area`.
+    area: Option<Area>,
+    room: Rect,
+    /// The insets from that, with `auto` as zero: top, right, bottom, left.
+    insets: [f32; 4],
+}
+
+impl Try {
+    /// Whether the margin box is within the insets, after layout.
+    fn fits(&self, en: &Engine, id: u32) -> bool {
+        let (b, m, r) = (en.t.b(id), en.margins(id, self.room.width), &self.room);
+        let edges = [
+            b.y - m[TOP] - r.y,
+            r.right() - (b.x + b.w + m[RIGHT]),
+            r.bottom() - (b.y + b.h + m[BOTTOM]),
+            b.x - m[LEFT] - r.x,
+        ];
+        // Not for what rounding makes of it.
+        let inside = |(edge, inset): (f32, f32)| edge - inset >= -0.02;
+        edges.into_iter().zip(self.insets).all(inside)
+    }
+
+    /// How much there is between the insets, for `position-try-order`.
+    fn size(&self, order: PositionTryOrder, container: Lines, turn: Turn) -> f32 {
+        let [top, right, bottom, left] = self.insets;
+        let (w, h) = (
+            self.room.width - left - right,
+            self.room.height - top - bottom,
+        );
+        let (w, h) = if turn == Turn::None { (w, h) } else { (h, w) };
+        let across = container.is_horizontal();
+        match order {
+            PositionTryOrder::Normal => 0.0,
+            PositionTryOrder::MostWidth => w,
+            PositionTryOrder::MostHeight => h,
+            PositionTryOrder::MostInlineSize if across => w,
+            PositionTryOrder::MostBlockSize if !across => w,
+            _ => h,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -535,10 +628,10 @@ impl<'d> Plan<'d> {
         self.rank(en, id, holder) < self.turn(en, i)
     }
 
-    /// The anchor of the box `i` where it names none.
-    fn usual(&mut self, en: &Engine, i: usize) -> Option<u32> {
+    /// The anchor of the box `i` where it names none, with this style.
+    fn usual(&mut self, en: &Engine, i: usize, st: &ComputedStyle) -> Option<u32> {
         let id = en.t.abs[i].id;
-        let x = en.st(id).extra();
+        let x = st.extra();
         match &x.position_anchor {
             PositionAnchor::None => None,
             PositionAnchor::Normal if x.position_area.is_none() => None,
@@ -586,23 +679,69 @@ impl<'d> Plan<'d> {
                     },
                 };
                 let ready = match en.st(id).asks_anchors() {
-                    false => around != State::Open,
-                    true => around == State::Placed && self.resolve(en, i, last, &mut out),
+                    false => (around != State::Open).then(Vec::new),
+                    true if around != State::Placed => None,
+                    true => self.resolve(en, i, last),
                 };
-                if ready {
+                if let Some(tries) = ready {
                     self.state[i] = State::Next;
-                    out.boxes.push(i);
+                    out.boxes.push((i, tries));
                 }
             }
         }
         out
     }
 
-    /// Finds out what the box `i` asks for. False if it has to wait, which it
-    /// does not in the `last` rounds.
-    fn resolve(&mut self, en: &Engine, i: usize, last: bool, out: &mut Round) -> bool {
+    /// Finds out what the box `i` asks for, and with that where it can go.
+    /// Nothing if it has to wait, which it does not in the `last` rounds.
+    fn resolve(&mut self, en: &Engine, i: usize, last: bool) -> Option<Vec<Try>> {
+        let st = en.st(en.t.abs[i].id);
+        let x = st.extra();
+        let mut all = vec![self.option(en, i, last, st, Flip::NONE)?];
+        if x.position_try_fallbacks.is_empty() {
+            return Some(all);
+        }
+        let holder = self.holder(en, i);
+        let container = lines(en.st(if holder == NONE { 0 } else { holder }));
+        let turn = Turn::around(st);
+        for option in x.position_try_fallbacks.iter().take(TRIES) {
+            let one = match option {
+                TryOption::Area(area) => {
+                    let mut st = st.clone();
+                    let r = Rc::make_mut(&mut st.rare);
+                    Rc::make_mut(r.extra.get_or_insert_default()).position_area = *area;
+                    self.option(en, i, last, &st, Flip::NONE)?
+                }
+                TryOption::Rule(None, flips) => {
+                    let flip = Flip::of(flips, container, turn);
+                    self.option(en, i, last, st, flip)?
+                }
+                TryOption::Rule(Some(_), _) => continue,
+            };
+            all.push(one);
+        }
+        if x.position_try_order != PositionTryOrder::Normal {
+            let size = |t: &Try| t.size(x.position_try_order, container, turn);
+            all[1..].sort_by(|a, b| size(b).total_cmp(&size(a)));
+        }
+        Some(all)
+    }
+
+    /// Finds out where the box `i` goes with this style, turned around by
+    /// `flip`.
+    ///
+    /// All of it is worked out as if it was the containing block that is turned
+    /// around, the other way, with what is in it. What comes out goes to the
+    /// sides that the flip leads to.
+    fn option(
+        &mut self,
+        en: &Engine,
+        i: usize,
+        last: bool,
+        st: &ComputedStyle,
+        flip: Flip,
+    ) -> Option<Try> {
         let id = en.t.abs[i].id;
-        let st = en.st(id);
         let holder = self.holder(en, i);
         let frame = en.t.frame_of(id);
         let mut waits = NONE;
@@ -614,33 +753,30 @@ impl<'d> Plan<'d> {
             }
             there.then(|| en.in_frame(a, frame, holder))
         };
-        let usual = self.usual(en, i);
+        let usual = self.usual(en, i, st);
         let usual = placed(self, usual);
         let mut area = en.area_of(id);
-        let lines = |st: &ComputedStyle| Lines {
-            mode: st.text.writing_mode,
-            direction: st.text.direction,
-        };
         let turn = Turn::around(st);
         let container = lines(en.st(if holder == NONE { 0 } else { holder }));
         let own = lines(st);
 
         let mut spans = None;
         if let (Some(r), Some(all)) = (usual, st.extra().position_area.spans(container, own)) {
-            // The same in the space that the box is in.
-            let span = |low: usize| {
-                let side = turn.side(low);
+            // The same in the space that the box is in, from one side on.
+            let span = |from: usize| {
+                let side = turn.side(from);
                 let span = all[usize::from(side % 2 == 0)];
                 match side {
                     TOP | LEFT => span,
                     _ => span.flipped(),
                 }
             };
-            let both = [span(LEFT), span(TOP)];
-            area.narrow(&r, both);
-            spans = Some(both);
+            area.narrow(&r, [span(flip.back(LEFT)), span(flip.back(TOP))]);
+            spans = Some([span(LEFT), span(TOP)]);
         }
-        let room = area.room();
+        let real = area.room();
+        let room = flip.unturned(&real, &real);
+        let usual = usual.map(|r| flip.unturned(&r, &real));
         let look = Look {
             turn,
             container,
@@ -650,7 +786,7 @@ impl<'d> Plan<'d> {
         let basis = AnchorRoom {
             width: room.width,
             height: room.height,
-            margin: room.width,
+            margin: real.width,
         };
         let had = self.left;
         let mut left = had;
@@ -658,7 +794,7 @@ impl<'d> Plan<'d> {
             let r = match &f.name {
                 Some(name) => {
                     let a = self.named(en, i, name);
-                    placed(self, a)?
+                    flip.unturned(&placed(self, a)?, &real)
                 }
                 None => usual?,
             };
@@ -667,10 +803,7 @@ impl<'d> Plan<'d> {
         self.spend(had - left);
         if waits != NONE {
             self.waits[i] = waits;
-            return false;
-        }
-        if spans.is_some() {
-            out.areas.insert(id, area);
+            return None;
         }
         let mut align = [st.rare.justify_self, st.rare.align_self];
         if let Some(spans) = spans {
@@ -686,60 +819,81 @@ impl<'d> Plan<'d> {
                 }
             }
         }
-        if let Some(r) = usual {
+        let zero = LengthOrAuto::Length(LengthPercentage::ZERO);
+        let tied = |a: Align| usual.is_some() && (spans.is_some() || a == Align::AnchorCenter);
+        let tied = align.map(tied);
+        if tied != [false; 2] {
             let l = Rc::make_mut(&mut new.layout);
             // Automatic margins would take the room that it is aligned in.
-            let margins = [
+            let sides = [
                 [&mut l.margin_left, &mut l.margin_right],
                 [&mut l.margin_top, &mut l.margin_bottom],
+                [&mut l.left, &mut l.right],
+                [&mut l.top, &mut l.bottom],
             ];
-            for (a, margins) in align.iter().zip(margins) {
-                if spans.is_none() && *a != Align::AnchorCenter {
-                    continue;
-                }
-                for v in margins.into_iter().filter(|v| **v == LengthOrAuto::Auto) {
-                    *v = LengthOrAuto::Length(LengthPercentage::ZERO);
-                }
-            }
-            let axes = [
-                (&mut l.left, &mut l.right, r.x, r.width, room.x, room.width),
-                (
-                    &mut l.top,
-                    &mut l.bottom,
-                    r.y,
-                    r.height,
-                    room.y,
-                    room.height,
-                ),
-            ];
-            for (a, (low, high, at, size, from, all)) in align.iter_mut().zip(axes) {
-                let middle = *a == Align::AnchorCenter;
-                if spans.is_none() && !middle {
-                    continue;
-                }
-                for v in [&mut *low, &mut *high] {
-                    if *v == LengthOrAuto::Auto {
-                        *v = LengthOrAuto::Length(LengthPercentage::ZERO);
+            for (tied, sides) in tied.iter().chain(&tied).zip(sides) {
+                for v in sides {
+                    if *tied && *v == LengthOrAuto::Auto {
+                        *v = zero.clone();
                     }
                 }
-                if middle {
-                    // The room is as large on both sides of the middle.
-                    let middle = at + size / 2.0 - from;
-                    let low_end = low.resolve(all).unwrap_or(0.0);
-                    let high_end = all - high.resolve(all).unwrap_or(0.0);
-                    let half = (middle - low_end).min(high_end - middle).max(0.0);
-                    let px = |v| LengthOrAuto::Length(LengthPercentage::Px(v));
-                    (*low, *high) = (px(middle - half), px(all - middle - half));
-                    *a = Align::Center;
-                }
             }
+        }
+        let inset = |v: &LengthOrAuto, all: f32| finite(v.resolve(all).unwrap_or(0.0));
+        let l = &new.layout;
+        let insets = [
+            inset(&l.top, room.height),
+            inset(&l.right, room.width),
+            inset(&l.bottom, room.height),
+            inset(&l.left, room.width),
+        ];
+        if let Some(r) = usual.filter(|_| align.contains(&Align::AnchorCenter)) {
+            let l = Rc::make_mut(&mut new.layout);
+            let middles = [
+                (r.x + r.width / 2.0, room.width),
+                (r.y + r.height / 2.0, room.height),
+            ];
+            let sides = [
+                (&mut l.left, &mut l.right, insets[LEFT], insets[RIGHT]),
+                (&mut l.top, &mut l.bottom, insets[TOP], insets[BOTTOM]),
+            ];
+            for ((a, (middle, all)), side) in align.iter_mut().zip(middles).zip(sides) {
+                if *a != Align::AnchorCenter {
+                    continue;
+                }
+                // The room is as large on both sides of the middle.
+                let (low, high, before, after) = side;
+                let half = (middle - before).min(all - after - middle).max(0.0);
+                let px = |v| LengthOrAuto::Length(LengthPercentage::Px(v));
+                (*low, *high) = (px(middle - half), px(all - middle - half));
+                *a = Align::Center;
+            }
+        }
+        if flip != Flip::NONE {
+            flip.turn_layout(Rc::make_mut(&mut new.layout));
+            // Where the start of both axes is, in CSS order and for the box.
+            let reversed = |i| !en.starts_first(id, i);
+            let ends = [[area.is_rtl(), reversed(0)], [false, reversed(1)]];
+            align = flip.turn_align(align, ends);
         }
         if align != [st.rare.justify_self, st.rare.align_self] {
             let r = Rc::make_mut(&mut new.rare);
             [r.justify_self, r.align_self] = align;
         }
-        out.styles.push((id, new));
-        true
+        Some(Try {
+            style: Rc::new(new),
+            number: 0,
+            area: spans.is_some().then_some(area),
+            room: real,
+            insets: std::array::from_fn(|side| insets[flip.back(side)]),
+        })
+    }
+}
+
+fn lines(st: &ComputedStyle) -> Lines {
+    Lines {
+        mode: st.text.writing_mode,
+        direction: st.text.direction,
     }
 }
 
@@ -748,6 +902,147 @@ const TOP: usize = 0;
 const RIGHT: usize = 1;
 const BOTTOM: usize = 2;
 const LEFT: usize = 3;
+
+/// The side across from one.
+fn across(side: usize) -> usize {
+    (side + 2) % 4
+}
+
+/// How `flip-block` and the like turn a place around: where each side of the
+/// containing block goes.
+#[derive(Clone, Copy, PartialEq)]
+struct Flip([usize; 4]);
+
+impl Flip {
+    const NONE: Flip = Flip([TOP, RIGHT, BOTTOM, LEFT]);
+
+    /// All of these one after the other, for a box in this space.
+    fn of(flips: &[TryFlip], container: Lines, turn: Turn) -> Flip {
+        const X: [usize; 4] = [TOP, LEFT, BOTTOM, RIGHT];
+        const Y: [usize; 4] = [BOTTOM, RIGHT, TOP, LEFT];
+        let horizontal = container.is_horizontal();
+        let start = |across: bool| match (across, container.is_reversed(across)) {
+            (true, false) => LEFT,
+            (true, true) => RIGHT,
+            (false, false) => TOP,
+            (false, true) => BOTTOM,
+        };
+        let one = |f: &TryFlip| match f {
+            TryFlip::X => X,
+            TryFlip::Y => Y,
+            TryFlip::Inline if horizontal => X,
+            TryFlip::Block if !horizontal => X,
+            TryFlip::Inline | TryFlip::Block => Y,
+            TryFlip::Start => {
+                let (a, b) = (start(true), start(false));
+                let mut to = [0; 4];
+                (to[a], to[b]) = (b, a);
+                (to[across(a)], to[across(b)]) = (across(b), across(a));
+                to
+            }
+        };
+        // That is about the screen.
+        let mut screen = Flip::NONE.0;
+        for f in flips {
+            let next = one(f);
+            screen = screen.map(|side| next[side]);
+        }
+        let here = |side: usize| (0..4).find(|s| turn.side(*s) == side).unwrap_or(side);
+        Flip(std::array::from_fn(|side| here(screen[turn.side(side)])))
+    }
+
+    /// The side that goes to this one.
+    fn back(self, side: usize) -> usize {
+        (0..4).find(|s| self.0[*s] == side).unwrap_or(side)
+    }
+
+    /// Whether what goes across goes down after it.
+    fn swaps(self) -> bool {
+        self.0[TOP] % 2 == 1
+    }
+
+    /// Where something in `room` was before. The corner of that is at 0, 0
+    /// there.
+    fn unturned(self, r: &Rect, room: &Rect) -> Rect {
+        let edges = [
+            r.y - room.y,
+            room.right() - r.right(),
+            room.bottom() - r.bottom(),
+            r.x - room.x,
+        ];
+        let (w, h) = match self.swaps() {
+            true => (r.height, r.width),
+            false => (r.width, r.height),
+        };
+        Rect::new(edges[self.0[LEFT]], edges[self.0[TOP]], w, h)
+    }
+
+    /// Insets, margins and sizes as they are after it.
+    fn turn_layout(self, l: &mut BoxStyle) {
+        for [top, right, bottom, left] in [
+            [&mut l.top, &mut l.right, &mut l.bottom, &mut l.left],
+            [
+                &mut l.margin_top,
+                &mut l.margin_right,
+                &mut l.margin_bottom,
+                &mut l.margin_left,
+            ],
+        ] {
+            let from = [top.clone(), right.clone(), bottom.clone(), left.clone()];
+            *top = from[self.back(TOP)].clone();
+            *right = from[self.back(RIGHT)].clone();
+            *bottom = from[self.back(BOTTOM)].clone();
+            *left = from[self.back(LEFT)].clone();
+        }
+        if self.swaps() {
+            std::mem::swap(&mut l.width, &mut l.height);
+            std::mem::swap(&mut l.min_width, &mut l.min_height);
+            std::mem::swap(&mut l.max_width, &mut l.max_height);
+        }
+    }
+
+    /// `justify-self` and `align-self` after it. For both axes: whether the
+    /// containing block starts at the higher end, and whether the box does.
+    fn turn_align(self, align: [Align; 2], ends: [[bool; 2]; 2]) -> [Align; 2] {
+        const WORDS: [([Align; 2], usize); 11] = [
+            ([Align::Start, Align::End], 0),
+            ([Align::FlexStart, Align::FlexEnd], 0),
+            ([Align::FlowStart, Align::FlowEnd], 0),
+            ([Align::SafeStart, Align::SafeEnd], 0),
+            ([Align::SafeFlexStart, Align::SafeFlexEnd], 0),
+            ([Align::UnsafeStart, Align::UnsafeEnd], 0),
+            ([Align::UnsafeFlexStart, Align::UnsafeFlexEnd], 0),
+            ([Align::Baseline, Align::LastBaseline], 0),
+            ([Align::SelfStart, Align::SelfEnd], 1),
+            ([Align::SafeSelfStart, Align::SafeSelfEnd], 1),
+            ([Align::UnsafeSelfStart, Align::UnsafeSelfEnd], 1),
+        ];
+        let low = [LEFT, TOP];
+        std::array::from_fn(|to| {
+            let from = if self.swaps() { 1 - to } else { to };
+            // Whether the low end of one axis becomes the high end of the
+            // other.
+            let turned = self.0[low[from]] != low[to];
+            let a = align[from];
+            if let Align::Left | Align::Right = a {
+                let right = (a == Align::Right) != turned;
+                return match (to, right) {
+                    (0, false) => Align::Left,
+                    (0, true) => Align::Right,
+                    (_, false) => Align::Start,
+                    (_, true) => Align::End,
+                };
+            }
+            let word = WORDS.iter().find(|w| w.0.contains(&a));
+            word.map_or(a, |(words, whose)| {
+                let end = words[1] == a;
+                // At the higher end before, and after it.
+                let high = (end != ends[from][*whose]) != turned;
+                words[usize::from(high != ends[to][*whose])]
+            })
+        })
+    }
+}
 
 /// How a box looks at its anchors.
 struct Look {

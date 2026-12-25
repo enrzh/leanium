@@ -352,6 +352,9 @@ fn updates_with_anchors() {
 }
 
 const ANCHORS: &[&str] = &[
+    "position-try-fallbacks:flip-block",
+    "position-try-fallbacks:flip-start flip-x,top left,flip-inline",
+    "position-try:most-height flip-start,right",
     "anchor-name:--a",
     "anchor-name:--a,--b",
     "anchor-name:--b",
@@ -392,6 +395,61 @@ fn random_documents_with_anchors() {
             assert!(ok && b.w >= 0.0 && h >= 0.0, "{b:?} in {html}");
         }
     }
+}
+
+#[test]
+fn other_places_to_try() {
+    for (own, want) in [
+        // There is room, there is none, and there is nowhere any.
+        (
+            "position-area:top;height:50px;position-try-fallbacks:flip-block",
+            [115.0, 50.0, 10.0, 50.0],
+        ),
+        (
+            "position-area:top;height:150px;position-try-fallbacks:flip-block",
+            [115.0, 120.0, 10.0, 150.0],
+        ),
+        (
+            "position-area:top;height:290px;position-try-fallbacks:flip-block",
+            [115.0, 0.0, 10.0, 290.0],
+        ),
+        (
+            "right:anchor(left);top:anchor(top);width:200px;position-try-fallbacks:flip-inline",
+            [140.0, 100.0, 200.0, 10.0],
+        ),
+        // First up and down, then the axes.
+        (
+            "bottom:anchor(top);left:anchor(left);width:20px;height:110px;\
+             position-try-fallbacks:flip-block flip-start",
+            [140.0, 100.0, 110.0, 20.0],
+        ),
+        // The margins count, and go along.
+        (
+            "bottom:anchor(top);left:0;height:95px;margin-bottom:10px;\
+             position-try-fallbacks:flip-y",
+            [0.0, 130.0, 10.0, 95.0],
+        ),
+        (
+            "position-area:top;height:150px;position-try-fallbacks:right,bottom",
+            [140.0, 35.0, 10.0, 150.0],
+        ),
+        (
+            "position-area:top;height:150px;position-try:most-width right,bottom",
+            [115.0, 120.0, 10.0, 150.0],
+        ),
+        // No anchor is needed.
+        (
+            "left:-20px;top:5px;position-try-fallbacks:flip-x,flip-y,flip-start",
+            [-20.0, 5.0, 10.0, 10.0],
+        ),
+    ] {
+        let p = two("", own);
+        at(&p, "b", want);
+    }
+    // Percentages are of the other side then.
+    let own = "right:350px;top:5px;margin-left:30px;width:10%;\
+         position-try-fallbacks:flip-x,flip-start";
+    at(&two("height:500px", own), "b", [5.0, 100.0, 10.0, 50.0]);
 }
 
 /// None of these may take longer with the square of its size.
