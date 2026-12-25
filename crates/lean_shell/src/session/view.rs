@@ -1112,7 +1112,7 @@ impl JsHost for LiveHost {
         }
         let v = &mut *self.view.borrow_mut();
         let (fonts, images) = (v.fonts.get_or_insert_with(FontContext::new), &v.images);
-        let picture = |n| services.pictures.drawn(n).or_else(|| images.shown(n).copied()).map(|i| i.id);
+        let picture = |n| services.pictures.here(n).or_else(|| images.shown(n).copied()).map(|i| i.id);
         images.canvases.borrow_mut().draw(id, commands, fonts, &picture);
     }
 

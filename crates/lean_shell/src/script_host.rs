@@ -1425,7 +1425,7 @@ impl JsHost for ShellHost {
             services.fetch_fonts(&font, &text);
         }
         let (fonts, pictures) = (services.fonts.get_or_insert_with(FontContext::new), &services.pictures);
-        self.canvases.borrow_mut().draw(id, commands, fonts, &|n| pictures.drawn(n).map(|i| i.id));
+        self.canvases.borrow_mut().draw(id, commands, fonts, &|n| pictures.here(n).map(|i| i.id));
     }
 
     fn canvas_close(&mut self, id: CanvasId) {
