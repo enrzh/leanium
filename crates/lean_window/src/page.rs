@@ -399,6 +399,23 @@ impl PageHandle {
     }
 }
 
+/// Drops the navigations of pages that they have led on from themselves right
+/// after: each would be begun, on a thread of its own, only to be cancelled. One that
+/// the user has begun stays, as what a page wants after it does not replace it.
+pub(crate) fn only_last_navigations(events: &mut VecDeque<(PageId, PageEvent)>) {
+    let mut later = std::collections::BTreeSet::new();
+    let mut kept = VecDeque::with_capacity(events.len());
+    while let Some((id, event)) = events.pop_back() {
+        if let PageEvent::Update(_, Update::Navigate { to, new_tab: false, .. }) = &event {
+            if to.refreshes == 0 && !later.insert(id) && to.touched.is_none() {
+                continue;
+            }
+        }
+        kept.push_front((id, event));
+    }
+    *events = kept;
+}
+
 #[derive(Clone)]
 struct Post {
     id: PageId,
@@ -406,7 +423,16 @@ struct Post {
     waker: Waker,
 }
 
+/// Most events of a page process that wait for the window. One can have 1 MB.
+const CROWD: usize = 64;
+
 impl Post {
+    /// Whether the window has not come to look at a lot of this page.
+    fn is_crowded(&self) -> bool {
+        let inbox = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
+        inbox.iter().filter(|e| e.0 == self.id).count() >= CROWD
+    }
+
     fn send(&self, event: PageEvent) {
         self.inbox
             .lock()
@@ -1383,6 +1409,41 @@ impl Worker<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn leads(url: &str, touched: Option<Instant>, new_tab: bool) -> PageEvent {
+        PageEvent::Update(0, Update::Navigate { to: Navigation { touched, ..Navigation::to(url) }, new_tab, replace: false })
+    }
+
+    #[test]
+    fn a_page_that_leads_on_again_and_again_does_so_once() {
+        let mut events: VecDeque<_> = (0..1000).map(|i| (1, leads(&i.to_string(), None, false))).collect();
+        events.push_front((1, leads("click", Some(Instant::now()), false)));
+        events.push_front((2, leads("other", None, false)));
+        events.push_front((1, leads("tab", None, true)));
+        events.push_front((1, PageEvent::Loaded));
+        only_last_navigations(&mut events);
+        let left: Vec<_> = events
+            .iter()
+            .map(|(id, event)| match event {
+                PageEvent::Update(_, Update::Navigate { to, .. }) => (*id, to.url.as_str()),
+                _ => (*id, ""),
+            })
+            .collect();
+        assert_eq!(left, [(1, ""), (1, "tab"), (2, "other"), (1, "click"), (1, "999")]);
+    }
+
+    #[test]
+    fn a_page_waits_for_the_window() {
+        let (inbox, waker): (Inbox, Waker) = (Inbox::default(), Arc::new(|| {}));
+        let [one, other] = [1, 2].map(|id| Post { id, inbox: inbox.clone(), waker: waker.clone() });
+        for _ in 0..CROWD {
+            assert!(!one.is_crowded());
+            one.send(PageEvent::Loaded);
+        }
+        assert!(one.is_crowded() && !other.is_crowded());
+        inbox.lock().unwrap().clear();
+        assert!(!one.is_crowded());
+    }
 
     #[test]
     fn memory_is_counted_when_the_page_is_calm() {

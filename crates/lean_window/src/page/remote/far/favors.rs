@@ -3,9 +3,10 @@
 //! over them: scrollbars and the controls of players.
 //!
 //! All that is asked needs a press in a frame of the same process: one that the browser has
-//! sent there itself, not long ago. The frames of a process are of one site and could
-//! speak for each other, so it does not matter which of them it was. Who asks, and what
-//! the sandbox of that document allows, is what the browser knows of it.
+//! sent there itself, not long ago. Who asks, and what the sandbox of that document
+//! allows, is what the browser knows of it. The document has to be under all sandboxes
+//! of the frame with the press: else one in a sandbox could speak for another frame of
+//! its process.
 
 use lean_ipc::favor::{Ask, Deed, Favor, Reply, Saved};
 use lean_shell::bars::Bar;
@@ -15,10 +16,10 @@ use lean_shell::download::Save;
 use super::*;
 
 impl Far {
-    /// A frame of a process in which the user has just pressed something. It is the one
-    /// with the document `by` if there are several.
-    fn pressed_in(&mut self, site: u32, by: u32) -> Option<&mut Frame> {
-        let pressed = self.frames.values_mut().filter(|f| f.open && f.site == Some(site) && f.is_pressed());
+    /// A frame of a process in which the user has just pressed something and in which the
+    /// document `by` can be. It is the one that shows that if there are several.
+    fn pressed_in(&mut self, site: u32, documents: &Documents, by: u32) -> Option<&mut Frame> {
+        let pressed = self.frames.values_mut().filter(|f| f.open && f.site == Some(site) && f.is_pressed() && documents.get_in(f.room, by).is_some());
         pressed.max_by_key(|f| f.document == by)
     }
 
@@ -27,29 +28,28 @@ impl Far {
         match message {
             Up::Ask(question) => {
                 // Nobody asks whether a frame may be left.
-                if question.ask == Ask::Leave || self.pressed_in(site, question.document).is_none() {
+                if question.ask == Ask::Leave || self.pressed_in(site, &process.documents, question.document).is_none() {
                     return process.send(0, Down::Answer(Reply { number: question.number, ..Reply::default() }));
                 }
                 process.consent(question)
             }
             Up::Saved(saved) => {
                 if let Saved::Head { by, .. } | Saved::Lost { by, .. } = &saved {
-                    process.desk.press = self.pressed_in(site, *by).and_then(|f| f.pressed.take());
+                    process.desk.press = self.pressed_in(site, &process.documents, *by).and_then(|f| f.pressed.take());
                 }
                 process.desk.save(saved)
             }
             Up::Favor(Favor::Save { url, name, by }) => {
                 let Some(mut to) = process.documents.get(by).and_then(|who| who.download(&url, name)) else { return Ok(()) };
-                if let Some(frame) = self.pressed_in(site, by) {
+                if let Some(frame) = self.pressed_in(site, &process.documents, by) {
                     to.touched = frame.pressed.take();
                     self.out.push(Update::Save(Save::Fetch(to)));
                 }
                 Ok(())
             }
             Up::Favor(Favor::Files { ask, multiple }) => {
-                let by = u32::try_from(about).ok().and_then(|room| self.find(site, room));
-                let by = by.and_then(|n| self.frames.get(&n)).map_or(0, |f| f.document);
-                match self.pressed_in(site, by) {
+                let number = u32::try_from(about).ok().and_then(|room| self.find(site, room));
+                match number.and_then(|n| self.frames.get_mut(&n)).filter(|f| f.is_pressed()) {
                     Some(frame) => {
                         frame.pressed = None;
                         self.out.push(process.ask_files(about, ask, multiple));

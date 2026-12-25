@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 /// Bytes that a page may have in its sockets if nothing else is said.
 const DEFAULT: usize = 64 << 20;
 
-/// The budgets of pages that have some, by the name of the page.
-static PAGES: Mutex<Vec<(u64, Weak<WsBudget>)>> = Mutex::new(Vec::new());
+/// The budgets of pages that have some, by the name of the page and whether it is
+/// that for the frames of other sites.
+static PAGES: Mutex<Vec<((u64, bool), Weak<WsBudget>)>> = Mutex::new(Vec::new());
 
 /// Room for received messages that several sockets share, see
 /// [`WsRequest::budget`](crate::WsRequest::budget). It counts the messages that
@@ -40,16 +41,32 @@ impl WsBudget {
 
     /// The budget of the page of this name; without a name (0) a new one.
     pub fn of_page(name: u64) -> Arc<WsBudget> {
+        WsBudget::named(name, false)
+    }
+
+    /// The one that all frames of other sites in that page share. It is their own, so
+    /// that they cannot take the room of the page, whose connections would fail.
+    pub fn of_frames(name: u64) -> Arc<WsBudget> {
+        WsBudget::named(name, true)
+    }
+
+    /// See [`of_frames`](Self::of_frames), for a page without a name.
+    pub fn for_frames() -> WsBudget {
+        WsBudget::new(DEFAULT / 2)
+    }
+
+    fn named(name: u64, frames: bool) -> Arc<WsBudget> {
+        let new = || Arc::new(if frames { WsBudget::for_frames() } else { WsBudget::default() });
         if name == 0 {
-            return Arc::default();
+            return new();
         }
         let mut pages = PAGES.lock().unwrap_or_else(PoisonError::into_inner);
         pages.retain(|p| p.1.strong_count() > 0);
-        if let Some(own) = pages.iter().find(|p| p.0 == name).and_then(|p| p.1.upgrade()) {
+        if let Some(own) = pages.iter().find(|p| p.0 == (name, frames)).and_then(|p| p.1.upgrade()) {
             return own;
         }
-        let new = Arc::default();
-        pages.push((name, Arc::downgrade(&new)));
+        let new = new();
+        pages.push(((name, frames), Arc::downgrade(&new)));
         new
     }
 
@@ -143,5 +160,15 @@ mod tests {
         assert!(Arc::ptr_eq(&one, &WsBudget::of_page(0xfeed)));
         assert!(!Arc::ptr_eq(&one, &WsBudget::of_page(0xbeef)));
         assert!(!Arc::ptr_eq(&WsBudget::of_page(0), &WsBudget::of_page(0)));
+    }
+
+    #[test]
+    fn frames_of_others_do_not_take_the_room_of_the_page() {
+        let (page, frames) = (WsBudget::of_page(0xf00d), WsBudget::of_frames(0xf00d));
+        assert!(Arc::ptr_eq(&frames, &WsBudget::of_frames(0xf00d)));
+        let mut theirs = Held::new(Some(frames));
+        while theirs.grow(1 << 20) {}
+        assert_eq!((theirs.bytes, page.used()), (DEFAULT / 2, 0));
+        assert!(Held::new(Some(page)).grow(DEFAULT));
     }
 }

@@ -36,6 +36,30 @@ pub enum Decodes {
 ///
 /// `Ok` only if the fence is up, which is tried by doing what it forbids. After
 /// an error the process must end.
+///
+/// Of the facts of the machine (`sysctl`) it may read these, and not its name, when it
+/// was started, or what else runs, by which a page could know it again:
+///
+/// | name                  | for                                                    |
+/// |-----------------------|--------------------------------------------------------|
+/// | `hw.pagesize_compat`  | `sysconf(_SC_PAGESIZE)`: Rust starts no thread without |
+/// | `hw.pagesize`         | the same by its other name                             |
+/// | `hw.ncpu`             | `sysconf(_SC_NPROCESSORS_ONLN)`: Rust, V8              |
+/// | `hw.memsize`          | V8, for the size of its heap                           |
+/// | `hw.optional.arm.`    | V8, for what the processor can do                      |
+///
+/// Found on macOS 27.2 (arm64) with the headless browser, not with a page process:
+/// `sandbox-exec -p '(version 1)(allow default)(deny sysctl-read)(allow sysctl-read ...)'`
+/// and one name less each time, with a page that has machine code, WebAssembly, dates
+/// and signs of several scripts. Only the first and the third changed something there;
+/// the last two are from the source of V8, which goes on without an answer, but
+/// slower. The system also asks for `kern.osproductversion`, `kern.osvariant_status`
+/// and `hw.ephemeral_storage`, and does without.
+///
+/// **If a page process ends at its start or draws something else** after an update of
+/// macOS, V8 or Rust: a name that is missing is nowhere reported. Try it in the same
+/// way, first with `(allow sysctl-read)` alone, then with one half of the names of
+/// `sysctl -aN`, and so on. `lean_js/examples/fence.rs` has the same list.
 #[cfg(target_os = "macos")]
 pub fn confine_page() -> io::Result<()> {
     // As the probe has it, without the fonts of the user: a helper has no HOME.
@@ -44,7 +68,9 @@ pub fn confine_page() -> io::Result<()> {
 (deny default)
 (allow process-info* (target self))
 (allow signal (target self))
-(allow sysctl-read)
+(allow sysctl-read
+  (sysctl-name \"hw.pagesize\") (sysctl-name \"hw.pagesize_compat\") (sysctl-name \"hw.ncpu\") (sysctl-name \"hw.memsize\")
+  (sysctl-name-prefix \"hw.optional.arm.\"))
 (allow file-read*
   (literal \"/\") (literal \"/dev/null\") (literal \"/dev/random\") (literal \"/dev/urandom\")
   (subpath \"/System/Library\") (subpath \"/usr/lib\") (subpath \"/usr/share\")

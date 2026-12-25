@@ -7,7 +7,7 @@
 //! of the page when something has arrived; nobody polls. While script has not
 //! dealt with [`ENOUGH`] bytes, the page takes no more, the queue of the network
 //! fills up and it stops reading. All sockets of a page share one
-//! [`WsBudget`], and at [`ALL`] bytes those that script is behind with wait.
+//! [`WsBudget`], those in frames of other sites another one, and at [`ALL`] bytes those that script is behind with wait.
 
 use super::streams::{ENOUGH, LULL};
 use super::*;
@@ -71,9 +71,11 @@ impl Sockets {
         self.0.keys().map(|id| js.socket_backlog(*id)).fold(0, usize::saturating_add)
     }
 
-    /// The room of the page in the network, which its frames share.
-    fn budget(&mut self) -> Arc<WsBudget> {
-        self.1.get_or_insert_with(|| WsBudget::of_page(lean_sys::current_job())).clone()
+    /// The room of the page in the network. Its frames share it, but for those of
+    /// other sites, which have one for all of them.
+    fn budget(&mut self, foreign: bool) -> Arc<WsBudget> {
+        let new = || if foreign { WsBudget::of_frames(lean_sys::current_job()) } else { WsBudget::of_page(lean_sys::current_job()) };
+        self.1.get_or_insert_with(new).clone()
     }
 }
 
@@ -124,7 +126,7 @@ impl Driver {
         let wake = Arc::new(move || bell.ring());
         // `bufferedAmount` falls when something has left.
         let left = wake.clone();
-        let budget = self.sockets.budget();
+        let budget = self.sockets.budget(self.security.is_third_party());
         let net = page.socket_request(self.orders.client.profile(), &request.url, request.protocols).map(|mut r| {
             r.on_flushed = Some(WsFlushed(Arc::new(move |_| left())));
             r.budget = Some(budget);

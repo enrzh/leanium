@@ -8,7 +8,9 @@
 //! | page: input for a frame| it is among what the browser has just sent the page, and where the frame is |
 //! | page: origins around   | that of the page and of far frames are known here; any other has to be of the site of the page |
 //! | frame: of a frame in it | as the page of its own, see `nest`                 |
+//! | either: a letter       | it is for the origin that the receiver has here, or for a site that its process may have |
 //! | either: a letter       | the origin is that of the document that the browser gave out under the number |
+//! | frame: which document it is that has come, writes or leads | it is under all sandboxes of the frame |
 //! | frame: a key unused    | it is one that was sent to it                       |
 //! | frame: copied text     | the user has just copied there                      |
 //! | frame: list, new tab   | the user has just pressed something in it           |
@@ -18,8 +20,9 @@
 //! Nothing here waits for a process of frames, not even for its start: that is done
 //! on a thread. One that does not read is given up by the connection.
 //!
-//! Requests, sockets with what comes in there, and loudspeakers are counted for all
-//! of the page; so are decoders, by the job as ever.
+//! Requests, sockets and loudspeakers are counted for all of the page. What comes in
+//! at sockets is counted for all frames together, beside the page. Decoders are
+//! counted by the job as ever.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -136,7 +139,28 @@ struct Site {
     /// Once it runs.
     port: Option<Port>,
     process: Option<Process>,
-    _slot: Slot,
+    /// After the process, which is gone by then.
+    _slot: Option<Slot>,
+}
+
+/// What has become of starting the process with this number, which takes a place.
+type Started<T> = (u32, Result<(T, Slot), String>);
+
+/// Starts a process on a thread. The place is taken from now on until the process is
+/// gone, also if nobody waits for it any more: a page may take its frames away
+/// faster than their processes start.
+fn launch<T: Send + 'static>(
+    (number, slot): (u32, Slot),
+    to: mpsc::Sender<Started<T>>,
+    mailbox: Arc<Mailbox>,
+    make: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> std::io::Result<()> {
+    let run = move || {
+        let _ = to.send((number, make().map(|process| (process, slot))));
+        ring(&mailbox);
+    };
+    let thread = std::thread::Builder::new().name("frame process".into()).stack_size(256 << 10);
+    thread.spawn(lean_sys::same_job(run)).map(drop)
 }
 
 /// A frame.
@@ -147,6 +171,8 @@ struct Frame {
     parent: Option<u32>,
     /// How many documents are around it.
     depth: usize,
+    /// The number of the document around it, as the process with that said.
+    by: u32,
     /// What is around it, for where it goes by itself.
     around: Embedder,
     /// Its number among the documents of the page, once there is a stand-in.
@@ -176,8 +202,8 @@ struct Frame {
     /// Where it is on the page, or in the frame around it, in CSS px.
     area: Option<[f32; 4]>,
     /// Width, height and pixels; and those that are on their way.
-    picture: Option<(u32, u32, Vec<u8>)>,
-    coming: Option<(u32, u32, Vec<u8>)>,
+    picture: Option<Image>,
+    coming: Option<Image>,
     /// What the process knows of the documents around it.
     told: Vec<Near>,
     /// The documents in it, but for those in far frames; and what the page knows.
@@ -208,6 +234,26 @@ impl Frame {
     }
 }
 
+/// Width, height and pixels.
+type Image = (u32, u32, Vec<u8>);
+
+/// What the pictures of a frame take: the one that is there, and the one that is
+/// announced as if it had come.
+fn weight(picture: Option<&Image>, coming: Option<&Image>) -> usize {
+    let announced = coming.map_or(0, |(width, height, _)| (*width as usize).saturating_mul(*height as usize).saturating_mul(4));
+    picture.map_or(0, |p| p.2.len()).saturating_add(announced)
+}
+
+/// Whether there is room for a frame with this picture and the next one beside the
+/// `others`, and whether it can keep the old one until then.
+fn room_for(others: usize, picture: Option<&Image>, coming: Option<&Image>) -> Option<bool> {
+    let fits = |own: usize| others.saturating_add(own) <= MAX_PICTURES;
+    if fits(weight(picture, coming)) {
+        return Some(true);
+    }
+    fits(weight(None, coming)).then_some(false)
+}
+
 /// All far frames of a page.
 pub(super) struct Far {
     program: Option<PathBuf>,
@@ -226,7 +272,7 @@ pub(super) struct Far {
     sites: Vec<Site>,
     /// The last number of a process.
     last: u32,
-    started: (mpsc::Sender<(u32, Result<Process, String>)>, mpsc::Receiver<(u32, Result<Process, String>)>),
+    started: (mpsc::Sender<Started<Process>>, mpsc::Receiver<Started<Process>>),
     frames: BTreeMap<u32, Frame>,
     /// The documents of the page, as that tells.
     spots: Option<Vec<Near>>,
@@ -270,7 +316,7 @@ impl Far {
             home: process.documents.clone(),
             page: process.port.clone(),
             loading: process.loading.clone(),
-            common: process.common.clone(),
+            common: process.common.for_frames(),
             dark,
             images,
             dock,
@@ -343,6 +389,7 @@ impl Far {
             holder,
             parent: None,
             depth,
+            by: away.by,
             around: away.around,
             me: None,
             born: Instant::now(),
@@ -466,14 +513,9 @@ impl Far {
         documents.give_away(move |away| dock.land(Some(number), away));
         let (program, instance, mailbox, dialogs) = (self.program.clone(), self.instance, self.mailbox.clone(), self.dialogs.clone());
         let (theirs, common, to) = (documents.clone(), self.common.clone(), self.started.0.clone());
-        let run = move || {
-            let process = Process::start(program.as_deref(), instance, &mailbox, &dialogs, theirs, common);
-            let _ = to.send((number, process));
-            ring(&mailbox);
-        };
-        let thread = std::thread::Builder::new().name("frame process".into()).stack_size(256 << 10);
-        thread.spawn(lean_sys::same_job(run)).map_err(told)?;
-        self.sites.push(Site { number, documents, port: None, process: None, _slot: slot });
+        let bell = mailbox.clone();
+        launch((number, slot), to, bell, move || Process::start(program.as_deref(), instance, &mailbox, &dialogs, theirs, common)).map_err(told)?;
+        self.sites.push(Site { number, documents, port: None, process: None, _slot: None });
         Ok(number)
     }
 
@@ -581,7 +623,7 @@ impl Far {
         self.arrive();
         while let Ok((number, process)) = self.started.1.try_recv() {
             match process {
-                Ok(mut process) => {
+                Ok((mut process, slot)) => {
                     process.loading = self.loading.clone();
                     // One that does not read must not hold the page up.
                     process.patience = Duration::ZERO;
@@ -589,7 +631,7 @@ impl Far {
                     // Else nobody needs it any more.
                     if let Some(site) = self.sites.iter_mut().find(|s| s.number == number) {
                         site.port = Some(process.port.clone());
-                        site.process = Some(process);
+                        (site.process, site._slot) = (Some(process), Some(slot));
                     }
                 }
                 Err(why) => self.give_up(number, &why),
@@ -894,7 +936,7 @@ impl Far {
             Word::State(state) => {
                 let mut entered = None;
                 if state.document != frame.document {
-                    if let Some(judge) = documents.get(state.document) {
+                    if let Some(judge) = documents.get_in(frame.room, state.document) {
                         frame.document = state.document;
                         let origin = Some(judge.origin()).filter(|o| o != "null").unwrap_or_default();
                         if origin != frame.origin {
@@ -951,12 +993,16 @@ impl Far {
                 None => self.say_to(number, Word::Choose(None)),
             },
             Word::Picture(width, height) => {
-                let own = width as usize * height as usize * 4;
                 frame.coming = Some((width, height, Vec::new()));
+                // What the others have announced comes, too.
                 let others = self.frames.iter().filter(|(n, _)| **n != number);
-                let others: usize = others.map(|(_, f)| f.picture.as_ref().map_or(0, |p| p.2.len())).sum();
-                if others + own > MAX_PICTURES {
-                    self.fail(number, "the pictures of all frames are too large");
+                let others = others.map(|(_, f)| weight(f.picture.as_ref(), f.coming.as_ref())).fold(0, usize::saturating_add);
+                let Some(frame) = self.frames.get_mut(&number) else { return Ok(()) };
+                match room_for(others, frame.picture.as_ref(), frame.coming.as_ref()) {
+                    Some(true) => {}
+                    // If it has to be put together meanwhile, it is seen through.
+                    Some(false) => frame.picture = None,
+                    None => self.fail(number, "the pictures of all frames are too large"),
                 }
             }
             Word::Pixels(bytes) => {
@@ -991,7 +1037,7 @@ impl Far {
             }
             Tell::Clipboard(text) => std::mem::take(&mut frame.copies).then_some(Update::Clipboard(text))?,
             Tell::Navigate { url, post, form, new_tab, replace, by, .. } => {
-                let judge = documents.get(by)?;
+                let judge = documents.get_in(frame.room, by)?;
                 let pressed = frame.is_pressed();
                 let may = if new_tab { pressed && judge.may_open_tabs() } else { judge.may_leave_page(pressed) };
                 let mut to = Some(()).filter(|()| may).and_then(|()| documents.navigation(by, &url, post, form, new_tab))?;
@@ -1112,7 +1158,37 @@ mod tests {
         let mut all: Vec<Slot> = std::iter::from_fn(Slot::take).take(2 * MAX_PROCESSES).collect();
         assert_eq!(all.len(), MAX_PROCESSES);
         all.pop();
-        assert!(Slot::take().is_some());
+        // One that starts has its place, whether or not its frame is still there.
+        let ((to, from), (go, wait)) = (mpsc::channel(), mpsc::channel::<()>());
+        launch((1, Slot::take().unwrap()), to, Arc::default(), move || wait.recv().map_err(told)).unwrap();
+        drop(from);
+        assert!(Slot::take().is_none());
+        go.send(()).unwrap();
+        let start = Instant::now();
+        while Slot::take().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn announced_pictures_take_room() {
+        // First all are announced, then all come.
+        const SIDE: u32 = 4096;
+        let mut coming: Vec<Option<Image>> = Vec::new();
+        for _ in 0..MAX_FRAMES {
+            let others = coming.iter().map(|c| weight(None, c.as_ref())).sum();
+            let next = Some((SIDE, SIDE, Vec::new()));
+            if room_for(others, None, next.as_ref()).is_some() {
+                coming.push(next);
+            }
+        }
+        assert_eq!(coming.len(), MAX_PICTURES / (SIDE as usize * SIDE as usize * 4));
+        // The old picture goes if there is no room for both.
+        let (old, new) = (Some((10, 10, vec![0; 400])), Some((10, 10, Vec::new())));
+        assert_eq!(room_for(MAX_PICTURES - 800, old.as_ref(), new.as_ref()), Some(true));
+        assert_eq!(room_for(MAX_PICTURES - 799, old.as_ref(), new.as_ref()), Some(false));
+        assert_eq!(room_for(MAX_PICTURES - 399, old.as_ref(), new.as_ref()), None);
     }
 
     #[test]

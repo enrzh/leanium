@@ -84,12 +84,15 @@ use lean_shell::session::Key;
 use lean_shell::security::{Documents, Judge};
 use lean_shell::session::Mods;
 
+use inlet::{Backlog, Inlet, Outlet};
+
 use super::help::{Common, Help};
 use super::*;
 use crate::hand;
 
 mod desk;
 mod far;
+mod inlet;
 
 /// The program, next to this one.
 const PROGRAM: &str = "leanium-page";
@@ -102,6 +105,15 @@ const ROW: Duration = Duration::from_secs(30);
 const LOOK: Duration = Duration::from_millis(50);
 /// Messages of the page process that may wait. Then it is not read any more.
 const QUEUE: usize = 256;
+/// Bytes of them.
+const QUEUED: usize = 16 << 20;
+/// Messages, and their bytes, that are kept while a layout or a row is waited for.
+/// More is a fault.
+const KEPT: usize = 16 * QUEUE;
+const KEPT_BYTES: usize = 32 << 20;
+/// Time for a row in all, whatever else the process says meanwhile, without that in
+/// which the user is asked something.
+const WHOLE_ROW: Duration = Duration::from_secs(90);
 /// So long after a click or a key a page that leads elsewhere counts as led by
 /// the user.
 const ACTIVATION: Duration = Duration::from_secs(5);
@@ -132,13 +144,14 @@ fn window(v: Viewport) -> Window {
 }
 
 /// Reads what the page process says and wakes the thread of the page.
-fn read(mut from: Receiver, to: mpsc::SyncSender<(u64, Up)>, mailbox: Arc<Mailbox>, mut help: Help) {
+fn read(mut from: Receiver, to: Outlet<(u64, Up)>, mailbox: Arc<Mailbox>, mut help: Help) {
     while let Ok(Some(envelope)) = from.next::<FromHelper<Up>>() {
+        let size = envelope.size;
         match envelope.message {
             Sent::Own(message) => match help.take(envelope.about, message) {
                 Ok(None) => continue,
                 Ok(Some(message)) => {
-                    if to.send((envelope.about, message)).is_err() {
+                    if !to.send(size, (envelope.about, message)) {
                         return;
                     }
                 }
@@ -188,9 +201,9 @@ struct Process {
     port: Port,
     /// How long [`Process::send`] waits for it to read.
     patience: Duration,
-    from: mpsc::Receiver<(u64, Up)>,
+    from: Inlet<(u64, Up)>,
     /// What came while something else was waited for.
-    backlog: VecDeque<(u64, Up)>,
+    backlog: Backlog<(u64, Up)>,
     mailbox: Arc<Mailbox>,
     /// Who asks the user.
     dialogs: Dialogs,
@@ -234,7 +247,7 @@ impl Process {
         let (port, mut from) = lean_ipc::connect(socket, GREETING).map_err(told)?;
         let welcome = Welcome { protocol: PROTOCOL, build: BUILD, role: Role::Page, instance };
         greet_while(&port, &mut from, &welcome, GREETING, || !mailbox.lock().quit).map_err(told)?;
-        let (to, queue) = mpsc::sync_channel(QUEUE);
+        let (to, queue) = inlet::pipe(QUEUE, QUEUED);
         let theirs = mailbox.clone();
         let tells = port.clone();
         let help = Help::new(documents.clone(), common.clone(), move |about, message| send(&tells, about, message).is_ok());
@@ -246,7 +259,7 @@ impl Process {
             port,
             patience: GREETING,
             from: queue,
-            backlog: VecDeque::new(),
+            backlog: Backlog::new(KEPT, KEPT_BYTES),
             mailbox: mailbox.clone(),
             dialogs: dialogs.clone(),
             used: false,
@@ -275,20 +288,29 @@ impl Process {
     }
 
     /// The next message from the connection itself; the backlog is not looked
-    /// at.
-    fn receive(&mut self, patience: Duration) -> Result<(u64, Up), String> {
+    /// at. It comes with its length. `whole` is what is left of the time for all that
+    /// is waited for; the process cannot make that longer by saying something.
+    fn receive(&mut self, patience: Duration, whole: &mut Duration) -> Result<(usize, (u64, Up)), String> {
         let mut end = Instant::now() + patience;
         loop {
             // While the user thinks, or something loads, the page cannot go on.
-            if self.asking.load(Ordering::Acquire) > 0 || self.loading.load(Ordering::Acquire) > 0 {
+            let (began, asks) = (Instant::now(), self.asking.load(Ordering::Acquire) > 0);
+            if asks || self.loading.load(Ordering::Acquire) > 0 {
                 end = Instant::now() + patience;
             }
             if self.mailbox.lock().quit {
                 return Err("the page is dropped".into());
             }
-            match self.from.recv_timeout(LOOK) {
-                Ok(message) => match self.serve(message)? {
-                    Some(message) => return Ok(message),
+            let next = self.from.recv_timeout(LOOK);
+            if !asks {
+                *whole = whole.saturating_sub(began.elapsed());
+            }
+            if whole.is_zero() {
+                return Err("the page process takes too long".into());
+            }
+            match next {
+                Ok((size, message)) => match self.serve(message)? {
+                    Some(message) => return Ok((size, message)),
                     None => end = Instant::now() + patience,
                 },
                 Err(RecvTimeoutError::Disconnected) => return Err("the page process has ended".into()),
@@ -315,12 +337,12 @@ impl Process {
 
     /// What is there, without waiting.
     fn take(&mut self) -> Result<Option<(u64, Up)>, String> {
-        if let Some(message) = self.backlog.pop_front() {
+        if let Some(message) = self.backlog.pop() {
             return Ok(Some(message));
         }
         loop {
             match self.from.try_recv() {
-                Ok(message) => {
+                Ok((_, message)) => {
                     if let Some(message) = self.serve(message)? {
                         return Ok(Some(message));
                     }
@@ -338,10 +360,15 @@ impl Process {
             return self.send(about, Down::Refused("too many requests at once".into()));
         }
         let (documents, port, loading, mailbox) = (self.documents.clone(), self.port.clone(), self.loading.clone(), self.mailbox.clone());
+        let common = self.common.clone();
         loading.fetch_add(1, Ordering::AcqRel);
         let spawned = std::thread::Builder::new().name("page-fetch".into()).spawn(move || {
             // A page that is gone hears nothing of it.
-            let _ = match documents.fetch(want) {
+            let answer = documents.fetch(want);
+            // Until all of it is sent.
+            let carried = common.carry(answer.as_ref().map_or(0, |(_, body)| body.len()));
+            let _ = match answer {
+                Ok(_) if carried.is_none() => send(&port, about, Down::Refused("too much is loaded at once".into())),
                 Ok((got, body)) => send(&port, about, Down::Got(got))
                     .and_then(|()| body.chunks(MAX_PIECE).try_for_each(|piece| send(&port, about, Down::Piece(piece.to_vec())))),
                 Err(why) => send(&port, about, Down::Refused(why)),
@@ -354,19 +381,17 @@ impl Process {
     }
 
     /// Keeps a message for later.
-    fn keep(&mut self, message: (u64, Up)) -> Result<(), String> {
-        if self.backlog.len() >= 16 * QUEUE {
-            return Err("the page process sends too much".into());
-        }
-        self.backlog.push_back(message);
-        Ok(())
+    fn keep(&mut self, message: (usize, (u64, Up))) -> Result<(), String> {
+        if self.backlog.push(message) { Ok(()) } else { Err("the page process sends too much".into()) }
     }
 
     fn laid(&mut self) -> Result<Laid, String> {
+        // Scripts may run for long before that. How much is kept meanwhile has a limit.
+        let mut whole = Duration::MAX;
         loop {
-            match self.receive(LAYOUT)? {
-                (_, Up::Laid(laid)) => return Ok(laid),
-                (_, Up::Picture(_)) => return Err("a picture that nobody asked for".into()),
+            match self.receive(LAYOUT, &mut whole)? {
+                (_, (_, Up::Laid(laid))) => return Ok(laid),
+                (_, (_, Up::Picture(_))) => return Err("a picture that nobody asked for".into()),
                 other => self.keep(other)?,
             }
         }
@@ -376,10 +401,10 @@ impl Process {
     fn row(&mut self, row: u32, width: u32, height: u32) -> Result<Option<Vec<u8>>, String> {
         let about = u64::from(row) + 1;
         self.send(about, Down::Row(row))?;
-        let mut painting = Painting::new((width, height));
+        let (mut painting, mut whole) = (Painting::new((width, height)), WHOLE_ROW);
         loop {
-            let (number, news) = match self.receive(ROW)? {
-                (number, Up::Picture(news)) => (number, news),
+            let (number, news) = match self.receive(ROW, &mut whole)? {
+                (_, (number, Up::Picture(news))) => (number, news),
                 other => {
                     self.keep(other)?;
                     continue;
@@ -782,6 +807,13 @@ pub(super) fn show(
     loop {
         // What the page process has to say.
         while let Some(r) = remote.as_mut() {
+            // Not faster than the window can hear of it. Then the process waits, too.
+            while post.is_crowded() {
+                if mailbox.lock().quit {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
             let heard = r.process.take().and_then(|m| match m {
                 Some((about, message)) => r.hear(about, message, post).map(|()| true),
                 None => Ok(false),

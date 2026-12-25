@@ -27,6 +27,7 @@ use lean_ipc::want::{Got, Meta, Want, MAX_HEAD, MAX_HEADER, MAX_HEADERS};
 use lean_net::CancelHandle;
 use lean_style::Url;
 
+use super::csp::Policy;
 use super::frame::Embedding;
 use super::judge::Judge;
 use super::navigate::{Confinement, Initiator};
@@ -93,6 +94,8 @@ pub struct Away {
     pub from: Option<u32>,
     /// What is around the frame.
     pub around: Embedder,
+    /// The number of that document in the process that has asked, for a new frame.
+    pub by: u32,
     /// The document, or why there is none.
     pub landed: Result<Landed, String>,
     /// The origin that the page around it may know, empty for one like no other.
@@ -161,6 +164,17 @@ impl Documents {
         self.lock().framed.get(&number).cloned()
     }
 
+    /// The one with a number, if it can be in this far frame: all that the frame takes
+    /// away is taken from it. The process has other frames, too, and may say that a
+    /// document of one of those speaks where a sandbox is.
+    pub fn get_in(&self, frame: u32, number: u32) -> Option<Arc<Judge>> {
+        let judge = self.get(number)?;
+        let all = self.lock();
+        let boxes = &all.around.get(&frame)?.sandbox;
+        let is_in = boxes.iter().all(|words| judge.security.policies().contains(&Policy::of_sandbox(words)));
+        is_in.then_some(judge)
+    }
+
     /// Holds against a document what it has set itself, for what it asks for from
     /// now on. This only ever forbids more. One that is gone asks for nothing.
     pub fn restrict(&self, number: u32, meta: &Meta) {
@@ -193,6 +207,20 @@ impl Documents {
         Url::parse(origin).is_ok_and(|url| self.is_home(&url))
     }
 
+    /// Whether a letter for the origin `target` may go to a document of the page with
+    /// this process, the tab's own or one in it. The process checks once more, against
+    /// the document that is there by then; what is for another site must not get there
+    /// at all, as it may have been taken over.
+    pub fn may_read(&self, tab: bool, target: &str) -> bool {
+        match target {
+            "*" => true,
+            // The origin of nobody, or of everybody without one.
+            "null" => false,
+            _ if tab => self.first().origin() == target,
+            _ => self.is_origin_of_home(target),
+        }
+    }
+
     /// Whether the document is of the site of this process.
     pub fn is_of_home(&self, judge: &Judge) -> bool {
         self.is_home(judge.security.url())
@@ -212,16 +240,17 @@ impl Documents {
 
     /// Who leads somewhere. An unknown document is a stranger: it has no address
     /// that anybody hears of, and gets the cookies of a stranger.
+    ///
+    /// So is the document around a far frame, whatever the process of the frame says:
+    /// it is of another site. When that one leads the frame, its own process asks.
+    /// Its number only chooses under whose rules the frame is.
     fn initiator(&self, number: u32, form: bool) -> Option<Initiator> {
-        if number == UNKNOWN {
+        if number >= EMBEDDER {
             let (nowhere, first) = (Url::parse("data:,").ok()?, self.first());
             let again = Initiator::again(nowhere, first.security.space());
             return Some(Initiator { sandbox: first.security.tab().clone(), may_save: false, ..again });
         }
-        let by = match number.checked_sub(EMBEDDER) {
-            Some(frame) => Arc::new(self.lock().around.get(&frame)?.judge.clone()),
-            None => self.get(number)?,
-        };
+        let by = self.get(number)?;
         Some(if form { by.security.as_form_initiator() } else { by.security.as_initiator() })
     }
 
@@ -296,7 +325,7 @@ impl Documents {
         if !matches!(url.scheme(), "http" | "https") {
             return Err("the URL is not allowed".into());
         }
-        let at_home = self.is_home(&url);
+        let (at_home, by) = (self.is_home(&url), want.document);
         // The page hears of refusals in its own process, not here.
         let embedding = Embedding::new(&judge.security.silent(), None).within(&Confinement::from_words(&frame.sandbox));
         let post = if want.method == "POST" {
@@ -320,7 +349,7 @@ impl Documents {
                 let own = arrived.judge();
                 let origin = Some(own.security.origin()).filter(|o| !o.is_opaque()).map(Origin::to_string).unwrap_or_default();
                 let landed = landed_of(*arrived, around.sandbox.clone());
-                return self.send_away(Away { from, around, landed, origin }, asked);
+                return self.send_away(Away { from, around, by, landed, origin }, asked);
             }
             // Nothing changes, there as here.
             Ok(Reply::Nothing | Reply::File(_)) if from.is_some() => return Ok((Got { status: 204, ..Got::default() }, Vec::new())),
@@ -330,7 +359,7 @@ impl Documents {
                     Ok(_) => "it is no page".into(),
                 };
                 let origin = Origin::of(&asked).to_string();
-                return self.send_away(Away { from, around, landed: Err(why), origin }, asked);
+                return self.send_away(Away { from, around, by, landed: Err(why), origin }, asked);
             }
             Ok(Reply::Nothing) => return Ok((Got { status: 204, ..Got::default() }, Vec::new())),
             // Dropped, which ends the request.
@@ -428,6 +457,95 @@ mod tests {
         assert!(stranger.origin.is_opaque() && stranger.url.as_str() == "data:,");
         assert!(all.navigation(UNKNOWN, "https://b.test/", None, false, true).is_none());
         assert!(all.navigation(7, "https://b.test/", None, false, false).is_none());
+    }
+
+    /// The process of a far frame says that the page around it leads the frame to
+    /// that site, or a frame in the frame: with the cookies and the origin of the page
+    /// that would be a request in its name.
+    #[test]
+    fn a_far_frame_does_not_speak_for_the_page_around_it() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bank = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let request = |_| {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut from = BufReader::new(stream.try_clone().unwrap());
+                let lines = from.by_ref().lines().map_while(Result::ok);
+                let head: Vec<String> = lines.take_while(|l| !l.is_empty()).map(|l| l.to_ascii_lowercase()).collect();
+                from.read_exact(&mut [0]).unwrap();
+                stream.write_all(b"HTTP/1.1 204 X\r\nconnection: close\r\n\r\n").unwrap();
+                head
+            };
+            [0, 1].map(request)
+        });
+        let client = Arc::new(lean_net::Client::new(lean_net::ClientConfig::default()));
+        let judge = |url: &str| {
+            let security = PageSecurity::new(&Url::parse(url).unwrap(), &[], Some(lean_net::AddressSpace::Loopback));
+            Judge { security, client: client.clone() }
+        };
+        let frames = Documents::new(judge("http://evil.test/"));
+        frames.embed(7, Embedder { judge: judge(&format!("{bank}/page")), sandbox: Vec::new() });
+        let page = EMBEDDER | 7;
+        for form in [false, true] {
+            let by = frames.initiator(page, form).unwrap();
+            assert!(by.origin.is_opaque() && by.url.as_str() == "data:,");
+        }
+        for document in [page, FIRST] {
+            let sent = Want {
+                document,
+                method: "POST".into(),
+                url: format!("{bank}/transfer"),
+                headers: vec![("content-type".into(), "text/plain".into())],
+                body: b"a".to_vec(),
+                frame: Some(Framed { led_by: page, form: true, ..Framed::default() }),
+                ..Want::default()
+            };
+            // The frame stays as it is, and the one in it stays empty.
+            assert_eq!(frames.fetch(sent).is_ok(), document == page);
+        }
+        for head in server.join().unwrap() {
+            assert!(head[0].starts_with("post /transfer"), "{head:?}");
+            assert!(head.contains(&"origin: null".to_owned()) && !head.iter().any(|l| l.starts_with("referer")), "{head:?}");
+        }
+    }
+
+    /// One process has a frame in a sandbox and one without.
+    #[test]
+    fn a_frame_in_a_sandbox_has_no_document_from_outside() {
+        let around = documents("https://a.test/", &[]).first();
+        let all = documents("https://b.test/", &[]);
+        let sandbox = |words: &[&str]| words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
+        let mut numbers = Vec::new();
+        for (frame, words) in [(1, sandbox(&["allow-scripts"])), (2, sandbox(&[]))] {
+            let embedding = Embedding::new(&around.security, None).within(&Confinement::from_words(&words));
+            let security = embedding.document(&Url::parse("https://b.test/in").unwrap(), &[], None);
+            // One in it is in the same sandbox.
+            let inner = Embedding::new(&security, None).document(&Url::parse("https://b.test/deep").unwrap(), &[], None);
+            all.embed(frame, Embedder { judge: (*around).clone(), sandbox: words });
+            numbers.push([security, inner].map(|security| all.add(Judge { security, client: around.client.clone() }).unwrap()));
+        }
+        let (boxed, free) = (numbers[0], numbers[1]);
+        assert!(boxed.iter().all(|n| all.get_in(1, *n).is_some_and(|judge| judge.origin() == "null")));
+        assert!(free.iter().all(|n| all.get_in(1, *n).is_none() && all.get_in(2, *n).is_some()));
+        // Nor is there anything in a frame that is gone.
+        all.unembed(2);
+        assert!(all.get_in(2, free[0]).is_none());
+    }
+
+    #[test]
+    fn letters_for_other_sites_do_not_reach_the_process() {
+        let all = documents("https://a.test:8/page", &[]);
+        for tab in [true, false] {
+            assert!(all.may_read(tab, "*") && all.may_read(tab, "https://a.test:8"));
+            for other in ["https://client.test", "null", "", "http://a.test:8", "https://a.test.evil.test:8"] {
+                assert!(!all.may_read(tab, other), "{other}");
+            }
+        }
+        // Which of its own site a frame shows the page knows better.
+        assert!(all.may_read(false, "https://in.a.test") && !all.may_read(true, "https://in.a.test"));
+        let boxed = documents("https://a.test/", &[("content-security-policy", "sandbox allow-scripts")]);
+        assert!(boxed.may_read(true, "*") && !boxed.may_read(true, "https://a.test") && !boxed.may_read(true, "null"));
     }
 
     #[test]

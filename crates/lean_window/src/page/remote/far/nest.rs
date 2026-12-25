@@ -91,6 +91,13 @@ impl Far {
             }
         };
         let Some(parent) = parent else { return false };
+        // What is around it by its own word is in that frame, too, so under the sandboxes
+        // of that. Else its document was judged by those of another one.
+        let by = self.frames.get(&number).map_or(0, |f| f.by);
+        let is_in = |p: &Frame| self.site(holder).is_some_and(|s| s.documents.get_in(p.room, by).is_some());
+        if parent.and_then(|p| self.frames.get(&p)).is_some_and(|p| !is_in(p)) {
+            return false;
+        }
         let depth = parent.and_then(|p| self.frames.get(&p)).map_or(1, |p| p.depth + 1);
         if self.frames.values().any(|f| f.me == Some(me)) {
             return false;
@@ -262,18 +269,19 @@ impl Far {
             self.tell_around();
         }
         let is_far = self.frames.values().any(|f| f.me == Some(letter.from));
-        let (documents, writer) = match from.map(|n| self.frames.get(&n)) {
+        // Under all sandboxes of the frame that it says it is in.
+        let (by, writer) = match from.map(|n| self.frames.get(&n)) {
             // Far frames write for themselves.
             None if is_far || !of_page().contains(&letter.from) && letter.from != TOP => return,
-            None => (&self.home, letter.from),
+            None => (self.home.get(letter.by), letter.from),
             Some(None) => return,
             Some(Some(frame)) => {
                 let (Some(site), Some(me)) = (self.site(frame.site), frame.me) else { return };
                 let is_in = !is_far && frame.inner.iter().any(|n| n.id == letter.from);
-                (&site.documents, if is_in { letter.from } else { me })
+                (site.documents.get_in(frame.room, letter.by), if is_in { letter.from } else { me })
             }
         };
-        let origin = documents.get(letter.by).map_or_else(|| "null".into(), |by| by.origin());
+        let origin = by.map_or_else(|| "null".into(), |by| by.origin());
         let letter = Letter { from: writer, origin, ..letter };
         let any = letter.target == "*";
         if let Some(to) = self.frames.values().find(|f| f.me == Some(letter.to)) {
@@ -282,10 +290,10 @@ impl Far {
             }
         } else if let Some(to) = self.frames.values().find(|f| f.inner.iter().any(|n| n.id == letter.to)) {
             // The process knows the origin of each; the site is what counts here.
-            if any || self.site(to.site).is_some_and(|s| s.documents.is_origin_of_home(&letter.target)) {
+            if self.site(to.site).is_some_and(|s| s.documents.may_read(false, &letter.target)) {
                 self.say(to, Word::Letter(Box::new(letter)));
             }
-        } else if let Some(from) = from.filter(|_| any || self.home.is_origin_of_home(&letter.target)) {
+        } else if let Some(from) = from.filter(|_| self.home.may_read(letter.to == TOP, &letter.target)) {
             // By the stand-in in the page that is around the writer.
             let mut stand = from;
             while let Some(parent) = self.frames.get(&stand).and_then(|f| f.parent) {
