@@ -68,9 +68,12 @@ pub(crate) struct Live {
 fn program() -> Option<PathBuf> {
     let own = std::env::current_exe().ok()?.canonicalize().ok()?;
     let mut dir = own.parent()?;
-    // Where cargo puts tests and examples.
+    // Where cargo puts tests and examples: in `deps`, in `examples`, or since
+    // its new layout in `build/PACKAGE/HASH/out`.
     if dir.ends_with("deps") || dir.ends_with("examples") {
         dir = dir.parent()?;
+    } else if let Some(build) = dir.ancestors().nth(3).filter(|build| dir.ends_with("out") && build.ends_with("build")) {
+        dir = build.parent()?;
     }
     Some(dir.join(PROGRAM))
 }

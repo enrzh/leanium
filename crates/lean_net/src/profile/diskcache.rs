@@ -1488,7 +1488,9 @@ mod tests {
         }
         assert!(t.len() <= 40 && lock(&t.idx).sites.len() >= 600);
         t.persist(Persist::Snapshot);
-        assert!(lock(&t.idx).sites.len() <= 2 * t.len());
+        // `len` takes the same lock.
+        let left = t.len();
+        assert!(lock(&t.idx).sites.len() <= 2 * left);
         // The entries that are left still have theirs, here and in the file.
         let t2 = DiskTier::open(dir.join("cache"), salt, budget, 1 << 20, true);
         for t in [t, t2] {

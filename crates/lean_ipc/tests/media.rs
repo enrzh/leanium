@@ -67,7 +67,15 @@ fn what_cannot_be_is_refused() {
         assert!(one::<News>(&bytes(1, &m)).is_err(), "{m:?}");
     }
     assert!(one::<Order>(&bytes(1, &Order::Frame(MAX_FRAME as u32 + 1))).is_err());
-    assert!(one::<Order>(&bytes(1, &Order::Packets(vec![0; 65]))).is_err());
+    // One byte too many is not even sent, and not taken from someone who sends it.
+    assert!(lean_ipc::frame::encode(1, &Order::Packets(vec![0; 65]), 0).is_err());
+    let mut long = bytes(1, &Order::Packets(vec![0; 64]));
+    assert!(one::<Order>(&long).is_ok());
+    let body = long.len() - 64 - 4;
+    long[0] += 1;
+    long[body] += 1;
+    long.push(0);
+    assert!(matches!(one::<Order>(&long), Err(Fault::Long(_))), "{:?}", one::<Order>(&long));
     // Damaged ones are a message or a fault.
     let mut random = Random(77);
     for m in news() {
