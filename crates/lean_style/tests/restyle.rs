@@ -995,6 +995,26 @@ fn another_window_only_reaches_what_refers_to_it() {
     assert_eq!(go((450.0, 700.0)), (2, 1, false));
 }
 
+#[test]
+fn another_screen_is_noticed() {
+    let css = "@media (device-width: 1000px) { p { height: 1px } }";
+    let doc = parse_html(format!("<style>{css}</style><p>").as_bytes(), None);
+    let mut cx = context();
+    let sheets = collect_sheets(&doc, &cx);
+    let mut map = compute_styles_with(&doc, &cx, &sheets);
+    let mut go = |screen| {
+        cx.screen = screen;
+        let r = map.restyle(&doc, &cx, &sheets, &[]);
+        check_resized(&doc, &cx, &sheets, &map);
+        r.changed.len()
+    };
+    // As wide as the viewport, which stood for it.
+    assert_eq!(go(Some((1000.0, 500.0))), 0);
+    assert_eq!(go(Some((900.0, 500.0))), 1);
+    assert_eq!(go(Some((900.0, 500.0))), 0);
+    assert_eq!(go(None), 1);
+}
+
 fn check_resized(doc: &Document, cx: &StyleContext, sheets: &SheetSet, map: &StyleMap) {
     let fresh = compute_styles_with(doc, cx, sheets);
     for n in doc.descendants(doc.root()).filter(|n| doc.is_element(*n)) {
