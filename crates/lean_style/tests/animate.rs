@@ -805,6 +805,26 @@ fn room_for_keyframes_is_given_back() {
 }
 
 #[test]
+fn new_keyframes_take_the_place_of_the_old_ones() {
+    let mut html = format!("<style>{}</style>", heavy_rule());
+    for i in 0..64 {
+        html += &format!("<p id=e{i} style='font-size: {}px'>x", i + 1);
+    }
+    let mut p = Page::new(&html);
+    let full = (0..60).find(|i| {
+        p.set(&format!("e{i}"), "class", "on");
+        p.get(&format!("e{i}"), "left") == "auto"
+    });
+    assert!(full.expect("the limit is reached") > 1);
+    // There is no room for both, and no frame without.
+    for size in 100..104 {
+        p.set("e1", "style", &format!("font-size: {size}px"));
+        assert_ne!(p.get("e1", "left"), "auto", "{size}");
+    }
+    assert_ne!(p.get("e0", "left"), "auto");
+}
+
+#[test]
 fn who_waits_for_room_gets_it_without_being_touched() {
     let mut html = format!("<style>{}</style>", heavy_rule());
     for i in 0..64 {

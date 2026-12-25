@@ -447,7 +447,7 @@ struct Tracks {
     /// There was no room for them, and this is what others took then.
     refused: Option<usize>,
     /// For its end.
-    _share: Share,
+    share: Share,
 }
 
 impl Tracks {
@@ -455,7 +455,7 @@ impl Tracks {
         Tracks {
             list: Vec::new(),
             refused: Some(others),
-            _share: Share::new(budget),
+            share: Share::new(budget),
         }
     }
 }
@@ -1354,6 +1354,21 @@ impl Animations {
         Some(gone)
     }
 
+    /// Gives the keyframes of an animation up before others take their place,
+    /// if there might be no room for both and nobody else has them.
+    fn make_room(&mut self, index: u32) {
+        let used = self.budget.0.get();
+        let Some(Some(a)) = self.all.get_mut(index as usize) else {
+            return;
+        };
+        let is_tight = |t: &Rc<Tracks>| {
+            Rc::strong_count(t) == 1 && used.saturating_add(t.share.bytes) > MAX_BYTES
+        };
+        if a.tracks.as_ref().is_some_and(is_tight) {
+            a.tracks = None;
+        }
+    }
+
     /// Notes whether an element waits for room for keyframes.
     fn note_crowded(&mut self, key: Key, list: &[u32]) {
         let refused = |i: &u32| self.at(*i)?.tracks.as_ref()?.refused;
@@ -2192,7 +2207,7 @@ impl Styler {
             let tracks = Tracks {
                 list: vec![track],
                 refused: None,
-                _share: share,
+                share,
             };
             all.add(|id| Animation {
                 id,
@@ -2540,7 +2555,7 @@ impl Styler {
         Tracks {
             list: tracks,
             refused: None,
-            _share: share,
+            share,
         }
     }
 
@@ -2581,7 +2596,14 @@ impl Styler {
                 },
             };
             if anew {
-                let tracks = all.made.get(a, key, self.epoch).unwrap_or_else(|| {
+                let known = all.made.get(a, key, self.epoch);
+                if known.is_none() {
+                    all.make_room(i);
+                }
+                let Some(a) = all.all.get(i as usize).and_then(Option::as_ref) else {
+                    continue;
+                };
+                let tracks = known.unwrap_or_else(|| {
                     let new = match all.made.is_refused(a, self.epoch, &all.budget) {
                         Some(others) => Tracks::refused(&all.budget, others),
                         None => self.tracks(a, key, list, &all.budget),
