@@ -174,6 +174,10 @@
     },
     fire(type) { apply(send, window, [new Event(type)]); },
     resized(width, height, ratio) {
+      // What the prelude itself goes by.
+      innerWidth = width;
+      innerHeight = height;
+      pixelRatio = ratio;
       assign(window, { innerWidth: width, innerHeight: height, outerWidth: width, outerHeight: height,
         devicePixelRatio: ratio });
       assign(window.visualViewport ?? {}, { width, height });

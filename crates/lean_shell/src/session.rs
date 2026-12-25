@@ -3129,6 +3129,10 @@ impl<'a> PageSession<'a> {
         self.pending.size = true;
         self.assets.sheets.check = true;
         self.restate();
+        if let Engine::Live(l) = &mut self.engine {
+            let size = (to.width.round() as u32, to.height.round() as u32);
+            l.run(|js| js.set_viewport(size, f64::from(to.device_pixel_ratio)));
+        }
         self.call(&format!(
             "resized({},{},{})",
             to.width.round(),

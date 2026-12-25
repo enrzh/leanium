@@ -118,8 +118,10 @@
       configurable: true,
     });
   }
+  // The screen is what the page can see of it, and follows the window.
   lazy('screen', () => as('Screen', {
-    width: innerWidth, height: innerHeight, availWidth: innerWidth, availHeight: innerHeight,
+    get width() { return innerWidth; }, get height() { return innerHeight; },
+    get availWidth() { return innerWidth; }, get availHeight() { return innerHeight; },
     colorDepth: 24, pixelDepth: 24, availLeft: 0, availTop: 0, isExtended: false,
     orientation: as('ScreenOrientation', { type: 'landscape-primary', angle: 0, onchange: null, unlock() {} }),
   }), true);
