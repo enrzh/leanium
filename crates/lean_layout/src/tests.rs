@@ -2646,6 +2646,80 @@ fn tables_grow_beyond_their_height() {
     assert_eq!((rect("c"), rect("d")), ((80.0, 220.0), (300.0, 20.0)));
 }
 
+/// Items with a ratio are not smaller than their content, unless they cut it
+/// off or say how small they can be.
+#[test]
+fn items_with_a_ratio_grow_with_their_content() {
+    let p = page(
+        "<style>p{margin:0;width:70px;height:50px} .r{width:100px;aspect-ratio:5}</style>
+         <div style='display:flex;align-items:start'><div class=r id=a><p></p></div>
+         <div class=r id=b style='overflow:hidden'><p></p></div>
+         <div class=r id=c style='max-height:30px'><p></p></div>
+         <div class=r id=d style='min-height:0'><p></p></div>
+         <div class=r id=e style='width:300px'><p></p></div></div>
+         <div style='display:grid;justify-items:start;align-items:start'>
+         <div id=f style='height:20px;aspect-ratio:1'><p></p></div>
+         <div class=r id=g><p></p></div></div>",
+    );
+    p.at("a", [0.0, 0.0, 100.0, 50.0]);
+    p.at("b", [100.0, 0.0, 100.0, 20.0]);
+    p.at("c", [200.0, 0.0, 100.0, 30.0]);
+    p.at("d", [300.0, 0.0, 100.0, 20.0]);
+    p.at("e", [400.0, 0.0, 300.0, 60.0]);
+    p.at("f", [0.0, 60.0, 70.0, 20.0]);
+    p.at("g", [0.0, 80.0, 100.0, 50.0]);
+}
+
+/// A width that comes from the height by a ratio is at least that of the
+/// content, also in the size of the content of what is around.
+#[test]
+fn widths_by_a_ratio_are_not_smaller_than_the_content() {
+    let p = page(
+        "<style>p{margin:0;width:100px;height:9px} .r{height:40px;aspect-ratio:1/2} .f{width:fit-content}</style>
+         <div class=r id=a><p></p></div>
+         <div class=f id=b><div class=r style='width:100%'><p></p></div></div>
+         <div class=f id=c><div class=r><p></p></div></div>
+         <div class=r id=d style='min-width:0'><p></p></div>
+         <div class=r id=e style='max-width:60px'><p></p></div>
+         <div class=r id=f style='overflow:hidden'><p></p></div>
+         <div class=r id=g style='position:absolute'><p></p></div>",
+    );
+    for (i, (id, w)) in [
+        ("a", 100.0),
+        ("b", 100.0),
+        ("c", 100.0),
+        ("d", 20.0),
+        ("e", 60.0),
+        ("f", 20.0),
+        ("g", 100.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        p.at(id, [0.0, 40.0 * i as f32, w, 40.0]);
+    }
+}
+
+/// The rows of a table that its container makes higher leave room for the
+/// captions.
+#[test]
+fn stretched_tables_have_room_for_captions() {
+    let p = page(
+        "<style>body{margin:0;font:16px/20px sans-serif} div{display:flex;height:200px}</style>
+         <div><table id=a cellspacing=0 cellpadding=0><caption>c<tr><td id=b>x</table>
+         <table id=c cellspacing=0 cellpadding=0><caption style='caption-side:bottom'>c<caption>d
+         <tr><td id=d>x</table></div>",
+    );
+    let rect = |id: &str| {
+        let mut all = p.doc.descendants(p.doc.root());
+        let node = all.find(|n| p.doc.attr_by_name(*n, "id") == Some(id));
+        let r = p.out.node_rect(node.unwrap()).unwrap();
+        (r.y, r.height)
+    };
+    assert_eq!((rect("a"), rect("b")), ((0.0, 200.0), (20.0, 180.0)));
+    assert_eq!((rect("c"), rect("d")), ((0.0, 200.0), (20.0, 160.0)));
+}
+
 #[test]
 fn containers_settle() {
     let html = "<!doctype html><style>

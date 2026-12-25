@@ -46,6 +46,11 @@ impl Page {
         self.out.grid_template(self.find(id), rows, index)
     }
 
+    pub fn zoom_of(&self, id: &str) -> f32 {
+        let index = &mut crate::BoxIndex::default();
+        self.out.zoom_of(self.find(id), index)
+    }
+
     pub fn at(&self, id: &str) -> [f32; 4] {
         let r = self.out.node_rect(self.find(id)).unwrap();
         [r.x, r.y, r.width, r.height]

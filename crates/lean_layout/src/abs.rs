@@ -1,11 +1,15 @@
 //! Absolutely positioned boxes (CSS 2.2 sections 10.3.7 and 10.6.4).
 
-use lean_style::{Align, Direction, FlexDirection, FlexWrap, GridLine, LengthOrAuto, Position};
+use std::rc::Rc;
+
+use lean_style::{
+    Align, ComputedStyle, Direction, FlexDirection, FlexWrap, GridLine, LengthOrAuto, Position,
+};
 
 use lean_paint::{Affine, Rect};
 
 use crate::boxes::*;
-use crate::engine::{finite, Cb, Engine};
+use crate::engine::{finite, rare, Cb, Engine};
 use crate::finish::page_transform;
 use crate::sized::is_auto;
 use crate::turn::{around_middle, is_inner};
@@ -115,37 +119,38 @@ fn given(a: Align) -> bool {
     !matches!(a, Align::Auto | Align::Normal | Align::Stretch)
 }
 
+/// See [`Engine::block_side`].
+#[cold]
+pub fn side_of(t: &Tree, styles: &[Rc<ComputedStyle>], id: u32) -> Option<Align> {
+    let b = t.b(id);
+    if b.parent == NONE {
+        return None;
+    }
+    let p = t.b(b.parent);
+    let a = match styles[b.style as usize].rare.justify_self {
+        // `justify-items` means nothing to an inline box.
+        Align::Auto if b.has(NO_START) => return None,
+        Align::Auto => styles[p.style as usize].rare.justify_items,
+        a => a,
+    };
+    let can = b.node != 0
+        && !b.has(ABS | FLOAT | ATOMIC)
+        && !p.has(INLINE_KIDS)
+        && matches!(p.kind, Kind::Block | Kind::Cell);
+    (can && given(a)).then_some(a)
+}
+
 impl Engine<'_> {
     /// The side a block goes to in the room its container has for it, if
     /// `justify-self` says so. Then it is only as wide as its content.
     #[inline(always)]
     pub fn block_side(&self, id: u32) -> Option<Align> {
-        let b = self.t.b(id);
-        if b.parent == NONE {
+        let p = self.t.b(id).parent;
+        // Hardly any page asks for that.
+        if p == NONE || (self.rare(id) | self.rare(p)) & rare::SIDES == 0 {
             return None;
         }
-        let a = match self.st(id).rare.justify_self {
-            // `justify-items` means nothing to an inline box.
-            Align::Auto if b.has(NO_START) => return None,
-            Align::Auto => self.st(b.parent).rare.justify_items,
-            a => a,
-        };
-        // Hardly any page asks for that.
-        if given(a) && self.can_have_side(id) {
-            Some(a)
-        } else {
-            None
-        }
-    }
-
-    #[cold]
-    fn can_have_side(&self, id: u32) -> bool {
-        let b = self.t.b(id);
-        let p = self.t.b(b.parent);
-        b.node != 0
-            && !b.has(ABS | FLOAT | ATOMIC)
-            && !p.has(INLINE_KIDS)
-            && matches!(p.kind, Kind::Block | Kind::Cell)
+        side_of(self.t, self.styles, id)
     }
 
     /// How far a block moves to the right for that, with so much room left.

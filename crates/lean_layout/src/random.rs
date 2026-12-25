@@ -1777,6 +1777,35 @@ fn updates_next_to_what_stays() {
     );
 }
 
+/// Blocks at a side of their container are as wide as what is in them.
+#[test]
+fn updates_inside_blocks_at_a_side() {
+    stays_local("<div style='justify-items:end'><div><p>a<p id=x>two words<p>c</div></div>d");
+    stays_local("<div><div style='justify-self:center'><div><p id=x>two words</div></div></div>d");
+}
+
+/// Words that get longer make a box wider that has its width by a ratio.
+#[test]
+fn updates_inside_boxes_with_a_ratio() {
+    let mut l = Live::new(
+        "<!DOCTYPE html><div style='height:40px;aspect-ratio:1/4;min-width:auto'>\
+         <p>a<p id=x style='width:20px'>a</div><p>b",
+    );
+    let x = l.doc.descendants(l.doc.root());
+    let x = x
+        .into_iter()
+        .find(|n| l.doc.attr(*n, lean_dom::atoms::ID).is_some());
+    let x = x.unwrap();
+    for w in [90, 10, 200] {
+        l.change(|doc| {
+            let c = StyleChange::attribute(doc, x, "style");
+            doc.set_attr(x, "style", &format!("width:{w}px")).unwrap();
+            vec![c]
+        });
+        assert_eq!(l.difference(), None, "{w}");
+    }
+}
+
 /// A page that changes all the time does not get larger and larger.
 #[test]
 fn updates_do_not_pile_up() {

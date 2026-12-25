@@ -408,7 +408,8 @@ pub enum Tracks {
 fn track_bytes(t: &Tracks) -> usize {
     let lines = match t {
         Tracks::Grid(t) => t.rows.positions.capacity() + t.columns.positions.capacity(),
-        Tracks::Lanes(t) => t.tracks.positions.capacity(),
+        // Lines are eight bytes, items four.
+        Tracks::Lanes(t) => t.tracks.positions.capacity() + t.items.capacity().div_ceil(2),
     };
     size_of::<Tracks>() + 32 + lines * 8
 }
