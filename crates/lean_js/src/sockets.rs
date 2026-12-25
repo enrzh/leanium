@@ -362,7 +362,7 @@ fn open(scope: Scope, args: Args, mut rv: Ret) {
     };
     let mut protocols = Vec::new();
     if let Ok(list) = v8::Local::<v8::Array>::try_from(args.get(1)) {
-        for i in 0..list.length() {
+        for i in 0..crate::bindings::list_length(list) {
             let item = list.get_index(scope, i);
             protocols.extend(item.and_then(|item| to_text(scope, item)));
         }

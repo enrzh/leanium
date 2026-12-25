@@ -2782,7 +2782,7 @@ fn node_list(scope: Scope, args: Args, rv: Ret) {
     ) else {
         return;
     };
-    let nodes: Vec<_> = (0..nodes.length())
+    let nodes: Vec<_> = (0..list_length(nodes))
         .filter_map(|i| {
             let node = nodes.get_index(scope, i)?;
             node_arg(scope, node)
@@ -3433,7 +3433,7 @@ fn start_fetch(scope: Scope, args: Args, mut rv: Ret) {
     }
     let mut headers = Vec::new();
     let flat = list(args.get(2));
-    for i in 0..flat.map_or(0, |f| f.length() / 2) {
+    for i in 0..flat.map_or(0, |f| list_length(f) / 2) {
         let pair = (text(scope, flat, i * 2), text(scope, flat, i * 2 + 1));
         if let (Some(name), Some(value)) = pair {
             headers.push((name, value));

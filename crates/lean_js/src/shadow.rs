@@ -371,7 +371,7 @@ fn adopt_sheets(scope: Scope, args: Args, _rv: Ret) {
     );
     let (Ok(ids), Ok(texts)) = lists else { return };
     let mut list = Vec::new();
-    for i in 0..ids.length() {
+    for i in 0..list_length(ids) {
         let (Some(id), Some(text)) = (ids.get_index(scope, i), texts.get_index(scope, i)) else {
             return;
         };
