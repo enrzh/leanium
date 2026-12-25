@@ -235,6 +235,7 @@ pub fn advance(
     r.scrolled
         .retain(|node, _| page.scrolled.contains_key(node));
     page.scrolled = std::mem::take(&mut r.scrolled);
+    page.page_scroll = r.page_scroll;
     page.texts.get_mut().inherit(r.texts.get_mut());
     *r = page;
     Progress::Done(p.out)

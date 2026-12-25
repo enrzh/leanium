@@ -484,6 +484,8 @@ pub struct Tree {
     pub lettered: HashSet<u32>,
     /// Styles on first lines, by box, see `leads.rs`.
     pub leads: HashMap<u32, crate::leads::Lead>,
+    /// What boxes with anchors do when something is scrolled.
+    pub ties: crate::follow::Ties,
     /// Boxes that do not show, with all that is inside, see `clamp.rs`.
     pub hidden: HashSet<u32>,
     /// What texts end with where they are cut off, if not an ellipsis.
@@ -633,6 +635,7 @@ impl Tree {
             + self.leads.capacity() * 13
             + self.trims.capacity() * 7
             + self.hidden.capacity() * 5
+            + self.ties.memory()
             + self.dots.capacity() * 13
             + self.grids.values().map(|g| track_bytes(g)).sum::<usize>()
     }

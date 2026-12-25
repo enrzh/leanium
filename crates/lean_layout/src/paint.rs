@@ -540,7 +540,7 @@ impl<'a> Painter<'a> {
     /// its owner.
     fn layer(&mut self, l: &Layer, x: f32, y: f32) {
         let id = l.id;
-        if self.leaves_out(id) {
+        if self.leaves_out(id) || self.is_unseen(l) {
             return;
         }
         // Scrolling between the stacking context and the box.
@@ -781,6 +781,20 @@ impl<'a> Painter<'a> {
         }
         self.turned -= 1;
         self.visible = visible;
+    }
+
+    /// Whether `position-visibility` hides a layer, or something between it and
+    /// its stacking context.
+    fn is_unseen(&self, l: &Layer) -> bool {
+        let unseen = &self.t.ties.unseen;
+        let mut at = l.id;
+        while !unseen.is_empty() && at != NONE && at != l.owner {
+            if unseen.binary_search(&at).is_ok() {
+                return true;
+            }
+            at = self.t.b(at).parent;
+        }
+        false
     }
 
     /// Sum of the scroll offsets of the boxes between a layer and its

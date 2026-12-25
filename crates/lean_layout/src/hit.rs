@@ -808,7 +808,7 @@ impl LayoutResult {
         )
     }
 
-    fn turn_around(&self, id: u32) -> Turn {
+    pub(crate) fn turn_around(&self, id: u32) -> Turn {
         Turn::around(&self.styles[self.tree.b(id).style as usize])
     }
 
@@ -886,6 +886,9 @@ impl LayoutResult {
     /// has now, limited by its content; zero for elements that do not
     /// scroll. Needs no layout: the next display list shows it. Kept by
     /// [`update`](Self::update), but not by a new layout.
+    ///
+    /// Boxes with an anchor in there move with it. Where they do not fit
+    /// anymore, [`wants_update`](Self::wants_update) says so.
     pub fn scroll_to(&mut self, node: NodeId, offset: Point) -> Point {
         let all = &self.tree.scrollers;
         let index = node.index() as u32;
@@ -904,6 +907,7 @@ impl LayoutResult {
             // The next version of the page keeps those that both know.
             p.scrolled().insert(index, now);
         }
+        self.follow(true);
         now
     }
 }

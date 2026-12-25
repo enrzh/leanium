@@ -488,7 +488,10 @@ impl Walk {
                 if st.is_transformed() {
                     all = turned(all, st, &b);
                 }
-                if st.layout.position == Position::Fixed {
+                // Those with anchors move without a layout, too.
+                let moves = &t.ties.movers;
+                let moves = !moves.is_empty() && moves.binary_search(&done.id).is_ok();
+                if st.layout.position == Position::Fixed || moves {
                     all = Reach::ALL;
                 }
                 let owner = t.layers[done.layer as usize].owner;

@@ -676,7 +676,13 @@ impl Live {
         let size = self.size;
         let skips = self.page.tree.skips.clone();
         let (doc, styles) = (&self.doc, &self.styles);
-        let fresh = crate::lay_out(doc, styles, &fonts(), &Pictures, size, false, skips).0;
+        let before = crate::follow::Before {
+            scrolled: self.page.scrolled.clone(),
+            page: self.page.page_scroll,
+            picks: self.page.tree.ties.picks.clone(),
+        };
+        let (fonts_, no) = (fonts(), false);
+        let fresh = crate::lay_out(doc, styles, &fonts_, &Pictures, size, no, skips, before).0;
         let (a, b) = (self.page.content_size(), fresh.content_size());
         let mut rects = [HashMap::new(), HashMap::new()];
         for (p, out) in [&self.page, &fresh].into_iter().zip(&mut rects) {
