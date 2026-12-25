@@ -10,7 +10,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -30,14 +30,13 @@ const BASE_WORK: u64 = 60_000_000;
 
 /// `html5ever` keeps names in a hash table of fixed size with a known hash, one
 /// for the whole process, so a page can have all its names in one chain. Then
-/// each new name of any parser is looked for behind all that are kept. This many
-/// a parser may always keep; that is more than real pages do.
+/// each new name is looked for behind all that are kept. Up to this many it is
+/// not worthwhile to find out whether they still are.
+///
+/// Only a parser's own names count. Those that others keep, such as paused ones,
+/// slow it down as well, but no page may have another one cut. Later: a table
+/// for each parser.
 const KEPT_NAMES: usize = 256;
-/// A parser that keeps more is stopped when all together keep more than this.
-const ALL_KEPT_NAMES: usize = 8192;
-
-/// How many names all parsers keep.
-static KEPT: AtomicUsize = AtomicUsize::new(0);
 
 /// The names in that table that a parser keeps, or a few more: those of
 /// elements that are open or were closed early, and of the attributes of active
@@ -56,19 +55,9 @@ impl KeptNames {
 
     fn add(&self, name: &LocalName) {
         // Short names and those of HTML are not in the table.
-        if name.is_dynamic() && self.names.borrow_mut().insert(name.clone()) {
-            KEPT.fetch_add(1, Ordering::Relaxed);
+        if name.is_dynamic() {
+            self.names.borrow_mut().insert(name.clone());
         }
-    }
-
-    fn clear(&self) {
-        KEPT.fetch_sub(self.names.take().len(), Ordering::Relaxed);
-    }
-}
-
-impl Drop for KeptNames {
-    fn drop(&mut self) {
-        self.clear();
     }
 }
 
@@ -240,7 +229,7 @@ impl Guard {
         self.formatting_attributes.set(attributes as u32);
         drop(doc);
         if formatting == 0 && self.closed.borrow().is_empty() && self.kept.len() > KEPT_NAMES {
-            self.kept.clear();
+            self.kept.names.take();
             for h in &handles {
                 self.kept.add(&h.local);
             }
@@ -279,17 +268,11 @@ impl Guard {
             return;
         }
         let kept = self.kept.len() + new;
-        if kept > KEPT_NAMES {
+        if kept > KEPT_NAMES && kept > 2 * self.kept.measured.get() {
             // Perhaps none of the old ones are kept any more.
-            let too_many = KEPT.load(Ordering::Relaxed) + new > ALL_KEPT_NAMES;
-            if too_many || kept > 2 * self.kept.measured.get() {
-                self.check(line);
-            }
+            self.check(line);
         }
         names().for_each(|n| self.kept.add(n));
-        if self.kept.len() > KEPT_NAMES && KEPT.load(Ordering::Relaxed) > ALL_KEPT_NAMES {
-            self.stop(LimitHit::Work);
-        }
     }
 
     /// Accounts for a start tag before the tree builder sees it.
@@ -441,8 +424,7 @@ impl TokenSink for Guard {
 
 impl Receiver for Guard {
     /// Each look may go past all names that this parser keeps, see
-    /// [`KEPT_NAMES`]; the sink remembers some as well. For those of others it
-    /// does not pay, or a page could have another one cut.
+    /// [`KEPT_NAMES`]; the sink remembers some as well.
     fn looked_up_names(&self, count: u64, kept: u64) {
         let kept = self.kept.len() as u64 + kept + NameCache::SIZE as u64;
         self.charge(count * kept / 4);
