@@ -74,6 +74,8 @@ pub struct Envelope<M> {
     pub message: M,
     /// The open files that came with it. They can be of any type.
     pub handles: Vec<OwnedFd>,
+    /// How many bytes it was.
+    pub size: usize,
 }
 
 /// The bytes of a message, and its lane. The same rule holds here as at the
@@ -178,6 +180,6 @@ impl Frames {
         let message = M::read(kind, &mut body)?;
         body.finish()?;
         self.start += HEAD + length;
-        Ok(Some(Envelope { about, message, handles: self.handles.drain(..handles).collect() }))
+        Ok(Some(Envelope { about, message, handles: self.handles.drain(..handles).collect(), size: HEAD + length }))
     }
 }
