@@ -10,7 +10,8 @@ use lean_dom::NodeId;
 use lean_paint::{Point, Rect};
 use lean_style::StyleChange;
 
-use crate::boxes::Kind;
+use crate::boxes::{Kind, Tracks};
+use crate::flex::{add_names, cut_names, Name, MAX_NAME, MAX_NAMES};
 use crate::random::{random_html, smallest, Live, Random, PROPS};
 use crate::tests::{fonts, page};
 use crate::{BoxIndex, Size, TextPosition, View};
@@ -417,4 +418,65 @@ fn too_many_items_to_balance() {
         assert_eq!(last(3_001, wrap), last(3_001, plain));
         assert_ne!(last(2_998, wrap), last(2_998, plain));
     }
+}
+
+/// Every name counts as often as it is repeated.
+#[test]
+fn very_many_names_of_lines() {
+    let names = "a ".repeat(20_000);
+    let html = format!(
+        "<div style='display:grid;grid-template-columns:repeat(1000,[{names}] 1px)'>\
+         <div id=x style='grid-column:a 2'></div>\
+         <div id=y style='display:grid;grid-row:2;grid-column:1/-1;\
+         grid-template-columns:subgrid repeat(1000,[b {names}])'>\
+         <div id=z style='grid-column:b 3'></div></div></div>"
+    );
+    let p = page(&html);
+    // What there is still works.
+    assert_eq!(p.rect("x").x, 1.0);
+    assert_eq!(p.rect("z").x, 2.0);
+    for t in p.out.tree.grids.values() {
+        let Tracks::Grid(t) = &**t else { continue };
+        let all: usize = t.columns.iter_line_names().map(|n| n.len()).sum();
+        assert!(all <= MAX_NAMES);
+    }
+    for s in p.out.tree.shared.values() {
+        let lines = s.columns.iter().flat_map(|l| &l.names);
+        assert!(lines.map(Vec::len).sum::<usize>() <= MAX_NAMES);
+    }
+}
+
+#[test]
+fn names_are_cut_where_they_become_too_many() {
+    let name = |s: &str| Name::from(s);
+    let mut lines = vec![vec![name("a"), name("b")], vec![], vec![name("c"); 3]];
+    assert_eq!(cut_names(&mut lines, 9), 5);
+    assert_eq!(cut_names(&mut lines, 3), 3);
+    assert_eq!(lines, [vec![name("a"), name("b")], vec![], vec![name("c")]]);
+    let (mut line, mut left) = (Vec::new(), 2);
+    let long = name(&"x".repeat(MAX_NAME + 1));
+    add_names(
+        &mut line,
+        &[long, name("a"), name("b"), name("c")],
+        &mut left,
+    );
+    assert_eq!((line, left), (vec![name("a"), name("b")], 0));
+}
+
+/// Where the tracks of all grids are is kept, so not all of them can have ten
+/// thousand.
+#[test]
+fn very_many_tracks_in_very_many_grids() {
+    let tracks = "1px ".repeat(10);
+    let grid =
+        format!("<div style='display:grid;grid-template-columns:repeat(1000,{tracks})'></div>");
+    let p = page(&grid.repeat(60));
+    let tracks = |t: &Tracks| match t {
+        Tracks::Grid(t) => t.columns.positions.len(),
+        Tracks::Lanes(_) => 0,
+    };
+    let all: Vec<usize> = p.out.tree.grids.values().map(|t| tracks(t)).collect();
+    assert!(all.iter().all(|n| *n == 10_000));
+    // There is less room in tests.
+    assert!((30..=40).contains(&all.len()), "{}", all.len());
 }

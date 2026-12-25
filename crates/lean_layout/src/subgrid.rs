@@ -16,7 +16,9 @@ use taffy::{GridPlacement, LayoutInput, Line};
 
 use crate::boxes::*;
 use crate::engine::{finite, Engine};
-use crate::flex::{template_of, Items, Name, Style, GHOSTS};
+use crate::flex::{
+    add_names, cut_names, template_of, Items, Name, Style, GHOSTS, MAX_AREAS, MAX_NAME, MAX_NAMES,
+};
 
 /// The part of a grid's lines that a subgrid covers, in its own order.
 #[derive(Clone, Debug, PartialEq)]
@@ -355,15 +357,11 @@ pub fn mirror_align(a: Align, yes: bool) -> Align {
 }
 
 /// The names that a subgrid gives to its `n + 1` lines.
-fn own_names(list: &[GridTrack], n: usize) -> Vec<Vec<Name>> {
+fn own_names<'a>(list: &'a [GridTrack], n: usize) -> Vec<Vec<Name>> {
     let mut out = vec![Vec::new(); n + 1];
-    let names = |l: &[GridTrack]| -> Vec<Vec<Name>> {
-        l.iter()
-            .filter_map(|t| match t {
-                GridTrack::LineNames(n) => Some(n.to_vec()),
-                _ => None,
-            })
-            .collect()
+    let names = |t: &'a GridTrack| match t {
+        GridTrack::LineNames(n) => Some(&**n),
+        _ => None,
     };
     let fixed: usize = list
         .iter()
@@ -373,27 +371,33 @@ fn own_names(list: &[GridTrack], n: usize) -> Vec<Vec<Name>> {
             _ => 0,
         })
         .sum();
-    let mut at = 0;
-    let mut put = |n: Vec<Name>| {
-        if let Some(l) = out.get_mut(at) {
-            l.extend(n);
+    let mut lines = out.iter_mut();
+    let mut left = MAX_NAMES;
+    // Whether there may be more lines.
+    let mut put = |n: &[Name]| match lines.next() {
+        Some(l) => {
+            add_names(l, n, &mut left);
+            true
         }
-        at += 1;
+        None => false,
     };
     for t in list {
-        match t {
-            GridTrack::LineNames(n) => put(n.to_vec()),
+        let more = match t {
+            GridTrack::LineNames(n) => put(n),
             GridTrack::Repeat(count, l) => {
-                let l = names(l);
                 let times = match count {
-                    GridRepeat::Count(k) => (*k as usize).min(n + 1),
-                    _ => (n + 1).saturating_sub(fixed) / l.len().max(1),
+                    GridRepeat::Count(k) => *k as usize,
+                    _ => {
+                        let len = l.iter().filter_map(names).count();
+                        (n + 1).saturating_sub(fixed) / len.max(1)
+                    }
                 };
-                for _ in 0..times {
-                    l.iter().for_each(|n| put(n.clone()));
-                }
+                (0..times).all(|_| l.iter().filter_map(names).all(&mut put))
             }
-            _ => {}
+            _ => true,
+        };
+        if !more {
+            break;
         }
     }
     out
@@ -526,7 +530,15 @@ impl Engine<'_> {
         free(a) && free(z)
     }
 
-    fn share(&mut self, id: u32, new: Shared) {
+    fn share(&mut self, id: u32, mut new: Shared) {
+        // Each subgrid copies the names of the grid around it. If there are
+        // many, each has only few: still 800 after 1,000 subgrids, and always
+        // four for each line.
+        let most = MAX_NAMES / (1 + self.t.shared.len() / 4);
+        for l in [&mut new.columns, &mut new.rows].into_iter().flatten() {
+            let most = most.max(4 * l.names.len());
+            cut_names(&mut l.names, most);
+        }
         let old = self.t.shared.get(&id).map(|s| &**s);
         let none = new == Shared::default();
         if old == Some(&new) || old.is_none() && none {
@@ -943,7 +955,9 @@ impl Engine<'_> {
         let mut names: Vec<Vec<Name>> = (at.0..=at.1)
             .map(|i| axis.names.get(i).cloned().unwrap_or_default())
             .collect();
-        for a in r.grid_template_areas.iter().flat_map(|a| &a.areas) {
+        let areas = r.grid_template_areas.iter().flat_map(|a| &a.areas);
+        let areas = areas.filter(|a| a.name.len() <= MAX_NAME);
+        for a in areas.take(MAX_AREAS) {
             let (s, e) = match k {
                 0 => (a.column_start, a.column_end),
                 _ => (a.row_start, a.row_end),

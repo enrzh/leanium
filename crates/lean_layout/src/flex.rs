@@ -40,6 +40,16 @@ const MAX_ROWS: u32 = 20_000;
 /// are not even handed over. It ends the process if there are 65,536 of them in
 /// one repetition with names.
 const MAX_TRACKS: usize = 10_000;
+/// The most names of lines that an axis of a grid has, repetitions counted:
+/// 20 for each line.
+pub const MAX_NAMES: usize = 200_000;
+/// Longer names, in bytes, are like none: `taffy` copies some for each grid.
+pub const MAX_NAME: usize = 1_000;
+/// The most areas of a grid.
+pub const MAX_AREAS: usize = 2_000;
+/// What the tracks of all grids that are kept may take together, more or less:
+/// see [`Container::keep`].
+const MAX_KEPT: usize = if cfg!(test) { 400_000 } else { 4_000_000 };
 /// Lines of more items than this are not balanced. `taffy` needs 4 bytes for
 /// each item times each line, which are at most 36 MB then.
 const MAX_BALANCED: usize = 3_000;
@@ -229,6 +239,21 @@ impl Container<'_, '_> {
             i => self.items.style(i - 1).unwrap_or(&self.style),
         }
     }
+
+    /// Keeps where the tracks are for boxes out of the flow and for scripts.
+    /// If there are many grids, those with very many tracks and names are left
+    /// out: 4,000 of them after 1,000 grids, 500 after 8,000. Boxes out of the
+    /// flow are placed there as if the container was no grid.
+    fn keep(&mut self, weight: usize, tracks: Tracks) {
+        let areas = self.style.grid_template_areas.as_ref();
+        let weight = weight + areas.map_or(0, |a| a.areas.len() * 8);
+        let grids = &mut self.engine.t.grids;
+        if weight > (MAX_KEPT / (1 + grids.len())).max(500) {
+            grids.remove(&self.id);
+            return;
+        }
+        grids.insert(self.id, Rc::new(tracks));
+    }
 }
 
 impl taffy::TraversePartialTree for Container<'_, '_> {
@@ -353,8 +378,8 @@ impl taffy::LayoutGridContainer for Container<'_, '_> {
             info.items = Vec::new();
             info.rows.positions.shrink_to_fit();
             info.columns.positions.shrink_to_fit();
-            let tracks = Rc::new(Tracks::Grid(info));
-            self.engine.t.grids.insert(self.id, tracks);
+            let weight = weight(&info.rows) + weight(&info.columns);
+            self.keep(weight, Tracks::Grid(info));
         }
     }
 
@@ -370,8 +395,7 @@ impl taffy::LayoutGridContainer for Container<'_, '_> {
         if !self.engine.dry {
             info.items = Vec::new();
             info.tracks.positions.shrink_to_fit();
-            let tracks = Rc::new(Tracks::Lanes(info));
-            self.engine.t.grids.insert(self.id, tracks);
+            self.keep(weight(&info.tracks), Tracks::Lanes(info));
         }
     }
 
@@ -516,6 +540,33 @@ fn track(t: &TrackSize, basis: Option<f32>) -> TrackSizingFunction {
     }
 }
 
+/// Adds names to those of a line, as long as there are some `left`.
+pub fn add_names(line: &mut Vec<Name>, new: &[Name], left: &mut usize) {
+    let before = line.len();
+    let new = new.iter().filter(|n| n.len() <= MAX_NAME);
+    line.extend(new.take(*left).cloned());
+    *left -= line.len() - before;
+}
+
+/// Leaves `most` names of lines, the first ones. Returns how many there are.
+pub fn cut_names(lines: &mut [Vec<Name>], most: usize) -> usize {
+    let mut left = most;
+    for l in lines {
+        if l.len() > left {
+            l.truncate(left);
+            l.shrink_to_fit();
+        }
+        left -= l.len();
+    }
+    most - left
+}
+
+/// About how many words of memory it takes to keep the tracks of an axis.
+fn weight(t: &taffy::DetailedGridTracksInfo<Name>) -> usize {
+    let names = t.iter_line_names().flatten();
+    t.positions.len() + names.map(|n| 4 + n.len() / 8).sum::<usize>()
+}
+
 /// Tracks of a template and the names of the lines around them.
 fn template(
     list: &[GridTrack],
@@ -523,14 +574,14 @@ fn template(
 ) -> (Vec<GridTemplateComponent<Name>>, Vec<Vec<Name>>) {
     let (mut tracks, mut names) = (Vec::new(), vec![Vec::new()]);
     let mut named = false;
-    // So many more tracks matter.
-    let mut room = MAX_TRACKS;
+    // So many more tracks matter, and so many names.
+    let (mut room, mut left) = (MAX_TRACKS, MAX_NAMES);
     for t in list {
         match t {
             GridTrack::LineNames(n) => {
                 named = true;
                 if let Some(last) = names.last_mut() {
-                    last.extend(n.iter().cloned());
+                    add_names(last, n, &mut left);
                 }
                 continue;
             }
@@ -554,7 +605,7 @@ fn template(
                         }
                         GridTrack::LineNames(n) => {
                             if let Some(last) = line_names.last_mut() {
-                                last.extend(n.iter().cloned());
+                                add_names(last, n, &mut { MAX_NAMES });
                             }
                         }
                         GridTrack::Repeat(..) | GridTrack::Subgrid => {}
@@ -563,18 +614,19 @@ fn template(
                 if sizes.is_empty() {
                     continue;
                 }
-                named |= line_names.iter().any(|n| !n.is_empty());
-                let most = room.div_ceil(sizes.len()).min(MAX_LINE as usize) as u16;
-                let (count, times) = match count {
+                // The most and the least number of repetitions.
+                let most = room.div_ceil(sizes.len());
+                let (count, most, least) = match count {
                     GridRepeat::Count(n) => {
-                        let n = (*n).clamp(1, most);
-                        (RepetitionCount::Count(n), n)
+                        let n = (*n).clamp(1, most.min(MAX_LINE as usize) as u16);
+                        (RepetitionCount::Count(n), usize::from(n), usize::from(n))
                     }
-                    // At least once.
-                    GridRepeat::AutoFill => (RepetitionCount::AutoFill, 1),
-                    GridRepeat::AutoFit => (RepetitionCount::AutoFit, 1),
+                    GridRepeat::AutoFill => (RepetitionCount::AutoFill, most, 1),
+                    GridRepeat::AutoFit => (RepetitionCount::AutoFit, most, 1),
                 };
-                room = room.saturating_sub(sizes.len() * usize::from(times));
+                room = room.saturating_sub(sizes.len() * least);
+                left -= cut_names(&mut line_names, left / most) * most;
+                named |= line_names.iter().any(|n| !n.is_empty());
                 tracks.push(GridTemplateComponent::Repeat(GridTemplateRepetition {
                     count,
                     tracks: sizes,
@@ -887,6 +939,8 @@ impl<'a> Engine<'a> {
                 areas: a
                     .areas
                     .iter()
+                    .filter(|k| k.name.len() <= MAX_NAME)
+                    .take(MAX_AREAS)
                     .map(|k| GridTemplateArea {
                         name: k.name.clone(),
                         row_start: cut(k.row_start),

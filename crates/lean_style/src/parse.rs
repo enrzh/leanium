@@ -2913,12 +2913,19 @@ fn line_name(input: &mut Parser) -> Res<Rc<str>> {
     }
 }
 
+/// A line has no more names than this: `repeat()` copies them, and each is
+/// compared with all others.
+const MAX_LINE_NAMES: usize = 500;
+
 pub(crate) fn line_names(input: &mut Parser) -> Res<Rc<[Rc<str>]>> {
     input.expect_square_bracket_block()?;
     input.parse_nested_block(|i| {
         let mut names: Vec<Rc<str>> = Vec::new();
         while !i.is_exhausted() {
-            names.push(line_name(i)?);
+            let name = line_name(i)?;
+            if names.len() < MAX_LINE_NAMES {
+                names.push(name);
+            }
         }
         Ok(names.into())
     })
