@@ -85,6 +85,7 @@ pub(crate) mod blobs;
 pub(crate) mod diskcache;
 pub(crate) mod fsutil;
 pub(crate) mod hsts;
+mod names;
 mod own;
 pub(crate) mod seal;
 pub(crate) mod small;

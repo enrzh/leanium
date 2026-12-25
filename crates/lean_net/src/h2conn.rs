@@ -483,6 +483,12 @@ impl H2Manager {
         self.env.clone()
     }
 
+    /// How many origins the table has; `None`: it was never needed.
+    #[cfg(test)]
+    pub(crate) fn origins(&self) -> Option<usize> {
+        self.inner.get()?.as_ref().map(|i| lock(&i.state).origins.len())
+    }
+
     /// Whether the origin has an open connection.
     #[cfg(feature = "http3")]
     pub(crate) fn live(&self, key: &str) -> bool {
@@ -895,18 +901,18 @@ impl Inner {
         crate::conn::dial(&d, &t.key, &t.uri, policy)
     }
 
+    /// An attempt has ended without a session: who waited for it.
+    fn give_up(&self, key: &str) -> Vec<ReqCmd> {
+        let mut st = lock(&self.state);
+        let Some(o) = st.origins.get_mut(key) else { return Vec::new() };
+        o.connecting = false;
+        let queue = std::mem::take(&mut o.queue);
+        prune(&mut st, key);
+        queue
+    }
+
     fn connection_failed(self: &Arc<Self>, key: &str, err: NetError) {
-        let queue = {
-            let mut st = lock(&self.state);
-            match st.origins.get_mut(key) {
-                Some(o) => {
-                    o.connecting = false;
-                    std::mem::take(&mut o.queue)
-                }
-                None => Vec::new(),
-            }
-        };
-        for c in queue {
+        for c in self.give_up(key) {
             // Refused for the request that started the attempt, not for one that may go anywhere.
             if matches!(err, NetError::Blocked(_)) && c.req.policy == AddressPolicy::Any {
                 self.submit(c);
@@ -940,17 +946,7 @@ impl Inner {
                         (self.env.park)(t.key.clone(), std, conn, permit);
                     }
                 }
-                let queue = {
-                    let mut st = lock(&self.state);
-                    match st.origins.get_mut(&t.key) {
-                        Some(o) => {
-                            o.connecting = false;
-                            std::mem::take(&mut o.queue)
-                        }
-                        None => Vec::new(),
-                    }
-                };
-                for c in queue {
+                for c in self.give_up(&t.key) {
                     let _ = c.tx.send(Msg::Fallback);
                 }
             }

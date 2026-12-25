@@ -2106,6 +2106,17 @@ mod tests {
     }
 
     #[test]
+    fn origins_that_cannot_be_reached_are_forgotten() {
+        let c = Client::new(ClientConfig::default());
+        for _ in 0..3 {
+            // Nobody listens there any more.
+            let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            assert!(c.fetch(&Request::get(format!("https://localhost:{port}/"))).is_err());
+        }
+        assert_eq!(c.net.h2.as_ref().unwrap().origins(), Some(0));
+    }
+
+    #[test]
     fn referrer_rules() {
         let t = Url::parse("http://b/").unwrap();
         assert_eq!(referrer_header("http://u:p@a/x?y#f", &t).as_deref(), Some("http://a/x?y"));

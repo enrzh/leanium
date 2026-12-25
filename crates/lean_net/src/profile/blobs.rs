@@ -117,6 +117,13 @@ impl Index {
         i
     }
 
+    /// Drops names without blobs once they are most of all. Changes the numbers.
+    fn forget_names(&mut self) {
+        if self.names.len() > 64 && self.names.len() > self.map.len() * 4 {
+            super::names::compact(&mut self.names, &mut self.ids, self.map.values_mut().flat_map(|r| [&mut r.ns, &mut r.part]));
+        }
+    }
+
     fn next_tick(&mut self) -> u64 {
         self.tick = (self.tick + 1).max(now_nanos());
         self.tick
@@ -383,6 +390,7 @@ impl BlobStore {
                 }
             }
         }
+        idx.forget_names();
         Ok(())
     }
 
@@ -432,6 +440,7 @@ impl BlobStore {
             idx.map.remove(h);
             let _ = fs::remove_file(self.path(*h));
         }
+        idx.forget_names();
         victims.len()
     }
 
@@ -453,4 +462,22 @@ pub(crate) enum PutError {
     Name,
     TooLarge,
     Io(std::io::Error),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_of_removed_blobs_are_forgotten() {
+        let mut idx = Index::default();
+        for i in 0..1000u64 {
+            let (ns, part) = (idx.intern("ns"), idx.intern(&format!("p{i}")));
+            idx.map.insert(i % 5, Rec { ns, part, len: 1, tick: i });
+            idx.forget_names();
+        }
+        assert!(idx.names.len() <= 65 && idx.names.len() == idx.ids.len());
+        let r = idx.map[&4];
+        assert_eq!((&*idx.names[r.ns as usize], &*idx.names[r.part as usize]), ("ns", "p999"));
+    }
 }

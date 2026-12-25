@@ -710,6 +710,9 @@ impl DiskTier {
         let snapshot = mode == Persist::Snapshot || idx.need_snapshot || jr.len == 0 || grown || touch_due;
         let mut ok = true;
         if snapshot {
+            // Nothing else has numbers of names now: the log was taken above, for this.
+            let Index { map, sites, site_ids, .. } = &mut *idx;
+            super::names::compact(sites, site_ids, map.values_mut().flat_map(|r| [&mut r.partition, &mut r.site]));
             let bytes = self.wrap_file("index", PageVec::from(&encode_index(&idx, self.salt)[..]));
             ok = atomic_write_mkdir(&self.root.join("index"), &bytes, false).is_ok();
             if ok {
@@ -1442,6 +1445,32 @@ mod tests {
         for cut in 0..bytes.len() {
             assert!(decode_index(&bytes[..cut], 77).is_none());
         }
+    }
+
+    #[test]
+    fn a_snapshot_forgets_the_names_of_sites_that_are_gone() {
+        let dir = scratch("names");
+        let (salt, budget) = (9, 40 * BLOCK);
+        let t = DiskTier::open(dir.join("cache"), salt, budget, 1 << 20, true);
+        let mut c = Compressor::new();
+        let url = |i: usize| format!("https://s{i}.example/x");
+        for i in 0..300 {
+            assert!(t.put(&job(Some(&format!("https://p{i}.example")), &url(i), b"x", "text/plain"), &mut c, 1000));
+        }
+        assert!(t.len() <= 40 && lock(&t.idx).sites.len() >= 600);
+        t.persist(Persist::Snapshot);
+        assert!(lock(&t.idx).sites.len() <= 2 * t.len());
+        // The entries that are left still have theirs, here and in the file.
+        let t2 = DiskTier::open(dir.join("cache"), salt, budget, 1 << 20, true);
+        for t in [t, t2] {
+            let before = t.len();
+            t.clear(Some("https://p299.example"));
+            assert_eq!(t.len(), before - 1);
+            t.clear(Some("https://s298.example"));
+            assert_eq!(t.len(), before - 2);
+            assert!(t.get(Some("https://p297.example"), &url(297), &|_| None, 1000).is_some());
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn scratch(tag: &str) -> PathBuf {
