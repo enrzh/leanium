@@ -568,3 +568,34 @@ fn many_cells_over_many_rows() {
     // There is room for the first ones only.
     assert_eq!((p.rect("a").height, p.rect("b").height), (1_501.0, 1.0));
 }
+
+/// Subgrids of lanes without a place count in every track.
+#[test]
+fn many_subgrids_that_can_be_anywhere() {
+    let sub = |w: u32| {
+        format!(
+            "<div style='display:grid;grid-template-columns:subgrid'>\
+             <b style='width:{w}px'></b></div>"
+        )
+    };
+    let subs: String = (0..300).map(|i| sub(1 + i % 7)).collect();
+    let html = format!(
+        "<div style='display:grid-lanes;width:0;grid-template-columns:repeat(300,auto)'>\
+         {subs}<b id=x style='grid-column:300'></b></div>"
+    );
+    // The widest one counts everywhere.
+    assert_eq!(page(&html).rect("x").x, 299.0 * 7.0);
+}
+
+/// Each collapsed item is found at once.
+#[test]
+fn many_collapsed_items() {
+    let item = "<i style='visibility:collapse;width:9px;height:3px'></i>\
+                <b style='width:1px;height:1px'></b>";
+    let html = format!(
+        "<div style='display:flex;flex-wrap:wrap;width:600px'>{}<b id=x style='width:5px'></b></div>",
+        item.repeat(500)
+    );
+    let r = page(&html).rect("x");
+    assert_eq!((r.x, r.height), (500.0, 3.0));
+}

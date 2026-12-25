@@ -1878,6 +1878,8 @@ impl<'a> Engine<'a> {
             }
         }
         let mut items = Items::default();
+        // In the order of the items.
+        let mut struts = struts.into_iter().peekable();
         let loose = std::mem::take(&mut self.loose);
         let mut odd = false;
         let cross = if grid { None } else { self.flex_cross_axis(id) };
@@ -1891,7 +1893,7 @@ impl<'a> Engine<'a> {
             if loose {
                 s.align_self = Some(AlignItems::START);
             }
-            if let Some(strut) = struts.iter().find(|s| s.0 == c) {
+            if let Some(strut) = struts.next_if(|s| s.0 == c) {
                 let zero = taffy::LengthPercentageAuto::length(0.0);
                 s = Style {
                     flex_basis: Dimension::length(0.0),

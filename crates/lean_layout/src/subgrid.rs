@@ -797,6 +797,9 @@ impl Engine<'_> {
         };
         let at = axis(&first);
         let mut with = items.clone();
+        // Those that count in every track, of all subgrids: there can be many
+        // subgrids, and many tracks.
+        let mut free = Ghosts::new();
         for &&(i, c, _) in &subs {
             let own = if rows {
                 first.slots[i].rows
@@ -820,19 +823,19 @@ impl Engine<'_> {
             }
             // Without a place of its own it counts in every one, and so does
             // what is in it.
-            let anywhere = self.is_free(c, k);
-            if anywhere {
-                ghosts = largest(&ghosts);
+            if self.is_free(c, k) {
+                free.append(&mut ghosts);
+                free = largest(&free);
+                continue;
             }
             for (g, slot) in ghosts {
-                let span = slot.1 - slot.0;
-                let places = match anywhere {
-                    true => 0..at.tracks.len().saturating_sub(span) + 1,
-                    false => slot.0..slot.0 + 1,
-                };
-                for p in places {
-                    self.haunt(g, (p, p + span), &at, k, &mut with);
-                }
+                self.haunt(g, slot, &at, k, &mut with);
+            }
+        }
+        for (g, slot) in free {
+            let span = slot.1 - slot.0;
+            for p in 0..at.tracks.len().saturating_sub(span) + 1 {
+                self.haunt(g, (p, p + span), &at, k, &mut with);
             }
         }
         if widths && !rows {
