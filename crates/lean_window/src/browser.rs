@@ -147,6 +147,9 @@ pub struct Options {
     pub chooser: Option<Chooser>,
     /// Contact this machine only, for measurements.
     pub local_only: bool,
+    /// A process of its own for each page of `http` and `https`, fenced in. An
+    /// experiment: such a page is a still picture; see `page/remote.rs`.
+    pub page_processes: bool,
     /// Come back after a crash.
     pub recovery: Option<Recovery>,
     /// The tabs to begin with: those from before a crash.
@@ -174,6 +177,7 @@ impl Default for Options {
             downloads: None,
             chooser: None,
             local_only: false,
+            page_processes: false,
             recovery: None,
             saved: Saved::default(),
         }
@@ -869,7 +873,7 @@ impl Browser {
             })
         });
         let raster = Raster::new(options.raster_threads, session.load.image_decoded_budget, waker.clone());
-        let shared = Shared { client: Arc::new(client), threads: Threads::default(), raster, session, reduces_motion: AtomicBool::new(false), dark: AtomicBool::new(false), pages: Arc::default(), store: Mutex::new(store) };
+        let shared = Shared { client: Arc::new(client), threads: Threads::default(), raster, session, reduces_motion: AtomicBool::new(false), dark: AtomicBool::new(false), page_processes: options.page_processes, pages: Arc::default(), store: Mutex::new(store) };
         let downloads = Downloads::new(options.downloads.clone(), shared.client.clone(), shared.session.clone(), waker.clone());
         let mut saved = std::mem::take(&mut options.saved);
         let keeper = options.recovery.take().map(|r| Keeper::new(r, std::mem::take(&mut saved.crashes)));

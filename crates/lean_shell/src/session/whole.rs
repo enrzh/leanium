@@ -1,0 +1,77 @@
+//! A document as bytes, to hand it from the process that has fetched it to the
+//! one that shows it.
+
+use super::*;
+
+/// Headers of a response that restrict the page.
+const RESTRICTING: [&str; 3] = ["content-security-policy", "content-security-policy-report-only", "referrer-policy"];
+
+/// A document that is all there.
+#[derive(Debug)]
+pub struct Whole {
+    /// Its address after redirects.
+    pub url: String,
+    /// How it is parsed: a number that only this module reads.
+    pub kind: u8,
+    /// The encoding that the response named.
+    pub charset: Option<String>,
+    /// The headers that restrict the page.
+    pub headers: Vec<(String, String)>,
+    /// The bytes.
+    pub bytes: Vec<u8>,
+}
+
+impl Arrived {
+    /// Waits for all of the body, up to `max` bytes. For a thread that may
+    /// wait.
+    pub fn into_whole(mut self, max: usize) -> Result<Whole, String> {
+        let (mut incoming, charset) = self.body.take().ok_or("there is no body")?;
+        let mut bytes = Vec::new();
+        while let Some(piece) = incoming.next_piece() {
+            if bytes.len().saturating_add(piece.len()) > max {
+                return Err("the document is too large for a page process".into());
+            }
+            bytes.extend_from_slice(&piece);
+        }
+        if let Some(Err(why)) = incoming.end() {
+            return Err(why.clone());
+        }
+        let kind = match incoming.kind {
+            Kind::Html => 0,
+            Kind::Srcdoc => 1,
+            Kind::Xml => 2,
+            Kind::Text => 3,
+        };
+        let mut headers = std::mem::take(&mut self.headers);
+        headers.retain(|(name, _)| RESTRICTING.iter().any(|r| name.eq_ignore_ascii_case(r)));
+        Ok(Whole { url: self.url.to_string(), kind, charset, headers, bytes })
+    }
+
+    /// A document that another process has fetched. Nothing is known of where
+    /// it came from, so it counts as public and has no referrer.
+    pub fn from_whole(client: &Arc<Client>, whole: Whole, options: SessionOptions) -> Result<Arrived, String> {
+        let url = Url::parse(&whole.url).map_err(|e| e.to_string())?;
+        let kind = match whole.kind {
+            0 => Kind::Html,
+            1 => Kind::Srcdoc,
+            2 => Kind::Xml,
+            _ => Kind::Text,
+        };
+        let security = PageSecurity::new(&url, &whole.headers, Some(AddressSpace::Public));
+        Ok(Arrived {
+            security,
+            url,
+            status: 200,
+            body: Some((Incoming::of(whole.bytes, kind), whole.charset)),
+            options,
+            client: client.clone(),
+            errors: Vec::new(),
+            seat: Seat::default(),
+            referrer: String::new(),
+            framed: false,
+            may_seek: false,
+            passages: Vec::new(),
+            headers: whole.headers,
+        })
+    }
+}

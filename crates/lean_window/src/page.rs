@@ -50,6 +50,8 @@ use crate::scene::{row_area, Band, Geometry, MovingLayer, Scene};
 use crate::threads::{Fonts, Threads};
 use crate::tiles::TILE;
 
+mod remote;
+
 /// Shortest time between two frames of a page.
 const FRAME: Duration = Duration::from_micros(16_667);
 /// A layout for another size of the window looks for something more urgent
@@ -107,6 +109,8 @@ pub struct Shared {
     pub reduces_motion: AtomicBool,
     /// The system is in dark mode at the moment.
     pub dark: AtomicBool,
+    /// Pages of `http` and `https` get a process of their own, see `remote`.
+    pub page_processes: bool,
     /// How many pages have not ended yet.
     pub pages: Arc<()>,
     /// Bookmarks and settings, for the pages that show them.
@@ -447,9 +451,21 @@ fn run(
     post: Post,
     fonts: &mut Fonts,
 ) {
-    let Some((mut arrived, failed)) = fetch(shared, to, storage, viewport, dialogs, &post) else { return };
+    let Some((mut arrived, mut failed)) = fetch(shared, to, storage.clone(), viewport, dialogs, &post) else { return };
     if cancel.is_cancelled() {
         return;
+    }
+    if shared.page_processes && !failed && remote::wants(&to.url) {
+        match remote::show(shared, arrived, viewport, mailbox, cancel, &post, fonts) {
+            Ok(()) => return,
+            Err(why) => {
+                // Never in this process instead. The page that says so is the
+                // browser's own.
+                let error = Navigation::to(pages::error(&to.url, &why));
+                let Some((page, _)) = fetch(shared, &error, storage, viewport, dialogs, &post) else { return };
+                (arrived, failed) = (page, true);
+            }
+        }
     }
     post.send(PageEvent::Loaded);
     let builtin = failed || pages::builtin(&to.url).is_some();

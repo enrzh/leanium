@@ -1,0 +1,42 @@
+//! `lean_ipc`: how the browser talks to the processes that work for it.
+//!
+//! Such a helper runs a page, or later decodes media. It works on what comes
+//! from the network, so it may be taken over, and then it sends whatever it
+//! likes. Everything here treats the other end that way: nothing it sends makes
+//! this one panic, wait without end, or take more memory than was agreed on.
+//! What is wrong gives a [`Fault`], and the connection is over.
+//!
+//! - [`wire`]: numbers, texts and lists as bytes, with limits.
+//! - [`frame`]: messages one after the other, and which kinds may come at all.
+//! - [`link`]: the connection, a socket without a name, with a thread that
+//!   writes. Sending never waits.
+//! - [`control`]: what all helpers say, and how they begin.
+//! - [`table`]: questions, streams and documents by numbers that are given once,
+//!   and how much a stream may send.
+//! - [`scene`]: what a page looks like, and its tiles.
+//! - [`still`]: the first messages of a page process.
+//! - [`helper`]: starts and ends the process.
+//!
+//! What this cannot do: whether a message is *allowed* depends on what the
+//! browser knows. A page may send a proper message with the address of another
+//! site in it. Numbers of documents only say which one of its own a helper
+//! means; the browser looks up in its own table what that one may do.
+//!
+//! There is no shared memory yet, and no named object of the system anywhere.
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+pub mod control;
+pub mod frame;
+pub mod helper;
+pub mod link;
+pub mod scene;
+pub mod still;
+pub mod table;
+pub mod wire;
+
+pub use control::{Answer, Control, FromBrowser, FromHelper, Role, Welcome, FIRST_OWN, PROTOCOL};
+pub use frame::{Envelope, Frames, Lane, Message, Rule};
+pub use link::{connect, LinkError, Port, Receiver, SendError};
+pub use table::{Credit, Incoming, Numbers, Table};
+pub use wire::{Fault, Reader, Wire, Writer};
