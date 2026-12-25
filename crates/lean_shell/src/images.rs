@@ -27,8 +27,15 @@ use crate::svg::without_fragment;
 use crate::urls::{parse_srcset, resolve_url, select_candidate, slot_width, Candidate, Descriptor};
 use crate::warm::Known;
 
-/// Formats the image store can decode.
-pub(crate) const ACCEPT_IMAGE: &str = "image/webp,image/svg+xml,image/png,image/jpeg,image/gif,image/*;q=0.5,*/*;q=0.1";
+/// Formats the image store can decode, AVIF first where the system reads it.
+pub(crate) fn accept_image() -> &'static str {
+    const ALL: &str = "image/avif,image/webp,image/svg+xml,image/png,image/jpeg,image/gif,image/*;q=0.5,*/*;q=0.1";
+    if lean_sys::reads_avif() {
+        ALL
+    } else {
+        ALL.trim_start_matches("image/avif,")
+    }
+}
 
 /// Image types a `<source type>` may name that the store can decode.
 fn type_supported(mime: &str) -> bool {
@@ -36,7 +43,7 @@ fn type_supported(mime: &str) -> bool {
     matches!(
         essence.as_str(),
         "image/png" | "image/apng" | "image/jpeg" | "image/jpg" | "image/pjpeg" | "image/gif" | "image/webp" | "image/svg+xml"
-    )
+    ) || essence == "image/avif" && lean_sys::reads_avif()
 }
 
 /// The reference (as written) an `<img>` loads: the first matching `<source>`
@@ -144,7 +151,9 @@ fn picture_of(response: SubresourceResponse) -> Result<Body, String> {
     let response = response.into_internal();
     let start = &response.body[..response.body.len().min(1024)];
     let known: [&[u8]; 4] = [b"\x89PNG", b"GIF8", b"\xff\xd8\xff", b"RIFF"];
-    let is_picture = known.iter().any(|k| start.starts_with(k)) || start.windows(4).any(|w| w == b"<svg");
+    let is_picture = known.iter().any(|k| start.starts_with(k))
+        || start.get(4..12) == Some(b"ftypavif")
+        || start.windows(4).any(|w| w == b"<svg");
     if !(200..300).contains(&response.status) && !is_picture {
         return Err(format!("HTTP {}", response.status));
     }
@@ -173,7 +182,7 @@ pub(crate) fn asset_fetcher(
 
 /// The job for a picture.
 pub(crate) fn image_job(mut request: SubresourceRequest, opts: &LoadOptions) -> (Asset, Job) {
-    request.accept = ACCEPT_IMAGE;
+    request.accept = accept_image();
     let asset = Asset::Image(key_of(&request));
     (asset, Job { request, max_bytes: opts.max_image_bytes, timeout: opts.request_timeout })
 }
@@ -225,7 +234,7 @@ fn external_use(doc: &Document, node: NodeId, base: &Url) -> Option<Use> {
 
 /// The job for the file of a [`Use`].
 pub(crate) fn drawing_job(mut request: SubresourceRequest, opts: &LoadOptions) -> (Asset, Job) {
-    request.accept = ACCEPT_IMAGE;
+    request.accept = accept_image();
     request.url.set_fragment(None);
     let asset = Asset::Drawing(without_fragment(&request.url));
     (asset, Job { request, max_bytes: opts.max_image_bytes, timeout: opts.request_timeout })
@@ -251,6 +260,7 @@ fn reference(doc: &Document, node: NodeId, cx: &StyleContext) -> Option<(String,
         None => {
             let path = href.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
             [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"].iter().any(|e| path.ends_with(e))
+                || path.ends_with(".avif") && lean_sys::reads_avif()
                 || path.starts_with("data:image/")
         }
     };
@@ -699,7 +709,8 @@ mod tests {
     fn picture_sources() {
         let h = "<picture><source srcset=x.avif type=image/avif><source srcset='n.png' media='(max-width: 400px)'>\
                  <source srcset='w.webp' type='image/webp'><img src=f.png></picture>";
-        assert_eq!(pick(h, 1.0).as_deref(), Some("w.webp"));
+        let first = if lean_sys::reads_avif() { "x.avif" } else { "w.webp" };
+        assert_eq!(pick(h, 1.0).as_deref(), Some(first));
         let h = "<picture><source srcset=x.svg type=image/svg+xml><img src=f.png></picture>";
         assert_eq!(pick(h, 1.0).as_deref(), Some("x.svg"));
     }

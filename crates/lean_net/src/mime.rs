@@ -53,6 +53,9 @@ pub fn sniff_mime(body: &[u8], path: &str) -> Option<&'static str> {
     if head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP" {
         return Some("image/webp");
     }
+    if head.get(4..12).is_some_and(|b| b == b"ftypavif" || b == b"ftypavis") {
+        return Some("image/avif");
+    }
     let text = trim_leading_ws(skip_bom(head));
     if (starts_with_ci(text, b"<?xml") || starts_with_ci(text, b"<svg")) && contains_ci(head, b"<svg") {
         return Some("image/svg+xml");
@@ -83,6 +86,7 @@ pub fn sniff_mime(body: &[u8], path: &str) -> Option<&'static str> {
         Some("jpg" | "jpeg") => Some("image/jpeg"),
         Some("gif") => Some("image/gif"),
         Some("webp") => Some("image/webp"),
+        Some("avif") => Some("image/avif"),
         _ => None,
     }
 }
@@ -133,6 +137,7 @@ mod tests {
         assert_eq!(sniff_mime(b"<HTML>", "/a"), Some("text/html"));
         assert_eq!(sniff_mime(b"<?xml version='1.0'?><svg xmlns=''/>", "/a"), Some("image/svg+xml"));
         assert_eq!(sniff_mime(b"<svg/>", "/a"), Some("image/svg+xml"));
+        assert_eq!(sniff_mime(b"\0\0\0\x1cftypavif", "/a"), Some("image/avif"));
         assert_eq!(sniff_mime(b"a{color:red}", "/s/site.CSS"), Some("text/css"));
         assert_eq!(sniff_mime(b"<abc>", "/x"), None);
         assert_eq!(sniff_mime(b"", "/"), None);

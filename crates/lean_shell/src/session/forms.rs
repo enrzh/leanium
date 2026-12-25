@@ -396,6 +396,7 @@ fn multipart(entries: &[Entry], encoding: &'static Encoding) -> FormBody {
 /// The type of a file, by its name.
 pub(super) fn known_type(name: &str) -> Option<&'static str> {
     Some(match name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).as_deref() {
+        Some("avif") => "image/avif",
         Some("css") => "text/css",
         Some("csv") => "text/csv",
         Some("gif") => "image/gif",
