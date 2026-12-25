@@ -48,7 +48,7 @@
 //! | input, scroll, visible | passed on, see `lean_ipc::act`; keys may be for a far frame |
 //! | lists, files           | see `remote/desk.rs`                        |
 //! | find, print            | the same                                    |
-//! | `FindLink`             | answered with "none"                        |
+//! | `FindLink`             | asked of the page process, once at a time   |
 //! | `Part`                 | nothing to lose                             |
 //! | `Freeze`               | refused                                     |
 //! | `Relieve`              | dropped                                     |
@@ -463,6 +463,8 @@ struct Remote<'a> {
     copies: bool,
     evals: usize,
     searches: usize,
+    /// The window waits to hear where a link is.
+    seeks_link: bool,
     /// What is drawn over the page.
     overlay: Overlay,
     /// The user looks for something in the page.
@@ -484,6 +486,14 @@ fn geometry(laid: &Laid, scale: f32) -> Geometry {
     let row = width as usize * TILE as usize * 4;
     let rows = u32::try_from((ROOM / row.max(1)).max(1)).unwrap_or(u32::MAX);
     Geometry { content: (width, height.min(rows.saturating_mul(TILE))), scale, shift: 0 }
+}
+
+/// The part of an area that is on a page of this size. A click there does not
+/// reach the bars of the window.
+fn on_page([x, y, width, height]: [f32; 4], size: (f32, f32)) -> Option<Rect> {
+    let (left, top) = (x.max(0.0), y.max(0.0));
+    let (right, bottom) = ((x + width).min(size.0), (y + height).min(size.1));
+    (left < right && top < bottom).then(|| Rect::new(left, top, right - left, bottom - top))
 }
 
 /// The rows that are seen.
@@ -588,6 +598,14 @@ impl Remote<'_> {
                 }
             }
             Up::Far(word) => self.far.from_page(about, word),
+            Up::Link(area) => {
+                if std::mem::take(&mut self.seeks_link) {
+                    let content = self.scene.geometry();
+                    let css = |px: u32| px as f32 / content.scale;
+                    let size = (css(content.content.0), css(content.content.1));
+                    post.send(PageEvent::LinkRect(area.and_then(|a| on_page(a, size))));
+                }
+            }
             Up::Tell(tell) => {
                 let hovers = matches!(tell, Tell::Hover { .. });
                 // Over a frame, that has the word.
@@ -714,6 +732,13 @@ impl Remote<'_> {
         Ok(true)
     }
 
+    /// Asks the page process where a link is.
+    fn find_link(&mut self, number: u64, text: String) -> Result<(), String> {
+        self.process.send(number, Down::FindLink(text))?;
+        (self.passed, self.seeks_link) = (number, true);
+        Ok(())
+    }
+
     fn quiet(&self) -> bool {
         self.idle && self.passed == self.echoed && self.process.loading.load(Ordering::Acquire) == 0 && self.far.is_quiet()
     }
@@ -782,6 +807,7 @@ pub(super) fn show(
         copies: false,
         evals: 0,
         searches: 0,
+        seeks_link: false,
         overlay: Overlay::default(),
         finding: false,
         pressed: None,
@@ -867,7 +893,16 @@ pub(super) fn show(
                     }
                 }
                 Request::Relieve(_) => {}
-                Request::FindLink(_) => post.send(PageEvent::LinkRect(None)),
+                Request::FindLink(text) => {
+                    match remote.as_mut().map(|r| r.find_link(number, text)) {
+                        Some(Ok(())) => passed = true,
+                        Some(Err(why)) => fail(&mut remote, why),
+                        None => {}
+                    }
+                    if !passed {
+                        post.send(PageEvent::LinkRect(None));
+                    }
+                }
                 Request::Part => post.send(PageEvent::Parting(None, Vec::new())),
                 Request::Freeze(_) => post.send(PageEvent::Frozen(false)),
                 Request::Crash => std::process::abort(),
@@ -899,6 +934,17 @@ pub(super) fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_link_is_only_on_the_page() {
+        let size = (800.0, 2000.0);
+        assert_eq!(on_page([10.0, 1500.0, 30.0, 20.0], size), Some(Rect::new(10.0, 1500.0, 30.0, 20.0)));
+        assert_eq!(on_page([-10.0, -5.0, 30.0, 20.0], size), Some(Rect::new(0.0, 0.0, 20.0, 15.0)));
+        // Above the page are the bars of the window.
+        assert_eq!(on_page([10.0, -50.0, 30.0, 20.0], size), None);
+        assert_eq!(on_page([10.0, 1e8, 30.0, 20.0], size), None);
+        assert_eq!(on_page([10.0, 10.0, 0.0, 20.0], size), None);
+    }
 
     #[test]
     fn what_a_page_prints_cannot_drive_a_terminal() {

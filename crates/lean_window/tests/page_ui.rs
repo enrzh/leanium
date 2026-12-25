@@ -260,6 +260,39 @@ fn a_script_waits_for_each_answer() {
     t.titled("true,n,false");
 }
 
+/// Two colours: that of the first layout, and that of the one when the button is down.
+const BEHIND: &str = "<title>-</title><style>body { background: #123456; height: 300px } button { display: block; width: 200px; height: 100px }</style>
+<button onmousedown='document.body.style.background = `#654321`' onclick='alert(`pressed`)'>x</button>
+<script>setTimeout(() => alert('early'), 300)</script>";
+
+#[test]
+fn the_page_is_seen_behind_a_dialog() {
+    let (at, _) = serve(&[("/behind", BEHIND)]);
+    let mut t = Bench::new("behind");
+    t.b.navigate(&format!("{at}/behind"), Instant::now());
+    // Near the lower left corner, beside the dialog.
+    let color = |t: &Bench| t.pixels[(290 + HEIGHT as usize) * SIZE.0 as usize + 5] & 0xff_ffff;
+    // The window may be darker behind the dialog, but the channels keep their order.
+    let ordered = |c: u32, up: bool| {
+        let (r, g, b) = (c >> 16, c >> 8 & 0xff, c & 0xff);
+        if up { r < g && g < b } else { r > g && g > b }
+    };
+    let shows = |t: &mut Bench, message: &str, up: bool| {
+        t.until(message, |b| b.dialog().is_some_and(|d| d.1 == message));
+        let start = Instant::now();
+        while t.b.loading() || !ordered(color(t), up) {
+            assert!(start.elapsed() < Duration::from_secs(20), "{message}: {:06x}", color(t));
+            t.step();
+        }
+        assert!(t.b.dialog().is_some());
+    };
+    shows(&mut t, "early", true);
+    t.key("Enter");
+    t.until("no dialog", |b| b.dialog().is_none());
+    t.click(20.0, 20.0);
+    shows(&mut t, "pressed", false);
+}
+
 const AROUND: &str = "<title>-</title><script>onmessage = (e) => { document.title = e.data };</script>
 <iframe src=/inner style='display:block;width:300px;height:200px'></iframe>";
 const INNER: &str = "<a href=/data download='mine.txt' style='display:block;width:200px;height:40px'>x</a>

@@ -42,7 +42,7 @@ fn a_page_is_shown_from_its_own_process() {
     let file = std::env::temp_dir().join(format!("lean_window-page-{}.txt", std::process::id()));
     let shot = file.with_extension("png");
     // Points are those of the window: the page begins 74 px below its top.
-    let script = format!("open {url}\nwait-loaded\nexpect-title loaded script ran\nclick 100 124\nwait-idle\nexpect-title clicked\nclick 100 224\nwait-loaded\nwait-idle\nexpect-url {url}next\nback\nwait-loaded\nscreenshot {}\nquit\n", shot.display());
+    let script = format!("open {url}\nwait-loaded\nexpect-title loaded script ran\nclick 100 124\nwait-idle\nexpect-title clicked\nclick-link next\nwait-loaded\nwait-idle\nexpect-url {url}next\nback\nwait-loaded\nscreenshot {}\nquit\n", shot.display());
     std::fs::write(&file, script).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_leanium-window"))
         .args(["--offscreen", "--page-processes", "--local-only", "--size", "640x480", "--script"])

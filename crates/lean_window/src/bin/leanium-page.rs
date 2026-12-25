@@ -7,7 +7,7 @@
 //! There is no network and no profile. See `lean_ipc::still`.
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::process::ExitCode;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -39,8 +39,6 @@ use lean_window::tiles::TILE;
 
 /// How long the browser may not read.
 const PATIENCE: Duration = Duration::from_secs(10);
-/// Time for timers before the page is shown for the first time.
-const SETTLE: Duration = Duration::from_millis(500);
 /// Shortest time between two frames of an animation.
 const FRAME: Duration = Duration::from_micros(16_667);
 /// A page whose next timer is at least this far away counts as quiet.
@@ -323,7 +321,9 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
             let _ = bell.send(Heard::Bell);
         }
     }));
-    settle(&mut session);
+    // Timers come after the first picture: a script may open a dialog, and then
+    // nothing is painted before that is answered.
+    session.refresh();
     let mut page = Page {
         session,
         port,
@@ -341,15 +341,20 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
         answered: None,
         frame_at: Instant::now(),
     };
-    page.tell()?;
+    page.tell(false)?;
+    // What came while the browser was taking in a layout. It asks for the rows that
+    // are seen first, which nobody could paint while a script waits for a dialog.
+    let mut later = VecDeque::new();
     loop {
-        let message = match page.wake(Instant::now()) {
-            Some(at) => match messages.recv_timeout(at.saturating_duration_since(Instant::now()).max(Duration::from_millis(1))) {
+        let kept = if page.awaiting { None } else { later.pop_front() };
+        let message = match (kept, page.wake(Instant::now())) {
+            (Some((about, message)), _) => Some(Heard::Browser(about, message)),
+            (None, Some(at)) => match messages.recv_timeout(at.saturating_duration_since(Instant::now()).max(Duration::from_millis(1))) {
                 Ok(message) => Some(message),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => break,
             },
-            None => match messages.recv() {
+            (None, None) => match messages.recv() {
                 Ok(message) => Some(message),
                 Err(_) => break,
             },
@@ -362,6 +367,13 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
             }
             Some(Heard::End) => break,
             None => None,
+        };
+        let message = match message {
+            Some(other) if page.awaiting && !matches!(other.1, Down::Row(_) | Down::Shown) => {
+                later.push_back(other);
+                continue;
+            }
+            other => other,
         };
         match message {
             Some((_, Down::Row(row))) => {
@@ -391,6 +403,15 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
                 page.answered = None;
                 page.session.command(favors::command(deed), Instant::now());
             }
+            Some((number, Down::FindLink(text))) => {
+                page.command = number;
+                page.answered = None;
+                page.session.refresh();
+                // The place is one of this layout.
+                page.tell(is_brief(later.front()))?;
+                let area = page.session.find_link(&text).map(|r| [r.x, r.y, r.width, r.height]);
+                send(port, number, Up::Link(area))?;
+            }
             Some((_, Down::Open(_) | Down::Data(_))) => return Err("a second document".into()),
             // Taken by the reading thread.
             Some((_, Down::Answer(_) | Down::Got(_) | Down::Piece(_) | Down::Refused(_) | Down::Bytes(_))) => {}
@@ -400,9 +421,17 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
             None => {}
         }
         page.run(Instant::now());
-        page.tell()?;
+        page.tell(is_brief(later.front()))?;
     }
     Ok(())
+}
+
+/// Whether something waits that is done before the next layout is sent. Else there
+/// would be one for each move of the pointer. Not what often opens a dialog: the page
+/// is seen behind that as it was before.
+fn is_brief(next: Option<&(u64, Down)>) -> bool {
+    let presses = |act: &Act| matches!(act, Act::Mouse { kind: 2 | 3, .. } | Act::Key { .. } | Act::Compose { .. } | Act::Eval(_) | Act::Leave);
+    next.is_some_and(|(_, message)| !matches!(message, Down::Act(act) if presses(act)))
 }
 
 /// The page, and what the browser knows of it.
@@ -437,26 +466,35 @@ struct Page<'a, 'p> {
 }
 
 impl Page<'_, '_> {
-    /// When there is something to do without a message.
+    /// When there is something to do without a message. Nothing before the browser
+    /// has taken in the last layout, see [`run`](Self::run).
     fn wake(&self, now: Instant) -> Option<Instant> {
+        if self.awaiting {
+            return None;
+        }
         let timer = self.session.wake_at(now);
         let frame = (self.visible && self.session.wants_animation()).then_some(self.frame_at);
-        // Nothing is drawn while the browser has not taken in the last layout.
-        timer.into_iter().chain(frame.filter(|_| !self.awaiting)).min()
+        timer.into_iter().chain(frame).min()
     }
 
+    /// Runs what is due. No script runs while the browser still asks for the rows of
+    /// the last layout: if it opened a dialog, they would be missing behind that.
     fn run(&mut self, now: Instant) {
+        if self.awaiting {
+            return;
+        }
         if self.session.wake_at(now).is_some_and(|at| at <= now) {
             self.session.run(now);
         }
-        if self.visible && !self.awaiting && now >= self.frame_at && self.session.wants_animation() {
+        if self.visible && now >= self.frame_at && self.session.wants_animation() {
             self.frame_at = now + FRAME;
             self.session.animate();
         }
     }
 
-    /// Sends a new layout if there is one, and whether the page is at rest.
-    fn tell(&mut self) -> Result<(), String> {
+    /// Sends a new layout if there is one, and whether the page is at rest. With
+    /// `more` the layout waits, see [`is_brief`].
+    fn tell(&mut self, more: bool) -> Result<(), String> {
         if self.session.is_dirty() {
             self.session.refresh();
         }
@@ -466,7 +504,7 @@ impl Page<'_, '_> {
             self.unsent = true;
         }
         self.unsent |= self.session.generation() != self.generation;
-        if self.unsent && !self.awaiting && (self.visible || self.laid.is_none()) {
+        if self.unsent && !self.awaiting && !more && (self.visible || self.laid.is_none()) {
             let laid = measure(&self.session, self.window);
             self.generation = self.session.generation();
             (self.unsent, self.awaiting) = (false, true);
@@ -526,22 +564,6 @@ impl Page<'_, '_> {
             None => Err("a row before there is a layout".into()),
         }
     }
-}
-
-/// Runs what is due soon, and makes the layout.
-fn settle(session: &mut PageSession<'_>) {
-    let end = Instant::now() + SETTLE;
-    loop {
-        let now = Instant::now();
-        match session.wake_at(now) {
-            Some(at) if at < end && now < end => {
-                std::thread::sleep(at.saturating_duration_since(now));
-                session.run(Instant::now());
-            }
-            _ => break,
-        }
-    }
-    session.refresh();
 }
 
 fn measure(session: &PageSession<'_>, window: Window) -> Laid {

@@ -386,12 +386,12 @@ fn text(from: &mut Reader<'_>, max: usize) -> Result<String, Fault> {
     from.text(max, "text").map(str::to_owned)
 }
 
-fn area_out(to: &mut Writer, area: &Area) {
+pub(crate) fn area_out(to: &mut Writer, area: &Area) {
     area.iter().for_each(|v| to.f32(*v));
 }
 
 /// An area that can be scaled and moved without leaving the numbers.
-fn area_in(from: &mut Reader<'_>) -> Result<Area, Fault> {
+pub(crate) fn area_in(from: &mut Reader<'_>) -> Result<Area, Fault> {
     let mut at = || from.f32().map(|v| v.clamp(-FAR, FAR));
     let (x, y, width, height) = (at()?, at()?, at()?, at()?);
     Ok([x, y, width.max(0.0), height.max(0.0)])
