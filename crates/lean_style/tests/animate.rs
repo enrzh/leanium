@@ -762,6 +762,61 @@ fn too_many_animations() {
     p.tick(2000.0);
 }
 
+/// A rule `k` whose keyframes take some MB for each size of a font.
+fn heavy_rule() -> String {
+    let names = "left top right bottom width height min-width min-height max-width max-height \
+         margin-top margin-right margin-bottom margin-left padding-top padding-right \
+         padding-bottom padding-left text-indent letter-spacing word-spacing row-gap column-gap \
+         outline-offset";
+    let mut css = String::from("@keyframes k {");
+    for i in 0..=1000 {
+        css += &format!("{}% {{", f64::from(i) / 10.0);
+        for name in names.split_ascii_whitespace() {
+            css += &format!("{name}: {}em;", i + 1);
+        }
+        css += "}";
+    }
+    css + "} .on { animation: k 100s linear -50s paused }"
+}
+
+#[test]
+fn room_for_keyframes_is_given_back() {
+    let mut html = format!("<style>{}</style>", heavy_rule());
+    for i in 0..64 {
+        html += &format!("<p id=e{i} style='font-size: {}px'>x", i + 1);
+    }
+    let mut p = Page::new(&html);
+    let on = |p: &mut Page, i: i32| {
+        p.set(&format!("e{i}"), "class", "on");
+        p.get(&format!("e{i}"), "left") != "auto"
+    };
+    // Until there is no room.
+    let full = (0..60).find(|i| !on(&mut p, *i));
+    let full = full.expect("the limit is reached");
+    assert!(full > 1, "{full}");
+    assert!(!on(&mut p, full + 1), "there is still none");
+    for i in 1..full {
+        p.set(&format!("e{i}"), "class", "");
+    }
+    assert!(on(&mut p, full + 2), "another element");
+    p.set(&format!("e{full}"), "class", "");
+    assert!(on(&mut p, full), "the one that had to wait");
+    assert_ne!(p.get("e0", "left"), "auto");
+}
+
+#[test]
+fn animations_one_after_another_take_room_once() {
+    let css = heavy_rule();
+    let mut p = Page::new(&format!("<style>{css}</style><p id=a>x"));
+    for i in 1..60 {
+        p.set("a", "style", &format!("font-size: {i}px"));
+        p.set("a", "class", "on");
+        assert_eq!(p.get("a", "left"), format!("{}px", 501 * i), "{i}");
+        p.set("a", "class", "");
+        assert_eq!(p.get("a", "left"), "auto");
+    }
+}
+
 #[test]
 fn hidden_animations_are_replaced() {
     let mut p = Page::new("<p id=a>x");

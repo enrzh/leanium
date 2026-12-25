@@ -57,6 +57,9 @@ const MAX_LAYERS: usize = 16_384;
 /// Bytes that the keyframes of all animations of a document may take. One
 /// that has no room left has no effect; its times and events go on.
 const MAX_BYTES: usize = 32 << 20;
+/// How much of that has to be given back before keyframes that there was no
+/// room for are tried again, so that this happens only a few times.
+const ROOM_STEP: usize = MAX_BYTES / 32;
 /// Among how many keyframes of a rule to look for equal ones.
 const MAX_ALIKE: usize = 8;
 
@@ -380,6 +383,14 @@ impl Frame {
 #[derive(Debug, Default)]
 struct Budget(Cell<usize>);
 
+impl Budget {
+    /// Whether to try again what did not fit when others took this much.
+    /// What had everything for itself never does.
+    fn has_room_since(&self, others: usize) -> bool {
+        others > 0 && self.0.get() + ROOM_STEP.min(others) <= others
+    }
+}
+
 /// A part of a [`Budget`], given back in the end.
 #[derive(Debug)]
 struct Share {
@@ -426,17 +437,17 @@ impl Drop for Share {
 #[derive(Debug)]
 struct Tracks {
     list: Vec<Track>,
-    /// There was no room for them.
-    refused: bool,
+    /// There was no room for them, and this is what others took then.
+    refused: Option<usize>,
     /// For its end.
     _share: Share,
 }
 
 impl Tracks {
-    fn refused(budget: &Rc<Budget>) -> Tracks {
+    fn refused(budget: &Rc<Budget>, others: usize) -> Tracks {
         Tracks {
             list: Vec::new(),
-            refused: true,
+            refused: Some(others),
             _share: Share::new(budget),
         }
     }
@@ -1042,33 +1053,54 @@ impl Target {
 }
 
 /// Keyframes with the values that they have for some style: many elements and
-/// many animations of one share them.
+/// many animations of one share them. Nothing here keeps them: with the last
+/// animation that has them, their part of the budget is given back.
 #[derive(Default)]
 struct Made {
     epoch: u64,
     all: FastMap<(usize, ResultKey), Vec<MadeOf>>,
+    /// Size of `all` at which to look for those that nobody has any more.
+    sweep_at: usize,
     /// By rule: some that were made, for elements that differ in what does
     /// not matter to them.
     alike: FastMap<usize, (Rc<Keyframes>, Vec<Weak<Tracks>>)>,
-    /// Rules that there was no room for.
-    refused: FastMap<usize, Rc<Keyframes>>,
+    /// Rules that there was no room for, with what others took then.
+    refused: FastMap<usize, (Rc<Keyframes>, usize)>,
 }
 
-type MadeOf = (Rc<Keyframes>, Easing, Composite, Rc<Tracks>);
+type MadeOf = (Rc<Keyframes>, Easing, Composite, Weak<Tracks>);
 
 impl Made {
     fn get(&self, a: &Animation, key: ResultKey, epoch: u64) -> Option<Rc<Tracks>> {
         let rule = a.rule.as_ref().filter(|_| self.epoch == epoch)?;
         let place = (Rc::as_ptr(rule) as usize, key);
         let mut all = self.all.get(&place)?.iter();
-        let own = all.find(|m| m.1 == a.easing && m.2 == a.composite)?;
-        Some(own.3.clone())
+        all.find_map(|m| match m.1 == a.easing && m.2 == a.composite {
+            true => m.3.upgrade(),
+            false => None,
+        })
     }
 
-    /// Whether there was no room for the keyframes of another element.
-    fn is_refused(&self, a: &Animation, epoch: u64) -> bool {
-        let rule = a.rule.as_ref().filter(|_| self.epoch == epoch);
-        rule.is_some_and(|r| self.refused.contains_key(&(Rc::as_ptr(r) as usize)))
+    /// Whether there was no room for the keyframes of another element, and
+    /// there is not more by now; with what others took then.
+    fn is_refused(&self, a: &Animation, epoch: u64, budget: &Budget) -> Option<usize> {
+        let rule = a.rule.as_ref().filter(|_| self.epoch == epoch)?;
+        let (_, others) = self.refused.get(&(Rc::as_ptr(rule) as usize))?;
+        (!budget.has_room_since(*others)).then_some(*others)
+    }
+
+    /// Forgets what nobody has any more, now and then.
+    fn sweep(&mut self) {
+        if self.all.len() < self.sweep_at.max(64) {
+            return;
+        }
+        self.all.retain(|_, list| {
+            list.retain(|m| m.3.strong_count() > 0);
+            !list.is_empty()
+        });
+        let is_used = |all: &Vec<Weak<Tracks>>| all.iter().any(|t| t.strong_count() > 0);
+        self.alike.retain(|_, (_, all)| is_used(all));
+        self.sweep_at = 2 * self.all.len();
     }
 
     /// Notes new ones; gives equal ones that are there already.
@@ -1076,6 +1108,7 @@ impl Made {
         if self.epoch != epoch {
             self.epoch = epoch;
             self.all.clear();
+            self.sweep_at = 0;
             self.refused.clear();
             self.alike
                 .retain(|_, (_, all)| all.iter().any(|t| t.strong_count() > 0));
@@ -1085,10 +1118,12 @@ impl Made {
             return Rc::new(tracks);
         };
         let place = Rc::as_ptr(rule) as usize;
-        if tracks.refused {
-            self.refused.insert(place, rule.clone());
+        if let Some(others) = tracks.refused {
+            self.refused.insert(place, (rule.clone(), others));
             return Rc::new(tracks);
         }
+        self.refused.remove(&place);
+        self.sweep();
         let (_, alike) = self
             .alike
             .entry(place)
@@ -1104,8 +1139,15 @@ impl Made {
             alike.push(Rc::downgrade(&new));
             new
         });
-        let own = (rule.clone(), a.easing.clone(), a.composite, tracks.clone());
-        self.all.entry((place, key)).or_default().push(own);
+        let own = (
+            rule.clone(),
+            a.easing.clone(),
+            a.composite,
+            Rc::downgrade(&tracks),
+        );
+        let list = self.all.entry((place, key)).or_default();
+        list.retain(|m| m.3.strong_count() > 0);
+        list.push(own);
         tracks
     }
 }
@@ -1239,7 +1281,7 @@ impl Animations {
                 break;
             };
             let hidden = tracks.iter().all(|t| above.get(&t.prop).is_some());
-            if hidden && !tracks.refused && a.replace == ReplaceState::Active {
+            if hidden && tracks.refused.is_none() && a.replace == ReplaceState::Active {
                 a.replace = ReplaceState::Removed;
                 gone.push(*i);
                 let Some(node) = key.id() else { continue };
@@ -2049,7 +2091,7 @@ impl Styler {
             share.add(size_of::<Track>() + track.frames.iter().map(Frame::bytes).sum::<usize>());
             let tracks = Tracks {
                 list: vec![track],
-                refused: false,
+                refused: None,
                 _share: share,
             };
             all.add(|id| Animation {
@@ -2267,7 +2309,7 @@ impl Styler {
     /// Computes the values of keyframes for an element.
     fn tracks(&self, a: &Animation, key: ResultKey, list: &[u32], budget: &Rc<Budget>) -> Tracks {
         let Some(rule) = &a.rule else {
-            return Tracks::refused(budget);
+            return Tracks::refused(budget, 0);
         };
         let mut share = Share::new(budget);
         let is_script = matches!(a.kind, Kind::Script);
@@ -2333,7 +2375,7 @@ impl Styler {
                     word: is_word(&prop, &c.style),
                 };
                 if !share.try_add(frame.bytes()) {
-                    return Tracks::refused(budget);
+                    return Tracks::refused(budget, budget.0.get() - share.bytes);
                 }
                 let Some(place) = places.get(&prop) else {
                     if places.custom.len() >= MAX_CUSTOM && prop.custom().is_some() {
@@ -2395,7 +2437,7 @@ impl Styler {
         }
         Tracks {
             list: tracks,
-            refused: false,
+            refused: None,
             _share: share,
         }
     }
@@ -2430,14 +2472,17 @@ impl Styler {
                 None => true,
                 Some(_) if matches!(a.kind, Kind::Transition { .. }) => false,
                 // Not again and again while there is little room.
-                Some(t) if t.refused && all.budget.0.get() > MAX_BYTES / 2 => false,
-                Some(_) => again,
+                Some(t) => match t.refused {
+                    Some(others) if all.budget.has_room_since(others) => true,
+                    Some(_) => again && all.budget.0.get() <= MAX_BYTES / 2,
+                    None => again,
+                },
             };
             if anew {
                 let tracks = all.made.get(a, key, self.epoch).unwrap_or_else(|| {
-                    let new = match all.made.is_refused(a, self.epoch) {
-                        true => Tracks::refused(&all.budget),
-                        false => self.tracks(a, key, list, &all.budget),
+                    let new = match all.made.is_refused(a, self.epoch, &all.budget) {
+                        Some(others) => Tracks::refused(&all.budget, others),
+                        None => self.tracks(a, key, list, &all.budget),
                     };
                     all.made.add(a, key, self.epoch, new)
                 });
@@ -3571,7 +3616,7 @@ impl StyleMap {
                 }
             }
         }
-        if a.tracks.as_ref().is_none_or(|t| t.refused) {
+        if a.tracks.as_ref().is_none_or(|t| t.refused.is_some()) {
             for f in a.rule.iter().flat_map(|r| &r.frames) {
                 out.extend(f.offsets.iter().map(|at| AnimationFrame {
                     offset: Some((f64::from(*at) * 1e6).round() / 1e6),
