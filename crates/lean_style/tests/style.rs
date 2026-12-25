@@ -5495,7 +5495,9 @@ fn places_to_try() {
         let has = check_declaration(property, value);
         assert_eq!(has, DeclarationCheck::Invalid, "{property}: {value}");
     }
-    assert!(!supports_property("position-try", "flip-x"));
+    // Anchored boxes are laid out, so that a page that asks is told so.
+    assert!(supports_property("position-try", "flip-x"));
+    assert!(!supports_property("position-try", "most-width"));
 
     let html = "<style>@position-try --a { top: 1px }\
          @media print { @position-try --b { top: 1px } }\
