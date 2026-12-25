@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use lean_sys::video::{Decoder, Picture};
 
+use crate::fmp4::Demuxer;
 use crate::mp4::{Track, Video};
 use crate::stream::{Stream, PICTURES};
 
@@ -13,6 +14,8 @@ use crate::stream::{Stream, PICTURES};
 const MAX_BOXES: usize = 4096;
 const MAX_TABLES: usize = 16 << 20;
 const MAX_SAMPLE: usize = 16 << 20;
+/// A file in fragments is walked through before it plays, so only a small one.
+const MAX_FRAGMENTED: usize = 32 << 20;
 
 /// Longer sides are made smaller by the decoder.
 const MAX_SHOWN: u32 = 1920;
@@ -213,9 +216,20 @@ fn tables(source: &Stream) -> Result<Option<Box<Track>>, ()> {
     let Some(moov) = boxes.find(|b| &b.kind == b"moov") else {
         return Ok(None);
     };
-    match crate::mp4::video_of(&body(source, &moov)?, len) {
+    let movie = body(source, &moov)?;
+    match crate::mp4::video_of(&movie, len) {
         Video::None => Ok(None),
         Video::Unsupported => Err(()),
         Video::Track(track) => Ok(Some(track)),
+        Video::Fragmented if len <= MAX_FRAGMENTED => {
+            let mut demuxer = Demuxer::new(&movie).ok_or(())?;
+            for moof in boxes.filter(|b| &b.kind == b"moof") {
+                if !demuxer.push(&body(source, &moof)?, moof.at, len) {
+                    return Err(());
+                }
+            }
+            demuxer.finish().map(|t| Some(Box::new(t))).ok_or(())
+        }
+        Video::Fragmented => Err(()),
     }
 }

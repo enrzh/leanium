@@ -1,18 +1,20 @@
 //! The tables of the H.264 track of an MP4 file (ISO/IEC 14496-12 and -15):
-//! where its samples are and when they are shown. Only files with one sample
-//! table; fragmented ones are for Media Source Extensions, which there are not.
+//! where its samples are and when they are shown, for files with one sample
+//! table; those in fragments are read by [`fmp4`](crate::fmp4).
 //! Every number comes from the page: all reads are checked.
 
 /// Boxes that are looked at in one place, and samples of a track.
 const MAX_BOXES: usize = 1024;
-const MAX_SAMPLES: usize = 500_000;
+pub(crate) const MAX_SAMPLES: usize = 500_000;
 
 /// What the file has for pictures.
 pub(crate) enum Video {
     /// No film: sound only, or not an MP4 file at all.
     None,
-    /// A film that cannot be shown: another codec, fragments, or damage.
+    /// A film that cannot be shown: another codec or damage.
     Unsupported,
+    /// The samples are in fragments after the `moov` box.
+    Fragmented,
     Track(Box<Track>),
 }
 
@@ -42,7 +44,7 @@ pub(crate) struct Track {
 }
 
 /// The kinds and contents of the boxes in `data`.
-fn boxes(mut data: &[u8]) -> impl Iterator<Item = (&[u8; 4], &[u8])> {
+pub(crate) fn boxes(mut data: &[u8]) -> impl Iterator<Item = (&[u8; 4], &[u8])> {
     std::iter::from_fn(move || {
         let (short, rest) = data.split_first_chunk::<4>()?;
         let (kind, mut rest) = rest.split_first_chunk::<4>()?;
@@ -66,17 +68,17 @@ fn boxes(mut data: &[u8]) -> impl Iterator<Item = (&[u8; 4], &[u8])> {
     .take(MAX_BOXES)
 }
 
-fn child<'a>(data: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
+pub(crate) fn child<'a>(data: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
     boxes(data).find(|b| b.0 == kind).map(|b| b.1)
 }
 
 /// A number of `n` bytes, at most 8, at `at`.
-fn number(data: &[u8], at: usize, n: usize) -> Option<u64> {
+pub(crate) fn number(data: &[u8], at: usize, n: usize) -> Option<u64> {
     let bytes = data.get(at..at.checked_add(n)?)?;
     Some(bytes.iter().fold(0, |v, b| v << 8 | u64::from(*b)))
 }
 
-fn number32(data: &[u8], at: usize) -> Option<u32> {
+pub(crate) fn number32(data: &[u8], at: usize) -> Option<u32> {
     number(data, at, 4).map(|n| n as u32)
 }
 
@@ -114,18 +116,11 @@ fn video(file: &[u8]) -> Video {
 
 /// The pictures of a file of `len` bytes, by the content of its `moov` box.
 pub(crate) fn video_of(moov: &[u8], len: usize) -> Video {
-    let film = boxes(moov)
-        .filter(|b| b.0 == b"trak")
-        .find_map(|(_, trak)| {
-            let media = child(trak, b"mdia")?;
-            // Version and flags, a zero, then the kind of the track.
-            (child(media, b"hdlr")?.get(8..12)? == b"vide").then_some(media)
-        });
-    let Some(media) = film else {
+    let Some((_, media)) = video_media(moov) else {
         return Video::None;
     };
     if child(moov, b"mvex").is_some() {
-        return Video::Unsupported;
+        return Video::Fragmented;
     }
     match track(media, len) {
         Some(track) => Video::Track(Box::new(track)),
@@ -133,45 +128,21 @@ pub(crate) fn video_of(moov: &[u8], len: usize) -> Video {
     }
 }
 
+/// The first video track of a `moov` box, and its `mdia` box.
+pub(crate) fn video_media(moov: &[u8]) -> Option<(&[u8], &[u8])> {
+    boxes(moov)
+        .filter(|b| b.0 == b"trak")
+        .find_map(|(_, trak)| {
+            let media = child(trak, b"mdia")?;
+            // Version and flags, a zero, then the kind of the track.
+            (child(media, b"hdlr")?.get(8..12)? == b"vide").then_some((trak, media))
+        })
+}
+
 fn track(media: &[u8], file: usize) -> Option<Track> {
-    let header = child(media, b"mdhd")?;
-    // Times of 4 or of 8 bytes come before the scale.
-    let scale = f64::from(number32(
-        header,
-        if header.first() == Some(&1) { 20 } else { 12 },
-    )?);
-    if scale <= 0.0 {
-        return None;
-    }
+    let scale = scale(media)?;
     let stbl = child(child(media, b"minf")?, b"stbl")?;
-    // Version, flags, a count, then the first description.
-    let (kind, entry) = boxes(child(stbl, b"stsd")?.get(8..)?).next()?;
-    if kind != b"avc1" && kind != b"avc3" {
-        return None;
-    }
-    let width = number(entry, 24, 2)? as u32;
-    let height = number(entry, 26, 2)? as u32;
-    let config = child(entry.get(78..)?, b"avcC")?;
-    let length = (config.get(4)? & 3) + 1;
-    let mut at = 6;
-    let mut sets = |count: u8| -> Option<Vec<Vec<u8>>> {
-        let mut out = Vec::new();
-        for _ in 0..count {
-            let len = number(config, at, 2)? as usize;
-            out.push(config.get(at + 2..at + 2 + len)?.to_vec());
-            at += 2 + len;
-        }
-        Some(out)
-    };
-    let sps = sets(config.get(5)? & 31)?;
-    let count = *config.get(at)?;
-    let mut at = at + 1;
-    let mut pps = Vec::new();
-    for _ in 0..count {
-        let len = number(config, at, 2)? as usize;
-        pps.push(config.get(at + 2..at + 2 + len)?.to_vec());
-        at += 2 + len;
-    }
+    let avc = avc(stbl)?;
 
     // Sizes: one for all, or one each.
     let sizes = child(stbl, b"stsz")?;
@@ -264,26 +235,93 @@ fn track(media: &[u8], file: usize) -> Option<Track> {
         None => samples.iter_mut().for_each(|s| s.key = true),
     }
 
-    // The first picture is shown at 0.
-    let start = samples
-        .iter()
-        .map(|s| s.shown)
-        .fold(f64::INFINITY, f64::min);
-    let mut end = 0.0f64;
-    for s in &mut samples {
-        s.shown = (s.shown - start) / scale;
-        s.decoded = ((s.decoded - start) / scale).min(s.shown);
-        end = end.max(s.shown);
+    Some(avc.track(samples, scale, last))
+}
+
+/// Units of time in a second.
+pub(crate) fn scale(media: &[u8]) -> Option<f64> {
+    let header = child(media, b"mdhd")?;
+    // Times of 4 or of 8 bytes come before the scale.
+    let scale = f64::from(number32(
+        header,
+        if header.first() == Some(&1) { 20 } else { 12 },
+    )?);
+    (scale > 0.0).then_some(scale)
+}
+
+/// How the H.264 pictures of a track are coded.
+pub(crate) struct Avc {
+    pub width: u32,
+    pub height: u32,
+    pub length: u8,
+    pub sps: Vec<Vec<u8>>,
+    pub pps: Vec<Vec<u8>>,
+}
+
+/// By the sample description; `None` for another codec.
+pub(crate) fn avc(stbl: &[u8]) -> Option<Avc> {
+    // Version, flags, a count, then the first description.
+    let (kind, entry) = boxes(child(stbl, b"stsd")?.get(8..)?).next()?;
+    if kind != b"avc1" && kind != b"avc3" {
+        return None;
     }
-    Some(Track {
+    let width = number(entry, 24, 2)? as u32;
+    let height = number(entry, 26, 2)? as u32;
+    let config = child(entry.get(78..)?, b"avcC")?;
+    let length = (config.get(4)? & 3) + 1;
+    let mut at = 6;
+    let mut sets = |count: u8| -> Option<Vec<Vec<u8>>> {
+        let mut out = Vec::new();
+        for _ in 0..count {
+            let len = number(config, at, 2)? as usize;
+            out.push(config.get(at + 2..at + 2 + len)?.to_vec());
+            at += 2 + len;
+        }
+        Some(out)
+    };
+    let sps = sets(config.get(5)? & 31)?;
+    let count = *config.get(at)?;
+    let mut at = at + 1;
+    let mut pps = Vec::new();
+    for _ in 0..count {
+        let len = number(config, at, 2)? as usize;
+        pps.push(config.get(at + 2..at + 2 + len)?.to_vec());
+        at += 2 + len;
+    }
+    Some(Avc {
         width,
         height,
         length,
         sps,
         pps,
-        duration: end + f64::from(last) / scale,
-        samples,
     })
+}
+
+impl Avc {
+    /// The track of these samples, their times still in units of `scale`;
+    /// `last` is how long the last one lasts.
+    pub fn track(self, mut samples: Vec<Sample>, scale: f64, last: u32) -> Track {
+        // The first picture is shown at 0.
+        let start = samples
+            .iter()
+            .map(|s| s.shown)
+            .fold(f64::INFINITY, f64::min);
+        let mut end = 0.0f64;
+        for s in &mut samples {
+            s.shown = (s.shown - start) / scale;
+            s.decoded = ((s.decoded - start) / scale).min(s.shown);
+            end = end.max(s.shown);
+        }
+        Track {
+            width: self.width,
+            height: self.height,
+            length: self.length,
+            sps: self.sps,
+            pps: self.pps,
+            duration: end + f64::from(last) / scale,
+            samples,
+        }
+    }
 }
 
 #[cfg(test)]
