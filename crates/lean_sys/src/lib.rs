@@ -36,6 +36,8 @@ mod handles;
 mod motion;
 mod pages;
 mod pressure;
+#[cfg(all(feature = "probe", target_os = "macos"))]
+pub mod probe;
 #[cfg(target_os = "macos")]
 mod surface;
 mod thread_clock;
