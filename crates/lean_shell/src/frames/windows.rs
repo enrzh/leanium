@@ -35,7 +35,7 @@ use lean_js::{
 use super::blank::{self, blank};
 use super::group::{Group, Letter, Spot, TOP};
 use super::lead::Made;
-use super::{Asker, Inline, Lead, Step, Whom};
+use super::{rules_of, Asker, Inline, Lead, Step, Whom};
 use crate::canvas::SharedCanvases;
 use crate::clock::Clock;
 use crate::engine::Js;
@@ -154,11 +154,14 @@ impl Desk {
             let itself = own && whom == Whom::Window(services.frames.seat.me);
             let blob = || Url::parse(request.url).ok().filter(|u| itself && u.scheme() == "blob");
             let url = resolve_link(page.url(), page.url(), request.url).or_else(blob)?;
-            let is_blob = url.scheme() == "blob";
+            // Script may take the URL back at once, so what counts is what it
+            // stands for now.
+            let made = (url.scheme() == "blob").then(|| Made {
+                maker: request.blob.and_then(|b| rules_of(&services, b)).unwrap_or_else(|| page.clone()),
+                inline: request.blob.map(|b| Arc::new(Inline::Blob(url.clone(), b.clone()))),
+            });
             let to = Navigation { url: url.into(), initiator: Some(initiator), ..Navigation::default() };
-            let mut own = asker.lead(whom, to, step, request.needs_activation)?;
-            own.made = is_blob.then(|| Made { maker: page.clone(), frame: request.initiator, sought: false, inline: None });
-            lead = Some(own);
+            lead = Some(Lead { made, ..asker.lead(whom, to, step, request.needs_activation)? });
         }
         lead
     }
@@ -173,28 +176,11 @@ impl Desk {
         self.leads.push(lead);
     }
 
-    /// The `blob:` URLs that documents have led themselves to since the last
-    /// call: whose they are, and the time of the lead, which no other one has.
-    pub fn take_sought(&mut self) -> Vec<(FrameId, String, u64)> {
-        let new = self.leads.iter_mut().filter_map(|l| {
-            let made = l.made.as_mut().filter(|m| !m.sought)?;
-            made.sought = true;
-            Some((made.frame, l.to.url.clone(), l.at))
-        });
-        new.collect()
-    }
-
     /// Whether a document, by its number, has led its own frame elsewhere since
-    /// `at`. A `blob:` URL does not count, as it may lead nowhere.
+    /// `at`. A `blob:` URL that stands for nothing leads nowhere.
     pub fn is_led(&self, id: u32, document: u64, at: u64) -> bool {
-        self.leads.iter().any(|l| l.whom == Whom::Window(id) && l.by == Some(document) && l.at > at && l.made.is_none())
-    }
-
-    /// The engine has found what one of them stands for.
-    pub fn found(&mut self, at: u64, inline: Inline) {
-        if let Some(made) = self.leads.iter_mut().find(|l| l.at == at).and_then(|l| l.made.as_mut()) {
-            made.inline = Some(Arc::new(inline));
-        }
+        let somewhere = |l: &Lead| l.made.as_ref().is_none_or(|m| m.inline.is_some());
+        self.leads.iter().any(|l| l.whom == Whom::Window(id) && l.by == Some(document) && l.at > at && somewhere(l))
     }
 
     fn is_for(lead: &Lead, me: u32) -> bool {
@@ -211,19 +197,6 @@ impl Desk {
         let (mine, others) = std::mem::take(&mut self.leads).into_iter().partition(|l| Desk::is_for(l, me));
         self.leads = others;
         mine
-    }
-}
-
-/// Asks the engine what the `blob:` URLs stand for that its documents lead
-/// themselves to, each of them for its own. That is before the leads are passed
-/// on, and before the documents end.
-pub(super) fn find_made(desk: &RefCell<Desk>, js: &Js) {
-    let sought = desk.borrow_mut().take_sought();
-    for (frame, url, at) in sought {
-        let data = js.of(frame).blob(url.split('#').next().unwrap_or(""));
-        if let Some((data, url)) = data.zip(Url::parse(&url).ok()) {
-            desk.borrow_mut().found(at, Inline::Blob(url, data));
-        }
     }
 }
 
@@ -578,7 +551,6 @@ impl Windows {
 
     /// Makes the engine know the documents of the page as they are now.
     pub fn sync(&mut self, js: &Js) {
-        find_made(&self.desk, js);
         if self.is_stale() {
             js.page(|js| self.follow(js, &mut None));
         }

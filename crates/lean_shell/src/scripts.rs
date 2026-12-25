@@ -1764,7 +1764,12 @@ pub(crate) fn grant(js: &Js, services: &RefCell<Services>) {
 pub(crate) fn follow_frames(js: &Js, services: &RefCell<Services>) {
     // What they stand for is with the engine.
     let lacking = js.with_document(|doc| services.borrow().frames.lacking_blobs(doc));
-    let blobs = lacking.into_iter().filter_map(|url| js.blob(&url).map(|b| (url, b))).collect();
+    let blobs = lacking.into_iter().filter_map(|url| {
+        let blob = js.blob(&url)?;
+        let rules = crate::frames::rules_of(&services.borrow(), &blob);
+        Some((url, blob, rules))
+    });
+    let blobs = blobs.collect();
     services.borrow_mut().frames.blobs = blobs;
     js.with_document(|doc| services.borrow_mut().follow_frames(doc));
 }

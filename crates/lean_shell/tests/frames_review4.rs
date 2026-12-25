@@ -18,11 +18,13 @@ type Asked = Arc<Mutex<Vec<String>>>;
 /// A document that does what it is told, and tells the page who it is.
 const OBEYS: &str = "<script>const tell = (t) => top.postMessage(location.pathname + ' ' + t, '*');
     onmessage = (e) => { try { eval(e.data) } catch (x) { tell('threw ' + x) } }; tell('here')</script>";
+/// A worker that makes documents of what it is sent, and says where they are.
+const MAKES: &str = "onmessage = (e) => postMessage(URL.createObjectURL(new Blob([e.data], { type: 'text/html' })))";
 const HEAR: &str = "<script>const heard = []; onmessage = (e) => heard.push(e.origin + ' ' + e.data)</script>";
 
 /// Serves `page` at `/`, something that may not be framed at `/refuses`, a
 /// document that may not connect to anything at `/strict`, and one that
-/// [`OBEYS`] at any other path, as that does too.
+/// [`OBEYS`] at any other path, as that does too. The scripts are for workers.
 fn serve(page: &str) -> (Arc<Client>, Asked) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -46,12 +48,16 @@ fn serve(page: &str) -> (Arc<Client>, Asked) {
                 let (status, extra, body) = match path.as_str() {
                     "/" => ("200 OK", "", page.as_str()),
                     "/strict" => ("200 OK", "content-security-policy: connect-src 'none'\r\n", OBEYS),
+                    "/free.js" => ("200 OK", "", MAKES),
+                    "/strict.js" => ("200 OK", "content-security-policy: connect-src 'none'\r\n", MAKES),
+                    "/other.js" => ("200 OK", "content-security-policy: img-src 'none'\r\n", MAKES),
                     "/refuses" => ("200 OK", "x-frame-options: DENY\r\n", OBEYS),
                     _ => ("200 OK", "", OBEYS),
                 };
+                let kind = if path.ends_with(".js") { "javascript" } else { "html" };
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 {status}\r\ncontent-type: text/html\r\ncache-control: no-store\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\ncontent-type: text/{kind}\r\ncache-control: no-store\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 );
             });
@@ -71,9 +77,13 @@ struct Page<'a> {
 }
 
 fn visit(client: &Arc<Client>, f: impl FnOnce(&mut Page)) {
+    visit_at(client, "http://a.test/", f);
+}
+
+fn visit_at(client: &Arc<Client>, url: &str, f: impl FnOnce(&mut Page)) {
     let mut options = SessionOptions::default();
     options.load.viewport = Viewport { width: 600.0, height: 400.0, device_pixel_ratio: 1.0 };
-    let mut arrived = Arrived::fetch(client, &Navigation::to("http://a.test/"), options).unwrap();
+    let mut arrived = Arrived::fetch(client, &Navigation::to(url), options).unwrap();
     let s = PageSession::open(&mut arrived, None, None, true, &Cancel::default()).unwrap();
     let mut page = Page { s, updates: Vec::new() };
     page.live(50);
@@ -539,14 +549,52 @@ fn a_blob_that_is_not_there_changes_nothing() {
 
 /// The URL stands for what it did when script said so.
 #[test]
-#[ignore = "the engine has to look for the blob when `location` is set (lean_js, NavigationRequest)"]
 fn a_blob_that_is_revoked_at_once() {
-    let (client, _) = serve(&framed("src=http://b.test/old"));
-    visit(&client, |p| {
-        p.until("heard.length", "1");
-        p.say(&format!("{}; URL.revokeObjectURL(u)", to_blob(MADE).replace("location = ", "const u = location = ")));
-        p.until("heard[1]?.startsWith('http://b.test blob')", "true");
+    for host in ["a.test", "b.test"] {
+        let (client, _) = serve(&framed(&format!("src=http://{host}/old")));
+        visit(&client, |p| {
+            p.until("heard.length", "1");
+            p.say(&format!("{}; URL.revokeObjectURL(u)", to_blob(MADE).replace("location = ", "const u = location = ")));
+            p.until(&format!("heard[1]?.startsWith('http://{host} blob')"), "true");
+        });
+    }
+}
+
+/// What a worker makes goes by the policies that came with its own script, and
+/// by those of the document only if there are none.
+#[test]
+fn a_blob_goes_by_the_policies_of_the_worker_that_made_it() {
+    let made = MADE.replace("tell([", "fetch('http://b.test/secret').then(() => tell('got'), () => tell('refused')); tell([");
+    for (path, worker, what) in [("/old", "/free.js", "got"), ("/old", "/strict.js", "refused"), ("/strict", "/free.js", "refused"), ("/strict", "/other.js", "got")] {
+        for how in ["location = e.data", "const g = document.createElement('iframe'); g.src = e.data; document.body.append(g)"] {
+            let (client, asked) = serve(&framed(&format!("src=http://b.test{path}")));
+            visit(&client, |p| {
+                p.until("heard.join(';')", &format!("http://b.test {path} here"));
+                p.say(&format!("self.w = new Worker('{worker}'); w.onmessage = (e) => {{ {how} }}; w.postMessage({made:?})"));
+                p.until("heard.at(-1)", &format!("http://b.test blob {what}"));
+                assert_eq!(asked.lock().unwrap().iter().any(|u| u == "b.test/secret"), what == "got", "{path} {worker} {how}");
+            });
+        }
+    }
+}
+
+/// A local page shows what it has made itself as its own, but not what a worker
+/// of nobody has made, though both URLs begin with `blob:null/`.
+#[test]
+fn a_blob_of_a_local_page_is_its_own() {
+    let dir = std::env::temp_dir().join(format!("leanium-review4-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("page.html"), format!("<!doctype html>{}", framed(""))).unwrap();
+    let (client, _) = serve("");
+    let make = format!("URL.createObjectURL(new Blob([{MADE:?}], {{ type: 'text/html' }}))");
+    visit_at(&client, &format!("file://{}/page.html", dir.display()), |p| {
+        p.eval(&format!("f.src = {make}; 0"));
+        p.until("heard[0]?.startsWith('null blob null blob: file:') ?? false", "true");
+        assert_eq!(p.eval("f.contentDocument !== null"), "true");
+        p.eval(&format!("heard.length = 0; var w = new Worker('data:text/javascript,' + encodeURIComponent({:?})); w.onmessage = (e) => {{ f.src = e.data }}; 0", format!("postMessage({make})")));
+        p.until("heard[0] ?? ''", "null blob null blob: SecurityError");
     });
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// The page has a frame show something else, and calls a function of the
@@ -568,6 +616,22 @@ fn the_last_word_about_a_frame_counts() {
             p.eval("heard.length = 0; 0");
             p.live(300);
             assert_eq!(p.eval("heard.length"), "0", "{first}");
+        });
+    }
+}
+
+/// A `blob:` URL is a last word too, if it stands for something.
+#[test]
+fn a_blob_can_be_the_last_word() {
+    for (go, want) in [(to_blob(MADE), "http://a.test blob http://a.test blob: http://a.test/"), ("location = 'blob:http://a.test/none'".to_owned(), "")] {
+        let (client, _) = serve(&framed("src=http://a.test/old"));
+        visit(&client, |p| {
+            p.until("heard.length", "1");
+            p.eval(&format!("{{ const d = f.contentDocument, s = d.createElement('script'); s.textContent = {:?}; d.body.append(s) }} 0", format!("function go() {{ {go} }}")));
+            p.eval("heard.length = 0; f.src = 'about:blank'; f.contentWindow.go(); 0");
+            p.live(500);
+            p.until("heard.join(';')", want);
+            assert_eq!(p.eval("f.contentDocument.URL.split(':')[0]"), if want.is_empty() { "about" } else { "blob" });
         });
     }
 }

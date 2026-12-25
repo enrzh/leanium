@@ -46,6 +46,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, Document, NodeId};
+use lean_js::{BlobData, BlobMaker};
 use lean_net::Client;
 use lean_style::Url;
 
@@ -172,7 +173,7 @@ pub(crate) struct Frames {
     pub desk: Rc<RefCell<Desk>>,
     /// What the `blob:` URLs of new frames stand for, for the next
     /// [`follow`](Self::follow).
-    pub blobs: Vec<(String, lean_js::BlobData)>,
+    pub blobs: Vec<(String, BlobData, Option<Arc<PageSecurity>>)>,
     /// When script has set the sources of frames, since the last
     /// [`follow`](Self::follow).
     set: Vec<(NodeId, u64)>,
@@ -214,12 +215,23 @@ fn code_of(doc: &Document, node: NodeId, base: &Url) -> Option<Url> {
     crate::session::code_in(base, src)
 }
 
-/// Whether a `blob:` URL has the origin of the document that has it. A worker
-/// from a `data:` URL has one of its own, and so has what it makes, but the
-/// document knows its URLs too. All without an origin say `null`, so for a file
-/// or a sandboxed document nobody can tell, and the answer is no.
-fn is_blob_of(url: &Url, by: &PageSecurity) -> bool {
-    Url::parse(url.path()).is_ok_and(|made| Origin::of(&made) == *by.origin())
+/// Whether what a `blob:` URL stands for has the origin of the document `by`,
+/// which knows the URL. A worker from a `data:` URL has an origin of its own, and
+/// so has what it makes. What a sandboxed document makes gets another one in each
+/// frame, as the sandbox holds there too.
+fn is_blob_of(url: &Url, maker: &BlobMaker, by: &PageSecurity) -> bool {
+    match maker {
+        BlobMaker::Document => !by.is_sandboxed("allow-same-origin"),
+        BlobMaker::Worker(w) => !w.is_opaque() && Url::parse(url.path()).is_ok_and(|made| by.origin().is_origin_of(&made)),
+    }
+}
+
+/// What holds for a blob if that is not simply what holds for the document that
+/// knows it: a worker whose script came from the network has policies of its own.
+pub(crate) fn rules_of(services: &Services, blob: &BlobData) -> Option<Arc<PageSecurity>> {
+    let BlobMaker::Worker(worker) = &blob.maker else { return None };
+    let own = services.worker_pages.get(&worker.id)?;
+    Some(Arc::new(services.page.security.ruled_by(own)))
 }
 
 /// Whether what is in the page itself has this origin in such a frame.
@@ -440,7 +452,7 @@ impl Frames {
         let maker = maker.filter(|_| inline.is_some());
         let by = maker.as_deref().unwrap_or(page);
         let stranger = match inline.as_deref() {
-            Some(Inline::Blob(url, _)) if !is_blob_of(url, by) => Some(url),
+            Some(Inline::Blob(url, data)) if !is_blob_of(url, &data.maker, by) => Some(url),
             _ => None,
         };
         // In this frame, with its sandbox, but not of this document.
@@ -448,11 +460,10 @@ impl Frames {
         Target { to, inline, maker, step, embedding }
     }
 
-    /// What a `blob:` URL stands for.
-    fn blob(&self, url: &Url) -> Option<Inline> {
+    /// What a `blob:` URL stands for, and its [`rules_of`].
+    fn blob(&self, url: &Url) -> Option<(Inline, Option<Arc<PageSecurity>>)> {
         let known = self.blobs.iter().find(|b| b.0 == url.as_str().split('#').next().unwrap_or(""))?;
-        let data = lean_js::BlobData { mime: known.1.mime.clone(), bytes: known.1.bytes.clone() };
-        Some(Inline::Blob(url.clone(), data))
+        Some((Inline::Blob(url.clone(), known.1.clone()), known.2.clone()))
     }
 
     /// The `blob:` URLs that frames show which are not known yet.
@@ -469,18 +480,18 @@ impl Frames {
         if let Some(p) = doc.attr(node, a::REFERRERPOLICY).and_then(ReferrerPolicy::parse) {
             initiator.referrer_policy = p;
         }
-        let (url, inline) = match doc.attr_by_name(node, "srcdoc") {
-            Some(text) => (page.url().clone(), Some(Inline::Srcdoc(text.to_owned(), base.clone()))),
+        let (url, (inline, maker)) = match doc.attr_by_name(node, "srcdoc") {
+            Some(text) => (page.url().clone(), (Some(Inline::Srcdoc(text.to_owned(), base.clone())), None)),
             None => {
                 let src = doc.attr(node, a::SRC).map(bare).filter(|s| !s.is_empty())?;
                 let url = base.join(src).ok().filter(|u| !matches!(u.scheme(), "about" | "javascript"))?;
                 let blob = if url.scheme() == "blob" { self.blob(&url) } else { None };
-                (url, blob)
+                (url, blob.map_or((None, None), |(inline, maker)| (Some(inline), maker)))
             }
         };
         let to = Navigation { url: url.into(), initiator: Some(initiator), ..Navigation::default() };
         let at = self.list.iter().find(|f| f.node == node).map_or(0, |f| f.asked);
-        Some(Wish { to, inline: inline.map(Arc::new), maker: None, step: Step::New, at, by: None })
+        Some(Wish { to, inline: inline.map(Arc::new), maker, step: Step::New, at, by: None })
     }
 
     /// Has a frame show something.
@@ -893,11 +904,11 @@ impl Frames {
         };
         if id != TOP {
             let (inline, maker) = match made {
-                Some(Made { inline: Some(inline), maker, .. }) => (Some(inline), Some(maker)),
-                // It may be there for others of the origin, or was there when
-                // script said so. Nothing is lost for that.
+                Some(Made { inline: Some(inline), maker }) => (Some(inline), Some(maker)),
+                // It may be there for others of the origin. Nothing is lost for
+                // that.
                 Some(_) => {
-                    self.desk.borrow_mut().notes.push("a frame stays as it is: its document has no such blob: URL, or not any more".into());
+                    self.desk.borrow_mut().notes.push("a frame stays as it is: its document has no such blob: URL".into());
                     return None;
                 }
                 None => (None, None),
@@ -933,8 +944,6 @@ impl Frames {
 /// Gives those empty documents in a document a session that script has filled,
 /// by `document.write` or otherwise. `js` is the document around them.
 pub(crate) fn adopt_filled(services: &RefCell<Services>, js: &Js) {
-    let desk = js.windows().borrow().desk.clone();
-    windows::find_made(&desk, js);
     let empty = services.borrow_mut().frames.unlooked(js.ran());
     if empty.is_empty() {
         return;

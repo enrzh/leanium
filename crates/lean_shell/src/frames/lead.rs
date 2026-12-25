@@ -11,7 +11,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use lean_dom::NodeId;
-use lean_js::FrameId;
 
 use super::group::TOP;
 use super::{Inline, Seat, Step};
@@ -46,11 +45,9 @@ pub(crate) struct Lead {
 /// it belongs to who has made the URL, wherever it is shown; so only that one
 /// is asked for it, and nobody else can lead there.
 pub(super) struct Made {
-    /// The document, and its frame in the engine.
+    /// The document, or what holds for the worker of it that has made it.
     pub maker: Arc<PageSecurity>,
-    pub frame: FrameId,
-    /// The engine was asked, see [`find_made`](super::windows::find_made).
-    pub sought: bool,
+    /// `None` if the document knows no such URL.
     pub inline: Option<Arc<Inline>>,
 }
 

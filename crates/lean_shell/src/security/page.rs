@@ -190,12 +190,20 @@ impl PageSecurity {
     /// If it has none, those of the page do, which is stricter than the standard.
     pub(crate) fn of_worker(&self, url: &Url, headers: &[(String, String)]) -> PageSecurity {
         let own = PageSecurity::new(url, headers, Some(self.space));
+        let ruled = self.ruled_by(&own);
+        PageSecurity { url: own.url, silent: true, ..ruled }
+    }
+
+    /// The page under the policies of a worker of it, given what came with the
+    /// script of that. For what the worker has made; as with its requests.
+    pub(crate) fn ruled_by(&self, worker: &PageSecurity) -> PageSecurity {
         let mut new = self.clone();
-        if own.enforced().next().is_some() {
+        if worker.enforced().next().is_some() {
             new.policies.clear();
         }
-        new.policies.extend(own.policies);
-        PageSecurity { url: own.url, referrer_policy: own.referrer_policy, silent: true, ..new }
+        new.policies.extend(worker.policies.iter().cloned());
+        new.referrer_policy = worker.referrer_policy;
+        new
     }
 
     /// For a worker made from a `data:` URL: it has an origin of its own, which
