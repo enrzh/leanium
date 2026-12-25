@@ -16,6 +16,8 @@ pub(crate) struct Presence {
     pub covered: bool,
     /// A layout waits to be painted, with or without content.
     pub unpainted: Option<bool>,
+    /// The icon that was sent for last.
+    pub icon: Option<String>,
 }
 
 impl PageSession<'_> {

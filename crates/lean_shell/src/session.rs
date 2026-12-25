@@ -31,6 +31,7 @@ pub(crate) mod forms;
 mod frames;
 mod freeze;
 mod glide;
+mod icon;
 mod hit;
 mod input;
 pub(crate) use input::content_box;
@@ -372,6 +373,9 @@ pub enum Update {
     ScrollTo(f32, f32),
     /// The title changed.
     Title(String),
+    /// The picture of the tab changed: an image file, or none. See
+    /// [`PageSession::follow_icon`].
+    Icon(Option<Arc<[u8]>>),
     /// What is under the pointer.
     Hover {
         /// The shape of the pointer.
@@ -1535,7 +1539,7 @@ impl<'a> PageSession<'a> {
                     by_url.insert(url.clone(), None);
                 }
                 Asset::EarlyFont(url) => self.assets.early.flies(url),
-                Asset::Font { .. } | Asset::Drawing(_) => {}
+                Asset::Font { .. } | Asset::Drawing(_) | Asset::Icon(_) => {}
             }
             self.fetch(asset, job);
         }
@@ -3055,6 +3059,7 @@ impl<'a> PageSession<'a> {
             self.assets.in_flight = self.assets.in_flight.saturating_sub(1);
             match asset {
                 Asset::Image(url) => self.image_arrived(url, result),
+                Asset::Icon(url) => self.icon_arrived(&url, result),
                 Asset::Drawing(url) => {
                     let Ok(body) = result else { continue };
                     let v = &mut *self.view.borrow_mut();

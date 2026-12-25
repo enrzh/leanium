@@ -189,6 +189,8 @@ struct Live {
     popup: Option<Popup>,
     /// The entry of the list that Enter chooses, and the first one in sight.
     marked: (usize, usize),
+    /// The picture for the tab.
+    icon: Option<Arc<[u8]>>,
 }
 
 /// A page on its way. The current page stays visible until it can be shown.
@@ -312,6 +314,10 @@ impl Tab {
             _ => self.rest.as_ref().map_or("", |r| &r.title),
         };
         title.chars().take(100).collect()
+    }
+
+    fn icon(&self) -> Option<Arc<[u8]>> {
+        self.shown.as_ref().and_then(|s| s.live.icon.clone())
     }
 
     /// The pages that run in it, for the record of a crash.
@@ -2002,6 +2008,10 @@ impl Browser {
         };
         match update {
             Update::Listens(l) => live.listens = l,
+            Update::Icon(icon) => {
+                live.icon = icon;
+                self.toolbar_dirty = true;
+            }
             Update::Hover { cursor, link } => (live.cursor, live.link) = (Some(cursor), link),
             Update::Popup(p) => {
                 live.marked = p.as_ref().and_then(|p| p.selected).map_or((0, 0), |i| (i, i.saturating_sub(5)));
@@ -3121,12 +3131,14 @@ impl Browser {
         self.ticked = None;
         if std::mem::take(&mut self.toolbar_dirty) {
             let titles: Vec<String> = self.tabs.iter().map(Tab::title).collect();
+            let icons: Vec<Option<Arc<[u8]>>> = self.tabs.iter().map(Tab::icon).collect();
             let history = self.tab().map(|t| (t.history.position(), &t.history));
             let can = |d| history.is_some_and(|(at, h)| h.offset(at, d).is_some());
             let (back, forward) = (can(-1), can(1));
             let full = self.fullscreen().cloned();
             let state = ui::State {
                 tabs: &titles,
+                icons: &icons,
                 active: self.active,
                 back,
                 forward,

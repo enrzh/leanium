@@ -677,6 +677,9 @@ impl Worker<'_, '_> {
             if shown == self.laid.id && self.session.painted() {
                 self.flush(false);
             }
+            if self.session.follow_icon() {
+                self.flush(false);
+            }
             if self.visible && self.session.is_unfinished() {
                 // The window has another size. Until the layout for it is there,
                 // the old one stays, and a newer size or input comes first.
