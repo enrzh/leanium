@@ -310,11 +310,13 @@ impl Engine<'_> {
         let b = self.t.b(c);
         if b.kind == Kind::Inline {
             let (x, y) = self.t.offset_to(frame, self.t.frame_of(c));
+            // The padding box of it, as for blocks.
+            let e = self.edges(c, 0.0).border;
             return Area {
-                x: b.x - x,
-                y: b.y - y,
-                w: b.w,
-                h: b.h,
+                x: b.x + e[3] - x,
+                y: b.y + e[0] - y,
+                w: (b.w - e[1] - e[3]).max(0.0),
+                h: (b.h - e[0] - e[2]).max(0.0),
                 rtl,
                 grid,
                 child,
@@ -488,8 +490,23 @@ impl Engine<'_> {
         let st = self.st(id);
         let b = *self.t.b(id);
         let i = st.inset();
-        let (l, r) = (i.left.resolve(area.w), i.right.resolve(area.w));
-        let (t, bottom) = (i.top.resolve(area.h), i.bottom.resolve(area.h));
+        let (mut l, mut r) = (i.left.resolve(area.w), i.right.resolve(area.w));
+        let (t, mut bottom) = (i.top.resolve(area.h), i.bottom.resolve(area.h));
+        // Insets leave no less than nothing between them: the one at the end
+        // gives way (CSS Position 3 section 3.5.1).
+        if let (Some(a), Some(z)) = (l, r) {
+            if a + z > area.w {
+                match area.rtl {
+                    true => l = Some(area.w - z),
+                    false => r = Some(area.w - a),
+                }
+            }
+        }
+        if let (Some(a), Some(z)) = (t, bottom) {
+            if a + z > area.h {
+                bottom = Some(area.h - a);
+            }
+        }
         let m = self.margins(id, area.w);
         let e = self.edges(id, area.w);
         // Boxes in the top layer were in no flow.

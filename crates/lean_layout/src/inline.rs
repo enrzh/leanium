@@ -144,6 +144,8 @@ struct Group {
     top: f32,
     bottom: f32,
     at_bottom: bool,
+    /// Something is in it. A box without height at 0 counts, too.
+    filled: bool,
 }
 
 /// An end of a box whose edges are on all of its lines.
@@ -2000,16 +2002,12 @@ impl Engine<'_> {
             top: 0.0,
             bottom: 0.0,
             at_bottom: false,
+            filled: false,
         });
-        let mut empty = [true; 1];
-        fn add(groups: &mut [Group], g: u16, top: f32, bottom: f32, empty: &mut [bool; 1]) {
-            let first = g == 0 && empty[0];
-            if g == 0 {
-                empty[0] = false;
-            }
+        fn add(groups: &mut [Group], g: u16, top: f32, bottom: f32) {
             if let Some(g) = groups.get_mut(g as usize) {
-                if first || (g.top == 0.0 && g.bottom == 0.0) {
-                    (g.top, g.bottom) = (top, bottom);
+                if !g.filled {
+                    (g.top, g.bottom, g.filled) = (top, bottom, true);
                 } else {
                     g.top = g.top.min(top);
                     g.bottom = g.bottom.max(bottom);
@@ -2018,13 +2016,7 @@ impl Engine<'_> {
         }
         let root = cx.root;
         if !cx.quirks {
-            add(
-                &mut s.groups,
-                0,
-                -root.font.above,
-                root.font.below,
-                &mut empty,
-            );
+            add(&mut s.groups, 0, -root.font.above, root.font.below);
         }
         if start == 0 && self.t.b(cx.id).has(MARKER) {
             // The line also has room for a marker with a font of its own.
@@ -2033,7 +2025,7 @@ impl Engine<'_> {
             let own = own.map_or(NONE, |i| marks[i].style);
             if own != NONE {
                 let f = self.font(own);
-                add(&mut s.groups, 0, -f.above, f.below, &mut empty);
+                add(&mut s.groups, 0, -f.above, f.below);
             }
         }
         let mut pen = 0.0f32;
@@ -2056,7 +2048,7 @@ impl Engine<'_> {
             }
             if !cx.quirks {
                 let (t, b) = (o.shift - o.font.above, o.shift + o.font.below);
-                add(&mut s.groups, o.group, t, b, &mut empty);
+                add(&mut s.groups, o.group, t, b);
             }
             s.open[i] = o;
         }
@@ -2077,7 +2069,7 @@ impl Engine<'_> {
                     if cx.quirks && (a < z || kept(self.st(k.id).text.white_space)) {
                         *s.open.last_mut().map_or(&mut filled, |o| &mut o.filled) = true;
                         let (t, b) = (o.shift - o.font.above, o.shift + o.font.below);
-                        add(&mut s.groups, o.group, t, b, &mut empty);
+                        add(&mut s.groups, o.group, t, b);
                     }
                     if s.bidi && counted < z {
                         // Spaces at the end follow the direction of the block.
@@ -2100,7 +2092,7 @@ impl Engine<'_> {
                     // nothing else there.
                     if !cx.quirks || !s.open.last().map_or(filled, |o| o.filled) {
                         let (t, b) = (o.shift - o.font.above, o.shift + o.font.below);
-                        add(&mut s.groups, o.group, t, b, &mut empty);
+                        add(&mut s.groups, o.group, t, b);
                     }
                 }
                 Is::Atom => {
@@ -2118,7 +2110,7 @@ impl Engine<'_> {
                         &mut s.groups,
                     );
                     let top = shift - a.base;
-                    add(&mut s.groups, group, top, top + a.h, &mut empty);
+                    add(&mut s.groups, group, top, top + a.h);
                     let (dx, dy) = self.relative_offset(k.id, cb);
                     s.entries.push(Entry {
                         part: Part::Atom,
@@ -2142,7 +2134,7 @@ impl Engine<'_> {
                     n.entry = s.entries.len() as u32;
                     if !cx.quirks || k.w != 0.0 {
                         let (t, b) = (n.shift - n.font.above, n.shift + n.font.below);
-                        add(&mut s.groups, n.group, t, b, &mut empty);
+                        add(&mut s.groups, n.group, t, b);
                     }
                     let mut e = box_entry(&n, pen, true);
                     self.trim_box(&mut e, &n, cx.id);
@@ -2834,6 +2826,7 @@ fn vertical(
                     top: 0.0,
                     bottom: 0.0,
                     at_bottom: *v == VerticalAlign::Bottom,
+                    filled: false,
                 });
             }
             return (0.0, (groups.len() - 1) as u16);
