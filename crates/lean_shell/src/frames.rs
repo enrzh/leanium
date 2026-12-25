@@ -792,6 +792,13 @@ impl Frames {
         self.list.iter().filter_map(|f| Some((f.node, f.mail.as_ref()?.far()?))).collect()
     }
 
+    /// The elements whose frame this process shows and that have such frames in them, and
+    /// where these are, relative to the frame of the element.
+    pub fn far_within(&self) -> Vec<(NodeId, Vec<lean_ipc::far_frame::Place>)> {
+        let near = self.list.iter().filter_map(|f| Some((f.node, f.mail.as_ref().filter(|m| m.far().is_none())?.places())));
+        near.filter(|(_, places)| !places.is_empty()).collect()
+    }
+
     // ----- what frames send -----
 
     /// Whether a frame has sent something.

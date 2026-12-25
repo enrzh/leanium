@@ -30,7 +30,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicU32;
 
 use lean_ipc::act::Act;
-use lean_ipc::far_frame::{block, Near, Opened, State, Word, MAX_CHUNK, MAX_FRAMES};
+use lean_ipc::far_frame::{block, Near, Opened, Place, State, Word, MAX_CHUNK, MAX_FRAMES};
 use lean_shell::security::{Away, Embedder, Landed};
 
 use super::*;
@@ -198,8 +198,8 @@ struct Frame {
     covered: bool,
     motion: Option<bool>,
     dark: Option<bool>,
-    /// Where it is on the page, or in the frame around it, in CSS px.
-    area: Option<[f32; 4]>,
+    /// Where it is on the page, or in the far frame around it.
+    place: Option<Place>,
     /// Width, height and pixels; and those that are on their way.
     picture: Option<Image>,
     coming: Option<Image>,
@@ -411,7 +411,7 @@ impl Far {
             covered: false,
             motion: None,
             dark: None,
-            area: None,
+            place: None,
             picture: None,
             coming: None,
             told: Vec::new(),

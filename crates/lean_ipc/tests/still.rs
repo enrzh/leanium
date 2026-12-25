@@ -192,7 +192,7 @@ fn decoders_and_loudspeakers() {
 #[test]
 fn words_about_far_frames() {
     use lean_ipc::act::Tell;
-    use lean_ipc::far_frame::{block, Letter, Near, Opened, State, Word, MAX_FRAMES, MAX_LETTER, MAX_PIXELS};
+    use lean_ipc::far_frame::{block, Letter, Near, Opened, Place, State, Word, MAX_FRAMES, MAX_LETTER, MAX_PIXELS};
     let window = Window { width: 300.0, height: 150.0, scale: 2.0 };
     let around = vec![
         Near { id: 0, around: None, name: String::new(), origin: Some(Some("http://a.test".into())) },
@@ -225,7 +225,7 @@ fn words_about_far_frames() {
         Word::Around(around),
         Word::Close,
         Word::Claim(2),
-        Word::Places(vec![(1, [1.0, 2.0, 3.0, 4.0])]),
+        Word::Places(vec![Place { frame: 1, area: [1.0, 2.0, 3.0, 4.0], clip: [1.0, 2.0, 2.0, 0.0] }]),
         Word::Open(Box::new(opened)),
         Word::Choose(Some(1)),
         Word::Taken,
@@ -245,8 +245,13 @@ fn words_about_far_frames() {
         there_and_back(Down::Far(word));
     }
     assert!(is_refused(&Up::Far(Word::Picture(0, 1))) && is_refused(&Up::Far(Word::Picture(MAX_PIXELS, 2))));
-    let many = Word::Places(vec![(1, [0.0; 4]); MAX_FRAMES + 1]);
+    let many = Word::Places(vec![Place::new(1, [0.0; 4]); MAX_FRAMES + 1]);
     assert!(matches!(hostile(&Up::Far(many), |_| {}), Ok(Up::Far(Word::Places(all))) if all.len() == MAX_FRAMES));
+    // In a frame at 10,20 that is as large as what is seen of it.
+    let inner = Place::new(1, [50.0, -5.0, 100.0, 40.0]).within([10.0, 20.0, 80.0, 30.0]);
+    assert_eq!(inner, Place { frame: 1, area: [60.0, 15.0, 100.0, 40.0], clip: [60.0, 20.0, 30.0, 30.0] });
+    assert_eq!(inner.within([100.0, 0.0, 200.0, 35.0]).clip, [160.0, 20.0, 30.0, 15.0]);
+    assert_eq!(inner.within([0.0, 0.0, 20.0, 20.0]).clip[2..], [0.0, 0.0]);
     let blocks: Vec<_> = (1..4).filter_map(block).collect();
     assert!(blocks.len() == 3 && blocks.windows(2).all(|b| b[0].end == b[1].start) && block(u32::MAX).is_none());
     assert!(letter.fits() && !Letter { text: "a".repeat(MAX_LETTER + 1), ..letter }.fits());

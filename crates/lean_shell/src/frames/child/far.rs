@@ -126,10 +126,10 @@ impl Birth {
     pub(super) fn stand_in(&self, state: &mut State, target: Target, far: Far) -> Option<Next> {
         let (mail, group, me) = (&self.mail, &self.seat.group, self.seat.me);
         let line = Line::begin(far.frame, mail);
-        if !group.is_outermost(me) || crate::far::line().is_none() {
-            // Its place on the page would not be known.
+        if crate::far::line().is_none() {
+            // Nobody could show it.
             drop(line);
-            mail.news(News::Console("Warn: a frame stays empty: one of another site has to be in the page itself, or in such a frame itself".into()));
+            mail.news(News::Console("Warn: a frame stays empty: one of another site needs a process of its own".into()));
             state.loads += 1;
             state.settled = true;
             self.fail();

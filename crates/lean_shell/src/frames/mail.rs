@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
+use lean_ipc::far_frame::Place;
 use lean_net::CancelHandle;
 use lean_style::Cursor;
 
@@ -178,7 +179,7 @@ struct Box_ {
     bars: Vec<Bar>,
     players: Vec<PlayerControls>,
     /// See [`Mailbox::places`].
-    places: Vec<(u32, [f32; 4])>,
+    places: Vec<Place>,
     picture: Option<Picture>,
     /// There was one, and now there is nothing to see.
     blank: bool,
@@ -355,13 +356,13 @@ impl Mailbox {
         self.lock().players.clone()
     }
 
-    /// Where the far frames in it are, relative to it, by the numbers of the browser.
-    pub fn places(&self) -> Vec<(u32, [f32; 4])> {
+    /// Where the far frames in it are, relative to it, those in frames in it included.
+    pub fn places(&self) -> Vec<Place> {
         self.lock().places.clone()
     }
 
     /// See [`places`](Self::places).
-    pub fn set_places(&self, places: Vec<(u32, [f32; 4])>) {
+    pub fn set_places(&self, places: Vec<Place>) {
         if self.lock().places != places {
             self.tell(|s| s.places = places);
         }

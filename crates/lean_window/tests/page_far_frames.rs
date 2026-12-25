@@ -389,6 +389,93 @@ fn far_frames_are_only_so_deep() {
     assert_eq!(t.b.title(), "1,2,3,4");
 }
 
+/// A frame of the page's own site, which has one of another site.
+const BETWEEN: Pages = &[
+    ("/", "", "<title>-</title><body style='background:#00f'><iframe id=f src='/between' width=400 height=200 style='margin:20px 0 0 30px'></iframe><script>
+        onmessage = (e) => document.title = e.data;
+        onclick = () => document.title = 'page'</script>"),
+    ("/between", "", "<body style='background:#ff0'><iframe src='FAR/deep' width=300 height=150 style='margin:100px 0 0 50px'></iframe><div style='height:1000px'></div><script>
+        onmessage = (e) => top.postMessage(['between', e.data, e.source === frames[0], e.origin === 'FAR'].join(' '), '*')</script>"),
+    ("/deep", "", "<body style='background:#f00'><input id=i style='position:absolute;left:0;top:100px;width:100px;height:30px'><script>
+        onmessage = (e) => top.postMessage([e.data, e.origin === 'NEAR', e.source === top].join(' '), 'NEAR');
+        onclick = (e) => top.postMessage(`click ${e.clientX},${e.clientY} ${parent !== top && parent.parent === top}`, '*');
+        i.oninput = () => parent.postMessage(i.value, 'NEAR')</script>"),
+];
+
+#[test]
+fn a_frame_of_the_page_has_far_frames() {
+    let mut t = Bench::open(BETWEEN);
+    t.colored((10, 10), 0x00_00ff);
+    t.colored((40, 40), 0xff_ff00);
+    t.colored((395, 150), 0xff_ff00);
+    t.colored((100, 150), 0xff_0000);
+    // It ends where the frame around it does, and so does what is for it.
+    t.colored((100, 230), 0x00_00ff);
+    t.click(100.0, 140.0);
+    t.titled("click 20,20 true");
+    t.click(100.0, 230.0);
+    t.titled("page");
+    // It moves when that is scrolled.
+    t.eval("frames[0].scrollTo(0, 60); 0");
+    t.colored((100, 70), 0xff_0000);
+    t.colored((100, 215), 0xff_ff00);
+    t.click(100.0, 140.0);
+    t.titled("click 20,80 true");
+    t.click(100.0, 175.0);
+    t.titled("click 20,115 true");
+    t.key("a");
+    t.titled("between a true true");
+    // A press beside it takes the keyboard away.
+    t.click(550.0, 300.0);
+    t.titled("page");
+    t.key("b");
+    t.eval("const far = 'http://localhost:' + location.port; frames[0].frames[0].postMessage('wrong', location.origin); frames[0].frames[0].postMessage('right', far); 0");
+    t.titled("right true true");
+    t.eval("f.remove(); 0");
+    t.colored((100, 150), 0x00_00ff);
+}
+
+/// The same in a far frame, with a third site.
+const THIRD: Pages = &[
+    ("/", "", "<title>-</title><iframe src='FAR/outer' width=400 height=300></iframe><script>onmessage = (e) => document.title = e.data</script>"),
+    ("/outer", "", "<body style='background:#f00'><iframe src='/mid' width=300 height=100 style='margin:40px 0 0 40px'></iframe>"),
+    ("/mid", "", "<body style='background:#ff0'><iframe src='THIRD/third' width=200 height=150 style='margin:30px 0 0 30px'></iframe><script>
+        onmessage = (e) => top.postMessage(['mid', e.data, e.source === frames[0], e.origin === 'THIRD'].join(' '), '*')</script>"),
+    ("/third", "", "<body style='background:#0f0'><script>
+        onmessage = (e) => parent.postMessage(e.data + ' ' + (e.origin === 'NEAR'), 'FAR');
+        onclick = (e) => top.postMessage(`click ${e.clientX},${e.clientY} ${parent.parent !== top && parent.parent.parent === top}`, '*')</script>"),
+];
+
+#[test]
+fn a_frame_in_a_far_frame_has_far_frames() {
+    let mut t = Bench::open(THIRD);
+    t.colored((20, 20), 0xff_0000);
+    t.colored((50, 50), 0xff_ff00);
+    t.colored((100, 100), 0x00_ff00);
+    t.colored((100, 150), 0xff_0000);
+    t.click(100.0, 100.0);
+    t.titled("click 30,30 true");
+    t.eval("frames[0].frames[0].frames[0].postMessage('hello', '*'); 0");
+    t.titled("mid hello true true true");
+}
+
+const WITHIN: Pages = &[
+    ("/", "", "<title>-</title><iframe src='/holds' width=500 height=300></iframe><script>
+        const heard = [];
+        onmessage = (e) => heard.push(e.data);
+        onload = () => setTimeout(() => document.title = heard.sort().join() || 'nothing', 1500)</script>"),
+    ("/holds", "", "<iframe src='FAR/same'></iframe><iframe src='FAR/self'></iframe><iframe src='FAR/named'></iframe>"),
+    ("/same", "x-frame-options: SAMEORIGIN\r\n", "<script>top.postMessage('same', '*')</script>"),
+    ("/self", "content-security-policy: frame-ancestors 'self'\r\n", "<script>top.postMessage('self', '*')</script>"),
+    ("/named", "content-security-policy: frame-ancestors http://127.0.0.1:*\r\n", "<script>top.postMessage('named', '*')</script>"),
+];
+
+#[test]
+fn what_is_around_a_frame_in_a_frame_is_asked() {
+    let mut t = Bench::open(WITHIN);
+    t.titled("named");
+}
+
 const ASKS: Pages = &[
     ("/", "", "<title>-</title><iframe id=f src='FAR/asks' width=300 height=200></iframe>
         <iframe src='FAR/boxed' sandbox='allow-scripts' width=200 height=100></iframe><script>

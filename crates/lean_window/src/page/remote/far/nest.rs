@@ -6,12 +6,18 @@
 //!   never changes: the browser knows for which frame it gave that out;
 //! * each open frame has a block of numbers for the documents in it, and a stand-in in
 //!   the frame has to have a number of that;
-//! * where a frame is on the page follows from the places of all that are around it;
+//! * where a frame is on the page follows from the places of all that are around it.
+//!   What its process says is cut off it can only cut off more;
 //! * input reaches a frame only out of what the frame around it was sent.
+//!
+//! What is around a frame here is the next far frame, or the page. There may be frames in
+//! between that are of the same site as that one, so in its process: it knows how these are
+//! scrolled, and says where in all of them the frame is. Which of them it is in, script
+//! hears from the same process, so that only counts for what is of its site anyway.
 
 use std::ops::Range;
 
-use lean_ipc::far_frame::{block, Letter, MAX_SPOTS};
+use lean_ipc::far_frame::{block, overlap, Letter, MAX_SPOTS};
 
 use super::*;
 
@@ -28,15 +34,15 @@ pub(super) struct Whole {
 }
 
 impl Whole {
-    /// Something at `[x, y, width, height]` of the frame.
-    fn inner(&self, [x, y, width, height]: [f32; 4]) -> Whole {
-        let area = [self.area[0] + x, self.area[1] + y, width, height];
-        let along = |i: usize| {
-            let (from, to) = (area[i].max(self.clip[i]), (area[i] + area[i + 2]).min(self.clip[i] + self.clip[i + 2]));
-            (from, (to - from).max(0.0))
-        };
-        let ((left, width), (top, height)) = (along(0), along(1));
-        Whole { area, clip: [left, top, width, height] }
+    /// Something in the page itself.
+    fn of(place: Place) -> Whole {
+        Whole { area: place.area, clip: overlap(place.area, place.clip) }
+    }
+
+    /// Something in the frame.
+    fn inner(&self, place: Place) -> Whole {
+        let Place { area, clip, .. } = place.within(self.area);
+        Whole { area, clip: overlap(overlap(area, clip), self.clip) }
     }
 
     /// Where a point of the page is in the frame, and whether it is seen there.
@@ -116,23 +122,24 @@ impl Far {
     /// Where a frame is, if that is known.
     pub(super) fn whole(&self, number: u32) -> Option<Whole> {
         let frame = self.frames.get(&number)?;
-        let area = frame.area?;
-        match frame.parent {
-            Some(parent) => Some(self.whole(parent)?.inner(area)),
-            None => frame.holder.is_none().then_some(Whole { area, clip: area }),
-        }
+        let place = frame.place?;
+        Some(match frame.parent {
+            Some(parent) => self.whole(parent)?.inner(place),
+            None => Whole::of(place),
+        })
     }
 
     /// The page, or the frame `parent`, says where the far frames in it are.
-    pub(super) fn places(&mut self, parent: Option<u32>, places: Vec<(u32, [f32; 4])>) {
+    pub(super) fn places(&mut self, parent: Option<u32>, places: Vec<Place>) {
         let holder = parent.and_then(|p| self.frames.get(&p)).and_then(|f| f.site);
         for frame in self.frames.values_mut().filter(|f| f.holder == holder && f.parent == parent) {
-            frame.area = None;
+            frame.place = None;
         }
-        for (number, area) in places {
+        for place in places {
+            let number = place.frame;
             let own = |f: &&mut Frame| f.holder == holder && f.parent == parent;
             if let Some(frame) = self.frames.get_mut(&number).filter(own) {
-                frame.area = Some(area);
+                frame.place = Some(place);
                 // The layout may have been shown before this was heard.
                 self.changed.insert(number);
             }
@@ -318,11 +325,16 @@ mod tests {
     #[test]
     fn a_frame_is_seen_where_all_around_it_are() {
         let outer = Whole { area: [100.0, 50.0, 200.0, 100.0], clip: [100.0, 50.0, 200.0, 100.0] };
-        let inner = outer.inner([150.0, -20.0, 100.0, 60.0]);
+        let inner = outer.inner(Place::new(1, [150.0, -20.0, 100.0, 60.0]));
         assert_eq!(inner, Whole { area: [250.0, 30.0, 100.0, 60.0], clip: [250.0, 50.0, 50.0, 40.0] });
         assert_eq!(inner.place((260.0, 60.0)), ((10.0, 30.0), true));
         assert_eq!((inner.place((260.0, 40.0)).1, inner.place((310.0, 60.0)).1), (false, false));
-        let hidden = outer.inner([0.0, 500.0, 10.0, 10.0]);
+        let hidden = outer.inner(Place::new(1, [0.0, 500.0, 10.0, 10.0]));
         assert!(hidden.clip[3] == 0.0 && !hidden.place((105.0, 555.0)).1);
+        // A frame in between cuts off more, but nothing brings back what is cut off.
+        let cut = |clip| outer.inner(Place { frame: 1, area: [10.0, 10.0, 50.0, 50.0], clip }).clip;
+        assert_eq!(cut([10.0, 10.0, 20.0, 5.0]), [110.0, 60.0, 20.0, 5.0]);
+        assert_eq!(cut([-500.0, -500.0, 5000.0, 5000.0]), [110.0, 60.0, 50.0, 50.0]);
+        assert_eq!(Whole::of(Place { frame: 1, area: [0.0, 0.0, 9.0, 9.0], clip: [5.0, -5.0, 90.0, 90.0] }).clip, [5.0, 0.0, 4.0, 9.0]);
     }
 }

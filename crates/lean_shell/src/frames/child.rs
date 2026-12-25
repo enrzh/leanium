@@ -624,6 +624,7 @@ impl Page {
             self.mail.news(News::Fullscreen(self.number, None));
         }
         self.mail.set_document(0);
+        self.mail.set_places(Vec::new());
         self.session.close();
         match after {
             After::End => None,

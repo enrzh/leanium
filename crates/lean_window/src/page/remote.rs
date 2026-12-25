@@ -32,9 +32,7 @@
 //! process than the page, so script of the two cannot reach into each other's
 //! document. What a far frame does not do yet:
 //!
-//! * be in a frame of the site around it: one of another site has to be in the page
-//!   itself, or in a far frame itself;
-//! * leave the wheel to a far frame around it: at its end the page scrolls;
+//! * leave the wheel to a frame around it, far or not: at its end the page scrolls;
 //! * be turned or scaled by the page: it is drawn where its box is;
 //! * show what the page has painted behind it: where its document paints nothing, there
 //!   is the color of the page;

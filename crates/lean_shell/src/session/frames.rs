@@ -4,6 +4,7 @@
 use std::time::{Duration, Instant};
 
 use lean_dom::NodeId;
+use lean_ipc::far_frame;
 use lean_layout::HitResult;
 use lean_paint::Rect;
 use lean_style::Url;
@@ -147,23 +148,38 @@ impl PageSession<'_> {
         Some(Rect::new(area.x - dx, area.y - dy, area.width, area.height))
     }
 
-    /// The frames of this document that other processes show, by the numbers that the
-    /// browser has given them, and where they are on the page. Boxes that are fixed
-    /// are where the top of the page has them.
-    pub fn far_frames(&self) -> Vec<(u32, Rect)> {
-        let far = self.services.borrow().frames.far();
-        let place = |(node, number)| {
+    /// The frames of this document that other processes show, and those of the frames in
+    /// it that this process shows: where they are on the page. Boxes that are fixed are
+    /// where the top of the page has them.
+    pub fn far_frames(&self) -> Vec<far_frame::Place> {
+        self.far_at(|node| {
             let (rect, _) = self.rect_of(node)?;
-            Some((number, content_box(rect, self.view.borrow().styles.as_ref()?.get(node)?)))
-        };
-        far.into_iter().filter_map(place).filter(|(_, r)| r.width >= 1.0 && r.height >= 1.0).collect()
+            let v = self.view.borrow();
+            let area = content_box(rect, v.styles.as_ref()?.get(node)?);
+            Some(area)
+        })
     }
 
-    /// The same in the viewport, for a document that is in a far frame itself.
-    pub(crate) fn far_places(&self) -> Vec<(u32, [f32; 4])> {
-        let far = self.services.borrow().frames.far();
-        let all = far.into_iter().filter_map(|(node, number)| Some((number, self.frame_area(node)?)));
-        all.filter(|(_, r)| r.width >= 1.0 && r.height >= 1.0).map(|(n, r)| (n, [r.x, r.y, r.width, r.height])).collect()
+    /// The same in the viewport, for a document that is in a frame itself.
+    pub(crate) fn far_places(&self) -> Vec<far_frame::Place> {
+        self.far_at(|node| self.frame_area(node))
+    }
+
+    /// `area` is what the frame of an element fills.
+    fn far_at(&self, area: impl Fn(NodeId) -> Option<Rect>) -> Vec<far_frame::Place> {
+        let (far, near) = {
+            let services = self.services.borrow();
+            (services.frames.far(), services.frames.far_within())
+        };
+        let seen = |node: NodeId| area(node).filter(|r| r.width >= 1.0 && r.height >= 1.0).map(|r| [r.x, r.y, r.width, r.height]);
+        let mut all: Vec<_> = far.into_iter().filter_map(|(node, number)| Some(far_frame::Place::new(number, seen(node)?))).collect();
+        for (node, inner) in near {
+            if let Some(outer) = seen(node) {
+                all.extend(inner.into_iter().map(|place| place.within(outer)));
+            }
+        }
+        all.truncate(far_frame::MAX_FRAMES);
+        all
     }
 
     /// Tells the frames where they are. The layout must be up to date.

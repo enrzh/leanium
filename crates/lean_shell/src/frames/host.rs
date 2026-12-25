@@ -58,7 +58,7 @@ pub struct FarPage {
     /// What was said last.
     state: Option<wire::State>,
     inner: Vec<wire::Near>,
-    places: Vec<(u32, [f32; 4])>,
+    places: Vec<wire::Place>,
 }
 
 fn viewport(w: lean_ipc::still::Window) -> Viewport {

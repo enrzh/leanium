@@ -71,6 +71,42 @@ pub struct Near {
     pub origin: Option<Option<String>>,
 }
 
+/// Where a far frame is: `[x, y, width, height]` in CSS px.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Place {
+    /// Its number.
+    pub frame: u32,
+    /// What its document fills.
+    pub area: [f32; 4],
+    /// Outside of this it is not seen: the frames around it end there that the same
+    /// process shows.
+    pub clip: [f32; 4],
+}
+
+impl Place {
+    /// One that nothing cuts off.
+    pub fn new(frame: u32, area: [f32; 4]) -> Place {
+        Place { frame, area, clip: area }
+    }
+
+    /// The same as seen from around the frame that it is in, which is at `outer`.
+    #[must_use]
+    pub fn within(self, outer: [f32; 4]) -> Place {
+        let moved = |[x, y, width, height]: [f32; 4]| [x + outer[0], y + outer[1], width, height];
+        Place { frame: self.frame, area: moved(self.area), clip: overlap(moved(self.clip), outer) }
+    }
+}
+
+/// What two areas have in common, without a width or a height if that is nothing.
+pub fn overlap(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let along = |i: usize| {
+        let (from, to) = (a[i].max(b[i]), (a[i] + a[i + 2]).min(b[i] + b[i + 2]));
+        (from, (to - from).max(0.0))
+    };
+    let ((left, width), (top, height)) = (along(0), along(1));
+    [left, top, width, height]
+}
+
 /// A document for a frame, and where that is.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Opened {
@@ -183,10 +219,10 @@ pub enum Word {
     // From the page around it, to the browser.
     /// There is a stand-in, with this number on the page.
     Claim(u32),
-    /// Where all far frames are, in CSS px of the page, and about no frame; or, about a
-    /// far frame, where those in it are, from its top left corner. It goes before the
-    /// layout that it belongs to.
-    Places(Vec<(u32, [f32; 4])>),
+    /// Where all far frames are, on the page, and about no frame; or, about a far
+    /// frame, where those in it are, from its top left corner. Those in frames that the
+    /// process shows itself are among them. It goes before the layout that it belongs to.
+    Places(Vec<Place>),
 
     // From the browser to the frame.
     /// The first word about a frame.
@@ -404,9 +440,9 @@ impl Word {
             Word::Places(all) => {
                 to.u8(13);
                 let all: Vec<_> = all.iter().take(MAX_FRAMES).collect();
-                to.list(&all, |to, (frame, area)| {
-                    to.u32(*frame);
-                    area.iter().for_each(|v| to.f32(*v));
+                to.list(&all, |to, place| {
+                    to.u32(place.frame);
+                    place.area.iter().chain(&place.clip).for_each(|v| to.f32(*v));
                 });
             }
             Word::Open(opened) => {
@@ -480,7 +516,11 @@ impl Word {
             11 => Word::Close,
             12 => Word::Claim(from.u32()?),
             13 => Word::Places(from.list(MAX_FRAMES, "frames", |from| {
-                Ok((from.u32()?, [from.f32()?, from.f32()?, from.f32()?, from.f32()?]))
+                Ok(Place {
+                    frame: from.u32()?,
+                    area: [from.f32()?, from.f32()?, from.f32()?, from.f32()?],
+                    clip: [from.f32()?, from.f32()?, from.f32()?, from.f32()?],
+                })
             })?),
             14 => Word::Open(Box::new(Opened::read(from)?)),
             15 => Word::Choose(from.option(Reader::u32)?),

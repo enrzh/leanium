@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use lean_ipc::act::Act;
 use lean_ipc::control::{self, Control, FromBrowser, FromHelper, Role, Sent};
-use lean_ipc::far_frame::Word;
+use lean_ipc::far_frame::{Place, Word};
 use lean_ipc::favor::{Favor, Marks, Saved, MAX_SAVED};
 use lean_ipc::scene::{Head, News, Pixels, MAX_PIECE};
 use lean_ipc::still::{Down, Laid, Open, Up, Window, BUILD, MAX_DOCUMENT, MAX_HEIGHT, MAX_WIDTH};
@@ -414,7 +414,7 @@ struct Page<'a, 'p> {
     /// The layout that was sent last.
     laid: Option<Laid>,
     /// Where frames were then that other processes show.
-    places: Vec<(u32, [f32; 4])>,
+    places: Vec<Place>,
     /// What was sent last of what is drawn over the page.
     marks: Marks,
     /// The scrollbars that were sent with them.
@@ -470,7 +470,7 @@ impl Page<'_, '_> {
             let laid = measure(&self.session, self.window);
             self.generation = self.session.generation();
             (self.unsent, self.awaiting) = (false, true);
-            let places: Vec<_> = self.session.far_frames().into_iter().map(|(n, r)| (n, [r.x, r.y, r.width, r.height])).collect();
+            let places = self.session.far_frames();
             if places != self.places {
                 send(self.port, 0, Up::Far(Word::Places(places.clone())))?;
                 self.places = places;
@@ -567,7 +567,7 @@ fn paint(session: &PageSession<'_>, rasterizer: &Rasterizer, window: Window, lai
     let recorded = (height > 0).then(|| {
         let area = row_area(&geometry, row);
         let view = View { viewport: Rect::new(0.0, 0.0, window.width, window.height), clip: area, fixed: false };
-        let has_far = session.far_frames().iter().any(|(_, r)| r.y < area.bottom() && r.bottom() > area.y);
+        let has_far = session.far_frames().iter().any(|f| f.clip[1] < area.bottom() && f.clip[1] + f.clip[3] > area.y);
         session.paint(|result, fonts, images| {
             let mut list = result.display_view(fonts, &view);
             let white = has_far.then(|| {

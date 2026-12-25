@@ -114,12 +114,6 @@ impl Group {
         self.mirror.get().is_some()
     }
 
-    /// Whether a frame is in the page itself, or in a far frame itself. Only where
-    /// these are is known to the browser.
-    pub fn is_outermost(&self, id: u32) -> bool {
-        self.lock().members.get(&id).is_some_and(|m| m.around == Some(self.mirror.get().map_or(TOP, |m| m.me)))
-    }
-
     /// These documents are in the far frame `me` of this page now. `document` is the
     /// number of its stand-in.
     pub fn put_into(&self, me: u32, document: u64, all: Vec<Spot>) {
@@ -261,7 +255,6 @@ mod tests {
         // It is in another far frame.
         group.reflect(vec![spot(TOP, TOP, None), spot(3, TOP, None), spot(OWN, 3, None), spot(7, OWN, None)]);
         assert_eq!((ids(&group, 7, &[]), group.around(7)), (vec![TOP, 3, OWN, 7, inner], Some(OWN)));
-        assert!(group.is_outermost(inner) && !group.is_outermost(7));
     }
 
     #[test]
