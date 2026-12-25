@@ -2184,17 +2184,13 @@
       const v = holder ? ownAttr(holder, 'contenteditable') : undefined;
       return v !== undefined && v !== 'false';
     },
-    get innerText() { return this.textContent; },
+    get innerText() { return renderedText(this); },
     set innerText(text) {
       if (apply(localNameOf, this, []) === 'script') return void rare(8).setScriptText(this, text, 'HTMLScriptElement innerText');
-      this.textContent = '';
-      `${text}`.split(/\r\n|\r|\n/).forEach((line, i) => {
-        if (i) this.appendChild(document.createElement('br'));
-        if (line) this.appendChild(document.createTextNode(line));
-      });
+      this.replaceChildren(textLines(text === null ? '' : text));
     },
-    get outerText() { return this.textContent; },
-    set outerText(text) { this.replaceWith(document.createTextNode(text)); },
+    get outerText() { return renderedText(this); },
+    set outerText(text) { replaceByText(this, text); },
     get offsetWidth() { return native.offsetSize(this, false); },
     get offsetHeight() { return native.offsetSize(this, true); },
     get offsetTop() { return native.offset(this, true); },
