@@ -52,7 +52,6 @@ pub(crate) const TMP_PREFIX: &str = ".tmp-";
 /// rename and the directory entry afterwards (use it for files whose loss hurts: cookies,
 /// HSTS); without it the file may be empty or short after a power failure, which every reader
 /// of these files detects through its checksum.
-#[cfg(test)]
 pub(crate) fn atomic_write(path: &Path, data: &[u8], sync: bool) -> io::Result<()> {
     atomic_write_parts(path, &[data], sync)
 }

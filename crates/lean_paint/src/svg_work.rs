@@ -683,8 +683,9 @@ impl<'a, 'input> Drawing<'a, 'input> {
             times[1..].fill(0);
             for v in copies.sorted(&all)?.into_iter().rev() {
                 for e in copies.edges(v) {
+                    let of_v = times[v];
                     let sum = &mut times[e.to as usize];
-                    *sum = add([*sum, 0, 0], [times[v], 0, 0], e.times)[0];
+                    *sum = add([*sum, 0, 0], [of_v, 0, 0], e.times)[0];
                 }
             }
         }

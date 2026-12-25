@@ -1088,10 +1088,8 @@ fn with_place(st: &ComputedStyle, place: &TryPlace) -> ComputedStyle {
     let mut from = place.layout.clone();
     let turn = Turn::around(st);
     if turn != Turn::None {
-        let own = ComputedStyle {
-            layout: from,
-            ..st.clone()
-        };
+        let mut own = st.clone();
+        own.layout = from;
         from = map_style(&own, turn, st.text.writing_mode).layout;
     }
     let l = Rc::make_mut(&mut out.layout);

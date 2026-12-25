@@ -694,7 +694,7 @@ impl Interner {
     pub fn sweep(&mut self, used: &Used) {
         let is_used = |i: usize| used.0.get(i / 64).is_some_and(|w| w >> (i % 64) & 1 != 0);
         let mut text = PageString::default();
-        let (mut start, mut kept) = (0, 0);
+        let (mut start, mut kept) = (0, 0usize);
         for i in 0..self.ends.len() {
             let end = self.ends[i] as usize;
             // The text of one that was forgotten before is empty.
