@@ -685,7 +685,15 @@ pub(crate) fn on_report(scope: &mut v8::PinScope, id: u32, report: Report) {
         Report::Cache(key, bytes) => shared.host.borrow_mut().store_code_cache(&key, bytes),
         Report::Blob(url, data) => tell_blob(scope, &url, id, data),
         Report::Need { kind, url } => {
-            let blob = url.starts_with("blob:").then(|| find_blob(scope, &url));
+            let blob = url.starts_with("blob:").then(|| {
+                let blob = find_blob(scope, &url)?;
+                let is_own = matches!(&blob.maker, BlobMaker::Worker(w) if w.id == id);
+                let workers = shared.workers.borrow();
+                let who = workers.running.get(&id)?.who.as_ref()?;
+                // One from a `data:` URL is like nobody else, and has only what
+                // it made itself. One from a blob has the origin of the page.
+                (is_own || !who.url.starts_with("data:")).then_some(blob)
+            });
             let request = {
                 let workers = &mut *shared.workers.borrow_mut();
                 let Some(worker) = workers.running.get(&id) else {

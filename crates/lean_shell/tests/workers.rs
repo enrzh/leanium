@@ -327,6 +327,32 @@ fn json_for_a_worker() {
     }
 }
 
+/// The same for JSON in a blob, which nobody requests. A worker without an origin
+/// has only what it has made itself.
+#[test]
+fn json_in_a_blob_for_a_worker() {
+    const MAKE: &str = "URL.createObjectURL(new Blob(['{\"k\":\"read\"}'], { type: 'application/json' }))";
+    const NONE: &str = "content-security-policy: connect-src 'none'";
+    let code = format!("onmessage = (e) => import(e.data || {MAKE}, {{ with: {{ type: 'json' }} }}).then((m) => postMessage(m.default.k), () => postMessage('error'))");
+    let data = format!("'data:text/javascript,' + encodeURIComponent({code:?})");
+    let blob = format!("URL.createObjectURL(new Blob([{code:?}], {{ type: 'text/javascript' }}))");
+    // Policy of the page, worker, its policy, whose blob, what comes of it.
+    for (page, worker, policy, sent, wanted) in [
+        ("", &*data, "", MAKE, "error"),
+        ("", &*data, "", "''", "read"),
+        ("", "'/w.js'", "", MAKE, "read"),
+        ("", "'/w.js'", NONE, MAKE, "error"),
+        ("", &*blob, "", MAKE, "read"),
+        (NONE, &*blob, "", MAKE, "error"),
+        (NONE, "'/w.js'", "content-security-policy: img-src 'none'", MAKE, "read"),
+    ] {
+        let html = format!("{}<script>w.postMessage({sent})</script>", shows(worker, "{ type: 'module' }"));
+        let code = code.clone();
+        let w = world(page, &html, move |url| (url == "a.test/w.js").then(|| (200, format!("{JS}\n{policy}"), code.clone())));
+        assert_eq!(title(&w.load()), wanted, "{page} {worker} {policy} {sent}");
+    }
+}
+
 #[test]
 fn what_a_worker_may_do() {
     // Its own policy decides about `eval`, and with that of the page about

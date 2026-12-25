@@ -200,6 +200,8 @@ impl PageSecurity {
         let mut new = self.clone();
         if worker.enforced().next().is_some() {
             new.policies.clear();
+            // What a document sets again holds again.
+            new.seen_meta.clear();
         }
         new.policies.extend(worker.policies.iter().cloned());
         new.referrer_policy = worker.referrer_policy;

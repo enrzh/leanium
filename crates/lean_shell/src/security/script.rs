@@ -100,11 +100,12 @@ impl SubresourceRequest {
 }
 
 impl PageSecurity {
-    /// Whether a worker may be made from a blob of the page, which is not
-    /// requested.
-    pub(crate) fn allows_worker(&self, url: &str) -> Result<(), String> {
+    /// Whether a worker may be made from a blob of the page, or import one. It is
+    /// not requested. JSON is data, for which the policies of the worker count.
+    pub(crate) fn allows_worker(&self, kind: WorkerScriptKind, url: &str) -> Result<(), String> {
+        let used = if kind == WorkerScriptKind::JsonImport { CspUse::Connect } else { CspUse::Worker };
         let subject = CspSubject::default();
-        let result = Url::parse(url).map_err(|e| e.to_string()).and_then(|u| self.check_url(CspUse::Worker, &u, subject));
+        let result = Url::parse(url).map_err(|e| e.to_string()).and_then(|u| self.check_url(used, &u, subject));
         result.inspect_err(|why| self.warn(format!("{}: {why}", super::page::short(url))))
     }
 

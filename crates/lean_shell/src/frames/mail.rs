@@ -31,8 +31,8 @@ const MAX_ORDERS: usize = 1000;
 pub(crate) enum Inline {
     /// The value of `srcdoc`, and what references in it are relative to.
     Srcdoc(String, Url),
-    /// What script has made a `blob:` URL for.
-    Blob(Url, BlobData),
+    /// What script has made a `blob:` URL for. Many frames may show it.
+    Blob(Url, Arc<BlobData>),
 }
 
 impl Inline {

@@ -772,6 +772,29 @@ fn blobs_are_known_on_both_sides() {
     assert_eq!(page.run("text"), "there is no such blob");
 }
 
+/// A worker from a `data:` URL is like nobody else. It cannot read a blob of the
+/// page by importing it either, only what it has made itself.
+#[test]
+fn a_worker_of_nobody_imports_no_blob_of_the_page() {
+    const CODE: &str = "onmessage = ({ data }) => { \
+        const url = data || URL.createObjectURL(new Blob(['{\"k\":1}'], { type: 'text/json' })); \
+        import(url, { with: { type: 'json' } }).then((m) => postMessage(m.default.k), () => postMessage('error')) }";
+    for (url, theirs) in [
+        ("data:text/javascript,w", "error"),
+        ("https://example.com/dir/w.js", "1"),
+    ] {
+        let mut page = Page::new(&[]);
+        page.host.0.borrow_mut().files.insert(url.to_owned(), CODE.to_owned());
+        page.run(&format!("var seen = []; var w = new Worker('{url}', {{ type: 'module' }}); w.onmessage = (e) => seen.push(e.data)"));
+        page.run("w.postMessage(URL.createObjectURL(new Blob(['{\"k\":1}'], { type: 'text/json' })))");
+        page.until("seen.length === 1");
+        assert_eq!(page.run("seen[0]"), theirs, "{url}");
+        page.run("w.postMessage('')");
+        page.until("seen.length === 2");
+        assert_eq!(page.run("seen[1]"), "1", "{url}");
+    }
+}
+
 #[test]
 fn code_caches_of_workers() {
     let filler: String = (0..80)

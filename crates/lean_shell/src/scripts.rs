@@ -1829,7 +1829,7 @@ pub(crate) fn follow_frames(js: &Js, services: &RefCell<Services>) {
     let blobs = lacking.into_iter().filter_map(|url| {
         let blob = js.blob(&url)?;
         let rules = crate::frames::rules_of(&services.borrow(), &blob);
-        Some((url, blob, rules))
+        Some((url, Arc::new(blob), rules))
     });
     let blobs = blobs.collect();
     services.borrow_mut().frames.blobs = blobs;

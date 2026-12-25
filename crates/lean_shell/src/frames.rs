@@ -173,7 +173,7 @@ pub(crate) struct Frames {
     pub desk: Rc<RefCell<Desk>>,
     /// What the `blob:` URLs of new frames stand for, for the next
     /// [`follow`](Self::follow).
-    pub blobs: Vec<(String, BlobData, Option<Arc<PageSecurity>>)>,
+    pub blobs: Vec<(String, Arc<BlobData>, Option<Arc<PageSecurity>>)>,
     /// When script has set the sources of frames, since the last
     /// [`follow`](Self::follow).
     set: Vec<(NodeId, u64)>,
@@ -238,6 +238,10 @@ pub(crate) fn rules_of(services: &Services, blob: &BlobData) -> Option<Arc<PageS
 fn has_origin(embedding: &Embedding, origin: &Origin) -> bool {
     let url = embedding.url();
     embedding.keeps_origin() && embedding.inline(url.clone(), url).origin() == origin
+}
+
+fn is_lazy(doc: &Document, node: NodeId) -> bool {
+    doc.attr_by_name(node, "loading").is_some_and(|l| l.trim().eq_ignore_ascii_case("lazy"))
 }
 
 fn source_of(doc: &Document, node: NodeId) -> u64 {
@@ -347,7 +351,7 @@ impl Frames {
                         node,
                         id: group.add_to(self.seat.me, self.seat.document, name),
                         source,
-                        lazy: doc.attr_by_name(node, "loading").is_some_and(|l| l.trim().eq_ignore_ascii_case("lazy")),
+                        lazy: is_lazy(doc, node),
                         waiting: None,
                         // Nobody has led it before it was there.
                         asked: self.set_at(node).unwrap_or(0),
@@ -466,12 +470,32 @@ impl Frames {
         Some((Inline::Blob(url.clone(), known.1.clone()), known.2.clone()))
     }
 
-    /// The `blob:` URLs that frames show which are not known yet.
+    /// The `blob:` URLs that frames are to show which are not known yet, each of
+    /// them once, as each is copied out of the engine. Of the frames without a
+    /// document no more count than can get one; those that wait until they are
+    /// seen take no place from the others.
     pub fn lacking_blobs(&self, doc: &Document) -> Vec<String> {
-        let new = |n: &NodeId| self.list.iter().find(|f| f.node == *n).is_none_or(|f| f.source != source_of(doc, *n));
-        let frames = below(doc, doc.root()).filter(|&n| is_frame(doc, n)).take(MAX_ELEMENTS).filter(new);
-        let url = |n| doc.attr(n, a::SRC).map(bare).filter(|s| s.starts_with("blob:"));
-        frames.filter_map(url).map(|u| u.split('#').next().unwrap_or("").to_owned()).collect()
+        let mut room = [MAX_FRAMES; 2];
+        let mut urls: Vec<String> = Vec::new();
+        for node in below(doc, doc.root()).filter(|&n| is_frame(doc, n)).take(MAX_ELEMENTS) {
+            let Some(src) = doc.attr(node, a::SRC).map(bare).filter(|s| s.starts_with("blob:")) else { continue };
+            let known = self.list.iter().find(|f| f.node == node);
+            if doc.attr_by_name(node, "srcdoc").is_some() || known.is_some_and(|f| f.source == source_of(doc, node)) {
+                continue;
+            }
+            if known.is_none_or(|f| f.mail.is_none()) {
+                let room = &mut room[usize::from(is_lazy(doc, node))];
+                if *room == 0 {
+                    continue;
+                }
+                *room -= 1;
+            }
+            let url = src.split('#').next().unwrap_or("");
+            if !urls.iter().any(|u| u == url) {
+                urls.push(url.to_owned());
+            }
+        }
+        urls
     }
 
     /// What an `<iframe>` asks for; `None` for an empty document.
@@ -529,6 +553,8 @@ impl Frames {
         }
         let mail = Arc::new(Mailbox::new(group.clone(), self.seat.me));
         group.set_mail(f.id, mail.clone());
+        // Before the next one asks how much there is.
+        group.keep(f.id, &mail, target.inline.as_ref().map_or(0, |i| i.bytes()), Vec::new());
         if let Some(size) = f.size {
             mail.order(Order::Size(size));
             mail.order(Order::Shown(f.shown));
@@ -976,4 +1002,22 @@ pub(crate) fn step_guests(services: &RefCell<Services>, js: &Js, now: Instant) {
 pub(crate) fn end_guests(services: &RefCell<Services>, all: bool) {
     let guests = services.borrow_mut().frames.take_guests(all);
     guests.into_iter().for_each(Near::close);
+}
+
+#[cfg(test)]
+mod blob_tests {
+    use super::*;
+
+    /// A page can have many frames with one large blob, or with one each.
+    #[test]
+    fn blobs_are_looked_up_once_and_for_few() {
+        let lacking = |url: &dyn Fn(usize) -> String| {
+            let page: String = (0..400).map(|i| format!("<iframe src='{}'></iframe>", url(i))).collect();
+            Frames::default().lacking_blobs(&lean_dom::parse_html(page.as_bytes(), None))
+        };
+        assert_eq!(lacking(&|i| format!("blob:http://a.test/1#{i}")), ["blob:http://a.test/1"]);
+        assert_eq!(lacking(&|i| format!("blob:http://a.test/{i}")).len(), MAX_FRAMES);
+        assert!(lacking(&|i| format!("/{i}")).is_empty());
+        assert!(lacking(&|_| "blob:http://a.test/1' srcdoc='".into()).is_empty());
+    }
 }

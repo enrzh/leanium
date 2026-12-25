@@ -1245,7 +1245,12 @@ impl JsHost for ShellHost {
             self.services.borrow_mut().workers += 1;
         }
         if request.known {
-            return self.security().allows_worker(&request.url);
+            let services = self.services.borrow();
+            let page = &services.page.security;
+            return match services.worker_pages.get(&request.worker) {
+                Some(own) if request.kind == WorkerScriptKind::JsonImport => page.ruled_by(own).silent().allows_worker(request.kind, &request.url),
+                _ => page.allows_worker(request.kind, &request.url),
+            };
         }
         // The answer of the policies comes with that of the network.
         self.services.borrow_mut().worker_scripts.push(request.clone());
