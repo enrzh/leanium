@@ -302,6 +302,10 @@ fn a_page_that_was_used_is_asked_before_it_is_left() {
     let mut t = Bench::new("minds");
     // One that nobody has used is not.
     t.open(&format!("{at}/minds"));
+    for _ in 0..40 {
+        t.step();
+    }
+    assert!(!t.b.minds_quitting());
     t.b.navigate(&format!("{at}/next"), Instant::now());
     t.titled("next");
     assert!(!t.b.minds_quitting());
