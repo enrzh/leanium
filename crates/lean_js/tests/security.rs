@@ -503,7 +503,7 @@ fn white_space_before_an_address() {
     )
     .unwrap();
     js.run_until_idle(LONG);
-    check(&mut js, &[("bases", "b.example,b.example,b.example,example.com,example.com,example.com,example.com,example.com"), ("ran", "ok")]);
+    check(&mut js, &[("bases", "b.example,b.example,b.example,example.com:8080,example.com:8080,example.com:8080,example.com:8080,example.com:8080"), ("ran", "ok")]);
 }
 
 #[test]
