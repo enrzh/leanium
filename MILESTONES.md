@@ -15,7 +15,7 @@ Three states are told apart here, all of 25 December 2026:
 |---|---|---|
 | join46 | 0b04684b | **Built and tested**, see below. |
 | join47 | cf1b4463 | join46 and wave37 (security, network, decoder processes, `MediaSource`). **Merged, not built.** Marked "not built yet" in this file. |
-| wave38-docs | this file | On top of cf1b4463: `place-content`, ellipsis. **Not built.** |
+| wave38-docs | this file | On top of cf1b4463: `place-content`, ellipsis, a document for a picture in a frame. **Not built.** |
 
 Tests of join46 (`cargo test --release -p <crate>`, logs in
 `/Volumes/Predator/Caches/tmp/leanium/join46/`). The first run began on ecc36bb2, before
