@@ -28,7 +28,7 @@ use crate::input::{Key, Mods};
 use crate::keep::{Keeper, Recovery};
 use crate::lifecycle::{Holding, Picture, Rest, Return, TabState, HELD, STEP, SWEEP, SWEEPS, TEND, TEND_TOLD};
 use crate::moving::{Moving, Sight};
-use crate::page::{PageId, Inbox, LayoutInfo, PageEvent, PageHandle, PageMemory, Shared, Waker};
+use crate::page::{only_last_navigations, PageId, Inbox, LayoutInfo, PageEvent, PageHandle, PageMemory, Shared, Waker};
 use crate::raster::{self, Job, Raster};
 use crate::recover::{Saved, SavedTab, Wake};
 use crate::scene::{MovingLayer, Scene, Spot};
@@ -1968,8 +1968,9 @@ impl Browser {
         }
         // Before the inbox, so that all events of these commands are in it.
         let done = self.shown().map(|s| (s.page.id, s.page.done()));
-        let events: VecDeque<_> =
+        let mut events: VecDeque<_> =
             std::mem::take(&mut *self.inbox.lock().unwrap_or_else(|e| e.into_inner()));
+        only_last_navigations(&mut events);
         for (id, event) in events {
             let of = |t: &Tab| {
                 t.shown.as_ref().is_some_and(|s| s.page.id == id)
