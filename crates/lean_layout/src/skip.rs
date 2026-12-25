@@ -93,7 +93,8 @@ pub fn layout_near(
         on: any,
         ..Default::default()
     };
-    let mut page = crate::lay_out(doc, styles, fonts, images, viewport, any, skips).0;
+    let before = Default::default();
+    let mut page = crate::lay_out(doc, styles, fonts, images, viewport, any, skips, before).0;
     page.show_near(doc, styles, fonts, images, near, relevant);
     page
 }

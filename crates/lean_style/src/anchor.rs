@@ -1004,13 +1004,14 @@ impl StyleMap {
 
 impl ComputedStyle {
     /// Whether anything in the style is about an anchor of the box itself, or
-    /// about other places for it.
+    /// about whether it fits where it is.
     pub fn asks_anchors(&self) -> bool {
         let (r, x) = (&*self.rare, self.extra());
         r.justify_self == Align::AnchorCenter
             || r.align_self == Align::AnchorCenter
             || !x.position_area.is_none()
             || !x.position_try_fallbacks.is_empty()
+            || x.position_visibility.needs_room()
             || self.has_anchor_functions()
     }
 }

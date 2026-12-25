@@ -44,6 +44,7 @@ mod engine;
 mod finish;
 mod flex;
 mod flow;
+mod follow;
 mod fragments;
 #[cfg(test)]
 mod grid_tests;
@@ -331,6 +332,10 @@ pub struct LayoutResult {
     pub(crate) shown: build::Shown,
     /// Scroll offsets of elements, by arena index.
     pub(crate) scrolled: HashMap<u32, Point>,
+    /// That of the page, as far as anybody told.
+    pub(crate) page_scroll: Point,
+    /// Something has to go to another place, see `follow.rs`.
+    pub(crate) stale: bool,
     /// Built by the first update.
     pub(crate) index: Option<Box<update::Index>>,
     pub(crate) rebuilt: Option<&'static str>,
@@ -356,7 +361,8 @@ pub fn layout_document(
     viewport: Size,
 ) -> LayoutResult {
     let skips = Default::default();
-    lay_out(doc, styles, fonts, images, viewport, false, skips).0
+    let before = Default::default();
+    lay_out(doc, styles, fonts, images, viewport, false, skips, before).0
 }
 
 /// A size that can be computed with.
@@ -369,7 +375,9 @@ fn clean(viewport: Size) -> Size {
 }
 
 /// [`layout_document`]; if there will be updates, what it found out about the
-/// boxes is worth keeping.
+/// boxes is worth keeping. `before` is how the page was before that, for one
+/// that has anchors.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn lay_out(
     doc: &Document,
     styles: &StyleMap,
@@ -378,6 +386,7 @@ pub(crate) fn lay_out(
     viewport: Size,
     keep: bool,
     skips: skip::Skips,
+    before: follow::Before,
 ) -> (LayoutResult, engine::Memory) {
     let zoomed = styles.zoomed(doc);
     let styles = zoomed.as_ref().unwrap_or(styles);
@@ -404,11 +413,14 @@ pub(crate) fn lay_out(
         std::mem::take(&mut engine.memory)
     };
     if anchored {
-        memory = anchor::settle(&mut page, doc, fonts, memory);
+        memory = anchor::settle(&mut page, doc, fonts, memory, &before);
     }
+    (page.scrolled, page.page_scroll) = (before.scrolled, before.page);
     page.content = finish::finish(&mut page.tree, &page.styles, page.viewport, false);
     page.complete(false);
     page.tree.shrink();
+    // Now it is known how far everything can be scrolled.
+    page.follow(false);
     (page, memory)
 }
 
@@ -440,6 +452,8 @@ pub(crate) fn build_boxes(
         derived: built.derived,
         shown: built.shown,
         scrolled: HashMap::new(),
+        page_scroll: Point::new(0.0, 0.0),
+        stale: false,
         index: None,
         rebuilt: None,
         flat: styles.is_flat(),
@@ -711,12 +725,20 @@ impl LayoutResult {
         if !zoomed && !self.tree.anchored && !all.map.has_anchors() {
             return None;
         }
-        if self.pending.take().is_none() && changes.is_empty() && size == self.viewport {
+        let done = self.pending.take().is_none() && changes.is_empty();
+        if done && size == self.viewport && !self.stale {
             return Some(Updated::Nothing);
         }
-        let page = layout_document(all.doc, all.map, all.fonts, all.images, size);
-        let scrolled = std::mem::replace(self, page);
-        self.scrolled = scrolled.scrolled;
+        let before = follow::Before {
+            scrolled: std::mem::take(&mut self.scrolled),
+            page: self.page_scroll,
+            picks: std::mem::take(&mut self.tree.ties.picks),
+        };
+        let skips = Default::default();
+        let page = lay_out(
+            all.doc, all.map, all.fonts, all.images, size, false, skips, before,
+        );
+        *self = page.0;
         self.rebuilt = Some(if zoomed { "zoom" } else { "anchors" });
         Some(Updated::Rebuilt)
     }

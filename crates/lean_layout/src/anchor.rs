@@ -9,13 +9,14 @@
 //! A box with `position-try-fallbacks` is laid out in one place after the other
 //! until it fits.
 //!
-//! Scrolling and `position-visibility` are not known here.
+//! Anchors are where they are seen when the layout happens, as far as things
+//! were scrolled by then. What goes on after that is in `follow.rs`.
 
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use lean_dom::{Document, NodeId};
-use lean_paint::{FontContext, Rect};
+use lean_paint::{FontContext, Point, Rect};
 use lean_style::{
     Align, AnchorFn, AnchorPart, AnchorRoom, AnchorScope, AnchorSide, AnchorSize, AreaSpan,
     BoxStyle, ComputedStyle, LengthOrAuto, LengthPercentage, Lines, Position, PositionAnchor,
@@ -25,6 +26,7 @@ use lean_style::{
 use crate::abs::Area;
 use crate::boxes::*;
 use crate::engine::{finite, Engine, Memory};
+use crate::follow::{Before, Chain, Link, Pick, Tie, LINKS};
 use crate::turn::{map_style, Turn};
 use crate::LayoutResult;
 
@@ -58,8 +60,9 @@ pub fn settle(
     doc: &Document,
     fonts: &FontContext,
     mut memory: Memory,
+    before: &Before,
 ) -> Memory {
-    let mut plan = Plan::new(doc, &page.tree, &page.styles);
+    let mut plan = Plan::new(doc, &page.tree, &page.styles, before);
     let mut round = Round::default();
     let mut dropped = Vec::new();
     loop {
@@ -74,8 +77,7 @@ pub fn settle(
             );
             en.memory = memory;
             for (i, tries) in std::mem::take(&mut round.boxes) {
-                let unused = place(&mut en, i, tries);
-                dropped.extend(unused);
+                plan.follows[i] = place(&mut en, i, tries, &mut dropped);
                 plan.state[i] = State::Placed;
             }
             let next = plan.next(&en);
@@ -88,6 +90,7 @@ pub fn settle(
         }
         round = next;
         if round.boxes.is_empty() {
+            page.tree.ties.movers.sort_unstable();
             return memory;
         }
         for t in round.boxes.iter_mut().flat_map(|b| &mut b.1) {
@@ -97,14 +100,16 @@ pub fn settle(
     }
 }
 
-/// Lays out a box where it fits, or else in the first of these places. Returns
-/// the numbers of the styles for the others.
-fn place(en: &mut Engine, i: usize, tries: Vec<Try>) -> Vec<u32> {
+/// Lays out a box where it fits, or else in the first of these places. The
+/// numbers of the styles for the others go to `dropped`. Returns where the box
+/// is in [`Ties::follows`](crate::follow::Ties::follows).
+fn place(en: &mut Engine, i: usize, mut tries: Vec<Try>, dropped: &mut Vec<u32>) -> u32 {
     let id = en.t.abs[i].id;
     if tries.is_empty() {
         en.layout_out(i);
-        return Vec::new();
+        return NONE;
     }
+    let style = en.styles[en.t.b(id).style as usize].clone();
     let at = (en.t.b(id).x, en.t.b(id).y);
     let mut lay_out = |t: &Try, again: bool| {
         if again {
@@ -130,8 +135,19 @@ fn place(en: &mut Engine, i: usize, tries: Vec<Try>) -> Vec<u32> {
         lay_out(&tries[0], true);
         0
     });
-    let unused = tries.iter().enumerate().filter(|t| t.0 != good);
-    unused.map(|t| t.1.number).collect()
+    let several = tries.len() > 1;
+    let t = tries.swap_remove(good);
+    dropped.extend(tries.iter().map(|t| t.number));
+    let node = en.t.b(id).node;
+    if t.place != 0 && node != 0 {
+        en.t.ties.picks.push(Pick {
+            node,
+            style,
+            place: t.place,
+        });
+    }
+    let margins = en.margins(id, t.room.width);
+    en.t.ties.add(id, t.tie, margins, several)
 }
 
 /// Boxes that can be laid out next.
@@ -152,6 +168,11 @@ struct Try {
     room: Rect,
     /// The insets from that, with `auto` as zero: top, right, bottom, left.
     insets: [f32; 4],
+    /// Which one it is: 0 is that without any `position-try-fallbacks`.
+    place: u8,
+    tie: Tie,
+    /// How far the containing block is scrolled, in the space of the box.
+    scroll: Point,
 }
 
 impl Try {
@@ -164,17 +185,32 @@ impl Try {
             r.bottom() - (b.y + b.h + m[BOTTOM]),
             b.x - m[LEFT] - r.x,
         ];
-        // Not for what rounding makes of it.
-        let inside = |(edge, inset): (f32, f32)| edge - inset >= -0.02;
-        edges.into_iter().zip(self.insets).all(inside)
+        // Not for what rounding makes of it. The other sides do not depend on
+        // the anchor.
+        let tied = edges.into_iter().zip(self.insets).zip(self.tie.limits);
+        let inside =
+            |((edge, inset), limit): ((f32, f32), f32)| limit.is_finite() || edge - inset >= -0.02;
+        let edges = [
+            b.y - m[TOP],
+            b.x + b.w + m[RIGHT],
+            b.y + b.h + m[BOTTOM],
+            b.x - m[LEFT],
+        ];
+        tied.into_iter().all(inside) && self.tie.holds(edges, self.scroll)
     }
 
     /// How much there is between the insets, for `position-try-order`.
     fn size(&self, order: PositionTryOrder, container: Lines, turn: Turn) -> f32 {
         let [top, right, bottom, left] = self.insets;
+        // What is seen of the containing block counts.
+        let by = |side: usize, v: f32| match self.tie.limits[side].is_finite() {
+            true => v,
+            false => 0.0,
+        };
+        let (x, y) = (self.scroll.x, self.scroll.y);
         let (w, h) = (
-            self.room.width - left - right,
-            self.room.height - top - bottom,
+            self.room.width - left - right + by(RIGHT, x) - by(LEFT, x),
+            self.room.height - top - bottom + by(BOTTOM, y) - by(TOP, y),
         );
         let (w, h) = if turn == Turn::None { (w, h) } else { (h, w) };
         let across = container.is_horizontal();
@@ -258,6 +294,13 @@ const EARLY: u64 = 0;
 const NEVER: u64 = u64::MAX;
 
 struct Plan<'d> {
+    before: &'d Before,
+    picks: HashMap<u32, &'d Pick>,
+    /// Where boxes that were placed are in `Ties::follows`, by their places in
+    /// `Tree::abs`.
+    follows: Vec<u32>,
+    /// What is between an anchor and a containing block.
+    chains: HashMap<(u32, u32), Rc<Chain>>,
     /// If there are shadow trees.
     doc: Option<&'d Document>,
     trees: HashMap<NodeId, u32>,
@@ -287,8 +330,12 @@ struct Plan<'d> {
 }
 
 impl<'d> Plan<'d> {
-    fn new(doc: &'d Document, t: &Tree, styles: &[Rc<ComputedStyle>]) -> Self {
+    fn new(doc: &'d Document, t: &Tree, styles: &[Rc<ComputedStyle>], before: &'d Before) -> Self {
         let mut plan = Plan {
+            before,
+            picks: before.picks.iter().map(|p| (p.node, p)).collect(),
+            follows: vec![NONE; t.abs.len()],
+            chains: HashMap::new(),
             doc: Some(doc).filter(|d| d.has_shadow_roots()),
             trees: HashMap::new(),
             places: vec![NOWHERE; t.boxes.len()],
@@ -704,7 +751,7 @@ impl<'d> Plan<'d> {
         let turn = Turn::around(st);
         let options = x.position_try_fallbacks.iter().enumerate();
         for (k, option) in options.take(MAX_TRY_PLACES) {
-            let one = match option {
+            let mut one = match option {
                 TryOption::Area(area) => {
                     let mut st = st.clone();
                     let r = Rc::make_mut(&mut st.rare);
@@ -723,13 +770,58 @@ impl<'d> Plan<'d> {
                     self.option(en, i, last, &with_place(st, place), flip)?
                 }
             };
+            one.place = k as u8 + 1;
             all.push(one);
         }
         if x.position_try_order != PositionTryOrder::Normal {
             let size = |t: &Try| t.size(x.position_try_order, container, turn);
             all[1..].sort_by(|a, b| size(b).total_cmp(&size(a)));
         }
+        // Where it is already it stays as long as it fits.
+        let own = en.t.b(en.t.abs[i].id);
+        let same = |p: &&&Pick| Rc::ptr_eq(&p.style, &en.styles[own.style as usize]);
+        if let Some(pick) = self.picks.get(&own.node).filter(same) {
+            if let Some(k) = all.iter().position(|t| t.place == pick.place) {
+                all[..=k].rotate_right(1);
+            }
+        }
         Some(all)
+    }
+
+    /// What there is between the anchor `a` and `holder`.
+    fn chain(&mut self, en: &Engine, a: u32, holder: u32) -> Rc<Chain> {
+        if let Some(chain) = self.chains.get(&(a, holder)) {
+            return chain.clone();
+        }
+        let mut chain = Chain::new();
+        let mut at = a;
+        while at != NONE && at != holder && chain.links.len() < LINKS && self.spend(1) {
+            let k = self.places[at as usize].out;
+            let out = k != NONE && en.t.abs[k as usize].id == at;
+            let next = match out {
+                true => self.holder(en, k as usize),
+                false => en.t.b(at).parent,
+            };
+            if out {
+                let follow = self.follows[k as usize];
+                if follow != NONE {
+                    chain.links.push(Link { id: at, follow });
+                }
+                if next == NONE && en.st(at).layout.position == Position::Fixed {
+                    chain.pin();
+                }
+            }
+            at = next;
+            if at != NONE && at != holder && en.t.b(at).has(CLIP) {
+                chain.pass(at, en.st(at));
+            }
+        }
+        let chain = Rc::new(chain);
+        if self.chains.len() < KNOWN && self.entries < ENTRIES {
+            self.entries += chain.links.len();
+            self.chains.insert((a, holder), chain.clone());
+        }
+        chain
     }
 
     /// Finds out where the box `i` goes with this style, turned around by
@@ -758,12 +850,37 @@ impl<'d> Plan<'d> {
             }
             there.then(|| en.in_frame(a, frame, holder))
         };
-        let usual = self.usual(en, i, st);
-        let usual = placed(self, usual);
+        let main = self.usual(en, i, st);
+        let usual = placed(self, main);
+        let main = main.filter(|_| usual.is_some());
+        let chain = match main {
+            Some(a) => self.chain(en, a, holder),
+            None => Rc::new(Chain::new()),
+        };
+        // The page moves only one of them.
+        let pinned = holder == NONE && st.layout.position == Position::Fixed;
+        let page = match (pinned, chain.pinned) {
+            _ if holder != NONE || main.is_none() => 0.0,
+            (true, false) => -1.0,
+            (false, true) => 1.0,
+            _ => 0.0,
+        };
+        let before = self.before;
+        let scroll = |id: u32| before.scroll(en.t.b(id).node);
+        let then = chain.drift(page, before.page, scroll);
+        let still = usual;
         let mut area = en.area_of(id);
         let turn = Turn::around(st);
         let container = lines(en.st(if holder == NONE { 0 } else { holder }));
         let own = lines(st);
+        // Where it is seen.
+        let by = turn.back().apply(then);
+        let seen = |r: Rect| Rect::new(r.x + by.x, r.y + by.y, r.width, r.height);
+        let usual = usual.map(seen);
+        // Sides that are where the anchor is, before the flip, and axes in
+        // which the box follows that, after it.
+        let mut tied = [false; 4];
+        let mut axes = [false; 2];
 
         let mut spans = None;
         if let (Some(r), Some(all)) = (usual, st.extra().position_area.spans(container, own)) {
@@ -778,6 +895,7 @@ impl<'d> Plan<'d> {
             };
             area.narrow(&r, [span(flip.back(LEFT)), span(flip.back(TOP))]);
             spans = Some([span(LEFT), span(TOP)]);
+            axes = [true; 2];
         }
         let real = area.room();
         let room = flip.unturned(&real, &real);
@@ -795,15 +913,41 @@ impl<'d> Plan<'d> {
         };
         let had = self.left;
         let mut left = had;
+        let mut asks = false;
         let mut new = st.with_anchors(Some(basis), &mut left, &mut |property, f| {
-            let r = match &f.name {
+            let side = match property {
+                PropertyId::Top => Some(TOP),
+                PropertyId::Right => Some(RIGHT),
+                PropertyId::Bottom => Some(BOTTOM),
+                PropertyId::Left => Some(LEFT),
+                _ => None,
+            };
+            let axis = side.map(|s| 1 - flip.0[s] % 2);
+            let (mut r, follows) = match &f.name {
                 Some(name) => {
                     let a = self.named(en, i, name);
-                    flip.unturned(&placed(self, a)?, &real)
+                    let r = placed(self, a)?;
+                    // It counts as if it was not scrolled unless it is moved
+                    // by the same as the usual one.
+                    let with = main.zip(a).zip(axis).is_some_and(|((main, a), axis)| {
+                        a == main || self.chain(en, a, holder).near[axis] == chain.near[axis]
+                    });
+                    (r, with)
                 }
-                None => usual?,
+                None => {
+                    asks = true;
+                    (still?, true)
+                }
             };
-            look.answer(property, f, &r)
+            if let Some(axis) = axis.filter(|_| follows) {
+                r = seen(r);
+                axes[axis] = true;
+            }
+            let answer = look.answer(property, f, &flip.unturned(&r, &real));
+            if let (Some(side), Some(_)) = (side, answer) {
+                tied[side] = true;
+            }
+            answer
         });
         self.spend(had - left);
         if waits != NONE {
@@ -824,10 +968,20 @@ impl<'d> Plan<'d> {
                 }
             }
         }
+        asks |= align.contains(&Align::AnchorCenter) || !st.extra().position_area.is_none();
+        let swaps = usize::from(flip.swaps());
+        for (axis, a) in align.iter().enumerate() {
+            axes[axis ^ swaps] |= usual.is_some() && *a == Align::AnchorCenter;
+        }
+        for (span, [low, high]) in spans.iter().flatten().zip([[LEFT, RIGHT], [TOP, BOTTOM]]) {
+            let is = |free: [AreaSpan; 2]| *span == AreaSpan::All || free.contains(span);
+            tied[low] |= !is([AreaSpan::Start, AreaSpan::ToStart]);
+            tied[high] |= !is([AreaSpan::End, AreaSpan::ToEnd]);
+        }
         let zero = LengthOrAuto::Length(LengthPercentage::ZERO);
-        let tied = |a: Align| usual.is_some() && (spans.is_some() || a == Align::AnchorCenter);
-        let tied = align.map(tied);
-        if tied != [false; 2] {
+        let held = |a: Align| usual.is_some() && (spans.is_some() || a == Align::AnchorCenter);
+        let held = align.map(held);
+        if held != [false; 2] {
             let l = Rc::make_mut(&mut new.layout);
             // Automatic margins would take the room that it is aligned in.
             let sides = [
@@ -836,9 +990,9 @@ impl<'d> Plan<'d> {
                 [&mut l.left, &mut l.right],
                 [&mut l.top, &mut l.bottom],
             ];
-            for (tied, sides) in tied.iter().chain(&tied).zip(sides) {
+            for (held, sides) in held.iter().chain(&held).zip(sides) {
                 for v in sides {
-                    if *tied && *v == LengthOrAuto::Auto {
+                    if *held && *v == LengthOrAuto::Auto {
                         *v = zero.clone();
                     }
                 }
@@ -885,12 +1039,44 @@ impl<'d> Plan<'d> {
             let r = Rc::make_mut(&mut new.rare);
             [r.justify_self, r.align_self] = align;
         }
+        let insets: [f32; 4] = std::array::from_fn(|side| insets[flip.back(side)]);
+        let edges = [
+            (real.y + insets[TOP], f32::NEG_INFINITY),
+            (real.right() - insets[RIGHT], f32::INFINITY),
+            (real.bottom() - insets[BOTTOM], f32::INFINITY),
+            (real.x + insets[LEFT], f32::NEG_INFINITY),
+        ];
+        let limits = std::array::from_fn(|side| match tied[flip.back(side)] {
+            true => edges[side].1,
+            false => edges[side].0,
+        });
+        let scroll = match holder {
+            NONE if pinned => Point::new(0.0, 0.0),
+            NONE => before.page,
+            h if en.t.b(h).has(CLIP) => scroll(h),
+            _ => Point::new(0.0, 0.0),
+        };
+        let visibility = st.extra().position_visibility;
         Some(Try {
             style: Rc::new(new),
             number: 0,
             area: spans.is_some().then_some(area),
             room: real,
-            insets: std::array::from_fn(|side| insets[flip.back(side)]),
+            insets,
+            place: 0,
+            tie: Tie {
+                anchor: main.unwrap_or(NONE),
+                chain,
+                holder,
+                pinned,
+                page,
+                axes,
+                limits,
+                then,
+                lost: asks && main.is_none() && visibility.needs_valid_anchor(),
+                visibility,
+            },
+            scroll: turn.back().apply(scroll),
         })
     }
 }

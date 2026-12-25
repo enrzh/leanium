@@ -1,5 +1,6 @@
 //! Tests of anchor positioning.
 
+use lean_paint::{Point, Rect};
 use lean_style::StyleChange;
 
 use crate::boxes::{Kind, NONE};
@@ -356,6 +357,7 @@ const ANCHORS: &[&str] = &[
     "position-try-fallbacks:flip-start flip-x,top left,flip-inline",
     "position-try:most-height flip-start,right",
     "position-try-fallbacks:--t,--t flip-start",
+    "position-visibility:no-overflow anchor-valid;overflow:hidden;height:9px",
     "anchor-name:--a",
     "anchor-name:--a,--b",
     "anchor-name:--b",
@@ -552,6 +554,234 @@ fn rules_for_places_to_try() {
         "left:-5px;right:0;position-try-fallbacks:--none,--none flip-x",
     );
     at(&p, "b", [-5.0, 0.0, 10.0, 10.0]);
+}
+
+fn node(p: &Live, id: &str) -> lean_dom::NodeId {
+    let named = |n: &lean_dom::NodeId| p.doc.attr_by_name(*n, "id") == Some(id);
+    p.doc.descendants(p.doc.root()).find(named).unwrap()
+}
+
+/// The corner of the box of an element, with nothing around it scrolled.
+fn corner(p: &Live, id: &str) -> [f32; 2] {
+    let r = p.page.node_rect(node(p, id)).unwrap();
+    [r.x, r.y]
+}
+
+fn scroll(p: &mut Live, id: &str, x: f32, y: f32) {
+    let node = node(p, id);
+    p.page.scroll_to(node, Point::new(x, y));
+}
+
+/// A box of 200 x 200 that scrolls, with an anchor of 40 x 20 at 0, 100.
+const SCROLLER: &str = "<!DOCTYPE html><body style='margin:0'>\
+     <div id=s style='overflow:scroll;width:200px;height:200px'>\
+     <div style='width:900px;height:100px'></div>\
+     <div id=a style='anchor-name:--a;width:40px;height:20px'></div>\
+     <div style='height:900px'></div></div>";
+
+const TIED: &str = "position-anchor:--a;width:10px;height:10px;position:absolute";
+
+#[test]
+fn boxes_follow_anchors_that_are_scrolled() {
+    let mut p = Live::new(&format!(
+        "{SCROLLER}\
+         <div id=b style='{TIED};left:anchor(right);top:anchor(bottom);anchor-name:--b'></div>\
+         <div id=c style='position:fixed;top:anchor(--a bottom);left:7px;width:1px;\
+         height:1px'></div>\
+         <div id=d style='{TIED};left:anchor(right);top:3px'></div>\
+         <div id=e style='{TIED};position-anchor:--b;position-area:bottom right'></div>\
+         <div id=f style='{TIED};top:0;left:0;right:0;justify-self:anchor-center'></div>"
+    ));
+    let all = |p: &Live| ["b", "c", "d", "e", "f"].map(|id| corner(p, id));
+    let still = [[40.0, 120.0], [7.0, 120.0], [40.0, 3.0], [50.0, 130.0]];
+    assert_eq!(all(&p)[..4], still);
+    let middle = corner(&p, "f");
+    scroll(&mut p, "s", 30.0, 50.0);
+    // Only those that have a usual anchor, and only where they are about it.
+    let moved = [[10.0, 70.0], [7.0, 120.0], [10.0, 3.0], [20.0, 80.0]];
+    assert_eq!(all(&p)[..4], moved);
+    assert_eq!(corner(&p, "f"), [middle[0] - 30.0, 0.0]);
+    assert!(!p.page.wants_update());
+    // The next layout puts them at the same places.
+    let change = |p: &mut Live| {
+        let c = node(p, "c");
+        p.change(|doc| {
+            let change = StyleChange::attribute(doc, c, "class");
+            doc.set_attr(c, "class", "x").unwrap();
+            vec![change, StyleChange::inserted(c)]
+        })
+    };
+    assert_eq!(change(&mut p), Updated::Rebuilt);
+    assert_eq!(all(&p)[..4], moved);
+    assert_eq!(p.difference(), None);
+    // No further than there is.
+    scroll(&mut p, "s", 0.0, 1e30);
+    let end = p.page.scroll_boxes()[0].offset.y;
+    assert_eq!(corner(&p, "b"), [40.0, 120.0 - end]);
+    scroll(&mut p, "s", f32::NAN, 0.0);
+    scroll(&mut p, "s", 0.0, 0.0);
+    assert_eq!(all(&p)[..4], still);
+}
+
+#[test]
+fn boxes_follow_anchors_on_the_page() {
+    let mut p = Live::new(&format!(
+        "<!DOCTYPE html><body style='margin:0;height:3000px'>\
+         <div style='height:100px'></div>\
+         <div style='anchor-name:--a;width:40px;height:20px'></div>\
+         <div style='anchor-name:--f;position:fixed;top:9px;left:0;width:1px;height:1px'></div>\
+         <div id=b style='{TIED};position:fixed;position-area:right'></div>\
+         <div id=c style='{TIED};left:0;top:anchor(bottom)'></div>\
+         <div id=d style='{TIED};position-anchor:--f;left:0;top:anchor(bottom)'></div>"
+    ));
+    let all = |p: &Live| ["b", "c", "d"].map(|id| corner(p, id)[1]);
+    assert_eq!(all(&p), [105.0, 120.0, 10.0]);
+    assert!(p.page.scroll_page(Point::new(0.0, 60.0)));
+    assert_eq!(all(&p), [45.0, 120.0, 70.0]);
+    assert!(!p.page.scroll_page(Point::new(0.0, 60.0)));
+    let b = node(&p, "b");
+    p.change(|doc| {
+        let change = StyleChange::attribute(doc, b, "class");
+        doc.set_attr(b, "class", "x").unwrap();
+        vec![change, StyleChange::inserted(b)]
+    });
+    assert_eq!(all(&p), [45.0, 120.0, 70.0]);
+    assert_eq!(p.difference(), None);
+}
+
+#[test]
+fn other_places_after_scrolling() {
+    let mut p = Live::new(&format!(
+        "{}<div id=b style='{TIED};left:anchor(left);bottom:anchor(top);\
+         position-try-fallbacks:flip-block'></div>\
+         <div id=c style='{TIED};left:anchor(left);bottom:anchor(top);\
+         position-try-fallbacks:flip-inline'></div></div>",
+        SCROLLER.replacen(
+            "<div id=s",
+            "<div style='position:relative;width:200px'><div id=s",
+            1
+        )
+    ));
+    let y = |p: &Live| corner(p, "b")[1];
+    let update = |p: &mut Live| p.change(|_| Vec::new());
+    assert_eq!(y(&p), 90.0);
+    scroll(&mut p, "s", 0.0, 90.0);
+    assert_eq!((y(&p), p.page.wants_update()), (0.0, false));
+    assert_eq!(update(&mut p), Updated::Nothing);
+    scroll(&mut p, "s", 0.0, 95.0);
+    assert_eq!((y(&p), p.page.wants_update()), (-5.0, true));
+    assert_eq!(update(&mut p), Updated::Rebuilt);
+    assert_eq!((y(&p), p.page.wants_update()), (25.0, false));
+    assert_eq!(p.difference(), None);
+    // It stays there as long as it fits.
+    scroll(&mut p, "s", 0.0, 50.0);
+    assert_eq!((y(&p), p.page.wants_update()), (70.0, false));
+    // The other one fits nowhere, but that is not tried again and again.
+    scroll(&mut p, "s", 0.0, 400.0);
+    assert_eq!((y(&p), p.page.wants_update()), (-280.0, true));
+    update(&mut p);
+    assert!(!p.page.wants_update());
+    scroll(&mut p, "s", 0.0, 400.0);
+    assert!(!p.page.wants_update());
+}
+
+#[test]
+fn places_in_what_is_scrolled() {
+    // The containing block scrolls itself: what is seen of it counts.
+    let mut p = Live::new(&format!(
+        "{}<div id=b style='{TIED};left:0;top:anchor(bottom);\
+         position-try-fallbacks:flip-block'></div></div>",
+        SCROLLER
+            .replacen(
+                "<div id=s style='",
+                "<div id=s style='position:relative;",
+                1
+            )
+            .replacen("height:100px", "height:180px", 1)
+            .trim_end_matches("</div>")
+    ));
+    let y = |p: &Live| corner(p, "b")[1];
+    assert_eq!(y(&p), 170.0);
+    scroll(&mut p, "s", 0.0, 100.0);
+    assert_eq!((y(&p), p.page.wants_update()), (170.0, false));
+    scroll(&mut p, "s", 0.0, 175.0);
+    assert!(p.page.wants_update());
+    p.change(|_| Vec::new());
+    assert_eq!(y(&p), 200.0);
+    assert_eq!(p.difference(), None);
+}
+
+#[test]
+fn boxes_without_their_anchors_do_not_show() {
+    let mut p = Live::new(&format!(
+        "{SCROLLER}\
+         <div id=b style='{TIED};position-area:right'><p id=k style='position:absolute;\
+         z-index:1;left:0;top:0;margin:0;width:9px;height:60px'></p></div>\
+         <div id=c style='{TIED};position-area:right;position-visibility:always'></div>\
+         <div id=d style='{TIED};top:anchor(--a top);left:anchor(--b left, 90px);\
+         position-anchor:--none;position-visibility:anchor-valid'></div>\
+         <div id=e style='{TIED};top:anchor(top, 8px);position-anchor:--none;\
+         position-visibility:anchor-valid'></div>\
+         <div id=f style='{TIED};top:0;left:0;width:801px;\
+         position-visibility:no-overflow'></div>"
+    ));
+    let unseen = |p: &Live| {
+        let is = |id: &&str| p.page.is_unseen(node(p, id));
+        ["b", "c", "d", "e", "f"]
+            .into_iter()
+            .filter(is)
+            .collect::<String>()
+    };
+    let hit = |p: &Live| {
+        let view = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let at = Point::new(44.0, 20.0);
+        let hit = p.page.hit_test(&p.doc, &crate::tests::fonts(), view, at);
+        hit.map(|h| h.node)
+    };
+    assert_eq!(unseen(&p), "ef");
+    scroll(&mut p, "s", 0.0, 90.0);
+    assert_eq!(unseen(&p), "ef");
+    assert_eq!(corner(&p, "c"), [40.0, 15.0]);
+    assert_eq!(hit(&p), Some(node(&p, "k")));
+    scroll(&mut p, "s", 0.0, 121.0);
+    assert_eq!(unseen(&p), "bef");
+    // Nor does what is in them.
+    assert_ne!(hit(&p), Some(node(&p, "k")));
+    scroll(&mut p, "s", 0.0, 0.0);
+    assert_eq!(unseen(&p), "ef");
+}
+
+#[test]
+fn random_scrolling_with_anchors() {
+    let mut rng = Random(0x1b87_3593_cc9e_2d51);
+    let props: Vec<&str> = PROPS
+        .iter()
+        .chain(ANCHORS)
+        .chain(ANCHORS)
+        .copied()
+        .collect();
+    for round in 0..200 {
+        let body = random_html(&mut rng, &props, 30);
+        let html = format!("{SCROLLER}<div style='overflow:hidden;height:90px'>{body}</div>{body}");
+        let mut p = Live::new(&html);
+        for _ in 0..3 {
+            let mut far = || rng.below(300) as f32 - 50.0;
+            for s in p.page.scroll_boxes() {
+                p.page.scroll_to(s.node, Point::new(far(), far()));
+            }
+            p.page.scroll_page(Point::new(far(), far()));
+            for b in &p.page.tree.boxes {
+                assert!(b.x.is_finite() && b.y.is_finite(), "{round}: {html}");
+            }
+            let a = node(&p, "a");
+            p.change(|doc| {
+                let change = StyleChange::attribute(doc, a, "class");
+                doc.set_attr(a, "class", "x").unwrap();
+                vec![change, StyleChange::inserted(a)]
+            });
+            assert_eq!(p.difference(), None, "{round}: {html}");
+        }
+    }
 }
 
 /// None of these may take longer with the square of its size.

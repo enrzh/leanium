@@ -284,17 +284,21 @@ pub fn update(r: &mut LayoutResult, all: &Inputs, changes: &[Change], viewport: 
         }
         Err(why) => why,
     };
-    let scrolled = std::mem::take(&mut r.scrolled);
+    // These have no anchors, so nobody needs to know what was picked.
+    let before = crate::follow::Before {
+        scrolled: std::mem::take(&mut r.scrolled),
+        page: r.page_scroll,
+        ..Default::default()
+    };
     // A page that changes once will change again.
     let skips = std::mem::take(&mut r.tree.skips);
     let (page, memory) = lay_out(
-        all.doc, all.map, all.fonts, all.images, r.viewport, true, skips,
+        all.doc, all.map, all.fonts, all.images, r.viewport, true, skips, before,
     );
     *r = page;
     let mut index = Index::new(r, all.doc);
     index.keep(memory, r.tree.boxes.len());
     r.index = Some(Box::new(index));
-    r.scrolled = scrolled;
     r.rebuilt = Some(why);
     Updated::Rebuilt
 }
