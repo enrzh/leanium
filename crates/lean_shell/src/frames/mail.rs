@@ -159,6 +159,9 @@ pub(crate) struct Picture {
     pub assets: RasterAssets,
     /// The point of the list at the top left corner of the frame.
     pub at: Point,
+    /// If another process has the document, `list` is only a black box. This is a
+    /// white one: painted with both, the page shows what covers the frame.
+    pub white: Option<Arc<DisplayList>>,
 }
 
 #[derive(Default)]
@@ -183,6 +186,8 @@ struct Box_ {
     /// whether its thread still runs.
     asked: u64,
     asking: bool,
+    /// See [`Mailbox::far`].
+    far: Option<u32>,
     /// What became of it.
     answer: Option<Outcome>,
 }
@@ -314,6 +319,25 @@ impl Mailbox {
         Some(parcel)
     }
 
+    /// For the process of a far frame: what [`take`](Self::take) takes, one after
+    /// the other.
+    pub fn take_news(&self) -> Vec<News> {
+        std::mem::take(&mut self.lock().news)
+    }
+
+    /// The same for the picture, and whether there is nothing to see any more.
+    pub fn take_picture(&self) -> (Option<Picture>, bool) {
+        let taken = {
+            let mut s = self.lock();
+            (s.picture.take(), std::mem::take(&mut s.blank))
+        };
+        if taken.0.is_some() {
+            // It may paint the next one.
+            self.wake.notify_all();
+        }
+        taken
+    }
+
     /// The scrollbars in the frame, relative to it.
     pub fn bars(&self) -> Vec<Bar> {
         self.lock().bars.clone()
@@ -330,7 +354,19 @@ impl Mailbox {
         if s.ended { 0 } else { s.document }
     }
 
+    /// The number by which the browser knows the frame, if another process has its
+    /// document.
+    pub fn far(&self) -> Option<u32> {
+        let s = self.lock();
+        s.far.filter(|_| !s.ended)
+    }
+
     // ----- the frame -----
+
+    /// See [`far`](Self::far).
+    pub fn set_far(&self, number: Option<u32>) {
+        self.lock().far = number;
+    }
 
     /// Another document is there from now on, or none.
     pub fn set_document(&self, number: u64) {

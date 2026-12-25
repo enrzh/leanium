@@ -2,13 +2,15 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use lean_js::BroadcastGroup;
 
 use super::mail::{Inline, Mailbox, Wish};
 use crate::script_host::Bell;
 use crate::session::Navigation;
+
+mod mirror;
 
 /// Letters that a document has not read yet, and their bytes.
 const MAX_LETTERS: usize = 2000;
@@ -64,6 +66,8 @@ struct Member {
     /// by its own document and one by others: which of them counts depends on
     /// whether that document is still there then.
     wishes: Vec<Wish>,
+    /// See [`Group::number`].
+    number: Option<u32>,
 }
 
 impl Member {
@@ -149,13 +153,15 @@ pub(crate) struct Group {
     /// The channels of third parties.
     pub strangers: BroadcastGroup,
     clock: AtomicU64,
+    /// If the page is in another process.
+    mirror: OnceLock<mirror::Mirror>,
 }
 
 impl Default for Group {
     fn default() -> Self {
         let mut tree = Tree::default();
         tree.members.insert(TOP, Member::default());
-        Group { tree: Mutex::new(tree), strangers: BroadcastGroup::default(), clock: AtomicU64::new(1) }
+        Group { tree: Mutex::new(tree), strangers: BroadcastGroup::default(), clock: AtomicU64::new(1), mirror: OnceLock::new() }
     }
 }
 
@@ -360,6 +366,13 @@ impl Group {
 
     /// Puts a letter into the box of `to`. Returns whether there was room.
     pub fn post(&self, to: u32, letter: Letter) -> bool {
+        let letter = match self.mirror.get() {
+            Some(mirror) => match mirror.pass(to, letter) {
+                Ok(sent) => return sent,
+                Err(letter) => letter,
+            },
+            None => letter,
+        };
         {
             let mut tree = self.lock();
             // Nobody reads those to a frame without a document.

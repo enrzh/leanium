@@ -132,6 +132,18 @@ impl PageSession<'_> {
         Some(Rect::new(area.x - dx, area.y - dy, area.width, area.height))
     }
 
+    /// The frames of this document that other processes show, by the numbers that the
+    /// browser has given them, and where they are on the page. Boxes that are fixed
+    /// are where the top of the page has them.
+    pub fn far_frames(&self) -> Vec<(u32, Rect)> {
+        let far = self.services.borrow().frames.far();
+        let place = |(node, number)| {
+            let (rect, _) = self.rect_of(node)?;
+            Some((number, content_box(rect, self.view.borrow().styles.as_ref()?.get(node)?)))
+        };
+        far.into_iter().filter_map(place).filter(|(_, r)| r.width >= 1.0 && r.height >= 1.0).collect()
+    }
+
     /// Tells the frames where they are. The layout must be up to date.
     pub(super) fn place_frames(&mut self) {
         if self.services.borrow().frames.is_empty() || self.view.borrow().layout.is_none() {

@@ -4,7 +4,13 @@
 //! **A document of another site never gets into the process.** The browser
 //! fetches it as any other, sees where the redirects have led, and hands it
 //! over only if that is the site of the page. Such a frame has to live in a
-//! process of its own, which does not exist yet; until then it stays empty.
+//! process of its own: who has set [`Documents::give_away`] gets the document, and
+//! the page a number for the frame, which is the same whatever became of it.
+//! Without that, the frame stays empty.
+//!
+//! In the process of such a far frame the document around it is not among the
+//! others. It is known here all the same ([`Documents::embed`]), so that the frame
+//! can go elsewhere under the rules of the page that it is in.
 //!
 //! The page process names documents by numbers. That only chooses among those
 //! it has anyway: each process has a list of its own. What a document sets with
@@ -13,9 +19,9 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use lean_ipc::frame_want::{Framed, Shown, FIRST, UNKNOWN};
+use lean_ipc::frame_want::{Framed, Shown, EMBEDDER, FAR, FIRST, UNKNOWN};
 use lean_ipc::still::MAX_DOCUMENT;
 use lean_ipc::want::{Got, Meta, Want, MAX_HEAD, MAX_HEADER, MAX_HEADERS};
 use lean_net::CancelHandle;
@@ -26,7 +32,7 @@ use super::judge::Judge;
 use super::navigate::{Confinement, Initiator};
 use super::origin::Origin;
 use super::page::PageSecurity;
-use crate::session::{Arrived, FormBody, Navigation, Reply, SessionOptions};
+use crate::session::{Arrived, FormBody, Navigation, Reply, SessionOptions, Whole};
 
 /// Documents that are kept. The page does not say which of them are gone, so
 /// the oldest go, but for that of the tab.
@@ -39,6 +45,53 @@ pub struct Documents {
     all: Mutex<All>,
     /// It was said that a frame stays empty.
     said: AtomicBool,
+    away: OnceLock<Box<dyn Fn(Away) -> Option<u32> + Send + Sync>>,
+}
+
+/// The document around a far frame, and what that takes away from it.
+#[derive(Clone)]
+pub struct Embedder {
+    judge: Judge,
+    sandbox: Vec<String>,
+}
+
+/// A document of another site than the process that has asked for it.
+pub struct Away {
+    /// The far frame that goes on to it, by the number in its process. `None` for a
+    /// frame that was in the process of the page around it.
+    pub from: Option<u32>,
+    /// What is around the frame.
+    pub around: Embedder,
+    /// The document, or why there is none.
+    pub landed: Result<Landed, String>,
+    /// The origin that the page around it may know, empty for one like no other.
+    pub origin: String,
+}
+
+/// A document of another site that has arrived.
+pub struct Landed {
+    /// How it is judged.
+    pub judge: Judge,
+    /// What the process gets that shows it.
+    pub whole: Whole,
+    /// What sandboxes allow it.
+    pub sandbox: Vec<String>,
+    /// Its `document.referrer`.
+    pub referrer: String,
+}
+
+impl Landed {
+    /// What the process with the page is sent of it if it is of that site after all.
+    /// `document` is its number there.
+    pub fn into_got(self, document: u32) -> (Got, Vec<u8>) {
+        let length = u32::try_from(self.whole.bytes.len()).unwrap_or(u32::MAX);
+        got_of(self.whole, self.referrer, document, length)
+    }
+}
+
+fn got_of(whole: Whole, referrer: String, document: u32, length: u32) -> (Got, Vec<u8>) {
+    let shown = Some(Shown { document, kind: whole.kind, referrer });
+    (Got { status: 200, headers: whole.headers, final_url: whole.url, charset: whole.charset, length, shown, ..Got::default() }, whole.bytes)
 }
 
 struct All {
@@ -47,6 +100,8 @@ struct All {
     /// Those of frames, and the last number that was given to one.
     framed: BTreeMap<u32, Arc<Judge>>,
     last: u32,
+    /// What is around the far frames in the process, by the numbers of these.
+    around: BTreeMap<u32, Embedder>,
 }
 
 impl Documents {
@@ -54,8 +109,8 @@ impl Documents {
     pub fn new(first: Judge) -> Documents {
         // By the address: a sandbox takes the origin away, not the site.
         let home = Origin::of(first.security.url());
-        let all = All { first: Arc::new(first), framed: BTreeMap::new(), last: FIRST };
-        Documents { home, all: Mutex::new(all), said: AtomicBool::new(false) }
+        let all = All { first: Arc::new(first), framed: BTreeMap::new(), last: FIRST, around: BTreeMap::new() };
+        Documents { home, all: Mutex::new(all), said: AtomicBool::new(false), away: OnceLock::new() }
     }
 
     fn lock(&self) -> MutexGuard<'_, All> {
@@ -85,10 +140,32 @@ impl Documents {
         }
     }
 
+    /// Documents of other sites go to `away`, which may wait. It returns the number of
+    /// the frame, or `None` if that has to stay empty.
+    pub fn give_away(&self, away: impl Fn(Away) -> Option<u32> + Send + Sync + 'static) {
+        // The first one stays.
+        let _ = self.away.set(Box::new(away));
+    }
+
+    /// The far frame with this number is in the process, and this is around it.
+    pub fn embed(&self, frame: u32, around: Embedder) {
+        self.lock().around.insert(frame, around);
+    }
+
+    /// It is gone.
+    pub fn unembed(&self, frame: u32) {
+        self.lock().around.remove(&frame);
+    }
+
+    /// Whether the document is of the site of this process.
+    pub fn is_of_home(&self, judge: &Judge) -> bool {
+        self.is_home(judge.security.url())
+    }
+
     /// `None` if the numbers are used up.
-    fn add(&self, judge: Judge) -> Option<u32> {
+    pub fn add(&self, judge: Judge) -> Option<u32> {
         let mut all = self.lock();
-        let number = all.last.checked_add(1).filter(|n| *n != UNKNOWN)?;
+        let number = all.last.checked_add(1).filter(|n| *n < EMBEDDER)?;
         all.last = number;
         all.framed.insert(number, Arc::new(judge));
         if all.framed.len() > KEPT {
@@ -105,7 +182,10 @@ impl Documents {
             let again = Initiator::again(nowhere, first.security.space());
             return Some(Initiator { sandbox: first.security.tab().clone(), may_save: false, ..again });
         }
-        let by = self.get(number)?;
+        let by = match number.checked_sub(EMBEDDER) {
+            Some(frame) => Arc::new(self.lock().around.get(&frame)?.judge.clone()),
+            None => self.get(number)?,
+        };
         Some(if form { by.security.as_form_initiator() } else { by.security.as_initiator() })
     }
 
@@ -132,9 +212,17 @@ impl Documents {
 
     /// Fetches what the page process wants, and returns what it may have.
     pub fn fetch(&self, mut want: Want) -> Result<(Got, Vec<u8>), String> {
+        // A far frame goes on. What is around it is not in its process, so what that
+        // allows is not for the process to say.
+        if let Some(number) = want.document.checked_sub(EMBEDDER).filter(|_| want.document != UNKNOWN) {
+            let around = self.lock().around.get(&number).cloned().ok_or("a frame that is gone")?;
+            let frame = want.frame.take().ok_or("not the document of a frame")?;
+            let frame = Framed { sandbox: around.sandbox.clone(), ..frame };
+            return self.frame(&around.judge, want, frame, Some(number));
+        }
         let judge = self.get(want.document).ok_or("a request of a document that is gone")?;
         match want.frame.take() {
-            Some(frame) => self.frame(&judge, want, frame),
+            Some(frame) => self.frame(&judge, want, frame, None),
             None => judge.fetch(want),
         }
     }
@@ -153,8 +241,21 @@ impl Documents {
         "a frame of another site needs a process of its own, which there is not yet".into()
     }
 
-    /// The document of a frame in the one of `judge`.
-    fn frame(&self, judge: &Judge, want: Want, frame: Framed) -> Result<(Got, Vec<u8>), String> {
+    /// Has another process show the document, and says what this one hears of it.
+    fn send_away(&self, away: Away, asked: Url) -> Result<(Got, Vec<u8>), String> {
+        let (from, origin) = (away.from, away.origin.clone());
+        let Some(frame) = self.away.get().and_then(|give| give(away)) else { return Err(self.stays_empty()) };
+        if from.is_some() {
+            // It is told of its end in another way.
+            return Ok((Got { status: 204, ..Got::default() }, Vec::new()));
+        }
+        let shown = Some(Shown { document: frame, kind: FAR, referrer: origin });
+        Ok((Got { status: 200, final_url: asked.into(), shown, ..Got::default() }, Vec::new()))
+    }
+
+    /// The document of a frame in the one of `judge`. `from` is the number of the
+    /// frame if it is a far one.
+    fn frame(&self, judge: &Judge, want: Want, frame: Framed, from: Option<u32>) -> Result<(Got, Vec<u8>), String> {
         let url = Url::parse(&want.url).map_err(|e| e.to_string())?;
         if !matches!(url.scheme(), "http" | "https") {
             return Err("the URL is not allowed".into());
@@ -169,6 +270,8 @@ impl Documents {
         } else {
             None
         };
+        let asked = url.clone();
+        let around = Embedder { judge: judge.clone(), sandbox: frame.sandbox };
         let initiator = self.initiator(frame.led_by, frame.form || post.is_some()).ok_or("led by a document that is gone")?;
         let to = Navigation { url: url.into(), post, initiator: Some(initiator), ..Navigation::default() };
         let options = SessionOptions::default();
@@ -177,8 +280,25 @@ impl Documents {
             Ok(Reply::Page(arrived)) if self.is_home(arrived.security().url()) => *arrived,
             // What came of it is not for the page to know: whether the user is
             // signed in there, for instance.
-            Ok(Reply::Page(_)) => return Err(self.stays_empty()),
-            _ if !at_home => return Err(self.stays_empty()),
+            Ok(Reply::Page(arrived)) => {
+                let own = arrived.judge();
+                let origin = Some(own.security.origin()).filter(|o| !o.is_opaque()).map(Origin::to_string).unwrap_or_default();
+                let landed = arrived.into_framed(MAX_DOCUMENT).and_then(|(whole, referrer)| {
+                    check_headers(&whole.headers)?;
+                    Ok(Landed { judge: own, whole, sandbox: around.sandbox.clone(), referrer })
+                });
+                return self.send_away(Away { from, around, landed, origin }, asked);
+            }
+            // Nothing changes, there as here.
+            Ok(Reply::Nothing | Reply::File(_)) if from.is_some() => return Ok((Got { status: 204, ..Got::default() }, Vec::new())),
+            other if !at_home => {
+                let why = match other {
+                    Err(why) => why.to_string(),
+                    Ok(_) => "it is no page".into(),
+                };
+                let origin = Origin::of(&asked).to_string();
+                return self.send_away(Away { from, around, landed: Err(why), origin }, asked);
+            }
             Ok(Reply::Nothing) => return Ok((Got { status: 204, ..Got::default() }, Vec::new())),
             // Dropped, which ends the request.
             Ok(Reply::File(_)) => return Err("what is no page is not shown or saved in a frame of a page process yet".into()),
@@ -186,17 +306,33 @@ impl Documents {
         };
         let own = arrived.judge();
         let (whole, referrer) = arrived.into_framed(MAX_DOCUMENT)?;
-        // One that is left out would not hold.
-        let all: usize = whole.headers.iter().map(|(name, value)| name.len() + value.len() + 8).sum();
-        let long = whole.headers.iter().any(|(name, value)| name.len().max(value.len()) > MAX_HEADER);
-        if long || all > MAX_HEAD || whole.headers.len() > MAX_HEADERS {
-            return Err("the policy of the document is too long".into());
-        }
+        check_headers(&whole.headers)?;
         let length = u32::try_from(whole.bytes.len()).map_err(|e| e.to_string())?;
         let document = self.add(own).ok_or("too many documents")?;
-        let shown = Some(Shown { document, kind: whole.kind, referrer });
-        let got = Got { status: 200, headers: whole.headers, final_url: whole.url, charset: whole.charset, length, shown, ..Got::default() };
-        Ok((got, whole.bytes))
+        Ok(got_of(whole, referrer, document, length))
+    }
+}
+
+/// Whether the headers that restrict a document can all be sent: one that is left
+/// out would not hold.
+fn check_headers(headers: &[(String, String)]) -> Result<(), String> {
+    let all: usize = headers.iter().map(|(name, value)| name.len() + value.len() + 8).sum();
+    let long = headers.iter().any(|(name, value)| name.len().max(value.len()) > MAX_HEADER);
+    if long || all > MAX_HEAD || headers.len() > MAX_HEADERS {
+        return Err("the policy of the document is too long".into());
+    }
+    Ok(())
+}
+
+impl Embedding {
+    /// In the process of a far frame: what is around that. Little is known of it here,
+    /// and nothing is judged by that but where a document finds itself; the browser
+    /// knows the rest by the number.
+    pub(crate) fn far(origin: Option<&str>, frame: u32, sandbox: &[String]) -> Embedding {
+        let url = origin.and_then(|o| Url::parse(o).ok()).or_else(|| Url::parse("data:,").ok());
+        let blank = || Url::parse("about:blank").unwrap_or_else(|_| unreachable!("a URL"));
+        let page = PageSecurity::new(&url.unwrap_or_else(blank), &[], None).numbered(EMBEDDER.saturating_add(frame));
+        Embedding::new(&page.silent(), None).within(&Confinement::from_words(sandbox))
     }
 }
 
@@ -209,6 +345,11 @@ fn form_body(kind: String, bytes: Vec<u8>) -> Option<FormBody> {
 }
 
 impl PageSecurity {
+    /// See [`numbered`](Self::numbered).
+    pub(crate) fn document_number(&self) -> Option<u32> {
+        self.document
+    }
+
     /// In a page process: the number by which the browser knows the document.
     pub(crate) fn numbered(mut self, number: u32) -> PageSecurity {
         self.document = Some(number);

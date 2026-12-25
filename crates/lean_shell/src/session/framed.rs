@@ -3,6 +3,9 @@
 //! and how the browser takes the document apart.
 
 use super::*;
+use lean_ipc::frame_want::FAR;
+use lean_ipc::want::Got;
+
 use crate::security::ask_for_frame;
 
 impl Arrived {
@@ -23,29 +26,43 @@ impl Arrived {
     ) -> Option<Result<Reply, PageError>> {
         let answer = ask_for_frame(client, frame, url, to)?;
         let failed = |message| PageError::Fetch { url: url.to_string(), message };
-        let reply = answer.and_then(|(got, bytes)| {
-            let Some(shown) = got.shown else { return Ok(Reply::Nothing) };
-            let at = Url::parse(&got.final_url).map_err(|e| e.to_string())?;
-            let mut incoming = Incoming::of(bytes, whole::kind_of(shown.kind));
-            incoming.check(got.charset.as_deref())?;
-            // Where it came from is for the browser to know.
-            let security = frame.document(&at, &got.headers, Some(AddressSpace::Public)).numbered(shown.document);
-            Ok(Reply::Page(Box::new(Arrived {
-                security,
-                url: at,
-                status: got.status,
-                body: Some((incoming, got.charset)),
-                options: options.clone(),
-                client: client.clone(),
-                errors: Vec::new(),
-                seat: Seat::default(),
-                referrer: shown.referrer,
-                framed: true,
-                may_seek: false,
-                passages: Vec::new(),
-                headers: got.headers,
-            })))
+        let reply = answer.and_then(|(got, bytes)| match got.shown {
+            Some(_) => Self::of_frame(client, got, bytes, options.clone(), frame).map(|a| Reply::Page(Box::new(a))),
+            None => Ok(Reply::Nothing),
         });
         Some(reply.map_err(failed))
+    }
+
+    /// In a page process: the document of a frame that the browser has fetched, or
+    /// word that another process has it.
+    pub(crate) fn of_frame(client: &Arc<Client>, got: Got, bytes: Vec<u8>, options: SessionOptions, frame: &Embedding) -> Result<Arrived, String> {
+        let shown = got.shown.ok_or("this is not the document of a frame")?;
+        let far = (shown.kind == FAR).then(|| Far { frame: shown.document, origin: Some(shown.referrer.clone()).filter(|o| !o.is_empty()) });
+        let at = match &far {
+            // It has no address that is known here, only an origin.
+            Some(far) => Url::parse(far.origin.as_deref().unwrap_or("data:,")),
+            None => Url::parse(&got.final_url),
+        };
+        let at = at.map_err(|e| e.to_string())?;
+        let mut incoming = Incoming::of(bytes, whole::kind_of(shown.kind));
+        incoming.check(got.charset.as_deref())?;
+        // Where it came from is for the browser to know.
+        let security = frame.document(&at, &got.headers, Some(AddressSpace::Public));
+        Ok(Arrived {
+            security: if far.is_some() { security } else { security.numbered(shown.document) },
+            url: at,
+            status: got.status,
+            body: Some((incoming, got.charset)),
+            options,
+            client: client.clone(),
+            errors: Vec::new(),
+            seat: Seat::default(),
+            referrer: if far.is_some() { String::new() } else { shown.referrer },
+            framed: true,
+            may_seek: false,
+            passages: Vec::new(),
+            headers: got.headers,
+            far,
+        })
     }
 }

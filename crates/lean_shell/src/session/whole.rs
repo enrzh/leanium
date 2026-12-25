@@ -95,6 +95,7 @@ impl Arrived {
             may_seek: false,
             passages: Vec::new(),
             headers: whole.headers,
+            far: None,
         })
     }
 }

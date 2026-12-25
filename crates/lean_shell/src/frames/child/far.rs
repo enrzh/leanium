@@ -1,0 +1,279 @@
+//! In the process of a page: what stands for the document of a frame that another
+//! process has, see `lean_ipc::far_frame`. The thread of the frame passes on to the
+//! browser what the page tells it, and tells the page when that document has
+//! loaded and what it writes. It shows a box in one colour.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+
+use lean_ipc::far_frame::{self as wire, Word, MAX_LETTER};
+use lean_ipc::act::Act;
+use lean_ipc::frame_want::UNKNOWN;
+use lean_ipc::still::{Up, Window, MAX_DOCUMENT};
+use lean_ipc::want::Got;
+use lean_paint::DisplayList;
+
+use super::*;
+use crate::frames::Letter;
+use crate::script_host::Bell;
+use crate::session::Far;
+
+/// Words that wait for a frame. The browser sends one letter for each that was
+/// written, so more than this is a frame that does not come to read.
+const MAX_WORDS: usize = 4000;
+/// Empty frames that stand for those in the far one.
+const MAX_INNER: usize = 64;
+
+/// What the browser has said about a frame, and whom to wake for it.
+struct Inbox {
+    words: VecDeque<Word>,
+    mail: Arc<Mailbox>,
+}
+
+/// Those of this process, by number.
+static ALL: Mutex<BTreeMap<u32, Inbox>> = Mutex::new(BTreeMap::new());
+
+/// How input is written, which only the window knows.
+static ACTS: OnceLock<fn(&Command) -> Option<Act>> = OnceLock::new();
+
+fn all() -> MutexGuard<'static, BTreeMap<u32, Inbox>> {
+    ALL.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Sets how input is written.
+pub(crate) fn write_acts(write: fn(&Command) -> Option<Act>) {
+    let _ = ACTS.set(write);
+}
+
+/// The browser says something about a frame. Returns it if there is no stand-in
+/// for that here.
+pub(crate) fn hear(number: u32, word: Word) -> Option<Word> {
+    let mail = {
+        let mut all = all();
+        let Some(inbox) = all.get_mut(&number) else { return Some(word) };
+        if inbox.words.len() < MAX_WORDS || !matches!(word, Word::Letter(_)) {
+            inbox.words.push_back(word);
+        }
+        inbox.mail.clone()
+    };
+    mail.poke();
+    None
+}
+
+/// The connection to the other process. When it is dropped, that need not go on.
+struct Line(u32);
+
+impl Line {
+    fn begin(number: u32, mail: &Arc<Mailbox>) -> Line {
+        all().insert(number, Inbox { words: VecDeque::new(), mail: mail.clone() });
+        mail.set_far(Some(number));
+        Line(number)
+    }
+
+    fn say(&self, word: Word) {
+        // If the browser is gone, so is this process soon.
+        let _ = crate::far::line().map(|line| line.send(u64::from(self.0), Up::Far(word)));
+    }
+
+    fn next(&self) -> Option<Word> {
+        all().get_mut(&self.0)?.words.pop_front()
+    }
+}
+
+impl Drop for Line {
+    fn drop(&mut self) {
+        let inbox = all().remove(&self.0);
+        if let Some(inbox) = &inbox {
+            inbox.mail.set_far(None);
+        }
+        self.say(Word::Close);
+    }
+}
+
+fn window(v: Viewport) -> Window {
+    let side = |v: f32| v.clamp(1.0, 32_768.0);
+    Window { width: side(v.width), height: side(v.height), scale: v.device_pixel_ratio.clamp(0.25, 8.0) }
+}
+
+fn boxes(size: Viewport) -> Picture {
+    let filled = |color| {
+        let mut list = DisplayList::new();
+        list.fill_rect(Rect::new(0.0, 0.0, size.width, size.height), color);
+        Arc::new(list)
+    };
+    let (list, white) = (filled(Color::rgb(0, 0, 0)), filled(Color::rgb(255, 255, 255)));
+    Picture { list, assets: RasterAssets::default(), at: Point::new(0.0, 0.0), white: Some(white) }
+}
+
+fn near(spots: Vec<crate::frames::Spot>) -> Vec<wire::Near> {
+    spots.into_iter().map(|s| wire::Near { id: s.id, name: s.name, origin: s.origin }).collect()
+}
+
+/// What is under way from there.
+#[derive(Default)]
+struct Coming {
+    got: Option<Got>,
+    bytes: Vec<u8>,
+}
+
+impl Birth {
+    /// Stands for a document in another process until something else is to be
+    /// shown. Returns that, or `None` if the frame ends.
+    pub(super) fn stand_in(&self, state: &mut State, target: Target, far: Far) -> Option<Next> {
+        let (mail, group, me) = (&self.mail, &self.seat.group, self.seat.me);
+        let line = Line::begin(far.frame, mail);
+        if self.seat.depth != 1 || crate::far::line().is_none() {
+            // Its place on the page would not be known.
+            drop(line);
+            mail.news(News::Console("Warn: a frame stays empty: one of another site has to be in the page itself yet".into()));
+            state.loads += 1;
+            state.settled = true;
+            self.fail();
+            return Some(Next::Rest);
+        }
+        let document = DOCUMENTS.fetch_add(1, Ordering::Relaxed);
+        mail.set_document(document);
+        let bell = Bell::default();
+        let poke = mail.clone();
+        bell.set_outer(Arc::new(move || poke.poke()));
+        group.enter(me, document, far.origin, bell.clone());
+        group.number(me, None);
+        group.set_bytes(me, 0);
+        line.say(Word::Claim(me));
+        if let Some(size) = state.size {
+            line.say(Word::Size(window(size)));
+            mail.show(boxes(size));
+        }
+        line.say(Word::Shown(state.shown));
+        line.say(Word::Visible(state.visible));
+
+        let (before, mut told) = (state.loads, wire::State { busy: true, ..wire::State::default() });
+        let mut around = None;
+        let mut inner = Vec::new();
+        let mut coming = Coming::default();
+        let next = loop {
+            if mail.is_ended() {
+                break None;
+            }
+            while let Some(order) = mail.next() {
+                match order {
+                    Order::Go(target) => state.lead(*target),
+                    Order::Size(size) => {
+                        state.size = Some(size);
+                        line.say(Word::Size(window(size)));
+                        mail.show(boxes(size));
+                    }
+                    Order::Shown(on) => {
+                        state.shown = on;
+                        line.say(Word::Shown(on));
+                    }
+                    Order::Visible(on) => {
+                        state.visible = on;
+                        line.say(Word::Visible(on));
+                    }
+                    Order::Covered(on) => line.say(Word::Covered(on)),
+                    Order::DarkMode(on) => line.say(Word::Dark(on)),
+                    Order::ReduceMotion(on) => line.say(Word::Motion(on)),
+                    Order::Freeze => line.say(Word::Freeze),
+                    Order::Focus(back) => line.say(Word::Focus(back)),
+                    Order::Blur => line.say(Word::Blur),
+                    Order::Command(command) => {
+                        if let Some(act) = ACTS.get().and_then(|write| write(&command)) {
+                            line.say(Word::Act(act));
+                        }
+                    }
+                }
+            }
+            // Where the page leads it, as for any other frame.
+            match self.pursue(state) {
+                None => {}
+                Some((target, Ok(Reply::Page(arrived)))) => {
+                    state.begin(&target);
+                    self.keep(state);
+                    break Some(Next::Page(target, arrived));
+                }
+                Some((target, other)) => {
+                    if self.note(other) {
+                        state.begin(&target);
+                        state.loads += 1;
+                        self.fail();
+                        self.keep(state);
+                        break Some(Next::Rest);
+                    }
+                }
+            }
+            let mut home = None;
+            while let Some(word) = line.next() {
+                match word {
+                    Word::State(state) => told = state,
+                    Word::Origin(origin) => {
+                        group.enter(me, document, origin, bell.clone());
+                        // Script of the page hears of nothing but the origin.
+                        group.set_inner(me, document, &mut inner, 0);
+                    }
+                    Word::Inner(count) => group.set_inner(me, document, &mut inner, (count as usize).min(MAX_INNER)),
+                    Word::Out(back) => mail.news(News::Out(back)),
+                    Word::Letter(letter) => {
+                        let wire::Letter { to, origin, target, port, text, .. } = *letter;
+                        group.post(to, Letter { from: me, origin, target, port, text });
+                    }
+                    Word::Home(got) => coming = Coming { got: Some(*got), bytes: Vec::new() },
+                    Word::Bytes(bytes) if coming.got.is_some() && coming.bytes.len() + bytes.len() <= MAX_DOCUMENT => {
+                        coming.bytes.extend(bytes);
+                    }
+                    // Nobody says these here.
+                    _ => {}
+                }
+                if coming.got.as_ref().is_some_and(|got| coming.bytes.len() >= got.length as usize) {
+                    home = Some(std::mem::take(&mut coming));
+                    break;
+                }
+            }
+            if let Some(Coming { got: Some(got), bytes }) = home {
+                let to = Navigation::to(got.final_url.clone());
+                match Arrived::of_frame(&self.client, got, bytes, self.options.clone(), &target.embedding) {
+                    Ok(arrived) => {
+                        let target = Target { to, inline: None, maker: None, step: Step::New, embedding: target.embedding.clone() };
+                        state.begin(&target);
+                        self.keep(state);
+                        break Some(Next::Page(target, Box::new(arrived)));
+                    }
+                    Err(why) => mail.news(News::Console(format!("Warn: a frame stays as it is: {why}"))),
+                }
+            }
+            for letter in group.letters(me, document) {
+                let by = group.number_of(letter.from).unwrap_or(UNKNOWN);
+                let Letter { from, target, port, text, .. } = letter;
+                let letter = wire::Letter { from, to: me, by, origin: String::new(), target, port, text };
+                if letter.fits() {
+                    line.say(Word::Letter(Box::new(letter)));
+                } else {
+                    mail.news(News::Console(format!("Warn: a message to a frame was lost: it is longer than {MAX_LETTER} bytes")));
+                }
+            }
+            let (_, spots) = group.around_far();
+            let spots = near(spots);
+            if around.as_ref() != Some(&spots) {
+                line.say(Word::Around(spots.clone()));
+                around = Some(spots);
+            }
+            state.loads = before.saturating_add(told.loads);
+            state.settled = told.settled;
+            mail.set_status(Status {
+                loads: state.loads,
+                settled: state.settled,
+                busy: told.busy || state.going.is_some(),
+                editing: told.editing,
+                // Whether the wheel moves it is seen where that is known.
+                laid: false,
+                ..Status::default()
+            });
+            mail.sleep(None);
+            mail.wake_up();
+        };
+        // The next document has other frames.
+        group.set_inner(me, document, &mut inner, 0);
+        mail.set_document(0);
+        next
+    }
+}
