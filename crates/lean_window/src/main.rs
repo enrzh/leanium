@@ -25,6 +25,9 @@ use winit::event_loop::{
 use winit::keyboard::{Key as WinitKey, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
+#[cfg(target_os = "macos")]
+mod mac;
+
 const USAGE: &str = "\
 usage: leanium-window [OPTIONS] [URL]
 
@@ -425,6 +428,15 @@ impl App {
         if !scripted {
             browser.set_reduced_motion(lean_sys::reduces_motion());
         }
+        // What the application was started to open; `tick` takes it.
+        #[cfg(target_os = "macos")]
+        let handed = !scripted && lean_sys::has_url_to_open();
+        #[cfg(not(target_os = "macos"))]
+        let handed = false;
+        #[cfg(target_os = "macos")]
+        if !scripted {
+            lean_sys::add_menus();
+        }
         match &self.args.url {
             // There are the tabs from before a crash.
             _ if browser.tab_count().0 > 0 => {}
@@ -440,7 +452,7 @@ impl App {
                 let url = url.or_else(|| lean_window::urlbar::interpret(input, search));
                 browser.open_tab(url.as_deref().unwrap_or("about:newtab"), false, now);
             }
-            None if !scripted => browser.open_tab("about:newtab", false, now),
+            None if !scripted && !handed => browser.open_tab("about:newtab", false, now),
             None => {}
         }
         self.open = Some(Open {
@@ -495,6 +507,11 @@ impl App {
             return Ok(());
         };
         let mut now = Instant::now();
+        #[cfg(target_os = "macos")]
+        if self.runner.is_none() && !mac::serve(&mut o.browser, &o.window, now) {
+            el.exit();
+            return Ok(());
+        }
         // The window is awake already; nobody wakes it for this. Scripts say it
         // themselves.
         if self.runner.is_none() && self.asked.is_none_or(|t| now >= t + ASKING) {
@@ -886,6 +903,17 @@ fn main() -> ExitCode {
             return ExitCode::from(3);
         }
     };
+    #[cfg(target_os = "macos")]
+    if args.script.is_none() {
+        let proxy = el.create_proxy();
+        let wake = move || {
+            // Fails only when the event loop has ended.
+            let _ = proxy.send_event(Wake);
+        };
+        if !lean_sys::watch_app(Box::new(wake)) {
+            eprintln!("leanium-window: what the system asks to open does not arrive");
+        }
+    }
     let mut app = App {
         proxy: el.create_proxy(),
         held: HashMap::new(),

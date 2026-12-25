@@ -1,0 +1,332 @@
+//! What macOS sends an application: addresses and files to open, and the items
+//! of the menu bar. It only collects them; the window takes them when it is
+//! woken.
+//!
+//! The window library has its own application delegate and insists on it, so
+//! the two methods needed are added to its class instead of replacing it.
+
+use std::collections::VecDeque;
+use std::ffi::{c_char, CStr};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+
+use objc2::rc::{Allocated, Retained};
+use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
+use objc2::{class, ffi, msg_send, sel, MainThreadMarker};
+
+/// Something the system asks of the window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AppEvent {
+    /// An `http`, `https` or `file` URL to open.
+    Open(String),
+    /// A menu item: the shortcut with the Command key that means the same.
+    Shortcut {
+        /// The key.
+        key: char,
+        /// With Shift.
+        shift: bool,
+    },
+}
+
+/// Nobody takes more than these, and more are dropped.
+const MOST_WAITING: usize = 64;
+/// The longest URL that is taken.
+const LONGEST_URL: usize = 64 * 1024;
+/// Added to the tag of a menu item that means Shift, too.
+const SHIFTED: isize = 1 << 24;
+
+const SHIFT_MASK: usize = 1 << 17;
+const COMMAND_MASK: usize = 1 << 20;
+/// `NSUTF8StringEncoding`
+const UTF8: usize = 4;
+
+static WAITING: Mutex<VecDeque<AppEvent>> = Mutex::new(VecDeque::new());
+static WAKE: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+fn waiting() -> MutexGuard<'static, VecDeque<AppEvent>> {
+    WAITING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn push(event: AppEvent) {
+    {
+        let mut queue = waiting();
+        if queue.len() >= MOST_WAITING {
+            return;
+        }
+        queue.push_back(event);
+    }
+    if let Some(wake) = WAKE.get() {
+        wake();
+    }
+}
+
+/// What has come since the last call.
+pub fn take_app_events() -> Vec<AppEvent> {
+    waiting().drain(..).collect()
+}
+
+/// Whether there is something to open.
+pub fn has_url_to_open() -> bool {
+    waiting().iter().any(|e| matches!(e, AppEvent::Open(_)))
+}
+
+fn accepted(url: &str) -> bool {
+    url.len() <= LONGEST_URL
+        && ["http:", "https:", "file:"].iter().any(|s| {
+            url.get(..s.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(s))
+        })
+}
+
+fn shortcut_of(tag: isize) -> Option<AppEvent> {
+    let key = char::from_u32(u32::try_from(tag & (SHIFTED - 1)).ok()?)?;
+    Some(AppEvent::Shortcut {
+        key,
+        shift: tag & SHIFTED != 0,
+    })
+}
+
+fn string(text: &str) -> Retained<AnyObject> {
+    // SAFETY: `NSString` copies that many bytes of UTF-8 from a live `str`.
+    unsafe {
+        let empty: Allocated<AnyObject> = msg_send![class!(NSString), alloc];
+        msg_send![empty, initWithBytes: text.as_ptr().cast::<std::ffi::c_void>(), length: text.len(), encoding: UTF8]
+    }
+}
+
+/// The text of an `NSString` that is not too long to be a URL.
+fn text_of(string: &AnyObject) -> Option<String> {
+    // SAFETY: an `NSString`; `UTF8String` is terminated by a zero and lives at
+    // least as long as the autorelease pool around the caller.
+    unsafe {
+        let length: usize = msg_send![string, lengthOfBytesUsingEncoding: UTF8];
+        if length > LONGEST_URL {
+            return None;
+        }
+        let bytes: *const c_char = msg_send![string, UTF8String];
+        if bytes.is_null() {
+            return None;
+        }
+        CStr::from_ptr(bytes).to_str().ok().map(str::to_owned)
+    }
+}
+
+/// `application:openURLs:` of the delegate.
+extern "C-unwind" fn open_urls(_: &AnyObject, _: Sel, _: &AnyObject, urls: &AnyObject) {
+    // SAFETY: AppKit hands an `NSArray` of `NSURL`s; the indices are below its
+    // count.
+    unsafe {
+        let count: usize = msg_send![urls, count];
+        for i in 0..count.min(MOST_WAITING) {
+            let mut url: Retained<AnyObject> = msg_send![urls, objectAtIndex: i];
+            let file: bool = msg_send![&*url, isFileURL];
+            if file {
+                // The Finder may name a file by a number instead of its path.
+                let by_path: Option<Retained<AnyObject>> = msg_send![&*url, filePathURL];
+                url = by_path.unwrap_or(url);
+            }
+            let text: Option<Retained<AnyObject>> = msg_send![&*url, absoluteString];
+            if let Some(text) = text.and_then(|t| text_of(&t)).filter(|t| accepted(t)) {
+                push(AppEvent::Open(text));
+            }
+        }
+    }
+}
+
+/// The action of the menu items.
+extern "C-unwind" fn menu_item_chosen(_: &AnyObject, _: Sel, item: &AnyObject) {
+    // SAFETY: the sender of this action is one of the `NSMenuItem`s below.
+    let tag: isize = unsafe { msg_send![item, tag] };
+    if let Some(event) = shortcut_of(tag) {
+        push(event);
+    }
+}
+
+fn application() -> Retained<AnyObject> {
+    // SAFETY: the one application object; callers are on the main thread.
+    unsafe { msg_send![class!(NSApplication), sharedApplication] }
+}
+
+/// Takes what the system sends from now on; `wake` is called when something has
+/// come. Call it on the main thread after the event loop was built, which sets
+/// the delegate, and before it runs, or what the application was started to
+/// open is lost. Returns whether it worked.
+pub fn watch_app(wake: Box<dyn Fn() + Send + Sync>) -> bool {
+    if MainThreadMarker::new().is_none() || WAKE.set(wake).is_err() {
+        return false;
+    }
+    let app = application();
+    // SAFETY: a getter of the application.
+    let delegate: Option<Retained<AnyObject>> = unsafe { msg_send![&*app, delegate] };
+    let Some(delegate) = delegate else {
+        return false;
+    };
+    let class = (delegate.class() as *const AnyClass).cast_mut();
+    let open: extern "C-unwind" fn(&AnyObject, Sel, &AnyObject, &AnyObject) = open_urls;
+    let chosen: extern "C-unwind" fn(&AnyObject, Sel, &AnyObject) = menu_item_chosen;
+    // SAFETY: the class is that of a live object. The functions take the
+    // receiver, the selector and as many objects as the type strings say and
+    // return nothing; a method that exists is left as it is.
+    let added = unsafe {
+        let opens = ffi::class_addMethod(
+            class,
+            sel!(application:openURLs:),
+            std::mem::transmute::<extern "C-unwind" fn(&AnyObject, Sel, &AnyObject, &AnyObject), Imp>(
+                open,
+            ),
+            c"v@:@@".as_ptr(),
+        );
+        let chooses = ffi::class_addMethod(
+            class,
+            sel!(leaniumMenuItem:),
+            std::mem::transmute::<extern "C-unwind" fn(&AnyObject, Sel, &AnyObject), Imp>(chosen),
+            c"v@:@".as_ptr(),
+        );
+        opens.as_bool() && chooses.as_bool()
+    };
+    // SAFETY: the same delegate again, so that the application asks anew what it
+    // can do. The second call has the standard defaults and a dictionary of two
+    // strings: without it AppKit takes a file on the command line as one to
+    // open, and it would come twice.
+    unsafe {
+        let _: () = msg_send![&*app, setDelegate: &*delegate];
+        let defaults: Retained<AnyObject> = msg_send![class!(NSUserDefaults), standardUserDefaults];
+        let (key, no) = (string("NSTreatUnknownArgumentsAsOpen"), string("NO"));
+        let entry: Retained<AnyObject> =
+            msg_send![class!(NSDictionary), dictionaryWithObject: &*no, forKey: &*key];
+        let _: () = msg_send![&*defaults, registerDefaults: &*entry];
+    }
+    added
+}
+
+/// An item of a menu: title, key, with Shift.
+type Item = (&'static str, char, bool);
+
+const MENUS: [(&str, &[Item]); 4] = [
+    (
+        "File",
+        &[
+            ("New Tab", 't', false),
+            ("Open Location\u{2026}", 'l', false),
+            ("Close Tab", 'w', false),
+        ],
+    ),
+    (
+        "Edit",
+        &[
+            ("Cut", 'x', false),
+            ("Copy", 'c', false),
+            ("Paste", 'v', false),
+            ("Select All", 'a', false),
+            ("Find\u{2026}", 'f', false),
+            ("Find Next", 'g', false),
+        ],
+    ),
+    (
+        "View",
+        &[
+            ("Reload Page", 'r', false),
+            ("Reload From Origin", 'r', true),
+        ],
+    ),
+    ("History", &[("Back", '[', false), ("Forward", ']', false)]),
+];
+
+fn menu(title: &str) -> Retained<AnyObject> {
+    // SAFETY: a new `NSMenu` with a title.
+    unsafe {
+        let empty: Allocated<AnyObject> = msg_send![class!(NSMenu), alloc];
+        msg_send![empty, initWithTitle: &*string(title)]
+    }
+}
+
+/// A menu item; `key` is empty if it has none.
+fn menu_item(title: &str, action: Option<Sel>, key: &str) -> Retained<AnyObject> {
+    // SAFETY: a new `NSMenuItem` with a title, a selector and a string.
+    unsafe {
+        let empty: Allocated<AnyObject> = msg_send![class!(NSMenuItem), alloc];
+        msg_send![empty, initWithTitle: &*string(title), action: action, keyEquivalent: &*string(key)]
+    }
+}
+
+fn add_menu(bar: &AnyObject, menu: &AnyObject, title: &str) {
+    let holder = menu_item(title, None, "");
+    // SAFETY: a new item gets the submenu and goes into the bar; all are live
+    // menu objects on the main thread.
+    unsafe {
+        let _: () = msg_send![&*holder, setSubmenu: menu];
+        let _: () = msg_send![bar, addItem: &*holder];
+    }
+}
+
+/// Adds File, Edit, View, History and Window to the menu bar, which has the
+/// menu of the application with Quit already. Call it once, on the main thread,
+/// after [`watch_app`] and after the application has finished launching.
+pub fn add_menus() {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    let app = application();
+    // SAFETY: getters of the application.
+    let (bar, delegate): (Option<Retained<AnyObject>>, Option<Retained<AnyObject>>) =
+        unsafe { (msg_send![&*app, mainMenu], msg_send![&*app, delegate]) };
+    let (Some(bar), Some(delegate)) = (bar, delegate) else {
+        return;
+    };
+    for (title, items) in MENUS {
+        let list = menu(title);
+        for &(name, key, shift) in items {
+            let action = Some(sel!(leaniumMenuItem:));
+            let item = menu_item(name, action, key.encode_utf8(&mut [0; 4]));
+            let mask = if shift {
+                COMMAND_MASK | SHIFT_MASK
+            } else {
+                COMMAND_MASK
+            };
+            let tag = key as isize + if shift { SHIFTED } else { 0 };
+            // SAFETY: setters of a menu item; the delegate, which the target
+            // does not own, lives as long as the application.
+            unsafe {
+                let _: () = msg_send![&*item, setKeyEquivalentModifierMask: mask];
+                let _: () = msg_send![&*item, setTag: tag];
+                let _: () = msg_send![&*item, setTarget: &*delegate];
+                let _: () = msg_send![&*list, addItem: &*item];
+            }
+        }
+        add_menu(&bar, &list, title);
+    }
+    let window = menu("Window");
+    let minimize = menu_item("Minimize", Some(sel!(performMiniaturize:)), "m");
+    // SAFETY: a standard action without a target goes to the window in front.
+    unsafe {
+        let _: () = msg_send![&*window, addItem: &*minimize];
+        add_menu(&bar, &window, "Window");
+        let _: () = msg_send![&*app, setWindowsMenu: &*window];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls_and_menu_items() {
+        assert!(accepted("https://example.test/") && accepted("FILE:///a%20b.html"));
+        assert!(!accepted("data:text/html,x") && !accepted("javascript:1") && !accepted("htt"));
+        assert!(!accepted(&format!("http://{}", "a".repeat(LONGEST_URL))));
+        assert_eq!(
+            shortcut_of('r' as isize + SHIFTED),
+            Some(AppEvent::Shortcut {
+                key: 'r',
+                shift: true
+            })
+        );
+        assert_eq!(
+            shortcut_of('[' as isize),
+            Some(AppEvent::Shortcut {
+                key: '[',
+                shift: false
+            })
+        );
+        assert_eq!(shortcut_of(0xd800), None);
+    }
+}
