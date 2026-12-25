@@ -634,6 +634,47 @@ fn an_ellipsis_leaves_what_is_first_in_a_line() {
     assert_eq!((none.len(), dots), (0, 50.0));
 }
 
+/// The letters that fit exactly stay, a letter of several characters stays or
+/// goes as one, and the string for the rest has no lines of its own.
+#[test]
+fn an_ellipsis_comes_between_whole_letters() {
+    // The first line, and what stands for the rest.
+    let cut = |style: &str, inside: &str| {
+        let p = page(&format!(
+            "<div style='font:20px Menlo,monospace;overflow:hidden;white-space:nowrap;{style}'>{inside}</div>"
+        ));
+        let dots = p.out.tree.dots.values().next().map(|d| d.to_string());
+        (p.lines()[0].clone(), dots)
+    };
+    let one = {
+        let p = page("<span id=a style='font:20px Menlo,monospace'>aaaaaaaaaa</span>");
+        p.rect("a").width / 10.0
+    };
+    // Room for five letters and one more, to the hundredth.
+    for more in [0.0, 0.01] {
+        let room = one * 6.0 + more;
+        let style = format!("width:{room}px;text-overflow:\".\"");
+        assert_eq!(cut(&style, "abcdefghij").0, "abcde", "{more}");
+    }
+    // `e` and what is on it, though both alone have a width of their own.
+    let letters = "e\u{301}\u{308}".repeat(20);
+    let (line, _) = cut(
+        &format!("width:{}px;text-overflow:ellipsis", one * 6.5),
+        &letters,
+    );
+    assert!(!line.is_empty() && line.len() % 5 == 0, "{line:?}");
+    for (text, want) in [
+        ("Hi\\A Hi", "Hi Hi"),
+        ("Hi\\A \\2028\\2029Hi", "Hi Hi"),
+        ("Hi \\D  \\9 Hi", "Hi Hi"),
+        ("Hi Hi", "Hi Hi"),
+    ] {
+        let style = format!("width:{}px;text-overflow:\"{text}\"", one * 8.5);
+        let (line, dots) = cut(&style, "abcdefghij");
+        assert_eq!((&*line, dots.as_deref()), ("abc", Some(want)), "{text}");
+    }
+}
+
 /// Where the text of the last line ends for each kind of line limit: the old
 /// one cuts between letters as other browsers do, the new one at the last
 /// opportunity (CSS Overflow 4 section 5.2 and its tests).

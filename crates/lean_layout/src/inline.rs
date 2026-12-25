@@ -1414,7 +1414,7 @@ impl Engine<'_> {
             ellipsis: self.t.b(owner).has(CLIP)
                 && self.st(owner).rare.text_overflow != TextOverflow::Clip,
             dots: match &self.st(owner).rare.text_overflow {
-                TextOverflow::String(s) => Some(s.clone()),
+                TextOverflow::String(s) => Some(in_one_line(s)),
                 _ => None,
             },
             // List items have full lines even then.
@@ -1691,8 +1691,8 @@ impl Engine<'_> {
             self.st(root)
                 .extra()
                 .block_ellipsis
-                .clone()
-                .unwrap_or_else(|| "".into()),
+                .as_ref()
+                .map_or_else(|| "".into(), in_one_line),
         );
         cx.dots.take_if(|d| &**d == "\u{2026}");
         if self.st(root).extra().continue_ == Continue::Legacy {
@@ -2555,13 +2555,16 @@ impl Engine<'_> {
             if e.part == Part::Text && from < limit {
                 // The part that is read first is not always the one that stays.
                 let first = (e.level % 2 == 1) == left;
+                let ends = letter_ends(&self.t.text, base, &e);
                 let fits = |b: &u32| {
                     let w = if first {
                         s.width(e.a, *b)
                     } else {
                         s.width(*b, e.b)
                     };
-                    self.t.text.is_char_boundary((base + b) as usize) && w <= limit - from
+                    // As much as for a whole entry, or the last letter that
+                    // fits exactly goes by a rounding error.
+                    w <= limit + 0.05 - from && ends(b)
                 };
                 let part = match first {
                     true => (e.a + 1..=e.b).rev().find(fits).map(|b| (e.a, b)),
@@ -2590,7 +2593,7 @@ impl Engine<'_> {
             // What is first in a line is never left out for that.
             let e = s.entries[i];
             let from = span(&e).0;
-            let ends = |b: &u32| self.t.text.is_char_boundary((base + b) as usize);
+            let ends = letter_ends(&self.t.text, base, &e);
             let (a, b) = match (e.part, (e.level % 2 == 1) == left) {
                 (Part::Text, true) => {
                     let mut to = (e.a + 1..e.b).filter(ends);
@@ -3021,4 +3024,32 @@ fn reorder(entries: &mut Vec<Entry>, rtl: impl Fn(u32) -> bool) {
         }
     }
     *entries = out;
+}
+
+/// Whether a line may be cut at an offset of an item's text: not inside what a
+/// reader takes for one letter (a grapheme cluster).
+fn letter_ends<'t>(text: &'t str, base: u32, e: &Entry) -> impl Fn(&u32) -> bool + 't {
+    let start = (base + e.a) as usize;
+    let text = text.get(start..(base + e.b) as usize).unwrap_or("");
+    let a = e.a;
+    move |b: &u32| lean_paint::is_letter_end(text, b.saturating_sub(a) as usize)
+}
+
+/// What stands for the rest of a line has no lines itself: white space and line
+/// breaks of all kinds are one space, as in a text that wraps.
+fn in_one_line(s: &ThinStr) -> ThinStr {
+    let breaks = |c: char| matches!(c, '\t'..='\r' | ' ' | '\u{85}' | '\u{2028}' | '\u{2029}');
+    let odd = |c: char| c != ' ' && breaks(c);
+    if !s.contains(odd) && !s.contains("  ") {
+        return s.clone();
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if !breaks(c) {
+            out.push(c);
+        } else if !out.ends_with(' ') {
+            out.push(' ');
+        }
+    }
+    out.as_str().into()
 }

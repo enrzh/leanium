@@ -10,7 +10,16 @@ use harfrust::{Direction, Feature, Script, ShapePlan, ShaperFont, Tag};
 use skrifa::raw::TableProvider;
 use std::ops::Range;
 use std::sync::Arc;
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
+
+/// Whether what a reader takes for one letter (a grapheme cluster) ends, or the
+/// text begins, at this offset.
+pub fn is_letter_end(text: &str, at: usize) -> bool {
+    text.is_char_boundary(at)
+        && GraphemeCursor::new(at, text.len(), true)
+            .is_boundary(text, 0)
+            .unwrap_or(true)
+}
 
 /// One shaped glyph, in CSS pixels.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -720,6 +729,21 @@ pub fn visual_order(levels: &[u8]) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ends_of_letters() {
+        let ends = |text: &str| -> Vec<usize> {
+            (0..=text.len() + 1)
+                .filter(|at| is_letter_end(text, *at))
+                .collect()
+        };
+        assert_eq!(ends("ab"), [0, 1, 2]);
+        assert_eq!(ends("e\u{301}x"), [0, 3, 4]);
+        // Two flags, and a family.
+        assert_eq!(ends("\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}"), [0, 8, 16]);
+        assert_eq!(ends("\u{1f468}\u{200d}\u{1f467}"), [0, 11]);
+        assert_eq!(ends(""), [0]);
+    }
 
     #[test]
     fn visual_order_follows_l2() {
