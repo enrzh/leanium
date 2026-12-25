@@ -317,6 +317,7 @@ fn rasterize_path(path: &Path) -> Option<GlyphImage> {
         stride: width + 2,
         height,
         cells: vec![0.0; (width + 2) * height],
+        left: Some(MAX_CROSSED),
     };
     let rel = |p: Point| (p.x - left, p.y - top);
     let (mut start, mut at) = ((0.0, 0.0), (0.0, 0.0));
@@ -344,6 +345,7 @@ fn rasterize_path(path: &Path) -> Option<GlyphImage> {
         }
     }
     acc.line(at, start);
+    acc.left?;
     Some(GlyphImage {
         left: left as i32,
         top: top as i32,
@@ -415,7 +417,13 @@ fn flatten(
     end
 }
 
+/// Pixels that the lines of a glyph may cross. A letter with a hundred lines
+/// as high as [`MAX_SIDE`] crosses 100,000.
+const MAX_CROSSED: usize = 1 << 26;
+
 struct Accumulator {
+    /// Pixels that may still be crossed.
+    left: Option<usize>,
     /// Row length; two more than the width, to catch spill on the right.
     stride: usize,
     height: usize,
@@ -432,6 +440,13 @@ impl Accumulator {
         let max_x = (self.stride - 2) as f32;
         let first = a.1.max(0.0) as usize;
         let last = (b.1.ceil().max(0.0) as usize).min(self.height);
+        // At most all columns, and one more in each row.
+        let across = (b.0 - a.0).abs().min(max_x) as usize;
+        let crossed = last.saturating_sub(first) + across;
+        self.left = self.left.and_then(|left| left.checked_sub(crossed));
+        if self.left.is_none() {
+            return;
+        }
         for row in first..last {
             let y0 = a.1.max(row as f32);
             let y1 = b.1.min((row + 1) as f32);
@@ -583,6 +598,19 @@ mod tests {
         }
         let g = rasterize_path(&b.finish().unwrap()).unwrap();
         assert_eq!(&g.data[..], [255, 255, 255]);
+    }
+
+    /// A font can have a million lines in a glyph, each as high as it.
+    #[test]
+    fn glyphs_with_endless_lines_are_left_out() {
+        let zigzag = |lines: usize| {
+            let points: Vec<_> = (0..lines)
+                .map(|i| (i as f32 % 7.0, if i % 2 == 0 { 0.0 } else { 1000.0 }))
+                .collect();
+            rasterize_path(&polygon(&points))
+        };
+        assert!(zigzag(10_000).is_some());
+        assert!(zigzag(100_000).is_none());
     }
 
     /// It is asked with the size in the header, before anything is decoded.
