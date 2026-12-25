@@ -55,6 +55,12 @@ impl Driver {
                 Some(rules) => rules.imports.clone(),
                 // The page starts it.
                 None if first => self.security.clone(),
+                // Also before it has asked for anything else: it could read
+                // JSON that is only for the page.
+                None if request.referrer.starts_with("data:") => {
+                    let origin = "null".to_owned();
+                    self.rules_of(Some(&FetchWorker { id: request.worker, url: request.referrer.clone(), origin }))
+                }
                 None => Arc::new(self.security.silent()),
             };
             self.orders.send(Tag::Worker(request.id, request.worker, first), job, &rules);

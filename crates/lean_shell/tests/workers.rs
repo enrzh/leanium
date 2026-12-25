@@ -303,6 +303,30 @@ fn a_worker_in_a_sandbox_does_not_start() {
     }
 }
 
+/// JSON that a module of a worker imports is data: the worker needs what it
+/// would for `fetch`. One from a `data:` URL has not got the origin of the page.
+#[test]
+fn json_for_a_worker() {
+    let code = |file: &str| format!("import d from 'http://a.test/{file}' with {{ type: 'json' }}; postMessage(d.k)");
+    let data = |file: &str| format!("'data:text/javascript,' + encodeURIComponent({:?})", code(file));
+    for (worker, policy, wanted) in [
+        ("'/w.js'".to_owned(), "", "ran"),
+        ("'/w.js'".to_owned(), "content-security-policy: connect-src 'none'", "error"),
+        ("'/w.js'".to_owned(), "content-security-policy: script-src 'none'", "ran"),
+        (data("own.json"), "", "error"),
+        (data("open.json"), "", "ran"),
+    ] {
+        let own = code("own.json");
+        let w = world("", &shows(&worker, "{ type: 'module' }"), move |url| match url {
+            "a.test/w.js" => Some((200, format!("{JS}\n{policy}"), own.clone())),
+            "a.test/own.json" => Some((200, "content-type: application/json".into(), "{ \"k\": \"ran\" }".into())),
+            "a.test/open.json" => Some((200, "content-type: application/json\naccess-control-allow-origin: *".into(), "{ \"k\": \"ran\" }".into())),
+            _ => None,
+        });
+        assert_eq!(title(&w.load()), wanted, "{worker} {policy}");
+    }
+}
+
 #[test]
 fn what_a_worker_may_do() {
     // Its own policy decides about `eval`, and with that of the page about
