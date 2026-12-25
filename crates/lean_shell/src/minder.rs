@@ -98,6 +98,11 @@ impl Driver {
             let url = Url::parse(&response.final_url).ok().filter(|u| matches!(u.scheme(), "http" | "https"));
             if let Some(url) = url {
                 let own = PageSecurity::new(&url, &response.headers, None).beside(&self.security);
+                // A worker has the origin of its URL, and runs scripts or is
+                // none: so it does not start if either is taken from it.
+                if ["allow-scripts", "allow-same-origin"].iter().any(|a| own.is_sandboxed(a)) {
+                    return Err("its Content-Security-Policy puts it into a sandbox".into());
+                }
                 allow_eval = own.allows_eval() && own.allows_wasm();
                 let imports = Arc::new(self.security.for_worker(&url, &response.headers));
                 let requests = Arc::new(self.security.of_worker(&url, &response.headers));

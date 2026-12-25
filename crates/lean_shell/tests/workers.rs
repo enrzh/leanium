@@ -273,6 +273,36 @@ fn where_scripts_may_come_from() {
     }
 }
 
+/// A worker cannot be without scripts or an origin, so it does not start if a
+/// sandbox that came with its script takes either away. What came with a script
+/// that it imports says nothing about it.
+#[test]
+fn a_worker_in_a_sandbox_does_not_start() {
+    let cases = [
+        ("content-security-policy: sandbox", "error"),
+        ("content-security-policy: sandbox allow-scripts", "error"),
+        ("content-security-policy: sandbox allow-same-origin", "error"),
+        ("content-security-policy: sandbox allow-scripts allow-same-origin", "ran"),
+        ("content-security-policy: sandbox allow-scripts allow-same-origin\ncontent-security-policy: sandbox allow-scripts", "error"),
+        ("content-security-policy-report-only: sandbox", "ran"),
+    ];
+    let kinds = [("{}", "importScripts('/lib.js'); postMessage(lib)"), ("{ type: 'module' }", "import { lib } from '/module.js'; postMessage(lib)")];
+    for (policy, wanted) in cases {
+        for (options, code) in kinds {
+            let w = world("", &shows("'/w.js'", options), move |url| match url {
+                "a.test/w.js" => Some((200, format!("{JS}\n{policy}"), code.into())),
+                "a.test/lib.js" => Some((200, format!("{JS}\ncontent-security-policy: sandbox"), "var lib = 'ran'".into())),
+                "a.test/module.js" => Some((200, format!("{JS}\ncontent-security-policy: sandbox"), "export const lib = 'ran'".into())),
+                _ => None,
+            });
+            assert_eq!(title(&w.load()), wanted, "{policy} {options}");
+            // Nothing of it has run.
+            assert_eq!(w.requests().len(), if wanted == "ran" { 2 } else { 1 }, "{policy} {options}");
+            w.open(SessionOptions::default(), true, |p| p.titled(wanted));
+        }
+    }
+}
+
 #[test]
 fn what_a_worker_may_do() {
     // Its own policy decides about `eval`, and with that of the page about
