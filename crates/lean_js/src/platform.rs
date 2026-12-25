@@ -50,12 +50,12 @@ pub(crate) fn ensure_initialized(mode: JsMode, stack_size: Option<usize>) -> Res
         // thread of the page writes as well. The page then went on with handles
         // that were overwritten or without a scope, and V8 ended the process.
         // It did so, too, if the limit was put back at that moment. No callback
-        // can prevent that. So this one step is done by the page's thread: the
-        // code of Sparkplug as a whole, that of Maglev after it was compiled.
-        // Turbofan has no switch for it.
+        // can prevent that. Sparkplug and Maglev could leave that one step to the
+        // page's thread (`--no-maglev-build-code-on-background`), but Turbofan
+        // has no switch for it. So they all compile there.
         if mode == JsMode::Jit {
             v8::V8::set_flags_from_string("--no-concurrent-sparkplug");
-            v8::V8::set_flags_from_string("--no-maglev-build-code-on-background");
+            v8::V8::set_flags_from_string("--no-concurrent-recompilation");
         }
         // With loop unrolling, V8 15.8 never sees a termination request in
         // some optimised loops, e.g. `for (;;) a.push(new Array(100))`. Such
