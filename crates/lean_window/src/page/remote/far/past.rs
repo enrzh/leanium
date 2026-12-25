@@ -7,8 +7,6 @@
 //! was sent to it at first, and judged like any other. For each stay in a process there
 //! is one, the last document there.
 
-use lean_ipc::frame_want::UNKNOWN;
-
 use super::*;
 
 /// Most entries of a frame.
@@ -58,7 +56,7 @@ impl Past {
 
 impl Far {
     /// A document has come for a frame: for the entry `at`, or for a new one.
-    pub(super) fn note(&mut self, number: u32, at: Option<usize>, landed: &Landed) {
+    pub(super) fn remember(&mut self, number: u32, at: Option<usize>, landed: &Landed) {
         let left = self.frames.get(&number).filter(|f| f.open).and_then(|f| {
             let judge = self.site(f.site)?.documents.get_in(f.room, f.document)?;
             Some(judge.url().to_owned())
@@ -86,7 +84,7 @@ impl Far {
             let landed = around.again(&url);
             let origin = landed.as_ref().map(|l| l.judge.origin()).ok().filter(|o| o != "null").unwrap_or_default();
             loading.fetch_sub(1, Ordering::AcqRel);
-            dock.leave(To::Back(number, at), Away { from: None, around, by: UNKNOWN, landed, origin });
+            dock.leave(To::Back(number, at), Away { from: None, around, room: None, landed, origin });
         };
         let spawned = std::thread::Builder::new().name("frame history".into()).spawn(run);
         if spawned.is_err() {
@@ -106,7 +104,7 @@ impl Far {
         }
         match &away.landed {
             Ok(landed) => {
-                self.note(number, Some(at), landed);
+                self.remember(number, Some(at), landed);
                 self.show_next(number, away);
             }
             Err(why) => eprintln!("leanium-window: a frame does not go back: {why}"),

@@ -9,8 +9,9 @@
 //! | page: origins around   | that of the page and of far frames are known here; any other has to be of the site of the page |
 //! | frame: of a frame in it | as the page of its own, see `nest`                 |
 //! | either: a letter       | it is for the origin that the receiver has here, or for a site that its process may have |
+//! | either: a frame that there is | it is in the one whose document has asked for it, as the browser noted then |
 //! | either: a letter       | the origin is that of the document that the browser gave out under the number |
-//! | frame: which document it is that has come, writes or leads | it is under all sandboxes of the frame |
+//! | frame: which document it is that has come, writes or leads | it was given out for that frame, and is under all its sandboxes |
 //! | frame: a key unused    | it is one that was sent to it                       |
 //! | frame: copied text     | the user has just copied there                      |
 //! | frame: list, new tab   | the user has just pressed something in it           |
@@ -166,13 +167,11 @@ fn launch<T: Send + 'static>(
 /// A frame.
 struct Frame {
     /// The process with its stand-in, that of the page if `None`; and the far frame that
-    /// it is in, once that is known.
+    /// it is in. Both follow from the document that has asked for it, and stay.
     holder: Option<u32>,
     parent: Option<u32>,
     /// How many documents are around it.
     depth: usize,
-    /// The number of the document around it, as the process with that said.
-    by: u32,
     /// What is around it, for where it goes by itself.
     around: Embedder,
     /// Its number among the documents of the page, once there is a stand-in.
@@ -384,12 +383,16 @@ impl Far {
             eprintln!("leanium-window: a frame stays empty: the page has too many of other sites");
             return;
         }
+        // The frame that it is in may be gone, or show something else by now.
+        let parent = holder.map(|site| away.room.and_then(|room| self.find(site, room)));
+        if parent == Some(None) {
+            return;
+        }
         let depth = away.around.depth();
         let frame = Frame {
             holder,
-            parent: None,
+            parent: parent.flatten(),
             depth,
-            by: away.by,
             around: away.around,
             me: None,
             born: Instant::now(),
@@ -426,7 +429,7 @@ impl Far {
         match away.landed {
             Ok(_) if depth > MAX_DEPTH => self.fail(number, "it is too deep inside of others"),
             Ok(landed) => {
-                self.note(number, None, &landed);
+                self.remember(number, None, &landed);
                 self.settle(number, landed);
             }
             Err(why) => self.fail(number, &why),
@@ -437,7 +440,7 @@ impl Far {
     fn go_on(&mut self, site: u32, room: u32, away: Away) {
         let Some(number) = self.find(site, room) else { return };
         if let Ok(landed) = &away.landed {
-            self.note(number, None, landed);
+            self.remember(number, None, landed);
         }
         self.show_next(number, away);
     }
@@ -473,7 +476,8 @@ impl Far {
     /// it: the process of that gets it, and the frame is one of its own from now on.
     fn send_home(&mut self, number: u32, landed: Landed) {
         let Some((around, port)) = self.holder_of(number) else { return };
-        let Some(document) = around.add(landed.judge.clone()) else { return self.fail(number, "too many documents") };
+        let room = self.frames.get(&number).and_then(|f| f.parent).and_then(|p| self.frames.get(&p)).map(|p| p.room);
+        let Some(document) = around.add(room, landed.judge.clone()) else { return self.fail(number, "too many documents") };
         let (got, bytes) = landed.into_got(document);
         self.quit(number);
         self.frames.remove(&number);
@@ -585,7 +589,7 @@ impl Far {
             return Err("a frame that is not ready".into());
         };
         let Landed { judge, whole, sandbox, referrer } = landed;
-        let document = site.documents.add(judge).ok_or("too many documents")?;
+        let document = site.documents.add(Some(room), judge).ok_or("too many documents")?;
         site.documents.embed(room, frame.around.clone());
         (frame.room, frame.document, frame.open) = (room, document, true);
         frame.told = around.clone();

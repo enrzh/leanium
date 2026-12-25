@@ -13,7 +13,8 @@
 //! can go elsewhere under the rules of the page that it is in.
 //!
 //! The page process names documents by numbers. That only chooses among those
-//! it has anyway: each process has a list of its own. What a document sets with
+//! it has anyway: each process has a list of its own. In which far frame of the process
+//! a document is, the browser knows since it was asked for, and goes by that. What a document sets with
 //! `<meta>` is added to its record ([`Documents::restrict`]); requests, sockets and
 //! links that have begun keep the record as it was.
 
@@ -94,8 +95,9 @@ pub struct Away {
     pub from: Option<u32>,
     /// What is around the frame.
     pub around: Embedder,
-    /// The number of that document in the process that has asked, for a new frame.
-    pub by: u32,
+    /// The far frame in which the document is that has asked, by the number in its
+    /// process. `None` for one that is in none.
+    pub room: Option<u32>,
     /// The document, or why there is none.
     pub landed: Result<Landed, String>,
     /// The origin that the page around it may know, empty for one like no other.
@@ -128,11 +130,18 @@ fn got_of(whole: Whole, referrer: String, document: u32, length: u32) -> (Got, V
     (Got { status: 200, headers: whole.headers, final_url: whole.url, charset: whole.charset, length, shown, ..Got::default() }, whole.bytes)
 }
 
+/// The document of a frame.
+struct Kept {
+    judge: Arc<Judge>,
+    /// The far frame that it is in, or that shows it. It stays there.
+    room: Option<u32>,
+}
+
 struct All {
     /// That of the tab.
     first: Arc<Judge>,
     /// Those of frames, and the last number that was given to one.
-    framed: BTreeMap<u32, Arc<Judge>>,
+    framed: BTreeMap<u32, Kept>,
     last: u32,
     /// What is around the far frames in the process, by the numbers of these.
     around: BTreeMap<u32, Embedder>,
@@ -158,17 +167,23 @@ impl Documents {
 
     /// The one with a number, unless it is long gone.
     pub fn get(&self, number: u32) -> Option<Arc<Judge>> {
-        if number == FIRST {
-            return Some(self.first());
-        }
-        self.lock().framed.get(&number).cloned()
+        self.get_with_room(number).map(|(judge, _)| judge)
     }
 
-    /// The one with a number, if it can be in this far frame: all that the frame takes
-    /// away is taken from it. The process has other frames, too, and may say that a
-    /// document of one of those speaks where a sandbox is.
+    /// The same, and the far frame that it is in.
+    fn get_with_room(&self, number: u32) -> Option<(Arc<Judge>, Option<u32>)> {
+        let all = self.lock();
+        if number == FIRST {
+            return Some((all.first.clone(), None));
+        }
+        all.framed.get(&number).map(|kept| (kept.judge.clone(), kept.room))
+    }
+
+    /// The one with a number, if it was given out for this far frame, or for one in it
+    /// that is of this process, too; and all that the frame takes away is taken from it.
+    /// The process has other frames, and may say that a document of one of those speaks.
     pub fn get_in(&self, frame: u32, number: u32) -> Option<Arc<Judge>> {
-        let judge = self.get(number)?;
+        let (judge, _) = self.get_with_room(number).filter(|(_, room)| *room == Some(frame))?;
         let all = self.lock();
         let boxes = &all.around.get(&frame)?.sandbox;
         let is_in = boxes.iter().all(|words| judge.security.policies().contains(&Policy::of_sandbox(words)));
@@ -179,7 +194,7 @@ impl Documents {
     /// now on. This only ever forbids more. One that is gone asks for nothing.
     pub fn restrict(&self, number: u32, meta: &Meta) {
         let all = &mut *self.lock();
-        let judge = if number == FIRST { Some(&mut all.first) } else { all.framed.get_mut(&number) };
+        let judge = if number == FIRST { Some(&mut all.first) } else { all.framed.get_mut(&number).map(|kept| &mut kept.judge) };
         if let Some(judge) = judge {
             Arc::make_mut(judge).restrict(meta);
         }
@@ -226,12 +241,13 @@ impl Documents {
         self.is_home(judge.security.url())
     }
 
-    /// `None` if the numbers are used up.
-    pub fn add(&self, judge: Judge) -> Option<u32> {
+    /// Notes a document that the process gets, in the far frame `room` or in none.
+    /// Returns its number, `None` if these are used up.
+    pub fn add(&self, room: Option<u32>, judge: Judge) -> Option<u32> {
         let mut all = self.lock();
         let number = all.last.checked_add(1).filter(|n| *n < EMBEDDER)?;
         all.last = number;
-        all.framed.insert(number, Arc::new(judge));
+        all.framed.insert(number, Kept { judge: Arc::new(judge), room });
         if all.framed.len() > KEPT {
             all.framed.pop_first();
         }
@@ -283,11 +299,11 @@ impl Documents {
             let around = self.lock().around.get(&number).cloned().ok_or("a frame that is gone")?;
             let frame = want.frame.take().ok_or("not the document of a frame")?;
             let frame = Framed { sandbox: around.sandbox.clone(), ..frame };
-            return self.frame(&around.judge, want, frame, Some(number));
+            return self.frame(&around.judge, Some(number), want, frame, Some(number));
         }
-        let judge = self.get(want.document).ok_or("a request of a document that is gone")?;
+        let (judge, room) = self.get_with_room(want.document).ok_or("a request of a document that is gone")?;
         match want.frame.take() {
-            Some(frame) => self.frame(&judge, want, frame, None),
+            Some(frame) => self.frame(&judge, room, want, frame, None),
             None => judge.fetch(want),
         }
     }
@@ -318,14 +334,14 @@ impl Documents {
         Ok((Got { status: 200, final_url: asked.into(), shown, ..Got::default() }, Vec::new()))
     }
 
-    /// The document of a frame in the one of `judge`. `from` is the number of the
-    /// frame if it is a far one.
-    fn frame(&self, judge: &Judge, want: Want, frame: Framed, from: Option<u32>) -> Result<(Got, Vec<u8>), String> {
+    /// The document of a frame in the one of `judge`, which is in the far frame `room`.
+    /// `from` is the number of the frame if it is a far one, which is the room then.
+    fn frame(&self, judge: &Judge, room: Option<u32>, want: Want, frame: Framed, from: Option<u32>) -> Result<(Got, Vec<u8>), String> {
         let url = Url::parse(&want.url).map_err(|e| e.to_string())?;
         if !matches!(url.scheme(), "http" | "https") {
             return Err("the URL is not allowed".into());
         }
-        let (at_home, by) = (self.is_home(&url), want.document);
+        let at_home = self.is_home(&url);
         // The page hears of refusals in its own process, not here.
         let embedding = Embedding::new(&judge.security.silent(), None).within(&Confinement::from_words(&frame.sandbox));
         let post = if want.method == "POST" {
@@ -349,7 +365,7 @@ impl Documents {
                 let own = arrived.judge();
                 let origin = Some(own.security.origin()).filter(|o| !o.is_opaque()).map(Origin::to_string).unwrap_or_default();
                 let landed = landed_of(*arrived, around.sandbox.clone());
-                return self.send_away(Away { from, around, by, landed, origin }, asked);
+                return self.send_away(Away { from, around, room, landed, origin }, asked);
             }
             // Nothing changes, there as here.
             Ok(Reply::Nothing | Reply::File(_)) if from.is_some() => return Ok((Got { status: 204, ..Got::default() }, Vec::new())),
@@ -359,7 +375,7 @@ impl Documents {
                     Ok(_) => "it is no page".into(),
                 };
                 let origin = Origin::of(&asked).to_string();
-                return self.send_away(Away { from, around, by, landed: Err(why), origin }, asked);
+                return self.send_away(Away { from, around, room, landed: Err(why), origin }, asked);
             }
             Ok(Reply::Nothing) => return Ok((Got { status: 204, ..Got::default() }, Vec::new())),
             // Dropped, which ends the request.
@@ -370,7 +386,7 @@ impl Documents {
         let (whole, referrer) = arrived.into_framed(MAX_DOCUMENT)?;
         check_headers(&whole.headers)?;
         let length = u32::try_from(whole.bytes.len()).map_err(|e| e.to_string())?;
-        let document = self.add(own).ok_or("too many documents")?;
+        let document = self.add(room, own).ok_or("too many documents")?;
         Ok(got_of(whole, referrer, document, length))
     }
 }
@@ -523,7 +539,7 @@ mod tests {
             // One in it is in the same sandbox.
             let inner = Embedding::new(&security, None).document(&Url::parse("https://b.test/deep").unwrap(), &[], None);
             all.embed(frame, Embedder { judge: (*around).clone(), sandbox: words });
-            numbers.push([security, inner].map(|security| all.add(Judge { security, client: around.client.clone() }).unwrap()));
+            numbers.push([security, inner].map(|security| all.add(Some(frame), Judge { security, client: around.client.clone() }).unwrap()));
         }
         let (boxed, free) = (numbers[0], numbers[1]);
         assert!(boxed.iter().all(|n| all.get_in(1, *n).is_some_and(|judge| judge.origin() == "null")));
@@ -531,6 +547,33 @@ mod tests {
         // Nor is there anything in a frame that is gone.
         all.unembed(2);
         assert!(all.get_in(2, free[0]).is_none());
+    }
+
+    /// Two frames that allow the same differ all the same: a document of one of them
+    /// does not speak in the other, and a frame in it is in that one for good.
+    #[test]
+    fn a_document_stays_in_the_frame_that_it_was_given_to() {
+        let all = documents("https://b.test/", &[]);
+        let judge = || (*all.first()).clone();
+        let [one, two] = [1, 2].map(|room| {
+            all.embed(room, Embedder { judge: judge(), sandbox: Vec::new() });
+            all.add(Some(room), judge()).unwrap()
+        });
+        let own = all.add(None, judge()).unwrap();
+        assert!(all.get_in(1, one).is_some() && all.get_in(2, two).is_some());
+        assert!(all.get_in(2, one).is_none() && all.get_in(1, two).is_none());
+        assert!([own, FIRST].iter().all(|n| all.get(*n).is_some() && all.get_in(1, *n).is_none()));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let heard = asked.clone();
+        all.give_away(move |away| {
+            heard.lock().unwrap().push((away.from, away.room));
+            Some(9)
+        });
+        // Nobody is there, which is said to the one who gives them away.
+        for document in [one, two, own, EMBEDDER | 2] {
+            assert!(all.fetch(Want { document, ..frame("http://127.0.0.1:1/") }).is_ok());
+        }
+        assert_eq!(*asked.lock().unwrap(), [(None, Some(1)), (None, Some(2)), (None, None), (Some(2), Some(2))]);
     }
 
     #[test]
@@ -566,7 +609,7 @@ mod tests {
         let all = documents("https://a.test/", &[]);
         let headers = [("content-security-policy".to_owned(), "sandbox allow-scripts allow-same-origin".to_owned())];
         let security = PageSecurity::new(&Url::parse("https://a.test/in").unwrap(), &headers, None);
-        let framed = all.add(Judge { security, client: all.first().client.clone() }).unwrap();
+        let framed = all.add(None, Judge { security, client: all.first().client.clone() }).unwrap();
         let socket = |by: &Judge| by.socket("wss://b.test/", Vec::new(), Arc::default(), Arc::new(|| ())).err();
         let before = all.get(framed).unwrap();
         all.restrict(framed, &Meta::Policy("connect-src 'none'; frame-src 'none'".into()));
@@ -590,7 +633,7 @@ mod tests {
         let all = documents("https://a.test/", &[]);
         let judge = || Judge { security: all.first().security.clone(), client: all.first().client.clone() };
         for _ in 0..KEPT + 2 {
-            assert!(all.add(judge()).is_some());
+            assert!(all.add(None, judge()).is_some());
         }
         assert!(all.get(FIRST).is_some() && all.get(1).is_none() && all.get(2).is_none() && all.get(3).is_some());
     }

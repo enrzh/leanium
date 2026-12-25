@@ -2,8 +2,10 @@
 //! in it, and says of them what the page says of its own; it counts as little. What is
 //! in what the browser puts together itself:
 //!
-//! * each open frame has a block of numbers for the documents in it, and one that
-//!   claims to be in a frame has to have a number of that;
+//! * in which frame another one is follows from the document that has asked for it, and
+//!   never changes: the browser knows for which frame it gave that out;
+//! * each open frame has a block of numbers for the documents in it, and a stand-in in
+//!   the frame has to have a number of that;
 //! * where a frame is on the page follows from the places of all that are around it;
 //! * input reaches a frame only out of what the frame around it was sent.
 
@@ -83,28 +85,18 @@ impl Far {
 
     /// There is a stand-in with the number `me`. Returns whether that can be.
     pub(super) fn claim(&mut self, holder: Option<u32>, number: u32, me: u32) -> bool {
-        let parent = match holder {
-            None => of_page().contains(&me).then_some(None),
-            Some(_) => {
-                let has = |f: &Frame| f.open && f.site == holder && block(f.room).is_some_and(|b| b.contains(&me));
-                self.frames.iter().find(|(_, f)| has(f)).map(|(n, _)| Some(*n))
-            }
+        let Some(frame) = self.frames.get(&number).filter(|f| f.holder == holder && f.me.is_none()) else { return false };
+        // Where it is does not follow from that number, but the number from where it is.
+        let own = match frame.parent {
+            None => Some(of_page()),
+            Some(parent) => self.frames.get(&parent).filter(|p| p.open).and_then(|p| block(p.room)),
         };
-        let Some(parent) = parent else { return false };
-        // What is around it by its own word is in that frame, too, so under the sandboxes
-        // of that. Else its document was judged by those of another one.
-        let by = self.frames.get(&number).map_or(0, |f| f.by);
-        let is_in = |p: &Frame| self.site(holder).is_some_and(|s| s.documents.get_in(p.room, by).is_some());
-        if parent.and_then(|p| self.frames.get(&p)).is_some_and(|p| !is_in(p)) {
+        if own.is_none_or(|own| !own.contains(&me)) || self.frames.values().any(|f| f.me == Some(me)) {
             return false;
         }
-        let depth = parent.and_then(|p| self.frames.get(&p)).map_or(1, |p| p.depth + 1);
-        if self.frames.values().any(|f| f.me == Some(me)) {
-            return false;
+        if let Some(frame) = self.frames.get_mut(&number) {
+            frame.me = Some(me);
         }
-        let new = |f: &&mut Frame| f.holder == holder && f.me.is_none() && f.depth == depth;
-        let Some(frame) = self.frames.get_mut(&number).filter(new) else { return false };
-        (frame.me, frame.parent) = (Some(me), parent);
         true
     }
 
@@ -138,8 +130,7 @@ impl Far {
             frame.area = None;
         }
         for (number, area) in places {
-            // A place may be told just before the claim.
-            let own = |f: &&mut Frame| f.holder == holder && (f.parent == parent || f.me.is_none());
+            let own = |f: &&mut Frame| f.holder == holder && f.parent == parent;
             if let Some(frame) = self.frames.get_mut(&number).filter(own) {
                 frame.area = Some(area);
                 // The layout may have been shown before this was heard.
