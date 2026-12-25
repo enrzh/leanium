@@ -1331,7 +1331,8 @@ fn strict_cookies_stay_behind_on_links_from_other_sites() {
         }
     });
     let mut t = Bench::new(1.0);
-    let last = || seen.try_iter().last().unwrap();
+    // The icon of the tab is asked for after its page, whenever it comes.
+    let last = || seen.try_iter().filter(|(path, _)| path != "/favicon.ico").last().unwrap();
     let (all, lax) = ("strict=1; lax=1".to_owned(), "lax=1".to_owned());
     t.open(&format!("http://localhost:{port}/set"));
     t.open(&format!("http://localhost:{port}/link"));
@@ -1553,7 +1554,12 @@ fn a_profile_outlives_the_browser() {
         let profile = keep.then(|| free().unwrap());
         Bench::with(Options { profile, ..Options::default() }, 1.0)
     };
-    let took = || std::mem::take(&mut *log.lock().unwrap());
+    // Not the icon of the tab, which is asked for after the page.
+    let took = || {
+        let mut all = std::mem::take(&mut *log.lock().unwrap());
+        all.retain(|(path, _)| path != "/favicon.ico");
+        all
+    };
     let both = |cookie| vec![("/".to_owned(), cookie), ("/s.css".to_owned(), true)];
 
     let mut w = bench(true);
