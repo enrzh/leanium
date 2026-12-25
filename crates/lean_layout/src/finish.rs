@@ -485,12 +485,18 @@ impl Walk {
                     all = turned(all, st, &b);
                 }
                 // Those with anchors move without a layout, too.
-                let moves = &t.ties.movers;
-                let moves = !moves.is_empty() && moves.binary_search(&done.id).is_ok();
+                let owner = t.layers[done.layer as usize].owner;
+                // So do the layers in them.
+                let movers = &t.ties.movers;
+                let mut at = done.id;
+                let mut moves = false;
+                while !movers.is_empty() && !moves && at != NONE && at != owner {
+                    moves = movers.binary_search(&at).is_ok();
+                    at = t.b(at).parent;
+                }
                 if st.layout.position == Position::Fixed || moves {
                     all = Reach::ALL;
                 }
-                let owner = t.layers[done.layer as usize].owner;
                 let (_, y) = t.offset_to(done.id, owner);
                 let l = &mut t.layers[done.layer as usize];
                 (l.top, l.bottom) = (all.0[1] + y - SLACK, all.0[3] + y + SLACK);
