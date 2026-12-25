@@ -11,6 +11,7 @@ use lean_paint::{Point, Rect};
 use lean_style::StyleChange;
 
 use crate::boxes::{Kind, Tracks};
+use crate::build::{cut, MAX_MADE};
 use crate::flex::{add_names, cut_names, Name, MAX_NAME, MAX_NAMES};
 use crate::random::{random_html, smallest, Live, Random, PROPS};
 use crate::tests::{fonts, page};
@@ -479,4 +480,58 @@ fn very_many_tracks_in_very_many_grids() {
     assert!(all.iter().all(|n| *n == 10_000));
     // There is less room in tests.
     assert!((30..=40).contains(&all.len()), "{}", all.len());
+}
+
+/// All text that the style makes has one limit, wherever it is from.
+#[test]
+fn very_much_text_from_the_style() {
+    // Words, as a single one takes long. There are 40 KB of them.
+    let long = "\u{E9}\u{E9}\u{E9} ".repeat(5_800);
+    let attribute = format!("<i class=c title='{long}'></i>").repeat(20);
+    let (open, close) = ("<div>".repeat(40), "</div>".repeat(40));
+    let texts = [
+        "<i class=a></i>".repeat(20),
+        "<ol class=b><li>x</ol>".repeat(20),
+        "<ol class=o><li>x</ol>".repeat(20),
+        attribute,
+        "<q>x</q>".repeat(20),
+        format!("{open}x{close}"),
+    ];
+    let style = format!(
+        "<style>.a::before{{content:'{long}'}}.b{{list-style-type:'{long}'}}\
+         .o{{list-style:'{long}' inside}}.c::after{{content:attr(title)}}\
+         q{{quotes:'{long}' ''}}div{{counter-reset:n}}\
+         div::before{{content:counters(n,'{long}')}}</style>"
+    );
+    for (i, text) in texts.iter().enumerate() {
+        // The end is there, whatever was cut.
+        let p = page(&format!("{style}{text}<p id=end>end</p>"));
+        let all = p.out.tree.text.len();
+        assert!(all > MAX_MADE * 9 / 10, "{i}: {all}");
+        assert!(all < MAX_MADE + 1_000, "{i}: {all}");
+        assert!(p.rect("end").height > 0.0, "{i}");
+    }
+}
+
+#[test]
+fn texts_are_cut_between_letters() {
+    let t = "a\u{E9}\u{20AC}";
+    let cuts = [0, 1, 2, 3, 4, 5, 6, 9].map(|n| cut(t, n));
+    assert_eq!(cuts, [0, 1, 1, 3, 3, 3, 6, 6]);
+}
+
+/// Names of counters cost memory for each open element.
+#[test]
+fn very_many_counters() {
+    let names = |k: usize| (0..200).map(|i| format!("c{k}-{i} 1 ")).collect::<String>();
+    let open: String = (0..60)
+        .map(|k| format!("<div style='counter-reset:{}'>", names(k)))
+        .collect();
+    let html = format!(
+        "<style>#x::before{{content:counter(c0-7) counter(c59-7)}}</style>\
+         {open}<b id=x></b>"
+    );
+    let p = page(&html);
+    // The last ones are too many, and like those that nobody has set.
+    assert_eq!(&p.out.tree.text[..], "10");
 }

@@ -31,6 +31,19 @@ use crate::{ImageResolver, ResolvedImage};
 /// children of the box at the limit, which is also what HTML parsers in
 /// browsers do.
 const MAX_DEPTH: usize = 512;
+/// The most bytes of text that the style makes in a document: `content`,
+/// counters and markers. The rest is cut off. A rule can put a long text
+/// into each of very many elements. A million numbered lines take 7 MB.
+pub const MAX_MADE: usize = if cfg!(test) { 256 << 10 } else { 16 << 20 };
+/// What was there before an update stays in the list of texts. If that has got
+/// this long, an element with much text from the style is not built alone.
+const MAX_LEFT: usize = 4 * MAX_MADE;
+const MUCH_MADE: usize = 64 << 10;
+/// The most bytes of all text, whose places are kept in 32 bits. More is not
+/// shown.
+const MAX_TEXT: usize = u32::MAX as usize / 2;
+/// The most counters that there are at one place.
+const MAX_COUNTERS: usize = 10_000;
 /// Stands for an atomic inline in the text.
 const OBJECT: &str = "\u{FFFC}";
 
@@ -242,6 +255,9 @@ struct Builder<'a> {
     /// Where the current generated text belongs, and how many counters it has
     /// shown already.
     place: (u64, usize),
+    /// Bytes of text that the style made, and of all text.
+    made: usize,
+    texts_len: usize,
     /// Only one element is built.
     part: bool,
     /// With `part`, what [`Part`] says.
@@ -392,6 +408,8 @@ impl<'a> Builder<'a> {
             known: HashMap::new(),
             shown: Shown::default(),
             place: (0, 0),
+            made: 0,
+            texts_len: 0,
             part: false,
             numbers: None,
             texts: None,
@@ -436,6 +454,7 @@ pub fn build_part(
     b.part = true;
     (b.numbers, b.texts) = (Some(p.numbers), Some(p.texts));
     b.tree = std::mem::take(p.tree);
+    b.texts_len = b.tree.text.len();
     b.styles = std::mem::take(p.styles);
     b.derived = std::mem::take(p.derived);
     b.known = std::mem::take(p.known);
@@ -478,6 +497,7 @@ pub fn build_part(
     b.run(1);
     find_leads(&mut b.tree, &mut b.styles, &b.heads);
     b.entangled |= b.shown.odd_quotes || !b.quotes.is_empty();
+    b.entangled |= b.made > MUCH_MADE && b.texts_len > MAX_LEFT;
     let mut ok = !b.entangled && b.ctx.len() == 1;
     if p.atomic {
         let text = b.ctx.first().and_then(|c| c.buf.as_ref());
@@ -1682,6 +1702,11 @@ impl<'a> Builder<'a> {
                 return NONE;
             }
         }
+        // Other cases can make a letter three times as long.
+        if self.texts_len + 3 * text.len() > MAX_TEXT {
+            self.entangled = true;
+            return NONE;
+        }
         self.place(Class::Inline);
         let Some(buf) = self.buf() else { return NONE };
         let start = buf.text.len();
@@ -1705,7 +1730,8 @@ impl<'a> Builder<'a> {
         };
         append(buf, text, ws);
         let len = buf.text.len() - start;
-        if len == 0 || start + len > u32::MAX as usize / 2 {
+        self.texts_len += len;
+        if len == 0 {
             return NONE;
         }
         let mut rec = BoxRec::new(Kind::Text, style, node);
@@ -1716,7 +1742,12 @@ impl<'a> Builder<'a> {
     }
 
     /// Stores text that is not part of a line.
-    fn keep_text(&mut self, text: &str) -> (u32, u32) {
+    fn keep_text(&mut self, mut text: &str) -> (u32, u32) {
+        if self.texts_len + text.len() > MAX_TEXT {
+            self.entangled = true;
+            text = "";
+        }
+        self.texts_len += text.len();
         let start = self.tree.text.len() as u32;
         self.tree.text.push_str(text);
         (start, text.len() as u32)
@@ -2263,7 +2294,7 @@ impl<'a> Builder<'a> {
                 }
             } else {
                 let t = self.content_text(node, style, item);
-                text.push_str(&t);
+                text.push_str(&t[..self.take(&t)]);
             }
         }
         if !text.is_empty() {
@@ -2277,11 +2308,23 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// The text of an item of `content`.
+    /// How much of a text that the style makes is shown, which counts then.
+    fn take(&mut self, text: &str) -> usize {
+        let n = cut(text, MAX_MADE - self.made);
+        self.made += n;
+        n
+    }
+
+    /// The text of an item of `content`. Not much longer than what is shown of
+    /// it, unless it is there already.
     fn content_text(&mut self, node: NodeId, style: u32, item: &ContentItem) -> Rc<str> {
+        let room = MAX_MADE - self.made;
         match item {
             ContentItem::String(s) => s.clone(),
-            ContentItem::Attr(name) => self.doc.attr_by_name(node, name).unwrap_or("").into(),
+            ContentItem::Attr(name) => {
+                let t = self.doc.attr_by_name(node, name).unwrap_or("");
+                t[..cut(t, room)].into()
+            }
             ContentItem::Url(_) => "".into(),
             ContentItem::Counter(..) | ContentItem::Counters(..) if self.part => {
                 let (place, n) = self.place;
@@ -2290,17 +2333,30 @@ impl<'a> Builder<'a> {
                 self.entangled |= known.is_none();
                 known.map_or("".into(), |t| (**t).into())
             }
+            ContentItem::Counter(..) | ContentItem::Counters(..) if room == 0 => {
+                self.show(String::new())
+            }
             ContentItem::Counter(name, kind) => {
                 let t = ordinal(self.counter(name).unwrap_or(0), kind, self.map);
                 self.show(t)
             }
             ContentItem::Counters(name, sep, kind) => {
                 let all = self.counters.iter().filter(|c| c.name == *name);
-                let t: Vec<String> = all.map(|c| ordinal(c.value, kind, self.map)).collect();
-                self.show(match t.is_empty() {
-                    true => ordinal(0, kind, self.map),
-                    false => t.join(sep),
-                })
+                let (mut t, mut any) = (String::new(), false);
+                for c in all {
+                    if t.len() >= room {
+                        break;
+                    }
+                    if any {
+                        t.push_str(sep);
+                    }
+                    t.push_str(&ordinal(c.value, kind, self.map));
+                    any = true;
+                }
+                if !any {
+                    t = ordinal(0, kind, self.map);
+                }
+                self.show(t)
             }
             ContentItem::OpenQuote => {
                 let q = self.quote(node, style, 0);
@@ -2326,7 +2382,8 @@ impl<'a> Builder<'a> {
         self.shown.odd_quotes |= self.quotes.pop() != Some(node);
     }
 
-    fn show(&mut self, text: String) -> Rc<str> {
+    fn show(&mut self, mut text: String) -> Rc<str> {
+        text.truncate(cut(&text, MAX_MADE - self.made));
         let out = text.as_str().into();
         self.shown.texts.push((self.place.0, text.into()));
         out
@@ -2376,6 +2433,7 @@ impl<'a> Builder<'a> {
         let fence = self.frames.last().map_or(0, |f| f.fence);
         let fence = fence.min(self.counters.len());
         for c in st.rare.counter_reset.iter() {
+            let full = self.counters.len() >= MAX_COUNTERS;
             match self
                 .counters
                 .iter_mut()
@@ -2384,6 +2442,7 @@ impl<'a> Builder<'a> {
                 .find(|x| x.name == c.name)
             {
                 Some(x) => x.value = c.value,
+                None if full => {}
                 None => self.counters.push(Counter {
                     name: c.name.clone(),
                     value: c.value,
@@ -2392,9 +2451,11 @@ impl<'a> Builder<'a> {
             }
         }
         for c in st.rare.counter_increment.iter() {
+            let full = self.counters.len() >= MAX_COUNTERS;
             let inside = &mut self.counters[fence..];
             match inside.iter_mut().rev().find(|x| x.name == c.name) {
                 Some(x) => x.value = x.value.saturating_add(c.value),
+                None if full => {}
                 None => self.counters.push(Counter {
                     name: c.name.clone(),
                     value: c.value,
@@ -2403,9 +2464,11 @@ impl<'a> Builder<'a> {
             }
         }
         for c in st.rare.counter_set.iter() {
+            let full = self.counters.len() >= MAX_COUNTERS;
             let inside = &mut self.counters[fence..];
             match inside.iter_mut().rev().find(|x| x.name == c.name) {
                 Some(x) => x.value = c.value,
+                None if full => {}
                 None => self.counters.push(Counter {
                     name: c.name.clone(),
                     value: c.value,
@@ -2539,7 +2602,8 @@ impl<'a> Builder<'a> {
             let mut s = String::new();
             self.place = (place_of(node, 2), 0);
             for item in items.iter() {
-                s.push_str(&self.content_text(node, ink, item));
+                let t = self.content_text(node, ink, item);
+                s.push_str(&t[..self.take(&t)]);
             }
             text = Some(s);
             MarkerKind::Disc
@@ -2559,8 +2623,13 @@ impl<'a> Builder<'a> {
                     if inside && !self.part && numbered(&t) {
                         self.shown.inside.push((node.index() as u32, value));
                     }
-                    let mut s = ordinal(value, kind, self.map);
+                    let full = self.made == MAX_MADE;
+                    let mut s = match full {
+                        true => String::new(),
+                        false => ordinal(value, kind, self.map),
+                    };
                     match kind {
+                        _ if full => {}
                         ListStyleType::Disc
                         | ListStyleType::Circle
                         | ListStyleType::Square
@@ -2576,6 +2645,7 @@ impl<'a> Builder<'a> {
                         },
                         _ => s.push_str(". "),
                     }
+                    s.truncate(self.take(&s));
                     text = Some(s);
                     MarkerKind::Disc
                 }
@@ -2852,6 +2922,16 @@ pub fn same_boxes(a: &ComputedStyle, b: &ComputedStyle) -> bool {
         && v.content == w.content
         && v.content_visibility == w.content_visibility
         && crate::update::has_columns(a) == crate::update::has_columns(b)
+}
+
+/// The length of the start of a text that has `most` bytes, or less if that is
+/// inside of a character.
+pub fn cut(text: &str, most: usize) -> usize {
+    let ends = |n: &usize| text.is_char_boundary(*n);
+    match text.len() <= most {
+        true => text.len(),
+        false => (0..=most).rev().find(ends).unwrap_or(0),
+    }
 }
 
 /// Appends text with its white space processed.
