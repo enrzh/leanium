@@ -36,6 +36,10 @@ type Lpa = taffy::LengthPercentageAuto;
 const MAX_LINE: i32 = 1000;
 /// Grids with more rows than this are stacked instead.
 const MAX_ROWS: u32 = 20_000;
+/// `taffy` has no more explicit tracks than this, so further ones of a template
+/// are not even handed over. It ends the process if there are 65,536 of them in
+/// one repetition with names.
+const MAX_TRACKS: usize = 10_000;
 
 /// Height of the items that [`settle_rows`] adds: practically nothing.
 const SPECK: f32 = 0.004;
@@ -516,6 +520,8 @@ fn template(
 ) -> (Vec<GridTemplateComponent<Name>>, Vec<Vec<Name>>) {
     let (mut tracks, mut names) = (Vec::new(), vec![Vec::new()]);
     let mut named = false;
+    // So many more tracks matter.
+    let mut room = MAX_TRACKS;
     for t in list {
         match t {
             GridTrack::LineNames(n) => {
@@ -527,12 +533,18 @@ fn template(
             }
             // Of a box whose parent is no grid; it is like `none`.
             GridTrack::Subgrid => return (Vec::new(), Vec::new()),
-            GridTrack::Size(s) => tracks.push(GridTemplateComponent::Single(track(s, basis))),
+            _ if room == 0 => break,
+            GridTrack::Size(s) => {
+                room -= 1;
+                tracks.push(GridTemplateComponent::Single(track(s, basis)));
+            }
             GridTrack::Repeat(count, list) => {
                 let mut sizes = Vec::new();
                 let mut line_names = vec![Vec::new()];
                 for t in list.iter() {
                     match t {
+                        // The names in front of it are those of the last line.
+                        GridTrack::Size(_) if sizes.len() == room => break,
                         GridTrack::Size(s) => {
                             sizes.push(track(s, basis));
                             line_names.push(Vec::new());
@@ -549,11 +561,17 @@ fn template(
                     continue;
                 }
                 named |= line_names.iter().any(|n| !n.is_empty());
-                let count = match count {
-                    GridRepeat::Count(n) => RepetitionCount::Count((*n).clamp(1, MAX_LINE as u16)),
-                    GridRepeat::AutoFill => RepetitionCount::AutoFill,
-                    GridRepeat::AutoFit => RepetitionCount::AutoFit,
+                let most = room.div_ceil(sizes.len()).min(MAX_LINE as usize) as u16;
+                let (count, times) = match count {
+                    GridRepeat::Count(n) => {
+                        let n = (*n).clamp(1, most);
+                        (RepetitionCount::Count(n), n)
+                    }
+                    // At least once.
+                    GridRepeat::AutoFill => (RepetitionCount::AutoFill, 1),
+                    GridRepeat::AutoFit => (RepetitionCount::AutoFit, 1),
                 };
+                room = room.saturating_sub(sizes.len() * usize::from(times));
                 tracks.push(GridTemplateComponent::Repeat(GridTemplateRepetition {
                     count,
                     tracks: sizes,
@@ -822,8 +840,12 @@ impl<'a> Engine<'a> {
             (s.grid_template_columns, s.grid_template_column_names) = (columns, names);
             let (rows, names) = template(rows, h);
             (s.grid_template_rows, s.grid_template_row_names) = (rows, names);
-            s.grid_auto_columns = r.grid_auto_columns.iter().map(|t| track(t, w)).collect();
-            s.grid_auto_rows = r.grid_auto_rows.iter().map(|t| track(t, h)).collect();
+            let auto = |l: &[TrackSize], basis| {
+                let some = l.iter().take(MAX_TRACKS);
+                some.map(|t| track(t, basis)).collect()
+            };
+            s.grid_auto_columns = auto(&r.grid_auto_columns, w);
+            s.grid_auto_rows = auto(&r.grid_auto_rows, h);
             s.grid_auto_flow = match (r.grid_auto_flow.column, r.grid_auto_flow.dense) {
                 (false, false) => taffy::GridAutoFlow::Row,
                 (false, true) => taffy::GridAutoFlow::RowDense,

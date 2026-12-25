@@ -12,7 +12,7 @@ use lean_style::StyleChange;
 
 use crate::boxes::Kind;
 use crate::random::{random_html, smallest, Live, Random, PROPS};
-use crate::tests::fonts;
+use crate::tests::{fonts, page};
 use crate::{BoxIndex, Size, TextPosition, View};
 
 /// Lengths that are put into every property of [`LONG`].
@@ -370,4 +370,25 @@ fn hostile_sizes_do_not_end_the_process() {
     drop(std::panic::take_hook());
     let all: Vec<_> = failed.into_values().collect();
     assert!(all.is_empty(), "{}", all.join("\n\n"));
+}
+
+// ----- products of two numbers that a page chooses -----
+
+/// The names of the lines are counted against the tracks of a repetition, of
+/// which `taffy` counts no more than 65,535.
+#[test]
+fn more_tracks_in_a_repetition_than_can_be_counted() {
+    let tracks = "1px ".repeat(65_536);
+    for axis in ["columns", "rows"] {
+        for count in ["2", "auto-fill"] {
+            let html = format!(
+                "<div style='display:grid;width:99px;height:99px;grid-template-{axis}:\
+                 5px [a] repeat({count},{tracks}) [b]'><div id=x style='grid-{side}:a'></div></div>",
+                side = &axis[..axis.len() - 1],
+            );
+            let r = page(&html).rect("x");
+            let at = if axis == "columns" { r.x } else { r.y };
+            assert_eq!(at, 5.0, "{axis} {count}");
+        }
+    }
 }
