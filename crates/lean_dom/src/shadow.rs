@@ -720,8 +720,12 @@ impl Document {
     /// for assigned nodes, and at the microtask checkpoint before
     /// [`Document::take_slot_changes`]. [`Document::take_mutations`] calls it.
     pub fn update_slots(&mut self) {
-        while let Some(root) = self.shadow.as_mut().and_then(|s| s.changed.pop()) {
-            self.update_shadow(root);
+        // In the order of the changes, which is that of the signals. An update
+        // may lead to more.
+        while let Some(shadow) = self.shadow.as_mut().filter(|s| !s.changed.is_empty()) {
+            for root in std::mem::take(&mut shadow.changed) {
+                self.update_shadow(root);
+            }
         }
     }
 
