@@ -864,6 +864,23 @@ pub(crate) fn finish(scope: &mut v8::PinScope) {
     shared.state.borrow_mut().canvases.pending = false;
 }
 
+/// An `<img>` is about to get another picture: what script has drawn with the
+/// one it has is carried out first. Called with nothing borrowed.
+pub(crate) fn picture_leaves(scope: &mut v8::PinScope, element: NodeId) {
+    let shared = ffi::shared(scope);
+    let (hook, element) = {
+        let state = &mut *shared.state.borrow_mut();
+        if state.canvases.last == 0 {
+            return;
+        }
+        (state.hooks.draw.clone(), crate::bindings::wrap(scope, state, element))
+    };
+    if let (Some(hook), Some(element)) = (hook, element) {
+        v8::scope!(let scope, scope);
+        event_loop::call(scope, &hook, &[element.into()]);
+    }
+}
+
 /// The size a canvas gets of what script wants: nothing, if that is too large
 /// for one, or for all together. Those of canvas `id` are not counted.
 fn allowed(scope: &mut v8::PinScope, id: u32, size: [f64; 2]) -> [u32; 2] {

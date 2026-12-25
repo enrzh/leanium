@@ -1083,3 +1083,37 @@ fn events_of_pictures_are_for_what_they_ask_now() {
         assert_eq!(p.eval("L.join()"), "0,1:9");
     });
 }
+
+/// What is drawn is the picture that the element has at the call, and a pattern
+/// keeps it, whatever the element asks for next. A canvas that has seen a
+/// picture of another origin stays closed.
+#[test]
+fn a_canvas_keeps_the_picture_of_the_call() {
+    let other = Server::start(vec![route("/o.svg", "image/svg+xml", svg_of("blue"))]);
+    let server = Server::start(vec![
+        route("/p.html", "text/html", "<!doctype html><script>var L = []</script>"),
+        route("/red.svg", "image/svg+xml", svg_of("red")),
+        route("/blue.svg", "image/svg+xml", svg_of("blue")),
+    ]);
+    open(&Arc::new(Client::new(Default::default())), server.url("/p.html"), |p| {
+        let foreign = other.url("/o.svg");
+        p.eval(&format!("var keep = ['/red.svg', '/blue.svg', '{foreign}'].map((s) => {{ const i = new Image; i.onload = () => L.push(1); i.src = s; return i }}); 0"));
+        p.until("the pictures", |p| p.eval("L.length") == "3");
+        let draw = "x.drawImage(i, 0, 0); CHANGE";
+        let before = "x.fillStyle = x.createPattern(i, 'repeat'); x.fillRect(0, 0, 8, 8); CHANGE";
+        let after = "const q = x.createPattern(i, 'repeat'); CHANGE; x.fillStyle = q; x.fillRect(0, 0, 8, 8)";
+        for how in [draw, before, after] {
+            let mut run = |first: &str, change: &str| {
+                p.eval(&format!(
+                    "(() => {{ const i = new Image; i.src = '{first}'; const x = document.createElement('canvas').getContext('2d');
+                    {}; try {{ return x.getImageData(2, 2, 1, 1).data.join() }} catch (e) {{ return e.name }} }})()",
+                    how.replace("CHANGE", change)
+                ))
+            };
+            for change in ["i.src = '/blue.svg'", &format!("i.src = '{foreign}'"), "i.srcset = '/blue.svg'", "i.removeAttribute('src')"] {
+                assert_eq!(run("/red.svg", change), "255,0,0,255", "{how}: {change}");
+            }
+            assert_eq!(run(&foreign, "i.src = '/red.svg'"), "SecurityError", "{how}");
+        }
+    });
+}
