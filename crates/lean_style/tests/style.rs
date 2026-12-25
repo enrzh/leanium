@@ -5068,3 +5068,34 @@ fn addresses_are_trimmed_as_the_url_standard_says() {
     assert_eq!(image(" \u{1}a.png "), "https://e.com/a.png");
     assert_eq!(image("\u{a0}a.png"), "https://e.com/%C2%A0a.png");
 }
+
+#[test]
+fn boxes_float_to_sides_of_the_text() {
+    let page = Page::new(
+        "<style>.s { float: inline-start; clear: Inline-End } .e { float: inline-end; clear: inline-start }</style>
+         <div><p id=a class=s><p id=b class=e></div>
+         <div dir=rtl><p id=c class=s><p id=d class=e><p id=e class=s dir=ltr>
+         <p id=f class=s style='float: left; clear: both'><p id=g class=s style='position: absolute'></div>",
+    );
+    let of = |id: &str| {
+        let s = page.style(id);
+        let text = |name| property_value(&s, name).unwrap();
+        (
+            s.layout.float,
+            s.layout.clear,
+            text("float") + " " + &text("clear"),
+        )
+    };
+    let (start, end) = ("inline-start inline-end", "inline-end inline-start");
+    assert_eq!(of("a"), (Float::Left, Clear::Right, start.into()));
+    assert_eq!(of("b"), (Float::Right, Clear::Left, end.into()));
+    assert_eq!(of("c"), (Float::Right, Clear::Left, start.into()));
+    assert_eq!(of("d"), (Float::Left, Clear::Right, end.into()));
+    // Not its own direction, but the one around it.
+    assert_eq!(of("e"), (Float::Right, Clear::Left, start.into()));
+    assert_eq!(of("f"), (Float::Left, Clear::Both, "left both".into()));
+    assert_eq!(
+        of("g"),
+        (Float::None, Clear::Left, "none inline-end".into())
+    );
+}

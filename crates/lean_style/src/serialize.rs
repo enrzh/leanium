@@ -567,11 +567,17 @@ pub(crate) fn value_text(style: &ComputedStyle, value: Value) -> Option<String> 
             words($l.iter().map(|k| k.as_str()).collect(), $initial)
         };
     }
+    // As it was written.
+    let side = |is_any: bool, shift: u8| match style.rare.flow_sides >> shift & 3 {
+        1 if is_any => Some("inline-start"),
+        2 if is_any => Some("inline-end"),
+        _ => None,
+    };
     Some(texts! { value;
         Display(v) => v.as_str().into();
         Position(v) => v.as_str().into();
-        Float(v) => v.as_str().into();
-        Clear(v) => v.as_str().into();
+        Float(v) => side(v != Float::None, 0).unwrap_or(v.as_str()).into();
+        Clear(v) => side(v != Clear::None, 2).unwrap_or(v.as_str()).into();
         Visibility(v) => v.as_str().into();
         OverflowX | OverflowY(v) => v.as_str().into();
         BoxSizing(v) => v.as_str().into();

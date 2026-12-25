@@ -342,10 +342,12 @@ impl BlockBuilder {
             }
             self.siblings |= cx.sees_siblings.get();
             if !cx.dependent.get() && !cx.modern.get() {
-                out.extend(self.values.drain(..).map(match logical {
-                    true => Decl::Logical,
-                    false => Decl::Value,
-                }));
+                out.extend(self.values.drain(..).map(
+                    match logical || is_flow_side(property, text) {
+                        true => Decl::Logical,
+                        false => Decl::Value,
+                    },
+                ));
                 return true;
             }
         }
@@ -365,6 +367,15 @@ impl BlockBuilder {
         property.for_each_declared(|id| out.push(Decl::Late(id, late.clone())));
         true
     }
+}
+
+/// Whether a value of `float` or `clear` is a side of the text.
+fn is_flow_side(property: Property, text: &str) -> bool {
+    use PropertyId::{Clear, Float};
+    matches!(property, Property::Long(Float | Clear))
+        && Parser::new(text).expect_ident().is_ok_and(|word| {
+            word.eq_ignore_ascii_case("inline-start") || word.eq_ignore_ascii_case("inline-end")
+        })
 }
 
 /// Whether something in the value has to be replaced before it is parsed.
