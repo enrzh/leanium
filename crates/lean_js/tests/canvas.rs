@@ -503,6 +503,70 @@ fn images_and_pixels() {
     );
 }
 
+/// Script that runs while an argument is converted draws a picture of another
+/// origin, after the prelude had a look at the canvas.
+#[test]
+fn pixels_of_others_stay_unread_whatever_runs_in_between() {
+    let (mut js, host) = start();
+    run(
+        &mut js,
+        "var open = () => { const o = new OffscreenCanvas(4, 4), y = o.getContext('2d'); y.fillRect(0, 0, 4, 4); return [o, y]; };
+         // Draws and has it carried out, then gives what was asked for.
+         var trap = (y, v) => { const f = () => { y.drawImage(i, 0, 0); y.isPointInPath(0, 0); return v; }; return { toString: f, valueOf: f }; };
+         var told = [], tell = (name) => told.push(name);",
+    );
+    check(
+        &mut js,
+        &[
+            ("var k = document.createElement('canvas'), z = k.getContext('2d'); bad(() => k.toDataURL(trap(z, 'image/png')))", "SecurityError"),
+            ("k = document.createElement('canvas'); z = k.getContext('2d'); bad(() => k.toBlob(() => 0, trap(z, 'image/png')))", "SecurityError"),
+            // With methods of the page, the numbers reach native code as they are.
+            ("var [o, y] = open(); const { map, every } = Array.prototype;
+              Array.prototype.map = function (f) { return f === Math.trunc ? [trap(y, 0), 0, 1, 1] : map.call(this, f); };
+              Array.prototype.every = () => true;
+              var got = bad(() => y.getImageData(0, 0, 1, 1)); Array.prototype.map = map; Array.prototype.every = every; got", "SecurityError"),
+            // Copies are as much of another origin as the canvas.
+            ("[o, y] = open(); y.drawImage(i, 0, 0); var b = o.transferToImageBitmap(); var [p, w] = open(); w.drawImage(b, 0, 0); bad(() => w.getImageData(0, 0, 1, 1))", "SecurityError"),
+            ("[p, w] = open(); w.fillStyle = w.createPattern(b, 'repeat'); w.fillRect(0, 0, 1, 1); bad(() => w.getImageData(0, 0, 1, 1))", "SecurityError"),
+        ],
+    );
+    run(
+        &mut js,
+        "[o, y] = open(); o.convertToBlob({ type: trap(y, 'image/png') }).then(() => tell('blob'), (e) => tell(e.name));
+         var [r, q] = open(); q.drawImage(i, 0, 0); createImageBitmap(r).then((b) => { const [o, y] = open(); y.drawImage(b, 0, 0); tell(bad(() => y.getImageData(0, 0, 1, 1))); });",
+    );
+    js.run_until_idle(Duration::from_secs(1));
+    assert_eq!(run(&mut js, "told.join()"), "SecurityError,SecurityError");
+    assert!(host.0.borrow().errors.is_empty());
+}
+
+/// The list of texts and pictures goes through `push`, so the page can put
+/// something in it that runs script when it is read. That must find all
+/// canvases, with what is known of them.
+#[test]
+fn script_in_the_list_of_pictures_sees_the_canvases() {
+    let (mut js, host) = start();
+    run(
+        &mut js,
+        "var r = new OffscreenCanvas(4, 4), q = r.getContext('2d'); q.drawImage(i, 0, 0); q.isPointInPath(0, 0);
+         var o = new OffscreenCanvas(4, 4), y = o.getContext('2d'), list, seen;
+         const { push } = Array.prototype;
+         Array.prototype.push = function (...v) { if (v[0] === i) list = this; for (const one of v) this[this.length] = one; return this.length; };
+         y.drawImage(i, 0, 0);
+         Array.prototype.push = push;
+         Object.defineProperty(list, 0, { get() { seen ??= bad(() => q.getImageData(0, 0, 1, 1)); return i; } });
+         y.isPointInPath(0, 0);",
+    );
+    check(
+        &mut js,
+        &[
+            ("seen", "SecurityError"),
+            ("bad(() => y.getImageData(0, 0, 1, 1))", "SecurityError"),
+        ],
+    );
+    assert!(host.0.borrow().errors.is_empty());
+}
+
 #[test]
 fn offscreen_canvases_and_bitmaps() {
     let (mut js, host) = start();

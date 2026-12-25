@@ -453,9 +453,17 @@ const MAX_BATCH_BYTES: usize = 1 << 20;
 fn flush<'s>(scope: &mut v8::PinScope<'s, '_>, args: Args<'s>, _rv: Ret<'s>) {
     let mut numbers = floats(args.get(0));
     numbers.truncate(args.get(1).uint32_value(scope).unwrap_or(0) as usize);
-    let Ok(others) = v8::Local::<v8::Array>::try_from(args.get(2)) else {
+    let Ok(list) = v8::Local::<v8::Array>::try_from(args.get(2)) else {
         return;
     };
+    // The page can have got hold of the list, through a method of arrays that
+    // it replaced. So reading it may run script, which must neither see the
+    // state while it is taken out, nor come between the check whether a
+    // picture is for script and the drawing of it. All is read before that.
+    // Each operation names one of them at most.
+    let count = (list.length() as usize).min(numbers.len()) as u32;
+    let others: Vec<v8::Local<v8::Value>> =
+        (0..count).map_while(|i| list.get_index(scope, i)).collect();
     let shared = ffi::shared(scope);
     let max_path = shared.limits.canvas_path;
     // Out of the state, as the host may ask for the document.
@@ -476,7 +484,7 @@ fn flush<'s>(scope: &mut v8::PinScope<'s, '_>, args: Args<'s>, _rv: Ret<'s>) {
         };
         let (n, tail) = tail.split_at(count);
         rest = tail;
-        too_long |= drawing.step(scope, code, n, others, max_path);
+        too_long |= drawing.step(scope, code, n, &others, max_path);
     }
     drawing.send(scope);
     shared.state.borrow_mut().canvases = canvases;
@@ -527,13 +535,14 @@ impl Drawing<'_> {
     }
 
     /// One operation. Returns whether a path has become too long, and was
-    /// given up.
+    /// given up. Runs no script, so it converts nothing: what should be a text
+    /// and is none counts as missing.
     fn step<'s>(
         &mut self,
         scope: &mut v8::PinScope<'s, '_>,
         code: u8,
         n: &[f64],
-        others: v8::Local<'s, v8::Array>,
+        others: &[v8::Local<'s, v8::Value>],
         max_path: usize,
     ) -> bool {
         if code == code::SELECT {
@@ -567,7 +576,8 @@ impl Drawing<'_> {
             return too_long;
         }
         let dead = surface.pixels() == 0;
-        let other = |i: f64| others.get_index(scope, i as u32).filter(|_| i >= 0.0);
+        let other = |i: f64| others.get(i as usize).copied().filter(|_| i >= 0.0);
+        let text = |i: f64| other(i).filter(|t| t.is_string());
         let mut taints = false;
         let command = match code {
             code::SAVE => {
@@ -668,18 +678,18 @@ impl Drawing<'_> {
             }),
             code::SMOOTHING => CanvasCommand::Smoothing(n[0] != 0.0, n[1] as u8),
             code::FILTER => {
-                let text = other(n[0]).and_then(|t| to_text(scope, t));
+                let text = text(n[0]).and_then(|t| to_text(scope, t));
                 CanvasCommand::Filter(text.unwrap_or_default().into())
             }
             code::FONT => {
-                let families = other(n[0]);
+                let families = text(n[0]);
                 CanvasCommand::Font(font(scope, families, n))
             }
             code::FILL_RECT => CanvasCommand::FillRect(rect(n)),
             code::STROKE_RECT => CanvasCommand::StrokeRect(rect(n)),
             code::CLEAR_RECT => CanvasCommand::ClearRect(rect(n)),
             code::TEXT => {
-                let Some(text) = other(n[0]).and_then(|t| to_text(scope, t)) else {
+                let Some(text) = text(n[0]).and_then(|t| to_text(scope, t)) else {
                     return false;
                 };
                 CanvasCommand::Text {
@@ -831,7 +841,6 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add(s, natives, "canvasWrite", write);
     add(s, natives, "canvasEncode", encode);
     add(s, natives, "canvasDecode", decode);
-    add(s, natives, "canvasTainted", tainted);
     add(s, natives, "canvasColor", parse_color);
     add(s, natives, "canvasText", measure);
     add(s, natives, "canvasPath", convert_path);
@@ -995,18 +1004,23 @@ fn on_canvas([x, y, w, h]: [i64; 4], size: [u32; 2]) -> Option<[u32; 4]> {
     })
 }
 
-fn is_tainted(isolate: &v8::Isolate, id: u32) -> bool {
-    let canvases = &mut ffi::shared(isolate).state.borrow_mut().canvases;
-    canvases.get(id).is_some_and(|s| s.tainted)
-}
-
-fn tainted(scope: Scope, args: Args, mut rv: Ret) {
-    let id = args.get(0).uint32_value(scope).unwrap_or(0);
-    rv.set_bool(is_tainted(scope, id));
+/// Whether script may have the pixels of a canvas. Throws if not. All that
+/// gives out pixels asks this right before it reads them: converting an
+/// argument can run script, which draws a picture of another origin.
+fn may_read(scope: &mut v8::PinScope, id: u32) -> bool {
+    let tainted = {
+        let canvases = &mut ffi::shared(scope).state.borrow_mut().canvases;
+        canvases.get(id).is_some_and(|s| s.tainted)
+    };
+    if tainted {
+        let why = "the canvas has pixels of another origin";
+        throw_dom(scope, "SecurityError", why);
+    }
+    !tainted
 }
 
 /// The pixels of an area as RGBA, not premultiplied. What is not on the canvas
-/// is transparent.
+/// is transparent. For script only after [`may_read`].
 fn pixels(isolate: &v8::Isolate, id: u32, area: [i64; 4]) -> Vec<u8> {
     let [x, y, w, h] = area;
     let mut out = vec![0; (w * h * 4) as usize];
@@ -1032,12 +1046,15 @@ fn pixels(isolate: &v8::Isolate, id: u32, area: [i64; 4]) -> Vec<u8> {
 }
 
 /// `canvasRead(id, x, y, width, height)`: a `Uint8Array`, or `undefined` if
-/// that is too much.
+/// that is too much. Throws if the pixels are not for script.
 fn read(scope: Scope, args: Args, mut rv: Ret) {
     let id = args.get(0).uint32_value(scope).unwrap_or(0);
     let Some(area) = area(scope, &args, 1) else {
         return;
     };
+    if !may_read(scope, id) {
+        return;
+    }
     let bytes = pixels(scope, id, area);
     if let Some(array) = byte_array(scope, bytes) {
         rv.set(array.into());
@@ -1081,7 +1098,7 @@ fn write(scope: Scope, args: Args, _rv: Ret) {
 }
 
 /// `canvasEncode(id, type, quality)`: `[type, bytes]`, or `undefined` for a
-/// canvas without pixels.
+/// canvas without pixels. Throws if they are not for script.
 fn encode(scope: Scope, args: Args, mut rv: Ret) {
     let id = args.get(0).uint32_value(scope).unwrap_or(0);
     let kind = to_text(scope, args.get(1)).unwrap_or_default();
@@ -1091,6 +1108,9 @@ fn encode(scope: Scope, args: Args, mut rv: Ret) {
         .then(|| quality.number_value(scope))
         .flatten()
         .filter(|q| (0.0..=1.0).contains(q));
+    if !may_read(scope, id) {
+        return;
+    }
     let shared = ffi::shared(scope);
     let size = shared.state.borrow_mut().canvases.get(id).map(|s| s.size);
     let Some([w, h]) = size.filter(|s| s[0] > 0 && s[1] > 0) else {
