@@ -311,6 +311,19 @@ fn pseudo_elements_and_what_they_belong_to() {
     assert_eq!((x, y), (a.x + 15.0, a.y + 20.0));
 }
 
+/// Texts keep where their letters are where other boxes keep their first
+/// child.
+#[test]
+fn anchors_after_texts() {
+    let p = page(
+        "<!DOCTYPE html><body style='margin:0'><p>x</p><p>more text</p>\
+         <div id=a style='anchor-name:--a;width:40px;height:20px'></div>\
+         <div id=b style='position:absolute;left:anchor(--a right, 5px);top:0;width:1px;\
+         height:1px'></div>",
+    );
+    assert_eq!(p.rect("b").x, 40.0);
+}
+
 #[test]
 fn updates_with_anchors() {
     let mut p = Live::new(
