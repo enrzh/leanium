@@ -364,7 +364,8 @@ impl RecentValues {
 /// Freed node slots, attribute blocks and class lists are recycled through
 /// free lists. Dead text is reclaimed by compacting the text arena once more
 /// than half of it is dead, which keeps mutation amortised O(changed data).
-/// Interned names are never freed while the document lives.
+/// Interned names are never freed while the document lives; see
+/// [`Document::set_max_name_bytes`].
 ///
 /// Each store is one [`PageVec`]: past 32 KB it is a mapping of its own, so
 /// dropping the document returns its memory to the OS at once.
@@ -706,6 +707,21 @@ impl Document {
     /// Interns a string, case-sensitively.
     pub fn intern(&mut self, s: &str) -> Atom {
         self.interner.intern(s)
+    }
+
+    /// The size of all names, ids and classes that were ever used in this
+    /// document, which never shrinks: their text and 16 bytes for each. O(1).
+    pub fn name_bytes(&self) -> usize {
+        self.interner.size()
+    }
+
+    /// Sets the [size](Document::name_bytes) from which on ids and classes that
+    /// are new to the document do not count: the attributes have their values,
+    /// but [`Document::id`] and [`Document::classes`] leave them out, so nothing
+    /// is found by them. What the document knows already works as before, and
+    /// so do names of elements and attributes. The default is 256 MB.
+    pub fn set_max_name_bytes(&mut self, bytes: usize) {
+        self.interner.max_bytes = bytes;
     }
 
     /// The atom for a string if this document already knows it. `None` means
@@ -1073,7 +1089,7 @@ impl Document {
                     .collect();
                 for (.., value) in attrs.iter().filter(|a| a.2.len() <= SHARE_LIMIT) {
                     // Where there is one copy there are often many.
-                    self.interner.intern(value);
+                    self.interner.intern_value(value);
                 }
                 let all = attrs.iter().map(|(ns, name, value)| (*ns, *name, &value[..]));
                 self.init_attrs(copy, all, |_, name| name);
@@ -1455,7 +1471,8 @@ impl Document {
         })
     }
 
-    /// The element's id. `None` if absent or empty.
+    /// The element's id. `None` if absent or empty, or if there are too many
+    /// names, see [`Document::set_max_name_bytes`].
     pub fn id(&self, id: NodeId) -> Option<Atom> {
         Some(self.element(id).id).filter(|&a| a != Atom::EMPTY)
     }
@@ -1789,7 +1806,8 @@ impl Document {
     /// Stores a value and updates the parsed id or class list.
     fn store_attr(&mut self, e: usize, key: u32, value: &str) -> AttrSlot {
         if key == AttrSlot::key(Namespace::None, atoms::ID) {
-            let id = self.interner.intern(value);
+            // An id that gets no atom is only a value like others.
+            let id = self.interner.intern_value(value);
             self.elements[e].id = id;
             if id != Atom::EMPTY {
                 return AttrSlot::atom(key, id);
@@ -1809,7 +1827,7 @@ impl Document {
             if let Some(recent) = &self.recent {
                 let (seen, at) = recent.0[hash as usize % RecentValues::SIZE];
                 if seen == (hash >> 32) as u32 && self.values.get(at) == value {
-                    let a = self.interner.intern(value);
+                    let a = self.interner.intern_value(value);
                     if a != Atom::EMPTY {
                         return AttrSlot::atom(key, a);
                     }
@@ -1852,8 +1870,8 @@ impl Document {
         let mut n = 0;
         let mut tokens = value.split_ascii_whitespace();
         for token in &mut tokens {
-            let c = self.interner.intern(token);
-            if short[..n].contains(&c) {
+            let c = self.interner.intern_value(token);
+            if c == Atom::EMPTY || short[..n].contains(&c) {
                 continue;
             }
             if n == SHORT {
@@ -1862,8 +1880,8 @@ impl Document {
                 seen.insert(c);
                 list.push(c);
                 for token in tokens {
-                    let c = self.interner.intern(token);
-                    if seen.insert(c) && list.len() < u16::MAX as usize {
+                    let c = self.interner.intern_value(token);
+                    if c != Atom::EMPTY && seen.insert(c) && list.len() < u16::MAX as usize {
                         list.push(c);
                     }
                 }

@@ -440,3 +440,38 @@ fn the_result_does_not_depend_on_the_cuts() {
         assert!(f.nodes.iter().all(|&n| d.is_alive(n) && d.parent(n).is_none()));
     }
 }
+
+#[test]
+fn values_set_one_after_the_other_do_not_stay() {
+    const MAX: usize = 1 << 20;
+    let mut d = Document::new();
+    d.set_max_name_bytes(MAX);
+    let (el, other) = (d.create_element("p"), d.create_element("p"));
+    d.set_attr(other, "id", "known").unwrap();
+    // 10 MB each, as an id, in a class list and in markup.
+    let long = "x".repeat(50_000);
+    for i in 0..200 {
+        d.set_attr(el, "id", &format!("{i}{long}")).unwrap();
+        d.set_attr(el, "class", &format!("known {i}-{long} known {long}-{i}")).unwrap();
+        for n in d.parse_fragment(el, &format!("<i id={i}_{long}>")) {
+            d.remove(n).unwrap();
+        }
+    }
+    // And many short ones.
+    for i in 0..100_000 {
+        d.set_attr(el, "id", &format!("i{i}")).unwrap();
+    }
+    assert!(d.name_bytes() <= MAX, "{}", d.name_bytes());
+    assert!(d.memory_usage().total() < 8 * MAX, "{:?}", d.memory_usage());
+    // The attributes are there, what is known is found, the rest is not.
+    assert_eq!((d.attr(el, atoms::ID), d.id(el)), (Some("i99999"), None));
+    assert_eq!(d.classes(el), [d.atom("known").unwrap()]);
+    assert_eq!(d.attr(el, atoms::CLASS).map(str::len), Some(100_000 + 21));
+    d.set_attr(el, "id", "known").unwrap();
+    assert_eq!((d.id(el), d.id(el).is_some()), (d.id(other), true));
+    // Names of attributes and elements still work.
+    d.set_attr(el, "data-new", "1").unwrap();
+    assert_eq!(d.attr_by_name(el, "data-new"), Some("1"));
+    let new = d.create_element("x-new");
+    assert_eq!(d.tag_name(new), Some("x-new"));
+}

@@ -552,14 +552,34 @@ fn shared() -> &'static Shared {
     })
 }
 
+/// Default for [`Interner::max_bytes`]. Five million ids of the length of a
+/// UUID fit, more than a page may have nodes at a time in one task.
+const MAX_BYTES: usize = 256 << 20;
+/// What an atom takes besides its text: an end offset and, on average, two to
+/// three slots of the table.
+const ATOM_BYTES: usize = 16;
+
 /// Per-document interner. Static names cost it nothing; dynamic names are
 /// stored back to back in one string.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Interner {
     text: PageString,
     /// End offset in `text` of each dynamic atom.
     ends: PageVec<u32>,
     table: Table,
+    /// From this size on, attribute values do not become atoms any more.
+    pub max_bytes: usize,
+}
+
+impl Default for Interner {
+    fn default() -> Self {
+        Interner {
+            text: PageString::default(),
+            ends: PageVec::default(),
+            table: Table::default(),
+            max_bytes: MAX_BYTES,
+        }
+    }
 }
 
 impl Interner {
@@ -613,6 +633,22 @@ impl Interner {
     /// [`Interner::lookup`] for a string that is not empty.
     pub fn lookup_hashed(&self, s: &str, hash: u64) -> Option<Atom> {
         self.find(s, hash).ok()
+    }
+
+    /// The size of all atoms, without what is allocated ahead.
+    pub fn size(&self) -> usize {
+        self.text.len() + self.ends.len() * ATOM_BYTES
+    }
+
+    /// Interns an id, a class or another attribute value. Atoms stay for good
+    /// and a page can set any number of values one after the other, so beyond
+    /// `max_bytes` this only finds those that exist; for others it returns
+    /// [`Atom::EMPTY`].
+    pub fn intern_value(&mut self, s: &str) -> Atom {
+        if self.size() + s.len() + ATOM_BYTES > self.max_bytes {
+            return self.lookup(s).unwrap_or(Atom::EMPTY);
+        }
+        self.intern(s)
     }
 
     /// Interns `s`. If the 32-bit space is exhausted, returns [`Atom::EMPTY`].
