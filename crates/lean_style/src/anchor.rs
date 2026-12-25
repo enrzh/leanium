@@ -21,10 +21,16 @@ use crate::values::{
 
 /// Names in one `anchor-name` or `anchor-scope`; nobody has as many.
 const MAX_NAMES: usize = 64;
+/// Bytes of a name. Layout compares them for each box that has one.
+const MAX_NAME: usize = 1024;
+/// Parts of a calculation about an anchor: each box works it out for itself.
+const MAX_NODES: usize = 1024;
 
 /// A name that begins with two dashes.
 pub(crate) fn dashed_name(input: &mut Parser) -> Res<Rc<str>> {
-    crate::parse::ident(input, |s| s.starts_with("--").then(|| s.into()))
+    crate::parse::ident(input, |s| {
+        (s.starts_with("--") && s.len() <= MAX_NAME).then(|| s.into())
+    })
 }
 
 fn dashed_names(input: &mut Parser) -> Res<List<Rc<str>>> {
@@ -665,69 +671,135 @@ fn side_asks(l: &LengthOrAuto) -> bool {
     matches!(l, LengthOrAuto::Length(l) if length_asks(l))
 }
 
-/// The answers to the functions in one property.
-type Find<'a> = &'a mut dyn FnMut(&AnchorFn) -> Option<f32>;
-
-/// Puts the answers in, or what stands in for them. False if there is a
-/// function with neither: then the whole value is that of no declaration.
-fn answer(n: &mut CalcNode, find: Find) -> bool {
-    let new = match n {
-        CalcNode::Linear { .. } | CalcNode::Basis => return true,
-        CalcNode::Sum(v) | CalcNode::Min(v) | CalcNode::Max(v) => {
-            return v.iter_mut().all(|n| answer(n, find));
-        }
-        CalcNode::Scale(_, n) => return answer(n, find),
-        CalcNode::Math(m) => return m.parts_mut().into_iter().all(|n| answer(n, find)),
-        CalcNode::Within(_, l) => return answer_length(l, find),
+/// How many parts a calculation has, all that is inside included.
+fn nodes(n: &CalcNode) -> usize {
+    let all = |v: &[CalcNode]| v.iter().map(nodes).sum::<usize>();
+    1 + match n {
+        CalcNode::Linear { .. } | CalcNode::Basis => 0,
+        CalcNode::Sum(v) | CalcNode::Min(v) | CalcNode::Max(v) => all(v),
+        CalcNode::Scale(_, n) => nodes(n),
+        CalcNode::Math(m) => m.parts().into_iter().map(nodes).sum(),
+        CalcNode::Within(_, l) => length_nodes(l),
+        CalcNode::Anchor(f) => f.fallback.as_ref().map_or(0, length_nodes),
         CalcNode::Sized(c) => {
-            let (basis, value) = c.parts_mut();
-            return answer(value, find)
-                && match basis {
-                    SizeBasis::Size(Size::Length(l)) => answer_length(l, find),
-                    _ => true,
-                };
-        }
-        CalcNode::Anchor(f) => match find(f) {
-            Some(v) => linear(finite(v), 0.0),
-            None => {
-                let Some(l) = &mut f.fallback else {
-                    return false;
-                };
-                if !answer_length(l, find) {
-                    return false;
+            let (basis, value) = c.parts();
+            nodes(value)
+                + match basis {
+                    SizeBasis::Size(Size::Length(l)) => length_nodes(l),
+                    _ => 0,
                 }
-                l.node()
-            }
-        },
-    };
-    *n = new;
-    true
-}
-
-fn answer_length(l: &mut LengthPercentage, find: Find) -> bool {
-    let LengthPercentage::Calc(n) = l else {
-        return true;
-    };
-    let mut own = (**n).clone();
-    if !answer(&mut own, find) {
-        return false;
+        }
     }
-    // Without a percentage left it is as good as a plain length.
-    *l = match is_plain(&own) {
-        true => LengthPercentage::Px(finite(own.resolve(0.0))),
-        false => to_lp(own),
-    };
-    true
 }
 
-fn is_plain(n: &CalcNode) -> bool {
+fn length_nodes(l: &LengthPercentage) -> usize {
+    match l {
+        LengthPercentage::Calc(n) => nodes(n),
+        _ => 1,
+    }
+}
+
+/// Whether a value that was just parsed may be used: one about anchors has to
+/// be of a size that each box can have for itself.
+pub(crate) fn is_small(l: &LengthPercentage) -> bool {
+    !length_asks(l) || length_nodes(l) <= MAX_NODES
+}
+
+/// The answers to the functions in one property.
+struct Answers<'a> {
+    find: &'a mut dyn FnMut(&AnchorFn) -> Option<f32>,
+    /// What percentages are of. Without it they stay.
+    basis: Option<f32>,
+    /// How many parts may still be looked at.
+    left: &'a mut usize,
+}
+
+impl Answers<'_> {
+    /// Puts the answers in, or what stands in for them. False if there is a
+    /// function with neither: then the whole value is that of no declaration.
+    fn put(&mut self, n: &mut CalcNode) -> bool {
+        let new = match n {
+            CalcNode::Linear { .. } | CalcNode::Basis => return true,
+            CalcNode::Sum(v) | CalcNode::Min(v) | CalcNode::Max(v) => {
+                return v.iter_mut().all(|n| self.put(n));
+            }
+            CalcNode::Scale(_, n) => return self.put(n),
+            CalcNode::Math(m) => return m.parts_mut().into_iter().all(|n| self.put(n)),
+            CalcNode::Within(_, l) => return self.put_length(l),
+            CalcNode::Sized(c) => {
+                let (basis, value) = c.parts_mut();
+                return self.put(value)
+                    && match basis {
+                        SizeBasis::Size(Size::Length(l)) => self.put_length(l),
+                        _ => true,
+                    };
+            }
+            CalcNode::Anchor(f) => match (self.find)(f) {
+                Some(v) => linear(finite(v), 0.0),
+                None => {
+                    let Some(l) = &mut f.fallback else {
+                        return false;
+                    };
+                    if !self.put_length(l) {
+                        return false;
+                    }
+                    l.node()
+                }
+            },
+        };
+        *n = new;
+        true
+    }
+
+    fn put_length(&mut self, l: &mut LengthPercentage) -> bool {
+        let LengthPercentage::Calc(n) = l else {
+            return true;
+        };
+        if !asks(n) {
+            return true;
+        }
+        let Some(left) = self.left.checked_sub(nodes(n)) else {
+            *self.left = 0;
+            return false;
+        };
+        *self.left = left;
+        let mut own = (**n).clone();
+        if !self.put(&mut own) {
+            return false;
+        }
+        // Nearly always it is a plain length then, and the copy goes away.
+        *l = match self.basis {
+            Some(basis) if is_known(&own, true) => LengthPercentage::Px(finite(own.resolve(basis))),
+            None if is_known(&own, false) => LengthPercentage::Px(finite(own.resolve(0.0))),
+            _ => to_lp(own),
+        };
+        true
+    }
+}
+
+/// Whether nothing but what percentages are of is needed to work it out, or
+/// not even that.
+fn is_known(n: &CalcNode, basis: bool) -> bool {
     match n {
-        CalcNode::Linear { percent, .. } => *percent == 0.0,
-        CalcNode::Sum(v) | CalcNode::Min(v) | CalcNode::Max(v) => v.iter().all(is_plain),
-        CalcNode::Scale(_, n) => is_plain(n),
-        CalcNode::Math(m) => m.parts().into_iter().all(is_plain),
+        CalcNode::Linear { percent, .. } => basis || *percent == 0.0,
+        CalcNode::Sum(v) | CalcNode::Min(v) | CalcNode::Max(v) => {
+            v.iter().all(|n| is_known(n, basis))
+        }
+        CalcNode::Scale(_, n) => is_known(n, basis),
+        CalcNode::Math(m) => m.parts().into_iter().all(|n| is_known(n, basis)),
         CalcNode::Basis | CalcNode::Within(..) | CalcNode::Sized(_) | CalcNode::Anchor(_) => false,
     }
+}
+
+/// What percentages are of, for [`ComputedStyle::with_anchors`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AnchorRoom {
+    /// The width of the containing block, for insets and sizes.
+    pub width: f32,
+    /// Its height.
+    pub height: f32,
+    /// For all margins.
+    pub margin: f32,
 }
 
 impl ComputedStyle {
@@ -755,24 +827,40 @@ impl ComputedStyle {
     /// The style with a length in the place of each such function. `find`
     /// gives it in px, or `None` if there is no such anchor or it has no such
     /// side; then it is what stands in for it. Without that the property has
-    /// its initial value.
+    /// its initial value. With a `room`, percentages next to them become
+    /// lengths, too.
+    ///
+    /// `left` says how many parts of calculations may be looked at, and is as
+    /// many less afterwards; without any left there are no answers.
     pub fn with_anchors(
         &self,
+        room: Option<AnchorRoom>,
+        left: &mut usize,
         find: &mut dyn FnMut(PropertyId, &AnchorFn) -> Option<f32>,
     ) -> ComputedStyle {
         let mut out = self.clone();
         if !self.has_anchor_functions() {
             return out;
         }
+        let mut put = |l: &mut LengthPercentage, id, basis: fn(AnchorRoom) -> f32| {
+            let mut answers = Answers {
+                find: &mut |f| find(id, f),
+                basis: room.map(basis),
+                left: &mut *left,
+            };
+            answers.put_length(l)
+        };
+        let (across, down): (fn(AnchorRoom) -> f32, fn(AnchorRoom) -> f32) =
+            (|r| r.width, |r| r.height);
         let b = Rc::make_mut(&mut out.layout);
-        for (l, id) in [
-            (&mut b.top, PropertyId::Top),
-            (&mut b.right, PropertyId::Right),
-            (&mut b.bottom, PropertyId::Bottom),
-            (&mut b.left, PropertyId::Left),
+        for (l, id, basis) in [
+            (&mut b.top, PropertyId::Top, down),
+            (&mut b.right, PropertyId::Right, across),
+            (&mut b.bottom, PropertyId::Bottom, down),
+            (&mut b.left, PropertyId::Left, across),
         ] {
             if let LengthOrAuto::Length(v) = l {
-                if !answer_length(v, &mut |f| find(id, f)) {
+                if !put(v, id, basis) {
                     *l = LengthOrAuto::Auto;
                 }
             }
@@ -784,21 +872,21 @@ impl ComputedStyle {
             (&mut b.margin_left, PropertyId::MarginLeft),
         ] {
             if let LengthOrAuto::Length(v) = l {
-                if !answer_length(v, &mut |f| find(id, f)) {
+                if !put(v, id, |r| r.margin) {
                     *v = LengthPercentage::ZERO;
                 }
             }
         }
-        for (s, id, initial) in [
-            (&mut b.width, PropertyId::Width, Size::Auto),
-            (&mut b.height, PropertyId::Height, Size::Auto),
-            (&mut b.min_width, PropertyId::MinWidth, Size::Auto),
-            (&mut b.min_height, PropertyId::MinHeight, Size::Auto),
-            (&mut b.max_width, PropertyId::MaxWidth, Size::None),
-            (&mut b.max_height, PropertyId::MaxHeight, Size::None),
+        for (s, id, basis, initial) in [
+            (&mut b.width, PropertyId::Width, across, Size::Auto),
+            (&mut b.height, PropertyId::Height, down, Size::Auto),
+            (&mut b.min_width, PropertyId::MinWidth, across, Size::Auto),
+            (&mut b.min_height, PropertyId::MinHeight, down, Size::Auto),
+            (&mut b.max_width, PropertyId::MaxWidth, across, Size::None),
+            (&mut b.max_height, PropertyId::MaxHeight, down, Size::None),
         ] {
             if let Size::Length(v) = s {
-                if !answer_length(v, &mut |f| find(id, f)) {
+                if !put(v, id, basis) {
                     *s = initial;
                 } else if let LengthPercentage::Px(v) = v {
                     *v = v.max(0.0);
