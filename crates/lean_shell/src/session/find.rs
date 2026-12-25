@@ -93,6 +93,8 @@ pub(super) struct Search {
     /// The text that is searched, and of which layout and document it is.
     page: Option<((u64, u64), Arc<Folded>)>,
     area: Option<Arc<Area>>,
+    /// The text was given back while nobody saw the page, and is wanted again.
+    asleep: bool,
     /// Whether the matches are those of `what` in `page`.
     current: bool,
     all: Arc<Vec<Span>>,
@@ -672,6 +674,9 @@ impl PageSession<'_> {
         if self.search.is_none() {
             return false;
         }
+        if let Some(s) = &mut self.search {
+            s.asleep = false;
+        }
         self.thaw();
         self.refresh_now();
         let version = match &self.engine {
@@ -681,7 +686,7 @@ impl PageSession<'_> {
         let of = (self.generation(), version);
         if let Some(s) = self.search.as_mut().filter(|s| s.page.as_ref().is_none_or(|p| p.0 != of)) {
             // The old text goes before there is a new one.
-            s.rest();
+            s.forget();
             let page = {
                 let v = self.view.borrow();
                 let Some(styles) = &v.styles else { return false };
@@ -726,7 +731,7 @@ impl PageSession<'_> {
         if let Some(c) = &s.coming {
             return Some(c.due);
         }
-        if !s.steps.is_empty() || s.pace.seen != self.generation() {
+        if s.asleep || s.current && !s.steps.is_empty() || s.pace.seen != self.generation() {
             return Some(now);
         }
         s.pace.due()
@@ -762,10 +767,16 @@ impl PageSession<'_> {
             }
             return;
         }
-        if !s.steps.is_empty() {
+        let at = s.at;
+        if s.asleep {
+            if self.read_page() {
+                self.ask(at);
+            }
             return;
         }
-        let at = s.at;
+        if s.current && !s.steps.is_empty() {
+            return;
+        }
         if s.pace.due().is_some_and(|at| at <= now) {
             s.pace.spare = s.pace.spare.saturating_sub(1);
             if self.read_page() {
@@ -776,8 +787,8 @@ impl PageSession<'_> {
         // Until a page that has changed was searched again, the marks stay.
         let (scroll, height) = (self.scroll(), self.height());
         let Some(s) = &self.search else { return };
-        let covered = s.page.is_some() && s.area.as_ref().is_some_and(|a| a.covers(generation, scroll, height));
-        if s.generation == generation && !covered && !self.is_outdated() && self.read_page() {
+        let covered = s.area.as_ref().is_some_and(|a| a.covers(generation, scroll, height));
+        if s.current && s.generation == generation && !covered && !self.is_outdated() && self.read_page() {
             self.ask(at);
         }
     }
@@ -1070,6 +1081,7 @@ impl Search {
             what: "".into(),
             page: None,
             area: None,
+            asleep: false,
             current: false,
             all: Arc::default(),
             more: false,
@@ -1086,8 +1098,13 @@ impl Search {
         }
     }
 
-    /// Lets go of the text. It is read again when it is needed.
+    /// Lets go of the text until the page is seen again.
     pub(super) fn rest(&mut self) {
+        self.forget();
+        self.asleep = true;
+    }
+
+    fn forget(&mut self) {
         (self.page, self.area, self.coming, self.current) = (None, None, None, false);
         self.finder.send(None);
     }
@@ -1279,13 +1296,28 @@ mod tests {
             let start = Instant::now();
             while s.search.as_ref().unwrap().coming.is_none() {
                 assert!(start.elapsed() < Duration::from_secs(20), "it is not read again");
-                s.refresh();
-                s.overlay();
+                s.run(Instant::now());
             }
             assert_eq!(answer(s).count, 2);
             let kept = Arc::downgrade(&s.search.as_ref().unwrap().page.as_ref().unwrap().1);
             s.command(Command::Find(String::new()), Instant::now());
             gone(&kept);
+        });
+    }
+
+    /// The page is hidden while a step waits for the answer: it goes on later, and
+    /// nothing turns in circles meanwhile.
+    #[test]
+    fn steps_survive_a_hidden_page() {
+        with("<p>needle</p>", |s| {
+            s.command(Command::Find("needle".into()), Instant::now());
+            s.command(Command::FindNext { back: false }, Instant::now());
+            s.command(Command::Visible(false), Instant::now());
+            assert!(s.search.as_ref().unwrap().coming.is_none());
+            s.command(Command::Visible(true), Instant::now());
+            s.run(Instant::now());
+            assert!(s.search.as_ref().unwrap().coming.is_some());
+            assert_eq!(answer(s).at, Some(0));
         });
     }
 
@@ -1303,12 +1335,14 @@ mod tests {
             s.command(Command::Scroll(0.0, 5_000.0), Instant::now());
             s.overlay();
             assert!(s.search.as_ref().unwrap().coming.as_ref().is_some_and(|c| !c.news));
+            let start = Instant::now();
             while s.search.as_ref().unwrap().coming.is_some() {
+                assert!(start.elapsed() < Duration::from_secs(20), "no answer");
                 std::thread::sleep(Duration::from_millis(1));
                 s.run(Instant::now());
             }
             let marks = s.overlay().found;
-            assert!(marks.len() <= MARKS && marks[0].bottom() >= 5_000.0 && marks[0].y < 5_100.0, "{:?}", marks.first());
+            assert!(marks.len() <= MARKS && marks.first().is_some_and(|r| r.bottom() >= 5_000.0 && r.y < 5_100.0), "{:?}", marks.first());
         });
     }
 
