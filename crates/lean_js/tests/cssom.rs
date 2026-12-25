@@ -114,6 +114,21 @@ fn supports() {
     );
 }
 
+/// The other half of a lone baseline is `start`, which is not left out.
+#[test]
+fn place_content_with_a_baseline() {
+    let (mut js, _) = page("<p id=b>");
+    check(
+        &mut js,
+        &[
+            ("said = (v) => { b.style.cssText = ''; b.style.placeContent = v; return b.style.placeContent }; said('baseline')", "baseline start"),
+            ("[said('baseline start'), said('last baseline'), said('last baseline end')].join()", "baseline start,last baseline start,last baseline end"),
+            ("[said('center'), said('start start'), said('start end')].join()", "center,start,start end"),
+            ("b.style.cssText = 'place-items: baseline'; b.style.placeItems", "baseline"),
+        ],
+    );
+}
+
 #[test]
 fn registered_properties() {
     struct Registry(std::rc::Rc<std::cell::RefCell<Vec<String>>>);

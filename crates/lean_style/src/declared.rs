@@ -628,7 +628,13 @@ fn shorten(name: &str, mut parts: Vec<String>) -> String {
             | "scroll-padding-inline"
     );
     if name.starts_with("place-") {
+        // `first` says nothing that `baseline` does not.
+        parts.retain(|p| p != "first");
         parts = join_positions(parts);
+        // The other half is not a baseline too, so it is always written.
+        if name == "place-content" && parts.len() == 1 && parts[0].ends_with("baseline") {
+            parts.push("start".into());
+        }
     }
     if plain && (sides || pair) {
         if parts.len() == 4 && parts[3] == parts[1] {

@@ -4167,6 +4167,25 @@ fn positions_as_scripts_see_them() {
     }
 }
 
+/// As `css-align/content-distribution/baseline` of the web platform tests.
+#[test]
+fn a_baseline_for_the_content_of_a_place_shows_both_halves() {
+    for (property, value, said) in [
+        ("place-content", "baseline", "baseline start"),
+        ("place-content", "first baseline", "baseline start"),
+        ("place-content", "last baseline", "last baseline start"),
+        ("place-content", "baseline start", "baseline start"),
+        ("place-content", "last baseline end", "last baseline end"),
+        ("place-content", "center center", "center"),
+        ("place-items", "first baseline", "baseline"),
+        ("place-self", "last baseline", "last baseline"),
+    ] {
+        let got = check_declaration(property, value);
+        let want = DeclarationCheck::Valid(said.into());
+        assert_eq!(got, want, "{property}: {value}");
+    }
+}
+
 #[test]
 fn cycles_within_cycles() {
     // The order in which they are looked at is another one each time.

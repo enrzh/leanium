@@ -96,7 +96,7 @@
           count = 3;
           if (values[2] === values[0]) count = values[1] === values[0] ? 1 : 2;
         }
-      } else if (whole || (name === 'place-content' && values[1] === 'start' && /baseline$/.test(values[0]))) count = 1;
+      } else if (whole) count = 1;
       text = values.slice(0, count).join(' ');
     }
     // What the engine would not read back stays in longhands.
