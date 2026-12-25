@@ -84,8 +84,6 @@ struct Going {
     target: Target,
     /// The request was sent.
     sent: bool,
-    /// Which entry of the history [`Step::To`] means.
-    entry: Option<u64>,
 }
 
 /// Shows one document after the other until the frame ends, or until one goes
@@ -253,6 +251,7 @@ const MAX_PAST: usize = 50;
 
 /// An entry in the history of a frame.
 struct Entry {
+    /// No other entry of the frame ever has the same, see [`Step::To`].
     number: u64,
     to: Navigation,
     inline: Option<Arc<Inline>>,
@@ -265,16 +264,26 @@ struct Entry {
 impl State {
     /// The frame is to show something else than what it shows, or was about to.
     fn lead(&mut self, target: Target) {
-        let entry = if let Step::To(at) = target.step { self.past.get(at).map(|e| e.number) } else { None };
-        self.going = Some(Going { target, sent: false, entry });
+        self.going = Some(Going { target, sent: false });
         self.settled = false;
+    }
+
+    /// Where the entry with a number is, if it is still in the history.
+    fn place(&self, number: u64) -> Option<usize> {
+        self.past.iter().position(|e| e.number == number)
+    }
+
+    /// Whether there is still what a target leads to. A document may change the
+    /// history at any time, and what is not there any more is no place to go to.
+    fn has(&self, target: &Target) -> bool {
+        !matches!(target.step, Step::To(number) if self.place(number).is_none())
     }
 
     /// Another document begins.
     fn begin(&mut self, target: &Target) {
         self.next += 1;
-        if let Step::To(at) = target.step {
-            self.at = at.min(self.past.len().saturating_sub(1));
+        if let Step::To(number) = target.step {
+            self.at = self.place(number).unwrap_or(self.at);
         }
         let (to, inline, document) = (target.to.clone(), target.inline.clone(), self.next);
         self.note(to, inline, document, 0, target.step != Step::New);
@@ -341,6 +350,10 @@ impl Birth {
     /// Looks after the request for the document that follows the one that is
     /// shown. Returns what became of it.
     fn pursue(&self, state: &mut State) -> Option<(Target, Outcome)> {
+        if state.going.as_ref().is_some_and(|g| !state.has(&g.target)) {
+            self.mail.give_up();
+            return Some((state.going.take()?.target, Ok(Reply::Nothing)));
+        }
         let going = state.going.as_mut()?;
         let outcome = if going.target.inline.is_some() {
             self.mail.give_up();
@@ -359,16 +372,7 @@ impl Birth {
             drop(thread.spawn(lean_sys::same_job(run)));
             return None;
         };
-        let Going { mut target, entry, .. } = state.going.take()?;
-        if let (Step::To(_), Some(entry)) = (target.step, entry) {
-            // The document has perhaps changed the history since. What is not
-            // there any more is no place to go to.
-            let Some(at) = state.past.iter().position(|e| e.number == entry) else {
-                return Some((target, Ok(Reply::Nothing)));
-            };
-            target.step = Step::To(at);
-        }
-        Some((target, outcome))
+        Some((state.going.take()?.target, outcome))
     }
 
     /// Passes on what is no page. Returns whether the frame is empty now.
@@ -433,7 +437,7 @@ impl Birth {
     fn rest(&self, state: &mut State) -> Option<(Target, Box<Arrived>)> {
         loop {
             if let Some(Going { target, .. }) = state.going.take() {
-                let outcome = self.fetch(&target);
+                let outcome = if state.has(&target) { self.fetch(&target) } else { Ok(Reply::Nothing) };
                 match outcome {
                     _ if self.mail.is_ended() => return None,
                     // Nobody sees this one.
@@ -750,7 +754,7 @@ impl Page {
                         if entry.document != state.next {
                             // Nothing is sent twice.
                             let target = Navigation { post: None, ..entry.to.clone() };
-                            self.ask(target, entry.inline.clone(), Step::To(to));
+                            self.ask(target, entry.inline.clone(), Step::To(entry.number));
                             continue;
                         }
                         let travel = Command::Travel { url: entry.to.url.clone(), state: entry.state };
@@ -914,5 +918,34 @@ impl Page {
             self.mail.show(picture.clone());
         }
         self.painted = Painted { picture: Some(picture), area, bound, size, generation, scroll, overlay };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target(step: Step) -> Target {
+        let page = PageSecurity::new(&lean_style::Url::parse("http://a.test/").unwrap(), &[], None);
+        Target { to: Navigation::to("http://a.test/"), inline: None, step, embedding: crate::security::Embedding::new(&page, None) }
+    }
+
+    /// A place in the history is that of an entry, not of a number of steps.
+    #[test]
+    fn an_entry_is_itself() {
+        let mut state = State::default();
+        for _ in 0..3 {
+            state.begin(&target(Step::New));
+        }
+        let [first, second, last] = [0, 1, 2].map(|i| target(Step::To(state.past[i].number)));
+        state.begin(&first);
+        assert_eq!((state.at, state.past.len()), (0, 3));
+        assert!(state.has(&second) && state.has(&last) && !state.has(&first), "the first was loaded again");
+        // As with `pushState`: it is where the second was.
+        state.note(Navigation::to("http://a.test/pushed"), None, state.next, 1, false);
+        assert_eq!((state.at, state.past.len()), (1, 2));
+        assert!(!state.has(&second) && !state.has(&last) && state.has(&target(Step::New)));
+        state.begin(&second);
+        assert_eq!((state.at, state.past.len()), (1, 2));
     }
 }

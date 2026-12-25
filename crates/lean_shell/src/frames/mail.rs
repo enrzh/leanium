@@ -42,8 +42,9 @@ pub(crate) enum Step {
     New,
     /// The current entry is replaced.
     Same,
-    /// It goes to another entry.
-    To(usize),
+    /// It goes to the entry with this number, which is not its place: the
+    /// history may be another one by then.
+    To(u64),
 }
 
 /// Where a frame is led, by itself or by others.
