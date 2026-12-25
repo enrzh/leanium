@@ -304,8 +304,10 @@ fn a_page_that_was_used_is_asked_before_it_is_left() {
     t.open(&format!("{at}/minds"));
     t.b.navigate(&format!("{at}/next"), Instant::now());
     t.titled("next");
+    assert!(!t.b.minds_quitting());
     t.open(&format!("{at}/minds"));
     t.click(20.0, 20.0);
+    t.until("a page that minds", |b| b.minds_quitting());
     t.b.navigate(&format!("{at}/next"), Instant::now());
     t.until("the question", |b| b.dialog().is_some_and(|d| d.1.starts_with("Leave this page?")));
     t.key("Escape");

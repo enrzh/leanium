@@ -537,6 +537,8 @@ impl App {
         if !o.browser.moving() || now >= self.frame_due {
             o.browser.update(now);
         }
+        #[cfg(target_os = "macos")]
+        lean_sys::ask_before_quitting(self.runner.is_none() && o.browser.minds_quitting());
         // All pages have agreed to the window being closed.
         if o.browser.wants_quit() {
             el.exit();

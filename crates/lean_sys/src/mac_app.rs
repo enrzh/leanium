@@ -3,10 +3,11 @@
 //! woken.
 //!
 //! The window library has its own application delegate and insists on it, so
-//! the two methods needed are added to its class instead of replacing it.
+//! the three methods needed are added to its class instead of replacing it.
 
 use std::collections::VecDeque;
 use std::ffi::{c_char, CStr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use objc2::rc::{Allocated, Retained};
@@ -25,7 +26,8 @@ pub enum AppEvent {
         /// With Shift.
         shift: bool,
     },
-    /// Quit, from the menu of the application.
+    /// Quit, from the menu of the application. From the Dock, or because the
+    /// session ends, only after [`ask_before_quitting`].
     Quit,
 }
 
@@ -40,10 +42,15 @@ const QUIT: isize = 1 << 25;
 
 const SHIFT_MASK: usize = 1 << 17;
 const COMMAND_MASK: usize = 1 << 20;
+/// `NSTerminateCancel` and `NSTerminateNow`
+const STAY: usize = 0;
+const END: usize = 1;
 /// `NSUTF8StringEncoding`
 const UTF8: usize = 4;
 
 static WAITING: Mutex<VecDeque<AppEvent>> = Mutex::new(VecDeque::new());
+/// Somebody wants to be asked before the application ends.
+static ASKS: AtomicBool = AtomicBool::new(false);
 static WAKE: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
 fn waiting() -> MutexGuard<'static, VecDeque<AppEvent>> {
@@ -71,6 +78,20 @@ pub fn take_app_events() -> Vec<AppEvent> {
 /// Whether there is something to open.
 pub fn has_url_to_open() -> bool {
     waiting().iter().any(|e| matches!(e, AppEvent::Open(_)))
+}
+
+/// Whether the end of the session and Quit in the Dock are to come as
+/// [`AppEvent::Quit`]. The system is then told that the application stays, which
+/// also stops the user from logging out: it is over a moment later if nobody
+/// minds, and the user has to log out again. Without it the application ends at
+/// once.
+pub fn ask_before_quitting(ask: bool) {
+    ASKS.store(ask, Ordering::Relaxed);
+}
+
+/// The answer to the system, and what comes of it.
+fn end_or(ask: bool) -> (usize, Option<AppEvent>) {
+    if ask { (STAY, Some(AppEvent::Quit)) } else { (END, None) }
 }
 
 fn accepted(url: &str) -> bool {
@@ -139,6 +160,15 @@ extern "C-unwind" fn open_urls(_: &AnyObject, _: Sel, _: &AnyObject, urls: &AnyO
     }
 }
 
+/// `applicationShouldTerminate:` of the delegate.
+extern "C-unwind" fn should_end(_: &AnyObject, _: Sel, _: &AnyObject) -> usize {
+    let (answer, event) = end_or(ASKS.load(Ordering::Relaxed));
+    if let Some(event) = event {
+        push(event);
+    }
+    answer
+}
+
 /// The action of the menu items.
 extern "C-unwind" fn menu_item_chosen(_: &AnyObject, _: Sel, item: &AnyObject) {
     // SAFETY: the sender of this action is an `NSMenuItem`.
@@ -170,9 +200,11 @@ pub fn watch_app(wake: Box<dyn Fn() + Send + Sync>) -> bool {
     let class = (delegate.class() as *const AnyClass).cast_mut();
     let open: extern "C-unwind" fn(&AnyObject, Sel, &AnyObject, &AnyObject) = open_urls;
     let chosen: extern "C-unwind" fn(&AnyObject, Sel, &AnyObject) = menu_item_chosen;
+    let ends: extern "C-unwind" fn(&AnyObject, Sel, &AnyObject) -> usize = should_end;
     // SAFETY: the class is that of a live object. The functions take the
     // receiver, the selector and as many objects as the type strings say and
-    // return nothing; a method that exists is left as it is.
+    // return nothing, or an `NSUInteger` where they say `Q`; a method that
+    // exists is left as it is.
     let added = unsafe {
         let opens = ffi::class_addMethod(
             class,
@@ -188,7 +220,13 @@ pub fn watch_app(wake: Box<dyn Fn() + Send + Sync>) -> bool {
             std::mem::transmute::<extern "C-unwind" fn(&AnyObject, Sel, &AnyObject), Imp>(chosen),
             c"v@:@".as_ptr(),
         );
-        opens.as_bool() && chooses.as_bool()
+        let asks = ffi::class_addMethod(
+            class,
+            sel!(applicationShouldTerminate:),
+            std::mem::transmute::<extern "C-unwind" fn(&AnyObject, Sel, &AnyObject) -> usize, Imp>(ends),
+            c"Q@:@".as_ptr(),
+        );
+        opens.as_bool() && chooses.as_bool() && asks.as_bool()
     };
     // SAFETY: the same delegate again, so that the application asks anew what it
     // can do. The second call has the standard defaults and a dictionary of two
@@ -266,8 +304,8 @@ fn add_menu(bar: &AnyObject, menu: &AnyObject, title: &str) {
 }
 
 /// Has Quit in the menu of the application come here, so that pages can be asked
-/// first. As the window library has made it, it ends the process at once. The end
-/// of the session and Quit in the Dock still do.
+/// first. As the window library has made it, it ends the process at once. For the
+/// end of the session and Quit in the Dock there is [`ask_before_quitting`].
 fn take_over_quit(bar: &AnyObject, delegate: &AnyObject) {
     // SAFETY: getters of live menu objects on the main thread, with indices
     // below the count, and setters of an item; the delegate, which the target
@@ -345,6 +383,12 @@ pub fn add_menus() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_end_waits_only_if_somebody_asks() {
+        assert_eq!(end_or(false), (1, None));
+        assert_eq!(end_or(true), (0, Some(AppEvent::Quit)));
+    }
 
     #[test]
     fn urls_and_menu_items() {

@@ -53,6 +53,11 @@ impl Browser {
         self.quit == Quit::Now
     }
 
+    /// Whether a page wants to be asked before the window closes.
+    pub fn minds_quitting(&self) -> bool {
+        self.quit != Quit::Now && self.tabs.iter().any(|t| t.shown.as_ref().is_some_and(|s| s.live.listens.unload))
+    }
+
     /// Whether the window is to be closed now.
     pub fn wants_quit(&self) -> bool {
         self.quit == Quit::Now
