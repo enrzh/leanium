@@ -1114,7 +1114,8 @@ impl Engine<'_> {
             _ => &r.grid_template_rows,
         };
         for (all, own) in names.iter_mut().zip(own_names(own, n)) {
-            all.extend(own);
+            let mut left = usize::MAX;
+            add_names(all, &own, &mut left);
         }
         // Less than nothing where the gap is wider than the track, so that all
         // of them together are as wide as outside.
