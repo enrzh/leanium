@@ -275,9 +275,7 @@ impl Pictures {
                 self.coming += usize::from(!lazy);
                 self.asked = Some(Instant::now());
                 if file.stage == Stage::Idle && url_of(&key).starts_with("blob:") {
-                    if !again {
-                        self.blobs.push(key.clone());
-                    }
+                    self.blobs.push(key.clone());
                 } else if !lazy {
                     self.queue.push_back(node);
                 }
@@ -453,9 +451,11 @@ impl Pictures {
         self.files.iter().filter(|(_, f)| f.stage == Stage::Failed).map(|(k, _)| k.to_string())
     }
 
-    /// The `blob:` URLs that elements ask for.
+    /// The `blob:` URLs that elements ask for and nobody has looked up yet.
     pub fn take_blobs(&mut self) -> Vec<Rc<str>> {
-        std::mem::take(&mut self.blobs)
+        let mut blobs = std::mem::take(&mut self.blobs);
+        blobs.retain(|key| self.files.get(key).is_some_and(|f| f.stage == Stage::Idle));
+        blobs
     }
 
     /// Makes the requests for the next files. What the page may not ask for

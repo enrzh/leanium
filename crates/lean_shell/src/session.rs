@@ -3045,13 +3045,14 @@ impl<'a> PageSession<'a> {
             Asset::Image(url) if job.request.url.scheme() == "blob" => {
                 let known = self.security.allows_blob(&job.request.url, job.request.destination);
                 let blob = if let (true, Engine::Live(l)) = (known, &self.engine) { l.js().blob(pictures::url_of(url)) } else { None };
-                blobs.extend(blob.map(|b| (url.clone(), b.bytes)));
+                // One that is gone fails, as somebody may wait for it.
+                blobs.push((url.clone(), blob.map(|b| Body { bytes: b.bytes, readable: true }).ok_or_else(|| "there is no such blob".to_owned())));
                 false
             }
             _ => true,
         });
-        for (url, bytes) in blobs {
-            self.image_arrived(url, Ok(Body { bytes, readable: true }));
+        for (url, body) in blobs {
+            self.image_arrived(url, body);
         }
         for (asset, job) in jobs {
             let known = match &asset {

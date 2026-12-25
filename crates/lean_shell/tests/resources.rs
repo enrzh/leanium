@@ -1026,3 +1026,26 @@ fn objects_and_pictures_have_rules_of_their_own() {
         }
     }
 }
+
+/// A `blob:` URL that is gone fails for whoever asks for it, also if a style
+/// has named it before, and the window loads.
+#[test]
+fn a_blob_that_is_gone_fails() {
+    let html = "<!doctype html><p id=p></p><img src=/slow.png><script>var L = []; onload = () => L.push('window')</script>";
+    let server = Server::start(vec![route("/p.html", "text/html", html), route("/slow.png", "image/png", png(5, 5)).after(1000)]);
+    open(&Arc::new(Client::new(Default::default())), server.url("/p.html"), |p| {
+        p.eval("var u = URL.createObjectURL(new Blob(['x'])); URL.revokeObjectURL(u); p.style = `width:9px;height:9px;background:url(${u})`; 0");
+        for _ in 0..40 {
+            p.s.run(Instant::now());
+            p.s.refresh();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        p.eval("var i = new Image; i.onerror = () => L.push('error'); i.src = u; 0");
+        let end = Instant::now() + Duration::from_secs(8);
+        while p.eval("L.join()") != "error,window" && Instant::now() < end {
+            p.s.run(Instant::now());
+            p.s.refresh();
+        }
+        assert_eq!(p.eval("L.join() + ' ' + document.readyState"), "error,window complete");
+    });
+}
