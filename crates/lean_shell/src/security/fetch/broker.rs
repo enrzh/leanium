@@ -184,6 +184,12 @@ pub(super) fn installed() -> bool {
     BROKER.get().is_some()
 }
 
+/// In the page process: the number by which the browser knows a document, `None`
+/// if it knows none that may speak for it.
+pub(crate) fn document_of(page: &PageSecurity) -> Option<u32> {
+    BROKER.get().filter(|(origin, _)| *origin == page.origin).map(|_| 0)
+}
+
 /// Has the browser make a request. The rules that only the page process knows,
 /// policies from `<meta>` among them, are applied here, in the same order as in
 /// [`super::run`]. The browser judges all of it once more by what it knows
@@ -334,6 +340,23 @@ mod tests {
         // A secure page does not learn that the host is known.
         let why = judge("https://c.test/").fetch(want(Destination::Connect, RequestMode::Cors)).unwrap_err();
         assert!(why.contains("mixed content"), "{why}");
+    }
+
+    /// The page process may ask for any socket: the browser goes by the policies
+    /// and the address that it knows.
+    #[test]
+    fn sockets_are_judged_by_the_browser() {
+        let socket = |page: &str, policy: &str, to: &str| {
+            let client = std::sync::Arc::new(Client::new(lean_net::ClientConfig::default()));
+            let headers = [("content-security-policy".to_owned(), policy.to_owned())];
+            let security = PageSecurity::new(&Url::parse(page).unwrap(), &headers, None);
+            Judge { security, client }.socket(to, Vec::new(), std::sync::Arc::new(|| ())).err()
+        };
+        // Refused before anything is sent.
+        assert!(socket("http://127.0.0.1:1/", "connect-src 'none'", "ws://127.0.0.1:1/").is_some());
+        assert!(socket("https://a.test/", "", "ws://b.test/").is_some());
+        assert!(socket("http://127.0.0.1:1/", "", "file:///etc/hosts").is_some());
+        assert!(socket("http://127.0.0.1:1/", "connect-src *", "ws://127.0.0.1:1/").is_none());
     }
 
     #[test]

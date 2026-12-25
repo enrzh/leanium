@@ -5,12 +5,13 @@
 //! a [`Scene`] like those of a page in this process.
 //!
 //! What a page loads it asks for here, see `lean_ipc::want`: `Judge::fetch`
-//! does the checks with what the browser knows of the document.
+//! does the checks with what the browser knows of the document. Its WebSockets
+//! are in `sockets`.
 //!
 //! What a page in a process of its own does not do yet: scrolling boxes, boxes
 //! that are fixed or stick, the caret and the selection, lists of `<select>`,
-//! file choosers, full screen, dialogs of scripts, frames that load, web
-//! sockets, answers that arrive in parts, freezing and memory figures.
+//! file choosers, full screen, dialogs of scripts, frames that load,
+//! answers that arrive in parts, freezing and memory figures.
 //!
 //! | from the window        | here                                        |
 //! |------------------------|---------------------------------------------|
@@ -48,6 +49,7 @@ use lean_shell::session::Key;
 use lean_shell::security::Judge;
 use lean_shell::session::Mods;
 
+use super::sockets::Sockets;
 use super::*;
 use crate::hand;
 
@@ -92,9 +94,16 @@ fn window(v: Viewport) -> Window {
 }
 
 /// Reads what the page process says and wakes the thread of the page.
-fn read(mut from: Receiver, to: mpsc::SyncSender<(u64, Up)>, mailbox: Arc<Mailbox>) {
+fn read(mut from: Receiver, to: mpsc::SyncSender<(u64, Up)>, mailbox: Arc<Mailbox>, mut sockets: Sockets) {
     while let Ok(Some(envelope)) = from.next::<FromHelper<Up>>() {
         match envelope.message {
+            Sent::Own(Up::Socket(act)) => match sockets.act(envelope.about, act) {
+                Ok(()) => continue,
+                Err(why) => {
+                    eprintln!("leanium-window: a page process is not heard any more: {why}");
+                    break;
+                }
+            },
             Sent::Own(message) => {
                 if to.send((envelope.about, message)).is_err() {
                     return;
@@ -172,8 +181,11 @@ impl Process {
         greet_while(&port, &mut from, &welcome, GREETING, || !mailbox.lock().quit).map_err(told)?;
         let (to, queue) = mpsc::sync_channel(QUEUE);
         let theirs = mailbox.clone();
+        let judge = Arc::new(judge);
+        let tells = port.clone();
+        let sockets = Sockets::new(judge.clone(), move |about, message| send(&tells, about, message).is_ok());
         let thread = std::thread::Builder::new().name("page-ipc".into()).stack_size(128 << 10);
-        thread.spawn(move || read(from, to, theirs)).map_err(told)?;
+        thread.spawn(move || read(from, to, theirs, sockets)).map_err(told)?;
         Ok(Process {
             _helper: helper,
             port,
@@ -185,7 +197,7 @@ impl Process {
             used: false,
             leaving: false,
             asking: Arc::default(),
-            judge: Arc::new(judge),
+            judge,
             loading: Arc::default(),
         })
     }
@@ -468,7 +480,7 @@ impl Remote<'_> {
             }
             Up::Picture(_) => return Err("a picture that nobody asked for".into()),
             // Answered where they arrive.
-            Up::Ask(_) | Up::Want(_) => {}
+            Up::Ask(_) | Up::Want(_) | Up::Socket(_) => {}
             Up::Tell(tell) => {
                 if let Some(update) = self.weigh(about, tell) {
                     post.send(PageEvent::Update(about, update));

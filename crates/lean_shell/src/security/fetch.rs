@@ -22,6 +22,8 @@ use super::page::{element_nonce, short, PageSecurity};
 
 mod broker;
 
+pub(crate) use broker::document_of;
+
 /// Lifetime of a preflight result without `Access-Control-Max-Age`, and the
 /// longest one accepted.
 const PREFLIGHT_SECS: (u64, u64) = (5, 7200);

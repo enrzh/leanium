@@ -51,6 +51,7 @@ use crate::threads::{Fonts, Threads};
 use crate::tiles::TILE;
 
 mod remote;
+mod sockets;
 
 /// Shortest time between two frames of a page.
 const FRAME: Duration = Duration::from_micros(16_667);

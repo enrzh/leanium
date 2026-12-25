@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use lean_net::{AddressSpace, Client};
+use lean_net::{AddressSpace, Client, WebSocket, WsFlushed};
 use lean_style::Url;
 
 use super::PageSecurity;
@@ -44,5 +44,16 @@ impl Judge {
     /// `history.pushState`.
     pub fn may_rename(&self, url: &str) -> bool {
         Url::parse(url).is_ok_and(|to| self.security.origin().is_origin_of(&to))
+    }
+
+    /// Connects a WebSocket for the document, with its origin, its cookies and
+    /// what its policies and its network allow. `wake` is called when there is
+    /// something to look at.
+    pub fn socket(&self, url: &str, protocols: Vec<String>, wake: Arc<dyn Fn() + Send + Sync>) -> Result<WebSocket, String> {
+        // The page hears of refusals in its own process, not here.
+        let mut request = self.security.silent().socket_request(self.client.profile(), url, protocols)?;
+        let left = wake.clone();
+        request.on_flushed = Some(WsFlushed(Arc::new(move |_| left())));
+        self.client.websocket(request, Some(wake)).map_err(|e| e.to_string())
     }
 }

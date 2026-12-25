@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::process::ExitCode;
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,7 @@ use lean_layout::View;
 use lean_net::{Client, ClientConfig};
 use lean_paint::{Color, DecodedImages, DeviceRect, RasterAssets, Rasterizer, Rect};
 use lean_shell::dialogs::{Answer, Dialogs};
+use lean_shell::far;
 use lean_shell::session::{Arrived, Cancel, Command, PageSession, SessionOptions, Whole};
 use lean_shell::Viewport;
 use lean_window::hand;
@@ -55,11 +56,20 @@ fn told<E: std::fmt::Display>(error: E) -> String {
     error.to_string()
 }
 
-/// What has come from the browser, and what it is about.
-type Messages = mpsc::Receiver<(u64, Down)>;
+/// What the page waits for.
+enum Heard {
+    /// Something from the browser, and what it is about.
+    Browser(u64, Down),
+    /// The bell of the page: something has come for its scripts.
+    Bell,
+    /// The browser is gone, or wants the page to end.
+    End,
+}
+
+type Messages = mpsc::Receiver<Heard>;
 
 /// Reads from the browser until it ends the page.
-fn read(mut from: Receiver, to: mpsc::Sender<(u64, Down)>, dialogs: Dialogs, requests: Arc<Requests>) {
+fn read(mut from: Receiver, to: mpsc::Sender<Heard>, dialogs: Dialogs, requests: Arc<Requests>) {
     while let Ok(Some(envelope)) = from.next::<FromBrowser<Down>>() {
         match envelope.message {
             Sent::Control(Control::Stop) => break,
@@ -70,7 +80,8 @@ fn read(mut from: Receiver, to: mpsc::Sender<(u64, Down)>, dialogs: Dialogs, req
             Sent::Own(Down::Piece(bytes)) => requests.piece(envelope.about, &bytes),
             Sent::Own(Down::Refused(why)) => requests.end(envelope.about, Err(why)),
             Sent::Own(message) => {
-                if to.send((envelope.about, message)).is_err() {
+                let Some(message) = far::hear(envelope.about, message) else { continue };
+                if to.send(Heard::Browser(envelope.about, message)).is_err() {
                     break;
                 }
             }
@@ -78,6 +89,8 @@ fn read(mut from: Receiver, to: mpsc::Sender<(u64, Down)>, dialogs: Dialogs, req
     }
     dialogs.close();
     requests.close();
+    // The bell of the page has a sender, too.
+    let _ = to.send(Heard::End);
 }
 
 /// What a request comes to.
@@ -199,9 +212,11 @@ fn serve() -> Result<(), String> {
     });
     let theirs = dialogs.clone();
     let answers = requests.clone();
+    let bell = to.clone();
     thread.spawn(move || read(from, to, theirs, answers)).map_err(told)?;
     let open = match messages.recv() {
-        Ok((_, Down::Open(open))) => open,
+        Ok(Heard::Browser(_, Down::Open(open))) => open,
+        Ok(Heard::End) => return Ok(()),
         Ok(_) => return Err("no document to begin with".into()),
         Err(_) => return Ok(()),
     };
@@ -212,19 +227,20 @@ fn serve() -> Result<(), String> {
     let mut bytes = Vec::with_capacity(length);
     while bytes.len() < length {
         match messages.recv() {
-            Ok((_, Down::Data(data))) if !data.is_empty() && data.len() <= length - bytes.len() => bytes.extend_from_slice(&data),
+            Ok(Heard::End) => return Ok(()),
+            Ok(Heard::Browser(_, Down::Data(data))) if !data.is_empty() && data.len() <= length - bytes.len() => bytes.extend_from_slice(&data),
             Ok(_) => return Err("not the bytes of the document".into()),
             Err(_) => return Ok(()),
         }
     }
-    show(open, bytes, &port, &messages, dialogs, requests)
+    show(open, bytes, &port, (&messages, bell), dialogs, requests)
 }
 
 fn viewport(window: Window) -> Viewport {
     Viewport { width: window.width, height: window.height, device_pixel_ratio: window.scale }
 }
 
-fn show(open: Open, bytes: Vec<u8>, port: &Port, messages: &Messages, dialogs: Dialogs, requests: Arc<Requests>) -> Result<(), String> {
+fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, mpsc::Sender<Heard>), dialogs: Dialogs, requests: Arc<Requests>) -> Result<(), String> {
     let window = open.window;
     let mut options = SessionOptions::default();
     options.load.viewport = viewport(window);
@@ -239,8 +255,18 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, messages: &Messages, dialogs: D
     let mut arrived = Arrived::from_whole(&client, whole, options)?;
     let asks = port.clone();
     arrived.judge().fetch_through(move |want| requests.ask(&asks, want));
+    let line = port.clone();
+    far::connect(move |about, message| send(&line, about, message).is_ok());
     let cancel = Cancel::default();
     let mut session = PageSession::open(&mut arrived, fragment.as_deref(), None, true, &cancel).ok_or("cancelled")?;
+    // One ring is enough until the page has heard it.
+    let rung = Arc::new(AtomicBool::new(false));
+    let ringing = rung.clone();
+    session.set_waker(Arc::new(move || {
+        if !ringing.swap(true, Ordering::AcqRel) {
+            let _ = bell.send(Heard::Bell);
+        }
+    }));
     settle(&mut session);
     let mut page = Page {
         session,
@@ -269,6 +295,15 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, messages: &Messages, dialogs: D
                 Err(_) => break,
             },
         };
+        let message = match message {
+            Some(Heard::Browser(about, message)) => Some((about, message)),
+            Some(Heard::Bell) => {
+                rung.store(false, Ordering::Release);
+                None
+            }
+            Some(Heard::End) => break,
+            None => None,
+        };
         match message {
             Some((_, Down::Row(row))) => {
                 page.paint(row)?;
@@ -294,7 +329,7 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, messages: &Messages, dialogs: D
             }
             Some((_, Down::Open(_) | Down::Data(_))) => return Err("a second document".into()),
             // Taken by the reading thread.
-            Some((_, Down::Answer { .. } | Down::Got(_) | Down::Piece(_) | Down::Refused(_))) => {}
+            Some((_, Down::Answer { .. } | Down::Got(_) | Down::Piece(_) | Down::Refused(_) | Down::Socket(_))) => {}
             None => {}
         }
         page.run(Instant::now());

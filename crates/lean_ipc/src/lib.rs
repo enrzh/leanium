@@ -17,6 +17,7 @@
 //! - [`still`]: the first messages of a page process.
 //! - [`act`]: input on its way to a page, and what the page wants.
 //! - [`want`]: what a page without a network asks the browser for.
+//! - [`socket`]: its WebSockets.
 //! - [`media`]: files and pictures for the decoders of the system.
 //! - [`helper`]: starts and ends the process.
 //!
@@ -36,6 +37,7 @@ pub mod helper;
 pub mod link;
 pub mod media;
 pub mod scene;
+pub mod socket;
 pub mod still;
 pub mod table;
 pub mod want;

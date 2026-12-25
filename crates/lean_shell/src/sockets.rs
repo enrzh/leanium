@@ -1,7 +1,8 @@
 //! The WebSockets of a page and its workers: `lean_js` on one side, `lean_net`
 //! on the other. A child of `scripts`.
 //!
-//! What a page may connect to is decided in [`crate::security`]. The network
+//! What a page may connect to is decided in [`crate::security`], for one in a
+//! process of its own once more by the browser ([`crate::far`]). The network
 //! has one thread for all sockets, which rings the [`Bell`](crate::script_host::Bell)
 //! of the page when something has arrived; nobody polls. While script has not
 //! dealt with [`ENOUGH`] bytes, the page takes no more, the queue of the network
@@ -10,7 +11,9 @@
 use super::streams::{ENOUGH, LULL};
 use super::*;
 use lean_js::{SocketClose, SocketMessage, SocketRequest};
-use lean_net::{WebSocket, WsEvent, WsFlushed};
+use lean_net::{WsEvent, WsFlushed};
+
+use crate::far::socket::Wire;
 
 /// A captured page is not finished while a socket connects, or while there is
 /// something going on, but no longer than this after it was opened: the same as
@@ -26,7 +29,7 @@ pub(crate) enum SocketOrder {
 }
 
 struct Socket {
-    net: WebSocket,
+    net: Wire,
     made: Instant,
     /// When something was sent or received last; `None` while connecting.
     active: Option<Instant>,
@@ -103,7 +106,7 @@ impl Driver {
             r.on_flushed = Some(WsFlushed(Arc::new(move |_| left())));
             r
         });
-        let net = net.and_then(|r| self.orders.client.websocket(r, Some(wake)).map_err(|e| e.to_string()));
+        let net = net.and_then(|r| Wire::open(&self.orders.client, &page, r, wake));
         match net {
             Ok(net) => {
                 let (unsent, unsent_bytes) = (VecDeque::new(), 0);

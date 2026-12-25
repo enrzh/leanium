@@ -1,5 +1,6 @@
 //! The messages of a page as still pictures.
 
+use lean_ipc::socket::{SocketAct, SocketNews, MAX_PART};
 use lean_ipc::still::{Down, Laid, Open, Up, Window};
 use lean_ipc::want::{Got, Want};
 use lean_ipc::{frame, Frames, Message};
@@ -44,4 +45,29 @@ fn impossible_sizes_are_refused() {
     let mut frames = Frames::default();
     frames.push(&bytes, &mut Vec::new());
     assert!(frames.next::<Up>().is_err());
+}
+
+fn is_refused<M: Message + std::fmt::Debug>(message: &M) -> bool {
+    let (bytes, _) = frame::encode(1, message, 0).expect("fits");
+    let mut frames = Frames::default();
+    frames.push(&bytes, &mut Vec::new());
+    frames.next::<M>().is_err()
+}
+
+#[test]
+fn sockets() {
+    there_and_back(Up::Socket(SocketAct::Open { url: "ws://a.test/".into(), protocols: vec!["p".into()], document: 0 }));
+    there_and_back(Up::Socket(SocketAct::Part { binary: true, last: false, bytes: vec![1] }));
+    there_and_back(Up::Socket(SocketAct::Read(9)));
+    there_and_back(Up::Socket(SocketAct::Close { code: Some(1000), reason: "r".into() }));
+    there_and_back(Up::Socket(SocketAct::Drop));
+    there_and_back(Down::Socket(SocketNews::Opened { protocol: "p".into(), extensions: String::new() }));
+    there_and_back(Down::Socket(SocketNews::Part { binary: false, last: true, bytes: Vec::new() }));
+    there_and_back(Down::Socket(SocketNews::Left(1 << 40)));
+    there_and_back(Down::Socket(SocketNews::Failed("no".into())));
+    there_and_back(Down::Socket(SocketNews::Closed { code: 1005, reason: String::new() }));
+    // One could send these for ever, or too much at once.
+    assert!(is_refused(&Up::Socket(SocketAct::Part { binary: true, last: false, bytes: Vec::new() })));
+    let bytes = vec![0; MAX_PART + 1];
+    assert!(is_refused(&Up::Socket(SocketAct::Part { binary: true, last: true, bytes })));
 }

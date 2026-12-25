@@ -19,12 +19,13 @@
 use crate::act::{Act, Tell};
 use crate::frame::{Message, Rule};
 use crate::scene::News;
+use crate::socket::{SocketAct, SocketNews};
 use crate::want::{Got, Want, MAX_GOT, MAX_PIECE, MAX_REASON, MAX_WANT};
 use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 3;
+pub const BUILD: u64 = 4;
 /// Longest piece of a document.
 pub const MAX_DATA: usize = 64 << 10;
 /// Longest document.
@@ -55,6 +56,10 @@ const DONE: u16 = FIRST_OWN + 33;
 const TELL: u16 = FIRST_OWN + 34;
 const ASK: u16 = FIRST_OWN + 35;
 const WANT: u16 = FIRST_OWN + 36;
+
+// What the browser does for a page aside from showing it, both ways the same:
+// 64 to 95.
+const SOCKET: u16 = FIRST_OWN + 64;
 
 fn text(from: &mut Reader<'_>, max: usize, what: &'static str) -> Result<String, Fault> {
     from.text(max, what).map(str::to_owned)
@@ -140,6 +145,9 @@ pub enum Down {
     Piece(Vec<u8>),
     /// It cannot be had.
     Refused(String),
+
+    /// Of a WebSocket; `about` is its number.
+    Socket(SocketNews),
 }
 
 impl Message for Down {
@@ -155,6 +163,7 @@ impl Message for Down {
             Down::Got(_) => GOT,
             Down::Piece(_) => PIECE_OF,
             Down::Refused(_) => REFUSED,
+            Down::Socket(_) => SOCKET,
         }
     }
 
@@ -186,6 +195,7 @@ impl Message for Down {
             Down::Got(got) => got.write(to),
             Down::Piece(bytes) => to.bytes(bytes),
             Down::Refused(why) => to.text(&why[..why.floor_char_boundary(MAX_REASON)]),
+            Down::Socket(news) => news.write(to),
         }
     }
 
@@ -202,6 +212,7 @@ impl Message for Down {
             GOT => Some(Rule::bulk(MAX_GOT)),
             PIECE_OF => Some(Rule::bulk(MAX_PIECE + 4)),
             REFUSED => Some(Rule::bulk(MAX_REASON + 4)),
+            SOCKET => Some(Rule::bulk(SocketNews::MAX)),
             _ => None,
         }
     }
@@ -230,6 +241,7 @@ impl Message for Down {
             GOT => Got::read(from).map(Down::Got),
             PIECE_OF => from.bytes(MAX_PIECE, "body").map(|b| Down::Piece(b.to_vec())),
             REFUSED => text(from, MAX_REASON, "reason").map(Down::Refused),
+            SOCKET => SocketNews::read(from).map(Down::Socket),
             _ => Err(Fault::Kind(kind)),
         }
     }
@@ -268,6 +280,9 @@ pub enum Up {
     Ask(u32),
     /// Something to load; `about` is a number of the page process.
     Want(Want),
+
+    /// Of a WebSocket; `about` is a number of the page process.
+    Socket(SocketAct),
 }
 
 impl Message for Up {
@@ -279,6 +294,7 @@ impl Message for Up {
             Up::Tell(_) => TELL,
             Up::Ask(_) => ASK,
             Up::Want(_) => WANT,
+            Up::Socket(_) => SOCKET,
         }
     }
 
@@ -295,6 +311,7 @@ impl Message for Up {
             Up::Tell(tell) => tell.write(to),
             Up::Ask(number) => to.u32(*number),
             Up::Want(want) => want.write(to),
+            Up::Socket(act) => act.write(to),
             Up::Picture(news) => news.write(to),
         }
     }
@@ -306,6 +323,7 @@ impl Message for Up {
             TELL => Some(Rule::urgent(Tell::MAX)),
             ASK => Some(Rule::urgent(4)),
             WANT => Some(Rule::bulk(MAX_WANT)),
+            SOCKET => Some(Rule::bulk(SocketAct::MAX)),
             // Not a change: there are no looks here.
             65..=67 => News::rule(kind),
             _ => None,
@@ -327,6 +345,7 @@ impl Message for Up {
             TELL => Tell::read(from).map(Up::Tell),
             ASK => from.u32().map(Up::Ask),
             WANT => Want::read(from).map(Up::Want),
+            SOCKET => SocketAct::read(from).map(Up::Socket),
             65..=67 => News::read(kind, from).map(Up::Picture),
             _ => Err(Fault::Kind(kind)),
         }
