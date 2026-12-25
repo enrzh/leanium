@@ -27,9 +27,9 @@ use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, Document, NodeId};
 use lean_js::{ScrollAlign, ScrollBehavior};
-use lean_layout::TextPosition;
+use lean_layout::{Change, TextPosition};
 use lean_paint::{FontContext, Point, Rect};
-use lean_style::{ContentVisibility, Display, StyleMap, Visibility};
+use lean_style::{ContentVisibility, Damage, Display, StyleMap, Visibility};
 use lean_sys::{PageString, PageVec};
 
 use super::view::View;
@@ -59,9 +59,15 @@ const AREA_TEXT: usize = 40_000;
 /// bytes of them at most: layout goes through the whole node.
 const LONG: usize = 1024;
 const LONG_TEXT: usize = 8 << 20;
+/// Where things are is looked up again after this time at the earliest, and after
+/// so many times what it took. If the page was only scrolled, at once.
+const AREA_GAP: Duration = Duration::from_millis(50);
+const AREA_REST: u32 = 4;
+/// More changes of the page are not looked at one by one.
+const CHANGES: usize = 4000;
 /// More steps from match to match do not wait for an answer.
 const STEPS: usize = 16;
-/// A page that has changed is searched again when it was quiet for this long, or
+/// A page whose text has changed is searched again when it was quiet for this long, or
 /// when it was not for so long.
 const QUIET: Duration = Duration::from_millis(400);
 const RESTLESS: Duration = Duration::from_secs(20);
@@ -93,9 +99,15 @@ type Span = (u32, u32);
 /// An open search.
 pub(super) struct Search {
     what: Arc<str>,
-    /// The text that is searched, and of which layout and document it is.
-    page: Option<((u64, u64), Arc<Folded>)>,
+    /// The text that is searched.
+    page: Option<Arc<Folded>>,
+    /// It may be another one by now.
+    stale: bool,
+    /// Counts how often it became that.
+    texts: u64,
     area: Option<Arc<Area>>,
+    /// When the next one may be made, if things have moved.
+    area_at: Instant,
     /// The text was given back while nobody saw the page, and is wanted again.
     asleep: bool,
     /// Whether the matches are those of `what` in `page`.
@@ -105,14 +117,14 @@ pub(super) struct Search {
     at: Option<usize>,
     /// Where that one begins.
     here: Option<TextPosition>,
-    /// The layout that these are of.
-    generation: u64,
     coming: Option<Coming>,
+    /// There is something else to ask since the last question.
+    unasked: bool,
     /// Steps of the user, back or not, that wait for matches.
     steps: Vec<bool>,
     pace: Pace,
     marks: Vec<Rect>,
-    /// The mark of the one the user has gone to, and of which layout it is.
+    /// The mark of the one the user has gone to, and for which places of things.
     now: (Vec<Rect>, u64),
     /// Counts questions.
     asked: u64,
@@ -127,7 +139,6 @@ struct Coming {
     wait: Duration,
     /// It has other matches, not only other marks.
     news: bool,
-    generation: u64,
 }
 
 /// What the other thread is to do.
@@ -148,6 +159,8 @@ struct Answer {
     at: Option<usize>,
     marks: Vec<Rect>,
     now: Vec<Rect>,
+    /// That of the area.
+    geometry: u64,
 }
 
 /// The thread that looks for matches. It ends when this is dropped.
@@ -214,7 +227,7 @@ impl Job {
         let here = self.here.and_then(|h| all.iter().position(|m| self.page.place(m.0 as usize) == Some(h)));
         let at = here.or(self.or.filter(|i| *i < all.len()));
         let now = at.and_then(|i| all.get(i)).map(|m| self.area.rects(*m)).unwrap_or_default();
-        Answer { id: self.id, marks: self.area.marks(&all, at), all, more, at, now }
+        Answer { id: self.id, marks: self.area.marks(&all, at), all, more, at, now, geometry: self.area.geometry }
     }
 }
 
@@ -228,7 +241,8 @@ fn wait_for(bytes: usize) -> Duration {
 /// coordinates.
 #[derive(Default)]
 struct Area {
-    generation: u64,
+    /// See [`View::geometry`].
+    geometry: u64,
     scroll: (f32, f32),
     height: f32,
     /// By the place in [`Folded::text`]; a character may have none or several.
@@ -241,8 +255,8 @@ struct Area {
 impl Area {
     /// Whether this will do for what is in sight. What comes into sight is there
     /// before.
-    fn covers(&self, generation: u64, scroll: (f32, f32), height: f32) -> bool {
-        self.generation == generation && self.scroll.0 == scroll.0 && self.height == height && (self.scroll.1 - scroll.1).abs() < height / 2.0
+    fn covers(&self, geometry: u64, scroll: (f32, f32), height: f32) -> bool {
+        self.geometry == geometry && self.scroll.0 == scroll.0 && self.height == height && (self.scroll.1 - scroll.1).abs() < height / 2.0
     }
 
     /// What a match covers, one or more per line, as far as it is in here.
@@ -289,11 +303,11 @@ fn joins(a: &Rect, b: &Rect) -> bool {
     along || down
 }
 
-/// How often a page that changes is searched again. It goes on when the user types
+/// How often a page whose text changes is searched again. It goes on when the user types
 /// something else.
 #[derive(Clone, Copy)]
 struct Pace {
-    /// The last layout that was seen, and since when it is there.
+    /// The last text that was seen, by number, and since when it is there.
     seen: u64,
     since: Instant,
     /// Since when it is another one than what was searched.
@@ -307,9 +321,9 @@ impl Pace {
         Pace { seen: 0, since: now, outdated: None, spare: SPARE, refilled: now }
     }
 
-    fn see(&mut self, generation: u64, now: Instant) {
-        if self.seen != generation {
-            (self.seen, self.since) = (generation, now);
+    fn see(&mut self, text: u64, now: Instant) {
+        if self.seen != text {
+            (self.seen, self.since) = (text, now);
             self.outdated.get_or_insert(now);
         }
         while self.spare < SPARE && now.saturating_duration_since(self.refilled) >= REFILL {
@@ -339,6 +353,52 @@ pub(super) struct Folded {
     read: usize,
     /// There was more than [`TEXT`] or [`RUNS`].
     cut: bool,
+    /// What each element was to the text, see [`role`]. By node; 0 for those
+    /// that were not looked at.
+    roles: Vec<u8>,
+}
+
+/// What has happened to the page since a search has asked: for finding out if
+/// that has touched its text. Everything that changes the layout goes through
+/// here.
+#[derive(Debug, Default)]
+pub(super) enum Heard {
+    /// Nobody wants to know.
+    #[default]
+    Off,
+    Some(Vec<Change>),
+    /// Anything may be different.
+    All,
+}
+
+impl Heard {
+    /// `None` if it is not known what has changed.
+    pub fn add(&mut self, new: Option<&[Change]>) {
+        if let (Heard::Some(all), Some(new)) = (&mut *self, new) {
+            if all.len() + new.len() <= CHANGES {
+                return all.extend_from_slice(new);
+            }
+        }
+        if !matches!(self, Heard::Off) {
+            *self = Heard::All;
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Heard::Off => true,
+            Heard::Some(all) => all.is_empty(),
+            Heard::All => false,
+        }
+    }
+
+    /// Hands it over, and goes on from here.
+    fn take(&mut self) -> Heard {
+        match self {
+            Heard::Off => Heard::Off,
+            _ => std::mem::replace(self, Heard::Some(Vec::new())),
+        }
+    }
 }
 
 /// From where on `text` is that of a node: byte by byte, or all of it for one
@@ -396,6 +456,33 @@ impl Folded {
         self.text.push_str(&part[self.text.len() - done..]);
         if self.text.len() > begin {
             self.nodes.push((begin as u32, node));
+        }
+    }
+
+    /// Whether a change of the page may have changed its text. Colours do not, nor
+    /// do sizes and pictures.
+    fn is_touched(&self, doc: &Document, styles: &StyleMap, change: &Change) -> bool {
+        let old = |n: NodeId| self.roles.get(n.index()).copied().unwrap_or(0);
+        let other = |n: NodeId| {
+            let was = old(n);
+            was != 0 && was != role(doc, styles, n, was & IN_CLOSED != 0, was & IN_SHOWN != 0)
+        };
+        // In something that is not read.
+        let unread = |n: NodeId| doc.is_element(n) && (old(n) == 0 || old(n) & (GONE | BREAKS) != 0);
+        let alive = |n: NodeId| doc.is_alive(n);
+        match *change {
+            Change::Style(_, Damage::Invisible) | Change::Named(_) => false,
+            Change::Style(n, _) if alive(n) => other(n),
+            Change::Content(n) if alive(n) && doc.is_element(n) => {
+                // These show other things in them.
+                let whole = matches!(doc.tag(n), Some(a::DETAILS | a::SVG)) && !unread(n);
+                whole || other(n)
+            }
+            Change::Content(n) | Change::Inserted(n) if alive(n) => {
+                (doc.is_text(n) || doc.is_element(n)) && !doc.flat_parent_element(n).is_some_and(unread)
+            }
+            Change::Removed { parent, .. } if alive(parent) => !unread(parent),
+            _ => true,
         }
     }
 
@@ -575,6 +662,53 @@ fn is_inline(doc: &Document, node: NodeId) -> bool {
     doc.is_html_element(node) && doc.tag_name(node).is_some_and(|t| INLINE.contains(&t))
 }
 
+// What an element is to the text around it, and in it.
+const SEEN: u8 = 1;
+/// It is in something closed, and in something that can be seen.
+const IN_CLOSED: u8 = 2;
+const IN_SHOWN: u8 = 4;
+/// The same for what is in it.
+const CLOSED: u8 = 8;
+const SHOWN: u8 = 16;
+/// A line goes on through it.
+const INLINE: u8 = 32;
+/// Nothing in it is read: as if it was not there, or a line ends there.
+const GONE: u8 = 64;
+const BREAKS: u8 = 128;
+
+/// All that decides what an element is to the text but its place in the document.
+/// Something closed has no styles.
+fn role(doc: &Document, styles: &StyleMap, node: NodeId, mut closed: bool, mut shown: bool) -> u8 {
+    let is = |yes: bool, bit: u8| if yes { bit } else { 0 };
+    let base = SEEN | is(closed, IN_CLOSED) | is(shown, IN_SHOWN);
+    if matches!(
+        doc.tag(node),
+        Some(a::SCRIPT | a::STYLE | a::TEMPLATE | a::TITLE | a::NOSCRIPT | a::TEXTAREA | a::SELECT | a::IFRAME | a::VIDEO | a::AUDIO | a::CANVAS)
+    ) {
+        return base | BREAKS;
+    }
+    let own = styles.get(node).filter(|_| !closed);
+    let mut inline = true;
+    let parent = doc.parent(node).filter(|&p| doc.tag(p) == Some(a::DETAILS) && doc.attr_by_name(p, "open").is_none());
+    if own.is_none_or(|s| s.layout.display == Display::None) {
+        // What is skipped as it is far away has no styles yet.
+        let skipped = own.is_none() && doc.flat_parent_element(node).and_then(|p| styles.get(p)).is_some_and(|s| s.rare.content_visibility != ContentVisibility::Visible);
+        if !closed && parent.is_none() && !skipped {
+            return base | GONE;
+        }
+        closed = true;
+        inline = is_inline(doc, node);
+    } else if let Some(s) = own {
+        if s.rare.content_visibility == ContentVisibility::Hidden && !is_until_found(doc, node) {
+            return base | BREAKS;
+        }
+        shown = s.text.visibility == Visibility::Visible;
+        inline = matches!(s.layout.display, Display::Inline | Display::Contents);
+    }
+    inline &= !matches!(doc.tag(node), Some(a::BR | a::IMG));
+    base | is(closed, CLOSED) | is(shown, SHOWN) | is(inline, INLINE)
+}
+
 /// The text that can be seen, or could be after a match has opened what it is
 /// in: closed `<details>` and `hidden=until-found`.
 pub(super) fn fold_document(doc: &Document, styles: &StyleMap) -> Folded {
@@ -600,35 +734,20 @@ pub(super) fn fold_document(doc: &Document, styles: &StyleMap) -> Folded {
             }
             continue;
         }
-        let (mut closed, mut shown) = (closed, shown);
-        let mut inline = true;
+        let (mut closed, mut shown, mut inline) = (closed, shown, true);
         if doc.is_element(node) {
-            if matches!(
-                doc.tag(node),
-                Some(a::SCRIPT | a::STYLE | a::TEMPLATE | a::TITLE | a::NOSCRIPT | a::TEXTAREA | a::SELECT | a::IFRAME | a::VIDEO | a::AUDIO | a::CANVAS)
-            ) {
+            let role = role(doc, styles, node, closed, shown);
+            if out.roles.len() <= node.index() {
+                out.roles.resize(node.index() + 1, 0);
+            }
+            out.roles[node.index()] = role;
+            if role & BREAKS != 0 {
                 out.end_line();
+            }
+            if role & (BREAKS | GONE) != 0 {
                 continue;
             }
-            let own = styles.get(node).filter(|_| !closed);
-            let parent = doc.parent(node).filter(|&p| doc.tag(p) == Some(a::DETAILS) && doc.attr_by_name(p, "open").is_none());
-            if own.is_none_or(|s| s.layout.display == Display::None) {
-                // What is skipped as it is far away has no styles yet.
-                let skipped = own.is_none() && doc.flat_parent_element(node).and_then(|p| styles.get(p)).is_some_and(|s| s.rare.content_visibility != ContentVisibility::Visible);
-                if !closed && parent.is_none() && !skipped {
-                    continue;
-                }
-                closed = true;
-                inline = is_inline(doc, node);
-            } else if let Some(s) = own {
-                if s.rare.content_visibility == ContentVisibility::Hidden && !is_until_found(doc, node) {
-                    out.end_line();
-                    continue;
-                }
-                shown = s.text.visibility == Visibility::Visible;
-                inline = matches!(s.layout.display, Display::Inline | Display::Contents);
-            }
-            inline &= !matches!(doc.tag(node), Some(a::BR | a::IMG));
+            (closed, shown, inline) = (role & CLOSED != 0, role & SHOWN != 0, role & INLINE != 0);
         }
         if !inline {
             out.end_line();
@@ -647,6 +766,7 @@ pub(super) fn fold_document(doc: &Document, styles: &StyleMap) -> Folded {
     out.text.shrink_to_fit();
     out.runs.shrink_to_fit();
     out.nodes.shrink_to_fit();
+    out.roles.shrink_to_fit();
     out
 }
 
@@ -657,40 +777,34 @@ impl PageSession<'_> {
         let what = folded(what);
         if what.is_empty() {
             self.search = None;
+            self.view.borrow_mut().heard = Heard::Off;
             self.updates.push(Update::Found(Found::default()));
             return;
         }
         if self.search.is_none() {
             self.search = Finder::start().map(|f| Search::new(f, Instant::now()));
+            self.view.borrow_mut().heard = if self.search.is_some() { Heard::Some(Vec::new()) } else { Heard::Off };
         }
         if let Some(s) = &mut self.search {
-            (s.what, s.current) = (what.into(), false);
+            // Typing on stays at a match that still is one.
+            (s.what, s.at, s.current, s.unasked) = (what.into(), None, false, true);
             s.steps.clear();
         }
-        // Typing on stays at a match that still is one.
         if !self.read_page() {
             self.updates.push(Update::Found(Found::default()));
         }
-        self.ask(None);
+        self.ask();
     }
 
     /// Sees to it that the search has the text of the document as it is, and the
     /// area in sight. Returns whether there is something to search.
     fn read_page(&mut self) -> bool {
-        if self.search.is_none() {
-            return false;
-        }
-        if let Some(s) = &mut self.search {
-            s.asleep = false;
-        }
+        let Some(s) = &mut self.search else { return false };
+        s.asleep = false;
         self.thaw();
         self.refresh_now();
-        let version = match &self.engine {
-            Engine::Live(l) => l.js().with_view(|dom| dom.version).unwrap_or(0),
-            Engine::Still(_) => 0,
-        };
-        let of = (self.generation(), version);
-        if let Some(s) = self.search.as_mut().filter(|s| s.page.as_ref().is_none_or(|p| p.0 != of)) {
+        self.hear(Instant::now());
+        if let Some(s) = self.search.as_mut().filter(|s| s.stale || s.page.is_none()) {
             // The old text goes before there is a new one.
             s.forget();
             let page = {
@@ -698,30 +812,73 @@ impl PageSession<'_> {
                 let Some(styles) = &v.styles else { return false };
                 self.engine.doc(|doc| fold_document(doc, styles))
             };
-            s.page = Some((of, Arc::new(page)));
+            (s.page, s.stale, s.pace.outdated) = (Some(Arc::new(page)), false, None);
         }
-        let (scroll, height) = (self.scroll(), self.height());
-        let Some(s) = &self.search else { return false };
-        let Some((_, page)) = &s.page else { return false };
-        if s.area.as_ref().is_none_or(|a| !a.covers(of.0, scroll, height)) {
-            let area = Arc::new(self.map_area(page));
-            if let Some(s) = &mut self.search {
-                s.area = Some(area);
-            }
-        }
+        self.look_around();
         true
     }
 
-    /// Asks the other thread for matches, if there are to be others, and marks.
-    /// `or` is where the user is if his match is gone.
-    fn ask(&mut self, or: Option<usize>) {
+    /// Finds out whether what has happened to the page may have changed its text.
+    fn hear(&mut self, now: Instant) {
         let Some(s) = &mut self.search else { return };
-        let (Some((of, page)), Some(area)) = (&s.page, &s.area) else { return };
+        let heard = self.view.borrow_mut().heard.take();
+        let touched = match (&heard, &s.page) {
+            (Heard::Off, _) => false,
+            (Heard::Some(all), _) if all.is_empty() => false,
+            (Heard::Some(all), Some(page)) => {
+                let v = self.view.borrow();
+                v.styles.as_ref().is_none_or(|styles| self.engine.doc(|doc| all.iter().any(|c| page.is_touched(doc, styles, c))))
+            }
+            _ => true,
+        };
+        if touched {
+            s.stale = true;
+            s.texts += 1;
+        }
+        s.pace.see(s.texts, now);
+    }
+
+    /// Whether it is known where the text in sight is.
+    fn is_covered(&self) -> bool {
+        let area = self.search.as_ref().and_then(|s| s.area.as_ref());
+        area.is_some_and(|a| a.covers(self.place().0, self.scroll(), self.height()))
+    }
+
+    /// Looks where the text in sight is, unless that is known.
+    fn look_around(&mut self) {
+        if self.is_covered() {
+            return;
+        }
+        let Some(page) = self.search.as_ref().and_then(|s| s.page.clone()) else { return };
+        let start = Instant::now();
+        let area = Arc::new(self.map_area(&page));
+        if let Some(s) = &mut self.search {
+            (s.area, s.unasked) = (Some(area), true);
+            s.area_at = Instant::now() + (start.elapsed() * AREA_REST).max(AREA_GAP);
+        }
+    }
+
+    /// When that is to be done next.
+    fn look_at(&self, now: Instant) -> Option<Instant> {
+        let s = self.search.as_ref().filter(|s| s.page.is_some())?;
+        if self.is_covered() || self.is_outdated() {
+            return None;
+        }
+        let moved = s.area.as_ref().is_some_and(|a| a.geometry != self.place().0);
+        Some(if moved { s.area_at.max(now) } else { now })
+    }
+
+    /// Asks the other thread for matches, if there are to be others, and marks.
+    fn ask(&mut self) {
+        let Some(s) = self.search.as_mut().filter(|s| s.unasked) else { return };
+        let (Some(page), Some(area)) = (&s.page, &s.area) else { return };
         s.asked += 1;
-        let job = Job { id: s.asked, what: s.what.clone(), page: page.clone(), area: area.clone(), here: s.here, or };
+        s.unasked = false;
+        // `at` is where the user is if his match is gone.
+        let job = Job { id: s.asked, what: s.what.clone(), page: page.clone(), area: area.clone(), here: s.here, or: s.at };
         s.finder.send(Some(job));
         let wait = wait_for(if s.current { 0 } else { page.text.len() });
-        s.coming = Some(Coming { id: s.asked, due: Instant::now() + wait, wait, news: !s.current, generation: of.0 });
+        s.coming = Some(Coming { id: s.asked, due: Instant::now() + wait, wait, news: !s.current });
     }
 
     fn tell_found(&mut self) {
@@ -730,30 +887,27 @@ impl PageSession<'_> {
         self.updates.push(Update::Found(found));
     }
 
-    /// When an answer is to be taken, or a page that has changed is to be searched
-    /// again.
+    /// When an answer is to be taken, or the page is to be looked at again.
     pub(super) fn search_at(&self, now: Instant) -> Option<Instant> {
         let s = self.search.as_ref()?;
         if let Some(c) = &s.coming {
             return Some(c.due);
         }
-        if s.asleep || s.current && !s.steps.is_empty() || s.pace.seen != self.generation() {
+        if s.asleep || s.current && !s.steps.is_empty() || !self.view.borrow().heard.is_empty() {
             return Some(now);
         }
-        s.pace.due()
+        [s.pace.due(), self.look_at(now)].into_iter().flatten().min()
     }
 
-    /// The page has changed or was scrolled meanwhile, or an answer is due.
+    /// The page has changed or was scrolled meanwhile, or an answer is due. If its
+    /// text is another one, that is searched after a while; if things have moved,
+    /// only the marks are made anew. If it just looks different, nothing happens.
     pub(super) fn follow_search(&mut self, now: Instant) {
         if !self.visible {
             return;
         }
-        let generation = self.generation();
+        self.hear(now);
         let Some(s) = &mut self.search else { return };
-        s.pace.see(generation, now);
-        if s.generation == generation {
-            s.pace.outdated = None;
-        }
         if let Some(c) = &mut s.coming {
             if c.due > now {
                 return;
@@ -766,37 +920,21 @@ impl PageSession<'_> {
             };
             let news = c.news;
             s.take(answer);
-            s.pace.outdated = (s.generation != generation).then_some(now);
             // Else that is told after the steps.
             if news && s.steps.is_empty() {
                 self.tell_found();
             }
             return;
         }
-        let at = s.at;
-        if s.asleep {
-            if self.read_page() {
-                self.ask(at);
+        if s.asleep || s.pace.due().is_some_and(|at| at <= now) {
+            if !s.asleep {
+                s.pace.spare = s.pace.spare.saturating_sub(1);
             }
-            return;
+            self.read_page();
+        } else if self.look_at(now).is_some_and(|at| at <= now) {
+            self.look_around();
         }
-        if s.current && !s.steps.is_empty() {
-            return;
-        }
-        if s.pace.due().is_some_and(|at| at <= now) {
-            s.pace.spare = s.pace.spare.saturating_sub(1);
-            if self.read_page() {
-                self.ask(at);
-            }
-            return;
-        }
-        // Until a page that has changed was searched again, the marks stay.
-        let (scroll, height) = (self.scroll(), self.height());
-        let Some(s) = &self.search else { return };
-        let covered = s.area.as_ref().is_some_and(|a| a.covers(generation, scroll, height));
-        if s.current && s.generation == generation && !covered && !self.is_outdated() && self.read_page() {
-            self.ask(at);
-        }
+        self.ask();
     }
 
     /// The user goes to the next match, or the one before. The first time it is
@@ -809,7 +947,6 @@ impl PageSession<'_> {
         if s.coming.as_ref().is_some_and(|c| c.news) {
             return;
         }
-        let at = s.at;
         if !self.read_page() {
             if let Some(s) = &mut self.search {
                 s.steps.clear();
@@ -819,7 +956,7 @@ impl PageSession<'_> {
         if self.search.as_ref().is_some_and(|s| s.current) {
             self.take_steps();
         } else {
-            self.ask(at);
+            self.ask();
         }
     }
 
@@ -831,6 +968,9 @@ impl PageSession<'_> {
             return;
         }
         let steps = std::mem::take(&mut s.steps);
+        self.refresh_now();
+        self.look_around();
+        let Some(s) = &self.search else { return };
         let (count, mut at) = (s.all.len(), s.at);
         if count == 0 {
             return self.tell_found();
@@ -845,7 +985,7 @@ impl PageSession<'_> {
         }
         let Some(s) = &mut self.search else { return };
         let Some((to, span)) = at.and_then(|i| Some((i, *s.all.get(i)?))) else { return };
-        let Some(goal) = s.page.as_ref().and_then(|p| p.1.part(span.0 as usize, span.1 as usize)) else { return self.tell_found() };
+        let Some(goal) = s.page.as_ref().and_then(|p| p.part(span.0 as usize, span.1 as usize)) else { return self.tell_found() };
         (s.at, s.here) = (Some(to), Some(goal.from));
         // The page has nothing to do with one in sight, and nothing is measured
         // for it that could tell where it is.
@@ -853,21 +993,15 @@ impl PageSession<'_> {
             self.show_match(goal);
             self.marks_of(&goal)
         });
-        let generation = self.generation();
-        let outdated = self.is_outdated();
+        let geometry = self.place().0;
+        self.hear(Instant::now());
         let Some(s) = &mut self.search else { return };
-        s.now = (now, generation);
-        if s.generation != generation || outdated {
-            // The page may have changed everything.
-            if self.read_page() {
-                self.ask(Some(to));
-                if self.search.as_ref().is_some_and(|s| !s.current) {
-                    return;
-                }
-            }
-        } else {
-            self.ask(Some(to));
+        (s.now, s.unasked) = ((now, geometry), true);
+        // The page may have changed everything when it heard of that.
+        if s.stale && self.read_page() {
+            return self.ask();
         }
+        self.ask();
         self.tell_found();
     }
 
@@ -875,9 +1009,9 @@ impl PageSession<'_> {
     fn first_ahead(&self) -> usize {
         let (top, height) = (self.scroll().1, self.height());
         let Some(s) = &self.search else { return 0 };
-        let Some((_, page)) = s.page.as_ref().filter(|_| top > 0.0) else { return 0 };
+        let Some(page) = s.page.as_ref().filter(|_| top > 0.0) else { return 0 };
         let seen = |p: &&(u32, Rect)| p.1.bottom() > top && p.1.y < top + height;
-        let area = s.area.as_ref().filter(|a| a.generation == self.generation());
+        let area = s.area.as_ref().filter(|a| a.geometry == self.place().0);
         let from = area.and_then(|a| Some(a.places.iter().find(seen)?.0)).or_else(|| {
             let i = page.nodes.partition_point(|n| self.text_rect(n.1).is_some_and(|(_, r)| r.bottom() <= top));
             Some(page.nodes.get(i)?.0)
@@ -889,13 +1023,13 @@ impl PageSession<'_> {
     /// Where a match is if all of it is in sight already.
     fn in_sight(&self, span: Span) -> Option<Vec<Rect>> {
         let area = self.search.as_ref()?.area.as_ref()?;
-        if area.generation != self.generation() || self.is_outdated() {
+        if !self.is_covered() || self.is_outdated() {
             return None;
         }
         let (at, size) = (self.scroll(), (self.view.borrow().viewport().width, self.height()));
         let within = |r: &Rect| r.x >= at.0 && r.right() <= at.0 + size.0 && r.y >= at.1 && r.bottom() <= at.1 + size.1;
         let has = |at: usize| area.places.binary_search_by_key(&(at as u32), |p| p.0).is_ok();
-        let page = &self.search.as_ref()?.page.as_ref()?.1;
+        let page = self.search.as_ref()?.page.as_ref()?;
         // White space at the end of a line has no place.
         let mut seen = page.text.get(span.0 as usize..span.1 as usize)?.char_indices().filter(|c| c.1 != ' ').map(|c| span.0 as usize + c.0);
         let first = seen.next()?;
@@ -990,7 +1124,7 @@ impl PageSession<'_> {
         }
         places.sort_by_key(|p| p.0);
         hidden.sort_unstable();
-        Area { generation: self.generation(), scroll, height, places, hidden }
+        Area { geometry: self.place().0, scroll, height, places, hidden }
     }
 
     /// Where pieces of the text are, as far as they are within an area.
@@ -1004,6 +1138,10 @@ impl PageSession<'_> {
         self.engine.doc(|doc| {
             let piece = |span: &Span| {
                 let m = page.part(span.0 as usize, span.1 as usize)?;
+                // The page may have changed since its text was read.
+                if !doc.is_alive(m.from.node) || !doc.is_alive(m.last.node) {
+                    return None;
+                }
                 let last = doc.text(m.last.node)?.get(m.last.offset..)?.chars().next()?;
                 Some((*span, (m.from, TextPosition { offset: m.last.offset + last.len_utf8(), ..m.last })))
             };
@@ -1144,15 +1282,18 @@ impl Search {
         Search {
             what: "".into(),
             page: None,
+            stale: false,
+            texts: 0,
             area: None,
+            area_at: now,
             asleep: false,
             current: false,
             all: Arc::default(),
             more: false,
             at: None,
             here: None,
-            generation: 0,
             coming: None,
+            unasked: false,
             steps: Vec::new(),
             pace: Pace::new(now),
             marks: Vec::new(),
@@ -1169,21 +1310,23 @@ impl Search {
     }
 
     fn forget(&mut self) {
-        (self.page, self.area, self.coming, self.current) = (None, None, None, false);
+        (self.page, self.area, self.coming, self.current, self.unasked) = (None, None, None, false, true);
         self.finder.send(None);
     }
 
     /// These are the matches and marks now.
     fn take(&mut self, answer: Answer) {
-        let Some(c) = self.coming.take() else { return };
+        self.coming = None;
         (self.all, self.more, self.at, self.marks) = (answer.all, answer.more, answer.at, answer.marks);
         let begin = self.at.and_then(|i| self.all.get(i)).map(|m| m.0 as usize);
-        let here = begin.zip(self.page.as_ref()).and_then(|(at, p)| p.1.place(at));
+        let here = begin.zip(self.page.as_ref()).and_then(|(at, p)| p.place(at));
         // The one the user has gone to may be far from what was looked at.
-        if !answer.now.is_empty() || here != self.here || self.now.1 != c.generation {
-            self.now = (answer.now, c.generation);
+        // The places may be from before the last step.
+        let newer = answer.geometry >= self.now.1;
+        if here != self.here || newer && (!answer.now.is_empty() || self.now.1 != answer.geometry) {
+            self.now = (answer.now, answer.geometry);
         }
-        (self.here, self.generation, self.current) = (here, c.generation, true);
+        (self.here, self.current) = (here, true);
     }
 }
 
@@ -1389,7 +1532,7 @@ mod tests {
                 let c = search.coming.as_ref().expect("nothing is found on the thread of the page");
                 assert!(!search.current && c.news);
                 all.push((c.wait, search.area.as_ref().unwrap().places.len()));
-                assert_eq!(c.wait, wait_for(search.page.as_ref().unwrap().1.text.len()));
+                assert_eq!(c.wait, wait_for(search.page.as_ref().unwrap().text.len()));
                 // The answer may be there, but nobody looks.
                 let early = c.due - Duration::from_millis(1);
                 s.follow_search(early);
@@ -1406,9 +1549,9 @@ mod tests {
         with("<p>needle</p><script>1</script>", |s| {
             assert!(s.search.is_none());
             assert_eq!(find(s, "n").count, 1);
-            let kept = Arc::downgrade(&s.search.as_ref().unwrap().page.as_ref().unwrap().1);
+            let kept = Arc::downgrade(s.search.as_ref().unwrap().page.as_ref().unwrap());
             assert_eq!(find(s, "ne").count, 1);
-            let page = &s.search.as_ref().unwrap().page.as_ref().unwrap().1;
+            let page = s.search.as_ref().unwrap().page.as_ref().unwrap();
             assert!(kept.upgrade().is_some_and(|k| Arc::ptr_eq(&k, page)));
             // The page has changed: there is no waiting for a pause when a key is typed.
             s.command(Command::Eval("document.body.append(' needle'); 1".into()), Instant::now());
@@ -1421,7 +1564,7 @@ mod tests {
                 }
             };
             gone(&kept);
-            let kept = Arc::downgrade(&s.search.as_ref().unwrap().page.as_ref().unwrap().1);
+            let kept = Arc::downgrade(s.search.as_ref().unwrap().page.as_ref().unwrap());
             // Not while nobody sees it either, and it comes back.
             s.command(Command::Visible(false), Instant::now());
             gone(&kept);
@@ -1432,7 +1575,7 @@ mod tests {
                 s.run(Instant::now());
             }
             assert_eq!(answer(s).count, 2);
-            let kept = Arc::downgrade(&s.search.as_ref().unwrap().page.as_ref().unwrap().1);
+            let kept = Arc::downgrade(s.search.as_ref().unwrap().page.as_ref().unwrap());
             s.command(Command::Find(String::new()), Instant::now());
             gone(&kept);
         });
@@ -1500,6 +1643,97 @@ mod tests {
             s.command(Command::FindNext { back: false }, Instant::now());
             assert!(scrolls(s));
         });
+    }
+
+    /// Lets frames pass until `done`.
+    fn until(s: &mut PageSession, what: &str, done: impl Fn(&mut PageSession) -> bool) {
+        let start = Instant::now();
+        while !done(s) {
+            assert!(start.elapsed() < Duration::from_secs(20), "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+            s.run(Instant::now());
+            s.refresh();
+            s.overlay();
+        }
+    }
+
+    fn js(s: &mut PageSession, code: &str) {
+        s.command(Command::Eval(format!("{code}; 1")), Instant::now());
+        s.refresh();
+        s.overlay();
+    }
+
+    /// Another colour is nothing to a search; things that move have other marks;
+    /// only another text is read again.
+    #[test]
+    fn only_what_has_changed_is_looked_at_again() {
+        let html = "<div id=a>gap</div><p id=b>needle</p><p id=c style='visibility:hidden'>needle</p><script>1</script>";
+        with(html, |s| {
+            assert_eq!(find(s, "needle").count, 1);
+            let state = |s: &PageSession| {
+                let s = s.search.as_ref().unwrap();
+                (s.texts, s.asked, Arc::as_ptr(s.page.as_ref().unwrap()), Arc::as_ptr(s.area.as_ref().unwrap()))
+            };
+            let before = state(s);
+            for i in 0..10 {
+                js(s, &format!("a.style.color = b.style.background = 'rgb({i}, 0, 0)'; a.className = a.title = 'x{i}'"));
+            }
+            assert_eq!(state(s), before, "it only looks different");
+            // More often than a text would be searched in a row.
+            for i in 1..=6 {
+                js(s, &format!("a.style.height = '{}px'", 100 * i));
+                until(s, "the marks do not follow", |s| s.overlay().found.iter().any(|r| r.y == 100.0 * i as f32));
+            }
+            let now = state(s);
+            assert!((now.0, now.2) == (before.0, before.2) && now.1 > before.1, "the text was read again");
+            // This is painted only, but it can be found now.
+            for (i, code) in ["c.style.visibility = 'visible'", "b.append(' needle')", "a.textContent = 'needle'"].into_iter().enumerate() {
+                let texts = state(s).0;
+                js(s, code);
+                assert_eq!(state(s).0, texts + 1, "{code}");
+                assert_eq!(find(s, "needle").count, i + 2, "{code}");
+            }
+            // Nobody can see it.
+            js(s, "c.style.display = 'none'");
+            assert_eq!(find(s, "needle").count, 3);
+            let texts = state(s).0;
+            js(s, "c.textContent = 'needle needle'");
+            assert_eq!(state(s).0, texts);
+        });
+    }
+
+    /// The user scrolls after a few changes of the page.
+    #[test]
+    fn marks_are_there_as_soon_as_the_page_is_scrolled() {
+        with(&format!("<p id=a>x</p>{}<script>1</script>", "<p>needle</p>".repeat(2000)), |s| {
+            find(s, "needle");
+            for i in 0..5 {
+                js(s, &format!("a.textContent = {i}"));
+            }
+            s.command(Command::Scroll(0.0, 10_000.0), Instant::now());
+            s.refresh();
+            s.overlay();
+            let search = s.search.as_ref().unwrap();
+            assert_eq!(search.area.as_ref().unwrap().scroll.1, 10_000.0);
+            until(s, "no marks", |s| s.overlay().found.iter().any(|r| (10_000.0..10_100.0).contains(&r.y)));
+        });
+    }
+
+    #[test]
+    fn what_is_heard_has_a_limit() {
+        let one = [Change::Named(NodeId::from_index(1).unwrap())];
+        let mut heard = Heard::Off;
+        heard.add(Some(&one));
+        heard.add(None);
+        assert!(matches!(heard, Heard::Off));
+        heard = Heard::Some(Vec::new());
+        assert!(heard.is_empty());
+        for _ in 0..CHANGES {
+            heard.add(Some(&one));
+        }
+        assert!(matches!(&heard, Heard::Some(all) if all.len() == CHANGES));
+        heard.add(Some(&one));
+        assert!(matches!(heard, Heard::All) && matches!(heard.take(), Heard::All) && heard.is_empty());
     }
 
     /// What a box that scrolls does not show is not in sight and has no mark, and

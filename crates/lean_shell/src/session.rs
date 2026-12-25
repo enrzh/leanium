@@ -1163,6 +1163,7 @@ impl<'a> PageSession<'a> {
             scrolls: HashMap::new(),
             generation: 0,
             geometry: 0,
+            heard: Default::default(),
             rebuilt: Default::default(),
             style_version: None,
             layout_version: None,

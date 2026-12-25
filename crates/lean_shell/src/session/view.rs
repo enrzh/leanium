@@ -124,6 +124,8 @@ pub(crate) struct View {
     pub generation: u64,
     /// The same for the places and sizes of boxes alone.
     pub geometry: u64,
+    /// What has happened to the page, for an open search.
+    pub(super) heard: super::find::Heard,
     /// Why the whole page was laid out, with counts.
     pub rebuilt: BTreeMap<&'static str, usize>,
     /// The versions of the document that styles and layout belong to. `None`
@@ -261,6 +263,7 @@ impl View {
         }
         self.generation += 1;
         self.geometry += 1;
+        self.heard.add(None);
         self.show_near(doc, sheets);
     }
 
@@ -306,7 +309,9 @@ impl View {
         if layout.show_near(doc, styles, fonts, &images, near(self.scroll, size), &relevant) == Updated::Nothing {
             return;
         }
-        settle(layout, styles, fonts, (doc, sheets), &self.cx, &self.states, &self.images);
+        if settle(layout, styles, fonts, (doc, sheets), &self.cx, &self.states, &self.images) {
+            self.heard.add(None);
+        }
         self.index.get_mut().clear();
         let by = anchor.and_then(|(node, y)| Some(layout.node_rect(node)?.y - y)).unwrap_or(0.0);
         if by.abs() >= 0.5 {
@@ -350,6 +355,7 @@ impl View {
         let (Some(styles), Some(layout)) = (&mut self.styles, &mut self.layout) else {
             return self.lay_out(doc, sheets);
         };
+        self.heard.add(Some(changes));
         self.arrived.clear();
         self.index.get_mut().clear();
         let fonts = self.fonts.get_or_insert_with(FontContext::new);
@@ -369,6 +375,9 @@ impl View {
             *self.rebuilt.entry(why).or_default() += 1;
         }
         let settled = settle(layout, styles, fonts, (doc, sheets), &self.cx, &self.states, &self.images);
+        if settled {
+            self.heard.add(None);
+        }
         self.keep_offsets();
         if updated > Updated::Repainted || settled {
             self.moved();
