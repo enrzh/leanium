@@ -119,6 +119,13 @@ impl Decoder {
         self.lost
     }
 
+    /// Ends its process. It goes on in a new one when it is read again.
+    pub fn rest(&self) {
+        let live = lock(&self.slot).live.take();
+        // Waits for its end, without the lock.
+        drop(live);
+    }
+
     /// Does something with the process, which is started again if it has ended
     /// for lack of work. If that fails the file is lost.
     fn with<T>(&mut self, work: impl FnOnce(&mut Live, &dyn Source) -> Option<T>) -> Option<T> {

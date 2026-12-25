@@ -277,6 +277,15 @@ impl Screen {
         self.decoder.as_ref().is_some_and(|d| d.1.is_lost())
     }
 
+    /// Ends the process, for a page that is frozen. The next picture that is
+    /// asked for comes from a new one, from a key picture on.
+    fn rest(&mut self) {
+        if !self.is_lost() {
+            (self.decoder, self.from) = (None, None);
+            self.waiting.clear();
+        }
+    }
+
     /// As the file says, of what is decoded now.
     fn size(&self) -> Option<(u32, u32)> {
         match &*self.decoder.as_ref()?.0 {
@@ -477,7 +486,8 @@ impl Show {
             }
             at = self.position();
         }
-        if here {
+        // A frozen page keeps its picture, and has no process for another one.
+        if here && !self.suspended {
             self.draw(at);
         }
     }
@@ -567,6 +577,9 @@ impl Show {
             Command::Suspend(on) => {
                 if on {
                     self.halt();
+                    if let Some(screen) = &mut self.screen {
+                        screen.rest();
+                    }
                 }
                 self.suspended = on;
             }
@@ -667,6 +680,18 @@ mod tests {
             assert_eq!(screen.given, Some(at));
         }
         assert_eq!(screen.size(), Some((64, 32)));
+    }
+
+    #[test]
+    fn pictures_go_on_after_a_rest() {
+        let mut screen = Screen::new(stock());
+        assert!(screen.frame_at(720_000).unwrap().is_some());
+        screen.rest();
+        assert!(screen.decoder.is_none() && screen.waiting.is_empty() && !screen.is_lost());
+        assert!(screen.frame_at(720_000).unwrap().is_none(), "the same once more");
+        assert!(screen.decoder.is_some());
+        assert!(screen.frame_at(760_000).unwrap().is_some());
+        assert_eq!(screen.given, Some(760_000));
     }
 
     #[test]

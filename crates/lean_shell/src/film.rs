@@ -37,7 +37,10 @@ pub(crate) struct Film {
     track: Box<Track>,
     /// The file has a track of sound, whether that can be decoded or not.
     sounds: bool,
-    decoder: Decoder,
+    /// Not while the film rests.
+    decoder: Option<Decoder>,
+    /// There was none to be had after a rest.
+    gone: bool,
     /// The sample that is decoded next.
     next: usize,
     /// Decoded, by the time they are shown: the one that is due and later ones.
@@ -64,7 +67,8 @@ impl Film {
             source: source.clone(),
             track,
             sounds,
-            decoder,
+            decoder: Some(decoder),
+            gone: false,
             next: 0,
             waiting: Vec::new(),
             given: None,
@@ -87,7 +91,18 @@ impl Film {
 
     /// Whether the process that decodes it is gone for good.
     pub fn is_lost(&self) -> bool {
-        self.decoder.is_lost()
+        self.gone || self.decoder.as_ref().is_some_and(Decoder::is_lost)
+    }
+
+    /// Ends the process that decodes it, for a page that is frozen. The next
+    /// picture that is asked for comes from a new one.
+    pub fn rest(&mut self) {
+        if !self.is_lost() {
+            self.decoder = None;
+            self.waiting.clear();
+            // Any time is before this one, so it begins at a key picture.
+            self.last = f64::INFINITY;
+        }
     }
 
     /// The picture that is due at `time`, if it is another one than before.
@@ -105,6 +120,12 @@ impl Film {
             self.waiting.clear();
         }
         self.last = time;
+        if self.decoder.is_none() && !self.gone {
+            let size = self.size();
+            self.decoder = decoder(&self.track.sps, &self.track.pps, self.track.length, size);
+            self.gone = self.decoder.is_none();
+        }
+        let decoder = self.decoder.as_mut()?;
         // What is shown by now has been decoded by now.
         for _ in 0..MAX_STEP {
             let Some(&sample) = self.track.samples.get(self.next) else {
@@ -117,9 +138,9 @@ impl Film {
             let data = (sample.size <= MAX_SAMPLE)
                 .then(|| self.source.exact(PICTURES, sample.offset, sample.size))
                 .flatten();
-            if let Some(picture) = data.and_then(|data| self.decoder.decode(&data)) {
+            if let Some(picture) = data.and_then(|data| decoder.decode(&data)) {
                 self.waiting.push((sample.shown, picture));
-                self.prune(time);
+                prune(&mut self.waiting, time);
             }
         }
         let (shown, picture) = self
@@ -144,19 +165,18 @@ impl Film {
         let bytes: usize = self.track.samples.iter().map(|s| s.size).sum();
         bytes as f64 / self.track.duration.max(0.1)
     }
+}
 
-    /// Drops what has been overtaken.
-    fn prune(&mut self, time: f64) {
-        let due = self
-            .waiting
-            .iter()
-            .map(|w| w.0)
-            .filter(|&t| t <= time)
-            .fold(f64::NEG_INFINITY, f64::max);
-        self.waiting.retain(|w| w.0 >= due);
-        if self.waiting.len() > MAX_WAITING {
-            self.waiting.remove(0);
-        }
+/// Drops what has been overtaken.
+fn prune(waiting: &mut Vec<(f64, Picture)>, time: f64) {
+    let due = waiting
+        .iter()
+        .map(|w| w.0)
+        .filter(|&t| t <= time)
+        .fold(f64::NEG_INFINITY, f64::max);
+    waiting.retain(|w| w.0 >= due);
+    if waiting.len() > MAX_WAITING {
+        waiting.remove(0);
     }
 }
 
@@ -268,5 +288,27 @@ mod tests {
             stream.finish();
             assert_eq!(tables(&stream).unwrap().unwrap().1, sounds);
         }
+    }
+
+    /// Needs the program `leanium-decode`: `cargo build -p lean_decode` first.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_film_goes_on_after_a_rest() {
+        let file: &[u8] = include_bytes!("../tests/data/red-frag.mp4");
+        let stream = Stream::new();
+        assert!(stream.start(Some(file.len()), false) && stream.append(0, file));
+        stream.finish();
+        let mut film = Film::open(&stream).unwrap().unwrap();
+        let later = film.duration() * 0.6;
+        assert!(film.frame_at(0.0).is_some() && film.frame_at(later).is_some());
+        let given = film.given;
+        film.rest();
+        assert!(film.decoder.is_none() && film.waiting.is_empty() && !film.is_lost());
+        // The same picture is still on the page; an earlier one is not.
+        assert!(film.frame_at(later).is_none() && film.given == given);
+        assert!(film.decoder.as_ref().unwrap().process().is_some() && !film.is_lost());
+        film.rest();
+        let first = film.frame_at(0.0).unwrap();
+        assert!(first.pixels[0] > 200 && first.pixels[1] < 60, "it is not red");
     }
 }
