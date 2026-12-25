@@ -9,7 +9,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use lean_dom::{Document, NodeId};
+use lean_dom::{atoms, Document, NodeId};
 
 use crate::bindings::{add_native, node_arg, throw_dom, wrap, Args, Ret, Scope, Natives};
 use crate::event_loop;
@@ -411,6 +411,8 @@ pub enum TopLayerKind {
 #[derive(Debug, Default)]
 pub(crate) struct Live {
     top: RefCell<Vec<(NodeId, TopLayerKind)>>,
+    /// The open popovers that a button has opened, each with that button.
+    openers: RefCell<Vec<(NodeId, NodeId)>>,
     focused: Cell<Option<NodeId>>,
     /// Audio and video that is not paused. The prelude holds them meanwhile.
     playing: RefCell<Vec<NodeId>>,
@@ -512,6 +514,7 @@ impl Live {
 
     pub fn clear(&self) {
         self.top.borrow_mut().clear();
+        self.openers.borrow_mut().clear();
         self.playing.borrow_mut().clear();
         self.focused.set(None);
         self.hovered.set(None);
@@ -573,6 +576,7 @@ impl State {
             let top = &mut *self.live.top.borrow_mut();
             top.retain(|&(n, _)| n != element);
             top.extend(kind.map(|kind| (element, kind)));
+            self.live.openers.borrow_mut().retain(|o| o.0 != element);
         }
         let open = kind.is_some();
         self.record_shadow(ShadowChange::TopLayer { element, open });
@@ -1421,22 +1425,42 @@ impl JsRuntime {
         self.shared().state.borrow().live.top()
     }
 
+    /// The open popovers that have a button that opened them, each with it.
+    /// The Tab key goes from the button into its popover.
+    pub fn popover_invokers(&self) -> Vec<(NodeId, NodeId)> {
+        self.shared().state.borrow().live.openers.borrow().clone()
+    }
+
+    /// Whether something is open that the user may close: a popover that is not
+    /// manual, a modal dialog, or a dialog with `closedby`. (Those in shadow
+    /// trees that are not modal are not looked for.)
+    fn has_closable(&mut self) -> bool {
+        if self.top_layer().iter().any(|t| t.1 != TopLayerKind::ManualPopover) {
+            return true;
+        }
+        self.with_document(|doc| {
+            // No page without the attribute pays for the search.
+            let (Some(open), Some(by)) = (doc.atom("open"), doc.atom("closedby")) else {
+                return false;
+            };
+            doc.descendants(doc.root()).any(|n| {
+                doc.tag(n) == Some(atoms::DIALOG) && doc.attr(n, by).is_some() && doc.attr(n, open).is_some()
+            })
+        })
+    }
+
     /// The user wants to close something, as with the escape key: this closes
     /// the topmost popover or modal dialog, unless a listener for `cancel`
     /// prevents it. Returns whether there was one.
     pub fn close_request(&mut self) -> bool {
-        self.top_layer()
-            .iter()
-            .any(|t| t.1 != TopLayerKind::ManualPopover)
-            && self.call_host(Call::CloseRequest, &[]).is_true()
+        self.has_closable() && self.call_host(Call::CloseRequest, &[]).is_true()
     }
 
     /// The user has clicked an element, or nothing: closes the popovers that
     /// this is outside of. Call it after `pointerup`, if the pointer went down
     /// at the same place.
     pub fn light_dismiss(&mut self, target: Option<NodeId>) {
-        let open = self.top_layer();
-        if open.iter().any(|t| t.1 == TopLayerKind::AutoPopover) {
+        if self.has_closable() {
             self.call_host(Call::LightDismiss, &[Arg::node(target)]);
         }
     }
@@ -1535,7 +1559,8 @@ fn top_layer(scope: Scope, _args: Args, mut rv: Ret) {
     rv.set(v8::Array::new_with_elements(scope, &list).into());
 }
 
-/// `setTop(element, kind)`: puts it at the top, or with 0 takes it out.
+/// `setTop(element, kind, opener)`: puts it at the top, or with 0 takes it
+/// out. The opener is the button of a popover, if it has one.
 fn set_top(scope: Scope, args: Args, _rv: Ret) {
     let kind = match args.get(1).uint32_value(scope) {
         Some(1) => Some(TopLayerKind::Modal),
@@ -1546,9 +1571,13 @@ fn set_top(scope: Scope, args: Args, _rv: Ret) {
     let Some(node) = node_arg(scope, args.get(0)) else {
         return;
     };
+    let opener = node_arg(scope, args.get(2));
     let shared = ffi::shared(scope);
     let state = &mut *shared.state.borrow_mut();
     state.set_top(node, kind);
+    if let (Some(opener), Some(TopLayerKind::AutoPopover | TopLayerKind::ManualPopover)) = (opener, kind) {
+        state.live.openers.borrow_mut().push((node, opener));
+    }
     let top = state.live.top();
     shared
         .host

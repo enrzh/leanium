@@ -17,11 +17,17 @@ pub(super) struct Rules<'a> {
     /// would skip it.
     pub from: Option<NodeId>,
     pub back: bool,
+    /// Open popovers, each with the button that opened it. The key goes from
+    /// the button into the popover, and then on from where the button is.
+    pub invoked: &'a [(NodeId, NodeId)],
 }
 
 struct Walk<'a> {
     doc: &'a Document,
     rules: Rules<'a>,
+    /// Button -> the popover that comes after it, and the other way round.
+    popovers: HashMap<NodeId, NodeId>,
+    buttons: HashMap<NodeId, NodeId>,
     /// `from` and the owners of the scopes that it is in.
     path: HashSet<NodeId>,
     /// The radio buttons that stand for their groups, by each member.
@@ -32,13 +38,37 @@ struct Walk<'a> {
 
 /// Every element that the Tab key stops at, in its order, and `from`.
 pub(super) fn tab_order(doc: &Document, rules: Rules) -> Vec<NodeId> {
-    let mut path = HashSet::new();
-    let mut at = rules.from;
-    while let Some(n) = at {
-        path.insert(n);
-        at = owner(doc, n);
+    let mut walk = Walk {
+        doc,
+        rules,
+        popovers: HashMap::new(),
+        buttons: HashMap::new(),
+        path: HashSet::new(),
+        radios: HashMap::new(),
+        grouped: HashSet::new(),
+    };
+    for &(popover, button) in walk.rules.invoked {
+        // A button that the key does not come to would take the popover with
+        // it, and so would one that is in it.
+        let leads = doc.is_alive(popover)
+            && doc.is_alive(button)
+            && forms::tab_index(doc, button).is_some()
+            && (walk.rules.boxed)(button)
+            && (walk.rules.reachable)(button)
+            && !std::iter::successors(Some(button), |&n| doc.flat_parent(n)).any(|n| n == popover);
+        if leads && !walk.popovers.contains_key(&button) && !walk.buttons.contains_key(&popover) {
+            walk.popovers.insert(button, popover);
+            walk.buttons.insert(popover, button);
+        }
     }
-    let mut walk = Walk { doc, rules, path, radios: HashMap::new(), grouped: HashSet::new() };
+    let mut at = walk.rules.from;
+    while let Some(n) = at {
+        // Popovers may lead to each other in a circle.
+        if !walk.path.insert(n) {
+            break;
+        }
+        at = walk.owner(n);
+    }
     let mut out = Vec::new();
     // Scopes nest as deep as slots and hosts do, which may be very deep.
     let mut open = vec![walk.scope(doc.root()).into_iter()];
@@ -52,7 +82,11 @@ pub(super) fn tab_order(doc: &Document, rules: Rules) -> Vec<NodeId> {
         if walk.rules.from == Some(n) || !delegates && walk.stops_at(n) {
             out.push(n);
         }
-        if owns(doc, n) {
+        // Below its own content in the stack, so after it.
+        if let Some(&popover) = walk.popovers.get(&n) {
+            open.push(vec![popover].into_iter());
+        }
+        if owns(doc, n) || walk.buttons.contains_key(&n) {
             open.push(walk.scope(n).into_iter());
         }
     }
@@ -65,16 +99,19 @@ fn owns(doc: &Document, node: NodeId) -> bool {
     doc.shadow_root(node).is_some() || doc.is_slot(node) && doc.containing_shadow_root(node).is_some()
 }
 
-/// The owner of the scope that a node is in.
-fn owner(doc: &Document, node: NodeId) -> Option<NodeId> {
-    let mut at = doc.flat_parent(node);
-    while let Some(n) = at.filter(|&n| !owns(doc, n)) {
-        at = doc.flat_parent(n);
-    }
-    at
-}
-
 impl Walk<'_> {
+    /// The owner of the scope that a node is in; for a popover its button.
+    fn owner(&self, node: NodeId) -> Option<NodeId> {
+        if let Some(&button) = self.buttons.get(&node) {
+            return Some(button);
+        }
+        let mut at = self.doc.flat_parent(node);
+        while let Some(n) = at.filter(|&n| !owns(self.doc, n) && !self.buttons.contains_key(&n)) {
+            at = self.doc.flat_parent(n);
+        }
+        at
+    }
+
     /// What is in the scope of `owner`, in its order. Other owners stand for
     /// what is in theirs.
     fn scope(&self, owner: NodeId) -> Vec<NodeId> {
@@ -87,7 +124,8 @@ impl Walk<'_> {
                 open.pop();
                 continue;
             };
-            if !doc.is_element(n) {
+            // A popover with a button comes where that is.
+            if !doc.is_element(n) || self.buttons.contains_key(&n) {
                 continue;
             }
             let own = owns(doc, n);
@@ -174,7 +212,13 @@ mod tests {
         let id = |n: NodeId| doc.attr_by_name(n, "id").unwrap_or("?").to_owned();
         let from = from.map(|f| *all.iter().find(|&&n| doc.is_element(n) && id(n) == f).unwrap());
         let boxed = |n| !doc.is_slot(n);
-        let rules = Rules { reachable: &|_| true, boxed: &boxed, from, back };
+        let find = |wanted: &str| all.iter().copied().find(|&n| doc.is_element(n) && id(n) == wanted);
+        let invoked: Vec<(NodeId, NodeId)> = all
+            .iter()
+            .filter(|&&n| doc.is_element(n))
+            .filter_map(|&n| Some((find(doc.attr_by_name(n, "popovertarget")?)?, n)))
+            .collect();
+        let rules = Rules { reachable: &|_| true, boxed: &boxed, from, back, invoked: &invoked };
         tab_order(&doc, rules).into_iter().map(id).collect::<Vec<_>>().join(" ")
     }
 
@@ -201,6 +245,16 @@ mod tests {
         assert_eq!(order(page, Some("y"), false), "y b a");
         assert_eq!(order(page, Some("y"), true), "b a y");
         assert_eq!(order(page, Some("z"), false), "b a z");
+    }
+
+    #[test]
+    fn popovers_come_after_their_buttons() {
+        let page = "<div id=p><input id=in></div><button id=b popovertarget=p></button><input id=next>";
+        assert_eq!(order(page, None, false), "b in next");
+        assert_eq!(order(page, Some("in"), false), "b in next");
+        // A button inside of its popover does not lead there.
+        let page = "<div id=p><button id=b popovertarget=p></button></div><input id=next>";
+        assert_eq!(order(page, None, false), "b next");
     }
 
     #[test]

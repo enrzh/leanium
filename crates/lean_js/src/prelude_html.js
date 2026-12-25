@@ -204,6 +204,10 @@
   };
   internals.formControl = (form, name) => controlNamed(controlsOf(form), name)
     ?? controlNamed([...form.querySelectorAll('img')], name);
+  const popoverTarget = {
+    get popoverTargetElement() { return internals.elementNamed(this, 'popovertarget'); },
+    set popoverTargetElement(v) { internals.nameElement(this, 'popovertarget', v); },
+  };
   // Those that script has put into a control have no `ids`, the others are
   // the host's.
   const inputFiles = new WeakMap();
@@ -537,6 +541,7 @@
       keyword(p, 'formEnctype', encodings, '', FORM);
       keyword(p, 'formMethod', 'get post dialog', '', 'get');
       keyword(p, 'popoverTargetAction', 'toggle show hide', 'toggle');
+      define(p, popoverTarget);
       number(p, 'width height');
       lengthOf(p, 'maxLength minLength');
       positive(p, 'size', 20);
@@ -652,6 +657,11 @@
       keyword(p, 'popoverTargetAction', 'toggle show hide', 'toggle');
       keyword(p, 'type', 'submit reset button', 'submit');
       bool(p, 'disabled formNoValidate');
+      define(p, popoverTarget);
+      define(p, {
+        get commandForElement() { return internals.elementNamed(this, 'commandfor'); },
+        set commandForElement(v) { internals.nameElement(this, 'commandfor', v); },
+      });
       define(p, formOf);
       define(p, validity);
     },
