@@ -9,23 +9,68 @@
 //! tokens once a limit is hit.
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 use html5ever::tokenizer::{Tag, TagKind, Token, TokenSink, TokenSinkResult};
 use html5ever::tree_builder::{Tracer, TreeBuilder};
-use html5ever::{local_name, LocalName};
+use html5ever::{local_name, Attribute, LocalName};
 
 use crate::document::NodeId;
 use crate::parse::{LimitHit, ParseLimits};
-use crate::sink::{Handle, Sink, TOO_MANY_NODES};
+use crate::sink::{Handle, NameCache, Sink, TOO_MANY_NODES};
 use crate::tokenizer::Receiver;
 
 /// Start tags between two looks at the tree builder's lists and the clock.
 const CHECK_EVERY: u32 = 128;
 /// Work every parse may do regardless of its input size; one unit is about 1 ns.
 const BASE_WORK: u64 = 60_000_000;
+
+/// `html5ever` keeps names in a hash table of fixed size with a known hash, one
+/// for the whole process, so a page can have all its names in one chain. Then
+/// each new name of any parser is looked for behind all that are kept. This many
+/// a parser may always keep; that is more than real pages do.
+const KEPT_NAMES: usize = 256;
+/// A parser that keeps more is stopped when all together keep more than this.
+const ALL_KEPT_NAMES: usize = 8192;
+
+/// How many names all parsers keep.
+static KEPT: AtomicUsize = AtomicUsize::new(0);
+
+/// The names in that table that a parser keeps, or a few more: those of
+/// elements that are open or were closed early, and of the attributes of active
+/// formatting elements.
+#[derive(Default)]
+struct KeptNames {
+    names: RefCell<HashSet<LocalName>>,
+    /// How many there were after the last look at the tree builder's lists.
+    measured: Cell<usize>,
+}
+
+impl KeptNames {
+    fn len(&self) -> usize {
+        self.names.borrow().len()
+    }
+
+    fn add(&self, name: &LocalName) {
+        // Short names and those of HTML are not in the table.
+        if name.is_dynamic() && self.names.borrow_mut().insert(name.clone()) {
+            KEPT.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn clear(&self) {
+        KEPT.fetch_sub(self.names.take().len(), Ordering::Relaxed);
+    }
+}
+
+impl Drop for KeptNames {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
 
 /// The work a parse of `bytes` of input may do.
 pub(crate) fn work_budget(limits: &ParseLimits, bytes: usize) -> u64 {
@@ -50,6 +95,7 @@ pub(crate) struct Guard {
     /// Names of elements that were closed to bound the stack, innermost last.
     /// Their end tags are still to come and must not close anything else.
     closed: RefCell<Vec<LocalName>>,
+    kept: KeptNames,
     /// Whether elements were closed for that. At which depth they were depends
     /// on how many start tags came before.
     pub flattened: Cell<bool>,
@@ -73,6 +119,7 @@ impl Guard {
             formatting_attributes: Cell::new(0),
             measured: Cell::new(0),
             closed: RefCell::default(),
+            kept: KeptNames::default(),
             flattened: Cell::new(false),
             select_context: false,
             stopped: Cell::new(None),
@@ -192,6 +239,13 @@ impl Guard {
         let attributes: usize = active.map(|h| doc.attrs(h.id).len()).sum();
         self.formatting_attributes.set(attributes as u32);
         drop(doc);
+        if formatting == 0 && self.closed.borrow().is_empty() && self.kept.len() > KEPT_NAMES {
+            self.kept.clear();
+            for h in &handles {
+                self.kept.add(&h.local);
+            }
+        }
+        self.kept.measured.set(self.kept.len());
 
         let limit = self.max_open();
         if open > limit {
@@ -216,6 +270,28 @@ impl Guard {
         self.keep_scratch(handles);
     }
 
+    /// Accounts for the names of a start tag that the tree builder may keep.
+    fn keep_names(&self, tag: &Tag, line: u64) {
+        let attrs: &[Attribute] = if is_formatting(&tag.name) { &tag.attrs } else { &[] };
+        let names = || std::iter::once(&tag.name).chain(attrs.iter().map(|a| &a.name.local));
+        let new = names().filter(|n| n.is_dynamic()).count();
+        if new == 0 {
+            return;
+        }
+        let kept = self.kept.len() + new;
+        if kept > KEPT_NAMES {
+            // Perhaps none of the old ones are kept any more.
+            let too_many = KEPT.load(Ordering::Relaxed) + new > ALL_KEPT_NAMES;
+            if too_many || kept > 2 * self.kept.measured.get() {
+                self.check(line);
+            }
+        }
+        names().for_each(|n| self.kept.add(n));
+        if self.kept.len() > KEPT_NAMES && KEPT.load(Ordering::Relaxed) > ALL_KEPT_NAMES {
+            self.stop(LimitHit::Work);
+        }
+    }
+
     /// Accounts for a start tag before the tree builder sees it.
     fn start_tag(&self, tag: &Tag, line: u64) {
         let attrs = tag.attrs.len() as u64;
@@ -225,6 +301,7 @@ impl Guard {
             // before it.
             self.charge(attrs * attrs / 8);
         }
+        self.keep_names(tag, line);
         match self.until_check.get() {
             0 => self.check(line),
             n => self.until_check.set(n - 1),
@@ -363,13 +440,12 @@ impl TokenSink for Guard {
 }
 
 impl Receiver for Guard {
-    /// That table is a hash table of fixed size and with a known hash, so a page
-    /// can have all its names in one chain. Those of formatting elements and of
-    /// elements closed early stay for as long as their lists do, and nothing
-    /// else keeps many: each look may go past all of them.
-    fn looked_up_names(&self, count: u64) {
-        let held = u64::from(self.formatting_attributes.get()) + self.closed.borrow().len() as u64;
-        self.charge(count * held / 4);
+    /// Each look may go past all names that this parser keeps, see
+    /// [`KEPT_NAMES`]; the sink remembers some as well. For those of others it
+    /// does not pay, or a page could have another one cut.
+    fn looked_up_names(&self, count: u64, kept: u64) {
+        let kept = self.kept.len() as u64 + kept + NameCache::SIZE as u64;
+        self.charge(count * kept / 4);
     }
 
     fn processing_instruction(&self, target: &str) {

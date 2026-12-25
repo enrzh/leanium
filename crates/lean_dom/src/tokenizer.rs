@@ -26,9 +26,9 @@ pub(crate) trait Receiver: TokenSink {
     /// this target.
     fn processing_instruction(&self, _target: &str) {}
 
-    /// Called before a tag for which so many names were looked up in the table
-    /// that all threads share.
-    fn looked_up_names(&self, _count: u64) {}
+    /// Called before a tag for which `count` names were looked up in the table
+    /// that all parsers share. The tokenizer keeps `kept` names of that table.
+    fn looked_up_names(&self, _count: u64, _kept: u64) {}
 }
 
 /// Text that only ends at a certain end tag.
@@ -150,6 +150,8 @@ struct Names {
     slots: Box<[LocalName; Names::SIZE]>,
     /// How many were looked for in that table since the last tag.
     looked_up: u64,
+    /// How many of `slots` are in that table.
+    shared: u64,
 }
 
 impl Names {
@@ -158,6 +160,7 @@ impl Names {
         Names {
             slots: Box::new(std::array::from_fn(|_| LocalName::default())),
             looked_up: 0,
+            shared: 0,
         }
     }
 
@@ -177,9 +180,12 @@ impl Names {
             .wrapping_add(n);
         let slot = &mut self.slots[hash % Names::SIZE];
         if &**slot != name {
-            *slot = LocalName::from(name);
             // Short names and those of HTML are not in that table.
-            self.looked_up += u64::from(slot.is_dynamic());
+            self.shared -= u64::from(slot.is_dynamic());
+            *slot = LocalName::from(name);
+            let shared = u64::from(slot.is_dynamic());
+            self.looked_up += shared;
+            self.shared += shared;
         }
         slot.clone()
     }
@@ -564,7 +570,7 @@ impl<S: Receiver> Tokenizer<S> {
         self.state = State::Data;
         let looked_up = std::mem::take(&mut self.names.looked_up);
         if looked_up > 0 {
-            self.sink.looked_up_names(looked_up);
+            self.sink.looked_up_names(looked_up, self.names.shared);
         }
         let kind = if self.end_tag {
             TagKind::EndTag

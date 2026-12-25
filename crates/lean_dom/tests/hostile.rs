@@ -3,7 +3,7 @@
 //! use smaller inputs and a loose bound. `examples/hostile.rs` prints times.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lean_dom::{
@@ -224,18 +224,46 @@ fn each_limit_cuts_and_says_so() {
     assert!(d.memory_usage().total() < 300 << 20);
 }
 
-#[test]
-fn names_that_are_kept_make_new_ones_dearer() {
-    let tags = |end: &str| -> String {
-        let tag = |t: usize| {
-            let names = (0..4_096).map(|i| format!(" attribute{t}-{i}")).collect::<String>();
-            format!("<b{names}>{end}")
-        };
-        (0..12).map(tag).collect()
+/// How many names all parsers keep is counted for the process, so tests that
+/// keep many take turns.
+static KEEPS_NAMES: Mutex<()> = Mutex::new(());
+
+/// Formatting elements with 4,000 new names each.
+fn many_names(tags: usize, end: &str) -> String {
+    let tag = |t: usize| {
+        let names = (0..4_000).map(|i| format!(" attribute{t}-{i}")).collect::<String>();
+        format!("<b{names}>{end}")
     };
+    (0..tags).map(tag).collect()
+}
+
+#[test]
+fn names_that_are_kept_are_limited() {
+    let _turn = KEEPS_NAMES.lock();
     let all = ParseLimits::default();
-    assert_eq!(limited(&tags("</b>"), all).parse_report().stopped, None);
-    assert_eq!(limited(&tags(""), all).parse_report().stopped, Some(LimitHit::Work));
+    assert_eq!(limited(&many_names(6, "</b>"), all).parse_report().stopped, None);
+    assert_eq!(limited(&many_names(6, ""), all).parse_report().stopped, Some(LimitHit::Work));
+    // The same names again and again are not many.
+    let same = "<b data-one=1 data-two=2><my-element/>".to_owned();
+    assert_eq!(limited(&same.repeat(3_000), all).parse_report().stopped, None);
+}
+
+#[test]
+fn names_that_another_parser_keeps_count_for_that_one() {
+    let _turn = KEEPS_NAMES.lock();
+    let feed = |html: &str| {
+        let mut p = HtmlParser::new(&ParseOptions::default(), &ParseLimits::default());
+        p.feed(html.as_bytes());
+        p
+    };
+    let first = feed(&many_names(2, ""));
+    // An ordinary page is not cut for what another does, one that adds many is.
+    let page: String = (0..2_000).map(|i| format!("<my-tag data-{i}={i}>x</my-tag>")).collect();
+    assert_eq!(feed(&page).finish().parse_report().stopped, None);
+    assert_eq!(feed(&many_names(1, "")).finish().parse_report().stopped, Some(LimitHit::Work));
+    // Until the names are gone.
+    assert_eq!(first.finish().parse_report().stopped, None);
+    assert_eq!(feed(&many_names(1, "")).finish().parse_report().stopped, None);
 }
 
 #[test]
@@ -251,16 +279,18 @@ fn a_fragment_with_too_many_nodes_does_not_make_them_first() {
 
 #[test]
 fn names_of_html_are_not_dearer_when_others_are_kept() {
+    let _turn = KEEPS_NAMES.lock();
     // Nearly all of the elements are closed early, and their names are kept.
+    let open: String = (0..6_000).map(|i| format!("<x-name{i}>")).collect();
     let page = |tag: &dyn Fn(usize) -> String| {
-        "<div>".repeat(40_000) + &(0..10_000).map(tag).collect::<String>()
+        open.clone() + &(0..50_000).map(tag).collect::<String>()
     };
     let all = ParseLimits::default();
     // These two share a place in the tokenizer's cache, so each is looked up
     // every time, but not in the table with the names that are kept.
     let known = page(&|_| "<br maxlength=1 minlength=2>".to_owned());
     assert_eq!(limited(&known, all).parse_report().stopped, None);
-    let new = page(&|i| format!("<br data-a{i}=1 data-b{i}=2>"));
+    let new = page(&|i| format!("<br data-a{i} data-b{i}>"));
     assert_eq!(limited(&new, all).parse_report().stopped, Some(LimitHit::Work));
 }
 

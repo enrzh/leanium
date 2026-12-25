@@ -86,10 +86,10 @@ pub(crate) struct Sink {
 }
 
 /// Remembers the atoms of the names seen last, which are few in any document.
-struct NameCache(RefCell<[(LocalName, Atom); NameCache::SIZE]>);
+pub(crate) struct NameCache(RefCell<[(LocalName, Atom); NameCache::SIZE]>);
 
 impl NameCache {
-    const SIZE: usize = 64;
+    pub const SIZE: usize = 64;
 
     /// The atom for a name of the parser.
     #[inline]
