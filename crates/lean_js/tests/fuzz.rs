@@ -72,8 +72,8 @@ fn storm_with(policy: bool, workers: bool, before: &str, seeds: std::ops::Range<
         for request in js.take_resource_requests() {
             js.resource_done(request.node, seed % 2 == 0);
         }
-        for url in js.take_module_requests() {
-            js.complete_module(&url, Err("no".into()));
+        for module in js.take_module_requests() {
+            js.complete_module(&module, Err("no".into()));
         }
         let fetches = std::mem::take(&mut host.0.borrow_mut().fetches);
         for f in fetches {
@@ -107,6 +107,7 @@ fn storm_with(policy: bool, workers: bool, before: &str, seeds: std::ops::Range<
         asked += scripts.len();
         for request in scripts {
             let source = WorkerSource {
+                mime: String::new(),
                 url: request.url.clone(),
                 source: ECHO.to_owned(),
                 allow_eval: seed % 2 == 0,

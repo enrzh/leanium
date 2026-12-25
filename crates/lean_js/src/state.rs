@@ -2,9 +2,10 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::ops::Deref;
 use std::rc::Rc;
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use lean_dom::{Atom, Document, NodeId};
 
@@ -59,6 +60,9 @@ pub(crate) struct Shared {
     pub players: RefCell<crate::media::Players>,
     /// Whether transactions wait for the end of the microtasks.
     pub settle: Cell<bool>,
+    /// Whether a task is queued for what an interrupt has cut off, see
+    /// `event_loop::put_off`.
+    pub put_off: Cell<bool>,
     /// Set in the runtime of a worker.
     pub inside: Option<Rc<Inside>>,
     /// The heap is that of the page and all its frames.
@@ -101,17 +105,47 @@ pub(crate) struct Shared {
     pub limits: JsLimits,
 }
 
-/// What the heap limit of an isolate needs to know.
+/// A heap limit, or none, that any thread may read and set.
 #[derive(Default)]
-pub(crate) struct Heap {
-    pub interrupt: OnceCell<v8::IsolateHandle>,
+pub(crate) struct Limit(AtomicUsize);
+
+impl Limit {
+    pub fn get(&self) -> Option<usize> {
+        Some(self.0.load(Ordering::Acquire)).filter(|&limit| limit != 0)
+    }
+
+    pub fn set(&self, limit: Option<usize>) {
+        self.0.store(limit.unwrap_or(0), Ordering::Release);
+    }
+
+    pub fn take(&self) -> Option<usize> {
+        Some(self.0.swap(0, Ordering::AcqRel)).filter(|&limit| limit != 0)
+    }
+}
+
+/// The part of [`Heap`] that V8 leads to when a heap is full. That may be on a
+/// thread that compiles, while the page runs on its own.
+#[derive(Default)]
+pub(crate) struct Alarm {
+    pub interrupt: OnceLock<v8::IsolateHandle>,
     /// Set to the original heap limit when the limit was hit.
-    pub out_of_memory: Cell<Option<usize>>,
+    pub out_of_memory: Limit,
     /// Set by the allocator when an array buffer is refused. V8 then collects
     /// garbage as if the heap were full and reports that it is.
     pub buffer_refused: Arc<AtomicBool>,
     /// The heap limit to restore after such a false alarm.
-    pub limit_raised: Cell<Option<usize>>,
+    pub limit_raised: Limit,
+}
+
+const _: () = {
+    const fn for_all_threads<T: Send + Sync>() {}
+    for_all_threads::<Alarm>();
+};
+
+/// What the heap limit of an isolate needs to know.
+#[derive(Default)]
+pub(crate) struct Heap {
+    pub alarm: Alarm,
     /// The heap limit to go back to, if the present one is higher since more
     /// than that was in use when the heap was cleaned up.
     pub limit_above: Cell<Option<usize>>,
@@ -121,12 +155,38 @@ pub(crate) struct Heap {
     pub lost: Cell<bool>,
     /// Whether the machine code is about to be looked at.
     pub code_checked: Cell<bool>,
-    /// Whether script was stopped and may have left something undone, see
-    /// `event_loop::tidy`.
-    pub stopped: Cell<bool>,
+    /// The number of the run of script, see `event_loop::runs`. There is none
+    /// before a prelude has asked for it.
+    pub runs: OnceCell<v8::SharedRef<v8::BackingStore>>,
+    /// How often script was stopped, see `event_loop::Batch`.
+    pub cuts: Cell<u32>,
+    /// Whether script of the prelude was stopped that has to be run again, see
+    /// `event_loop::make_up`.
+    pub unfinished: Cell<bool>,
     /// The types of events that script has listened to, and whether it could
     /// prevent something.
     pub listened: RefCell<HashMap<String, bool>>,
+}
+
+impl Heap {
+    pub fn new(buffer_refused: Arc<AtomicBool>) -> Heap {
+        let alarm = Alarm { buffer_refused, ..Alarm::default() };
+        Heap { alarm, ..Heap::default() }
+    }
+
+    /// Whether script has filled the heap in this task, or the page is
+    /// [lost](Heap::lost). What is left of the task is dropped then and not put
+    /// off, as each callback could fill the heap once more.
+    pub fn is_full(&self) -> bool {
+        self.lost.get() || self.out_of_memory.get().is_some()
+    }
+}
+
+impl Deref for Heap {
+    type Target = Alarm;
+    fn deref(&self) -> &Alarm {
+        &self.alarm
+    }
 }
 
 impl Shared {
@@ -271,6 +331,8 @@ pub(crate) struct State {
     pub frame_time: Option<f64>,
     /// Whether the host moves animations of script.
     pub animates: bool,
+    /// Events of animations that an interrupt has cut off, for the next frame.
+    pub late_animations: Vec<crate::animations::AnimationEvent>,
     /// Bytes of source text compiled so far.
     pub source_bytes: usize,
     /// An empty list, kept for its memory.
@@ -442,6 +504,7 @@ impl State {
             timeline: None,
             frame_time: None,
             animates: false,
+            late_animations: Vec::new(),
             source_bytes: 0,
             scratch: Vec::new(),
         }
@@ -535,7 +598,7 @@ impl State {
             .descendants(doc.root())
             .filter(|&n| doc.tag(n) == Some(lean_dom::atoms::BASE) && doc.is_html_element(n))
             .find_map(|n| doc.attr(n, lean_dom::atoms::HREF))
-            .and_then(|href| own.join(href.trim()).ok())
+            .and_then(|href| own.join(href).ok())
             .filter(|u| !matches!(u.scheme(), "data" | "javascript"))
             .unwrap_or(own);
         self.base = Some((version, base.clone()));

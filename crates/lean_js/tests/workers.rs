@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lean_js::{
-    Activity, BroadcastGroup, CodeCache, CodeCacheKey, FetchCredentials, FetchOptions,
-    FetchRequest, FetchResponse, JsConfig, JsError, JsHost, JsRuntime, LogLevel, MemoryPressure,
+    Activity, BlobMaker, BroadcastGroup, CodeCache, CodeCacheKey, FetchCredentials, FetchOptions,
+    FetchRequest, FetchResponse, FetchWorker, JsConfig, JsError, JsHost, JsRuntime, LogLevel, MemoryPressure,
     Waker, WorkerRequest, WorkerScriptKind, WorkerSource,
 };
 
@@ -128,6 +128,7 @@ impl Page {
                 (record.files.get(&request.url).cloned(), record.no_eval)
             };
             let answer = source.map(|source| WorkerSource {
+                mime: if request.url.ends_with(".json") { "text/json" } else { "" }.to_owned(),
                 url: request.url,
                 source,
                 allow_eval: !no_eval,
@@ -410,6 +411,18 @@ fn module_workers() {
 }
 
 #[test]
+fn modules_that_are_data() {
+    let mut page = Page::new(&[
+        ("w.js", "import a from './a.json' with { type: 'json' }; const all = [a.b]; for (const [u, type] of [['./no.txt', 'json'], ['./a.json', 'css'], [URL.createObjectURL(new Blob(['[7]'], { type: 'application/json' })), 'json']]) await import(u, { with: { type } }).then((m) => all.push(m.default[0]), (e) => all.push(e.name)); postMessage(all.join())"),
+        ("a.json", "{\"b\":5}"),
+        ("no.txt", "[1]"),
+    ]);
+    page.worker("{ type: 'module' }");
+    page.until("seen.length === 1");
+    assert_eq!(page.run("seen.join()"), "5,TypeError,TypeError,7");
+}
+
+#[test]
 fn errors_reach_the_page() {
     let mut page = Page::new(&[
         ("w.js", "onmessage = (e) => { if (e.data === 1) throw new Error('one'); if (e.data === 2) Promise.reject(new Error('two')); if (e.data === 3) { onerror = (...a) => { postMessage(a.length); return true }; throw 3 } }; throw new Error('start')"),
@@ -546,6 +559,7 @@ fn message_bombs() {
         for r in asked {
             let source = page.host.0.borrow().files[&r.url].clone();
             let source = WorkerSource {
+                mime: String::new(),
                 url: r.url,
                 source,
                 allow_eval: true,
@@ -740,6 +754,17 @@ fn blobs_are_known_on_both_sides() {
     page.run("var text = '', made = seen[0]; var look = () => { text = ''; fetch(made).then((r) => r.text()).then((t) => { text = t }, () => { text = 'gone' }) }; look()");
     page.until("text !== ''");
     assert_eq!(page.run("text"), "from the worker");
+    // The host hears whose it is.
+    let (made, own) = (page.run("made"), page.run("url('own')"));
+    let blob = page.js.blob(&made).unwrap();
+    assert_eq!((blob.mime.as_str(), blob.bytes.as_slice()), ("a/b", &b"from the worker"[..]));
+    let worker = FetchWorker {
+        id: page.js.workers()[0].id(),
+        url: "https://example.com/dir/w.js".to_owned(),
+        origin: "https://example.com".to_owned(),
+    };
+    assert_eq!(blob.maker, BlobMaker::Worker(worker));
+    assert_eq!(page.js.blob(&own).unwrap().maker, BlobMaker::Document);
     assert_eq!(ask(&mut page, "'revoke', made"), "ok");
     page.host.0.borrow_mut().refuse = true;
     page.run("var known = (u) => { let k = ''; const x = new Worker(u); x.onerror = (e) => { text = e.message; e.preventDefault(); } }; text = ''; known(made)");

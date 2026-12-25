@@ -16,7 +16,7 @@ use crate::databases::Databases;
 use crate::error::JsError;
 use crate::events::{Live, TopLayerKind};
 use crate::frames::{FrameId, FrameInit};
-use crate::media::{ImageRequest, ImageState, MediaId, MediaRequest, MediaSessionInfo, MediaSupport};
+use crate::media::{BlobData, ImageRequest, ImageState, MediaId, MediaRequest, MediaSessionInfo, MediaSupport};
 use crate::messages::{BroadcastGroup, Waker};
 use crate::mutation::{ChangeLog, DomChange, ShadowChange};
 use crate::node::TreeIndex;
@@ -211,6 +211,11 @@ pub enum ContentKind {
     /// A module, before it is asked for with
     /// [`JsRuntime::take_module_requests`](crate::JsRuntime::take_module_requests).
     ModuleUrl,
+    /// The same for a module of the type `json`. It is data: `connect-src`
+    /// decides.
+    JsonUrl,
+    /// The same for one of the type `css`: `style-src` decides.
+    StyleUrl,
     /// The text of an event handler attribute, such as `onclick`.
     Handler,
     /// A `javascript:` URL. The text is the whole URL.
@@ -307,6 +312,10 @@ pub struct NavigationRequest<'a> {
     /// Whether it is only allowed right after an action of the user in that
     /// frame (`allow-top-navigation-by-user-activation`).
     pub needs_activation: bool,
+    /// What a `blob:` URL stands for at this moment for the initiator; script
+    /// may take it back at once. `None` for other URLs, for one that the
+    /// initiator does not know, and if a document is loaded again.
+    pub blob: Option<&'a BlobData>,
 }
 
 /// The document as a host sees it when script asks about style or layout.
@@ -1436,6 +1445,15 @@ pub trait JsHost {
     /// there once the script is over, and `:target` is another element.
     fn push_fragment(&mut self, url: &str, replace: bool, state: &[u8]) {
         self.push_history(url, replace, state);
+    }
+
+    /// A new fragment came with something for the browser alone, after `:~:`,
+    /// such as `text=some%20words`. Called right before
+    /// [`push_fragment`](JsHost::push_fragment), whose URL is without it, and
+    /// not known to script. Whether to follow it is for the host to say. Script
+    /// may have asked for it, of this document or another.
+    fn fragment_directive(&mut self, directive: &str) {
+        let _ = directive;
     }
 
     /// `history.length`. With `None`, the runtime counts for itself.

@@ -772,8 +772,7 @@
       return value;
     };
     // Set while `clone()` runs: only that leaves the body of the original alone.
-    let cloning = false;
-    whenStopped.push(() => { cloning = false; });
+    let cloning = 0;
     class Request extends Body {
       #url; #method; #headers; #options;
       constructor(input, init) {
@@ -823,7 +822,7 @@
         }
         this.#headers = internals.headers(init.headers ?? from?.#headers, mode === 'no-cors' ? 'request-no-cors' : 'request');
         if (body.type && !this.#headers.has('content-type')) this.#headers.set('content-type', body.type);
-        if (from && !hasBody && !cloning) internals.use(from);
+        if (from && !hasBody && cloning !== run()) internals.use(from);
       }
       static {
         internals.requestOptions = (r) => r.#options;
@@ -844,11 +843,11 @@
       get destination() { return ''; }
       get duplex() { return 'half'; }
       clone() {
-        cloning = true;
+        cloning = run();
         try {
           return new Request(this);
         } finally {
-          cloning = false;
+          cloning = 0;
         }
       }
     }

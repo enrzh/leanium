@@ -533,6 +533,44 @@ fn a_heap_fills_while_functions_are_compiled() {
     std::thread::scope(|scope| (0..4).for_each(|_| _ = scope.spawn(fill)));
 }
 
+/// Several pages of a process have their heap full at once, and keep it. V8 has
+/// two threads for all of them, so what it does there takes long.
+#[test]
+fn several_heaps_are_full_at_once() {
+    // Arrays alone, and functions that all three compilers are busy with.
+    const ARRAYS: &str = "for (;;) a.push(new Array(1e4).fill({}))";
+    const FUNCTIONS: &str = "for (let i = a.length;; i++) {
+        const f = new Function('n', `let t = ${i}; for (let k = 0; k < n; k++) t = (t * 31 + k) | 0; return t`);
+        for (let k = 0; k < 60; k++) f(300);
+        a.push(f, new Array(1e4).fill({}));
+    }";
+    let live = |fill: &str| {
+        for _ in 0..3 {
+            let config = JsConfig {
+                max_old_space: Some(48 << 20),
+                ..JsConfig::default()
+            };
+            let (mut js, _) = page_with(config, "");
+            js.eval("var a = []", "").unwrap();
+            for _ in 0..5 {
+                let full = js.eval(fill, "");
+                assert_eq!(full.unwrap_err().kind, JsErrorKind::OutOfMemory);
+                // What handles are for: they would show if they were overwritten.
+                js.memory_usage();
+                js.with_document(|d| assert!(d.is_alive(d.root())));
+            }
+            js.replace_document(lean_dom::Document::new(), "https://example.com/").unwrap();
+            check(&mut js, &[("var b = [1, { c: 'x' }]; b.push(typeof a); JSON.stringify(b)", "[1,{\"c\":\"x\"},\"undefined\"]")]);
+        }
+    };
+    let live = &live;
+    std::thread::scope(|scope| {
+        for fill in [ARRAYS, FUNCTIONS, FUNCTIONS] {
+            scope.spawn(move || live(fill));
+        }
+    });
+}
+
 /// V8 gives a heap that is still full after it was cleaned up a higher limit.
 /// All heaps of a process share 4 GB, and it ends when they are used up.
 #[test]

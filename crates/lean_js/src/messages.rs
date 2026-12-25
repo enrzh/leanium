@@ -57,6 +57,8 @@ pub(crate) enum Mail {
     Frame,
     /// Something has happened to a database, or there is a request to answer.
     Database,
+    /// What an interrupt has cut off, see `event_loop::put_off`.
+    Rest,
 }
 
 #[derive(Default)]

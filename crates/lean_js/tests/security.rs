@@ -11,7 +11,7 @@ use lean_dom::NodeId;
 use lean_js::{
     ContentCheck, ContentKind, FetchCache, FetchCredentials, FetchMode, FetchOptions,
     FetchRedirect, FetchRequest, FetchResponse, FrameId, FrameInit, JsConfig, JsError, JsHost, JsRuntime, LogLevel,
-    ResourceKind, ResponseInfo, ResponseKind,
+    ModuleRequest, ModuleSource, ResourceKind, ResponseInfo, ResponseKind,
 };
 
 const LONG: Duration = Duration::from_secs(5);
@@ -439,20 +439,14 @@ fn modules_inherit_the_nonce_and_ask() {
         .unwrap();
     let node = find(&js, "s");
     let script = js.add_module_script(node, "https://example.com:8080/m.js", None);
-    assert_eq!(js.take_module_requests(), ["https://example.com:8080/m.js"]);
+    assert_eq!(js.take_module_requests(), [ModuleRequest::script("https://example.com:8080/m.js")]);
     // The embedder decided about the script itself before.
     assert!(host.0.borrow().seen.is_empty());
     js.complete_module(
-        "https://example.com:8080/m.js",
-        Ok((
-            "https://example.com:8080/m.js".into(),
-            "import '/dep.js'; import('/bad.js').catch((e) => { window.why = String(e) });".into(),
-        )),
+        &ModuleRequest::script("https://example.com:8080/m.js"),
+        Ok(ModuleSource::script("https://example.com:8080/m.js", "import '/dep.js'; import('/bad.js').catch((e) => { window.why = String(e) });")),
     );
-    assert_eq!(
-        js.take_module_requests(),
-        ["https://example.com:8080/dep.js"]
-    );
+    assert_eq!(js.take_module_requests(), [ModuleRequest::script("https://example.com:8080/dep.js")]);
     let seen = host.0.borrow().seen.last().cloned().unwrap();
     assert_eq!(
         (seen.0, seen.2.as_str(), seen.3.as_str(), seen.4),
@@ -460,8 +454,8 @@ fn modules_inherit_the_nonce_and_ask() {
     );
     assert_eq!(host.0.borrow().integrity[0].1, "sha256-abc");
     js.complete_module(
-        "https://example.com:8080/dep.js",
-        Ok(("https://example.com:8080/dep.js".into(), String::new())),
+        &ModuleRequest::script("https://example.com:8080/dep.js"),
+        Ok(ModuleSource::script("https://example.com:8080/dep.js", "")),
     );
     assert!(js.is_module_ready(&script));
     js.run_module(&script).unwrap();
@@ -491,6 +485,26 @@ fn modules_inherit_the_nonce_and_ask() {
 }
 
 // ----- Navigation and other windows -----
+
+/// Only control characters and the space of ASCII are cut off an address. Other
+/// white space is a part of it, so what follows is not a scheme.
+#[test]
+fn white_space_before_an_address() {
+    let (mut js, _) = policed("", &[]);
+    js.eval(
+        r"ran = '';
+        const b = document.createElement('base'); document.head.append(b);
+        const based = (href) => { b.setAttribute('href', href); return new URL(document.baseURI).host };
+        bases = [' ', '\n\t', '\u0001', '\u00a0', '\u2003', '\ufeff', '\u0085', '\u000b\u3000'].map((c) => based(c + 'https://b.example/')).join();
+        based('');
+        for (const c of ['\u00a0', '\u2003', '\ufeff', '\u3000']) { location.href = '#' ; location.href = `${c}javascript:ran += 'bad'`; }
+        location.href = ` \u0001\njavascript:ran += 'ok'`;",
+        "a",
+    )
+    .unwrap();
+    js.run_until_idle(LONG);
+    check(&mut js, &[("bases", "b.example,b.example,b.example,example.com:8080,example.com:8080,example.com:8080,example.com:8080,example.com:8080"), ("ran", "ok")]);
+}
 
 #[test]
 fn javascript_urls_run_as_checked_tasks() {

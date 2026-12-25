@@ -200,8 +200,9 @@
     function () { return apply(work().receive, undefined, arguments); },
     (url, worker, type, bytes) => {
       if (worker === undefined) {
-        const blob = objectUrls.get(beforeHash(url));
-        return internals.isBlob(blob) ? [blob.type, internals.blobBytes(blob)] : undefined;
+        const known = beforeHash(url), blob = objectUrls.get(known);
+        // The third is there also if it is `undefined`: native code reads it.
+        return internals.isBlob(blob) ? [blob.type, internals.blobBytes(blob), blobOwners.get(known)] : undefined;
       }
       if (bytes !== undefined) {
         const blob = new (the('Blob'))(only, { bytes, type });
@@ -253,16 +254,16 @@
         return internals.fullscreenChanged(name);
       }
       if (call === 28) {
-        window.event = undefined;
-        for (const forget of whenStopped) forget();
-        return;
+        const CSSStyleSheet = the('CSSStyleSheet');
+        return internals.filledSheet(new CSSStyleSheet({ baseURL: arguments[2] }), name);
       }
       if (call === 20) return internals.isValid(name);
       if (call === 24) return goToFragment(name, arguments[2], { user: true, element: arguments[3] });
       if (call === 25) return onName.tell(name, arguments[2]);
       if (call === 21) {
         the('trustedTypes');
-        return internals.requireTypes(name);
+        internals.guardFunctions();
+        return true;
       }
       if (call === 22) {
         // Source text that is about to be compiled; nothing if it may not.

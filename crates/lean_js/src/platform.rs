@@ -44,6 +44,19 @@ pub(crate) fn ensure_initialized(mode: JsMode, stack_size: Option<usize>) -> Res
             // the isolate, which leaves the flag.
             v8::V8::set_flags_from_string(&format!("--stack-size={kb}"));
         }
+        // V8 builds the code of its compilers on their threads. If the heap is
+        // full there, it calls `ffi::near_heap_limit` on that thread, inside a
+        // `HandleScope` of the isolate, whose fields are plain numbers that the
+        // thread of the page writes as well. The page then went on with handles
+        // that were overwritten or without a scope, and V8 ended the process.
+        // It did so, too, if the limit was put back at that moment. No callback
+        // can prevent that. Sparkplug and Maglev could leave that one step to the
+        // page's thread (`--no-maglev-build-code-on-background`), but Turbofan
+        // has no switch for it. So they all compile there.
+        if mode == JsMode::Jit {
+            v8::V8::set_flags_from_string("--no-concurrent-sparkplug");
+            v8::V8::set_flags_from_string("--no-concurrent-recompilation");
+        }
         // With loop unrolling, V8 15.8 never sees a termination request in
         // some optimised loops, e.g. `for (;;) a.push(new Array(100))`. Such
         // a loop could neither be interrupted nor stopped at the heap limit.

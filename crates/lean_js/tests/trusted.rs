@@ -1062,8 +1062,8 @@ fn modules_made_of_text_wait_for_the_embedder() {
     let asked = js.take_module_requests();
     assert_eq!(asked.len(), 2, "{asked:?}");
     check(&mut js, &[("ran + out.join()", "0")]);
-    for url in asked {
-        js.complete_module(&url, Err("refused by the policy".to_owned()));
+    for module in asked {
+        js.complete_module(&module, Err("refused by the policy".to_owned()));
     }
     js.run_until_idle(std::time::Duration::from_millis(50));
     check(&mut js, &[("ran + out.join()", "0TypeError,TypeError")]);

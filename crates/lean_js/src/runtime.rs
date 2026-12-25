@@ -19,7 +19,7 @@ use crate::frames::{self, FrameId, FrameInit, Frames, Place};
 use crate::host::{DomView, FetchResponse, JsHost, ResponseInfo, ResponseKind};
 use crate::limits::{self, JsLimits};
 use crate::messages::{Family, Mailbox, Ports};
-use crate::modules::{self, ModuleScript};
+use crate::modules::{self, ModuleRequest, ModuleScript, ModuleSource};
 use crate::mutation::Mutations;
 use crate::parsing::Parsing;
 use crate::platform::{self, JsMode};
@@ -291,10 +291,7 @@ impl JsRuntime {
         isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
         isolate.set_capture_stack_trace_for_uncaught_exceptions(true, 10);
 
-        let heap = Rc::new(Heap {
-            buffer_refused,
-            ..Heap::default()
-        });
+        let heap = Rc::new(Heap::new(buffer_refused));
         let shared = new_shared(&config, host, document, url, heap, inside, link);
         Frames::plant(&shared, &config);
         workers::unpack_port(&shared);
@@ -364,9 +361,11 @@ impl JsRuntime {
             frames::forget_askers(scope);
             let before = frames::answer_for(scope, answers);
             crate::animations::begin_task(scope);
-            event_loop::tidy(scope);
-            // Only now, or what tidies up would be stopped, too.
-            ffi::stop_if_lost(scope, &self.shared.heap);
+            // A page that is lost runs nothing at all, not even what makes up for
+            // an interrupt.
+            if !ffi::stop_if_lost(scope, &self.shared.heap) {
+                event_loop::make_up(scope);
+            }
             let result = f(scope);
             frames::answer_for(scope, before);
             frames::each(scope, crate::canvas::finish);
@@ -524,7 +523,8 @@ impl JsRuntime {
     pub fn wants_animation_frame(&self) -> bool {
         self.covered(true).iter().any(|shared| {
             let queues = shared.queues.borrow();
-            queues.activity == Activity::Active && !queues.frames.is_empty()
+            let late = || !shared.state.borrow().late_animations.is_empty();
+            queues.activity == Activity::Active && (!queues.frames.is_empty() || late())
         })
     }
 
@@ -583,9 +583,10 @@ impl JsRuntime {
     }
 
     /// Runs the `requestAnimationFrame` callbacks. Call it once per frame,
-    /// before style and layout.
+    /// before style and layout. If one is interrupted, the rest of the page's
+    /// waits for the next frame.
     pub fn run_animation_frame(&mut self) {
-        self.each_covered(|js| {
+        self.each_in_turn(|js| {
             let origin = js.shared.time_origin.get();
             js.with_scope(|scope| {
                 // That of `deliver_animations`, if there was one.
@@ -611,20 +612,41 @@ impl JsRuntime {
     /// Costs nothing on a page without such observers, else a question for each
     /// target and for each element that clips one.
     pub fn deliver_layout(&mut self) {
-        self.each_covered(|js| {
+        self.each_in_turn(|js| {
             if js.shared.state.borrow().layout.active() && js.activity() == Activity::Active {
                 js.with_scope(crate::layout::deliver);
             }
         });
     }
 
-    /// Runs `f` for each document with a context that this call is about.
-    fn each_covered(&mut self, mut f: impl FnMut(&mut JsRuntime)) {
-        if !self.shared.multi.get() {
+    /// Runs `f` for each document with a context that this call is about. After an
+    /// interrupt the others have to wait. They are the first ones the next time,
+    /// so that none can keep the others from their turn.
+    fn each_in_turn(&mut self, mut f: impl FnMut(&mut JsRuntime)) {
+        let frames = self.shared.place.frames.get().cloned();
+        let Some(frames) = frames.filter(|_| self.shared.multi.get()) else {
             return f(self);
+        };
+        let mut list = self.covered(true);
+        if let Some(last) = frames.cut_in.take() {
+            let first = list.iter().position(|s| s.place.id > last).unwrap_or(0);
+            list.rotate_left(first);
         }
-        for shared in self.covered(true) {
+        let cuts = self.shared.heap.cuts.get();
+        for shared in list {
+            if self.shared.heap.cuts.get() != cuts {
+                let state = &mut *shared.state.borrow_mut();
+                state.frame_time = None;
+                if !shared.heap.lost.get() {
+                    state.layout.ask_again();
+                }
+                continue;
+            }
+            let id = shared.place.id;
             self.with_shared(shared, &mut f);
+            if self.shared.heap.cuts.get() != cuts {
+                frames.cut_in.set(Some(id));
+            }
         }
     }
 
@@ -919,16 +941,16 @@ impl JsRuntime {
         self.with_scope(|scope| modules::add_script(scope, node, url, inline))
     }
 
-    /// URLs of modules to fetch, for static and dynamic imports. Each must be
+    /// The modules to fetch, for static and dynamic imports. Each must be
     /// answered with [`JsRuntime::complete_module`].
-    pub fn take_module_requests(&mut self) -> Vec<String> {
+    pub fn take_module_requests(&mut self) -> Vec<ModuleRequest> {
         self.shared.modules.borrow_mut().take_requests()
     }
 
-    /// Delivers a module: its URL after redirects and its source.
-    pub fn complete_module(&mut self, url: &str, result: Result<(String, String), String>) {
+    /// Delivers a module that was asked for.
+    pub fn complete_module(&mut self, module: &ModuleRequest, result: Result<ModuleSource, String>) {
         self.with_scope(|scope| {
-            modules::complete(scope, url, result);
+            modules::complete(scope, module, result);
             event_loop::checkpoint(scope);
         });
     }
@@ -1100,8 +1122,14 @@ impl JsRuntime {
     /// `push_history`). If `url` is that of the document, the entry is replaced.
     pub fn go_to_fragment(&mut self, url: &str, replace: bool, source: Option<NodeId>) -> bool {
         if self.is_bare() {
+            let at = url.find('#').and_then(|at| Some(at + url[at..].find(":~:")?));
+            let (url, directive) = at.map_or((url, None), |at| (&url[..at], Some(&url[at + 3..])));
             self.restore_history(url, None);
-            self.shared.host.borrow_mut().push_fragment(url, replace, &[]);
+            let mut host = self.shared.host.borrow_mut();
+            if let Some(directive) = directive {
+                host.fragment_directive(directive);
+            }
+            host.push_fragment(url, replace, &[]);
             return true;
         }
         let args = [
@@ -1767,6 +1795,7 @@ pub(crate) fn clear(scope: &mut v8::PinScope, document: Document, url: &str) -> 
         host.canvas_close(id);
     }
     state.slot_signals = Vec::new();
+    state.late_animations = Vec::new();
     state.current_script = None;
     state.running.clear();
     state.source_bytes = 0;
@@ -1814,6 +1843,7 @@ fn end_messages(shared: &Shared) {
         ports.family.end();
     }
     shared.mail.clear();
+    shared.put_off.set(false);
 }
 
 /// Frames and the page hold each other; this lets go of the frames.
@@ -1902,6 +1932,7 @@ pub(crate) fn shared_parts(
         pointers: RefCell::default(),
         players: RefCell::default(),
         settle: Cell::new(false),
+        put_off: Cell::new(false),
         inside,
         heap,
         context: RefCell::default(),

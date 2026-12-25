@@ -5,7 +5,7 @@ mod common;
 use std::time::Duration;
 
 use common::{check, page, run};
-use lean_js::{FetchResponse, ResourceKind};
+use lean_js::{FetchResponse, ModuleRequest, ModuleSource, ResourceKind};
 
 const LONG: Duration = Duration::from_secs(5);
 
@@ -359,7 +359,8 @@ fn modules() {
     assert!(!js.is_module_ready(&script));
     let mut order = Vec::new();
     for _ in 0..4 {
-        for url in js.take_module_requests() {
+        for module in js.take_module_requests() {
+            let url = &module.url;
             let source = match url.rsplit('/').next().unwrap() {
                 "m.js" => "import './leaf.js'; export const a = 'A'",
                 "lib.js" => "export default 'L'",
@@ -368,7 +369,7 @@ fn modules() {
                 other => panic!("{other}"),
             };
             order.push(url.clone());
-            js.complete_module(&url, Ok((url.clone(), source.into())));
+            js.complete_module(&module, Ok(ModuleSource::script(url, source)));
         }
         if order.len() == 3 {
             assert!(js.is_module_ready(&script));
@@ -382,7 +383,7 @@ fn modules() {
     );
     let broken = js.add_module_script(node, "https://example.com/x.js", None);
     js.take_module_requests();
-    js.complete_module("https://example.com/x.js", Err("404".into()));
+    js.complete_module(&ModuleRequest::script("https://example.com/x.js"), Err("404".into()));
     assert!(js.is_module_ready(&broken));
     let error = js.run_module(&broken).unwrap_err();
     assert!(error.message.contains("404"), "{error}");

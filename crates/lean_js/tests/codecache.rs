@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use lean_js::{CodeCache, CodeCacheKey, CodeCacheStats, JsConfig, JsHost, JsRuntime, LogLevel};
+use lean_js::{CodeCache, CodeCacheKey, CodeCacheStats, JsConfig, JsHost, JsRuntime, LogLevel, ModuleRequest, ModuleSource};
 
 #[derive(Default)]
 struct Disk {
@@ -73,9 +73,12 @@ fn visit(host: &Host) -> CodeCacheStats {
         script("d")
     );
     let module = js.add_module_script(scripts[1], "https://a.b/", Some(&inline));
-    assert_eq!(js.take_module_requests(), ["https://a.b/b.js"]);
+    assert_eq!(js.take_module_requests(), [ModuleRequest::script("https://a.b/b.js")]);
     let source = format!("{}\nexport {{ b }}", script("b"));
-    js.complete_module("https://a.b/b.js", Ok(("https://a.b/b.js".into(), source)));
+    js.complete_module(
+        &ModuleRequest::script("https://a.b/b.js"),
+        Ok(ModuleSource::script("https://a.b/b.js", source)),
+    );
     js.run_module(&module).unwrap();
     assert_eq!(js.eval("a + ' ' + c", "").unwrap().to_string(), "42 84");
     assert!(!js.store_code_caches(Duration::from_secs(9)));

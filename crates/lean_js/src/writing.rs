@@ -31,6 +31,9 @@ struct Writer {
     deferred: Vec<NodeId>,
     /// `close` has been called.
     closing: bool,
+    /// An interrupt came before the parser was through with the text it has,
+    /// see [`go_on`].
+    cut: bool,
 }
 
 /// How far a document is that script has opened.
@@ -178,6 +181,7 @@ fn open_document(scope: Scope, args: Args, _rv: Ret) {
             blocked: None,
             deferred: Vec::new(),
             closing: false,
+            cut: false,
         });
         state.end_parsing();
         state.requests.clear();
@@ -285,6 +289,19 @@ fn run(scope: &mut v8::PinScope) {
         let writing = shared.written.borrow();
         writing.stamp == stamp && writing.writer.is_some()
     };
+    if let Some(writer) = &mut shared.written.borrow_mut().writer {
+        writer.cut = false;
+    }
+    let batch = event_loop::Batch::begin(scope);
+    let cut_off = |scope: &v8::Isolate| {
+        if batch.is_cut(scope) && is_same() {
+            if let Some(writer) = &mut shared.written.borrow_mut().writer {
+                writer.cut = true;
+            }
+            event_loop::put_off(scope);
+        }
+        batch.is_cut(scope)
+    };
     loop {
         let progress = step(shared, |writer, doc| {
             swap(writer.parser.document_mut(), doc);
@@ -293,13 +310,14 @@ fn run(scope: &mut v8::PinScope) {
             progress
         });
         settle(scope);
-        if scope.is_execution_terminating() || !is_same() {
+        if cut_off(scope) || !is_same() {
             return;
         }
         let Some(Progress::Script(node)) = progress else {
             return;
         };
-        if !script(scope, node) || scope.is_execution_terminating() || !is_same() {
+        let goes_on = script(scope, node);
+        if cut_off(scope) || !goes_on || !is_same() {
             return;
         }
     }
@@ -399,6 +417,20 @@ pub(crate) fn script_ended(shared: &Shared, node: NodeId, stamp: u32) {
     }
 }
 
+/// Goes on with a text after an interrupt, unless its parser waits for a script
+/// meanwhile, or somebody else has gone on with it.
+pub(crate) fn go_on(scope: &mut v8::PinScope) {
+    let cut = match &mut ffi::shared(scope).written.borrow_mut().writer {
+        Some(writer) if writer.blocked.is_none() && writer.depth == 0 => writer.cut,
+        _ => return,
+    };
+    if cut {
+        run(scope);
+    }
+    end_if_done(scope);
+    proceed(scope);
+}
+
 /// The embedder is done with a resource, whether it came or not.
 pub(crate) fn resource_done(scope: &mut v8::PinScope, node: NodeId) {
     let shared = ffi::shared(scope);
@@ -423,7 +455,7 @@ pub(crate) fn resource_done(scope: &mut v8::PinScope, node: NodeId) {
 /// Ends the parse after `close`, once no script holds it up.
 fn end_if_done(scope: &mut v8::PinScope) {
     let shared = ffi::shared(scope);
-    let done = |w: &Writer| w.closing && w.depth == 0 && w.blocked.is_none();
+    let done = |w: &Writer| w.closing && w.depth == 0 && w.blocked.is_none() && !w.cut;
     if !shared.written.borrow().writer.as_ref().is_some_and(done) {
         return;
     }
@@ -594,7 +626,7 @@ pub(crate) fn frame_arrived(scope: &mut v8::PinScope, node: NodeId) {
         if !state.is_connected(node) || state.doc.attr(node, atoms::SRCDOC).is_some() {
             return;
         }
-        let src = state.doc.attr(node, atoms::SRC).unwrap_or("").trim().to_owned();
+        let src = state.doc.attr(node, atoms::SRC).unwrap_or("").trim_matches(|c| c <= ' ').to_owned();
         let blank = src.is_empty() || {
             let url = state.resolve(&src);
             url.is_some_and(|u| u.scheme() == "about" && u.path() == "blank")
