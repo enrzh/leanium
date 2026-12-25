@@ -9,7 +9,7 @@
 use lean_style::{Clear, Direction, Float, LengthOrAuto, Position, TextAlign};
 
 use crate::boxes::*;
-use crate::engine::{finite, Cb, Edges, Engine, Flowed, Laid};
+use crate::engine::{finite, rare, Cb, Edges, Engine, Flowed, Laid};
 use crate::shape::Slice;
 use lean_paint::Rect;
 
@@ -722,8 +722,9 @@ impl Engine<'_> {
         if fl.cleared && !fl.top().is_nan() && min <= e.y() {
             fl.settle();
         }
+        let by_content = self.rare(id) & rare::BY_CONTENT != 0;
         if let Some(mut d) = def {
-            if crate::build::content_limits(st) {
+            if by_content {
                 let inside = if fl.top().is_nan() {
                     0.0
                 } else {
@@ -745,7 +746,6 @@ impl Engine<'_> {
                 fl.settle();
                 fl.y += e.bottom();
             }
-            let by_content = crate::build::content_limits(st);
             let used = |en: &Self, h: f32| match by_content {
                 true => en.height_by_content(id, None, h, (min, max), ch, &e),
                 false => h.min(max).max(min),

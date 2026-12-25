@@ -5,7 +5,7 @@ use lean_style::{Align, Direction, FlexDirection, FlexWrap, GridLine, LengthOrAu
 use lean_paint::{Affine, Rect};
 
 use crate::boxes::*;
-use crate::engine::{finite, Cb, Engine};
+use crate::engine::{finite, rare, Cb, Engine};
 use crate::finish::page_transform;
 use crate::sized::is_auto;
 use crate::turn::{around_middle, is_inner};
@@ -121,7 +121,7 @@ impl Engine<'_> {
     #[inline(always)]
     pub fn block_side(&self, id: u32) -> Option<Align> {
         let b = self.t.b(id);
-        if b.parent == NONE {
+        if b.parent == NONE || (self.rare(id) | self.rare(b.parent)) & rare::SIDES == 0 {
             return None;
         }
         let a = match self.st(id).rare.justify_self {

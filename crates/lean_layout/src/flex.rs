@@ -19,7 +19,7 @@ use taffy::{
 use lean_sys::PageVec;
 
 use crate::boxes::*;
-use crate::engine::{finite, Cb, Edges, Engine, Laid};
+use crate::engine::{finite, rare, Cb, Edges, Engine, Laid};
 use crate::sized::{is_auto, waits, Waits};
 use crate::subgrid::{
     may_stretch, mirror_align, mirrored, reverse_lines, reverse_tracks, reversed_tracks, Found,
@@ -140,6 +140,20 @@ pub struct Items {
     list: PageVec<(u32, u32)>,
     styles: Vec<Style>,
     ghosts: Vec<Ghost>,
+}
+
+/// Sizes of an item that are calculated from others.
+#[derive(Default)]
+struct Made {
+    /// The flex basis.
+    known: Option<f32>,
+    /// What `auto` as the least width or height leads to.
+    least: Option<f32>,
+    least_h: Option<f32>,
+    /// The width that its height leads to.
+    by_ratio: Option<f32>,
+    /// See `filled_sides`.
+    filled: [bool; 2],
 }
 
 impl Items {
@@ -998,56 +1012,18 @@ impl<'a> Engine<'a> {
         };
         let row = self.lies(b.parent);
         let crosses = self.crosses(id);
-        let filled_sides = self.filled_sides(id);
-        let known = match &r.flex_basis {
-            FlexBasis::Size(s) if !grid && s.calc_size().is_some() => {
-                let v = self.calculated_basis(id, s, (w, h), outside, &e);
-                Some(
-                    if content_box {
-                        v - if row { e.x() } else { e.y() }
-                    } else {
-                        v
-                    }
-                    .max(0.0),
-                )
-            }
-            // What the height says, which only the content can tell.
-            FlexBasis::Auto if !row && !grid && waits(&l.height, h.is_some()).is_some() => {
-                let own = Dim::Auto;
-                let v = self.calculated_basis(id, &own, (w, h), outside, &e);
-                Some(if content_box { v - e.y() } else { v }.max(0.0))
-            }
-            _ => None,
+        // Nothing of this is asked if no size has a `calc-size()`.
+        let made = match self.rare(id) & rare::CALCULATED != 0 {
+            true => self.made_sizes(id, grid, (w, h), outside, &e),
+            false => Made::default(),
         };
-        let least = match crosses || waits(&l.min_width, w.is_some()) != Some(Waits::Auto) {
-            true => None,
-            false => {
-                let own = match (row || grid) && !b.has(CLIP) {
-                    true => self.least_width(id, w, &e),
-                    false => e.x(),
-                };
-                let v = self.sized(id, &l.min_width, own, w, &e, 0);
-                Some(if content_box { v - e.x() } else { v }.max(0.0))
-            }
-        };
-        let least_h = match waits(&l.min_height, h.is_some()) == Some(Waits::Auto) {
-            false => None,
-            true => {
-                let own = match !row && !grid && !b.has(CLIP) {
-                    true => {
-                        let v = self.natural_height(id, w, h, outside, &e);
-                        self.heights(id, h, &e).0.map_or(v, |own| own.min(v))
-                    }
-                    false => e.y(),
-                };
-                let v = self.sized(id, &l.min_height, own, h, &e, 1);
-                Some(if content_box { v - e.y() } else { v }.max(0.0))
-            }
-        };
-        let by_ratio = match is_auto(&l.width) && l.width.calc_size().is_some() {
-            true => self.width_of_height(id, grid, h, &e),
-            false => None,
-        };
+        let Made {
+            known,
+            least,
+            least_h,
+            by_ratio,
+            filled: filled_sides,
+        } = made;
         let mut keyword = |s: &Dim| -> Option<f32> {
             let v = match s {
                 s if by_ratio.is_some() && std::ptr::eq(s, &l.width) => by_ratio?,
@@ -1335,10 +1311,87 @@ impl<'a> Engine<'a> {
         s
     }
 
+    /// What the `calc-size()` in the sizes of an item lead to.
+    #[cold]
+    fn made_sizes(
+        &mut self,
+        id: u32,
+        grid: bool,
+        (w, h): (Option<f32>, Option<f32>),
+        outside: [f32; 4],
+        e: &Edges,
+    ) -> Made {
+        let st = self.st(id);
+        let b = *self.t.b(id);
+        let (l, r) = (&*st.layout, &*st.rare);
+        let content_box = l.box_sizing == BoxSizing::ContentBox;
+        let row = self.lies(b.parent);
+        let crosses = self.crosses(id);
+        let known = match &r.flex_basis {
+            FlexBasis::Size(s) if !grid && s.calc_size().is_some() => {
+                let v = self.calculated_basis(id, s, (w, h), outside, e);
+                Some(
+                    if content_box {
+                        v - if row { e.x() } else { e.y() }
+                    } else {
+                        v
+                    }
+                    .max(0.0),
+                )
+            }
+            // What the height says, which only the content can tell.
+            FlexBasis::Auto if !row && !grid && waits(&l.height, h.is_some()).is_some() => {
+                let own = Dim::Auto;
+                let v = self.calculated_basis(id, &own, (w, h), outside, e);
+                Some(if content_box { v - e.y() } else { v }.max(0.0))
+            }
+            _ => None,
+        };
+        let least = match crosses || waits(&l.min_width, w.is_some()) != Some(Waits::Auto) {
+            true => None,
+            false => {
+                let own = match (row || grid) && !b.has(CLIP) {
+                    true => self.least_width(id, w, e),
+                    false => e.x(),
+                };
+                let v = self.sized(id, &l.min_width, own, w, &e, 0);
+                Some(if content_box { v - e.x() } else { v }.max(0.0))
+            }
+        };
+        let least_h = match waits(&l.min_height, h.is_some()) == Some(Waits::Auto) {
+            false => None,
+            true => {
+                let own = match !row && !grid && !b.has(CLIP) {
+                    true => {
+                        let v = self.natural_height(id, w, h, outside, e);
+                        self.heights(id, h, e).0.map_or(v, |own| own.min(v))
+                    }
+                    false => e.y(),
+                };
+                let v = self.sized(id, &l.min_height, own, h, &e, 1);
+                Some(if content_box { v - e.y() } else { v }.max(0.0))
+            }
+        };
+        let by_ratio = match is_auto(&l.width) && l.width.calc_size().is_some() {
+            true => self.width_of_height(id, grid, h, e),
+            false => None,
+        };
+        Made {
+            known,
+            least,
+            least_h,
+            by_ratio,
+            filled: self.filled_sides(id),
+        }
+    }
+
     /// Which sizes of an item are made of `auto` where that is the size of
     /// its line or area: the width and the height.
     #[inline]
     fn filled_sides(&self, id: u32) -> [bool; 2] {
+        if self.rare(id) & rare::CALCULATED == 0 {
+            return [false; 2];
+        }
         let l = &self.st(id).layout;
         let of = |s: &Dim| matches!(s, Dim::Length(LengthPercentage::Calc(_))) && is_auto(s);
         match [of(&l.width), of(&l.height)] {
@@ -1887,7 +1940,7 @@ impl<'a> Engine<'a> {
                 };
                 let l = &self.st(id).layout;
                 // What `auto` stands for is found below.
-                let made = matches!(l.width, Dim::Length(_))
+                let made = self.rare(id) & rare::CALCULATED != 0
                     && l.width.calc_size().is_some()
                     && is_auto(&l.width)
                     && self.t.b(id).kind != Kind::Replaced;
@@ -1950,7 +2003,7 @@ impl<'a> Engine<'a> {
         }
         // Across the line it counts how high the calculation makes it.
         let made = filled[1]
-            || matches!(self.st(id).layout.height, Dim::Length(_))
+            || self.rare(id) & rare::CALCULATED != 0
                 && self.st(id).layout.height.calc_size().is_some()
                 && self.lies(self.t.b(id).parent);
         self.natural = !own && !made && known.height.is_none();

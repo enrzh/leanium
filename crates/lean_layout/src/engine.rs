@@ -1,5 +1,6 @@
 //! Shared state of layout, box sizing and independent formatting contexts.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -314,6 +315,44 @@ impl<'a> Pace<'a> {
 /// Boxes between two questions.
 const STRETCH: u32 = 8;
 
+/// What [`Engine::rare`] tells of a style.
+pub mod rare {
+    use lean_style::{Align, ComputedStyle, FlexBasis};
+
+    const KNOWN: u8 = 1;
+    /// Any size has a `calc-size()`.
+    pub const CALCULATED: u8 = 2;
+    /// See `content_limits`.
+    pub const BY_CONTENT: u8 = 4;
+    /// `line-clamp`.
+    pub const CLAMPS: u8 = 8;
+    /// Multiple columns.
+    pub const COLUMNS: u8 = 16;
+    /// `align-content`.
+    pub const SHIFTS: u8 = 32;
+    /// `justify-self` or `justify-items`.
+    pub const SIDES: u8 = 64;
+
+    #[cold]
+    pub fn of(st: &ComputedStyle) -> u8 {
+        let l = &st.layout;
+        let sizes = [&l.width, &l.min_width, &l.max_width];
+        let basis = matches!(&st.rare.flex_basis, FlexBasis::Size(s) if s.calc_size().is_some());
+        let calculated =
+            basis || crate::sized::has_height(st) || sizes.iter().any(|s| s.calc_size().is_some());
+        let given = |a: Align| !matches!(a, Align::Auto | Align::Normal);
+        let sides = given(st.rare.justify_self) || given(st.rare.justify_items);
+        let bit = |on: bool, bit: u8| if on { bit } else { 0 };
+        KNOWN
+            | bit(calculated, CALCULATED)
+            | bit(crate::build::content_limits(st), BY_CONTENT)
+            | bit(crate::clamp::clamps(st), CLAMPS)
+            | bit(crate::update::has_columns(st), COLUMNS)
+            | bit(crate::build::content_shift(st).is_some(), SHIFTS)
+            | bit(sides, SIDES)
+    }
+}
+
 pub struct Engine<'a> {
     pub t: &'a mut Tree,
     pub styles: &'a [Rc<ComputedStyle>],
@@ -357,6 +396,8 @@ pub struct Engine<'a> {
     pub repeat_basis: Option<f32>,
     /// How often content sizes depended on a height further up.
     asked: u32,
+    /// What is rare in each style, see [`rare`](Self::rare).
+    rare: Vec<Cell<u8>>,
     // Boxed, as they are taken out for every block of text.
     #[allow(clippy::vec_box)]
     pub scratch: Vec<Box<crate::inline::Scratch>>,
@@ -416,6 +457,7 @@ impl<'a> Engine<'a> {
             whole: false,
             repeat_basis: None,
             asked: 0,
+            rare: vec![Cell::new(0); styles.len()],
             scratch: Vec::new(),
             grids: HashMap::new(),
             pace: None,
@@ -465,6 +507,21 @@ impl<'a> Engine<'a> {
 
     pub fn st(&self, id: u32) -> &'a ComputedStyle {
         &self.styles[self.t.b(id).style as usize]
+    }
+
+    /// Which of the things that hardly any style has are in that of a box, by
+    /// the constants in [`rare`]. That is asked many times for each box, and
+    /// looked up once for each style.
+    #[inline(always)]
+    pub fn rare(&self, id: u32) -> u8 {
+        let known = &self.rare[self.t.b(id).style as usize];
+        match known.get() {
+            0 => {
+                known.set(rare::of(self.st(id)));
+                known.get()
+            }
+            v => v,
+        }
     }
 
     pub fn font(&mut self, style: u32) -> FontInfo {
@@ -1270,7 +1327,7 @@ impl<'a> Engine<'a> {
     /// The content sizes of a multi-column box from those of one column.
     fn column_sizes(&self, id: u32, (min, max): (f32, f32)) -> (f32, f32) {
         let r = &self.st(id).rare;
-        if self.t.b(id).has(BUTTON) || !crate::update::has_columns(self.st(id)) {
+        if self.t.b(id).has(BUTTON) || self.rare(id) & rare::COLUMNS == 0 {
             return (min, max);
         }
         let gap = crate::columns::columns(self.st(id), 0.0).2;
@@ -1451,7 +1508,7 @@ impl<'a> Engine<'a> {
             let empty = empty.then(|| e.y() + self.empty_size(id).1);
             (own, min, max) = (empty, e.y(), f32::INFINITY);
         }
-        let by_content = fixed.is_none() && !natural && crate::build::content_limits(self.st(id));
+        let by_content = fixed.is_none() && !natural && self.rare(id) & rare::BY_CONTENT != 0;
         let two = by_content && self.looks_other(id);
         // Then this may only tell how high it is. Two layouts in each of many
         // boxes in boxes would never end.
@@ -1479,9 +1536,7 @@ impl<'a> Engine<'a> {
             b.kind,
             Kind::Flex | Kind::Grid | Kind::Table | Kind::Control
         ) || b.has(PCT_H | BUTTON)
-            || crate::build::content_shift(self.st(id)).is_some()
-            || crate::update::has_columns(self.st(id))
-            || crate::clamp::clamps(self.st(id));
+            || self.rare(id) & (rare::SHIFTS | rare::COLUMNS | rare::CLAMPS) != 0;
         let p = self.st(id).padding();
         let relative = [p.top, p.right, p.bottom, p.left]
             .iter()
@@ -1726,7 +1781,7 @@ impl<'a> Engine<'a> {
             Kind::Control => return self.layout_control(id, key.w, key.h, e, full),
             _ => {}
         }
-        if crate::update::has_columns(self.st(id)) && !b.has(BUTTON) {
+        if self.rare(id) & rare::COLUMNS != 0 && !b.has(BUTTON) {
             let max = self.heights(id, None, e).2;
             return self.layout_columns(id, key.w, key.h, max, e);
         }
@@ -1738,7 +1793,7 @@ impl<'a> Engine<'a> {
         let inner = inner.map(|h| (h - e.y()).max(0.0)).or(key.through);
         fl.start = b.kind == Kind::Cell && self.full_quirks;
         let cw = (key.w - e.x()).max(0.0);
-        if b.kind == Kind::Block && crate::clamp::clamps(self.st(id)) {
+        if b.kind == Kind::Block && self.rare(id) & rare::CLAMPS != 0 {
             let room = key.h.unwrap_or(key.max_h) - e.bottom();
             let room = room.is_finite().then_some(room);
             let left = e.left();
@@ -1773,7 +1828,9 @@ impl<'a> Engine<'a> {
         };
         let shift = match b.has(BUTTON) {
             true => Some(0.5),
-            false if b.kind == Kind::Block => crate::build::content_shift(self.st(id)),
+            false if b.kind == Kind::Block && self.rare(id) & rare::SHIFTS != 0 => {
+                crate::build::content_shift(self.st(id))
+            }
             false => None,
         };
         if let Some(part) = shift.filter(|v| *v > 0.0) {
