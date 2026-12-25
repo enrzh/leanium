@@ -6,7 +6,7 @@ use std::net::TcpListener;
 use std::process::Command;
 
 const PAGE: &[u8] = b"<title>waits</title><video id=v src=/red.mp4 muted></video><script>
-    v.onended = () => document.title = 'ended ' + v.videoWidth + 'x' + v.videoHeight;
+    v.onended = () => document.body.append('ended ' + v.videoWidth + 'x' + v.videoHeight);
     v.play().catch(e => document.title = e.name)</script>";
 
 fn serve() -> String {
@@ -34,7 +34,7 @@ fn serve() -> String {
 fn a_muted_film_plays_in_a_window() {
     let url = serve();
     let file = std::env::temp_dir().join(format!("lean_window-media-{}.txt", std::process::id()));
-    let script = format!("open {url}\nwait-loaded\nwait 2000\nexpect-title ended 64x32\nquit\n");
+    let script = format!("open {url}\nwait-loaded\nwait-for ended 64x32\nquit\n");
     std::fs::write(&file, script).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_leanium-window"))
         .args(["--offscreen", "--local-only", "--size", "640x480", "--script"])
