@@ -104,7 +104,10 @@ impl Documents {
             // of an unknown one is not known.
             initiator.sandbox = self.get(by)?.security.sandbox_of_popups();
         }
-        let post = post.map(|(kind, bytes)| FormBody { kind, bytes, files: Vec::new() });
+        let post = match post {
+            Some((kind, bytes)) => Some(form_body(kind, bytes)?),
+            None => None,
+        };
         Some(Navigation { url: to.into(), post, initiator: Some(initiator), ..Navigation::default() })
     }
 
@@ -140,10 +143,13 @@ impl Documents {
         let at_home = self.is_home(&url);
         // The page hears of refusals in its own process, not here.
         let embedding = Embedding::new(&judge.security.silent(), None).within(&Confinement::from_words(&frame.sandbox));
-        let post = (want.method == "POST").then(|| {
+        let post = if want.method == "POST" {
             let kind = want.headers.into_iter().find(|(name, _)| name.eq_ignore_ascii_case("content-type"));
-            FormBody { kind: kind.map(|(_, kind)| kind).unwrap_or_default(), bytes: want.body, files: Vec::new() }
-        });
+            let kind = kind.map(|(_, kind)| kind).unwrap_or_default();
+            Some(form_body(kind, want.body).ok_or("no form sends that")?)
+        } else {
+            None
+        };
         let initiator = self.initiator(frame.led_by, frame.form).ok_or("led by a document that is gone")?;
         let to = Navigation { url: url.into(), post, initiator: Some(initiator), ..Navigation::default() };
         let options = SessionOptions::default();
@@ -173,6 +179,14 @@ impl Documents {
         let got = Got { status: 200, headers: whole.headers, final_url: whole.url, charset: whole.charset, length, shown, ..Got::default() };
         Ok((got, whole.bytes))
     }
+}
+
+/// What a form sends. `None` for a type that no form has: another site would
+/// get, with cookies, what it is otherwise asked about before.
+fn form_body(kind: String, bytes: Vec<u8>) -> Option<FormBody> {
+    let bare = kind.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let known = matches!(bare.as_str(), "application/x-www-form-urlencoded" | "multipart/form-data" | "text/plain");
+    (known && kind.bytes().all(|b| (0x20..0x7f).contains(&b))).then(|| FormBody { kind, bytes, files: Vec::new() })
 }
 
 impl PageSecurity {
@@ -221,6 +235,19 @@ mod tests {
         assert!(stranger.origin.is_opaque() && stranger.url.as_str() == "data:,");
         assert!(all.navigation(UNKNOWN, "https://b.test/", None, false, true).is_none());
         assert!(all.navigation(7, "https://b.test/", None, false, false).is_none());
+    }
+
+    #[test]
+    fn only_what_forms_send_is_sent() {
+        for good in ["application/x-www-form-urlencoded", "multipart/form-data; boundary=x", "text/plain"] {
+            assert!(form_body(good.into(), Vec::new()).is_some(), "{good}");
+        }
+        for bad in ["", "application/json", "text/plain\r\nCookie: a", "text/plain, application/json"] {
+            assert!(form_body(bad.into(), Vec::new()).is_none(), "{bad:?}");
+        }
+        let all = documents("https://a.test/", &[]);
+        let post = Some(("application/json".to_owned(), Vec::new()));
+        assert!(all.navigation(FIRST, "https://b.test/", post, true, false).is_none());
     }
 
     #[test]
