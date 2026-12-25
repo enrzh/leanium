@@ -152,7 +152,7 @@
       #parse(text) {
         const map = parseDeclarations(text);
         const { loose } = this.#source;
-        if (!loose) return checked(map);
+        if (!loose) return expandShorthands(checked(map), checkedValue);
         if (typeof loose === 'function') {
           for (const [name, one] of map) {
             const value = one[1] ? undefined : loose(name, one[0]);
@@ -165,7 +165,7 @@
       #names() { return this.#computed ? longhands ??= cssNames().filter((name) => name[0] !== '-' && !shorthand.test(name)) : [...this.#read().keys()]; }
       #write(map) {
         this.#map = map;
-        this.#text = formatDeclarations(map);
+        this.#text = formatStyle(map, checkedValue);
         this.#source.write(this.#text);
       }
       getPropertyValue(name) {
@@ -173,13 +173,21 @@
         name = `${name}`;
         if (!name.startsWith('--')) name = name.toLowerCase();
         if (this.#computed) return this.#source.value(name);
-        return this.#read().get(name)?.[0] ?? '';
+        return this.#declared(name)?.[0] ?? '';
+      }
+      // `[value, priority]` of a declaration, also of a shorthand that is kept
+      // as its longhands.
+      #declared(name) {
+        const map = this.#read();
+        const one = map.get(name);
+        const names = one === undefined && longhandsOf(name);
+        return names ? joinShorthand(map, name, names, checkedValue) ?? undefined : one;
       }
       getPropertyPriority(name) {
         need(arguments, 1);
         name = `${name}`;
         if (!name.startsWith('--')) name = name.toLowerCase();
-        return this.#read().get(name)?.[1] ?? '';
+        return this.#declared(name)?.[1] ?? '';
       }
       setProperty(name, value, priority = '') {
         need(arguments, 2);
@@ -196,6 +204,17 @@
         else if (typeof loose === 'function') value = priority ? undefined : loose(name, value);
         if (value === undefined) return;
         const map = this.#read();
+        const names = !loose && longhandsOf(name);
+        const parts = names && splitShorthand(name, value, names, checkedValue);
+        if (parts) {
+          if (!map.has(name) && names.every((long, i) => map.get(long)?.[0] === parts[i] && map.get(long)[1] === priority)) return;
+          map.delete(name);
+          for (let i = 0; i < names.length; i++) {
+            map.delete(names[i]);
+            map.set(names[i], [parts[i], priority]);
+          }
+          return void this.#write(map);
+        }
         const old = map.get(name);
         if (old !== undefined && old[0] === value && old[1] === priority) return;
         this.#dropLonghands(map, name);
@@ -204,7 +223,8 @@
       }
       #dropLonghands(map, name) {
         map.delete(name);
-        if (/^(margin|padding|border|background|font|flex|grid|overflow|transition|animation|inset|list-style|outline|text-decoration|mask|columns?)$/.test(name)) {
+        for (const long of longhandsOf(name) ?? []) map.delete(long);
+        if (/^(margin|padding|border|background|font|flex|grid|transition|animation|inset|list-style|outline|text-decoration|mask|columns?)$/.test(name)) {
           for (const other of map.keys()) if (other.startsWith(name + '-')) map.delete(other);
         }
       }
@@ -214,13 +234,13 @@
         name = `${name}`;
         if (!name.startsWith('--')) name = name.toLowerCase();
         const map = this.#read();
-        const old = map.get(name)?.[0] ?? '';
+        const old = this.#declared(name)?.[0] ?? '';
         const size = map.size;
         this.#dropLonghands(map, name);
         if (map.size !== size) this.#write(map);
         return old;
       }
-      get cssText() { return formatDeclarations(this.#read()); }
+      get cssText() { return formatStyle(this.#read(), checkedValue); }
       set cssText(text) {
         if (this.#computed) throw new DOMException('computed styles are read-only', 'NoModificationAllowedError');
         this.#write(this.#parse(`${text}`));

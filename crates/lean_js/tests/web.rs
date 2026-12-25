@@ -99,7 +99,7 @@ fn style_and_dataset() {
         &[
             ("s = (d = document.getElementById('d')).style; [s.color, s.marginTop, s['margin-top'], s.getPropertyPriority('margin-top'), s.length].join()", "red,1px,1px,important,2"),
             ("s.backgroundImage = 'url(\"a;b\")'; d.getAttribute('style')", "color: red; margin-top: 1px !important; background-image: url(\"a;b\");"),
-            ("s.margin = '2px'; s.marginTop", ""),
+            ("s.margin = '2px'; s.marginTop + s.getPropertyPriority('margin') + s.margin + s.length", "2px2px6"),
             ("s.color = ''; s.setProperty('--x', ' 1 '); s.cssText", "background-image: url(\"a;b\"); margin: 2px; --x: 1;"),
             ("s.removeProperty('--x') + s.getPropertyValue('--x')", "1"),
             ("d.setAttribute('style', 'top:0'); s.top + s === d.style", "false"),
