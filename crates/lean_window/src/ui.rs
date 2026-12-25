@@ -105,9 +105,11 @@ fn standing(f: &FindState) -> String {
     let more = if f.found.more { "+" } else { "" };
     match (f.found.at, f.found.count) {
         _ if f.edit.text().is_empty() => String::new(),
+        // Only the first part of a very long page is searched.
+        (_, 0) if f.found.more => "Not found in the first part".into(),
         (_, 0) => "Not found".into(),
         (Some(at), n) => format!("{} of {n}{more}", at + 1),
-        (None, 1) => "1 match".into(),
+        (None, 1) if !f.found.more => "1 match".into(),
         (None, n) => format!("{n}{more} matches"),
     }
 }
@@ -592,6 +594,22 @@ mod tests {
         assert_eq!(at(500.0, HEIGHT), None);
         // Many tabs shrink and lose their cross.
         assert_eq!(zone_at(400.0, 10, 4.0 + 35.0, 10.0), Some(Zone::Tab(0)));
+    }
+
+    #[test]
+    fn a_search_says_if_there_may_be_more() {
+        let mut edit = LineEdit::default();
+        edit.insert("x");
+        for (count, more, at, says) in [
+            (0, false, None, "Not found"),
+            (0, true, None, "Not found in the first part"),
+            (1, false, None, "1 match"),
+            (1, true, None, "1+ matches"),
+            (1, true, Some(0), "1 of 1+"),
+            (2, false, None, "2 matches"),
+        ] {
+            assert_eq!(standing(&FindState { edit: &edit, focused: true, found: Found { count, more, at } }), says);
+        }
     }
 
     #[test]
