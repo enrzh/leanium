@@ -154,9 +154,6 @@ struct Names {
 
 impl Names {
     const SIZE: usize = 256;
-    /// Names up to this length are not in the table: an atom holds them.
-    const INLINE: usize = 7;
-
     fn new() -> Names {
         Names {
             slots: Box::new(std::array::from_fn(|_| LocalName::default())),
@@ -180,8 +177,9 @@ impl Names {
             .wrapping_add(n);
         let slot = &mut self.slots[hash % Names::SIZE];
         if &**slot != name {
-            self.looked_up += u64::from(n > Names::INLINE);
             *slot = LocalName::from(name);
+            // Short names and those of HTML are not in that table.
+            self.looked_up += u64::from(slot.is_dynamic());
         }
         slot.clone()
     }
