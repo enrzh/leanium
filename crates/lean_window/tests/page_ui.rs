@@ -385,7 +385,8 @@ fn the_user_finds_text() {
 }
 
 /// With a script, or nothing could be asked of the page afterwards.
-const PRINTED: &str = "<title>needles</title><p>One needle</p><p>nee<b>dle</b> two</p><script>0</script>";
+const PRINTED: &str = "<title>needles</title><style>p { font: 20px/30px sans-serif; margin-bottom: 700px }</style>
+<p>One needle</p><p>nee<b>dle</b> two</p><script>0</script>";
 
 #[test]
 fn the_user_saves_a_page_as_pdf() {
