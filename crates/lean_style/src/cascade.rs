@@ -99,6 +99,7 @@ impl Styler {
         list: &[u32],
         with: With,
     ) -> Computed {
+        vars::refill();
         let (inline, attributes) = self.with_attributes(inline);
         if let Some(a) = attributes {
             a.restart();
@@ -519,7 +520,14 @@ impl<'s> Cascade<'s> {
             let (_, set, names) = known.entry(key.clone()).or_insert_with(|| {
                 let mut names = Names::default();
                 let registry = &self.styler.registry;
-                let set = vars::resolve(inherited, &self.declared(), registry, &mut names, None);
+                let set = vars::resolve(
+                    inherited,
+                    &self.declared(),
+                    registry,
+                    &mut names,
+                    None,
+                    &self.styler.kept,
+                );
                 (inherited.cloned(), set, names)
             });
             let mut all = self.names.get();
@@ -573,6 +581,7 @@ impl<'s> Cascade<'s> {
             registry,
             &mut names,
             Some(&mut typing),
+            &self.styler.kept,
         );
         self.names.set(names);
         (set, typing.ties)

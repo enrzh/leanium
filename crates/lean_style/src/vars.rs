@@ -20,6 +20,12 @@ use crate::values::Field;
 
 /// Longest text a substitution may produce ("billion laughs" protection).
 const MAX_TEXT: usize = 1 << 20;
+/// Bytes that substitutions may copy or hand on for one element: this much for
+/// its custom properties, and again for its other ones.
+const MAX_ELEMENT: usize = 32 << 20;
+/// Bytes of texts that substitutions have made and that the custom properties
+/// of all elements keep.
+const MAX_KEPT: usize = 128 << 20;
 /// Deepest chain of custom properties referring to each other.
 const MAX_DEPTH: usize = 100;
 /// Ancestor links kept before the whole set is copied into one table.
@@ -163,6 +169,38 @@ pub(crate) struct CustomProperties {
     /// The own ones are registered as not inheriting: children get the
     /// parent set instead of this one.
     local: bool,
+    /// Counts the texts that were made for this set, and those in it that were
+    /// made for others.
+    held: Vec<Rc<Held>>,
+}
+
+/// How many bytes of made texts are alive.
+pub(crate) type Kept = Rc<Cell<usize>>;
+
+/// Texts that were made for one set, as part of all that are alive.
+#[derive(Debug)]
+struct Held {
+    bytes: usize,
+    all: Kept,
+}
+
+impl Held {
+    fn new(bytes: usize, all: &Kept) -> Vec<Rc<Held>> {
+        if bytes == 0 {
+            return Vec::new();
+        }
+        all.set(all.get().saturating_add(bytes));
+        vec![Rc::new(Held {
+            bytes,
+            all: all.clone(),
+        })]
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.all.set(self.all.get().saturating_sub(self.bytes));
+    }
 }
 
 impl PartialEq for CustomProperties {
@@ -307,7 +345,7 @@ impl CustomProperties {
             .map(|r| (r.name.clone(), r.initial.clone()))
             .collect();
         own.sort();
-        (!own.is_empty()).then(|| Self::extend(None, own))
+        (!own.is_empty()).then(|| Self::extend(None, own, Vec::new()))
     }
 
     /// What children get of an element's set.
@@ -357,6 +395,7 @@ impl CustomProperties {
             own: this.own.clone(),
             depth,
             local: this.local,
+            held: this.held.clone(),
         })))
     }
 
@@ -396,7 +435,7 @@ impl CustomProperties {
         self.parent.as_ref()
     }
 
-    fn extend(parent: Option<&Rc<Self>>, own: Vec<Entry>) -> Rc<Self> {
+    fn extend(parent: Option<&Rc<Self>>, own: Vec<Entry>, mut held: Vec<Rc<Held>>) -> Rc<Self> {
         let depth = parent.map_or(0, |p| p.depth + 1);
         let sum = Self::sum_with(parent, &own);
         if depth < MAX_CHAIN {
@@ -406,6 +445,7 @@ impl CustomProperties {
                 own: own.into(),
                 depth,
                 local: false,
+                held,
             });
         }
         let mut all: BTreeMap<Rc<str>, Option<Rc<str>>> = own.into_iter().collect();
@@ -414,6 +454,7 @@ impl CustomProperties {
             for (k, v) in s.own.iter() {
                 all.entry(k.clone()).or_insert_with(|| v.clone());
             }
+            held.extend(s.held.iter().cloned());
             set = s.parent.as_ref();
         }
         Rc::new(CustomProperties {
@@ -422,6 +463,7 @@ impl CustomProperties {
             own: all.into_iter().collect(),
             depth: 0,
             local: false,
+            held,
         })
     }
 }
@@ -641,13 +683,16 @@ impl Values for First<'_> {
 }
 
 /// Computes an element's custom properties from the winning declarations.
+/// `kept` counts the texts that all sets keep.
 pub(crate) fn resolve(
     inherited: Option<&Rc<CustomProperties>>,
     declared: &PageMap<&str, &Custom>,
     registry: &Registry,
     names: &mut Names,
     typing: Option<&mut Typing>,
+    kept: &Kept,
 ) -> Option<Rc<CustomProperties>> {
+    refill();
     let base = CustomProperties::inherited(inherited);
     let mut r = Resolver {
         registry,
@@ -659,6 +704,8 @@ pub(crate) fn resolve(
         seen: 0,
         names,
         typing,
+        room: MAX_KEPT.saturating_sub(kept.get()),
+        made: 0,
     };
     let (mut own, mut local) = (Vec::new(), Vec::new());
     for (&name, custom) in declared {
@@ -670,10 +717,12 @@ pub(crate) fn resolve(
             }
         }
     }
+    refill();
+    let held = Held::new(r.made, kept);
     let mut set = base.cloned();
     if !own.is_empty() {
         own.sort();
-        set = Some(CustomProperties::extend(base, own));
+        set = Some(CustomProperties::extend(base, own, held.clone()));
     }
     if !local.is_empty() {
         local.sort();
@@ -681,11 +730,12 @@ pub(crate) fn resolve(
         let sum = CustomProperties::sum_with(set.as_ref(), &local);
         set = Some(Rc::new(CustomProperties {
             // Without one, children would get nothing instead of this.
-            parent: set.or_else(|| Some(CustomProperties::extend(None, Vec::new()))),
+            parent: set.or_else(|| Some(CustomProperties::extend(None, Vec::new(), Vec::new()))),
             sum,
             own: local.into(),
             depth,
             local: true,
+            held,
         }));
     }
     set
@@ -722,6 +772,9 @@ struct Resolver<'a, 't, 'c> {
     names: &'a mut Names,
     /// Without it, values are what the text says.
     typing: Option<&'t mut Typing<'c>>,
+    /// How many bytes of texts may be made for this set, and how many were.
+    room: usize,
+    made: usize,
 }
 
 impl<'a> Resolver<'a, '_, '_> {
@@ -806,7 +859,16 @@ impl<'a> Resolver<'a, '_, '_> {
         });
         // Where a keyword is what is left after replacing, it counts.
         let mut wide = None;
+        let whole = match self.registry.typed(name) {
+            None => only_var(text),
+            Some(_) => None,
+        };
         let result: Option<Rc<str>> = match replaces {
+            // It is the same text, which is shared.
+            true if whole.is_some() => {
+                let found = whole.and_then(|n| self.lookup(n));
+                found.filter(|v| spend(v.len()))
+            }
             true => {
                 let new = match value.1 {
                     CustomValue::Own(_) => self.replace_own(&value.0, text),
@@ -819,7 +881,15 @@ impl<'a> Resolver<'a, '_, '_> {
                 wide = new
                     .as_ref()
                     .and_then(|s| Wide::from_keyword(attr::plain(s).css_trim()));
-                new.map(|s| s.css_trim().into())
+                let new: Option<Rc<str>> = new.map(|s| s.css_trim().into());
+                new.filter(|s| {
+                    let made = self.made.saturating_add(s.len());
+                    let fits = made <= self.room;
+                    if fits {
+                        self.made = made;
+                    }
+                    fits
+                })
             }
             false => Some(text.clone()),
         };
@@ -982,6 +1052,18 @@ pub(crate) fn has_substitution(text: &str) -> bool {
     functions(text).next().is_some()
 }
 
+/// The name if the text is one `var()` without a fallback, and nothing else.
+fn only_var(text: &str) -> Option<&str> {
+    let (function, rest) = text.css_trim().split_at_checked(4)?;
+    let name = rest.strip_suffix(')')?.css_trim();
+    let simple = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
+    let fits = function.eq_ignore_ascii_case("var(")
+        && name.len() > 2
+        && name.starts_with("--")
+        && name.bytes().all(simple);
+    fits.then_some(name)
+}
+
 /// Whether what is replaced may depend on more than custom properties.
 pub(crate) fn is_own(text: &str) -> bool {
     functions(text).any(|f| matches!(f, Function::If | Function::Attr))
@@ -1142,8 +1224,34 @@ pub(crate) fn substitute(text: &str, values: &mut dyn Values) -> Option<String> 
     (out.len() <= MAX_TEXT).then_some(out)
 }
 
+thread_local! {
+    /// What is left of [`MAX_ELEMENT`].
+    static LEFT: Cell<usize> = const { Cell::new(MAX_ELEMENT) };
+}
+
+/// The values of another element are computed, or others of the same one.
+pub(crate) fn refill() {
+    LEFT.set(MAX_ELEMENT);
+}
+
+/// Takes bytes off what the element may use. `false` if there is no more.
+fn spend(bytes: usize) -> bool {
+    let left = LEFT.get().checked_sub(bytes);
+    LEFT.set(left.unwrap_or(0));
+    left.is_some()
+}
+
+/// Appends `s` as part of a substitution, as far as there may be more.
+fn push(out: &mut String, s: &str) -> Res<()> {
+    if out.len().saturating_add(s.len()) > MAX_TEXT || !spend(s.len()) {
+        return Err(ParseError::custom(()));
+    }
+    join(out, s);
+    Ok(())
+}
+
 /// Appends `s`, keeping it from merging with the token before it.
-pub(crate) fn push(out: &mut String, s: &str) -> Res<()> {
+pub(crate) fn join(out: &mut String, s: &str) {
     let joins = |c: char| {
         c.is_alphanumeric() || matches!(c, '-' | '_' | '%' | '#' | '.' | '@' | '+' | '\\')
     };
@@ -1153,10 +1261,6 @@ pub(crate) fn push(out: &mut String, s: &str) -> Res<()> {
         out.push_str("/**/");
     }
     out.push_str(s);
-    if out.len() > MAX_TEXT {
-        return Err(ParseError::custom(()));
-    }
-    Ok(())
 }
 
 thread_local! {

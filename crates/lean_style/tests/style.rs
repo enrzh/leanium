@@ -837,6 +837,61 @@ fn variable_bombs_are_bounded() {
     sheet(&css).style("x");
 }
 
+/// Each text is within its limit, but not all of them together.
+#[test]
+fn many_large_variables_are_bounded() {
+    let mut css = String::from("#x { --a0: aaaaaaaaaaaaaaa ;");
+    for i in 1..16 {
+        css.push_str(&format!("--a{i}: var(--a{0}) var(--a{0});", i - 1));
+    }
+    for i in 0..500 {
+        css.push_str(&format!("--b{i}: var(--a15) x; --c{i}: var( --a15 );"));
+    }
+    css.push_str(
+        "--small: 7px; --d: var(--small) } #y { width: var(--small); --e: 1 var(--small) }",
+    );
+    let p = sheet(&css);
+    let x = p.style("x");
+    let value = |name: String| x.custom_property(&name).map(str::len);
+    let all = |c: char| {
+        (0..500)
+            .filter_map(|i| value(format!("--{c}{i}")))
+            .sum::<usize>()
+    };
+    assert!(all('b') <= 32 << 20, "{}", all('b'));
+    assert!((all('b') + all('c')) <= 33 << 20);
+    // Elements without such texts have theirs.
+    let y = p.style("y");
+    assert_eq!(y.layout.width, Size::Length(PX(7.0)));
+    assert_eq!(y.custom_property("--e"), Some("1 7px"));
+}
+
+/// What all elements keep has a limit as well.
+#[test]
+fn large_variables_of_many_elements_are_bounded() {
+    let big = "a".repeat(500_000);
+    let mut html = format!("<!doctype html><style>:root {{ --big: {big} }}</style>");
+    for i in 0..400 {
+        html.push_str(&format!(
+            "<i style='--i{i}: 1; --own: {i} var(--big); --same: var(--big)'></i>"
+        ));
+    }
+    let p = Page::with(&html, &StyleContext::new(1000.0, 500.0));
+    let (mut own, mut same) = (0, 0);
+    for n in p
+        .doc
+        .descendants(p.doc.root())
+        .filter(|&n| p.doc.tag_name(n) == Some("i"))
+    {
+        let style = p.map.get(n).unwrap();
+        own += style.custom_property("--own").map_or(0, str::len);
+        same += usize::from(style.custom_property("--same").is_some());
+    }
+    assert!((64 << 20..=128 << 20).contains(&own), "{own}");
+    // One text for all.
+    assert_eq!(same, 400);
+}
+
 #[test]
 fn calc() {
     let width = |v: &str| match &inline(&format!("font-size: 10px; width: {v}")).layout.width {

@@ -324,8 +324,7 @@ pub(crate) fn strip(text: &str) -> String {
     }
     let mut out = String::with_capacity(text.len());
     for part in text.split(BEGIN).flat_map(|p| p.split(END)) {
-        // It is shorter than what was allowed before.
-        let _ = vars::push(&mut out, part);
+        vars::join(&mut out, part);
     }
     out
 }
