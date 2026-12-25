@@ -9,12 +9,16 @@
 //!
 //! Parse errors are not reported.
 
+use std::collections::HashSet;
+
 use html5ever::data::NAMED_ENTITIES;
 use html5ever::tendril::StrTendril;
 use html5ever::tokenizer::states::RawKind;
 use html5ever::tokenizer::{Doctype, Tag, TagKind, Token, TokenSink, TokenSinkResult};
 use html5ever::{ns, Attribute, LocalName, QualName};
 use memchr::{memchr, memchr2, memchr3, memmem};
+
+use crate::steps;
 
 /// What receives the tokens.
 pub(crate) trait Receiver: TokenSink {
@@ -169,6 +173,10 @@ impl Names {
     }
 }
 
+/// Up to so many attributes of a tag are compared with a new one. Real tags
+/// hardly ever have more.
+const FEW_ATTRIBUTES: usize = 32;
+
 /// Longest name with capitals that is lowercased on the stack.
 const SHORT_NAME: usize = 64;
 
@@ -191,6 +199,9 @@ pub(crate) struct Tokenizer<S: Receiver> {
     name: String,
     self_closing: bool,
     attributes: Vec<Attribute>,
+    /// The names of all `attributes` if those are more than
+    /// [`FEW_ATTRIBUTES`]; else left from another tag.
+    seen: HashSet<String>,
     duplicates: bool,
     /// The current attribute, if `in_attribute`.
     attribute: String,
@@ -292,6 +303,7 @@ impl<S: Receiver> Tokenizer<S> {
             name: String::new(),
             self_closing: false,
             attributes: Vec::new(),
+            seen: HashSet::new(),
             duplicates: false,
             attribute: String::new(),
             value: String::new(),
@@ -479,6 +491,10 @@ impl<S: Receiver> Tokenizer<S> {
             self.dropped = true;
             return;
         }
+        if self.attributes.len() > FEW_ATTRIBUTES && self.seen.contains(&self.attribute) {
+            self.duplicates = true;
+            return;
+        }
         let name = self.names.get(&self.attribute);
         let value = StrTendril::from_slice(&self.value);
         self.add_attribute(name, value);
@@ -486,12 +502,42 @@ impl<S: Receiver> Tokenizer<S> {
 
     #[inline]
     fn add_attribute(&mut self, name: LocalName, value: StrTendril) {
-        if self.attributes.iter().any(|a| a.name.local == name) {
-            self.duplicates = true;
-            return;
+        let n = self.attributes.len();
+        // If there are more, the caller has looked.
+        if n <= FEW_ATTRIBUTES {
+            steps::add(n);
+            if self.attributes.iter().any(|a| a.name.local == name) {
+                self.duplicates = true;
+                return;
+            }
         }
         let name = QualName::new(None, ns!(), name);
         self.attributes.push(Attribute { name, value });
+        if n >= FEW_ATTRIBUTES {
+            self.remember_name();
+        }
+    }
+
+    /// Keeps `seen` up to date after an attribute was added.
+    #[cold]
+    fn remember_name(&mut self) {
+        let mut new = &self.attributes[..];
+        if new.len() == FEW_ATTRIBUTES + 1 {
+            self.seen.clear();
+        } else {
+            new = &new[new.len() - 1..];
+        }
+        self.seen.extend(new.iter().map(|a| a.name.local.to_string()));
+    }
+
+    /// Whether a tag with many attributes has one with this name, in any case.
+    #[cold]
+    fn is_repeated(&self, name: &str) -> bool {
+        if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            self.seen.contains(&name.to_ascii_lowercase())
+        } else {
+            self.seen.contains(name)
+        }
     }
 
     /// At the `>`.
@@ -610,6 +656,10 @@ impl<S: Receiver> Tokenizer<S> {
                     }
                     if self.attributes.len() >= self.max_attributes {
                         self.dropped = true;
+                        continue;
+                    }
+                    if self.attributes.len() > FEW_ATTRIBUTES && self.is_repeated(name) {
+                        self.duplicates = true;
                         continue;
                     }
                     let name = self.lowercase_name(name)?;

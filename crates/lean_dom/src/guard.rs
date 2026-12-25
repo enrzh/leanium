@@ -220,7 +220,9 @@ impl Guard {
     fn start_tag(&self, tag: &Tag, line: u64) {
         let attrs = tag.attrs.len() as u64;
         if attrs > 16 {
-            // The tokenizer compared each attribute with all before it.
+            // The names can be such that they are all in one chain of the table
+            // in which `html5ever` keeps them; then each was compared with all
+            // before it.
             self.charge(attrs * attrs / 8);
         }
         match self.until_check.get() {

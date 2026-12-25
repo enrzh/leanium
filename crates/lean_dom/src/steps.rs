@@ -17,7 +17,7 @@ pub(crate) fn add(_steps: usize) {
 #[cfg(test)]
 mod tests {
     use super::STEPS;
-    use crate::{parse_xml_text, Document, NodeId, ParseLimits};
+    use crate::{parse_html, parse_xml_text, Document, NodeId, ParseLimits};
 
     /// How many steps `f` makes.
     fn steps<T>(f: impl FnOnce() -> T) -> (usize, T) {
@@ -69,6 +69,28 @@ mod tests {
             for n in [parsed, cloned, imported] {
                 assert!(n < 100_000, "{prefix}: {n}");
             }
+        }
+    }
+
+    #[test]
+    fn repeated_attributes_are_not_compared_with_all_others() {
+        // The first is read in one go, the second in pieces.
+        for (distinct, repeated) in [(40, 1_000), (4_095, 100_000)] {
+            let all: String = (0..distinct).map(|i| format!(" a{i}={i}")).collect();
+            let again = format!(" a{0}=x A{0}=x a1", distinct - 1).repeat(repeated / 2);
+            // What is known of the names of one tag is not for the next.
+            let html = format!("<!DOCTYPE html><b{all}{again} b=y></b><i{all} b=z></i><u b=1 b=2></u>");
+            let (n, doc) = steps(|| parse_html(html.as_bytes(), None));
+            assert!(!doc.parse_report().attributes_dropped);
+            let [b, i, u] = ["b", "i", "u"].map(|tag| first(&doc, tag));
+            for (id, last) in [(b, "y"), (i, "z")] {
+                let values: Vec<&str> = doc.attrs(id).map(|a| a.value).collect();
+                assert_eq!((values.len(), values[1]), (distinct + 1, "1"));
+                assert_eq!(values[distinct - 1..], [&*(distinct - 1).to_string(), last]);
+            }
+            assert_eq!(doc.attr_by_name(u, "b"), Some("1"));
+            // About 500 for the first attributes of each tag.
+            assert!(n < 5_000, "{distinct}: {n}");
         }
     }
 
