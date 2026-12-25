@@ -43,7 +43,7 @@ use crate::images::{self, ahead, has_lazy};
 use crate::media::PageMedia;
 use crate::script_host::{too_deep, LayoutCost, Need, Services, ShellHost};
 use crate::security::{
-    element_nonce, CspUse, Destination, PageSecurity, SubresourceRequest, SubresourceResponse, Tainting,
+    element_nonce, CspUse, Destination, PageSecurity, RequestMode, SubresourceRequest, SubresourceResponse, Tainting,
 };
 
 /// The parser and the requests of the document itself.
