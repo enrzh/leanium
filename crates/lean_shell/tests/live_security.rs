@@ -2746,3 +2746,44 @@ fn pictures_of_scripts_follow_the_rules() {
     of("http://a.test/silent.svg");
     assert!(!seen.iter().any(|r| r.url.contains("c.test") || r.url.ends_with("/n.svg") || r.url.ends_with("/loud.svg")), "{seen:?}");
 }
+
+/// A policy that script adds is for all that is asked for afterwards, by
+/// whatever way; what was here before stays. Without it, all of that comes.
+#[test]
+fn a_later_policy_blocks_every_way_to_a_picture() {
+    const WAYS: [&str; 9] = ["attribute", "changed", "markup", "new", "off", "picture", "set", "source", "written"];
+    let page = "<div id=d><img id=first src=/first.svg><img id=changed src=/first.svg><img id=set><picture><source id=source><img id=inner src=/first.svg></picture></div><script>
+        const heard = [];
+        const hear = (name, i) => { i.onload = () => heard.push(name + ' loaded'); i.onerror = () => heard.push(name + ' failed'); return i };
+        const all = () => {
+          hear('changed', changed).src = '/changed.svg';
+          hear('set', set).srcset = '/set.svg 1x';
+          hear('source', inner); source.srcset = '/source.svg';
+          hear('new', new Image).src = '/new.svg';
+          hear('attribute', document.createElement('img')).setAttribute('src', '/attribute.svg');
+          const off = document.createElement('div');
+          off.innerHTML = '<img src=/off.svg>'; hear('off', off.firstChild);
+          d.insertAdjacentHTML('beforeend', '<img src=/markup.svg><picture><source srcset=/picture.svg><img src=/first.svg></picture>');
+          hear('markup', d.children[4]); hear('picture', d.lastChild.lastChild);
+          const written = hear('written', new Image); written.srcset = '/written.svg 2x, /written.svg 1x';
+        };
+        const forbid = () => { const m = document.createElement('meta'); m.httpEquiv = 'content-security-policy'; m.content = \"img-src 'none'\"; document.head.append(m) };
+        </script>";
+    let w = world(move |r| match r.url.as_str() {
+        "http://a.test/" => html("", page),
+        _ => (200, "content-type: image/svg+xml".into(), "<svg xmlns='http://www.w3.org/2000/svg' width='6' height='6'/>".into()),
+    });
+    for (forbid, what) in [(false, "loaded"), (true, "failed")] {
+        visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+            p.until("first.naturalWidth", "6");
+            w.outside.take();
+            p.eval(if forbid { "forbid(); all(); 0" } else { "all(); 0" });
+            p.until("heard.sort().join()", &WAYS.map(|n| format!("{n} {what}")).join(","));
+            let mut asked = w.outside.urls();
+            asked.dedup();
+            let want = if forbid { Vec::new() } else { WAYS.map(|n| format!("GET http://a.test/{n}.svg")).to_vec() };
+            assert_eq!(asked, want);
+            assert_eq!(p.eval("first.naturalWidth + ' ' + first.complete"), "6 true");
+        });
+    }
+}
