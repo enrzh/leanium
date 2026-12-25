@@ -139,6 +139,7 @@ impl Far {
                 self.changed.insert(number);
             }
         }
+        self.marked = true;
         // They move with it.
         let inner: Vec<u32> = self.frames.iter().filter(|(_, f)| f.depth > 1).map(|(n, _)| *n).collect();
         self.changed.extend(inner);
@@ -160,9 +161,11 @@ impl Far {
         if let Some(frame) = self.frames.get_mut(&number) {
             frame.open = false;
             frame.inner.clear();
+            frame.marks = Overlay::default();
             frame.recent.clear();
         }
         self.moved = true;
+        self.marked = true;
     }
 
     // ----- who is where -----

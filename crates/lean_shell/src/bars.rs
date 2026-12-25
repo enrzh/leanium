@@ -52,14 +52,15 @@ impl Bar {
     }
 
     /// The same bar elsewhere.
-    pub(crate) fn moved(mut self, dx: f32, dy: f32) -> Bar {
+    pub fn moved(mut self, dx: f32, dy: f32) -> Bar {
         for r in [&mut self.shape.area, &mut self.clip] {
             (r.x, r.y) = (r.x + dx, r.y + dy);
         }
         self
     }
 
-    pub(crate) fn clipped(mut self, to: &Rect) -> Bar {
+    /// The same, seen no further than `to`.
+    pub fn clipped(mut self, to: &Rect) -> Bar {
         self.clip = common(&self.clip, to);
         self
     }

@@ -309,7 +309,7 @@ impl Remote<'_> {
                     self.overlay.found.clear();
                     self.overlay.found_now.clear();
                 }
-                return Ok(Some(PageEvent::Overlay(self.overlay.clone())));
+                return Ok(Some(PageEvent::Overlay(self.marks())));
             }
             // A count of nothing also ends a search.
             Favor::Found { count, more, at } if self.finding || count == 0 => {

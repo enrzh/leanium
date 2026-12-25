@@ -17,6 +17,8 @@ use lean_paint::{DisplayList, Point, RasterAssets};
 
 use super::child::{self, Around, Birth};
 use super::{Embedding, Group, Inline, Letter, Mailbox, News, Order, Seat, Step, Target, MAX_HEAP, MAX_IMAGES, TOP};
+use crate::bars::Bar;
+use crate::controls::PlayerControls;
 use crate::options::Viewport;
 use crate::script_host::Bell;
 use crate::security::Origin;
@@ -232,6 +234,16 @@ impl FarPage {
             out.push(FarNews::Word(Word::State(state)));
         }
         out
+    }
+
+    /// The scrollbars that are drawn over it, relative to it.
+    pub fn bars(&self) -> Vec<Bar> {
+        self.mail.bars()
+    }
+
+    /// The same for the controls of players.
+    pub fn players(&self) -> Vec<PlayerControls> {
+        self.mail.players()
     }
 
     /// Takes the picture that waits: the commands, and the point of them that is at

@@ -16,6 +16,7 @@ use lean_js::BlobData;
 use lean_style::Url;
 
 use crate::bars::Bar;
+use crate::controls::PlayerControls;
 use crate::download::Save;
 use crate::options::Viewport;
 use crate::security::{Embedding, PageSecurity};
@@ -172,6 +173,7 @@ struct Box_ {
     status: Status,
     news: Vec<News>,
     bars: Vec<Bar>,
+    players: Vec<PlayerControls>,
     /// See [`Mailbox::places`].
     places: Vec<(u32, [f32; 4])>,
     picture: Option<Picture>,
@@ -343,6 +345,11 @@ impl Mailbox {
     /// The scrollbars in the frame, relative to it.
     pub fn bars(&self) -> Vec<Bar> {
         self.lock().bars.clone()
+    }
+
+    /// The controls of players in the frame, relative to it.
+    pub fn players(&self) -> Vec<PlayerControls> {
+        self.lock().players.clone()
     }
 
     /// Where the far frames in it are, relative to it, by the numbers of the browser.
@@ -572,6 +579,12 @@ impl Mailbox {
     pub fn set_bars(&self, bars: Vec<Bar>) {
         if self.lock().bars != bars {
             self.tell(|s| s.bars = bars);
+        }
+    }
+
+    pub fn set_players(&self, players: Vec<PlayerControls>) {
+        if self.lock().players != players {
+            self.tell(|s| s.players = players);
         }
     }
 

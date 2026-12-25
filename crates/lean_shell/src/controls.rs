@@ -113,6 +113,19 @@ impl PlayerControls {
         Playing { playing, at, duration, volume }
     }
 
+    /// The same elsewhere.
+    pub fn moved(mut self, dx: f32, dy: f32) -> PlayerControls {
+        (self.rect.x, self.rect.y) = (self.rect.x + dx, self.rect.y + dy);
+        self
+    }
+
+    /// Whether all of the bar is in `area`. Nothing cuts it where a frame ends, so it is
+    /// not drawn there else.
+    pub fn is_within(&self, area: &Rect) -> bool {
+        let bar = self.places().bar;
+        bar.x >= area.x && bar.y >= area.y && bar.right() <= area.right() && bar.bottom() <= area.bottom()
+    }
+
     fn places(&self) -> Places {
         let r = self.rect;
         let height = r.height.min(BAR);

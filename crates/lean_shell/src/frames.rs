@@ -65,6 +65,7 @@ use windows::Desk;
 
 use crate::bars::Bar;
 use crate::canvas::Canvases;
+use crate::controls::PlayerControls;
 use crate::options::Viewport;
 use crate::engine::Js;
 use crate::script_host::{Bell, Services};
@@ -898,6 +899,12 @@ impl Frames {
     pub fn bars(&self) -> Vec<(NodeId, Vec<Bar>)> {
         let of = |f: &Frame| f.mail.as_ref().filter(|_| f.shown).map(|m| (f.node, m.bars()));
         self.list.iter().filter_map(of).filter(|b| !b.1.is_empty()).collect()
+    }
+
+    /// The controls of players seen in frames.
+    pub fn players(&self) -> Vec<(NodeId, Vec<PlayerControls>)> {
+        let of = |f: &Frame| f.mail.as_ref().filter(|_| f.shown).map(|m| (f.node, m.players()));
+        self.list.iter().filter_map(of).filter(|p| !p.1.is_empty()).collect()
     }
 
     pub fn order(&self, node: NodeId, order: Order) {

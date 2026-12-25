@@ -13,15 +13,18 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Instant;
 
-use lean_ipc::favor::{Deed, Favor, Saved, MAX_SAVED};
+use lean_ipc::favor::{Deed, Favor, Marks, Saved, MAX_SAVED};
 use lean_ipc::far_frame::{Opened, State, Word, MAX_CHUNK, MAX_FRAMES, MAX_PIXELS};
 use lean_ipc::still::{Down, Up, Window, MAX_DOCUMENT};
 use lean_net::Client;
 use lean_paint::{Color, DeviceRect, DisplayList, Rasterizer};
+use lean_shell::bars::Bar;
+use lean_shell::controls::PlayerControls;
 use lean_shell::dialogs::Dialogs;
 use lean_shell::far::{FarNews, FarPage, FarPicture};
-use lean_shell::session::{SessionOptions, Update};
+use lean_shell::session::{Overlay, SessionOptions, Update};
 
 use crate::favors::{self, File, Outgoing};
 use crate::hand;
@@ -119,6 +122,9 @@ struct Room {
     /// The last state that the page has told, and what the browser knows.
     state: State,
     told: Option<State>,
+    /// What was sent last of what is drawn over the frame.
+    bars: Vec<Bar>,
+    players: Vec<PlayerControls>,
 }
 
 /// All frames that this process shows, by the numbers that the browser gave them.
@@ -161,7 +167,7 @@ impl Rooms {
                 }
                 let window = opened.window;
                 let state = State { busy: true, ..State::default() };
-                let room = Room { opening: Some((*opened, Vec::new())), early: Vec::new(), page: None, window, awaiting: false, state, told: None };
+                let room = Room { opening: Some((*opened, Vec::new())), early: Vec::new(), page: None, window, awaiting: false, state, told: None, bars: Vec::new(), players: Vec::new() };
                 self.all.insert(number, room);
                 self.begin(number)
             }
@@ -243,6 +249,13 @@ impl Rooms {
                             }
                         }
                     }
+                }
+                let (bars, players) = (page.bars(), page.players());
+                if bars != room.bars || players != room.players {
+                    let marks = favors::marks(&Overlay { players: players.clone(), ..Overlay::default() });
+                    let marks = Marks { bars: favors::bars(&bars, Instant::now()), ..marks };
+                    (self.send)(u64::from(number), Up::Favor(Favor::Marks(marks)))?;
+                    (room.bars, room.players) = (bars, players);
                 }
                 if !room.awaiting {
                     if let Some(picture) = page.picture() {

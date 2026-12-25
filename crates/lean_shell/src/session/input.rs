@@ -1692,6 +1692,7 @@ impl PageSession<'_> {
         states
             .into_iter()
             .filter_map(|(node, state)| self.controls_of(node, state))
+            .chain(self.frame_players())
             .collect()
     }
 

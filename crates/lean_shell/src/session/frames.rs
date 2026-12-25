@@ -15,6 +15,7 @@ use super::{
 };
 use crate::frames::Goal;
 use crate::bars::Bar;
+use crate::controls::PlayerControls;
 use crate::frames::{Asker, News, Order, Place, Status, Step, Whom, TOP};
 use crate::options::Viewport;
 
@@ -33,6 +34,20 @@ impl PageSession<'_> {
     /// The scrollbars seen in frames, relative to those.
     pub(super) fn frame_bars(&self) -> Vec<(NodeId, Vec<Bar>)> {
         self.services.borrow().frames.bars()
+    }
+
+    /// The controls of players in frames, where they are in this document.
+    pub(super) fn frame_players(&self) -> Vec<PlayerControls> {
+        let all = self.services.borrow().frames.players();
+        let scroll = self.view.borrow().scroll;
+        let place = |(node, players): (NodeId, Vec<PlayerControls>)| {
+            let area = self.frame_area(node)?;
+            let fixed = self.rect_of(node).is_some_and(|r| r.1);
+            // `area` is where the frame is in the window.
+            let (dx, dy) = if fixed { (0.0, 0.0) } else { scroll };
+            Some(players.into_iter().map(move |p| PlayerControls { fixed, ..p.moved(area.x + dx, area.y + dy) }))
+        };
+        all.into_iter().filter_map(place).flatten().collect()
     }
 
     pub(super) fn order(&self, node: NodeId, order: Order) {

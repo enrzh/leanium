@@ -16,8 +16,8 @@
 //! Boxes that scroll have their rows painted again for each step, as there are no
 //! layers here. Their scrollbars and the controls of players come with the marks
 //! (`lean_ipc::favor::Marks`) and the window draws them; what the pointer does to
-//! them is up to the page process, as in a page here. In frames, of whatever site,
-//! the controls of players are not drawn, here as there.
+//! them is up to the page process, as in a page here. The same goes for
+//! frames, of whatever site; controls that are only partly in the frame are not drawn.
 //!
 //! What a frame asks of the user goes by the record of its own document: dialogs,
 //! what it saves, forms with files. A document in the page with an origin like no
@@ -38,9 +38,7 @@
 //! * be turned or scaled by the page: it is drawn where its box is;
 //! * show what the page has painted behind it: where its document paints nothing, there
 //!   is the color of the page;
-//! * show scrollbars: those of a frame are not in its picture, and the marks that
-//!   the window draws come from the page alone. They can still be dragged;
-//! * take files, have something saved, or fill the screen;
+//! * fill the screen, or send a form with files to another page;
 //! * be searched, or printed with the page;
 //! * go back in its own history to a document of another site, and lead other
 //!   frames of the page than itself elsewhere.
@@ -533,7 +531,7 @@ impl Remote<'_> {
             url: self.url.clone(),
             title: laid.title.clone(),
             anchor: None,
-            overlay: self.overlay.clone(),
+            overlay: self.marks(),
             failed: false,
             time,
         })))

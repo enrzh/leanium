@@ -10,6 +10,7 @@ use lean_paint::{Color, Point, RasterAssets, Rect};
 
 use super::{Inline, Mailbox, News, Order, Picture, Seat, Status, Step, Target, Wish, ACTIVATION};
 use crate::bars::Bar;
+use crate::controls::PlayerControls;
 use crate::download::{Offer, Save};
 use crate::engine::Js;
 use crate::options::Viewport;
@@ -921,7 +922,12 @@ impl Page {
         let (dx, dy) = self.session.scroll();
         let still = |b: Bar| if b.fixed { b } else { b.moved(-dx, -dy) };
         let bars = std::mem::take(&mut overlay.bars).into_iter().map(still).collect();
+        // These the same, which would else be painted again as the time goes on.
+        let area = Rect::new(0.0, 0.0, self.session.viewport().width, self.session.viewport().height);
+        let still = |p: PlayerControls| if p.fixed { PlayerControls { fixed: false, ..p } } else { p.moved(-dx, -dy) };
+        let players = std::mem::take(&mut overlay.players).into_iter().map(still).filter(|p| p.is_within(&area)).collect();
         self.paint_with(overlay, has_far);
+        self.mail.set_players(players);
         // After the picture, so that both are seen at once.
         self.mail.set_bars(bars);
     }

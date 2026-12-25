@@ -183,6 +183,8 @@ struct Frame {
     copies: bool,
     pressed: Option<Instant>,
     hover: Option<Update>,
+    /// The scrollbars and players in it, relative to it.
+    marks: Overlay,
 }
 
 impl Frame {
@@ -239,6 +241,8 @@ pub(super) struct Far {
     unused: Vec<(u64, Update)>,
     /// Frames that look different.
     changed: BTreeSet<u32>,
+    /// What is drawn over them is not told yet.
+    marked: bool,
     /// The color below all of the page.
     pub(super) ground: [u8; 3],
 }
@@ -278,6 +282,7 @@ impl Far {
             out: Vec::new(),
             unused: Vec::new(),
             changed: BTreeSet::new(),
+            marked: false,
             ground: [255; 3],
         }
     }
@@ -352,6 +357,7 @@ impl Far {
             told: Vec::new(),
             inner: Vec::new(),
             told_inner: Vec::new(),
+            marks: Overlay::default(),
             recent: VecDeque::new(),
             keys: VecDeque::new(),
             copies: false,
@@ -1024,10 +1030,20 @@ impl Remote<'_> {
                 post.send(PageEvent::Update(about, update));
             }
         }
+        if std::mem::take(&mut self.far.marked) {
+            post.send(PageEvent::Overlay(self.marks()));
+        }
         if self.compose_again() {
             self.scene.announce();
             (post.waker)();
         }
+    }
+
+    /// What is drawn over the page and its frames.
+    pub(super) fn marks(&self) -> Overlay {
+        let mut all = self.overlay.clone();
+        self.far.mark(&mut all);
+        all
     }
 
     /// Puts the frames that look different into the rows that show them.

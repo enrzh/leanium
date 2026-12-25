@@ -439,3 +439,25 @@ fn a_far_frame_asks_only_after_a_click_in_it() {
     t.titled("boxed false");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+const MARKED: Pages = &[
+    ("/", "", "<title>-</title><iframe src='FAR/long' width=300 height=200></iframe><iframe src='/long' width=200 height=200></iframe>"),
+    ("/long", "", "<body style='background:#fff'><video controls style='position:absolute;left:0;top:100px;width:200px;height:80px'></video><div style='height:2000px'>"),
+];
+
+#[test]
+fn the_window_draws_scrollbars_and_players_in_frames() {
+    let mut t = Bench::open(MARKED);
+    let right = t.eval("document.querySelectorAll('iframe')[1].getBoundingClientRect().left").parse::<f32>().unwrap() as u32;
+    // The bar of the controls, over white.
+    t.colored((2, 150), 0x33_3333);
+    t.colored((right + 2, 150), 0x33_3333);
+    t.colored((290, 60), 0xff_ffff);
+    t.b.pointer_moved(250.0, 50.0 + HEIGHT);
+    t.step();
+    t.b.scroll_pixels(0.0, 40.0, Instant::now());
+    // It moves with the frame, and the end of that has a scrollbar.
+    t.colored((2, 110), 0x33_3333);
+    let seen = |t: &mut Bench| (0..200).flat_map(|y| (286..300).map(move |x| (x, y))).any(|(x, y)| t.pixels[((y + HEIGHT as u32) * SIZE.0 + x) as usize] & 0xff_ffff != 0xff_ffff);
+    t.until("the scrollbar", seen);
+}
