@@ -32,6 +32,7 @@ pub(crate) mod forms;
 mod frames;
 mod freeze;
 mod glide;
+mod print;
 mod icon;
 mod hit;
 mod input;
@@ -352,6 +353,8 @@ pub enum Command {
         /// The one before.
         back: bool,
     },
+    /// "Save as PDF". The file comes as [`Update::Save`].
+    Print,
     /// The tab is about to leave the page: `beforeunload`. The answer is
     /// [`Update::Leave`].
     Leave,
@@ -1111,6 +1114,8 @@ pub struct PageSession<'a> {
     exit: Option<bool>,
     /// The user has pressed something in the page at some time.
     used: bool,
+    /// The click or key press that `print()` has answered last.
+    printed: Option<Instant>,
     /// What a test wants to do. Only [`driver`] has a list here, which gives the
     /// page `leaniumTestInput`: its scripts can then do all that its user can.
     inputs: Option<Vec<driver::Input>>,
@@ -1298,6 +1303,7 @@ impl<'a> PageSession<'a> {
             parked: false,
             exit: None,
             used: false,
+            printed: None,
             inputs: None,
         })
     }
@@ -2177,6 +2183,7 @@ impl<'a> PageSession<'a> {
                 let all = self.text();
                 self.updates.push(Update::Contains(all.contains(&text)));
             }
+            Command::Print => self.print(Some(now)),
             Command::Leave => {
                 let stays = self.asks_to_stay();
                 self.updates.push(Update::Leave(!stays));
@@ -2357,6 +2364,14 @@ impl<'a> PageSession<'a> {
         let number = |i: usize| m.args.get(i).and_then(|a| a.parse::<f64>().ok()).unwrap_or(0.0);
         let node = m.nodes.first().copied();
         match m.kind.as_str() {
+            // `print()`: once for each click or key press.
+            "print" => {
+                let touched = self.services.borrow().touched.filter(|t| t.elapsed() < Duration::from_secs(2));
+                if touched.is_some() && touched != self.printed && !self.sandboxed("allow-modals") {
+                    self.printed = touched;
+                    self.print(touched);
+                }
+            }
             "focus" => self.focus_moved(node),
             "activate" => {
                 if let Some(n) = node {

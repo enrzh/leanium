@@ -25,6 +25,9 @@
   const getter = (target, key, get, set) =>
     defineProperty(target, key, { __proto__: null, get, set, configurable: true, enumerable: true });
 
+  // What the browser does with it: the page as a PDF file.
+  method(window, 'print', function print() { tellHost('print'); });
+
   // ----- events -----
 
   const targets = window.EventTarget.prototype;

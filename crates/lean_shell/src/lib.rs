@@ -48,6 +48,7 @@ mod media;
 mod options;
 mod page;
 mod past;
+mod pdf;
 mod pictures;
 mod pipeline;
 mod places;

@@ -1863,6 +1863,13 @@ impl Browser {
         self.save(Save::Fetch(Navigation { url, download: Some(String::new()), touched: Some(now), ..Navigation::default() }));
     }
 
+    /// Has the page in front saved as a PDF file.
+    fn print_page(&mut self) {
+        if let Some(s) = self.shown() {
+            s.page.send(Command::Print);
+        }
+    }
+
     /// What of the toolbar is at a point.
     fn zone_at(&self, x: f32, y: f32) -> Option<Zone> {
         if self.fullscreen().is_some() {
@@ -3302,6 +3309,7 @@ impl Browser {
                 "w" => return Some(self.close_tab(self.active, now)),
                 "r" => self.reload(mods.shift, now),
                 "s" => self.save_page(now),
+                "p" => self.print_page(),
                 "j" => self.toggle_list(),
                 "[" => self.traverse(-1, now),
                 "]" => self.traverse(1, now),
