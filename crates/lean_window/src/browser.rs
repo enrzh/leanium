@@ -46,6 +46,7 @@ use crate::ui::{self, Toolbar, Zone};
 use crate::urlbar::{interpret, LineEdit, Motion};
 
 mod dialogs;
+mod leave;
 
 /// After this long without movement, tiles outside the view are dropped.
 const TIDY_DELAY: Duration = Duration::from_secs(2);
@@ -302,6 +303,10 @@ struct Tab {
     used: Option<Instant>,
     /// It was asked for memory and has not given any; until then it is left alone.
     held: Option<Instant>,
+    /// Its page is asked whether it may be left.
+    leaving: Option<leave::Leaving>,
+    /// That has been answered; what follows does not ask again.
+    released: bool,
 }
 
 impl Tab {
@@ -1112,6 +1117,7 @@ impl Browser {
             Some(self.tend_at),
             self.keeper.as_ref().and_then(Keeper::wake_at),
             self.user.notice().map(|n| n.1),
+            self.leave_at(),
         ]
         .into_iter()
         .flatten()
@@ -1448,6 +1454,9 @@ impl Browser {
         if index >= self.tabs.len() {
             return true;
         }
+        if self.holds_back(index, now, || leave::After::Close) {
+            return true;
+        }
         if index == self.active {
             self.leave_fullscreen();
             self.tiles.clear();
@@ -1482,6 +1491,9 @@ impl Browser {
     }
 
     fn load(&mut self, index: usize, to: Navigation, kind: Kind, now: Instant) {
+        if self.holds_back(index, now, || leave::After::Load(Box::new(to.clone()), kind)) {
+            return;
+        }
         if index == self.active {
             self.leave_fullscreen();
         }
@@ -1921,6 +1933,7 @@ impl Browser {
 
     fn advance(&mut self, now: Instant) {
         self.hand_files();
+        self.leave_the_silent(now);
         if self.full.is_some() && self.fullscreen().is_none() {
             // Its page is gone.
             self.leave_fullscreen();
@@ -2186,7 +2199,10 @@ impl Browser {
                 }
             }
             PageEvent::Update(command, update) => self.on_update(index, from_loading, command, update, now),
-            PageEvent::Dialog(question) => self.on_dialog(index, id, *question),
+            PageEvent::Dialog(question) => {
+                self.on_dialog(index, id, *question);
+                self.leave_waits(index, now);
+            }
             PageEvent::LinkRect(r) => self.found_link = Some(r),
             PageEvent::Frozen(frozen) if !active && !from_loading => {
                 t.frozen = frozen;
@@ -2259,6 +2275,9 @@ impl Browser {
                 }
             }
             Update::Save(what) => self.save(what),
+            // A page that is asked whether it may be left does not choose
+            // where to.
+            Update::Navigate { .. } | Update::Reload(_) | Update::Travel(_) if !from_loading && t.leaving.is_some() => {}
             Update::Navigate { to, new_tab: true, .. } => {
                 // A page that nobody has touched opens no tabs.
                 let touched = t.shown.as_mut().filter(|_| !from_loading).and_then(|s| s.touched.take());
@@ -2378,6 +2397,7 @@ impl Browser {
                 }
             }
             Update::Contains(yes) => self.contains = Some(yes),
+            Update::Leave(leave) if !from_loading => self.on_leave(index, leave, now),
             _ => {}
         }
     }

@@ -511,7 +511,11 @@
     if (target === window && event.type === 'error' && typeof event.message === 'string') {
       const { message, filename, lineno, colno, error } = event;
       if (apply(value, target, [message, filename, lineno, colno, error]) === true) event.preventDefault();
-    } else if (apply(value, target, [event]) === false) event.preventDefault();
+    } else {
+      const result = apply(value, target, [event]);
+      // What `onbeforeunload` returns is the reason to stay.
+      if (event.type === 'beforeunload' ? result !== undefined && result !== null : result === false) event.preventDefault();
+    }
   };
 
   // How many listeners have thrown.

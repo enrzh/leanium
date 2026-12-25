@@ -86,6 +86,7 @@ use crate::canvas::SharedCanvases;
 use crate::images::{self, asset_fetcher, font_job, image_job, Asset, AssetFetcher, Body};
 use crate::incremental::{for_layout, Look, MANY_CHANGES};
 use crate::codestore::SiteCode;
+use crate::dialogs::DialogKind;
 use crate::options::{Budget, LoadOptions, Viewport};
 use crate::page::{PageError, PendingFont, ResourceError};
 use crate::pictures;
@@ -351,6 +352,9 @@ pub enum Command {
         /// The one before.
         back: bool,
     },
+    /// The tab is about to leave the page: `beforeunload`. The answer is
+    /// [`Update::Leave`].
+    Leave,
     /// Asks whether the visible text contains this: [`Update::Contains`].
     Contains(String),
 }
@@ -434,6 +438,8 @@ pub enum Update {
     Found(Found),
     /// The answer to [`Command::Contains`].
     Contains(bool),
+    /// The answer to [`Command::Leave`]: whether the page may be left.
+    Leave(bool),
 }
 
 /// Input that a page listens to.
@@ -447,6 +453,8 @@ pub struct Listens {
     pub blocking_wheel: bool,
     /// A text field has the focus.
     pub editing: bool,
+    /// Scripts listen to `beforeunload`.
+    pub unload: bool,
 }
 
 /// Bytes a live page holds.
@@ -1101,6 +1109,8 @@ pub struct PageSession<'a> {
     parked: bool,
     /// Tab has led out of the frame that it is in, and whether backwards.
     exit: Option<bool>,
+    /// The user has pressed something in the page at some time.
+    used: bool,
     /// What a test wants to do. Only [`driver`] has a list here, which gives the
     /// page `leaniumTestInput`: its scripts can then do all that its user can.
     inputs: Option<Vec<driver::Input>>,
@@ -1287,6 +1297,7 @@ impl<'a> PageSession<'a> {
             observed: (0, (0.0, 0.0)),
             parked: false,
             exit: None,
+            used: false,
             inputs: None,
         })
     }
@@ -2121,6 +2132,7 @@ impl<'a> PageSession<'a> {
         }
         if command.is_activation() {
             self.passage = None;
+            self.used = true;
             self.touch(now);
         }
         match command {
@@ -2164,6 +2176,10 @@ impl<'a> PageSession<'a> {
                 self.refresh_now();
                 let all = self.text();
                 self.updates.push(Update::Contains(all.contains(&text)));
+            }
+            Command::Leave => {
+                let stays = self.asks_to_stay();
+                self.updates.push(Update::Leave(!stays));
             }
         }
         if self.frozen && !self.frost.is_asleep() {
@@ -2428,7 +2444,26 @@ impl<'a> PageSession<'a> {
             blocking_wheel: blocks("wheel") || blocks("mousewheel") || self.input.over_scroller,
             editing: self.input.edit.is_some()
                 || self.input.focus.and_then(|f| self.frame(f)).is_some_and(|s| s.editing),
+            unload: self.heard(&["beforeunload"]),
         }
+    }
+
+    /// Fires `beforeunload`, and if the page minds, asks the user. Returns
+    /// whether the user stays. A page that nobody has used is not heard.
+    fn asks_to_stay(&mut self) -> bool {
+        if !self.used || !self.heard(&["beforeunload"]) || !self.options.load.dialogs.would_ask() {
+            return false;
+        }
+        let (Engine::Live(l), Some(b)) = (&mut self.engine, &self.bridge) else { return false };
+        let minds = l.eval(&format!("{}.unloading()", b.name)).is_ok_and(|v| v.to_string() == "true");
+        self.after_script();
+        if !minds {
+            return false;
+        }
+        let origin = crate::dialogs::named(self.security.origin());
+        let question = "Leave this page? Changes that you have made may not be saved.";
+        // Time the user takes is not that of a script, and none runs.
+        self.options.load.dialogs.ask(DialogKind::Confirm, question, "", origin).is_none()
     }
 
     fn update_listens(&mut self) {

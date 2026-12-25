@@ -171,6 +171,13 @@
       });
     },
     seen(on) { visible = on; },
+    // Asks whether the page wants to hold the user back.
+    unloading() {
+      const event = new Event('beforeunload', { cancelable: true });
+      defineProperty(event, 'returnValue', { __proto__: null, value: '', writable: true });
+      apply(send, window, [event]);
+      return event.defaultPrevented || event.returnValue !== '';
+    },
     leave() {
       const event = new Event('pagehide');
       defineProperty(event, 'persisted', { __proto__: null, value: false });
