@@ -1,0 +1,427 @@
+//! Tests of anchor positioning.
+
+use lean_style::StyleChange;
+
+use crate::boxes::{Kind, NONE};
+use crate::random::{random_html, Live, Random, PROPS};
+use crate::tests::{page, survives, Page};
+use crate::Updated;
+
+#[track_caller]
+fn at(p: &Page, id: &str, want: [f32; 4]) {
+    let r = p.rect(id);
+    let got = [r.x, r.y, r.width, r.height];
+    let same = got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 0.06);
+    assert!(same, "{id}: got {got:?}, want {want:?}");
+}
+
+/// An anchor `a` of 40 x 20 at 100, 100 in a box of 400 x 300 with more style,
+/// and `b` of 10 x 10 in there.
+fn two(around: &str, own: &str) -> Page {
+    page(&format!(
+        "<div style='position:relative;width:400px;height:300px;{around}'>\
+         <div id=a style='anchor-name:--a;position:absolute;left:100px;top:100px;\
+         width:40px;height:20px'></div>\
+         <div id=b style='position-anchor:--a;position:absolute;width:10px;height:10px;{own}'>\
+         </div></div>"
+    ))
+}
+
+#[test]
+fn sides_of_anchors() {
+    for (own, want) in [
+        (
+            "left:anchor(--a right);top:anchor(--a bottom)",
+            [140.0, 120.0],
+        ),
+        ("left:anchor(right);top:anchor(top)", [140.0, 100.0]),
+        (
+            "right:anchor(--a left);bottom:anchor(--a top)",
+            [90.0, 90.0],
+        ),
+        ("left:anchor(inside);top:anchor(outside)", [100.0, 120.0]),
+        ("left:anchor(start);top:anchor(end)", [100.0, 120.0]),
+        ("left:anchor(25%);top:anchor(center)", [110.0, 110.0]),
+        (
+            "left:calc(anchor(right) + 5px);top:anchor(150%)",
+            [145.0, 130.0],
+        ),
+        // Another axis, and other anchors.
+        ("left:anchor(top, 7px);top:anchor(--b top, 8px)", [7.0, 8.0]),
+        (
+            "left:3px;top:4px;margin-left:anchor-size(width)",
+            [43.0, 4.0],
+        ),
+    ] {
+        let p = two("", own);
+        at(&p, "a", [100.0, 100.0, 40.0, 20.0]);
+        at(&p, "b", [want[0], want[1], 10.0, 10.0]);
+    }
+    let p = two("direction:rtl", "left:anchor(start);top:anchor(top)");
+    at(&p, "b", [140.0, 100.0, 10.0, 10.0]);
+    let p = two("direction:rtl", "left:anchor(25%);top:anchor(top)");
+    at(&p, "b", [130.0, 100.0, 10.0, 10.0]);
+    let p = two(
+        "",
+        "width:anchor-size(--a height);height:calc(anchor-size(width) * 2);\
+         max-height:anchor-size(--none);left:0;top:0",
+    );
+    at(&p, "b", [0.0, 0.0, 20.0, 80.0]);
+
+    // In the flow, in a box with a border.
+    let p = page(
+        "<div style='position:relative;border:5px solid;width:400px;height:300px'>\
+         <p style='margin:0;padding-left:30px'><span id=a style='anchor-name:--a;\
+         display:inline-block;width:40px;height:20px'></span></p>\
+         <div id=b style='position:absolute;left:anchor(--a right);top:anchor(--a bottom);\
+         width:1px;height:1px'></div></div>",
+    );
+    let a = p.rect("a");
+    at(&p, "a", [35.0, a.y, 40.0, 20.0]);
+    at(&p, "b", [75.0, a.y + 20.0, 1.0, 1.0]);
+}
+
+#[test]
+fn functions_in_the_flow_have_no_anchor() {
+    let p = page(
+        "<div id=a style='anchor-name:--a;width:40px;height:20px'></div>\
+         <div id=b style='position:relative;left:anchor(--a right, 7px);height:9px;\
+         width:anchor-size(--a width)'></div>\
+         <div id=c style='position:absolute;left:0;top:0;width:1px;height:1px'></div>",
+    );
+    at(&p, "b", [7.0, 20.0, 800.0, 9.0]);
+}
+
+#[test]
+fn which_anchor() {
+    let asks = "position:absolute;left:anchor(--a right, 3px);top:0;width:1px;height:1px";
+    let name = |w: u32| format!("anchor-name:--b,--a;width:{w}px;height:5px");
+    let left = |html: &str| page(html).rect("b").x;
+    // The last one in the flow, even behind the box; never the box itself.
+    let html = format!(
+        "<p style='{}'></p><div id=b style='{asks};anchor-name:--a'></div><p style='{}'></p>",
+        name(10),
+        name(20)
+    );
+    assert_eq!(left(&html), 20.0);
+    // One that is out of the flow has to come first.
+    let html = format!(
+        "<p style='{}'></p><div id=b style='{asks}'></div><p style='{};position:absolute'></p>",
+        name(10),
+        name(20)
+    );
+    assert_eq!(left(&html), 10.0);
+    // Unless what it is in there is in the flow.
+    let html = format!(
+        "<div id=b style='{asks}'></div><div style='position:relative;width:50px'>\
+         <p style='{};position:absolute;left:30px'></p></div>",
+        name(20)
+    );
+    assert_eq!(left(&html), 50.0);
+    // Not outside of the containing block, nor that itself.
+    let html = format!(
+        "<p style='{}'></p><div style='position:relative;{}'><div id=b style='{asks}'></div></div>",
+        name(10),
+        name(20)
+    );
+    assert_eq!(left(&html), 3.0);
+    // Names that end at an element.
+    let part = |id: &str, w: u32| {
+        format!(
+            "<div style='anchor-scope:--a'><p style='{}'></p><div id={id} style='{asks}'></div></div>",
+            name(w)
+        )
+    };
+    let html = part("b", 10) + &part("c", 20) + &format!("<div id=d style='{asks}'></div>");
+    let p = page(&html);
+    assert_eq!(p.rect("b").x, 10.0);
+    assert_eq!(p.rect("c").x, 20.0);
+    assert_eq!(p.rect("d").x, 3.0);
+}
+
+#[test]
+fn chains_of_anchors() {
+    let link = |i: usize, style: &str| {
+        format!(
+            "<div id=b{i} style='position:absolute;top:0;width:10px;height:1px;\
+             anchor-name:--a{i};{style}'></div>"
+        )
+    };
+    let mut html = link(0, "left:0");
+    for i in 1..100 {
+        html += &link(i, &format!("left:anchor(--a{} right, 3px)", i - 1));
+    }
+    let p = page(&html);
+    assert_eq!(p.rect("b1").x, 10.0);
+    assert_eq!(p.rect("b60").x, 600.0);
+    // Those behind too many others are as if there was no anchor.
+    assert_eq!(p.rect("b99").x, 3.0);
+
+    // In a circle only the later one has an anchor.
+    let html = link(1, "left:anchor(--a2 right, 3px)") + &link(2, "left:anchor(--a1 right, 4px)");
+    let p = page(&html);
+    assert_eq!((p.rect("b1").x, p.rect("b2").x), (3.0, 13.0));
+
+    // One inside of another.
+    let p = page(
+        "<div style='anchor-name:--a;width:30px;height:5px'></div>\
+         <div style='position:absolute;left:anchor(--a right);top:0;width:200px;height:50px'>\
+         <div style='anchor-name:--b;width:60px;height:5px'></div>\
+         <div id=b style='position:absolute;left:anchor(--b right);top:0;width:1px;height:1px'>\
+         </div></div>",
+    );
+    at(&p, "b", [90.0, 0.0, 1.0, 1.0]);
+}
+
+#[test]
+fn areas_around_anchors() {
+    for (own, want) in [
+        ("position-area:top", [115.0, 90.0, 10.0, 10.0]),
+        ("position-area:right", [140.0, 105.0, 10.0, 10.0]),
+        ("position-area:bottom right", [140.0, 120.0, 10.0, 10.0]),
+        ("position-area:left span-bottom", [90.0, 100.0, 10.0, 10.0]),
+        ("position-area:left span-top", [90.0, 110.0, 10.0, 10.0]),
+        ("position-area:center", [115.0, 105.0, 10.0, 10.0]),
+        ("position-area:start end", [140.0, 90.0, 10.0, 10.0]),
+        ("position-area:top;bottom:5px", [115.0, 85.0, 10.0, 10.0]),
+        (
+            "position-area:top;justify-self:start",
+            [0.0, 90.0, 10.0, 10.0],
+        ),
+        // Percentages are of the area, and so are the functions.
+        ("position-area:right;width:50%", [140.0, 105.0, 130.0, 10.0]),
+        (
+            "position-area:right;justify-self:stretch;width:auto",
+            [140.0, 105.0, 260.0, 10.0],
+        ),
+        (
+            "position-area:bottom right;left:anchor(right)",
+            [140.0, 120.0, 10.0, 10.0],
+        ),
+        // What does not fit stays in the containing block.
+        (
+            "position-area:right;width:300px",
+            [100.0, 105.0, 300.0, 10.0],
+        ),
+        // Without an anchor it does nothing.
+        (
+            "position-area:right;position-anchor:none",
+            [0.0, 0.0, 10.0, 10.0],
+        ),
+        (
+            "position-area:right;position-anchor:--b",
+            [0.0, 0.0, 10.0, 10.0],
+        ),
+    ] {
+        let p = two("", own);
+        let r = p.rect("b");
+        let got = [r.x, r.y, r.width, r.height];
+        let same = got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 0.06);
+        assert!(same, "{own}: got {got:?}, want {want:?}");
+    }
+    let p = two("direction:rtl", "position-area:start end");
+    at(&p, "b", [90.0, 90.0, 10.0, 10.0]);
+}
+
+#[test]
+fn the_middle_of_anchors() {
+    let p = two("", "justify-self:anchor-center;width:60px;top:0");
+    at(&p, "b", [90.0, 0.0, 60.0, 10.0]);
+    let p = two("", "align-self:anchor-center;height:60px;left:0");
+    at(&p, "b", [0.0, 80.0, 10.0, 60.0]);
+    // It stays in the containing block.
+    let p = two("", "justify-self:anchor-center;width:300px;top:0");
+    at(&p, "b", [0.0, 0.0, 300.0, 10.0]);
+    let p = two(
+        "",
+        "justify-self:anchor-center;position-anchor:none;left:0;right:0;top:0",
+    );
+    at(&p, "b", [195.0, 0.0, 10.0, 10.0]);
+}
+
+#[test]
+fn anchors_with_vertical_lines() {
+    for mode in ["vertical-rl", "vertical-lr", "sideways-lr"] {
+        let around = format!("writing-mode:{mode}");
+        for (own, want) in [
+            ("position-area:top right", [140.0, 90.0, 10.0, 10.0]),
+            ("position-area:bottom", [115.0, 120.0, 10.0, 10.0]),
+            (
+                "left:anchor(right);top:anchor(bottom)",
+                [140.0, 120.0, 10.0, 10.0],
+            ),
+            (
+                "right:anchor(left);bottom:anchor(top)",
+                [90.0, 90.0, 10.0, 10.0],
+            ),
+            (
+                "left:0;top:0;width:anchor-size(width);height:anchor-size(height)",
+                [0.0, 0.0, 40.0, 20.0],
+            ),
+            (
+                "left:0;top:0;width:anchor-size(block);height:anchor-size(inline)",
+                [0.0, 0.0, 40.0, 20.0],
+            ),
+        ] {
+            let p = two(&around, own);
+            at(&p, "a", [100.0, 100.0, 40.0, 20.0]);
+            let r = p.rect("b");
+            let got = [r.x, r.y, r.width, r.height];
+            let same = got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 0.06);
+            assert!(same, "{mode} {own}: got {got:?}, want {want:?}");
+        }
+    }
+    // The first line is on the right, and lines start at the top.
+    let p = two("writing-mode:vertical-rl", "position-area:start end");
+    at(&p, "b", [140.0, 120.0, 10.0, 10.0]);
+}
+
+#[test]
+fn pseudo_elements_and_what_they_belong_to() {
+    let p = page(
+        "<style>#a::before{content:'';position:absolute;position-area:bottom;\
+         width:10px;height:10px}</style>\
+         <div id=a style='position:absolute;left:50px;top:30px;width:40px;height:20px'></div>\
+         <div id=b></div>",
+    );
+    // The element is the containing block here, so it is no anchor.
+    let t = &p.out.tree;
+    let own = |i: usize| t.offset_to(t.abs[i].id, NONE);
+    assert_eq!(own(1), (50.0, 30.0));
+    let p = page(
+        "<style>#a::before{content:'';position:absolute;position-area:bottom;\
+         width:10px;height:10px}</style>\
+         <div id=a style='margin:30px 0 0 50px;width:40px;height:20px'></div>",
+    );
+    let t = &p.out.tree;
+    let (x, y) = t.offset_to(t.abs[0].id, NONE);
+    let a = p.rect("a");
+    assert_eq!((x, y), (a.x + 15.0, a.y + 20.0));
+}
+
+#[test]
+fn updates_with_anchors() {
+    let mut p = Live::new(
+        "<!DOCTYPE html><body style='margin:0'>\
+         <div id=a style='anchor-name:--a;width:40px;height:20px'></div>\
+         <div id=b style='position:absolute;left:anchor(--a right, 5px);top:0;width:1px;\
+         height:1px'></div>",
+    );
+    let set = |p: &mut Live, id: &str, style: &str| {
+        p.change(|doc| {
+            let named = |n: &lean_dom::NodeId| doc.attr_by_name(*n, "id") == Some(id);
+            let node = doc.descendants(doc.root()).find(named).unwrap();
+            let change = StyleChange::attribute(doc, node, "style");
+            doc.set_attr(node, "style", style).unwrap();
+            vec![change]
+        })
+    };
+    let left = |p: &Live| {
+        let t = &p.page.tree;
+        t.offset_to(t.abs[0].id, NONE).0
+    };
+    assert_eq!(left(&p), 40.0);
+    let out = set(&mut p, "a", "anchor-name:--a;width:70px;height:20px");
+    assert_eq!((out, left(&p)), (Updated::Rebuilt, 70.0));
+    assert_eq!(p.page.rebuilt_because(), Some("anchors"));
+    assert_eq!(p.difference(), None);
+    set(&mut p, "a", "width:70px;height:20px");
+    assert_eq!(left(&p), 5.0);
+    // Back to a page like any other, and to one with anchors.
+    set(&mut p, "b", "position:absolute;left:9px;top:0");
+    set(&mut p, "a", "anchor-name:--a;width:30px;height:20px");
+    assert_eq!((p.page.tree.anchored, left(&p)), (false, 9.0));
+    set(
+        &mut p,
+        "b",
+        "position:absolute;left:anchor(--a right);top:0",
+    );
+    assert_eq!((p.page.tree.anchored, left(&p)), (true, 30.0));
+    assert_eq!(p.difference(), None);
+}
+
+const ANCHORS: &[&str] = &[
+    "anchor-name:--a",
+    "anchor-name:--a,--b",
+    "anchor-name:--b",
+    "anchor-scope:all",
+    "anchor-scope:--a",
+    "position:absolute;position-anchor:--a;position-area:top",
+    "position:absolute;position-anchor:--b;position-area:self-start span-self-end",
+    "position:fixed;position-anchor:--a;position-area:center span-all",
+    "position:absolute;left:anchor(--a right);top:anchor(--b 1e30%, 3px)",
+    "position:absolute;right:calc(anchor(--a start) * 1e30);width:anchor-size(--b)",
+    "position:absolute;inset:anchor(--b outside, anchor(--a inside, 1e38px))",
+    "position:absolute;justify-self:anchor-center;align-self:anchor-center;position-anchor:--a",
+    "position:absolute;height:calc(anchor-size(--a) / 0);margin:anchor-size(--b, 9px)",
+    "position:relative",
+    "left:anchor(--a left);height:anchor-size(--a height, 20px)",
+    "writing-mode:vertical-rl",
+    "writing-mode:sideways-lr",
+    "zoom:2",
+    "display:contents",
+    "direction:rtl",
+];
+
+#[test]
+fn random_documents_with_anchors() {
+    let mut rng = Random(0x6d2b_79f5_1234_5671);
+    let props: Vec<&str> = PROPS
+        .iter()
+        .chain(ANCHORS)
+        .chain(ANCHORS)
+        .copied()
+        .collect();
+    for _ in 0..1500 {
+        let html = format!("<!DOCTYPE html>{}", random_html(&mut rng, &props, 40));
+        let p = std::panic::catch_unwind(|| survives(&html)).unwrap_or_else(|_| panic!("{html}"));
+        for b in &p.out.tree.boxes {
+            let h = if b.kind == Kind::Text { 0.0 } else { b.h };
+            let ok = [b.x, b.y, b.w, h].iter().all(|v| v.is_finite());
+            assert!(ok && b.w >= 0.0 && h >= 0.0, "{b:?} in {html}");
+        }
+    }
+}
+
+/// None of these may take longer with the square of its size.
+#[test]
+fn many_anchors() {
+    let start = std::time::Instant::now();
+    const N: usize = 5000;
+    // One name for all, and a box that looks for it in each of them.
+    let one = "<div style='anchor-name:--a;position:relative'>x<i style='position:absolute;\
+         left:anchor(--a right, 1px);position-anchor:--a;position-area:top'></i></div>";
+    survives(&one.repeat(N));
+    // None of them fits: all are inside of boxes that come later.
+    let ask = "<i style='position:absolute;left:anchor(--a right, 1px)'></i>";
+    let name = "<b style='position:absolute;anchor-name:--a'></b>";
+    survives(&(ask.repeat(N) + &name.repeat(N)));
+    // A name for each, and each asks for the one before.
+    let chain: String = (1..N)
+        .map(|i| {
+            format!(
+                "<i style='position:absolute;anchor-name:--a{i};left:anchor(--a{} right, 1px)'></i>",
+                i - 1
+            )
+        })
+        .collect();
+    survives(&chain);
+    // Many names on many boxes, and many questions.
+    let names: Vec<String> = (0..64).map(|i| format!("--n{i}")).collect();
+    let sum: Vec<String> = (0..64)
+        .map(|i| format!("anchor(--n{i} left, 1px)"))
+        .collect();
+    survives(&format!(
+        "<style>p{{anchor-name:{}}}i{{position:absolute;left:calc({})}}</style>{}{}",
+        names.join(","),
+        sum.join(" + "),
+        "<p>".repeat(500),
+        "<i></i>".repeat(500)
+    ));
+    // Scopes and containing blocks inside of each other.
+    let deep = "<div style='anchor-scope:--b;position:absolute;anchor-name:--a;\
+         top:anchor(--a bottom)'>";
+    survives(&deep.repeat(3000));
+    let took = start.elapsed().as_secs();
+    assert!(took < 60, "{took} s");
+}

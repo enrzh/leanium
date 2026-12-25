@@ -3,7 +3,8 @@
 use std::rc::Rc;
 
 use lean_style::{
-    Align, ComputedStyle, Direction, FlexDirection, FlexWrap, GridLine, LengthOrAuto, Position,
+    Align, AreaSpan, ComputedStyle, Direction, FlexDirection, FlexWrap, GridLine, LengthOrAuto,
+    Position,
 };
 
 use lean_paint::{Affine, Rect};
@@ -29,6 +30,39 @@ pub struct Area {
     child: bool,
     /// Where the grid container is, relative to the frame.
     origin: (f32, f32),
+    /// Where the containing block begins and ends, relative to this, if this
+    /// is only the part of it for a `position-area`: left, right, top, bottom.
+    whole: Option<[f32; 4]>,
+}
+
+impl Area {
+    pub fn room(&self) -> Rect {
+        Rect::new(self.x, self.y, self.w, self.h)
+    }
+
+    /// Leaves the parts of both axes that `spans` stands for, with an anchor at
+    /// `r`. If that is not in there, there is more of it.
+    pub fn narrow(&mut self, r: &Rect, spans: [AreaSpan; 2]) {
+        let cut = |at: f32, size: f32, from: f32, all: f32, span: AreaSpan| {
+            let (low, high) = (at - from, at - from + size);
+            let edges = [low.min(0.0), low, high, high.max(all)];
+            let (a, z) = match span {
+                AreaSpan::Start => (0, 1),
+                AreaSpan::Center => (1, 2),
+                AreaSpan::End => (2, 3),
+                AreaSpan::ToStart => (0, 2),
+                AreaSpan::ToEnd => (1, 3),
+                AreaSpan::All => (0, 3),
+            };
+            (edges[a], edges[z])
+        };
+        let (left, right) = cut(r.x, r.width, self.x, self.w, spans[0]);
+        let (top, bottom) = cut(r.y, r.height, self.y, self.h, spans[1]);
+        self.whole = Some([-left, self.w - left, -top, self.h - top]);
+        (self.x, self.y) = (self.x + left, self.y + top);
+        (self.w, self.h) = ((right - left).max(0.0), (bottom - top).max(0.0));
+        (self.grid, self.child) = (NONE, false);
+    }
 }
 
 /// See [`share`].
@@ -91,21 +125,20 @@ impl Static {
 }
 
 /// Moves a box of the size `size` at `at`, which does not fit into the room
-/// `lo..hi` between its insets, as far into that and the containing block of
-/// the size `all` together as it gets. If it does not fit there either, it
-/// begins where that begins, `back` at the other end. That has no end if it
-/// `scrolls`.
+/// `lo..hi` between its insets, as far into that and the containing block `all`
+/// together as it gets. If it does not fit there either, it begins where that
+/// begins, `back` at the other end. That has no end if it `scrolls`.
 fn keep_within(
     at: f32,
     size: f32,
     (lo, hi): (f32, f32),
-    (all, scrolls): (f32, bool),
+    (all, scrolls): ((f32, f32), bool),
     back: bool,
 ) -> f32 {
     if size <= hi - lo {
         return at;
     }
-    let (lo, hi) = (lo.min(0.0), hi.max(all));
+    let (lo, hi) = (lo.min(all.0), hi.max(all.1));
     match back {
         false if scrolls => at.max(lo),
         true if scrolls => at.min(hi - size),
@@ -166,24 +199,41 @@ impl Engine<'_> {
     /// all unless this was interrupted.
     pub fn layout_absolute(&mut self, from: usize) -> usize {
         for i in from..self.t.abs.len() {
-            let id = self.t.abs[i].id;
-            let b = *self.t.b(id);
-            self.t.abs[i] = Abs { id, x: b.x, y: b.y };
-            let parent = b.parent;
-            if parent == NONE || self.is_hidden(id) {
-                continue;
-            }
-            let mut area = self.containing_area(id);
-            self.grid_area(id, &mut area);
-            self.place_absolute(id, &area);
-            if self.stopped {
-                // Back to where it was before.
-                let k = self.t.m(id);
-                (k.x, k.y) = (b.x, b.y);
+            if !self.layout_out(i) {
                 return i;
             }
         }
         self.t.abs.len()
+    }
+
+    /// Places one of them; false if that was interrupted.
+    pub fn layout_out(&mut self, i: usize) -> bool {
+        let id = self.t.abs[i].id;
+        let b = *self.t.b(id);
+        self.t.abs[i] = Abs { id, x: b.x, y: b.y };
+        let parent = b.parent;
+        if parent == NONE || self.is_hidden(id) {
+            return true;
+        }
+        let narrow = match self.areas.is_empty() {
+            true => None,
+            false => self.areas.remove(&id),
+        };
+        let area = narrow.unwrap_or_else(|| self.area_of(id));
+        self.place_absolute(id, &area);
+        if self.stopped {
+            // Back to where it was before.
+            let k = self.t.m(id);
+            (k.x, k.y) = (b.x, b.y);
+        }
+        !self.stopped
+    }
+
+    /// What the insets of an absolutely positioned box are about.
+    pub fn area_of(&self, id: u32) -> Area {
+        let mut area = self.containing_area(id);
+        self.grid_area(id, &mut area);
+        area
     }
 
     /// The box whose area an absolutely positioned one goes by, or `NONE`.
@@ -254,6 +304,7 @@ impl Engine<'_> {
                 grid,
                 child,
                 origin,
+                whole: None,
             };
         }
         let b = self.t.b(c);
@@ -268,6 +319,7 @@ impl Engine<'_> {
                 grid,
                 child,
                 origin,
+                whole: None,
             };
         }
         let (x, y) = self.t.offset_to(frame, c);
@@ -281,6 +333,7 @@ impl Engine<'_> {
             grid,
             child,
             origin: (-x, -y),
+            whole: None,
         }
     }
 
@@ -368,6 +421,23 @@ impl Engine<'_> {
                 (c, Rect::new(e[3], e[0], w.max(0.0), h.max(0.0)))
             }
         };
+        r = self.into_frame(frame, outer, r);
+        Area {
+            x: r.x,
+            y: r.y,
+            w: r.width,
+            h: r.height,
+            rtl: false,
+            grid: NONE,
+            child: false,
+            origin: (0.0, 0.0),
+            whole: None,
+        }
+    }
+
+    /// A rectangle in the box `outer`, or on the page, as it is in `frame`,
+    /// which is inside of that.
+    fn into_frame(&self, frame: u32, outer: u32, mut r: Rect) -> Rect {
         let mut path = Vec::new();
         let mut at = frame;
         while at != outer && at != NONE {
@@ -384,16 +454,34 @@ impl Engine<'_> {
                 r = around_middle(m, Rect::new(0.0, 0.0, b.w, b.h)).map_rect(&r);
             }
         }
-        Area {
-            x: r.x,
-            y: r.y,
-            w: r.width,
-            h: r.height,
-            rtl: false,
-            grid: NONE,
-            child: false,
-            origin: (0.0, 0.0),
+        r
+    }
+
+    /// Where the border box of `id` is in `frame`. Both are inside of
+    /// `holder`, or on the page.
+    pub fn in_frame(&self, id: u32, frame: u32, holder: u32) -> Rect {
+        let outer = match holder != NONE && self.t.b(holder).kind == Kind::Inline {
+            true => self.t.frame_of(holder),
+            false => holder,
+        };
+        let b = self.t.b(id);
+        let mut r = Rect::new(b.x, b.y, b.w, b.h);
+        let mut at = self.t.frame_of(id);
+        if !self.t.turns {
+            let (x, y) = self.t.offset_to(at, outer);
+            let (fx, fy) = self.t.offset_to(frame, outer);
+            (r.x, r.y) = (r.x + x - fx, r.y + y - fy);
+            return r;
         }
+        while at != outer && at != NONE {
+            let (b, st) = (self.t.b(at), self.st(at));
+            if is_inner(st) {
+                r = page_transform(st, Rect::new(0.0, 0.0, b.w, b.h)).map_rect(&r);
+            }
+            (r.x, r.y) = (r.x + b.x, r.y + b.y);
+            at = self.t.frame_of(at);
+        }
+        self.into_frame(frame, outer, r)
     }
 
     fn place_absolute(&mut self, id: u32, area: &Area) {
@@ -498,6 +586,8 @@ impl Engine<'_> {
             false => NONE,
         };
         let scrolls = holder != NONE && crate::finish::scrolls(self.st(holder));
+        let [left, right, top, end] = area.whole.unwrap_or([0.0, area.w, 0.0, area.h]);
+        let (across, down) = ((left, right), (top, end));
         let x = match (l, r) {
             (Some(l), Some(r)) => {
                 let size = w + m[1] + m[3];
@@ -512,7 +602,7 @@ impl Engine<'_> {
                 let at = match between_x {
                     Some(_) if !jself.is_unsafe() => {
                         let room = (l, area.w - r);
-                        keep_within(l + moved, size, room, (area.w, scrolls), area.rtl)
+                        keep_within(l + moved, size, room, (across, scrolls), area.rtl)
                     }
                     _ => l + moved,
                 };
@@ -536,7 +626,7 @@ impl Engine<'_> {
                 };
                 let at = match between_y {
                     Some(_) if !aself.is_unsafe() => {
-                        keep_within(t + moved, size, (t, area.h - q), (area.h, scrolls), false)
+                        keep_within(t + moved, size, (t, area.h - q), (down, scrolls), false)
                     }
                     _ => t + moved,
                 };

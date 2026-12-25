@@ -409,6 +409,9 @@ pub struct Engine<'a> {
     #[allow(clippy::vec_box)]
     pub scratch: Vec<Box<crate::inline::Scratch>>,
     pub grids: HashMap<u32, Rc<crate::table::Grid>>,
+    /// Containing blocks of absolutely positioned boxes that are not what they
+    /// would be, see `anchor.rs`.
+    pub areas: HashMap<u32, crate::abs::Area>,
     pub pace: Option<Pace<'a>>,
     /// The block around that shows only some of its lines.
     pub clamp: Option<crate::clamp::Clamp>,
@@ -467,6 +470,7 @@ impl<'a> Engine<'a> {
             rare: vec![Cell::new(0); styles.len()],
             scratch: Vec::new(),
             grids: HashMap::new(),
+            areas: HashMap::new(),
             pace: None,
             clamp: None,
             stopped: false,
