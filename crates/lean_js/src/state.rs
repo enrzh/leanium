@@ -614,9 +614,13 @@ impl State {
     }
 
     /// The same for a link, a form and where script navigates: in a document of
-    /// another encoding than UTF-8, the query is written in that one. Not for
-    /// `fetch`, `XMLHttpRequest` or sockets, which are always UTF-8.
+    /// another encoding than UTF-8, the query is written in that one. `URL`,
+    /// `fetch` and sockets use UTF-8 and `resolve`.
     pub fn resolve_link(&mut self, href: &str) -> Option<url::Url> {
+        // Most pages, and every attribute read of theirs comes here.
+        if self.encoding == "UTF-8" {
+            return self.resolve(href);
+        }
         match encoding_rs::Encoding::for_label(self.encoding.as_bytes()) {
             // ISO-2022-JP has no way to write some ASCII controls.
             Some(encoding)
