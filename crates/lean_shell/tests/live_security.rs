@@ -3001,3 +3001,18 @@ fn a_later_policy_blocks_every_way_to_a_picture() {
         });
     }
 }
+
+/// Another document in a frame has its size at once, and nobody waits for it.
+#[test]
+fn a_frame_of_another_origin_is_not_slow_to_change() {
+    let w = framing("", "<iframe id=f width=210 height=110 src=http://b.test/0></iframe>", |_| html("", &tells("tell(location.pathname + ' ' + innerWidth)")));
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        p.until("heard.at(-1)", "http://b.test /0 210");
+        let began = Instant::now();
+        for i in 1..=8 {
+            p.eval(&format!("f.src = 'http://b.test/{i}'; 0"));
+            p.until("heard.at(-1)", &format!("http://b.test /{i} 210"));
+        }
+        assert!(began.elapsed() < Duration::from_secs(3), "{:?}", began.elapsed());
+    });
+}

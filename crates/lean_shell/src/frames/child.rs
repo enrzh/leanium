@@ -112,7 +112,9 @@ pub(super) fn live_on(birth: Birth, mut state: State, mut next: Next) {
             let mail = birth.mail.clone();
             return mail.hand(Handed { birth, state, target, arrived });
         }
-        if let Some(size) = birth.mail.await_size(Instant::now() + SIZE_PATIENCE) {
+        // Only the first one can come before its size.
+        let patience = if state.size.is_some() { Duration::ZERO } else { SIZE_PATIENCE };
+        if let Some(size) = birth.mail.await_size(Instant::now() + patience) {
             state.size = Some(size);
         }
         let Some(mut page) = birth.open(arrived, target, &state, None) else { return };
