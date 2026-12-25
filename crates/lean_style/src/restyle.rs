@@ -633,7 +633,12 @@ impl StyleMap {
         engine.styler.between_frames = cx.between_frames;
         let has_rules = !news.is_empty() || !moved.is_empty();
         if has_rules {
+            let had = !engine.styler.position_tries.is_empty();
             engine.styler.find_keyframes(&tree, cx, sheets);
+            let has = !engine.styler.position_tries.is_empty();
+            if !moved.is_empty() && (had || has) {
+                return self.restyle_whole(doc, cx, sheets);
+            }
         }
         if resized {
             engine.styler.set_viewport(cx.viewport);

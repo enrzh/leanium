@@ -9,7 +9,7 @@
 //! A box with `position-try-fallbacks` is laid out in one place after the other
 //! until it fits.
 //!
-//! Scrolling, `@position-try` and `position-visibility` are not known here.
+//! Scrolling and `position-visibility` are not known here.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -19,13 +19,13 @@ use lean_paint::{FontContext, Rect};
 use lean_style::{
     Align, AnchorFn, AnchorPart, AnchorRoom, AnchorScope, AnchorSide, AnchorSize, AreaSpan,
     BoxStyle, ComputedStyle, LengthOrAuto, LengthPercentage, Lines, Position, PositionAnchor,
-    PositionTryOrder, PropertyId, TryFlip, TryOption,
+    PositionTryOrder, PropertyId, TryFlip, TryOption, TryPlace, MAX_TRY_PLACES,
 };
 
 use crate::abs::Area;
 use crate::boxes::*;
 use crate::engine::{finite, Engine, Memory};
-use crate::turn::Turn;
+use crate::turn::{map_style, Turn};
 use crate::LayoutResult;
 
 /// Containing blocks between an anchor and that of the box that asks.
@@ -41,8 +41,6 @@ const STEPS: usize = 1 << 25;
 const KNOWN: usize = 1 << 20;
 /// Boxes in all of [`Plan::rows`].
 const ENTRIES: usize = 1 << 22;
-/// Places that a box may be tried in, `position-try-fallbacks`.
-const TRIES: usize = 16;
 
 /// Boxes that are in the flow have no anchors: what stands in for them.
 pub fn forget_in_flow(styles: &mut [Rc<ComputedStyle>]) {
@@ -704,7 +702,8 @@ impl<'d> Plan<'d> {
         let holder = self.holder(en, i);
         let container = lines(en.st(if holder == NONE { 0 } else { holder }));
         let turn = Turn::around(st);
-        for option in x.position_try_fallbacks.iter().take(TRIES) {
+        let options = x.position_try_fallbacks.iter().enumerate();
+        for (k, option) in options.take(MAX_TRY_PLACES) {
             let one = match option {
                 TryOption::Area(area) => {
                     let mut st = st.clone();
@@ -716,7 +715,13 @@ impl<'d> Plan<'d> {
                     let flip = Flip::of(flips, container, turn);
                     self.option(en, i, last, st, flip)?
                 }
-                TryOption::Rule(Some(_), _) => continue,
+                TryOption::Rule(Some(_), flips) => {
+                    let place = x.try_places.iter().find(|p| usize::from(p.option) == k);
+                    // Without such a rule there is no such place.
+                    let Some(place) = place else { continue };
+                    let flip = Flip::of(flips, container, turn);
+                    self.option(en, i, last, &with_place(st, place), flip)?
+                }
             };
             all.push(one);
         }
@@ -888,6 +893,42 @@ impl<'d> Plan<'d> {
             insets: std::array::from_fn(|side| insets[flip.back(side)]),
         })
     }
+}
+
+/// The style of a box as a `@position-try` rule changes it.
+fn with_place(st: &ComputedStyle, place: &TryPlace) -> ComputedStyle {
+    let mut out = st.clone();
+    // It knows nothing of the space that the box is in.
+    let mut from = place.layout.clone();
+    let turn = Turn::around(st);
+    if turn != Turn::None {
+        let own = ComputedStyle {
+            layout: from,
+            ..st.clone()
+        };
+        from = map_style(&own, turn, st.text.writing_mode).layout;
+    }
+    let l = Rc::make_mut(&mut out.layout);
+    l.top = from.top.clone();
+    l.right = from.right.clone();
+    l.bottom = from.bottom.clone();
+    l.left = from.left.clone();
+    l.margin_top = from.margin_top.clone();
+    l.margin_right = from.margin_right.clone();
+    l.margin_bottom = from.margin_bottom.clone();
+    l.margin_left = from.margin_left.clone();
+    l.width = from.width.clone();
+    l.height = from.height.clone();
+    l.min_width = from.min_width.clone();
+    l.min_height = from.min_height.clone();
+    l.max_width = from.max_width.clone();
+    l.max_height = from.max_height.clone();
+    let r = Rc::make_mut(&mut out.rare);
+    (r.justify_self, r.align_self) = (place.justify_self, place.align_self);
+    let x = Rc::make_mut(r.extra.get_or_insert_default());
+    x.position_anchor = place.position_anchor.clone();
+    x.position_area = place.position_area;
+    out
 }
 
 fn lines(st: &ComputedStyle) -> Lines {

@@ -968,6 +968,10 @@ fn another_sheet_only_reaches_what_it_matches() {
     // Too much to look at one by one, or something for everybody.
     assert!(go("@layer base { p { top: 1px } }").2);
     assert!(go("@property --x { syntax: '*'; inherits: false; initial-value: 1px }").2);
+    // These are in the styles of those that name them.
+    go("#user { height: 5px }");
+    assert!(go("@position-try --x { top: 1px }").2);
+    assert!(go("#user { height: 5px }").2);
 }
 
 #[test]

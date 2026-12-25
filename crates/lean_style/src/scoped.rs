@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use lean_dom::{atoms as a, Document, NodeId};
 
+use crate::anchor::PositionTry;
 use crate::collect::{Asked, Collector, Parsed, SheetSet};
 use crate::restyle::StyleChange;
 use crate::scope::{RootScope, Roots, NO_SCOPE};
@@ -202,6 +203,13 @@ impl ScopedSheets {
     pub fn keyframes(&self, cx: &StyleContext) -> Vec<Rc<Keyframes>> {
         self.scopes()
             .flat_map(|(_, s)| s.set.keyframes(cx))
+            .collect()
+    }
+
+    /// `@position-try` rules of all shadow trees whose `@media` matches.
+    pub(crate) fn position_tries(&self, cx: &StyleContext) -> Vec<Rc<PositionTry>> {
+        self.scopes()
+            .flat_map(|(_, s)| s.set.position_tries(cx))
             .collect()
     }
 

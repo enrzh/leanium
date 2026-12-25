@@ -488,6 +488,13 @@ fn rare(r: &mut RareStyle, z: f32) {
     e.overflow_clip_margin.zoom(z);
     e.shape_outside.zoom(z);
     e.shape_margin.zoom(z);
+    if !e.try_places.is_empty() {
+        let mut all = e.try_places.to_vec();
+        for place in &mut all {
+            layout(Rc::make_mut(&mut place.layout), z);
+        }
+        e.try_places = all.into();
+    }
 }
 
 #[cfg(test)]

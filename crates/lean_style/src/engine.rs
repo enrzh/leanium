@@ -16,6 +16,7 @@ use lean_dom::{Document, Namespace, NodeId};
 use selectors::parser::AncestorHashes;
 use url::Url;
 
+use crate::anchor::PositionTry;
 use crate::animate::{Animations, Before, Was};
 use crate::attr::{names_in, Attributes};
 use crate::cascade::With;
@@ -358,7 +359,12 @@ impl Basis {
         };
         // What these match depends on where the sheet is, or was.
         let own = |n: &News| n.0.has_own_scope();
-        let hard = gone && changed || out.iter().any(|n| registers(n) || parts(n) || own(n));
+        // These are part of the styles, but nobody knows of which.
+        let tries = |n: &News| n.0.position_tries.iter().any(|p| n.1[p.0 as usize]);
+        let hard = gone && changed
+            || out
+                .iter()
+                .any(|n| registers(n) || parts(n) || own(n) || tries(n));
         (!hard).then_some(out)
     }
 
@@ -1031,6 +1037,8 @@ pub(crate) struct Styler {
     pub before: Option<Box<Before>>,
     /// The `@keyframes` rules by name.
     pub keyframes: PageMap<Rc<str>, Rc<Keyframes>>,
+    /// The `@position-try` rules by name.
+    pub position_tries: PageMap<Rc<str>, Rc<PositionTry>>,
     /// There are rules in `@starting-style`.
     pub has_starting: bool,
     /// Some style has properties for animations or transitions.
@@ -1100,6 +1108,7 @@ impl Styler {
             animations: None,
             before: None,
             keyframes: PageMap::default(),
+            position_tries: PageMap::default(),
             has_starting: false,
             has_motion: false,
             epoch: 0,
@@ -1197,7 +1206,8 @@ impl Styler {
         }
     }
 
-    /// Finds the `@keyframes` rules; the last one with a name counts.
+    /// Finds the `@keyframes` and `@position-try` rules; the last one with a
+    /// name counts.
     pub fn find_keyframes(&mut self, tree: &Tree, cx: &StyleContext, sheets: &SheetSet) {
         self.keyframes.clear();
         let mut add = |all: Vec<Rc<Keyframes>>| {
@@ -1207,6 +1217,15 @@ impl Styler {
         add(sheets.keyframes(cx));
         if let (true, Some(scoped)) = (tree.flat, cx.shadow) {
             add(scoped.keyframes(cx));
+        }
+        self.position_tries.clear();
+        let mut add = |all: Vec<Rc<PositionTry>>| {
+            let all = all.into_iter().map(|t| (t.name.clone(), t));
+            self.position_tries.extend(all);
+        };
+        add(sheets.position_tries(cx));
+        if let (true, Some(scoped)) = (tree.flat, cx.shadow) {
+            add(scoped.position_tries(cx));
         }
     }
 
@@ -1734,7 +1753,8 @@ impl Styler {
             return found;
         }
         let list = &lists.lists[(key[1] & !PSEUDO) as usize];
-        let c = self.compute(key, list, With::Nothing);
+        let mut c = self.compute(key, list, With::Nothing);
+        self.find_places(key, list, &mut c);
         self.explicit_ids.add_all(&c.explicit);
         self.has_motion |= c.style.rare.motion.is_some();
         let i = self.add(c.style, !c.explicit.is_empty());

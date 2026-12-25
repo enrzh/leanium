@@ -5502,4 +5502,30 @@ fn places_to_try() {
     let all = collect_sheets(&doc, &cx).position_tries(&cx);
     let all: Vec<_> = all.iter().map(|t| (&*t.name, t.is_empty())).collect();
     assert_eq!(all, [("--a", false), ("--f", true)]);
+
+    // What the rules make of a style, with those of the element below them.
+    let html = "<style>@position-try --a { left: 7px; margin-inline-start: 2em; color: red;\
+         width: var(--w); height: 5px !important }\
+         @position-try --b { inset: unset; position-area: top; align-self: end }\
+         p { font-size: 10px; left: 1px; top: 3px; height: 9px !important; --w: 40px;\
+         position-try-fallbacks: flip-x, --a, --none, --b flip-y }</style><p id=x><p id=y>";
+    let p = Page::new(html);
+    let s = p.style("x");
+    let places: Vec<_> = s.extra().try_places.iter().collect();
+    assert_eq!(places.iter().map(|p| p.option).collect::<Vec<_>>(), [1, 3]);
+    let px = |v| LengthPercentage::Px(v);
+    let (a, b) = (&places[0].layout, &places[1].layout);
+    assert_eq!(a.left, LengthOrAuto::Length(px(7.0)));
+    assert_eq!(a.top, LengthOrAuto::Length(px(3.0)));
+    assert_eq!(a.margin_left, LengthOrAuto::Length(px(20.0)));
+    assert_eq!(a.width, Size::Length(px(40.0)));
+    assert_eq!(a.height, Size::Length(px(9.0)));
+    assert_eq!(
+        (&b.left, &b.top),
+        (&LengthOrAuto::Auto, &LengthOrAuto::Auto)
+    );
+    assert!(!places[1].position_area.is_none() && places[0].position_area.is_none());
+    assert_eq!(places[1].align_self, Align::End);
+    // The style itself knows nothing of that.
+    assert_eq!(s.layout.left, LengthOrAuto::Length(px(1.0)));
 }
