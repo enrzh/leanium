@@ -115,6 +115,12 @@ fn wrap(toolbar: &Toolbar, text: &str, room: f32) -> Vec<String> {
 }
 
 impl Tab {
+    /// Whether a script of this tab waits for the user; a tab behind is
+    /// marked for that.
+    pub(super) fn waits_for_answer(&self) -> bool {
+        self.asking().is_some()
+    }
+
     /// The dialog to show, and the page that waits for the answer.
     fn asking(&self) -> Option<(&Asked, &PageHandle)> {
         let shown = self.shown.as_ref().and_then(|s| Some((s.live.dialog.as_deref()?, &s.page)));
@@ -161,6 +167,7 @@ impl Browser {
             }
         }
         self.dirty = true;
+        self.toolbar_dirty = true;
         true
     }
 
@@ -190,7 +197,9 @@ impl Browser {
             _ => return,
         };
         live.dialog = Some(asked);
-        // A tab behind shows it when the user comes to it.
+        self.toolbar_dirty = true;
+        // A tab behind shows it when the user comes to it, and is marked until
+        // then.
         if index == self.active {
             // The page does not hide who asks.
             self.leave_fullscreen();

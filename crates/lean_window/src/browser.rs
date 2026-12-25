@@ -3510,7 +3510,12 @@ impl Browser {
     fn prepare(&mut self, now: Instant) -> Vec<Above> {
         let w = self.size.0;
         if std::mem::take(&mut self.toolbar_dirty) {
-            let titles: Vec<String> = self.tabs.iter().map(Tab::title).collect();
+            // A tab behind that waits for an answer says so.
+            let active = self.active;
+            let titles: Vec<String> = self.tabs.iter().enumerate().map(|(i, t)| {
+                let title = t.title();
+                if i != active && t.waits_for_answer() { format!("\u{25cf} {title}") } else { title }
+            }).collect();
             let icons: Vec<Option<Arc<[u8]>>> = self.tabs.iter().map(Tab::icon).collect();
             let history = self.tab().map(|t| (t.history.position(), &t.history));
             let can = |d| history.is_some_and(|(at, h)| h.offset(at, d).is_some());
