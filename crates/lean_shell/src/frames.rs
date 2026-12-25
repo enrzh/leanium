@@ -376,6 +376,14 @@ impl Frames {
                     self.send(index, target);
                 }
                 None => {
+                    // Script of the page has called one of the frame after that,
+                    // which leads it on: the later word counts. As long as the
+                    // document is there, that is; so it stays until then.
+                    let f = &mut self.list[index];
+                    if f.mail.as_ref().is_some_and(|m| self.desk.borrow().is_led(f.id, m.document(), f.asked)) {
+                        f.waiting = None;
+                        continue;
+                    }
                     if let Some(mail) = self.list[index].mail.take() {
                         mail.end();
                         let near = self.list[index].near.take();

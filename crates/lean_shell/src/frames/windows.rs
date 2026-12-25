@@ -184,6 +184,12 @@ impl Desk {
         new.collect()
     }
 
+    /// Whether a document, by its number, has led its own frame elsewhere since
+    /// `at`. A `blob:` URL does not count, as it may lead nowhere.
+    pub fn is_led(&self, id: u32, document: u64, at: u64) -> bool {
+        self.leads.iter().any(|l| l.whom == Whom::Window(id) && l.by == Some(document) && l.at > at && l.made.is_none())
+    }
+
     /// The engine has found what one of them stands for.
     pub fn found(&mut self, at: u64, inline: Inline) {
         if let Some(made) = self.leads.iter_mut().find(|l| l.at == at).and_then(|l| l.made.as_mut()) {

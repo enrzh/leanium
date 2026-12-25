@@ -549,3 +549,26 @@ fn a_blob_that_is_revoked_at_once() {
         p.until("heard[1]?.startsWith('http://b.test blob')", "true");
     });
 }
+
+/// The page has a frame show something else, and calls a function of the
+/// document in it, which leads that itself: the last word counts, whichever it
+/// is.
+#[test]
+fn the_last_word_about_a_frame_counts() {
+    let go = "{ const d = f.contentDocument, s = d.createElement('script'); s.textContent = \"function go() { location = '/own' }\"; d.body.append(s) } 0";
+    for first in ["f.src = 'about:blank'", "f.removeAttribute('src')", "f.src = '/other'"] {
+        let (client, _) = serve(&framed("src=http://a.test/old"));
+        visit(&client, |p| {
+            p.until("heard.length", "1");
+            p.eval(go);
+            p.eval(&format!("{first}; f.contentWindow.go(); 0"));
+            p.until("heard.at(-1)", "http://a.test /own here");
+            p.eval(go);
+            p.eval("f.contentWindow.go(); f.src = 'about:blank'; 0");
+            p.until("f.contentDocument?.URL ?? ''", "about:blank");
+            p.eval("heard.length = 0; 0");
+            p.live(300);
+            assert_eq!(p.eval("heard.length"), "0", "{first}");
+        });
+    }
+}
