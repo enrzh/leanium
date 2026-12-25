@@ -9,7 +9,6 @@ use lean_style::{BlendMode, ComputedStyle, FilterFunction, Position, TransformOp
 use lean_sys::PageVec;
 
 use crate::boxes::*;
-use crate::build::turned_content;
 use crate::paint_box::color;
 use crate::turn::{is_inner, Turn};
 use crate::Size;
@@ -135,7 +134,7 @@ pub fn page_transform(st: &ComputedStyle, r: Rect) -> Affine {
 pub struct Reach(pub [f32; 4]);
 
 impl Reach {
-    const NONE: Reach = Reach([
+    pub(crate) const NONE: Reach = Reach([
         f32::INFINITY,
         f32::INFINITY,
         f32::NEG_INFINITY,
@@ -147,7 +146,7 @@ impl Reach {
         f32::INFINITY,
         f32::INFINITY,
     ]);
-    fn add(&mut self, l: f32, t: f32, r: f32, b: f32) {
+    pub(crate) fn add(&mut self, l: f32, t: f32, r: f32, b: f32) {
         let v = &mut self.0;
         *v = [v[0].min(l), v[1].min(t), v[2].max(r), v[3].max(b)];
     }
@@ -161,7 +160,7 @@ impl Reach {
             false => Reach::NONE,
         }
     }
-    fn merge(&mut self, o: Reach, x: f32, y: f32) {
+    pub(crate) fn merge(&mut self, o: Reach, x: f32, y: f32) {
         if o.0[0] <= o.0[2] {
             self.add(o.0[0] + x, o.0[1] + y, o.0[2] + x, o.0[3] + y);
         }
@@ -437,12 +436,9 @@ impl Walk {
             // The text in fields is always cut off.
             if b.has(CLIP) || b.kind == Kind::Control {
                 if record && scrolls(st) && b.kind != Kind::Control {
-                    let (w, h) = content_size(&b, st, &scroll, gutter(t, done.id, st));
-                    let (x, y) = match turned_content(&b, styles) {
-                        true => content_start(&b, st, &scroll),
-                        false => (0.0, 0.0),
-                    };
                     let id = done.id;
+                    let bars = gutter(t, id, st);
+                    let [w, h, x, y] = crate::overflow::extent(t, styles, id, &scroll, bars, true);
                     t.scrollers.push(Scroller { id, w, h, x, y });
                 }
                 let (own, plain) = own_reach(&b, st);
@@ -596,57 +592,8 @@ fn room_for_bars(t: &Tree, id: u32, st: &ComputedStyle) -> [f32; 4] {
     out
 }
 
-/// The size of what a box scrolls, at least its padding box without the room
-/// for scrollbars.
-fn content_size(b: &BoxRec, st: &ComputedStyle, inside: &Reach, bars: [f32; 4]) -> (f32, f32) {
-    let v = &st.visual;
-    let along = |size: f32, reach: f32, edges: [f32; 2], padding: &lean_style::LengthPercentage| {
-        let own = (size - edges[0] - edges[1]).max(0.0);
-        let end = if reach > size - edges[1] + 0.5 {
-            (reach - edges[0]).min(1e7) + padding.resolve(0.0)
-        } else {
-            0.0
-        };
-        own.max(end)
-    };
-    let (x, y) = (
-        [
-            v.border_left_width + bars[3],
-            v.border_right_width + bars[1],
-        ],
-        [
-            v.border_top_width + bars[0],
-            v.border_bottom_width + bars[2],
-        ],
-    );
-    (
-        along(b.w, inside.0[2], x, &st.layout.padding_right),
-        along(b.h, inside.0[3], y, &st.layout.padding_bottom),
-    )
-}
-
-/// How far what a box scrolls begins to the left of it and above, if its lines
-/// follow each other that way: zero or less.
-fn content_start(b: &BoxRec, st: &ComputedStyle, inside: &Reach) -> (f32, f32) {
-    let m = Turn::around(st).back().concat(&Turn::inside(st).matrix());
-    let v = &st.visual;
-    let along =
-        |reach: f32, edge: f32, padding: &lean_style::LengthPercentage| match reach < edge - 0.5 {
-            true => (reach - edge).max(-1e7) - padding.resolve(0.0),
-            false => 0.0,
-        };
-    let (mut x, mut y) = (0.0, 0.0);
-    if b.w > 0.0 && m.a.min(m.c) < 0.0 {
-        x = along(inside.0[0], v.border_left_width, &st.layout.padding_left);
-    }
-    if b.h > 0.0 && m.b.min(m.d) < 0.0 {
-        y = along(inside.0[1], v.border_top_width, &st.layout.padding_top);
-    }
-    (x, y)
-}
-
 /// The reach of a box after its transform.
-fn turned(r: Reach, st: &ComputedStyle, b: &BoxRec) -> Reach {
+pub(crate) fn turned(r: Reach, st: &ComputedStyle, b: &BoxRec) -> Reach {
     let v = r.0;
     if !v.iter().all(|v| v.is_finite()) {
         return if v[0] <= v[2] { Reach::ALL } else { r };
