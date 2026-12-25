@@ -27,6 +27,7 @@ use lean_style::{
 };
 use lean_sys::PageVec;
 
+use crate::abs::side_of;
 use crate::boxes::*;
 use crate::build::{self, Class, Part};
 use crate::engine::{Edges, Engine, Inside, Memory, Pace};
@@ -2349,6 +2350,10 @@ impl<'a> Update<'a> {
             let sized = crate::skip::can_skip(b.kind) && st.contains().has(Contain::SIZE);
             if keyword_width(st) && !same_widths || has_columns(st) {
                 return climb("width by content or columns");
+            }
+            // A block at a side is only as wide as its content, too.
+            if !same_widths && side_of(&self.r.tree, &self.r.styles, x).is_some() {
+                return climb("width by content at a side");
             }
             if self.closed(x) {
                 loose = false;
