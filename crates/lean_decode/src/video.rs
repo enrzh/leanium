@@ -9,7 +9,7 @@ use lean_ipc::media::{News, Order, MAX_FRAME, MAX_SET, MAX_SETS};
 use lean_sys::video::fits;
 use lean_sys::Decodes;
 
-use crate::client::{lock, Live};
+use crate::client::{lock, Live, CROWDED};
 
 const OPEN: Duration = Duration::from_secs(10);
 /// Time for one frame, or for the pixels of one.
@@ -48,7 +48,7 @@ impl Decoder {
             return None;
         }
         let order = Order::Film { sps: own(sps)?, pps: own(pps)?, prefix: length, width, height };
-        let mut live = Live::start(Decodes::Films)?;
+        let mut live = Live::start(Decodes::Films, CROWDED).ok()?;
         let end = Instant::now() + OPEN;
         live.ask();
         live.send(end, order)?;

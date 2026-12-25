@@ -17,6 +17,9 @@
 //!   of a sound ends when nobody has read from it for a while, and the sound
 //!   goes on in a new one. That of a picture takes the next one of the same site on
 //!   a page of the same site, or ends after a while.
+//! - A page has a share of the processes, with all its frames, and some are kept
+//!   for pages that have few (`seats`). A film, a sound or a picture that finds none
+//!   waits a few seconds for one of the page to end, and then it fails.
 //! - **If there is no process, or no fence, there is no medium.** Nothing here
 //!   ever decodes in the process that calls it.
 //!
@@ -33,8 +36,10 @@ pub mod aac;
 pub mod audio;
 mod client;
 mod picture;
+mod seats;
 pub mod serve;
 pub mod video;
 
-pub use client::{end_idle, memory};
+pub use client::{end_idle, Denied};
 pub use picture::decode_avif;
+pub use seats::memory;

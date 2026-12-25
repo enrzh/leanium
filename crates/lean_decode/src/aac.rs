@@ -8,7 +8,7 @@ use lean_ipc::media::{News, Order};
 use lean_sys::aac::{Config, MAX_CONFIG, MAX_PACKET};
 use lean_sys::Decodes;
 
-use crate::client::Live;
+use crate::client::{Live, CROWDED};
 
 const OPEN: Duration = Duration::from_secs(10);
 /// Time for one packet.
@@ -28,7 +28,7 @@ pub struct Decoder {
 impl Decoder {
     /// `None` if the system does not take it, or there is no process.
     pub fn open(config: &Config) -> Option<Decoder> {
-        let mut live = Live::start(Decodes::Sound)?;
+        let mut live = Live::start(Decodes::Sound, CROWDED).ok()?;
         let end = Instant::now() + OPEN;
         live.ask();
         live.send(end, Order::Packets(config.raw().to_vec()))?;

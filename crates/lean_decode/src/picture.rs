@@ -9,6 +9,9 @@ use crate::client::{keep, spare, Live};
 
 /// Time for one picture.
 const PATIENCE: Duration = Duration::from_secs(20);
+/// Time to wait for a process of another picture to end. Short, as pictures of
+/// all kinds and pages wait for the thread.
+const CROWDED: Duration = Duration::from_secs(2);
 /// Most pixels that are drawn, whatever the caller wants.
 const MAX_AREA: u64 = 1 << 28;
 
@@ -36,7 +39,7 @@ pub fn decode_avif(data: &[u8], width: u32, height: u32, most: u64, site: Option
     // What an earlier picture has left behind must not cost this one.
     let drawn = match site.and_then(spare).and_then(&mut try_in) {
         Some(drawn) => drawn,
-        None => try_in(Live::start(Decodes::Pictures)?.of_site(site))?,
+        None => try_in(Live::start(Decodes::Pictures, CROWDED).ok()?.of_site(site))?,
     };
     drawn.then_some(out)
 }

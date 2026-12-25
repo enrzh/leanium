@@ -8,7 +8,7 @@ use lean_ipc::media::{News, Order, MAX_READ};
 use lean_sys::audio::{Samples, Source};
 use lean_sys::Decodes;
 
-use crate::client::{lock, mind, Live, Slot};
+use crate::client::{lock, mind, Denied, Live, Slot, CROWDED};
 
 /// Time that the process may take for one thing, without what the file takes to
 /// arrive.
@@ -61,11 +61,13 @@ fn ask(live: &mut Live, source: &dyn Source, order: Order, patience: Duration) -
     answer(live, source, patience)
 }
 
-fn open(source: &dyn Source) -> Option<(Live, Facts)> {
-    let mut live = Live::start(Decodes::Sound)?;
-    match ask(&mut live, source, Order::Sound(source.len()), OPEN)? {
-        News::Opened { rate, channels, frames } => Some((live, Facts { rate, channels, frames })),
-        _ => None,
+fn open(source: &dyn Source) -> Result<(Live, Facts), Denied> {
+    let mut live = Live::start(Decodes::Sound, CROWDED)?;
+    match ask(&mut live, source, Order::Sound(source.len()), OPEN) {
+        Some(News::Opened { rate, channels, frames }) => Ok((live, Facts { rate, channels, frames })),
+        Some(News::Nothing) => Err(Denied::Unfit),
+        // It has ended, takes too long, or has said something wrong.
+        _ => Err(Denied::Lost),
     }
 }
 
@@ -79,16 +81,16 @@ fn seek(live: &mut Live, source: &dyn Source, frame: u64) -> Option<bool> {
 
 impl Decoder {
     /// Opens a file of one of the kinds that are allowed.
-    pub fn open(source: Arc<dyn Source>) -> Option<Decoder> {
+    pub fn open(source: Arc<dyn Source>) -> Result<Decoder, Denied> {
         let mut head = [0; 12];
         let n = source.read_at(0, &mut head).min(head.len());
         if !lean_sys::audio::is_known(&head[..n]) {
-            return None;
+            return Err(Denied::Unfit);
         }
         let (live, facts) = open(&*source)?;
         let slot = Arc::new(Mutex::new(Slot { live: Some(live), used: Some(Instant::now()) }));
         mind(&slot);
-        Some(Decoder { source, slot, facts, at: 0, lost: false })
+        Ok(Decoder { source, slot, facts, at: 0, lost: false })
     }
 
     /// Samples per second.
@@ -128,6 +130,7 @@ impl Decoder {
         let mut done = None;
         if new {
             slot.live = open(&*self.source)
+                .ok()
                 .filter(|(_, facts)| *facts == self.facts)
                 .and_then(|(mut live, _)| seek(&mut live, &*self.source, self.at)?.then_some(live));
         }

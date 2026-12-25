@@ -7,11 +7,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use lean_decode::audio::Decoder;
-use lean_decode::{aac, decode_avif, end_idle, memory};
+use lean_decode::{aac, decode_avif, end_idle, memory, Denied};
 use lean_ipc::control::{greet, Role, Welcome, PROTOCOL};
 use lean_ipc::helper::Helper;
 use lean_ipc::media::BUILD;
 use lean_ipc::LinkError;
+use lean_sys::audio::Source;
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_leanium-decode");
 const RED_BLUE: &[u8] = include_bytes!("../../lean_paint/tests/data/red-blue.avif");
@@ -143,8 +144,8 @@ fn packets_and_their_loss() {
 #[test]
 fn rubbish_gives_nothing() {
     let _alone = alone();
-    assert!(Decoder::open(Arc::new(b"OggS and so on".to_vec())).is_none());
-    assert!(Decoder::open(Arc::new(b"\0\0\0\x20ftypM4A and so on, but no file".to_vec())).is_none());
+    assert!(Decoder::open(Arc::new(b"OggS and so on".to_vec())).is_err());
+    assert!(Decoder::open(Arc::new(b"\0\0\0\x20ftypM4A and so on, but no file".to_vec())).is_err());
     assert!(lean_decode::video::Decoder::open(&[&[0x67, 1, 2]], &[&[0x68]], 4, 64, 32).is_none());
 }
 
@@ -168,4 +169,62 @@ fn it_only_begins_as_it_should() {
         assert_eq!(said.is_ok(), good, "{what}: {said:?}");
         assert!(!matches!(said, Err(LinkError::Late)));
     }
+}
+
+/// A page with many media gets no more after its share. Another one does, and so
+/// does the first when some of its own are gone.
+#[test]
+fn a_page_has_a_share_of_the_processes() {
+    let _alone = alone();
+    let config = lean_sys::aac::Config::parse(&[0x12, 0x10]).unwrap();
+    let mut held = Vec::new();
+    {
+        let _job = lean_sys::Job::begin(50);
+        while let Some(sound) = aac::Decoder::open(&config) {
+            held.push(sound);
+            assert!(held.len() <= 20);
+        }
+        assert_eq!(held.len(), 20);
+        assert_eq!(Decoder::open(Arc::new(wav(100))).err(), Some(Denied::Busy));
+        // Pictures have seats of their own.
+        assert!(decode_avif(RED_BLUE, 33, 17, 1 << 20, Some("a.test")).is_some());
+    }
+    {
+        let _job = lean_sys::Job::begin(51);
+        assert!(aac::Decoder::open(&config).is_some());
+    }
+    let _job = lean_sys::Job::begin(50);
+    drop(held.pop());
+    assert!(aac::Decoder::open(&config).is_some());
+    drop(held);
+    end_idle();
+    assert_eq!(memory(), 0);
+}
+
+/// A file during whose opening the process is killed.
+struct Deadly(Vec<u8>, std::sync::atomic::AtomicUsize);
+
+impl Source for Deadly {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn read_at(&self, at: u64, into: &mut [u8]) -> usize {
+        // The first time is before there is a process.
+        if self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+            let own = std::process::id().to_string();
+            let killed = Command::new("/usr/bin/pkill").args(["-9", "-P", &own, "-f", "leanium-decode sound"]).status().unwrap();
+            assert!(killed.success());
+        }
+        self.0.read_at(at, into)
+    }
+}
+
+/// A crash is told apart from a file that has no sound.
+#[test]
+fn a_crash_while_opening_is_told() {
+    let _alone = alone();
+    end_idle();
+    assert_eq!(Decoder::open(Arc::new(Deadly(wav(1000), Default::default()))).err(), Some(Denied::Lost));
+    assert_eq!(Decoder::open(Arc::new(b"OggS and so on".to_vec())).err(), Some(Denied::Unfit));
 }
