@@ -213,6 +213,10 @@ impl JsHost for Blank {
         self.shell()?.layout_rect(view, node)
     }
 
+    fn is_skipped(&mut self, view: &DomView, node: NodeId) -> bool {
+        self.shell().is_some_and(|s| s.is_skipped(view, node))
+    }
+
     /// The session that adopts the document looks at all that are in it, and
     /// tells them. A document with an element in it is adopted.
     fn load_image(&mut self, view: &DomView, request: ImageRequest) -> bool {

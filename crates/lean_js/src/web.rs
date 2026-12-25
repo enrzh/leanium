@@ -47,6 +47,7 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
         "decodePart": decode_part,
         "random": random_bytes,
         "rect": layout_rect,
+        "skipped": skipped,
         "computed": computed_style,
         "media": match_media,
         "imageSize": image_size,
@@ -1003,6 +1004,19 @@ fn layout_rect(scope: Scope, args: Args, mut rv: Ret) {
     };
     let values = rect.map(|v| v8::Number::new(scope, v).into());
     rv.set(v8::Array::new_with_elements(scope, &values).into());
+}
+
+/// `skipped(node)`: whether it is left out as it is far away.
+fn skipped(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = node_arg(scope, args.get(0)) else {
+        return;
+    };
+    let shared = ffi::shared(scope);
+    let state = &mut *shared.state.borrow_mut();
+    if state.is_connected(node) {
+        let view = state.view();
+        rv.set_bool(shared.host.borrow_mut().is_skipped(&view, node));
+    }
 }
 
 /// `computed(element, property)`: a resolved value, or `undefined`.

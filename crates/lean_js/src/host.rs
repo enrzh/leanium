@@ -848,6 +848,14 @@ pub trait JsHost {
         None
     }
 
+    /// Whether what the node is in is left out as it is far away
+    /// (`content-visibility: auto`), for `checkVisibility`. Asking does not lay
+    /// it out. The default leaves nothing out.
+    fn is_skipped(&mut self, view: &DomView, node: NodeId) -> bool {
+        let _ = (view, node);
+        false
+    }
+
     /// The boxes of the text and the elements in a range, for
     /// `Range.getClientRects`, in viewport coordinates as `[x, y, width,
     /// height]`: one for each line box that a text in it takes part in, cut to

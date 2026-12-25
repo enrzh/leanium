@@ -1896,7 +1896,8 @@
     },
     scrollIntoViewIfNeeded() { rare(8).scrollIntoView(this, 3, 3, 0); },
     checkVisibility(options) {
-      if (native.rect(this) === undefined) return false;
+      // What is skipped as it is far away is not laid out for the question.
+      if (native.skipped(this) ? options?.contentVisibilityAuto : native.rect(this) === undefined) return false;
       if ((options?.visibilityProperty || options?.checkVisibilityCSS)
         && /^(hidden|collapse)$/.test(native.computed(this, 'visibility'))) return false;
       if (options?.opacityProperty || options?.checkOpacity) {
