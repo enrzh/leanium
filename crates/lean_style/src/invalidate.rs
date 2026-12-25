@@ -1129,6 +1129,19 @@ impl<'a> Invalidator<'a> {
         }
         self.marks.mark(doc, node);
         self.renamed(node, name, old, new);
+        // `dir` takes text out of the scan of an element around, or puts it
+        // back, and an input takes its direction from its value.
+        if name.eq_ignore_ascii_case("dir") {
+            if let Some(p) = doc.parent(node) {
+                self.direction(p);
+            }
+        } else if doc.tag(node) == Some(a::INPUT)
+            && (name.eq_ignore_ascii_case("value") || name.eq_ignore_ascii_case("type"))
+        {
+            if let Some(d) = self.deps.attrs.get("dir") {
+                self.apply(Changed::One(node), d);
+            }
+        }
         // Selectors have the name without the prefix.
         if let Some((_, local)) = name.split_once(':') {
             if let Some(d) = self.deps.attrs.get(local) {
@@ -1208,9 +1221,15 @@ impl<'a> Invalidator<'a> {
         let deps = self.deps;
         self.apply(Changed::One(parent), &deps.empty);
         // The text decides about the direction of what is around.
+        self.direction(parent);
+    }
+
+    /// What is in `node` may give the element that it is in, or one around,
+    /// another direction.
+    fn direction(&mut self, node: NodeId) {
+        let (doc, deps) = (self.doc, self.deps);
         if let Some(d) = deps.attrs.get("dir") {
-            let doc = self.doc;
-            let mut around = std::iter::once(parent).chain(doc.ancestors(parent));
+            let mut around = std::iter::once(node).chain(doc.ancestors(node));
             if let Some(n) = around.find(|n| has_auto_direction(doc, *n)) {
                 self.apply(Changed::One(n), d);
             }
