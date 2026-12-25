@@ -371,7 +371,8 @@ impl<'d> Plan<'d> {
             false => (false, 0),
         });
         let mut kids = kids.into_iter();
-        let some = |id: u32| Some(id).filter(|id| *id != NONE);
+        // A link to a box that is not there must not end the program.
+        let some = |id: u32| Some(id).filter(|id| *id != NONE && (*id as usize) < t.boxes.len());
         let (mut at, mut n, mut named) = (0, 0, 0);
         while (n as usize) < t.boxes.len() {
             n += 1;
