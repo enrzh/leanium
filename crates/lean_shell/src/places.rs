@@ -83,9 +83,15 @@ fn into_view(how: ScrollAlign, (from, to): (f32, f32), size: f32, offset: f32) -
         ScrollAlign::Start => from,
         ScrollAlign::Center => (from + to - size) / 2.0,
         ScrollAlign::End => to - size,
-        ScrollAlign::Nearest if from < offset => from,
-        ScrollAlign::Nearest if to > offset + size => (to - size).min(from),
-        ScrollAlign::Nearest => offset,
+        // What is larger than the window goes there with its near end, and
+        // stays if it already fills it.
+        ScrollAlign::Nearest => match (from < offset, to > offset + size) {
+            (true, false) if to - from > size => to - size,
+            (true, false) => from,
+            (false, true) if to - from > size => from,
+            (false, true) => to - size,
+            _ => offset,
+        },
     }
 }
 
@@ -251,7 +257,12 @@ impl Places<'_> {
         let client = [b.border[3], b.border[0], w.max(0.0), h.max(0.0)].map(f64::from);
         let (offset, content) = match self.scroller(node) {
             Some(s) => ([s.offset.x, s.offset.y].map(f64::from), [s.content.width, s.content.height].map(f64::from)),
-            None => ([0.0; 2], [client[2], client[3]]),
+            // What sticks out of it counts here, too.
+            None => {
+                let all = self.layout.overflow_size(node, &mut self.index.borrow_mut());
+                let all = all.map_or([0.0; 2], |s| [s.width, s.height].map(f64::from));
+                ([0.0; 2], [client[2].max(all[0]), client[3].max(all[1])])
+            }
         };
         Some(ScrollBox { offset, content, client })
     }
@@ -377,5 +388,7 @@ mod tests {
         assert_eq!(at(Nearest, 20.0, 40.0), 20.0);
         assert_eq!(at(Nearest, 300.0, 320.0), 220.0);
         assert_eq!(at(Nearest, 300.0, 520.0), 300.0, "too tall");
+        assert_eq!(at(Nearest, 0.0, 120.0), 20.0, "too tall, from above");
+        assert_eq!(at(Nearest, 0.0, 500.0), 50.0, "fills the window already");
     }
 }
