@@ -743,13 +743,17 @@ impl Document {
 
     pub(crate) fn sweep_names_if_worthwhile(&mut self) {
         if self.interner.wants_sweep() {
-            self.sweep_names();
+            self.forget_names();
         }
     }
 
-    /// Only for when all atoms in use are pinned or stored in an element.
+    /// Forgets ids and classes that no element has and nobody asked for now,
+    /// whatever the size; see [`Document::set_max_name_bytes`]. For who is about
+    /// to refuse a name because of [`Document::name_bytes`]. O(document), so if
+    /// that makes little room, do not call it again before there are many more.
     #[cold]
-    fn sweep_names(&mut self) {
+    pub fn forget_names(&mut self) {
+        // All atoms in use are pinned or stored in an element here.
         let mut used = self.interner.used();
         // Freed elements have nothing.
         for e in self.elements.iter() {
@@ -2194,7 +2198,7 @@ impl Document {
     fn free_node(&mut self, id: NodeId) {
         let n = *self.node(id);
         if n.flags & NAMED != 0 {
-            self.forget_names(id);
+            self.forget_rare_names(id);
         }
         match n.kind {
             None => return,
@@ -2243,7 +2247,7 @@ impl Document {
         self.free = Some(id);
     }
 
-    fn forget_names(&mut self, id: NodeId) {
+    fn forget_rare_names(&mut self, id: NodeId) {
         self.names.remove(&(id, Atom::EMPTY));
         let list: Vec<Atom> = self.attrs(id).map(|a| a.name).collect();
         for name in list {

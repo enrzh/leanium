@@ -3,7 +3,7 @@
 //! use smaller inputs and a loose bound. `examples/hostile.rs` prints times.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lean_dom::{
@@ -224,10 +224,6 @@ fn each_limit_cuts_and_says_so() {
     assert!(d.memory_usage().total() < 300 << 20);
 }
 
-/// How many names all parsers keep is counted for the process, so tests that
-/// keep many take turns.
-static KEEPS_NAMES: Mutex<()> = Mutex::new(());
-
 /// Formatting elements with 4,000 new names each.
 fn many_names(tags: usize, end: &str) -> String {
     let tag = |t: usize| {
@@ -239,31 +235,32 @@ fn many_names(tags: usize, end: &str) -> String {
 
 #[test]
 fn names_that_are_kept_are_limited() {
-    let _turn = KEEPS_NAMES.lock();
     let all = ParseLimits::default();
     assert_eq!(limited(&many_names(6, "</b>"), all).parse_report().stopped, None);
-    assert_eq!(limited(&many_names(6, ""), all).parse_report().stopped, Some(LimitHit::Work));
+    assert_eq!(limited(&many_names(12, ""), all).parse_report().stopped, Some(LimitHit::Work));
     // The same names again and again are not many.
     let same = "<b data-one=1 data-two=2><my-element/>".to_owned();
     assert_eq!(limited(&same.repeat(3_000), all).parse_report().stopped, None);
 }
 
 #[test]
-fn names_that_another_parser_keeps_count_for_that_one() {
-    let _turn = KEEPS_NAMES.lock();
+fn a_page_is_not_cut_for_the_names_of_other_parsers() {
     let feed = |html: &str| {
         let mut p = HtmlParser::new(&ParseOptions::default(), &ParseLimits::default());
         p.feed(html.as_bytes());
         p
     };
-    let first = feed(&many_names(2, ""));
-    // An ordinary page is not cut for what another does, one that adds many is.
-    let page: String = (0..2_000).map(|i| format!("<my-tag data-{i}={i}>x</my-tag>")).collect();
+    let paused: Vec<HtmlParser> = (0..40)
+        .map(|i| feed(&many_names(2, "").replace("attribute", &format!("attribute-{i}-"))))
+        .collect();
+    // This one keeps some hundred names itself.
+    let open: String = (0..400).map(|i| format!("<my-element-{i}>")).collect();
+    let page = open + &"<p data-one=1 data-two=2>x</p>".repeat(2_000);
     assert_eq!(feed(&page).finish().parse_report().stopped, None);
-    assert_eq!(feed(&many_names(1, "")).finish().parse_report().stopped, Some(LimitHit::Work));
-    // Until the names are gone.
-    assert_eq!(first.finish().parse_report().stopped, None);
     assert_eq!(feed(&many_names(1, "")).finish().parse_report().stopped, None);
+    for p in paused {
+        assert_eq!(p.finish().parse_report().stopped, None);
+    }
 }
 
 #[test]
@@ -279,7 +276,6 @@ fn a_fragment_with_too_many_nodes_does_not_make_them_first() {
 
 #[test]
 fn names_of_html_are_not_dearer_when_others_are_kept() {
-    let _turn = KEEPS_NAMES.lock();
     // Nearly all of the elements are closed early, and their names are kept.
     let open: String = (0..6_000).map(|i| format!("<x-name{i}>")).collect();
     let page = |tag: &dyn Fn(usize) -> String| {
@@ -588,4 +584,29 @@ fn values_of_copies_do_not_become_names_at_once() {
     assert!(copies.iter().all(|&n| d.attr_by_name(n, "data-x") == Some(&long[..])));
     let more = d.memory_usage().total() - before;
     assert!(more < 2_200_000, "{more}");
+}
+
+#[test]
+fn names_can_be_forgotten_before_it_is_time() {
+    let mut d = Document::new();
+    let [el, other] = [(); 2].map(|_| d.create_element("p"));
+    d.set_attr(other, "id", "in-use").unwrap();
+    let (id, kept) = (d.id(other), d.intern("asked-for"));
+    for i in 0..10_000 {
+        d.set_attr(el, "id", &format!("an-id-like-others-{i}")).unwrap();
+    }
+    // Far from the limit nothing happens by itself.
+    assert_eq!(d.name_sweeps(), 0);
+    let before = d.name_bytes();
+    d.forget_names();
+    assert_eq!(d.name_sweeps(), 1);
+    // Only the 4 bytes for each place stay.
+    assert!(d.name_bytes() < 41_000 && before > 300_000, "{before} {}", d.name_bytes());
+    assert_eq!((d.id(other), d.peek_atom("in-use")), (id, id));
+    assert_eq!((d.peek_atom("asked-for"), d.atom_str(kept)), (Some(kept), "asked-for"));
+    assert_eq!(d.id(el).map(|a| d.atom_str(a)), Some("an-id-like-others-9999"));
+    assert_eq!(d.peek_atom("an-id-like-others-1"), None);
+    // One that comes back is found again.
+    d.set_attr(el, "id", "an-id-like-others-1").unwrap();
+    assert!(d.id(el).is_some() && d.id(el) == d.peek_atom("an-id-like-others-1"));
 }
