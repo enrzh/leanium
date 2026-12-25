@@ -2355,6 +2355,11 @@ impl<'a> Update<'a> {
             if !same_widths && side_of(&self.r.tree, &self.r.styles, x).is_some() {
                 return climb("width by content at a side");
             }
+            // By a ratio it is at least as wide as that.
+            let by_ratio = st.rare.aspect_ratio.ratio.is_some();
+            if !same_widths && by_ratio && crate::sized::is_auto(&l.width) {
+                return climb("width by content and ratio");
+            }
             if self.closed(x) {
                 loose = false;
             } else if loose && self.next_rises(x) {

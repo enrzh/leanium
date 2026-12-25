@@ -1432,7 +1432,19 @@ impl<'a> Engine<'a> {
         let h = self.known_heights(id, e).0?;
         let st = self.st(id);
         let w = Self::width_by_ratio(st, h, q, e);
+        let w = self.least_by_content(id, w, e);
         Some(self.clamp_width(id, w, None, 0.0, e))
+    }
+
+    /// A width that comes from the height by a ratio is at least that of the
+    /// content (CSS Sizing 4 section 5.1.2), unless `min-width` says something
+    /// else or what does not fit is cut.
+    fn least_by_content(&mut self, id: u32, w: f32, e: &Edges) -> f32 {
+        let open = self.st(id).layout.min_width == Dim::Auto;
+        if !open || self.t.b(id).has(CLIP) || self.crosses(id) {
+            return w;
+        }
+        w.max(self.content_sizes_in(id, e).0)
     }
 
     pub fn width_by_ratio(st: &ComputedStyle, h: f32, q: f32, e: &Edges) -> f32 {
@@ -1470,6 +1482,7 @@ impl<'a> Engine<'a> {
             return None;
         }
         let w = Self::width_by_ratio(st, h, q, e);
+        let w = self.least_by_content(id, w, e);
         let w = self.sized(id, &st.layout.width, w, Some(basis), e, 0);
         Some(self.clamp_width(id, w, Some(basis), avail, e))
     }
