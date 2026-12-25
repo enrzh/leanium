@@ -18,12 +18,14 @@ type Asked = Arc<Mutex<Vec<String>>>;
 /// A document that does what it is told, and tells the page who it is.
 const OBEYS: &str = "<script>const tell = (t) => top.postMessage(location.pathname + ' ' + t, '*');
     onmessage = (e) => { try { eval(e.data) } catch (x) { tell('threw ' + x) } }; tell('here')</script>";
+/// A policy that a document sets for itself.
+const META: &str = "<meta http-equiv=content-security-policy content=\"connect-src 'none'\">";
 /// A worker that makes documents of what it is sent, and says where they are.
 const MAKES: &str = "onmessage = (e) => postMessage(URL.createObjectURL(new Blob([e.data], { type: 'text/html' })))";
 const HEAR: &str = "<script>const heard = []; onmessage = (e) => heard.push(e.origin + ' ' + e.data)</script>";
 
 /// Serves `page` at `/`, something that may not be framed at `/refuses`, a
-/// document that may not connect to anything at `/strict`, and one that
+/// document that may not connect to anything at `/strict` and `/meta`, and one that
 /// [`OBEYS`] at any other path, as that does too. The scripts are for workers.
 fn serve(page: &str) -> (Arc<Client>, Asked) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -45,9 +47,11 @@ fn serve(page: &str) -> (Arc<Client>, Asked) {
                 let path = head.split(' ').nth(1).unwrap_or("/").to_owned();
                 let host = head.lines().filter_map(|l| l.split_once(':')).find(|(k, _)| k.eq_ignore_ascii_case("host"));
                 log.lock().unwrap().push(format!("{}{path}", host.map_or("", |h| h.1.trim())));
+                let meta = format!("{META}{OBEYS}");
                 let (status, extra, body) = match path.as_str() {
                     "/" => ("200 OK", "", page.as_str()),
                     "/strict" => ("200 OK", "content-security-policy: connect-src 'none'\r\n", OBEYS),
+                    "/meta" => ("200 OK", "", meta.as_str()),
                     "/free.js" => ("200 OK", "", MAKES),
                     "/strict.js" => ("200 OK", "content-security-policy: connect-src 'none'\r\n", MAKES),
                     "/other.js" => ("200 OK", "content-security-policy: img-src 'none'\r\n", MAKES),
@@ -576,6 +580,20 @@ fn a_blob_goes_by_the_policies_of_the_worker_that_made_it() {
             });
         }
     }
+}
+
+/// The policy of the worker takes the place of that of the document. If what is
+/// made sets the same one for itself, that is not the one that went.
+#[test]
+fn a_blob_sets_the_policy_of_its_document_again() {
+    let made = format!("<head>{META}</head>{}", MADE.replace("tell([", "fetch('http://b.test/secret').then(() => tell('got'), () => tell('refused')); tell(["));
+    let (client, asked) = serve(&framed("src=http://b.test/meta"));
+    visit(&client, |p| {
+        p.until("heard.join(';')", "http://b.test /meta here");
+        p.say(&format!("self.w = new Worker('/other.js'); w.onmessage = (e) => {{ location = e.data }}; w.postMessage({made:?})"));
+        p.until("heard.at(-1)", "http://b.test blob refused");
+        assert!(!asked.lock().unwrap().iter().any(|u| u == "b.test/secret"));
+    });
 }
 
 /// A local page shows what it has made itself as its own, but not what a worker
