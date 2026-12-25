@@ -1123,6 +1123,15 @@ impl JsHost for LiveHost {
         self.shell.dialog(kind, message, default)
     }
 
+    /// `requestSubmit()` when no listener has refused; the session does it.
+    /// (`submit()` is that of `bridge.js`, which a control of the form with
+    /// that name hides.)
+    fn submit_form(&mut self, _: &DomView, form: NodeId, submitter: Option<NodeId>) -> bool {
+        let nodes = [form].into_iter().chain(submitter).collect();
+        self.view.borrow_mut().note("submit", Vec::new(), nodes);
+        true
+    }
+
     fn open_window(&mut self, url: &str, _: &str, _: &str) -> bool {
         if !url.is_empty() {
             self.view.borrow_mut().note("open", vec![url.to_owned()], Vec::new());
@@ -1237,5 +1246,25 @@ impl JsHost for LiveHost {
 
     fn unix_time_origin(&mut self) -> Option<f64> {
         self.shell.unix_time_origin()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// What the shell answers for a page rendered once and nobody for one that
+    /// stays open would work in no window.
+    #[test]
+    fn answers_all_that_the_shell_does() {
+        let answered = |text: &str, from: &str| -> Vec<String> {
+            let text = &text[text.find(from).unwrap()..];
+            let text = &text[..text.find("\n}\n").unwrap()];
+            let name = |l: &str| l.strip_prefix("    fn ").map(|l| l.split(['(', '<']).next().unwrap().to_owned());
+            text.lines().filter_map(name).collect()
+        };
+        let shell = answered(include_str!("../script_host.rs"), "impl JsHost for ShellHost");
+        let live = answered(include_str!("view.rs"), "impl JsHost for LiveHost");
+        assert!(shell.len() > 60);
+        let missing: Vec<_> = shell.iter().filter(|n| !live.contains(n)).collect();
+        assert!(missing.is_empty(), "{missing:?}");
     }
 }

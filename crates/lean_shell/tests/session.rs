@@ -322,6 +322,21 @@ fn lists() {
     );
 }
 
+/// Neither a control of that name nor a method of the page is in the way.
+#[test]
+fn script_submits_a_form_with_a_control_named_submit() {
+    let html = "<form id=f action='https://f.test/s'><input name=q value=1><button name=submit value=go id=b>go</button></form>\
+        <form id=g action='https://g.test/s'><input name=q value=2></form><script>g.submit = () => document.title = 'own'</script>";
+    with(html, |p| {
+        p.eval("f.requestSubmit(b)");
+        assert_eq!(p.navigations(), [("https://f.test/s?q=1&submit=go".into(), false)]);
+        p.updates.clear();
+        p.eval("g.requestSubmit()");
+        assert_eq!(p.navigations(), [("https://g.test/s?q=2".into(), false)]);
+        assert_eq!(p.eval("document.title"), "");
+    });
+}
+
 #[test]
 fn links_forms_and_prevention() {
     let html = "<a id=a href='https://a.test/x'>a</a> <a id=b href='https://b.test/' target=_blank>b</a> \
