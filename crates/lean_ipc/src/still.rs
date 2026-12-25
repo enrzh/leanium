@@ -1,26 +1,30 @@
-//! A page as still pictures: the first messages of [`Role::Page`](crate::Role).
+//! A page as pictures of rows of tiles: the messages of [`Role::Page`](crate::Role).
 //!
 //! The browser fetches the document and hands it over; the page process lays it
-//! out, runs its first scripts and paints rows of tiles, each as wide as the
-//! page, when they are asked for. There is no input yet. It is a step to the
-//! messages of [`scene`](crate::scene), whose pictures it uses.
+//! out, runs its scripts and paints rows of tiles, each as wide as the page,
+//! when they are asked for. It is a step to the messages of
+//! [`scene`](crate::scene), whose pictures it uses.
 //!
 //! ```text
 //! browser                               page process
 //!   Open, Data ... ------------------->   as many bytes as Open says
-//!            <------------------------   Laid
+//!            <------------------------   Laid, again when the page changes
+//!   Shown --------------------------->   the next Laid may come
 //!   Row  ---- about row + 1 --------->
 //!            <------------------------   Head, Piece ... | Nothing
-//!   Resize -------------------------->   Laid
+//!   Resize -- about its number ------>
+//!            <------------------------   Laid ..., Done about that number
 //! ```
 
+use crate::act::{Act, Tell};
 use crate::frame::{Message, Rule};
 use crate::scene::News;
+use crate::want::{Got, Want, MAX_GOT, MAX_PIECE, MAX_REASON, MAX_WANT};
 use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 1;
+pub const BUILD: u64 = 2;
 /// Longest piece of a document.
 pub const MAX_DATA: usize = 64 << 10;
 /// Longest document.
@@ -38,7 +42,17 @@ const OPEN: u16 = FIRST_OWN + 32;
 const DATA: u16 = FIRST_OWN + 33;
 const ROW: u16 = FIRST_OWN + 34;
 const RESIZE: u16 = FIRST_OWN + 35;
+const SHOWN: u16 = FIRST_OWN + 36;
+const ACT: u16 = FIRST_OWN + 37;
+const ANSWER: u16 = FIRST_OWN + 38;
+const GOT: u16 = FIRST_OWN + 39;
+const PIECE_OF: u16 = FIRST_OWN + 40;
+const REFUSED: u16 = FIRST_OWN + 41;
 const LAID: u16 = FIRST_OWN + 32;
+const DONE: u16 = FIRST_OWN + 33;
+const TELL: u16 = FIRST_OWN + 34;
+const ASK: u16 = FIRST_OWN + 35;
+const WANT: u16 = FIRST_OWN + 36;
 
 fn text(from: &mut Reader<'_>, max: usize, what: &'static str) -> Result<String, Fault> {
     from.text(max, what).map(str::to_owned)
@@ -105,6 +119,23 @@ pub enum Down {
     Row(u32),
     /// The window has another size.
     Resize(Window),
+    /// The last [`Up::Laid`] is taken in.
+    Shown,
+    /// Input; `about` is its number.
+    Act(Act),
+    /// The answer to [`Up::Ask`].
+    Answer {
+        /// From the question.
+        number: u32,
+        /// OK, not cancel.
+        accept: bool,
+    },
+    /// The head of what [`Up::Want`] asked for; `about` is its number.
+    Got(Got),
+    /// The next bytes of its body.
+    Piece(Vec<u8>),
+    /// It cannot be had.
+    Refused(String),
 }
 
 impl Message for Down {
@@ -114,6 +145,12 @@ impl Message for Down {
             Down::Data(_) => DATA,
             Down::Row(_) => ROW,
             Down::Resize(_) => RESIZE,
+            Down::Shown => SHOWN,
+            Down::Act(_) => ACT,
+            Down::Answer { .. } => ANSWER,
+            Down::Got(_) => GOT,
+            Down::Piece(_) => PIECE_OF,
+            Down::Refused(_) => REFUSED,
         }
     }
 
@@ -135,6 +172,15 @@ impl Message for Down {
             Down::Data(bytes) => to.bytes(bytes),
             Down::Row(row) => to.u32(*row),
             Down::Resize(window) => window.write(to),
+            Down::Shown => {}
+            Down::Act(act) => act.write(to),
+            Down::Answer { number, accept } => {
+                to.u32(*number);
+                to.bool(*accept);
+            }
+            Down::Got(got) => got.write(to),
+            Down::Piece(bytes) => to.bytes(bytes),
+            Down::Refused(why) => to.text(&why[..why.floor_char_boundary(MAX_REASON)]),
         }
     }
 
@@ -144,6 +190,13 @@ impl Message for Down {
             DATA => Some(Rule::bulk(MAX_DATA + 4)),
             ROW => Some(Rule::urgent(4)),
             RESIZE => Some(Rule::urgent(12)),
+            SHOWN => Some(Rule::urgent(0)),
+            ACT => Some(Rule::urgent(Act::MAX)),
+            ANSWER => Some(Rule::urgent(5)),
+            // All in one lane, so that they stay in order.
+            GOT => Some(Rule::bulk(MAX_GOT)),
+            PIECE_OF => Some(Rule::bulk(MAX_PIECE + 4)),
+            REFUSED => Some(Rule::bulk(MAX_REASON + 4)),
             _ => None,
         }
     }
@@ -165,6 +218,12 @@ impl Message for Down {
             DATA => from.bytes(MAX_DATA, "document").map(|b| Down::Data(b.to_vec())),
             ROW => from.u32().map(Down::Row),
             RESIZE => Window::read(from).map(Down::Resize),
+            SHOWN => Ok(Down::Shown),
+            ACT => Act::read(from).map(Down::Act),
+            ANSWER => Ok(Down::Answer { number: from.u32()?, accept: from.bool()? }),
+            GOT => Got::read(from).map(Down::Got),
+            PIECE_OF => from.bytes(MAX_PIECE, "body").map(|b| Down::Piece(b.to_vec())),
+            REFUSED => text(from, MAX_REASON, "reason").map(Down::Refused),
             _ => Err(Fault::Kind(kind)),
         }
     }
@@ -179,6 +238,8 @@ pub struct Laid {
     pub background: u32,
     /// Its title.
     pub title: String,
+    /// The window that it was laid out for.
+    pub window: Window,
 }
 
 /// From the page process.
@@ -188,6 +249,19 @@ pub enum Up {
     Laid(Laid),
     /// A picture of a row: [`News::Head`], [`News::Piece`] or [`News::Nothing`].
     Picture(News),
+    /// The message with the number in `about` is handled, and what came of it
+    /// was sent before. `quiet`: nothing more will happen for a while.
+    Done {
+        /// Nothing is under way.
+        quiet: bool,
+    },
+    /// What the page wants or says; `about` is the number of the last command.
+    Tell(Tell),
+    /// A script waits for the answer to a dialog with this number. Its words
+    /// are not sent: the browser only asks the user before a page is left.
+    Ask(u32),
+    /// Something to load; `about` is a number of the page process.
+    Want(Want),
 }
 
 impl Message for Up {
@@ -195,6 +269,10 @@ impl Message for Up {
         match self {
             Up::Laid(_) => LAID,
             Up::Picture(news) => news.kind(),
+            Up::Done { .. } => DONE,
+            Up::Tell(_) => TELL,
+            Up::Ask(_) => ASK,
+            Up::Want(_) => WANT,
         }
     }
 
@@ -205,14 +283,23 @@ impl Message for Up {
                 to.u32(l.content.1);
                 to.u32(l.background);
                 to.text(&l.title[..l.title.floor_char_boundary(MAX_TEXT)]);
+                l.window.write(to);
             }
+            Up::Done { quiet } => to.bool(*quiet),
+            Up::Tell(tell) => tell.write(to),
+            Up::Ask(number) => to.u32(*number),
+            Up::Want(want) => want.write(to),
             Up::Picture(news) => news.write(to),
         }
     }
 
     fn rule(kind: u16) -> Option<Rule> {
         match kind {
-            LAID => Some(Rule::urgent(MAX_TEXT + 16)),
+            LAID => Some(Rule::urgent(MAX_TEXT + 32)),
+            DONE => Some(Rule::urgent(1)),
+            TELL => Some(Rule::urgent(Tell::MAX)),
+            ASK => Some(Rule::urgent(4)),
+            WANT => Some(Rule::bulk(MAX_WANT)),
             // Not a change: there are no looks here.
             65..=67 => News::rule(kind),
             _ => None,
@@ -227,8 +314,13 @@ impl Message for Up {
                     return Err(Fault::Value("size of the page"));
                 }
                 let background = from.u32()?;
-                Ok(Up::Laid(Laid { content, background, title: from.text(MAX_TEXT, "title")?.to_owned() }))
+                let title = from.text(MAX_TEXT, "title")?.to_owned();
+                Ok(Up::Laid(Laid { content, background, title, window: Window::read(from)? }))
             }
+            DONE => from.bool().map(|quiet| Up::Done { quiet }),
+            TELL => Tell::read(from).map(Up::Tell),
+            ASK => from.u32().map(Up::Ask),
+            WANT => Want::read(from).map(Up::Want),
             65..=67 => News::read(kind, from).map(Up::Picture),
             _ => Err(Fault::Kind(kind)),
         }

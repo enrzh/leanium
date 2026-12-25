@@ -8,8 +8,11 @@ use std::net::TcpListener;
 use std::process::Command;
 
 /// The title says what the first script could do.
-const PAGE: &str = "<title>no script</title><body style='background:#123456'><p>fenced</p>\
-                    <script>document.title = 'script ran'</script>";
+const PAGE: &str = "<title>no script</title><body style='margin:0;background:#123456'>\
+                    <button style='width:200px;height:100px' onclick='document.title = `clicked`'>fenced</button>\
+                    <a href='/next' style='display:block;height:100px'>next</a>\
+                    <script>document.title = 'script ran'</script>\
+                    <script src='/more.js'></script>";
 
 fn serve() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -17,9 +20,15 @@ fn serve() -> String {
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
             let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let first = lines.next().and_then(Result::ok).unwrap_or_default();
             while lines.next().is_some_and(|l| l.is_ok_and(|l| !l.is_empty())) {}
-            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\nconnection: close";
-            let _ = write!(stream, "{head}\r\ncontent-length: {}\r\n\r\n{PAGE}", PAGE.len());
+            let (kind, body) = if first.contains("/more.js") {
+                ("text/javascript", "document.title = 'loaded ' + document.title")
+            } else {
+                ("text/html", PAGE)
+            };
+            let head = "HTTP/1.1 200 OK\r\nconnection: close";
+            let _ = write!(stream, "{head}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\n\r\n{body}", body.len());
         }
     });
     url
@@ -30,7 +39,7 @@ fn a_page_is_shown_from_its_own_process() {
     let url = serve();
     let file = std::env::temp_dir().join(format!("lean_window-page-{}.txt", std::process::id()));
     let shot = file.with_extension("png");
-    let script = format!("open {url}\nwait-loaded\nexpect-title script ran\nscreenshot {}\nquit\n", shot.display());
+    let script = format!("open {url}\nwait-loaded\nexpect-title loaded script ran\nclick 100 50\nwait-idle\nexpect-title clicked\nclick 100 150\nwait-loaded\nwait-idle\nexpect-url {url}next\nback\nwait-loaded\nscreenshot {}\nquit\n", shot.display());
     std::fs::write(&file, script).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_leanium-window"))
         .args(["--offscreen", "--page-processes", "--local-only", "--size", "640x480", "--script"])

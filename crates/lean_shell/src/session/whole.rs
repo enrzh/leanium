@@ -22,6 +22,11 @@ pub struct Whole {
 }
 
 impl Arrived {
+    /// What the browser judges by when another process shows the document.
+    pub fn judge(&self) -> crate::security::Judge {
+        crate::security::Judge { security: self.security.clone(), client: self.client.clone() }
+    }
+
     /// Waits for all of the body, up to `max` bytes. For a thread that may
     /// wait.
     pub fn into_whole(mut self, max: usize) -> Result<Whole, String> {

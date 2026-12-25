@@ -17,6 +17,8 @@ path = "src/main.rs"
 [dependencies]
 lean_dom = { path = "../lean_dom" }
 lean_net = { path = "../lean_net" }
+# What a page without a network asks the browser for.
+lean_ipc = { path = "../lean_ipc" }
 lean_style = { path = "../lean_style" }
 lean_paint = { path = "../lean_paint" }
 lean_layout = { path = "../lean_layout" }

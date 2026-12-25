@@ -1,0 +1,156 @@
+//! Input and what a page wants, between the types of the engine and those of
+//! the messages to a page process. Both processes use this.
+
+use lean_ipc::act::{Act, Key as WireKey, Tell, MAX_PASTE, MAX_TITLE, MAX_URL};
+use lean_shell::session::{Command, Cursor, Key, Listens, Mods, MouseKind, Update};
+
+/// The pointers, in the order of [`Cursor`].
+const CURSORS: [Cursor; 36] = {
+    use Cursor::*;
+    [
+        Auto, Default, None, ContextMenu, Help, Pointer, Progress, Wait, Cell, Crosshair, Text, VerticalText, Alias, Copy, Move,
+        NoDrop, NotAllowed, Grab, Grabbing, EResize, NResize, NeResize, NwResize, SResize, SeResize, SwResize, WResize, EwResize,
+        NsResize, NeswResize, NwseResize, ColResize, RowResize, AllScroll, ZoomIn, ZoomOut,
+    ]
+};
+
+/// The pointer of this number.
+pub fn cursor(number: u8) -> Cursor {
+    CURSORS.get(usize::from(number)).copied().unwrap_or(Cursor::Default)
+}
+
+fn bits(mods: Mods) -> u8 {
+    u8::from(mods.shift) | u8::from(mods.ctrl) << 1 | u8::from(mods.alt) << 2 | u8::from(mods.meta) << 3
+}
+
+fn mods(bits: u8) -> Mods {
+    Mods { shift: bits & 1 != 0, ctrl: bits & 2 != 0, alt: bits & 4 != 0, meta: bits & 8 != 0 }
+}
+
+const NAMED: [Key; 17] = [
+    Key::Enter, Key::Escape, Key::Tab, Key::Backspace, Key::Delete, Key::Left, Key::Right, Key::Up, Key::Down, Key::Home,
+    Key::End, Key::PageUp, Key::PageDown, Key::Shift, Key::Control, Key::Alt, Key::Meta,
+];
+
+fn key_out(key: &Key) -> WireKey {
+    let (code, f, text) = match key {
+        Key::Text(text) => (0, 0, text.clone()),
+        Key::F(n) => (1, *n, String::new()),
+        other => (NAMED.iter().position(|k| k == other).map_or(3, |i| i as u8 + 2), 0, String::new()),
+    };
+    WireKey { code, f, text }
+}
+
+fn key_in(key: WireKey) -> Key {
+    match key.code {
+        0 => Key::Text(key.text),
+        1 => Key::F(key.f),
+        code => NAMED.get(usize::from(code.saturating_sub(2))).cloned().unwrap_or(Key::Escape),
+    }
+}
+
+/// What the page process is told of a command; `None` for those that go another
+/// way or not at all.
+pub fn act(command: &Command) -> Option<Act> {
+    Some(match command {
+        Command::Mouse { kind, point, mods } => {
+            let (kind, button) = match *kind {
+                MouseKind::Move => (0, 0),
+                MouseKind::Leave => (1, 0),
+                MouseKind::Down(button) => (2, button),
+                MouseKind::Up(button) => (3, button),
+            };
+            Act::Mouse { kind, button, point: *point, mods: bits(*mods) }
+        }
+        Command::Wheel { point, delta, mods, notched } => Act::Wheel { point: *point, delta: *delta, mods: bits(*mods), notched: *notched },
+        Command::Key { key, mods, down, paste } => Act::Key { key: key_out(key), mods: bits(*mods), down: *down, paste: paste.clone() },
+        Command::Compose { text, caret, done, acts } => {
+            Act::Compose { text: text.clone(), caret: caret.and_then(|c| u32::try_from(c).ok()), done: *done, acts: *acts }
+        }
+        Command::Scroll(x, y) => Act::Scroll(*x, *y),
+        Command::Visible(on) => Act::Visible(*on),
+        Command::DarkMode(on) => Act::DarkMode(*on),
+        Command::ReduceMotion(on) => Act::ReduceMotion(*on),
+        Command::Covered(on) => Act::Covered(*on),
+        Command::Eval(source) => Act::Eval(source.clone()),
+        Command::Contains(what) => Act::Contains(what.clone()),
+        Command::Leave => Act::Leave,
+        Command::Travel { url, state } => Act::Travel { url: url.clone(), state: *state },
+        Command::Fragment(fragment) => Act::Fragment(fragment.clone()),
+        _ => return None,
+    })
+}
+
+/// The command of what the browser has told.
+pub fn command(act: Act) -> Command {
+    match act {
+        Act::Mouse { kind, button, point, mods: m } => {
+            let kind = match kind {
+                0 => MouseKind::Move,
+                2 => MouseKind::Down(button),
+                3 => MouseKind::Up(button),
+                _ => MouseKind::Leave,
+            };
+            Command::Mouse { kind, point, mods: mods(m) }
+        }
+        Act::Wheel { point, delta, mods: m, notched } => Command::Wheel { point, delta, mods: mods(m), notched },
+        Act::Key { key, mods: m, down, paste } => Command::Key { key: key_in(key), mods: mods(m), down, paste },
+        Act::Compose { text, caret, done, acts } => {
+            // Where the engine can cut the text.
+            let caret = caret.map(|c| text.floor_char_boundary(c as usize));
+            Command::Compose { text, caret, done, acts }
+        }
+        Act::Scroll(x, y) => Command::Scroll(x, y),
+        Act::Visible(on) => Command::Visible(on),
+        Act::DarkMode(on) => Command::DarkMode(on),
+        Act::ReduceMotion(on) => Command::ReduceMotion(on),
+        Act::Covered(on) => Command::Covered(on),
+        Act::Eval(source) => Command::Eval(source),
+        Act::Contains(what) => Command::Contains(what),
+        Act::Leave => Command::Leave,
+        Act::Travel { url, state } => Command::Travel { url, state },
+        Act::Fragment(fragment) => Command::Fragment(fragment),
+    }
+}
+
+/// The bits of [`Tell::Listens`].
+pub fn listens(bits: u8) -> Listens {
+    Listens { keys: bits & 1 != 0, wheel: bits & 2 != 0, blocking_wheel: bits & 4 != 0, editing: bits & 8 != 0, unload: bits & 16 != 0 }
+}
+
+/// What the browser is told of an update; `None` for what a page in a process of
+/// its own cannot ask for.
+pub fn tell(update: Update) -> Option<Tell> {
+    Some(match update {
+        Update::Listens(l) => Tell::Listens(
+            u8::from(l.keys) | u8::from(l.wheel) << 1 | u8::from(l.blocking_wheel) << 2 | u8::from(l.editing) << 3 | u8::from(l.unload) << 4,
+        ),
+        Update::Title(title) => Tell::Title(title),
+        Update::Hover { cursor, link } => {
+            Tell::Hover { cursor: CURSORS.iter().position(|c| *c == cursor).map_or(1, |i| i as u8), link }
+        }
+        Update::ScrollTo(x, y) => Tell::ScrollTo(x, y),
+        Update::KeyDefault(..) => Tell::KeyDefault,
+        Update::WheelDefault { .. } => Tell::WheelDefault,
+        Update::Clipboard(text) => Tell::Clipboard(text),
+        Update::Evaluated(result) => Tell::Evaluated(result),
+        Update::Contains(yes) => Tell::Contains(yes),
+        Update::Leave(yes) => Tell::Leave(yes),
+        // Files are not to be saved or sent from here.
+        Update::Navigate { to, new_tab, replace } => {
+            if to.download.is_some() || to.url.len() > MAX_URL {
+                return None;
+            }
+            let post = match to.post {
+                Some(body) if !body.files.is_empty() || body.bytes.len() > MAX_PASTE || body.kind.len() > MAX_TITLE => return None,
+                body => body.map(|b| (b.kind, b.bytes)),
+            };
+            let form = to.initiator.as_ref().is_some_and(|by| by.form.is_some());
+            Tell::Navigate { url: to.url, post, form, new_tab, replace, refresh: to.refreshes > 0 }
+        }
+        Update::Reload(_) => Tell::Reload,
+        Update::Travel(delta) => Tell::Travel(delta),
+        Update::SameDocument { url, state, push } if url.len() <= MAX_URL => Tell::SameDocument { url, state, push },
+        _ => return None,
+    })
+}

@@ -20,6 +20,8 @@ use super::origin::{is_trustworthy, Origin, ReferrerPolicy};
 use super::timing::allows_timing;
 use super::page::{element_nonce, short, PageSecurity};
 
+mod broker;
+
 /// Lifetime of a preflight result without `Access-Control-Max-Age`, and the
 /// longest one accepted.
 const PREFLIGHT_SECS: (u64, u64) = (5, 7200);
@@ -310,7 +312,7 @@ pub fn fetch_subresource(
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<SubresourceResponse, String> {
-    run(client, page, request, timeout, max_bytes, None).map_err(|failure| failure.tell(page, request))
+    run(client, page, request, timeout, max_bytes, None, None).map_err(|failure| failure.tell(page, request))
 }
 
 /// How an answer is taken that is used while it arrives.
@@ -344,7 +346,7 @@ pub(crate) fn stream_subresource(
     how: &Carriage,
     sink: &mut dyn FnMut(Part) -> bool,
 ) -> Result<(), String> {
-    run(client, page, request, timeout, max_bytes, Some((how, sink))).map(drop).map_err(|failure| failure.tell(page, request))
+    run(client, page, request, timeout, max_bytes, Some((how, sink)), None).map(drop).map_err(|failure| failure.tell(page, request))
 }
 
 impl Failure {
@@ -367,14 +369,22 @@ fn run(
     timeout: Duration,
     max_bytes: usize,
     sink: Option<(&Carriage, &mut dyn FnMut(Part) -> bool)>,
+    // What script has asked for, if another process has read it from there.
+    told: Option<FetchOptions>,
 ) -> Result<SubresourceResponse, Failure> {
     let (how, mut sink) = sink.unzip();
     let deadline = Instant::now() + timeout;
     let own = &page.origin;
     let mut request = request.clone();
-    let (id, options) = page.complete_request(&mut request).unzip();
+    let (id, options) = match told {
+        Some(options) => (None, Some(options)),
+        None => page.complete_request(&mut request).unzip(),
+    };
     let options: FetchOptions = options.unwrap_or_default();
     let request = &request;
+    if broker::installed() && matches!(request.url.scheme(), "http" | "https") {
+        return broker::through(page, request, &options, id, (timeout, max_bytes), sink);
+    }
     let cache_mode = match options.cache {
         FetchCache::Default => page.cache_mode(),
         FetchCache::NoStore => CacheMode::NoStore,

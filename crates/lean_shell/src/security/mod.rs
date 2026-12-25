@@ -62,6 +62,7 @@ mod fetch;
 mod frame;
 mod fullscreen;
 mod integrity;
+mod judge;
 mod navigate;
 mod origin;
 mod page;
@@ -84,6 +85,7 @@ pub use fetch::{
     fetch_subresource, Credentials, Destination, RequestMode, SubresourceRequest, SubresourceResponse, Tainting,
 };
 pub use integrity::integrity_matches;
+pub use judge::Judge;
 pub use navigate::{Confinement, FormRules, Initiator};
 pub(crate) use csp::declared_type;
 pub(crate) use ahead::Ahead;

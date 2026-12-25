@@ -114,6 +114,19 @@ impl Dialogs {
         })
     }
 
+    /// Asks the user whether to leave a page that minds, in the browser's own
+    /// words, for a page whose script runs in another process. `url` is what
+    /// the browser knows the address to be. Waits for the answer; true if
+    /// nobody can be asked.
+    pub fn confirm_leave(&self, url: &str) -> bool {
+        if !self.would_ask() {
+            return true;
+        }
+        let origin = lean_style::Url::parse(url).map_or_else(|_| "This page".to_owned(), |u| named(&Origin::of(&u)));
+        let question = "Leave this page? Changes that you have made may not be saved.";
+        self.ask(DialogKind::Confirm, question, "", origin).is_some()
+    }
+
     /// Waits for the answer. The text if it was accepted.
     pub(crate) fn ask(&self, kind: DialogKind, message: &str, default: &str, origin: String) -> Option<String> {
         let gate = self.0.as_ref()?;

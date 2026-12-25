@@ -34,6 +34,7 @@ pub mod downloads;
 mod fixed;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+pub mod hand;
 pub mod history;
 mod import;
 pub mod input;
