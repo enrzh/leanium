@@ -706,11 +706,14 @@ impl Windows {
         k.stirs = true;
     }
 
-    /// Has the stand-ins pass on what was posted to them, and runs nothing else.
+    /// Has the stand-ins pass on what was posted to them. No real document does
+    /// anything meanwhile.
     pub fn hear_out(&self, js: &mut JsRuntime, most: Duration) {
         let end = Instant::now() + most;
-        for k in self.known.values().filter(|k| k.stirs) {
-            js.in_frame(k.frame, |js| js.run_until_idle(end.saturating_duration_since(Instant::now())));
+        for (id, k) in &self.known {
+            if k.stirs && k.origin.is_some() && !self.is_real(*id) {
+                js.in_frame(k.frame, |js| js.run_alone(end.saturating_duration_since(Instant::now())));
+            }
         }
     }
 

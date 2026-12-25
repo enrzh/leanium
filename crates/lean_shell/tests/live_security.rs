@@ -3050,3 +3050,26 @@ fn last_words_end() {
         assert!(began.elapsed() < Duration::from_secs(3), "{:?}", began.elapsed());
     });
 }
+
+/// While the last words of a document go out, it does not go on itself: not in
+/// the engine of the page around it, nor in one of its own.
+#[test]
+fn nothing_goes_on_among_last_words() {
+    let last = "onpagehide = () => { setTimeout(() => tell('timer after'), 0); tell('hide'); const end = performance.now() + 20; while (performance.now() < end); };
+        setTimeout(() => tell('timer'), 60000)";
+    for host in ["a.test", "b.test"] {
+        let page = format!("<iframe id=f src=http://{host}/0></iframe>");
+        let w = framing("", &page, move |_| html("", &tells(&format!("tell('here ' + location.pathname); {last}"))));
+        visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+            p.until("heard.length", "1");
+            p.eval("heard.length = 0; f.src = f.src.replace('/0', '/1'); 0");
+            p.until("heard.at(-1)", &format!("http://{host} here /1"));
+            p.eval("heard.push('-'); 0");
+            for _ in 0..20 {
+                p.eval("0");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(p.eval("heard.join('; ')"), format!("http://{host} hide; http://{host} here /1; -"));
+        });
+    }
+}
