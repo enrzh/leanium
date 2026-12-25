@@ -136,6 +136,22 @@ impl Block {
         }
     }
 
+    /// Without the declarations that do not set one of these properties. For
+    /// a logical one that is about its name in horizontal text.
+    pub fn only(self, wanted: &[PropertyId]) -> Block {
+        let is = |d: &Decl| match d {
+            Decl::Value(v) | Decl::Logical(v) => wanted.contains(&v.id()),
+            Decl::Wide(id, ..) | Decl::Late(id, _) => wanted.contains(id),
+            Decl::Custom(_) => false,
+        };
+        let normal = self.normal().iter().filter(|d| is(d)).count();
+        Block {
+            decls: self.decls.iter().filter(|d| is(d)).cloned().collect(),
+            normal,
+            ..self
+        }
+    }
+
     /// The texts in which something is replaced.
     pub fn replaced(&self) -> impl Iterator<Item = &str> {
         self.decls.iter().filter_map(|d| match d {

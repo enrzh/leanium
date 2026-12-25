@@ -72,7 +72,7 @@ mod zoom;
 
 pub use anchor::{
     AnchorFn, AnchorPart, AnchorRoom, AnchorScope, AreaSpan, Lines, PositionAnchor, PositionArea,
-    PositionTry, TryFlip, TryOption,
+    PositionTry, TryFlip, TryOption, TryPlace, MAX_TRY_PLACES,
 };
 pub use animate::{
     AnimatedPart, AnimationError, AnimationEvent, AnimationEventKind, AnimationFrame, AnimationId,

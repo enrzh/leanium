@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use cssparser::Parser;
 
-use crate::anchor::{self as a, AnchorScope, PositionAnchor, PositionArea, TryOption};
+use crate::anchor::{self as a, AnchorScope, PositionAnchor, PositionArea, TryOption, TryPlace};
 use crate::color::ExactColor;
 use crate::easing::Easing;
 use crate::more::{self as x, *};
@@ -812,6 +812,8 @@ longhands! {
         "position-try-order" position_try_order: PositionTryOrder = PositionTryOrder::Normal, PositionTryOrder, a::position_try_order;
         /// Other places to try if the box does not fit.
         "position-try-fallbacks" position_try_fallbacks: List<TryOption> = List::EMPTY, PositionTryFallbacks, a::position_try_fallbacks;
+        /// What the `@position-try` rules among those make of the style.
+        "-lean-try-places" try_places: List<TryPlace> = List::EMPTY, TryPlaces, internal;
     }
 
     ;

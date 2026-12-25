@@ -8,11 +8,13 @@ use std::rc::Rc;
 use cssparser::Parser;
 
 use crate::calc::linear;
+use crate::cascade::{Computed, With};
 use crate::declarations::Block;
+use crate::engine::Styler;
 use crate::map::StyleMap;
 use crate::more::PositionVisibility;
 use crate::parse::{err, finite, to_lp, try_ident, try_word, Cx, Res};
-use crate::properties::{ComputedStyle, PropertyId};
+use crate::properties::{BoxStyle, ComputedStyle, PropertyId, Value};
 use crate::serialize::ident;
 use crate::values::{
     Align, AnchorSide, AnchorSize, CalcNode, Direction, Field, LengthOrAuto, LengthPercentage,
@@ -558,20 +560,115 @@ pub(crate) fn position_try_order(input: &mut Parser, _: &Cx) -> Res<PositionTryO
     crate::parse::ident(input, PositionTryOrder::from_keyword)
 }
 
+/// What a `@position-try` rule makes of a style: as if its declarations were
+/// among those of the element, above all others.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TryPlace {
+    /// Which of `position-try-fallbacks` names the rule.
+    pub option: u8,
+    /// Only insets, margins and sizes in it can be different from those of the
+    /// style.
+    pub layout: Rc<BoxStyle>,
+    /// `justify-self`.
+    pub justify_self: Align,
+    /// `align-self`.
+    pub align_self: Align,
+    /// `position-anchor`.
+    pub position_anchor: PositionAnchor,
+    /// `position-area`.
+    pub position_area: PositionArea,
+}
+
+impl Field for TryPlace {
+    fn feed<H: Hasher>(&self, h: &mut H) {
+        (self.option, self.justify_self, self.align_self).hash(h);
+        self.layout.feed(h);
+        (&self.position_anchor, self.position_area).hash(h);
+    }
+    fn heap(&self) -> usize {
+        16 + size_of::<BoxStyle>() + self.layout.heap() + self.position_anchor.heap()
+    }
+}
+
+/// So many of `position-try-fallbacks` are looked at.
+pub const MAX_TRY_PLACES: usize = 16;
+
+/// What may be in a `@position-try` rule.
+const IN_RULES: &[PropertyId] = &[
+    PropertyId::Top,
+    PropertyId::Right,
+    PropertyId::Bottom,
+    PropertyId::Left,
+    PropertyId::MarginTop,
+    PropertyId::MarginRight,
+    PropertyId::MarginBottom,
+    PropertyId::MarginLeft,
+    PropertyId::Width,
+    PropertyId::Height,
+    PropertyId::MinWidth,
+    PropertyId::MinHeight,
+    PropertyId::MaxWidth,
+    PropertyId::MaxHeight,
+    PropertyId::JustifySelf,
+    PropertyId::AlignSelf,
+    PropertyId::PositionAnchor,
+    PropertyId::PositionArea,
+];
+
+impl Styler {
+    /// Finds out what the rules in `position-try-fallbacks` make of a style
+    /// that was just computed from the same.
+    pub(crate) fn find_places(&self, key: [u32; 4], list: &[u32], c: &mut Computed) {
+        if self.position_tries.is_empty() || c.style.rare.extra.is_none() {
+            return;
+        }
+        let options = c.style.extra().position_try_fallbacks.clone();
+        let mut places = Vec::new();
+        for (k, option) in options.iter().enumerate().take(MAX_TRY_PLACES) {
+            let TryOption::Rule(Some(name), _) = option else {
+                continue;
+            };
+            let Some(rule) = self.position_tries.get(name) else {
+                continue;
+            };
+            let own = self.compute(key, list, With::Block(&rule.block));
+            // It depends on all that the style depends on, and maybe more.
+            c.sees_viewport |= own.sees_viewport;
+            c.names.add_all(&own.names);
+            if own.asks.len() > c.asks.len() {
+                c.asks = own.asks;
+            }
+            let x = own.style.extra();
+            places.push(TryPlace {
+                option: k as u8,
+                layout: own.style.layout.clone(),
+                justify_self: own.style.rare.justify_self,
+                align_self: own.style.rare.align_self,
+                position_anchor: x.position_anchor.clone(),
+                position_area: x.position_area,
+            });
+        }
+        if !places.is_empty() {
+            c.style.set(&Value::TryPlaces(places.into()));
+        }
+    }
+}
+
 /// A `@position-try` rule: declarations for a place to try.
 #[derive(Debug)]
 pub struct PositionTry {
     /// What `position-try-fallbacks` calls it.
     pub name: Rc<str>,
-    /// Everything in it that is valid. Only insets, margins, sizes,
-    /// `align-self`, `justify-self`, `position-anchor` and `position-area` may
-    /// be applied.
-    block: Block,
+    /// What is valid in it. Anything but [`IN_RULES`] is not.
+    pub(crate) block: Block,
 }
 
 impl PositionTry {
     pub(crate) fn new(name: Rc<str>, block: Block) -> PositionTry {
-        PositionTry { name, block }
+        PositionTry {
+            name,
+            block: block.only(IN_RULES),
+        }
     }
 
     /// Whether it has no declarations.
