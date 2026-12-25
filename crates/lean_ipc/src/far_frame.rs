@@ -1,0 +1,489 @@
+//! Frames of another site than the page around them. Such a frame has a page
+//! process of its own; in the one of the page around it a stand-in takes its
+//! place. Both speak only to the browser, which looks at each [`Word`] and passes
+//! on what the other end may have, with what the browser itself knows in it.
+//!
+//! The number that a message is about is that of the frame: for the page around
+//! it the one that it was told ([`FAR`](crate::frame_want::FAR)), for the frame's
+//! process another one, which it gets with [`Word::Open`]. A process that names a
+//! frame that is not its own is not heard.
+//!
+//! ```text
+//! page around it              browser                process of the frame
+//!   Claim, Size, Shown ... ---->
+//!                                 Open, Bytes ... ------------->
+//!                                 Size, Shown, Focus ... ------>
+//!   Act (for that frame) ------>  Act, from its own list ------>
+//!             <---- Status, Out   <------------- Status, Out, Tell
+//!   Letter <------------------ writes the origin -----------> Letter
+//!                                 <-------------- Picture, Pixels ...
+//!                                 Taken ----------------------->
+//! ```
+
+use crate::act::{Act, Tell, MAX_PASTE};
+use crate::favor::{Favor, List};
+use crate::frame::Rule;
+use crate::frame_want::{MAX_SANDBOX, MAX_SANDBOXES};
+use crate::still::Window;
+use crate::want::{Got, MAX_GOT, MAX_HEAD, MAX_HEADER, MAX_HEADERS, MAX_SMALL, MAX_URL};
+use crate::wire::{Fault, Reader, Writer};
+
+/// Longest piece of a document or a picture.
+pub const MAX_CHUNK: usize = 64 << 10;
+/// Longest text of a letter. A longer one is lost.
+pub const MAX_LETTER: usize = 2 << 20;
+/// Most pixels of the picture of a frame.
+pub const MAX_PIXELS: u32 = 16 << 20;
+/// Most far frames of a page.
+pub const MAX_FRAMES: usize = 32;
+/// Most documents that a frame hears of.
+pub const MAX_SPOTS: usize = 256;
+const MAX_NAME: usize = 1024;
+const MAX_ORIGIN: usize = 4096;
+
+/// A document near a frame, as script may know it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Near {
+    /// Its number on the page.
+    pub id: u32,
+    /// `window.name`.
+    pub name: String,
+    /// `None` without a document; else its origin, if others can have it too.
+    pub origin: Option<Option<String>>,
+}
+
+/// A document for a frame, and where that is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Opened {
+    /// The number of the document in this process.
+    pub document: u32,
+    /// Its address after redirects.
+    pub url: String,
+    /// How it is parsed, as `lean_shell` numbers it.
+    pub kind: u8,
+    /// The encoding that the response named.
+    pub charset: Option<String>,
+    /// The headers that restrict it.
+    pub headers: Vec<(String, String)>,
+    /// The sandboxes around it: what each allows.
+    pub sandbox: Vec<String>,
+    /// Its `document.referrer`.
+    pub referrer: String,
+    /// The number of the frame on the page.
+    pub me: u32,
+    /// The page, and its frames in order.
+    pub around: Vec<Near>,
+    /// The size of the frame.
+    pub window: Window,
+    /// The system is in dark mode.
+    pub dark: bool,
+    /// Pictures are loaded.
+    pub images: bool,
+    /// Bytes that follow in [`Word::Bytes`].
+    pub length: u32,
+}
+
+/// How a frame is.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct State {
+    /// The number of the document that is there, see [`crate::frame_want`].
+    pub document: u32,
+    /// Documents that were loaded so far.
+    pub loads: u32,
+    /// What it was to show came to nothing.
+    pub settled: bool,
+    /// Something may still change soon.
+    pub busy: bool,
+    /// A text field has the focus.
+    pub editing: bool,
+    /// The wheel may be for something in it.
+    pub wheel: bool,
+    /// How far it is scrolled, and how far it can be.
+    pub scroll: (f32, f32),
+    /// See `scroll`.
+    pub most: (f32, f32),
+}
+
+/// A message from the script of one document to another one.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Letter {
+    /// The numbers of both on the page.
+    pub from: u32,
+    /// See `from`.
+    pub to: u32,
+    /// To the browser: the number of the document that writes, see
+    /// [`crate::frame_want`].
+    pub by: u32,
+    /// From the browser: the origin of that document.
+    pub origin: String,
+    /// The origin that it is for, or `*`.
+    pub target: String,
+    /// The port that it goes to instead of the window.
+    pub port: Option<String>,
+    /// What it says.
+    pub text: String,
+}
+
+/// Something about a frame of another site.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Word {
+    // From the page around it, and from there to the frame.
+    /// The size of the frame.
+    Size(Window),
+    /// It is close to what the user sees.
+    Shown(bool),
+    /// The tab is in front.
+    Visible(bool),
+    /// The window is covered.
+    Covered(bool),
+    /// The system is in dark mode.
+    Dark(bool),
+    /// The user wants less motion.
+    Motion(bool),
+    /// Rest until it is seen again.
+    Freeze,
+    /// The keyboard comes with Tab, and whether backwards.
+    Focus(bool),
+    /// The keyboard leaves.
+    Blur,
+    /// Input. From the page around: what the browser has sent it was for this
+    /// frame. From the frame: it had no use for that.
+    Act(Act),
+    /// The documents around a frame are others now.
+    Around(Vec<Near>),
+    /// Nobody needs the frame any more.
+    Close,
+
+    // From the page around it, to the browser.
+    /// There is a stand-in, with this number on the page.
+    Claim(u32),
+    /// Where all far frames are, in CSS px of the page. About no frame. It goes
+    /// before the layout that it belongs to.
+    Places(Vec<(u32, [f32; 4])>),
+
+    // From the browser to the frame.
+    /// The first word about a frame.
+    Open(Box<Opened>),
+    /// An entry of the list was chosen, or none.
+    Choose(Option<u32>),
+    /// The last picture is taken in.
+    Taken,
+
+    // From the frame, some of it also to the page around it.
+    /// How it is.
+    State(State),
+    /// How many frames are in it.
+    Inner(u32),
+    /// The keyboard leaves it with Tab, and whether backwards.
+    Out(bool),
+    /// What it wants of the browser: only a few of these count.
+    Tell(Tell),
+    /// The list of a `<select>`, in the coordinates of the frame.
+    List(Option<List>),
+    /// Its next picture has this size; the pixels follow, premultiplied.
+    Picture(u32, u32),
+
+    // From the browser to the page around it.
+    /// It has a document of this origin now.
+    Origin(Option<String>),
+    /// It has a document of the site of the page now, whose bytes follow.
+    Home(Box<Got>),
+
+    // All that can wait.
+    /// Of a document.
+    Bytes(Vec<u8>),
+    /// Of a picture.
+    Pixels(Vec<u8>),
+    /// Script has written.
+    Letter(Box<Letter>),
+}
+
+fn text(from: &mut Reader<'_>, max: usize) -> Result<String, Fault> {
+    from.text(max, "text").map(str::to_owned)
+}
+
+fn cut(text: &str, max: usize) -> &str {
+    &text[..text.floor_char_boundary(max)]
+}
+
+fn write_near(to: &mut Writer, all: &[Near]) {
+    let all: Vec<&Near> = all.iter().take(MAX_SPOTS).collect();
+    to.list(&all, |to, near| {
+        to.u32(near.id);
+        to.text(cut(&near.name, MAX_NAME));
+        to.option(near.origin.as_ref(), |to, origin| {
+            to.option(origin.as_deref().filter(|o| o.len() <= MAX_ORIGIN), Writer::text);
+        });
+    });
+}
+
+fn read_near(from: &mut Reader<'_>) -> Result<Vec<Near>, Fault> {
+    from.list(MAX_SPOTS, "documents", |from| {
+        Ok(Near {
+            id: from.u32()?,
+            name: text(from, MAX_NAME)?,
+            origin: from.option(|from| from.option(|from| text(from, MAX_ORIGIN)))?,
+        })
+    })
+}
+
+impl Opened {
+    fn write(&self, to: &mut Writer) {
+        to.u32(self.document);
+        to.text(&self.url);
+        to.u8(self.kind);
+        to.option(self.charset.as_deref(), Writer::text);
+        to.list(&self.headers, |to, (name, value)| {
+            to.text(name);
+            to.text(value);
+        });
+        to.list(&self.sandbox, |to, words| to.text(words));
+        to.text(if self.referrer.len() <= MAX_URL { &self.referrer } else { "" });
+        to.u32(self.me);
+        write_near(to, &self.around);
+        self.window.write(to);
+        to.bool(self.dark);
+        to.bool(self.images);
+        to.u32(self.length);
+    }
+
+    fn read(from: &mut Reader<'_>) -> Result<Opened, Fault> {
+        Ok(Opened {
+            document: from.u32()?,
+            url: text(from, MAX_URL)?,
+            kind: from.u8()?,
+            charset: from.option(|from| text(from, MAX_SMALL))?,
+            headers: from.list(MAX_HEADERS, "headers", |from| Ok((text(from, MAX_HEADER)?, text(from, MAX_HEADER)?)))?,
+            sandbox: from.list(MAX_SANDBOXES, "sandboxes", |from| text(from, MAX_SANDBOX))?,
+            referrer: text(from, MAX_URL)?,
+            me: from.u32()?,
+            around: read_near(from)?,
+            window: Window::read(from)?,
+            dark: from.bool()?,
+            images: from.bool()?,
+            length: from.u32()?,
+        })
+    }
+}
+
+impl State {
+    fn write(self, to: &mut Writer) {
+        to.u32(self.document);
+        to.u32(self.loads);
+        for on in [self.settled, self.busy, self.editing, self.wheel] {
+            to.bool(on);
+        }
+        for v in [self.scroll.0, self.scroll.1, self.most.0, self.most.1] {
+            to.f32(v);
+        }
+    }
+
+    fn read(from: &mut Reader<'_>) -> Result<State, Fault> {
+        Ok(State {
+            document: from.u32()?,
+            loads: from.u32()?,
+            settled: from.bool()?,
+            busy: from.bool()?,
+            editing: from.bool()?,
+            wheel: from.bool()?,
+            scroll: (from.f32()?, from.f32()?),
+            most: (from.f32()?, from.f32()?),
+        })
+    }
+}
+
+impl Letter {
+    /// Whether it can be sent.
+    pub fn fits(&self) -> bool {
+        self.text.len() <= MAX_LETTER
+            && self.origin.len().max(self.target.len()) <= MAX_ORIGIN
+            && self.port.as_ref().is_none_or(|p| p.len() <= MAX_NAME)
+    }
+
+    fn write(&self, to: &mut Writer) {
+        to.u32(self.from);
+        to.u32(self.to);
+        to.u32(self.by);
+        to.text(&self.origin);
+        to.text(&self.target);
+        to.option(self.port.as_deref(), Writer::text);
+        to.text(&self.text);
+    }
+
+    fn read(from: &mut Reader<'_>) -> Result<Letter, Fault> {
+        Ok(Letter {
+            from: from.u32()?,
+            to: from.u32()?,
+            by: from.u32()?,
+            origin: text(from, MAX_ORIGIN)?,
+            target: text(from, MAX_ORIGIN)?,
+            port: from.option(|from| text(from, MAX_NAME))?,
+            text: text(from, MAX_LETTER)?,
+        })
+    }
+}
+
+impl Word {
+    /// Whether it goes in the lane of what can wait. The order is only kept among
+    /// those of one lane.
+    pub(crate) fn is_bulk(&self) -> bool {
+        matches!(self, Word::Picture(..) | Word::Home(_) | Word::Bytes(_) | Word::Pixels(_) | Word::Letter(_))
+    }
+
+    /// For the urgent ones: the longest is input, a list or a form.
+    pub(crate) const URGENT: Rule = Rule::urgent(
+        if Tell::MAX > Favor::MAX { Tell::MAX } else { Favor::MAX }
+            + MAX_SPOTS * (MAX_NAME + MAX_ORIGIN + 16)
+            + 2 * (MAX_HEAD + MAX_URL)
+            + MAX_SANDBOXES * (MAX_SANDBOX + 4)
+            + (64 << 10),
+    );
+    /// For the others.
+    pub(crate) const BULK: Rule = Rule::bulk(MAX_LETTER + MAX_GOT);
+
+    pub(crate) fn write(&self, to: &mut Writer) {
+        let flag = |to: &mut Writer, kind: u8, on: bool| {
+            to.u8(kind);
+            to.bool(on);
+        };
+        match self {
+            Word::Size(window) => {
+                to.u8(0);
+                window.write(to);
+            }
+            Word::Shown(on) => flag(to, 1, *on),
+            Word::Visible(on) => flag(to, 2, *on),
+            Word::Covered(on) => flag(to, 3, *on),
+            Word::Dark(on) => flag(to, 4, *on),
+            Word::Motion(on) => flag(to, 5, *on),
+            Word::Freeze => to.u8(6),
+            Word::Focus(back) => flag(to, 7, *back),
+            Word::Blur => to.u8(8),
+            Word::Act(act) => {
+                to.u8(9);
+                act.write(to);
+            }
+            Word::Around(all) => {
+                to.u8(10);
+                write_near(to, all);
+            }
+            Word::Close => to.u8(11),
+            Word::Claim(id) => {
+                to.u8(12);
+                to.u32(*id);
+            }
+            Word::Places(all) => {
+                to.u8(13);
+                let all: Vec<_> = all.iter().take(MAX_FRAMES).collect();
+                to.list(&all, |to, (frame, area)| {
+                    to.u32(*frame);
+                    area.iter().for_each(|v| to.f32(*v));
+                });
+            }
+            Word::Open(opened) => {
+                to.u8(14);
+                opened.write(to);
+            }
+            Word::Choose(entry) => {
+                to.u8(15);
+                to.option(*entry, Writer::u32);
+            }
+            Word::Taken => to.u8(16),
+            Word::State(state) => {
+                to.u8(17);
+                state.write(to);
+            }
+            Word::Inner(count) => {
+                to.u8(18);
+                to.u32(*count);
+            }
+            Word::Out(back) => flag(to, 19, *back),
+            Word::Tell(tell) => {
+                to.u8(20);
+                tell.write(to);
+            }
+            Word::List(list) => {
+                to.u8(21);
+                to.option(list.as_ref(), |to, list| list.write(to));
+            }
+            Word::Origin(origin) => {
+                to.u8(22);
+                to.option(origin.as_deref(), Writer::text);
+            }
+            // Of the other lane.
+            Word::Picture(width, height) => {
+                to.u8(0);
+                to.u32(*width);
+                to.u32(*height);
+            }
+            Word::Home(got) => {
+                to.u8(1);
+                got.write(to);
+            }
+            Word::Bytes(bytes) => {
+                to.u8(2);
+                to.bytes(bytes);
+            }
+            Word::Pixels(bytes) => {
+                to.u8(3);
+                to.bytes(bytes);
+            }
+            Word::Letter(letter) => {
+                to.u8(4);
+                letter.write(to);
+            }
+        }
+    }
+
+    pub(crate) fn read(from: &mut Reader<'_>) -> Result<Word, Fault> {
+        Ok(match from.u8()? {
+            0 => Word::Size(Window::read(from)?),
+            1 => Word::Shown(from.bool()?),
+            2 => Word::Visible(from.bool()?),
+            3 => Word::Covered(from.bool()?),
+            4 => Word::Dark(from.bool()?),
+            5 => Word::Motion(from.bool()?),
+            6 => Word::Freeze,
+            7 => Word::Focus(from.bool()?),
+            8 => Word::Blur,
+            9 => Word::Act(Act::read(from)?),
+            10 => Word::Around(read_near(from)?),
+            11 => Word::Close,
+            12 => Word::Claim(from.u32()?),
+            13 => Word::Places(from.list(MAX_FRAMES, "frames", |from| {
+                Ok((from.u32()?, [from.f32()?, from.f32()?, from.f32()?, from.f32()?]))
+            })?),
+            14 => Word::Open(Box::new(Opened::read(from)?)),
+            15 => Word::Choose(from.option(Reader::u32)?),
+            16 => Word::Taken,
+            17 => Word::State(State::read(from)?),
+            18 => Word::Inner(from.u32()?),
+            19 => Word::Out(from.bool()?),
+            20 => Word::Tell(Tell::read(from)?),
+            21 => Word::List(from.option(List::read)?),
+            22 => Word::Origin(from.option(|from| text(from, MAX_ORIGIN))?),
+            _ => return Err(Fault::Value("word")),
+        })
+    }
+
+    pub(crate) fn read_bulk(from: &mut Reader<'_>) -> Result<Word, Fault> {
+        Ok(match from.u8()? {
+            0 => {
+                let (width, height) = (from.u32()?, from.u32()?);
+                let area = u64::from(width) * u64::from(height);
+                if !(1..=u64::from(MAX_PIXELS)).contains(&area) {
+                    return Err(Fault::Value("size of a frame"));
+                }
+                Word::Picture(width, height)
+            }
+            1 => Word::Home(Box::new(Got::read(from)?)),
+            2 => Word::Bytes(from.bytes(MAX_CHUNK, "document")?.to_vec()),
+            3 => Word::Pixels(from.bytes(MAX_CHUNK, "picture")?.to_vec()),
+            4 => Word::Letter(Box::new(Letter::read(from)?)),
+            _ => return Err(Fault::Value("word")),
+        })
+    }
+}
+
+// Pasted text is the longest input.
+const _: () = assert!(Act::MAX <= Tell::MAX && MAX_PASTE < Tell::MAX);

@@ -14,6 +14,14 @@ pub const FIRST: u32 = 0;
 /// A document that the browser does not know: one with an origin like no other
 /// that was never loaded.
 pub const UNKNOWN: u32 = u32::MAX;
+/// The [`Shown::kind`] of a document of another site, which has a process of its own.
+/// Nothing of it comes here: [`Shown::document`] is the number of the frame for
+/// [`crate::far_frame`], and [`Shown::referrer`] the origin, empty for one like no
+/// other. It says the same if the document could not be had.
+pub const FAR: u8 = u8::MAX;
+/// With the number that a far frame has in its own process: the document around
+/// it, which is in another process. Only the browser knows that one.
+pub const EMBEDDER: u32 = 1 << 31;
 /// Most sandboxes around the document of a frame, and the longest of them.
 pub const MAX_SANDBOXES: usize = 64;
 /// See [`MAX_SANDBOXES`].

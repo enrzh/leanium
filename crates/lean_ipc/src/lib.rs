@@ -36,6 +36,7 @@
 pub mod act;
 pub mod control;
 pub mod devices;
+pub mod far_frame;
 pub mod favor;
 pub mod frame;
 pub mod frame_want;

@@ -183,3 +183,63 @@ fn decoders_and_loudspeakers() {
     assert_eq!(question(7, 9).map(asked), Some((7, 9)));
     assert_eq!(question(7, 1 << 32), None);
 }
+
+#[test]
+fn words_about_far_frames() {
+    use lean_ipc::act::Tell;
+    use lean_ipc::far_frame::{Letter, Near, Opened, State, Word, MAX_FRAMES, MAX_LETTER, MAX_PIXELS};
+    let window = Window { width: 300.0, height: 150.0, scale: 2.0 };
+    let around = vec![
+        Near { id: 0, name: String::new(), origin: Some(Some("http://a.test".into())) },
+        Near { id: 1, name: "one".into(), origin: Some(None) },
+        Near { id: 2, name: "two".into(), origin: None },
+    ];
+    let opened = Opened {
+        document: 1,
+        url: "http://b.test/".into(),
+        kind: 0,
+        charset: None,
+        headers: vec![("content-security-policy".into(), "default-src 'self'".into())],
+        sandbox: vec!["allow-scripts".into()],
+        referrer: "http://a.test/".into(),
+        me: 2,
+        around: around.clone(),
+        window,
+        dark: true,
+        images: true,
+        length: 3,
+    };
+    let letter = Letter { from: 2, to: 0, by: 1, origin: String::new(), target: "*".into(), port: Some("0>2.1".into()), text: "\"hi\"".into() };
+    let state = State { document: 1, loads: 1, busy: true, scroll: (0.0, 5.0), most: (0.0, 9.0), ..State::default() };
+    for word in [
+        Word::Size(window),
+        Word::Shown(true),
+        Word::Freeze,
+        Word::Focus(true),
+        Word::Around(around),
+        Word::Close,
+        Word::Claim(2),
+        Word::Places(vec![(1, [1.0, 2.0, 3.0, 4.0])]),
+        Word::Open(Box::new(opened)),
+        Word::Choose(Some(1)),
+        Word::Taken,
+        Word::State(state),
+        Word::Inner(3),
+        Word::Out(false),
+        Word::Tell(Tell::KeyDefault),
+        Word::List(None),
+        Word::Picture(300, 150),
+        Word::Origin(None),
+        Word::Home(Box::default()),
+        Word::Bytes(vec![1, 2, 3]),
+        Word::Pixels(vec![0; 8]),
+        Word::Letter(Box::new(letter.clone())),
+    ] {
+        there_and_back(Up::Far(word.clone()));
+        there_and_back(Down::Far(word));
+    }
+    assert!(is_refused(&Up::Far(Word::Picture(0, 1))) && is_refused(&Up::Far(Word::Picture(MAX_PIXELS, 2))));
+    let many = Word::Places(vec![(1, [0.0; 4]); MAX_FRAMES + 1]);
+    assert!(matches!(hostile(&Up::Far(many), |_| {}), Ok(Up::Far(Word::Places(all))) if all.len() == MAX_FRAMES));
+    assert!(letter.fits() && !Letter { text: "a".repeat(MAX_LETTER + 1), ..letter }.fits());
+}
