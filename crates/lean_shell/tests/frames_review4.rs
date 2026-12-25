@@ -448,7 +448,6 @@ fn a_blob_does_not_keep_the_right_to_fill_the_screen() {
 
 /// The other way round: a right that is given later is there with the next load.
 #[test]
-#[ignore = "needs `Embedding` to take the policies of one document and the rights of another (security/frame.rs)"]
 fn a_blob_gets_the_right_to_fill_the_screen() {
     let (client, _) = serve(&framed("src=http://b.test/old"));
     visit(&client, |p| {

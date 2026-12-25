@@ -112,6 +112,22 @@ impl Embedding {
         self
     }
 
+    /// The same frame for what `maker` has made (a `blob:` URL): that has the
+    /// origin and the policies of its maker, but the sandbox of this frame. And
+    /// whether it may fill the screen is for this frame to say, and the document
+    /// that it is in, as they are now. What the maker was allowed when it came
+    /// means nothing; its own header holds.
+    pub fn made_by(self, maker: &PageSecurity) -> Embedding {
+        let mut by = maker.clone();
+        let mut shown = maker.twin();
+        shown.confine(&self.framing.sandbox);
+        shown.fullscreen.enclose(&shown.origin, (&self.by.fullscreen, &self.by.origin), &self.fullscreen);
+        by.fullscreen.allowed = shown.fullscreen.allowed;
+        // That was all there is to ask, see `enclose`.
+        let fullscreen = Grant::new(Some("fullscreen *"), false, &by.origin, || None);
+        Embedding { by, framing: self.framing, fullscreen }
+    }
+
     /// Whether a sandbox takes something away from what the frame shows.
     pub fn sandboxes(&self, allowance: &str) -> bool {
         self.framing.sandbox.iter().any(|p| p.sandboxes(allowance))
@@ -447,6 +463,23 @@ mod tests {
         assert!(some.allows_scripts() && !some.origin().is_opaque());
         let inner = frame(&frame(&outer, Some("allow-scripts")), None);
         assert!(inner.origin().is_opaque() && inner.is_sandboxed("allow-popups") && inner.allows_scripts());
+        // A right comes and goes with the frame, not with the maker.
+        let made = |maker: &PageSecurity, right, sandbox| {
+            let e = Embedding::new(&outer, sandbox).with_fullscreen(None, right, || None).made_by(maker);
+            e.inline(url("blob:https://b.test/1"), url("blob:https://b.test/1"))
+        };
+        let b = |right| Embedding::new(&outer, None).with_fullscreen(None, right, || None).document(&url("https://b.test/"), &[], None);
+        for before in [true, false] {
+            assert_eq!(b(before).allows_fullscreen(), before);
+            for now in [true, false] {
+                let doc = made(&b(before), now, None);
+                assert_eq!((doc.allows_fullscreen(), doc.origin()), (now, b(before).origin()));
+            }
+        }
+        assert!(made(&b(true), true, Some("allow-scripts")).origin().is_opaque());
+        let forbids = [("Permissions-Policy".to_owned(), "fullscreen=()".to_owned())];
+        let forbids = Embedding::new(&outer, None).with_fullscreen(None, true, || None).document(&url("https://b.test/"), &forbids, None);
+        assert!(!made(&forbids, true, None).allows_fullscreen(), "its own header");
         let doc = Embedding::new(&page("https://a.test/", "img-src 'none'"), Some("allow-same-origin")).inline(url("about:srcdoc"), url("https://a.test/"));
         assert!(!doc.allows_embedded_images() && !doc.allows_scripts() && !doc.origin().is_opaque());
     }
