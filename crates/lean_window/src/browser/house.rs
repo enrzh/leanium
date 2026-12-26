@@ -9,7 +9,7 @@
 //! client with a profile that is in memory only, and so also its own connections, names of hosts,
 //! storage, workers, channels and permissions. A tab never goes from one house to the other, and
 //! neither does what a page has open. Of the ordinary house a private one knows bookmarks,
-//! settings and passwords, as the user looks for them there ([`Shared::home`]); a page gets none
+//! settings, passwords and the lists of the blocker, as the user looks for them there ([`Shared::home`]); a page gets none
 //! of it unless the user chooses so. It writes nothing down: no list of tabs, no closed tabs, no
 //! page that was seen. All of it is gone with its last window.
 
@@ -20,11 +20,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use lean_net::{ClearWhat, Client, ClientConfig, Profile, ProfileMode};
+use lean_shell::blocker::Blocker;
 use lean_shell::session::{Navigation, SessionOptions};
 
 use super::tabs::Closed;
 use super::{Browser, Options, Tab};
 use crate::downloads::Downloads;
+use crate::filters::Filters;
 use crate::keep::Keeper;
 use crate::page::{PageProgram, Shared, Waker};
 use crate::placement::Placement;
@@ -276,6 +278,11 @@ impl House {
         };
         if options.page_processes {
             crate::page::service_workers_apart(&shared.client, shared.page_program.clone());
+        }
+        // Before the first page. Private windows have no lists of their own, and fetch none.
+        match &home {
+            Some(home) => Blocker::follow(shared.client.profile(), home.shared.client.profile()),
+            None => Filters::of(shared.client.profile()).start(&shared.client, &waker),
         }
         let downloads = Downloads::new(options.downloads.clone(), shared.client.clone(), shared.session.clone(), waker.clone());
         Rc::new(House {

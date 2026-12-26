@@ -43,6 +43,7 @@ const END_FIND: u64 = 10;
 const STANDING: u64 = 11;
 const FULL: u64 = 12;
 const NOTE: u64 = 13;
+const REFUSALS: u64 = 14;
 const QUESTION: u64 = 20;
 const ANSWERS: u64 = 21;
 const DIALOG: u64 = 30;
@@ -328,6 +329,10 @@ impl Browser {
                 p.set(true, state::FOCUSABLE | state::PRESSABLE);
                 p.say(self.edit.text());
                 focus = focus.or(self.focused.then_some(ADDRESS));
+                if let Some(says) = self.refusals_aloud().filter(|_| self.bar_question().is_none()) {
+                    let wide = ui::REFUSALS.min(field.width);
+                    p.button(bar, REFUSALS, &says, Rect::new(field.right() - wide, field.y, wide, field.height), true);
+                }
             }
         }
         if let Some(asks) = self.question_state() {
@@ -505,6 +510,12 @@ impl Browser {
                 self.close_menu();
                 self.focus_address();
             }
+            return true;
+        }
+        if id == REFUSALS {
+            // Also where there is no room for the count, or the address is being edited.
+            self.close_menu();
+            self.switch_blocker(now);
             return true;
         }
         let before = std::mem::replace(&mut self.pointer, (area[0] + area[2] / 2.0, area[1] + area[3] / 2.0));

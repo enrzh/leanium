@@ -1130,7 +1130,6 @@ impl Browser {
             stats: FrameStats::default(),
         };
         b.set_size(size, scale);
-        b.start_blocker();
         b.furnish(what, Instant::now());
         b
     }
@@ -3832,6 +3831,7 @@ impl Browser {
                 "[" => self.traverse(-1, now),
                 "]" => self.traverse(1, now),
                 "d" => self.bookmark_page(),
+                "e" if mods.shift => self.switch_blocker(now),
                 d if matches!(d.as_bytes(), [b'1'..=b'8']) => {
                     self.select_tab((d.as_bytes()[0] - b'1') as usize, now)
                 }

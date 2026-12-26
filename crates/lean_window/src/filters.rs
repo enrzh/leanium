@@ -276,18 +276,21 @@ impl Filters {
 
     /// Now and then: fetches the lists again when it is time.
     pub fn tend(self: &Arc<Self>, client: &Arc<Client>, waker: &Waker) {
-        let now = now();
-        if now < self.next.load(Ordering::Relaxed) {
-            return;
-        }
-        self.next.store(now + LOOK, Ordering::Relaxed);
-        let is_due = {
-            let state = self.lock();
-            state.on && !state.busy && state.lists.iter().any(|l| l.is_due(now))
-        };
-        if is_due {
+        if self.is_time(now()) {
             self.work(client, waker);
         }
+    }
+
+    /// Whether a list is due. Every window asks, but only one of them in a while is told so, and
+    /// none while a thread is at work.
+    fn is_time(&self, now: u64) -> bool {
+        // Far beyond that the clock was set back.
+        if self.next.load(Ordering::Relaxed).checked_sub(now).is_some_and(|left| left > 0 && left <= LOOK) {
+            return false;
+        }
+        self.next.store(now + LOOK, Ordering::Relaxed);
+        let state = self.lock();
+        state.on && !state.busy && state.lists.iter().any(|l| l.is_due(now))
     }
 
     /// Has a thread do what is to be done.
@@ -604,6 +607,21 @@ mod tests {
         filters.round(&profile, |_, _| panic!("asked"));
         assert!(!blocker.is_on() && blocker.counts().is_none());
         assert!(filters.change(&profile, "search", "x").is_none() && filters.change(&profile, "filter-add", "http://x.test/").unwrap().is_err());
+    }
+
+    #[test]
+    fn the_first_window_that_looks_looks_for_all() {
+        let profile = Profile::ephemeral();
+        let (one, other) = (Filters::of(&profile), Filters::of(&profile));
+        assert!(Arc::ptr_eq(&one, &other));
+        let now = now();
+        one.change(&profile, "filter-list-0", "on").unwrap().unwrap();
+        assert!(!one.is_time(now), "it is off");
+        one.change(&profile, "blocker", "on").unwrap().unwrap();
+        assert!(other.is_time(now) && !one.is_time(now) && !other.is_time(now + LOOK - 1));
+        assert!(one.is_time(now + LOOK));
+        one.lock().busy = true;
+        assert!(!other.is_time(now + 2 * LOOK), "a thread is at work");
     }
 
     #[test]

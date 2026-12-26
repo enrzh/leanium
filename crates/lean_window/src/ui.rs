@@ -249,7 +249,7 @@ pub(crate) fn on_end_of_find(width: f32, x: f32, y: f32) -> bool {
 }
 
 /// Room for what the blocker says at the end of the address field.
-const REFUSALS: f32 = 104.0;
+pub(crate) const REFUSALS: f32 = 104.0;
 
 /// Whether a place in the address field is there. `width` is without what is right of the field.
 pub(crate) fn on_refusals(width: f32, x: f32) -> bool {
