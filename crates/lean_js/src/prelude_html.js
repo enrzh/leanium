@@ -214,7 +214,7 @@
     let now = inputFiles.get(input);
     const told = rare(6).chosenFiles(input);
     const ids = [];
-    if (told) for (let i = 0; i < told.length; i += 5) ids[ids.length] = told[i];
+    if (told) for (let i = 0; i < told.length; i += 5) listPush(ids, told[i]);
     const same = now?.ids && now.ids.length === ids.length && listEvery(now.ids, (id, i) => id === ids[i]);
     if (!now || (told && !same)) {
       const list = listMap(ids, (id, i) => {

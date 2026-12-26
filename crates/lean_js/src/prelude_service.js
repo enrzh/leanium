@@ -327,7 +327,7 @@
           for (;;) {
             const { done, value } = await reader.read();
             if (done) break;
-            if (!await pass(value)) return void reader.cancel().catch(() => {});
+            if (!await pass(value)) return void whenSettled(reader.cancel(), undefined, () => {});
           }
         }
         tell('end', id, ['1']);

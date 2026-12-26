@@ -395,7 +395,7 @@
       const list = rare(5).composedPath(plain ? path[0] : path.origin, this.#composed,
         plain ? null : path.related, this.#current === window ? document : this.#current);
       if (list === undefined) return listSlice(nodes);
-      if (nodes[nodes.length - 1] === window) list[list.length] = window;
+      if (nodes[nodes.length - 1] === window) listPush(list, window);
       return list;
     }
     initEvent(type, bubbles = false, cancelable = false) {
@@ -877,10 +877,10 @@
     // The window sees every event of the document except `load`.
     if (nodes !== undefined && type !== 'load') {
       const last = nodes[nodes.length - 1];
-      if (last === document) nodes[nodes.length] = window;
+      if (last === document) listPush(nodes, window);
       else if (last?.nodeType === 9) {
         const global = native.globalOf(last);
-        if (global) nodes[nodes.length] = global;
+        if (global) listPush(nodes, global);
       }
     }
     I.begin(event, target, path, trusted);

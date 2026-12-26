@@ -448,7 +448,7 @@
         this.#files = files;
         this.#list = undefined;
       }
-      get types() { return freeze([...each(this.#data.keys()), ...(each(this.#files.length ? ['Files'] : []))]); }
+      get types() { return freeze([...each(this.#data.keys()), ...each(this.#files.length ? ['Files'] : [])]); }
       get files() { return this.#list ??= freeze(asList('FileList', [...each(this.#files)])); }
       #items() {
         const Item = the('DataTransferItem');
