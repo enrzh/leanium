@@ -1534,14 +1534,6 @@ pub trait JsHost {
         None
     }
 
-    /// `navigator.clipboard.writeText(text)`: returns whether the clipboard has
-    /// the text now. Only allow it right after the user did something, such as
-    /// a click.
-    fn write_clipboard(&mut self, text: &str) -> bool {
-        let _ = text;
-        false
-    }
-
     /// `Notification.permission`. The page may be told more by the answer to
     /// [`ask_permission`](JsHost::ask_permission) later.
     fn notifications(&mut self) -> Permission {
@@ -1549,8 +1541,8 @@ pub trait JsHost {
     }
 
     /// The page of a tab wants something that needs a word of the user. All but
-    /// [`PermissionAsk::Notify`] come after an activation by the user has been
-    /// used up. Returns whether there will be an answer, with
+    /// [`PermissionAsk::Notify`] come after an activation by the user, which has been
+    /// used up but for [`PermissionAsk::WriteClipboard`]. Returns whether there will be an answer, with
     /// [`JsRuntime::permission_answered`](crate::JsRuntime::permission_answered)
     /// and this number; if not, it is refused.
     fn ask_permission(&mut self, number: u32, ask: PermissionAsk) -> bool {
@@ -1634,6 +1626,9 @@ pub enum Permission {
 pub enum PermissionAsk {
     /// The text on the clipboard. It is the answer.
     ReadClipboard,
+    /// To put this text on it. No question for the user, but he must just have done something
+    /// in the page. Any answer says that it is there.
+    WriteClipboard(String),
     /// To show notifications. The answer is `granted`, `denied`, or `default` if the user
     /// has not decided.
     Notifications,

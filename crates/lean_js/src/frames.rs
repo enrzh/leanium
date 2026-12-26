@@ -1879,15 +1879,6 @@ fn leads_to_files(from: &Shared, url: &str) -> bool {
     refused
 }
 
-/// `writeClipboard(text)`: whether the host took it.
-fn write_clipboard(scope: Scope, args: Args, mut rv: Ret) {
-    let Some(text) = to_text(scope, args.get(0)) else {
-        return;
-    };
-    let taken = ffi::shared(scope).host.borrow_mut().write_clipboard(&text);
-    rv.set_bool(taken);
-}
-
 /// `dialog(kind, message, default)`: `alert` (0), `confirm` (1) and `prompt`.
 /// Returns the text if it was accepted, `null` if not or if it must not be
 /// shown, and `undefined` if there is nobody to ask.
@@ -2049,7 +2040,6 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add_native(s, natives, "maySteer", may_steer);
     add_native(s, natives, "openWindow", open_window);
     add_native(s, natives, "dialog", dialog);
-    add_native(s, natives, "writeClipboard", write_clipboard);
     add_native(s, natives, "submitForm", submit_form);
     add_native(s, natives, "historyGo", history_go);
     add_native(s, natives, "historyPush", history_push);

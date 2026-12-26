@@ -1,5 +1,6 @@
-//! Which documents may ask the user for something: to read the clipboard, or to show
-//! notifications. Whether they get it is up to the browser, which asks him.
+//! Which documents may ask for something: to read the clipboard or write to it, or to show
+//! notifications. Whether they get it is up to the browser, which asks the user but for text
+//! that he has just clicked to copy.
 //!
 //! Only the document of a tab may ask, not one in a frame, and only one whose origin says
 //! whom the user would trust: `https`, or this machine.
@@ -22,10 +23,15 @@ pub struct WantsPermission {
 impl PageSecurity {
     /// The origin by which the document may ask for this, if it may.
     pub(crate) fn asks_as(&self, ask: &PermissionAsk) -> Option<String> {
-        let reads = matches!(ask, PermissionAsk::ReadClipboard);
+        let (reads, writes) = self.allows_clipboard();
+        let allowed = match ask {
+            PermissionAsk::ReadClipboard => reads,
+            PermissionAsk::WriteClipboard(_) => writes,
+            PermissionAsk::Notifications | PermissionAsk::Notify { .. } => true,
+        };
         let url = lean_style::Url::parse(&self.origin().to_string()).ok()?;
         let web = matches!(url.scheme(), "http" | "https") && super::is_trustworthy(&url);
-        (web && (!reads || self.allows_clipboard())).then(|| self.origin().to_string())
+        (web && allowed).then(|| self.origin().to_string())
     }
 }
 
@@ -57,5 +63,10 @@ mod tests {
         assert_eq!(of("https://a.test/", &[("Content-Security-Policy", "sandbox allow-scripts")]), (false, false));
         assert_eq!(of("https://a.test/", &[("Permissions-Policy", "fullscreen=(), clipboard-read=()")]), (false, true));
         assert_eq!(of("https://a.test/", &[("Permissions-Policy", "clipboard-read=(self)")]), (true, true));
+        for (value, may) in [("clipboard-read=()", true), ("clipboard-write=()", false)] {
+            let headers = [("Permissions-Policy".to_owned(), value.to_owned())];
+            let page = PageSecurity::new(&lean_style::Url::parse("https://a.test/").unwrap(), &headers, None);
+            assert_eq!(page.asks_as(&PermissionAsk::WriteClipboard(String::new())).is_some(), may, "{value}");
+        }
     }
 }

@@ -1222,7 +1222,16 @@ impl JsHost for LiveHost {
             if services.frames.seat.me != TOP || !shows && services.just_touched().is_none() {
                 return false;
             }
-            if !shows {
+            // Text can be copied for as long as the click lasts. What is longer than what a page
+            // process may send is refused here too.
+            let (writes, fits) = match &ask {
+                PermissionAsk::WriteClipboard(text) => (true, text.len() <= lean_ipc::act::MAX_PASTE),
+                _ => (false, true),
+            };
+            if !fits {
+                return false;
+            }
+            if !shows && !writes {
                 services.touched = None;
             }
             services.page.security.asks_as(&ask)

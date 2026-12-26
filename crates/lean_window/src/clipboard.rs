@@ -65,6 +65,8 @@ mod imp {
 pub struct Pasteboard {
     /// The text on it.
     pub text: Arc<dyn Fn() -> String + Send + Sync>,
+    /// Puts text of a page on it, as [`Self::put_picture`].
+    pub put_text: Arc<dyn Fn(&str) -> bool + Send + Sync>,
     /// Puts a PNG file on it. Called by the thread of the window. False if that failed.
     pub put_picture: Arc<dyn Fn(&[u8]) -> bool + Send + Sync>,
     /// Puts a password on it, for this computer only and not for a history of what was
@@ -81,7 +83,7 @@ impl std::fmt::Debug for Pasteboard {
 impl Pasteboard {
     /// That of the system.
     pub fn of_system() -> Pasteboard {
-        Pasteboard { text: Arc::new(read), put_picture: Arc::new(lean_sys::copy_png), put_secret: Arc::new(put_secret) }
+        Pasteboard { text: Arc::new(read), put_text: Arc::new(put_text), put_picture: Arc::new(lean_sys::copy_png), put_secret: Arc::new(put_secret) }
     }
 }
 
@@ -90,6 +92,12 @@ pub fn write(text: &str) {
     if !text.is_empty() {
         put(text);
     }
+}
+
+/// An empty text clears it.
+pub(crate) fn put_text(text: &str) -> bool {
+    put(text);
+    true
 }
 
 pub(crate) fn put_secret(text: &str) -> bool {

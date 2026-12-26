@@ -1,5 +1,6 @@
 //! Asking the user for what a page may not do by itself: read the clipboard, and show
-//! notifications.
+//! notifications. Text that he has just clicked to copy goes to the clipboard without a
+//! question.
 //!
 //! The question is in the bar of the window, where no page can draw, see `asks`. It belongs to one page
 //! and goes with it. A page can ask only just after the user has done something in it, and
@@ -22,6 +23,8 @@ use crate::ui;
 /// Most notifications in [`NOTICES_PER`], of all pages.
 const NOTICES: usize = 10;
 const NOTICES_PER: Duration = Duration::from_secs(60);
+/// Most texts that are copied for one click: each starts a program of the system.
+const COPIES: usize = 10;
 
 /// Shows a notification: the origin it is from, its title and its text. Called by the thread
 /// of the window, so it must not wait.
@@ -69,9 +72,10 @@ pub(super) struct Question {
     pub(super) since: Option<Instant>,
 }
 
-/// When notifications were shown lately.
+/// When notifications were shown lately, and how many texts a page has copied since which
+/// click.
 #[derive(Default)]
-pub(super) struct State(Vec<Instant>);
+pub(super) struct State(Vec<Instant>, Option<(Instant, usize)>);
 
 /// What a page gets if the user has not decided.
 fn undecided(kind: Kind) -> Option<String> {
@@ -93,6 +97,10 @@ impl Browser {
     pub(super) fn heed_wish(&mut self, index: usize, from_loading: bool, wish: WantsPermission, now: Instant) {
         let WantsPermission { number, origin, ask } = wish;
         let kind = match ask {
+            PermissionAsk::WriteClipboard(text) => {
+                let copied = !from_loading && self.copy_for(index, &text, now);
+                return self.answer_wish(index, from_loading, number, copied.then(String::new));
+            }
             PermissionAsk::ReadClipboard => Kind::Clipboard,
             PermissionAsk::Notifications => Kind::Notifications,
             PermissionAsk::Notify { title, body } => {
@@ -124,6 +132,23 @@ impl Browser {
             t.wish = Some(Question { page, number, kind, origin, until: now + PATIENCE, since: None });
             self.toolbar_dirty = true;
         }
+    }
+
+    /// Puts text of the page in front on the clipboard, if the user has just done something
+    /// there and is still at it. That is known here, whatever a page process says, and is not
+    /// used up: many pages copy more than once, or do something else as well.
+    fn copy_for(&mut self, index: usize, text: &str, now: Instant) -> bool {
+        if index != self.active || !self.in_front || self.in_field() || text.len() > MAX_PASTE {
+            return false;
+        }
+        let touched = self.tabs.get(index).and_then(|t| t.shown.as_ref()).and_then(|s| s.touched);
+        let Some(at) = touched.filter(|at| *at >= self.in_front_since && now.saturating_duration_since(*at) < ACTIVATION) else { return false };
+        let copies = self.notices.1.filter(|c| c.0 == at).map_or(0, |c| c.1);
+        if copies >= COPIES {
+            return false;
+        }
+        self.notices.1 = Some((at, copies + 1));
+        self.options.pasteboard.as_ref().is_some_and(|b| (b.put_text)(text))
     }
 
     /// What the page gets for what the user says.

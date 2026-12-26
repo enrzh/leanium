@@ -1673,7 +1673,8 @@ fn fullscreen(scope: Scope, args: Args, mut rv: Ret) {
 
 /// `permission(0)`: that for notifications, as [`Permission`](crate::Permission) numbers
 /// it; `(1, number)`: asks for the clipboard, `(2, number)` for notifications, both after
-/// an activation has been used up; `(3, number, title, body)`: shows one. Whether there will
+/// an activation has been used up; `(3, number, title, body)`: shows one; `(4, number,
+/// text)`: puts that on the clipboard, for as long as an activation lasts. Whether there will
 /// be an answer. Only the document of the page may ask, as only that gets answers.
 fn permission(scope: Scope, args: Args, mut rv: Ret) {
     let shared = ffi::shared(scope);
@@ -1689,6 +1690,10 @@ fn permission(scope: Scope, args: Args, mut rv: Ret) {
     let ask = match what {
         1 => PermissionAsk::ReadClipboard,
         2 => PermissionAsk::Notifications,
+        4 => {
+            let Some(text) = to_text(scope, args.get(2)) else { return };
+            PermissionAsk::WriteClipboard(text)
+        }
         _ => {
             let (Some(title), Some(body)) = (to_text(scope, args.get(2)), to_text(scope, args.get(3))) else { return };
             PermissionAsk::Notify { title, body }
@@ -1699,7 +1704,9 @@ fn permission(scope: Scope, args: Args, mut rv: Ret) {
         if !shared.state.borrow().live.activation(now).1 {
             return rv.set_bool(false);
         }
-        crate::frames::use_activation(&shared);
+        if !matches!(ask, PermissionAsk::WriteClipboard(_)) {
+            crate::frames::use_activation(&shared);
+        }
     }
     let taken = shared.host.borrow_mut().ask_permission(number, ask);
     rv.set_bool(taken);

@@ -839,7 +839,7 @@ const RARE: &[(u32, &str)] = &[
     (
         6,
         "closePort startPort ports posted post broadcast join leave worker terminate import \
-         isModule send close shareBlob chosenFiles filesSet readFile writeClipboard service",
+         isModule send close shareBlob chosenFiles filesSet readFile service",
     ),
     (
         7,

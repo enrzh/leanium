@@ -107,10 +107,12 @@ fn what_is_under_the_pointer() {
         there_and_back(Up::Tell(Tell::Menu { link: link.clone(), image: None, selected: "words".into(), field, by: 3 }));
     }
     there_and_back(Up::Tell(Tell::Permission { number: 7, what: 2, title: "t".into(), body: "b".into() }));
+    let text = "x".repeat(lean_ipc::act::MAX_PASTE);
+    there_and_back(Up::Tell(Tell::Permission { number: 7, what: 3, title: String::new(), body: text }));
     for answer in [None, Some("granted".to_owned())] {
         there_and_back(Down::Act(lean_ipc::act::Act::Permission { number: 7, answer }));
     }
-    let (bytes, _) = frame::encode(7, &Up::Tell(Tell::Permission { number: 7, what: 3, title: String::new(), body: String::new() }), 0).expect("fits");
+    let (bytes, _) = frame::encode(7, &Up::Tell(Tell::Permission { number: 7, what: 4, title: String::new(), body: String::new() }), 0).expect("fits");
     let mut frames = Frames::default();
     frames.push(&bytes, &mut Vec::new());
     assert!(frames.next::<Up>().is_err());

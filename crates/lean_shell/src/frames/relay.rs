@@ -472,10 +472,6 @@ impl JsHost for Relay {
         self.0.borrow_mut().history_length()
     }
 
-    fn write_clipboard(&mut self, text: &str) -> bool {
-        self.0.borrow_mut().write_clipboard(text)
-    }
-
     fn notifications(&mut self) -> Permission {
         self.0.borrow_mut().notifications()
     }

@@ -332,7 +332,7 @@ fn an_image_is_copied_as_a_picture() {
             theirs.lock().unwrap().push(png.to_vec());
             true
         };
-        let pasteboard = Some(Pasteboard { text: Arc::new(String::new), put_picture: Arc::new(put), put_secret: Arc::new(|_| false) });
+        let pasteboard = Some(Pasteboard { text: Arc::new(String::new), put_text: Arc::new(|_| false), put_picture: Arc::new(put), put_secret: Arc::new(|_| false) });
         let mut t = Bench::new("copied", page_processes, Options { pasteboard, ..Options::default() });
         t.open(&format!("{at}/menu"));
         t.menu(50.0, 60.0);
