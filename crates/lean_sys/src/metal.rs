@@ -67,6 +67,8 @@ macro_rules! plain {
     ($name:ident { $($field:ident: $kind:ty),* }) => {
         #[repr(C)]
         #[derive(Clone, Copy)]
+        // Only the system reads them.
+        #[allow(dead_code)]
         struct $name { $($field: $kind),* }
         // SAFETY: laid out as the system has it; its name is not in the encoding.
         unsafe impl Encode for $name {

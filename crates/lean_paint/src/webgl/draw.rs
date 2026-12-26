@@ -656,7 +656,10 @@ impl Context {
     /// The page was painted with what [`show`](Self::show) returned: the next drawing begins empty, unless it is
     /// to be preserved.
     pub fn painted(&mut self) {
-        self.seen = !self.has.preserve;
+        // What is not shown yet was not seen either.
+        if !self.drawn {
+            self.seen = !self.has.preserve;
+        }
     }
 }
 

@@ -293,7 +293,7 @@ impl Context {
 
     /// Whether the context is of no use any more.
     pub fn is_lost(&self) -> bool {
-        self.lost
+        self.lost || self.gpu.is_lost()
     }
 
     /// Bytes that it holds.
@@ -307,6 +307,9 @@ impl Context {
             return Answer::Number(if self.errors.is_empty() { NO_ERROR } else { self.errors.remove(0) }.into());
         }
         if self.lost {
+            if call == Call::fail {
+                self.fail(Args(numbers).u(0));
+            }
             return Answer::None;
         }
         let outcome = self.run(call, &Args(numbers), data);

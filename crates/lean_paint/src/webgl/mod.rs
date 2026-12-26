@@ -18,6 +18,8 @@ mod glsl;
 mod lex;
 mod link;
 pub mod names;
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+mod none;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod objects;
 #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
@@ -28,6 +30,8 @@ mod tests;
 pub use calls::{Call, CALLS};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use context::Context;
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+pub use none::Context;
 pub use glsl::{translate, Shader, Stage};
 pub use link::{link, Linked};
 
