@@ -219,3 +219,38 @@ fn typing_in_a_field_can_be_taken_back() {
         assert_eq!(p.eval("fixed.value"), "ab");
     });
 }
+
+#[test]
+fn of_a_password_nothing_can_be_taken_back() {
+    with("<input id=one><input id=two><input id=three type=password>", |p| {
+        let turn = |p: &mut Page| {
+            let mods = Mods { meta: cfg!(target_os = "macos"), ctrl: !cfg!(target_os = "macos"), ..Mods::default() };
+            p.send(Command::Key { key: Key::Text("z".into()), mods, down: true, paste: None });
+        };
+        let write = |p: &mut Page, text: &str| text.chars().for_each(|c| p.key(Key::Text(c.into()), false));
+        // Neither while it has the focus, nor in one that was left.
+        p.eval("one.focus(); 0");
+        write(p, "ab");
+        p.eval("two.focus(); 0");
+        write(p, "cd");
+        p.eval("one.type = two.type = 'password'; 0");
+        turn(p);
+        write(p, "e");
+        turn(p);
+        assert_eq!(p.eval("two.value"), "cde");
+        p.eval("one.focus(); 0");
+        turn(p);
+        assert_eq!(p.eval("one.value"), "ab");
+        // Shown again it still knows nothing of that, but of what comes then.
+        p.eval("two.focus(); two.type = 'text'; 0");
+        turn(p);
+        assert_eq!(p.eval("two.value"), "cde");
+        write(p, "f");
+        turn(p);
+        assert_eq!(p.eval("two.value"), "cde");
+        p.eval("three.focus(); 0");
+        write(p, "g");
+        turn(p);
+        assert_eq!(p.eval("three.value"), "g");
+    });
+}

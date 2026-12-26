@@ -151,6 +151,11 @@ impl Left {
         self.0.push((node, history));
     }
 
+    /// Forgets the steps of some fields.
+    pub fn forget(&mut self, which: impl Fn(NodeId) -> bool) {
+        self.0.retain(|k| !which(k.0));
+    }
+
     /// It comes to a field.
     pub fn take(&mut self, node: NodeId) -> History {
         let at = self.0.iter().position(|k| k.0 == node);

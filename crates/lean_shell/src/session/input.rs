@@ -6,7 +6,7 @@
 
 use lean_dom::{atoms as a, Document, NodeId};
 use lean_js::{
-    BlobData, EventData, EventTarget, JsRuntime, KeyFields, Listening, MouseFields, PointerAction, PointerFields,
+    BlobData, EventData, EventTarget, JsRuntime, KeyFields, Listening, MouseFields, MutationRecord, Mutations, PointerAction, PointerFields,
     MediaControl, PointerInput, PointerOutcome, TopLayerKind, Transfer, TransferAccess, TrustedEvent,
 };
 use lean_layout::HitResult;
@@ -1292,8 +1292,8 @@ impl PageSession<'_> {
         let kind = to.and_then(|n| self.engine.doc(|d| forms::text_kind(d, n)));
         self.input.ring = to.is_some() && self.input.by_key;
         self.show_focus();
-        // Of a password nothing is kept.
-        if let Some(e) = self.input.edit.take().filter(|e| e.kind != TextKind::Password) {
+        // One for a password has none.
+        if let Some(e) = self.input.edit.take() {
             self.input.left.keep(e.node, e.history);
         }
         self.input.edit = to.zip(kind).map(|(node, kind)| {
@@ -1612,6 +1612,23 @@ impl PageSession<'_> {
         }
     }
 
+    /// A script has changed something. Of a field that is one for a password now, nothing that was
+    /// typed before is kept, whether it has the focus or not.
+    pub(super) fn look_for_passwords(&mut self, m: &Mutations) {
+        let kinds = |r: &MutationRecord| matches!(r, MutationRecord::Attribute { name, .. } if *name == a::TYPE);
+        if !m.overflowed && !m.records.iter().any(kinds) {
+            return;
+        }
+        let kind = |n: NodeId| self.engine.doc(|d| if d.is_alive(n) { forms::text_kind(d, n) } else { None });
+        self.input.left.forget(|n| kind(n) == Some(TextKind::Password));
+        if let Some(e) = &mut self.input.edit {
+            e.kind = kind(e.node).unwrap_or(e.kind);
+            if e.kind == TextKind::Password {
+                e.history = History::default();
+            }
+        }
+    }
+
     /// Takes the value from the document, where script may have changed it.
     pub(super) fn sync_edit(&mut self) {
         if let Some(e) = &mut self.input.edit {
@@ -1687,7 +1704,8 @@ impl PageSession<'_> {
         if limit.is_some_and(|l| length(&new) > l && length(&new) > length(&e.text)) || new == e.text {
             return;
         }
-        if !kind.starts_with("history") {
+        // Of a password nothing is kept.
+        if !kind.starts_with("history") && e.kind != TextKind::Password {
             e.history.note(kind, &e.text, &new);
         }
         e.text = new;

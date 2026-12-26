@@ -2853,6 +2853,7 @@ impl<'a> PageSession<'a> {
         }
         if m.overflowed {
             self.look_again(&m);
+            self.look_for_passwords(&m);
             self.acquit_all();
             self.pending.all = true;
             self.pending.more_freed = true;
@@ -2871,6 +2872,7 @@ impl<'a> PageSession<'a> {
             return;
         }
         self.look_again(&m);
+        self.look_for_passwords(&m);
         if !self.services.borrow().files.is_empty() {
             self.tidy_files();
         }
