@@ -99,6 +99,8 @@ pub(crate) struct Piece {
     pub head: Option<Arc<Head>>,
     /// The server says that it has none.
     pub missing: bool,
+    /// When it was, in microseconds since 1970, if the list says so of it or one before.
+    pub date: Option<i64>,
 }
 
 impl Piece {
@@ -157,6 +159,34 @@ fn range(text: &str, next: u64) -> Option<(u64, u64)> {
     Some((first, first.checked_add(length - 1)?))
 }
 
+/// A date as ISO 8601 has it, in microseconds since 1970.
+fn date(text: &str) -> Option<i64> {
+    let (day, time) = text.trim().split_once('T')?;
+    let mut parts = day.splitn(3, '-').map(|p| p.parse::<i64>().ok());
+    let (year, month, day) = (parts.next()??, parts.next()??, parts.next()??);
+    let (clock, zone) = time.split_at(time.find(['Z', 'z', '+', '-']).unwrap_or(time.len()));
+    let mut parts = clock.splitn(3, ':');
+    let (hour, minute): (i64, i64) = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+    let second: f64 = parts.next().map_or(Some(0.0), |s| s.parse().ok())?;
+    let ahead = match zone.chars().next() {
+        None | Some('Z' | 'z') => 0,
+        Some(sign) => {
+            let digits: String = zone.chars().skip(1).filter(|c| *c != ':').collect();
+            let n: i64 = digits.parse().ok().filter(|_| digits.len() <= 4)?;
+            let minutes = if digits.len() <= 2 { n * 60 } else { n / 100 * 60 + n % 100 };
+            if sign == '-' { -minutes } else { minutes }
+        }
+    };
+    let fits = (1970..10_000).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day);
+    if !fits || !(0..=24).contains(&hour) || !(0..60).contains(&minute) || !(0.0..=60.0).contains(&second) {
+        return None;
+    }
+    // The year begins in March, so that the odd day is its last.
+    let year = year - i64::from(month <= 2);
+    let days = year * 365 + year / 4 - year / 100 + year / 400 + (153 * ((month + 9) % 12) + 2) / 5 + day - 719_469;
+    Some(((days * 24 + hour) * 60 + minute - ahead) * 60_000_000 + (second * SECOND) as i64)
+}
+
 /// A number of 16 bytes, as `0x` and its digits.
 fn start(text: &str) -> Option<[u8; 16]> {
     let digits = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"))?;
@@ -213,6 +243,7 @@ pub(crate) fn read(text: &str, base: &str) -> Option<Playlist> {
     // Of the last piece, for those that go on after it.
     let mut last: (String, u64) = Default::default();
     let mut total = 0i64;
+    let mut now = None;
     for line in lines {
         let Some(tag) = line.strip_prefix("#EXT") else {
             if line.starts_with('#') {
@@ -240,7 +271,9 @@ pub(crate) fn read(text: &str, base: &str) -> Option<Playlist> {
                 lock: lock.for_piece(number),
                 head: head.clone(),
                 missing: std::mem::take(&mut missing),
+                date: now,
             });
+            now = now.map(|at: i64| at.saturating_add(long));
             total = total.saturating_add(long);
             number = number.checked_add(1)?;
             continue;
@@ -260,6 +293,7 @@ pub(crate) fn read(text: &str, base: &str) -> Option<Playlist> {
             "-X-DISCONTINUITY" => stretch = stretch.checked_add(1)?,
             "-X-BYTERANGE" => part = Some(value),
             "-X-GAP" => missing = true,
+            "-X-PROGRAM-DATE-TIME" => now = date(value),
             "-X-ENDLIST" => out.ends = true,
             "-X-KEY" => {
                 let all = attributes(value);
@@ -385,6 +419,20 @@ mod tests {
         assert_eq!(all.variants[1].url, "https://b.test/high.m3u8");
         assert_eq!(all.sounds.len(), 1);
         assert!(all.sounds[0].usual && all.sounds[0].url.as_deref() == Some("http://a.test/de.m3u8"));
+    }
+
+    #[test]
+    fn dates() {
+        assert_eq!(date("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(date("2000-02-29T12:30:01.5Z"), Some(951_827_401_500_000));
+        for same in ["2026-12-26T01:00:00+01:00", "2026-12-26T01:00:00.000+0100", "2026-12-25T19:00-05", " 2026-12-26T00:00:00"] {
+            assert_eq!(date(same), Some(1_798_243_200_000_000), "{same}");
+        }
+        for bad in ["", "T", "2026-12-26", "2026-13-01T00:00:00Z", "2026-12-26T00:00:nanZ", "2026-12-26T00:00:00+99999999999999999", "9999999999999999-1-1T0:0Z"] {
+            assert_eq!(date(bad), None, "{bad}");
+        }
+        let list = pieces("#EXTM3U\n#EXTINF:2,\n1.ts\n#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:10Z\n#EXTINF:2,\n2.ts\n#EXTINF:2,\n3.ts\n");
+        assert_eq!(list.pieces.iter().map(|p| p.date).collect::<Vec<_>>(), [None, Some(10_000_000), Some(12_000_000)]);
     }
 
     #[test]

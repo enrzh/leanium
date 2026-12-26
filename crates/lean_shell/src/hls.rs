@@ -213,6 +213,8 @@ struct Track {
     next: u64,
     /// Nothing has come since the last jump.
     fresh: bool,
+    /// Its times are those of the pictures, or nothing tells by how much they are off.
+    matched: bool,
     /// Up to where it is loaded.
     end: i64,
     parser: Option<(Arc<Head>, segments::Parser)>,
@@ -259,22 +261,50 @@ fn window(list: &Pieces) -> (i64, i64) {
     (start, end.saturating_sub(list.target.saturating_mul(3)).max(start))
 }
 
-/// Gives a list without an end the times of another one of the same stream. The
-/// same pieces have the same numbers.
+/// Moves all pieces of a list.
+fn shift(list: &mut Pieces, by: i64) {
+    for piece in &mut list.pieces {
+        piece.start = piece.start.saturating_add(by);
+    }
+}
+
+/// Gives a list without an end the times of another one of the same stream, but with
+/// other pieces: by their dates. Without those the numbers have to do, which need not
+/// be the same in both; the clock of the samples corrects that, see [`Work::drift`].
+fn align(old: &Pieces, new: &mut Pieces) {
+    let origin = |list: &Pieces| list.pieces.iter().rev().find_map(|p| Some(p.start.saturating_sub(p.date?)));
+    match origin(old).zip(origin(new)) {
+        Some((there, here)) => shift(new, there.saturating_sub(here)),
+        None => join(old, new),
+    }
+}
+
+/// Gives a list without an end the times of what it was before. The same pieces have the
+/// same numbers.
 fn join(old: &Pieces, new: &mut Pieces) {
     let (Some(first), Some(before)) = (new.pieces.first(), old.pieces.first()) else {
         return;
     };
-    let shift = if let Some(same) = by_number(old, first.number) {
+    let by = if let Some(same) = by_number(old, first.number) {
         same.start.saturating_sub(first.start)
     } else if let Some(same) = by_number(new, before.number) {
         before.start.saturating_sub(same.start)
     } else {
         reach(old).1.saturating_sub(first.start)
     };
-    for piece in &mut new.pieces {
-        piece.start = piece.start.saturating_add(shift);
-    }
+    shift(new, by);
+}
+
+/// When the pictures of a piece begin, or else its sound, by the clock of its samples.
+fn first_shown(events: &[Event]) -> Option<i64> {
+    let first = |kind: usize| {
+        let of = events.iter().filter_map(|e| match e {
+            Event::Sample(s) if s.kind == kind => Some(s.shown),
+            _ => None,
+        });
+        of.min()
+    };
+    first(VIDEO).or_else(|| first(AUDIO))
 }
 
 /// A piece that waits until every track has one.
@@ -390,7 +420,7 @@ impl Work {
                     if let Some(to) = best.and_then(|s| s.url.as_ref()) {
                         let (mut list, url) = self.list(to).ok_or(BROKEN)?;
                         if !list.ends {
-                            join(&self.tracks[0].list, &mut list);
+                            align(&self.tracks[0].list, &mut list);
                         }
                         self.tracks.push(track(list, url, Tones::of(variant.codecs.as_deref())));
                     }
@@ -505,7 +535,9 @@ impl Work {
 
     fn job(&self, at: i64, plays: bool) -> Job {
         let going = self.tracks.iter().enumerate().filter(|(_, t)| !t.is_over());
-        let Some((index, track)) = going.min_by_key(|(_, t)| t.end) else {
+        // First the pictures: they say what time it is in a stretch.
+        let first = self.tracks.first().is_some_and(|t| t.fresh && !t.is_over());
+        let Some((index, track)) = going.min_by_key(|(i, t)| (first && *i > 0, t.end)) else {
             return Job::End;
         };
         let goal = match plays {
@@ -609,7 +641,7 @@ impl Work {
         self.now = to;
         let track = &mut self.tracks[0];
         if !list.ends {
-            join(&track.list, &mut list);
+            align(&track.list, &mut list);
         }
         let from = track.piece().map_or(reach(&track.list).1, |p| p.start);
         let found = list.pieces.iter().find(|p| p.start.saturating_add(p.long / 2) > from);
@@ -732,6 +764,17 @@ impl Work {
         if s.seek.is_some() || s.closed {
             return Ok(());
         }
+        if index > 0 && !self.tracks[index].matched && !self.tracks[index].list.ends {
+            let off = timed.then(|| self.drift(&events, piece.stretch, piece.start)).flatten();
+            let track = &mut self.tracks[index];
+            track.matched = off.is_some();
+            if let Some(off) = off.filter(|off| off.abs() > SECOND / 2) {
+                // It is another piece that is needed.
+                shift(&mut track.list, off);
+                track.go(s.at);
+                return Ok(());
+            }
+        }
         let expected = match self.tracks[index].fresh {
             true => piece.start,
             false => self.tracks[index].end,
@@ -766,26 +809,36 @@ impl Work {
         Ok(())
     }
 
-    /// What is added to the times of a piece that should begin at `expected`.
-    fn offset(&mut self, events: &[Event], stretch: Option<u64>, expected: i64) -> i64 {
-        let first = |kind: usize| {
-            let of = events.iter().filter_map(|e| match e {
-                Event::Sample(s) if s.kind == kind => Some(s.shown),
-                _ => None,
-            });
-            of.min()
-        };
-        let Some(first) = first(VIDEO).or_else(|| first(AUDIO)) else {
-            return 0;
-        };
-        let fresh = expected.saturating_sub(first);
-        let Some(stretch) = stretch else { return fresh };
-        let known = self.offsets.get(&stretch).map(|&offset| {
+    /// What is added to the times of a stretch, if a piece of it was here already;
+    /// `fresh` is about that.
+    fn known(&self, stretch: u64, fresh: i64) -> Option<i64> {
+        self.offsets.get(&stretch).map(|&offset| {
             // The clock of TS begins anew once a day.
             let off = fresh.saturating_sub(offset);
             let turns = off.saturating_add(WRAP_MICROS / 2).div_euclid(WRAP_MICROS);
             offset.saturating_add(turns.saturating_mul(WRAP_MICROS))
-        });
+        })
+    }
+
+    /// By how much the list of the sound is off, whose piece should begin at `expected`:
+    /// all lists of a stream have the same clock in the same stretch. `None` if that is
+    /// not known, or if the sound would be nowhere near the pictures.
+    fn drift(&self, events: &[Event], stretch: u64, expected: i64) -> Option<i64> {
+        let fresh = expected.saturating_sub(first_shown(events)?);
+        let off = self.known(stretch, fresh)?.saturating_sub(fresh);
+        let (pictures, sound) = (reach(&self.tracks.first()?.list), reach(&self.tracks.get(1)?.list));
+        let meets = sound.0.saturating_add(off) < pictures.1 && sound.1.saturating_add(off) > pictures.0;
+        meets.then_some(off)
+    }
+
+    /// What is added to the times of a piece that should begin at `expected`.
+    fn offset(&mut self, events: &[Event], stretch: Option<u64>, expected: i64) -> i64 {
+        let Some(first) = first_shown(events) else {
+            return 0;
+        };
+        let fresh = expected.saturating_sub(first);
+        let Some(stretch) = stretch else { return fresh };
+        let known = self.known(stretch, fresh);
         let offset = known.filter(|o| fresh.abs_diff(*o) <= FAR as u64).unwrap_or(fresh);
         self.offsets.insert(stretch, offset);
         while self.offsets.len() > 16 {
@@ -802,6 +855,7 @@ fn track(list: Pieces, url: String, tones: Tones) -> Track {
         tones,
         next: 0,
         fresh: true,
+        matched: false,
         end: 0,
         parser: None,
         read: Instant::now(),
@@ -968,6 +1022,34 @@ mod tests {
         let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000\ngone.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nts.m3u8\n";
         let (mut feeder, stock, ..) = open("m.m3u8", vec![("m.m3u8", master.into())], true);
         assert_eq!(until(&mut feeder, &stock, 0, ALL, &ended), Ok(0));
+    }
+
+    /// Live, with sound in a list whose numbers have nothing to do with those of the
+    /// pictures, and which goes back further.
+    #[test]
+    fn sound_with_numbers_of_its_own() {
+        let master = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",DEFAULT=YES,URI=\"s.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=900000,AUDIO=\"a\"\np.m3u8\n";
+        let list = |number: u32, head: &str, pieces: &[&str]| {
+            let all: String = pieces.iter().map(|p| format!("#EXTINF:2,\n{p}\n")).collect();
+            format!("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:{number}\n#EXT-X-MAP:URI=\"{head}\"\n{all}")
+        };
+        let pictures = list(10, "init0.mp4", &["f0_0.m4s", "f0_1.m4s", "f0_2.m4s"]);
+        let sound = list(500, "init1.mp4", &["f1_0.m4s", "f1_1.m4s", "f1_2.m4s"]).replacen("#EXTINF", "#EXT-X-GAP\n#EXTINF:20,\ngone\n#EXTINF", 1);
+        let lists = vec![("m.m3u8", master.to_owned()), ("p.m3u8", pictures), ("s.m3u8", sound)];
+        let (mut feeder, stock, ..) = open("m.m3u8", lists, true);
+        let both = |s: &Stock, at: i64| s.info().is_some_and(|i| i.has_audio) && s.span(at, ALL).is_some_and(|to| to > at + 500_000);
+        assert_eq!(until(&mut feeder, &stock, 0, ALL, &both), Ok(3_000_000));
+    }
+
+    #[test]
+    fn lists_with_dates() {
+        let list = |number: u32, date: &str| match playlists::read(&format!("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:{number}\n#EXT-X-PROGRAM-DATE-TIME:{date}\n#EXTINF:2,\na\n#EXTINF:2,\nb\n"), "http://a.test/") {
+            Some(Playlist::Pieces(list)) => list,
+            _ => panic!(),
+        };
+        let mut new = list(1, "2026-12-26T10:00:06Z");
+        align(&list(1, "2026-12-26T10:00:00Z"), &mut new);
+        assert_eq!(new.pieces[0].start, 6_000_000, "the same number, but later");
     }
 
     #[test]
