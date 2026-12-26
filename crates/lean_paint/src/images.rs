@@ -14,7 +14,9 @@ use crate::decode;
 use crate::fonts::FontContext;
 use crate::shrink::{Need, Scale};
 use crate::svg_text::SvgFonts;
+use crate::sheet;
 use crate::svg::{self, InlineSvg, IntrinsicSize, Request};
+use lean_decode::papers::Paper;
 use lean_sys::PageVec;
 use lean_mem::BudgetedCache;
 use std::cell::{Cell, RefCell};
@@ -121,7 +123,7 @@ impl Pixels {
 pub(crate) trait Images {
     /// Natural size in pixels.
     fn natural(&self, id: ImageId) -> Option<(u32, u32)>;
-    /// Whether an image is an SVG document.
+    /// Whether an image is an SVG document, or a page of a PDF file.
     fn is_vector(&self, id: ImageId) -> bool;
     /// The limit for decoded pixels.
     fn budget(&self) -> usize;
@@ -146,6 +148,8 @@ pub(crate) enum Source {
     Raw(Arc<Pixels>),
     /// What a canvas has drawn at the time.
     Canvas(Arc<CanvasCell>),
+    /// A page of a PDF file, see [`crate::sheet`].
+    Sheet(Arc<Paper>, u32),
 }
 
 /// A number for a picture that no other has had.
@@ -163,7 +167,7 @@ pub(crate) struct Entry {
     /// Size after applying the EXIF orientation.
     pub width: u32,
     pub height: u32,
-    /// Set for SVG documents.
+    /// Set for SVG documents and pages of PDF files.
     pub vector: Option<IntrinsicSize>,
     /// For the text in an SVG document.
     fonts: Option<Arc<SvgFonts>>,
@@ -178,7 +182,7 @@ impl Entry {
         self.serial
     }
 
-    fn new(source: Source, width: u32, height: u32) -> Self {
+    pub fn new(source: Source, width: u32, height: u32) -> Self {
         Self {
             source,
             serial: serial(),
@@ -221,7 +225,7 @@ impl Decoded {
 }
 
 /// Which decoded form of an image is wanted.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Form {
     /// All of a bitmap at some size.
     Reduced(Scale),
@@ -229,10 +233,12 @@ enum Form {
 }
 
 impl Form {
-    fn make(&self, file: &[u8], entry: &Entry) -> Option<Pixels> {
-        match self {
-            Form::Reduced(scale) => decode::decode_of(file, *scale, entry.site.as_deref()),
-            Form::Drawing(request) => svg::rasterize(file, request, entry.fonts.as_deref()),
+    fn make(&self, entry: &Entry) -> Option<Pixels> {
+        match (self, &entry.source) {
+            (Form::Reduced(scale), Source::File(file)) => decode::decode_of(file, *scale, entry.site.as_deref()),
+            (Form::Drawing(request), Source::File(file)) => svg::rasterize(file, request, entry.fonts.as_deref()),
+            (Form::Drawing(request), Source::Sheet(paper, page)) => sheet::draw(paper, *page, request),
+            _ => None,
         }
     }
 }
@@ -590,6 +596,10 @@ impl ImageStore {
         Ok(inner.insert(Entry::new(Source::Raw(Arc::new(pixels)), width, height)))
     }
 
+    pub(crate) fn insert(&self, entry: Entry) -> ImageId {
+        self.inner.borrow_mut().insert(entry)
+    }
+
     /// Natural size in pixels, with the EXIF orientation applied.
     pub fn size(&self, id: ImageId) -> Option<(u32, u32)> {
         let inner = self.inner.borrow();
@@ -737,6 +747,7 @@ impl ImageStore {
                 }
             }
             Source::Raw(p) => inner.memory.raw_bytes -= p.data.len(),
+            Source::Sheet(..) => drop(inner.decodes.take(entry.serial)),
             Source::Canvas(_) => {}
         }
     }
@@ -778,11 +789,11 @@ impl ImageStore {
         if let Some(playing) = inner.playing.get(&id) {
             return Some(playing.canvas().clone());
         }
-        let file = match &entry.source {
-            Source::File(f) => f,
+        match &entry.source {
+            Source::File(_) | Source::Sheet(..) => {}
             Source::Raw(p) => return Some(p.clone()),
             Source::Canvas(c) => return c.pixels().map(|p| p.0),
-        };
+        }
         let form = form(entry);
         let decodes = &mut inner.decodes;
         if let Some(p) = decodes.find(entry, &form) {
@@ -792,7 +803,7 @@ impl ImageStore {
             return None;
         }
         let form = decodes.missing(entry, form);
-        decodes.finish(entry.serial, &form, form.make(file, entry))
+        decodes.finish(entry.serial, &form, form.make(entry))
     }
 }
 
@@ -846,7 +857,8 @@ impl Inner {
         match &entry.source {
             Source::File(f) => self.memory.encoded_bytes += f.len(),
             Source::Raw(p) => self.memory.raw_bytes += p.data.len(),
-            Source::Canvas(_) => {}
+            // Its file is counted by whoever shows it.
+            Source::Canvas(_) | Source::Sheet(..) => {}
         }
         let id = ImageId(self.next);
         self.next += 1;
@@ -885,12 +897,12 @@ const SLOW: u64 = 1_000_000;
 #[derive(Clone)]
 pub struct Undecoded {
     entry: Entry,
-    scale: Scale,
+    form: Form,
 }
 
 impl PartialEq for Undecoded {
     fn eq(&self, other: &Self) -> bool {
-        self.entry.serial == other.entry.serial && self.scale == other.scale
+        self.entry.serial == other.entry.serial && self.form == other.form
     }
 }
 
@@ -950,10 +962,16 @@ impl DecodedImages {
         if known {
             return None;
         }
-        match state.decodes.missing(entry, Form::Reduced(scale)) {
-            Form::Reduced(scale) => Some(Undecoded { entry: entry.clone(), scale }),
-            Form::Drawing(_) => None,
-        }
+        let form = state.decodes.missing(entry, Form::Reduced(scale));
+        Some(Undecoded { entry: entry.clone(), form })
+    }
+
+    /// The same for a drawing: a page of a PDF file, which another process has to
+    /// draw.
+    pub(crate) fn slow_drawing(&self, entry: &Entry, request: Request) -> Option<Undecoded> {
+        let form = Form::Drawing(request);
+        let slow = matches!(entry.source, Source::Sheet(..)) && self.lock().decodes.find(entry, &form).is_none();
+        slow.then(|| Undecoded { entry: entry.clone(), form })
     }
 
     /// The pixels of an image that are there, at some other size than wanted.
@@ -963,15 +981,15 @@ impl DecodedImages {
 
     /// Decodes an image. Returns when it is there, or known to be damaged.
     pub fn decode(&self, image: &Undecoded) {
-        self.form(&image.entry, Form::Reduced(image.scale));
+        self.form(&image.entry, image.form);
     }
 
     fn form(&self, entry: &Entry, mut form: Form) -> Option<Arc<Pixels>> {
-        let file = match &entry.source {
-            Source::File(f) => f,
+        match &entry.source {
+            Source::File(_) | Source::Sheet(..) => {}
             Source::Raw(p) => return Some(p.clone()),
             Source::Canvas(c) => return c.pixels().map(|p| p.0),
-        };
+        }
         let serial = entry.serial;
         let mut state = self.lock();
         loop {
@@ -993,7 +1011,7 @@ impl DecodedImages {
         }
         drop(state);
         let _busy = Busy(self, serial);
-        let pixels = form.make(file, entry);
+        let pixels = form.make(entry);
         let mut state = self.lock();
         if state.decodes.failed.len() >= MAX_FAILED {
             state.decodes.failed.clear();
@@ -1012,7 +1030,7 @@ impl Drop for Busy<'_> {
     }
 }
 
-fn check_size(width: u32, height: u32) -> Result<(), ImageError> {
+pub(crate) fn check_size(width: u32, height: u32) -> Result<(), ImageError> {
     if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
         return Err(ImageError::BadSize);
     }

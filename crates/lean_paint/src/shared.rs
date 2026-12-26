@@ -165,7 +165,17 @@ impl Images for SharedImages<'_> {
         self.decoded.pixels(entry, need)
     }
     fn drawing(&self, id: ImageId, request: Request) -> Option<Arc<Pixels>> {
-        self.decoded.drawing(self.entry(id)?, request)
+        let entry = self.entry(id)?;
+        if let Some(missing) = self.missing {
+            if let Some(image) = self.decoded.slow_drawing(entry, request) {
+                let mut missing = missing.borrow_mut();
+                if !missing.contains(&image) {
+                    missing.push(image);
+                }
+                return None;
+            }
+        }
+        self.decoded.drawing(entry, request)
     }
     fn shared(&self) -> (&DecodedImages, Option<&RefCell<Vec<Undecoded>>>) {
         (self.decoded, self.missing)

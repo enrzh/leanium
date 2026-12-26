@@ -98,6 +98,7 @@ mod scrollbar;
 mod shade;
 mod shape;
 mod shared;
+mod sheet;
 mod shrink;
 mod svg;
 mod svg_cost;
