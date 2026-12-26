@@ -251,6 +251,48 @@ fn leaving_the_full_screen_for_the_one_below() {
 }
 
 #[test]
+fn a_change_of_the_type_leads_the_value_along() {
+    let (mut js, _) = page("<input id=a value=markup><input id=b><input id=c value=markup>");
+    let both = "a.value + ',' + a.getAttribute('value')";
+    // The type before, what is put in, the type then, and the value and the attribute there.
+    let cases = [
+        ("text", "typed", "hidden", "typed,typed"),
+        ("text", "typed", "submit", "typed,typed"),
+        ("password", "typed", "checkbox", "typed,typed"),
+        ("text", "", "hidden", "markup,markup"),
+        ("text", "typed", "password", "typed,markup"),
+        ("text", "typed", "file", ",markup"),
+        ("hidden", "other", "text", "other,other"),
+        ("radio", "other", "text", "other,other"),
+        ("hidden", "other", "checkbox", "other,other"),
+        ("hidden", "other", "file", ",other"),
+    ];
+    for (before, value, now, then) in cases {
+        for change in [format!("a.type = '{now}'"), format!("a.setAttribute('TYPE', '{now}')"), format!("a.getAttributeNode('type').value = '{now}'")] {
+            let js_text = format!("a.type = 'text'; a.type = '{before}'; a.setAttribute('value', 'markup'); a.value = '{value}'; {change}; {both}");
+            check(&mut js, &[(js_text.as_str(), then)]);
+        }
+    }
+    check(
+        &mut js,
+        &[
+            // From now on the attribute counts, and nothing that was typed comes back.
+            ("b.value = 'typed'; b.type = 'hidden'; b.setAttribute('value', 'new'); b.value", "new"),
+            ("b.type = 'text'; b.value + b.defaultValue", "newnew"),
+            ("b.setAttribute('value', 'newer'); b.value", "newer"),
+            ("b.value = 'typed'; b.type = 'file'; b.type = 'text'; b.value", "newer"),
+            // Without a type it is one for text.
+            ("b.type = 'hidden'; b.value = 'x'; b.removeAttribute('type'); b.setAttribute('value', 'y'); b.value", "y"),
+            ("b.type = 'checkbox'; b.removeAttribute('value'); b.value", "on"),
+            ("b.type = 'text'; b.value", ""),
+            // The attribute is told of like any other, but only if it changes.
+            ("var seen = ''; var o = new MutationObserver(() => {}); o.observe(c, { attributes: true }); c.value = 'typed'; c.type = 'hidden'; o.takeRecords().map((r) => r.attributeName).join()", "type,value"),
+            ("c.type = 'text'; o.takeRecords().map((r) => r.attributeName).join()", "type"),
+        ],
+    );
+}
+
+#[test]
 fn what_is_in_an_input_is_no_attribute() {
     let (mut js, _) = page(
         "<form id=f><input id=a value=markup placeholder=x><input id=p type=password placeholder=x><input id=h type=hidden value=1></form>",

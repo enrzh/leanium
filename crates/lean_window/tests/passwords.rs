@@ -312,6 +312,38 @@ fn the_question_ends_on_another_site() {
 }
 
 #[test]
+fn an_older_question_replaces_nothing_newer() {
+    // Whether there was one before, so that both questions are about replacing it.
+    for update in [false, true] {
+        both("older", |t, at| {
+            if update {
+                t.login(at, "me", "made-up-0");
+                assert!(t.b.answer_password(Answer::Save));
+            }
+            t.login(at, "me", "made-up-1");
+            t.b.open_tab(&format!("{at}/"), false, Instant::now());
+            t.login(at, "me", "made-up-2");
+            assert_eq!(t.b.password_question(), Some((at, "me", update)));
+            assert!(t.b.answer_password(Answer::Save));
+
+            t.b.select_tab(0, Instant::now());
+            t.quiet();
+            assert_eq!(t.b.password_question(), Some((at, "me", update)));
+            assert!(!t.b.answer_password(Answer::Save));
+            // One that has said nothing of replacing does so now, the other is over.
+            assert_eq!(t.b.password_question(), (!update).then_some((at, "me", true)));
+            t.open(&format!("{at}/"));
+            t.field(1);
+            let place = t.b.password_offer().expect("the list").1;
+            t.click(place.x + 10.0, place.y + ROW * 1.5);
+            t.until("the login", |t| t.b.title().starts_with("me|made-up-2|"));
+            // Whoever has read it may still want it.
+            assert_eq!(t.b.answer_password(Answer::Save), !update);
+        });
+    }
+}
+
+#[test]
 fn where_script_has_led_the_user_only_a_click_releases() {
     both("led", |t, at| {
         t.login(at, "me", SECRET);

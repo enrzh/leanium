@@ -360,6 +360,19 @@ impl RecentValues {
     }
 }
 
+/// What the value of an `<input>` is, as the HTML standard has it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValueMode {
+    /// What the user or script has put there, else the attribute `value`.
+    Value,
+    /// The attribute.
+    Default,
+    /// The attribute, or `on`.
+    DefaultOn,
+    /// The name of a file.
+    Filename,
+}
+
 /// An HTML document: every node, name and piece of text in it.
 ///
 /// Reads with an id that is not alive return `None` or an empty result;
@@ -1554,6 +1567,25 @@ impl Document {
     /// The same, but `None` if nobody has changed it.
     pub fn typed_value(&self, id: NodeId) -> Option<&str> {
         self.typed.get(&id).map(|v| &**v)
+    }
+
+    /// How the value of an `<input>` and its attribute `value` go together, which depends on
+    /// its type. `None` for anything else.
+    pub fn value_mode(&self, id: NodeId) -> Option<ValueMode> {
+        if self.tag(id) != Some(atoms::INPUT) || !self.is_html_element(id) {
+            return None;
+        }
+        let kind = self.attr(id, atoms::TYPE).unwrap_or("");
+        let is = |names: &[&str]| names.iter().any(|n| kind.eq_ignore_ascii_case(n));
+        Some(if is(&["hidden", "submit", "image", "reset", "button"]) {
+            ValueMode::Default
+        } else if is(&["checkbox", "radio"]) {
+            ValueMode::DefaultOn
+        } else if is(&["file"]) {
+            ValueMode::Filename
+        } else {
+            ValueMode::Value
+        })
     }
 
     /// Puts something into an `<input>`. With `None` the default counts again, as after a reset.

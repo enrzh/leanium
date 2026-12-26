@@ -111,6 +111,46 @@ fn a_form_to_change_it_tells_the_new_one() {
 }
 
 #[test]
+fn among_several_passwords_the_new_one_counts_if_it_is_repeated() {
+    const NEW: &str = "autocomplete=new-password";
+    const OLD: &str = "autocomplete=current-password";
+    // What each field says, what is typed into it, and what comes of it.
+    let cases: [(&[(&str, &str)], Option<&str>); 17] = [
+        (&[("", "one"), ("", "one")], Some("one")),
+        (&[("", "one"), ("", "oen")], None),
+        (&[("", "one"), ("", "")], Some("one")),
+        (&[("", "old"), ("", "one"), ("", "one")], Some("one")),
+        (&[("", "old"), ("", "one"), ("", "oen")], None),
+        (&[("", "old"), ("", "one"), ("", "")], None),
+        (&[("", "a"), ("", "b"), ("", "c"), ("", "c")], None),
+        (&[(OLD, "old"), (NEW, "one"), (NEW, "one")], Some("one")),
+        (&[(OLD, "old"), (NEW, "one"), (NEW, "oen")], None),
+        (&[(OLD, "old"), (NEW, "one"), (NEW, "")], None),
+        (&[(OLD, "old"), (NEW, ""), (NEW, "")], Some("old")),
+        (&[(OLD, "old"), (NEW, "one")], Some("one")),
+        (&[(NEW, "one"), (NEW, "one"), (OLD, "old")], Some("one")),
+        (&[(NEW, "old"), (NEW, "one"), (NEW, "one")], Some("one")),
+        (&[("", "old"), ("", "one"), (NEW, "oen")], None),
+        // What is disabled is not sent.
+        (&[("", "one"), ("disabled value=other", "")], Some("one")),
+        (&[("", "old"), ("", "one"), ("", "one"), ("disabled value=other", "")], Some("one")),
+    ];
+    for (fields, sent) in cases {
+        let html: String = fields.iter().map(|f| format!("<input type=password {}>", f.0)).collect();
+        with(&format!("<form action='https://a.test/in'><input name=u>{html}<button>go</button></form>"), |p| {
+            p.typed(0, "me");
+            for (line, (_, text)) in (1u8..).zip(fields) {
+                if !text.is_empty() {
+                    p.typed(line, text);
+                }
+            }
+            p.click(1 + fields.len() as u8);
+            assert_eq!(p.logins(), sent.map_or(Vec::new(), |s| pair("me", s)), "{fields:?}");
+        });
+    }
+}
+
+#[test]
 fn a_script_that_sends_it_takes_the_field_away() {
     let html = format!("{FORM}<script>document.forms[0].onsubmit = (e) => {{ e.preventDefault(); const f = e.target; p.value = ''; setTimeout(() => f.remove(), 0); }}</script>");
     with(&html, |p| {
@@ -132,6 +172,81 @@ fn a_script_that_sends_it_takes_the_field_away() {
         p.click(2);
         assert!(p.logins().is_empty());
     });
+}
+
+#[test]
+fn a_form_that_goes_away_was_sent_only_by_the_button_for_it() {
+    // What follows the password in the form, the line of what is clicked, and whether that
+    // is a login. All of them have the form go away.
+    let cases = [
+        ("<button>go</button>", 2, true),
+        ("<button>Rein</button>", 2, true),
+        ("<input type=submit value=ok>", 2, true),
+        ("<button type=button>Log in</button>", 2, true),
+        ("<button type=button>Rein</button>", 2, true),
+        ("<button role=button type=button><span>Einloggen</span></button>", 2, true),
+        ("<button type=button>Cancel</button><button>Rein</button>", 3, true),
+        ("<button type=button>Cancel</button><button>Rein</button>", 2, false),
+        ("<button>Abbrechen</button><button>Rein</button>", 2, false),
+        ("<button type=button>Other</button><button>Rein</button>", 2, false),
+        ("<button type=button>Other</button><button type=button>Sign in</button>", 2, false),
+        ("<button type=button aria-label=Close></button><button>Rein</button>", 2, false),
+        ("<button type=button>\u{d7}</button><button>Rein</button>", 2, false),
+        ("<button type=button>Show password</button><button>Rein</button>", 2, false),
+        ("<button type=button class=pw-eye></button><button>Rein</button>", 2, false),
+        ("<button type=button aria-pressed=false>Rein</button>", 2, false),
+        ("<button type=reset>Rein</button>", 2, false),
+        ("<input type=reset value=Rein>", 2, false),
+        ("<button disabled>Rein</button>", 2, false),
+        ("</form><button>Log in</button>", 2, true),
+        ("</form><button>Menu</button>", 2, false),
+        ("</form><form><button>Log in</button></form>", 2, false),
+    ];
+    let script = "<script>addEventListener('submit', (e) => e.preventDefault()); addEventListener('click', (e) => {
+        if (e.target.closest('button, [type=submit], [type=reset]')) setTimeout(() => document.querySelector('.all').remove(), 0); })</script>";
+    for formless in [false, true] {
+        for (rest, line, sends) in cases {
+            if formless && rest.contains("form>") {
+                continue;
+            }
+            let tag = if formless { "div" } else { "form" };
+            with(&format!("<div class=all><{tag}><input><input type=password>{rest}</{tag}></div>{script}"), |p| {
+                p.typed(0, "me");
+                p.typed(1, "made up");
+                p.click(line);
+                std::thread::sleep(Duration::from_millis(20));
+                p.settle();
+                let told = if sends { pair("me", "made up") } else { Vec::new() };
+                assert_eq!(p.logins(), told, "{formless}: {rest}");
+            });
+        }
+    }
+}
+
+#[test]
+fn a_login_that_was_refused_and_given_up_is_none() {
+    let html = format!("{FORM}<script>document.forms[0].onsubmit = (e) => e.preventDefault();
+        document.forms[0].insertAdjacentHTML('beforeend', '<button type=button onclick=\"this.form.remove()\">Cancel</button>')</script>");
+    with(&html, |p| {
+        p.typed(0, "me");
+        p.typed(1, "made up");
+        p.key(Key::Enter);
+        p.click(3);
+        assert!(p.logins().is_empty());
+    });
+    // A form that is really sent by such a button is not a login either.
+    // Enter presses the same one, but there the user means the form.
+    for by_key in [false, true] {
+        with("<form action='https://a.test/in'><input><input type=password><button>Cancel</button><button>go</button></form>", |p| {
+            p.typed(0, "me");
+            p.typed(1, "made up");
+            match by_key {
+                true => p.key(Key::Enter),
+                false => p.click(2),
+            }
+            assert_eq!(p.logins(), if by_key { pair("me", "made up") } else { Vec::new() });
+        });
+    }
 }
 
 #[test]
