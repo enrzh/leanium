@@ -30,6 +30,8 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+mod access;
+mod spelling;
 mod logins;
 pub use logins::{Login, LoginField};
 mod menu;
@@ -187,6 +189,10 @@ pub(super) struct Input {
     pub(super) on_bar: bool,
     /// What the browser is told of logins.
     logins: logins::Logins,
+    /// Someone reads the page.
+    reading: Option<access::Reading>,
+    /// Words that the browser checks.
+    spelling: spelling::Spelling,
 }
 
 impl Input {
@@ -1363,6 +1369,7 @@ impl PageSession<'_> {
                 return;
             }
         }
+        self.key_typed(&key);
         if !self.key_default(&key, mods, paste) && !self.key_inside(target, &key, mods, Instant::now()) {
             self.updates.push(Update::KeyDefault(key, mods));
         }
@@ -1620,6 +1627,7 @@ impl PageSession<'_> {
         self.fire(node, "input", fields());
         self.sync_edit();
         self.judge_again(node);
+        self.words_typed();
     }
 
     /// Text from an input method, which replaces what it has sent before.

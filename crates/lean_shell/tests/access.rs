@@ -1,0 +1,251 @@
+//! What a page tells someone who does not see it, and which words of a field it has the
+//! browser check.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use lean_ipc::access::{state, Live, Node, Role, Touch, Tree, Words};
+use lean_net::Client;
+use lean_shell::session::{Arrived, Cancel, Command, Key, Mods, MouseKind, Navigation, PageSession, SessionOptions, Update};
+
+struct Page<'a> {
+    s: PageSession<'a>,
+    updates: Vec<Update>,
+}
+
+fn with(html: &str, f: impl FnOnce(&mut Page)) {
+    let client = Arc::new(Client::new(Default::default()));
+    let html = format!("<!doctype html><title>The page</title><style>*{{margin:0;border:0;padding:0}}</style>{html}");
+    let coded: String = html.bytes().map(|b| format!("%{b:02x}")).collect();
+    let url = format!("data:text/html;charset=utf-8,{coded}");
+    let mut arrived = Arrived::fetch(&client, &Navigation::to(url), SessionOptions::default()).unwrap();
+    let s = PageSession::open(&mut arrived, None, None, true, &Cancel::default()).unwrap();
+    let mut page = Page { s, updates: Vec::new() };
+    page.settle();
+    f(&mut page);
+}
+
+impl Page<'_> {
+    fn settle(&mut self) {
+        for _ in 0..20 {
+            let now = Instant::now();
+            if self.s.wake_at(now).is_some_and(|t| t <= now) {
+                self.s.run(now);
+            }
+            self.s.animate();
+            self.s.refresh();
+        }
+        self.updates.extend(self.s.take_updates());
+    }
+
+    fn send(&mut self, c: Command) {
+        self.s.command(c, Instant::now());
+        self.settle();
+    }
+
+    fn eval(&mut self, js: &str) -> String {
+        self.send(Command::Eval(js.into()));
+        self.updates.iter().rev().find_map(|u| if let Update::Evaluated(v) = u { v.clone().ok() } else { None }).unwrap()
+    }
+
+    /// The next thing of a kind that it tells.
+    fn next<T>(&mut self, pick: impl Fn(&Update) -> Option<T>) -> T {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            self.settle();
+            if let Some(found) = std::mem::take(&mut self.updates).iter().rev().find_map(&pick) {
+                return found;
+            }
+            assert!(Instant::now() < until, "nothing comes");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn tree(&mut self) -> Arc<Tree> {
+        self.next(|u| if let Update::Access(t) = u { Some(t.clone()) } else { None })
+    }
+
+    fn words(&mut self) -> Words {
+        self.next(|u| if let Update::Words(Some(w)) = u { Some((**w).clone()) } else { None })
+    }
+
+    fn click(&mut self, point: (f32, f32)) {
+        for kind in [MouseKind::Move, MouseKind::Down(0), MouseKind::Up(0)] {
+            self.send(Command::Mouse { kind, point, mods: Mods::default() });
+        }
+    }
+
+    fn typed(&mut self, text: &str) {
+        for c in text.chars() {
+            for down in [true, false] {
+                self.send(Command::Key { key: Key::Text(c.to_string()), mods: Mods::default(), down, paste: None });
+            }
+        }
+    }
+}
+
+/// The tree in lines: how deep, what and its name.
+fn lines(tree: &Tree) -> Vec<String> {
+    let mut deep = Vec::new();
+    tree.nodes.iter().enumerate().map(|(i, n)| {
+        let level = if i == 0 { 0 } else { deep[n.parent as usize] + 1 };
+        deep.push(level);
+        format!("{}{:?} {}", "-".repeat(level), n.role, n.name).trim_end().to_owned()
+    }).collect()
+}
+
+fn named(tree: &Tree, name: &str) -> Node {
+    tree.nodes.iter().find(|n| n.name == name && n.role != Role::Text).unwrap_or_else(|| panic!("no {name:?} in {:#?}", lines(tree))).clone()
+}
+
+#[test]
+fn nothing_is_made_unless_someone_asks() {
+    with("<p>text", |p| {
+        p.eval("document.body.append('more'); 1");
+        assert!(!p.updates.iter().any(|u| matches!(u, Update::Access(_) | Update::Words(_))));
+    });
+}
+
+#[test]
+fn html_and_aria_say_what_things_are() {
+    let html = "<header><nav aria-label=Site><ul><li><a href=/x>Home</a></ul></nav></header><main><h2>News <em>today</em></h2>
+        <div><span>plain</span></div><div style='display:none'>gone</div><div aria-hidden=true>for the eye</div>
+        <div role=button tabindex=0 aria-pressed=true>Bold</div><img src=x alt=''><div role=presentation><p>par</p></div>
+        <div role=alert>now</div></main>";
+    with(html, |p| {
+        p.send(Command::Access(true));
+        let tree = p.tree();
+        let want = [
+            "Page The page", "-Banner", "--Navigation Site", "---List", "----ListItem", "-----Link Home", "------Text Home", "-Main", "--Heading News today",
+            "---Text News", "---Text today", "--Text plain", "--Button Bold", "--Paragraph", "---Text par", "--Alert", "---Text now",
+        ];
+        assert_eq!(lines(&tree), want);
+        assert_eq!(named(&tree, "News today").level, 2);
+        assert!(named(&tree, "Bold").is(state::CHECKABLE | state::CHECKED | state::PRESSABLE | state::FOCUSABLE));
+        assert!(named(&tree, "Home").is(state::PRESSABLE));
+        assert_eq!(tree.nodes.iter().find(|n| n.role == Role::Alert).unwrap().live, Live::Assertive);
+    });
+}
+
+#[test]
+fn controls_have_names_values_and_states() {
+    let html = "<label for=a>First name</label><input id=a value=Ada required><label>Agree <input type=checkbox checked></label>
+        <input type=password value=secret aria-label=Key><span id=l1>Total</span> <span id=l2>price</span><input aria-labelledby='l1 l2' value=5 readonly>
+        <select aria-label=Size><option>S<option selected>M</select><input type=range min=1 max=9 value=3 title=Loud><button disabled>Go</button>
+        <textarea placeholder=Words aria-invalid=true></textarea><details><summary>More</summary>inside</details>";
+    with(html, |p| {
+        p.send(Command::Access(true));
+        let tree = p.tree();
+        let first = named(&tree, "First name");
+        assert_eq!((first.role, first.value.as_str(), first.is(state::REQUIRED)), (Role::TextField, "Ada", true));
+        assert!(named(&tree, "Agree").is(state::CHECKABLE | state::CHECKED));
+        let key = named(&tree, "Key");
+        assert_eq!((key.role, key.value.as_str()), (Role::PasswordField, ""));
+        assert!(!format!("{tree:?}").contains("secret"));
+        assert!(named(&tree, "Total price").is(state::READ_ONLY));
+        assert_eq!(named(&tree, "Size").value, "M");
+        assert_eq!(named(&tree, "Loud").range, Some([3.0, 1.0, 9.0]));
+        assert!(named(&tree, "Go").is(state::DISABLED) && !named(&tree, "Go").is(state::PRESSABLE));
+        assert!(named(&tree, "Words").is(state::INVALID));
+        assert!(named(&tree, "More").is(state::EXPANDABLE) && !named(&tree, "More").is(state::EXPANDED));
+        assert!(!lines(&tree).iter().any(|l| l.contains("inside")));
+    });
+}
+
+#[test]
+fn it_follows_the_page_and_acts_in_it() {
+    let html = "<button id=b onclick='b.textContent=\"Done\"'>Do</button><input id=i aria-label=Field><p style='margin-top:3000px' id=far>far";
+    with(html, |p| {
+        p.send(Command::Access(true));
+        let tree = p.tree();
+        let (button, field) = (named(&tree, "Do"), named(&tree, "Field"));
+        assert!(button.area[2] > 0.0 && button.area[3] > 0.0);
+        p.send(Command::Touch(button.id, Touch::Press));
+        assert_eq!(named(&p.tree(), "Done").id, button.id);
+        p.send(Command::Touch(field.id, Touch::Focus));
+        assert_eq!(p.tree().focus, Some(field.id));
+        assert_eq!(p.eval("document.activeElement.id"), "i");
+        // Of nothing, and of what is not there any more.
+        p.send(Command::Touch(u32::MAX, Touch::Press));
+        p.send(Command::Touch(0, Touch::Focus));
+        p.send(Command::Touch(field.id, Touch::Show));
+        p.send(Command::Access(false));
+        p.updates.clear();
+        p.eval("b.textContent = 'Again'");
+        std::thread::sleep(Duration::from_millis(300));
+        p.settle();
+        assert!(!p.updates.iter().any(|u| matches!(u, Update::Access(_))));
+    });
+}
+
+#[test]
+fn a_modal_dialog_is_all_there_is() {
+    with("<main><p>behind</p><dialog id=d aria-label=Ask><button>Yes</button></dialog></main>", |p| {
+        p.eval("d.showModal(); 1");
+        p.send(Command::Access(true));
+        let tree = p.tree();
+        assert_eq!(lines(&tree), ["Page The page", "-Dialog Ask", "--Button Yes"]);
+        assert!(named(&tree, "Ask").is(state::MODAL));
+    });
+}
+
+#[test]
+fn a_hostile_page_is_cut_off() {
+    let deep = "<div role=group>".repeat(400);
+    let html = format!("{deep}</div><script>for (let i = 0; i < 9000; i++) document.body.insertAdjacentHTML('beforeend', '<p>x' + 'y'.repeat(200))</script>");
+    with(&html, |p| {
+        p.send(Command::Access(true));
+        let tree = p.tree();
+        assert!(tree.cut && tree.nodes.len() <= lean_ipc::access::MAX_NODES);
+        let most = lines(&tree).iter().map(|l| l.chars().take_while(|c| *c == '-').count()).max();
+        assert!(most < Some(lean_ipc::access::MAX_LEVELS));
+    });
+}
+
+#[test]
+fn the_words_of_a_field_are_told_once_the_user_has_typed() {
+    with("<textarea id=t style='display:block;width:400px;height:100px'>old txet</textarea>", |p| {
+        p.send(Command::Spell(true));
+        p.click((10.0, 10.0));
+        std::thread::sleep(Duration::from_millis(450));
+        p.settle();
+        assert!(!p.updates.iter().any(|u| matches!(u, Update::Words(Some(_)))), "nobody has typed");
+        p.typed("a ");
+        let words = p.words();
+        assert!(words.text.contains("txet") || words.text.contains("a "));
+        assert!(words.words.len() >= 2 && words.words.iter().all(|w| !w.areas.is_empty()));
+        let first = &words.words[0].areas[0];
+        assert!(first[0] >= 0.0 && first[2] > 1.0 && first[3] > 5.0);
+        // The next letter takes them back.
+        p.typed("b");
+        assert!(p.updates.iter().any(|u| *u == Update::Words(None)));
+    });
+}
+
+#[test]
+fn some_fields_are_left_alone() {
+    let style = "style='display:block;width:300px;height:30px'";
+    for field in [
+        format!("<input type=password {style}>"), format!("<input type=email {style}>"), format!("<input type=url {style}>"),
+        format!("<textarea spellcheck=false {style}></textarea>"),
+    ] {
+        with(&field, |p| {
+            p.send(Command::Spell(true));
+            p.click((10.0, 10.0));
+            p.typed("wrod ");
+            std::thread::sleep(Duration::from_millis(450));
+            p.settle();
+            assert!(!p.updates.iter().any(|u| matches!(u, Update::Words(_))), "{field}");
+        });
+    }
+}
+
+#[test]
+fn another_word_goes_where_the_caret_is() {
+    with("<input id=i value='a wrod b' style='display:block;width:300px;height:30px'>", |p| {
+        p.click((10.0, 10.0));
+        p.eval("i.setSelectionRange(4, 4); i.oninput = e => i.title = e.inputType; 1");
+        p.send(Command::Respell("word".into()));
+        assert_eq!(p.eval("i.value + '|' + i.title"), "a word b|insertReplacementText");
+    });
+}

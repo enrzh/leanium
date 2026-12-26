@@ -64,6 +64,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, Document, NodeId};
+use lean_ipc::access::{Touch, Tree, Words};
 use lean_ipc::secret::Secret;
 use lean_js::{Activity, BroadcastGroup, DomView, InterruptHandle, Listening, MutationRecord, Mutations, PerformanceRecord, ScrollAlign, Waker};
 use lean_layout::{Change, LayoutResult};
@@ -207,6 +208,8 @@ impl Command {
             Command::Mouse { kind, .. } => matches!(kind, MouseKind::Down(_)),
             Command::Key { key, down, .. } => *down && *key != Key::Escape && !key.is_modifier(),
             Command::Compose { acts, .. } => *acts,
+            Command::Touch(_, touch) => *touch == Touch::Press,
+            Command::Respell(_) => true,
             _ => false,
         }
     }
@@ -402,6 +405,14 @@ pub enum Command {
         /// The password.
         password: Secret,
     },
+    /// Someone reads the page: [`Update::Access`], or not any more.
+    Access(bool),
+    /// He does something with the node of this number.
+    Touch(u32, Touch),
+    /// The browser checks the words that the user types: [`Update::Words`].
+    Spell(bool),
+    /// The user has chosen this for the word at the caret.
+    Respell(String),
 }
 
 /// What the page wants from the browser around it, or tells it.
@@ -509,6 +520,12 @@ pub enum Update {
     Login(Login),
     /// The user is in a field of a login form, it has moved, or that is over.
     LoginField(Option<LoginField>),
+    /// What is in the page, for someone who does not see it. It comes after
+    /// [`Command::Access`] and when it is another one.
+    Access(Arc<Tree>),
+    /// The words of the field that the user has just edited, after [`Command::Spell`], or
+    /// that they are others now, or elsewhere.
+    Words(Option<Box<Words>>),
 }
 
 /// Input that a page listens to.
@@ -2057,6 +2074,8 @@ impl<'a> PageSession<'a> {
         add(self.plays_at());
         add(self.again_at(now));
         add(self.search_at(now).filter(|_| self.visible));
+        add(self.words_at());
+        add(self.read_at());
         if self.visible && self.is_held(now) && self.is_outdated() {
             add(Some(self.pace.next));
         }
@@ -2136,6 +2155,8 @@ impl<'a> PageSession<'a> {
     /// Takes what the page wants from the browser.
     pub fn take_updates(&mut self) -> Vec<Update> {
         self.follow_logins();
+        self.follow_words();
+        self.follow_reading();
         std::mem::take(&mut self.updates)
     }
 
@@ -2327,6 +2348,10 @@ impl<'a> PageSession<'a> {
             }
             Command::Print => self.print(Some(now)),
             Command::Fill { field, name, password } => self.fill_login(field, &name, &password),
+            Command::Access(on) => self.read_aloud(on),
+            Command::Touch(node, touch) => self.touch_node(node, touch),
+            Command::Spell(on) => self.spell(on),
+            Command::Respell(word) => self.respell(&word),
             Command::Leave => {
                 let stays = self.asks_to_stay();
                 self.updates.push(Update::Leave(!stays));
