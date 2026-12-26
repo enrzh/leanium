@@ -93,7 +93,7 @@ impl Far {
 
     /// An entry of the history of a frame has come. If nothing has, the frame stays as it
     /// is, and so it does if it has gone elsewhere meanwhile.
-    pub(super) fn come_back(&mut self, number: u32, at: usize, away: Away) {
+    pub(super) fn come_back(&mut self, number: u32, at: usize, away: Away, carried: Option<Taken>) {
         let Some(frame) = self.frames.get_mut(&number) else { return };
         if !std::mem::take(&mut frame.past.under_way) {
             return;
@@ -101,7 +101,7 @@ impl Far {
         match &away.landed {
             Ok(landed) => {
                 self.remember(number, Some(at), landed);
-                self.show_next(number, away);
+                self.show_next(number, away, carried);
             }
             Err(why) => eprintln!("leanium-window: a frame does not go back: {why}"),
         }

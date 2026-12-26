@@ -46,6 +46,8 @@ const MAX_SITES: usize = 8;
 const MAX_PROCESSES: usize = 24;
 /// Most bytes of the pictures of all far frames of a page.
 const MAX_PICTURES: usize = 256 << 20;
+/// What a document counts at least while it waits, with its headers and its thread.
+const LEAST: usize = 256 << 10;
 /// Far frames in far frames, as with frames in frames in one process.
 const MAX_DEPTH: usize = 4;
 /// Time for the page to do something about a frame that it was given.
@@ -95,13 +97,29 @@ enum To {
 struct Landing {
     to: To,
     away: Away,
+    /// The room that it takes until a process has it.
+    carried: Option<Taken>,
 }
 
-/// Where the threads that fetch documents leave those for far frames.
+impl To {
+    /// Whether it is for the same frame, which shows only the one that comes last.
+    fn is_same(&self, other: &To) -> bool {
+        match (self, other) {
+            (To::New(a, _), To::New(b, _)) | (To::Back(a, _), To::Back(b, _)) => a == b,
+            (To::Old(a, b), To::Old(c, d)) => (a, b) == (c, d),
+            _ => false,
+        }
+    }
+}
+
+/// Where the threads that fetch documents leave those for far frames. The thread of the
+/// page may wait for its process meanwhile and take none of them, so there are no more
+/// than the frames can show, and their bytes are counted with the answers for frames.
 struct Dock {
     landings: Mutex<Vec<Landing>>,
     /// The last number of a frame or a room. A process may have to do with both.
     last: AtomicU32,
+    common: Common,
     mailbox: Arc<Mailbox>,
 }
 
@@ -124,14 +142,34 @@ impl Dock {
         Some(number)
     }
 
-    fn leave(&self, to: To, away: Away) {
-        self.landings().push(Landing { to, away });
+    fn leave(&self, to: To, mut away: Away) {
+        let mut landings = self.landings();
+        // Its number is told all the same: the frame is grey then, as one of too many is.
+        if !make_room(&mut *landings, |l| &l.to, &to) {
+            return;
+        }
+        let bytes = away.landed.as_ref().ok().map(|landed| landed.whole.bytes.len().max(LEAST));
+        let carried = bytes.and_then(|bytes| self.common.carry(bytes));
+        if bytes.is_some() && carried.is_none() {
+            away.landed = Err("too much is loaded at once".into());
+        }
+        landings.push(Landing { to, away, carried });
+        drop(landings);
         ring(&self.mailbox);
     }
 
     fn number(&self) -> u32 {
         self.last.fetch_add(1, Ordering::Relaxed)
     }
+}
+
+/// Whether there is room among `all` that wait for one more. One for the same frame that
+/// has come before goes. Those that are not for new frames are no more than there are
+/// frames.
+fn make_room<T>(all: &mut Vec<T>, of: impl Fn(&T) -> &To, to: &To) -> bool {
+    all.retain(|l| !of(l).is_same(to));
+    let new = all.iter().filter(|l| matches!(of(l), To::New(..))).count();
+    !matches!(to, To::New(..)) || new < MAX_FRAMES
 }
 
 /// A process for the frames of one site.
@@ -178,8 +216,9 @@ struct Frame {
     /// Its number among the documents of the page, once there is a stand-in.
     me: Option<u32>,
     born: Instant,
-    /// What it is to show next, until the process takes it.
+    /// What it is to show next, until the process takes it, and the room for that.
     landed: Option<Landed>,
+    carried: Option<Taken>,
     /// Its process, its number there, and whether that has the document.
     site: Option<u32>,
     room: u32,
@@ -307,8 +346,8 @@ pub(super) struct Far {
 
 impl Far {
     pub(super) fn new(program: Option<&Path>, instance: u32, dialogs: &Dialogs, process: &Process, dark: bool, images: bool) -> Far {
-        let mailbox = process.mailbox.clone();
-        let dock = Arc::new(Dock { landings: Mutex::default(), last: AtomicU32::new(1), mailbox: mailbox.clone() });
+        let (mailbox, common) = (process.mailbox.clone(), process.common.for_frames());
+        let dock = Arc::new(Dock { landings: Mutex::default(), last: AtomicU32::new(1), common: common.clone(), mailbox: mailbox.clone() });
         let to = dock.clone();
         process.documents.give_away(move |away| to.land(None, away));
         Far {
@@ -319,7 +358,7 @@ impl Far {
             home: process.documents.clone(),
             page: process.port.clone(),
             loading: process.loading.for_frames(),
-            common: process.common.for_frames(),
+            common,
             dark,
             images,
             dock,
@@ -372,17 +411,17 @@ impl Far {
     /// Takes in the documents that have come.
     fn arrive(&mut self) {
         let landings = std::mem::take(&mut *self.dock.landings());
-        for Landing { to, away } in landings {
+        for Landing { to, away, carried } in landings {
             match to {
-                To::New(number, holder) => self.begin(number, holder, away),
-                To::Old(site, room) => self.go_on(site, room, away),
-                To::Back(number, at) => self.come_back(number, at, away),
+                To::New(number, holder) => self.begin(number, holder, away, carried),
+                To::Old(site, room) => self.go_on(site, room, away, carried),
+                To::Back(number, at) => self.come_back(number, at, away, carried),
             }
         }
     }
 
     /// A new frame.
-    fn begin(&mut self, number: u32, holder: Option<u32>, away: Away) {
+    fn begin(&mut self, number: u32, holder: Option<u32>, away: Away, carried: Option<Taken>) {
         if self.frames.len() >= MAX_FRAMES {
             // Without a record it is grey, and counts as loaded once it is claimed.
             eprintln!("leanium-window: a frame stays empty: the page has too many of other sites");
@@ -402,6 +441,7 @@ impl Far {
             me: None,
             born: Instant::now(),
             landed: None,
+            carried: None,
             site: None,
             room: 0,
             open: false,
@@ -435,28 +475,28 @@ impl Far {
             Ok(_) if depth > MAX_DEPTH => self.fail(number, "it is too deep inside of others"),
             Ok(landed) => {
                 self.remember(number, None, &landed);
-                self.settle(number, landed);
+                self.settle(number, landed, carried);
             }
             Err(why) => self.fail(number, &why),
         }
     }
 
     /// A frame has led itself to another site.
-    fn go_on(&mut self, site: u32, room: u32, away: Away) {
+    fn go_on(&mut self, site: u32, room: u32, away: Away, carried: Option<Taken>) {
         let Some(number) = self.find(site, room) else { return };
         if let Ok(landed) = &away.landed {
             self.remember(number, None, landed);
         }
-        self.show_next(number, away);
+        self.show_next(number, away, carried);
     }
 
     /// Shows another document in a frame.
-    fn show_next(&mut self, number: u32, away: Away) {
+    fn show_next(&mut self, number: u32, away: Away, carried: Option<Taken>) {
         self.close(number);
         let around = self.holder_of(number).map(|h| h.0);
         let home = |landed: &Landed| around.as_ref().is_some_and(|a| a.is_of_home(&landed.judge));
         match away.landed {
-            Ok(landed) if home(&landed) => self.send_home(number, landed),
+            Ok(landed) if home(&landed) => self.send_home(number, landed, carried),
             landed => {
                 self.quit(number);
                 if let Some(frame) = self.frames.get_mut(&number) {
@@ -470,7 +510,7 @@ impl Far {
                     self.say_up(number, Word::Origin(origin));
                 }
                 match landed {
-                    Ok(landed) => self.settle(number, landed),
+                    Ok(landed) => self.settle(number, landed, carried),
                     Err(why) => self.fail(number, &why),
                 }
             }
@@ -479,7 +519,7 @@ impl Far {
 
     /// The document of a frame is of the site of the page, or of the far frame, around
     /// it: the process of that gets it, and the frame is one of its own from now on.
-    fn send_home(&mut self, number: u32, landed: Landed) {
+    fn send_home(&mut self, number: u32, landed: Landed, carried: Option<Taken>) {
         let Some((around, port)) = self.holder_of(number) else { return };
         let room = self.frames.get(&number).and_then(|f| f.parent).and_then(|p| self.frames.get(&p)).map(|p| p.room);
         let Some(document) = around.add(room, landed.judge.clone()) else { return self.fail(number, "too many documents") };
@@ -488,6 +528,8 @@ impl Far {
         self.frames.remove(&number);
         self.moved = true;
         let run = move || {
+            // Until all of it is sent.
+            let _carried = carried;
             let about = u64::from(number);
             // A page that is gone hears nothing of it.
             let _ = send(&port, about, Down::Far(Word::Home(Box::new(got))))
@@ -497,7 +539,7 @@ impl Far {
     }
 
     /// Finds a process for what a frame is to show, or starts one.
-    fn settle(&mut self, number: u32, landed: Landed) {
+    fn settle(&mut self, number: u32, landed: Landed, carried: Option<Taken>) {
         let known = self.sites.iter().find(|s| s.documents.is_of_home(&landed.judge)).map(|s| s.number);
         let site = match known {
             Some(site) => Ok(site),
@@ -506,7 +548,7 @@ impl Far {
         match site {
             Ok(site) => {
                 if let Some(frame) = self.frames.get_mut(&number) {
-                    (frame.site, frame.landed, frame.failed) = (Some(site), Some(landed), false);
+                    (frame.site, frame.landed, frame.carried, frame.failed) = (Some(site), Some(landed), carried, false);
                 }
             }
             Err(why) => self.fail(number, &why),
@@ -556,7 +598,7 @@ impl Far {
             frame.loads = frame.loads.saturating_add(frame.state.loads).max(1);
             frame.state = State { settled: true, ..State::default() };
             (frame.failed, frame.open, frame.site) = (true, false, None);
-            (frame.landed, frame.picture, frame.coming) = (None, None, None);
+            (frame.landed, frame.carried, frame.picture, frame.coming) = (None, None, None, None);
             self.changed.insert(number);
             let state = frame.sum();
             self.say_up(number, Word::State(state));
@@ -598,6 +640,7 @@ impl Far {
         site.documents.embed(room, frame.around.clone());
         (frame.room, frame.document, frame.open) = (room, document, true);
         frame.told = around.clone();
+        let carried = frame.carried.take();
         let opened = Opened {
             document,
             url: whole.url,
@@ -621,6 +664,7 @@ impl Far {
         }
         let bytes = whole.bytes;
         let run = move || {
+            let _carried = carried;
             let mut pieces = bytes.chunks(MAX_CHUNK);
             let _ = pieces.try_for_each(|b| send(&port, room.into(), Down::Far(Word::Bytes(b.to_vec()))));
         };
@@ -1188,6 +1232,29 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(20));
             std::thread::yield_now();
         }
+    }
+
+    /// Nobody takes them while the thread of the page waits for a layout.
+    #[test]
+    fn documents_that_wait_do_not_pile_up() {
+        let mut all: Vec<To> = Vec::new();
+        let mut leave = |to: To| {
+            let fits = make_room(&mut all, |l| l, &to);
+            if fits {
+                all.push(to);
+            }
+            (fits, all.len())
+        };
+        for n in 0..100 {
+            assert_eq!(leave(To::New(n, None)).0, (n as usize) < MAX_FRAMES);
+        }
+        // A frame that goes on shows the last one only, and none is kept from that.
+        for _ in 0..100 {
+            assert_eq!(leave(To::Old(1, 7)), (true, MAX_FRAMES + 1));
+        }
+        assert_eq!(leave(To::Old(2, 7)), (true, MAX_FRAMES + 2));
+        assert_eq!((leave(To::Back(7, 1)), leave(To::Back(7, 2))), ((true, MAX_FRAMES + 3), (true, MAX_FRAMES + 3)));
+        assert!(!leave(To::New(100, Some(1))).0);
     }
 
     #[test]
