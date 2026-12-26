@@ -366,7 +366,8 @@ impl PageSession<'_> {
 
     /// Dispatches a trusted event. Returns false if it was prevented.
     fn fire(&mut self, node: NodeId, name: &str, data: EventData) -> bool {
-        if !self.heard(&[name]) || !self.engine.doc(|d| connected(d, node)) {
+        // The script engine notes by `input` that the user has edited the control.
+        if name != "input" && !self.heard(&[name]) || !self.engine.doc(|d| connected(d, node)) {
             return true;
         }
         let event = TrustedEvent::new(name, data);

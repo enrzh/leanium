@@ -1006,7 +1006,8 @@ impl JsRuntime {
             }
         }
         let transfer = event.data.transfer();
-        if !self.is_heard(target, &event.name) {
+        // That the user has edited a control counts for its validity, whoever listens.
+        if event.name != "input" && !self.is_heard(target, &event.name) {
             return EventOutcome {
                 default_prevented: false,
                 transfer: transfer.cloned(),

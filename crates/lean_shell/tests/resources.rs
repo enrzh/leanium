@@ -1178,8 +1178,9 @@ fn a_picture_in_a_frame_is_a_document() {
 /// An address that is none will never bring a picture, whether script waits for it or not.
 #[test]
 fn a_picture_without_a_real_address_is_its_text() {
-    for script in ["", "<script>0</script>"] {
-        let page = format!("<!doctype html><style>body{{margin:0;font:16px/20px sans-serif}}div{{width:300px}}</style>
+    // The script is in front of the picture, or behind it.
+    for (first, script) in [("<script>0</script>", ""), ("", "<script>0</script>")] {
+        let page = format!("<!doctype html>{first}<style>body{{margin:0;font:16px/20px sans-serif}}div{{width:300px}}</style>
             <div id=d><img id=a src='http://[' width=40 height=70 alt='Portrait of a person'></div>{script}");
         let server = Server::start(vec![route("/p.html", "text/html", page)]);
         let client = Arc::new(Client::new(Default::default()));
@@ -1225,7 +1226,7 @@ fn a_failed_picture_is_its_text() {
 #[test]
 fn a_picture_without_a_matching_source_uses_its_title() {
     let page = "<!doctype html><picture><source media='not all' srcset='/unused.png'>
-        <img id=a width=40 height=40 title='Portrait of a person who writes'></picture>";
+        <img id=a width=40 height=40 title='Portrait of a person who writes'></picture><script>0</script>";
     let server = Server::start(vec![route("/p.html", "text/html", page)]);
     let client = Arc::new(Client::new(Default::default()));
     open(&client, server.url("/p.html"), |p| {

@@ -581,7 +581,7 @@ impl LayoutResult {
             return false;
         };
         let own = Rect::new(0.0, first.y, 0.0, last.y + last.h - first.y);
-        let r = self.on_page(block, own, true);
+        let r = self.line_on_page(block, own);
         r.bottom() >= within.y && r.y <= within.bottom()
     }
 
@@ -640,7 +640,7 @@ impl LayoutResult {
             return;
         }
         let lines = t.lines.get(ifc.line_start as usize..ifc.line_end as usize);
-        let top = self.on_page(block, Rect::new(0.0, 0.0, 0.0, 0.0), true).y;
+        let top = self.line_on_page(block, Rect::new(0.0, 0.0, 0.0, 0.0)).y;
         for l in lines.unwrap_or(&[]) {
             let seen = |w: Rect| t.turns || top + l.y + l.h >= w.y && top + l.y <= w.bottom();
             if !within.is_none_or(seen) {
@@ -669,7 +669,7 @@ impl LayoutResult {
                     let (x, y) = (side(first), side(end));
                     let (left, right) = (x.min(y), x.max(y));
                     let r = Rect::new(f.x + left, l.y, right - left, l.h);
-                    let r = self.on_page(block, r, true);
+                    let r = self.line_on_page(block, r);
                     let touches = |w: Rect| {
                         r.right() >= w.x
                             && r.x <= w.right()
@@ -847,7 +847,7 @@ impl LayoutResult {
                 let (x, y) = (side(first), side(end));
                 let (left, right) = (x.min(y), x.max(y));
                 let own = Rect::new(f.x + left, l.y, right - left, l.h);
-                out.push(self.on_page(block, own, true));
+                out.push(self.line_on_page(block, own));
             }
         }
     }
@@ -924,6 +924,13 @@ impl LayoutResult {
             }
         }
         r
+    }
+
+    /// The same for a part of a line in a block, with all scrolled as it is. The block may
+    /// itself be what scrolls its lines.
+    fn line_on_page(&self, block: u32, r: Rect) -> Rect {
+        let s = self.scroll_of(block);
+        self.on_page(block, Rect::new(r.x - s.x, r.y - s.y, r.width, r.height), true)
     }
 
     /// Where a box is in the page, see [`on_page`](Self::on_page).

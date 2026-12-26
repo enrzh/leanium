@@ -2363,7 +2363,7 @@ fn the_wheel_turns_a_text_area() {
 #[test]
 fn the_page_is_scrolled_to_the_caret() {
     let page = "<div id=box style='height:100px;overflow:auto'><p style='height:150px'></p><input id=i></div><p style='height:1000px'></p>
-        <textarea id=t style='display:block;font:16px/20px Helvetica;height:600px;padding:0;border:0'></textarea><p style='height:900px'></p>";
+        <textarea id=t style='display:block;font:16px/20px Helvetica;height:600px;padding:0;border:0'></textarea><p style='height:900px'></p><script>0</script>";
     with(page, |p| {
         let at = |p: &mut Page| p.eval("scrollY").parse::<f32>().unwrap();
         p.eval("i.focus({ preventScroll: true })");
@@ -2478,7 +2478,8 @@ fn a_target_that_comes_late_is_scrolled_to() {
                     _ => return,
                 }
             }
-            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\nconnection: close\r\n\r\n";
+            // Without a word about its encoding a document this short is waited for to the end.
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\nconnection: close\r\n\r\n";
             let start = "<!doctype html><style>body,p{margin:0}</style><script>0</script><div style='height:1000px'>start</div>";
             let _ = stream.write_all(format!("{head}{start}").as_bytes());
             let _ = stream.flush();
@@ -2511,7 +2512,7 @@ fn a_target_that_comes_late_is_scrolled_to() {
 /// What is typed into a textarea is no node of the page, but shows and can be found.
 #[test]
 fn what_is_typed_into_a_textarea_is_text_of_the_page() {
-    with("<form id=f><textarea id=t minlength=9>markup</textarea></form>", |p| {
+    with("<form id=f><textarea id=t minlength=9>markup</textarea></form><script>0</script>", |p| {
         assert!(p.shows("markup"));
         p.click_on("#t");
         p.type_text("zz");
