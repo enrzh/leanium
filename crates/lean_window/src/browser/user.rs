@@ -374,7 +374,7 @@ impl Browser {
 
     /// Writes the rest of the host that the user goes to most behind what he has typed. It is
     /// marked, so that the next letter is in its place and Backspace takes it away.
-    pub(super) fn complete(&mut self) {
+    pub(super) fn complete_host(&mut self) {
         let typed = self.edit.text().to_owned();
         if self.composing.is_some() || self.edit.caret() != typed.len() {
             return;

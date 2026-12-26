@@ -9,6 +9,7 @@ use lean_shell::download::Save;
 use lean_shell::session::{Command, Menu, Navigation};
 
 use super::access::TabNumber;
+use super::house::{What, Wish};
 use super::{Above, Browser, Kind, Tab};
 use crate::clipboard;
 use crate::downloads::Act;

@@ -1174,7 +1174,8 @@ impl Browser {
             stats: FrameStats::default(),
         };
         b.toolbar.colors = colors::of(b.dark);
-        b.marks.on = b.home_store().settings.bookmark_bar;
+        let bar = b.home_store().settings.bookmark_bar;
+        b.marks.on = bar;
         b.set_size(size, scale);
         b.tend_marks(Instant::now());
         b.furnish(what, Instant::now());
@@ -3988,7 +3989,7 @@ impl Browser {
                 if self.edit.text() != before {
                     self.suggest();
                     if matches!(key, Key::Text(_)) {
-                        self.complete();
+                        self.complete_host();
                     }
                 }
             }
