@@ -24,6 +24,9 @@ use crate::security::{Documents, Judge};
 
 /// What a message counts besides its bytes while it waits.
 const EACH: usize = 128;
+/// So much more may wait if it is short answers about locks: whoever does not hear that he has
+/// one would keep it from all others.
+const FOR_LOCKS: usize = 8 << 20;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -40,7 +43,7 @@ impl Outbox {
     /// With the `answer` that the bytes are from, if they are about locks. Returns whether they are on their way.
     fn push(&self, channel: u64, data: &Arc<Vec<u8>>, answer: Option<LockAnswer>) -> bool {
         let size = data.len() + EACH;
-        let most = MAX_CAST + EACH;
+        let most = MAX_CAST + EACH + if answer.as_ref().is_some_and(|a| !a.is_list()) { FOR_LOCKS } else { 0 };
         let more = |held: usize| held.checked_add(size).filter(|sum| *sum <= most);
         self.waiting.fetch_update(Ordering::AcqRel, Ordering::Acquire, more).is_ok() && self.to.send((channel, data.clone(), answer)).is_ok()
     }
@@ -306,6 +309,33 @@ mod tests {
         drop(one);
         assert_eq!(hears(&heard_two), granted);
         assert!(two.take(Cast::Say { channel: 1, bytes: vec![9], last: true }).is_err());
+    }
+
+    #[test]
+    fn a_grant_arrives_though_too_much_waits() {
+        let client = Arc::new(Client::new(ClientConfig::default()));
+        let (mut one, _heard) = process(&client, "https://a.test/1", &[]);
+        let judge = Judge { security: PageSecurity::new(&Url::parse("https://a.test/2").unwrap(), &[], None), client: client.clone() };
+        let ((to, said), gate) = (mpsc::channel(), Arc::new(Mutex::new(())));
+        let (to, opens) = (Mutex::new(to), gate.clone());
+        // It does not read for now.
+        let mut two = Caster::new(Arc::new(Documents::new(judge)), move |channel, down| {
+            drop(lock(&opens));
+            let Down::Cast(Heard { bytes, last }) = down else { panic!("{down:?}") };
+            !last || lock(&to).send((channel, bytes.len())).is_ok()
+        });
+        let closed = lock(&gate);
+        for caster in [&mut one, &mut two] {
+            join(caster, 1, "news");
+            caster.take(Cast::Locks { channel: 2, document: lean_ipc::frame_want::FIRST }).unwrap();
+            say(caster, 2, &[0, 7, 0, 0, 0, 0, b'x']);
+        }
+        say(&mut one, 1, &vec![0; MAX_CAST]);
+        say(&mut one, 1, b"this one is lost");
+        say(&mut one, 2, &[1, 7, 0, 0, 0, 0]);
+        drop(closed);
+        let heard: Vec<(u64, usize)> = std::iter::from_fn(|| said.recv_timeout(Duration::from_millis(500)).ok()).collect();
+        assert_eq!(heard, [(1, MAX_PIECE), (2, 5)]);
     }
 
     #[test]
