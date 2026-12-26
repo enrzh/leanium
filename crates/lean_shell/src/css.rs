@@ -10,6 +10,7 @@ use lean_style::{
     StylesheetLoader, Url,
 };
 
+use crate::link_sheets::LinkSheets;
 use crate::options::{Budget, LoadOptions};
 use crate::page::{ResourceError, ResourceKind};
 use crate::pool::{fetch_all, fetch_one, Job};
@@ -311,7 +312,7 @@ pub(crate) fn load_sheets(
             adopted.get(&root).into_iter().flatten().for_each(|(number, text)| f(*number, text));
         };
         scoped.follow(doc, cx, &loader, None, Some(&Adopted { version: 1, sheets: &sheets }));
-        collect(doc, &cx.clone().with_loader(&loader), &mut SheetCache::default(), false)
+        collect(doc, &cx.clone().with_loader(&loader), &mut SheetCache::default(), false, "")
     };
     errors.extend(late_errors.into_inner());
     CssOutcome {
@@ -325,13 +326,14 @@ pub(crate) fn load_sheets(
 /// network.
 pub(crate) struct FromCache<'a> {
     cache: &'a CssCache,
+    links: &'a LinkSheets,
     /// Whether nothing was missing so far; what could not be loaded is not.
     pub complete: Cell<bool>,
 }
 
 impl<'a> FromCache<'a> {
-    pub fn new(cache: &'a CssCache) -> Self {
-        FromCache { cache, complete: Cell::new(true) }
+    pub fn new(cache: &'a CssCache, links: &'a LinkSheets) -> Self {
+        FromCache { cache, links, complete: Cell::new(true) }
     }
 }
 
@@ -341,20 +343,24 @@ impl StylesheetLoader for FromCache<'_> {
         self.complete.set(self.complete.get() && known.is_some());
         known.cloned().flatten()
     }
+
+    fn changed(&self, link: NodeId, url: &str) -> Option<LoadedCss> {
+        self.links.changed(link, url)
+    }
 }
 
 /// Collects the sheets of the tree of `doc` from texts that are already here,
-/// for layout questions of a running script. With `hide`, `<noscript>` is not
+/// for layout questions of a running script; `own` are rules of the shell. With `hide`, `<noscript>` is not
 /// displayed. Also returns whether nothing was missing.
 pub(crate) fn sheets_from_cache(
     doc: &Document,
     cx: &StyleContext,
-    cache: &CssCache,
+    (cache, links, own): (&CssCache, &LinkSheets, &str),
     known: &mut SheetCache,
     hide: bool,
 ) -> (SheetSet, bool) {
-    let loader = FromCache::new(cache);
-    let sheets = collect(doc, &cx.clone().with_loader(&loader), known, hide);
+    let loader = FromCache::new(cache, links);
+    let sheets = collect(doc, &cx.clone().with_loader(&loader), known, hide, own);
     (sheets, loader.complete.get())
 }
 
@@ -378,10 +384,12 @@ pub(crate) fn has_noscript(doc: &Document) -> bool {
     doc.descendants(doc.root()).any(|n| doc.tag(n) == Some(a::NOSCRIPT))
 }
 
-/// `collect_sheets`. With `hide`, `<noscript>` is not displayed.
-fn collect(doc: &Document, cx: &StyleContext, known: &mut SheetCache, hide: bool) -> SheetSet {
+/// `collect_sheets`, and then the rules in `own`. With `hide`, `<noscript>` is not displayed.
+fn collect(doc: &Document, cx: &StyleContext, known: &mut SheetCache, hide: bool, own: &str) -> SheetSet {
     const HIDE: &str = "noscript{display:none!important}";
-    known.collect(doc, cx, (hide && has_noscript(doc)).then_some(HIDE))
+    let hide = if hide && has_noscript(doc) { HIDE } else { "" };
+    let last = format!("{own}{hide}");
+    known.collect(doc, cx, (!last.is_empty()).then_some(&last))
 }
 
 /// A hash over everything `collect_sheets` reads: if it stays the same, the

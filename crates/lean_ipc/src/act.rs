@@ -21,6 +21,8 @@ pub const MAX_TITLE: usize = 4096;
 pub const MAX_EXCERPT: usize = 1024;
 /// Longest title and text of a notification.
 pub const MAX_NOTICE: usize = 1024;
+/// The one of [`Tell::Permission`] with a long text.
+const COPIES: u8 = 3;
 
 /// Shift, control, alt and meta, one bit each.
 pub type Mods = u8;
@@ -139,7 +141,8 @@ pub enum Tell {
         by: u32,
     },
     /// The page wants something that needs a word of the user. `what`: 0 the text on the
-    /// clipboard, 1 to show notifications, 2 to show this one.
+    /// clipboard, 1 to show notifications, 2 to show this one, 3 to put `body` on the
+    /// clipboard, which is at most [`MAX_PASTE`] long.
     Permission { number: u32, what: u8, title: String, body: String },
     /// A name and a password were sent somewhere. For which site is not for the page
     /// to say.
@@ -408,7 +411,7 @@ impl Tell {
                 to.u32(*number);
                 to.u8(*what);
                 to.text(cut(title, MAX_NOTICE));
-                to.text(cut(body, MAX_NOTICE));
+                to.text(cut(body, if *what == COPIES { MAX_PASTE } else { MAX_NOTICE }));
             }
             Tell::Login { name, password } => {
                 to.u8(15);
@@ -471,10 +474,10 @@ impl Tell {
             },
             17 => {
                 let (number, what) = (from.u32()?, from.u8()?);
-                if what > 2 {
+                if what > COPIES {
                     return Err(Fault::Value("permission"));
                 }
-                Tell::Permission { number, what, title: text(from, MAX_NOTICE)?, body: text(from, MAX_NOTICE)? }
+                Tell::Permission { number, what, title: text(from, MAX_NOTICE)?, body: text(from, if what == COPIES { MAX_PASTE } else { MAX_NOTICE })? }
             }
             15 => Tell::Login { name: text(from, MAX_NAME)?, password: secret(from)? },
             16 => Tell::LoginField(from.option(|from| Ok(Field { number: from.u32()?, area: area_in(from)?, fixed: from.bool()?, led: from.bool()? }))?),

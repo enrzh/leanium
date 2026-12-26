@@ -21,7 +21,7 @@ const LOGIN: &str = "<!doctype html><title>login</title><style>*{margin:0;border
 <script>c.onclick = () => navigator.clipboard.readText();</script>";
 
 const PAGE: &str = "<!doctype html><title>-</title><style>*{margin:0;border:0}button{display:block;width:200px;height:50px}</style>
-<button id=c>clipboard</button><button id=n>notifications</button><button id=s>show</button><button id=t>late</button>
+<button id=c>clipboard</button><button id=n>notifications</button><button id=s>show</button><button id=t>late</button><button id=w>write</button>
 <script>
 let count = 0;
 const say = (what) => document.title = `${++count} ${what}`;
@@ -29,13 +29,21 @@ const read = () => navigator.clipboard.readText().then(say, (e) => say(e.name));
 c.onclick = read;
 n.onclick = () => Notification.requestPermission().then(say);
 s.onclick = () => { const it = new Notification('title', { body: 'text' }); it.onshow = it.onerror = (e) => say(e.type); };
+const write = (text) => navigator.clipboard.writeText(text).then(() => say('written'), (e) => say(e.name));
+w.onclick = () => write(`of ${location.pathname}`);
+t.onclick = () => setTimeout(write, 6000, 'late');
 if (location.pathname === '/early') read();
+if (location.pathname === '/write') write('early');
+if (location.pathname === '/long') w.onclick = () => write('x'.repeat((1 << 20) + 1));
+if (location.pathname === '/many') w.onclick = async () => { for (let i = 0; i < 11; i++) await write(`${i}`); };
 </script>";
 
 /// Where the buttons are.
 const CLIPBOARD: f32 = 25.0;
 const NOTIFICATIONS: f32 = 75.0;
 const SHOW: f32 = 125.0;
+const LATE: f32 = 175.0;
+const WRITE: f32 = 210.0;
 
 fn serve() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -68,6 +76,7 @@ struct Bench {
     pixels: Vec<u32>,
     wake: Receiver<()>,
     shown: Arc<Mutex<Vec<String>>>,
+    copied: Arc<Mutex<Vec<String>>>,
 }
 
 impl Bench {
@@ -79,15 +88,21 @@ impl Bench {
         let shown = Arc::new(Mutex::new(Vec::new()));
         let theirs = shown.clone();
         let show = move |origin: &str, title: &str, body: &str| theirs.lock().unwrap().push(format!("{origin} {title} {body}"));
+        let copied = Arc::new(Mutex::new(Vec::new()));
+        let board = copied.clone();
+        let copy = move |text: &str| {
+            board.lock().unwrap().push(text.to_owned());
+            true
+        };
         let options = Options {
             page_processes,
             page_program: page_processes.then(|| env!("CARGO_BIN_EXE_leanium-page").into()),
-            pasteboard: Some(Pasteboard { text: Arc::new(|| "copied".into()), put_picture: Arc::new(|_| false), put_secret: Arc::new(|_| false) }),
+            pasteboard: Some(Pasteboard { text: Arc::new(|| "copied".into()), put_text: Arc::new(copy), put_picture: Arc::new(|_| false), put_secret: Arc::new(|_| false) }),
             notifier: Some(Notifier(Arc::new(show))),
             profile,
             ..Options::default()
         };
-        Bench { b: Browser::new(options, SIZE, 1.0, waker), pixels: vec![0; (SIZE.0 * SIZE.1) as usize], wake, shown }
+        Bench { b: Browser::new(options, SIZE, 1.0, waker), pixels: vec![0; (SIZE.0 * SIZE.1) as usize], wake, shown, copied }
     }
 
     fn step(&mut self) {
@@ -174,6 +189,32 @@ fn a_page_reads_the_clipboard_only_if_the_user_lets_it() {
         t.click(CLIPBOARD);
         t.titled("2 NotAllowedError");
         assert_eq!(t.b.permission_question(), None);
+    }
+}
+
+#[test]
+fn a_page_copies_text_that_the_user_has_clicked_for() {
+    for page_processes in [false, true] {
+        let at = serve();
+        let mut t = Bench::new(page_processes, None);
+        t.open(&format!("{at}/write"));
+        t.titled("1 NotAllowedError");
+        t.click(WRITE);
+        t.titled("2 written");
+        assert_eq!(t.b.permission_question(), None);
+        assert_eq!(*t.copied.lock().unwrap(), ["of /write"]);
+        // Not long after the click.
+        t.click(LATE);
+        t.titled("3 NotAllowedError");
+        // Nor what no page process could send, and not without end.
+        t.open(&format!("{at}/long"));
+        t.click(WRITE);
+        t.titled("1 NotAllowedError");
+        t.open(&format!("{at}/many"));
+        t.click(WRITE);
+        t.titled("11 NotAllowedError");
+        let copied = t.copied.lock().unwrap();
+        assert_eq!((copied.len(), copied.last().map(String::as_str)), (11, Some("9")));
     }
 }
 

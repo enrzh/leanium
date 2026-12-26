@@ -31,7 +31,6 @@
 //! are counted by the job as ever.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 use std::sync::atomic::AtomicU32;
 
 use lean_ipc::act::Act;
@@ -315,7 +314,7 @@ fn room_for(others: usize, picture: Option<&Image>, coming: Option<&Image>) -> O
 
 /// All far frames of a page.
 pub(super) struct Far {
-    program: Option<PathBuf>,
+    program: PageProgram,
     instance: u32,
     mailbox: Arc<Mailbox>,
     dialogs: Dialogs,
@@ -362,13 +361,13 @@ pub(super) struct Far {
 }
 
 impl Far {
-    pub(super) fn new(program: Option<&Path>, instance: u32, dialogs: &Dialogs, process: &Process, dark: bool, images: bool) -> Far {
+    pub(super) fn new(program: &PageProgram, instance: u32, dialogs: &Dialogs, process: &Process, dark: bool, images: bool) -> Far {
         let (mailbox, common) = (process.mailbox.clone(), process.common.for_frames());
         let dock = Arc::new(Dock { landings: Mutex::default(), last: AtomicU32::new(1), common: common.clone(), mailbox: mailbox.clone() });
         let to = dock.clone();
         process.documents.give_away(move |away| to.land(None, away));
         Far {
-            program: program.map(Path::to_owned),
+            program: program.clone(),
             instance,
             mailbox,
             dialogs: dialogs.clone(),
@@ -599,7 +598,7 @@ impl Far {
         let (theirs, common, to) = (documents.clone(), self.common.clone(), self.started.0.clone());
         let bell = mailbox.clone();
         launch((number, slot), to, bell, move || {
-            let begun = start_program(program.as_deref(), instance, || !mailbox.lock().quit)?;
+            let begun = start_program(&program, instance, || !mailbox.lock().quit)?;
             Process::start(begun, &mailbox, &dialogs, theirs, common)
         })
         .map_err(told)?;

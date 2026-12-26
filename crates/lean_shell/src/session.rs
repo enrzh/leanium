@@ -70,7 +70,7 @@ use lean_js::{Activity, BroadcastGroup, DomView, InterruptHandle, Listening, Mut
 use lean_layout::{Change, LayoutResult};
 use lean_mem::MemoryPressure;
 use lean_net::{AddressSpace, CacheMode, Client, MemoryCookieJar};
-use lean_paint::{FontContext, ImageStore, Point, Rect};
+use lean_paint::{unpack_font, FontContext, ImageStore, Point, Rect};
 use lean_style::{Damage, Display, ElementStates, FontFace, StyleChange, StyleContext, StyleMap, Url};
 
 pub(crate) use driver::drive;
@@ -1785,7 +1785,7 @@ impl<'a> PageSession<'a> {
                     }
                 }
                 Asset::EarlyFont(url) => self.assets.early.flies(url),
-                Asset::Font { .. } | Asset::Drawing(_) | Asset::Icon(_) => {}
+                Asset::Font { .. } | Asset::ScriptFont { .. } | Asset::Drawing(_) | Asset::Icon(_) => {}
             }
             self.fetch(asset, job);
         }
@@ -1796,19 +1796,24 @@ impl<'a> PageSession<'a> {
         }
     }
 
-    /// What the network has brought for the document itself.
-    fn follow_loading(&mut self, was_parsing: bool) {
-        self.send_assets();
-        let (arrivals, notes) = {
-            let services = &mut *self.services.borrow_mut();
-            (services.arrivals, std::mem::take(&mut services.notes))
-        };
-        self.updates.extend(notes.into_iter().map(|n| Update::Console(format!("Warn: {n}"))));
+    /// A style sheet has arrived, or script has changed one.
+    fn follow_sheets(&mut self) {
+        let arrivals = self.services.borrow().arrivals;
         if arrivals != self.arrivals {
             self.arrivals = arrivals;
             self.pending.sheets = true;
             self.restate();
         }
+        self.pending.layout |= std::mem::take(&mut self.services.borrow_mut().script_fonts.changed);
+        self.send_script_fonts();
+    }
+
+    /// What the network has brought for the document itself.
+    fn follow_loading(&mut self, was_parsing: bool) {
+        self.send_assets();
+        let notes = std::mem::take(&mut self.services.borrow_mut().notes);
+        self.updates.extend(notes.into_iter().map(|n| Update::Console(format!("Warn: {n}"))));
+        self.follow_sheets();
         if was_parsing && !self.is_parsing() && self.url.fragment().is_some_and(|f| !f.is_empty()) {
             self.mark_target();
         }
@@ -2063,7 +2068,7 @@ impl<'a> PageSession<'a> {
                 add(Some(self.poll_at));
             }
         }
-        if self.assets.waiting() || self.loading.is_some() {
+        if self.assets.waiting() || self.loading.is_some() || self.services.borrow().script_fonts.is_due() {
             add(Some(self.poll_at));
         }
         add(self.services.borrow().frames.due(now));
@@ -2418,6 +2423,7 @@ impl<'a> PageSession<'a> {
         arrived |= self.receive_assets(Duration::ZERO);
         self.use_fonts(false);
         self.tell_fonts();
+        self.answer_fonts();
         self.go_again(now);
         self.tell_trouble();
         // The longer nothing comes, the less often it is worth looking.
@@ -2498,6 +2504,7 @@ impl<'a> PageSession<'a> {
         }
         let wants = std::mem::take(&mut self.view.borrow_mut().wants);
         self.updates.extend(wants.into_iter().map(|w| Update::Permission(Box::new(w))));
+        self.follow_sheets();
         self.follow_iterations();
         if self.listens_now() != self.listens {
             self.update_listens();
@@ -3278,9 +3285,10 @@ impl<'a> PageSession<'a> {
             let v = &mut *self.view.borrow_mut();
             let Some(styles) = &v.styles else { return };
             let services = &mut *self.services.borrow_mut();
-            let (pictures, asked) = (&mut services.pictures, &services.canvas_fonts.asked);
+            let (pictures, asked, own) = (&mut services.pictures, &services.canvas_fonts.asked, &services.script_fonts);
             services.canvas_fonts.is_new = false;
             let assets = &mut self.assets;
+            let (registered, origin) = (v.fonts.as_ref(), origin(&self.page_url));
             let (cx, base, images, arrived) = (&v.cx, &self.base, &mut v.images, &mut v.arrived);
             let mut brought = Vec::new();
             self.engine.doc(|doc| {
@@ -3291,7 +3299,15 @@ impl<'a> PageSession<'a> {
                     for i in needed {
                         if !assets.faces.contains(&rules[i]) {
                             assets.faces.push(rules[i].clone());
-                            jobs.extend(font_job(&assets.faces, assets.faces.len() - 1, 0, opts));
+                            let rule = assets.faces.len() - 1;
+                            let Some(font) = own.of_rule(&rules[i]) else {
+                                jobs.extend(font_job(&assets.faces, rule, 0, opts));
+                                continue;
+                            };
+                            // It is here, unless the page before had others.
+                            if !registered.is_some_and(|f| fonts::is_here(f, &origin, &rules[i])) {
+                                assets.fonts.push(PendingFont { rule, face: rules[i].clone(), url: font.url.clone(), data: font.data.to_vec() });
+                            }
                         }
                     }
                 }
@@ -3444,6 +3460,7 @@ impl<'a> PageSession<'a> {
                     v.layout_version = None;
                 }
                 Asset::Font { rule, source, url } => self.font_arrived(rule, source, url, result.map(|b| b.bytes)),
+                Asset::ScriptFont { number, source } => self.script_font_arrived(number, source, result),
                 Asset::EarlyFont(url) => {
                     if let Some((rule, source, result)) = self.assets.early.arrived(&url, result.map(|b| b.bytes)) {
                         self.font_arrived(rule, source, url, result);
@@ -3501,6 +3518,55 @@ impl<'a> PageSession<'a> {
                     self.fetch(asset, job);
                 }
             }
+        }
+    }
+
+    /// Sends for the fonts that script has named.
+    fn send_script_fonts(&mut self) {
+        if !self.services.borrow().script_fonts.is_due() {
+            return;
+        }
+        let jobs = std::mem::take(&mut self.services.borrow_mut().script_fonts.jobs);
+        jobs.into_iter().for_each(|(asset, job)| self.fetch_script_font(asset, job));
+        self.poll = Duration::from_millis(2);
+        self.poll_at = Instant::now() + self.poll;
+    }
+
+    /// Sends for a font of script. The bytes of a `blob:` are with the script engine.
+    fn fetch_script_font(&mut self, asset: Asset, job: crate::pool::Job) {
+        let url = &job.request.url;
+        let (Asset::ScriptFont { number, source }, "blob") = (&asset, url.scheme()) else { return self.fetch(asset, job) };
+        let (number, source) = (*number, *source);
+        let known = self.security.allows_blob(url, job.request.destination);
+        let blob = if let (true, Engine::Live(l)) = (known, &self.engine) { l.js().blob(url.as_str()) } else { None };
+        let bytes = blob.map(|b| b.bytes).filter(|b| b.len() <= job.max_bytes).and_then(|b| unpack_font(b).ok());
+        let body = bytes.map(|bytes| Body { bytes, readable: true, site: None });
+        self.script_font_arrived(number, source, body.ok_or_else(|| "there is no such font".to_owned()));
+    }
+
+    fn script_font_arrived(&mut self, number: u32, source: usize, result: Result<Body, String>) {
+        let data = result.ok().map(|b| b.bytes);
+        self.services.borrow_mut().script_font_arrived(number, source, data, &self.options.load);
+    }
+
+    /// Tells script what has become of the fonts that it waits for. `document.fonts.load()`
+    /// waits until nothing more comes.
+    fn answer_fonts(&mut self) {
+        self.send_script_fonts();
+        let quiet = self.assets.fonts_in_flight == 0 && self.assets.fonts.is_empty() && self.view.borrow().styles.is_some();
+        let answers = {
+            let services = &mut *self.services.borrow_mut();
+            let own = &mut services.script_fonts;
+            let mut answers = std::mem::take(&mut own.answers);
+            if quiet && !services.canvas_fonts.is_new {
+                answers.extend(own.waits.drain(..).map(|number| (number, true)));
+            }
+            answers
+        };
+        let Engine::Live(l) = &mut self.engine else { return };
+        if !answers.is_empty() {
+            l.run(|js| answers.iter().for_each(|(number, done)| js.font_answered(*number, *done)));
+            self.after_script();
         }
     }
 

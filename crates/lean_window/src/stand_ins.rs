@@ -61,6 +61,7 @@ pub fn equip(options: &mut Options) {
     options.local_only = true;
     options.pasteboard = Some(Pasteboard {
         text: Arc::new(clipboard::read),
+        put_text: Arc::new(clipboard::put_text),
         put_picture: Arc::new(|png| {
             eprintln!("stand-in: a picture of {} bytes is copied", png.len());
             true

@@ -88,8 +88,8 @@ pub struct JsConfig {
     pub stack_size: Option<usize>,
     /// `navigator.userAgent`
     pub user_agent: String,
-    /// `navigator.language`
-    pub language: String,
+    /// `navigator.languages`, and the first is `navigator.language`. Each without a comma.
+    pub languages: Vec<String>,
     /// `window.innerWidth` and `innerHeight`
     pub viewport: (u32, u32),
     /// `window.devicePixelRatio`
@@ -113,7 +113,7 @@ impl Default for JsConfig {
             semi_space: None,
             stack_size: None,
             user_agent: "Mozilla/5.0 (compatible; Leanium/0.0)".to_owned(),
-            language: "en-US".to_owned(),
+            languages: vec!["en-US".to_owned()],
             viewport: (1280, 720),
             device_pixel_ratio: 1.0,
             max_array_buffers: 512 << 20,
@@ -1933,7 +1933,7 @@ pub(crate) fn shared_parts(
     let mut state = State::new(document, url);
     state.limits = config.limits;
     state.user_agent.clone_from(&config.user_agent);
-    state.language.clone_from(&config.language);
+    state.languages = config.languages.join(",");
     state.viewport = config.viewport;
     state.device_pixel_ratio = config.device_pixel_ratio;
     let host = Rc::new(RefCell::new(host));

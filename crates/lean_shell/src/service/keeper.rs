@@ -154,13 +154,14 @@ pub(super) struct Running {
 }
 
 /// The settings of the engine for one.
-pub(super) fn config(jitless: bool) -> JsConfig {
-    JsConfig {
+pub(super) fn config(jitless: bool, languages: &[String]) -> JsConfig {
+    let config = JsConfig {
         mode: if jitless { JsMode::Jitless } else { JsMode::Jit },
         max_array_buffers: 2 * HEAP,
         limits: JsLimits { worker_heap: HEAP, ..JsLimits::default() },
         ..JsConfig::small()
-    }
+    };
+    crate::scripts::speaking(config, languages)
 }
 
 /// What a note takes in memory for as long as it waits.
@@ -189,7 +190,7 @@ impl Running {
             source: script.text,
             allow_eval: page.allows_eval() && page.allows_wasm(),
         };
-        let begin = Beginning { jitless: JITLESS.load(Ordering::Relaxed), module: version.module, source, about };
+        let begin = Beginning { jitless: JITLESS.load(Ordering::Relaxed), module: version.module, source, about, languages: net.languages().to_vec() };
         let plan = Plan { begin, page: page.clone(), place: place.clone(), group, profile: net.profile().clone() };
         let running = Arc::new(Running {
             version: version.id,

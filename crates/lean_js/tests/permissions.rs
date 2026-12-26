@@ -1,4 +1,5 @@
-//! What needs a word of the user: reading the clipboard, and notifications.
+//! What needs a word of the user, or that he has just done something: the clipboard, and
+//! notifications.
 
 #[macro_use]
 mod common;
@@ -74,6 +75,31 @@ fn the_clipboard_is_read_once_for_each_click() {
     let number = host.1.borrow()[0].0;
     js.permission_answered(number, None);
     check(&mut js, &[("said.at(-1)", "NotAllowedError")]);
+}
+
+#[test]
+fn text_is_put_on_the_clipboard_after_a_click() {
+    let (mut js, host) = runtime(Permission::Denied);
+    let write = "said = []; c = navigator.clipboard; say = (p) => p.then((v) => said.push(`${v}`), (e) => said.push(e.name)); say(c.writeText('early'))";
+    eval(&mut js, write);
+    check(&mut js, &[("said.join()", "NotAllowedError")]);
+    assert!(host.1.borrow().is_empty());
+    click(&mut js);
+    eval(
+        &mut js,
+        "said = []; say(c.writeText('a')); say(c.write([new ClipboardItem({ 'text/plain': Promise.resolve('b') })]));
+         say(c.write([new ClipboardItem({ 'text/html': 'c' })])); say(c.writeText())",
+    );
+    let asked = std::mem::take(&mut *host.1.borrow_mut());
+    let texts: Vec<_> = asked.iter().map(|(_, what)| what.clone()).collect();
+    assert_eq!(texts, ["a", "b"].map(|t| PermissionAsk::WriteClipboard(t.into())));
+    check(&mut js, &[("said.sort().join()", "NotAllowedError,TypeError")]);
+    js.permission_answered(asked[0].0, Some(""));
+    js.permission_answered(asked[1].0, None);
+    check(&mut js, &[("said.slice(2).join()", "undefined,NotAllowedError")]);
+    // The click is good for something else yet.
+    eval(&mut js, READ);
+    assert!(matches!(host.1.borrow()[..], [(_, PermissionAsk::ReadClipboard)]));
 }
 
 #[test]

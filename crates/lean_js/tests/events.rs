@@ -247,7 +247,7 @@ fn who_listens() {
     assert_eq!(page.js.listening("wheel"), Listening::Passive);
     let wheel = TrustedEvent::new("wheel", EventData::Plain);
     assert!(!page.fire("a", wheel.clone()).default_prevented);
-    page.run("document.body.ontouchmove = () => 1; $('a').addEventListener('scroll', () => 1, { passive: true })");
+    page.run("document.body.addEventListener('touchmove', () => 1); $('a').addEventListener('scroll', () => 1, { passive: true })");
     assert_eq!(page.js.listening("touchmove"), Listening::Passive);
     assert_eq!(page.js.listening("scroll"), Listening::Passive);
     page.run("document.addEventListener('wheel', (e) => e.preventDefault(), { passive: false })");

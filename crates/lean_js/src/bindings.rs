@@ -839,7 +839,7 @@ const RARE: &[(u32, &str)] = &[
     (
         6,
         "closePort startPort ports posted post broadcast join leave worker terminate import \
-         isModule send close shareBlob chosenFiles filesSet readFile writeClipboard service",
+         isModule send close shareBlob chosenFiles filesSet readFile service",
     ),
     (
         7,
@@ -848,9 +848,9 @@ const RARE: &[(u32, &str)] = &[
     ),
     (
         8,
-        "player playing media imageSize imageSource fullscreen fontsLoading watchSight watchSize unwatch \
+        "player playing media imageSize imageSource fullscreen fontsLoading scriptFont fontsFor watchSight watchSize unwatch \
          watches pointer scrollIntoView elementsAt idleTime activation atob btoa \
-         random allowsTypes typesViolated setScriptText trustSource typesLevel isHandler adoptSheets isOf nameIs registerProperty openWindow dialog maySteer mayOpen historyGo historyPush \
+         random allowsTypes typesViolated setScriptText trustSource typesLevel isHandler adoptSheets linkSheet setLinkSheet isOf nameIs registerProperty openWindow dialog maySteer mayOpen historyGo historyPush \
          historyLength permission",
     ),
 ];
@@ -895,7 +895,7 @@ const ABOUT_A_NODE: &[&str] = &[
     "nodeList", "normalize", "position", "replaceData", "serializeXml", "splitText", "templateContent", "walk",
     // Text that becomes script or markup
     "attributeNS", "attributeUri", "fragment", "getHTML", "handler", "insertMarkup", "isOf", "nameIs", "nonce",
-    "prefix", "setAttributeNS", "setMarkup", "setScriptText", "setStyle", "sheetText",
+    "prefix", "setAttributeNS", "setMarkup", "setScriptText", "setStyle", "sheetText", "linkSheet", "setLinkSheet",
     // Shadow trees
     "assignSlot", "assigned", "assignedSlot", "attachShadow", "composedEvent", "composedPath", "eventPath",
     "retarget", "rootInfo", "shadowRoot",
@@ -3532,8 +3532,7 @@ const ELEMENT_EVENTS: &str = "webkitanimationend webkitanimationiteration webkit
     mouseup paste pause play playing pointercancel pointerdown pointerenter pointerleave \
     pointermove pointerout pointerover pointerup progress ratechange reset resize scroll \
     scrollend securitypolicyviolation seeked seeking select selectionchange selectstart \
-    slotchange stalled submit suspend timeupdate toggle touchcancel touchend touchmove \
-    touchstart transitioncancel transitionend transitionrun transitionstart volumechange \
+    slotchange stalled submit suspend timeupdate toggle transitioncancel transitionend transitionrun transitionstart volumechange \
     waiting wheel";
 
 /// Those that `<body>` has for the window.
@@ -3544,6 +3543,11 @@ const WINDOW_EVENTS: &str = "load error blur focus resize scroll afterprint befo
 /// Those that all elements have and the window does not.
 const FULLSCREEN_EVENTS: &str = "fullscreenchange fullscreenerror";
 
+/// Those that nothing has a property for: scripts ask `'ontouchstart' in window` whether there
+/// is a touch screen, and `navigator.maxTouchPoints` and `(pointer: fine)` say that there is
+/// none. An attribute of such a name is code all the same.
+const TOUCH_EVENTS: &str = "touchcancel touchend touchmove touchstart";
+
 /// `handlerNames(which)`: the events of elements, or of the window with 1.
 fn handler_names(scope: Scope, args: Args, mut rv: Ret) {
     let names = if args.get(0).is_undefined() { ELEMENT_EVENTS } else { WINDOW_EVENTS };
@@ -3553,7 +3557,7 @@ fn handler_names(scope: Scope, args: Args, mut rv: Ret) {
 /// Whether an element can have an attribute with a handler for this event. Not
 /// a question for the prototypes, whose properties a page can delete.
 pub(crate) fn has_handler(kind: &str) -> bool {
-    [ELEMENT_EVENTS, WINDOW_EVENTS, FULLSCREEN_EVENTS].iter().any(|all| all.split(' ').any(|n| n == kind))
+    [ELEMENT_EVENTS, WINDOW_EVENTS, FULLSCREEN_EVENTS, TOUCH_EVENTS].iter().any(|all| all.split(' ').any(|n| n == kind))
 }
 
 /// `isHandler(name)`: the same by the name of the attribute.
@@ -3766,7 +3770,7 @@ fn environment(scope: Scope, _args: Args, mut rv: Ret) {
     let services = workers::service::kind(ffi::shared(scope));
     let values: [v8::Local<v8::Value>; 11] = [
         js_str(scope, &state.user_agent).into(),
-        js_str(scope, &state.language).into(),
+        js_str(scope, &state.languages).into(),
         js_str(scope, &state.url).into(),
         v8::Integer::new_from_unsigned(scope, state.viewport.0).into(),
         v8::Integer::new_from_unsigned(scope, state.viewport.1).into(),

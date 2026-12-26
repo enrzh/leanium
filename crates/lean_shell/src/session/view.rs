@@ -13,8 +13,8 @@ use lean_js::{
 };
 use lean_js::{BlobData, ChosenFile, Databases, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsValue, NavigationKind, NavigationRequest};
 use lean_js::{
-    BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchOptions, FetchRequest, JsError,
-    JsHost, LogLevel, Permission, PermissionAsk, MediaId, MediaRequest, MediaSupport, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, ServiceNote, SocketMessage, SocketRequest, SourceAnswer, SourceOrder, TopLayerKind, TrustedTypes, UserState, Waker, WorkerRequest, WriteOutcome,
+    BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, FontOrder, FoundFont, DomView, ElementLayout, FetchOptions, FetchRequest, JsError,
+    JsHost, LinkSheet, LogLevel, Permission, PermissionAsk, MediaId, MediaRequest, MediaSupport, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, ServiceNote, SocketMessage, SocketRequest, SourceAnswer, SourceOrder, TopLayerKind, TrustedTypes, UserState, Waker, WorkerRequest, WriteOutcome,
 };
 use lean_layout::{layout_near, BoxIndex, Change, LayoutResult, Progress, ResolvedImage, Size, Updated};
 use lean_paint::{FontContext, ImageStore, Point, Rect};
@@ -1116,6 +1116,55 @@ impl JsHost for LiveHost {
         since.filter(|ms| *ms < 100.0).map_or(50.0, |ms| (FRAME_MS - ms).max(0.0))
     }
 
+    fn link_sheet(&mut self, dom: &DomView, link: NodeId, known: u32) -> LinkSheet {
+        self.shell.link_sheet(dom, link, known)
+    }
+
+    fn set_link_sheet(&mut self, dom: &DomView, link: NodeId, text: String) -> u32 {
+        let stamp = self.shell.set_link_sheet(dom, link, text);
+        // The session hears of it as of a sheet that has arrived.
+        let mut v = self.view.borrow_mut();
+        (v.style_version, v.layout_version) = (None, None);
+        stamp
+    }
+
+    fn script_font(&mut self, dom: &DomView, number: u32, order: FontOrder) -> Option<bool> {
+        let services = &mut *self.services.borrow_mut();
+        if let FontOrder::Load { text, data } = order {
+            return services.load_script_font(dom.document, number, &text, data, false);
+        }
+        let v = &mut *self.view.borrow_mut();
+        // Script may measure with it or draw on a canvas right away.
+        let fonts = v.fonts.get_or_insert_with(FontContext::new);
+        let done = match order {
+            FontOrder::Show => services.show_script_font(number, fonts),
+            _ => services.hide_script_font(number, fonts),
+        };
+        // The session hears of it as of a sheet that has arrived.
+        (v.style_version, v.layout_version) = (None, None);
+        v.look.relayout();
+        Some(done)
+    }
+
+    fn fonts_for(&mut self, dom: &DomView, font: &CanvasFont, text: &str, load: Option<u32>) -> Option<Vec<FoundFont>> {
+        if !self.services.borrow().loads_fonts() {
+            return Some(Vec::new());
+        }
+        self.update(dom, false);
+        let services = &mut *self.services.borrow_mut();
+        let v = self.view.borrow();
+        let rules = v.styles.as_ref().map_or(&[][..], |s| s.font_faces());
+        let found = services.found_fonts(rules, v.fonts.as_ref(), font, text);
+        if let Some(number) = load.filter(|_| found.iter().any(|f| !f.here)) {
+            // The session sends for what is missing.
+            services.canvas_fonts.ask(font, text);
+            services.canvas_fonts.is_new = true;
+            services.script_fonts.waits.push(number);
+            return None;
+        }
+        Some(found)
+    }
+
     fn computed_style(&mut self, dom: &DomView, node: NodeId, property: &str) -> Option<String> {
         let tracks = tracks(property);
         self.update(dom, tracks.is_some());
@@ -1228,7 +1277,16 @@ impl JsHost for LiveHost {
             if services.frames.seat.me != TOP || !shows && services.just_touched().is_none() {
                 return false;
             }
-            if !shows {
+            // Text can be copied for as long as the click lasts. What is longer than what a page
+            // process may send is refused here too.
+            let (writes, fits) = match &ask {
+                PermissionAsk::WriteClipboard(text) => (true, text.len() <= lean_ipc::act::MAX_PASTE),
+                _ => (false, true),
+            };
+            if !fits {
+                return false;
+            }
+            if !shows && !writes {
                 services.touched = None;
             }
             services.page.security.asks_as(&ask)

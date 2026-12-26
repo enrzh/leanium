@@ -5,7 +5,6 @@
 //! No process is kept for pages that nobody has asked for. One whose document turns out to
 //! be a file, an error or nothing at all is ended again.
 
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
@@ -13,7 +12,7 @@ use lean_ipc::helper::Helper;
 use lean_ipc::{Port, Receiver};
 
 use super::remote::start_program;
-use super::Mailbox;
+use super::{Mailbox, PageProgram};
 
 /// A process that waits for its first message.
 pub(super) type Begun = (Helper, Port, Receiver);
@@ -27,13 +26,13 @@ pub(super) struct Ahead {
 impl Ahead {
     /// `open` is held until the process has ended or somebody has it. `None` if there is
     /// no thread for it: then it is started later.
-    pub fn start(program: Option<PathBuf>, instance: u32, mailbox: Arc<Mailbox>, open: Arc<()>) -> Option<Ahead> {
+    pub fn start(program: PageProgram, instance: u32, mailbox: Arc<Mailbox>, open: Arc<()>) -> Option<Ahead> {
         let (to, begun) = mpsc::channel();
         let wanted = Arc::new(AtomicBool::new(true));
         let still = wanted.clone();
         let run = move || {
             let _open = open;
-            let process = start_program(program.as_deref(), instance, || still.load(Ordering::Acquire) && !mailbox.lock().quit);
+            let process = start_program(&program, instance, || still.load(Ordering::Acquire) && !mailbox.lock().quit);
             // If nobody waits any more, the process ends with this.
             drop(to.send(process));
         };

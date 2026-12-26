@@ -47,8 +47,8 @@ pub struct PageSecurity {
     /// The sandbox of the tab, which is among the policies too.
     pub(super) tab: Confinement,
     pub(super) fullscreen: Fullscreen,
-    /// Its headers let it read the clipboard, if the user does.
-    clipboard: bool,
+    /// Its headers let it read the clipboard, if the user does, and write to it.
+    clipboard: (bool, bool),
     /// `content` of the `<meta>` policies already in `policies`.
     pub(super) seen_meta: Vec<String>,
     /// In the process of a page: the number by which the browser knows the
@@ -123,7 +123,7 @@ impl PageSecurity {
         PageSecurity {
             url: url.clone(),
             fullscreen: Fullscreen::new(&origin, headers),
-            clipboard: keeps("clipboard-read", &origin, headers),
+            clipboard: (keeps("clipboard-read", &origin, headers), keeps("clipboard-write", &origin, headers)),
             origin,
             policies,
             referrer_policy,
@@ -172,8 +172,8 @@ impl PageSecurity {
         self.fullscreen.allowed
     }
 
-    /// Whether the headers of the document let it ask for the clipboard.
-    pub(super) fn allows_clipboard(&self) -> bool {
+    /// Whether the headers of the document let it read the clipboard, and write to it.
+    pub(super) fn allows_clipboard(&self) -> (bool, bool) {
         self.clipboard
     }
 
@@ -200,7 +200,11 @@ impl PageSecurity {
 
     /// Whether the picture of a `blob:` URL may be shown.
     pub(crate) fn allows_blob(&self, url: &Url, what: Destination) -> bool {
-        let what = if what == Destination::Object { CspUse::Object } else { CspUse::Image };
+        let what = match what {
+            Destination::Object => CspUse::Object,
+            Destination::Font => CspUse::Font,
+            _ => CspUse::Image,
+        };
         self.check_url(what, url, CspSubject::default()).is_ok()
     }
 

@@ -564,6 +564,7 @@ mod tests {
             let (from, to) = (board.clone(), board.clone());
             let pasteboard = Pasteboard {
                 text: Arc::new(move || from.lock().unwrap().clone()),
+                put_text: Arc::new(|_| false),
                 put_picture: Arc::new(|_| false),
                 put_secret: Arc::new(move |text| {
                     *to.lock().unwrap() = text.to_owned();

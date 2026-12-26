@@ -964,6 +964,36 @@ pub trait JsHost {
         let _ = (view, node, how);
     }
 
+    /// The text of the sheet of a `<link>`, for its `cssRules`. Asked each time that script
+    /// looks at them: `known` is the stamp of the text that it has, or 0.
+    fn link_sheet(&mut self, view: &DomView, link: NodeId, known: u32) -> LinkSheet {
+        let _ = (view, link, known);
+        LinkSheet::Missing
+    }
+
+    /// Script has changed the rules of such a sheet, for this element only. Returns the stamp
+    /// of the text; 0 if it is not taken, as when the page may not read the sheet.
+    fn set_link_sheet(&mut self, view: &DomView, link: NodeId, text: String) -> u32 {
+        let _ = (view, link, text);
+        0
+    }
+
+    /// What to do with the `FontFace` of this number. Returns whether that was done, or `None`
+    /// if [`JsRuntime::font_answered`](crate::JsRuntime::font_answered) says that later.
+    fn script_font(&mut self, view: &DomView, number: u32, order: FontOrder) -> Option<bool> {
+        let _ = (view, number, order);
+        Some(false)
+    }
+
+    /// The web fonts that a text needs, for `document.fonts`: those of style sheets, and those
+    /// of script that are shown. With `load`, those that are missing are fetched: `None` if
+    /// [`JsRuntime::font_answered`](crate::JsRuntime::font_answered) is called with that number
+    /// once nothing more comes.
+    fn fonts_for(&mut self, view: &DomView, font: &CanvasFont, text: &str, load: Option<u32>) -> Option<Vec<FoundFont>> {
+        let _ = (view, font, text, load);
+        Some(Vec::new())
+    }
+
     /// The value of a CSS property for `getComputedStyle`. `None` reads as
     /// the empty string.
     ///
@@ -1537,14 +1567,6 @@ pub trait JsHost {
         None
     }
 
-    /// `navigator.clipboard.writeText(text)`: returns whether the clipboard has
-    /// the text now. Only allow it right after the user did something, such as
-    /// a click.
-    fn write_clipboard(&mut self, text: &str) -> bool {
-        let _ = text;
-        false
-    }
-
     /// `Notification.permission`. The page may be told more by the answer to
     /// [`ask_permission`](JsHost::ask_permission) later.
     fn notifications(&mut self) -> Permission {
@@ -1552,8 +1574,8 @@ pub trait JsHost {
     }
 
     /// The page of a tab wants something that needs a word of the user. All but
-    /// [`PermissionAsk::Notify`] come after an activation by the user has been
-    /// used up. Returns whether there will be an answer, with
+    /// [`PermissionAsk::Notify`] come after an activation by the user, which has been
+    /// used up but for [`PermissionAsk::WriteClipboard`]. Returns whether there will be an answer, with
     /// [`JsRuntime::permission_answered`](crate::JsRuntime::permission_answered)
     /// and this number; if not, it is refused.
     fn ask_permission(&mut self, number: u32, ask: PermissionAsk) -> bool {
@@ -1632,11 +1654,83 @@ pub enum Permission {
     Granted,
 }
 
+/// See [`JsHost::script_font`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FontOrder {
+    /// Fetches the font, or takes it from these bytes, without showing it.
+    Load {
+        /// What the page has said about it.
+        text: FontText,
+        /// The file, if there is no source.
+        data: Option<Vec<u8>>,
+    },
+    /// Text of the document may use it from now on.
+    Show,
+    /// Not any more.
+    Hide,
+}
+
+/// The arguments of `new FontFace()`, as descriptors of `@font-face`. All of it is written by
+/// the page; empty means the default.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FontText {
+    /// `font-family`, with or without quotes.
+    pub family: String,
+    /// `src`
+    pub source: String,
+    /// `font-style`
+    pub style: String,
+    /// `font-weight`
+    pub weight: String,
+    /// `font-stretch`
+    pub stretch: String,
+    /// `unicode-range`
+    pub unicode_range: String,
+    /// `font-display`
+    pub display: String,
+}
+
+/// See [`JsHost::fonts_for`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoundFont {
+    /// That of the `FontFace`, or 0 for a face of a style sheet.
+    pub number: u32,
+    /// Whether text uses it already.
+    pub here: bool,
+    /// Its name.
+    pub family: String,
+    /// `normal`, `italic` or `oblique`.
+    pub style: &'static str,
+    /// From and to.
+    pub weight: (u16, u16),
+}
+
+/// What there is of the sheet of a `<link>`, see [`JsHost::link_sheet`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkSheet {
+    /// None, or none yet.
+    Missing,
+    /// It is of another origin, which has not agreed that the page reads it.
+    Foreign,
+    /// Its text is the one that script has.
+    Same,
+    /// This one.
+    Text {
+        /// Another one for each text, and never 0.
+        stamp: u32,
+        /// The text.
+        text: String,
+    },
+}
+
 /// What a page wants that needs a word of the user.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PermissionAsk {
     /// The text on the clipboard. It is the answer.
     ReadClipboard,
+    /// To put this text on it. No question for the user, but he must just have done something
+    /// in the page. Any answer says that it is there.
+    WriteClipboard(String),
     /// To show notifications. The answer is `granted`, `denied`, or `default` if the user
     /// has not decided.
     Notifications,

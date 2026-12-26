@@ -316,6 +316,7 @@ fn page_environment() {
             ("window instanceof EventTarget", "true"),
             ("performance.now()", "12.5"),
             ("navigator.language", "en-US"),
+            ("navigator.languages.join() + (navigator.languages === navigator.languages) + Object.isFrozen(navigator.languages)", "en-UStruetrue"),
             ("navigator.userAgent.includes('Leanium')", "true"),
             ("location.href", "https://example.com:8080/a/b?q=1#top"),
             (

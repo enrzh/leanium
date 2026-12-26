@@ -1,0 +1,113 @@
+//! `FontFace` and `document.fonts`, with a host that has no fonts but says so.
+
+#[macro_use]
+mod common;
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use common::check;
+use lean_js::{CanvasFont, DomView, FontOrder, FoundFont, JsConfig, JsHost, JsRuntime, LogLevel};
+
+/// What was asked, in short.
+#[derive(Clone, Default)]
+struct Host(Rc<RefCell<Vec<String>>>);
+
+impl JsHost for Host {
+    no_trusted_types!();
+    fn log(&mut self, _: LogLevel, _: &str) {}
+    fn script_font(&mut self, _: &DomView, number: u32, order: FontOrder) -> Option<bool> {
+        let (said, answer) = match order {
+            FontOrder::Load { text, data: Some(data) } => (format!("bytes {number} {} {}", text.family, data.len()), Some(data.first() == Some(&1))),
+            FontOrder::Load { text, data: None } => (format!("load {number} {} {} {} {}", text.family, text.source, text.weight, text.unicode_range), None),
+            FontOrder::Show => (format!("show {number}"), Some(true)),
+            FontOrder::Hide => (format!("hide {number}"), Some(true)),
+        };
+        self.0.borrow_mut().push(said);
+        answer
+    }
+    fn fonts_for(&mut self, _: &DomView, font: &CanvasFont, text: &str, load: Option<u32>) -> Option<Vec<FoundFont>> {
+        if let Some(number) = load {
+            self.0.borrow_mut().push(format!("wait {number} {} {} {text}", font.weight, font.families));
+            return None;
+        }
+        let here = &*font.families == "Sheet";
+        Some(vec![FoundFont { number: 0, here, family: font.families.to_string(), style: "italic", weight: (400, 700) }])
+    }
+}
+
+fn page() -> (JsRuntime, Host) {
+    let host = Host::default();
+    let js = JsRuntime::new(JsConfig::default(), Box::new(host.clone()), lean_dom::parse_html(b"<p>x", None), "https://example.com/").unwrap();
+    (js, host)
+}
+
+fn eval(js: &mut JsRuntime, source: &str) {
+    js.eval(source, "t.js").unwrap();
+    js.run_until_idle(Duration::from_millis(50));
+}
+
+fn asked(host: &Host) -> String {
+    host.0.borrow_mut().drain(..).collect::<Vec<_>>().join("; ")
+}
+
+#[test]
+fn a_face_from_a_url_loads_when_it_is_asked_for() {
+    let (mut js, host) = page();
+    js.fire_load();
+    eval(
+        &mut js,
+        "out = []; for (const t of ['loading', 'loadingdone', 'loadingerror']) document.fonts.addEventListener(t, (e) => out.push(t + e.fontfaces.length));
+         f = new FontFace('A', 'url(a.woff2)', { weight: '700', unicodeRange: 'U+41-5a' })",
+    );
+    check(&mut js, &[("[f.status, f.family, f.weight, f.style, f.unicodeRange, f.stretch].join()", "unloaded,A,700,normal,U+41-5a,normal")]);
+    assert_eq!(asked(&host), "");
+    eval(&mut js, "p = f.load(); p.then((x) => out.push(x === f)); f.load()");
+    assert_eq!(asked(&host), "load 1 A url(a.woff2) 700 U+41-5a");
+    check(&mut js, &[("[f.status, p === f.loaded, document.fonts.status].join()", "loading,true,loaded")]);
+    eval(&mut js, "document.fonts.add(f).add(f); document.fonts.ready.then((s) => out.push('ready' + s.size))");
+    check(&mut js, &[("[document.fonts.status, document.fonts.size, document.fonts.has(f), [...document.fonts][0] === f].join()", "loading,1,true,true")]);
+    js.font_answered(1, true);
+    js.run_until_idle(Duration::from_millis(50));
+    assert_eq!(asked(&host), "show 1");
+    check(&mut js, &[("[f.status, document.fonts.status].join()", "loaded,loaded"), ("out.sort().join()", "loading0,loadingdone1,ready1,true")]);
+    eval(&mut js, "out = [document.fonts.delete(f), document.fonts.delete(f), document.fonts.size]; document.fonts.add(f); document.fonts.clear()");
+    assert_eq!(asked(&host), "hide 1; show 1; hide 1");
+    check(&mut js, &[("out.join()", "true,false,0")]);
+}
+
+#[test]
+fn bytes_are_there_at_once() {
+    let (mut js, host) = page();
+    eval(
+        &mut js,
+        "out = []; a = new FontFace('A', new Uint8Array([1, 2, 3]).buffer); b = new FontFace('B', new DataView(new ArrayBuffer(9), 1, 2)); c = new FontFace('C', 'nothing');
+         first = [a, b, c].map((f) => f.status).join(); for (const f of [a, b, c]) f.loaded.catch((e) => out.push(e.name)); document.fonts.add(a)",
+    );
+    check(&mut js, &[("first", "loaded,error,error"), ("out.join()", "SyntaxError,SyntaxError")]);
+    assert_eq!(asked(&host), "bytes 1 A 3; bytes 2 B 2; show 1");
+    // One that cannot be loaded is told so.
+    eval(&mut js, "out = []; d = new FontFace('D', 'url(d)'); d.load().catch((e) => out.push(e.name, d.status))");
+    js.font_answered(4, false);
+    js.run_until_idle(Duration::from_millis(50));
+    check(&mut js, &[("out.join()", "NetworkError,error")]);
+    check(&mut js, &[("try { new FontFace('x') } catch (e) { e.name }", "TypeError"), ("try { document.fonts.add({}) } catch (e) { e.name }", "TypeError")]);
+}
+
+#[test]
+fn load_waits_for_the_host_and_lists_the_faces() {
+    let (mut js, host) = page();
+    eval(
+        &mut js,
+        "out = []; document.fonts.load('italic bold 20px Sheet').then((l) => out.push(l.length, l[0].family, l[0].weight, l[0].status, l[0] instanceof FontFace));
+         document.fonts.load('20px Gone', 'q').catch((e) => out.push(e.name)); document.fonts.load('nonsense').catch((e) => out.push(e.name))",
+    );
+    assert_eq!(asked(&host), "wait 1 700 Sheet a; wait 2 400 Gone q");
+    check(&mut js, &[("out.join()", "SyntaxError")]);
+    js.font_answered(1, true);
+    js.font_answered(2, true);
+    js.run_until_idle(Duration::from_millis(50));
+    check(&mut js, &[("out.join()", "SyntaxError,1,Sheet,400 700,loaded,true,NetworkError")]);
+    check(&mut js, &[("[document.fonts.check('1em Sheet'), document.fonts.check('1em Gone')].join()", "true,false")]);
+}

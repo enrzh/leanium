@@ -338,7 +338,10 @@ impl<'a> Collector<'a> {
                 }
                 let href = doc.attr(id, a::HREF).filter(|h| !h.is_empty())?;
                 let url = absolute(self.set.base.as_deref(), href)?;
-                self.load(&url)
+                match self.cx.loader.and_then(|l| l.changed(id, &url)) {
+                    Some(css) => Some(self.parse_loaded(&url, &css)),
+                    None => self.load(&url),
+                }
             }
             _ => None,
         }
@@ -357,6 +360,14 @@ impl<'a> Collector<'a> {
         )
     }
 
+    fn parse_loaded(&mut self, url: &str, css: &LoadedCss) -> Rc<Stylesheet> {
+        let base = Url::parse(css.final_url.as_deref().unwrap_or(url))
+            .ok()
+            .map(Rc::new);
+        let text = css.text.strip_prefix('\u{feff}').unwrap_or(&css.text);
+        self.parse_at(text, base)
+    }
+
     fn load(&mut self, url: &str) -> Option<Rc<Stylesheet>> {
         if let Some(s) = self.cache.get(url) {
             return s.clone();
@@ -365,13 +376,7 @@ impl<'a> Collector<'a> {
             return None;
         }
         self.loads += 1;
-        let loaded = self.cx.loader.and_then(|l| l.load(url)).map(|css| {
-            let base = Url::parse(css.final_url.as_deref().unwrap_or(url))
-                .ok()
-                .map(Rc::new);
-            let text = css.text.strip_prefix('\u{feff}').unwrap_or(&css.text);
-            self.parse_at(text, base)
-        });
+        let loaded = self.cx.loader.and_then(|l| l.load(url)).map(|css| self.parse_loaded(url, &css));
         self.cache.insert(url.to_owned(), loaded.clone());
         loaded
     }

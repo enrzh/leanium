@@ -360,6 +360,14 @@ fn connect(judge: &Judge, port: &Port, requests: Arc<Requests>) {
     far::connect(move |about, message| send(&line, about, message).is_ok());
 }
 
+/// Without a profile; behind the fence it reaches nothing but `data:` URLs. What is on the web
+/// is asked of the browser, which also says the languages to servers: here they are what
+/// scripts find. They are the arguments of the program.
+fn client() -> Client {
+    let languages = std::env::args_os().skip(1).take(2).filter_map(|a| a.into_string().ok()).collect();
+    Client::new(ClientConfig { languages, ..ClientConfig::default() })
+}
+
 /// Runs a service worker until the browser ends this process. The worker asks for nothing
 /// here: its requests are reports.
 fn work(first: Piece, port: &Port, messages: &Messages) -> Result<(), String> {
@@ -376,7 +384,7 @@ fn work(first: Piece, port: &Port, messages: &Messages) -> Result<(), String> {
 /// Shows frames of pages in other processes until the browser ends this one. They
 /// have threads of their own.
 fn show_far(first: (u64, Down), port: &Port, (messages, bell): (&Messages, mpsc::Sender<Heard>), dialogs: Dialogs, requests: Arc<Requests>) -> Result<(), String> {
-    let client = Arc::new(Client::new(ClientConfig::default()));
+    let client = Arc::new(client());
     connect(&Judge::of_nobody(&client)?, port, requests.clone());
     // They can have far frames in turn.
     far::write_acts(hand::act);
@@ -421,9 +429,7 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
         _ => Permission::Denied,
     };
     options.load.dialogs = dialogs;
-    // Without a profile; behind the fence it reaches nothing but `data:` URLs.
-    // What is on the web it asks the browser for.
-    let client = Arc::new(Client::new(ClientConfig::default()));
+    let client = Arc::new(client());
     let fragment = open.made.as_ref().unwrap_or(&open.url).split_once('#').map(|(_, f)| f.to_owned());
     let whole = Whole { url: open.url, made: open.made, kind: open.kind, charset: open.charset, headers: open.headers, sandbox: open.sandbox, bytes };
     let mut arrived = Arrived::from_whole(&client, whole, options)?;

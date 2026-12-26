@@ -402,3 +402,32 @@ fn script_has_one_full_layout() {
         assert_eq!((s.hits("/a.png"), s.hits("/b.png")), (1, 1));
     }
 }
+
+/// Fonts of script: of a URL and of bytes, in the layout and on a canvas, and gone again.
+#[test]
+fn script_brings_fonts() {
+    let Ok(impact) = std::fs::read("/System/Library/Fonts/Supplemental/Impact.ttf") else { return };
+    let html = "<!doctype html><style>span{font:40px serif;display:inline-block}</style><span id=a style='font-family:Impact'>mmmm</span><span id=b style='font-family:Mine,serif'>mmmm</span>
+        <span id=s>mmmm</span><canvas id=c></canvas><p>-</p><script>
+        const w = (e) => e.offsetWidth, out = [w(b) === w(s)], g = c.getContext('2d');
+        const drawn = (f) => { g.font = f; return Math.round(g.measureText('mmmm').width); };
+        (async () => {
+          const f = new FontFace('Mine', 'url(gone.ttf), url(mine.ttf)');
+          await f.load();
+          out.push(w(b) === w(s), document.fonts.check('40px Mine'));
+          document.fonts.add(f);
+          out.push(w(b) === w(a), drawn('40px Mine') === drawn('40px Impact'), f.status);
+          out.push((await document.fonts.load('40px Mine'))[0] === f);
+          document.fonts.delete(f);
+          out.push(w(b) === w(s));
+          const bytes = await (await fetch('mine.ttf')).arrayBuffer();
+          document.fonts.add(new FontFace('Mine', bytes, { unicodeRange: 'U+61' }));
+          out.push(w(b) === w(s));
+          document.fonts.add(new FontFace('Mine', bytes, { unicodeRange: 'U+6d' }));
+          out.push(w(b) === w(a));
+          await new FontFace('Mine', 'url(gone.ttf)').load().catch((e) => out.push(e.name));
+          document.querySelector('p').textContent = out;
+        })();</script>";
+    let s = shot(html, vec![("/mine.ttf", "Content-Type: font/ttf", impact)]);
+    assert_eq!(s.text(), "true,true,true,true,true,loaded,true,true,true,true,NetworkError");
+}

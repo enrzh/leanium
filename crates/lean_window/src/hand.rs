@@ -141,6 +141,7 @@ pub(crate) fn asked(what: u8, title: String, body: String) -> PermissionAsk {
     match what {
         0 => PermissionAsk::ReadClipboard,
         1 => PermissionAsk::Notifications,
+        3 => PermissionAsk::WriteClipboard(body),
         _ => PermissionAsk::Notify { title, body },
     }
 }
@@ -179,6 +180,7 @@ pub fn tell(update: Update) -> Option<Tell> {
                 PermissionAsk::ReadClipboard => (0, String::new(), String::new()),
                 PermissionAsk::Notifications => (1, String::new(), String::new()),
                 PermissionAsk::Notify { title, body } => (2, title, body),
+                PermissionAsk::WriteClipboard(text) => (3, String::new(), text),
             };
             Tell::Permission { number: wish.number, what, title, body }
         }

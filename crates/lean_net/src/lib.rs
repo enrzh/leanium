@@ -297,6 +297,7 @@ mod h2guard;
 mod h3conn;
 #[cfg(feature = "http3")]
 mod h3guard;
+mod languages;
 mod mime;
 mod pipe;
 mod profile;

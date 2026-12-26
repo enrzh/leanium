@@ -125,6 +125,8 @@ pub(crate) enum Asset {
         source: usize,
         url: String,
     },
+    /// The font of a `FontFace`, by the number of that.
+    ScriptFont { number: u32, source: usize },
     /// A font from a `<link rel=preload>`, by URL.
     EarlyFont(String),
     /// The picture of the tab, by URL.
@@ -556,7 +558,7 @@ pub(crate) fn load_images(
                     return;
                 }
             },
-            Asset::EarlyFont(_) | Asset::Drawing(_) | Asset::Icon(_) => false,
+            Asset::EarlyFont(_) | Asset::ScriptFont { .. } | Asset::Drawing(_) | Asset::Icon(_) => false,
         };
         *in_flight += 1;
         if known {
@@ -633,7 +635,7 @@ pub(crate) fn load_images(
             early_images.remove(url);
         }
         match asset {
-            Asset::EarlyFont(_) | Asset::Icon(_) => {}
+            Asset::EarlyFont(_) | Asset::ScriptFont { .. } | Asset::Icon(_) => {}
             Asset::Drawing(url) => match result {
                 Ok(body) => drop(images.drawings.borrow_mut().arrived(&url, &body.bytes)),
                 Err(why) => fail(&url, ResourceKind::Image, why),

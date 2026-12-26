@@ -387,7 +387,7 @@
     }
     tag(ClipboardItem);
     const refused = () => new DOMException('the page may not use the clipboard', 'NotAllowedError');
-    // The host decides about each text, and asks the user before a page gets one.
+    // The browser decides about each text, and asks the user before a page gets one.
     class Clipboard extends EventTarget {
       constructor(key) {
         guard(key);
@@ -395,7 +395,7 @@
       }
       async writeText(text) {
         if (arguments.length === 0) throw new TypeError('there is no text');
-        if (!rare(6).writeClipboard(`${text}`)) throw refused();
+        if (await permissions().ask(4, `${text}`) === null) throw refused();
       }
       async write(items) {
         items = [...items];

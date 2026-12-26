@@ -755,6 +755,7 @@ pub(crate) enum Call {
     /// See `service.rs`.
     Service = 29,
     Permission = 30,
+    Font = 31,
 }
 
 fn mouse_args<'a>(m: &MouseFields, out: &mut Vec<Arg<'a>>) {
@@ -1186,6 +1187,12 @@ impl JsRuntime {
     /// see [`PermissionAsk`]. `None`: refused.
     pub fn permission_answered(&mut self, number: u32, answer: Option<&str>) {
         self.call_host(Call::Permission, &[Arg::Number(number.into()), answer.map_or(Arg::Nothing, Arg::Text)]);
+    }
+
+    /// The answer to [`JsHost::script_font`](crate::JsHost::script_font) or
+    /// [`JsHost::fonts_for`](crate::JsHost::fonts_for).
+    pub fn font_answered(&mut self, number: u32, done: bool) {
+        self.call_host(Call::Font, &[Arg::Number(number.into()), Arg::Flag(done)]);
     }
 
     /// Whether a form control, or a custom element that is one, has a value
@@ -1673,7 +1680,8 @@ fn fullscreen(scope: Scope, args: Args, mut rv: Ret) {
 
 /// `permission(0)`: that for notifications, as [`Permission`](crate::Permission) numbers
 /// it; `(1, number)`: asks for the clipboard, `(2, number)` for notifications, both after
-/// an activation has been used up; `(3, number, title, body)`: shows one. Whether there will
+/// an activation has been used up; `(3, number, title, body)`: shows one; `(4, number,
+/// text)`: puts that on the clipboard, for as long as an activation lasts. Whether there will
 /// be an answer. Only the document of the page may ask, as only that gets answers.
 fn permission(scope: Scope, args: Args, mut rv: Ret) {
     let shared = ffi::shared(scope);
@@ -1689,6 +1697,10 @@ fn permission(scope: Scope, args: Args, mut rv: Ret) {
     let ask = match what {
         1 => PermissionAsk::ReadClipboard,
         2 => PermissionAsk::Notifications,
+        4 => {
+            let Some(text) = to_text(scope, args.get(2)) else { return };
+            PermissionAsk::WriteClipboard(text)
+        }
         _ => {
             let (Some(title), Some(body)) = (to_text(scope, args.get(2)), to_text(scope, args.get(3))) else { return };
             PermissionAsk::Notify { title, body }
@@ -1699,7 +1711,9 @@ fn permission(scope: Scope, args: Args, mut rv: Ret) {
         if !shared.state.borrow().live.activation(now).1 {
             return rv.set_bool(false);
         }
-        crate::frames::use_activation(&shared);
+        if !matches!(ask, PermissionAsk::WriteClipboard(_)) {
+            crate::frames::use_activation(&shared);
+        }
     }
     let taken = shared.host.borrow_mut().ask_permission(number, ask);
     rv.set_bool(taken);

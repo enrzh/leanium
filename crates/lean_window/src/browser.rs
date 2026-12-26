@@ -29,7 +29,7 @@ use crate::input::{Key, Mods};
 use crate::keep::{Keeper, Recovery};
 use crate::lifecycle::{Holding, Picture, Rest, Return, TabState, FEW, HELD, SOONER, STEP, SWEEP, SWEEPS, TEND, TEND_TOLD};
 use crate::moving::{Moving, Sight};
-use crate::page::{only_last_navigations, PageId, Inbox, LayoutInfo, PageEvent, PageHandle, PageMemory, Shared, Waker};
+use crate::page::{only_last_navigations, PageId, Inbox, LayoutInfo, PageEvent, PageHandle, PageMemory, PageProgram, Shared, Waker};
 use crate::raster::{self, Job, Raster};
 use crate::recover::{Saved, SavedTab, Wake};
 use crate::scene::{MovingLayer, Scene, Spot};
@@ -161,7 +161,8 @@ pub struct Options {
     pub pasteboard: Option<clipboard::Pasteboard>,
     /// Shows notifications of pages that the user has allowed that; without it none may.
     pub notifier: Option<Notifier>,
-    /// The languages of the user, like `de-DE`: hosts in their scripts are shown in letters.
+    /// The languages of the user, like `de-DE`: hosts in their scripts are shown in letters,
+    /// and pages and servers hear of the first two. Without any it is `en-US`.
     pub languages: Vec<String>,
     /// Makes sure that it is the user who wants to copy a saved password. Without it none can
     /// be copied.
@@ -930,6 +931,7 @@ impl Browser {
             // Some sites set a cookie with every file.
             cache_set_cookie_responses: true,
             profile: Some(profile),
+            languages: if options.languages.is_empty() { vec!["en-US".into()] } else { options.languages.clone() },
             test_resolver: options.local_only.then(|| lean_shell::resolver(Vec::new(), true)),
             ..ClientConfig::default()
         });
@@ -951,9 +953,10 @@ impl Browser {
             })
         });
         let raster = Raster::new(options.raster_threads, session.load.image_decoded_budget, waker.clone());
-        let shared = Shared { client: Arc::new(client), threads: Threads::default(), raster, session, reduces_motion: AtomicBool::new(false), dark: AtomicBool::new(false), notifies: options.notifier.is_some(), page_processes: options.page_processes, page_program: options.page_program.clone(), pages: Arc::default(), store: Mutex::new(store) };
+        let page_program = PageProgram { path: options.page_program.clone(), languages: client.languages().to_vec() };
+        let shared = Shared { client: Arc::new(client), threads: Threads::default(), raster, session, reduces_motion: AtomicBool::new(false), dark: AtomicBool::new(false), notifies: options.notifier.is_some(), page_processes: options.page_processes, page_program, pages: Arc::default(), store: Mutex::new(store) };
         if options.page_processes {
-            crate::page::service_workers_apart(&shared.client, options.page_program.clone());
+            crate::page::service_workers_apart(&shared.client, shared.page_program.clone());
         }
         let downloads = Downloads::new(options.downloads.clone(), shared.client.clone(), shared.session.clone(), waker.clone());
         let mut saved = std::mem::take(&mut options.saved);

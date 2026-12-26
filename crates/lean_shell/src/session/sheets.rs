@@ -7,6 +7,7 @@ use lean_dom::QuirksMode;
 use lean_style::Url;
 
 use super::PageSession;
+use crate::link_sheets::is_open;
 use crate::css::{decode_css, first_wave, import_request, imports_of, sheet_response};
 use crate::page::{ResourceError, ResourceKind};
 use crate::pool::{Fetcher, Job, Wake};
@@ -79,6 +80,7 @@ impl PageSession<'_> {
             any = true;
             self.assets.sheets.in_flight -= 1;
             let quirks = self.engine.doc(|d| d.quirks_mode() == QuirksMode::Quirks);
+            let open = is_open(&result);
             let css = decode_css(&url, sheet_response(result, quirks));
             let imports = css.as_ref().ok().map(|css| {
                 let base = Url::parse(css.final_url.as_deref().unwrap_or(&url)).ok();
@@ -94,7 +96,7 @@ impl PageSession<'_> {
                         message: message.clone(),
                     });
                 }
-                services.css.insert(url, css.ok());
+                services.put_sheet(url, css.ok(), open);
             }
             self.want_sheets(imports.unwrap_or_default().iter().filter_map(|u| import_request(u)).collect());
         }

@@ -1,0 +1,291 @@
+//! The fonts of `FontFace`: script names a file or brings its bytes, and shows it.
+//!
+//! What is written by script is read as one `@font-face` rule. Its file goes through the same
+//! checks, limits and decoder as those of style sheets. A font that is shown becomes a rule of a
+//! sheet behind all others, with a URL that only this module knows the bytes of; so text finds
+//! it like any web font, by family, weight and `unicode-range`.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use lean_dom::Document;
+use lean_js::{CanvasFont, FontText, FoundFont};
+use lean_paint::{unpack_font, FontContext};
+use lean_style::{FontFace, FontSource, FontStyle, SheetOptions, Stylesheet, Url};
+
+use crate::canvas::DRAW_WAIT;
+use crate::fonts;
+use crate::images::{body_of, font_job, Asset};
+use crate::options::LoadOptions;
+use crate::pool::{fetch_one, Job};
+use crate::script_host::Services;
+
+const SCHEME: &str = "leanium-font:";
+/// Most fonts of a document, and the most bytes of all of them, unpacked.
+const MAX_FACES: usize = 512;
+const MAX_BYTES: usize = 64 << 20;
+
+/// A font that is here.
+#[derive(Clone)]
+pub(crate) struct Own {
+    pub face: FontFace,
+    pub url: String,
+    pub data: Arc<Vec<u8>>,
+}
+
+#[derive(Default)]
+pub(crate) struct ScriptFonts {
+    /// By the number of the `FontFace`.
+    here: HashMap<u32, Own>,
+    /// Those that are fetched.
+    flying: HashMap<u32, FontFace>,
+    /// Those that are shown, in this order.
+    shown: Vec<u32>,
+    /// Their rules.
+    pub sheet: String,
+    /// To be sent for by the session.
+    pub jobs: Vec<(Asset, Job)>,
+    /// Who waits for the fonts of a text.
+    pub waits: Vec<u32>,
+    /// What script is to be told: the number, and whether its font is here.
+    pub answers: Vec<(u32, bool)>,
+    /// Others are shown now, so text has other sizes.
+    pub changed: bool,
+}
+
+impl ScriptFonts {
+    /// Whether the session has something to do for them.
+    pub fn is_due(&self) -> bool {
+        !(self.jobs.is_empty() && self.waits.is_empty() && self.answers.is_empty())
+    }
+
+    /// The font of a rule from [`sheet`](Self::sheet).
+    pub fn of_rule(&self, rule: &FontFace) -> Option<&Own> {
+        let Some(FontSource::Url { url, .. }) = rule.sources.first() else { return None };
+        self.shown.iter().filter_map(|n| self.here.get(n)).find(|own| url.starts_with(SCHEME) && own.url == **url)
+    }
+
+    fn number(&self, rule: &FontFace) -> u32 {
+        let Some(own) = self.of_rule(rule) else { return 0 };
+        self.here.iter().find(|h| h.1.url == own.url).map_or(0, |h| *h.0)
+    }
+
+    fn keep(&mut self, number: u32, face: &FontFace, data: Vec<u8>) -> bool {
+        // The rest is checked when it is shown.
+        let is_font = matches!(data.get(..4), Some(b"\0\x01\0\0" | b"OTTO" | b"true" | b"ttcf"));
+        let bytes: usize = self.here.values().map(|h| h.data.len()).sum();
+        if !is_font || self.here.len() >= MAX_FACES || bytes.saturating_add(data.len()) > MAX_BYTES {
+            return false;
+        }
+        // Another one for each font of the process: contexts outlive documents.
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let url = format!("{SCHEME}{}", LAST.fetch_add(1, Ordering::Relaxed));
+        // As it will be found among the rules.
+        let Some(face) = first_face(&rule(face, &url), None) else { return false };
+        self.here.insert(number, Own { face, url, data: Arc::new(data) });
+        true
+    }
+
+    fn write(&mut self) {
+        self.sheet = self.shown.iter().filter_map(|n| self.here.get(n)).map(|own| rule(&own.face, &own.url)).collect();
+        self.changed = true;
+    }
+}
+
+/// Only the first rule: a page can close it and begin another one.
+fn first_face(css: &str, base_url: Option<Url>) -> Option<FontFace> {
+    let sheet = Stylesheet::parse(css, &SheetOptions { base_url, quirks: false });
+    sheet.font_faces().next().cloned()
+}
+
+/// What script has said, as a rule.
+fn read(text: &FontText, base: &Url) -> Option<FontFace> {
+    let css = format!(
+        "@font-face{{font-family:x;src:{};font-style:{};font-weight:{};font-stretch:{};unicode-range:{};font-display:{}}}",
+        text.source, text.style, text.weight, text.stretch, text.unicode_range, text.display
+    );
+    let mut face = first_face(&css, Some(base.clone()))?;
+    let family = text.family.trim();
+    let bare = ['"', '\''].iter().find_map(|q| family.strip_prefix(*q)?.strip_suffix(*q));
+    face.family = bare.unwrap_or(family).trim().into();
+    (!face.family.is_empty()).then_some(face)
+}
+
+fn rule(face: &FontFace, url: &str) -> String {
+    let mut out = String::from("@font-face{font-family:\"");
+    for c in face.family.chars() {
+        match c {
+            '"' | '\\' => out.extend(['\\', c]),
+            c if c.is_control() => drop(write!(out, "\\{:x} ", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    let (low, high) = face.weight;
+    let (narrow, wide) = face.stretch;
+    let _ = write!(out, "\";src:url(\"{url}\");font-weight:{low} {high};font-stretch:{}% {}%", narrow * 100.0, wide * 100.0);
+    if let Some(style) = &face.style {
+        let _ = write!(out, ";font-style:{}", word(style));
+    }
+    for (i, (from, to)) in face.unicode_range.iter().enumerate() {
+        let _ = write!(out, "{}U+{from:x}-{to:x}", if i == 0 { ";unicode-range:" } else { "," });
+    }
+    out.push('}');
+    out
+}
+
+fn word(style: &FontStyle) -> &'static str {
+    match style {
+        FontStyle::Normal => "normal",
+        FontStyle::Italic => "italic",
+        FontStyle::Oblique => "oblique",
+    }
+}
+
+/// The job for a font of script, from its first usable source from `from` on.
+fn job_of(number: u32, face: &FontFace, from: usize, opts: &LoadOptions) -> Option<(Asset, Job)> {
+    let (asset, job) = font_job(std::slice::from_ref(face), 0, from, opts)?;
+    let Asset::Font { source, .. } = asset else { return None };
+    Some((Asset::ScriptFont { number, source }, job))
+}
+
+impl Services {
+    fn font_origin(&self) -> String {
+        self.page.security.url().origin().ascii_serialization()
+    }
+
+    /// Whether web fonts are loaded at all.
+    pub fn loads_fonts(&self) -> bool {
+        self.pictures.loader.as_ref().is_some_and(|l| l.opts.load_fonts)
+    }
+
+    /// For [`FontOrder::Load`](lean_js::FontOrder::Load). With `waits`, the font is fetched at
+    /// once; else it is `None`, and there is a job for the session.
+    pub fn load_script_font(&mut self, doc: &Document, number: u32, text: &FontText, data: Option<Vec<u8>>, waits: bool) -> Option<bool> {
+        let opts = self.pictures.loader.as_ref().map(|l| l.opts.clone()).unwrap_or_default();
+        if number == 0 || self.script_fonts.here.contains_key(&number) || self.script_fonts.flying.len() >= MAX_FACES {
+            return Some(false);
+        }
+        let Some(data) = data else {
+            let base = self.page.security.base(doc);
+            let Some(face) = read(text, &base).filter(|_| self.loads_fonts()) else { return Some(false) };
+            if waits {
+                return Some(self.fetch_script_font(number, &face, &opts));
+            }
+            let Some(job) = job_of(number, &face, 0, &opts) else { return Some(false) };
+            self.script_fonts.jobs.push(job);
+            self.script_fonts.flying.insert(number, face);
+            return None;
+        };
+        let text = FontText { source: "local(x)".into(), ..text.clone() };
+        let face = read(&text, self.page.security.url()).filter(|_| data.len() <= opts.max_font_bytes);
+        let Some(face) = face else { return Some(false) };
+        Some(unpack_font(data).is_ok_and(|data| self.script_fonts.keep(number, &face, data)))
+    }
+
+    fn fetch_script_font(&mut self, number: u32, face: &FontFace, opts: &LoadOptions) -> bool {
+        let Some(loader) = &self.pictures.loader else { return false };
+        let mut from = 0;
+        while let Some((Asset::ScriptFont { source, .. }, mut job)) = job_of(number, face, from, opts) {
+            job.timeout = job.timeout.min(DRAW_WAIT);
+            let fetched = fetch_one(&loader.client, &self.page.security, &job, &loader.budget).and_then(body_of);
+            if let Some(data) = fetched.ok().and_then(|b| unpack_font(b.bytes).ok()) {
+                if self.script_fonts.keep(number, face, data) {
+                    return true;
+                }
+            }
+            from = source + 1;
+        }
+        false
+    }
+
+    /// What the session has fetched, unpacked. It has an answer for script or the job for the
+    /// next source after that.
+    pub fn script_font_arrived(&mut self, number: u32, source: usize, data: Option<Vec<u8>>, opts: &LoadOptions) {
+        let own = &mut self.script_fonts;
+        let Some(face) = own.flying.get(&number).cloned() else { return };
+        let done = data.is_some_and(|data| own.keep(number, &face, data));
+        if let Some(next) = job_of(number, &face, source + 1, opts).filter(|_| !done) {
+            return own.jobs.push(next);
+        }
+        own.flying.remove(&number);
+        own.answers.push((number, done));
+    }
+
+    /// Text may use the font from now on, in `fonts` at once.
+    pub fn show_script_font(&mut self, number: u32, fonts: &FontContext) -> bool {
+        let origin = self.font_origin();
+        let own = &mut self.script_fonts;
+        let Some(font) = own.here.get(&number).filter(|_| !own.shown.contains(&number)) else { return false };
+        fonts::register(fonts, &origin, &font.face, &font.url, font.data.to_vec());
+        own.shown.push(number);
+        own.write();
+        // The sheets are collected again, as if one had arrived.
+        self.arrivals += 1;
+        true
+    }
+
+    /// Not any more. It can be shown again.
+    pub fn hide_script_font(&mut self, number: u32, fonts: &FontContext) -> bool {
+        let own = &mut self.script_fonts;
+        let Some(at) = own.shown.iter().position(|n| *n == number) else { return false };
+        own.shown.remove(at);
+        if let Some(font) = own.here.get(&number) {
+            fonts::unregister(fonts, &font.face, &font.url);
+        }
+        own.write();
+        self.arrivals += 1;
+        true
+    }
+
+    /// The faces of `rules` that a text needs, and whether they are in `fonts`.
+    pub fn found_fonts(&self, rules: &[FontFace], fonts: Option<&FontContext>, font: &CanvasFont, text: &str) -> Vec<FoundFont> {
+        let origin = self.font_origin();
+        let found = fonts::needed_by(rules, font, text).into_iter().filter_map(|i| rules.get(i));
+        found
+            .map(|face| FoundFont {
+                number: self.script_fonts.number(face),
+                here: fonts.is_some_and(|f| fonts::is_here(f, &origin, face)),
+                family: face.family.to_string(),
+                style: face.style.as_ref().map_or("normal", word),
+                weight: face.weight,
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(family: &str, source: &str, range: &str) -> FontText {
+        let word = |s: &str| s.to_owned();
+        FontText {
+            family: word(family),
+            source: word(source),
+            style: word("italic"),
+            weight: word("300 700"),
+            stretch: word("normal"),
+            unicode_range: word(range),
+            display: word("auto"),
+        }
+    }
+
+    #[test]
+    fn what_script_says_is_one_rule() {
+        let base = Url::parse("https://a.test/b/").unwrap();
+        let face = read(&text("'A \"b\\'", "url(c.woff2) format('woff2')", "U+41-5a, U+61"), &base).unwrap();
+        assert_eq!(&*face.family, "A \"b\\");
+        assert_eq!((face.weight, face.unicode_range.len()), ((300, 700), 2));
+        assert!(matches!(&face.sources[..], [FontSource::Url { url, .. }] if &**url == "https://a.test/b/c.woff2"));
+        // It is the same after the way through the sheet.
+        let again = first_face(&rule(&face, "leanium-font:1"), None).unwrap();
+        assert_eq!((&again.family, again.weight, &again.unicode_range, again.stretch), (&face.family, face.weight, &face.unicode_range, face.stretch));
+        assert_eq!(again.style, face.style);
+        // Nothing else gets into it.
+        let evil = "url(a)} * { color: red } @font-face { font-family: z; src: url(b)";
+        let face = read(&text("x", evil, "U+41"), &base).unwrap();
+        assert_eq!((&*face.family, face.sources.len()), ("x", 1));
+    }
+}
