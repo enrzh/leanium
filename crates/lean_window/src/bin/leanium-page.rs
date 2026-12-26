@@ -25,7 +25,7 @@ use lean_ipc::favor::{Favor, Marks, Saved, MAX_SAVED};
 use lean_ipc::icon::{self, Icon};
 use lean_ipc::scene::{self, Head, News, Pixels, MAX_PIECE};
 use lean_ipc::serve::Piece;
-use lean_ipc::still::{Down, Laid, Open, Up, Window, BUILD, MAX_HEIGHT, MAX_PAGE, MAX_PAPER, MAX_WIDTH, PADS};
+use lean_ipc::still::{Down, Laid, Open, Sharp, Up, Window, BUILD, MAX_HEIGHT, MAX_PAGE, MAX_PAPER, MAX_WIDTH, PADS, SHARPS};
 use lean_ipc::want::{Got, Want};
 use lean_ipc::{Port, Receiver, SendError};
 use lean_layout::View;
@@ -530,7 +530,7 @@ fn show(open: Open, body: Supplied, port: &Port, (messages, bell): (&Messages, m
             None => None,
         };
         let message = match message {
-            Some(other) if page.awaiting && !matches!(other.1, Down::Row(..) | Down::Pad(_) | Down::Shown) => {
+            Some(other) if page.awaiting && !matches!(other.1, Down::Row(..) | Down::Pad(_) | Down::Sharp(_) | Down::Shown) => {
                 later.push_back(other);
                 continue;
             }
@@ -543,6 +543,10 @@ fn show(open: Open, body: Supplied, port: &Port, (messages, bell): (&Messages, m
             }
             Some((_, Down::Pad(index))) => {
                 page.paint_pad(index)?;
+                continue;
+            }
+            Some((_, Down::Sharp(part))) => {
+                page.paint_sharp(part)?;
                 continue;
             }
             Some((_, Down::Shown)) => page.awaiting = false,
@@ -832,6 +836,42 @@ impl Page<'_, '_> {
     fn paint_pad(&self, index: u32) -> Result<(), String> {
         let painted = self.pads.paint(&self.rasterizer, index);
         send_picture(self.port, PADS + u64::from(index), painted)
+    }
+
+    /// Paints a part of what is seen magnified and sends it. Nothing of it is kept.
+    fn paint_sharp(&self, part: Sharp) -> Result<(), String> {
+        let region = DeviceRect { x: part.at.0, y: part.at.1, width: part.size.0, height: part.size.1 };
+        let painted = match &self.laid {
+            Some(_) if part.fixed => self.pads.paint_sharp(&self.rasterizer, region, part.scale),
+            Some(laid) => self.paint_magnified(laid, region, part.scale),
+            None => None,
+        };
+        send_picture(self.port, SHARPS, painted.map(|pixels| (part.size, pixels)))
+    }
+
+    /// Paints a part of the page, which is at `region` if that is painted at `scale`.
+    fn paint_magnified(&self, laid: &Laid, region: DeviceRect, scale: f32) -> Option<Vec<u8>> {
+        let css = |px: f64| (px / f64::from(scale)) as f32;
+        let area = Rect::new(css(region.x.into()), css(region.y.into()), css(region.width.into()), css(region.height.into()));
+        // Of a frame of another site the browser only has the picture that is there.
+        let far = |f: &lean_ipc::far_frame::Place| {
+            let [x, y, width, height] = f.clip;
+            !f.fixed && x < area.right() && x + width > area.x && y < area.bottom() && y + height > area.y
+        };
+        if self.session.far_frames().iter().any(far) {
+            return None;
+        }
+        let view = View { viewport: self.pads.window(), clip: area, fixed: self.session.fills_screen() };
+        let (list, assets) = self.session.paint(|result, fonts, images| {
+            let mut list = self.pads.without(result, fonts, &view);
+            self.session.nest_frames(&mut list);
+            let assets = RasterAssets::new(&list, fonts, images);
+            (list, assets)
+        })?;
+        let [_, r, g, b] = laid.background.to_be_bytes();
+        let own = DeviceRect { x: 0, y: 0, ..region };
+        let pixmap = self.rasterizer.render_region(&list, &assets, scale, Color::rgb(r, g, b), own).ok()?;
+        Some(pixmap.data().to_vec())
     }
 }
 

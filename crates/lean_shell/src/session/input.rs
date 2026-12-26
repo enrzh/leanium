@@ -189,6 +189,8 @@ pub(super) struct Input {
     wheeled: Option<Wheeled>,
     /// The pointer is over an element that can be scrolled.
     pub(super) over_scroller: bool,
+    /// `touch-action` there forbids to magnify the page.
+    pub(super) no_pinch: bool,
     /// Bytes of the edited text that an input method is still working on.
     pub(super) composing: Option<std::ops::Range<usize>>,
     /// Controls that match `:user-valid` or `:user-invalid`, and maybe some
@@ -487,8 +489,9 @@ impl PageSession<'_> {
         }
         // In a frame, the wheel may be for that.
         let over = hit.is_some_and(|h| h.scroll_node.is_some() || self.frame(h.node).is_some());
-        if over != self.input.over_scroller {
-            self.input.over_scroller = over;
+        let no_pinch = hit.is_some_and(|h| !self.may_pinch(h.node));
+        if (over, no_pinch) != (self.input.over_scroller, self.input.no_pinch) {
+            (self.input.over_scroller, self.input.no_pinch) = (over, no_pinch);
             self.update_listens();
         }
         let crossed = self.hover(hit);
@@ -706,6 +709,12 @@ impl PageSession<'_> {
             _ => true,
         };
         if go {
+            if mods.ctrl {
+                // Two fingers magnify the page, and never what is in it. What is around a
+                // frame has asked it only because it might want them.
+                self.leave_pinch(delta);
+                return;
+            }
             // Without a wait the browser has scrolled the page already.
             let inside = self.listens.blocking_wheel
                 && target.is_some_and(|t| self.engine.doc(|d| connected(d, t)) && self.wheel_inside(t, delta, now));

@@ -85,6 +85,10 @@ pub enum Act {
     /// The key that pastes went down, and the clipboard has markup as well. Both together are
     /// at most [`MAX_PASTE`] long.
     Paste { key: Key, mods: u8, text: String, html: String },
+    /// How the user sees the page: how much larger, and where in its window that starts.
+    Look { scale: f32, left: f32, top: f32 },
+    /// Which block is here in the window: [`Tell::Block`].
+    Block(f32, f32),
 }
 
 /// What a page wants, or says.
@@ -156,6 +160,8 @@ pub enum Tell {
     LoginField(Option<Field>),
     /// The words of the field that the user has just edited, or that they are others now.
     Words(Option<Words>),
+    /// The answer to [`Act::Block`]: where that is in the window.
+    Block(Option<Area>),
 }
 
 /// A field that a saved login could go into.
@@ -306,6 +312,15 @@ impl Act {
                 // A part of it would be something else.
                 to.text(if html.len() <= MAX_PASTE - text.len() { html.as_str() } else { "" });
             }
+            Act::Look { scale, left, top } => {
+                to.u8(45);
+                to.f32(*scale);
+                point(to, (*left, *top));
+            }
+            Act::Block(x, y) => {
+                to.u8(46);
+                point(to, (*x, *y));
+            }
         }
     }
 
@@ -344,6 +359,14 @@ impl Act {
                 let (mods, words) = (from.u8()?, text(from, MAX_PASTE)?);
                 let html = text(from, MAX_PASTE - words.len())?;
                 Act::Paste { key, mods, text: words, html }
+            }
+            45 => {
+                let (scale, (left, top)) = (from.f32()?, read_point(from)?);
+                Act::Look { scale, left, top }
+            }
+            46 => {
+                let (x, y) = read_point(from)?;
+                Act::Block(x, y)
             }
             _ => return Err(Fault::Value("act")),
         })
@@ -459,6 +482,10 @@ impl Tell {
                 to.u8(40);
                 to.option(words.as_ref(), |to, w| w.write(to));
             }
+            Tell::Block(area) => {
+                to.u8(45);
+                to.option(area.as_ref(), area_out);
+            }
         }
     }
 
@@ -515,6 +542,7 @@ impl Tell {
             15 => Tell::Login { name: text(from, MAX_NAME)?, password: secret(from)? },
             16 => Tell::LoginField(from.option(|from| Ok(Field { number: from.u32()?, area: area_in(from)?, fixed: from.bool()?, led: from.bool()? }))?),
             40 => Tell::Words(from.option(Words::read)?),
+            45 => Tell::Block(from.option(area_in)?),
             _ => return Err(Fault::Value("what a page tells")),
         })
     }

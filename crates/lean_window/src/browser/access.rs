@@ -97,6 +97,8 @@ struct Below {
     /// How far it is scrolled (CSS px of the page), and device pixels for each of them.
     scroll: (f32, f32),
     density: f32,
+    /// What is not seen of its window at the left and the top, as it is magnified.
+    aside: (f32, f32),
 }
 
 /// All that is in the window at a moment.
@@ -115,7 +117,7 @@ pub struct Reading {
 
 impl PartialEq for Reading {
     fn eq(&self, other: &Reading) -> bool {
-        let below = |r: &Reading| r.page.as_ref().map(|b| (b.page, b.number, b.scroll, b.density));
+        let below = |r: &Reading| r.page.as_ref().map(|b| (b.page, b.number, b.scroll, b.density, b.aside));
         self.focus == other.focus && self.scale == other.scale && self.top == other.top && below(self) == below(other) && self.parts == other.parts
     }
 }
@@ -272,9 +274,10 @@ impl Browser {
         if let Some(at) = self.open_list().and_then(|list| self.read_list(&mut p, list, w)) {
             focus = Some(at);
         }
+        let look = self.look();
         let page = self.shown().and_then(|s| {
             let (page, tree) = self.access.tree.as_ref().filter(|t| t.0 == s.page.id && !t.1.nodes.is_empty())?;
-            Some(Below { page: *page, number: self.access.count, tree: tree.clone(), scroll: s.scroll.offset(), density: zoom::density(s) })
+            Some(Below { page: *page, number: self.access.count, tree: tree.clone(), scroll: s.scroll.offset(), density: zoom::density(s) * look.scale, aside: (look.left, look.top) })
         });
         let in_page = page.as_ref().and_then(|b| b.tree.focus.or(b.tree.nodes.first().map(|n| n.id)));
         let focus = focus.or(in_page.map(|id| PAGE | u64::from(id))).unwrap_or(WINDOW);
@@ -751,6 +754,7 @@ mod for_system {
                 let nodes = &b.tree.nodes;
                 for (own, list) in nodes.iter().zip(children(nodes, PAGE)) {
                     let (dx, dy) = if own.is(state::FIXED) { (0.0, 0.0) } else { b.scroll };
+                    let (dx, dy) = (dx + b.aside.0, dy + b.aside.1);
                     let [x, y, w, h] = own.area;
                     let area = [(x - dx) * b.density, (y - dy) * b.density + self.top, w * b.density, h * b.density];
                     out.push((NodeId(PAGE | u64::from(own.id)), node(own, area, list)));

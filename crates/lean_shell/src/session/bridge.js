@@ -136,6 +136,10 @@
     return list;
   });
 
+  // How the page is seen, and `visualViewport` once that was anything but usual.
+  let look = { __proto__: null, scale: 1, left: 0, top: 0 };
+  let lens;
+
   // ----- what the browser calls -----
 
   const api = {
@@ -164,9 +168,26 @@
       pixelRatio = ratio;
       assign(window, { innerWidth: width, innerHeight: height, outerWidth: width, outerHeight: height,
         devicePixelRatio: ratio });
-      assign(window.visualViewport ?? {}, { width, height });
+      const seen = window.visualViewport ?? {};
+      assign(seen, { width: width / look.scale, height: height / look.scale });
       api.fire('resize');
+      if (seen === lens) apply(send, lens, [new Event('resize')]);
       api.asked();
+    },
+    // The user has magnified the page, or moves in it then.
+    looks(scale, left, top) {
+      if (!lens) {
+        lens = window.visualViewport;
+        if (!lens || typeof lens !== 'object') return void (lens = undefined);
+        getter(lens, 'pageLeft', () => window.scrollX + look.left);
+        getter(lens, 'pageTop', () => window.scrollY + look.top);
+      }
+      const larger = scale !== look.scale;
+      const moved = left !== look.left || top !== look.top;
+      look = { __proto__: null, scale, left, top };
+      assign(lens, { scale, offsetLeft: left, offsetTop: top, width: innerWidth / scale, height: innerHeight / scale });
+      if (larger) apply(send, lens, [new Event('resize')]);
+      if (moved) apply(send, lens, [new Event('scroll')]);
     },
     // What media queries ask for may be different.
     asked() {

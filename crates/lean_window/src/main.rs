@@ -14,11 +14,12 @@ use lean_net::{ClearWhat, Client, ClientConfig, Profile, ProfileMode};
 use lean_window::input::{Key, Mods};
 use lean_shell::session::Cursor;
 use lean_window::script::{self, Runner, Step};
+use lean_window::scroll::Phase;
 use lean_window::recover::{Saved, ARGUMENT};
 use lean_window::{offscreen, Browser, Options, Recovery};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
-use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, StartCause, TouchPhase, WindowEvent};
 use winit::event_loop::{
     ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy, OwnedDisplayHandle,
 };
@@ -432,6 +433,14 @@ struct App {
 }
 
 /// Device pixels per CSS px: the option, or else the display's factor.
+fn phase_of(phase: TouchPhase) -> Phase {
+    match phase {
+        TouchPhase::Started => Phase::Began,
+        TouchPhase::Moved => Phase::Moved,
+        TouchPhase::Ended | TouchPhase::Cancelled => Phase::Ended,
+    }
+}
+
 fn scale_of(window: &Window, forced: Option<f32>) -> f32 {
     forced.unwrap_or(window.scale_factor() as f32)
 }
@@ -896,6 +905,8 @@ impl ApplicationHandler<Wake> for App {
                 (MouseButton::Forward, ElementState::Pressed) => b.traverse(1, now),
                 _ => {}
             },
+            WindowEvent::PinchGesture { delta, phase, .. } => b.pinch(delta as f32, phase_of(phase), now),
+            WindowEvent::DoubleTapGesture { .. } => b.smart_zoom(now),
             WindowEvent::MouseWheel { delta, .. } => match delta {
                 // The system sends the momentum of a trackpad as more events.
                 MouseScrollDelta::PixelDelta(p) => {

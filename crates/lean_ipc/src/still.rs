@@ -14,6 +14,8 @@
 //!   Shown --------------------------->   the next Laid may come
 //!   Row  ---- about row + 1 --------->
 //!            <------------------------   Head, Piece ... | Nothing
+//!   Sharp --- about SHARPS ---------->   while the user has magnified the page
+//!            <------------------------   Head, Piece ... | Nothing
 //!   Resize -- about its number ------>
 //!            <------------------------   Laid ..., Done about that number
 //! ```
@@ -38,7 +40,7 @@ use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 39;
+pub const BUILD: u64 = 42;
 /// Longest piece of a document.
 pub const MAX_DATA: usize = 64 << 10;
 /// Longest document of a page, as long as one that is shown in the browser itself.
@@ -53,6 +55,12 @@ pub const MAX_WIDTH: u32 = 8192;
 pub const MAX_HEIGHT: u32 = 1 << 24;
 /// The numbers of answers to [`Down::Pad`] begin here, after those of all rows.
 pub const PADS: u64 = 1 << 33;
+/// The number of answers to [`Down::Sharp`]. There is one at a time.
+pub const SHARPS: u64 = 1 << 34;
+/// Longest side of what that asks for, in device pixels.
+pub const MAX_SHARP: u32 = 512;
+/// Most device pixels per CSS px there: of the largest page, magnified as far as that goes.
+const MAX_SHARPNESS: f32 = 200.0;
 const MAX_URL: usize = 64 << 10;
 const MAX_TEXT: usize = 4096;
 const MAX_HEADERS: usize = 16;
@@ -107,6 +115,7 @@ const ICON: u16 = FIRST_OWN + 70;
 const ALL: u16 = FIRST_OWN + 71;
 const SEND: u16 = FIRST_OWN + 72;
 const PART: u16 = FIRST_OWN + 73;
+const SHARP: u16 = FIRST_OWN + 74;
 
 // What the browser does for a page aside from showing it, both ways the same:
 // 64 to 95, and from 96 the numbers of `media` as they are.
@@ -147,6 +156,37 @@ impl Window {
         } else {
             Err(Fault::Value("window"))
         }
+    }
+}
+
+/// A part of the page as it is painted at another scale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sharp {
+    /// It is of what does not scroll, and has its place in the window.
+    pub fixed: bool,
+    /// Device pixels per CSS px.
+    pub scale: f32,
+    /// Its corner in such pixels.
+    pub at: (i32, i32),
+    /// Its size, up to [`MAX_SHARP`].
+    pub size: (u32, u32),
+}
+
+impl Sharp {
+    fn write(&self, to: &mut Writer) {
+        to.bool(self.fixed);
+        to.f32(self.scale);
+        to.i32(self.at.0);
+        to.i32(self.at.1);
+        to.u32(self.size.0);
+        to.u32(self.size.1);
+    }
+
+    fn read(from: &mut Reader<'_>) -> Result<Sharp, Fault> {
+        let s = Sharp { fixed: from.bool()?, scale: from.f32()?, at: (from.i32()?, from.i32()?), size: (from.u32()?, from.u32()?) };
+        let sides = 1..=MAX_SHARP;
+        let sound = (0.0625..=MAX_SHARPNESS).contains(&s.scale) && s.at.0 >= 0 && s.at.1 >= 0;
+        if sound && sides.contains(&s.size.0) && sides.contains(&s.size.1) { Ok(s) } else { Err(Fault::Value("part to paint")) }
     }
 }
 
@@ -193,6 +233,8 @@ pub enum Down {
     Row(u32, Option<u64>),
     /// Paint this one of [`Laid::pads`]; `about` is [`PADS`] and the index.
     Pad(u32),
+    /// Paint this part of the page; `about` is [`SHARPS`].
+    Sharp(Sharp),
     /// The window has another size.
     Resize(Window),
     /// The last [`Up::Laid`] is taken in.
@@ -265,6 +307,7 @@ impl Message for Down {
             Down::Send { .. } => SEND,
             Down::Row(..) => ROW,
             Down::Pad(_) => PAD,
+            Down::Sharp(_) => SHARP,
             Down::Resize(_) => RESIZE,
             Down::Shown => SHOWN,
             Down::Act(_) => ACT,
@@ -324,6 +367,7 @@ impl Message for Down {
                 to.option(*look, Writer::u64);
             }
             Down::Pad(at) => to.u32(*at),
+            Down::Sharp(part) => part.write(to),
             Down::Resize(window) => window.write(to),
             Down::Shown | Down::Done | Down::Bye => {}
             Down::Act(act) => act.write(to),
@@ -356,6 +400,7 @@ impl Message for Down {
             SEND => Some(Rule::bulk(8)),
             ROW => Some(Rule::urgent(13)),
             PAD => Some(Rule::urgent(4)),
+            SHARP => Some(Rule::urgent(21)),
             RESIZE => Some(Rule::urgent(12)),
             SHOWN => Some(Rule::urgent(0)),
             ACT => Some(Rule::urgent(Act::MAX)),
@@ -406,6 +451,7 @@ impl Message for Down {
             ALL => from.option(|from| text(from, MAX_REASON, "reason")).map(Down::All),
             ROW => Ok(Down::Row(from.u32()?, from.option(|from| from.u64())?)),
             PAD => from.u32().map(Down::Pad),
+            SHARP => Sharp::read(from).map(Down::Sharp),
             RESIZE => Window::read(from).map(Down::Resize),
             SHOWN => Ok(Down::Shown),
             ACT => Act::read(from).map(Down::Act),

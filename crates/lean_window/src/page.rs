@@ -33,7 +33,7 @@ use lean_mem::MemoryPressure;
 use lean_net::{CancelHandle, Client};
 use lean_sys::{current_job, Job};
 use lean_layout::{Apart, Moving, StickyBox, View};
-use lean_paint::{DisplayList, RasterAssets, Rect};
+use lean_paint::{DeviceRect, DisplayList, RasterAssets, Rect};
 use lean_shell::session::{
     Arrived, Cancel, Command, FormValue, Hold, MouseKind, Navigation, Overlay, PageSession, Reply, SessionMemory, SessionOptions, Update,
 };
@@ -49,7 +49,7 @@ use crate::moving;
 use crate::settings::Store;
 use crate::scene::{row_area, Band, Geometry, MovingLayer, Scene};
 use crate::threads::{Fonts, Threads};
-use crate::tiles::TILE;
+use crate::tiles::{Tile, TileKey, TILE};
 
 mod ahead;
 mod flows;
@@ -188,6 +188,8 @@ pub enum PageEvent {
     Overlay(Overlay),
     /// A script waits for the user, see [`PageHandle::answer`].
     Dialog(Box<Question>),
+    /// A part that [`PageHandle::want_sharp`] has asked for, or that the page cannot paint it.
+    Sharp(TileKey, Option<Tile>),
     /// Something for the browser to do, and the number of the command it
     /// answers.
     Update(u64, Update),
@@ -205,6 +207,19 @@ pub enum PageEvent {
     /// Answer to [`PageHandle::part`]: what keeps the page from being dropped,
     /// and what the user has entered.
     Parting(Option<Hold>, Vec<FormValue>),
+}
+
+/// A part of a page that is painted at another scale, for a page in a process of its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sharp {
+    /// Names the result.
+    pub key: TileKey,
+    /// It is of what does not scroll.
+    pub fixed: bool,
+    /// Device pixels per CSS px.
+    pub scale: f32,
+    /// Where it is, in such pixels: on the page, or in its window if it is `fixed`.
+    pub region: DeviceRect,
 }
 
 /// Receives events of all pages.
@@ -237,6 +252,8 @@ struct State {
     news: bool,
     /// Rows that the window needs of a layout.
     wanted: (u64, Vec<u32>),
+    /// The same for parts at another scale.
+    sharp: (u64, VecDeque<Sharp>),
 }
 
 #[derive(Default)]
@@ -373,7 +390,10 @@ impl PageHandle {
 
     /// Tells the page whether its tab is active.
     pub fn set_visible(&self, visible: bool) {
-        self.mailbox.lock().wanted.1.clear();
+        let mut s = self.mailbox.lock();
+        s.wanted.1.clear();
+        s.sharp.1.clear();
+        drop(s);
         self.send(Command::Visible(visible));
     }
 
@@ -387,7 +407,7 @@ impl PageHandle {
     /// happen on it for a while.
     pub fn quiet(&self) -> bool {
         let s = self.mailbox.lock();
-        s.quiet && !s.news && s.requests.is_empty() && s.wanted.1.is_empty()
+        s.quiet && !s.news && s.requests.is_empty() && s.wanted.1.is_empty() && s.sharp.1.is_empty()
     }
 
     /// Tells the page which layout is on screen.
@@ -417,6 +437,16 @@ impl PageHandle {
         let work = !rows.is_empty();
         s.wanted = (layout, rows);
         drop(s);
+        if work {
+            self.mailbox.wake.notify_one();
+        }
+    }
+
+    /// Replaces the list of parts to paint at another scale. Each comes as a
+    /// [`PageEvent::Sharp`].
+    pub fn want_sharp(&self, layout: u64, parts: Vec<Sharp>) {
+        let work = !parts.is_empty();
+        self.mailbox.lock().sharp = (layout, parts.into());
         if work {
             self.mailbox.wake.notify_one();
         }

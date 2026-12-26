@@ -111,6 +111,19 @@ impl Tile {
         }
     }
 
+    /// Of premultiplied pixels. `None` if they are not as many as that.
+    pub fn of(rgba: &[u8], width: u32, height: u32) -> Option<Tile> {
+        let data = rgba.as_chunks::<4>().0;
+        let first = *data.first()?;
+        if data.len() as u64 != u64::from(width) * u64::from(height) || !rgba.len().is_multiple_of(4) {
+            return None;
+        }
+        let [r, g, b, a] = first;
+        let solid = data.iter().all(|p| *p == first);
+        let pixels = if solid { Pixels::Solid(u32::from_be_bytes([a, r, g, b])) } else { Pixels::Bitmap(to_argb(rgba)) };
+        Some(Tile { width, height, pixels, dense: false, id: new_id() })
+    }
+
     /// Heap bytes.
     pub fn bytes(&self) -> usize {
         match &self.pixels {

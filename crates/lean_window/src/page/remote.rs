@@ -82,7 +82,7 @@ use lean_ipc::favor::Favor;
 use lean_ipc::control::{greet_while, Control, FromBrowser, FromHelper, Role, Sent, Welcome, PROTOCOL};
 use lean_ipc::helper::Helper;
 use lean_ipc::scene::{self, News, Painting, Pixels};
-use lean_ipc::still::{Down, Laid, Open, Up, Window, BUILD, MAX_DATA, PADS};
+use lean_ipc::still::{Down, Laid, Open, Up, Window, BUILD, MAX_DATA, PADS, SHARPS};
 use lean_ipc::{Port, Receiver, SendError};
 use lean_paint::{FontContext, ImageStore, Sampling};
 
@@ -583,6 +583,19 @@ impl Process {
         }
     }
 
+    /// The same for a part at another scale. The first `None` if a newer layout is there, the
+    /// second if the page cannot paint it.
+    fn sharp(&mut self, part: lean_ipc::still::Sharp) -> Result<Option<Option<Vec<u8>>>, String> {
+        if self.order.is_old() {
+            return Ok(None);
+        }
+        let answer = self.picture(SHARPS, Down::Sharp(part), part.size, None)?;
+        Ok((!self.order.is_old()).then_some(match answer {
+            Some(Answer::Pixels(rgba)) => Some(rgba),
+            _ => None,
+        }))
+    }
+
     /// Asks for a picture and waits for it.
     fn picture(&mut self, about: u64, ask: Down, size: (u32, u32), row: Option<u32>) -> Result<Option<Answer>, String> {
         let known = matches!(ask, Down::Row(_, Some(_)));
@@ -791,6 +804,15 @@ impl Remote<'_> {
         Ok(true)
     }
 
+    /// Has a part of the page painted at another scale, and hands it to the window.
+    fn sharpen(&mut self, part: &Sharp, post: &Post) -> Result<(), String> {
+        let (r, size) = (part.region, (part.region.width, part.region.height));
+        let asked = lean_ipc::still::Sharp { fixed: part.fixed, scale: part.scale, at: (r.x, r.y), size };
+        let Some(rgba) = self.process.sharp(asked)? else { return Ok(()) };
+        post.send(PageEvent::Sharp(part.key, rgba.and_then(|rgba| Tile::of(&rgba, size.0, size.1))));
+        Ok(())
+    }
+
     /// Puts the pixels of a row into the scene.
     fn put(&mut self, scene: &Scene, row: u32, rgba: Vec<u8>, looks: Vec<u64>) -> Result<(), String> {
         if scene.keep(row, Some(&looks)) {
@@ -995,6 +1017,7 @@ impl Remote<'_> {
                 LoginField { origin, number: f.number, rect: Rect::new(x, y, width, height), fixed: f.fixed, led: f.led }
             })),
             Tell::Words(words) => Update::Words(words.map(Box::new)),
+            Tell::Block(area) => Update::Block(area.map(|[x, y, width, height]| Rect::new(x, y, width, height))),
             Tell::Contains(yes) => {
                 self.searches = self.searches.checked_sub(1)?;
                 Update::Contains(yes)
@@ -1227,7 +1250,7 @@ pub(super) fn show(
         let report = remote.as_mut().and_then(|r| r.report(post));
         let prints = remote.as_ref().and_then(|r| r.far.print_waits());
         let turns = remote.as_ref().and_then(|r| r.far.turn_waits());
-        let (request, rows, ahead) = {
+        let (request, rows, sharp, ahead) = {
             let mut s = mailbox.lock();
             if s.quit {
                 return Ok(());
@@ -1244,7 +1267,7 @@ pub(super) fn show(
             // But not what is no input: to leave, or another size.
             let ahead = held.and_then(|_| far::overtakes(&s.requests));
             let has_next = if held.is_some() { ahead.is_some() } else { !s.requests.is_empty() };
-            if !has_next && s.wanted.1.is_empty() && !s.news {
+            if !has_next && s.wanted.1.is_empty() && s.sharp.1.is_empty() && !s.news {
                 s.quiet = remote.as_ref().is_none_or(|r| r.quiet());
                 s = match held.into_iter().chain(report).chain(prints).chain(turns).min() {
                     Some(until) => mailbox.wake.wait_timeout(s, until.saturating_duration_since(now)).unwrap_or_else(|e| e.into_inner()).0,
@@ -1270,7 +1293,15 @@ pub(super) fn show(
                     s.wanted.1.clear();
                 }
             }
-            (request, rows, ahead)
+            let mut sharp = None;
+            if request.is_none() && rows.is_empty() {
+                if remote.as_ref().is_some_and(|r| s.sharp.0 == r.layout) {
+                    sharp = s.sharp.1.pop_front();
+                } else {
+                    s.sharp.1.clear();
+                }
+            }
+            (request, rows, sharp, ahead)
         };
         if let Some((number, request)) = request {
             let mut passed = false;
@@ -1326,6 +1357,10 @@ pub(super) fn show(
                 mailbox.lock().done = number;
             }
             continue;
+        }
+        // One after the other: something more important may come meanwhile.
+        if let Some(Err(why)) = sharp.and_then(|part| remote.as_mut().map(|r| r.sharpen(&part, post))) {
+            fail(&mut remote, why);
         }
         let mut any = false;
         for row in rows {
