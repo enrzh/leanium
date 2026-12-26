@@ -148,8 +148,11 @@ impl Embedding {
     pub fn made_by(self, maker: &PageSecurity, stranger: Option<&Url>) -> Embedding {
         let mut by = maker.clone();
         if let Some(url) = stranger {
+            by.party = Some(by.party().clone());
             (by.url, by.origin, by.local, by.document) = (url.clone(), Origin::opaque(), false, None);
         }
+        // It may have been made in another tab, but is on this page.
+        by.tally = self.by.tally.clone();
         let mut shown = by.twin();
         shown.confine(&self.framing.sandbox);
         shown.fullscreen.enclose(&shown.origin, (&self.by.fullscreen, &self.by.origin), &self.fullscreen);

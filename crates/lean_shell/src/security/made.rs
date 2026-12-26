@@ -122,6 +122,8 @@ impl MadePage {
     pub(crate) fn document(&self, tab: &Confinement) -> PageSecurity {
         let mut page = self.0.security.twin();
         page.confine_tab(tab);
+        // To the blocker it is a page of its maker's site, but counted by itself.
+        page.tally = Arc::new(Tally::of(page.party()));
         // Its maker was in the same tab, perhaps, and one may lead to the next for ever.
         let mut seen: Vec<Policy> = Vec::with_capacity(page.policies.len());
         for policy in std::mem::take(&mut page.policies) {

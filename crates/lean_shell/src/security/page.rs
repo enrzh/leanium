@@ -58,6 +58,9 @@ pub struct PageSecurity {
     pub(super) document: Option<u32>,
     /// What the blocker has refused on the page, with its frames and workers.
     pub(super) tally: Arc<Tally>,
+    /// Who it is to the blocker, if its own address does not say so: see
+    /// [`party`](Self::party).
+    pub(super) party: Option<Url>,
     shared: Arc<Shared>,
 }
 
@@ -143,6 +146,7 @@ impl PageSecurity {
             seen_meta: Vec::new(),
             document: None,
             tally: Arc::new(Tally::of(url)),
+            party: None,
             shared: Arc::default(),
         }
     }
@@ -257,7 +261,8 @@ impl PageSecurity {
     /// For a worker made from a `data:` URL: it has an origin of its own, which
     /// is nobody's, and the policies of the page.
     pub(crate) fn of_opaque_worker(&self) -> PageSecurity {
-        PageSecurity { origin: Origin::opaque(), document: None, url: Url::parse("data:,").unwrap_or(self.url.clone()), ..self.silent() }
+        let url = Url::parse("data:,").unwrap_or(self.url.clone());
+        PageSecurity { origin: Origin::opaque(), document: None, url, party: Some(self.party().clone()), ..self.silent() }
     }
 
     /// Has the requests of the page use the cache like this from now on.

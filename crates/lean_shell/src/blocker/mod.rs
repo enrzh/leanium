@@ -48,8 +48,9 @@ pub(crate) enum Kind {
 }
 
 /// The site that the user turns the blocker off for: the registrable domain of a page on the web,
-/// or its host if it has none.
+/// or its host if it has none. A `blob:` address is of the site of its maker.
 pub fn site_of(url: &str) -> Option<String> {
+    let url = url.strip_prefix("blob:").unwrap_or(url);
     let url = Url::parse(url).ok().filter(|u| matches!(u.scheme(), "http" | "https"))?;
     let host = url.host_str().filter(|h| !h.is_empty())?;
     Some(registrable_domain(host).unwrap_or(host).to_owned())

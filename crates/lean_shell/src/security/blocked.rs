@@ -4,6 +4,11 @@
 //! In a page process there is no table, so nothing is refused there; the browser, which makes the
 //! requests, does it with what it knows of the document. A document that a tab is led to is not
 //! asked about, wherever that comes from.
+//!
+//! What has no address of the web counts as the document that has made it: `about:blank`,
+//! `srcdoc`, `blob:` and workers from `data:`. Else all that a page asks for from there would be
+//! of a third party, its own files too, and rules for its site would not hold. A document at a
+//! `data:` address is nobody's.
 
 use lean_ipc::want::Want;
 use lean_net::Profile;
@@ -34,10 +39,16 @@ impl Destination {
 }
 
 impl PageSecurity {
+    /// The address of the document that makes the requests, as the rules see it. What is in a
+    /// document, or was made by it, has the address of that as `url` already.
+    pub(super) fn party(&self) -> &Url {
+        self.party.as_ref().unwrap_or(&self.url)
+    }
+
     /// Whether a rule refuses a request of this document. Nobody is told.
     pub(super) fn is_blocked(&self, profile: &Profile, url: &Url, kind: Kind) -> bool {
         matches!(url.scheme(), "http" | "https" | "ws" | "wss")
-            && Blocker::working(profile).is_some_and(|b| b.refuses(&self.tally, &self.url, url, kind))
+            && Blocker::working(profile).is_some_and(|b| b.refuses(&self.tally, self.party(), url, kind))
     }
 
     /// The same for a request that is about to be made: it is counted for the page.
@@ -51,10 +62,10 @@ impl PageSecurity {
 
     /// See [`Blocker::hide`].
     pub(crate) fn hiding(&self, blocker: &Blocker, first: bool, names: &[u32]) -> Option<String> {
-        if !matches!(self.url.scheme(), "http" | "https") {
+        if !matches!(self.party().scheme(), "http" | "https") {
             return None;
         }
-        blocker.hide(&self.tally, &self.url, first, names)
+        blocker.hide(&self.tally, self.party(), first, names)
     }
 
     /// The same in a page process. `None` if nothing is hidden, or nobody knows.
@@ -126,5 +137,52 @@ mod tests {
         assert!(!inner.is_blocked(&profile, &ad, Kind::Image) && blocker.is_off_for("https://www.a.test/x"));
         let free = PageSecurity::new(&url("https://free.test/"), &[], None);
         assert!(!free.is_blocked(&profile, &ad, Kind::Script));
+    }
+
+    #[test]
+    fn what_a_document_has_made_counts_as_that() {
+        let profile = Profile::ephemeral();
+        let url = |s: &str| Url::parse(s).unwrap();
+        let blocker = Blocker::of(&profile);
+        let mut b = blocker::Builder::default();
+        b.add("/file.$third-party\n/own.$domain=b.test\nb.test##.ad");
+        blocker.begin();
+        blocker.set(b.build().map(Arc::new), 1);
+        let page = PageSecurity::new(&url("https://a.test/"), &[], None);
+        let maker = Embedding::new(&page, None).document(&url("https://b.test/"), &[], None);
+        // Its own files are its own, those of the page around it are not, and rules for it hold.
+        let is_maker = |doc: &PageSecurity| {
+            let refused = |at: &str| doc.is_blocked(&profile, &url(at), Kind::Image);
+            !refused("https://b.test/file.png") && refused("https://a.test/file.png") && refused("https://b.test/own.png")
+        };
+        assert!(is_maker(&maker));
+        let here = Embedding::new(&maker, None);
+        let boxed = Embedding::new(&maker, Some("allow-scripts"));
+        for shown in ["about:blank", "about:srcdoc", "blob:https://b.test/1"] {
+            for frame in [&here, &boxed] {
+                let doc = frame.inline(url(shown), url("https://b.test/"));
+                assert!(is_maker(&doc), "{shown}");
+                assert!(doc.hiding(&blocker, true, &[]).is_some_and(|s| s.contains(".ad")), "{shown}");
+                assert!(Arc::ptr_eq(&doc.tally, &page.tally), "{shown}");
+            }
+        }
+        // In a frame of somebody else: still its maker, but on that page.
+        let blob = url("blob:https://b.test/1");
+        let other = PageSecurity::new(&url("https://c.test/"), &[], None);
+        for stranger in [None, Some(&blob)] {
+            let doc = Embedding::new(&other, None).made_by(&maker, stranger).inline(blob.clone(), blob.clone());
+            assert!(is_maker(&doc) && Arc::ptr_eq(&doc.tally, &other.tally));
+        }
+        // In a tab it is a page of that site, with a count of its own.
+        let made = crate::security::made::MadePage::new(&maker, &blob, "text/html", Vec::new()).unwrap();
+        let doc = made.document(&Default::default());
+        assert!(is_maker(&doc) && !Arc::ptr_eq(&doc.tally, &page.tally) && blocker.may_hide(&doc.tally));
+        blocker.leave_alone(["b.test".to_owned()]);
+        assert!(blocker.is_off_for(blob.as_str()) && !doc.is_blocked(&profile, &url("https://a.test/file.png"), Kind::Image));
+        assert!(is_maker(&maker), "the page at the top decides");
+        // A worker from a data: address, but not such a document.
+        assert!(is_maker(&maker.of_opaque_worker()));
+        let data = Embedding::new(&maker, None).document(&url("data:text/html,x"), &[], None);
+        assert!(data.is_blocked(&profile, &url("https://b.test/file.png"), Kind::Image));
     }
 }
