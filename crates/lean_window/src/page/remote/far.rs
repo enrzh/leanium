@@ -51,10 +51,11 @@ mod nest;
 mod past;
 mod print;
 mod screen;
+mod turns;
 
-/// Most processes for frames of one page, and of all pages.
-const MAX_SITES: usize = 16;
-const MAX_PROCESSES: usize = 32;
+/// Most processes for frames of one page, and of all pages. See `turns` for what is above.
+const MAX_SITES: usize = 12;
+const MAX_PROCESSES: usize = 24;
 /// Most bytes of the pictures of all far frames of a page.
 const MAX_PICTURES: usize = 256 << 20;
 /// What a document counts until it has ended: what waits of it between the server and the
@@ -188,7 +189,8 @@ fn make_room<T>(all: &mut Vec<T>, of: impl Fn(&T) -> &To, to: &To) -> bool {
     !matches!(to, To::New(..)) || new < MAX_FRAMES
 }
 
-/// A process for the frames of one site. One whose origin is like no other has it alone.
+/// A process for the frames of one site. Those that a sandbox gives an origin like no other
+/// are in another one than the rest of the site.
 struct Site {
     number: u32,
     documents: Arc<Documents>,
@@ -245,6 +247,8 @@ struct Frame {
     open: bool,
     /// Nothing can be shown.
     failed: bool,
+    /// There is no process for it yet, see `turns`.
+    waits: bool,
     /// The origin of its document, empty for one like no other, and its number in
     /// the process.
     origin: String,
@@ -294,6 +298,12 @@ struct Frame {
 }
 
 impl Frame {
+    /// For the page it has loaded, although there is nothing.
+    fn rest(&mut self) {
+        self.loads = self.loads.saturating_add(self.state.loads).max(1);
+        self.state = State { settled: true, ..State::default() };
+    }
+
     /// Whether it is close to what the user sees.
     fn is_seen(&self) -> bool {
         self.shown && self.visible
@@ -398,6 +408,9 @@ pub(super) struct Far {
     scroll: (f32, f32),
     /// For the window.
     out: Vec<Update>,
+    /// The height of the window, and when a process had to go for another one.
+    pub(super) tall: f32,
+    parted: Option<Instant>,
     /// The number of the last picture.
     serial: u64,
     /// What is printed; and the file, or none, for the page.
@@ -419,6 +432,7 @@ impl Far {
         let dock = Arc::new(Dock { landings: Mutex::default(), last: AtomicU32::new(1), common: common.clone(), mailbox: mailbox.clone() });
         let to = dock.clone();
         process.documents.give_away(move |away| to.land(None, away));
+        turns::note(&mailbox);
         Far {
             program: program.clone(),
             instance,
@@ -449,6 +463,8 @@ impl Far {
             pointer: ((0.0, 0.0), Mods::default()),
             scroll: (0.0, 0.0),
             out: Vec::new(),
+            tall: 0.0,
+            parted: None,
             serial: 0,
             job: None,
             file: None,
@@ -531,6 +547,7 @@ impl Far {
             room: 0,
             open: false,
             failed: false,
+            waits: false,
             origin: away.origin,
             document: 0,
             loads: 0,
@@ -647,27 +664,10 @@ impl Far {
         })
     }
 
-    /// Finds a process for what a frame is to show, or starts one.
-    fn settle(&mut self, number: u32, landed: Landed, carried: Option<Taken>) {
-        // Never with another site, nor with one that a sandbox keeps apart.
-        let shares = |s: &&Site| s.documents.is_of_home(&landed.judge) && s.documents.first().may_share(&landed.judge);
-        let known = self.sites.iter().find(shares).map(|s| s.number);
-        let site = match known {
-            Some(site) => Ok(site),
-            None => self.start(landed.judge.clone()),
-        };
-        match site {
-            Ok(site) => {
-                if let Some(frame) = self.frames.get_mut(&number) {
-                    (frame.site, frame.landed, frame.carried, frame.failed) = (Some(site), Some(landed), carried, false);
-                }
-            }
-            Err(why) => self.fail(number, &why),
-        }
-    }
-
-    fn start(&mut self, judge: Judge) -> Result<u32, String> {
-        let slot = Slot::take().filter(|_| self.sites.len() < MAX_SITES).ok_or("too many processes for frames")?;
+    /// Starts a process, and returns its number. `None` if there are too many.
+    fn start(&mut self, judge: Judge) -> Result<Option<u32>, String> {
+        let slot = if self.sites.len() < MAX_SITES { Slot::take() } else { None };
+        let Some(slot) = slot else { return Ok(None) };
         self.last = self.last.saturating_add(1);
         let number = self.last;
         let documents = Arc::new(Documents::new(judge));
@@ -682,7 +682,7 @@ impl Far {
         })
         .map_err(told)?;
         self.sites.push(Site { number, documents, port: None, told: Vec::new(), process: None, _slot: None });
-        Ok(number)
+        Ok(Some(number))
     }
 
     fn find(&self, site: u32, room: u32) -> Option<u32> {
@@ -703,18 +703,25 @@ impl Far {
     /// Nothing can be shown in a frame. The page lives on, and hears that it has
     /// loaded: no more is for it to know.
     fn fail(&mut self, number: u32, why: &str) {
-        self.quit(number);
         if !self.frames.contains_key(&number) {
-            return;
+            return self.quit(number);
         }
         eprintln!("leanium-window: a frame shows nothing: {why}");
+        if let Some(frame) = self.frames.get_mut(&number) {
+            (frame.failed, frame.waits) = (true, false);
+        }
+        self.empty(number);
+    }
+
+    /// Takes a frame out of its process.
+    fn empty(&mut self, number: u32) {
+        self.quit(number);
         // Nobody gets what is still typed into it.
         self.leave(number, Some(number));
         self.close(number);
         if let Some(frame) = self.frames.get_mut(&number) {
-            frame.loads = frame.loads.saturating_add(frame.state.loads).max(1);
-            frame.state = State { settled: true, ..State::default() };
-            (frame.failed, frame.open, frame.site) = (true, false, None);
+            frame.rest();
+            (frame.open, frame.site) = (false, None);
             (frame.landed, frame.carried, frame.picture, frame.coming) = (None, None, None, None);
             frame.stream = None;
             self.changed.insert(number);
@@ -813,6 +820,7 @@ impl Far {
         if std::mem::take(&mut self.closer) {
             self.look_closer();
         }
+        self.take_turns();
         self.open_ready();
         let numbers: Vec<u32> = self.sites.iter().map(|s| s.number).collect();
         for number in numbers {
@@ -1161,6 +1169,7 @@ pub(super) fn is_copy(key: &Key, mods: Mods) -> bool {
 impl Remote<'_> {
     /// Looks after the far frames of the page.
     pub(super) fn attend(&mut self, post: &Post) {
+        self.far.tall = self.viewport.height;
         self.far.step();
         self.far.follow_found((self.viewport.width, self.viewport.height));
         if !self.far.out.is_empty() {

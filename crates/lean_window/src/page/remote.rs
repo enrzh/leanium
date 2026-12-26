@@ -1218,6 +1218,7 @@ pub(super) fn show(
         let waits = remote.as_ref().and_then(|r| r.far.waits());
         let report = remote.as_mut().and_then(|r| r.report(post));
         let prints = remote.as_ref().and_then(|r| r.far.print_waits());
+        let turns = remote.as_ref().and_then(|r| r.far.turn_waits());
         let (request, rows, ahead) = {
             let mut s = mailbox.lock();
             if s.quit {
@@ -1237,7 +1238,7 @@ pub(super) fn show(
             let has_next = if held.is_some() { ahead.is_some() } else { !s.requests.is_empty() };
             if !has_next && s.wanted.1.is_empty() && !s.news {
                 s.quiet = remote.as_ref().is_none_or(|r| r.quiet());
-                s = match held.into_iter().chain(report).chain(prints).min() {
+                s = match held.into_iter().chain(report).chain(prints).chain(turns).min() {
                     Some(until) => mailbox.wake.wait_timeout(s, until.saturating_duration_since(now)).unwrap_or_else(|e| e.into_inner()).0,
                     None => mailbox.wake.wait(s).unwrap_or_else(|e| e.into_inner()),
                 };

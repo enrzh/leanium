@@ -1171,3 +1171,80 @@ fn a_far_frame_that_was_out_of_sight_is_seen_again() {
     t.colored((20, 20), 0x00_ff00);
     t.colored((250, 150), 0xff_0000);
 }
+
+/// The processes of pages and frames that this one has.
+fn processes() -> usize {
+    let own = std::process::id().to_string();
+    let all = Command::new("/usr/bin/pgrep").args(["-P", &own, "leanium-page"]).output().unwrap();
+    String::from_utf8_lossy(&all.stdout).lines().count()
+}
+
+const BOXES: Pages = &[
+    ("/", "", "<title>-</title><iframe src='FAR/open'></iframe><script>
+        const heard = [];
+        onmessage = (e) => heard.push(`${e.origin === 'FAR' ? 'far' : e.origin} ${e.data}`);
+        const add = (path) => {
+            const f = document.createElement('iframe');
+            f.sandbox = 'allow-scripts';
+            f.src = 'FAR' + path;
+            document.body.append(f);
+        };</script>"),
+    ("/open", "", "<script>onmessage = () => {}; const c = new BroadcastChannel('c'); c.onmessage = (e) => parent.postMessage('heard ' + e.data, '*')</script>"),
+    ("/boxed", "", "<script>
+        const c = new BroadcastChannel('c'), can = [];
+        c.onmessage = (e) => parent.postMessage('heard ' + e.data, '*');
+        const may = (what, f) => { try { f(); can.push(what); } catch {} };
+        onmessage = (e) => {
+            if (typeof e.data !== 'number') return parent.postMessage('got ' + e.data + ' ' + e.origin, '*');
+            c.postMessage('cast');
+            const other = parent.frames[e.data];
+            may('document', () => other.document.title);
+            may('script', () => other.eval('1'));
+            may('storage', () => localStorage.length);
+            may('url', () => other.location.href);
+            other.postMessage('named', location.origin);
+            other.postMessage('named', 'FAR');
+            other.postMessage('any', '*');
+            parent.postMessage('can ' + can.join(), '*');
+        };</script>"),
+];
+
+#[test]
+fn sandboxed_frames_share_a_process_and_nothing_else() {
+    let mut t = Bench::open(BOXES);
+    t.steps();
+    let before = processes();
+    t.eval("add('/boxed'); add('/boxed'); 0");
+    t.until("the frames", |t| t.b.complete() && t.b.settled() && t.sent.lock().unwrap().iter().filter(|s| s.0 == "/boxed").count() == 2);
+    t.steps();
+    assert_eq!(processes(), before + 1, "not with the one that has an origin, but with each other");
+    t.eval("frames[1].postMessage(2, '*'); frames[2].postMessage(1, '*'); 0");
+    t.until("the answers", |t| t.eval("heard.length") == "4");
+    t.steps();
+    assert_eq!(t.eval("heard.sort().join('; ')"), "null can ; null can ; null got any null; null got any null");
+}
+
+const MANY: Pages = &[
+    ("/", "", "<title>-</title><body><script>
+        for (let n = 0; n < 14; n++) {
+            const f = document.createElement('iframe');
+            f.setAttribute('style', `position:absolute;left:0;top:${n * 2000}px;width:300px;height:200px`);
+            f.src = `http://s${n}.localhost:${location.port}/red`;
+            document.body.append(f);
+        }</script>"),
+    ("/red", "", "<body style='background:#f00'>"),
+];
+
+#[test]
+fn a_frame_that_the_user_looks_at_does_not_wait() {
+    // There are more sites than processes for them; the page has loaded all the same.
+    let mut t = Bench::open(MANY);
+    t.colored((250, 150), 0xff_0000);
+    for n in [13, 12, 6, 0] {
+        t.eval(&format!("scrollTo(0, {}); 0", n * 2000));
+        t.colored((250, 150), 0xff_0000);
+        assert_eq!(t.eval("scrollY"), (n * 2000).to_string());
+    }
+    // That of the page, one that may be ready for the next, and those that are ending.
+    t.until("no more processes than that", |_| processes() <= 14);
+}
