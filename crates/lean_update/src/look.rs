@@ -134,7 +134,14 @@ impl Look<'_> {
             Err(why) => return Ok(Found::Blocked(to, why.to_string())),
         };
         let disk = |e: std::io::Error| format!("The update cannot be written: {e}");
-        let Some(_lock) = room.lock().map_err(disk)? else { return Err("Another window is fetching the update".into()) };
+        let _lock = match room.lock() {
+            Ok(Some(lock)) => lock,
+            Ok(None) => return Err("Another window is fetching the update".into()),
+            Err(e) => return Ok(Found::Blocked(to, crate::place::Obstacle::from(e).to_string())),
+        };
+        if let Err(why) = App::try_room(&room) {
+            return Ok(Found::Blocked(to, why.to_string()));
+        }
         match room.state() {
             Some(State::Ready(there)) if there == to => return Ok(Found::Ready(to)),
             // The old app is still needed.
@@ -343,7 +350,10 @@ mod tests {
         let world = World::new("look-two");
         let room = world.app.room().unwrap();
         let lock = room.lock().unwrap();
+        // What the other one tries out just now.
+        std::fs::create_dir(room.dir().join("probe-a")).unwrap();
         assert!(lock.is_some() && world.look().is_err());
+        assert!(room.dir().join("probe-a").exists());
         drop(lock);
         assert_eq!(world.look(), Ok(Found::Ready(NEW)));
     }

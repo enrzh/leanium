@@ -74,7 +74,8 @@ impl App {
         matches!((there, here), (Ok(a), Ok(b)) if number_of(&a) == number_of(&b))
     }
 
-    /// Whether it can be changed for another one here. Makes the folder for that.
+    /// The folder for another one beside it, which is made if need be. Whether the app can be
+    /// changed there is seen by [`App::try_room`], with the lock of the folder.
     ///
     /// # Errors
     ///
@@ -83,11 +84,7 @@ impl App {
         if self.path.components().any(|c| c.as_os_str() == "AppTranslocation") {
             return Err(Obstacle::Moved);
         }
-        let room = Room::make(self).map_err(|e| match e.kind() {
-            io::ErrorKind::ReadOnlyFilesystem => Obstacle::Image,
-            io::ErrorKind::PermissionDenied => Obstacle::Rights,
-            _ => Obstacle::Other(e.to_string()),
-        })?;
+        let room = Room::make(self).map_err(Obstacle::from)?;
         let (own, app) = (std::fs::metadata(&room.dir), std::fs::symlink_metadata(&self.path));
         let (Ok(own), Ok(app)) = (own, app) else { return Err(Obstacle::Rights) };
         // A folder of somebody else cannot be moved out of its place.
@@ -97,8 +94,15 @@ impl App {
         if !app.is_dir() || own.dev() != app.dev() {
             return Err(Obstacle::Other("the app is on another volume".into()));
         }
-        room.try_exchange().map_err(|e| Obstacle::Other(e.to_string()))?;
         Ok(room)
+    }
+
+    /// Whether the app can be changed for another one there. Only for whoever has the lock of the
+    /// folder: two of these at once would take each other's files away.
+    pub(crate) fn try_room(room: &Room) -> Result<(), Obstacle> {
+        let probe = room.dir.join("probe");
+        File::create(&probe).and_then(|_| std::fs::remove_file(probe)).map_err(Obstacle::from)?;
+        room.try_exchange().map_err(|e| Obstacle::Other(e.to_string()))
     }
 }
 
@@ -121,6 +125,16 @@ pub enum Obstacle {
     Rights,
     /// Something else.
     Other(String),
+}
+
+impl From<io::Error> for Obstacle {
+    fn from(e: io::Error) -> Obstacle {
+        match e.kind() {
+            io::ErrorKind::ReadOnlyFilesystem => Obstacle::Image,
+            io::ErrorKind::PermissionDenied => Obstacle::Rights,
+            _ => Obstacle::Other(e.to_string()),
+        }
+    }
 }
 
 impl fmt::Display for Obstacle {
@@ -191,10 +205,6 @@ impl Room {
             Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
             _ => {}
         }
-        // Also says whether it can be written to.
-        let probe = room.dir.join("probe");
-        File::create(&probe)?;
-        std::fs::remove_file(probe)?;
         if room.is_ours() { Ok(room) } else { Err(io::ErrorKind::PermissionDenied.into()) }
     }
 
@@ -408,7 +418,8 @@ pub(crate) mod tests {
         let good = app(&dir);
         let room = good.room().unwrap();
         assert_eq!(std::fs::metadata(room.dir()).unwrap().permissions().mode() & 0o777, 0o700);
-        assert!(good.room().is_ok(), "again");
+        assert!(good.room().is_ok_and(|r| App::try_room(&r).is_ok()), "again");
+        assert_eq!(std::fs::read_dir(room.dir()).unwrap().count(), 0, "nothing is left of that");
         // Somebody else may write into it.
         std::fs::set_permissions(room.dir(), PermissionsExt::from_mode(0o777)).unwrap();
         assert_eq!(good.room().unwrap_err(), Obstacle::Rights);
