@@ -41,6 +41,9 @@ pub(crate) const MAX_CUES: usize = 4 << 20;
 const MAX_OTHER: u64 = 1 << 30;
 /// Elements that are looked at in one place.
 const MAX_ELEMENTS: usize = 200_000;
+/// What may be cut off the start of every sample of a track; usual are a few
+/// bytes.
+const MAX_CUT: usize = 64;
 /// Places of a file that are known.
 const MAX_PLACES: usize = 200_000;
 /// A sample of an unknown length, in microseconds.
@@ -115,6 +118,65 @@ fn float(data: &[u8]) -> Option<f64> {
     })
 }
 
+/// The samples of a block, by the way in which it holds them (RFC 9559, 10.3):
+/// one, or at most 256 with their lengths in front. `None` if these are wrong.
+fn laces(data: &[u8], way: u8) -> Option<Vec<&[u8]>> {
+    if way == 0 {
+        return Some(vec![data]);
+    }
+    let (&more, mut rest) = data.split_first()?;
+    let more = usize::from(more);
+    let mut lengths = Vec::with_capacity(more);
+    match way {
+        // As in Ogg: bytes that are added up, to the first below 255.
+        1 => {
+            for _ in 0..more {
+                let mut length = 0usize;
+                loop {
+                    let (&byte, after) = rest.split_first()?;
+                    rest = after;
+                    length = length.checked_add(byte.into())?;
+                    if byte != 255 {
+                        break;
+                    }
+                }
+                lengths.push(length);
+            }
+        }
+        // All the same.
+        2 => {
+            let each = rest.len() / (more + 1);
+            if each * (more + 1) != rest.len() {
+                return None;
+            }
+            lengths.resize(more, each);
+        }
+        // The first, and then by how much each differs from the one before.
+        _ => {
+            let mut length = 0i64;
+            for i in 0..more {
+                let (len, value) = size(rest)?;
+                rest = rest.get(len..)?;
+                let value = i64::try_from(value?).ok()?;
+                length = match i {
+                    0 => value,
+                    _ => length.checked_add(value - ((1 << (7 * len - 1)) - 1))?,
+                };
+                lengths.push(usize::try_from(length).ok()?);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(more + 1);
+    for length in lengths {
+        let (one, after) = rest.split_at_checked(length)?;
+        out.push(one);
+        rest = after;
+    }
+    // The last one has what is left.
+    out.push(rest);
+    Some(out)
+}
+
 /// A track that is played.
 struct Track {
     number: u64,
@@ -123,9 +185,11 @@ struct Track {
     /// By which all is earlier than it says.
     early: i64,
     config: Arc<Config>,
-    /// A sample whose length the next one tells, and whether that was in a
-    /// cluster before this one.
-    held: Option<(Sample, bool)>,
+    /// What every sample begins with, which its block does not say.
+    cut: Vec<u8>,
+    /// The samples of a block whose length the next one tells, and whether that
+    /// was in a cluster before this one.
+    held: Option<(Vec<Sample>, bool)>,
     /// The length of the one before.
     last: Option<i64>,
 }
@@ -149,6 +213,22 @@ impl Track {
             }
             Config::Video(_) => self.each,
         }
+    }
+
+    /// Gives out what has waited, each sample with this length.
+    fn release(&mut self, long: i64, take: Take<'_>) -> bool {
+        let Some((samples, _)) = self.held.take() else {
+            return true;
+        };
+        self.last = Some(long);
+        let mut later = 0i64;
+        samples.into_iter().all(|mut sample| {
+            sample.long = long;
+            sample.shown = sample.shown.saturating_add(later);
+            sample.decoded = sample.shown;
+            later = later.saturating_add(long);
+            take(Event::Sample(sample))
+        })
     }
 }
 
@@ -213,7 +293,7 @@ impl Parser {
     /// Bytes that wait for more.
     pub fn held(&self) -> usize {
         let samples = self.tracks.iter().flatten().filter_map(|t| t.held.as_ref());
-        let samples: usize = samples.map(|h| h.0.data.capacity()).sum();
+        let samples: usize = samples.flat_map(|h| &h.0).map(|s| s.data.capacity()).sum();
         self.pending.capacity().saturating_add(samples)
     }
 
@@ -339,11 +419,8 @@ impl Parser {
     /// Nothing more will come: gives out what has waited for it.
     pub fn finish(&mut self, take: Take<'_>) -> bool {
         self.tracks.iter_mut().flatten().all(|track| {
-            let Some((mut sample, _)) = track.held.take() else {
-                return true;
-            };
-            sample.long = track.usual();
-            take(Event::Sample(sample))
+            let long = track.usual();
+            track.release(long, take)
         })
     }
 
@@ -505,44 +582,79 @@ impl Parser {
             return Some(());
         };
         let track = self.tracks.get_mut(kind)?.as_mut()?;
-        // Several samples in one block are not read.
-        if flags & 0b110 != 0 {
-            return None;
-        }
-        if data.is_empty() {
-            return Some(());
-        }
-        let at = at.saturating_sub(track.early);
-        if let Some((mut before, elsewhere)) = track.held.take() {
-            let apart = at.saturating_sub(before.shown);
-            let hole = elsewhere && self.purpose == Use::Script && apart > HOLE;
-            before.long = match apart {
-                1.. if !hole => apart,
+        let parts = laces(data, flags >> 1 & 3)?;
+        let count = parts.len() as i64;
+        let mut at = at.saturating_sub(track.early);
+        if let Some((before, elsewhere)) = &track.held {
+            let start = before.first().map_or(at, |s| s.shown);
+            let apart = at.saturating_sub(start);
+            let hole = *elsewhere && self.purpose == Use::Script && apart > HOLE;
+            let each = apart / (before.len() as i64).max(1);
+            let long = match each {
+                1.. if !hole => each,
                 _ => track.usual(),
             };
-            track.last = Some(before.long);
-            if !take(Event::Sample(before)) {
+            if !track.release(long, take) {
                 return None;
             }
         }
-        let mut own = Vec::new();
-        own.try_reserve_exact(data.len()).ok()?;
-        own.extend_from_slice(data);
-        let long = long.filter(|&long| long > 0).or_else(|| track.told(data));
-        let sample = Sample {
-            kind,
-            decoded: at,
-            shown: at,
-            long: long.unwrap_or(0),
-            key: kind == AUDIO || group.map_or(flags & 0x80 != 0, |g| g.0),
-            data: own,
-        };
-        if long.is_none() {
-            track.held = Some((sample, false));
-            return Some(());
+        let long = long.filter(|&long| long > 0);
+        let mut waits = Vec::new();
+        for (i, part) in parts.into_iter().enumerate() {
+            let mut own = Vec::new();
+            own.try_reserve_exact(track.cut.len() + part.len()).ok()?;
+            own.extend_from_slice(&track.cut);
+            own.extend_from_slice(part);
+            // The length of a block is that of all its samples.
+            let long = match count {
+                1 => long.or_else(|| track.told(&own)),
+                _ => track
+                    .told(&own)
+                    .or(track.each)
+                    .or(long.map(|long| (long / count).max(1))),
+            };
+            let sample = Sample {
+                kind,
+                decoded: at,
+                shown: at,
+                long: long.unwrap_or(0),
+                key: kind == AUDIO || i == 0 && group.map_or(flags & 0x80 != 0, |g| g.0),
+                data: own,
+            };
+            at = at.saturating_add(sample.long);
+            if sample.data.is_empty() {
+                continue;
+            }
+            if long.is_none() {
+                waits.push(sample);
+            } else if !take(Event::Sample(sample)) {
+                return None;
+            }
         }
-        take(Event::Sample(sample)).then_some(())
+        if !waits.is_empty() {
+            track.held = Some((waits, false));
+        }
+        Some(())
     }
+}
+
+/// What is cut off every sample of a track: nothing for most. `None` if they are
+/// compressed in another way, or locked.
+fn cut(entry: &[u8]) -> Option<Vec<u8>> {
+    let Some(all) = child(entry, 0x6d80) else {
+        return Some(Vec::new());
+    };
+    let mut all = elements(all).filter(|e| e.0 == 0x6240);
+    let (_, one) = all.next()?;
+    // Compression, of the samples only, by leaving out how they begin.
+    let is = |data: &[u8], id: u32, usual: u64, wanted: u64| match child(data, id) {
+        Some(told) => unsigned(told) == Some(wanted),
+        None => usual == wanted,
+    };
+    let how = child(one, 0x5034)?;
+    let good = is(one, 0x5033, 0, 0) && is(one, 0x5032, 1, 1) && is(how, 0x4254, 0, 3);
+    let start = child(how, 0x4255).unwrap_or_default();
+    (good && all.next().is_none() && start.len() <= MAX_CUT).then(|| start.to_vec())
 }
 
 /// Where an element of this number is, counted from the content of the segment.
@@ -555,10 +667,7 @@ fn seek(body: &[u8], id: u32) -> Option<u64> {
 
 /// By an entry of the list of tracks; `None` for what cannot be played.
 fn track(entry: &[u8], kind: usize) -> Option<Track> {
-    // Compressed or locked.
-    if child(entry, 0x6d80).is_some() {
-        return None;
-    }
+    let cut = cut(entry)?;
     let name = child(entry, 0x86)?;
     let private = child(entry, 0x63a2).unwrap_or_default();
     let config = match kind {
@@ -579,6 +688,7 @@ fn track(entry: &[u8], kind: usize) -> Option<Track> {
         each: time(0x23_e383),
         early: time(0x56aa).unwrap_or(0),
         config: Arc::new(config),
+        cut,
         held: None,
         last: None,
     })
@@ -624,6 +734,18 @@ mod tests {
 
     /// A stream with sound only: Opus, 20 ms a packet, by script.
     fn sound() -> Vec<u8> {
+        let mut out = start(&[]);
+        out.extend(el(id::SIMPLE_BLOCK, &[0x81, 0, 0, 0x80, 0xfc, 1]));
+        out.extend(el(0xec, &[0; 30]));
+        let group = [el(0xa1, &[0x81, 0, 20, 0, 0xfc, 2]), el(0x9b, &[7])];
+        out.extend(el(id::BLOCK_GROUP, &group.concat()));
+        // Of a track that nobody knows.
+        out.extend(el(id::SIMPLE_BLOCK, &[0x82, 0, 0, 0x80, 1]));
+        out
+    }
+
+    /// All before the first block, with something more about the track.
+    fn start(more: &[u8]) -> Vec<u8> {
         let head = b"OpusHead\x01\x02\x38\x01\x80\xbb\0\0\0\0\0";
         let entry = [
             el(0xd7, &[1]),
@@ -631,6 +753,7 @@ mod tests {
             el(0x86, b"A_OPUS"),
             el(0x56aa, &6_500_000u32.to_be_bytes()),
             el(0x63a2, head),
+            more.to_vec(),
         ];
         let mut out = el(id::EBML, &el(0x4282, b"webm"));
         // Segment and clusters without an end.
@@ -639,12 +762,6 @@ mod tests {
         out.extend(el(id::TRACKS, &el(0xae, &entry.concat())));
         out.extend([0x1f, 0x43, 0xb6, 0x75, 0xff]);
         out.extend(el(id::TIME, &[100]));
-        out.extend(el(id::SIMPLE_BLOCK, &[0x81, 0, 0, 0x80, 0xfc, 1]));
-        out.extend(el(0xec, &[0; 30]));
-        let group = [el(0xa1, &[0x81, 0, 20, 0, 0xfc, 2]), el(0x9b, &[7])];
-        out.extend(el(id::BLOCK_GROUP, &group.concat()));
-        // Of a track that nobody knows.
-        out.extend(el(id::SIMPLE_BLOCK, &[0x82, 0, 0, 0x80, 1]));
         out
     }
 
@@ -686,6 +803,134 @@ mod tests {
     }
 
     #[test]
+    fn the_samples_of_a_lace() {
+        let long = [7; 300];
+        // Three of 300, 2 and 1 bytes.
+        let xiph = [&[2, 255, 45, 2][..], &long, &[1, 2, 3]].concat();
+        // 300 in two bytes, and 298 less.
+        let less = 0x4000u16 + 8191 - 298;
+        let ebml = [&[2, 0x41, 0x2c][..], &less.to_be_bytes(), &long, &[1, 2, 3]].concat();
+        for (way, data) in [(1, &xiph), (3, &ebml)] {
+            assert_eq!(laces(data, way), Some(vec![&long[..], &[1, 2], &[3]]));
+            // Nothing is left for the last one, and then not even that.
+            let short = &data[..data.len() - 1];
+            assert_eq!(laces(short, way).unwrap()[2], [0u8; 0]);
+            assert_eq!(laces(&short[..short.len() - 1], way), None);
+        }
+        assert_eq!(laces(&[1, 5, 6, 7, 8], 2), Some(vec![&[5, 6][..], &[7, 8]]));
+        assert_eq!(laces(&[1, 5, 6, 7], 2), None);
+        assert_eq!(laces(&[0, 5], 1), Some(vec![&[5][..]]));
+        assert_eq!(laces(&[255; 300], 2), None);
+        assert_eq!(laces(&[255; 257], 2).unwrap().len(), 256);
+        for way in 1..4 {
+            assert_eq!(laces(&[], way), None);
+        }
+        // Below nothing, of an unknown length, and longer than anything.
+        assert_eq!(laces(&[2, 0x81, 0x80, 1, 2, 3], 3), None);
+        assert_eq!(laces(&[1, 0xff, 1, 2], 3), None);
+        assert_eq!(
+            laces(&[1, 1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe], 3),
+            None
+        );
+    }
+
+    /// Opus says itself how long each one is: here 20, 10 and 20 ms.
+    #[test]
+    fn times_in_a_lace() {
+        let ebml = [0x81, 0, 0, 0x86, 2, 0x82, 0xbf, 0xfc, 1, 0xf4, 2, 0xfc, 3];
+        let xiph = [0x81, 0, 0, 0x82, 2, 2, 2, 0xfc, 1, 0xf4, 2, 0xfc, 3];
+        let fixed = [0x81, 0, 0, 0x84, 2, 0xfc, 1, 0xf4, 2, 0xfc, 3];
+        let all = [
+            (AUDIO, 93_500, 20_000, true, 2),
+            (AUDIO, 113_500, 10_000, true, 2),
+            (AUDIO, 123_500, 20_000, true, 2),
+        ];
+        for block in [&ebml[..], &xiph, &fixed] {
+            let data = [start(&[]), el(id::SIMPLE_BLOCK, block)].concat();
+            for purpose in [Use::Script, Use::Sound] {
+                assert_eq!(read(purpose, &[&data]), (true, all.to_vec(), 1.5));
+            }
+            // The length of the whole block is none of the first sample.
+            let group = [el(0xa1, block), el(0x9b, &[50])].concat();
+            let data = [start(&[]), el(id::BLOCK_GROUP, &group)].concat();
+            assert_eq!(read(Use::Script, &[&data]).1, all);
+        }
+    }
+
+    /// Where the samples do not say it, as those of Vorbis: by the track, by the
+    /// block, or by the next block.
+    #[test]
+    fn times_that_the_samples_do_not_say() {
+        let mut vorbis = vec![2, 30, 8];
+        vorbis.extend(b"\x01vorbis\0\0\0\0\x02\x44\xac\0\0");
+        vorbis.extend([0; 12]);
+        vorbis.extend([0xb8, 1]);
+        vorbis.extend(b"\x03vorbis\0\x05vorbis and tables");
+        let config = aac::Config::of(aac::Codec::Vorbis, &vorbis).unwrap();
+        let times = |each: Option<i64>, long: Option<u64>| {
+            let mut parser = Parser::new(Use::Sound);
+            parser.cluster = Some(Some(0));
+            parser.tracks[AUDIO] = Some(Track {
+                number: 1,
+                each,
+                early: 0,
+                config: Arc::new(Config::Audio(config.clone())),
+                cut: Vec::new(),
+                held: None,
+                last: None,
+            });
+            let mut out = Vec::new();
+            let mut take = |event| {
+                if let Event::Sample(s) = event {
+                    out.push((s.shown, s.long));
+                }
+                true
+            };
+            for at in [0, 40] {
+                let block = [0x81, 0, at, 0x84, 1, 5, 6];
+                parser.block(&block, Some((true, long)), &mut take).unwrap();
+            }
+            assert!(parser.finish(&mut take));
+            out
+        };
+        let by = |long: i64| {
+            let starts = [0, long, 40_000, 40_000 + long];
+            starts.map(|at| (at, long)).to_vec()
+        };
+        assert_eq!(times(Some(15_000), Some(40)), by(15_000));
+        assert_eq!(times(None, Some(30)), by(15_000));
+        assert_eq!(times(None, None), by(20_000));
+    }
+
+    /// As mkvmerge writes it: every sample begins with the same bytes.
+    #[test]
+    fn what_was_cut_off_is_put_back() {
+        let how = |algorithm: u8| {
+            let how = [el(0x4254, &[algorithm]), el(0x4255, &[0xf4])].concat();
+            el(0x6d80, &el(0x6240, &el(0x5034, &how)))
+        };
+        let block = el(id::SIMPLE_BLOCK, &[0x81, 0, 0, 0x84, 1, 8, 9]);
+        let data = [start(&how(3)), block.clone()].concat();
+        let mut parser = Parser::new(Use::Script);
+        let mut out = Vec::new();
+        assert!(parser.push(data, &mut |event| {
+            if let Event::Sample(s) = event {
+                out.push((s.shown, s.data));
+            }
+            true
+        }));
+        assert_eq!(out, [(93_500, vec![0xf4, 8]), (103_500, vec![0xf4, 9])]);
+        // Compressed for real, too much, and locked.
+        assert!(!read(Use::Script, &[&start(&how(0)), &block]).0);
+        let much = [el(0x4254, &[3]), el(0x4255, &[1; MAX_CUT + 1])].concat();
+        let much = el(0x6d80, &el(0x6240, &el(0x5034, &much)));
+        assert!(!read(Use::Script, &[&start(&much)]).0);
+        let locked = [el(0x5033, &[1]), el(0x5035, &[])].concat();
+        let locked = el(0x6d80, &el(0x6240, &locked));
+        assert!(!read(Use::Script, &[&start(&locked)]).0);
+    }
+
+    #[test]
     fn what_is_no_webm() {
         assert!(!read(Use::Script, &[b"this is not a film at all"]).0);
         let data = sound();
@@ -697,7 +942,10 @@ mod tests {
         };
         assert!(!other(b"webm", b"text"));
         assert!(!other(b"A_OPUS", b"A_NONE"), "another codec");
-        assert!(!other(&[0x81, 0, 0, 0x80], &[0x81, 0, 0, 0x82]), "a lace");
+        assert!(
+            !other(&[0x81, 0, 0, 0x80], &[0x81, 0, 0, 0x82]),
+            "a wrong lace"
+        );
         // Clusters without tracks.
         let at = data.windows(4).position(|w| w == [0x1f, 0x43, 0xb6, 0x75]);
         let head = el(id::EBML, &el(0x4282, b"webm"));
@@ -754,7 +1002,9 @@ mod tests {
     #[test]
     fn damage_never_panics() {
         let sound = sound();
-        for good in [RED, &sound] {
+        let lace = [0x81, 0, 0, 0x86, 2, 0x82, 0xbf, 0xfc, 1, 0xf4, 2, 0xfc, 3];
+        let laced = [start(&[]), el(id::SIMPLE_BLOCK, &lace)].concat();
+        for good in [RED, &sound, &laced] {
             for i in 0..good.len().min(3000) {
                 for flip in [1 << (i % 8), 0x80, 0xff] {
                     let mut data = good.to_vec();
