@@ -2,6 +2,7 @@
 
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::place::version_of;
 use crate::Version;
@@ -10,6 +11,9 @@ use crate::Version;
 /// signed by the same team.
 pub const PROGRAMS: [&str; 5] = ["leanium-window", "leanium-watch", "leanium-page", "leanium-decode", "leanium-gpu"];
 const IDENTIFIER: &str = "de.aiity.leanium";
+/// All that the system checks of an app may take so long. Whoever waits for a swap waits
+/// longer than that.
+pub const PATIENCE: Duration = Duration::from_secs(120);
 
 /// What the system is to find in a signature: a Developer ID of this team, given out by Apple.
 fn requirement(team: &str, identifier: Option<&str>) -> String {
@@ -21,11 +25,22 @@ fn requirement(team: &str, identifier: Option<&str>) -> String {
     )
 }
 
-fn is_signed(path: &Path, requirement: &str) -> bool {
+fn is_signed(path: &Path, requirement: &str, until: Instant) -> bool {
     let mut check = Command::new("/usr/bin/codesign");
     check.args(["--verify", "--deep", "--strict"]).arg(format!("-R={requirement}")).arg(path);
     check.env_clear().stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    check.status().is_ok_and(|s| s.success())
+    let Ok(mut child) = check.spawn() else { return false };
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 /// Checks that the app is whole, of this version, and signed by the team.
@@ -35,10 +50,11 @@ fn is_signed(path: &Path, requirement: &str) -> bool {
 /// What is wrong with it, for the user.
 pub fn check(app: &Path, version: Version, team: &str) -> Result<(), String> {
     is_whole(app, version)?;
+    let until = Instant::now() + PATIENCE;
     // The team gets into the text of the requirement.
     let good = crate::is_team(team)
-        && is_signed(app, &requirement(team, Some(IDENTIFIER)))
-        && PROGRAMS.iter().all(|p| is_signed(&app.join("Contents/MacOS").join(p), &requirement(team, None)));
+        && is_signed(app, &requirement(team, Some(IDENTIFIER)), until)
+        && PROGRAMS.iter().all(|p| is_signed(&app.join("Contents/MacOS").join(p), &requirement(team, None), until));
     good.then_some(()).ok_or_else(|| "The new version is not signed by the makers of Leanium".into())
 }
 
@@ -65,6 +81,7 @@ mod tests {
 
     #[test]
     fn who_has_signed_is_known() {
+        let is_signed = |path: &Path, requirement: &str| super::is_signed(path, requirement, Instant::now() + PATIENCE);
         // Something that is on every Mac: it is good, but not ours.
         let program = Path::new("/usr/bin/true");
         assert!(is_signed(program, "anchor apple"));

@@ -20,8 +20,9 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use crate::signature::PATIENCE;
 use crate::place::{version_of, App, Room, State, Step};
 use crate::Version;
 
@@ -36,8 +37,9 @@ const MOST_STARTS: u64 = 3;
 /// The guard looks this often, and after a minute less so.
 const LOOK: Duration = Duration::from_millis(200);
 const LATER: Duration = Duration::from_secs(1);
-/// So often, and with such breaks, a window tries to get the shared lock.
-const HOLDS: u32 = 500;
+/// So long, and with such breaks, a window tries to get the shared lock: longer than any swap, whose
+/// slowest part is the check of the signature.
+const HOLDS: Duration = PATIENCE.saturating_add(Duration::from_secs(30));
 const HOLD: Duration = Duration::from_millis(10);
 
 /// What the swap needs of others.
@@ -164,17 +166,18 @@ pub enum Start {
     Leave(Again),
 }
 
-/// Holds the app as it is. A swap that is under way is over in a moment; if something else has the
-/// lock for longer, the window starts all the same.
+/// Holds the app as it is, once a swap that is under way is over. Only if something else has the
+/// lock for longer than any swap takes, the window starts all the same.
 fn hold(app: &App) -> Option<File> {
     let file = File::open(app.sign()).ok()?;
-    for _ in 0..HOLDS {
-        if file.try_lock_shared().is_ok() {
-            return Some(file);
+    let until = Instant::now() + HOLDS;
+    while file.try_lock_shared().is_err() {
+        if Instant::now() >= until {
+            return None;
         }
         std::thread::sleep(HOLD);
     }
-    None
+    Some(file)
 }
 
 /// The app for this process alone, if nobody runs it.
@@ -213,10 +216,16 @@ pub fn begin(program: &Path, running: Version, again: bool, how: Option<&How>) -
             _ => {}
         }
     }
-    let Some(lock) = hold(&app) else { return Start::Go(Stay::default()) };
+    let has_changed = || version_of(app.path()).is_some_and(|v| v != running);
+    let Some(lock) = hold(&app) else {
+        if has_changed() && !again {
+            return Start::Leave(Again { window: app.program().to_owned(), app, swapped: None });
+        }
+        return Start::Go(Stay::default());
+    };
     // It may have waited while the apps were exchanged, or be the program of the one that is not
     // there any more. Its pages would be of another version.
-    let is_other = !app.is_at(&lock) || version_of(app.path()).is_some_and(|v| v != running);
+    let is_other = !app.is_at(&lock) || has_changed();
     if is_other && !again {
         return Start::Leave(Again { window: app.program().to_owned(), app, swapped: None });
     }
@@ -401,6 +410,30 @@ mod tests {
             let there = programs_of(app.path());
             assert!([programs_of(&room.other()), there] == [OLD, NEW] || there == OLD);
         }
+    }
+
+    #[test]
+    fn a_second_start_waits_for_a_slow_check() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (_dir, app, room) = installed("swap-slow");
+        let checks = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let slow = |_: &Path, _: Version| {
+                    checks.store(true, Ordering::Release);
+                    std::thread::sleep(Duration::from_secs(6));
+                    Ok(())
+                };
+                let how = How { check: &slow, guard: &|_| Ok(Guard::none()) };
+                assert!(matches!(begin(app.program(), OLD, false, Some(&how)), Start::Leave(_)));
+            });
+            while !checks.load(Ordering::Acquire) {
+                std::thread::sleep(HOLD);
+            }
+            // It never opens a window of the old version while that is taken away.
+            assert!(matches!(begin(app.program(), OLD, false, Some(&how())), Start::Leave(Again { swapped: None, .. })));
+        });
+        assert_eq!(room.state(), Some(State::Trying(NEW)));
     }
 
     #[test]
