@@ -52,10 +52,15 @@ fn serve() -> (SocketAddr, Shared) {
     let ours = site.clone();
     let mut files = HashMap::new();
     let js = "Content-Type: text/javascript";
+    let many: String = (0..10_000).map(|n| format!("import '/many?{n}';")).collect();
     for (path, head, body) in [
         ("/sw.js", js, WORKER),
         ("/dir/sw.js", js, "0"),
         ("/wide/sw.js", "Content-Type: text/javascript\r\nService-Worker-Allowed: /", "0"),
+        ("/few.js", js, "import '/n?1'; import '/n?2';"),
+        ("/n?1", js, "export {}"),
+        ("/n?2", js, "export {}"),
+        ("/many.js", js, many.as_str()),
         ("/text.js", "Content-Type: text/plain", "0"),
         ("/throws.js", js, "throw new Error('no')"),
         ("/kept", "Content-Type: text/plain", "from the server"),
@@ -260,6 +265,19 @@ fn large_bodies_arrive_as_they_were() {
         assert_eq!(t.eval("b.every((n, i) => n === i % 251)"), "true");
         assert_eq!(t.promised(&body("/flow")), "5000001");
         assert_eq!(t.eval("[b[0], b[2999999], b[3000000], b[3000001], b[5000000]].join()"), "1,1,2,3,3");
+    });
+}
+
+/// Each import was a thread once, and the process has only so many.
+#[test]
+fn imports_have_a_limit() {
+    let (server, site) = serve();
+    let c = client(server, Profile::ephemeral());
+    on(&c, "http://a.localhost/", |t| {
+        let register = |what: &str| format!("(await navigator.serviceWorker.register('{what}', {{ type: 'module' }})).scope");
+        assert_eq!(t.promised(&register("/many.js")), "TypeError");
+        assert!(site.lock().unwrap().asked.iter().filter(|a| a.contains("/many?")).count() <= 200);
+        assert_eq!(t.promised(&register("/few.js")), "http://a.localhost/");
     });
 }
 

@@ -21,6 +21,7 @@
 //! * A worker without work ends after [`IDLE`], and there are never more than
 //!   [`MAX_ALIVE`].
 
+mod errands;
 mod jobs;
 mod keeper;
 mod serve;
@@ -175,8 +176,9 @@ struct Part {
     registrations: Vec<Registration>,
     versions: HashMap<u32, Version>,
     seats: Vec<Seat>,
-    /// One job at a time.
-    jobs: Arc<Mutex<()>>,
+    /// Its own, as there may be another for the place later.
+    number: u32,
+    /// Jobs that wait or are being done.
     queued: usize,
     group: Option<BroadcastGroup>,
     framing: Option<Arc<Framing>>,
@@ -186,6 +188,7 @@ struct Part {
 struct State {
     parts: HashMap<Place, Part>,
     running: Vec<Arc<Running>>,
+    errands: errands::Errands,
     net: Weak<Client>,
 }
 
@@ -195,6 +198,8 @@ struct Hub {
     state: Mutex<State>,
     /// Something has been activated, or has ended.
     turn: Condvar,
+    /// There is an errand.
+    call: Condvar,
 }
 
 /// The hub of a profile. It ends with that, also if nobody opens a page after.
@@ -232,7 +237,7 @@ impl Part {
             registrations,
             versions: versions.into_iter().map(|v| (v.id, v)).collect(),
             seats: Vec::new(),
-            jobs: Arc::default(),
+            number: fresh_id(),
             queued: 0,
             group: None,
             framing: None,

@@ -49,6 +49,8 @@ const MAX_CARRIED: usize = 64 << 20;
 const MAX_LOG: usize = 1000;
 pub(super) const MAX_SCRIPT: usize = 8 << 20;
 const MAX_SCRIPTS: usize = 200;
+/// Those that are fetched at a time.
+const MAX_IMPORTERS: usize = 6;
 /// Answers whose addresses are known. One that is forgotten counts as made by
 /// the worker.
 const MAX_SOURCES: usize = 1000;
@@ -83,6 +85,11 @@ struct Desk {
     held: Vec<ServiceNote>,
     events: HashMap<u32, Event>,
     fetches: HashMap<u32, CancelHandle>,
+    /// Scripts that it wants while it is installed, how many it has asked for,
+    /// and the threads that fetch them.
+    imports: VecDeque<(WorkerScriptKind, String)>,
+    imported: usize,
+    importers: usize,
     queue: VecDeque<(FetchRequest, FetchOptions)>,
     veils: VecDeque<(u32, Arc<Veil>)>,
     /// Where the answers came from that it can read, by their requests.
@@ -201,6 +208,7 @@ impl Running {
         desk.over = true;
         desk.held.clear();
         desk.queue.clear();
+        desk.imports.clear();
         desk.fetches.values().for_each(CancelHandle::cancel);
         desk.veils.clear();
         for event in desk.events.values_mut() {
@@ -500,21 +508,51 @@ impl Running {
         if !self.installs.load(Ordering::Relaxed) {
             return self.worker.script(kind, url, Err("it was not imported when the worker was installed".to_owned()));
         }
-        let own = self.clone();
-        std::thread::spawn(lean_sys::same_job(move || {
-            let result = own.net.upgrade().ok_or_else(|| "the browser is closing".to_owned());
-            let result = result.and_then(|net| super::jobs::fetch_import(&net, &own.page, kind, &url, false));
-            let result = result.and_then(|script| {
-                let all = &mut *lock(&own.scripts.0);
-                let size: usize = all.values().map(|s| s.text.len()).sum();
-                if all.len() >= MAX_SCRIPTS || size.saturating_add(script.text.len()) > MAX_SCRIPT {
-                    return Err("the worker imports too much".to_owned());
+        let desk = &mut *lock(&self.desk);
+        if desk.over || desk.imported >= MAX_SCRIPTS {
+            return self.worker.script(kind, url, Err("the worker imports too much".to_owned()));
+        }
+        desk.imported += 1;
+        desk.imports.push_back((kind, url));
+        if desk.importers < MAX_IMPORTERS {
+            let own = self.clone();
+            let thread = std::thread::Builder::new().name("service worker imports".to_owned());
+            if thread.spawn(lean_sys::same_job(move || own.fetch_imports())).is_ok() {
+                desk.importers += 1;
+            } else if desk.importers == 0 {
+                for (kind, url) in desk.imports.drain(..) {
+                    self.worker.script(kind, url, Err("there is no thread for it".to_owned()));
                 }
-                all.insert(url.clone(), script.clone());
-                Ok(WorkerSource { url: url.clone(), mime: script.mime, source: script.text, allow_eval: false })
-            });
-            own.worker.script(kind, url, result);
-        }));
+            }
+        }
+    }
+
+    fn fetch_imports(&self) {
+        loop {
+            let next = {
+                let desk = &mut *lock(&self.desk);
+                let next = desk.imports.pop_front();
+                if next.is_none() {
+                    desk.importers -= 1;
+                }
+                next
+            };
+            let Some((kind, url)) = next else { return };
+            let result = self.fetch_script(kind, &url);
+            self.worker.script(kind, url, result);
+        }
+    }
+
+    fn fetch_script(&self, kind: WorkerScriptKind, url: &str) -> Result<WorkerSource, String> {
+        let left = || MAX_SCRIPT.saturating_sub(lock(&self.scripts.0).values().map(|s| s.text.len()).sum());
+        let net = self.net.upgrade().ok_or("the browser is closing")?;
+        let script = super::jobs::fetch_import(&net, &self.page, kind, url, false, left().max(1))?;
+        // Others may have come meanwhile. Once it is installed, there are no more.
+        if script.text.len() > left() || !self.installs.load(Ordering::Relaxed) {
+            return Err("the worker imports too much".to_owned());
+        }
+        lock(&self.scripts.0).insert(url.to_owned(), script.clone());
+        Ok(WorkerSource { url: url.to_owned(), mime: script.mime, source: script.text, allow_eval: false })
     }
 
     // ----- its own requests -----
@@ -540,7 +578,8 @@ impl Running {
             cancel
         };
         let own = self.clone();
-        std::thread::spawn(lean_sys::same_job(move || {
+        let thread = std::thread::Builder::new().name("service worker fetch".to_owned());
+        let started = thread.spawn(lean_sys::same_job(move || {
             let mut next = Some((what, cancel));
             while let Some((what, cancel)) = next.take() {
                 let id = what.0.id;
@@ -554,6 +593,10 @@ impl Running {
                 });
             }
         }));
+        if started.is_err() {
+            lock(&self.desk).fetches.remove(&id);
+            self.worker.fetched(id, Err("network error".to_owned()), None, false);
+        }
     }
 
     /// Makes a request under the rules of the worker. What it may not see stays
