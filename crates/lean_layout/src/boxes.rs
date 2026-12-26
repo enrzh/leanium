@@ -461,6 +461,8 @@ pub struct Tree {
     pub clamps_floats: bool,
     /// Some lines are not horizontal; see `turn.rs`.
     pub turns: bool,
+    /// Some elements are nested so deep that their boxes do not have their own style.
+    pub plain: bool,
     /// Something may be placed by its anchor; see `anchor.rs`.
     pub anchored: bool,
     /// Elements without a box of their own whose `::before` or `::after` has

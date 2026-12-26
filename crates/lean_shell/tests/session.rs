@@ -334,6 +334,17 @@ fn what_script_nests_deep_is_shown() {
             assert!(p.shows("at the bottom"), "{tag} {n}");
             let high = p.eval("r.getBoundingClientRect().height").parse::<f32>().unwrap();
             assert!((high - 20.0).abs() < 1.0, "{tag} {n}: {high}");
+            // Up to a limit each has its own box.
+            if tag == "div" {
+                let deep = "(() => { let at = r; for (let i = 0; i < 515; i++) at = at.firstChild; return at.offsetWidth + ' ' + at.offsetHeight })()";
+                assert_eq!(p.eval(deep), "600 20");
+            }
+            if n == 520 {
+                p.eval("last.style.cssText = 'height:30px;background:red'; 0");
+                assert_eq!(p.eval("last.offsetHeight + ' ' + r.offsetHeight"), "30 30");
+                p.eval("last.style.cssText = ''; 0");
+                assert_eq!(p.eval("last.offsetHeight + ' ' + r.offsetHeight"), "20 20");
+            }
             // The page goes on: down there, and elsewhere.
             p.eval("last.textContent = 'another text'; p.style.height = '70px'; 0");
             assert!(p.shows("another text"), "{tag} {n}");

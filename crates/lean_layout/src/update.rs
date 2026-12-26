@@ -1393,12 +1393,21 @@ impl<'a> Update<'a> {
         self.unit(node)
     }
 
+    /// Whether a box is nested so deep that it cannot be exchanged alone, nor any around
+    /// it that would have it inside.
+    fn is_plain(&self, id: u32) -> bool {
+        self.r.tree.plain && id != NONE && build::is_plain(&self.r.derived, self.b(id).style)
+    }
+
     /// Builds the smallest possible unit around a node again.
     fn unit(&mut self, node: NodeId) -> Result<(), Why> {
         let mut n = node;
         let mut why = "nothing around it can be exchanged";
         loop {
             let id = self.box_of(n);
+            if self.is_plain(id) {
+                return Err("something nested very deep");
+            }
             if id != NONE && self.exchangeable(id) && self.same_role(id, n) {
                 if self.exchange_value(id, n) {
                     self.done.insert(n);
@@ -1619,6 +1628,9 @@ impl<'a> Update<'a> {
     fn gap(&self, node: NodeId) -> Option<(u32, u32)> {
         let parent = self.parent(node)?;
         let p = self.box_of(parent);
+        if self.is_plain(p) {
+            return None;
+        }
         let items = self.holds_items(p);
         let rows = self.holds_rows(p);
         if !self.holds_blocks(p) && !items && !rows || self.is_fieldset(p) {
@@ -3009,6 +3021,9 @@ impl<'a> Update<'a> {
             } else {
                 Ok(())
             };
+        }
+        if self.is_plain(id) {
+            return self.unit(node);
         }
         let b = *self.b(id);
         let old = self.r.styles[b.style as usize].clone();
