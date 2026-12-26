@@ -401,8 +401,9 @@ impl Engine {
     fn remove(&mut self, place: usize) {
         let Some(node) = self.nodes[place].as_ref() else { return };
         let id = node.id;
-        let mut sources: Vec<usize> = node.wires().map(|w| w.0).collect();
+        // First what goes out: a node that feeds itself is not among its own sources then.
         self.disconnect(id, None, None);
+        let mut sources: Vec<usize> = self.nodes[place].iter().flat_map(|n| n.wires()).map(|w| w.0).collect();
         self.wires -= sources.len();
         sources.sort_unstable();
         sources.dedup();
@@ -420,8 +421,10 @@ impl Engine {
     /// Lets go of what script cannot reach and nobody can hear.
     fn sweep(&mut self) {
         loop {
-            let is_gone = |n: &Node| {
-                let is_fed = n.inputs.iter().any(|i| !i.is_empty());
+            let is_gone = |place: usize, n: &Node| {
+                // What it gives to itself counts neither way.
+                let is_fed = n.inputs.iter().flatten().any(|w| w.0 != place);
+                let is_taken = n.targets.iter().any(|t| *t != place);
                 // One that has begun, or will, tells script when it is over.
                 let plays = n.is_source() && match &n.kind {
                     Kind::Player(p) => p.times.start.is_some(),
@@ -430,9 +433,9 @@ impl Engine {
                     _ => false,
                 };
                 let rests = n.quiet.saturating_mul(BLOCK) > n.kind.tail(self.rate);
-                n.is_lost && !plays && (n.targets.is_empty() || (!is_fed && rests && !matches!(n.kind, Kind::Media(_) | Kind::Shaper(_))))
+                n.is_lost && !plays && (!is_taken || (!is_fed && rests && !matches!(n.kind, Kind::Media(_) | Kind::Shaper(_))))
             };
-            let gone: Vec<usize> = self.nodes.iter().enumerate().filter(|(_, n)| n.as_deref().is_some_and(is_gone)).map(|(i, _)| i).collect();
+            let gone: Vec<usize> = self.nodes.iter().enumerate().filter(|(i, n)| n.as_deref().is_some_and(|n| is_gone(*i, n))).map(|(i, _)| i).collect();
             if gone.is_empty() {
                 return;
             }
@@ -570,6 +573,7 @@ impl Engine {
             }
             if node.is_mute {
                 node.outs.iter_mut().for_each(|o| o.clear(1));
+                node.quiet = node.quiet.saturating_add(1);
             } else if let (true, Node { kind: Kind::Delay(delay), params, outs, .. }) = (node.is_early, &mut *node) {
                 delay.give(&params[0], self.rate, &mut outs[0], &held);
                 early.push(place);
@@ -811,6 +815,33 @@ mod tests {
         b.node(500, kind::OSCILLATOR, Extra::default());
         b.start(500, 1000.0);
         assert!(b.0.rests().is_some_and(|t| t > 900.0 && t < 1000.0));
+    }
+
+    #[test]
+    fn what_feeds_itself_is_let_go() {
+        let mut b = Bench::new();
+        for (id, kind) in [(2, kind::DELAY), (3, kind::GAIN)] {
+            b.node(id, kind, Extra { most: 1.0, ..Extra::default() });
+            b.wire(id, id);
+            b.0.obey(Order::Connect { from: id, output: 0, to: id, port: Port::Param(0) });
+        }
+        b.wire(2, 3);
+        assert_eq!(b.0.wires, 5);
+        for id in [3, 2] {
+            let place = b.0.places[&id];
+            b.0.remove(place);
+        }
+        assert_eq!((b.0.places.len(), b.0.wires), (1, 0));
+        // One that is lost goes by itself, and there is room for others.
+        b.node(4, kind::GAIN, Extra::default());
+        b.wire(4, 4);
+        b.wire(4, 0);
+        b.0.obey(Order::Lost(vec![4]));
+        b.run(65);
+        assert_eq!((b.0.places.len(), b.0.wires), (1, 0));
+        b.node(5, kind::GAIN, Extra::default());
+        b.wire(5, 0);
+        assert_eq!(b.0.nodes.iter().flatten().filter(|n| n.id == 0).map(|n| n.inputs[0].len()).sum::<usize>(), 1);
     }
 
     #[test]
