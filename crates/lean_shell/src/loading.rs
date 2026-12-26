@@ -9,7 +9,7 @@
 //!
 //! Elements that the parser has made are checked against the policies of the
 //! response and of each `<meta>` in front of them. Style sheets, scripts and
-//! module preloads are sent for at once. Images, fonts and other preloads, of
+//! preloads (see `preload.rs`) are sent for at once. Images, of
 //! which it is not sure that they are needed, only if they stand before the
 //! first script that holds up the parser: that script may add a policy, and
 //! nothing behind it is fetched that this policy could forbid without need.
@@ -50,10 +50,10 @@ pub(super) struct Orders {
     /// What has landed since [`watch`](Self::watch).
     landed: Option<Vec<(Flight, Instant)>>,
     /// Answers that were here before anybody wanted them.
-    ready: VecDeque<(Tag, Result<SubresourceResponse, String>)>,
+    pub(super) ready: VecDeque<(Tag, Result<SubresourceResponse, String>)>,
     /// Scripts sent for because of markup that the parser has not reached, by
     /// URL and whether they are modules.
-    ahead: HashMap<(String, bool), Ahead>,
+    pub(super) ahead: HashMap<(String, bool), Ahead>,
 }
 
 /// A request under way.
@@ -90,15 +90,17 @@ impl Flight {
     }
 }
 
-struct Ahead {
+pub(super) struct Ahead {
     /// Of the request.
     number: u64,
-    request: SubresourceRequest,
-    page: Arc<PageSecurity>,
-    state: AheadState,
+    pub request: SubresourceRequest,
+    pub page: Arc<PageSecurity>,
+    pub state: AheadState,
+    /// `<link rel=preload>`s for the same that the parser has found meanwhile.
+    pub links: Vec<Tag>,
 }
 
-enum AheadState {
+pub(super) enum AheadState {
     Flying,
     Here(Result<SubresourceResponse, String>),
     /// The parser has found the element meanwhile.
@@ -135,6 +137,7 @@ impl Orders {
             Tag::Inserted(_) => "resource",
             Tag::Ahead(..) => "guess",
             Tag::Worker(..) => "worker",
+            Tag::Preload(..) => "preload",
         };
         let flight = Flight { url: job.request.url.clone(), what, sent: Instant::now(), patience };
         self.flights.insert(self.last, flight);
@@ -202,7 +205,7 @@ impl Orders {
         }
         page.guess(&key.0);
         self.send_with(Tag::Ahead(key.0.clone(), module), script_job(request.clone(), opts), page, Patience::None);
-        self.ahead.insert(key, Ahead { number: self.last, request, page: page.clone(), state: AheadState::Flying });
+        self.ahead.insert(key, Ahead { number: self.last, request, page: page.clone(), state: AheadState::Flying, links: Vec::new() });
     }
 
     /// The next answer that somebody waits for, waiting at most `wait` for it.
@@ -222,7 +225,11 @@ impl Orders {
             let Tag::Ahead(url, module) = tag else { return Some((tag, result)) };
             let key = (url, module);
             // Without an entry it was asked for again in another way.
-            let Some(a) = self.ahead.remove(&key) else { continue };
+            let Some(mut a) = self.ahead.remove(&key) else { continue };
+            for link in std::mem::take(&mut a.links) {
+                self.in_flight += 1;
+                self.ready.push_back((link, hollow(&result)));
+            }
             match a.state {
                 AheadState::Wanted(tag) => return Some((tag, result)),
                 _ => drop(self.ahead.insert(key, Ahead { state: AheadState::Here(result), ..a })),
@@ -270,6 +277,10 @@ struct Sheet {
     depth: usize,
     imports: Vec<String>,
     error: Option<String>,
+    /// Whether there was an answer.
+    answered: bool,
+    /// `<link rel=preload>`s that wait for it, with the numbers of their requests.
+    links: Vec<(NodeId, u64)>,
 }
 
 /// The style sheets of the document. Their texts go to [`Services::css`].
@@ -338,6 +349,10 @@ pub(crate) struct Loading {
     pub(super) first: Vec<Script>,
     pub(super) import_maps: Vec<String>,
     pub(super) preloads: Vec<String>,
+    /// Those of the driver are lent to [`Loading::look`].
+    pub(super) links: Links,
+    /// Links whose style sheets are here, and whether there was an answer.
+    pub(super) landed: Vec<(NodeId, u64, bool)>,
     pub(super) nonce: String,
     /// Nodes and report of the end of the parse.
     news: Vec<NodeId>,
@@ -410,6 +425,8 @@ impl Loading {
             first: Vec::new(),
             import_maps: Vec::new(),
             preloads: Vec::new(),
+            links: Links::default(),
+            landed: Vec::new(),
             nonce: String::new(),
             news: Vec::new(),
             report: Default::default(),
@@ -629,7 +646,32 @@ impl Loading {
     fn preload(&mut self, orders: &mut Orders, page: &Arc<PageSecurity>, request: &SubresourceRequest) {
         let url = request.url.to_string();
         orders.want(Tag::Module(url.clone()), true, request, &self.opts, page);
+        self.links.module_sent(&url);
         self.preloads.push(url);
+    }
+
+    /// Sends for what a link asks for that the parser has made.
+    fn mind_link(&mut self, orders: &mut Orders, page: &Arc<PageSecurity>, doc: &Document, link: NodeId) {
+        let (page_url, base, scripting) = (&*self.page_url, &self.base, self.scripting);
+        let at = Place { security: page, page_url, base, cx: &self.cx, opts: &self.opts, scripting };
+        match self.links.next(doc, link, false, &at) {
+            Next::Nothing => {}
+            Next::Tell(loaded) => self.links.told.push((link, loaded)),
+            Next::Send(tag, job) => {
+                // The style sheet itself may be on its way, on a guess for example.
+                if let (Destination::Style, Tag::Preload(_, number)) = (job.request.destination, &tag) {
+                    let known = self.sheets.known.get_mut(job.request.url.as_str());
+                    if let Some(sheet) = known.filter(|s| job.request.is_like(&s.request) && page.asks_no_more_than(&s.page)) {
+                        match sheet.here {
+                            true => self.links.told.push((link, sheet.answered)),
+                            false => sheet.links.push((link, *number)),
+                        }
+                        return;
+                    }
+                }
+                orders.send_preload(tag, job, page);
+            }
+        }
     }
 
     fn security(&self) -> Arc<PageSecurity> {
@@ -712,7 +754,7 @@ impl Loading {
                     self.base = page.base(doc);
                 }
                 Some(a::BODY) => self.handlers |= doc.attr(n, a::ONLOAD).is_some(),
-                Some(a::LINK) if self.scripting && doc.attr(n, a::REL) == Some("modulepreload") => {
+                Some(a::LINK) if self.scripting && preload::is_plain_module(doc, n) => {
                     let url = doc.attr(n, a::HREF).and_then(|h| script_url(&self.base, h));
                     if let (Some(url), Some(orders)) = (url, &mut orders) {
                         let request = SubresourceRequest::of_element(url, Destination::Module, doc, n).with_nonce(&page, doc, n);
@@ -725,6 +767,11 @@ impl Loading {
                     }
                 }
                 _ => {}
+            }
+            if doc.tag(n) == Some(a::LINK) && doc.is_html_element(n) && self.picture.is_none() {
+                if let Some(orders) = &mut orders {
+                    self.mind_link(orders, &page, doc, n);
+                }
             }
         }
         self.orders = orders;
@@ -778,7 +825,7 @@ impl Loading {
         }
         for n in doc.descendants(doc.root()).filter(|&n| doc.is_html_element(n)) {
             match doc.tag(n) {
-                Some(a::LINK) if doc.attr(n, a::REL) == Some("modulepreload") => {
+                Some(a::LINK) if preload::is_plain_module(&doc, n) => {
                     if let Some(url) = doc.attr(n, a::HREF).and_then(|h| script_url(&base, h)) {
                         let request = SubresourceRequest::of_element(url, Destination::Module, &doc, n);
                         orders.guess(true, request, &self.opts, &page);
@@ -848,7 +895,9 @@ impl Loading {
         fetcher.set_page(page);
         fetcher.submit(id, job);
         self.sheets.in_flight += 1;
-        let sheet = Sheet { request, page: page.clone(), id, here: false, real, depth, imports: Vec::new(), error: None };
+        let links = self.sheets.known.get_mut(&url).map(|s| std::mem::take(&mut s.links)).unwrap_or_default();
+        let sheet =
+            Sheet { request, page: page.clone(), id, here: false, real, depth, imports: Vec::new(), error: None, answered: false, links };
         self.sheets.known.insert(url, sheet);
     }
 
@@ -874,6 +923,9 @@ impl Loading {
         let url = self.sheets.sent[id].clone();
         let Some(sheet) = self.sheets.known.get_mut(&url).filter(|s| s.id == id) else { return };
         sheet.here = true;
+        sheet.answered = result.is_ok();
+        let answered = sheet.answered;
+        self.landed.extend(sheet.links.drain(..).map(|(link, number)| (link, number, answered)));
         let (real, depth, page) = (sheet.real, sheet.depth, sheet.page.clone());
         let open = is_open(&result);
         let css = decode_css(&url, sheet_response(result, self.quirks));
@@ -1048,6 +1100,7 @@ impl Driver {
     /// Takes over what the document has sent for.
     fn adopt(&mut self, loading: &mut Loading) {
         for url in loading.preloads.drain(..) {
+            self.links.module_sent(&url);
             self.early.entry(url).or_insert(None);
         }
         if self.nonce.is_empty() {
@@ -1068,6 +1121,8 @@ impl Driver {
                 }
             })
         });
+        // What the parser has made is for `look`, which has to follow.
+        self.parses = true;
         self.collect();
         stop
     }
@@ -1083,13 +1138,18 @@ impl Driver {
 
     /// Sends for what new elements need.
     fn look(&mut self, loading: &mut Loading) {
+        self.parses = false;
         loading.orders = Some(self.orders.take());
+        loading.links = std::mem::take(&mut self.links);
         let at_end = loading.is_parsed();
         self.js.with_document(|doc| if at_end { loading.look_at_end(doc) } else { let _ = loading.look(doc); });
         if let Some(orders) = loading.orders.take() {
             self.orders = orders;
         }
+        self.links = std::mem::take(&mut loading.links);
+        self.answers.extend(self.links.told.drain(..).map(|(link, loaded)| Answer::Resource(link, loaded)));
         self.adopt(loading);
+        self.mind_links();
     }
 
     /// Goes on with the document: runs its next script, parses on, or waits for
@@ -1101,6 +1161,7 @@ impl Driver {
             _ => self.step_deferred(course, loading.as_mut(), wait),
         };
         self.loading = loading;
+        self.hear_sheets();
         step
     }
 

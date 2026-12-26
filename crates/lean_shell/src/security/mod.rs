@@ -3,6 +3,7 @@
 //! * `origin`: origins, sites and referrer policies (HTML, Referrer Policy).
 //! * `csp`: Content Security Policy Level 3.
 //! * `integrity`: Subresource Integrity.
+//! * `preloads`: what `<link rel=preload>` has sent for, until it is used.
 //! * `page`: [`PageSecurity`], what a document is and allows, and its inline content.
 //! * `fetch`: the one way to the network for everything but the document
 //!   itself: mixed content, policies, CORS with preflights, tainting,
@@ -21,11 +22,15 @@
 //! kinds of this are told apart while it is parsed, by where the element stands:
 //!
 //! * In front of the first script that holds up the parser, every element is
-//!   there to stay, and no script can have added a policy. Images, fonts and
-//!   preloads are fetched as soon as the parser has made the element.
+//!   there to stay, and no script can have added a policy. Images and
+//!   fonts are fetched as soon as the parser has made the element.
 //! * Behind it, elements are guesses from the text. Only style sheets, scripts
 //!   and `modulepreload`s are fetched, as the page can hardly do without them;
 //!   for hosts of others there is at most a connection, without a request.
+//!
+//! A `<link rel=preload>` or `modulepreload` that the parser has reached, or that script has
+//! made, is no guess: its request is sent under the policies of then, and script hears how it
+//! ended. The real request gets the answer if it would have asked for the same (`preloads`).
 //!
 //! A page that is captured also sends for the images and fonts that it shows at
 //! its `load` event, under the policies of then, and does not wait for its
@@ -71,6 +76,7 @@ mod navigate;
 mod origin;
 mod page;
 mod permissions;
+mod preloads;
 mod script;
 mod service;
 mod socket;
@@ -100,7 +106,7 @@ pub(crate) use ahead::Ahead;
 pub(crate) use frame::{Embedding, Framing};
 pub(crate) use service::asks_for;
 pub(crate) use origin::is_trustworthy;
-pub(crate) use fetch::{ask_for_frame, document_of, fetch_for_service, is_in_page_process, preconnect, stream_subresource, Carriage, Part};
+pub(crate) use fetch::{is_javascript, ask_for_frame, document_of, fetch_for_service, is_in_page_process, preconnect, stream_subresource, Carriage, Part};
 pub(crate) use navigate::{fetch_document, Piece};
 pub use origin::{Origin, ReferrerPolicy};
 pub(crate) use page::element_nonce;

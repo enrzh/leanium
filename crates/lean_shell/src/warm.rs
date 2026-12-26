@@ -8,12 +8,11 @@ use lean_dom::{atoms as a, Document, NodeId};
 use lean_net::Client;
 use lean_style::{MediaQueryList, StyleContext, Url};
 
-use crate::fonts;
 use crate::images::{asset_fetcher, image_job, pick_image_source, Asset, AssetFetcher};
 use crate::options::{Budget, LoadOptions};
 use crate::pool::{Job, Wake};
-use crate::security::{preconnect, CspUse, Destination, PageSecurity, RequestMode, SubresourceRequest};
-use crate::urls::{parse_srcset, resolve_url, select_candidate, slot_width};
+use crate::security::{preconnect, CspUse, Destination, PageSecurity, SubresourceRequest};
+use crate::urls::resolve_url;
 
 /// Most hosts that are connected to on suspicion.
 const MAX_HOSTS: usize = 6;
@@ -36,7 +35,7 @@ pub(crate) struct Early {
     pub fonts: EarlyFonts,
 }
 
-/// Fonts from `<link rel=preload>`, which name no `@font-face` rule.
+/// Fonts that were sent for before a `@font-face` rule was looked at.
 #[derive(Default)]
 pub(crate) struct EarlyFonts(HashMap<String, State>);
 
@@ -120,17 +119,6 @@ fn holds_up_the_parser(doc: &Document, script: NodeId) -> bool {
     classic && !(has(a::SRC) && (has(a::DEFER) || has(a::ASYNC)))
 }
 
-/// What a `<link rel=preload>` for a picture fetches.
-fn preloaded_image(doc: &Document, link: NodeId, cx: &StyleContext) -> Option<String> {
-    let set = parse_srcset(doc.attr_by_name(link, "imagesrcset").unwrap_or(""));
-    if set.is_empty() {
-        return doc.attr(link, a::HREF).map(str::to_owned);
-    }
-    let matches = |m: &str| MediaQueryList::parse(m).matches(cx);
-    let slot = slot_width(doc.attr_by_name(link, "imagesizes").unwrap_or(""), cx.viewport, &matches);
-    select_candidate(&set, cx.device_pixel_ratio, slot).map(|c| c.url.clone())
-}
-
 /// What was done ahead of time for a document so far.
 #[derive(Default)]
 pub(crate) struct Warm {
@@ -151,7 +139,7 @@ impl Warm {
 }
 
 /// Looks through the next piece of a document: connects to the hosts that it
-/// announces, and lists its preloads and first pictures. To the hosts of
+/// announces, and lists its first pictures. To the hosts of
 /// pictures behind a script it only connects.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn look(
@@ -187,38 +175,12 @@ pub(crate) fn look(
                 if doc.attr(node, a::MEDIA).is_some_and(|m| !MediaQueryList::parse(m).matches(cx)) {
                     continue;
                 }
-                let kind = doc.attr(node, a::AS).unwrap_or("").trim().to_ascii_lowercase();
-                let href = match (has("preload"), &*kind) {
-                    (true, "image") => preloaded_image(doc, node, cx),
-                    _ => doc.attr(node, a::HREF).map(str::to_owned),
-                };
-                let Some(url) = href.and_then(|h| resolve_url(Some(base), &h)) else { continue };
-                announce(&url);
-                // Style sheets and scripts that are preloaded are nearly
-                // always in the document too, and those are sent for already.
-                if !has("preload") || *scripted || jobs.len() >= room || seen.contains(url.as_str()) {
+                // Those are sent for already, see `preload.rs`; not what is behind a script.
+                if has("preload") && !*scripted {
                     continue;
                 }
-                match &*kind {
-                    "image" if opts.load_images => {
-                        seen.insert(url.to_string());
-                        jobs.push(image_job(SubresourceRequest::of_element(url, Destination::Image, doc, node), opts));
-                    }
-                    "font" if opts.load_fonts => {
-                        let mut request = SubresourceRequest::of_element(url, Destination::Font, doc, node);
-                        // One without `crossorigin` is not the request that
-                        // the style sheet will make.
-                        if doc.attr(node, a::CROSSORIGIN).is_none() || request.mode != RequestMode::Cors {
-                            continue;
-                        }
-                        request.accept = fonts::ACCEPT_FONT;
-                        let url = request.url.to_string();
-                        seen.insert(url.clone());
-                        let job = Job { request, max_bytes: opts.max_font_bytes, timeout: opts.font_deadline };
-                        jobs.push((Asset::EarlyFont(url), job));
-                    }
-                    _ => {}
-                }
+                let Some(url) = doc.attr(node, a::HREF).and_then(|h| resolve_url(Some(base), h)) else { continue };
+                announce(&url);
             }
             Some(a::IMG) if opts.load_images && jobs.len() < room => {
                 let lazy = doc.attr(node, a::LOADING).is_some_and(|l| l.trim().eq_ignore_ascii_case("lazy"));

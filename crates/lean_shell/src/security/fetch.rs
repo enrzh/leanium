@@ -19,6 +19,7 @@ use super::navigate::redirect_target;
 use super::origin::{is_trustworthy, Origin, ReferrerPolicy};
 use super::timing::allows_timing;
 use super::page::{element_nonce, short, PageSecurity};
+use super::preloads::Claim;
 use crate::service::Asked;
 
 mod broker;
@@ -136,6 +137,10 @@ pub struct SubresourceRequest {
     pub accept: &'static str,
     /// A style sheet wants it, which may be one that the page cannot read.
     pub of_sheet: bool,
+    /// It is that of a `<link rel=preload>` with this number: the answer is kept for the
+    /// real request, see [`super::preloads`].
+    #[doc(hidden)]
+    pub preload: Option<u64>,
 }
 
 impl SubresourceRequest {
@@ -158,6 +163,7 @@ impl SubresourceRequest {
             referrer_policy: None,
             accept: "*/*",
             of_sheet: matches!(destination, Destination::Style | Destination::Image | Destination::Font),
+            preload: None,
         }
     }
 
@@ -225,6 +231,16 @@ impl SubresourceResponse {
     /// Size of the body.
     pub(crate) fn body_len(&self) -> usize {
         self.response.body.len()
+    }
+
+    pub(crate) fn status(&self) -> u16 {
+        self.response.status
+    }
+
+    /// Says that there was an answer, and nothing else about it.
+    pub(crate) fn hollow(status: u16) -> SubresourceResponse {
+        let response = Response { status, headers: Vec::new(), body: Vec::new(), final_url: String::new(), mime: String::new(), charset: None };
+        SubresourceResponse { response, tainting: Tainting::Opaque, redirected: false, exposed: Vec::new() }
     }
 
     /// Where it came from after redirects. Not for script either.
@@ -295,7 +311,7 @@ impl PageSecurity {
     }
 }
 
-enum Failure {
+pub(super) enum Failure {
     /// A rule forbids it.
     Refused(String),
     /// The network's fault.
@@ -385,20 +401,78 @@ fn run(
     // service worker may answer it.
     told: Option<(FetchOptions, bool)>,
 ) -> Result<SubresourceResponse, Failure> {
-    let (how, mut sink) = sink.unzip();
+    let (how, sink) = sink.unzip();
     let deadline = Instant::now() + timeout;
-    let own = &page.origin;
     let mut request = request.clone();
     // A service worker is not asked for what is for service workers.
     let ours = told.as_ref().is_none_or(|(_, ours)| *ours);
+    // What a page process wants was looked for in its own process.
+    let here = told.is_none();
     let (id, options) = match told {
         Some((options, _)) => (None, Some(options)),
         None => page.complete_request(&mut request).unzip(),
     };
     let options: FetchOptions = options.unwrap_or_default();
-    let request = &request;
+    let call = Call { client, page, request: &request, options: &options, id, ours, deadline, limits: (timeout, max_bytes) };
+    if !here {
+        return ask(&call, how, sink);
+    }
+    if let Some(number) = request.preload {
+        return page.preloads().fill(number, &request, deadline, || ask(&call, how, sink));
+    }
+    match page.preloads().claim(page, &request, &options, deadline, how.map(|how| &how.cancel)) {
+        Claim::None => ask(&call, how, sink),
+        Claim::Lent(number) => {
+            let result = ask(&call, how, sink);
+            let cancelled = how.is_some_and(|how| how.cancel.is_cancelled());
+            page.preloads().give_back(number, result.as_ref().ok().map(|r| r.status()), cancelled);
+            result
+        }
+        Claim::Here(kept) => {
+            // The rules for the request itself, as if it was sent now. Where a redirect has led
+            // was judged by the same policies, see `claim`.
+            let mut url = request.url.clone();
+            upgrade(client, page, &mut url, request.destination)?;
+            page.check_url(request.destination.csp(), &url, subject_of(&request, None)).map_err(Failure::Refused)?;
+            if kept.body_len() > max_bytes {
+                return Err(Failure::Network(format!("response larger than {max_bytes} bytes")));
+            }
+            complete(page, &request, id, *kept, false, sink)
+        }
+    }
+}
+
+/// A request with all that is known about it.
+struct Call<'a> {
+    client: &'a Client,
+    page: &'a PageSecurity,
+    request: &'a SubresourceRequest,
+    options: &'a FetchOptions,
+    /// Its number if script has made it.
+    id: Option<u32>,
+    /// Whether a service worker may answer it.
+    ours: bool,
+    deadline: Instant,
+    limits: (Duration, usize),
+}
+
+/// What the policies are asked about.
+fn subject_of<'a>(request: &'a SubresourceRequest, redirected_from: Option<&'a Url>) -> CspSubject<'a> {
+    CspSubject {
+        nonce: &request.nonce,
+        integrity: request.integrity.first().map_or("", String::as_str),
+        parser_inserted: request.parser_inserted,
+        redirected_from,
+        of_sheet: request.of_sheet,
+    }
+}
+
+/// Asks the network, or the browser if that has it.
+fn ask(call: &Call, how: Option<&Carriage>, mut sink: Option<&mut dyn FnMut(Part) -> bool>) -> Result<SubresourceResponse, Failure> {
+    let Call { client, page, request, options, id, ours, deadline, limits: (timeout, max_bytes) } = *call;
+    let own = &page.origin;
     if broker::installed() && matches!(request.url.scheme(), "http" | "https") {
-        return broker::through(client, page, request, &options, id, (timeout, max_bytes), how, sink);
+        return broker::through(client, page, request, options, id, (timeout, max_bytes), how, sink);
     }
     let cache_mode = match options.cache {
         FetchCache::Default => page.cache_mode(),
@@ -446,13 +520,7 @@ fn run(
     let mut unfollowed = false;
     let (response, exposed) = loop {
         upgrade(client, page, &mut url, request.destination)?;
-        let subject = CspSubject {
-            nonce: &request.nonce,
-            integrity: request.integrity.first().map_or("", String::as_str),
-            parser_inserted: request.parser_inserted,
-            redirected_from: (redirects > 0).then_some(&asked),
-            of_sheet: request.of_sheet,
-        };
+        let subject = subject_of(request, (redirects > 0).then_some(&asked));
         page.check_url(request.destination.csp(), &url, subject).map_err(Failure::Refused)?;
 
         match url.scheme() {
@@ -484,7 +552,7 @@ fn run(
 
         if ours && redirects == 0 {
             let asked = Asked {
-                request, options: &options, url: &url, method: &method, headers: &headers, body: &body, until: deadline,
+                request, options, url: &url, method: &method, headers: &headers, body: &body, until: deadline,
                 referrer: referrer.as_ref(), cancel: how.map(|how| &how.cancel),
             };
             if let Some(reply) = crate::service::ask(page, &asked).map_err(Failure::Network)? {
@@ -680,10 +748,23 @@ fn run(
         }
         url = next;
     };
+    let result = SubresourceResponse { response, tainting, redirected: redirects > 0, exposed };
+    complete(page, request, id, result, unfollowed, sink)
+}
 
+/// The checks of an answer that is here as a whole, before anybody gets it.
+fn complete(
+    page: &PageSecurity,
+    request: &SubresourceRequest,
+    id: Option<u32>,
+    result: SubresourceResponse,
+    unfollowed: bool,
+    sink: Option<&mut dyn FnMut(Part) -> bool>,
+) -> Result<SubresourceResponse, Failure> {
+    let (response, tainting) = (&result.response, result.tainting);
     // Other statuses are errors for the caller anyway.
     if (200..300).contains(&response.status) {
-        type_check(&response, request.destination).map_err(Failure::Refused)?;
+        type_check(response, request.destination).map_err(Failure::Refused)?;
         for integrity in request.integrity.iter().filter(|i| !parse_integrity(i).is_empty()) {
             if tainting == Tainting::Opaque {
                 return refuse("integrity can only be checked with CORS; the element needs a crossorigin attribute");
@@ -693,7 +774,6 @@ fn run(
             }
         }
     }
-    let result = SubresourceResponse { response, tainting, redirected: redirects > 0, exposed };
     page.note_response(request.destination, id, &result, &result.response.final_url, unfollowed);
     if let Some(sink) = sink {
         sink(Part::Head(result.clone()));
@@ -826,7 +906,7 @@ fn type_check(response: &Response, destination: Destination) -> Result<(), Strin
     Err(format!("not a {what} ({kind}{})", if nosniff { ", nosniff" } else { "" }))
 }
 
-pub(super) fn is_javascript(mime: &str) -> bool {
+pub(crate) fn is_javascript(mime: &str) -> bool {
     matches!(
         mime,
         "text/javascript"
