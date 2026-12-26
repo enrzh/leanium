@@ -18,6 +18,7 @@
 //! - [`confine_decoder`] does so for one that runs a decoder of the system. Only such
 //!   a process may give bytes of a page to the decoders of [`aac`], [`audio`], [`papers`] and [`video`] and to [`decode_avif`];
 //!   all others go through `lean_decode`.
+//! - `metal` (macOS on Apple silicon) draws with the graphics processor, for WebGL.
 //! - [`reduces_motion`] asks whether the user wants less motion.
 //! - [`tell_crashes`] sends a [`Crash`] through a pipe before a signal ends the
 //!   process, with the [`Job`] of the thread.
@@ -52,6 +53,8 @@ mod frozen;
 mod handles;
 mod imageio;
 mod languages;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod metal;
 #[cfg(target_os = "macos")]
 mod mac_app;
 mod motion;

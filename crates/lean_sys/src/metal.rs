@@ -1,0 +1,1253 @@
+//! The graphics processor, for WebGL (`lean_paint::webgl`).
+//!
+//! Nothing of it is there before [`Gpu::open`]: the framework is opened by its path, not linked,
+//! so programs that never draw with it do not load it. A process that is [fenced
+//! in](crate::confine_page) gets none.
+//!
+//! The functions check every range themselves, so that no arguments make them read or write
+//! outside of a buffer or a picture. What they cannot check is the program: its text has to come
+//! from a translator that keeps every index within its array.
+//!
+//! All pictures begin with zeros. Buffers are only written by the processor and only read by the
+//! graphics processor; one that is still being read is replaced by a copy when it is written.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::ffi::{c_void, CStr};
+use std::ptr;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Duration;
+
+use block2::RcBlock;
+use objc2::encode::{Encode, Encoding};
+use objc2::msg_send;
+use objc2::rc::{autoreleasepool, Retained};
+use objc2::runtime::{AnyClass, AnyObject};
+
+use crate::mac_app::{string, text_of};
+
+type Object = Retained<AnyObject>;
+
+/// Bytes that one [`Gpu`] and all of the process may hold.
+const MOST: usize = 512 << 20;
+const MOST_ALL: usize = 1 << 30;
+/// Work that has been handed over and is not done.
+const UNDER_WAY: u64 = 3;
+/// How long to wait for work. The system ends what takes too long after some seconds itself.
+const PATIENCE: Duration = Duration::from_secs(5);
+/// Bytes made, and draws, after which work is handed over: what is dropped lives until then.
+const FRESH: usize = 128 << 20;
+const DRAWS: usize = 4096;
+/// The longest side of a picture.
+pub const MAX_SIDE: u32 = 8192;
+/// The buffers for vertices begin here; the first one has the constants.
+const FIRST_BUFFER: usize = 8;
+/// Constants up to here need no buffer.
+const INLINE: usize = 4096;
+
+const RGBA8: usize = 70;
+const DEPTH_STENCIL: usize = 260;
+
+static FENCED: AtomicBool = AtomicBool::new(false);
+static ALL: AtomicUsize = AtomicUsize::new(0);
+
+/// This process gets no graphics processor from now on.
+pub(crate) fn forbid() {
+    FENCED.store(true, Ordering::Relaxed);
+}
+
+/// Whether [`Gpu::open`] has a chance. Loads nothing.
+pub fn available() -> bool {
+    !FENCED.load(Ordering::Relaxed)
+}
+
+macro_rules! plain {
+    ($name:ident { $($field:ident: $kind:ty),* }) => {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct $name { $($field: $kind),* }
+        // SAFETY: laid out as the system has it; its name is not in the encoding.
+        unsafe impl Encode for $name {
+            const ENCODING: Encoding = Encoding::Struct("?", &[$(<$kind>::ENCODING),*]);
+        }
+    };
+}
+// `MTLOrigin` and `MTLSize`, `MTLClearColor`, `MTLViewport`, `MTLScissorRect`
+plain!(Three { x: usize, y: usize, z: usize });
+plain!(Color4 { r: f64, g: f64, b: f64, a: f64 });
+plain!(View { x: f64, y: f64, w: f64, h: f64, near: f64, far: f64 });
+plain!(Cut { x: usize, y: usize, w: usize, h: usize });
+
+/// Bytes that count for the limits as long as this lives.
+struct Held {
+    bytes: usize,
+    own: Rc<Cell<usize>>,
+}
+
+impl Held {
+    fn new(bytes: usize, own: &Rc<Cell<usize>>) -> Option<Held> {
+        if own.get().checked_add(bytes)? > MOST {
+            return None;
+        }
+        if ALL.fetch_add(bytes, Ordering::Relaxed).saturating_add(bytes) > MOST_ALL {
+            ALL.fetch_sub(bytes, Ordering::Relaxed);
+            return None;
+        }
+        own.set(own.get() + bytes);
+        Some(Held { bytes, own: own.clone() })
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.own.set(self.own.get().saturating_sub(self.bytes));
+        ALL.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+/// How far the work is.
+#[derive(Default)]
+struct Progress {
+    state: Mutex<(u64, bool)>,
+    changed: Condvar,
+}
+
+impl Progress {
+    fn done(&self) -> u64 {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).0
+    }
+
+    /// Waits until the work with this number is done. False if that takes too long or some work failed.
+    fn wait(&self, number: u64) -> bool {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (state, late) =
+            self.changed.wait_timeout_while(state, PATIENCE, |s| s.0 < number && !s.1).unwrap_or_else(PoisonError::into_inner);
+        !late.timed_out() && !state.1
+    }
+}
+
+/// Numbers for vertices or indices.
+pub struct Buffer {
+    object: Object,
+    len: usize,
+    /// The last work that reads it.
+    used: Cell<u64>,
+    /// The highest index in a part of it: offset, count, whether they have 32 bits.
+    highest: RefCell<HashMap<(usize, usize, bool), u32>>,
+    held: Held,
+}
+
+impl Buffer {
+    /// Its bytes.
+    pub fn bytes(&self) -> &[u8] {
+        if self.len == 0 {
+            return &[];
+        }
+        // SAFETY: shared memory of at least `len` bytes that were all set when it was made. It is
+        // only written by `Gpu::write`, which wants it for itself alone.
+        unsafe {
+            let at: *mut c_void = msg_send![&*self.object, contents];
+            if at.is_null() {
+                return &[];
+            }
+            std::slice::from_raw_parts(at.cast::<u8>(), self.len)
+        }
+    }
+
+    /// The highest of `count` indices from byte `offset` on, or `None` if they are not all in it.
+    /// They have 32 bits if `wide`, or else 16.
+    pub fn highest(&self, offset: usize, count: usize, wide: bool) -> Option<u32> {
+        let key = (offset, count, wide);
+        if let Some(known) = self.highest.borrow().get(&key) {
+            return Some(*known);
+        }
+        let size = if wide { 4 } else { 2 };
+        let part = self.bytes().get(offset..offset.checked_add(count.checked_mul(size)?)?)?;
+        let most = if wide {
+            part.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).max()
+        } else {
+            part.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).max().map(u32::from)
+        }?;
+        let mut known = self.highest.borrow_mut();
+        if known.len() >= 1024 {
+            known.clear();
+        }
+        known.insert(key, most);
+        Some(most)
+    }
+}
+
+/// What a [`Texture`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Red, green, blue and alpha with 8 bits each.
+    Flat,
+    /// Six of them.
+    Cube,
+    /// Depth with 32 bits, and 8 bits of stencil. It cannot be read by programs.
+    Depth,
+}
+
+/// A picture that the graphics processor has. Line 0 is where `t` is 0.
+pub struct Texture {
+    object: Object,
+    kind: Kind,
+    width: u32,
+    height: u32,
+    levels: u32,
+    _held: Held,
+}
+
+impl Texture {
+    /// Width and height of the largest level.
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+    /// How many levels there are.
+    pub fn levels(&self) -> u32 {
+        self.levels
+    }
+
+    fn level(&self, level: u32) -> Option<(u32, u32)> {
+        (level < self.levels).then(|| ((self.width >> level).max(1), (self.height >> level).max(1)))
+    }
+
+    /// Whether an area of a level is in it, and not empty.
+    fn has(&self, at: Spot, [x, y, w, h]: [u32; 4]) -> bool {
+        let within = |v: u32, len: u32, side: u32| len > 0 && v.checked_add(len).is_some_and(|end| end <= side);
+        at.face < if self.kind == Kind::Cube { 6 } else { 1 } && self.level(at.level).is_some_and(|s| within(x, w, s.0) && within(y, h, s.1))
+    }
+}
+
+/// A level and a side of a cube.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Spot {
+    /// 0 for the largest.
+    pub level: u32,
+    /// 0 for what is no cube.
+    pub face: u32,
+}
+
+/// How pictures are read. The numbers are those of the system.
+pub struct Sampler(Object);
+
+/// What depth and stencil do. The numbers are those of the system.
+pub struct DepthState(Object);
+
+/// One side of the stencil test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[allow(missing_docs)]
+pub struct Stencil {
+    pub compare: u8,
+    pub fail: u8,
+    pub depth_fail: u8,
+    pub pass: u8,
+    pub read: u32,
+    pub write: u32,
+}
+
+/// Two functions that belong together.
+pub struct Program {
+    vertex: Object,
+    fragment: Object,
+    registers: [u32; 2],
+    cubes: [Vec<bool>; 2],
+}
+
+/// Where one input of a vertex function comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Fetch {
+    /// Its number in the program.
+    pub location: u32,
+    /// How the numbers are written.
+    pub format: Format,
+    /// Bytes from one vertex to the next, a multiple of 4. 0 for the same value everywhere, which must be four floats.
+    pub stride: u32,
+}
+
+/// Up to four numbers that become floats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Format {
+    /// What each of them is.
+    pub number: Number,
+    /// 1 to 4.
+    pub count: u8,
+}
+
+/// The integers become -1 to 1, or 0 to 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[allow(missing_docs)]
+pub enum Number {
+    Float,
+    I8,
+    U8,
+    I16,
+    U16,
+}
+
+impl Format {
+    /// Bytes for one vertex.
+    pub fn bytes(self) -> u32 {
+        let one = match self.number {
+            Number::Float => 4,
+            Number::I8 | Number::U8 => 1,
+            Number::I16 | Number::U16 => 2,
+        };
+        one * u32::from(self.count)
+    }
+
+    /// `MTLVertexFormat`
+    fn code(self) -> Option<usize> {
+        let (one, two) = match self.number {
+            Number::Float => (28, 29),
+            Number::U8 => (47, 7),
+            Number::I8 => (48, 10),
+            Number::U16 => (51, 19),
+            Number::I16 => (52, 22),
+        };
+        match self.count {
+            1 => Some(one),
+            2..=4 => Some(two + usize::from(self.count) - 2),
+            _ => None,
+        }
+    }
+}
+
+/// Mixing with what is there: for color and for alpha the operation, the factor of the new and that of
+/// the old. The numbers are those of the system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[allow(missing_docs)]
+pub struct Blend {
+    pub color: [u8; 3],
+    pub alpha: [u8; 3],
+}
+
+/// What a [`Pipeline`] is made for.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[allow(missing_docs)]
+pub struct Setup {
+    pub inputs: Vec<Fetch>,
+    pub blend: Option<Blend>,
+    /// Red, green, blue, alpha.
+    pub mask: [bool; 4],
+    pub has_color: bool,
+    pub has_depth: bool,
+}
+
+/// A program with the way its vertices are read and its colors are written.
+pub struct Pipeline {
+    object: Object,
+    setup: Setup,
+    registers: [u32; 2],
+    cubes: [Vec<bool>; 2],
+}
+
+/// What is drawn on. Both have the same size, or the smaller one counts.
+#[derive(Clone, Copy, Default)]
+pub struct Target<'a> {
+    /// A picture that is not [`Kind::Depth`].
+    pub color: Option<(&'a Texture, Spot)>,
+    /// One that is.
+    pub depth: Option<&'a Texture>,
+}
+
+impl Target<'_> {
+    /// Width and height, if that is something to draw on.
+    fn size(&self) -> Option<(u32, u32)> {
+        let color = match self.color {
+            Some((t, at)) => {
+                if t.kind == Kind::Depth || !t.has(at, [0, 0, 1, 1]) {
+                    return None;
+                }
+                t.level(at.level)
+            }
+            None => None,
+        };
+        let depth = match self.depth {
+            Some(t) if t.kind != Kind::Depth => return None,
+            Some(t) => Some(t.size()),
+            None => None,
+        };
+        match (color, depth) {
+            (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.min(b.1))),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn key(&self) -> Key {
+        let address = |t: &Texture| Retained::as_ptr(&t.object) as usize;
+        (self.color.map(|(t, at)| (address(t), at)), self.depth.map(address))
+    }
+}
+
+type Key = (Option<(usize, Spot)>, Option<usize>);
+
+/// Where the numbers of an input are.
+#[derive(Clone, Copy)]
+pub enum Source<'a> {
+    /// From this byte on, a multiple of 4.
+    Buffer(&'a Buffer, usize),
+    /// For all vertices.
+    Value([f32; 4]),
+}
+
+/// What the vertices make.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub enum Shape {
+    Points = 0,
+    Lines = 1,
+    LineStrip = 2,
+    Triangles = 3,
+    TriangleStrip = 4,
+}
+
+/// Which vertices.
+#[derive(Clone, Copy)]
+#[allow(missing_docs)]
+pub enum Vertices<'a> {
+    Row { first: u32, count: u32 },
+    /// Indices of 32 bits if `wide`, or else of 16, from byte `offset` on.
+    Listed { buffer: &'a Buffer, offset: usize, count: u32, wide: bool },
+}
+
+/// One call to draw.
+pub struct Draw<'a> {
+    /// What to draw on.
+    pub target: Target<'a>,
+    /// How.
+    pub pipeline: &'a Pipeline,
+    /// Depth and stencil.
+    pub depth: &'a DepthState,
+    /// One for each of the inputs of the pipeline.
+    pub sources: &'a [Source<'a>],
+    /// For the vertex and the fragment function.
+    pub constants: [&'a [f32]; 2],
+    /// Likewise, one for each that the program has.
+    pub textures: [&'a [(&'a Texture, &'a Sampler)]; 2],
+    /// x, y, width, height, the depth of what is near and of what is far.
+    pub viewport: [f64; 6],
+    /// x, y, width, height. What lies outside of the target is cut off.
+    pub scissor: [u32; 4],
+    /// 0: both sides are drawn, 1: not the front, 2: not the back.
+    pub cull: u8,
+    /// Whether the front goes against the clock, as seen with line 0 at the top.
+    pub front_is_left: bool,
+    /// For blending.
+    pub blend_color: [f32; 4],
+    /// For the front and the back.
+    pub stencil: [u32; 2],
+    /// Added to the depth, and times the slope.
+    pub bias: [f32; 2],
+    /// Points, lines, triangles.
+    pub shape: Shape,
+    /// Which.
+    pub vertices: Vertices<'a>,
+}
+
+/// Why something was not done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// It reaches out of a buffer or a picture, or does not fit together.
+    Wrong,
+    /// There is no memory, or it is over the limit.
+    Memory,
+    /// Some work failed or took too long. Nothing works any more.
+    Lost,
+}
+
+enum Encoder {
+    Draw(Object, Key),
+    Copy(Object),
+}
+
+/// A connection to the graphics processor. It stays on its thread.
+pub struct Gpu {
+    device: Object,
+    queue: Object,
+    /// What is written now.
+    commands: Option<Object>,
+    encoder: Option<Encoder>,
+    progress: Arc<Progress>,
+    /// The number of the last work handed over.
+    sent: u64,
+    bytes: Rc<Cell<usize>>,
+    fresh: usize,
+    draws: usize,
+    lost: bool,
+}
+
+/// `MTLCreateSystemDefaultDevice`, from the framework of the system.
+fn device() -> Option<Object> {
+    const PATH: &CStr = c"/System/Library/Frameworks/Metal.framework/Metal";
+    // SAFETY: the path is a C string; the framework is one of the system and is never closed, so its
+    // classes and functions stay.
+    let library = unsafe { libc::dlopen(PATH.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+    if library.is_null() {
+        return None;
+    }
+    // SAFETY: a handle that is open, and a C string.
+    let found = unsafe { libc::dlsym(library, c"MTLCreateSystemDefaultDevice".as_ptr()) };
+    if found.is_null() {
+        return None;
+    }
+    // SAFETY: the function of that name takes nothing and returns an object that belongs to the
+    // caller, or null.
+    unsafe {
+        let make: unsafe extern "C" fn() -> *mut AnyObject = std::mem::transmute(found);
+        Retained::from_raw(make())
+    }
+}
+
+fn class(name: &CStr) -> Option<&'static AnyClass> {
+    AnyClass::get(name)
+}
+
+/// A new object of a class for describing something.
+fn new(name: &CStr) -> Option<Object> {
+    let class = class(name)?;
+    // SAFETY: the classes that are asked for have `new`, as every other.
+    unsafe { msg_send![class, new] }
+}
+
+/// The first element of what `colorAttachments` and the like return.
+fn at(list: &AnyObject, i: usize) -> Option<Object> {
+    // SAFETY: only called with those arrays of descriptors, and with an index that they have.
+    unsafe { msg_send![list, objectAtIndexedSubscript: i] }
+}
+
+impl Gpu {
+    /// Opens the graphics processor. `None` if there is none for this process.
+    pub fn open() -> Option<Gpu> {
+        if !available() {
+            return None;
+        }
+        autoreleasepool(|_| {
+            let device = device()?;
+            // SAFETY: a method of every device, without arguments.
+            let queue: Option<Object> = unsafe { msg_send![&*device, newCommandQueue] };
+            Some(Gpu {
+                device,
+                queue: queue?,
+                commands: None,
+                encoder: None,
+                progress: Arc::default(),
+                sent: 0,
+                bytes: Rc::default(),
+                fresh: 0,
+                draws: 0,
+                lost: false,
+            })
+        })
+    }
+
+    /// Whether some work failed. Then nothing works any more.
+    pub fn is_lost(&self) -> bool {
+        self.lost
+    }
+
+    /// Bytes of its buffers and pictures.
+    pub fn bytes(&self) -> usize {
+        self.bytes.get()
+    }
+
+    /// Whether a buffer was made here, as only then the numbers of works mean the same.
+    fn owns(&self, buffer: &Buffer) -> bool {
+        Rc::ptr_eq(&buffer.held.own, &self.bytes)
+    }
+
+    // ----- work -----
+
+    fn commands(&mut self) -> Result<Object, Refused> {
+        if self.lost {
+            return Err(Refused::Lost);
+        }
+        if let Some(commands) = &self.commands {
+            return Ok(commands.clone());
+        }
+        // SAFETY: a method of every queue, without arguments. There are never as many under way
+        // that it waits.
+        let commands: Option<Object> = unsafe { msg_send![&*self.queue, commandBuffer] };
+        self.commands = commands.clone();
+        commands.ok_or(Refused::Memory)
+    }
+
+    fn end(&mut self) {
+        if let Some(Encoder::Draw(encoder, _) | Encoder::Copy(encoder)) = self.encoder.take() {
+            // SAFETY: an encoder that is open, which happens once.
+            let () = unsafe { msg_send![&*encoder, endEncoding] };
+        }
+    }
+
+    /// The encoder for copies.
+    fn copies(&mut self) -> Result<Object, Refused> {
+        if let Some(Encoder::Copy(encoder)) = &self.encoder {
+            return Ok(encoder.clone());
+        }
+        self.end();
+        let commands = self.commands()?;
+        // SAFETY: commands that were not handed over yet, with no encoder open.
+        let encoder: Option<Object> = unsafe { msg_send![&*commands, blitCommandEncoder] };
+        let encoder = encoder.ok_or(Refused::Memory)?;
+        self.encoder = Some(Encoder::Copy(encoder.clone()));
+        Ok(encoder)
+    }
+
+    /// Hands over all that was asked for. Waits if too much is under way.
+    pub fn flush(&mut self) -> Result<(), Refused> {
+        autoreleasepool(|_| self.hand_over())
+    }
+
+    fn hand_over(&mut self) -> Result<(), Refused> {
+        self.end();
+        self.fresh = 0;
+        self.draws = 0;
+        let Some(commands) = self.commands.take() else { return if self.lost { Err(Refused::Lost) } else { Ok(()) } };
+        self.sent += 1;
+        let (number, progress) = (self.sent, self.progress.clone());
+        let block = RcBlock::new(move |commands: *mut AnyObject| {
+            // SAFETY: the system calls it with the commands, which have a status: 4 is done, 5 failed.
+            let status: usize = if commands.is_null() { 5 } else { unsafe { msg_send![commands, status] } };
+            let mut state = progress.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.0 = state.0.max(number);
+            state.1 |= status != 4;
+            progress.changed.notify_all();
+        });
+        // SAFETY: the commands have no encoder open and were not handed over before. The block is copied
+        // and called once, on another thread; all that it has can go there.
+        unsafe {
+            let () = msg_send![&*commands, addCompletedHandler: &*block];
+            let () = msg_send![&*commands, commit];
+        }
+        self.wait_for(self.sent.saturating_sub(UNDER_WAY))
+    }
+
+    fn wait_for(&mut self, number: u64) -> Result<(), Refused> {
+        if !self.lost && !self.progress.wait(number) {
+            self.lost = true;
+        }
+        if self.lost {
+            return Err(Refused::Lost);
+        }
+        Ok(())
+    }
+
+    /// Hands over all and waits until it is done.
+    pub fn finish(&mut self) -> Result<(), Refused> {
+        self.flush()?;
+        self.wait_for(self.sent)
+    }
+
+    /// Notes that memory was made.
+    fn made(&mut self, bytes: usize) -> Result<(), Refused> {
+        self.fresh = self.fresh.saturating_add(bytes);
+        if self.fresh > FRESH {
+            self.hand_over()?;
+        }
+        Ok(())
+    }
+
+    // ----- buffers -----
+
+    /// Memory that both processors see, with these bytes, or zeros for `Err`.
+    fn memory(&mut self, content: Result<&[u8], usize>) -> Result<Object, Refused> {
+        let len = content.map_or_else(|n| n, <[u8]>::len).max(16);
+        self.made(len)?;
+        // SAFETY: a method of every device; the options say that both processors see it, and that no
+        // one else follows who uses it. The length is not 0 and at most `MOST`.
+        let made: Option<Object> = unsafe { msg_send![&*self.device, newBufferWithLength: len, options: 0usize] };
+        let made = made.ok_or(Refused::Memory)?;
+        // SAFETY: new memory of `len` bytes, which nobody else has.
+        unsafe {
+            let to: *mut c_void = msg_send![&*made, contents];
+            if to.is_null() {
+                return Err(Refused::Memory);
+            }
+            ptr::write_bytes(to.cast::<u8>(), 0, len);
+            if let Ok(bytes) = content {
+                ptr::copy_nonoverlapping(bytes.as_ptr(), to.cast::<u8>(), bytes.len());
+            }
+        }
+        Ok(made)
+    }
+
+    /// A buffer with zeros.
+    pub fn buffer(&mut self, len: usize) -> Result<Buffer, Refused> {
+        let held = Held::new(len.max(16), &self.bytes).ok_or(Refused::Memory)?;
+        let object = autoreleasepool(|_| self.memory(Err(len)))?;
+        Ok(Buffer { object, len, used: Cell::new(0), highest: RefCell::default(), held })
+    }
+
+    /// A buffer with these bytes.
+    pub fn buffer_with(&mut self, bytes: &[u8]) -> Result<Buffer, Refused> {
+        let held = Held::new(bytes.len().max(16), &self.bytes).ok_or(Refused::Memory)?;
+        let object = autoreleasepool(|_| self.memory(Ok(bytes)))?;
+        Ok(Buffer { object, len: bytes.len(), used: Cell::new(0), highest: RefCell::default(), held })
+    }
+
+    /// Replaces a part of a buffer.
+    pub fn write(&mut self, buffer: &mut Buffer, offset: usize, bytes: &[u8]) -> Result<(), Refused> {
+        if !self.owns(buffer) || offset.checked_add(bytes.len()).is_none_or(|end| end > buffer.len) {
+            return Err(Refused::Wrong);
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if buffer.used.get() > self.progress.done() {
+            // What was asked for before must still see the old bytes.
+            buffer.object = autoreleasepool(|_| self.memory(Ok(buffer.bytes())))?;
+            buffer.used.set(0);
+        }
+        buffer.highest.borrow_mut().clear();
+        // SAFETY: the part lies in the memory of the buffer, which no work reads now, and which nobody
+        // here looks at, as it is borrowed for this alone.
+        unsafe {
+            let to: *mut c_void = msg_send![&*buffer.object, contents];
+            if to.is_null() {
+                return Err(Refused::Memory);
+            }
+            ptr::copy_nonoverlapping(bytes.as_ptr(), to.cast::<u8>().add(offset), bytes.len());
+        }
+        Ok(())
+    }
+
+    // ----- pictures -----
+
+    /// A picture with zeros in all of its levels, and with a depth of 1 if it is for depth.
+    pub fn texture(&mut self, kind: Kind, width: u32, height: u32, levels: u32) -> Result<Texture, Refused> {
+        let most = 32 - width.max(height).leading_zeros();
+        let fits = (1..=MAX_SIDE).contains(&width) && (1..=MAX_SIDE).contains(&height) && (1..=most).contains(&levels);
+        if !fits || (kind == Kind::Cube && width != height) || (kind == Kind::Depth && levels != 1) {
+            return Err(Refused::Wrong);
+        }
+        let faces = if kind == Kind::Cube { 6 } else { 1 };
+        let one = |l: u32| (width >> l).max(1) as usize * (height >> l).max(1) as usize * if kind == Kind::Depth { 5 } else { 4 };
+        let bytes = (0..levels).map(one).sum::<usize>() * faces as usize;
+        let held = Held::new(bytes, &self.bytes).ok_or(Refused::Memory)?;
+        autoreleasepool(|_| {
+            self.made(bytes)?;
+            let descriptor = new(c"MTLTextureDescriptor").ok_or(Refused::Memory)?;
+            let format = if kind == Kind::Depth { DEPTH_STENCIL } else { RGBA8 };
+            // SAFETY: setters of the descriptor with numbers that they know: type 2 is flat, 5 a cube;
+            // storage 2 is for the graphics processor alone; usage 1 and 4 are reading and drawing on.
+            let object: Option<Object> = unsafe {
+                let d = &*descriptor;
+                let () = msg_send![d, setTextureType: if kind == Kind::Cube { 5usize } else { 2usize }];
+                let () = msg_send![d, setPixelFormat: format];
+                let () = msg_send![d, setWidth: width as usize];
+                let () = msg_send![d, setHeight: height as usize];
+                let () = msg_send![d, setMipmapLevelCount: levels as usize];
+                let () = msg_send![d, setStorageMode: 2usize];
+                let () = msg_send![d, setUsage: 5usize];
+                msg_send![&*self.device, newTextureWithDescriptor: d]
+            };
+            let texture = Texture { object: object.ok_or(Refused::Memory)?, kind, width, height, levels, _held: held };
+            // What was in the memory before is not for anyone to see.
+            for level in 0..levels {
+                for face in 0..faces {
+                    let target = match kind {
+                        Kind::Depth => Target { color: None, depth: Some(&texture) },
+                        _ => Target { color: Some((&texture, Spot { level, face })), depth: None },
+                    };
+                    self.pass(&target, Some([0.0; 4]), Some(1.0), Some(0))?;
+                }
+            }
+            self.end();
+            Ok(texture)
+        })
+    }
+
+    /// Replaces an area (x, y, width, height) with RGBA, line by line.
+    pub fn upload(&mut self, texture: &Texture, at: Spot, area: [u32; 4], pixels: &[u8]) -> Result<(), Refused> {
+        let [x, y, w, h] = area.map(|v| v as usize);
+        if texture.kind == Kind::Depth || !texture.has(at, area) || pixels.len() != w * h * 4 {
+            return Err(Refused::Wrong);
+        }
+        autoreleasepool(|_| {
+            let from = self.memory(Ok(pixels))?;
+            let encoder = self.copies()?;
+            // SAFETY: the area is in the level and the buffer has all of its bytes, as was checked. The
+            // commands keep both.
+            unsafe {
+                let () = msg_send![
+                    &*encoder,
+                    copyFromBuffer: &*from,
+                    sourceOffset: 0usize,
+                    sourceBytesPerRow: w * 4,
+                    sourceBytesPerImage: w * h * 4,
+                    sourceSize: Three { x: w, y: h, z: 1 },
+                    toTexture: &*texture.object,
+                    destinationSlice: at.face as usize,
+                    destinationLevel: at.level as usize,
+                    destinationOrigin: Three { x, y, z: 0 }
+                ];
+            }
+            Ok(())
+        })
+    }
+
+    /// Copies a whole level to one of the same size in another picture.
+    pub fn copy(&mut self, from: &Texture, at: Spot, to: &Texture, there: Spot) -> Result<(), Refused> {
+        let size = from.level(at.level).ok_or(Refused::Wrong)?;
+        let area = [0, 0, size.0, size.1];
+        let depth = from.kind == Kind::Depth || to.kind == Kind::Depth;
+        if depth || !from.has(at, area) || !to.has(there, area) || to.level(there.level) != Some(size) || ptr::eq(from, to) {
+            return Err(Refused::Wrong);
+        }
+        autoreleasepool(|_| {
+            let encoder = self.copies()?;
+            // SAFETY: both levels have the size that is copied, and are not the same.
+            unsafe {
+                let () = msg_send![
+                    &*encoder,
+                    copyFromTexture: &*from.object,
+                    sourceSlice: at.face as usize,
+                    sourceLevel: at.level as usize,
+                    sourceOrigin: Three { x: 0, y: 0, z: 0 },
+                    sourceSize: Three { x: size.0 as usize, y: size.1 as usize, z: 1 },
+                    toTexture: &*to.object,
+                    destinationSlice: there.face as usize,
+                    destinationLevel: there.level as usize,
+                    destinationOrigin: Three { x: 0, y: 0, z: 0 }
+                ];
+            }
+            Ok(())
+        })
+    }
+
+    /// Makes the smaller levels from the largest.
+    pub fn shrink(&mut self, texture: &Texture) -> Result<(), Refused> {
+        if texture.kind == Kind::Depth {
+            return Err(Refused::Wrong);
+        }
+        if texture.levels == 1 {
+            return Ok(());
+        }
+        autoreleasepool(|_| {
+            let encoder = self.copies()?;
+            // SAFETY: the picture has more than one level and a format that can be drawn on and smoothed.
+            let () = unsafe { msg_send![&*encoder, generateMipmapsForTexture: &*texture.object] };
+            Ok(())
+        })
+    }
+
+    /// Reads an area (x, y, width, height) as RGBA, line by line, and waits for it.
+    pub fn read(&mut self, texture: &Texture, at: Spot, area: [u32; 4]) -> Result<Vec<u8>, Refused> {
+        let [x, y, w, h] = area.map(|v| v as usize);
+        if texture.kind == Kind::Depth || !texture.has(at, area) {
+            return Err(Refused::Wrong);
+        }
+        let len = w * h * 4;
+        let _held = Held::new(len, &self.bytes).ok_or(Refused::Memory)?;
+        autoreleasepool(|_| {
+            let to = self.memory(Err(len))?;
+            let encoder = self.copies()?;
+            // SAFETY: the area is in the level, and the buffer has room for all of it.
+            unsafe {
+                let () = msg_send![
+                    &*encoder,
+                    copyFromTexture: &*texture.object,
+                    sourceSlice: at.face as usize,
+                    sourceLevel: at.level as usize,
+                    sourceOrigin: Three { x, y, z: 0 },
+                    sourceSize: Three { x: w, y: h, z: 1 },
+                    toBuffer: &*to,
+                    destinationOffset: 0usize,
+                    destinationBytesPerRow: w * 4,
+                    destinationBytesPerImage: len
+                ];
+            }
+            self.hand_over()?;
+            self.wait_for(self.sent)?;
+            // SAFETY: memory of `len` bytes that were set when it was made. The work that wrote to it is
+            // done, and nothing else has it.
+            unsafe {
+                let from: *mut c_void = msg_send![&*to, contents];
+                if from.is_null() {
+                    return Err(Refused::Memory);
+                }
+                Ok(std::slice::from_raw_parts(from.cast::<u8>(), len).to_vec())
+            }
+        })
+    }
+
+    /// How to read pictures. `shrunk` and `grown` are 0 for the nearest and 1 for smooth, `between` levels 0 for
+    /// the largest level only, 1 for the nearest and 2 for smooth. `wrap` is for both directions: 0 the edge,
+    /// 2 again, 3 mirrored.
+    pub fn sampler(&mut self, shrunk: u8, grown: u8, between: u8, wrap: [u8; 2]) -> Result<Sampler, Refused> {
+        let known = |v: u8| matches!(v, 0 | 2 | 3);
+        if shrunk > 1 || grown > 1 || between > 2 || !known(wrap[0]) || !known(wrap[1]) {
+            return Err(Refused::Wrong);
+        }
+        autoreleasepool(|_| {
+            let descriptor = new(c"MTLSamplerDescriptor").ok_or(Refused::Memory)?;
+            // SAFETY: setters of the descriptor with numbers that they know.
+            let object: Option<Object> = unsafe {
+                let d = &*descriptor;
+                let () = msg_send![d, setMinFilter: usize::from(shrunk)];
+                let () = msg_send![d, setMagFilter: usize::from(grown)];
+                let () = msg_send![d, setMipFilter: usize::from(between)];
+                let () = msg_send![d, setSAddressMode: usize::from(wrap[0])];
+                let () = msg_send![d, setTAddressMode: usize::from(wrap[1])];
+                msg_send![&*self.device, newSamplerStateWithDescriptor: d]
+            };
+            object.map(Sampler).ok_or(Refused::Memory)
+        })
+    }
+
+    // ----- programs -----
+
+    /// Compiles a program for Metal with the functions `vs` and `fs`. `registers` are the constants of both,
+    /// each four floats; `cubes` says of each of their pictures whether it is a cube.
+    ///
+    /// The text must keep every index within its array: nothing else holds it there.
+    pub fn program(&mut self, source: &str, registers: [u32; 2], cubes: [Vec<bool>; 2]) -> Result<Program, String> {
+        if registers.iter().any(|r| *r == 0 || *r > 4096) || cubes.iter().any(|c| c.len() > 16) {
+            return Err("the program is too large".into());
+        }
+        autoreleasepool(|_| {
+            let options = new(c"MTLCompileOptions").ok_or("there is no compiler")?;
+            let source = string(source);
+            let mut error: *mut AnyObject = ptr::null_mut();
+            // SAFETY: setters that take a bool. The compiler takes a text, the options and a place for an
+            // error, which belongs to the pool around this.
+            let library: Option<Object> = unsafe {
+                // Numbers that are none must stay what they are, as the checks of indices rely on it.
+                let () = msg_send![&*options, setFastMathEnabled: false];
+                let () = msg_send![&*options, setPreserveInvariance: true];
+                msg_send![&*self.device, newLibraryWithSource: &*source, options: &*options, error: &mut error]
+            };
+            let Some(library) = library else { return Err(why(error)) };
+            let function = |name: &str| -> Result<Object, String> {
+                let name = string(name);
+                // SAFETY: a method of every library, which takes a text.
+                let found: Option<Object> = unsafe { msg_send![&*library, newFunctionWithName: &*name] };
+                found.ok_or_else(|| "the program has no entry".into())
+            };
+            Ok(Program { vertex: function("vs")?, fragment: function("fs")?, registers, cubes })
+        })
+    }
+
+    /// Makes a program ready for drawing.
+    pub fn pipeline(&mut self, program: &Program, setup: &Setup) -> Result<Pipeline, String> {
+        let wrong = || "the vertices cannot be read in this way".to_owned();
+        let mut seen = [false; 16];
+        for f in &setup.inputs {
+            let place = seen.get_mut(f.location as usize).ok_or_else(wrong)?;
+            let constant = f.stride == 0 && f.format == Format { number: Number::Float, count: 4 };
+            let stepped = f.stride % 4 == 0 && f.stride <= 2048 && f.stride >= f.format.bytes();
+            if std::mem::replace(place, true) || f.format.code().is_none() || !(constant || stepped) {
+                return Err(wrong());
+            }
+        }
+        if setup.blend.is_some_and(|b| b.color[0] > 4 || b.alpha[0] > 4 || b.color[1..].iter().chain(&b.alpha[1..]).any(|f| *f > 14)) {
+            return Err(wrong());
+        }
+        autoreleasepool(|_| {
+            let none = || "there is no memory".to_owned();
+            let d = new(c"MTLRenderPipelineDescriptor").ok_or_else(none)?;
+            let mut error: *mut AnyObject = ptr::null_mut();
+            // SAFETY: setters of descriptors with numbers that were checked: formats, steps (0 for the same
+            // everywhere, 1 for each vertex), factors and operations. There are 31 places for
+            // attributes and buffers, and at most 8 + 16 are in use.
+            let object: Option<Object> = unsafe {
+                let () = msg_send![&*d, setVertexFunction: &*program.vertex];
+                let () = msg_send![&*d, setFragmentFunction: &*program.fragment];
+                if !setup.inputs.is_empty() {
+                    let vertices = new(c"MTLVertexDescriptor").ok_or_else(none)?;
+                    let attributes: Object = msg_send![&*vertices, attributes];
+                    let layouts: Object = msg_send![&*vertices, layouts];
+                    for f in &setup.inputs {
+                        let location = f.location as usize;
+                        let buffer = FIRST_BUFFER + location;
+                        let attribute = at(&attributes, location).ok_or_else(none)?;
+                        let () = msg_send![&*attribute, setFormat: f.format.code().ok_or_else(wrong)?];
+                        let () = msg_send![&*attribute, setOffset: 0usize];
+                        let () = msg_send![&*attribute, setBufferIndex: buffer];
+                        let layout = at(&layouts, buffer).ok_or_else(none)?;
+                        let () = msg_send![&*layout, setStride: if f.stride == 0 { 16usize } else { f.stride as usize }];
+                        let () = msg_send![&*layout, setStepFunction: usize::from(f.stride != 0)];
+                        let () = msg_send![&*layout, setStepRate: usize::from(f.stride != 0)];
+                    }
+                    let () = msg_send![&*d, setVertexDescriptor: &*vertices];
+                }
+                if setup.has_color {
+                    let colors: Object = msg_send![&*d, colorAttachments];
+                    let color = at(&colors, 0).ok_or_else(none)?;
+                    let () = msg_send![&*color, setPixelFormat: RGBA8];
+                    let mask = setup.mask.iter().fold(0usize, |m, on| m << 1 | usize::from(*on));
+                    let () = msg_send![&*color, setWriteMask: mask];
+                    if let Some(b) = setup.blend {
+                        let n = |v: u8| usize::from(v);
+                        let () = msg_send![&*color, setBlendingEnabled: true];
+                        let () = msg_send![&*color, setRgbBlendOperation: n(b.color[0])];
+                        let () = msg_send![&*color, setSourceRGBBlendFactor: n(b.color[1])];
+                        let () = msg_send![&*color, setDestinationRGBBlendFactor: n(b.color[2])];
+                        let () = msg_send![&*color, setAlphaBlendOperation: n(b.alpha[0])];
+                        let () = msg_send![&*color, setSourceAlphaBlendFactor: n(b.alpha[1])];
+                        let () = msg_send![&*color, setDestinationAlphaBlendFactor: n(b.alpha[2])];
+                    }
+                }
+                if setup.has_depth {
+                    let () = msg_send![&*d, setDepthAttachmentPixelFormat: DEPTH_STENCIL];
+                    let () = msg_send![&*d, setStencilAttachmentPixelFormat: DEPTH_STENCIL];
+                }
+                msg_send![&*self.device, newRenderPipelineStateWithDescriptor: &*d, error: &mut error]
+            };
+            let Some(object) = object else { return Err(why(error)) };
+            Ok(Pipeline { object, setup: setup.clone(), registers: program.registers, cubes: program.cubes.clone() })
+        })
+    }
+
+    /// What depth and stencil do: how to compare (0 never, 1 less, ... 7 always) and whether to write, and the
+    /// front and back of the stencil, if it is on.
+    pub fn depth_state(&mut self, compare: u8, write: bool, stencil: Option<[Stencil; 2]>) -> Result<DepthState, Refused> {
+        let known = |s: &Stencil| s.compare <= 7 && s.fail <= 7 && s.depth_fail <= 7 && s.pass <= 7;
+        if compare > 7 || stencil.is_some_and(|s| !s.iter().all(known)) {
+            return Err(Refused::Wrong);
+        }
+        let side = |s: &Stencil| -> Option<Object> {
+            let d = new(c"MTLStencilDescriptor")?;
+            // SAFETY: setters of the descriptor with numbers that were checked.
+            unsafe {
+                let () = msg_send![&*d, setStencilCompareFunction: usize::from(s.compare)];
+                let () = msg_send![&*d, setStencilFailureOperation: usize::from(s.fail)];
+                let () = msg_send![&*d, setDepthFailureOperation: usize::from(s.depth_fail)];
+                let () = msg_send![&*d, setDepthStencilPassOperation: usize::from(s.pass)];
+                let () = msg_send![&*d, setReadMask: s.read];
+                let () = msg_send![&*d, setWriteMask: s.write];
+            }
+            Some(d)
+        };
+        autoreleasepool(|_| {
+            let d = new(c"MTLDepthStencilDescriptor").ok_or(Refused::Memory)?;
+            // SAFETY: as above; the descriptor keeps both sides.
+            let object: Option<Object> = unsafe {
+                let () = msg_send![&*d, setDepthCompareFunction: usize::from(compare)];
+                let () = msg_send![&*d, setDepthWriteEnabled: write];
+                if let Some([front, back]) = &stencil {
+                    let (front, back) = (side(front).ok_or(Refused::Memory)?, side(back).ok_or(Refused::Memory)?);
+                    let () = msg_send![&*d, setFrontFaceStencil: &*front];
+                    let () = msg_send![&*d, setBackFaceStencil: &*back];
+                }
+                msg_send![&*self.device, newDepthStencilStateWithDescriptor: &*d]
+            };
+            object.map(DepthState).ok_or(Refused::Memory)
+        })
+    }
+
+    // ----- drawing -----
+
+    /// Begins to draw on something. What is not cleared stays as it is.
+    fn pass(&mut self, target: &Target, color: Option<[f64; 4]>, depth: Option<f64>, stencil: Option<u32>) -> Result<Object, Refused> {
+        target.size().ok_or(Refused::Wrong)?;
+        self.end();
+        let commands = self.commands()?;
+        let class = class(c"MTLRenderPassDescriptor").ok_or(Refused::Memory)?;
+        let action = |clears: bool| if clears { 2usize } else { 1usize };
+        // SAFETY: setters of the descriptor with a picture that can be drawn on, a level and a side that it has,
+        // and numbers that they know: 1 is to load and to store, 2 to clear. The commands keep the pictures.
+        let encoder: Option<Object> = unsafe {
+            let d: Object = msg_send![class, renderPassDescriptor];
+            if let Some((texture, spot)) = target.color {
+                let colors: Object = msg_send![&*d, colorAttachments];
+                let a = at(&colors, 0).ok_or(Refused::Memory)?;
+                let () = msg_send![&*a, setTexture: &*texture.object];
+                let () = msg_send![&*a, setLevel: spot.level as usize];
+                let () = msg_send![&*a, setSlice: spot.face as usize];
+                let () = msg_send![&*a, setLoadAction: action(color.is_some())];
+                let () = msg_send![&*a, setStoreAction: 1usize];
+                let [r, g, b, alpha] = color.unwrap_or_default();
+                let () = msg_send![&*a, setClearColor: Color4 { r, g, b, a: alpha }];
+            }
+            if let Some(texture) = target.depth {
+                let a: Object = msg_send![&*d, depthAttachment];
+                let () = msg_send![&*a, setTexture: &*texture.object];
+                let () = msg_send![&*a, setLoadAction: action(depth.is_some())];
+                let () = msg_send![&*a, setStoreAction: 1usize];
+                let () = msg_send![&*a, setClearDepth: depth.unwrap_or(1.0).clamp(0.0, 1.0)];
+                let a: Object = msg_send![&*d, stencilAttachment];
+                let () = msg_send![&*a, setTexture: &*texture.object];
+                let () = msg_send![&*a, setLoadAction: action(stencil.is_some())];
+                let () = msg_send![&*a, setStoreAction: 1usize];
+                let () = msg_send![&*a, setClearStencil: stencil.unwrap_or(0) & 0xff];
+            }
+            msg_send![&*commands, renderCommandEncoderWithDescriptor: &*d]
+        };
+        let encoder = encoder.ok_or(Refused::Memory)?;
+        self.encoder = Some(Encoder::Draw(encoder.clone(), target.key()));
+        Ok(encoder)
+    }
+
+    /// Fills all of a target: with a color, a depth from 0 to 1, a stencil value.
+    pub fn clear(&mut self, target: &Target, color: Option<[f64; 4]>, depth: Option<f64>, stencil: Option<u32>) -> Result<(), Refused> {
+        if color.iter().flatten().chain(&depth).any(|v| !v.is_finite()) {
+            return Err(Refused::Wrong);
+        }
+        autoreleasepool(|_| self.pass(target, color, depth, stencil).map(drop))
+    }
+
+    /// Draws. Every vertex that is read has to be in its buffer.
+    pub fn draw(&mut self, d: &Draw) -> Result<(), Refused> {
+        let setup = &d.pipeline.setup;
+        let (width, height) = d.target.size().ok_or(Refused::Wrong)?;
+        let fits = setup.has_color == d.target.color.is_some() && setup.has_depth == d.target.depth.is_some() && setup.inputs.len() == d.sources.len();
+        if !fits || d.cull > 2 {
+            return Err(Refused::Wrong);
+        }
+        for stage in 0..2 {
+            let (own, cubes) = (d.textures[stage], &d.pipeline.cubes[stage]);
+            let kinds = own.len() == cubes.len() && own.iter().zip(cubes).all(|(t, cube)| t.0.kind == if *cube { Kind::Cube } else { Kind::Flat });
+            if !kinds || d.constants[stage].len() != d.pipeline.registers[stage] as usize * 4 {
+                return Err(Refused::Wrong);
+            }
+        }
+        // The highest vertex.
+        let last = match d.vertices {
+            Vertices::Row { count: 0, .. } | Vertices::Listed { count: 0, .. } => return Ok(()),
+            Vertices::Row { first, count } => first.checked_add(count - 1).ok_or(Refused::Wrong)?,
+            Vertices::Listed { buffer, offset, count, wide } => {
+                if offset % if wide { 4 } else { 2 } != 0 || !self.owns(buffer) {
+                    return Err(Refused::Wrong);
+                }
+                buffer.highest(offset, count as usize, wide).ok_or(Refused::Wrong)?
+            }
+        };
+        for (fetch, source) in setup.inputs.iter().zip(d.sources) {
+            let ok = match source {
+                Source::Value(_) => fetch.stride == 0,
+                Source::Buffer(buffer, offset) => {
+                    let end = u64::from(last) * u64::from(fetch.stride) + u64::from(fetch.format.bytes()) + (*offset).min(MOST) as u64;
+                    self.owns(buffer) && fetch.stride != 0 && offset % 4 == 0 && *offset <= buffer.len && end <= buffer.len as u64
+                }
+            };
+            if !ok {
+                return Err(Refused::Wrong);
+            }
+        }
+        // What is cut off is not drawn; Metal wants the rest to be in the target.
+        let [x, y, w, h] = d.scissor;
+        let (right, bottom) = (x.saturating_add(w).min(width), y.saturating_add(h).min(height));
+        if right <= x || bottom <= y {
+            return Ok(());
+        }
+        let [vx, vy, vw, vh, near, far] = d.viewport;
+        let sane = d.viewport.iter().all(|v| v.is_finite() && v.abs() <= 32768.0) && d.bias.iter().chain(&d.blend_color).all(|v| v.is_finite());
+        if !sane || !(0.0..=1.0).contains(&near) || !(0.0..=1.0).contains(&far) {
+            return Err(Refused::Wrong);
+        }
+        if vw <= 0.0 || vh <= 0.0 {
+            return Ok(());
+        }
+        autoreleasepool(|_| {
+            if self.draws >= DRAWS {
+                self.hand_over()?;
+            }
+            // Memory for constants may hand over what there is, so it comes first.
+            let mut long: [Option<Object>; 2] = [None, None];
+            for (stage, long) in long.iter_mut().enumerate() {
+                if std::mem::size_of_val(d.constants[stage]) > INLINE {
+                    let bytes: Vec<u8> = d.constants[stage].iter().flat_map(|v| v.to_ne_bytes()).collect();
+                    *long = Some(self.memory(Ok(&bytes))?);
+                }
+            }
+            let open = match &self.encoder {
+                Some(Encoder::Draw(encoder, key)) if *key == d.target.key() => Some(encoder.clone()),
+                _ => None,
+            };
+            let encoder = match open {
+                Some(encoder) => encoder,
+                None => self.pass(&d.target, None, None, None)?,
+            };
+            let e = &*encoder;
+            self.draws += 1;
+            let now = self.sent + 1;
+            // SAFETY: the encoder is open and draws on the target. The pipeline was made for such a target; all
+            // that the program reads is bound: constants of the length that it knows, pictures of the right
+            // kind, and buffers in which every vertex up to the highest index lies, as was checked. The
+            // scissor lies in the target. The commands keep the objects, and bytes are copied.
+            unsafe {
+                let () = msg_send![e, setRenderPipelineState: &*d.pipeline.object];
+                let () = msg_send![e, setDepthStencilState: &*d.depth.0];
+                let () = msg_send![e, setViewport: View { x: vx, y: vy, w: vw, h: vh, near, far }];
+                let () = msg_send![e, setScissorRect: Cut { x: x as usize, y: y as usize, w: (right - x) as usize, h: (bottom - y) as usize }];
+                let () = msg_send![e, setCullMode: usize::from(d.cull)];
+                let () = msg_send![e, setFrontFacingWinding: usize::from(d.front_is_left)];
+                let () = msg_send![e, setStencilFrontReferenceValue: d.stencil[0], backReferenceValue: d.stencil[1]];
+                let () = msg_send![e, setDepthBias: d.bias[0], slopeScale: d.bias[1], clamp: 0.0f32];
+                let [r, g, b, a] = d.blend_color;
+                let () = msg_send![e, setBlendColorRed: r, green: g, blue: b, alpha: a];
+                for (stage, long) in long.iter().enumerate() {
+                    let short = d.constants[stage];
+                    let (at, len) = (short.as_ptr().cast::<c_void>(), std::mem::size_of_val(short));
+                    match (stage, long) {
+                        (0, None) => msg_send![e, setVertexBytes: at, length: len, atIndex: 0usize],
+                        (0, Some(b)) => msg_send![e, setVertexBuffer: &**b, offset: 0usize, atIndex: 0usize],
+                        (_, None) => msg_send![e, setFragmentBytes: at, length: len, atIndex: 0usize],
+                        (_, Some(b)) => msg_send![e, setFragmentBuffer: &**b, offset: 0usize, atIndex: 0usize],
+                    }
+                    for (i, (texture, sampler)) in d.textures[stage].iter().enumerate() {
+                        if stage == 0 {
+                            let () = msg_send![e, setVertexTexture: &*texture.object, atIndex: i];
+                            let () = msg_send![e, setVertexSamplerState: &*sampler.0, atIndex: i];
+                        } else {
+                            let () = msg_send![e, setFragmentTexture: &*texture.object, atIndex: i];
+                            let () = msg_send![e, setFragmentSamplerState: &*sampler.0, atIndex: i];
+                        }
+                    }
+                }
+                for (fetch, source) in setup.inputs.iter().zip(d.sources) {
+                    let place = FIRST_BUFFER + fetch.location as usize;
+                    match source {
+                        Source::Buffer(buffer, offset) => {
+                            buffer.used.set(now);
+                            let () = msg_send![e, setVertexBuffer: &*buffer.object, offset: *offset, atIndex: place];
+                        }
+                        Source::Value(v) => {
+                            let () = msg_send![e, setVertexBytes: v.as_ptr().cast::<c_void>(), length: 16usize, atIndex: place];
+                        }
+                    }
+                }
+                let shape = d.shape as usize;
+                match d.vertices {
+                    Vertices::Row { first, count } => {
+                        let () = msg_send![e, drawPrimitives: shape, vertexStart: first as usize, vertexCount: count as usize];
+                    }
+                    Vertices::Listed { buffer, offset, count, wide } => {
+                        buffer.used.set(now);
+                        let () = msg_send![
+                            e,
+                            drawIndexedPrimitives: shape,
+                            indexCount: count as usize,
+                            indexType: usize::from(wide),
+                            indexBuffer: &*buffer.object,
+                            indexBufferOffset: offset
+                        ];
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        // An encoder must not go while it is open.
+        autoreleasepool(|_| self.end());
+    }
+}
+
+/// What an `NSError` says. It has names of our own only, never text of a page.
+fn why(error: *mut AnyObject) -> String {
+    if error.is_null() {
+        return "the program cannot run here".into();
+    }
+    // SAFETY: an `NSError` that the pool around this still has, and the method of it that gives a text.
+    unsafe {
+        let text: Option<Object> = msg_send![error, localizedDescription];
+        text.and_then(|t| text_of(&t)).unwrap_or_else(|| "the program cannot run here".into())
+    }
+}
