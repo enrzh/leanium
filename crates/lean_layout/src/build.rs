@@ -1008,6 +1008,15 @@ impl<'a> Builder<'a> {
         if let Some(f) = self.frames.last_mut() {
             f.turned = boxes;
         }
+        if html && tag == a::IMG {
+            // The picture has failed: this is a box with its text, and not
+            // with what script has put into the element.
+            if let Some(f) = self.frames.last_mut() {
+                f.child = None;
+            }
+            let alt = self.doc.attr(node, a::ALT).unwrap_or("").trim();
+            self.text(alt, inside, deco, None);
+        }
     }
 
     /// What comes next, an element in the top layer, has its box in the
@@ -1329,10 +1338,17 @@ impl<'a> Builder<'a> {
                     let sized = !matches!(st.layout.width, Size::Auto)
                         || !matches!(st.layout.height, Size::Auto);
                     let alt = attr(a::ALT).unwrap_or("").trim();
-                    if !sized && !alt.is_empty() && class == Class::Inline {
+                    let gone = !alt.is_empty() && self.is_gone(node);
+                    let deep = self.ctx.len() + self.depth >= MAX_DEPTH;
+                    let in_line = class == Class::Inline && !alt.is_empty() && (gone || !sized);
+                    if in_line || gone && deep {
                         // Unavailable image: its text takes its place.
                         self.text(alt, style, deco, Some(node));
                         return true;
+                    }
+                    if gone {
+                        // A box like any other, see `element`.
+                        return false;
                     }
                     r.broken = sized && attr(a::SRC).is_some();
                     r.w = Some(0.0);
@@ -1470,6 +1486,14 @@ impl<'a> Builder<'a> {
         }
         let i = push(&mut self.tree.replaced, r);
         self.leaf(Kind::Replaced, i, node, style, class);
+    }
+
+    /// Whether an `<img>` will not get a picture any more, as far as is known.
+    fn is_gone(&self, node: NodeId) -> bool {
+        let doc = self.doc;
+        let blank = |n| doc.attr(node, n).is_none_or(|v| v.trim().is_empty());
+        let chosen = doc.parent(node).and_then(|p| doc.tag(p)) == Some(a::PICTURE);
+        blank(a::SRC) && blank(a::SRCSET) && !chosen || self.images.has_failed(doc, node)
     }
 
     /// Adds a box without children.

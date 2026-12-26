@@ -280,7 +280,7 @@ impl PageSession<'_> {
     }
 
     /// Scrolls the content of an element and tells its scripts.
-    fn scroll_inside(&mut self, node: NodeId, to: Point) {
+    pub(super) fn scroll_inside(&mut self, node: NodeId, to: Point) {
         let moved = {
             let v = &mut *self.view.borrow_mut();
             let old = v.scrolls.get(&node).copied().unwrap_or_default();

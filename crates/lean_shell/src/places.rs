@@ -320,9 +320,11 @@ impl Places<'_> {
             Some(s) => ([s.offset.x, s.offset.y].map(f64::from), [s.content.width, s.content.height].map(f64::from)),
             // What sticks out of it counts here, too.
             None => {
-                let all = self.layout.overflow_size(node, &mut self.index.borrow_mut());
+                let index = &mut *self.index.borrow_mut();
+                let all = self.layout.overflow_size(node, index);
                 let all = all.map_or([0.0; 2], |s| [s.width, s.height].map(f64::from));
-                ([0.0; 2], [client[2].max(all[0]), client[3].max(all[1])])
+                let (at, more) = self.layout.field_scroll(node, index).unwrap_or_default();
+                ([at.into(), 0.0], [client[2].max(all[0]) + f64::from(more), client[3].max(all[1])])
             }
         };
         Some(ScrollBox { offset, content, client })

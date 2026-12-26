@@ -997,7 +997,7 @@ impl Services {
         !here.is_empty()
     }
 
-    /// The picture of an element has arrived otherwise.
+    /// The picture of an element has arrived otherwise, or will not come.
     pub fn show_picture(&mut self, node: NodeId) {
         if self.without.borrow_mut().remove(&node) {
             self.boxes.arrived(node);
@@ -1189,6 +1189,10 @@ impl<F: FnOnce() -> Url> lean_layout::ImageResolver for Shown<'_, F> {
         image.map(|i| crate::render::resolved(i, density))
     }
 
+    fn has_failed(&self, _: &Document, node: NodeId) -> bool {
+        self.pictures.is_broken(node)
+    }
+
     fn url_image(&self, url: &str) -> Option<lean_layout::ResolvedImage> {
         self.pictures.by_url.get(url).map(|i| crate::render::resolved(i, 1.0))
     }
@@ -1198,14 +1202,20 @@ impl<F: FnOnce() -> Url> lean_layout::ImageResolver for Shown<'_, F> {
     }
 }
 
-/// Script can nest elements deeper than the parser allows; style and layout
-/// recurse, so such a document is not measured. (The driver caps the depth
+/// Script can nest elements deeper than the parser allows. Style and layout go through
+/// them without the stack, or get more of it, and layout puts what is below its own limit
+/// of boxes into the last of them. This many levels are tested there
+/// (`hosts_nested_10000_deep`); a document with more is neither styled nor laid out, since
+/// work that goes up from each element would never end. (The headless driver caps the depth
 /// before the final layout.)
+const MOST_LEVELS: usize = 10_000;
+
+/// Whether a document has more levels than [`MOST_LEVELS`].
 pub(crate) fn too_deep(doc: &Document) -> bool {
     let limit = match doc.max_depth() {
         0 => return false,
         // What the parser finds further down becomes children of the elements at the limit.
-        limit => limit + 1,
+        limit => limit.max(MOST_LEVELS) + 1,
     };
     if doc.has_shadow_roots() {
         // What is slotted is as deep as its slot.

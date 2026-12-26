@@ -3416,3 +3416,70 @@ fn margins_count_for_the_height_of_columns() {
         assert_eq!(p.rect("a").height, want, "{inside}");
     }
 }
+
+/// No picture is here, and whether one will come is known or not.
+struct Missing(bool);
+
+impl ImageResolver for Missing {
+    fn element_image(&self, _: &Document, _: NodeId) -> Option<ResolvedImage> {
+        None
+    }
+    fn url_image(&self, _: &str) -> Option<ResolvedImage> {
+        None
+    }
+    fn has_failed(&self, _: &Document, _: NodeId) -> bool {
+        self.0
+    }
+}
+
+/// The text of a picture that has failed takes its place, whatever size that
+/// was to have, but not before it has failed.
+#[test]
+fn failed_pictures_are_their_text() {
+    let alt = "alt='Portrait of a person who writes'";
+    // Attributes, whether it is a line of text, the size of the box else.
+    let cases = [
+        (format!("src=a width=40 height=40 {alt}"), true, None),
+        (format!("src=a width=40 height=40 style='height:auto' {alt}"), true, None),
+        (format!("src=a style='width:40px;aspect-ratio:1/1' {alt}"), true, None),
+        (format!("src=a style='display:block' {alt}"), false, Some((300.0, 20.0))),
+        (format!("src=a width=40 height=70 style='display:block' {alt}"), false, Some((40.0, 70.0))),
+        ("src=a width=40 height=40".into(), false, Some((40.0, 40.0))),
+        ("src=a width=40 height=40 alt=''".into(), false, Some((40.0, 40.0))),
+    ];
+    let styled = |html: &str| {
+        let html = format!("<!DOCTYPE html><style>body{{margin:0;font:16px/20px sans-serif}}</style><div id=d style='width:300px'><img id=i {html}></div>");
+        let doc = lean_dom::parse_html(html.as_bytes(), None);
+        let styles = lean_style::compute_styles(&doc, &lean_style::StyleContext::new(800.0, 600.0));
+        (doc, styles)
+    };
+    let lay_out = |doc: &Document, styles: &StyleMap, failed: bool| {
+        layout_document(doc, styles, &fonts(), &Missing(failed), Size::new(800.0, 600.0))
+    };
+    for (html, in_line, size) in cases {
+        let (doc, styles) = styled(&html);
+        let p = Page { out: lay_out(&doc, &styles, true), doc };
+        let r = p.rect("i");
+        if in_line {
+            assert!(r.width > 200.0 && r.width < 260.0, "{html}: {r:?}");
+            assert_eq!(p.rect("d").height, 20.0, "{html}");
+        }
+        if let Some(size) = size {
+            assert_eq!((r.width, r.height), size, "{html}");
+        }
+    }
+    // A block grows with its text. That it has failed is a change like others.
+    let (doc, styles) = styled(&format!("src=a width=40 height=40 style='height:auto;display:block' {alt}"));
+    let whole = Page { out: lay_out(&doc, &styles, true), doc };
+    let want = whole.rect("i");
+    assert!(want.width == 40.0 && want.height >= 80.0, "{want:?}");
+    let mut p = Page { out: lay_out(&whole.doc, &styles, false), doc: whole.doc };
+    assert!(p.rect("i").height <= 40.0);
+    let i = p.node("i");
+    p.out.update(&p.doc, &styles, &fonts(), &Missing(true), &[Change::Content(i)]);
+    assert_eq!((p.rect("i"), p.rect("d").height), (want, want.height));
+    // One without a source has failed from the start.
+    let (doc, styles) = styled(&format!("width=40 height=40 {alt}"));
+    let p = Page { out: lay_out(&doc, &styles, false), doc };
+    assert!(p.rect("i").width > 200.0);
+}

@@ -705,7 +705,7 @@ impl LayoutResult {
     }
 
     /// The text that a form control shows, and where the characters of its lines are, from
-    /// the top left corner of the control. `None` if it shows none, or if lines go down.
+    /// the top left corner of the control, scrolled as it is. `None` if it shows none, or if lines go down.
     /// Of the lines below the control there is only the first: a text can be long.
     pub fn field_lines(&self, fonts: &FontContext, node: NodeId) -> Option<(&str, Vec<FieldLine>)> {
         let t = &self.tree;
@@ -717,13 +717,15 @@ impl LayoutResult {
         let text = t.boxes.get(block.first as usize).filter(|b| b.kind == Kind::Text)?;
         let (start, stop) = self.text_range(block.first).filter(|_| text.next == NONE)?;
         let ifc = t.ifcs.get(block.aux as usize)?;
+        let id = t.boxes.iter().position(|b| own(b))? as u32;
+        let left = block.x - self.scroll_of(id).x;
         let mut p = run(self, fonts, &View::of(Rect::new(0.0, 0.0, 0.0, 0.0)), None);
         let mut out = Vec::new();
         for l in t.lines.get(ifc.line_start as usize..ifc.line_end as usize)? {
             for f in t.frags_of(l).iter().filter(|f| f.kind == FragKind::Text && f.id == block.first) {
                 let from = (f.a as usize).checked_sub(start)?;
                 let edges = p.ordered_edges(f).into_iter();
-                let edges = edges.map(|(at, x)| (from + at, block.x + f.x + x)).collect();
+                let edges = edges.map(|(at, x)| (from + at, left + f.x + x)).collect();
                 out.push(FieldLine { baseline: block.y + f.y, edges });
             }
             if block.y + l.y > control.h {
@@ -842,7 +844,7 @@ impl LayoutResult {
             return none;
         };
         let Some(s) = self.scroller(id) else {
-            return none;
+            return self.field_offset(id, *want);
         };
         let port = self.port(id);
         let want = self.turn_around(id).back().apply(*want);
@@ -941,7 +943,8 @@ impl LayoutResult {
         let all = &self.tree.scrollers;
         let index = node.index() as u32;
         let id = all.iter().map(|s| s.id);
-        let Some(id) = id.into_iter().find(|id| self.tree.b(*id).node == index) else {
+        let id = id.into_iter().find(|id| self.tree.b(*id).node == index);
+        let Some(id) = id.or_else(|| self.long_field(node)) else {
             return Point::new(0.0, 0.0);
         };
         self.scrolled.insert(index, offset);
