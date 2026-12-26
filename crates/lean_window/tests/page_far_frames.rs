@@ -891,7 +891,7 @@ const SLOW: Pages = &[
         onresize = () => f.dataset.width = innerWidth</script>"),
     ("/field", "", "<input id=i style='position:absolute;left:10px;top:10px;width:200px;height:30px'><script>
         i.oninput = () => parent.postMessage('typed ' + i.value, '*')</script>"),
-    ("/next", "", "<title>next</title>"),
+    ("/next", "", "<title>next</title><body><script>0</script>"),
 ];
 
 #[test]
@@ -915,7 +915,7 @@ fn a_size_and_the_way_out_do_not_wait_for_keys() {
     t.titled("next");
     // Nothing of it is typed there.
     t.key("e");
-    assert_eq!(t.eval("document.body.textContent"), "");
+    assert_eq!(t.eval("document.body.textContent"), "0");
 }
 
 /// Three times in the page, and twice in the frame far below.

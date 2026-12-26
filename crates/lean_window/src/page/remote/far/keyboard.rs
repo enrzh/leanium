@@ -19,6 +19,8 @@ struct Aim {
     since: Instant,
     /// It takes too long, so nothing waits for it any more.
     late: bool,
+    /// No frame was there, so it is for the page unless script gives it away.
+    beside: bool,
 }
 
 /// Who gets a key.
@@ -51,12 +53,19 @@ impl Keyboard {
     /// Something was sent to the process of the frame `at`, or of the page, that may take
     /// the keyboard elsewhere.
     pub fn sent(&mut self, number: u64, at: Option<u32>, since: Instant) {
-        (self.aim, self.early, self.taken) = (Some(Aim { number, at, since, late: false }), None, None);
+        (self.aim, self.early, self.taken) = (Some(Aim { number, at, since, late: false, beside: false }), None, None);
     }
 
-    /// The user has pressed where no frame is, and none had the keyboard.
-    pub fn beside(&mut self) {
+    /// The user has pressed in a page without frames.
+    pub fn alone(&mut self) {
         (self.aim, self.early, self.taken) = (None, None, None);
+    }
+
+    /// The user has pressed where no frame is, and none had the keyboard. Script may answer
+    /// that with giving it to one.
+    pub fn beside(&mut self, number: u64, since: Instant) {
+        self.sent(number, None, since);
+        self.aim = self.aim.take().map(|a| Aim { beside: true, ..a });
     }
 
     /// Since when keys wait.
@@ -66,6 +75,10 @@ impl Keyboard {
 
     /// Nothing waits any more. The last command so far is `last`.
     pub fn give_up(&mut self, last: u64) {
+        if self.aim.as_ref().is_some_and(|a| a.beside && a.at.is_none()) {
+            // Only the page can have been meant.
+            return self.settle(None, last);
+        }
         if let Some(aim) = &mut self.aim {
             aim.late = true;
             self.lost = self.lost.max(last);
@@ -146,6 +159,21 @@ impl Keyboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn beside_the_frames_nothing_is_lost() {
+        let mut k = Keyboard::default();
+        k.beside(5, Instant::now());
+        assert!(k.waits().is_some() && k.whose(6) == Whose::Nobody);
+        k.give_up(6);
+        assert!(k.waits().is_none() && k.whose(6) == Whose::Page && k.whose(7) == Whose::Page);
+        // Script has given it to a frame, and that takes too long.
+        k.beside(8, Instant::now());
+        assert!(k.is_at(8, None));
+        k.goes(Some(1));
+        k.give_up(9);
+        assert!(k.whose(9) == Whose::Nobody);
+    }
 
     fn pressed(number: u64) -> Keyboard {
         let mut k = Keyboard::default();

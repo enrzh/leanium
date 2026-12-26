@@ -295,7 +295,10 @@ impl Far {
             // Beside all frames it is for the page. But that can leave the keyboard where it
             // was: a button beside an editor does.
             if over.is_empty() && self.keyboard.focus().is_none() {
-                self.keyboard.beside();
+                match self.frames.is_empty() {
+                    true => self.keyboard.alone(),
+                    false => self.keyboard.beside(number, Instant::now()),
+                }
             } else {
                 self.keyboard.sent(number, None, Instant::now());
             }
