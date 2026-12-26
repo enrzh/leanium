@@ -68,8 +68,9 @@ impl History {
                     last.old.push_str(was);
                     true
                 }
-                // An input method puts the same word there again and again.
-                "insertCompositionText" if at >= last.at && from <= last.at + last.new.len() => {
+                // An input method puts the same word there again and again. Script can have put
+                // something else there in between.
+                "insertCompositionText" if at >= last.at && last.new.get(at - last.at..from - last.at) == Some(was) => {
                     last.new.replace_range(at - last.at..from - last.at, is);
                     true
                 }
@@ -219,6 +220,23 @@ mod tests {
         }
         assert!(e.text() == "one two你" && turn(&mut h, &mut e, false) && e.text() == "one two");
         assert!(turn(&mut h, &mut e, true) && e.text() == "one two你");
+    }
+
+    #[test]
+    fn script_may_change_the_word_of_an_input_method() {
+        for (before, first, script, second) in [("abc", "´", "abc-", "é"), ("", "１", "1", "１２")] {
+            let (mut h, mut e) = (History::default(), TextEdit::default());
+            e.set(before);
+            let mut range = before.len()..before.len();
+            change(&mut h, &mut e, "insertCompositionText", |e| range = e.replace(range.clone(), first, None));
+            e.sync(script);
+            let end = script.len();
+            change(&mut h, &mut e, "insertCompositionText", |e| range = e.replace(before.len()..end, second, None));
+            assert_eq!(h.done.len(), 2);
+            assert!(turn(&mut h, &mut e, false) && e.text() == script, "{:?}", e.text());
+            // What was there before it is gone, so that is where it ends.
+            assert!(!turn(&mut h, &mut e, false) && e.text() == script);
+        }
     }
 
     #[test]
