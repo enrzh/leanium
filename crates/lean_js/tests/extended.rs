@@ -42,6 +42,21 @@ fn what_an_element_is_made_as_stays() {
     );
 }
 
+/// Where the class returns another element, that is an error of the page if the
+/// element extends one of HTML; for others only the element is not upgraded.
+#[test]
+fn classes_that_return_another_element() {
+    let (mut js, _) = page("");
+    check(
+        &mut js,
+        &[
+            ("errors = []; onerror = (m) => { errors.push(m); return true }; class D extends HTMLDivElement { constructor() { return document.createElement('div') } } customElements.define('x-d', D, { extends: 'div' }); const d = document.createElement('div', { is: 'x-d' }); [d.localName, errors.length, errors[0]?.includes('another element')].join()", "div,1,true"),
+            ("errors = []; document.createElementNS('http://www.w3.org/1999/xhtml', 'div', { is: 'x-d' }); errors.length", "1"),
+            ("errors = []; let again = true; class R extends HTMLElement { constructor() { super(); if (again) { again = false; return new R() } } } customElements.define('x-r', R); document.createElementNS('http://www.w3.org/1999/xhtml', 'x-r'); [again, errors.length].join()", "false,0"),
+        ],
+    );
+}
+
 /// The attribute counts wherever the element is, the last one set.
 #[test]
 fn handler_attributes_of_any_body() {

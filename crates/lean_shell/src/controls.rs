@@ -53,6 +53,15 @@ pub(crate) fn is_wanted(doc: &Document, node: NodeId) -> bool {
             || doc.attr_by_name(node, "autoplay").is_some())
 }
 
+/// Whether such an element has nothing to do before the user or a script wants
+/// something of it: `preload=none`, and no sound that is off, which the bar
+/// would have to show.
+pub(crate) fn can_wait(doc: &Document, node: NodeId) -> bool {
+    doc.attr_by_name(node, "preload").is_some_and(|v| v.eq_ignore_ascii_case("none"))
+        && doc.attr_by_name(node, "autoplay").is_none()
+        && doc.attr_by_name(node, "muted").is_none()
+}
+
 /// What a point of the element is for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Part {
@@ -220,6 +229,22 @@ impl PlayerControls {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_can_wait() {
+        for (attributes, wanted) in [
+            ("controls preload=none", true),
+            ("controls preload=NONE", true),
+            ("controls", false),
+            ("controls preload=metadata", false),
+            ("controls preload=none autoplay", false),
+            ("controls preload=none muted", false),
+        ] {
+            let doc = lean_dom::parse_html(format!("<video {attributes}></video>").as_bytes(), None);
+            let film = doc.descendants(doc.root()).find(|&n| is_wanted(&doc, n)).unwrap();
+            assert_eq!(can_wait(&doc, film), wanted, "{attributes}");
+        }
+    }
 
     #[test]
     fn the_parts_of_a_bar() {
