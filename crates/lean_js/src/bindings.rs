@@ -3354,6 +3354,8 @@ fn cancel_animation_frame(scope: Scope, args: Args, _rv: Ret) {
 /// there is `composedEvent`: the target followed by those of its
 /// ancestors that can have a listener: script has seen them, or they have the
 /// attribute `handler` (`onclick`). `undefined` if the target is not a node.
+/// If a document may be at the end, `undefined` follows, where the prelude puts
+/// the window.
 fn event_path(scope: Scope, args: Args, mut rv: Ret) {
     let Some(node) = node_arg(scope, args.get(0)) else {
         return;
@@ -3383,10 +3385,15 @@ fn event_path(scope: Scope, args: Args, mut rv: Ret) {
             None => {}
         }
     }
+    let top = doc.ancestors(node).last().unwrap_or(node);
+    let has_window = matches!(doc.kind(top), Some(NodeKind::Document | NodeKind::DocumentFragment));
     for (at, n) in unseen {
         if let Some(object) = wrap(scope, state, n) {
             path[at] = object.into();
         }
+    }
+    if has_window && !path.is_empty() {
+        path.push(v8::undefined(scope).into());
     }
     rv.set(v8::Array::new_with_elements(scope, &path).into());
 }

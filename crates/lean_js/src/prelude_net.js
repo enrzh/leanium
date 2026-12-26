@@ -47,16 +47,20 @@
         } else this.#parse(text(init));
       }
       #parse(from) {
-        const pairs = listMap(listFilter(from.replace(/^\?/, '').split('&'), Boolean), (part) => {
+        const parts = from.replace(/^\?/, '').split('&');
+        const list = this.#list;
+        list.length = 0;
+        for (let i = 0; i < parts.length; i++) {
+          const part = parts[i];
+          if (part === '') continue;
           const at = part.indexOf('=');
-          return at < 0 ? [decodePart(part), ''] : [decodePart(part.slice(0, at)), decodePart(part.slice(at + 1))];
-        });
-        this.#fill(pairs);
+          listPush(list, at < 0 ? [decodePart(part), ''] : [decodePart(part.slice(0, at)), decodePart(part.slice(at + 1))]);
+        }
       }
       #fill(pairs) {
         const list = this.#list;
         list.length = 0;
-        for (const pair of each(pairs)) listPush(list, pair);
+        for (let i = 0; i < pairs.length; i++) listPush(list, pairs[i]);
       }
       static {
         internals.bindParams = (params, from, changed) => {
@@ -643,8 +647,11 @@
         if ((typeof init !== 'object' && typeof init !== 'function') || init === null) {
           throw new TypeError("parameter 1 is not of type 'HeadersInit'");
         }
-        const pairs = typeof init[Symbol.iterator] === 'function' ? init : Object.entries(init);
-        for (const pair of each(pairs)) {
+        if (typeof init[Symbol.iterator] !== 'function') {
+          listEach(Object.entries(init), (pair) => this.append(pair[0], pair[1]));
+          return;
+        }
+        for (const pair of each(init)) {
           const [k, v, ...rest] = each(pair);
           if (v === undefined || rest.length) throw new TypeError('a header must be a name and a value');
           this.append(k, v);
@@ -674,7 +681,8 @@
       append(k, v) {
         const entry = this.#check(k, v);
         if (entry === undefined) return;
-        [k, v] = each(entry);
+        k = entry[0];
+        v = entry[1];
         if (k === 'set-cookie') listPush(this.#cookies, v);
         const old = this.#list.get(k);
         const all = old === undefined ? v : `${old}, ${v}`;
@@ -685,7 +693,7 @@
         const entry = this.#check(k, v);
         if (entry === undefined) return;
         if (entry[0] === 'set-cookie') this.#cookies = [entry[1]];
-        this.#list.set(...each(entry));
+        this.#list.set(entry[0], entry[1]);
       }
       get(k) { return this.#list.get(this.#name(k)) ?? null; }
       getSetCookie() { return [...each(this.#cookies)]; }

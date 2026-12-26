@@ -835,17 +835,20 @@ fn asker_key<'s>(scope: &v8::PinScope<'s, '_, ()>) -> v8::Local<'s, v8::Private>
 }
 
 /// `asker(callback, noted)`: notes in the second object what [`stranger`] says,
-/// for [`set_answer`]. Returns whether there was anything to note.
+/// for [`set_answer`]. Returns whether there was anything to note; with the
+/// callback alone, only that.
 fn asker(scope: Scope, args: Args, mut rv: Ret) {
     rv.set_bool(false);
     let callback = v8::Local::<v8::Object>::try_from(args.get(0));
-    let noted = v8::Local::<v8::Object>::try_from(args.get(1));
-    if let (Ok(callback), Ok(noted)) = (callback, noted) {
+    if let Ok(callback) = callback {
         if let Some(from) = stranger(scope, callback) {
+            rv.set_bool(true);
+            let Ok(noted) = v8::Local::<v8::Object>::try_from(args.get(1)) else {
+                return;
+            };
             let key = asker_key(scope);
             let from = v8::Integer::new_from_unsigned(scope, from);
             noted.set_private(scope, key, from.into());
-            rv.set_bool(true);
         }
     }
 }

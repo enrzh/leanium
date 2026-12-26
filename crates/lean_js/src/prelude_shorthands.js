@@ -107,7 +107,7 @@
   // as their longhands.
   function expandShorthands(map, check) {
     let any = false;
-    for (const name of each(map.keys())) any ||= longhandsOf(name) !== null;
+    map.forEach((_, name) => { any ||= longhandsOf(name) !== null; });
     if (!any) return map;
     const out = new Map();
     const put = (name, value, priority) => {

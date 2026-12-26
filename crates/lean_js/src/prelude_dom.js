@@ -66,9 +66,9 @@
   };
   const formatDeclarations = (map) => {
     let out = '';
-    for (const { 0: name, 1: { 0: value, 1: priority } } of each(map)) {
+    map.forEach(({ 0: value, 1: priority }, name) => {
       out += `${out && ' '}${name}: ${value}${priority && ' !important'};`;
-    }
+    });
     return out;
   };
 
@@ -223,7 +223,8 @@
       }
       #dropLonghands(map, name) {
         map.delete(name);
-        for (const long of each(longhandsOf(name) ?? [])) map.delete(long);
+        const names = longhandsOf(name);
+        if (names) for (let i = 0; i < names.length; i++) map.delete(names[i]);
         if (/^(margin|padding|border|background|font|flex|grid|transition|animation|inset|list-style|outline|text-decoration|mask|columns?)$/.test(name)) {
           for (const other of each(map.keys())) if (other.startsWith(name + '-')) map.delete(other);
         }
