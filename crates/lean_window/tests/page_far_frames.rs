@@ -927,3 +927,27 @@ fn what_the_user_looks_for_is_found_in_far_frames() {
     t.eval("document.querySelector('iframe').remove(); 0");
     finds(&mut t, 3, Some(0));
 }
+
+/// The first frame is half seen through, and so is a box around the second one.
+const FAINT: Pages = &[
+    ("/", "", "<body style='background:#00f'><iframe src='FAR/red' width=100 height=100 style='position:absolute;left:0;top:0;opacity:.5'></iframe>
+        <div style='position:absolute;left:200px;top:0;background:#0f0;opacity:.5'><iframe src='FAR/red' width=100 height=100></iframe></div>
+        <div style='position:absolute;left:0;top:50px;width:100px;height:50px;background:#0f0;z-index:-1'></div>"),
+    ("/red", "", "<body style='background:#f00'>"),
+];
+
+#[test]
+fn a_far_frame_may_be_faint() {
+    let mut t = Bench::open(FAINT);
+    let mut near = |x: u32, y: u32, color: [i32; 3]| {
+        let at = ((y + HEIGHT as u32) * SIZE.0 + x) as usize;
+        t.until(&format!("{color:?} at {x},{y}"), |t| {
+            let [_, r, g, b] = t.pixels[at].to_be_bytes();
+            [r, g, b].iter().zip(color).all(|(is, to)| (i32::from(*is) - to).abs() < 4)
+        });
+    };
+    near(20, 20, [127, 0, 127]);
+    // What the page has behind it is seen, too.
+    near(20, 80, [127, 127, 0]);
+    near(220, 20, [127, 0, 127]);
+}

@@ -33,11 +33,14 @@
 //! process than the page, so script of the two cannot reach into each other's
 //! document. What a far frame does not do yet:
 //!
-//! * be turned or scaled by the page: it is drawn where its box is;
+//! * be turned or scaled by the page: it is drawn where its box is. For that, places would
+//!   need a matrix, and the browser would have to resample each picture. `opacity` works,
+//!   as the page paints that itself;
 //! * show what the page has painted behind it: where its document paints nothing, there
-//!   is the color of the page;
+//!   is the color of the page. The page would have to paint and send a third picture of
+//!   each row, without the frame;
 //! * send a form with files to another page;
-//! * be printed with the page;
+//! * be printed with the page: it stays white there;
 //! * lead other frames of the page than itself elsewhere;
 //! * find all of its history again: of each stay in another process there is the last
 //!   document, and the page's own buttons to go back do not go through frames.
