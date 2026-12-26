@@ -88,6 +88,7 @@ fn offline_contexts_have_memory_together_and_wait_for_each_other() {
     run(&mut js, "for (let i = 0; i < 6; i++) new OfflineAudioContext(1, 1 << 25, 48000).startRendering().then((b) => note(b.length), sorry)");
     until(&mut js, "got.length === 2");
     check(&mut js, &[("got.join()", "NotSupportedError,NotSupportedError")]);
+    drop(js);
     // Many short ones come one after the other.
     let (mut js, _) = open();
     run(&mut js, "for (let i = 1; i <= 20; i++) render(i, 8000, () => {}).then((d) => note(d.length))");
