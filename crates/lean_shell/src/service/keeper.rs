@@ -61,7 +61,7 @@ struct Event {
     began: Instant,
     /// Someone waits for its answer.
     read: bool,
-    /// What it was answered with: `None` for nothing.
+    /// What it was answered with: `None` for an error.
     head: Option<Option<Vec<String>>>,
     piece: Option<Vec<u8>>,
     /// The worker was told to send one.
@@ -292,12 +292,14 @@ impl Running {
         end.unwrap_or_else(|| Err("it takes too long".to_owned()))
     }
 
-    /// The start of an answer: `None` if there is none in time, or none at all.
+    /// The start of an answer: `None` if there is none in time or the worker has
+    /// ended, and `Some(None)` if it has only an error to give.
     pub fn answer(&self, id: u32, until: Instant, cancel: Option<&CancelHandle>) -> Option<Option<Vec<String>>> {
         self.wait(until, cancel, |desk| {
             let event = desk.events.get_mut(&id)?;
-            event.head.take().or_else(|| event.settled.is_some().then_some(None))
+            event.head.take().map(Some).or_else(|| event.settled.is_some().then_some(None))
         })
+        .flatten()
     }
 
     /// More of the body. `None` at its end.

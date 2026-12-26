@@ -170,7 +170,8 @@ pub(crate) fn fetch_document(
         }
         if served && post.is_none() && !saves && cache_mode != CacheMode::Reload {
             let until = deadline;
-            if let Some((mut reply, space)) = crate::service::ask_document(client, &current, frame, initiator, cancel, until) {
+            if let Some(answer) = crate::service::ask_document(client, &current, frame, initiator, cancel, until) {
+                let (mut reply, space) = answer?;
                 if let Some(frame) = frame {
                     frame.accepts(&current, &reply.head)?;
                 }

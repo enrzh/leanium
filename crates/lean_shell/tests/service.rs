@@ -20,6 +20,7 @@ const WORKER: &str = "
       if (url.pathname === '/made') e.respondWith(new Response('made by ' + e.request.method, { headers: { 'x-from': 'worker' } }));
       if (url.pathname === '/kept') e.respondWith(caches.match('/kept'));
       if (url.pathname === '/bad') e.respondWith(Promise.reject(new Error('no')));
+      if (url.pathname === '/error') e.respondWith(Response.error());
       if (url.pathname === '/page/offline') e.respondWith(new Response('<!doctype html><title>offline</title><script>0</script>', { headers: { 'content-type': 'text/html' } }));
       if (url.pathname === '/w.js') {
         const r = new Response('postMessage([self.origin, location.origin].join())', { headers: { 'content-type': 'text/javascript' } });
@@ -124,6 +125,11 @@ fn on<R>(client: &Arc<Client>, url: &str, f: impl FnOnce(&mut Tab) -> R) -> R {
     f(&mut tab)
 }
 
+/// Whether there is a document at a URL.
+fn opens(client: &Arc<Client>, url: &str) -> bool {
+    Arrived::fetch(client, &Navigation::to(url), SessionOptions::default()).is_ok()
+}
+
 impl Tab<'_> {
     fn eval(&mut self, js: &str) -> String {
         self.0.command(Command::Eval(js.into()), Instant::now());
@@ -222,11 +228,12 @@ fn it_answers_for_its_pages() {
         assert_eq!(times(&site, "get /kept"), 1, "only when it was installed");
         // What it does not want, and what it fails to do.
         assert_eq!(t.promised("(await fetch('/secret')).text()"), "secret");
-        assert_eq!(t.promised("(await fetch('/bad')).text()"), "the network");
+        assert_eq!(t.promised("(await fetch('/bad')).text()"), "TypeError");
+        assert_eq!(t.promised("(await fetch('/error')).text()"), "TypeError");
         // Nobody may read it because a worker passes it on.
         assert_eq!(t.promised("(await fetch('/other', { mode: 'no-cors' })).type"), "opaque");
         assert_eq!(t.promised("(await (await fetch('/other', { mode: 'no-cors' })).text()).length"), "0");
-        assert_ne!(t.promised("(await fetch('/other')).type"), "opaque");
+        assert_eq!(t.promised("(await fetch('/other')).type"), "TypeError");
         t.eval("navigator.serviceWorker.onmessage = (e) => { document.title = e.data }; navigator.serviceWorker.controller.postMessage('you'); 0");
         t.wait("document.title", "heard you");
     });
@@ -235,6 +242,11 @@ fn it_answers_for_its_pages() {
         assert_eq!(t.eval("navigator.serviceWorker.controller !== null"), "true");
     });
     assert_eq!(times(&site, "get /page/offline"), 0);
+    // An error is no reason to ask the server behind its back.
+    for path in ["/bad", "/error"] {
+        assert!(!opens(&c, &format!("http://a.localhost{path}")));
+        assert_eq!(times(&site, &format!("get {path}")), 0);
+    }
     // Not for others.
     assert_eq!(on(&c, "http://b.localhost/page/offline", |t| t.eval("document.title")), "online");
 }

@@ -17,7 +17,8 @@
 //! * A worker hears of the requests of documents of its own partition only. What
 //!   it answers passes the checks for the document again: policies, types and
 //!   integrity. What nobody may read stays here ([`Veil`]): script has a name for it.
-//! * No answer, a bad one or a late one leads to the network.
+//! * No answer or a late one leads to the network, an error is what the document
+//!   gets.
 //! * A worker without work ends after [`IDLE`], and there are never more than
 //!   [`MAX_ALIVE`].
 

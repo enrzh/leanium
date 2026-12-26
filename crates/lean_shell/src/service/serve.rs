@@ -22,6 +22,8 @@ const MAX_BODY: usize = 32 << 20;
 /// Bytes of a body that are given out at once.
 const PIECE: usize = 1 << 20;
 
+const REFUSED: &str = "the service worker has answered with an error";
+
 /// A request of a document that has passed the checks before it is sent.
 pub(crate) struct Asked<'a> {
     pub request: &'a SubresourceRequest,
@@ -83,7 +85,11 @@ impl Drop for Arriving {
 enum End {
     /// It does not want to answer.
     Passed,
-    /// There is no answer that could be used.
+    /// It may have wanted to, but took too long, was ended, or its answer is
+    /// more than there is room for here.
+    Lost,
+    /// It has answered with an error, or with what is no answer to this. That is
+    /// what the document gets.
     Failed,
     Reply(Reply),
 }
@@ -92,8 +98,8 @@ enum End {
 ///
 /// # Errors
 ///
-/// If the request may have had an effect already, so that it must not be sent
-/// again.
+/// If the worker has answered with an error, or if the request may have had an
+/// effect already, so that it must not be sent again.
 pub(crate) fn ask(page: &PageSecurity, asked: &Asked) -> Result<Option<Reply>, String> {
     let Some(guest) = page.guest().filter(|g| g.origin == *page.origin()) else { return Ok(None) };
     let is_event_stream = asked.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("accept") && v.contains("text/event-stream"));
@@ -159,27 +165,28 @@ pub(crate) fn ask(page: &PageSecurity, asked: &Asked) -> Result<Option<Reply>, S
     texts.extend(asked.headers.iter().flat_map(|(k, v)| [k.clone(), v.clone()]));
     let is_safe = matches!(asked.method, "GET" | "HEAD");
     let note = ServiceNote { body: Some(asked.body.to_vec()).filter(|b| !b.is_empty()), ..ServiceNote::new("fetch", 0, texts) };
-    let takes = |kind: &str, redirected: bool, status: u16| {
-        let ranged = asked.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("range"));
+    let ranged = asked.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("range"));
+    let takes = |kind: &str, redirected: bool| {
         let typed = match kind {
             "opaque" => request.mode == RequestMode::NoCors,
             "cors" => request.mode != RequestMode::SameOrigin,
             _ => true,
         };
-        // A player that wants a part has no use for all of it.
-        let whole = request.destination == Destination::Media && ranged && status == 200;
-        typed && !whole && (!redirected || options.redirect == FetchRedirect::Follow)
+        typed && (!redirected || options.redirect == FetchRedirect::Follow)
     };
     match exchange(&guest.hub, &running, note, &url, (asked.until, asked.cancel), &takes) {
+        // The player here that wants a part has no use for all of it.
+        End::Reply(r) if is_safe && request.destination == Destination::Media && ranged && r.head.status == 200 && r.tainting != Tainting::Opaque => Ok(None),
         End::Reply(reply) => Ok(Some(reply)),
         End::Passed => Ok(None),
-        End::Failed if is_safe => Ok(None),
-        End::Failed => Err("the service worker did not answer".to_owned()),
+        End::Lost if is_safe => Ok(None),
+        End::Lost => Err("the service worker did not answer".to_owned()),
+        End::Failed => Err(REFUSED.to_owned()),
     }
 }
 
 /// Asks the service worker whose scope a document is in for that. `None` leads
-/// to the network.
+/// to the network, an error to no document.
 pub(crate) fn ask_document(
     client: &Arc<Client>,
     url: &Url,
@@ -187,7 +194,7 @@ pub(crate) fn ask_document(
     by: Option<&Initiator>,
     cancel: &CancelHandle,
     until: Instant,
-) -> Option<(Reply, AddressSpace)> {
+) -> Option<Result<(Reply, AddressSpace), String>> {
     let has_name = !url.username().is_empty() || url.password().is_some();
     if has_name || !is_eligible(url, frame.map(|f| &*f.framing)) {
         return None;
@@ -223,14 +230,15 @@ pub(crate) fn ask_document(
     let mut texts: Vec<String> = [bare.as_str(), "GET", "navigate", "include", "manual", "default", destination].map(str::to_owned).into();
     texts.extend([referrer.unwrap_or_default(), String::new(), String::new(), String::new(), String::new(), String::new()]);
     texts.extend(["accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"].map(str::to_owned));
-    let takes = |kind: &str, redirected: bool, _: u16| kind != "opaque" && kind != "cors" && !redirected;
+    let takes = |kind: &str, redirected: bool| kind != "opaque" && !redirected;
     match exchange(&hub, &running, ServiceNote::new("fetch", 0, texts), &bare, (until, Some(cancel)), &takes) {
         End::Reply(mut reply) => {
             // Whatever it was made of, this is what was asked for.
             reply.head.final_url = url.to_string();
-            Some((reply, space))
+            Some(Ok((reply, space)))
         }
-        _ => None,
+        End::Passed | End::Lost => None,
+        End::Failed => Some(Err(REFUSED.to_owned())),
     }
 }
 
@@ -258,20 +266,20 @@ impl Hub {
 }
 
 /// Tells a worker of a request and waits for the start of its answer. `takes`
-/// says whether one of a type, which may have been redirected, with a status can
-/// be used.
+/// says whether one of a type, which may have been redirected, can be used.
 fn exchange(
     hub: &Hub,
     running: &Arc<Running>,
     note: ServiceNote,
     url: &Url,
     (until, cancel): (Instant, Option<&CancelHandle>),
-    takes: &dyn Fn(&str, bool, u16) -> bool,
+    takes: &dyn Fn(&str, bool) -> bool,
 ) -> End {
     // Without it, nothing has happened.
     let Some(id) = running.begin(note, true) else { return End::Passed };
     let arriving = Arriving { running: running.clone(), id, cancel: cancel.cloned(), patience: 3 * PATIENCE };
-    let Some(Some(texts)) = running.answer(id, until.min(Instant::now() + PATIENCE), cancel) else { return End::Failed };
+    let Some(texts) = running.answer(id, until.min(Instant::now() + PATIENCE), cancel) else { return End::Lost };
+    let Some(texts) = texts else { return End::Failed };
     let [status, _, kind, veil, source, redirected, headers @ ..] = texts.as_slice() else { return End::Passed };
     let status = status.parse().unwrap_or(0);
     // Where it came from is on record here. What is not has been made by the
@@ -284,7 +292,7 @@ fn exchange(
         redirected |= source.redirected;
     }
     let real = if kind != "opaque" && tainting == Tainting::Cors { "cors" } else { kind.as_str() };
-    if !takes(real, redirected, status) {
+    if !takes(real, redirected) {
         return End::Failed;
     }
     if kind == "opaque" {
@@ -293,7 +301,7 @@ fn exchange(
             Ok(id) => running.veil(id),
             Err(_) => lock(&hub.state).parts.get_mut(&running.place).and_then(|p| p.shelf.veiled(veil)).map(Arc::new),
         };
-        let Some(veil) = found else { return End::Failed };
+        let Some(veil) = found else { return End::Lost };
         let Veil { status, url, headers, body } = &*veil;
         let head = head_of(*status, url.clone(), headers.clone(), body);
         return End::Reply(Reply { head, tainting: Tainting::Opaque, redirected: false, body: Body::Veiled(veil.clone(), 0) });
