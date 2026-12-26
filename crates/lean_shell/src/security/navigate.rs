@@ -168,10 +168,18 @@ pub(crate) fn fetch_document(
                 return Err("the content security policy of the page forbids sending the form there (form-action)".into());
             }
         }
+        cross_site |= from.as_ref().is_some_and(|(origin, _)| !origin.same_site(&Origin::of(&current)));
         if served && post.is_none() && !saves && cache_mode != CacheMode::Reload {
             let until = deadline;
             if let Some(answer) = crate::service::ask_document(client, &current, frame, initiator, cancel, until) {
                 let (mut reply, space) = answer?;
+                if let Some(next) = redirect_target(reply.head.status, reply.head.header("location"), &current) {
+                    // The next one passes the checks above, and may have a worker too.
+                    let (next, now) = lead_on(&reply.head, next, policy)?;
+                    before = Some(Origin::of(&current));
+                    (current, policy) = (next, now);
+                    continue;
+                }
                 if let Some(frame) = frame {
                     frame.accepts(&current, &reply.head)?;
                 }
@@ -185,7 +193,6 @@ pub(crate) fn fetch_document(
                 return Ok(());
             }
         }
-        cross_site |= from.as_ref().is_some_and(|(origin, _)| !origin.same_site(&Origin::of(&current)));
         let mut request = Request::get(current.as_str());
         request.timeout = Some(deadline.saturating_duration_since(Instant::now()));
         request.max_response_bytes = Some(usize::MAX);
@@ -266,18 +273,24 @@ pub(crate) fn fetch_document(
         let Some(next) = redirect_target(response.status, response.header("location"), &current) else {
             return Ok(());
         };
-        let next = next?;
-        if !web(&next) {
-            return Err(NetError::UnsupportedScheme(next.scheme().to_owned()).to_string());
-        }
+        let (next, now) = lead_on(&response, next, policy)?;
         if matches!(response.status, 301..=303) {
             post = None;
         }
         before = Some(Origin::of(&current));
-        policy = response.header("referrer-policy").and_then(ReferrerPolicy::parse).unwrap_or(policy);
-        current = next;
+        (current, policy) = (next, now);
     }
     Err(NetError::TooManyRedirects.to_string())
+}
+
+/// Where a document is looked for after a redirect, and what is said there of
+/// where it was asked for.
+fn lead_on(response: &Response, next: Result<Url, String>, policy: ReferrerPolicy) -> Result<(Url, ReferrerPolicy), String> {
+    let next = next?;
+    if !matches!(next.scheme(), "http" | "https") {
+        return Err(NetError::UnsupportedScheme(next.scheme().to_owned()).to_string());
+    }
+    Ok((next, response.header("referrer-policy").and_then(ReferrerPolicy::parse).unwrap_or(policy)))
 }
 
 /// Where a response redirects to, with the fragment carried over. `None` if it does not.

@@ -35,7 +35,7 @@ pub(super) fn check(
     max_bytes: usize,
     sink: Option<&mut dyn FnMut(Part) -> bool>,
 ) -> Result<SubresourceResponse, Failure> {
-    let Reply { head, tainting, redirected, mut body } = reply;
+    let Reply { head, tainting, redirected, mut body, .. } = reply;
     // The policies are for where it came from, too.
     let last = Url::parse(&head.final_url).map_err(|e| Failure::Refused(e.to_string()))?;
     if last != *asked {

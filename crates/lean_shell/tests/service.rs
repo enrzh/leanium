@@ -27,6 +27,11 @@ const WORKER: &str = "
         for (const [name, value] of [['url', 'http://b.localhost/x.js'], ['type', 'basic'], ['redirected', true]]) Object.defineProperty(r, name, { value });
         e.respondWith(r);
       }
+      if (url.pathname === '/go') e.respondWith(Response.redirect('/page/offline?gone'));
+      if (url.pathname === '/round') e.respondWith(Response.redirect('/round'));
+      if (url.pathname === '/away') e.respondWith(Response.redirect('http://b.localhost/there'));
+      if (url.pathname === '/dir/passed') e.respondWith(fetch(e.request));
+      if (url.pathname === '/odd') e.respondWith(new Response(null, { status: 302, headers: { location: 'data:text/html,x' } }));
       if (url.pathname === '/large') e.respondWith(new Response(new Uint8Array(5e6).map((_, i) => i % 251)));
       if (url.pathname === '/flow') {
         const parts = [new Uint8Array(3e6).fill(1), new Uint8Array(1).fill(2), new Uint8Array(2e6).fill(3)];
@@ -67,6 +72,7 @@ fn serve() -> (SocketAddr, Shared) {
         ("/kept", "Content-Type: text/plain", "from the server"),
         ("/bad", "Content-Type: text/plain", "the network"),
         ("/secret", "Content-Type: text/plain", "secret"),
+        ("/dir/passed", "Location: ../page/offline?passed", ""),
     ] {
         files.insert(path.to_owned(), (head.to_owned(), body.to_owned()));
     }
@@ -97,7 +103,8 @@ fn serve() -> (SocketAddr, Shared) {
                     let page = || ("Content-Type: text/html".to_owned(), "<!doctype html><title>online</title><script>0</script>".to_owned());
                     site.files.get(&path).cloned().unwrap_or_else(page)
                 };
-                let _ = write!(stream, "HTTP/1.1 200 OK\r\n{head}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                let status = if head.starts_with("Location:") { "302 Found" } else { "200 OK" };
+                let _ = write!(stream, "HTTP/1.1 {status}\r\n{head}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
             });
         }
     });
@@ -394,4 +401,28 @@ fn the_active_version_answers_after_a_restart_though_another_waits() {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert_eq!(times(&site, "get /page/offline"), 0);
+}
+
+/// Redirects of the worker's own, and those that it has got from the server and
+/// cannot read.
+#[test]
+fn a_document_follows_the_redirects_of_a_worker() {
+    let (server, site) = serve();
+    let c = client(server, Profile::ephemeral());
+    on(&c, "http://a.localhost/", |t| t.register());
+    let place = |path: &str| on(&c, &format!("http://a.localhost{path}"), |t| t.eval("document.title + ' ' + location.href"));
+    assert_eq!(place("/go#here"), "offline http://a.localhost/page/offline?gone#here");
+    assert_eq!(times(&site, "get /go"), 0);
+    // The address is from where the redirect was found.
+    assert_eq!(place("/dir/passed"), "offline http://a.localhost/page/offline?passed");
+    assert_eq!(times(&site, "get /dir/passed"), 1);
+    assert_eq!(place("/away"), "online http://b.localhost/there");
+    for path in ["/round", "/odd"] {
+        assert!(!opens(&c, &format!("http://a.localhost{path}")), "{path}");
+        assert_eq!(times(&site, &format!("get {path}")), 0);
+    }
+    // Script that wants to see it as one, does.
+    on(&c, "http://a.localhost/", |t| {
+        assert_eq!(t.promised("(await fetch('/dir/passed', { redirect: 'manual' })).type"), "opaqueredirect");
+    });
 }

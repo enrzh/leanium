@@ -1081,7 +1081,7 @@
             // Nothing of an opaque response is here to begin with.
             if (type === 'opaque') resolve(internals.received(0, '', headers, null, type, false, undefined, id));
             else if (type === 'opaqueredirect') {
-              resolve(internals.received(0, beforeHash(request.url), headers, null, type, false));
+              resolve(internals.received(0, beforeHash(request.url), headers, null, type, false, undefined, undefined, id));
             } else resolve(internals.received(status, url, headers, data, type, redirected, undefined, undefined, id));
           },
           failed: (why) => reject(new TypeError(`Failed to fetch: ${why}`)),

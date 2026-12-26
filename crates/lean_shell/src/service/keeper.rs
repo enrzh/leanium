@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use lean_js::{
-    BroadcastGroup, FetchOptions, FetchRequest, FetchResponse, JsConfig, JsLimits, JsMode, LogLevel, ServiceNote, ServiceReport,
+    BroadcastGroup, FetchOptions, FetchRequest, FetchResponse, JsConfig, JsLimits, JsMode, LogLevel, ResponseKind, ServiceNote, ServiceReport,
     ServiceStart, ServiceWorker, WorkerScriptKind, WorkerSource,
 };
 use lean_net::{CancelHandle, Client};
@@ -92,7 +92,8 @@ struct Desk {
     importers: usize,
     queue: VecDeque<(FetchRequest, FetchOptions)>,
     veils: VecDeque<(u32, Arc<Veil>)>,
-    /// Where the answers came from that it can read, by their requests.
+    /// Where the answers came from that it can read, and redirects, by their
+    /// requests.
     sources: VecDeque<(u32, Source)>,
 }
 
@@ -102,6 +103,16 @@ pub(super) struct Source {
     pub url: String,
     pub tainting: Tainting,
     pub redirected: bool,
+    /// Of a redirect that was not followed, which script cannot read: its status
+    /// and the headers that say where it leads.
+    pub moved: Option<(u16, Vec<(String, String)>)>,
+}
+
+impl Source {
+    fn size(&self) -> usize {
+        let headers = self.moved.iter().flat_map(|(_, headers)| headers);
+        self.url.len() + headers.map(|(k, v)| k.len() + v.len()).sum::<usize>()
+    }
 }
 
 /// The body of a request that waits.
@@ -348,11 +359,11 @@ impl Running {
 
     fn note_source(&self, id: u32, source: Source) {
         let sources = &mut lock(&self.desk).sources;
-        let mut size = source.url.len() + sources.iter().map(|(_, s)| s.url.len()).sum::<usize>();
+        let mut size = source.size() + sources.iter().map(|(_, s)| s.size()).sum::<usize>();
         sources.push_back((id, source));
         while sources.len() > MAX_SOURCES || size > MAX_SOURCES_BYTES {
             let Some((_, old)) = sources.pop_front() else { break };
-            size -= old.url.len();
+            size -= old.size();
         }
     }
 
@@ -626,7 +637,7 @@ impl Running {
                 Part::Head(response) => {
                     let (tainting, redirected) = (response.tainting, response.redirected);
                     let r = response.filtered();
-                    self.note_source(id, Source { url: r.final_url.clone(), tainting, redirected });
+                    self.note_source(id, Source { url: r.final_url.clone(), tainting, redirected, moved: None });
                     begun = true;
                     let info = self.page.take_info(id);
                     let head = FetchResponse { status: r.status, url: r.final_url, headers: r.headers, body: Vec::new() };
@@ -659,8 +670,16 @@ impl Running {
             return self.worker.end(id, result.map_err(|_| "network error".to_owned()));
         }
         // A part of one is as bad as none, but script does not learn of it.
-        let whole = result.is_ok() && !cut;
-        let Some(veil) = veil else { return fail() };
+        let mut whole = result.is_ok() && !cut;
+        let Some(mut veil) = veil else { return fail() };
+        if info.as_ref().is_some_and(|i| i.kind == ResponseKind::OpaqueRedirect) {
+            // Its body is for nobody.
+            whole = false;
+            let mut headers = std::mem::take(&mut veil.headers);
+            headers.retain(|(k, _)| ["location", "referrer-policy"].iter().any(|n| k.eq_ignore_ascii_case(n)));
+            let url = std::mem::take(&mut veil.url);
+            self.note_source(id, Source { url, tainting: Tainting::Basic, redirected: false, moved: Some((veil.status, headers)) });
+        }
         if whole && !cancel.is_cancelled() {
             let desk = &mut *lock(&self.desk);
             if !desk.over {

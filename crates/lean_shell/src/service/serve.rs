@@ -43,6 +43,8 @@ pub(crate) struct Reply {
     pub head: Response,
     pub tainting: Tainting,
     pub redirected: bool,
+    /// It is a redirect that was not followed.
+    pub moved: bool,
     pub body: Body,
 }
 
@@ -170,11 +172,18 @@ pub(crate) fn ask(page: &PageSecurity, asked: &Asked) -> Result<Option<Reply>, S
         let typed = match kind {
             "opaque" => request.mode == RequestMode::NoCors,
             "cors" => request.mode != RequestMode::SameOrigin,
+            "opaqueredirect" => options.redirect == FetchRedirect::Manual,
             _ => true,
         };
         typed && (!redirected || options.redirect == FetchRedirect::Follow)
     };
     match exchange(&guest.hub, &running, note, &url, (asked.until, asked.cancel), &takes) {
+        // A redirect that the document wants to see as such: this has no way to
+        // tell it so, but the network has.
+        End::Reply(r) if r.moved => match is_safe {
+            true => Ok(None),
+            false => Err("the service worker passes on a redirect".to_owned()),
+        },
         // The player here that wants a part has no use for all of it.
         End::Reply(r) if is_safe && request.destination == Destination::Media && ranged && r.head.status == 200 && r.tainting != Tainting::Opaque => Ok(None),
         End::Reply(reply) => Ok(Some(reply)),
@@ -233,6 +242,13 @@ pub(crate) fn ask_document(
     let takes = |kind: &str, redirected: bool| kind != "opaque" && !redirected;
     match exchange(&hub, &running, ServiceNote::new("fetch", 0, texts), &bare, (until, Some(cancel)), &takes) {
         End::Reply(mut reply) => {
+            // A redirect leads on from where it was found.
+            let base = Url::parse(&reply.head.final_url).unwrap_or(bare);
+            if let Some((_, to)) = reply.head.headers.iter_mut().find(|(k, _)| k == "location") {
+                if let Ok(next) = base.join(to) {
+                    *to = next.into();
+                }
+            }
             // Whatever it was made of, this is what was asked for.
             reply.head.final_url = url.to_string();
             Some(Ok((reply, space)))
@@ -287,8 +303,9 @@ fn exchange(
     let source = source.parse().ok().and_then(|id| running.source(id));
     let mut redirected = redirected == "1";
     let (mut from, mut tainting) = (url.to_string(), if kind == "cors" { Tainting::Cors } else { Tainting::Basic });
+    let mut moved = None;
     if let Some(source) = source {
-        (from, tainting) = (source.url, source.tainting);
+        (from, tainting, moved) = (source.url, source.tainting, source.moved);
         redirected |= source.redirected;
     }
     let real = if kind != "opaque" && tainting == Tainting::Cors { "cors" } else { kind.as_str() };
@@ -304,13 +321,19 @@ fn exchange(
         let Some(veil) = found else { return End::Lost };
         let Veil { status, url, headers, body } = &*veil;
         let head = head_of(*status, url.clone(), headers.clone(), body);
-        return End::Reply(Reply { head, tainting: Tainting::Opaque, redirected: false, body: Body::Veiled(veil.clone(), 0) });
+        return End::Reply(Reply { head, tainting: Tainting::Opaque, redirected: false, moved: false, body: Body::Veiled(veil.clone(), 0) });
+    }
+    if kind == "opaqueredirect" {
+        // One from a cache, or from long ago, leads nowhere.
+        let Some((status, headers)) = moved else { return End::Failed };
+        let headers = headers.into_iter().map(|(k, v)| (k.to_ascii_lowercase(), v)).collect();
+        return End::Reply(Reply { head: head_of(status, from, headers, &[]), tainting: Tainting::Opaque, redirected: false, moved: true, body: Body::Arriving(arriving) });
     }
     if !matches!(kind.as_str(), "basic" | "cors" | "default") || !(200..600).contains(&status) {
         return End::Failed;
     }
     let headers: Vec<(String, String)> = headers.chunks_exact(2).map(|p| (p[0].to_ascii_lowercase(), p[1].clone())).collect();
-    End::Reply(Reply { head: head_of(status, from, headers, &[]), tainting, redirected, body: Body::Arriving(arriving) })
+    End::Reply(Reply { head: head_of(status, from, headers, &[]), tainting, redirected, moved: false, body: Body::Arriving(arriving) })
 }
 
 /// The head of a response, as the network would give it.
