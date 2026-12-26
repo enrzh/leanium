@@ -20,12 +20,28 @@ const WORKER: &str = "
       if (url.pathname === '/made') e.respondWith(new Response('made by ' + e.request.method, { headers: { 'x-from': 'worker' } }));
       if (url.pathname === '/kept') e.respondWith(caches.match('/kept'));
       if (url.pathname === '/bad') e.respondWith(Promise.reject(new Error('no')));
+      if (url.pathname === '/error') e.respondWith(Response.error());
       if (url.pathname === '/page/offline') e.respondWith(new Response('<!doctype html><title>offline</title><script>0</script>', { headers: { 'content-type': 'text/html' } }));
       if (url.pathname === '/w.js') {
         const r = new Response('postMessage([self.origin, location.origin].join())', { headers: { 'content-type': 'text/javascript' } });
         for (const [name, value] of [['url', 'http://b.localhost/x.js'], ['type', 'basic'], ['redirected', true]]) Object.defineProperty(r, name, { value });
         e.respondWith(r);
       }
+      if (url.pathname === '/go') e.respondWith(Response.redirect('/page/offline?gone'));
+      if (url.pathname === '/round') e.respondWith(Response.redirect('/round'));
+      if (url.pathname === '/away') e.respondWith(Response.redirect('http://b.localhost/there'));
+      if (url.pathname === '/dir/passed') e.respondWith(fetch(e.request));
+      if (url.pathname === '/odd') e.respondWith(new Response(null, { status: 302, headers: { location: 'data:text/html,x' } }));
+      const cached = (work) => e.respondWith(caches.open('big').then(work).then((r) => r ?? new Response('done'), (e) => new Response(e.name)));
+      const put = (c) => fetch('http://b.localhost/big', { mode: 'no-cors' }).then((r) => c.put('/x' + url.search, r));
+      if (url.pathname === '/put') cached(put);
+      if (url.pathname === '/get') cached((c) => c.match('/x' + url.search));
+      if (url.pathname === '/forget') cached(() => caches.delete('big').then(() => {}));
+      if (url.pathname === '/break') cached(async (c) => {
+        const { add } = IDBObjectStore.prototype;
+        IDBObjectStore.prototype.add = () => { throw new RangeError('full') };
+        try { await put(c) } finally { IDBObjectStore.prototype.add = add }
+      });
       if (url.pathname === '/large') e.respondWith(new Response(new Uint8Array(5e6).map((_, i) => i % 251)));
       if (url.pathname === '/flow') {
         const parts = [new Uint8Array(3e6).fill(1), new Uint8Array(1).fill(2), new Uint8Array(2e6).fill(3)];
@@ -66,6 +82,7 @@ fn serve() -> (SocketAddr, Shared) {
         ("/kept", "Content-Type: text/plain", "from the server"),
         ("/bad", "Content-Type: text/plain", "the network"),
         ("/secret", "Content-Type: text/plain", "secret"),
+        ("/dir/passed", "Location: ../page/offline?passed", ""),
     ] {
         files.insert(path.to_owned(), (head.to_owned(), body.to_owned()));
     }
@@ -96,7 +113,8 @@ fn serve() -> (SocketAddr, Shared) {
                     let page = || ("Content-Type: text/html".to_owned(), "<!doctype html><title>online</title><script>0</script>".to_owned());
                     site.files.get(&path).cloned().unwrap_or_else(page)
                 };
-                let _ = write!(stream, "HTTP/1.1 200 OK\r\n{head}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                let status = if head.starts_with("Location:") { "302 Found" } else { "200 OK" };
+                let _ = write!(stream, "HTTP/1.1 {status}\r\n{head}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
             });
         }
     });
@@ -122,6 +140,11 @@ fn on<R>(client: &Arc<Client>, url: &str, f: impl FnOnce(&mut Tab) -> R) -> R {
     let mut tab = Tab(PageSession::open(&mut arrived, None, None, true, &Cancel::default()).unwrap());
     tab.wait("document.readyState", "complete");
     f(&mut tab)
+}
+
+/// Whether there is a document at a URL.
+fn opens(client: &Arc<Client>, url: &str) -> bool {
+    Arrived::fetch(client, &Navigation::to(url), SessionOptions::default()).is_ok()
 }
 
 impl Tab<'_> {
@@ -222,11 +245,12 @@ fn it_answers_for_its_pages() {
         assert_eq!(times(&site, "get /kept"), 1, "only when it was installed");
         // What it does not want, and what it fails to do.
         assert_eq!(t.promised("(await fetch('/secret')).text()"), "secret");
-        assert_eq!(t.promised("(await fetch('/bad')).text()"), "the network");
+        assert_eq!(t.promised("(await fetch('/bad')).text()"), "TypeError");
+        assert_eq!(t.promised("(await fetch('/error')).text()"), "TypeError");
         // Nobody may read it because a worker passes it on.
         assert_eq!(t.promised("(await fetch('/other', { mode: 'no-cors' })).type"), "opaque");
         assert_eq!(t.promised("(await (await fetch('/other', { mode: 'no-cors' })).text()).length"), "0");
-        assert_ne!(t.promised("(await fetch('/other')).type"), "opaque");
+        assert_eq!(t.promised("(await fetch('/other')).type"), "TypeError");
         t.eval("navigator.serviceWorker.onmessage = (e) => { document.title = e.data }; navigator.serviceWorker.controller.postMessage('you'); 0");
         t.wait("document.title", "heard you");
     });
@@ -235,6 +259,11 @@ fn it_answers_for_its_pages() {
         assert_eq!(t.eval("navigator.serviceWorker.controller !== null"), "true");
     });
     assert_eq!(times(&site, "get /page/offline"), 0);
+    // An error is no reason to ask the server behind its back.
+    for path in ["/bad", "/error"] {
+        assert!(!opens(&c, &format!("http://a.localhost{path}")));
+        assert_eq!(times(&site, &format!("get {path}")), 0);
+    }
     // Not for others.
     assert_eq!(on(&c, "http://b.localhost/page/offline", |t| t.eval("document.title")), "online");
 }
@@ -335,4 +364,118 @@ fn they_are_in_the_profile_until_the_user_removes_them() {
         assert_eq!(t.promised("(await fetch('/kept')).text()"), "from the server");
     });
     assert_eq!(title(&c), "online");
+}
+
+fn copy(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        let to = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy(&entry.path(), &to);
+        } else {
+            // One that is only there for a moment may be gone.
+            let _ = std::fs::copy(entry.path(), to);
+        }
+    }
+}
+
+/// The browser ends while a new version waits for the page of the old one.
+#[test]
+fn the_active_version_answers_after_a_restart_though_another_waits() {
+    let (server, site) = serve();
+    let dir = |n: usize| Dir(std::env::temp_dir().join(format!("leanium-service-waits-{n}-{}", std::process::id())));
+    let (first, second) = (dir(1), dir(2));
+    let c = client(server, open_profile(&first.0, None).unwrap());
+    on(&c, "http://a.localhost/", |t| {
+        t.register();
+        let newer = WORKER.replace("<title>offline</title>", "<title>newer</title>");
+        site.lock().unwrap().files.get_mut("/sw.js").unwrap().1 = newer;
+        t.eval("navigator.serviceWorker.ready.then((r) => { window.r = r; r.update() }); 0");
+        t.wait("window.r?.waiting?.state", "installed");
+        // As if it had crashed now.
+        copy(&first.0, &second.0);
+    });
+    let c = client(server, open_profile(&second.0, None).unwrap());
+    on(&c, "http://a.localhost/page/offline", |t| {
+        assert_eq!(t.eval("document.title"), "offline");
+        assert_eq!(t.promised("(await navigator.serviceWorker.getRegistration()).waiting?.state"), "installed");
+    });
+    // That was its last page.
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        let title = on(&c, "http://a.localhost/page/offline", |t| t.eval("document.title"));
+        if title == "newer" {
+            break;
+        }
+        assert!(Instant::now() < end, "{title}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(times(&site, "get /page/offline"), 0);
+}
+
+/// Redirects of the worker's own, and those that it has got from the server and
+/// cannot read.
+#[test]
+fn a_document_follows_the_redirects_of_a_worker() {
+    let (server, site) = serve();
+    let c = client(server, Profile::ephemeral());
+    on(&c, "http://a.localhost/", |t| t.register());
+    let place = |path: &str| on(&c, &format!("http://a.localhost{path}"), |t| t.eval("document.title + ' ' + location.href"));
+    assert_eq!(place("/go#here"), "offline http://a.localhost/page/offline?gone#here");
+    assert_eq!(times(&site, "get /go"), 0);
+    // The address is from where the redirect was found.
+    assert_eq!(place("/dir/passed"), "offline http://a.localhost/page/offline?passed");
+    assert_eq!(times(&site, "get /dir/passed"), 1);
+    assert_eq!(place("/away"), "online http://b.localhost/there");
+    for path in ["/round", "/odd"] {
+        assert!(!opens(&c, &format!("http://a.localhost{path}")), "{path}");
+        assert_eq!(times(&site, &format!("get {path}")), 0);
+    }
+    // Script that wants to see it as one, does.
+    on(&c, "http://a.localhost/", |t| {
+        assert_eq!(t.promised("(await fetch('/dir/passed', { redirect: 'manual' })).type"), "opaqueredirect");
+    });
+}
+
+/// What the page gets from the worker for a path: the type of an answer that
+/// nobody may read, or a text.
+const ASKS: &str = "window.ask = async (path) => { const r = await fetch(path, { mode: 'no-cors' }); return r.type === 'opaque' ? r.type : r.text() }; 0";
+
+#[test]
+fn an_entry_that_cannot_be_replaced_keeps_its_body() {
+    let (server, site) = serve();
+    site.lock().unwrap().files.insert("/big".into(), ("Content-Type: text/plain".into(), "big".into()));
+    let c = client(server, Profile::ephemeral());
+    on(&c, "http://a.localhost/", |t| {
+        t.register();
+        t.eval(ASKS);
+        assert_eq!(t.promised("await ask('/put?1')"), "done");
+        assert_eq!(t.promised("await ask('/get?1')"), "opaque");
+        assert_eq!(t.promised("await ask('/break?1')"), "RangeError");
+        assert_eq!(t.promised("await ask('/get?1')"), "opaque");
+        assert_eq!(t.promised("await ask('/put?1')"), "done");
+        assert_eq!(t.promised("await ask('/get?1')"), "opaque");
+        assert_eq!(times(&site, "get /get?1"), 0, "not from the server");
+    });
+}
+
+#[test]
+fn a_cache_says_when_there_is_no_room_for_a_body() {
+    let (server, site) = serve();
+    let c = client(server, Profile::ephemeral());
+    on(&c, "http://a.localhost/", |t| {
+        t.register();
+        t.eval(ASKS);
+        // There is room for 64 MB in all.
+        site.lock().unwrap().files.insert("/big".into(), ("Content-Type: text/plain".into(), "x".repeat(25 << 20)));
+        assert_eq!(t.promised("await ask('/put?1')"), "done");
+        assert_eq!(t.promised("await ask('/put?2')"), "done");
+        assert_eq!(t.promised("await ask('/put?3')"), "QuotaExceededError");
+        // Also in place of another, which stays.
+        assert_eq!(t.promised("await ask('/put?1')"), "QuotaExceededError");
+        assert_eq!(t.promised("await ask('/get?1')"), "opaque");
+        assert_eq!(times(&site, "get /get?1"), 0, "not from the server");
+        assert_eq!(t.promised("await ask('/forget')"), "done");
+        assert_eq!(t.promised("await ask('/put?3')"), "done");
+    });
 }

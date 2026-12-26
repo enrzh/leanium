@@ -3,13 +3,15 @@
 //! window.
 //!
 //! ```text
-//! r<scope>    a registration with its newest version that is installed
-//! s<version>  the scripts of that
+//! r<scope>    a registration with its active version, or with the one that waits
+//!             if there is no other
+//! w<scope>    the same with the version that waits beside an active one
+//! s<version>  the scripts of a version
 //! v<name>     an answer that nobody may read, in a cache
 //! z<name>     its size
 //! ```
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -50,6 +52,9 @@ pub(super) struct Shelf {
     kept: Kept,
     /// The veiled answers and their sizes.
     veils: HashMap<String, u64>,
+    /// Those from before the browser was started, until somebody has said which of
+    /// them are still in a cache.
+    unsure: HashSet<String>,
 }
 
 fn join<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
@@ -90,7 +95,7 @@ impl Shelf {
             Some(store) => Kept::File(store),
             None => Kept::Memory(BTreeMap::new()),
         };
-        Shelf { kept, veils: HashMap::new() }
+        Shelf { kept, veils: HashMap::new(), unsure: HashSet::new() }
     }
 
     fn get(&mut self, key: &[u8]) -> Option<Vec<u8>> {
@@ -138,43 +143,49 @@ impl Shelf {
         for (name, size) in self.all(b'z', false) {
             self.veils.insert(name, size.try_into().map_or(0, u64::from_le_bytes));
         }
-        let (mut registrations, mut versions) = (Vec::new(), Vec::new());
-        for (scope, bytes) in self.all(b'r', false) {
-            if let Some((r, v)) = texts(&bytes).and_then(|t| read(scope, &t)) {
-                registrations.push(r);
-                versions.push(v);
+        self.unsure = self.veils.keys().cloned().collect();
+        let scripts: HashSet<String> = self.all(b's', true).into_iter().map(|(name, _)| name).collect();
+        let (mut registrations, mut versions) = (Vec::<Registration>::new(), Vec::<Version>::new());
+        // Those that wait come last.
+        for (scope, bytes) in self.all(b'r', false).into_iter().chain(self.all(b'w', false)) {
+            let Some((r, v)) = texts(&bytes).and_then(|t| read(scope, &t)) else { continue };
+            if !scripts.contains(&v.id.to_string()) {
+                continue;
             }
+            match registrations.iter_mut().find(|other| other.scope == r.scope) {
+                Some(other) if other.slots[1].is_none() && r.slots[1].is_some() => other.slots[1] = r.slots[1],
+                Some(_) => continue,
+                None => registrations.push(r),
+            }
+            versions.push(v);
         }
-        let known = |name: &str| versions.iter().any(|v: &Version| v.id.to_string() == name);
-        let lost = self.all(b's', true).into_iter().filter(|(name, _)| !known(name));
-        let lost: Vec<_> = lost.map(|(name, _)| StoreChange::Delete(key('s', &name))).collect();
+        let known: HashSet<String> = versions.iter().map(|v| v.id.to_string()).collect();
+        let lost: Vec<_> = scripts.difference(&known).map(|name| StoreChange::Delete(key('s', name))).collect();
         if !lost.is_empty() {
             self.change(lost);
         }
         (registrations, versions)
     }
 
-    /// Keeps a registration with a version, whose scripts are given if they are
-    /// not here yet.
-    pub fn keep(&mut self, r: &Registration, v: &Version, scripts: Option<&Scripts>) -> bool {
-        let space = match v.space {
-            AddressSpace::Loopback => "0",
-            AddressSpace::Local => "1",
-            AddressSpace::Public => "2",
-        };
-        let flag = |on: bool| if on { "1" } else { "" }.to_owned();
-        let checked = r.checked.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        let mut texts = vec![
-            r.id.to_string(), r.via.clone(), checked.to_string(), v.id.to_string(), v.url.to_string(), flag(v.module),
-            flag(matches!(v.phase, Phase::Activating | Phase::Activated)), flag(v.hears), space.to_owned(),
-        ];
-        texts.extend(v.headers.iter().flat_map(|(k, v)| [k.clone(), v.clone()]));
-        let mut changes = vec![StoreChange::Put(key('r', &r.scope), join(texts.iter().map(String::as_bytes)))];
-        if let Some(scripts) = scripts {
+    /// Keeps a registration with its versions, the active one and the one that
+    /// waits, and with the scripts that are not here yet; those of `old` go. All
+    /// of that happens, or nothing: whenever the browser ends, there is a version
+    /// that can answer.
+    pub fn keep(&mut self, r: &Registration, active: Option<&Version>, waiting: Option<&Version>, old: Option<u32>) -> bool {
+        let Some(first) = active.or(waiting) else { return false };
+        let second = waiting.filter(|_| active.is_some());
+        let mut changes = vec![StoreChange::Put(key('r', &r.scope), record(r, first))];
+        changes.push(match second {
+            Some(v) => StoreChange::Put(key('w', &r.scope), record(r, v)),
+            None => StoreChange::Delete(key('w', &r.scope)),
+        });
+        for v in [Some(first), second].into_iter().flatten() {
+            let Some(scripts) = &v.fresh else { continue };
             let all = super::lock(&scripts.0);
             let parts = all.iter().flat_map(|(url, s)| [url.as_bytes(), s.mime.as_bytes(), s.text.as_bytes()]);
             changes.push(StoreChange::Put(key('s', &v.id.to_string()), join(parts)));
         }
+        changes.extend(old.map(|old| StoreChange::Delete(key('s', &old.to_string()))));
         self.change(changes)
     }
 
@@ -190,15 +201,14 @@ impl Shelf {
     }
 
     pub fn forget_registration(&mut self, scope: &str) {
-        self.change(vec![StoreChange::Delete(key('r', scope))]);
+        self.change(vec![StoreChange::Delete(key('r', scope)), StoreChange::Delete(key('w', scope))]);
     }
 
-    /// Keeps an answer that nobody may read. Without room it is lost, and
-    /// whoever asks for it later gets it from the network.
-    pub fn veil(&mut self, name: &str, veil: &Veil) {
+    /// Keeps an answer that nobody may read, if there is room for it.
+    pub fn veil(&mut self, name: &str, veil: &Veil) -> bool {
         let size = veil.body.len() as u64;
         if name.len() > 64 || self.veils.values().sum::<u64>().saturating_add(size) > MAX_VEILED || self.veils.len() >= 4096 {
-            return;
+            return false;
         }
         let status = veil.status.to_string();
         let headers = veil.headers.iter().flat_map(|(k, v)| [k.as_bytes(), v.as_bytes()]);
@@ -207,9 +217,11 @@ impl Shelf {
             StoreChange::Put(key('v', name), bytes),
             StoreChange::Put(key('z', name), size.to_le_bytes().to_vec()),
         ];
-        if self.change(changes) {
+        let kept = self.change(changes);
+        if kept {
             self.veils.insert(name.to_owned(), size);
         }
+        kept
     }
 
     pub fn veiled(&mut self, name: &str) -> Option<Veil> {
@@ -222,6 +234,25 @@ impl Shelf {
         Some(Veil { status: status.parse().ok()?, url: url.clone(), headers: pairs(headers), body: body.to_vec() })
     }
 
+    /// Whether [`sweep`](Self::sweep) has something to do.
+    pub fn is_unsure(&self) -> bool {
+        !self.unsure.is_empty()
+    }
+
+    /// Removes the veiled answers of an earlier time that no cache has: the
+    /// browser had ended before that was done. Those that came since then may be
+    /// on their way into one.
+    pub fn sweep(&mut self, used: &[String]) {
+        let used: HashSet<&str> = used.iter().map(String::as_str).collect();
+        let lost: Vec<String> = std::mem::take(&mut self.unsure).into_iter().filter(|name| !used.contains(name.as_str())).collect();
+        let changes: Vec<_> = lost.iter().flat_map(|name| [StoreChange::Delete(key('v', name)), StoreChange::Delete(key('z', name))]).collect();
+        if !changes.is_empty() && self.change(changes) {
+            for name in &lost {
+                self.veils.remove(name);
+            }
+        }
+    }
+
     pub fn unveil(&mut self, name: &str) {
         if self.veils.remove(name).is_some() {
             self.change(vec![StoreChange::Delete(key('v', name)), StoreChange::Delete(key('z', name))]);
@@ -229,18 +260,46 @@ impl Shelf {
     }
 }
 
-/// Undoes [`Shelf::keep`]. One that was not active waits again.
+/// A registration with one of its versions.
+fn record(r: &Registration, v: &Version) -> Vec<u8> {
+    let space = match v.space {
+        AddressSpace::Loopback => "0",
+        AddressSpace::Local => "1",
+        AddressSpace::Public => "2",
+    };
+    // One that was cut off while it was being activated goes on with that.
+    let phase = match v.phase {
+        Phase::Activated => "1",
+        Phase::Activating => "2",
+        Phase::Installing | Phase::Installed => "",
+    };
+    let flag = |on: bool| if on { "1" } else { "" }.to_owned();
+    let checked = r.checked.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let mut texts = vec![
+        r.id.to_string(), r.via.clone(), checked.to_string(), v.id.to_string(), v.url.to_string(), flag(v.module),
+        phase.to_owned(), flag(v.hears), space.to_owned(),
+    ];
+    texts.extend(v.headers.iter().flat_map(|(k, v)| [k.clone(), v.clone()]));
+    join(texts.iter().map(String::as_bytes))
+}
+
+/// Undoes [`record`]. One that was not active waits again.
 fn read(scope: String, texts: &[String]) -> Option<(Registration, Version)> {
     let [id, via, checked, version, url, module, active, hears, space, headers @ ..] = texts else { return None };
-    let (id, version, active) = (id.parse().ok()?, version.parse().ok()?, active == "1");
-    let slots = if active { [None, None, Some(version)] } else { [None, Some(version), None] };
+    let (id, version) = (id.parse().ok()?, version.parse().ok()?);
+    let phase = match active.as_str() {
+        "1" => Phase::Activated,
+        "2" => Phase::Activating,
+        _ => Phase::Installed,
+    };
+    let slots = if phase != Phase::Installed { [None, None, Some(version)] } else { [None, Some(version), None] };
     let checked = SystemTime::checked_add(&UNIX_EPOCH, Duration::from_secs(checked.parse().ok()?))?;
     let registration = Registration { id, scope, via: via.clone(), slots, checked, gone: false, moving: false };
     let version = Version {
         id: version,
         url: Url::parse(url).ok()?,
         module: module == "1",
-        phase: if active { Phase::Activated } else { Phase::Installed },
+        phase,
         skips: false,
         hears: hears == "1",
         space: match space.as_str() {
@@ -269,12 +328,12 @@ mod tests {
 
     #[test]
     fn veiled_answers_have_a_limit() {
-        let mut shelf = Shelf { kept: Kept::Memory(BTreeMap::new()), veils: HashMap::new() };
+        let mut shelf = Shelf { kept: Kept::Memory(BTreeMap::new()), veils: HashMap::new(), unsure: HashSet::new() };
         let veil = |n: usize| Veil { status: 200, url: "http://b.test/".into(), headers: vec![("a".into(), "b".into())], body: vec![7; n] };
-        shelf.veil("k1", &veil(3));
+        assert!(shelf.veil("k1", &veil(3)));
         let back = shelf.veiled("k1").unwrap();
         assert_eq!((back.status, back.body, back.headers.len()), (200, vec![7; 3], 1));
-        shelf.veil("k2", &veil(MAX_VEILED as usize));
+        assert!(!shelf.veil("k2", &veil(MAX_VEILED as usize)));
         assert!(shelf.veiled("k2").is_none());
         shelf.unveil("k1");
         assert!(shelf.veiled("k1").is_none());

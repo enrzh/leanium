@@ -251,7 +251,7 @@ impl Hub {
                     if same && r.via == job.via {
                         let texts = part.describe(&part.registrations[i]);
                         // It was taken from there when it was to end.
-                        part.keep_newest(i);
+                        part.keep_installed(i, None);
                         answer(Ok(texts));
                         return Ok(());
                     }
@@ -302,7 +302,7 @@ impl Hub {
                 let i = part.registrations.iter().position(|r| r.id == *id).ok_or_else(|| failed("the registration is gone"))?;
                 part.registrations[i].checked = SystemTime::now();
                 part.registrations[i].via.clone_from(&job.via);
-                part.keep_newest(i);
+                part.keep_installed(i, None);
                 answer(Ok(part.describe(&part.registrations[i])));
                 return Ok(());
             }
@@ -388,10 +388,10 @@ impl Hub {
             v.phase = Phase::Installed;
         }
         if let Some(i) = part.registrations.iter().position(|r| r.id == registration) {
-            part.keep_newest(i);
+            part.keep_installed(i, waited);
         }
         if let Some(old) = waited {
-            part.forget(old);
+            part.leave_out(old);
             state.running_at(place).filter(|w| w.version == old).for_each(|w| w.end());
         }
         state.broadcast(place, registration, false);
@@ -471,6 +471,11 @@ impl Hub {
             let ends = |r: &&Registration| r.gone && r.slots[0].is_none() && !r.moving && !r.slots.iter().flatten().any(|v| part.uses(*v));
             let ends: Vec<u32> = part.registrations.iter().filter(ends).map(|r| r.id).collect();
             for r in part.registrations.iter().filter(|r| !r.gone && !r.moving) {
+                // The browser has ended in the middle of it.
+                if part.is_activating(r.slots[2]) {
+                    ready.push(r.id);
+                    continue;
+                }
                 let Some(waiting) = r.slots[1] else { continue };
                 let skips = part.versions.get(&waiting).is_some_and(|v| v.skips);
                 if skips || r.slots[2].is_none_or(|active| !part.uses(active)) {
@@ -494,28 +499,41 @@ impl Hub {
         }
     }
 
-    /// The version that waits becomes the active one.
+    /// The version that waits becomes the active one. What was begun before the
+    /// browser had ended is done again.
     pub(super) fn activate(self: &Arc<Self>, place: &Place, registration: u32) {
         let (version, running) = {
             let state = &mut *lock(&self.state);
             let Some(part) = state.parts.get_mut(place) else { return };
             let Some(r) = part.registration(registration) else { return };
-            let Some(new) = r.slots[1].take() else {
-                r.moving = false;
-                return;
-            };
-            let old = r.slots[2].replace(new);
-            if let Some(v) = part.versions.get_mut(&new) {
-                v.phase = Phase::Activating;
+            let [_, waiting, old] = r.slots;
+            let begun = old.filter(|_| part.is_activating(old));
+            if begun.is_none() {
+                if let Some(r) = part.registration(registration) {
+                    match waiting {
+                        Some(new) => r.slots = [r.slots[0], None, Some(new)],
+                        None => r.moving = false,
+                    }
+                }
             }
-            // Its documents go over to the new one.
-            let about = part.about(Some(new)).to_vec();
-            for seat in part.seats.iter_mut().filter(|s| old.is_some() && s.controller == old) {
-                seat.controller = Some(new);
-                seat.post.tell("controller", 0, about.clone());
-            }
-            if let Some(old) = old {
-                part.forget(old);
+            let Some(new) = begun.or(waiting) else { return };
+            if begun.is_none() {
+                if let Some(v) = part.versions.get_mut(&new) {
+                    v.phase = Phase::Activating;
+                }
+                // Its documents go over to the new one.
+                let about = part.about(Some(new)).to_vec();
+                for seat in part.seats.iter_mut().filter(|s| old.is_some() && s.controller == old) {
+                    seat.controller = Some(new);
+                    seat.post.tell("controller", 0, about.clone());
+                }
+                // Before its event, as that may clear away what the old one needs.
+                if let Some(i) = part.registrations.iter().position(|r| r.id == registration) {
+                    part.keep_installed(i, old);
+                }
+                if let Some(old) = old {
+                    part.leave_out(old);
+                }
             }
             part.tell_ready();
             state.broadcast(place, registration, false);
@@ -530,14 +548,16 @@ impl Hub {
         }
         {
             let state = &mut *lock(&self.state);
+            // If the browser is closing, its event may not have come to its end.
+            let closing = state.net.strong_count() == 0;
             if let Some(part) = state.parts.get_mut(place) {
                 if let Some(v) = part.versions.get_mut(&version) {
                     v.phase = Phase::Activated;
                 }
                 if let Some(i) = part.registrations.iter().position(|r| r.id == registration) {
                     part.registrations[i].moving = false;
-                    if part.registrations[i].newest() == Some(version) {
-                        part.keep_newest(i);
+                    if !closing {
+                        part.keep_installed(i, None);
                     }
                 }
             }
@@ -570,13 +590,19 @@ impl State {
 }
 
 impl super::Part {
-    /// Writes a registration down, with its newest version that is installed.
-    fn keep_newest(&mut self, i: usize) {
+    /// Writes a registration down, with its versions that are installed. The
+    /// scripts of `old` are of no use after that.
+    fn keep_installed(&mut self, i: usize, old: Option<u32>) {
         let Some(r) = self.registrations.get(i).filter(|r| !r.gone) else { return };
-        let Some(v) = r.slots[1].or(r.slots[2]).and_then(|v| self.versions.get_mut(&v)) else { return };
-        if self.shelf.keep(r, v, v.fresh.as_deref()) {
+        let [_, waiting, active] = r.slots;
+        let find = |id: Option<u32>| id.and_then(|id| self.versions.get(&id));
+        if self.shelf.keep(r, find(active), find(waiting), old) {
             // From now on they are read when they are needed.
-            v.fresh = None;
+            for id in [waiting, active].into_iter().flatten() {
+                if let Some(v) = self.versions.get_mut(&id) {
+                    v.fresh = None;
+                }
+            }
         }
     }
 }

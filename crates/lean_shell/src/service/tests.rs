@@ -13,30 +13,55 @@ fn url(text: &str) -> Url {
 
 const SITE: &str = "https://a.test/sw.js";
 
-/// Has a worker run for a page of `SITE`, as if it was installed.
-fn run(c: &Arc<Client>, page: &PageSecurity, script: &str) -> (Arc<Hub>, Place, Arc<Running>) {
-    welcome(c, page, false);
-    let guest = page.guest().unwrap();
-    let (hub, place) = (guest.hub.clone(), guest.place.clone());
+fn version(id: u32, phase: Phase, script: &str) -> Version {
     let scripts = Scripts::default();
     lock(&scripts.0).insert(SITE.to_owned(), shelf::Script { mime: "text/javascript".into(), text: script.to_owned() });
-    let state = &mut *lock(&hub.state);
-    let part = state.parts.get_mut(&place).unwrap();
-    let slots = [None, None, Some(5)];
-    part.registrations.push(Registration { id: 4, scope: "https://a.test/".into(), via: "imports".into(), slots, checked: SystemTime::now(), gone: false, moving: false });
-    let version = Version {
-        id: 5,
+    Version {
+        id,
         url: url(SITE),
         module: false,
-        phase: Phase::Activated,
+        phase,
         skips: false,
         hears: true,
         space: AddressSpace::Public,
         headers: Vec::new(),
         fresh: Some(Arc::new(scripts)),
         seen: Weak::new(),
-    };
-    part.versions.insert(5, version);
+    }
+}
+
+fn registration(slots: [Option<u32>; 3]) -> Registration {
+    Registration { id: 4, scope: "https://a.test/".into(), via: "imports".into(), slots, checked: SystemTime::now(), gone: false, moving: false }
+}
+
+/// A directory for a profile, which goes in the end.
+struct Dir(std::path::PathBuf);
+
+impl Dir {
+    fn new(name: &str) -> Dir {
+        Dir(std::env::temp_dir().join(format!("leanium-{name}-{}", std::process::id())))
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn shelf(profile: &Profile) -> Shelf {
+    Shelf::open(profile, "https://a.test", &PageSecurity::new(&url("https://a.test/"), &[], None).cache_site())
+}
+
+/// Has a worker run for a page of `SITE`, as if it was installed.
+fn run(c: &Arc<Client>, page: &PageSecurity, script: &str) -> (Arc<Hub>, Place, Arc<Running>) {
+    welcome(c, page, false);
+    let guest = page.guest().unwrap();
+    let (hub, place) = (guest.hub.clone(), guest.place.clone());
+    let state = &mut *lock(&hub.state);
+    let part = state.parts.get_mut(&place).unwrap();
+    part.registrations.push(registration([None, None, Some(5)]));
+    part.versions.insert(5, version(5, Phase::Activated, script));
     let running = state.run(&hub, &place, 5, None).unwrap();
     (hub.clone(), place, running)
 }
@@ -119,5 +144,75 @@ fn bodies_are_counted_in_bytes() {
     running.on_note(chunk, &Weak::new());
     let soon = std::time::Instant::now() + Duration::from_secs(5);
     assert!(running.piece(first, soon, None).unwrap().is_err());
+    running.end();
+}
+
+#[test]
+fn an_active_version_and_one_that_waits_are_both_kept() {
+    let dir = Dir::new("two-versions");
+    {
+        let profile = crate::open_profile(&dir.0, None).unwrap();
+        let mut shelf = shelf(&profile);
+        let (one, two) = (version(5, Phase::Activated, "1"), version(6, Phase::Installed, "2"));
+        assert!(shelf.keep(&registration([None, None, Some(5)]), Some(&one), None, None));
+        assert!(shelf.keep(&registration([None, Some(6), Some(5)]), Some(&one), Some(&two), None));
+    }
+    {
+        let profile = crate::open_profile(&dir.0, None).unwrap();
+        let mut shelf = shelf(&profile);
+        let (registrations, versions) = shelf.load();
+        assert_eq!(registrations.iter().map(|r| r.slots).collect::<Vec<_>>(), [[None, Some(6), Some(5)]]);
+        let phase = |id: u32| versions.iter().find(|v| v.id == id).map(|v| v.phase);
+        assert_eq!((phase(5), phase(6)), (Some(Phase::Activated), Some(Phase::Installed)));
+        assert!(shelf.scripts(5).is_some() && shelf.scripts(6).is_some());
+        // The second one takes over.
+        assert!(shelf.keep(&registration([None, None, Some(6)]), Some(&version(6, Phase::Activating, "2")), None, Some(5)));
+        assert!(shelf.scripts(5).is_none());
+    }
+    // The browser has ended while it was being activated. That goes on when
+    // somebody comes.
+    let c = client(crate::open_profile(&dir.0, None).unwrap());
+    let page = PageSecurity::new(&url("https://a.test/"), &[], None);
+    welcome(&c, &page, false);
+    let guest = page.guest().unwrap();
+    let phase = || {
+        let state = lock(&guest.hub.state);
+        let part = state.parts.get(&guest.place)?;
+        assert_eq!(part.registrations.first()?.slots, [None, None, Some(6)]);
+        part.versions.get(&6).map(|v| v.phase)
+    };
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    while phase() != Some(Phase::Activated) {
+        assert!(std::time::Instant::now() < end, "{:?}", phase());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn bodies_that_no_cache_has_go_after_a_restart() {
+    let dir = Dir::new("lost-veils");
+    let veil = shelf::Veil { status: 200, url: "https://b.test/".into(), headers: Vec::new(), body: vec![1; 9] };
+    {
+        let profile = crate::open_profile(&dir.0, None).unwrap();
+        assert!(shelf(&profile).veil("lost", &veil));
+    }
+    let c = client(crate::open_profile(&dir.0, None).unwrap());
+    let page = PageSecurity::new(&url("https://a.test/"), &[], None);
+    welcome(&c, &page, false);
+    let guest = page.guest().unwrap();
+    let has = |name: &str| {
+        let state = &mut *lock(&guest.hub.state);
+        state.parts.get_mut(&guest.place).is_some_and(|p| p.shelf.veiled(name).is_some())
+    };
+    assert!(has("lost"));
+    // One that has just come is not in a cache yet.
+    assert!(lock(&guest.hub.state).parts.get_mut(&guest.place).unwrap().shelf.veil("new", &veil));
+    let (_, _, running) = run(&c, &page, "0");
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    while has("lost") {
+        assert!(std::time::Instant::now() < end, "it is still there");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(has("new"));
     running.end();
 }
