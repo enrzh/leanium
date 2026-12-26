@@ -187,3 +187,32 @@ fn an_active_version_and_one_that_waits_are_both_kept() {
         std::thread::sleep(Duration::from_millis(5));
     }
 }
+
+#[test]
+fn bodies_that_no_cache_has_go_after_a_restart() {
+    let dir = Dir::new("lost-veils");
+    let veil = shelf::Veil { status: 200, url: "https://b.test/".into(), headers: Vec::new(), body: vec![1; 9] };
+    {
+        let profile = crate::open_profile(&dir.0, None).unwrap();
+        shelf(&profile).veil("lost", &veil);
+    }
+    let c = client(crate::open_profile(&dir.0, None).unwrap());
+    let page = PageSecurity::new(&url("https://a.test/"), &[], None);
+    welcome(&c, &page, false);
+    let guest = page.guest().unwrap();
+    let has = |name: &str| {
+        let state = &mut *lock(&guest.hub.state);
+        state.parts.get_mut(&guest.place).is_some_and(|p| p.shelf.veiled(name).is_some())
+    };
+    assert!(has("lost"));
+    // One that has just come is not in a cache yet.
+    lock(&guest.hub.state).parts.get_mut(&guest.place).unwrap().shelf.veil("new", &veil);
+    let (_, _, running) = run(&c, &page, "0");
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    while has("lost") {
+        assert!(std::time::Instant::now() < end, "it is still there");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(has("new"));
+    running.end();
+}

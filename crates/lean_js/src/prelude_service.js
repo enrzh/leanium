@@ -428,6 +428,9 @@
           case 'install': return void run(new InstallEvent('install'), settled(id));
           case 'activate': return void run(new ExtendableEvent('activate'), settled(id));
           case 'fetch': return onFetch(id, texts, body);
+          case 'sweep':
+            the('caches');
+            return void internals.veilNames().then((names) => tell('swept', 0, names)).catch(() => {});
           case 'more': case 'stop': return void sending.get(id)?.(what === 'more');
           case 'message': {
             const message = work().incoming(value, ports);

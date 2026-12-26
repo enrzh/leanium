@@ -628,11 +628,14 @@
     });
     let opened = null;
     const base = () => opened ??= (async () => {
-      const r = the('indexedDB').open(internals.cacheName, 1);
-      r.onupgradeneeded = () => {
+      const r = the('indexedDB').open(internals.cacheName, 2);
+      r.onupgradeneeded = (e) => {
         const db = r.result;
-        db.createObjectStore('names', { autoIncrement: true }).createIndex('name', '', { unique: true });
-        db.createObjectStore('items', { autoIncrement: true }).createIndex('at', ['cache', 'url']);
+        if (e.oldVersion < 1) {
+          db.createObjectStore('names', { autoIncrement: true }).createIndex('name', '', { unique: true });
+          db.createObjectStore('items', { autoIncrement: true }).createIndex('at', ['cache', 'url']);
+        }
+        r.transaction.objectStore('items').createIndex('veil', 'veil');
       };
       const db = await asked(r);
       db.onversionchange = () => {
@@ -710,8 +713,9 @@
         const items = tx.objectStore('items');
         const done = finished(tx);
         const all = await find(items, this.#id, requestOf(request), options);
-        for (const [key, item] of all) discard(items, key, item);
+        for (const [key] of all) items.delete(key);
         await done;
+        unveil(all.map(([, item]) => item));
         return all.length > 0;
       }
       async keys(request, options) {
@@ -734,21 +738,50 @@
         body: response.body === null ? null : await response.bytes(),
       };
     };
-    const discard = (items, key, item) => {
-      items.delete(key);
-      if (item.veil && services !== 0) rare(6).service('drop', 0, [item.veil], null);
+    // Has the browser forget the bodies of entries that are gone for good. What is
+    // missed here goes when a worker starts after the next start of the browser.
+    const unveil = (items) => {
+      const names = items.map((item) => item.veil).filter((name) => name);
+      if (names.length > 0 && services !== 0) rare(6).service('drop', 0, names, null);
+    };
+    // The names of all that caches still have.
+    internals.veilNames = async () => {
+      const index = (await begin('items')).objectStore('items').index('veil');
+      return new Promise((resolve, reject) => {
+        const names = [];
+        const r = index.openKeyCursor(range().lowerBound('', true));
+        r.onerror = () => reject(r.error);
+        r.onsuccess = () => {
+          const cursor = r.result;
+          if (cursor === null) return resolve(names);
+          names.push(cursor.key);
+          cursor.continue();
+        };
+      });
     };
     const store = async (cache, list) => {
       const tx = await begin(['items', 'names'], 'readwrite');
       const items = tx.objectStore('items');
       const done = finished(tx);
-      for (const item of list) {
-        const request = { url: item.url, method: 'GET', headers: new Headers(item.asked) };
-        const old = await find(items, cache, request);
-        for (const [key, item] of old) discard(items, key, item);
-        items.add({ ...item, cache });
+      const gone = [];
+      try {
+        for (const item of list) {
+          const request = { url: item.url, method: 'GET', headers: new Headers(item.asked) };
+          for (const [key, old] of await find(items, cache, request)) {
+            items.delete(key);
+            gone.push(old);
+          }
+          items.add({ ...item, cache });
+        }
+      } catch (e) {
+        // Half of it is not to happen either.
+        done.catch(() => {});
+        try { tx.abort(); } catch { /* it has ended already */ }
+        throw e;
       }
       await done;
+      // Not before: without the new ones, the old ones are still there.
+      unveil(gone);
     };
     const idNamed = (tx, name) => asked(tx.objectStore('names').index('name').getKey(`${name}`));
     class CacheStorage {
@@ -763,11 +796,16 @@
         const tx = await begin(['names', 'items'], 'readwrite');
         const done = finished(tx);
         const id = await idNamed(tx, name);
+        const gone = [];
         if (id !== undefined) {
           tx.objectStore('names').delete(id);
-          for (const [key, item] of await find(tx.objectStore('items'), id)) discard(tx.objectStore('items'), key, item);
+          for (const [key, item] of await find(tx.objectStore('items'), id)) {
+            tx.objectStore('items').delete(key);
+            gone.push(item);
+          }
         }
         await done;
+        unveil(gone);
         return id !== undefined;
       }
       async keys() { return asked((await begin('names')).objectStore('names').getAll()); }

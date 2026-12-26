@@ -437,7 +437,14 @@ impl Running {
                     cancel.cancel();
                 }
             }
-            ServiceReport::Note(note) => self.on_note(note, hub),
+            ServiceReport::Note(note) => {
+                let begins = note.what == "ran" && note.id == 1;
+                self.on_note(note, hub);
+                let hub = hub.upgrade().filter(|_| begins);
+                if hub.is_some_and(|hub| lock(&hub.state).parts.get(&self.place).is_some_and(|p| p.shelf.is_unsure())) {
+                    self.send(ServiceNote::new("sweep", 0, Vec::new()));
+                }
+            }
             ServiceReport::Ended => {}
         }
     }
@@ -455,6 +462,12 @@ impl Running {
                 // One without its script is of no use.
                 if id != 1 {
                     self.failed.store(true, Ordering::Relaxed);
+                }
+            }
+            "swept" => {
+                let Some(hub) = hub.upgrade() else { return };
+                if let Some(part) = lock(&hub.state).parts.get_mut(&self.place) {
+                    part.shelf.sweep(&texts);
                 }
             }
             "settled" | "pass" | "refuse" | "respond" | "end" | "chunk" => {

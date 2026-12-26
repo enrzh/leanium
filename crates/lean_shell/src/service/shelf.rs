@@ -52,6 +52,9 @@ pub(super) struct Shelf {
     kept: Kept,
     /// The veiled answers and their sizes.
     veils: HashMap<String, u64>,
+    /// Those from before the browser was started, until somebody has said which of
+    /// them are still in a cache.
+    unsure: HashSet<String>,
 }
 
 fn join<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
@@ -92,7 +95,7 @@ impl Shelf {
             Some(store) => Kept::File(store),
             None => Kept::Memory(BTreeMap::new()),
         };
-        Shelf { kept, veils: HashMap::new() }
+        Shelf { kept, veils: HashMap::new(), unsure: HashSet::new() }
     }
 
     fn get(&mut self, key: &[u8]) -> Option<Vec<u8>> {
@@ -140,6 +143,7 @@ impl Shelf {
         for (name, size) in self.all(b'z', false) {
             self.veils.insert(name, size.try_into().map_or(0, u64::from_le_bytes));
         }
+        self.unsure = self.veils.keys().cloned().collect();
         let scripts: HashSet<String> = self.all(b's', true).into_iter().map(|(name, _)| name).collect();
         let (mut registrations, mut versions) = (Vec::<Registration>::new(), Vec::<Version>::new());
         // Those that wait come last.
@@ -229,6 +233,25 @@ impl Shelf {
         Some(Veil { status: status.parse().ok()?, url: url.clone(), headers: pairs(headers), body: body.to_vec() })
     }
 
+    /// Whether [`sweep`](Self::sweep) has something to do.
+    pub fn is_unsure(&self) -> bool {
+        !self.unsure.is_empty()
+    }
+
+    /// Removes the veiled answers of an earlier time that no cache has: the
+    /// browser had ended before that was done. Those that came since then may be
+    /// on their way into one.
+    pub fn sweep(&mut self, used: &[String]) {
+        let used: HashSet<&str> = used.iter().map(String::as_str).collect();
+        let lost: Vec<String> = std::mem::take(&mut self.unsure).into_iter().filter(|name| !used.contains(name.as_str())).collect();
+        let changes: Vec<_> = lost.iter().flat_map(|name| [StoreChange::Delete(key('v', name)), StoreChange::Delete(key('z', name))]).collect();
+        if !changes.is_empty() && self.change(changes) {
+            for name in &lost {
+                self.veils.remove(name);
+            }
+        }
+    }
+
     pub fn unveil(&mut self, name: &str) {
         if self.veils.remove(name).is_some() {
             self.change(vec![StoreChange::Delete(key('v', name)), StoreChange::Delete(key('z', name))]);
@@ -304,7 +327,7 @@ mod tests {
 
     #[test]
     fn veiled_answers_have_a_limit() {
-        let mut shelf = Shelf { kept: Kept::Memory(BTreeMap::new()), veils: HashMap::new() };
+        let mut shelf = Shelf { kept: Kept::Memory(BTreeMap::new()), veils: HashMap::new(), unsure: HashSet::new() };
         let veil = |n: usize| Veil { status: 200, url: "http://b.test/".into(), headers: vec![("a".into(), "b".into())], body: vec![7; n] };
         shelf.veil("k1", &veil(3));
         let back = shelf.veiled("k1").unwrap();

@@ -32,6 +32,16 @@ const WORKER: &str = "
       if (url.pathname === '/away') e.respondWith(Response.redirect('http://b.localhost/there'));
       if (url.pathname === '/dir/passed') e.respondWith(fetch(e.request));
       if (url.pathname === '/odd') e.respondWith(new Response(null, { status: 302, headers: { location: 'data:text/html,x' } }));
+      const cached = (work) => e.respondWith(caches.open('big').then(work).then((r) => r ?? new Response('done'), (e) => new Response(e.name)));
+      const put = (c) => fetch('http://b.localhost/big', { mode: 'no-cors' }).then((r) => c.put('/x' + url.search, r));
+      if (url.pathname === '/put') cached(put);
+      if (url.pathname === '/get') cached((c) => c.match('/x' + url.search));
+      if (url.pathname === '/forget') cached(() => caches.delete('big').then(() => {}));
+      if (url.pathname === '/break') cached(async (c) => {
+        const { add } = IDBObjectStore.prototype;
+        IDBObjectStore.prototype.add = () => { throw new RangeError('full') };
+        try { await put(c) } finally { IDBObjectStore.prototype.add = add }
+      });
       if (url.pathname === '/large') e.respondWith(new Response(new Uint8Array(5e6).map((_, i) => i % 251)));
       if (url.pathname === '/flow') {
         const parts = [new Uint8Array(3e6).fill(1), new Uint8Array(1).fill(2), new Uint8Array(2e6).fill(3)];
@@ -424,5 +434,27 @@ fn a_document_follows_the_redirects_of_a_worker() {
     // Script that wants to see it as one, does.
     on(&c, "http://a.localhost/", |t| {
         assert_eq!(t.promised("(await fetch('/dir/passed', { redirect: 'manual' })).type"), "opaqueredirect");
+    });
+}
+
+/// What the page gets from the worker for a path: the type of an answer that
+/// nobody may read, or a text.
+const ASKS: &str = "window.ask = async (path) => { const r = await fetch(path, { mode: 'no-cors' }); return r.type === 'opaque' ? r.type : r.text() }; 0";
+
+#[test]
+fn an_entry_that_cannot_be_replaced_keeps_its_body() {
+    let (server, site) = serve();
+    site.lock().unwrap().files.insert("/big".into(), ("Content-Type: text/plain".into(), "big".into()));
+    let c = client(server, Profile::ephemeral());
+    on(&c, "http://a.localhost/", |t| {
+        t.register();
+        t.eval(ASKS);
+        assert_eq!(t.promised("await ask('/put?1')"), "done");
+        assert_eq!(t.promised("await ask('/get?1')"), "opaque");
+        assert_eq!(t.promised("await ask('/break?1')"), "RangeError");
+        assert_eq!(t.promised("await ask('/get?1')"), "opaque");
+        assert_eq!(t.promised("await ask('/put?1')"), "done");
+        assert_eq!(t.promised("await ask('/get?1')"), "opaque");
+        assert_eq!(times(&site, "get /get?1"), 0, "not from the server");
     });
 }
