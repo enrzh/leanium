@@ -4,7 +4,7 @@
 //! A dialog comes only for the page in front, just after the user has done something there, and
 //! one at a time. All ends with the page. There is no thread before a page has got something.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -83,10 +83,13 @@ impl Browser {
     }
 
     fn drawer(&mut self, page: PageId) -> &mut Drawer {
+        // A private window has none of its own, but there is that of the others.
+        let profile = self.home_profile().path().map(Path::to_owned);
         let all = &mut self.handles.drawers;
         let at = all.iter().position(|d| d.page == page).unwrap_or_else(|| {
             let (back, answers) = channel();
-            all.push(Drawer { page, shelf: Arc::new(Mutex::new(Shelf::new(home()))), orders: None, back, answers, chosen: None });
+            let shelf = Shelf::new(home().as_deref(), profile.as_deref());
+            all.push(Drawer { page, shelf: Arc::new(Mutex::new(shelf)), orders: None, back, answers, chosen: None });
             all.len() - 1
         });
         &mut all[at]

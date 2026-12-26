@@ -84,16 +84,31 @@ fn fault(e: &io::Error) -> Fault {
     }
 }
 
-/// Whether this place is not for pages: that of the system, of other programs, and what begins
-/// with a dot in the home folder, where keys and settings are.
-fn is_closed(path: &Path, home: Option<&Path>) -> bool {
+/// Places of the user that are not for pages.
+#[derive(Clone, Debug, Default)]
+struct Own {
+    home: Option<PathBuf>,
+    /// The profile of the browser, wherever that is: cookies, history and passwords.
+    profile: Option<PathBuf>,
+}
+
+impl Own {
+    fn new(home: Option<&Path>, profile: Option<&Path>) -> Own {
+        let whole = |p: Option<&Path>| p.and_then(|p| p.canonicalize().ok());
+        Own { home: whole(home), profile: whole(profile) }
+    }
+}
+
+/// Whether this place is not for pages: that of the system, of other programs, of the browser, and
+/// what begins with a dot in the home folder, where keys and settings are.
+fn is_closed(path: &Path, own: &Own) -> bool {
     const PLACES: [&str; 11] = [
         "/System", "/Library", "/Applications", "/usr", "/bin", "/sbin", "/etc", "/dev", "/private/etc", "/private/var/db", "/private/var/root",
     ];
-    if PLACES.iter().any(|p| path.starts_with(p)) {
+    if PLACES.iter().any(|p| path.starts_with(p)) || own.profile.as_ref().is_some_and(|p| path.starts_with(p)) {
         return true;
     }
-    let Some(inside) = home.and_then(|h| path.strip_prefix(h).ok()) else { return false };
+    let Some(inside) = own.home.as_ref().and_then(|h| path.strip_prefix(h).ok()) else { return false };
     let cloud = ["Library/Mobile Documents", "Library/CloudStorage"];
     if cloud.iter().any(|p| inside.starts_with(p)) {
         return false;
@@ -103,9 +118,10 @@ fn is_closed(path: &Path, home: Option<&Path>) -> bool {
 }
 
 /// The same for a folder, which must not have such a place in it either.
-fn is_closed_folder(path: &Path, home: Option<&Path>) -> bool {
+fn is_closed_folder(path: &Path, own: &Own) -> bool {
     let wide = ["/Volumes", "/private", "/private/var", "/Users"];
-    path.parent().is_none() || home.is_some_and(|h| h.starts_with(path)) || wide.iter().any(|w| Path::new(w) == path) || is_closed(path, home)
+    let holds = |place: &Option<PathBuf>| place.as_ref().is_some_and(|p| p.starts_with(path));
+    path.parent().is_none() || holds(&own.home) || holds(&own.profile) || wide.iter().any(|w| Path::new(w) == path) || is_closed(path, own)
 }
 
 fn is_name(name: &str) -> bool {
@@ -121,7 +137,7 @@ struct Known {
 /// What a page has been given.
 #[derive(Debug, Default)]
 pub(crate) struct Shelf {
-    home: Option<PathBuf>,
+    own: Own,
     /// The number of the first one. No other shelf has the same numbers: whatever becomes of this
     /// one, a handle never means a file that the user has chosen for something else.
     first: u64,
@@ -132,11 +148,11 @@ pub(crate) struct Shelf {
 }
 
 impl Shelf {
-    /// An empty one, for a user whose home is there.
-    pub fn new(home: Option<PathBuf>) -> Shelf {
+    /// An empty one, for a user whose home is there, and the profile of his browser.
+    pub fn new(home: Option<&Path>, profile: Option<&Path>) -> Shelf {
         static LAST: AtomicU64 = AtomicU64::new(0);
         let first = LAST.fetch_add(1, Ordering::Relaxed).saturating_mul(NUMBERS);
-        Shelf { home: home.and_then(|h| h.canonicalize().ok()), first, ..Shelf::default() }
+        Shelf { own: Own::new(home, profile), first, ..Shelf::default() }
     }
 
     /// The words for one that the page may know. `None` if it has too many.
@@ -198,7 +214,7 @@ impl Shelf {
         if how == Choice::Save && !path.exists() {
             // Looked at before it is made, and again below.
             let around = path.parent().and_then(|p| p.canonicalize().ok()).ok_or(GONE)?;
-            if is_closed(&around.join(path.file_name().ok_or(GONE)?), self.home.as_deref()) {
+            if is_closed(&around.join(path.file_name().ok_or(GONE)?), &self.own) {
                 return Err(CLOSED);
             }
             create(path).map_err(|e| fault(&e))?;
@@ -210,8 +226,7 @@ impl Shelf {
         if if is_folder { !about.is_dir() } else { !about.is_file() } {
             return Err(UNFIT);
         }
-        let home = self.home.as_deref();
-        if if is_folder { is_closed_folder(&path, home) } else { is_closed(&path, home) } {
+        if if is_folder { is_closed_folder(&path, &self.own) } else { is_closed(&path, &self.own) } {
             return Err(CLOSED);
         }
         if how == Choice::Save && !self.may_change(&path) {
@@ -414,7 +429,7 @@ fn list(shelf: &Mutex<Shelf>, number: &str, last: &str) -> Result<String, Fault>
     let mut out = String::new();
     for (name, is_folder) in names {
         let path = folder.join(&name);
-        if is_closed(&path, shelf.home.as_deref()) {
+        if is_closed(&path, &shelf.own) {
             continue;
         }
         let line = shelf.tell(path, is_folder).ok_or(CROWDED)?;
@@ -442,8 +457,8 @@ fn child(shelf: &Mutex<Shelf>, number: &str, how: &str, name: &str) -> Result<St
         return Err(BROKEN);
     }
     let path = folder.join(name);
-    let home = lock(shelf).home.clone();
-    if is_closed(&path, home.as_deref()) {
+    let own = lock(shelf).own.clone();
+    if is_closed(&path, &own) {
         return Err(CLOSED);
     }
     if make && fs::symlink_metadata(&path).is_err() {
@@ -472,7 +487,7 @@ fn remove(shelf: &Mutex<Shelf>, number: &str, all: bool, name: &str) -> Result<S
     let path = folder.join(name);
     {
         let shelf = lock(shelf);
-        if !shelf.may_change(&path) || is_closed(&path, shelf.home.as_deref()) {
+        if !shelf.may_change(&path) || is_closed(&path, &shelf.own) {
             return Err(REFUSED);
         }
     }
@@ -516,10 +531,10 @@ fn base64(text: &str) -> Option<Vec<u8>> {
 }
 
 /// The files in a folder that a form is to send, with the folder first. What begins with a dot
-/// stays, and no link is followed.
-pub(crate) fn all_in(folder: &Path, most: usize) -> Vec<PathBuf> {
+/// stays, and no link is followed. `profile` is that of the browser, which no page gets.
+pub(crate) fn all_in(folder: &Path, most: usize, profile: Option<&Path>) -> Vec<PathBuf> {
     let Ok(folder) = folder.canonicalize() else { return Vec::new() };
-    if is_closed_folder(&folder, home().and_then(|h| h.canonicalize().ok()).as_deref()) {
+    if is_closed_folder(&folder, &Own::new(home().as_deref(), profile)) {
         return Vec::new();
     }
     let mut out = vec![folder.clone()];
@@ -576,7 +591,7 @@ mod tests {
     #[test]
     fn a_folder_is_read_and_changed_only_as_the_user_says() {
         let dir = scratch("folder");
-        let shelf = Mutex::new(Shelf { first: 0, ..Shelf::new(Some(dir.join("nobody"))) });
+        let shelf = Mutex::new(Shelf { first: 0, ..Shelf::new(Some(&dir.join("nobody")), None) });
         let mut worker = Worker::default();
         assert_eq!(said(lock(&shelf).choose(vec![dir.join("in")], Choice::Folder)), "0 d in");
         let mut ask = |words: &str| said(worker.work(&shelf, words));
@@ -607,7 +622,7 @@ mod tests {
     #[test]
     fn a_file_changes_only_in_the_end() {
         let dir = scratch("file");
-        let shelf = Mutex::new(Shelf { first: 0, ..Shelf::new(None) });
+        let shelf = Mutex::new(Shelf { first: 0, ..Shelf::new(None, None) });
         let mut worker = Worker::default();
         assert_eq!(said(lock(&shelf).choose(vec![dir.join("in/a.txt")], Choice::Save)), "0 f a.txt");
         let ask = |worker: &mut Worker, words: &str| said(worker.work(&shelf, words));
@@ -633,7 +648,7 @@ mod tests {
     #[test]
     fn no_two_pages_have_the_same_numbers() {
         let dir = scratch("numbers");
-        let (mut one, mut two) = (Shelf::new(None), Shelf::new(None));
+        let (mut one, mut two) = (Shelf::new(None, None), Shelf::new(None, None));
         let number = |shelf: &mut Shelf, name: &str| said(shelf.choose(vec![dir.join(name)], Choice::Open)).split(' ').next().unwrap().to_owned();
         let (a, b) = (number(&mut one, "in/a.txt"), number(&mut two, "secret"));
         assert!(a != b && one.about(&b).is_none() && two.about(&a).is_none());
@@ -643,26 +658,41 @@ mod tests {
 
     #[test]
     fn some_places_are_not_for_pages() {
-        let home = Path::new("/Users/me");
-        for path in ["/etc/hosts", "/Users/me/.ssh/id", "/Users/me/Library/Keychains/x", "/Users/me/.zshrc", "/Library/x"] {
-            assert!(is_closed(Path::new(path), Some(home)), "{path}");
+        let own = Own { home: Some("/Users/me".into()), profile: Some("/Volumes/disk/own/profile".into()) };
+        for path in ["/etc/hosts", "/Users/me/.ssh/id", "/Users/me/Library/Keychains/x", "/Users/me/.zshrc", "/Library/x", "/Volumes/disk/own/profile/cookies"] {
+            assert!(is_closed(Path::new(path), &own), "{path}");
         }
-        for path in ["/Users/me/Documents/.env", "/Volumes/disk/x", "/Users/me/Library/Mobile Documents/a.txt"] {
-            assert!(!is_closed(Path::new(path), Some(home)), "{path}");
+        for path in ["/Users/me/Documents/.env", "/Volumes/disk/x", "/Volumes/disk/own/x", "/Users/me/Library/Mobile Documents/a.txt"] {
+            assert!(!is_closed(Path::new(path), &own), "{path}");
         }
-        for path in ["/", "/Users", "/Users/me", "/Volumes", "/Users/me/Library"] {
-            assert!(is_closed_folder(Path::new(path), Some(home)), "{path}");
+        for path in ["/", "/Users", "/Users/me", "/Volumes", "/Users/me/Library", "/Volumes/disk/own/profile", "/Volumes/disk/own/profile/cache", "/Volumes/disk/own", "/Volumes/disk"] {
+            assert!(is_closed_folder(Path::new(path), &own), "{path}");
         }
-        assert!(!is_closed_folder(Path::new("/Users/me/Documents"), Some(home)));
+        for path in ["/Users/me/Documents", "/Volumes/disk/owner"] {
+            assert!(!is_closed_folder(Path::new(path), &own), "{path}");
+        }
+    }
+
+    #[test]
+    fn no_page_gets_the_profile_of_the_browser() {
+        let dir = scratch("profile");
+        let mut shelf = Shelf::new(None, Some(&dir.join("in/deep")));
+        for (path, how) in [("in/deep", Choice::Folder), ("in", Choice::Folder), ("in/deep/b.txt", Choice::Open), ("in/deep/new", Choice::Save)] {
+            assert_eq!(said(shelf.choose(vec![dir.join(path)], how)), "!SecurityError", "{path}");
+        }
+        assert!(!dir.join("in/deep/new").exists());
+        assert!(said(shelf.choose(vec![dir.join("in/a.txt")], Choice::Open)).ends_with(" f a.txt"));
+        assert!(all_in(&dir.join("in"), 10, Some(&dir.join("in/deep"))).is_empty());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn a_folder_is_sent_with_what_is_in_it() {
         let dir = scratch("all");
         fs::write(dir.join("in/.hidden"), "x").unwrap();
-        let names: Vec<_> = all_in(&dir.join("in"), 10).iter().map(|p| p.strip_prefix(&dir).unwrap().to_str().unwrap().to_owned()).collect();
+        let names: Vec<_> = all_in(&dir.join("in"), 10, None).iter().map(|p| p.strip_prefix(&dir).unwrap().to_str().unwrap().to_owned()).collect();
         assert_eq!(names, ["in", "in/a.txt", "in/deep/b.txt"]);
-        assert_eq!(all_in(&dir.join("in"), 1).len(), 2);
+        assert_eq!(all_in(&dir.join("in"), 1, None).len(), 2);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -1986,11 +1986,12 @@ impl Browser {
         let answer = Arc::new(Mutex::new(None));
         self.choosing = Some(answer.clone());
         let waker = self.waker.clone();
+        let profile = self.home_profile().path().map(std::path::Path::to_owned);
         let _ = std::thread::Builder::new().name("chooser".into()).spawn(move || {
             let chosen = folders.and_then(|f| (f.0)("The page gets all files in this folder"));
             let paths = match (chooser, chosen) {
                 (Some(chooser), _) => (chooser.0)(multiple),
-                (None, Some(folder)) => crate::handles::all_in(&folder, lean_ipc::favor::MAX_FILES),
+                (None, Some(folder)) => crate::handles::all_in(&folder, lean_ipc::favor::MAX_FILES, profile.as_deref()),
                 _ => Vec::new(),
             };
             *answer.lock().unwrap_or_else(|e| e.into_inner()) = Some((page, ask, paths));
