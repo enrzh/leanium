@@ -1,4 +1,4 @@
-//! `BroadcastChannel`s of documents whose pages have processes of their own. The page
+//! `BroadcastChannel`s, and locks (`navigator.locks`), of documents whose pages have processes of their own. The page
 //! process says that a document has opened one ([`Cast`]); who else is of its origin and
 //! partition is for the browser to know, by its own record of the document. All messages
 //! go through the browser, those between two frames of one process, too.
@@ -31,6 +31,14 @@ pub enum Cast {
         document: u32,
         /// Its name.
         name: String,
+    },
+    /// A document, or a worker of it, wants to use locks. What it says on this channel and hears
+    /// there are orders and answers as `lean_js::LockBook` has them.
+    Locks {
+        /// The number of the channel, a new one.
+        channel: u64,
+        /// The document.
+        document: u32,
     },
     /// It is closed.
     Leave(u64),
@@ -70,6 +78,11 @@ impl Cast {
                 to.u32(*document);
                 to.text(name);
             }
+            Cast::Locks { channel, document } => {
+                to.u8(3);
+                to.u64(*channel);
+                to.u32(*document);
+            }
             Cast::Leave(channel) => {
                 to.u8(1);
                 to.u64(*channel);
@@ -88,6 +101,7 @@ impl Cast {
             0 => Cast::Join { channel: from.u64()?, document: from.u32()?, name: from.text(MAX_NAME, "name")?.to_owned() },
             1 => Cast::Leave(from.u64()?),
             2 => Cast::Say { channel: from.u64()?, bytes: piece(from)?, last: from.bool()? },
+            3 => Cast::Locks { channel: from.u64()?, document: from.u32()? },
             _ => return Err(Fault::Value("word about a channel")),
         })
     }

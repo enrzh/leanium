@@ -888,6 +888,55 @@ fn broadcast_channels() {
 }
 
 #[test]
+fn locks_are_shared_by_pages_and_workers() {
+    let group = BroadcastGroup::default();
+    let open = || {
+        let page = Page::new(&[(
+            "w.js",
+            "navigator.locks.request('x', () => new Promise(() => postMessage('has it')))",
+        )]);
+        page.host.0.borrow_mut().group = Some(group.clone());
+        page
+    };
+    let (mut one, mut two) = (open(), open());
+    one.run("var got = [], free; var ask = (...a) => navigator.locks.request(...a).then((v) => got.push(v), (e) => got.push(e.name));
+        ask('x', (lock) => { got.push(lock.name + lock.mode + (lock instanceof Lock)); return new Promise((ok) => free = ok); })");
+    one.until("got.length === 1");
+    two.run("var got = []; var ask = (...a) => navigator.locks.request(...a).then((v) => got.push(v), (e) => got.push(e.name));
+        ask('x', { ifAvailable: true }, (lock) => lock); ask('y', { mode: 'shared' }, async (lock) => lock.mode)");
+    two.until("got.length === 2");
+    assert_eq!(two.run("JSON.stringify(got)"), r#"[null,"shared"]"#);
+    // The worker waits until the page lets go, and its end frees the lock.
+    two.worker("{}");
+    two.run("got = []; navigator.locks.query().then((all) => got.push(all.held[0].name, all.held.length))");
+    two.until("got.length === 2");
+    assert_eq!(two.run("got.join() + seen.length"), "x,10");
+    one.run("free('done')");
+    one.until("got.length === 2");
+    two.until("seen.length === 1");
+    one.run("got = got.slice(1); ask('x', () => 'after the worker')");
+    one.turn();
+    assert_eq!(one.run("got.join()"), "done");
+    two.run("w.terminate()");
+    one.until("got.length === 2");
+    // So does the end of a page.
+    two.run("got = []; ask('x', () => new Promise(() => got.push('two')))");
+    two.until("got.length === 1");
+    one.run("got = []; ask('x', () => 'after the page'); var stop = new AbortController(); ask('x', { signal: stop.signal }, () => 'never'); stop.abort()");
+    one.until("got.length === 1");
+    drop(two);
+    one.until("got.length === 2");
+    assert_eq!(one.run("got.join()"), "AbortError,after the page");
+    // One that is stolen, and what cannot be asked for.
+    one.run("got = []; ask('x', () => new Promise(() => ask('x', { steal: true }, () => 'thief')))");
+    one.until("got.length === 2");
+    assert_eq!(one.run("got.sort().join()"), "AbortError,thief");
+    one.run("got = []; ask('-x', () => 0); ask('x', { steal: true, ifAvailable: true }, () => 0); ask('x', { mode: 'y' }, () => 0); ask('x'); ask('x', () => { throw new RangeError() })");
+    one.until("got.length === 5");
+    assert_eq!(one.run("got.sort().join()"), "NotSupportedError,NotSupportedError,RangeError,TypeError,TypeError");
+}
+
+#[test]
 fn a_new_document_ends_the_workers() {
     let mut page = Page::new(&[("w.js", "setInterval(() => postMessage(1), 1)")]);
     page.worker("{}");

@@ -17,6 +17,7 @@ use crate::databases::Databases;
 use crate::event_loop::Activity;
 use crate::ffi::{self, MovedStore};
 use crate::relay::Line;
+use crate::locks::{LockBook, LockClient};
 use crate::runtime::MemoryPressure;
 use crate::strings::js_str;
 use crate::workers::{Order, Report};
@@ -54,6 +55,8 @@ pub(crate) enum Mail {
     Broadcast(u32, Arc<Vec<u8>>),
     /// To the page.
     Report(u32, Report),
+    /// An answer about locks, see `locks.rs`.
+    Lock(Vec<u8>),
     /// To a worker.
     Order(Order),
     /// To the page: there is something for one of its frames.
@@ -485,6 +488,12 @@ pub trait BroadcastLine: Send + Sync {
     fn leave(&self, channel: u64);
     /// Says something to all others.
     fn send(&self, channel: u64, data: &[u8]);
+    /// Opens the way to the locks of the origin, see [`LockBook`]: a channel for the orders and
+    /// answers of one document or worker, with `leave` and `send` as for the others.
+    fn locks(&self, ear: CastEar) -> Option<u64> {
+        let _ = ear;
+        None
+    }
 }
 
 /// A channel that is open there.
@@ -503,7 +512,7 @@ impl Drop for Far {
 /// same origin. A host that shows several gives all of them the same group,
 /// see [`JsHost::broadcast_group`](crate::JsHost::broadcast_group).
 #[derive(Clone, Default)]
-pub struct BroadcastGroup(Arc<Mutex<Vec<Member>>>, Option<Arc<dyn BroadcastLine>>);
+pub struct BroadcastGroup(Arc<Mutex<Vec<Member>>>, Option<Arc<dyn BroadcastLine>>, Arc<LockBook>);
 
 impl std::fmt::Debug for BroadcastGroup {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -516,7 +525,12 @@ impl BroadcastGroup {
     /// of the document goes through `line`, and nothing of that is delivered here.
     #[must_use]
     pub fn through(&self, line: Arc<dyn BroadcastLine>) -> BroadcastGroup {
-        BroadcastGroup(self.0.clone(), Some(line))
+        BroadcastGroup(self.0.clone(), Some(line), self.2.clone())
+    }
+
+    /// The locks of the same documents, and the way to them if they are kept elsewhere.
+    pub(crate) fn locks(&self) -> (&Arc<LockBook>, Option<&Arc<dyn BroadcastLine>>) {
+        (&self.2, self.1.as_ref())
     }
 
     /// `shared` is false if nobody but this page can have the origin. Returns whether the
@@ -595,6 +609,8 @@ pub(crate) struct Ports {
     sent: Arc<OnTheWay>,
     pub family: Arc<Family>,
     pub group: Option<BroadcastGroup>,
+    /// With the first word about a lock.
+    pub locks: Option<LockClient>,
 }
 
 impl Ports {
@@ -633,6 +649,7 @@ impl Ports {
     /// Closes everything.
     pub fn clear(&mut self, mailbox: &Arc<Mailbox>) {
         self.open.clear();
+        self.locks = None;
         if let Some(group) = self.group.take() {
             group.leave(mailbox, None);
         }
@@ -839,6 +856,8 @@ pub(crate) enum Event {
     /// See `idb.rs`: there is something to do, and the microtasks are done.
     Database = 8,
     Settled = 9,
+    /// See `locks.rs`.
+    Lock = 10,
 }
 
 /// Calls the hook `receive`; returns whether it answered `true`.
@@ -911,10 +930,8 @@ fn hand_over<'s>(
 
 // ----- broadcast channels of a runtime -----
 
-/// `join(name)`: a number for a new `BroadcastChannel`.
-pub(crate) fn join(scope: &mut v8::PinScope, name: String) -> Option<u32> {
-    let shared = ffi::shared(scope);
-    let ports = &mut *shared.ports.borrow_mut();
+/// Asks once for the group that the document is in.
+pub(crate) fn find_group(shared: &crate::state::Shared, ports: &mut Ports) {
     if ports.group.is_none() {
         let given = shared.host.borrow_mut().broadcast_group();
         // Frames of the page hear each other in any case.
@@ -926,6 +943,13 @@ pub(crate) fn join(scope: &mut v8::PinScope, name: String) -> Option<u32> {
         ports.group = Some(given.or_else(page).unwrap_or_default());
         crate::frames::set_waker(shared);
     }
+}
+
+/// `join(name)`: a number for a new `BroadcastChannel`.
+pub(crate) fn join(scope: &mut v8::PinScope, name: String) -> Option<u32> {
+    let shared = ffi::shared(scope);
+    let ports = &mut *shared.ports.borrow_mut();
+    find_group(shared, ports);
     let group = ports.group.as_ref()?;
     if lock(&group.0).len() >= MAX_PORTS {
         return None;

@@ -5,6 +5,7 @@
 //! |--------------------------|-----------------------------------------------------|
 //! | the number of a document | the browser has given it to this process; origin and top-level site are those of the browser's record, and one with an origin like no other has no channels here |
 //! | the number of a channel  | it names nothing but what this process has opened   |
+//! | an order about locks     | the book of locks checks it, and knows the asker by the browser's record; its answers go only to this process and to those it robs, which any script of the origin may do |
 //! | a message                | it is bytes for script of the same origin, which reads them as it would read those of its own |
 //!
 //! A process that does not read what it hears holds up nobody: it has a thread here, and
@@ -16,9 +17,10 @@ use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 
 use lean_ipc::cast::{Cast, Heard, MAX_CAST, MAX_CHANNELS, MAX_NAMES, MAX_PIECE};
 use lean_ipc::still::Down;
+use lean_js::LockBook;
 
 use super::keeper::Tell;
-use crate::security::Documents;
+use crate::security::{Documents, Judge};
 
 /// What a message counts besides its bytes while it waits.
 const EACH: usize = 128;
@@ -55,7 +57,7 @@ struct Member {
 
 /// All of them, for each profile. There is no room without members.
 #[derive(Default)]
-struct Air(Mutex<HashMap<Arc<Room>, Vec<Member>>>);
+struct Air(Mutex<HashMap<Arc<Room>, Vec<Member>>>, Arc<LockBook>);
 
 impl Air {
     /// Keeps only those members of a room.
@@ -75,6 +77,8 @@ pub struct Caster {
     tell: Tell,
     process: u64,
     channels: BTreeMap<u64, Arc<Room>>,
+    /// Those for locks, and their numbers in the book.
+    locks: BTreeMap<u64, u64>,
     /// Bytes of their names.
     names: usize,
     /// With the first one. A process belongs to one profile.
@@ -89,30 +93,37 @@ impl Caster {
     pub fn new(documents: Arc<Documents>, tell: impl Fn(u64, Down) -> bool + Send + Sync + 'static) -> Caster {
         static LAST: AtomicU64 = AtomicU64::new(0);
         let process = LAST.fetch_add(1, Ordering::Relaxed);
-        Caster { documents, tell: Arc::new(tell), process, channels: BTreeMap::new(), names: 0, air: None, coming: (0, Vec::new()) }
+        Caster { documents, tell: Arc::new(tell), process, channels: BTreeMap::new(), locks: BTreeMap::new(), names: 0, air: None, coming: (0, Vec::new()) }
     }
 
     /// Does what the process wants. After an error it is not to be listened to any more.
     pub fn take(&mut self, cast: Cast) -> Result<(), String> {
         match cast {
             Cast::Join { channel, document, name } => {
-                if self.channels.len() >= MAX_CHANNELS || self.names + name.len() > MAX_NAMES || self.channels.contains_key(&channel) {
+                if self.names + name.len() > MAX_NAMES || !self.has_room_for(channel) {
                     return Err("a channel too many".into());
                 }
                 let Some(judge) = self.documents.get(document).filter(|judge| !judge.security.origin().is_opaque()) else { return Ok(()) };
-                let (air, to) = match &self.air {
-                    Some(known) => known.clone(),
-                    None => {
-                        let made = (judge.client.profile().companion(Air::default), Arc::new(self.outbox()?));
-                        self.air.insert(made).clone()
-                    }
-                };
+                let (air, to) = self.air(&judge)?;
                 self.names += name.len();
                 let room = Arc::new((judge.security.origin().to_string(), judge.security.cache_site(), name));
                 self.channels.insert(channel, room.clone());
                 lock(&air.0).entry(room).or_default().push(Member { process: self.process, channel, to });
             }
+            Cast::Locks { channel, document } => {
+                if !self.has_room_for(channel) {
+                    return Err("a channel too many".into());
+                }
+                let Some(judge) = self.documents.get(document).filter(|judge| !judge.security.origin().is_opaque()) else { return Ok(()) };
+                let (air, to) = self.air(&judge)?;
+                let room = format!("{} {}", judge.security.origin(), judge.security.cache_site());
+                let client = air.1.open(&room, Box::new(move |answer| to.push(channel, &Arc::new(answer))));
+                self.locks.insert(channel, client);
+            }
             Cast::Leave(channel) => {
+                if let (Some(client), Some((air, _))) = (self.locks.remove(&channel), &self.air) {
+                    air.1.close(client);
+                }
                 if let (Some(room), Some((air, _))) = (self.channels.remove(&channel), &self.air) {
                     self.names -= room.2.len();
                     air.retain(&room, |m| (m.process, m.channel) != (self.process, channel));
@@ -132,11 +143,26 @@ impl Caster {
                 coming.extend_from_slice(&bytes);
                 if last {
                     let data = Arc::new(std::mem::take(coming));
+                    if let (Some(client), Some((air, _))) = (self.locks.get(&channel), &self.air) {
+                        return air.1.take(*client, &data);
+                    }
                     self.say(channel, &data);
                 }
             }
         }
         Ok(())
+    }
+
+    fn has_room_for(&self, channel: u64) -> bool {
+        self.channels.len() + self.locks.len() < MAX_CHANNELS && !self.channels.contains_key(&channel) && !self.locks.contains_key(&channel)
+    }
+
+    /// That of the profile, and the way to this process.
+    fn air(&mut self, judge: &Judge) -> Result<(Arc<Air>, Arc<Outbox>), String> {
+        if self.air.is_none() {
+            self.air = Some((judge.client.profile().companion(Air::default), Arc::new(self.outbox()?)));
+        }
+        self.air.clone().ok_or_else(|| "no way out".into())
     }
 
     /// To all others in the room of this one.
@@ -173,6 +199,7 @@ impl Caster {
 impl Drop for Caster {
     fn drop(&mut self) {
         let Some((air, _)) = &self.air else { return };
+        self.locks.values().for_each(|client| air.1.close(*client));
         // Each once, however many channels are in it.
         let rooms: BTreeSet<&Arc<Room>> = self.channels.values().collect();
         rooms.into_iter().for_each(|room| air.retain(room, |m| m.process != self.process));
@@ -187,7 +214,7 @@ mod tests {
     use lean_style::Url;
 
     use super::*;
-    use crate::security::{Judge, PageSecurity};
+    use crate::security::PageSecurity;
 
     type Said = mpsc::Receiver<(u64, Vec<u8>)>;
 
@@ -249,6 +276,25 @@ mod tests {
         drop(one);
         say(&mut two, 2, b"alone");
         assert_eq!(hears(&heard_two), None);
+    }
+
+    #[test]
+    fn locks_are_shared_by_the_processes_of_an_origin() {
+        let client = Arc::new(Client::new(ClientConfig::default()));
+        let (mut one, heard_one) = process(&client, "https://a.test/1", &[]);
+        let (mut two, heard_two) = process(&client, "https://a.test/2", &[]);
+        let (mut other, heard_other) = process(&client, "https://b.test/", &[]);
+        for caster in [&mut one, &mut two, &mut other] {
+            caster.take(Cast::Locks { channel: 1, document: lean_ipc::frame_want::FIRST }).unwrap();
+            say(caster, 1, &[0, 7, 0, 0, 0, 0, b'x']);
+        }
+        let granted = Some((1, vec![0, 7, 0, 0, 0]));
+        assert_eq!((hears(&heard_one), hears(&heard_other)), (granted.clone(), granted.clone()));
+        assert_eq!(hears(&heard_two), None);
+        // The end of a process frees what it held.
+        drop(one);
+        assert_eq!(hears(&heard_two), granted);
+        assert!(two.take(Cast::Say { channel: 1, bytes: vec![9], last: true }).is_err());
     }
 
     #[test]

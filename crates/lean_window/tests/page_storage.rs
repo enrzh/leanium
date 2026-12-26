@@ -217,6 +217,29 @@ fn channels_reach_all_tabs_of_an_origin() {
     assert!(["ask,300000,worker", "ask,worker,300000"].contains(&title.as_str()), "{title}");
 }
 
+const LOCKS: Pages = &[
+    ("/", "", "<title>-</title><script>navigator.locks.request('x', () => new Promise((ok) => { document.title = 'held'; globalThis.free = ok; }))</script>"),
+    ("/two", "", "<title>two</title><script>onmessage = (e) => document.title += ' ' + e.data;
+        navigator.locks.request('x', { ifAvailable: true }, (lock) => document.title += ' ' + lock);</script><iframe src='FAR/in'></iframe>"),
+    ("/in", "", "<script>navigator.locks.request('x', { ifAvailable: true }, (lock) => top.postMessage(lock.name, '*'))</script>"),
+];
+
+/// Tabs of one origin share locks, no matter in which processes, and a frame of another
+/// site has its own. A tab that is closed has none.
+#[test]
+fn locks_are_shared_by_all_tabs_of_an_origin() {
+    let mut t = Bench::open(LOCKS, Options::default());
+    t.titled("held");
+    let two = format!("{}/two", t.at);
+    t.b.open_tab(&two, false, Instant::now());
+    t.until("both answers", |t| t.b.title().split(' ').count() == 3);
+    let title = t.b.title().to_owned();
+    assert!(["two null x", "two x null"].contains(&title.as_str()), "{title}");
+    t.eval("navigator.locks.request('x', () => { document.title = 'mine'; }); 0");
+    t.b.close_tab(0, Instant::now());
+    t.titled("mine");
+}
+
 const FRAMED: Pages = &[
     ("/", "set-cookie: top=1\r\n", "<title>-</title><script>localStorage.who = 'page'; onmessage = (e) => document.title = e.data</script><iframe src='FAR/in'></iframe>"),
     ("/in", "", "<script>

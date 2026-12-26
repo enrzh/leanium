@@ -606,6 +606,7 @@ fn what_documents_keep() {
     there_and_back(Down::Note(Note::Poll));
     use lean_ipc::cast::{self, Cast, Heard};
     there_and_back(Up::Cast(Cast::Join { channel: 1, document: 2, name: "\u{e4}".into() }));
+    there_and_back(Up::Cast(Cast::Locks { channel: u64::MAX, document: 7 }));
     there_and_back(Up::Cast(Cast::Leave(u64::MAX)));
     there_and_back(Up::Cast(Cast::Say { channel: 1, bytes: vec![0; cast::MAX_PIECE], last: false }));
     there_and_back(Down::Cast(Heard { bytes: vec![1], last: true }));
