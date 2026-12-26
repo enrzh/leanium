@@ -52,7 +52,7 @@ pub use access::wanted;
 pub use access::Reading;
 pub use passwords::{Answer, Authenticator};
 pub use permissions::Notifier;
-pub use spelling::Checker;
+pub use spelling::{Checker, WhenChecked};
 
 mod access;
 mod asks;
@@ -1200,6 +1200,7 @@ impl Browser {
             self.wishes_at(),
             self.passwords_at(),
             self.reading_at(),
+            self.spelling.wake_at(),
         ]
         .into_iter()
         .flatten()
@@ -2158,7 +2159,7 @@ impl Browser {
         if self.alarmed.swap(false, Ordering::AcqRel) || now >= self.tend_at {
             self.tend(now);
         }
-        self.tend_spelling();
+        self.tend_spelling(now);
         self.tend_reading(now);
     }
 
