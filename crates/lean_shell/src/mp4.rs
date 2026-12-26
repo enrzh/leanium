@@ -1,9 +1,10 @@
-//! The tables of the H.264 track of an MP4 file (ISO/IEC 14496-12 and -15):
+//! The tables of the video track of an MP4 file (ISO/IEC 14496-12 and -15):
 //! where its samples are and when they are shown, for files with one sample
 //! table; those in fragments are read by [`fmp4`](crate::fmp4).
 //! Every number comes from the page: all reads are checked.
 
-use lean_sys::aac::Config;
+use lean_sys::aac::{Codec as Sound, Config};
+use lean_sys::video::{decodes, Codec, Coding};
 
 /// Boxes that are looked at in one place, and samples of a track.
 const MAX_BOXES: usize = 1024;
@@ -36,10 +37,7 @@ pub(crate) struct Track {
     /// As the file says, turning aside.
     pub width: u32,
     pub height: u32,
-    /// Bytes of the length in front of each NAL unit.
-    pub length: u8,
-    pub sps: Vec<Vec<u8>>,
-    pub pps: Vec<Vec<u8>>,
+    pub coding: Coding,
     pub duration: f64,
     /// In the order of decoding.
     pub samples: Vec<Sample>,
@@ -145,7 +143,7 @@ pub(crate) fn media_of<'a>(moov: &'a [u8], kind: &[u8; 4]) -> Option<(&'a [u8], 
 fn track(media: &[u8], file: usize) -> Option<Track> {
     let scale = scale(media)?;
     let stbl = child(child(media, b"minf")?, b"stbl")?;
-    let avc = avc(stbl)?;
+    let shape = shape(stbl)?;
 
     // Sizes: one for all, or one each.
     let sizes = child(stbl, b"stsz")?;
@@ -238,7 +236,7 @@ fn track(media: &[u8], file: usize) -> Option<Track> {
         None => samples.iter_mut().for_each(|s| s.key = true),
     }
 
-    Some(avc.track(samples, scale, last))
+    Some(shape.track(samples, scale, last))
 }
 
 /// Units of time in a second.
@@ -252,26 +250,36 @@ pub(crate) fn scale(media: &[u8]) -> Option<f64> {
     (scale > 0.0).then_some(scale)
 }
 
-/// How the H.264 pictures of a track are coded.
+/// The size of the pictures of a track, and how they are coded.
 #[derive(Debug, PartialEq)]
-pub(crate) struct Avc {
+pub(crate) struct Shape {
     pub width: u32,
     pub height: u32,
-    pub length: u8,
-    pub sps: Vec<Vec<u8>>,
-    pub pps: Vec<Vec<u8>>,
+    pub coding: Coding,
 }
 
-/// By the sample description; `None` for another codec.
-pub(crate) fn avc(stbl: &[u8]) -> Option<Avc> {
+/// By the sample description; `None` for a codec that is not decoded here.
+pub(crate) fn shape(stbl: &[u8]) -> Option<Shape> {
     // Version, flags, a count, then the first description.
     let (kind, entry) = boxes(child(stbl, b"stsd")?.get(8..)?).next()?;
-    if kind != b"avc1" && kind != b"avc3" {
-        return None;
-    }
     let width = number(entry, 24, 2)? as u32;
     let height = number(entry, 26, 2)? as u32;
-    let config = child(entry.get(78..)?, b"avcC")?;
+    let more = entry.get(78..)?;
+    let coding = match kind {
+        b"avc1" | b"avc3" => avc(child(more, b"avcC")?)?,
+        b"vp09" if decodes(Codec::Vp9) => Coding::Vp9,
+        b"av01" if decodes(Codec::Av1) => Coding::Av1(child(more, b"av1C")?.to_vec()),
+        _ => return None,
+    };
+    Some(Shape {
+        width,
+        height,
+        coding,
+    })
+}
+
+/// By an `avcC` record.
+fn avc(config: &[u8]) -> Option<Coding> {
     let length = (config.get(4)? & 3) + 1;
     let mut at = 6;
     let mut sets = |count: u8| -> Option<Vec<Vec<u8>>> {
@@ -292,23 +300,36 @@ pub(crate) fn avc(stbl: &[u8]) -> Option<Avc> {
         pps.push(config.get(at + 2..at + 2 + len)?.to_vec());
         at += 2 + len;
     }
-    Some(Avc {
-        width,
-        height,
-        length,
-        sps,
-        pps,
-    })
+    Some(Coding::Avc { length, sps, pps })
 }
 
-/// How the AAC sound of a track is coded; `None` for another codec.
-pub(crate) fn aac(stbl: &[u8]) -> Option<Config> {
+/// How the sound of a track is coded; `None` for a codec that is not decoded
+/// here.
+pub(crate) fn sound(stbl: &[u8]) -> Option<Config> {
     let (kind, entry) = boxes(child(stbl, b"stsd")?.get(8..)?).next()?;
-    if kind != b"mp4a" {
-        return None;
-    }
     // Files of QuickTime have more fields here.
     let more = if number(entry, 8, 2)? == 1 { 16 } else { 0 };
+    match kind {
+        b"mp4a" => aac(entry, more),
+        b"Opus" => opus(child(entry.get(28 + more..)?, b"dOps")?),
+        _ => None,
+    }
+}
+
+/// By a `dOps` box, which is an `OpusHead` with its numbers the other way round.
+fn opus(data: &[u8]) -> Option<Config> {
+    let (&[version, channels, s0, s1, r0, r1, r2, r3, g0, g1], rest) =
+        data.split_first_chunk::<10>()?;
+    if version != 0 {
+        return None;
+    }
+    let mut head = b"OpusHead\x01".to_vec();
+    head.extend([channels, s1, s0, r3, r2, r1, r0, g1, g0]);
+    head.extend(rest.iter().take(1 + 2 + 255));
+    Config::of(Sound::Opus, &head)
+}
+
+fn aac(entry: &[u8], more: usize) -> Option<Config> {
     // Version and flags, then descriptors in each other: that of the stream,
     // of its decoder, and what this one needs.
     let stream = descriptor(child(entry.get(28 + more..)?, b"esds")?.get(4..)?, 3)?;
@@ -348,7 +369,7 @@ fn descriptor(data: &[u8], tag: u8) -> Option<&[u8]> {
     None
 }
 
-impl Avc {
+impl Shape {
     /// The track of these samples, their times still in units of `scale`;
     /// `last` is how long the last one lasts.
     pub fn track(self, mut samples: Vec<Sample>, scale: f64, last: u32) -> Track {
@@ -366,9 +387,7 @@ impl Avc {
         Track {
             width: self.width,
             height: self.height,
-            length: self.length,
-            sps: self.sps,
-            pps: self.pps,
+            coding: self.coding,
             duration: end + f64::from(last) / scale,
             samples,
         }
@@ -393,6 +412,15 @@ mod tests {
             .samples
             .iter()
             .all(|s| s.decoded <= s.shown && s.offset + s.size <= RED.len()));
+    }
+
+    #[test]
+    fn a_description_of_opus() {
+        let data = [0, 2, 1, 0x38, 0, 0, 0xbb, 0x80, 0, 0, 0];
+        let config = opus(&data).unwrap();
+        assert_eq!((config.codec(), config.channels()), (Sound::Opus, 2));
+        assert_eq!(config.raw(), b"OpusHead\x01\x02\x38\x01\x80\xbb\0\0\0\0\0");
+        assert!((0..data.len()).all(|n| opus(&data[..n]).is_none()));
     }
 
     #[test]
