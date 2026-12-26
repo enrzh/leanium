@@ -59,6 +59,7 @@ mod asks;
 mod copy;
 mod dialogs;
 mod leave;
+mod lost;
 mod menu;
 mod passwords;
 mod permissions;
@@ -85,12 +86,6 @@ const LOADING_FRAME: Duration = Duration::from_millis(50);
 const HOVER_DELAY: Duration = Duration::from_millis(100);
 /// A page that wants to see the wheel first gets this long to answer.
 const WHEEL_PATIENCE: Duration = Duration::from_millis(150);
-/// What a tab says that does not load by itself after a crash.
-const ENDED: &str = "This page ended Leanium. Click to load it again.";
-const ASKS: &str = "Click to load this page again.";
-/// The same for one that cannot come back, see [`Tab::save`].
-const ENDED_LOST: &str = "This page ended Leanium. It cannot be opened again.";
-const LOST: &str = "This page cannot be opened again after a crash.";
 /// Scripts can open tabs for this long after a click or key press.
 const ACTIVATION: Duration = Duration::from_secs(5);
 /// Vertical distance of an arrow key press or wheel notch in CSS px.
@@ -340,6 +335,8 @@ struct Tab {
     rest: Option<Rest>,
     /// When that is loaded again.
     wake: Wake,
+    /// Whether the process of its page has ended.
+    stops: lost::Stops,
     /// What it looked like when it was left.
     picture: Option<Picture>,
     frozen: bool,
@@ -1059,6 +1056,7 @@ impl Browser {
         let state = |i: usize, t: &Tab| match (t.wake, t.waits()) {
             (Wake::Guilty, true) => "guilty",
             (_, true) if t.url().is_empty() => "lost",
+            (_, true) if t.stops == lost::Stops::Stays => "stopped",
             (_, true) => "asks",
             _ if i == self.active => "active",
             _ => t.state().name(),
@@ -1068,7 +1066,7 @@ impl Browser {
     }
 
     /// Has the thread of a page end the process, for tests: of the first page
-    /// whose address contains `text`. Returns false if there is none.
+    /// whose address contains `text`. If that is one of its own, only that one ends. Returns false if there is none.
     pub fn crash(&self, text: &str) -> bool {
         let shown = self.tabs.iter().filter(|t| t.url().contains(text)).find_map(|t| t.shown.as_ref());
         shown.inspect(|s| s.page.crash()).is_some()
@@ -2342,6 +2340,7 @@ impl Browser {
                 live.icon = icon.map(ui::Icon::Pixels);
                 self.toolbar_dirty = true;
             }
+            PageEvent::Lost => self.on_lost(index, id, now),
             PageEvent::LinkRect(r) => self.found_link = Some(r),
             PageEvent::Frozen(frozen) if !active && !from_loading => {
                 t.frozen = frozen;
@@ -2601,6 +2600,7 @@ impl Browser {
             page,
             initiator,
             kind,
+            wanted,
             info: Some(mut info),
             scroll,
             target,
@@ -2647,6 +2647,10 @@ impl Browser {
             }
         }
         t.rest = None;
+        t.wake = Wake::Shown;
+        if !matches!(kind, Kind::Reload | Kind::Replace) && !matches!(wanted, Wanted::No) {
+            t.stops = lost::Stops::None;
+        }
         t.frozen = false;
         t.set_memory(PageMemory::default());
         let asked = info.viewport;
@@ -3799,13 +3803,7 @@ impl Browser {
             } else if t.shown.is_none() {
                 self.showing = Showing::Nothing;
                 if t.waits() {
-                    let note = match (t.wake == Wake::Guilty, t.url().is_empty()) {
-                        (true, false) => ENDED,
-                        (false, false) => ASKS,
-                        (true, true) => ENDED_LOST,
-                        (false, true) => LOST,
-                    };
-                    let (pixels, size) = self.toolbar.panel(&[note.into()], self.scale);
+                    let (pixels, size) = self.toolbar.panel(&[t.note().into()], self.scale);
                     let at = |room: i32, of: u32| (room - of as i32) / 2;
                     above.push(Above::new((area.x + at(area.w, size.0), area.y + at(area.h, size.1)), pixels, size.0));
                 }

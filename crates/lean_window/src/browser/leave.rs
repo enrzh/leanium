@@ -40,6 +40,13 @@ pub(super) struct Leaving {
     until: Option<Instant>,
 }
 
+impl Leaving {
+    /// Whether this page is asked.
+    pub(super) fn is_about(&self, page: PageId) -> bool {
+        self.page == page
+    }
+}
+
 impl Browser {
     /// The user closes the window. True if it can close at once; else pages
     /// are asked, and [`wants_quit`](Self::wants_quit) tells when all have

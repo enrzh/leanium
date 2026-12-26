@@ -1057,12 +1057,12 @@ pub(super) fn show(
         remote.pass(0, &Command::Visible(false))?;
     }
 
-    // After a fault the process is gone and what is on screen stays.
+    // After a fault the process is gone. The browser is told, and drops this page.
     let mut remote = Some(remote);
     let fail = |remote: &mut Option<Remote<'_>>, why: String| {
         if let Some(gone) = remote.take().filter(|_| !mailbox.lock().quit) {
             eprintln!("leanium-window: the process of page {} is given up: {why}", gone.id);
-            post.send(PageEvent::Memory(PageMemory::default()));
+            post.send(PageEvent::Lost);
         }
     };
     loop {
@@ -1186,7 +1186,7 @@ pub(super) fn show(
                     Some(Err(why)) => fail(&mut remote, why),
                     None => post.send(PageEvent::Frozen(true)),
                 },
-                Request::Crash => std::process::abort(),
+                Request::Crash => fail(&mut remote, "a test wants that".into()),
             }
             // What was passed on is done when the page process says so.
             if !passed && !ahead {

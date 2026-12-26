@@ -182,6 +182,8 @@ pub enum PageEvent {
     /// The picture for the tab, from a page in a process of its own: see
     /// [`lean_ipc::icon::Icon`]. Others send [`Update::Icon`].
     Icon(Option<Arc<[u8]>>),
+    /// The process of the page has ended, and nothing more comes from it.
+    Lost,
     /// Answer to [`PageHandle::find_link`].
     LinkRect(Option<Rect>),
     /// New memory figures.

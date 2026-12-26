@@ -24,7 +24,7 @@ fn serve(pages: Vec<(&'static str, &'static str, Vec<u8>)>, asked: Asked) -> Str
             let path = lines.next().unwrap_or_default().split(' ').nth(1).unwrap_or_default().to_owned();
             lines.take_while(|l| !l.is_empty()).for_each(drop);
             asked.lock().unwrap().push(path.clone());
-            let (status, kind, body) = pages.iter().find(|p| p.0 == path).map_or(("404 X", "text/plain", &[][..]), |p| ("200 OK", p.1, &p.2));
+            let (status, kind, body) = pages.iter().find(|p| path.split('?').next() == Some(p.0)).map_or(("404 X", "text/plain", &[][..]), |p| ("200 OK", p.1, &p.2));
             let _ = write!(stream, "HTTP/1.1 {status}\r\nconnection: close\r\ncache-control: no-store\r\ncontent-type: {kind}\r\ncontent-length: {}\r\n\r\n", body.len());
             let _ = stream.write_all(body);
         }
@@ -108,4 +108,48 @@ fn a_tab_has_the_icon_of_its_page() {
         t.step();
     }
     assert!(!t.b.has_icon());
+}
+
+#[test]
+fn a_page_whose_process_ends_is_loaded_again_once() {
+    let mut t = Bench::html("<title>t</title><style>body{margin:0;background:#123456}p{height:3000px}</style><p>text</p>");
+    t.go("/");
+    let count = |t: &Bench| t.asked.lock().unwrap().iter().filter(|p| *p == "/").count();
+    t.b.scroll_to(500.0, Instant::now());
+    t.until("the scroll", |t| t.b.scroll().0.1 == 500.0);
+    assert!(t.b.crash("/"));
+    // By itself, and to where it was.
+    t.until("the page again", |t| count(t) == 2 && t.b.complete() && !t.b.loading());
+    assert_eq!((t.b.scroll().0.1, t.middle()), (500.0, 0x123456));
+    assert!(t.b.crash("/"));
+    t.until("the note", |t| t.b.tabs_line().contains("stopped"));
+    for _ in 0..50 {
+        t.step();
+    }
+    assert_eq!((count(&t), t.b.loading()), (2, false));
+    // The button of the toolbar does it.
+    t.b.reload(false, Instant::now());
+    t.until("the page once more", |t| count(t) == 3 && t.b.complete() && !t.b.loading());
+    assert!(!t.b.tabs_line().contains("stopped"));
+    // Elsewhere it begins anew.
+    t.go("/?other");
+    assert!(t.b.crash("/?other"));
+    t.until("the other page again", |t| !t.b.tabs_line().contains("stopped") && t.b.complete() && !t.b.loading());
+}
+
+#[test]
+fn a_tab_in_the_background_waits_until_it_is_seen() {
+    let mut t = Bench::html("<title>t</title>text");
+    t.go("/");
+    t.b.open_tab("about:newtab", false, Instant::now());
+    t.until("the new tab", |t| t.b.complete() && !t.b.loading());
+    assert!(t.b.crash("127.0.0.1"));
+    for _ in 0..100 {
+        t.step();
+    }
+    assert_eq!(t.asked.lock().unwrap().iter().filter(|p| *p == "/").count(), 1);
+    t.b.select_tab(0, Instant::now());
+    t.step();
+    t.until("the page", |t| t.b.complete() && !t.b.loading());
+    assert_eq!(t.b.title(), "t");
 }

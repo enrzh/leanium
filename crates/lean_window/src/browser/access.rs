@@ -16,7 +16,7 @@ use lean_ipc::access::{state, Live, Node, Role, Touch, Tree};
 use lean_paint::Rect;
 use lean_shell::session::Command;
 
-use super::{zoom, Browser, Wake, ASKS, ENDED, ENDED_LOST, LOST};
+use super::{zoom, Browser};
 use crate::input::Mods;
 use crate::page::PageId;
 use crate::ui::{self, Zone};
@@ -243,14 +243,7 @@ impl Browser {
             }
             None => self.read_bars(&mut p, w),
         };
-        if self.tab().is_some_and(super::Tab::waits) {
-            let guilty = self.tab().is_some_and(|t| t.wake == Wake::Guilty);
-            let note = match (guilty, self.address().is_empty()) {
-                (true, false) => ENDED,
-                (false, false) => ASKS,
-                (true, true) => ENDED_LOST,
-                (false, true) => LOST,
-            };
+        if let Some(note) = self.tab().filter(|t| t.waits()).map(super::Tab::note) {
             p.button(0, NOTE, note, Rect::new(0.0, ui::HEIGHT, w, (h - ui::HEIGHT).max(0.0)), true);
         }
         if let Some(at) = self.read_dialog(&mut p) {
