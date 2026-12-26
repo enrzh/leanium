@@ -2269,6 +2269,20 @@ fn computed_styles_of_pseudo_elements() {
     });
 }
 
+/// As scripts that let the user drag something ask before they begin.
+#[test]
+fn insets_of_a_box_that_has_none() {
+    let page = "<style>body{margin:0}#o{position:relative;margin:7px;border:3px solid;padding:10px;width:200px;height:100px;overflow:auto}\
+        #a{position:absolute;margin:2px;width:20px;height:30px}</style><div id=o><p style='margin:0;height:300px'></p><i id=a></i></div>";
+    with(page, |p| {
+        p.eval("const c=()=>['top','right','bottom','left'].map((n)=>getComputedStyle(a)[n]).join()");
+        let before = p.eval("c()");
+        assert!(before.starts_with("310px,") && before.ends_with(",10px"), "{before}");
+        assert_eq!(p.eval("o.scrollTop = 50; c()"), before, "it goes along with what is scrolled");
+        assert_eq!(p.eval("a.style.left = '1px'; a.style.top = getComputedStyle(a).top; c().split(',')[0]"), "310px");
+    });
+}
+
 #[test]
 fn drawings_and_pseudo_elements_answer() {
     let page = "<style>body{margin:0}svg{position:absolute;left:10px;top:20px;padding:3px;border:2px solid}\

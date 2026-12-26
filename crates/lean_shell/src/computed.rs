@@ -19,6 +19,9 @@ pub(crate) struct Used {
     pub padding: Option<[f32; 4]>,
     /// The size of what margins and insets in percent refer to.
     pub around: Option<(f32, f32)>,
+    /// For a box out of the flow: how far its border box is from the left and from the top of
+    /// what it is positioned in.
+    pub place: Option<(f32, f32)>,
 }
 
 fn px(v: f32) -> String {
@@ -125,8 +128,7 @@ fn is_inset_sized(s: &ComputedStyle, side: usize) -> bool {
         LengthOrAuto::Length(l) => is_relative(l) && has_basis(s, side),
         LengthOrAuto::Auto => match s.layout.position {
             Position::Relative => true,
-            // Without both, it is where it would be in the flow, see `used_inset`.
-            Position::Absolute | Position::Fixed => *other != LengthOrAuto::Auto,
+            Position::Absolute | Position::Fixed => true,
             _ => false,
         },
     }
@@ -134,10 +136,8 @@ fn is_inset_sized(s: &ComputedStyle, side: usize) -> bool {
 
 /// The used value of an inset, which is its resolved one (CSSOM section 9).
 /// `None` if the computed one is: without a box, for `auto` in the flow, and for
-/// what is not known here.
-///
-/// SEAM: an absolutely positioned box with `auto` on both sides is at its static
-/// position. Only layout knows where that is in the containing block.
+/// what is not known here. A box out of the flow with `auto` on both sides is where it would
+/// be in the flow.
 fn used_inset(s: &ComputedStyle, side: usize, used: Used) -> Option<f32> {
     let (own, other) = (insets(s)[side], insets(s)[across(side)]);
     let along = |v: (f32, f32)| if side % 2 == 1 { v.0 } else { v.1 };
@@ -160,6 +160,12 @@ fn used_inset(s: &ComputedStyle, side: usize, used: Used) -> Option<f32> {
             // Margins that are `auto` are zero then, and percentages are of the width.
             let margin = |i: usize| margins(s)[i].resolve(around.0).unwrap_or(0.0);
             Some(along(around) - value(l)? - along(size) - margin(side) - margin(across(side)))
+        }
+        (_, LengthOrAuto::Auto) if is_out_of_flow(s) => {
+            let (around, size, place) = (used.around?, used.size?, used.place?);
+            let margin = margins(s)[side].resolve(around.0).unwrap_or(0.0);
+            // From the top and the left, or from the other two.
+            Some(if matches!(side, 0 | 3) { along(place) - margin } else { along(around) - along(place) - along(size) - margin })
         }
         _ => None,
     }
@@ -374,7 +380,7 @@ mod tests {
         }
     }
 
-    const BOX: Used = Used { size: Some((50.0, 20.0)), padding: None, around: Some((400.0, 200.0)) };
+    const BOX: Used = Used { size: Some((50.0, 20.0)), padding: None, around: Some((400.0, 200.0)), place: None };
     const ALL: &str = "top right bottom left";
 
     #[test]
@@ -401,6 +407,18 @@ mod tests {
                 resolves(&[(style(rest).as_str(), ALL, want)], BOX);
             }
         }
+    }
+
+    #[test]
+    fn insets_of_the_place_in_the_flow() {
+        let used = Used { place: Some((30.0, 40.0)), ..BOX };
+        let cases = [
+            ("position:absolute", ALL, "40px | 320px | 140px | 30px"),
+            ("position:fixed;margin:1px 2px 3px 4px", ALL, "39px | 318px | 137px | 26px"),
+            ("position:absolute;top:5px", ALL, "5px | 320px | 175px | 30px"),
+            ("position:static", ALL, "auto | auto | auto | auto"),
+        ];
+        resolves(&cases, used);
     }
 
     #[test]
