@@ -112,7 +112,7 @@ impl Work {
                 self.left = 0;
                 true
             }
-            News::Nothing | News::Done | News::Opened { .. } | News::Samples(_) | News::Sheets { .. } | News::Locked => self.file,
+            News::Nothing | News::Done | News::Opened { .. } | News::Samples(_) | News::Sheets { .. } | News::Words(_) | News::Locked => self.file,
             News::Want { .. } | News::Size(..) => false,
         };
         if done {

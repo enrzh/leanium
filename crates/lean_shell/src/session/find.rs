@@ -57,7 +57,7 @@ use crate::shadow::around;
 /// More matches are not counted.
 const MOST: usize = 10_000;
 /// So many are marked.
-const MARKS: usize = 300;
+pub(super) const MARKS: usize = 300;
 /// More of a page is not searched: bytes of its text, and pieces of it that are
 /// not simply the text of a node.
 const TEXT: usize = 16 << 20;
@@ -634,7 +634,7 @@ fn boundary(text: &str, at: usize) -> usize {
     at
 }
 
-fn fold(out: &mut String, c: char) {
+pub(crate) fn fold(out: &mut String, c: char) {
     match c {
         // Soft hyphens and the like cannot be seen.
         '\u{ad}' | '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}' => {}
@@ -861,6 +861,9 @@ impl PageSession<'_> {
     /// [`Update::Found`] says later what there is.
     pub(super) fn find(&mut self, what: &str) {
         let what = folded(what);
+        if self.find_on_paper(&what) {
+            return;
+        }
         if what.is_empty() {
             self.end_search();
             self.updates.push(Update::Found(Found::default()));
@@ -1051,6 +1054,9 @@ impl PageSession<'_> {
     /// The user goes to the next match, or the one before. The first time it is
     /// the first one in sight or below.
     pub(super) fn find_next(&mut self, back: bool) {
+        if self.step_on_paper(back) {
+            return;
+        }
         let Some(s) = &mut self.search else { return };
         if s.steps.len() < STEPS {
             s.steps.push(back);
@@ -1380,6 +1386,9 @@ impl PageSession<'_> {
     /// The marks for the matches around what is in sight, and for the one the
     /// user has gone to, in page coordinates.
     pub(super) fn found_marks(&mut self) -> (Vec<Rect>, Vec<Rect>) {
+        if let Some(marks) = self.found_on_paper() {
+            return marks;
+        }
         match &self.search {
             Some(s) => (s.marks.clone(), s.now.0.clone()),
             None => (Vec::new(), self.passage.map(|m| self.marks_of(&m)).unwrap_or_default()),

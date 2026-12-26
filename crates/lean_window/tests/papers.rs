@@ -16,12 +16,16 @@ use lean_window::{Browser, Options};
 
 const SIZE: (u32, u32) = (600, 500);
 
+const FONT: &str = "/Resources << /Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>";
+
 /// A file with a page of 300 x 200 points for each of these drawings.
 fn pdf(pages: &[&str], trailer: &str) -> Vec<u8> {
     let kids: String = (0..pages.len()).map(|i| format!("{} 0 R ", 3 + 2 * i)).collect();
     let mut objects = vec!["<< /Type /Catalog /Pages 2 0 R >>".to_owned(), format!("<< /Type /Pages /Kids [{kids}] /Count {} >>", pages.len())];
     for (i, drawing) in pages.iter().enumerate() {
-        objects.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents {} 0 R >>", 4 + 2 * i));
+        // A comment at the start of a drawing has more entries for its page.
+        let more = drawing.strip_prefix('%').and_then(|d| d.lines().next()).unwrap_or("");
+        objects.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents {} 0 R {FONT} {more} >>", 4 + 2 * i));
         objects.push(format!("<< /Length {} >>\nstream\n{drawing}\nendstream", drawing.len()));
     }
     let (mut out, mut places) = ("%PDF-1.4\n".to_owned(), String::new());
@@ -36,6 +40,10 @@ fn pdf(pages: &[&str], trailer: &str) -> Vec<u8> {
 
 const RED: &str = "1 0 0 rg 0 0 300 200 re f";
 const BLUE: &str = "0 0 1 rg 0 0 300 200 re f";
+/// Text on red, and a link at the left edge of the middle that leads to the bill.
+const TEXT: &str = "%/Annots [<< /Type /Annot /Subtype /Link /Rect [0 80 40 120] /A << /S /URI /URI (BASE/bill.pdf) >> >>]
+1 0 0 rg 0 0 300 200 re f 0 g BT /F 24 Tf 20 150 Td (Hello wide world) Tj ET";
+const MORE: &str = "BT /F 24 Tf 20 150 Td (A World of text) Tj ET";
 
 /// The files, by path, with a header.
 fn file(path: &str) -> (&'static str, Vec<u8>) {
@@ -56,6 +64,7 @@ fn file(path: &str) -> (&'static str, Vec<u8>) {
 fn serve() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
+    let here = base.clone();
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
             let (mut got, mut chunk) = (Vec::new(), [0u8; 2048]);
@@ -66,7 +75,10 @@ fn serve() -> String {
                 }
             }
             let head = String::from_utf8_lossy(&got).into_owned();
-            let (header, body) = file(head.split(' ').nth(1).unwrap_or(""));
+            let (header, body) = match head.split(' ').nth(1).unwrap_or("") {
+                "/text.pdf" => ("x-a: b", pdf(&[&TEXT.replace("BASE", &here), BLUE, MORE], "")),
+                path => file(path),
+            };
             let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: application/pdf\r\n{header}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
             let _ = stream.write_all(&body);
         }
@@ -185,5 +197,51 @@ fn an_attachment_is_saved_at_once() {
     both("attachment", |t, base| {
         t.b.navigate(&format!("{base}/down.pdf"), Instant::now());
         t.until("the file", |t| t.b.downloads().rows().iter().any(|r| r.state == "Saved"));
+    });
+}
+
+#[test]
+fn text_is_found_and_selected_and_links_are_followed() {
+    both("text", |t, base| {
+        t.open(&format!("{base}/text.pdf"), "text.pdf");
+        t.until("the first page", |t| t.count(0x00ff_0000) > 90_000);
+        let plain = t.count(0x00ff_0000);
+        let first = t.pixels.iter().position(|p| *p & 0x00ff_ffff == 0x00ff_0000).unwrap();
+        let (left, top) = ((first % SIZE.0 as usize) as f32, (first / SIZE.0 as usize) as f32);
+        let place = |x: f32, y: f32| (left + x * 96.0 / 72.0, top + (200.0 - y) * 96.0 / 72.0);
+
+        t.b.key(&Key::Text("f".into()), Mods { meta: true, ..Mods::default() }, Instant::now());
+        for c in "world".chars() {
+            t.b.key(&Key::Text(c.to_string()), Mods::default(), Instant::now());
+        }
+        t.until("both matches", |t| t.b.found().is_some_and(|f| f.count == 2 && !f.more));
+        t.until("a mark", |t| t.count(0x00ff_0000) + 500 < plain);
+        // The second one is two pages further down.
+        for _ in 0..2 {
+            t.b.key(&Key::Enter, Mods::default(), Instant::now());
+        }
+        t.until("the second match", |t| t.b.found().is_some_and(|f| f.at == Some(1)) && t.count(0x00ff_0000) < plain / 2);
+        t.b.key(&Key::Escape, Mods::default(), Instant::now());
+        t.b.scroll_to(0.0, Instant::now());
+        t.until("the top without marks", |t| t.count(0x00ff_0000) == plain);
+
+        let ((x, y), (end, _)) = (place(21.0, 156.0), place(120.0, 156.0));
+        t.b.pointer_moved(x, y);
+        t.b.pointer_pressed(Mods::default(), Instant::now());
+        t.b.pointer_moved(end, y);
+        t.b.pointer_released(false, Instant::now());
+        t.until("the selection", |t| t.count(0x00ff_0000) + 1000 < plain);
+
+        let (x, y) = place(20.0, 100.0);
+        // The page is only read once the pointer is there.
+        t.b.pointer_moved(x, y);
+        t.until("the link", |t| {
+            t.b.pointer_moved(x + 1.0, y);
+            t.b.pointer_moved(x, y);
+            t.b.over_link()
+        });
+        t.b.pointer_pressed(Mods::default(), Instant::now());
+        t.b.pointer_released(false, Instant::now());
+        t.until("the bill", |t| t.b.title() == "bill.pdf" && t.b.address().ends_with("/bill.pdf"));
     });
 }

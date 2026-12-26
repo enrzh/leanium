@@ -155,11 +155,11 @@ pub(super) struct Input {
     pub(super) point: (f32, f32),
     /// How far it went last.
     movement: (f32, f32),
-    pressed: Option<(NodeId, u8)>,
+    pub(super) pressed: Option<(NodeId, u8)>,
     buttons: u8,
     /// Text is being selected with the pointer.
     selecting: bool,
-    clicks: u32,
+    pub(super) clicks: u32,
     last_click: Option<(Instant, (f32, f32))>,
     popup: Option<NodeId>,
     /// The control that waits for files, and the number of the question.
@@ -447,6 +447,9 @@ impl PageSession<'_> {
             return;
         }
         let mut hit = if kind == MouseKind::Leave { None } else { self.hit(point) };
+        if let Some(h) = &mut hit {
+            self.look_at_paper(h, point);
+        }
         let usable = self.usable();
         if let Some(h) = hit.filter(|h| self.engine.doc(|d| is_blocked(d, usable.as_deref(), h.node))) {
             // What is beside a modal dialog is its backdrop.
@@ -486,6 +489,8 @@ impl PageSession<'_> {
                     self.place_caret(point, true);
                 } else if self.input.selecting_page && self.input.buttons & 1 != 0 {
                     self.select_to(point);
+                } else if self.input.buttons & 1 != 0 {
+                    self.choose_to(point);
                 }
             }
             (MouseKind::Down(button), Some(hit)) => self.pressed(hit, button, mods, now),
@@ -581,6 +586,8 @@ impl PageSession<'_> {
             if self.input.edit.as_ref().map(|e| e.node) != to || to.is_none() {
                 // Links and controls are pressed, not selected.
                 let pressed = hit.link_href_node.is_some() || self.engine.doc(|d| action_of(d, target)).is_some();
+                // What is on the page of a file is selected there.
+                let pressed = self.choose_from(target, point, !pressed, mods.shift) || pressed;
                 let at = hit.text_offset.filter(|_| !pressed);
                 // Beside a line, a movement starts to select at its end.
                 let at = if at.is_none() && !pressed && to.is_none() && self.input.clicks == 1 { self.text_at(point) } else { at };
@@ -612,6 +619,7 @@ impl PageSession<'_> {
             self.input.selection = None;
             self.update_listens();
         }
+        self.end_choosing();
         let changes = self.engine.doc(|d| self.view.borrow_mut().states.set_active(d, None));
         self.restated(changes);
         self.tell_pointed(None);
@@ -1439,6 +1447,9 @@ impl PageSession<'_> {
                 if node.is_none_or(|n| self.clipboard_event(n, "copy", None)) {
                     self.updates.push(Update::Clipboard(text));
                 }
+                return true;
+            }
+            if self.copy_from_paper() {
                 return true;
             }
         }

@@ -35,6 +35,8 @@
 //!            <------------------------   Sheets | Locked | Nothing
 //!   Sheet -------------------------->
 //!            <------------------------   Piece ... | Nothing
+//!   Words -------------------------->
+//!            <------------------------   Words | Nothing
 //! ```
 //!
 //! How many bytes belong to `Data` is said before them. How many pixels a
@@ -45,7 +47,7 @@ use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 0x6465_636f_0004;
+pub const BUILD: u64 = 0x6465_636f_0005;
 /// Longest [`Order::Data`] and [`News::Piece`].
 pub const MAX_DATA: usize = 256 << 10;
 /// Longest file of a picture.
@@ -58,6 +60,12 @@ pub const MAX_SHEETS: usize = 5000;
 pub const MAX_SHEET_SIDE: f32 = 200_000.0;
 /// Most pixels of a page that are drawn at once.
 pub const MAX_SHEET_AREA: u64 = 1 << 24;
+/// Most characters that are read on a page.
+pub const MAX_LETTERS: usize = 1 << 16;
+/// Most links of a page.
+pub const MAX_LINKS: usize = 500;
+/// Longest address of a link.
+pub const MAX_ADDRESS: usize = 2048;
 /// Longest compressed frame of a film.
 pub const MAX_FRAME: usize = 16 << 20;
 /// Most bytes of a sound file that are asked for at once.
@@ -91,6 +99,7 @@ const PACKET: u16 = FIRST_OWN + 107;
 const PAPER: u16 = FIRST_OWN + 108;
 const SHEET: u16 = FIRST_OWN + 109;
 const CODED: u16 = FIRST_OWN + 110;
+const READ_SHEET: u16 = FIRST_OWN + 111;
 
 const NOTHING: u16 = FIRST_OWN + 96;
 const DONE: u16 = FIRST_OWN + 97;
@@ -101,6 +110,92 @@ const SIZE: u16 = FIRST_OWN + 101;
 const PIECE: u16 = FIRST_OWN + 102;
 const SHEETS: u16 = FIRST_OWN + 103;
 const LOCKED: u16 = FIRST_OWN + 104;
+const WORDS: u16 = FIRST_OWN + 105;
+
+/// What can be read on a page of a PDF file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Words {
+    /// Its characters. The only control characters are line breaks.
+    pub text: String,
+    /// Where each of them is.
+    pub boxes: Vec<Area>,
+    /// Its links.
+    pub links: Vec<Link>,
+}
+
+/// Left, top, right and bottom of something on a page as it is seen: 0 is one end of
+/// it and `u16::MAX` the other.
+pub type Area = [u16; 4];
+
+/// A link on a page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Link {
+    /// Where it is.
+    pub area: Area,
+    /// Where it leads.
+    pub to: To,
+}
+
+/// Where a link leads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum To {
+    /// To an address with `http` or `https`.
+    Web(String),
+    /// To a page of the file, counted from 0. Whether there is such a page is not
+    /// known here.
+    Sheet(u32),
+}
+
+fn area(from: &mut Reader<'_>) -> Result<Area, Fault> {
+    let area = [from.u16()?, from.u16()?, from.u16()?, from.u16()?];
+    if area[0] <= area[2] && area[1] <= area[3] { Ok(area) } else { Err(Fault::Value("place on a page")) }
+}
+
+/// Whether this can be the address of a link: no other scheme gets here.
+fn is_web(address: &str) -> bool {
+    let begins = |s: &str| address.get(..s.len()).is_some_and(|a| a.eq_ignore_ascii_case(s));
+    (begins("http://") || begins("https://")) && address.bytes().all(|b| b.is_ascii_graphic())
+}
+
+impl Words {
+    fn write(&self, to: &mut Writer) {
+        to.text(&self.text);
+        to.list(&self.boxes, |to, area| area.iter().for_each(|v| to.u16(*v)));
+        to.list(&self.links, |to, link| {
+            link.area.iter().for_each(|v| to.u16(*v));
+            match &link.to {
+                To::Web(address) => {
+                    to.bool(true);
+                    to.text(address);
+                }
+                To::Sheet(number) => {
+                    to.bool(false);
+                    to.u32(*number);
+                }
+            }
+        });
+    }
+
+    fn read(from: &mut Reader<'_>) -> Result<Words, Fault> {
+        let text = from.text(4 * MAX_LETTERS, "text of a page")?.to_owned();
+        let boxes = from.list(MAX_LETTERS, "characters", area)?;
+        if text.chars().count() != boxes.len() || text.chars().any(|c| c.is_control() && c != '\n') {
+            return Err(Fault::Value("text of a page"));
+        }
+        let links = from.list(MAX_LINKS, "links", |from| {
+            let area = area(from)?;
+            let to = match from.bool()? {
+                true => To::Web(from.text(MAX_ADDRESS, "address")?.to_owned()),
+                false => To::Sheet(from.u32()?),
+            };
+            if matches!(&to, To::Web(address) if !is_web(address)) {
+                return Err(Fault::Value("address"));
+            }
+            Ok(Link { area, to })
+        })?;
+        Ok(Words { text, boxes, links })
+    }
+}
 
 /// From the browser. All go the same lane, so that they stay in order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -174,6 +269,8 @@ pub enum Order {
         /// The size of the picture.
         size: [u32; 2],
     },
+    /// Read the text of one of its pages, counted from 0.
+    Words(u32),
     /// Bytes of a picture, a frame or a PDF file.
     Data(Vec<u8>),
 }
@@ -199,6 +296,7 @@ impl Message for Order {
             Order::Forget(_) => FORGET,
             Order::Paper(_) => PAPER,
             Order::Sheet { .. } => SHEET,
+            Order::Words(_) => READ_SHEET,
             Order::Data(_) => DATA,
         }
     }
@@ -212,7 +310,7 @@ impl Message for Order {
                 to.u32(*length);
             }
             Order::Sound(v) | Order::Seek(v) | Order::Draw(v) | Order::Forget(v) => to.u64(*v),
-            Order::Read(v) | Order::Frame(v) | Order::Paper(v) => to.u32(*v),
+            Order::Read(v) | Order::Frame(v) | Order::Paper(v) | Order::Words(v) => to.u32(*v),
             Order::Sheet { number, page, corner, size } => {
                 to.u32(*number);
                 [page, corner, size].into_iter().flatten().for_each(|v| to.u32(*v));
@@ -242,7 +340,7 @@ impl Message for Order {
         Some(Rule::bulk(match kind {
             PICTURE => 20,
             SOUND | SEEK | DRAW | FORGET => 8,
-            READ | FRAME | PAPER => 4,
+            READ | FRAME | PAPER | READ_SHEET => 4,
             SHEET => 28,
             BYTES => 4 + MAX_WANT,
             FILM => 2 * (4 + MAX_SETS * (4 + MAX_SET)) + 9,
@@ -281,6 +379,7 @@ impl Message for Order {
                 let mut pair = || Ok::<_, Fault>([from.u32()?, from.u32()?]);
                 Order::Sheet { number, page: pair()?, corner: pair()?, size: pair()? }
             }
+            READ_SHEET => Order::Words(from.u32()?),
             DRAW => Order::Draw(from.u64()?),
             FORGET => Order::Forget(from.u64()?),
             DATA => Order::Data(from.bytes(MAX_DATA, "data")?.to_vec()),
@@ -330,6 +429,8 @@ pub enum News {
     },
     /// The PDF file wants a password.
     Locked,
+    /// What is on the page.
+    Words(Words),
 }
 
 impl Message for News {
@@ -344,12 +445,14 @@ impl Message for News {
             News::Piece(_) => PIECE,
             News::Sheets { .. } => SHEETS,
             News::Locked => LOCKED,
+            News::Words(_) => WORDS,
         }
     }
 
     fn write(&self, to: &mut Writer) {
         match self {
             News::Nothing | News::Done | News::Locked => {}
+            News::Words(words) => words.write(to),
             News::Sheets { all, sizes } => {
                 to.u32(*all);
                 to.list(sizes, |to, (width, height)| {
@@ -378,6 +481,7 @@ impl Message for News {
         Some(Rule::bulk(match kind {
             NOTHING | DONE | LOCKED => 0,
             SHEETS => 8 + 8 * MAX_SHEETS,
+            WORDS => 12 + 12 * MAX_LETTERS + MAX_LINKS * (13 + MAX_ADDRESS),
             WANT => 12,
             OPENED => 20,
             SAMPLES => 4 + MAX_READ as usize * 4,
@@ -392,6 +496,7 @@ impl Message for News {
             NOTHING => News::Nothing,
             DONE => News::Done,
             LOCKED => News::Locked,
+            WORDS => News::Words(Words::read(from)?),
             SHEETS => {
                 let all = from.u32()?;
                 let sizes = from.list(MAX_SHEETS, "pages", |r| Ok((f32::from_bits(r.u32()?), f32::from_bits(r.u32()?))))?;

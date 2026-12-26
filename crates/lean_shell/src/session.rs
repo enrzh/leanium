@@ -83,6 +83,7 @@ pub use freeze::{FormValue, Hold};
 pub use input::{Login, LoginField, Menu, MouseKind, Overlay, Popup};
 pub use keys::{Key, Mods};
 pub use layers::{Moved, Piece};
+pub(crate) use find::fold;
 pub use find::Found;
 pub use screen::{told as screen_told, FullscreenAnswer, FullscreenAsk, FullscreenName};
 pub use lean_style::Cursor;
@@ -100,6 +101,7 @@ use crate::incremental::{for_layout, Look, MANY_CHANGES};
 use crate::codestore::SiteCode;
 use crate::options::{Budget, LoadOptions, Viewport};
 use crate::page::{PageError, PendingFont, ResourceError};
+use crate::paper_text::Texts;
 use crate::pictures;
 use crate::places::Scrolls;
 use crate::pool::Wake;
@@ -2074,7 +2076,7 @@ impl<'a> PageSession<'a> {
             add(Some(self.poll_at));
         }
         add(self.services.borrow().frames.due(now));
-        if self.unread || self.has_frame_news() || self.services.borrow().paper.as_ref().is_some_and(|p| p.has_trouble()) {
+        if self.unread || self.has_frame_news() || self.services.borrow().paper.as_ref().is_some_and(|p| p.has_trouble() || p.has_news()) {
             add(Some(now));
         }
         if self.visible && !self.parked && matches!(self.engine, Engine::Live(_)) {
@@ -2428,6 +2430,7 @@ impl<'a> PageSession<'a> {
         self.answer_fonts();
         self.go_again(now);
         self.tell_trouble();
+        self.follow_paper();
         // The longer nothing comes, the less often it is worth looking.
         self.poll = if arrived { Duration::from_millis(2) } else { (self.poll * 2).min(self.longest_poll()) };
         self.poll_at = Instant::now() + self.poll;
@@ -2657,7 +2660,8 @@ impl<'a> PageSession<'a> {
         Listens {
             keys: self.heard(&["keydown", "keypress", "keyup"])
                 || self.input.focus.is_some()
-                || self.input.selection.is_some(),
+                || self.input.selection.is_some()
+                || self.has_chosen(),
             // Over an element that scrolls, the page decides who moves.
             wheel: self.heard(&["wheel", "mousewheel"]) || self.input.over_scroller,
             blocking_wheel: blocks("wheel") || blocks("mousewheel") || self.input.over_scroller,
@@ -3752,6 +3756,9 @@ impl<'a> PageSession<'a> {
     pub fn drop_caches(&mut self) {
         if let Some(s) = self.search.as_mut().filter(|_| !self.visible) {
             s.rest();
+        }
+        if !self.visible {
+            self.texts(Texts::rest);
         }
         let v = &mut *self.view.borrow_mut();
         // What the page brought cannot be found again like system fonts.
