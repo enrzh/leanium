@@ -11,6 +11,11 @@ use crate::recover::Saved;
 use crate::permissions::Permissions;
 use crate::zoom::Zooms;
 
+/// Whether pages get processes of their own if neither the command line nor the
+/// settings say anything. This is the line to turn over: what does not work then yet,
+/// and what has to be measured before, is in "Processes" in `ARCHITECTURE.md`.
+pub const PAGE_PROCESSES: bool = false;
+
 const HEAD: &str = "leanium-settings 1";
 const MAX_FILE: usize = 64 << 10;
 /// Bytes of the list of tabs, more than [`Saved::to_bytes`] ever makes.
@@ -27,6 +32,9 @@ pub(crate) struct Settings {
     /// Opened when the window starts without anything else to show.
     pub start_page: Option<String>,
     pub restore_tabs: bool,
+    /// Pages in processes of their own; `None` as [`PAGE_PROCESSES`] says. Counts from
+    /// the next start.
+    pub page_processes: Option<bool>,
 }
 
 impl Settings {
@@ -39,6 +47,9 @@ impl Settings {
         }
         if self.restore_tabs {
             out.push_str("restore-tabs on\n");
+        }
+        if let Some(on) = self.page_processes {
+            out.push_str(if on { "page-processes on\n" } else { "page-processes off\n" });
         }
         out.into_bytes()
     }
@@ -55,10 +66,20 @@ impl Settings {
                 "search" => s.search = Some(value.to_owned()).filter(|v| v.contains("%s")),
                 "start-page" => s.start_page = Some(value.to_owned()),
                 "restore-tabs" => s.restore_tabs = value == "on",
+                "page-processes" => s.page_processes = as_switch(value),
                 _ => {}
             }
         }
         s
+    }
+}
+
+/// `on` or `off`.
+fn as_switch(value: &str) -> Option<bool> {
+    match value {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
     }
 }
 
@@ -140,11 +161,14 @@ impl Store {
             )
         };
         let on = if s.restore_tabs { " checked" } else { "" };
+        let apart = if s.page_processes.unwrap_or(PAGE_PROCESSES) { " checked" } else { "" };
         data_url(&format!(
             "<!doctype html><meta charset=utf-8><title>Settings</title>{STYLE}<main><h1>Settings</h1>\
              <form method=get action=\"{FORM}\">{}{}\
              <p><input type=hidden name=restore-tabs value=off>\
              <label><input type=checkbox name=restore-tabs value=on{on}> Open the last tabs again</label></p>\
+             <p><input type=hidden name=page-processes value=off>\
+             <label><input type=checkbox name=page-processes value=on{apart}> Each page in a process of its own, from the next start (experiment)</label></p>\
              <p><button>Save</button></p></form>{}{}</main>",
             field("Search engine", "search", s.search.as_deref(), "default; else https://host/?q=%s"),
             field("Start page", "start-page", s.start_page.as_deref(), "new tab"),
@@ -196,8 +220,13 @@ mod tests {
             search: Some("https://s.test/?q=%s".into()),
             start_page: Some("https://a.test/".into()),
             restore_tabs: true,
+            page_processes: None,
         };
         assert_eq!(Settings::parse(&s.to_bytes()), s);
+        for on in [true, false] {
+            let s = Settings { page_processes: Some(on), ..Settings::default() };
+            assert_eq!(Settings::parse(&s.to_bytes()), s);
+        }
         assert_eq!(Settings::parse(b"garbage\nrestore-tabs on"), Settings::default());
     }
 }

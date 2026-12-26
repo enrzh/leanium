@@ -49,12 +49,13 @@ Window:
     leanium-window [OPTIONS] [URL]
 
 Options: `--size WxH`, `--scale N`, `--search-url URL`, `--http-cache-mb N`,
-`--no-images`, `--local-only`, `--page-processes`, `--console`, `--freeze-after S`, `--discard-after S`,
+`--no-images`, `--local-only`, `--page-processes`, `--one-process`, `--console`, `--freeze-after S`, `--discard-after S`,
 `--memory-budget MB`, `--raster-threads N`, `--profile DIR`, `--downloads DIR`,
 `--incognito`, `--clear-data`, `--script FILE`, `--compositor cpu|gpu`,
 `--offscreen`, `--recover PROGRAM`. `leanium-window --help` is the reference.
 `--page-processes` is an experiment and off by default; "Processes" in
-`ARCHITECTURE.md` says what does not work with it.
+`ARCHITECTURE.md` says what does not work with it. `about:settings` can turn it on
+for good, and `--one-process` is the old way whatever the settings say.
 Tabs in the background are frozen and discarded in steps; see "Tab lifecycle"
 in `ARCHITECTURE.md`. `--script FILE` drives the browser from a text file
 (commands are listed in `crates/lean_window/src/script.rs`) and works with

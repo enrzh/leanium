@@ -68,4 +68,5 @@ pub use browser::{Answer, Authenticator, Browser, Chooser, Notifier, Options, NO
 pub use clipboard::Pasteboard;
 pub use keep::Recovery;
 pub use passwords::FILE as PASSWORDS;
+pub use settings::PAGE_PROCESSES;
 pub use lifecycle::{Return, TabState};

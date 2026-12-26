@@ -117,6 +117,12 @@ impl Browser {
                     store.settings.restore_tabs = value == "on";
                     true
                 }
+                "page-processes" if matches!(value, "on" | "off") => {
+                    // Who takes what is there anyway goes along when that changes: the form
+                    // sends this with every other setting.
+                    store.settings.page_processes = Some(value == "on").filter(|on| *on != crate::settings::PAGE_PROCESSES);
+                    true
+                }
                 _ => false,
             };
             done.then(|| store.keep_settings(self.shared.client.profile()))

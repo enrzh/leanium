@@ -168,8 +168,10 @@ pub struct Options {
     /// Contact this machine only, for measurements.
     pub local_only: bool,
     /// A process of its own for each page of `http` and `https`, fenced in. An
-    /// experiment: such a page is a still picture; see `page/remote.rs`.
+    /// experiment: what does not work there is in `page/remote.rs`.
     pub page_processes: bool,
+    /// That was said on the command line, so the settings do not count.
+    pub page_processes_given: bool,
     /// The program for them; without it `leanium-page` next to this one.
     pub page_program: Option<PathBuf>,
     /// Come back after a crash.
@@ -204,6 +206,7 @@ impl Default for Options {
             authenticator: None,
             local_only: false,
             page_processes: false,
+            page_processes_given: false,
             page_program: None,
             recovery: None,
             saved: Saved::default(),
@@ -899,6 +902,9 @@ impl Browser {
         let store = Store { can_copy: options.authenticator.is_some(), ..Store::load(&profile) };
         if let Some(search) = store.settings.search.as_ref().filter(|_| !options.search_given) {
             options.search_url.clone_from(search);
+        }
+        if let Some(on) = store.settings.page_processes.filter(|_| !options.page_processes_given) {
+            options.page_processes = on;
         }
         let client = Client::new(ClientConfig {
             cache_budget_bytes: options.http_cache_bytes,
