@@ -18,6 +18,7 @@ use super::frame::Framing;
 use super::fullscreen::{keeps, Fullscreen};
 use super::navigate::{Confinement, FormRules, Initiator};
 use super::origin::{Origin, ReferrerPolicy};
+use super::preloads::Preloads;
 use super::script::ScriptTables;
 use super::timing::Timings;
 
@@ -76,6 +77,8 @@ struct Shared {
     cache: Mutex<CacheMode>,
     /// What the server has announced before the document came.
     ahead: Mutex<Ahead>,
+    /// What `<link rel=preload>` has sent for.
+    preloads: Preloads,
     timings: Mutex<Timings>,
     /// What the document is to service workers, if it may have some.
     guest: Mutex<Option<Arc<Guest>>>,
@@ -383,6 +386,10 @@ impl PageSecurity {
         lock(&self.shared.violations)
     }
 
+    pub(super) fn preloads(&self) -> &Preloads {
+        &self.shared.preloads
+    }
+
     pub(super) fn preflights(&self) -> MutexGuard<'_, Preflights> {
         lock(&self.shared.preflights)
     }
@@ -495,7 +502,12 @@ impl PageSecurity {
     /// Whether a request that was made under the rules of `then` need not be
     /// repeated: all that is forbidden now was forbidden already.
     pub(crate) fn asks_no_more_than(&self, then: &PageSecurity) -> bool {
-        self.referrer_policy == then.referrer_policy && self.policies.iter().all(|p| then.policies.contains(p))
+        self.referrer_policy == then.referrer_policy && self.adds_nothing_to(&then.policies)
+    }
+
+    /// Whether all that the policies forbid was forbidden by these already.
+    pub(super) fn adds_nothing_to(&self, then: &[Policy]) -> bool {
+        self.policies.iter().all(|p| then.contains(p))
     }
 
     /// Takes out of a parsed document what its policies forbid: event handler
