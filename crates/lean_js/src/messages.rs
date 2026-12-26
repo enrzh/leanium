@@ -517,17 +517,22 @@ impl BroadcastGroup {
         BroadcastGroup(self.0.clone(), Some(line))
     }
 
-    /// `shared` is false if nobody but this page can have the origin.
-    fn join(&self, origin: String, shared: bool, name: String, mailbox: &Arc<Mailbox>, id: u32) {
-        let far = self.1.as_ref().filter(|_| shared).and_then(|line| {
-            let to = Arc::downgrade(mailbox);
-            let ear = move |data| {
-                if let Some(mailbox) = to.upgrade() {
-                    mailbox.push(Mail::Broadcast(id, Arc::new(data)));
-                }
-            };
-            Some(Far { channel: line.join(&name, Box::new(ear))?, line: line.clone() })
-        });
+    /// `shared` is false if nobody but this page can have the origin. Returns whether the
+    /// channel is open.
+    fn join(&self, origin: String, shared: bool, name: String, mailbox: &Arc<Mailbox>, id: u32) -> bool {
+        let far = match self.1.as_ref().filter(|_| shared) {
+            None => None,
+            Some(line) => {
+                let to = Arc::downgrade(mailbox);
+                let ear = move |data| {
+                    if let Some(mailbox) = to.upgrade() {
+                        mailbox.push(Mail::Broadcast(id, Arc::new(data)));
+                    }
+                };
+                let Some(channel) = line.join(&name, Box::new(ear)) else { return false };
+                Some(Far { channel, line: line.clone() })
+            }
+        };
         let gone: Vec<Member> = {
             let mut members = lock(&self.0);
             let (gone, mut open): (Vec<_>, Vec<_>) = members.drain(..).partition(|m| m.mailbox.strong_count() == 0);
@@ -537,6 +542,7 @@ impl BroadcastGroup {
         };
         // Not with the lock: it may take a moment to say so.
         drop(gone);
+        true
     }
 
     fn leave(&self, mailbox: &Arc<Mailbox>, id: Option<u32>) {
@@ -933,8 +939,7 @@ pub(crate) fn join(scope: &mut v8::PinScope, name: String) -> Option<u32> {
     } else {
         origin.key().to_owned()
     };
-    group.join(origin, known, name, &shared.mail, ports.last);
-    Some(ports.last)
+    group.join(origin, known, name, &shared.mail, ports.last).then_some(ports.last)
 }
 
 pub(crate) fn leave(scope: &v8::Isolate, id: u32) {
@@ -997,6 +1002,24 @@ mod tests {
         drop(inner);
         assert_eq!(count.waiting.load(Ordering::Relaxed), 0);
         assert!(lock(&first.link.sides[1]).closed);
+    }
+
+    #[test]
+    fn a_channel_that_there_is_no_room_for_is_not_open() {
+        struct Narrow;
+        impl BroadcastLine for Narrow {
+            fn join(&self, name: &str, _ear: CastEar) -> Option<u64> {
+                (name.len() < 5).then_some(1)
+            }
+            fn leave(&self, _channel: u64) {}
+            fn send(&self, _channel: u64, _data: &[u8]) {}
+        }
+        let (group, mailbox) = (BroadcastGroup::default().through(Arc::new(Narrow)), Arc::<Mailbox>::default());
+        let join = |name: &str, shared: bool| group.join("https://a.test".into(), shared, name.into(), &mailbox, 1);
+        assert!(join("news", true) && !join("newspaper", true));
+        // One that nobody else can hear does not go there.
+        assert!(join("newspaper", false));
+        assert_eq!(lock(&group.0).len(), 2);
     }
 
     #[test]

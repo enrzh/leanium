@@ -10,18 +10,16 @@
 //! A process that does not read what it hears holds up nobody: it has a thread here, and
 //! what waits for that has a limit.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 
-use lean_ipc::cast::{Cast, Heard, MAX_CAST, MAX_PIECE};
+use lean_ipc::cast::{Cast, Heard, MAX_CAST, MAX_CHANNELS, MAX_NAMES, MAX_PIECE};
 use lean_ipc::still::Down;
 
 use super::keeper::Tell;
 use crate::security::Documents;
 
-/// Most channels of one process, as `lean_js` has it for one page.
-const MAX_CHANNELS: usize = 10_000;
 /// What a message counts besides its bytes while it waits.
 const EACH: usize = 128;
 
@@ -50,22 +48,35 @@ impl Outbox {
 type Room = (String, String, String);
 
 struct Member {
-    room: Room,
     process: u64,
     channel: u64,
     to: Arc<Outbox>,
 }
 
-/// All of them, for each profile.
+/// All of them, for each profile. There is no room without members.
 #[derive(Default)]
-struct Air(Mutex<Vec<Member>>);
+struct Air(Mutex<HashMap<Arc<Room>, Vec<Member>>>);
+
+impl Air {
+    /// Keeps only those members of a room.
+    fn retain(&self, room: &Room, keep: impl FnMut(&Member) -> bool) {
+        let mut rooms = lock(&self.0);
+        let Some(members) = rooms.get_mut(room) else { return };
+        members.retain(keep);
+        if members.is_empty() {
+            rooms.remove(room);
+        }
+    }
+}
 
 /// Those of one page process.
 pub struct Caster {
     documents: Arc<Documents>,
     tell: Tell,
     process: u64,
-    channels: BTreeSet<u64>,
+    channels: BTreeMap<u64, Arc<Room>>,
+    /// Bytes of their names.
+    names: usize,
     /// With the first one. A process belongs to one profile.
     air: Option<(Arc<Air>, Arc<Outbox>)>,
     /// Who says something, and the pieces that have come.
@@ -78,14 +89,14 @@ impl Caster {
     pub fn new(documents: Arc<Documents>, tell: impl Fn(u64, Down) -> bool + Send + Sync + 'static) -> Caster {
         static LAST: AtomicU64 = AtomicU64::new(0);
         let process = LAST.fetch_add(1, Ordering::Relaxed);
-        Caster { documents, tell: Arc::new(tell), process, channels: BTreeSet::new(), air: None, coming: (0, Vec::new()) }
+        Caster { documents, tell: Arc::new(tell), process, channels: BTreeMap::new(), names: 0, air: None, coming: (0, Vec::new()) }
     }
 
     /// Does what the process wants. After an error it is not to be listened to any more.
     pub fn take(&mut self, cast: Cast) -> Result<(), String> {
         match cast {
             Cast::Join { channel, document, name } => {
-                if self.channels.len() >= MAX_CHANNELS || self.channels.contains(&channel) {
+                if self.channels.len() >= MAX_CHANNELS || self.names + name.len() > MAX_NAMES || self.channels.contains_key(&channel) {
                     return Err("a channel too many".into());
                 }
                 let Some(judge) = self.documents.get(document).filter(|judge| !judge.security.origin().is_opaque()) else { return Ok(()) };
@@ -96,13 +107,15 @@ impl Caster {
                         self.air.insert(made).clone()
                     }
                 };
-                let room = (judge.security.origin().to_string(), judge.security.cache_site(), name);
-                self.channels.insert(channel);
-                lock(&air.0).push(Member { room, process: self.process, channel, to });
+                self.names += name.len();
+                let room = Arc::new((judge.security.origin().to_string(), judge.security.cache_site(), name));
+                self.channels.insert(channel, room.clone());
+                lock(&air.0).entry(room).or_default().push(Member { process: self.process, channel, to });
             }
             Cast::Leave(channel) => {
-                if let Some((air, _)) = self.air.as_ref().filter(|_| self.channels.remove(&channel)) {
-                    lock(&air.0).retain(|m| (m.process, m.channel) != (self.process, channel));
+                if let (Some(room), Some((air, _))) = (self.channels.remove(&channel), &self.air) {
+                    self.names -= room.2.len();
+                    air.retain(&room, |m| (m.process, m.channel) != (self.process, channel));
                 }
             }
             Cast::Say { channel, bytes, last } => {
@@ -128,13 +141,12 @@ impl Caster {
 
     /// To all others in the room of this one.
     fn say(&self, channel: u64, data: &Arc<Vec<u8>>) {
-        let Some((air, _)) = &self.air else { return };
-        let all = lock(&air.0);
-        let is_self = |m: &&Member| (m.process, m.channel) == (self.process, channel);
         // One that has no document, or was closed, reaches nobody.
-        let Some(from) = all.iter().find(is_self) else { return };
+        let (Some((air, _)), Some(room)) = (&self.air, self.channels.get(&channel)) else { return };
+        let rooms = lock(&air.0);
+        let others = rooms.get(room).into_iter().flatten().filter(|m| (m.process, m.channel) != (self.process, channel));
         // In one go, so that all hear everything in the same order. None of this waits.
-        all.iter().filter(|m| m.room == from.room && !is_self(m)).for_each(|m| m.to.push(m.channel, data));
+        others.for_each(|m| m.to.push(m.channel, data));
     }
 
     fn outbox(&self) -> Result<Outbox, String> {
@@ -160,9 +172,10 @@ impl Caster {
 
 impl Drop for Caster {
     fn drop(&mut self) {
-        if let Some((air, _)) = &self.air {
-            lock(&air.0).retain(|m| m.process != self.process);
-        }
+        let Some((air, _)) = &self.air else { return };
+        // Each once, however many channels are in it.
+        let rooms: BTreeSet<&Arc<Room>> = self.channels.values().collect();
+        rooms.into_iter().for_each(|room| air.retain(room, |m| m.process != self.process));
     }
 }
 
@@ -236,6 +249,26 @@ mod tests {
         drop(one);
         say(&mut two, 2, b"alone");
         assert_eq!(hears(&heard_two), None);
+    }
+
+    #[test]
+    fn names_have_a_limit_and_leave_nothing_behind() {
+        let client = Arc::new(Client::new(ClientConfig::default()));
+        let (mut one, _heard) = process(&client, "https://a.test/1", &[]);
+        let long = |i: u64| format!("{i:0width$}", width = MAX_NAMES / 16);
+        (0..16).for_each(|i| join(&mut one, i, &long(i)));
+        let more = |one: &mut Caster, channel: u64| one.take(Cast::Join { channel, document: lean_ipc::frame_want::FIRST, name: "x".into() });
+        assert!(more(&mut one, 16).is_err());
+        one.take(Cast::Leave(0)).unwrap();
+        more(&mut one, 16).unwrap();
+        // Two in one room.
+        more(&mut one, 17).unwrap();
+        let air = client.profile().companion(Air::default);
+        assert_eq!(lock(&air.0).len(), 16);
+        one.take(Cast::Leave(16)).unwrap();
+        assert_eq!(lock(&air.0).len(), 16);
+        drop(one);
+        assert!(lock(&air.0).is_empty());
     }
 
     #[test]

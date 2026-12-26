@@ -9,6 +9,11 @@ use crate::wire::{Fault, Reader, Writer};
 
 /// Longest name of a channel.
 pub const MAX_NAME: usize = 64 << 10;
+/// Most channels that a process has open, and most bytes of their names. Script gets an error
+/// for more; a process that opens more all the same is not heard any more.
+pub const MAX_CHANNELS: usize = 10_000;
+/// See [`MAX_CHANNELS`].
+pub const MAX_NAMES: usize = 1 << 20;
 /// Longest piece of a message.
 pub const MAX_PIECE: usize = 64 << 10;
 /// Longest message, and most bytes that wait for one process. More are lost, as in one
