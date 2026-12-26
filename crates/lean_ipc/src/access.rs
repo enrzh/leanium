@@ -27,8 +27,8 @@ pub const MAX_TEXT: usize = 512 << 10;
 pub const MAX_LABEL: usize = 8 << 10;
 /// Nodes in each other.
 pub const MAX_LEVELS: usize = 64;
-/// Longest text of a field that is checked.
-pub const MAX_CHECKED: usize = 32 << 10;
+/// Longest text of a field that is checked at once: what is around the caret.
+pub const MAX_CHECKED: usize = 4 << 10;
 /// Most words of it.
 pub const MAX_WORDS: usize = 1000;
 /// Most parts of a word, if it goes over several lines.

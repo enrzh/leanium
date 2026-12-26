@@ -143,7 +143,8 @@ fn state_of(doc: &Document, node: NodeId) -> Option<ControlState> {
         return Some(ControlState::Checked(doc.attr(node, a::CHECKED).is_some()));
     }
     let kept = match forms::text_kind(doc, node) {
-        Some(TextKind::Password) => false,
+        // Also one that the page shows.
+        _ if doc.holds_password(node) => false,
         Some(_) => true,
         None => forms::input_type(doc, node).is_some_and(|t| t == "range" || t == "color"),
     };

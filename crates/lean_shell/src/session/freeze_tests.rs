@@ -274,6 +274,16 @@ fn forms_are_filled_in_again() {
             kept.push(FormValue { index, name: [tag, kind, "", id].map(str::to_owned), state });
         }
     });
+    // A password is none of them while the page shows it either.
+    with(&page("<input name=n type=password>"), |s| {
+        type_into(s, "[name=p]", "secret");
+        type_into(s, "[name=n]", "hidden");
+        eval(s, "document.querySelector('[name=p]').type = 'text'; document.querySelector('[name=n]').removeAttribute('type'); 1");
+        type_into(s, "[name=p]", "s");
+        type_into(s, "[name=q]", "bc");
+        let kept = s.form_values();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+    });
     // The same after a way through the browser.
     let fields: Vec<lean_ipc::rest::Field> = kept.iter().cloned().map(Into::into).collect();
     assert!(lean_ipc::rest::fits(&fields));
