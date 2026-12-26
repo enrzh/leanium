@@ -392,7 +392,7 @@ fn databases_are_those_of_the_document() {
 
     let (mut two, said) = keeper(judge(&client, "https://a.test/other", &[]), &tab);
     desk(&mut two, 1, FIRST);
-    let (connection, None) = connect(&mut two, &said, 1, None) else { panic!("it was lost") };
+    let (connection, None) = connect(&mut two, &said, 1, Some(0)) else { panic!("it was lost") };
     let Ok(DatabaseSaid::Number(id)) = query(&mut two, &said, 1, DatabaseAsk::Begin { connection, stores: vec![1], writes: false }) else { panic!("no transaction") };
     query(&mut two, &said, 1, DatabaseAsk::Poll).unwrap();
     assert_eq!(query(&mut two, &said, 1, all(id)), Ok(DatabaseSaid::Rows(vec![(b"any\xFFbytes".to_vec(), Some(large))])));
@@ -459,7 +459,7 @@ fn questions_to_databases_have_an_order_and_an_end() {
 fn a_process_holds_only_so_many_changes() {
     let client = client();
     let (mut page, said) = keeper(judge(&client, "https://a.test/", &[]), &TabStorage::default());
-    let text = "x".repeat(48 << 20);
+    let key = vec![1; 48 << 20];
     let mut refused = false;
     for id in 1..=8 {
         desk(&mut page, id, FIRST);
@@ -472,7 +472,7 @@ fn a_process_holds_only_so_many_changes() {
                 _ => None,
             });
         }
-        let ask = DatabaseAsk::Describe { transaction: transaction.unwrap(), text: text.clone() };
+        let ask = DatabaseAsk::Put { transaction: transaction.unwrap(), store: 1, key: key.clone(), value: Vec::new(), entries: Vec::new(), add: false };
         match query(&mut page, &said, id, ask) {
             Ok(_) => assert!(!refused && id <= 5),
             Err(fail) => {
@@ -482,4 +482,60 @@ fn a_process_holds_only_so_many_changes() {
         }
     }
     assert!(refused);
+}
+
+/// Each open database costs the browser memory, and files. Script hears that it is too many,
+/// and goes on with those that it has.
+#[test]
+fn a_process_uses_only_so_many_databases() {
+    let client = client();
+    let (mut page, said) = keeper(judge(&client, "https://a.test/", &[]), &TabStorage::default());
+    let open = |page: &mut Keeper, desk, name: usize| query(page, &said, desk, DatabaseAsk::Open { name: name.to_string(), version: Some(0) });
+    desk(&mut page, 1, FIRST);
+    desk(&mut page, 2, FIRST);
+    let refused = (0..1000).position(|i| open(&mut page, 1 + i as u64 % 2, i).is_err()).expect("an end");
+    assert_eq!(refused, 64);
+    assert_eq!(open(&mut page, 1, refused), Err(DatabaseFail::TooMany));
+    // One that is open may be opened again, by the other document, too.
+    assert!(open(&mut page, 1, 1).is_ok() && open(&mut page, 2, 0).is_ok());
+    // Another process is not held up by that, and with a document its databases go.
+    let (mut other, heard) = keeper(judge(&client, "https://a.test/", &[]), &TabStorage::default());
+    desk(&mut other, 1, FIRST);
+    assert!(query(&mut other, &heard, 1, DatabaseAsk::Open { name: "new".into(), version: Some(0) }).is_ok());
+    page.take(0, Keep::Leave(2)).unwrap();
+    assert!(open(&mut page, 1, refused).is_ok());
+}
+
+/// While the thread with the databases waits for the process, the process waits, too, and
+/// nothing is lost or piles up.
+#[test]
+fn orders_for_databases_wait() {
+    let client = client();
+    let gate = Arc::new(Mutex::new(()));
+    let (to, said) = mpsc::channel();
+    let (to, theirs) = (Mutex::new(to), gate.clone());
+    let tell = move |about, message| {
+        drop(lock(&theirs));
+        lock(&to).send((about, message)).is_ok()
+    };
+    let mut page = Keeper::new(Arc::new(Documents::new(judge(&client, "https://a.test/", &[]))), TabStorage::default(), tell);
+    desk(&mut page, 1, FIRST);
+    let shut = lock(&gate);
+    send(&mut page, 6, 1, &databases::pack(&DatabaseAsk::Names).unwrap()).unwrap();
+    let done = Arc::new(AtomicUsize::new(0));
+    let count = done.clone();
+    let thread = std::thread::spawn(move || {
+        for id in 2..5000 {
+            desk(&mut page, id, FIRST);
+            page.take(0, Keep::Leave(id)).unwrap();
+            count.fetch_add(2, Ordering::AcqRel);
+        }
+        page
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(done.load(Ordering::Acquire) <= databases::MAX_ORDERS + 2);
+    drop(shut);
+    let mut page = thread.join().unwrap();
+    assert!(answered(&said, 6).is_some());
+    assert_eq!(names(&mut page, &said, 1), 0);
 }

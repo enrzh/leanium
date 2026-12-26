@@ -25,7 +25,7 @@ use lean_net::{registrable_domain, CookieWatch, MemoryCookieJar};
 use lean_style::Url;
 
 use super::databases::{self, Order};
-use super::Share;
+use super::{Share, Taken};
 use crate::script_host::{whose, Bell};
 use crate::security::{Documents, Judge, ScriptContext};
 use crate::web_storage::{Ear, TabStorage, WebStorage};
@@ -137,6 +137,19 @@ struct Heard {
     web: WebStorage,
 }
 
+/// A question to a database of which not all has come.
+#[derive(Default)]
+struct Coming {
+    number: u64,
+    desk: u64,
+    bytes: Vec<u8>,
+    length: usize,
+    /// If it is long.
+    room: Vec<Taken>,
+    /// There was no room, so nothing of it is kept.
+    is_refused: bool,
+}
+
 /// What the browser keeps for one page process.
 pub struct Keeper {
     documents: Arc<Documents>,
@@ -151,11 +164,10 @@ pub struct Keeper {
     bells: Option<Ringer>,
     /// For what waits for its ears.
     room: Share,
-    /// The number of the question to a database that is coming, who asks, and the pieces
-    /// that have come.
-    query: (u64, u64, Vec<u8>),
+    /// The question to a database that is coming.
+    query: Coming,
     /// To the thread with the databases, and whether that has a question to answer.
-    desks: Option<(mpsc::Sender<Order>, Arc<AtomicBool>)>,
+    desks: Option<(mpsc::SyncSender<Order>, Arc<AtomicBool>)>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -216,7 +228,7 @@ impl Keeper {
         static LAST: AtomicUsize = AtomicUsize::new(0);
         // 0 is that of the browser itself.
         let process = LAST.fetch_add(1, Ordering::Relaxed) + 1;
-        Keeper { documents, tab, tell: Arc::new(tell), process, cookies: None, ears: HashMap::new(), change: Vec::new(), bells: None, room: ALL_NEWS.part(MAX_NEWS), query: (0, 0, Vec::new()), desks: None }
+        Keeper { documents, tab, tell: Arc::new(tell), process, cookies: None, ears: HashMap::new(), change: Vec::new(), bells: None, room: ALL_NEWS.part(MAX_NEWS), query: Coming::default(), desks: None }
     }
 
     /// Does what the process wants. After an error it is not to be listened to any more.
@@ -301,31 +313,40 @@ impl Keeper {
     /// Takes a piece of a question to a database. After an error the process is not to be
     /// listened to any more: it asks one after the other.
     pub fn query(&mut self, about: u64, query: Query) -> Result<(), String> {
-        let (number, desk, bytes) = &mut self.query;
-        if bytes.is_empty() {
-            (*number, *desk) = (about, query.desk);
+        let coming = &mut self.query;
+        if coming.length == 0 {
+            (coming.number, coming.desk) = (about, query.desk);
         }
-        if (*number, *desk) != (about, query.desk) || query.bytes.is_empty() {
+        if (coming.number, coming.desk) != (about, query.desk) || query.bytes.is_empty() {
             return Err("questions to databases that are mixed up".into());
         }
-        if bytes.len() + query.bytes.len() > MAX_QUERY {
+        coming.length += query.bytes.len();
+        if coming.length > MAX_QUERY {
             return Err("too long a question to a database".into());
         }
-        bytes.extend_from_slice(&query.bytes);
+        coming.is_refused = coming.is_refused || !databases::room_for_question(coming.length, &mut coming.room);
+        if coming.is_refused {
+            (coming.bytes, coming.room) = (Vec::new(), Vec::new());
+        } else {
+            coming.bytes.extend_from_slice(&query.bytes);
+        }
         if !query.last {
             return Ok(());
         }
-        let ask = databases::unpack(&std::mem::take(bytes)).map_err(|fault| fault.to_string())?;
+        let Coming { bytes, room, is_refused, .. } = std::mem::take(coming);
+        let ask = if is_refused { None } else { Some(databases::unpack(&bytes).map_err(|fault| fault.to_string())?) };
+        drop(bytes);
         if self.desks.as_ref().is_some_and(|(_, busy)| busy.swap(true, Ordering::AcqRel)) {
             return Err("two questions to databases at a time".into());
         }
-        self.order(Order::Ask(about, query.desk, ask))
+        self.order(Order::Ask(about, query.desk, ask, room))
     }
 
-    /// Leaves something to the thread with the databases, which may wait for the disk.
+    /// Leaves something to the thread with the databases, which may wait for the disk. If it
+    /// has too much to do, this waits as well.
     fn order(&mut self, order: Order) -> Result<(), String> {
         if self.desks.is_none() {
-            let (orders, from) = mpsc::channel();
+            let (orders, from) = mpsc::sync_channel(databases::MAX_ORDERS);
             let (tell, busy) = (self.tell.clone(), Arc::new(AtomicBool::new(matches!(order, Order::Ask(..)))));
             let done = busy.clone();
             let thread = std::thread::Builder::new().name("page-databases".into());

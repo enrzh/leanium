@@ -106,7 +106,47 @@ fn what_is_too_large_is_refused_before_it_is_sent() {
     assert!(unpack(&most).is_ok());
     assert!(pack(&put(Vec::new(), vec![entry; MAX_ENTRIES + 1])).is_none());
     assert!(pack(&DatabaseAsk::Open { name: "n".repeat(MAX_NAME + 1), version: None }).is_none());
+    let describe = |length| DatabaseAsk::Describe { transaction: 1, text: "x".repeat(length) };
+    assert!(unpack(&pack(&describe(MAX_DESCRIPTION)).unwrap()).is_ok());
+    assert!(pack(&describe(MAX_DESCRIPTION + 1)).is_none());
     // The answer, too: the page hears of it.
     let rows = DatabaseSaid::Rows(vec![(Vec::new(), Some(vec![0; MAX_QUERY]))]);
     assert_eq!(unpack_answer(&pack_answer(&Ok(rows))), Ok(Err(DatabaseFail::Full)));
+}
+
+#[test]
+fn changes_of_all_processes_have_a_limit() {
+    static ALL: AtomicUsize = AtomicUsize::new(0);
+    let (mut one, mut two) = (Held { all: &ALL, own: 0 }, Held { all: &ALL, own: 0 });
+    assert!(one.reserve(MAX_ALL_HELD / 2) && two.reserve(MAX_ALL_HELD / 2));
+    assert!(!one.reserve(1) && !two.reserve(usize::MAX));
+    // It was less than it could have been.
+    one.set(100);
+    assert!(two.reserve(1000));
+    two.set(MAX_ALL_HELD);
+    assert_eq!(ALL.load(Ordering::Acquire), MAX_ALL_HELD + 100);
+    drop(two);
+    assert_eq!(ALL.load(Ordering::Acquire), 100);
+    drop(one);
+    assert_eq!(ALL.load(Ordering::Acquire), 0);
+}
+
+/// The key of a record is in each entry again.
+#[test]
+fn entries_count_with_the_key_of_their_record() {
+    let entries = vec![DatabaseEntry { index: 1, key: vec![0; 10], unique: false }; 100];
+    assert!(size(&[0; 1000], &entries) >= 101 * 1000 + 100 * 10);
+}
+
+#[test]
+fn a_question_takes_room_as_it_gets_longer() {
+    let (all, mut has) = (Share::new(3 * STEP), Vec::new());
+    assert!(grow(&all, SMALL, &mut has) && has.is_empty());
+    assert!(grow(&all, SMALL + 1, &mut has) && has.len() == 1);
+    assert!(grow(&all, SMALL + 2 * STEP, &mut has) && has.len() == 2);
+    // Others have some, too.
+    let mut others = Vec::new();
+    assert!(grow(&all, SMALL + 1, &mut others) && !grow(&all, SMALL + 3 * STEP, &mut has));
+    // Whoever needs little always gets it.
+    assert!(grow(&all, SMALL, &mut Vec::new()));
 }
