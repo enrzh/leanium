@@ -10,12 +10,16 @@
 //! `web_storage.js` keeps the items of the documents of an engine, once script
 //! has looked at them, and tells of each change. Others hear of it through
 //! their [`Ear`]. Keys and values are JSON here, as script wrote them.
+//!
+//! In the process of a page there are no areas: those of its documents are at the
+//! browser ([`FarAreas`]), which has a [`WebStorage`] for each of them.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use lean_js::{DatabaseStore, HostArg, JsValue, StoreChange};
 
+use crate::far::keep::FarAreas;
 use crate::script_host::Bell;
 
 /// Bytes an area holds. Script has a lower limit, but a page with several
@@ -40,7 +44,7 @@ pub(crate) struct News {
 
 /// Where a document hears of changes.
 #[derive(Default)]
-struct Ear {
+pub(crate) struct Ear {
     news: Mutex<Vec<News>>,
     bell: Bell,
     /// The engine it is in. Documents that share one tell each other.
@@ -48,18 +52,27 @@ struct Ear {
 }
 
 impl Ear {
-    fn tell(&self, index: usize, change: &str) {
-        let news = &mut *lock(&self.news);
-        if news.iter().any(|n| n.index == index && n.change.is_none()) {
-            return;
-        }
-        if news.len() >= MAX_WAITING {
-            news.retain(|n| n.index != index);
-            news.push(News { index, change: None });
-        } else {
-            news.push(News { index, change: Some(change.to_owned()) });
+    /// Without `change`, there were too many.
+    pub fn tell(&self, index: usize, change: Option<&str>) {
+        {
+            let news = &mut *lock(&self.news);
+            if news.iter().any(|n| n.index == index && n.change.is_none()) {
+                return;
+            }
+            let waiting: usize = news.iter().filter_map(|n| n.change.as_ref()).map(String::len).sum();
+            match change.filter(|c| news.len() < MAX_WAITING && waiting + c.len() <= 2 * MAX_BYTES) {
+                Some(change) => news.push(News { index, change: Some(change.to_owned()) }),
+                None => {
+                    news.retain(|n| n.index != index);
+                    news.push(News { index, change: None });
+                }
+            }
         }
         self.bell.ring();
+    }
+
+    pub fn take(&self) -> Vec<News> {
+        std::mem::take(&mut *lock(&self.news))
     }
 }
 
@@ -179,7 +192,7 @@ impl Area {
         inner.ears.retain(|(index, ear)| {
             let Some(ear) = ear.upgrade() else { return false };
             if ear.engine != from.engine {
-                ear.tell(*index, &change);
+                ear.tell(*index, Some(&change));
             }
             true
         });
@@ -214,12 +227,16 @@ impl TabStorage {
 #[derive(Default)]
 pub(crate) struct WebStorage {
     ear: Arc<Ear>,
+    /// In the process of a page, once it was asked for.
+    far: Option<FarAreas>,
     areas: [Option<Arc<Area>>; 2],
     tab: TabStorage,
 }
 
 /// Whose storage: the profile, the origin of the document and its site.
 pub(crate) struct Whose {
+    /// In the process of a page: the number of the document. Nothing else counts then.
+    pub document: Option<u32>,
     pub profile: Option<lean_net::Profile>,
     pub origin: String,
     pub site: String,
@@ -229,7 +246,7 @@ impl WebStorage {
     /// `engine` tells the engines of a process apart.
     pub fn new(engine: usize, bell: Bell, tab: TabStorage) -> WebStorage {
         let ear = Arc::new(Ear { news: Mutex::default(), bell, engine });
-        WebStorage { ear, areas: [None, None], tab }
+        WebStorage { ear, far: None, areas: [None, None], tab }
     }
 
     /// Takes what the script tells, and returns its answer. `whose` is `None`
@@ -240,15 +257,27 @@ impl WebStorage {
             Some(HostArg::Value(JsValue::Number(n))) if *n == 1.0 => 1,
             _ => return JsValue::Undefined,
         };
-        if what == "used" || self.areas[index].is_none() {
-            self.open(index, whose);
-        }
-        let Some(area) = &self.areas[index] else { return JsValue::Undefined };
         let text = |i: usize| match values.get(i) {
             Some(HostArg::Value(JsValue::String(s))) => s,
             _ => "null",
         };
         let url = text(1);
+        if crate::far::line().is_some() {
+            let Some(far) = self.far(whose) else { return JsValue::Undefined };
+            match what {
+                "used" => far.hear_of(index),
+                "items" => return far.items(index).map_or(JsValue::Undefined, JsValue::String),
+                "set" => far.change(index, Some(text(2)), Some(text(3)), url),
+                "delete" => far.change(index, Some(text(2)), None, url),
+                "clear" => far.change(index, None, None, url),
+                _ => {}
+            }
+            return JsValue::Undefined;
+        }
+        if what == "used" || self.areas[index].is_none() {
+            self.open(index, whose);
+        }
+        let Some(area) = &self.areas[index] else { return JsValue::Undefined };
         match what {
             "items" => return JsValue::String(area.items()),
             "set" => area.change(&self.ear, Some(text(2)), Some(text(3)), url),
@@ -259,8 +288,39 @@ impl WebStorage {
         JsValue::Undefined
     }
 
-    fn open(&mut self, index: usize, whose: impl FnOnce() -> Option<Whose>) {
-        if self.areas[index].is_some() {
+    fn far(&mut self, whose: impl FnOnce() -> Option<Whose>) -> Option<&mut FarAreas> {
+        if self.far.is_none() {
+            let engine = u32::try_from(self.ear.engine).unwrap_or(u32::MAX);
+            self.far = Some(FarAreas::new(whose()?.document?, engine, &self.ear));
+        }
+        self.far.as_mut()
+    }
+
+    /// For the browser: where changes are heard of.
+    pub fn ear(&self) -> &Arc<Ear> {
+        &self.ear
+    }
+
+    /// For the browser: whether an area is open.
+    pub fn has(&self, index: usize) -> bool {
+        self.areas.get(index).is_some_and(Option::is_some)
+    }
+
+    /// For the browser: the items of an area that is open, as a JSON array of pairs.
+    pub fn items(&self, index: usize) -> Option<String> {
+        self.areas.get(index)?.as_ref().map(|area| area.items())
+    }
+
+    /// For the browser: what script of another process has changed. Nothing if the area is
+    /// not open.
+    pub fn change(&self, index: usize, key: Option<&str>, value: Option<&str>, url: &str) {
+        if let Some(Some(area)) = self.areas.get(index) {
+            area.change(&self.ear, key, value, url);
+        }
+    }
+
+    pub fn open(&mut self, index: usize, whose: impl FnOnce() -> Option<Whose>) {
+        if self.areas.get(index).is_none_or(Option::is_some) {
             return;
         }
         let Some(w) = whose() else { return };
@@ -275,12 +335,18 @@ impl WebStorage {
     /// Hears of changes from now on, also if script never looks at the areas:
     /// it listens to `storage`.
     pub fn listen(&mut self, whose: impl Fn() -> Option<Whose>) {
+        if crate::far::line().is_some() {
+            if let Some(far) = self.far(whose) {
+                far.listen();
+            }
+            return;
+        }
         (0..2).for_each(|i| self.open(i, &whose));
     }
 
     /// Whether it hears of all changes.
     pub fn listens(&self) -> bool {
-        self.areas.iter().all(Option::is_some)
+        self.far.as_ref().map_or_else(|| self.areas.iter().all(Option::is_some), FarAreas::listens)
     }
 
     pub fn has_news(&self) -> bool {
@@ -289,6 +355,6 @@ impl WebStorage {
 
     /// What others have changed.
     pub fn news(&self) -> Vec<News> {
-        std::mem::take(&mut *lock(&self.ear.news))
+        self.ear.take()
     }
 }

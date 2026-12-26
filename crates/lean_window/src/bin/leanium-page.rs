@@ -96,6 +96,7 @@ fn read(mut from: Receiver, to: mpsc::Sender<Heard>, dialogs: Dialogs, requests:
     }
     dialogs.close();
     requests.close();
+    far::close();
     reads.close();
     // The bell of the page has a sender, too.
     let _ = to.send(Heard::End);
@@ -461,7 +462,7 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
             }
             // About a frame that is gone.
             Some((_, Down::Far(_))) => {}
-            Some((_, Down::Socket(_) | Down::Decoder(_) | Down::Decoded(_) | Down::Speaker(_))) => {}
+            Some((_, Down::Socket(_) | Down::Decoder(_) | Down::Decoded(_) | Down::Speaker(_) | Down::Kept(_) | Down::Note(_))) => {}
             None => {}
         }
         page.run(Instant::now());

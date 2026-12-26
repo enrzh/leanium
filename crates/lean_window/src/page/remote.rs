@@ -9,7 +9,7 @@
 //! the tab or of a frame in it (`lean_shell::security::Documents`). That includes the
 //! policies from its `<meta>` elements, once the page process has told of them;
 //! one that is taken over before that never does, see `lean_shell::security`.
-//! WebSockets, decoders and loudspeakers are in `help`.
+//! WebSockets, decoders, loudspeakers, cookies and storage are in `help`.
 //!
 //! Boxes that are fixed or stick are pictures of their own, see `pads`. What fills
 //! the screen is painted with the rows, so the page is scrolled to its top meanwhile.
@@ -156,16 +156,20 @@ fn window(v: Viewport) -> Window {
     Window { width: v.width, height: v.height, scale: v.device_pixel_ratio }
 }
 
-/// Reads what the page process says and wakes the thread of the page.
+/// Reads what the page process says and wakes the thread of the page. When nobody
+/// listens to it any more, it is still read to the end: what documents have written into
+/// their storage before counts.
 fn read(mut from: Receiver, to: Outlet<(u64, Up)>, mailbox: Arc<Mailbox>, mut help: Help) {
+    let mut to = Some(to);
     while let Ok(Some(envelope)) = from.next::<FromHelper<Up>>() {
         let size = envelope.size;
         match envelope.message {
             Sent::Own(message) => match help.take(envelope.about, message) {
                 Ok(None) => continue,
                 Ok(Some(message)) => {
-                    if !to.send(size, (envelope.about, message)) {
-                        return;
+                    if to.as_ref().is_none_or(|to| !to.send(size, (envelope.about, message))) {
+                        to = None;
+                        continue;
                     }
                 }
                 Err(why) => {
@@ -692,7 +696,7 @@ impl Remote<'_> {
             Up::Picture(_) => return Err("a picture that nobody asked for".into()),
             // Answered where they arrive.
             Up::Ask(_) | Up::Want(_) | Up::Saved(_) | Up::Meta(..) => {}
-            Up::Socket(_) | Up::Decoder(_) | Up::Decode(_) | Up::Speaker(_) => {}
+            Up::Socket(_) | Up::Decoder(_) | Up::Decode(_) | Up::Speaker(_) | Up::Keep(_) | Up::Query(_) => {}
             Up::Favor(favor) => {
                 if matches!(favor, Favor::Save { .. }) {
                     // The page has made these before, so the press is for one of them.
@@ -903,6 +907,7 @@ pub(super) fn show(
     dialogs: &Dialogs,
     post: &Post,
     fonts: &mut Fonts,
+    storage: TabStorage,
 ) -> Result<(), String> {
     let started = Instant::now();
     let judge = arrived.judge();
@@ -918,7 +923,7 @@ pub(super) fn show(
         *address = format!("{address}#{fragment}");
     }
     let url = address.clone();
-    let process = Process::start(shared.page_program.as_deref(), post.id as u32, mailbox, dialogs, Arc::new(Documents::new(judge)), Common::default())?;
+    let process = Process::start(shared.page_program.as_deref(), post.id as u32, mailbox, dialogs, Arc::new(Documents::new(judge)), Common::of_tab(storage))?;
     let far = far::Far::new(shared.page_program.as_deref(), post.id as u32, dialogs, &process, shared.dark.load(Ordering::Acquire), shared.session.load.load_images);
     let length = u32::try_from(whole.bytes.len()).map_err(told)?;
     process.send(0, Down::Open(Open {

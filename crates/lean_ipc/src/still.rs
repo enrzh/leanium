@@ -28,12 +28,13 @@ use crate::pad::{self, Pad};
 use crate::rest;
 use crate::scene::News;
 use crate::socket::{SocketAct, SocketNews};
+use crate::store::{Keep, Kept, Note, Query};
 use crate::want::{Got, Meta, Want, MAX_GOT, MAX_META, MAX_PIECE, MAX_REASON, MAX_WANT};
 use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 22;
+pub const BUILD: u64 = 24;
 /// Longest piece of a document.
 pub const MAX_DATA: usize = 64 << 10;
 /// Longest document of a page, as long as one that is shown in the browser itself.
@@ -83,6 +84,11 @@ const META: u16 = FIRST_OWN + 56;
 const FAR: u16 = FIRST_OWN + 57;
 const FAR_BULK: u16 = FIRST_OWN + 58;
 const REST: u16 = FIRST_OWN + 60;
+// See `store`.
+const KEEP: u16 = FIRST_OWN + 61;
+const QUERY: u16 = FIRST_OWN + 62;
+const KEPT: u16 = FIRST_OWN + 61;
+const NOTE: u16 = FIRST_OWN + 62;
 
 // What the browser does for a page aside from showing it, both ways the same:
 // 64 to 95, and from 96 the numbers of `media` as they are.
@@ -202,6 +208,11 @@ pub enum Down {
     Far(Word),
     /// Nobody looks at the page, see [`crate::rest`].
     Rest(rest::Order),
+
+    /// Of what documents keep, see [`crate::store`].
+    Kept(Kept),
+    /// The same, urgent.
+    Note(Note),
 }
 
 impl Message for Down {
@@ -227,6 +238,8 @@ impl Message for Down {
             Down::Speaker(_) => SPEAKER,
             Down::Far(word) => if word.is_bulk() { FAR_BULK } else { FAR },
             Down::Rest(_) => REST,
+            Down::Kept(_) => KEPT,
+            Down::Note(_) => NOTE,
         }
     }
 
@@ -271,6 +284,8 @@ impl Message for Down {
             Down::Speaker(news) => news.write(to),
             Down::Far(word) => word.write(to),
             Down::Rest(order) => order.write(to),
+            Down::Kept(kept) => kept.write(to),
+            Down::Note(note) => note.write(to),
         }
     }
 
@@ -296,6 +311,8 @@ impl Message for Down {
             FAR => Some(Word::URGENT),
             FAR_BULK => Some(Word::BULK),
             REST => Some(Rule::urgent(rest::MAX)),
+            KEPT => Some(Rule::bulk(Kept::MAX)),
+            NOTE => Some(Rule::urgent(Note::MAX)),
             _ if MEDIA.contains(&kind) => media::News::rule(kind),
             _ => None,
         }
@@ -338,6 +355,8 @@ impl Message for Down {
             FAR => Word::read(from).map(Down::Far),
             FAR_BULK => Word::read_bulk(from).map(Down::Far),
             REST => rest::Order::read(from).map(Down::Rest),
+            KEPT => Kept::read(from).map(Down::Kept),
+            NOTE => Note::read(from).map(Down::Note),
             _ if MEDIA.contains(&kind) => media::News::read(kind, from).map(Down::Decoded),
             _ => Err(Fault::Kind(kind)),
         }
@@ -402,6 +421,12 @@ pub enum Up {
     Far(Word),
     /// The page has stopped, or could go; see [`crate::rest`].
     Rest(rest::Reply),
+
+    /// Of what documents keep, see [`crate::store`]; `about` is a number of the page
+    /// process if there is an answer.
+    Keep(Keep),
+    /// To a database.
+    Query(Query),
 }
 
 impl Message for Up {
@@ -423,6 +448,8 @@ impl Message for Up {
             Up::Speaker(_) => SPEAKER,
             Up::Far(word) => if word.is_bulk() { FAR_BULK } else { FAR },
             Up::Rest(_) => REST,
+            Up::Keep(_) => KEEP,
+            Up::Query(_) => QUERY,
         }
     }
 
@@ -457,6 +484,8 @@ impl Message for Up {
             Up::Speaker(act) => act.write(to),
             Up::Far(word) => word.write(to),
             Up::Rest(reply) => reply.write(to),
+            Up::Keep(keep) => keep.write(to),
+            Up::Query(query) => query.write(to),
             Up::Picture(news) => news.write(to),
         }
     }
@@ -479,6 +508,9 @@ impl Message for Up {
             FAR => Some(Word::URGENT),
             FAR_BULK => Some(Word::BULK),
             REST => Some(Rule::urgent(rest::MAX)),
+            // In one lane with `Tell`: a page may write something and go.
+            KEEP => Some(Rule::urgent(Keep::MAX)),
+            QUERY => Some(Rule::bulk(Query::MAX)),
             _ if MEDIA.contains(&kind) => media::Order::rule(kind),
             // Not a change: there are no looks here.
             65..=67 => News::rule(kind),
@@ -512,6 +544,8 @@ impl Message for Up {
             FAR => Word::read(from).map(Up::Far),
             FAR_BULK => Word::read_bulk(from).map(Up::Far),
             REST => rest::Reply::read(from).map(Up::Rest),
+            KEEP => Keep::read(from).map(Up::Keep),
+            QUERY => Query::read(from).map(Up::Query),
             _ if MEDIA.contains(&kind) => media::Order::read(kind, from).map(Up::Decode),
             65..=67 => News::read(kind, from).map(Up::Picture),
             _ => Err(Fault::Kind(kind)),

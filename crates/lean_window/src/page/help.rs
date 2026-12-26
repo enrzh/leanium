@@ -1,7 +1,8 @@
 //! What the browser does for a page in a process of its own that has no network,
 //! may start no other process and reaches no device, see `lean_shell::far`:
-//! WebSockets, decoders and loudspeakers. All of it is taken in by the thread
-//! that reads from the page process, and none of it makes that thread wait.
+//! WebSockets, decoders, loudspeakers, and what documents keep. All of it is taken in
+//! by the thread that reads from the page process, and none of it makes that thread wait,
+//! except for the process itself, if that does not read answers about storage.
 //!
 //! So are the policies that a document sets with `<meta>`: a socket that it opens
 //! after that is judged by them, as are the requests that are made after it.
@@ -10,8 +11,9 @@ use std::sync::Arc;
 
 use lean_ipc::still::{Down, Up};
 use lean_net::WsBudget;
-use lean_shell::far::{Decoders, Share, Speakers, Taken, MAX_SPEAKERS};
+use lean_shell::far::{Decoders, Keeper, Share, Speakers, Taken, MAX_SPEAKERS};
 use lean_shell::security::Documents;
+use lean_shell::TabStorage;
 
 use super::sockets::{Sockets, MAX_SOCKETS};
 
@@ -25,6 +27,8 @@ pub(super) struct Common {
     budget: Arc<WsBudget>,
     /// Bytes of answers, and of documents, that no process has taken yet.
     answers: Share,
+    /// The `sessionStorage` of the tab.
+    storage: TabStorage,
 }
 
 /// Most of those. All requests at once could have four times as much.
@@ -33,11 +37,16 @@ const MAX_ANSWERS: usize = 256 << 20;
 impl Default for Common {
     fn default() -> Common {
         let (sockets, speakers) = (Share::new(MAX_SOCKETS), Share::new(MAX_SPEAKERS));
-        Common { sockets, speakers, budget: Arc::default(), answers: Share::new(MAX_ANSWERS) }
+        Common { sockets, speakers, budget: Arc::default(), answers: Share::new(MAX_ANSWERS), storage: TabStorage::default() }
     }
 }
 
 impl Common {
+    /// For a page in the tab with this `sessionStorage`.
+    pub fn of_tab(storage: TabStorage) -> Common {
+        Common { storage, ..Common::default() }
+    }
+
     /// Room for an answer of so many bytes until it is sent, `None` if too much waits
     /// already.
     pub fn carry(&self, bytes: usize) -> Option<Taken> {
@@ -52,6 +61,7 @@ impl Common {
             speakers: self.speakers.for_frames(),
             budget: Arc::new(WsBudget::for_frames()),
             answers: self.answers.for_frames(),
+            storage: self.storage.clone(),
         }
     }
 }
@@ -61,6 +71,7 @@ pub(super) struct Help {
     sockets: Sockets,
     decoders: Decoders,
     speakers: Speakers,
+    keeper: Keeper,
 }
 
 impl Help {
@@ -68,7 +79,8 @@ impl Help {
     /// room; it returns `false` if that is gone.
     pub fn new(documents: Arc<Documents>, common: Common, tell: impl Fn(u64, Down) -> bool + Clone + Send + Sync + 'static) -> Help {
         let sockets = Sockets::new(documents.clone(), common.sockets, common.budget, tell.clone());
-        Help { documents, sockets, decoders: Decoders::new(tell.clone()), speakers: Speakers::new(common.speakers, tell) }
+        let keeper = Keeper::new(documents.clone(), common.storage, tell.clone());
+        Help { documents, sockets, decoders: Decoders::new(tell.clone()), speakers: Speakers::new(common.speakers, tell), keeper }
     }
 
     /// Does what is for here; anything else is returned. After an error the page
@@ -80,6 +92,7 @@ impl Help {
             Up::Decoder(act) => self.decoders.act(about, act)?,
             Up::Decode(order) => self.decoders.order(about, order)?,
             Up::Speaker(act) => self.speakers.act(about, act)?,
+            Up::Keep(keep) => self.keeper.take(about, keep)?,
             other => return Ok(Some(other)),
         }
         Ok(None)

@@ -19,6 +19,7 @@ use super::fetch::{is_javascript, Credentials, Destination, RequestMode, Subreso
 use super::origin::ReferrerPolicy;
 use super::origin::Origin;
 use super::page::{request_nonce, PageSecurity};
+use super::document_of;
 use super::violation;
 
 /// Carries the number of a request of script to where it is sent. Not a name
@@ -66,6 +67,9 @@ impl ScriptContext {
     /// Opaque origins have none.
     pub fn cookie(&self, url: &str) -> Option<String> {
         let Some(url) = self.cookie_url(url) else { return Some(String::new()) };
+        if let Some(document) = document_of(&self.security) {
+            return Some(crate::far::keep::cookie(document, url.as_str()).unwrap_or_default());
+        }
         let jar = self.cookies.as_ref()?;
         let cookies = match self.security.partition() {
             Some(third) => jar.cookies_for_script_in(&url, CookieContext::CrossSiteSubresource, &third.cookies),
@@ -75,6 +79,12 @@ impl ScriptContext {
     }
 
     pub fn set_cookie(&self, url: &str, cookie: &str) {
+        if let Some(document) = document_of(&self.security) {
+            if let Some(url) = self.cookie_url(url) {
+                crate::far::keep::set_cookie(document, url.as_str(), cookie);
+            }
+            return;
+        }
         if let (Some(jar), Some(url)) = (&self.cookies, self.cookie_url(url)) {
             match self.security.partition() {
                 Some(third) => jar.set_from_script_in(&url, cookie, CookieContext::CrossSiteSubresource, &third.cookies),
