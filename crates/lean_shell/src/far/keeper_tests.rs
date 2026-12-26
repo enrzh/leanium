@@ -103,6 +103,36 @@ fn a_copy_of_cookies_is_called_old_once() {
     assert!(next.number > number && next.text == "x=1; y=1", "{next:?}");
 }
 
+/// Whenever the change comes: once it is made, a copy without it is called old.
+#[test]
+fn a_change_while_cookies_are_read_is_not_missed() {
+    let client = client();
+    let jar = client.profile().cookie_jar();
+    for host in ["https://a.test/", "https://a.test./"] {
+        let at = Url::parse(host).unwrap();
+        let newest = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (to, said) = mpsc::channel();
+        let (to, theirs) = (Mutex::new(to), newest.clone());
+        let tell = move |about, message| match message {
+            Down::Note(Note::Stale(number)) => theirs.fetch_max(number, Ordering::AcqRel) < number,
+            other => lock(&to).send((about, other)).is_ok(),
+        };
+        let mut keeper = Keeper::new(Arc::new(Documents::new(judge(&client, host, &[]))), TabStorage::default(), tell);
+        for round in 0..500 {
+            let (jar, at) = (jar.clone(), at.clone());
+            // Two answers at the same time as the question of the script.
+            let answers = ["a", "b"].map(|name| {
+                let (jar, at) = (jar.clone(), at.clone());
+                std::thread::spawn(move || jar.set_from_script(&at, &format!("{name}={round}")))
+            });
+            let copy = cookies(&mut keeper, &said, FIRST, host).unwrap();
+            assert!(answers.into_iter().all(|a| a.join().unwrap()));
+            let is_old = copy.number < newest.load(Ordering::Acquire);
+            assert!(is_old || Some(copy.text) == jar.cookies_for_script(&at), "{round}");
+        }
+    }
+}
+
 /// A frame of another site has cookies and storage for the site of the page only.
 #[test]
 fn a_far_frame_has_its_own_partition() {

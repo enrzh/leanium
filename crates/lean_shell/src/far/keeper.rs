@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Bound::{Excluded, Unbounded};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 
 use lean_ipc::still::Down;
@@ -102,22 +102,30 @@ impl Drop for Ringer {
     }
 }
 
+/// What is known of the cookies that the process has.
+struct Known {
+    /// How often they have changed.
+    number: u64,
+    /// The process has some, and has not been told that they are old.
+    is_new: bool,
+}
+
 /// Hears of the cookies of the sites that documents of the process are of.
 struct Watch {
     sites: Mutex<BTreeSet<String>>,
-    /// How often they have changed.
-    number: AtomicU64,
-    /// The process has a copy, and has not been told that it is old.
-    armed: AtomicBool,
+    known: Mutex<Known>,
     tell: Tell,
 }
 
 impl CookieWatch for Watch {
     fn changed(&self, site: Option<&str>) {
         if site.is_none_or(|site| lock(&self.sites).contains(site)) {
-            let number = self.number.fetch_add(1, Ordering::AcqRel) + 1;
-            if self.armed.swap(false, Ordering::AcqRel) {
-                (self.tell)(0, Down::Note(Note::Stale(number)));
+            // Until it is said: someone else who changes them may not pass on an answer before
+            // that. It is urgent, so it does not wait.
+            let known = &mut *lock(&self.known);
+            known.number += 1;
+            if std::mem::take(&mut known.is_new) {
+                (self.tell)(0, Down::Note(Note::Stale(known.number)));
             }
         }
     }
@@ -157,7 +165,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The registrable domain of the origin of a document, or its host if there is none.
 fn site(judge: &Judge) -> Option<String> {
     let origin = Url::parse(&judge.origin()).ok()?;
-    let host = origin.host_str()?.trim_matches(['[', ']']);
+    // As the jar names it.
+    let host = origin.host_str()?.trim_matches(['[', ']']).trim_end_matches('.');
     Some(registrable_domain(host).unwrap_or(host).to_owned())
 }
 
@@ -216,9 +225,13 @@ impl Keeper {
             Keep::Cookie { document, url } => {
                 let cookies = self.documents.get(document).map(|judge| {
                     let (jar, watch) = self.cookies(&judge);
-                    // In this order: whatever changes from here on is told.
-                    watch.armed.store(true, Ordering::Release);
-                    let number = watch.number.load(Ordering::Acquire);
+                    // Both at once, and before the text is read: whatever is not in that
+                    // changes from here on, and is told.
+                    let number = {
+                        let known = &mut *lock(&watch.known);
+                        known.is_new = true;
+                        known.number
+                    };
                     let text = of_script(&judge, jar).cookie(&url).unwrap_or_default();
                     Cookies { number, text }
                 });
@@ -328,7 +341,7 @@ impl Keeper {
         let tell = &self.tell;
         let made = self.cookies.get_or_insert_with(|| {
             let jar = judge.client.profile().cookie_jar();
-            let watch = Arc::new(Watch { sites: Mutex::default(), number: AtomicU64::new(1), armed: AtomicBool::new(false), tell: tell.clone() });
+            let watch = Arc::new(Watch { sites: Mutex::default(), known: Mutex::new(Known { number: 1, is_new: false }), tell: tell.clone() });
             let weak = Arc::downgrade(&watch);
             jar.watch(weak);
             (jar, watch)
