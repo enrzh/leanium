@@ -2,7 +2,7 @@
 //! gives it to the loudspeaker. There is none before a context runs for the first time; it
 //! waits without waking up while the context is suspended, or silent with nothing planned.
 
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -181,11 +181,11 @@ fn render(words: &Receiver<Word>, engine: &mut Engine, frames: u64, ear: &Ear) {
     let mut out: Vec<Vec<f32>> = Vec::new();
     let mut left = usize::try_from(frames).unwrap_or(0);
     while left > 0 {
-        // Nobody waits for it any more.
-        if matches!(words.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)) {
-            return;
-        }
         for _ in 0..256.min(left.div_ceil(BLOCK)) {
+            // Nobody waits for it any more. A single block may take long already.
+            if matches!(words.try_recv(), Err(TryRecvError::Disconnected)) {
+                return;
+            }
             let channels = engine.run();
             out.resize_with(channels.len(), Vec::new);
             let count = left.min(BLOCK);
@@ -227,6 +227,17 @@ mod tests {
         fn played(&self) -> u64 {
             self.0
         }
+    }
+
+    #[test]
+    fn computing_ends_with_whoever_wants_it() {
+        let ((to, words), (say, heard)) = (channel(), channel());
+        let mut engine = Engine::new(44_100.0, Arc::default());
+        engine.obey(Order::Node { id: 0, kind: kind::DESTINATION, extra: Extra { outputs: 1, ..Extra::default() }, params: Vec::new() });
+        let ear: Ear = Box::new(move |_| say.send(()).unwrap());
+        drop(to);
+        render(&words, &mut engine, 1 << 40, &ear);
+        assert_eq!((engine.frame, heard.try_recv().is_err()), (0, true));
     }
 
     #[test]
