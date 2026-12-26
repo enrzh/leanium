@@ -93,6 +93,7 @@ impl Bench {
         }
     }
 
+    #[track_caller]
     fn until(&mut self, what: &str, mut done: impl FnMut(&mut Bench) -> bool) {
         let start = Instant::now();
         while !done(self) {
@@ -108,6 +109,7 @@ impl Bench {
         }
     }
 
+    #[track_caller]
     fn titled(&mut self, title: &str) {
         self.until(title, |t| t.b.title() == title);
     }
@@ -800,8 +802,10 @@ fn a_far_frame_fills_the_screen_if_all_around_let_it() {
     t.colored((500, 300), 0x00_aa00);
     t.key("Escape");
     t.titled("left");
-    // The frames are where they were.
+    // The frames are where they were, also those in the frame, whose process hears it last.
     t.colored((500, 300), 0xff_ffff);
+    t.colored((10, 290), 0xff_0000);
+    t.colored((10, 310), 0x00_aa00);
     t.click(100.0, 315.0);
     t.titled("refused");
     assert!(t.b.fullscreen().is_none());
