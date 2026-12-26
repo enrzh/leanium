@@ -39,6 +39,7 @@ use lean_shell::session::{
 };
 use lean_shell::dialogs::{Answer, Dialogs, Question};
 use lean_shell::download::Offer;
+use lean_shell::security::{Permission, PermissionAsk};
 use lean_shell::{relieve, TabStorage, Viewport};
 
 use crate::fixed;
@@ -114,6 +115,8 @@ pub struct Shared {
     pub reduces_motion: AtomicBool,
     /// The system is in dark mode at the moment.
     pub dark: AtomicBool,
+    /// There is a way to show notifications.
+    pub notifies: bool,
     /// Pages of `http` and `https` get a process of their own, see `remote`.
     pub page_processes: bool,
     /// The program for them, if it is not next to this one.
@@ -488,6 +491,8 @@ fn run(
     if cancel.is_cancelled() {
         return;
     }
+    let asks_as = arrived.judge().asks_as(&PermissionAsk::Notifications);
+    arrived.set_notifications(asks_as.map_or(Permission::Denied, |origin| shared.notifications(&origin)));
     // A page that script has made goes where that of its maker would.
     let address = if to.url.starts_with("blob:") { arrived.judge().url().to_owned() } else { to.url.clone() };
     if shared.page_processes && !failed && remote::wants(&address) {

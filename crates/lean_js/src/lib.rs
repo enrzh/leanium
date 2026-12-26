@@ -153,7 +153,7 @@ pub use host::UserState;
 pub use host::{
     ClipArea, ConsoleHost, ContentCheck, ContentKind, DialogKind, PolicyViolation, TrustedTypes, DomView, ElementLayout, FetchCache,
     HostArg, FetchCredentials, FetchMode, FetchOptions, FetchRedirect, FetchRequest, FetchResponse,
-    FetchWorker, JsHost, LogLevel, NavigationKind, NavigationRequest, ResponseInfo, ResponseKind,
+    FetchWorker, JsHost, LogLevel, NavigationKind, NavigationRequest, Permission, PermissionAsk, ResponseInfo, ResponseKind,
     ScrollAlign, ScrollBehavior, ScrollBox, ScrollIntoView, WriteOutcome,
 };
 pub use limits::JsLimits;

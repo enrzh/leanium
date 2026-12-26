@@ -1,0 +1,61 @@
+//! Which documents may ask the user for something: to read the clipboard, or to show
+//! notifications. Whether they get it is up to the browser, which asks him.
+//!
+//! Only the document of a tab may ask, not one in a frame, and only one whose origin says
+//! whom the user would trust: `https`, or this machine.
+
+pub use lean_js::{Permission, PermissionAsk};
+
+use super::{Judge, PageSecurity};
+
+/// What a page would like to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WantsPermission {
+    /// To answer it with [`Command::Permission`](crate::session::Command::Permission).
+    pub number: u32,
+    /// The origin of the page, as the browser knows it.
+    pub origin: String,
+    /// What.
+    pub ask: PermissionAsk,
+}
+
+impl PageSecurity {
+    /// The origin by which the document may ask for this, if it may.
+    pub(crate) fn asks_as(&self, ask: &PermissionAsk) -> Option<String> {
+        let reads = matches!(ask, PermissionAsk::ReadClipboard);
+        let url = lean_style::Url::parse(&self.origin().to_string()).ok()?;
+        let web = matches!(url.scheme(), "http" | "https") && super::is_trustworthy(&url);
+        (web && (!reads || self.allows_clipboard())).then(|| self.origin().to_string())
+    }
+}
+
+impl Judge {
+    /// The origin by which the document may ask the user for this, if it may. It has to be
+    /// that of the tab.
+    pub fn asks_as(&self, ask: &PermissionAsk) -> Option<String> {
+        self.security.asks_as(ask)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_page_with_a_name_may_ask() {
+        let of = |url: &str, headers: &[(&str, &str)]| {
+            let headers: Vec<(String, String)> = headers.iter().map(|h| (h.0.to_owned(), h.1.to_owned())).collect();
+            let page = PageSecurity::new(&lean_style::Url::parse(url).unwrap(), &headers, None);
+            (page.asks_as(&PermissionAsk::ReadClipboard).is_some(), page.asks_as(&PermissionAsk::Notifications).is_some())
+        };
+        for url in ["https://a.test/x", "http://127.0.0.1:8080/", "http://a.localhost/"] {
+            assert_eq!(of(url, &[]), (true, true), "{url}");
+        }
+        for url in ["http://a.test/", "data:text/html,x", "file:///x", "about:blank"] {
+            assert_eq!(of(url, &[]), (false, false), "{url}");
+        }
+        assert_eq!(of("https://a.test/", &[("Content-Security-Policy", "sandbox allow-scripts")]), (false, false));
+        assert_eq!(of("https://a.test/", &[("Permissions-Policy", "fullscreen=(), clipboard-read=()")]), (false, true));
+        assert_eq!(of("https://a.test/", &[("Permissions-Policy", "clipboard-read=(self)")]), (true, true));
+    }
+}

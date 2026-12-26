@@ -77,6 +77,16 @@ impl Arrived {
         crate::security::Judge { security: self.security.clone(), client: self.client.clone() }
     }
 
+    /// Whether the page may show notifications: what the browser knows of its origin.
+    pub fn set_notifications(&mut self, may: lean_js::Permission) {
+        self.options.notifications = may;
+    }
+
+    /// The same, as it was said.
+    pub fn notifications(&self) -> lean_js::Permission {
+        self.options.notifications
+    }
+
     /// Waits for all of the body, up to `max` bytes. For a thread that may
     /// wait.
     pub fn into_whole(mut self, max: usize) -> Result<Whole, String> {

@@ -28,7 +28,7 @@ use lean_paint::{Color, DecodedImages, DeviceRect, DisplayList, RasterAssets, Ra
 use lean_shell::bars::Bar;
 use lean_shell::dialogs::{Answer, Dialogs};
 use lean_shell::far;
-use lean_shell::security::Judge;
+use lean_shell::security::{Judge, Permission};
 use lean_shell::session::{screen_told, Arrived, Cancel, Command, FullscreenAnswer, PageSession, SessionOptions, Update, Whole};
 use lean_shell::Viewport;
 use lean_window::far_page::{cover, Rooms};
@@ -307,6 +307,11 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
     options.load.viewport = viewport(window);
     options.load.load_images = open.images;
     options.dark = open.dark;
+    options.notifications = match open.notifications {
+        1 => Permission::Ask,
+        2 => Permission::Granted,
+        _ => Permission::Denied,
+    };
     options.load.dialogs = dialogs;
     // Without a profile; behind the fence it reaches nothing but `data:` URLs.
     // What is on the web it asks the browser for.

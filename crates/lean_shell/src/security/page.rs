@@ -12,7 +12,7 @@ use super::ahead::Ahead;
 use super::csp::{CspSubject, CspUse, Policy};
 use super::fetch::{Destination, Preflights, SubresourceRequest};
 use super::frame::Framing;
-use super::fullscreen::Fullscreen;
+use super::fullscreen::{keeps, Fullscreen};
 use super::navigate::{Confinement, FormRules, Initiator};
 use super::origin::{Origin, ReferrerPolicy};
 use super::script::ScriptTables;
@@ -44,6 +44,8 @@ pub struct PageSecurity {
     /// The sandbox of the tab, which is among the policies too.
     pub(super) tab: Confinement,
     pub(super) fullscreen: Fullscreen,
+    /// Its headers let it read the clipboard, if the user does.
+    clipboard: bool,
     /// `content` of the `<meta>` policies already in `policies`.
     pub(super) seen_meta: Vec<String>,
     /// In the process of a page: the number by which the browser knows the
@@ -116,6 +118,7 @@ impl PageSecurity {
         PageSecurity {
             url: url.clone(),
             fullscreen: Fullscreen::new(&origin, headers),
+            clipboard: keeps("clipboard-read", &origin, headers),
             origin,
             policies,
             referrer_policy,
@@ -162,6 +165,11 @@ impl PageSecurity {
     /// Whether elements of the document may fill the screen.
     pub(crate) fn allows_fullscreen(&self) -> bool {
         self.fullscreen.allowed
+    }
+
+    /// Whether the headers of the document let it ask for the clipboard.
+    pub(super) fn allows_clipboard(&self) -> bool {
+        self.clipboard
     }
 
     /// What to call the document in front of the user: its host as it is on the

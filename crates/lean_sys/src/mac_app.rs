@@ -113,7 +113,7 @@ fn shortcut_of(tag: isize) -> Option<AppEvent> {
     })
 }
 
-fn string(text: &str) -> Retained<AnyObject> {
+pub(crate) fn string(text: &str) -> Retained<AnyObject> {
     // SAFETY: `NSString` copies that many bytes of UTF-8 from a live `str`.
     unsafe {
         let empty: Allocated<AnyObject> = msg_send![class!(NSString), alloc];
@@ -122,7 +122,7 @@ fn string(text: &str) -> Retained<AnyObject> {
 }
 
 /// The text of an `NSString` that is not too long to be a URL.
-fn text_of(string: &AnyObject) -> Option<String> {
+pub(crate) fn text_of(string: &AnyObject) -> Option<String> {
     // SAFETY: an `NSString`; `UTF8String` is terminated by a zero and lives at
     // least as long as the autorelease pool around the caller.
     unsafe {

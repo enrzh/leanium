@@ -59,16 +59,7 @@ pub(super) struct Fullscreen {
 impl Fullscreen {
     /// For a document of this origin with these headers.
     pub fn new(own: &Origin, headers: &[(String, String)]) -> Fullscreen {
-        let values = headers.iter().filter(|h| h.0.eq_ignore_ascii_case("permissions-policy"));
-        let members = values.flat_map(|h| split(&h.1, ','));
-        let lists: Vec<List> = members
-            .filter_map(|m| {
-                let (name, value) = m.split_once('=').unwrap_or((m, ""));
-                // Parameters may follow, which mean nothing here.
-                let name = name.split(';').next().unwrap_or("").trim();
-                (name == FEATURE).then(|| header_list(value.trim(), own))
-            })
-            .collect();
+        let lists = header_lists(FEATURE, own, headers);
         Fullscreen { allowed: lists.iter().all(|l| l.has(own)), lists }
     }
 
@@ -86,6 +77,25 @@ impl Fullscreen {
         };
         self.allowed = around.allowed && around.admits(own) && self.admits(own) && let_in;
     }
+}
+
+/// What the headers of a document of the origin `own` say about a feature.
+fn header_lists(feature: &str, own: &Origin, headers: &[(String, String)]) -> Vec<List> {
+    let values = headers.iter().filter(|h| h.0.eq_ignore_ascii_case("permissions-policy"));
+    let members = values.flat_map(|h| split(&h.1, ','));
+    members
+        .filter_map(|m| {
+            let (name, value) = m.split_once('=').unwrap_or((m, ""));
+            // Parameters may follow, which mean nothing here.
+            let name = name.split(';').next().unwrap_or("").trim();
+            (name == feature).then(|| header_list(value.trim(), own))
+        })
+        .collect()
+}
+
+/// Whether the headers of a document leave it a feature that is its own without them.
+pub(super) fn keeps(feature: &str, own: &Origin, headers: &[(String, String)]) -> bool {
+    header_lists(feature, own, headers).iter().all(|l| l.has(own))
 }
 
 /// `*`, `self`, `"https://a.test"`, or several of these in parentheses.

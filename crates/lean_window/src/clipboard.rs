@@ -1,6 +1,8 @@
 //! The clipboard, through the tools that macOS ships. Elsewhere it is only
 //! shared inside the process; a system clipboard there needs a dependency.
 
+use std::sync::Arc;
+
 #[cfg(target_os = "macos")]
 mod imp {
     use std::io::Write;
@@ -39,6 +41,29 @@ mod imp {
 
     pub fn read() -> String {
         TEXT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+/// What a page may get or the menu may put on the clipboard beyond text that the user copies:
+/// tests have one of their own.
+#[derive(Clone)]
+pub struct Pasteboard {
+    /// The text on it.
+    pub text: Arc<dyn Fn() -> String + Send + Sync>,
+    /// Puts a PNG file on it. Called by the thread of the window. False if that failed.
+    pub put_picture: Arc<dyn Fn(&[u8]) -> bool + Send + Sync>,
+}
+
+impl std::fmt::Debug for Pasteboard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Pasteboard")
+    }
+}
+
+impl Pasteboard {
+    /// That of the system.
+    pub fn of_system() -> Pasteboard {
+        Pasteboard { text: Arc::new(read), put_picture: Arc::new(lean_sys::copy_png) }
     }
 }
 

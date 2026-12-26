@@ -1,0 +1,329 @@
+//! What a page may do only if the user says so, with and without page processes. The
+//! clipboard and the notifications are those of the test, not of the user.
+#![cfg(target_os = "macos")]
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use lean_net::{OnLocked, Profile, ProfileOptions};
+use lean_window::input::{parse_key, Key, Mods};
+use lean_window::ui::HEIGHT;
+use lean_window::{Answer, Browser, Notifier, Options, Pasteboard};
+
+const SIZE: (u32, u32) = (700, 300);
+
+const LOGIN: &str = "<!doctype html><title>login</title><style>*{margin:0;border:0;padding:0}input,button{display:block;width:200px;height:50px}</style>
+<form action=/in method=post><input name=u value=me><input id=p name=p type=password><button>go</button></form><button id=c>clipboard</button>
+<script>c.onclick = () => navigator.clipboard.readText();</script>";
+
+const PAGE: &str = "<!doctype html><title>-</title><style>*{margin:0;border:0}button{display:block;width:200px;height:50px}</style>
+<button id=c>clipboard</button><button id=n>notifications</button><button id=s>show</button><button id=t>late</button>
+<script>
+let count = 0;
+const say = (what) => document.title = `${++count} ${what}`;
+const read = () => navigator.clipboard.readText().then(say, (e) => say(e.name));
+c.onclick = read;
+n.onclick = () => Notification.requestPermission().then(say);
+s.onclick = () => { const it = new Notification('title', { body: 'text' }); it.onshow = it.onerror = (e) => say(e.type); };
+if (location.pathname === '/early') read();
+</script>";
+
+/// Where the buttons are.
+const CLIPBOARD: f32 = 25.0;
+const NOTIFICATIONS: f32 = 75.0;
+const SHOW: f32 = 125.0;
+
+fn serve() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let (mut got, mut chunk) = (Vec::new(), [0u8; 2048]);
+            loop {
+                let text = String::from_utf8_lossy(&got).into_owned();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let length = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:")?.trim().parse().ok());
+                    if body.len() >= length.unwrap_or(0) {
+                        break;
+                    }
+                }
+                match stream.read(&mut chunk) {
+                    Ok(n) if n > 0 => got.extend_from_slice(&chunk[..n]),
+                    _ => break,
+                }
+            }
+            let body = if got.starts_with(b"GET /login ") { LOGIN } else { PAGE };
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    at
+}
+
+struct Bench {
+    b: Browser,
+    pixels: Vec<u32>,
+    wake: Receiver<()>,
+    shown: Arc<Mutex<Vec<String>>>,
+}
+
+impl Bench {
+    fn new(page_processes: bool, profile: Option<Profile>) -> Bench {
+        let (tx, wake) = channel();
+        let waker = Arc::new(move || {
+            let _ = tx.send(());
+        });
+        let shown = Arc::new(Mutex::new(Vec::new()));
+        let theirs = shown.clone();
+        let show = move |origin: &str, title: &str, body: &str| theirs.lock().unwrap().push(format!("{origin} {title} {body}"));
+        let options = Options {
+            page_processes,
+            page_program: page_processes.then(|| env!("CARGO_BIN_EXE_leanium-page").into()),
+            pasteboard: Some(Pasteboard { text: Arc::new(|| "copied".into()), put_picture: Arc::new(|_| false) }),
+            notifier: Some(Notifier(Arc::new(show))),
+            profile,
+            ..Options::default()
+        };
+        Bench { b: Browser::new(options, SIZE, 1.0, waker), pixels: vec![0; (SIZE.0 * SIZE.1) as usize], wake, shown }
+    }
+
+    fn step(&mut self) {
+        let _ = self.wake.recv_timeout(Duration::from_millis(5));
+        self.b.update(Instant::now());
+        if self.b.needs_frame() {
+            self.b.draw(&mut self.pixels, Instant::now());
+        }
+    }
+
+    fn until(&mut self, what: &str, mut done: impl FnMut(&mut Bench) -> bool) {
+        let start = Instant::now();
+        while !done(self) {
+            assert!(start.elapsed() < Duration::from_secs(20), "waiting for: {what}; {:?}, {:?}", self.b.title(), self.b.permission_question());
+            self.step();
+        }
+    }
+
+    fn titled(&mut self, title: &str) {
+        self.until(title, |t| t.b.title() == title);
+    }
+
+    fn open(&mut self, url: &str) {
+        self.b.navigate(url, Instant::now());
+        self.step();
+        self.until("the page", |t| t.b.complete() && !t.b.loading() && t.b.url() == url);
+    }
+
+    fn press(&mut self, x: f32, y: f32) {
+        self.b.pointer_moved(x, y);
+        self.b.pointer_pressed(Mods::default(), Instant::now());
+        self.b.pointer_released(false, Instant::now());
+    }
+
+    /// Clicks a button of the page.
+    fn click(&mut self, y: f32) {
+        self.press(20.0, y + HEIGHT);
+    }
+
+    fn asked(&mut self, question: &str) {
+        self.until(question, |t| t.b.permission_question().as_deref() == Some(question));
+    }
+
+    /// Clicks in the bar of the window until that counts: what has just come up does not.
+    fn answer(&mut self, allow: bool) {
+        let start = Instant::now();
+        while self.b.permission_question().is_some() {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            // In the middle of the button.
+            self.press(SIZE.0 as f32 - if allow { 111.0 } else { 43.0 }, HEIGHT - 20.0);
+            self.step();
+        }
+        assert!(start.elapsed() > Duration::from_millis(300), "it was answered before anyone could read it");
+    }
+}
+
+#[test]
+fn a_page_reads_the_clipboard_only_if_the_user_lets_it() {
+    for page_processes in [false, true] {
+        let at = serve();
+        let mut t = Bench::new(page_processes, None);
+        t.open(&format!("{at}/early"));
+        t.titled("1 NotAllowedError");
+        assert_eq!(t.b.permission_question(), None);
+        t.click(CLIPBOARD);
+        t.asked(&format!("{at} wants to read the clipboard"));
+        t.answer(true);
+        t.titled("2 copied");
+        // Not again, but only after a click.
+        t.click(CLIPBOARD);
+        t.titled("3 copied");
+        assert_eq!(t.b.permission_question(), None);
+        // Another origin is another matter.
+        let other = serve();
+        t.open(&format!("{other}/"));
+        t.click(CLIPBOARD);
+        t.asked(&format!("{other} wants to read the clipboard"));
+        t.answer(false);
+        t.titled("1 NotAllowedError");
+        t.click(CLIPBOARD);
+        t.titled("2 NotAllowedError");
+        assert_eq!(t.b.permission_question(), None);
+    }
+}
+
+#[test]
+fn a_question_goes_with_its_page() {
+    let at = serve();
+    let mut t = Bench::new(false, None);
+    t.open(&format!("{at}/"));
+    t.click(CLIPBOARD);
+    t.asked(&format!("{at} wants to read the clipboard"));
+    t.open(&format!("{at}/other"));
+    assert_eq!(t.b.permission_question(), None);
+    assert!(!t.b.answer_permission(true));
+}
+
+#[test]
+fn notifications_are_shown_with_their_origin() {
+    for page_processes in [false, true] {
+        let at = serve();
+        let mut t = Bench::new(page_processes, None);
+        t.open(&format!("{at}/"));
+        t.click(SHOW);
+        t.titled("1 error");
+        t.click(NOTIFICATIONS);
+        t.asked(&format!("{at} wants to show notifications"));
+        t.answer(true);
+        t.titled("2 granted");
+        t.click(SHOW);
+        t.titled("3 show");
+        assert_eq!(*t.shown.lock().unwrap(), [format!("{at} title text")]);
+        // The next page of the origin knows already.
+        t.open(&format!("{at}/other"));
+        t.click(SHOW);
+        t.titled("1 show");
+        // Enough is enough.
+        for i in 2..=11 {
+            t.click(SHOW);
+            t.titled(&format!("{i} {}", if i <= 9 { "show" } else { "error" }));
+        }
+    }
+}
+
+/// Types a password into the form and sends that.
+fn log_in(t: &mut Bench) {
+    t.click(75.0);
+    for key in ["made", "-up"] {
+        t.b.key(&Key::Text(key.into()), Mods::default(), Instant::now());
+        t.b.key_up(&Key::Text(key.into()), Mods::default());
+    }
+    let (k, m) = parse_key("Enter").unwrap();
+    t.b.key(&k, m, Instant::now());
+    t.b.key_up(&k, m);
+    t.until("the next page", |t| t.b.title() == "-" && t.b.complete() && !t.b.loading());
+    t.until("the question", |t| t.b.password_question().is_some());
+}
+
+#[test]
+fn one_question_is_in_sight_at_a_time() {
+    for page_processes in [false, true] {
+        let dir = std::env::temp_dir().join(format!("lean_window-questions-{page_processes}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let at = serve();
+        let wants = format!("{at} wants to read the clipboard");
+        // The key is made up, as the password is.
+        let profile = Profile::open_with_key(&dir, ProfileOptions::default(), [3; 32]).unwrap();
+        let mut t = Bench::new(page_processes, Some(profile));
+        t.open(&format!("{at}/login"));
+        log_in(&mut t);
+        // The page asks for something else: that waits.
+        t.click(CLIPBOARD);
+        t.until("rest", |t| t.b.settled());
+        assert!(t.b.password_question().is_some() && t.b.permission_question().is_none());
+        assert!(!t.b.answer_permission(true));
+        assert!(t.b.answer_password(Answer::NotNow));
+        // It comes up where the other one was. What was meant for that does not answer it.
+        assert_eq!((t.b.password_question(), t.b.permission_question()), (None, Some(wants.clone())));
+        t.press(SIZE.0 as f32 - 111.0, HEIGHT - 20.0);
+        t.step();
+        t.press(SIZE.0 as f32 - 111.0, HEIGHT - 20.0);
+        assert_eq!(t.b.permission_question(), Some(wants.clone()));
+        assert!(!t.b.answer_password(Answer::Save));
+        // Nor does a click on the address, which is beside it.
+        t.press(150.0, HEIGHT - 20.0);
+        assert_eq!(t.b.permission_question(), None);
+        let (k, m) = parse_key("Escape").unwrap();
+        t.b.key(&k, m, Instant::now());
+        t.b.key_up(&k, m);
+        t.click(210.0);
+        t.asked(&wants);
+        t.answer(true);
+        t.titled("1 copied");
+
+        // The other way round: the question of a page goes with it, and the next is in sight.
+        let at = serve();
+        t.open(&format!("{at}/login"));
+        t.click(175.0);
+        t.asked(&format!("{at} wants to read the clipboard"));
+        log_in(&mut t);
+        assert_eq!(t.b.permission_question(), None);
+        drop(t);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+fn profile(dir: &Path) -> Option<Profile> {
+    // It is free again once the last page of the old browser is gone.
+    let options = ProfileOptions { on_locked: OnLocked::Fail, ..ProfileOptions::default() };
+    let opened = (0..500).find_map(|_| {
+        let opened = Profile::open_with_key(dir, options.clone(), [3; 32]).ok();
+        opened.or_else(|| {
+            std::thread::sleep(Duration::from_millis(10));
+            None
+        })
+    });
+    Some(opened.expect("the profile"))
+}
+
+#[test]
+fn an_answer_is_kept_until_it_is_taken_back() {
+    let dir: PathBuf = std::env::temp_dir().join(format!("lean_window-permissions-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let at = serve();
+    let mut t = Bench::new(false, profile(&dir));
+    t.open(&format!("{at}/"));
+    t.click(CLIPBOARD);
+    t.asked(&format!("{at} wants to read the clipboard"));
+    assert!(t.b.answer_permission(false));
+    t.titled("1 NotAllowedError");
+    drop(t);
+    let mut t = Bench::new(false, profile(&dir));
+    t.open(&format!("{at}/"));
+    t.click(CLIPBOARD);
+    t.titled("1 NotAllowedError");
+    // The settings take it back: their last control is the button for that.
+    t.open("about:settings");
+    for key in ["Tab", "Tab", "Tab", "Tab", "Tab", "Enter"] {
+        let (k, m) = parse_key(key).unwrap();
+        t.b.key(&k, m, Instant::now());
+        t.b.key_up(&k, m);
+        t.step();
+    }
+    t.until("the settings again", |t| t.b.loading());
+    t.until("the settings", |t| t.b.complete() && !t.b.loading());
+    t.open(&format!("{at}/"));
+    t.click(CLIPBOARD);
+    t.asked(&format!("{at} wants to read the clipboard"));
+    assert!(t.b.answer_permission(true));
+    t.titled("1 copied");
+    drop(t);
+    // A private window neither has it nor keeps one.
+    let mut t = Bench::new(false, None);
+    t.open(&format!("{at}/"));
+    t.click(CLIPBOARD);
+    t.asked(&format!("{at} wants to read the clipboard"));
+    drop(t);
+    let _ = std::fs::remove_dir_all(&dir);
+}

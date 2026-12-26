@@ -165,6 +165,22 @@ impl Answer {
         Some((self.name, self.head.mime, bytes))
     }
 
+    /// Waits for all of its bytes, if they are no more than `max`.
+    pub fn read(mut self, max: usize) -> Result<Vec<u8>, String> {
+        let mut all = Vec::new();
+        while let Some(piece) = self.incoming.next_piece() {
+            if piece.len() > max.saturating_sub(all.len()) {
+                return Err(format!("it is larger than {max} bytes"));
+            }
+            all.extend(piece);
+        }
+        match self.incoming.end() {
+            Some(Ok(())) => Ok(all),
+            Some(Err(why)) => Err(why.clone()),
+            None => Err("it has not come".into()),
+        }
+    }
+
     /// What the file is to be called.
     pub fn name(&self) -> &str {
         &self.name

@@ -31,6 +31,7 @@ fn messages_arrive_as_sent() {
         sandbox: vec!["allow-scripts".into(), String::new()],
         window,
         dark: false,
+        notifications: 1,
         images: true,
         length: 3,
     }));
@@ -83,6 +84,14 @@ fn what_is_under_the_pointer() {
     for field in [None, Some(false), Some(true)] {
         there_and_back(Up::Tell(Tell::Menu { link: link.clone(), image: None, selected: "words".into(), field, by: 3 }));
     }
+    there_and_back(Up::Tell(Tell::Permission { number: 7, what: 2, title: "t".into(), body: "b".into() }));
+    for answer in [None, Some("granted".to_owned())] {
+        there_and_back(Down::Act(lean_ipc::act::Act::Permission { number: 7, answer }));
+    }
+    let (bytes, _) = frame::encode(7, &Up::Tell(Tell::Permission { number: 7, what: 3, title: String::new(), body: String::new() }), 0).expect("fits");
+    let mut frames = Frames::default();
+    frames.push(&bytes, &mut Vec::new());
+    assert!(frames.next::<Up>().is_err());
     // What is too long is cut, but no address.
     let long = Tell::Menu { link, image: Some("a".repeat(MAX_URL + 1)), selected: "\u{e4}".repeat(MAX_EXCERPT), field: None, by: 0 };
     let (bytes, _) = frame::encode(7, &Up::Tell(long), 0).expect("fits");

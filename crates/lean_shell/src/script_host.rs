@@ -240,6 +240,8 @@ pub(crate) struct Services {
     pub scrolled: Vec<Option<NodeId>>,
     /// When the user has last clicked or typed in the document.
     pub touched: Option<Instant>,
+    /// Whether the page may show notifications, as was known when it came.
+    pub notifications: lean_js::Permission,
     /// The user has done something in it at some time.
     pub acted: bool,
     /// What scripts draw on, with all pictures of the page.
@@ -598,6 +600,7 @@ impl Services {
             scrolls: HashMap::new(),
             scrolled: Vec::new(),
             touched: None,
+            notifications: lean_js::Permission::Denied,
             acted: false,
         }
     }

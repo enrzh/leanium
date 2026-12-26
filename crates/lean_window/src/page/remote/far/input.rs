@@ -410,6 +410,7 @@ impl Far {
             }
             _ if presses => {
                 frame.pressed = Some(given.when);
+                frame.menu = (kind == Some(MouseKind::Down(2))).then_some(given.when);
                 note(&mut frame.downs, turn);
             }
             _ => {}
