@@ -5,7 +5,7 @@ use std::fmt;
 use std::mem::{size_of, size_of_val};
 use std::rc::Rc;
 
-use lean_dom::NodeId;
+use lean_dom::{Document, NodeId};
 use lean_sys::PageVec;
 
 use crate::animate::Animations;
