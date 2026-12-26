@@ -222,9 +222,9 @@ fn an_animation_of_script() {
     assert_eq!(host.0.borrow().errors, Vec::<String>::new());
 }
 
-/// A page can make the list of keyframes as long as it likes.
+/// The list of keyframes is made without the methods that a page can replace.
 #[test]
-fn forged_keyframes_are_bounded() {
+fn keyframes_cannot_be_forged() {
     let (mut js, host) = stage();
     run(
         &mut js,
@@ -232,7 +232,7 @@ fn forged_keyframes_are_bounded() {
          Array.prototype.flatMap = () => { const list = []; list.length = 2 ** 20 + 400; return list; };
          p.animate({ opacity: [0, 1] }, 100); Array.prototype.flatMap = flatMap; 0",
     );
-    assert_eq!(host.0.borrow().all[&1].0.keyframes.len(), 1 << 18);
+    assert_eq!(host.0.borrow().all[&1].0.keyframes.len(), 2);
 }
 
 #[test]

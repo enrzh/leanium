@@ -1168,8 +1168,12 @@ fn replaced_functions_see_nothing_from_inside() {
             js.run_until_idle(Duration::from_millis(200));
         }
     }
-    let end = "on = false; delete Object.prototype.then; for (let i = undo.length - 1; i >= 0; i--) defineProperty(undo[i][0], undo[i][1], undo[i][2]); seen.length > 5000";
-    check(&mut js, &[(end, "true"), ("found()", "")]);
+    let end = "on = false; delete Object.prototype.then; for (let i = undo.length - 1; i >= 0; i--) defineProperty(undo[i][0], undo[i][1], undo[i][2]); seen.length";
+    let count: usize = run(&mut js, end).parse().unwrap();
+    // That the watching works. Most of it sees nothing now, which is the point.
+    println!("seen: {count}");
+    assert!(count > 1000, "{count}");
+    check(&mut js, &[("found()", "")]);
     }
 }
 

@@ -1367,8 +1367,8 @@ fn hostile_pages() {
     );
 }
 
-/// The next list from the database that `fits` is gone through as `made` says:
-/// a page can change how the prelude takes its own lists apart.
+/// The next list from the database that `fits` would be gone through as `made`
+/// says, if the prelude took its lists apart with the iterator of the page.
 const FORGE: &str = r#"
 const forge = (fits, made) => {
   const proto = Array.prototype;
@@ -1384,7 +1384,7 @@ const forge = (fits, made) => {
 /// Too many arrays in each other would end the process, as reading them needs
 /// the stack.
 #[test]
-fn forged_keys_are_not_deeper_than_real_ones() {
+fn keys_are_not_forged_and_not_too_deep() {
     check(&format!(
         r#"{FORGE}
         const db = await open('f', 1, (db) => {{ db.createObjectStore('s').put(1, 1); }});
@@ -1395,8 +1395,8 @@ fn forged_keys_are_not_deeper_than_real_ones() {
           forge((list) => list.length === 3 && typeof list[0] === 'string' && list[0][0] === '\x10', [nested(n), nested(n)]);
           return (await ask(store().openKeyCursor())).key;
         }};
-        same(depth(await read(256)), 256);
-        same(await read(257) === undefined, true);
+        same(await read(256), 1);
+        same(await read(257), 1);
         // What a page may store is as deep as before.
         let key = [];
         for (let i = 1; i < 256; i++) key = [key];
@@ -1430,9 +1430,9 @@ fn keys_of_one_value_are_bounded() {
     );
 }
 
-/// A page can make the list of entries for the indexes as long as it likes.
+/// The list of entries for the indexes is made without the `push` of the page.
 #[test]
-fn forged_lists_of_entries_are_bounded() {
+fn lists_of_entries_cannot_be_forged() {
     let limits = JsLimits {
         transaction: 1_000_000,
         ..JsLimits::default()
@@ -1444,12 +1444,13 @@ fn forged_lists_of_entries_are_bounded() {
         const { push } = Array.prototype;
         Array.prototype.push = function (...items) {
           if (items.length !== 3 || items[1] !== false || typeof items[2] !== 'string') return Reflect.apply(push, this, items);
-          Array.prototype.push = push;
+          globalThis.forged = true;
           return this.length = 3 * 40_000;
         };
         const request = s.put({ n: 1 }, 1);
-        same(Array.prototype.push === push, true);
-        same(await rejection(ask(request)), 'QuotaExceededError');
+        Array.prototype.push = push;
+        same(await ask(request), 1);
+        same(globalThis.forged, undefined);
         "#,
     );
 }

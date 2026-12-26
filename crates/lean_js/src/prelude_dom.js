@@ -3828,7 +3828,8 @@
       const isFile = typeof s.source !== 'string';
       // A copy, as the page may write into its own.
       s.order = [s.family, isFile ? s.source.slice() : s.source, [s.style, s.weight, s.stretch, s.unicodeRange, s.display]];
-      const done = rare(8).scriptFont(s.number, LOAD, ...s.order);
+      const { 0: family, 1: from, 2: about } = s.order;
+      const done = rare(8).scriptFont(s.number, LOAD, family, from, about);
       if (done !== undefined) return settle(face, done, isFile ? 'SyntaxError' : 'NetworkError');
       waiting.set(s.number, (now) => settle(face, now));
     };
@@ -3847,7 +3848,8 @@
         if (now && fontSet.has(face) && rare(8).scriptFont(number, SHOW)) shown.set(number, face);
         internals.fontsChanged();
       };
-      const done = rare(8).scriptFont(number, LOAD, ...order);
+      const { 0: family, 1: from, 2: about } = order;
+      const done = rare(8).scriptFont(number, LOAD, family, from, about);
       if (done === undefined) waiting.set(number, end);
       else end(done);
     };

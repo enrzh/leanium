@@ -521,11 +521,11 @@ fn pixels_of_others_stay_unread_whatever_runs_in_between() {
         &[
             ("var k = document.createElement('canvas'), z = k.getContext('2d'); bad(() => k.toDataURL(trap(z, 'image/png')))", "SecurityError"),
             ("k = document.createElement('canvas'); z = k.getContext('2d'); bad(() => k.toBlob(() => 0, trap(z, 'image/png')))", "SecurityError"),
-            // With methods of the page, the numbers reach native code as they are.
+            // Methods of the page have no say in the numbers, so the trap stays shut.
             ("var [o, y] = open(); const { map, every } = Array.prototype;
               Array.prototype.map = function (f) { return f === Math.trunc ? [trap(y, 0), 0, 1, 1] : map.call(this, f); };
               Array.prototype.every = () => true;
-              var got = bad(() => y.getImageData(0, 0, 1, 1)); Array.prototype.map = map; Array.prototype.every = every; got", "SecurityError"),
+              var got = bad(() => y.getImageData(0, 0, 1, 1)); Array.prototype.map = map; Array.prototype.every = every; got", "[object ImageData]"),
             // Copies are as much of another origin as the canvas.
             ("[o, y] = open(); y.drawImage(i, 0, 0); var b = o.transferToImageBitmap(); var [p, w] = open(); w.drawImage(b, 0, 0); bad(() => w.getImageData(0, 0, 1, 1))", "SecurityError"),
             ("[p, w] = open(); w.fillStyle = w.createPattern(b, 'repeat'); w.fillRect(0, 0, 1, 1); bad(() => w.getImageData(0, 0, 1, 1))", "SecurityError"),
@@ -541,11 +541,10 @@ fn pixels_of_others_stay_unread_whatever_runs_in_between() {
     assert!(host.0.borrow().errors.is_empty());
 }
 
-/// The list of texts and pictures goes through `push`, so the page can put
-/// something in it that runs script when it is read. That must find all
-/// canvases, with what is known of them.
+/// The list of texts and pictures does not go through the `push` of the page, so
+/// it cannot put something in it that runs script when it is read.
 #[test]
-fn script_in_the_list_of_pictures_sees_the_canvases() {
+fn the_list_of_pictures_stays_inside() {
     let (mut js, host) = start();
     run(
         &mut js,
@@ -555,13 +554,14 @@ fn script_in_the_list_of_pictures_sees_the_canvases() {
          Array.prototype.push = function (...v) { if (v[0] === i) list = this; for (const one of v) this[this.length] = one; return this.length; };
          y.drawImage(i, 0, 0);
          Array.prototype.push = push;
-         Object.defineProperty(list, 0, { get() { seen ??= bad(() => q.getImageData(0, 0, 1, 1)); return i; } });
+         if (list) Object.defineProperty(list, 0, { get() { seen ??= bad(() => q.getImageData(0, 0, 1, 1)); return i; } });
          y.isPointInPath(0, 0);",
     );
     check(
         &mut js,
         &[
-            ("seen", "SecurityError"),
+            ("list", "undefined"),
+            ("seen", "undefined"),
             ("bad(() => y.getImageData(0, 0, 1, 1))", "SecurityError"),
         ],
     );
