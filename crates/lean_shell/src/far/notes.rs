@@ -8,7 +8,7 @@ use lean_js::{Given, ParcelRoom, ServiceNote};
 /// Most texts of a note, and most buffers that move with a message.
 const MAX_LIST: usize = 100_000;
 /// Most ports that move with a message.
-const MAX_PORTS: usize = 10_000;
+const MAX_PORTS: usize = ParcelRoom::MAX_PORTS;
 /// Most bytes of the texts of a note that comes from another process.
 const MAX_TEXTS: usize = 4 << 20;
 
@@ -86,6 +86,12 @@ pub(crate) fn read_note(from: &mut Reader<'_>, room: &ParcelRoom) -> Result<Opti
     Ok(note.and_then(|note| room.hear(note)))
 }
 
+/// Whether the message of a note has more ports than the other side takes. It is lost, with
+/// the ports.
+pub(crate) fn is_crowded(note: &ServiceNote) -> bool {
+    note.parcel.as_ref().is_some_and(|parcel| parcel.ports() > MAX_PORTS)
+}
+
 /// Whether the browser takes a note of another process: it keeps some of the texts.
 pub(crate) fn is_brief(note: &ServiceNote) -> bool {
     note.texts.iter().map(String::len).sum::<usize>() <= MAX_TEXTS
@@ -94,6 +100,9 @@ pub(crate) fn is_brief(note: &ServiceNote) -> bool {
 /// A note as bytes, `None` if it is longer than the other side takes. The second is to be
 /// dropped once they are sent.
 pub(crate) fn pack(note: ServiceNote, room: &ParcelRoom) -> Option<(Vec<u8>, Given)> {
+    if is_crowded(&note) {
+        return None;
+    }
     let (mut to, mut given) = (Writer::default(), Given::default());
     write_note(&mut to, note, room, &mut given);
     Some((to.finish(), given)).filter(|(bytes, _)| bytes.len() <= MAX_NOTE)
@@ -132,6 +141,19 @@ mod tests {
         assert!(parcel(60 << 20).is_none());
         drop(long);
         assert!(parcel(60 << 20).is_some());
+    }
+
+    #[test]
+    fn a_message_has_only_so_many_ports() {
+        let room = ParcelRoom::default();
+        let note = |ports: usize| ServiceNote { parcel: room.parcel(Vec::new(), Vec::new(), &vec![1; ports]), ..ServiceNote::new("post", 0, Vec::new()) };
+        let (bytes, _) = pack(note(MAX_PORTS), &room).unwrap();
+        assert_eq!(unpack(&bytes, &room).unwrap().unwrap().parcel.unwrap().ports(), MAX_PORTS);
+        // Here nothing is said, and a process that says it all the same is not heard any more.
+        assert!(pack(note(MAX_PORTS + 1), &room).is_none());
+        let (mut to, mut given) = (Writer::default(), Given::default());
+        write_note(&mut to, note(MAX_PORTS + 1), &room, &mut given);
+        assert!(unpack(&to.finish(), &room).is_err());
     }
 
     #[test]

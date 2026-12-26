@@ -20,7 +20,8 @@ use crate::workers::service::{Parcel, ServiceNote};
 const MESSAGE: &str = "port";
 /// The other end of that port is closed.
 const CLOSED: &str = "port-closed";
-/// Most ports of one line. More of them are closed from the beginning.
+/// Most ports of one line. More of them are closed from the beginning. A message has no more
+/// either.
 const MAX_PORTS: usize = 1000;
 
 type Say = Box<dyn Fn(&ParcelRoom, ServiceNote) + Send + Sync>;
@@ -173,6 +174,9 @@ impl std::fmt::Debug for ParcelRoom {
 }
 
 impl ParcelRoom {
+    /// Most ports of a message that goes to another process.
+    pub const MAX_PORTS: usize = MAX_PORTS;
+
     /// The same with ports, which lead to the document or worker to which `say` sends a
     /// note. It is called from any thread, for one note at a time, and must not keep the
     /// room that it is given. `odd` is another at the other end.
@@ -200,7 +204,7 @@ impl ParcelRoom {
     /// The other side of [`ParcelRoom::open`]. `None` if too much is on its way. The
     /// bytes can be any: the runtime that reads them looks at them.
     pub fn parcel(&self, data: Vec<u8>, buffers: Vec<Vec<u8>>, ports: &[u32]) -> Option<Parcel> {
-        let mut packet = Packet::of_bytes(&self.count, data, buffers)?;
+        let mut packet = Packet::of_bytes(&self.count, data, buffers, ports.len())?;
         let end = |number: &u32| match &self.line {
             Some(line) => line.take(*number),
             None => Endpoint::pair(&Family::default()).0,
@@ -240,7 +244,7 @@ mod tests {
     }
 
     fn packet(byte: u8, ports: Vec<Endpoint>) -> Packet {
-        let mut packet = Packet::of_bytes(&Arc::default(), vec![byte], Vec::new()).unwrap();
+        let mut packet = Packet::of_bytes(&Arc::default(), vec![byte], Vec::new(), ports.len()).unwrap();
         packet.set_ports(ports);
         packet
     }
@@ -317,6 +321,21 @@ mod tests {
         // Without a line there are no ports, and other notes are none of its business.
         assert!(ParcelRoom::default().hear(word(1)).is_none());
         assert!(a.hear(ServiceNote::new("get", 1, Vec::new())).is_some());
+    }
+
+    #[test]
+    fn ports_that_wait_in_messages_are_counted() {
+        let room = ParcelRoom::default().with_ports(false, |_, _| ());
+        let ports: Vec<u32> = (0..MAX_PORTS as u32).map(|i| 2 * i + 1).collect();
+        let mut all: Vec<Parcel> = std::iter::from_fn(|| room.parcel(Vec::new(), Vec::new(), &ports)).take(1000).collect();
+        assert!((100..300).contains(&all.len()), "{}", all.len());
+        assert!(all.iter().all(|p| p.ports() == MAX_PORTS && p.bytes() > 200 * MAX_PORTS));
+        // Nor is there room for one without, until some have arrived.
+        assert!(room.parcel(vec![0; 1 << 20], Vec::new(), &[]).is_none());
+        all.truncate(1);
+        assert!(room.parcel(vec![0; 1 << 20], Vec::new(), &ports).is_some());
+        all.clear();
+        assert_eq!(room.count.bytes(), 0);
     }
 
     #[test]

@@ -28,6 +28,8 @@ const MAX_WAITING: usize = 100_000;
 const MAX_WAITING_BYTES: [usize; 2] = [256 << 20, 64 << 20];
 /// Ports with a link that a runtime may hold.
 const MAX_PORTS: usize = 10_000;
+/// What a port in a message counts for: its link, and what is known of that.
+const PORT_BYTES: usize = 300;
 /// Broadcasts beyond this are not delivered to a receiver that does not run.
 const MAX_BROADCAST_BYTES: usize = 64 << 20;
 
@@ -222,6 +224,13 @@ pub(crate) struct OnTheWay {
     bytes: AtomicUsize,
 }
 
+#[cfg(test)]
+impl OnTheWay {
+    pub fn bytes(&self) -> usize {
+        self.bytes.load(Ordering::Relaxed)
+    }
+}
+
 /// What the links of a page and its workers have in common.
 #[derive(Default)]
 pub(crate) struct Family {
@@ -274,10 +283,14 @@ impl Packet {
         self.bytes
     }
 
-    /// One that has come from another process as bytes. `None` if too much of that is
-    /// still on its way, as `count` says.
-    pub fn of_bytes(count: &Arc<OnTheWay>, data: Vec<u8>, buffers: Vec<Vec<u8>>) -> Option<Packet> {
-        let bytes = data.len() + 256 + buffers.iter().map(|b| b.len() + 64).sum::<usize>();
+    pub fn ports(&self) -> usize {
+        self.ports.len()
+    }
+
+    /// One that has come from another process as bytes, to be given so many `ports`. `None`
+    /// if too much of that is still on its way, as `count` says.
+    pub fn of_bytes(count: &Arc<OnTheWay>, data: Vec<u8>, buffers: Vec<Vec<u8>>, ports: usize) -> Option<Packet> {
+        let bytes = data.len() + 256 + ports.saturating_mul(PORT_BYTES) + buffers.iter().map(|b| b.len() + 64).sum::<usize>();
         let waiting = count.waiting.fetch_add(1, Ordering::Relaxed);
         let total = count.bytes.fetch_add(bytes, Ordering::Relaxed).saturating_add(bytes);
         // From here on, dropping it takes back what was counted.
@@ -749,7 +762,7 @@ pub(crate) fn pack(
     }
     let data = write(scope, value, &buffers)?;
     let count = shared.ports.borrow().sent.clone();
-    let bytes = data.len() + 256;
+    let bytes = data.len() + 256 + ids.len() * PORT_BYTES;
     let waiting = count.waiting.fetch_add(1, Ordering::Relaxed);
     let total = count.bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
     // From here on, dropping it takes back what was counted.
