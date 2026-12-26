@@ -679,7 +679,7 @@
       resetTransform() { this.setTransform(1, 0, 0, 1, 0, 0); }
       getTransform() {
         const { a, b, c, d, e, f } = this.#c.s;
-        return new (the('DOMMatrix'))([a, b, c, d, e, f]);
+        return new (the('DOMMatrix'))(each([a, b, c, d, e, f]));
       }
 
       get fillStyle() { return this.#c.s.fill; }

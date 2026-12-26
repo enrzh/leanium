@@ -369,6 +369,7 @@
     return DataTransferItem;
   });
   section('Clipboard ClipboardItem', () => {
+    const Blob = the('Blob');
     class ClipboardItem {
       #items = new Map(); #style;
       constructor(items, { presentationStyle = 'unspecified' } = {}) {
@@ -381,7 +382,7 @@
       async getType(type) {
         if (!this.#items.has(type = `${type}`)) throw new DOMException(`the item has no ${type}`, 'NotFoundError');
         const data = await this.#items.get(type);
-        return data instanceof Blob ? data : new Blob([`${data}`], { type });
+        return data instanceof Blob ? data : new Blob(each([`${data}`]), { type });
       }
       static supports(type) { return `${type}`.toLowerCase() === 'text/plain'; }
     }
@@ -398,13 +399,13 @@
         if (await permissions().ask(4, `${text}`) === null) throw refused();
       }
       async write(items) {
-        items = [...each(items)];
+        items = [...each(pageSequence(items))];
         if (items.length !== 1 || !(items[0] instanceof ClipboardItem) || !items[0].types.includes('text/plain')) throw refused();
         await this.writeText(await (await items[0].getType('text/plain')).text());
       }
       async read() {
         const text = await this.readText();
-        return [new ClipboardItem({ 'text/plain': new Blob([text], { type: 'text/plain' }) })];
+        return [new ClipboardItem({ 'text/plain': new Blob(each([text]), { type: 'text/plain' }) })];
       }
       async readText() {
         const text = await permissions().ask(1);
@@ -581,7 +582,7 @@
     tag(CryptoKey);
 
     const usagesOf = (name, usages) => {
-      const all = [...each(new Set(each(listMap([...each(usages)], String))))];
+      const all = [...each(new Set(each(listMap([...each(pageSequence(usages))], String))))];
       if (listSome(all, (u) => !USAGES[name].includes(u))) fail('SyntaxError', `a key for ${name} cannot have these usages`);
       return all;
     };

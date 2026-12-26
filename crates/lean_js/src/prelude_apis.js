@@ -65,9 +65,9 @@
       constructor() { throw new TypeError('Illegal constructor'); }
       get priority() { return levels[priorities.get(this) ?? guard(this)]; }
       static any(signals, options) {
-        const all = [...each(signals)];
+        const all = [...each(pageSequence(signals))];
         const { priority = 'user-visible' } = options ?? {};
-        const signal = setPrototypeOf(AbortSignal.any(all), TaskSignal.prototype);
+        const signal = setPrototypeOf(internals.anySignal(each(all)), TaskSignal.prototype);
         const from = priorities.has(priority) ? priority : undefined;
         priorities.set(signal, from ? priorities.get(from) : levelOf(priority));
         from?.addEventListener('prioritychange', () => change(signal, priorities.get(from)));
@@ -619,6 +619,7 @@
   internals.cacheName = '\0caches';
   const { next: goOn, throw: goWrong } = getPrototypeOf(function* () {}).prototype;
   const cacheParts = () => {
+    const Headers = the('Headers');
     // Work that waits is a generator, and it yields functions that are given what to do then,
     // or promises. `await` would ask a promise for its constructor, and what comes out of one
     // is asked for `then`: a page could have put a getter there and get what is inside. So
@@ -720,11 +721,11 @@
         const vary = options?.ignoreVary ? undefined : listFind(item.headers, ({ 0: name }) => name === 'vary')?.[1];
         return !vary || listEvery(vary.split(','), (name) => {
           name = name.trim();
-          return name === '' || new Headers(item.asked).get(name) === request.headers.get(name);
+          return name === '' || new Headers(walkPairs(item.asked)).get(name) === request.headers.get(name);
         });
       });
     });
-    const responseOf = (item) => internals.received(item.status, item.from, new Headers(item.headers), item.body, item.type,
+    const responseOf = (item) => internals.received(item.status, item.from, new Headers(walkPairs(item.headers)), item.body, item.type,
       item.redirected, item.statusText, item.veil);
     let idOf;
     class Cache {
@@ -770,7 +771,7 @@
         return promised(function* (self) {
           const items = (yield begin('items')).objectStore('items');
           const all = yield find(items, idOf(self), request === undefined ? undefined : requestOf(request), options);
-          return listMap(all, ({ 1: item }) => new (the('Request'))(item.url, { method: item.method, headers: item.asked }));
+          return listMap(all, ({ 1: item }) => new (the('Request'))(item.url, { method: item.method, headers: walkPairs(item.asked) }));
         }, this);
       }
     }
@@ -847,7 +848,7 @@
       const gone = [];
       try {
         for (const item of each(list)) {
-          const request = { url: item.url, method: 'GET', headers: new Headers(item.asked) };
+          const request = { url: item.url, method: 'GET', headers: new Headers(walkPairs(item.asked)) };
           for (const { 0: key, 1: old } of each(yield find(items, cache, request))) {
             items.delete(key);
             listPush(gone, old);

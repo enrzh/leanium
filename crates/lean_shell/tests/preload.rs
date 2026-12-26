@@ -64,6 +64,10 @@ fn world(headers: &'static str, body: &str) -> World {
                 log.lock().unwrap().push(format!("{host}{path}"));
                 let (status, kind, extra, body) = match &*path {
                     "/" => (200, "text/html", headers, &*page),
+                    "/format" => {
+                        let json = rest.iter().any(|line| line.eq_ignore_ascii_case("accept: application/json"));
+                        (200, "text/plain", "Vary: Accept\r\n", if json { "json" } else { "default" })
+                    }
                     _ => {
                         let (status, (kind, extra, body)) = file(&host, &path);
                         (status, kind, extra, body)
@@ -207,6 +211,22 @@ fn failures_and_what_is_not_asked_for() {
         p.eval("document.getElementById('unknown').href = '/other.js'; 0");
         p.until("said()", "unknown load,unknown load");
         assert_eq!((w.hits("/no1.js"), w.hits("/other.js")), (1, 1));
+    });
+}
+
+#[test]
+fn a_preload_waits_for_the_same_accept_header() {
+    let w = world("", TOOLS);
+    visit(&w, |p| {
+        p.eval("link('a', { rel: 'preload', as: 'fetch', crossorigin: '', href: '/format' }); 0");
+        p.until("said()", "a load");
+        p.eval(
+            "window.got = []; fetch('/format', { headers: { Accept: 'application/json' } }).then(r => r.text())
+             .then(t => { got.push(t); return fetch('/format', { headers: { aCcEpT: '*/*' } }); })
+             .then(r => r.text()).then(t => got.push(t)); 0",
+        );
+        p.until("got.join()", "json,default");
+        assert_eq!(w.hits("/format"), 2);
     });
 }
 

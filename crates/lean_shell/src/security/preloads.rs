@@ -69,6 +69,7 @@ struct Entry {
     destination: Destination,
     mode: RequestMode,
     credentials: Credentials,
+    accept: Option<String>,
     nonce: String,
     integrity: Vec<String>,
     origin: Origin,
@@ -114,6 +115,7 @@ impl Entry {
             && kind_of(self.destination) == kind_of(request.destination)
             && self.mode == request.mode
             && self.credentials == request.credentials
+            && self.accept.as_deref().is_some_and(|value| request.effective_accept() == Some(value))
             && self.origin == *page.origin()
             && page.adds_nothing_to(&self.policies)
     }
@@ -183,6 +185,7 @@ impl Preloads {
             destination: request.destination,
             mode: request.mode,
             credentials: request.credentials,
+            accept: request.effective_accept().map(str::to_owned),
             nonce: request.nonce.clone(),
             integrity: request.integrity.clone(),
             origin: page.origin().clone(),

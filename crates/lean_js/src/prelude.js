@@ -81,6 +81,13 @@
   }
   setPrototypeOf(Walk.prototype, null);
   const each = (list) => (isArray(list) ? new Walk(list) : list);
+  // Only for sequences supplied by script, including arrays. Use the method
+  // already read when choosing between a sequence and a record.
+  const pageSequence = (value, method = value[iterator]) => ({
+    __proto__: null, [iterator]: () => apply(method, value, []),
+  });
+  // Internal pairs passed to a public constructor need a walk at both levels.
+  const walkPairs = (pairs) => each(listMap(pairs, (pair) => each(pair)));
   // What a page may put in the place of a method of an array, it can have called
   // with the array. These do the same without.
   // To write behind the end asks the prototype for a setter first.
@@ -1128,7 +1135,7 @@
       }
       static any(signals) {
         const s = internals.signal();
-        for (const other of each(signals)) {
+        for (const other of each(pageSequence(signals))) {
           if (other.aborted) {
             internals.abort(s, other.reason);
             break;
@@ -1143,6 +1150,7 @@
       get signal() { return this.#signal; }
       abort(reason) { internals.abort(this.#signal, reason); }
     }
+    internals.anySignal = AbortSignal.any;
     tag(AbortSignal);
     tag(AbortController);
     defineHandlers([AbortSignal.prototype], ['abort']);

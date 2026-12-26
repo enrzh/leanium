@@ -197,6 +197,14 @@ impl SubresourceRequest {
         request
     }
 
+    /// The value sent for Accept. Do not share preloads across repeated fields.
+    pub(super) fn effective_accept(&self) -> Option<&str> {
+        let simple = self.destination == Destination::Connect && self.mode == RequestMode::NoCors;
+        let mut values = self.headers.iter().filter(|(k, v)| k.eq_ignore_ascii_case("accept") && (!simple || is_safelisted_header(k, v)));
+        let value = values.next().map_or(self.accept, |(_, v)| v.as_str());
+        values.next().is_none().then_some(value)
+    }
+
     /// Whether both ask the network for the same and accept the same.
     pub(crate) fn is_like(&self, other: &SubresourceRequest) -> bool {
         let what = |r: &SubresourceRequest| (r.destination, r.mode, r.credentials, r.referrer_policy, r.parser_inserted, r.of_sheet);
@@ -205,6 +213,7 @@ impl SubresourceRequest {
             && self.nonce == other.nonce
             && self.integrity == other.integrity
             && self.method == other.method
+            && self.accept == other.accept
             && self.headers == other.headers
             && self.body == other.body
     }

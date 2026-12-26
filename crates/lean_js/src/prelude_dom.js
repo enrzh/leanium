@@ -1199,7 +1199,7 @@
         if (listSome(v, Number.isNaN)) throw new DOMException(`cannot parse '${text}'`, 'SyntaxError');
         const step = new DOMMatrix();
         switch (name.toLowerCase()) {
-          case 'matrix': case 'matrix3d': m = times(m, new DOMMatrix(v).toFloat64Array()); break;
+          case 'matrix': case 'matrix3d': m = times(m, new DOMMatrix(each(v)).toFloat64Array()); break;
           case 'translate': case 'translate3d': m = times(m, step.translate(...each(v)).toFloat64Array()); break;
           case 'translatex': m = times(m, step.translate(v[0]).toFloat64Array()); break;
           case 'translatey': m = times(m, step.translate(0, v[0]).toFloat64Array()); break;
@@ -1216,14 +1216,21 @@
       constructor(init) {
         if (typeof init === 'string') this.#m = parse(init);
         else if (init instanceof DOMMatrix) this.#m = init.#m;
-        else if (init?.length === 6) this.#m = from2d(init);
-        else if (init?.length === 16) this.#m = [...each(init)];
-        else if (init !== undefined && init !== null) throw new TypeError('expected 6 or 16 numbers');
+        else if (init !== undefined && init !== null) {
+          const values = [...each(pageSequence(init))];
+          if (values.length !== 6 && values.length !== 16) throw new TypeError('expected 6 or 16 numbers');
+          this.#m = values.length === 6 ? from2d(values) : values;
+        }
       }
       static #of(m) { const r = new this(); r.#m = m; return r; }
       static get(matrix, i) { return matrix.#m[i]; }
       static put(matrix, i, v) { matrix.#m = matrix.#m.with(i, +v); }
-      static fromMatrix(m) { return new this(m instanceof DOMMatrix ? m : m && [m.a, m.b, m.c, m.d, m.e, m.f]); }
+      static fromMatrix(m) {
+        if (m == null || m instanceof DOMMatrix) return new this(m);
+        const result = new this();
+        result.#m = from2d([m.a, m.b, m.c, m.d, m.e, m.f]);
+        return result;
+      }
       static fromFloat32Array(m) { return new this(m); }
       static fromFloat64Array(m) { return new this(m); }
       get is2D() { return listEvery([2, 3, 6, 7, 8, 9, 11, 14], (i) => !this.#m[i]) && this.#m[10] === 1 && this.#m[15] === 1; }

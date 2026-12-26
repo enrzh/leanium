@@ -142,7 +142,8 @@
     const transferOf = (options) => {
       if (options === undefined || options === null) return [];
       if (typeof options !== 'object') throw new TypeError("the options are not of type 'object'");
-      return [...each((Symbol.iterator in options ? options : options.transfer) ?? [])];
+      const list = iterator in options ? options : options.transfer;
+      return list == null ? [] : [...each(pageSequence(list))];
     };
     // Turns a value into something the native serialiser takes.
     const pack = (value, transfer) => {
@@ -449,7 +450,7 @@
           const blob = protocol === 'blob:' ? objectUrls.get(beforeHash(to)) : undefined;
           try {
             if (protocol === 'data:') throw new DOMException('shared workers of data: URLs are not supported', 'NotSupportedError');
-            outgoing(undefined, [port2], (...packed) => rare(6).service('shared-connect', id, [to, name, type, credentials],
+            outgoing(undefined, each([port2]), (...packed) => rare(6).service('shared-connect', id, [to, name, type, credentials],
               blob ? internals.blobBytes(blob) : null, ...each(packed)));
           } catch (e) {
             later(() => sharedNote('shared-error', id, [`${e?.message}`]));
@@ -934,7 +935,7 @@
                   if (active === own) active = null;
                   if (done && active === null) subscriber.complete();
                 },
-              }, AbortSignal.any([own.signal, subscriber.signal]));
+              }, internals.anySignal(each([own.signal, subscriber.signal])));
             }),
             complete() {
               done = true;

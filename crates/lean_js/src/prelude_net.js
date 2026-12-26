@@ -31,9 +31,9 @@
           const iterate = init[Symbol.iterator];
           if (iterate !== undefined && iterate !== null) {
             if (typeof iterate !== 'function') throw new TypeError('the value cannot be iterated');
-            for (const pair of each(init)) {
+            for (const pair of each(pageSequence(init, iterate))) {
               if ((typeof pair !== 'object' && typeof pair !== 'function') || pair === null) throw new TypeError('each pair must be a sequence');
-              const items = [...each(pair)];
+              const items = [...each(pageSequence(pair))];
               if (items.length !== 2) throw new TypeError('each pair must be a name and a value');
               listPush(this.#list, [text(items[0]), text(items[1])]);
             }
@@ -362,11 +362,11 @@
     // Bytes of other windows of this origin are bytes, too.
     const isBuffer = (c) => c instanceof ArrayBuffer || (native.kind(c) === 6 && native.kinOf?.(0, c) !== undefined);
     const partsOf = (chunks) => {
-      if (typeof chunks !== 'object' && typeof chunks !== 'function' || chunks === null || typeof chunks[Symbol.iterator] !== 'function') {
+      if (typeof chunks !== 'object' && typeof chunks !== 'function' || chunks === null) {
         throw new TypeError('the parts have to be a sequence');
       }
       const out = [];
-      for (const c of each(chunks)) listPush(out, internals.isBlob(c) || ArrayBuffer.isView(c) || isBuffer(c) ? c : `${c}`);
+      for (const c of each(pageSequence(chunks))) listPush(out, internals.isBlob(c) || ArrayBuffer.isView(c) || isBuffer(c) ? c : `${c}`);
       return out;
     };
     let fillBlob;
@@ -577,7 +577,7 @@
             if (e.type === 'file') {
               const files = internals.filesOf(e);
               for (let i = 0; i < files.length; i++) this.append(e.name, files[i]);
-              if (!files.length) this.append(e.name, new (the('File'))([], '', { type: 'application/octet-stream' }));
+              if (!files.length) this.append(e.name, new (the('File'))(each([]), '', { type: 'application/octet-stream' }));
               continue;
             }
             if (/^(checkbox|radio)$/.test(e.type) && !e.checked) continue;
@@ -587,7 +587,7 @@
         if (submitter?.name) this.append(submitter.name, submitter.value);
       }
       append(k, v, name) {
-        listPush(this.#list, [`${k}`, internals.isBlob(v) ? (internals.isFile(v) && name === undefined ? v : new (the('File'))([v], name ?? 'blob', { type: v.type })) : `${v}`]);
+        listPush(this.#list, [`${k}`, internals.isBlob(v) ? (internals.isFile(v) && name === undefined ? v : new (the('File'))(each([v]), name ?? 'blob', { type: v.type })) : `${v}`]);
       }
       set(k, v, name) {
         const at = listFindIndex(this.#list, (p) => p[0] === `${k}`);
@@ -635,10 +635,11 @@
         if (init !== undefined) this.#fill(init);
       }
       static {
-        internals.headers = (init, guard) => {
+        internals.headers = (init, guard, from) => {
           const h = new Headers();
           h.#guard = guard;
           if (init !== undefined && init !== null) h.#fill(init);
+          else if (from) for (const { 0: k, 1: v } of each(from.#list)) h.append(k, v);
           return h;
         };
         internals.freeze = (h) => { h.#guard = 'immutable'; return h; };
@@ -647,12 +648,13 @@
         if ((typeof init !== 'object' && typeof init !== 'function') || init === null) {
           throw new TypeError("parameter 1 is not of type 'HeadersInit'");
         }
-        if (typeof init[Symbol.iterator] !== 'function') {
+        const iterate = init[Symbol.iterator];
+        if (iterate === undefined || iterate === null) {
           listEach(Object.entries(init), (pair) => this.append(pair[0], pair[1]));
           return;
         }
-        for (const pair of each(init)) {
-          const [k, v, ...rest] = each(pair);
+        for (const pair of each(pageSequence(init, iterate))) {
+          const [k, v, ...rest] = each(pageSequence(pair));
           if (v === undefined || rest.length) throw new TypeError('a header must be a name and a value');
           this.append(k, v);
         }
@@ -774,7 +776,7 @@
       async json() { return JSON.parse(await this.text()); }
       async arrayBuffer() { return (await this.#take()).slice().buffer; }
       async bytes() { return (await this.#take()).slice(); }
-      async blob() { return new (the('Blob'))([await this.#take()], { type: this.headers.get('content-type') ?? '' }); }
+      async blob() { return new (the('Blob'))(each([await this.#take()]), { type: this.headers.get('content-type') ?? '' }); }
       async formData() {
         const text = native.decode(await this.#take(), 0, false);
         const data = new (the('FormData'))();
@@ -843,7 +845,7 @@
         if ((this.#method === 'GET' || this.#method === 'HEAD') && hasBody) {
           throw new TypeError('Request with GET/HEAD method cannot have body.');
         }
-        this.#headers = internals.headers(init.headers ?? from?.#headers, mode === 'no-cors' ? 'request-no-cors' : 'request');
+        this.#headers = internals.headers(init.headers, mode === 'no-cors' ? 'request-no-cors' : 'request', from?.#headers);
         if (body.type && !this.#headers.has('content-type')) this.#headers.set('content-type', body.type);
         if (from && !hasBody && cloning !== run()) internals.use(from);
       }
@@ -854,7 +856,7 @@
         internals.asked = (url, method, headers, bytes, options) => {
           const r = new Request(url, { method, body: method === 'GET' || method === 'HEAD' ? undefined : bytes ?? undefined });
           assign(r.#options, options);
-          r.#headers = internals.freeze(new Headers(headers));
+          r.#headers = internals.freeze(new Headers(walkPairs(headers)));
           return r;
         };
         internals.isRequest = (r) => typeof r === 'object' && r !== null && #url in r;
@@ -939,7 +941,7 @@
       get redirected() { return this.#redirected; }
       get headers() { return this.#headers; }
       clone() {
-        const headers = internals.headers(this.#headers, 'none');
+        const headers = internals.headers(undefined, 'none', this.#headers);
         return new Response(internals.cloneBody(this), null, only, {
           status: this.#status, statusText: this.#statusText, url: this.#url, type: this.#type,
           redirected: this.#redirected, veil: this.#veil, source: this.#source, headers: this.#type === 'default' ? headers : internals.freeze(headers),
@@ -1280,7 +1282,7 @@
           const text = () => native.decode(this.#bytes, 0, false).replace(/^\ufeff/, '');
           const mime = this.#mime ?? this.#received.get('content-type') ?? '';
           if (this.#type === 'arraybuffer') this.#cached = this.#bytes.slice().buffer;
-          else if (this.#type === 'blob') this.#cached = new (the('Blob'))([this.#bytes], { type: mime });
+          else if (this.#type === 'blob') this.#cached = new (the('Blob'))(each([this.#bytes]), { type: mime });
           else if (this.#type === 'document') this.#cached = this.#parse(true);
           else {
             try {

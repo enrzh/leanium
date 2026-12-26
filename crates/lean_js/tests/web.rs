@@ -615,3 +615,53 @@ fn properties_that_come_later_are_found() {
     );
     assert!(host.0.borrow().errors.is_empty());
 }
+
+#[test]
+fn select_length_is_an_unsigned_long() {
+    let (mut js, _host) = page("<select><option>a<option>b<option>c</select>");
+    check(
+        &mut js,
+        &[
+            ("s = document.querySelector('select'); s.length = -1; s.length", "3"),
+            ("s.length = '4294967298.9'; s.length", "2"),
+            ("s.length = 1.5; s.length + s.options[0].textContent", "1a"),
+            ("try { s.length = 1n } catch (e) { e.name }", "TypeError"),
+            ("s.length = Infinity; s.length", "0"),
+        ],
+    );
+}
+
+#[test]
+fn page_sequences_use_their_own_iterators() {
+    let (mut js, _host) = page("");
+    check(
+        &mut js,
+        &[
+            (
+                "pair = []; pair[Symbol.iterator] = function* () { yield 'x'; yield 'yes' };
+                 pairs = []; pairs[Symbol.iterator] = function* () { yield pair };
+                 new Headers(pairs).get('x')",
+                "yes",
+            ),
+            ("new URLSearchParams(pairs).toString()", "x=yes"),
+            ("data = new FormData(); data.append('x', 'yes'); new URLSearchParams(data.entries()).toString()", "x=yes"),
+            ("matrix = []; matrix[Symbol.iterator] = function* () { yield* [1, 0, 0, 1, 7, 0] }; new DOMMatrix(matrix).e", "7"),
+            ("new Blob(pair).size + ':' + new File(pair, 'f').size", "4:4"),
+            (
+                "buf = new ArrayBuffer(4); transfers = [];
+                 transfers[Symbol.iterator] = function* () { yield buf };
+                 structuredClone(buf, {transfer: transfers}).byteLength + ':' + buf.byteLength",
+                "4:0",
+            ),
+            (
+                "copy = new Response(null, {headers: pairs}); parts = []; parts[Symbol.iterator] = function* () { yield 'ok' };
+                 original = Array.prototype[Symbol.iterator];
+                 try {
+                   Array.prototype[Symbol.iterator] = () => { throw Error('internal array') };
+                   fd = new FormData(); fd.append('a', new Blob(parts)); copy.clone().headers.get('x') + fd.get('a').size
+                 } finally { Array.prototype[Symbol.iterator] = original }",
+                "yes2",
+            ),
+        ],
+    );
+}
