@@ -360,7 +360,10 @@ impl LayoutResult {
             // Links with nothing but the block in them have no box, but not
             // everything without a box is inline.
             let inline = |n: &NodeId| {
-                let of = |b: &BoxRec| b.kind == Kind::Inline && b.node as usize == n.index();
+                let of = |b: &BoxRec| {
+                    let live = b.extra & crate::boxes::DEAD == 0;
+                    live && b.kind == Kind::Inline && b.node as usize == n.index()
+                };
                 is_link(nodes.doc, *n) || t.boxes.iter().any(of)
             };
             let mut around = nodes.ancestors(own).take_while(|n| *n != node);

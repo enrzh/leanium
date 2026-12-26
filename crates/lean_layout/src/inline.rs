@@ -1299,8 +1299,16 @@ impl Engine<'_> {
                     Is::Float => self.place_float(k.id, fl, px, cx, cw, ch, None, full),
                     Is::Abs | Is::Open => {
                         let y = fl.inner_y();
+                        let x = match k.is == Is::Abs && self.st(k.id).layout.from_line {
+                            // Where the line would have it, were there more.
+                            true => {
+                                let st = self.st(id);
+                                crate::inline::alone(align_last(st), st.text.direction == Direction::Rtl, cx, cx + cw)
+                            }
+                            false => cx,
+                        };
                         let b = self.t.m(k.id);
-                        (b.x, b.y) = (cx - px, y);
+                        (b.x, b.y) = (x - px, y);
                         if k.is == Is::Open {
                             (b.w, b.h) = (0.0, 0.0);
                         }
