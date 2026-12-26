@@ -21,6 +21,7 @@ use crate::ffi;
 use crate::host::{FetchOptions, FetchRequest, FetchResponse, LogLevel, ResponseInfo, TrustedTypes};
 use crate::messages::{self, BroadcastGroup, Endpoint, Family, Mail, Mailbox, Packet};
 use crate::modules::ModuleRequest;
+use crate::relay::ParcelRoom;
 use crate::runtime::{JsConfig, JsRuntime, MemoryPressure};
 use crate::sockets::{SocketEvent, SocketOrder, Ticket};
 use crate::state::Shared;
@@ -40,6 +41,11 @@ impl Parcel {
     /// How much memory it counts for.
     pub fn bytes(&self) -> usize {
         self.0.bytes()
+    }
+
+    /// How many ports move with it.
+    pub fn ports(&self) -> usize {
+        self.0.ports()
     }
 }
 
@@ -350,6 +356,11 @@ fn tell(scope: Scope, args: Args, mut rv: Ret) {
         note.body = Some(bytes);
     }
     if args.length() > 4 {
+        // The other end may be another process, which takes no more.
+        let ports = v8::Local::<v8::Array>::try_from(args.get(6)).map_or(0, |list| crate::bindings::list_length(list) as usize);
+        if ports > ParcelRoom::MAX_PORTS {
+            return crate::bindings::throw_dom(scope, "QuotaExceededError", "too many ports in a message");
+        }
         let Some(packet) = messages::pack(scope, args.get(4), args.get(5), args.get(6)) else { return };
         note.parcel = Some(Parcel(packet));
     }

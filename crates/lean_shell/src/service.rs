@@ -5,7 +5,9 @@
 //! that databases have) is a [`Part`]: its registrations, the versions of their
 //! scripts, and the documents that are open ([`Guest`]). The [`Hub`] of a profile
 //! has all of them, behind one lock, which is never held while something runs or
-//! is fetched. `shelf` keeps scripts in the profile, `keeper` has the workers that
+//! is fetched, nor while a message with ports is sent or dropped: a port that closes
+//! leads anywhere, also back to here. Texts may be sent, as only the [`Post`] or the
+//! desk of a worker is locked for them. `shelf` keeps scripts in the profile, `keeper` has the workers that
 //! run, `jobs` brings new versions in, and `serve` asks for answers.
 //!
 //! The rules:
@@ -527,9 +529,9 @@ impl Guest {
     pub fn listen(&self, bell: Bell, group: Option<BroadcastGroup>) {
         self.post.listen(bell);
         let Some(group) = group else { return };
-        if let Some(part) = lock(&self.hub.state).parts.get_mut(&self.place) {
-            part.group = Some(group);
-        }
+        let old = lock(&self.hub.state).parts.get_mut(&self.place).and_then(|part| part.group.replace(group));
+        // Without the lock.
+        drop(old);
     }
 
     pub fn has_news(&self) -> bool {
@@ -540,17 +542,18 @@ impl Guest {
         self.post.news()
     }
 
-    /// Something for the document that is not of a worker itself but of a port to one.
-    pub fn tell(&self, note: ServiceNote) {
-        self.post.send(note);
+    /// What waits for the document. Having this does not keep the guest.
+    pub fn post(&self) -> Arc<Post> {
+        self.post.clone()
     }
 
     /// What script of the document wants. `page` is what it may do now.
     pub fn told(&self, note: ServiceNote, page: &PageSecurity) -> Result<String, String> {
         let ServiceNote { what, id, texts, parcel, .. } = note;
         let text = |i: usize| texts.get(i).map_or("", String::as_str);
+        // Dropped after the lock.
+        let net = lock(&self.hub.state).net.upgrade().ok_or("the browser is closing")?;
         let mut state = lock(&self.hub.state);
-        let net = state.net.upgrade().ok_or("the browser is closing")?;
         // The user may have removed all there was.
         let part = state.part(net.profile(), &self.place, self.framing.as_ref());
         if !part.seats.iter().any(|s| s.id == self.id) {
@@ -588,7 +591,9 @@ impl Guest {
                 self.hub.wish(&self.place, &what, text(0), id, jobs::Whom::Page(self.post.clone()));
             }
             "post" => {
-                let (Ok(version), Some(parcel)) = (text(0).parse(), parcel) else { return Ok(String::new()) };
+                // In this order, so that a message without a worker is dropped after the lock.
+                let Ok(version) = text(0).parse() else { return Ok(String::new()) };
+                let Some(parcel) = parcel else { return Ok(String::new()) };
                 let from = part.seats.iter().find(|s| s.id == self.id).map(client_texts).unwrap_or_default();
                 // One that is redundant may still run.
                 let running = match state.alive(&self.place, version) {
@@ -656,17 +661,25 @@ impl Hub {
             }
             "clients" => {
                 let all = part.seats.iter().filter(|s| first == "1" || s.controller == Some(version));
-                done(all.flat_map(client_texts).collect());
+                let texts = all.flat_map(client_texts).collect();
+                drop(state);
+                done(texts);
             }
-            "client" => done(part.seats.iter().find(|s| s.id == first).map(client_texts).unwrap_or_default()),
+            "client" => {
+                let texts = part.seats.iter().find(|s| s.id == first).map(client_texts).unwrap_or_default();
+                drop(state);
+                done(texts);
+            }
             "post" => {
                 let from = part.about(Some(version)).to_vec();
                 let post = part.seats.iter().find(|s| s.id == first).map(|s| s.post.clone());
+                let other = first.parse().ok().and_then(|v| state.alive(place, v));
+                // Its ports may close if there is no room for it.
+                drop(state);
                 if let Some(post) = post {
                     post.send(ServiceNote { parcel, ..ServiceNote::new("message", 0, from) });
-                } else if let Some(other) = first.parse().ok().and_then(|v| state.alive(place, v)) {
+                } else if let Some(other) = other {
                     // `registration.active.postMessage()` of a worker itself.
-                    drop(state);
                     other.begin(ServiceNote { parcel, ..ServiceNote::new("message", 0, Vec::new()) }, false);
                 }
             }

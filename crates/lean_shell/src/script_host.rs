@@ -563,6 +563,7 @@ impl Services {
             fonts_told: false,
             looked_through: None,
             canvas_fonts: CanvasFonts::default(),
+            script_fonts: ScriptFonts::default(),
             frames: Frames::default(),
             web: WebStorage::default(),
             encoding: encoding_rs::UTF_8,

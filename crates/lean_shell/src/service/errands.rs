@@ -127,8 +127,12 @@ impl Hub {
                 continue;
             }
             if state.net.strong_count() == 0 {
-                state.errands.waiting.clear();
-                break;
+                let left = std::mem::take(&mut state.errands.waiting);
+                state.errands.hands -= 1;
+                // Nobody but these may know those who have asked, with messages that wait.
+                drop(state);
+                drop(left);
+                return;
             }
             // What is only held up is done by the thread that holds it up.
             let now = Instant::now();

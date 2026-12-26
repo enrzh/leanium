@@ -27,13 +27,13 @@ const REST: Duration = Duration::from_millis(300);
 const LOST: Duration = Duration::from_secs(30);
 
 /// Takes the bytes of the wrong words of a text, in order, on any thread.
-pub type Found = Box<dyn FnOnce(Vec<Range<usize>>) + Send>;
+pub type WhenChecked = Box<dyn FnOnce(Vec<Range<usize>>) + Send>;
 
 /// What finds words that are written wrong. Texts go nowhere else.
 #[derive(Clone)]
 pub struct Checker {
     /// Looks for the wrong words of a text and tells them later, without keeping the caller.
-    pub wrong: Rc<dyn Fn(&str, Found)>,
+    pub wrong: Rc<dyn Fn(&str, WhenChecked)>,
     /// What may be meant by a word.
     pub guesses: Rc<dyn Fn(&str) -> Vec<String>>,
 }
@@ -227,9 +227,9 @@ mod tests {
     #[test]
     fn one_run_at_a_time_for_the_last_words() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let asked: Rc<std::cell::RefCell<Vec<(String, Found)>>> = Rc::default();
+        let asked: Rc<std::cell::RefCell<Vec<(String, WhenChecked)>>> = Rc::default();
         let log = asked.clone();
-        let wrong = move |text: &str, found: Found| log.borrow_mut().push((text.to_owned(), found));
+        let wrong = move |text: &str, found: WhenChecked| log.borrow_mut().push((text.to_owned(), found));
         let checker = Checker { wrong: Rc::new(wrong), guesses: Rc::new(|_| Vec::new()) };
         let mut state = State { checker: Some(checker), ..State::default() };
         let woken = Arc::new(AtomicUsize::new(0));

@@ -65,9 +65,11 @@ impl Attendant {
                     return Err("too many documents".into());
                 }
                 let news = self.news()?;
-                // Its ports speak through what waits for it.
-                let post = guest.clone();
-                let room = self.room.with_ports(false, move |_, note| post.tell(note));
+                // Its ports speak through what waits for it. They do not have the guest: whoever
+                // uses a port may be the last to have its line, anywhere, and the end of a guest
+                // is for the hub to hear of.
+                let post = guest.post();
+                let room = self.room.with_ports(false, move |_, note| post.send(note));
                 lock(&self.guests).insert(document, (guest.clone(), room));
                 let first = news.clone();
                 // It rings while others wait, so it only says where to look.
@@ -225,6 +227,24 @@ mod tests {
         plain.take(0, Serve::Listen(FIRST)).unwrap();
         say(&mut plain, FIRST, "list", &[]);
         assert_eq!(hears(&said), refused);
+    }
+
+    /// Whoever has the ports last must not end the guest, as that locks the hub.
+    #[test]
+    fn the_ports_of_a_document_do_not_keep_its_guest() {
+        let client = Arc::new(Client::new(ClientConfig::default()));
+        let (mut page, _said) = process(&client, "https://a.test/");
+        page.take(0, Serve::Listen(FIRST)).unwrap();
+        let guest = Arc::downgrade(&page.guest(FIRST).unwrap());
+        let room = lock(&page.guests).get(&FIRST).unwrap().1.clone();
+        page.take(0, Serve::Gone(FIRST)).unwrap();
+        // The thread that sends may have it for a moment.
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while guest.upgrade().is_some() {
+            assert!(std::time::Instant::now() < end, "the guest is still there");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(room);
     }
 
     #[test]

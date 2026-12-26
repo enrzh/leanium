@@ -1,3 +1,4 @@
+use lean_js::ParcelRoom;
 use lean_net::ClientConfig;
 
 use super::*;
@@ -145,6 +146,81 @@ fn bodies_are_counted_in_bytes() {
     let soon = std::time::Instant::now() + Duration::from_secs(5);
     assert!(running.piece(first, soon, None).unwrap().is_err());
     running.end();
+}
+
+/// Has workers run in processes that take what they are told, and say nothing.
+fn starts_silent_ones(c: &Arc<Client>) {
+    service_workers_apart(c, Arc::new(|mut workshop: Workshop| {
+        let _reports = workshop.reports();
+        while workshop.next(|_| true) {}
+        Ok(())
+    }));
+}
+
+/// Does something that must not wait for a lock that it has itself.
+fn in_time(what: impl FnOnce() + Send + 'static) {
+    let (done, end) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        what();
+        done.send(()).unwrap();
+    });
+    end.recv_timeout(Duration::from_secs(20)).expect("it locks itself");
+}
+
+#[test]
+fn a_worker_that_does_not_say_that_it_ran_is_told_only_so_much() {
+    let c = client(Profile::ephemeral());
+    let page = PageSecurity::new(&url("https://a.test/"), &[], None);
+    starts_silent_ones(&c);
+    let (hub, _, running) = run(&c, &page, "0");
+    let ask = || hub.told_by(&running, "clients", 7, &["1".to_owned()], None);
+    (0..1000).for_each(|_| ask());
+    assert_eq!(running.waiting(), (1000, 1000, 0));
+    // Its questions fail now, but it goes on.
+    ask();
+    assert_eq!(running.waiting(), (1001, 1000, 1));
+    assert!(!running.is_over());
+    // Its events are counted for themselves, also those that it says are over.
+    let event = || running.begin(ServiceNote { body: Some(vec![0; 40 << 20]), ..ServiceNote::new("message", 0, Vec::new()) }, false);
+    let first = event().unwrap();
+    running.on_note(ServiceNote::new("settled", first, vec!["1".into()]), &Weak::new());
+    assert!(event().is_none());
+    // One that asks on and on is ended.
+    (0..5000).for_each(|_| ask());
+    assert!(running.waiting().0 <= 2001);
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    while !running.is_over() || running.waiting().0 > 0 {
+        assert!(std::time::Instant::now() < end, "it goes on");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn messages_are_sent_and_dropped_without_the_lock_of_the_hub() {
+    let c = client(Profile::ephemeral());
+    let page = PageSecurity::new(&url("https://a.test/"), &[], None);
+    starts_silent_ones(&c);
+    let (hub, _, running) = run(&c, &page, "0");
+    let guest = page.guest().unwrap();
+    let theirs = hub.clone();
+    guest.listen(Bell::of(Arc::new(move || drop(lock(&theirs.state)))), None);
+    let parcel = ParcelRoom::default().parcel(vec![1], Vec::new(), &[]);
+    let (theirs, worker, to) = (hub.clone(), running.clone(), vec![guest.id.clone()]);
+    in_time(move || theirs.told_by(&worker, "post", 0, &to, parcel));
+    assert_eq!(guest.news().iter().map(|n| n.what.as_str()).collect::<Vec<_>>(), ["message"]);
+    // A message with a port that waits for a worker which ends. The port says so.
+    let (closed, says) = std::sync::mpsc::channel();
+    let theirs = Mutex::new((hub.clone(), closed));
+    let room = ParcelRoom::default().with_ports(false, move |_, note| {
+        let (hub, closed) = &*lock(&theirs);
+        drop(lock(&hub.state));
+        let _ = closed.send(note.what);
+    });
+    let parcel = room.parcel(vec![1], Vec::new(), &[1]);
+    assert!(running.begin(ServiceNote { parcel, ..ServiceNote::new("message", 0, Vec::new()) }, false).is_some());
+    let profile = c.profile().clone();
+    in_time(move || clear(&profile, &|_, _| true));
+    assert_eq!(says.recv_timeout(Duration::from_secs(20)).as_deref(), Ok("port-closed"));
 }
 
 #[test]

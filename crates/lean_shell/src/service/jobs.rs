@@ -188,19 +188,17 @@ impl State {
 impl Hub {
     /// Has a job done after those before it.
     fn queue(self: &Arc<Self>, mut job: Job) {
-        let state = &mut *lock(&self.state);
-        let room = state.errands.len() < MAX_ERRANDS;
-        match state.parts.get_mut(&job.place).filter(|p| room && p.queued < MAX_JOBS) {
-            Some(part) => {
+        {
+            let state = &mut *lock(&self.state);
+            let room = state.errands.len() < MAX_ERRANDS;
+            if let Some(part) = state.parts.get_mut(&job.place).filter(|p| room && p.queued < MAX_JOBS) {
                 part.queued += 1;
                 job.part = part.number;
-                state.send_for(self, Errand::Job(job), Duration::ZERO);
+                return state.send_for(self, Errand::Job(job), Duration::ZERO);
             }
-            None => {
-                if let Some((whom, id)) = job.asked {
-                    whom.tell("fail", id, vec!["TypeError".into(), "too many workers are registered at a time".into()]);
-                }
-            }
+        }
+        if let Some((whom, id)) = job.asked {
+            whom.tell("fail", id, vec!["TypeError".into(), "too many workers are registered at a time".into()]);
         }
     }
 
@@ -214,12 +212,15 @@ impl Hub {
     }
 
     fn work(self: &Arc<Self>, mut job: Job) {
-        let mut asked = job.asked.take();
+        // This stays until the end: it may be the last to know who has asked, and the hub is
+        // locked for some answers.
+        let asked = job.asked.take();
+        let mut is_told = false;
         let mut answer = |result: Result<Vec<String>, Refusal>| {
-            let Some((whom, id)) = asked.take() else { return };
+            let Some((whom, id)) = asked.as_ref().filter(|_| !std::mem::replace(&mut is_told, true)) else { return };
             match result {
-                Ok(texts) => whom.tell("done", id, texts),
-                Err((name, why)) => whom.tell("fail", id, vec![name.to_owned(), why]),
+                Ok(texts) => whom.tell("done", *id, texts),
+                Err((name, why)) => whom.tell("fail", *id, vec![name.to_owned(), why]),
             }
         };
         if let Err(why) = self.renew(&job, &mut answer) {
@@ -232,9 +233,9 @@ impl Hub {
         let place = &job.place;
         let gone = || failed("the user has removed the data of the site");
         // What is there already.
-        let (net, framing, old) = {
+        let net = lock(&self.state).net.upgrade().ok_or_else(|| failed("the browser is closing"))?;
+        let (framing, old) = {
             let state = &mut *lock(&self.state);
-            let net = state.net.upgrade().ok_or_else(|| failed("the browser is closing"))?;
             let part = state.part_of(job).ok_or_else(gone)?;
             let framing = part.framing.clone();
             let mut old = None;
@@ -265,7 +266,7 @@ impl Hub {
             } else if part.registrations.len() >= MAX_REGISTRATIONS {
                 return Err(("QuotaExceededError", "the site has too many service workers".into()));
             }
-            (net, framing, old)
+            (framing, old)
         };
 
         // The script, and what it had imported.

@@ -11,7 +11,7 @@ use lean_js::{
     ParcelRoom, ResponseInfo, ResponseKind, ServiceNote, ServiceReport, WorkerScriptKind, WorkerSource,
 };
 
-use crate::far::notes::{bytes, is_brief, read_note, text, write_note};
+use crate::far::notes::{bytes, is_brief, is_crowded, read_note, text, write_note};
 
 /// Longest address, and longest text of a request.
 const MAX_URL: usize = 2 << 20;
@@ -131,6 +131,7 @@ impl Order {
                 to.list(&b.about, |to, t| to.text(t));
                 to.list(&b.languages, |to, t| to.text(t));
             }
+            Order::Note(note) if is_crowded(&note) => return None,
             Order::Note(note) => {
                 to.u8(1);
                 write_note(to, note, room, &mut given);
@@ -257,6 +258,7 @@ impl Report {
                 to.u8(code(&SCRIPTS, &kind));
                 to.text(&url);
             }
+            Report::Service(ServiceReport::Note(note)) if is_crowded(&note) => return None,
             Report::Service(ServiceReport::Note(note)) => {
                 to.u8(5);
                 write_note(to, note, room, &mut given);

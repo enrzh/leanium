@@ -47,6 +47,13 @@ const MAX_HEAD: usize = 1 << 20;
 /// Bytes of what the worker is sent with its events, and of what it sends with
 /// requests that wait.
 const MAX_CARRIED: usize = 64 << 20;
+/// What a worker is told before its script has run, without its events: so many notes with so
+/// many bytes, then its questions fail. With twice as many it is ended.
+const MAX_TOLD: usize = 1000;
+const MAX_TOLD_BYTES: usize = 16 << 20;
+/// What a note counts for besides its bytes, and each of its texts.
+const EACH_NOTE: usize = 256;
+const EACH_TEXT: usize = 32;
 /// Characters of what a page hears of an error.
 const MAX_LOG: usize = 1000;
 pub(super) const MAX_SCRIPT: usize = 8 << 20;
@@ -85,6 +92,10 @@ struct Desk {
     used: Option<Instant>,
     /// What came before its script had run.
     held: Vec<ServiceNote>,
+    /// How many of those are no events, and their bytes.
+    told: (usize, usize),
+    /// Bytes of those that are. The worker may have said that they are over.
+    begun: usize,
     events: HashMap<u32, Event>,
     fetches: HashMap<u32, CancelHandle>,
     /// Scripts that it wants while it is installed, how many it has asked for,
@@ -127,6 +138,22 @@ impl Desk {
         self.ran.is_none() || self.events.values().any(|e| e.settled.is_none() || e.read)
     }
 
+    /// Holds a note that is no event until the script has run. `false` if the worker has to
+    /// be ended.
+    fn hold(&mut self, mut note: ServiceNote) -> bool {
+        let fits = |(number, bytes): (usize, usize), size: usize, times: usize| number < times * MAX_TOLD && bytes.saturating_add(size) <= times * MAX_TOLD_BYTES;
+        if note.what == "done" && !fits(self.told, weight(&note), 1) {
+            note = ServiceNote::new("fail", note.id, vec!["QuotaExceededError".into(), "the service worker asks too much".into()]);
+        }
+        let size = weight(&note);
+        let has_room = fits(self.told, size, 2);
+        if has_room {
+            self.told = (self.told.0 + 1, self.told.1 + size);
+            self.held.push(note);
+        }
+        has_room
+    }
+
     /// Forgets an event that nobody waits for any more.
     fn tidy(&mut self, id: u32) {
         if self.events.get(&id).is_some_and(|e| e.settled.is_some() && !e.read) {
@@ -166,8 +193,8 @@ pub(super) fn config(jitless: bool, languages: &[String]) -> JsConfig {
 
 /// What a note takes in memory for as long as it waits.
 fn weight(note: &ServiceNote) -> usize {
-    let texts = note.texts.iter().map(String::len).sum::<usize>();
-    note.body.as_ref().map_or(0, Vec::len) + texts + note.parcel.as_ref().map_or(0, lean_js::Parcel::bytes)
+    let texts = note.texts.iter().map(|t| t.len() + EACH_TEXT).sum::<usize>();
+    EACH_NOTE + note.body.as_ref().map_or(0, Vec::len) + texts + note.parcel.as_ref().map_or(0, lean_js::Parcel::bytes)
 }
 
 impl Running {
@@ -227,11 +254,11 @@ impl Running {
         lock(&self.desk).used.unwrap_or(self.began)
     }
 
-    /// Ends it, whatever it does. Never waits.
+    /// Ends it, whatever it does. Never waits. The hub may be locked, so what is `held`,
+    /// which can have ports, is left to the thread of [`keep`](Self::keep).
     pub fn end(&self) {
         let desk = &mut *lock(&self.desk);
         desk.over = true;
-        desk.held.clear();
         desk.queue.clear();
         desk.imports.clear();
         desk.fetches.values().for_each(CancelHandle::cancel);
@@ -249,6 +276,14 @@ impl Running {
         self.installs.store(false, Ordering::Relaxed);
     }
 
+    /// How many notes wait for its script to run, and how many of them are answers and errors.
+    #[cfg(test)]
+    pub fn waiting(&self) -> (usize, usize, usize) {
+        let held = &lock(&self.desk).held;
+        let of = |what: &str| held.iter().filter(|n| n.what == what).count();
+        (held.len(), of("done"), of("fail"))
+    }
+
     // ----- what it is told -----
 
     /// Tells it something that is no event.
@@ -256,7 +291,13 @@ impl Running {
         let desk = &mut *lock(&self.desk);
         match desk.ran {
             _ if desk.over => {}
-            None => desk.held.push(note),
+            // The thread that hears it ends it, as this has the desk.
+            None if self.failed.load(Ordering::Relaxed) => {}
+            None => {
+                if !desk.hold(note) {
+                    self.failed.store(true, Ordering::Relaxed);
+                }
+            }
             Some(_) => self.worker.send(note),
         }
     }
@@ -269,6 +310,12 @@ impl Running {
         let all: usize = desk.events.values().map(|e| e.carries).sum();
         if desk.over || desk.events.len() >= MAX_EVENTS || carries > MAX_CARRIED.saturating_sub(all) {
             return None;
+        }
+        if desk.ran.is_none() {
+            if desk.held.len() >= MAX_EVENTS + 2 * MAX_TOLD || carries > MAX_CARRIED.saturating_sub(desk.begun) {
+                return None;
+            }
+            desk.begun += carries;
         }
         desk.last = desk.last.wrapping_add(1).max(1);
         let id = desk.last;
@@ -402,6 +449,8 @@ impl Running {
             }
         }
         self.end();
+        let held = std::mem::take(&mut lock(&self.desk).held);
+        drop(held);
         if let Some(hub) = hub.upgrade() {
             lock(&hub.state).running.retain(|w| !Arc::ptr_eq(w, &self));
             hub.turn.notify_all();

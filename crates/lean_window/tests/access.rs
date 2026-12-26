@@ -13,7 +13,7 @@ use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
 use lean_ipc::access::{state, Touch};
 use lean_window::input::{Key, Mods};
 use lean_window::ui::HEIGHT;
-use lean_window::{Browser, Checker, Found, Options};
+use lean_window::{Browser, Checker, Options, WhenChecked};
 
 const SIZE: (u32, u32) = (700, 500);
 /// The colour of the lines below wrong words.
@@ -193,7 +193,7 @@ fn the_system_can_take_every_tree() {
 
 fn checker() -> Checker {
     // From another thread and late, as the system's.
-    let wrong = |text: &str, found: Found| {
+    let wrong = |text: &str, found: WhenChecked| {
         let all = text.match_indices("wrod").map(|(i, w)| i..i + w.len()).collect();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));

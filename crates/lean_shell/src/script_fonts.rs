@@ -97,7 +97,9 @@ impl ScriptFonts {
 /// Only the first rule: a page can close it and begin another one.
 fn first_face(css: &str, base_url: Option<Url>) -> Option<FontFace> {
     let sheet = Stylesheet::parse(css, &SheetOptions { base_url, quirks: false });
-    sheet.font_faces().next().cloned()
+    // The iterator has to go before the sheet.
+    let face = sheet.font_faces().next().cloned();
+    face
 }
 
 /// What script has said, as a rule.
