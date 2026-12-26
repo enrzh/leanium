@@ -136,6 +136,14 @@ impl Block {
         }
     }
 
+    /// The values of transitions, which hold above important rules, and those of animations.
+    pub fn moving(animations: Vec<Decl>, transitions: Vec<Decl>) -> Block {
+        let normal = animations.len();
+        let mut decls = animations;
+        decls.extend(transitions);
+        Block { normal, ..Block::of(decls) }
+    }
+
     /// Without the declarations that do not set one of these properties. For
     /// a logical one that is about its name in horizontal text.
     pub fn only(self, wanted: &[PropertyId]) -> Block {

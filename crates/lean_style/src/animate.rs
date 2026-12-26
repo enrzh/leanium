@@ -2679,8 +2679,12 @@ impl Styler {
         let mut cost = Cost::Compositor;
         let mut moving = 0;
         t.inherits = false;
-        let mut declared: Vec<Decl> = Vec::new();
+        let mut declared: [Vec<Decl>; 2] = Default::default();
         {
+            let is_transition = |s: &Stack| {
+                let mut own = s.by.iter().filter_map(|b| list_all.get(*t.animations.get(b.0 as usize)? as usize)?.as_ref());
+                own.all(|a| matches!(a.kind, Kind::Transition { .. }))
+            };
             let by = self.mixer(&base_style);
             for s in &t.stacks {
                 match &s.prop {
@@ -2691,7 +2695,7 @@ impl Styler {
                             continue;
                         };
                         let v = v.map_or(CustomValue::Initial, CustomValue::Text);
-                        declared.push(Decl::Custom(Rc::new((name.clone(), v))));
+                        declared[usize::from(is_transition(s))].push(Decl::Custom(Rc::new((name.clone(), v))));
                     }
                     Prop::Long(id) => {
                         cost = cost.max(cost_of(*id, &base_style));
@@ -2708,16 +2712,17 @@ impl Styler {
                         if is_for_units(*id) {
                             let v = fold(list_all, &t.animations, s, &base_style, &by);
                             if let Val::Long(v) = v {
-                                declared.push(Decl::Value(v));
+                                declared[usize::from(is_transition(s))].push(Decl::Value(v));
                             }
                         }
                     }
                 }
             }
         }
-        if !declared.is_empty() {
+        if declared.iter().any(|d| !d.is_empty()) {
             // Others are computed with these.
-            let block = Block::of(declared);
+            let [animations, transitions] = declared;
+            let block = Block::moving(animations, transitions);
             let c = self.compute(key, list, With::Block(&block));
             self.explicit_ids.add_all(&c.explicit);
             style = c.style;

@@ -1857,6 +1857,11 @@ mod tests {
     #[test]
     fn a_site_has_one_compiler_at_a_time() {
         let _alone = SLOTS.lock().unwrap_or_else(PoisonError::into_inner);
+        // The compiler that another test left alone is still there for some seconds, and would be to blame.
+        let begun = Instant::now();
+        while !compiling().left.is_empty() && begun.elapsed() < PATIENCE * 3 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let (a, b, c) = (Trouble::default(), Trouble::default(), Trouble::default());
         let short = Duration::from_millis(50);
         let one = Slot::take(&a, QUEUE).unwrap();

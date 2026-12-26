@@ -360,7 +360,9 @@ fn has_names(name: &str) -> bool {
         "position-anchor",
         "position-try",
     ];
-    starts.iter().any(|s| name.starts_with(s))
+    // All words of these are of CSS.
+    let is_variant = name.starts_with("font-variant") && name != "font-variant-alternates";
+    !is_variant && starts.iter().any(|s| name.starts_with(s))
 }
 
 struct Writer<'a> {

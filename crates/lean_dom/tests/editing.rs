@@ -39,6 +39,10 @@ fn page_in(attribute: &str, html: &str) -> Page {
             if c != '[' {
                 to = Some(place);
             }
+            // A text that was only this mark is gone, with the mark in it.
+            if rest.is_empty() {
+                break;
+            }
         }
     }
     Page { doc, host, at: (from.expect("start"), to.expect("end")), editing: Editing::default() }

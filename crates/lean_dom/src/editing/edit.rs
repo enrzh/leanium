@@ -265,7 +265,7 @@ impl<T: Tree> Editor<'_, T> {
         } else if !open {
             at = self.prune(at, false);
         }
-        self.tidy(at, spaces);
+        at = self.tidy(at, spaces);
         if !open {
             self.fill(at);
             at = self.flow().enter(at);
@@ -445,10 +445,10 @@ impl<T: Tree> Editor<'_, T> {
         }
     }
 
-    /// White space that was seen next to a place stays that way.
-    fn tidy(&mut self, at: Spot, spaces: (bool, bool)) {
+    /// White space that was seen next to a place stays that way. Returns where the place is then.
+    fn tidy(&mut self, mut at: Spot, spaces: (bool, bool)) -> Spot {
         if self.keeps {
-            return;
+            return at;
         }
         let nbsp = NBSP.to_string();
         for (seen, ahead) in [(spaces.0, false), (spaces.1, true)] {
@@ -460,9 +460,16 @@ impl<T: Tree> Editor<'_, T> {
             let Some((Unit::Char(' '), Spot::Text(n, i))) = found else { continue };
             let (from, to) = if ahead { (i.saturating_sub(1), i) } else { (i, i + 1) };
             if !flow.shows(Spot::Text(n, from), Spot::Text(n, to)) {
-                self.splice(n, from, to, &nbsp);
+                let done = self.splice(n, from, to, &nbsp);
+                // The new one has more bytes.
+                if let Spot::Text(own, end) = &mut at {
+                    if done && *own == n && *end >= to {
+                        *end += nbsp.len() - (to - from);
+                    }
+                }
             }
         }
+        at
     }
 
     /// An empty line gets a `<br>`, as nobody would see it.
@@ -583,7 +590,7 @@ impl<T: Tree> Editor<'_, T> {
         let front = self.front(br);
         self.tidy(front, (spaces.0, false));
         let at = self.behind(br);
-        self.tidy(at, (false, spaces.1));
+        let at = self.tidy(at, (false, spaces.1));
         if self.flow().is_filler(br) {
             // The last one of a block opens no line.
             if let Some(filler) = self.tree.element("br") {
@@ -624,11 +631,11 @@ impl<T: Tree> Editor<'_, T> {
                     self.tree.insert(new, n, None);
                 }
                 let start = self.inmost(new);
-                self.tidy(start, (false, spaces.1));
+                let start = self.tidy(start, (false, spaces.1));
                 self.fill(start);
                 // The line in front may have nothing in it.
                 let front = self.front(new);
-                self.tidy(front, (spaces.0, false));
+                let front = self.tidy(front, (spaces.0, false));
                 let open = match self.flow().prev(front) {
                     None | Some((Unit::Edge, _)) => self.tree.element(self.separator),
                     Some((Unit::Br(_), _)) => self.tree.element("br"),
@@ -676,11 +683,11 @@ impl<T: Tree> Editor<'_, T> {
         }
         if let Some(old) = self.doc().prev_sibling(new) {
             let end = self.last_in(old);
-            self.tidy(end, (spaces.0, false));
+            let end = self.tidy(end, (spaces.0, false));
             self.fill(end);
         }
         let start = self.inmost(new);
-        self.tidy(start, (false, spaces.1));
+        let start = self.tidy(start, (false, spaces.1));
         self.fill(start);
         self.flow().hug_ahead(self.inmost(new))
     }

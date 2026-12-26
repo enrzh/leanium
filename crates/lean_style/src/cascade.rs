@@ -39,6 +39,8 @@ fn by_importance<'s>(matched: &[Matched<'s>]) -> Vec<Matched<'s>> {
     // Importance reverses the order of origins, contexts and layers.
     important.sort_by_key(|m| {
         (
+            // Only transitions have important ones there, and nothing is above them.
+            m.context == u32::MAX,
             m.origin == Origin::UserAgent,
             u32::MAX - m.context,
             m.origin == Origin::Inline,
