@@ -90,7 +90,7 @@ impl Drop for Line {
 
 fn window(v: Viewport) -> Window {
     let side = |v: f32| v.clamp(1.0, 32_768.0);
-    Window { width: side(v.width), height: side(v.height), scale: v.device_pixel_ratio.clamp(0.25, 8.0) }
+    Window { width: side(v.width), height: side(v.height), scale: v.device_pixel_ratio.clamp(0.25, 10.0) }
 }
 
 fn boxes(size: Viewport) -> Picture {
