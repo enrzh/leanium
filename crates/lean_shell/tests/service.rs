@@ -20,7 +20,7 @@ const WORKER: &str = "
       if (url.pathname === '/made') e.respondWith(new Response('made by ' + e.request.method, { headers: { 'x-from': 'worker' } }));
       if (url.pathname === '/kept') e.respondWith(caches.match('/kept'));
       if (url.pathname === '/bad') e.respondWith(Promise.reject(new Error('no')));
-      if (url.pathname === '/page/offline') e.respondWith(new Response('<!doctype html><title>offline</title>', { headers: { 'content-type': 'text/html' } }));
+      if (url.pathname === '/page/offline') e.respondWith(new Response('<!doctype html><title>offline</title><script>0</script>', { headers: { 'content-type': 'text/html' } }));
       if (url.pathname === '/w.js') {
         const r = new Response('postMessage([self.origin, location.origin].join())', { headers: { 'content-type': 'text/javascript' } });
         for (const [name, value] of [['url', 'http://b.localhost/x.js'], ['type', 'basic'], ['redirected', true]]) Object.defineProperty(r, name, { value });
@@ -93,7 +93,7 @@ fn serve() -> (SocketAddr, Shared) {
                     let site = &mut *site.lock().unwrap();
                     site.asked.push(format!("{method} {path}"));
                     site.marked += usize::from(lines.iter().any(|l| l == "service-worker: script"));
-                    let page = || ("Content-Type: text/html".to_owned(), "<!doctype html><title>online</title>".to_owned());
+                    let page = || ("Content-Type: text/html".to_owned(), "<!doctype html><title>online</title><script>0</script>".to_owned());
                     site.files.get(&path).cloned().unwrap_or_else(page)
                 };
                 let _ = write!(stream, "HTTP/1.1 200 OK\r\n{head}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());

@@ -261,6 +261,7 @@
       #init; #reply = null; #answered = false;
       constructor(type, init) {
         super(type, init);
+        the('Request');
         if (!internals.isRequest(init?.request)) throw new TypeError("'request' is not a Request");
         this.#init = init;
       }
@@ -341,6 +342,7 @@
         clientId, resultingClientId, isReload, ...headers] = texts;
       const pairs = [];
       for (let i = 0; i + 1 < headers.length; i += 2) pairs.push([headers[i], headers[i + 1]]);
+      the('Request');
       const request = internals.asked(url, method, pairs, body, { mode, credentials, redirect, cache, destination, referrer, referrerPolicy, integrity });
       const event = new FetchEvent('fetch', { request, clientId, resultingClientId, isReload: isReload === '1', cancelable: true });
       respondsWith(event, (answer) => reply(id, answer));

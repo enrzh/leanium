@@ -646,7 +646,11 @@
     });
     const begin = async (names, mode) => (await base()).transaction(names, mode);
     const range = () => the('IDBKeyRange');
-    const requestOf = (r) => (internals.isRequest(r) ? r : new (the('Request'))(r));
+    // `isRequest` comes with the class, which is made when it is first asked for.
+    const requestOf = (r) => {
+      const Request = the('Request');
+      return internals.isRequest(r) ? r : new Request(r);
+    };
     const withoutQuery = (url) => {
       const at = url.indexOf('?');
       return at < 0 ? url : url.slice(0, at);

@@ -136,16 +136,16 @@ impl JsHost for Relay {
         self.0.borrow_mut().store_code_cache(key, bytes)
     }
 
+    fn told(&mut self, view: &DomView, name: &str, values: &[HostArg]) -> JsValue {
+        self.0.borrow_mut().told(view, name, values)
+    }
+
     fn offers_services(&mut self) -> bool {
         self.0.borrow_mut().offers_services()
     }
 
     fn service(&mut self, note: ServiceNote) -> Result<String, String> {
         self.0.borrow_mut().service(note)
-    }
-
-    fn told(&mut self, view: &DomView, name: &str, values: &[HostArg]) -> JsValue {
-        self.0.borrow_mut().told(view, name, values)
     }
 
     fn chosen_files(&mut self, view: &DomView, input: NodeId) -> Option<Vec<ChosenFile>> {
