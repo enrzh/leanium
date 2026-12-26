@@ -125,6 +125,7 @@ impl Feeder {
             get,
             shows,
             variants: Vec::new(),
+            room: None,
             now: 0,
             tracks: Vec::new(),
             offsets: BTreeMap::new(),
@@ -316,6 +317,8 @@ struct Work {
     shows: bool,
     /// By their rates; none if the stream has one quality.
     variants: Vec<Variant>,
+    /// Their room.
+    room: Option<Held>,
     now: usize,
     /// The first is that of the pictures; the second has their sound, if that comes on
     /// its own.
@@ -357,6 +360,7 @@ impl Work {
                     })
                 };
                 let shown = |v: &Variant| v.size.is_some() || v.codecs.as_ref().is_none_or(|c| c.contains("avc") || c.contains("vp09") || c.contains("av01"));
+                self.room = Some(master.room);
                 let mut all = master.variants;
                 if all.iter().any(playable) {
                     all.retain(playable);

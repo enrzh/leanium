@@ -3,15 +3,24 @@
 //! and counts have limits, and only addresses of the web are taken. What the
 //! lists name is requested through the same gate as all else.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
+use lean_ipc::act::MAX_URL;
 use lean_style::Url;
+
+use crate::held::Held;
+use crate::stream::HELD;
 
 /// What every list begins with.
 pub(crate) const MARK: &[u8] = b"#EXTM3U";
-/// The longest list, and the most entries of one.
-pub(crate) const MAX_LIST: usize = 4 << 20;
-const MAX_PIECES: usize = 50_000;
+/// The longest list, and the most entries of one: enough for a stream that lets one go back a
+/// whole day, in pieces of a second.
+pub(crate) const MAX_LIST: usize = 16 << 20;
+const MAX_PIECES: usize = 100_000;
+/// The most that all addresses of a list take. A list has only the ends of them, but each is
+/// kept as a whole.
+const MAX_NAMES: usize = 32 << 20;
 const MAX_VARIANTS: usize = 200;
 /// Seconds of a piece, and of all.
 const MAX_LONG: f64 = 3600.0;
@@ -24,10 +33,12 @@ pub(crate) enum Playlist {
 }
 
 /// The same film in several qualities.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Master {
     pub variants: Vec<Variant>,
     pub sounds: Vec<Rendition>,
+    /// The room of all this.
+    pub room: Held,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -54,13 +65,15 @@ pub(crate) struct Rendition {
 }
 
 /// The pieces of one quality, in order.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Pieces {
     /// About how long each is, in microseconds.
     pub target: i64,
     pub pieces: Vec<Piece>,
     /// Nothing will be added.
     pub ends: bool,
+    /// The room of all this, in what all players share.
+    pub room: Held,
 }
 
 /// A part of a file, or all of it.
@@ -170,13 +183,17 @@ impl Told {
     }
 }
 
-/// Reads a list that came from `base`. `None` for what is none, or is damaged.
+/// Reads a list that came from `base`. `None` for what is none, or is damaged, or if there is no
+/// room for it.
 pub(crate) fn read(text: &str, base: &str) -> Option<Playlist> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let base = Url::parse(base).ok()?;
+    let names = Cell::new(0usize);
     let link = |to: &str| {
         let url = base.join(to.trim()).ok()?;
-        matches!(url.scheme(), "http" | "https").then(|| String::from(url))
+        names.set(names.get().saturating_add(url.as_str().len()));
+        let fits = url.as_str().len() <= MAX_URL && names.get() <= MAX_NAMES;
+        (fits && matches!(url.scheme(), "http" | "https")).then(|| String::from(url))
     };
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
     if !lines.next()?.starts_with("#EXTM3U") {
@@ -184,10 +201,12 @@ pub(crate) fn read(text: &str, base: &str) -> Option<Playlist> {
     }
     let is_master = text.contains("#EXT-X-STREAM-INF:");
     if is_master {
-        return master(lines, &link);
+        let mut all = master(lines, &link)?;
+        // The rest of it is words of the text.
+        return all.room.grow_to(names.get().saturating_add(text.len())).then_some(Playlist::Master(all));
     }
 
-    let mut out = Pieces::default();
+    let mut out = Pieces { target: 0, pieces: Vec::new(), ends: false, room: HELD.share() };
     let (mut number, mut stretch) = (0u64, 0u64);
     let (mut lock, mut head) = (Told::Open, None);
     let (mut long, mut part, mut missing) = (None, None, false);
@@ -208,7 +227,8 @@ pub(crate) fn read(text: &str, base: &str) -> Option<Playlist> {
                 None => None,
             };
             last = (url.clone(), range.map_or(0, |r| r.1.saturating_add(1)));
-            if out.pieces.len() >= MAX_PIECES {
+            let all = (out.pieces.len() + 1).saturating_mul(size_of::<Piece>()).saturating_add(names.get());
+            if out.pieces.len() >= MAX_PIECES || !out.room.grow_to(all) {
                 return None;
             }
             out.pieces.push(Piece {
@@ -275,8 +295,8 @@ pub(crate) fn read(text: &str, base: &str) -> Option<Playlist> {
     Some(Playlist::Pieces(out))
 }
 
-fn master<'a>(lines: impl Iterator<Item = &'a str>, link: &dyn Fn(&str) -> Option<String>) -> Option<Playlist> {
-    let mut out = Master::default();
+fn master<'a>(lines: impl Iterator<Item = &'a str>, link: &dyn Fn(&str) -> Option<String>) -> Option<Master> {
+    let mut out = Master { variants: Vec::new(), sounds: Vec::new(), room: HELD.share() };
     let mut next: Option<Variant> = None;
     for line in lines {
         if let Some(value) = line.strip_prefix("#EXT-X-STREAM-INF:") {
@@ -314,7 +334,7 @@ fn master<'a>(lines: impl Iterator<Item = &'a str>, link: &dyn Fn(&str) -> Optio
             }
         }
     }
-    (!out.variants.is_empty()).then_some(Playlist::Master(out))
+    (!out.variants.is_empty()).then_some(out)
 }
 
 #[cfg(test)]
@@ -365,6 +385,25 @@ mod tests {
         assert_eq!(all.variants[1].url, "https://b.test/high.m3u8");
         assert_eq!(all.sounds.len(), 1);
         assert!(all.sounds[0].usual && all.sounds[0].url.as_deref() == Some("http://a.test/de.m3u8"));
+    }
+
+    #[test]
+    fn addresses_take_room() {
+        // Short names in a list whose own address is long.
+        let many = format!("#EXTM3U\n{}", "#EXTINF:1,\na\n".repeat(1000));
+        let base = |long: usize| format!("https://a.test/{}/l.m3u8", "x".repeat(long));
+        assert!(read(&many, &base(100)).is_some());
+        assert!(read(&many, &base(60_000)).is_none(), "60 MB of a few KB");
+        let one = "#EXTM3U\n#EXTINF:1,\na\n";
+        assert!(read(one, &base(60_000)).is_some() && read(one, &base(70_000)).is_none());
+        assert!(read("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\na\n", &base(70_000)).is_none());
+        // A day in pieces of two seconds, with signed names and dates.
+        let piece = format!("#EXT-X-PROGRAM-DATE-TIME:2026-12-26T00:00:00.000Z\n#EXTINF:2.000,\n{}.ts\n", "s".repeat(250));
+        let day = format!("#EXTM3U\n{}", piece.repeat(43_200));
+        assert!(day.len() <= MAX_LIST);
+        let list = pieces(&day);
+        assert_eq!((list.pieces.len(), list.pieces[43_199].end()), (43_200, 86_400_000_000));
+        assert!(list.room.bytes() > 43_200 * 250);
     }
 
     #[test]

@@ -3,6 +3,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[derive(Debug)]
 pub(crate) struct Room {
     used: AtomicUsize,
     limit: usize,
@@ -30,6 +31,7 @@ impl Room {
 }
 
 /// A share of a [`Room`]; keep it as long as the bytes.
+#[derive(Debug)]
 pub(crate) struct Held {
     room: &'static Room,
     bytes: usize,
