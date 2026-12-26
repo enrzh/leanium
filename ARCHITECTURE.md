@@ -303,8 +303,15 @@ loudspeaker and the decoders, and takes the sound of players to it. There is no 
 
 `MediaSource` (*merged with wave37, not built yet*): script appends fragmented
 MP4, `fmp4.rs` takes samples out of it, `mse.rs` keeps them within a limit, and
-`mse_play.rs` plays them. H.264 and AAC only. There is no WebM, no Opus, no VP8,
-VP9 or AV1 film, no HLS and no DRM.
+`mse_play.rs` plays them. WebM (`matroska.rs`) goes the same way, also as a file (`webm.rs`), with VP9, AV1 and
+Opus. There is no DRM.
+
+*(wave67, not built yet)* Ogg with Opus and Vorbis (`ogg.rs`) is read like a file of WebM, and `decodeAudioData`
+takes both (`clips.rs`). VP8, which the system does not know, has a decoder of ours in `leanium-decode`
+(`lean_decode/src/vp8.rs`). HTTP Live Streaming plays without script: `playlists.rs` reads the lists, `ts.rs`
+pieces of MPEG-TS and plain AAC, and the thread of `hls.rs` loads pieces ahead into the stock of `mse_play.rs`,
+in the quality that the connection allows. It asks for every list, key and piece through the gate, with the
+request of the element.
 
 WebGL 1 is an experiment that is off (`--webgl`, or the box in the settings), and only on
 Apple silicon. It runs in `leanium-gpu`, see above, never in the process of the browser or of a page. `lean_sys/src/shader` makes text for Metal of shaders,

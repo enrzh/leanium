@@ -47,7 +47,16 @@ fn run(html: &'static str) -> (String, usize) {
             let webm = head[..n].starts_with(b"GET /red.webm ");
             let old = head[..n].starts_with(b"GET /red-vp8.webm ");
             let ogg = head[..n].starts_with(b"GET /tone.ogg ");
-            let (kind, body) = if old {
+            // The names of files only.
+            let list = std::str::from_utf8(&head[..n])
+                .ok()
+                .and_then(|h| h.strip_prefix("GET /hls/")?.split(' ').next())
+                .filter(|name| !name.contains('/'))
+                .and_then(|name| std::fs::read(format!("{}/tests/data/hls/{name}", env!("CARGO_MANIFEST_DIR"))).ok());
+            let is_list = list.is_some();
+            let (kind, body) = if let Some(body) = list {
+                ("application/octet-stream", body)
+            } else if old {
                 ("video/webm", include_bytes!("data/red-vp8.webm").to_vec())
             } else if ogg {
                 ("audio/ogg", include_bytes!("data/tone-opus.ogg").to_vec())
@@ -69,7 +78,7 @@ fn run(html: &'static str) -> (String, usize) {
             let head = String::from_utf8_lossy(&head[..n]).to_ascii_lowercase();
             let range = head
                 .split_once("\nrange: bytes=")
-                .filter(|_| film || webm || old || ogg)
+                .filter(|_| film || webm || old || ogg || is_list)
                 .and_then(|(_, rest)| rest.lines().next()?.trim().split_once('-'))
                 .and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)));
             let (status, extra, part) = match range {
@@ -283,6 +292,32 @@ fn old_films_and_ogg() {
         "/tone.ogg 3.0;",
         "/red-vp8.webm 1.0;",
     ] {
+        assert!(log.contains(part), "{part}: {log}");
+    }
+}
+
+/// Streams of HLS: locked pieces of TS, and pictures and sound apart in MP4.
+#[test]
+fn streams_in_pieces() {
+    let (log, _) = run(
+        r#"<!doctype html><p id=log></p><video id=a muted></video><video id=b muted></video><script>
+        const note = (t) => { document.getElementById('log').textContent += t + ';' };
+        note('can ' + document.getElementById('a').canPlayType('application/vnd.apple.mpegurl'));
+        for (const [id, list] of [['a', 'ts'], ['b', 'fmp4']]) {
+          const v = document.getElementById(id);
+          v.onloadedmetadata = () => {
+            note(id + ' ' + v.videoWidth + 'x' + v.videoHeight + ' ' + Math.round(v.duration));
+            v.currentTime = 5.5;
+          };
+          v.onseeked = () => note(id + ' at ' + v.currentTime);
+          v.onended = () => note(id + ' over');
+          v.onerror = () => note(id + ' ' + v.error.message);
+          v.src = '/hls/' + list + '.m3u8';
+          v.play();
+        }
+        </script>"#,
+    );
+    for part in ["can maybe;", "a 160x90 6;", "a at 5.5;", "a over;", "b 160x90 6;", "b at 5.5;", "b over;"] {
         assert!(log.contains(part), "{part}: {log}");
     }
 }

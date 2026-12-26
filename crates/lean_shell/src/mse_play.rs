@@ -23,9 +23,8 @@ use crate::film::{self, Frame};
 use crate::media::{Command, Link, FILM_TICK, SOUND, TICK};
 use crate::mse::{micros, seconds, Info, Key, Stock, GAP};
 use crate::segments::{Config, AUDIO, VIDEO};
-use crate::stream::Stream;
 use crate::web_audio::Tap;
-use crate::webm::{self, Feeder};
+use crate::webm::{self, Feed};
 
 /// How often the time is told.
 const TELL: Duration = Duration::from_millis(100);
@@ -318,7 +317,9 @@ struct Show {
     id: MediaId,
     stock: Arc<Stock>,
     /// Of a file, which nobody else reads.
-    feeder: Option<Feeder>,
+    feeder: Option<Box<dyn Feed>>,
+    /// Where one can go, as told last.
+    seekable: Option<(f64, f64)>,
     /// What was last said about the parts of it that are here, and when; and
     /// that nothing is fetched.
     buffered: Vec<(f64, f64)>,
@@ -444,12 +445,20 @@ impl Show {
             Ok(Some(next)) => {
                 self.halt();
                 self.at = seconds(next);
+                if self.known.is_some() && !self.seeking {
+                    self.tell(MediaUpdate::Time(self.at));
+                }
             }
             Err(failure) => return self.give_up(failure),
         }
-        let idle = !self.feeder.as_ref().is_some_and(Feeder::waits);
+        let idle = !self.feeder.as_ref().is_some_and(|f| f.waits());
         if self.known.is_none() {
             return;
+        }
+        let seekable = self.feeder.as_ref().and_then(|f| f.seekable());
+        if self.seekable != seekable {
+            self.seekable = seekable;
+            self.tell(MediaUpdate::Seekable(seekable.into_iter().collect()));
         }
         if self.idle != idle {
             self.idle = idle;
@@ -608,7 +617,7 @@ impl Show {
     fn obey(&mut self, command: Command) {
         match command {
             // Of another kind of player.
-            Command::Load(_) => {}
+            Command::Load(..) => {}
             Command::Fed => self.mute = false,
             Command::Play => self.want = true,
             Command::Pause => {
@@ -678,16 +687,15 @@ pub(crate) fn play(
     run(commands, Show::new(link, stock, shows, id));
 }
 
-/// Goes on with a file of WebM.
+/// Goes on with a file of WebM or a stream, which the feeder reads into the stock.
 pub(crate) fn play_file(
     commands: &Receiver<Command>,
     link: Link,
-    stream: Arc<Stream>,
+    (mut feeder, stock): (Box<dyn Feed>, Arc<Stock>),
     shows: bool,
     id: MediaId,
     left: &Left,
 ) {
-    let (mut feeder, stock) = Feeder::new(stream, shows);
     if left.at > 0.0 {
         feeder.seek(micros(left.at));
     }
@@ -710,6 +718,7 @@ impl Show {
             screen: shows.then(|| Screen::new(stock.clone())),
             stock,
             feeder: None,
+            seekable: None,
             buffered: Vec::new(),
             looked: None,
             idle: false,
@@ -738,7 +747,7 @@ impl Show {
     /// How long it may be left alone; `None` until there is a command: script
     /// says when it has given more, but nobody says when a file has.
     fn tick(&self) -> Option<Duration> {
-        let waits = self.feeder.as_ref().is_some_and(Feeder::waits) && !self.suspended;
+        let waits = self.feeder.as_ref().is_some_and(|f| f.waits()) && !self.suspended;
         match (self.runs(), &self.screen) {
             (true, Some(_)) => Some(FILM_TICK),
             (true, None) => Some(TICK),
@@ -850,7 +859,7 @@ mod tests {
     #[test]
     fn sound_of_webm() {
         let webm: &[u8] = include_bytes!("../tests/data/red.webm");
-        let stock = Arc::new(Stock::of_file(crate::matroska::Use::Sound));
+        let stock = Arc::new(Stock::of_file(crate::matroska::Use::Sound, false));
         stock.feed(webm.to_vec(), 0.0);
         stock.order(SourceOrder::Ended(true));
         for (at, least) in [(0, 47_000), (500_000, 23_000)] {

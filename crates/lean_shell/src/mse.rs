@@ -321,6 +321,9 @@ struct Timeline {
     kinds: Kinds,
     /// Of a file, whose tracks nobody has told.
     free: bool,
+    /// The tracks come one after the other, so that a jump of one says nothing
+    /// about the other.
+    apart: bool,
     lanes: [Option<Lane>; 2],
     offset: i64,
     sequence: bool,
@@ -393,6 +396,7 @@ impl Timeline {
         Timeline {
             kinds,
             free: false,
+            apart: false,
             lanes: [None, None],
             offset: 0,
             sequence: false,
@@ -438,6 +442,24 @@ impl Timeline {
         }
     }
 
+    /// The same for what was read elsewhere, piece by piece: one that says again
+    /// what is known goes on where the last one ended.
+    fn add(&mut self, event: Event) -> bool {
+        let configs = match event {
+            Event::Sample(sample) => return self.sample(sample),
+            Event::Init(_, configs) => configs,
+        };
+        for (lane, config) in self.lanes.iter_mut().zip(configs) {
+            let Some(config) = config else { continue };
+            match lane {
+                Some(lane) if lane.config == config => {}
+                Some(lane) => (lane.config, lane.waits) = (config, true),
+                None => *lane = Some(Lane::new(config)),
+            }
+        }
+        true
+    }
+
     fn sample(&mut self, sample: Sample) -> bool {
         let long = sample.long.max(1);
         let (mut shown, mut decoded) = (0, 0);
@@ -466,7 +488,10 @@ impl Timeline {
             } else {
                 self.end = shown;
             }
-            self.all().for_each(Lane::jump);
+            let (apart, kind) = (self.apart, sample.kind);
+            let lanes = self.lanes.iter_mut().enumerate();
+            let jumps = lanes.filter(|(at, _)| !apart || *at == kind);
+            jumps.filter_map(|(_, lane)| lane.as_mut()).for_each(Lane::jump);
         }
         let end = shown.saturating_add(long);
         let from = match self.window.0 {
@@ -804,6 +829,41 @@ impl Stock {
             true => Parser::Ogg(Box::new(ogg::Parser::new())),
             false => Parser::WebM(Box::new(matroska::Parser::new(purpose))),
         })
+    }
+
+    /// For a stream of pieces, see [`give`](Self::give).
+    pub fn of_stream() -> Stock {
+        let stock = Stock::with(Parser::Mp4(segments::Parser::default()));
+        stock.file(|b| b.line.apart = true);
+        stock
+    }
+
+    /// Takes pieces that were read elsewhere, each with what is added to its
+    /// times, while `at` plays. `false` if there is no room for them.
+    pub fn give(&self, pieces: Vec<(Vec<Event>, i64)>, at: i64) -> bool {
+        let mut need = 0usize;
+        let mut kinds = [false; 2];
+        for event in pieces.iter().flat_map(|p| &p.0) {
+            match event {
+                Event::Sample(s) => need = need.saturating_add(s.data.len() + COST),
+                Event::Init(_, own) => {
+                    kinds = [kinds[VIDEO] || own[VIDEO].is_some(), kinds[AUDIO] || own[AUDIO].is_some()];
+                }
+            }
+        }
+        let done = self.file(|b| {
+            let old = b.line.kinds;
+            b.line.kinds = [old[VIDEO] || kinds[VIDEO], old[AUDIO] || kinds[AUDIO]];
+            if !b.reserve(need, at) {
+                return false;
+            }
+            let good = pieces.into_iter().all(|(events, offset)| {
+                b.line.offset = offset;
+                events.into_iter().all(|event| b.line.add(event))
+            });
+            b.settle() && good
+        });
+        done == Some(true)
     }
 
     fn with(parser: Parser) -> Stock {

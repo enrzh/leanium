@@ -30,11 +30,39 @@ const MAX_TRIES: u32 = 8;
 
 /// Whether a file is one of WebM, Matroska or Ogg. Waits for its first bytes.
 pub(crate) fn is_ours(stream: &Stream) -> bool {
-    begins(stream, MARK) || begins(stream, ogg::MARK)
+    begins(stream, &MARK) || begins(stream, &ogg::MARK)
 }
 
-fn begins(stream: &Stream, mark: [u8; 4]) -> bool {
+pub(crate) fn begins(stream: &Stream, mark: &[u8]) -> bool {
     stream.exact(SOUND, 0, mark.len()).is_some_and(|b| b == mark)
+}
+
+/// What brings the samples of a player that nobody else feeds.
+pub(crate) trait Feed {
+    /// Whether it has to be asked again soon.
+    fn waits(&self) -> bool;
+    /// From here on another time is wanted.
+    fn seek(&mut self, at: i64);
+    /// Brings what is needed at `at`, see [`Feeder::step`].
+    fn step(&mut self, stock: &Stock, at: i64, plays: bool, kinds: [bool; 2]) -> Result<Option<i64>, Failure>;
+    /// Where one can go in what has no end, in seconds.
+    fn seekable(&self) -> Option<(f64, f64)> {
+        None
+    }
+}
+
+impl Feed for Feeder {
+    fn waits(&self) -> bool {
+        Feeder::waits(self)
+    }
+
+    fn seek(&mut self, at: i64) {
+        Feeder::seek(self, at);
+    }
+
+    fn step(&mut self, stock: &Stock, at: i64, plays: bool, kinds: [bool; 2]) -> Result<Option<i64>, Failure> {
+        Feeder::step(self, stock, at, plays, kinds)
+    }
 }
 
 /// Why it ends.
@@ -59,7 +87,7 @@ pub(crate) struct Feeder {
 impl Feeder {
     /// The feeder of a file and what it feeds; of a `<video>` if it `shows`.
     pub fn new(stream: Arc<Stream>, shows: bool) -> (Feeder, Arc<Stock>) {
-        let is_ogg = begins(&stream, ogg::MARK);
+        let is_ogg = begins(&stream, &ogg::MARK);
         stream.release(SOUND);
         let feeder = Feeder {
             stream,
