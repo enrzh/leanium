@@ -46,6 +46,15 @@ fn page(path: &str) -> &'static str {
              <script>for (const k of ['input', 'change', 'click']) b.addEventListener(k, () => document.title = 'heard ' + k);
              for (const k of ['input', 'change']) s.addEventListener(k, () => document.title = 'chosen');</script>"
         }
+        "/held" => {
+            "<p style='height:100px'>held</p><script>const s = [];
+             for (const k of ['mousedown', 'mousemove', 'mouseup', 'click']) addEventListener(k, (e) => {
+             if (s.at(-1) !== k) s.push(k); document.title = s.join(' ') + ' ' + e.buttons; }, true);</script>"
+        }
+        "/rows" => {
+            "<script>let n = 0; document.write('<p style=height:30px>row</p>'.repeat(100));
+             addEventListener('mouseover', () => document.title = 'over ' + ++n, true);</script>"
+        }
         "/slow" => "<div id=d></div>",
         "/next" => "<p>next</p>",
         _ => "",
@@ -347,6 +356,70 @@ fn nothing_is_chosen_for_a_page_that_is_not_seen() {
             t.titled("heard click");
         });
     }
+}
+
+/// A button that is still held then is let go outside of the page, and presses nothing.
+#[test]
+fn what_is_held_ends_with_the_page() {
+    both("held", |t, at| {
+        t.open(&format!("{at}/box"));
+        t.open(&format!("{at}/held"));
+        t.settle();
+        t.b.pointer_moved(50.0, HEIGHT + 25.0);
+        t.b.pointer_pressed(Mods::default(), Instant::now());
+        t.titled("mousemove mousedown 1");
+        t.slide(0.0, 0.0, Phase::Began);
+        for _ in 0..12 {
+            t.slide(-30.0, 2.0, Phase::Moved);
+        }
+        let begun = Instant::now();
+        while begun.elapsed() < Duration::from_millis(500) {
+            t.b.pointer_moved(60.0 + begun.elapsed().as_millis() as f32 / 10.0, HEIGHT + 30.0);
+            t.step();
+        }
+        t.b.pointer_released(false, Instant::now());
+        // Back to where it was.
+        for _ in 0..12 {
+            t.slide(30.0, 0.0, Phase::Moved);
+        }
+        t.slide(0.0, 0.0, Phase::Ended);
+        t.settle();
+        let title = t.b.title().to_owned();
+        assert!(t.b.url().ends_with("/held") && !title.contains("click") && !title[10..].contains("mousemove"), "{title}");
+        // Nothing is held any more.
+        t.b.pointer_moved(70.0, HEIGHT + 30.0);
+        t.until("a free pointer", |t| t.b.title().ends_with("mousemove 0"));
+    });
+}
+
+/// The pointer that rests is told what has come under it, but not of a page behind another.
+#[test]
+fn a_page_that_is_not_seen_has_no_pointer() {
+    both("rests", |t, at| {
+        t.open(&format!("{at}/box"));
+        t.open(&format!("{at}/rows"));
+        t.settle();
+        t.b.pointer_moved(50.0, HEIGHT + 45.0);
+        t.titled("over 1");
+        t.slide(0.0, 0.0, Phase::Began);
+        t.slide(0.0, 60.0, Phase::Moved);
+        t.slide(0.0, 0.0, Phase::Ended);
+        t.until("the other row", |t| t.b.title() == "over 2");
+        t.settle();
+        t.slide(0.0, 0.0, Phase::Began);
+        t.slide(0.0, 60.0, Phase::Moved);
+        t.slide(0.0, 0.0, Phase::Ended);
+        assert!(t.b.scroll().0.1 > 100.0, "{:?}", t.b.scroll());
+        t.slide(0.0, 0.0, Phase::Began);
+        for _ in 0..12 {
+            t.slide(-30.0, 0.0, Phase::Moved);
+        }
+        let begun = Instant::now();
+        while begun.elapsed() < Duration::from_millis(500) {
+            t.step();
+        }
+        assert_eq!(t.b.title(), "over 2");
+    });
 }
 
 #[test]

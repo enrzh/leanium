@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use lean_mem::PageVec;
 
+use lean_shell::session::{Command, Mods, MouseKind};
+
 use super::{lens, view_of, Browser, Seen, Tab};
 use crate::colors;
 use crate::lifecycle::Picture;
@@ -355,6 +357,15 @@ impl Browser {
         self.close_menu();
         self.close_offer();
         self.choose(None);
+        // What is held is let go outside of the page, where it presses nothing, and not as
+        // something that the user does to it now.
+        if let Some((button, mods)) = self.pressed.take() {
+            let point = (-1.0, -1.0);
+            if let Some(s) = self.shown() {
+                s.page.send(Command::Mouse { kind: MouseKind::Up(button), point, mods });
+                s.page.send(Command::Mouse { kind: MouseKind::Leave, point, mods });
+            }
+        }
     }
 
     pub(super) fn cover_wakes(&self) -> Option<Instant> {

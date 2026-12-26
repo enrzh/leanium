@@ -2333,7 +2333,10 @@ impl Browser {
         }
         if self.hover_at.is_some_and(|t| now >= t) {
             self.hover_at = None;
-            self.send_pointer(MouseKind::Move, Mods::default());
+            // Another page may be seen by now.
+            if self.in_page() {
+                self.send_pointer(MouseKind::Move, Mods::default());
+            }
         }
         if self.moving() && self.ticked.is_none_or(|t| now >= t + UNSEEN) {
             self.ticked = Some(now);
