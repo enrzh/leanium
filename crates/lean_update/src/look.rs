@@ -108,12 +108,23 @@ impl Look<'_> {
         Seen { made, found }
     }
 
+    /// A version that waits for the next start goes if the list does not have it any more.
+    fn withdraw(&self, list: &List) {
+        let Some(room) = self.app.and_then(crate::place::Room::find) else { return };
+        if let Some(State::Ready(there)) = room.state() {
+            if !list.apps.iter().any(|a| a.version == there && a.system == self.system) {
+                room.give_up();
+            }
+        }
+    }
+
     fn find(&self, made: &mut u64) -> Result<Found, String> {
         let mut text = Short(Vec::new());
         (self.net)(self.address, 0, &mut text)?;
         let list = List::read(&text.0, &self.key).map_err(|e| e.to_string())?;
         list.check(self.now, self.seen).map_err(|e| e.to_string())?;
         *made = list.made;
+        self.withdraw(&list);
         let refused = self.app.and_then(crate::place::Room::find).and_then(|r| r.refused());
         let Some(entry) = list.newest(self.system, self.os, self.running, refused) else { return Ok(Found::Newest) };
         let to = entry.version;
@@ -247,6 +258,22 @@ mod tests {
         // The version that did not start here is not fetched any more.
         room.refuse(NEW).unwrap();
         assert_eq!(world.look(), Ok(Found::Newest));
+    }
+
+    #[test]
+    fn a_version_that_is_withdrawn_is_not_used() {
+        let world = World::new("look-withdrawn");
+        assert_eq!(world.look(), Ok(Found::Ready(NEW)));
+        // An old list says nothing about that.
+        let good = world.list.replace(world.signer.sign("leanium-updates 1\nmade 900\nuntil 2000\n"));
+        assert!(world.look_with(1000, 1500, &is_whole).found.is_err());
+        assert_eq!(world.state(), Some(State::Ready(NEW)));
+        world.list.replace(world.signer.sign("leanium-updates 1\nmade 1001\nuntil 2000\n"));
+        assert_eq!(world.look(), Ok(Found::Newest));
+        let room = crate::place::Room::find(&world.app).unwrap();
+        assert!(world.state().is_none() && !room.other().exists());
+        world.list.replace(good);
+        assert_eq!(world.look(), Ok(Found::Ready(NEW)));
     }
 
     #[test]
