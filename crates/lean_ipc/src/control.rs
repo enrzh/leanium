@@ -265,6 +265,10 @@ impl<M: Message, const BY_HELPER: bool> Message for Sent<M, BY_HELPER> {
         }
     }
 
+    fn is_secret(&self) -> bool {
+        matches!(self, Sent::Own(m) if m.is_secret())
+    }
+
     fn rule(kind: u16) -> Option<Rule> {
         if kind < FIRST_OWN { Control::rule(kind, BY_HELPER) } else { M::rule(kind) }
     }

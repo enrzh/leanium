@@ -18,6 +18,8 @@ use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use zeroize::Zeroize;
+
 use crate::frame::{encode, Envelope, Frames, Lane, Message};
 use crate::wire::Fault;
 
@@ -114,6 +116,16 @@ struct Packet {
     handles: Vec<OwnedFd>,
     /// What it is about, if only the last such one matters.
     latest: Option<u64>,
+    /// There is a password in it.
+    secret: bool,
+}
+
+impl Drop for Packet {
+    fn drop(&mut self) {
+        if self.secret {
+            self.bytes.zeroize();
+        }
+    }
 }
 
 impl Packet {
@@ -241,7 +253,7 @@ impl Port {
     fn put<M: Message>(&self, about: u64, message: &M, handles: Vec<OwnedFd>, latest: Option<u64>) -> Result<(), SendError> {
         let (bytes, lane) = encode(about, message, handles.len()).map_err(SendError::Fault)?;
         let shared = &self.0 .0;
-        let packet = Packet { bytes, handles, latest };
+        let packet = Packet { bytes, handles, latest, secret: message.is_secret() };
         let cost = packet.cost();
         let mut q = shared.lock();
         if q.over {
@@ -378,7 +390,10 @@ impl Receiver {
 
     fn read<M: Message>(&mut self, end: Option<Instant>) -> Result<Option<Envelope<M>>, LinkError> {
         loop {
-            if let Some(message) = self.frames.next()? {
+            if let Some(message) = self.frames.next::<M>()? {
+                if message.message.is_secret() {
+                    self.buffer.zeroize();
+                }
                 return Ok(Some(message));
             }
             if end.is_some() || self.limited {

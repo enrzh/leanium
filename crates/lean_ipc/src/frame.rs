@@ -10,6 +10,9 @@
 
 use std::os::fd::OwnedFd;
 
+use zeroize::Zeroize;
+
+use crate::secret::MAX_SECRET_BODY;
 use crate::wire::{Fault, Reader, Writer};
 
 /// Bytes in front of each body.
@@ -57,6 +60,10 @@ impl Rule {
 pub trait Message: Sized {
     /// Its number.
     fn kind(&self) -> u16;
+    /// Whether a password is in it: then its bytes are wiped once they are of no use.
+    fn is_secret(&self) -> bool {
+        false
+    }
     /// Writes what is in it.
     fn write(&self, to: &mut Writer);
     /// What is allowed for a kind; `None` if there is none in this direction.
@@ -86,7 +93,10 @@ pub fn encode<M: Message>(about: u64, message: &M, handles: usize) -> Result<(Ve
     if handles != usize::from(rule.handles) {
         return Err(Fault::Handles);
     }
-    let mut to = Writer::after(vec![0; HEAD]);
+    // One with a password does not grow, or it would leave its bytes behind.
+    let mut start = Vec::with_capacity(if message.is_secret() { HEAD + MAX_SECRET_BODY } else { HEAD });
+    start.resize(HEAD, 0);
+    let mut to = Writer::after(start);
     message.write(&mut to);
     let mut bytes = to.finish();
     let body = bytes.len() - HEAD;
@@ -179,7 +189,19 @@ impl Frames {
         let mut body = Reader::new(body);
         let message = M::read(kind, &mut body)?;
         body.finish()?;
-        self.start += HEAD + length;
+        let end = self.start + HEAD + length;
+        if message.is_secret() {
+            if end >= self.bytes.len() {
+                // All that was ever in it.
+                self.bytes.zeroize();
+                self.start = 0;
+            } else {
+                self.bytes.get_mut(self.start..end).unwrap_or_default().zeroize();
+                self.start = end;
+            }
+        } else {
+            self.start = end;
+        }
         Ok(Some(Envelope { about, message, handles: self.handles.drain(..handles).collect(), size: HEAD + length }))
     }
 }

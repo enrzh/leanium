@@ -9,3 +9,5 @@ description = "Messages between the browser and the processes that work for it, 
 [dependencies]
 # Open files through a socket; all the unsafe stays in lean_sys.
 lean_sys = { path = "../lean_sys" }
+# Wipes passwords, see `secret` (MIT OR Apache-2.0; already in the tree).
+zeroize = "1"
