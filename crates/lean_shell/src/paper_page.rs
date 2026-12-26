@@ -6,7 +6,8 @@
 //! Nothing in this process looks into the file: a process without any rights
 //! does ([`lean_decode::papers`]). The pages are images that it draws in the size
 //! that is seen ([`ImageStore::add_sheet`](lean_paint::ImageStore::add_sheet)). If it
-//! cannot, the document says so, and the file can still be saved.
+//! cannot, the document says so, and the file can still be saved. What can be read on
+//! them is not in the document, see [`paper_text`](crate::paper_text).
 //!
 //! Only presentational attributes, no style sheet: the policies that came with the
 //! file hold for this document, too.
@@ -14,9 +15,11 @@
 use std::sync::{mpsc, Arc};
 
 use lean_decode::papers::{Paper, Refused};
+use lean_dom::{atoms as a, Document, NodeId};
 use lean_net::suggested_file_name;
 
 use crate::page::LoadedImage;
+use crate::paper_text::Texts;
 use crate::pictures;
 use crate::pool::Wake;
 use crate::script_host::Services;
@@ -30,6 +33,8 @@ pub(crate) const MIME: &str = "application/pdf";
 pub(crate) const SAVE: &str = "leanium:save";
 /// The `id` of what is hidden until a page cannot be drawn.
 pub(crate) const TROUBLE: &str = "trouble";
+/// The `id` of the element that stands for the link under the pointer.
+pub(crate) const LINK: &str = "link";
 /// So high the document may get, in CSS pixels. Beyond that places are no longer
 /// exact.
 const MAX_HEIGHT: f32 = 4_000_000.0;
@@ -51,6 +56,8 @@ pub(crate) struct Viewer {
     pub bytes: Arc<[u8]>,
     /// `None` if it cannot be shown.
     paper: Option<Arc<Paper>>,
+    /// What can be read on the pages, if they are shown.
+    pub texts: Option<Texts>,
     /// The document has said that a page cannot be drawn.
     told: bool,
 }
@@ -61,7 +68,12 @@ impl Viewer {
         !self.told && self.paper.as_ref().is_some_and(|p| p.failed() > 0)
     }
 
-    /// The same, once.
+    /// Whether there is news about what can be read on them.
+    pub fn has_news(&self) -> bool {
+        self.texts.as_ref().is_some_and(Texts::has_news)
+    }
+
+    /// The same as [`has_trouble`](Self::has_trouble), once.
     pub fn take_trouble(&mut self) -> bool {
         let trouble = self.has_trouble();
         self.told |= trouble;
@@ -112,7 +124,7 @@ pub(crate) fn make(services: &mut Services, url: &str, (bytes, opened): Opened) 
     // What script has made has an address that says nothing.
     let url = if services.page.security.made_url().is_some() { "" } else { url };
     let name = suggested_file_name(None, url, MIME);
-    let mut viewer = Viewer { name, bytes, paper: None, told: false };
+    let mut viewer = Viewer { name, bytes, paper: None, texts: None, told: false };
     let page = match opened {
         Ok(_) if !services.pictures.is_on() => refusal(&viewer.name, "Pictures are turned off, and pages are shown as pictures."),
         Ok(paper) => {
@@ -122,6 +134,7 @@ pub(crate) fn make(services: &mut Services, url: &str, (bytes, opened): Opened) 
             let sizes = shown(paper.sizes());
             place(services, &paper, &sizes);
             let markup = pages(&viewer.name, &sizes, paper.count());
+            viewer.texts = Some(Texts::new(paper.clone(), sizes.len(), services.bell.clone()));
             viewer.paper = Some(paper);
             markup
         }
@@ -158,7 +171,22 @@ fn shown(points: &[(f32, f32)]) -> Vec<(u32, u32)> {
 
 /// The address of a page for its element. Nothing is ever sent for there.
 fn address(page: usize) -> String {
-    format!("blob:sheet:{page}")
+    format!("{SHEET}{page}")
+}
+
+const SHEET: &str = "blob:sheet:";
+
+/// The elements of the pages, in their order, and the one that stands for links.
+pub(crate) fn parts(doc: &Document) -> (Vec<NodeId>, Option<NodeId>) {
+    let (mut sheets, mut link) = (Vec::new(), None);
+    for n in doc.descendants(doc.root()) {
+        match doc.tag(n) {
+            Some(a::IMG) if doc.attr(n, a::SRC).is_some_and(|s| s.starts_with(SHEET)) => sheets.push(n),
+            Some(a::A) if doc.attr(n, a::ID) == Some(LINK) => link = Some(n),
+            _ => {}
+        }
+    }
+    (sheets, link)
 }
 
 fn place(services: &mut Services, paper: &Arc<Paper>, sizes: &[(u32, u32)]) {
@@ -199,12 +227,12 @@ fn pages(name: &str, sizes: &[(u32, u32)], all: u32) -> String {
         _ => format!(" &ndash; {all} pages"),
     };
     let mut out = head(name, &about);
-    let _ = write!(out, "<p id={TROUBLE} align=center hidden>Some pages could not be drawn and are grey. The file can still be saved.</p><center>");
+    let _ = write!(out, "<p id={TROUBLE} align=center hidden>Some pages could not be drawn and are grey. The file can still be saved.</p><a id={LINK} hidden></a><center>");
     for (i, (width, height)) in sizes.iter().enumerate() {
         let number = i + 1;
         let _ = write!(
             out,
-            "<p><font size=2>Page {number} of {all}</font></p>\
+            "<p id=\"page={number}\"><font size=2>Page {number} of {all}</font></p>\
              <table cellpadding=0 cellspacing=0 border=0 bgcolor=\"#ffffff\"><tr><td>\
              <img src=\"{}\" width={width} height={height} align=top alt=\"Page {number}\"></td></tr></table>",
             address(i)
@@ -217,7 +245,6 @@ fn pages(name: &str, sizes: &[(u32, u32)], all: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lean_dom::atoms as a;
 
     #[test]
     fn pages_have_whole_sizes_within_bounds() {
@@ -240,6 +267,11 @@ mod tests {
         let doc = lean_dom::parse_html(pages(name, &[(10, 20), (30, 40)], 9).as_bytes(), None);
         let images: Vec<_> = doc.descendants(doc.root()).filter(|n| doc.tag(*n) == Some(a::IMG)).collect();
         assert_eq!(images.iter().map(|n| doc.attr(*n, a::SRC).unwrap()).collect::<Vec<_>>(), ["blob:sheet:0", "blob:sheet:1"]);
+        let (sheets, link) = parts(&doc);
+        assert_eq!(sheets, images);
+        assert_eq!(doc.attr(link.unwrap(), a::HREF), None);
+        let place = doc.descendants(doc.root()).find(|n| doc.attr(*n, a::ID) == Some("page=2"));
+        assert!(place.is_some_and(|n| doc.tag(n) == Some(a::P)));
     }
 
     #[test]

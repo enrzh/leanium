@@ -431,6 +431,9 @@ impl PageSession<'_> {
 
     /// Its rectangles, in page coordinates.
     pub(super) fn selection_marks(&mut self) -> Vec<Rect> {
+        if self.has_chosen() {
+            return self.chosen_marks();
+        }
         let Some(s) = self.selection() else { return Vec::new() };
         let generation = self.generation();
         if let Some((of, at, rects)) = &self.input.marks {
@@ -450,6 +453,9 @@ impl PageSession<'_> {
 
     /// The selected text, with a line for every block.
     pub(super) fn selected_text(&self) -> Option<String> {
+        if self.has_chosen() {
+            return self.chosen_text();
+        }
         let s = self.selection()?;
         let v = self.view.borrow();
         let styles = v.styles.as_ref()?;

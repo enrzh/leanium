@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use lean_net::{CancelHandle, Client, ClientConfig};
 use lean_paint::{render, Color, Rect};
-use lean_shell::session::{Arrived, Cancel, Command, Mods, MouseKind, Navigation, PageSession, Reply, SessionOptions, Update};
+use lean_shell::session::{Arrived, Cancel, Command, Key, Mods, MouseKind, Navigation, PageSession, Reply, SessionOptions, Update};
 use lean_shell::Viewport;
 
 /// One test kills the processes of all.
@@ -20,12 +20,16 @@ fn alone() -> MutexGuard<'static, ()> {
     ALONE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+const FONT: &str = "/Resources << /Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>";
+
 /// A file with a page of 300 x 200 points for each of these drawings.
 fn pdf(pages: &[&str], trailer: &str) -> Vec<u8> {
     let kids: String = (0..pages.len()).map(|i| format!("{} 0 R ", 3 + 2 * i)).collect();
     let mut objects = vec!["<< /Type /Catalog /Pages 2 0 R >>".to_owned(), format!("<< /Type /Pages /Kids [{kids}] /Count {} >>", pages.len())];
     for (i, drawing) in pages.iter().enumerate() {
-        objects.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents {} 0 R >>", 4 + 2 * i));
+        // A comment at the start of a drawing has more entries for its page.
+        let more = drawing.strip_prefix('%').and_then(|d| d.lines().next()).unwrap_or("");
+        objects.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents {} 0 R {FONT} {more} >>", 4 + 2 * i));
         objects.push(format!("<< /Length {} >>\nstream\n{drawing}\nendstream", drawing.len()));
     }
     let (mut out, mut places) = ("%PDF-1.4\n".to_owned(), String::new());
@@ -40,10 +44,17 @@ fn pdf(pages: &[&str], trailer: &str) -> Vec<u8> {
 
 const RED: &str = "1 0 0 rg 0 0 300 200 re f";
 const BLUE: &str = "0 0 1 rg 0 0 300 200 re f";
+/// A text, below it a link to the second page, to the web, and one with a script.
+const TEXT: &str = "%/Annots [<< /Type /Annot /Subtype /Link /Rect [20 20 80 50] /Dest [5 0 R /Fit] >> \
+    << /Type /Annot /Subtype /Link /Rect [100 20 160 50] /A << /S /URI /URI (http://127.0.0.1:1/there) >> >> \
+    << /Type /Annot /Subtype /Link /Rect [180 20 240 50] /A << /S /URI /URI (javascript:alert\\(1\\)) >> >>]
+BT /F 24 Tf 20 150 Td (Hello wide world) Tj ET";
+const MORE: &str = "BT /F 24 Tf 20 150 Td (A World of text) Tj ET";
 
 /// The files, by path, with a header.
 fn file(path: &str) -> (&'static str, Vec<u8>) {
     match path {
+        "/text.pdf" => ("x-a: b", pdf(&[TEXT, MORE], "")),
         "/bill.pdf" => ("x-a: b", pdf(&[RED, BLUE], "")),
         // Its pages take long enough for somebody to end the process meanwhile.
         "/slow.pdf" => ("x-a: b", pdf(&[RED, BLUE].map(|c| format!("{c}\n").repeat(20_000)).each_ref().map(String::as_str), "")),
@@ -208,5 +219,151 @@ fn a_process_that_dies_leaves_the_document_and_a_line_about_it() {
         live(s);
         assert!(height(s) > before, "the line is there");
         assert_eq!(saved(s).map(|f| f.2), Some(file("/slow.pdf").1));
+    });
+}
+
+/// The file with text, in a window in which all of it is seen.
+fn read(path: &str, f: impl FnOnce(&mut PageSession)) {
+    let mut options = options();
+    options.load.viewport.height = 1000.0;
+    let to = Navigation::to(format!("{}{path}", serve()));
+    let mut arrived = Arrived::fetch(&client(), &to, options).unwrap();
+    let mut s = PageSession::open(&mut arrived, None, None, true, &Cancel::default()).unwrap();
+    live(&mut s);
+    f(&mut s);
+    s.close();
+}
+
+/// Lives on until `f` finds what it looks for in an update.
+fn until<R>(s: &mut PageSession, what: &str, f: impl Fn(&Update) -> Option<R>) -> R {
+    let start = Instant::now();
+    loop {
+        if let Some(found) = live(s).iter().find_map(&f) {
+            return found;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "waiting for: {what}");
+    }
+}
+
+fn mouse(s: &mut PageSession, kind: MouseKind, point: (f32, f32)) {
+    s.command(Command::Mouse { kind, point, mods: Mods::default() }, Instant::now());
+}
+
+/// Searches, and waits until all pages are.
+fn finds(s: &mut PageSession, what: &str) -> usize {
+    s.command(Command::Find(what.into()), Instant::now());
+    until(s, what, |u| match u {
+        Update::Found(found) if !found.more => Some(found.count),
+        _ => None,
+    })
+}
+
+/// The marks of the matches, once there are so many.
+fn marks(s: &mut PageSession, count: usize) -> (Vec<Rect>, Vec<Rect>) {
+    let start = Instant::now();
+    loop {
+        let overlay = s.overlay();
+        if overlay.found.len() + overlay.found_now.len() == count {
+            return (overlay.found, overlay.found_now);
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "waiting for marks");
+        live(s);
+    }
+}
+
+fn copied(s: &mut PageSession) -> String {
+    let mods = Mods { meta: cfg!(target_os = "macos"), ctrl: !cfg!(target_os = "macos"), ..Mods::default() };
+    s.command(Command::Key { key: Key::Text("c".into()), mods, down: true, paste: None }, Instant::now());
+    until(s, "the copy", |u| match u {
+        Update::Clipboard(text) => Some(text.clone()),
+        _ => None,
+    })
+}
+
+#[test]
+fn text_is_found_selected_and_copied() {
+    let _alone = alone();
+    read("/text.pdf", |s| {
+        assert_eq!(finds(s, "world"), 2);
+        assert_eq!(marks(s, 2).0.len(), 2);
+        assert_eq!(finds(s, "nowhere"), 0);
+        assert_eq!(finds(s, "HELLO"), 1);
+        let hello = marks(s, 1).0[0];
+        // 67 wide at 24 points, of which 72 are 96 CSS pixels.
+        assert!((70.0..85.0).contains(&hello.width) && (30.0..34.0).contains(&hello.height), "{hello:?}");
+        s.command(Command::FindNext { back: false }, Instant::now());
+        let at = until(s, "a step", |u| match u {
+            Update::Found(found) => Some(found.at),
+            _ => None,
+        });
+        assert_eq!(at, Some(0));
+        let (others, now) = marks(s, 1);
+        assert_eq!((others.len(), now), (0, vec![hello]));
+        s.command(Command::Find(String::new()), Instant::now());
+        live(s);
+        assert!(s.overlay().found_now.is_empty());
+
+        let (y, end) = (hello.y + hello.height / 2.0, hello.right() - 1.0);
+        mouse(s, MouseKind::Move, (hello.x + 1.0, y));
+        mouse(s, MouseKind::Down(0), (hello.x + 1.0, y));
+        mouse(s, MouseKind::Move, (end, y));
+        mouse(s, MouseKind::Up(0), (end, y));
+        live(s);
+        let chosen = s.overlay().selection;
+        assert!(chosen.len() == 1 && (chosen[0].width - hello.width).abs() < 1.0, "{chosen:?}");
+        assert_eq!(copied(s), "Hello");
+        // On to the second page.
+        mouse(s, MouseKind::Down(0), (end, y));
+        mouse(s, MouseKind::Move, (end, y + 400.0));
+        mouse(s, MouseKind::Up(0), (end, y + 400.0));
+        let text = copied(s);
+        assert!(text.starts_with(" wide world\nA W"), "{text:?}");
+        // A click ends it.
+        std::thread::sleep(Duration::from_millis(600));
+        mouse(s, MouseKind::Down(0), (hello.x, y));
+        mouse(s, MouseKind::Up(0), (hello.x, y));
+        assert!(s.overlay().selection.is_empty());
+    });
+}
+
+#[test]
+fn links_lead_to_pages_and_to_the_web() {
+    let _alone = alone();
+    read("/text.pdf", |s| {
+        assert_eq!(finds(s, "hello"), 1);
+        let hello = marks(s, 1).0[0];
+        s.command(Command::Find(String::new()), Instant::now());
+        // The text is 20 from the left and up to 168.5 from below, in points.
+        let place = |x: f32, y: f32| (hello.x + (x - 20.0) * 96.0 / 72.0, hello.y + (168.5 - y) * 96.0 / 72.0);
+        let link = |s: &mut PageSession, x: f32| {
+            mouse(s, MouseKind::Move, place(x, 35.0));
+            mouse(s, MouseKind::Move, place(x + 1.0, 35.0));
+            let updates = live(s);
+            updates.into_iter().rev().find_map(|u| match u {
+                Update::Hover { link, .. } => Some(link),
+                _ => None,
+            })
+        };
+        assert!(link(s, 40.0).flatten().is_some_and(|l| l.ends_with("/text.pdf#page=2")));
+        mouse(s, MouseKind::Down(0), place(41.0, 35.0));
+        mouse(s, MouseKind::Up(0), place(41.0, 35.0));
+        let url = until(s, "the second page", |u| match u {
+            Update::SameDocument { url, .. } => Some(url.clone()),
+            _ => None,
+        });
+        assert!(url.ends_with("#page=2"));
+        // No script is offered, and a click does nothing.
+        assert_eq!(link(s, 200.0), Some(None));
+        mouse(s, MouseKind::Down(0), place(201.0, 35.0));
+        mouse(s, MouseKind::Up(0), place(201.0, 35.0));
+        assert!(!live(s).iter().any(|u| matches!(u, Update::Navigate { .. } | Update::SameDocument { .. })));
+        assert_eq!(link(s, 120.0).flatten().as_deref(), Some("http://127.0.0.1:1/there"));
+        mouse(s, MouseKind::Down(0), place(121.0, 35.0));
+        mouse(s, MouseKind::Up(0), place(121.0, 35.0));
+        let to = until(s, "the link", |u| match u {
+            Update::Navigate { to, new_tab, .. } => Some((to.url.clone(), *new_tab, to.initiator.is_some())),
+            _ => None,
+        });
+        assert_eq!(to, ("http://127.0.0.1:1/there".into(), false, true));
     });
 }

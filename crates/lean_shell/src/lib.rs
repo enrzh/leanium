@@ -60,6 +60,7 @@ mod open_files;
 mod options;
 mod page;
 mod paper_page;
+mod paper_text;
 mod past;
 mod pdf;
 mod picture_page;
