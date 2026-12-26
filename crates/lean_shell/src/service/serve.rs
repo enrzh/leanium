@@ -198,17 +198,21 @@ pub(crate) fn ask_document(
     let hub = hub(client);
     let mut bare = url.clone();
     bare.set_fragment(None);
-    let (version, space) = {
+    let (version, space, begun) = {
         let state = &mut *lock(&hub.state);
         let part = state.part(client.profile(), &place, frame.map(|f| &f.framing));
         let found = part.matching(&bare).and_then(|r| r.slots[2]).and_then(|v| part.versions.get(&v));
         // A public page does not reach what is more private, not even here.
-        let found = found.filter(|v| asker <= v.space).map(|v| (v.id, v.space));
+        let found = found.filter(|v| asker <= v.space).map(|v| (v.id, v.space, v.phase == Phase::Activating));
         if part.is_empty() {
             state.parts.remove(&place);
         }
         found?
     };
+    if begun {
+        // It may have been cut off by the end of the browser.
+        hub.tend(&place);
+    }
     let running = hub.awake(&place, version, until, Some(cancel))?;
     let referrer = by.filter(|i| i.origin == origin).map(|i| {
         let mut url = i.url.clone();

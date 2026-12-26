@@ -336,3 +336,50 @@ fn they_are_in_the_profile_until_the_user_removes_them() {
     });
     assert_eq!(title(&c), "online");
 }
+
+fn copy(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        let to = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy(&entry.path(), &to);
+        } else {
+            // One that is only there for a moment may be gone.
+            let _ = std::fs::copy(entry.path(), to);
+        }
+    }
+}
+
+/// The browser ends while a new version waits for the page of the old one.
+#[test]
+fn the_active_version_answers_after_a_restart_though_another_waits() {
+    let (server, site) = serve();
+    let dir = |n: usize| Dir(std::env::temp_dir().join(format!("leanium-service-waits-{n}-{}", std::process::id())));
+    let (first, second) = (dir(1), dir(2));
+    let c = client(server, open_profile(&first.0, None).unwrap());
+    on(&c, "http://a.localhost/", |t| {
+        t.register();
+        let newer = WORKER.replace("<title>offline</title>", "<title>newer</title>");
+        site.lock().unwrap().files.get_mut("/sw.js").unwrap().1 = newer;
+        t.eval("navigator.serviceWorker.ready.then((r) => { window.r = r; r.update() }); 0");
+        t.wait("window.r?.waiting?.state", "installed");
+        // As if it had crashed now.
+        copy(&first.0, &second.0);
+    });
+    let c = client(server, open_profile(&second.0, None).unwrap());
+    on(&c, "http://a.localhost/page/offline", |t| {
+        assert_eq!(t.eval("document.title"), "offline");
+        assert_eq!(t.promised("(await navigator.serviceWorker.getRegistration()).waiting?.state"), "installed");
+    });
+    // That was its last page.
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        let title = on(&c, "http://a.localhost/page/offline", |t| t.eval("document.title"));
+        if title == "newer" {
+            break;
+        }
+        assert!(Instant::now() < end, "{title}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(times(&site, "get /page/offline"), 0);
+}

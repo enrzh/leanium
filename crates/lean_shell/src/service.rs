@@ -283,10 +283,21 @@ impl Part {
         self.registrations.is_empty() && self.seats.is_empty() && self.queued == 0
     }
 
+    /// Whether the event of a version that has become the active one is not over.
+    fn is_activating(&self, version: Option<u32>) -> bool {
+        version.and_then(|v| self.versions.get(&v)).is_some_and(|v| v.phase == Phase::Activating)
+    }
+
     /// A version is of no use any more.
     fn forget(&mut self, version: u32) {
-        self.versions.remove(&version);
+        self.leave_out(version);
         self.shelf.forget(version);
+    }
+
+    /// The same for one whose scripts are off the shelf, or have to stay there as
+    /// what comes after it could not be written down.
+    fn leave_out(&mut self, version: u32) {
+        self.versions.remove(&version);
         for seat in &mut self.seats {
             seat.controller.take_if(|c| *c == version);
         }
