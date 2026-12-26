@@ -56,7 +56,7 @@ impl Browser {
         self.store().settings.start_page.clone()
     }
 
-    fn tell(&mut self, text: String) {
+    pub(super) fn tell(&mut self, text: String) {
         self.user.notice = Some((text, Instant::now() + NOTICE));
     }
 
@@ -153,7 +153,7 @@ impl Browser {
         }
         let mut all = true;
         for (key, value) in &pairs {
-            all &= self.set(key, value);
+            all &= self.change_passwords(key, value) || self.set(key, value);
         }
         if !all {
             self.tell("Not everything was a setting".into());
