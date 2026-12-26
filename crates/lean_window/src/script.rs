@@ -27,6 +27,7 @@
 //! | `menu TEXT` | chooses the first entry of it that contains TEXT |
 //! | `expect-zoom N` | fails unless the user has the page in front at N percent |
 //! | `drag X Y X2 Y2` | drags the pointer from one point to the other within half a second |
+//! | `drop-file X Y PATH` | drops a file there, as from another program |
 //! | `mouse-move X Y`, `move X Y` | moves the pointer |
 //! | `click-link TEXT` | scrolls to the first link whose text or address contains TEXT and clicks it |
 //! | `key NAME` | presses a key: `PageDown`, `cmd+l`, `shift+Space` |
@@ -110,6 +111,7 @@ pub enum Command {
     Menu(String),
     ExpectZoom(u32),
     Drag([f32; 4]),
+    DropFile(f32, f32, String),
     Move(f32, f32),
     ClickLink(String),
     Key(Key, Mods),
@@ -184,6 +186,11 @@ fn parse_line(line: &str) -> Option<Command> {
         "drag" => {
             let points: Vec<f32> = rest.split_whitespace().map(number).collect::<Option<_>>()?;
             Command::Drag(points.try_into().ok()?)
+        }
+        "drop-file" => {
+            let (x, rest) = rest.split_once(' ')?;
+            let (y, path) = rest.trim_start().split_once(' ')?;
+            Command::DropFile(number(x)?, number(y)?, Some(path.trim()).filter(|p| !p.is_empty())?.to_owned())
         }
         "wait-loaded" => Command::WaitLoaded,
         "wait-idle" => Command::WaitIdle,
@@ -433,6 +440,7 @@ impl Runner {
                 b.pointer_moved(*x, *y);
                 b.pointer_pressed(Mods::default(), now);
             }
+            Command::DropFile(x, y, path) => b.files_dropped(&[path.into()], (*x, *y), Mods::default(), now),
             Command::CloseTab => {
                 b.close_tab(b.tab_count().1, now);
             }

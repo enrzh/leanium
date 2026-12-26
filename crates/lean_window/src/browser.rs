@@ -52,6 +52,7 @@ pub use access::wanted;
 pub use access::Reading;
 pub use passwords::{Answer, Authenticator};
 pub use permissions::Notifier;
+pub use drag::Outlet;
 pub use spelling::{Checker, WhenChecked};
 
 mod access;
@@ -59,6 +60,7 @@ mod asks;
 mod blink;
 mod copy;
 mod dialogs;
+mod drag;
 mod leave;
 mod lost;
 mod menu;
@@ -779,6 +781,7 @@ pub struct Browser {
     access: access::State,
     /// Words that are written wrong.
     spelling: spelling::State,
+    dragging: drag::State,
     /// Has the tabs come back after a crash.
     keeper: Option<Keeper>,
     options: Options,
@@ -988,6 +991,7 @@ impl Browser {
             passwords: passwords::State::default(),
             access: access::State::default(),
             spelling: spelling::State::default(),
+            dragging: drag::State::default(),
             keeper,
             choosing: None,
             full: None,
@@ -1228,6 +1232,7 @@ impl Browser {
             self.passwords_at(),
             self.reading_at(),
             self.spelling.wake_at(),
+            self.dragging.wake_at(),
         ]
         .into_iter()
         .flatten()
@@ -1261,6 +1266,7 @@ impl Browser {
         self.tabs.iter().all(idle)
             && self.resize_at.is_none()
             && self.hover_at.is_none()
+            && !self.dragging.is_going()
             && !self.needs_frame()
             && !self.moving()
             && self.gaps == Gaps::default()
@@ -1426,6 +1432,9 @@ impl Browser {
 
     /// The shape of the pointer.
     pub fn cursor(&self) -> Cursor {
+        if let Some(cursor) = self.dragging.cursor() {
+            return cursor;
+        }
         match self.hover {
             Some(Zone::UrlBar) if self.bar_question().is_none() => Cursor::Text,
             Some(_) => Cursor::Default,
@@ -2193,6 +2202,7 @@ impl Browser {
             self.tend(now);
         }
         self.tend_spelling(now);
+        self.tend_drag(now);
         self.tend_reading(now);
     }
 
@@ -2430,6 +2440,16 @@ impl Browser {
             Update::Words(words) => {
                 if let Some(page) = t.shown.as_ref().filter(|_| !from_loading).map(|s| s.page.id) {
                     self.heed_words(page, words.map(|w| *w));
+                }
+            }
+            Update::Drag(start) => {
+                if let Some(page) = t.shown.as_ref().filter(|_| !from_loading).map(|s| s.page.id) {
+                    self.begin_drag(page, active, *start, now);
+                }
+            }
+            Update::DragTold { effect, dropped } => {
+                if let Some(page) = t.shown.as_ref().filter(|_| !from_loading).map(|s| s.page.id) {
+                    self.heed_drag(page, effect, dropped);
                 }
             }
             Update::Login(login) if !from_loading => self.heed_login(index, login, now),
@@ -2911,7 +2931,7 @@ impl Browser {
     /// The pointer moved to a point of the window (CSS px).
     pub fn pointer_moved(&mut self, x: f32, y: f32) {
         self.pointer = (x, y);
-        if self.point_at_menu() {
+        if self.move_drag(Instant::now()) || self.point_at_menu() {
             return;
         }
         self.point_at_offer();
@@ -2957,7 +2977,7 @@ impl Browser {
     /// The pointer left the window.
     pub fn pointer_left(&mut self) {
         // Where a button is held, the pointer is heard of outside of the window too.
-        if self.bars.is_dragging() || self.pressed.is_some() {
+        if self.bars.is_dragging() || self.pressed.is_some() || self.dragging.is_going() {
             return;
         }
         self.pointer = (-1.0, -1.0);
@@ -3198,6 +3218,9 @@ impl Browser {
     /// button and for the shortcut modifier.
     pub fn pointer_released(&mut self, new_tab: bool, now: Instant) {
         self.selecting = false;
+        if self.drop_drag(now) {
+            return;
+        }
         if std::mem::take(&mut self.menu.by_control) {
             return self.secondary(false, Mods { ctrl: true, ..Mods::default() }, now);
         }
@@ -3382,7 +3405,7 @@ impl Browser {
             // The release may have gone elsewhere.
             self.down.retain(|d| d.1 != *key);
         }
-        if self.menu_key(key, mods, now) || self.offer_key(key, mods, again, now) {
+        if self.drag_key(key, mods, now) || self.menu_key(key, mods, now) || self.offer_key(key, mods, again, now) {
             return true;
         }
         // The page does not see this one, so it cannot keep the user in.
@@ -3444,6 +3467,9 @@ impl Browser {
     /// The same for a key that may have been another one when it was pressed, as
     /// Shift was down then.
     pub fn release(&mut self, pressed: &Key, key: &Key, mods: Mods) {
+        if key.is_modifier() {
+            self.drag_key(key, mods, Instant::now());
+        }
         if *key == Key::Escape && self.escaped.take().is_none() && self.fullscreen().is_some() {
             // An input method has kept the press for itself.
             return self.escape();
@@ -3878,6 +3904,7 @@ impl Browser {
         above.extend(self.dialog_picture());
         above.extend(self.menu_picture());
         above.extend(self.suggestions());
+        above.extend(self.drag_picture());
         if let Some((x, y)) = self.list_at().filter(|_| self.listing) {
             let (pixels, size) = self.toolbar.downloads(&self.downloads.rows(), self.scale);
             above.push(Above::new((px(x), px(y)), pixels, size.0));
@@ -3952,6 +3979,7 @@ impl Browser {
             && self.asked().is_none()
             && self.popup_rect().is_none()
             && !self.has_menu()
+            && !self.dragging.is_going()
             && !self.passwords.has_offer()
             && !self.toolbar_dirty
             && gpu.has_toolbar()

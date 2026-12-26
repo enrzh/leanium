@@ -47,6 +47,7 @@ mod alone;
 pub mod audio;
 mod coding;
 mod crash;
+mod dragging;
 #[cfg(target_os = "macos")]
 mod escape;
 mod fence;
@@ -86,6 +87,9 @@ pub use fonts::{fallback_font, font_families};
 pub use frozen::{Arena, Freeze, Frozen, FrozenArenas, ThawError};
 pub use handles::{receive_with_handles, send_with_handles, widen_socket, MAX_HANDLES};
 pub use imageio::{decode_avif, reads_avif};
+pub use dragging::{Outgoing, OUT_COPY, OUT_LINK};
+#[cfg(target_os = "macos")]
+pub use dragging::{drag_out, pointer_in};
 pub use languages::languages;
 #[cfg(target_os = "macos")]
 pub use mac_app::{add_menus, ask_before_quitting, has_url_to_open, take_app_events, watch_app, AppEvent};
