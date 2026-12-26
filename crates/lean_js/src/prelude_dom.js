@@ -3568,8 +3568,9 @@
   const legacyEvents = {
     __proto__: null, svgevents: 'Event',
   };
+  // Not `TouchEvent`: there is no touch screen, which pages also ask this way.
   for (const name of ('Event UIEvent MouseEvent KeyboardEvent FocusEvent CompositionEvent CustomEvent MessageEvent '
-    + 'StorageEvent HashChangeEvent BeforeUnloadEvent DragEvent TouchEvent').split(' ')) legacyEvents[name.toLowerCase()] = name;
+    + 'StorageEvent HashChangeEvent BeforeUnloadEvent DragEvent').split(' ')) legacyEvents[name.toLowerCase()] = name;
   for (const name of ['Event', 'UIEvent', 'MouseEvent']) legacyEvents[`${name.toLowerCase()}s`] = name;
   legacyEvents.htmlevents = 'Event';
   legacyEvents.textevent = 'TextEvent';
