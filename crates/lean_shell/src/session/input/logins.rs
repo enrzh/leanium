@@ -211,7 +211,7 @@ impl PageSession<'_> {
         let v = self.view.borrow();
         self.engine.doc(|d| {
             // Without styles nobody knows.
-            !d.is_alive(field) || !connected(d, field) || v.styles.as_ref().is_some_and(|s| !displayed(d, s.styles(), field))
+            !d.is_alive(field) || !connected(d, field) || v.styles.as_ref().is_some_and(|s| !displayed(d, s, field))
         })
     }
 
