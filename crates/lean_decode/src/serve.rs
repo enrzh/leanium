@@ -155,13 +155,12 @@ fn bound_memory() -> Result<(), String> {
     thread.spawn(look).map(drop).map_err(told)
 }
 
+mod acro;
+
 fn papers(mut link: Link, length: u32) -> Result<(), String> {
     let data = link.data(length)?;
     bound_memory()?;
-    let opened = Paper::open(&data);
-    // It has a copy.
-    drop(data);
-    let paper = match opened {
+    let paper = match Paper::open(&data) {
         Ok(paper) => paper,
         Err(Refused::Damaged) => return finish(&link),
         Err(Refused::Locked) => {
@@ -174,10 +173,25 @@ fn papers(mut link: Link, length: u32) -> Result<(), String> {
     // numbers.
     let size = |page| paper.size(page).filter(|s| s.0.max(s.1) <= MAX_SHEET_SIDE && s.0.min(s.1) > 0.0).unwrap_or((595.0, 842.0));
     let sizes: Vec<(f32, f32)> = (0..paper.count().min(MAX_SHEETS)).map(size).collect();
-    link.say(News::Sheets { all: u32::try_from(paper.count()).unwrap_or(u32::MAX), sizes })?;
+    // The system has a copy. For a form the bytes are wanted once more.
+    let has_form = paper.has_form();
+    let data = if has_form { data } else { Vec::new() };
+    let mut form: Option<acro::Form> = None;
+    link.say(News::Sheets { all: u32::try_from(paper.count()).unwrap_or(u32::MAX), sizes, form: has_form })?;
     while let Some(order) = link.next()? {
         let (number, page, corner, size) = match order {
             Order::Sheet { number, page, corner, size } => (number, page, corner, size),
+            Order::Fill(values) => {
+                let form = form.get_or_insert_with(|| acro::Form::read(&data, &paper));
+                let revision = form.fill(&data, &paper, &values);
+                link.say(revision.map_or(News::Nothing, News::Revision))?;
+                continue;
+            }
+            Order::Fields => {
+                let form = form.get_or_insert_with(|| acro::Form::read(&data, &paper));
+                link.say(News::Fields(form.notes(), form.fields()))?;
+                continue;
+            }
             Order::Words(number) => {
                 link.say(paper.words(number as usize).map_or(News::Nothing, |words| News::Words(told_of(words))))?;
                 continue;

@@ -1,7 +1,8 @@
 //! The document of a tab that shows a PDF file: a bar with a link that saves the
 //! file, and the pages below each other. It is HTML that is written here, without
-//! scripts and without anything of the file but its name and the sizes of its
-//! pages, and it never has a script engine.
+//! scripts and without anything of the file but its name, the sizes of its
+//! pages and the values in its form (see [`paper_fields`](crate::paper_fields)), and it
+//! never has a script engine.
 //!
 //! Nothing in this process looks into the file: a process without any rights
 //! does ([`lean_decode::papers`]). The pages are images that it draws in the size
@@ -9,13 +10,15 @@
 //! cannot, the document says so, and the file can still be saved. What can be read on
 //! them is not in the document, see [`paper_text`](crate::paper_text).
 //!
-//! Only presentational attributes, no style sheet: the policies that came with the
-//! file hold for this document, too.
+//! No style sheet. The `style` attributes that place the fields are written here, so the
+//! policies that came with the file do not take them away (see `feed`); all else that they
+//! forbid is forbidden in this document, too.
 
 use std::sync::{mpsc, Arc};
 
 use lean_decode::papers::{Paper, Refused};
 use lean_dom::{atoms as a, Document, NodeId};
+use lean_ipc::media::fields::{Field, Notes};
 use lean_net::suggested_file_name;
 
 use crate::page::LoadedImage;
@@ -55,9 +58,11 @@ pub(crate) struct Viewer {
     pub name: String,
     pub bytes: Arc<[u8]>,
     /// `None` if it cannot be shown.
-    paper: Option<Arc<Paper>>,
+    pub paper: Option<Arc<Paper>>,
     /// What can be read on the pages, if they are shown.
     pub texts: Option<Texts>,
+    /// The values of the last copy that was saved. Only here, and gone with the page.
+    pub saved: Option<Vec<String>>,
     /// The document has said that a page cannot be drawn.
     told: bool,
 }
@@ -124,7 +129,7 @@ pub(crate) fn make(services: &mut Services, url: &str, (bytes, opened): Opened) 
     // What script has made has an address that says nothing.
     let url = if services.page.security.made_url().is_some() { "" } else { url };
     let name = suggested_file_name(None, url, MIME);
-    let mut viewer = Viewer { name, bytes, paper: None, texts: None, told: false };
+    let mut viewer = Viewer { name, bytes, paper: None, texts: None, saved: None, told: false };
     let page = match opened {
         Ok(_) if !services.pictures.is_on() => refusal(&viewer.name, "Pictures are turned off, and pages are shown as pictures."),
         Ok(paper) => {
@@ -133,7 +138,7 @@ pub(crate) fn make(services: &mut Services, url: &str, (bytes, opened): Opened) 
             paper.watch(move || bell.ring());
             let sizes = shown(paper.sizes());
             place(services, &paper, &sizes);
-            let markup = pages(&viewer.name, &sizes, paper.count());
+            let markup = pages(&viewer.name, &sizes, paper.count(), paper.notes(), paper.fields());
             viewer.texts = Some(Texts::new(paper.clone(), sizes.len(), services.bell.clone()));
             viewer.paper = Some(paper);
             markup
@@ -199,7 +204,7 @@ fn place(services: &mut Services, paper: &Arc<Paper>, sizes: &[(u32, u32)]) {
     }
 }
 
-fn escape(text: &str) -> String {
+pub(crate) fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
@@ -218,7 +223,7 @@ fn refusal(name: &str, why: &str) -> String {
     format!("{}<br><p align=center>{}</p></body></html>", head(name, ""), escape(why))
 }
 
-fn pages(name: &str, sizes: &[(u32, u32)], all: u32) -> String {
+fn pages(name: &str, sizes: &[(u32, u32)], all: u32, notes: Notes, fields: &[Field]) -> String {
     use std::fmt::Write;
     let count = sizes.len();
     let about = match all {
@@ -227,16 +232,32 @@ fn pages(name: &str, sizes: &[(u32, u32)], all: u32) -> String {
         _ => format!(" &ndash; {all} pages"),
     };
     let mut out = head(name, &about);
+    if !fields.is_empty() {
+        out = out.replace(">Save file</a>", ">Save filled copy</a>");
+        out.push_str("<p id=copy-error align=center hidden>Could not save the filled copy. Your entries are still here.</p>");
+    }
+    out.push_str(&crate::paper_fields::told(notes, !fields.is_empty()));
     let _ = write!(out, "<p id={TROUBLE} align=center hidden>Some pages could not be drawn and are grey. The file can still be saved.</p><a id={LINK} hidden></a><center>");
     for (i, (width, height)) in sizes.iter().enumerate() {
         let number = i + 1;
+        let overlay = fields.iter().any(|f| f.page as usize == i);
+        let wrapper = if overlay {
+            format!("<div style=\"position:relative;width:{width}px;height:{height}px;overflow:hidden\">")
+        } else {
+            String::new()
+        };
         let _ = write!(
             out,
             "<p id=\"page={number}\"><font size=2>Page {number} of {all}</font></p>\
              <table cellpadding=0 cellspacing=0 border=0 bgcolor=\"#ffffff\"><tr><td>\
-             <img src=\"{}\" width={width} height={height} align=top alt=\"Page {number}\"></td></tr></table>",
+             {wrapper}<img src=\"{}\" width={width} height={height} align=top alt=\"Page {number}\">",
             address(i)
         );
+        if overlay {
+            crate::paper_fields::layer(&mut out, i, (*width, *height), fields);
+            out.push_str("</div>");
+        }
+        out.push_str("</td></tr></table>");
     }
     out.push_str("<br></center></body></html>");
     out
@@ -257,14 +278,14 @@ mod tests {
     #[test]
     fn a_name_is_no_markup() {
         let name = "a\"<script>x</script>&lt;.pdf";
-        for html in [pages(name, &[(10, 20), (30, 40)], 9), refusal(name, "no")] {
+        for html in [pages(name, &[(10, 20), (30, 40)], 9, Notes::default(), &[]), refusal(name, "no")] {
             let doc = lean_dom::parse_html(html.as_bytes(), None);
             let all = |tag| doc.descendants(doc.root()).filter(|n| doc.tag(*n) == Some(tag)).collect::<Vec<_>>();
             assert!(all(a::SCRIPT).is_empty());
             assert!(doc.text_content(all(a::TITLE)[0]) == name);
             assert_eq!(doc.attr(all(a::A)[0], a::HREF), Some(SAVE));
         }
-        let doc = lean_dom::parse_html(pages(name, &[(10, 20), (30, 40)], 9).as_bytes(), None);
+        let doc = lean_dom::parse_html(pages(name, &[(10, 20), (30, 40)], 9, Notes::default(), &[]).as_bytes(), None);
         let images: Vec<_> = doc.descendants(doc.root()).filter(|n| doc.tag(*n) == Some(a::IMG)).collect();
         assert_eq!(images.iter().map(|n| doc.attr(*n, a::SRC).unwrap()).collect::<Vec<_>>(), ["blob:sheet:0", "blob:sheet:1"]);
         let (sheets, link) = parts(&doc);
@@ -272,6 +293,21 @@ mod tests {
         assert_eq!(doc.attr(link.unwrap(), a::HREF), None);
         let place = doc.descendants(doc.root()).find(|n| doc.attr(*n, a::ID) == Some("page=2"));
         assert!(place.is_some_and(|n| doc.tag(n) == Some(a::P)));
+    }
+
+    #[test]
+    fn fields_cannot_add_markup_or_form_actions() {
+        use lean_ipc::media::fields::Kind;
+        let attack = "\"></textarea><img src=https://invalid.example><script>x</script>";
+        let fields = [Kind::Text, Kind::Lines, Kind::Choice(vec![attack.into()])].map(|kind| Field {
+            kind, page: 0, group: 7, rect: [1, 1, 400, 400], max: 100, value: attack.into(),
+            required: true, locked: false, painted: false,
+        });
+        let html = pages("form", &[(300, 200)], 1, Notes { signed: true, ..Notes::default() }, &fields);
+        let doc = lean_dom::parse_html(html.as_bytes(), None);
+        let count = |tag| doc.descendants(doc.root()).filter(|n| doc.tag(*n) == Some(tag)).count();
+        assert_eq!((count(a::SCRIPT), count(a::FORM), count(a::IMG)), (0, 0, 1));
+        assert_eq!((count(a::INPUT), count(a::TEXTAREA), count(a::SELECT)), (1, 1, 1));
     }
 
     #[test]

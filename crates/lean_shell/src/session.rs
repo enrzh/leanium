@@ -2778,7 +2778,7 @@ impl<'a> PageSession<'a> {
             editing: self.input.edit.is_some()
                 || self.host_now().is_some()
                 || self.input.focus.and_then(|f| self.frame(f)).is_some_and(|s| s.editing),
-            unload: self.heard(&["beforeunload"]),
+            unload: self.heard(&["beforeunload"]) || self.paper_touched(),
             no_pinch: self.input.no_pinch,
             no_swipe,
             no_bounce,
@@ -2788,6 +2788,9 @@ impl<'a> PageSession<'a> {
     /// Fires `beforeunload`, and if the page minds, asks the user. Returns
     /// whether the user stays. A page that nobody has used is not heard.
     fn asks_to_stay(&mut self) -> bool {
+        if self.used && self.paper_unsaved() && self.options.load.dialogs.would_ask() {
+            return !self.options.load.dialogs.confirm_leave(crate::dialogs::named(self.security.origin()));
+        }
         if !self.used || !self.heard(&["beforeunload"]) || !self.options.load.dialogs.would_ask() {
             return false;
         }

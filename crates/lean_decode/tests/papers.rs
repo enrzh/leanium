@@ -29,6 +29,10 @@ fn pdf(pages: &[&str], trailer: &str) -> Arc<[u8]> {
         objects.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents {} 0 R {FONT} {more} >>", 4 + 2 * i));
         objects.push(format!("<< /Length {} >>\nstream\n{drawing}\nendstream", drawing.len()));
     }
+    objects_pdf(objects, trailer)
+}
+
+fn objects_pdf(objects: Vec<String>, trailer: &str) -> Arc<[u8]> {
     let (mut out, mut places) = ("%PDF-1.4\n".to_owned(), String::new());
     for (i, object) in objects.iter().enumerate() {
         places += &format!("{:010} 00000 n \n", out.len());
@@ -162,4 +166,223 @@ fn text_that_ends_its_process_does_not_keep_pages_from_being_drawn() {
     assert!(paper.words(4).is_none());
     assert_eq!((paper.failed(), paper.is_lost()), (0, false));
     assert!(color(&paper, 4).is_some());
+}
+
+fn form_file(kids: &str) -> Arc<[u8]> {
+    objects_pdf(vec![
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 6 0 R 7 0 R 8 0 R] /NeedAppearances true >> >>".into(),
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Annots [5 0 R 6 0 R 7 0 R 8 0 R] >>".into(),
+        format!("<< /T (code) /FT /Tx /Ff 16777218 /MaxLen 4 /V (AB) /Kids [{kids}] >>"),
+        "<< /Subtype /Widget /Parent 4 0 R /Rect [10 150 100 180] /AA << /K << /S /JavaScript /JS (forbidden) >> >> >>".into(),
+        "<< /Subtype /Widget /T (note) /FT /Tx /Ff 4097 /V (fixed) /Rect [10 100 100 140] >>".into(),
+        "<< /Subtype /Widget /T (ok) /FT /Btn /V /Yes /Rect [10 70 30 90] >>".into(),
+        "<< /Subtype /Widget /T (pick) /FT /Ch /Opt [(A) [(B) (Bee)]] /V (B) /Rect [10 30 100 60] >>".into(),
+    ], "")
+}
+
+#[test]
+fn fields_are_bounded_and_inherit_values() {
+    use lean_ipc::media::fields::Kind;
+    let _guard = alone();
+    let paper = Paper::open(form_file("5 0 R")).unwrap();
+    let fields = paper.fields();
+    assert_eq!(fields.len(), 4);
+    assert_eq!((&fields[0].kind, fields[0].value.as_str(), fields[0].max), (&Kind::Comb, "AB", 4));
+    assert!(fields[0].required && !fields[0].painted);
+    assert!(fields[1].locked && fields[1].kind == Kind::Lines);
+    assert_eq!(fields[2].value, "1");
+    assert_eq!(fields[3].kind, Kind::Choice(vec!["A".into(), "Bee".into()]));
+    assert_eq!(fields[3].value, "1");
+    assert_eq!(paper.notes(), Default::default());
+    // One that goes round in a circle is left out, and the others stay.
+    let round = Paper::open(form_file("4 0 R")).unwrap();
+    assert_eq!(round.fields().iter().map(|f| f.value.as_str()).collect::<Vec<_>>(), ["fixed", "1", "1"]);
+}
+
+#[test]
+fn incremental_form_copy_reopens_and_keeps_the_original_prefix() {
+    let _guard = alone();
+    let original = form_file("5 0 R");
+    let paper = Paper::open(original.clone()).unwrap();
+    let mut values: Vec<_> = paper.fields().iter().map(|f| f.value.clone()).collect();
+    values[0] = "XX)(".into();
+    values[2] = "0".into();
+    values[3] = "0".into();
+    let copy = paper.filled(values.clone()).unwrap();
+    let suffix = String::from_utf8_lossy(copy.strip_prefix(original.as_ref()).unwrap());
+    assert!(suffix.contains("/Prev ") && suffix.contains("/AP ") && suffix.ends_with("%%EOF\n"));
+    let reopened = Paper::open(copy.into()).unwrap();
+    assert_eq!(reopened.fields().iter().map(|f| f.value.clone()).collect::<Vec<_>>(), values);
+    values[0] = "12345".into();
+    assert!(paper.filled(values.clone()).is_none());
+    values[0] = "ok".into();
+    values[1] = "changed".into();
+    assert!(paper.filled(values).is_none());
+}
+
+#[test]
+fn radio_widgets_share_a_value_and_get_separate_appearance_states() {
+    use lean_ipc::media::fields::Kind;
+    let _guard = alone();
+    let data = objects_pdf(vec![
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>".into(),
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Annots [5 0 R 6 0 R] >>".into(),
+        "<< /T (colour) /FT /Btn /Ff 32768 /V /Red /Kids [5 0 R 6 0 R] >>".into(),
+        "<< /Subtype /Widget /Parent 4 0 R /Rect [20 90 40 110] /AS /Red /AP << /N << /Red 7 0 R /Off 7 0 R >> >> >>".into(),
+        "<< /Subtype /Widget /Parent 4 0 R /Rect [60 90 80 110] /AS /Off /AP << /N << /Blue 7 0 R /Off 7 0 R >> >> >>".into(),
+        "<< /Subtype /Form /BBox [0 0 20 20] /Length 0 >>\nstream\n\nendstream".into(),
+    ], "");
+    let paper = Paper::open(data.clone()).unwrap();
+    let [red, blue] = paper.fields() else { panic!("two widgets expected") };
+    assert!(red.kind == Kind::Radio && red.group == blue.group && red.painted);
+    assert_eq!((red.value.as_str(), blue.value.as_str()), ("1", "0"));
+    let copy = paper.filled(vec!["0".into(), "1".into()]).unwrap();
+    let suffix = String::from_utf8_lossy(copy.strip_prefix(data.as_ref()).unwrap());
+    assert!(suffix.contains("/V /Blue") && suffix.contains("/AS /Off") && suffix.contains("/AS /Blue"));
+}
+
+/// The same objects as a file of today: a cross-reference stream, and all but streams in an
+/// object stream, both packed as programs do that.
+fn modern(objects: &[String]) -> Arc<[u8]> {
+    let (pack, table) = (objects.len() + 1, objects.len() + 2);
+    let mut out = b"%PDF-1.5\n".to_vec();
+    let (mut head, mut body, mut packed) = (String::new(), String::new(), 0u16);
+    let mut rows = vec![0u8, 0, 0, 0, 0, 0xff, 0xff];
+    let row = |rows: &mut Vec<u8>, kind: u8, at: usize, last: u16| {
+        rows.push(kind);
+        rows.extend((at as u32).to_be_bytes());
+        rows.extend(last.to_be_bytes());
+    };
+    for (i, object) in objects.iter().enumerate() {
+        if object.ends_with("endstream") {
+            row(&mut rows, 1, out.len(), 0);
+            out.extend(format!("{} 0 obj\n{object}\nendobj\n", i + 1).bytes());
+        } else {
+            row(&mut rows, 2, pack, packed);
+            packed += 1;
+            head += &format!("{} {} ", i + 1, body.len());
+            body += &format!("{object}\n");
+        }
+    }
+    row(&mut rows, 1, out.len(), 0);
+    let zip = |data: &[u8]| miniz_oxide::deflate::compress_to_vec_zlib(data, 6);
+    let data = zip(format!("{head}{body}").as_bytes());
+    out.extend(format!("{pack} 0 obj\n<< /Type /ObjStm /N {packed} /First {} /Filter /FlateDecode /Length {} >>\nstream\n", head.len(), data.len()).bytes());
+    out.extend(data);
+    out.extend(b"\nendstream\nendobj\n");
+    let at = out.len();
+    row(&mut rows, 1, at, 0);
+    // Each row as the difference to the one above.
+    let mut above = [0u8; 7];
+    let mut lines = Vec::new();
+    for row in rows.chunks_exact(7) {
+        lines.push(2);
+        lines.extend(row.iter().zip(above).map(|(new, old)| new.wrapping_sub(old)));
+        above.copy_from_slice(row);
+    }
+    let data = zip(&lines);
+    let more = format!("/Info 2 0 R /ID [<0102> <0304>] /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 7 >> /Length {}", data.len());
+    out.extend(format!("{table} 0 obj\n<< /Type /XRef /Size {} /W [1 4 2] /Root 1 0 R {more} >>\nstream\n", table + 1).bytes());
+    out.extend(data);
+    out.extend(format!("\nendstream\nendobj\nstartxref\n{at}\n%%EOF\n").bytes());
+    out.into()
+}
+
+/// One page of 300 x 200 with these fields, each an object from 4 on, and more objects.
+fn fields_on_a_page(form: &str, fields: &[&str], more: &[&str]) -> Vec<String> {
+    let numbers: String = (0..fields.len()).map(|i| format!("{} 0 R ", 4 + i)).collect();
+    let mut objects = vec![
+        format!("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [{numbers}] {form} >> >>"),
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".into(),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Annots [{numbers}] >>"),
+    ];
+    objects.extend(fields.iter().map(|f| format!("<< /Type /Annot /Subtype /Widget /F 4 {f} >>")));
+    objects.extend(more.iter().map(|o| o.to_string()));
+    objects
+}
+
+fn values(paper: &Paper) -> Vec<String> {
+    paper.fields().iter().map(|f| f.value.clone()).collect()
+}
+
+#[test]
+fn a_file_with_object_streams_is_filled_in_twice() {
+    let _guard = alone();
+    let objects = fields_on_a_page(
+        "",
+        &[
+            "/T (name) /FT /Tx /Rect [10 150 200 180] /DA (/Helv 12 Tf 0 g)",
+            "/T (ja) /FT /Btn /V /Off /AS /Off /Rect [10 100 30 120] /AP << /N << /J#61 6 0 R /Off 6 0 R >> >>",
+        ],
+        &["<< /Type /XObject /Subtype /Form /BBox [0 0 20 20] /Length 0 >>\nstream\n\nendstream"],
+    );
+    for original in [modern(&objects), objects_pdf(objects.clone(), "/Info 2 0 R /ID [<0102> <0304>] ")] {
+        let paper = Paper::open(original.clone()).unwrap();
+        assert_eq!(values(&paper), ["", "0"]);
+        // Nothing has changed: the file itself.
+        assert_eq!(paper.filled(values(&paper)).as_deref(), Some(&original[..]));
+        let first = paper.filled(vec!["Jürgen Łódź".into(), "1".into()]).unwrap();
+        assert!(first.starts_with(&original));
+        let revision = String::from_utf8_lossy(&first[original.len()..]).into_owned();
+        assert!(["/AS /J#61", "/Info 2 0 R", "/ID [", "/Prev "].iter().all(|part| revision.contains(part)), "{revision}");
+        let again = Paper::open(first.clone().into()).unwrap();
+        assert_eq!(values(&again), ["Jürgen Łódź", "1"]);
+        assert!(again.fields().iter().all(|f| f.painted));
+        let second = again.filled(vec!["漢字".into(), "0".into()]).unwrap();
+        assert!(second.starts_with(&first));
+        // There is no font for that behind the fence.
+        assert!(String::from_utf8_lossy(&second[first.len()..]).contains("/NeedAppearances true"));
+        assert_eq!(values(&Paper::open(second.into()).unwrap()), ["漢字", "0"]);
+    }
+}
+
+#[test]
+fn what_is_in_a_field_is_drawn_with_the_page() {
+    let _guard = alone();
+    let objects = fields_on_a_page("", &["/T (a) /FT /Tx /Ff 4096 /Rect [0 0 300 200] /DA (/Helv 40 Tf 0 g)"], &[]);
+    let dark = |paper: &Paper| {
+        let cut = Cut { page: (300.0, 200.0), corner: (0.0, 0.0), size: (300, 200) };
+        paper.draw(0, &cut).unwrap().chunks(4).filter(|p| p[0] < 100).count()
+    };
+    let paper = Paper::open(modern(&objects)).unwrap();
+    assert_eq!(dark(&paper), 0);
+    let copy = Paper::open(paper.filled(vec!["ÄÖÜ".into()]).unwrap().into()).unwrap();
+    assert!(dark(&copy) > 200, "{}", dark(&copy));
+}
+
+#[test]
+fn what_is_said_of_a_form() {
+    let _guard = alone();
+    let field = "/T (a) /FT /Tx /V (\\200\\240) /Rect [10 10 90 40]";
+    let form = "/SigFlags 3 /CO [4 0 R] /XFA [(datasets) 4 0 R]";
+    let paper = Paper::open(modern(&fields_on_a_page(form, &[field], &[]))).unwrap();
+    assert!(paper.notes().signed && paper.notes().calculates && !paper.notes().unread);
+    assert_eq!(values(&paper), ["•€"]);
+    // The same form for other programs would still have the old value.
+    let copy = Paper::open(paper.filled(vec!["b".into()]).unwrap().into()).unwrap();
+    assert_eq!(values(&copy), ["b"]);
+    // A table that leads nowhere: the pages are there, the form is not.
+    let mut objects = fields_on_a_page("", &[field], &[]);
+    objects[1] = "<< /Type /Pages /Count 1 /Kids [3 0 R 3 0 R] >>".into();
+    let paper = Paper::open(objects_pdf(objects, "")).unwrap();
+    assert!(paper.notes().unread && paper.fields().is_empty() && !paper.sizes().is_empty());
+    // Without a form nothing is said.
+    let paper = Paper::open(pdf(&[""], "")).unwrap();
+    assert!(paper.fields().is_empty() && paper.notes() == Default::default());
+}
+
+#[test]
+fn parts_of_a_field_and_groups_agree() {
+    let _guard = alone();
+    let mut objects = fields_on_a_page("", &["/Parent 6 0 R /Rect [10 150 90 180]", "/Parent 6 0 R /Rect [10 100 90 130]"], &["<< /T (a) /FT /Tx /V (x) /Kids [4 0 R 5 0 R] >>"]);
+    objects[0] = "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R] >> >>".into();
+    let paper = Paper::open(modern(&objects)).unwrap();
+    assert_eq!(values(&paper), ["x", "x"]);
+    assert_eq!(paper.fields()[0].group, paper.fields()[1].group);
+    // Only one part was changed, and the other one has it, too.
+    let copy = Paper::open(paper.filled(vec!["y".into(), "x".into()]).unwrap().into()).unwrap();
+    assert_eq!(values(&copy), ["y", "y"]);
+    assert!(paper.filled(vec!["y".into(), "z".into()]).is_none());
 }

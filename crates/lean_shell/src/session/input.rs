@@ -1151,6 +1151,10 @@ impl PageSession<'_> {
                 (value, d.attr(node, a::CHECKED).is_some(), d.attr(node, a::SELECTED).is_some())
             });
             self.defaults.push((node, state));
+            if self.paper_touched() {
+                self.reveal_field(node);
+                self.update_listens();
+            }
         }
     }
 
@@ -1277,6 +1281,7 @@ impl PageSession<'_> {
             self.input.hosted.leave();
             self.focus_left(old);
             self.rewind_field();
+            self.move_in_form(old, to);
             (self.input.follows_caret, self.input.awaited) = (false, None);
         }
         let kind = to.and_then(|n| self.engine.doc(|d| forms::text_kind(d, n)));

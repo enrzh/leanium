@@ -3,6 +3,7 @@
 mod common;
 
 use common::{bytes, Random};
+use lean_ipc::media::fields::{Field, Kind, Notes};
 use lean_ipc::media::{Link, News, Order, To, Words, MAX_CONFIG, MAX_FRAME, MAX_LETTERS, MAX_LINKS, MAX_PACKET, MAX_PAPER, MAX_SHEETS, MAX_WANT};
 use lean_ipc::{Fault, Frames, Message};
 
@@ -28,6 +29,8 @@ fn orders() -> Vec<Order> {
         Order::Forget(3),
         Order::Paper(77),
         Order::Sheet { number: 4, page: [1.5f32.to_bits(), 2f32.to_bits()], corner: [(-3f32).to_bits(), 0], size: [5, 6] },
+        Order::Fill(vec!["Å".into()]),
+        Order::Fields,
         Order::Words(4),
         Order::Data(vec![1, 2, 3]),
     ]
@@ -42,9 +45,23 @@ fn words(text: &str, boxes: &[[u16; 4]], address: &str) -> Words {
     Words { text: text.into(), boxes: boxes.to_vec(), links: vec![Link { area: [1; 4], to: To::Sheet(7, None) }, Link { area: [2; 4], to: To::Sheet(8, Some(9)) }, link(address, [1, 2, 3, 4])] }
 }
 
+fn field(kind: Kind, value: &str) -> Field {
+    Field { page: 1, group: 7, rect: [1, 2, 3, 4], kind, value: value.into(), max: 9, locked: false, required: true, painted: true }
+}
+
+fn fields(one: Field) -> News {
+    News::Fields(Notes::default(), vec![one])
+}
+
 fn news() -> Vec<News> {
     vec![
         News::Nothing,
+        News::Revision(vec![10, 32]),
+        News::Fields(Notes::default(), vec![]),
+        News::Fields(
+            Notes { signed: true, encrypted: false, calculates: true, unread: false },
+            vec![field(Kind::Lines, "a\nß"), field(Kind::Check, "1"), field(Kind::Choice(vec!["a".into(), "ü".into()]), "1"), field(Kind::Choice(vec![]), "")],
+        ),
         News::Done,
         News::Want { at: 5, length: 100 },
         News::Opened { rate: 44_100.0, channels: 2, frames: 88_200 },
@@ -52,7 +69,7 @@ fn news() -> Vec<News> {
         News::Samples(vec![]),
         News::Size(64, 32),
         News::Piece(vec![9; 100]),
-        News::Sheets { all: 9000, sizes: vec![(595.0, 842.5); MAX_SHEETS] },
+        News::Sheets { all: 9000, sizes: vec![(595.0, 842.5); MAX_SHEETS], form: false },
         News::Locked,
         News::Words(words("a", &[[0; 4]], "mailto:a@b.test?subject=c%20d")),
         News::Words(words("a\nä", &[[0, 0, 9, 9], [9, 0, 9, 9], [0, 9, u16::MAX, u16::MAX]], "https://a.test/?b")),
@@ -83,11 +100,19 @@ fn what_cannot_be_is_refused() {
         News::Want { at: 0, length: 0 },
         News::Want { at: 0, length: MAX_WANT as u32 + 1 },
         News::Piece(vec![]),
-        News::Sheets { all: 1, sizes: vec![] },
-        News::Sheets { all: 1, sizes: vec![(1.0, 1.0); 2] },
-        News::Sheets { all: 1, sizes: vec![(0.0, 1.0)] },
-        News::Sheets { all: 1, sizes: vec![(1.0, f32::NAN)] },
-        News::Sheets { all: 1, sizes: vec![(1e9, 1.0)] },
+        News::Sheets { all: 1, sizes: vec![], form: false },
+        News::Sheets { all: 1, sizes: vec![(1.0, 1.0); 2], form: false },
+        News::Sheets { all: 1, sizes: vec![(0.0, 1.0)], form: false },
+        News::Sheets { all: 1, sizes: vec![(1.0, f32::NAN)], form: false },
+        News::Sheets { all: 1, sizes: vec![(1e9, 1.0)], form: false },
+        // Fields that are nowhere, and values that these kinds cannot have.
+        fields(Field { page: MAX_SHEETS as u32, ..field(Kind::Text, "") }),
+        fields(Field { rect: [3, 0, 3, 9], ..field(Kind::Text, "") }),
+        fields(Field { rect: [4, 0, 3, 9], ..field(Kind::Text, "") }),
+        fields(Field { max: 0, ..field(Kind::Text, "") }),
+        fields(field(Kind::Text, "a\0")),
+        fields(field(Kind::Radio, "2")),
+        fields(field(Kind::Choice(vec!["a".into()]), "1")),
         // More or fewer places than characters, control characters, places that end
         // before they begin, and addresses of other kinds.
         News::Words(words("ab", &[[0; 4]], "http://a")),

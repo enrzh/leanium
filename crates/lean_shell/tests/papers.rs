@@ -32,6 +32,10 @@ fn pdf(pages: &[&str], trailer: &str) -> Vec<u8> {
         objects.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents {} 0 R {FONT} {more} >>", 4 + 2 * i));
         objects.push(format!("<< /Length {} >>\nstream\n{drawing}\nendstream", drawing.len()));
     }
+    objects_pdf(objects, trailer)
+}
+
+fn objects_pdf(objects: Vec<String>, trailer: &str) -> Vec<u8> {
     let (mut out, mut places) = ("%PDF-1.4\n".to_owned(), String::new());
     for (i, object) in objects.iter().enumerate() {
         places += &format!("{:010} 00000 n \n", out.len());
@@ -59,6 +63,15 @@ const MORE: &str = "BT /F 24 Tf 20 150 Td (A World of text) Tj ET";
 /// The files, by path, with a header.
 fn file(path: &str) -> (&'static str, Vec<u8>) {
     match path {
+        "/form.pdf" => ("x-a: b", objects_pdf(vec![
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 5 0 R 6 0 R] >> >>".into(),
+            "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Annots [4 0 R 5 0 R 6 0 R] >>".into(),
+            "<< /Subtype /Widget /T (one) /FT /Tx /Rect [20 110 280 190] /MaxLen 3 >>".into(),
+            "<< /Subtype /Widget /T (fixed) /FT /Tx /Ff 1 /Rect [20 70 280 100] /V (fixed) >>".into(),
+            "<< /Subtype /Widget /T (two) /FT /Tx /Rect [20 10 280 60] >>".into(),
+        ], "")),
+        "/strict-form.pdf" => ("content-security-policy: default-src 'none'", file("/form.pdf").1),
         "/text.pdf" => ("x-a: b", pdf(&[TEXT, MORE], "")),
         "/lines.pdf" => ("x-a: b", pdf(&[ENDS, GOES_ON, GOES_ON], "")),
         "/bill.pdf" => ("x-a: b", pdf(&[RED, BLUE], "")),
@@ -449,5 +462,45 @@ fn selecting_scrolls_the_file() {
         mouse(s, MouseKind::Up(0), (300.0, 500.0));
         let text = copied(s);
         assert!(text.starts_with("long") && text.contains("page ends"), "{text:?}");
+    });
+}
+
+#[test]
+fn press_tab_type_and_print_a_filled_copy() {
+    let _guard = alone();
+    visit(&format!("{}/form.pdf", serve()), |s| {
+        for kind in [MouseKind::Move, MouseKind::Down(0), MouseKind::Up(0)] {
+            mouse(s, kind, (300.0, 150.0));
+        }
+        for key in [Key::Text("abc".into()), Key::Text("Z".into()), Key::Tab, Key::Text("D".into())] {
+            s.command(Command::Key { key, mods: Mods::default(), down: true, paste: None }, Instant::now());
+        }
+        s.command(Command::Print, Instant::now());
+        let (name, _, printed) = taken(live(s)).unwrap();
+        assert_eq!(name, "form-filled.pdf");
+        let original = file("/form.pdf").1;
+        let revision = String::from_utf8_lossy(printed.strip_prefix(original.as_slice()).unwrap());
+        assert!(revision.contains("/V <FEFF006100620063>"));
+        assert!(revision.contains("/V <FEFF0044>"));
+        let (name, _, copy) = saved(s).unwrap();
+        assert!(name == "form-filled.pdf" && copy.starts_with(&original));
+    });
+}
+
+#[test]
+fn the_browser_asks_before_values_are_lost() {
+    let _guard = alone();
+    // Its policy forbids styles, but not those of the browser.
+    visit(&format!("{}/strict-form.pdf", serve()), |s| {
+        for kind in [MouseKind::Move, MouseKind::Down(0), MouseKind::Up(0)] {
+            mouse(s, kind, (300.0, 150.0));
+        }
+        let unload = |all: Vec<Update>| all.into_iter().filter_map(|u| if let Update::Listens(l) = u { Some(l.unload) } else { None }).last();
+        assert_ne!(unload(live(s)), Some(true));
+        s.command(Command::Key { key: Key::Text("a".into()), mods: Mods::default(), down: true, paste: None }, Instant::now());
+        assert_eq!(unload(live(s)), Some(true));
+        s.command(Command::Print, Instant::now());
+        let printed = taken(live(s)).unwrap().2;
+        assert!(String::from_utf8_lossy(&printed).contains("/V <FEFF0061>"));
     });
 }

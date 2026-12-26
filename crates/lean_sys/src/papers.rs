@@ -3,7 +3,8 @@
 //! browser goes through `lean_decode`.
 //!
 //! Core Graphics draws what is on the pages. It runs no script of the file and
-//! follows no link. What is in annotations and forms is not drawn.
+//! follows no link. Of the annotations only the fields of forms are drawn, by PDFKit, which runs
+//! none of their actions.
 //!
 //! The text of a page, where its characters are and where its links lead comes from
 //! PDFKit, which is loaded at the first question for that. It needs nothing more of
@@ -72,6 +73,17 @@ pub enum Goal {
     Page(usize, Option<f32>),
 }
 
+/// A text for a field, see [`Paper::faces`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Face {
+    /// The page, counted from 0.
+    pub page: usize,
+    /// The `Rect` of the field in the file.
+    pub rect: [f64; 4],
+    /// What it is to show.
+    pub text: String,
+}
+
 /// A PDF file that is open.
 pub struct Paper(imp::Paper);
 
@@ -96,6 +108,28 @@ impl Paper {
     /// from the top, clear where there is no page.
     pub fn draw(&self, page: usize, cut: &Cut) -> Option<PageVec<u8>> {
         cut.is_sound(u64::MAX).then(|| self.0.draw(page, cut)).flatten()
+    }
+
+    /// Whether it says that it has a form with fields. Then they are drawn with their pages.
+    pub fn has_form(&self) -> bool {
+        self.0.has_form()
+    }
+
+    /// Whether it is encrypted. One that is open wants no password for reading.
+    pub fn is_encrypted(&self) -> bool {
+        self.0.is_encrypted()
+    }
+
+    /// Where a rectangle of a page is seen on it, like the places of [`Words`].
+    pub fn seen(&self, page: usize, rect: [f64; 4]) -> Option<[f32; 4]> {
+        self.0.seen(page, rect)
+    }
+
+    /// What fields look like with other texts: a new PDF file that has a page for each of
+    /// them, as large as the field and at its place, with all fonts it needs. `None` if there
+    /// is no such field.
+    pub fn faces(&self, all: &[Face]) -> Option<Vec<u8>> {
+        self.0.faces(all)
     }
 
     /// The text of a page and its links. `None` if it is damaged.
@@ -127,6 +161,22 @@ mod imp {
             None
         }
 
+        pub fn has_form(&self) -> bool {
+            false
+        }
+
+        pub fn is_encrypted(&self) -> bool {
+            false
+        }
+
+        pub fn seen(&self, _: usize, _: [f64; 4]) -> Option<[f32; 4]> {
+            None
+        }
+
+        pub fn faces(&self, _: &[super::Face]) -> Option<Vec<u8>> {
+            None
+        }
+
         pub fn words(&self, _: usize) -> Option<super::Words> {
             None
         }
@@ -135,17 +185,27 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use super::{Cut, Goal, Refused, Words, MAX_ADDRESS, MAX_LINKS, MAX_UNITS};
+    use super::{Cut, Face, Goal, Refused, Words, MAX_ADDRESS, MAX_LINKS, MAX_UNITS};
     use crate::PageVec;
     use objc2::encode::{Encode, Encoding};
     use objc2::msg_send;
     use objc2::rc::{Allocated, Retained};
     use objc2::runtime::{AnyClass, AnyObject};
     use std::cell::OnceCell;
-    use std::ffi::{c_void, CStr};
+    use std::ffi::{c_char, c_void, CStr};
     use std::ptr::{null, NonNull};
 
     type Ref = *const c_void;
+
+    /// A `CGContextRef`.
+    #[repr(transparent)]
+    #[derive(Clone, Copy)]
+    struct Context(*mut c_void);
+
+    // SAFETY: it is a pointer to a `struct CGContext`, of which nobody says what is in it.
+    unsafe impl Encode for Context {
+        const ENCODING: Encoding = Encoding::Pointer(&Encoding::Struct("CGContext", &[]));
+    }
 
     /// A `CGRect`: the origin and the size.
     #[repr(C)]
@@ -206,6 +266,10 @@ mod imp {
 
     /// `kCGPDFCropBox`: what is seen of a page.
     const CROP_BOX: i32 = 1;
+    /// `kPDFDisplayBoxCropBox`, the same for PDFKit.
+    const DISPLAY_CROP_BOX: isize = 1;
+    /// So many annotations of a page are looked at for fields.
+    const MAX_ANNOTATIONS: usize = 4096;
     /// `kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big`: the bytes
     /// are red, green, blue, alpha.
     const RGBA: u32 = 1 | (4 << 12);
@@ -217,6 +281,10 @@ mod imp {
     extern "C" {
         fn CFRelease(object: Ref);
         fn CFDataCreate(allocator: Ref, bytes: *const u8, len: isize) -> Ref;
+        fn CFDataCreateMutable(allocator: Ref, capacity: isize) -> Ref;
+        fn CFDataGetBytePtr(data: Ref) -> *const u8;
+        fn CFDataGetLength(data: Ref) -> isize;
+        fn CFStringCreateWithBytes(allocator: Ref, bytes: *const u8, len: isize, encoding: u32, external: u8) -> Ref;
     }
 
     #[link(name = "CoreGraphics", kind = "framework")]
@@ -225,6 +293,16 @@ mod imp {
         fn CGColorSpaceCreateWithName(name: Ref) -> Ref;
         fn CGDataProviderCreateWithCFData(data: Ref) -> Ref;
         fn CGPDFDocumentCreateWithProvider(provider: Ref) -> Ref;
+        fn CGPDFDocumentGetCatalog(document: Ref) -> Ref;
+        fn CGPDFDocumentIsEncrypted(document: Ref) -> bool;
+        fn CGPDFDictionaryGetDictionary(dictionary: Ref, key: *const c_char, value: *mut Ref) -> bool;
+        fn CGPDFDictionaryGetArray(dictionary: Ref, key: *const c_char, value: *mut Ref) -> bool;
+        fn CGPDFArrayGetCount(array: Ref) -> usize;
+        fn CGDataConsumerCreateWithCFData(data: Ref) -> Ref;
+        fn CGPDFContextCreate(consumer: Ref, media_box: *const Rect, info: Ref) -> Ref;
+        fn CGPDFContextClose(context: Ref);
+        fn CGContextBeginPage(context: Ref, media_box: *const Rect);
+        fn CGContextEndPage(context: Ref);
         fn CGPDFDocumentIsUnlocked(document: Ref) -> bool;
         fn CGPDFDocumentGetNumberOfPages(document: Ref) -> usize;
         fn CGPDFDocumentGetPage(document: Ref, number: usize) -> Ref;
@@ -269,7 +347,21 @@ mod imp {
         }
     }
 
+    impl Owned {
+        /// An `NSString`.
+        fn text(text: &str) -> Option<Self> {
+            const UTF_8: u32 = 0x0800_0100;
+            // SAFETY: the bytes are copied, and the string is null or ours.
+            unsafe { Self::new(CFStringCreateWithBytes(null(), text.as_ptr(), text.len() as isize, UTF_8, 0)) }
+        }
+
+        fn object(&self) -> *const AnyObject {
+            self.get().cast()
+        }
+    }
+
     /// Where a page is in its file.
+    #[derive(Clone, Copy)]
     struct Place {
         /// Belongs to the document.
         page: Ref,
@@ -343,9 +435,100 @@ mod imp {
             })
         }
 
-        pub fn draw(&self, page: usize, cut: &Cut) -> Option<PageVec<u8>> {
+        pub fn has_form(&self) -> bool {
+            // SAFETY: the document is alive. What comes back is null or belongs to it, and
+            // only counts if the call says that there is such an entry.
+            unsafe {
+                let catalog = CGPDFDocumentGetCatalog(self.document.get());
+                let (mut form, mut fields) = (null(), null());
+                !catalog.is_null()
+                    && CGPDFDictionaryGetDictionary(catalog, c"AcroForm".as_ptr(), &mut form)
+                    && CGPDFDictionaryGetArray(form, c"Fields".as_ptr(), &mut fields)
+                    && CGPDFArrayGetCount(fields) > 0
+            }
+        }
+
+        pub fn is_encrypted(&self) -> bool {
+            // SAFETY: the document is alive.
+            unsafe { CGPDFDocumentIsEncrypted(self.document.get()) }
+        }
+
+        pub fn seen(&self, page: usize, [x, y, right, top]: [f64; 4]) -> Option<[f32; 4]> {
+            let Place { seen, turns, .. } = self.place(page)?;
+            let whole = Cut { page: (1.0, 1.0), corner: (0.0, 0.0), size: (1, 1) };
+            part_of(&Rect { x, y, width: right - x, height: top - y }, &onto(&seen, turns, &whole))
+        }
+
+        /// Draws the fields of a page into a context that has the space of the page.
+        fn draw_fields(&self, index: usize, place: &Place, context: Ref) -> Option<()> {
+            let sheet = sheet_of(self.reader()?, index)?;
+            let flags = Owned::text("/F")?;
+            let number = AnyClass::get(c"NSNumber")?;
+            // SAFETY: `context` is alive during all of this, and what is drawn is drawn before
+            // the calls return. The methods are those of a `PDFAnnotation` and an `NSNumber`,
+            // with the types that their headers say.
+            unsafe {
+                CGContextConcatCTM(context, unturned(place)?);
+                for one in widgets(&sheet) {
+                    let value: Option<Retained<AnyObject>> = msg_send![&*one, valueForAnnotationKey: flags.object()];
+                    let value = value.filter(|v| msg_send![&**v, isKindOfClass: number]);
+                    let bits: isize = value.map_or(0, |v| msg_send![&*v, integerValue]);
+                    // Hidden, or not for the screen. PDFKit would draw it all the same.
+                    if bits & (2 | 32) == 0 {
+                        let () = msg_send![&*one, drawWithBox: DISPLAY_CROP_BOX, inContext: Context(context.cast_mut())];
+                    }
+                }
+            }
+            Some(())
+        }
+
+        pub fn faces(&self, all: &[Face]) -> Option<Vec<u8>> {
             objc2::rc::autoreleasepool(|_| {
-                let Place { page, seen, turns } = self.place(page)?;
+                // One of its own: pages are still drawn with what the file says.
+                let reader = open_reader(&self.data)?;
+                // SAFETY: each object is null or to be released, and holds what it was made
+                // from. The context writes into `out`, which is only read when it is closed.
+                // PDFKit draws into it before the call returns, and the methods are those of a
+                // `PDFAnnotation` with the types that its header says.
+                unsafe {
+                    let out = Owned::new(CFDataCreateMutable(null(), 0))?;
+                    let consumer = Owned::new(CGDataConsumerCreateWithCFData(out.get()))?;
+                    let context = Owned::new(CGPDFContextCreate(consumer.get(), null(), null()))?;
+                    for face in all {
+                        let place = self.place(face.page)?;
+                        let sheet = sheet_of(&reader, face.page)?;
+                        let [x, y, right, top] = face.rect;
+                        let rect = Rect { x: x.min(right), y: y.min(top), width: (right - x).abs(), height: (top - y).abs() };
+                        let one = widgets(&sheet).find(|one| {
+                            let b: Rect = msg_send![&**one, bounds];
+                            let near = |a: f64, b: f64| (a - b).abs() < 0.01;
+                            let kind = short(msg_send![&**one, widgetFieldType], 8);
+                            near(b.x, rect.x) && near(b.y, rect.y) && near(b.width, rect.width) && near(b.height, rect.height)
+                                && matches!(kind.as_deref(), Some("/Tx" | "/Ch"))
+                        })?;
+                        let text = Owned::text(&face.text)?;
+                        let () = msg_send![&*one, setWidgetStringValue: text.object()];
+                        CGContextBeginPage(context.get(), &rect);
+                        if let Some(back) = unturned(&place) {
+                            CGContextConcatCTM(context.get(), back);
+                            let () = msg_send![&*one, drawWithBox: DISPLAY_CROP_BOX, inContext: Context(context.get().cast_mut())];
+                        }
+                        CGContextEndPage(context.get());
+                    }
+                    CGPDFContextClose(context.get());
+                    let (bytes, length) = (CFDataGetBytePtr(out.get()), usize::try_from(CFDataGetLength(out.get())).ok()?);
+                    if bytes.is_null() || length == 0 {
+                        return None;
+                    }
+                    Some(std::slice::from_raw_parts(bytes, length).to_vec())
+                }
+            })
+        }
+
+        pub fn draw(&self, index: usize, cut: &Cut) -> Option<PageVec<u8>> {
+            objc2::rc::autoreleasepool(|_| {
+                let place = self.place(index)?;
+                let Place { page, seen, turns } = place;
                 let (across, down) = (cut.size.0 as usize, cut.size.1 as usize);
                 let row = across.checked_mul(4)?;
                 let mut out = PageVec::<u8>::zeroed(row.checked_mul(down)?);
@@ -363,29 +546,16 @@ mod imp {
                     CGContextFillRect(context.get(), seen);
                     CGContextSetRGBFillColor(context.get(), 0.0, 0.0, 0.0, 1.0);
                     CGContextDrawPDFPage(context.get(), page);
+                    if self.has_form() {
+                        self.draw_fields(index, &place, context.get());
+                    }
                 }
                 Some(out)
             })
         }
 
         fn reader(&self) -> Option<&AnyObject> {
-            const PATH: &CStr = c"/System/Library/Frameworks/PDFKit.framework/PDFKit";
-            let open = || {
-                // SAFETY: the path is a C string; the framework is one of the system and is
-                // never closed, so its classes stay.
-                if unsafe { libc::dlopen(PATH.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) }.is_null() {
-                    return None;
-                }
-                let class = AnyClass::get(c"PDFDocument")?;
-                let data: *const AnyObject = self.data.get().cast();
-                // SAFETY: a new object, made as every other is. A `CFData` is an `NSData`,
-                // and this one is alive; the new object is null or keeps it.
-                unsafe {
-                    let new: Allocated<AnyObject> = msg_send![class, alloc];
-                    msg_send![new, initWithData: data]
-                }
-            };
-            self.reader.get_or_init(open).as_deref()
+            self.reader.get_or_init(|| open_reader(&self.data)).as_deref()
         }
 
         pub fn words(&self, page: usize) -> Option<Words> {
@@ -395,16 +565,7 @@ mod imp {
                 // To a square with sides of 1.
                 let whole = Cut { page: (1.0, 1.0), corner: (0.0, 0.0), size: (1, 1) };
                 let to = onto(&seen, turns, &whole);
-                // SAFETY: `reader` is a `PDFDocument`. The methods take and return what their
-                // headers say; a page is only asked for by a number that there is.
-                let sheet: Retained<AnyObject> = unsafe {
-                    let count: usize = msg_send![reader, pageCount];
-                    if page >= count {
-                        return None;
-                    }
-                    let sheet: Option<Retained<AnyObject>> = msg_send![reader, pageAtIndex: page];
-                    sheet?
-                };
+                let sheet = sheet_of(reader, page)?;
                 let mut out = Words::default();
                 read(&sheet, &to, &mut out);
                 out.links = links(reader, &sheet, &to, |page, at| {
@@ -414,6 +575,72 @@ mod imp {
                 Some(out)
             })
         }
+    }
+
+    /// A `PDFDocument` of these bytes.
+    fn open_reader(data: &Owned) -> Option<Retained<AnyObject>> {
+        const PATH: &CStr = c"/System/Library/Frameworks/PDFKit.framework/PDFKit";
+        // SAFETY: the path is a C string; the framework is one of the system and is
+        // never closed, so its classes stay.
+        if unsafe { libc::dlopen(PATH.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) }.is_null() {
+            return None;
+        }
+        let class = AnyClass::get(c"PDFDocument")?;
+        // SAFETY: a new object, made as every other is. A `CFData` is an `NSData`,
+        // and this one is alive; the new object is null or keeps it.
+        unsafe {
+            let new: Allocated<AnyObject> = msg_send![class, alloc];
+            msg_send![new, initWithData: data.object()]
+        }
+    }
+
+    /// A page of a `PDFDocument`.
+    fn sheet_of(reader: &AnyObject, page: usize) -> Option<Retained<AnyObject>> {
+        // SAFETY: the methods take and return what their headers say; a page is only asked
+        // for by a number that there is.
+        unsafe {
+            let count: usize = msg_send![reader, pageCount];
+            if page >= count {
+                return None;
+            }
+            msg_send![reader, pageAtIndex: page]
+        }
+    }
+
+    /// The fields on a `PDFPage`, each a `PDFAnnotation`.
+    fn widgets(sheet: &AnyObject) -> impl Iterator<Item = Retained<AnyObject>> {
+        // SAFETY: methods of a `PDFPage` and of the `NSArray` that it returns. The iterator
+        // holds the array, and asks for no element that it does not have.
+        let all: Option<Retained<AnyObject>> = unsafe { msg_send![sheet, annotations] };
+        let count: usize = all.as_ref().map_or(0, |all| unsafe { msg_send![&**all, count] });
+        (0..count.min(MAX_ANNOTATIONS)).filter_map(move |i| {
+            // SAFETY: as above; `type` returns an `NSString` or nothing.
+            let (one, kind) = unsafe {
+                let one: Retained<AnyObject> = msg_send![&**all.as_ref()?, objectAtIndex: i];
+                let kind: Option<Retained<AnyObject>> = msg_send![&*one, type];
+                (one, kind)
+            };
+            (short(kind, 8).as_deref() == Some("Widget")).then_some(one)
+        })
+    }
+
+    /// Takes back what PDFKit does to the space of a page before it draws an annotation: it
+    /// moves the corner of what is seen to 0 and turns it.
+    fn unturned(place: &Place) -> Option<Transform> {
+        let Place { seen, turns, .. } = place;
+        let (w, h) = if turns % 2 == 0 { (seen.width, seen.height) } else { (seen.height, seen.width) };
+        let t = onto(seen, *turns, &Cut { page: (1.0, 1.0), corner: (0.0, 0.0), size: (1, 1) });
+        let t = Transform { a: t.a * w, b: t.b * h, c: t.c * w, d: t.d * h, tx: t.tx * w, ty: t.ty * h };
+        let det = t.a * t.d - t.b * t.c;
+        let back = Transform {
+            a: t.d / det,
+            b: -t.b / det,
+            c: -t.c / det,
+            d: t.a / det,
+            tx: (t.c * t.ty - t.d * t.tx) / det,
+            ty: (t.b * t.tx - t.a * t.ty) / det,
+        };
+        [back.a, back.b, back.c, back.d, back.tx, back.ty].iter().all(|v| v.is_finite()).then_some(back)
     }
 
     /// The characters of a page, a `PDFPage`.
