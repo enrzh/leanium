@@ -341,7 +341,9 @@ impl Browser {
         self.pinch = State { told, ..State::default() };
         // The parts went with the other tiles, but the way it is seen stays.
         if let Some(lens) = self.shown_mut().and_then(|s| s.lens.as_mut()) {
-            **lens = Lens { look: lens.look, ..Lens::default() };
+            let look = lens.look;
+            **lens = Lens::default();
+            lens.look = look;
             lens.sharpen();
         }
     }
