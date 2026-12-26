@@ -309,7 +309,7 @@ impl Page<'_> {
 }
 
 /// Does it with each of these, four at a time.
-fn at_once<T: Send + Copy, R: Send>(all: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R> {
+fn at_once<T: Send + Sync + Copy, R: Send>(all: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R> {
     let mut out = Vec::new();
     for some in all.chunks(4) {
         std::thread::scope(|s| {
