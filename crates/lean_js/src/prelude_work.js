@@ -5,27 +5,27 @@
     // ----- structured clones -----
 
     // What native.kind() returns.
-    const [PLAIN, ARRAY, DATE, REGEXP, MAP, SET, BUFFER, VIEW, ERROR, BOXED] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    const { 0: PLAIN, 1: ARRAY, 2: DATE, 3: REGEXP, 4: MAP, 5: SET, 6: BUFFER, 7: VIEW, 8: ERROR, 9: BOXED } = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
     const cloneError = (why) => new DOMException(why, 'DataCloneError');
     const viewName = getOwnPropertyDescriptor(getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;
     const viewTypes = { DataView };
-    for (const name of ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array',
-      'Uint32Array', 'Float16Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array']) {
+    for (const name of each(['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array',
+      'Uint32Array', 'Float16Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array'])) {
       if (window[name]) viewTypes[name] = window[name];
     }
     const errorTypes = { EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError };
     // Interfaces that can be cloned: what they consist of, and back.
     const portable = {
       __proto__: null,
-      Blob: [(b) => [internals.blobBytes(b), b.type], ([bytes, type]) => new (the('Blob'))(only, { bytes, type })],
+      Blob: [(b) => [internals.blobBytes(b), b.type], ({ 0: bytes, 1: type }) => new (the('Blob'))(only, { bytes, type })],
       File: [(b) => [internals.blobBytes(b), b.type, b.name, b.lastModified],
-        ([bytes, type, name, lastModified]) => new (the('File'))(only, name, { bytes, type, lastModified })],
-      DOMException: [(e) => [e.message, e.name], (p) => new DOMException(...p)],
-      DOMRect: [(r) => [r.x, r.y, r.width, r.height], (p) => new (the('DOMRect'))(...p)],
-      DOMRectReadOnly: [(r) => [r.x, r.y, r.width, r.height], (p) => new (the('DOMRectReadOnly'))(...p)],
-      DOMPoint: [(r) => [r.x, r.y, r.z, r.w], (p) => new (the('DOMPoint'))(...p)],
-      DOMPointReadOnly: [(r) => [r.x, r.y, r.z, r.w], (p) => new (the('DOMPointReadOnly'))(...p)],
-      ImageData: [(i) => [i.data, i.width, i.height], (p) => new (the('ImageData'))(...p)],
+        ({ 0: bytes, 1: type, 2: name, 3: lastModified }) => new (the('File'))(only, name, { bytes, type, lastModified })],
+      DOMException: [(e) => [e.message, e.name], (p) => new DOMException(...each(p))],
+      DOMRect: [(r) => [r.x, r.y, r.width, r.height], (p) => new (the('DOMRect'))(...each(p))],
+      DOMRectReadOnly: [(r) => [r.x, r.y, r.width, r.height], (p) => new (the('DOMRectReadOnly'))(...each(p))],
+      DOMPoint: [(r) => [r.x, r.y, r.z, r.w], (p) => new (the('DOMPoint'))(...each(p))],
+      DOMPointReadOnly: [(r) => [r.x, r.y, r.z, r.w], (p) => new (the('DOMPointReadOnly'))(...each(p))],
+      ImageData: [(i) => [i.data, i.width, i.height], (p) => new (the('ImageData'))(...each(p))],
     };
     const interfaceOf = (v) => {
       for (let p = getPrototypeOf(v); p !== null && p !== objectPrototype; p = getPrototypeOf(p)) {
@@ -39,7 +39,7 @@
     const MAX_WIRE = 256 << 20;
     // A copy for use here; one of plain data only, to be serialised, with the
     // interfaces listed in `out.specials`; or the way back from that.
-    const [HERE, OUT, IN] = [0, 1, 2];
+    const { 0: HERE, 1: OUT, 2: IN } = [0, 1, 2];
     const copier = (mode, seen, out) => {
       const count = (n) => {
         if (mode === OUT && (out.size += n) > MAX_WIRE) throw cloneError('the message is too large');
@@ -50,7 +50,7 @@
       };
       const keep = (v, c) => { seen.set(v, c); return c; };
       const members = (v, c) => {
-        for (const k of Object.keys(v)) {
+        for (const k of each(Object.keys(v))) {
           count(k.length * 2 + 8);
           const value = copy(v[k]);
           if (k === '__proto__') defineProperty(c, k, { value, writable: true, enumerable: true, configurable: true });
@@ -64,10 +64,10 @@
         const made = entry[0](v);
         if (mode === OUT) {
           const c = keep(v, {});
-          out.specials.push([c, name, ...made.map(copy)]);
+          listPush(out.specials, [c, name, ...each(listMap(made, copy))]);
           return c;
         }
-        return keep(v, entry[1](name === 'ImageData' ? made.map(copy) : made));
+        return keep(v, entry[1](name === 'ImageData' ? listMap(made, copy) : made));
       };
       const copy = (v) => {
         const type = typeof v;
@@ -89,7 +89,7 @@
             if (kind === PLAIN) return members(v, keep(v, {}));
             const c = keep(v, new (errorTypes[v.name] ?? Error)());
             delete c.message;
-            for (const key of ['message', 'stack', 'cause']) {
+            for (const key of each(['message', 'stack', 'cause'])) {
               const own = getOwnPropertyDescriptor(v, key);
               if (own === undefined && (key !== 'stack' || v.stack === undefined)) continue;
               const value = key === 'cause' ? copy(v.cause) : copy(`${v[key]}`);
@@ -108,12 +108,12 @@
             return keep(v, new RegExp(v.source, v.flags));
           case MAP: {
             const c = keep(v, new PageMap());
-            for (const [k, x] of [...v]) c.set(copy(k), copy(x));
+            for (const { 0: k, 1: x } of each([...each(v)])) c.set(copy(k), copy(x));
             return c;
           }
           case SET: {
             const c = keep(v, new PageSet());
-            for (const x of [...v]) c.add(copy(x));
+            for (const x of each([...each(v)])) c.add(copy(x));
             return c;
           }
           case BUFFER: {
@@ -121,7 +121,7 @@
             if (v.detached) throw cloneError('an ArrayBuffer is detached and could not be cloned.');
             const c = new ArrayBuffer(v.byteLength, v.resizable ? { maxByteLength: v.maxByteLength } : undefined);
             new Uint8Array(c).set(new Uint8Array(v));
-            if (mode === OUT) out.buffers.push(c);
+            if (mode === OUT) listPush(out.buffers, c);
             return keep(v, c);
           }
           case VIEW: {
@@ -142,33 +142,34 @@
     const transferOf = (options) => {
       if (options === undefined || options === null) return [];
       if (typeof options !== 'object') throw new TypeError("the options are not of type 'object'");
-      return [...(Symbol.iterator in options ? options : options.transfer) ?? []];
+      return [...each((Symbol.iterator in options ? options : options.transfer) ?? [])];
     };
     // Turns a value into something the native serialiser takes.
     const pack = (value, transfer) => {
       const out = { size: 0, specials: [], buffers: [] };
       const seen = new Map();
       const ports = [];
-      for (const t of transfer) {
+      for (const t of each(transfer)) {
         if (typeof t === 'object' && t !== null && seen.has(t)) throw cloneError('an object is transferred twice');
         if (native.kind(t) === BUFFER) {
           if (t.detached) throw cloneError('an ArrayBuffer is detached and could not be transferred.');
-          out.buffers.push(t);
+          listPush(out.buffers, t);
           seen.set(t, t);
         } else if (internals.isPort(t)) {
           if (internals.pipeOf(t) === null) throw cloneError('a MessagePort has been transferred already');
           const c = {};
           seen.set(t, c);
-          out.specials.push([c, 'MessagePort', ports.length]);
-          ports.push(t);
+          listPush(out.specials, [c, 'MessagePort', ports.length]);
+          listPush(ports, t);
         } else throw cloneError('a value in the list cannot be transferred');
       }
       return { plain: [copier(OUT, seen, out)(value), out.specials], buffers: out.buffers, ports };
     };
-    const unpack = ([value, specials], ports) => {
+    const unpack = ({ 0: value, 1: specials }, ports) => {
       if (specials.length === 0) return value;
       const seen = new Map();
-      for (const [c, name, ...made] of specials) {
+      for (const one of each(specials)) {
+        const [c, name, ...made] = each(one);
         seen.set(c, name === 'MessagePort' ? ports[made[0]] : portable[name][1](made));
       }
       return copier(IN, seen)(value);
@@ -179,7 +180,7 @@
       if (transfer.length === 0) return { data: isPrimitive(value) ? value : copier(HERE, new Map())(value), ports: [] };
       const packed = pack(value, transfer);
       const plain = native.clone(packed.plain, packed.buffers);
-      const ports = packed.ports.map((port) => new MessagePort(only, internals.takePipe(port)));
+      const ports = listMap(packed.ports, (port) => new MessagePort(only, internals.takePipe(port)));
       return { data: unpack(plain, ports), ports };
     };
     const structuredClone = {
@@ -198,36 +199,36 @@
     // The pipes with a native port.
     const remote = new Map();
     const fireMessage = (target, message, more) => {
-      const ports = Object.freeze([...message.ports]);
+      const ports = freeze([...each(message.ports)]);
       dispatch(target, new (the('MessageEvent'))('message', { ...more, data: message.data, ports }), true);
     };
     const deliverNext = (pipe) => {
-      if (pipe.started && pipe.queue.length !== 0) fireMessage(pipe.target, pipe.queue.shift());
+      if (pipe.started && pipe.queue.length !== 0) fireMessage(pipe.target, listShift(pipe.queue));
     };
     const enqueue = (pipe, message) => {
       if (pipe.started) native.task(deliverNext, pipe);
-      pipe.queue.push(message);
+      listPush(pipe.queue, message);
     };
     const startPipe = (pipe) => {
       if (pipe === null || pipe.started || pipe.closed) return;
       pipe.started = true;
-      pipe.queue.forEach(() => native.task(deliverNext, pipe));
+      listEach(pipe.queue, () => native.task(deliverNext, pipe));
       if (pipe.id !== 0) rare(6).startPort(pipe.id);
     };
     const sendRemote = (id, data, transfer) => {
       const { plain, buffers, ports } = pack(data, transfer);
-      const ids = ports.map((port) => goRemote(internals.pipeOf(port)));
+      const ids = listMap(ports, (port) => goRemote(internals.pipeOf(port)));
       rare(6).send(id, plain, buffers, ids);
-      for (const port of ports) internals.takePipe(port);
-      for (const gone of ids) remote.delete(gone);
+      for (const port of each(ports)) internals.takePipe(port);
+      for (const gone of each(ids)) remote.delete(gone);
     };
     // To the window of another frame, see `targetOf`.
     const postTo = (id, data, transfer, target) => {
       const { plain, buffers, ports } = pack(data, transfer);
-      const ids = ports.map((port) => goRemote(internals.pipeOf(port)));
+      const ids = listMap(ports, (port) => goRemote(internals.pipeOf(port)));
       rare(6).post(id, plain, buffers, ids, target);
-      for (const port of ports) internals.takePipe(port);
-      for (const gone of ids) remote.delete(gone);
+      for (const port of each(ports)) internals.takePipe(port);
+      for (const gone of each(ids)) remote.delete(gone);
     };
     // Gives a pipe a native port, and its other end too. What waits moves along.
     const goRemote = (pipe) => {
@@ -235,16 +236,16 @@
       const { other } = pipe;
       const ids = rare(6).ports();
       const ends = [pipe, other];
-      ends.forEach((end, i) => {
+      listEach(ends, (end, i) => {
         if (end === null || end.closed) return rare(6).closePort(ids[i]);
         end.id = ids[i];
         end.other = null;
         remote.set(end.id, end);
         if (end.started) rare(6).startPort(end.id);
       });
-      ends.forEach((end, i) => {
+      listEach(ends, (end, i) => {
         if (end === null || end.closed) return;
-        for (const { data, ports } of end.queue.splice(0)) sendRemote(ids[1 - i], data, ports);
+        for (const { data, ports } of each(listSplice(end.queue, 0))) sendRemote(ids[1 - i], data, ports);
       });
       return pipe.id;
     };
@@ -258,15 +259,15 @@
       const message = clone(data, transfer);
       const to = pipe?.other;
       if (to && !to.closed) enqueue(to, message);
-      else for (const port of message.ports) port.close();
+      else for (const port of each(message.ports)) port.close();
     };
     // The same for natives that take a message along: `use` gets what to give them.
     const outgoing = (data, options, use) => {
       const { plain, buffers, ports } = pack(data, transferOf(options));
-      const ids = ports.map((port) => goRemote(internals.pipeOf(port)));
+      const ids = listMap(ports, (port) => goRemote(internals.pipeOf(port)));
       use(plain, buffers, ids);
-      for (const port of ports) internals.takePipe(port);
-      for (const gone of ids) remote.delete(gone);
+      for (const port of each(ports)) internals.takePipe(port);
+      for (const gone of each(ids)) remote.delete(gone);
     };
     const closePipe = (pipe) => {
       if (pipe === null || pipe.closed) return;
@@ -322,7 +323,7 @@
     class MessageChannel {
       #ports;
       constructor() {
-        const [a, b] = [newPipe(null), newPipe(null)];
+        const { 0: a, 1: b } = [newPipe(null), newPipe(null)];
         a.other = b;
         b.other = a;
         this.#ports = [new MessagePort(only, a), new MessagePort(only, b)];
@@ -403,7 +404,7 @@
         static { internals.endWorker = (worker) => worker.#end(); }
         #end() {
           workers.delete(this.#id);
-          for (const [url, owner] of blobOwners) if (owner === this.#id) forgetBlob(url);
+          for (const { 0: url, 1: owner } of each(blobOwners)) if (owner === this.#id) forgetBlob(url);
           closePipe(this.#pipe);
         }
         postMessage(data, options) {
@@ -449,7 +450,7 @@
           try {
             if (protocol === 'data:') throw new DOMException('shared workers of data: URLs are not supported', 'NotSupportedError');
             outgoing(undefined, [port2], (...packed) => rare(6).service('shared-connect', id, [to, name, type, credentials],
-              blob ? internals.blobBytes(blob) : null, ...packed));
+              blob ? internals.blobBytes(blob) : null, ...each(packed)));
           } catch (e) {
             later(() => sharedNote('shared-error', id, [`${e?.message}`]));
           }
@@ -469,7 +470,7 @@
         case 'shared-error': {
           const worker = sharedOnes.get(id);
           sharedOnes.delete(id);
-          const [message] = texts;
+          const { 0: message } = texts;
           native.log(3, `the shared worker does not run: ${message}`);
           if (worker) dispatch(worker, new (the('ErrorEvent'))('error', { cancelable: true, message }), true);
           return;
@@ -478,14 +479,14 @@
         case 'shared-ran': return void sharedOnes.delete(id);
         case 'ran': return void rare(6).service('ran', id, [], null);
         case 'connect': {
-          const ports = Object.freeze([...incoming(value, ids).ports]);
+          const ports = Object.freeze([...each(incoming(value, ids).ports)]);
           dispatch(window, new (the('MessageEvent'))('connect', { data: '', ports, source: ports[0] }), true);
         }
       }
     };
 
     // New ports for native ones that have arrived.
-    const portsOf = (ids) => ids.map((n) => {
+    const portsOf = (ids) => listMap(ids, (n) => {
       const end = newPipe(null, n);
       remote.set(n, end);
       return new MessagePort(only, end);
@@ -504,7 +505,7 @@
           const message = { data: unpack(args[0], ports), ports };
           // It may have been transferred within the runtime meanwhile.
           if (pipe.started) fireMessage(pipe.target, message);
-          else pipe.queue.push(message);
+          else listPush(pipe.queue, message);
           return;
         }
         case 1:
@@ -521,13 +522,13 @@
         }
         case 4: {
           const worker = workers.get(id);
-          const [message, filename, lineno, colno] = args;
+          const { 0: message, 1: filename, 2: lineno, 3: colno } = args;
           return worker !== undefined && !dispatch(worker, new (the('ErrorEvent'))('error', { cancelable: true, message, filename, lineno, colno }), true);
         }
         case 6: {
           const posted = rare(6).posted();
           if (posted === undefined) return;
-          const [value, ids, origin, source] = posted;
+          const { 0: value, 1: ids, 2: origin, 3: source } = posted;
           const ports = portsOf(ids);
           fireMessage(window, { data: unpack(value, ports), ports }, { origin, source: source === null ? null : viewOf(source) });
           return;
@@ -565,10 +566,10 @@
       + 'Scheduler scheduler TaskController TaskSignal TaskPriorityChangeEvent TrustedHTML TrustedScript TrustedScriptURL '
       + 'TrustedTypePolicy TrustedTypePolicyFactory trustedTypes Cache CacheStorage caches';
     const enterWorker = (port, name) => {
-      const keep = new Set(workerNames.split(' '));
-      for (const key of languageNames) keep.add(key);
-      if (services === 2) for (const key of innerServiceNames.split(' ')) keep.add(key);
-      for (const key of ownKeys(window)) if (typeof key !== 'string' || !keep.has(key)) Reflect.deleteProperty(window, key);
+      const keep = new Set(each(workerNames.split(' ')));
+      for (const key of each(languageNames)) keep.add(key);
+      if (services === 2) for (const key of each(innerServiceNames.split(' '))) keep.add(key);
+      for (const key of each(ownKeys(window))) if (typeof key !== 'string' || !keep.has(key)) Reflect.deleteProperty(window, key);
       inWorker = true;
       lazy('FileReaderSync', () => (the('FileReader'), values.FileReaderSync));
       const make = (cls, members) => {
@@ -583,13 +584,13 @@
       };
       const pageNavigator = the('navigator');
       const members = {};
-      for (const key of ['userAgent', 'appVersion', 'appName', 'appCodeName', 'product', 'platform', 'language',
-        'languages', 'onLine', 'hardwareConcurrency']) {
+      for (const key of each(['userAgent', 'appVersion', 'appName', 'appCodeName', 'product', 'platform', 'language',
+        'languages', 'onLine', 'hardwareConcurrency'])) {
         defineProperty(members, key, { get: () => pageNavigator[key], enumerable: true, configurable: true });
       }
       const navigator = create(make('WorkerNavigator', members));
       const place = { toString() { return href; } };
-      for (const key of URL_PARTS) {
+      for (const key of each(URL_PARTS)) {
         if (key !== 'username' && key !== 'password') {
           defineProperty(place, key, { get: () => parts[key], enumerable: true, configurable: true });
         }
@@ -619,7 +620,7 @@
       if (services === 2) return enterService(make, scope, name);
       if (services === 3) {
         // It is spoken to through the ports of `connect` only.
-        for (const key of ['onmessage', 'onmessageerror']) delete window[key];
+        for (const key of each(['onmessage', 'onmessageerror'])) delete window[key];
         setPrototypeOf(window, make('SharedWorkerGlobalScope', setPrototypeOf({ close() { rare(6).close(); } }, scope)));
         defineHandlers([window], ['connect']);
         return void expose('name', name);
@@ -655,7 +656,7 @@
     const report = (e) => native.report(e);
     const quietly = (f, ...args) => {
       try {
-        f(...args);
+        f(...each(args));
       } catch (e) {
         report(e);
       }
@@ -669,39 +670,39 @@
       get signal() { return this.#abort.signal; }
       next(value) {
         if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
-        if (this.#active) for (const o of [...this.#observers]) o.next(value);
+        if (this.#active) for (const o of each([...each(this.#observers)])) o.next(value);
       }
       error(error) {
         if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
         if (!this.#active) return report(error);
-        const observers = [...this.#observers];
+        const observers = [...each(this.#observers)];
         this.#close(error);
-        for (const o of observers) o.error(error);
+        for (const o of each(observers)) o.error(error);
       }
       complete() {
         if (!this.#active) return;
-        const observers = [...this.#observers];
+        const observers = [...each(this.#observers)];
         this.#close();
-        for (const o of observers) o.complete();
+        for (const o of each(observers)) o.complete();
       }
       addTeardown(teardown) {
         teardown = callable(teardown, 'the teardown');
-        if (this.#active) this.#teardowns.push(teardown);
+        if (this.#active) listPush(this.#teardowns, teardown);
         else quietly(teardown);
       }
       #close(...reason) {
         if (!this.#active) return;
         this.#active = false;
-        this.#abort.abort(...reason);
-        while (this.#teardowns.length > 0) quietly(this.#teardowns.pop());
+        this.#abort.abort(...each(reason));
+        while (this.#teardowns.length > 0) quietly(listPop(this.#teardowns));
       }
       #add(observer, signal) {
-        this.#observers.push(observer);
+        listPush(this.#observers, observer);
         if (!signal) return;
         // The last observer to leave ends the subscription.
         const leave = () => {
-          const i = this.#observers.indexOf(observer);
-          if (i >= 0) this.#observers.splice(i, 1);
+          const i = listIndexOf(this.#observers, observer);
+          if (i >= 0) listSplice(this.#observers, i, 1);
           if (this.#observers.length === 0) this.#close(signal.reason);
         };
         if (signal.aborted) leave();
@@ -731,7 +732,7 @@
     // array, to tell it apart from having failed.
     const attempt = (subscriber, f, ...args) => {
       try {
-        return [f(...args)];
+        return [f(...each(args))];
       } catch (e) {
         subscriber.error(e);
         return null;
@@ -766,7 +767,7 @@
         }
         else if (observer !== undefined && observer !== null) {
           if (typeof observer !== 'object') throw new TypeError('the observer is neither a function nor an object');
-          for (const name of ['complete', 'error', 'next']) {
+          for (const name of each(['complete', 'error', 'next'])) {
             if (observer[name] === undefined) continue;
             const f = callable(observer[name], name);
             own[name] = (...args) => quietly(() => apply(f, observer, args));
@@ -780,7 +781,7 @@
         if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
           throw new TypeError('the value cannot be made an Observable');
         }
-        for (const [symbol, isAsync] of [[Symbol.asyncIterator, true], [Symbol.iterator, false]]) {
+        for (const { 0: symbol, 1: isAsync } of each([[Symbol.asyncIterator, true], [Symbol.iterator, false]])) {
           const method = value[symbol];
           if (method === undefined || method === null) continue;
           const iterate = callable(method, 'the method for the iterator');
@@ -795,7 +796,7 @@
               if (ended) return;
               ended = true;
               const done = iterator.return?.();
-              if (isAsync) Promise.resolve(done).catch(report);
+              if (isAsync) whenSettled(Promise.resolve(done), undefined, report);
             });
             const step = (result) => {
               if (result === null || typeof result !== 'object') throw new TypeError('the result of the iterator is not an object');
@@ -824,14 +825,14 @@
               } catch (e) {
                 return failed(e);
               }
-              result.then((r) => { if (!signal.aborted && step(r)) go(); }).catch((e) => { if (!signal.aborted) failed(e); });
+              whenSettled(whenSettled(result, (r) => { if (!signal.aborted && step(r)) go(); }), undefined, (e) => { if (!signal.aborted) failed(e); });
             };
             go();
           });
         }
         if (value instanceof Promise) {
           return new Observable((subscriber) => {
-            value.then((v) => {
+            whenSettled(value, (v) => {
               subscriber.next(v);
               subscriber.complete();
             }, (e) => subscriber.error(e));
@@ -900,7 +901,7 @@
             inner?.[0].#run({
               ...pass(subscriber, (x) => subscriber.next(x)),
               complete() {
-                if (queue.length > 0) return work(queue.shift());
+                if (queue.length > 0) return work(listShift(queue));
                 busy = 0;
                 if (done) subscriber.complete();
               },
@@ -908,7 +909,7 @@
             if (busy !== 0) busy = -1;
           };
           this.#run({
-            ...pass(subscriber, (v) => { if (isBusy()) queue.push(v); else work(v); }),
+            ...pass(subscriber, (v) => { if (isBusy()) listPush(queue, v); else work(v); }),
             complete() {
               done = true;
               if (!isBusy()) subscriber.complete();
@@ -944,8 +945,7 @@
       }
       inspect(inspector = undefined) {
         const own = typeof inspector === 'function' ? { next: inspector } : inspector ?? {};
-        const [subscribe, abort, next, error, complete] = ['subscribe', 'abort', 'next', 'error', 'complete']
-          .map((name) => own[name] === undefined ? undefined : callable(own[name], name));
+        const { 0: subscribe, 1: abort, 2: next, 3: error, 4: complete } = listMap(['subscribe', 'abort', 'next', 'error', 'complete'], (name) => own[name] === undefined ? undefined : callable(own[name], name));
         return new Observable((subscriber) => {
           const { signal } = subscriber;
           // Only if it is the consumer that ends it.
@@ -962,7 +962,7 @@
           const tell = (f, ...args) => {
             if (!f) return true;
             try {
-              f(...args);
+              f(...each(args));
               return true;
             } catch (e) {
               quiet();
@@ -1011,7 +1011,7 @@
       }
       async toArray(options = undefined) {
         const all = [];
-        return this.#promise(options, (resolve) => ({ next: (v) => all.push(v), complete: () => resolve(all) }));
+        return this.#promise(options, (resolve) => ({ next: (v) => listPush(all, v), complete: () => resolve(all) }));
       }
       async forEach(callback, options = undefined) {
         callback = callable(callback, 'the callback');

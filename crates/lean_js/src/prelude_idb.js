@@ -18,7 +18,7 @@
     const isObject = (x) => typeof x === 'object' && x !== null;
     // Greater than what any key is followed by.
     const END = '\xFF';
-    const [REVERSE, UNIQUE, VALUES, COUNT, PART] = [1, 2, 4, 8, 16];
+    const { 0: REVERSE, 1: UNIQUE, 2: VALUES, 3: COUNT, 4: PART } = [1, 2, 4, 8, 16];
     const NO_LIMIT = 0xFFFFFFFF;
 
     // ----- tasks -----
@@ -27,7 +27,7 @@
     const jobs = [];
     let poked = false;
     const queueJob = (job) => {
-      jobs.push(job);
+      listPush(jobs, job);
       if (!poked) {
         poked = true;
         lent.idbPoke(0);
@@ -84,8 +84,8 @@
     // Does one thing. Returns whether there is more.
     internals.idbWork = () => {
       poked = false;
-      for (const [event, ...args] of lent.idbPoll(0)) jobs.push(() => onEvent[event](...args));
-      jobs.shift()?.();
+      for (const one of each(lent.idbPoll(0))) listPush(jobs, () => onEvent[one[0]](...each(listSlice(one, 1))));
+      listShift(jobs)?.();
       return jobs.length > 0;
     };
 
@@ -94,12 +94,12 @@
     let active = [];
     const activate = (tx) => {
       if (active.length === 0) lent.idbSettle(0);
-      active.push(tx);
+      listPush(active, tx);
     };
     internals.idbSettle = () => {
       const all = active;
       active = [];
-      for (const tx of all) T.settle(tx);
+      for (const tx of each(all)) T.settle(tx);
     };
 
     // ----- events -----
@@ -110,8 +110,8 @@
       const path = [target];
       if (R.is(target)) {
         const tx = target.transaction;
-        if (tx) path.push(tx, tx.db);
-      } else if (T.is(target)) path.push(target.db);
+        if (tx) listAdd(path, tx, tx.db);
+      } else if (T.is(target)) listPush(path, target.db);
       return path;
     };
     internals.idbPath = (target) => (R.is(target) || T.is(target) ? pathOf(target) : undefined);
@@ -169,7 +169,7 @@
     tag(IDBOpenDBRequest);
 
     const upgrade = (r, db, old, id) => {
-      const tx = new IDBTransaction(only, db, 'versionchange', D.schema(db).stores.map((s) => s.name), 'default', id);
+      const tx = new IDBTransaction(only, db, 'versionchange', listMap(D.schema(db).stores, (s) => s.name), 'default', id);
       D.upgrading(db, tx, old);
       T.start(tx);
       R.done(r, db, null);
@@ -215,7 +215,7 @@
       includes(key) {
         need(arguments, 1);
         key = keyOf(key);
-        const [start, end] = bounds(this);
+        const { 0: start, 1: end } = bounds(this);
         return start <= key && key < end;
       }
       static only(value) {
@@ -240,7 +240,7 @@
         // argument, everything is only a range if there is a query.
         bounds = (query, optional) => {
           if (isObject(query) && #lower in query) {
-            const [lower, upper] = [query.#lower, query.#upper];
+            const { 0: lower, 1: upper } = [query.#lower, query.#upper];
             return [
               lower === undefined ? '' : query.#lowerOpen ? lower + END : lower,
               upper === undefined ? END : query.#upperOpen ? upper : upper + END,
@@ -264,7 +264,7 @@
     const pathFrom = (given) => {
       if (isObject(given) && typeof given[Symbol.iterator] === 'function') {
         const list = Array.from(given, (p) => `${p}`);
-        if (list.length === 0 || !list.every(isPath)) fail('SyntaxError', 'the key path is not valid');
+        if (list.length === 0 || !listEvery(list, isPath)) fail('SyntaxError', 'the key path is not valid');
         return list;
       }
       const text = `${given}`;
@@ -275,7 +275,7 @@
     // nothing.
     const follow = (value, path) => {
       if (path === '') return value;
-      for (const name of path.split('.')) {
+      for (const name of each(path.split('.'))) {
         if (value === undefined || value === null) return undefined;
         if (hasOwn(value, name)) value = value[name];
         else if ((internals.isBlob(value) && (name === 'size' || name === 'type'))
@@ -291,18 +291,18 @@
         return found === undefined ? undefined : lent.idbKey(0, found) ?? null;
       }
       const all = [];
-      for (const p of path) {
+      for (const p of each(path)) {
         const found = follow(value, p);
         if (found === undefined) return undefined;
-        all.push(found);
+        listPush(all, found);
       }
       return lent.idbKey(0, all) ?? null;
     };
     // Whether a generated key can be put there.
     const hasRoom = (value, path) => {
       const names = path.split('.');
-      const last = names.pop();
-      for (const name of names) {
+      const last = listPop(names);
+      for (const name of each(names)) {
         if (!isObject(value)) return false;
         if (!hasOwn(value, name)) return true;
         value = value[name];
@@ -312,8 +312,8 @@
     const plainProperty = (value) => ({ value, writable: true, enumerable: true, configurable: true });
     const inject = (value, path, key) => {
       const names = path.split('.');
-      const last = names.pop();
-      for (const name of names) {
+      const last = listPop(names);
+      for (const name of each(names)) {
         if (!hasOwn(value, name)) defineProperty(value, name, plainProperty({}));
         value = value[name];
       }
@@ -322,15 +322,15 @@
     // The entries of a value in indexes, as `idb.rs` takes them.
     const entriesOf = (value, indexes) => {
       const out = [];
-      for (const { id, path, unique, multi } of indexes) {
+      for (const { id, path, unique, multi } of each(indexes)) {
         if (multi && typeof path === 'string') {
           const found = follow(value, path);
           const keys = found === undefined ? [] : lent.idbKey(0, found, true);
-          if (Array.isArray(keys)) for (const key of keys) out.push(id, unique, key);
-          else if (keys !== undefined) out.push(id, unique, keys);
+          if (isArray(keys)) for (const key of each(keys)) listAdd(out, id, unique, key);
+          else if (keys !== undefined) listAdd(out, id, unique, keys);
         } else {
           const key = keyAt(value, path);
-          if (typeof key === 'string') out.push(id, unique, key);
+          if (typeof key === 'string') listAdd(out, id, unique, key);
         }
       }
       return out;
@@ -341,7 +341,7 @@
 
     // ----- databases -----
 
-    const stringList = (list) => asList('DOMStringList', list.sort());
+    const stringList = (list) => asList('DOMStringList', listSort(list));
 
     let D;
     class IDBDatabase extends EventTarget {
@@ -356,7 +356,7 @@
       }
       get name() { return this.#name; }
       get version() { return this.#version; }
-      get objectStoreNames() { return stringList(this.#schema.stores.map((s) => s.name)); }
+      get objectStoreNames() { return stringList(listMap(this.#schema.stores, (s) => s.name)); }
       close() {
         if (!this.#open) return;
         this.#open = false;
@@ -376,9 +376,9 @@
         const auto = !!options?.autoIncrement;
         const tx = this.#changing();
         const path = given === undefined || given === null ? null : pathFrom(given);
-        if (this.#schema.stores.some((s) => s.name === name)) fail('ConstraintError', `the object store '${name}' exists already`);
-        if (auto && (path === '' || Array.isArray(path))) fail('InvalidAccessError', 'numbers cannot be stored at this key path');
-        this.#schema.stores.push({ id: ++this.#schema.last, name, path, auto, indexes: [] });
+        if (listSome(this.#schema.stores, (s) => s.name === name)) fail('ConstraintError', `the object store '${name}' exists already`);
+        if (auto && (path === '' || isArray(path))) fail('InvalidAccessError', 'numbers cannot be stored at this key path');
+        listPush(this.#schema.stores, { id: ++this.#schema.last, name, path, auto, indexes: [] });
         return T.store(tx, name);
       }
       deleteObjectStore(name) {
@@ -386,28 +386,28 @@
         name = `${name}`;
         const tx = this.#changing();
         const { stores } = this.#schema;
-        const at = stores.findIndex((s) => s.name === name);
+        const at = listFindIndex(stores, (s) => s.name === name);
         if (at < 0) fail('NotFoundError', `there is no object store '${name}'`);
-        const [store] = stores.splice(at, 1);
+        const { 0: store } = listSplice(stores, at, 1);
         T.forget(tx, store);
-        const indexes = store.indexes.map((i) => i.id);
+        const indexes = listMap(store.indexes, (i) => i.id);
         T.later(tx, (id) => lent.idbClear(id, store.id, indexes, true));
       }
       transaction(names, mode = 'readonly', options) {
         need(arguments, 1);
         const list = isObject(names) && typeof names[Symbol.iterator] === 'function'
-          ? [...new Set(Array.from(names, (n) => `${n}`))] : [`${names}`];
+          ? [...each(new Set(each(Array.from(names, (n) => `${n}`))))] : [`${names}`];
         mode = `${mode}`;
         if (!['readonly', 'readwrite', 'versionchange'].includes(mode)) throw new TypeError(`'${mode}' is not a valid mode`);
         const durability = `${options?.durability ?? 'default'}`;
         if (!['default', 'strict', 'relaxed'].includes(durability)) throw new TypeError(`'${durability}' is not a valid durability`);
         if (this.#upgrade !== null) fail('InvalidStateError', 'the version is changing');
         if (!this.#open) fail('InvalidStateError', 'the connection is closed');
-        const stores = list.map((name) => this.#schema.stores.find((s) => s.name === name)
+        const stores = listMap(list, (name) => listFind(this.#schema.stores, (s) => s.name === name)
           ?? fail('NotFoundError', `there is no object store '${name}'`));
         if (list.length === 0) fail('InvalidAccessError', 'a transaction needs an object store');
         if (mode === 'versionchange') throw new TypeError('a page cannot start such a transaction');
-        const id = lent.idbBegin(this.#id, stores.map((s) => s.id), mode === 'readwrite');
+        const id = lent.idbBegin(this.#id, listMap(stores, (s) => s.id), mode === 'readwrite');
         const tx = new IDBTransaction(only, this, mode, list, durability, id);
         waiting.set(id, tx);
         return tx;
@@ -457,7 +457,7 @@
         activate(this);
       }
       get objectStoreNames() {
-        return this.#mode === 'versionchange' && this.#state !== 'finished' ? this.#db.objectStoreNames : stringList([...this.#names]);
+        return this.#mode === 'versionchange' && this.#state !== 'finished' ? this.#db.objectStoreNames : stringList([...each(this.#names)]);
       }
       #takes() { return this.#state === 'active' && this.#cloning !== run(); }
       get mode() { return this.#mode; }
@@ -474,7 +474,7 @@
         return this.#store(name);
       }
       #store(name) {
-        const found = D.schema(this.#db).stores.find((s) => s.name === name)
+        const found = listFind(D.schema(this.#db).stores, (s) => s.name === name)
           ?? fail('NotFoundError', `there is no object store '${name}'`);
         let store = this.#stores.get(found.id);
         if (store === undefined) this.#stores.set(found.id, (store = new IDBObjectStore(only, this, found)));
@@ -497,13 +497,13 @@
         lent.idbAbort(this.#id);
         if (this.#mode === 'versionchange') {
           D.undo(this.#db);
-          this.#names = D.schema(this.#db).stores.map((s) => s.name);
-          for (const [id, store] of this.#stores) O.become(store, D.schema(this.#db).stores.find((s) => s.id === id));
+          this.#names = listMap(D.schema(this.#db).stores, (s) => s.name);
+          for (const { 0: id, 1: store } of each(this.#stores)) O.become(store, listFind(D.schema(this.#db).stores, (s) => s.id === id));
         }
         const rest = this.#queue;
         this.#queue = [];
         queueJob(() => {
-          for (const [request] of rest) {
+          for (const { 0: request } of each(rest)) {
             if (request !== null) failed(request, new DOMException('the transaction was aborted', 'AbortError'));
           }
           fire(this, new Event('abort', { bubbles: true }));
@@ -524,7 +524,7 @@
         });
       }
       #step() {
-        const [request, run] = this.#queue.shift();
+        const { 0: request, 1: run } = listShift(this.#queue);
         let result;
         let error = null;
         try {
@@ -567,7 +567,7 @@
           return;
         }
         this.#state = 'finished';
-        if (this.#mode === 'versionchange') this.#names = D.schema(this.#db).stores.map((s) => s.name);
+        if (this.#mode === 'versionchange') this.#names = listMap(D.schema(this.#db).stores, (s) => s.name);
         fire(this, new Event('complete'));
         this.#onEnd?.();
       }
@@ -600,9 +600,9 @@
             const store = tx.#stores.get(id);
             if (store !== undefined) O.become(store, undefined);
           },
-          later(tx, run) { tx.#queue.push([null, run]); tx.#next(); },
+          later(tx, run) { listPush(tx.#queue, [null, run]); tx.#next(); },
           ask(tx, source, run, request = new IDBRequest(only, source, tx)) {
-            tx.#queue.push([request, run]);
+            listPush(tx.#queue, [request, run]);
             tx.#next();
             return request;
           },
@@ -623,8 +623,8 @@
     };
     const S = {
       get: (source, range, values, what) => {
-        const [tx, store, index] = P.of(source);
-        const [start, end] = bounds(range);
+        const { 0: tx, 1: store, 2: index } = P.of(source);
+        const { 0: start, 1: end } = bounds(range);
         return T.ask(tx, source, (id) => {
           const found = lent.idbScan(id, store.id, index, start, end, values ? VALUES : 0, 1);
           return found.length === 0 ? undefined : what(found, 0);
@@ -632,33 +632,33 @@
       },
       // `getAll` takes a query and a count, or an object with options.
       all: (source, values, what, query, count, always) => {
-        const [tx, store, index] = P.of(source);
+        const { 0: tx, 1: store, 2: index } = P.of(source);
         let flags = values ? VALUES : 0;
         if (always || (isObject(query) && getPrototypeOf(query) !== IDBKeyRange.prototype && lent.idbKey(0, query) === undefined
-          && !Array.isArray(query) && !ArrayBuffer.isView(query))) {
+          && !isArray(query) && !ArrayBuffer.isView(query))) {
           const options = query ?? {};
           query = options.query;
           count = options.count;
           if (options.direction !== undefined) flags |= flagsOf(options.direction);
         }
         const limit = count === undefined ? NO_LIMIT : whole(count, NO_LIMIT) || NO_LIMIT;
-        const [start, end] = bounds(query, true);
+        const { 0: start, 1: end } = bounds(query, true);
         return T.ask(tx, source, (id) => {
           const found = lent.idbScan(id, store.id, index, start, end, flags, limit);
           const out = [];
-          for (let i = 0; i < found.length; i += 3) out.push(what(found, i));
+          for (let i = 0; i < found.length; i += 3) listPush(out, what(found, i));
           return out;
         });
       },
       count: (source, query) => {
-        const [tx, store, index] = P.of(source);
-        const [start, end] = bounds(query, true);
+        const { 0: tx, 1: store, 2: index } = P.of(source);
+        const { 0: start, 1: end } = bounds(query, true);
         return T.ask(tx, source, (id) => lent.idbScan(id, store.id, index, start, end, COUNT, NO_LIMIT));
       },
       cursor: (source, query, direction, values) => {
-        const [tx, store, index] = P.of(source);
+        const { 0: tx, 1: store, 2: index } = P.of(source);
         const flags = flagsOf(direction);
-        const [start, end] = bounds(query, true);
+        const { 0: start, 1: end } = bounds(query, true);
         const request = new IDBRequest(only, source, tx);
         const cursor = new (values ? IDBCursorWithValue : IDBCursor)(heir, source, request, store, index, start, end, flags, values);
         C.go(cursor, 1);
@@ -711,11 +711,11 @@
         name = `${name}`;
         this.#changing();
         if (this.#own.name === name) return;
-        if (D.schema(this.#tx.db).stores.some((s) => s.name === name)) fail('ConstraintError', `the object store '${name}' exists already`);
+        if (listSome(D.schema(this.#tx.db).stores, (s) => s.name === name)) fail('ConstraintError', `the object store '${name}' exists already`);
         this.#own.name = name;
       }
       get keyPath() { return this.#path; }
-      get indexNames() { return stringList(this.#own.indexes.map((i) => i.name)); }
+      get indexNames() { return stringList(listMap(this.#own.indexes, (i) => i.name)); }
       get transaction() { return this.#tx; }
       get autoIncrement() { return this.#own.auto; }
       put(value, key) { need(arguments, 1); return this.#put(value, key, false, this); }
@@ -741,7 +741,7 @@
           if (position !== undefined && key !== position) fail('DataError', 'the key must stay the same');
         } else if (position !== undefined) key = position;
         const make = key === undefined;
-        const known = [...indexes];
+        const known = [...each(indexes)];
         const entries = make && inside ? undefined : entriesOf(value, known);
         if (!(make && inside)) value = undefined;
         return T.ask(this.#tx, source, (id) => {
@@ -769,14 +769,14 @@
       delete(query) {
         need(arguments, 1);
         this.#check(true);
-        const [start, end] = bounds(query);
+        const { 0: start, 1: end } = bounds(query);
         const { id: store } = this.#own;
         return T.ask(this.#tx, this, (id) => lent.idbDelete(id, store, start, end));
       }
       clear() {
         this.#check(true);
         const { id: store, indexes } = this.#own;
-        const ids = indexes.map((i) => i.id);
+        const ids = listMap(indexes, (i) => i.id);
         return T.ask(this.#tx, this, (id) => lent.idbClear(id, store, ids, false));
       }
       get(query) { need(arguments, 1); return S.get(this, query, true, valueFrom); }
@@ -791,7 +791,7 @@
         need(arguments, 1);
         name = `${name}`;
         if (this.#gone || T.isOver(this.#tx)) fail('InvalidStateError', 'the object store is not in use');
-        const own = this.#own.indexes.find((i) => i.name === name) ?? fail('NotFoundError', `there is no index '${name}'`);
+        const own = listFind(this.#own.indexes, (i) => i.name === name) ?? fail('NotFoundError', `there is no index '${name}'`);
         let index = this.#indexes.get(own.id);
         if (index === undefined) this.#indexes.set(own.id, (index = new IDBIndex(only, this, own)));
         return index;
@@ -803,11 +803,11 @@
         const multi = !!options?.multiEntry;
         const given = isObject(keyPath) && typeof keyPath[Symbol.iterator] === 'function' ? Array.from(keyPath, (p) => `${p}`) : `${keyPath}`;
         this.#changing();
-        if (this.#own.indexes.some((i) => i.name === name)) fail('ConstraintError', `the index '${name}' exists already`);
+        if (listSome(this.#own.indexes, (i) => i.name === name)) fail('ConstraintError', `the index '${name}' exists already`);
         const path = pathFrom(given);
-        if (multi && Array.isArray(path)) fail('InvalidAccessError', 'an index of this kind needs a single key path');
+        if (multi && isArray(path)) fail('InvalidAccessError', 'an index of this kind needs a single key path');
         const own = { id: ++D.schema(this.#tx.db).last, name, path, unique, multi };
-        this.#own.indexes.push(own);
+        listPush(this.#own.indexes, own);
         const { id: store } = this.#own;
         T.later(this.#tx, (id) => {
           let start = '';
@@ -828,9 +828,9 @@
         name = `${name}`;
         this.#changing();
         const { indexes } = this.#own;
-        const at = indexes.findIndex((i) => i.name === name);
+        const at = listFindIndex(indexes, (i) => i.name === name);
         if (at < 0) fail('NotFoundError', `there is no index '${name}'`);
-        const [own] = indexes.splice(at, 1);
+        const { 0: own } = listSplice(indexes, at, 1);
         const index = this.#indexes.get(own.id);
         if (index !== undefined) P.become(index, undefined);
         T.later(this.#tx, (id) => lent.idbDropIndex(id, own.id));
@@ -841,7 +841,7 @@
           own: (s) => s.#own,
           check: (s) => s.#check(),
           isGone: (s) => s.#gone,
-          write: (s, ...args) => s.#put(...args),
+          write: (s, ...args) => s.#put(...each(args)),
           // After an upgrade that was aborted, or when it is deleted.
           become(s, own) {
             if (own === undefined) {
@@ -851,7 +851,7 @@
               s.#gone = false;
               s.#own = own;
             }
-            for (const [id, index] of s.#indexes) P.become(index, s.#own.indexes.find((i) => i.id === id));
+            for (const { 0: id, 1: index } of each(s.#indexes)) P.become(index, listFind(s.#own.indexes, (i) => i.id === id));
           },
         };
       }
@@ -873,7 +873,7 @@
         if (!T.isUpgrade(tx)) fail('InvalidStateError', 'only possible while the version changes');
         P.of(this);
         if (this.#own.name === name) return;
-        if (O.own(this.#store).indexes.some((i) => i.name === name)) fail('ConstraintError', `the index '${name}' exists already`);
+        if (listSome(O.own(this.#store).indexes, (i) => i.name === name)) fail('ConstraintError', `the index '${name}' exists already`);
         this.#own.name = name;
       }
       get objectStore() { return this.#store; }
@@ -989,7 +989,7 @@
           const some = Math.min(left, 1000);
           const found = lent.idbScan(id, this.#store.id, this.#index, this.#start, this.#end, this.#flags, some);
           if (found.length < some * 3) return this.#stop();
-          const [key, primary] = found.slice(-3);
+          const { 0: key, 1: primary } = listSlice(found, -3);
           const at = this.#flags & UNIQUE || this.#index === 0 ? key : key + primary;
           if (this.#flags & REVERSE) this.#end = at;
           else this.#start = at + END;
@@ -997,7 +997,7 @@
         }
         const found = lent.idbScan(id, this.#store.id, this.#index, this.#start, this.#end, this.#flags | (this.#values ? VALUES : 0), 1);
         if (found.length === 0) return this.#stop();
-        [this.#at, this.#primary] = found;
+        [this.#at, this.#primary] = each(found);
         this.#key = valueOf(this.#at);
         this.#primaryKey = this.#index === 0 ? this.#key : valueOf(this.#primary);
         if (this.#values) V.set(this, valueFrom(found, 0));
@@ -1011,14 +1011,14 @@
       }
       update(value) {
         need(arguments, 1);
-        const [, store] = this.#check(true);
+        const { 1: store } = this.#check(true);
         if (!this.#values) fail('InvalidStateError', 'the cursor has no values');
         return O.write(store, value, undefined, false, this, this.#primary);
       }
       delete() {
-        const [tx] = this.#check(true);
+        const { 0: tx } = this.#check(true);
         if (!this.#values) fail('InvalidStateError', 'the cursor has no values');
-        const [store, key] = [this.#store.id, this.#primary];
+        const { 0: store, 1: key } = [this.#store.id, this.#primary];
         return T.ask(tx, this, (id) => lent.idbDelete(id, store, key, key + END));
       }
       static {
@@ -1069,12 +1069,12 @@
       async databases() {
         const list = lent.idbNames(0);
         const out = [];
-        for (let i = 0; i < list.length; i += 2) if (list[i] !== internals.cacheName) out.push({ name: list[i], version: list[i + 1] });
+        for (let i = 0; i < list.length; i += 2) if (list[i] !== internals.cacheName) listPush(out, { name: list[i], version: list[i + 1] });
         return out;
       }
       cmp(a, b) {
         need(arguments, 2);
-        [a, b] = [keyOf(a), keyOf(b)];
+        [a, b] = each([keyOf(a), keyOf(b)]);
         return a < b ? -1 : a > b ? 1 : 0;
       }
     }

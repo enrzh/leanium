@@ -11,30 +11,30 @@
       for (;;) {
         const found = lexer.exec(text);
         if (!found) bad(`the expression '${text}' is not valid`);
-        const [, number, string, sign, word] = found;
-        const last = tokens.at(-1);
+        const { 1: number, 2: string, 3: sign, 4: word } = found;
+        const last = listLast(tokens);
         const operand = last !== undefined && !(last[0] === 'o' && !['.', '..', ')', ']', 'any'].includes(last[1]));
-        if (number !== undefined) tokens.push(['n', +number]);
-        else if (string !== undefined) tokens.push(['s', string.slice(1, -1)]);
-        else if (sign !== undefined) tokens.push(['o', sign === '*' && !operand ? 'any' : sign]);
-        else if (word === undefined) return [...tokens, ['e', '']];
-        else if (!operand) tokens.push(['w', word]);
-        else if (['and', 'or', 'mod', 'div'].includes(word)) tokens.push(['o', word]);
+        if (number !== undefined) listPush(tokens, ['n', +number]);
+        else if (string !== undefined) listPush(tokens, ['s', string.slice(1, -1)]);
+        else if (sign !== undefined) listPush(tokens, ['o', sign === '*' && !operand ? 'any' : sign]);
+        else if (word === undefined) return [...each(tokens), ['e', '']];
+        else if (!operand) listPush(tokens, ['w', word]);
+        else if (['and', 'or', 'mod', 'div'].includes(word)) listPush(tokens, ['o', word]);
         else bad(`an operator is expected in place of '${word}'`);
       }
     };
 
     const textOf = (node) => node.nodeType === 9 ? node.documentElement?.textContent ?? ''
       : node.nodeType === 2 ? node.value : node.textContent ?? '';
-    const toText = (v) => Array.isArray(v) ? (v.length ? textOf(v[0]) : '') : `${v}`;
+    const toText = (v) => isArray(v) ? (v.length ? textOf(v[0]) : '') : `${v}`;
     const toNumber = (v) => {
       if (typeof v === 'number') return v;
       if (typeof v === 'boolean') return +v;
       const text = toText(v).replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '');
       return /^-?(?:\d+(?:\.\d*)?|\.\d+)$/.test(text) ? +text : NaN;
     };
-    const toTruth = (v) => Array.isArray(v) ? v.length > 0 : !!v;
-    const nodesOf = (v) => Array.isArray(v) ? v : bad('the expression is no set of nodes');
+    const toTruth = (v) => isArray(v) ? v.length > 0 : !!v;
+    const nodesOf = (v) => isArray(v) ? v : bad('the expression is no set of nodes');
     const round = (n) => Number.isFinite(n) ? Math.floor(n + 0.5) : n;
 
     const compare = (sign, a, b) => {
@@ -49,14 +49,14 @@
     };
     const relate = (sign, a, b) => {
       const equality = sign === '=' || sign === '!=';
-      const sets = Array.isArray(a) + Array.isArray(b);
+      const sets = isArray(a) + isArray(b);
       if (sets && (typeof a === 'boolean' || typeof b === 'boolean')) return relate(sign, toTruth(a), toTruth(b));
       if (sets === 2) {
-        const right = b.map((n) => equality ? textOf(n) : toNumber(textOf(n)));
-        return a.some((n) => right.some((r) => compare(sign, equality ? textOf(n) : toNumber(textOf(n)), r)));
+        const right = listMap(b, (n) => equality ? textOf(n) : toNumber(textOf(n)));
+        return listSome(a, (n) => listSome(right, (r) => compare(sign, equality ? textOf(n) : toNumber(textOf(n)), r)));
       }
-      if (Array.isArray(a)) return a.some((n) => relate(sign, textOf(n), b));
-      if (Array.isArray(b)) return b.some((n) => relate(sign, a, textOf(n)));
+      if (isArray(a)) return listSome(a, (n) => relate(sign, textOf(n), b));
+      if (isArray(b)) return listSome(b, (n) => relate(sign, a, textOf(n)));
       if (!equality) return compare(sign, toNumber(a), toNumber(b));
       const to = typeof a === 'boolean' || typeof b === 'boolean' ? toTruth
         : typeof a === 'number' || typeof b === 'number' ? toNumber : toText;
@@ -65,19 +65,19 @@
 
     const ownerOf = (node) => node.nodeType === 2 ? node.ownerElement : node;
     const order = (a, b) => {
-      const [x, y] = [ownerOf(a), ownerOf(b)];
+      const { 0: x, 1: y } = [ownerOf(a), ownerOf(b)];
       if (x !== y) return x.compareDocumentPosition(y) & 4 ? -1 : 1;
       return a === b ? 0 : a === x ? -1 : b === y ? 1 : a.name < b.name ? -1 : 1;
     };
     const unite = (nodes) => {
       const seen = new Set(), names = new Map();
-      const once = nodes.filter((n) => {
+      const once = listFilter(nodes, (n) => {
         if (n.nodeType !== 2) return !seen.has(n) && !!seen.add(n);
         const of = names.get(n.ownerElement) ?? new Set();
         names.set(n.ownerElement, of);
         return !of.has(n.name) && !!of.add(n.name);
       });
-      return once.sort(order);
+      return listSort(once, order);
     };
 
     const parentOf = (node) => node.nodeType === 2 ? node.ownerElement : node.parentNode;
@@ -96,29 +96,29 @@
     const axes = {
       __proto__: null,
       self: (n) => [n],
-      child: (n) => n.nodeType === 2 ? [] : [...n.childNodes],
-      parent: (n) => [parentOf(n)].filter(Boolean),
-      descendant: (n) => [...below(n)],
-      'descendant-or-self': (n) => [n, ...below(n)],
-      ancestor: (n) => [...walk(n, parentOf)],
-      'ancestor-or-self': (n) => [n, ...walk(n, parentOf)],
-      'following-sibling': (n) => n.nodeType === 2 ? [] : [...walk(n, (x) => x.nextSibling)],
-      'preceding-sibling': (n) => n.nodeType === 2 ? [] : [...walk(n, (x) => x.previousSibling)],
+      child: (n) => n.nodeType === 2 ? [] : [...each(n.childNodes)],
+      parent: (n) => listFilter([parentOf(n)], Boolean),
+      descendant: (n) => [...each(below(n))],
+      'descendant-or-self': (n) => [n, ...each(below(n))],
+      ancestor: (n) => [...each(walk(n, parentOf))],
+      'ancestor-or-self': (n) => [n, ...each(walk(n, parentOf))],
+      'following-sibling': (n) => n.nodeType === 2 ? [] : [...each(walk(n, (x) => x.nextSibling))],
+      'preceding-sibling': (n) => n.nodeType === 2 ? [] : [...each(walk(n, (x) => x.previousSibling))],
       following: (n) => {
-        const all = n.nodeType === 2 ? [...below(n.ownerElement)] : [];
-        for (const up of [ownerOf(n), ...walk(ownerOf(n), parentOf)]) {
-          for (const next of walk(up, (x) => x.nextSibling)) all.push(next, ...below(next));
+        const all = n.nodeType === 2 ? [...each(below(n.ownerElement))] : [];
+        for (const up of each([ownerOf(n), ...each(walk(ownerOf(n), parentOf))])) {
+          for (const next of each(walk(up, (x) => x.nextSibling))) listAdd(all, next, ...each(below(next)));
         }
         return all;
       },
       preceding: (n) => {
         const all = [];
-        for (const up of [ownerOf(n), ...walk(ownerOf(n), parentOf)]) {
-          for (const before of walk(up, (x) => x.previousSibling)) all.push(...[before, ...below(before)].reverse());
+        for (const up of each([ownerOf(n), ...each(walk(ownerOf(n), parentOf))])) {
+          for (const before of each(walk(up, (x) => x.previousSibling))) listAdd(all, ...each(listReverse([before, ...each(below(before))])));
         }
         return all;
       },
-      attribute: (n) => n.nodeType === 1 ? [...n.attributes].filter((a) => a.name !== 'xmlns' && !a.name.startsWith('xmlns:')) : [],
+      attribute: (n) => n.nodeType === 1 ? listFilter([...each(n.attributes)], (a) => a.name !== 'xmlns' && !a.name.startsWith('xmlns:')) : [],
       namespace: () => [],
     };
     const functions = {
@@ -127,9 +127,9 @@
       position: (c) => c.at,
       count: (c, set) => nodesOf(set).length,
       id: (c, what) => {
-        const ids = (Array.isArray(what) ? what.map(textOf).join(' ') : toText(what)).split(/[ \t\r\n]+/);
+        const ids = (isArray(what) ? listMap(what, textOf).join(' ') : toText(what)).split(/[ \t\r\n]+/);
         const root = c.node.getRootNode?.() ?? document;
-        return unite(ids.filter(Boolean).map((id) => root.getElementById?.(id)).filter(Boolean));
+        return unite(listFilter(listMap(listFilter(ids, Boolean), (id) => root.getElementById?.(id)), Boolean));
       },
       'local-name': (c, set = [c.node]) => nodesOf(set)[0]?.localName ?? set[0]?.target ?? '',
       'namespace-uri': (c, set = [c.node]) => nodesOf(set)[0]?.namespaceURI ?? '',
@@ -139,7 +139,7 @@
         return node?.name ?? node?.target ?? '';
       },
       string: (c, v = [c.node]) => toText(v),
-      concat: (c, ...all) => all.map(toText).join(''),
+      concat: (c, ...all) => listMap(all, toText).join(''),
       'starts-with': (c, a, b) => toText(a).startsWith(toText(b)),
       contains: (c, a, b) => toText(a).includes(toText(b)),
       'substring-before': (c, a, b) => {
@@ -153,13 +153,13 @@
       substring: (c, text, from, length) => {
         const first = round(toNumber(from));
         const end = length === undefined ? Infinity : first + round(toNumber(length));
-        return [...toText(text)].filter((_, i) => i + 1 >= first && i + 1 < end).join('');
+        return listFilter([...each(toText(text))], (_, i) => i + 1 >= first && i + 1 < end).join('');
       },
-      'string-length': (c, v = [c.node]) => [...toText(v)].length,
+      'string-length': (c, v = [c.node]) => [...each(toText(v))].length,
       'normalize-space': (c, v = [c.node]) => toText(v).replace(/[ \t\r\n]+/g, ' ').replace(/^ | $/g, ''),
       translate: (c, text, from, to) => {
-        const [a, b] = [[...toText(from)], [...toText(to)]];
-        return [...toText(text)].map((x) => {
+        const { 0: a, 1: b } = [[...each(toText(from))], [...each(toText(to))]];
+        return listMap([...each(toText(text))], (x) => {
           const i = a.indexOf(x);
           return i < 0 ? x : b[i] ?? '';
         }).join('');
@@ -169,14 +169,14 @@
       true: () => true,
       false: () => false,
       lang: (c, v) => {
-        for (const n of [ownerOf(c.node), ...walk(ownerOf(c.node), parentOf)]) {
+        for (const n of each([ownerOf(c.node), ...each(walk(ownerOf(c.node), parentOf))])) {
           const lang = n.nodeType === 1 ? n.getAttribute('xml:lang') ?? n.getAttribute('lang') : null;
           if (lang !== null) return `${lang.toLowerCase()}-`.startsWith(`${toText(v).toLowerCase()}-`);
         }
         return false;
       },
       number: (c, v = [c.node]) => toNumber(v),
-      sum: (c, set) => nodesOf(set).reduce((n, x) => n + toNumber(textOf(x)), 0),
+      sum: (c, set) => listReduce(nodesOf(set), (n, x) => n + toNumber(textOf(x)), 0),
       floor: (c, v) => Math.floor(toNumber(v)),
       ceiling: (c, v) => Math.ceil(toNumber(v)),
       round: (c, v) => round(toNumber(v)),
@@ -204,7 +204,7 @@
       const nodeTest = (axis) => {
         const type = axis === 'attribute' ? 2 : 1;
         if (took('any')) return (n) => n.nodeType === type;
-        const [kind, name] = tokens[next++];
+        const { 0: kind, 1: name } = tokens[next++];
         if (kind !== 'w') bad(`a step is missing in '${text}'`);
         if (is('(')) {
           next++;
@@ -235,12 +235,12 @@
       const predicates = () => {
         const all = [];
         while (took('[')) {
-          all.push(expression());
+          listPush(all, expression());
           want(']');
         }
         return all;
       };
-      const only = (nodes, tests) => tests.reduce((left, test) => left.filter((node, i) => {
+      const only = (nodes, tests) => listReduce(tests, (left, test) => listFilter(left, (node, i) => {
         const v = test({ node, at: i + 1, size: left.length });
         return typeof v === 'number' ? v === i + 1 : toTruth(v);
       }), nodes);
@@ -255,22 +255,22 @@
           next += 2;
         }
         const test = nodeTest(axis), tests = predicates();
-        return (n) => only(axes[axis](n).filter(test), tests);
+        return (n) => only(listFilter(axes[axis](n), test), tests);
       };
       const everything = (n) => axes['descendant-or-self'](n);
       const steps = (first) => {
         const all = first;
         do {
-          all.push(step());
-          if (took('//')) all.push(everything);
+          listPush(all, step());
+          if (took('//')) listPush(all, everything);
           else if (!took('/')) return all;
         } while (true);
       };
       const run = (nodes, all) => {
-        for (const one of all) nodes = nodes.length === 1 && one !== axes.parent ? unite(one(nodes[0])) : unite(nodes.flatMap(one));
+        for (const one of each(all)) nodes = nodes.length === 1 && one !== axes.parent ? unite(one(nodes[0])) : unite(listFlatMap(nodes, one));
         return nodes;
       };
-      const startsStep = () => tokens[next][0] === 'w' || ['any', '.', '..', '@'].some(is);
+      const startsStep = () => tokens[next][0] === 'w' || listSome(['any', '.', '..', '@'], is);
       const rootOf = (n) => {
         n = ownerOf(n);
         while (n.parentNode) n = n.parentNode;
@@ -279,7 +279,7 @@
       const isCall = () => tokens[next][0] === 'w' && tokens[next + 1][0] === 'o' && tokens[next + 1][1] === '('
         && !['node', 'text', 'comment', 'processing-instruction'].includes(tokens[next][1]);
       const primary = () => {
-        const [kind, value] = tokens[next++];
+        const { 0: kind, 1: value } = tokens[next++];
         if (kind === 'n' || kind === 's') return () => value;
         if (kind === 'o' && value === '(') {
           const inner = expression();
@@ -292,12 +292,12 @@
         want('(');
         const args = [];
         if (!took(')')) {
-          do args.push(expression()); while (took(','));
+          do listPush(args, expression()); while (took(','));
           want(')');
         }
-        const [least, most] = takes[value] ?? [1, 1];
+        const { 0: least, 1: most } = takes[value] ?? [1, 1];
         if (args.length < least || args.length > most) bad(`'${value}' takes another number of arguments`);
-        return (c) => call(c, ...args.map((a) => a(c)));
+        return (c) => call(c, ...each(listMap(args, (a) => a(c))));
       };
       const path = () => {
         if (took('/')) {
@@ -319,8 +319,8 @@
       };
       const union = () => {
         const parts = [path()];
-        while (took('|')) parts.push(path());
-        return parts.length === 1 ? parts[0] : (c) => unite(parts.flatMap((p) => nodesOf(p(c))));
+        while (took('|')) listPush(parts, path());
+        return parts.length === 1 ? parts[0] : (c) => unite(listFlatMap(parts, (p) => nodesOf(p(c))));
       };
       const unary = () => {
         let minus = 0;
@@ -331,7 +331,7 @@
       const binary = (inner, signs, f) => () => {
         let left = inner();
         for (;;) {
-          const sign = signs.find(is);
+          const sign = listFind(signs, is);
           if (!sign) return left;
           next++;
           const a = left, b = inner();
@@ -363,10 +363,10 @@
       #type; #value; #next = 0;
       constructor(key, type, value) {
         guard(key);
-        if (type === 0) type = Array.isArray(value) ? 4 : { number: 1, string: 2, boolean: 3 }[typeof value];
+        if (type === 0) type = isArray(value) ? 4 : { number: 1, string: 2, boolean: 3 }[typeof value];
         this.#type = type;
         this.#value = type === 1 ? toNumber(value) : type === 2 ? toText(value) : type === 3 ? toTruth(value) : value;
-        if (type > 3 && !Array.isArray(value)) throw new TypeError('the result is no set of nodes');
+        if (type > 3 && !isArray(value)) throw new TypeError('the result is no set of nodes');
       }
       #as(...types) {
         if (!types.includes(this.#type)) throw new TypeError('the result is of another type');

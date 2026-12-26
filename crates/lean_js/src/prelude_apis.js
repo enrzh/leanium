@@ -16,14 +16,14 @@
       return level;
     };
     // Two for each level: what goes on after `yield`, then what is new.
-    const queues = levels.flatMap(() => [new Set(), new Set()]);
+    const queues = listFlatMap(levels, () => [new Set(), new Set()]);
     const queueOf = (task) => queues[(task.level ?? priorities.get(task.signal) ?? 1) * 2 + (task.isNew ? 1 : 0)];
     let current = null;
     let since = 0;
     const running = () => (since === run() ? current : null);
     const next = () => {
-      for (const queue of queues) {
-        for (const task of queue) {
+      for (const queue of each(queues)) {
+        for (const task of each(queue)) {
           queue.delete(task);
           task.leave?.();
           const before = running();
@@ -65,7 +65,7 @@
       constructor() { throw new TypeError('Illegal constructor'); }
       get priority() { return levels[priorities.get(this) ?? guard(this)]; }
       static any(signals, options) {
-        const all = [...signals];
+        const all = [...each(signals)];
         const { priority = 'user-visible' } = options ?? {};
         const signal = setPrototypeOf(AbortSignal.any(all), TaskSignal.prototype);
         const from = priorities.has(priority) ? priority : undefined;
@@ -78,15 +78,15 @@
       const old = priorities.get(signal);
       if (level === old) return;
       const moved = [];
-      for (const queue of queues) {
-        for (const task of queue) {
+      for (const queue of each(queues)) {
+        for (const task of each(queue)) {
           if (task.signal !== signal || task.level !== undefined) continue;
           queue.delete(task);
-          moved.push(task);
+          listPush(moved, task);
         }
       }
       priorities.set(signal, level);
-      for (const task of moved) queueOf(task).add(task);
+      for (const task of each(moved)) queueOf(task).add(task);
       dispatch(signal, new TaskPriorityChangeEvent('prioritychange', { previousPriority: levels[old] }), true);
     };
     class TaskController extends AbortController {
@@ -147,7 +147,7 @@
       get url() { return this.#entry.url ?? firstUrl; }
       get key() { return this.#entry.key ??= the('crypto').randomUUID(); }
       get id() { return this.#entry.id ??= the('crypto').randomUUID(); }
-      get index() { return steps.list.indexOf(this.#entry); }
+      get index() { return listIndexOf(steps.list, this.#entry); }
       get sameDocument() { return this.index >= 0; }
       getState() { return copyOf(this.#entry.state); }
     }
@@ -194,7 +194,7 @@
         if (!this.canIntercept) throw new DOMException('this navigation cannot be intercepted', 'SecurityError');
         if (!internals.busy(this) || this.defaultPrevented) throw new DOMException('it is too late to intercept', 'InvalidStateError');
         const handler = options?.handler;
-        (this.#handlers ??= []).push(handler === undefined ? () => {} : callbackArg(handler));
+        listPush((this.#handlers ??= []), handler === undefined ? () => {} : callbackArg(handler));
       }
       scroll() {}
     }
@@ -205,7 +205,7 @@
       get from() { return this.#init.from; }
       get finished() { return this.#init.finished; }
     }
-    const quiet = (promise) => { promise.catch(() => {}); return promise; };
+    const quiet = (promise) => { whenSettled(promise, undefined, () => {}); return promise; };
     const later2 = () => {
       const d = {};
       d.promise = quiet(new Promise((resolve, reject) => { d.resolve = resolve; d.reject = reject; }));
@@ -273,14 +273,14 @@
       const { handlers } = mine;
       if (handlers === null) return settle(mine);
       transition = new NavigationTransition(only, { type: mine.type, from, finished: mine.finished.promise });
-      const all = handlers.map((f) => {
+      const all = listMap(handlers, (f) => {
         try {
           return f();
         } catch (e) {
           return Promise.reject(e);
         }
       });
-      Promise.all(all).then(() => settle(mine), (e) => settle(mine, e, true));
+      whenSettled(Promise.all(all), () => settle(mine), (e) => settle(mine, e, true));
     };
     // The document has another current entry.
     const entered = (type, old) => {
@@ -324,7 +324,7 @@
     const refuse = (name, why) => { throw new DOMException(why, name); };
     class Navigation extends EventTarget {
       constructor(key) { guard(key); super(); }
-      entries() { return steps.list.map(shown); }
+      entries() { return listMap(steps.list, shown); }
       get currentEntry() { return shown(steps.list[steps.at]); }
       get transition() { return transition; }
       get activation() { return null; }
@@ -354,7 +354,7 @@
       traverseTo(key, options) {
         return start(options, (mine) => {
           const { list, at } = steps;
-          const i = list.findIndex((e) => shown(e).key === `${key}`);
+          const i = listFindIndex(list, (e) => shown(e).key === `${key}`);
           if (i < 0) refuse('InvalidStateError', 'there is no entry with this key');
           if (i === at) {
             mine.committed.resolve(shown(list[at]));
@@ -380,7 +380,7 @@
       travelling = null;
       ask('traverse', entry.url ?? firstUrl, { same: true, entry });
     };
-    for (const cls of [Navigation, NavigationHistoryEntry, NavigationDestination, NavigateEvent, NavigationTransition]) tag(cls);
+    for (const cls of each([Navigation, NavigationHistoryEntry, NavigationDestination, NavigateEvent, NavigationTransition])) tag(cls);
     defineHandlers([Navigation.prototype], ['navigate', 'navigatesuccess', 'navigateerror', 'currententrychange']);
     defineHandlers([NavigationHistoryEntry.prototype], ['dispose']);
     const navigation = new Navigation(only);
@@ -401,7 +401,7 @@
     const isOf = {};
     const textOf = {};
     let ruleOf;
-    for (const name of ['TrustedHTML', 'TrustedScript', 'TrustedScriptURL']) {
+    for (const name of each(['TrustedHTML', 'TrustedScript', 'TrustedScriptURL'])) {
       const cls = { [name]: class {
         #text;
         constructor(key, text) {
@@ -429,14 +429,14 @@
         make = (policy, rule, kind, args) => {
           const f = policy.#rules[rule];
           if (typeof f !== 'function') throw new TypeError(`the policy '${policy.#name}' has no ${rule}`);
-          const [input, ...more] = args;
-          const out = apply(f, undefined, [`${input}`, ...more]);
+          const [input, ...more] = each(args);
+          const out = apply(f, undefined, [`${input}`, ...each(more)]);
           return new kinds[kind](only, out === null || out === undefined ? '' : `${out}`);
         };
       }
-      createHTML(input, ...more) { return make(this, 'createHTML', 'TrustedHTML', [input, ...more]); }
-      createScript(input, ...more) { return make(this, 'createScript', 'TrustedScript', [input, ...more]); }
-      createScriptURL(input, ...more) { return make(this, 'createScriptURL', 'TrustedScriptURL', [input, ...more]); }
+      createHTML(input, ...more) { return make(this, 'createHTML', 'TrustedHTML', [input, ...each(more)]); }
+      createScript(input, ...more) { return make(this, 'createScript', 'TrustedScript', [input, ...each(more)]); }
+      createScriptURL(input, ...more) { return make(this, 'createScriptURL', 'TrustedScriptURL', [input, ...each(more)]); }
     }
     let defaultPolicy = null;
     const names = new Set();
@@ -464,7 +464,7 @@
         if (!rare(8).allowsTypes(name, again)) throw new TypeError(`the content security policy forbids a policy '${name}'`);
         if (name === 'default' && defaultPolicy !== null) throw new TypeError("there is a policy 'default' already");
         const own = { __proto__: null };
-        for (const rule of ['createHTML', 'createScript', 'createScriptURL']) {
+        for (const rule of each(['createHTML', 'createScript', 'createScriptURL'])) {
           const f = rules?.[rule];
           if (f !== undefined && f !== null) own[rule] = callbackArg(f);
         }
@@ -627,7 +627,7 @@
       tx.onabort = () => reject(tx.error);
     });
     let opened = null;
-    const base = () => opened ??= (async () => {
+    const base = () => opened ??= whenSettled((async () => {
       const r = the('indexedDB').open(internals.cacheName, 2);
       r.onupgradeneeded = (e) => {
         const db = r.result;
@@ -643,7 +643,7 @@
         opened = null;
       };
       return db;
-    })().catch((e) => {
+    })(), undefined, (e) => {
       opened = null;
       throw e;
     });
@@ -665,14 +665,14 @@
       const search = !!options?.ignoreSearch;
       const only = url === undefined || search ? range().bound([cache], [cache, []]) : range().only([cache, url]);
       const index = items.index('at');
-      const [keys, all] = await Promise.all([asked(index.getAllKeys(only)), asked(index.getAll(only))]);
-      const found = keys.map((key, i) => [key, all[i]]).sort((a, b) => a[0] - b[0]);
+      const { 0: keys, 1: all } = await Promise.all([asked(index.getAllKeys(only)), asked(index.getAll(only))]);
+      const found = listSort(listMap(keys, (key, i) => [key, all[i]]), (a, b) => a[0] - b[0]);
       if (url === undefined) return found;
       const plain = withoutQuery(url);
-      return found.filter(([, item]) => {
+      return listFilter(found, ({ 1: item }) => {
         if (search && withoutQuery(item.url) !== plain) return false;
-        const vary = options?.ignoreVary ? undefined : item.headers.find(([name]) => name === 'vary')?.[1];
-        return !vary || vary.split(',').every((name) => {
+        const vary = options?.ignoreVary ? undefined : listFind(item.headers, ({ 0: name }) => name === 'vary')?.[1];
+        return !vary || listEvery(vary.split(','), (name) => {
           name = name.trim();
           return name === '' || new Headers(item.asked).get(name) === request.headers.get(name);
         });
@@ -687,21 +687,21 @@
       static { idOf = (c) => c.#id; }
       async match(request, options) {
         const items = (await begin('items')).objectStore('items');
-        const [first] = await find(items, this.#id, requestOf(request), options);
+        const { 0: first } = await find(items, this.#id, requestOf(request), options);
         return first && responseOf(first[1]);
       }
       async matchAll(request, options) {
         const items = (await begin('items')).objectStore('items');
         const all = await find(items, this.#id, request === undefined ? undefined : requestOf(request), options);
-        return all.map(([, item]) => responseOf(item));
+        return listMap(all, ({ 1: item }) => responseOf(item));
       }
       async add(request) { return this.addAll([request]); }
       async addAll(requests) {
         const all = Array.from(requests, requestOf);
-        for (const r of all) if (r.method !== 'GET' || !/^https?:/.test(r.url)) throw new TypeError('only http requests with GET can be added');
-        const responses = await Promise.all(all.map((r) => fetch(r.clone())));
-        for (const r of responses) if (!r.ok) throw new TypeError('a request has failed');
-        await store(this.#id, all.map((r, i) => itemOf(r, responses[i])));
+        for (const r of each(all)) if (r.method !== 'GET' || !/^https?:/.test(r.url)) throw new TypeError('only http requests with GET can be added');
+        const responses = await Promise.all(listMap(all, (r) => fetch(r.clone())));
+        for (const r of each(responses)) if (!r.ok) throw new TypeError('a request has failed');
+        await store(this.#id, listMap(all, (r, i) => itemOf(r, responses[i])));
       }
       async put(request, response) {
         request = requestOf(request);
@@ -713,25 +713,25 @@
         const items = tx.objectStore('items');
         const done = finished(tx);
         const all = await find(items, this.#id, requestOf(request), options);
-        for (const [key] of all) items.delete(key);
+        for (const { 0: key } of each(all)) items.delete(key);
         await done;
-        unveil(all.map(([, item]) => item));
+        unveil(listMap(all, ({ 1: item }) => item));
         return all.length > 0;
       }
       async keys(request, options) {
         const items = (await begin('items')).objectStore('items');
         const all = await find(items, this.#id, request === undefined ? undefined : requestOf(request), options);
-        return all.map(([, item]) => new (the('Request'))(item.url, { method: item.method, headers: item.asked }));
+        return listMap(all, ({ 1: item }) => new (the('Request'))(item.url, { method: item.method, headers: item.asked }));
       }
     }
     const itemOf = async (request, response) => {
       if (request.method !== 'GET' || !/^https?:/.test(request.url)) throw new TypeError('only http requests with GET can be stored');
       if (response.status === 206) throw new TypeError('a part of a response cannot be stored');
-      if ((response.headers.get('vary') ?? '').split(',').some((v) => v.trim() === '*')) throw new TypeError('the response varies with everything');
+      if (listSome((response.headers.get('vary') ?? '').split(','), (v) => v.trim() === '*')) throw new TypeError('the response varies with everything');
       if (response.bodyUsed) throw new TypeError('the body was used already');
       return {
-        url: beforeHash(request.url), method: request.method, asked: [...request.headers],
-        status: response.status, statusText: response.statusText, headers: [...response.headers], type: response.type,
+        url: beforeHash(request.url), method: request.method, asked: [...each(request.headers)],
+        status: response.status, statusText: response.statusText, headers: [...each(response.headers)], type: response.type,
         from: response.url, redirected: response.redirected,
         // Only a service worker can have the browser keep what nobody may read.
         veil: response.type === 'opaque' ? await internals.keepVeil?.(internals.veilOf(response)) ?? '' : '',
@@ -741,7 +741,7 @@
     // Has the browser forget the bodies of entries that are gone for good. What is
     // missed here goes when a worker starts after the next start of the browser.
     const unveil = (items) => {
-      const names = items.map((item) => item.veil).filter((name) => name);
+      const names = listFilter(listMap(items, (item) => item.veil), (name) => name);
       if (names.length > 0 && services !== 0) rare(6).service('drop', 0, names, null);
     };
     // The names of all that caches still have.
@@ -754,7 +754,7 @@
         r.onsuccess = () => {
           const cursor = r.result;
           if (cursor === null) return resolve(names);
-          names.push(cursor.key);
+          listPush(names, cursor.key);
           cursor.continue();
         };
       });
@@ -763,9 +763,9 @@
     // changes, and what the browser has kept for them goes again.
     const store = async (cache, made) => {
       const results = await Promise.allSettled(made);
-      const list = results.filter((r) => r.status === 'fulfilled').map((r) => r.value);
+      const list = listMap(listFilter(results, (r) => r.status === 'fulfilled'), (r) => r.value);
       try {
-        const bad = results.find((r) => r.status === 'rejected');
+        const bad = listFind(results, (r) => r.status === 'rejected');
         if (bad) throw bad.reason;
         await replace(cache, list);
       } catch (e) {
@@ -779,17 +779,17 @@
       const done = finished(tx);
       const gone = [];
       try {
-        for (const item of list) {
+        for (const item of each(list)) {
           const request = { url: item.url, method: 'GET', headers: new Headers(item.asked) };
-          for (const [key, old] of await find(items, cache, request)) {
+          for (const { 0: key, 1: old } of each(await find(items, cache, request))) {
             items.delete(key);
-            gone.push(old);
+            listPush(gone, old);
           }
           items.add({ ...item, cache });
         }
       } catch (e) {
         // Half of it is not to happen either.
-        done.catch(() => {});
+        whenSettled(done, undefined, () => {});
         try { tx.abort(); } catch { /* it has ended already */ }
         throw e;
       }
@@ -813,9 +813,9 @@
         const gone = [];
         if (id !== undefined) {
           tx.objectStore('names').delete(id);
-          for (const [key, item] of await find(tx.objectStore('items'), id)) {
+          for (const { 0: key, 1: item } of each(await find(tx.objectStore('items'), id))) {
             tx.objectStore('items').delete(key);
-            gone.push(item);
+            listPush(gone, item);
           }
         }
         await done;
@@ -828,9 +828,9 @@
         const tx = await begin(['names', 'items']);
         const ids = options?.cacheName === undefined ? await asked(tx.objectStore('names').getAllKeys())
           : [await idNamed(tx, options.cacheName)];
-        for (const id of ids) {
+        for (const id of each(ids)) {
           if (id === undefined) continue;
-          const [first] = await find(tx.objectStore('items'), id, request, options);
+          const { 0: first } = await find(tx.objectStore('items'), id, request, options);
           if (first) return responseOf(first[1]);
         }
         return undefined;
@@ -863,12 +863,12 @@
       #done; #ready; #types;
       constructor(key, update, types) {
         guard(key);
-        this.#types = new PageSet(types);
+        this.#types = new PageSet(each(types));
         this.#done = new Promise((resolve) => { native.task(() => resolve(update?.())); });
-        this.#ready = this.#done.then(() => {});
-        this.#ready.catch(() => {});
+        this.#ready = whenSettled(this.#done, () => {});
+        whenSettled(this.#ready, undefined, () => {});
       }
-      get updateCallbackDone() { return this.#done.then(() => {}); }
+      get updateCallbackDone() { return whenSettled(this.#done, () => {}); }
       get ready() { return this.#ready; }
       get finished() { return this.#ready; }
       get types() { return this.#types; }

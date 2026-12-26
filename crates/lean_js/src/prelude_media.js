@@ -18,7 +18,7 @@
       return rare(8).player(0, image) || pictures.get(image)?.state || 0;
     };
     const awaitPicture = (image) => {
-      for (const { no } of pictures.get(image)?.waiting ?? []) no(badPicture());
+      for (const { no } of each(pictures.get(image)?.waiting ?? [])) no(badPicture());
       const entry = { state: LOADING, waiting: [] };
       pictures.set(image, entry);
       coming.add(image);
@@ -38,13 +38,13 @@
           rare(8).player(0, image, true);
           entry = awaitPicture(image);
         }
-        entry.waiting.push({ yes, no });
+        listPush(entry.waiting, { yes, no });
       }
     });
     // From the host: whether it loads what script has set.
     const pictureAsked = (image, taken) => {
       if (taken) return void awaitPicture(image);
-      for (const { no } of pictures.get(image)?.waiting ?? []) no(badPicture());
+      for (const { no } of each(pictures.get(image)?.waiting ?? [])) no(badPicture());
       pictures.delete(image);
       coming.delete(image);
     };
@@ -52,7 +52,7 @@
       const entry = pictures.get(image);
       if (entry !== undefined) {
         entry.state = loaded ? 2 : BROKEN;
-        for (const { yes, no } of entry.waiting.splice(0)) if (loaded) yes(); else no(badPicture());
+        for (const { yes, no } of each(listSplice(entry.waiting, 0))) if (loaded) yes(); else no(badPicture());
         coming.delete(image);
       }
       dispatch(image, new Event(loaded ? 'load' : 'error'), true);
@@ -60,8 +60,8 @@
 
     // ----- the element -----
 
-    const [EMPTY, IDLE, LOADS, NO_SOURCE] = [0, 1, 2, 3];
-    const [CLOSE, PLAY, PAUSE, SEEK, RATE, VOLUME] = [6, 7, 8, 9, 10, 11];
+    const { 0: EMPTY, 1: IDLE, 2: LOADS, 3: NO_SOURCE } = [0, 1, 2, 3];
+    const { 0: CLOSE, 1: PLAY, 2: PAUSE, 3: SEEK, 4: RATE, 5: VOLUME } = [6, 7, 8, 9, 10, 11];
     const states = new WeakMap();
     // Those that play or load, which go on when script has lost them.
     const busy = new Set();
@@ -82,7 +82,7 @@
       }
       return s;
     };
-    const tell = (s, what, ...args) => { if (s.id !== 0) rare(8).player(what, s.id, ...args); };
+    const tell = (s, what, ...args) => { if (s.id !== 0) rare(8).player(what, s.id, ...each(args)); };
     const close = (s) => {
       const { feed } = s;
       tell(s, CLOSE);
@@ -108,7 +108,7 @@
     const event = (el, s, type) => queue(s, () => send(el, type));
     // Settles what `play()` has returned so far, in a task after `before`.
     const settlePlays = (s, error, before) => {
-      const plays = { list: s.promises.splice(0), error };
+      const plays = { list: listSplice(s.promises, 0), error };
       s.due.add(plays);
       queue(s, () => {
         before?.();
@@ -117,7 +117,7 @@
     };
     const finish = (s, plays) => {
       s.due.delete(plays);
-      for (const { yes, no } of plays.list.splice(0)) if (plays.error) no(plays.error); else yes();
+      for (const { yes, no } of each(listSplice(plays.list, 0))) if (plays.error) no(plays.error); else yes();
     };
     const aborted = (why) => new DOMException(`play() was interrupted by ${why}`, 'AbortError');
     const unplayable = () => new DOMException('the element has no source that can be played', 'NotSupportedError');
@@ -201,7 +201,7 @@
     };
     const load = (el, s) => {
       s.turn++;
-      for (const plays of s.due) finish(s, plays);
+      for (const plays of each(s.due)) finish(s, plays);
       const { network } = s;
       if (network === LOADS || network === IDLE) event(el, s, 'abort');
       close(s);
@@ -209,7 +209,7 @@
         event(el, s, 'emptied');
         if (!s.paused) {
           s.paused = true;
-          finish(s, { list: s.promises.splice(0), error: aborted('a new load') });
+          finish(s, { list: listSplice(s.promises, 0), error: aborted('a new load') });
         }
         if (s.position !== 0) event(el, s, 'timeupdate');
         if (!Number.isNaN(s.duration)) event(el, s, 'durationchange');
@@ -312,12 +312,12 @@
     };
     const size = (el, s, width, height) => {
       if (width === s.width && height === s.height) return;
-      [s.width, s.height] = [width, height];
+      [s.width, s.height] = each([width, height]);
       event(el, s, 'resize');
     };
     const pairs = (list) => {
       const out = [];
-      for (let i = 0; i + 1 < list.length; i += 2) out.push([list[i], list[i + 1]]);
+      for (let i = 0; i + 1 < list.length; i += 2) listPush(out, [list[i], list[i + 1]]);
       return out;
     };
     // By the numbers in `media_update`.
@@ -334,8 +334,8 @@
       function time(el, s, at) {
         if (s.seeking || s.ready === 0) return;
         if (!s.paused && at > s.position) {
-          const last = s.played.find((r) => r[0] <= s.position && r[1] >= s.position);
-          if (last === undefined) s.played.push([s.position, at]);
+          const last = listFind(s.played, (r) => r[0] <= s.position && r[1] >= s.position);
+          if (last === undefined) listPush(s.played, [s.position, at]);
           else last[1] = Math.max(last[1], at);
         }
         s.position = at;
@@ -383,7 +383,7 @@
           if (!s.paused) {
             s.paused = true;
             send(el, 'pause');
-            finish(s, { list: s.promises.splice(0), error: aborted('the end') });
+            finish(s, { list: listSplice(s.promises, 0), error: aborted('the end') });
           }
           send(el, 'ended');
         });
@@ -490,7 +490,7 @@
         const s = stateOf(this);
         return ranges(s.feed?.buffered() ?? s.buffered);
       },
-      get played() { return ranges(stateOf(this).played.sort((a, b) => a[0] - b[0])); },
+      get played() { return ranges(listSort(stateOf(this).played, (a, b) => a[0] - b[0])); },
       get seekable() {
         const s = stateOf(this);
         return ranges(s.feed?.seekable() ?? s.seekable ?? (s.ready > 0 && Number.isFinite(s.duration) ? [[0, s.duration]] : []));
@@ -509,7 +509,7 @@
           if (s.paused && !rare(8).player(3, this, s.muted || s.volume === 0)) {
             return no(new DOMException('play() needs a gesture of the user first', 'NotAllowedError'));
           }
-          s.promises.push({ yes, no });
+          listPush(s.promises, { yes, no });
           start(this, s);
         });
       },
@@ -526,7 +526,7 @@
       (el) => load(el, stateOf(el, false)),
       (el, what, ...args) => {
         const s = stateOf(el);
-        updates[what](el, s, ...args);
+        updates[what](el, s, ...each(args));
         hold(el, s);
       },
       // By the numbers in `media_control`.
@@ -582,11 +582,11 @@
       const from = `${config?.type}`;
       if (!['file', 'media-source', 'webrtc'].includes(from)) throw new TypeError(`'${from}' is not a valid type of decoding`);
       const { video, audio } = config;
-      const [film, sound] = [read(video, 'video'), read(audio, 'audio')];
+      const { 0: film, 1: sound } = [read(video, 'video'), read(audio, 'audio')];
       if (film === null && sound === null) throw new TypeError('the configuration has neither video nor audio');
-      let [good, easy] = [from !== 'webrtc' && (config.keySystemConfiguration ?? null) === null, true];
+      let { 0: good, 1: easy } = [from !== 'webrtc' && (config.keySystemConfiguration ?? null) === null, true];
       if (film !== null) {
-        const [width, height, rate] = [positive(video.width), positive(video.height), positive(video.framerate)];
+        const { 0: width, 1: height, 2: rate } = [positive(video.width), positive(video.height), positive(video.framerate)];
         const area = width * height;
         good &&= width <= 8192 && height <= 8192 && area <= 4096 * 2304 && rate <= 240
           && (video.hdrMetadataType ?? null) === null
@@ -600,7 +600,7 @@
     class MediaCapabilities {
       constructor(key) { guard(key); }
       async decodingInfo(configuration) {
-        const [supported, smooth] = judge(configuration);
+        const { 0: supported, 1: smooth } = judge(configuration);
         return { supported, smooth, powerEfficient: smooth, keySystemAccess: null, configuration };
       }
       // Nothing is encoded here.
@@ -631,8 +631,8 @@
       native.task(() => {
         told = true;
         const { title = '', artist = '', album = '', artwork = [] } = shown ?? {};
-        rare(8).player(4, title, artist, album, artwork.flatMap((a) => [a.src, a.sizes, a.type]),
-          ['none', 'paused', 'playing'].indexOf(state), [...handlers.keys()], position ?? []);
+        rare(8).player(4, title, artist, album, listFlatMap(artwork, (a) => [a.src, a.sizes, a.type]),
+          ['none', 'paused', 'playing'].indexOf(state), [...each(handlers.keys())], position ?? []);
       });
     };
     class MediaMetadata {
@@ -651,10 +651,10 @@
       set album(v) { this.#album = `${v}`; this.#changed(); }
       get artwork() { return this.#artwork; }
       set artwork(v) {
-        this.#artwork = Object.freeze([...v].map((a) => {
+        this.#artwork = freeze(listMap([...each(v)], (a) => {
           const src = native.resolve(`${a.src}`);
           if (src === null) throw new TypeError(`'${a.src}' is not a valid URL`);
-          return Object.freeze({ src, sizes: `${a.sizes ?? ''}`, type: `${a.type ?? ''}` });
+          return freeze({ src, sizes: `${a.sizes ?? ''}`, type: `${a.type ?? ''}` });
         }));
         this.#changed();
       }
@@ -686,7 +686,7 @@
       setPositionState(v) {
         if (v?.duration === undefined) position = null;
         else {
-          const [duration, rate, at] = [Number(v.duration), Number(v.playbackRate ?? 1), Number(v.position ?? 0)];
+          const { 0: duration, 1: rate, 2: at } = [Number(v.duration), Number(v.playbackRate ?? 1), Number(v.position ?? 0)];
           if (!(duration >= 0 && at >= 0 && at <= duration) || rate === 0 || !Number.isFinite(rate)) {
             throw new TypeError('the position is not valid');
           }

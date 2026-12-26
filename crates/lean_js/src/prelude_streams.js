@@ -9,9 +9,7 @@
     + 'WritableStreamDefaultController TransformStream TransformStreamDefaultController ByteLengthQueuingStrategy '
     + 'CountQueuingStrategy', () => {
     // As they are when the first stream is made.
-    const { Promise: NativePromise, Uint8Array, DataView, ArrayBuffer } = window;
-    const { then } = NativePromise.prototype;
-    const promiseResolve = NativePromise.resolve;
+    const { Uint8Array, DataView, ArrayBuffer } = window;
     const { transfer } = ArrayBuffer.prototype;
     const nothing = () => {};
     const wrong = (message) => new TypeError(message);
@@ -19,10 +17,10 @@
 
     // ----- promises -----
 
-    const resolved = (value) => apply(promiseResolve, NativePromise, [value]);
+    const resolved = Promise.resolve;
     const rejected = (error) => new NativePromise((_, reject) => reject(error));
-    const next = (promise, done, failed) => apply(then, promise, [done, failed]);
-    const hush = (promise) => { apply(then, promise, [undefined, nothing]); };
+    const next = whenSettled;
+    const hush = (promise) => { whenSettled(promise, undefined, nothing); };
     // One that is settled from outside. `open` as long as it is not.
     const defer = () => {
       const d = { open: true, promise: null, resolve: null, reject: null };
@@ -103,7 +101,7 @@
     const isEmpty = (q) => q.head === q.items.length;
     const enqueue = (q, value, size) => {
       if (!(size >= 0) || size === Infinity) throw new RangeError('the size of a chunk has to be a number that is not negative');
-      q.items.push(value, size);
+      listAdd(q.items, value, size);
       q.size += size;
     };
     const dequeue = (q) => {
@@ -116,7 +114,7 @@
         q.items = [];
         q.head = 0;
       } else if (q.head > 500 && q.head * 2 > items.length) {
-        q.items = items.slice(q.head);
+        q.items = listSlice(items, q.head);
         q.head = 0;
       }
       return value;
@@ -134,7 +132,7 @@
       const { reader } = r;
       if (reader === null) return;
       fulfil(reader.closed);
-      if (!reader.bytes) for (const q of reader.requests.splice(0)) q.close();
+      if (!reader.bytes) for (const q of each(listSplice(reader.requests, 0))) q.close();
     };
     const settleError = (r, e) => {
       r.state = 'errored';
@@ -142,14 +140,14 @@
       const { reader } = r;
       if (reader === null) return;
       refuse(reader.closed, e);
-      for (const q of reader.requests.splice(0)) q.error(e);
+      for (const q of each(listSplice(reader.requests, 0))) q.error(e);
     };
     const cancelStream = (r, reason) => {
       r.disturbed = true;
       if (r.state === 'closed') return resolved(undefined);
       if (r.state === 'errored') return rejected(r.error);
       settleClosed(r);
-      if (r.reader !== null && r.reader.bytes) for (const q of r.reader.requests.splice(0)) q.close(undefined);
+      if (r.reader !== null && r.reader.bytes) for (const q of each(listSplice(r.reader.requests, 0))) q.close(undefined);
       return next(r.controller.cancelSteps(reason), nothing);
     };
     const newReader = (r, bytes) => {
@@ -166,7 +164,7 @@
       else reader.closed = failed(e);
       r.controller.releaseSteps();
       r.reader = reader.stream = null;
-      for (const q of reader.requests.splice(0)) q.error(e);
+      for (const q of each(listSplice(reader.requests, 0))) q.error(e);
     };
     const read = (reader, request) => {
       const r = reader.stream;
@@ -231,7 +229,7 @@
       };
       c.pullSteps = (request) => {
         if (isEmpty(c.queue)) {
-          stream.reader.requests.push(request);
+          listPush(stream.reader.requests, request);
           return callPull(c);
         }
         const chunk = dequeue(c.queue);
@@ -255,7 +253,7 @@
     };
     const enqueueDefault = (c, chunk) => {
       if (!isOpen(c)) return;
-      if (waitingReads(c.stream) > 0) c.stream.reader.requests.shift().chunk(chunk);
+      if (waitingReads(c.stream) > 0) listShift(c.stream.reader.requests).chunk(chunk);
       else {
         try {
           const size = c.size(chunk);
@@ -293,7 +291,7 @@
     const deliver = (stream, p) => {
       const over = stream.state === 'closed';
       const view = viewOf(p);
-      const request = stream.reader.requests.shift();
+      const request = listShift(stream.reader.requests);
       if (over) request.close(view);
       else request.chunk(view);
     };
@@ -321,7 +319,7 @@
     };
     const fillViews = (c) => {
       const full = [];
-      while (c.views.length > 0 && c.queue.size > 0) if (fill(c, c.views[0])) full.push(c.views.shift());
+      while (c.views.length > 0 && c.queue.size > 0) if (fill(c, c.views[0])) listPush(full, listShift(c.views));
       return full;
     };
     const drained = (c) => {
@@ -337,7 +335,7 @@
     };
     const keepOrphan = (c, p) => {
       if (p.filled > 0) queueCopy(c, p.buffer, p.offset, p.filled);
-      c.views.shift();
+      listShift(c.views);
     };
     const requestFor = (c) => {
       if (c.request === null && c.views.length > 0) {
@@ -379,9 +377,9 @@
           } catch (e) {
             return request.error(e);
           }
-          c.views.push({ buffer, whole: automatic, offset: 0, length: automatic, filled: 0, least: 1, unit: 1, type: Uint8Array, reader: 'default' });
+          listPush(c.views, { buffer, whole: automatic, offset: 0, length: automatic, filled: 0, least: 1, unit: 1, type: Uint8Array, reader: 'default' });
         }
-        stream.reader.requests.push(request);
+        listPush(stream.reader.requests, request);
         return callPull(c);
       };
       c.releaseSteps = () => {
@@ -421,15 +419,15 @@
         if (p.reader === 'none') keepOrphan(c, p);
       }
       if (stream.reader !== null && !stream.reader.bytes) {
-        while (stream.reader.requests.length > 0 && c.queue.size > 0) giveFirst(c, stream.reader.requests.shift());
+        while (stream.reader.requests.length > 0 && c.queue.size > 0) giveFirst(c, listShift(stream.reader.requests));
         if (waitingReads(stream) === 0) queueBytes(c, buffer, byteOffset, byteLength);
         else {
-          if (c.views.length > 0) c.views.shift();
-          stream.reader.requests.shift().chunk(new Uint8Array(buffer, byteOffset, byteLength));
+          if (c.views.length > 0) listShift(c.views);
+          listShift(stream.reader.requests).chunk(new Uint8Array(buffer, byteOffset, byteLength));
         }
       } else {
         queueBytes(c, buffer, byteOffset, byteLength);
-        if (stream.reader !== null) for (const p of fillViews(c)) deliver(stream, p);
+        if (stream.reader !== null) for (const p of each(fillViews(c))) deliver(stream, p);
       }
       callPull(c);
     };
@@ -438,17 +436,17 @@
       const p = c.views[0];
       dropRequest(c);
       if (stream.state === 'closed') {
-        if (p.reader === 'none') c.views.shift();
+        if (p.reader === 'none') listShift(c.views);
         const full = [];
-        while (full.length < waitingViews(stream)) full.push(c.views.shift());
-        for (const one of full) deliver(stream, one);
+        while (full.length < waitingViews(stream)) listPush(full, listShift(c.views));
+        for (const one of each(full)) deliver(stream, one);
       } else {
         p.filled += count;
         if (p.reader === 'none') {
           keepOrphan(c, p);
-          for (const one of fillViews(c)) deliver(stream, one);
+          for (const one of each(fillViews(c))) deliver(stream, one);
         } else if (p.filled >= p.least) {
-          c.views.shift();
+          listShift(c.views);
           const rest = p.filled % p.unit;
           if (rest > 0) {
             queueCopy(c, p.buffer, p.offset + p.filled - rest, rest);
@@ -456,7 +454,7 @@
           }
           const full = fillViews(c);
           deliver(stream, p);
-          for (const one of full) deliver(stream, one);
+          for (const one of each(full)) deliver(stream, one);
         }
       }
       callPull(c);
@@ -510,12 +508,12 @@
             return request.error(e);
           }
         }
-        c.views.push(p);
-        reader.requests.push(request);
+        listPush(c.views, p);
+        listPush(reader.requests, request);
         return callPull(c);
       }
-      c.views.push(p);
-      return void reader.requests.push(request);
+      listPush(c.views, p);
+      return void listPush(reader.requests, request);
     };
 
     // ----- the classes of readable streams -----
@@ -860,7 +858,7 @@
     // ----- tee -----
 
     // What the two ways have in common: both branches have to be cancelled.
-    const cancelBoth = (r, state) => [0, 1].map((i) => (reason) => {
+    const cancelBoth = (r, state) => listMap([0, 1], (i) => (reason) => {
       state.gone[i] = true;
       state.reasons[i] = reason;
       if (state.gone[1 - i]) state.over.resolve(cancelStream(r, state.reasons));
@@ -873,7 +871,7 @@
       const { gone, over } = state;
       let reading = false;
       let again = false;
-      const each = (f) => [0, 1].forEach((i) => { if (!gone[i]) f(controllers[i]); });
+      const both = (f) => listEach([0, 1], (i) => { if (!gone[i]) f(controllers[i]); });
       const finish = () => { if (!gone[0] || !gone[1]) over.resolve(undefined); };
       const pull = () => {
         if (reading) {
@@ -884,23 +882,23 @@
         read(reader, {
           chunk: (chunk) => queueMicrotask(() => {
             again = false;
-            each((c) => enqueueDefault(c, chunk));
+            both((c) => enqueueDefault(c, chunk));
             reading = false;
             if (again) pull();
           }),
           close() {
             reading = false;
-            each(closeDefault);
+            both(closeDefault);
             finish();
           },
           error() { reading = false; },
         });
         return resolved(undefined);
       };
-      const branches = cancelBoth(r, state).map((cancel) => createReadable(nothing, pull, cancel));
-      const controllers = branches.map((b) => readable(b).controller);
+      const branches = listMap(cancelBoth(r, state), (cancel) => createReadable(nothing, pull, cancel));
+      const controllers = listMap(branches, (b) => readable(b).controller);
       next(reader.closed.promise, undefined, (e) => {
-        for (const c of controllers) c.fail(e);
+        for (const c of each(controllers)) c.fail(e);
         finish();
       });
       return branches;
@@ -912,7 +910,7 @@
       let reading = false;
       const again = [false, false];
       const finish = () => { if (!gone[0] || !gone[1]) over.resolve(undefined); };
-      const failBoth = (e) => controllers.forEach((c) => c.fail(e));
+      const failBoth = (e) => listEach(controllers, (c) => c.fail(e));
       const watch = (own) => next(own.closed.promise, undefined, (e) => {
         if (own !== reader) return;
         failBoth(e);
@@ -950,8 +948,8 @@
           }),
           close() {
             reading = false;
-            controllers.forEach((c, i) => { if (!gone[i]) closeBytes(c); });
-            for (const c of controllers) if (c.views.length > 0) respond(c, 0);
+            listEach(controllers, (c, i) => { if (!gone[i]) closeBytes(c); });
+            for (const c of each(controllers)) if (c.views.length > 0) respond(c, 0);
             finish();
           },
           error() { reading = false; },
@@ -985,7 +983,7 @@
           error() { reading = false; },
         });
       };
-      const pulls = [0, 1].map((i) => () => {
+      const pulls = listMap([0, 1], (i) => () => {
         if (reading) {
           again[i] = true;
           return resolved(undefined);
@@ -996,8 +994,8 @@
         else pullView(q.view, i);
         return resolved(undefined);
       });
-      const branches = cancelBoth(r, state).map((cancel, i) => createBytes(pulls[i], cancel));
-      const controllers = branches.map((b) => readable(b).controller);
+      const branches = listMap(cancelBoth(r, state), (cancel, i) => createBytes(pulls[i], cancel));
+      const controllers = listMap(branches, (b) => readable(b).controller);
       watch(reader);
       return branches;
     };
@@ -1034,7 +1032,7 @@
     const finishErroring = (w) => {
       w.state = 'errored';
       w.controller.queue = newQueue();
-      for (const d of w.requests.splice(0)) d.reject(w.error);
+      for (const d of each(listSplice(w.requests, 0))) d.reject(w.error);
       const { abort } = w;
       if (abort === null) return failWriter(w);
       w.abort = null;
@@ -1116,7 +1114,7 @@
         });
         return;
       }
-      const d = w.writeRunning = w.requests.shift();
+      const d = w.writeRunning = listShift(w.requests);
       next(c.write(value), () => {
         d.resolve(undefined);
         w.writeRunning = null;
@@ -1180,7 +1178,7 @@
       if (isClosing(w) || w.state === 'closed') return rejected(wrong('the stream is closed'));
       if (w.state === 'erroring') return rejected(w.error);
       const d = defer();
-      w.requests.push(d);
+      listPush(w.requests, d);
       try {
         enqueue(c.queue, chunk, size);
       } catch (e) {
@@ -1332,12 +1330,12 @@
           const { reason } = signal;
           end(() => {
             const all = [];
-            if (!preventAbort) all.push(w.state === 'writable' ? abortStream(w, reason) : resolved(undefined));
-            if (!preventCancel) all.push(r.state === 'readable' ? cancelStream(r, reason) : resolved(undefined));
+            if (!preventAbort) listPush(all, w.state === 'writable' ? abortStream(w, reason) : resolved(undefined));
+            if (!preventCancel) listPush(all, r.state === 'readable' ? cancelStream(r, reason) : resolved(undefined));
             const both = defer();
             let left = all.length;
             if (left === 0) both.resolve(undefined);
-            for (const p of all) next(p, () => { if (--left === 0) both.resolve(undefined); }, both.reject);
+            for (const p of each(all)) next(p, () => { if (--left === 0) both.resolve(undefined); }, both.reject);
             return both.promise;
           }, true, reason);
         };

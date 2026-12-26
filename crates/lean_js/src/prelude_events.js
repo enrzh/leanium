@@ -56,7 +56,7 @@
         transfer = init[last] = internals.makeTransfer(init[last]);
       }
       const go = dispatch(target, new (the(entry[0]))(type, init), true);
-      return transfer === undefined ? go : [go, ...internals.endTransfer(transfer)];
+      return transfer === undefined ? go : [go, ...each(internals.endTransfer(transfer))];
     };
 
     define(Element.prototype, {
@@ -89,13 +89,13 @@
 
     // ----- the top layer -----
 
-    const [MODAL, AUTO, MANUAL] = [1, 2, 3];
+    const { 0: MODAL, 1: AUTO, 2: MANUAL } = [1, 2, 3];
     const kindOf = (element) => {
       const top = native.topLayer(0);
-      const at = top.indexOf(element);
+      const at = listIndexOf(top, element);
       return at < 0 ? 0 : top[at + 1];
     };
-    const autoPopovers = () => native.topLayer(0).filter((_, i, all) => i % 2 === 0 && all[i + 1] === AUTO);
+    const autoPopovers = () => listFilter(native.topLayer(0), (_, i, all) => i % 2 === 0 && all[i + 1] === AUTO);
     // Where the focus was before an element of the top layer took it, and which
     // button has opened a popover.
     const before = new WeakMap();
@@ -109,15 +109,15 @@
     // buttons that have opened them; its place, or -1.
     const popoverAround = (list, node, opener) => {
       let found = -1;
-      for (const start of [node, opener]) {
-        if (start) list.forEach((p, i) => { if (i > found && p !== node && holds(p, start)) found = i; });
+      for (const start of each([node, opener])) {
+        if (start) listEach(list, (p, i) => { if (i > found && p !== node && holds(p, start)) found = i; });
       }
       return found;
     };
     const takeFocus = (element, dialog) => {
-      const inside = [element, ...element.querySelectorAll('*')];
-      const wanted = inside.find((e) => ownAttr(e, 'autofocus') !== null && focusable(e))
-        ?? (dialog ? inside.find((e) => e !== element && focusable(e)) : undefined);
+      const inside = [element, ...each(element.querySelectorAll('*'))];
+      const wanted = listFind(inside, (e) => ownAttr(e, 'autofocus') !== null && focusable(e))
+        ?? (dialog ? listFind(inside, (e) => e !== element && focusable(e)) : undefined);
       const old = native.focused(0);
       if (wanted) wanted.focus();
       else if (dialog) moveFocus(null);
@@ -220,12 +220,12 @@
     // The open dialogs that are not modal, the topmost last.
     const plainDialogs = () => {
       const all = new Set();
-      for (const dialog of shownDialogs) {
+      for (const dialog of each(shownDialogs)) {
         if (dialog.isConnected && dialog.open) all.add(dialog);
         else shownDialogs.delete(dialog);
       }
-      for (const dialog of document.querySelectorAll('dialog[open]')) all.add(dialog);
-      return [...all].filter((dialog) => kindOf(dialog) === 0);
+      for (const dialog of each(document.querySelectorAll('dialog[open]'))) all.add(dialog);
+      return listFilter([...each(all)], (dialog) => kindOf(dialog) === 0);
     };
     const showDialog = (dialog, modal) => {
       const now = kindOf(dialog);
@@ -313,13 +313,13 @@
       (element) => {
         const parts = internalsOf.has(element) && internals.formState(internalsOf.get(element));
         if (!parts) return undefined;
-        const [flags, message, value] = parts;
-        const out = [!Object.values(flags).some(Boolean), message];
+        const { 0: flags, 1: message, 2: value } = parts;
+        const out = [!listSome(Object.values(flags), Boolean), message];
         const add = (name, v) => {
-          if (internals.isBlob(v)) out.push(name, internals.blobBytes(v), v.name ?? 'blob', v.type);
-          else out.push(name, `${v}`);
+          if (internals.isBlob(v)) listAdd(out, name, internals.blobBytes(v), v.name ?? 'blob', v.type);
+          else listAdd(out, name, `${v}`);
         };
-        if (isA('FormData', value)) for (const [name, v] of value) add(name, v);
+        if (isA('FormData', value)) for (const { 0: name, 1: v } of each(value)) add(name, v);
         else if (value !== null) add(null, value);
         return out;
       },
@@ -333,7 +333,7 @@
           else requestClose(top[i]);
           return true;
         }
-        const dialog = plainDialogs().reverse().find((d) => closedByOf(d) !== 'none');
+        const dialog = listFind(listReverse(plainDialogs()), (d) => closedByOf(d) !== 'none');
         if (dialog === undefined) return false;
         requestClose(dialog);
         return true;
@@ -341,7 +341,7 @@
       (target) => {
         const list = autoPopovers();
         let keep = -1;
-        list.forEach((p, i) => { if (target && (holds(p, target) || holds(openers.get(p), target))) keep = i; });
+        listEach(list, (p, i) => { if (target && (holds(p, target) || holds(openers.get(p), target))) keep = i; });
         // Nor does a click close what a button under it is for: the button
         // does that, or leaves it open.
         for (let x = target; x; x = parentOf(x)) {
@@ -353,7 +353,7 @@
         const top = native.topLayer(0);
         let dialog;
         for (let i = top.length - 2; i >= 0 && dialog === undefined; i -= 2) if (top[i + 1] === MODAL) dialog = top[i];
-        dialog ??= plainDialogs().pop();
+        dialog ??= listPop(plainDialogs());
         hideAbove(keep, false, true);
         if (dialog !== undefined && closedByOf(dialog) === 'any' && !(target && holds(dialog, target))) requestClose(dialog);
       },

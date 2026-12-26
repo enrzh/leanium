@@ -13,10 +13,10 @@
     let at = 0;
     let current = 0; // the canvas that the operations at the end are for
     let others = [];
-    const [SELECT, SAVE, RESTORE, TRANSFORM, RESET, CLIP, FILL, STROKE] = [0, 1, 2, 3, 4, 5, 6, 7];
-    const [COLOR, GRADIENT, PATTERN, ALPHA, COMPOSITE, SHADOW, LINE, SMOOTHING, FILTER, FONT] = [11, 13, 15, 17, 18, 19, 20, 21, 22, 23];
-    const [FILL_RECT, STROKE_RECT, CLEAR_RECT, TEXT, IMAGE] = [24, 25, 26, 27, 28];
-    const [BEGIN, MOVE_TO, LINE_TO, QUAD_TO, CUBIC_TO, CLOSE, RECT, ARC, ELLIPSE, ARC_TO, ROUND_RECT] = [40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50];
+    const { 0: SELECT, 1: SAVE, 2: RESTORE, 3: TRANSFORM, 4: RESET, 5: CLIP, 6: FILL, 7: STROKE } = [0, 1, 2, 3, 4, 5, 6, 7];
+    const { 0: COLOR, 1: GRADIENT, 2: PATTERN, 3: ALPHA, 4: COMPOSITE, 5: SHADOW, 6: LINE, 7: SMOOTHING, 8: FILTER, 9: FONT } = [11, 13, 15, 17, 18, 19, 20, 21, 22, 23];
+    const { 0: FILL_RECT, 1: STROKE_RECT, 2: CLEAR_RECT, 3: TEXT, 4: IMAGE } = [24, 25, 26, 27, 28];
+    const { 0: BEGIN, 1: MOVE_TO, 2: LINE_TO, 3: QUAD_TO, 4: CUBIC_TO, 5: CLOSE, 6: RECT, 7: ARC, 8: ELLIPSE, 9: ARC_TO, 10: ROUND_RECT } = [40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50];
 
     const flush = () => {
       if (at === 0) return;
@@ -67,9 +67,9 @@
       put(id, code);
       for (let i = 0; i < numbers.length; i++) buffer[at++] = numbers[i];
     };
-    const other = (value) => others.push(value) - 1;
+    const other = (value) => listPush(others, value) - 1;
 
-    const finite = (...numbers) => numbers.every(Number.isFinite);
+    const finite = (...numbers) => listEvery(numbers, Number.isFinite);
     const sizeError = (why) => new DOMException(why, 'IndexSizeError');
     const illegalKey = (key) => { if (key !== only) throw new TypeError('Illegal constructor'); };
 
@@ -97,7 +97,7 @@
       constructor(key, kind, numbers) {
         illegalKey(key);
         const list = [kind, 0, 0, 0, 0, 0, 0];
-        numbers.forEach((n, i) => { list[i + 1] = n; });
+        listEach(numbers, (n, i) => { list[i + 1] = n; });
         let flat = null;
         this.#paint = {
           list,
@@ -111,7 +111,7 @@
           add(...stop) {
             flat = null;
             this.changes++;
-            list.push(...stop);
+            listAdd(list, ...each(stop));
           },
         };
       }
@@ -130,7 +130,7 @@
     const matrixOf = (m) => {
       const { m11 = 1, m12 = 0, m21 = 0, m22 = 1, m41 = 0, m42 = 0 } = m ??= {};
       const { a = m11, b = m12, c = m21, d = m22, e = m41, f = m42 } = m;
-      return [a, b, c, d, e, f].map(Number);
+      return listMap([a, b, c, d, e, f], Number);
     };
     class CanvasPattern {
       #paint; #image;
@@ -150,7 +150,7 @@
             buffer[at++] = image.element ? other(image.element) : -1;
             buffer[at++] = own ? id : image.id;
             buffer[at++] = repeat;
-            for (const v of this.matrix) buffer[at++] = v;
+            for (const v of each(this.matrix)) buffer[at++] = v;
           },
         };
       }
@@ -159,7 +159,7 @@
       }
       setTransform(matrix) {
         const m = matrixOf(matrix);
-        if (!finite(...m)) return;
+        if (!finite(...each(m))) return;
         this.#paint.matrix = m;
         this.#paint.changes++;
       }
@@ -206,7 +206,7 @@
       buffer[at + 1] = image.id;
       at += 2;
       const { kx = 1, ky = 1 } = image;
-      for (const v of [sx * kx, sy * ky, sw * kx, sh * ky, dx, dy, dw, dh]) buffer[at++] = v;
+      for (const v of each([sx * kx, sy * ky, sw * kx, sh * ky, dx, dy, dw, dh])) buffer[at++] = v;
       // The next picture of a film must not take the place of this one.
       if (image.kx !== undefined) flush();
     };
@@ -252,8 +252,8 @@
     tag(ImageBitmap);
     const { createImageBitmap } = {
       async createImageBitmap(source, ...rest) {
-        const options = Object(rest.length % 4 === 1 ? rest.pop() : undefined);
-        const area = rest.length >= 4 ? rest.slice(0, 4).map((v) => Math.trunc(Number(v)) || 0) : null;
+        const options = Object(rest.length % 4 === 1 ? listPop(rest) : undefined);
+        const area = rest.length >= 4 ? listMap(listSlice(rest, 0, 4), (v) => Math.trunc(Number(v)) || 0) : null;
         if (area && (area[2] === 0 || area[3] === 0)) throw new RangeError('the area is empty');
         let image;
         // Keeps what it is made from alive until it is drawn.
@@ -267,7 +267,7 @@
           image = open(0, 0);
           const size = lent.canvasDecode(image.id, internals.blobBytes(source));
           if (size === undefined) throw new DOMException('the picture cannot be decoded', 'InvalidStateError');
-          [image.width, image.height] = size;
+          [image.width, image.height] = each(size);
         } else if (source instanceof the('ImageData')) {
           image = open(source.width, source.height);
           lent.canvasWrite(image.id, source.data, source.width, 0, 0, 0, 0, source.width, source.height);
@@ -280,9 +280,9 @@
             image = open(source.width, source.height);
           }
         }
-        let [x, y, w, h] = area ?? [0, 0, image.width, image.height];
-        if (w < 0) [x, w] = [x + w, -w];
-        if (h < 0) [y, h] = [y + h, -h];
+        let { 0: x, 1: y, 2: w, 3: h } = area ?? [0, 0, image.width, image.height];
+        if (w < 0) [x, w] = each([x + w, -w]);
+        if (h < 0) [y, h] = each([y + h, -h]);
         const wanted = (v) => {
           if (v === undefined) return 0;
           v = Math.trunc(Number(v));
@@ -308,15 +308,15 @@
 
     // Writes an operation of a path: into a context, or the list of a Path2D.
     const roundCorners = (radii) => {
-      const list = typeof radii === 'object' && radii !== null && Symbol.iterator in radii ? [...radii] : [radii];
+      const list = typeof radii === 'object' && radii !== null && Symbol.iterator in radii ? [...each(radii)] : [radii];
       if (list.length < 1 || list.length > 4) throw new RangeError('there must be one to four radii');
-      const all = list.map((r) => {
+      const all = listMap(list, (r) => {
         const pair = typeof r === 'object' && r !== null ? [Number(r.x ?? 0), Number(r.y ?? 0)] : [Number(r), Number(r)];
-        if (pair.some((v) => v < 0)) throw new RangeError('a radius is negative');
+        if (listSome(pair, (v) => v < 0)) throw new RangeError('a radius is negative');
         return pair;
       });
-      const [a, b = a, c = a, d = b] = all;
-      return [a, b, c, d].flat();
+      const { 0: a, 1: b = a, 2: c = a, 3: d = b } = all;
+      return listFlat([a, b, c, d]);
     };
     const pathMethods = (proto, add) => define(proto, {
       moveTo(x, y) { x = +x; y = +y; add(this, MOVE_TO, x, y); },
@@ -345,7 +345,7 @@
       },
       roundRect(x, y, w, h, radii = 0) {
         x = +x; y = +y; w = +w; h = +h;
-        add(this, ROUND_RECT, x, y, w, h, ...roundCorners(radii));
+        add(this, ROUND_RECT, x, y, w, h, ...each(roundCorners(radii)));
       },
     });
     let addToPath;
@@ -354,23 +354,23 @@
       #parts = []; #open = []; #flat = null;
       constructor(from) {
         if (from === undefined) return;
-        if (typeof from === 'object' && from !== null && #parts in from) this.#parts.push(numbersOf(from));
-        else this.#parts.push(new Float64Array(lent.canvasPath(`${from}`).buffer));
+        if (typeof from === 'object' && from !== null && #parts in from) listPush(this.#parts, numbersOf(from));
+        else listPush(this.#parts, new Float64Array(lent.canvasPath(`${from}`).buffer));
       }
       static {
         addToPath = (path, ...numbers) => {
           path.#flat = null;
-          path.#open.push(...numbers);
+          listAdd(path.#open, ...each(numbers));
         };
         numbersOf = (path) => {
           if (path.#flat === null) {
-            if (path.#open.length) path.#parts.push(new Float64Array(path.#open));
+            if (path.#open.length) listPush(path.#parts, new Float64Array(path.#open));
             path.#open = [];
             let flat = path.#parts[0] ?? new Float64Array(0);
             if (path.#parts.length > 1) {
-              flat = new Float64Array(path.#parts.reduce((n, p) => n + p.length, 0));
+              flat = new Float64Array(listReduce(path.#parts, (n, p) => n + p.length, 0));
               let start = 0;
-              for (const p of path.#parts) {
+              for (const p of each(path.#parts)) {
                 flat.set(p, start);
                 start += p.length;
               }
@@ -388,25 +388,25 @@
         this.#flat = null;
       }
     }
-    pathMethods(Path2D.prototype, (path, ...numbers) => addToPath(path, ...numbers));
+    pathMethods(Path2D.prototype, (path, ...numbers) => addToPath(path, ...each(numbers)));
     tag(Path2D);
 
     // ----- text -----
 
     const units = { px: 1, pt: 4 / 3, pc: 16, in: 96, cm: 96 / 2.54, mm: 9.6 / 2.54, q: 2.4 / 2.54, rem: 16, em: 0, ex: 0, ch: 0, '%': 0 };
     const fontPattern = /^\s*((?:(?:normal|italic|oblique|small-caps|bold|bolder|lighter|\d{1,4}|(?:(?:ultra|extra|semi)-)?(?:condensed|expanded))\s+)*)(\d+\.?\d*|\.\d+)(px|pt|pc|in|cm|mm|q|rem|em|ex|ch|%)\s*(?:\/\s*[\w.%]+\s*)?(["'\s].*)$/i;
-    const widths = new Map([['ultra-condensed', 0.5], ['extra-condensed', 0.625], ['condensed', 0.75], ['semi-condensed', 0.875], ['normal', 1],
-      ['semi-expanded', 1.125], ['expanded', 1.25], ['extra-expanded', 1.5], ['ultra-expanded', 2]]);
+    const widths = new Map(each([['ultra-condensed', 0.5], ['extra-condensed', 0.625], ['condensed', 0.75], ['semi-condensed', 0.875], ['normal', 1],
+      ['semi-expanded', 1.125], ['expanded', 1.25], ['extra-expanded', 1.5], ['ultra-expanded', 2]]));
     const parseFont = (text, element) => {
       const m = text.length < 2000 ? fontPattern.exec(text) : null;
       if (m === null || /[;{}!]|,\s*$/.test(m[4])) return null;
-      const families = splitCss(m[4], ',').map((name) => name.trim());
-      if (families.some((name) => name === '')) return null;
+      const families = listMap(splitCss(m[4], ','), (name) => name.trim());
+      if (listSome(families, (name) => name === '')) return null;
       const font = { size: Number(m[2]), weight: 400, italic: false, smallCaps: false, stretch: 'normal', families: families.join(', ') };
       const unit = m[3].toLowerCase();
       const relative = () => (element && parseFloat(native.computed(element, 'font-size'))) || 10;
       font.size *= units[unit] || relative() * (unit === '%' ? 0.01 : unit === 'em' ? 1 : 0.5);
-      for (const word of m[1].toLowerCase().split(/\s+/)) {
+      for (const word of each(m[1].toLowerCase().split(/\s+/))) {
         if (word === 'italic' || word === 'oblique') font.italic = true;
         else if (word === 'small-caps') font.smallCaps = true;
         else if (word === 'bold' || word === 'bolder') font.weight = 700;
@@ -426,7 +426,7 @@
       return Number(m[1]) * (units[unit] || size * (unit === 'em' ? 1 : 0.5));
     };
     class TextMetrics {
-      constructor(key, [width, left, right, up, down, ascent, descent], align, baseline) {
+      constructor(key, { 0: width, 1: left, 2: right, 3: up, 4: down, 5: ascent, 6: descent }, align, baseline) {
         illegalKey(key);
         // From the left end of the alphabetic baseline to what is in use.
         const above = [0, ascent, ascent * 0.8, (ascent - descent) / 2, -descent, -descent][baseline];
@@ -453,7 +453,7 @@
     const joins = ['miter', 'round', 'bevel'];
     const qualities = ['low', 'medium', 'high'];
     // Parts of the state that are sent when something is drawn.
-    const [MOVED, LINED, SHADED, LETTERED, FILLED, STROKED] = [1, 2, 4, 8, 16, 32];
+    const { 0: MOVED, 1: LINED, 2: SHADED, 3: LETTERED, 4: FILLED, 5: STROKED } = [1, 2, 4, 8, 16, 32];
     const none = new Float64Array(0);
     const newState = () => ({
       a: 1, b: 0, c: 0, d: 1, e: 0, f: 0,
@@ -533,7 +533,7 @@
     };
     const reset = (c) => {
       flush();
-      const [width, height] = lent.canvasFits(c.id, c.canvas.width, c.canvas.height);
+      const { 0: width, 1: height } = lent.canvasFits(c.id, c.canvas.width, c.canvas.height);
       c.s = newState();
       c.stack = [];
       c.dirty = 0;
@@ -644,7 +644,7 @@
         if (c.stack.length >= MAX_SAVED) throw new DOMException('too many saved states', 'QuotaExceededError');
         ready(c);
         put(c.id, SAVE);
-        c.stack.push(c.s);
+        listPush(c.stack, c.s);
         c.s = { ...c.s };
       }
       restore() {
@@ -652,23 +652,23 @@
         if (c.stack.length === 0) return;
         c.dirty = 0;
         put(c.id, RESTORE);
-        c.s = c.stack.pop();
+        c.s = listPop(c.stack);
       }
       reset() { reset(this.#c); }
 
       scale(x, y) { x = +x; y = +y; multiply(this, x, 0, 0, y, 0, 0); }
       rotate(angle) {
         angle = +angle;
-        const [sin, cos] = [Math.sin(angle), Math.cos(angle)];
+        const { 0: sin, 1: cos } = [Math.sin(angle), Math.cos(angle)];
         multiply(this, cos, sin, -sin, cos, 0, 0);
       }
       translate(x, y) { x = +x; y = +y; multiply(this, 1, 0, 0, 1, x, y); }
       transform(a, b, c, d, e, f) { multiply(this, +a, +b, +c, +d, +e, +f); }
       setTransform(...m) {
-        m = m.length < 2 ? matrixOf(m[0]) : m.map(Number);
+        m = m.length < 2 ? matrixOf(m[0]) : listMap(m, Number);
         if (m.length < 6) throw new TypeError('6 arguments required');
-        if (!finite(...m)) return;
-        [this.#c.s.a, this.#c.s.b, this.#c.s.c, this.#c.s.d, this.#c.s.e, this.#c.s.f] = m;
+        if (!finite(...each(m))) return;
+        [this.#c.s.a, this.#c.s.b, this.#c.s.c, this.#c.s.d, this.#c.s.e, this.#c.s.f] = each(m);
         this.#c.dirty |= MOVED;
       }
       resetTransform() { this.setTransform(1, 0, 0, 1, 0, 0); }
@@ -750,11 +750,11 @@
       set lineDashOffset(v) { setNumber(this.#c, 'dashOffset', v, LINED, any); }
       setLineDash(list) {
         const dash = Array.from(list, Number);
-        if (!dash.every((v) => v >= 0 && v < Infinity)) return;
-        this.#c.s.dash = new Float64Array(dash.length % 2 ? [...dash, ...dash] : dash);
+        if (!listEvery(dash, (v) => v >= 0 && v < Infinity)) return;
+        this.#c.s.dash = new Float64Array(dash.length % 2 ? [...each(dash), ...each(dash)] : dash);
         this.#c.dirty |= LINED;
       }
-      getLineDash() { return [...this.#c.s.dash]; }
+      getLineDash() { return [...each(this.#c.s.dash)]; }
       get imageSmoothingEnabled() { return this.#c.s.smooth; }
       set imageSmoothingEnabled(v) {
         this.#c.s.smooth = !!v;
@@ -846,8 +846,8 @@
       stroke(...args) { readyStroke(this.#c); putPath(this.#c, STROKE, args); }
       clip(...args) { ready(this.#c); putPath(this.#c, CLIP, args); }
       #hit(args, stroke) {
-        const path = args[0] instanceof Path2D ? args.shift() : null;
-        const [x, y] = args.map(Number);
+        const path = args[0] instanceof Path2D ? listShift(args) : null;
+        const { 0: x, 1: y } = listMap(args, Number);
         const how = stroke ? 0 : rule(args[2]);
         const c = this.#c;
         if (c.dirty & MOVED) move(c);
@@ -860,13 +860,13 @@
 
       drawImage(source, ...n) {
         if (n.length !== 2 && n.length !== 4 && n.length !== 8) throw new TypeError('3, 5 or 9 arguments required');
-        n = n.map(Number);
+        n = listMap(n, Number);
         const image = imageOf(source);
-        if (image === null || !finite(...n)) return;
-        let [sx, sy, sw, sh, dx, dy, dw, dh] = n;
-        if (n.length < 8) [sx, sy, sw, sh, dx, dy, dw = image.width, dh = image.height] = [0, 0, image.width, image.height, ...n];
-        if (sw < 0) [sx, sw] = [sx + sw, -sw];
-        if (sh < 0) [sy, sh] = [sy + sh, -sh];
+        if (image === null || !finite(...each(n))) return;
+        let { 0: sx, 1: sy, 2: sw, 3: sh, 4: dx, 5: dy, 6: dw, 7: dh } = n;
+        if (n.length < 8) [sx, sy, sw, sh, dx, dy, dw = image.width, dh = image.height] = each([0, 0, image.width, image.height, ...each(n)]);
+        if (sw < 0) [sx, sw] = each([sx + sw, -sw]);
+        if (sh < 0) [sy, sh] = each([sy + sh, -sh]);
         if (sw === 0 || sh === 0 || dw === 0 || dh === 0) return;
         ready(this.#c);
         putImage(this.#c.id, image, sx, sy, sw, sh, dx, dy, dw, dh);
@@ -874,17 +874,17 @@
       createImageData(a, b) {
         const { ImageData } = { ImageData: the('ImageData') };
         if (typeof a === 'object') return new ImageData(a.width, a.height);
-        const [w, h] = [Math.trunc(a), Math.trunc(b)].map(Math.abs);
+        const { 0: w, 1: h } = listMap([Math.trunc(a), Math.trunc(b)], Math.abs);
         if (!finite(w, h)) throw new TypeError('a size is not a finite number');
         if (w === 0 || h === 0) throw sizeError('a size is 0');
         return new ImageData(w, h);
       }
       getImageData(...n) {
-        let [x, y, w, h] = n.slice(0, 4).map(Math.trunc);
+        let { 0: x, 1: y, 2: w, 3: h } = listMap(listSlice(n, 0, 4), Math.trunc);
         if (n.length < 4 || !finite(x, y, w, h)) throw new TypeError('4 finite numbers are required');
         if (w === 0 || h === 0) throw sizeError('a size is 0');
-        if (w < 0) [x, w] = [x + w, -w];
-        if (h < 0) [y, h] = [y + h, -h];
+        if (w < 0) [x, w] = each([x + w, -w]);
+        if (h < 0) [y, h] = each([y + h, -h]);
         const { id } = this.#c;
         flush();
         // Throws if they are not for script, as `canvasEncode` does.
@@ -894,12 +894,12 @@
       }
       putImageData(image, x, y, left = 0, top = 0, width = image?.width, height = image?.height) {
         if (!(image instanceof the('ImageData'))) throw new TypeError("parameter 1 is not of type 'ImageData'");
-        [x, y, left, top, width, height] = [x, y, left, top, width, height].map((v) => Math.trunc(Number(v)));
+        [x, y, left, top, width, height] = each(listMap([x, y, left, top, width, height], (v) => Math.trunc(Number(v))));
         if (!finite(x, y, left, top, width, height)) throw new TypeError('a number is not finite');
-        if (width < 0) [left, width] = [left + width, -width];
-        if (height < 0) [top, height] = [top + height, -height];
-        if (left < 0) [left, width] = [0, width + left];
-        if (top < 0) [top, height] = [0, height + top];
+        if (width < 0) [left, width] = each([left + width, -width]);
+        if (height < 0) [top, height] = each([top + height, -height]);
+        if (left < 0) [left, width] = each([0, width + left]);
+        if (top < 0) [top, height] = each([0, height + top]);
         width = Math.min(width, image.width - left);
         height = Math.min(height, image.height - top);
         flush();
@@ -907,8 +907,8 @@
       }
     }
     const makeGradient = (kind, numbers, count) => {
-      numbers = numbers.slice(0, count).map(Number);
-      if (numbers.length < count || !finite(...numbers)) throw new TypeError(`${count} finite numbers are required`);
+      numbers = listMap(listSlice(numbers, 0, count), Number);
+      if (numbers.length < count || !finite(...each(numbers))) throw new TypeError(`${count} finite numbers are required`);
       if (kind === 1 && (numbers[2] < 0 || numbers[5] < 0)) throw sizeError('a radius is negative');
       return new CanvasGradient(only, kind, numbers);
     };
@@ -959,11 +959,11 @@
       #width; #height;
       constructor(width, height) {
         super();
-        [this.#width, this.#height] = [width, height].map((v) => {
+        [this.#width, this.#height] = each(listMap([width, height], (v) => {
           v = Math.trunc(Number(v));
           if (!(v >= 0 && v <= Number.MAX_SAFE_INTEGER)) throw new TypeError('a size is out of range');
           return v;
-        });
+        }));
       }
       get width() { return this.#width; }
       set width(v) { this.#width = Math.max(0, Math.trunc(Number(v)) || 0); resized(this); }
@@ -1003,11 +1003,11 @@
       toDataURL(canvas, type, quality) {
         const file = encoded(canvas, type, quality);
         if (file === undefined) return 'data:,';
-        const [kind, bytes] = file;
+        const { 0: kind, 1: bytes } = file;
         const parts = [];
         // Whole groups of three bytes, so that the parts fit together.
         for (let i = 0; i < bytes.length; i += 24_576) {
-          parts.push(rare(8).btoa(apply(String.fromCharCode, null, bytes.subarray(i, i + 24_576))));
+          listPush(parts, rare(8).btoa(apply(String.fromCharCode, null, bytes.subarray(i, i + 24_576))));
         }
         return `data:${kind};base64,${parts.join('')}`;
       },
