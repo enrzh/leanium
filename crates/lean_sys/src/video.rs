@@ -1,6 +1,11 @@
-//! H.264 pictures through VideoToolbox. As in [`audio`](crate::audio), the
-//! frameworks are opened when they are first asked for, not linked. Elsewhere
-//! nothing can be opened.
+//! H.264, VP9 and AV1 pictures through VideoToolbox. As in
+//! [`audio`](crate::audio), the frameworks are opened when they are first asked
+//! for, not linked. Elsewhere nothing can be opened.
+//!
+//! H.264 is decoded on every Mac. The other two are only decoded by hardware,
+//! which not every one has: [`decodes`] tells, and may be asked in any process,
+//! also behind the fence of a page (tried on macOS 27.2, M6: 11 ms and 2 MB the
+//! first time). That hardware takes no picture with a side below 64 pixels.
 //!
 //! A [`Decoder`] takes the samples of a track one by one, in the order of the
 //! file, and gives each its [`Picture`]. Neither is `Send`.
@@ -9,6 +14,19 @@
 pub use mac::{Decoder, Picture};
 #[cfg(not(target_os = "macos"))]
 pub use none::{Decoder, Picture};
+
+pub use crate::coding::{Codec, Coding};
+
+/// Whether this machine has hardware for films of this kind.
+pub fn decodes(codec: Codec) -> bool {
+    #[cfg(target_os = "macos")]
+    return mac::decodes(codec);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = codec;
+        false
+    }
+}
 
 /// The longest side and the area of the pictures that are given out, and of
 /// those that are decoded.
@@ -35,15 +53,13 @@ mod none {
 
     impl Decoder {
         /// Always `None`.
-        pub fn open(
-            _sps: &[&[u8]],
-            _pps: &[&[u8]],
-            _length: u8,
-            width: u32,
-            height: u32,
-        ) -> Option<Decoder> {
+        pub fn open(_coding: &super::Coding, width: u32, height: u32) -> Option<Decoder> {
             let _ = super::fits(width, height);
             None
+        }
+        /// Whether nothing more will come.
+        pub fn is_stuck(&self) -> bool {
+            match self.0 {}
         }
         /// The picture of one sample.
         pub fn decode(&mut self, _sample: &[u8]) -> Option<Picture> {
@@ -67,6 +83,9 @@ mod mac {
     use std::ffi::{c_char, c_void, CStr};
     use std::ptr::{null, null_mut};
     use std::sync::OnceLock;
+
+    use super::{Codec, Coding};
+    use crate::coding::{self, Format, Matrix, Told};
 
     type Ref = *const c_void;
     type Status = i32;
@@ -109,6 +128,15 @@ mod mac {
             i32,
             *mut Ref,
         ) -> Status,
+        describe: unsafe extern "C" fn(Ref, u32, i32, i32, Ref, *mut Ref) -> Status,
+        data: unsafe extern "C" fn(Ref, *const u8, isize) -> Ref,
+        string: unsafe extern "C" fn(Ref, *const c_char, u32) -> Ref,
+        register: unsafe extern "C" fn(u32),
+        has_hardware: unsafe extern "C" fn(u32) -> u8,
+        atoms_key: usize,
+        matrix_key: usize,
+        /// By [`Matrix`].
+        matrices: [usize; 3],
         block: unsafe extern "C" fn(
             Ref,
             *mut c_void,
@@ -202,6 +230,21 @@ mod mac {
             width_key: constant!(cv, "kCVPixelBufferWidthKey"),
             height_key: constant!(cv, "kCVPixelBufferHeightKey"),
             description: function!(cm, "CMVideoFormatDescriptionCreateFromH264ParameterSets"),
+            describe: function!(cm, "CMVideoFormatDescriptionCreate"),
+            data: function!(cf, "CFDataCreate"),
+            string: function!(cf, "CFStringCreateWithCString"),
+            register: function!(vt, "VTRegisterSupplementalVideoDecoderIfAvailable"),
+            has_hardware: function!(vt, "VTIsHardwareDecodeSupported"),
+            atoms_key: constant!(
+                cm,
+                "kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms"
+            ),
+            matrix_key: constant!(cm, "kCMFormatDescriptionExtension_YCbCrMatrix"),
+            matrices: [
+                constant!(cv, "kCVImageBufferYCbCrMatrix_ITU_R_601_4"),
+                constant!(cv, "kCVImageBufferYCbCrMatrix_ITU_R_709_2"),
+                constant!(cv, "kCVImageBufferYCbCrMatrix_ITU_R_2020"),
+            ],
             block: function!(cm, "CMBlockBufferCreateWithMemoryBlock"),
             fill: function!(cm, "CMBlockBufferReplaceDataBytes"),
             sample: function!(cm, "CMSampleBufferCreateReady"),
@@ -261,52 +304,209 @@ mod mac {
         }
     }
 
-    /// A decompression session of one track.
-    pub struct Decoder {
+    fn code(codec: Codec) -> u32 {
+        u32::from_be_bytes(match codec {
+            Codec::Vp9 => *b"vp09",
+            Codec::Av1 => *b"av01",
+        })
+    }
+
+    pub(super) fn decodes(codec: Codec) -> bool {
+        static KNOWN: [OnceLock<bool>; 2] = [OnceLock::new(), OnceLock::new()];
+        *KNOWN[codec as usize].get_or_init(|| {
+            api().is_some_and(|api| {
+                // SAFETY: both only take a number. The first has the decoder
+                // for VP9 found at all, in this process.
+                unsafe {
+                    (api.register)(code(codec));
+                    (api.has_hardware)(code(codec)) != 0
+                }
+            })
+        })
+    }
+
+    /// A dictionary of the system.
+    fn dictionary(api: &'static Api, keys: &[Ref], values: &[Ref]) -> Option<Owned> {
+        let count = keys.len().min(values.len()) as isize;
+        // SAFETY: both have `count` objects, which are alive and which the
+        // dictionary keeps; the callbacks are those of the system for them.
+        Owned::new(api, unsafe {
+            (api.dictionary)(
+                null(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                count,
+                api.key_callbacks as Ref,
+                api.value_callbacks as Ref,
+            )
+        })
+    }
+
+    /// The description of H.264 with these parameter sets.
+    fn describe_avc(
+        api: &'static Api,
+        sps: &[Vec<u8>],
+        pps: &[Vec<u8>],
+        length: u8,
+    ) -> Option<Owned> {
+        if sps.is_empty() || pps.is_empty() || !matches!(length, 1 | 2 | 4) {
+            return None;
+        }
+        let sets: Vec<&[u8]> = sps.iter().chain(pps).map(Vec::as_slice).take(32).collect();
+        let pointers: Vec<*const u8> = sets.iter().map(|s| s.as_ptr()).collect();
+        let sizes: Vec<usize> = sets.iter().map(|s| s.len()).collect();
+        let mut description = null();
+        // SAFETY: both arrays have as many entries as told, each pointer
+        // with its size; the result is a new reference.
+        let status = unsafe {
+            (api.description)(
+                null(),
+                sets.len(),
+                pointers.as_ptr(),
+                sizes.as_ptr(),
+                length.into(),
+                &mut description,
+            )
+        };
+        let description = Owned::new(api, description)?;
+        (status == 0).then_some(description)
+    }
+
+    /// The description of VP9 or AV1.
+    fn describe(api: &'static Api, codec: Codec, format: &Format) -> Option<Owned> {
+        if !super::fits(format.width, format.height) {
+            return None;
+        }
+        let name = match codec {
+            Codec::Vp9 => c"vpcC",
+            Codec::Av1 => c"av1C",
+        };
+        // SAFETY: a C string in UTF-8, whose number is the last one.
+        let name = Owned::new(api, unsafe {
+            (api.string)(null(), name.as_ptr(), 0x0800_0100)
+        })?;
+        // SAFETY: the bytes are copied.
+        let record = Owned::new(api, unsafe {
+            (api.data)(null(), format.record.as_ptr(), format.record.len() as isize)
+        })?;
+        let atoms = dictionary(api, &[name.object], &[record.object])?;
+        let matrix = format
+            .matrix
+            .map(|m: Matrix| api.matrices[m as usize] as Ref);
+        let keys = [api.atoms_key as Ref, api.matrix_key as Ref];
+        let values = [atoms.object, matrix.unwrap_or(null())];
+        let known = 1 + usize::from(matrix.is_some());
+        let more = dictionary(api, &keys[..known], &values[..known])?;
+        let mut description = null();
+        // SAFETY: the dictionary is alive; the result is a new reference.
+        let status = unsafe {
+            (api.describe)(
+                null(),
+                code(codec),
+                format.width as i32,
+                format.height as i32,
+                more.object,
+                &mut description,
+            )
+        };
+        let description = Owned::new(api, description)?;
+        (status == 0).then_some(description)
+    }
+
+    /// A decompression session of pictures of one format.
+    struct Session {
         api: &'static Api,
         session: Owned,
         description: Owned,
     }
 
+    /// Decodes the pictures of one track.
+    pub struct Decoder {
+        api: &'static Api,
+        /// `None` for H.264, whose format never changes.
+        codec: Option<Codec>,
+        size: (u32, u32),
+        session: Option<Session>,
+        format: Option<Format>,
+        stuck: bool,
+    }
+
     impl Decoder {
-        /// For a track with these parameter sets, whose samples have NAL units
-        /// with a length of `length` bytes in front. The pictures are given out
-        /// at `width` by `height`.
-        pub fn open(
-            sps: &[&[u8]],
-            pps: &[&[u8]],
-            length: u8,
-            width: u32,
-            height: u32,
-        ) -> Option<Decoder> {
-            if !super::fits(width, height)
-                || sps.is_empty()
-                || pps.is_empty()
-                || !matches!(length, 1 | 2 | 4)
-            {
+        /// For a track that is coded like this. The pictures are given out at
+        /// `width` by `height`, whatever size they have in the file.
+        pub fn open(coding: &Coding, width: u32, height: u32) -> Option<Decoder> {
+            if !super::fits(width, height) {
                 return None;
             }
             let api = api()?;
-            let sets: Vec<&[u8]> = sps.iter().chain(pps).copied().take(32).collect();
-            let pointers: Vec<*const u8> = sets.iter().map(|s| s.as_ptr()).collect();
-            let sizes: Vec<usize> = sets.iter().map(|s| s.len()).collect();
-            let mut description = null();
-            // SAFETY: both arrays have as many entries as told, each pointer
-            // with its size; the result is a new reference.
-            let status = unsafe {
-                (api.description)(
-                    null(),
-                    sets.len(),
-                    pointers.as_ptr(),
-                    sizes.as_ptr(),
-                    length.into(),
-                    &mut description,
-                )
+            let mut this = Decoder {
+                api,
+                codec: None,
+                size: (width, height),
+                session: None,
+                format: None,
+                stuck: false,
             };
-            let description = Owned::new(api, description)?;
-            if status != 0 {
-                return None;
+            match coding {
+                Coding::Avc { length, sps, pps } => {
+                    let description = describe_avc(api, sps, pps, *length)?;
+                    this.session = Some(Session::open(api, description, this.size)?);
+                }
+                Coding::Vp9 => this.codec = Some(Codec::Vp9),
+                Coding::Av1(record) => {
+                    this.codec = Some(Codec::Av1);
+                    if !decodes(Codec::Av1) {
+                        return None;
+                    }
+                    this.follow(coding::av1(record.get(4..).unwrap_or_default()));
+                }
             }
+            let known = this.codec.is_none_or(decodes);
+            (known && !this.stuck).then_some(this)
+        }
+
+        /// Whether nothing more will come: the system does not take pictures of
+        /// this kind or size.
+        pub fn is_stuck(&self) -> bool {
+            self.stuck
+        }
+
+        /// Begins anew if the format is another one.
+        fn follow(&mut self, told: Told) {
+            let format = match told {
+                Told::Nothing => return,
+                Told::New(format) => Some(format),
+                Told::Unfit => None,
+            };
+            if format.is_some() && format == self.format {
+                return;
+            }
+            // The old one goes first: the hardware is not for many.
+            self.session = None;
+            self.session = self.codec.zip(format.as_ref()).and_then(|(codec, format)| {
+                Session::open(self.api, describe(self.api, codec, format)?, self.size)
+            });
+            self.format = format;
+            self.stuck = self.session.is_none();
+        }
+
+        /// The picture of one sample, `None` if it is damaged.
+        pub fn decode(&mut self, sample: &[u8]) -> Option<Picture> {
+            match self.codec {
+                None => {}
+                Some(Codec::Vp9) => self.follow(coding::vp9(sample)),
+                Some(Codec::Av1) => self.follow(coding::av1(sample)),
+            }
+            self.session.as_mut()?.decode(sample)
+        }
+    }
+
+    impl Session {
+        fn open(
+            api: &'static Api,
+            description: Owned,
+            (width, height): (u32, u32),
+        ) -> Option<Session> {
             let number = |value: i32| {
                 // SAFETY: 3 is `kCFNumberSInt32Type`, the type of `value`.
                 Owned::new(api, unsafe {
@@ -321,18 +521,7 @@ mod mac {
                 api.height_key as Ref,
             ];
             let values = [format.object, w.object, h.object];
-            // SAFETY: three keys and three objects; the callbacks are those of
-            // the system for them.
-            let wanted = Owned::new(api, unsafe {
-                (api.dictionary)(
-                    null(),
-                    keys.as_ptr(),
-                    values.as_ptr(),
-                    3,
-                    api.key_callbacks as Ref,
-                    api.value_callbacks as Ref,
-                )
-            })?;
+            let wanted = dictionary(api, &keys, &values)?;
             let callback = Callback {
                 call: output,
                 data: null_mut(),
@@ -350,7 +539,7 @@ mod mac {
                 )
             };
             let session = Owned::new(api, session)?;
-            (status == 0).then_some(Decoder {
+            (status == 0).then_some(Session {
                 api,
                 session,
                 description,
@@ -358,7 +547,7 @@ mod mac {
         }
 
         /// The picture of one sample, `None` if it is damaged.
-        pub fn decode(&mut self, sample: &[u8]) -> Option<Picture> {
+        fn decode(&mut self, sample: &[u8]) -> Option<Picture> {
             let api = self.api;
             let len = sample.len();
             if len == 0 {
@@ -422,7 +611,7 @@ mod mac {
         }
     }
 
-    impl Drop for Decoder {
+    impl Drop for Session {
         fn drop(&mut self) {
             // SAFETY: the session is open; it is released after this.
             unsafe { (self.api.invalidate)(self.session.object) };

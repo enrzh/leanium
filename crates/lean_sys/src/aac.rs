@@ -1,5 +1,6 @@
-//! AAC, packet by packet, through AudioToolbox on macOS: for sound that does
-//! not come as a file, as in Media Source Extensions. As in
+//! AAC, Opus and Vorbis, packet by packet, through AudioToolbox on macOS: for
+//! sound that does not come as a file that the system reads, as in Media Source
+//! Extensions and in WebM. As in
 //! [`audio`](crate::audio), the framework is opened when it is first asked for.
 //! Elsewhere nothing can be opened.
 //!
@@ -13,12 +14,58 @@ pub use mac::Decoder;
 #[cfg(not(target_os = "macos"))]
 pub use none::Decoder;
 
-/// The longest description that is looked at.
-pub const MAX_CONFIG: usize = 64;
-/// A packet has at most 6144 bits for each of its channels.
-pub const MAX_PACKET: usize = 8192;
+/// The longest description of AAC that is looked at.
+const MAX_AAC: usize = 64;
+/// The longest description of all: that of Vorbis has tables.
+pub const MAX_CONFIG: usize = 64 << 10;
+/// The longest packet. One of AAC has at most 6144 bits for each of its
+/// channels, and usual ones of the others have less.
+pub const MAX_PACKET: usize = 64 << 10;
+/// The most frames that a packet gives: two blocks of Vorbis of the largest
+/// kind, or 120 ms of Opus.
+pub const MAX_FRAMES: usize = 8192;
 
-/// The kinds of AAC that are decoded.
+/// The codecs, as they are named between processes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Codec {
+    /// By an `AudioSpecificConfig`.
+    Aac = 0,
+    /// By an `OpusHead` (RFC 7845, 5.1).
+    Opus = 1,
+    /// By its three headers, as Matroska keeps them.
+    Vorbis = 2,
+}
+
+impl Codec {
+    /// By its number.
+    pub fn of(number: u8) -> Option<Codec> {
+        [Codec::Aac, Codec::Opus, Codec::Vorbis]
+            .into_iter()
+            .find(|c| *c as u8 == number)
+    }
+}
+
+/// Whether the system decodes Vorbis. No header says since when: it was tried on
+/// macOS 27.2, and does so from 27 on. Read from a file, as a page in its fence
+/// cannot ask the sound service.
+pub fn decodes_vorbis() -> bool {
+    static KNOWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KNOWN.get_or_init(|| {
+        let told = "/System/Library/CoreServices/SystemVersion.plist";
+        cfg!(target_os = "macos")
+            && std::fs::read_to_string(told).is_ok_and(|t| major(&t).is_some_and(|v| v >= 27))
+    })
+}
+
+/// The first number of the version of the system.
+fn major(plist: &str) -> Option<u32> {
+    let (_, rest) = plist.split_once("<key>ProductVersion</key>")?;
+    let (_, rest) = rest.split_once("<string>")?;
+    rest.split(['.', '<']).next()?.trim().parse().ok()
+}
+
+/// The kinds that are decoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     /// Low complexity.
@@ -27,9 +74,12 @@ enum Kind {
     He,
     /// And with parametric stereo.
     HeV2,
+    Opus,
+    Vorbis,
 }
 
-/// An `AudioSpecificConfig` (ISO/IEC 14496-3, 1.6.2.1).
+/// What a page says about its sound: for AAC an `AudioSpecificConfig` (ISO/IEC
+/// 14496-3, 1.6.2.1), see [`Codec`] for the others.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     kind: Kind,
@@ -41,13 +91,13 @@ pub struct Config {
 }
 
 /// Reads bits, highest first.
-struct Bits<'a> {
-    data: &'a [u8],
-    at: usize,
+pub(crate) struct Bits<'a> {
+    pub data: &'a [u8],
+    pub at: usize,
 }
 
 impl Bits<'_> {
-    fn take(&mut self, n: usize) -> Option<u32> {
+    pub fn take(&mut self, n: usize) -> Option<u32> {
         let mut out = 0;
         for _ in 0..n {
             let byte = self.data.get(self.at / 8)?;
@@ -77,9 +127,80 @@ impl Bits<'_> {
 }
 
 impl Config {
-    /// `None` for what is damaged or no AAC that is decoded here.
+    /// The description of a sound of this codec, `None` for what is damaged or
+    /// not decoded here.
+    pub fn of(codec: Codec, raw: &[u8]) -> Option<Config> {
+        match codec {
+            Codec::Aac => Config::parse(raw),
+            Codec::Opus => Config::opus(raw),
+            Codec::Vorbis => Config::vorbis(raw),
+        }
+    }
+
+    /// Of Opus, which always gives 48000 frames in a second.
+    fn opus(raw: &[u8]) -> Option<Config> {
+        let channels = u32::from(*raw.get(9)?);
+        let mapped = 21 + channels as usize;
+        let len = match (raw.get(18)?, channels) {
+            (0, 1 | 2) => 19,
+            (1, 1..=8) => mapped,
+            _ => return None,
+        };
+        if !raw.starts_with(b"OpusHead") || *raw.get(8)? > 15 {
+            return None;
+        }
+        Some(Config {
+            kind: Kind::Opus,
+            rate: 48000,
+            channels,
+            raw: raw.get(..len)?.to_vec(),
+        })
+    }
+
+    /// Of Vorbis: the number of headers less one, the lengths of the first two,
+    /// and all three.
+    fn vorbis(raw: &[u8]) -> Option<Config> {
+        if raw.len() > MAX_CONFIG || *raw.first()? != 2 {
+            return None;
+        }
+        let mut at = 1;
+        let mut lengths = [0; 2];
+        for length in &mut lengths {
+            loop {
+                let byte = *raw.get(at)?;
+                at += 1;
+                *length += usize::from(byte);
+                if byte != 255 {
+                    break;
+                }
+            }
+        }
+        let first = raw.get(at..at.checked_add(lengths[0])?)?;
+        let third = raw.get(at.checked_add(lengths[0])?.checked_add(lengths[1])?..)?;
+        if first.len() != 30 || !first.starts_with(b"\x01vorbis\0\0\0\0") {
+            return None;
+        }
+        let channels = u32::from(*first.get(11)?);
+        let rate = u32::from_le_bytes(first.get(12..16)?.try_into().ok()?);
+        let blocks = *first.get(28)?;
+        let (short, long) = (blocks & 15, blocks >> 4);
+        let good = (1..=8).contains(&channels)
+            && (6000..=192_000).contains(&rate)
+            && 6 <= short
+            && short <= long
+            && long <= 13
+            && third.starts_with(b"\x05vorbis");
+        good.then(|| Config {
+            kind: Kind::Vorbis,
+            rate,
+            channels,
+            raw: raw.to_vec(),
+        })
+    }
+
+    /// Of AAC: `None` for what is damaged or no AAC that is decoded here.
     pub fn parse(raw: &[u8]) -> Option<Config> {
-        if raw.len() > MAX_CONFIG {
+        if raw.len() > MAX_AAC {
             return None;
         }
         let mut bits = Bits { data: raw, at: 0 };
@@ -129,6 +250,15 @@ impl Config {
         &self.raw
     }
 
+    /// Which codec it is of.
+    pub fn codec(&self) -> Codec {
+        match self.kind {
+            Kind::Opus => Codec::Opus,
+            Kind::Vorbis => Codec::Vorbis,
+            _ => Codec::Aac,
+        }
+    }
+
     /// Samples per second.
     pub fn rate(&self) -> u32 {
         self.rate
@@ -147,11 +277,15 @@ impl Config {
         }
     }
 
-    /// Frames of a packet.
-    pub fn frames(&self) -> usize {
+    /// Frames that a packet gives, by the packet itself; `None` for Vorbis,
+    /// where they depend on the one before.
+    pub fn frames(&self, packet: &[u8]) -> Option<usize> {
         match self.kind {
-            Kind::Lc => 1024,
-            _ => 2048,
+            Kind::Lc => Some(1024),
+            Kind::He | Kind::HeV2 => Some(2048),
+            // For damage what most of them have.
+            Kind::Opus => Some(opus_frames(packet).unwrap_or(960)),
+            Kind::Vorbis => None,
         }
     }
 
@@ -159,7 +293,10 @@ impl Config {
     /// the form in which the system wants it.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn cookie(&self) -> Vec<u8> {
-        // At most MAX_CONFIG bytes, so every length fits in seven bits.
+        if self.codec() != Codec::Aac {
+            return self.raw.clone();
+        }
+        // At most MAX_AAC bytes, so every length fits in seven bits.
         let n = self.raw.len() as u8;
         let mut out = vec![3, 3 + 2 + 13 + 2 + n + 3, 0, 0, 0];
         // MPEG-4 audio, an audio stream; no sizes and rates are told.
@@ -172,21 +309,52 @@ impl Config {
     }
 }
 
-/// Brings `channels` of `from`, in the order of AAC (centre, left, right, left
-/// and right behind, ...), to one or two in `to`.
+/// Frames of a packet of Opus, by its first two bytes (RFC 6716, 3.1).
+fn opus_frames(packet: &[u8]) -> Option<usize> {
+    let first = *packet.first()?;
+    let each = match first >> 3 {
+        n @ 0..=11 => [480, 960, 1920, 2880][usize::from(n & 3)],
+        n @ 12..=15 => [480, 960][usize::from(n & 1)],
+        n => 120 << (n & 3),
+    };
+    let count = match first & 3 {
+        0 => 1,
+        1 | 2 => 2,
+        _ => usize::from(packet.get(1)? & 63),
+    };
+    (1..=5760).contains(&(each * count)).then_some(each * count)
+}
+
+/// Where the left, right, centre, left rear and right rear channel are, if there
+/// are any.
+type Places = [Option<usize>; 5];
+
+/// The order of AAC: centre, left, right, left and right behind, ...; and of the
+/// other two: left, centre, right, left and right behind, ...
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn mix(from: &[i16], channels: usize, to: &mut Vec<i16>) {
+fn places(kind: Kind, channels: usize) -> Places {
+    let behind = |at| (channels >= 5).then_some(at);
+    match (kind, channels) {
+        (Kind::Opus | Kind::Vorbis, 4) => [Some(0), Some(1), None, Some(2), Some(3)],
+        (Kind::Opus | Kind::Vorbis, _) => [Some(0), Some(2), Some(1), behind(3), behind(4)],
+        _ => [Some(1), Some(2), Some(0), behind(3), behind(4)],
+    }
+}
+
+/// Brings `channels` of `from` to one or two in `to`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn mix(from: &[i16], channels: usize, places: Places, to: &mut Vec<i16>) {
     if channels <= 2 {
         return to.extend_from_slice(from);
     }
+    let [left, right, centre, left_rear, right_rear] = places;
     for frame in from.chunks_exact(channels) {
-        let at = |i: usize| frame.get(i).map_or(0.0, |&s| f32::from(s));
-        let side = |front: usize, back: usize| {
-            let behind = if channels >= 5 { at(back) } else { 0.0 };
+        let at = |i: Option<usize>| i.and_then(|i| frame.get(i)).map_or(0.0, |&s| f32::from(s));
+        let side = |front, behind| {
             // Together never more than the loudest one could be.
-            ((at(front) + 0.707 * at(0) + 0.707 * behind) / 2.414) as i16
+            ((at(front) + 0.707 * at(centre) + 0.707 * at(behind)) / 2.414) as i16
         };
-        to.extend([side(1, 3), side(2, 4)]);
+        to.extend([side(left, left_rear), side(right, right_rear)]);
     }
 }
 
@@ -219,7 +387,7 @@ mod mac {
     use std::ptr::{null, null_mut};
     use std::sync::OnceLock;
 
-    use super::{Config, Kind, MAX_PACKET};
+    use super::{Config, Kind, MAX_FRAMES, MAX_PACKET};
 
     type Status = i32;
     type Handle = *mut c_void;
@@ -394,8 +562,16 @@ mod mac {
                     Kind::Lc => code(b"aac "),
                     Kind::He => code(b"aach"),
                     Kind::HeV2 => code(b"aacp"),
+                    Kind::Opus => code(b"opus"),
+                    Kind::Vorbis => code(b"vorb"),
                 },
-                frames_per_packet: config.frames() as u32,
+                // Told only if all have the same: then the system refuses
+                // others.
+                frames_per_packet: match config.kind {
+                    Kind::Lc => 1024,
+                    Kind::He | Kind::HeV2 => 2048,
+                    Kind::Opus | Kind::Vorbis => 0,
+                },
                 channels,
                 ..Format::default()
             };
@@ -417,13 +593,18 @@ mod mac {
             if status != 0 || converter.is_null() {
                 return None;
             }
+            let most = match config.kind {
+                Kind::Vorbis => MAX_FRAMES,
+                Kind::Opus => 5760,
+                _ => 2048,
+            };
             // From here on `drop` disposes of it.
             let this = Decoder {
                 api,
                 converter,
                 config: config.clone(),
                 packets: Default::default(),
-                scratch: vec![0; config.frames() * 2 * channels as usize],
+                scratch: vec![0; 2 * MAX_FRAMES.min(most) * channels as usize],
             };
             let cookie = config.cookie();
             // SAFETY: the property is the bytes of `cookie`, which are copied.
@@ -438,9 +619,10 @@ mod mac {
             (status == 0).then_some(this)
         }
 
-        /// Adds the samples of the next packet to `out`: always as many as a
-        /// packet has, so that times stay right. What is missing, as at the
-        /// beginning or for damage, is silence. `false` if it is damaged.
+        /// Adds the samples of the next packet to `out`: always as many as
+        /// [`Config::frames`] says, so that times stay right. What is missing,
+        /// as at the beginning or for damage, is silence. `false` if it is
+        /// damaged.
         pub fn decode(&mut self, packet: &[u8], out: &mut Vec<i16>) -> bool {
             let channels = self.config.inner_channels();
             let mut frames = 0u32;
@@ -490,14 +672,22 @@ mod mac {
                     frames = 0;
                 }
             }
-            let whole = self.config.frames();
+            let frames = frames as usize;
+            let whole = self.config.frames(packet).unwrap_or(frames);
             // More than one packet would come only of a wrong description.
-            let have = (frames as usize).min(whole);
+            let have = frames.min(whole).min(MAX_FRAMES);
+            let whole = whole.min(MAX_FRAMES);
             let silent = (whole - have) * self.config.channels() as usize;
             out.resize(out.len() + silent, 0);
             let used = have * channels as usize;
             let made = self.scratch.get(..used).unwrap_or_default();
-            super::mix(made, channels as usize, out);
+            let channels = channels as usize;
+            super::mix(
+                made,
+                channels,
+                super::places(self.config.kind, channels),
+                out,
+            );
             good
         }
     }
@@ -581,14 +771,67 @@ mod tests {
     #[test]
     fn six_channels_become_two() {
         let mut out = Vec::new();
-        mix(&[i16::MAX; 6], 6, &mut out);
+        mix(&[i16::MAX; 6], 6, places(Kind::Lc, 6), &mut out);
         assert!(
             out.len() == 2 && out[0] > 32_000 && out[0] == out[1],
             "{out:?}"
         );
         out.clear();
-        mix(&[1, 2, 3], 1, &mut out);
+        mix(&[1, 2, 3], 1, places(Kind::Lc, 1), &mut out);
         assert_eq!(out, [1, 2, 3]);
+        // Left alone, in the order of Opus and in that of AAC.
+        for (kind, frame) in [(Kind::Opus, [2414, 0, 0]), (Kind::Lc, [0, 2414, 0])] {
+            out.clear();
+            mix(&frame, 3, places(kind, 3), &mut out);
+            assert!(out[0].abs_diff(1000) < 2 && out[1] == 0, "{out:?}");
+        }
+    }
+
+    #[test]
+    fn opus_and_vorbis() {
+        let head = b"OpusHead\x01\x02\x38\x01\x80\xbb\0\0\0\0\0";
+        let config = Config::of(Codec::Opus, head).unwrap();
+        assert_eq!((config.rate(), config.channels()), (48000, 2));
+        assert_eq!(config.codec(), Codec::Opus);
+        assert_eq!(config.cookie(), head);
+        for i in 0..head.len() {
+            assert!(Config::of(Codec::Opus, &head[..i]).is_none());
+            for flip in 0..=255 {
+                let mut bad = head.to_vec();
+                bad[i] ^= flip;
+                Config::of(Codec::Opus, &bad);
+            }
+        }
+        // 20 ms, twice 20 ms, 3 of 2.5 ms, and damage.
+        let frames = |packet: &[u8]| config.frames(packet).unwrap();
+        assert_eq!(frames(&[0x78]), 960);
+        assert_eq!(frames(&[0x79]), 1920);
+        assert_eq!(frames(&[0xe3, 3]), 360);
+        assert_eq!((frames(&[]), frames(&[0x1b, 63])), (960, 960));
+
+        let mut vorbis = vec![2, 30, 8];
+        vorbis.extend(b"\x01vorbis\0\0\0\0\x02\x44\xac\0\0");
+        vorbis.extend([0; 12]);
+        vorbis.extend([0xb8, 1]);
+        vorbis.extend(b"\x03vorbis\0\x05vorbis and tables");
+        let config = Config::of(Codec::Vorbis, &vorbis).unwrap();
+        assert_eq!((config.rate(), config.channels()), (44100, 2));
+        assert_eq!(config.frames(&[0]), None);
+        for i in 0..vorbis.len() {
+            Config::of(Codec::Vorbis, &vorbis[..i]);
+            for flip in 0..=255 {
+                let mut bad = vorbis.clone();
+                bad[i] ^= flip;
+                Config::of(Codec::Vorbis, &bad);
+            }
+        }
+    }
+
+    #[test]
+    fn the_version_of_the_system() {
+        let plist = "<key>ProductVersion</key>\n\t<string>27.2.1</string>";
+        assert_eq!(major(plist), Some(27));
+        assert_eq!(major("<key>ProductVersion</key>"), None);
     }
 
     #[test]
