@@ -110,6 +110,7 @@ mod svg_work;
 mod tilestore;
 mod vp8;
 mod webfont;
+pub mod webgl;
 
 pub use display_list::{
     background_tiling, linear_gradient_line, radial_gradient_radii, Backdrop, BackgroundRepeat,

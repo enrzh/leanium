@@ -119,6 +119,12 @@ impl CanvasStore {
             .is_some_and(|r| r.1)
     }
 
+    /// See [`CanvasSurface::replace`]. Returns false like [`draw`](Self::draw).
+    pub fn replace(&mut self, id: u32, area: [u32; 4], pixels: &[u8], ready: bool) -> bool {
+        self.with(id, 0, |s| s.replace(area, pixels, ready))
+            .is_some_and(|r| r.1)
+    }
+
     /// See [`CanvasSurface::encode`].
     pub fn encode(
         &mut self,
