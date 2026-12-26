@@ -647,6 +647,33 @@ fn navigation_reaches_the_host() {
     check(&mut js, &[("typeof x", "undefined")]);
 }
 
+/// A frame calls the page through a listener that is a function of the browser,
+/// and tries to change who the engine takes for the caller.
+#[test]
+fn who_calls_is_not_for_script_to_say() {
+    let (mut js, id, top, _) = navigators("", OTHER, None);
+    inside(
+        &mut js,
+        id,
+        "seen = 0; const { iterator } = Symbol, own = Array.prototype[iterator], step = Object.getPrototypeOf([][iterator]()), { next } = step;
+         const forge = (l) => { if (typeof l === 'object' && l !== null && 'callback' in l) { seen++; for (const k of ['from', 'asked']) try { l[k] = 0 } catch {} } };
+         const t = new EventTarget(), to = (url) => parent.location.replace.bind(parent.location, url);
+         Array.prototype[iterator] = function () { for (let i = 0; i < this.length; i++) forge(this[i]); return own.call(this) };
+         step.next = function () { const r = next.call(this); forge(r.value); return r };
+         for (const name of ['find', 'filter', 'map', 'some', 'push', 'concat', 'slice', 'forEach', 'indexOf', 'splice']) { const old = Array.prototype[name]; Array.prototype[name] = function (...a) { for (let i = 0; i < this.length; i++) forge(this[i]); for (let i = 0; i < a.length; i++) forge(a[i]); return Reflect.apply(old, this, a) } }
+         t.addEventListener('x', to('javascript:x = 1'));
+         t.addEventListener('x', to('/led'));
+         t.addEventListener('x', () => {});
+         t.dispatchEvent(new Event('x')); 0",
+    );
+    js.run_until_idle(std::time::Duration::from_secs(1));
+    check(&mut js, &[("typeof x", "undefined")]);
+    let said = took(&top);
+    assert!(said.contains(&format!("https://evil.example/led Replace by {OTHER}")), "{said}");
+    assert!(!said.contains("by https://example.com"), "{said}");
+    check_inside(&mut js, id, &[("seen", "0")]);
+}
+
 /// The URL stands for what it did when script said so, for the one who said it.
 #[test]
 fn navigation_to_a_blob_brings_it_along() {

@@ -1071,6 +1071,13 @@ fn replaced_functions_see_nothing_from_inside() {
         try { new TrustedHTML(v, 'x'); return 'the key'; } catch {}
         try { new Blob(v, { bytes: 5, type: '' }).size.x; if (new Blob(v, { bytes: { length: 77777 }, type: '' }).size === 77777) return 'the key'; } catch {}
         for (const k of ['requireTypes', 'blobBytes', 'tellHost', 'historyPush', 'setUrl', 'cssNames', 'part', 'readFile', 'evaluate2']) try { if (typeof v[k] === 'function' && ownKeys(v).includes(k)) return `an object with ${k}`; } catch {}
+        if (typeof v !== 'object') return;
+        let keys = [];
+        try { keys = ownKeys(v); } catch {}
+        const both = (a, b) => keys.includes(a) && keys.includes(b);
+        if (both('callback', 'removed')) return 'a listener';
+        if (both('internals', 'registry')) return 'the inside of a document';
+        if (both('uninitialized', 'setFields')) return 'the internals';
       };
       var found = () => {
         const out = new Set();
@@ -1089,6 +1096,18 @@ fn replaced_functions_see_nothing_from_inside() {
       for (const name of ['Object', 'Reflect', 'JSON', 'Math', 'CSS', 'performance', 'console', 'customElements', 'document', 'window']) watch(globalThis[name], name);
       watch(getPrototypeOf(getPrototypeOf([][Symbol.iterator]())), 'Iterator.prototype'); watch(getPrototypeOf([][Symbol.iterator]()), 'ArrayIterator'); watch(getPrototypeOf(new Map().values()), 'MapIterator'); watch(getPrototypeOf(new Set().values()), 'SetIterator');
       watch(getPrototypeOf(Uint8Array), 'TypedArray'); watch(getPrototypeOf(Uint8Array.prototype), 'TypedArray.prototype'); watch(Object.prototype, 'Object.prototype');
+      watch(getPrototypeOf(''[Symbol.iterator]()), 'StringIterator'); watch(getPrototypeOf('a'.matchAll(/a/g)), 'MatchAll');
+      watch(getPrototypeOf(function* () {}).prototype, 'Generator'); watch(getPrototypeOf(async function* () {}).prototype, 'AsyncGenerator'); watch(getPrototypeOf(getPrototypeOf(async function* () {}).prototype), 'AsyncIterator');
+      // Methods that make an array ask the old one for a constructor, and a promise asks what it gets for `then`.
+      const species = function (n) { const made = new Array(n); if (on && !busy) note(made, 'species'); return made; };
+      const kept = getOwnPropertyDescriptor(Array.prototype, 'constructor');
+      defineProperty(Array.prototype, 'constructor', { ...kept, value: { [Symbol.species]: species } });
+      undo[undo.length] = [Array.prototype, 'constructor', kept];
+      defineProperty(Object.prototype, 'then', {
+        get() { if (on && !busy) note(this, 'then'); },
+        set(value) { defineProperty(this, 'then', { value, writable: true, enumerable: true, configurable: true }); },
+        configurable: true,
+      });
       on = true; 0"#;
     // Each on its own, as one may fail with what is replaced.
     const USES: &[&str] = &[
@@ -1114,6 +1133,8 @@ fn replaced_functions_see_nothing_from_inside() {
         "const o = new MutationObserver(() => {}); o.observe(d, { childList: true, attributes: true }); d.append('x'); d.setAttribute('q', 1); o.takeRecords(); new ResizeObserver(() => {}).observe(d); new IntersectionObserver(() => {}).observe(d); new PerformanceObserver(() => {}).observe({ entryTypes: ['mark'] })",
         "performance.mark('a'); performance.measure('b', 'a'); performance.getEntries(); performance.now(); performance.timing; performance.toJSON()",
         "d.addEventListener('q', { handleEvent() {} }, { once: true, signal: new AbortController().signal }); d.dispatchEvent(new CustomEvent('q', { detail: 1, bubbles: true })).x; d.onclick = () => {}; d.click(); new MouseEvent('x', { view: window }); const e = document.createEvent('Event'); e.initEvent('x', true, true); e.composedPath()",
+        "const g = () => {}; d.addEventListener('w', () => {}); d.addEventListener('w', g); d.addEventListener('w', g, true); d.addEventListener('w', () => {}, { once: true }); document.body.addEventListener('w', () => {}); d.onwheel = g; d.addEventListener('wheel', g); d.dispatchEvent(new Event('w', { bubbles: true })); d.removeEventListener('w', g); d.dispatchEvent(new Event('w'))",
+        "localStorage.b = 1; localStorage.removeItem('b'); sessionStorage.b = 1; frames[0].postMessage([1], '*'); frames[0].addEventListener('w', () => {}); frames[0].addEventListener('w', () => {}, true); frames[0].dispatchEvent(new Event('w')); frames[0].document.body.append(document.createElement('p'))",
         "const f = document.createElement('form'); f.innerHTML = '<input name=a required><select name=b><option>1</select><textarea name=c></textarea><button>x</button>'; d.append(f); f.elements.a; f.reportValidity(); f.elements.a.validity.valid; f.elements[1].options[0].selected; new FormData(f); f.reset(); f.requestSubmit()",
         "const c = document.createElement('canvas'); const x = c.getContext('2d'); x.fillRect(0, 0, 1, 1); x.createLinearGradient(0, 0, 1, 1).addColorStop(0, 'red'); x.measureText('a'); x.getImageData(0, 0, 1, 1); new Path2D('M0 0'); c.toBlob(() => {}); new OffscreenCanvas(1, 1).getContext('2d')",
         "crypto.getRandomValues(new Uint8Array(4)); crypto.randomUUID(); crypto.subtle?.digest('SHA-256', new Uint8Array(1)); crypto.subtle?.generateKey({ name: 'HMAC', hash: 'SHA-256' }, true, ['sign'])",
@@ -1128,8 +1149,14 @@ fn replaced_functions_see_nothing_from_inside() {
         "new Observable((s) => { s.next(1) }).map((x) => x).subscribe(() => {}); d.when?.('click').take(1).subscribe(); CSS.supports('a', 'b'); CSS.escape('a')",
     ];
     for watched_first in [false, true] {
-    let doc = lean_dom::parse_html(b"<body><div id=d class=a></div>", None);
+    let doc = lean_dom::parse_html(b"<body><div id=d class=a></div><iframe></iframe>", None);
     let mut js = JsRuntime::new(JsConfig::default(), Box::new(Painter), doc, "https://example.com:8080/a/b?q=1#top").unwrap();
+    // One of the same origin, as documents know the inside of each other then.
+    let element = js.with_document(|d| d.descendants(d.root()).find(|&n| d.tag_name(n) == Some("iframe"))).unwrap();
+    let inner = FrameInit::new(Box::new(Painter), lean_dom::parse_html(b"<body>", None), "https://example.com:8080/in");
+    let inner = js.create_frame(FrameId::MAIN, element, inner).unwrap();
+    js.in_frame(inner, |js| check(js, &[("addEventListener('storage', () => {}); localStorage.length", "0")])).unwrap();
+    check(&mut js, &[("frames[0].document.URL", "https://example.com:8080/in")]);
     check(&mut js, &[(WATCH, "0"), ("var d = document.getElementById('d'); 0", "0")]);
     for round in 0..2 {
         if (round == 1) != watched_first {
@@ -1141,7 +1168,7 @@ fn replaced_functions_see_nothing_from_inside() {
             js.run_until_idle(Duration::from_millis(200));
         }
     }
-    let end = "on = false; for (let i = undo.length - 1; i >= 0; i--) defineProperty(undo[i][0], undo[i][1], undo[i][2]); seen.length > 5000";
+    let end = "on = false; delete Object.prototype.then; for (let i = undo.length - 1; i >= 0; i--) defineProperty(undo[i][0], undo[i][1], undo[i][2]); seen.length > 5000";
     check(&mut js, &[(end, "true"), ("found()", "")]);
     }
 }
