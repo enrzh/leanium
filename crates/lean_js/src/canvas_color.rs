@@ -46,7 +46,7 @@ pub(crate) fn parse(text: &str) -> Option<Rgba> {
         return Some([0.0; 4]);
     }
     if let Some((name, rest)) = text.split_once('(') {
-        return function(name, rest.strip_suffix(')')?);
+        return function(name, rest.strip_suffix(')')?, false);
     }
     let mut words = NAMES.split_ascii_whitespace();
     while let (Some(name), Some(value)) = (words.next(), words.next()) {
@@ -135,7 +135,7 @@ fn number(text: &str) -> Option<f64> {
     text.parse().ok().filter(|v: &f64| plain && v.is_finite())
 }
 
-fn function(name: &str, inner: &str) -> Option<Rgba> {
+fn function(name: &str, inner: &str, keep_p3: bool) -> Option<Rgba> {
     let spaced = inner.replace(',', " , ").replace('/', " / ");
     let mut words: Vec<&str> = spaced.split_ascii_whitespace().collect();
     let space = if name == "color" {
@@ -209,6 +209,10 @@ fn function(name: &str, inner: &str) -> Option<Rgba> {
             match space? {
                 "srgb" => v,
                 "srgb-linear" => v.map(encode),
+                "display-p3" if keep_p3 => {
+                    let [r, g, b] = v.map(|x| x as f32);
+                    return Some([r, g, b, alpha.clamp(0.0, 1.0) as f32]);
+                }
                 "display-p3" => from_p3(v.map(decode)),
                 _ => return None,
             }
@@ -312,6 +316,53 @@ fn from_p3(v: [f64; 3]) -> [f64; 3] {
         v,
     )
     .map(encode)
+}
+
+// Keep native P3 coordinates, including values outside the sRGB gamut.
+fn input_p3(text: &str) -> Option<Rgba> {
+    if text.len() > 200 {
+        return None;
+    }
+    let lower = text.trim_ascii().to_ascii_lowercase();
+    let inner = lower.strip_prefix("color(")?.strip_suffix(')')?;
+    if inner.split_ascii_whitespace().next()? != "display-p3" {
+        return None;
+    }
+    function("color", inner, true)
+}
+
+/// Serialize a color control, with optional transparency and Display P3.
+pub(crate) fn input_color(text: &str, alpha: bool, p3: bool) -> String {
+    let direct = if p3 { input_p3(text) } else { None };
+    let [r, g, b, a] = direct.or_else(|| parse(text)).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+    if !alpha && !p3 {
+        return show([r, g, b, 1.0]);
+    }
+    let rgb = [r, g, b].map(f64::from);
+    let channels = if p3 && direct.is_none() {
+        times(
+            [
+                [0.822_461_97, 0.177_538_03, 0.0],
+                [0.033_194_2, 0.966_805_8, 0.0],
+                [0.017_082_63, 0.072_397_44, 0.910_519_93],
+            ],
+            rgb.map(decode),
+        )
+        .map(encode)
+    } else if p3 {
+        rgb
+    } else {
+        rgb.map(|v| (v * 255.0).round() / 255.0)
+    };
+    let space = if p3 { "display-p3" } else { "srgb" };
+    let [r, g, b] = channels.map(|v| if v.is_finite() { v as f32 } else { 0.0 });
+    let opacity = if alpha && a < 1.0 {
+        let a = if p3 { a } else { (a * 255.0).round() / 255.0 };
+        format!(" / {a}")
+    } else {
+        String::new()
+    };
+    format!("color({space} {r} {g} {b}{opacity})")
 }
 
 /// As the getters of canvas styles return it.

@@ -1413,7 +1413,7 @@ impl<'a> Builder<'a> {
             a::TEXTAREA => {
                 // Not what is in elements inside, which only scripts put there.
                 let doc = self.doc;
-                let text: String = doc.children(node).filter_map(|n| doc.text(n)).collect();
+                let text = doc.textarea_value(node);
                 let (text, gray) = match text.is_empty() {
                     true => (attr(a::PLACEHOLDER).unwrap_or("").to_owned(), true),
                     false => (text, false),

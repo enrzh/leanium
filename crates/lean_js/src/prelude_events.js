@@ -277,12 +277,17 @@
 
     // A button for another element: does what it says.
     const activateButton = (button) => {
-      if (button.disabled || !/^(button|input)$/.test(button.localName)) return false;
+      if (!(button instanceof HTMLElement)) return false;
+      const name = apply(localNameOf, button, []);
+      if (name !== 'button' && name !== 'input') return false;
+      if (ownAttr(button, 'popovertarget') === null && ownAttr(button, 'commandfor') === null) return false;
+      if (apply(matches, button, [':disabled'])) return false;
+      if (button.form && apply(toLowerCase, ownAttr(button, 'type') ?? '', []) !== 'button') return false;
       // Of the inputs, only buttons are for this.
       if (button.localName === 'input' && !/^(button|reset|submit|image)$/.test(button.type)) return false;
       const target = internals.elementNamed(button, 'commandfor');
       if (target !== null && button.localName === 'button') {
-        const command = (ownAttr(button, 'command') ?? '').toLowerCase();
+        const command = buttonCommand(button);
         if (command === '') return true;
         const event = new (the('CommandEvent'))('command', { cancelable: true, composed: true, command, source: button });
         if (!dispatch(target, event, true)) return true;
@@ -299,12 +304,14 @@
       }
       const popover = internals.elementNamed(button, 'popovertarget');
       if (popover === null || popoverKind(popover) === 0) return false;
-      const action = (ownAttr(button, 'popovertargetaction') ?? '').toLowerCase();
+      const action = apply(toLowerCase, ownAttr(button, 'popovertargetaction') ?? '', []);
       const open = kindOf(popover) > MODAL;
       if (open && action !== 'show') hidePopover(popover, true);
       else if (!open && action !== 'hide') showPopover(popover, button);
       return true;
     };
+
+    internals.activateButton = activateButton;
 
     // By the numbers of `Call` in events.rs.
     onHost = [

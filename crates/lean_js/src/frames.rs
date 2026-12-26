@@ -1733,12 +1733,13 @@ fn global_of(scope: Scope, args: Args, mut rv: Ret) {
     }
 }
 
-/// `currentValue(input)`: what is in it, or `null`; see [`lean_dom::Document::current_value`].
+/// With a second argument, return only the dirty value, without falling back to markup.
 fn current_value(scope: Scope, args: Args, mut rv: Ret) {
     let Some(node) = node_arg(scope, args.get(0)) else { return rv.set_null() };
     let State { doc, strings, .. } = &mut *ffi::shared(scope).state.borrow_mut();
     match doc.typed_value(node) {
         Some(typed) => rv.set(js_str(scope, typed).into()),
+        None if args.length() > 1 => rv.set_null(),
         None => match strings.attr_value(scope, doc, node, lean_dom::atoms::VALUE) {
             Some(value) => rv.set(value.into()),
             None => rv.set_null(),

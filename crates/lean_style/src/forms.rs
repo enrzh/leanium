@@ -311,6 +311,9 @@ fn time(text: &str) -> Option<f64> {
 fn is_empty(doc: &Document, node: NodeId, tag: Option<Atom>) -> bool {
     match tag {
         Some(a::TEXTAREA) => {
+            if let Some(value) = doc.typed_value(node) {
+                return value.is_empty();
+            }
             // The text right in it; what scripts put in elements there is none.
             let mut all = doc.children(node);
             all.all(|n| !doc.is_text(n) || doc.text(n).is_none_or(str::is_empty))

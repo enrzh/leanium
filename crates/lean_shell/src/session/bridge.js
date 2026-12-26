@@ -69,6 +69,8 @@
   // Clicks made by script follow links and submit forms too.
   // The browser does that once the script is done, with what the link says now.
   const follow = (target) => {
+    // Commands and popovers take effect before click() returns.
+    if (internals.activateButton(target)) return;
     const blob = tellHost('activate', target);
     if (blob !== undefined) holdBlob(blob, target);
   };

@@ -121,6 +121,24 @@ fn controls_know_whether_they_are_right() {
 }
 
 #[test]
+fn inputs_keep_their_step_base_and_sanitized_value() {
+    let (mut js, _) = page("<input id=n type=number value=0.25><input id=m type=month value=2024-02 step=2>");
+    check(
+        &mut js,
+        &[
+            ("const state = n.validity; state.stepMismatch + ',' + m.validity.stepMismatch", "false,false"),
+            ("n.value = 1; state.stepMismatch", "true"),
+            ("const k = document.createElement('input'); k.type = 'color'; k.value = 'crimson'; k.value", "#dc143c"),
+            ("k.alpha = true; k.colorSpace = 'display-p3'; k.value = 'color(display-p3 3 none .2 / .6)'; k.value", "color(display-p3 3 0 0.2 / 0.6)"),
+            ("n.value = ''; n.min = 7; n.stepDown(); n.value", "7"),
+            ("n.type = 'text'; n.value = 'oops'; n.type = 'number'; n.type = 'text'; n.value", ""),
+            ("m.valueAsDate = new Date(Date.UTC(1969, 11)); m.value + ',' + m.valueAsNumber", "1969-12,-1"),
+            ("m.setCustomValidity('bad'); m.oninvalid = e => e.preventDefault(); m.reportValidity() + m.validationMessage", "falsebad"),
+        ],
+    );
+}
+
+#[test]
 fn controls_clean_their_values_and_have_a_selection() {
     let (mut js, _) = page("<input id=a><input id=n type=number><input id=r type=range><input id=d type=date><input id=c type=checkbox>");
     check(
@@ -134,6 +152,23 @@ fn controls_clean_their_values_and_have_a_selection() {
             ("r.value + ',' + (r.value = 500, r.value)", "50,100"),
             ("d.value = '2024-02-28'; d.stepUp(); d.value + ' ' + d.valueAsDate.getTime()", "2024-02-29 1709164800000"),
             ("c.indeterminate = true; c.click(); c.indeterminate + ',' + c.checked", "false,true"),
+        ],
+    );
+}
+
+#[test]
+fn textarea_defaults_and_selection_follow_the_current_value() {
+    let (mut js, _) = page("<form id=f><textarea id=x>abc</textarea></form>");
+    check(
+        &mut js,
+        &[
+            ("x.value = 'abc'; x.defaultValue = 'new'; x.value + ':' + x.textContent", "abc:new"),
+            ("x.setSelectionRange(1, 2, 'backward'); x.value = 'abc'; x.selectionDirection", "backward"),
+            ("const pos = () => x.selectionStart + ',' + x.selectionEnd; x.setRangeText('XY', 1, 2, 'select'); pos()", "1,3"),
+            ("x.setRangeText('Q', 0, 1, 'end'); pos()", "1,1"),
+            ("x.setRangeText('Y', 2, 3, 'start'); pos()", "2,2"),
+            ("x.setRangeText('abc', 0, 1, 'preserve'); pos()", "4,4"),
+            ("f.reset(); x.value + ':' + pos()", "new:0,0"),
         ],
     );
 }

@@ -155,7 +155,7 @@ pub(crate) fn is_disabled(doc: &Document, node: NodeId) -> bool {
 /// What a control holds, as a form would send it.
 pub(crate) fn value(doc: &Document, node: NodeId) -> String {
     match html(doc, node) {
-        Some(a::TEXTAREA) => doc.children(node).filter_map(|n| doc.text(n)).collect(),
+        Some(a::TEXTAREA) => doc.textarea_value(node),
         Some(a::SELECT) => chosen(doc, node).map(|o| option_value(doc, o)).unwrap_or_default(),
         Some(a::INPUT) => {
             let fallback = if is_checkable(doc, node) { "on" } else { "" };
@@ -220,7 +220,11 @@ pub(crate) fn is_submit(doc: &Document, node: NodeId) -> bool {
     match html(doc, node) {
         Some(a::BUTTON) => {
             let kind = doc.attr(node, a::TYPE).unwrap_or("");
-            !kind.eq_ignore_ascii_case("button") && !kind.eq_ignore_ascii_case("reset")
+            kind.eq_ignore_ascii_case("submit")
+                || (!kind.eq_ignore_ascii_case("button")
+                    && !kind.eq_ignore_ascii_case("reset")
+                    && doc.attr_by_name(node, "command").is_none()
+                    && doc.attr_by_name(node, "commandfor").is_none())
         }
         Some(a::INPUT) => input_type(doc, node).is_some_and(|t| t == "submit" || t == "image"),
         _ => false,

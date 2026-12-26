@@ -73,6 +73,21 @@ impl JsHost for Host {
 }
 
 #[test]
+fn rendered_text_separates_visible_boxes_and_merges_replacement_text() {
+    let html = b"<!doctype html><html data-display=block><body data-display=block><div id=h data-display=block>\
+        a <br data-display=inline>b<span data-display=none>gone</span><p data-display=block>c</p>\
+        <table data-display=table><tbody data-display=table-row-group><tr data-display=table-row>\
+        <td data-display=table-cell>x<td data-display=table-cell data-visibility=hidden>y<td data-display=table-cell>z\
+        </table></div><div id=m>A<b id=r></b>B</div>";
+    let doc = lean_dom::parse_html(html, None);
+    let mut js = JsRuntime::new(JsConfig::default(), Box::new(Host::default()), doc, "https://example.com/").unwrap();
+    assert_eq!(run(&mut js, "h.innerText"), "a\nb\n\nc\n\nx\tz");
+    assert_eq!(run(&mut js, "h.outerText === h.innerText"), "true");
+    assert_eq!(run(&mut js, "r.outerText = 'x\\r\\ny'; m.innerHTML + ':' + m.childNodes.length"), "Ax<br>yB:3");
+    assert_eq!(run(&mut js, "h.innerText = 'A\\rB\\nC'; h.innerHTML"), "A<br>B<br>C");
+}
+
+#[test]
 fn copies_what_the_user_sees() {
     let host = Host::default();
     let html = b"<p id=p>a<b data-display=none>b</b><i data-visibility=hidden>c<u data-visibility=visible>d</u></i><s data-user-select=none>e</s>f</p><input type=password value=secret><input id=t value=text>";

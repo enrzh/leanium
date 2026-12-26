@@ -1156,12 +1156,9 @@ impl PageSession<'_> {
         for &node in &nodes {
             self.set_value(node, None);
         }
-        for (node, (value, checked, selected)) in self.defaults.clone() {
+        for (node, (_, checked, selected)) in self.defaults.clone() {
             if !nodes.contains(&node) {
                 continue;
-            }
-            if self.engine.doc(|d| forms::text_kind(d, node)) == Some(TextKind::Area) {
-                self.write_area(node, value.as_deref().unwrap_or(""));
             }
             self.set_attr(node, "checked", checked.then_some(""));
             self.set_attr(node, "selected", selected.then_some(""));
@@ -1597,23 +1594,7 @@ impl PageSession<'_> {
     }
 
     pub(super) fn write_area(&mut self, node: NodeId, value: &str) {
-        let old = self.engine.doc(|d| d.text_content(node));
-        if old == value {
-            return;
-        }
-        // Keep the text node: script may hold on to it.
-        let first = self.engine.doc(|d| d.children(node).find(|&c| d.is_text(c)));
-        self.before_edit();
-        let text = self.engine.edit(|d| match first {
-            Some(t) => d.set_text(t, value).ok().map(|()| t),
-            None => {
-                let t = d.create_text(value);
-                d.append_child(node, t).ok().map(|()| t)
-            }
-        });
-        if let Some(t) = text {
-            self.touched(lean_style::StyleChange::Text { node: t });
-        }
+        self.set_value(node, Some(value));
     }
 
     /// Moves the caret or the selection and tells script.

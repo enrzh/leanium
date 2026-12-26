@@ -34,13 +34,14 @@
   // ----- validation -----
 
   // Made for the first page that asks for it.
-  const validation = () => validation.made ??= (() => {
+  let cachedValidation;
+  const validation = () => cachedValidation ??= (() => {
     // What `setCustomValidity()` was told.
     const complaints = new WeakMap();
-    const { numbersOf, stepsOf } = inputValues();
+    const { numbersOf, limit, stepOf, baseOf, aligned } = inputValues();
     const EMAIL = /^[\w.!#$%&'*+/=?^`{|}~-]+@[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?(?:\.[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?)*$/i;
     const noEmptiness = /^(?:hidden|range|color|submit|image|reset|button)$/;
-    const isDisabled = (e) => matches.call(e, ':disabled');
+    const isDisabled = (e) => apply(matches, e, [':disabled']);
     // `fixed`: the user cannot change it; `anywhere`: also in frames of others.
     const showPicker = (e, fixed, anywhere) => {
       if (fixed || isDisabled(e)) throw new DOMException('the control cannot be changed', 'InvalidStateError');
@@ -62,8 +63,8 @@
         const name = ownAttr(e, 'name');
         if (!name) return ownAttr(e, 'required') !== null && !e.checked;
         const { form } = e;
-        const group = listFilter([...each((form ?? e.getRootNode()).querySelectorAll('input[type="radio" i]'))], (x) => ownAttr(x, 'name') === name && x.form === form);
-        if (!group.includes(e)) listPush(group, e);
+        const group = listFilter([...each(e.getRootNode().querySelectorAll('input[type="radio" i]'))], (x) => ownAttr(x, 'name') === name && x.form === form);
+        if (listIndexOf(group, e) < 0) listPush(group, e);
         return listSome(group, (x) => ownAttr(x, 'required') !== null) && !listSome(group, (x) => x.checked);
       }
       if (ownAttr(e, 'required') === null) return false;
@@ -80,13 +81,21 @@
     const problemsOf = (e) => {
       const { localName } = e;
       const type = localName === 'input' ? e.type : localName;
-      const out = { customError: complaints.has(e) };
+      const out = { __proto__: null, customError: complaints.has(e) };
       if (localName === 'button' || localName === 'fieldset' || localName === 'output' || localName === 'object') return out;
       const value = type === 'select' ? '' : e.value;
       out.valueMissing = !isDisabled(e) && missing(e, type, value);
-      if (localName !== 'input' || value === '') return out;
+      if (value === '') {
+        if (numbersOf[type] !== undefined && userEdited.has(e)) out.badInput = !!native.currentValue(e, true);
+        return out;
+      }
       const text = /^(?:text|search|tel|url|email|password)$/.test(type);
-      const values = type === 'email' && ownAttr(e, 'multiple') !== null ? listMap(value.split(','), (v) => v.trim()) : [value];
+      if ((text || type === 'textarea') && userEdited.has(e)) {
+        out.tooShort = value.length < e.minLength;
+        out.tooLong = e.maxLength >= 0 && value.length > e.maxLength;
+      }
+      if (localName !== 'input') return out;
+      const values = type === 'email' && ownAttr(e, 'multiple') !== null ? value.split(',') : [value];
       if (type === 'email') out.typeMismatch = !listEvery(values, (v) => EMAIL.test(v));
       else if (type === 'url') out.typeMismatch = native.url(value) === null;
       const pattern = text ? ownAttr(e, 'pattern') : null;
@@ -101,8 +110,8 @@
       if (read === undefined) return out;
       const n = read(value);
       if (Number.isNaN(n)) return out;
-      const limit = (name) => read((ownAttr(e, name) ?? '').trim());
-      const { 0: min, 1: max } = [limit('min'), limit('max')];
+      const min = limit(e, type, 'min');
+      const max = limit(e, type, 'max');
       const least = type === 'range' && Number.isNaN(min) ? 0 : min;
       const most = type === 'range' && Number.isNaN(max) ? Math.max(100, least) : max;
       if (type === 'time' && most < least) out.rangeUnderflow = out.rangeOverflow = n > most && n < least;
@@ -110,15 +119,8 @@
         out.rangeUnderflow = n < least;
         out.rangeOverflow = n > most;
       }
-      const step = (ownAttr(e, 'step') ?? '').trim();
-      if (/^any$/i.test(step)) return out;
-      const { 0: usual, 1: scale, 2: start } = stepsOf[type];
-      const own = numbersOf.number(step);
-      const size = (own > 0 ? own : usual) * scale;
-      const initialValue = read(ownAttr(e, 'value') ?? '');
-      const base = Number.isNaN(min) ? (type === 'number' && !Number.isNaN(initialValue) && initialValue !== n ? initialValue : start) : min;
-      const steps = (n - base) / size;
-      out.stepMismatch = Math.abs(steps - Math.round(steps)) > 1e-7 * Math.max(1, Math.abs(steps) * 1e-3);
+      const size = stepOf(e, type);
+      out.stepMismatch = size !== 0 && !aligned(n, baseOf(e, type, ownAttr(e, 'value') ?? ''), size);
       return out;
     };
     const isRight = (e) => validityOf(e, () => problemsOf(e)).valid;
@@ -138,6 +140,8 @@
     // Texts for each problem, the first of which counts.
     const messages = {
       __proto__: null,
+      badInput: 'Please enter a valid value.',
+      tooShort: 'Please lengthen this text.', tooLong: 'Please shorten this text.',
       valueMissing: 'Please fill out this field.', typeMismatch: 'Please enter a valid address.', patternMismatch: 'Please match the requested format.',
       rangeUnderflow: 'The value is too low.', rangeOverflow: 'The value is too high.', stepMismatch: 'Please enter a valid value.',
     };
@@ -203,6 +207,16 @@
   };
   internals.formControl = (form, name) => controlNamed(controlsOf(form), name)
     ?? controlNamed([...each(form.querySelectorAll('img'))], name);
+  const buttonCommand = (button) => {
+    const raw = ownAttr(button, 'command') ?? '';
+    if (begins(raw, '--')) return raw;
+    const value = apply(toLowerCase, raw, []);
+    switch (value) {
+      case 'show-modal': case 'close': case 'request-close':
+      case 'toggle-popover': case 'show-popover': case 'hide-popover': return value;
+      default: return '';
+    }
+  };
   const popoverTarget = {
     get popoverTargetElement() { return internals.elementNamed(this, 'popovertarget'); },
     set popoverTargetElement(v) { internals.nameElement(this, 'popovertarget', v); },
@@ -509,7 +523,9 @@
         reset() {
           if (!dispatch(this, new Event('reset', { bubbles: true, cancelable: true }), true)) return;
           for (const e of each(this.elements)) {
-            if (e.localName !== 'input') continue;
+            if (e.localName !== 'input' && e.localName !== 'textarea') continue;
+            userEdited.delete(e);
+            selections.delete(e);
             if (e.type === 'file') e.value = '';
             else native.setCurrentValue(e, null);
           }
@@ -549,7 +565,8 @@
       number(p, 'width height');
       lengthOf(p, 'maxLength minLength');
       positive(p, 'size', 20);
-      bool(p, 'disabled readOnly required multiple formNoValidate switch');
+      bool(p, 'disabled readOnly required multiple formNoValidate switch alpha');
+      keyword(p, 'colorSpace', 'limited-srgb display-p3', 'limited-srgb');
       keyword(p, 'type', 'hidden text search tel url email password date month week time datetime-local number range color '
         + 'checkbox radio file submit image reset button', 'text');
       define(p, formOf);
@@ -587,6 +604,7 @@
           }
           const old = this.value;
           v = inputValues().sanitize(this, type, v, initialText(this));
+          userEdited.delete(this);
           native.setCurrentValue(this, v);
           if (old !== v) caretToEnd(this);
         },
@@ -620,16 +638,16 @@
           if (!/^(?:date|month|week|time)$/.test(type)) return null;
           const n = inputValues().numbersOf[type](this.value);
           if (Number.isNaN(n)) return null;
-          const date = new Date(type === 'month' ? 0 : n);
-          if (type === 'month') date.setUTCFullYear(1970, n, 1);
-          return date;
+          const date = new InputDate(type === 'month' ? 0 : n);
+          if (type === 'month') apply(setUTCFullYear, date, [1970, n, 1]);
+          return Number.isNaN(inputTime(date)) ? null : date;
         },
         set valueAsDate(v) {
           if (typeof v !== 'object') throw new TypeError('the value is not a Date');
           const { type } = this;
           if (!/^(?:date|month|week|time)$/.test(type)) noNumber();
-          let n = v === null ? NaN : Date.prototype.getTime.call(v);
-          if (type === 'month' && !Number.isNaN(n)) n = (v.getUTCFullYear() - 1970) * 12 + v.getUTCMonth();
+          let n = v === null ? NaN : inputTime(v);
+          if (type === 'month' && !Number.isNaN(n)) n = monthIndex(v);
           valueAs(this, n);
         },
         get files() { return this.type === 'file' ? filesOf(this) : null; },
@@ -656,15 +674,24 @@
       });
     },
     HTMLButtonElement(p) {
-      string(p, 'name value formTarget command');
+      string(p, 'name value formTarget');
       actionOf(p, 'formAction');
       keyword(p, 'formEnctype', encodings, '', FORM);
       keyword(p, 'formMethod', 'get post dialog', '', 'get');
       keyword(p, 'popoverTargetAction', 'toggle show hide', 'toggle');
-      keyword(p, 'type', 'submit reset button', 'submit');
+      define(p, {
+        get type() {
+          const value = apply(toLowerCase, ownAttr(this, 'type') ?? '', []);
+          if (value === 'button' || value === 'reset' || value === 'submit') return value;
+          return ownAttr(this, 'command') !== null || ownAttr(this, 'commandfor') !== null ? 'button' : 'submit';
+        },
+        set type(v) { putAttr(this, 'type', v); },
+      });
       bool(p, 'disabled formNoValidate');
       define(p, popoverTarget);
       define(p, {
+        get command() { return buttonCommand(this); },
+        set command(v) { putAttr(this, 'command', v); },
         get commandForElement() { return internals.elementNamed(this, 'commandfor'); },
         set commandForElement(v) { internals.nameElement(this, 'commandfor', v); },
       });
@@ -682,16 +709,20 @@
       define(p, textControl);
       define(p, {
         get type() { return 'textarea'; },
-        get value() { return this.textContent.replace(/\r\n?/g, '\n'); },
+        get value() { return (native.currentValue(this, true) ?? this.defaultValue).replace(/\r\n?/g, '\n'); },
         set value(v) {
+          v = v === null ? '' : asText(v).replace(/\r\n?/g, '\n');
           const old = this.value;
-          keep(this, 'value', this.textContent);
-          v = v === null ? '' : `${v}`.replace(/\r\n?/g, '\n');
-          if (this.textContent !== v) this.textContent = v;
+          userEdited.delete(this);
+          native.setCurrentValue(this, v);
           if (old !== v) caretToEnd(this);
         },
-        get defaultValue() { return initial.get(this)?.value ?? this.textContent; },
-        set defaultValue(v) { this.textContent = v; },
+        get defaultValue() {
+          let text = '';
+          for (const child of each(this.childNodes)) if (child.nodeType === 3) text += child.data;
+          return text;
+        },
+        set defaultValue(v) { this.textContent = asText(v); },
         get textLength() { return this.value.length; },
       });
     },

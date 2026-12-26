@@ -966,10 +966,15 @@ impl State {
         self.observers.active() || !self.index.custom.is_empty()
     }
 
+    /// An empty target attribute can still have an explicit element reference.
+    pub(crate) fn clears_target(&self, name: Atom, value: &str) -> bool {
+        value.is_empty() && matches!(self.doc.atom_str(name), "popovertarget" | "commandfor")
+    }
+
     pub fn set_attribute(&mut self, el: NodeId, name: Atom, value: &str) -> Result<(), DomError> {
         if self.doc.attr(el, name) == Some(value) {
             // Nothing changes, but some want to hear of it all the same.
-            if self.hears_of_attributes() {
+            if self.hears_of_attributes() || self.clears_target(name, value) {
                 self.before_attribute(el, Namespace::None, name);
                 self.log.old = None;
             }
@@ -1108,6 +1113,20 @@ impl State {
         }
         if self.log.is_on() {
             self.log.old = self.doc.attr(el, name).map(Into::into);
+        }
+        // Even writing the same empty string clears an explicit target.
+        if ns == Namespace::None && matches!(self.doc.atom_str(name), "popovertarget" | "commandfor")
+            && matches!(self.doc.tag(el), Some(atoms::BUTTON | atoms::INPUT))
+        {
+            self.index.reactions.push_back(Reaction::Attribute(el, name, None, None));
+        }
+        // Re-sanitize a dirty value once the new constraints are installed.
+        if ns == Namespace::None && self.doc.tag(el) == Some(atoms::INPUT)
+            && (name == atoms::TYPE
+                || (self.doc.typed_value(el).is_some()
+                    && matches!(self.doc.atom_str(name), "min" | "max" | "step" | "multiple" | "value" | "alpha" | "colorspace")))
+        {
+            self.index.reactions.push_back(Reaction::Attribute(el, name, None, None));
         }
         if (name == atoms::WIDTH || name == atoms::HEIGHT)
             && !self.canvases.is_empty()

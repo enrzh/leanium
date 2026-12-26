@@ -1170,6 +1170,11 @@ fn decode(scope: Scope, args: Args, mut rv: Ret) {
 
 /// `canvasColor(text)`: `[r, g, b, a, how it is shown]`, or `undefined`.
 fn parse_color(scope: Scope, args: Args, mut rv: Ret) {
+    if args.length() == 3 {
+        let Some(text) = to_text(scope, args.get(0)) else { return };
+        let value = color::input_color(&text, args.get(1).is_true(), args.get(2).is_true());
+        return rv.set(js_str(scope, &value).into());
+    }
     let Some(value) = to_text(scope, args.get(0)).and_then(|t| color::parse(&t)) else {
         return;
     };
