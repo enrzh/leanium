@@ -45,6 +45,8 @@ const BLUE: &str = "0 0 1 rg 0 0 300 200 re f";
 fn file(path: &str) -> (&'static str, Vec<u8>) {
     match path {
         "/bill.pdf" => ("x-a: b", pdf(&[RED, BLUE], "")),
+        // Its pages take long enough for somebody to end the process meanwhile.
+        "/slow.pdf" => ("x-a: b", pdf(&[RED, BLUE].map(|c| format!("{c}\n").repeat(20_000)).each_ref().map(String::as_str), "")),
         // No policy of its own keeps the pages away.
         "/strict.pdf" => ("content-security-policy: default-src 'none'; style-src 'none'", pdf(&[RED, BLUE], "")),
         "/down.pdf" => ("content-disposition: attachment", pdf(&[RED], "")),
@@ -187,7 +189,7 @@ fn a_file_on_the_disk() {
 #[test]
 fn a_process_that_dies_leaves_the_document_and_a_line_about_it() {
     let _alone = alone();
-    visit(&format!("{}/bill.pdf", serve()), |s| {
+    visit(&format!("{}/slow.pdf", serve()), |s| {
         let height = |s: &PageSession| s.paint(|layout, _, _| layout.content_size().height).unwrap();
         let before = height(s);
         let over = Arc::new(AtomicBool::new(false));
@@ -205,6 +207,6 @@ fn a_process_that_dies_leaves_the_document_and_a_line_about_it() {
         assert!(red == 0 && blue == 0 && grey > 200_000, "{red} {blue} {grey}");
         live(s);
         assert!(height(s) > before, "the line is there");
-        assert_eq!(saved(s).map(|f| f.2), Some(pdf(&[RED, BLUE], "")));
+        assert_eq!(saved(s).map(|f| f.2), Some(file("/slow.pdf").1));
     });
 }

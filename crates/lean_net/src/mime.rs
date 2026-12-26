@@ -79,6 +79,7 @@ pub fn sniff_mime(body: &[u8], path: &str) -> Option<&'static str> {
         Some("css") => Some("text/css"),
         Some("html" | "htm") => Some("text/html"),
         Some("svg") => Some("image/svg+xml"),
+        Some("pdf") => Some("application/pdf"),
         Some("js" | "mjs") => Some("text/javascript"),
         Some("json") => Some("application/json"),
         Some("txt") => Some("text/plain"),
