@@ -37,6 +37,8 @@ fn serve(pages: Vec<(&'static str, &'static str, Vec<u8>)>, asked: Asked) -> Str
 struct Bench {
     b: Browser,
     pixels: Vec<u32>,
+    /// How many frames were drawn.
+    drawn: usize,
     wake: Receiver<()>,
     at: String,
     asked: Asked,
@@ -55,7 +57,7 @@ impl Bench {
             let _ = tx.send(());
         });
         let options = Options { page_processes: true, page_program: Some(program), system_pressure: false, ..Options::default() };
-        Bench { b: Browser::new(options, SIZE, 1.0, waker), pixels: vec![0; (SIZE.0 * SIZE.1) as usize], wake, at, asked }
+        Bench { b: Browser::new(options, SIZE, 1.0, waker), pixels: vec![0; (SIZE.0 * SIZE.1) as usize], drawn: 0, wake, at, asked }
     }
 
     fn html(body: &str) -> Bench {
@@ -67,6 +69,7 @@ impl Bench {
         self.b.update(Instant::now());
         if self.b.needs_frame() {
             self.b.draw(&mut self.pixels, Instant::now());
+            self.drawn += 1;
         }
     }
 
@@ -169,7 +172,11 @@ fn a_page_is_as_long_as_it_is() {
     assert!(end > 200_000.0 && t.middle() == 0xabcdef);
     for (to, color) in [(end, 0x123456), (100_000.0, 0xabcdef), (end, 0x123456), (0.0, 0xabcdef)] {
         t.b.scroll_to(to, Instant::now());
-        t.until("the rows there", |t| t.b.scroll().0.1 == to && t.b.complete() && t.middle() == color);
+        // Until a frame is drawn, `complete` is about the one before the scroll. The first one
+        // that says so after it has to be right.
+        let before = t.drawn;
+        t.until("the rows there", |t| t.drawn > before && t.b.scroll().0.1 == to && t.b.complete());
+        assert_eq!(t.middle(), color, "at {to}");
     }
 }
 
@@ -225,7 +232,7 @@ fn a_process_starts_while_its_document_is_fetched() {
         let _ = tx.send(());
     });
     let options = Options { page_processes: true, page_program: Some(program), system_pressure: false, ..Options::default() };
-    let mut t = Bench { b: Browser::new(options, SIZE, 1.0, waker), pixels: vec![0; (SIZE.0 * SIZE.1) as usize], wake, at, asked: Asked::default() };
+    let mut t = Bench { b: Browser::new(options, SIZE, 1.0, waker), pixels: vec![0; (SIZE.0 * SIZE.1) as usize], drawn: 0, wake, at, asked: Asked::default() };
     t.go("");
     assert_eq!(t.b.title(), "ahead");
 }
