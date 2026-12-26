@@ -225,8 +225,48 @@ pub(crate) enum PseudoElement {
     Backdrop,
     FirstLetter,
     FirstLine,
+    /// One of [`APART`], whose styles only scripts ask for.
+    Apart(u8),
     /// Parsed, not computed.
     Other,
+}
+
+/// See [`StyleMap::pseudo_style`](crate::StyleMap::pseudo_style). The
+/// highlights come last.
+const APART: [&str; 6] = [
+    "placeholder",
+    "file-selector-button",
+    "selection",
+    "target-text",
+    "grammar-error",
+    "spelling-error",
+];
+const FIRST_HIGHLIGHT: u8 = 2;
+
+impl PseudoElement {
+    /// By its name without colons.
+    pub fn by_name(name: &str) -> Option<Self> {
+        let is = |s: &str| name.eq_ignore_ascii_case(s);
+        Some(match () {
+            _ if is("before") => PseudoElement::Before,
+            _ if is("after") => PseudoElement::After,
+            _ if is("marker") => PseudoElement::Marker,
+            _ if is("backdrop") => PseudoElement::Backdrop,
+            _ if is("first-letter") => PseudoElement::FirstLetter,
+            _ if is("first-line") => PseudoElement::FirstLine,
+            _ => PseudoElement::Apart(APART.iter().position(|s| is(s))? as u8),
+        })
+    }
+
+    /// Whether a [`StyleMap`](crate::StyleMap) has the styles for it.
+    pub fn is_kept(self) -> bool {
+        !matches!(self, PseudoElement::Apart(_) | PseudoElement::Other)
+    }
+
+    /// Whether it inherits from that of the element around.
+    pub fn is_highlight(self) -> bool {
+        matches!(self, PseudoElement::Apart(FIRST_HIGHLIGHT..))
+    }
 }
 
 impl ToCss for PseudoElement {
@@ -461,14 +501,8 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
 
     fn parse_pseudo_element(&self, name: &str) -> SelRes<PseudoElement> {
         const KNOWN: &[&str] = &[
-            "placeholder",
-            "selection",
-            "file-selector-button",
             "details-content",
             "cue",
-            "grammar-error",
-            "spelling-error",
-            "target-text",
             "view-transition",
             "checkmark",
             "picker-icon",
@@ -478,13 +512,12 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
             "search-text",
         ];
         let is = |s: &str| name.eq_ignore_ascii_case(s);
+        if let Some(known) = PseudoElement::by_name(name) {
+            return Ok(known);
+        }
         Ok(match () {
-            _ if is("before") => PseudoElement::Before,
-            _ if is("after") => PseudoElement::After,
-            _ if is("marker") => PseudoElement::Marker,
-            _ if is("backdrop") => PseudoElement::Backdrop,
-            _ if is("first-letter") => PseudoElement::FirstLetter,
-            _ if is("first-line") => PseudoElement::FirstLine,
+            // The name from before there was a standard, in the sheets of many pages.
+            _ if !self.strict && is("-webkit-input-placeholder") => PseudoElement::Apart(0),
             _ if KNOWN.iter().any(|s| is(s)) => PseudoElement::Other,
             // Unknown `-webkit-` pseudo-elements are valid and match nothing.
             _ if !self.strict

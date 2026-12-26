@@ -2241,6 +2241,35 @@ fn an_observer_without_an_end() {
 }
 
 #[test]
+fn computed_styles_of_pseudo_elements() {
+    let page = "<style>body{margin:0;width:400px;color:blue}::selection{background:lime}#d::selection{color:red}\
+        #i::placeholder{color:teal;opacity:.5;direction:rtl}li::marker{color:red;width:9px}.x::placeholder{color:red}\
+        #d{width:200px;padding:10px}#d::before{content:'x';display:block;width:50%;height:10px;padding-left:10%}\
+        #d::first-letter{margin-left:3px;position:absolute;transition:all 1s}#d::first-line{color:red;margin-left:3px}\
+        #d::backdrop{color:red}</style><div id=d>a<b id=b>b</b></div><input id=i placeholder=p><ul><li id=l>x</ul><script>0</script>";
+    with(page, |p| {
+        p.eval("const c=(e,s,...n)=>n.map((n)=>getComputedStyle(e,s).getPropertyValue(n)).join('|')");
+        for (ask, want) in [
+            ("c(d,'::selection','color','background-color','width')", "rgb(255, 0, 0)|rgb(0, 255, 0)|auto"),
+            ("c(b,'::selection','color','background-color')", "rgb(255, 0, 0)|rgb(0, 255, 0)"),
+            ("c(i,'::placeholder','color','opacity','direction')", "rgb(0, 128, 128)|0.5|ltr"),
+            ("c(l,'::marker','color','width','display')", "rgb(255, 0, 0)|auto|block"),
+            ("c(d,'::backdrop','color','position')", "rgb(255, 0, 0)|fixed"),
+            ("c(d,'::before','width','height','padding-left')", "100px|10px|20px"),
+            ("c(d,'::first-letter','margin-left','position','transition-duration')", "3px|static|0s"),
+            ("c(d,'::first-line','color','margin-left')", "rgb(255, 0, 0)|0px"),
+            // A rule that begins to match later.
+            ("i.className='x'; i.id='j'; c(j,'::placeholder','color')", "rgb(255, 0, 0)"),
+            // What is no such selector, and what is none at all.
+            ("[':marker','::nothing','::before '].map((s)=>getComputedStyle(d,s).length+c(d,s,'color')).join()", "0,0,0"),
+            ("c(d,'before','width')+c(d,':bef\\\\ore','width')", "200px100px"),
+        ] {
+            assert_eq!(p.eval(ask), want, "{ask}");
+        }
+    });
+}
+
+#[test]
 fn drawings_and_pseudo_elements_answer() {
     let page = "<style>body{margin:0}svg{position:absolute;left:10px;top:20px;padding:3px;border:2px solid}\
         #d{color:lime}#d::before{content:'x';color:red}</style>\

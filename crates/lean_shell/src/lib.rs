@@ -67,6 +67,7 @@ mod picture_page;
 mod pictures;
 mod pipeline;
 mod places;
+mod pseudo_values;
 mod pool;
 mod relief;
 mod render;

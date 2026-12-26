@@ -158,7 +158,10 @@
         }
         return map;
       }
-      #names() { return this.#computed ? longhands ??= listSort(listFilter(cssNames(), (name) => name[0] !== '-' && !shorthand.test(name))) : [...each(this.#read().keys())]; }
+      #names() {
+        if (this.#source.nothing) return [];
+        return this.#computed ? longhands ??= listSort(listFilter(cssNames(), (name) => name[0] !== '-' && !shorthand.test(name))) : [...each(this.#read().keys())];
+      }
       #write(map) {
         this.#map = map;
         this.#text = formatStyle(map, checkedValue);
@@ -309,13 +312,26 @@
     }
     return style;
   };
+  // The name of a pseudo-element that has a computed style, from a selector.
+  const pseudoName = (selector) => {
+    const { 0: whole, 1: written } = /^::?((?:[\w-]|\\[0-9a-f]{1,6}[ \t\n\f\r]?|\\[^\n\f\r0-9a-f])+)$/i.exec(selector) ?? [];
+    if (whole === undefined) return null;
+    const name = written.replace(/\\(?:([0-9a-f]{1,6})[ \t\n\f\r]?|(.))/gi, (_, hex, one) => {
+      const code = hex === undefined ? 0 : parseInt(hex, 16);
+      return hex === undefined ? one : code > 0 && code < 128 ? String.fromCharCode(code) : '\ufffd';
+    }).toLowerCase();
+    // Four have been there for longer, with one colon.
+    if (/^(?:before|after|first-line|first-letter)$/.test(name)) return name;
+    return whole[1] === ':' && /^(?:marker|backdrop|placeholder|selection|file-selector-button|target-text|grammar-error|spelling-error)$/.test(name) ? name : null;
+  };
   const getComputedStyle = (element, pseudo = undefined) => {
     if (!isElement(element)) throw new TypeError("parameter 1 is not of type 'Element'");
-    // Without colons it counts as well; what is no pseudo-element has no values.
-    const which = pseudo ? /^(?:::?)?(before|after|first-line|first-letter)$|^::(marker)$/i.exec(pseudo) : null;
-    const front = which === null ? '' : `::${(which[1] ?? which[2]).toLowerCase()} `;
-    const read = pseudo && which === null ? () => '' : (name) => native.computed(element, front + name) ?? '';
-    return new (styleClass())(only, { value: read }, true);
+    // Without a colon it does not count; what is no pseudo-element has no values.
+    const selector = pseudo === undefined || pseudo === null ? '' : `${pseudo}`;
+    if (selector[0] !== ':') return new (styleClass())(only, { value: (name) => native.computed(element, name) ?? '' }, true);
+    const which = pseudoName(selector);
+    if (which === null) return new (styleClass())(only, { value: () => '', nothing: true }, true);
+    return new (styleClass())(only, { value: (name) => native.computed(element, `::${which} ${name}`) ?? '' }, true);
   };
 
   // ----- style sheets -----

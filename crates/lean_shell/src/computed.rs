@@ -195,32 +195,12 @@ pub(crate) fn is_sized(s: &ComputedStyle, property: &str) -> bool {
 }
 
 /// What does not depend on layout alone or on the style of the element: the paint
-/// of drawings, `-lean-bbox` for `getBBox`, and the properties of its
-/// pseudo-elements, written like `::before color`. `None` for all others.
-pub(crate) fn other_value(doc: &Document, styles: &StyleMap, node: NodeId, property: &str, moves: bool) -> Option<Option<String>> {
+/// of drawings, and `-lean-bbox` for `getBBox`. `None` for all others.
+pub(crate) fn other_value(doc: &Document, styles: &StyleMap, node: NodeId, property: &str) -> Option<Option<String>> {
     if property == "-lean-bbox" {
         return Some(crate::svg_parts::own_box(doc, styles, node));
     }
-    let Some((which, name)) = property.strip_prefix("::").and_then(|p| p.split_once(' ')) else {
-        return crate::svg_parts::paint_value(doc, styles, node, property).map(Some);
-    };
-    let known = match which {
-        "before" => styles.before(node),
-        "after" => styles.after(node),
-        "marker" => styles.marker(node),
-        "first-letter" => styles.first_letter(node),
-        "first-line" => styles.first_line(node),
-        _ => return Some(None),
-    };
-    if let Some(s) = known {
-        return Some(computed_value(s, name, Used::default(), moves));
-    }
-    // There is none, but it would inherit.
-    if name == "content" && matches!(which, "before" | "after") {
-        return Some(Some("none".into()));
-    }
-    let own = styles.get(node).map(|s| s.anonymous_child(Display::Inline));
-    Some(own.and_then(|s| computed_value(&s, name, Used::default(), moves)))
+    crate::svg_parts::paint_value(doc, styles, node, property).map(Some)
 }
 
 /// The value of `property`: what layout has made of it where scripts want to
@@ -318,31 +298,17 @@ mod tests {
     use lean_style::{compute_styles, StyleContext};
 
     #[test]
-    fn pseudo_elements_have_values() {
-        let html = "<style>#a{color:lime;margin-top:3px}#a::before{content:'x';color:red;width:20px;display:block}</style>
-            <div id=a>a</div><svg><rect id=r width=5 height=6 fill=red /></svg>";
+    fn drawings_have_values() {
+        let html = "<svg><rect id=r width=5 height=6 fill=red /></svg>";
         let doc = lean_dom::parse_html(html.as_bytes(), None);
         let map = compute_styles(&doc, &StyleContext::new(800.0, 600.0));
-        let of = |id: &str, name: &str| {
-            let n = doc.descendants(doc.root()).find(|n| doc.attr_by_name(*n, "id") == Some(id)).unwrap();
-            other_value(&doc, &map, n, name, false)
+        let of = |name: &str| {
+            let n = doc.descendants(doc.root()).find(|n| doc.attr_by_name(*n, "id") == Some("r")).unwrap();
+            other_value(&doc, &map, n, name)
         };
-        for (name, want) in [
-            ("::before content", "\"x\""),
-            ("::before color", "rgb(255, 0, 0)"),
-            ("::before width", "20px"),
-            ("::before display", "block"),
-            ("::after content", "none"),
-            ("::after color", "rgb(0, 255, 0)"),
-            ("::after display", "inline"),
-            ("::after margin-top", "0px"),
-        ] {
-            assert_eq!(of("a", name).flatten().as_deref(), Some(want), "{name}");
-        }
-        assert_eq!(of("a", "::nothing color"), Some(None));
-        assert_eq!(of("a", "color"), None);
-        assert_eq!(of("r", "fill").flatten().as_deref(), Some("rgb(255, 0, 0)"));
-        assert_eq!(of("r", "-lean-bbox").flatten().as_deref(), Some("0 0 5 6"));
+        assert_eq!(of("color"), None);
+        assert_eq!(of("fill").flatten().as_deref(), Some("rgb(255, 0, 0)"));
+        assert_eq!(of("-lean-bbox").flatten().as_deref(), Some("0 0 5 6"));
     }
 
     #[test]

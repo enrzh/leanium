@@ -150,15 +150,28 @@ impl Places<'_> {
         Used { size, padding: own.map(|b| b.padding), around: size.and_then(|_| self.around(node)) }
     }
 
+    /// The same of its `::before`, or its `::after`.
+    pub fn used_beside(&self, node: NodeId, after: bool, style: &ComputedStyle) -> Used {
+        let own = self.layout.generated_box(self.fonts, node, after, &mut self.index.borrow_mut());
+        Used {
+            size: own.map(|b| (b.size.width, b.size.height)),
+            padding: own.map(|b| b.padding),
+            around: own.and_then(|_| self.around_in(style.layout.position, Some(node))),
+        }
+    }
+
     /// The size of what the percentages of a box refer to: the content of the
     /// box that it is in, or for one that is taken out of the flow, all but
     /// the borders of the one that it is positioned in. `None` in a grid, where
     /// it is an area that only layout knows, and in a table.
     fn around(&self, node: NodeId) -> Option<(f32, f32)> {
+        self.around_in(self.styles.get(node)?.layout.position, self.doc.flat_parent_element(node))
+    }
+
+    /// The same for one with this `position` in the element `next`.
+    fn around_in(&self, position: Position, mut next: Option<NodeId>) -> Option<(f32, f32)> {
         let view = self.layout.viewport();
-        let position = self.styles.get(node)?.layout.position;
         let (fixed, out) = (position == Position::Fixed, matches!(position, Position::Absolute | Position::Fixed));
-        let mut next = self.doc.flat_parent_element(node);
         while let Some(n) = next {
             next = self.doc.flat_parent_element(n);
             let s = self.styles.get(n)?;

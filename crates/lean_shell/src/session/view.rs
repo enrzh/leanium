@@ -34,6 +34,7 @@ use crate::frames::{Whom, TOP};
 use crate::incremental::{style_anew, Look};
 use crate::page::LoadedImage;
 use crate::places::{shift, stuck, Places, Scrolls};
+use crate::pseudo_values;
 use crate::render::resolved;
 use crate::security::{PageSecurity, WantsPermission};
 use crate::script_host::{too_deep, user_state, Services, ShellHost};
@@ -626,6 +627,25 @@ impl LiveHost {
         self.view.borrow_mut().reveal(dom.document, services.sheets(&defined), node);
     }
 
+    /// A computed value of a pseudo-element.
+    fn pseudo_value(&mut self, dom: &DomView, node: NodeId, which: &str, name: &str) -> Option<String> {
+        self.update(dom, false);
+        let style = {
+            let services = &mut *self.services.borrow_mut();
+            let v = self.view.borrow();
+            // They may have been put away.
+            services.refresh_sheets(&v.cx, dom.document);
+            let defined = |n: NodeId| dom.is_defined(n);
+            let sheets = services.sheets(&defined);
+            let cx = sheets.dress(&v.cx, Some(&v.states));
+            v.styles.as_ref()?.pseudo_style(dom.document, &cx, &services.sheets, node, which)
+        };
+        let used = style.as_deref().filter(|s| pseudo_values::wants_box(which, s, name));
+        let used = used.and_then(|s| self.ask(dom, |p| Some(p.used_beside(node, which == "after", s))));
+        let v = self.view.borrow();
+        pseudo_values::value(v.styles.as_ref()?, node, (which, name), style.as_deref(), used.unwrap_or_default(), v.cx.now.is_some())
+    }
+
     /// Asks the layout of the document as it is now.
     fn ask<R>(&mut self, dom: &DomView, f: impl FnOnce(&Places) -> Option<R>) -> Option<R> {
         self.update(dom, true);
@@ -1171,6 +1191,9 @@ impl JsHost for LiveHost {
     }
 
     fn computed_style(&mut self, dom: &DomView, node: NodeId, property: &str) -> Option<String> {
+        if let Some((which, name)) = pseudo_values::split(property) {
+            return self.pseudo_value(dom, node, which, name);
+        }
         let tracks = tracks(property);
         self.update(dom, tracks.is_some());
         if let Some(rows) = tracks {
@@ -1182,7 +1205,7 @@ impl JsHost for LiveHost {
         }
         {
             let v = self.view.borrow();
-            if let Some(value) = other_value(dom.document, v.styles.as_ref()?, node, property, v.cx.now.is_some()) {
+            if let Some(value) = other_value(dom.document, v.styles.as_ref()?, node, property) {
                 return value;
             }
         }

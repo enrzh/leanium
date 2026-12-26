@@ -44,6 +44,9 @@ use crate::vars::{has_attr, CustomProperties, Kept, Names, NamesUsed, Registered
 use crate::within::{self, Scopes};
 use crate::{ColorScheme, MediaType, StyleContext};
 
+mod apart;
+pub(crate) use apart::Answers;
+
 /// Caches keyed by element data are dropped when they pass this many bytes.
 const CACHE_BUDGET: usize = 4 << 20;
 /// The same between restyles, when most of it will not be asked for again.
@@ -479,6 +482,18 @@ impl Engine {
     /// With `keep`, also keeps rules that the document cannot match yet, and
     /// works out what they depend on.
     pub fn new(tree: &Tree, cx: &StyleContext, sheets: &SheetSet, keep: bool) -> Self {
+        Engine::with(tree, cx, sheets, keep, None)
+    }
+
+    /// With `apart`, only the rules for this pseudo-element, as if they were for
+    /// `::marker`.
+    fn with(
+        tree: &Tree,
+        cx: &StyleContext,
+        sheets: &SheetSet,
+        keep: bool,
+        apart: Option<PseudoElement>,
+    ) -> Self {
         let mut engine = Engine {
             rules: RuleSet::new(tree),
             atoms: AtomCache::default(),
@@ -490,6 +505,7 @@ impl Engine {
             dead_blocks: 0,
             deep: false,
         };
+        engine.styler.apart = apart;
         let ua = ua_sheets();
         let ranks = sheets.layers.ranks();
         let top = ranks[0];
@@ -975,6 +991,8 @@ pub(crate) struct Styler {
     pub scopes: Scopes,
     /// `blocks` beyond this come from attributes and may be dropped.
     pub rule_blocks: usize,
+    /// The only pseudo-element that rules are for, see [`Engine::with`].
+    apart: Option<PseudoElement>,
     inline: PageMap<Box<str>, u32>,
     /// Inline blocks, each with some attributes of the elements that have it.
     attributes: Vec<(u32, Rc<Attributes>)>,
@@ -1067,6 +1085,7 @@ impl Styler {
             blocks: Vec::new(),
             scopes: Scopes::default(),
             rule_blocks: 0,
+            apart: None,
             inline: PageMap::default(),
             attributes: Vec::new(),
             attribute_sets: PageMap::default(),
@@ -1176,9 +1195,11 @@ impl Styler {
             let block = self.blocks.len() as u32;
             let mut used = false;
             for selector in rule.selectors.slice() {
-                let pseudo = match selector.pseudo_element() {
-                    Some(PseudoElement::Other) => continue,
-                    p => p.copied(),
+                let pseudo = match (selector.pseudo_element().copied(), self.apart) {
+                    (Some(p), Some(apart)) if p == apart => Some(PseudoElement::Marker),
+                    (_, Some(_)) => continue,
+                    (Some(p), None) if !p.is_kept() => continue,
+                    (p, None) => p,
                 };
                 used |= add(Rule {
                     selector: selector.clone(),

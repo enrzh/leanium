@@ -5713,3 +5713,50 @@ fn half_of_white_space() {
         assert_eq!(of("white-space-collapse").as_deref(), Some(half), "{css}");
     }
 }
+
+#[test]
+fn styles_of_pseudo_elements_on_request() {
+    let doc = parse_html(
+        b"<!doctype html><style>::selection { background: lime } #a::selection { color: red }
+          input::placeholder { color: teal } @media print { input::placeholder { color: red } }</style>
+          <p id=a><b>x</b></p><i>y</i><input>",
+        Some("utf-8"),
+    );
+    let cx = StyleContext::new(1000.0, 500.0);
+    let mut cache = SheetCache::default();
+    let sheets = cache.collect(&doc, &cx, None);
+    let mut map = StyleMap::default();
+    map.restyle(&doc, &cx, &sheets, &[]);
+    let of = |tag: &str, which: &str, property: &str| {
+        let mut all = doc.descendants(doc.root());
+        let n = all.find(|&n| doc.tag_name(n) == Some(tag)).unwrap();
+        let s = map.pseudo_style(&doc, &cx, &sheets, n, which)?;
+        property_value(&s, property)
+    };
+    // Twice, as the second time it is known.
+    for _ in 0..2 {
+        // From the highlight around it.
+        assert_eq!(
+            of("b", "selection", "color").as_deref(),
+            Some("rgb(255, 0, 0)")
+        );
+        assert_eq!(
+            of("b", "selection", "background-color").as_deref(),
+            Some("rgb(0, 255, 0)")
+        );
+        assert_eq!(
+            of("i", "selection", "color").as_deref(),
+            Some("rgb(0, 0, 0)")
+        );
+        assert_eq!(
+            of("input", "placeholder", "color").as_deref(),
+            Some("rgb(0, 128, 128)")
+        );
+        assert_eq!(
+            of("i", "placeholder", "color").as_deref(),
+            Some("rgb(117, 117, 117)")
+        );
+        assert_eq!(of("i", "marker", "color"), None);
+        assert_eq!(of("i", "nothing", "color"), None);
+    }
+}
