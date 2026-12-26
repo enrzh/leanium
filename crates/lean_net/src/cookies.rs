@@ -198,6 +198,14 @@ struct Jar {
 /// Called after a change that affects cookies with an expiry (the ones a profile persists).
 pub(crate) type ChangeHook = std::sync::Arc<dyn Fn() + Send + Sync>;
 
+/// Who hears of cookies that were set, replaced or removed, see [`MemoryCookieJar::watch`].
+pub trait CookieWatch: Send + Sync {
+    /// Called on any thread, after the change and without a lock of the jar. `site` is the
+    /// registrable domain of the cookies, or the host if it has none; `None` for all sites. What
+    /// ends by its time, or makes room for others, is not told.
+    fn changed(&self, site: Option<&str>);
+}
+
 /// A thread-safe in-memory cookie jar with a byte budget (default 256 KiB).
 ///
 /// ```
@@ -211,6 +219,7 @@ pub struct MemoryCookieJar {
     jar: Mutex<Jar>,
     /// Set by a [`crate::Profile`] that persists this jar.
     on_change: Option<ChangeHook>,
+    watches: Mutex<Vec<std::sync::Weak<dyn CookieWatch>>>,
 }
 
 impl Default for MemoryCookieJar {
@@ -227,7 +236,7 @@ impl MemoryCookieJar {
 
     /// A jar that keeps at most about `bytes` bytes of cookie data.
     pub fn with_budget(bytes: usize) -> Self {
-        MemoryCookieJar { jar: Mutex::new(Jar { cookies: Vec::new(), used: 0, budget: bytes, seq: 0, max_count: usize::MAX }), on_change: None }
+        MemoryCookieJar { jar: Mutex::new(Jar { cookies: Vec::new(), used: 0, budget: bytes, seq: 0, max_count: usize::MAX }), on_change: None, watches: Mutex::default() }
     }
 
     /// A jar for a profile: limits of `budget` bytes and `max_count` cookies, and a hook that is
@@ -236,12 +245,30 @@ impl MemoryCookieJar {
         MemoryCookieJar {
             jar: Mutex::new(Jar { cookies: Vec::new(), used: 0, budget, seq: 0, max_count }),
             on_change: Some(on_change),
+            watches: Mutex::default(),
         }
     }
 
     fn changed(&self) {
         if let Some(h) = &self.on_change {
             h();
+        }
+    }
+
+    /// Has someone hear of changes for as long as it is there.
+    pub fn watch(&self, who: std::sync::Weak<dyn CookieWatch>) {
+        let mut all = self.watches.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|w| w.strong_count() > 0);
+        all.push(who);
+    }
+
+    fn tell(&self, site: Option<&str>) {
+        let all: Vec<_> = {
+            let all = self.watches.lock().unwrap_or_else(|e| e.into_inner());
+            all.iter().filter_map(std::sync::Weak::upgrade).collect()
+        };
+        for w in all {
+            w.changed(site);
         }
     }
 
@@ -302,6 +329,8 @@ impl MemoryCookieJar {
         if removed_persistent {
             self.changed();
         }
+        // Also those of others below it.
+        self.tell(None);
     }
 
     fn jar(&self) -> MutexGuard<'_, Jar> {
@@ -333,6 +362,7 @@ impl MemoryCookieJar {
         if had_persistent {
             self.changed();
         }
+        self.tell(None);
     }
 
     /// Copies of all unexpired cookies, oldest first.
@@ -385,6 +415,15 @@ impl MemoryCookieJar {
     }
 
     fn store_view(&self, url: &Url, set_cookie: &str, from_script: bool, ctx: CookieContext, view: &View, now: SystemTime) -> bool {
+        let done = self.put(url, set_cookie, from_script, ctx, view, now);
+        if let Some(host) = host_of(url) {
+            // Also if it was refused: the old one may be gone.
+            self.tell(Some(registrable_domain(&host).unwrap_or(&host)));
+        }
+        done
+    }
+
+    fn put(&self, url: &Url, set_cookie: &str, from_script: bool, ctx: CookieContext, view: &View, now: SystemTime) -> bool {
         let Some(parsed) = parse_set_cookie(set_cookie, url, now) else { return false };
         if from_script && parsed.http_only {
             return false;
@@ -1234,6 +1273,27 @@ mod tests {
         let evil = jar.snapshot().into_iter().filter(|c| c.domain.ends_with("evil.test")).count();
         assert!(evil <= MAX_PER_SITE, "{evil}");
         assert!(jar.snapshot().iter().any(|c| c.name == "keep"));
+    }
+
+    #[test]
+    fn changes_are_told_by_site() {
+        struct Heard(Mutex<Vec<Option<String>>>);
+        impl CookieWatch for Heard {
+            fn changed(&self, site: Option<&str>) {
+                self.0.lock().unwrap().push(site.map(str::to_owned));
+            }
+        }
+        let jar = MemoryCookieJar::new();
+        let heard = std::sync::Arc::new(Heard(Mutex::default()));
+        let weak = std::sync::Arc::downgrade(&heard);
+        jar.watch(weak);
+        jar.store(&u("https://a.b.example.com/"), &["s=1".to_string()]);
+        jar.set_from_script(&u("http://127.0.0.1/"), "t=1");
+        jar.clear();
+        let told = std::mem::take(&mut *heard.0.lock().unwrap());
+        assert_eq!(told, [Some("example.com".to_owned()), Some("127.0.0.1".to_owned()), None]);
+        drop(heard);
+        jar.clear();
     }
 
     #[test]
