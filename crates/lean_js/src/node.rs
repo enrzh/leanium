@@ -6,7 +6,7 @@ use crate::fastmap::{FastMap, FastSet};
 use std::collections::hash_map::Entry;
 use std::collections::VecDeque;
 
-use lean_dom::{atoms, Atom, Document, DomError, Namespace, NodeId, NodeKind};
+use lean_dom::{atoms, Atom, Document, DomError, Namespace, NodeId, NodeKind, ValueMode};
 
 use crate::mutation::MutationRecord;
 use crate::policy;
@@ -978,9 +978,10 @@ impl State {
         let old_id = self.doc.id(el);
         self.before_attribute(el, Namespace::None, name);
         let lists = self.lists_with(el, name);
+        let mode = (name == atoms::TYPE).then(|| self.doc.value_mode(el)).flatten();
         self.doc.set_attr_ns(el, Namespace::None, name, value)?;
         self.attribute_changed(el, name, old_id, lists);
-        Ok(())
+        self.type_changed(el, mode)
     }
 
     pub fn remove_attribute(&mut self, el: NodeId, name: Atom) -> Result<(), DomError> {
@@ -991,8 +992,28 @@ impl State {
         }
         self.before_attribute(el, Namespace::None, name);
         let lists = self.lists_with(el, name);
+        let mode = (name == atoms::TYPE).then(|| self.doc.value_mode(el)).flatten();
         if self.doc.remove_attr_ns(el, Namespace::None, name)? {
             self.attribute_changed(el, name, old_id, lists);
+        }
+        self.type_changed(el, mode)
+    }
+
+    /// The type of an `<input>` is another one, which had this mode before; `None` if it is
+    /// not about that. What was typed goes into the attribute if from now on nothing else
+    /// counts, and never comes back by itself.
+    fn type_changed(&mut self, el: NodeId, before: Option<ValueMode>) -> Result<(), DomError> {
+        let (Some(before), Some(now)) = (before, self.doc.value_mode(el)) else { return Ok(()) };
+        if before == now {
+            return Ok(());
+        }
+        let Some(typed) = self.doc.typed_value(el).map(str::to_owned) else { return Ok(()) };
+        self.doc.set_typed_value(el, None)?;
+        // Styles and the layout hear of it even if the attribute stays as it is.
+        self.record(MutationRecord::Attribute { element: el, name: atoms::VALUE });
+        let into_attribute = matches!(now, ValueMode::Default | ValueMode::DefaultOn);
+        if before == ValueMode::Value && into_attribute && !typed.is_empty() {
+            self.set_attribute(el, atoms::VALUE, &typed)?;
         }
         Ok(())
     }

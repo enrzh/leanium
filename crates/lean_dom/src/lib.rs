@@ -185,7 +185,7 @@ mod xml_write;
 
 pub use atom::{atoms, Atom};
 pub use document::{
-    Node as NodeRecord, DEFAULT_MAX_DEPTH, AttrRef, Doctype, Document, DomError, MemoryReport, Namespace, NodeId, NodeKind, QuirksMode,
+    Node as NodeRecord, DEFAULT_MAX_DEPTH, AttrRef, Doctype, Document, DomError, MemoryReport, Namespace, NodeId, NodeKind, QuirksMode, ValueMode,
 };
 pub use iter::{Ancestors, Children, Descendants, SiblingIndexer};
 pub use live::{
