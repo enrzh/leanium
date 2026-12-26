@@ -88,6 +88,7 @@ pub(crate) mod hsts;
 mod names;
 mod own;
 pub(crate) mod seal;
+mod secrets;
 pub(crate) mod small;
 
 use std::fmt;
@@ -322,6 +323,8 @@ struct State {
     dropped: AtomicU64,
     upgrades: AtomicU64,
     seal: Option<std::sync::Arc<seal::Seal>>,
+    /// The one for the passwords, see `secrets.rs`.
+    secrets: Option<Box<seal::Seal>>,
     /// While a bounded flush is under way: cache writes that the writer thread has not started by
     /// then are dropped instead of written.
     store_deadline: Mutex<Option<Instant>>,
@@ -399,7 +402,7 @@ impl Profile {
 
     /// Opens a profile with explicit options.
     pub fn open_with(path: impl AsRef<Path>, opts: ProfileOptions) -> Result<Profile, ProfileError> {
-        Self::open_inner(path.as_ref(), opts, None)
+        Self::open_inner(path.as_ref(), opts, None, None)
     }
 
     /// Opens a profile whose cookie, HSTS, protocol, cache-entry and cache-index files are
@@ -419,10 +422,11 @@ impl Profile {
     /// grows by 32 bytes. Entries are read whole to find their head when
     /// the cache is reconciled after a crash (plaintext profiles read only the first bytes).
     pub fn open_with_key(path: impl AsRef<Path>, opts: ProfileOptions, key: [u8; 32]) -> Result<Profile, ProfileError> {
-        Self::open_inner(path.as_ref(), opts, Some(std::sync::Arc::new(seal::Seal::new(&key))))
+        let secrets = secrets::seal_of(&key).map(Box::new);
+        Self::open_inner(path.as_ref(), opts, Some(std::sync::Arc::new(seal::Seal::new(&key))), secrets)
     }
 
-    fn open_inner(path: &Path, opts: ProfileOptions, seal: Option<std::sync::Arc<seal::Seal>>) -> Result<Profile, ProfileError> {
+    fn open_inner(path: &Path, opts: ProfileOptions, seal: Option<std::sync::Arc<seal::Seal>>, secrets: Option<Box<seal::Seal>>) -> Result<Profile, ProfileError> {
         let dir = path.to_path_buf();
         create_private_dir(&dir)?;
         tighten_dir(&dir);
@@ -509,6 +513,7 @@ impl Profile {
             dropped: AtomicU64::new(0),
             upgrades: AtomicU64::new(0),
             seal,
+            secrets,
             store_deadline: Mutex::new(None),
         });
         let th = if writable {
@@ -543,6 +548,7 @@ impl Profile {
             dropped: AtomicU64::new(0),
             upgrades: AtomicU64::new(0),
             seal: None,
+            secrets: None,
             store_deadline: Mutex::new(None),
         });
         Profile { h: Arc::new(Handle { st, th: Mutex::new(None) }) }
