@@ -61,9 +61,6 @@ pub enum Change {
     /// An element has other children in the flat tree than before, all told:
     /// a slot, or a host that got its shadow root.
     Children(NodeId),
-    /// An element got an id, lost it or has another one. Only those with one
-    /// have a place if there is nothing in them.
-    Named(NodeId),
 }
 
 impl Change {
@@ -76,6 +73,7 @@ impl Change {
                     // These only matter through styles.
                     let silent = [
                         "class",
+                        "id",
                         "style",
                         "href",
                         "title",
@@ -87,9 +85,7 @@ impl Change {
                     let silent = silent.contains(&&**name)
                         || name.starts_with("data-")
                         || name.starts_with("aria-");
-                    if &**name == "id" {
-                        out.push(Change::Named(*node));
-                    } else if !silent {
+                    if !silent {
                         out.push(Change::Content(*node));
                     }
                 }
@@ -644,7 +640,6 @@ impl<'a> Update<'a> {
             }
             match *c {
                 Change::Removed { .. } => {}
-                Change::Named(n) if self.is_placed_right(n) => {}
                 Change::Style(n, d) if d < Damage::Relayout => paint.push((n, d)),
                 Change::Style(n, d) if self.stays(n) && !(few && self.is_small_block(n)) => {
                     paint.push((n, d));
@@ -668,7 +663,6 @@ impl<'a> Update<'a> {
                 Change::Style(n, _)
                 | Change::Inserted(n)
                 | Change::Content(n)
-                | Change::Named(n)
                 | Change::Children(n) => n,
             };
             match self.built_at_once(n)? {
@@ -685,7 +679,6 @@ impl<'a> Update<'a> {
                 Change::Style(n, _)
                 | Change::Inserted(n)
                 | Change::Content(n)
-                | Change::Named(n)
                 | Change::Children(n) => n,
             };
             w.0 = self.ancestors(n).count();
@@ -694,9 +687,7 @@ impl<'a> Update<'a> {
         for (_, gone, c) in work {
             match (gone, c) {
                 (Some((parent, id)), _) => self.removed(parent, id)?,
-                (_, Change::Content(n) | Change::Children(n) | Change::Named(n)) => {
-                    self.content(n)?
-                }
+                (_, Change::Content(n) | Change::Children(n)) => self.content(n)?,
                 (_, Change::Inserted(n)) => self.element(n, true)?,
                 (_, Change::Style(n, _)) => self.element(n, false)?,
                 _ => {}
@@ -992,20 +983,6 @@ impl<'a> Update<'a> {
         }
     }
 
-    /// Whether an element has a box, if its id is why it should.
-    fn is_placed_right(&self, n: NodeId) -> bool {
-        let alive = self.doc.is_alive(n) && self.doc.is_element(n);
-        let st = self.map.get(n).filter(|_| alive);
-        if st.is_none_or(|s| s.layout.display != Display::Inline) {
-            return true;
-        }
-        let id = self.box_of(n);
-        match self.doc.id(n) {
-            Some(_) => id != NONE,
-            None => id == NONE || self.b(id).first != NONE,
-        }
-    }
-
     /// The host instead of a shadow root, which is not in the flat tree.
     fn host_or(&self, n: NodeId) -> NodeId {
         match self.r.flat && self.doc.is_shadow_root(n) {
@@ -1139,7 +1116,6 @@ impl<'a> Update<'a> {
                 let field = matches!(self.doc.tag(*n), Some(INPUT | TEXTAREA | IMG));
                 !self.doc.is_text(*n) && !field
             }
-            (_, Change::Named(_)) => false,
             (_, Change::Inserted(n)) => nodes(*n),
             (_, Change::Style(n, _)) => {
                 let index = self.r.index.as_ref();

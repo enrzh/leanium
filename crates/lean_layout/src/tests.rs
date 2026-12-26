@@ -3347,3 +3347,24 @@ fn boxes_that_are_alone_on_a_line_start_where_it_is_aligned() {
         assert_eq!(one(style, "p", "") - zero, block, "{style}");
     }
 }
+
+/// The marks of scripts that wait until a place comes into view often have no id.
+#[test]
+fn elements_with_nothing_inside_have_a_place() {
+    let p = page("<div style='height:80px'></div><nav><span class=mark></span><div>x</div></nav><p id=a style='margin:0'>x<b><i></i></b>y</p>");
+    let place = |tag: &str| {
+        let node = p.doc.descendants(p.doc.root()).find(|n| p.doc.tag_name(*n) == Some(tag)).unwrap();
+        p.out.node_rect(node).unwrap()
+    };
+    let mark = place("span");
+    assert_eq!((mark.x, mark.y, mark.width, mark.height), (0.0, 80.0, 0.0, 0.0));
+    assert_eq!(place("b").x, place("i").x);
+    assert!(place("i").x > 0.0 && place("i").width == 0.0);
+    // The line is not in the way of the block behind it.
+    assert_eq!(p.rect("a").y, 100.0);
+    // Spaces around it do not make a line, and on a line it counts.
+    let high = |inside: &str| page(&format!("<div id=a>{inside}</div>")).rect("a").height;
+    assert_eq!(high("\n <b></b>\n <div>x</div>\n <b></b>\n"), 20.0);
+    assert_eq!(high("\n <b></b>\n"), 0.0);
+    assert_eq!(high("x <b style='line-height:60px'></b>"), 60.0);
+}

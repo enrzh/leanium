@@ -145,7 +145,7 @@ pub(crate) fn for_layout(
     }
     if !unseen.is_empty() {
         changes.retain(|c| match *c {
-            Change::Style(n, _) | Change::Inserted(n) | Change::Content(n) | Change::Children(n) | Change::Named(n) => {
+            Change::Style(n, _) | Change::Inserted(n) | Change::Content(n) | Change::Children(n) => {
                 !unseen.contains(&n) && !above(doc, n).any(|n| unseen.contains(&n))
             }
             _ => true,
