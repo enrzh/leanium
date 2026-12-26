@@ -1269,6 +1269,7 @@ impl<'a> PageSession<'a> {
         let mut services = Services::new(page, opts.image_decoded_budget);
         services.dialogs = opts.dialogs.clone();
         services.gone = cancel.clone();
+        services.notifications = options.notifications;
         if let Some(drawn) = drawn {
             services.canvases = drawn;
         }
