@@ -93,7 +93,14 @@ pub fn act(command: &Command) -> Option<Act> {
         Command::Access(on) => Act::Access(*on),
         Command::Touch(node, touch) => Act::Touch(*node, *touch),
         Command::Spell(on) => Act::Spell(*on),
-        Command::Markup(html) if html.len() <= MAX_PASTE => Act::Markup(html.clone()),
+        Command::Paste { key, mods, text, html } => {
+            let (key, mods, text) = (key_out(key), bits(*mods), text.clone());
+            if text.len().saturating_add(html.len()) <= MAX_PASTE {
+                Act::Paste { key, mods, text, html: html.clone() }
+            } else {
+                Act::Key { key, mods, down: true, paste: Some(text) }
+            }
+        }
         Command::Respell(word) if word.len() <= MAX_WORD => Act::Respell(word.clone()),
         _ => return None,
     })
@@ -134,7 +141,7 @@ pub fn command(act: Act) -> Command {
         Act::Touch(node, touch) => Command::Touch(node, touch),
         Act::Spell(on) => Command::Spell(on),
         Act::Respell(word) => Command::Respell(word),
-        Act::Markup(html) => Command::Markup(html),
+        Act::Paste { key, mods: m, text, html } => Command::Paste { key: key_in(key), mods: mods(m), text, html },
     }
 }
 

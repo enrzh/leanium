@@ -621,7 +621,7 @@ fn show(open: Open, body: Supplied, port: &Port, (messages, bell): (&Messages, m
 /// would be one for each move of the pointer. Not what often opens a dialog: the page
 /// is seen behind that as it was before.
 fn is_brief(next: Option<&(u64, Down)>) -> bool {
-    let presses = |act: &Act| matches!(act, Act::Mouse { kind: 2 | 3, .. } | Act::Key { .. } | Act::Compose { .. } | Act::Eval(_) | Act::Leave);
+    let presses = |act: &Act| matches!(act, Act::Mouse { kind: 2 | 3, .. } | Act::Key { .. } | Act::Paste { .. } | Act::Compose { .. } | Act::Eval(_) | Act::Leave);
     next.is_some_and(|(_, message)| !matches!(message, Down::Act(act) if presses(act)))
 }
 

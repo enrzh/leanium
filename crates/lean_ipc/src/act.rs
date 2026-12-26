@@ -82,9 +82,9 @@ pub enum Act {
     Spell(bool),
     /// The user has chosen this for the word at the caret.
     Respell(String),
-    /// What is in the clipboard as markup, for the key that comes next and pastes. At most
-    /// [`MAX_PASTE`] long.
-    Markup(String),
+    /// The key that pastes went down, and the clipboard has markup as well. Both together are
+    /// at most [`MAX_PASTE`] long.
+    Paste { key: Key, mods: u8, text: String, html: String },
 }
 
 /// What a page wants, or says.
@@ -295,10 +295,16 @@ impl Act {
                 to.u8(43);
                 to.text(cut(word, MAX_WORD));
             }
-            Act::Markup(html) => {
+            Act::Paste { key, mods, text, html } => {
                 to.u8(44);
+                to.u8(key.code);
+                to.u8(key.f);
+                to.text(cut(&key.text, MAX_TITLE));
+                to.u8(*mods);
+                let text = cut(text, MAX_PASTE);
+                to.text(text);
                 // A part of it would be something else.
-                to.text(if html.len() <= MAX_PASTE { html.as_str() } else { "" });
+                to.text(if html.len() <= MAX_PASTE - text.len() { html.as_str() } else { "" });
             }
         }
     }
@@ -333,7 +339,12 @@ impl Act {
             41 => Act::Touch(from.u32()?, Touch::read(from)?),
             42 => Act::Spell(from.bool()?),
             43 => Act::Respell(text(from, MAX_WORD)?),
-            44 => Act::Markup(text(from, MAX_PASTE)?),
+            44 => {
+                let key = Key { code: from.u8()?, f: from.u8()?, text: text(from, MAX_TITLE)? };
+                let (mods, words) = (from.u8()?, text(from, MAX_PASTE)?);
+                let html = text(from, MAX_PASTE - words.len())?;
+                Act::Paste { key, mods, text: words, html }
+            }
             _ => return Err(Fault::Value("act")),
         })
     }

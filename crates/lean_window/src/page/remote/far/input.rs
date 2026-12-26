@@ -49,7 +49,7 @@ fn note<T>(all: &mut VecDeque<T>, new: T) {
 
 /// Whether this comes from the keyboard.
 pub(in crate::page::remote) fn is_typed(request: Option<&(u64, Request)>) -> bool {
-    matches!(request, Some((_, Request::Session(Command::Key { .. } | Command::Markup(_) | Command::Compose { .. }))))
+    matches!(request, Some((_, Request::Session(Command::Key { .. } | Command::Paste { .. } | Command::Compose { .. }))))
 }
 
 /// Where the first command is that does not have to wait for the keys before it: what is no
@@ -78,7 +78,8 @@ pub(in crate::page::remote) fn overtakes(requests: &VecDeque<(u64, Request)>) ->
 /// Whether more waits than there is room for.
 pub(in crate::page::remote) fn is_too_much(requests: &VecDeque<(u64, Request)>) -> bool {
     let bytes = |(_, request): &(u64, Request)| match request {
-        Request::Session(Command::Key { paste: Some(text), .. } | Command::Markup(text) | Command::Compose { text, .. }) => text.len(),
+        Request::Session(Command::Key { paste: Some(text), .. } | Command::Compose { text, .. }) => text.len(),
+        Request::Session(Command::Paste { text, html, .. }) => text.len().saturating_add(html.len()),
         _ => 0,
     };
     requests.len() > MAX_WAITING || requests.iter().map(bytes).fold(0, usize::saturating_add) > MAX_PASTED
@@ -223,7 +224,7 @@ impl Far {
                 return true;
             }
             Command::Files { ask, paths } => return self.hand(*ask, paths),
-            Command::Key { .. } | Command::Markup(_) | Command::Compose { .. } => {}
+            Command::Key { .. } | Command::Paste { .. } | Command::Compose { .. } => {}
             _ => return false,
         }
         let moves = command.moves_keyboard();
@@ -240,7 +241,7 @@ impl Far {
         // While another document is on its way, or none can come.
         let Some(frame) = self.frames.get_mut(&number).filter(|f| f.open) else { return true };
         match command {
-            Command::Key { key, mods, down: true, .. } => {
+            Command::Key { key, mods, down: true, .. } | Command::Paste { key, mods, .. } => {
                 if *key != Key::Escape && !key.is_modifier() {
                     (frame.pressed, frame.touched) = (Some(Instant::now()), Some(Instant::now()));
                 }
@@ -322,7 +323,7 @@ impl Far {
             Command::Wheel { .. } => None,
             // Keys do not go through the page. If it has this one, it takes the keyboard to
             // be in the frame.
-            Command::Key { .. } => {
+            Command::Key { .. } | Command::Paste { .. } => {
                 if self.keyboard.is_at(turn, parent) {
                     self.settle_keys(Some(number));
                 }
@@ -477,6 +478,11 @@ mod tests {
         let few: VecDeque<_> = [key(MAX_PASTED), key(0)].into();
         let much: VecDeque<_> = [key(MAX_PASTED), key(1)].into();
         let many: VecDeque<_> = (0..=MAX_WAITING).map(|_| key(0)).collect();
+        let rich = |html: usize| {
+            let (text, html) = ("a".repeat(MAX_PASTED), "a".repeat(html));
+            (1, Request::Session(Command::Paste { key: Key::Text("v".into()), mods: Mods::default(), text, html }))
+        };
+        assert!(is_typed(Some(&rich(0))) && !is_too_much(&[rich(0)].into()) && is_too_much(&[rich(1)].into()));
         assert!(!is_too_much(&few) && is_too_much(&much) && is_too_much(&many));
     }
 

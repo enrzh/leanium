@@ -1,7 +1,7 @@
 //! The messages of a page as still pictures.
 
 use lean_ipc::access::{Node, Role, Touch, Tree, Words};
-use lean_ipc::act::{Act, Field, Tell};
+use lean_ipc::act::{Act, Field, Key, Tell, MAX_PASTE};
 use lean_ipc::devices::{asked, question, DecoderAct, DecoderNews, Refusal, SpeakerAct, SpeakerNews};
 use lean_ipc::favor::{Ask, Deed, Favor, List, Marks, Picked, PlayerMark, Post, Question, Reply, Saved, ScrollMark};
 use lean_ipc::frame_want::{Framed, Lets, Shown, MAX_LET, MAX_LET_ORIGIN, MAX_SANDBOXES, UNKNOWN};
@@ -461,9 +461,13 @@ fn words_about_far_frames() {
 
 #[test]
 fn what_is_read_aloud_and_checked_arrives() {
-    for act in [Act::Access(true), Act::Markup("<b>a</b>".into()), Act::Touch(9, Touch::Press), Act::Touch(9, Touch::Show), Act::Spell(false), Act::Respell("word".into())] {
+    for act in [Act::Access(true), Act::Touch(9, Touch::Press), Act::Touch(9, Touch::Show), Act::Spell(false), Act::Respell("word".into())] {
         there_and_back(Down::Act(act));
     }
+    let paste = |text: String, html: String| Act::Paste { key: Key { code: 0, f: 0, text: "v".into() }, mods: 8, text, html };
+    there_and_back(Down::Act(paste("a".into(), "<b>a</b>".into())));
+    // Both are as long as one may be.
+    there_and_back(Down::Act(paste("a".repeat(MAX_PASTE - 1), "b".into())));
     let text = Node { id: 2, role: Role::Text, name: "Hello".into(), ..Node::default() };
     let nodes = vec![Node { id: 1, role: Role::Page, ..Node::default() }, text];
     there_and_back(Up::Access(Tree { nodes, focus: Some(2), cut: false }));

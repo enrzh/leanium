@@ -1,7 +1,7 @@
 //! Editing as in `contenteditable`. `[` and `]` are the ends of the selection, `|` the caret.
 
 use lean_dom::{
-    clean_html, copy_html, parse_html, reach, step, Boundary, Document, EditCommand, EditStep, Editing, NodeId,
+    clean_html, copy_html, copy_text, parse_html, reach, step, Boundary, Document, EditCommand, EditStep, EditTree, Editing, NodeId, Seen,
 };
 
 struct Page {
@@ -218,9 +218,93 @@ fn only_harmless_markup() {
 #[test]
 fn copies_what_is_selected() {
     let p = page("<p>a<b>b[c</b>d]e</p>");
-    assert_eq!(copy_html(&p.doc, p.at.0, p.at.1), "<b>c</b>d");
+    assert_eq!(copy_html(&p.doc, p.at.0, p.at.1, &|_| Seen::All), "<b>c</b>d");
     let p = page("<ul><li>a[b</li><li>c]d</li></ul>");
-    assert_eq!(copy_html(&p.doc, p.at.1, p.at.0), "<ul><li>b</li><li>c</li></ul>");
+    assert_eq!(copy_html(&p.doc, p.at.1, p.at.0, &|_| Seen::All), "<ul><li>b</li><li>c</li></ul>");
     let p = page("<b><i>a[b]</i></b>");
-    assert_eq!(copy_html(&p.doc, p.at.0, p.at.1), "<b><i>b</i></b>");
+    assert_eq!(copy_html(&p.doc, p.at.0, p.at.1, &|_| Seen::All), "<b><i>b</i></b>");
+}
+
+#[test]
+fn copies_only_what_is_seen() {
+    let p = page("<p>[a<b data-s=n>b<i data-s=a>c</i></b><u data-s=b>d<i data-s=a>e</i><img></u><script>f</script>g]</p>");
+    let seen = |n| match p.doc.attr_by_name(n, "data-s") {
+        Some("n") => Seen::Nothing,
+        Some("b") => Seen::Below,
+        _ => Seen::All,
+    };
+    assert_eq!(copy_text(&p.doc, p.at.0, p.at.1, &seen), "aeg");
+    let html = clean_html(&copy_html(&p.doc, p.at.0, p.at.1, &seen), &|a| Some(a.to_owned()));
+    assert_eq!(html, "a<i>e</i><img>g");
+    // Also if all of it is in what hides it.
+    for (html, text) in [("<p data-s=n><i>[a]</i></p>", ""), ("<p data-s=b>[a]</p>", ""), ("<p data-s=b><i data-s=a>[a]</i></p>", "a")] {
+        let p = page(html);
+        let seen = |n| match p.doc.attr_by_name(n, "data-s") {
+            Some("n") => Seen::Nothing,
+            Some("b") => Seen::Below,
+            _ => Seen::All,
+        };
+        assert_eq!(copy_text(&p.doc, p.at.0, p.at.1, &seen), text, "{html}");
+    }
+}
+
+/// A document that takes no markup.
+struct Full(Document);
+
+impl EditTree for Full {
+    fn doc(&self) -> &Document {
+        &self.0
+    }
+    fn insert(&mut self, parent: NodeId, child: NodeId, before: Option<NodeId>) -> bool {
+        EditTree::insert(&mut self.0, parent, child, before)
+    }
+    fn detach(&mut self, node: NodeId) -> bool {
+        EditTree::detach(&mut self.0, node)
+    }
+    fn replace(&mut self, node: NodeId, at: usize, count: usize, text: &str) -> bool {
+        EditTree::replace(&mut self.0, node, at, count, text)
+    }
+    fn set_attr(&mut self, node: NodeId, name: &str, value: Option<&str>) -> bool {
+        EditTree::set_attr(&mut self.0, node, name, value)
+    }
+    fn element(&mut self, tag: &str) -> Option<NodeId> {
+        EditTree::element(&mut self.0, tag)
+    }
+    fn text(&mut self, text: &str) -> Option<NodeId> {
+        EditTree::text(&mut self.0, text)
+    }
+    fn copy(&mut self, node: NodeId) -> Option<NodeId> {
+        EditTree::copy(&mut self.0, node)
+    }
+    fn parse(&mut self, _: NodeId, _: &str) -> Vec<NodeId> {
+        Vec::new()
+    }
+}
+
+#[test]
+fn refused_markup_deletes_nothing() {
+    let Page { doc, host, at, mut editing } = page("<p>a[b]c</p>");
+    let mut full = Full(doc);
+    assert!(editing.run(&mut full, at, &EditCommand::Html("<b>x</b>".into()), false).is_none());
+    assert_eq!(full.0.text_content(host), "abc");
+}
+
+#[test]
+fn the_last_step_can_be_taken_back_whatever_its_size() {
+    let text = "a".repeat(17 << 20);
+    let mut p = page(&format!("[<p>{text}</p><p>b</p>]"));
+    let done = p.editing.run(&mut p.doc, p.at, &EditCommand::Delete { step: EditStep::Char, back: true }, false).expect("done");
+    let done = p.editing.run(&mut p.doc, done.selected, &EditCommand::Text("c".into()), false).expect("done");
+    assert!(done.changed && p.editing.undo(&mut p.doc, p.host, false).is_some());
+    // What was removed before took too much.
+    assert!(!p.editing.can_undo(p.host, false));
+}
+
+#[test]
+fn a_look_for_the_next_letter_holds_its_place() {
+    let mut p = page("<p>a|</p>");
+    p.editing.exec(&mut p.doc, p.at, "bold", "", false).expect("done");
+    assert!(p.editing.held().contains(&p.at.0.node));
+    p.editing.undo(&mut p.doc, p.host, false);
+    assert!(!p.editing.held().contains(&p.at.0.node));
 }

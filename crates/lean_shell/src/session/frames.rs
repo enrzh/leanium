@@ -397,14 +397,12 @@ impl PageSession<'_> {
     pub(super) fn key_in_frame(&mut self, key: &Key, mods: Mods, down: bool, paste: &Option<String>) -> bool {
         let Some(node) = self.input.focus.filter(|&f| self.frame(f).is_some()) else { return false };
         self.pass_turn(node);
-        self.order(node, Order::Command(Command::Key { key: key.clone(), mods, down, paste: paste.clone() }));
-        true
-    }
-
-    /// The same for markup from the clipboard.
-    pub(super) fn markup_in_frame(&mut self, html: &str) -> bool {
-        let Some(node) = self.input.focus.filter(|&f| self.frame(f).is_some()) else { return false };
-        self.order(node, Order::Command(Command::Markup(html.to_owned())));
+        let (key, paste) = (key.clone(), paste.clone());
+        let command = match self.input.hosted.take_html() {
+            Some(html) => Command::Paste { key, mods, text: paste.unwrap_or_default(), html },
+            None => Command::Key { key, mods, down, paste },
+        };
+        self.order(node, Order::Command(command));
         true
     }
 

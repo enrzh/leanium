@@ -1,11 +1,15 @@
 //! What is done to whole lines: headings, lists, how far they are in, and their side.
 
-use super::edit::{Editor, MOST};
+use super::edit::Editor;
 use super::flow::{is_cell, is_list, Role, Spot};
 use super::format::style_of;
 use super::Tree;
 use crate::NodeId;
 use std::cmp::Ordering;
+
+/// Lines that one command goes through at most, as each is compared with the end. More stay as
+/// they are.
+const LINES: usize = 5000;
 
 /// A place that is found again when the nodes around it are others.
 #[derive(Clone, Copy)]
@@ -63,7 +67,7 @@ impl<T: Tree> Editor<'_, T> {
         let last = self.mark(end);
         let mut out: Vec<NodeId> = Vec::new();
         let mut at = self.flow().enter(start);
-        for _ in 0..MOST {
+        for _ in 0..LINES {
             let block = self.flow().block(at);
             let simple = matches!(
                 self.tag(block),

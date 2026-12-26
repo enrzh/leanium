@@ -1007,7 +1007,7 @@ impl Remote<'_> {
         let presses = match command {
             Command::Mouse { kind: MouseKind::Down(_), .. } | Command::Compose { acts: true, .. } => true,
             Command::Touch(_, Touch::Press) | Command::Respell(_) => true,
-            Command::Key { key, down: true, .. } => *key != Key::Escape && !key.is_modifier(),
+            Command::Key { key, down: true, .. } | Command::Paste { key, .. } => *key != Key::Escape && !key.is_modifier(),
             _ => false,
         };
         if presses {
@@ -1016,7 +1016,7 @@ impl Remote<'_> {
         }
         match command {
             Command::Scroll(x, y) => self.scroll = (*x, *y),
-            Command::Key { key, mods, down: true, .. } => {
+            Command::Key { key, mods, down: true, .. } | Command::Paste { key, mods, .. } => {
                 if far::is_copy(key, *mods) {
                     self.copies = true;
                 }

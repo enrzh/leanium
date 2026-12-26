@@ -3661,10 +3661,11 @@ impl Browser {
         let paste = pastes.then(clipboard::read);
         // Only what can be edited makes something of it, and with Shift the user wants text.
         let rich = pastes && !mods.shift && s.live.listens.editing;
-        if let Some(html) = rich.then(clipboard::read_html).flatten() {
-            s.page.send(Command::Markup(html));
-        }
-        s.acting = s.page.send(Command::Key { key: key.clone(), mods, down: true, paste });
+        // In one message: script may move the keyboard at any time.
+        s.acting = s.page.send(match rich.then(clipboard::read_html).flatten() {
+            Some(html) => Command::Paste { key: key.clone(), mods, text: paste.unwrap_or_default(), html },
+            None => Command::Key { key: key.clone(), mods, down: true, paste },
+        });
         let press = (s.page.id, key.clone());
         if !self.down.contains(&press) {
             self.down.truncate(REMEMBERED - 1);

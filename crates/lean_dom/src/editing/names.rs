@@ -187,7 +187,7 @@ impl Editing {
         if command == "defaultparagraphseparator" {
             return Ok(if self.paragraphs { "p" } else { "div" }.to_owned());
         }
-        let (flow, start, end) = self.look(doc, at, keeps).ok_or(None)?;
+        let Some((flow, start, end)) = self.look(doc, at, keeps) else { return Err(None) };
         if toggle(&command).is_some() || side(&command).is_some() || command.ends_with("list") {
             return Ok(self.state(doc, at, &command, keeps).to_string());
         }

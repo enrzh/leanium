@@ -7,7 +7,7 @@
 //! every event and may change all of it, so nothing is carried over one but the host, and
 //! that is asked for again.
 //!
-//! SEAM: text cannot be dragged. In a frame, only plain text is pasted.
+//! SEAM: text cannot be dragged.
 
 use lean_dom::{Boundary, EditCommand, EditStep, Edited, Editing, EditingHost, StaticRange};
 use lean_layout::TextPosition;
@@ -31,7 +31,7 @@ pub(in crate::session) struct Hosted {
     composing: Option<(NodeId, usize, usize)>,
     /// An input method works, also while there is nothing of it.
     composes: bool,
-    /// Markup from the clipboard, for the next key.
+    /// Markup from the clipboard, while the key that pastes is handled.
     html: Option<String>,
 }
 
@@ -41,8 +41,12 @@ impl Hosted {
         (self.goal, self.composing, self.composes) = (None, None, false);
     }
 
-    pub(in crate::session) fn forget_html(&mut self) {
-        self.html = None;
+    pub(in crate::session) fn hold_html(&mut self, html: Option<String>) {
+        self.html = html;
+    }
+
+    pub(in crate::session) fn take_html(&mut self) -> Option<String> {
+        self.html.take()
     }
 }
 
@@ -650,16 +654,9 @@ impl PageSession<'_> {
 
     // ----- keys -----
 
-    /// Markup in the clipboard, for the key that comes next.
-    pub(in crate::session) fn hold_html(&mut self, html: String) {
-        if !self.markup_in_frame(&html) {
-            self.input.hosted.html = Some(html);
-        }
-    }
-
     /// What a key does in a host. Returns whether it did anything.
     pub(super) fn host_key(&mut self, key: &Key, mods: Mods, paste: Option<String>) -> bool {
-        let html = self.input.hosted.html.take();
+        let html = self.input.hosted.take_html();
         let Some(host) = self.host_now() else { return false };
         self.enter_host();
         let (plain, host) = (host.plain, host.node);

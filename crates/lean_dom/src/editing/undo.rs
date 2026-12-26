@@ -7,14 +7,15 @@ use std::collections::{HashSet, VecDeque};
 
 /// Commands that can be taken back, for one host.
 const ENTRIES: usize = 200;
-/// Bytes that they take together, about.
-const BYTES: usize = 4 << 20;
+/// Bytes that they take together, about. The last one stays in any case.
+const BYTES: usize = 16 << 20;
 const HOSTS: usize = 8;
 
 #[derive(Debug)]
 enum Op {
     Insert { parent: NodeId, child: NodeId, before: Option<NodeId> },
-    Remove { parent: NodeId, child: NodeId, before: Option<NodeId> },
+    /// `size` is for all that goes with it, as only this keeps it. 0 if it is only moved.
+    Remove { parent: NodeId, child: NodeId, before: Option<NodeId>, size: usize },
     /// `old` was at a place in UTF-16 units, and now it is `new`.
     Text { node: NodeId, at: usize, old: String, new: String },
     Attr { node: NodeId, name: String, old: Option<String>, new: Option<String> },
@@ -23,11 +24,18 @@ enum Op {
 impl Op {
     fn bytes(&self) -> usize {
         64 + match self {
-            Op::Insert { .. } | Op::Remove { .. } => 0,
+            Op::Insert { .. } => 0,
+            Op::Remove { size, .. } => *size,
             Op::Text { old, new, .. } => old.len() + new.len(),
             Op::Attr { name, old, new, .. } => name.len() + [old, new].into_iter().flatten().map(String::len).sum::<usize>(),
         }
     }
+}
+
+/// The bytes of a node with all in it, about.
+fn size_of(doc: &Document, node: NodeId) -> usize {
+    let own = |n: NodeId| 64 + doc.text(n).map_or(0, str::len) + doc.attrs(n).map(|a| 16 + a.value.len()).sum::<usize>();
+    std::iter::once(node).chain(doc.descendants(node)).map(own).fold(0, usize::saturating_add)
 }
 
 /// Writes down what is done to a tree.
@@ -44,6 +52,17 @@ impl<'t, T: Tree> Logged<'t, T> {
     pub fn has_changed(&self) -> bool {
         !self.ops.is_empty()
     }
+
+    fn take(&mut self, child: NodeId, moves: bool) -> bool {
+        let Some(parent) = self.doc().parent(child) else { return true };
+        let before = self.doc().next_sibling(child);
+        let size = if moves { 0 } else { size_of(self.doc(), child) };
+        let done = self.tree.detach(child);
+        if done {
+            self.ops.push(Op::Remove { parent, child, before, size });
+        }
+        done
+    }
 }
 
 impl<T: Tree> Tree for Logged<'_, T> {
@@ -55,7 +74,7 @@ impl<T: Tree> Tree for Logged<'_, T> {
         if before == Some(child) {
             return true;
         }
-        if self.doc().parent(child).is_some() && !self.detach(child) {
+        if self.doc().parent(child).is_some() && !self.take(child, true) {
             return false;
         }
         let done = self.tree.insert(parent, child, before);
@@ -66,13 +85,7 @@ impl<T: Tree> Tree for Logged<'_, T> {
     }
 
     fn detach(&mut self, child: NodeId) -> bool {
-        let Some(parent) = self.doc().parent(child) else { return true };
-        let before = self.doc().next_sibling(child);
-        let done = self.tree.detach(child);
-        if done {
-            self.ops.push(Op::Remove { parent, child, before });
-        }
-        done
+        self.take(child, false)
     }
 
     fn replace(&mut self, node: NodeId, at: usize, count: usize, text: &str) -> bool {
@@ -144,11 +157,21 @@ pub(crate) struct History {
     all: Vec<Stack>,
     /// Every node in there.
     held: HashSet<NodeId>,
+    /// One more, where the next letter has a look of its own.
+    more: Option<NodeId>,
 }
 
 impl History {
     pub fn held(&self) -> &HashSet<NodeId> {
         &self.held
+    }
+
+    /// Holds one more node, in place of the last one.
+    pub fn hold(&mut self, more: Option<NodeId>) {
+        if self.more != more {
+            self.more = more;
+            self.count();
+        }
     }
 
     pub fn has(&self, host: NodeId, redo: bool) -> bool {
@@ -192,7 +215,7 @@ impl History {
         stack.ahead.clear();
         for op in &ops {
             match op {
-                Op::Insert { parent, child, before } | Op::Remove { parent, child, before } => {
+                Op::Insert { parent, child, before } | Op::Remove { parent, child, before, .. } => {
                     self.held.extend([*parent, *child]);
                     self.held.extend(before);
                 }
@@ -213,7 +236,7 @@ impl History {
             _ => stack.back.push_back(Entry { ops, before, after, kind, bytes }),
         }
         let mut sum: usize = stack.back.iter().map(|e| e.bytes).sum();
-        while stack.back.len() > ENTRIES || sum > BYTES {
+        while stack.back.len() > ENTRIES || sum > BYTES && stack.back.len() > 1 {
             let Some(old) = stack.back.pop_front() else { break };
             sum -= old.bytes.min(sum);
             lost = true;
@@ -225,13 +248,14 @@ impl History {
 
     fn count(&mut self) {
         self.held.clear();
+        self.held.extend(self.more);
         for s in &self.all {
             self.held.insert(s.host);
             for e in s.back.iter().chain(&s.ahead) {
                 self.held.extend([e.before.0.node, e.before.1.node, e.after.0.node, e.after.1.node]);
                 for op in &e.ops {
                     match op {
-                        Op::Insert { parent, child, before } | Op::Remove { parent, child, before } => {
+                        Op::Insert { parent, child, before } | Op::Remove { parent, child, before, .. } => {
                             self.held.extend([*parent, *child]);
                             self.held.extend(before);
                         }
@@ -295,7 +319,7 @@ fn merge(ops: &mut Vec<Op>, op: Op) {
 fn run<T: Tree>(tree: &mut T, op: &Op, back: bool) -> bool {
     let doc = tree.doc();
     match op {
-        Op::Insert { parent, child, before } | Op::Remove { parent, child, before } => {
+        Op::Insert { parent, child, before } | Op::Remove { parent, child, before, .. } => {
             if matches!(op, Op::Insert { .. }) == back {
                 doc.parent(*child) == Some(*parent) && tree.detach(*child)
             } else {

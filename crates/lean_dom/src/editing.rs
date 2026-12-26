@@ -298,6 +298,7 @@ impl Editing {
     /// the page has changed what it was about.
     pub fn undo<T: Tree>(&mut self, tree: &mut T, host: NodeId, redo: bool) -> Option<Done> {
         self.pending = None;
+        self.history.hold(None);
         let selected = self.history.travel(tree, host, redo)?;
         Some(Done { selected, changed: true })
     }
@@ -308,6 +309,7 @@ impl Editing {
     pub fn run<T: Tree>(&mut self, tree: &mut T, at: (Boundary, Boundary), command: &Command, keeps: bool) -> Option<Done> {
         let (host, first, last) = ordered(tree.doc(), at, self.design)?;
         let pending = self.pending.take().filter(|p| p.0 == first && first == last).map(|p| p.1);
+        self.history.hold(None);
         if host.plain && matches!(command, Command::Format(_)) {
             return None;
         }
@@ -330,10 +332,8 @@ impl Editing {
                     kind = Some(Going::Typing);
                 }
                 let text = text.replace("\r\n", "\n").replace('\r', "\n");
-                for (i, line) in text.split('\n').enumerate() {
-                    if i > edit::MOST {
-                        break;
-                    }
+                // What is more than that is one line.
+                for (i, line) in text.splitn(edit::MOST, '\n').enumerate() {
                     if i > 0 {
                         at = e.insert_paragraph(at);
                     }
@@ -352,17 +352,21 @@ impl Editing {
                 }
                 end = at;
             }
-            Command::Paragraph | Command::Break | Command::Html(_) => {
+            Command::Html(html) => {
+                // First, as nothing is to be lost if it is refused.
+                let block = e.flow().block(start);
+                let nodes = e.tree.parse(block, html);
+                if nodes.is_empty() && !html.trim().is_empty() {
+                    return None;
+                }
+                let at = if collapsed { start } else { e.delete(start, end, false) };
+                end = e.insert_nodes(at, nodes);
+            }
+            Command::Paragraph | Command::Break => {
                 let at = if collapsed { start } else { e.delete(start, end, false) };
                 end = match command {
                     Command::Paragraph => e.insert_paragraph(at),
-                    Command::Break => e.insert_break(at),
-                    Command::Html(html) => {
-                        let block = e.flow().block(at);
-                        let nodes = e.tree.parse(block, html);
-                        e.insert_nodes(at, nodes)
-                    }
-                    _ => at,
+                    _ => e.insert_break(at),
                 };
             }
             Command::Delete { step, back } => {
@@ -390,6 +394,7 @@ impl Editing {
                         looks.retain(|l| l.kind != look.kind);
                         looks.push(look);
                         self.pending = Some((first, looks));
+                        self.history.hold(Some(first.node));
                         return Some(Done { selected: at, changed: false });
                     }
                 }
@@ -496,9 +501,31 @@ impl<T: Tree> Editor<'_, T> {
     }
 }
 
+/// What the user sees of an element, and may select.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seen {
+    /// Nothing, and nothing of what is in it, as with `display: none`.
+    Nothing,
+    /// Not itself, but an element in it may be, as with `visibility: hidden` and
+    /// `user-select: none`.
+    Below,
+    /// It is seen.
+    All,
+}
+
 /// Markup of what is between two places, with the elements around it that say how it looks.
-/// It still has all that a page put there, see [`clean_html`].
-pub fn copy_html(doc: &Document, from: Boundary, to: Boundary) -> String {
+/// It still has all attributes that a page put there, see [`clean_html`], but only what `seen`
+/// says is seen.
+pub fn copy_html(doc: &Document, from: Boundary, to: Boundary, seen: &dyn Fn(NodeId) -> Seen) -> String {
+    copy(doc, from, to, seen, false)
+}
+
+/// The texts between two places, as far as they are seen.
+pub fn copy_text(doc: &Document, from: Boundary, to: Boundary, seen: &dyn Fn(NodeId) -> Seen) -> String {
+    copy(doc, from, to, seen, true)
+}
+
+fn copy(doc: &Document, from: Boundary, to: Boundary, seen: &dyn Fn(NodeId) -> Seen, plain: bool) -> String {
     let (start, end) = match doc.compare_boundaries(from, to) {
         Some(Ordering::Greater) => (to, from),
         Some(_) => (from, to),
@@ -511,7 +538,7 @@ pub fn copy_html(doc: &Document, from: Boundary, to: Boundary) -> String {
         let n = node_at(at);
         std::iter::once(n).chain(doc.ancestors(n)).collect()
     };
-    let copy = Copy { doc, start, end, starts: path(start), ends: path(end) };
+    let copy = Copy { doc, start, end, starts: path(start), ends: path(end), seen, plain };
     let Some(&common) = copy.starts.iter().find(|n| copy.ends.contains(n)) else { return String::new() };
     let mut top = common;
     while let Some(up) = doc.parent(top).filter(|&u| u != root) {
@@ -523,9 +550,13 @@ pub fn copy_html(doc: &Document, from: Boundary, to: Boundary) -> String {
         }
         top = up;
     }
+    // What is around it may hide all of it.
+    if doc.ancestors(top).any(|n| doc.is_element(n) && seen(n) == Seen::Nothing) {
+        return String::new();
+    }
     let mut out = String::new();
     let shown = flow.role(top) != Role::Block || flow::is_list(flow::name(doc, top)) || flow::name(doc, top) == "table";
-    copy.write(top, true, true, shown, 0, &mut out);
+    copy.write(top, (true, true), shown, 0, &mut out);
     out
 }
 
@@ -535,15 +566,23 @@ struct Copy<'a> {
     end: Spot,
     starts: Vec<NodeId>,
     ends: Vec<NodeId>,
+    seen: &'a dyn Fn(NodeId) -> Seen,
+    /// Only the texts.
+    plain: bool,
 }
 
 impl Copy<'_> {
-    fn write(&self, node: NodeId, left: bool, right: bool, shown: bool, depth: usize, out: &mut String) {
+    fn write(&self, node: NodeId, (left, right): (bool, bool), shown: bool, depth: usize, out: &mut String) {
         let doc = self.doc;
-        if out.len() > 4 << 20 || depth > 400 {
+        // What has no slot is not shown either.
+        if out.len() > 4 << 20 || depth > 400 || doc.has_shadow_roots() && doc.flat_parent(node).is_none() {
             return;
         }
         if doc.is_text(node) {
+            // The elements on the way here have been looked at, but not the one around the first.
+            if depth == 0 && doc.parent(node).is_some_and(|p| doc.is_element(p) && (self.seen)(p) != Seen::All) {
+                return;
+            }
             let text = doc.text(node).unwrap_or("");
             let from = match self.start {
                 Spot::Text(n, i) if n == node => i,
@@ -553,12 +592,18 @@ impl Copy<'_> {
                 Spot::Text(n, i) if n == node => i,
                 _ => text.len(),
             };
-            return clean::escape(text.get(from..to).unwrap_or(""), out);
+            let part = text.get(from..to).unwrap_or("");
+            return if self.plain { out.push_str(part) } else { clean::escape(part, out) };
         }
         let name = flow::name(doc, node);
-        if !doc.is_element(node) || name.is_empty() {
+        if !doc.is_element(node) || name.is_empty() || matches!(name, "script" | "style" | "template") {
             return;
         }
+        let seen = (self.seen)(node);
+        if seen == Seen::Nothing {
+            return;
+        }
+        let shown = shown && seen == Seen::All && !self.plain;
         if shown {
             out.push('<');
             out.push_str(name);
@@ -588,7 +633,9 @@ impl Copy<'_> {
             _ => (None, None),
         };
         while let Some(n) = at.filter(|_| at != stop) {
-            self.write(n, first == Some(n), last == Some(n), true, depth + 1, out);
+            if seen == Seen::All || !doc.is_text(n) {
+                self.write(n, (first == Some(n), last == Some(n)), true, depth + 1, out);
+            }
             if last == Some(n) {
                 break;
             }

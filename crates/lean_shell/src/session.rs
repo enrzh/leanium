@@ -210,6 +210,7 @@ impl Command {
     pub(crate) fn is_activation(&self) -> bool {
         match self {
             Command::Mouse { kind, .. } => matches!(kind, MouseKind::Down(_)),
+            Command::Paste { .. } => true,
             Command::Key { key, down, .. } => *down && *key != Key::Escape && !key.is_modifier(),
             Command::Compose { acts, .. } => *acts,
             Command::Touch(_, touch) => *touch == Touch::Press,
@@ -417,8 +418,17 @@ pub enum Command {
     Spell(bool),
     /// The user has chosen this for the word at the caret.
     Respell(String),
-    /// What is in the clipboard as markup, for the key that comes next and pastes.
-    Markup(String),
+    /// The key that pastes went down, as [`Command::Key`], and the clipboard has markup too.
+    Paste {
+        /// The key.
+        key: Key,
+        /// The modifiers held.
+        mods: Mods,
+        /// What is in the clipboard as text.
+        text: String,
+        /// And as markup.
+        html: String,
+    },
 }
 
 /// What the page wants from the browser around it, or tells it.
@@ -2334,13 +2344,12 @@ impl<'a> PageSession<'a> {
             Command::ReduceMotion(_) | Command::Covered(_) | Command::DarkMode(_) => {}
             Command::Mouse { kind, point, mods } => self.mouse(kind, point, mods, now),
             Command::Wheel { point, delta, mods, notched } => self.wheel(point, delta, mods, notched, now),
-            Command::Markup(html) => self.hold_html(html),
-            Command::Key { key, mods, down, paste } => {
-                self.key(key, mods, down, paste);
-                if down {
-                    // It was for this one only.
-                    self.input.hosted.forget_html();
-                }
+            Command::Key { key, mods, down, paste } => self.key(key, mods, down, paste),
+            Command::Paste { key, mods, text, html } => {
+                self.input.hosted.hold_html(Some(html));
+                self.key(key, mods, true, Some(text));
+                // It was for this one only.
+                self.input.hosted.hold_html(None);
             }
             Command::Compose { text, caret, done, acts } => {
                 self.compose(text, caret, done, acts);
