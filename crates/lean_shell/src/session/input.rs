@@ -1140,7 +1140,7 @@ impl PageSession<'_> {
         if !self.defaults.iter().any(|d| d.0 == node) {
             let state = self.engine.doc(|d| {
                 let area = forms::text_kind(d, node) == Some(TextKind::Area);
-                let value = if area { Some(d.text_content(node)) } else { d.current_value(node).map(str::to_owned) };
+                let value = if area { Some(d.textarea_value(node)) } else { d.current_value(node).map(str::to_owned) };
                 (value, d.attr(node, a::CHECKED).is_some(), d.attr(node, a::SELECTED).is_some())
             });
             self.defaults.push((node, state));

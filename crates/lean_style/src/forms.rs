@@ -440,7 +440,9 @@ fn is_valid(
             return step.is_none().then_some(true);
         }
         let step = step.and_then(number).filter(|s| *s > 0.0).unwrap_or(1.0);
-        let base = doc.attr(node, a::MIN).and_then(number).unwrap_or(0.0);
+        // Steps begin at `min`, else at the value of the markup.
+        let base = doc.attr(node, a::MIN).and_then(number);
+        let base = base.or_else(|| doc.attr(node, a::VALUE).and_then(number)).unwrap_or(0.0);
         let steps = (v - base) / step;
         return Some((steps - steps.round()).abs() < 1e-6 * steps.abs().max(1.0));
     }

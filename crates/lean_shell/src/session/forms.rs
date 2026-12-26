@@ -3,7 +3,7 @@
 //! The document has no separate state for controls (`lean_js` and
 //! `lean_layout` agree on that): the current value of an `<input>` is its
 //! `value` attribute, `checked` and `selected` say what is chosen, and the
-//! value of a `<textarea>` is its text.
+//! value of a `<textarea>` is its text until somebody changes it.
 
 use std::collections::HashMap;
 

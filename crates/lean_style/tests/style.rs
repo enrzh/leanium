@@ -5109,7 +5109,8 @@ fn form_controls_have_their_states() {
         ("type=number min=1 max=10 value=12", outside),
         ("type=number min=1 value=", inside),
         ("type=number value=12", right),
-        ("type=number value=1.5", wrong),
+        // Steps begin at the value of the markup, unless there is a `min`.
+        ("type=number value=1.5", right),
         ("type=number value=1.5 step=0.1", right),
         ("type=number value=1.5 step=any", right),
         ("type=number min=1 max=10 value=12 readonly", unknown),
