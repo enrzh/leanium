@@ -110,6 +110,12 @@ impl Offer {
     }
 }
 
+/// A user name as the bar and the list have it.
+fn named(name: &str) -> String {
+    let name = menu::brief(name);
+    if name.is_empty() { "(no name)".into() } else { name }
+}
+
 /// The origin of an address, `None` if it has none.
 fn origin_of(url: &str) -> Option<String> {
     let origin = Origin::of(&Url::parse(url).ok()?);
@@ -168,7 +174,7 @@ impl Browser {
 
     /// The same for the bar.
     pub(super) fn password_state(&self) -> Option<ui::AskState> {
-        self.question().map(|q| ui::AskState { update: q.update, origin: q.origin.clone() })
+        self.question().map(|q| ui::AskState { update: q.update, name: named(&q.name), origin: q.origin.clone() })
     }
 
     /// Answers the question in the tab in front. Returns false if there is none, or what the
@@ -177,8 +183,20 @@ impl Browser {
         if self.question().is_none() {
             return false;
         }
-        let Some(q) = self.tabs.get_mut(self.active).and_then(|t| t.question.take()) else { return false };
+        let Some(mut q) = self.tabs.get_mut(self.active).and_then(|t| t.question.take()) else { return false };
         self.toolbar_dirty = true;
+        if answer == Answer::Save && !q.update {
+            // Another window may have saved one with this name since the question came up. That
+            // is not replaced before the user has read so.
+            let known = self.store().passwords.compare(self.shared.client.profile(), &q.origin, &q.name, &q.password);
+            if known == Known::Changed(q.name.clone()) {
+                (q.update, q.since) = (true, None);
+                if let Some(t) = self.tabs.get_mut(self.active) {
+                    t.question = Some(q);
+                }
+                return false;
+            }
+        }
         let done = {
             let (mut store, profile) = (self.store(), self.shared.client.profile());
             match answer {
@@ -399,8 +417,7 @@ impl Browser {
         let room = o.place.width - 14.0 - self.toolbar.width_of(head);
         let mut rows = vec![(format!("{head}{}", self.toolbar.end_of(&o.origin, room)), false)];
         rows.extend(o.rows.iter().skip(o.top).take(ROWS).map(|r| {
-            let name = menu::brief(&r.1);
-            (if name.is_empty() { "(no name)".into() } else { name }, true)
+            (named(&r.1), true)
         }));
         let marked = o.marked.map_or(usize::MAX, |m| m.0.saturating_sub(o.top) + 1);
         let (pixels, size) = self.toolbar.list(&rows, (marked, 0), rows.len(), o.place.width, self.scale);

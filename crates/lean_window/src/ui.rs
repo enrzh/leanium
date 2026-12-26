@@ -124,8 +124,10 @@ fn site_of(address: &str) -> &str {
 
 /// What there is to say about a password that was sent.
 pub struct AskState {
-    /// It is to replace another one.
+    /// It is to replace the one that there is with this name.
     pub update: bool,
+    /// The user name, in one line.
+    pub name: String,
     /// The origin it was sent from.
     pub origin: String,
 }
@@ -599,18 +601,41 @@ impl Toolbar {
         l.fill_rounded_rect(inner, CornerRadii::uniform(14.0), SURFACE);
         let buttons = answers(field.right() + 8.0, asks.update);
         let (x, room) = (field.x + 14.0, buttons[0].2 - 8.0 - field.x - 14.0);
-        let head = if asks.update { "Update the password for " } else { "Save the password for " };
-        // The buttons say the rest.
-        let head = if room < self.width_of(head) + LEAST_SITE { "For " } else { head };
-        let origin = self.end_of(&asks.origin, room - self.width_of(head) - self.width_of("?"));
+        let says = self.asks_for(asks, room);
         l.push_clip_rect(Rect::new(x, field.y, room.max(0.0), field.height));
-        self.text(l, &format!("{head}{origin}?"), TEXT, x, field.y + 15.0, INK);
+        self.text(l, &says, TEXT, x, field.y + 15.0, INK);
         l.pop_clip();
         for (i, (_, label, from, to)) in buttons.into_iter().enumerate() {
             let r = Rect::new(from, field.y + 4.0, to - from, 22.0);
             l.fill_rounded_rect(r, CornerRadii::uniform(11.0), if i == 0 { ACCENT } else { FIELD });
             self.centered(l, label, 12.0, r, if i == 0 { SURFACE } else { INK });
         }
+    }
+
+    /// The sentence of that question: whose password it is, and for which site. The name is
+    /// always there, as another one may be replaced, and what is cut off is marked.
+    fn asks_for(&self, asks: &AskState, room: f32) -> String {
+        let long = if asks.update { "Update the password of " } else { "Save the password of " };
+        let name = self.start_of(&asks.name, (room * 0.5).clamp(0.0, 200.0));
+        // The buttons say the rest.
+        for head in [long, ""] {
+            let head = format!("{head}{name} for ");
+            let left = room - self.width_of(&head) - self.width_of("?");
+            if left >= self.width_of(&asks.origin).min(LEAST_SITE) {
+                return format!("{head}{}?", self.end_of(&asks.origin, left));
+            }
+        }
+        // The site is the one in the address beside it, else the question had ended.
+        format!("{}?", self.start_of(&asks.name, room - self.width_of("?")))
+    }
+
+    /// The start of a text, as much as there is room for.
+    fn start_of(&self, text: &str, room: f32) -> String {
+        if self.width_of(text) <= room {
+            return text.to_owned();
+        }
+        let mut ends = text.char_indices().rev().map(|(i, _)| format!("{}…", &text[..i]));
+        ends.find(|t| self.width_of(t) <= room).unwrap_or_default()
     }
 
     /// The end of a host, as much as there is room for: that is what says who
@@ -790,6 +815,23 @@ mod tests {
             (2, false, None, "2 matches"),
         ] {
             assert_eq!(standing(&FindState { edit: &edit, focused: true, found: Found { count, more, at } }), says);
+        }
+    }
+
+    #[test]
+    fn the_question_names_the_account_and_the_site() {
+        let t = Toolbar::new();
+        let asks = |name: &str, update| AskState { update, name: name.into(), origin: "https://a.test".into() };
+        assert_eq!(t.asks_for(&asks("me", false), 600.0), "Save the password of me for https://a.test?");
+        assert_eq!(t.asks_for(&asks("(no name)", true), 600.0), "Update the password of (no name) for https://a.test?");
+        let long = "x".repeat(60);
+        for room in [60.0, 94.0, 200.0, 300.0, 600.0] {
+            for name in ["me", long.as_str()] {
+                let says = t.asks_for(&asks(name, true), room);
+                assert!(says.contains(if name == "me" { "me" } else { "x…" }) && says.ends_with('?'), "{room}: {says}");
+                assert!(room < 200.0 || says.ends_with(".test?"), "{room}: {says}");
+                assert!(t.width_of(&says) <= room + 1.0, "{room}: {says}");
+            }
         }
     }
 
