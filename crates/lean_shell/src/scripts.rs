@@ -1408,7 +1408,7 @@ impl Driver {
 
     /// Whether something may arrive for scripts.
     fn is_expecting(&self) -> bool {
-        self.orders.in_flight > 0 || self.hears() || self.media.expects()
+        self.orders.in_flight > 0 || self.hears() || self.streams.has_kept() || self.media.expects()
     }
 
     /// Whether something may arrive that rings the bell.

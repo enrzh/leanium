@@ -221,6 +221,13 @@ impl Streams {
         self.open.values().all(|o| o.keepalive)
     }
 
+    /// Whether there may be something of a `keepalive` request to read. Nobody waits for
+    /// those, but script may want the answer.
+    pub fn has_kept(&self) -> bool {
+        let fresh = self.common.news.load(Ordering::Acquire);
+        self.open.values().any(|o| o.keepalive && (fresh || o.begun))
+    }
+
     fn send(&mut self, id: u32, mut job: Job, page: &Arc<PageSecurity>, flight: u64, keepalive: bool) -> Result<(), String> {
         job.max_bytes = job.max_bytes.max(self.max_bytes);
         let events = job.request.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("accept") && v.contains("text/event-stream"));
