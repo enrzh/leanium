@@ -507,6 +507,22 @@ mod tests {
         }
     }
 
+    /// The same with one, see tools/check-updater: nothing else goes into that code.
+    #[test]
+    fn with_a_source_all_of_it_is_there() {
+        if Source::built_in().is_some() {
+            let profile = Profile::ephemeral();
+            let u = Updates::of(&profile).unwrap();
+            assert!(u.section().contains("Look for a newer version") && !u.is_time(1_000_000));
+            // A private window would not keep the answer, so nobody is asked there.
+            assert!(!u.wants_answer(&profile));
+            // A test is no app, so there is nothing to swap, with and without the rest.
+            assert!(begin(true, &[]).is_some() && begin(false, &[]).is_some());
+            come_again(&profile);
+            u.switch(&profile, false);
+        }
+    }
+
     #[derive(Default)]
     struct Kept(u16, Option<String>, Vec<u8>);
 

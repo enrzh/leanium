@@ -10,6 +10,8 @@ What Enrico has to do once (nothing of it is done yet; until then the browser ha
 
 For each release:
 
+0. `tools/check-updater` has to pass: it is the only build with an address, a key and a team before the real one.
+
 6. Raise the version in `Cargo.toml`, build, `tools/make-app OUT`, then sign the helpers in `Contents/MacOS` and the app last with `codesign --force --options runtime --timestamp --sign "Developer ID Application: …"` (V8 needs the entitlement `com.apple.security.cs.allow-jit` where scripts are compiled), `ditto -c -k --keepParent`, `xcrun notarytool submit --wait --keychain-profile leanium`, `xcrun stapler staple`.
 7. `tools/make-update OUT/Leanium.app --address https://HOST/leanium/ --dry-run`, then with `--out DIR --key /Volumes/OFFLINE/leanium.key`.
 8. Upload the archives first and `updates.list` last. A version that is out is never changed; a bad one is taken out of the list at once (whoever has it waiting for the next start drops it with the next look) and followed by a higher one.

@@ -1,0 +1,13 @@
+#!/bin/sh
+# Builds and tests the updater as a release has it: with an address, a key and a team, none of
+# which are real. Without them that code is compiled, but never entered. A fixed step before each
+# release, see UPDATES.md. The address leads nowhere, and nothing here asks for it.
+set -eu
+cd "$(dirname "$0")/.."
+export LEANIUM_UPDATE_ADDRESS=https://updates.invalid/updates.list
+# The public key of the first test in RFC 8032.
+export LEANIUM_UPDATE_KEY=d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a
+export LEANIUM_UPDATE_TEAM=ABCDE12345
+cargo test -p lean_update
+cargo test -p lean_window --lib updates
+cargo build -p lean_window --bins
