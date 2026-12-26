@@ -1548,7 +1548,8 @@ impl Styler {
         Styled { element, pseudo }
     }
 
-    /// The style of a `::first-letter`: it is part of a line or floats.
+    /// The style of a `::first-letter`: it is part of a line or floats. What is for boxes
+    /// among others, as the items of a flex container are, does not apply to it.
     fn letter(&mut self, style: u32) -> u32 {
         let key = [style, NONE, NONE, NONE];
         if let Some(&(i, _)) = self.results.get(&key) {
@@ -1561,6 +1562,17 @@ impl Styler {
             _ => Display::Block,
         }));
         with.set(&Value::Position(Position::Static));
+        for id in [
+            PropertyId::Order,
+            PropertyId::FlexGrow,
+            PropertyId::FlexShrink,
+            PropertyId::FlexBasis,
+            PropertyId::AlignSelf,
+            PropertyId::JustifySelf,
+            PropertyId::Transform,
+        ] {
+            with.copy(id, &self.initial);
+        }
         let i = match with == *own {
             true => style,
             false => self.add_like(style, with),

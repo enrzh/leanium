@@ -10,7 +10,7 @@
 //! What there is for a document is sent by a thread, so a process that does not read holds
 //! up nobody; what waits for it has the limits that it has in one process.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 
 use lean_ipc::serve::Serve;
@@ -33,13 +33,35 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The way to the thread that sends what there is. Documents ring for each note, and the
+/// thread may wait for the process meanwhile: one that has rung does not wait there twice.
+#[derive(Clone)]
+struct News {
+    to: mpsc::Sender<u32>,
+    rung: Arc<Mutex<BTreeSet<u32>>>,
+}
+
+impl News {
+    fn new() -> (News, mpsc::Receiver<u32>) {
+        let (to, from) = mpsc::channel();
+        (News { to, rung: Arc::default() }, from)
+    }
+
+    /// There is something for the document. Never waits.
+    fn ring(&self, document: u32) {
+        if lock(&self.rung).insert(document) {
+            let _ = self.to.send(document);
+        }
+    }
+}
+
 /// Those of one page process.
 pub struct Attendant {
     documents: Arc<Documents>,
     tell: Tell,
     guests: Guests,
     /// To the thread, once there is one.
-    news: Option<mpsc::Sender<u32>>,
+    news: Option<News>,
     /// For which document something is coming.
     coming: (u32, Coming),
     /// Counts what has come for all of them.
@@ -73,10 +95,8 @@ impl Attendant {
                 lock(&self.guests).insert(document, (guest.clone(), room));
                 let first = news.clone();
                 // It rings while others wait, so it only says where to look.
-                guest.listen(Bell::of(Arc::new(move || {
-                    let _ = news.send(document);
-                })), None);
-                let _ = first.send(document);
+                guest.listen(Bell::of(Arc::new(move || news.ring(document))), None);
+                first.ring(document);
             }
             Serve::Controller(document) => {
                 let told = self.told(document, ServiceNote::new("controller", 0, Vec::new()));
@@ -127,14 +147,17 @@ impl Attendant {
     }
 
     /// The way to the thread that sends what there is.
-    fn news(&mut self) -> Result<mpsc::Sender<u32>, String> {
+    fn news(&mut self) -> Result<News, String> {
         if let Some(news) = &self.news {
             return Ok(news.clone());
         }
-        let (to, from) = mpsc::channel::<u32>();
+        let (to, from) = News::new();
+        let rung = to.rung.clone();
         let (guests, tell) = (self.guests.clone(), self.tell.clone());
         let run = move || {
             while let Ok(document) = from.recv() {
+                // Before it looks: what comes from now on rings again.
+                lock(&rung).remove(&document);
                 let Some((guest, room)) = lock(&guests).get(&document).cloned() else { continue };
                 for note in guest.news() {
                     // Dropped at the end of the round, when all of the note is sent.
@@ -227,6 +250,42 @@ mod tests {
         plain.take(0, Serve::Listen(FIRST)).unwrap();
         say(&mut plain, FIRST, "list", &[]);
         assert_eq!(hears(&said), refused);
+    }
+
+    #[test]
+    fn who_rings_often_waits_once() {
+        let (news, from) = News::new();
+        for _ in 0..1000 {
+            news.ring(1);
+            news.ring(2);
+        }
+        assert_eq!(from.try_iter().collect::<Vec<_>>(), [1, 2]);
+        // The thread has looked at one of them.
+        lock(&news.rung).remove(&1);
+        news.ring(1);
+        news.ring(2);
+        assert_eq!(from.try_iter().collect::<Vec<_>>(), [1]);
+    }
+
+    /// The process does not read at first: nothing gets lost, and it all comes in order.
+    #[test]
+    fn a_slow_process_hears_everything() {
+        let client = Arc::new(Client::new(ClientConfig::default()));
+        let security = PageSecurity::new(&Url::parse("https://a.test/").unwrap(), &[], None);
+        crate::service::welcome(&client, &security, false);
+        let documents = Arc::new(Documents::new(Judge { security, client: client.clone() }));
+        let (to, said) = mpsc::sync_channel(0);
+        let mut page = Attendant::new(documents, move |about, down| to.send((about, down)).is_ok());
+        page.take(0, Serve::Listen(FIRST)).unwrap();
+        let post = page.guest(FIRST).unwrap().post();
+        for id in 1..=500 {
+            post.send(ServiceNote::new("done", id, Vec::new()));
+        }
+        assert!(lock(&page.news.as_ref().unwrap().rung).len() <= 1);
+        for id in 1..=500 {
+            let Ok((_, Down::Serve(Piece { bytes, last: true }))) = said.recv_timeout(Duration::from_secs(5)) else { panic!("no note {id}") };
+            assert_eq!(unpack(&bytes, &ParcelRoom::default()).unwrap().unwrap().id, id);
+        }
     }
 
     /// Whoever has the ports last must not end the guest, as that locks the hub.

@@ -2906,6 +2906,21 @@ fn first_letter_styles() {
     assert_eq!(li.layout.display, Display::Inline);
 }
 
+/// WPT css/css-flexbox/flexbox_first-letter.html.
+#[test]
+fn a_first_letter_is_no_item() {
+    let html = "<style>div{display:flex;order:3} div::first-letter{order:2;flex:2 3 4px;align-self:center;
+        justify-self:end;transform:scale(2);margin-left:5px}</style><div>Triceratops</div>";
+    let doc = lean_dom::parse_html(html.as_bytes(), None);
+    let map = compute_styles(&doc, &StyleContext::new(800.0, 600.0));
+    let div = doc.descendants(doc.root()).find(|n| doc.tag(*n) == Some(lean_dom::atoms::DIV)).unwrap();
+    let letter = map.first_letter(div).unwrap();
+    let of = |name| lean_style::property_value(letter, name).unwrap();
+    assert_eq!(["order", "flex-grow", "flex-shrink", "flex-basis"].map(of), ["0", "0", "1", "auto"]);
+    assert_eq!(["align-self", "justify-self", "transform", "margin-left"].map(of), ["auto", "auto", "none", "5px"]);
+    assert_eq!(map.get(div).unwrap().rare.order, 3);
+}
+
 #[test]
 fn safe_alignment() {
     let of = |v: &str| {
