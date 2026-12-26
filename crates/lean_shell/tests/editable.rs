@@ -1,0 +1,383 @@
+//! Typing into pages that can be edited: `contenteditable` and `designMode`.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use lean_net::Client;
+use lean_shell::session::{Arrived, Cancel, Command, Key, Mods, MouseKind, Navigation, PageSession, SessionOptions, Update};
+use lean_shell::Viewport;
+
+struct Page<'a> {
+    s: PageSession<'a>,
+    now: Instant,
+    updates: Vec<Update>,
+}
+
+/// Notes the events of an editor, and shows its markup with the caret as `|`.
+const TOOLS: &str = "<script>
+    const said = [], e = document.querySelector('[contenteditable]') ?? document.body;
+    for (const type of ['beforeinput', 'input', 'compositionstart', 'compositionupdate', 'compositionend'])
+        e.addEventListener(type, (v) => said.push([type, v.inputType, v.data].filter((x) => x != null).join(' ')));
+    const log = () => said.splice(0).join(',');
+    const show = () => {
+        const s = getSelection(), c = e.cloneNode(true);
+        const way = [];
+        for (let n = s.focusNode; n !== e; n = n.parentNode) way.unshift([...n.parentNode.childNodes].indexOf(n));
+        let n = c;
+        for (const i of way) n = n.childNodes[i];
+        if (n.nodeType === 3) n.insertData(s.focusOffset, '|');
+        else n.insertBefore(document.createTextNode('|'), n.childNodes[s.focusOffset] ?? null);
+        return c.innerHTML;
+    };</script>";
+
+fn with(html: &str, f: impl FnOnce(&mut Page)) {
+    let client = Arc::new(Client::new(Default::default()));
+    let html = format!("<!doctype html><style>body {{ margin: 0; font: 16px/20px sans-serif }}</style>{html}");
+    let coded: String = html.bytes().map(|b| format!("%{b:02x}")).collect();
+    let mut options = SessionOptions::default();
+    options.load.viewport = Viewport { width: 600.0, height: 400.0, device_pixel_ratio: 1.0 };
+    let to = Navigation::to(format!("data:text/html;charset=utf-8,{coded}"));
+    let mut arrived = Arrived::fetch(&client, &to, options).unwrap();
+    let s = PageSession::open(&mut arrived, None, None, true, &Cancel::default()).unwrap();
+    let mut page = Page { s, now: Instant::now(), updates: Vec::new() };
+    page.settle();
+    f(&mut page);
+}
+
+/// An editor with this in it, clicked at its first line.
+fn editor(inside: &str, f: impl FnOnce(&mut Page)) {
+    with(&format!("<div contenteditable style='height:300px'>{inside}</div>{TOOLS}"), |p| {
+        p.click(1.0, 10.0);
+        p.eval("log()");
+        f(p);
+    });
+}
+
+const WORD: Mods = Mods { alt: cfg!(target_os = "macos"), ctrl: !cfg!(target_os = "macos"), shift: false, meta: false };
+const MAIN: Mods = Mods { meta: cfg!(target_os = "macos"), ctrl: !cfg!(target_os = "macos"), shift: false, alt: false };
+const SHIFT: Mods = Mods { shift: true, meta: false, ctrl: false, alt: false };
+
+impl Page<'_> {
+    fn settle(&mut self) {
+        self.now = self.now.max(Instant::now());
+        for _ in 0..20 {
+            if self.s.wake_at(self.now).is_some_and(|t| t <= self.now) {
+                self.s.run(self.now);
+            }
+            self.s.animate();
+            self.s.refresh();
+        }
+        self.updates.extend(self.s.take_updates());
+    }
+
+    fn send(&mut self, c: Command) {
+        self.s.command(c, self.now);
+        self.settle();
+    }
+
+    fn mouse(&mut self, kind: MouseKind, x: f32, y: f32) {
+        self.send(Command::Mouse { kind, point: (x, y), mods: Mods::default() });
+    }
+
+    fn click(&mut self, x: f32, y: f32) {
+        self.now += Duration::from_secs(1);
+        self.mouse(MouseKind::Move, x, y);
+        self.mouse(MouseKind::Down(0), x, y);
+        self.mouse(MouseKind::Up(0), x, y);
+    }
+
+    fn paste(&mut self, mods: Mods, text: &str) {
+        self.send(Command::Key { key: Key::Text("v".into()), mods, down: true, paste: Some(text.into()) });
+    }
+
+    fn key(&mut self, key: Key, mods: Mods) {
+        self.send(Command::Key { key: key.clone(), mods, down: true, paste: None });
+        self.send(Command::Key { key, mods, down: false, paste: None });
+    }
+
+    fn letter(&mut self, letter: &str, mods: Mods) {
+        self.key(Key::Text(letter.into()), mods);
+    }
+
+    fn write(&mut self, text: &str) {
+        for c in text.chars() {
+            self.letter(&c.to_string(), Mods::default());
+        }
+    }
+
+    fn eval(&mut self, js: &str) -> String {
+        self.send(Command::Eval(js.into()));
+        let at = self.updates.iter().rposition(|u| matches!(u, Update::Evaluated(_))).unwrap();
+        match self.updates.remove(at) {
+            Update::Evaluated(Ok(v)) => v,
+            Update::Evaluated(Err(e)) => panic!("{js}: {e}"),
+            _ => unreachable!(),
+        }
+    }
+
+    #[track_caller]
+    fn shows(&mut self, want: &str) {
+        assert_eq!(self.eval("show()"), want);
+    }
+}
+
+#[test]
+fn mail_is_written() {
+    editor("<div><br></div>", |p| {
+        p.write("Hi");
+        p.shows("<div>Hi|</div>");
+        assert_eq!(p.eval("log()"), "beforeinput insertText H,input insertText H,beforeinput insertText i,input insertText i");
+        p.key(Key::Enter, Mods::default());
+        assert_eq!(p.eval("log()"), "beforeinput insertParagraph,input insertParagraph");
+        p.write("you");
+        p.key(Key::Enter, SHIFT);
+        p.write("x");
+        p.shows("<div>Hi</div><div>you<br>x|</div>");
+        for _ in 0..3 {
+            p.key(Key::Backspace, WORD);
+        }
+        assert!(p.eval("e.textContent").starts_with("Hi"));
+        p.key(Key::Backspace, MAIN);
+        assert!(p.s.overlay().caret.is_some());
+    });
+}
+
+#[test]
+fn spaces_are_seen() {
+    editor("a", |p| {
+        p.key(Key::End, Mods::default());
+        p.write("  b");
+        assert_eq!(p.eval("e.textContent.replaceAll('\\u00a0', '_')").len(), 4);
+        assert!(p.eval("e.innerHTML").contains("&nbsp;"));
+    });
+}
+
+#[test]
+fn pages_without_scripts_are_edited_too() {
+    with("<div contenteditable style='height:100px'>word</div>", |p| {
+        p.click(1.0, 10.0);
+        p.key(Key::End, Mods::default());
+        let before = p.s.overlay().caret.expect("a caret");
+        p.write("s");
+        let after = p.s.overlay().caret.expect("a caret");
+        assert!(after.x > before.x, "{before:?} {after:?}");
+        p.letter("z", MAIN);
+        assert_eq!(p.s.overlay().caret.map(|r| r.x), Some(before.x));
+    });
+}
+
+#[test]
+fn the_caret_moves() {
+    editor("<p>one two</p><p><br></p><p>three</p>", |p| {
+        assert!(p.s.overlay().caret.is_some());
+        p.key(Key::Right, WORD);
+        p.shows("<p>one| two</p><p><br></p><p>three</p>");
+        p.key(Key::End, Mods::default());
+        p.shows("<p>one two|</p><p><br></p><p>three</p>");
+        let top = p.s.overlay().caret.unwrap();
+        p.key(Key::Down, Mods::default());
+        p.shows("<p>one two</p><p>|<br></p><p>three</p>");
+        let empty = p.s.overlay().caret.unwrap();
+        assert!(empty.y > top.y && empty.x < top.x, "{top:?} {empty:?}");
+        // The column is kept over the empty line.
+        p.key(Key::Down, Mods::default());
+        p.shows("<p>one two</p><p><br></p><p>three|</p>");
+        p.key(Key::Up, Mods::default());
+        p.key(Key::Up, Mods::default());
+        p.shows("<p>one two|</p><p><br></p><p>three</p>");
+        p.key(Key::Left, SHIFT);
+        p.key(Key::Left, SHIFT);
+        assert_eq!(p.eval("getSelection().toString()"), "wo");
+        assert!(!p.s.overlay().selection.is_empty());
+        p.write("X");
+        p.shows("<p>one tX|</p><p><br></p><p>three</p>");
+        // By a click into the empty line.
+        let y = p.eval("const r = e.children[1].getBoundingClientRect(); r.y + r.height / 2").parse().unwrap();
+        p.click(50.0, y);
+        p.write("Y");
+        p.shows("<p>one tX</p><p>Y|</p><p>three</p>");
+    });
+}
+
+#[test]
+fn the_pointer_selects() {
+    editor("one two", |p| {
+        p.mouse(MouseKind::Down(0), 1.0, 10.0);
+        p.mouse(MouseKind::Move, 500.0, 10.0);
+        p.mouse(MouseKind::Up(0), 500.0, 10.0);
+        assert_eq!(p.eval("getSelection().toString()"), "one two");
+        p.key(Key::Backspace, Mods::default());
+        assert_eq!(p.eval("e.textContent"), "");
+        p.write("z");
+        assert_eq!(p.eval("e.textContent"), "z");
+    });
+}
+
+/// As editors do that keep a document of their own.
+#[test]
+fn script_that_does_it_itself() {
+    editor("<p>ab</p>", |p| {
+        p.eval("globalThis.ranges = ''; e.addEventListener('beforeinput', (v) => {
+            const r = v.getTargetRanges()[0];
+            ranges = r.startOffset + '-' + r.endOffset;
+            v.preventDefault();
+            if (v.inputType !== 'insertText') return;
+            const p = document.createElement('p');
+            p.textContent = '[' + v.data + ']';
+            e.replaceChildren(p);
+            getSelection().collapse(p.firstChild, 2);
+        }); 0");
+        p.write("c");
+        p.shows("<p>[c|]</p>");
+        assert_eq!(p.eval("log()"), "beforeinput insertText c");
+        p.key(Key::Backspace, Mods::default());
+        assert_eq!(p.eval("ranges"), "1-2");
+        p.shows("<p>[c|]</p>");
+    });
+}
+
+/// As editors do that let the browser change the text and read it with an observer.
+#[test]
+fn script_that_looks_on() {
+    editor("<p>ab</p>", |p| {
+        p.eval("globalThis.seen = []; new MutationObserver((all) => seen.push(...all.map((m) => m.type)))
+            .observe(e, { characterData: true, childList: true, subtree: true }); 0");
+        p.write("c");
+        assert_eq!(p.eval("seen.join()"), "characterData");
+        p.shows("<p>c|ab</p>");
+    });
+}
+
+#[test]
+fn script_in_an_event_may_take_everything_away() {
+    for what in ["e.remove()", "e.contentEditable = 'false'", "e.replaceChildren()", "getSelection().removeAllRanges()", "e.blur()", "document.body.replaceChildren()"] {
+        for event in ["keydown", "beforeinput", "input", "selectionchange"] {
+            editor("<p>ab</p><p>cd</p>", |p| {
+                p.eval(&format!("document.addEventListener('{event}', () => {{ {what}; }}, true); 0"));
+                p.write("x");
+                p.key(Key::Enter, Mods::default());
+                p.key(Key::Backspace, Mods::default());
+                p.letter("z", MAIN);
+                p.s.overlay();
+            });
+        }
+    }
+}
+
+#[test]
+fn what_cannot_be_edited_stays() {
+    editor("a<span contenteditable=false>BB</span>c", |p| {
+        p.key(Key::End, Mods::default());
+        p.key(Key::Left, Mods::default());
+        p.key(Key::Left, Mods::default());
+        p.write("x");
+        assert_eq!(p.eval("e.innerHTML"), "ax<span contenteditable=\"false\">BB</span>c");
+        p.key(Key::Delete, Mods::default());
+        assert_eq!(p.eval("e.innerHTML"), "axc");
+    });
+}
+
+#[test]
+fn an_input_method_composes() {
+    editor("<p>a</p>", |p| {
+        let send = |p: &mut Page, text: &str, done| p.send(Command::Compose { text: text.into(), caret: None, done, acts: true });
+        p.key(Key::End, Mods::default());
+        send(p, "n", false);
+        send(p, "ni", false);
+        p.shows("<p>ani|</p>");
+        assert_eq!(p.s.overlay().composed.len(), 1);
+        send(p, "\u{4f60}", true);
+        p.shows("<p>a\u{4f60}|</p>");
+        assert!(p.s.overlay().composed.is_empty());
+        let log = p.eval("log()");
+        assert!(log.starts_with("compositionstart ,beforeinput insertCompositionText n,compositionupdate n,input insertCompositionText n"), "{log}");
+        assert!(log.ends_with("compositionend \u{4f60}"), "{log}");
+        p.letter("z", MAIN);
+        p.shows("<p>a|</p>");
+    });
+}
+
+#[test]
+fn the_clipboard() {
+    editor("<p>one <b>two</b></p>", |p| {
+        p.letter("a", MAIN);
+        p.updates.clear();
+        p.letter("c", MAIN);
+        let both = p.updates.iter().find_map(|u| match u {
+            Update::Copied(both) => Some(both.clone()),
+            _ => None,
+        });
+        let both = both.expect("markup");
+        assert!(both.0.trim() == "one two" && both.1.contains("<b>two</b>"), "{both:?}");
+        p.letter("x", MAIN);
+        assert_eq!(p.eval("e.textContent"), "");
+        assert!(p.eval("log()").ends_with("beforeinput deleteByCut,input deleteByCut"));
+        let html = "<b onclick='evil()'>fat</b><script>evil()</script><img src=x onerror='evil()'><a href='javascript:evil()'>l</a>";
+        p.send(Command::Markup(html.into()));
+        p.paste(MAIN, "fat");
+        let now = p.eval("e.innerHTML");
+        assert!(now.contains("<b>fat</b>") && !now.contains("evil"), "{now}");
+        assert_eq!(p.eval("log()"), "beforeinput insertFromPaste,input insertFromPaste");
+        // With Shift it is text, and what was sent for one key is not for the next.
+        p.letter("a", MAIN);
+        p.send(Command::Markup("<i>no</i>".into()));
+        p.paste(Mods { shift: true, ..MAIN }, "yes");
+        p.paste(MAIN, "too");
+        assert_eq!(p.eval("e.textContent + e.querySelectorAll('i').length"), "yestoo0");
+    });
+    // Only text.
+    with(&format!("<div contenteditable=plaintext-only style='height:100px'></div>{TOOLS}"), |p| {
+        p.click(5.0, 10.0);
+        p.send(Command::Markup("<i>no</i>".into()));
+        p.paste(MAIN, "yes");
+        p.letter("b", MAIN);
+        assert_eq!(p.eval("e.innerHTML"), "yes");
+    });
+}
+
+#[test]
+fn back_and_forth() {
+    editor("<p>a</p>", |p| {
+        p.key(Key::End, Mods::default());
+        p.write("bcd");
+        p.key(Key::Enter, Mods::default());
+        p.write("e");
+        p.eval("log()");
+        for _ in 0..4 {
+            p.letter("z", MAIN);
+        }
+        p.shows("<p>a|</p>");
+        assert!(p.eval("log()").starts_with("beforeinput historyUndo,input historyUndo"));
+        for _ in 0..4 {
+            p.letter("z", Mods { shift: true, ..MAIN });
+        }
+        p.shows("<p>abcd</p><p>e|</p>");
+        p.letter("a", MAIN);
+        p.letter("b", MAIN);
+        assert_eq!(p.eval("e.querySelectorAll('b, strong').length > 0"), "true");
+    });
+}
+
+#[test]
+fn the_whole_document() {
+    with(&format!("<p>x</p>{TOOLS}"), |p| {
+        p.eval("document.designMode = 'on'");
+        p.click(1.0, 26.0);
+        p.key(Key::End, Mods::default());
+        p.write("y");
+        assert_eq!(p.eval("document.querySelector('p').textContent"), "xy");
+        p.eval("document.designMode = 'off'");
+        p.write("z");
+        assert_eq!(p.eval("document.querySelector('p').textContent"), "xy");
+    });
+}
+
+#[test]
+fn a_link_is_text_there() {
+    editor("<a href='#there'>link</a>", |p| {
+        assert_eq!(p.eval("document.activeElement === e"), "true");
+        p.write("x");
+        assert!(p.eval("e.textContent").contains('x'));
+        assert_eq!(p.eval("location.hash"), "");
+    });
+}

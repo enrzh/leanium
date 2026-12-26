@@ -123,6 +123,20 @@ impl JsRuntime {
         self.with_scope(|scope| change(scope, |editing, state, at, keeps| editing.run(state, at, command, keeps)))
     }
 
+    /// Does a command of `document.execCommand` by its name, without any event. Also returns
+    /// the `inputType` for that.
+    pub fn edit_by_name(&mut self, name: &str) -> Option<(Edited, &'static str)> {
+        self.with_scope(|scope| {
+            let mut kind = "";
+            let done = change(scope, |editing, state, at, keeps| {
+                let (done, input) = editing.exec(state, at, name, "", keeps)?;
+                kind = input;
+                Some(done)
+            });
+            done.map(|d| (d, kind))
+        })
+    }
+
     /// Takes back what was done last in an editing host, or does it again.
     pub fn edit_undo(&mut self, host: NodeId, redo: bool) -> Option<Edited> {
         self.with_scope(|scope| change(scope, |editing, state, _, _| editing.undo(state, host, redo)))
@@ -134,7 +148,7 @@ impl JsRuntime {
     }
 
     /// What is typed next is a step of its own to undo.
-    pub fn edit_pause(&mut self, host: NodeId) {
+    pub fn edit_pause(&self, host: NodeId) {
         self.shared().state.borrow_mut().editing.pause(host);
     }
 

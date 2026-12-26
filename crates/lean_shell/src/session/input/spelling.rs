@@ -159,7 +159,7 @@ impl PageSession<'_> {
         if self.input.spelling.due.is_none_or(|due| due > now) {
             return;
         }
-        if self.input.composing.is_some() {
+        if self.input.composing.is_some() || self.host_composes() {
             self.input.spelling.due = Some(now + PAUSE);
             return;
         }
@@ -200,10 +200,10 @@ impl PageSession<'_> {
         Some(Words { text: text.to_owned(), words: out, fixed })
     }
 
-    /// The words in an element with `contenteditable`, where only script changes the text.
+    /// The words in an element with `contenteditable`.
     fn words_in_host(&mut self, host: NodeId) -> Option<Words> {
         let (area, fixed) = self.rect_of(host)?;
-        let caret = self.input.selection.as_ref().map(|s| s.to);
+        let caret = self.host_text_caret().or(self.input.selection.map(|s| s.to));
         let v = &mut *self.view.borrow_mut();
         let fonts = v.fonts.get_or_insert_with(FontContext::new);
         let (layout, styles) = (v.layout.as_ref()?, v.styles.as_ref()?);
@@ -266,6 +266,18 @@ impl PageSession<'_> {
     /// The user has chosen another word for the one at the caret, or for what is selected.
     pub(in crate::session) fn respell(&mut self, word: &str) {
         self.sync_edit();
+        if self.host_now().is_some() {
+            self.mirror_host();
+            let part = match self.host_text_caret() {
+                Some(at) if self.selection().is_none() => {
+                    let found = self.engine.doc(|d| words(d.text(at.node)?).into_iter().find(|w| w.0 <= at.offset && at.offset <= w.1));
+                    let Some((from, to)) = found else { return };
+                    Some((TextPosition { node: at.node, offset: from }, TextPosition { node: at.node, offset: to }))
+                }
+                _ => None,
+            };
+            return self.replace_in_host(part, word);
+        }
         let Some(e) = &self.input.edit else { return };
         if e.text.selection().is_empty() {
             let caret = e.text.caret();

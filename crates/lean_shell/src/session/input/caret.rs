@@ -1,8 +1,8 @@
 //! A field is scrolled so that the caret is seen in it, and the page so that the caret of
 //! what the user types in is.
 //!
-//! Text in an element with `contenteditable` is only changed by script, and script moves
-//! the caret there: what is followed is the end of its selection, once that has moved after
+//! In an element with `contenteditable` script may change text and caret after what the
+//! browser does: what is followed is the end of the selection, once that has moved after
 //! the user has done something.
 
 use lean_dom::Boundary;
@@ -119,6 +119,9 @@ impl PageSession<'_> {
 
     /// The element with `contenteditable` that has the focus.
     fn host(&self) -> Option<NodeId> {
+        if let Some(host) = self.host_now() {
+            return Some(host.node);
+        }
         let focus = self.input.focus.filter(|_| self.input.edit.is_none())?;
         self.engine.doc(|d| std::iter::once(focus).chain(around(d, focus)).find(|n| forms::is_editable(d, *n)))
     }
@@ -145,13 +148,30 @@ impl PageSession<'_> {
         let Some(at) = self.host_caret(host).filter(|at| Some(*at) != old) else { return };
         // One key can move it in more than one step.
         self.input.awaited = Some(Awaited { host, old: Some(at), until });
-        if let Some((node, part)) = self.place_in_host(at) {
-            self.show_caret(node, part);
+        match self.place_in_host(at) {
+            Some((node, Some(part))) => self.show_caret(node, Some(part)),
+            // An empty line, or beside a picture.
+            other => match (self.caret_rect(host, at), self.rect_of(host)) {
+                (Some(r), Some((corner, _))) => {
+                    self.show_caret(host, Some(Rect::new(r.x - corner.x, r.y - corner.y, r.width, r.height)));
+                }
+                _ => {
+                    if let Some((node, part)) = other {
+                        self.show_caret(node, part);
+                    }
+                }
+            },
         }
     }
 
+    /// The browser has moved the caret of what it edits: it is to be seen with the next layout.
+    pub(super) fn show_host_caret(&mut self) {
+        let host = self.host_now().map(|h| h.node);
+        self.input.awaited = host.map(|host| Awaited { host, old: None, until: Instant::now() + LATE });
+    }
+
     /// The element that a caret is in, and where in that it is, if that is known.
-    fn place_in_host(&self, at: Boundary) -> Option<(NodeId, Option<Rect>)> {
+    pub(super) fn place_in_host(&self, at: Boundary) -> Option<(NodeId, Option<Rect>)> {
         let (node, offset) = self.engine.doc(|d| {
             if d.is_text(at.node) {
                 return Some((at.node, d.text(at.node).map_or(0, |t| from_utf16(t, at.offset))));

@@ -258,6 +258,7 @@ impl PageSession<'_> {
             News::Fullscreen(document, ask) => self.frame_screen(node, document, ask),
             News::FullscreenName(name) => self.frame_screen_name(node, name),
             News::Clipboard(text) => self.updates.push(Update::Clipboard(text)),
+            News::Copied(both) => self.updates.push(Update::Copied(both)),
             News::Key(key, mods) => self.updates.push(Update::KeyDefault(key, mods)),
             News::Out(turn, back) => {
                 // It may come while there is other input under way.
@@ -386,6 +387,13 @@ impl PageSession<'_> {
         let Some(node) = self.input.focus.filter(|&f| self.frame(f).is_some()) else { return false };
         self.pass_turn(node);
         self.order(node, Order::Command(Command::Key { key: key.clone(), mods, down, paste: paste.clone() }));
+        true
+    }
+
+    /// The same for markup from the clipboard.
+    pub(super) fn markup_in_frame(&mut self, html: &str) -> bool {
+        let Some(node) = self.input.focus.filter(|&f| self.frame(f).is_some()) else { return false };
+        self.order(node, Order::Command(Command::Markup(html.to_owned())));
         true
     }
 
