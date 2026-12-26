@@ -116,9 +116,13 @@ fn named(name: &str) -> String {
 }
 
 /// The origin of an address, `None` if it has none.
-fn origin_of(url: &str) -> Option<String> {
-    let origin = Origin::of(&Url::parse(url).ok()?);
-    (!origin.is_opaque()).then(|| origin.to_string())
+fn origin_of(url: &str) -> Option<Origin> {
+    Some(Origin::of(&Url::parse(url).ok()?)).filter(|o| !o.is_opaque())
+}
+
+/// Whether an address is of the same site as an origin: the scheme and the registrable domain.
+fn is_on_site(url: &str, origin: &str) -> bool {
+    origin_of(url).zip(origin_of(origin)).is_some_and(|(a, b)| a.same_site(&b))
 }
 
 #[derive(Default)]
@@ -173,7 +177,10 @@ impl Browser {
 
     /// The same for the bar.
     pub(super) fn password_state(&self) -> Option<ui::AskState> {
-        self.question().map(|q| ui::AskState { update: q.update, name: named(&q.name), origin: q.origin.clone() })
+        self.question().map(|q| {
+            let elsewhere = origin_of(self.url()).is_none_or(|o| o.to_string() != q.origin);
+            ui::AskState { update: q.update, name: named(&q.name), origin: q.origin.clone(), elsewhere }
+        })
     }
 
     /// Answers the question in the tab in front. Returns false if there is none, or what the
@@ -230,10 +237,10 @@ impl Browser {
     pub(super) fn tend_passwords(&mut self, now: Instant) {
         let mut gone = false;
         for t in &mut self.tabs {
-            // It ends where the tab is on another site: there it would speak for one that is
-            // not to be seen, and what it says could be taken for that of the page.
-            let at = t.shown.as_ref().and_then(|s| origin_of(&s.info.url));
-            gone |= t.question.take_if(|q| now >= q.until || at.as_ref() != Some(&q.origin)).is_some();
+            // A login often leads from one host of a site to another. On another site it ends:
+            // there what it says could be taken for something of the page.
+            let at = t.shown.as_ref().map_or("", |s| &s.info.url);
+            gone |= t.question.take_if(|q| now >= q.until || !is_on_site(at, &q.origin)).is_some();
         }
         self.toolbar_dirty |= gone;
         self.tend_offer(now);
@@ -514,6 +521,19 @@ mod tests {
     use super::*;
     use crate::clipboard::Pasteboard;
     use crate::Options;
+
+    #[test]
+    fn a_question_stays_on_its_site() {
+        let login = "https://login.example.com";
+        for url in ["https://login.example.com/in", "https://www.example.com/", "https://example.com:8443/x"] {
+            assert!(is_on_site(url, login), "{url}");
+        }
+        for url in ["https://example.org/", "https://example.com.evil.test/", "http://www.example.com/", "data:text/html,x", "about:blank", ""] {
+            assert!(!is_on_site(url, login), "{url}");
+        }
+        assert!(is_on_site("https://www.a.co.uk/", "https://a.co.uk"));
+        assert!(!is_on_site("https://b.co.uk/", "https://a.co.uk"));
+    }
 
     #[test]
     fn a_copied_password_leaves_with_the_browser() {

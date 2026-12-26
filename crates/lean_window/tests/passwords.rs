@@ -280,20 +280,34 @@ fn what_comes_too_early_releases_nothing() {
 }
 
 #[test]
-fn the_question_ends_on_another_origin() {
+fn the_question_ends_on_another_site() {
     both("elsewhere", |t, at| {
         t.login(at, "me", SECRET);
         assert!(t.b.password_question().is_some());
         // Another page of the site changes nothing.
         t.open(&format!("{at}/"));
         assert_eq!(t.b.password_question(), Some((at, "me", false)));
+        // Another origin of it neither: hosts without a name are a site with all their ports.
         let other = serve();
         t.open(&format!("{other}/"));
+        assert_eq!(t.b.password_question(), Some((at, "me", false)));
+        t.open("data:text/html,<title>x</title>x");
+        t.quiet();
         assert_eq!(t.b.password_question(), None);
         assert!(!t.b.answer_password(Answer::Save));
         t.open(&format!("{at}/"));
         assert_eq!((t.b.password_question(), t.names()), (None, None));
         assert!(!t.dir.join("secret-passwords").exists());
+
+        // What is saved on the way belongs to the origin of the login only.
+        t.login(at, "me", SECRET);
+        t.open(&format!("{other}/"));
+        assert!(t.b.answer_password(Answer::Save));
+        t.field(1);
+        assert_eq!(t.names(), None);
+        t.open(&format!("{at}/"));
+        t.field(1);
+        assert_eq!(t.names(), Some(vec!["me".to_owned()]));
     });
 }
 

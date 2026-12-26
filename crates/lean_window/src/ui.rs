@@ -130,6 +130,8 @@ pub struct AskState {
     pub name: String,
     /// The origin it was sent from.
     pub origin: String,
+    /// The page there is now has another one, so that this one has to be said.
+    pub elsewhere: bool,
 }
 
 /// The question whether a page may do something.
@@ -617,15 +619,25 @@ impl Toolbar {
     fn asks_for(&self, asks: &AskState, room: f32) -> String {
         let long = if asks.update { "Update the password of " } else { "Save the password of " };
         let name = self.start_of(&asks.name, (room * 0.5).clamp(0.0, 200.0));
+        // Without the scheme if that is the usual one.
+        let origin = asks.origin.strip_prefix("https://").unwrap_or(&asks.origin);
+        let whole = self.width_of(origin);
+        let least = if asks.elsewhere { whole } else { whole.min(LEAST_SITE) };
         // The buttons say the rest.
         for head in [long, ""] {
             let head = format!("{head}{name} for ");
             let left = room - self.width_of(&head) - self.width_of("?");
-            if left >= self.width_of(&asks.origin).min(LEAST_SITE) {
-                return format!("{head}{}?", self.end_of(&asks.origin, left));
+            if left >= least {
+                return format!("{head}{}?", self.end_of(origin, left));
             }
         }
-        // The site is the one in the address beside it, else the question had ended.
+        if asks.elsewhere {
+            // It comes before the name, of which there is a letter or two at least.
+            let rest = room - self.width_of(" for ?");
+            let name = self.start_of(&asks.name, (rest - whole).max(rest * 0.25));
+            return format!("{name} for {}?", self.end_of(origin, rest - self.width_of(&name)));
+        }
+        // It is the one in the address beside it.
         format!("{}?", self.start_of(&asks.name, room - self.width_of("?")))
     }
 
@@ -821,15 +833,19 @@ mod tests {
     #[test]
     fn the_question_names_the_account_and_the_site() {
         let t = Toolbar::new();
-        let asks = |name: &str, update| AskState { update, name: name.into(), origin: "https://a.test".into() };
-        assert_eq!(t.asks_for(&asks("me", false), 600.0), "Save the password of me for https://a.test?");
-        assert_eq!(t.asks_for(&asks("(no name)", true), 600.0), "Update the password of (no name) for https://a.test?");
+        let asks = |name: &str, update| AskState { update, name: name.into(), origin: "https://a.test".into(), elsewhere: false };
+        assert_eq!(t.asks_for(&asks("me", false), 600.0), "Save the password of me for a.test?");
+        assert_eq!(t.asks_for(&asks("(no name)", true), 600.0), "Update the password of (no name) for a.test?");
+        let there = |name: &str| AskState { origin: "https://login.example.com".into(), elsewhere: true, ..asks(name, false) };
+        assert_eq!(t.asks_for(&there("anna"), 600.0), "Save the password of anna for login.example.com?");
+        assert_eq!(t.asks_for(&there("anna"), 200.0), "anna for login.example.com?");
+        assert!(t.asks_for(&there("anna"), 94.0).ends_with(".com?"));
         let long = "x".repeat(60);
         for room in [60.0, 94.0, 200.0, 300.0, 600.0] {
             for name in ["me", long.as_str()] {
                 let says = t.asks_for(&asks(name, true), room);
                 assert!(says.contains(if name == "me" { "me" } else { "x…" }) && says.ends_with('?'), "{room}: {says}");
-                assert!(room < 200.0 || says.ends_with(".test?"), "{room}: {says}");
+                assert!(room < 200.0 || says.ends_with("a.test?"), "{room}: {says}");
                 assert!(t.width_of(&says) <= room + 1.0, "{room}: {says}");
             }
         }
