@@ -14,7 +14,7 @@ use lean_dom::{atoms, Document, NodeId};
 use crate::bindings::{add_native, node_arg, throw_dom, wrap, Args, Ret, Scope, Natives};
 use crate::event_loop;
 use crate::ffi;
-use crate::host::UserState;
+use crate::host::{PermissionAsk, UserState};
 use crate::layout::parent;
 use crate::media::MediaId;
 use crate::mutation::ShadowChange;
@@ -754,6 +754,7 @@ pub(crate) enum Call {
     StyleSheet = 28,
     /// See `service.rs`.
     Service = 29,
+    Permission = 30,
 }
 
 fn mouse_args<'a>(m: &MouseFields, out: &mut Vec<Arg<'a>>) {
@@ -1179,6 +1180,12 @@ impl JsRuntime {
     pub fn fullscreen_changed(&mut self, element: Option<NodeId>) {
         let element = element.filter(|&n| self.is_connected(n));
         self.call_host(Call::Fullscreen, &[Arg::node(element)]);
+    }
+
+    /// The answer to [`JsHost::ask_permission`](crate::JsHost::ask_permission):
+    /// see [`PermissionAsk`]. `None`: refused.
+    pub fn permission_answered(&mut self, number: u32, answer: Option<&str>) {
+        self.call_host(Call::Permission, &[Arg::Number(number.into()), answer.map_or(Arg::Nothing, Arg::Text)]);
     }
 
     /// Whether a form control, or a custom element that is one, has a value
@@ -1664,6 +1671,40 @@ fn fullscreen(scope: Scope, args: Args, mut rv: Ret) {
     }
 }
 
+/// `permission(0)`: that for notifications, as [`Permission`](crate::Permission) numbers
+/// it; `(1, number)`: asks for the clipboard, `(2, number)` for notifications, both after
+/// an activation has been used up; `(3, number, title, body)`: shows one. Whether there will
+/// be an answer. Only the document of the page may ask, as only that gets answers.
+fn permission(scope: Scope, args: Args, mut rv: Ret) {
+    let shared = ffi::shared(scope);
+    if !shared.place.is_main() || shared.inside.is_some() {
+        return rv.set_int32(0);
+    }
+    let what = args.get(0).uint32_value(scope).unwrap_or(0);
+    if what == 0 {
+        let now = shared.host.borrow_mut().notifications();
+        return rv.set_int32(now as i32);
+    }
+    let number = args.get(1).uint32_value(scope).unwrap_or(0);
+    let ask = match what {
+        1 => PermissionAsk::ReadClipboard,
+        2 => PermissionAsk::Notifications,
+        _ => {
+            let (Some(title), Some(body)) = (to_text(scope, args.get(2)), to_text(scope, args.get(3))) else { return };
+            PermissionAsk::Notify { title, body }
+        }
+    };
+    if !matches!(ask, PermissionAsk::Notify { .. }) {
+        let now = shared.now();
+        if !shared.state.borrow().live.activation(now).1 {
+            return rv.set_bool(false);
+        }
+        crate::frames::use_activation(&shared);
+    }
+    let taken = shared.host.borrow_mut().ask_permission(number, ask);
+    rv.set_bool(taken);
+}
+
 /// `fontsLoading(0)`
 fn fonts_loading(scope: Scope, _args: Args, mut rv: Ret) {
     rv.set_bool(ffi::shared(scope).state.borrow().live.fonts.get());
@@ -1844,5 +1885,6 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add_native(s, natives, "focused", focused);
     add_native(s, natives, "activation", activation);
     add_native(s, natives, "fullscreen", fullscreen);
+    add_native(s, natives, "permission", permission);
     add_native(s, natives, "fontsLoading", fonts_loading);
 }

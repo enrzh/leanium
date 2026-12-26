@@ -24,6 +24,7 @@ use lean_sys::{OsPressure, OsPressureConfig, PressureLevel, PressureWatch};
 use crate::clipboard;
 use crate::downloads::Downloads;
 use crate::history::{Entry, History};
+use crate::hosts;
 use crate::input::{Key, Mods};
 use crate::keep::{Keeper, Recovery};
 use crate::lifecycle::{Holding, Picture, Rest, Return, TabState, HELD, STEP, SWEEP, SWEEPS, TEND, TEND_TOLD};
@@ -47,11 +48,15 @@ use crate::urlbar::{interpret, written, LineEdit, Motion};
 use crate::zoom::Way;
 
 pub use passwords::{Answer, Authenticator};
+pub use permissions::Notifier;
 
+mod asks;
+mod copy;
 mod dialogs;
 mod leave;
 mod menu;
 mod passwords;
+mod permissions;
 mod zoom;
 
 /// After this long without movement, tiles outside the view are dropped.
@@ -151,6 +156,12 @@ pub struct Options {
     pub downloads: Option<PathBuf>,
     /// Asks the user for files that a form is to send.
     pub chooser: Option<Chooser>,
+    /// The clipboard, for pictures and for pages that may read it.
+    pub pasteboard: Option<clipboard::Pasteboard>,
+    /// Shows notifications of pages that the user has allowed that; without it none may.
+    pub notifier: Option<Notifier>,
+    /// The languages of the user, like `de-DE`: hosts in their scripts are shown in letters.
+    pub languages: Vec<String>,
     /// Makes sure that it is the user who wants to copy a saved password. Without it none can
     /// be copied.
     pub authenticator: Option<Authenticator>,
@@ -187,6 +198,9 @@ impl Default for Options {
             profile: None,
             downloads: None,
             chooser: None,
+            pasteboard: None,
+            notifier: None,
+            languages: Vec::new(),
             authenticator: None,
             local_only: false,
             page_processes: false,
@@ -330,6 +344,8 @@ struct Tab {
     released: bool,
     /// It need not be asked again while the window is being closed.
     agreed: bool,
+    /// Its page wants something that needs a word of the user.
+    wish: Option<permissions::Question>,
     /// Whether to save the password that was sent here.
     question: Option<passwords::Question>,
 }
@@ -727,8 +743,13 @@ struct Entered {
 pub struct Browser {
     /// Bookmarks, suggestions and what goes with them.
     user: user::State,
+    /// Those of the languages of the user.
+    scripts: hosts::Scripts,
     /// The context menu.
     menu: menu::State,
+    /// The picture that is to be copied.
+    copy: copy::State,
+    notices: permissions::State,
     passwords: passwords::State,
     /// Has the tabs come back after a crash.
     keeper: Option<Keeper>,
@@ -910,7 +931,7 @@ impl Browser {
         let raster = Raster::new(options.raster_threads, session.load.image_decoded_budget, waker.clone());
         // The browser would have to judge what comes from there.
         lean_shell::offer_service_workers(!options.page_processes);
-        let shared = Shared { client: Arc::new(client), threads: Threads::default(), raster, session, reduces_motion: AtomicBool::new(false), dark: AtomicBool::new(false), page_processes: options.page_processes, page_program: options.page_program.clone(), pages: Arc::default(), store: Mutex::new(store) };
+        let shared = Shared { client: Arc::new(client), threads: Threads::default(), raster, session, reduces_motion: AtomicBool::new(false), dark: AtomicBool::new(false), notifies: options.notifier.is_some(), page_processes: options.page_processes, page_program: options.page_program.clone(), pages: Arc::default(), store: Mutex::new(store) };
         let downloads = Downloads::new(options.downloads.clone(), shared.client.clone(), shared.session.clone(), waker.clone());
         let mut saved = std::mem::take(&mut options.saved);
         let keeper = options.recovery.take().map(|r| Keeper::new(r, std::mem::take(&mut saved.crashes)));
@@ -920,7 +941,10 @@ impl Browser {
         }
         let mut b = Browser {
             user: user::State::default(),
+            scripts: hosts::Scripts::of(&options.languages),
             menu: menu::State::default(),
+            copy: copy::State::default(),
+            notices: permissions::State::default(),
             passwords: passwords::State::default(),
             keeper,
             choosing: None,
@@ -1155,6 +1179,7 @@ impl Browser {
             self.keeper.as_ref().and_then(Keeper::wake_at),
             self.user.notice().map(|n| n.1),
             self.leave_at(),
+            self.wishes_at(),
             self.passwords_at(),
         ]
         .into_iter()
@@ -1344,7 +1369,7 @@ impl Browser {
     /// The shape of the pointer.
     pub fn cursor(&self) -> Cursor {
         match self.hover {
-            Some(Zone::UrlBar) if self.password_question().is_none() => Cursor::Text,
+            Some(Zone::UrlBar) if self.bar_question().is_none() => Cursor::Text,
             Some(_) => Cursor::Default,
             None => self.shown().and_then(|s| s.live.cursor).unwrap_or(Cursor::Default),
         }
@@ -1702,6 +1727,7 @@ impl Browser {
     pub fn clear_data(&self) {
         // They tell where the user has been.
         self.store().zooms.clear(self.shared.client.profile());
+        self.store().permissions.clear(self.shared.client.profile());
         let shared = self.shared.clone();
         // The disk may be slow.
         let _ = std::thread::Builder::new().name("clear".into()).spawn(move || {
@@ -1953,20 +1979,28 @@ impl Browser {
             return;
         }
         let url = self.tab().map_or("", |t| t.url());
-        let url = if url == "about:newtab" { "" } else { start_of(url) }.to_owned();
-        self.edit.set(&url);
+        let text = if url == "about:newtab" { String::new() } else { self.in_letters(url) };
+        self.edit.set(&text);
+    }
+
+    /// What the address bar has of an address: the start, with the host in its own
+    /// letters if they can be read as nothing else.
+    fn in_letters(&self, url: &str) -> String {
+        start_of(&hosts::shown(start_of(url), &self.scripts)).to_owned()
     }
 
     /// What the text in the address bar stands for: of a very long address,
     /// only the start is there.
     fn meant(&self) -> &str {
         let (text, url) = (self.edit.text(), self.tab().map_or("", |t| t.url()));
-        if text.len() < url.len() && text == start_of(url) { url } else { text }
+        if !text.is_empty() && text == self.in_letters(url) { url } else { text }
     }
 
-    /// What the user copies out of the address bar.
-    fn copied(&self) -> &str {
-        if self.edit.selected() == self.edit.text() { self.meant() } else { self.edit.selected() }
+    /// What the user copies out of the address bar, with the host as others need it.
+    fn copied(&self) -> String {
+        let all = self.edit.selected() == self.edit.text();
+        let part = if all { self.meant() } else { self.edit.selected() };
+        hosts::sent(part, self.tab().map_or("", |t| t.url()), &self.scripts)
     }
 
     // ----- events from pages -----
@@ -2008,7 +2042,10 @@ impl Browser {
             }
         }
         self.tend_menu();
+        self.tend_copies();
         self.tend_passwords(now);
+        self.tend_wishes(now);
+        self.tend_question(now);
         if self.downloads.has_news() {
             self.listing &= !self.downloads.is_empty();
             self.toolbar_dirty = true;
@@ -2465,6 +2502,7 @@ impl Browser {
                 }
             }
             Update::Contains(yes) => self.contains = Some(yes),
+            Update::Permission(wish) => self.heed_wish(index, from_loading, *wish, now),
             Update::Leave(leave) if !from_loading => self.on_leave(index, leave, now),
             _ => {}
         }
@@ -3442,7 +3480,7 @@ impl Browser {
         }
         match key {
             Key::Text(t) if mods.primary() && matches!(t.to_lowercase().as_str(), "c" | "x") => {
-                clipboard::write(self.copied());
+                clipboard::write(&self.copied());
                 if t.eq_ignore_ascii_case("x") {
                     self.edit.insert("");
                 }

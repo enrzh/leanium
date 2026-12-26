@@ -653,6 +653,37 @@ fn a_far_frame_asks_only_after_a_click_in_it() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+const MENUS: Pages = &[
+    ("/", "", "<title>-</title><iframe src='FAR/menus' width=300 height=200></iframe><script>onmessage = (e) => document.title = e.data</script>"),
+    ("/menus", "", "<body style='background:#fff'><a href='/next' style='display:block;height:40px'>link</a>
+        <p style='height:40px'>text</p>
+        <script>const say = () => parent.postMessage(`${devicePixelRatio}`, '*'); onresize = say; onload = say;</script>"),
+];
+
+#[test]
+fn a_far_frame_has_a_menu_and_the_size_of_the_page() {
+    let mut t = Bench::open(MENUS);
+    t.titled("1");
+    let far = t.b.url().replace("127.0.0.1", "localhost");
+    let menu = |t: &mut Bench, x: f32, y: f32| {
+        t.b.pointer_moved(x, y + HEIGHT);
+        t.b.secondary(true, Mods::default(), Instant::now());
+        t.b.secondary(false, Mods::default(), Instant::now());
+        t.until("a menu", |t| t.b.menu().is_some());
+        let all: Vec<String> = t.b.menu().unwrap().into_iter().map(|e| e.0).collect();
+        t.key("Escape");
+        all
+    };
+    assert_eq!(menu(&mut t, 5.0, 20.0)[..2], [format!("{far}next"), "Open Link in New Tab".into()]);
+    assert_eq!(menu(&mut t, 200.0, 60.0)[2], "Reload");
+    // More than 8 device pixels for each of the page.
+    t.b.resize(SIZE, 2.0, Instant::now());
+    for _ in 0..12 {
+        t.key("cmd+=");
+    }
+    t.titled("10");
+}
+
 const MARKED: Pages = &[
     ("/", "", "<title>-</title><iframe src='FAR/long' width=300 height=140></iframe><iframe src='/long' width=300 height=140></iframe>"),
     ("/long", "", "<body style='background:#fff'><video controls style='position:absolute;left:0;top:60px;width:200px;height:60px'></video><div style='height:2000px'>"),

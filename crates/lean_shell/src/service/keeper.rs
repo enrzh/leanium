@@ -3,7 +3,7 @@
 //! to rest.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -36,10 +36,25 @@ const ENOUGH: usize = 1 << 20;
 /// Bytes of one answer, and of those that wait for script to pass them on.
 const MAX_BODY: usize = 512 << 20;
 const MAX_VEIL: usize = 32 << 20;
-/// Pieces of an answer that nobody has taken yet. Script waits for each.
-const MAX_PIECES: usize = 4;
+/// Bytes of all answers that are arriving and that nobody may read.
+const MAX_VEILING: usize = 2 * MAX_VEIL;
+/// Bytes of a piece of an answer. The worker sends one when it is asked to.
+const MAX_PIECE: usize = 1 << 20;
+/// Bytes of status, headers and the like of an answer.
+const MAX_HEAD: usize = 1 << 20;
+/// Bytes of what the worker is sent with its events, and of what it sends with
+/// requests that wait.
+const MAX_CARRIED: usize = 64 << 20;
+/// Characters of what a page hears of an error.
+const MAX_LOG: usize = 1000;
 pub(super) const MAX_SCRIPT: usize = 8 << 20;
 const MAX_SCRIPTS: usize = 200;
+/// Those that are fetched at a time.
+const MAX_IMPORTERS: usize = 6;
+/// Answers whose addresses are known. One that is forgotten counts as made by
+/// the worker.
+const MAX_SOURCES: usize = 1000;
+const MAX_SOURCES_BYTES: usize = 1 << 20;
 
 /// Something that the worker was told of, until it says that it is done.
 struct Event {
@@ -48,7 +63,11 @@ struct Event {
     read: bool,
     /// What it was answered with: `None` for nothing.
     head: Option<Option<Vec<String>>>,
-    pieces: VecDeque<Vec<u8>>,
+    piece: Option<Vec<u8>>,
+    /// The worker was told to send one.
+    asked: bool,
+    /// Bytes that it took along.
+    carries: usize,
     /// The body is complete, or never will be.
     end: Option<bool>,
     settled: Option<Result<(), String>>,
@@ -66,8 +85,28 @@ struct Desk {
     held: Vec<ServiceNote>,
     events: HashMap<u32, Event>,
     fetches: HashMap<u32, CancelHandle>,
+    /// Scripts that it wants while it is installed, how many it has asked for,
+    /// and the threads that fetch them.
+    imports: VecDeque<(WorkerScriptKind, String)>,
+    imported: usize,
+    importers: usize,
     queue: VecDeque<(FetchRequest, FetchOptions)>,
     veils: VecDeque<(u32, Arc<Veil>)>,
+    /// Where the answers came from that it can read, by their requests.
+    sources: VecDeque<(u32, Source)>,
+}
+
+/// What an answer of the network is, whatever the worker says of it.
+#[derive(Clone)]
+pub(super) struct Source {
+    pub url: String,
+    pub tainting: Tainting,
+    pub redirected: bool,
+}
+
+/// The body of a request that waits.
+fn bytes_of((request, options): &(FetchRequest, FetchOptions)) -> usize {
+    request.body.as_ref().map_or(0, String::len) + options.body.as_ref().map_or(0, Vec::len)
 }
 
 impl Desk {
@@ -94,6 +133,8 @@ pub(super) struct Running {
     installs: AtomicBool,
     /// Its script has not run to its end.
     failed: AtomicBool,
+    /// Bytes that are arriving and that nobody may read.
+    veiling: AtomicUsize,
     began: Instant,
     desk: Mutex<Desk>,
     turn: Condvar,
@@ -135,6 +176,7 @@ impl Running {
             scripts,
             installs: AtomicBool::new(installs),
             failed: AtomicBool::new(false),
+            veiling: AtomicUsize::new(0),
             began: Instant::now(),
             desk: Mutex::default(),
             turn: Condvar::new(),
@@ -166,6 +208,7 @@ impl Running {
         desk.over = true;
         desk.held.clear();
         desk.queue.clear();
+        desk.imports.clear();
         desk.fetches.values().for_each(CancelHandle::cancel);
         desk.veils.clear();
         for event in desk.events.values_mut() {
@@ -197,13 +240,15 @@ impl Running {
     /// the caller waits for an answer and has to call [`leave`](Self::leave).
     pub fn begin(&self, mut note: ServiceNote, read: bool) -> Option<u32> {
         let desk = &mut *lock(&self.desk);
-        if desk.over || desk.events.len() >= MAX_EVENTS {
+        let carries = note.body.as_ref().map_or(0, Vec::len) + note.texts.iter().map(String::len).sum::<usize>();
+        let all: usize = desk.events.values().map(|e| e.carries).sum();
+        if desk.over || desk.events.len() >= MAX_EVENTS || carries > MAX_CARRIED.saturating_sub(all) {
             return None;
         }
         desk.last = desk.last.wrapping_add(1).max(1);
         let id = desk.last;
         desk.used = Some(Instant::now());
-        let event = Event { began: Instant::now(), read, head: None, pieces: VecDeque::new(), end: None, settled: None };
+        let event = Event { began: Instant::now(), read, head: None, piece: None, asked: false, carries, end: None, settled: None };
         desk.events.insert(id, event);
         note.id = id;
         match desk.ran {
@@ -259,14 +304,14 @@ impl Running {
     pub fn piece(&self, id: u32, until: Instant, cancel: Option<&CancelHandle>) -> Option<Result<Vec<u8>, String>> {
         let found = self.wait(until, cancel, |desk| {
             let event = desk.events.get_mut(&id)?;
-            match event.pieces.pop_front() {
-                Some(piece) => Some(Some(Ok(piece))),
-                None => event.end.map(|well| (!well).then(|| Err("the service worker has broken off".to_owned()))),
+            if let Some(piece) = event.piece.take() {
+                return Some(Some(Ok(piece)));
             }
+            if event.end.is_none() && !std::mem::replace(&mut event.asked, true) {
+                self.worker.send(ServiceNote::new("more", id, Vec::new()));
+            }
+            event.end.map(|well| (!well).then(|| Err("the service worker has broken off".to_owned())))
         });
-        if matches!(found, Some(Some(Ok(_)))) {
-            self.send(ServiceNote::new("more", id, Vec::new()));
-        }
         found.unwrap_or_else(|| Some(Err("the service worker takes too long".to_owned())))
     }
 
@@ -277,7 +322,7 @@ impl Running {
             desk.used = Some(Instant::now());
             let Some(event) = desk.events.get_mut(&id) else { return };
             event.read = false;
-            event.pieces.clear();
+            event.piece = None;
             let stops = event.end.is_none();
             desk.tidy(id);
             stops
@@ -290,6 +335,23 @@ impl Running {
     /// An answer that nobody may read, by the number of the request.
     pub fn veil(&self, id: u32) -> Option<Arc<Veil>> {
         lock(&self.desk).veils.iter().find(|(i, _)| *i == id).map(|(_, veil)| veil.clone())
+    }
+
+    /// Where an answer came from that it could read, by the number of the
+    /// request. The worker chooses the number, so this can be another one of
+    /// its answers, but never something that it did not get.
+    pub fn source(&self, id: u32) -> Option<Source> {
+        lock(&self.desk).sources.iter().find(|(i, _)| *i == id).map(|(_, source)| source.clone())
+    }
+
+    fn note_source(&self, id: u32, source: Source) {
+        let sources = &mut lock(&self.desk).sources;
+        let mut size = source.url.len() + sources.iter().map(|(_, s)| s.url.len()).sum::<usize>();
+        sources.push_back((id, source));
+        while sources.len() > MAX_SOURCES || size > MAX_SOURCES_BYTES {
+            let Some((_, old)) = sources.pop_front() else { break };
+            size -= old.url.len();
+        }
     }
 
     // ----- what it reports -----
@@ -314,7 +376,7 @@ impl Running {
         }
         self.end();
         if let Some(hub) = hub.upgrade() {
-            lock(&hub.state).running.retain(|w| w.version != self.version || !w.is_over());
+            lock(&hub.state).running.retain(|w| !Arc::ptr_eq(w, &self));
             hub.turn.notify_all();
         }
     }
@@ -338,6 +400,7 @@ impl Running {
     /// Tells the documents what a developer wants to know.
     fn complain(&self, hub: &Weak<Hub>, text: String) {
         let Some(hub) = hub.upgrade() else { return };
+        let text: String = text.chars().take(MAX_LOG).collect();
         let state = lock(&hub.state);
         for seat in state.parts.get(&self.place).into_iter().flat_map(|p| &p.seats) {
             seat.post.tell("log", 0, vec![text.clone()]);
@@ -366,7 +429,7 @@ impl Running {
         }
     }
 
-    fn on_note(self: &Arc<Self>, note: ServiceNote, hub: &Weak<Hub>) {
+    pub(super) fn on_note(self: &Arc<Self>, note: ServiceNote, hub: &Weak<Hub>) {
         let ServiceNote { what, id, texts, body, parcel } = note;
         let first = texts.first().map_or("", String::as_str);
         match what.as_str() {
@@ -399,10 +462,17 @@ impl Running {
                     }
                     "pass" => event.head = Some(Some(Vec::new())),
                     "refuse" => event.head = Some(None),
-                    "respond" => event.head = Some(Some(texts)),
+                    "respond" => event.head = Some(Some(texts).filter(|t| t.iter().map(String::len).sum::<usize>() <= MAX_HEAD)),
                     "end" => event.end = Some(first == "1"),
-                    _ if event.read && event.pieces.len() < MAX_PIECES => event.pieces.extend(body),
-                    _ => self.worker.send(ServiceNote::new("stop", id, Vec::new())),
+                    _ if event.read && event.asked && body.as_ref().is_some_and(|b| b.len() <= MAX_PIECE) => {
+                        event.asked = false;
+                        event.piece = body;
+                    }
+                    // Nobody wants it, or it is more than it may be.
+                    _ => {
+                        event.end = Some(false);
+                        self.worker.send(ServiceNote::new("stop", id, Vec::new()));
+                    }
                 }
                 desk.tidy(id);
             }
@@ -438,21 +508,51 @@ impl Running {
         if !self.installs.load(Ordering::Relaxed) {
             return self.worker.script(kind, url, Err("it was not imported when the worker was installed".to_owned()));
         }
-        let own = self.clone();
-        std::thread::spawn(lean_sys::same_job(move || {
-            let result = own.net.upgrade().ok_or_else(|| "the browser is closing".to_owned());
-            let result = result.and_then(|net| super::jobs::fetch_import(&net, &own.page, kind, &url, false));
-            let result = result.and_then(|script| {
-                let all = &mut *lock(&own.scripts.0);
-                let size: usize = all.values().map(|s| s.text.len()).sum();
-                if all.len() >= MAX_SCRIPTS || size.saturating_add(script.text.len()) > MAX_SCRIPT {
-                    return Err("the worker imports too much".to_owned());
+        let desk = &mut *lock(&self.desk);
+        if desk.over || desk.imported >= MAX_SCRIPTS {
+            return self.worker.script(kind, url, Err("the worker imports too much".to_owned()));
+        }
+        desk.imported += 1;
+        desk.imports.push_back((kind, url));
+        if desk.importers < MAX_IMPORTERS {
+            let own = self.clone();
+            let thread = std::thread::Builder::new().name("service worker imports".to_owned());
+            if thread.spawn(lean_sys::same_job(move || own.fetch_imports())).is_ok() {
+                desk.importers += 1;
+            } else if desk.importers == 0 {
+                for (kind, url) in desk.imports.drain(..) {
+                    self.worker.script(kind, url, Err("there is no thread for it".to_owned()));
                 }
-                all.insert(url.clone(), script.clone());
-                Ok(WorkerSource { url: url.clone(), mime: script.mime, source: script.text, allow_eval: false })
-            });
-            own.worker.script(kind, url, result);
-        }));
+            }
+        }
+    }
+
+    fn fetch_imports(&self) {
+        loop {
+            let next = {
+                let desk = &mut *lock(&self.desk);
+                let next = desk.imports.pop_front();
+                if next.is_none() {
+                    desk.importers -= 1;
+                }
+                next
+            };
+            let Some((kind, url)) = next else { return };
+            let result = self.fetch_script(kind, &url);
+            self.worker.script(kind, url, result);
+        }
+    }
+
+    fn fetch_script(&self, kind: WorkerScriptKind, url: &str) -> Result<WorkerSource, String> {
+        let left = || MAX_SCRIPT.saturating_sub(lock(&self.scripts.0).values().map(|s| s.text.len()).sum());
+        let net = self.net.upgrade().ok_or("the browser is closing")?;
+        let script = super::jobs::fetch_import(&net, &self.page, kind, url, false, left().max(1))?;
+        // Others may have come meanwhile. Once it is installed, there are no more.
+        if script.text.len() > left() || !self.installs.load(Ordering::Relaxed) {
+            return Err("the worker imports too much".to_owned());
+        }
+        lock(&self.scripts.0).insert(url.to_owned(), script.clone());
+        Ok(WorkerSource { url: url.to_owned(), mime: script.mime, source: script.text, allow_eval: false })
     }
 
     // ----- its own requests -----
@@ -465,7 +565,8 @@ impl Running {
                 return;
             }
             if desk.fetches.len() >= MAX_FETCHES {
-                if desk.queue.len() < MAX_WAITING {
+                let bytes: usize = desk.queue.iter().map(bytes_of).sum();
+                if desk.queue.len() < MAX_WAITING && bytes_of(&what) <= MAX_CARRIED.saturating_sub(bytes) {
                     desk.queue.push_back(what);
                 } else {
                     self.worker.fetched(id, Err("network error".to_owned()), None, false);
@@ -477,7 +578,8 @@ impl Running {
             cancel
         };
         let own = self.clone();
-        std::thread::spawn(lean_sys::same_job(move || {
+        let thread = std::thread::Builder::new().name("service worker fetch".to_owned());
+        let started = thread.spawn(lean_sys::same_job(move || {
             let mut next = Some((what, cancel));
             while let Some((what, cancel)) = next.take() {
                 let id = what.0.id;
@@ -491,6 +593,10 @@ impl Running {
                 });
             }
         }));
+        if started.is_err() {
+            lock(&self.desk).fetches.remove(&id);
+            self.worker.fetched(id, Err("network error".to_owned()), None, false);
+        }
     }
 
     /// Makes a request under the rules of the worker. What it may not see stays
@@ -508,7 +614,7 @@ impl Running {
         wanted.body = request.body.map(String::into_bytes).unwrap_or_default();
         let how = Carriage { cancel: cancel.clone(), ..Carriage::default() };
         let mut veil: Option<Veil> = None;
-        let (mut begun, mut cut) = (false, false);
+        let (mut begun, mut cut, mut held) = (false, false, 0);
         let result = stream_subresource(&net, &self.page, &wanted, (FETCH_TIME, MAX_BODY), &how, &mut |part| {
             match part {
                 Part::Head(response) if response.tainting == Tainting::Opaque => {
@@ -516,7 +622,9 @@ impl Running {
                     veil = Some(Veil { status: r.status, url: r.final_url, headers: r.headers, body: r.body });
                 }
                 Part::Head(response) => {
+                    let (tainting, redirected) = (response.tainting, response.redirected);
                     let r = response.filtered();
+                    self.note_source(id, Source { url: r.final_url.clone(), tainting, redirected });
                     begun = true;
                     let info = self.page.take_info(id);
                     let head = FetchResponse { status: r.status, url: r.final_url, headers: r.headers, body: Vec::new() };
@@ -525,7 +633,9 @@ impl Running {
                 }
                 Part::Data(data) => match &mut veil {
                     Some(veil) => {
-                        if veil.body.len().saturating_add(data.len()) > MAX_VEIL {
+                        let all = self.veiling.fetch_add(data.len(), Ordering::Relaxed);
+                        held += data.len();
+                        if veil.body.len().saturating_add(data.len()) > MAX_VEIL || all > MAX_VEILING {
                             cut = true;
                             return false;
                         }
@@ -541,6 +651,7 @@ impl Running {
             }
             !cancel.is_cancelled()
         });
+        self.veiling.fetch_sub(held, Ordering::Relaxed);
         let info = self.page.take_info(id);
         if begun {
             return self.worker.end(id, result.map_err(|_| "network error".to_owned()));

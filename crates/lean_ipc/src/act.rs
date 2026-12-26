@@ -18,6 +18,8 @@ pub const MAX_PASTE: usize = 1 << 20;
 pub const MAX_TITLE: usize = 4096;
 /// Longest start of a selected text, for the context menu.
 pub const MAX_EXCERPT: usize = 1024;
+/// Longest title and text of a notification.
+pub const MAX_NOTICE: usize = 1024;
 
 /// Shift, control, alt and meta, one bit each.
 pub type Mods = u8;
@@ -64,6 +66,8 @@ pub enum Act {
     Travel { url: String, state: u32 },
     /// Follow a fragment of the current address.
     Fragment(String),
+    /// The answer to [`Tell::Permission`] of this number; `None` if it is refused.
+    Permission { number: u32, answer: Option<String> },
     /// The user has released this name and password for the field with this number,
     /// see [`Tell::LoginField`].
     Fill { field: u32, name: String, password: Secret },
@@ -125,6 +129,9 @@ pub enum Tell {
         /// The document of all this, see [`crate::frame_want`].
         by: u32,
     },
+    /// The page wants something that needs a word of the user. `what`: 0 the text on the
+    /// clipboard, 1 to show notifications, 2 to show this one.
+    Permission { number: u32, what: u8, title: String, body: String },
     /// A name and a password were sent somewhere. For which site is not for the page
     /// to say.
     Login { name: String, password: Secret },
@@ -240,6 +247,11 @@ impl Act {
                 to.u8(13);
                 to.text(cut(fragment, MAX_URL));
             }
+            Act::Permission { number, answer } => {
+                to.u8(15);
+                to.u32(*number);
+                to.option(answer.as_deref(), |to, a| to.text(cut(a, MAX_PASTE)));
+            }
             // Those that are too long are not sent; see `lean_window::hand`.
             Act::Fill { field, name, password } => {
                 to.u8(14);
@@ -274,6 +286,7 @@ impl Act {
             11 => Act::Leave,
             12 => Act::Travel { url: text(from, MAX_URL)?, state: from.u32()? },
             13 => Act::Fragment(text(from, MAX_URL)?),
+            15 => Act::Permission { number: from.u32()?, answer: from.option(|from| text(from, MAX_PASTE))? },
             14 => Act::Fill { field: from.u32()?, name: text(from, MAX_NAME)?, password: secret(from)? },
             _ => return Err(Fault::Value("act")),
         })
@@ -358,6 +371,13 @@ impl Tell {
                 to.option(*field, Writer::bool);
                 to.u32(*by);
             }
+            Tell::Permission { number, what, title, body } => {
+                to.u8(17);
+                to.u32(*number);
+                to.u8(*what);
+                to.text(cut(title, MAX_NOTICE));
+                to.text(cut(body, MAX_NOTICE));
+            }
             Tell::Login { name, password } => {
                 to.u8(15);
                 to.text(name);
@@ -413,6 +433,13 @@ impl Tell {
                 field: from.option(Reader::bool)?,
                 by: from.u32()?,
             },
+            17 => {
+                let (number, what) = (from.u32()?, from.u8()?);
+                if what > 2 {
+                    return Err(Fault::Value("permission"));
+                }
+                Tell::Permission { number, what, title: text(from, MAX_NOTICE)?, body: text(from, MAX_NOTICE)? }
+            }
             15 => Tell::Login { name: text(from, MAX_NAME)?, password: secret(from)? },
             16 => Tell::LoginField(from.option(|from| Ok(Field { number: from.u32()?, area: area_in(from)?, fixed: from.bool()?, led: from.bool()? }))?),
             _ => return Err(Fault::Value("what a page tells")),

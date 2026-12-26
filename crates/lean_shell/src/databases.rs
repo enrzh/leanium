@@ -41,7 +41,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use lean_js::{DatabaseBackend, DatabaseStore, Databases, StoreChange, StoreError};
-use lean_net::{registrable_domain, ClearWhat, MemoryCookieJar, Profile, ProfileError, ProfileMode, ProfileOptions};
+use lean_net::{registrable_domain, ClearWhat, Profile, ProfileError, ProfileMode, ProfileOptions};
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::{aead, digest, hmac};
 
@@ -988,19 +988,9 @@ fn domain(of: &str) -> String {
     registrable_domain(&host).map_or(host.clone(), str::to_owned)
 }
 
-/// The storage of each open profile, which its cookie jar stands for.
-static OPEN: Mutex<Vec<(Weak<MemoryCookieJar>, Arc<Storage>)>> = Mutex::new(Vec::new());
-
 fn storage(profile: &Profile, key: Option<&[u8; 32]>) -> Arc<Storage> {
-    let jar = Arc::downgrade(&profile.cookie_jar());
-    let mut all = lock(&OPEN);
-    all.retain(|(j, _)| j.strong_count() > 0);
-    if let Some((_, found)) = all.iter().find(|(j, _)| j.ptr_eq(&jar)) {
-        return found.clone();
-    }
-    let new = Arc::new(Storage::new(profile, key));
-    all.push((jar, new.clone()));
-    new
+    // It ends with the profile: one of a private window leaves nothing.
+    profile.companion(|| Storage::new(profile, key))
 }
 
 /// Opens a profile, encrypted if there is a key, and with it the databases of

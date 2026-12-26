@@ -21,6 +21,17 @@ const WORKER: &str = "
       if (url.pathname === '/kept') e.respondWith(caches.match('/kept'));
       if (url.pathname === '/bad') e.respondWith(Promise.reject(new Error('no')));
       if (url.pathname === '/page/offline') e.respondWith(new Response('<!doctype html><title>offline</title>', { headers: { 'content-type': 'text/html' } }));
+      if (url.pathname === '/w.js') {
+        const r = new Response('postMessage([self.origin, location.origin].join())', { headers: { 'content-type': 'text/javascript' } });
+        for (const [name, value] of [['url', 'http://b.localhost/x.js'], ['type', 'basic'], ['redirected', true]]) Object.defineProperty(r, name, { value });
+        e.respondWith(r);
+      }
+      if (url.pathname === '/large') e.respondWith(new Response(new Uint8Array(5e6).map((_, i) => i % 251)));
+      if (url.pathname === '/flow') {
+        const parts = [new Uint8Array(3e6).fill(1), new Uint8Array(1).fill(2), new Uint8Array(2e6).fill(3)];
+        e.respondWith(new Response(new ReadableStream({ pull(c) { parts.length ? c.enqueue(parts.shift()) : c.close(); } })));
+      }
+      if (url.pathname === '/moved') e.respondWith(fetch('/secret?moved'));
       if (url.pathname === '/other') e.respondWith(fetch('http://b.localhost/secret', { mode: 'no-cors' }));
     });";
 
@@ -41,10 +52,15 @@ fn serve() -> (SocketAddr, Shared) {
     let ours = site.clone();
     let mut files = HashMap::new();
     let js = "Content-Type: text/javascript";
+    let many: String = (0..10_000).map(|n| format!("import '/many?{n}';")).collect();
     for (path, head, body) in [
         ("/sw.js", js, WORKER),
         ("/dir/sw.js", js, "0"),
         ("/wide/sw.js", "Content-Type: text/javascript\r\nService-Worker-Allowed: /", "0"),
+        ("/few.js", js, "import '/n?1'; import '/n?2';"),
+        ("/n?1", js, "export {}"),
+        ("/n?2", js, "export {}"),
+        ("/many.js", js, many.as_str()),
         ("/text.js", "Content-Type: text/plain", "0"),
         ("/throws.js", js, "throw new Error('no')"),
         ("/kept", "Content-Type: text/plain", "from the server"),
@@ -221,6 +237,48 @@ fn it_answers_for_its_pages() {
     assert_eq!(times(&site, "get /page/offline"), 0);
     // Not for others.
     assert_eq!(on(&c, "http://b.localhost/page/offline", |t| t.eval("document.title")), "online");
+}
+
+/// The address and the origin of an answer are not for the worker to say.
+#[test]
+fn an_answer_cannot_pretend_to_be_from_elsewhere() {
+    let (server, _) = serve();
+    let c = client(server, Profile::ephemeral());
+    on(&c, "http://a.localhost/", |t| {
+        t.register();
+        assert_eq!(t.promised("new Promise((yes) => { new Worker('/w.js').onmessage = (e) => yes(e.data) })"), "http://a.localhost,http://a.localhost");
+        assert_eq!(t.promised("(await fetch('/w.js')).url"), "http://a.localhost/w.js");
+        // One that is passed on has the address that it came from.
+        assert_eq!(t.promised("(await fetch('/moved')).url"), "http://a.localhost/secret?moved");
+    });
+}
+
+/// They come in pieces, each of which somebody has asked for.
+#[test]
+fn large_bodies_arrive_as_they_were() {
+    let (server, _) = serve();
+    let c = client(server, Profile::ephemeral());
+    on(&c, "http://a.localhost/", |t| {
+        t.register();
+        let body = |path: &str| format!("(async () => {{ window.b = await (await fetch('{path}')).bytes(); return b.length }})()");
+        assert_eq!(t.promised(&body("/large")), "5000000");
+        assert_eq!(t.eval("b.every((n, i) => n === i % 251)"), "true");
+        assert_eq!(t.promised(&body("/flow")), "5000001");
+        assert_eq!(t.eval("[b[0], b[2999999], b[3000000], b[3000001], b[5000000]].join()"), "1,1,2,3,3");
+    });
+}
+
+/// Each import was a thread once, and the process has only so many.
+#[test]
+fn imports_have_a_limit() {
+    let (server, site) = serve();
+    let c = client(server, Profile::ephemeral());
+    on(&c, "http://a.localhost/", |t| {
+        let register = |what: &str| format!("(await navigator.serviceWorker.register('{what}', {{ type: 'module' }})).scope");
+        assert_eq!(t.promised(&register("/many.js")), "TypeError");
+        assert!(site.lock().unwrap().asked.iter().filter(|a| a.contains("/many?")).count() <= 200);
+        assert_eq!(t.promised(&register("/few.js")), "http://a.localhost/");
+    });
 }
 
 #[test]

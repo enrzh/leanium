@@ -1,7 +1,7 @@
 //! Saving and filling in passwords, as far as the user sees it.
 //!
 //! The question whether to save one is in the bar of the window, where no page can draw, and
-//! belongs to the tab: the page that has sent the password is usually gone by then. The list
+//! belongs to the tab, see `asks`: the page that has sent the password is usually gone by then. The list
 //! of saved logins is drawn above the page at the field that has the keyboard. The page
 //! notices neither: it gets its events as if nothing was there, until the user chooses one.
 //! Only then a password is opened, and sent to that page for that field.
@@ -13,17 +13,14 @@ use lean_ipc::secret::Secret;
 use lean_paint::Rect;
 use lean_shell::session::{Command, Login};
 
+use super::asks::{has_settled, Which, PATIENCE};
 use super::{menu, Above, Browser};
 use crate::clipboard;
 use crate::input::{Key, Mods};
 use crate::page::PageId;
 use crate::passwords::{allowed, Known};
-use crate::ui::{self, Zone};
+use crate::ui;
 
-/// A question that nobody answers goes, and the password with it.
-const PATIENCE: Duration = Duration::from_secs(120);
-/// What has just come up was not what the user wanted to click.
-const SETTLES: Duration = Duration::from_millis(500);
 /// Logins in sight.
 const ROWS: usize = 8;
 /// The least and the most width of the list, in CSS px.
@@ -69,9 +66,9 @@ pub(super) struct Question {
     password: Secret,
     /// There is another password for this name.
     update: bool,
-    until: Instant,
+    pub(super) until: Instant,
     /// Since when it is in sight.
-    since: Option<Instant>,
+    pub(super) since: Option<Instant>,
 }
 
 /// The list of logins for a field.
@@ -109,10 +106,6 @@ impl Offer {
         }
         settled
     }
-}
-
-fn has_settled(since: Instant, now: Instant) -> bool {
-    now.saturating_duration_since(since) >= SETTLES
 }
 
 #[derive(Default)]
@@ -160,35 +153,14 @@ impl Browser {
         }
     }
 
-    /// The question, if it is in sight: it is in the place of the address.
+    /// The question, if it is in sight.
     fn question(&self) -> Option<&Question> {
-        let free = !self.focused && self.find.is_none() && self.fullscreen().is_none();
-        self.tab()?.question.as_ref().filter(|_| free)
+        self.tab()?.question.as_ref().filter(|_| self.bar_question() == Some(Which::Password))
     }
 
     /// The same for the bar.
-    pub(super) fn question_state(&self) -> Option<ui::AskState> {
+    pub(super) fn password_state(&self) -> Option<ui::AskState> {
         self.question().map(|q| ui::AskState { update: q.update, origin: q.origin.clone() })
-    }
-
-    /// The primary button went down. Returns whether that was for the question.
-    pub(super) fn press_question(&mut self, now: Instant) -> bool {
-        let (x, y) = self.pointer;
-        if self.question().is_none() || self.zone_at(x, y) != Some(Zone::UrlBar) {
-            return false;
-        }
-        let settled = self.question().and_then(|q| q.since).is_some_and(|s| has_settled(s, now));
-        if !settled {
-            // As with the list, see `Offer::settled`.
-            if let Some(q) = self.tabs.get_mut(self.active).and_then(|t| t.question.as_mut()) {
-                q.since = Some(now);
-            }
-        }
-        let width = self.size.0 as f32 / self.scale - if self.downloads.is_empty() { 0.0 } else { ui::BUTTON };
-        if let Some(answer) = ui::answer_at(width, x).filter(|_| settled) {
-            self.answer_password(answer);
-        }
-        true
     }
 
     /// Answers the question in the tab in front. Returns false if there is none, or what the
@@ -236,13 +208,6 @@ impl Browser {
             gone |= t.question.take_if(|q| now >= q.until).is_some();
         }
         self.toolbar_dirty |= gone;
-        let seen = self.question().is_some();
-        if let Some(q) = self.tabs.get_mut(self.active).and_then(|t| t.question.as_mut()) {
-            if q.since.is_some() != seen {
-                q.since = seen.then_some(now);
-                self.toolbar_dirty = true;
-            }
-        }
         self.tend_offer(now);
         self.tend_copy(now);
     }

@@ -21,6 +21,7 @@
 //! * A worker without work ends after [`IDLE`], and there are never more than
 //!   [`MAX_ALIVE`].
 
+mod errands;
 mod jobs;
 mod keeper;
 mod serve;
@@ -32,7 +33,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, SystemTime};
 
 use lean_js::{BroadcastGroup, Parcel, ServiceNote};
-use lean_net::{AddressSpace, Client, MemoryCookieJar, Profile};
+use lean_net::{AddressSpace, Client, Profile};
 use lean_style::Url;
 
 use crate::script_host::Bell;
@@ -175,8 +176,9 @@ struct Part {
     registrations: Vec<Registration>,
     versions: HashMap<u32, Version>,
     seats: Vec<Seat>,
-    /// One job at a time.
-    jobs: Arc<Mutex<()>>,
+    /// Its own, as there may be another for the place later.
+    number: u32,
+    /// Jobs that wait or are being done.
     queued: usize,
     group: Option<BroadcastGroup>,
     framing: Option<Arc<Framing>>,
@@ -186,6 +188,7 @@ struct Part {
 struct State {
     parts: HashMap<Place, Part>,
     running: Vec<Arc<Running>>,
+    errands: errands::Errands,
     net: Weak<Client>,
 }
 
@@ -195,35 +198,13 @@ struct Hub {
     state: Mutex<State>,
     /// Something has been activated, or has ended.
     turn: Condvar,
+    /// There is an errand.
+    call: Condvar,
 }
 
-/// The hub of each open profile, which its cookie jar stands for.
-static OPEN: Mutex<Vec<(Weak<MemoryCookieJar>, Arc<Hub>)>> = Mutex::new(Vec::new());
-
-fn known_hub(profile: &Profile) -> Option<Arc<Hub>> {
-    let jar = Arc::downgrade(&profile.cookie_jar());
-    lock(&OPEN).iter().find(|(j, _)| j.ptr_eq(&jar)).map(|(_, hub)| hub.clone())
-}
-
+/// The hub of a profile. It ends with that, also if nobody opens a page after.
 fn hub(client: &Arc<Client>) -> Arc<Hub> {
-    let jar = Arc::downgrade(&client.profile().cookie_jar());
-    let mut old = Vec::new();
-    let hub = {
-        let mut all = lock(&OPEN);
-        let mut i = 0;
-        while i < all.len() {
-            if all[i].0.strong_count() == 0 { old.push(all.swap_remove(i)) } else { i += 1 }
-        }
-        match all.iter().find(|(j, _)| j.ptr_eq(&jar)) {
-            Some((_, hub)) => hub.clone(),
-            None => {
-                let new = Arc::<Hub>::default();
-                all.push((jar, new.clone()));
-                new
-            }
-        }
-    };
-    drop(old);
+    let hub = client.profile().companion(Hub::default);
     let mut state = lock(&hub.state);
     if state.net.strong_count() == 0 {
         state.net = Arc::downgrade(client);
@@ -256,7 +237,7 @@ impl Part {
             registrations,
             versions: versions.into_iter().map(|v| (v.id, v)).collect(),
             seats: Vec::new(),
-            jobs: Arc::default(),
+            number: fresh_id(),
             queued: 0,
             group: None,
             framing: None,
@@ -325,8 +306,14 @@ impl Part {
 }
 
 impl State {
-    fn part(&mut self, profile: &Profile, place: &Place) -> &mut Part {
-        self.parts.entry(place.clone()).or_insert_with(|| Part::open(profile, place))
+    /// The part of a place, for a document below `framing`: its workers are
+    /// third parties where that is one.
+    fn part(&mut self, profile: &Profile, place: &Place, framing: Option<&Arc<Framing>>) -> &mut Part {
+        let part = self.parts.entry(place.clone()).or_insert_with(|| Part::open(profile, place));
+        if part.framing.is_none() {
+            part.framing = framing.cloned();
+        }
+        part
     }
 
     /// Tells all documents and workers of a partition what a registration is
@@ -338,19 +325,25 @@ impl State {
         for seat in &part.seats {
             seat.post.tell("changed", u32::from(gone), texts.clone());
         }
-        for running in self.running.iter().filter(|w| r.slots.contains(&Some(w.version))) {
+        for running in self.running_at(place).filter(|w| r.slots.contains(&Some(w.version))) {
             running.send(ServiceNote::new("changed", u32::from(gone), texts.clone()));
         }
     }
 
-    fn alive(&self, version: u32) -> Option<Arc<Running>> {
-        self.running.iter().find(|w| w.version == version && !w.is_over()).cloned()
+    /// Those that run for a place. A number of a version means nothing without
+    /// that: script may have made it up.
+    fn running_at<'a>(&'a self, place: &'a Place) -> impl Iterator<Item = &'a Arc<Running>> {
+        self.running.iter().filter(move |w| w.place == *place)
+    }
+
+    fn alive(&self, place: &Place, version: u32) -> Option<Arc<Running>> {
+        self.running_at(place).find(|w| w.version == version && !w.is_over()).cloned()
     }
 
     /// Has the worker of a version run. One that is `new` is given with its
     /// registration, which does not have it yet.
     fn run(&mut self, hub: &Arc<Hub>, place: &Place, version: u32, new: Option<u32>) -> Result<Arc<Running>, String> {
-        if let Some(running) = self.alive(version) {
+        if let Some(running) = self.alive(place, version) {
             return Ok(running);
         }
         self.running.retain(|w| !w.is_over());
@@ -388,7 +381,7 @@ pub(crate) struct Guest {
     origin: Origin,
     id: String,
     url: Url,
-    framed: bool,
+    framing: Option<Arc<Framing>>,
     post: Arc<Post>,
 }
 
@@ -433,14 +426,13 @@ pub(crate) fn welcome(client: &Arc<Client>, page: &PageSecurity, bare: bool) {
         place: place.clone(),
         origin: page.origin().clone(),
         id: crate::databases::new_key().unwrap_or_default().iter().take(16).map(|b| format!("{b:02x}")).collect(),
-        framed: framing.is_some(),
+        framing: framing.clone(),
         url: url.clone(),
         post: Arc::default(),
     };
     let stale = {
         let state = &mut *lock(&hub.state);
-        let part = state.part(client.profile(), &place);
-        part.framing = part.framing.take().or(framing);
+        let part = state.part(client.profile(), &place, framing.as_ref());
         let found = part.matching(&url).map(|r| (r.id, r.slots[2], r.checked));
         part.seats.push(guest.seat(found.and_then(|(_, active, _)| active).filter(|_| !bare)));
         found.filter(|(.., checked)| checked.elapsed().map_or(true, |age| age > jobs::CHECK_EVERY)).map(|(id, ..)| id)
@@ -456,7 +448,7 @@ pub(crate) fn welcome(client: &Arc<Client>, page: &PageSecurity, bare: bool) {
 /// Removes the workers of a site, in its own pages and as a third party, or all.
 /// What is kept of them goes with the databases, after this.
 pub(crate) fn clear(profile: &Profile, is_of: &dyn Fn(&str, &str) -> bool) {
-    let Some(hub) = known_hub(profile) else { return };
+    let Some(hub) = profile.known_companion::<Hub>() else { return };
     let state = &mut *lock(&hub.state);
     state.parts.retain(|place, _| !is_of(&place.origin, &place.site));
     for running in &state.running {
@@ -475,7 +467,7 @@ impl Guest {
         Seat {
             id: self.id.clone(),
             url: self.url.to_string(),
-            framed: self.framed,
+            framed: self.framing.is_some(),
             controller,
             wants_ready: false,
             post: self.post.clone(),
@@ -505,7 +497,7 @@ impl Guest {
         let mut state = lock(&self.hub.state);
         let net = state.net.upgrade().ok_or("the browser is closing")?;
         // The user may have removed all there was.
-        let part = state.part(net.profile(), &self.place);
+        let part = state.part(net.profile(), &self.place, self.framing.as_ref());
         if !part.seats.iter().any(|s| s.id == self.id) {
             part.seats.push(self.seat(None));
         }
@@ -544,7 +536,7 @@ impl Guest {
                 let (Ok(version), Some(parcel)) = (text(0).parse(), parcel) else { return Ok(String::new()) };
                 let from = part.seats.iter().find(|s| s.id == self.id).map(client_texts).unwrap_or_default();
                 // One that is redundant may still run.
-                let running = match state.alive(version) {
+                let running = match state.alive(&self.place, version) {
                     Some(running) => Ok(running),
                     None => state.run(&self.hub, &self.place, version, None),
                 };
@@ -617,7 +609,7 @@ impl Hub {
                 let post = part.seats.iter().find(|s| s.id == first).map(|s| s.post.clone());
                 if let Some(post) = post {
                     post.send(ServiceNote { parcel, ..ServiceNote::new("message", 0, from) });
-                } else if let Some(other) = first.parse().ok().and_then(|v| state.alive(v)) {
+                } else if let Some(other) = first.parse().ok().and_then(|v| state.alive(place, v)) {
                     // `registration.active.postMessage()` of a worker itself.
                     drop(state);
                     other.begin(ServiceNote { parcel, ..ServiceNote::new("message", 0, Vec::new()) }, false);
@@ -632,3 +624,6 @@ impl Hub {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

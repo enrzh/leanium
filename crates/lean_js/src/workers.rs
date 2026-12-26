@@ -512,6 +512,14 @@ pub(crate) fn terminate(shared: &Shared, id: u32) {
     sockets::worker_ended(shared, id);
 }
 
+/// Whether the first script of a worker, which was asked for at `asked`, came
+/// from another origin.
+fn is_elsewhere(asked: &str, from: &str) -> bool {
+    let origin = |url: &str| url::Url::parse(url).ok().map(|url| url.origin());
+    let is_web = |url: &str| url.starts_with("http:") || url.starts_with("https:");
+    (is_web(asked) || is_web(from)) && origin(asked) != origin(from)
+}
+
 /// Takes the answer of the host to a request.
 pub(crate) fn complete(shared: &Shared, request: u32, result: Result<WorkerSource, String>) {
     let workers = &mut *shared.workers.borrow_mut();
@@ -544,6 +552,11 @@ pub(crate) fn complete(shared: &Shared, request: u32, result: Result<WorkerSourc
         }
         WorkerScriptKind::Classic | WorkerScriptKind::Module => {
             let started = result.and_then(|source| {
+                // It would have the origin of that. The page made it, and has
+                // asked for a script of its own.
+                if is_elsewhere(&url, &source.url) {
+                    return Err("the script came from another origin".to_owned());
+                }
                 let group = shared.ports.borrow().group.clone();
                 start(shared, workers, worker, (source, cache), group)
             });

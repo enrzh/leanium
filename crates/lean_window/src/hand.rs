@@ -4,6 +4,7 @@
 use lean_ipc::act::{Act, Field, Key as WireKey, Tell, MAX_PASTE, MAX_TITLE, MAX_URL};
 use lean_ipc::frame_want::{FIRST, UNKNOWN};
 use lean_ipc::secret::{MAX_NAME, MAX_PASSWORD};
+use lean_shell::security::PermissionAsk;
 use lean_shell::session::{Command, Cursor, Key, Listens, Mods, MouseKind, Navigation, Update};
 
 /// The number by which the browser knows the document that leads somewhere.
@@ -84,6 +85,7 @@ pub fn act(command: &Command) -> Option<Act> {
         Command::Leave => Act::Leave,
         Command::Travel { url, state } => Act::Travel { url: url.clone(), state: *state },
         Command::Fragment(fragment) => Act::Fragment(fragment.clone()),
+        Command::Permission { number, answer } => Act::Permission { number: *number, answer: answer.clone() },
         Command::Fill { field, name, password } if name.len() <= MAX_NAME && password.expose().len() <= MAX_PASSWORD => {
             Act::Fill { field: *field, name: name.clone(), password: password.clone() }
         }
@@ -121,6 +123,16 @@ pub fn command(act: Act) -> Command {
         Act::Travel { url, state } => Command::Travel { url, state },
         Act::Fragment(fragment) => Command::Fragment(fragment),
         Act::Fill { field, name, password } => Command::Fill { field, name, password },
+        Act::Permission { number, answer } => Command::Permission { number, answer },
+    }
+}
+
+/// What [`Tell::Permission`] is for.
+pub(crate) fn asked(what: u8, title: String, body: String) -> PermissionAsk {
+    match what {
+        0 => PermissionAsk::ReadClipboard,
+        1 => PermissionAsk::Notifications,
+        _ => PermissionAsk::Notify { title, body },
     }
 }
 
@@ -153,6 +165,14 @@ pub fn tell(update: Update) -> Option<Tell> {
         Update::Evaluated(result) => Tell::Evaluated(result),
         Update::Contains(yes) => Tell::Contains(yes),
         Update::Leave(yes) => Tell::Leave(yes),
+        Update::Permission(wish) => {
+            let (what, title, body) = match wish.ask {
+                PermissionAsk::ReadClipboard => (0, String::new(), String::new()),
+                PermissionAsk::Notifications => (1, String::new(), String::new()),
+                PermissionAsk::Notify { title, body } => (2, title, body),
+            };
+            Tell::Permission { number: wish.number, what, title, body }
+        }
         // Whose they are the browser knows itself.
         Update::Login(l) if l.name.len() <= MAX_NAME && l.password.expose().len() <= MAX_PASSWORD => {
             Tell::Login { name: l.name, password: l.password }

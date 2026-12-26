@@ -286,16 +286,47 @@
     + 'INVALID_ACCESS_ERR VALIDATION_ERR TYPE_MISMATCH_ERR SECURITY_ERR NETWORK_ERR ABORT_ERR URL_MISMATCH_ERR '
     + 'QUOTA_EXCEEDED_ERR TIMEOUT_ERR INVALID_NODE_TYPE_ERR DATA_CLONE_ERR');
 
+  // What needs a word of the user. The browser asks him, and says later what came of it.
+  const permissions = () => permissions.made ??= (() => {
+    const waiting = new Map();
+    let last = 0;
+    // What the user has said since the page is there.
+    let said;
+    internals.permissionAnswered = (id, answer) => {
+      const settle = waiting.get(id);
+      waiting.delete(id);
+      settle?.(answer);
+    };
+    return {
+      notifications: () => said ?? ['denied', 'default', 'granted'][rare(8).permission(0)] ?? 'denied',
+      learn(answer) { if (answer === 'granted' || answer === 'denied') said = answer; },
+      // By the numbers in events.rs. The answer is `null` if it is refused.
+      ask: (what, ...more) => new Promise((resolve) => {
+        const id = ++last;
+        waiting.set(id, resolve);
+        if (rare(8).permission(what, id, ...more)) return;
+        waiting.delete(id);
+        resolve(null);
+      }),
+    };
+  })();
   lazy('Notification', () => {
     class Notification extends EventTarget {
       constructor(title, options) {
         super();
         Object.assign(this, { body: '', tag: '', icon: '', ...options, title: `${title}` });
-        later(() => dispatch(this, new Event('error'), true));
+        const done = (shown) => dispatch(this, new Event(shown ? 'show' : 'error'), true);
+        if (permissions().notifications() !== 'granted') later(() => done(false));
+        else permissions().ask(3, this.title, `${this.body}`).then((answer) => done(answer !== null));
       }
       close() {}
-      static get permission() { return 'denied'; }
-      static async requestPermission(f) { f?.('denied'); return 'denied'; }
+      static get permission() { return permissions().notifications(); }
+      static async requestPermission(f) {
+        if (permissions().notifications() === 'default') permissions().learn(await permissions().ask(2));
+        const now = permissions().notifications();
+        f?.(now);
+        return now;
+      }
       static get maxActions() { return 0; }
     }
     defineHandlers([Notification.prototype], ['click', 'close', 'error', 'show']);
@@ -353,7 +384,7 @@
     }
     tag(ClipboardItem);
     const refused = () => new DOMException('the page may not use the clipboard', 'NotAllowedError');
-    // The host decides about each text. Nothing is ever read.
+    // The host decides about each text, and asks the user before a page gets one.
     class Clipboard extends EventTarget {
       constructor(key) {
         guard(key);
@@ -368,8 +399,15 @@
         if (items.length !== 1 || !(items[0] instanceof ClipboardItem) || !items[0].types.includes('text/plain')) throw refused();
         await this.writeText(await (await items[0].getType('text/plain')).text());
       }
-      async read() { throw refused(); }
-      async readText() { throw refused(); }
+      async read() {
+        const text = await this.readText();
+        return [new ClipboardItem({ 'text/plain': new Blob([text], { type: 'text/plain' }) })];
+      }
+      async readText() {
+        const text = await permissions().ask(1);
+        if (text === null) throw refused();
+        return text;
+      }
     }
     tag(Clipboard);
     let clipboard;

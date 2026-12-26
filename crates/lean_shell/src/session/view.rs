@@ -14,7 +14,7 @@ use lean_js::{
 use lean_js::{BlobData, ChosenFile, Databases, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsValue, NavigationKind, NavigationRequest};
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchOptions, FetchRequest, JsError,
-    JsHost, LogLevel, MediaId, MediaRequest, MediaSupport, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, ServiceNote, SocketMessage, SocketRequest, SourceAnswer, SourceOrder, TopLayerKind, TrustedTypes, UserState, Waker, WorkerRequest, WriteOutcome,
+    JsHost, LogLevel, Permission, PermissionAsk, MediaId, MediaRequest, MediaSupport, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, ServiceNote, SocketMessage, SocketRequest, SourceAnswer, SourceOrder, TopLayerKind, TrustedTypes, UserState, Waker, WorkerRequest, WriteOutcome,
 };
 use lean_layout::{layout_near, BoxIndex, Change, LayoutResult, Progress, ResolvedImage, Size, Updated};
 use lean_paint::{FontContext, ImageStore, Point, Rect};
@@ -35,7 +35,7 @@ use crate::incremental::{style_anew, Look};
 use crate::page::LoadedImage;
 use crate::places::{shift, stuck, Places, Scrolls};
 use crate::render::resolved;
-use crate::security::PageSecurity;
+use crate::security::{PageSecurity, WantsPermission};
 use crate::script_host::{too_deep, user_state, Services, ShellHost};
 use crate::shadow::Sheets;
 use crate::svg::Drawings;
@@ -44,6 +44,8 @@ use crate::web_moves::css_value;
 /// Scripts can have style and layout computed for this long per task. After
 /// that they get the last answers, however old.
 const LAYOUT_BUDGET: Duration = Duration::from_millis(1000);
+/// Wishes for permissions that wait at most until the session collects them.
+const MAX_WANTS: usize = 64;
 /// Console messages kept until the session collects them.
 const MAX_CONSOLE: usize = 200;
 /// Milliseconds from one frame to the next.
@@ -200,6 +202,8 @@ pub(crate) struct View {
     /// When the last frame began, if there will be another one.
     pub framed_at: Option<Instant>,
     pub messages: Vec<Message>,
+    /// What script wants that needs a word of the user.
+    pub wants: Vec<WantsPermission>,
     pub console: Vec<(LogLevel, String)>,
     /// Script has opened the document anew, and with that no listener is there
     /// any more, not even that of the bridge.
@@ -1201,6 +1205,34 @@ impl JsHost for LiveHost {
         if let Some(new) = v.messages.get_mut(held) {
             new.state = state.to_owned();
         }
+    }
+
+    fn notifications(&mut self) -> Permission {
+        let services = self.services.borrow();
+        let may = services.frames.seat.me == TOP && services.page.security.asks_as(&PermissionAsk::Notifications).is_some();
+        if may { services.notifications } else { Permission::Denied }
+    }
+
+    fn ask_permission(&mut self, number: u32, ask: PermissionAsk) -> bool {
+        let origin = {
+            let services = &mut *self.services.borrow_mut();
+            // One thing for each click or key.
+            let shows = matches!(ask, PermissionAsk::Notify { .. });
+            if services.frames.seat.me != TOP || !shows && services.just_touched().is_none() {
+                return false;
+            }
+            if !shows {
+                services.touched = None;
+            }
+            services.page.security.asks_as(&ask)
+        };
+        let Some(origin) = origin else { return false };
+        let mut v = self.view.borrow_mut();
+        let has_room = v.wants.len() < MAX_WANTS;
+        if has_room {
+            v.wants.push(WantsPermission { number, origin, ask });
+        }
+        has_room
     }
 
     fn dialog(&mut self, kind: lean_js::DialogKind, message: &str, default: &str) -> Option<Option<String>> {

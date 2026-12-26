@@ -1,0 +1,194 @@
+//! What the user has allowed or blocked for each site: by origin, kept in the profile, if
+//! that keeps anything.
+
+use lean_net::Profile;
+use lean_shell::security::Permission;
+use lean_style::Url;
+
+use crate::pages::escape;
+use crate::settings::FORM;
+
+const HEAD: &str = "leanium-permissions 1";
+const FILE: &str = "permissions";
+/// Answers that are kept. The one that was given longest ago goes first.
+const MAX_ANSWERS: usize = 1000;
+/// Longest origin: a name of the DNS with a scheme and a port.
+const MAX_ORIGIN: usize = 270;
+const MAX_FILE: usize = (MAX_ANSWERS + 1) * (MAX_ORIGIN + 24);
+
+/// The field of `about:settings` that takes an answer back.
+pub(crate) const FORGET: &str = "forget-permission";
+
+/// What the user is asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Clipboard,
+    Notifications,
+}
+
+impl Kind {
+    const ALL: [Kind; 2] = [Kind::Clipboard, Kind::Notifications];
+
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Clipboard => "clipboard",
+            Kind::Notifications => "notifications",
+        }
+    }
+
+    fn named(name: &str) -> Option<Kind> {
+        Kind::ALL.into_iter().find(|k| k.name() == name)
+    }
+
+    /// What a page wants, after its origin.
+    pub fn wants(self) -> &'static str {
+        match self {
+            Kind::Clipboard => " wants to read the clipboard",
+            Kind::Notifications => " wants to show notifications",
+        }
+    }
+
+    /// The same where there is little room.
+    pub fn short(self) -> &'static str {
+        match self {
+            Kind::Clipboard => ": read clipboard?",
+            Kind::Notifications => ": notifications?",
+        }
+    }
+}
+
+/// What the user has said, the latest last. Whom he has not been asked about is not here.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Permissions(Vec<(String, Kind, bool)>);
+
+impl Permissions {
+    pub fn load(profile: &Profile) -> Permissions {
+        profile.read_own(FILE, MAX_FILE).map(|b| Permissions::parse(&b)).unwrap_or_default()
+    }
+
+    /// False if nothing is kept beyond this window.
+    pub fn keep(&self, profile: &Profile) -> bool {
+        profile.write_own(FILE, &self.to_bytes()).is_ok()
+    }
+
+    /// Forgets all answers, also in the profile.
+    pub fn clear(&mut self, profile: &Profile) {
+        self.0.clear();
+        let _ = profile.remove_own(FILE);
+    }
+
+    pub fn of(&self, origin: &str, kind: Kind) -> Permission {
+        match self.0.iter().find(|p| p.0 == origin && p.1 == kind) {
+            None => Permission::Ask,
+            Some((.., true)) => Permission::Granted,
+            Some((.., false)) => Permission::Denied,
+        }
+    }
+
+    pub fn set(&mut self, origin: &str, kind: Kind, allowed: bool) {
+        self.forget(origin, kind);
+        if !is_origin(origin) {
+            return;
+        }
+        if self.0.len() >= MAX_ANSWERS {
+            self.0.remove(0);
+        }
+        self.0.push((origin.to_owned(), kind, allowed));
+    }
+
+    /// Asks again the next time. False if there was no answer.
+    fn forget(&mut self, origin: &str, kind: Kind) -> bool {
+        let before = self.0.len();
+        self.0.retain(|p| p.0 != origin || p.1 != kind);
+        self.0.len() != before
+    }
+
+    /// The same with what a button of [`Permissions::list`] sends.
+    pub fn forget_named(&mut self, what: &str) -> bool {
+        let found = what.split_once(' ').and_then(|(kind, origin)| Some((Kind::named(kind)?, origin)));
+        found.is_some_and(|(kind, origin)| self.forget(origin, kind))
+    }
+
+    /// The part of `about:settings` with the answers there are.
+    pub fn list(&self) -> String {
+        if self.0.is_empty() {
+            return String::new();
+        }
+        let rows = self.0.iter().rev().map(|(origin, kind, allowed)| {
+            let says = if *allowed { "allowed" } else { "blocked" };
+            let (origin, kind) = (escape(origin), kind.name());
+            format!(
+                "<p>{origin}: {kind} {says} <form method=get action=\"{FORM}\" style=\"display:inline\">\
+                 <input type=hidden name={FORGET} value=\"{kind} {origin}\"><button>Reset</button></form></p>"
+            )
+        });
+        format!("<h2>Permissions of sites</h2>{}", rows.collect::<String>())
+    }
+
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut out = format!("{HEAD}\n");
+        for (origin, kind, allowed) in &self.0 {
+            out.push_str(&format!("{} {} {origin}\n", if *allowed { "allow" } else { "block" }, kind.name()));
+        }
+        out.into_bytes()
+    }
+
+    fn parse(bytes: &[u8]) -> Permissions {
+        let text = String::from_utf8_lossy(bytes);
+        let mut lines = text.lines();
+        let mut all = Permissions::default();
+        if lines.next() != Some(HEAD) {
+            return all;
+        }
+        for line in lines {
+            let mut parts = line.splitn(3, ' ');
+            let allowed = match parts.next() {
+                Some("allow") => true,
+                Some("block") => false,
+                _ => continue,
+            };
+            if let (Some(kind), Some(origin)) = (parts.next().and_then(Kind::named), parts.next()) {
+                all.set(origin, kind, allowed);
+            }
+        }
+        all
+    }
+}
+
+fn is_origin(text: &str) -> bool {
+    let web = |u: &Url| matches!(u.scheme(), "http" | "https") && u.origin().ascii_serialization() == text;
+    text.len() <= MAX_ORIGIN && Url::parse(text).is_ok_and(|u| web(&u))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn answers_are_for_one_origin_and_one_thing() {
+        let mut p = Permissions::default();
+        p.set("https://a.test", Kind::Clipboard, true);
+        p.set("https://a.test", Kind::Notifications, false);
+        let of = |p: &Permissions, origin| (p.of(origin, Kind::Clipboard), p.of(origin, Kind::Notifications));
+        assert_eq!(of(&p, "https://a.test"), (Permission::Granted, Permission::Denied));
+        for other in ["http://a.test", "https://a.test:8443", "https://b.a.test"] {
+            assert_eq!(of(&p, other), (Permission::Ask, Permission::Ask), "{other}");
+        }
+        assert!(p.list().contains("value=\"clipboard https://a.test\""));
+        assert!(p.forget_named("clipboard https://a.test") && !p.forget_named("clipboard https://a.test") && !p.forget_named("x"));
+        assert_eq!(of(&p, "https://a.test"), (Permission::Ask, Permission::Denied));
+    }
+
+    #[test]
+    fn what_is_kept_comes_back() {
+        let mut p = Permissions::default();
+        for i in 0..MAX_ANSWERS + 2 {
+            p.set(&format!("https://h{i}.test"), Kind::Clipboard, i % 2 == 0);
+        }
+        assert_eq!((p.0.len(), p.of("https://h1.test", Kind::Clipboard)), (MAX_ANSWERS, Permission::Ask));
+        assert_eq!(Permissions::parse(&p.to_bytes()), p);
+        let odd = format!("{HEAD}\nallow clipboard null\nallow camera https://a.test\nmaybe clipboard https://a.test\nallow clipboard https://a.test/x\nallow\nblock clipboard https://a.test\n");
+        assert_eq!(Permissions::parse(odd.as_bytes()).0, [("https://a.test".to_owned(), Kind::Clipboard, false)]);
+        assert_eq!(Permissions::parse(b"else\nallow clipboard https://a.test\n"), Permissions::default());
+    }
+}

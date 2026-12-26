@@ -17,6 +17,7 @@
 //! | frame: a key unused    | it is one that was sent to it                       |
 //! | frame: copied text     | the user has just copied there                      |
 //! | frame: list, new tab   | the user has just pressed something in it; a list opens where the frame is seen |
+//! | frame: what is under the pointer, for the menu | the user has just pressed the other button in it, once for each press; addresses as `menu` has them |
 //! | frame: the page is to go elsewhere | its document may, by its sandbox and presses |
 //! | either: it fills the screen | see `screen`: a press in it, and the browser has judged all around it |
 //! | frame: anything of a page | never: the process is given up                   |
@@ -271,6 +272,8 @@ struct Frame {
     keys: VecDeque<(Key, Mods)>,
     copies: bool,
     pressed: Option<Instant>,
+    /// The secondary button has gone down in it, and it has not said what is there.
+    menu: Option<Instant>,
     hover: Option<Update>,
     /// The scrollbars and players in it, relative to it.
     marks: Overlay,
@@ -484,6 +487,7 @@ impl Far {
             keys: VecDeque::new(),
             copies: false,
             pressed: None,
+            menu: None,
             hover: None,
         };
         self.frames.insert(number, frame);
@@ -521,7 +525,7 @@ impl Far {
                     frame.loads = frame.loads.saturating_add(frame.state.loads);
                     frame.state = State { busy: true, ..State::default() };
                     (frame.open, frame.site, frame.origin) = (false, None, away.origin);
-                    (frame.pressed, frame.copies, frame.hover) = (None, false, None);
+                    (frame.pressed, frame.menu, frame.copies, frame.hover) = (None, None, false, None);
                     frame.keys.clear();
                     self.moved = true;
                     let origin = Some(frame.origin.clone()).filter(|o| !o.is_empty());
@@ -970,6 +974,14 @@ impl Far {
                 let mut to = Some(()).filter(|()| may).and_then(|()| documents.navigation(by, &url, post, form, new_tab))?;
                 to.touched = frame.pressed.take().filter(|_| pressed);
                 Update::Navigate { to, new_tab, replace }
+            }
+            Tell::Menu { link, image, selected, field, by } => {
+                frame.menu.take().filter(|at| at.elapsed() < ACTIVATION)?;
+                // A text belongs to no document that is named.
+                if link.is_some() || image.is_some() {
+                    documents.get_in(frame.room, by)?;
+                }
+                Update::Menu(Box::new(menu::judged(documents, by, link, image, selected, field)))
             }
             // Of a page, not of a frame.
             _ => return None,

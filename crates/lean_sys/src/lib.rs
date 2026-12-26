@@ -49,11 +49,13 @@ mod fonts;
 mod frozen;
 mod handles;
 mod imageio;
+mod languages;
 #[cfg(target_os = "macos")]
 mod mac_app;
 mod motion;
 mod pages;
 pub mod papers;
+mod pasteboard;
 mod pressure;
 #[cfg(all(feature = "probe", target_os = "macos"))]
 pub mod probe;
@@ -72,9 +74,11 @@ pub use fonts::{fallback_font, font_families};
 pub use frozen::{Arena, Freeze, Frozen, FrozenArenas, ThawError};
 pub use handles::{receive_with_handles, send_with_handles, widen_socket, MAX_HANDLES};
 pub use imageio::{decode_avif, reads_avif};
+pub use languages::languages;
 #[cfg(target_os = "macos")]
 pub use mac_app::{add_menus, ask_before_quitting, has_url_to_open, take_app_events, watch_app, AppEvent};
 pub use motion::reduces_motion;
+pub use pasteboard::copy_png;
 pub use pages::{page_size, PageString, PageVec, HEAP_LIMIT};
 pub use pressure::{OsPressure, OsPressureConfig, PressureLevel};
 #[cfg(target_os = "macos")]
