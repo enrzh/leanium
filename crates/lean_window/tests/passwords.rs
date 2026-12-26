@@ -238,9 +238,10 @@ fn keys_choose_among_several() {
 #[test]
 fn what_comes_too_early_releases_nothing() {
     both("early", |t, at| {
+        // From before the question is there, so that the first click is too early for sure.
+        let mut now = Instant::now();
         t.login(at, "me", SECRET);
         // The question waits as well, and each click has it wait again.
-        let mut now = Instant::now();
         for _ in 0..5 {
             t.click_at(400.0, HEIGHT - 20.0, now);
             assert!(t.b.password_question().is_some());
@@ -249,12 +250,12 @@ fn what_comes_too_early_releases_nothing() {
         assert!(t.b.answer_password(Answer::Save));
 
         for by_key in [false, true] {
+            let mut now = Instant::now();
             t.open(&format!("{at}/"));
             t.field(1);
             assert!(t.names().is_some());
             let place = t.b.password_offer().unwrap().1;
             // Together much longer than the list has to wait.
-            let mut now = Instant::now();
             for i in 0..6 {
                 match by_key {
                     true => t.key_at(if i % 2 == 0 { "down" } else { "enter" }, now),

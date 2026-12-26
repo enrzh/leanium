@@ -362,8 +362,8 @@ impl Browser {
         }
         let last = o.rows.len().saturating_sub(1);
         let to = match (key, o.marked) {
-            // Nobody can have seen the list. Without a choice Enter is for the page, see below.
-            (Key::Down | Key::Up, _) | (Key::Enter, Some((_, true))) if !settled => return true,
+            // Nobody can have seen the list. Enter too: Down before it has marked nothing.
+            (Key::Down | Key::Up | Key::Enter, _) if !settled => return true,
             (Key::Down, None) => 0,
             (Key::Down, Some((at, _))) => at.saturating_add(1).min(last),
             (Key::Up, None) => last,
