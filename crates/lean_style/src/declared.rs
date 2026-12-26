@@ -534,6 +534,87 @@ impl Writer<'_> {
     }
 }
 
+/// The order in which the parts of `font-variant` are written.
+const VARIANTS: [&str; 37] = [
+    "common-ligatures",
+    "no-common-ligatures",
+    "discretionary-ligatures",
+    "no-discretionary-ligatures",
+    "historical-ligatures",
+    "no-historical-ligatures",
+    "contextual",
+    "no-contextual",
+    "small-caps",
+    "all-small-caps",
+    "petite-caps",
+    "all-petite-caps",
+    "unicase",
+    "titling-caps",
+    "historical-forms",
+    "lining-nums",
+    "oldstyle-nums",
+    "proportional-nums",
+    "tabular-nums",
+    "diagonal-fractions",
+    "stacked-fractions",
+    "ordinal",
+    "slashed-zero",
+    "jis78",
+    "jis83",
+    "jis90",
+    "jis04",
+    "simplified",
+    "traditional",
+    "full-width",
+    "proportional-width",
+    "ruby",
+    "sub",
+    "super",
+    "text",
+    "emoji",
+    "unicode",
+];
+
+/// Changes what is between the commas.
+fn by_layer(parts: Vec<String>, f: impl Fn(Vec<String>) -> Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(parts.len() + 1);
+    for (i, one) in parts.split(|p| p == ",").enumerate() {
+        if i > 0 {
+            out.push(",".into());
+        }
+        out.extend(f(one.to_vec()));
+    }
+    out
+}
+
+/// A position with both of its axes, x first.
+fn both_axes(words: Vec<String>) -> Vec<String> {
+    let is_side = |s: &str| matches!(s, "left" | "right" | "top" | "bottom");
+    let vertical = |s: &[String]| matches!(s.first().map(|s| &**s), Some("top" | "bottom"));
+    if matches!(&*words, [one] if matches!(&**one, "auto" | "normal")) {
+        return words;
+    }
+    // With more than two words, a side may have a distance behind it.
+    let has = |i: usize| {
+        let next = words.get(i + 1).map(|s| &**s);
+        let is_word = |s: &str| s == "center" || is_side(s);
+        words.len() > 2 && is_side(&words[i]) && next.is_some_and(|n| !is_word(n))
+    };
+    let first = match words.len() {
+        0 => return words,
+        _ if has(0) => 2,
+        _ => 1,
+    };
+    let (a, b) = words.split_at(first);
+    let center = ["center".to_owned()];
+    let b = if b.is_empty() { &center[..] } else { b };
+    let horizontal = |s: &[String]| matches!(s.first().map(|s| &**s), Some("left" | "right"));
+    match vertical(a) || horizontal(b) {
+        true => [b, a].concat(),
+        false => [a, b].concat(),
+    }
+}
+
 /// Shadows: the colour, the lengths, `inset`.
 fn by_kind(shadow: &mut [String]) {
     shadow.sort_by_key(|p| match p.as_bytes().first() {
@@ -610,6 +691,10 @@ fn shorten(name: &str, mut parts: Vec<String>) -> String {
             | "place-self"
             | "background-repeat"
             | "mask-repeat"
+            | "border-top-left-radius"
+            | "border-top-right-radius"
+            | "border-bottom-right-radius"
+            | "border-bottom-left-radius"
             | "border-block-width"
             | "border-block-style"
             | "border-block-color"
@@ -684,12 +769,56 @@ fn shorten(name: &str, mut parts: Vec<String>) -> String {
         };
         parts.sort_by_key(kind);
     }
-    // Two keywords for a position: x first.
     if matches!(
         name,
-        "object-position" | "background-position" | "mask-position"
-    ) || name == "transform-origin"
-    {
+        "object-position"
+            | "background-position"
+            | "mask-position"
+            | "offset-position"
+            | "offset-anchor"
+    ) {
+        parts = by_layer(parts, both_axes);
+    }
+    if matches!(name, "background-size" | "mask-size") {
+        parts = by_layer(parts, |mut one| {
+            match &*one {
+                [a, b] if a == "auto" && b == "auto" => one.truncate(1),
+                [a] if !matches!(&**a, "auto" | "cover" | "contain") => one.push("auto".into()),
+                _ => {}
+            }
+            one
+        });
+    }
+    if matches!(name, "grid" | "grid-template" | "grid-template-areas") {
+        for p in parts.iter_mut().filter(|p| p.starts_with('"')) {
+            // One dot is as good as several.
+            let cell = |c: &str| match c.bytes().all(|b| b == b'.') {
+                true => ".".to_owned(),
+                false => c.to_owned(),
+            };
+            let row = p.trim_matches('"').split_ascii_whitespace();
+            *p = format!("\"{}\"", row.map(cell).collect::<Vec<_>>().join(" "));
+        }
+    }
+    if name == "font-feature-settings" {
+        parts = by_layer(parts, |mut one| {
+            match one.get(1).map(|v| &**v) {
+                Some("1" | "on") => one.truncate(1),
+                Some("off") => one = vec![one.swap_remove(0), "0".into()],
+                _ => {}
+            }
+            one
+        });
+    }
+    if name.starts_with("font-variant") {
+        parts.sort_by_key(|p| VARIANTS.iter().position(|v| v == p));
+    }
+    if name == "grid-auto-flow" && parts.iter().any(|p| p == "dense") {
+        let column = parts.iter().any(|p| p == "column");
+        return if column { "column dense" } else { "dense" }.into();
+    }
+    // Two keywords for a position: x first.
+    if name == "transform-origin" {
         for one in parts.split_mut(|p| p == ",") {
             if let [a, b] = one {
                 let vertical = |s: &str| matches!(s, "top" | "bottom");

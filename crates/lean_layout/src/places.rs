@@ -2,7 +2,7 @@
 
 use lean_dom::{Document, NodeId};
 use lean_paint::{Affine, FontContext, Point, Rect};
-use lean_style::{Display, Float, Position, StyleMap};
+use lean_style::{AnimatedPart, Display, Float, Position, StyleMap};
 
 use crate::boxes::Tracks;
 use crate::boxes::{self, Kind, NONE};
@@ -220,13 +220,46 @@ impl LayoutResult {
         node: NodeId,
         index: &mut BoxIndex,
     ) -> Option<ElementBox> {
-        let id = *self.boxes_of(node, index).first()?;
+        Some(self.facts_of(fonts, *self.boxes_of(node, index).first()?))
+    }
+
+    /// The box of the `::before` of an element, or of its `::after`; `None` if
+    /// that is a part of a line, and for an element without a box. Looks at
+    /// every box.
+    pub fn generated_box(
+        &self,
+        fonts: &FontContext,
+        node: NodeId,
+        after: bool,
+        index: &mut BoxIndex,
+    ) -> Option<ElementBox> {
+        self.boxes_of(node, index).first()?;
+        let flag = if after {
+            boxes::NO_END
+        } else {
+            boxes::NO_START
+        };
+        let part = match after {
+            true => AnimatedPart::After,
+            false => AnimatedPart::Before,
+        };
+        let id = (0..self.tree.boxes.len()).find(|i| {
+            let b = &self.tree.boxes[*i];
+            b.node == 0
+                && b.flags & flag != 0
+                && b.kind != Kind::Text
+                && crate::apart::part_of(&self.tree, *i as u32) == Some((node, part))
+        })?;
+        Some(self.facts_of(fonts, id as u32))
+    }
+
+    fn facts_of(&self, fonts: &FontContext, id: u32) -> ElementBox {
         let view = View::of(Rect::new(0.0, 0.0, 0.0, 0.0));
         let e = paint::painter(self, fonts, &view, None).edges(id);
         let b = self.tree.b(id);
         let turn = Turn::around(&self.styles[b.style as usize]);
         let e = turn.page_edges(&e);
-        Some(ElementBox {
+        ElementBox {
             size: match turn {
                 Turn::None => Size::new(b.w, b.h),
                 _ => Size::new(b.h, b.w),
@@ -234,7 +267,7 @@ impl LayoutResult {
             border: e.border,
             padding: e.padding,
             is_inline: b.kind == Kind::Inline,
-        })
+        }
     }
 
     /// How far `position: sticky` moves an element in a window that shows

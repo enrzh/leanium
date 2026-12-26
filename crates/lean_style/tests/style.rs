@@ -2909,15 +2909,25 @@ fn first_letter_styles() {
 /// WPT css/css-flexbox/flexbox_first-letter.html.
 #[test]
 fn a_first_letter_is_no_item() {
-    let html = "<style>div{display:flex;order:3} div::first-letter{order:2;flex:2 3 4px;align-self:center;
+    let html =
+        "<style>div{display:flex;order:3} div::first-letter{order:2;flex:2 3 4px;align-self:center;
         justify-self:end;transform:scale(2);margin-left:5px}</style><div>Triceratops</div>";
     let doc = lean_dom::parse_html(html.as_bytes(), None);
     let map = compute_styles(&doc, &StyleContext::new(800.0, 600.0));
-    let div = doc.descendants(doc.root()).find(|n| doc.tag(*n) == Some(lean_dom::atoms::DIV)).unwrap();
+    let div = doc
+        .descendants(doc.root())
+        .find(|n| doc.tag(*n) == Some(lean_dom::atoms::DIV))
+        .unwrap();
     let letter = map.first_letter(div).unwrap();
     let of = |name| lean_style::property_value(letter, name).unwrap();
-    assert_eq!(["order", "flex-grow", "flex-shrink", "flex-basis"].map(of), ["0", "0", "1", "auto"]);
-    assert_eq!(["align-self", "justify-self", "transform", "margin-left"].map(of), ["auto", "auto", "none", "5px"]);
+    assert_eq!(
+        ["order", "flex-grow", "flex-shrink", "flex-basis"].map(of),
+        ["0", "0", "1", "auto"]
+    );
+    assert_eq!(
+        ["align-self", "justify-self", "transform", "margin-left"].map(of),
+        ["auto", "auto", "none", "5px"]
+    );
     assert_eq!(map.get(div).unwrap().rare.order, 3);
 }
 
@@ -5632,7 +5642,206 @@ fn places_to_try() {
 #[test]
 fn buttons_break_lines_as_what_is_around_them() {
     let p = Page::new("<div style='white-space: nowrap'><button id=a>x</button><input id=b type=button></div><button id=c>x</button>");
-    assert_eq!(property_value(&p.style("a"), "white-space").unwrap(), "nowrap");
+    assert_eq!(
+        property_value(&p.style("a"), "white-space").unwrap(),
+        "nowrap"
+    );
     assert_eq!(property_value(&p.style("b"), "white-space").unwrap(), "pre");
-    assert_eq!(property_value(&p.style("c"), "white-space").unwrap(), "normal");
+    assert_eq!(
+        property_value(&p.style("c"), "white-space").unwrap(),
+        "normal"
+    );
+}
+
+#[test]
+fn values_have_one_form_for_scripts() {
+    for (property, value, said) in [
+        ("background-position", "top", "center top"),
+        (
+            "background-position",
+            "10px, bottom left",
+            "10px center, left bottom",
+        ),
+        ("background-position", "center right 7%", "right 7% center"),
+        (
+            "object-position",
+            "bottom 10% right 20%",
+            "right 20% bottom 10%",
+        ),
+        ("offset-anchor", "auto", "auto"),
+        (
+            "background-size",
+            "1px, auto auto, cover",
+            "1px auto, auto, cover",
+        ),
+        ("border-top-left-radius", "1px 1px", "1px"),
+        ("grid-auto-flow", "dense row", "dense"),
+        ("grid-auto-flow", "dense column", "column dense"),
+        ("grid-template-areas", "\"a   ..  b\"", "\"a . b\""),
+        ("white-space-collapse", "Preserve", "preserve"),
+    ] {
+        let got = check_declaration(property, value);
+        let want = DeclarationCheck::Valid(said.into());
+        assert_eq!(got, want, "{property}: {value}");
+    }
+}
+
+#[test]
+fn half_of_white_space() {
+    for (css, whole, half) in [
+        ("white-space: pre", "pre", "preserve"),
+        (
+            "white-space: nowrap; white-space-collapse: preserve",
+            "pre",
+            "preserve",
+        ),
+        (
+            "white-space-collapse: preserve-breaks",
+            "pre-line",
+            "preserve-breaks",
+        ),
+        (
+            "white-space: pre; white-space-collapse: collapse",
+            "nowrap",
+            "collapse",
+        ),
+        // Not one of its own values.
+        ("white-space-collapse: pre", "normal", "collapse"),
+    ] {
+        let s = inline(css);
+        let of = |name| property_value(&s, name);
+        assert_eq!(of("white-space").as_deref(), Some(whole), "{css}");
+        assert_eq!(of("white-space-collapse").as_deref(), Some(half), "{css}");
+    }
+}
+
+#[test]
+fn styles_of_pseudo_elements_on_request() {
+    let doc = parse_html(
+        b"<!doctype html><style>::selection { background: lime } #a::selection { color: red }
+          input::placeholder { color: teal } @media print { input::placeholder { color: red } }</style>
+          <p id=a><b>x</b></p><i>y</i><input>",
+        Some("utf-8"),
+    );
+    let cx = StyleContext::new(1000.0, 500.0);
+    let mut cache = SheetCache::default();
+    let sheets = cache.collect(&doc, &cx, None);
+    let mut map = StyleMap::default();
+    map.restyle(&doc, &cx, &sheets, &[]);
+    let of = |tag: &str, which: &str, property: &str| {
+        let mut all = doc.descendants(doc.root());
+        let n = all.find(|&n| doc.tag_name(n) == Some(tag)).unwrap();
+        let s = map.pseudo_style(&doc, &cx, &sheets, n, which)?;
+        property_value(&s, property)
+    };
+    // Twice, as the second time it is known.
+    for _ in 0..2 {
+        // From the highlight around it.
+        assert_eq!(
+            of("b", "selection", "color").as_deref(),
+            Some("rgb(255, 0, 0)")
+        );
+        assert_eq!(
+            of("b", "selection", "background-color").as_deref(),
+            Some("rgb(0, 255, 0)")
+        );
+        assert_eq!(
+            of("i", "selection", "color").as_deref(),
+            Some("rgb(0, 0, 0)")
+        );
+        assert_eq!(
+            of("input", "placeholder", "color").as_deref(),
+            Some("rgb(0, 128, 128)")
+        );
+        assert_eq!(
+            of("i", "placeholder", "color").as_deref(),
+            Some("rgb(117, 117, 117)")
+        );
+        assert_eq!(of("i", "marker", "color"), None);
+        assert_eq!(of("i", "nothing", "color"), None);
+    }
+}
+
+#[test]
+fn variants_of_fonts() {
+    for (property, value, said) in [
+        (
+            "font-variant",
+            "super slashed-zero small-caps",
+            Some("small-caps slashed-zero super"),
+        ),
+        (
+            "font-variant",
+            "historical-forms titling-caps",
+            Some("titling-caps historical-forms"),
+        ),
+        ("font-variant", "small-caps all-small-caps", None),
+        ("font-variant", "small-caps normal", None),
+        (
+            "font-variant-caps",
+            "All-Petite-Caps",
+            Some("all-petite-caps"),
+        ),
+        ("font-variant-alternates", "stylistic(a)", None),
+        (
+            "font-variant-numeric",
+            "slashed-zero tabular-nums",
+            Some("tabular-nums slashed-zero"),
+        ),
+        (
+            "font-feature-settings",
+            "'dlig' 1, \"smcp\" on, 'liga' off",
+            Some("\"dlig\", \"smcp\", \"liga\" 0"),
+        ),
+        ("font-feature-settings", "'swsh' 2", Some("\"swsh\" 2")),
+        ("font-kerning", "None", Some("none")),
+        ("font", "all-small-caps 1px a", None),
+        ("font", "small-caps 1px a", Some("small-caps 1px a")),
+    ] {
+        let want = said.map_or(DeclarationCheck::Invalid, |s| {
+            DeclarationCheck::Valid(s.into())
+        });
+        assert_eq!(
+            check_declaration(property, value),
+            want,
+            "{property}: {value}"
+        );
+    }
+    let s = inline("font-variant: unicase historical-forms ordinal; font-feature-settings: 'zero', 'aalt' 2, 'zero' off");
+    for (property, want) in [
+        ("font-variant", "unicase historical-forms ordinal"),
+        ("font-variant-caps", "unicase"),
+        ("font-variant-alternates", "historical-forms"),
+        ("font-feature-settings", "\"aalt\" 2, \"zero\" 0"),
+        ("font", ""),
+    ] {
+        assert_eq!(
+            property_value(&s, property).as_deref(),
+            Some(want),
+            "{property}"
+        );
+    }
+}
+
+#[test]
+fn appearances() {
+    let all = "none auto textfield menulist-button button checkbox listbox menulist meter progress-bar radio searchfield textarea";
+    for value in all.split(' ') {
+        for name in ["appearance", "-webkit-appearance"] {
+            assert_eq!(
+                check_declaration(name, value),
+                DeclarationCheck::Valid(value.into())
+            );
+            let s = inline(&format!("{name}: {value}"));
+            assert_eq!(property_value(&s, name).as_deref(), Some(value));
+        }
+    }
+    for value in ["push-button", "caret", "button-bevel", "auto none"] {
+        assert_eq!(
+            check_declaration("appearance", value),
+            DeclarationCheck::Invalid
+        );
+    }
+    let s = inline("appearance: button; appearance: slider-horizontal");
+    assert_eq!(property_value(&s, "appearance").as_deref(), Some("button"));
 }

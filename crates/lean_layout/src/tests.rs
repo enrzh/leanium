@@ -1721,6 +1721,10 @@ fn small_capitals_are_smaller_capitals() {
     assert!((w("ABC 12", small) - w("ABC 12", "")).abs() < 0.1);
     let mixed = w("A", "") + w("BC", "font-size:12.8px");
     assert!((w("Abc", small) - mixed).abs() < 1.0);
+    let all = w("ABC", "font-size:12.8px");
+    assert!((w("Abc", "font-variant-caps:all-small-caps") - all).abs() < 0.3);
+    let mixed = w("A", "font-size:12.8px") + w("bc", "");
+    assert!((w("Abc", "font-variant-caps:unicase") - mixed).abs() < 1.0);
 }
 
 #[test]

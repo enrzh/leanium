@@ -682,6 +682,8 @@ longhands! {
         "font-variant-numeric" font_variant_numeric: NumericSet = NumericSet::NONE, FontVariantNumeric, x::numeric;
         /// The look of Chinese characters.
         "font-variant-east-asian" font_variant_east_asian: EastAsianSet = EastAsianSet::NONE, FontVariantEastAsian, x::east_asian;
+        /// Other forms of the letters.
+        "font-variant-alternates" font_variant_alternates: FontVariantAlternates = FontVariantAlternates::Normal, FontVariantAlternates, p::font_variant_alternates;
         /// Letters made for super- and subscripts.
         "font-variant-position" font_variant_position: FontVariantPosition = FontVariantPosition::Normal, FontVariantPosition, p::font_variant_position;
         /// Coloured or plain.

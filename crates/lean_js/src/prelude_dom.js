@@ -43,8 +43,9 @@
     return out;
   };
   const stripComments = (text) => (text.includes('/*') ? text.replace(/\/\*[^]*?(\*\/|$)/g, '') : text);
-  // name -> [value, priority]
-  const parseDeclarations = (text) => {
+  // name -> [value, priority]; of `properties` as the block of a style has them,
+  // see prelude_shorthands.js.
+  const parseDeclarations = (text, properties = false) => {
     const map = new Map();
     for (const declaration of each(splitCss(stripComments(text), ';'))) {
       const colon = declaration.indexOf(':');
@@ -59,6 +60,12 @@
         priority = 'important';
       }
       if (value === '' && !name.startsWith('--')) continue;
+      if (properties) {
+        name = ownName(name);
+        value = checkedValue(name, value);
+        if (value !== undefined) putDeclaration(map, name, value, priority, checkedValue, true);
+        continue;
+      }
       map.delete(name);
       map.set(name, [value, priority]);
     }
@@ -66,9 +73,7 @@
   };
   const formatDeclarations = (map) => {
     let out = '';
-    map.forEach(({ 0: value, 1: priority }, name) => {
-      out += `${out && ' '}${name}: ${value}${priority && ' !important'};`;
-    });
+    for (const { 0: name, 1: { 0: value, 1: priority } } of each(map)) out += `${out && ' '}${name}: ${value}${priority && ' !important'};`;
     return out;
   };
 
@@ -107,19 +112,11 @@
     all.set(copied(form), text === value ? true : text ?? null);
     return text;
   };
-  const checked = (map) => {
-    for (const { 0: name, 1: one } of each(map)) {
-      const value = checkedValue(name, one[0]);
-      if (value === undefined) map.delete(name);
-      else one[0] = value;
-    }
-    return map;
-  };
 
   // The declarations of a `style` attribute, a CSS rule, or (read only) the
   // computed values of an element.
   // Names that stand for others, which are the ones a computed style lists.
-  const shorthand = /^(?:all|animation|animation-range|background|background-position|border|border-(?:block|block-(?:color|end|start|style|width)|bottom|color|image|inline|inline-(?:color|end|start|style|width)|left|radius|right|style|top|width)|column-rule|columns|contain-intrinsic-size|container|corner-shape|flex|flex-flow|font|font-synthesis|font-variant|gap|grid|grid-(?:area|column|gap|row|template)|grid-(?:column|row)-gap|inset|inset-(?:block|inline)|interest-delay|line-clamp|list-style|margin|margin-(?:block|inline)|marker|mask|mask-(?:border|position)|offset|outline|overflow|overscroll-behavior|padding|padding-(?:block|inline)|page-break-(?:after|before|inside)|place-(?:content|items|self)|position-try|scroll-(?:margin|padding)(?:-block|-inline)?|scroll-timeline|text-box|text-decoration|text-emphasis|text-spacing|text-wrap|timeline-trigger|transition|view-timeline|white-space|word-wrap)$/;
+  const shorthand = /^(?:all|animation|animation-range|background|background-position|border|border-(?:block|block-(?:color|end|start|style|width)|bottom|color|image|inline|inline-(?:color|end|start|style|width)|left|radius|right|style|top|width)|column-rule|columns|contain-intrinsic-size|container|corner-shape|flex|flex-flow|font|font-synthesis|font-variant|font-width|gap|grid|grid-(?:area|column|gap|row|template)|grid-(?:column|row)-gap|inset|inset-(?:block|inline)|interest-delay|line-clamp|list-style|margin|margin-(?:block|inline)|marker|mask|mask-(?:border|position)|offset|outline|overflow|overscroll-behavior|padding|padding-(?:block|inline)|page-break-(?:after|before|inside)|place-(?:content|items|self)|position-try|scroll-(?:margin|padding)(?:-block|-inline)?|scroll-timeline|text-box|text-decoration|text-emphasis|text-spacing|text-wrap|timeline-trigger|transition|view-timeline|white-space|word-wrap)$/;
   const styleClass = () => (the('CSSStyleDeclaration'), values.CSSStyleProperties);
   section('CSSStyleDeclaration CSSStyleProperties CSSPageDescriptors CSSFontFaceDescriptors CSSPositionTryDescriptors', () => {
     let longhands;
@@ -150,9 +147,8 @@
       }
       // Descriptors, as in `@font-face`, are not properties.
       #parse(text) {
-        const map = parseDeclarations(text);
         const { loose } = this.#source;
-        if (!loose) return expandShorthands(checked(map), checkedValue);
+        const map = parseDeclarations(text, !loose);
         if (typeof loose === 'function') {
           for (const { 0: name, 1: one } of each(map)) {
             const value = one[1] ? undefined : loose(name, one[0]);
@@ -162,7 +158,10 @@
         }
         return map;
       }
-      #names() { return this.#computed ? longhands ??= listFilter(cssNames(), (name) => name[0] !== '-' && !shorthand.test(name)) : [...each(this.#read().keys())]; }
+      #names() {
+        if (this.#source.nothing) return [];
+        return this.#computed ? longhands ??= listSort(listFilter(cssNames(), (name) => name[0] !== '-' && !shorthand.test(name))) : [...each(this.#read().keys())];
+      }
       #write(map) {
         this.#map = map;
         this.#text = formatStyle(map, checkedValue);
@@ -170,10 +169,16 @@
       }
       getPropertyValue(name) {
         need(arguments, 1);
-        name = `${name}`;
-        if (!name.startsWith('--')) name = name.toLowerCase();
+        name = this.#name(name);
         if (this.#computed) return this.#source.value(name);
         return this.#declared(name)?.[0] ?? '';
+      }
+      // Properties with several names are kept under one.
+      #name(name) {
+        name = `${name}`;
+        if (name.startsWith('--')) return name;
+        name = name.toLowerCase();
+        return this.#computed || this.#source.loose ? name : ownName(name);
       }
       // `[value, priority]` of a declaration, also of a shorthand that is kept
       // as its longhands.
@@ -185,15 +190,17 @@
       }
       getPropertyPriority(name) {
         need(arguments, 1);
-        name = `${name}`;
-        if (!name.startsWith('--')) name = name.toLowerCase();
-        return this.#declared(name)?.[1] ?? '';
+        name = this.#name(name);
+        const map = this.#read();
+        const names = map.has(name) ? null : longhandsOf(name);
+        // Also if they do not make up a value.
+        if (names) return listEvery(names, (long) => map.get(long)?.[1] === 'important') ? 'important' : '';
+        return map.get(name)?.[1] ?? '';
       }
       setProperty(name, value, priority = '') {
         need(arguments, 2);
         if (this.#computed) throw new DOMException('computed styles are read-only', 'NoModificationAllowedError');
-        name = `${name}`;
-        if (!name.startsWith('--')) name = name.toLowerCase();
+        name = this.#name(name);
         value = value === null ? '' : `${value}`.trim();
         priority = priority === null ? '' : `${priority}`.toLowerCase();
         if (value === '') return void this.removeProperty(name);
@@ -204,41 +211,22 @@
         else if (typeof loose === 'function') value = priority ? undefined : loose(name, value);
         if (value === undefined) return;
         const map = this.#read();
-        const names = !loose && longhandsOf(name);
-        const parts = names && splitShorthand(name, value, names, checkedValue);
-        if (parts) {
-          if (!map.has(name) && listEvery(names, (long, i) => map.get(long)?.[0] === parts[i] && map.get(long)[1] === priority)) return;
-          map.delete(name);
-          for (let i = 0; i < names.length; i++) {
-            map.delete(names[i]);
-            map.set(names[i], [parts[i], priority]);
-          }
-          return void this.#write(map);
+        if (!loose) {
+          if (putDeclaration(map, name, value, priority, checkedValue, false)) this.#write(map);
+          return;
         }
         const old = map.get(name);
         if (old !== undefined && old[0] === value && old[1] === priority) return;
-        this.#dropLonghands(map, name);
         map.set(name, [value, priority]);
         this.#write(map);
-      }
-      #dropLonghands(map, name) {
-        map.delete(name);
-        const names = longhandsOf(name);
-        if (names) for (let i = 0; i < names.length; i++) map.delete(names[i]);
-        if (/^(margin|padding|border|background|font|flex|grid|transition|animation|inset|list-style|outline|text-decoration|mask|columns?)$/.test(name)) {
-          for (const other of each(map.keys())) if (other.startsWith(name + '-')) map.delete(other);
-        }
       }
       removeProperty(name) {
         need(arguments, 1);
         if (this.#computed) throw new DOMException('computed styles are read-only', 'NoModificationAllowedError');
-        name = `${name}`;
-        if (!name.startsWith('--')) name = name.toLowerCase();
+        name = this.#name(name);
         const map = this.#read();
         const old = this.#declared(name)?.[0] ?? '';
-        const size = map.size;
-        this.#dropLonghands(map, name);
-        if (map.size !== size) this.#write(map);
+        if (this.#source.loose ? map.delete(name) : dropDeclaration(map, name)) this.#write(map);
         return old;
       }
       get cssText() { return formatStyle(this.#read(), checkedValue); }
@@ -324,13 +312,26 @@
     }
     return style;
   };
+  // The name of a pseudo-element that has a computed style, from a selector.
+  const pseudoName = (selector) => {
+    const { 0: whole, 1: written } = /^::?((?:[\w-]|\\[0-9a-f]{1,6}[ \t\n\f\r]?|\\[^\n\f\r0-9a-f])+)$/i.exec(selector) ?? [];
+    if (whole === undefined) return null;
+    const name = written.replace(/\\(?:([0-9a-f]{1,6})[ \t\n\f\r]?|(.))/gi, (_, hex, one) => {
+      const code = hex === undefined ? 0 : parseInt(hex, 16);
+      return hex === undefined ? one : code > 0 && code < 128 ? String.fromCharCode(code) : '\ufffd';
+    }).toLowerCase();
+    // Four have been there for longer, with one colon.
+    if (/^(?:before|after|first-line|first-letter)$/.test(name)) return name;
+    return whole[1] === ':' && /^(?:marker|backdrop|placeholder|selection|file-selector-button|target-text|grammar-error|spelling-error)$/.test(name) ? name : null;
+  };
   const getComputedStyle = (element, pseudo = undefined) => {
     if (!isElement(element)) throw new TypeError("parameter 1 is not of type 'Element'");
-    // Without colons it counts as well; what is no pseudo-element has no values.
-    const which = pseudo ? /^(?:::?)?(before|after|first-line|first-letter)$|^::(marker)$/i.exec(pseudo) : null;
-    const front = which === null ? '' : `::${(which[1] ?? which[2]).toLowerCase()} `;
-    const read = pseudo && which === null ? () => '' : (name) => native.computed(element, front + name) ?? '';
-    return new (styleClass())(only, { value: read }, true);
+    // Without a colon it does not count; what is no pseudo-element has no values.
+    const selector = pseudo === undefined || pseudo === null ? '' : `${pseudo}`;
+    if (selector[0] !== ':') return new (styleClass())(only, { value: (name) => native.computed(element, name) ?? '' }, true);
+    const which = pseudoName(selector);
+    if (which === null) return new (styleClass())(only, { value: () => '', nothing: true }, true);
+    return new (styleClass())(only, { value: (name) => native.computed(element, `::${which} ${name}`) ?? '' }, true);
   };
 
   // ----- style sheets -----

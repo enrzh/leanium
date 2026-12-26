@@ -12,7 +12,7 @@ use crate::animate::Animations;
 use crate::containers::Containers;
 use crate::counter_style::CounterStyle;
 use crate::dropped::{Counter, DroppedCss};
-use crate::engine::{Basis, Engine};
+use crate::engine::{Answers, Basis, Engine};
 use crate::properties::{ComputedStyle, IdSet};
 use crate::scope::Roots;
 use crate::stylesheet::FontFace;
@@ -68,6 +68,8 @@ pub struct StyleMap {
     pub(crate) containers: Containers,
     /// `None` until something moves. In the engine while styles are computed.
     pub(crate) animations: Option<Box<Animations>>,
+    /// The styles of pseudo-elements that scripts asked for.
+    pub(crate) answers: Answers,
 }
 
 impl fmt::Debug for StyleMap {

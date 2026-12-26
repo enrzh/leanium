@@ -1319,6 +1319,7 @@ impl StyleMap {
 
     /// Undoes [`reveal`](Self::reveal).
     fn conceal(&mut self) {
+        self.answers.clear();
         let mut pseudo = Vec::new();
         for i in take(&mut self.revealed) {
             self.clear(i as usize, &mut pseudo);

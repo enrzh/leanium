@@ -323,6 +323,7 @@ macro_rules! keyword_parsers {
 keyword_parsers! {
     skip_ink: SkipInk, text_align_last: TextAlignLast, text_justify: TextJustify, text_rendering: TextRendering,
     line_break: LineBreak, font_kerning: FontKerning, optical_sizing: OpticalSizing,
+    font_variant_alternates: FontVariantAlternates,
     font_variant_position: FontVariantPosition, font_variant_emoji: FontVariantEmoji, font_smoothing: FontSmoothing,
     print_color_adjust: PrintColorAdjust, forced_color_adjust: ForcedColorAdjust, interpolate_size: InterpolateSize,
     text_box_trim: TextBoxTrim, resize: Resize, overflow_anchor: OverflowAnchor, field_sizing: FieldSizing,
@@ -343,14 +344,8 @@ keyword_parsers! {
     border_collapse: BorderCollapse, caption_side: CaptionSide, empty_cells: EmptyCells,
     visibility: Visibility, direction: Direction, text_decoration_style: TextDecorationStyle,
     continue_: Continue, box_orient: BoxOrient,  flex_direction: FlexDirection, grid_lanes_pack: GridLanesPack,
-    object_fit: ObjectFit, repeat_mode: RepeatMode,
+    appearance: Appearance, object_fit: ObjectFit, repeat_mode: RepeatMode,
     background_attachment: BackgroundAttachment, background_box: BackgroundBox,
-}
-
-pub(crate) fn appearance(input: &mut Parser, _: &Cx) -> Res<Appearance> {
-    ident(input, |s| {
-        Some(Appearance::from_keyword(s).unwrap_or(Appearance::Auto))
-    })
 }
 
 pub(crate) fn display(input: &mut Parser, _: &Cx) -> Res<Display> {

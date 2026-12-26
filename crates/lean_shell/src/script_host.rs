@@ -50,6 +50,7 @@ use crate::page::ResourceError;
 use crate::past::Past;
 use crate::pictures::{self, Asks, Pictures};
 use crate::pool::{fetch_one, Wake};
+use crate::pseudo_values;
 use crate::scripts::{Patience, SocketOrder};
 use crate::security::{document_of, Destination, PageSecurity, ScriptContext};
 use crate::shadow::{Scoped, Sheets};
@@ -1118,6 +1119,24 @@ impl ShellHost {
         Some(f(&mut services.moves.web, services.boxes.styles.as_mut()?, &cx))
     }
 
+    /// A computed value of a pseudo-element.
+    fn pseudo_value(&mut self, view: &DomView, node: NodeId, which: &str, name: &str) -> Option<String> {
+        self.update(view, false);
+        let style = {
+            let services = &mut *self.services.borrow_mut();
+            // They may have been put away.
+            services.refresh_sheets(&self.cx, view.document);
+            let defined = |n: NodeId| view.is_defined(n);
+            let cx = services.sheets(&defined).dress(&self.cx, Some(&services.states));
+            services.boxes.styles.as_ref()?.pseudo_style(view.document, &cx, &services.sheets, node, which)
+        };
+        let used = style.as_deref().filter(|s| pseudo_values::wants_box(which, s, name));
+        let used = used.and_then(|s| self.ask(view, |p| Some(p.used_beside(node, which == "after", s))));
+        let services = self.services.borrow();
+        let styles = services.boxes.styles.as_ref()?;
+        pseudo_values::value(styles, node, (which, name), style.as_deref(), used.unwrap_or_default(), services.moves.is_on)
+    }
+
     /// Asks the layout of the document as it is now.
     fn ask<R>(&mut self, view: &DomView, f: impl FnOnce(&Places) -> Option<R>) -> Option<R> {
         self.update_layout(view);
@@ -1856,6 +1875,9 @@ impl JsHost for ShellHost {
     }
 
     fn computed_style(&mut self, view: &DomView, node: NodeId, property: &str) -> Option<String> {
+        if let Some((which, name)) = pseudo_values::split(property) {
+            return self.pseudo_value(view, node, which, name);
+        }
         let tracks = tracks(property);
         self.update(view, tracks.is_some());
         if let Some(rows) = tracks {
@@ -1868,7 +1890,7 @@ impl JsHost for ShellHost {
         {
             let services = self.services.borrow();
             let styles = services.boxes.styles.as_ref()?;
-            if let Some(value) = other_value(view.document, styles, node, property, services.moves.is_on) {
+            if let Some(value) = other_value(view.document, styles, node, property) {
                 return value;
             }
         }

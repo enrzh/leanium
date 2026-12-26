@@ -1049,7 +1049,7 @@ fn match_media(scope: Scope, args: Args, mut rv: Ret) {
     rv.set_bool(ffi::shared(scope).host.borrow_mut().match_media(&query));
 }
 
-/// The properties that `el.style` has.
+/// The properties that `el.style` has, in no order.
 static CSS_NAMES: &str = "\
     accent-color align-content align-items align-self all anchor-name anchor-scope animation animation-composition \
     animation-delay animation-direction animation-duration animation-fill-mode \
@@ -1112,7 +1112,36 @@ static CSS_NAMES: &str = "\
     -webkit-font-smoothing -webkit-line-clamp -webkit-mask -webkit-mask-image \
     -webkit-overflow-scrolling -webkit-tap-highlight-color -webkit-text-fill-color \
     -webkit-text-size-adjust -webkit-text-stroke -webkit-transform -webkit-transition \
-    -webkit-user-select";
+    -webkit-user-select \
+    animation-range animation-range-end animation-range-start baseline-source block-ellipsis \
+    border-block-end-color border-block-end-style border-block-end-width \
+    border-block-start-color border-block-start-style border-block-start-width \
+    border-end-end-radius border-end-start-radius border-inline-end-color \
+    border-inline-end-style border-inline-end-width border-inline-start-color \
+    border-inline-start-style border-inline-start-width border-start-end-radius \
+    border-start-start-radius box-decoration-break contain-intrinsic-block-size \
+    contain-intrinsic-height contain-intrinsic-inline-size contain-intrinsic-size \
+    contain-intrinsic-width continue field-sizing font-language-override font-palette \
+    font-synthesis-small-caps font-synthesis-style font-synthesis-weight \
+    font-variant-alternates font-variant-east-asian font-variant-emoji font-variant-position font-width \
+    hanging-punctuation hyphenate-character hyphenate-limit-chars line-clamp mask-border \
+    mask-border-mode mask-border-outset mask-border-repeat mask-border-slice \
+    mask-border-source mask-border-width mask-clip mask-composite mask-origin mask-type \
+    max-lines offset-anchor offset-distance offset-path offset-position offset-rotate \
+    overflow-block overflow-clip-margin overflow-inline overscroll-behavior-block \
+    overscroll-behavior-inline print-color-adjust scroll-margin-block \
+    scroll-margin-block-end scroll-margin-block-start scroll-margin-bottom \
+    scroll-margin-inline scroll-margin-inline-end scroll-margin-inline-start \
+    scroll-margin-left scroll-margin-right scroll-padding-block scroll-padding-block-end \
+    scroll-padding-block-start scroll-padding-bottom scroll-padding-inline \
+    scroll-padding-inline-end scroll-padding-inline-start scroll-padding-left \
+    scroll-padding-right shape-image-threshold shape-margin text-box text-box-edge \
+    text-box-trim text-combine-upright text-decoration-inset text-decoration-skip-ink \
+    text-emphasis-color text-emphasis-position text-emphasis-style text-underline-position \
+    text-wrap-mode text-wrap-style transform-box white-space-collapse -webkit-animation \
+    -webkit-border-radius -webkit-clip-path -webkit-filter -webkit-mask-position \
+    -webkit-mask-repeat -webkit-mask-size -webkit-text-stroke-color \
+    -webkit-text-stroke-width -webkit-transform-origin";
 
 /// `cssNames()`: all of them, with spaces between.
 fn css_names(scope: Scope, _args: Args, mut rv: Ret) {

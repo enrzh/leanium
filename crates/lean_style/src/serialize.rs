@@ -516,6 +516,15 @@ pub fn property_value(style: &ComputedStyle, property: &str) -> Option<String> {
     if let Some(v) = grid_value(style, property) {
         return Some(v);
     }
+    if property.eq_ignore_ascii_case("white-space-collapse") {
+        let shown = match style.text.white_space {
+            WhiteSpace::Normal | WhiteSpace::Nowrap => "collapse",
+            WhiteSpace::Pre | WhiteSpace::PreWrap => "preserve",
+            WhiteSpace::PreLine => "preserve-breaks",
+            WhiteSpace::BreakSpaces => "break-spaces",
+        };
+        return Some(shown.into());
+    }
     let (id, logical) = match Property::look_up(property)? {
         (Property::Long(id), logical) => (id, logical),
         // Of the sides of the text only for text that runs as usual.
@@ -612,7 +621,7 @@ pub(crate) fn value_text(style: &ComputedStyle, value: Value) -> Option<String> 
             Some(s) => string(s),
         };
         Continue(v) => v.as_str().into();
-        TextDecorationSkipInk | TextAlignLast | TextJustify | TextRendering | LineBreak | FontKerning | FontOpticalSizing | FontVariantPosition | FontVariantEmoji | InterpolateSize | PrintColorAdjust | ForcedColorAdjust | FontSmoothing | Resize | OverflowAnchor | FieldSizing | TransformStyle | BackfaceVisibility | TransformBox | BoxDecorationBreak | TextBoxTrim | MaskBorderMode | VectorEffect | MaskType | BaselineSource(v) => v.as_str().into();
+        TextDecorationSkipInk | TextAlignLast | TextJustify | TextRendering | LineBreak | FontKerning | FontOpticalSizing | FontVariantAlternates | FontVariantPosition | FontVariantEmoji | InterpolateSize | PrintColorAdjust | ForcedColorAdjust | FontSmoothing | Resize | OverflowAnchor | FieldSizing | TransformStyle | BackfaceVisibility | TransformBox | BoxDecorationBreak | TextBoxTrim | MaskBorderMode | VectorEffect | MaskType | BaselineSource(v) => v.as_str().into();
         ColorScheme | TextEmphasisStyle | TextEmphasisColor | TextEmphasisPosition | TextFillColor | TextStrokeColor | HangingPunctuation | TextBoxEdge | Orphans | Widows | FontVariantLigatures | FontVariantNumeric | FontVariantEastAsian | FontSizeAdjust | FontPalette | TextSizeAdjust | HyphenateLimitChars | TapHighlightColor | TouchAction | BorderImageSource | BorderImageSlice | BorderImageWidth | BorderImageOutset | BorderImageRepeat | MaskBorderSource | MaskBorderSlice | MaskBorderWidth | MaskBorderOutset | MaskBorderRepeat | OffsetPath | OffsetDistance | OffsetRotate | OffsetPosition | TextDecorationInset | OverflowClipMargin | Zoom | ShapeOutside | ShapeMargin | ShapeImageThreshold(v) => crate::more::Show::show(&v, current);
         PerspectiveOrigin(v) => position(&v);
         CaretColor(v) => v.map_or("auto".into(), color);

@@ -194,6 +194,8 @@ keywords! {
     FontKerning { Auto = "auto", Normal = "normal", None = "none", }
     /// `font-optical-sizing`.
     OpticalSizing { Auto = "auto", None = "none", }
+    /// `font-variant-alternates`, without what `@font-feature-values` names.
+    FontVariantAlternates { Normal = "normal", HistoricalForms = "historical-forms", }
     /// `font-variant-position`.
     FontVariantPosition { Normal = "normal", Sub = "sub", Super = "super", }
     /// `font-variant-emoji`.
@@ -330,8 +332,12 @@ keywords! {
     BackgroundBox { BorderBox = "border-box", PaddingBox = "padding-box", ContentBox = "content-box", Text = "text", }
     /// `font-style`.
     FontStyle { Normal = "normal", Italic = "italic", Oblique = "oblique", }
-    /// `font-variant-caps` (only small capitals are distinguished).
-    FontVariantCaps { Normal = "normal", SmallCaps = "small-caps" | "all-small-caps", }
+    /// `font-variant-caps`.
+    FontVariantCaps {
+        Normal = "normal", SmallCaps = "small-caps", AllSmallCaps = "all-small-caps",
+        PetiteCaps = "petite-caps", AllPetiteCaps = "all-petite-caps", Unicase = "unicase",
+        TitlingCaps = "titling-caps",
+    }
     /// `text-align`. The `Legacy*` values come from `<center>` and the `align`
     /// attribute of block elements: like `Left`/`Center`/`Right` for lines,
     /// and they also align block-level children (such as tables) in the
@@ -355,10 +361,11 @@ keywords! {
         CapitalizeFullBoth = "capitalize full-width full-size-kana",
         MathAuto = "math-auto",
     }
-    /// `white-space`.
+    /// `white-space`. The other names are those of `white-space-collapse`.
     WhiteSpace {
-        Normal = "normal", Nowrap = "nowrap", Pre = "pre",
-        PreWrap = "pre-wrap" | "-moz-pre-wrap", PreLine = "pre-line", BreakSpaces = "break-spaces",
+        Normal = "normal" | "collapse", Nowrap = "nowrap", Pre = "pre",
+        PreWrap = "pre-wrap" | "-moz-pre-wrap" | "preserve",
+        PreLine = "pre-line" | "preserve-breaks", BreakSpaces = "break-spaces",
     }
     /// `word-break`.
     WordBreak { Normal = "normal", BreakAll = "break-all", KeepAll = "keep-all", BreakWord = "break-word", KeepHangul = "keep-hangul", }
@@ -427,8 +434,14 @@ keywords! {
     }
     /// `object-fit`.
     ObjectFit { Fill = "fill", Contain = "contain", Cover = "cover", None = "none", ScaleDown = "scale-down", }
-    /// `appearance`: whether form controls keep their native look.
-    Appearance { Auto = "auto", None = "none", }
+    /// `appearance`: whether form controls keep their native look. All but
+    /// `None` are the same as `Auto`, but scripts see which one it is.
+    Appearance {
+        Auto = "auto", None = "none", Textfield = "textfield", MenulistButton = "menulist-button",
+        Button = "button", Checkbox = "checkbox", Listbox = "listbox", Menulist = "menulist",
+        Meter = "meter", ProgressBar = "progress-bar", Radio = "radio", Searchfield = "searchfield",
+        Textarea = "textarea",
+    }
     /// `image-rendering`.
     ImageRendering {
         Auto = "auto" | "smooth" | "high-quality" | "optimizequality" | "-webkit-optimize-contrast",

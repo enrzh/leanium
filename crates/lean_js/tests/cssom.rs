@@ -129,6 +129,115 @@ fn place_content_with_a_baseline() {
     );
 }
 
+/// A page whose styles are checked by the engine, as in the browser.
+fn checked(html: &str) -> lean_js::JsRuntime {
+    struct Checks;
+    impl lean_js::JsHost for Checks {
+        no_trusted_types!();
+        fn log(&mut self, _: lean_js::LogLevel, _: &str) {}
+        fn css_value(&mut self, property: &str, value: &str) -> lean_js::CssValue {
+            match lean_style::check_declaration(property, value) {
+                lean_style::DeclarationCheck::Unchecked => lean_js::CssValue::Unchecked,
+                lean_style::DeclarationCheck::Invalid => lean_js::CssValue::Invalid,
+                lean_style::DeclarationCheck::Valid(v) => lean_js::CssValue::Valid(v),
+            }
+        }
+    }
+    let doc = lean_dom::parse_html(html.as_bytes(), None);
+    let mut js = lean_js::JsRuntime::new(lean_js::JsConfig::default(), Box::new(Checks), doc, "https://example.com/").unwrap();
+    // `text`: what is left of a block. `one`: a value as it is read again, also
+    // from the attribute, and some of the longhands.
+    run(
+        &mut js,
+        "d = document.createElement('p'); s = d.style;
+         text = (css) => { s.cssText = css; const t = s.cssText; s.cssText = t; return s.cssText === t ? t : `${t} BUT ${s.cssText}` };
+         one = (name, value, ...longs) => {
+           s.cssText = ''; s.setProperty(name, value); const v = s.getPropertyValue(name);
+           const all = [v, ...longs.map((n) => s.getPropertyValue(n))].join('|');
+           d.setAttribute('style', d.getAttribute('style') + ' ');
+           return s.getPropertyValue(name) === v ? all : `${all} BUT ${s.getPropertyValue(name)}`;
+         }; 1",
+    );
+    js
+}
+
+#[test]
+fn a_shorthand_sets_its_longhands() {
+    let mut js = checked("");
+    check(
+        &mut js,
+        &[
+            ("one('background', 'purple url(a) round left 50px', 'background-position-x', 'background-color', 'background-clip')", "url(\"a\") left 50px round purple|left|purple|border-box"),
+            ("one('background', 'none')", "none"),
+            ("one('background', 'url(a) center / 1px no-repeat, red')", "url(\"a\") center center / 1px auto no-repeat, red"),
+            ("one('border', '1px solid red', 'border-top', 'border-left-color', 'border-image-slice')", "1px solid red|1px solid red|red|100%"),
+            ("one('border-image', 'url(a) 1 / 2px stretch', 'border-image-width')", "url(\"a\") 1 / 2px|2px"),
+            ("one('border-radius', '1px 2px / 3px', 'border-bottom-left-radius')", "1px 2px / 3px|2px 3px"),
+            ("one('font', 'oblique 10deg small-caps 12px/1.5 \"A B\", serif', 'font-style', 'line-height', 'font-kerning')", "oblique 10deg small-caps 12px / 1.5 \"A B\", serif|oblique 10deg|1.5|auto"),
+            ("one('font', '75% serif', 'font-size', 'font-stretch')", "75% serif|75%|normal"),
+            ("one('font', 'caption', 'font-size')", "caption|"),
+            ("one('flex', '1', 'flex-basis') + one('flex-flow', 'wrap column')", "1 1 0%|0%column wrap"),
+            ("one('grid-area', 'a / 2', 'grid-row-end', 'grid-column-end')", "a / 2|a|auto"),
+            ("one('grid', '[x] \"a  b\" 1fr / auto', 'grid-template-rows', 'grid-template-areas')", "[x] \"a b\" 1fr / auto|[x] 1fr|\"a b\""),
+            ("one('grid', 'auto-flow dense 3px / 4px', 'grid-auto-flow', 'grid-auto-rows')", "auto-flow dense 3px / 4px|dense|3px"),
+            ("one('animation', 'x 1s -3s both, 4 y', 'animation-name', 'animation-delay', 'animation-composition')", "1s -3s both x, 4 y|x, y|-3s, 0s|replace"),
+            ("one('transition', 'opacity 0s 2s, 1s', 'transition-property')", "opacity 0s 2s, 1s|opacity, all"),
+            ("one('mask', 'url(a) 0 0 / contain', 'mask-size')", "url(\"a\") 0px 0px / contain|contain"),
+            ("one('list-style', 'none inside', 'list-style-type', 'list-style-image')", "inside none|none|none"),
+            ("one('text-decoration', 'red wavy underline 2px', 'text-decoration-thickness')", "underline 2px wavy red|2px"),
+            ("one('white-space', 'pre', 'white-space-collapse', 'text-wrap-mode')", "pre|preserve|nowrap"),
+            ("one('columns', 'auto 3', 'column-count') + one('container', 'a / size', 'container-type')", "3|3a / size|size"),
+            ("one('offset', 'top right path(\"M 0 0 H 2\") 1px', 'offset-position', 'offset-rotate')", "right top path(\"M 0 0 H 2\") 1px|right top|auto"),
+            ("one('-webkit-line-clamp', '3', 'max-lines', 'line-clamp')", "3|3|3 -webkit-legacy"),
+            ("one('margin', 'inherit', 'margin-left') + one('gap', '1px 1px', 'column-gap')", "inherit|inherit1px|1px"),
+            ("s.cssText = ''; s.fontVariant = 'none'; [s.fontVariantLigatures, s.fontVariantCaps, s.length].join()", "none,normal,7"),
+        ],
+    );
+}
+
+#[test]
+fn longhands_make_up_a_shorthand() {
+    let mut js = checked("");
+    check(
+        &mut js,
+        &[
+            ("text('border: 1px; border-top: 1px')", "border: 1px;"),
+            ("text('border: 1px; border-top: 2px')", "border-width: 2px 1px 1px; border-style: none; border-color: currentcolor; border-image: none;"),
+            ("text('border: 1px; border-top: 1px !important')", "border-right: 1px; border-bottom: 1px; border-left: 1px; border-image: none; border-top: 1px !important;"),
+            ("text('margin: 1px; margin-left: 2px') + s.margin", "margin: 1px 1px 1px 2px;1px 1px 1px 2px"),
+            ("text('padding: 1px !important; padding-left: 2px') + s.getPropertyPriority('padding')", "padding: 1px !important;important"),
+            ("text('flex: initial; flex-shrink: 0') + s.flex", "flex-grow: initial; flex-basis: initial; flex-shrink: 0;"),
+            ("text('font-size: 1px; font-family: a; line-height: 2')", "font-size: 1px; font-family: a; line-height: 2;"),
+            // With a variable only the shorthand is known.
+            ("text('border: 1px solid var(--c); border-width: 2px') + s.border + s.borderTopColor", "border: 1px solid var(--c); border-width: 2px;"),
+            ("s.cssText = 'background: var(--a)'; [s.background, s.backgroundColor, s.length].join()", "var(--a),,9"),
+            ("text('width: 1px; --a: a; all: inherit; height: inherit; color: red') + s.all + s.width", "--a: a; all: inherit; color: red;inherit"),
+            ("s.cssText = 'all: revert'; s.removeProperty('all') + s.length", "revert0"),
+            ("s.cssText = 'width: 1px; direction: rtl; --x: 1'; s.removeProperty('all'); s.cssText", "direction: rtl; --x: 1;"),
+            ("s.cssText = 'border: 1px solid red'; s.removeProperty('border-top') + s.cssText", "1px solid redborder-right: 1px solid red; border-bottom: 1px solid red; border-left: 1px solid red; border-image: none;"),
+            // Where a declaration goes, and one name for several.
+            ("s.cssText = 'color: red; top: 0'; s.color = 'blue'; s.cssText", "color: blue; top: 0px;"),
+            ("s.cssText = 'padding-top: 0; padding-block-start: 2px'; s.paddingTop = '0px'; [...s].join()", "padding-block-start,padding-top"),
+            ("text('margin-top: 1px; margin-inline-start: 5px; margin-right: 1px; margin-bottom: 1px; margin-left: 1px').includes('margin: ')", "false"),
+            ("s.cssText = ''; s.WebkitAppearance = 'button'; s.appearance = 'bogus'; s.cssText + s.webkitAppearance", "appearance: button;button"),
+            ("s.cssText = ''; s.webkitTransform = 'none'; s.wordWrap = 'anywhere'; s.cssText + s.transform + s.webkitTransform", "transform: none; overflow-wrap: anywhere;nonenone"),
+        ],
+    );
+}
+
+/// None of this goes by what a page has put in the place of the methods of arrays.
+#[test]
+fn shorthands_of_a_page_with_methods_of_its_own() {
+    let mut js = checked("");
+    check(
+        &mut js,
+        &[
+            ("for (const k of ['push', 'map', 'filter', 'forEach', 'slice', 'some', 'every', 'indexOf', 'concat', Symbol.iterator]) Array.prototype[k] = () => { throw k }; 1", "1"),
+            ("s.cssText = 'background: red; font: 1px a; margin: 1px 2px'; s.cssText + s.background", "background: red; font: 1px a; margin: 1px 2px;red"),
+        ],
+    );
+}
+
 #[test]
 fn registered_properties() {
     struct Registry(std::rc::Rc<std::cell::RefCell<Vec<String>>>);
