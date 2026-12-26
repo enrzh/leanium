@@ -40,6 +40,7 @@ mod dropped;
 mod easing;
 mod engine;
 mod forms;
+mod geometry;
 mod hints;
 mod interpolate;
 mod invalidate;
@@ -87,6 +88,7 @@ pub use declared::{check_declaration, condition_text, DeclarationCheck};
 pub use dropped::DroppedCss;
 pub use easing::{Easing, StepPosition};
 pub use engine::{compute_styles, compute_styles_with};
+pub use geometry::SVG_GEOMETRY;
 pub use map::{StyleMap, StyleMemory};
 pub use media::{supports_condition, MediaQueryList};
 pub use more::{

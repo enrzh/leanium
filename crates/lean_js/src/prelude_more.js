@@ -71,20 +71,176 @@
     }
   };
   // `transform` in the notation of the attribute, which has no units.
+  const transformNames = ['', 'matrix', 'translate', 'scale', 'rotate', 'skewX', 'skewY'];
+  // The text of a transform, and who wants to know when it is another one.
+  let transformText;
+  let watchTransform;
+  lazy('SVGTransform', () => {
+    const newMatrix = (init) => new (the('DOMMatrix'))(init);
+    class SVGTransform {
+      #type = 1; #angle = 0; #text = 'matrix(1 0 0 1 0 0)'; #matrix; #changed = null;
+      constructor(key = undefined) {
+        guardHeir(key);
+        this.#matrix = newMatrix();
+      }
+      static {
+        transformText = (t) => t.#text;
+        watchTransform = (t, changed) => { t.#changed = changed; };
+      }
+      #set(type, angle, numbers, make) {
+        if (!listEvery(numbers, Number.isFinite)) throw new TypeError('the value is not a finite number');
+        this.#type = type;
+        this.#angle = angle;
+        this.#matrix = make();
+        this.#text = `${transformNames[type]}(${numbers.join(' ')})`;
+        this.#changed?.();
+      }
+      get type() { return this.#type; }
+      get angle() { return this.#angle; }
+      get matrix() { return this.#matrix; }
+      setMatrix(m) {
+        need(arguments, 1);
+        const own = the('DOMMatrix').fromMatrix(m);
+        this.#set(1, 0, [own.a, own.b, own.c, own.d, own.e, own.f], () => own);
+      }
+      setTranslate(x, y) {
+        need(arguments, 2);
+        this.#set(2, 0, [x = +x, y = +y], () => newMatrix().translate(x, y));
+      }
+      setScale(x, y) {
+        need(arguments, 2);
+        this.#set(3, 0, [x = +x, y = +y], () => newMatrix().scale(x, y));
+      }
+      setRotate(angle, x, y) {
+        need(arguments, 3);
+        this.#set(4, angle = +angle, [angle, x = +x, y = +y], () => newMatrix().translate(x, y).rotate(angle).translate(-x, -y));
+      }
+      setSkewX(angle) {
+        need(arguments, 1);
+        this.#set(5, angle = +angle, [angle], () => newMatrix().skewX(angle));
+      }
+      setSkewY(angle) {
+        need(arguments, 1);
+        this.#set(6, angle = +angle, [angle], () => newMatrix().skewY(angle));
+      }
+    }
+    constants(SVGTransform, 'SVG_TRANSFORM_UNKNOWN SVG_TRANSFORM_MATRIX SVG_TRANSFORM_TRANSLATE SVG_TRANSFORM_SCALE SVG_TRANSFORM_ROTATE SVG_TRANSFORM_SKEWX SVG_TRANSFORM_SKEWY');
+    tag(SVGTransform);
+    return SVGTransform;
+  });
+  const newTransform = (matrix = undefined) => {
+    const t = new (the('SVGTransform'))(only);
+    if (matrix !== undefined) t.setMatrix(matrix);
+    return t;
+  };
+  // Those of an attribute. What cannot be parsed counts as nothing.
+  const parseTransforms = (text) => {
+    const out = [];
+    for (const { 1: name, 2: inside } of each(text.matchAll(/(\w+)\s*\(([^)]*)\)/g))) {
+      const v = listMap(inside.match(/[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/gi) ?? [], Number);
+      const t = newTransform();
+      const count = v.length;
+      if (name === 'matrix' && count === 6) t.setMatrix(new (the('DOMMatrix'))(v));
+      else if (name === 'translate' && (count === 1 || count === 2)) t.setTranslate(v[0], v[1] ?? 0);
+      else if (name === 'scale' && (count === 1 || count === 2)) t.setScale(v[0], v[1] ?? v[0]);
+      else if (name === 'rotate' && (count === 1 || count === 3)) t.setRotate(v[0], v[1] ?? 0, v[2] ?? 0);
+      else if (name === 'skewX' && count === 1) t.setSkewX(v[0]);
+      else if (name === 'skewY' && count === 1) t.setSkewY(v[0]);
+      else return [];
+      listPush(out, t);
+    }
+    return out;
+  };
   const transformList = (element, attribute = 'transform') => {
-    const text = ownAttr(element, attribute) ?? '';
-    let list = [];
-    try {
-      list = listMap([...each(text.matchAll(/\w+\s*\([^)]*\)/g))], ({ 0: t }) => ({ matrix: new (the('DOMMatrix'))(t), type: 1 }));
-    } catch { /* What cannot be parsed counts as nothing. */ }
-    asList('SVGTransformList', list);
+    const list = asList('SVGTransformList', []);
+    let text;
+    const write = () => {
+      text = listMap(list, (t) => transformText(t)).join(' ');
+      putAttr(element, attribute, text);
+    };
+    // Not from a list that the attribute no longer has.
+    const changed = () => { if ((ownAttr(element, attribute) ?? '') === text) write(); };
+    const put = (all) => {
+      listEach(list, (t) => watchTransform(t, null));
+      list.length = 0;
+      listEach(all, (t) => {
+        listPush(list, t);
+        watchTransform(t, changed);
+      });
+    };
+    // The attribute may be another one by now.
+    const read = () => {
+      const now = ownAttr(element, attribute) ?? '';
+      if (now === text) return;
+      text = now;
+      try {
+        put(parseTransforms(now));
+      } catch {
+        put([]);
+      }
+    };
+    const at = (i) => {
+      read();
+      if (!(i >>> 0 < list.length)) throw new DOMException('there is no such transform', 'IndexSizeError');
+      return i >>> 0;
+    };
+    // Changes a copy, and gives back the one it is about.
+    const edit = (t, change) => {
+      transformText(t);
+      read();
+      const all = listFilter(list, (other) => other !== t);
+      change(all);
+      put(all);
+      write();
+      return t;
+    };
+    read();
     define(list, {
-      get numberOfItems() { return list.length; },
-      getItem: (i) => list[i],
-      consolidate: () => (list.length === 0 ? null
-        : { type: 1, matrix: listReduce(list, (m, t) => m.multiply(t.matrix), new (the('DOMMatrix'))()) }),
+      get numberOfItems() { read(); return list.length; },
+      getItem: (i) => list[at(i)],
+      clear: () => { put([]); write(); },
+      initialize: (t) => edit(t, (all) => { all.length = 0; listPush(all, t); }),
+      appendItem: (t) => edit(t, (all) => { listPush(all, t); }),
+      insertItemBefore: (t, i) => edit(t, (all) => { listSplice(all, Math.min(i >>> 0, all.length), 0, t); }),
+      replaceItem: (t, i) => {
+        const old = list[at(i)];
+        return old === t ? t : edit(t, (all) => { listSplice(all, listIndexOf(all, old), 1, t); });
+      },
+      removeItem: (i) => {
+        const old = list[at(i)];
+        return edit(old, () => {});
+      },
+      createSVGTransformFromMatrix: (m) => newTransform(m ?? {}),
+      consolidate: () => {
+        read();
+        if (list.length === 0) return null;
+        const t = newTransform(listReduce(list, (m, t) => m.multiply(t.matrix), new (the('DOMMatrix'))()));
+        put([t]);
+        write();
+        return t;
+      },
     });
     return { baseVal: list, animVal: list };
+  };
+  // What the shell knows about a shape or a text of a drawing.
+  const svgQuery = (el, question) => native.computed(el, '-lean-svg ' + question);
+  const svgNumbers = (text) => listMap(text.split(' '), Number);
+  const svgMatrix = (el, question) => {
+    const text = svgQuery(el, question);
+    return text ? new (the('DOMMatrix'))(svgNumbers(text)) : null;
+  };
+  const newPoint = (x, y) => new (the('DOMPoint'))(x, y);
+  const svgHit = (el, kind, point) => {
+    const x = +(point?.x ?? 0);
+    const y = +(point?.y ?? 0);
+    return Number.isFinite(x) && Number.isFinite(y) && svgQuery(el, `${kind} ${x} ${y}`) === 'true';
+  };
+  // A character: the start of its baseline, its width, and how far its box goes
+  // up and down from there.
+  const svgCell = (el, at) => {
+    const text = svgQuery(el, `text cell ${at >>> 0}`);
+    if (!text) throw new DOMException('there is no such character', 'IndexSizeError');
+    return svgNumbers(text);
   };
   const box = 'x y width height';
   Object.assign(members, {
@@ -92,10 +248,10 @@
       define(p, {
         getBBox() {
           const box = native.computed(this, '-lean-bbox');
-          return box === undefined ? boxOf(this) : newRect(...each(listMap(box.split(' '), Number)));
+          return box === undefined ? boxOf(this) : newRect(...each(svgNumbers(box)));
         },
-        getCTM() { return null; },
-        getScreenCTM() { return null; },
+        getCTM() { return svgMatrix(this, 'ctm'); },
+        getScreenCTM() { return svgMatrix(this, 'screen'); },
         get transform() { return transformList(this); },
         get nearestViewportElement() { return this.ownerSVGElement; },
         get farthestViewportElement() { return this.ownerSVGElement?.farthestViewportElement ?? this.ownerSVGElement; },
@@ -103,10 +259,16 @@
     },
     SVGGeometryElement(p) {
       define(p, {
-        getTotalLength() { return 0; },
-        getPointAtLength() { return new (the('DOMPoint'))(); },
-        isPointInFill() { return false; },
-        isPointInStroke() { return false; },
+        getTotalLength() { return +(svgQuery(this, 'length') ?? 0); },
+        getPointAtLength(distance) {
+          need(arguments, 1);
+          distance = +distance;
+          if (!Number.isFinite(distance)) throw new TypeError('the distance is not a finite number');
+          const { 0: x, 1: y } = svgNumbers(svgQuery(this, `point ${distance}`) ?? '0 0');
+          return newPoint(x, y);
+        },
+        isPointInFill(point = undefined) { return svgHit(this, 'fill', point); },
+        isPointInStroke(point = undefined) { return svgHit(this, 'stroke', point); },
       });
     },
     SVGSVGElement(p) {
@@ -117,8 +279,10 @@
           const rect = v.length === 4 && !listSome(v, Number.isNaN) ? newRect(...each(v)) : newRect();
           return { baseVal: rect, animVal: rect };
         },
-        createSVGPoint() { return new (the('DOMPoint'))(); },
+        createSVGPoint() { return newPoint(); },
         createSVGRect() { return newRect(); },
+        createSVGTransform() { return newTransform(); },
+        createSVGTransformFromMatrix(m) { return newTransform(m ?? {}); },
         createSVGMatrix() { return new (the('DOMMatrix'))(); },
         getElementById(id) { return this.querySelector(`#${CSS.escape(id)}`); },
         get currentScale() { return 1; },
@@ -150,11 +314,30 @@
     SVGGradientElement(p) { define(p, { get gradientTransform() { return transformList(this, 'gradientTransform'); } }); },
     SVGTextContentElement(p) {
       define(p, {
-        getComputedTextLength() { return boxOf(this).width; },
-        getNumberOfChars() { return this.textContent.length; },
+        getComputedTextLength() {
+          return +(svgQuery(this, 'text length 0 4294967295') ?? boxOf(this).width);
+        },
+        getNumberOfChars() { return +(svgQuery(this, 'text count') ?? this.textContent.length); },
         getSubStringLength(at, count) {
-          const all = this.textContent.length;
-          return all === 0 ? 0 : boxOf(this).width * Math.min(count, all - at) / all;
+          need(arguments, 2);
+          const all = this.getNumberOfChars();
+          if ((at >>>= 0) >= all) throw new DOMException('there is no such character', 'IndexSizeError');
+          return +(svgQuery(this, `text length ${at} ${count >>> 0}`) ?? boxOf(this).width * Math.min(count >>> 0, all - at) / all);
+        },
+        getStartPositionOfChar(at) {
+          need(arguments, 1);
+          const { 0: x, 1: y } = svgCell(this, at);
+          return newPoint(x, y);
+        },
+        getEndPositionOfChar(at) {
+          need(arguments, 1);
+          const { 0: x, 1: y, 2: width } = svgCell(this, at);
+          return newPoint(x + width, y);
+        },
+        getExtentOfChar(at) {
+          need(arguments, 1);
+          const { 0: x, 1: y, 2: width, 3: up, 4: down } = svgCell(this, at);
+          return newRect(x, y - up, width, up + down);
         },
       });
     },

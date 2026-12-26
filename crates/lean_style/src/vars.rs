@@ -11,6 +11,7 @@ use cssparser::{Delimiter, ParseError, Parser, Token};
 use crate::attr::{self, Attributes, Read};
 use crate::declarations::{Custom, Wide};
 use crate::engine::Styler;
+use crate::geometry;
 use crate::map::NONE;
 use crate::parse::Blanks;
 use crate::parse::{Cx, Res};
@@ -298,11 +299,20 @@ impl Registered {
 #[derive(Default)]
 pub(crate) struct Registry {
     all: PageMap<Rc<str>, Registered>,
-    /// Some have types.
+    /// Some of the page have types.
     typed: bool,
 }
 
 impl Registry {
+    /// With the geometry properties of SVG, which are like registered ones.
+    pub fn with_geometry() -> Self {
+        let mut all = PageMap::default();
+        for rule in geometry::rules() {
+            all.insert(rule.name.clone(), rule);
+        }
+        Registry { all, typed: false }
+    }
+
     pub fn insert(&mut self, mut rule: Registered, cx: &Cx) {
         if !rule.syntax.is_any() {
             self.typed = true;
@@ -317,14 +327,14 @@ impl Registry {
         self.all.get(name)
     }
 
-    /// Whether there are some with a type.
-    pub fn has_types(&self) -> bool {
-        self.typed
+    /// Whether one of these names could have a type.
+    pub fn may_type(&self, name: &str) -> bool {
+        self.typed || geometry::is_key(name)
     }
 
     /// One with a type.
     pub fn typed(&self, name: &str) -> Option<&Registered> {
-        self.typed
+        self.may_type(name)
             .then(|| self.get(name))?
             .filter(|r| !r.syntax.is_any())
     }

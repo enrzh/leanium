@@ -13,6 +13,7 @@ use lean_style::{ComputedStyle, Contain, Display, Overflow, PointerEvents, Posit
 
 use crate::computed::Used;
 use crate::shadow::around;
+use crate::svg_parts;
 
 /// A page with its layout at some scroll position.
 pub(crate) struct Places<'a> {
@@ -118,8 +119,24 @@ impl Places<'_> {
 
     /// See [`JsHost::layout_rect`](lean_js::JsHost::layout_rect).
     pub fn bounds(&self, node: NodeId) -> Option<[f64; 4]> {
-        let r = self.rect(node).or_else(|| crate::svg_parts::seen(self.doc, self.styles, node, |svg| self.drawing(svg)))?;
+        let part = || svg_parts::seen(Some(self.fonts), self.doc, self.styles, node, |svg| self.drawing(svg));
+        let r = self.rect(node).or_else(part)?;
         Some([r.x, r.y, r.width, r.height].map(f64::from))
+    }
+
+    /// The parts of a drawing at a point of the window, what is on top last.
+    /// Nothing for other elements.
+    pub fn svg_hits(&self, node: NodeId, point: (f32, f32)) -> Vec<NodeId> {
+        if self.doc.tag(node) != Some(a::SVG) {
+            return Vec::new();
+        }
+        let Some(place) = self.drawing(node) else { return Vec::new() };
+        svg_parts::hits(self.doc, self.styles, self.fonts, node, place, point)
+    }
+
+    /// See [`svg_parts::query`].
+    pub fn svg_query(&self, node: NodeId, property: &str) -> Option<String> {
+        svg_parts::query(Some(self.fonts), self.doc, self.styles, node, property, |svg| self.drawing(svg))
     }
 
     /// Where the content box of an `<svg>` begins in the window, how much larger
@@ -300,6 +317,8 @@ impl Places<'_> {
         };
         let mut rest: Vec<NodeId> = self.doc.descendants(self.doc.root()).filter(|n| *n != top && self.doc.is_element(*n)).filter(is_there).collect();
         rest.push(top);
+        // Inside of it, so on top of it.
+        rest.extend(self.svg_hits(top, (px, py)));
         rest.reverse();
         rest
     }

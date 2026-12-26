@@ -447,11 +447,11 @@ keywords! {
         Auto = "auto" | "smooth" | "high-quality" | "optimizequality" | "-webkit-optimize-contrast",
         Pixelated = "pixelated" | "crisp-edges" | "-moz-crisp-edges" | "optimizespeed",
     }
-    /// `pointer-events`; the values for SVG content count as `auto`.
+    /// `pointer-events`; outside of SVG, all but `none` are as `auto`.
     PointerEvents {
-        Auto = "auto" | "visiblepainted" | "visiblefill" | "visiblestroke" | "visible" | "painted" | "fill"
-            | "stroke" | "all" | "bounding-box",
-        None = "none",
+        Auto = "auto", None = "none", VisiblePainted = "visiblepainted", VisibleFill = "visiblefill",
+        VisibleStroke = "visiblestroke", Visible = "visible", Painted = "painted", Fill = "fill",
+        Stroke = "stroke", All = "all", BoundingBox = "bounding-box",
     }
     /// `user-select`.
     UserSelect { Auto = "auto" | "text", None = "none", All = "all" | "contain", }

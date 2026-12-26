@@ -4,15 +4,24 @@
 //! the shapes in it are and how they are painted is worked out here from the
 //! document, only when someone asks.
 //!
-//! SEAM: text and `<use>` have no box, lengths in other units than px and
-//! percent count as nothing, and `x`, `r` and the like from style sheets are
-//! not seen.
+//! Lengths are in `lengths`, how far a shape reaches in `metrics`, characters in
+//! `text`, and what is under the pointer in `hits`.
+
+mod hits;
+mod lengths;
+mod metrics;
+mod text;
+
+use std::collections::HashMap;
 
 use lean_dom::{Document, Namespace, NodeId};
-use lean_paint::{svg_path_bounds, Affine, Rect};
+use lean_paint::{svg_path_bounds, Affine, FontContext, Rect};
 use lean_style::{Display, Rgba, StyleMap, PAINT_PROPERTIES};
 
 use crate::svg::{matrix, paint_text, work_out};
+
+pub(crate) use hits::hits;
+pub(crate) use lengths::{geometry, length, whole};
 
 /// Elements looked at for one box, and how deep.
 const MAX_PARTS: usize = 20_000;
@@ -109,19 +118,17 @@ struct Parts<'a> {
     styles: &'a StyleMap,
     /// The size that percentages refer to.
     around: (f32, f32),
+    /// How much may still be looked at.
     left: usize,
+    /// Without them, texts have no box.
+    fonts: Option<&'a FontContext>,
+    /// What the instances around the element show.
+    refs: Vec<NodeId>,
+    /// The elements with an id, once someone has asked.
+    ids: Option<HashMap<&'a str, NodeId>>,
 }
 
 impl Parts<'_> {
-    fn length(&self, node: NodeId, name: &str, whole: f32) -> Option<f32> {
-        let v = self.doc.attr_by_name(node, name)?.trim();
-        let v = match v.strip_suffix('%') {
-            Some(v) => v.trim().parse::<f32>().ok()? / 100.0 * whole,
-            None => v.strip_suffix("px").unwrap_or(v).trim().parse::<f32>().ok()?,
-        };
-        v.is_finite().then_some(v)
-    }
-
     fn across(&self, node: NodeId, name: &str) -> f32 {
         self.length(node, name, self.around.0).unwrap_or(0.0)
     }
@@ -163,7 +170,7 @@ impl Parts<'_> {
             ),
             "circle" => {
                 let (w, h) = self.around;
-                let r = self.length(node, "r", ((w * w + h * h) / 2.0).sqrt()).unwrap_or(0.0);
+                let r = self.length(node, "r", whole("r", (w, h))).unwrap_or(0.0);
                 round(self.across(node, "cx"), self.down(node, "cy"), r, r)
             }
             "ellipse" => {
@@ -178,15 +185,27 @@ impl Parts<'_> {
                 Rect::new(x1.min(x2), y1.min(y2), (x2 - x1).abs(), (y2 - y1).abs())
             }
             "polyline" | "polygon" => {
-                let all = numbers(self.doc.attr_by_name(node, "points").unwrap_or(""));
+                let points = self.doc.attr_by_name(node, "points").unwrap_or("");
+                self.left = self.left.saturating_sub(points.len() / 1000);
+                let all = numbers(points);
                 let points = all.chunks_exact(2).map(|p| Rect::new(p[0], p[1], 0.0, 0.0));
                 points.reduce(|a, b| union(&a, &b)).unwrap_or_default()
             }
-            "path" => svg_path_bounds(self.doc.attr_by_name(node, "d").unwrap_or("")).unwrap_or_default(),
-            "g" | "a" | "switch" | "svg" | "defs" => {
+            "path" => {
+                let data = self.data(node);
+                // Long ones can be shown many times.
+                self.left = self.left.saturating_sub(data.len() / 1000);
+                svg_path_bounds(&data).unwrap_or_default()
+            }
+            "text" | "tspan" | "textPath" => self.text(node)?.bounds(),
+            "use" => self.instance(node, depth)?,
+            "g" | "a" | "switch" | "svg" | "defs" | "symbol" => {
                 let doc = self.doc;
                 let mut all: Option<Rect> = None;
                 for n in doc.children(node) {
+                    if self.left == 0 {
+                        break;
+                    }
                     let hidden = self.styles.get(n).is_some_and(|s| s.layout.display == Display::None);
                     if hidden || doc.tag_name(n).is_none_or(is_store) {
                         continue;
@@ -217,13 +236,14 @@ fn outermost(doc: &Document, node: NodeId) -> Option<NodeId> {
 
 fn parts<'a>(doc: &'a Document, styles: &'a StyleMap, svg: NodeId, size: (f32, f32)) -> Parts<'a> {
     let around = view_box(doc, svg).map_or(size, |v| (v[2], v[3]));
-    Parts { doc, styles, around, left: MAX_PARTS }
+    Parts { doc, styles, around, left: MAX_PARTS, fonts: None, refs: Vec::new(), ids: None }
 }
 
 /// Where a part of a drawing is, for `getBoundingClientRect`. `place` tells
 /// where the content box of the `<svg>` begins, how much larger it is shown than
 /// it is, and its size.
 pub(crate) fn seen(
+    fonts: Option<&FontContext>,
     doc: &Document,
     styles: &StyleMap,
     node: NodeId,
@@ -232,6 +252,7 @@ pub(crate) fn seen(
     let svg = outermost(doc, node)?;
     let ([x, y, sx, sy], size) = place(svg)?;
     let mut p = parts(doc, styles, svg, size);
+    p.fonts = fonts;
     let mut all = Affine::IDENTITY;
     for n in std::iter::once(node).chain(doc.ancestors(node)).take_while(|n| *n != svg) {
         let hidden = styles.get(n).is_none_or(|s| s.layout.display == Display::None);
@@ -243,6 +264,64 @@ pub(crate) fn seen(
     let own = p.own(node, 0)?;
     let from = Affine::new(sx, 0.0, 0.0, sy, x, y).concat(&view(doc, svg, size));
     Some(from.concat(&all).map_rect(&own))
+}
+
+/// What scripts ask about an element of a drawing: `-lean-bbox`, or
+/// `-lean-svg ` with `ctm`, `screen`, `text` and a question for its characters,
+/// or one for the outline of a shape.
+pub(crate) fn query(
+    fonts: Option<&FontContext>,
+    doc: &Document,
+    styles: &StyleMap,
+    node: NodeId,
+    property: &str,
+    place: impl FnOnce(NodeId) -> Option<([f32; 4], (f32, f32))>,
+) -> Option<String> {
+    if !is_svg(doc, node) {
+        return None;
+    }
+    let svg = outermost(doc, node).unwrap_or(node);
+    let drawing = place(svg);
+    let size = drawing.map_or((300.0, 150.0), |d| d.1);
+    let mut p = parts(doc, styles, svg, size);
+    p.fonts = fonts;
+    if property == "-lean-bbox" {
+        let r = p.own(node, 0)?;
+        return Some(format!("{} {} {} {}", r.x, r.y, r.width, r.height));
+    }
+    let question = property.strip_prefix("-lean-svg ")?;
+    if let Some(question) = question.strip_prefix("text ") {
+        return p.text(node)?.answer(question);
+    }
+    let all = question == "screen";
+    if !all && question != "ctm" {
+        return p.measure(node, question);
+    }
+    let ([x, y, sx, sy], _) = drawing?;
+    let mut m = Affine::IDENTITY;
+    for n in std::iter::once(node).chain(doc.ancestors(node)) {
+        if n == svg {
+            m = view(doc, svg, size).concat(&m);
+            break;
+        }
+        m = p.placed(n).concat(&m);
+        // The next drawing around it.
+        if !all && n != node && doc.tag_name(n) == Some("svg") {
+            break;
+        }
+    }
+    if all {
+        m = Affine::new(sx, 0.0, 0.0, sy, x, y).concat(&m);
+    }
+    // Zero without a sign.
+    let [a, b, c, d, e, f] = [m.a, m.b, m.c, m.d, m.e, m.f].map(|v| v + 0.0);
+    Some(format!("{a} {b} {c} {d} {e} {f}"))
+}
+
+/// The same for an element that is not in the document. It has no style, and no
+/// place.
+pub(crate) fn query_loose(doc: &Document, node: NodeId, property: &str) -> Option<String> {
+    query(None, doc, &StyleMap::default(), node, property, |_| None)
 }
 
 /// `getBBox`, as four numbers.
@@ -269,11 +348,11 @@ fn color(c: Rgba) -> String {
 /// property is another one.
 pub(crate) fn paint_value(doc: &Document, styles: &StyleMap, node: NodeId, property: &str) -> Option<String> {
     if !PAINT_PROPERTIES.iter().any(|p| p.0 == property) {
-        return None;
+        return lengths::geometry_value(doc, styles, node, property);
     }
     let usual = match property {
         "fill" | "stop-color" => "rgb(0, 0, 0)",
-        "stroke" | "stroke-dasharray" => "none",
+        "stroke" | "stroke-dasharray" | "marker-start" | "marker-mid" | "marker-end" => "none",
         "stroke-width" => "1px",
         "stroke-dashoffset" => "0px",
         "stroke-miterlimit" => "4",
@@ -311,6 +390,8 @@ pub(crate) fn paint_value(doc: &Document, styles: &StyleMap, node: NodeId, prope
                 .map(color)
             }
         },
+        // The name of the marker is as written.
+        "marker-start" | "marker-mid" | "marker-end" => Some(text),
         "stroke-width" | "stroke-dashoffset" => Some(px(&low)),
         "stroke-dasharray" => {
             let all = low.split(|c: char| c.is_whitespace() || c == ',').filter(|v| !v.is_empty());
@@ -362,12 +443,12 @@ mod tests {
                 ("e", [65.0, 25.0, 0.0, 0.0]),
                 ("pc", [65.0, 25.0, 50.0, 10.0]),
             ] {
-                let r = seen(doc, styles, find(id), place).unwrap();
+                let r = seen(None, doc, styles, find(id), place).unwrap();
                 let got = [r.x, r.y, r.width, r.height];
                 assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.02), "{id}: {got:?}");
             }
             for id in ["dr", "t", "s"] {
-                assert!(seen(doc, styles, find(id), place).is_none(), "{id}");
+                assert!(seen(None, doc, styles, find(id), place).is_none(), "{id}");
             }
             assert_eq!(own_box(doc, styles, find("r")).unwrap(), "1 2 20 10");
             assert_eq!(own_box(doc, styles, find("dr")).unwrap(), "0 0 5 5");
@@ -379,8 +460,163 @@ mod tests {
     fn views_are_cut_or_fit() {
         let html = "<svg id=s viewBox='5 5 20 10' preserveAspectRatio='xMinYMax slice'><rect id=q x=5 y=5 width=10 height=10 /></svg>";
         with(html, |doc, styles, find| {
-            let r = seen(doc, styles, find("q"), |_| Some(([300.0, 20.0, 1.0, 1.0], (50.0, 50.0)))).unwrap();
+            let r = seen(None, doc, styles, find("q"), |_| Some(([300.0, 20.0, 1.0, 1.0], (50.0, 50.0)))).unwrap();
             assert_eq!([r.x, r.y, r.width, r.height], [300.0, 20.0, 50.0, 50.0]);
+        });
+    }
+
+    /// The `<svg>` of [`DRAWING`] is at 15, 25.
+    fn asked(html: &str, f: impl FnOnce(&dyn Fn(&str, &str) -> String, &dyn Fn(f32, f32) -> Vec<String>)) {
+        with(html, |doc, styles, find| {
+            let fonts = FontContext::new();
+            let drawing = ([15.0, 25.0, 1.0, 1.0], (200.0, 100.0));
+            let ask = |id: &str, question: &str| {
+                query(Some(&fonts), doc, styles, find(id), question, |_| Some(drawing)).unwrap_or_default()
+            };
+            let at = |x: f32, y: f32| {
+                let all = hits(doc, styles, &fonts, find("s"), drawing, (x, y));
+                all.into_iter().map(|n| doc.attr_by_name(n, "id").unwrap_or("").to_owned()).collect()
+            };
+            f(&ask, &at);
+        });
+    }
+
+    #[test]
+    fn scripts_measure_shapes() {
+        asked(DRAWING, |ask, _| {
+            for (id, question, want) in [
+                ("r", "ctm", "1 0 0 1 60 5"),
+                ("r", "screen", "1 0 0 1 75 30"),
+                ("s", "ctm", "1 0 0 1 50 0"),
+                ("r", "length", "60"),
+                ("l", "length", "50"),
+                ("l", "point 20", "20 90"),
+                ("l", "point -3", "0 90"),
+                ("l", "point 99", "50 90"),
+                ("r", "point 25", "21 7"),
+                ("r", "fill 4 5", "true"),
+                ("r", "fill 1 2", "true"),
+                ("r", "fill 22 5", "false"),
+                // The corner has a miter, and the end of a line nothing.
+                ("r", "stroke -0.9 0.1", "true"),
+                ("r", "stroke 5 6", "false"),
+                ("l", "stroke 25 90.5", "true"),
+                ("l", "stroke 25 92", "false"),
+                ("l", "stroke 50.5 90", "false"),
+                ("e", "length", ""),
+            ] {
+                assert_eq!(ask(id, &format!("-lean-svg {question}")), want, "{id} {question}");
+            }
+            let length = |id| ask(id, "-lean-svg length").parse::<f64>().unwrap();
+            assert!((length("pa") - 60.0).abs() < 0.01);
+            assert!((length("c") - 31.416).abs() < 0.01);
+            assert_eq!(ask("pc", "-lean-bbox"), "0 0 50 10");
+        });
+    }
+
+    #[test]
+    fn holes_and_nested_drawings() {
+        let html = "<svg id=s><path id=n d='M0 0h9v9h-9zM3 3h3v3h-3z' /><path id=o fill-rule=evenodd d='M0 0h9v9h-9zM3 3h3v3h-3z' />
+            <svg x=10 y=20 width=20 height=20 viewBox='0 0 10 10'><g transform='translate(1)'><rect id=i transform='scale(3)' width=1 height=1 /></g></svg></svg>";
+        asked(html, |ask, _| {
+            assert_eq!(ask("n", "-lean-svg fill 4 4"), "true");
+            assert_eq!(ask("o", "-lean-svg fill 4 4"), "false");
+            assert_eq!(ask("n", "-lean-svg length"), "48");
+            assert_eq!(ask("i", "-lean-svg ctm"), "6 0 0 6 12 20");
+            assert_eq!(ask("i", "-lean-svg screen"), "6 0 0 6 27 45");
+        });
+    }
+
+    #[test]
+    fn texts_and_instances_have_boxes() {
+        let html = "<svg id=s><defs><rect id=r width=10 height=8 /></defs><use id=u href='#r' x=5 y=6 />
+            <symbol id=y viewBox='0 0 10 10'><rect id=q width=5 height=5 /></symbol><use id=v xlink:href='#y' x=50 width=20 height=20 />
+            <text id=t x=20 y=40 font-size=10> Wi  <tspan id=b x=90 dy='1em'>ab</tspan> </text><text id=e text-anchor=end x=90 y=80>ab</text></svg>";
+        asked(html, |ask, at| {
+            assert_eq!(ask("u", "-lean-bbox"), "5 6 10 8");
+            assert_eq!(ask("v", "-lean-bbox"), "50 0 10 10");
+            assert_eq!(ask("t", "-lean-svg text count"), "5");
+            assert!(ask("b", "-lean-svg text cell 0").starts_with("90 50 "));
+            let numbers = |id, question: &str| numbers(&ask(id, question));
+            let width = numbers("b", "-lean-svg text length 0 2")[0];
+            let one = numbers("b", "-lean-svg text length 1 9")[0];
+            let bounds = numbers("b", "-lean-bbox");
+            assert!(one > 0.0 && one < width && (bounds[2] - width).abs() < 0.01 && bounds[0] == 90.0, "{bounds:?}");
+            assert_eq!(ask("b", "-lean-svg text cell 2"), "");
+            let end = numbers("e", "-lean-bbox");
+            assert!((end[0] + end[2] - 90.0).abs() < 0.01 && end[1] < 80.0, "{end:?}");
+            assert_eq!(at(22.0, 35.0), ["u"]);
+            assert_eq!(at(67.0, 27.0), ["v"]);
+            assert_eq!(at(106.0, 72.0), ["b"]);
+        });
+    }
+
+    #[test]
+    fn the_pointer_hits_what_is_drawn() {
+        let html = "<style>.off{pointer-events:none}</style><svg id=s><clipPath id=k><rect width=50 height=50 /></clipPath>
+            <rect id=a width=60 height=60 /><circle id=b cx=30 cy=30 r=10 /><rect id=c class=off width=60 height=60 />
+            <path id=d d='M0 80h60' stroke=red stroke-width=4 /><rect id=e x=100 width=20 height=20 fill=none />
+            <rect id=f x=100 y=30 width=20 height=20 fill=none pointer-events=all /><g clip-path='url(#k)'><rect id=g x=40 y=40 width=40 height=20 /></g>
+            <rect id=h x=150 width=20 height=20 display=none /><rect id=i x=150 width=20 height=20 visibility=hidden /></svg>";
+        asked(html, |_, at| {
+            let at = |x: f32, y: f32| at(x + 15.0, y + 25.0).join(" ");
+            assert_eq!(at(5.0, 5.0), "a");
+            assert_eq!(at(30.0, 30.0), "a b");
+            // In the box of the circle, but not in it.
+            assert_eq!(at(21.0, 21.0), "a");
+            assert_eq!(at(30.0, 81.0), "d");
+            assert_eq!(at(110.0, 10.0), "");
+            assert_eq!(at(110.0, 40.0), "f");
+            assert_eq!(at(45.0, 45.0), "a g");
+            assert_eq!(at(55.0, 55.0), "a");
+            assert_eq!(at(160.0, 10.0), "");
+        });
+    }
+
+    #[test]
+    fn hostile_drawings_come_to_an_end() {
+        // Each shows the next one twice, and the last one the first.
+        let mut html = String::from("<svg id=s><path id=p d='M0 0a1e30 1e-30 0 0 1 1 1e38' /><polygon id=q points='nan,1 e' />");
+        for i in 0..60 {
+            let next = (i + 1) % 60;
+            html += &format!("<g id=g{i}><use href='#g{next}' /><use href='#g{next}' /></g>");
+        }
+        html += "<use id=u href='#u' /></svg>";
+        asked(&html, |ask, at| {
+            for id in ["g0", "g59", "u", "p", "q"] {
+                for question in ["-lean-bbox", "-lean-svg length", "-lean-svg fill 1 1", "-lean-svg point NaN"] {
+                    ask(id, question);
+                }
+            }
+            at(20.0, 30.0);
+        });
+    }
+
+    #[test]
+    fn style_sheets_give_shapes_their_place() {
+        let html = "<style>g{r:30px}circle{cx:var(--x);cy:4px}#c{r:2px}ellipse{rx:4px;ry:.5em;font-size:4px}#b{r:-1px}
+            #p{d:path('M1 1h4v5')}#k{x:calc(50% - 10px);width:10%}</style>
+            <svg id=s style='--x:10px'><g><circle id=c r=3 /><circle id=b r=1 /><ellipse id=e /><path id=p d='M0 0' /><rect id=k height=5 /></g></svg>";
+        with(html, |doc, styles, find| {
+            assert_eq!(own_box(doc, styles, find("c")).as_deref(), Some("8 2 4 4"));
+            assert_eq!(own_box(doc, styles, find("b")).as_deref(), Some("9 3 2 2"));
+            assert_eq!(own_box(doc, styles, find("e")).as_deref(), Some("-4 -2 8 4"));
+            assert_eq!(own_box(doc, styles, find("p")).as_deref(), Some("1 1 4 5"));
+            assert_eq!(own_box(doc, styles, find("k")).as_deref(), Some("140 0 30 5"));
+            for (id, property, want) in [
+                ("c", "r", "2px"),
+                ("c", "cx", "10px"),
+                ("b", "r", "1px"),
+                ("e", "ry", "2px"),
+                ("p", "d", "path(\"M1 1h4v5\")"),
+                ("k", "x", "calc(50% - 10px)"),
+                ("k", "height", "5px"),
+                ("k", "rx", "auto"),
+                ("k", "cx", "0px"),
+            ] {
+                assert_eq!(paint_value(doc, styles, find(id), property).as_deref(), Some(want), "{id} {property}");
+            }
+            assert_eq!(paint_value(doc, styles, find("s"), "width"), None);
         });
     }
 

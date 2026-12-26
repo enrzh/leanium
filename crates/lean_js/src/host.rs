@@ -999,7 +999,9 @@ pub trait JsHost {
     /// the empty string.
     ///
     /// That of a pseudo-element has its name in front, as in `::before color`.
-    /// `-lean-bbox` is what `getBBox` says, four numbers.
+    /// `-lean-bbox` is what `getBBox` says, four numbers. `-lean-svg ` and a
+    /// question is about a shape or a text of a drawing, which can be outside of
+    /// the document.
     fn computed_style(&mut self, view: &DomView, node: NodeId, property: &str) -> Option<String> {
         let _ = (view, node, property);
         None

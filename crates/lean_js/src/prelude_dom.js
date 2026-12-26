@@ -1174,7 +1174,7 @@
         this.z = z;
         this.w = w;
       }
-      matrixTransform(m) { return new (the('DOMMatrix'))(m).transformPoint(this); }
+      matrixTransform(m) { return the('DOMMatrix').fromMatrix(m).transformPoint(this); }
       toJSON() { return { ...this }; }
       static fromPoint(p) { return new this(p?.x, p?.y, p?.z, p?.w); }
     }
@@ -1205,6 +1205,8 @@
           case 'translatex': m = times(m, step.translate(v[0]).toFloat64Array()); break;
           case 'translatey': m = times(m, step.translate(0, v[0]).toFloat64Array()); break;
           case 'scale': m = times(m, step.scale(...each(v)).toFloat64Array()); break;
+          case 'skewx': m = times(m, step.skewX(v[0]).toFloat64Array()); break;
+          case 'skewy': m = times(m, step.skewY(v[0]).toFloat64Array()); break;
           case 'rotate': m = times(m, step.rotate(v[0]).toFloat64Array()); break;
           default: throw new DOMException(`cannot parse '${text}'`, 'SyntaxError');
         }
@@ -1229,7 +1231,7 @@
       static fromMatrix(m) {
         if (m == null || m instanceof DOMMatrix) return new this(m);
         const result = new this();
-        result.#m = from2d([m.a, m.b, m.c, m.d, m.e, m.f]);
+        result.#m = from2d([m.a ?? m.m11 ?? 1, m.b ?? m.m12 ?? 0, m.c ?? m.m21 ?? 0, m.d ?? m.m22 ?? 1, m.e ?? m.m41 ?? 0, m.f ?? m.m42 ?? 0]);
         return result;
       }
       static fromFloat32Array(m) { return new this(m); }
@@ -1250,6 +1252,9 @@
         const { 0: c, 1: s } = [Math.cos(angle), Math.sin(angle)];
         return DOMMatrix.#of(times(this.#m, from2d([c, s, -s, c, 0, 0])));
       }
+      skewX(x = 0) { return DOMMatrix.#of(times(this.#m, from2d([1, 0, Math.tan(x * Math.PI / 180), 1, 0, 0]))); }
+      skewY(y = 0) { return DOMMatrix.#of(times(this.#m, from2d([1, Math.tan(y * Math.PI / 180), 0, 1, 0, 0]))); }
+      scaleNonUniform(x = 1, y = 1) { return this.scale(x, y); }
       flipX() { return this.scale(-1, 1); }
       flipY() { return this.scale(1, -1); }
       inverse() {
@@ -1286,7 +1291,7 @@
     const { get, put } = DOMMatrix;
     delete DOMMatrix.get;
     delete DOMMatrix.put;
-    for (const name of each(['multiply', 'translate', 'scale', 'rotate'])) {
+    for (const name of each(['multiply', 'translate', 'scale', 'rotate', 'skewX', 'skewY'])) {
       define(DOMMatrix.prototype, {
         [`${name}Self`](...args) {
           listEach(this[name](...each(args)).toFloat64Array(), (v, i) => put(this, i, v));
@@ -1294,6 +1299,12 @@
         },
       });
     }
+    define(DOMMatrix.prototype, {
+      invertSelf() {
+        listEach(this.inverse().toFloat64Array(), (v, i) => put(this, i, v));
+        return this;
+      },
+    });
     for (const name in axis) defineProperty(DOMMatrix.prototype, name, access(axis[name]));
     for (let i = 0; i < 16; i++) {
       defineProperty(DOMMatrix.prototype, `m${(i >> 2) + 1}${i % 4 + 1}`, access(i));

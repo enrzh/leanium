@@ -550,7 +550,6 @@ impl<'s> Cascade<'s> {
         let registry = &self.styler.registry;
         let mut all = self.custom.iter().flat_map(|d| d.1.iter());
         !self.custom.is_empty()
-            && registry.has_types()
             && all.any(|d| matches!(d, Decl::Custom(c) if registry.typed(&c.0).is_some()))
     }
 

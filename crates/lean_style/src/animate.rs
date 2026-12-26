@@ -598,7 +598,7 @@ impl Animation {
             Kind::Css { name, .. } => name.clone(),
             Kind::Transition { prop, .. } => match prop {
                 Prop::Long(id) => id.name().into(),
-                Prop::Custom(name) => name.clone(),
+                Prop::Custom(name) => shown_name(name),
             },
             Kind::Script => "".into(),
         }
@@ -743,6 +743,11 @@ impl Mixer<'_> {
             }
         })
     }
+}
+
+/// The name of a custom property, or of the one of SVG that it stands for.
+fn shown_name(name: &Rc<str>) -> Rc<str> {
+    crate::geometry::name(name).map_or_else(|| name.clone(), Rc::from)
 }
 
 impl Prop {
@@ -2090,6 +2095,7 @@ impl Styler {
             }
         });
         if !rest.same_custom_properties(new) {
+            // Those of SVG are among the registered ones.
             let named = m.transition_property.iter().filter_map(|p| match p {
                 TransitionProperty::Named(n) if n.starts_with("--") => Some(n.clone()),
                 _ => None,
@@ -2309,7 +2315,7 @@ impl Styler {
                 },
                 flow,
             ),
-            (TransitionProperty::Named(n), Prop::Custom(name)) => n == name,
+            (TransitionProperty::Named(n), Prop::Custom(name)) => *n == shown_name(name),
             _ => false,
         };
         let i = match m.transition_property.len() {
@@ -3769,7 +3775,7 @@ impl StyleMap {
                             .map(|v| format!("{}: {v};", id.name()))
                     }
                     (Prop::Custom(n), Val::Custom(Some(v))) => {
-                        Some(format!("{n}: {};", attr::plain(&v)))
+                        Some(format!("{}: {};", shown_name(n), attr::plain(&v)))
                     }
                     _ => None,
                 };
@@ -3854,7 +3860,7 @@ impl StyleMap {
                     }
                 }
                 (Prop::Custom(name), Val::Custom(Some(v))) => {
-                    out.push((name.clone(), attr::plain(&v).to_owned()));
+                    out.push((shown_name(name), attr::plain(&v).to_owned()));
                 }
                 _ => {}
             }

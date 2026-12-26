@@ -1191,6 +1191,13 @@ impl JsHost for LiveHost {
     }
 
     fn computed_style(&mut self, dom: &DomView, node: NodeId, property: &str) -> Option<String> {
+        if property.starts_with("-lean-svg ") || property == "-lean-bbox" {
+            // Many are only made to be measured, and need no layout.
+            return match dom.document.is_connected(node) {
+                true => self.ask(dom, |p| p.svg_query(node, property)),
+                false => crate::svg_parts::query_loose(dom.document, node, property),
+            };
+        }
         if let Some((which, name)) = pseudo_values::split(property) {
             return self.pseudo_value(dom, node, which, name);
         }

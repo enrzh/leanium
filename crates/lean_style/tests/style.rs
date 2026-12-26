@@ -5845,3 +5845,32 @@ fn appearances() {
     let s = inline("appearance: button; appearance: slider-horizontal");
     assert_eq!(property_value(&s, "appearance").as_deref(), Some("button"));
 }
+
+#[test]
+fn geometry_and_presentation_of_svg() {
+    let doc = lean_dom::parse_html(
+        b"<style>g { r: 5px; cx: 1px } #a { r: 2em; font-size: 10px; cx: unset; d: path('M0 0') } #b { r: 3px; r: 4; r: red; cx: inherit; x: calc(50% - 1px) }</style>\
+          <svg><g font-size=9 pointer-events=none><circle id=a /><rect id=b display=none /></g></svg><p id=c font-size=9>",
+        None,
+    );
+    let styles = compute_styles(&doc, &StyleContext::new(800.0, 600.0));
+    let style = |id: &str| {
+        let mut all = doc.descendants(doc.root());
+        let node = all.find(|n| doc.attr_by_name(*n, "id") == Some(id)).unwrap();
+        styles.get(node).unwrap()
+    };
+    let of = |id: &str, name: &str| {
+        let custom = SVG_GEOMETRY.iter().find(|p| p.0 == name).unwrap().1;
+        style(id).custom_property(custom).map(str::to_owned)
+    };
+    assert_eq!(of("a", "r").as_deref(), Some("20px"));
+    assert_eq!(of("a", "cx"), None);
+    assert_eq!(of("a", "d").as_deref(), Some("path('M0 0')"));
+    assert_eq!(of("b", "r").as_deref(), Some("3px"));
+    assert_eq!(of("b", "cx").as_deref(), Some("1px"));
+    assert_eq!(of("b", "x").as_deref(), Some("calc(50% - 1px)"));
+    assert_eq!(style("b").text.font_size, 9.0);
+    assert_eq!(style("b").text.pointer_events, PointerEvents::None);
+    assert_eq!(style("b").layout.display, Display::None);
+    assert_eq!(style("c").text.font_size, 16.0);
+}
