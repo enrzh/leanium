@@ -8,7 +8,8 @@
 //!
 //! `lean_style` does not interpret the paint properties of SVG. In style sheets
 //! they are the custom properties of [`PAINT_PROPERTIES`] for it, which cascade,
-//! inherit and resolve `var()` the same way.
+//! inherit and resolve `var()` the same way. Those that say where a shape is are
+//! written as attributes, see [`svg_parts::geometry`].
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -26,6 +27,7 @@ use lean_style::{
 
 use crate::security::PageSecurity;
 use crate::shadow::below;
+use crate::svg_parts;
 
 /// Bytes of drawings kept that the last layout did not use.
 const BUDGET: usize = 2 << 20;
@@ -266,6 +268,8 @@ struct Writer<'a> {
     prefix: &'a str,
     /// How much larger the picture is than the `viewBox` says.
     scale: f32,
+    /// The size that percentages refer to.
+    around: (f32, f32),
     failed: bool,
 }
 
@@ -286,15 +290,12 @@ impl Writer<'_> {
         value.to_owned()
     }
 
-    /// The font, as far as it is not that of the element `above`. Attributes,
-    /// which `lean_style` does not know, are written as they are.
-    fn font(&mut self, node: NodeId, s: &ComputedStyle, above: Option<&ComputedStyle>, css: &mut String) {
-        let (doc, t) = (self.doc, &s.text);
-        let new = |name: &str, same: fn(&TextStyle, &TextStyle) -> bool| match above {
-            Some(p) => !same(&p.text, t),
-            None => !std::iter::once(node).chain(doc.ancestors(node)).any(|n| doc.attr_by_name(n, name).is_some()),
-        };
-        if new("font-family", |a, b| a.font_family == b.font_family) && !t.font_family.is_empty() {
+    /// The font, as far as it is not that of the element `above`. What
+    /// attributes say about it is part of the style.
+    fn font(&self, s: &ComputedStyle, above: Option<&ComputedStyle>, css: &mut String) {
+        let t = &s.text;
+        let new = |same: fn(&TextStyle, &TextStyle) -> bool| above.is_none_or(|p| !same(&p.text, t));
+        if new(|a, b| a.font_family == b.font_family) && !t.font_family.is_empty() {
             css.push_str("font-family:");
             for (i, family) in t.font_family.iter().enumerate() {
                 css.push_str(if i > 0 { "," } else { "" });
@@ -314,16 +315,16 @@ impl Writer<'_> {
             }
             css.push(';');
         }
-        if new("font-size", |a, b| a.font_size == b.font_size) {
+        if new(|a, b| a.font_size == b.font_size) {
             let _ = write!(css, "font-size:{}px;", t.font_size);
         }
-        if new("font-weight", |a, b| a.font_weight == b.font_weight) {
+        if new(|a, b| a.font_weight == b.font_weight) {
             let _ = write!(css, "font-weight:{};", t.font_weight);
         }
-        if new("font-style", |a, b| a.font_style == b.font_style) {
+        if new(|a, b| a.font_style == b.font_style) {
             css.push_str(if t.font_style == FontStyle::Normal { "font-style:normal;" } else { "font-style:italic;" });
         }
-        if new("letter-spacing", |a, b| a.letter_spacing == b.letter_spacing) && (t.letter_spacing != 0.0 || above.is_some()) {
+        if new(|a, b| a.letter_spacing == b.letter_spacing) && (t.letter_spacing != 0.0 || above.is_some()) {
             let _ = write!(css, "letter-spacing:{}px;", t.letter_spacing);
         }
     }
@@ -461,8 +462,8 @@ impl Writer<'_> {
                 css.push_str("visibility:hidden;");
             }
             match (name, above) {
-                ("text", _) => self.font(node, s, None, &mut css),
-                ("tspan" | "textPath" | "a", Some(_)) => self.font(node, s, above, &mut css),
+                ("text", _) => self.font(s, None, &mut css),
+                ("tspan" | "textPath" | "a", Some(_)) => self.font(s, above, &mut css),
                 _ => {}
             }
             for (property, custom) in PAINT_PROPERTIES {
@@ -481,7 +482,12 @@ impl Writer<'_> {
         let mut replaced = Vec::new();
         if !root {
             for property in ["cx", "cy", "r", "rx", "ry", "x", "y", "width", "height", "d"] {
-                if let Some(value) = crate::svg_parts::geometry(doc, self.styles, node, property) {
+                if let Some(mut value) = svg_parts::geometry(doc, self.styles, node, property) {
+                    // `usvg` does not calculate.
+                    if value.starts_with("calc(") {
+                        let v = svg_parts::length(&value, svg_parts::whole(property, self.around), 0.0);
+                        value = v.unwrap_or(0.0).to_string();
+                    }
                     self.attribute(property, &value);
                     replaced.push(property);
                 }
@@ -495,7 +501,8 @@ impl Writer<'_> {
             let name = doc.atom_str(attr.name);
             // Scripts can set `xmlns` like any other attribute, and the root
             // has it. Twice would be no XML.
-            let skipped = replaced.contains(&name) || name.starts_with("on")
+            let skipped = attr.namespace == Namespace::None && replaced.contains(&name)
+                || name.starts_with("on")
                 || name == "xmlns"
                 || moved.is_some() && name == "transform"
                 || root && matches!(name, "width" | "height" | "x" | "y" | "transform")
@@ -714,6 +721,7 @@ fn serialize(
         elsewhere: Vec::new(),
         prefix: "",
         scale: view_scale(doc, svg, size),
+        around: view_box(doc, svg).unwrap_or(size),
         failed: false,
     };
     w.element(svg, Some(size), 0);
@@ -749,6 +757,7 @@ fn serialize(
             elsewhere: Vec::new(),
             prefix: &file.prefix,
             scale: 1.0,
+            around: size,
             failed,
         };
         while let Some(id) = w.wanted.pop() {
@@ -922,6 +931,7 @@ mod tests {
         let (xml, _) = draw("<style>rect{x:5px;width:7px}path{d:path('M0 0L5 6')}</style><svg><rect x=1 width=2 height=3 /><path d='M1 1'/></svg>");
         assert!(xml.contains(r#"x="5px""#) && xml.contains(r#"width="7px""#), "{xml}");
         assert!(xml.contains(r#"d="M0 0L5 6""#), "{xml}");
+        assert!(!xml.contains(r#"x="1""#) && !xml.contains("M1 1") && xml.contains(r#"height="3""#), "{xml}");
     }
 
     #[test]
@@ -1060,7 +1070,8 @@ mod tests {
         for part in twice.into_iter().chain(["font-weight:700", ">a<tspan", "b &amp;</tspan><a", ">c</a></text>"]) {
             assert_eq!(text.matches(part).count(), 1 + twice.contains(&part) as usize, "{part} in {text}");
         }
-        assert!(!text.contains("font-size:"), "{text}");
+        // An attribute wins over what is inherited, and a rule over that.
+        assert_eq!((text.matches("font-size:20px").count(), text.matches("font-size:7px").count()), (1, 1), "{text}");
         let store = ImageStore::new(1 << 20);
         let fonts = FontContext::new();
         let mut drawings = Drawings::new(&PageSecurity::new(&Url::parse("http://a.test/").unwrap(), &[], None));

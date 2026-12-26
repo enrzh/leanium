@@ -40,10 +40,14 @@ impl PageSession<'_> {
         let visible = Rect::new(v.scroll.0, v.scroll.1, size.width, size.height);
         let mut hit = self.engine.doc(|doc| layout.hit_test(doc, fonts, visible, Point::new(point.0, point.1)))?;
         self.engine.doc(|doc| {
-            if doc.tag(hit.node) == Some(a::SVG) {
-                if let Some(node) = v.look(doc, |p| p.svg_hits(hit.node, point).pop()).flatten() {
-                    hit.node = node;
-                }
+            // Layout knows a drawing as one picture.
+            if doc.tag(hit.node) != Some(a::SVG) {
+                return;
+            }
+            if let Some(node) = v.look(doc, |p| p.svg_hits(hit.node, point).pop()).flatten() {
+                let is_link = |n: &NodeId| doc.tag(*n) == Some(a::A) && doc.attr(*n, a::HREF).is_some();
+                hit.node = node;
+                hit.link_href_node = std::iter::once(node).chain(doc.ancestors(node)).find(is_link).or(hit.link_href_node);
             }
         });
         Some(hit)
