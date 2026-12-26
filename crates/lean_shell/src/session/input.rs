@@ -191,6 +191,8 @@ pub(super) struct Input {
     pub(super) over_scroller: bool,
     /// Bytes of the edited text that an input method is still working on.
     pub(super) composing: Option<std::ops::Range<usize>>,
+    /// What was there when it had last sent something.
+    composed: String,
     /// Controls that match `:user-valid` or `:user-invalid`, and maybe some
     /// that are gone.
     judged: HashSet<NodeId>,
@@ -1476,11 +1478,17 @@ impl PageSession<'_> {
             return self.host_key(key, mods, paste);
         }
         if self.input.edit.is_none() && mods.primary() && matches!(key, Key::Text(t) if t.eq_ignore_ascii_case("c")) {
-            if let Some(text) = self.selected_text() {
-                let html = self.marked_html();
+            if self.selected_text().is_some() {
                 let node = self.key_target();
                 if node.is_none_or(|n| self.clipboard_event(n, "copy", None)) {
-                    self.put_in_clipboard(text, html);
+                    // Script may have selected something else for it.
+                    if self.is_dirty() {
+                        self.refresh();
+                    }
+                    if let Some(text) = self.selected_text() {
+                        let html = self.marked_html();
+                        self.put_in_clipboard(text, html);
+                    }
                 }
                 return true;
             }
@@ -1666,6 +1674,10 @@ impl PageSession<'_> {
             self.fire(node, "compositionupdate", EventData::Composition { data: data.unwrap_or_default().to_owned() });
         }
         self.sync_edit();
+        // Script may have moved the focus on to another field.
+        if self.input.edit.as_ref().is_none_or(|e| e.node != node) {
+            return;
+        }
         self.remember(node);
         let Some(e) = &mut self.input.edit else { return };
         let mut new = e.text.clone();
@@ -1712,14 +1724,27 @@ impl PageSession<'_> {
                 return;
             }
             self.input.composing = Some(selected);
+            self.input.composed.clone_from(&chosen);
             self.fire(node, "compositionstart", EventData::Composition { data: chosen });
         }
         // Script may have moved the focus.
         let Some(range) = self.input.composing.clone() else { return };
-        let mut now = range.clone();
-        self.change_text("insertCompositionText", Some(&text), |t| now = t.replace(range, &text, caret));
-        if self.input.composing.is_some() {
-            self.input.composing = Some(now);
+        let sent = self.input.composed.clone();
+        let mut step = None;
+        self.change_text("insertCompositionText", Some(&text), |t| {
+            let old = t.text().to_owned();
+            // Or the text: then it goes where the caret is, and what is new stays.
+            let from = if old.get(range.clone()) == Some(sent.as_str()) { range } else { t.selection() };
+            let to = t.replace(from.clone(), &text, caret);
+            step = Some((old, from, to));
+        });
+        if let (true, Some((old, from, to))) = (self.input.composing.is_some(), step) {
+            // It may be too long for the field, or script has put back what was there.
+            let is_there = self.input.edit.as_ref().is_some_and(|e| e.text.text() != old);
+            let part = if is_there { to } else { from };
+            let sent = self.input.edit.as_ref().and_then(|e| e.text.text().get(part.clone()));
+            self.input.composed = sent.unwrap_or_default().to_owned();
+            self.input.composing = Some(part);
         }
         if done {
             self.end_composition(text);
@@ -1737,7 +1762,7 @@ impl PageSession<'_> {
     fn edit_key(&mut self, key: &Key, mods: Mods, paste: Option<String>) -> bool {
         let Some(e) = &self.input.edit else { return false };
         let node = e.node;
-        let (area, password) = (e.kind == TextKind::Area, e.kind == TextKind::Password);
+        let area = e.kind == TextKind::Area;
         let line = cfg!(target_os = "macos") && mods.meta;
         let pick = |all: Motion, word: Motion, one: Motion| {
             if line {
@@ -1752,24 +1777,28 @@ impl PageSession<'_> {
         let right = pick(Motion::End, Motion::WordRight, Motion::Right);
         let motion = match key {
             Key::Text(t) if mods.primary() => {
-                let copied = if password { String::new() } else { e.text.selected().to_owned() };
                 match t.to_lowercase().as_str() {
                     "a" => self.select_field(),
                     "c" => {
                         if self.clipboard_event(node, "copy", None) {
+                            let copied = self.chosen_in_field();
                             self.updates.push(Update::Clipboard(copied));
                         }
                     }
                     "x" => {
-                        if self.clipboard_event(node, "cut", None) && !copied.is_empty() {
-                            self.updates.push(Update::Clipboard(copied));
-                            self.change_text("deleteByCut", None, |t| t.insert(""));
+                        if self.clipboard_event(node, "cut", None) {
+                            let copied = self.chosen_in_field();
+                            if !copied.is_empty() {
+                                self.updates.push(Update::Clipboard(copied));
+                                self.change_text("deleteByCut", None, |t| t.insert(""));
+                            }
                         }
                     }
                     "v" => {
                         let text = paste.unwrap_or_default();
                         if self.clipboard_event(node, "paste", Some(&text)) {
-                            self.change_text("insertFromPaste", Some(&text), |t| t.insert(&text));
+                            let html = self.input.hosted.take_html().filter(|_| !mods.shift);
+                            self.insert_pasted(text, html);
                         }
                     }
                     _ => return false,
@@ -1819,6 +1848,14 @@ impl PageSession<'_> {
         self.input.follows_caret = true;
         self.edit_caret(|t| t.move_caret(motion, mods.shift));
         true
+    }
+
+    /// What goes to the clipboard from the field with the keyboard, after script was asked:
+    /// it may have selected something else.
+    fn chosen_in_field(&mut self) -> String {
+        self.sync_edit();
+        let field = self.input.edit.as_ref().filter(|e| e.kind != TextKind::Password);
+        field.map_or_else(String::new, |e| e.text.selected().to_owned())
     }
 
     /// Asks script about the clipboard. Returns whether the browser is to go on;

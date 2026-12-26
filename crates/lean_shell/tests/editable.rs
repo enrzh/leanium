@@ -466,3 +466,121 @@ fn three_clicks_take_the_block() {
         assert_eq!(p.copied().map(|c| c.0), Some("one two three".into()));
     });
 }
+
+#[test]
+fn copied_text_has_a_line_for_every_block() {
+    editor("a<div>b</div>c<br><br>d <i style='display:inline-block'>e</i> f\n<p>g</p>\n", |p| {
+        p.letter("a", MAIN);
+        p.updates.clear();
+        p.letter("c", MAIN);
+        assert_eq!(p.copied().expect("copied").0.trim(), "a\nb\nc\n\nd e f\ng");
+    });
+}
+
+#[test]
+fn a_caret_leaves_the_clipboard() {
+    editor("<p><b>one</b></p>", |p| {
+        p.key(Key::Right, Mods::default());
+        p.updates.clear();
+        p.letter("c", MAIN);
+        p.letter("x", MAIN);
+        assert_eq!(p.copied(), None);
+        p.shows("<p><b>o|ne</b></p>");
+    });
+}
+
+#[test]
+fn script_selects_something_else_to_cut() {
+    editor("<p>abc</p>", |p| {
+        p.eval("e.addEventListener('cut', () => { const t = e.firstChild.firstChild; getSelection().setBaseAndExtent(t, 1, t, 2); }, { once: true }); 0");
+        p.letter("a", MAIN);
+        p.updates.clear();
+        p.letter("x", MAIN);
+        // What is gone is in the clipboard.
+        assert_eq!(p.copied().expect("copied").0, "b");
+        p.shows("<p>a|c</p>");
+    });
+    editor("<p>abc</p>", |p| {
+        p.eval("e.addEventListener('beforeinput', () => getSelection().collapseToEnd()); 0");
+        p.letter("a", MAIN);
+        p.letter("x", MAIN);
+        assert_eq!(p.eval("e.textContent"), "abc");
+    });
+    with("<input id=i value=abc><script>i.addEventListener('cut', () => i.setSelectionRange(1, 2))</script>", |p| {
+        p.eval("i.focus(); i.select(); 0");
+        p.updates.clear();
+        p.letter("x", MAIN);
+        assert_eq!(p.copied().expect("copied").0, "b");
+        assert_eq!(p.eval("i.value"), "ac");
+    });
+}
+
+#[test]
+fn script_catches_what_is_pasted() {
+    let html = format!("<div contenteditable>a</div><div id=o contenteditable=plaintext-only></div><textarea id=t></textarea>{TOOLS}");
+    for (to, value) in [("o", "o.innerHTML"), ("t", "t.value")] {
+        with(&html, |p| {
+            p.eval(&format!("e.addEventListener('paste', () => {to}.focus()); e.focus(); 0"));
+            p.paste_rich(MAIN, "fat", "<b>fat</b>");
+            assert_eq!(p.eval(&format!("e.innerHTML + ' ' + {value}")), "a fat");
+        });
+    }
+    // The other way it may have a look.
+    with(&html, |p| {
+        p.eval("t.addEventListener('paste', () => e.focus()); t.focus(); 0");
+        p.paste_rich(MAIN, "fat", "<b>fat</b>");
+        assert_eq!(p.eval("e.innerHTML + t.value"), "<b>fat</b>a");
+    });
+}
+
+#[test]
+fn a_letter_does_not_carry_text_to_another_field() {
+    with("<input id=i><input id=o value=xy><script>i.addEventListener('beforeinput', () => o.focus())</script>", |p| {
+        p.eval("i.focus(); 0");
+        p.write("z");
+        assert_eq!(p.eval("i.value + ' ' + o.value"), " xy");
+    });
+}
+
+#[test]
+fn an_input_method_leaves_what_script_has_written() {
+    let send = |p: &mut Page, text: &str, done| p.send(Command::Compose { text: text.into(), caret: None, done, acts: true });
+    editor("<p>a</p>", |p| {
+        p.key(Key::End, Mods::default());
+        send(p, "ni", false);
+        p.eval("{ const t = e.firstChild.firstChild; t.data = 'xyz'; getSelection().collapse(t, 3); } 0");
+        send(p, "\u{4f60}", true);
+        p.shows("<p>xyz\u{4f60}|</p>");
+    });
+    // A space at the end is another one in the document.
+    editor("<p>a</p>", |p| {
+        p.key(Key::End, Mods::default());
+        send(p, "n ", false);
+        send(p, "\u{4f60}", true);
+        p.shows("<p>a\u{4f60}|</p>");
+    });
+    // An `input` listener that takes the keyboard away ends it, and what was sent stays.
+    with(&format!("<div contenteditable><p>a</p></div><input id=o>{TOOLS}"), |p| {
+        p.eval("e.addEventListener('input', () => o.focus(), { once: true }); e.focus(); getSelection().collapse(e.firstChild.firstChild, 1); 0");
+        send(p, "ni", false);
+        p.eval("e.focus(); 0");
+        send(p, "ha", false);
+        assert!(p.eval("e.textContent").contains("ni"));
+    });
+    with("<input id=i>", |p| {
+        p.eval("i.focus(); 0");
+        send(p, "ni", false);
+        p.eval("i.value = 'xy'; i.setSelectionRange(2, 2); 0");
+        send(p, "\u{4f60}", true);
+        assert_eq!(p.eval("i.value"), "xy\u{4f60}");
+    });
+    // What does not fit in between does not matter.
+    with("<input id=i maxlength=1>", |p| {
+        p.eval("i.focus(); 0");
+        send(p, "n", false);
+        send(p, "ni", false);
+        assert_eq!(p.eval("i.value"), "n");
+        send(p, "\u{4f60}", true);
+        assert_eq!(p.eval("i.value"), "\u{4f60}");
+    });
+}
