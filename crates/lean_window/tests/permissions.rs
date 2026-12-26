@@ -302,7 +302,8 @@ fn one_question_is_in_sight_at_a_time() {
         let (k, m) = parse_key("Escape").unwrap();
         t.b.key(&k, m, Instant::now());
         t.b.key_up(&k, m);
-        t.click(210.0);
+        // Beside the buttons.
+        t.press(400.0, 210.0 + HEIGHT);
         t.asked(&wants);
         t.answer(true);
         t.titled("1 copied");
