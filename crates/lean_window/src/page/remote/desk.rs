@@ -78,6 +78,8 @@ struct Made {
     /// It is to be shown.
     page: Option<Page>,
     bytes: Vec<u8>,
+    /// So many of the links that wait came before it.
+    behind: usize,
 }
 
 /// Where a page is to be shown that script has made.
@@ -108,6 +110,9 @@ pub(super) struct Desk {
     /// The file that arrives, and those that have.
     coming: Option<Made>,
     made: Vec<Made>,
+    /// Links to addresses that the page has clicked and that wait to be heard, since the
+    /// browser waited for something else when they came.
+    links: usize,
     /// Those that will not come, no more than [`MAX_DONE`].
     lost: Vec<Lost>,
     /// When the user has asked for a PDF of the page that is not here yet.
@@ -130,14 +135,14 @@ impl Desk {
                 if kept && !new_tab {
                     self.made.retain(|m| m.page.as_ref().is_none_or(|p| p.new_tab));
                 }
-                Made { name: String::new(), mime, by, left: length, kept, large: false, touched: None, page, bytes: Vec::new() }
+                Made { name: String::new(), mime, by, left: length, kept, large: false, touched: None, page, bytes: Vec::new(), behind: 0 }
             }
             (Saved::Head { name, mime, length, by }, None) => {
                 let touched = self.press.take();
                 let may = touched.is_some() || !self.is_strict;
                 let kept = may && self.has_room(length);
                 let large = length > MAX_FILE as u64;
-                Made { name, mime, by, left: length, kept, large, touched, page: None, bytes: Vec::new() }
+                Made { name, mime, by, left: length, kept, large, touched, page: None, bytes: Vec::new(), behind: 0 }
             }
             (Saved::Piece(bytes), Some(mut made)) => {
                 made.left = made.left.checked_sub(bytes.len() as u64).ok_or("a file is longer than it said")?;
@@ -159,11 +164,30 @@ impl Desk {
             self.coming = Some(made);
         } else if made.kept {
             made.bytes.shrink_to_fit();
+            made.behind = self.links;
             self.made.push(made);
         } else if made.page.is_none() && (made.touched.is_some() || !self.is_strict) {
             self.lose(made.name, made.by, if made.large { LARGE } else { CROWDED });
         }
         Ok(())
+    }
+
+    /// A link to an address has to wait. The files that arrive now were made after it.
+    pub(super) fn link_waits(&mut self) {
+        self.links += 1;
+    }
+
+    /// A link to an address was heard, one that has waited if there are any.
+    pub(super) fn link_heard(&mut self) {
+        self.links = self.links.saturating_sub(1);
+        self.made.iter_mut().for_each(|m| m.behind = m.behind.saturating_sub(1));
+    }
+
+    /// Takes what no link that waits comes before.
+    fn ready(&mut self) -> Vec<Made> {
+        let (ready, rest) = std::mem::take(&mut self.made).into_iter().partition(|m| m.behind == 0);
+        self.made = rest;
+        ready
     }
 
     /// Whether so many bytes more may wait here.
@@ -350,7 +374,7 @@ impl Remote<'_> {
     /// The files that have arrived meanwhile, and the pages to be shown.
     pub(super) fn saved(&mut self) -> Vec<Update> {
         let mut out = Vec::new();
-        for made in std::mem::take(&mut self.process.desk.made) {
+        for made in self.process.desk.ready() {
             if let Some(page) = made.page {
                 out.extend(self.lead_to(page, made.by, &made.mime, made.bytes));
                 continue;
@@ -433,6 +457,28 @@ mod tests {
         std::fs::write(&paths[0], "something else").unwrap();
         assert_eq!(desk.bytes(number, 0, 1), None);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// They arrive at once, but the link may have to wait for a layout.
+    #[test]
+    fn a_file_does_not_overtake_a_link_that_was_clicked_before() {
+        let file = |name: &str| Saved::Head { name: name.into(), mime: String::new(), length: 0, by: FIRST };
+        let names = |made: Vec<Made>| made.into_iter().map(|m| m.name).collect::<Vec<_>>();
+        let mut desk = Desk::default();
+        desk.save(file("before")).unwrap();
+        desk.link_waits();
+        desk.save(file("between")).unwrap();
+        desk.link_waits();
+        desk.save(file("after")).unwrap();
+        assert_eq!(names(desk.ready()), ["before"]);
+        desk.link_heard();
+        assert_eq!(names(desk.ready()), ["between"]);
+        desk.link_heard();
+        assert_eq!(names(desk.ready()), ["after"]);
+        // One that did not have to wait.
+        desk.link_heard();
+        desk.save(file("later")).unwrap();
+        assert_eq!(names(desk.ready()), ["later"]);
     }
 
     #[test]

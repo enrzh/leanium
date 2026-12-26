@@ -421,6 +421,9 @@ impl Process {
 
     /// Keeps a message for later.
     fn keep(&mut self, message: (usize, (u64, Up))) -> Result<(), String> {
+        if matches!(message.1.1, Up::Favor(Favor::Save { .. })) {
+            self.desk.link_waits();
+        }
         if self.backlog.push(message) { Ok(()) } else { Err("the page process sends too much".into()) }
     }
 
@@ -672,6 +675,7 @@ impl Remote<'_> {
                 if matches!(favor, Favor::Save { .. }) {
                     // The page has made these before, so the press is for one of them.
                     self.send_saved(post);
+                    self.process.desk.link_heard();
                 }
                 if let Some(event) = self.favor(about, favor)? {
                     post.send(event);
