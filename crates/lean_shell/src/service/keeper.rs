@@ -440,8 +440,9 @@ impl Running {
             ServiceReport::Note(note) => {
                 let begins = note.what == "ran" && note.id == 1;
                 self.on_note(note, hub);
-                let hub = hub.upgrade().filter(|_| begins);
-                if hub.is_some_and(|hub| lock(&hub.state).parts.get(&self.place).is_some_and(|p| p.shelf.is_unsure())) {
+                let Some(hub) = hub.upgrade().filter(|_| begins) else { return };
+                let unsure = lock(&hub.state).parts.get(&self.place).is_some_and(|p| p.shelf.is_unsure());
+                if unsure {
                     self.send(ServiceNote::new("sweep", 0, Vec::new()));
                 }
             }
@@ -466,7 +467,8 @@ impl Running {
             }
             "swept" => {
                 let Some(hub) = hub.upgrade() else { return };
-                if let Some(part) = lock(&hub.state).parts.get_mut(&self.place) {
+                let state = &mut *lock(&hub.state);
+                if let Some(part) = state.parts.get_mut(&self.place) {
                     part.shelf.sweep(&texts);
                 }
             }
