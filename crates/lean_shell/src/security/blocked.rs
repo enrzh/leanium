@@ -43,7 +43,7 @@ impl PageSecurity {
     /// The same for a request that is about to be made: it is counted for the page.
     pub(super) fn check_blocker(&self, profile: &Profile, url: &Url, kind: Kind) -> Result<(), String> {
         if self.is_blocked(profile, url, kind) {
-            self.tally.add();
+            self.tally.add(url);
             return Err("refused by a filter list of the user".into());
         }
         Ok(())
@@ -98,15 +98,16 @@ mod tests {
         let ad = url("https://ads.test/x.js");
         assert!(page.check_blocker(&profile, &ad, Kind::Script).is_ok(), "it is off");
         blocker.begin();
-        blocker.set(b.build().map(Arc::new));
+        blocker.set(b.build().map(Arc::new), 1);
         assert!(page.check_blocker(&profile, &ad, Kind::Script).is_err());
         let embedding = Embedding::new(&page, None);
         let inner = embedding.document(&url("https://b.test/"), &[], None);
         assert!(inner.check_blocker(&profile, &ad, Kind::Image).is_err());
+        assert_eq!(page.tally.refused(), 1, "the same file");
         assert!(embedding.admit(&profile, &mut url("https://frame.test/"), None).is_err());
         assert!(page.check_blocker(&profile, &url("https://frame.test/x.js"), Kind::Script).is_ok());
         assert!(page.socket_request(&profile, "wss://ads.test/", Vec::new()).is_err());
-        assert_eq!(page.tally.refused(), 4);
+        assert_eq!(page.tally.refused(), 3);
         // The site at the top decides, not that of the frame.
         blocker.leave_alone(["b.test".to_owned()]);
         assert!(inner.is_blocked(&profile, &ad, Kind::Image));

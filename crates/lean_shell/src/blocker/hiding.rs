@@ -162,7 +162,7 @@ mod tests {
         b.add(list);
         let blocker = Blocker::of(client.profile());
         blocker.begin();
-        blocker.set(b.build().map(Arc::new));
+        blocker.set(b.build().map(Arc::new), 1);
         client
     }
 

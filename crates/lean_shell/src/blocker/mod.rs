@@ -16,7 +16,7 @@ mod rule;
 mod table;
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -60,26 +60,33 @@ pub fn site_of(url: &str) -> Option<String> {
 pub struct Tally {
     /// The address of the page, not that of a frame in it.
     top: Url,
-    refused: AtomicU32,
+    /// Numbers of the addresses: the parser asks for what was looked for ahead of it again.
+    refused: Mutex<HashSet<u32>>,
     /// What exceptions say of the page, with the number of the table that said so above it.
     says: AtomicU64,
 }
+
+/// Nobody wants to know more.
+const MAX_COUNT: usize = 10_000;
 
 /// Set in [`Tally::says`] once it is known.
 const KNOWN: u64 = 1 << 15;
 
 impl Tally {
     pub(crate) fn of(page: &Url) -> Tally {
-        Tally { top: page.clone(), refused: AtomicU32::new(0), says: AtomicU64::new(0) }
+        Tally { top: page.clone(), refused: Mutex::default(), says: AtomicU64::new(0) }
     }
 
-    /// How many requests.
+    /// How many files, each counted once.
     pub fn refused(&self) -> u32 {
-        self.refused.load(Ordering::Relaxed)
+        self.refused.lock().unwrap_or_else(PoisonError::into_inner).len() as u32
     }
 
-    pub(crate) fn add(&self) {
-        let _ = self.refused.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1));
+    pub(crate) fn add(&self, url: &Url) {
+        let mut all = self.refused.lock().unwrap_or_else(PoisonError::into_inner);
+        if all.len() < MAX_COUNT {
+            all.insert(rule::hash(b'u', url.as_str()));
+        }
     }
 }
 
@@ -88,6 +95,8 @@ struct State {
     table: Option<Arc<Table>>,
     /// Counts the tables, from 1.
     number: u64,
+    /// What its owner knows it by.
+    stamp: Option<u64>,
     /// The table is being read from the disk since then.
     since: Option<Instant>,
     /// Sites that it is off for.
@@ -128,18 +137,32 @@ impl Blocker {
         self.on.store(true, Ordering::Release);
     }
 
-    /// Puts a table in place of the one before. `None` if there is none.
-    pub fn set(&self, table: Option<Arc<Table>>) {
+    /// Puts a table in place of the one before. `None` if there is none. `stamp` is for its
+    /// owner, see [`stamp`](Self::stamp).
+    pub fn set(&self, table: Option<Arc<Table>>, stamp: u64) {
         let mut state = self.lock();
         state.number += 1;
-        (state.table, state.since) = (table, None);
+        (state.table, state.stamp, state.since) = (table, Some(stamp), None);
         self.ready.notify_all();
+    }
+
+    /// What was given with the table that is in place.
+    pub fn stamp(&self) -> Option<u64> {
+        self.lock().stamp
+    }
+
+    /// What is in that table.
+    pub fn counts(&self) -> Option<Counts> {
+        self.with(Table::counts)
     }
 
     /// Turns it off and forgets the table.
     pub fn end(&self) {
         self.on.store(false, Ordering::Release);
-        self.set(None);
+        let mut state = self.lock();
+        state.number += 1;
+        (state.table, state.stamp, state.since) = (None, None, None);
+        self.ready.notify_all();
     }
 
     /// Says for which [sites](site_of) it is off.
