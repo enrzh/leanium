@@ -838,7 +838,7 @@ mod tests {
         assert_eq!(t.asks_for(&asks("(no name)", true), 600.0), "Update the password of (no name) for a.test?");
         let there = |name: &str| AskState { origin: "https://login.example.com".into(), elsewhere: true, ..asks(name, false) };
         assert_eq!(t.asks_for(&there("anna"), 600.0), "Save the password of anna for login.example.com?");
-        assert_eq!(t.asks_for(&there("anna"), 200.0), "anna for login.example.com?");
+        assert_eq!(t.asks_for(&there("anna"), 240.0), "anna for login.example.com?");
         assert!(t.asks_for(&there("anna"), 94.0).ends_with(".com?"));
         let long = "x".repeat(60);
         for room in [60.0, 94.0, 200.0, 300.0, 600.0] {
