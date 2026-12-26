@@ -62,8 +62,10 @@ mod real {
         if words.iter().any(|w| w == "restart") {
             start_after_this(&program, &["restarted".into()]).unwrap();
         }
-        if let Some(trial) = trial {
-            trial.well();
+        match trial {
+            Some(trial) if words.iter().any(|w| w == "quit") => trial.ends(),
+            Some(trial) => trial.well(),
+            None => {}
         }
     }
 
@@ -123,6 +125,17 @@ mod real {
         assert!(!Command::new(app.program()).arg("one").status().unwrap().success());
         assert_eq!(log(&app, 2), ["0.0.2 new one", "0.0.1 known one"]);
         assert_eq!((version_of(app.path()), room.refused(), room.state()), (Some(OLD), Some(NEW), None));
+
+        // One that the user quits at once: it stays, and is watched the next time as well.
+        let (app, room) = installed(&dir.join("quit"));
+        assert!(Command::new(app.program()).arg("quit").status().unwrap().success());
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(log(&app, 1), ["0.0.2 new quit"]);
+        assert_eq!((version_of(app.path()), room.refused()), (Some(NEW), None));
+        std::fs::write(app.path().join("Contents/breaks"), b"").unwrap();
+        assert!(!Command::new(app.program()).arg("one").status().unwrap().success());
+        assert_eq!(log(&app, 3), ["0.0.2 new quit", "0.0.2 new one", "0.0.1 known one"]);
+        assert_eq!((version_of(app.path()), room.refused()), (Some(OLD), Some(NEW)));
 
         // One that is no program for this system at all.
         let (app, room) = installed(&dir.join("none"));

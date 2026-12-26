@@ -1347,6 +1347,10 @@ impl ApplicationHandler<Wake> for App {
 
     /// On some systems the process ends right after this.
     fn exiting(&mut self, _: &ActiveEventLoop) {
+        // First of all: who logs out does not wait for the rest, and this is no crash.
+        if let Some(trial) = self.trial.as_ref().filter(|_| self.exit == 0) {
+            trial.ends();
+        }
         self.keep_place();
         if let Some(house) = &self.house {
             house.quit();

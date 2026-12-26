@@ -148,9 +148,15 @@ pub(crate) struct Step {
     pub to: Version,
     /// Device and number of the folder of the new app.
     pub app: (u64, u64),
-    /// How often the new version was started before it ran well.
+    /// How often the new version was started before it ran well, but for the times that it was
+    /// ended in order.
     pub starts: u64,
+    /// The last time it was ended in order, before anybody knew whether it runs well.
+    pub ended: bool,
 }
+
+/// Follows the numbers of a step whose version was ended in order.
+const ENDED: &str = "ended";
 
 const HEAD: &str = "leanium-step 1";
 
@@ -253,18 +259,24 @@ impl Room {
         let mut parts = text.strip_suffix('\n')?.strip_prefix(HEAD)?.strip_prefix(' ')?.split(' ');
         let to = Version::parse(parts.next()?)?;
         let mut next = || parts.next().and_then(number);
-        let step = Step { to, app: (next()?, next()?), starts: next()? };
-        parts.next().is_none().then_some(step)
+        let (app, starts) = ((next()?, next()?), next()?);
+        let ended = match parts.next() {
+            None => false,
+            Some(ENDED) => true,
+            Some(_) => return None,
+        };
+        parts.next().is_none().then_some(Step { to, app, starts, ended })
     }
 
     pub(crate) fn put_step(&self, step: Step) -> io::Result<()> {
-        self.put("step", &format!("{HEAD} {} {} {} {}\n", step.to, step.app.0, step.app.1, step.starts))
+        let ended = if step.ended { format!(" {ENDED}") } else { String::new() };
+        self.put("step", &format!("{HEAD} {} {} {} {}{ended}\n", step.to, step.app.0, step.app.1, step.starts))
     }
 
     /// The app that was unpacked and checked is to be the next one.
     pub(crate) fn is_ready(&self, to: Version) -> io::Result<()> {
         let app = number_of(&std::fs::symlink_metadata(self.other())?);
-        self.put_step(Step { to, app, starts: 0 })
+        self.put_step(Step { to, app, starts: 0, ended: false })
     }
 
     pub(crate) fn end_step(&self) -> io::Result<()> {
@@ -433,6 +445,15 @@ pub(crate) mod tests {
         for bad in [&whole[..whole.len() - 1], &whole[1..], b"", b"\xff\n"] {
             std::fs::write(room.dir().join("step"), bad).unwrap();
             assert_eq!(room.state(), None);
+        }
+        std::fs::write(room.dir().join("step"), &whole).unwrap();
+        let step = Step { ended: true, starts: 2, ..room.step().unwrap() };
+        room.put_step(step).unwrap();
+        assert_eq!(room.step(), Some(step));
+        let ended = std::fs::read(room.dir().join("step")).unwrap();
+        for bad in [&ended[..ended.len() - 2], &[&ended[..ended.len() - 1], b" 1\n"].concat()] {
+            std::fs::write(room.dir().join("step"), bad).unwrap();
+            assert_eq!(room.step(), None);
         }
         std::fs::write(room.dir().join("step"), &whole).unwrap();
         room.refuse(Version([0, 0, 2])).unwrap();

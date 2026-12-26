@@ -9,8 +9,10 @@
 //! 3. It exchanges the apps, and becomes the window of the new one.
 //!
 //! The new version has run well once it has drawn something and gone on for a while
-//! ([`Trial::well`]). Then the old one is deleted. If it ends before that, the guard exchanges the
-//! apps again and starts the old one, and that version is not tried any more. If the guard is gone
+//! ([`Trial::well`]). Then the old one is deleted. If it crashes or is killed before that, the guard
+//! exchanges the apps again and starts the old one, and that version is not tried any more. If the
+//! user quits it or logs out before that ([`Trial::ends`]), nobody knows yet, and it is on trial
+//! again the next time. If the guard is gone
 //! too, as after a power cut, the new version goes back by itself after a few starts.
 
 use std::ffi::{OsStr, OsString};
@@ -20,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use crate::place::{version_of, App, Room, State};
+use crate::place::{version_of, App, Room, State, Step};
 use crate::Version;
 
 /// First argument of a window that has been started in place of another one.
@@ -107,6 +109,14 @@ impl Stay {
 pub struct Trial(Room);
 
 impl Trial {
+    /// It is ended in order, by the user or by the system, before it is known how it does. To be
+    /// called first of all: the system may not wait for the rest.
+    pub fn ends(&self) {
+        if let Some(step) = self.0.step() {
+            let _ = self.0.put_step(Step { starts: step.starts.saturating_sub(1), ended: true, ..step });
+        }
+    }
+
     /// It does. The old version goes.
     pub fn well(self) {
         // Without the step nobody goes back; only then the old app may go.
@@ -212,9 +222,12 @@ pub fn begin(program: &Path, running: Version, again: bool, how: Option<&How>) -
     }
     let mut trial = None;
     if let Some(room) = Room::find(&app).filter(|r| how.is_some() && r.state() == Some(State::Trying(running))) {
-        if let Some(mut step) = room.step() {
-            step.starts += 1;
-            let _ = room.put_step(step);
+        if let Some(step) = room.step() {
+            let _ = room.put_step(Step { starts: step.starts.saturating_add(1), ended: false, ..step });
+            // The guard of the first time has left. Without one, the starts are counted.
+            if let Some(how) = how.filter(|_| step.ended) {
+                let _ = (how.guard)(&app);
+            }
         }
         trial = Some(Trial(room));
     }
@@ -251,10 +264,11 @@ fn watch(room: &Room, app: &App, lives: impl Fn() -> bool, nap: impl Fn(u32)) ->
     for i in 0.. {
         // First the one, then the other: it may do its last step and end.
         let ended = !lives();
-        if room.step().is_none() {
-            return false;
-        }
+        let Some(step) = room.step() else { return false };
         if ended {
+            if step.ended {
+                return false;
+            }
             break;
         }
         nap(i);
@@ -449,6 +463,39 @@ mod tests {
         let _other = run(&app);
         assert!(!watch(&room, &app, || false, |_| {}));
         assert_eq!(programs_of(app.path()), NEW);
+    }
+
+    #[test]
+    fn an_end_in_order_is_no_failed_start() {
+        let (_dir, app, room) = installed("swap-ends");
+        drop(start(&app, OLD));
+        let guards = Cell::new(0);
+        let guard = |_: &App| -> io::Result<Guard> {
+            guards.set(guards.get() + 1);
+            Ok(Guard::none())
+        };
+        let how = How { check: &good, guard: &guard };
+        // The user quits it at once, more often than it may fail.
+        for i in 0..=MOST_STARTS + 1 {
+            let Start::Go(mut stay) = begin(app.program(), NEW, false, Some(&how)) else { panic!("it went back") };
+            assert_eq!((guards.get(), room.step().unwrap().starts), (i, 1), "the first time there is one already");
+            stay.trial().unwrap().ends();
+            drop(stay);
+            assert!(!watch(&room, &app, || false, |_| {}));
+            assert_eq!((programs_of(app.path()), room.state(), room.refused()), (NEW, Some(State::Trying(NEW)), None));
+            assert!(room.other().exists(), "nobody knows yet whether it is any good");
+        }
+        // It is on trial still: now it crashes.
+        drop(begin(app.program(), NEW, false, Some(&how)));
+        assert!(watch(&room, &app, || false, |_| {}));
+        assert_eq!((programs_of(app.path()), room.refused()), (OLD, Some(NEW)));
+
+        // And here it does well after all.
+        let (_dir, app, room) = installed("swap-ends-well");
+        drop(start(&app, OLD));
+        run(&app).1.trial().unwrap().ends();
+        run(&app).1.trial().unwrap().well();
+        assert_eq!((run(&app).0, room.state(), room.refused(), room.other().exists()), (NEW, None, None, false));
     }
 
     #[test]

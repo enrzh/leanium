@@ -328,7 +328,7 @@ limited time, and none counts that is older than one seen before. The archive ha
 folders only, and the app in it the Developer ID of the team. It waits in a folder beside the app. The next
 window that starts while no other one holds the app (a shared lock on its `Info.plist`) exchanges the two by one
 rename, so that all programs change together, and becomes the new one. `leanium-watch` of the old app looks on:
-if the new version ends before it has run for ten seconds or was closed by the user, the old one comes back and that version is not tried again.
+if the new version crashes or is killed before it has run for ten seconds, the old one comes back and that version is not tried again. If the user quits it or logs out before that, it is no failed start, and it is watched again the next time.
 
 ## Not there yet
 
