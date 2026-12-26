@@ -195,29 +195,42 @@ impl StageTools for System {
     }
 }
 
+/// A page that is on a stage. It leaves that when this is dropped, and goes along with its tab to
+/// another window.
+pub(super) struct OnStage {
+    stage: Stage,
+    page: PageId,
+}
+
+impl Drop for OnStage {
+    fn drop(&mut self) {
+        self.stage.forget(self.page);
+    }
+}
+
 /// The pages of this window that are on a stage, until they or the window are gone.
 #[derive(Default)]
 pub(super) struct State {
     stage: Option<Stage>,
-    pages: Vec<PageId>,
+    pages: Vec<OnStage>,
 }
 
 impl State {
     fn note(&mut self, stage: &Stage, page: PageId) {
-        if !self.pages.contains(&page) {
-            self.stage.get_or_insert_with(|| stage.clone());
-            self.pages.push(page);
+        if !self.pages.iter().any(|p| p.page == page) {
+            self.put(OnStage { stage: stage.clone(), page });
         }
     }
-}
 
-impl Drop for State {
-    fn drop(&mut self) {
-        for page in self.pages.drain(..) {
-            if let Some(stage) = &self.stage {
-                stage.forget(page);
-            }
-        }
+    /// A page comes with its tab.
+    pub(super) fn put(&mut self, page: OnStage) {
+        self.stage.get_or_insert_with(|| page.stage.clone());
+        self.pages.push(page);
+    }
+
+    /// A page goes with its tab.
+    pub(super) fn take(&mut self, page: PageId) -> Option<OnStage> {
+        self.pages.iter().position(|p| p.page == page).map(|at| self.pages.swap_remove(at))
     }
 }
 
@@ -286,15 +299,9 @@ impl Browser {
     /// Lets go of pages that are gone, and hands the others what is for them.
     pub(super) fn tend_stage(&mut self) {
         // Nothing has been on it yet.
-        let Some(stage) = &self.staged.stage else { return };
+        let Some(stage) = self.staged.stage.clone() else { return };
         let pages: Vec<PageId> = self.tabs.iter().filter_map(|t| t.shown.as_ref()).map(|s| s.page.id).collect();
-        self.staged.pages.retain(|page| {
-            let there = pages.contains(page);
-            if !there {
-                stage.forget(*page);
-            }
-            there
-        });
+        self.staged.pages.retain(|p| pages.contains(&p.page));
         let mut list = stage.list();
         stage.press(&mut list);
         for (page, command) in list.waiting.extract_if(.., |w| pages.contains(&w.0)) {
@@ -307,7 +314,7 @@ impl Browser {
     /// Something waits for a page of this window.
     pub(super) fn stage_at(&self) -> Option<Instant> {
         let list = self.staged.stage.as_ref()?.list();
-        list.waiting.iter().any(|w| self.staged.pages.contains(&w.0)).then(Instant::now)
+        list.waiting.iter().any(|w| self.staged.pages.iter().any(|p| p.page == w.0)).then(Instant::now)
     }
 }
 
@@ -380,6 +387,24 @@ mod tests {
         stage.forget(2);
         assert_eq!(tools.said(), ["nothing"]);
         assert!(press(StageKey::Play).is_empty());
+    }
+
+    #[test]
+    fn a_page_stays_on_the_stage_when_its_tab_moves() {
+        let tools = Arc::new(Tools::default());
+        let stage = Stage::new(tools.clone());
+        let (mut one, mut other) = (State::default(), State::default());
+        one.note(&stage, 1);
+        stage.put(1, song("a", true));
+        stage.list().small = Some((1, 5));
+        assert_eq!(tools.said(), ["a true"]);
+        let page = one.take(1).unwrap();
+        drop(one);
+        other.put(page);
+        assert!(tools.said().is_empty() && stage.list().small.is_some() && other.stage.is_some());
+        // There is no window for it after all.
+        drop(other.take(1));
+        assert_eq!(tools.said(), ["nothing", "None"]);
     }
 
     #[test]
