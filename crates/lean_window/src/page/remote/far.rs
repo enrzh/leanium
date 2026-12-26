@@ -49,6 +49,7 @@ mod input;
 mod keyboard;
 mod nest;
 mod past;
+mod print;
 mod screen;
 
 /// Most processes for frames of one page, and of all pages.
@@ -264,6 +265,8 @@ struct Frame {
     /// Width, height and pixels; and those that are on their way.
     picture: Option<Image>,
     coming: Option<Image>,
+    /// One for paper.
+    printing: print::Printing,
     /// The documents in it, but for those in far frames; and what the page knows.
     inner: Vec<Near>,
     told_inner: Vec<Near>,
@@ -362,6 +365,9 @@ pub(super) struct Far {
     scroll: (f32, f32),
     /// For the window.
     out: Vec<Update>,
+    /// What is printed; and the file, or none, for the page.
+    job: Option<print::Job>,
+    pub(super) file: Option<(String, Option<Vec<u8>>)>,
     /// Frames may need larger or smaller pictures.
     closer: bool,
     /// Frames that look different.
@@ -408,6 +414,8 @@ impl Far {
             pointer: ((0.0, 0.0), Mods::default()),
             scroll: (0.0, 0.0),
             out: Vec::new(),
+            job: None,
+            file: None,
             closer: false,
             changed: BTreeSet::new(),
             marked: false,
@@ -501,6 +509,7 @@ impl Far {
             place: None,
             picture: None,
             coming: None,
+            printing: print::Printing::default(),
             inner: Vec::new(),
             told_inner: Vec::new(),
             marks: Overlay::default(),
@@ -789,6 +798,7 @@ impl Far {
         if std::mem::take(&mut self.moved) {
             self.tell_around();
         }
+        self.step_print();
     }
 
     fn listen(&mut self, site: u32, process: &mut Process) -> Result<(), String> {
@@ -822,6 +832,7 @@ impl Far {
                 self.places(None, places);
             }
             Word::Around(spots) => self.page_has(spots),
+            Word::Picture(..) | Word::Pixels(_) if about == 0 => self.sheet(word),
             Word::Kept(turn, stays) => self.kept(None, turn, stays),
             word => {
                 if let Ok(number) = u32::try_from(about) {
@@ -977,6 +988,7 @@ impl Far {
                 }
                 None => self.say_to(number, Word::Choose(None)),
             },
+            Word::Printed(width, height) => self.printed(number, width, height)?,
             Word::Picture(width, height) => {
                 frame.coming = Some((width, height, Vec::new()));
                 // What the others have announced comes, too.
@@ -991,6 +1003,8 @@ impl Far {
                 }
             }
             Word::Pixels(bytes) => {
+                let Some(bytes) = self.print_pixels(number, bytes)? else { return Ok(()) };
+                let Some(frame) = self.frames.get_mut(&number) else { return Ok(()) };
                 let (width, height, mut all) = frame.coming.take().ok_or("pixels of no picture")?;
                 let length = width as usize * height as usize * 4;
                 if bytes.is_empty() || all.len() + bytes.len() > length {
@@ -1048,7 +1062,7 @@ impl Far {
     /// Whether nothing is about to change.
     pub(super) fn is_quiet(&self) -> bool {
         // One that nobody has claimed the page is still busy with, or never was.
-        self.dock.landings().is_empty() && self.frames.values().all(|f| f.me.is_none() || !f.state.busy)
+        self.job.is_none() && self.file.is_none() && self.dock.landings().is_empty() && self.frames.values().all(|f| f.me.is_none() || !f.state.busy)
     }
 
     /// What is below a part of the page, in the pixels of that. `part` is where it
@@ -1056,27 +1070,35 @@ impl Far {
     /// `fixed`: the part is one of the window, and only frames that do not scroll count;
     /// else one of the page, with the others.
     pub(super) fn under(&self, part: [i64; 4], scale: f32, fixed: bool) -> Vec<Under<'_>> {
+        self.below(part, scale, |number, frame| {
+            if self.is_fixed(number) != fixed {
+                return None;
+            }
+            // What is not there yet is seen through, what will not come is grey.
+            let picture = frame.picture.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice()));
+            Some((self.whole_at(number, (0.0, 0.0))?, frame.size.unwrap_or(Window { width: 0.0, height: 0.0, scale: 1.0 }), picture.or((!frame.failed).then_some((0, 0, &[][..])))))
+        })
+    }
+
+    /// The same for frames of which `of` says where they are, how large by themselves, and
+    /// what they show.
+    fn below<'a>(&'a self, part: [i64; 4], scale: f32, of: impl Fn(u32, &'a Frame) -> Option<(nest::Whole, Window, Option<(u32, u32, &'a [u8])>)>) -> Vec<Under<'a>> {
         let [left, top, width, height] = part;
         let px = |v: f32| (v * scale).round() as i64;
         let rect = |[x, y, w, h]: [f32; 4]| [px(x).saturating_sub(left), px(y).saturating_sub(top), px(w), px(h)];
         let seen = |at: i64, size: i64, room: i64| at < room && at.saturating_add(size) > 0;
         // One that is in another lies below that, which has a hole there.
-        let mut all: Vec<(&Frame, nest::Whole)> = self
-            .frames
-            .iter()
-            .filter(|(n, _)| self.is_fixed(**n) == fixed)
-            .filter_map(|(n, f)| Some((f, self.whole_at(*n, (0.0, 0.0))?)))
-            .collect();
-        all.sort_by_key(|(f, _)| f.depth);
-        all.into_iter().filter_map(|(f, whole)| {
+        let mut all: Vec<_> = self.frames.iter().filter_map(|(n, f)| Some((f.depth, of(*n, f)?))).collect();
+        all.sort_by_key(|(depth, _)| *depth);
+        all.into_iter().filter_map(|(_, (whole, size, picture))| {
             let (area, clip) = (rect(whole.area), rect(whole.clip));
-            let lead = Lead::of(whole.turn, [whole.area[0] * scale - left as f32, whole.area[1] * scale - top as f32], [whole.area[2] * scale, whole.area[3] * scale]);
             if !seen(clip[0], clip[2], width) || !seen(clip[1], clip[3], height) {
                 return None;
             }
-            // What is not there yet is seen through, what will not come is grey.
-            let picture = f.picture.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice()));
-            Some(Under { area, clip, lead, picture: picture.or((!f.failed).then_some((0, 0, &[][..]))) })
+            // Its picture is as large as the frame knows it is.
+            let size = [size.width * scale, size.height * scale];
+            let lead = Lead::of(whole.turn, [whole.area[0] * scale - left as f32, whole.area[1] * scale - top as f32], size);
+            Some(Under { area, clip, lead, picture })
         })
         .collect()
     }
@@ -1101,6 +1123,9 @@ impl Remote<'_> {
         }
         if std::mem::take(&mut self.far.marked) {
             post.send(PageEvent::Overlay(self.marks()));
+        }
+        if let Some((name, file)) = self.far.file.take() {
+            self.process.desk.printed(name, file);
         }
         if self.compose_again() {
             // Nothing else has the window draw once the new tiles are there.

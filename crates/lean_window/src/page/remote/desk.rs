@@ -196,6 +196,24 @@ impl Desk {
         self.made.len() < MAX_DONE && usize::try_from(length).is_ok_and(|l| l <= MAX_FILE.saturating_sub(held))
     }
 
+    /// Whether the user waits for a PDF of the page.
+    pub(super) fn is_printing(&self) -> bool {
+        self.printing.is_some_and(|at| at.elapsed() < PRINTING)
+    }
+
+    /// The browser has made that itself, as parts of it are not for the page to see. From
+    /// here on it is like one that the page has made.
+    pub(super) fn printed(&mut self, name: String, file: Option<Vec<u8>>) {
+        // Without one there was a fault, which may be said again.
+        let Some(bytes) = file else { return self.printing = None };
+        if self.has_room(bytes.len() as u64) {
+            let mime = "application/pdf".to_owned();
+            self.made.push(Made { name, mime, by: FIRST, left: 0, kept: true, large: false, touched: None, page: None, bytes, behind: 0 });
+        } else {
+            self.lose(name, FIRST, CROWDED);
+        }
+    }
+
     fn lose(&mut self, name: String, by: u32, why: &'static str) {
         if self.lost.len() < MAX_DONE {
             self.lost.push(Lost { name, by, why });

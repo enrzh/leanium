@@ -53,6 +53,7 @@ pub mod icon;
 pub mod link;
 pub mod media;
 pub mod pad;
+pub mod paper;
 pub mod rest;
 pub mod scene;
 pub mod secret;

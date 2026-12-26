@@ -34,14 +34,14 @@
 //! process than the page, so script of the two cannot reach into each other's
 //! document. What a far frame does not do yet:
 //!
-//! * be turned or scaled by the page: it is drawn where its box is. For that, places would
-//!   need a matrix, and the browser would have to resample each picture. `opacity` works,
-//!   as the page paints that itself;
+//! * have scrollbars and controls of players while the page turns or scales it: the window
+//!   draws these, and only upright;
 //! * show what the page has painted behind it: where its document paints nothing, there
 //!   is the color of the page. The page would have to paint and send a third picture of
 //!   each row, without the frame;
 //! * send a form with files to another page;
-//! * be printed with the page: it stays white there;
+//! * be printed with its own style sheets for paper: it looks as on the screen, see
+//!   `remote/far/print.rs`;
 //! * lead other frames of the page than itself elsewhere;
 //! * find all of its history again: of each stay in another process there is the last
 //!   document, and the page's own buttons to go back do not go through frames.
@@ -888,6 +888,10 @@ impl Remote<'_> {
                 }
             }
             Up::Far(Word::Screen(said)) if about == 0 => self.far.screen(None, said, &mut self.pressed),
+            Up::Far(Word::Sheets(sheets)) if about == 0 => {
+                let may = self.process.desk.is_printing() || self.process.documents.first().may_save();
+                self.far.print(*sheets, may);
+            }
             Up::Far(word) => self.far.from_page(about, word),
             Up::Rest(reply) => self.rested(reply, post),
             Up::Icon(icon) => post.send(PageEvent::Icon(icon.map(|i| i.into_pixels().into()))),
@@ -1208,6 +1212,7 @@ pub(super) fn show(
         }
         let waits = remote.as_ref().and_then(|r| r.far.waits());
         let report = remote.as_mut().and_then(|r| r.report(post));
+        let prints = remote.as_ref().and_then(|r| r.far.print_waits());
         let (request, rows, ahead) = {
             let mut s = mailbox.lock();
             if s.quit {
@@ -1227,7 +1232,7 @@ pub(super) fn show(
             let has_next = if held.is_some() { ahead.is_some() } else { !s.requests.is_empty() };
             if !has_next && s.wanted.1.is_empty() && !s.news {
                 s.quiet = remote.as_ref().is_none_or(|r| r.quiet());
-                s = match held.into_iter().chain(report).min() {
+                s = match held.into_iter().chain(report).chain(prints).min() {
                     Some(until) => mailbox.wake.wait_timeout(s, until.saturating_duration_since(now)).unwrap_or_else(|e| e.into_inner()).0,
                     None => mailbox.wake.wait(s).unwrap_or_else(|e| e.into_inner()),
                 };

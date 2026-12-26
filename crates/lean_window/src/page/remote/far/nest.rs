@@ -59,12 +59,12 @@ pub(super) struct Whole {
 
 impl Whole {
     /// Something in the page itself.
-    fn of(place: Place) -> Whole {
+    pub fn of(place: Place) -> Whole {
         Whole { area: place.area, turn: place.turn, clip: overlap(around(place.turn, place.area), place.clip) }
     }
 
     /// Something in the frame.
-    fn inner(&self, place: Place) -> Whole {
+    pub fn inner(&self, place: Place) -> Whole {
         let outer = Place { frame: 0, area: self.area, turn: self.turn, clip: self.clip, fixed: false };
         Whole::of(place.within(&outer))
     }
@@ -274,6 +274,7 @@ impl Far {
         if let Some(frame) = self.frames.get_mut(&number) {
             // Its server need not go on.
             (frame.open, frame.stream) = (false, None);
+            frame.printing = print::Printing::default();
             frame.inner.clear();
             frame.marks = Overlay::default();
             frame.recent.clear();

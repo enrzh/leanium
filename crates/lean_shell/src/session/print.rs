@@ -5,25 +5,50 @@
 //! Text becomes pictures, the layout is as wide as the window, not as the
 //! sheet, and what frames show stays as on screen. A print style sheet of a
 //! `<link>` that has not arrived by then is missed. A tab that shows a PDF file gives
-//! that file. A frame that another process shows stays white: this one must not have its
-//! pixels, so the browser would have to put the sheets together.
+//! that file. If other processes show frames of it, this one must not have their pixels: then
+//! it only keeps the sheets ([`Sheets`]) for the browser, which puts all together, see
+//! `lean_ipc::paper`.
 
 use std::time::Instant;
 
-use lean_paint::{encode_png, render, Color, Rect};
+use lean_ipc::far_frame::Place;
+use lean_ipc::paper::MAX_SHEETS as SHEETS;
+use lean_paint::{encode_png, render, Color, DisplayList, RasterAssets, Rect};
 use lean_style::MediaType;
 
 use super::{PageSession, Update};
 use crate::download::{Answer, Offer, Save};
 use crate::pdf;
 
-/// Most sheets of one file; a page that is longer is cut off.
-const SHEETS: usize = 40;
 /// Device pixels for a CSS pixel, and most of them across.
 const SCALE: f32 = 1.5;
 const MOST_ACROSS: f32 = 3000.0;
 /// Most bytes of all pictures.
-const MOST_BYTES: usize = 64 << 20;
+pub const MOST_BYTES: usize = 64 << 20;
+
+/// A page that has frames of other processes, as it is laid out for paper.
+pub struct Sheets {
+    /// The name for the file.
+    pub name: String,
+    /// Pixels for a CSS pixel.
+    pub scale: f32,
+    /// The sheets. A page that is longer than so many is cut off.
+    pub all: Vec<Sheet>,
+    /// Where these frames are.
+    pub places: Vec<Place>,
+}
+
+/// A sheet that is not painted yet.
+pub struct Sheet {
+    /// Where it begins on the page.
+    pub top: f32,
+    /// Width and height in pixels.
+    pub size: (u32, u32),
+    /// What is on it, with black where these frames are.
+    pub black: (DisplayList, RasterAssets),
+    /// The same with white there.
+    pub white: (DisplayList, RasterAssets),
+}
 
 impl PageSession<'_> {
     /// Sends the page to be saved as a PDF file. `touched` is when the user
@@ -39,14 +64,21 @@ impl PageSession<'_> {
             (v.cx.media, v.scroll)
         };
         self.change_media(MediaType::Print);
-        let file = self.sheets_as_pdf();
+        // What does not scroll is painted once, at the top of the page.
+        let places: Vec<Place> = self.far_frames().into_iter().map(|p| Place { fixed: false, ..p }).collect();
+        let is_whole = places.is_empty();
+        let (file, sheets) = if is_whole { (self.sheets_as_pdf(), None) } else { (None, self.sheets_with_holes()) };
         // Whatever came of it, the page is for the screen again.
         self.change_media(media);
         self.view.borrow_mut().scroll = scroll;
         self.call("printing('afterprint')");
-        let Some(file) = file else { return };
         let title = self.title().trim();
         let name = format!("{}.pdf", if title.is_empty() { "page" } else { title });
+        if let Some((scale, all)) = sheets {
+            self.sheets = Some(Box::new(Sheets { name, scale, all, places }));
+            return;
+        }
+        let Some(file) = file else { return };
         let answer = Answer::of(&name, "application/pdf", file, touched).made_in(&self.security);
         self.updates.push(Update::Save(Save::Take(Offer::from(answer))));
     }
@@ -63,11 +95,36 @@ impl PageSession<'_> {
         self.refresh_now();
     }
 
+    /// Width and height of a sheet in CSS pixels, and pixels for each of these.
+    fn sheet_size(&self) -> (f32, f32, f32) {
+        let width = self.view.borrow().viewport().width.max(1.0);
+        (width, (width * pdf::SHAPE).floor().max(1.0), SCALE.min(MOST_ACROSS / width))
+    }
+
+    /// What was printed last, if the browser has to put it together.
+    pub fn take_sheets(&mut self) -> Option<Box<Sheets>> {
+        self.sheets.take()
+    }
+
+    fn sheets_with_holes(&mut self) -> Option<(f32, Vec<Sheet>)> {
+        let (width, tall, scale) = self.sheet_size();
+        let all = self.paint(|layout, fonts, images| {
+            let sheet = |(top, height)| {
+                let list = |white: bool| {
+                    let mut list = layout.display_list(fonts, Rect::new(0.0, top, width, height));
+                    if white { self.nest_frames_on_white(&mut list) } else { self.nest_frames(&mut list) }
+                    let assets = RasterAssets::new(&list, fonts, images);
+                    (list, assets)
+                };
+                Sheet { top, size: (pixels(width, scale), pixels(height, scale)), black: list(false), white: list(true) }
+            };
+            layout.sheets(tall, SHEETS).into_iter().map(sheet).collect()
+        });
+        Some((scale, all?))
+    }
+
     fn sheets_as_pdf(&mut self) -> Option<Vec<u8>> {
-        let size = self.view.borrow().viewport();
-        let width = size.width.max(1.0);
-        let scale = SCALE.min(MOST_ACROSS / width);
-        let tall = (width * pdf::SHAPE).floor().max(1.0);
+        let (width, tall, scale) = self.sheet_size();
         let pictures = self.paint(|layout, fonts, images| -> Option<Vec<Vec<u8>>> {
             let (mut all, mut bytes) = (Vec::new(), 0usize);
             for (top, height) in layout.sheets(tall, SHEETS) {
@@ -75,10 +132,8 @@ impl PageSession<'_> {
                     break;
                 }
                 let mut list = layout.display_list(fonts, Rect::new(0.0, top, width, height));
-                // Nothing is there of frames in other processes, instead of a black box.
-                self.nest_frames_on_white(&mut list);
-                let px = |css: f32| (css * scale).ceil().clamp(1.0, 8192.0) as u32;
-                let picture = encode_png(&render(&list, images, fonts, px(width), px(height), scale, Color::WHITE).ok()?);
+                self.nest_frames(&mut list);
+                let picture = encode_png(&render(&list, images, fonts, pixels(width, scale), pixels(height, scale), scale, Color::WHITE).ok()?);
                 bytes = bytes.saturating_add(picture.len());
                 all.push(picture);
             }
@@ -86,4 +141,9 @@ impl PageSession<'_> {
         });
         pictures.flatten().and_then(|p| pdf::of_pictures(&p))
     }
+}
+
+/// The size of a sheet in pixels, along one side.
+fn pixels(css: f32, scale: f32) -> u32 {
+    (css * scale).ceil().clamp(1.0, 8192.0) as u32
 }

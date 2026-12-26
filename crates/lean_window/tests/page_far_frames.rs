@@ -215,7 +215,7 @@ fn a_far_frame_is_scaled_and_turned() {
     t.click(280.0, 60.0);
     t.titled("press 60,20");
     // The upper left quarter of it, as large as the whole.
-    t.colored((540, 90), 0xff_0000);
+    t.colored((500, 80), 0xff_0000);
     t.colored((540, 110), 0x00_00ff);
     t.click(370.0, 40.0);
     t.titled("press 10,20");
@@ -1069,4 +1069,70 @@ fn a_far_frame_stays_with_the_box_around_it() {
     t.colored((20, 220), 0xff_0000);
     t.click(120.0, 70.0);
     t.titled("click 20,20");
+}
+
+/// A far frame with one of a third site in it, and one that is out of sight.
+const PRINTED: Pages = &[
+    ("/", "", "<title>sheets</title><body style='background:#00f'><iframe src='FAR/red' width=300 height=200 style='margin:50px 0 0 20px'></iframe>
+        <iframe src='FAR/yellow' width=300 height=100 style='margin:1800px 0 200px 20px'></iframe>"),
+    ("/red", "", "<body style='background:#f00'><iframe src='THIRD/green' width=100 height=100 style='margin:50px'></iframe>"),
+    ("/green", "", "<body style='background:#0f0'>"),
+    ("/yellow", "", "<body style='background:#ff0'>"),
+];
+
+/// The pictures of a PDF file, one for each sheet, as pixels.
+fn sheets(pdf: &[u8]) -> Vec<lean_paint::Pixmap> {
+    let find = |from: usize, what: &[u8]| pdf[from..].windows(what.len()).position(|w| w == what).map(|at| from + at);
+    let number = |from: usize, what: &str| {
+        let at = find(from, what.as_bytes()).unwrap() + what.len();
+        pdf[at..].iter().take_while(|b| b.is_ascii_digit()).fold(0u32, |n, b| n * 10 + u32::from(b - b'0'))
+    };
+    let (mut all, mut at) = (Vec::new(), 0);
+    while let Some(image) = find(at, b"/Subtype /Image") {
+        let (width, height, length) = (number(image, "/Width "), number(image, "/Height "), number(image, "/Length ") as usize);
+        let from = find(image, b"stream\n").unwrap() + 7;
+        // What is in there is what a PNG file has.
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut chunk = |name: &[u8], data: &[u8]| {
+            png.extend((data.len() as u32).to_be_bytes());
+            let start = png.len();
+            png.extend([name, data].concat());
+            let sum = !png[start..].iter().fold(!0u32, |sum, b| (0..8).fold(sum ^ u32::from(*b), |s, _| (s >> 1) ^ (0xedb8_8320 & (s & 1).wrapping_neg())));
+            png.extend(sum.to_be_bytes());
+        };
+        let head = [&width.to_be_bytes()[..], &height.to_be_bytes(), &[8, 2, 0, 0, 0]].concat();
+        chunk(b"IHDR", &head);
+        chunk(b"IDAT", &pdf[from..from + length]);
+        chunk(b"IEND", &[]);
+        let images = lean_paint::ImageStore::new(0);
+        let id = images.add(png).unwrap();
+        let mut list = lean_paint::DisplayList::new();
+        list.image(id, lean_paint::Rect::new(0.0, 0.0, width as f32, height as f32), None, lean_paint::Sampling::Pixelated);
+        all.push(lean_paint::render(&list, &images, &lean_paint::FontContext::new(), width, height, 1.0, lean_paint::Color::WHITE).unwrap());
+        at = from + length;
+    }
+    all
+}
+
+#[test]
+fn far_frames_are_printed_with_the_page() {
+    let dir = std::env::temp_dir().join(format!("lean_window-far-print-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut t = Bench::with(PRINTED, Options { downloads: Some(dir.clone()), ..Options::default() });
+    t.colored((30, 60), 0xff_0000);
+    t.key("cmd+p");
+    let path = dir.join("sheets.pdf");
+    t.until("the file", |t| path.is_file() && t.b.downloads().running() == 0);
+    let sheets = sheets(&std::fs::read(&path).unwrap());
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(sheets.len() >= 3);
+    // One and a half pixels for each of the page, and hardly any at the edges is mixed.
+    let count = |color: [u8; 3]| sheets.iter().flat_map(|s| s.data().chunks(4)).filter(|p| p[..3] == color).count() as f32 / 2.25;
+    for (color, area) in [([255, 0, 0], 300.0 * 200.0 - 100.0 * 100.0), ([0, 255, 0], 100.0 * 100.0), ([255, 255, 0], 300.0 * 100.0)] {
+        let is = count(color);
+        assert!((is / area - 1.0f32).abs() < 0.05, "{color:?}: {is} instead of {area}");
+    }
+    // The page goes on, and so do its frames.
+    assert_eq!(t.eval("document.title"), "sheets");
+    t.colored((30, 60), 0xff_0000);
 }

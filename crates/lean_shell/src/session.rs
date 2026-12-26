@@ -36,6 +36,7 @@ mod frames;
 mod freeze;
 mod glide;
 mod print;
+pub use print::{Sheet, Sheets, MOST_BYTES as MOST_SHEET_BYTES};
 mod icon;
 mod hit;
 mod input;
@@ -1226,6 +1227,8 @@ pub struct PageSession<'a> {
     frost: freeze::Frost,
     settled_pool: bool,
     updates: Vec<Update>,
+    /// What was printed and waits for the browser.
+    sheets: Option<Box<Sheets>>,
     input: input::Input,
     /// For resetting forms.
     defaults: Vec<(NodeId, Defaults)>,
@@ -1433,6 +1436,7 @@ impl<'a> PageSession<'a> {
             frost: freeze::Frost::default(),
             settled_pool: false,
             updates: Vec::new(),
+            sheets: None,
             input: input::Input::default(),
             defaults: Vec::new(),
             listens: Listens::default(),
