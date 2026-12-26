@@ -29,7 +29,7 @@ use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 16;
+pub const BUILD: u64 = 18;
 /// Longest piece of a document.
 pub const MAX_DATA: usize = 64 << 10;
 /// Longest document.
@@ -210,6 +210,10 @@ impl Message for Down {
         }
     }
 
+    fn is_secret(&self) -> bool {
+        matches!(self, Down::Act(Act::Fill { .. }))
+    }
+
     fn write(&self, to: &mut Writer) {
         match self {
             Down::Open(o) => {
@@ -387,6 +391,10 @@ impl Message for Up {
             Up::Speaker(_) => SPEAKER,
             Up::Far(word) => if word.is_bulk() { FAR_BULK } else { FAR },
         }
+    }
+
+    fn is_secret(&self) -> bool {
+        matches!(self, Up::Tell(Tell::Login { .. }))
     }
 
     fn write(&self, to: &mut Writer) {

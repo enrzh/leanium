@@ -1,8 +1,9 @@
 //! Input and what a page wants, between the types of the engine and those of
 //! the messages to a page process. Both processes use this.
 
-use lean_ipc::act::{Act, Key as WireKey, Tell, MAX_PASTE, MAX_TITLE, MAX_URL};
+use lean_ipc::act::{Act, Field, Key as WireKey, Tell, MAX_PASTE, MAX_TITLE, MAX_URL};
 use lean_ipc::frame_want::{FIRST, UNKNOWN};
+use lean_ipc::secret::{MAX_NAME, MAX_PASSWORD};
 use lean_shell::session::{Command, Cursor, Key, Listens, Mods, MouseKind, Navigation, Update};
 
 /// The number by which the browser knows the document that leads somewhere.
@@ -83,6 +84,9 @@ pub fn act(command: &Command) -> Option<Act> {
         Command::Leave => Act::Leave,
         Command::Travel { url, state } => Act::Travel { url: url.clone(), state: *state },
         Command::Fragment(fragment) => Act::Fragment(fragment.clone()),
+        Command::Fill { field, name, password } if name.len() <= MAX_NAME && password.expose().len() <= MAX_PASSWORD => {
+            Act::Fill { field: *field, name: name.clone(), password: password.clone() }
+        }
         _ => return None,
     })
 }
@@ -116,6 +120,7 @@ pub fn command(act: Act) -> Command {
         Act::Leave => Command::Leave,
         Act::Travel { url, state } => Command::Travel { url, state },
         Act::Fragment(fragment) => Command::Fragment(fragment),
+        Act::Fill { field, name, password } => Command::Fill { field, name, password },
     }
 }
 
@@ -148,6 +153,13 @@ pub fn tell(update: Update) -> Option<Tell> {
         Update::Evaluated(result) => Tell::Evaluated(result),
         Update::Contains(yes) => Tell::Contains(yes),
         Update::Leave(yes) => Tell::Leave(yes),
+        // Whose they are the browser knows itself.
+        Update::Login(l) if l.name.len() <= MAX_NAME && l.password.expose().len() <= MAX_PASSWORD => {
+            Tell::Login { name: l.name, password: l.password }
+        }
+        Update::LoginField(field) => Tell::LoginField(field.map(|f| {
+            Field { number: f.number, area: [f.rect.x, f.rect.y, f.rect.width, f.rect.height], fixed: f.fixed }
+        })),
         // Files are not to be saved or sent from here.
         Update::Navigate { to, new_tab, replace } => {
             if to.download.is_some() || to.url.len() > MAX_URL {

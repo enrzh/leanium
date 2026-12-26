@@ -16,6 +16,7 @@
 //! - [`scene`]: what a page looks like, and its tiles.
 //! - [`still`]: the first messages of a page process.
 //! - [`act`]: input on its way to a page, and what the page wants.
+//! - [`secret`]: passwords, which are wiped after use.
 //! - [`favor`]: what a page asks of the user, and the files it gets.
 //! - [`want`]: what a page without a network asks the browser for.
 //! - [`socket`]: its WebSockets.
@@ -44,6 +45,7 @@ pub mod helper;
 pub mod link;
 pub mod media;
 pub mod scene;
+pub mod secret;
 pub mod socket;
 pub mod still;
 pub mod table;

@@ -62,6 +62,7 @@ mod surface;
 mod thread_clock;
 pub mod video;
 mod watch;
+mod who;
 pub use alone::{start_alone, Process};
 pub use crash::{close_inherited, current_job, keep_crashes_quiet, same_job, tell_crashes, Crash, Job, CRASH_RECORD, KEY};
 #[cfg(target_os = "macos")]
@@ -80,6 +81,7 @@ pub use pressure::{OsPressure, OsPressureConfig, PressureLevel};
 pub use surface::WindowSurface;
 pub use thread_clock::ThreadClock;
 pub use watch::PressureWatch;
+pub use who::authenticate;
 
 #[cfg(feature = "mimalloc")]
 pub use mimalloc::MiMalloc;

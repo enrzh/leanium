@@ -1,0 +1,268 @@
+//! Logins: a name and a password that the user has sent somewhere, and the field that
+//! saved ones could go into. What is saved, and whether to ask, is up to the browser; the
+//! page, and this session, never learn whether there is anything.
+//!
+//! Only the document of a tab takes part, none in a frame.
+
+use lean_ipc::secret::{Secret, MAX_NAME, MAX_PASSWORD};
+
+use super::*;
+
+/// So long after the user has sent a form by script its field may still go away.
+const WAITS: Duration = Duration::from_secs(60);
+/// Fields that are looked at if they belong to no form.
+const MOST_FIELDS: usize = 200;
+
+/// A name and a password that were sent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Login {
+    /// The origin of the document, `null` if it has none.
+    pub origin: String,
+    /// The name, which may be empty.
+    pub name: String,
+    /// The password.
+    pub password: Secret,
+}
+
+/// The field of a login form that the user is in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoginField {
+    /// The origin of the document, `null` if it has none.
+    pub origin: String,
+    /// Another one each time the user comes to such a field.
+    pub number: u32,
+    /// Where it is: on the page, or in the viewport.
+    pub rect: Rect,
+    /// It does not scroll with the page.
+    pub fixed: bool,
+}
+
+#[derive(Default)]
+pub(in crate::session) struct Logins {
+    /// The field that was looked at last, and whether it is one of a login form.
+    looked: Option<NodeId>,
+    fits: bool,
+    number: u32,
+    told: Option<LoginField>,
+    /// The field for a password that the user has typed into, or had filled.
+    typed: Option<NodeId>,
+    /// What was in the form when the user has sent it, or seemed to. If the field goes
+    /// away, that was it.
+    sent: Option<(NodeId, Login, Instant)>,
+}
+
+/// Whether `autocomplete` has a word that is meant.
+fn is_for(d: &Document, node: NodeId, meant: impl Fn(&str) -> bool) -> bool {
+    d.attr_by_name(node, "autocomplete").is_some_and(|v| v.split_ascii_whitespace().any(|w| meant(&w.to_ascii_lowercase())))
+}
+
+fn is_new(d: &Document, node: NodeId) -> bool {
+    is_for(d, node, |w| w == "new-password")
+}
+
+/// It is for a number of a card or a code, which looks like a password.
+fn is_other(d: &Document, node: NodeId) -> bool {
+    is_for(d, node, |w| w == "one-time-code" || w.starts_with("cc-"))
+}
+
+fn is_password(d: &Document, node: NodeId) -> bool {
+    forms::text_kind(d, node) == Some(TextKind::Password) && !is_other(d, node)
+}
+
+fn is_name(d: &Document, node: NodeId) -> bool {
+    matches!(forms::input_type(d, node).as_deref(), Some("text" | "email" | "tel")) && !is_other(d, node)
+}
+
+fn is_writable(d: &Document, node: NodeId) -> bool {
+    d.attr_by_name(node, "readonly").is_none() && !forms::is_disabled(d, node)
+}
+
+/// The fields that belong together with this one, in document order.
+fn fields(d: &Document, node: NodeId) -> Vec<NodeId> {
+    match forms::form_of(d, node) {
+        Some(form) => forms::controls(d, form),
+        None => {
+            let all = d.descendants(forms::tree_of(d, node)).filter(|&n| forms::input_type(d, n).is_some());
+            all.filter(|&n| forms::form_of(d, n).is_none()).take(MOST_FIELDS).collect()
+        }
+    }
+}
+
+/// The field for the name that goes with a password: before it, and the one that says so
+/// if any does.
+fn name_for(d: &Document, all: &[NodeId], password: NodeId) -> Option<NodeId> {
+    let before = all.iter().take_while(|n| **n != password).copied();
+    let names: Vec<NodeId> = before.filter(|&n| is_name(d, n)).collect();
+    let says = |word: &'static str| names.iter().rfind(|&&n| is_for(d, n, |w| w == word)).copied();
+    says("username").or_else(|| says("email")).or_else(|| names.last().copied())
+}
+
+/// The fields for name and password if a saved login can go into this one.
+fn login_of(d: &Document, node: NodeId) -> Option<(Option<NodeId>, NodeId)> {
+    let fits = |n: NodeId| is_password(d, n) && !is_new(d, n) && is_writable(d, n);
+    let all = fields(d, node);
+    let password = if fits(node) { node } else { all.iter().copied().find(|&n| fits(n))? };
+    let name = name_for(d, &all, password);
+    (node == password || name == Some(node)).then_some((name, password))
+}
+
+/// The field with the password that the user has with this site from now on: in a form to
+/// change it that is the new one.
+fn sent_in(d: &Document, all: &[NodeId]) -> Option<NodeId> {
+    let given = |n: &NodeId| is_password(d, *n) && !forms::value(d, *n).is_empty();
+    let new = all.iter().find(|n| given(n) && is_new(d, **n));
+    new.or_else(|| all.iter().rfind(|n| given(n))).copied()
+}
+
+impl PageSession<'_> {
+    /// What is in the form of a field.
+    fn login_in(&self, all: &[NodeId]) -> Option<Login> {
+        let origin = self.security.origin().to_string();
+        self.engine.doc(|d| {
+            let field = sent_in(d, all)?;
+            let password = Secret::new(d.attr(field, a::VALUE)?);
+            let name = name_for(d, all, all.iter().copied().find(|&n| is_password(d, n))?);
+            let name = name.map(|n| forms::value(d, n).trim().to_owned()).unwrap_or_default();
+            let short = name.len() <= MAX_NAME && password.expose().len() <= MAX_PASSWORD;
+            short.then_some(Login { origin, name, password })
+        })
+    }
+
+    /// The user has changed the text of a field.
+    pub(super) fn login_typed(&mut self, field: NodeId, kind: TextKind) {
+        if kind == TextKind::Password {
+            // What was sent before was not taken.
+            self.input.logins.sent = None;
+            self.input.logins.typed = Some(field);
+        }
+    }
+
+    /// A form is sent.
+    pub(super) fn login_sent(&mut self, form: NodeId) {
+        if self.is_framed() {
+            return;
+        }
+        let all = self.engine.doc(|d| forms::controls(d, form));
+        if let Some(login) = self.login_in(&all) {
+            (self.input.logins.sent, self.input.logins.typed) = (None, None);
+            self.updates.push(Update::Login(login));
+        }
+    }
+
+    /// Before the page gets a command: Enter, or a click on a button, may be what sends a
+    /// login by script, which can empty the fields right away.
+    pub(in crate::session) fn before_login(&mut self, command: &Command, now: Instant) {
+        let Some(field) = self.input.logins.typed.filter(|_| !self.is_framed()) else { return };
+        let sends = match command {
+            Command::Key { key: Key::Enter, down: true, .. } => self.input.focus.is_some(),
+            Command::Mouse { kind: MouseKind::Up(0), point, .. } => self.hit(*point).is_some_and(|h| {
+                let is_button = |d: &Document, n: NodeId| {
+                    d.tag(n) == Some(a::BUTTON)
+                        || matches!(forms::input_type(d, n).as_deref(), Some("submit" | "button" | "image"))
+                        || d.attr_by_name(n, "role").is_some_and(|r| r.eq_ignore_ascii_case("button"))
+                };
+                self.engine.doc(|d| std::iter::once(h.node).chain(around(d, h.node)).any(|n| is_button(d, n)))
+            }),
+            _ => false,
+        };
+        if !sends {
+            return;
+        }
+        if !self.engine.doc(|d| d.is_alive(field) && connected(d, field)) {
+            self.input.logins.typed = None;
+            return;
+        }
+        let all = self.engine.doc(|d| fields(d, field));
+        self.input.logins.sent = self.login_in(&all).map(|login| (field, login, now));
+    }
+
+    /// Before the browser gets the updates: tells it of a login whose field is gone, and
+    /// where the user is.
+    pub(in crate::session) fn follow_logins(&mut self) {
+        if self.is_framed() {
+            return;
+        }
+        if self.frozen || self.is_gone() {
+            self.input.logins.sent = None;
+            return;
+        }
+        if let Some((field, at)) = self.input.logins.sent.as_ref().map(|s| (s.0, s.2)) {
+            let late = at.elapsed() > WAITS;
+            if late || self.leaves() || self.is_away(field) {
+                self.input.logins.typed = None;
+                let sent = self.input.logins.sent.take().filter(|_| !late);
+                self.updates.extend(sent.map(|s| Update::Login(s.1)));
+            }
+        }
+        let field = self.login_field();
+        if field != self.input.logins.told {
+            self.input.logins.told.clone_from(&field);
+            self.updates.push(Update::LoginField(field));
+        }
+    }
+
+    /// Whether script leads the tab elsewhere right now.
+    fn leaves(&self) -> bool {
+        self.updates.iter().any(|u| matches!(u, Update::Navigate { new_tab: false, .. } | Update::Reload(_)))
+    }
+
+    /// Whether a field is not to be seen any more.
+    fn is_away(&self, field: NodeId) -> bool {
+        let v = self.view.borrow();
+        self.engine.doc(|d| {
+            // Without styles nobody knows.
+            !d.is_alive(field) || !connected(d, field) || v.styles.as_ref().is_some_and(|s| !displayed(d, s, field))
+        })
+    }
+
+    /// The field of a login form that has the keyboard.
+    fn login_field(&mut self) -> Option<LoginField> {
+        let focus = self.input.edit.as_ref().filter(|e| e.kind != TextKind::Area).map(|e| e.node);
+        let l = &mut self.input.logins;
+        if focus != l.looked {
+            l.looked = focus;
+            // The whole form is only looked at once.
+            l.fits = focus.is_some_and(|n| self.engine.doc(|d| login_of(d, n)).is_some());
+            l.number = l.number.wrapping_add(u32::from(l.fits));
+        }
+        let (field, number) = (focus.filter(|_| l.fits)?, l.number);
+        let (rect, fixed) = self.rect_of(field)?;
+        Some(LoginField { origin: self.security.origin().to_string(), number, rect, fixed })
+    }
+
+    /// The user has released a login for the field with this number. It is for that field
+    /// only, once, and only while the user is still there.
+    pub(in crate::session) fn fill_login(&mut self, number: u32, name: &str, password: &Secret) {
+        let l = &mut self.input.logins;
+        let focus = self.input.edit.as_ref().map(|e| e.node);
+        if !l.fits || l.number != number || focus.is_none() || focus != l.looked {
+            return;
+        }
+        l.fits = false;
+        let Some((user, field)) = focus.and_then(|n| self.engine.doc(|d| login_of(d, n))) else { return };
+        if let Some(user) = user.filter(|&n| !name.is_empty() && self.engine.doc(|d| is_writable(d, n))) {
+            self.put_in(user, name);
+        }
+        // Script has heard of the name and may have changed the form.
+        if self.engine.doc(|d| d.is_alive(field) && connected(d, field) && is_password(d, field) && !is_new(d, field)) {
+            self.put_in(field, password.expose());
+            (self.input.logins.sent, self.input.logins.typed) = (None, Some(field));
+        }
+    }
+
+    /// Changes the text of a field, for which script gets the events of typing.
+    fn put_in(&mut self, node: NodeId, text: &str) {
+        self.remember(node);
+        self.set_attr(node, "value", Some(text));
+        let edited = self.input.edit.as_ref().is_some_and(|e| e.node == node);
+        self.sync_edit();
+        self.fire(node, "input", EventData::Input { input_type: "insertReplacementText".into(), data: None, is_composing: false });
+        if edited {
+            self.sync_edit();
+            self.report_change();
+        } else {
+            self.fire_plain(node, "change", true);
+            self.judge(&[node]);
+        }
+    }
+}

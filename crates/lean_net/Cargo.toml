@@ -28,6 +28,10 @@ lean_mem = { path = "../lean_mem" }
 crc32fast = "1.5" # MIT OR Apache-2.0
 # Optional profile encryption (Profile::open_with_key): RustCrypto AEAD, MIT OR Apache-2.0.
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc", "getrandom"] }
+# The key for saved passwords is derived from that of the profile (HKDF), and what is opened with it is wiped after use.
+# Both are in the tree already, through rustls and chacha20poly1305.
+ring = "0.17" # Apache-2.0 AND ISC
+zeroize = "1" # MIT OR Apache-2.0
 
 # HTTP/3 (feature `http3`, see src/h3conn.rs): MIT or Apache-2.0. `quinn` without its defaults (platform verifier, token
 # bloom filter, `log` bridge).

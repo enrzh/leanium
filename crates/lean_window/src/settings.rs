@@ -6,6 +6,7 @@ use lean_shell::session::Navigation;
 
 use crate::bookmarks::{self, Bookmarks};
 use crate::pages::{data_url, escape, STYLE};
+use crate::passwords::Passwords;
 use crate::recover::Saved;
 use crate::zoom::Zooms;
 
@@ -65,13 +66,22 @@ pub(crate) struct Store {
     pub settings: Settings,
     pub bookmarks: Bookmarks,
     pub zooms: Zooms,
+    pub passwords: Passwords,
+    /// The system can ask who the user is, so that passwords can be copied.
+    pub can_copy: bool,
 }
 
 impl Store {
     pub fn load(profile: &Profile) -> Store {
         let settings = profile.read_own("settings", MAX_FILE).map(|b| Settings::parse(&b));
         let marks = profile.read_own("bookmarks", bookmarks::MAX_FILE).map(|b| Bookmarks::parse(&b));
-        Store { settings: settings.unwrap_or_default(), bookmarks: marks.unwrap_or_default(), zooms: Zooms::load(profile) }
+        Store {
+            settings: settings.unwrap_or_default(),
+            bookmarks: marks.unwrap_or_default(),
+            zooms: Zooms::load(profile),
+            passwords: Passwords::load(profile),
+            can_copy: false,
+        }
     }
 
     /// False if nothing is kept beyond this window.
@@ -132,10 +142,43 @@ impl Store {
              <form method=get action=\"{FORM}\">{}{}\
              <p><input type=hidden name=restore-tabs value=off>\
              <label><input type=checkbox name=restore-tabs value=on{on}> Open the last tabs again</label></p>\
-             <p><button>Save</button></p></form></main>",
+             <p><button>Save</button></p></form>{}</main>",
             field("Search engine", "search", s.search.as_deref(), "default; else https://host/?q=%s"),
             field("Start page", "start-page", s.start_page.as_deref(), "new tab"),
+            self.password_list(),
         ))
+    }
+
+    /// The saved logins, without a password: the page only has their numbers.
+    fn password_list(&self) -> String {
+        let p = &self.passwords;
+        if !p.is_usable() {
+            return "<h2>Passwords</h2><p>This window keeps none.</p>".into();
+        }
+        let button = |key: &str, value: &str, label: &str| {
+            format!("<form method=get action=\"{FORM}\" style=\"display:inline\"><input type=hidden name={key} value=\"{}\"><button>{label}</button></form>", escape(value))
+        };
+        let mut out = String::from("<h2>Passwords</h2>");
+        if p.is_broken() {
+            out.push_str("<p>The saved passwords cannot be read. None are saved or offered until they are deleted.</p>");
+        } else if p.all().is_empty() {
+            out.push_str("<p>None are saved.</p>");
+        }
+        for e in p.all() {
+            let id = e.id.to_string();
+            let copy = if self.can_copy { button("copy-password", &id, "Copy password") } else { String::new() };
+            let name = if e.name.is_empty() { "(no name)" } else { e.name.as_str() };
+            out.push_str(&format!("<p><b>{}</b> <bdi>{}</bdi> {copy} {}</p>", escape(&e.origin), escape(name), button("delete-password", &id, "Delete")));
+        }
+        for n in p.never() {
+            out.push_str(&format!("<p><b>{}</b> never saved {}</p>", escape(n), button("ask-again", n, "Ask again")));
+        }
+        if p.is_broken() || !p.all().is_empty() || !p.never().is_empty() {
+            out.push_str(&format!(
+                "<form method=get action=\"{FORM}\"><p><label><input type=checkbox name=clear-passwords value=yes> All passwords and this list</label> <button>Delete all</button></p></form>"
+            ));
+        }
+        out
     }
 }
 

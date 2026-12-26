@@ -65,7 +65,7 @@ pub(super) struct State {
 }
 
 /// The start of a text in one line, without what could make it look like another one.
-fn brief(text: &str) -> String {
+pub(super) fn brief(text: &str) -> String {
     let odd = |c: char| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
     let clean: String = text.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).filter(|c| !odd(*c)).collect();
     let mut words = String::new();

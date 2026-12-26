@@ -64,6 +64,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, Document, NodeId};
+use lean_ipc::secret::Secret;
 use lean_js::{Activity, BroadcastGroup, DomView, InterruptHandle, Listening, MutationRecord, Mutations, PerformanceRecord, ScrollAlign, Waker};
 use lean_layout::{Change, LayoutResult};
 use lean_mem::MemoryPressure;
@@ -77,7 +78,7 @@ pub use files::PickedFile;
 pub use handed::read_handed_through;
 pub use forms::FormBody;
 pub use freeze::{FormValue, Hold};
-pub use input::{Menu, MouseKind, Overlay, Popup};
+pub use input::{Login, LoginField, Menu, MouseKind, Overlay, Popup};
 pub use keys::{Key, Mods};
 pub use layers::{Moved, Piece};
 pub use find::Found;
@@ -380,6 +381,15 @@ pub enum Command {
     Leave,
     /// Asks whether the visible text contains this: [`Update::Contains`].
     Contains(String),
+    /// The user has released a saved login for [`Update::LoginField`].
+    Fill {
+        /// The number of the field.
+        field: u32,
+        /// The name.
+        name: String,
+        /// The password.
+        password: Secret,
+    },
 }
 
 /// What the page wants from the browser around it, or tells it.
@@ -478,6 +488,10 @@ pub enum Update {
     Contains(bool),
     /// The answer to [`Command::Leave`]: whether the page may be left.
     Leave(bool),
+    /// The user has sent a name and a password.
+    Login(Login),
+    /// The user is in a field of a login form, it has moved, or that is over.
+    LoginField(Option<LoginField>),
 }
 
 /// Input that a page listens to.
@@ -2102,6 +2116,7 @@ impl<'a> PageSession<'a> {
 
     /// Takes what the page wants from the browser.
     pub fn take_updates(&mut self) -> Vec<Update> {
+        self.follow_logins();
         std::mem::take(&mut self.updates)
     }
 
@@ -2244,6 +2259,7 @@ impl<'a> PageSession<'a> {
             self.used = true;
             self.touch(now);
         }
+        self.before_login(&command, now);
         match command {
             Command::ReduceMotion(_) | Command::Covered(_) | Command::DarkMode(_) => {}
             Command::Mouse { kind, point, mods } => self.mouse(kind, point, mods, now),
@@ -2288,6 +2304,7 @@ impl<'a> PageSession<'a> {
                 self.updates.push(Update::Contains(all.contains(&text)));
             }
             Command::Print => self.print(Some(now)),
+            Command::Fill { field, name, password } => self.fill_login(field, &name, &password),
             Command::Leave => {
                 let stays = self.asks_to_stay();
                 self.updates.push(Update::Leave(!stays));

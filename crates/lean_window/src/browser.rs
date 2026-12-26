@@ -15,7 +15,7 @@ use lean_mem::{MemoryAccount, MemoryPressure, PageVec};
 use lean_net::{AddressSpace, CacheMode, ClearWhat, Client, ClientConfig, Profile, ProfileMode};
 use lean_paint::{Point, Rect};
 use lean_shell::bars::{Bar, Bars, Scrolled};
-use lean_shell::session::{Command, Cursor, Found, FullscreenAnswer, FullscreenAsk, FullscreenName, Listens, MouseKind, Navigation, Overlay, Popup, SessionOptions, Update};
+use lean_shell::session::{Command, Cursor, Found, FullscreenAnswer, FullscreenAsk, FullscreenName, Listens, LoginField, MouseKind, Navigation, Overlay, Popup, SessionOptions, Update};
 use lean_shell::download::Save;
 use lean_shell::security::Initiator;
 use lean_shell::{parse_input_url, TabStorage, Viewport};
@@ -46,9 +46,12 @@ use crate::ui::{self, Toolbar, Zone};
 use crate::urlbar::{interpret, written, LineEdit, Motion};
 use crate::zoom::Way;
 
+pub use passwords::{Answer, Authenticator};
+
 mod dialogs;
 mod leave;
 mod menu;
+mod passwords;
 mod zoom;
 
 /// After this long without movement, tiles outside the view are dropped.
@@ -148,6 +151,9 @@ pub struct Options {
     pub downloads: Option<PathBuf>,
     /// Asks the user for files that a form is to send.
     pub chooser: Option<Chooser>,
+    /// Makes sure that it is the user who wants to copy a saved password. Without it none can
+    /// be copied.
+    pub authenticator: Option<Authenticator>,
     /// Contact this machine only, for measurements.
     pub local_only: bool,
     /// A process of its own for each page of `http` and `https`, fenced in. An
@@ -181,6 +187,7 @@ impl Default for Options {
             profile: None,
             downloads: None,
             chooser: None,
+            authenticator: None,
             local_only: false,
             page_processes: false,
             page_program: None,
@@ -215,6 +222,8 @@ struct Live {
     link: Option<String>,
     overlay: Overlay,
     popup: Option<Popup>,
+    /// The keyboard is in this field of a login form.
+    login: Option<LoginField>,
     /// The script waits for an answer to this.
     dialog: Option<Box<dialogs::Asked>>,
     /// The entry of the list that Enter chooses, and the first one in sight.
@@ -321,6 +330,8 @@ struct Tab {
     released: bool,
     /// It need not be asked again while the window is being closed.
     agreed: bool,
+    /// Whether to save the password that was sent here.
+    question: Option<passwords::Question>,
 }
 
 impl Tab {
@@ -718,6 +729,7 @@ pub struct Browser {
     user: user::State,
     /// The context menu.
     menu: menu::State,
+    passwords: passwords::State,
     /// Has the tabs come back after a crash.
     keeper: Option<Keeper>,
     options: Options,
@@ -863,7 +875,7 @@ impl Browser {
     pub fn new(mut options: Options, size: (u32, u32), scale: f32, waker: Waker) -> Browser {
         let profile = options.profile.clone().unwrap_or_else(Profile::ephemeral);
         let cookies = profile.cookie_jar();
-        let store = Store::load(&profile);
+        let store = Store { can_copy: options.authenticator.is_some(), ..Store::load(&profile) };
         if let Some(search) = store.settings.search.as_ref().filter(|_| !options.search_given) {
             options.search_url.clone_from(search);
         }
@@ -909,6 +921,7 @@ impl Browser {
         let mut b = Browser {
             user: user::State::default(),
             menu: menu::State::default(),
+            passwords: passwords::State::default(),
             keeper,
             choosing: None,
             full: None,
@@ -1142,6 +1155,7 @@ impl Browser {
             self.keeper.as_ref().and_then(Keeper::wake_at),
             self.user.notice().map(|n| n.1),
             self.leave_at(),
+            self.passwords_at(),
         ]
         .into_iter()
         .flatten()
@@ -1330,7 +1344,7 @@ impl Browser {
     /// The shape of the pointer.
     pub fn cursor(&self) -> Cursor {
         match self.hover {
-            Some(Zone::UrlBar) => Cursor::Text,
+            Some(Zone::UrlBar) if self.password_question().is_none() => Cursor::Text,
             Some(_) => Cursor::Default,
             None => self.shown().and_then(|s| s.live.cursor).unwrap_or(Cursor::Default),
         }
@@ -1994,6 +2008,7 @@ impl Browser {
             }
         }
         self.tend_menu();
+        self.tend_passwords(now);
         if self.downloads.has_news() {
             self.listing &= !self.downloads.is_empty();
             self.toolbar_dirty = true;
@@ -2295,6 +2310,8 @@ impl Browser {
                 live.popup = p;
                 self.show_update(active);
             }
+            Update::LoginField(field) => live.login = field,
+            Update::Login(login) if !from_loading => self.heed_login(index, login, now),
             Update::Menu(what) => {
                 if let Some(page) = t.shown.as_ref().filter(|_| active && !from_loading).map(|s| s.page.id) {
                     self.open_menu(page, *what, now);
@@ -2751,6 +2768,7 @@ impl Browser {
         if self.point_at_menu() {
             return;
         }
+        self.point_at_offer();
         if self.selecting {
             let at = self.toolbar.offset_at(&self.edit, x);
             self.edit.place(at, true);
@@ -2963,6 +2981,9 @@ impl Browser {
         }
         if let Some(row) = self.on_suggestion() {
             self.open_suggestion(row, now);
+            return true;
+        }
+        if self.press_question(now) || self.press_offer(now) {
             return true;
         }
         let zone = self.zone_at(x, y);
@@ -3210,7 +3231,7 @@ impl Browser {
             // The release may have gone elsewhere.
             self.down.retain(|d| d.1 != *key);
         }
-        if self.menu_key(key, mods, now) {
+        if self.menu_key(key, mods, now) || self.offer_key(key, mods, again) {
             return true;
         }
         // The page does not see this one, so it cannot keep the user in.
@@ -3649,6 +3670,7 @@ impl Browser {
             let can = |d| history.is_some_and(|(at, h)| h.offset(at, d).is_some());
             let (back, forward) = (can(-1), can(1));
             let full = self.fullscreen().cloned();
+            let asks = self.question_state();
             let state = ui::State {
                 tabs: &titles,
                 icons: &icons,
@@ -3663,6 +3685,7 @@ impl Browser {
                 downloads: !self.downloads.is_empty(),
                 full: full.as_ref(),
                 zoom: self.zoom_notice(),
+                asks: asks.as_ref(),
             };
             self.toolbar.draw(&state, w, self.scale);
         }
@@ -3700,6 +3723,7 @@ impl Browser {
                 above.push(Above::new((px(r.x), px(r.y)), pixels, size.0));
             }
         }
+        above.extend(self.offer_picture());
         above.extend(self.dialog_picture());
         above.extend(self.menu_picture());
         above.extend(self.suggestions());
@@ -3775,6 +3799,7 @@ impl Browser {
             && self.asked().is_none()
             && self.popup_rect().is_none()
             && !self.has_menu()
+            && !self.passwords.has_offer()
             && !self.toolbar_dirty
             && gpu.has_toolbar()
             && !self.loading()

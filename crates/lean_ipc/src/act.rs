@@ -6,6 +6,8 @@
 //! page did nothing with that", it takes the key or the distance from its own
 //! list, not from the page.
 
+use crate::favor::{area_in, area_out, Area};
+use crate::secret::{Secret, MAX_NAME, MAX_PASSWORD};
 use crate::wire::{Fault, Reader, Writer};
 
 /// Longest address.
@@ -62,6 +64,9 @@ pub enum Act {
     Travel { url: String, state: u32 },
     /// Follow a fragment of the current address.
     Fragment(String),
+    /// The user has released this name and password for the field with this number,
+    /// see [`Tell::LoginField`].
+    Fill { field: u32, name: String, password: Secret },
 }
 
 /// What a page wants, or says.
@@ -120,6 +125,22 @@ pub enum Tell {
         /// The document of all this, see [`crate::frame_want`].
         by: u32,
     },
+    /// A name and a password were sent somewhere. For which site is not for the page
+    /// to say.
+    Login { name: String, password: Secret },
+    /// The user is in a field of a login form, or not any more. The number names it.
+    LoginField(Option<Field>),
+}
+
+/// A field that a saved login could go into.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Field {
+    /// Its number, another one each time the user comes to such a field.
+    pub number: u32,
+    /// Where it is, on the page or, if `fixed`, in the window (CSS px).
+    pub area: Area,
+    /// It does not scroll.
+    pub fixed: bool,
 }
 
 fn cut(text: &str, max: usize) -> &str {
@@ -128,6 +149,10 @@ fn cut(text: &str, max: usize) -> &str {
 
 fn text(from: &mut Reader<'_>, max: usize) -> Result<String, Fault> {
     from.text(max, "text").map(str::to_owned)
+}
+
+fn secret(from: &mut Reader<'_>) -> Result<Secret, Fault> {
+    from.text(MAX_PASSWORD, "password").map(Secret::new)
 }
 
 fn point(to: &mut Writer, p: (f32, f32)) {
@@ -213,6 +238,13 @@ impl Act {
                 to.u8(13);
                 to.text(cut(fragment, MAX_URL));
             }
+            // Those that are too long are not sent; see `lean_window::hand`.
+            Act::Fill { field, name, password } => {
+                to.u8(14);
+                to.u32(*field);
+                to.text(name);
+                to.text(password.expose());
+            }
         }
     }
 
@@ -240,6 +272,7 @@ impl Act {
             11 => Act::Leave,
             12 => Act::Travel { url: text(from, MAX_URL)?, state: from.u32()? },
             13 => Act::Fragment(text(from, MAX_URL)?),
+            14 => Act::Fill { field: from.u32()?, name: text(from, MAX_NAME)?, password: secret(from)? },
             _ => return Err(Fault::Value("act")),
         })
     }
@@ -323,6 +356,19 @@ impl Tell {
                 to.option(*field, Writer::bool);
                 to.u32(*by);
             }
+            Tell::Login { name, password } => {
+                to.u8(15);
+                to.text(name);
+                to.text(password.expose());
+            }
+            Tell::LoginField(field) => {
+                to.u8(16);
+                to.option(field.as_ref(), |to, f| {
+                    to.u32(f.number);
+                    area_out(to, &f.area);
+                    to.bool(f.fixed);
+                });
+            }
         }
     }
 
@@ -364,6 +410,8 @@ impl Tell {
                 field: from.option(Reader::bool)?,
                 by: from.u32()?,
             },
+            15 => Tell::Login { name: text(from, MAX_NAME)?, password: secret(from)? },
+            16 => Tell::LoginField(from.option(|from| Ok(Field { number: from.u32()?, area: area_in(from)?, fixed: from.bool()? }))?),
             _ => return Err(Fault::Value("what a page tells")),
         })
     }
