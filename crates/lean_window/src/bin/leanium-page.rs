@@ -43,6 +43,7 @@ use lean_window::far_page::{cover, Rooms};
 use lean_window::favors::{self, File, Outgoing, Reads};
 use lean_window::hand;
 use lean_window::pads::Pads;
+use lean_window::repeat::Repeats;
 use lean_window::resting::Resting;
 use lean_window::scene::{row_area, Geometry};
 use lean_window::outbox::Outbox;
@@ -472,6 +473,7 @@ fn show(open: Open, body: Supplied, port: &Port, (messages, bell): (&Messages, m
         resting: Resting::default(),
         laid: None,
         pads: Pads::default(),
+        repeats: Repeats::default(),
         places: Vec::new(),
         marks: Marks::default(),
         bars: Vec::new(),
@@ -620,6 +622,8 @@ struct Page<'a, 'p> {
     laid: Option<Laid>,
     /// What does not scroll, as it was sent with that.
     pads: Pads,
+    /// What rows were painted from.
+    repeats: Repeats,
     /// Where frames were then that other processes show.
     places: Vec<Place>,
     /// What was sent last of what is drawn over the page.
@@ -680,6 +684,7 @@ impl Page<'_, '_> {
             let mut changed: Vec<_> = self.session.take_canvas_damage().into_iter().map(|(image, _)| image).collect();
             changed.extend(self.session.take_framed());
             self.pads.outdate(&changed);
+            self.repeats.outdate(&changed);
             self.unsent = true;
         }
         self.unsent |= self.session.generation() != self.generation;
@@ -775,16 +780,17 @@ impl Page<'_, '_> {
     }
 
     /// Drops what is only there to paint. The page itself has done so.
-    fn hide(&self) {
+    fn hide(&mut self) {
+        self.repeats.clear();
         self.rasterizer.purge();
         self.images.trim(0);
         lean_sys::release_free_memory();
     }
 
     /// Paints a row of tiles in one piece and sends it.
-    fn paint(&self, row: u32, known: Option<u64>) -> Result<(), String> {
+    fn paint(&mut self, row: u32, known: Option<u64>) -> Result<(), String> {
         match &self.laid {
-            Some(laid) => paint(&self.session, &self.rasterizer, self.window, (laid, &self.pads), (row, known), self.port),
+            Some(laid) => paint(&self.session, &self.rasterizer, self.window, (laid, &self.pads, &mut self.repeats), (row, known), self.port),
             None => Err("a row before there is a layout".into()),
         }
     }
@@ -826,7 +832,7 @@ fn measure(session: &PageSession<'_>, window: Window) -> Laid {
 }
 
 /// Paints a row of tiles in one piece and sends it, unless its look is `known`.
-fn paint(session: &PageSession<'_>, rasterizer: &Rasterizer, window: Window, (laid, pads): (&Laid, &Pads), (row, known): (u32, Option<u64>), port: &Port) -> Result<(), String> {
+fn paint(session: &PageSession<'_>, rasterizer: &Rasterizer, window: Window, (laid, pads, repeats): (&Laid, &Pads, &mut Repeats), (row, known): (u32, Option<u64>), port: &Port) -> Result<(), String> {
     let about = u64::from(row) + 1;
     let (width, all) = laid.content;
     let height = all.saturating_sub(row.saturating_mul(TILE)).min(TILE);
@@ -849,21 +855,35 @@ fn paint(session: &PageSession<'_>, rasterizer: &Rasterizer, window: Window, (la
             (list, assets, white)
         })
     });
+    // One with holes for far frames is painted twice, so that is not looked at here.
+    let base = (width, height, window.scale, laid.background);
+    let plain = recorded.as_ref().and_then(Option::as_ref).filter(|(_, _, white)| white.is_none()).map(|(list, ..)| list);
+    if plain.zip(known).is_some_and(|(list, look)| repeats.is_same(row, base, list, look)) {
+        return send(port, about, Up::Picture(News::Same));
+    }
     let [_, r, g, b] = laid.background.to_be_bytes();
     let render = |list: &DisplayList, assets: &RasterAssets| {
         let region = DeviceRect { x: 0, y: 0, width, height };
         let pixmap = rasterizer.render_region(list, assets, window.scale, Color::rgb(r, g, b), region).ok()?;
         Some(pixmap.data().to_vec())
     };
+    let mut plain = None;
     let pixels = recorded.flatten().and_then(|(list, assets, white)| {
         let mut pixels = render(&list, &assets)?;
+        if white.is_none() {
+            plain = Some(list);
+        }
         if let Some((list, assets)) = white {
             // The browser has the rest of the picture.
             cover(&mut pixels, &render(&list, &assets)?);
         }
         Some(pixels)
     });
-    if known.is_some() && known == pixels.as_ref().map(|p| scene::look(&scene::looks(p, width))) {
+    let look = pixels.as_ref().map(|p| scene::look(&scene::looks(p, width)));
+    if let (Some(list), Some(look)) = (plain, look) {
+        repeats.put(row, base, list, look);
+    }
+    if known.is_some() && known == look {
         return send(port, about, Up::Picture(News::Same));
     }
     send_picture(port, about, pixels.map(|pixels| ((width, height), pixels)))
