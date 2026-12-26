@@ -161,7 +161,8 @@ Open:
 |---|---|
 | WebGL by default, service and shared workers, other media formats, process isolation by default | See M4. |
 | Permission questions | Only for full screen (a click is needed) and for files. `Notification` is always denied. |
-| Page zoom | Cmd +, -, 0 from 25 to 500 %, kept by host; `lean_window/tests/zoom_menu.rs`, not built or run yet. No pinch zoom. Frames of other sites in page processes stop at 8 device pixels for each of the page. |
+| Page zoom | Cmd +, -, 0 from 25 to 500 %, kept by host; `lean_window/tests/zoom_menu.rs`, not built or run yet. Frames of other sites in page processes stop at 8 device pixels for each of the page. |
+| Trackpad | Pinch zoom from 1 to 5 times without a new layout, sharp parts at rest, `visualViewport`, `touch-action`; pull beyond the end; swipe back and forward with a picture; `lean_window/tests/pinch.rs`, not built or run yet. Sticky parts and frames of other sites in page processes stay blurred when magnified. |
 | Context menu | Links, pictures, selected text, fields and the page itself; the same tests, not built or run yet. No copy of a picture itself, only of its address, and no menu in frames of other sites in page processes. |
 | Printing | Only as a PDF file, see M3. |
 | Accessibility tree | No code. |

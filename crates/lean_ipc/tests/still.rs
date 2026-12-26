@@ -12,7 +12,7 @@ use lean_ipc::rest::{self, Hold, State};
 use lean_ipc::secret::{Secret, MAX_PASSWORD};
 use lean_ipc::scene::{look, looks};
 use lean_ipc::socket::{SocketAct, SocketNews, MAX_PART};
-use lean_ipc::still::{Down, Laid, Open, Up, Window};
+use lean_ipc::still::{Down, Laid, Open, Sharp, Up, Window};
 use lean_ipc::store::{self, Change, Cookies, Keep, Kept, Note, Query};
 use lean_ipc::want::{self, Flow, Got, Meta, Want, MAX_UPLOAD};
 use lean_ipc::{frame, Frames, Message};
@@ -63,6 +63,10 @@ fn messages_arrive_as_sent() {
     there_and_back(Down::Row(9, None));
     there_and_back(Down::Row(9, Some(u64::MAX)));
     there_and_back(Down::Pad(3));
+    there_and_back(Down::Sharp(Sharp { fixed: true, scale: 4.0, at: (0, 9000), size: (512, 1) }));
+    there_and_back(Down::Act(Act::Look { scale: 2.5, left: 10.0, top: 0.0 }));
+    there_and_back(Down::Act(Act::Block(1.0, 2.0)));
+    there_and_back(Up::Tell(Tell::Block(Some([1.0, 2.0, 3.0, 4.0]))));
     there_and_back(Down::Resize(window));
     there_and_back(Up::Laid(Laid { content: (1600, 9000), background: 0xffffff, title: "t".into(), anchor: Some(12.5), window, pads: vec![fixed(), sticky()] }));
     let headers = vec![("accept".to_owned(), "*/*".to_owned())];
@@ -205,6 +209,25 @@ fn impossible_sizes_are_refused() {
     let mut frames = Frames::default();
     frames.push(&bytes, &mut Vec::new());
     assert!(frames.next::<Up>().is_err());
+}
+
+#[test]
+fn parts_that_cannot_be_are_refused() {
+    let part = Sharp { fixed: false, scale: 2.0, at: (0, 0), size: (512, 256) };
+    let bad = [
+        Sharp { scale: f32::NAN, ..part },
+        Sharp { scale: 0.0, ..part },
+        Sharp { scale: 1e9, ..part },
+        Sharp { at: (-1, 0), ..part },
+        Sharp { size: (0, 1), ..part },
+        Sharp { size: (513, 1), ..part },
+    ];
+    for part in bad {
+        let (bytes, _) = frame::encode(0, &Down::Sharp(part), 0).expect("fits");
+        let mut frames = Frames::default();
+        frames.push(&bytes, &mut Vec::new());
+        assert!(frames.next::<Down>().is_err(), "{part:?}");
+    }
 }
 
 /// Reads what a page process could have sent, with bytes changed on the way.
