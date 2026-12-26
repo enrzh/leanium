@@ -11,8 +11,9 @@
 //! that the asker chose, flags, and the name of the lock. An answer is its kind, that number,
 //! and text.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::bindings::{throw_dom, Args, Ret, Scope};
@@ -22,9 +23,17 @@ use crate::strings::{js_str, to_text};
 
 /// Longest name of a lock.
 const MAX_NAME: usize = 64 << 10;
-/// Most requests, held or waiting, that one document or worker has, and bytes of their names.
-const MAX_REQUESTS: usize = 10_000;
-const MAX_NAMES: usize = 1 << 20;
+/// The most that one document or worker has.
+const OF_CLIENT: Load = Load { requests: 10_000, text: 2 << 20 };
+/// The same for all that come from one page or page process, and for all that share locks: so
+/// much is looked through at most when one of them goes, and an answer to `query()` has at most
+/// so many bytes.
+const OF_OWNER: Load = Load { requests: 20_000, text: 4 << 20 };
+const OF_ROOM: Load = Load { requests: 50_000, text: 8 << 20 };
+/// Bytes of answers to `query()` that are on their way to one owner.
+const MAX_LISTED: usize = 32 << 20;
+/// What such an answer has for each request besides the name, and at all.
+const EACH: usize = 100;
 const HEAD: usize = 6;
 
 const ASK: u8 = 0;
@@ -40,6 +49,97 @@ const TAKEN: u8 = 1;
 const STOLEN: u8 = 2;
 const LISTED: u8 = 3;
 const TOO_MANY: u8 = 4;
+
+/// Requests, held or waiting, and the bytes that an answer to `query()` needs for them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Load {
+    requests: usize,
+    text: usize,
+}
+
+impl Load {
+    fn has_room_for(self, text: usize, most: Load) -> bool {
+        self.requests < most.requests && self.text + text <= most.text
+    }
+
+    fn more(&mut self, text: usize) {
+        self.requests += 1;
+        self.text += text;
+    }
+
+    fn less(&mut self, text: usize) {
+        self.requests = self.requests.saturating_sub(1);
+        self.text = self.text.saturating_sub(text);
+    }
+}
+
+/// What a request for this lock needs.
+fn text_of(name: &str) -> usize {
+    let bytes = |c: char| match c {
+        '"' | '\\' => 2,
+        c if c < ' ' => 6,
+        c => c.len_utf8(),
+    };
+    EACH + name.chars().map(bytes).sum::<usize>()
+}
+
+/// An answer to `query()` on its way.
+struct Listed {
+    of_owner: Arc<AtomicUsize>,
+    of_client: Arc<AtomicBool>,
+    bytes: usize,
+}
+
+impl Listed {
+    /// `None` if the client has not got the last one yet, or its owner has too many to get.
+    fn begin(of_owner: &Arc<AtomicUsize>, of_client: &Arc<AtomicBool>, bytes: usize) -> Option<Listed> {
+        if of_client.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        let mut new = Listed { of_owner: of_owner.clone(), of_client: of_client.clone(), bytes: 0 };
+        let more = |all: usize| all.checked_add(bytes).filter(|sum| *sum <= MAX_LISTED);
+        of_owner.try_update(Ordering::AcqRel, Ordering::Acquire, more).ok()?;
+        new.bytes = bytes;
+        Some(new)
+    }
+}
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        self.of_owner.fetch_sub(self.bytes, Ordering::AcqRel);
+        self.of_client.store(false, Ordering::Release);
+    }
+}
+
+/// An answer of a [`LockBook`]. As long as one with a list is there, who asked gets no other:
+/// it is to be dropped once it has arrived.
+pub struct LockAnswer {
+    bytes: Vec<u8>,
+    listed: Option<Listed>,
+}
+
+impl std::fmt::Debug for LockAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LockAnswer").finish_non_exhaustive()
+    }
+}
+
+impl LockAnswer {
+    /// Takes the bytes out.
+    pub fn take(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.bytes)
+    }
+
+    /// Whether it is a list of locks, which may be long. All others have a few bytes, and it
+    /// matters that they arrive.
+    pub fn is_list(&self) -> bool {
+        self.listed.is_some()
+    }
+}
+
+/// What is called with each answer, from any thread and with the book open. It does not wait.
+/// Returns whether the answer will arrive.
+pub type LockEar = Box<dyn Fn(LockAnswer) -> bool + Send + Sync>;
 
 struct Request {
     client: u64,
@@ -66,30 +166,52 @@ impl Lock {
     }
 }
 
+/// All locks of those who share them. There is none without a lock.
+#[derive(Default)]
+struct Room {
+    locks: BTreeMap<Arc<str>, Lock>,
+    load: Load,
+}
+
+/// A page or page process.
+#[derive(Default)]
+struct Owner {
+    clients: usize,
+    load: Load,
+    listed: Arc<AtomicUsize>,
+}
+
 struct Client {
+    owner: u64,
     room: Arc<str>,
     /// What script knows it by.
     name: String,
-    ear: CastEar,
+    ear: LockEar,
     /// The names of what it holds and waits for.
     requests: HashMap<u32, Arc<str>>,
-    names: usize,
+    load: Load,
+    listed: Arc<AtomicBool>,
 }
 
 impl Client {
-    fn tell(&self, kind: u8, id: u32, text: &str) {
-        let mut answer = Vec::with_capacity(HEAD + text.len());
-        answer.push(kind);
-        answer.extend_from_slice(&id.to_le_bytes());
-        answer.extend_from_slice(text.as_bytes());
-        (self.ear)(answer);
+    fn tell(&self, kind: u8, id: u32) -> bool {
+        self.say(kind, id, "", None)
+    }
+
+    fn say(&self, kind: u8, id: u32, text: &str, listed: Option<Listed>) -> bool {
+        let mut bytes = Vec::with_capacity(HEAD + text.len());
+        bytes.push(kind);
+        bytes.extend_from_slice(&id.to_le_bytes());
+        bytes.extend_from_slice(text.as_bytes());
+        (self.ear)(LockAnswer { bytes, listed })
     }
 }
 
 #[derive(Default)]
 struct Inner {
     clients: HashMap<u64, Client>,
-    rooms: HashMap<Arc<str>, BTreeMap<Arc<str>, Lock>>,
+    owners: HashMap<u64, Owner>,
+    rooms: HashMap<Arc<str>, Room>,
     last: u64,
 }
 
@@ -110,8 +232,9 @@ impl LockBook {
     }
 
     /// A document or worker comes. Those with the same `room`, which is their origin and
-    /// partition, share locks. Returns the number for it.
-    pub fn open(&self, room: &str, ear: CastEar) -> u64 {
+    /// partition, share locks. `owner` is the same for all of one page or page process, which
+    /// have limits together. Returns the number for it.
+    pub fn open(&self, room: &str, owner: u64, ear: LockEar) -> u64 {
         let mut random = [0_u8; 16];
         // Without randomness, names are only less unique.
         let _ = getrandom::fill(&mut random);
@@ -120,7 +243,9 @@ impl LockBook {
         let inner = &mut *self.inner();
         inner.last += 1;
         let room = inner.rooms.get_key_value(room).map_or_else(|| room.into(), |(known, _)| known.clone());
-        inner.clients.insert(inner.last, Client { room, name, ear, requests: HashMap::new(), names: 0 });
+        inner.owners.entry(owner).or_default().clients += 1;
+        let client = Client { owner, room, name, ear, requests: HashMap::new(), load: Load::default(), listed: Arc::default() };
+        inner.clients.insert(inner.last, client);
         inner.last
     }
 
@@ -148,78 +273,127 @@ impl LockBook {
 
     /// It is gone, and holds nothing any more.
     pub fn close(&self, client: u64) {
+        self.inner().close(&[client]);
+    }
+
+    /// The same for all of an owner.
+    pub fn close_all(&self, owner: u64) {
         let inner = &mut *self.inner();
-        let Some(gone) = inner.clients.remove(&client) else { return };
-        let mut names: Vec<Arc<str>> = gone.requests.into_values().collect();
-        names.sort_unstable();
-        names.dedup();
-        for name in names {
-            inner.remove(&gone.room, &name, |r| r.client == client);
-        }
+        let gone: Vec<u64> = inner.clients.iter().filter(|(_, c)| c.owner == owner).map(|(id, _)| *id).collect();
+        inner.close(&gone);
     }
 }
 
 impl Inner {
-    fn ask(&mut self, client: u64, id: u32, flags: u8, name: &str) {
-        let Some(asker) = self.clients.get_mut(&client) else { return };
-        if asker.requests.len() >= MAX_REQUESTS || asker.names + name.len() > MAX_NAMES || asker.requests.contains_key(&id) {
-            return asker.tell(TOO_MANY, id, "");
-        }
-        let locks = self.rooms.entry(asker.room.clone()).or_default();
-        let name: Arc<str> = locks.get_key_value(name).map_or_else(|| name.into(), |(known, _)| known.clone());
-        let shared = flags & SHARED != 0;
-        if flags & IF_FREE != 0 {
-            let is_free = locks.get(&name).is_none_or(|l| l.waiting.is_empty() && l.is_free_for(shared));
-            if !is_free {
-                return asker.tell(TAKEN, id, "");
+    fn close(&mut self, gone: &[u64]) {
+        let mut places = BTreeSet::new();
+        for client in gone {
+            let Some(from) = self.clients.get(client) else { continue };
+            let (owner, ids) = (from.owner, from.requests.keys().copied().collect::<Vec<u32>>());
+            places.extend(ids.into_iter().filter_map(|id| self.forget(*client, id)));
+            self.clients.remove(client);
+            if let Some(from) = self.owners.get_mut(&owner) {
+                from.clients -= 1;
+                if from.clients == 0 {
+                    self.owners.remove(&owner);
+                }
             }
         }
-        asker.names += name.len();
+        // Each lock is looked through once, however many had to do with it.
+        let gone: HashSet<u64> = gone.iter().copied().collect();
+        for (room, name) in places {
+            self.remove(&room, &name, |r| gone.contains(&r.client));
+        }
+    }
+
+    /// Takes a request from its client and from all counts. Returns the room and the name.
+    fn forget(&mut self, client: u64, id: u32) -> Option<(Arc<str>, Arc<str>)> {
+        let from = self.clients.get_mut(&client)?;
+        let name = from.requests.remove(&id)?;
+        let text = text_of(&name);
+        from.load.less(text);
+        if let Some(owner) = self.owners.get_mut(&from.owner) {
+            owner.load.less(text);
+        }
+        if let Some(room) = self.rooms.get_mut(&from.room) {
+            room.load.less(text);
+        }
+        Some((from.room.clone(), name))
+    }
+
+    fn ask(&mut self, client: u64, id: u32, flags: u8, name: &str) {
+        let Some(asker) = self.clients.get_mut(&client) else { return };
+        let Some(owner) = self.owners.get_mut(&asker.owner) else { return };
+        let known = self.rooms.get(&asker.room);
+        let text = text_of(name);
+        let fits = asker.load.has_room_for(text, OF_CLIENT)
+            && owner.load.has_room_for(text, OF_OWNER)
+            && known.map_or(Load::default(), |r| r.load).has_room_for(text, OF_ROOM);
+        if !fits || asker.requests.contains_key(&id) {
+            asker.tell(TOO_MANY, id);
+            return;
+        }
+        let known = known.and_then(|r| r.locks.get_key_value(name));
+        let shared = flags & SHARED != 0;
+        if flags & IF_FREE != 0 && known.is_some_and(|(_, l)| !l.waiting.is_empty() || !l.is_free_for(shared)) {
+            asker.tell(TAKEN, id);
+            return;
+        }
+        let name: Arc<str> = known.map_or_else(|| name.into(), |(known, _)| known.clone());
         asker.requests.insert(id, name.clone());
-        let room = asker.room.clone();
-        let lock = locks.entry(name.clone()).or_default();
+        asker.load.more(text);
+        owner.load.more(text);
+        let place = asker.room.clone();
+        let room = self.rooms.entry(place.clone()).or_default();
+        room.load.more(text);
+        let lock = room.locks.entry(name.clone()).or_default();
         let request = Request { client, id, shared };
         if flags & STEAL != 0 {
             lock.waiting.push_front(request);
             for old in std::mem::take(&mut lock.held) {
-                if let Some(robbed) = self.clients.get_mut(&old.client) {
-                    robbed.requests.remove(&old.id);
-                    robbed.names = robbed.names.saturating_sub(name.len());
-                    robbed.tell(STOLEN, old.id, "");
+                self.forget(old.client, old.id);
+                if let Some(robbed) = self.clients.get(&old.client) {
+                    robbed.tell(STOLEN, old.id);
                 }
             }
         } else {
             lock.waiting.push_back(request);
         }
-        self.go_on(&room, &name);
+        self.go_on(&place, &name);
     }
 
     /// Gives a lock to all that can have it now, in their order.
     fn go_on(&mut self, room: &str, name: &str) {
-        let Some(locks) = self.rooms.get_mut(room) else { return };
-        if let Some(lock) = locks.get_mut(name) {
+        let Some(here) = self.rooms.get_mut(room) else { return };
+        // Those who will not hear of it: nobody would ever give it back.
+        let mut deaf = Vec::new();
+        if let Some(lock) = here.locks.get_mut(name) {
             while let Some(next) = lock.waiting.pop_front() {
                 // Of those held, one says for all whether they are shared.
                 if lock.held.first().is_some_and(|r| !(r.shared && next.shared)) {
                     lock.waiting.push_front(next);
                     break;
                 }
-                if let Some(client) = self.clients.get(&next.client) {
-                    client.tell(GRANTED, next.id, "");
+                if self.clients.get(&next.client).is_some_and(|c| c.tell(GRANTED, next.id)) {
+                    lock.held.push(next);
+                } else {
+                    deaf.push(next);
                 }
-                lock.held.push(next);
             }
             if lock.held.is_empty() {
-                locks.remove(name);
+                here.locks.remove(name);
             }
         }
-        if locks.is_empty() {
+        if here.locks.is_empty() {
             self.rooms.remove(room);
+        }
+        for r in deaf {
+            self.forget(r.client, r.id);
         }
     }
 
     fn remove(&mut self, room: &str, name: &str, is_gone: impl Fn(&Request) -> bool) {
-        if let Some(lock) = self.rooms.get_mut(room).and_then(|locks| locks.get_mut(name)) {
+        if let Some(lock) = self.rooms.get_mut(room).and_then(|r| r.locks.get_mut(name)) {
             lock.held.retain(|r| !is_gone(r));
             lock.waiting.retain(|r| !is_gone(r));
             self.go_on(room, name);
@@ -227,22 +401,26 @@ impl Inner {
     }
 
     fn give_back(&mut self, client: u64, id: u32) {
-        let Some(from) = self.clients.get_mut(&client) else { return };
         // It may have been stolen.
-        let Some(name) = from.requests.remove(&id) else { return };
-        from.names = from.names.saturating_sub(name.len());
-        let room = from.room.clone();
+        let Some((room, name)) = self.forget(client, id) else { return };
         self.remove(&room, &name, |r| r.is(client, id));
     }
 
     /// The answer to `query()`, as JSON.
     fn list(&self, client: u64, id: u32) {
         let Some(asker) = self.clients.get(&client) else { return };
-        let mut text = String::new();
+        let Some(owner) = self.owners.get(&asker.owner) else { return };
+        let room = self.rooms.get(&asker.room);
+        let size = EACH + room.map_or(0, |r| r.load.text);
+        let Some(listed) = Listed::begin(&owner.listed, &asker.listed, size) else {
+            asker.tell(TOO_MANY, id);
+            return;
+        };
+        let mut text = String::with_capacity(size);
         for (is_waiting, title) in [(false, "{\"held\":["), (true, "],\"pending\":[")] {
             text.push_str(title);
             let mut is_first = true;
-            for (name, lock) in self.rooms.get(&asker.room).into_iter().flatten() {
+            for (name, lock) in room.into_iter().flat_map(|r| &r.locks) {
                 let (held, waiting) = if is_waiting { (&[][..], Some(&lock.waiting)) } else { (&lock.held[..], None) };
                 for r in held.iter().chain(waiting.into_iter().flatten()) {
                     text.push_str(if is_first { "{\"name\":" } else { ",{\"name\":" });
@@ -255,7 +433,9 @@ impl Inner {
             }
         }
         text.push_str("]}");
-        asker.tell(LISTED, id, &text);
+        if !asker.say(LISTED, id, &text, Some(listed)) {
+            asker.tell(TOO_MANY, id);
+        }
     }
 }
 
@@ -318,14 +498,16 @@ pub(crate) fn order(scope: Scope, args: Args, mut rv: Ret) {
         messages::find_group(shared, ports);
         let Some(group) = &ports.group else { return };
         let to = Arc::downgrade(&shared.mail);
-        let ear: CastEar = Box::new(move |answer| {
-            if let Some(mail) = to.upgrade() {
-                mail.push(Mail::Lock(answer));
-            }
-        });
+        let hear: LockEar = Box::new(move |answer| to.upgrade().map(|mail| mail.push(Mail::Lock(answer))).is_some());
         ports.locks = match group.locks() {
-            (_, Some(line)) => line.locks(ear).map(|channel| LockClient::Far(line.clone(), channel)),
-            (book, None) => Some(LockClient::Here(book.clone(), book.open(origin.key(), ear))),
+            (_, Some(line)) => {
+                let ear: CastEar = Box::new(move |bytes| {
+                    hear(LockAnswer { bytes, listed: None });
+                });
+                line.locks(ear).map(|channel| LockClient::Far(line.clone(), channel))
+            }
+            // A page and its workers and frames have this in common for as long as they are there.
+            (book, None) => Some(LockClient::Here(book.clone(), book.open(origin.key(), Arc::as_ptr(&ports.family) as u64, hear))),
         };
     }
     let Some(client) = &ports.locks else { return rv.set_bool(false) };
@@ -339,8 +521,11 @@ pub(crate) fn order(scope: Scope, args: Args, mut rv: Ret) {
 }
 
 /// Hands an answer to script.
-pub(crate) fn deliver(scope: &mut v8::PinScope, answer: &[u8]) {
-    let Some((&[kind, a, b, c, d], text)) = answer.split_first_chunk::<5>() else { return };
+pub(crate) fn deliver(scope: &mut v8::PinScope, mut answer: LockAnswer) {
+    let bytes = answer.take();
+    // Script may ask for the next one at once.
+    drop(answer);
+    let Some((&[kind, a, b, c, d], text)) = bytes.split_first_chunk::<5>() else { return };
     let text = js_str(scope, &String::from_utf8_lossy(text));
     let kind = v8::Integer::new(scope, i32::from(kind));
     messages::tell(scope, Event::Lock, u32::from_le_bytes([a, b, c, d]), &[kind.into(), text.into()]);
@@ -355,15 +540,19 @@ mod tests {
     struct Seat {
         book: Arc<LockBook>,
         client: u64,
-        heard: mpsc::Receiver<Vec<u8>>,
+        heard: mpsc::Receiver<LockAnswer>,
     }
 
     impl Seat {
         fn new(book: &Arc<LockBook>, room: &str) -> Seat {
+            Seat::of(book, room, 1)
+        }
+
+        fn of(book: &Arc<LockBook>, room: &str, owner: u64) -> Seat {
             let (to, heard) = mpsc::channel();
             let to = Mutex::new(to);
-            let ear: CastEar = Box::new(move |a| drop(to.lock().unwrap().send(a)));
-            Seat { book: book.clone(), client: book.open(room, ear), heard }
+            let ear: LockEar = Box::new(move |a| to.lock().unwrap().send(a).is_ok());
+            Seat { book: book.clone(), client: book.open(room, owner, ear), heard }
         }
 
         fn say(&self, kind: u8, id: u8, flags: u8, name: &str) {
@@ -374,7 +563,7 @@ mod tests {
 
         /// Kinds and numbers of what has come.
         fn hears(&self) -> Vec<(u8, u8)> {
-            self.heard.try_iter().map(|a| (a[0], a[1])).collect()
+            self.heard.try_iter().map(|mut a| a.take()).map(|a| (a[0], a[1])).collect()
         }
     }
 
@@ -415,7 +604,7 @@ mod tests {
         // Nothing of the thief goes with it.
         a.say(GIVE_BACK, 1, 0, "");
         b.say(LIST, 9, 0, "");
-        let answer = b.heard.try_recv().unwrap();
+        let answer = b.heard.try_recv().unwrap().take();
         let text = String::from_utf8(answer[5..].to_vec()).unwrap();
         let ids: Vec<String> = [b.client, a.client].map(|c| book.inner().clients[&c].name.clone()).into();
         assert_eq!(text, format!(
@@ -433,9 +622,72 @@ mod tests {
         }
         assert!(book.take(a.client, &[0; HEAD + MAX_NAME + 1]).is_err());
         let long = "x".repeat(MAX_NAME);
-        (0..=(MAX_NAMES / MAX_NAME) as u8).for_each(|i| a.say(ASK, i, SHARED, &long));
-        assert_eq!(a.hears().last(), Some(&(TOO_MANY, (MAX_NAMES / MAX_NAME) as u8)));
+        let most = (OF_CLIENT.text / text_of(&long)) as u8;
+        (0..=most).for_each(|i| a.say(ASK, i, SHARED, &long));
+        let heard = a.hears();
+        assert_eq!((heard[most as usize - 1], heard[most as usize]), ((GRANTED, most - 1), (TOO_MANY, most)));
         a.say(ASK, 0, SHARED, "x");
         assert_eq!(a.hears(), [(TOO_MANY, 0)]);
+    }
+
+    #[test]
+    fn owners_and_rooms_have_limits_of_their_own() {
+        let book = Arc::<LockBook>::default();
+        // Each of these characters becomes six.
+        let long = "\u{1}".repeat(MAX_NAME);
+        let ask = |owner: u64, room: &str| {
+            let seat = Seat::of(&book, room, owner);
+            (0..5).for_each(|i| seat.say(ASK, i, SHARED, &long));
+            let granted = seat.hears().iter().filter(|a| a.0 == GRANTED).count();
+            (seat, granted)
+        };
+        let count = |from: &[(Seat, usize)]| from.iter().map(|s| s.1).sum::<usize>();
+        let one: Vec<_> = (0..4).map(|_| ask(1, "a")).collect();
+        assert_eq!(count(&one), OF_OWNER.text / text_of(&long));
+        let others: Vec<_> = (2..5).flat_map(|owner| [ask(owner, "a"), ask(owner, "a")]).collect();
+        assert_eq!(count(&one) + count(&others), OF_ROOM.text / text_of(&long));
+        assert_eq!(ask(9, "b").1, 5);
+        // All of an owner goes at once.
+        book.close_all(1);
+        assert_eq!(book.inner().rooms["a"].load.requests, count(&others));
+        assert!(!book.inner().owners.contains_key(&1));
+        assert_eq!(ask(9, "a").1, 5);
+        (2..10).for_each(|owner| book.close_all(owner));
+        let inner = book.inner();
+        assert!(inner.rooms.is_empty() && inner.owners.is_empty() && inner.clients.is_empty());
+    }
+
+    #[test]
+    fn a_list_is_there_once_for_each_who_asks() {
+        let book = Arc::<LockBook>::default();
+        let (a, b) = (Seat::new(&book, "a"), Seat::new(&book, "a"));
+        a.say(ASK, 1, 0, "\u{1}\"x");
+        a.say(ASK, 2, 0, "\u{1}\"x");
+        a.hears();
+        a.say(LIST, 3, 0, "");
+        let mut first = a.heard.try_recv().unwrap();
+        assert!(first.is_list() && first.take().len() <= HEAD + 2 * text_of("\u{1}\"x") + EACH);
+        // Taking the bytes is not all of it.
+        a.say(LIST, 4, 0, "");
+        b.say(LIST, 1, 0, "");
+        assert_eq!((a.hears(), b.hears()), (vec![(TOO_MANY, 4)], vec![(LISTED, 1)]));
+        drop(first);
+        a.say(LIST, 5, 0, "");
+        assert_eq!(a.hears(), [(LISTED, 5)]);
+        assert_eq!(book.inner().owners[&1].listed.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_lock_does_not_go_to_who_cannot_hear_of_it() {
+        let book = Arc::<LockBook>::default();
+        let (a, mut b, c) = (Seat::new(&book, "a"), Seat::new(&book, "a"), Seat::new(&book, "a"));
+        for seat in [&a, &b, &c] {
+            seat.say(ASK, 1, 0, "x");
+        }
+        b.heard = mpsc::channel().1;
+        a.say(GIVE_BACK, 1, 0, "");
+        assert_eq!(c.hears(), [(GRANTED, 1)]);
+        assert!(book.inner().clients[&b.client].requests.is_empty());
+        assert_eq!(book.inner().owners[&1].load.requests, 1);
     }
 }

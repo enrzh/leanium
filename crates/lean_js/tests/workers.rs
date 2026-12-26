@@ -927,6 +927,10 @@ fn locks_are_shared_by_pages_and_workers() {
     drop(two);
     one.until("got.length === 2");
     assert_eq!(one.run("got.join()"), "AbortError,after the page");
+    // Many who ask what there is get an answer each, and what has come before counts.
+    one.run("got = []; for (let i = 0; i < 300; i++) { ask('n' + i, () => new Promise(() => {})); navigator.locks.query().then((all) => got.push(all)); }");
+    one.until("got.length === 300");
+    assert_eq!(one.run("got.every((all, i) => all.held.length > i) && got[0] !== got[1] && got[298] !== got[299]"), "true");
     // One that is stolen, and what cannot be asked for.
     one.run("got = []; ask('x', () => new Promise(() => ask('x', { steal: true }, () => 'thief')))");
     one.until("got.length === 2");

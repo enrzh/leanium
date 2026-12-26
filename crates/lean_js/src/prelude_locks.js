@@ -19,6 +19,31 @@
     const giveBack = (id) => {
       if (open.delete(id)) order(1, id, 0, '');
     };
+    // Who asks what there is. One question is under way at a time; those who come meanwhile wait
+    // for the next one, and share its answer.
+    let asking = false, curious = [];
+    const askAll = () => {
+      const those = curious;
+      curious = [];
+      asking = true;
+      const id = ++last;
+      open.set(id, (kind, text) => {
+        open.delete(id);
+        asking = false;
+        if (curious.length > 0) askAll();
+        for (const done of each(those)) {
+          if (kind === 3) done.resolve(JSON.parse(text));
+          else done.reject(new DOMException('there are too many locks', 'QuotaExceededError'));
+        }
+      });
+      try {
+        order(2, id, 0, '');
+      } catch (e) {
+        open.delete(id);
+        asking = false;
+        for (const done of each(those)) done.reject(e);
+      }
+    };
     internals.lockAnswered = (id, kind, text) => open.get(id)?.(kind, text);
     // Calls the function with the lock, which is held until its promise is settled.
     const hold = (id, f, lock, { resolve, reject }) => {
@@ -87,17 +112,8 @@
       }
       query() {
         const done = Promise.withResolvers();
-        const id = ++last;
-        open.set(id, (_, text) => {
-          open.delete(id);
-          done.resolve(JSON.parse(text));
-        });
-        try {
-          order(2, id, 0, '');
-        } catch (e) {
-          open.delete(id);
-          done.reject(e);
-        }
+        listPush(curious, done);
+        if (!asking) askAll();
         return done.promise;
       }
     }

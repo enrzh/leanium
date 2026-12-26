@@ -17,7 +17,7 @@ use crate::databases::Databases;
 use crate::event_loop::Activity;
 use crate::ffi::{self, MovedStore};
 use crate::relay::Line;
-use crate::locks::{LockBook, LockClient};
+use crate::locks::{LockAnswer, LockBook, LockClient};
 use crate::runtime::MemoryPressure;
 use crate::strings::js_str;
 use crate::workers::{Order, Report};
@@ -56,7 +56,7 @@ pub(crate) enum Mail {
     /// To the page.
     Report(u32, Report),
     /// An answer about locks, see `locks.rs`.
-    Lock(Vec<u8>),
+    Lock(LockAnswer),
     /// Of Web Audio, see `audio`.
     Audio(crate::audio::AudioMail),
     /// To a worker.

@@ -178,7 +178,7 @@ pub use media::{
     MediaUpdate, SourceAnswer, SourceOrder,
 };
 pub use audio::{AudioClip, AudioHost, AudioOutput, AudioTap};
-pub use locks::LockBook;
+pub use locks::{LockAnswer, LockBook, LockEar};
 pub use messages::{BroadcastGroup, BroadcastLine, CastEar, Waker};
 pub use modules::{ModuleRequest, ModuleScript, ModuleSource, ModuleType};
 pub use mutation::{DomChange, MutationRecord, Mutations, ShadowChange};

@@ -17,7 +17,7 @@ use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 
 use lean_ipc::cast::{Cast, Heard, MAX_CAST, MAX_CHANNELS, MAX_NAMES, MAX_PIECE};
 use lean_ipc::still::Down;
-use lean_js::LockBook;
+use lean_js::{LockAnswer, LockBook};
 
 use super::keeper::Tell;
 use crate::security::{Documents, Judge};
@@ -31,18 +31,18 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// The way to one process.
 struct Outbox {
-    to: mpsc::Sender<(u64, Arc<Vec<u8>>)>,
+    to: mpsc::Sender<(u64, Arc<Vec<u8>>, Option<LockAnswer>)>,
     /// Bytes that wait.
     waiting: Arc<AtomicUsize>,
 }
 
 impl Outbox {
-    fn push(&self, channel: u64, data: &Arc<Vec<u8>>) {
+    /// With the `answer` that the bytes are from, if they are about locks. Returns whether they are on their way.
+    fn push(&self, channel: u64, data: &Arc<Vec<u8>>, answer: Option<LockAnswer>) -> bool {
         let size = data.len() + EACH;
-        let more = |held: usize| held.checked_add(size).filter(|sum| *sum <= MAX_CAST + EACH);
-        if self.waiting.fetch_update(Ordering::AcqRel, Ordering::Acquire, more).is_ok() {
-            let _ = self.to.send((channel, data.clone()));
-        }
+        let most = MAX_CAST + EACH;
+        let more = |held: usize| held.checked_add(size).filter(|sum| *sum <= most);
+        self.waiting.fetch_update(Ordering::AcqRel, Ordering::Acquire, more).is_ok() && self.to.send((channel, data.clone(), answer)).is_ok()
     }
 }
 
@@ -117,7 +117,11 @@ impl Caster {
                 let Some(judge) = self.documents.get(document).filter(|judge| !judge.security.origin().is_opaque()) else { return Ok(()) };
                 let (air, to) = self.air(&judge)?;
                 let room = format!("{} {}", judge.security.origin(), judge.security.cache_site());
-                let client = air.1.open(&room, Box::new(move |answer| to.push(channel, &Arc::new(answer))));
+                let hear = move |mut answer: LockAnswer| {
+                    let data = Arc::new(answer.take());
+                    to.push(channel, &data, Some(answer))
+                };
+                let client = air.1.open(&room, self.process, Box::new(hear));
                 self.locks.insert(channel, client);
             }
             Cast::Leave(channel) => {
@@ -172,18 +176,25 @@ impl Caster {
         let rooms = lock(&air.0);
         let others = rooms.get(room).into_iter().flatten().filter(|m| (m.process, m.channel) != (self.process, channel));
         // In one go, so that all hear everything in the same order. None of this waits.
-        others.for_each(|m| m.to.push(m.channel, data));
+        others.for_each(|m| {
+            m.to.push(m.channel, data, None);
+        });
     }
 
     fn outbox(&self) -> Result<Outbox, String> {
-        let (to, from) = mpsc::channel::<(u64, Arc<Vec<u8>>)>();
+        let (to, from) = mpsc::channel::<(u64, Arc<Vec<u8>>, Option<LockAnswer>)>();
         let waiting = Arc::new(AtomicUsize::new(0));
         let (tell, less) = (self.tell.clone(), waiting.clone());
         let run = move || {
-            while let Ok((channel, data)) = from.recv() {
+            while let Ok((channel, data, mut answer)) = from.recv() {
                 let mut pieces = data.chunks(MAX_PIECE).peekable();
                 while let Some(piece) = pieces.next() {
-                    if !tell(channel, Down::Cast(Heard { bytes: piece.to_vec(), last: pieces.peek().is_none() })) {
+                    let last = pieces.peek().is_none();
+                    if last {
+                        // Script may ask for the next list as soon as it has this one.
+                        drop(answer.take());
+                    }
+                    if !tell(channel, Down::Cast(Heard { bytes: piece.to_vec(), last })) {
                         return;
                     }
                 }
@@ -199,7 +210,7 @@ impl Caster {
 impl Drop for Caster {
     fn drop(&mut self) {
         let Some((air, _)) = &self.air else { return };
-        self.locks.values().for_each(|client| air.1.close(*client));
+        air.1.close_all(self.process);
         // Each once, however many channels are in it.
         let rooms: BTreeSet<&Arc<Room>> = self.channels.values().collect();
         rooms.into_iter().for_each(|room| air.retain(room, |m| m.process != self.process));
@@ -295,6 +306,28 @@ mod tests {
         drop(one);
         assert_eq!(hears(&heard_two), granted);
         assert!(two.take(Cast::Say { channel: 1, bytes: vec![9], last: true }).is_err());
+    }
+
+    #[test]
+    fn a_process_has_no_more_locks_however_many_ask() {
+        let client = Arc::new(Client::new(ClientConfig::default()));
+        let (mut one, heard) = process(&client, "https://a.test/1", &[]);
+        let mut order = vec![0, 0, 0, 0, 0, 1];
+        order.resize(6 + MAX_PIECE / 2, b'x');
+        for channel in 0..300 {
+            one.take(Cast::Locks { channel, document: lean_ipc::frame_want::FIRST }).unwrap();
+            say(&mut one, channel, &order);
+        }
+        let kinds: Vec<u8> = (0..300).map(|_| hears(&heard).unwrap().1[0]).collect();
+        let granted = kinds.iter().filter(|kind| **kind == 0).count();
+        assert!((100..150).contains(&granted) && kinds.iter().all(|kind| [0, 4].contains(kind)), "{granted}");
+        // Its end leaves room for others.
+        drop(one);
+        let (mut two, heard) = process(&client, "https://a.test/2", &[]);
+        two.take(Cast::Locks { channel: 0, document: lean_ipc::frame_want::FIRST }).unwrap();
+        order[5] = 0;
+        say(&mut two, 0, &order);
+        assert_eq!(hears(&heard).map(|h| h.1[0]), Some(0));
     }
 
     #[test]
