@@ -1767,7 +1767,7 @@ impl Browser {
     pub fn traverse(&mut self, delta: isize, now: Instant) {
         self.leave_fullscreen();
         self.travel(delta, now);
-        self.want();
+        self.want(self.active);
     }
 
     fn travel(&mut self, delta: isize, now: Instant) {
@@ -1809,9 +1809,8 @@ impl Browser {
     }
 
     /// The user does not want to be led elsewhere by the page he is leaving.
-    fn want(&mut self) {
-        let active = self.active;
-        if let Some(l) = self.tabs.get_mut(active).and_then(|t| t.loading.as_mut()) {
+    fn want(&mut self, index: usize) {
+        if let Some(l) = self.tabs.get_mut(index).and_then(|t| t.loading.as_mut()) {
             l.wanted = Wanted::Typed;
         }
     }
@@ -1832,7 +1831,11 @@ impl Browser {
     /// Loads the current page again. The server is asked whether the document
     /// is still the same; `hard` goes past the cache for everything.
     pub fn reload(&mut self, hard: bool, now: Instant) {
-        let Some(t) = self.tab() else { return };
+        self.reload_tab(self.active, hard, now);
+    }
+
+    fn reload_tab(&mut self, index: usize, hard: bool, now: Instant) {
+        let Some(t) = self.tabs.get(index) else { return };
         let url = t.url().to_owned();
         let initiator = match &t.loading {
             Some(l) => l.initiator.as_ref(),
@@ -1841,8 +1844,8 @@ impl Browser {
         let mode = if hard { CacheMode::Reload } else { CacheMode::NoCache };
         let to = again(url, initiator.map(|i| i.space), initiator, mode);
         if !to.url.is_empty() {
-            self.load(self.active, to, Kind::Reload, now);
-            self.want();
+            self.load(index, to, Kind::Reload, now);
+            self.want(index);
         }
     }
 
@@ -3274,6 +3277,9 @@ impl Browser {
     pub fn secondary(&mut self, down: bool, mods: Mods, now: Instant) {
         if down {
             self.close_menu();
+            if let Some(Zone::Tab(i) | Zone::CloseTab(i)) = self.zone_at(self.pointer.0, self.pointer.1) {
+                return self.open_tab_menu(i);
+            }
         }
         if down && self.in_page() {
             if let Some(f) = &mut self.find {
@@ -3385,6 +3391,8 @@ impl Browser {
         }
         match zone {
             Some(Zone::Downloads) => self.toggle_list(),
+            // As on every Mac.
+            Some(Zone::Tab(i) | Zone::CloseTab(i)) if mods.ctrl && cfg!(target_os = "macos") => self.open_tab_menu(i),
             Some(Zone::Tab(i)) => {
                 self.select_tab(i, now);
                 self.hold_tab();

@@ -537,6 +537,11 @@ impl House {
         self.kept.borrow_mut().closed.pop()
     }
 
+    /// Whether there is one to be opened again.
+    pub(super) fn has_closed(&self) -> bool {
+        !self.kept.borrow().closed.is_empty()
+    }
+
     pub(super) fn forget_closed(&self) {
         self.kept.borrow_mut().closed.clear();
     }

@@ -62,6 +62,7 @@ const TABS: u64 = 0x3_0000;
 const PAGE: u64 = 1 << 32;
 
 /// A number for each tab that there ever was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct TabNumber(u64);
 
 impl Default for TabNumber {

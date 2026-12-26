@@ -8,12 +8,15 @@ use lean_paint::Rect;
 use lean_shell::download::Save;
 use lean_shell::session::{Command, Menu, Navigation};
 
+use super::access::TabNumber;
 use super::{Above, Browser, Kind, Tab};
 use crate::clipboard;
 use crate::input::{Key, Mods};
 use crate::page::PageId;
 use crate::ui;
 use crate::urlbar::search_for;
+
+mod tab;
 
 /// A page that takes longer to say what is there gets no menu any more.
 const PATIENCE: Duration = Duration::from_secs(3);
@@ -42,6 +45,8 @@ enum Deed {
     Forward,
     Reload,
     Print,
+    /// Something with the tab that the menu is about.
+    Tab(tab::TabDeed),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -51,8 +56,15 @@ struct Entry {
     deed: Deed,
 }
 
+/// What the menu is about.
+#[derive(Clone, Copy)]
+enum About {
+    Page(PageId),
+    Tab(TabNumber),
+}
+
 struct Open {
-    page: PageId,
+    about: About,
     /// The upper left corner in the window, if there is room for it (CSS px).
     at: (f32, f32),
     width: f32,
@@ -168,15 +180,22 @@ impl Browser {
             let at = entries.len().min(2);
             drop(entries.splice(at..at, windows_for(to, self.is_private())));
         }
+        self.show_menu(About::Page(page), at, entries);
+    }
+
+    fn show_menu(&mut self, about: About, at: (f32, f32), entries: Vec<Entry>) {
         let widest = entries.iter().map(|e| self.toolbar.width_of(&e.label)).fold(0.0, f32::max);
         let width = (widest + 20.0).clamp(WIDTH.0, WIDTH.1);
-        self.menu.open = Some(Open { page, at, width, entries, marked: None });
+        self.menu.open = Some(Open { about, at, width, entries, marked: None });
         self.dirty = true;
     }
 
     /// Whether the menu is there.
     pub(super) fn has_menu(&self) -> bool {
-        self.menu.open.as_ref().is_some_and(|m| self.shown().is_some_and(|s| s.page.id == m.page))
+        self.menu.open.as_ref().is_some_and(|m| match m.about {
+            About::Page(page) => self.shown().is_some_and(|s| s.page.id == page),
+            About::Tab(tab) => self.place_of_tab(tab).is_some(),
+        })
     }
 
     pub(super) fn close_menu(&mut self) {
@@ -186,7 +205,9 @@ impl Browser {
 
     /// Closes it if it is about something that is not in front any more.
     pub(super) fn tend_menu(&mut self) {
-        if self.menu.open.is_some() && (!self.has_menu() || self.asked().is_some() || self.in_field()) {
+        let Some(open) = &self.menu.open else { return };
+        let of_page = matches!(open.about, About::Page(_));
+        if !self.has_menu() || of_page && (self.asked().is_some() || self.in_field()) {
             self.close_menu();
         }
     }
@@ -302,6 +323,7 @@ impl Browser {
     fn choose_entry(&mut self, row: usize, now: Instant) -> bool {
         let entry = self.menu.open.as_ref().and_then(|m| m.entries.get(row)).filter(|e| e.usable);
         let Some(deed) = entry.map(|e| e.deed.clone()) else { return false };
+        let about = self.menu.open.as_ref().map(|m| m.about);
         self.close_menu();
         match deed {
             Deed::Nothing => {}
@@ -338,6 +360,11 @@ impl Browser {
             Deed::Forward => self.traverse(1, now),
             Deed::Reload => self.reload(false, now),
             Deed::Print => self.print_page(),
+            Deed::Tab(deed) => {
+                if let Some(About::Tab(tab)) = about {
+                    self.do_to_tab(tab, deed, now);
+                }
+            }
         }
         true
     }

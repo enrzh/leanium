@@ -69,7 +69,38 @@ fn laid_down(mut tab: Tab) -> Option<Tab> {
     Some(asleep)
 }
 
+impl Tab {
+    /// Another tab with the same page, which is loaded once it is seen, and the same history.
+    /// `None` if there is nothing to load. A page that came of a form asks the user first.
+    pub(super) fn copied(&self) -> Option<Tab> {
+        let saved = self.save();
+        if saved.url.is_empty() {
+            return None;
+        }
+        // What is on its way has no place in the history yet.
+        let mut history = self.loading.is_none().then(|| self.history.clone()).filter(|h| !h.is_empty());
+        if let Some(e) = history.as_mut().and_then(|h| h.current_mut()) {
+            e.scroll = saved.scroll;
+        }
+        let mut copy = Tab::asleep(saved);
+        if let Some(history) = history {
+            copy.history = history;
+        }
+        Some(copy)
+    }
+}
+
 impl Browser {
+    /// Opens the page of a tab once more, beside it and in front.
+    pub(super) fn duplicate_tab(&mut self, index: usize, now: Instant) {
+        let Some(copy) = self.tabs.get(index).and_then(Tab::copied) else { return };
+        self.leave_tab(now);
+        self.active = index + 1;
+        self.tabs.insert(index + 1, copy);
+        self.enter_tab(now);
+        self.toolbar_dirty = true;
+    }
+
     // ----- closed tabs -----
 
     /// Keeps a tab that is closed.
