@@ -316,7 +316,7 @@ impl Rooms {
                                 room.shown = *on;
                             }
                             // Painted anew as soon as somebody looks.
-                            Word::Visible(false) => (room.last, room.is_new) = (None, false),
+                            Word::Visible(false) => (room.last, room.is_new, room.painted) = (None, false, false),
                             _ => {}
                         }
                         room.told = None;

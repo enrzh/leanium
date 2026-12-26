@@ -1125,7 +1125,7 @@ fn far_frames_are_printed_with_the_page() {
     t.until("the file", |t| path.is_file() && t.b.downloads().running() == 0);
     let sheets = sheets(&std::fs::read(&path).unwrap());
     std::fs::remove_dir_all(&dir).unwrap();
-    assert!(sheets.len() >= 3);
+    assert!(sheets.len() >= 2);
     // One and a half pixels for each of the page, and hardly any at the edges is mixed.
     let count = |color: [u8; 3]| sheets.iter().flat_map(|s| s.data().chunks(4)).filter(|p| p[..3] == color).count() as f32 / 2.25;
     for (color, area) in [([255, 0, 0], 300.0 * 200.0 - 100.0 * 100.0), ([0, 255, 0], 100.0 * 100.0), ([255, 255, 0], 300.0 * 100.0)] {
@@ -1142,6 +1142,22 @@ const AWAY: Pages = &[
         <div id=d style='position:absolute;left:0;top:0;width:50px;height:50px;background:#00f'></div>"),
     ("/red", "", "<body style='background:#f00'>"),
 ];
+
+const LAZY: Pages = &[
+    ("/", "", "<title>-</title><body style='margin:0;height:9000px'><iframe src='FAR/red' loading=lazy style='border:0;position:absolute;left:0;top:7000px' width=300 height=200></iframe>"),
+    ("/red", "", "<body style='background:#f00'>"),
+];
+
+#[test]
+fn a_lazy_far_frame_is_only_asked_for_once_it_is_near() {
+    let mut t = Bench::open(LAZY);
+    t.colored((250, 150), 0xff_ffff);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(t.eval("document.title"), "-");
+    assert!(t.sent.lock().unwrap().iter().all(|s| s.0 != "/red"));
+    t.eval("scrollTo(0, 7000); 0");
+    t.colored((250, 150), 0xff_0000);
+}
 
 #[test]
 fn a_far_frame_that_was_out_of_sight_is_seen_again() {

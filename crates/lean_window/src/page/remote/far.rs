@@ -1242,13 +1242,15 @@ impl Remote<'_> {
             under.lay(&mut rgba, width);
             below.push(what);
         }
-        if let Some(painted) = self.rows.0.get_mut(&row) {
-            painted.below = Some((below, self.far.ground));
-        }
         // What else is behind a frame that is seen through is not known here.
         ground(&mut rgba, self.far.ground);
         let looks = scene::looks(&rgba, width);
-        self.put(scene, row, rgba, looks)
+        self.put(scene, row, rgba, looks)?;
+        // Only now: one that could not be put in is made again.
+        if let Some(painted) = self.rows.0.get_mut(&row) {
+            painted.below = Some((below, self.far.ground));
+        }
+        Ok(())
     }
 }
 
