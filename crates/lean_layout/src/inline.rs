@@ -178,7 +178,11 @@ pub struct Scratch {
     lines: Vec<Line>,
     frags: Vec<Frag>,
     bidi: bool,
+    /// The direction of the block, or that of the line with `paragraphs`.
     rtl: bool,
+    /// With `unicode-bidi: plaintext`, where each begins and whether it goes to
+    /// the left.
+    paragraphs: Vec<(u32, bool)>,
     /// The text has soft hyphens.
     soft: bool,
     /// There may be tabs in the text.
@@ -214,6 +218,7 @@ impl Scratch {
         self.frags.clear();
         self.bidi = false;
         self.rtl = false;
+        self.paragraphs.clear();
         self.tabs = false;
         self.keeps = false;
         self.next = 0;
@@ -345,6 +350,40 @@ fn marked_levels(text: &str, marks: &[(u32, char)], base: unicode_bidi::Level) -
     levels.filter(|l| l.1).map(|l| l.0.number()).collect()
 }
 
+/// The levels of a text whose paragraphs have a direction each, from their
+/// first letter that has one, and those in `paragraphs`.
+#[cold]
+fn plain_levels(
+    text: &str,
+    marks: &[(u32, char)],
+    rtl: bool,
+    paragraphs: &mut Vec<(u32, bool)>,
+) -> Vec<u8> {
+    let mut levels = Vec::with_capacity(text.len());
+    let mut marks = marks;
+    let mut at = 0;
+    for part in text.split_inclusive('\n') {
+        let rtl = match unicode_bidi::get_base_direction(part) {
+            unicode_bidi::Direction::Ltr => false,
+            unicode_bidi::Direction::Rtl => true,
+            unicode_bidi::Direction::Mixed => rtl,
+        };
+        paragraphs.push((at, rtl));
+        let level = match rtl {
+            true => unicode_bidi::Level::rtl(),
+            false => unicode_bidi::Level::ltr(),
+        };
+        let end = at + part.len() as u32;
+        let last = end as usize >= text.len();
+        let own = marks.partition_point(|m| m.0 < end || last);
+        let (here, rest) = marks.split_at(own);
+        let here: Vec<_> = here.iter().map(|m| (m.0 - at, m.1)).collect();
+        levels.extend(marked_levels(part, &here, level));
+        (at, marks) = (end, rest);
+    }
+    levels
+}
+
 /// The control characters that do what `unicode-bidi` asks for, at the start
 /// and the end of a box.
 fn controls(st: &ComputedStyle) -> (&'static [char], &'static [char]) {
@@ -418,6 +457,16 @@ impl Engine<'_> {
         out
     }
 
+    /// Whether each paragraph in a block has a direction of its own. What is
+    /// inside of a control or beside blocks has no style for that itself.
+    fn is_plaintext(&self, id: u32) -> bool {
+        let mut id = id;
+        while self.t.b(id).node == 0 && self.t.b(id).parent != NONE {
+            id = self.t.b(id).parent;
+        }
+        self.st(id).rare.unicode_bidi == UnicodeBidi::Plaintext
+    }
+
     /// Whether the text before `q` ends with a soft hyphen, which shows when
     /// the line ends there, and the width of the hyphen.
     fn hyphen(&mut self, s: &Scratch, base: u32, q: u32) -> f32 {
@@ -462,7 +511,9 @@ impl Engine<'_> {
                 true => unicode_bidi::Level::rtl(),
                 false => unicode_bidi::Level::ltr(),
             };
-            if marks.is_empty() {
+            if self.is_plaintext(id) {
+                plain_levels(text, &marks, s.rtl, &mut s.paragraphs)
+            } else if marks.is_empty() {
                 let info = unicode_bidi::BidiInfo::new(text, Some(level));
                 info.levels.iter().map(|l| l.number()).collect()
             } else {
@@ -1984,6 +2035,10 @@ impl Engine<'_> {
         r: f32,
     ) {
         let base = self.t.ifcs[self.t.b(cx.id).aux as usize].text;
+        if !s.paragraphs.is_empty() {
+            let i = s.paragraphs.partition_point(|p| p.0 <= start);
+            s.rtl = s.paragraphs[i.saturating_sub(1)].1;
+        }
         let counted = self.trimmed(base, start, end, s).max(start);
         let mut visible = counted;
         // Spaces that are there but have no room of their own.
@@ -2321,6 +2376,8 @@ impl Engine<'_> {
             a => a,
         };
         match align {
+            // What is too long begins where the line does.
+            _ if s.rtl && pen - hangs > room => x0 += room - (pen - hangs),
             TextAlign::Right | TextAlign::LegacyRight => {
                 x0 += if s.rtl { room - (pen - hangs) } else { slack }
             }

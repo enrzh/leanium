@@ -68,3 +68,51 @@ fn what_scrolls_begins_at_either_end() {
     let s = p.out.scroll_boxes()[0];
     assert_eq!((s.content.width, s.start.x), (300.0, -200.0));
 }
+
+/// Only `direction` says where a box is scrolled from, but with `unicode-bidi:
+/// plaintext` every paragraph has its own side.
+#[test]
+fn paragraphs_with_a_direction_of_their_own() {
+    let long = "\u{5D0}\u{5D1}\u{5D2}/%20/test/\u{5D0}\u{5D1}\u{5D2}";
+    let style = "<style>*{margin:0} .s{width:60px;font:30px sans-serif;overflow-x:auto;white-space:nowrap;\
+         unicode-bidi:plaintext}</style>";
+    let room = |html: &str| {
+        let p = page(&format!("{style}{html}"));
+        let all = p.out.tree.boxes.iter().position(|b| b.kind == crate::boxes::Kind::Control);
+        match all {
+            Some(id) => p.out.field_room(id as u32).map_or((0.0, 0.0), |r| (r.left, r.right)),
+            None => {
+                let s = p.out.scroll_boxes()[0];
+                (s.start.x, s.content.width - 60.0 + s.start.x)
+            }
+        }
+    };
+    for (tag, end) in [("div", "</div>"), ("textarea rows=1", "</textarea>")] {
+        assert_eq!(room(&format!("<{tag} class=s>{long}{end}")), (0.0, 0.0), "{tag}");
+        let (left, right) = room(&format!("<{tag} class=s style='direction:rtl'>{long}{end}"));
+        assert!(left < -20.0 && right == 0.0, "{tag} {left} {right}");
+    }
+    for (css, wide) in [("", false), ("direction:rtl", true), ("direction:rtl;text-align:center", true)] {
+        let (left, right) = room(&format!("<input class=s style='{css}' value='{long}'>"));
+        assert_eq!((left < -20.0, right), (wide, 0.0), "{css}");
+    }
+    // Where the lines of a block begin, on the left or not.
+    let sides = |css: &str| -> Vec<bool> {
+        let text = "ab \u{5D0}<br>\u{5D0} ab<br>12<br>- \u{5D1}";
+        let p = page(&format!("<div style='width:300px;{css}'>{text}</div>"));
+        let frags = p.out.tree.frags.iter();
+        let mut lines: Vec<(f32, f32)> = Vec::new();
+        for f in frags.filter(|f| f.kind == crate::boxes::FragKind::Text && f.w > 0.0) {
+            match lines.last_mut() {
+                Some(l) if l.0 == f.y => l.1 = l.1.min(f.x),
+                _ => lines.push((f.y, f.x)),
+            }
+        }
+        lines.iter().map(|l| l.1 < 1.0).collect()
+    };
+    assert_eq!(sides(""), [true; 4]);
+    assert_eq!(sides("direction:rtl"), [false; 4]);
+    assert_eq!(sides("unicode-bidi:plaintext"), [true, false, true, false]);
+    assert_eq!(sides("unicode-bidi:plaintext;direction:rtl"), [true, false, false, false]);
+    assert_eq!(sides("unicode-bidi:plaintext;text-align:left"), [true; 4]);
+}
