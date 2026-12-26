@@ -633,7 +633,8 @@ mod tests {
             assert_eq!(ask(words), "!NotAllowedError", "{words}");
         }
         assert_eq!(ask("may\n1"), "prompt");
-        assert_eq!([lock(&shelf).about("0"), lock(&shelf).about("1")], [Some(("in".into(), true, false)), Some(("a.txt".into(), false, false))]);
+        assert_eq!(lock(&shelf).about("0"), Some(("in".into(), true, false)));
+        assert_eq!(lock(&shelf).about("1"), Some(("a.txt".into(), false, false)));
         lock(&shelf).allow("0");
         let mut ask = |words: &str| said(worker.work(&shelf, words));
         assert_eq!((ask("may\n1"), ask("child\n0\nf1\nnew")), ("granted".into(), "4 f new".into()));
