@@ -25,6 +25,7 @@ pub use names::is_known as is_editing_command;
 use crate::{Boundary, Document, NodeId};
 use edit::Editor;
 use flow::{Flow, Role, Spot, Unit};
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use undo::{Going, History, Logged};
@@ -405,6 +406,9 @@ impl Editing {
         }
         let caret = e.flow().boundary(end);
         let selected = selected.unwrap_or((caret, caret));
+        if log.restore_lost() {
+            return None;
+        }
         let changed = log.has_changed();
         let before = match command {
             // It goes on where it was.
@@ -520,7 +524,7 @@ pub fn copy_html(doc: &Document, from: Boundary, to: Boundary, seen: &dyn Fn(Nod
     copy(doc, from, to, seen, false)
 }
 
-/// The texts between two places, as far as they are seen.
+/// The texts between two places, as far as they are seen, with a line for every block.
 pub fn copy_text(doc: &Document, from: Boundary, to: Boundary, seen: &dyn Fn(NodeId) -> Seen) -> String {
     copy(doc, from, to, seen, true)
 }
@@ -528,8 +532,9 @@ pub fn copy_text(doc: &Document, from: Boundary, to: Boundary, seen: &dyn Fn(Nod
 fn copy(doc: &Document, from: Boundary, to: Boundary, seen: &dyn Fn(NodeId) -> Seen, plain: bool) -> String {
     let (start, end) = match doc.compare_boundaries(from, to) {
         Some(Ordering::Greater) => (to, from),
-        Some(_) => (from, to),
-        None => return String::new(),
+        Some(Ordering::Less) => (from, to),
+        // Nor the elements around a caret.
+        Some(Ordering::Equal) | None => return String::new(),
     };
     let Some(root) = doc.document_element() else { return String::new() };
     let flow = Flow { doc, host: root, keeps: true };
@@ -538,7 +543,7 @@ fn copy(doc: &Document, from: Boundary, to: Boundary, seen: &dyn Fn(NodeId) -> S
         let n = node_at(at);
         std::iter::once(n).chain(doc.ancestors(n)).collect()
     };
-    let copy = Copy { doc, start, end, starts: path(start), ends: path(end), seen, plain };
+    let copy = Copy { doc, start, end, starts: path(start), ends: path(end), seen, plain, edge: Cell::new(false) };
     let Some(&common) = copy.starts.iter().find(|n| copy.ends.contains(n)) else { return String::new() };
     let mut top = common;
     while let Some(up) = doc.parent(top).filter(|&u| u != root) {
@@ -569,9 +574,27 @@ struct Copy<'a> {
     seen: &'a dyn Fn(NodeId) -> Seen,
     /// Only the texts.
     plain: bool,
+    /// The same: a block has begun or ended since the last one.
+    edge: Cell<bool>,
 }
 
 impl Copy<'_> {
+    /// Text without markup, in a line of its own if a block begins or ends in front of it.
+    fn write_plain(&self, text: &str, out: &mut String) {
+        // White space between two blocks is none.
+        if text.is_empty() || self.edge.get() && text.chars().all(flow::is_space) {
+            return;
+        }
+        self.end_line(out);
+        out.push_str(text);
+    }
+
+    fn end_line(&self, out: &mut String) {
+        if self.edge.take() && !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+
     fn write(&self, node: NodeId, (left, right): (bool, bool), shown: bool, depth: usize, out: &mut String) {
         let doc = self.doc;
         // What has no slot is not shown either.
@@ -593,7 +616,7 @@ impl Copy<'_> {
                 _ => text.len(),
             };
             let part = text.get(from..to).unwrap_or("");
-            return if self.plain { out.push_str(part) } else { clean::escape(part, out) };
+            return if self.plain { self.write_plain(part, out) } else { clean::escape(part, out) };
         }
         let name = flow::name(doc, node);
         if !doc.is_element(node) || name.is_empty() || matches!(name, "script" | "style" | "template") {
@@ -602,6 +625,14 @@ impl Copy<'_> {
         let seen = (self.seen)(node);
         if seen == Seen::Nothing {
             return;
+        }
+        if self.plain && name == "br" && seen == Seen::All {
+            self.end_line(out);
+            out.push('\n');
+        }
+        let block = self.plain && flow::is_block_name(name);
+        if block {
+            self.edge.set(true);
         }
         let shown = shown && seen == Seen::All && !self.plain;
         if shown {
@@ -640,6 +671,9 @@ impl Copy<'_> {
                 break;
             }
             at = doc.next_sibling(n);
+        }
+        if block {
+            self.edge.set(true);
         }
         if shown && !matches!(name, "br" | "hr" | "img" | "input" | "col" | "wbr" | "embed" | "source" | "track" | "link" | "meta" | "base" | "area" | "param") {
             out.extend(["</", name, ">"]);

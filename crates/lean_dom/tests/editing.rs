@@ -308,3 +308,138 @@ fn a_look_for_the_next_letter_holds_its_place() {
     p.editing.undo(&mut p.doc, p.host, false);
     assert!(!p.editing.held().contains(&p.at.0.node));
 }
+
+#[test]
+fn plain_text_has_no_looks() {
+    let plain = page_in("contenteditable=plaintext-only", "[a]");
+    let on = |p: &Page, name| p.editing.is_enabled(&p.doc, Some(p.at), name);
+    for name in ["bold", "createLink", "fontSize", "formatBlock", "foreColor"] {
+        assert!(!on(&plain, name) && on(&page("[a]"), name), "{name}");
+    }
+    assert!(on(&plain, "cut") && on(&plain, "insertText"));
+    assert!(!on(&page("a|"), "createLink") && on(&page("a|"), "fontSize"));
+}
+
+#[test]
+fn a_caret_copies_nothing() {
+    let p = page("<p><b>a|b</b></p>");
+    assert_eq!(copy_html(&p.doc, p.at.0, p.at.1, &|_| Seen::All), "");
+    assert_eq!(copy_text(&p.doc, p.at.0, p.at.1, &|_| Seen::All), "");
+}
+
+#[test]
+fn copied_text_has_lines() {
+    let text = |html| {
+        let p = page(html);
+        copy_text(&p.doc, p.at.0, p.at.1, &|_| Seen::All)
+    };
+    assert_eq!(text("[abc<br>def]"), "abc\ndef");
+    assert_eq!(text("[a<div>b</div>c]"), "a\nb\nc");
+    assert_eq!(text("[<p>a <b>b</b></p>\n<p>c</p>d<div>e<br></div><p><br></p>f]"), "a b\nc\nd\ne\n\nf");
+    assert_eq!(text("<ul>\n<li>a[b</li>\n<li>c]d</li>\n</ul>"), "b\nc");
+}
+
+#[test]
+fn a_line_break_of_two_letters_is_one() {
+    let mut p = page("a|b");
+    let node = p.at.0.node;
+    p.doc.set_text(node, "a\r\n\nb").expect("text");
+    let from = |i, back| {
+        let (a, b) = reach(&p.doc, Boundary::new(node, i), EditStep::Char, back, false, true).expect("a letter");
+        (a.offset, b.offset)
+    };
+    assert_eq!((from(1, false), from(3, false)), ((1, 3), (3, 4)));
+    assert_eq!((from(4, true), from(3, true)), ((3, 4), (1, 3)));
+}
+
+#[test]
+fn a_step_is_taken_back_as_a_whole_or_not_at_all() {
+    let mut p = page("<p>a|b</p>");
+    p.run(EditCommand::Paragraph);
+    assert_eq!(p.html(), "<p>a</p><p>b</p>");
+    // The last thing to be taken back does not fit any more.
+    let first = p.doc.descendants(p.host).find(|&n| p.doc.is_text(n)).expect("text");
+    p.doc.set_text(first, "").expect("text");
+    let before = p.html();
+    p.undo(false);
+    assert_eq!(p.html(), before);
+    assert!(!p.editing.can_undo(p.host, false) && !p.editing.can_undo(p.host, true));
+}
+
+/// A document that refuses to take back one of the nodes that it had.
+struct Refusing {
+    doc: Document,
+    made: Vec<NodeId>,
+    left: usize,
+    refused: bool,
+}
+
+impl EditTree for Refusing {
+    fn doc(&self) -> &Document {
+        &self.doc
+    }
+    fn insert(&mut self, parent: NodeId, child: NodeId, before: Option<NodeId>) -> bool {
+        if !self.refused && !self.made.contains(&child) {
+            if self.left == 0 {
+                self.refused = true;
+                return false;
+            }
+            self.left -= 1;
+        }
+        EditTree::insert(&mut self.doc, parent, child, before)
+    }
+    fn detach(&mut self, node: NodeId) -> bool {
+        EditTree::detach(&mut self.doc, node)
+    }
+    fn replace(&mut self, node: NodeId, at: usize, count: usize, text: &str) -> bool {
+        EditTree::replace(&mut self.doc, node, at, count, text)
+    }
+    fn set_attr(&mut self, node: NodeId, name: &str, value: Option<&str>) -> bool {
+        EditTree::set_attr(&mut self.doc, node, name, value)
+    }
+    fn element(&mut self, tag: &str) -> Option<NodeId> {
+        let new = EditTree::element(&mut self.doc, tag);
+        self.made.extend(new);
+        new
+    }
+    fn text(&mut self, text: &str) -> Option<NodeId> {
+        let new = EditTree::text(&mut self.doc, text);
+        self.made.extend(new);
+        new
+    }
+    fn copy(&mut self, node: NodeId) -> Option<NodeId> {
+        let new = EditTree::copy(&mut self.doc, node);
+        self.made.extend(new);
+        new
+    }
+    fn parse(&mut self, context: NodeId, html: &str) -> Vec<NodeId> {
+        EditTree::parse(&mut self.doc, context, html)
+    }
+}
+
+#[test]
+fn nothing_is_lost_if_it_cannot_be_moved() {
+    for (html, command) in [
+        ("<p>a|<b>b</b><i>c</i></p>", "insertParagraph"),
+        ("<p>a[</p><p>]<b>b</b>c</p>", "delete"),
+        ("<p><a href=x>a|b</a></p>", "unlink"),
+        ("<p>a|<b>b</b></p>", "insertUnorderedList"),
+    ] {
+        let mut times = 0;
+        loop {
+            let p = page(html);
+            let before = p.html();
+            let Page { doc, host, at, mut editing } = p;
+            let mut tree = Refusing { doc, made: Vec::new(), left: times, refused: false };
+            let done = editing.exec(&mut tree, at, command, "", false);
+            if !tree.refused {
+                assert!(done.is_some(), "{command}");
+                break;
+            }
+            let after = Page { doc: tree.doc, host, at, editing: Editing::default() }.html();
+            assert_eq!((after, done.is_none(), editing.can_undo(host, false)), (before, true, false), "{command} {times}");
+            times += 1;
+        }
+        assert!(times > 0, "{command} moves something");
+    }
+}

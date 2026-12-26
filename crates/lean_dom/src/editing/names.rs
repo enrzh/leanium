@@ -146,7 +146,10 @@ impl Editing {
         match name.as_str() {
             "undo" => self.can_undo(host.node, false),
             "redo" => self.can_undo(host.node, true),
-            "cut" | "createlink" => at.0 != at.1,
+            "cut" => at.0 != at.1,
+            "createlink" => !host.plain && at.0 != at.1,
+            // They do not take just any value.
+            "fontsize" | "formatblock" => !host.plain,
             _ => !host.plain || !matches!(command(&name, "x"), Some((Command::Format(_), _))),
         }
     }

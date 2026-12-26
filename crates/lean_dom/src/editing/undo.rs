@@ -42,11 +42,22 @@ fn size_of(doc: &Document, node: NodeId) -> usize {
 pub(crate) struct Logged<'t, T: Tree> {
     pub tree: &'t mut T,
     ops: Vec<Op>,
+    /// Something that was taken from its place could not go where it should.
+    lost: bool,
 }
 
 impl<'t, T: Tree> Logged<'t, T> {
     pub fn new(tree: &'t mut T) -> Self {
-        Logged { tree, ops: Vec::new() }
+        Logged { tree, ops: Vec::new(), lost: false }
+    }
+
+    /// If something is lost, all is made as it was before. Returns whether that was so.
+    pub fn restore_lost(&mut self) -> bool {
+        if self.lost {
+            let ops = std::mem::take(&mut self.ops);
+            all_or_none(self.tree, ops.iter().rev(), true);
+        }
+        std::mem::take(&mut self.lost)
     }
 
     pub fn has_changed(&self) -> bool {
@@ -74,10 +85,12 @@ impl<T: Tree> Tree for Logged<'_, T> {
         if before == Some(child) {
             return true;
         }
-        if self.doc().parent(child).is_some() && !self.take(child, true) {
+        let moves = self.doc().parent(child).is_some();
+        if moves && !self.take(child, true) {
             return false;
         }
         let done = self.tree.insert(parent, child, before);
+        self.lost |= moves && !done;
         if done {
             self.ops.push(Op::Insert { parent, child, before });
         }
@@ -275,9 +288,9 @@ impl History {
         let mut entry = if redo { stack.ahead.pop()? } else { stack.back.pop_back()? };
         entry.kind = None;
         let done = if redo {
-            entry.ops.iter().all(|op| run(tree, op, false))
+            all_or_none(tree, entry.ops.iter(), false)
         } else {
-            entry.ops.iter().rev().all(|op| run(tree, op, true))
+            all_or_none(tree, entry.ops.iter().rev(), true)
         };
         if !done {
             self.all.retain(|s| s.host != host);
@@ -314,6 +327,21 @@ fn merge(ops: &mut Vec<Op>, op: Op) {
         }
     }
     ops.push(op);
+}
+
+/// Does these steps, or takes them back. If one is not possible, those before it are undone
+/// again: none of them has left anything that would be in the way of that.
+fn all_or_none<'o, T: Tree>(tree: &mut T, ops: impl Iterator<Item = &'o Op>, back: bool) -> bool {
+    let mut done = Vec::new();
+    for op in ops {
+        if !run(tree, op, back) {
+            // One that fails here as well would leave the others without their ground.
+            let _ = done.into_iter().rev().all(|op| run(tree, op, !back));
+            return false;
+        }
+        done.push(op);
+    }
+    true
 }
 
 fn run<T: Tree>(tree: &mut T, op: &Op, back: bool) -> bool {
