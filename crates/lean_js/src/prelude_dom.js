@@ -259,6 +259,11 @@
       configurable: true,
     });
     const fill = ({ prototype }, names) => {
+      // V8 keeps what the object was like before each of hundreds of names, together megabytes,
+      // unless it is a table by then: that is what becomes of one that has lost something.
+      prototype.first = prototype.last = 0;
+      delete prototype.first;
+      delete prototype.last;
       for (const name of each(names)) {
         const accessor = property(name);
         const camel = name.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
