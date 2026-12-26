@@ -58,6 +58,7 @@ pub mod script;
 pub mod sealed;
 pub mod scroll;
 mod settings;
+pub mod stand_ins;
 pub mod stats;
 pub mod streams;
 pub mod threads;
@@ -69,7 +70,7 @@ mod zoom;
 #[cfg(target_os = "macos")]
 pub use browser::wanted;
 pub use browser::{Answer, Authenticator, Browser, Checker, Chooser, Notifier, Options, Reading, NO_SEARCH};
-pub use clipboard::Pasteboard;
+pub use clipboard::{keep_inside, Pasteboard};
 pub use keep::Recovery;
 pub use passwords::FILE as PASSWORDS;
 pub use settings::PAGE_PROCESSES;
