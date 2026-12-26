@@ -62,6 +62,8 @@ pub(crate) enum Mail {
     Database,
     /// What an interrupt has cut off, see `event_loop::put_off`.
     Rest,
+    /// V8 has something to do on this thread, see `platform::pump`.
+    Platform,
 }
 
 #[derive(Default)]

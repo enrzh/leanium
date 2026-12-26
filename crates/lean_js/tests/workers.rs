@@ -999,3 +999,22 @@ fn a_first_script_from_another_origin_is_refused() {
     }
     assert_eq!(js.eval("said", "test.js").unwrap().to_string(), "refused");
 }
+
+/// V8 compiles WebAssembly on other threads and finishes on that of the runtime,
+/// which may be asleep by then. Squoosh waited for its encoder for good.
+#[test]
+fn webassembly_that_is_compiled_wakes_who_waits() {
+    const TIMES: &str = "const bytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 10, 4, 1, 2, 0, 11]); \
+        const times = async (n) => { for (let i = 0; i < n; i++) await WebAssembly.instantiate(bytes.slice()); return 'compiled'; };";
+    let worker = format!("{TIMES} onmessage = async (e) => postMessage(await times(e.data));");
+    let mut page = Page::new(&[("w.js", &worker)]);
+    page.worker("{}");
+    page.run("w.postMessage(5)");
+    page.until("seen.join() === 'compiled'");
+    // The page itself, which only does something once it is told to.
+    page.run(&format!("{TIMES} times(5).then((x) => seen.push(x)); 0"));
+    while page.run("seen.length") != "2" {
+        page.js.run_until_idle(Duration::from_millis(100));
+        assert!(page.run("seen.length") == "2" || page.js.wait_for_messages(Duration::from_secs(10)));
+    }
+}

@@ -297,7 +297,7 @@ impl JsRuntime {
                 .external_references(std::borrow::Cow::Borrowed(crate::snapshot::references()));
         }
         let mut isolate = v8::Isolate::new(params);
-        platform::open_tasks(&isolate);
+        platform::open_tasks(&isolate, &link.0);
         isolate.set_slot(buffers);
         isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
         isolate.set_capture_stack_trace_for_uncaught_exceptions(true, 10);

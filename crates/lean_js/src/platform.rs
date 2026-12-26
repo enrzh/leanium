@@ -3,12 +3,14 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::ops::Range;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use v8::PagePermission;
 
 use crate::error::{JsError, JsErrorKind};
+use crate::messages::{Mail, Mailbox};
 use crate::{ffi, stores};
 
 /// How V8 executes code.
@@ -107,7 +109,7 @@ pub(crate) fn pump(isolate: &v8::Isolate) {
     loop {
         // A statement of its own, so that the lock is not held while the task
         // runs: it may queue others.
-        let next = tasks().get_mut(&key).and_then(Queue::take_due);
+        let next = tasks().get_mut(&key).and_then(Queue::next);
         let Some(task) = next else { return };
         task.run();
     }
@@ -120,9 +122,34 @@ struct Queue {
     delayed: Vec<(Instant, v8::Task)>,
     /// The isolate is going away: nothing will run any more.
     closed: bool,
+    /// Who is told when another thread has queued something, such as a module of
+    /// WebAssembly that is compiled: the runtime may be asleep.
+    mail: Weak<Mailbox>,
+    told: bool,
+    /// The thread that the runtime was last seen on.
+    thread: Option<ThreadId>,
 }
 
 impl Queue {
+    fn next(&mut self) -> Option<v8::Task> {
+        let task = self.take_due();
+        if task.is_none() {
+            self.told = false;
+            self.thread = Some(std::thread::current().id());
+        }
+        task
+    }
+
+    /// The mailbox, if there has to be a letter for the task that came just now.
+    fn to_tell(&mut self) -> Option<Arc<Mailbox>> {
+        if self.told || self.thread == Some(std::thread::current().id()) {
+            return None;
+        }
+        let mail = self.mail.upgrade();
+        self.told = mail.is_some();
+        mail
+    }
+
     fn take_due(&mut self) -> Option<v8::Task> {
         if let Some(task) = self.ready.pop_front() {
             return Some(task);
@@ -149,11 +176,13 @@ fn tasks() -> MutexGuard<'static, Queues> {
 
 /// Call it for an isolate that was just made, in case its address had been
 /// another's.
-pub(crate) fn open_tasks(isolate: &v8::Isolate) {
-    tasks()
-        .entry(ffi::isolate_key(isolate))
-        .or_default()
-        .closed = false;
+pub(crate) fn open_tasks(isolate: &v8::Isolate, mail: &Arc<Mailbox>) {
+    let mut tasks = tasks();
+    let queue = tasks.entry(ffi::isolate_key(isolate)).or_default();
+    queue.closed = false;
+    queue.told = false;
+    queue.mail = Arc::downgrade(mail);
+    queue.thread = Some(std::thread::current().id());
 }
 
 /// Drops the work of an isolate that is about to be disposed, and what is
@@ -225,23 +254,30 @@ pub fn use_lean_malloc() {
 struct Platform;
 
 fn queue(isolate: *mut c_void, task: v8::Task, delay: Option<f64>) {
-    let refused = {
+    let (refused, mail) = {
         let mut tasks = tasks();
         let queue = tasks.entry(isolate as usize).or_default();
         if queue.closed {
-            Some(task)
+            (Some(task), None)
         } else {
+            let mut mail = None;
             match delay {
-                None => queue.ready.push_back(task),
+                None => {
+                    queue.ready.push_back(task);
+                    mail = queue.to_tell();
+                }
                 Some(seconds) => {
                     let delay = Duration::try_from_secs_f64(seconds).unwrap_or_default();
                     queue.delayed.push((Instant::now() + delay, task));
                 }
             }
-            None
+            (None, mail)
         }
     };
     drop(refused);
+    if let Some(mail) = mail {
+        mail.push(Mail::Platform);
+    }
 }
 
 /// Address ranges for machine code. They are made in a way of their own, so
