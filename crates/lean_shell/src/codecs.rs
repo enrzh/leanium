@@ -84,11 +84,11 @@ fn is_number(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// What `canPlayType` says of WebM; `None` if it is something else.
+/// What `canPlayType` says of WebM and of sound in Ogg; `None` if it is something else.
 pub(crate) fn webm(essence: &str, codecs: Option<&str>) -> Option<MediaSupport> {
     let film = match essence {
         "video/webm" => true,
-        "audio/webm" => false,
+        "audio/webm" | "audio/ogg" | "application/ogg" => false,
         _ => return None,
     };
     let video = || decodes(Codec::Vp9) || decodes(Codec::Av1);

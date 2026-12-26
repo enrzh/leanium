@@ -16,6 +16,7 @@ use lean_js::{BufferSettings, MediaAppended, SourceAnswer, SourceOrder};
 use crate::codecs::kind_of;
 use crate::held::Held;
 use crate::matroska::{self, Use};
+use crate::ogg;
 use crate::segments::{self, Config, Event, Sample, AUDIO, VIDEO};
 use crate::stream::HELD;
 
@@ -336,6 +337,8 @@ struct Timeline {
 enum Parser {
     Mp4(segments::Parser),
     WebM(Box<matroska::Parser>),
+    /// Only of a file.
+    Ogg(Box<ogg::Parser>),
 }
 
 impl Parser {
@@ -350,6 +353,7 @@ impl Parser {
         match self {
             Parser::Mp4(p) => p.held(),
             Parser::WebM(p) => p.held(),
+            Parser::Ogg(p) => p.held(),
         }
     }
 
@@ -357,6 +361,7 @@ impl Parser {
         match self {
             Parser::Mp4(p) => p.is_inside(),
             Parser::WebM(p) => p.is_inside(),
+            Parser::Ogg(_) => false,
         }
     }
 
@@ -364,6 +369,7 @@ impl Parser {
         match self {
             Parser::Mp4(p) => p.reset(),
             Parser::WebM(p) => p.reset(),
+            Parser::Ogg(_) => {}
         }
     }
 
@@ -371,6 +377,7 @@ impl Parser {
         match self {
             Parser::Mp4(p) => p.push(bytes, take),
             Parser::WebM(p) => p.push(bytes, take),
+            Parser::Ogg(p) => p.push(bytes, take),
         }
     }
 }
@@ -791,13 +798,20 @@ impl Stock {
     /// The only buffer of a file.
     pub const FILE: u32 = 1;
 
-    /// For a file of WebM.
-    pub fn of_file(purpose: Use) -> Stock {
+    /// For a file of WebM, or of Ogg.
+    pub fn of_file(purpose: Use, is_ogg: bool) -> Stock {
+        Stock::with(match is_ogg {
+            true => Parser::Ogg(Box::new(ogg::Parser::new())),
+            false => Parser::WebM(Box::new(matroska::Parser::new(purpose))),
+        })
+    }
+
+    fn with(parser: Parser) -> Stock {
         let stock = Stock::default();
         let mut line = Timeline::new([false; 2]);
         line.free = true;
         let buffer = Buffer {
-            parser: Parser::WebM(Box::new(matroska::Parser::new(purpose))),
+            parser,
             line,
             held: HELD.share(),
         };
@@ -813,6 +827,32 @@ impl Stock {
     pub fn webm<T>(&self, ask: impl FnOnce(&mut matroska::Parser) -> T) -> Option<T> {
         self.file(|b| match &mut b.parser {
             Parser::WebM(p) => Some(ask(p)),
+            _ => None,
+        })?
+    }
+
+    /// The same for Ogg.
+    pub fn ogg<T>(&self, ask: impl FnOnce(&mut ogg::Parser) -> T) -> Option<T> {
+        self.file(|b| match &mut b.parser {
+            Parser::Ogg(p) => Some(ask(p)),
+            _ => None,
+        })?
+    }
+
+    /// From where a file is read for a time, and the time that is there.
+    pub fn place_before(&self, at: i64) -> Option<(i64, u64)> {
+        self.file(|b| match &b.parser {
+            Parser::WebM(p) => p.place_before(at),
+            Parser::Ogg(p) => p.place_before(at),
+            Parser::Mp4(_) => None,
+        })?
+    }
+
+    /// The first place of a file that is known.
+    pub fn first_place(&self) -> Option<(i64, u64)> {
+        self.file(|b| match &b.parser {
+            Parser::WebM(p) => p.first_place(),
+            Parser::Ogg(p) => p.first_place(),
             Parser::Mp4(_) => None,
         })?
     }
@@ -825,7 +865,11 @@ impl Stock {
 
     /// Up to where the file has been read.
     pub fn time(&self) -> Option<i64> {
-        self.webm(|p| p.time())?
+        self.file(|b| match &b.parser {
+            Parser::WebM(p) => p.time(),
+            Parser::Ogg(p) => p.time(),
+            Parser::Mp4(_) => None,
+        })?
     }
 
     /// Bytes that are kept.
@@ -835,8 +879,12 @@ impl Stock {
 
     /// Forgets all samples: what comes next is from another place of the file.
     pub fn clear(&self, place: u64) {
-        self.webm(|p| p.jump(place));
         self.file(|b| {
+            match &mut b.parser {
+                Parser::WebM(p) => p.jump(place),
+                Parser::Ogg(p) => p.jump(place),
+                Parser::Mp4(_) => {}
+            }
             for lane in b.line.all() {
                 let next = lane.next;
                 *lane = Lane::new(lane.config.clone());

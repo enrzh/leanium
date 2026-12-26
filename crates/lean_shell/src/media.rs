@@ -46,7 +46,7 @@ use crate::security::{
 use crate::segments::AUDIO;
 use crate::web_audio::Tap;
 use crate::stream::{Reader, Stream, HELD, MAX_WHOLE, SOUND as CLIP};
-use crate::webm::is_webm;
+use crate::webm::is_ours;
 
 /// Players that a document has at once.
 const MAX_PLAYERS: usize = 32;
@@ -1060,7 +1060,7 @@ fn play(commands: &Receiver<Command>, mut player: Player, id: MediaId) {
 
 fn obey(player: &mut Player, id: MediaId, command: Command) {
     match command {
-        Command::Load(stream) if is_webm(&stream) => player.webm = Some(stream),
+        Command::Load(stream) if is_ours(&stream) => player.webm = Some(stream),
         Command::Load(stream) => player.loaded(id, stream),
         // Of another kind of player.
         Command::Fed => {}
@@ -1150,7 +1150,9 @@ mod tests {
         let says = |t| can_play_type(t) != MediaSupport::No;
         assert_eq!(says("audio/mpeg"), mac);
         assert_eq!(says("audio/mp4; codecs=\"mp4a.40.2\""), mac);
-        assert!(!says("audio/ogg"));
+        assert_eq!(says("audio/ogg"), mac);
+        assert_eq!(says("audio/ogg; codecs=opus"), mac);
+        assert!(!says("audio/ogg; codecs=vp9") && !says("audio/ogg; codecs=flac") && !says("video/ogg"));
         assert_eq!(says("video/mp4; codecs=\"avc1.42E01E, mp4a.40.2\""), mac);
         assert!(!says("video/mp4; codecs=\"hvc1\""));
         assert!(!says("audio/mp4; codecs=\"avc1.42E01E\""));

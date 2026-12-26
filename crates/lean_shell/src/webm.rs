@@ -1,8 +1,9 @@
-//! Plays a file of WebM. The system does not know the container, so its samples
+//! Plays a file of WebM, or of Ogg. The system does not know the container, so its samples
 //! go where those of a `MediaSource` go: a [`Feeder`] reads the file for the
 //! player of [`mse_play`](crate::mse_play), some seconds ahead of what plays, and
 //! lets it forget what is behind. It never waits for bytes, but for the list of
-//! places at the first jump.
+//! places at the first jump, and in Ogg for the end of the file, which alone says
+//! how long it is.
 
 use std::sync::Arc;
 
@@ -10,6 +11,7 @@ use lean_js::{MediaFailure, SourceAnswer, SourceOrder};
 
 use crate::matroska::{Use, MARK, MAX_CUES};
 use crate::mse::{seconds, Stock};
+use crate::ogg;
 use crate::stream::{Stream, PICTURES, SOUND};
 
 /// What is read at once, and by one call.
@@ -26,11 +28,13 @@ const SECOND: i64 = 1_000_000;
 /// Clusters that are tried for a place, when the first ones have no start.
 const MAX_TRIES: u32 = 8;
 
-/// Whether a file is one of WebM or Matroska. Waits for its first bytes.
-pub(crate) fn is_webm(stream: &Stream) -> bool {
-    stream
-        .exact(SOUND, 0, MARK.len())
-        .is_some_and(|b| b == MARK)
+/// Whether a file is one of WebM, Matroska or Ogg. Waits for its first bytes.
+pub(crate) fn is_ours(stream: &Stream) -> bool {
+    begins(stream, MARK) || begins(stream, ogg::MARK)
+}
+
+fn begins(stream: &Stream, mark: [u8; 4]) -> bool {
+    stream.exact(SOUND, 0, mark.len()).is_some_and(|b| b == mark)
 }
 
 /// Why it ends.
@@ -55,6 +59,7 @@ pub(crate) struct Feeder {
 impl Feeder {
     /// The feeder of a file and what it feeds; of a `<video>` if it `shows`.
     pub fn new(stream: Arc<Stream>, shows: bool) -> (Feeder, Arc<Stock>) {
+        let is_ogg = begins(&stream, ogg::MARK);
         stream.release(SOUND);
         let feeder = Feeder {
             stream,
@@ -65,7 +70,7 @@ impl Feeder {
             tried: None,
         };
         let purpose = if shows { Use::Film } else { Use::Sound };
-        (feeder, Arc::new(Stock::of_file(purpose)))
+        (feeder, Arc::new(Stock::of_file(purpose, is_ogg)))
     }
 
     /// Whether it has to look for bytes again soon.
@@ -93,6 +98,7 @@ impl Feeder {
             let why = "the media could not be fetched";
             return Err((MediaFailure::Network, why));
         }
+        self.measure(stock);
         let known = stock.info().is_some();
         if let Some(to) = self.wanted.filter(|_| known) {
             self.wanted = None;
@@ -142,6 +148,7 @@ impl Feeder {
                 SourceAnswer::Appended(_) if stock.info().is_some() => self.end(stock)?,
                 _ => return Err(DAMAGED),
             }
+            self.measure(stock);
         }
         Ok(None)
     }
@@ -155,6 +162,22 @@ impl Feeder {
             stock.order(SourceOrder::Duration(seconds(info.finish)));
         }
         Ok(())
+    }
+
+    /// Reads how long a file of Ogg is, once, if that does not take the whole file.
+    fn measure(&self, stock: &Stock) {
+        if !self.stream.is_open_to_all() || stock.ogg(|p| p.wants_end()) != Some(true) {
+            return;
+        }
+        let read = || {
+            let len = self.stream.len()?;
+            let from = len.saturating_sub(ogg::TAIL);
+            let tail = self.stream.exact(PICTURES, from, len - from)?;
+            stock.ogg(|p| p.learn_end(&tail, from as u64))?
+        };
+        if let Some(long) = read() {
+            stock.order(SourceOrder::Duration(seconds(long)));
+        }
     }
 
     /// Reads the list of places, once, if that does not take the whole file.
@@ -180,8 +203,8 @@ impl Feeder {
     /// Goes to the cluster for a time, unless that comes next in any case.
     fn find(&mut self, stock: &Stock, at: i64) {
         self.tried = None;
-        let found = stock.webm(|p| p.place_before(at).or_else(|| p.first_place()));
-        let Some((time, place)) = found.flatten() else {
+        let found = stock.place_before(at).or_else(|| stock.first_place());
+        let Some((time, place)) = found else {
             return;
         };
         let comes = stock.time().is_some_and(|now| now <= at) && place <= self.place as u64;
@@ -196,8 +219,8 @@ impl Feeder {
         let Some((time, tries)) = self.tried.filter(|t| t.1 < MAX_TRIES) else {
             return false;
         };
-        let found = stock.webm(|p| p.place_before(time.saturating_sub(1)));
-        let Some((time, place)) = found.flatten() else {
+        let found = stock.place_before(time.saturating_sub(1));
+        let Some((time, place)) = found else {
             return false;
         };
         self.jump(stock, time, place, tries + 1);
@@ -238,7 +261,7 @@ mod tests {
     fn a_file_that_is_here() {
         let stream = stream(RED);
         stream.finish();
-        assert!(is_webm(&stream));
+        assert!(is_ours(&stream));
         let (mut feeder, stock) = Feeder::new(stream, false);
         assert!(feeder.waits());
         assert_eq!(feeder.step(&stock, 0, false, HEARD).unwrap(), None);
@@ -279,12 +302,31 @@ mod tests {
     }
 
     #[test]
+    fn ogg_tells_its_length_and_goes_anywhere() {
+        const TONE: &[u8] = include_bytes!("../tests/data/tone-opus.ogg");
+        let stream = Stream::new();
+        assert!(stream.start(Some(TONE.len()), false) && stream.append(0, TONE));
+        stream.finish();
+        assert!(is_ours(&stream));
+        let (mut feeder, stock) = Feeder::new(stream, false);
+        assert_eq!(feeder.step(&stock, 0, false, HEARD).unwrap(), None);
+        let info = stock.info().unwrap();
+        assert!((info.duration - 3.0).abs() < 0.01, "{}", info.duration);
+        for at in [2_500_000, 1_000_000, 0] {
+            stock.clear(TONE.len() as u64);
+            feeder.seek(at);
+            assert_eq!(feeder.step(&stock, at, true, HEARD).unwrap(), None);
+            assert_eq!(stock.span(at, HEARD), Some(i64::MAX), "{at}");
+        }
+    }
+
+    #[test]
     fn what_cannot_be_played() {
         for bad in [&RED[..200], b"\x1a\x45\xdf\xa3 and nothing else"] {
             let stream = Stream::new();
             assert!(stream.start(Some(bad.len()), false) && stream.append(0, bad));
             stream.finish();
-            assert!(is_webm(&stream));
+            assert!(is_ours(&stream));
             let (mut feeder, stock) = Feeder::new(stream, true);
             assert!(feeder.step(&stock, 0, true, [true; 2]).is_err());
         }
