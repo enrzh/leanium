@@ -710,3 +710,94 @@ fn the_page_is_seen_through_a_far_frame() {
         c >> 8 & 0xff == 0 && (125..=130).contains(&red) && (125..=130).contains(&blue)
     });
 }
+
+/// Each frame says what became of it; `/player` fills the screen at a click.
+const PLAYERS: Pages = &[
+    ("/", "", "<title>-</title><div style='height:50px'></div>
+        <iframe src='FAR/player' width=300 height=100 allow='fullscreen'></iframe>
+        <iframe src='FAR/player' width=300 height=100></iframe>
+        <iframe src='FAR/outer' width=300 height=100 allowfullscreen></iframe><div style='height:3000px'></div>
+        <script>onmessage = (e) => document.title = e.data;
+        document.onfullscreenchange = () => document.body.dataset.is = document.fullscreenElement ? document.fullscreenElement.tagName : 'none'</script>"),
+    ("/outer", "", "<iframe src='THIRD/player' width=200 height=50 allow='fullscreen'></iframe><iframe src='THIRD/player' width=200 height=50></iframe>"),
+    ("/player", "", "<body style='background:#f00'><div id=a style='height:20px;background:#0a0'></div><script>
+        const say = (what) => top.postMessage(what, '*');
+        onmousedown = () => a.requestFullscreen().catch(() => say('refused'));
+        document.onfullscreenchange = () => say(document.fullscreenElement ? 'fills' : 'left')</script>"),
+];
+
+/// Whom the notice names, the page first, without ports.
+fn filler(b: &Browser) -> Vec<String> {
+    let bare = |s: &String| s.split(':').next().unwrap_or_default().to_owned();
+    b.fullscreen().map(|n| [Some(&n.page), n.frame.as_ref(), Some(&n.asker)].into_iter().flatten().map(bare).collect()).unwrap_or_default()
+}
+
+#[test]
+fn a_far_frame_fills_the_screen_if_all_around_let_it() {
+    let mut t = Bench::open(PLAYERS);
+    t.colored((10, 60), 0x00_aa00);
+    t.colored((10, 100), 0xff_0000);
+    for _ in 0..2 {
+        t.click(100.0, 100.0);
+        t.titled("fills");
+        assert_eq!(filler(&t.b), ["127.0.0.1", "localhost", "localhost"]);
+        t.colored((500, 300), 0x00_aa00);
+        assert_eq!(t.eval("document.body.dataset.is"), "IFRAME");
+        t.key("Escape");
+        // Nobody is asked.
+        assert!(t.b.fullscreen().is_none());
+        t.titled("left");
+        t.colored((500, 300), 0xff_ffff);
+        assert_eq!(t.eval("document.body.dataset.is"), "none");
+    }
+    // This one is not let,
+    t.click(100.0, 200.0);
+    t.titled("refused");
+    assert!(t.b.fullscreen().is_none());
+    // and in the last one, one of the two is.
+    t.eval("document.title = '-'; 0");
+    t.click(100.0, 290.0);
+    t.titled("fills");
+    assert_eq!(filler(&t.b), ["127.0.0.1", "localhost", "third.localhost"]);
+    t.colored((500, 300), 0x00_aa00);
+    t.key("Escape");
+    t.titled("left");
+    t.click(100.0, 315.0);
+    t.titled("refused");
+    assert!(t.b.fullscreen().is_none());
+}
+
+/// The frame goes away, and the page takes it out.
+#[test]
+fn nothing_fills_the_screen_when_its_frame_is_gone() {
+    for end in ["document.querySelector('iframe').remove(); 0", "document.exitFullscreen(); 0"] {
+        let mut t = Bench::open(PLAYERS);
+        t.click(100.0, 100.0);
+        t.titled("fills");
+        t.eval(end);
+        t.until("the end", |t| t.b.fullscreen().is_none());
+        t.colored((500, 300), 0xff_ffff);
+    }
+}
+
+const FORBIDS: Pages = &[
+    ("/", "permissions-policy: fullscreen=(self)\r\n", "<title>-</title><iframe src='FAR/player' width=300 height=100 allow='fullscreen *' allowfullscreen></iframe>
+        <div id=a style='width:100px;height:100px;background:#00f'></div>
+        <script>onmessage = (e) => document.title = e.data; a.onmousedown = () => a.requestFullscreen()</script>"),
+    PLAYERS[2],
+];
+
+#[test]
+fn the_header_of_the_page_counts_for_far_frames() {
+    let mut t = Bench::open(FORBIDS);
+    t.click(100.0, 50.0);
+    t.titled("refused");
+    assert!(t.b.fullscreen().is_none());
+    // The page itself may.
+    t.click(50.0, 150.0);
+    t.until("the page", |t| t.b.fullscreen().is_some());
+    assert_eq!(filler(&t.b), ["127.0.0.1", "127.0.0.1"]);
+    t.colored((500, 300), 0x00_00ff);
+    t.key("Escape");
+    t.colored((500, 300), 0xff_ffff);
+}

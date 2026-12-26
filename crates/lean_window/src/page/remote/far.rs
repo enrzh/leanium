@@ -17,6 +17,7 @@
 //! | frame: copied text     | the user has just copied there                      |
 //! | frame: list, new tab   | the user has just pressed something in it; a list opens where the frame is seen |
 //! | frame: the page is to go elsewhere | its document may, by its sandbox and presses |
+//! | either: it fills the screen | see `screen`: a press in it, and the browser has judged all around it |
 //! | frame: anything of a page | never: the process is given up                   |
 //!
 //! Nothing here waits for a process of frames, not even for its start: that is done
@@ -45,6 +46,7 @@ mod input;
 mod keyboard;
 mod nest;
 mod past;
+mod screen;
 
 /// Most processes for frames of one page, and of all pages.
 const MAX_SITES: usize = 8;
@@ -334,6 +336,7 @@ pub(super) struct Far {
     keyboard: keyboard::Keyboard,
     hovered: Option<u32>,
     list: Option<u32>,
+    screens: screen::Screens,
     /// The last look of the pointer that the page wanted.
     hover: Option<Update>,
     /// Clicks and movements of the wheel that the page was sent.
@@ -379,6 +382,7 @@ impl Far {
             keyboard: keyboard::Keyboard::default(),
             hovered: None,
             list: None,
+            screens: screen::Screens::default(),
             hover: None,
             recent: VecDeque::new(),
             downs: Vec::new(),
@@ -662,6 +666,7 @@ impl Far {
             charset: whole.charset,
             headers: whole.headers,
             sandbox,
+            fullscreen: frame.around.lets(),
             referrer,
             me,
             depth: u8::try_from(frame.depth).unwrap_or(u8::MAX),
@@ -687,6 +692,7 @@ impl Far {
 
     /// Does what there is to do, and hears the processes of the frames.
     fn step(&mut self) {
+        self.follow_screen();
         self.arrive();
         while let Ok((number, process)) = self.started.1.try_recv() {
             match process {
@@ -788,6 +794,7 @@ impl Far {
                     self.write(parent, *letter);
                 }
             }
+            Word::Screen(said) => self.screen_around(number, said),
             Word::Close => {
                 self.leave(number, self.parent(number));
                 self.quit(number);
@@ -931,6 +938,7 @@ impl Far {
                 }
             }
             Word::Letter(letter) => self.write(Some(number), *letter),
+            Word::Screen(said) => self.screen(Some(number), said, &mut None),
             _ => return Err("what only others say of a frame".into()),
         }
         Ok(())

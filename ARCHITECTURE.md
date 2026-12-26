@@ -149,12 +149,13 @@ anything (`lean_sys::fence`). What they send is checked and bounded by `lean_ipc
   covers them in the page, gives them input, and writes the origin on letters
   between the processes. What is typed after a press waits in the browser until the
   processes have said where that went (`remote/far/keyboard.rs`). Such a frame can have others in it, also one of the site of
-  the page, up to four deep (`remote/far/nest.rs`). A page shares its limits for requests, sockets,
+  the page, up to four deep (`remote/far/nest.rs`). Whether it may fill the screen is judged in the
+  browser for all that is around it, and Esc needs no process (`remote/far/screen.rs`). A page shares its limits for requests, sockets,
   loudspeakers and decoders with these frames. Scrollbars of boxes and the
   controls of players go to the window as marks (`lean_ipc::favor::Marks`). What
   does not work there yet: frames of another site inside of a frame of the same one
-  (they stay empty), and in those of another site find, print and full screen; in any
-  page process fixed and sticky boxes, full screen, answers in parts, freezing
+  (they stay empty), and in those of another site find and print; in any
+  page process fixed and sticky boxes, answers in parts, freezing
   and memory figures. The list is at the top of `remote.rs`. *Merged with wave38
   and wave39, not built yet; nor is wave40.*
 - `leanium-decode` (`lean_decode`): AVIF, sound and H.264. Each film and each sound

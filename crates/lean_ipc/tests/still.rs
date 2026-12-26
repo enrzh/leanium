@@ -3,7 +3,7 @@
 use lean_ipc::act::Act;
 use lean_ipc::devices::{asked, question, DecoderAct, DecoderNews, Refusal, SpeakerAct, SpeakerNews};
 use lean_ipc::favor::{Ask, Deed, Favor, List, Marks, Picked, PlayerMark, Post, Question, Reply, Saved, ScrollMark};
-use lean_ipc::frame_want::{Framed, Shown, MAX_SANDBOXES, UNKNOWN};
+use lean_ipc::frame_want::{Framed, Lets, Shown, MAX_LET, MAX_LET_ORIGIN, MAX_SANDBOXES, UNKNOWN};
 use lean_ipc::media;
 use lean_ipc::socket::{SocketAct, SocketNews, MAX_PART};
 use lean_ipc::still::{Down, Laid, Open, Up, Window};
@@ -43,11 +43,18 @@ fn messages_arrive_as_sent() {
     there_and_back(Up::Meta(7, Meta::Referrer("no-referrer".into())));
     there_and_back(Down::Got(Got { status: 200, headers, charset: Some("utf-8".into()), length: 1, ..Got::default() }));
     // The document of a frame.
-    let frame = Framed { sandbox: vec!["allow-scripts".into(), String::new()], led_by: UNKNOWN, form: true };
+    let frame = Framed { sandbox: vec!["allow-scripts".into(), String::new()], led_by: UNKNOWN, form: true, fullscreen: Lets { all: false, origins: vec!["http://b.test".into()] } };
     there_and_back(Up::Want(Want { document: 2, frame: Some(frame), ..Want::default() }));
     there_and_back(Down::Got(Got { shown: Some(Shown { document: 3, kind: 2, referrer: "http://a.test/".into() }), ..Got::default() }));
     let much = Framed { sandbox: vec![String::new(); MAX_SANDBOXES + 1], ..Framed::default() };
     assert!(is_refused(&Up::Want(Want { frame: Some(much), ..Want::default() })));
+    // Too many origins, or too long ones, are left out.
+    let much = Framed { fullscreen: Lets { all: false, origins: vec!["o".into(); MAX_LET + 1] }, ..Framed::default() };
+    let long = Framed { fullscreen: Lets { all: false, origins: vec!["o".repeat(MAX_LET_ORIGIN + 1)] }, ..Framed::default() };
+    for (frame, kept) in [(much, MAX_LET), (long, 0)] {
+        let sent = hostile(&Up::Want(Want { frame: Some(frame), ..Want::default() }), |_| {});
+        assert!(matches!(sent, Ok(Up::Want(Want { frame: Some(f), .. })) if f.fullscreen.origins.len() == kept));
+    }
     there_and_back(Down::Piece(vec![7]));
     there_and_back(Down::Refused("no".into()));
     there_and_back(Down::FindLink("next".into()));
@@ -215,7 +222,7 @@ fn decoders_and_loudspeakers() {
 #[test]
 fn words_about_far_frames() {
     use lean_ipc::act::Tell;
-    use lean_ipc::far_frame::{block, Letter, Near, Opened, Place, State, Word, MAX_FRAMES, MAX_LETTER, MAX_PIXELS};
+    use lean_ipc::far_frame::{block, Letter, Near, Opened, Place, Screen, State, Word, MAX_FRAMES, MAX_LETTER, MAX_PIXELS};
     let window = Window { width: 300.0, height: 150.0, scale: 2.0 };
     let around = vec![
         Near { id: 0, around: None, name: String::new(), origin: Some(Some("http://a.test".into())) },
@@ -229,6 +236,7 @@ fn words_about_far_frames() {
         charset: None,
         headers: vec![("content-security-policy".into(), "default-src 'self'".into())],
         sandbox: vec!["allow-scripts".into()],
+        fullscreen: Lets { all: true, origins: Vec::new() },
         referrer: "http://a.test/".into(),
         me: 2,
         depth: 1,
@@ -261,6 +269,10 @@ fn words_about_far_frames() {
         Word::Out(11, false),
         Word::Tell(Tell::KeyDefault),
         Word::List(None),
+        Word::Screen(Screen::Ask(1 << 40, 3)),
+        Word::Screen(Screen::Granted(1)),
+        Word::Screen(Screen::Refused(2)),
+        Word::Screen(Screen::Left),
         Word::Picture(300, 150),
         Word::Origin(None),
         Word::Home(Box::default()),

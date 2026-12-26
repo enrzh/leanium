@@ -16,6 +16,7 @@
 //! Origins are the real ones, after sandboxes: an opaque one is the same as no
 //! other, and only `*` lets it in. What cannot be understood lets nobody in.
 
+use lean_ipc::frame_want::{Lets, MAX_LET};
 use lean_style::Url;
 
 use super::origin::Origin;
@@ -176,6 +177,31 @@ impl Grant {
             true => Grant::Lists(vec![List::default()]),
         }
     }
+
+    /// The same for another process: one list of those that all agree on. `own` is the
+    /// origin of the document with the frame.
+    pub fn lets(&self, own: &Origin) -> Lets {
+        let origins = |all: &[Origin]| all.iter().filter(|o| !o.is_opaque()).map(Origin::to_string).take(MAX_LET).collect();
+        match self {
+            Grant::Same => Lets { all: false, origins: origins(std::slice::from_ref(own)) },
+            Grant::Lists(lists) => match lists.iter().find(|l| !l.all) {
+                None => Lets { all: true, origins: Vec::new() },
+                Some(first) => {
+                    let agreed: Vec<Origin> = first.origins.iter().filter(|o| lists.iter().all(|l| l.has(o))).cloned().collect();
+                    Lets { all: false, origins: origins(&agreed) }
+                }
+            },
+        }
+    }
+}
+
+impl From<&Lets> for Grant {
+    /// From another process. What is no origin there is nobody's.
+    fn from(lets: &Lets) -> Grant {
+        let mut list = List { all: lets.all, origins: Vec::new() };
+        lets.origins.iter().for_each(|o| list.add(o));
+        Grant::Lists(vec![list])
+    }
 }
 
 #[cfg(test)]
@@ -246,6 +272,28 @@ mod tests {
         let silent = |src: &'static str| Embedding::new(&page("https://a.test/", ""), None).with_fullscreen(None, false, move || Some(url(src)));
         assert!(!silent("https://b.test/").document(&url("https://a.test/"), &[], None).allows_fullscreen());
         assert!(silent("https://a.test/1").document(&url("https://a.test/2"), &[], None).allows_fullscreen());
+    }
+
+    #[test]
+    fn it_is_the_same_in_another_process() {
+        let a = Origin::of(&url("https://a.test/"));
+        let there = |allow: Option<&str>, legacy, src: &str| Grant::from(&Grant::new(allow, legacy, &a, || Some(Origin::of(&url(src)))).lets(&a));
+        let may = |grant: &Grant, to: &str| {
+            let e = Embedding::new(&page("https://a.test/", ""), None).with_grant(grant.clone());
+            e.document(&url(to), &[], None).allows_fullscreen()
+        };
+        let b = there(Some("fullscreen"), false, "https://b.test:8443/x");
+        assert!(may(&b, "https://b.test:8443/y") && !may(&b, "https://b.test/") && !may(&b, "https://a.test/"));
+        let all = there(None, true, "https://b.test/");
+        assert!(may(&all, "https://c.test/") && may(&all, "data:text/html,x"));
+        let none = there(None, false, "https://b.test/");
+        assert!(!may(&none, "https://b.test/") && !may(&none, "https://a.test/"));
+        let same = there(None, false, "https://a.test/");
+        assert!(may(&same, "https://a.test/") && !may(&same, "https://b.test/"));
+        let agreed = there(Some("fullscreen https://b.test https://c.test; fullscreen *; fullscreen https://c.test"), true, "https://b.test/");
+        assert!(may(&agreed, "https://c.test/") && !may(&agreed, "https://b.test/"));
+        let wild = Grant::from(&Lets { all: false, origins: vec!["*".into(), "https://b.test/x".into(), "null".into(), String::new()] });
+        assert!(!may(&wild, "https://b.test/") && !may(&wild, "data:text/html,x"));
     }
 
     #[test]

@@ -12,7 +12,8 @@
 //! WebSockets, decoders and loudspeakers are in `help`.
 //!
 //! What a page in a process of its own does not do yet: boxes that are fixed or
-//! stick, full screen, answers that arrive in parts, freezing and memory figures.
+//! stick, answers that arrive in parts, freezing and memory figures. What fills the
+//! screen is one of these boxes, so the page is scrolled to its top meanwhile.
 //! Boxes that scroll have their rows painted again for each step, as there are no
 //! layers here. Their scrollbars and the controls of players come with the marks
 //! (`lean_ipc::favor::Marks`) and the window draws them; what the pointer does to
@@ -35,7 +36,7 @@
 //! * be turned or scaled by the page: it is drawn where its box is;
 //! * show what the page has painted behind it: where its document paints nothing, there
 //!   is the color of the page;
-//! * fill the screen, or send a form with files to another page;
+//! * send a form with files to another page;
 //! * be searched, or printed with the page;
 //! * lead other frames of the page than itself elsewhere;
 //! * find all of its history again: of each stay in another process there is the last
@@ -47,6 +48,7 @@
 //! | input, scroll, visible | passed on, see `lean_ipc::act`; keys may be for a far frame |
 //! | lists, files           | see `remote/desk.rs`                        |
 //! | find, print            | the same                                    |
+//! | full screen            | see `remote/far/screen.rs`                  |
 //! | `FindLink`             | asked of the page process, once at a time   |
 //! | `Part`                 | nothing to lose                             |
 //! | `Freeze`               | refused                                     |
@@ -667,6 +669,7 @@ impl Remote<'_> {
                     post.send(PageEvent::Update(turn | LATE, Update::WheelDefault { delta, notched }));
                 }
             }
+            Up::Far(Word::Screen(said)) if about == 0 => self.far.screen(None, said, &mut self.pressed),
             Up::Far(word) => self.far.from_page(about, word),
             Up::Link(area) => {
                 if std::mem::take(&mut self.seeks_link) {
@@ -782,6 +785,10 @@ impl Remote<'_> {
             Command::Resize(to) => {
                 self.viewport = *to;
                 self.process.send(number, Down::Resize(window(*to)))?;
+            }
+            Command::Fullscreen(answer) => {
+                self.far.answer_screen(*answer);
+                return Ok(false);
             }
             // The page does not see what is typed into a frame of another site.
             other if self.far.takes(number, other) => return Ok(false),

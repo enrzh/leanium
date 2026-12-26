@@ -4,7 +4,7 @@
 use super::*;
 
 /// Headers of a response that restrict the page.
-const RESTRICTING: [&str; 3] = ["content-security-policy", "content-security-policy-report-only", "referrer-policy"];
+const RESTRICTING: [&str; 4] = ["content-security-policy", "content-security-policy-report-only", "referrer-policy", "permissions-policy"];
 
 /// See [`Whole::kind`].
 fn number_of(kind: Kind) -> u8 {

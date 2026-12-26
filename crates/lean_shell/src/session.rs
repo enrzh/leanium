@@ -80,7 +80,7 @@ pub use input::{MouseKind, Overlay, Popup};
 pub use keys::{Key, Mods};
 pub use layers::{Moved, Piece};
 pub use find::Found;
-pub use screen::{FullscreenAnswer, FullscreenAsk, FullscreenName};
+pub use screen::{told as screen_told, FullscreenAnswer, FullscreenAsk, FullscreenName};
 pub use lean_style::Cursor;
 
 use crate::arrive::{Ask, Incoming, Kind};

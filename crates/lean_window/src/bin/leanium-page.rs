@@ -29,7 +29,7 @@ use lean_shell::bars::Bar;
 use lean_shell::dialogs::{Answer, Dialogs};
 use lean_shell::far;
 use lean_shell::security::Judge;
-use lean_shell::session::{Arrived, Cancel, Command, PageSession, SessionOptions, Update, Whole};
+use lean_shell::session::{screen_told, Arrived, Cancel, Command, FullscreenAnswer, PageSession, SessionOptions, Update, Whole};
 use lean_shell::Viewport;
 use lean_window::far_page::{cover, Rooms};
 use lean_window::favors::{self, File, Outgoing, Reads};
@@ -419,6 +419,12 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
             Some((_, Down::Open(_) | Down::Data(_))) => return Err("a second document".into()),
             // Taken by the reading thread.
             Some((_, Down::Answer(_) | Down::Got(_) | Down::Piece(_) | Down::Refused(_) | Down::Bytes(_))) => {}
+            Some((0, Down::Far(Word::Screen(said)))) => {
+                if let Some(answer) = FullscreenAnswer::of(said) {
+                    page.answered = None;
+                    page.session.command(Command::Fullscreen(answer), Instant::now());
+                }
+            }
             // About a frame that is gone.
             Some((_, Down::Far(_))) => {}
             Some((_, Down::Socket(_) | Down::Decoder(_) | Down::Decoded(_) | Down::Speaker(_))) => {}
@@ -533,6 +539,7 @@ impl Page<'_, '_> {
                 Outgoing::Favor(favor) => send(self.port, self.command, Up::Favor(favor))?,
                 Outgoing::Nothing => {}
                 Outgoing::Other(Update::Kept(turn, stays)) => send(self.port, 0, Up::Far(Word::Kept(turn, stays)))?,
+                Outgoing::Other(Update::Fullscreen(ask)) => send(self.port, 0, Up::Far(Word::Screen(screen_told(ask.as_ref()))))?,
                 Outgoing::Other(Update::WheelBack { turn, .. }) => send(self.port, 0, Up::Far(Word::Unused(turn)))?,
                 Outgoing::Lost { name, by, large } => send(self.port, self.command, Up::Saved(Saved::Lost { name, by, large }))?,
                 Outgoing::Page(page) => {

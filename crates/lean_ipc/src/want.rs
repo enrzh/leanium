@@ -5,7 +5,7 @@
 //!
 //! Codes are those of `lean_shell::security`, which reads them.
 
-use crate::frame_want::{Framed, Shown, MAX_SANDBOX, MAX_SANDBOXES};
+use crate::frame_want::{Framed, Shown, MAX_LET, MAX_LET_ORIGIN, MAX_SANDBOX, MAX_SANDBOXES};
 use crate::wire::{Fault, Reader, Writer};
 
 /// Longest address.
@@ -31,7 +31,7 @@ const MAX_INTEGRITY: usize = 8;
 pub const MAX_META: usize = 64 << 10;
 
 /// Longest body of a [`Want`] and of a [`Got`].
-pub const MAX_WANT: usize = MAX_SENT + MAX_HEAD + 2 * MAX_URL + MAX_SANDBOXES * (MAX_SANDBOX + 4) + (64 << 10);
+pub const MAX_WANT: usize = MAX_SENT + MAX_HEAD + 2 * MAX_URL + MAX_SANDBOXES * (MAX_SANDBOX + 4) + MAX_LET * (MAX_LET_ORIGIN + 4) + (64 << 10);
 /// See [`MAX_WANT`].
 pub const MAX_GOT: usize = 2 * MAX_HEAD + 2 * MAX_URL + (64 << 10);
 

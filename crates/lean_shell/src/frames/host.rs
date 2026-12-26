@@ -3,8 +3,7 @@
 //! ordinary frame ([`super::child`]); what the document around it would do is
 //! done here, with what the browser says of that.
 //!
-//! What a far frame cannot do yet: fill the screen, and lead other frames than its own
-//! elsewhere.
+//! What a far frame cannot do yet: lead other frames than its own elsewhere.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock, Weak};
@@ -22,7 +21,7 @@ use crate::controls::PlayerControls;
 use crate::options::Viewport;
 use crate::script_host::Bell;
 use crate::security::Origin;
-use crate::session::{Arrived, Command, FullscreenAnswer, Navigation, SessionOptions, Update};
+use crate::session::{screen_told, Arrived, Command, FullscreenAnswer, Navigation, SessionOptions, Update};
 
 /// What a far frame has to say.
 #[derive(Debug)]
@@ -94,7 +93,7 @@ impl FarPage {
         let find = |id: u32| opened.around.iter().find(|n| n.id == id);
         let around = find(me).and_then(|n| n.around).and_then(find).or_else(|| find(TOP));
         let origin = around.and_then(|n| n.origin.clone().flatten());
-        let embedding = Embedding::far(origin.as_deref(), room, &opened.sandbox);
+        let embedding = Embedding::far(origin.as_deref(), room, &opened.sandbox, &opened.fullscreen);
         let size = viewport(opened.window);
         options.load.viewport = size;
         options.load.load_images = opened.images;
@@ -170,6 +169,11 @@ impl FarPage {
             Word::Focus(_, back) => Order::Focus(back),
             Word::Blur => Order::Blur,
             Word::Choose(entry) => Order::Command(Command::Choose(entry.map(|e| e as usize))),
+            // What becomes of its question, or that nothing fills the screen any more.
+            Word::Screen(said) => match FullscreenAnswer::of(said) {
+                Some(answer) => Order::Command(Command::Fullscreen(answer)),
+                None => return,
+            },
             Word::Around(all) => return self.group.reflect(child::spots(all)),
             Word::Letter(letter) => {
                 let to = letter.to;
@@ -214,11 +218,9 @@ impl FarPage {
                 News::Open(to) => FarNews::Update(Update::Navigate { to, new_tab: true, replace: false }),
                 News::Files(ask, multiple) => FarNews::Update(Update::Files { ask, multiple }),
                 News::Save(what) => FarNews::Update(Update::Save(what)),
-                News::Fullscreen(_, Some(ask)) => {
-                    self.mail.order(Order::Command(Command::Fullscreen(FullscreenAnswer::Refused(ask.number))));
-                    continue;
-                }
-                News::Fullscreen(_, None) | News::FullscreenName(_) | News::Console(_) => continue,
+                News::Fullscreen(_, ask) => FarNews::Word(Word::Screen(screen_told(ask.as_ref()))),
+                // The browser knows the names.
+                News::FullscreenName(_) | News::Console(_) => continue,
             });
         }
         let inner = child::near(self.group.own());
