@@ -28,6 +28,10 @@ pub enum Decodes {
     /// `AudioConverter` needs no more than a file (tried with AAC-LC of 2 and 6
     /// channels, HE-AAC and HE-AAC v2). No device: the sound is played elsewhere.
     Sound,
+    /// PDF files, by Core Graphics. It needs no service at all: fonts that a file
+    /// names but does not bring come from the folders of the system (tried with
+    /// such fonts, with pictures, and with files in the wild).
+    Papers,
 }
 
 /// Fences in the process of a page: it may read the fonts and libraries of the
@@ -107,6 +111,8 @@ pub fn confine_decoder(what: Decodes) -> io::Result<()> {
         Decodes::Pictures => crate::reads_avif(),
         Decodes::Films => crate::video::load(),
         Decodes::Sound => crate::audio::load() && crate::aac::load(),
+        // Linked, and what it loads later it finds in the folders of the system.
+        Decodes::Papers => true,
     };
     if !loaded {
         return Err(io::Error::other("the system has no such decoder"));
@@ -134,6 +140,7 @@ pub fn confine_decoder(what: Decodes) -> io::Result<()> {
 "
         ),
         Decodes::Sound => decoder!("(allow mach-lookup (global-name \"com.apple.audio.AudioComponentRegistrar\"))\n"),
+        Decodes::Papers => decoder!(""),
     };
     confine(&std::ffi::CString::new(profile)?)
 }
