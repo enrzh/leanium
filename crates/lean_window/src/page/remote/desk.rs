@@ -246,7 +246,11 @@ impl Desk {
         }
         match self.files.iter().find(|(_, f)| **f == file) {
             Some((&number, _)) => vec![picked(number, &file)],
-            None => self.take(paths, false, false),
+            None => {
+                // What the page knew of it before cannot be read any more, and would only take up room.
+                self.files.retain(|_, f| f.path() != file.path() || f.size().is_ok());
+                self.take(paths, false, false)
+            }
         }
     }
 
@@ -520,6 +524,27 @@ mod tests {
         assert_eq!(got.iter().map(PickedFile::name).collect::<Vec<_>>(), ["in", "a.txt", "b.txt"]);
         // If it was asked for, it is what the others are in.
         assert_eq!(names(Desk::default().take(&paths, true, true)), ["in/a.txt"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_changes_takes_the_room_of_one() {
+        let dir = std::env::temp_dir().join(format!("lean_window-desk-changes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = [dir.join("a.txt"), dir.join("b.txt")];
+        paths.iter().for_each(|p| std::fs::write(p, "").unwrap());
+        let mut desk = Desk::default();
+        let other = desk.take(&paths[1..], false, false)[0].number;
+        let mut last = 0;
+        for i in 1..=20usize {
+            std::fs::write(&paths[0], "x".repeat(i)).unwrap();
+            let told = desk.take_handled(&paths[..1]);
+            assert!(told[0].size == i as u64 && told[0].number != last);
+            last = told[0].number;
+            assert_eq!(desk.take_handled(&paths[..1])[0].number, last, "it is the same");
+        }
+        assert_eq!(desk.files.len(), 2);
+        assert!(desk.bytes(last, 0, 20).is_some() && desk.bytes(other, 0, 0).is_some());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
