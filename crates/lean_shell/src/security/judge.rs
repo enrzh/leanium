@@ -43,11 +43,12 @@ impl Judge {
     }
 
     /// Whether two far frames of one page with these documents may be in one process: both are
-    /// of the same site, also with the site of the tab to which their storage belongs, and
-    /// none has an origin like no other, which a sandbox gives it to be kept apart.
+    /// of the same site, also with the site of the tab to which their storage belongs. Those
+    /// that a sandbox gives an origin like no other are only with each other, by the site of
+    /// the address that they came from; one without such an address is alone.
     pub fn may_share(&self, other: &Judge) -> bool {
         let opaque = |judge: &Judge| judge.security.origin().is_opaque();
-        !opaque(self) && !opaque(other) && self.security.cache_site() == other.security.cache_site()
+        opaque(self) == opaque(other) && self.security.site_of_address().is_some_and(|site| other.security.site_of_address() == Some(site))
     }
 
     /// Whether the document of a frame may lead the whole page elsewhere. `touched`

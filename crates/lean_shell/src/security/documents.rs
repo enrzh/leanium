@@ -250,8 +250,12 @@ impl Documents {
     }
 
     /// The same, and how that origin is written: a process may say an address instead,
-    /// with anything behind it. None is longer than a name on the network can be.
+    /// with anything behind it. None is longer than a name on the network can be. If a
+    /// sandbox takes the origin of the first one away, no other there has one.
     pub fn origin_of_home(&self, origin: &str) -> Option<String> {
+        if self.first().security.origin().is_opaque() {
+            return None;
+        }
         let url = Url::parse(origin).ok().filter(|url| self.is_home(url))?;
         Some(Origin::of(&url).to_string()).filter(|own| own.len() <= MAX_ORIGIN)
     }
@@ -273,14 +277,6 @@ impl Documents {
     /// Whether the document is of the site of this process.
     pub fn is_of_home(&self, judge: &Judge) -> bool {
         self.is_home(judge.security.url())
-    }
-
-    /// Whether a far frame may go on to a document of the site of this process there. Not if
-    /// one of both has an origin like no other: then others may be in the process, or come.
-    fn stays(&self, judge: &Judge) -> bool {
-        let first = self.first();
-        let opaque = |judge: &Judge| judge.security.origin().is_opaque();
-        first.may_share(judge) || (opaque(&first) && opaque(judge))
     }
 
     /// Notes a document that the process gets, in the far frame `room` or in none.
@@ -435,7 +431,7 @@ impl Documents {
         let options = SessionOptions::default();
         let reply = Arrived::fetch_for(&judge.client, &to, options, Some(&embedding), CancelHandle::new());
         let arrived = match reply {
-            Ok(Reply::Page(arrived)) if self.is_home(arrived.security().url()) && (from.is_none() || self.stays(&arrived.judge())) => *arrived,
+            Ok(Reply::Page(arrived)) if self.is_home(arrived.security().url()) && (from.is_none() || self.first().may_share(&arrived.judge())) => *arrived,
             // What came of it is not for the page to know: whether the user is
             // signed in there, for instance.
             Ok(Reply::Page(arrived)) => {
@@ -523,15 +519,23 @@ mod tests {
     }
 
     #[test]
-    fn what_is_sandboxed_is_alone() {
+    fn what_is_sandboxed_is_with_its_like() {
         let judge = |page: &str, policy: &str| (*documents(page, &[("content-security-policy", policy)]).first()).clone();
         let (one, other) = (judge("https://a.test/1", ""), judge("https://www.a.test/2", ""));
         let (boxed, third) = (judge("https://a.test/1", "sandbox allow-scripts"), judge("https://b.test/", ""));
         assert!(one.may_share(&other) && !one.may_share(&third));
-        assert!(!one.may_share(&boxed) && !boxed.may_share(&one) && !boxed.may_share(&boxed));
-        // The same goes for a frame that leads itself there. One that is alone stays so.
-        let (all, alone) = (Documents::new(one.clone()), Documents::new(boxed.clone()));
-        assert!(all.stays(&other) && !all.stays(&boxed) && alone.stays(&boxed) && !alone.stays(&one));
+        assert!(!one.may_share(&boxed) && !boxed.may_share(&one));
+        // With others in a sandbox, by their address. They stay strangers to each other.
+        let (near, far) = (judge("https://www.a.test/2", "sandbox"), judge("https://b.test/", "sandbox"));
+        assert!(boxed.may_share(&near) && !boxed.may_share(&far) && boxed.security.origin() != near.security.origin());
+        assert!(boxed.security.cache_site() != near.security.cache_site());
+        let nowhere = judge("data:text/html,x", "");
+        assert!(!nowhere.may_share(&nowhere) && !nowhere.may_share(&boxed) && !boxed.may_share(&nowhere));
+        // The process of those has no origin that it could write or read letters as.
+        let (all, apart) = (Documents::new(one), Documents::new(boxed));
+        assert!(all.may_read(false, "https://a.test") && all.origin_of_home("https://a.test").is_some());
+        assert!(!apart.may_read(false, "https://a.test") && apart.origin_of_home("https://a.test").is_none());
+        assert!(apart.may_read(false, "*") && !apart.may_read(false, "null") && !apart.may_read(false, ""));
     }
 
     fn frame(url: &str) -> Want {

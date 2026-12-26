@@ -405,7 +405,8 @@ impl Far {
         let letter = Letter { from: writer, origin, ..letter };
         let any = letter.target == "*";
         if let Some(to) = self.frames.values().find(|f| f.me == Some(letter.to)) {
-            if any || letter.target == to.origin {
+            // An origin like no other is "" here, and nobody can name it.
+            if any || (!to.origin.is_empty() && letter.target == to.origin) {
                 self.say(to, Word::Letter(Box::new(letter)));
             }
         } else if let Some(to) = self.frames.values().find(|f| f.inner.iter().any(|n| n.id == letter.to)) {
