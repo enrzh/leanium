@@ -457,17 +457,23 @@ impl Engine<'_> {
         out
     }
 
-    /// How the `::placeholder` in a control for one line ends where that does.
-    /// What the user has typed is never cut: it scrolls to the caret.
-    fn hint_cut(&self, control: u32) -> &TextOverflow {
-        let c = self.t.controls.get(self.t.b(control).aux as usize);
-        let c = c.filter(|c| c.hint != NONE && c.kind == ControlKind::Text);
-        let Some(hint) = c.and_then(|c| self.styles.get(c.hint as usize)) else {
-            return &TextOverflow::Clip;
+    /// How the text in a control ends where that does: what was typed as the
+    /// control says, which is not at all while it has the focus (see
+    /// `ua.css`), so that it scrolls to the caret. A `::placeholder` has a say
+    /// of its own, and is cut only in a control for one line.
+    fn control_cut(&self, control: u32) -> &TextOverflow {
+        let own = match self.t.b(control).has(CLIP) {
+            true => &self.st(control).rare.text_overflow,
+            false => &TextOverflow::Clip,
         };
-        match &hint.rare.text_overflow {
-            TextOverflow::Clip => &self.st(control).rare.text_overflow,
-            own => own,
+        let Some(c) = self.t.controls.get(self.t.b(control).aux as usize) else { return own };
+        match self.styles.get(c.hint as usize).filter(|_| c.hint != NONE) {
+            None => own,
+            Some(_) if c.kind != ControlKind::Text => &TextOverflow::Clip,
+            Some(hint) => match &hint.rare.text_overflow {
+                TextOverflow::Clip => &self.st(control).rare.text_overflow,
+                says => says,
+            },
         }
     }
 
@@ -1474,7 +1480,7 @@ impl Engine<'_> {
             id
         };
         let cut = match self.t.b(owner).kind {
-            Kind::Control => self.hint_cut(owner),
+            Kind::Control => self.control_cut(owner),
             _ if self.t.b(owner).has(CLIP) => &self.st(owner).rare.text_overflow,
             _ => &TextOverflow::Clip,
         };

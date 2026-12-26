@@ -116,3 +116,27 @@ fn paragraphs_with_a_direction_of_their_own() {
     assert_eq!(sides("unicode-bidi:plaintext;direction:rtl"), [true, false, false, false]);
     assert_eq!(sides("unicode-bidi:plaintext;text-align:left"), [true; 4]);
 }
+
+/// The string at the end of a line stands as it is read there: in a line to
+/// the left, its first character is the one on the right.
+#[test]
+fn the_string_for_the_rest_follows_the_line() {
+    // Where the first and the last glyph of the string are, by what they are
+    // when they stand alone.
+    let glyphs = |html: &str| -> Vec<(u16, f32)> {
+        let p = page(&format!("<style>div{{font:20px Helvetica;width:150px;unicode-bidi:plaintext}}</style>{html}"));
+        let list = p.paint();
+        let runs = list.text_runs().iter();
+        runs.flat_map(|r| list.glyphs(r).iter().map(|g| (g.id, r.origin.x + g.x)).collect::<Vec<_>>()).collect()
+    };
+    let (plus, z) = (glyphs("<div>+</div>")[0].0, glyphs("<div>z</div>")[0].0);
+    let at = |text: &str| {
+        let all = glyphs(&format!("<div style='line-clamp:1 \"+ z\"'>{text}</div>"));
+        let x = |id: u16| all.iter().find(|g| g.0 == id).map(|g| g.1).unwrap();
+        (x(plus), x(z))
+    };
+    let (first, last) = at("ab ab ab ab ab ab ab ab ab ab ab ab");
+    assert!(first < last, "{first} {last}");
+    let (first, last) = at(&"\u{5D0}\u{5D1} ".repeat(12));
+    assert!(first > last, "{first} {last}");
+}

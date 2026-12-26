@@ -95,6 +95,23 @@ pub struct Painter<'a> {
     pub square: u32,
 }
 
+/// The parts of the string at the end of a line, from left to right, and
+/// whether each is read to the left. `left` is the direction of the line.
+fn pieces(dots: &str, left: bool) -> Vec<(&str, bool)> {
+    if !left || dots.chars().nth(1).is_none() {
+        return vec![(dots, false)];
+    }
+    let info = unicode_bidi::BidiInfo::new(dots, Some(unicode_bidi::Level::rtl()));
+    let mut out = Vec::new();
+    // It has no lines of its own, so that this is one paragraph.
+    for p in info.paragraphs.iter().rev() {
+        let (levels, runs) = info.visual_runs(p, p.range.clone());
+        let part = |r: std::ops::Range<usize>| Some((dots.get(r.clone())?, levels.get(r.start)?.is_rtl()));
+        out.extend(runs.into_iter().filter_map(part));
+    }
+    out
+}
+
 pub fn paint(r: &LayoutResult, fonts: &FontContext, visible: Rect) -> DisplayList {
     // A picture of more than the window shows boxes where they are in a
     // window at its top.
@@ -1823,12 +1840,21 @@ impl<'a> Painter<'a> {
         if f.ellipsis != Dots::No {
             let own = self.t.dots.get(&f.id).cloned();
             let dots = own.as_deref().unwrap_or("\u{2026}");
-            let dots = self.texts.shape(info, false, dots, self.fonts);
+            // From left to right, as they stand in the line.
+            let mut runs = Vec::new();
+            for (part, rtl) in pieces(dots, f.ellipsis == Dots::Left) {
+                let part = self.texts.shape(info, rtl, part, self.fonts);
+                let from = runs.len();
+                runs.extend(part.iter().cloned());
+                if rtl {
+                    runs[from..].reverse();
+                }
+            }
             let mut x = match f.ellipsis {
-                Dots::Left => start - dots.iter().map(|r| r.advance).sum::<f32>(),
+                Dots::Left => start - runs.iter().map(|r| r.advance).sum::<f32>(),
                 _ => end,
             };
-            for r in dots.iter() {
+            for r in &runs {
                 self.list.shaped_run(r, Point::new(x, y), ink, None);
                 x += r.advance;
             }
