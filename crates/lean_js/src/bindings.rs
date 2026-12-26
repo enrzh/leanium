@@ -850,7 +850,7 @@ const RARE: &[(u32, &str)] = &[
         8,
         "player playing media imageSize imageSource fullscreen fontsLoading watchSight watchSize unwatch \
          watches pointer scrollIntoView elementsAt idleTime activation atob btoa \
-         random allowsTypes typesViolated setScriptText trustSource typesLevel isHandler adoptSheets isOf nameIs registerProperty openWindow dialog maySteer mayOpen historyGo historyPush \
+         random allowsTypes typesViolated setScriptText trustSource typesLevel isHandler adoptSheets linkSheet setLinkSheet isOf nameIs registerProperty openWindow dialog maySteer mayOpen historyGo historyPush \
          historyLength permission",
     ),
 ];
@@ -895,7 +895,7 @@ const ABOUT_A_NODE: &[&str] = &[
     "nodeList", "normalize", "position", "replaceData", "serializeXml", "splitText", "templateContent", "walk",
     // Text that becomes script or markup
     "attributeNS", "attributeUri", "fragment", "getHTML", "handler", "insertMarkup", "isOf", "nameIs", "nonce",
-    "prefix", "setAttributeNS", "setMarkup", "setScriptText", "setStyle", "sheetText",
+    "prefix", "setAttributeNS", "setMarkup", "setScriptText", "setStyle", "sheetText", "linkSheet", "setLinkSheet",
     // Shadow trees
     "assignSlot", "assigned", "assignedSlot", "attachShadow", "composedEvent", "composedPath", "eventPath",
     "retarget", "rootInfo", "shadowRoot",

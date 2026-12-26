@@ -151,6 +151,13 @@ pub trait StylesheetLoader {
     /// Returns the sheet at an absolute URL, or `None` if it cannot be had
     /// (network error, wrong content type).
     fn load(&self, url: &str) -> Option<LoadedCss>;
+
+    /// What script has made of the sheet at this URL for one `<link>`, instead of
+    /// [`load`](Self::load).
+    fn changed(&self, link: lean_dom::NodeId, url: &str) -> Option<LoadedCss> {
+        let _ = (link, url);
+        None
+    }
 }
 
 impl<F: Fn(&str) -> Option<LoadedCss>> StylesheetLoader for F {

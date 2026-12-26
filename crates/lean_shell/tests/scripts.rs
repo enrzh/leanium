@@ -335,6 +335,25 @@ fn layout_on_demand() {
     assert_eq!(report(&page).layouts, 2);
 }
 
+/// Script reads and changes the rules of a `<link>`, each element for itself.
+#[test]
+fn rules_of_linked_sheets() {
+    let html = r#"<!doctype html><link rel=stylesheet href=/a.css><link rel=stylesheet href=/a.css media=print><link rel=stylesheet href=/none.css>
+        <div id=a>x</div><p id=p></p><script>
+        const [s, twin, none] = document.styleSheets, said = [];
+        const now = () => said.push(getComputedStyle(a).width);
+        said.push(s.cssRules.length, s.cssRules[0].selectorText, s.cssRules === s.cssRules, none.cssRules.length);
+        now(); s.insertRule('#a { width: 20px }', 1); now();
+        const last = s.cssRules[1]; last.style.width = '30px'; now();
+        said.push(s.cssRules[1] === last, twin.cssRules.length);
+        s.deleteRule(1); now();
+        s.insertRule('#a { height: 7px }', 1); said.push(a.offsetHeight);
+        p.textContent = said.join(' ');
+        </script>"#;
+    let page = load(html, vec![route("/a.css", "text/css", "#a { width: 10px }")]);
+    assert_eq!(text(&page, "p"), "1 #a true 0 10px 20px 30px true 1 10px 7");
+}
+
 /// Rules in `@container` count in the answers and in the picture.
 #[test]
 fn containers_on_demand() {

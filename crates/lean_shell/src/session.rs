@@ -1796,19 +1796,22 @@ impl<'a> PageSession<'a> {
         }
     }
 
-    /// What the network has brought for the document itself.
-    fn follow_loading(&mut self, was_parsing: bool) {
-        self.send_assets();
-        let (arrivals, notes) = {
-            let services = &mut *self.services.borrow_mut();
-            (services.arrivals, std::mem::take(&mut services.notes))
-        };
-        self.updates.extend(notes.into_iter().map(|n| Update::Console(format!("Warn: {n}"))));
+    /// A style sheet has arrived, or script has changed one.
+    fn follow_sheets(&mut self) {
+        let arrivals = self.services.borrow().arrivals;
         if arrivals != self.arrivals {
             self.arrivals = arrivals;
             self.pending.sheets = true;
             self.restate();
         }
+    }
+
+    /// What the network has brought for the document itself.
+    fn follow_loading(&mut self, was_parsing: bool) {
+        self.send_assets();
+        let notes = std::mem::take(&mut self.services.borrow_mut().notes);
+        self.updates.extend(notes.into_iter().map(|n| Update::Console(format!("Warn: {n}"))));
+        self.follow_sheets();
         if was_parsing && !self.is_parsing() && self.url.fragment().is_some_and(|f| !f.is_empty()) {
             self.mark_target();
         }
@@ -2498,6 +2501,7 @@ impl<'a> PageSession<'a> {
         }
         let wants = std::mem::take(&mut self.view.borrow_mut().wants);
         self.updates.extend(wants.into_iter().map(|w| Update::Permission(Box::new(w))));
+        self.follow_sheets();
         self.follow_iterations();
         if self.listens_now() != self.listens {
             self.update_listens();

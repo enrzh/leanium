@@ -14,7 +14,7 @@ use lean_js::{
 use lean_js::{BlobData, ChosenFile, Databases, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsValue, NavigationKind, NavigationRequest};
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchOptions, FetchRequest, JsError,
-    JsHost, LogLevel, Permission, PermissionAsk, MediaId, MediaRequest, MediaSupport, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, ServiceNote, SocketMessage, SocketRequest, SourceAnswer, SourceOrder, TopLayerKind, TrustedTypes, UserState, Waker, WorkerRequest, WriteOutcome,
+    JsHost, LinkSheet, LogLevel, Permission, PermissionAsk, MediaId, MediaRequest, MediaSupport, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, ServiceNote, SocketMessage, SocketRequest, SourceAnswer, SourceOrder, TopLayerKind, TrustedTypes, UserState, Waker, WorkerRequest, WriteOutcome,
 };
 use lean_layout::{layout_near, BoxIndex, Change, LayoutResult, Progress, ResolvedImage, Size, Updated};
 use lean_paint::{FontContext, ImageStore, Point, Rect};
@@ -1114,6 +1114,18 @@ impl JsHost for LiveHost {
         // will not come, as in a window that is hidden.
         let since = self.view.borrow().framed_at.map(|at| at.elapsed().as_secs_f64() * 1000.0);
         since.filter(|ms| *ms < 100.0).map_or(50.0, |ms| (FRAME_MS - ms).max(0.0))
+    }
+
+    fn link_sheet(&mut self, dom: &DomView, link: NodeId, known: u32) -> LinkSheet {
+        self.shell.link_sheet(dom, link, known)
+    }
+
+    fn set_link_sheet(&mut self, dom: &DomView, link: NodeId, text: String) -> u32 {
+        let stamp = self.shell.set_link_sheet(dom, link, text);
+        // The session hears of it as of a sheet that has arrived.
+        let mut v = self.view.borrow_mut();
+        (v.style_version, v.layout_version) = (None, None);
+        stamp
     }
 
     fn computed_style(&mut self, dom: &DomView, node: NodeId, property: &str) -> Option<String> {

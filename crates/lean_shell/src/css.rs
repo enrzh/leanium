@@ -10,6 +10,7 @@ use lean_style::{
     StylesheetLoader, Url,
 };
 
+use crate::link_sheets::LinkSheets;
 use crate::options::{Budget, LoadOptions};
 use crate::page::{ResourceError, ResourceKind};
 use crate::pool::{fetch_all, fetch_one, Job};
@@ -325,13 +326,14 @@ pub(crate) fn load_sheets(
 /// network.
 pub(crate) struct FromCache<'a> {
     cache: &'a CssCache,
+    links: &'a LinkSheets,
     /// Whether nothing was missing so far; what could not be loaded is not.
     pub complete: Cell<bool>,
 }
 
 impl<'a> FromCache<'a> {
-    pub fn new(cache: &'a CssCache) -> Self {
-        FromCache { cache, complete: Cell::new(true) }
+    pub fn new(cache: &'a CssCache, links: &'a LinkSheets) -> Self {
+        FromCache { cache, links, complete: Cell::new(true) }
     }
 }
 
@@ -341,6 +343,10 @@ impl StylesheetLoader for FromCache<'_> {
         self.complete.set(self.complete.get() && known.is_some());
         known.cloned().flatten()
     }
+
+    fn changed(&self, link: NodeId, url: &str) -> Option<LoadedCss> {
+        self.links.changed(link, url)
+    }
 }
 
 /// Collects the sheets of the tree of `doc` from texts that are already here,
@@ -349,11 +355,11 @@ impl StylesheetLoader for FromCache<'_> {
 pub(crate) fn sheets_from_cache(
     doc: &Document,
     cx: &StyleContext,
-    cache: &CssCache,
+    (cache, links): (&CssCache, &LinkSheets),
     known: &mut SheetCache,
     hide: bool,
 ) -> (SheetSet, bool) {
-    let loader = FromCache::new(cache);
+    let loader = FromCache::new(cache, links);
     let sheets = collect(doc, &cx.clone().with_loader(&loader), known, hide);
     (sheets, loader.complete.get())
 }

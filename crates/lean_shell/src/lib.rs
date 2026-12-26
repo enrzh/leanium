@@ -46,6 +46,7 @@ mod frames;
 mod images;
 mod incremental;
 mod json;
+mod link_sheets;
 mod loader;
 mod film;
 mod fmp4;

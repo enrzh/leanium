@@ -827,7 +827,7 @@ impl Loading {
                 return self.claim_sheet(&url);
             }
             let services = &mut *self.services.borrow_mut();
-            services.css.remove(&url);
+            services.drop_sheet(&url);
             services.guessed.remove(&url);
             page.guessed(&url, false);
         }
@@ -875,6 +875,7 @@ impl Loading {
         let Some(sheet) = self.sheets.known.get_mut(&url).filter(|s| s.id == id) else { return };
         sheet.here = true;
         let (real, depth, page) = (sheet.real, sheet.depth, sheet.page.clone());
+        let open = is_open(&result);
         let css = decode_css(&url, sheet_response(result, self.quirks));
         let mut imports = Vec::new();
         match &css {
@@ -895,9 +896,9 @@ impl Loading {
                 services.errors.push(ResourceError { url: url.clone(), kind: ResourceKind::Stylesheet, message });
             }
             if real {
-                services.css.insert(url, css.ok());
+                services.put_sheet(url, css.ok(), open);
             } else if !services.css.contains_key(&url) {
-                services.css.insert(url.clone(), css.ok());
+                services.put_sheet(url.clone(), css.ok(), open);
                 services.guessed.insert(url);
             }
         }

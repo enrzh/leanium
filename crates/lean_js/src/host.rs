@@ -964,6 +964,20 @@ pub trait JsHost {
         let _ = (view, node, how);
     }
 
+    /// The text of the sheet of a `<link>`, for its `cssRules`. Asked each time that script
+    /// looks at them: `known` is the stamp of the text that it has, or 0.
+    fn link_sheet(&mut self, view: &DomView, link: NodeId, known: u32) -> LinkSheet {
+        let _ = (view, link, known);
+        LinkSheet::Missing
+    }
+
+    /// Script has changed the rules of such a sheet, for this element only. Returns the stamp
+    /// of the text; 0 if it is not taken, as when the page may not read the sheet.
+    fn set_link_sheet(&mut self, view: &DomView, link: NodeId, text: String) -> u32 {
+        let _ = (view, link, text);
+        0
+    }
+
     /// The value of a CSS property for `getComputedStyle`. `None` reads as
     /// the empty string.
     fn computed_style(&mut self, view: &DomView, node: NodeId, property: &str) -> Option<String> {
@@ -1619,6 +1633,24 @@ pub enum Permission {
     Ask,
     /// Yes.
     Granted,
+}
+
+/// What there is of the sheet of a `<link>`, see [`JsHost::link_sheet`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkSheet {
+    /// None, or none yet.
+    Missing,
+    /// It is of another origin, which has not agreed that the page reads it.
+    Foreign,
+    /// Its text is the one that script has.
+    Same,
+    /// This one.
+    Text {
+        /// Another one for each text, and never 0.
+        stamp: u32,
+        /// The text.
+        text: String,
+    },
 }
 
 /// What a page wants that needs a word of the user.

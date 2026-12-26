@@ -35,6 +35,7 @@ use crate::clock::Clock;
 use crate::engine::Js;
 use crate::frames::{windows::Windows, Letter, TOP};
 use crate::css::{decode_css, sheet_response, ACCEPT_CSS};
+use crate::link_sheets::is_open;
 use crate::options::{Budget, LoadOptions, Until};
 use crate::security::Credentials;
 use crate::pictures;
@@ -886,7 +887,7 @@ impl Driver {
                     let services = &mut *self.services.borrow_mut();
                     if services.guessed.remove(&request.url) {
                         self.security.guessed(&request.url, false);
-                        services.css.remove(&request.url);
+                        services.drop_sheet(&request.url);
                     }
                     services.css.get(&request.url).map(Option::is_some)
                 };
@@ -1126,13 +1127,14 @@ impl Driver {
                     let quirks = self
                         .js
                         .with_document(|doc| doc.quirks_mode() == lean_dom::QuirksMode::Quirks);
+                    let open = is_open(&result);
                     let css = decode_css(&request.url, sheet_response(result, quirks));
                     let loaded = css.is_ok();
                     if let Err(message) = &css {
                         self.resource_error(request.url.clone(), ResourceKind::Stylesheet, message.clone());
                     }
                     let services = &mut *self.services.borrow_mut();
-                    services.css.insert(request.url, css.ok());
+                    services.put_sheet(request.url, css.ok(), open);
                     services.arrivals += 1;
                     loaded
                 } else {

@@ -128,3 +128,33 @@ fn servers_hear_the_languages_that_scripts_find() {
         }
     }
 }
+
+#[test]
+fn scripts_read_the_rules_of_sheets_that_are_open_to_them() {
+    const CSS: &str = "content-type: text/css\r\n";
+    let (far, _) = serve(vec![
+        ("/closed.css", CSS, "#a { width: 1px }".into()),
+        ("/open.css", "content-type: text/css\r\naccess-control-allow-origin: *\r\n", "#a { width: 2px }".into()),
+    ]);
+    let page = format!(
+        "<!doctype html><link rel=stylesheet href='{far}/closed.css'><link rel=stylesheet href='{far}/open.css'>
+        <link rel=stylesheet crossorigin href='{far}/open.css?c'><link rel=stylesheet href=/own.css><div id=a>x</div><script>
+        const of = (f) => {{ try {{ return f(); }} catch (e) {{ return e.name; }} }};
+        onload = () => {{
+          const all = [...document.styleSheets].map((s) => of(() => s.cssRules[0].style.width));
+          const [closed, , cors, own] = document.styleSheets;
+          all.push(of(() => closed.insertRule('p {{}}')), of(() => closed.deleteRule(0)), getComputedStyle(a).width);
+          own.insertRule('#a {{ width: 4px }}', 1);
+          cors.insertRule('#a {{ height: 5px !important }}');
+          // Without asking for the layout before the next frame.
+          requestAnimationFrame(() => requestAnimationFrame(() => {{ document.title = [...all, a.offsetWidth, a.offsetHeight].join(' '); }}));
+        }};
+        </script>"
+    );
+    let (at, _) = serve(vec![("/", HTML, page.into()), ("/own.css", CSS, "#a { width: 3px }".into())]);
+    for page_processes in [false, true] {
+        let mut t = Bench::new(page_processes, Options::default());
+        t.open(&at);
+        t.titled("SecurityError SecurityError 2px 3px SecurityError SecurityError 3px 4 5");
+    }
+}

@@ -930,7 +930,7 @@
     tag(StyleSheet);
     classes.StyleSheet = StyleSheet;
     class CSSStyleSheet extends StyleSheet {
-      #owner; #text = ''; #rules = null; #seen = null;
+      #owner; #text = ''; #rules = null; #seen = null; #stamp = 0;
       constructor(options = undefined) {
         const own = options === only;
         if (!own && options != null && typeof options !== 'object' && typeof options !== 'function') throw new TypeError('the options are not an object');
@@ -940,7 +940,19 @@
         this.#owner = own ? arguments[1] : null;
       }
       get ownerRule() { return this.#seen, null; }
-      #source() { return this.#owner ? (this.#owner.localName === 'style' ? this.#owner.textContent : '') : this.#text; }
+      #source() {
+        const owner = this.#owner;
+        if (owner === null) return this.#text;
+        if (owner.localName === 'style') return owner.textContent;
+        // The host has the text, and gives it only if it is another one.
+        const got = rare(8).linkSheet(owner, this.#stamp);
+        if (got === true) return this.#seen;
+        this.#stamp = 0;
+        if (got === null) throw new DOMException('the sheet is of another origin', 'SecurityError');
+        if (got === undefined) return '';
+        this.#stamp = got[0];
+        return got[1];
+      }
       get cssRules() {
         const text = this.#source();
         if (text !== this.#seen) {
@@ -959,8 +971,9 @@
       }
       get rules() { return this.cssRules; }
       #store(text) {
-        if (this.#owner) native.sheetText(this.#owner, text, false);
-        else this.#text = text;
+        if (this.#owner === null) this.#text = text;
+        else if (this.#owner.localName === 'style') native.sheetText(this.#owner, text, false);
+        else this.#stamp = rare(8).setLinkSheet(this.#owner, text);
         for (const style of adopters.get(this) ?? []) native.sheetText(style, text, false);
         if (sheetIds.has(this)) rare(8).adoptSheets(null, [sheetIds.get(this)], [text]);
       }
@@ -968,7 +981,12 @@
       #rewrite() {
         const text = this.#rules.map(internals.ruleText).join('\n');
         this.#store(text);
-        this.#seen = this.#source();
+        if (this.#stamp !== 0) this.#seen = text;
+        else if (this.#owner?.localName === 'link') {
+          // Next time the rules are those that the page has.
+          this.#seen = null;
+          throw new DOMException('the sheet cannot be changed', 'InvalidAccessError');
+        } else this.#seen = this.#source();
       }
       insertRule(text, index = 0) {
         need(arguments, 1);

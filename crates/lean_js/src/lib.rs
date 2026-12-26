@@ -96,6 +96,7 @@ mod html;
 mod idb;
 mod layout;
 mod limits;
+mod link_sheets;
 mod markup;
 mod media;
 mod memo;
@@ -159,7 +160,7 @@ pub use host::UserState;
 pub use host::{
     ClipArea, ConsoleHost, ContentCheck, ContentKind, DialogKind, PolicyViolation, TrustedTypes, DomView, ElementLayout, FetchCache,
     HostArg, FetchCredentials, FetchMode, FetchOptions, FetchRedirect, FetchRequest, FetchResponse,
-    FetchWorker, JsHost, LogLevel, NavigationKind, NavigationRequest, Permission, PermissionAsk, ResponseInfo, ResponseKind,
+    FetchWorker, JsHost, LinkSheet, LogLevel, NavigationKind, NavigationRequest, Permission, PermissionAsk, ResponseInfo, ResponseKind,
     ScrollAlign, ScrollBehavior, ScrollBox, ScrollIntoView, WriteOutcome,
 };
 pub use limits::JsLimits;
