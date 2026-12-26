@@ -74,6 +74,8 @@ struct Tools {
     /// The site that stands above it.
     site: Mutex<String>,
     films: Mutex<usize>,
+    /// What the button of the window says, once that is open.
+    plays: Mutex<Option<bool>>,
     keys: Mutex<Vec<StageKey>>,
 }
 
@@ -85,6 +87,9 @@ impl StageTools for Tools {
 
     fn film(&self, film: Option<(&Film, &str)>) -> bool {
         *self.film.lock().unwrap() = film.map(|f| f.0.clone());
+        if film.is_none() {
+            *self.plays.lock().unwrap() = None;
+        }
         if let Some((_, site)) = film {
             site.clone_into(&mut self.site.lock().unwrap());
         }
@@ -92,7 +97,11 @@ impl StageTools for Tools {
         true
     }
 
-    fn plays(&self, _: bool) {}
+    fn plays(&self, plays: bool) {
+        if self.film.lock().unwrap().is_some() {
+            *self.plays.lock().unwrap() = Some(plays);
+        }
+    }
 
     fn pressed(&self) -> Vec<StageKey> {
         std::mem::take(&mut self.keys.lock().unwrap())
@@ -193,9 +202,10 @@ fn a_film_in_a_small_window() {
         t.until("the window", |t| t.tools.film.lock().unwrap().is_some());
         t.press(StageKey::SmallClose);
         t.until("the end", |t| t.b.title().matches("leftnull").count() == 2 && t.tools.film.lock().unwrap().is_none());
-        // It goes with its page.
+        // It goes with its page. The film rests since it was closed.
         t.click(25.0);
         t.until("the window", |t| t.tools.film.lock().unwrap().is_some());
+        assert_eq!(*t.tools.plays.lock().unwrap(), Some(false));
         t.b.navigate("about:blank", Instant::now());
         t.until("nothing", |t| t.tools.film.lock().unwrap().is_none() && t.tools.playing.lock().unwrap().is_none());
         assert_eq!(*t.tools.told.lock().unwrap() == 0, private, "the system hears nothing of a private window");

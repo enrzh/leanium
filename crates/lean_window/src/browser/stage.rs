@@ -54,6 +54,8 @@ struct Small {
     number: u32,
     /// As the browser knows it, and not as the page says.
     site: String,
+    /// It has had a picture, so the window is there.
+    open: bool,
 }
 
 #[derive(Default)]
@@ -210,6 +212,8 @@ impl StageTools for System {
 pub(super) struct OnStage {
     stage: Stage,
     page: PageId,
+    /// It has said last that it plays.
+    plays: bool,
 }
 
 impl Drop for OnStage {
@@ -228,8 +232,12 @@ pub(super) struct State {
 impl State {
     fn note(&mut self, stage: &Stage, page: PageId) {
         if !self.pages.iter().any(|p| p.page == page) {
-            self.put(OnStage { stage: stage.clone(), page });
+            self.put(OnStage { stage: stage.clone(), page, plays: false });
         }
+    }
+
+    fn plays(&self, page: PageId) -> bool {
+        self.pages.iter().any(|p| p.page == page && p.plays)
     }
 
     /// A page comes with its tab.
@@ -259,8 +267,13 @@ impl Browser {
             return;
         }
         let (Some(stage), Some(page)) = (self.options.stage.clone(), self.stage_page(index, false)) else { return };
+        let plays = playing.as_ref().is_some_and(|p| p.plays);
+        self.staged.note(&stage, page);
+        if let Some(p) = self.staged.pages.iter_mut().find(|p| p.page == page) {
+            p.plays = plays;
+        }
         if stage.list().small.as_ref().is_some_and(|s| s.page == page) {
-            stage.tools.plays(playing.as_ref().is_some_and(|p| p.plays));
+            stage.tools.plays(plays);
         }
         // The system shows it on the locked screen, too.
         if self.is_private() {
@@ -269,7 +282,6 @@ impl Browser {
         if let Some(p) = playing.as_mut().filter(|p| p.title.is_empty()) {
             p.title = self.tabs.get(index).map(|t| t.title()).unwrap_or_default();
         }
-        self.staged.note(&stage, page);
         stage.put(page, playing);
     }
 
@@ -302,7 +314,7 @@ impl Browser {
                 return self.answer_wish(index, from_loading, number, None);
             }
             let site = origin.split_once("://").map_or(origin, |o| o.1).to_owned();
-            list.small = Some(Small { page, number, site });
+            list.small = Some(Small { page, number, site, open: false });
         }
         self.staged.note(&stage, page);
     }
@@ -313,6 +325,10 @@ impl Browser {
         let mut list = stage.list();
         let Some(site) = list.small.as_ref().filter(|s| film.is_sound() && s.page == page).map(|s| s.site.clone()) else { return };
         if stage.tools.film(Some((film, &site))) {
+            // The window does not know yet whether it plays, and the page says so only when that changes.
+            if list.small.as_mut().is_some_and(|s| !std::mem::replace(&mut s.open, true)) {
+                stage.tools.plays(self.staged.plays(page));
+            }
             list.send(page, Command::Stage(Do::Shown));
         } else {
             stage.close(&mut list, true);
@@ -379,7 +395,7 @@ mod tests {
     }
 
     fn small(page: PageId, number: u32) -> Option<Small> {
-        Some(Small { page, number, site: "a.test".into() })
+        Some(Small { page, number, site: "a.test".into(), open: false })
     }
 
     fn song(title: &str, plays: bool) -> Option<Playing> {
