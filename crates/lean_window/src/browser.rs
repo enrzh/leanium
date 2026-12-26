@@ -865,6 +865,10 @@ pub struct Browser {
     listing: bool,
     toolbar: Toolbar,
     toolbar_dirty: bool,
+    /// Where the tabs begin and end.
+    ends: ui::Ends,
+    /// The strip of tabs is the bar of the window.
+    is_bar: bool,
     /// Nothing of the window can be seen.
     covered: bool,
     dirty: bool,
@@ -1073,6 +1077,8 @@ impl Browser {
             tiles: Tiles { cache: TileCache::new(0), layers: HashMap::new(), moving: Moving::default(), keep: HashSet::new() },
             toolbar: Toolbar::new(),
             toolbar_dirty: true,
+            ends: ui::Ends::default(),
+            is_bar: false,
             covered: false,
             dirty: true,
             drawn: Drawn::default(),
@@ -2082,8 +2088,29 @@ impl Browser {
             return None;
         }
         let width = self.size.0 as f32 / self.scale;
-        ui::zone_at(width - if self.downloads.is_empty() { 0.0 } else { ui::BUTTON }, self.tabs.len(), x, y)
+        // The button for the downloads is at the end of the lower bar only.
+        let button = if self.downloads.is_empty() || y < ui::TABS { 0.0 } else { ui::BUTTON };
+        ui::zone_at(width - button, self.ends, self.tabs.len(), x, y)
             .or_else(|| (!self.downloads.is_empty() && ui::on_downloads(width, x, y)).then_some(Zone::Downloads))
+    }
+
+    /// The strip of tabs is the bar of the window, whose buttons take so much of it (CSS px) at
+    /// the left and at the right end. `None` if there is another bar, or none as in full screen.
+    pub fn set_title_row(&mut self, buttons: Option<(f32, f32)>) {
+        let ends = buttons.map_or_else(ui::Ends::default, |(left, right)| ui::Ends::beside(left, right));
+        self.is_bar = buttons.is_some();
+        if ends != self.ends {
+            self.ends = ends;
+            (self.dirty, self.toolbar_dirty) = (true, true);
+        }
+    }
+
+    /// Whether the pointer is on a free place of that bar, so that a press there is for the
+    /// window. What lies over the bar comes first.
+    pub fn is_on_title_row(&self) -> bool {
+        let (x, y) = self.pointer;
+        let inside = (0.0..self.size.0 as f32 / self.scale).contains(&x) && (0.0..ui::TABS).contains(&y);
+        self.is_bar && inside && self.fullscreen().is_none() && !self.has_menu() && !self.dragging.is_going() && self.zone_at(x, y).is_none()
     }
 
     /// Where the pointer is in the list of downloads.
@@ -4048,6 +4075,7 @@ impl Browser {
             let full = self.fullscreen().cloned();
             let asks = self.question_state();
             let state = ui::State {
+                ends: self.ends,
                 tabs: &titles,
                 icons: &icons,
                 active: self.active,

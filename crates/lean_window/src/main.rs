@@ -402,6 +402,9 @@ struct Open {
     /// Answers those who read the window for someone. It goes before the window.
     #[cfg(target_os = "macos")]
     reader: Option<mac::Reader>,
+    /// The buttons of the system in the row of the tabs. They go before the window as well.
+    #[cfg(target_os = "macos")]
+    buttons: Option<lean_sys::TitleButtons>,
     window: Arc<Window>,
     /// Without the GPU.
     surface: Option<Surface>,
@@ -518,12 +521,30 @@ impl App {
             Some(s) => attributes.with_inner_size(PhysicalSize::new(w as f32 * s, h as f32 * s)),
             None => attributes.with_inner_size(LogicalSize::new(w, h)),
         };
+        #[cfg(target_os = "macos")]
+        if !scripted {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            // The tabs are its bar. The title stays the name of the window for all others. A
+            // script counts from the top of the page area and keeps the bar of the system.
+            attributes = attributes.with_titlebar_transparent(true).with_title_hidden(true).with_fullsize_content_view(true);
+        }
         let window = Arc::new(el.create_window(attributes).map_err(|e| e.to_string())?);
         if let Some(p) = last {
             window.set_outer_position(LogicalPosition::new(p.x, p.y));
         }
         #[cfg(target_os = "macos")]
         let reader = if scripted { None } else { mac::Reader::new(&window, self.proxy.clone()) };
+        #[cfg(target_os = "macos")]
+        let buttons = if scripted {
+            None
+        } else {
+            let row = f64::from(lean_window::ui::TABS) * f64::from(scale_of(&window, self.args.scale)) / window.scale_factor();
+            let buttons = lean_sys::TitleButtons::new(&*window, row);
+            if buttons.is_none() {
+                eprintln!("leanium-window: the buttons of the window are not in the row of the tabs");
+            }
+            buttons
+        };
         #[cfg(target_os = "macos")]
         if !scripted {
             window.set_visible(true);
@@ -595,6 +616,8 @@ impl App {
         self.open = Some(Open {
             #[cfg(target_os = "macos")]
             reader,
+            #[cfg(target_os = "macos")]
+            buttons,
             window,
             surface,
             calm_at: None,
@@ -709,6 +732,8 @@ impl App {
                 }
             }
         }
+        #[cfg(target_os = "macos")]
+        mac::fit_row(&mut o.browser, &o.window, o.buttons.as_ref(), scale_of(&o.window, self.args.scale));
         let title = o.browser.window_title();
         if title != o.title {
             o.window.set_title(&title);
@@ -964,7 +989,14 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::CursorLeft { .. } => b.pointer_left(),
             WindowEvent::MouseInput { state, button, .. } => match (button, state) {
                 (MouseButton::Left, ElementState::Pressed) => {
-                    keep = b.pointer_pressed(self.mods, now)
+                    // It may close a list first; the window is moved all the same.
+                    #[cfg(target_os = "macos")]
+                    let on_row = b.is_on_title_row();
+                    keep = b.pointer_pressed(self.mods, now);
+                    #[cfg(target_os = "macos")]
+                    if on_row {
+                        mac::press_row(&o.window);
+                    }
                 }
                 (MouseButton::Left, ElementState::Released) => {
                     b.pointer_released(self.mods.primary(), now)

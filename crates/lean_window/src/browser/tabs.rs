@@ -147,7 +147,7 @@ impl Browser {
         if !*loose {
             return false;
         }
-        let to = ui::tab_at(self.size.0 as f32 / self.scale, self.tabs.len(), x);
+        let to = ui::tab_at(self.size.0 as f32 / self.scale, self.ends, self.tabs.len(), x);
         self.move_tab(to);
         true
     }

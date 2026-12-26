@@ -32,6 +32,7 @@
 //!   a copy; only on macOS.
 //! - `watch_app` and `add_menus` (macOS) take what the system sends an
 //!   application: URLs and files to open, and the menu bar.
+//! - `TitleButtons` (macOS) holds the buttons of a window in a row that the program draws.
 //! - `watch_escape` (macOS) tells of the Escape key also when the input method keeps it.
 //! - [`ThreadClock`] tells other threads how much CPU time one has used.
 //! - [`available_parallelism`] is a thread-count helper.
@@ -76,6 +77,8 @@ mod spelling;
 #[cfg(target_os = "macos")]
 mod surface;
 mod thread_clock;
+#[cfg(target_os = "macos")]
+mod title_row;
 mod trouble;
 pub mod video;
 mod watch;
@@ -108,6 +111,8 @@ pub use spelling::SpellChecker;
 #[cfg(target_os = "macos")]
 pub use surface::WindowSurface;
 pub use thread_clock::ThreadClock;
+#[cfg(target_os = "macos")]
+pub use title_row::{click_count, double_click_action, RowAction, TitleButtons};
 pub use trouble::Trouble;
 pub use watch::PressureWatch;
 pub use who::authenticate;
