@@ -24,6 +24,7 @@
 //! yet. `session/bridge.js` adds them; see there.
 
 mod again;
+mod clicked;
 mod driver;
 mod edit;
 mod find;
@@ -2442,7 +2443,7 @@ impl<'a> PageSession<'a> {
             "focus" => self.focus_moved(node),
             "activate" => {
                 if let Some(n) = node {
-                    self.activate(n, Mods::default(), false, 0);
+                    self.activate(n, m.clicked);
                 }
             }
             "select" => {

@@ -171,6 +171,13 @@ fn answer(s: &mut TcpStream, path: &str, head: &str, body: &[u8]) {
         "/two" => send("200 OK", web, &html(format!(
             "<div {LINK} onclick=\"document.querySelectorAll('a').forEach(a => a.click())\">two</div><a href=/page.html download=1.html></a><a href=/page.html download=2.html></a>"
         ))),
+        // One link for both, as many scripts do it.
+        "/again" => send("200 OK", web, &html(format!(
+            "<div {LINK} id=go>again</div><a id=k></a><script>go.onclick = () => {{
+                k.href = URL.createObjectURL(new Blob(['one'])); k.download = '1.txt'; k.click();
+                k.href = URL.createObjectURL(new Blob(['two'])); k.download = '2.txt'; k.click();
+                k.removeAttribute('href') }}</script>"
+        ))),
         "/boxed" => send("200 OK", web, &html("<iframe sandbox='allow-scripts' src=/a></iframe>".into())),
         "/framed" => send("200 OK", web, &html("<iframe src=/a></iframe>".into())),
         _ => send("404 Not Found", web, b"?"),
@@ -337,6 +344,22 @@ fn cancelled_files_go_away() {
     let left = std::fs::read_dir(&keep).unwrap().count();
     std::fs::remove_dir_all(&keep).unwrap();
     assert_eq!(left, 0);
+}
+
+/// Where a link leads is what it said when it was clicked, not after the script.
+#[test]
+fn one_link_saves_one_file_after_the_other() {
+    let ((base, _), mut t) = (serve(), Bench::new("again"));
+    t.open(&format!("{base}/again"));
+    t.click(20.0, HEIGHT + 20.0);
+    // The second one waits for the user, as there was one click.
+    t.until("both", |b| b.downloads().rows().len() == 2 && b.downloads().running() == 0);
+    assert_eq!(t.read("1.txt"), b"one");
+    let names: Vec<String> = t.rows().into_iter().map(|r| r.name).collect();
+    assert_eq!(names, ["2.txt", "1.txt"]);
+    t.b.downloads().act(0, Act::Save);
+    t.saved(2);
+    assert_eq!(t.read("2.txt"), b"two");
 }
 
 #[test]

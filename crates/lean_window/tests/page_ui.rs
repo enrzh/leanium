@@ -420,6 +420,26 @@ fn links_save_files() {
     assert_eq!(t.b.title(), "links", "the page stays");
 }
 
+/// A script uses one link for two files: each click counts for what the link said then.
+#[test]
+fn one_link_saves_what_it_said_at_the_click() {
+    const AGAIN: &str = "<title>again</title><div id=go style='width:200px;height:40px'>go</div><a id=k></a><script>
+        go.onclick = () => {
+            k.href = URL.createObjectURL(new Blob(['one'])); k.download = '1.txt'; k.click();
+            k.href = '/data'; k.download = '2.txt'; k.click();
+            k.removeAttribute('href');
+        };</script>";
+    let (at, _) = serve(&[("/again", AGAIN), ("/data", "the data")]);
+    let mut t = Bench::new("again");
+    t.open(&format!("{at}/again"));
+    t.click(20.0, 20.0);
+    assert_eq!(t.saved("1.txt"), b"one");
+    // There was one press, so the other one waits for the user.
+    t.until("the second", |b| b.downloads().rows().len() == 2);
+    t.b.downloads().act(0, lean_window::downloads::Act::Save);
+    assert!(t.saved("2.txt").ends_with(b"the data"));
+}
+
 #[test]
 fn what_a_script_saves_waits_for_the_user() {
     let (at, _) = serve(&[("/links", LINKS)]);

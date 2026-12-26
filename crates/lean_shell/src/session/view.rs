@@ -21,8 +21,10 @@ use lean_paint::{FontContext, ImageStore, Point, Rect};
 use lean_style::{
     ContentVisibility, ElementStates, MediaQueryList, StyleChange, StyleContext, StyleMap, Url};
 
+use super::clicked::{Clicked, MAX_WAITING};
 use super::forms::takes_text;
 use super::glide::Glides;
+use super::input::link_of;
 use super::moves::Moves;
 use super::play::Plays;
 use super::screen::Screen;
@@ -110,6 +112,8 @@ pub(crate) struct Message {
     pub nodes: Vec<NodeId>,
     /// Of an entry in the history, as the script engine wrote it.
     pub state: Vec<u8>,
+    /// The link that script has clicked.
+    pub clicked: Option<Box<Clicked>>,
 }
 
 pub(crate) struct View {
@@ -489,7 +493,20 @@ impl View {
 
     fn note(&mut self, kind: &str, args: Vec<String>, nodes: Vec<NodeId>) {
         if self.messages.len() < 1000 {
-            self.messages.push(Message { kind: kind.to_owned(), args, nodes, state: Vec::new() });
+            self.messages.push(Message { kind: kind.to_owned(), args, nodes, state: Vec::new(), clicked: None });
+        }
+    }
+
+    /// Script has clicked an element, perhaps one in a link.
+    fn note_click(&mut self, node: NodeId, clicked: Option<Clicked>) {
+        let more = clicked.as_ref().map_or(0, Clicked::weight);
+        let waits: usize = self.messages.iter().filter_map(|m| m.clicked.as_deref()).map(Clicked::weight).sum();
+        let held = self.messages.len();
+        if waits.saturating_add(more) <= MAX_WAITING {
+            self.note("activate", Vec::new(), vec![node]);
+            if let Some(new) = self.messages.get_mut(held) {
+                new.clicked = clicked.map(Box::new);
+            }
         }
     }
 }
@@ -821,8 +838,11 @@ impl JsHost for LiveHost {
                 HostArg::Value(_) => {}
             }
         }
-        if name != "activate" || nodes.first().is_some_and(|n| dom.document.is_element(*n)) {
+        if name != "activate" {
             v.note(name, args, nodes);
+        } else if let Some(node) = nodes.first().copied().filter(|n| dom.document.is_element(*n)) {
+            let link = link_of(dom.document, node);
+            v.note_click(node, link.map(|link| Clicked::read(dom.document, link)));
         }
         JsValue::Undefined
     }
@@ -931,6 +951,7 @@ impl JsHost for LiveHost {
             args: Vec::new(),
             nodes: element.into_iter().collect(),
             state: Vec::new(),
+            clicked: None,
         });
     }
 

@@ -13,6 +13,7 @@ use lean_layout::HitResult;
 use lean_paint::Rect;
 use lean_style::{Appearance, ComputedStyle, Cursor, Display, ElementState, LengthPercentage, StyleMap, TextAlign, Url};
 
+use super::clicked::Clicked;
 use super::edit::{from_utf16, to_utf16};
 use super::files::PickedFile;
 use super::forms::{self, Submission, TextKind};
@@ -228,6 +229,14 @@ fn action_of(doc: &Document, node: NodeId) -> Option<Action> {
         }
     }
     None
+}
+
+/// The link that a click on `node` follows.
+pub(super) fn link_of(doc: &Document, node: NodeId) -> Option<NodeId> {
+    match action_of(doc, node) {
+        Some(Action::Follow(link)) => Some(link),
+        _ => None,
+    }
 }
 
 /// Whether the user is kept from an element: by `inert`, or by a modal dialog
@@ -605,7 +614,8 @@ impl PageSession<'_> {
             1 => {
                 if self.fire(target, "auxclick", self.click_fields(1, detail, mods)) {
                     if let Some(Action::Follow(link)) = self.engine.doc(|d| action_of(d, target)) {
-                        self.follow(link, true);
+                        let clicked = self.engine.doc(|d| Clicked::read(d, link));
+                        self.follow(&clicked, true);
                     }
                 }
             }
@@ -715,19 +725,26 @@ impl PageSession<'_> {
         }
     }
 
-    /// The default action of a click that a script made. (Its checkbox is
-    /// toggled already.)
-    pub(super) fn activate(&mut self, target: NodeId, mods: Mods, new_tab: bool, detail: u32) {
+    /// The default action of a click that a script made, on the link `clicked` if that
+    /// is what it was then. (Its checkbox is toggled already.)
+    pub(super) fn activate(&mut self, target: NodeId, clicked: Option<Box<Clicked>>) {
+        if let Some(clicked) = clicked {
+            return self.follow(&clicked, false);
+        }
         match self.engine.doc(|d| action_of(d, target)) {
-            Some(Action::Check(_)) => {}
-            action => self.follow_click(action, target, mods, new_tab, detail),
+            // Script has made it a link only after the click.
+            Some(Action::Check(_) | Action::Follow(_)) => {}
+            action => self.follow_click(action, target, Mods::default(), false, 0),
         }
     }
 
     fn act(&mut self, action: Action, target: NodeId, mods: Mods, new_tab: bool, detail: u32) {
         match action {
             Action::Check(_) => {}
-            Action::Follow(link) => self.follow(link, new_tab || mods.primary()),
+            Action::Follow(link) => {
+                let clicked = self.engine.doc(|d| Clicked::read(d, link));
+                self.follow(&clicked, new_tab || mods.primary());
+            }
             Action::Submit(by) => {
                 if let Some(form) = self.engine.doc(|d| forms::form_of(d, by)) {
                     self.request_submit(form, Some(by));
@@ -794,36 +811,32 @@ impl PageSession<'_> {
         before
     }
 
-    fn follow(&mut self, link: NodeId, new_tab: bool) {
-        let (url, code, name, referrer) = self.engine.doc(|d| {
-            let rel = d.attr(link, a::REL).unwrap_or("");
-            let referrer = if rel.split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case("noreferrer")) {
-                Some(ReferrerPolicy::NoReferrer)
-            } else {
-                d.attr(link, a::REFERRERPOLICY).and_then(ReferrerPolicy::parse)
-            };
-            let encoding = self.services.borrow().encoding;
-            let url = d.attr(link, a::HREF).and_then(|h| resolve_link_in(&self.page_url, &self.base, h, encoding));
-            let code = d.attr(link, a::HREF).and_then(|h| code_in(&self.base, h));
-            (url, code, d.attr_by_name(link, "target").unwrap_or("").to_owned(), referrer)
-        });
-        if self.save_link(link, new_tab) {
+    fn follow(&mut self, clicked: &Clicked, new_tab: bool) {
+        let link = clicked.link;
+        let referrer = if clicked.rel.split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case("noreferrer")) {
+            Some(ReferrerPolicy::NoReferrer)
+        } else {
+            clicked.policy.as_deref().and_then(ReferrerPolicy::parse)
+        };
+        if self.save_link(clicked, new_tab) {
             return;
         }
-        if let Some(code) = code {
+        if let Some(code) = code_in(&self.base, &clicked.href) {
             // There is nothing to save, and it is not to be run instead.
-            if new_tab || self.engine.doc(|d| d.attr_by_name(link, "download").is_some()) {
+            if new_tab || clicked.download.is_some() {
                 return;
             }
-            return self.run_code(&code, &name);
+            return self.run_code(&code, &clicked.target);
         }
+        let encoding = self.services.borrow().encoding;
+        let url = resolve_link_in(&self.page_url, &self.base, &clicked.href, encoding);
         let Some(url) = url else { return };
         let bare = |u: &Url| {
             let mut u = u.clone();
             u.set_fragment(None);
             u
         };
-        let goal = if new_tab { Goal::NewTab } else { self.goal(&name) };
+        let goal = if new_tab { Goal::NewTab } else { self.goal(&clicked.target) };
         if let Goal::Window(id) = goal {
             let to = self.navigation(url, None, referrer, false);
             self.lead(id, to);
@@ -838,12 +851,9 @@ impl PageSession<'_> {
 
     /// Saves what a link with `download` leads to, instead of going there. Of
     /// another origin its answer decides, as for any link.
-    fn save_link(&mut self, link: NodeId, new_tab: bool) -> bool {
-        let found = self.engine.doc(|d| {
-            let name = d.attr_by_name(link, "download")?.to_owned();
-            Some((name, self.base.join(d.attr(link, a::HREF)?).ok()?))
-        });
-        let Some((name, url)) = found.filter(|_| !new_tab) else { return false };
+    fn save_link(&mut self, clicked: &Clicked, new_tab: bool) -> bool {
+        let Some(name) = clicked.download.clone().filter(|_| !new_tab) else { return false };
+        let Ok(url) = self.base.join(&clicked.href) else { return false };
         let save = match url.scheme() {
             "blob" => {
                 let Engine::Live(l) = &mut self.engine else { return true };
