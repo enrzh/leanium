@@ -3,7 +3,7 @@
 mod common;
 
 use common::{bytes, Random};
-use lean_ipc::media::{News, Order, MAX_FRAME, MAX_PACKET, MAX_PAPER, MAX_SHEETS, MAX_WANT};
+use lean_ipc::media::{News, Order, MAX_CONFIG, MAX_FRAME, MAX_PACKET, MAX_PAPER, MAX_SHEETS, MAX_WANT};
 use lean_ipc::{Fault, Frames, Message};
 
 fn one<M: Message>(data: &[u8]) -> Result<Option<M>, Fault> {
@@ -20,7 +20,8 @@ fn orders() -> Vec<Order> {
         Order::Seek(7),
         Order::Read(4096),
         Order::Film { sps: vec![vec![1, 2], vec![3]], pps: vec![vec![]], prefix: 4, width: 64, height: 32 },
-        Order::Packets(vec![0x12, 0x10]),
+        Order::Coded { av1: true, config: vec![0x81; 9], width: 64, height: 32 },
+        Order::Packets(1, vec![0x12, 0x10]),
         Order::Packet(vec![7; MAX_PACKET]),
         Order::Frame(9),
         Order::Draw(3),
@@ -78,10 +79,10 @@ fn what_cannot_be_is_refused() {
     assert!(one::<Order>(&bytes(1, &Order::Frame(MAX_FRAME as u32 + 1))).is_err());
     assert!(one::<Order>(&bytes(1, &Order::Paper(MAX_PAPER as u32 + 1))).is_err());
     // One byte too many is not even sent, and not taken from someone who sends it.
-    assert!(lean_ipc::frame::encode(1, &Order::Packets(vec![0; 65]), 0).is_err());
-    let mut long = bytes(1, &Order::Packets(vec![0; 64]));
+    assert!(lean_ipc::frame::encode(1, &Order::Packets(0, vec![0; MAX_CONFIG + 1]), 0).is_err());
+    let mut long = bytes(1, &Order::Packets(0, vec![0; MAX_CONFIG]));
     assert!(one::<Order>(&long).is_ok());
-    let body = long.len() - 64 - 4;
+    let body = long.len() - MAX_CONFIG - 4;
     long[0] += 1;
     long[body] += 1;
     long.push(0);

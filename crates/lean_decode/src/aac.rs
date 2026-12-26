@@ -1,11 +1,11 @@
-//! AAC, packet by packet: for sound that does not come as a file, as in Media
+//! AAC, Opus and Vorbis, packet by packet: for sound that does not come as a file, as in Media
 //! Source Extensions. Its process is there as long as the [`Decoder`], as what
 //! the next packets build on is only there.
 
 use std::time::{Duration, Instant};
 
 use lean_ipc::media::{News, Order};
-use lean_sys::aac::{Config, MAX_CONFIG, MAX_PACKET};
+use lean_sys::aac::{Config, MAX_CONFIG, MAX_FRAMES, MAX_PACKET};
 use lean_sys::Decodes;
 
 use crate::client::{Live, CROWDED};
@@ -21,8 +21,7 @@ const _: () = assert!(MAX_CONFIG == lean_ipc::media::MAX_CONFIG && MAX_PACKET ==
 pub struct Decoder {
     /// `None` once it is lost. There is no second one.
     live: Option<Live>,
-    /// Samples of a packet, for all channels.
-    whole: usize,
+    config: Config,
 }
 
 impl Decoder {
@@ -31,13 +30,12 @@ impl Decoder {
         let mut live = Live::start(Decodes::Sound, CROWDED).ok()?;
         let end = Instant::now() + OPEN;
         live.ask();
-        live.send(end, Order::Packets(config.raw().to_vec()))?;
+        live.send(end, Order::Packets(config.codec() as u8, config.raw().to_vec()))?;
         match live.next(end)? {
             News::Done => {}
             _ => return None,
         }
-        let whole = config.frames().checked_mul(config.channels() as usize)?;
-        Some(Decoder { live: Some(live), whole })
+        Some(Decoder { live: Some(live), config: config.clone() })
     }
 
     /// Number of the process that decodes it, unless it is lost.
@@ -50,14 +48,16 @@ impl Decoder {
         self.live.is_none()
     }
 
-    /// Adds the samples of the next packet to `out`: always as many as a packet
-    /// has, so that times stay right. For damage, and once it is lost, that is
-    /// silence. `false` then.
+    /// Adds the samples of the next packet to `out`: always as many as
+    /// [`Config::frames`] says, so that times stay right. For damage, and once it
+    /// is lost, that is silence. `false` then.
     pub fn decode(&mut self, packet: &[u8], out: &mut Vec<i16>) -> bool {
         let fits = (1..=MAX_PACKET).contains(&packet.len());
+        let channels = self.config.channels() as usize;
+        let whole = self.config.frames(packet).map(|frames| frames.min(MAX_FRAMES) * channels);
         let mut made = None;
         if let Some(live) = self.live.as_mut().filter(|_| fits) {
-            match one(live, packet, self.whole) {
+            match one(live, packet, whole, channels) {
                 Some(bytes) => made = bytes,
                 // Killed here.
                 None => self.live = None,
@@ -65,19 +65,23 @@ impl Decoder {
         }
         match &made {
             Some(bytes) => out.extend(bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b))),
-            None => out.resize(out.len().saturating_add(self.whole), 0),
+            None => out.resize(out.len().saturating_add(whole.unwrap_or(0)), 0),
         }
         made.is_some()
     }
 }
 
 /// `Some(None)` for a damaged packet.
-fn one(live: &mut Live, packet: &[u8], whole: usize) -> Option<Option<Vec<u8>>> {
+fn one(live: &mut Live, packet: &[u8], whole: Option<usize>, channels: usize) -> Option<Option<Vec<u8>>> {
     let end = Instant::now() + PATIENCE;
     live.ask();
     live.send(end, Order::Packet(packet.to_vec()))?;
+    let fits = |bytes: usize| match whole {
+        Some(samples) => bytes == samples * 2,
+        None => bytes <= MAX_FRAMES * channels * 2 && bytes.is_multiple_of(channels * 2),
+    };
     match live.next(end)? {
-        News::Samples(bytes) if bytes.len() == whole * 2 => Some(Some(bytes)),
+        News::Samples(bytes) if fits(bytes.len()) => Some(Some(bytes)),
         News::Nothing => Some(None),
         _ => None,
     }

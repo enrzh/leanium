@@ -1,12 +1,12 @@
-//! H.264 films. A [`Decoder`] takes the frames of a track one by one, in the
+//! Films in H.264, VP9 and AV1. A [`Decoder`] takes the frames of a track one by one, in the
 //! order of the file, and gives each its [`Picture`]. Its process is there as
 //! long as it or a picture of it: what the next frames build on is only there.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use lean_ipc::media::{News, Order, MAX_FRAME, MAX_SET, MAX_SETS};
-use lean_sys::video::fits;
+use lean_ipc::media::{News, Order, MAX_CONFIG, MAX_FRAME, MAX_SET, MAX_SETS};
+use lean_sys::video::{fits, Coding};
 use lean_sys::Decodes;
 
 use crate::client::{lock, Live, CROWDED};
@@ -36,18 +36,22 @@ pub struct Decoder {
 }
 
 impl Decoder {
-    /// For a track with these parameter sets, whose frames have NAL units with a
-    /// length of `length` bytes in front. The pictures are given out at `width`
-    /// by `height`.
-    pub fn open(sps: &[&[u8]], pps: &[&[u8]], length: u8, width: u32, height: u32) -> Option<Decoder> {
-        let own = |sets: &[&[u8]]| -> Option<Vec<Vec<u8>>> {
-            let good = (1..=MAX_SETS).contains(&sets.len()) && sets.iter().all(|s| s.len() <= MAX_SET);
-            good.then(|| sets.iter().map(|s| s.to_vec()).collect())
-        };
-        if !fits(width, height) || !matches!(length, 1 | 2 | 4) {
+    /// For a track that is coded like this. The pictures are given out at
+    /// `width` by `height`.
+    pub fn open(coding: &Coding, width: u32, height: u32) -> Option<Decoder> {
+        if !fits(width, height) {
             return None;
         }
-        let order = Order::Film { sps: own(sps)?, pps: own(pps)?, prefix: length, width, height };
+        let sets = |sets: &[Vec<u8>]| (1..=MAX_SETS).contains(&sets.len()) && sets.iter().all(|s| s.len() <= MAX_SET);
+        let order = match coding {
+            Coding::Avc { length, sps, pps } if matches!(length, 1 | 2 | 4) && sets(sps) && sets(pps) => {
+                Order::Film { sps: sps.clone(), pps: pps.clone(), prefix: *length, width, height }
+            }
+            Coding::Avc { .. } => return None,
+            Coding::Vp9 => Order::Coded { av1: false, config: Vec::new(), width, height },
+            Coding::Av1(config) if config.len() <= MAX_CONFIG => Order::Coded { av1: true, config: config.clone(), width, height },
+            Coding::Av1(_) => return None,
+        };
         let mut live = Live::start(Decodes::Films, CROWDED).ok()?;
         let end = Instant::now() + OPEN;
         live.ask();

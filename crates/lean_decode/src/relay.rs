@@ -94,7 +94,7 @@ impl Work {
                 self.left = u64::from(*width).saturating_mul(u64::from(*height)).saturating_mul(4);
             }
             Order::Sound(_) | Order::Paper(_) => self.file = true,
-            Order::Packets(_) | Order::Film { .. } => self.file = false,
+            Order::Packets(..) | Order::Film { .. } | Order::Coded { .. } => self.file = false,
             _ => {}
         }
         self.idle = None;
@@ -178,6 +178,7 @@ impl Check {
                 *length > 0
             }
             Order::Film { width, height, prefix, .. } => fits(*width, *height) && matches!(prefix, 1 | 2 | 4),
+            Order::Coded { width, height, .. } => fits(*width, *height),
             Order::Sheet { size: [width, height], .. } => {
                 (1..=MAX_SHEET_AREA).contains(&u64::from(*width).saturating_mul(u64::from(*height)))
             }
@@ -189,7 +190,8 @@ impl Check {
 
 fn weight(order: &Order) -> usize {
     EACH + match order {
-        Order::Data(bytes) | Order::Bytes(bytes) | Order::Packets(bytes) | Order::Packet(bytes) => bytes.len(),
+        Order::Data(bytes) | Order::Bytes(bytes) | Order::Packets(_, bytes) | Order::Packet(bytes) => bytes.len(),
+        Order::Coded { config, .. } => config.len(),
         Order::Film { sps, pps, .. } => sps.iter().chain(pps).map(Vec::len).sum(),
         _ => 0,
     }
@@ -416,6 +418,7 @@ mod tests {
         assert!(c.allows(2, &Order::Read(1)) && !c.allows(2, &Order::Read(1)));
         assert!(!Check::default().allows(1, &Order::Draw(9)));
         assert!(!Check::default().allows(1, &Order::Film { sps: vec![], pps: vec![], prefix: 4, width: 1 << 20, height: 1 }));
+        assert!(!Check::default().allows(1, &Order::Coded { av1: true, config: vec![], width: 0, height: 64 }));
         assert!(!Check::default().allows(1, &Order::Picture { width: u32::MAX, height: u32::MAX, most: 1, length: 1 }));
         let sheet = |side| Order::Sheet { number: 0, page: [0; 2], corner: [0; 2], size: [side; 2] };
         let mut c = Check::default();
@@ -464,7 +467,7 @@ mod tests {
         assert!(w.idle.is_some());
         // What cannot begin again is never idle.
         let mut w = Work::default();
-        w.asked(&Order::Packets(vec![1]));
+        w.asked(&Order::Packets(0, vec![1]));
         w.answered(&News::Done);
         w.asked(&Order::Packet(vec![1]));
         w.answered(&News::Samples(vec![0; 2]));
