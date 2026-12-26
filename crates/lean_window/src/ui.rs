@@ -932,6 +932,35 @@ impl Toolbar {
         starts.find(|t| self.width_of(t) <= room).unwrap_or_default()
     }
 
+    /// A sentence in lines that are no wider than `room`. Nothing of it is left out.
+    pub(crate) fn wrapped(&self, text: &str, room: f32) -> Vec<String> {
+        let mut lines = vec![String::new()];
+        for word in text.split(' ') {
+            let line = lines.last().map_or("", String::as_str);
+            let longer = if line.is_empty() { word.to_owned() } else { format!("{line} {word}") };
+            if self.width_of(&longer) <= room {
+                lines.pop();
+                lines.push(longer);
+                continue;
+            }
+            if !line.is_empty() {
+                lines.push(String::new());
+            }
+            // One that is too long by itself.
+            for c in word.chars() {
+                let line = lines.last().map_or("", String::as_str);
+                let longer = format!("{line}{c}");
+                if line.is_empty() || self.width_of(&longer) <= room {
+                    lines.pop();
+                    lines.push(longer);
+                } else {
+                    lines.push(c.to_string());
+                }
+            }
+        }
+        lines
+    }
+
     fn keep(&mut self, l: &DisplayList, width: u32, high: f32, scale: f32) {
         let height = (high * scale).round() as u32;
         if let Ok(p) = render(l, &self.images, &self.fonts, width, height, scale, self.colors.surface) {
@@ -1253,6 +1282,13 @@ mod tests {
         let wish = Asks::Permission(wish);
         t.draw(&State { focused: false, asks: Some(&wish), ..state }, 1600, 2.0);
         assert!(t.pixels().pixels.contains(&0xff1a_73e8), "outline");
+        // However narrow the window is, all of a question can be read.
+        let wants = crate::permissions::wants_to_change("Documents-of-a-very-long-name", true);
+        for room in [60.0, 150.0, 400.0] {
+            let lines = t.wrapped(wants.trim_start(), room);
+            assert!(lines.iter().all(|l| t.width_of(l) <= room), "{lines:?}");
+            assert_eq!(lines.concat().replace(' ', ""), wants.replace(' ', ""));
+        }
         let at = |x| wish_answer_at(800.0 - BUTTON, x);
         assert_eq!([at(640.0), at(720.0), at(300.0)], [Some(true), Some(false), None]);
         for sounds in [[Sound::On, Sound::None], [Sound::Muted, Sound::None]] {

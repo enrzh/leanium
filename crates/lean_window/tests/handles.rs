@@ -123,8 +123,11 @@ impl Bench {
     }
 
     fn asked(&mut self, at: &str, name: &str) {
-        let question = format!("{at} wants to change \u{201c}{name}\u{201d}");
-        self.until(&question, |t| t.b.permission_question().as_deref() == Some(&question));
+        self.asked_for(&format!("{at} wants to change \u{201c}{name}\u{201d}"));
+    }
+
+    fn asked_for(&mut self, question: &str) {
+        self.until(question, |t| t.b.permission_question().as_deref() == Some(question));
     }
 }
 
@@ -155,7 +158,7 @@ fn a_page_has_the_files_that_the_user_gives_it() {
         t.titled("6 1500000");
         assert_eq!(std::fs::metadata(t.dir.join("new.txt")).unwrap().len(), 1_500_000);
         t.click(FOLDER);
-        t.asked(&at, "in");
+        t.asked_for(&format!("{at} wants to change and delete everything in the folder \u{201c}in\u{201d}"));
         assert!(t.b.answer_permission(true));
         t.titled("7 a.txtf,deepd,madef");
         t.click(UPLOAD);

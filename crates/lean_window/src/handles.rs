@@ -165,10 +165,10 @@ impl Shelf {
         }
     }
 
-    /// The name of one, and whether it may be changed already.
-    pub fn about(&self, number: &str) -> Option<(String, bool)> {
+    /// The name of one, whether it is a folder, and whether it may be changed already.
+    pub fn about(&self, number: &str) -> Option<(String, bool, bool)> {
         let known = self.get(number).ok()?;
-        Some((known.path.file_name()?.to_string_lossy().into_owned(), self.may_change(&known.path)))
+        Some((known.path.file_name()?.to_string_lossy().into_owned(), known.is_folder, self.may_change(&known.path)))
     }
 
     /// What the user has chosen in a dialog.
@@ -587,6 +587,7 @@ mod tests {
             assert_eq!(ask(words), "!NotAllowedError", "{words}");
         }
         assert_eq!(ask("may\n1"), "prompt");
+        assert_eq!([lock(&shelf).about("0"), lock(&shelf).about("1")], [Some(("in".into(), true, false)), Some(("a.txt".into(), false, false))]);
         lock(&shelf).allow("0");
         let mut ask = |words: &str| said(worker.work(&shelf, words));
         assert_eq!((ask("may\n1"), ask("child\n0\nf1\nnew")), ("granted".into(), "4 f new".into()));

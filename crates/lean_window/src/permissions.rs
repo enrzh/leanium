@@ -67,6 +67,19 @@ impl Kind {
     }
 }
 
+/// What a page wants with this file or folder, after its origin. For a folder the user has to
+/// know that it is about all that is inside, too.
+pub(crate) fn wants_to_change(name: &str, is_folder: bool) -> String {
+    let what = if is_folder { " wants to change and delete everything in the folder" } else { Kind::Files.wants() };
+    format!("{what} \u{201c}{name}\u{201d}")
+}
+
+/// The same where there is little room. All of it is below the bar then, see
+/// `Browser::question_picture`.
+pub(crate) fn wants_to_change_short(is_folder: bool) -> &'static str {
+    if is_folder { ": change whole folder?" } else { Kind::Files.short() }
+}
+
 /// What the user has said, the latest last. Whom he has not been asked about is not here.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Permissions(Vec<(String, Kind, bool)>);
@@ -187,6 +200,13 @@ mod tests {
         assert!(p.list().contains("value=\"clipboard https://a.test\""));
         assert!(p.forget_named("clipboard https://a.test") && !p.forget_named("clipboard https://a.test") && !p.forget_named("x"));
         assert_eq!(of(&p, "https://a.test"), (Permission::Ask, Permission::Denied));
+    }
+
+    #[test]
+    fn a_folder_is_not_taken_for_a_file() {
+        assert_eq!(wants_to_change("a.txt", false), " wants to change \u{201c}a.txt\u{201d}");
+        assert_eq!(wants_to_change("Documents", true), " wants to change and delete everything in the folder \u{201c}Documents\u{201d}");
+        assert_eq!((wants_to_change_short(false), wants_to_change_short(true)), (": change file?", ": change whole folder?"));
     }
 
     #[test]

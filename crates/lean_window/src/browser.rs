@@ -4296,6 +4296,7 @@ impl Browser {
         above.extend(self.vault_picture());
         above.extend(self.offer_picture());
         above.extend(self.dialog_picture());
+        above.extend(self.question_picture());
         above.extend(self.menu_picture());
         above.extend(self.suggestions());
         above.extend(self.drag_picture());

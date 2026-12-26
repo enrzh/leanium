@@ -17,9 +17,9 @@ use lean_shell::session::Command;
 use lean_sys::Place;
 
 use super::asks::{Which, PATIENCE};
-use super::{Browser, ACTIVATION};
+use super::{Above, Browser, ACTIVATION};
 use crate::page::{PageId, Shared};
-use crate::permissions::Kind;
+use crate::permissions::{wants_to_change, wants_to_change_short, Kind};
 use crate::ui;
 
 /// Most notifications in [`NOTICES_PER`], of all pages.
@@ -139,8 +139,16 @@ pub(super) struct Question {
     pub(super) until: Instant,
     /// Since when it is in sight.
     pub(super) since: Option<Instant>,
-    /// For [`Kind::Files`]: the name of the file or folder, and the handle.
-    pub(super) about: Option<(String, String)>,
+    /// For [`Kind::Files`].
+    pub(super) about: Option<About>,
+}
+
+/// The file or folder that a question is about.
+pub(super) struct About {
+    /// As the user reads it.
+    pub(super) name: String,
+    pub(super) is_folder: bool,
+    pub(super) handle: String,
 }
 
 /// When notifications were shown lately, how many texts a page has copied since which click,
@@ -151,8 +159,12 @@ pub(super) struct State(Vec<Instant>, Option<(Instant, usize)>, Option<(PageId, 
 impl Question {
     /// What the page wants, after its origin.
     fn wants(&self) -> String {
-        let name = self.about.as_ref().map_or(String::new(), |a| format!(" \u{201c}{}\u{201d}", a.0));
-        format!("{}{name}", self.kind.wants())
+        self.about.as_ref().map_or_else(|| self.kind.wants().to_owned(), |a| wants_to_change(&a.name, a.is_folder))
+    }
+
+    /// The same where there is little room.
+    fn wants_short(&self) -> &'static str {
+        self.about.as_ref().map_or_else(|| self.kind.short(), |a| wants_to_change_short(a.is_folder))
     }
 }
 
@@ -398,7 +410,22 @@ impl Browser {
 
     /// The same for the bar.
     pub(super) fn wish_state(&self) -> Option<ui::WishState> {
-        self.wish().map(|q| ui::WishState { origin: q.origin.clone(), wants: q.wants(), short: q.kind.short().into() })
+        self.wish().map(|q| ui::WishState { origin: q.origin.clone(), wants: q.wants(), short: q.wants_short().into() })
+    }
+
+    /// The question about a file or folder once more, below the bar, in as many lines as it needs:
+    /// in a narrow window there is no room in the bar to say what is given away.
+    pub(super) fn question_picture(&self) -> Option<Above> {
+        let q = self.wish().filter(|q| q.about.is_some())?;
+        let (width, gap) = (self.size.0 as f32 / self.scale, 12.0);
+        // The panel has a margin of its own.
+        let room = (width - 2.0 * gap - 20.0).clamp(40.0, 420.0);
+        let mut lines = vec![self.toolbar.end_of(&q.origin, room)];
+        lines.extend(self.toolbar.wrapped(q.wants().trim_start(), room));
+        let (pixels, size) = self.toolbar.panel(&lines, self.scale);
+        let px = |v: f32| (v * self.scale).round() as i32;
+        let left = (self.size.0 as i32 - size.0 as i32 - px(gap)).max(0);
+        Some(Above::new((left, self.page_area().y + px(gap)), pixels, size.0))
     }
 
     /// The question in sight as the user reads it, but for a long origin.
@@ -414,8 +441,8 @@ impl Browser {
         let Some(q) = self.tabs.get_mut(self.active).and_then(|t| t.wish.take()) else { return false };
         self.toolbar_dirty = true;
         // That is for this file and this page only.
-        if let Some((_, handle)) = &q.about {
-            let answer = self.let_change(q.page, handle, allowed);
+        if let Some(about) = &q.about {
+            let answer = self.let_change(q.page, &about.handle, allowed);
             q.numbers.iter().for_each(|number| self.answer_wish(self.active, false, *number, Some(answer.clone())));
             return true;
         }

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use lean_shell::session::{Command, FOR_HANDLE};
 
 use super::asks::PATIENCE;
-use super::permissions::Question;
+use super::permissions::{About, Question};
 use super::{Browser, ACTIVATION};
 use crate::handles::{home, Choice, Reply, Shelf, Worker};
 use crate::page::PageId;
@@ -169,7 +169,7 @@ impl Browser {
         let drawer = self.handles.drawers.iter_mut().find(|d| d.page == page);
         let Some(drawer) = drawer else { return refused() };
         let about = drawer.shelf.lock().unwrap_or_else(PoisonError::into_inner).about(handle);
-        let Some((name, may)) = about else { return refused() };
+        let Some((name, is_folder, may)) = about else { return refused() };
         if may {
             return Some("+granted".into());
         }
@@ -186,7 +186,7 @@ impl Browser {
             let end = name.chars().rev().take(MAX_SHOWN / 2).collect::<Vec<_>>();
             name = name.chars().take(MAX_SHOWN / 2 - 1).chain(['\u{2026}']).chain(end.into_iter().rev()).collect();
         }
-        let question = Question { page, numbers: vec![number], kind: Kind::Files, origin, until: now + PATIENCE, since: None, about: Some((name, handle.to_owned())) };
+        let question = Question { page, numbers: vec![number], kind: Kind::Files, origin, until: now + PATIENCE, since: None, about: Some(About { name, is_folder, handle: handle.to_owned() }) };
         self.tabs.get_mut(index)?.wish = Some(question);
         self.toolbar_dirty = true;
         None
