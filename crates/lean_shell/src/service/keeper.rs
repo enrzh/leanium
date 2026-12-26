@@ -227,11 +227,11 @@ impl Running {
         lock(&self.desk).used.unwrap_or(self.began)
     }
 
-    /// Ends it, whatever it does. Never waits.
+    /// Ends it, whatever it does. Never waits. The hub may be locked, so what is `held`,
+    /// which can have ports, is left to the thread of [`keep`](Self::keep).
     pub fn end(&self) {
         let desk = &mut *lock(&self.desk);
         desk.over = true;
-        desk.held.clear();
         desk.queue.clear();
         desk.imports.clear();
         desk.fetches.values().for_each(CancelHandle::cancel);
@@ -402,6 +402,8 @@ impl Running {
             }
         }
         self.end();
+        let held = std::mem::take(&mut lock(&self.desk).held);
+        drop(held);
         if let Some(hub) = hub.upgrade() {
             lock(&hub.state).running.retain(|w| !Arc::ptr_eq(w, &self));
             hub.turn.notify_all();
