@@ -434,8 +434,14 @@ keywords! {
     }
     /// `object-fit`.
     ObjectFit { Fill = "fill", Contain = "contain", Cover = "cover", None = "none", ScaleDown = "scale-down", }
-    /// `appearance`: whether form controls keep their native look.
-    Appearance { Auto = "auto", None = "none", }
+    /// `appearance`: whether form controls keep their native look. All but
+    /// `None` are the same as `Auto`, but scripts see which one it is.
+    Appearance {
+        Auto = "auto", None = "none", Textfield = "textfield", MenulistButton = "menulist-button",
+        Button = "button", Checkbox = "checkbox", Listbox = "listbox", Menulist = "menulist",
+        Meter = "meter", ProgressBar = "progress-bar", Radio = "radio", Searchfield = "searchfield",
+        Textarea = "textarea",
+    }
     /// `image-rendering`.
     ImageRendering {
         Auto = "auto" | "smooth" | "high-quality" | "optimizequality" | "-webkit-optimize-contrast",

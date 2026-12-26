@@ -5821,3 +5821,26 @@ fn variants_of_fonts() {
         );
     }
 }
+
+#[test]
+fn appearances() {
+    let all = "none auto textfield menulist-button button checkbox listbox menulist meter progress-bar radio searchfield textarea";
+    for value in all.split(' ') {
+        for name in ["appearance", "-webkit-appearance"] {
+            assert_eq!(
+                check_declaration(name, value),
+                DeclarationCheck::Valid(value.into())
+            );
+            let s = inline(&format!("{name}: {value}"));
+            assert_eq!(property_value(&s, name).as_deref(), Some(value));
+        }
+    }
+    for value in ["push-button", "caret", "button-bevel", "auto none"] {
+        assert_eq!(
+            check_declaration("appearance", value),
+            DeclarationCheck::Invalid
+        );
+    }
+    let s = inline("appearance: button; appearance: slider-horizontal");
+    assert_eq!(property_value(&s, "appearance").as_deref(), Some("button"));
+}

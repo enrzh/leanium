@@ -344,14 +344,8 @@ keyword_parsers! {
     border_collapse: BorderCollapse, caption_side: CaptionSide, empty_cells: EmptyCells,
     visibility: Visibility, direction: Direction, text_decoration_style: TextDecorationStyle,
     continue_: Continue, box_orient: BoxOrient,  flex_direction: FlexDirection, grid_lanes_pack: GridLanesPack,
-    object_fit: ObjectFit, repeat_mode: RepeatMode,
+    appearance: Appearance, object_fit: ObjectFit, repeat_mode: RepeatMode,
     background_attachment: BackgroundAttachment, background_box: BackgroundBox,
-}
-
-pub(crate) fn appearance(input: &mut Parser, _: &Cx) -> Res<Appearance> {
-    ident(input, |s| {
-        Some(Appearance::from_keyword(s).unwrap_or(Appearance::Auto))
-    })
 }
 
 pub(crate) fn display(input: &mut Parser, _: &Cx) -> Res<Display> {

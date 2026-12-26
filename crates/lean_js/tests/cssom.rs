@@ -219,6 +219,7 @@ fn longhands_make_up_a_shorthand() {
             ("s.cssText = 'color: red; top: 0'; s.color = 'blue'; s.cssText", "color: blue; top: 0px;"),
             ("s.cssText = 'padding-top: 0; padding-block-start: 2px'; s.paddingTop = '0px'; [...s].join()", "padding-block-start,padding-top"),
             ("text('margin-top: 1px; margin-inline-start: 5px; margin-right: 1px; margin-bottom: 1px; margin-left: 1px').includes('margin: ')", "false"),
+            ("s.cssText = ''; s.WebkitAppearance = 'button'; s.appearance = 'bogus'; s.cssText + s.webkitAppearance", "appearance: button;button"),
             ("s.cssText = ''; s.webkitTransform = 'none'; s.wordWrap = 'anywhere'; s.cssText + s.transform + s.webkitTransform", "transform: none; overflow-wrap: anywhere;nonenone"),
         ],
     );
