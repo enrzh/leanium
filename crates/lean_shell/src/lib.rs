@@ -55,6 +55,7 @@ mod mse;
 mod mse_play;
 mod options;
 mod page;
+mod paper_page;
 mod past;
 mod pdf;
 mod picture_page;

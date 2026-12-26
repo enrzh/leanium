@@ -26,7 +26,7 @@ use crate::arrive::{Incoming, Kind, Text};
 use crate::css::{import_request, imports_of, sheets_of};
 use crate::feed::{Edits, Feed, Stop};
 use crate::images::Asset;
-use crate::picture_page;
+use crate::{paper_page, picture_page};
 use crate::pictures::Loader;
 use crate::pool::Wake;
 use crate::scan::Scan;
@@ -314,6 +314,8 @@ pub(crate) struct Loading {
     text: Text,
     /// The bytes of a document that is a picture.
     picture: Option<Vec<u8>>,
+    /// The same of a PDF file.
+    paper: Option<paper_page::Reader>,
     scripting: bool,
     /// Whether any event handler attribute needs scripts, not only `onload`.
     interactive: bool,
@@ -365,7 +367,8 @@ impl Loading {
     /// one that is `interactive` finds them in [`Loading::assets`].
     pub fn new(start: Start<'_>, incoming: Incoming, charset: Option<String>, interactive: bool) -> (Loading, Document) {
         let Start { client, budget, opts, page_url, cx, services } = start;
-        let scripting = opts.scripts.enabled && services.borrow().page.security.allows_scripts();
+        // The document around a PDF file is made here and has none.
+        let scripting = incoming.kind != Kind::Paper && opts.scripts.enabled && services.borrow().page.security.allows_scripts();
         let base = services.borrow().page.security.base(&Document::new());
         let (feed, document) = Feed::new(scripting, incoming.kind);
         services.borrow_mut().feed = Some(Box::new(feed));
@@ -382,6 +385,7 @@ impl Loading {
             services: services.clone(),
             text: Text::new(charset, incoming.kind),
             picture: (incoming.kind == Kind::Image).then(Vec::new),
+            paper: (incoming.kind == Kind::Paper).then(Default::default),
             incoming: Some(incoming),
             scripting,
             interactive,
@@ -455,7 +459,9 @@ impl Loading {
     /// Takes what has arrived. Returns whether there was anything.
     pub fn receive(&mut self) -> bool {
         let mut any = false;
-        if let Some(incoming) = &mut self.incoming {
+        if self.paper.is_some() {
+            any = self.receive_paper();
+        } else if let Some(incoming) = &mut self.incoming {
             let bytes = incoming.take();
             let end = incoming.end().cloned();
             if !bytes.is_empty() || end.is_some() {
@@ -494,6 +500,31 @@ impl Loading {
             self.sheet_arrived(id, result);
         }
         any
+    }
+
+    /// The same for a PDF file: its document begins when the file is open.
+    fn receive_paper(&mut self) -> bool {
+        let (Some(incoming), Some(reader)) = (&mut self.incoming, &mut self.paper) else { return false };
+        let bytes = incoming.take();
+        self.budget.record_document(bytes.len(), matches!(self.page_url.scheme(), "http" | "https"));
+        reader.push(&bytes);
+        let page = match incoming.end().cloned() {
+            None => return !bytes.is_empty(),
+            Some(Ok(())) => {
+                let Some(opened) = reader.poll(&self.wake) else { return !bytes.is_empty() };
+                paper_page::make(&mut self.services.borrow_mut(), self.page_url.as_str(), opened)
+            }
+            Some(Err(why)) => {
+                self.document_error(why);
+                String::new()
+            }
+        };
+        if let Some(feed) = &mut self.services.borrow_mut().feed {
+            feed.append(true, |out| out.push_str(&page));
+        }
+        self.incoming = None;
+        self.arrived = Some(Instant::now());
+        true
     }
 
     fn document_error(&mut self, message: String) {

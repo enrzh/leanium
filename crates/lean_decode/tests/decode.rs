@@ -163,6 +163,7 @@ fn it_only_begins_as_it_should() {
         ("sound", BUILD, Role::Media, true),
         ("film", BUILD, Role::Media, true),
         ("pictures", BUILD, Role::Media, true),
+        ("papers", BUILD, Role::Media, true),
         ("sound", BUILD + 1, Role::Media, false),
         ("sound", BUILD, Role::Page, false),
         ("anything", BUILD, Role::Media, false),

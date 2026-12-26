@@ -55,6 +55,38 @@ impl Request {
             piece: None,
         }
     }
+
+    /// The numbers in it. `None` if there is nothing to draw.
+    pub fn area(&self) -> Option<Area> {
+        let [w, h] = self.size.map(f32::from_bits);
+        let [dx, dy] = self.shift.map(f32::from_bits);
+        if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) {
+            return None;
+        }
+        let (all_w, all_h) = ((dx + w).ceil() as u32, (dy + h).ceil() as u32);
+        let (x, y, width, height) = match self.piece {
+            None => (0, 0, all_w, all_h),
+            Some([column, row]) => {
+                let (x, y) = (column.checked_mul(PIECE)?, row.checked_mul(PIECE)?);
+                let side = |all: u32, at: u32| all.saturating_sub(at).min(PIECE);
+                (x, y, side(all_w, x), side(all_h, y))
+            }
+        };
+        (width > 0 && height > 0).then_some(Area { size: (w, h), shift: (dx, dy), x, y, width, height })
+    }
+}
+
+/// What a [`Request`] is about, in device pixels.
+pub(crate) struct Area {
+    /// Of the whole image.
+    pub size: (f32, f32),
+    /// Where the image begins, seen from where the pieces do.
+    pub shift: (f32, f32),
+    /// The piece.
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// The dimensions a file declares, in CSS pixels.
@@ -334,29 +366,13 @@ pub(crate) fn rasterize(
 }
 
 fn draw(text: &str, request: &Request, fonts: Option<&SvgFonts>) -> Option<Pixels> {
-    let [w, h] = request.size.map(f32::from_bits);
-    let [dx, dy] = request.shift.map(f32::from_bits);
-    if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) {
-        return None;
-    }
+    let Area { size: (w, h), shift: (dx, dy), x, y, width, height } = request.area()?;
     let text = with_viewport(text, w, h)?;
     let doc = parse(&text)?;
     let none = SvgFonts::default();
     let tree = tree(&doc, fonts.unwrap_or(&none))?;
     drop(doc);
     let scale = (w / tree.size().width(), h / tree.size().height());
-    let (all_w, all_h) = ((dx + w).ceil() as u32, (dy + h).ceil() as u32);
-    let (x, y, width, height) = match request.piece {
-        None => (0, 0, all_w, all_h),
-        Some([column, row]) => {
-            let (x, y) = (column.checked_mul(PIECE)?, row.checked_mul(PIECE)?);
-            let side = |all: u32, at: u32| all.saturating_sub(at).min(PIECE);
-            (x, y, side(all_w, x), side(all_h, y))
-        }
-    };
-    if width == 0 || height == 0 {
-        return None;
-    }
     let mut pixmap = Pixmap::new(width, height)?;
     let ts = Transform::from_row(scale.0, 0.0, 0.0, scale.1, dx - x as f32, dy - y as f32);
     if !is_modest(&tree, ts, (width, height)) {

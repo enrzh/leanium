@@ -4,7 +4,8 @@
 //!
 //! Text becomes pictures, the layout is as wide as the window, not as the
 //! sheet, and what frames show stays as on screen. A print style sheet of a
-//! `<link>` that has not arrived by then is missed.
+//! `<link>` that has not arrived by then is missed. A tab that shows a PDF file gives
+//! that file.
 
 use std::time::Instant;
 
@@ -27,6 +28,10 @@ impl PageSession<'_> {
     /// Sends the page to be saved as a PDF file. `touched` is when the user
     /// has asked for that.
     pub(super) fn print(&mut self, touched: Option<Instant>) {
+        // What is shown is a PDF file already.
+        if let Some(file) = self.paper_file(touched) {
+            return self.updates.push(Update::Save(Save::Take(Offer::from(file))));
+        }
         self.call("printing('beforeprint')");
         let (media, scroll) = {
             let v = self.view.borrow();

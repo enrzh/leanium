@@ -29,11 +29,13 @@ use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 13;
+pub const BUILD: u64 = 14;
 /// Longest piece of a document.
 pub const MAX_DATA: usize = 64 << 10;
 /// Longest document.
 pub const MAX_DOCUMENT: usize = 8 << 20;
+/// Longest one that is a PDF file.
+pub const MAX_PAPER: usize = media::MAX_PAPER;
 /// Widest page that is painted, in device pixels.
 pub const MAX_WIDTH: u32 = 8192;
 /// Highest page that is laid out, in device pixels.

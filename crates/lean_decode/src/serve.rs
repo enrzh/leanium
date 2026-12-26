@@ -8,15 +8,20 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use lean_ipc::control::{begin, Control, FromBrowser, FromHelper, Role, Sent};
-use lean_ipc::media::{News, Order, BUILD, MAX_DATA, MAX_WANT};
+use lean_ipc::media::{News, Order, BUILD, MAX_DATA, MAX_SHEETS, MAX_SHEET_AREA, MAX_SHEET_SIDE, MAX_WANT};
 use lean_ipc::{Port, Receiver, SendError};
 use lean_sys::audio::{self, Source};
+use lean_sys::papers::{Cut, Paper, Refused};
 use lean_sys::{aac, video, Decodes};
 
 use crate::client::{lock, name, WIDE};
 
 /// How long the browser may not read.
 const PATIENCE: Duration = Duration::from_secs(10);
+/// So much memory a PDF file may take. A small file can ask for any amount.
+const MAX_MEMORY: u64 = 1 << 30;
+/// How often that is looked at.
+const LOOK: Duration = Duration::from_millis(50);
 /// Pictures of a film that the browser may keep.
 const MAX_KEPT: usize = 64;
 
@@ -81,7 +86,7 @@ impl Link {
 pub fn serve(what: Option<&str>) -> Result<(), String> {
     // Closes all but the standard files.
     let socket = lean_ipc::helper::inherited().map_err(told)?;
-    let all = [Decodes::Pictures, Decodes::Films, Decodes::Sound];
+    let all = [Decodes::Pictures, Decodes::Films, Decodes::Sound, Decodes::Papers];
     let what = all.into_iter().find(|&w| Some(name(w)) == what).ok_or("started without a kind of decoder")?;
     // Before the fence, which forbids it.
     lean_sys::widen_socket(socket.as_fd(), WIDE);
@@ -111,6 +116,7 @@ pub fn serve(what: Option<&str>) -> Result<(), String> {
             Some(decoder) => packets(link, decoder),
             None => finish(&link),
         },
+        (Decodes::Papers, Order::Paper(length)) => papers(link, length),
         _ => Err("not an order to begin with".into()),
     }
 }
@@ -133,6 +139,50 @@ fn pictures(mut link: Link, first: Order) -> Result<(), String> {
             None => link.say(News::Nothing)?,
         }
         next = link.next()?;
+    }
+    Ok(())
+}
+
+/// Ends the process when it takes too much memory. The browser sees a crash then.
+fn bound_memory() -> Result<(), String> {
+    let thread = std::thread::Builder::new().name("memory".into()).stack_size(64 << 10);
+    let look = || loop {
+        if lean_sys::memory().footprint_bytes.is_some_and(|bytes| bytes > MAX_MEMORY) {
+            std::process::exit(1);
+        }
+        std::thread::sleep(LOOK);
+    };
+    thread.spawn(look).map(drop).map_err(told)
+}
+
+fn papers(mut link: Link, length: u32) -> Result<(), String> {
+    let data = link.data(length)?;
+    bound_memory()?;
+    let opened = Paper::open(&data);
+    // It has a copy.
+    drop(data);
+    let paper = match opened {
+        Ok(paper) => paper,
+        Err(Refused::Damaged) => return finish(&link),
+        Err(Refused::Locked) => {
+            link.say(News::Locked)?;
+            link.port.flush(PATIENCE);
+            return Ok(());
+        }
+    };
+    // One that is damaged gets the usual size, so that the others keep their
+    // numbers.
+    let size = |page| paper.size(page).filter(|s| s.0.max(s.1) <= MAX_SHEET_SIDE && s.0.min(s.1) > 0.0).unwrap_or((595.0, 842.0));
+    let sizes: Vec<(f32, f32)> = (0..paper.count().min(MAX_SHEETS)).map(size).collect();
+    link.say(News::Sheets { all: u32::try_from(paper.count()).unwrap_or(u32::MAX), sizes })?;
+    while let Some(order) = link.next()? {
+        let Order::Sheet { number, page, corner, size } = order else { return Err("not an order about a page".into()) };
+        let both = |v: [u32; 2]| (f32::from_bits(v[0]), f32::from_bits(v[1]));
+        let cut = Cut { page: both(page), corner: both(corner), size: (size[0], size[1]) };
+        match cut.is_sound(MAX_SHEET_AREA).then(|| paper.draw(number as usize, &cut)).flatten() {
+            Some(pixels) => link.pieces(&pixels)?,
+            None => link.say(News::Nothing)?,
+        }
     }
     Ok(())
 }

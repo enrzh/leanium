@@ -10,7 +10,7 @@ use lean_dom::{atoms as a, DocumentType};
 use lean_net::{compute_mime, is_download, AddressSpace, CacheMode, CancelHandle, Client, Request, Response, SNIFF_LENGTH};
 use lean_style::Url;
 
-use crate::picture_page;
+use crate::{paper_page, picture_page};
 use crate::pool::Wake;
 use crate::session::FormBody;
 use crate::security::{fetch_document, Ahead, Embedding, Initiator, Piece};
@@ -54,6 +54,8 @@ pub(crate) struct Head {
 #[derive(Default)]
 struct Flow {
     is_file: AtomicBool,
+    /// It is a PDF file: large, but not without end, so it may take its time.
+    is_paper: AtomicBool,
     waiting: Mutex<usize>,
     room: Condvar,
 }
@@ -92,6 +94,8 @@ pub(crate) enum Kind {
     Text,
     /// A picture, only in frames and if script has made it, see [`picture_page`](crate::picture_page).
     Image,
+    /// A PDF file, only in tabs, see [`paper_page`](crate::paper_page).
+    Paper,
 }
 
 /// The type of a file that begins like HTML, but whose name says XML.
@@ -190,7 +194,7 @@ impl Incoming {
                     if !their_flow.is_file.load(Ordering::Acquire) {
                         if size > max_bytes {
                             refused = Some(format!("response larger than {max_bytes} bytes"));
-                        } else if Instant::now() > until {
+                        } else if Instant::now() > until && !their_flow.is_paper.load(Ordering::Acquire) {
                             refused = Some("timed out".to_owned());
                         }
                     }
@@ -244,8 +248,14 @@ impl Incoming {
         let head = bytes.get(..SNIFF_LENGTH).unwrap_or(bytes);
         let mime = compute_mime(Some(said).filter(|s| !s.trim().is_empty()), false, head);
         let picture = picture_page::takes(&mime);
-        let kind = if picture { Kind::Image } else { Kind::of(&mime) };
-        let is_file = is_download(None, &mime, |m| picture || Kind::shows(m));
+        // Only tabs come here.
+        let paper = paper_page::takes(&mime) && bytes.len() <= paper_page::MAX_BYTES;
+        let kind = match () {
+            _ if picture => Kind::Image,
+            _ if paper => Kind::Paper,
+            _ => Kind::of(&mime),
+        };
+        let is_file = is_download(None, &mime, |m| picture || paper || Kind::shows(m));
         (mime, kind, is_file)
     }
 
@@ -272,9 +282,16 @@ impl Incoming {
         }
         let mime = compute_mime(said.as_deref(), nosniff, &self.bytes);
         let picture = framed && picture_page::takes(&mime);
-        self.kind = if picture { Kind::Image } else { Kind::of(&mime) };
+        // One that is too long is saved, if that is known now.
+        let paper = !framed && paper_page::takes(&mime) && head.total.is_none_or(|t| t <= paper_page::MAX_BYTES as u64);
+        self.kind = match () {
+            _ if picture => Kind::Image,
+            _ if paper => Kind::Paper,
+            _ => Kind::of(&mime),
+        };
+        self.flow.is_paper.store(paper, Ordering::Release);
         let good = (200..300).contains(&r.status);
-        if saves || is_download(r.header("content-disposition").filter(|_| good), &mime, |m| picture || Kind::shows(m)) {
+        if saves || is_download(r.header("content-disposition").filter(|_| good), &mime, |m| picture || paper || Kind::shows(m)) {
             if !good {
                 return Err(format!("HTTP {}", r.status));
             }
@@ -339,7 +356,7 @@ impl Incoming {
     /// are not waited for; the limits of the parser apply to what they turn out
     /// to be.
     pub fn check(&mut self, charset: Option<&str>) -> Result<(), String> {
-        if matches!(self.kind, Kind::Xml | Kind::Text | Kind::Image) {
+        if matches!(self.kind, Kind::Xml | Kind::Text | Kind::Image | Kind::Paper) {
             // Its parser has no cases that take long.
             return Ok(());
         }

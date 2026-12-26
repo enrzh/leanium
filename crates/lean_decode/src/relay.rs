@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use lean_ipc::control::{FromBrowser, Sent};
 use lean_ipc::devices::{asked, question, DecoderAct, DecoderNews, Refusal};
-use lean_ipc::media::{News, Order};
+use lean_ipc::media::{News, Order, MAX_SHEET_AREA};
 use lean_ipc::still::Down;
 use lean_ipc::{Port, SendError};
 use lean_sys::video::fits;
@@ -71,13 +71,13 @@ struct Queue {
 }
 
 /// Whether a decoder has something to do. Only one that can be replaced is ever
-/// idle: for pictures, or for a sound in a file, which goes on in a new one. A
+/// idle: for pictures, or for a sound or a PDF in a file, which goes on in a new one. A
 /// film or a sound in packets would be lost.
 #[derive(Default)]
 struct Work {
-    /// It has opened a file of sound.
+    /// It has opened a file of sound or a PDF file.
     file: bool,
-    /// Bytes of the picture that are still to come out.
+    /// Bytes of the picture or the page that are still to come out.
     left: u64,
     /// Since when it has been idle. Not before its first question.
     idle: Option<Instant>,
@@ -90,7 +90,10 @@ impl Work {
             Order::Picture { width, height, .. } => {
                 self.left = u64::from(*width).saturating_mul(u64::from(*height)).saturating_mul(4);
             }
-            Order::Sound(_) => self.file = true,
+            Order::Sheet { size: [width, height], .. } => {
+                self.left = u64::from(*width).saturating_mul(u64::from(*height)).saturating_mul(4);
+            }
+            Order::Sound(_) | Order::Paper(_) => self.file = true,
             Order::Packets(_) | Order::Film { .. } => self.file = false,
             _ => {}
         }
@@ -109,7 +112,7 @@ impl Work {
                 self.left = 0;
                 true
             }
-            News::Nothing | News::Done | News::Opened { .. } | News::Samples(_) => self.file,
+            News::Nothing | News::Done | News::Opened { .. } | News::Samples(_) | News::Sheets { .. } | News::Locked => self.file,
             News::Want { .. } | News::Size(..) => false,
         };
         if done {
@@ -170,11 +173,14 @@ impl Check {
                 let area = u64::from(*width).saturating_mul(u64::from(*height));
                 (1..=MAX_AREA).contains(&area) && *most <= MAX_AREA && *length > 0
             }
-            Order::Frame(length) => {
+            Order::Frame(length) | Order::Paper(length) => {
                 self.owed = *length as usize;
                 *length > 0
             }
             Order::Film { width, height, prefix, .. } => fits(*width, *height) && matches!(prefix, 1 | 2 | 4),
+            Order::Sheet { size: [width, height], .. } => {
+                (1..=MAX_SHEET_AREA).contains(&u64::from(*width).saturating_mul(u64::from(*height)))
+            }
             Order::Draw(of) | Order::Forget(of) => *of <= number,
             _ => true,
         }
@@ -411,6 +417,11 @@ mod tests {
         assert!(!Check::default().allows(1, &Order::Draw(9)));
         assert!(!Check::default().allows(1, &Order::Film { sps: vec![], pps: vec![], prefix: 4, width: 1 << 20, height: 1 }));
         assert!(!Check::default().allows(1, &Order::Picture { width: u32::MAX, height: u32::MAX, most: 1, length: 1 }));
+        let sheet = |side| Order::Sheet { number: 0, page: [0; 2], corner: [0; 2], size: [side; 2] };
+        let mut c = Check::default();
+        assert!(c.allows(1, &Order::Paper(2)) && !c.allows(2, &sheet(4)), "the file comes first");
+        assert!(data(&mut c, 1, 2) && c.allows(2, &sheet(4)) && !c.allows(3, &sheet(0)));
+        assert!(!Check::default().allows(1, &sheet(1 << 20)));
     }
 
     #[test]
@@ -439,6 +450,17 @@ mod tests {
         w.asked(&Order::Read(1));
         assert!(w.idle.is_none());
         w.answered(&News::Samples(vec![0; 2]));
+        assert!(w.idle.is_some());
+        // A PDF file has pages to draw.
+        let mut w = Work::default();
+        w.asked(&Order::Paper(1));
+        w.asked(&Order::Data(vec![1]));
+        assert!(w.idle.is_none());
+        w.answered(&News::Sheets { all: 1, sizes: vec![(1.0, 1.0)] });
+        assert!(w.idle.is_some());
+        w.asked(&Order::Sheet { number: 0, page: [0; 2], corner: [0; 2], size: [2, 1] });
+        assert!(w.idle.is_none());
+        w.answered(&News::Piece(vec![0; 8]));
         assert!(w.idle.is_some());
         // What cannot begin again is never idle.
         let mut w = Work::default();

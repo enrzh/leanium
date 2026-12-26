@@ -13,9 +13,10 @@
 //! - [`Freeze`] and [`Frozen`] pack those arrays while a document is not used.
 //! - [`fallback_font`] asks the font service of the system.
 //! - [`decode_avif`] lets the system read an AVIF picture; only on macOS.
+//! - [`papers`] reads and draws PDF files with the system; only on macOS.
 //! - [`confine_page`] fences in a process that works on a page (provisional).
 //! - [`confine_decoder`] does so for one that runs a decoder of the system. Only such
-//!   a process may give bytes of a page to the decoders of [`aac`], [`audio`] and [`video`] and to [`decode_avif`];
+//!   a process may give bytes of a page to the decoders of [`aac`], [`audio`], [`papers`] and [`video`] and to [`decode_avif`];
 //!   all others go through `lean_decode`.
 //! - [`reduces_motion`] asks whether the user wants less motion.
 //! - [`tell_crashes`] sends a [`Crash`] through a pipe before a signal ends the
@@ -51,6 +52,7 @@ mod imageio;
 mod mac_app;
 mod motion;
 mod pages;
+pub mod papers;
 mod pressure;
 #[cfg(all(feature = "probe", target_os = "macos"))]
 pub mod probe;

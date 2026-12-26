@@ -37,7 +37,7 @@ pub fn asked(about: u64) -> (u32, u64) {
 /// What a page wants of a decoder, by [`question`]`(decoder, 0)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecoderAct {
-    /// Start one: for pictures, films or sound, as `lean_decode` numbers them.
+    /// Start one: for pictures, films, sound or PDF files, as `lean_decode` numbers them.
     Start(u8),
     /// Nobody needs it any more.
     End,

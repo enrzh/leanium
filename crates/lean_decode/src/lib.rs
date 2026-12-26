@@ -1,5 +1,5 @@
-//! `lean_decode`: AVIF pictures, sound (files and AAC in packets) and H.264
-//! films, decoded by the
+//! `lean_decode`: AVIF pictures, sound (files and AAC in packets), H.264
+//! films and the pages of PDF files, decoded by the
 //! system, but not in this process.
 //!
 //! The decoders of the system are large, not written in Rust, and get bytes that
@@ -15,7 +15,7 @@
 //!   it is killed, and only that medium is lost (`is_lost`).
 //! - A process starts when it is needed. That of a film ends with the film. That
 //!   of a sound ends when nobody has read from it for a while, and the sound
-//!   goes on in a new one. That of a picture takes the next one of the same site on
+//!   goes on in a new one; that of a PDF file ([`papers::Paper`]) likewise. That of a picture takes the next one of the same site on
 //!   a page of the same site, or ends after a while.
 //! - A page has a share of the processes, with all its frames, and some are kept
 //!   for pages that have few (`seats`). A film, a sound or a picture that finds none
@@ -41,6 +41,7 @@ pub mod aac;
 pub mod audio;
 mod client;
 pub mod far;
+pub mod papers;
 mod picture;
 pub mod relay;
 mod seats;

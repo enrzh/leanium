@@ -45,6 +45,7 @@ mod layers;
 mod made;
 mod moves;
 mod order;
+mod paper;
 mod play;
 mod presence;
 mod screen;
@@ -2000,7 +2001,7 @@ impl<'a> PageSession<'a> {
             add(Some(self.poll_at));
         }
         add(self.services.borrow().frames.due(now));
-        if self.unread || self.has_frame_news() {
+        if self.unread || self.has_frame_news() || self.services.borrow().paper.as_ref().is_some_and(|p| p.has_trouble()) {
             add(Some(now));
         }
         if self.visible && !self.parked && matches!(self.engine, Engine::Live(_)) {
@@ -2166,7 +2167,7 @@ impl<'a> PageSession<'a> {
             dom,
             styles: v.styles.as_ref().map_or(0, |s| s.memory_usage().total()) + css + v.look.memory_usage(),
             layout: v.layout.as_ref().map_or(0, |l| l.memory_usage()),
-            images_encoded: images.encoded_bytes,
+            images_encoded: images.encoded_bytes + self.services.borrow().paper.as_ref().map_or(0, |p| p.bytes.len()),
             images_decoded: images.decoded_bytes,
             canvases,
             frames: self.services.borrow().frames.bytes(),
@@ -2336,6 +2337,7 @@ impl<'a> PageSession<'a> {
         self.use_fonts(false);
         self.tell_fonts();
         self.go_again(now);
+        self.tell_trouble();
         // The longer nothing comes, the less often it is worth looking.
         self.poll = if arrived { Duration::from_millis(2) } else { (self.poll * 2).min(self.longest_poll()) };
         self.poll_at = Instant::now() + self.poll;

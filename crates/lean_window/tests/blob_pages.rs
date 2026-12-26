@@ -16,13 +16,13 @@ const SIZE: (u32, u32) = (600, 400);
 
 /// Shows a link and boxes to click, 40 px each.
 const SHOP: &str = "<!doctype html><title>shop</title><style>*{margin:0}a,div{display:block;height:40px}</style>
-<a id=here>here</a><a id=tab target=_blank>tab</a><div id=win>window</div><div id=pdf>pdf</div>
+<a id=here>here</a><a id=tab target=_blank>tab</a><div id=win>window</div><div id=zip>zip</div>
 <script>
 const make = (text, type) => URL.createObjectURL(new Blob([text], { type }));
 const bill = '<title>bill</title><p id=p>1 EUR</p><scr' + 'ipt>document.title += \" \" + origin</scr' + 'ipt>';
 here.href = tab.href = make(bill, 'text/html');
 win.onclick = () => { const u = make(bill, 'text/html'); window.open(u); URL.revokeObjectURL(u) };
-pdf.onclick = () => window.open(make('%PDF-1.4 bill', 'application/pdf'));
+zip.onclick = () => window.open(make('PK bill', 'application/zip'));
 </script>";
 
 fn serve() -> String {
@@ -157,13 +157,13 @@ fn new_tabs_show_it() {
 }
 
 #[test]
-fn a_pdf_is_saved() {
-    both("pdf", |t, base| {
+fn what_cannot_be_shown_is_saved() {
+    both("zip", |t, base| {
         t.shop(base);
         t.click(3.0);
         t.until("the file", |b| b.downloads().rows().iter().any(|r| r.state == "Saved"));
         let files: Vec<PathBuf> = std::fs::read_dir(&t.dir).unwrap().map(|f| f.unwrap().path()).collect();
         assert_eq!(files.len(), 1, "{files:?}");
-        assert_eq!(std::fs::read(&files[0]).unwrap(), b"%PDF-1.4 bill");
+        assert_eq!(std::fs::read(&files[0]).unwrap(), b"PK bill");
     });
 }
