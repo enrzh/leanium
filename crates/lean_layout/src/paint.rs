@@ -529,9 +529,10 @@ impl<'a> Painter<'a> {
         }
     }
 
-    /// The scroll offset of a box.
+    /// The scroll offset of a box. That of a form control is only for its text,
+    /// see `content`.
     fn scrolled(&self, id: u32) -> Point {
-        if self.r.scrolled.is_empty() {
+        if self.r.scrolled.is_empty() || self.t.b(id).kind == Kind::Control {
             return Point::new(0.0, 0.0);
         }
         self.r.scroll_of(id)
@@ -1400,7 +1401,7 @@ impl<'a> Painter<'a> {
                     if let Some(area) = cut {
                         self.clip_to(area);
                     }
-                    self.content(b.first, x + k.x - self.scrolled(id).x, y + k.y);
+                    self.content(b.first, x + k.x - self.r.scroll_of(id).x, y + k.y);
                     if cut.is_some() {
                         self.unclip();
                     }

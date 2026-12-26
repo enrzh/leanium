@@ -3483,3 +3483,17 @@ fn failed_pictures_are_their_text() {
     let p = Page { out: lay_out(&doc, &styles, false), doc };
     assert!(p.rect("i").width > 200.0);
 }
+
+/// The text of a field is painted as far to the left as it is scrolled, also if the field cuts off
+/// what sticks out by a style of its own.
+#[test]
+fn a_scrolled_field_moves_its_text() {
+    for style in ["", "overflow:hidden", "overflow:clip"] {
+        let mut p = page(&format!("<input id=i style='display:block;width:100px;padding:0;border:0;{style}' value='{}'>", "x".repeat(200)));
+        let start = |p: &Page| p.paint().text_runs()[0].origin.x;
+        let before = start(&p);
+        let i = p.node("i");
+        assert_eq!(p.out.scroll_to(i, Point::new(30.0, 0.0)).x, 30.0);
+        assert!((start(&p) - before + 30.0).abs() < 0.1, "{style}: {before} {}", start(&p));
+    }
+}

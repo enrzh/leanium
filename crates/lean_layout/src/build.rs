@@ -1341,13 +1341,13 @@ impl<'a> Builder<'a> {
                     let gone = !alt.is_empty() && self.is_gone(node);
                     let deep = self.ctx.len() + self.depth >= MAX_DEPTH;
                     let in_line = class == Class::Inline && !alt.is_empty() && (gone || !sized);
-                    if in_line || gone && deep {
-                        // Unavailable image: its text takes its place.
+                    // Unavailable image: its text takes its place.
+                    if (in_line || gone) && deep {
                         self.text(alt, style, deco, Some(node));
                         return true;
                     }
-                    if gone {
-                        // A box like any other, see `element`.
+                    if in_line || gone {
+                        // A box like any other, see `element`: scripts ask where it is.
                         return false;
                     }
                     r.broken = sized && attr(a::SRC).is_some();
