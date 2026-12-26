@@ -237,3 +237,32 @@ fn webm_plays_where_the_machine_can() {
     }
     assert!(asked >= 1);
 }
+
+/// Web Audio, which computes and decodes, but is not heard here. The sound of a player
+/// goes through a context, which nobody lets run before the user has done something.
+#[test]
+fn web_audio_decodes_and_computes() {
+    let (log, asked) = run(r#"<!doctype html><p id=log></p><script>
+        const note = (t) => { document.getElementById('log').textContent += t + ';' };
+        let left = 3;
+        const wait = setInterval(() => { if (left === 0) clearInterval(wait) }, 20);
+        const c = new OfflineAudioContext(1, 4410, 44100);
+        fetch('/beep.wav').then((r) => r.arrayBuffer()).then((b) => c.decodeAudioData(b)).then((b) => {
+            note(b.duration.toFixed(2) + ' ' + b.sampleRate);
+            const s = c.createOscillator();
+            s.connect(c.destination); s.start();
+            return c.startRendering();
+        }).then((b) => { note(Math.max(...b.getChannelData(0)).toFixed(2)); left-- }, (e) => { note(e.name); left-- });
+        c.decodeAudioData(new ArrayBuffer(100)).catch((e) => { note(e.name); left-- });
+        const live = new AudioContext(), player = new Audio('/beep.wav');
+        player.muted = true;
+        live.createMediaElementSource(player).connect(live.destination);
+        try { live.createMediaElementSource(player) } catch (e) { note(e.name) }
+        player.onended = () => { note('ended ' + live.state); left-- };
+        player.play();
+        </script>"#);
+    for part in ["0.20 44100;", "1.00;", "EncodingError;", "InvalidStateError;", "ended suspended;"] {
+        assert!(log.contains(part), "{part}: {log}");
+    }
+    assert!(asked >= 1);
+}

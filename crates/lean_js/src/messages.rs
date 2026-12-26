@@ -57,6 +57,8 @@ pub(crate) enum Mail {
     Report(u32, Report),
     /// An answer about locks, see `locks.rs`.
     Lock(Vec<u8>),
+    /// Of Web Audio, see `audio`.
+    Audio(crate::audio::AudioMail),
     /// To a worker.
     Order(Order),
     /// To the page: there is something for one of its frames.
@@ -858,6 +860,8 @@ pub(crate) enum Event {
     Settled = 9,
     /// See `locks.rs`.
     Lock = 10,
+    /// See `audio`.
+    Audio = 11,
 }
 
 /// Calls the hook `receive`; returns whether it answered `true`.

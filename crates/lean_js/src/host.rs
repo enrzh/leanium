@@ -1331,6 +1331,19 @@ pub trait JsHost {
         let _ = id;
     }
 
+    /// The loudspeakers and decoders for Web Audio, asked for once by each document that
+    /// uses it. Without, contexts run by a clock and nothing can be decoded.
+    fn audio_host(&mut self) -> Option<std::sync::Arc<dyn crate::AudioHost>> {
+        None
+    }
+
+    /// The sound of a player goes to an `AudioContext` from now on, and no longer to a
+    /// loudspeaker.
+    fn media_tap(&mut self, id: MediaId) -> Option<std::sync::Arc<dyn crate::AudioTap>> {
+        let _ = id;
+        None
+    }
+
     /// What the page says it plays has changed, for the controls of the system.
     /// Their buttons go to
     /// [`JsRuntime::media_session_action`](crate::JsRuntime::media_session_action).

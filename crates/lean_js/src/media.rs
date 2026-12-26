@@ -330,6 +330,8 @@ pub(crate) struct Players {
     /// In the order they were opened; the element keeps its player.
     open: Vec<(MediaId, v8::Weak<v8::Object>)>,
     pictures: HashSet<NodeId>,
+    /// With the first context or buffer of Web Audio.
+    pub audio: Option<Box<crate::audio::Audio>>,
 }
 
 /// Ends all. The host is told, as it lives on when a document is replaced.
@@ -343,6 +345,9 @@ pub(crate) fn clear(shared: &Shared) {
 /// Ends those whose element is gone.
 pub(crate) fn sweep(shared: &Shared) {
     let mut gone = Vec::new();
+    if let Some(audio) = &mut shared.players.borrow_mut().audio {
+        audio.sweep();
+    }
     shared.players.borrow_mut().open.retain(|(id, element)| {
         let there = !element.is_empty();
         if !there {

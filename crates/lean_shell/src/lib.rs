@@ -90,6 +90,7 @@ mod threads;
 mod urls;
 mod warm;
 mod watchdog;
+mod web_audio;
 mod web_moves;
 mod web_storage;
 mod webgl;

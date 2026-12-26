@@ -99,6 +99,7 @@ mod idb;
 mod layout;
 mod limits;
 mod link_sheets;
+mod audio;
 mod locks;
 mod script_fonts;
 mod markup;
@@ -176,6 +177,7 @@ pub use media::{
     MediaPlayback, MediaPreload, MediaReadiness, MediaRequest, MediaSessionInfo, MediaSupport,
     MediaUpdate, SourceAnswer, SourceOrder,
 };
+pub use audio::{AudioClip, AudioHost, AudioOutput, AudioTap};
 pub use locks::LockBook;
 pub use messages::{BroadcastGroup, BroadcastLine, CastEar, Waker};
 pub use modules::{ModuleRequest, ModuleScript, ModuleSource, ModuleType};

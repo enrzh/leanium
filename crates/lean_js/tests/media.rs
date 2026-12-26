@@ -242,7 +242,7 @@ fn without_a_host_nothing_changes() {
     assert_eq!(log(&mut js), "4,true,3,NotSupportedError");
     check(
         &mut js,
-        &[("['AudioContext', 'webkitAudioContext', 'OfflineAudioContext', 'MediaSource', 'ManagedMediaSource', 'SourceBuffer'].filter((n) => n in window).join()", "")],
+        &[("['MediaSource', 'ManagedMediaSource', 'SourceBuffer'].filter((n) => n in window).join()", "")],
     );
 }
 

@@ -295,6 +295,12 @@ are read by our own code (`mp4.rs`); the player thread drives the pictures by th
 clock of the sound (`film.rs`). `controls` are drawn by the window (`controls.rs`).
 The headless binary and the tests use a clock in place of the sound output.
 
+Web Audio is in `lean_js::audio` (its interfaces in `prelude_audio.js`) *(not built yet)*. Each context
+computes on a thread of its own, which starts when the context first runs (after the user has done
+something), and waits without waking up while nothing can be heard. `lean_shell::web_audio` lends it a
+loudspeaker and the decoders, and takes the sound of players to it. There is no `AudioWorklet`, and
+`HRTF` sounds like `equalpower`.
+
 `MediaSource` (*merged with wave37, not built yet*): script appends fragmented
 MP4, `fmp4.rs` takes samples out of it, `mse.rs` keeps them within a limit, and
 `mse_play.rs` plays them. H.264 and AAC only. There is no WebM, no Opus, no VP8,

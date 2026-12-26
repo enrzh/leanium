@@ -385,6 +385,7 @@ fn run_mail(scope: &mut v8::PinScope, mail: Mail) {
     match mail {
         Mail::Port(id) => messages::deliver(scope, id),
         Mail::Broadcast(id, data) => messages::deliver_broadcast(scope, id, &data),
+        Mail::Audio(mail) => crate::audio::deliver(scope, mail),
         Mail::Lock(answer) => crate::locks::deliver(scope, &answer),
         Mail::Report(worker, report) => workers::on_report(scope, worker, report),
         Mail::Order(order) => workers::on_order(scope, order),

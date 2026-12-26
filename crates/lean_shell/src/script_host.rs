@@ -45,6 +45,7 @@ use crate::frames::{windows, Frames, Place};
 use crate::images::{self, body_of, font_job, Asset, Tried};
 use crate::incremental::Look;
 use crate::media::MediaOrder;
+use crate::web_audio::{Tap, WebAudio};
 use crate::mse::Stock;
 use crate::page::ResourceError;
 use crate::past::Past;
@@ -219,6 +220,7 @@ pub(crate) struct Services {
     pub sockets: Vec<SocketOrder>,
     /// What script does with the players of `<audio>`.
     pub media: Vec<MediaOrder>,
+    pub web_audio: Arc<WebAudio>,
     /// What it feeds those of a `MediaSource` with.
     pub stocks: HashMap<MediaId, Arc<Stock>>,
     /// Scripts that workers need.
@@ -598,6 +600,7 @@ impl Services {
             aborted: Vec::new(),
             sockets: Vec::new(),
             media: Vec::new(),
+            web_audio: Arc::default(),
             stocks: HashMap::new(),
             worker_scripts: Vec::new(),
             worker_pages: HashMap::new(),
@@ -1462,6 +1465,16 @@ impl JsHost for ShellHost {
         let services = &mut *self.services.borrow_mut();
         services.stocks.remove(&id);
         services.media.push(MediaOrder::Close(id));
+    }
+
+    fn audio_host(&mut self) -> Option<Arc<dyn lean_js::AudioHost>> {
+        Some(self.services.borrow().web_audio.clone())
+    }
+
+    fn media_tap(&mut self, id: MediaId) -> Option<Arc<dyn lean_js::AudioTap>> {
+        let tap = Arc::<Tap>::default();
+        self.services.borrow_mut().media.push(MediaOrder::Tap(id, tap.clone()));
+        Some(tap)
     }
 
     fn worker_script(&mut self, request: &WorkerRequest) -> Result<(), String> {

@@ -44,6 +44,7 @@ use crate::security::{
     SubresourceRequest, Tainting,
 };
 use crate::segments::AUDIO;
+use crate::web_audio::Tap;
 use crate::stream::{Reader, Stream, HELD, MAX_WHOLE, SOUND as CLIP};
 use crate::webm::is_webm;
 
@@ -127,6 +128,8 @@ pub(crate) enum MediaOrder {
     Rate(MediaId, f64, bool),
     Volume(MediaId, f64),
     Close(MediaId),
+    /// Its sound goes to an `AudioContext` from now on.
+    Tap(MediaId, Arc<Tap>),
 }
 
 type News = (MediaId, MediaUpdate);
@@ -165,6 +168,7 @@ pub(crate) enum Command {
     Rate(f64, bool),
     Volume(f64),
     Suspend(bool),
+    Tap(Arc<Tap>),
 }
 
 // ----- the side of a document -----
@@ -197,6 +201,7 @@ struct Own {
     frame: Arc<Mutex<Option<Frame>>>,
     /// Set if a part of the file is of another origin without CORS.
     opaque: Arc<AtomicBool>,
+    tap: Option<Arc<Tap>>,
 }
 
 impl Own {
@@ -210,6 +215,9 @@ impl Drop for Own {
         self.cancel.cancel();
         // Its thread may be waiting for bytes.
         self.stream.close();
+        if let Some(tap) = &self.tap {
+            tap.end();
+        }
     }
 }
 
@@ -275,6 +283,14 @@ impl PageMedia {
                 own.send(Command::Volume(volume));
             }
             MediaOrder::Close(id) => drop(self.players.remove(&id)),
+            MediaOrder::Tap(id, tap) => match self.players.get_mut(&id) {
+                Some(own) => {
+                    tap.judge(&own.opaque);
+                    own.send(Command::Tap(tap.clone()));
+                    own.tap = Some(tap);
+                }
+                None => tap.end(),
+            },
         }
     }
 
@@ -369,6 +385,7 @@ impl PageMedia {
             element: request.element,
             frame,
             opaque: Arc::default(),
+            tap: None,
         };
         if request.preload == MediaPreload::Auto {
             own.stream.set_eager();
@@ -682,6 +699,7 @@ struct Player {
     tail: bool,
     /// Only while it plays with sound.
     speaker: Option<Speaker>,
+    tap: Option<Arc<Tap>>,
     /// Waits for more of the file.
     buffering: bool,
     /// Nothing is fetched for now.
@@ -714,6 +732,7 @@ impl Player {
             shows,
             tail: false,
             speaker: None,
+            tap: None,
             buffering: false,
             idle: false,
             broken: false,
@@ -871,10 +890,10 @@ impl Player {
     }
 
     fn begin(&mut self) {
-        let sound = self.volume > 0.0 && !self.tail && SOUND.load(Ordering::Relaxed);
+        let sound = self.volume > 0.0 && !self.tail && (self.tap.is_some() || SOUND.load(Ordering::Relaxed));
         if let Some(clip) = self.clip.as_mut().filter(|_| sound) {
             // Without a device the clock stands in.
-            self.speaker = Speaker::open(clip.rate(), clip.channels()).and_then(|mut speaker| {
+            self.speaker = Speaker::of_player(self.tap.as_ref(), clip.rate(), clip.channels()).and_then(|mut speaker| {
                 clip.seek((self.at * clip.rate()) as u64);
                 speaker.set_volume(self.volume);
                 speaker.set_rate(self.rate, self.keeps_pitch);
@@ -1022,6 +1041,7 @@ fn play(commands: &Receiver<Command>, mut player: Player, id: MediaId) {
                 rate: player.rate,
                 keeps_pitch: player.keeps_pitch,
                 at: player.at,
+                tap: player.tap,
             };
             return crate::mse_play::play_file(commands, player.link, stream, player.shows, id, &left);
         }
@@ -1066,6 +1086,10 @@ fn obey(player: &mut Player, id: MediaId, command: Command) {
                 player.rest();
             }
             player.suspended = on;
+        }
+        Command::Tap(tap) => {
+            player.halt();
+            player.tap = Some(tap);
         }
     }
 }

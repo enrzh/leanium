@@ -424,6 +424,7 @@ impl Live {
             _ => None,
         };
         self.d.media.suspend(activity == Activity::Frozen);
+        self.d.services.borrow().web_audio.suspend(activity == Activity::Frozen);
         if activity == Activity::Frozen {
             self.d.end_sockets();
             self.d.end_streams();
@@ -469,9 +470,9 @@ impl Live {
         self.d.hears()
     }
 
-    /// Whether a player is to be heard.
+    /// Whether a player or an `AudioContext` is to be heard.
     pub fn is_heard(&self) -> bool {
-        self.d.media.is_heard()
+        self.d.media.is_heard() || self.d.services.borrow().web_audio.is_heard()
     }
 
     /// Requests under way for scripts and style sheets.

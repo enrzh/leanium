@@ -1085,6 +1085,14 @@ impl JsHost for LiveHost {
         self.shell.media_close(id)
     }
 
+    fn audio_host(&mut self) -> Option<std::sync::Arc<dyn lean_js::AudioHost>> {
+        self.shell.audio_host()
+    }
+
+    fn media_tap(&mut self, id: MediaId) -> Option<std::sync::Arc<dyn lean_js::AudioTap>> {
+        self.shell.media_tap(id)
+    }
+
     fn request_fullscreen(&mut self, _: &DomView, element: Option<NodeId>) -> bool {
         if element.is_some() {
             // One thing for each click or key.

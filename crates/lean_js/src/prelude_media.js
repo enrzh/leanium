@@ -173,6 +173,7 @@
       }
       if (s.rate !== 1 || !s.pitch) tell(s, RATE, s.rate, s.pitch);
       if (s.muted || s.volume !== 1) tell(s, VOLUME, s.muted ? 0 : s.volume);
+      s.tap?.(s.id);
       if (!s.paused) tell(s, PLAY);
       return true;
     };
@@ -545,6 +546,14 @@
         return internals.sessionAction?.(action, details) ?? false;
       },
     ];
+    // For prelude_audio.js: `f` gets each player of the element, `false` if another has them.
+    internals.tapMedia = (el, f) => {
+      const s = stateOf(el);
+      if (s.tap !== undefined) return false;
+      s.tap = f;
+      if (s.id !== 0) f(s.id);
+      return true;
+    };
     // For prelude_mse.js.
     const fail = (el, s, code, message) => {
       updates[10](el, s, code, message);
