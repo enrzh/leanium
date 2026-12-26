@@ -289,14 +289,22 @@
       if (target !== null && button.localName === 'button') {
         const command = buttonCommand(button);
         if (command === '') return true;
+        const custom = begins(command, '--');
+        const popover = /-popover$/.test(command);
+        const dialog = target instanceof HTMLElement && apply(localNameOf, target, []) === 'dialog';
+        // Only what the target knows is told of, unless it is a name of the page's own.
+        if (!custom && !(target instanceof HTMLElement && (dialog || popover || popoverKind(target) !== 0))) return true;
         const event = new (the('CommandEvent'))('command', { cancelable: true, composed: true, command, source: button });
-        if (!dispatch(target, event, true)) return true;
-        const dialog = target.localName === 'dialog';
-        const open = kindOf(target) > MODAL;
-        if (dialog && command === 'show-modal') { if (!target.open) target.showModal(); }
-        else if (dialog && command === 'close') closeDialog(target, ownAttr(button, 'value') ?? undefined);
-        else if (dialog && command === 'request-close') requestClose(target, ownAttr(button, 'value') ?? undefined);
-        else if (popoverKind(target) !== 0) {
+        if (!dispatch(target, event, true) || custom || !target.isConnected) return true;
+        const kind = kindOf(target);
+        const open = kind > MODAL;
+        const shown = dialog && ownAttr(target, 'open') !== null;
+        if (!popover) {
+          if (!dialog) return true;
+          if (command === 'show-modal') { if (!shown && kind === 0) showDialog(target, true); }
+          else if (command === 'close') closeDialog(target, ownAttr(button, 'value') ?? undefined);
+          else requestClose(target, ownAttr(button, 'value') ?? undefined);
+        } else if (popoverKind(target) !== 0 && !shown) {
           if (open && /^(toggle|hide)-popover$/.test(command)) hidePopover(target, true);
           else if (!open && /^(toggle|show)-popover$/.test(command)) showPopover(target, button);
         }

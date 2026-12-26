@@ -1114,18 +1114,7 @@ impl State {
         if self.log.is_on() {
             self.log.old = self.doc.attr(el, name).map(Into::into);
         }
-        // Even writing the same empty string clears an explicit target.
-        if ns == Namespace::None && matches!(self.doc.atom_str(name), "popovertarget" | "commandfor")
-            && matches!(self.doc.tag(el), Some(atoms::BUTTON | atoms::INPUT))
-        {
-            self.index.reactions.push_back(Reaction::Attribute(el, name, None, None));
-        }
-        // Re-sanitize a dirty value once the new constraints are installed.
-        if ns == Namespace::None && self.doc.tag(el) == Some(atoms::INPUT)
-            && (name == atoms::TYPE
-                || (self.doc.typed_value(el).is_some()
-                    && matches!(self.doc.atom_str(name), "min" | "max" | "step" | "multiple" | "value" | "alpha" | "colorspace")))
-        {
+        if ns == Namespace::None && self.controls_follow(el, name) {
             self.index.reactions.push_back(Reaction::Attribute(el, name, None, None));
         }
         if (name == atoms::WIDTH || name == atoms::HEIGHT)
@@ -1139,6 +1128,31 @@ impl State {
                 .push_back(Reaction::Attribute(el, name, old, None));
         }
         self.tell_of(el, ns, name, ns.url());
+    }
+
+    /// Whether the prelude has to hear of an attribute of a button or an input: writing one
+    /// that names another element forgets which one script has set, also if the text stays the
+    /// same, and what is typed is sanitized again by the new limits.
+    fn controls_follow(&self, el: NodeId, name: Atom) -> bool {
+        let tag = self.doc.tag(el);
+        let input = tag == Some(atoms::INPUT);
+        if !input && tag != Some(atoms::BUTTON) {
+            return false;
+        }
+        // `tell_of` tells it of those already. Twice would be one callback too many.
+        if tag.is_some_and(|t| self.index.custom.contains(&t)) {
+            return false;
+        }
+        if input && name == atoms::TYPE {
+            return true;
+        }
+        match self.doc.atom_str(name) {
+            "popovertarget" | "commandfor" => true,
+            "min" | "max" | "step" | "multiple" | "value" | "alpha" | "colorspace" => {
+                input && self.doc.typed_value(el).is_some()
+            }
+            _ => false,
+        }
     }
 
     /// The part for observers and custom elements, for any attribute.

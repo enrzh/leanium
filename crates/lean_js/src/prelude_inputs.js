@@ -1,6 +1,7 @@
   // ===== prelude_inputs.js: what <input> and <textarea> hold and select =====
 
   const InputDate = Date;
+  const WholeNumber = BigInt;
   const { getTime, getUTCFullYear, getUTCMonth, getUTCDate, getUTCDay, setUTCFullYear } = InputDate.prototype;
   const inputTime = (date) => apply(getTime, date, []);
   const monthIndex = (date) => (apply(getUTCFullYear, date, []) - 1970) * 12 + apply(getUTCMonth, date, []);
@@ -109,7 +110,24 @@
       return Number.isNaN(own) ? stepsOf[type][2] : own;
     };
     const rounded = (n) => +n.toPrecision(15);
-    const aligned = (n, base, size) => Math.abs((n - base) / size - Math.round((n - base) / size)) < 1e-7;
+    // A number as whole digits and a power of ten.
+    const decimalOf = (n) => {
+      const m = /^(-?\d+)(?:\.(\d+))?(?:e([+-]\d+))?$/.exec(`${n}`);
+      const rest = m[2] ?? '';
+      return { digits: WholeNumber(m[1] + rest), power: (m[3] ?? 0) - rest.length };
+    };
+    // Whether `n` is some steps from `base`. After many steps the rounding of a division is
+    // no longer small beside one of them, so that is asked of the decimals.
+    const aligned = (n, base, size) => {
+      const steps = (n - base) / size;
+      if (!(Math.abs(steps) > 1e6)) return Math.abs(steps - Math.round(steps)) < 1e-7;
+      const a = decimalOf(n);
+      const b = decimalOf(base);
+      const c = decimalOf(size);
+      const least = Math.min(a.power, b.power, c.power);
+      const whole = (d) => d.digits * 10n ** WholeNumber(d.power - least);
+      return (whole(a) - whole(b)) % whole(c) === 0n;
+    };
     const strip = (text) => text.replace(/[\r\n]+/g, '');
     const trim = (text) => text.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '');
     // What a control of this type makes of a text.
@@ -174,7 +192,8 @@
       if (n < min) n = least;
       if (n > max) n = most;
       if (way > 0 ? n < before : n > before) return null;
-      return n - n === 0 ? textsOf[type](n) : null;
+      // A date can be out of what a text can say.
+      return n - n === 0 ? textsOf[type](n) || null : null;
     };
     return { numbersOf, textsOf, limit, stepOf, baseOf, aligned, sanitize, stepped };
   })();
@@ -182,10 +201,32 @@
   // Only edits by the user participate in length validation.
   const userEdited = new WeakSet();
 
+  // The accessors `value` and `checked` of the elements by their local names. Methods of the
+  // prelude go by these: libraries give an element a `value` of its own to see what script puts
+  // there, and what a method does is no such thing.
+  const ownAccess = { __proto__: null };
+  const accessTo = (e, key) => ownAccess[apply(localNameOf, e, [])]?.[key];
+  const readControl = (e, key) => {
+    const access = accessTo(e, key);
+    return access === undefined ? e[key] : apply(access.get, e, []);
+  };
+  const writeControl = (e, key, value) => {
+    const access = accessTo(e, key);
+    if (access === undefined) e[key] = value;
+    else apply(access.set, e, [value]);
+  };
+
   // ----- the selection -----
 
   // [start, end, direction] of the controls where it was moved.
   const selections = new WeakMap();
+  // After a reset nothing is of the user, see also `bridge.js`.
+  internals.forgetEdits = (form) => {
+    for (const e of each(controlsOf(form))) {
+      userEdited.delete(e);
+      selections.delete(e);
+    }
+  };
   const inputAttributeChanged = (element, name) => {
     const type = apply(toLowerCase, ownAttr(element, 'type') ?? 'text', []);
     if (name === 'type') {
@@ -206,7 +247,7 @@
   const selectionOf = (e) => {
     const found = selections.get(e);
     if (found === undefined) return [0, 0, 'none'];
-    const most = e.value.length;
+    const most = readControl(e, 'value').length;
     return [Math.min(found[0], most), Math.min(found[1], most), found[2]];
   };
   const selected = (e) => later(() => dispatch(e, new Event('select', { bubbles: true }), true));
@@ -216,7 +257,7 @@
     return old[0] !== start || old[1] !== end || old[2] !== direction;
   };
   const choose = (e, start, end, direction, previous) => {
-    const most = e.value.length;
+    const most = readControl(e, 'value').length;
     end = Math.min(end >>> 0, most);
     start = Math.min(start >>> 0, end);
     direction = direction === 'forward' || direction === 'backward' ? `${direction}` : 'none';
@@ -226,7 +267,7 @@
   // Script has given the control another value: the caret is at its end.
   const caretToEnd = (e) => {
     if (!selectable(e)) return;
-    const at = e.value.length;
+    const at = readControl(e, 'value').length;
     selections.set(e, [at, at, 'none']);
     if (native.focused(0) === e) tellHost('select', at, at, e);
   };
@@ -241,12 +282,12 @@
     select() {
       if (this.localName === 'input'
         && !/^(?:text|search|url|tel|password|email|number|date|month|week|time|datetime-local|color|file)$/.test(this.type)) return;
-      choose(this, 0, this.value.length, 'none');
+      choose(this, 0, readControl(this, 'value').length, 'none');
     },
     setSelectionRange(start, end, direction = undefined) {
       need(arguments, 2);
       needSelectable(this);
-      choose(this, start >>> 0, end >>> 0, asText(direction));
+      choose(this, start >>> 0, end >>> 0, `${direction}`);
     },
     get selectionStart() { return selectable(this) ? selectionOf(this)[0] : null; },
     set selectionStart(v) {
@@ -265,10 +306,11 @@
     set selectionDirection(v) {
       needSelectable(this);
       const now = selectionOf(this);
-      choose(this, now[0], now[1], asText(v));
+      choose(this, now[0], now[1], `${v}`);
     },
     setRangeText(replacement, start = undefined, end = undefined, mode = 'preserve') {
       need(arguments, 1);
+      const text = `${replacement}`;
       needSelectable(this);
       const now = selectionOf(this);
       let from = now[0];
@@ -281,11 +323,10 @@
       mode = `${mode}`;
       if (!/^(?:select|start|end|preserve)$/.test(mode)) throw new TypeError('there is no such selection mode');
       if (from > to) throw new DOMException('the start is after the end', 'IndexSizeError');
-      const old = this.value;
+      const old = readControl(this, 'value');
       from = Math.min(from, old.length);
       to = Math.min(to, old.length);
-      const text = `${replacement}`;
-      this.value = apply(cut, old, [0, from]) + text + apply(cut, old, [to]);
+      writeControl(this, 'value', apply(cut, old, [0, from]) + text + apply(cut, old, [to]));
       const newEnd = from + text.length;
       let first = now[0];
       let last = now[1];

@@ -1758,7 +1758,11 @@ fn set_current_value(scope: Scope, args: Args, _rv: Ret) {
         return;
     }
     let before = state.doc.current_value(node).map(str::to_owned);
-    if state.doc.set_typed_value(node, text.as_deref()).is_ok() && state.doc.current_value(node) != before.as_deref() {
+    // The default of a <textarea> is its text, so there is nothing to compare with.
+    let area = state.doc.tag(node) == Some(lean_dom::atoms::TEXTAREA);
+    if state.doc.set_typed_value(node, text.as_deref()).is_ok()
+        && (area || state.doc.current_value(node) != before.as_deref())
+    {
         // Styles and the layout follow as if it was the attribute.
         state.record(crate::mutation::MutationRecord::Attribute { element: node, name: lean_dom::atoms::VALUE });
     }

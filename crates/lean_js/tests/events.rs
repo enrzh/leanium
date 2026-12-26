@@ -804,3 +804,18 @@ fn forms_of_custom_elements() {
     };
     assert_eq!(state.entries, [text(Some("a"), "1"), file]);
 }
+
+/// Who hears `command`, and of what.
+#[test]
+fn commands_are_told_to_who_knows_them() {
+    let mut page = Page::new("<button id=b>x</button><div id=v></div><div id=p popover></div><dialog id=d></dialog><svg id=s></svg>");
+    page.run("for (const id of ['v', 'p', 'd', 's']) hear(id, 'command', (e) => `${id}:${e.command}`);
+        const press = (id, command) => { $('b').commandForElement = $(id); $('b').command = command; $('b').click(); }; 0");
+    page.run("for (const id of ['v', 's', 'p']) for (const c of ['close', 'show-popover', '--own', 'other']) press(id, c); 0");
+    assert_eq!(page.log(), "v:show-popover v:--own s:--own p:close p:show-popover p:--own");
+    assert_eq!(page.run("$('p').matches(':popover-open')"), "true");
+    // The method of the page is not asked, and nothing is thrown.
+    assert_eq!(page.run("$('d').showModal = () => log.push('page'); press('d', 'show-modal'); press('d', 'show-modal'); $('d').open"), "true");
+    assert_eq!(page.run("$('d').addEventListener('command', () => $('d').remove(), { once: true }); press('d', 'close'); $('d') === null"), "true");
+    assert_eq!(page.log(), "d:show-modal d:show-modal d:close");
+}

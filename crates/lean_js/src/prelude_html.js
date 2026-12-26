@@ -251,9 +251,9 @@
     inputFiles.set(input, { list });
     rare(6).filesSet(input, parts);
   };
-  // What a control had in the markup. Rendering reads whether it is checked, and the text of
-  // a <textarea>, in the document, so that is where script changes go too. What is in an
-  // <input> is a state of its own, see `currentValue`.
+  // Whether a control was checked in the markup. Rendering reads that in the document, so
+  // that is where script changes go too. What is in an <input> or a <textarea> is a state of
+  // its own, see `currentValue`.
   const initial = new WeakMap();
   const keep = (element, key, value) => {
     let all = initial.get(element);
@@ -522,10 +522,9 @@
         },
         reset() {
           if (!dispatch(this, new Event('reset', { bubbles: true, cancelable: true }), true)) return;
-          for (const e of each(this.elements)) {
+          internals.forgetEdits(this);
+          for (const e of each(controlsOf(this))) {
             if (e.localName !== 'input' && e.localName !== 'textarea') continue;
-            userEdited.delete(e);
-            selections.delete(e);
             if (e.type === 'file') e.value = '';
             else native.setCurrentValue(e, null);
           }
@@ -576,7 +575,7 @@
       const initialText = (e) => ownAttr(e, 'value') ?? '';
       // These show the attribute as it is.
       const plain = /^(?:hidden|submit|image|reset|button|checkbox|radio)$/;
-      const valueAs = (e, n) => { e.value = Number.isNaN(n) ? '' : inputValues().textsOf[e.type](n); };
+      const valueAs = (e, n) => { writeControl(e, 'value', Number.isNaN(n) ? '' : inputValues().textsOf[e.type](n)); };
       const noNumber = () => { throw new DOMException('the control holds no number', 'InvalidStateError'); };
       define(p, {
         get value() {
@@ -643,6 +642,7 @@
           return Number.isNaN(inputTime(date)) ? null : date;
         },
         set valueAsDate(v) {
+          v ??= null;
           if (typeof v !== 'object') throw new TypeError('the value is not a Date');
           const { type } = this;
           if (!/^(?:date|month|week|time)$/.test(type)) noNumber();
@@ -659,12 +659,12 @@
         },
         get list() { return document.getElementById(ownAttr(this, 'list') ?? '') ?? null; },
         stepUp(n = 1) {
-          const next = inputValues().stepped(this, this.type, n | 0, 1, this.value, initialText(this));
-          if (next !== null) this.value = next;
+          const next = inputValues().stepped(this, this.type, n | 0, 1, readControl(this, 'value'), initialText(this));
+          if (next !== null) writeControl(this, 'value', next);
         },
         stepDown(n = 1) {
-          const next = inputValues().stepped(this, this.type, n | 0, -1, this.value, initialText(this));
-          if (next !== null) this.value = next;
+          const next = inputValues().stepped(this, this.type, n | 0, -1, readControl(this, 'value'), initialText(this));
+          if (next !== null) writeControl(this, 'value', next);
         },
         showPicker() {
           const { type } = this;
@@ -672,6 +672,7 @@
           validation().showPicker(this, fixed, type === 'file' || type === 'color');
         },
       });
+      ownAccess.input = { value: getOwnPropertyDescriptor(p, 'value'), checked: getOwnPropertyDescriptor(p, 'checked') };
     },
     HTMLButtonElement(p) {
       string(p, 'name value formTarget');
@@ -711,7 +712,7 @@
         get type() { return 'textarea'; },
         get value() { return (native.currentValue(this, true) ?? this.defaultValue).replace(/\r\n?/g, '\n'); },
         set value(v) {
-          v = v === null ? '' : asText(v).replace(/\r\n?/g, '\n');
+          v = v === null ? '' : `${v}`.replace(/\r\n?/g, '\n');
           const old = this.value;
           userEdited.delete(this);
           native.setCurrentValue(this, v);
@@ -722,9 +723,10 @@
           for (const child of each(this.childNodes)) if (child.nodeType === 3) text += child.data;
           return text;
         },
-        set defaultValue(v) { this.textContent = asText(v); },
+        set defaultValue(v) { this.textContent = `${v}`; },
         get textLength() { return this.value.length; },
       });
+      ownAccess.textarea = { value: getOwnPropertyDescriptor(p, 'value') };
     },
     HTMLSelectElement(p) {
       string(p, 'name autocomplete');

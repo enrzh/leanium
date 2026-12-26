@@ -355,3 +355,95 @@ fn what_is_in_an_input_is_no_attribute() {
         ],
     );
 }
+
+/// Libraries put a `value` of their own on an element to see what script writes there.
+#[test]
+fn methods_of_controls_do_not_go_through_what_the_page_put_on_them() {
+    let (mut js, _) = page("<input id=t value=abc><input id=n type=number value=1><input id=c type=checkbox><textarea id=a>abc</textarea>");
+    run(
+        &mut js,
+        "var wrote = 0; for (const [e, key] of [[t, 'value'], [n, 'value'], [a, 'value'], [c, 'checked']]) {
+            const d = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e), key);
+            Object.defineProperty(e, key, { configurable: true, get() { return d.get.call(this) }, set(v) { wrote++; d.set.call(this, v) } });
+        }",
+    );
+    check(
+        &mut js,
+        &[
+            ("t.setRangeText('X', 0, 1); a.setRangeText('Y', 0, 1); n.stepUp(); n.stepDown(3); [t.value, a.value, n.value, wrote].join()", "Xbc,Ybc,-1,0"),
+            ("n.valueAsNumber = 5; c.click(); [n.value, c.checked, wrote].join()", "5,true,0"),
+            ("t.value = 'x'; wrote", "1"),
+        ],
+    );
+}
+
+#[test]
+fn steps_are_counted_in_decimals() {
+    let (mut js, _) = page("<input id=n type=number><input id=d type=date>");
+    let wrong = |step: &str, value: &str| format!("n.step = '{step}'; n.value = '{value}'; n.validity.stepMismatch");
+    let cases = [
+        ("0.01", "123456789.01", "false"),
+        ("0.01", "123456789.015", "true"),
+        ("0.003", "3.6", "false"),
+        ("1e-12", "-12345678.9", "false"),
+        ("3e-15", "17", "true"),
+        ("1e-300", "1e300", "false"),
+        ("", "-.8", "true"),
+    ];
+    for (step, value, want) in cases {
+        check(&mut js, &[(wrong(step, value).as_str(), want)]);
+    }
+    check(
+        &mut js,
+        &[
+            ("d.value = '2024-01-02'; d.valueAsDate = undefined; d.value", ""),
+            ("d.value = '0001-01-01'; d.stepDown(); d.value", "0001-01-01"),
+            ("try { d.valueAsDate = 1 } catch (e) { e.name }", "TypeError"),
+        ],
+    );
+}
+
+#[test]
+fn what_is_typed_into_a_textarea_counts_in_selectors() {
+    let (mut js, _) = page("<textarea id=a placeholder=p value=stray dir=auto></textarea>");
+    check(
+        &mut js,
+        &[
+            ("a.matches(':placeholder-shown')", "true"),
+            ("a.value = 'x'; a.matches(':placeholder-shown')", "false"),
+            ("a.value = '\\u05d0'; a.matches(':dir(rtl)')", "true"),
+            ("a.value = ''; a.defaultValue = '\\u05d0'; [a.matches(':placeholder-shown'), a.matches(':dir(rtl)')].join()", "true,false"),
+            ("try { a.value = Symbol() } catch (e) { e.name }", "TypeError"),
+        ],
+    );
+}
+
+/// The prelude follows some attributes itself, which is nothing for the page to hear of.
+#[test]
+fn a_customized_control_hears_of_an_attribute_once() {
+    let (mut js, _) = page("<p>");
+    run(
+        &mut js,
+        "var heard = []; const told = (c) => class extends c {
+            static observedAttributes = ['type', 'min', 'popovertarget'];
+            attributeChangedCallback(...all) { heard.push(all.slice(0, 3).join(':')) } };
+        customElements.define('x-i', told(HTMLInputElement), { extends: 'input' });
+        customElements.define('x-b', told(HTMLButtonElement), { extends: 'button' });
+        var i = document.createElement('input', { is: 'x-i' }); var b = document.createElement('button', { is: 'x-b' });",
+    );
+    check(
+        &mut js,
+        &[
+            ("i.type = 'range'; i.value = 5; i.min = 10; heard.splice(0).join() + ' ' + i.value", "type::range,min::10 10"),
+            ("b.setAttribute('popovertarget', 'x'); b.setAttribute('popovertarget', 'x'); heard.splice(0).join()", "popovertarget::x,popovertarget:x:x"),
+        ],
+    );
+}
+
+/// Script that presses a button is no press by the user.
+#[test]
+fn a_popover_that_script_opens_is_no_press() {
+    let (mut js, _) = page("<button id=b popovertarget=p>x</button><p id=p popover>y</p>");
+    check(&mut js, &[("b.click(); p.matches(':popover-open')", "true"), ("navigator.userActivation.isActive", "false")]);
+    assert!(!js.is_user_activated());
+}

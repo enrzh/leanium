@@ -117,7 +117,9 @@
   };
   method(F, 'requestSubmit', submitBy);
   const reset = function reset() {
-    if (apply(send, this, [new Event('reset', { bubbles: true, cancelable: true })])) tellHost('reset', this);
+    if (!apply(send, this, [new Event('reset', { bubbles: true, cancelable: true })])) return;
+    internals.forgetEdits(this);
+    tellHost('reset', this);
   };
   method(F, 'reset', reset);
 

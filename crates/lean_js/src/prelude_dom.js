@@ -2183,18 +2183,18 @@
   const clicking = atWork(() => new Set());
   const clickOn = function () {
     const type = this.localName === 'input' ? this.type : '';
-    const old = this.checked;
+    const old = readControl(this, 'checked');
     const mixed = type === 'checkbox' && internals.isMixed(this);
     if (mixed) internals.setMixed(this, false);
-    if (type === 'checkbox') this.checked = !old;
-    if (type === 'radio') this.checked = true;
+    if (type === 'checkbox') writeControl(this, 'checked', !old);
+    if (type === 'radio') writeControl(this, 'checked', true);
     const event = new (the('PointerEvent'))('click', { bubbles: true, cancelable: true, composed: true });
     const kept = dispatch(this, event, false);
     if (type === 'checkbox' || type === 'radio') {
       if (!kept) {
-        this.checked = old;
+        writeControl(this, 'checked', old);
         if (mixed) internals.setMixed(this, true);
-      } else if (this.checked !== old) {
+      } else if (readControl(this, 'checked') !== old) {
         dispatch(this, new Event('input', { bubbles: true, composed: true }), true);
         dispatch(this, new Event('change', { bubbles: true }), true);
       }
