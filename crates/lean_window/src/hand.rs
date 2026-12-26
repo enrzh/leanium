@@ -111,6 +111,8 @@ pub fn act(command: &Command) -> Option<Act> {
             let told = |f: &PickedFile| Some(Picked { number: f.number()?, name: f.name(), size: f.size().unwrap_or(0), modified: f.modified_ms() });
             Act::Drag { drag: (**drag).clone(), mods: bits(*mods), files: files.iter().filter_map(told).collect() }
         }
+        Command::Look { scale, left, top } => Act::Look { scale: *scale, left: *left, top: *top },
+        Command::Block((x, y)) => Act::Block(*x, *y),
         Command::Respell(word) if word.len() <= MAX_WORD => Act::Respell(word.clone()),
         _ => return None,
     })
@@ -152,6 +154,8 @@ pub fn command(act: Act) -> Command {
         Act::Touch(node, touch) => Command::Touch(node, touch),
         Act::Spell(on) => Command::Spell(on),
         Act::Respell(word) => Command::Respell(word),
+        Act::Look { scale, left, top } => Command::Look { scale, left, top },
+        Act::Block(x, y) => Command::Block((x, y)),
         Act::Paste { key, mods: m, text, html } => Command::Paste { key: key_in(key), mods: mods(m), text, html },
         Act::Drag { drag, mods: m, files } => {
             let files = files.into_iter().map(|f| PickedFile::handed(f.number, f.name, f.size, f.modified)).collect();
@@ -172,7 +176,8 @@ pub(crate) fn asked(what: u8, title: String, body: String) -> PermissionAsk {
 
 /// The bits of [`Tell::Listens`].
 pub fn listens(bits: u8) -> Listens {
-    Listens { keys: bits & 1 != 0, wheel: bits & 2 != 0, blocking_wheel: bits & 4 != 0, editing: bits & 8 != 0, unload: bits & 16 != 0 }
+    let has = |bit: u8| bits & 1 << bit != 0;
+    Listens { keys: has(0), wheel: has(1), blocking_wheel: has(2), editing: has(3), unload: has(4), no_pinch: has(5), no_swipe: has(6), no_bounce: has(7) }
 }
 
 fn field_out(f: &LoginField) -> Field {
@@ -184,7 +189,10 @@ fn field_out(f: &LoginField) -> Field {
 pub fn tell(update: Update) -> Option<Tell> {
     Some(match update {
         Update::Listens(l) => Tell::Listens(
-            u8::from(l.keys) | u8::from(l.wheel) << 1 | u8::from(l.blocking_wheel) << 2 | u8::from(l.editing) << 3 | u8::from(l.unload) << 4,
+            [l.keys, l.wheel, l.blocking_wheel, l.editing, l.unload, l.no_pinch, l.no_swipe, l.no_bounce]
+                .into_iter()
+                .rev()
+                .fold(0, |bits, on| bits << 1 | u8::from(on)),
         ),
         Update::Title(title) => Tell::Title(title),
         Update::Hover { cursor, link } => {
@@ -203,6 +211,7 @@ pub fn tell(update: Update) -> Option<Tell> {
         }
         Update::Evaluated(result) => Tell::Evaluated(result),
         Update::Contains(yes) => Tell::Contains(yes),
+        Update::Block(area) => Tell::Block(area.map(|r| [r.x, r.y, r.width, r.height])),
         Update::Leave(yes) => Tell::Leave(yes),
         Update::Permission(wish) => {
             let (what, title, body) = match wish.ask {

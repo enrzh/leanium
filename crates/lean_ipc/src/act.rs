@@ -92,6 +92,10 @@ pub enum Act {
     Paste { key: Key, mods: u8, text: String, html: String },
     /// Something is dragged over the page or dropped there. Files come only with the drop.
     Drag { drag: Drag, mods: Mods, files: Vec<Picked> },
+    /// How the user sees the page: how much larger, and where in its window that starts.
+    Look { scale: f32, left: f32, top: f32 },
+    /// Which block is here in the window: [`Tell::Block`].
+    Block(f32, f32),
 }
 
 /// What a page wants, or says.
@@ -172,6 +176,8 @@ pub enum Tell {
     DragTold { effect: u8, dropped: bool },
     /// The user follows a link that another program opens, in the document `by`.
     Outside { url: String, by: u32 },
+    /// The answer to [`Act::Block`]: where that is in the window.
+    Block(Option<Area>),
 }
 
 /// A field that a saved login could go into.
@@ -333,6 +339,15 @@ impl Act {
                 to.u8(*mods);
                 drag::files_out(to, files);
             }
+            Act::Look { scale, left, top } => {
+                to.u8(45);
+                to.f32(*scale);
+                point(to, (*left, *top));
+            }
+            Act::Block(x, y) => {
+                to.u8(46);
+                point(to, (*x, *y));
+            }
         }
     }
 
@@ -374,6 +389,14 @@ impl Act {
                 Act::Paste { key, mods, text: words, html }
             }
             50 => Act::Drag { drag: Drag::read(from)?, mods: from.u8()?, files: drag::files_in(from)? },
+            45 => {
+                let (scale, (left, top)) = (from.f32()?, read_point(from)?);
+                Act::Look { scale, left, top }
+            }
+            46 => {
+                let (x, y) = read_point(from)?;
+                Act::Block(x, y)
+            }
             _ => return Err(Fault::Value("act")),
         })
     }
@@ -506,6 +529,10 @@ impl Tell {
                 to.text(cut(url, MAX_URL));
                 to.u32(*by);
             }
+            Tell::Block(area) => {
+                to.u8(45);
+                to.option(area.as_ref(), area_out);
+            }
         }
     }
 
@@ -566,6 +593,7 @@ impl Tell {
             50 => Tell::Drag(Start::read(from)?),
             51 => Tell::DragTold { effect: from.u8()?, dropped: from.bool()? },
             52 => Tell::Outside { url: text(from, MAX_URL)?, by: from.u32()? },
+            45 => Tell::Block(from.option(area_in)?),
             _ => return Err(Fault::Value("what a page tells")),
         })
     }

@@ -186,7 +186,8 @@ impl Browser {
     pub(super) fn guesses_there(&self, page: PageId, at: (f32, f32), selected: &str) -> Vec<String> {
         let (dx, dy) = self.shown().filter(|_| !self.spelling.fixed).map_or((0.0, 0.0), |s| s.scroll.offset());
         let enlarged = self.enlarged();
-        let (x, y) = (at.0 / enlarged + dx, (at.1 - ui::HEIGHT) / enlarged + dy);
+        let (x, y) = self.look().to_page((at.0 / enlarged, (at.1 - ui::HEIGHT) / enlarged));
+        let (x, y) = (x + dx, y + dy);
         let State { checker: Some(checker), told, marks, .. } = &self.spelling else { return Vec::new() };
         let hit = |m: &&Mark| m.word.areas.iter().any(|a| (a[0]..=a[0] + a[2]).contains(&x) && (a[1]..=a[1] + a[3]).contains(&y));
         let word = marks.iter().find(hit).filter(|m| *told == Some(page) && m.text.len() <= MAX_WORD && (selected.is_empty() || selected == m.text));

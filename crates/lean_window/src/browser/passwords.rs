@@ -335,9 +335,7 @@ impl Browser {
             && !self.listing;
         let s = self.shown().filter(|s| free && s.used && s.live.popup.is_none())?;
         let f = s.live.new_password.as_ref().map(|n| &n.field).or(s.live.login.as_ref())?;
-        let (dx, dy) = if f.fixed { (0.0, 0.0) } else { s.scroll.offset() };
-        let by = self.enlarged();
-        let r = Rect::new((f.rect.x - dx) * by, (f.rect.y - dy) * by + ui::HEIGHT, f.rect.width * by, f.rect.height * by);
+        let r = self.on_screen(f.rect, f.fixed);
         let (w, h) = (self.size.0 as f32 / self.scale, self.size.1 as f32 / self.scale);
         let seen = r.width >= LEAST.0 && r.height >= LEAST.1 && r.x < w && r.x + r.width > 0.0 && r.y < h && r.y + r.height > ui::HEIGHT;
         (seen && self.passwords.done != Some((s.page.id, f.number))).then_some((s.page.id, f.number, f.origin.as_str(), r, f.led))

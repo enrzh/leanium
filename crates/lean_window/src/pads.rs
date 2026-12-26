@@ -217,6 +217,20 @@ impl Pads {
         }
         (d.pad.holes || pixels.iter().any(|v| *v != 0)).then_some((d.pad.size, pixels))
     }
+
+    /// Paints a part of one that stays where it is, at another scale: at `region` of the
+    /// window as it is then. `None` if there is none, or if frames of other sites are in it.
+    pub fn paint_sharp(&self, rasterizer: &Rasterizer, region: DeviceRect, scale: f32) -> Option<Vec<u8>> {
+        // Its own pixels come from rounding.
+        let (x, y) = ((region.x as f32 + region.width as f32 / 2.0) / scale, (region.y as f32 + region.height as f32 / 2.0) / scale);
+        let holds = |d: &&Drawn| {
+            let at = css(device(&d.pad), d.scale);
+            d.pad.moves.is_none() && x >= at.x && x < at.right() && y >= at.y && y < at.bottom()
+        };
+        let d = self.drawn.iter().find(holds).filter(|d| !d.pad.holes)?;
+        let pixmap = rasterizer.render_region(&d.shown.list, &d.shown.assets, scale, Color::TRANSPARENT, region).ok()?;
+        Some(pixmap.data().to_vec())
+    }
 }
 
 /// Whether one has been sent that looks the same.

@@ -402,7 +402,7 @@ impl Far {
         };
         let mut command = given.command.clone();
         match &mut command {
-            Command::Wheel { delta, notched, .. } => {
+            Command::Wheel { delta, notched, mods, .. } => {
                 let State { scroll, most, wheel, .. } = frame.state;
                 let moves = |d: f32, at: f32, most: f32| d < 0.0 && at > 0.0 || d > 0.0 && at < most - 0.5;
                 let able = moves(delta.0, scroll.0, most.0) || moves(delta.1, scroll.1, most.1);
@@ -411,8 +411,11 @@ impl Far {
                 let Some(frame) = self.frames.get_mut(&number) else { return };
                 // One movement stays with what it began to scroll.
                 let going = frame.gesture.filter(|(at, _)| at.elapsed() < GESTURE).map(|g| g.1);
-                let inside = going.unwrap_or(able || wheel || deeper);
-                frame.gesture = Some((Instant::now(), inside));
+                // Two fingers that spread are for it if the page says so; they scroll nothing.
+                let inside = mods.ctrl || going.unwrap_or(able || wheel || deeper);
+                if !mods.ctrl {
+                    frame.gesture = Some((Instant::now(), inside));
+                }
                 if !inside {
                     return self.say_up(number, Word::Wheel(turn, *delta, *notched));
                 }

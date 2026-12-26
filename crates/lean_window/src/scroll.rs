@@ -8,6 +8,17 @@ use std::time::{Duration, Instant};
 /// Time constant of the approach to a target.
 const EASE: f32 = 0.045;
 
+/// Where fingers on a trackpad are in what they do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// They have come, or the momentum begins that they have left behind.
+    Began,
+    /// They move, or the device does not tell of anything else.
+    Moved,
+    /// They are gone, or the momentum is.
+    Ended,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Movement {
     /// Exponential approach.

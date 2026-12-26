@@ -17,6 +17,8 @@ use crate::places::{shift, Scrolls};
 
 /// Wheel events closer together than this belong to one movement.
 pub(super) const GESTURE: Duration = Duration::from_millis(200);
+/// What is less wide is not worth to be magnified by itself (CSS px).
+const LEAST_BLOCK: f32 = 80.0;
 
 fn is_in_line(display: Display) -> bool {
     display.is_inline_level() || display == Display::Contents
@@ -128,6 +130,56 @@ impl PageSession<'_> {
         self.input.bars.show(Some(b.node), (b.scroll_x && delta.0 != 0.0, b.scroll_y && delta.1 != 0.0), now);
         self.scroll_inside(b.node, to);
         true
+    }
+
+    /// Whether `touch-action` of an element and those around it lets two fingers magnify the
+    /// page.
+    pub(super) fn may_pinch(&self, node: NodeId) -> bool {
+        let v = self.view.borrow();
+        let Some(styles) = &v.styles else { return true };
+        self.engine.doc(|d| {
+            let mut all = std::iter::once(node).chain(around(d, node)).filter_map(|n| styles.get(n));
+            all.all(|s| {
+                let action = s.extra().touch_action;
+                action.is_initial() || action.has("manipulation") || action.has("pinch-zoom")
+            })
+        })
+    }
+
+    /// Whether the page keeps what it cannot scroll to the side, and does not follow beyond
+    /// its top and bottom: `overscroll-behavior` of the root, or else of the body.
+    pub(super) fn beyond(&self) -> (bool, bool) {
+        let v = self.view.borrow();
+        let Some(styles) = &v.styles else { return (false, false) };
+        let free = lean_style::OverscrollBehavior::Auto;
+        let of = |n: NodeId| {
+            let s = styles.get(n)?;
+            Some((s.scroll().overscroll_behavior_x, s.scroll().overscroll_behavior_y)).filter(|b| *b != (free, free))
+        };
+        let both = self.engine.doc(|d| {
+            let root = d.document_element()?;
+            of(root).or_else(|| of(d.children(root).find(|&n| d.is_html_element(n) && d.tag(n) == Some(a::BODY))?))
+        });
+        both.map_or((false, false), |(x, y)| (x != free, y == lean_style::OverscrollBehavior::None))
+    }
+
+    /// The block at a point of the window that a double tap with two fingers is meant for,
+    /// also relative to the window: the innermost one that is not just a word or a button.
+    pub(super) fn block_at(&mut self, point: (f32, f32)) -> Option<Rect> {
+        if !self.is_laid() {
+            self.refresh_now();
+        }
+        let node = self.hit(point)?.node;
+        let all: Vec<NodeId> = self.engine.doc(|d| std::iter::once(node).chain(around(d, node)).collect());
+        let is_block = |n: NodeId| {
+            let v = self.view.borrow();
+            let replaced = self.engine.doc(|d| matches!(d.tag(n), Some(a::IMG | a::VIDEO | a::CANVAS)));
+            replaced || v.styles.as_ref().and_then(|s| s.get(n)).is_some_and(|s| !s.layout.display.is_inline_level())
+        };
+        let (dx, dy) = self.view.borrow().scroll;
+        let boxes = all.into_iter().filter(|&n| is_block(n)).filter_map(|n| self.rect_of(n));
+        let mut boxes = boxes.map(|(r, fixed)| if fixed { r } else { Rect::new(r.x - dx, r.y - dy, r.width, r.height) });
+        boxes.find(|r| r.width >= LEAST_BLOCK && r.height > 0.0)
     }
 
     /// Scrolls the innermost element around `node` that a key can move. Returns

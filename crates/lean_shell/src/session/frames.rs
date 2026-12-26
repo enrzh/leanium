@@ -335,6 +335,14 @@ impl PageSession<'_> {
         }
     }
 
+    /// The browser may magnify the page.
+    pub(super) fn leave_pinch(&mut self, delta: (f32, f32)) {
+        self.turn = 0;
+        if !self.is_framed() {
+            self.updates.push(Update::WheelDefault { delta, notched: false });
+        }
+    }
+
     /// The document does nothing with the wheel.
     pub(super) fn leave_wheel(&mut self, delta: (f32, f32), notched: bool) {
         let turn = std::mem::take(&mut self.turn);
@@ -378,6 +386,19 @@ impl PageSession<'_> {
     /// around it does. Returns whether it was for a frame.
     pub(super) fn wheel_in_frame(&mut self, node: NodeId, delta: (f32, f32), mods: Mods, notched: bool, now: Instant) -> bool {
         let Some(status) = self.frame(node) else { return false };
+        if mods.ctrl {
+            // Two fingers. A frame that listens may be a map, and gets them; its answer is
+            // not waited for.
+            match self.frame_area(node).filter(|_| status.wheel) {
+                Some(area) => {
+                    let point = (self.input.point.0 - area.x, self.input.point.1 - area.y);
+                    self.pass_turn(node);
+                    self.order(node, Order::Command(Command::Wheel { point, delta, mods, notched }));
+                }
+                None => self.leave_pinch(delta),
+            }
+            return true;
+        }
         let moves = |d: f32, at: f32, most: f32| d < 0.0 && at > 0.0 || d > 0.0 && at < most - 0.5;
         let able = moves(delta.0, status.scroll.0, status.most.0) || moves(delta.1, status.scroll.1, status.most.1);
         let going = self.input.gesture.filter(|g| now.saturating_duration_since(g.1) < GESTURE).map(|g| g.0);

@@ -44,6 +44,13 @@ pub struct Band {
     pub page: u64,
 }
 
+impl Band {
+    /// The same as it looks if it is larger. The list is shared.
+    pub fn at_scale(&self, scale: f32) -> Arc<Band> {
+        Arc::new(Band { list: self.list.clone(), assets: self.assets.clone(), scale, page: self.page })
+    }
+}
+
 /// The size of everything in a scene. Tiles only carry over between scenes
 /// with the same width, scale and shift.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -586,6 +593,22 @@ impl Scene {
     /// The parts that move, in the order of painting.
     pub fn moving(&self) -> Vec<MovingLayer> {
         self.lock().moving.clone()
+    }
+
+    /// Whether what is recorded are pictures from another process, not commands that can be
+    /// painted at any scale.
+    pub fn is_pictures(&self) -> bool {
+        self.lock().rows.values().any(|r| !r.looks.is_empty())
+    }
+
+    /// What the tile of a row or a part that does not scroll is made of.
+    pub fn band_of(&self, key: &TileKey) -> Option<Arc<Band>> {
+        let c = self.lock();
+        if key.is_layer() {
+            return c.layers.iter().flatten().find(|l| l.key == *key).map(|l| l.band.clone());
+        }
+        let r = c.rows.get(&key.row)?;
+        r.band.clone().filter(|_| r.stamps.get(key.col as usize) == Some(&key.stamp))
     }
 
     /// The jobs that paint some layers.

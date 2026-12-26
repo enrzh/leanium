@@ -289,6 +289,18 @@ impl Cancel {
 /// to the viewport.
 #[derive(Clone, Debug)]
 pub enum Command {
+    /// The user sees the page magnified: so much larger, and from this place of its window
+    /// on. That is what `visualViewport` tells.
+    Look {
+        /// From 1 on.
+        scale: f32,
+        /// CSS px that are not seen at the left.
+        left: f32,
+        /// The same above.
+        top: f32,
+    },
+    /// Which block of text or picture is here: answered with [`Update::Block`].
+    Block((f32, f32)),
     /// Whether the user wants less motion.
     ReduceMotion(bool),
     /// Whether the system is in dark mode.
@@ -548,6 +560,8 @@ pub enum Update {
     Found(Found),
     /// The answer to [`Command::Contains`].
     Contains(bool),
+    /// The answer to [`Command::Block`]: where that is in the window.
+    Block(Option<Rect>),
     /// The answer to [`Command::Leave`]: whether the page may be left.
     Leave(bool),
     /// The page wants something that needs a word of the user, just after he has done
@@ -599,6 +613,13 @@ pub struct Listens {
     pub editing: bool,
     /// Scripts listen to `beforeunload`.
     pub unload: bool,
+    /// `touch-action` under the pointer keeps two fingers from magnifying the page.
+    pub no_pinch: bool,
+    /// The page does not hand on what it cannot scroll to the side (`overscroll-behavior`):
+    /// the browser does not go back for it.
+    pub no_swipe: bool,
+    /// Nor does the page follow beyond its top and bottom.
+    pub no_bounce: bool,
 }
 
 /// Bytes a live page holds.
@@ -2422,6 +2443,16 @@ impl<'a> PageSession<'a> {
             }
             Command::Find(what) => self.find(&what),
             Command::FindNext { back } => self.find_next(back),
+            Command::Look { scale, left, top } => {
+                let sound = scale >= 1.0 && scale.is_finite() && left.is_finite() && top.is_finite();
+                if sound {
+                    self.call(&format!("looks({scale},{left},{top})"));
+                }
+            }
+            Command::Block(point) => {
+                let block = self.block_at(point);
+                self.updates.push(Update::Block(block));
+            }
             Command::Contains(text) => {
                 self.refresh_now();
                 let all = self.text();
@@ -2734,6 +2765,7 @@ impl<'a> PageSession<'a> {
 
     fn listens_now(&self) -> Listens {
         let blocks = |t| matches!(&self.engine, Engine::Live(l) if l.js().listening(t) == Listening::Active);
+        let (no_swipe, no_bounce) = self.beyond();
         Listens {
             keys: self.heard(&["keydown", "keypress", "keyup"])
                 || self.input.focus.is_some()
@@ -2747,6 +2779,9 @@ impl<'a> PageSession<'a> {
                 || self.host_now().is_some()
                 || self.input.focus.and_then(|f| self.frame(f)).is_some_and(|s| s.editing),
             unload: self.heard(&["beforeunload"]),
+            no_pinch: self.input.no_pinch,
+            no_swipe,
+            no_bounce,
         }
     }
 
