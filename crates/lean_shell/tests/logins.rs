@@ -1,0 +1,175 @@
+//! What a page tells of logins, and how one is filled in. All passwords are made up.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use lean_ipc::secret::Secret;
+use lean_net::Client;
+use lean_shell::session::{Arrived, Cancel, Command, Key, LoginField, Mods, MouseKind, Navigation, PageSession, SessionOptions, Update};
+
+struct Page<'a> {
+    s: PageSession<'a>,
+    now: Instant,
+    updates: Vec<Update>,
+}
+
+fn with(html: &str, f: impl FnOnce(&mut Page)) {
+    let client = Arc::new(Client::new(Default::default()));
+    let html = format!("<!doctype html><style>*{{margin:0;border:0;padding:0}}input,button{{display:block;width:300px;height:20px}}</style>{html}");
+    let coded: String = html.bytes().map(|b| format!("%{b:02x}")).collect();
+    let url = format!("data:text/html;charset=utf-8,{coded}");
+    let mut arrived = Arrived::fetch(&client, &Navigation::to(url), SessionOptions::default()).unwrap();
+    let s = PageSession::open(&mut arrived, None, None, true, &Cancel::default()).unwrap();
+    let mut page = Page { s, now: Instant::now(), updates: Vec::new() };
+    page.settle();
+    f(&mut page);
+}
+
+impl Page<'_> {
+    fn settle(&mut self) {
+        self.now = self.now.max(Instant::now());
+        for _ in 0..20 {
+            if self.s.wake_at(self.now).is_some_and(|t| t <= self.now) {
+                self.s.run(self.now);
+            }
+            self.s.animate();
+            self.s.refresh();
+        }
+        self.updates.extend(self.s.take_updates());
+    }
+
+    fn send(&mut self, c: Command) {
+        self.s.command(c, self.now);
+        self.settle();
+    }
+
+    /// Clicks the line with this number.
+    fn click(&mut self, line: u8) {
+        self.now += Duration::from_secs(1);
+        let point = (10.0, f32::from(line) * 20.0 + 10.0);
+        for kind in [MouseKind::Move, MouseKind::Down(0), MouseKind::Up(0)] {
+            self.send(Command::Mouse { kind, point, mods: Mods::default() });
+        }
+    }
+
+    fn key(&mut self, key: Key) {
+        self.send(Command::Key { key: key.clone(), mods: Mods::default(), down: true, paste: None });
+        self.send(Command::Key { key, mods: Mods::default(), down: false, paste: None });
+    }
+
+    fn typed(&mut self, line: u8, text: &str) {
+        self.click(line);
+        text.chars().for_each(|c| self.key(Key::Text(c.to_string())));
+    }
+
+    fn eval(&mut self, js: &str) -> String {
+        self.send(Command::Eval(js.into()));
+        self.updates.iter().rev().find_map(|u| if let Update::Evaluated(v) = u { v.clone().ok() } else { None }).unwrap()
+    }
+
+    /// The logins that it has told of since the last time.
+    fn logins(&mut self) -> Vec<(String, String)> {
+        let all = std::mem::take(&mut self.updates);
+        all.into_iter().filter_map(|u| if let Update::Login(l) = u { Some((l.name, l.password.expose().to_owned())) } else { None }).collect()
+    }
+
+    /// The field that it has told of last.
+    fn field(&self) -> Option<LoginField> {
+        self.updates.iter().rev().find_map(|u| if let Update::LoginField(f) = u { Some(f.clone()) } else { None }).flatten()
+    }
+}
+
+fn pair(name: &str, password: &str) -> Vec<(String, String)> {
+    vec![(name.into(), password.into())]
+}
+
+const FORM: &str = "<form action='https://a.test/in'><input name=u id=u><input name=p id=p type=password><button>go</button></form>";
+
+#[test]
+fn a_form_that_is_sent_tells_what_was_in_it() {
+    with(FORM, |p| {
+        p.typed(0, "me");
+        p.typed(1, "made up");
+        assert!(p.logins().is_empty());
+        p.click(2);
+        assert_eq!(p.logins(), pair("me", "made up"));
+    });
+}
+
+#[test]
+fn a_form_to_change_it_tells_the_new_one() {
+    let html = "<form action='https://a.test/in'><input name=u><input type=password><input type=password autocomplete=new-password>
+        <input type=password autocomplete=new-password><button>go</button></form>";
+    with(html, |p| {
+        p.typed(0, "me");
+        p.typed(1, "old");
+        p.typed(2, "new");
+        p.typed(3, "new");
+        p.click(4);
+        assert_eq!(p.logins(), pair("me", "new"));
+    });
+}
+
+#[test]
+fn a_script_that_sends_it_takes_the_field_away() {
+    let html = format!("{FORM}<script>document.forms[0].onsubmit = (e) => {{ e.preventDefault(); const f = e.target; p.value = ''; setTimeout(() => f.remove(), 0); }}</script>");
+    with(&html, |p| {
+        p.typed(0, "me");
+        p.typed(1, "made up");
+        p.key(Key::Enter);
+        std::thread::sleep(Duration::from_millis(20));
+        p.settle();
+        assert_eq!(p.logins(), pair("me", "made up"));
+    });
+    // A field that goes away without that was not sent, and one that stays neither.
+    with(FORM, |p| {
+        p.typed(1, "made up");
+        p.eval("document.forms[0].remove()");
+        assert!(p.logins().is_empty());
+    });
+    with(&format!("{FORM}<script>document.forms[0].onsubmit = (e) => e.preventDefault()</script>"), |p| {
+        p.typed(1, "made up");
+        p.click(2);
+        assert!(p.logins().is_empty());
+    });
+}
+
+#[test]
+fn a_login_goes_into_its_field_once() {
+    let html = format!("{FORM}<script>const log = []; for (const t of ['input', 'change']) addEventListener(t, (e) => log.push(t + ' ' + e.target.id));</script>");
+    with(&html, |p| {
+        p.click(0);
+        let field = p.field().expect("a field");
+        assert_eq!((field.rect.y, field.rect.height, field.origin.as_str()), (0.0, 20.0, "null"));
+        let fill = |field, name: &str| Command::Fill { field, name: name.into(), password: Secret::new("made up") };
+        p.send(fill(field.number + 1, "you"));
+        assert_eq!(p.eval("u.value + p.value + log"), "");
+        p.send(fill(field.number, "me"));
+        assert_eq!(p.eval("[u.value, p.value, log].join()"), "me,made up,input u,change u,input p,change p");
+        p.send(fill(field.number, "you"));
+        assert_eq!(p.eval("u.value"), "me");
+        // It is not for a field that the user has left.
+        p.click(1);
+        let field = p.field().expect("a field");
+        p.eval("p.blur()");
+        assert_eq!(p.field(), None);
+        p.send(fill(field.number, "you"));
+        assert_eq!(p.eval("u.value"), "me");
+    });
+}
+
+#[test]
+fn not_every_field_is_for_a_login() {
+    for html in [
+        "<form><input><input type=password autocomplete=new-password></form>",
+        "<form><input><input type=password autocomplete=cc-csc></form>",
+        "<form><input><input type=password readonly></form>",
+        "<form><input><input></form>",
+        "<input><form><input type=password></form>",
+    ] {
+        with(html, |p| {
+            p.click(0);
+            assert_eq!(p.field(), None, "{html}");
+        });
+    }
+}
