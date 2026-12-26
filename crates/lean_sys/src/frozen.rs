@@ -317,11 +317,24 @@ impl FrozenArenas {
             return run(&mut jobs);
         }
         let share = jobs.len().div_ceil(threads);
+        let shares = std::sync::Mutex::new(jobs.chunks_mut(share));
+        // Whoever is free takes the next share, so that it also works if the
+        // system has no thread left.
+        let work = || {
+            let mut ok = true;
+            loop {
+                let next = shares.lock().map(|mut s| s.next());
+                match next {
+                    Ok(Some(jobs)) => ok &= run(jobs),
+                    Ok(None) => return ok,
+                    Err(_) => return false,
+                }
+            }
+        };
         std::thread::scope(|s| {
-            let mut shares = jobs.chunks_mut(share);
-            let own = shares.next();
-            let others: Vec<_> = shares.map(|jobs| s.spawn(crate::same_job(|| run(jobs)))).collect();
-            let mut ok = own.is_none_or(run);
+            let start = |_| std::thread::Builder::new().spawn_scoped(s, crate::same_job(work)).ok();
+            let others: Vec<_> = (1..threads).filter_map(start).collect();
+            let mut ok = work();
             for other in others {
                 ok &= other.join().unwrap_or(false);
             }

@@ -11,7 +11,8 @@ use crate::canvas::Pixel;
 use crate::geometry::{Affine, IRect};
 use crate::scan::{Edges, Rule, Scanner};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Barrier, Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
+use std::thread::Builder;
 use tiny_skia::Stroke;
 
 const MAX_THREADS: usize = 4;
@@ -58,10 +59,42 @@ fn prepare(job: &Job, scanner: &mut Scanner, clip: &IRect) -> Option<Ready> {
     })
 }
 
+/// Holds threads until each of them has come, or has turned out not to exist.
+struct Meeting(Mutex<usize>, Condvar);
+
+impl Meeting {
+    /// One less to wait for.
+    fn come(&self) {
+        let mut missing = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *missing = missing.saturating_sub(1);
+        if *missing == 0 {
+            self.1.notify_all();
+        }
+    }
+
+    fn wait(&self) {
+        let missing = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(self.1.wait_while(missing, |n| *n > 0));
+    }
+}
+
 /// Draws paths over what is in `to`. Returns the area they touch.
 pub(super) fn draw(jobs: &[Job], to: Raster, clip: &IRect, scanner: &mut Scanner) -> IRect {
-    let clip = &clip.intersect(&to.rect);
     let threads = lean_sys::available_parallelism().clamp(1, MAX_THREADS);
+    draw_with(jobs, to, clip, scanner, threads, |_| Builder::new())
+}
+
+/// The same with `threads` threads, or fewer if the system has none left.
+/// `builder` is what the thread of a number is started with.
+fn draw_with(
+    jobs: &[Job],
+    to: Raster,
+    clip: &IRect,
+    scanner: &mut Scanner,
+    threads: usize,
+    builder: impl Fn(usize) -> Builder,
+) -> IRect {
+    let clip = &clip.intersect(&to.rect);
     let width = to.rect.width() as usize;
     let rows = (to.rect.height() as usize).div_ceil(threads * BANDS).max(1);
     let mut top = to.rect.t;
@@ -78,7 +111,7 @@ pub(super) fn draw(jobs: &[Job], to: Raster, clip: &IRect, scanner: &mut Scanner
     }
     let ready: Vec<OnceLock<Option<Ready>>> = jobs.iter().map(|_| OnceLock::new()).collect();
     let (next_job, next_band) = (AtomicUsize::new(0), AtomicUsize::new(0));
-    let barrier = Barrier::new(threads);
+    let prepared = Meeting(Mutex::new(threads), Condvar::new());
     let work = |scanner: &mut Scanner| {
         loop {
             // A few at a time, as the threads share the counter.
@@ -88,7 +121,8 @@ pub(super) fn draw(jobs: &[Job], to: Raster, clip: &IRect, scanner: &mut Scanner
                 let _ = ready.set(prepare(job, scanner, clip));
             }
         }
-        barrier.wait();
+        prepared.come();
+        prepared.wait();
         while let Some(band) = bands.get(next_band.fetch_add(1, Ordering::Relaxed)) {
             // Nobody else takes this band.
             let Ok(mut to) = band.lock() else { continue };
@@ -109,11 +143,41 @@ pub(super) fn draw(jobs: &[Job], to: Raster, clip: &IRect, scanner: &mut Scanner
         }
     };
     std::thread::scope(|s| {
-        for _ in 1..threads {
-            s.spawn(lean_sys::same_job(|| work(&mut Scanner::default())));
+        for i in 1..threads {
+            let work = lean_sys::same_job(|| work(&mut Scanner::default()));
+            if builder(i).spawn_scoped(s, work).is_err() {
+                // There is none to be had, and the others do its part.
+                prepared.come();
+            }
         }
         work(scanner);
     });
     let ready = ready.iter().filter_map(|r| r.get()?.as_ref());
     ready.fold(IRect::EMPTY, |all, r| all.union(&r.bounds))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn threads_that_do_not_start_are_not_waited_for() {
+        use super::super::types::CanvasVerb::{Close, Line, Move};
+        let points = vec![[2.0, 3.0], [42.0, 5.0], [40.0, 60.0], [4.0, 50.0]];
+        let path = CanvasPath { verbs: vec![Move, Line, Line, Line, Close], points };
+        let job = || Job { path: &path, rule: Rule::NonZero, line: None, ts: Affine::IDENTITY, color: [0, 0, 0, 255] };
+        let jobs: Vec<Job> = (0..9).map(|_| job()).collect();
+        let rect = IRect { l: 0, t: 0, r: 64, b: 64 };
+        // No system has room for such a stack.
+        let refused = |from: usize| move |i| if i >= from { Builder::new().stack_size(1 << 60) } else { Builder::new() };
+        let draw = |from| {
+            let mut px = vec![[0u8; 4]; 64 * 64];
+            let area = draw_with(&jobs, Raster { px: &mut px, rect }, &rect, &mut Scanner::default(), 4, refused(from));
+            (px, area)
+        };
+        assert!(refused(1)(1).spawn(|| ()).is_err());
+        let all = draw(4);
+        assert!(all.0.iter().any(|p| *p != [0u8; 4]));
+        assert!(draw(1) == all && draw(2) == all);
+    }
 }
