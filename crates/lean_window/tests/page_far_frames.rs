@@ -9,7 +9,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use lean_window::input::{parse_key, Mods};
+use lean_window::input::{parse_key, Key, Mods};
 use lean_window::ui::HEIGHT;
 use lean_window::{Browser, Chooser, Options};
 
@@ -97,6 +97,13 @@ impl Bench {
         let start = Instant::now();
         while !done(self) {
             assert!(start.elapsed() < Duration::from_secs(20), "waiting for: {what}; {:?}", self.b.title());
+            self.step();
+        }
+    }
+
+    /// So that what is on its way arrives.
+    fn steps(&mut self) {
+        for _ in 0..40 {
             self.step();
         }
     }
@@ -709,4 +716,238 @@ fn the_page_is_seen_through_a_far_frame() {
         let (red, blue) = (c >> 16 & 0xff, c & 0xff);
         c >> 8 & 0xff == 0 && (125..=130).contains(&red) && (125..=130).contains(&blue)
     });
+}
+
+/// Each frame says what became of it; `/player` fills the screen at a click.
+const PLAYERS: Pages = &[
+    ("/", "", "<title>-</title><div style='height:50px'></div>
+        <iframe src='FAR/player' width=300 height=100 allow='fullscreen'></iframe>
+        <iframe src='FAR/player' width=300 height=100></iframe>
+        <iframe src='FAR/outer' width=300 height=100 allowfullscreen></iframe><div style='height:3000px'></div>
+        <script>onmessage = (e) => document.title = e.data;
+        document.onfullscreenchange = () => document.body.dataset.is = document.fullscreenElement ? document.fullscreenElement.tagName : 'none'</script>"),
+    ("/outer", "", "<iframe src='THIRD/player' width=200 height=50 allow='fullscreen'></iframe><iframe src='THIRD/player' width=200 height=50></iframe>"),
+    ("/player", "", "<body style='background:#f00'><div id=a style='height:20px;background:#0a0'></div><script>
+        const say = (what) => top.postMessage(what, '*');
+        onmousedown = () => a.requestFullscreen().catch(() => say('refused'));
+        document.onfullscreenchange = () => say(document.fullscreenElement ? 'fills' : 'left')</script>"),
+];
+
+/// Whom the notice names, the page first, without ports.
+fn filler(b: &Browser) -> Vec<String> {
+    let bare = |s: &String| s.split(':').next().unwrap_or_default().to_owned();
+    b.fullscreen().map(|n| [Some(&n.page), n.frame.as_ref(), Some(&n.asker)].into_iter().flatten().map(bare).collect()).unwrap_or_default()
+}
+
+#[test]
+fn a_far_frame_fills_the_screen_if_all_around_let_it() {
+    let mut t = Bench::open(PLAYERS);
+    t.colored((10, 60), 0x00_aa00);
+    t.colored((10, 100), 0xff_0000);
+    for _ in 0..2 {
+        t.click(100.0, 100.0);
+        t.titled("fills");
+        assert_eq!(filler(&t.b), ["127.0.0.1", "localhost", "localhost"]);
+        t.colored((500, 300), 0x00_aa00);
+        assert_eq!(t.eval("document.body.dataset.is"), "IFRAME");
+        t.key("Escape");
+        // Nobody is asked.
+        assert!(t.b.fullscreen().is_none());
+        t.titled("left");
+        t.colored((500, 300), 0xff_ffff);
+        assert_eq!(t.eval("document.body.dataset.is"), "none");
+    }
+    // This one is not let,
+    t.click(100.0, 200.0);
+    t.titled("refused");
+    assert!(t.b.fullscreen().is_none());
+    // and in the last one, one of the two is.
+    t.eval("document.title = '-'; 0");
+    t.click(100.0, 290.0);
+    t.titled("fills");
+    assert_eq!(filler(&t.b), ["127.0.0.1", "localhost", "third.localhost"]);
+    t.colored((500, 300), 0x00_aa00);
+    t.key("Escape");
+    t.titled("left");
+    t.click(100.0, 315.0);
+    t.titled("refused");
+    assert!(t.b.fullscreen().is_none());
+}
+
+/// The frame goes away, and the page takes it out.
+#[test]
+fn nothing_fills_the_screen_when_its_frame_is_gone() {
+    for end in ["document.querySelector('iframe').remove(); 0", "document.exitFullscreen(); 0"] {
+        let mut t = Bench::open(PLAYERS);
+        t.click(100.0, 100.0);
+        t.titled("fills");
+        t.eval(end);
+        t.until("the end", |t| t.b.fullscreen().is_none());
+        t.colored((500, 300), 0xff_ffff);
+    }
+}
+
+const FORBIDS: Pages = &[
+    ("/", "permissions-policy: fullscreen=(self)\r\n", "<title>-</title><iframe src='FAR/player' width=300 height=100 allow='fullscreen *' allowfullscreen></iframe>
+        <div id=a style='width:100px;height:100px;background:#00f'></div>
+        <script>onmessage = (e) => document.title = e.data; a.onmousedown = () => a.requestFullscreen()</script>"),
+    PLAYERS[2],
+];
+
+#[test]
+fn the_header_of_the_page_counts_for_far_frames() {
+    let mut t = Bench::open(FORBIDS);
+    t.click(100.0, 50.0);
+    t.titled("refused");
+    assert!(t.b.fullscreen().is_none());
+    // The page itself may.
+    t.click(50.0, 150.0);
+    t.until("the page", |t| t.b.fullscreen().is_some());
+    assert_eq!(filler(&t.b), ["127.0.0.1", "127.0.0.1"]);
+    t.colored((500, 300), 0x00_00ff);
+    t.key("Escape");
+    t.colored((500, 300), 0xff_ffff);
+}
+
+/// `one` and `two` are other sites, which say what they hear.
+const GIVEN: Pages = &[
+    ("/", "", "<title>-</title><input id=p style='width:200px;height:30px'><button id=b style='position:absolute;left:300px;top:0;width:50px;height:30px'></button>
+        <iframe id=one src='FAR/keys' width=300 height=100 style='position:absolute;left:0;top:50px'></iframe>
+        <iframe id=two src='THIRD/keys' width=300 height=100 style='position:absolute;left:0;top:150px'></iframe><script>
+        const heard = { one: '', two: '' };
+        onmessage = (e) => heard[e.source === one.contentWindow ? 'one' : 'two'] += e.data;
+        const all = () => `${p.value}|${heard.one}|${heard.two}`</script>"),
+    ("/keys", "", "<input><script>onkeydown = (e) => parent.postMessage(e.key, '*')</script>"),
+];
+
+#[test]
+fn script_gives_the_keyboard_to_a_far_frame() {
+    let mut t = Bench::open(GIVEN);
+    t.eval("one.focus(); 0");
+    t.steps();
+    t.key("a");
+    t.until("one", |t| t.eval("all()") == "|a|");
+    // Another one does not get what was typed into this.
+    t.eval("two.contentWindow.focus(); document.activeElement.id");
+    t.steps();
+    t.key("b");
+    t.steps();
+    assert_eq!(t.eval("all()"), "|a|");
+    // After a press in the page it does, also if the press is what script answers to.
+    t.eval("b.onmousedown = (e) => { e.preventDefault(); b.focus(); two.contentWindow.focus() }; 0");
+    t.click(320.0, 10.0);
+    t.key("c");
+    t.until("two", |t| t.eval("all()") == "|a|c");
+    // The page may have it back.
+    t.eval("p.focus(); 0");
+    t.steps();
+    t.key("d");
+    t.until("the page", |t| t.eval("all()") == "d|a|c");
+    // Tab from a field to the next one keeps nobody waiting.
+    t.click(20.0, 10.0);
+    t.key("Tab");
+    t.key("Tab");
+    t.key("e");
+    t.until("one", |t| t.eval("all()") == "d|ae|c");
+}
+
+/// The page takes a second to say what was pressed.
+const SLOW: Pages = &[
+    ("/", "", "<title>-</title><iframe id=f src='FAR/field' width=300 height=200 style='position:absolute;left:0;top:50px'></iframe><script>
+        onmessage = (e) => document.title = e.data;
+        const busy = (ms) => { const start = performance.now(); while (performance.now() - start < ms); };
+        f.onpointerover = () => busy(1000);
+        onresize = () => f.dataset.width = innerWidth</script>"),
+    ("/field", "", "<input id=i style='position:absolute;left:10px;top:10px;width:200px;height:30px'><script>
+        i.oninput = () => parent.postMessage('typed ' + i.value, '*')</script>"),
+    ("/next", "", "<title>next</title>"),
+];
+
+#[test]
+fn a_size_and_the_way_out_do_not_wait_for_keys() {
+    let mut t = Bench::open(SLOW);
+    t.click(20.0, 70.0);
+    for key in ["a", "b"] {
+        t.key(key);
+    }
+    // The keys still go where the press went, in their order.
+    let size = (SIZE.0 - 40, SIZE.1);
+    t.b.resize(size, 1.0, Instant::now());
+    t.pixels = vec![0; (size.0 * size.1) as usize];
+    t.key("c");
+    t.titled("typed abc");
+    t.until("the size", |t| t.eval("f.dataset.width === `${innerWidth}`") == "true");
+    let next = t.eval("location.origin + '/next'");
+    t.click(20.0, 70.0);
+    t.key("d");
+    t.b.navigate(&next, Instant::now());
+    t.titled("next");
+    // Nothing of it is typed there.
+    t.key("e");
+    assert_eq!(t.eval("document.body.textContent"), "");
+}
+
+/// Three times in the page, and twice in the frame far below.
+const SOUGHT: Pages = &[
+    ("/", "", "<title>-</title><p>Apple</p><p>apple pie</p><div style='height:3000px'></div>
+        <iframe src='FAR/words' width=300 height=100></iframe><p>apple</p><div style='height:1000px'></div><script>
+        onmessage = (e) => document.title = e.data</script>"),
+    ("/words", "", "<p>an apple</p><div style='height:500px'></div><p>and an apple</p><script>
+        onscroll = () => parent.postMessage('scrolled', '*')</script>"),
+];
+
+#[test]
+fn what_the_user_looks_for_is_found_in_far_frames() {
+    let mut t = Bench::open(SOUGHT);
+    let mods = Mods { meta: cfg!(target_os = "macos"), ctrl: !cfg!(target_os = "macos"), ..Mods::default() };
+    t.b.key(&Key::Text("f".into()), mods, Instant::now());
+    for c in "apple".chars() {
+        t.key(&c.to_string());
+    }
+    let finds = |t: &mut Bench, count: usize, at: Option<usize>| {
+        t.until(&format!("{count} at {at:?}"), |t| t.b.found().is_some_and(|f| (f.count, f.at) == (count, at)));
+    };
+    finds(&mut t, 5, None);
+    // First those in the page.
+    for at in 0..3 {
+        t.key("Enter");
+        finds(&mut t, 5, Some(at));
+    }
+    // Then the frame, which the page scrolls to and which scrolls itself.
+    t.key("Enter");
+    finds(&mut t, 5, Some(3));
+    t.until("the frame", |t| t.eval("const r = document.querySelector('iframe').getBoundingClientRect(); r.top < innerHeight && r.bottom > 0") == "true");
+    t.key("Enter");
+    finds(&mut t, 5, Some(4));
+    t.titled("scrolled");
+    // And around.
+    t.key("Enter");
+    finds(&mut t, 5, Some(0));
+    // The frame goes, and what is in it.
+    t.eval("document.querySelector('iframe').remove(); 0");
+    finds(&mut t, 3, Some(0));
+}
+
+/// The first frame is half seen through, and so is a box around the second one.
+const FAINT: Pages = &[
+    ("/", "", "<body style='background:#00f'><iframe src='FAR/red' width=100 height=100 style='position:absolute;left:0;top:0;opacity:.5'></iframe>
+        <div style='position:absolute;left:200px;top:0;background:#0f0;opacity:.5'><iframe src='FAR/red' width=100 height=100></iframe></div>
+        <div style='position:absolute;left:0;top:50px;width:100px;height:50px;background:#0f0;z-index:-1'></div>"),
+    ("/red", "", "<body style='background:#f00'>"),
+];
+
+#[test]
+fn a_far_frame_may_be_faint() {
+    let mut t = Bench::open(FAINT);
+    let mut near = |x: u32, y: u32, color: [i32; 3]| {
+        let at = ((y + HEIGHT as u32) * SIZE.0 + x) as usize;
+        t.until(&format!("{color:?} at {x},{y}"), |t| {
+            let [_, r, g, b] = t.pixels[at].to_be_bytes();
+            [r, g, b].iter().zip(color).all(|(is, to)| (i32::from(*is) - to).abs() < 4)
+        });
+    };
+    near(20, 20, [127, 0, 127]);
+    // What the page has behind it is seen, too.
+    near(20, 80, [127, 127, 0]);
+    near(220, 20, [127, 0, 127]);
 }

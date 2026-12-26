@@ -39,6 +39,8 @@ pub(super) struct Keyboard {
     early: Option<(u64, Option<u32>)>,
     /// Those up to this one nobody gets.
     lost: u64,
+    /// Since the last press, script has taken the keyboard out of this frame.
+    taken: Option<u32>,
 }
 
 impl Keyboard {
@@ -49,12 +51,12 @@ impl Keyboard {
     /// Something was sent to the process of the frame `at`, or of the page, that may take
     /// the keyboard elsewhere.
     pub fn sent(&mut self, number: u64, at: Option<u32>, since: Instant) {
-        (self.aim, self.early) = (Some(Aim { number, at, since, late: false }), None);
+        (self.aim, self.early, self.taken) = (Some(Aim { number, at, since, late: false }), None, None);
     }
 
     /// The user has pressed where no frame is, and none had the keyboard.
     pub fn beside(&mut self) {
-        (self.aim, self.early) = (None, None);
+        (self.aim, self.early, self.taken) = (None, None, None);
     }
 
     /// Since when keys wait.
@@ -96,6 +98,22 @@ impl Keyboard {
     /// Script or Tab has moved the keyboard.
     pub fn enter(&mut self, to: Option<u32>) {
         self.focus = to;
+    }
+
+    /// Script has taken it out of a frame. `to` is what is around that.
+    pub fn take_out(&mut self, from: u32, to: Option<u32>) {
+        (self.focus, self.taken) = (to, Some(from));
+    }
+
+    /// Whether script in `by` may give it to the frame `to`, which is there: `by` has to have
+    /// it, and not out of another frame. While a press is on its way, that decides.
+    pub fn may_give(&self, to: u32, by: Option<u32>) -> bool {
+        self.aim.is_none() && self.focus == by && self.may_have(to)
+    }
+
+    /// Not if script has just taken it out of another one.
+    pub fn may_have(&self, to: u32) -> bool {
+        self.taken.is_none_or(|t| t == to)
     }
 
     /// The documents of these frames are gone. What was typed for them so far is lost, the
@@ -161,6 +179,29 @@ mod tests {
         // Without a press nothing is given up.
         k.give_up(20);
         assert_eq!(k.whose(11), Whose::Frame(1));
+    }
+
+    #[test]
+    fn script_gives_only_what_its_document_has() {
+        let mut k = Keyboard::default();
+        // The page has it from the beginning; what is in a frame does not.
+        assert!(k.may_give(1, None) && !k.may_give(3, Some(1)));
+        k.enter(Some(1));
+        assert!(k.may_give(3, Some(1)) && !k.may_give(2, None));
+        // The user types into the first frame. The page takes the keyboard back, but the
+        // second one does not get it; the first one may again.
+        k.take_out(1, None);
+        assert!(!k.may_give(2, None) && k.may_give(1, None));
+        assert!(!k.may_have(2) && k.may_have(1));
+        // While a press is on its way nothing is decided by script,
+        k.sent(5, None, Instant::now());
+        assert!(!k.may_give(2, None) && !k.may_give(1, None));
+        // and after it the page may.
+        k.settle(None, 6);
+        assert!(k.may_give(2, None));
+        k.enter(Some(2));
+        // What was typed before is not for that frame.
+        assert_eq!((k.whose(6), k.whose(7)), (Whose::Page, Whose::Frame(2)));
     }
 
     #[test]

@@ -12,7 +12,8 @@
 //! WebSockets, decoders and loudspeakers are in `help`.
 //!
 //! What a page in a process of its own does not do yet: boxes that are fixed or
-//! stick, full screen, answers that arrive in parts, freezing and memory figures.
+//! stick, answers that arrive in parts, freezing and memory figures. What fills the
+//! screen is one of these boxes, so the page is scrolled to its top meanwhile.
 //! Boxes that scroll have their rows painted again for each step, as there are no
 //! layers here. Their scrollbars and the controls of players come with the marks
 //! (`lean_ipc::favor::Marks`) and the window draws them; what the pointer does to
@@ -32,11 +33,14 @@
 //! process than the page, so script of the two cannot reach into each other's
 //! document. What a far frame does not do yet:
 //!
-//! * be turned or scaled by the page: it is drawn where its box is;
+//! * be turned or scaled by the page: it is drawn where its box is. For that, places would
+//!   need a matrix, and the browser would have to resample each picture. `opacity` works,
+//!   as the page paints that itself;
 //! * show what the page has painted behind it: where its document paints nothing, there
-//!   is the color of the page;
-//! * fill the screen, or send a form with files to another page;
-//! * be searched, or printed with the page;
+//!   is the color of the page. The page would have to paint and send a third picture of
+//!   each row, without the frame;
+//! * send a form with files to another page;
+//! * be printed with the page: it stays white there;
 //! * lead other frames of the page than itself elsewhere;
 //! * find all of its history again: of each stay in another process there is the last
 //!   document, and the page's own buttons to go back do not go through frames.
@@ -47,6 +51,7 @@
 //! | input, scroll, visible | passed on, see `lean_ipc::act`; keys may be for a far frame |
 //! | lists, files           | see `remote/desk.rs`                        |
 //! | find, print            | the same                                    |
+//! | full screen            | see `remote/far/screen.rs`                  |
 //! | `FindLink`             | asked of the page process, once at a time   |
 //! | `Part`                 | nothing to lose                             |
 //! | `Freeze`               | refused                                     |
@@ -667,6 +672,7 @@ impl Remote<'_> {
                     post.send(PageEvent::Update(turn | LATE, Update::WheelDefault { delta, notched }));
                 }
             }
+            Up::Far(Word::Screen(said)) if about == 0 => self.far.screen(None, said, &mut self.pressed),
             Up::Far(word) => self.far.from_page(about, word),
             Up::Link(area) => {
                 if std::mem::take(&mut self.seeks_link) {
@@ -771,7 +777,10 @@ impl Remote<'_> {
             Command::Leave => self.process.leaving = true,
             Command::Eval(_) => self.evals += 1,
             Command::Contains(_) => self.searches += 1,
-            Command::Find(words) => self.finding = !words.is_empty(),
+            Command::Find(words) => {
+                self.finding = !words.is_empty();
+                self.far.seek(words);
+            }
             _ => {}
         }
     }
@@ -783,6 +792,12 @@ impl Remote<'_> {
                 self.viewport = *to;
                 self.process.send(number, Down::Resize(window(*to)))?;
             }
+            Command::Fullscreen(answer) => {
+                self.far.answer_screen(*answer);
+                return Ok(false);
+            }
+            // It is in a far frame.
+            Command::FindNext { back } if self.far.seek_next(*back) => return Ok(false),
             // The page does not see what is typed into a frame of another site.
             other if self.far.takes(number, other) => return Ok(false),
             other => {
@@ -943,7 +958,10 @@ pub(super) fn show(
                     r.far.give_up_keys(s.sent);
                 }
             }
-            if (s.requests.is_empty() || held.is_some()) && s.wanted.1.is_empty() && !s.news {
+            // But not what is no input: to leave, or another size.
+            let ahead = held.and_then(|_| far::overtakes(&s.requests));
+            let has_next = if held.is_some() { ahead.is_some() } else { !s.requests.is_empty() };
+            if !has_next && s.wanted.1.is_empty() && !s.news {
                 s.quiet = remote.as_ref().is_none_or(|r| r.quiet());
                 s = match held {
                     Some(until) => mailbox.wake.wait_timeout(s, until - now).unwrap_or_else(|e| e.into_inner()).0,
@@ -954,7 +972,13 @@ pub(super) fn show(
                 continue;
             }
             s.news = false;
-            let request = if held.is_some() { None } else { s.requests.pop_front() };
+            let request = match ahead {
+                // Numbers only go up, so that it has that of the last one before the keys.
+                Some(at) => s.requests.remove(at).map(|(_, request)| (remote.as_ref().map_or(0, |r| r.passed), request)),
+                None if held.is_some() => None,
+                None => s.requests.pop_front(),
+            };
+            let ahead = ahead.is_some();
             let mut rows = Vec::new();
             if request.is_none() {
                 if remote.as_ref().is_some_and(|r| s.wanted.0 == r.layout) {
@@ -967,6 +991,9 @@ pub(super) fn show(
         };
         if let Some((number, request)) = request {
             let mut passed = false;
+            if let Some(r) = remote.as_mut().filter(|_| ahead) {
+                r.idle = false;
+            }
             match request {
                 Request::Session(command) => {
                     // Nothing keeps the user on a page whose process is gone.
@@ -996,7 +1023,7 @@ pub(super) fn show(
                 Request::Crash => std::process::abort(),
             }
             // What was passed on is done when the page process says so.
-            if !passed {
+            if !passed && !ahead {
                 mailbox.lock().done = number;
             }
             continue;

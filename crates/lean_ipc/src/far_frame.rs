@@ -25,6 +25,9 @@
 //!   Letter <------------------ writes the origin -----------> Letter
 //!                                 <-------------- Picture, Pixels ...
 //!                                 Taken ----------------------->
+//!             <---- Screen::Ask    <----------------- Screen::Ask
+//!   Screen::Ask ------------->    asks the window
+//!             <---- Granted       Granted --------------------->
 //! ```
 //!
 //! # Input and its numbers
@@ -32,14 +35,14 @@
 //! The browser numbers what the user does ([`Down::Act`](crate::still::Down::Act), and
 //! `Act` here). A process that has a press or the Tab key says under the same number
 //! what became of it, once: that it was for a frame in another process (`Act`, or
-//! `Focus` with Tab), that the keyboard leaves the frame (`Out`), or none of these
+//! `Focus` with Tab, or `Take` by script), that the keyboard leaves the frame (`Out`), or none of these
 //! (`Kept`). Until then nobody is given the keys that come next. The number is 0 for
 //! what is about no such input.
 
 use crate::act::{Act, Tell, MAX_PASTE};
 use crate::favor::{Favor, List};
 use crate::frame::Rule;
-use crate::frame_want::{MAX_SANDBOX, MAX_SANDBOXES};
+use crate::frame_want::{Lets, MAX_LET, MAX_LET_ORIGIN, MAX_SANDBOX, MAX_SANDBOXES};
 use crate::still::Window;
 use crate::want::{Got, MAX_GOT, MAX_HEAD, MAX_HEADER, MAX_HEADERS, MAX_SMALL, MAX_URL};
 use crate::wire::{Fault, Reader, Writer};
@@ -136,6 +139,8 @@ pub struct Opened {
     pub headers: Vec<(String, String)>,
     /// The sandboxes around it: what each allows.
     pub sandbox: Vec<String>,
+    /// Whom the frame lets fill the screen. The browser asks for itself.
+    pub fullscreen: Lets,
     /// Its `document.referrer`.
     pub referrer: String,
     /// The number of the frame on the page.
@@ -196,6 +201,21 @@ pub struct Letter {
     pub text: String,
 }
 
+/// What a document wants that fills the screen, and what comes of it. The numbers tell the
+/// questions apart. About no frame, it is between the browser and the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Screen {
+    /// It wants to; and the number of the document, see [`crate::frame_want`]. To what is
+    /// around a frame: the document in that wants to, so the frame would have to.
+    Ask(u64, u32),
+    /// It does now.
+    Granted(u64),
+    /// It does not.
+    Refused(u64),
+    /// It does not any more.
+    Left,
+}
+
 /// Something about a frame of another site.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Word {
@@ -216,6 +236,9 @@ pub enum Word {
     Freeze,
     /// The keyboard comes with the Tab key of this number, and whether backwards.
     Focus(u64, bool),
+    /// Script around the frame gives it the keyboard, maybe as what came of the press or key
+    /// of this number.
+    Take(u64),
     /// The keyboard leaves.
     Blur,
     /// Input, and its number. From the page around: what the browser has sent it under
@@ -233,6 +256,8 @@ pub enum Word {
     Travel(i32),
     /// Nobody needs the frame any more.
     Close,
+    /// About filling the screen.
+    Screen(Screen),
 
     // From the page, or the process of a frame, to the browser.
     /// The press or the Tab key of this number was for no other process. Whether the
@@ -326,6 +351,7 @@ impl Opened {
             to.text(value);
         });
         to.list(&self.sandbox, |to, words| to.text(words));
+        self.fullscreen.write(to);
         to.text(if self.referrer.len() <= MAX_URL { &self.referrer } else { "" });
         to.u32(self.me);
         to.u8(self.depth);
@@ -344,6 +370,7 @@ impl Opened {
             charset: from.option(|from| text(from, MAX_SMALL))?,
             headers: from.list(MAX_HEADERS, "headers", |from| Ok((text(from, MAX_HEADER)?, text(from, MAX_HEADER)?)))?,
             sandbox: from.list(MAX_SANDBOXES, "sandboxes", |from| text(from, MAX_SANDBOX))?,
+            fullscreen: Lets::read(from)?,
             referrer: text(from, MAX_URL)?,
             me: from.u32()?,
             depth: from.u8()?,
@@ -352,6 +379,31 @@ impl Opened {
             dark: from.bool()?,
             images: from.bool()?,
             length: from.u32()?,
+        })
+    }
+}
+
+impl Screen {
+    fn write(self, to: &mut Writer) {
+        let (kind, number, by) = match self {
+            Screen::Ask(number, by) => (0, number, by),
+            Screen::Granted(number) => (1, number, 0),
+            Screen::Refused(number) => (2, number, 0),
+            Screen::Left => (3, 0, 0),
+        };
+        to.u8(kind);
+        to.u64(number);
+        to.u32(by);
+    }
+
+    fn read(from: &mut Reader<'_>) -> Result<Screen, Fault> {
+        let (kind, number, by) = (from.u8()?, from.u64()?, from.u32()?);
+        Ok(match kind {
+            0 => Screen::Ask(number, by),
+            1 => Screen::Granted(number),
+            2 => Screen::Refused(number),
+            3 => Screen::Left,
+            _ => return Err(Fault::Value("word about the screen")),
         })
     }
 }
@@ -426,6 +478,7 @@ impl Word {
             + MAX_SPOTS * (MAX_NAME + MAX_ORIGIN + 16)
             + 2 * (MAX_HEAD + MAX_URL)
             + MAX_SANDBOXES * (MAX_SANDBOX + 4)
+            + MAX_LET * (MAX_LET_ORIGIN + 4)
             + (64 << 10),
     );
     /// For the others.
@@ -516,6 +569,14 @@ impl Word {
                 to.f32(delta.0);
                 to.f32(delta.1);
             }
+            Word::Screen(screen) => {
+                to.u8(26);
+                screen.write(to);
+            }
+            Word::Take(turn) => {
+                to.u8(27);
+                to.u64(*turn);
+            }
             // Of the other lane.
             Word::Picture(width, height) => {
                 to.u8(0);
@@ -578,6 +639,8 @@ impl Word {
                 let (turn, notched) = (from.u64()?, from.bool()?);
                 Word::Wheel(turn, (from.f32()?, from.f32()?), notched)
             }
+            26 => Word::Screen(Screen::read(from)?),
+            27 => Word::Take(from.u64()?),
             _ => return Err(Fault::Value("word")),
         })
     }

@@ -77,6 +77,12 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// A host as it is on the wire, with its port.
+fn host(u: &Url) -> Option<String> {
+    let host = u.host_str().filter(|h| !h.is_empty())?;
+    Some(u.port().map_or_else(|| host.to_owned(), |p| format!("{host}:{p}")))
+}
+
 impl PageSecurity {
     /// The URL of the document.
     pub(crate) fn url(&self) -> &Url {
@@ -159,13 +165,16 @@ impl PageSecurity {
     /// wire, so that no letter looks like another one. A document without a host
     /// goes by the one around it.
     pub(crate) fn name(&self) -> String {
-        let host = |u: &Url| {
-            let host = u.host_str().filter(|h| !h.is_empty())?;
-            Some(u.port().map_or_else(|| host.to_owned(), |p| format!("{host}:{p}")))
-        };
         let outer = || self.framing.as_ref().and_then(|f| f.hosts().find_map(host));
         let local = || self.local.then(|| "A file on this computer".to_owned());
         host(&self.url).or_else(outer).or_else(local).unwrap_or_else(|| "This page".to_owned())
+    }
+
+    /// The same for the document and all around it, the innermost first.
+    pub(crate) fn names(&self) -> Vec<String> {
+        let around: Vec<&Url> = self.framing.as_ref().map(|f| f.hosts().collect()).unwrap_or_default();
+        let known = |at: usize| around.iter().skip(at).find_map(|u| host(u)).unwrap_or_else(|| "This page".to_owned());
+        std::iter::once(self.name()).chain((0..around.len()).map(known)).collect()
     }
 
     /// Whether a `blob:` URL may be played.

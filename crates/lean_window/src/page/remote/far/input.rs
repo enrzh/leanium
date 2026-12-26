@@ -52,6 +52,29 @@ pub(in crate::page::remote) fn is_typed(request: Option<&(u64, Request)>) -> boo
     matches!(request, Some((_, Request::Session(Command::Key { .. } | Command::Compose { .. }))))
 }
 
+/// Where the first command is that does not have to wait for the keys before it: what is no
+/// input, and does not ask for what came of any.
+///
+/// A new size does not overtake a click, which would be somewhere else then.
+pub(in crate::page::remote) fn overtakes(requests: &VecDeque<(u64, Request)>) -> Option<usize> {
+    let mut clicked = false;
+    requests.iter().position(|(_, request)| match request {
+        Request::Session(command) => match command {
+            Command::Mouse { kind, .. } => {
+                clicked |= matches!(kind, MouseKind::Down(_) | MouseKind::Up(_));
+                false
+            }
+            Command::Resize(_) => !clicked,
+            Command::Visible(_) | Command::Covered(_) | Command::DarkMode(_) | Command::ReduceMotion(_) => true,
+            Command::Leave | Command::Travel { .. } | Command::Fragment(_) => true,
+            Command::Fullscreen(_) | Command::Freeze => true,
+            _ => false,
+        },
+        Request::Part | Request::Freeze(_) | Request::Relieve(_) | Request::Crash => true,
+        Request::FindLink(_) => false,
+    })
+}
+
 /// Whether more waits than there is room for.
 pub(in crate::page::remote) fn is_too_much(requests: &VecDeque<(u64, Request)>) -> bool {
     let bytes = |(_, request): &(u64, Request)| match request {
@@ -108,17 +131,40 @@ impl Far {
     pub(super) fn enter(&mut self, number: u32, turn: u64) -> Option<u64> {
         let (parent, open) = self.frames.get(&number).map(|f| (f.parent, f.open))?;
         if self.keyboard.is_at(turn, parent) {
-            if open {
-                self.keyboard.enter(Some(number));
-                self.keyboard.goes(Some(number));
-            } else {
-                self.settle(Some(number));
-            }
+            self.lead(number, open);
             return Some(turn);
         }
         // The keyboard is only for those who have it to pass on.
         let may = parent.is_none_or(|p| self.keyboard.focus().is_some_and(|f| self.is_within(f, p)));
-        if turn != 0 || !may {
+        if turn != 0 || !may || !self.keyboard.may_have(number) {
+            return None;
+        }
+        self.keyboard.enter(Some(number));
+        Some(0)
+    }
+
+    /// The input under way goes on in a frame.
+    fn lead(&mut self, number: u32, open: bool) {
+        if open {
+            self.keyboard.enter(Some(number));
+            self.keyboard.goes(Some(number));
+        } else {
+            self.settle(Some(number));
+        }
+    }
+
+    /// Script around a frame gives it the keyboard. As for [`enter`](Self::enter).
+    ///
+    /// A document may do that with the frames in it if the user has the keyboard there. It
+    /// may not hand on what was typed into another frame: it can take the keyboard out of
+    /// that, but then nobody else gets it before the user presses something.
+    pub(super) fn take(&mut self, number: u32, turn: u64) -> Option<u64> {
+        let (parent, open) = self.frames.get(&number).map(|f| (f.parent, f.open))?;
+        if self.keyboard.is_at(turn, parent) {
+            self.lead(number, open);
+            return Some(turn);
+        }
+        if turn != 0 || !self.keyboard.may_give(number, parent) {
             return None;
         }
         self.keyboard.enter(Some(number));
@@ -128,7 +174,7 @@ impl Far {
     /// The document around a frame has taken the keyboard back.
     pub(super) fn blur(&mut self, number: u32) {
         if self.keyboard.focus().is_some_and(|f| self.is_within(f, number)) {
-            self.keyboard.enter(self.parent(number));
+            self.keyboard.take_out(number, self.parent(number));
         }
     }
 
@@ -423,5 +469,20 @@ mod tests {
         let much: VecDeque<_> = [key(MAX_PASTED), key(1)].into();
         let many: VecDeque<_> = (0..=MAX_WAITING).map(|_| key(0)).collect();
         assert!(!is_too_much(&few) && is_too_much(&much) && is_too_much(&many));
+    }
+
+    #[test]
+    fn what_is_no_input_does_not_wait_for_keys() {
+        let key = || Request::Session(Command::Key { key: Key::Enter, mods: Mods::default(), down: true, paste: None });
+        let mouse = |kind| Request::Session(Command::Mouse { kind, point: (0.0, 0.0), mods: Mods::default() });
+        let size = || Request::Session(Command::Resize(Viewport::default()));
+        let leave = || Request::Session(Command::Leave);
+        let first = |all: Vec<Request>| overtakes(&(1..).zip(all).collect());
+        assert_eq!(first(vec![key(), key()]), None);
+        assert_eq!(first(vec![key(), Request::Session(Command::Eval("1".into())), leave(), size()]), Some(2));
+        assert_eq!(first(vec![key(), mouse(MouseKind::Move), size()]), Some(2));
+        // It would be a click on something else.
+        assert_eq!(first(vec![key(), mouse(MouseKind::Up(0)), size()]), None);
+        assert_eq!(first(vec![key(), mouse(MouseKind::Up(0)), size(), Request::Part]), Some(3));
     }
 }

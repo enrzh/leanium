@@ -81,7 +81,7 @@ pub use input::{MouseKind, Overlay, Popup};
 pub use keys::{Key, Mods};
 pub use layers::{Moved, Piece};
 pub use find::Found;
-pub use screen::{FullscreenAnswer, FullscreenAsk, FullscreenName};
+pub use screen::{told as screen_told, FullscreenAnswer, FullscreenAsk, FullscreenName};
 pub use lean_style::Cursor;
 
 use crate::arrive::{Ask, Incoming, Kind};
@@ -1182,6 +1182,10 @@ pub struct PageSession<'a> {
     exit: Option<(u64, bool)>,
     /// The number of the input under way that nobody has answered yet, or 0.
     turn: u64,
+    /// Script has led the focus into a frame, which is not told yet that it has the
+    /// keyboard. And whether this document has that, if it is in a frame itself.
+    gives: bool,
+    holds: bool,
     /// The user has pressed something in the page at some time.
     used: bool,
     /// The click or key press that `print()` has answered last.
@@ -1374,6 +1378,8 @@ impl<'a> PageSession<'a> {
             parked: false,
             exit: None,
             turn: 0,
+            gives: false,
+            holds: false,
             used: false,
             printed: None,
             inputs: None,
@@ -2284,6 +2290,7 @@ impl<'a> PageSession<'a> {
             self.keep_turn();
         }
         self.turn = 0;
+        self.give_keyboard();
         if self.frozen && !self.frost.is_asleep() {
             self.put_aside(false);
         }
@@ -2475,7 +2482,7 @@ impl<'a> PageSession<'a> {
                     self.print(touched);
                 }
             }
-            "focus" => self.focus_moved(node),
+            "focus" => self.focus_told(node),
             "activate" => {
                 if let Some(n) = node {
                     self.activate(n, m.clicked);

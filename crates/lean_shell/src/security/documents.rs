@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use lean_ipc::frame_want::{Framed, Shown, EMBEDDER, FAR, FIRST, UNKNOWN};
+use lean_ipc::frame_want::{Framed, Lets, Shown, EMBEDDER, FAR, FIRST, UNKNOWN};
 use lean_ipc::still::MAX_DOCUMENT;
 use lean_ipc::want::{Got, Meta, Want, MAX_HEAD, MAX_HEADER, MAX_HEADERS};
 use lean_net::CancelHandle;
@@ -30,6 +30,7 @@ use lean_style::Url;
 
 use super::csp::Policy;
 use super::frame::Embedding;
+use super::fullscreen::Grant;
 use super::judge::Judge;
 use super::made::MadePage;
 use super::navigate::{Confinement, Initiator};
@@ -58,6 +59,7 @@ pub struct Documents {
 pub struct Embedder {
     judge: Judge,
     sandbox: Vec<String>,
+    fullscreen: Lets,
 }
 
 impl Embedder {
@@ -66,12 +68,17 @@ impl Embedder {
         1 + self.judge.security.framing.as_ref().map_or(0, |f| f.hosts().count())
     }
 
+    /// Whom the frame lets fill the screen: nobody if the document around it may not.
+    pub fn lets(&self) -> Lets {
+        if self.judge.may_fill() { self.fullscreen.clone() } else { Lets::default() }
+    }
+
     /// Fetches a document again that was in the frame before, for its history. It may
     /// have moved to another site, and what is around the frame is asked as at first.
     /// Who has led there is not known any more, so it is a stranger.
     pub fn again(&self, url: &str) -> Result<Landed, String> {
         let security = &self.judge.security;
-        let embedding = Embedding::new(&security.silent(), None).within(&Confinement::from_words(&self.sandbox));
+        let embedding = Embedding::new(&security.silent(), None).within(&Confinement::from_words(&self.sandbox)).with_grant(Grant::from(&self.fullscreen));
         let nowhere = Url::parse("data:,").map_err(|e| e.to_string())?;
         let by = Initiator { sandbox: security.tab().clone(), may_save: false, ..Initiator::again(nowhere, security.space()) };
         let to = Navigation { url: url.to_owned(), initiator: Some(by), ..Navigation::default() };
@@ -328,7 +335,7 @@ impl Documents {
         if let Some(number) = want.document.checked_sub(EMBEDDER).filter(|_| want.document != UNKNOWN) {
             let around = self.lock().around.get(&number).cloned().ok_or("a frame that is gone")?;
             let frame = want.frame.take().ok_or("not the document of a frame")?;
-            let frame = Framed { sandbox: around.sandbox.clone(), ..frame };
+            let frame = Framed { sandbox: around.sandbox.clone(), fullscreen: around.fullscreen.clone(), ..frame };
             return self.frame(&around.judge, Some(number), want, frame, Some(number));
         }
         let (judge, room) = self.get_with_room(want.document).ok_or("a request of a document that is gone")?;
@@ -373,7 +380,7 @@ impl Documents {
         }
         let at_home = self.is_home(&url);
         // The page hears of refusals in its own process, not here.
-        let embedding = Embedding::new(&judge.security.silent(), None).within(&Confinement::from_words(&frame.sandbox));
+        let embedding = Embedding::new(&judge.security.silent(), None).within(&Confinement::from_words(&frame.sandbox)).with_grant(Grant::from(&frame.fullscreen));
         let post = if want.method == "POST" {
             let kind = want.headers.into_iter().find(|(name, _)| name.eq_ignore_ascii_case("content-type"));
             let kind = kind.map(|(_, kind)| kind).unwrap_or_default();
@@ -382,7 +389,7 @@ impl Documents {
             None
         };
         let asked = url.clone();
-        let around = Embedder { judge: judge.clone(), sandbox: frame.sandbox };
+        let around = Embedder { judge: judge.clone(), sandbox: frame.sandbox, fullscreen: frame.fullscreen };
         let initiator = self.initiator(frame.led_by, frame.form || post.is_some()).ok_or("led by a document that is gone")?;
         let to = Navigation { url: url.into(), post, initiator: Some(initiator), ..Navigation::default() };
         let options = SessionOptions::default();
@@ -436,11 +443,11 @@ impl Embedding {
     /// In the process of a far frame: what is around that. Little is known of it here,
     /// and nothing is judged by that but where a document finds itself; the browser
     /// knows the rest by the number.
-    pub(crate) fn far(origin: Option<&str>, frame: u32, sandbox: &[String]) -> Embedding {
+    pub(crate) fn far(origin: Option<&str>, frame: u32, sandbox: &[String], fullscreen: &Lets) -> Embedding {
         let url = origin.and_then(|o| Url::parse(o).ok()).or_else(|| Url::parse("data:,").ok());
         let blank = || Url::parse("about:blank").unwrap_or_else(|_| unreachable!("a URL"));
         let page = PageSecurity::new(&url.unwrap_or_else(blank), &[], None).numbered(EMBEDDER.saturating_add(frame));
-        Embedding::new(&page.silent(), None).within(&Confinement::from_words(sandbox))
+        Embedding::new(&page.silent(), None).within(&Confinement::from_words(sandbox)).with_grant(Grant::from(fullscreen))
     }
 }
 
@@ -550,7 +557,7 @@ mod tests {
             Judge { security, client: client.clone() }
         };
         let frames = Documents::new(judge("http://evil.test/"));
-        frames.embed(7, Embedder { judge: judge(&format!("{bank}/page")), sandbox: Vec::new() });
+        frames.embed(7, Embedder { judge: judge(&format!("{bank}/page")), sandbox: Vec::new(), fullscreen: Lets::default() });
         let page = EMBEDDER | 7;
         for form in [false, true] {
             let by = frames.initiator(page, form).unwrap();
@@ -587,7 +594,7 @@ mod tests {
             let security = embedding.document(&Url::parse("https://b.test/in").unwrap(), &[], None);
             // One in it is in the same sandbox.
             let inner = Embedding::new(&security, None).document(&Url::parse("https://b.test/deep").unwrap(), &[], None);
-            all.embed(frame, Embedder { judge: (*around).clone(), sandbox: words });
+            all.embed(frame, Embedder { judge: (*around).clone(), sandbox: words, fullscreen: Lets::default() });
             numbers.push([security, inner].map(|security| all.add(Some(frame), Judge { security, client: around.client.clone() }).unwrap()));
         }
         let (boxed, free) = (numbers[0], numbers[1]);
@@ -605,7 +612,7 @@ mod tests {
         let all = documents("https://b.test/", &[]);
         let judge = || (*all.first()).clone();
         let [one, two] = [1, 2].map(|room| {
-            all.embed(room, Embedder { judge: judge(), sandbox: Vec::new() });
+            all.embed(room, Embedder { judge: judge(), sandbox: Vec::new(), fullscreen: Lets::default() });
             all.add(Some(room), judge()).unwrap()
         });
         let own = all.add(None, judge()).unwrap();

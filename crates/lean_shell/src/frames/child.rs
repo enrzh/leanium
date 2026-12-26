@@ -774,6 +774,7 @@ impl Page {
         match order {
             Order::Command(command) => {
                 self.focused |= matches!(command, Command::Mouse { kind: MouseKind::Down(_), .. } | Command::Key { down: true, .. });
+                self.session.hold_keyboard(self.focused);
                 if command.is_activation() {
                     self.touched = Some(now);
                 }
@@ -803,10 +804,17 @@ impl Page {
             Order::Turn(turn) => self.session.set_turn(turn),
             Order::Focus(back) => {
                 self.focused = true;
+                self.session.hold_keyboard(true);
                 self.session.enter(back);
+            }
+            Order::Take => {
+                self.focused = true;
+                self.session.hold_keyboard(true);
+                self.session.take_keyboard();
             }
             Order::Blur => {
                 self.focused = false;
+                self.session.hold_keyboard(false);
                 self.session.unfocus();
             }
             Order::Go(target) => self.lead(*target, state),
@@ -904,6 +912,7 @@ impl Page {
                     Update::Save(what) => self.mail.news(News::Save(what)),
                     Update::Clipboard(text) => self.mail.news(News::Clipboard(text)),
                     Update::Console(text) => self.mail.news(News::Console(text)),
+                    Update::Found(found) => self.mail.news(News::Found(found)),
                     _ => {}
                 }
             }
@@ -969,12 +978,16 @@ impl Page {
         let (dx, dy) = self.session.scroll();
         let still = |b: Bar| if b.fixed { b } else { b.moved(-dx, -dy) };
         let bars = std::mem::take(&mut overlay.bars).into_iter().map(still).collect();
+        // Neither do these need another picture.
+        let still = |r: Rect| Rect::new(r.x - dx, r.y - dy, r.width, r.height);
+        let found = [&mut overlay.found, &mut overlay.found_now].map(|all| std::mem::take(all).into_iter().map(still).collect());
         // These the same, which would else be painted again as the time goes on.
         let area = Rect::new(0.0, 0.0, self.session.viewport().width, self.session.viewport().height);
         let still = |p: PlayerControls| if p.fixed { PlayerControls { fixed: false, ..p } } else { p.moved(-dx, -dy) };
         let players = std::mem::take(&mut overlay.players).into_iter().map(still).filter(|p| p.is_within(&area)).collect();
         self.paint_with(overlay, has_far);
         self.mail.set_players(players);
+        self.mail.set_found(found);
         // After the picture, so that both are seen at once.
         self.mail.set_bars(bars);
     }

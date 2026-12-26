@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
-use lean_ipc::far_frame::{self as wire, Word, MAX_LETTER};
+use lean_ipc::far_frame::{self as wire, Screen, Word, MAX_LETTER};
 use lean_ipc::act::Act;
 use lean_ipc::frame_want::UNKNOWN;
 use lean_ipc::still::{Up, Window, MAX_DOCUMENT};
@@ -16,7 +16,7 @@ use lean_paint::DisplayList;
 use super::*;
 use crate::frames::{Letter, Spot};
 use crate::script_host::Bell;
-use crate::session::Far;
+use crate::session::{Far, FullscreenAsk};
 
 /// Words that wait for a frame. The browser sends one letter for each that was
 /// written, so more than this is a frame that does not come to read.
@@ -183,6 +183,8 @@ impl Birth {
                     Order::Turn(number) => turn = number,
                     Order::Focus(back) => line.say(Word::Focus(std::mem::take(&mut turn), back)),
                     Order::Blur => line.say(Word::Blur),
+                    Order::Take => line.say(Word::Take(std::mem::take(&mut turn))),
+                    Order::Command(Command::Fullscreen(answer)) => line.say(Word::Screen(answer.into())),
                     Order::Command(command) => {
                         let turn = std::mem::take(&mut turn);
                         if let Some(act) = ACTS.get().and_then(|write| write(&command)) {
@@ -221,6 +223,10 @@ impl Birth {
                     Word::Around(all) if !group.is_far() => group.put_into(me, document, spots(all)),
                     Word::Out(turn, back) => mail.news(News::Out(turn, back)),
                     Word::Wheel(turn, delta, notched) => mail.news(News::Wheel(turn, delta, notched)),
+                    // As from a document that is here: the page checks that it may, and has
+                    // the frame fill its own part.
+                    Word::Screen(Screen::Ask(number, _)) => mail.news(News::Fullscreen(document, Some(FullscreenAsk::far(number)))),
+                    Word::Screen(Screen::Left) => mail.news(News::Fullscreen(document, None)),
                     // Back to what was here before the frame went away.
                     Word::Travel(by) => {
                         if let Some(target) = state.back(by, &target.embedding) {

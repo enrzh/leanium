@@ -7,6 +7,7 @@
 //! |------------------------|-----------------------------------------------------|
 //! | page: input for a frame| the browser has just sent it that under this number, and the frame was there |
 //! | page: input for none  | the browser has just sent it that. Keys wait until it says so, see `keyboard` |
+//! | either: script gives a frame the keyboard | the document around it has that, and has not taken it out of another frame |
 //! | page: origins around   | that of the page and of far frames are known here; any other has to be of the site of the page |
 //! | frame: of a frame in it | as the page of its own, see `nest`                 |
 //! | either: a letter       | it is for the origin that the receiver has here, or for a site that its process may have |
@@ -17,6 +18,7 @@
 //! | frame: copied text     | the user has just copied there                      |
 //! | frame: list, new tab   | the user has just pressed something in it; a list opens where the frame is seen |
 //! | frame: the page is to go elsewhere | its document may, by its sandbox and presses |
+//! | either: it fills the screen | see `screen`: a press in it, and the browser has judged all around it |
 //! | frame: anything of a page | never: the process is given up                   |
 //!
 //! Nothing here waits for a process of frames, not even for its start: that is done
@@ -35,16 +37,18 @@ use lean_ipc::act::Act;
 use lean_ipc::far_frame::{block, Near, Opened, Place, State, Word, MAX_CHUNK, MAX_FRAMES};
 use lean_shell::security::{Away, Embedder, Landed};
 
-pub(super) use input::{is_too_much, is_typed};
+pub(super) use input::{is_too_much, is_typed, overtakes};
 
 use super::*;
 use crate::far_page::{ground, Under};
 
 mod favors;
+mod finds;
 mod input;
 mod keyboard;
 mod nest;
 mod past;
+mod screen;
 
 /// Most processes for frames of one page, and of all pages.
 const MAX_SITES: usize = 8;
@@ -334,6 +338,8 @@ pub(super) struct Far {
     keyboard: keyboard::Keyboard,
     hovered: Option<u32>,
     list: Option<u32>,
+    screens: screen::Screens,
+    finds: finds::Finds,
     /// The last look of the pointer that the page wanted.
     hover: Option<Update>,
     /// Clicks and movements of the wheel that the page was sent.
@@ -379,6 +385,8 @@ impl Far {
             keyboard: keyboard::Keyboard::default(),
             hovered: None,
             list: None,
+            screens: screen::Screens::default(),
+            finds: finds::Finds::default(),
             hover: None,
             recent: VecDeque::new(),
             downs: Vec::new(),
@@ -662,6 +670,7 @@ impl Far {
             charset: whole.charset,
             headers: whole.headers,
             sandbox,
+            fullscreen: frame.around.lets(),
             referrer,
             me,
             depth: u8::try_from(frame.depth).unwrap_or(u8::MAX),
@@ -676,6 +685,7 @@ impl Far {
         for word in first.into_iter().chain(motion) {
             self.say_to(number, word);
         }
+        self.seek_in(number);
         let bytes = whole.bytes;
         let run = move || {
             let _carried = carried;
@@ -687,6 +697,7 @@ impl Far {
 
     /// Does what there is to do, and hears the processes of the frames.
     fn step(&mut self) {
+        self.follow_screen();
         self.arrive();
         while let Ok((number, process)) = self.started.1.try_recv() {
             match process {
@@ -788,6 +799,7 @@ impl Far {
                     self.write(parent, *letter);
                 }
             }
+            Word::Screen(said) => self.screen_around(number, said),
             Word::Close => {
                 self.leave(number, self.parent(number));
                 self.quit(number);
@@ -806,6 +818,10 @@ impl Far {
                 Some(turn) => Word::Focus(turn, back),
                 None => return,
             },
+            Word::Take(turn) => match self.take(number, turn) {
+                Some(turn) => Word::Take(turn),
+                None => return,
+            },
             other => other,
         };
         let Some(frame) = self.frames.get_mut(&number) else { return };
@@ -817,7 +833,7 @@ impl Far {
             Word::Dark(on) => frame.dark = Some(*on),
             Word::Motion(on) => frame.motion = Some(*on),
             Word::Freeze => {}
-            Word::Focus(..) => {}
+            Word::Focus(..) | Word::Take(_) => {}
             Word::Blur => self.blur(number),
             // Nobody says these here.
             _ => return,
@@ -931,6 +947,7 @@ impl Far {
                 }
             }
             Word::Letter(letter) => self.write(Some(number), *letter),
+            Word::Screen(said) => self.screen(Some(number), said, &mut None),
             _ => return Err("what only others say of a frame".into()),
         }
         Ok(())
@@ -999,6 +1016,7 @@ impl Remote<'_> {
     /// Looks after the far frames of the page.
     pub(super) fn attend(&mut self, post: &Post) {
         self.far.step();
+        self.far.follow_found((self.viewport.width, self.viewport.height));
         if !self.far.out.is_empty() {
             // The keyboard goes past the page, so its last number is too old.
             let about = self.process.mailbox.lock().done.max(self.passed);

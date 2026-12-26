@@ -131,6 +131,8 @@ fn lines(stops: &[Stop], from: usize, to: usize, within: impl Fn(f32) -> f32) ->
 #[derive(Default)]
 pub(super) struct Input {
     pub focus: Option<NodeId>,
+    /// Where the user leads it right now. If it goes elsewhere, that is script.
+    pub(super) wanted: Option<NodeId>,
     pub edit: Option<Edit>,
     /// The focus came by keyboard.
     ring: bool,
@@ -1181,7 +1183,9 @@ impl PageSession<'_> {
             return self.focus_moved(to);
         }
         // The host of the scripts is told where it went.
+        let outer = std::mem::replace(&mut self.input.wanted, to);
         self.stir(|js| js.focus(to));
+        self.input.wanted = outer;
     }
 
     /// A frame was pressed.

@@ -1,6 +1,6 @@
 //! What far frames ask of the user: dialogs, files, and to save something. Lists are
 //! with what is said of a frame, as the place matters there. Also what the window draws
-//! over them: scrollbars and the controls of players.
+//! over them: scrollbars, the controls of players, and marks of what was found.
 //!
 //! All that is asked needs a press in a frame of the same process: one that the browser has
 //! sent there itself, not long ago. Who asks, and what the sandbox of that document
@@ -16,6 +16,7 @@ use lean_ipc::favor::{Ask, Deed, Favor, Reply, Saved};
 use lean_shell::bars::Bar;
 use lean_shell::controls::PlayerControls;
 use lean_shell::download::Save;
+use lean_shell::session::Found;
 
 use super::*;
 
@@ -65,10 +66,17 @@ impl Far {
             Up::Favor(Favor::Marks(marks)) => {
                 let number = u32::try_from(about).ok().and_then(|room| self.find(site, room));
                 if let Some(frame) = number.and_then(|n| self.frames.get_mut(&n)) {
-                    let Overlay { bars, players, .. } = crate::favors::overlay(marks);
+                    let Overlay { bars, players, found, found_now, .. } = crate::favors::overlay(marks);
                     // The rest is in the picture.
-                    frame.marks = Overlay { bars, players, ..Overlay::default() };
+                    frame.marks = Overlay { bars, players, found, found_now, ..Overlay::default() };
                     self.marked = true;
+                    number.into_iter().for_each(|n| self.found_moved(n));
+                }
+                Ok(())
+            }
+            Up::Favor(Favor::Found { count, more, at }) => {
+                if let Some(number) = u32::try_from(about).ok().and_then(|room| self.find(site, room)) {
+                    self.frame_found(number, Found { count: count as usize, more, at: at.map(|at| at as usize) });
                 }
                 Ok(())
             }
@@ -79,6 +87,7 @@ impl Far {
     /// Adds what is drawn over the frames to what is over the page, each only where its
     /// frame is seen.
     pub(super) fn mark(&self, over: &mut Overlay) {
+        self.mark_found(over);
         let rect = |[x, y, width, height]: [f32; 4]| Rect::new(x, y, width, height);
         for (number, frame) in self.frames.iter().filter(|(_, f)| f.open && f.shown) {
             let Some(nest::Whole { area, clip }) = self.whole(*number) else { continue };

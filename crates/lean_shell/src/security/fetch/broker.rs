@@ -237,7 +237,7 @@ pub(crate) fn ask_for_frame(client: &Client, frame: &Embedding, url: &Url, to: &
             headers: post.map(|body| ("Content-Type".to_owned(), body.kind.clone())).into_iter().collect(),
             body: post.map(|body| body.bytes.clone()).unwrap_or_default(),
             document: around,
-            frame: Some(Framed { sandbox, led_by, form: rules.is_some() }),
+            frame: Some(Framed { sandbox, led_by, form: rules.is_some(), fullscreen: frame.lets() }),
             ..Want::default()
         })
     };

@@ -185,6 +185,8 @@ impl Far {
 
     /// Ends what the process of a frame shows for it, with all that is in that.
     pub(super) fn close(&mut self, number: u32) {
+        self.end_screen(Some(number), true);
+        self.unseek(number);
         let Some(frame) = self.frames.get(&number) else { return };
         self.say(frame, Word::Close);
         if let Some(site) = self.site(frame.site).filter(|_| frame.open) {

@@ -81,7 +81,12 @@
           const [target, list] = targetOf(options, transfer, arguments.length);
           work().postTo(id, data, list, target);
         },
-        close() {}, focus() {}, blur() {},
+        close() {}, blur() {},
+        // As the element does it, which is the only one that the document may focus.
+        focus() {
+          if (native.frameParent(id) !== ownFrame) return;
+          for (const e of document.querySelectorAll('iframe')) if (viewIds.get(e.contentWindow) === id) return e.focus();
+        },
       };
       const location = new Proxy(create(null), {
         get(_, key) {

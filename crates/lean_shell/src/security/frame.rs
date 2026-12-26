@@ -11,6 +11,7 @@
 
 use std::sync::Arc;
 
+use lean_ipc::frame_want::Lets;
 use lean_js::Sandbox;
 use lean_net::{AddressPolicy, AddressSpace, CookieContext, CookiePartition, Profile, Request, RequestCookies, Response};
 use lean_style::Url;
@@ -110,6 +111,17 @@ impl Embedding {
         let src = || Some(src().map_or_else(|| own.clone(), |u| Origin::of(&u)));
         self.fullscreen = Grant::new(allow, allowfullscreen, own, src);
         self
+    }
+
+    /// The same with what is known of that already.
+    pub(super) fn with_grant(self, fullscreen: Grant) -> Embedding {
+        Embedding { fullscreen, ..self }
+    }
+
+    /// Whom the frame lets fill the screen, for the browser. Nobody, if the document that
+    /// it is in may not itself.
+    pub(super) fn lets(&self) -> Lets {
+        if self.by.allows_fullscreen() { self.fullscreen.lets(&self.by.origin) } else { Lets::default() }
     }
 
     /// The same frame for what `maker` has made (a `blob:` URL): that has the

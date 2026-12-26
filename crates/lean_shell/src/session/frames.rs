@@ -258,6 +258,8 @@ impl PageSession<'_> {
             News::Save(what) => self.updates.push(Update::Save(what)),
             // Not for a frame to say yet.
             News::Travel(_) => {}
+            // It was not asked.
+            News::Found(_) => {}
             News::Console(text) => self.updates.push(Update::Console(text)),
         }
     }
@@ -275,6 +277,11 @@ impl PageSession<'_> {
     pub(super) fn keep_turn(&mut self) {
         let turn = std::mem::take(&mut self.turn);
         if turn != 0 {
+            if let Some(node) = self.taker() {
+                // The press or the key has ended there.
+                self.order(node, Order::Turn(turn));
+                return self.order(node, Order::Take);
+            }
             let stays = self.input.focus.is_some_and(|f| self.frame(f).is_some());
             self.updates.push(Update::Kept(turn, stays));
         }
@@ -378,9 +385,56 @@ impl PageSession<'_> {
 
     /// Tab has led into the frame that has the focus now.
     pub(super) fn tab_into_frame(&mut self, back: bool) {
-        if let Some(node) = self.input.focus {
+        // Else the number is not used up: the document keeps it.
+        if let Some(node) = self.input.focus.filter(|&f| self.frame(f).is_some()) {
+            self.gives = false;
             self.pass_turn(node);
             self.order(node, Order::Focus(back));
+        }
+    }
+
+    // ----- the keyboard, as script moves it -----
+
+    /// The host of the scripts says where the focus is now.
+    pub(super) fn focus_told(&mut self, to: Option<NodeId>) {
+        let by_script = to != self.input.wanted;
+        self.focus_moved(to);
+        // One that does not have the keyboard cannot give it away. The frame gets it with
+        // this document then.
+        let has = self.holds || !self.is_framed();
+        self.gives = by_script && has && self.input.focus.is_some_and(|f| self.frame(f).is_some());
+        // Else when the input is dealt with: script may go on.
+        if self.turn == 0 {
+            self.give_keyboard();
+        }
+    }
+
+    /// The frame that script wants to have the keyboard, once.
+    fn taker(&mut self) -> Option<NodeId> {
+        let gives = std::mem::take(&mut self.gives);
+        self.input.focus.filter(|&f| gives && self.frame(f).is_some())
+    }
+
+    /// Tells it so.
+    pub(super) fn give_keyboard(&mut self) {
+        if let Some(node) = self.taker() {
+            self.order(node, Order::Take);
+        }
+    }
+
+    /// Whether this document, which is in a frame, has the keyboard.
+    pub(crate) fn hold_keyboard(&mut self, on: bool) {
+        self.holds = on;
+    }
+
+    /// Script around the frame has given it to this document.
+    pub(crate) fn take_keyboard(&mut self) {
+        match self.input.focus.filter(|&f| self.frame(f).is_some()) {
+            Some(node) => {
+                self.pass_turn(node);
+                self.order(node, Order::Take);
+            }
+            None => self.keep_turn(),
         }
     }
 

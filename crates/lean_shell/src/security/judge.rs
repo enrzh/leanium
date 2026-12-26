@@ -10,7 +10,7 @@ use lean_net::{AddressSpace, Client, WebSocket, WsBudget, WsFlushed};
 use lean_style::Url;
 
 use super::PageSecurity;
-use crate::session::Navigation;
+use crate::session::{FullscreenName, Navigation};
 
 /// A document, as the browser knows it.
 #[derive(Clone)]
@@ -46,6 +46,17 @@ impl Judge {
     /// is whether the user has just done something in it.
     pub fn may_leave_page(&self, touched: bool) -> bool {
         self.security.may_leave_page(touched)
+    }
+
+    /// Whether it may fill the screen: all frames around it let it, and so do the documents
+    /// that these are in, and its own header.
+    pub fn may_fill(&self) -> bool {
+        self.security.allows_fullscreen()
+    }
+
+    /// Who fills the screen then. It is seen in all that are around it.
+    pub fn filler(&self) -> FullscreenName {
+        FullscreenName::of(self.security.names())
     }
 
     /// Whether it may open tabs.

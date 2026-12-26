@@ -9,7 +9,7 @@ use lean_ipc::far_frame::Place;
 use lean_net::CancelHandle;
 use lean_style::Cursor;
 
-use lean_paint::{DisplayList, Point, RasterAssets};
+use lean_paint::{DisplayList, Point, RasterAssets, Rect};
 
 use super::child::{Handed, Outcome};
 use super::group::Group;
@@ -21,7 +21,7 @@ use crate::controls::PlayerControls;
 use crate::download::Save;
 use crate::options::Viewport;
 use crate::security::{Embedding, PageSecurity};
-use crate::session::{Cancel, Command, FullscreenAsk, FullscreenName, Key, Mods, Navigation, Popup};
+use crate::session::{Cancel, Command, Found, FullscreenAsk, FullscreenName, Key, Mods, Navigation, Popup};
 
 /// News kept until the document around takes them.
 const MAX_NEWS: usize = 500;
@@ -107,6 +107,8 @@ pub(crate) enum Order {
     /// The keyboard comes with Tab, and whether backwards; or it leaves.
     Focus(bool),
     Blur,
+    /// Script around the frame gives it the keyboard.
+    Take,
     Go(Box<Target>),
 }
 
@@ -142,6 +144,8 @@ pub(crate) enum News {
     /// Something to be saved.
     Save(Save),
     Console(String),
+    /// What the user looks for. Only a far frame is asked.
+    Found(Found),
 }
 
 /// How a frame is.
@@ -186,6 +190,8 @@ struct Box_ {
     news: Vec<News>,
     bars: Vec<Bar>,
     players: Vec<PlayerControls>,
+    /// See [`Mailbox::found`].
+    found: [Vec<Rect>; 2],
     /// See [`Mailbox::places`].
     places: Vec<Place>,
     picture: Option<Picture>,
@@ -362,6 +368,11 @@ impl Mailbox {
     /// The controls of players in the frame, relative to it.
     pub fn players(&self) -> Vec<PlayerControls> {
         self.lock().players.clone()
+    }
+
+    /// What the user looks for: the matches in sight, and the one that he has gone to.
+    pub fn found(&self) -> [Vec<Rect>; 2] {
+        self.lock().found.clone()
     }
 
     /// Where the far frames in it are, relative to it, those in frames in it included.
@@ -591,6 +602,12 @@ impl Mailbox {
     pub fn set_bars(&self, bars: Vec<Bar>) {
         if self.lock().bars != bars {
             self.tell(|s| s.bars = bars);
+        }
+    }
+
+    pub fn set_found(&self, found: [Vec<Rect>; 2]) {
+        if self.lock().found != found {
+            self.tell(|s| s.found = found);
         }
     }
 

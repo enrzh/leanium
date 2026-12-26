@@ -5,7 +5,8 @@
 //! Text becomes pictures, the layout is as wide as the window, not as the
 //! sheet, and what frames show stays as on screen. A print style sheet of a
 //! `<link>` that has not arrived by then is missed. A tab that shows a PDF file gives
-//! that file.
+//! that file. A frame that another process shows stays white: this one must not have its
+//! pixels, so the browser would have to put the sheets together.
 
 use std::time::Instant;
 
@@ -74,7 +75,8 @@ impl PageSession<'_> {
                     break;
                 }
                 let mut list = layout.display_list(fonts, Rect::new(0.0, top, width, height));
-                self.nest_frames(&mut list);
+                // Nothing is there of frames in other processes, instead of a black box.
+                self.nest_frames_on_white(&mut list);
                 let px = |css: f32| (css * scale).ceil().clamp(1.0, 8192.0) as u32;
                 let picture = encode_png(&render(&list, images, fonts, px(width), px(height), scale, Color::WHITE).ok()?);
                 bytes = bytes.saturating_add(picture.len());

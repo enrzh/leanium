@@ -15,6 +15,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lean_dom::{Document, NodeId};
+use lean_ipc::far_frame::Screen as Said;
+use lean_ipc::frame_want::UNKNOWN;
 use lean_js::TopLayerKind;
 use lean_style::ElementState;
 
@@ -33,6 +35,20 @@ pub struct FullscreenAsk {
     pub number: u64,
     /// Who asks.
     pub name: FullscreenName,
+    /// The number by which the browser knows that document, in a page process.
+    pub by: Option<u32>,
+}
+
+impl FullscreenAsk {
+    /// For the document in a frame that another process has. The browser has the name.
+    pub(crate) fn far(number: u64) -> FullscreenAsk {
+        FullscreenAsk { number, name: FullscreenName::of(Vec::new()), by: None }
+    }
+}
+
+/// How [`Update::Fullscreen`] is told to the browser by a page process.
+pub fn told(ask: Option<&FullscreenAsk>) -> Said {
+    ask.map_or(Said::Left, |ask| Said::Ask(ask.number, ask.by.unwrap_or(UNKNOWN)))
 }
 
 /// Who fills the screen. Each is a host in ASCII, or a few words for a document
@@ -52,6 +68,13 @@ pub struct FullscreenName {
 }
 
 impl FullscreenName {
+    /// By the names of the document that asks and of all around it, the innermost first.
+    pub(crate) fn of(names: Vec<String>) -> FullscreenName {
+        let mut names = names.into_iter();
+        let asker = FullscreenName::new(names.next().unwrap_or_default());
+        names.fold(asker, FullscreenName::within)
+    }
+
     fn new(page: String) -> FullscreenName {
         FullscreenName { asker: page.clone(), page, frame: None }
     }
@@ -74,11 +97,34 @@ pub enum FullscreenAnswer {
     Left,
 }
 
+impl From<FullscreenAnswer> for Said {
+    fn from(answer: FullscreenAnswer) -> Said {
+        match answer {
+            FullscreenAnswer::Granted(number) => Said::Granted(number),
+            FullscreenAnswer::Refused(number) => Said::Refused(number),
+            FullscreenAnswer::Left => Said::Left,
+        }
+    }
+}
+
+impl FullscreenAnswer {
+    /// What the browser has said to a page process. A question is none.
+    pub fn of(said: Said) -> Option<FullscreenAnswer> {
+        Some(match said {
+            Said::Granted(number) => FullscreenAnswer::Granted(number),
+            Said::Refused(number) => FullscreenAnswer::Refused(number),
+            Said::Left => FullscreenAnswer::Left,
+            Said::Ask(..) => return None,
+        })
+    }
+}
+
 /// Who waits for the answer.
 #[derive(Clone, Debug)]
 struct Asked {
     number: u64,
     name: FullscreenName,
+    by: Option<u32>,
     node: NodeId,
     /// `node` is a frame, and the document in it with this number has asked.
     frame: Option<u64>,
@@ -221,7 +267,8 @@ impl PageSession<'_> {
         if let Some(node) = enter {
             let number = ASKS.fetch_add(1, Ordering::Relaxed);
             let name = FullscreenName::new(self.security.name());
-            self.ask_screen(Asked { number, name, node, frame: None });
+            let by = self.security.document_number();
+            self.ask_screen(Asked { number, name, by, node, frame: None });
         }
         self.settle_screen();
     }
@@ -234,7 +281,7 @@ impl PageSession<'_> {
     }
 
     fn ask_screen(&mut self, asked: Asked) {
-        let ask = FullscreenAsk { number: asked.number, name: asked.name.clone() };
+        let ask = FullscreenAsk { number: asked.number, name: asked.name.clone(), by: asked.by };
         let s = &mut self.view.borrow_mut().screen;
         s.asked = Some(asked);
         s.up = true;
@@ -309,7 +356,7 @@ impl PageSession<'_> {
             // Whatever comes of it, that is what it shows now.
             self.view.borrow_mut().screen.told = asked.as_ref().map(|a| a.name.clone());
         }
-        if let Some(Asked { number, name, node, frame }) = asked {
+        if let Some(Asked { number, name, node, frame, .. }) = asked {
             // Much may have happened since the question.
             let fills = granted && self.is_there(node, frame) && self.security.allows_fullscreen();
             if fills {
@@ -350,7 +397,7 @@ impl PageSession<'_> {
             let no = FullscreenAnswer::Refused(ask.number);
             return self.order(node, Order::Command(Command::Fullscreen(no)));
         }
-        self.ask_screen(Asked { number: ask.number, name: ask.name.within(self.security.name()), node, frame: Some(document) });
+        self.ask_screen(Asked { number: ask.number, name: ask.name.within(self.security.name()), by: ask.by, node, frame: Some(document) });
     }
 
     /// Another document in the frame than before fills the screen.
@@ -409,5 +456,7 @@ mod tests {
         ] {
             assert_eq!(named(chain), want, "{chain:?}");
         }
+        let all = FullscreenName::of(["c", "b", "b", "a"].map(String::from).into());
+        assert_eq!((all.page.as_str(), all.frame.as_deref(), all.asker.as_str()), ("a", Some("b"), "c"));
     }
 }

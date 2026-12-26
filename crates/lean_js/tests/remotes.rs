@@ -69,6 +69,7 @@ fn a_window_elsewhere() {
             ("try { w.x = 1 } catch (e) { e.name }", "SecurityError"),
             ("try { w.location.href } catch (e) { e.name }", "SecurityError"),
             ("w.location = '/1'; w.location.href = '/2'; w.location.replace('/3'); w.location = 'javascript:alert(1)'; open('/4', 'w') === w", "true"),
+            ("w.focus(); [document.activeElement === f, w.blur()].join()", "true,"),
             ("w.postMessage({ a: [1] }, 'https://b.example'); w.postMessage('own'); w.postMessage('any', '*'); 0", "0"),
         ],
     );

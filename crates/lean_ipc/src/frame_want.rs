@@ -28,7 +28,21 @@ pub const EMBEDDER: u32 = 1 << 31;
 pub const MAX_SANDBOXES: usize = 64;
 /// See [`MAX_SANDBOXES`].
 pub const MAX_SANDBOX: usize = 4096;
+/// Most origins that a frame lets fill the screen, and the longest of them. More are
+/// left out, so they may not.
+pub const MAX_LET: usize = 64;
+/// See [`MAX_LET`].
+pub const MAX_LET_ORIGIN: usize = 512;
 const MAX_URL: usize = 64 << 10;
+
+/// Which documents a frame lets fill the screen, by its `allow` and `allowfullscreen`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Lets {
+    /// Each.
+    pub all: bool,
+    /// Those of these origins.
+    pub origins: Vec<String>,
+}
 
 /// The frame that asks for a document. The one that it is in is named by the
 /// `Want`.
@@ -41,6 +55,8 @@ pub struct Framed {
     pub led_by: u32,
     /// By a form.
     pub form: bool,
+    /// Whom the frame lets fill the screen.
+    pub fullscreen: Lets,
 }
 
 /// A document for a frame. Its body, address and headers are those of the `Got`.
@@ -54,11 +70,26 @@ pub struct Shown {
     pub referrer: String,
 }
 
+impl Lets {
+    pub(crate) fn write(&self, to: &mut Writer) {
+        to.bool(self.all);
+        let origins: Vec<&String> = self.origins.iter().filter(|o| o.len() <= MAX_LET_ORIGIN).take(MAX_LET).collect();
+        to.list(&origins, |to, origin| to.text(origin));
+    }
+
+    pub(crate) fn read(from: &mut Reader<'_>) -> Result<Lets, Fault> {
+        let all = from.bool()?;
+        let origins = from.list(MAX_LET, "origins", |from| from.text(MAX_LET_ORIGIN, "origin").map(str::to_owned))?;
+        Ok(Lets { all, origins })
+    }
+}
+
 impl Framed {
     pub(crate) fn write(&self, to: &mut Writer) {
         to.list(&self.sandbox, |to, words| to.text(words));
         to.u32(self.led_by);
         to.bool(self.form);
+        self.fullscreen.write(to);
     }
 
     pub(crate) fn read(from: &mut Reader<'_>) -> Result<Framed, Fault> {
@@ -66,6 +97,7 @@ impl Framed {
             sandbox: from.list(MAX_SANDBOXES, "sandboxes", |from| from.text(MAX_SANDBOX, "sandbox").map(str::to_owned))?,
             led_by: from.u32()?,
             form: from.bool()?,
+            fullscreen: Lets::read(from)?,
         })
     }
 }
