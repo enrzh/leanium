@@ -1936,6 +1936,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
+name = "lean_decode"
+version = "0.0.1"
+dependencies = [
+ "lean_ipc",
+ "lean_sys",
+]
+
+[[package]]
 name = "lean_dom"
 version = "0.0.1"
 dependencies = [
@@ -1943,6 +1951,13 @@ dependencies = [
  "html5ever",
  "lean_sys",
  "memchr",
+]
+
+[[package]]
+name = "lean_ipc"
+version = "0.0.1"
+dependencies = [
+ "lean_sys",
 ]
 
 [[package]]
@@ -2037,6 +2052,7 @@ dependencies = [
  "image",
  "image-webp",
  "jpeg-decoder",
+ "lean_decode",
  "lean_mem",
  "lean_sys",
  "moxcms",
@@ -2044,6 +2060,7 @@ dependencies = [
  "png",
  "resvg",
  "skrifa",
+ "stacker",
  "svgtypes",
  "tiny-skia",
  "ttf2woff2",
@@ -2061,7 +2078,9 @@ version = "0.0.1"
 dependencies = [
  "base64 0.22.1",
  "encoding_rs",
+ "lean_decode",
  "lean_dom",
+ "lean_ipc",
  "lean_js",
  "lean_layout",
  "lean_mem",
@@ -2091,10 +2110,16 @@ dependencies = [
 name = "lean_sys"
 version = "0.0.1"
 dependencies = [
+ "block2 0.6.2",
  "libc",
  "libmimalloc-sys",
  "lz4_flex",
  "mimalloc",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-io-surface",
+ "objc2-quartz-core 0.3.2",
+ "raw-window-handle",
 ]
 
 [[package]]
@@ -2102,6 +2127,7 @@ name = "lean_window"
 version = "0.0.1"
 dependencies = [
  "lean_dom",
+ "lean_ipc",
  "lean_layout",
  "lean_mem",
  "lean_net",
@@ -2647,6 +2673,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "180788110936d59bab6bd83b6060ffdfffb3b922ba1396b312ae795e1de9d81d"
 dependencies = [
  "bitflags 2.13.2",
+ "libc",
  "objc2 0.6.5",
  "objc2-core-foundation",
 ]
@@ -4207,8 +4234,6 @@ dependencies = [
 [[package]]
 name = "tiny-skia-path"
 version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "edca365c3faccca67d06593c5980fa6c57687de727a03131735bb85f01fdeeb9"
 dependencies = [
  "arrayref",
  "bytemuck",
