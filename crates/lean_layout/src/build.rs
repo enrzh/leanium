@@ -2886,6 +2886,8 @@ const SQUARE: u8 = 12;
 /// For what is nested too deep, see `plain`.
 const PLAIN: u8 = 13;
 const PLAIN_INLINE: u8 = 14;
+/// No variant: the entry of a style that is one of these two, see `is_plain`.
+const IS_PLAIN: u8 = 15;
 /// The style itself, see `turn::map_style`; plus 8 times the space around it
 /// and the number of its mode.
 const MAPPED: u8 = 16;
@@ -3357,7 +3359,7 @@ fn plain(of: &ComputedStyle, display: Display) -> ComputedStyle {
 
 /// Whether a style is one of those.
 pub fn is_plain(derived: &Derived, style: u32) -> bool {
-    derived.iter().any(|(k, v)| *v == style && matches!(k.1, PLAIN | PLAIN_INLINE))
+    derived.contains_key(&(style, IS_PLAIN))
 }
 
 /// The style of an anonymous box, or of placeholder text.
@@ -3386,6 +3388,10 @@ pub fn derive(
     if let Some(st) = special {
         let i = push_style(styles, Rc::new(st));
         derived.insert((style, variant), i);
+        if matches!(variant, PLAIN | PLAIN_INLINE) {
+            // Who looks for a style in the values finds none there.
+            derived.insert((i, IS_PLAIN), u32::MAX);
+        }
         return i;
     }
     let inside = Turn::inside(parent);

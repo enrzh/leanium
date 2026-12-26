@@ -1589,6 +1589,13 @@ fn deep_elements_have_boxes() {
         let list = out.display_list(&fonts(), Rect::new(0.0, 0.0, 800.0, 600.0));
         let own = |c: &lean_paint::Command| matches!(c, lean_paint::Command::FillRect(_, c) if (c.r, c.g, c.b) == (1, 2, 3));
         assert!(list.commands().iter().any(own), "{kind}");
+        // And it is known which styles are those of such blocks.
+        let plain: Vec<bool> = out.derived.iter().filter(|(_, v)| **v != u32::MAX).map(|(k, v)| {
+            let is = crate::build::is_plain(&out.derived, *v);
+            assert_eq!(is, matches!(k.1, 13 | 14), "{kind}: {k:?}");
+            is
+        }).collect();
+        assert!(plain.contains(&true), "{kind}");
     }
 }
 
