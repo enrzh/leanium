@@ -5,6 +5,7 @@ use lean_ipc::devices::{asked, question, DecoderAct, DecoderNews, Refusal, Speak
 use lean_ipc::favor::{Ask, Deed, Favor, List, Marks, Picked, PlayerMark, Post, Question, Reply, Saved, ScrollMark};
 use lean_ipc::frame_want::{Framed, Lets, Shown, MAX_LET, MAX_LET_ORIGIN, MAX_SANDBOXES, UNKNOWN};
 use lean_ipc::media;
+use lean_ipc::rest::{self, Field, Hold, State};
 use lean_ipc::secret::{Secret, MAX_PASSWORD};
 use lean_ipc::socket::{SocketAct, SocketNews, MAX_PART};
 use lean_ipc::still::{Down, Laid, Open, Up, Window};
@@ -33,6 +34,7 @@ fn messages_arrive_as_sent() {
         dark: false,
         notifications: 1,
         images: true,
+        freeze_after: 30_000,
         length: 3,
     }));
     there_and_back(Down::Data(vec![1, 2, 3]));
@@ -362,4 +364,41 @@ fn passwords_arrive_and_are_never_printed() {
         frames.push(&bytes, &mut Vec::new());
         assert!(frames.next::<Up>().is_err());
     }
+}
+
+fn field(state: State) -> Field {
+    Field { index: 3, name: ["input".into(), "text".into(), String::new(), "i".into()], state }
+}
+
+#[test]
+fn a_page_at_rest() {
+    let fields = vec![field(State::Text("t".into())), field(State::Checked(true)), field(State::Chosen(vec![0, 7]))];
+    assert!(rest::fits(&fields));
+    for order in [rest::Order::Freeze { force: true }, rest::Order::Part, rest::Order::Relieve { critical: false }, rest::Order::Fill(fields.clone())] {
+        there_and_back(Down::Rest(order));
+    }
+    there_and_back(Up::Rest(rest::Reply::Frozen(true)));
+    for hold in [None, Some(Hold::Fetching), Some(Hold::Leaving), Some(Hold::Edited), Some(Hold::Playing)] {
+        there_and_back(Up::Rest(rest::Reply::Parting { hold, fields: fields.clone() }));
+    }
+    // An unknown reason, after the head of 16 bytes and the kind of answer.
+    let parting = Up::Rest(rest::Reply::Parting { hold: None, fields: Vec::new() });
+    assert!(hostile(&parting, |bytes| bytes[17] = 5).is_err());
+    // More fields than there are bytes.
+    assert!(hostile(&parting, |bytes| bytes[18] = 200).is_err());
+}
+
+#[test]
+fn what_a_page_keeps_has_a_limit() {
+    let long = field(State::Text("x".repeat(rest::MAX_TEXT + 1)));
+    assert!(!rest::fits(&[long]));
+    assert!(!rest::fits(&vec![field(State::Checked(true)); rest::MAX_FIELDS + 1]));
+    // What fits is sent, however much it is.
+    let mut most = Vec::new();
+    while rest::fits(&most) {
+        most.push(field(State::Text("x".repeat(rest::MAX_TEXT))));
+    }
+    most.pop();
+    assert!(!most.is_empty());
+    there_and_back(Up::Rest(rest::Reply::Parting { hold: None, fields: most }));
 }

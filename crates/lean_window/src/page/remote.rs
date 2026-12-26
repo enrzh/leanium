@@ -12,7 +12,7 @@
 //! WebSockets, decoders and loudspeakers are in `help`.
 //!
 //! What a page in a process of its own does not do yet: boxes that are fixed or
-//! stick, answers that arrive in parts, freezing and memory figures. What fills the
+//! stick, and answers that arrive in parts. What fills the
 //! screen is one of these boxes, so the page is scrolled to its top meanwhile.
 //! Boxes that scroll have their rows painted again for each step, as there are no
 //! layers here. Their scrollbars and the controls of players come with the marks
@@ -53,13 +53,13 @@
 //! | find, print            | the same                                    |
 //! | full screen            | see `remote/far/screen.rs`                  |
 //! | `FindLink`             | asked of the page process, once at a time   |
-//! | `Part`                 | nothing to lose                             |
-//! | `Freeze`               | refused                                     |
-//! | `Relieve`              | dropped                                     |
+//! | `Part`, `Freeze`       | asked of the page process, see `remote/rest.rs` |
+//! | `Relieve`              | passed on                                   |
 //! | `Crash`                | ends the browser, as for a local page       |
 //! | rows that are wanted   | painted in the page process                 |
 //!
-//! Sent to the window: `Loaded`, `Layout`, `Parting`, `Frozen`, `LinkRect`. A
+//! Sent to the window: `Loaded`, `Layout`, `Parting`, `Frozen`, `Memory` (what the
+//! system says of its processes, not what they say themselves), `LinkRect`. A
 //! file to save is taken care of before this.
 //!
 //! Nothing that the other process sends is believed beyond its size. What it
@@ -100,6 +100,7 @@ mod far;
 mod inlet;
 mod menu;
 mod order;
+mod rest;
 
 /// The program, next to this one.
 const PROGRAM: &str = "leanium-page";
@@ -208,7 +209,7 @@ fn relay(mut from: impl Read, mut to: impl Write) {
 
 struct Process {
     /// Killed when this is dropped.
-    _helper: Helper,
+    helper: Helper,
     port: Port,
     /// How long [`Process::send`] waits for it to read.
     patience: Duration,
@@ -269,7 +270,7 @@ impl Process {
         // What it starts works for this page.
         thread.spawn(lean_sys::same_job(move || read(from, to, theirs, help))).map_err(told)?;
         Ok(Process {
-            _helper: helper,
+            helper,
             port,
             patience: GREETING,
             from: queue,
@@ -549,6 +550,8 @@ struct Remote<'a> {
     /// The rows of the scene that show some of these, as the page has painted them:
     /// seen through where the frame is.
     raw: BTreeMap<u32, Vec<u8>>,
+    /// What is done while nobody looks at it.
+    rest: rest::Rest,
 }
 
 /// The size of everything, cut to what is kept in memory.
@@ -619,8 +622,13 @@ impl Remote<'_> {
         self.raw.clear();
         let [_, r, g, b] = laid.background.to_be_bytes();
         self.far.ground = [r, g, b];
-        for row in view_rows(viewport, self.scroll.1) {
-            self.record(&scene, row)?;
+        if self.rest.is_seen() {
+            for row in view_rows(viewport, self.scroll.1) {
+                self.record(&scene, row)?;
+            }
+        } else {
+            // The first one, or it was sent before the page process knew.
+            scene.clear();
         }
         self.scene = scene;
         self.layout = next_id();
@@ -651,6 +659,7 @@ impl Remote<'_> {
 
     /// Takes in what the page process says.
     fn hear(&mut self, about: u64, message: Up, post: &Post) -> Result<(), String> {
+        self.rest.changed();
         match message {
             Up::Laid(laid) => {
                 self.process.order.begin();
@@ -690,6 +699,7 @@ impl Remote<'_> {
             }
             Up::Far(Word::Screen(said)) if about == 0 => self.far.screen(None, said, &mut self.pressed),
             Up::Far(word) => self.far.from_page(about, word),
+            Up::Rest(reply) => self.rested(reply, post),
             Up::Link(area) => {
                 if std::mem::take(&mut self.seeks_link) {
                     let content = self.scene.geometry();
@@ -873,6 +883,8 @@ pub(super) fn show(
     arrived: Arrived,
     to: &Navigation,
     viewport: Viewport,
+    visible: bool,
+    forms: Vec<FormValue>,
     mailbox: &Arc<Mailbox>,
     cancel: &Cancel,
     dialogs: &Dialogs,
@@ -907,6 +919,7 @@ pub(super) fn show(
         dark: shared.dark.load(Ordering::Acquire),
         notifications,
         images: shared.session.load.load_images,
+        freeze_after: u32::try_from(shared.session.freeze_after.as_millis()).unwrap_or(u32::MAX),
         length,
     }))?;
     for piece in whole.bytes.chunks(MAX_DATA) {
@@ -939,18 +952,25 @@ pub(super) fn show(
         refreshes: to.refreshes,
         far,
         raw: BTreeMap::new(),
+        rest: rest::Rest::new(visible),
     };
     let laid = remote.process.laid()?;
     let event = remote.show_layout(&laid, started.elapsed())?;
     post.send(PageEvent::Loaded);
     post.send(event);
     remote.process.shown()?;
+    remote.fill(&to.url, forms)?;
+    if !visible {
+        // A page process begins as one that is seen.
+        remote.pass(0, &Command::Visible(false))?;
+    }
 
     // After a fault the process is gone and what is on screen stays.
     let mut remote = Some(remote);
     let fail = |remote: &mut Option<Remote<'_>>, why: String| {
         if let Some(gone) = remote.take().filter(|_| !mailbox.lock().quit) {
             eprintln!("leanium-window: the process of page {} is given up: {why}", gone.id);
+            post.send(PageEvent::Memory(PageMemory::default()));
         }
     };
     loop {
@@ -981,6 +1001,7 @@ pub(super) fn show(
             r.send_saved(post);
         }
         let waits = remote.as_ref().and_then(|r| r.far.waits());
+        let report = remote.as_mut().and_then(|r| r.report(post));
         let (request, rows, ahead) = {
             let mut s = mailbox.lock();
             if s.quit {
@@ -1000,8 +1021,8 @@ pub(super) fn show(
             let has_next = if held.is_some() { ahead.is_some() } else { !s.requests.is_empty() };
             if !has_next && s.wanted.1.is_empty() && !s.news {
                 s.quiet = remote.as_ref().is_none_or(|r| r.quiet());
-                s = match held {
-                    Some(until) => mailbox.wake.wait_timeout(s, until - now).unwrap_or_else(|e| e.into_inner()).0,
+                s = match held.into_iter().chain(report).min() {
+                    Some(until) => mailbox.wake.wait_timeout(s, until.saturating_duration_since(now)).unwrap_or_else(|e| e.into_inner()).0,
                     None => mailbox.wake.wait(s).unwrap_or_else(|e| e.into_inner()),
                 };
                 s.quiet = false;
@@ -1038,13 +1059,20 @@ pub(super) fn show(
                         post.send(PageEvent::Update(number, Update::Leave(true)));
                     }
                     if let Some(r) = remote.as_mut() {
+                        if let Command::Visible(on) = &command {
+                            r.look(*on, post);
+                        }
                         match r.pass(number, &command) {
                             Ok(sent) => passed = sent,
                             Err(why) => fail(&mut remote, why),
                         }
                     }
                 }
-                Request::Relieve(_) => {}
+                Request::Relieve(pressure) => {
+                    if let Some(Err(why)) = remote.as_mut().map(|r| r.relieve(pressure)) {
+                        fail(&mut remote, why);
+                    }
+                }
                 Request::FindLink(text) => {
                     match remote.as_mut().map(|r| r.find_link(number, text)) {
                         Some(Ok(())) => passed = true,
@@ -1055,8 +1083,17 @@ pub(super) fn show(
                         post.send(PageEvent::LinkRect(None));
                     }
                 }
-                Request::Part => post.send(PageEvent::Parting(None, Vec::new())),
-                Request::Freeze(_) => post.send(PageEvent::Frozen(false)),
+                // Of a page whose process is gone nothing goes on, and nothing is lost.
+                Request::Part => match remote.as_mut().map(Remote::part) {
+                    Some(Ok(())) => {}
+                    Some(Err(why)) => fail(&mut remote, why),
+                    None => post.send(PageEvent::Parting(None, Vec::new())),
+                },
+                Request::Freeze(force) => match remote.as_ref().map(|r| r.freeze(force)) {
+                    Some(Ok(())) => {}
+                    Some(Err(why)) => fail(&mut remote, why),
+                    None => post.send(PageEvent::Frozen(true)),
+                },
                 Request::Crash => std::process::abort(),
             }
             // What was passed on is done when the page process says so.

@@ -27,7 +27,7 @@ use crate::history::{Entry, History};
 use crate::hosts;
 use crate::input::{Key, Mods};
 use crate::keep::{Keeper, Recovery};
-use crate::lifecycle::{Holding, Picture, Rest, Return, TabState, HELD, STEP, SWEEP, SWEEPS, TEND, TEND_TOLD};
+use crate::lifecycle::{Holding, Picture, Rest, Return, TabState, FEW, HELD, SOONER, STEP, SWEEP, SWEEPS, TEND, TEND_TOLD};
 use crate::moving::{Moving, Sight};
 use crate::page::{only_last_navigations, PageId, Inbox, LayoutInfo, PageEvent, PageHandle, PageMemory, Shared, Waker};
 use crate::raster::{self, Job, Raster};
@@ -1299,6 +1299,12 @@ impl Browser {
         self.shared.raster.usage()
     }
 
+    /// How many pages are in processes of their own, and what these hold.
+    pub fn page_processes(&self) -> (usize, usize) {
+        let all = self.tabs.iter().map(|t| t.memory.processes).filter(|bytes| *bytes > 0);
+        all.fold((0, 0), |(count, sum), bytes| (count + 1, sum.saturating_add(bytes)))
+    }
+
     /// Memory of each tab.
     pub fn tab_memory(&self) -> Vec<TabMemory> {
         self.tabs
@@ -2141,13 +2147,15 @@ impl Browser {
         // Nobody tells of a budget that is used up.
         let told = self.watch.is_some() && self.options.memory_budget.is_none();
         self.tend_at = now + if told { TEND_TOLD.min(self.options.discard_after.max(TEND)) } else { TEND };
-        let old = |t: &Tab| t.used.is_some_and(|u| now.saturating_duration_since(u) >= self.options.discard_after);
+        let (count, others) = self.page_processes();
+        let after = if count > FEW { SOONER.min(self.options.discard_after) } else { self.options.discard_after };
+        let old = |t: &Tab| t.used.is_some_and(|u| now.saturating_duration_since(u) >= after);
         for (i, t) in self.tabs.iter_mut().enumerate() {
             if i != self.active && t.frozen && t.is_spare(now) && old(t) {
                 discard(t, now);
             }
         }
-        let level = self.pressure.poll();
+        let level = self.pressure.poll_with(others as u64);
         if level == PressureLevel::None {
             self.trimmed = false;
         } else if self.relieve(level, now) {
@@ -3969,6 +3977,9 @@ impl Browser {
             format!("{} raster threads, {:.1} MB of images", self.raster_usage().0, mb(self.raster_usage().1)),
             format!("HTTP cache {:.1} MB", mb(self.shared.client.memory_usage())),
         ];
+        if let (count @ 1.., bytes) = self.page_processes() {
+            out.push(format!("{count} page processes {:.1} MB", mb(bytes)));
+        }
         for (i, t) in self.tab_memory().into_iter().enumerate() {
             let title: String = t.title.chars().take(28).collect();
             let mark = if i == self.active { "*" } else { " " };

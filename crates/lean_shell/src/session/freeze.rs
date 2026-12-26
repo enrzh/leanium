@@ -13,6 +13,7 @@
 //! frames do, stays as it is: a collection of one looks at all.
 
 use lean_dom::{atoms as a, Document, NodeId};
+use lean_ipc::rest;
 use lean_sys::FrozenArenas;
 
 use super::forms::{self, TextKind};
@@ -49,6 +50,52 @@ enum ControlState {
     Checked(bool),
     /// The selected ones of its options.
     Chosen(Vec<usize>),
+}
+
+/// On its way between a page in a process of its own and the browser.
+impl From<FormValue> for rest::Field {
+    fn from(v: FormValue) -> rest::Field {
+        let number = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        let state = match v.state {
+            ControlState::Text(text) => rest::State::Text(text),
+            ControlState::Checked(on) => rest::State::Checked(on),
+            ControlState::Chosen(which) => rest::State::Chosen(which.into_iter().map(number).collect()),
+        };
+        rest::Field { index: number(v.index), name: v.name, state }
+    }
+}
+
+impl From<rest::Field> for FormValue {
+    fn from(f: rest::Field) -> FormValue {
+        let state = match f.state {
+            rest::State::Text(text) => ControlState::Text(text),
+            rest::State::Checked(on) => ControlState::Checked(on),
+            rest::State::Chosen(which) => ControlState::Chosen(which.into_iter().map(|n| n as usize).collect()),
+        };
+        FormValue { index: f.index as usize, name: f.name, state }
+    }
+}
+
+impl From<Hold> for rest::Hold {
+    fn from(hold: Hold) -> rest::Hold {
+        match hold {
+            Hold::Fetching => rest::Hold::Fetching,
+            Hold::Leaving => rest::Hold::Leaving,
+            Hold::Edited => rest::Hold::Edited,
+            Hold::Playing => rest::Hold::Playing,
+        }
+    }
+}
+
+impl From<rest::Hold> for Hold {
+    fn from(hold: rest::Hold) -> Hold {
+        match hold {
+            rest::Hold::Fetching => Hold::Fetching,
+            rest::Hold::Leaving => Hold::Leaving,
+            rest::Hold::Edited => Hold::Edited,
+            rest::Hold::Playing => Hold::Playing,
+        }
+    }
 }
 
 /// What a frozen page has put aside.

@@ -21,6 +21,7 @@
 //! - [`want`]: what a page without a network asks the browser for.
 //! - [`socket`]: its WebSockets.
 //! - [`frame_want`]: the documents of its frames.
+//! - [`rest`]: a page that nobody looks at stops, and what is kept of it.
 //! - [`devices`]: its decoders and loudspeakers.
 //! - [`media`]: files and pictures for the decoders of the system.
 //! - [`helper`]: starts and ends the process.
@@ -44,6 +45,7 @@ pub mod frame_want;
 pub mod helper;
 pub mod link;
 pub mod media;
+pub mod rest;
 pub mod scene;
 pub mod secret;
 pub mod socket;

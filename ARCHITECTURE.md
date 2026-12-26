@@ -155,8 +155,8 @@ anything (`lean_sys::fence`). What they send is checked and bounded by `lean_ipc
   controls of players go to the window as marks (`lean_ipc::favor::Marks`). What
   does not work there yet: frames of another site inside of a frame of the same one
   (they stay empty), and in those of another site printing; in any
-  page process fixed and sticky boxes, answers in parts, freezing
-  and memory figures. The list is at the top of `remote.rs`. *Merged with wave38
+  page process fixed and sticky boxes, and answers in parts. The list is at the top
+  of `remote.rs`. *Merged with wave38
   and wave39, not built yet; nor is wave40.*
 - `leanium-decode` (`lean_decode`): AVIF, sound and H.264. Each film and each sound
   has a process of its own; pictures share one only within one site on pages
@@ -179,6 +179,10 @@ anything (`lean_sys::fence`). What they send is checked and bounded by `lean_ipc
 Hidden becomes frozen after `--freeze-after` (default 30 s) and discarded after
 `--discard-after` (default 3600 s). Pages that load, play something, or hold
 typed text are not frozen or discarded.
+A page in a process of its own goes the same way (`page/remote/rest.rs`, `resting.rs`,
+`lean_ipc::rest`): its process is told to freeze, and ended when the tab is discarded.
+What such processes hold is read from the system and counts for `--memory-budget`; with
+more than three of them a frozen tab is discarded after ten minutes. *Not built yet.*
 Pressure: `lean_sys::OsPressure` reads the OS signal (macOS memorystatus, Linux
 pressure information) and the footprint; `--memory-budget MB` adds a limit.
 `lean_shell::relieve` then trims, in order: network (idle connections, DNS,

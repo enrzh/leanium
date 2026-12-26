@@ -402,6 +402,11 @@ impl Far {
         }
     }
 
+    /// What the processes of its frames hold.
+    pub(super) fn bytes(&self) -> usize {
+        self.sites.iter().filter_map(|s| s.process.as_ref()).map(Process::bytes).fold(0, usize::saturating_add)
+    }
+
     // ----- saying -----
 
     fn site(&self, number: Option<u32>) -> Option<&Site> {

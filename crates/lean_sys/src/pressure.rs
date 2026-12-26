@@ -95,6 +95,12 @@ impl OsPressure {
 
     /// The level now: the higher of the system's signal and the footprint's.
     pub fn poll(&mut self) -> PressureLevel {
+        self.poll_with(0)
+    }
+
+    /// The same where other processes work for this one: `others` is what they hold, and
+    /// counts as if this one held it.
+    pub fn poll_with(&mut self, others: u64) -> PressureLevel {
         let due = self
             .read_at
             .is_none_or(|t| t.elapsed() >= self.config.min_interval);
@@ -108,7 +114,7 @@ impl OsPressure {
             return self.system;
         }
         let m = crate::memory();
-        let bytes = m.footprint_bytes.unwrap_or(m.resident_bytes);
+        let bytes = m.footprint_bytes.unwrap_or(m.resident_bytes).saturating_add(others);
         self.footprint_level = footprint_level(&self.config, bytes, self.footprint_level);
         self.system.max(self.footprint_level)
     }

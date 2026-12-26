@@ -496,7 +496,7 @@ fn run(
     // A page that script has made goes where that of its maker would.
     let address = if to.url.starts_with("blob:") { arrived.judge().url().to_owned() } else { to.url.clone() };
     if shared.page_processes && !failed && remote::wants(&address) {
-        match remote::show(shared, arrived, to, viewport, mailbox, cancel, dialogs, &post, fonts) {
+        match remote::show(shared, arrived, to, viewport, visible, forms.clone(), mailbox, cancel, dialogs, &post, fonts) {
             Ok(()) => return,
             Err(why) => {
                 // Never in this process instead. The page that says so is the

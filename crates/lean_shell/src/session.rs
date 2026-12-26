@@ -551,13 +551,16 @@ pub struct SessionMemory {
     /// The processes that decode its pictures, sounds and films, and those of
     /// its frames. A document in a frame leaves them to the page.
     pub decoders: usize,
+    /// The processes that show the page and its frames, all that they hold. Only the
+    /// browser knows that; the rest is 0 then.
+    pub processes: usize,
 }
 
 impl SessionMemory {
     /// All of it.
     pub fn total(&self) -> usize {
         let images = self.images_encoded + self.images_decoded + self.canvases;
-        self.dom + self.styles + self.layout + images + self.fonts + self.script + self.frames + self.decoders
+        self.dom + self.styles + self.layout + images + self.fonts + self.script + self.frames + self.decoders + self.processes
     }
 }
 
@@ -2224,6 +2227,7 @@ impl<'a> PageSession<'a> {
                 m.registered_font_bytes + m.glyph_cache_bytes + m.lookup_bytes
             }),
             script,
+            processes: 0,
         }
     }
 

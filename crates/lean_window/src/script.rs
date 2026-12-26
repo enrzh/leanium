@@ -655,6 +655,7 @@ impl Runner {
                 .uint("script", t.page.script as u64)
                 .uint("frames", t.page.frames as u64)
                 .uint("decoders", t.page.decoders as u64)
+                .uint("processes", t.page.processes as u64)
                 .uint("tiles", t.tiles as u64);
             let usage = t.account.usage();
             let kinds = usage.largest().into_iter().fold(JsonObject::new(), |o, (kind, bytes)| o.uint(kind.name(), bytes));
@@ -697,6 +698,7 @@ impl Runner {
                 "peak_footprint_mb",
                 mb(lean_sys::peak_footprint_bytes().unwrap_or(0)),
             )
+            .float("page_processes_mb", mb(b.page_processes().1 as u64))
             .uint("tile_bytes", tile_bytes as u64)
             .uint("tile_budget", tile_budget as u64)
             .uint("tiles", tiles as u64)

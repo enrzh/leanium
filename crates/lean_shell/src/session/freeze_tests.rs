@@ -274,6 +274,10 @@ fn forms_are_filled_in_again() {
             kept.push(FormValue { index, name: [tag, kind, "", id].map(str::to_owned), state });
         }
     });
+    // The same after a way through the browser.
+    let fields: Vec<lean_ipc::rest::Field> = kept.iter().cloned().map(Into::into).collect();
+    assert!(lean_ipc::rest::fits(&fields));
+    assert_eq!(fields.into_iter().map(FormValue::from).collect::<Vec<_>>(), kept);
     // Another control in front does not confuse it.
     let moved = page("").replacen("<input", "<input name=new><input", 1);
     for (html, want) in [(page(""), "abc||false|3|xy z|u"), (moved, "|abc||false|3|xy z|u")] {

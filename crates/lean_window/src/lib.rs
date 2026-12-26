@@ -51,6 +51,7 @@ pub mod pages;
 mod permissions;
 pub mod raster;
 pub mod recover;
+pub mod resting;
 pub mod scene;
 pub mod script;
 pub mod sealed;

@@ -22,6 +22,7 @@ use crate::far_frame::Word;
 use crate::favor::{area_in, area_out, Area, Deed, Favor, Question, Reply, Saved, MAX_READ};
 use crate::frame::{Message, Rule};
 use crate::media;
+use crate::rest;
 use crate::scene::News;
 use crate::socket::{SocketAct, SocketNews};
 use crate::want::{Got, Meta, Want, MAX_GOT, MAX_META, MAX_PIECE, MAX_REASON, MAX_WANT};
@@ -29,7 +30,7 @@ use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 21;
+pub const BUILD: u64 = 22;
 /// Longest piece of a document.
 pub const MAX_DATA: usize = 64 << 10;
 /// Longest document.
@@ -73,6 +74,7 @@ const META: u16 = FIRST_OWN + 56;
 // Both ways the same.
 const FAR: u16 = FIRST_OWN + 57;
 const FAR_BULK: u16 = FIRST_OWN + 58;
+const REST: u16 = FIRST_OWN + 60;
 
 // What the browser does for a page aside from showing it, both ways the same:
 // 64 to 95, and from 96 the numbers of `media` as they are.
@@ -140,6 +142,8 @@ pub struct Open {
     pub notifications: u8,
     /// Pictures are loaded.
     pub images: bool,
+    /// Milliseconds after which the page stops when nobody looks at it.
+    pub freeze_after: u32,
     /// Bytes that follow in [`Down::Data`].
     pub length: u32,
 }
@@ -186,6 +190,8 @@ pub enum Down {
 
     /// Of a frame of another site; `about` is its number.
     Far(Word),
+    /// Nobody looks at the page, see [`crate::rest`].
+    Rest(rest::Order),
 }
 
 impl Message for Down {
@@ -209,6 +215,7 @@ impl Message for Down {
             Down::Decoded(news) => news.kind(),
             Down::Speaker(_) => SPEAKER,
             Down::Far(word) => if word.is_bulk() { FAR_BULK } else { FAR },
+            Down::Rest(_) => REST,
         }
     }
 
@@ -232,6 +239,7 @@ impl Message for Down {
                 to.bool(o.dark);
                 to.u8(o.notifications);
                 to.bool(o.images);
+                to.u32(o.freeze_after);
                 to.u32(o.length);
             }
             Down::Data(bytes) => to.bytes(bytes),
@@ -251,6 +259,7 @@ impl Message for Down {
             Down::Decoded(news) => news.write(to),
             Down::Speaker(news) => news.write(to),
             Down::Far(word) => word.write(to),
+            Down::Rest(order) => order.write(to),
         }
     }
 
@@ -275,6 +284,7 @@ impl Message for Down {
             SPEAKER => Some(Rule::bulk(SpeakerNews::MAX)),
             FAR => Some(Word::URGENT),
             FAR_BULK => Some(Word::BULK),
+            REST => Some(Rule::urgent(rest::MAX)),
             _ if MEDIA.contains(&kind) => media::News::rule(kind),
             _ => None,
         }
@@ -295,6 +305,7 @@ impl Message for Down {
                 dark: from.bool()?,
                 notifications: Some(from.u8()?).filter(|n| *n <= 2).ok_or(Fault::Value("notifications"))?,
                 images: from.bool()?,
+                freeze_after: from.u32()?,
                 length: from.u32()?,
             })),
             DATA => from.bytes(MAX_DATA, "document").map(|b| Down::Data(b.to_vec())),
@@ -314,6 +325,7 @@ impl Message for Down {
             SPEAKER => SpeakerNews::read(from).map(Down::Speaker),
             FAR => Word::read(from).map(Down::Far),
             FAR_BULK => Word::read_bulk(from).map(Down::Far),
+            REST => rest::Order::read(from).map(Down::Rest),
             _ if MEDIA.contains(&kind) => media::News::read(kind, from).map(Down::Decoded),
             _ => Err(Fault::Kind(kind)),
         }
@@ -374,6 +386,8 @@ pub enum Up {
 
     /// Of a frame of another site; `about` is its number.
     Far(Word),
+    /// The page has stopped, or could go; see [`crate::rest`].
+    Rest(rest::Reply),
 }
 
 impl Message for Up {
@@ -394,6 +408,7 @@ impl Message for Up {
             Up::Decode(order) => order.kind(),
             Up::Speaker(_) => SPEAKER,
             Up::Far(word) => if word.is_bulk() { FAR_BULK } else { FAR },
+            Up::Rest(_) => REST,
         }
     }
 
@@ -426,6 +441,7 @@ impl Message for Up {
             Up::Decode(order) => order.write(to),
             Up::Speaker(act) => act.write(to),
             Up::Far(word) => word.write(to),
+            Up::Rest(reply) => reply.write(to),
             Up::Picture(news) => news.write(to),
         }
     }
@@ -447,6 +463,7 @@ impl Message for Up {
             SPEAKER => Some(Rule::bulk(SpeakerAct::MAX)),
             FAR => Some(Word::URGENT),
             FAR_BULK => Some(Word::BULK),
+            REST => Some(Rule::urgent(rest::MAX)),
             _ if MEDIA.contains(&kind) => media::Order::rule(kind),
             // Not a change: there are no looks here.
             65..=67 => News::rule(kind),
@@ -478,6 +495,7 @@ impl Message for Up {
             SPEAKER => SpeakerAct::read(from).map(Up::Speaker),
             FAR => Word::read(from).map(Up::Far),
             FAR_BULK => Word::read_bulk(from).map(Up::Far),
+            REST => rest::Reply::read(from).map(Up::Rest),
             _ if MEDIA.contains(&kind) => media::Order::read(kind, from).map(Up::Decode),
             65..=67 => News::read(kind, from).map(Up::Picture),
             _ => Err(Fault::Kind(kind)),

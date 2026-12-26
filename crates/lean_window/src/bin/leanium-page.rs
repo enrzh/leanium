@@ -34,6 +34,7 @@ use lean_shell::Viewport;
 use lean_window::far_page::{cover, Rooms};
 use lean_window::favors::{self, File, Outgoing, Reads};
 use lean_window::hand;
+use lean_window::resting::Resting;
 use lean_window::scene::{row_area, Geometry};
 use lean_window::tiles::TILE;
 
@@ -307,6 +308,7 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
     options.load.viewport = viewport(window);
     options.load.load_images = open.images;
     options.dark = open.dark;
+    options.freeze_after = Duration::from_millis(open.freeze_after.into());
     options.notifications = match open.notifications {
         1 => Permission::Ask,
         2 => Permission::Granted,
@@ -335,11 +337,14 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
     // nothing is painted before that is answered. One that a script opens while the
     // document is read comes before any picture, as in a page without a process.
     session.refresh();
+    let images = DecodedImages::new(IMAGES);
     let mut page = Page {
         session,
         port,
         window,
-        rasterizer: Rasterizer::new(GLYPHS, DecodedImages::new(IMAGES)),
+        rasterizer: Rasterizer::new(GLYPHS, images.clone()),
+        images,
+        resting: Resting::default(),
         laid: None,
         places: Vec::new(),
         marks: Marks::default(),
@@ -407,8 +412,12 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
                     Act::Visible(on) => *on,
                     _ => page.visible,
                 };
+                let hides = matches!(act, Act::Visible(false));
                 page.session.set_turn(number);
                 page.session.command(hand::command(act), Instant::now());
+                if hides {
+                    page.hide();
+                }
             }
             Some((number, Down::Deed(deed))) => {
                 page.command = number;
@@ -424,6 +433,13 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
                 let area = page.session.find_link(&text).map(|r| [r.x, r.y, r.width, r.height]);
                 send(port, number, Up::Link(area))?;
                 // It is done only now.
+                page.answered = None;
+            }
+            Some((_, Down::Rest(order))) => {
+                if let Some(reply) = page.resting.hear(&mut page.session, order) {
+                    send(port, 0, Up::Rest(reply))?;
+                }
+                // Its figures are looked at after this.
                 page.answered = None;
             }
             Some((_, Down::Open(_) | Down::Data(_))) => return Err("a second document".into()),
@@ -460,6 +476,9 @@ struct Page<'a, 'p> {
     port: &'a Port,
     window: Window,
     rasterizer: Rasterizer,
+    /// Those that it has decoded.
+    images: DecodedImages,
+    resting: Resting,
     /// The layout that was sent last.
     laid: Option<Laid>,
     /// Where frames were then that other processes show.
@@ -515,7 +534,7 @@ impl Page<'_, '_> {
     /// Sends a new layout if there is one, and whether the page is at rest. With
     /// `more` the layout waits, see [`is_brief`].
     fn tell(&mut self, more: bool) -> Result<(), String> {
-        if self.session.is_dirty() {
+        if self.session.is_dirty() && !self.session.is_frozen() {
             self.session.refresh();
         }
         if self.session.has_drawn() || self.session.has_framed() {
@@ -579,11 +598,25 @@ impl Page<'_, '_> {
                 let waits = self.session.pending(Duration::ZERO);
                 waits.tasks + waits.fetches + waits.resources == 0
             };
+        if quiet && self.resting.settle(&mut self.session) {
+            // Once, as there is nothing left to fill in.
+            return self.tell(more);
+        }
+        if let Some(reply) = self.resting.news(&self.session) {
+            send(self.port, 0, Up::Rest(reply))?;
+        }
         if self.answered != Some(quiet) {
             self.answered = Some(quiet);
             send(self.port, self.command, Up::Done { quiet })?;
         }
         Ok(())
+    }
+
+    /// Drops what is only there to paint. The page itself has done so.
+    fn hide(&self) {
+        self.rasterizer.purge();
+        self.images.trim(0);
+        lean_sys::release_free_memory();
     }
 
     /// Paints a row of tiles in one piece and sends it.
