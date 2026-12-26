@@ -17,7 +17,7 @@ use crate::databases::Databases;
 use crate::event_loop::Activity;
 use crate::ffi::{self, MovedStore};
 use crate::relay::Line;
-use crate::locks::{LockAnswer, LockBook, LockClient};
+use crate::locks::{Asked, LockAnswer, LockBook, LockClient};
 use crate::runtime::MemoryPressure;
 use crate::strings::js_str;
 use crate::workers::{Order, Report};
@@ -248,6 +248,8 @@ pub(crate) struct Family {
     pub sounds: Arc<AtomicUsize>,
     /// The same for files that are to be decoded.
     pub sound_files: Arc<AtomicUsize>,
+    /// Locks that are held or waited for, see `locks::Asked`.
+    pub locks: AtomicUsize,
 }
 
 impl Family {
@@ -616,7 +618,7 @@ pub(crate) struct Ports {
     pub family: Arc<Family>,
     pub group: Option<BroadcastGroup>,
     /// With the first word about a lock.
-    pub locks: Option<LockClient>,
+    pub locks: Option<(LockClient, Asked)>,
 }
 
 impl Ports {

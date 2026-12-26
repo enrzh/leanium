@@ -3,7 +3,7 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::fmt;
 use std::rc::Rc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -602,6 +602,8 @@ impl JsRuntime {
             sum.frames += queues.frames.len();
             sum.workers += workers.busy();
             sum.sockets += shared.sockets.borrow().len();
+            // All documents of a page have the same count.
+            sum.locks = sum.locks.max(shared.ports.borrow().family.locks.load(Ordering::Relaxed));
         }
         sum
     }

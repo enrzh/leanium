@@ -64,6 +64,9 @@ pub struct Pending {
     /// WebSockets, whether they are open yet or not. Something may come at any
     /// time, or never.
     pub sockets: usize,
+    /// Locks of `navigator.locks` that the page and its workers hold or wait
+    /// for. Other tabs may wait for them to be given back.
+    pub locks: usize,
 }
 
 impl Pending {
@@ -76,6 +79,7 @@ impl Pending {
             && self.timers == 0
             && self.workers == 0
             && self.sockets == 0
+            && self.locks == 0
     }
 }
 

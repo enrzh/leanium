@@ -184,6 +184,26 @@ fn typed_text_keeps_its_process() {
     assert_eq!(t.eval("i.value"), "a");
 }
 
+/// Others may wait for it.
+#[test]
+fn a_tab_that_holds_a_lock_goes_on() {
+    let at = serve();
+    let mut t = Bench::new(Duration::from_millis(200));
+    t.open(&format!("{at}/"), false);
+    t.eval("var free; navigator.locks.request('x', () => new Promise((ok) => free = ok)); setTimeout(() => free(), 3000); 0");
+    t.says("typeof free", "function");
+    t.open(&format!("{at}/other"), true);
+    // Both times after which others stop are over.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(1000) {
+        t.step();
+        assert_eq!(t.states(), ["hidden", "active"]);
+    }
+    t.eval("navigator.locks.request('x', () => { document.title = 'mine'; }); 0");
+    t.until("the lock", |b| b.title() == "mine");
+    t.until("the one behind stops", |b| b.tab_memory()[0].state == TabState::Frozen);
+}
+
 /// Also one that was never seen.
 #[test]
 fn a_tab_stops_by_itself() {

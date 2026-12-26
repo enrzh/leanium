@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::bindings::{throw_dom, Args, Ret, Scope};
 use crate::ffi;
-use crate::messages::{self, BroadcastLine, CastEar, Event, Mail};
+use crate::messages::{self, BroadcastLine, CastEar, Event, Family, Mail};
 use crate::strings::{js_str, to_text};
 
 /// Longest name of a lock.
@@ -479,6 +479,30 @@ impl Drop for LockClient {
     }
 }
 
+/// What it holds and waits for by its own account, which the page has together with its workers
+/// and frames: while there is something, others may wait for them.
+pub(crate) struct Asked(HashSet<u32>, Arc<Family>);
+
+impl Asked {
+    fn add(&mut self, id: u32) {
+        if self.0.insert(id) {
+            self.1.locks.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn remove(&mut self, id: u32) {
+        if self.0.remove(&id) {
+            self.1.locks.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        self.1.locks.fetch_sub(self.0.len(), Ordering::Relaxed);
+    }
+}
+
 /// `lockOrder(kind, number, flags, name)`: whether there will be an answer. A document
 /// without an origin of its own has no locks.
 pub(crate) fn order(scope: Scope, args: Args, mut rv: Ret) {
@@ -499,7 +523,7 @@ pub(crate) fn order(scope: Scope, args: Args, mut rv: Ret) {
         let Some(group) = &ports.group else { return };
         let to = Arc::downgrade(&shared.mail);
         let hear: LockEar = Box::new(move |answer| to.upgrade().map(|mail| mail.push(Mail::Lock(answer))).is_some());
-        ports.locks = match group.locks() {
+        let client = match group.locks() {
             (_, Some(line)) => {
                 let ear: CastEar = Box::new(move |bytes| {
                     hear(LockAnswer { bytes, listed: None });
@@ -509,8 +533,14 @@ pub(crate) fn order(scope: Scope, args: Args, mut rv: Ret) {
             // A page and its workers and frames have this in common for as long as they are there.
             (book, None) => Some(LockClient::Here(book.clone(), book.open(origin.key(), Arc::as_ptr(&ports.family) as u64, hear))),
         };
+        ports.locks = client.map(|client| (client, Asked(HashSet::new(), ports.family.clone())));
     }
-    let Some(client) = &ports.locks else { return rv.set_bool(false) };
+    let Some((client, asked)) = &mut ports.locks else { return rv.set_bool(false) };
+    match kind as u8 {
+        ASK => asked.add(id),
+        GIVE_BACK => asked.remove(id),
+        _ => {}
+    }
     let mut order = Vec::with_capacity(HEAD + name.len());
     order.push(kind as u8);
     order.extend_from_slice(&id.to_le_bytes());
@@ -526,9 +556,13 @@ pub(crate) fn deliver(scope: &mut v8::PinScope, mut answer: LockAnswer) {
     // Script may ask for the next one at once.
     drop(answer);
     let Some((&[kind, a, b, c, d], text)) = bytes.split_first_chunk::<5>() else { return };
+    let id = u32::from_le_bytes([a, b, c, d]);
+    if let Some((_, asked)) = ffi::shared(scope).ports.borrow_mut().locks.as_mut().filter(|_| matches!(kind, TAKEN | STOLEN | TOO_MANY)) {
+        asked.remove(id);
+    }
     let text = js_str(scope, &String::from_utf8_lossy(text));
     let kind = v8::Integer::new(scope, i32::from(kind));
-    messages::tell(scope, Event::Lock, u32::from_le_bytes([a, b, c, d]), &[kind.into(), text.into()]);
+    messages::tell(scope, Event::Lock, id, &[kind.into(), text.into()]);
 }
 
 #[cfg(test)]

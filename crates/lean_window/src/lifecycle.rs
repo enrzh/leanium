@@ -24,7 +24,8 @@
 //! to be left, or has text in a field that the user has typed is neither
 //! frozen nor discarded; see [`lean_shell::session::Hold`]. A page that is the
 //! answer to a form that was posted is never discarded, as it cannot be loaded
-//! again.
+//! again. One that holds or waits for a lock of `navigator.locks` is not frozen,
+//! as other tabs may wait for that, unless memory is very short.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;

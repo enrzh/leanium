@@ -902,15 +902,26 @@ fn locks_are_shared_by_pages_and_workers() {
     one.run("var got = [], free; var ask = (...a) => navigator.locks.request(...a).then((v) => got.push(v), (e) => got.push(e.name));
         ask('x', (lock) => { got.push(lock.name + lock.mode + (lock instanceof Lock)); return new Promise((ok) => free = ok); })");
     one.until("got.length === 1");
+    // Who has one must not stop.
+    let holds = |page: &Page| page.js.pending(Duration::ZERO).locks;
+    assert_eq!((holds(&one), holds(&two)), (1, 0));
+    assert!(!one.js.pending(Duration::ZERO).can_freeze());
     two.run("var got = []; var ask = (...a) => navigator.locks.request(...a).then((v) => got.push(v), (e) => got.push(e.name));
         ask('x', { ifAvailable: true }, (lock) => lock); ask('y', { mode: 'shared' }, async (lock) => lock.mode)");
     two.until("got.length === 2");
     assert_eq!(two.run("JSON.stringify(got)"), r#"[null,"shared"]"#);
+    assert_eq!(holds(&two), 0);
     // The worker waits until the page lets go, and its end frees the lock.
     two.worker("{}");
     two.run("got = []; navigator.locks.query().then((all) => got.push(all.held[0].name, all.held.length))");
     two.until("got.length === 2");
     assert_eq!(two.run("got.join() + seen.length"), "x,10");
+    // Its worker waits.
+    let start = Instant::now();
+    while holds(&two) != 1 {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        two.turn();
+    }
     one.run("free('done')");
     one.until("got.length === 2");
     two.until("seen.length === 1");

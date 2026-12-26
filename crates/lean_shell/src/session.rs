@@ -127,6 +127,8 @@ use view::{Images, LiveHost, View};
 /// Script tasks run for about this long before the page looks at its input
 /// and paints. A single task may take longer.
 const SLICE: Duration = Duration::from_millis(8);
+/// How often a hidden page is asked whether it still has a lock of `navigator.locks`.
+const LOCKED: Duration = Duration::from_secs(5);
 /// Threads that fetch for a page that is loaded.
 const IDLE_WORKERS: usize = 2;
 /// Parallel requests for images and fonts.
@@ -155,7 +157,7 @@ pub struct SessionOptions {
     pub hidden_interval: Duration,
     /// A page hidden for this long is frozen: no timers, no network. If it is
     /// in the middle of something ([`PageSession::can_freeze`]), after twice the
-    /// time.
+    /// time, and not at all while it holds a lock that other tabs may wait for.
     pub freeze_after: Duration,
     /// The first frame waits this long for images and fonts.
     pub image_patience: Duration,
@@ -2193,7 +2195,10 @@ impl<'a> PageSession<'a> {
         let (first, last) = (self.hidden_since + after, self.hidden_since + after * 2);
         match () {
             _ if now < first => first,
-            _ if now >= last || self.can_freeze() => now,
+            _ if self.can_freeze() => now,
+            // However long that takes: other tabs would stand still with this one.
+            _ if self.pending(Duration::ZERO).locks > 0 => now + LOCKED,
+            _ if now >= last => now,
             _ => last.min(now + Duration::from_secs(1)),
         }
     }
