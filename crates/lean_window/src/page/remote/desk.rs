@@ -338,7 +338,7 @@ impl Remote<'_> {
             }
             // A count of nothing also ends a search.
             Favor::Found { count, more, at } if self.finding || count == 0 => {
-                Update::Found(Found { count: count as usize, more, at: at.map(|at| at as usize) })
+                Update::Found(self.far.page_found(Found { count: count as usize, more, at: at.map(|at| at as usize) }))
             }
             Favor::Found { .. } => return Ok(None),
             // Answered where it arrives.

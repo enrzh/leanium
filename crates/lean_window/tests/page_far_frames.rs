@@ -9,7 +9,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use lean_window::input::{parse_key, Mods};
+use lean_window::input::{parse_key, Key, Mods};
 use lean_window::ui::HEIGHT;
 use lean_window::{Browser, Chooser, Options};
 
@@ -885,4 +885,45 @@ fn a_size_and_the_way_out_do_not_wait_for_keys() {
     // Nothing of it is typed there.
     t.key("e");
     assert_eq!(t.eval("document.body.textContent"), "");
+}
+
+/// Three times in the page, and twice in the frame far below.
+const SOUGHT: Pages = &[
+    ("/", "", "<title>-</title><p>Apple</p><p>apple pie</p><div style='height:3000px'></div>
+        <iframe src='FAR/words' width=300 height=100></iframe><p>apple</p><div style='height:1000px'></div><script>
+        onmessage = (e) => document.title = e.data</script>"),
+    ("/words", "", "<p>an apple</p><div style='height:500px'></div><p>and an apple</p><script>
+        onscroll = () => parent.postMessage('scrolled', '*')</script>"),
+];
+
+#[test]
+fn what_the_user_looks_for_is_found_in_far_frames() {
+    let mut t = Bench::open(SOUGHT);
+    let mods = Mods { meta: cfg!(target_os = "macos"), ctrl: !cfg!(target_os = "macos"), ..Mods::default() };
+    t.b.key(&Key::Text("f".into()), mods, Instant::now());
+    for c in "apple".chars() {
+        t.key(&c.to_string());
+    }
+    let finds = |t: &mut Bench, count: usize, at: Option<usize>| {
+        t.until(&format!("{count} at {at:?}"), |t| t.b.found().is_some_and(|f| (f.count, f.at) == (count, at)));
+    };
+    finds(&mut t, 5, None);
+    // First those in the page.
+    for at in 0..3 {
+        t.key("Enter");
+        finds(&mut t, 5, Some(at));
+    }
+    // Then the frame, which the page scrolls to and which scrolls itself.
+    t.key("Enter");
+    finds(&mut t, 5, Some(3));
+    t.until("the frame", |t| t.eval("const r = document.querySelector('iframe').getBoundingClientRect(); r.top < innerHeight && r.bottom > 0") == "true");
+    t.key("Enter");
+    finds(&mut t, 5, Some(4));
+    t.titled("scrolled");
+    // And around.
+    t.key("Enter");
+    finds(&mut t, 5, Some(0));
+    // The frame goes, and what is in it.
+    t.eval("document.querySelector('iframe').remove(); 0");
+    finds(&mut t, 3, Some(0));
 }

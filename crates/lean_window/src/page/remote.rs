@@ -37,7 +37,7 @@
 //! * show what the page has painted behind it: where its document paints nothing, there
 //!   is the color of the page;
 //! * send a form with files to another page;
-//! * be searched, or printed with the page;
+//! * be printed with the page;
 //! * lead other frames of the page than itself elsewhere;
 //! * find all of its history again: of each stay in another process there is the last
 //!   document, and the page's own buttons to go back do not go through frames.
@@ -774,7 +774,10 @@ impl Remote<'_> {
             Command::Leave => self.process.leaving = true,
             Command::Eval(_) => self.evals += 1,
             Command::Contains(_) => self.searches += 1,
-            Command::Find(words) => self.finding = !words.is_empty(),
+            Command::Find(words) => {
+                self.finding = !words.is_empty();
+                self.far.seek(words);
+            }
             _ => {}
         }
     }
@@ -790,6 +793,8 @@ impl Remote<'_> {
                 self.far.answer_screen(*answer);
                 return Ok(false);
             }
+            // It is in a far frame.
+            Command::FindNext { back } if self.far.seek_next(*back) => return Ok(false),
             // The page does not see what is typed into a frame of another site.
             other if self.far.takes(number, other) => return Ok(false),
             other => {

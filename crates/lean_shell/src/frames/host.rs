@@ -12,7 +12,7 @@ use lean_ipc::far_frame::{self as wire, Opened, Word};
 use lean_ipc::frame_want::{Shown, UNKNOWN};
 use lean_ipc::want::Got;
 use lean_net::Client;
-use lean_paint::{DisplayList, Point, RasterAssets};
+use lean_paint::{DisplayList, Point, RasterAssets, Rect};
 
 use super::child::{self, Around, Birth};
 use super::{Embedding, Group, Inline, Letter, Mailbox, News, Order, Seat, Step, Target, MAX_HEAP, MAX_IMAGES, TOP};
@@ -219,6 +219,7 @@ impl FarPage {
                 News::Open(to) => FarNews::Update(Update::Navigate { to, new_tab: true, replace: false }),
                 News::Files(ask, multiple) => FarNews::Update(Update::Files { ask, multiple }),
                 News::Save(what) => FarNews::Update(Update::Save(what)),
+                News::Found(found) => FarNews::Update(Update::Found(found)),
                 News::Fullscreen(_, ask) => FarNews::Word(Word::Screen(screen_told(ask.as_ref()))),
                 // The browser knows the names.
                 News::FullscreenName(_) | News::Console(_) => continue,
@@ -262,6 +263,12 @@ impl FarPage {
     /// The same for the controls of players.
     pub fn players(&self) -> Vec<PlayerControls> {
         self.mail.players()
+    }
+
+    /// Where matches of what the user looks for are, relative to it, and the one that he has
+    /// gone to.
+    pub fn found(&self) -> [Vec<Rect>; 2] {
+        self.mail.found()
     }
 
     /// Takes the picture that waits: the commands, and the point of them that is at

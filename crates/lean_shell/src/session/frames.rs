@@ -258,6 +258,8 @@ impl PageSession<'_> {
             News::Save(what) => self.updates.push(Update::Save(what)),
             // Not for a frame to say yet.
             News::Travel(_) => {}
+            // It was not asked.
+            News::Found(_) => {}
             News::Console(text) => self.updates.push(Update::Console(text)),
         }
     }

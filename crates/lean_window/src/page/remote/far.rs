@@ -43,6 +43,7 @@ use super::*;
 use crate::far_page::{ground, Under};
 
 mod favors;
+mod finds;
 mod input;
 mod keyboard;
 mod nest;
@@ -338,6 +339,7 @@ pub(super) struct Far {
     hovered: Option<u32>,
     list: Option<u32>,
     screens: screen::Screens,
+    finds: finds::Finds,
     /// The last look of the pointer that the page wanted.
     hover: Option<Update>,
     /// Clicks and movements of the wheel that the page was sent.
@@ -384,6 +386,7 @@ impl Far {
             hovered: None,
             list: None,
             screens: screen::Screens::default(),
+            finds: finds::Finds::default(),
             hover: None,
             recent: VecDeque::new(),
             downs: Vec::new(),
@@ -682,6 +685,7 @@ impl Far {
         for word in first.into_iter().chain(motion) {
             self.say_to(number, word);
         }
+        self.seek_in(number);
         let bytes = whole.bytes;
         let run = move || {
             let _carried = carried;
@@ -1012,6 +1016,7 @@ impl Remote<'_> {
     /// Looks after the far frames of the page.
     pub(super) fn attend(&mut self, post: &Post) {
         self.far.step();
+        self.far.follow_found((self.viewport.width, self.viewport.height));
         if !self.far.out.is_empty() {
             // The keyboard goes past the page, so its last number is too old.
             let about = self.process.mailbox.lock().done.max(self.passed);

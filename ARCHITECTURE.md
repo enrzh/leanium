@@ -154,7 +154,7 @@ anything (`lean_sys::fence`). What they send is checked and bounded by `lean_ipc
   loudspeakers and decoders with these frames. Scrollbars of boxes and the
   controls of players go to the window as marks (`lean_ipc::favor::Marks`). What
   does not work there yet: frames of another site inside of a frame of the same one
-  (they stay empty), and in those of another site find and print; in any
+  (they stay empty), and in those of another site printing; in any
   page process fixed and sticky boxes, answers in parts, freezing
   and memory figures. The list is at the top of `remote.rs`. *Merged with wave38
   and wave39, not built yet; nor is wave40.*

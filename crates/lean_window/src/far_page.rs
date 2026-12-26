@@ -19,12 +19,12 @@ use lean_ipc::favor::{Deed, Favor, Marks, Saved, MAX_SAVED};
 use lean_ipc::far_frame::{Near, Opened, State, Word, MAX_CHUNK, MAX_FRAMES, MAX_PIXELS, EVERY_FRAME};
 use lean_ipc::still::{Down, Up, Window, MAX_DOCUMENT};
 use lean_net::Client;
-use lean_paint::{Color, DeviceRect, DisplayList, Rasterizer};
+use lean_paint::{Color, DeviceRect, DisplayList, Rasterizer, Rect};
 use lean_shell::bars::Bar;
 use lean_shell::controls::PlayerControls;
 use lean_shell::dialogs::Dialogs;
 use lean_shell::far::{FarNews, FarPage, FarPicture};
-use lean_shell::session::{Overlay, SessionOptions, Update};
+use lean_shell::session::{Command, Overlay, SessionOptions, Update};
 
 use crate::favors::{self, File, Outgoing};
 use crate::hand;
@@ -125,6 +125,9 @@ struct Room {
     /// What was sent last of what is drawn over the frame.
     bars: Vec<Bar>,
     players: Vec<PlayerControls>,
+    found: [Vec<Rect>; 2],
+    /// What the user looks for, for a document that is still arriving.
+    sought: String,
 }
 
 /// All frames that this process shows, by the numbers that the browser gave them.
@@ -148,9 +151,12 @@ impl Rooms {
 
     /// Takes in what the browser says.
     pub fn hear(&mut self, about: u64, message: Down) -> Result<(), String> {
-        if let Down::Deed(deed @ Deed::Files { .. }) = message {
+        if let Down::Deed(deed @ (Deed::Files { .. } | Deed::Find(_) | Deed::FindNext { .. })) = message {
             if let Some(room) = u32::try_from(about).ok().and_then(|n| self.all.get_mut(&n)) {
                 room.told = None;
+                if let Deed::Find(words) = &deed {
+                    room.sought.clone_from(words);
+                }
                 if let Some(page) = &mut room.page {
                     page.command(0, favors::command(deed));
                 }
@@ -180,7 +186,7 @@ impl Rooms {
                 }
                 let window = opened.window;
                 let state = State { busy: true, ..State::default() };
-                let room = Room { opening: Some((*opened, Vec::new())), early: Vec::new(), page: None, window, awaiting: false, state, told: None, bars: Vec::new(), players: Vec::new() };
+                let room = Room { opening: Some((*opened, Vec::new())), early: Vec::new(), page: None, window, awaiting: false, state, told: None, bars: Vec::new(), players: Vec::new(), found: Default::default(), sought: String::new() };
                 self.all.insert(number, room);
                 self.begin(number)
             }
@@ -233,6 +239,9 @@ impl Rooms {
         match FarPage::open(&self.client, options, number, opened, bytes, self.ring.clone(), write) {
             Ok(mut page) => {
                 room.early.drain(..).for_each(|word| obey(&mut page, word));
+                if !room.sought.is_empty() {
+                    page.command(0, Command::Find(room.sought.clone()));
+                }
                 room.page = Some(page);
             }
             Err(why) => {
@@ -264,12 +273,13 @@ impl Rooms {
                         }
                     }
                 }
-                let (bars, players) = (page.bars(), page.players());
-                if bars != room.bars || players != room.players {
-                    let marks = favors::marks(&Overlay { players: players.clone(), ..Overlay::default() });
+                let (bars, players, found) = (page.bars(), page.players(), page.found());
+                if bars != room.bars || players != room.players || found != room.found {
+                    let [all, now] = found.clone();
+                    let marks = favors::marks(&Overlay { players: players.clone(), found: all, found_now: now, ..Overlay::default() });
                     let marks = Marks { bars: favors::bars(&bars, Instant::now()), ..marks };
                     (self.send)(u64::from(number), Up::Favor(Favor::Marks(marks)))?;
-                    (room.bars, room.players) = (bars, players);
+                    (room.bars, room.players, room.found) = (bars, players, found);
                 }
                 if !room.awaiting {
                     if let Some(picture) = page.picture() {
@@ -327,7 +337,7 @@ fn obey(page: &mut FarPage, word: Word) {
 fn said(update: Update) -> Vec<Up> {
     match favors::outgoing(update) {
         Outgoing::Favor(Favor::List(list)) => vec![Up::Far(Word::List(list))],
-        Outgoing::Favor(favor @ (Favor::Files { .. } | Favor::Save { .. })) => vec![Up::Favor(favor)],
+        Outgoing::Favor(favor @ (Favor::Files { .. } | Favor::Save { .. } | Favor::Found { .. })) => vec![Up::Favor(favor)],
         Outgoing::Lost { name, by, large } => vec![Up::Saved(Saved::Lost { name, by, large })],
         Outgoing::File(File { name, mime, bytes, by }) => {
             let head = Saved::Head { name, mime, length: bytes.len() as u64, by };
