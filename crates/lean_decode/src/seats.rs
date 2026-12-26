@@ -2,7 +2,7 @@
 //! a job ([`lean_sys::Job`]): the threads of its frames have that of the page
 //! around them.
 //!
-//! Films and sounds are counted together, pictures by themselves, as these take
+//! Films, sounds and PDF files are counted together, pictures by themselves, as these take
 //! only a moment and must not wait for a film to end. Of the seats for films and
 //! sounds the last ones are only for pages that have few, so that some pages
 //! with many films cannot keep another tab from playing one.
@@ -19,7 +19,7 @@ use lean_sys::{current_job, Decodes};
 
 use crate::client::{lock, make_room};
 
-/// Processes for films and sounds, and how many of them one page may have.
+/// Processes for films, sounds and PDF files, and how many of them one page may have.
 const MEDIA: usize = 40;
 const MEDIA_OF_PAGE: usize = 20;
 /// The last seats, and what a page may have at most to get one of them.

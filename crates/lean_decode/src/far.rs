@@ -84,7 +84,7 @@ pub(crate) struct Far {
 }
 
 /// How a kind of decoder is named to the browser.
-pub(crate) const KINDS: [Decodes; 3] = [Decodes::Pictures, Decodes::Films, Decodes::Sound];
+pub(crate) const KINDS: [Decodes; 4] = [Decodes::Pictures, Decodes::Films, Decodes::Sound, Decodes::Papers];
 
 impl Far {
     /// Has the browser start one.

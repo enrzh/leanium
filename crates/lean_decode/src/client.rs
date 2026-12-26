@@ -85,6 +85,7 @@ pub(crate) fn name(what: Decodes) -> &'static str {
         Decodes::Pictures => "pictures",
         Decodes::Films => "film",
         Decodes::Sound => "sound",
+        Decodes::Papers => "papers",
     }
 }
 
@@ -109,7 +110,7 @@ impl Live {
                 // with the page. Once is enough.
                 static SAID: AtomicBool = AtomicBool::new(false);
                 if !SAID.swap(true, Ordering::Relaxed) {
-                    eprintln!("leanium: {PROGRAM} does not work, so there is no AVIF, sound or film: {why}");
+                    eprintln!("leanium: {PROGRAM} does not work, so there is no AVIF, PDF, sound or film: {why}");
                 }
                 Err(Denied::Lost)
             }
@@ -211,7 +212,7 @@ impl Live {
     }
 }
 
-/// Where the process of a sound is, if it has one.
+/// Where the process of a sound or a PDF file is, if it has one.
 pub(crate) struct Slot {
     pub live: Option<Live>,
     pub used: Option<Instant>,
@@ -219,6 +220,7 @@ pub(crate) struct Slot {
 
 /// What may end when it is idle.
 struct Idle {
+    /// And PDF files.
     sounds: Vec<Weak<Mutex<Slot>>>,
     pictures: Vec<(Live, Instant)>,
     /// The thread that looks after them is there.
@@ -284,7 +286,7 @@ impl Idle {
 pub(crate) fn make_room(what: Decodes, job: Option<u64>) {
     let gone = match what {
         Decodes::Pictures => lock(&ALL).take(None, Some(Duration::ZERO), job),
-        Decodes::Films | Decodes::Sound => lock(&ALL).take(Some(UNUSED), None, job),
+        Decodes::Films | Decodes::Sound | Decodes::Papers => lock(&ALL).take(Some(UNUSED), None, job),
     };
     // Waits for their ends, without the lock.
     drop(gone);
@@ -292,8 +294,8 @@ pub(crate) fn make_room(what: Decodes, job: Option<u64>) {
     relay::dismiss(what, job, if what == Decodes::Pictures { Duration::ZERO } else { UNUSED });
 }
 
-/// Ends all processes that are not at work now, except those of films. A sound
-/// goes on in a new one when it is read again.
+/// Ends all processes that are not at work now, except those of films. A sound or a
+/// PDF file goes on in a new one when it is wanted again.
 pub fn end_idle() {
     let gone = lock(&ALL).take(Some(Duration::ZERO), Some(Duration::ZERO), None);
     drop(gone);
