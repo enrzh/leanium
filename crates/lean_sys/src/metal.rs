@@ -11,7 +11,8 @@
 //! Work and memory have limits, and all counts: each pass, copy and draw, and memory until the graphics
 //! processor is done with it, not only until it is dropped here. When enough has gathered it is handed
 //! over, and only a few of those works are under way. How long one takes is not known before; a page whose work
-//! fails or takes too long finds its [`Trouble`] noted, and gets no other [`Gpu`].
+//! fails or takes too long finds its [`Trouble`] noted, and gets no other [`Gpu`]; those that it has are lost.
+//! Time in which others had work under way, or were in the way of a compiler, is not held against anyone.
 //!
 //! All pictures begin with zeros. Buffers are only written by the processor and only read by the
 //! graphics processor; one that is still being read is replaced by a copy when it is written.
@@ -58,8 +59,11 @@ const MOST_WORK: u64 = 1 << 40;
 const MOST_VERTEX_WORK: u64 = 1 << 41;
 /// Vertices or indices of one draw.
 const MOST_VERTICES: u32 = 1 << 24;
-/// Programs that are compiled at the same time.
+/// Programs that are compiled at the same time, and how long to wait until another one can be.
 const COMPILERS: usize = 2;
+const QUEUE: Duration = Duration::from_millis(2500);
+/// Compilers that took too long and still run. They cannot be stopped. With so many there are no other programs.
+const LEFT_ALONE: usize = 4;
 /// The longest side of a picture.
 pub const MAX_SIDE: u32 = 8192;
 /// The buffers for vertices begin here; the first one has the constants.
@@ -145,8 +149,55 @@ impl Drop for Held {
 struct Progress {
     state: Mutex<State>,
     changed: Condvar,
-    /// Who hears of it if work fails.
+    /// Who hears of it if work fails. The last one says who it is for: those with the same one are the same site.
     troubles: Vec<Trouble>,
+}
+
+/// Works of all sites that are under way.
+#[derive(Default)]
+struct Crowd {
+    /// Each site with the number of its works.
+    list: Vec<(Trouble, usize)>,
+    /// The last time that there were works of more than one site.
+    mixed: Option<Instant>,
+}
+
+static CROWD: Mutex<Crowd> = Mutex::new(Crowd { list: Vec::new(), mixed: None });
+
+impl Crowd {
+    fn look(&mut self) {
+        if self.list.len() > 1 {
+            self.mixed = Some(Instant::now());
+        }
+    }
+
+    fn begin(&mut self, site: &Trouble) {
+        match self.list.iter_mut().find(|s| s.0.is_same(site)) {
+            Some(s) => s.1 += 1,
+            None => self.list.push((site.clone(), 1)),
+        }
+        self.look();
+    }
+
+    fn end(&mut self, site: &Trouble) {
+        self.look();
+        if let Some(i) = self.list.iter().position(|s| s.0.is_same(site)) {
+            self.list[i].1 -= 1;
+            if self.list[i].1 == 0 {
+                self.list.swap_remove(i);
+            }
+        }
+    }
+
+    /// Since when a site has had the graphics processor for itself, if it has, but not before `begun`.
+    fn alone(&self, site: &Trouble, begun: Instant) -> Option<Instant> {
+        let is_alone = self.list.iter().all(|s| s.0.is_same(site));
+        is_alone.then(|| self.mixed.map_or(begun, |m| m.max(begun)))
+    }
+}
+
+fn crowd() -> MutexGuard<'static, Crowd> {
+    CROWD.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[derive(Default)]
@@ -198,9 +249,18 @@ impl Progress {
         self.troubles.iter().for_each(Trouble::note);
     }
 
-    /// Work ended. Called on a thread of the system.
-    fn ended(&self, number: u64, well: bool) {
-        if !well {
+    /// Whether work failed here or elsewhere on the same page or site.
+    fn is_troubled(&self) -> bool {
+        self.troubles.iter().any(Trouble::is_noted)
+    }
+
+    fn site(&self) -> Trouble {
+        self.troubles.last().cloned().unwrap_or_default()
+    }
+
+    /// Work ended. Called on a thread of the system. If it was not `well`, it may still be the `fault` of others.
+    fn ended(&self, number: u64, well: bool, fault: bool) {
+        if !well && fault {
             self.trouble();
         }
         let mut state = self.lock();
@@ -212,14 +272,28 @@ impl Progress {
 
     /// Waits until the work with this number is done. False if that takes too long or some work failed.
     fn wait(&self, number: u64) -> bool {
-        let (state, late) =
-            self.changed.wait_timeout_while(self.lock(), PATIENCE, |s| s.done < number && !s.failed).unwrap_or_else(PoisonError::into_inner);
-        let failed = state.failed;
-        drop(state);
-        if late.timed_out() {
-            self.trouble();
+        let (begun, site) = (Instant::now(), self.site());
+        let mut left = PATIENCE;
+        loop {
+            let (state, late) =
+                self.changed.wait_timeout_while(self.lock(), left, |s| s.done < number && !s.failed).unwrap_or_else(PoisonError::into_inner);
+            let failed = state.failed;
+            drop(state);
+            if !late.timed_out() {
+                return !failed;
+            }
+            // It is only its own fault if nobody else was there all the time. Else the system finds who it was.
+            let alone = crowd().alone(&site, begun).map(|since| since.elapsed());
+            if alone.is_some_and(|time| time >= PATIENCE) {
+                self.trouble();
+                return false;
+            }
+            let rest = (PATIENCE * 2).saturating_sub(begun.elapsed());
+            if rest.is_zero() {
+                return false;
+            }
+            left = alone.map_or(PATIENCE / 10, |time| PATIENCE.saturating_sub(time)).clamp(Duration::from_millis(1), rest);
         }
-        !late.timed_out() && !failed
     }
 }
 
@@ -577,8 +651,6 @@ pub struct Gpu {
     /// Work of vertices, and the second in which it was asked for.
     vertices: (Instant, u64),
     lost: bool,
-    /// A program took too long to compile.
-    slow: bool,
 }
 
 /// `MTLCreateSystemDefaultDevice`, from the framework of the system.
@@ -622,7 +694,8 @@ fn at(list: &AnyObject, i: usize) -> Option<Object> {
 
 impl Gpu {
     /// Opens the graphics processor. `None` if there is none for this process, or if one of the `troubles` was
-    /// noted. They are if work fails here, also after this was dropped.
+    /// noted. They are if work fails here, also after this was dropped, and once one is noted, all that were opened
+    /// with it are lost. The last one is that of the site.
     pub fn open(troubles: &[Trouble]) -> Option<Gpu> {
         if !available() || troubles.iter().any(Trouble::is_noted) {
             return None;
@@ -636,21 +709,24 @@ impl Gpu {
                 queue: queue?,
                 commands: None,
                 encoder: None,
-                progress: Arc::new(Progress { troubles: troubles.to_vec(), ..Progress::default() }),
+                // Without any, it is a site of its own.
+                progress: Arc::new(Progress {
+                    troubles: if troubles.is_empty() { vec![Trouble::default()] } else { troubles.to_vec() },
+                    ..Progress::default()
+                }),
                 sent: 0,
                 fresh: 0,
                 steps: 0,
                 work: 0,
                 vertices: (Instant::now(), 0),
                 lost: false,
-                slow: false,
             })
         })
     }
 
     /// Whether some work failed. Then nothing works any more.
     pub fn is_lost(&self) -> bool {
-        self.lost
+        self.lost || self.progress.is_troubled()
     }
 
     /// Bytes of its buffers and pictures, with those that were dropped but are still in use.
@@ -666,7 +742,7 @@ impl Gpu {
     // ----- work -----
 
     fn commands(&mut self) -> Result<Object, Refused> {
-        if self.lost {
+        if self.is_lost() {
             return Err(Refused::Lost);
         }
         if let Some(commands) = &self.commands {
@@ -723,13 +799,22 @@ impl Gpu {
     fn hand_over(&mut self) -> Result<(), Refused> {
         self.end();
         (self.fresh, self.steps, self.work) = (0, 0, 0);
-        let Some(commands) = self.commands.take() else { return if self.lost { Err(Refused::Lost) } else { Ok(()) } };
+        let commands = self.commands.take();
+        if self.is_lost() {
+            // What was asked for never runs.
+            drop(commands);
+            self.progress.lock().drop_unsent(self.sent);
+            return Err(Refused::Lost);
+        }
+        let Some(commands) = commands else { return Ok(()) };
         self.sent += 1;
-        let (number, progress) = (self.sent, self.progress.clone());
+        let (number, progress, site) = (self.sent, self.progress.clone(), self.progress.site());
+        crowd().begin(&site);
         let block = RcBlock::new(move |commands: *mut AnyObject| {
             // SAFETY: the system calls it with the commands, which have a status: 4 is done, 5 failed.
             let status: usize = if commands.is_null() { 5 } else { unsafe { msg_send![commands, status] } };
-            progress.ended(number, status == 4);
+            crowd().end(&site);
+            progress.ended(number, status == 4, commands.is_null() || !is_victim(commands));
         });
         // SAFETY: the commands have no encoder open and were not handed over before. The block is copied
         // and called once, on another thread; all that it has can go there.
@@ -741,10 +826,10 @@ impl Gpu {
     }
 
     fn wait_for(&mut self, number: u64) -> Result<(), Refused> {
-        if !self.lost && !self.progress.wait(number) {
+        if !self.is_lost() && !self.progress.wait(number) {
             self.lost = true;
         }
-        if self.lost {
+        if self.is_lost() {
             return Err(Refused::Lost);
         }
         Ok(())
@@ -1058,17 +1143,22 @@ impl Gpu {
     }
 
     /// Runs the compiler on a thread of its own, and gives up after a while. It cannot be stopped, so what takes
-    /// too long keeps its slot until it ends, and this page gets no other context.
+    /// too long goes on alone, and this page and site have no graphics processor any more. The time to wait for a slot is not
+    /// part of it, and is nobody's fault.
     ///
     /// # Safety
     /// `work` with all that it has, and what it returns, may be used and dropped on another thread.
     unsafe fn apart<T: 'static>(&mut self, work: impl FnOnce() -> Result<T, String> + 'static) -> Result<T, String> {
-        let until = Instant::now() + PATIENCE;
-        if self.slow {
-            return Err("an earlier program took too long to compile".into());
+        const LOST: &str = "earlier work failed or took too long";
+        if self.is_lost() {
+            return Err(LOST.into());
         }
-        let slot = Slot::take(until).ok_or("too many programs are being compiled")?;
-        let started = Instant::now();
+        let slot = Slot::take(&self.progress.site(), QUEUE).ok_or("too many programs are being compiled")?;
+        // While it waited, another context may have had trouble.
+        if self.is_lost() {
+            return Err(LOST.into());
+        }
+        let ticket = slot.0;
         let (to, from) = mpsc::sync_channel(1);
         let work = Carry(work);
         let run = move || {
@@ -1078,13 +1168,12 @@ impl Gpu {
             let _ = to.send(Carry(autoreleasepool(|_| work())));
         };
         std::thread::Builder::new().name("webgl-compiler".into()).spawn(run).map_err(|_| "there is no thread for the compiler")?;
-        // It gets some time even if the slot was not free for long.
-        let left = until.saturating_duration_since(started).max(PATIENCE / 5);
-        match from.recv_timeout(left) {
+        match from.recv_timeout(PATIENCE) {
             Ok(made) => made.open(),
             Err(_) => {
-                self.slow = true;
+                self.lost = true;
                 self.progress.trouble();
+                Slot::give_up(ticket);
                 Err("the program takes too long to compile".into())
             }
         }
@@ -1342,30 +1431,56 @@ impl Gpu {
     }
 }
 
-/// Programs that are compiled at the same time, in the whole process.
-struct Slot;
+/// The right to compile a program, by its number.
+struct Slot(u64);
 
-static COMPILING: Mutex<usize> = Mutex::new(0);
+/// Programs that are being compiled in the whole process.
+struct Compiling {
+    next: u64,
+    /// Those that somebody waits for, each with its site.
+    now: Vec<(u64, Trouble)>,
+    /// Those that took too long.
+    left: Vec<u64>,
+}
+
+static COMPILING: Mutex<Compiling> = Mutex::new(Compiling { next: 0, now: Vec::new(), left: Vec::new() });
 static COMPILED: Condvar = Condvar::new();
 
+fn compiling() -> MutexGuard<'static, Compiling> {
+    COMPILING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl Slot {
-    fn take(until: Instant) -> Option<Slot> {
-        let taken = COMPILING.lock().unwrap_or_else(PoisonError::into_inner);
-        let left = until.saturating_duration_since(Instant::now());
-        let (mut taken, _) = COMPILED.wait_timeout_while(taken, left, |n| *n >= COMPILERS).unwrap_or_else(PoisonError::into_inner);
-        if *taken >= COMPILERS {
+    /// Waits for a free one. A site has one at a time, so that it cannot take them all.
+    fn take(site: &Trouble, patience: Duration) -> Option<Slot> {
+        let is_full = |c: &mut Compiling| c.left.len() < LEFT_ALONE && (c.now.len() >= COMPILERS || c.now.iter().any(|n| n.1.is_same(site)));
+        let (mut c, late) = COMPILED.wait_timeout_while(compiling(), patience, is_full).unwrap_or_else(PoisonError::into_inner);
+        if late.timed_out() || c.left.len() >= LEFT_ALONE {
             return None;
         }
-        *taken += 1;
-        Some(Slot)
+        c.next += 1;
+        let ticket = c.next;
+        c.now.push((ticket, site.clone()));
+        Some(Slot(ticket))
+    }
+
+    /// Nobody waits for this one any more, so others need not wait for it either.
+    fn give_up(ticket: u64) {
+        let mut c = compiling();
+        if let Some(i) = c.now.iter().position(|n| n.0 == ticket) {
+            c.now.swap_remove(i);
+            c.left.push(ticket);
+        }
+        COMPILED.notify_all();
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut taken = COMPILING.lock().unwrap_or_else(PoisonError::into_inner);
-        *taken = taken.saturating_sub(1);
-        COMPILED.notify_one();
+        let mut c = compiling();
+        c.now.retain(|n| n.0 != self.0);
+        c.left.retain(|n| *n != self.0);
+        COMPILED.notify_all();
     }
 }
 
@@ -1469,10 +1584,19 @@ impl Drop for Gpu {
         self.progress.lock().drop_unsent(self.sent);
         // A page that makes one after the other must not have more under way than with one. After a hang, which this
         // finds, there is no other.
-        if !self.lost && !self.progress.troubles.iter().any(Trouble::is_noted) {
+        if !self.is_lost() {
             self.progress.wait(self.sent);
         }
     }
+}
+
+/// Whether work failed only because that of someone else did. The system says so in its text.
+fn is_victim(commands: *mut AnyObject) -> bool {
+    // SAFETY: commands that ended, which the system still has; `error` is an `NSError` or null.
+    autoreleasepool(|_| unsafe {
+        let error: *mut AnyObject = msg_send![commands, error];
+        !error.is_null() && why(error).contains("InnocentVictim")
+    })
 }
 
 /// What an `NSError` says. It has names of our own only, never text of a page.
@@ -1514,9 +1638,9 @@ mod tests {
         progress.lock().now = 2;
         drop(b);
         assert_eq!(progress.lock().bytes, 500);
-        progress.ended(1, true);
+        progress.ended(1, true, true);
         assert_eq!(progress.lock().bytes, 500);
-        progress.ended(2, true);
+        progress.ended(2, true, true);
         assert_eq!(progress.lock().bytes, 0);
         assert!(Held::new(MOST + 1, &progress).is_none());
         assert_eq!(progress.lock().bytes, 0);
@@ -1536,9 +1660,9 @@ mod tests {
     fn trouble_is_noted_whoever_waits() {
         let trouble = Trouble::default();
         let progress = progress(&trouble);
-        progress.ended(1, true);
+        progress.ended(1, true, true);
         assert!(progress.wait(1) && !trouble.is_noted());
-        progress.ended(2, false);
+        progress.ended(2, false, true);
         assert!(trouble.is_noted() && !progress.wait(2));
         allow();
         assert!(Gpu::open(&[Trouble::default(), trouble]).is_none());
@@ -1579,9 +1703,89 @@ mod tests {
     }
 
     #[test]
+    fn who_fails_with_others_is_not_blamed() {
+        let trouble = Trouble::default();
+        let progress = progress(&trouble);
+        progress.ended(1, false, false);
+        assert!(!progress.wait(1) && !trouble.is_noted());
+    }
+
+    #[test]
+    fn a_site_is_alone_only_if_nobody_else_was_there() {
+        let (a, b, begun) = (Trouble::default(), Trouble::default(), Instant::now());
+        let mut crowd = Crowd::default();
+        crowd.begin(&a);
+        crowd.begin(&a);
+        assert_eq!(crowd.alone(&a, begun), Some(begun));
+        assert_eq!(crowd.alone(&b, begun), None);
+        crowd.begin(&b);
+        assert_eq!(crowd.alone(&a, begun), None);
+        crowd.end(&b);
+        // Its time begins again.
+        assert!(crowd.alone(&a, begun).unwrap() > begun);
+        crowd.end(&a);
+        crowd.end(&a);
+        assert!(crowd.list.is_empty());
+    }
+
+    /// Those that take slots or hang come one after the other, as there are few in the process.
+    static SLOTS: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn a_site_has_one_compiler_at_a_time() {
+        let _alone = SLOTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let (a, b, c) = (Trouble::default(), Trouble::default(), Trouble::default());
+        let short = Duration::from_millis(50);
+        let one = Slot::take(&a, QUEUE).unwrap();
+        assert!(Slot::take(&a, short).is_none());
+        let two = Slot::take(&b, QUEUE).unwrap();
+        assert!(Slot::take(&c, short).is_none());
+        // Waiting is nobody's fault.
+        assert!(![&a, &b, &c].iter().any(|t| t.is_noted()));
+        // One that hangs is not in the way of others.
+        Slot::give_up(one.0);
+        let three = Slot::take(&c, QUEUE).unwrap();
+        drop((one, two, three));
+        // Many that hang are the end of it, without a wait. Another test may have left one.
+        let mut left = Vec::new();
+        while let Some(slot) = Slot::take(&a, short) {
+            Slot::give_up(slot.0);
+            left.push(slot);
+        }
+        assert!((LEFT_ALONE - 1..=LEFT_ALONE).contains(&left.len()));
+        let begun = Instant::now();
+        assert!(Slot::take(&b, QUEUE).is_none() && begun.elapsed() < QUEUE / 2);
+        drop(left);
+        assert!(Slot::take(&b, short).is_some());
+    }
+
+    /// The sequence of review 16: contexts that were opened before the trouble.
+    #[test]
+    fn trouble_ends_what_is_open() {
+        let (site, others) = (Trouble::default(), Trouble::default());
+        let Some(mut one) = gpu(&site) else { return };
+        let mut two = Gpu::open(&[Trouble::default(), site.clone()]).unwrap();
+        let mut other = Gpu::open(&[Trouble::default(), others]).unwrap();
+        let texture = two.texture(Kind::Flat, 4, 4, 1).unwrap();
+        two.clear(&Target { color: Some((&texture, Spot::default())), depth: None }, Some([0.0; 4]), None, None).unwrap();
+        let sent = two.sent;
+        // As if work of the first one had hung.
+        one.progress.ended(1, false, true);
+        assert!(one.is_lost() && two.is_lost() && !other.is_lost());
+        assert_eq!(two.flush(), Err(Refused::Lost));
+        assert_eq!(two.sent, sent, "nothing was handed over");
+        assert_eq!(two.clear(&Target { color: Some((&texture, Spot::default())), depth: None }, None, None, None), Err(Refused::Lost));
+        assert!(two.program(&crate::shader::filler()).is_err());
+        assert_eq!(one.finish(), Err(Refused::Lost));
+        other.finish().unwrap();
+    }
+
+    #[test]
     fn a_compiler_that_hangs_is_left_alone() {
+        let _alone = SLOTS.lock().unwrap_or_else(PoisonError::into_inner);
         let trouble = Trouble::default();
         let Some(mut gpu) = gpu(&trouble) else { return };
+        let mut second = Gpu::open(&[trouble.clone()]).unwrap();
         let begun = Instant::now();
         // SAFETY: it has nothing.
         let made = unsafe {
@@ -1595,6 +1799,10 @@ mod tests {
         // The next one does not even begin.
         let begun = Instant::now();
         assert!(gpu.program(&crate::shader::filler()).is_err());
+        assert!(second.program(&crate::shader::filler()).is_err() && second.is_lost());
         assert!(begun.elapsed() < PATIENCE / 2);
+        // Another site has its slot at once.
+        let mut other = Gpu::open(&[Trouble::default()]).unwrap();
+        assert!(other.program(&crate::shader::filler()).is_ok());
     }
 }

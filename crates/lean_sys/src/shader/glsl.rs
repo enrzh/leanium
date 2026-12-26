@@ -462,6 +462,13 @@ pub fn zero(ty: Type) -> String {
 
 const SIDES: [&str; 5] = ["", ".x", ".xy", ".xyz", ""];
 
+impl Shader {
+    /// Bytes of what it was translated to.
+    pub fn size(&self) -> usize {
+        self.structs.len() + self.members.len() + self.uniforms.iter().map(|u| u.name.len() + 64).sum::<usize>()
+    }
+}
+
 impl Reader<'_> {
     // ----- words -----
 

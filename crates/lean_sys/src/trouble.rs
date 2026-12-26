@@ -14,6 +14,10 @@ impl Trouble {
     pub fn is_noted(&self) -> bool {
         self.0.load(Ordering::Relaxed)
     }
+    /// Whether both are clones of one.
+    pub fn is_same(&self, other: &Trouble) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
     /// Whether nobody else has a clone.
     pub fn is_alone(&self) -> bool {
         Arc::strong_count(&self.0) == 1
