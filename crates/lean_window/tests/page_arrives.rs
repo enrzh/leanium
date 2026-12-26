@@ -27,7 +27,7 @@ fn answer(mut stream: TcpStream, open: &Open) {
         // A frame of another site, and one that goes on to the site of the page.
         "/far" | "/back" => {
             let (port, to) = (stream.local_addr().unwrap().port(), if path == "/far" { "/slow" } else { "/leads" });
-            write!(stream, "{}<title>far</title><body style='margin:0'><iframe src='http://localhost:{port}{to}' width=400 height=300 style='border:0'></iframe>", head("content-type: text/html"))
+            write!(stream, "{}<title>far</title><body style='margin:0'><iframe src='http://localhost:{port}{to}' width=400 height=300 style='border:0'></iframe><script>0</script>", head("content-type: text/html"))
         }
         "/leads" => {
             let port = stream.local_addr().unwrap().port();
