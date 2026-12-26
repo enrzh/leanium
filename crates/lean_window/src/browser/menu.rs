@@ -155,7 +155,7 @@ impl Browser {
         let Some((_, at, _)) = self.menu.asked.take_if(|a| a.0 == page).filter(|a| now.saturating_duration_since(a.2) < PATIENCE) else {
             return;
         };
-        if self.asked().is_some() || self.in_field() {
+        if self.asked().is_some() || self.in_field() || self.is_covered() {
             return;
         }
         let history = self.tab().map(|t| (t.history.position(), &t.history));
@@ -317,6 +317,7 @@ impl Browser {
             Deed::Save(to) => self.save(Save::Fetch(Navigation { download: Some(String::new()), touched: Some(now), ..to })),
             Deed::Copy(text) => clipboard::write(&text),
             Deed::CopyImage(to) => self.copy_image(to, now),
+            Deed::Respell(_) if self.is_covered() => {}
             Deed::Respell(word) => {
                 self.touch(now);
                 if let Some(s) = self.shown() {

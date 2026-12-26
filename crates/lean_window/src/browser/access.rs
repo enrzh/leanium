@@ -516,7 +516,7 @@ impl Browser {
 
     fn touch_page(&mut self, number: u32, touch: Touch, now: Instant) {
         let front = self.shown().map(|s| s.page.id);
-        if front.is_none() || front != self.access.told || self.asked().is_some() {
+        if front.is_none() || front != self.access.told || self.asked().is_some() || self.is_covered() {
             return;
         }
         if touch != Touch::Show {
