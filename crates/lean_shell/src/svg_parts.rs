@@ -12,7 +12,9 @@ mod lengths;
 mod metrics;
 mod text;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::BuildHasher;
 
 use lean_dom::{Document, Namespace, NodeId};
 use lean_paint::{svg_path_bounds, Affine, FontContext, Rect};
@@ -195,7 +197,7 @@ impl Parts<'_> {
                 let data = self.data(node);
                 // Long ones can be shown many times.
                 self.left = self.left.saturating_sub(data.len() / 1000);
-                svg_path_bounds(&data).unwrap_or_default()
+                path_box(&data)
             }
             "text" | "tspan" | "textPath" => self.text(node)?.bounds(),
             "use" => self.instance(node, depth)?,
@@ -220,6 +222,29 @@ impl Parts<'_> {
             _ => return None,
         })
     }
+}
+
+/// The box around the data of a path: 12 ms for 2 MB. The pointer asks for those of a whole map each time it
+/// moves, so those of long ones are kept. They are found by what the data is, so that a change
+/// needs no word here.
+fn path_box(data: &str) -> Rect {
+    /// Shorter ones are read as fast as they are looked up.
+    const LONG: usize = 200;
+    const MOST: usize = 16_384;
+    thread_local! {
+        static KNOWN: RefCell<HashMap<(u64, usize), Rect>> = RefCell::default();
+    }
+    let read = || svg_path_bounds(data).unwrap_or_default();
+    if data.len() < LONG {
+        return read();
+    }
+    KNOWN.with_borrow_mut(|known| {
+        let key = (known.hasher().hash_one(data), data.len());
+        if known.len() >= MOST && !known.contains_key(&key) {
+            known.clear();
+        }
+        *known.entry(key).or_insert_with(read)
+    })
 }
 
 /// The box around both, also if they have no area.
@@ -427,6 +452,14 @@ mod tests {
         <line id=l x1=0 y1=90 x2=50 y2=90 stroke=currentColor stroke-width=2 />
         <polygon id=po points='1,1 5,9 2,20' transform='rotate(45)' style='fill:none'/><g id=e></g>
         <defs><rect id=dr width=5 height=5 /></defs><rect id=pc width='50%' height='10%' fill-opacity=.5 /><text id=t>x</text></svg>";
+
+    #[test]
+    fn the_box_of_a_long_path_is_that_of_its_data() {
+        let long = |to: u32| format!("M0 0{}L{to} 20", "L1 1".repeat(100));
+        for to in [30, 40, 30] {
+            assert_eq!(path_box(&long(to)), Rect::new(0.0, 0.0, to as f32, 20.0));
+        }
+    }
 
     /// Measured in Chrome with an `<svg>` at 10, 20 with 5 px of edges.
     #[test]

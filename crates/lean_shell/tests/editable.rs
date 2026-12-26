@@ -409,9 +409,9 @@ fn only_what_is_seen_is_copied() {
         assert_eq!(text.trim(), "abc");
         assert!(html.contains("<i") && html.contains("<u>c</u>") && !html.contains(['1', '2', '3']), "{html}");
     });
-    // The same on a page that cannot be edited. The letters are large, as the end of a line
-    // is looked for in steps of 48 pixels.
-    with(&format!("<p style='margin:0;font:100px/100px sans-serif'>a{hidden}<u>c</u></p>"), |p| {
+    // The same on a page that cannot be edited. The line is about 30 pixels long, and
+    // the pointer ends far beside it.
+    with(&format!("<p style='margin:0;font:30px/30px sans-serif'>a{hidden}<u>c</u></p>"), |p| {
         p.mouse(MouseKind::Down(0), 0.0, 10.0);
         p.mouse(MouseKind::Move, 590.0, 10.0);
         p.mouse(MouseKind::Up(0), 590.0, 10.0);

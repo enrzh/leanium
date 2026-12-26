@@ -442,7 +442,8 @@ impl PageSession<'_> {
         }
         let mut miss = [0.0, 0.0];
         let width = self.view.borrow().viewport().width;
-        for reach in [12.0f32].into_iter().chain((1..32).map(|i| i as f32 * 48.0)) {
+        // In small steps, so that a short line is not stepped over.
+        for reach in (1..=20).map(|i| i as f32 * 12.0).chain((11..=62).map(|i| i as f32 * 24.0)) {
             for (side, sign) in [-1.0, 1.0].into_iter().enumerate() {
                 if !(0.0..width).contains(&(point.0 + sign * reach)) {
                     continue;
