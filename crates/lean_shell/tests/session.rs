@@ -2425,3 +2425,55 @@ fn selecting_goes_on_while_the_pointer_rests_past_the_edge() {
         assert!(p.s.overlay().selection.len() > 100);
     });
 }
+
+/// The document stops where the server waits; the page is shown by then.
+#[test]
+fn a_target_that_comes_late_is_scrolled_to() {
+    use std::io::{Read, Write};
+    for (tail, moves, want) in [
+        ("<p id=part>here</p>", false, Some(1000.0)),
+        // The user is somewhere else already.
+        ("<p id=part>here</p>", true, None),
+        ("<p id=other>here</p>", false, None),
+    ] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/#part", listener.local_addr().unwrap());
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (mut got, mut chunk) = (Vec::new(), [0u8; 2048]);
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(n) if n > 0 => got.extend_from_slice(&chunk[..n]),
+                    _ => return,
+                }
+            }
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\nconnection: close\r\n\r\n";
+            let start = "<!doctype html><style>body,p{margin:0}</style><script>0</script><div style='height:1000px'>start</div>";
+            let _ = stream.write_all(format!("{head}{start}").as_bytes());
+            let _ = stream.flush();
+            let _ = wait.recv();
+            let _ = stream.write_all(format!("{tail}<div style='height:2000px'></div>").as_bytes());
+        });
+        let client = Arc::new(Client::new(Default::default()));
+        let mut arrived = Arrived::fetch(&client, &Navigation::to(url), options()).unwrap();
+        // This waits for the place for two seconds.
+        let s = PageSession::open(&mut arrived, None, None, true, &Cancel::default()).unwrap();
+        let mut p = Page { s, now: Instant::now(), updates: Vec::new() };
+        p.settle();
+        if moves {
+            p.send(Command::Scroll(0.0, 50.0));
+        }
+        p.updates.clear();
+        go.send(()).unwrap();
+        server.join().unwrap();
+        let end = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < end {
+            p.settle();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(p.eval("document.readyState"), "complete");
+        let to: Vec<f32> = p.updates.iter().filter_map(|u| if let Update::ScrollTo(_, y) = u { Some(*y) } else { None }).collect();
+        assert_eq!(to, Vec::from_iter(want), "{tail} {moves}");
+    }
+}
