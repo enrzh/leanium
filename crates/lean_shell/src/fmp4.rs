@@ -5,7 +5,7 @@
 //! [`Head`], see [`segments`](crate::segments). Every number comes from the
 //! page: all reads are checked.
 
-use crate::mp4::{self, boxes, child, number, number32, Avc, Sample, Track, MAX_SAMPLES};
+use crate::mp4::{self, boxes, child, number, number32, Sample, Shape, Track, MAX_SAMPLES};
 
 /// What the samples of a track in fragments have in common.
 pub(crate) struct Head {
@@ -135,7 +135,7 @@ impl Head {
 pub(crate) struct Demuxer {
     head: Head,
     scale: f64,
-    avc: Avc,
+    shape: Shape,
     /// When the next sample is decoded, in units of `scale`.
     time: u64,
     last: u32,
@@ -149,7 +149,7 @@ impl Demuxer {
         Some(Demuxer {
             head: Head::of(moov, trak)?,
             scale: mp4::scale(media)?,
-            avc: mp4::avc(child(child(media, b"minf")?, b"stbl")?)?,
+            shape: mp4::shape(child(child(media, b"minf")?, b"stbl")?)?,
             time: 0,
             last: 0,
             samples: Vec::new(),
@@ -186,7 +186,7 @@ impl Demuxer {
 
     /// All that has come, as one track.
     pub fn finish(self) -> Option<Track> {
-        (!self.samples.is_empty()).then(|| self.avc.track(self.samples, self.scale, self.last))
+        (!self.samples.is_empty()).then(|| self.shape.track(self.samples, self.scale, self.last))
     }
 }
 
@@ -216,12 +216,10 @@ mod tests {
     }
 
     fn demuxer() -> Demuxer {
-        let avc = Avc {
+        let shape = Shape {
             width: 64,
             height: 32,
-            length: 4,
-            sps: Vec::new(),
-            pps: Vec::new(),
+            coding: lean_sys::video::Coding::Vp9,
         };
         Demuxer {
             head: Head {
@@ -229,7 +227,7 @@ mod tests {
                 default: (0, 0, 0),
             },
             scale: 1000.0,
-            avc,
+            shape,
             time: 0,
             last: 0,
             samples: Vec::new(),

@@ -1,5 +1,5 @@
-//! `lean_decode`: AVIF pictures, sound (files and AAC in packets), H.264
-//! films and the pages of PDF files, decoded by the
+//! `lean_decode`: AVIF pictures, sound (files, and packets of AAC, Opus and
+//! Vorbis), films in H.264, VP9 and AV1, and the pages of PDF files, decoded by the
 //! system, but not in this process.
 //!
 //! The decoders of the system are large, not written in Rust, and get bytes that

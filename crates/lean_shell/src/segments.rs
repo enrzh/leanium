@@ -10,20 +10,20 @@ use std::sync::Arc;
 use lean_sys::aac;
 
 use crate::fmp4::Head;
-use crate::mp4::{self, boxes, child, number, number32, Avc};
+use crate::mp4::{self, boxes, child, number, number32, Shape};
 
 /// The largest `moov` or `moof` box, and sample.
 const MAX_TABLES: usize = 8 << 20;
-const MAX_SAMPLE: usize = 16 << 20;
+pub(crate) const MAX_SAMPLE: usize = 16 << 20;
 /// Samples of one `moof` box.
 const MAX_RUN: usize = 1 << 16;
 /// Of a time in microseconds: some thousand years, far from any overflow.
-const MAX_TIME: f64 = 1e17;
+pub(crate) const MAX_TIME: f64 = 1e17;
 
 /// How a track is coded.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Config {
-    Video(Avc),
+    Video(Shape),
     Audio(aac::Config),
 }
 
@@ -230,8 +230,8 @@ impl Parser {
             };
             let stbl = child(child(media, b"minf")?, b"stbl")?;
             let config = match kind {
-                VIDEO => Config::Video(mp4::avc(stbl)?),
-                _ => Config::Audio(mp4::aac(stbl)?),
+                VIDEO => Config::Video(mp4::shape(stbl)?),
+                _ => Config::Audio(mp4::sound(stbl)?),
             };
             let own = mp4::scale(media)?;
             self.tracks.push(Track {
@@ -389,7 +389,7 @@ mod tests {
             panic!("tracks are missing")
         };
         assert_eq!(*duration, f64::INFINITY);
-        assert!(matches!(&**video, Config::Video(avc) if (avc.width, avc.height) == (64, 32)));
+        assert!(matches!(&**video, Config::Video(s) if (s.width, s.height) == (64, 32)));
         assert!(matches!(&**audio, Config::Audio(c) if (c.rate(), c.channels()) == (44100, 1)));
 
         let (good, all) = read(&[BOTH]);

@@ -12,7 +12,8 @@ use lean_ipc::media::{News, Order, BUILD, MAX_DATA, MAX_SHEETS, MAX_SHEET_AREA, 
 use lean_ipc::{Port, Receiver, SendError};
 use lean_sys::audio::{self, Source};
 use lean_sys::papers::{Cut, Paper, Refused};
-use lean_sys::{aac, video, Decodes};
+use lean_sys::video::{self, Coding};
+use lean_sys::{aac, Decodes};
 
 use crate::client::{lock, name, WIDE};
 
@@ -105,14 +106,13 @@ pub fn serve(what: Option<&str>) -> Result<(), String> {
     match (what, first) {
         (Decodes::Pictures, first) => pictures(link, first),
         (Decodes::Films, Order::Film { sps, pps, prefix, width, height }) => {
-            let (sps, pps): (Vec<&[u8]>, Vec<&[u8]>) = (sps.iter().map(Vec::as_slice).collect(), pps.iter().map(Vec::as_slice).collect());
-            match video::Decoder::open(&sps, &pps, prefix, width, height) {
-                Some(decoder) => film(link, decoder),
-                None => finish(&link),
-            }
+            film(link, &Coding::Avc { length: prefix, sps, pps }, width, height)
+        }
+        (Decodes::Films, Order::Coded { av1, config, width, height }) => {
+            film(link, &if av1 { Coding::Av1(config) } else { Coding::Vp9 }, width, height)
         }
         (Decodes::Sound, Order::Sound(length)) => sound(link, length),
-        (Decodes::Sound, Order::Packets(config)) => match aac::Config::parse(&config).and_then(|c| aac::Decoder::open(&c)) {
+        (Decodes::Sound, Order::Packets(codec, config)) => match aac::Codec::of(codec).and_then(|c| aac::Config::of(c, &config)).and_then(|c| aac::Decoder::open(&c)) {
             Some(decoder) => packets(link, decoder),
             None => finish(&link),
         },
@@ -187,7 +187,8 @@ fn papers(mut link: Link, length: u32) -> Result<(), String> {
     Ok(())
 }
 
-fn film(mut link: Link, mut decoder: video::Decoder) -> Result<(), String> {
+fn film(mut link: Link, coding: &Coding, width: u32, height: u32) -> Result<(), String> {
+    let Some(mut decoder) = video::Decoder::open(coding, width, height) else { return finish(&link) };
     let mut kept: HashMap<u64, video::Picture> = HashMap::new();
     link.say(News::Done)?;
     while let Some(order) = link.next()? {
@@ -203,6 +204,8 @@ fn film(mut link: Link, mut decoder: video::Decoder) -> Result<(), String> {
                         kept.insert(number, picture);
                         link.say(News::Done)?;
                     }
+                    // The browser sees a film that is lost, which it is.
+                    None if decoder.is_stuck() => return Err("the system does not take this film".into()),
                     None => link.say(News::Nothing)?,
                 }
             }
@@ -226,7 +229,6 @@ fn packets(mut link: Link, mut decoder: aac::Decoder) -> Result<(), String> {
     while let Some(order) = link.next()? {
         let Order::Packet(packet) = order else { return Err("not a packet of a sound".into()) };
         samples.clear();
-        // Always as many as a packet has.
         link.say(match decoder.decode(&packet, &mut samples) {
             true => News::Samples(samples.iter().flat_map(|s| s.to_le_bytes()).collect()),
             false => News::Nothing,

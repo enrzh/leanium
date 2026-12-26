@@ -22,7 +22,7 @@ This produces in `<target>/release/`:
 | `leanium-window` | the browser with its window |
 | `leanium-watch` | started by the window; brings the tabs back after a crash |
 | `leanium-page` | one page in a fenced process, only with `--page-processes` |
-| `leanium-decode` | decodes AVIF, sound and H.264 with the decoders of macOS, in a fenced process |
+| `leanium-decode` | decodes AVIF, sound and films (H.264, VP9, AV1) with the decoders of macOS, in a fenced process |
 
 The last three have to be next to the program that starts them. Without
 `leanium-decode` there are no AVIF pictures, no sound and no films. The first build downloads and unpacks V8 through the `v8`

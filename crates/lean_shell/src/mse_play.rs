@@ -23,9 +23,13 @@ use crate::film::{self, Frame};
 use crate::media::{Command, Link, FILM_TICK, SOUND, TICK};
 use crate::mse::{micros, seconds, Info, Key, Stock, GAP};
 use crate::segments::{Config, AUDIO, VIDEO};
+use crate::stream::Stream;
+use crate::webm::{self, Feeder};
 
 /// How often the time is told.
 const TELL: Duration = Duration::from_millis(100);
+/// How often it is told what of a file is here.
+const LOOK: Duration = Duration::from_millis(250);
 /// Seconds ahead with which it stops, goes on, and has enough.
 const STOP: f64 = 0.03;
 const GO_ON: f64 = 0.3;
@@ -237,11 +241,11 @@ impl Screen {
             self.from = Some(Bound::Excluded(key));
             let same = matches!(&self.decoder, Some((own, _)) if Arc::ptr_eq(own, &unit.config));
             if !same {
-                let Config::Video(avc) = &*unit.config else {
+                let Config::Video(shape) = &*unit.config else {
                     return Err(());
                 };
-                let size = (avc.width, avc.height);
-                let new = film::decoder(&avc.sps, &avc.pps, avc.length, size).ok_or(())?;
+                let size = (shape.width, shape.height);
+                let new = film::decoder(&shape.coding, size).ok_or(())?;
                 self.decoder = Some((unit.config.clone(), new));
             }
             let Some((_, decoder)) = &mut self.decoder else {
@@ -289,7 +293,7 @@ impl Screen {
     /// As the file says, of what is decoded now.
     fn size(&self) -> Option<(u32, u32)> {
         match &*self.decoder.as_ref()?.0 {
-            Config::Video(avc) => Some((avc.width, avc.height)),
+            Config::Video(shape) => Some((shape.width, shape.height)),
             Config::Audio(_) => None,
         }
     }
@@ -311,6 +315,13 @@ struct Show {
     link: Link,
     id: MediaId,
     stock: Arc<Stock>,
+    /// Of a file, which nobody else reads.
+    feeder: Option<Feeder>,
+    /// What was last said about the parts of it that are here, and when; and
+    /// that nothing is fetched.
+    buffered: Vec<(f64, f64)>,
+    looked: Option<Instant>,
+    idle: bool,
     /// Of a `<video>`.
     screen: Option<Screen>,
     /// Only while it plays with sound.
@@ -405,16 +416,61 @@ impl Show {
     }
 
     fn fail(&mut self) {
+        self.give_up((MediaFailure::Decode, "the media cannot be decoded"));
+    }
+
+    fn give_up(&mut self, (failure, why): webm::Failure) {
         self.halt();
         self.broken = true;
         // Its process ends now, not with the element.
         self.screen = None;
-        let why = "the media cannot be decoded".to_owned();
-        self.tell(MediaUpdate::Failed(MediaFailure::Decode, why));
+        self.feeder = None;
+        self.tell(MediaUpdate::Failed(failure, why.to_owned()));
+    }
+
+    /// Has the file read, and tells what of it is here.
+    fn feed(&mut self) {
+        let at = self.position();
+        let sounds = self.stock.info().is_some_and(|i| i.has_audio);
+        let kinds = [self.screen.is_some(), sounds];
+        let Some(feeder) = self.feeder.as_mut().filter(|_| !self.suspended) else {
+            return;
+        };
+        match feeder.step(&self.stock, micros(at), self.want, kinds) {
+            Ok(None) => {}
+            Ok(Some(next)) => {
+                self.halt();
+                self.at = seconds(next);
+            }
+            Err(failure) => return self.give_up(failure),
+        }
+        let idle = !self.feeder.as_ref().is_some_and(Feeder::waits);
+        if self.known.is_none() {
+            return;
+        }
+        if self.idle != idle {
+            self.idle = idle;
+            self.tell(match idle {
+                true => MediaUpdate::Idle,
+                false => MediaUpdate::Loading,
+            });
+        }
+        if idle || self.looked.is_none_or(|at| at.elapsed() >= LOOK) {
+            self.looked = Some(Instant::now());
+            let ranges = webm::buffered(&self.stock);
+            if ranges != self.buffered {
+                self.buffered.clone_from(&ranges);
+                self.tell(MediaUpdate::Buffered(ranges));
+            }
+        }
     }
 
     /// Looks at what there is, goes on or stops, and tells what has changed.
     fn step(&mut self) {
+        if self.broken {
+            return;
+        }
+        self.feed();
         if self.broken {
             return;
         }
@@ -560,6 +616,12 @@ impl Show {
                 self.halt();
                 (self.ended, self.mute, self.seeking) = (false, false, true);
                 self.at = to.max(0.0);
+                if let Some(feeder) = &mut self.feeder {
+                    if let Some((duration, _)) = self.known {
+                        self.at = self.at.min(duration);
+                    }
+                    feeder.seek(micros(self.at));
+                }
             }
             Command::Rate(rate, keeps_pitch) => {
                 self.halt();
@@ -587,6 +649,16 @@ impl Show {
     }
 }
 
+/// How a player of a file was left when the file came, see [`play_file`].
+pub(crate) struct Left {
+    pub want: bool,
+    pub suspended: bool,
+    pub volume: f64,
+    pub rate: f64,
+    pub keeps_pitch: bool,
+    pub at: f64,
+}
+
 /// The thread of a player of a `MediaSource`; `shows` for a `<video>`.
 pub(crate) fn play(
     commands: &Receiver<Command>,
@@ -595,36 +667,79 @@ pub(crate) fn play(
     shows: bool,
     id: MediaId,
 ) {
-    let now = Instant::now();
-    let mut show = Show {
-        link,
-        id,
-        screen: shows.then(|| Screen::new(stock.clone())),
-        stock,
-        output: None,
-        mute: false,
-        want: false,
-        suspended: false,
-        ended: false,
-        broken: false,
-        stalled: true,
-        seeking: false,
-        volume: 1.0,
-        rate: 1.0,
-        keeps_pitch: true,
-        at: 0.0,
-        since: None,
-        mark: (0, now),
-        limit: 0.0,
-        known: None,
-        ready: MediaReadiness::Metadata,
-        told: now,
-    };
-    let tick = if shows { FILM_TICK } else { TICK };
+    run(commands, Show::new(link, stock, shows, id));
+}
+
+/// Goes on with a file of WebM.
+pub(crate) fn play_file(
+    commands: &Receiver<Command>,
+    link: Link,
+    stream: Arc<Stream>,
+    shows: bool,
+    id: MediaId,
+    left: &Left,
+) {
+    let (mut feeder, stock) = Feeder::new(stream, shows);
+    if left.at > 0.0 {
+        feeder.seek(micros(left.at));
+    }
+    let mut show = Show::new(link, stock, shows, id);
+    show.feeder = Some(feeder);
+    (show.want, show.suspended) = (left.want, left.suspended);
+    (show.volume, show.at) = (left.volume, left.at);
+    (show.rate, show.keeps_pitch) = (left.rate, left.keeps_pitch);
+    show.step();
+    run(commands, show);
+}
+
+impl Show {
+    fn new(link: Link, stock: Arc<Stock>, shows: bool, id: MediaId) -> Show {
+        let now = Instant::now();
+        Show {
+            link,
+            id,
+            screen: shows.then(|| Screen::new(stock.clone())),
+            stock,
+            feeder: None,
+            buffered: Vec::new(),
+            looked: None,
+            idle: false,
+            output: None,
+            mute: false,
+            want: false,
+            suspended: false,
+            ended: false,
+            broken: false,
+            stalled: true,
+            seeking: false,
+            volume: 1.0,
+            rate: 1.0,
+            keeps_pitch: true,
+            at: 0.0,
+            since: None,
+            mark: (0, now),
+            limit: 0.0,
+            known: None,
+            ready: MediaReadiness::Metadata,
+            told: now,
+        }
+    }
+
+    /// How long it may be left alone; `None` until there is a command: script
+    /// says when it has given more, but nobody says when a file has.
+    fn tick(&self) -> Option<Duration> {
+        let waits = self.feeder.as_ref().is_some_and(Feeder::waits) && !self.suspended;
+        match (self.runs(), &self.screen) {
+            (true, Some(_)) => Some(FILM_TICK),
+            (true, None) => Some(TICK),
+            (false, _) => waits.then_some(TICK),
+        }
+    }
+}
+
+fn run(commands: &Receiver<Command>, mut show: Show) {
     loop {
-        // What stands still goes on by a command only: script says when it has
-        // given more.
-        let first = if show.runs() {
+        let first = if let Some(tick) = show.tick() {
             match commands.recv_timeout(tick) {
                 Ok(command) => Some(command),
                 Err(RecvTimeoutError::Timeout) => None,
@@ -688,7 +803,10 @@ mod tests {
         assert!(screen.frame_at(720_000).unwrap().is_some());
         screen.rest();
         assert!(screen.decoder.is_none() && screen.waiting.is_empty() && !screen.is_lost());
-        assert!(screen.frame_at(720_000).unwrap().is_none(), "the same once more");
+        assert!(
+            screen.frame_at(720_000).unwrap().is_none(),
+            "the same once more"
+        );
         assert!(screen.decoder.is_some());
         assert!(screen.frame_at(760_000).unwrap().is_some());
         assert_eq!(screen.given, Some(760_000));
@@ -698,7 +816,11 @@ mod tests {
     fn a_lost_decoder_is_an_error() {
         let end = |process: Option<u32>| {
             let process = process.unwrap().to_string();
-            assert!(std::process::Command::new("/bin/kill").args(["-9", &process]).status().unwrap().success());
+            assert!(std::process::Command::new("/bin/kill")
+                .args(["-9", &process])
+                .status()
+                .unwrap()
+                .success());
         };
         let mut screen = Screen::new(stock());
         assert!(screen.frame_at(0).unwrap().is_some());
@@ -711,6 +833,25 @@ mod tests {
         // Something may be left of the packet before.
         while voice.read(&mut out) > 0 {}
         assert!(voice.is_lost());
+    }
+
+    /// A tone in Opus, from the start and from the middle: as much as there is,
+    /// and never silent on the way.
+    #[test]
+    fn sound_of_webm() {
+        let webm: &[u8] = include_bytes!("../tests/data/red.webm");
+        let stock = Arc::new(Stock::of_file(crate::matroska::Use::Sound));
+        stock.feed(webm.to_vec(), 0.0);
+        stock.order(SourceOrder::Ended(true));
+        for (at, least) in [(0, 47_000), (500_000, 23_000)] {
+            let mut voice = Voice::open(&stock, at).unwrap().unwrap();
+            assert_eq!((voice.rate, voice.channels), (48_000, 1));
+            let mut out = vec![0; 60_000];
+            let n = voice.read(&mut out);
+            assert!((least..least + 2000).contains(&n), "{n}");
+            let loud = |part: &[i16]| part.iter().any(|s| s.unsigned_abs() > 1000);
+            assert!(out[2000..n - 1500].chunks(480).all(loud));
+        }
     }
 
     #[test]

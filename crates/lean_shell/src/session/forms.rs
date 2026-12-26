@@ -409,6 +409,7 @@ pub(super) fn known_type(name: &str) -> Option<&'static str> {
         Some("png") => "image/png",
         Some("svg") => "image/svg+xml",
         Some("txt") => "text/plain",
+        Some("webm") => "video/webm",
         Some("webp") => "image/webp",
         Some("xml") => "text/xml",
         Some("zip") => "application/zip",

@@ -13,6 +13,7 @@ use lean_ipc::helper::Helper;
 use lean_ipc::media::BUILD;
 use lean_ipc::LinkError;
 use lean_sys::audio::Source;
+use lean_sys::video::{decodes, Codec, Coding};
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_leanium-decode");
 const RED_BLUE: &[u8] = include_bytes!("../../lean_paint/tests/data/red-blue.avif");
@@ -145,12 +146,43 @@ fn packets_and_their_loss() {
     assert_eq!(out.len(), 35 * 2048);
 }
 
+/// Packets of Opus have the length that they say, and one of Vorbis has none
+/// before it is decoded.
+#[test]
+fn packets_of_opus() {
+    let _alone = alone();
+    let head = b"OpusHead\x01\x02\x38\x01\x80\xbb\0\0\0\0\0";
+    let config = lean_sys::aac::Config::of(lean_sys::aac::Codec::Opus, head).unwrap();
+    let mut sound = aac::Decoder::open(&config).expect("opens");
+    let mut out = Vec::new();
+    // 20 ms and 2.5 ms of nothing, as an encoder writes it.
+    assert!(sound.decode(&[0xfc, 0xff, 0xfe], &mut out));
+    assert_eq!(out.len(), 2 * 960);
+    assert!(sound.decode(&[0xe4, 0xff, 0xfe], &mut out));
+    assert_eq!(out.len(), 2 * (960 + 120));
+    assert!(!sound.is_lost() && out.iter().all(|s| s.unsigned_abs() < 9));
+}
+
+/// The system takes no VP9 picture that is this small. The film is lost then,
+/// and nothing else is.
+#[test]
+fn a_film_that_the_system_refuses() {
+    let _alone = alone();
+    if !decodes(Codec::Vp9) {
+        return;
+    }
+    let mut film = lean_decode::video::Decoder::open(&Coding::Vp9, 64, 64).expect("opens");
+    assert!(film.decode(&[0x86]).is_none() && !film.is_lost());
+    assert!(film.decode(&[0x82, 0x49, 0x83, 0x42, 0, 0, 0xf0, 0, 0xf0, 0]).is_none());
+    assert!(film.is_lost());
+}
+
 #[test]
 fn rubbish_gives_nothing() {
     let _alone = alone();
     assert!(Decoder::open(Arc::new(b"OggS and so on".to_vec())).is_err());
     assert!(Decoder::open(Arc::new(b"\0\0\0\x20ftypM4A and so on, but no file".to_vec())).is_err());
-    assert!(lean_decode::video::Decoder::open(&[&[0x67, 1, 2]], &[&[0x68]], 4, 64, 32).is_none());
+    assert!(lean_decode::video::Decoder::open(&Coding::Avc { length: 4, sps: vec![vec![0x67, 1, 2]], pps: vec![vec![0x68]] }, 64, 32).is_none());
 }
 
 /// What does not come from this build, or is to be a page, does not begin; what

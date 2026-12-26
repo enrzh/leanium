@@ -379,6 +379,22 @@ fn sources_are_tried_in_turn() {
 }
 
 #[test]
+fn what_can_be_decoded() {
+    let (mut js, _) = player("<audio></audio>");
+    log(&mut js);
+    run(
+        &mut js,
+        r#"const video = { contentType: 'video/mp4; codecs="avc1.640028"', width: 1920, height: 1080, bitrate: 1e6, framerate: 30 };
+        const ask = (type, more) => navigator.mediaCapabilities.decodingInfo({ type, video: { ...video, ...more } })
+          .then((i) => log.push(`${i.supported} ${i.smooth}`), (e) => log.push(e.name));
+        ask('file').then(() => ask('media-source', { framerate: 60 })).then(() => ask('file', { width: 99999 }))
+          .then(() => ask('file', { contentType: 'video/webm; codecs="vp9"' })).then(() => ask('file', { width: 0 }));"#,
+    );
+    let got = log(&mut js);
+    assert!(got.ends_with("true true,true true,false false,false false,TypeError"), "{got}");
+}
+
+#[test]
 fn errors_and_values() {
     let (mut js, host) = player("<audio></audio>");
     check(

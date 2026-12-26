@@ -13,8 +13,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lean_js::{BufferSettings, MediaAppended, SourceAnswer, SourceOrder};
 
+use crate::codecs::kind_of;
 use crate::held::Held;
-use crate::segments::{Config, Event, Parser, Sample, AUDIO, VIDEO};
+use crate::matroska::{self, Use};
+use crate::segments::{self, Config, Event, Sample, AUDIO, VIDEO};
 use crate::stream::HELD;
 
 /// Bytes of a buffer with and without pictures.
@@ -61,16 +63,23 @@ fn mime_parts(mime: &str) -> Option<(String, Vec<(String, String)>)> {
     (!quoted).then_some((essence, params))
 }
 
-/// What is in media of this type if all of it can be played, the same on every
-/// machine with the same system.
+/// Whether media of this type is WebM, and not MP4.
+fn is_webm(mime: &str) -> bool {
+    mime_parts(mime).is_some_and(|m| m.0.ends_with("/webm"))
+}
+
+/// What is in media of this type if all of it can be played, which for some
+/// codecs depends on the machine.
 fn kinds(mime: &str) -> Option<Kinds> {
     if !cfg!(target_os = "macos") {
         return None;
     }
     let (essence, params) = mime_parts(mime)?;
-    let film = match essence.as_str() {
-        "video/mp4" => true,
-        "audio/mp4" => false,
+    let (film, webm) = match essence.as_str() {
+        "video/mp4" => (true, false),
+        "audio/mp4" => (false, false),
+        "video/webm" => (true, true),
+        "audio/webm" => (false, true),
         _ => return None,
     };
     let mut found = [false; 2];
@@ -81,7 +90,9 @@ fn kinds(mime: &str) -> Option<Kinds> {
         match name.as_str() {
             "codecs" => {
                 for codec in value.split(',') {
-                    let kind = codec_kind(codec.trim())?;
+                    let codec = codec.trim();
+                    let usual = codec_kind(codec).filter(|_| !webm);
+                    let kind = usual.or_else(|| kind_of(codec, webm))?;
                     if kind == VIDEO && !film || std::mem::replace(found.get_mut(kind)?, true) {
                         return None;
                     }
@@ -102,6 +113,7 @@ fn kinds(mime: &str) -> Option<Kinds> {
     (fits && found != [false; 2]).then_some(found)
 }
 
+/// Of the codecs that every machine has, in MP4.
 fn codec_kind(codec: &str) -> Option<usize> {
     if matches!(
         codec,
@@ -306,6 +318,8 @@ impl Lane {
 /// What becomes of samples on their way in.
 struct Timeline {
     kinds: Kinds,
+    /// Of a file, whose tracks nobody has told.
+    free: bool,
     lanes: [Option<Lane>; 2],
     offset: i64,
     sequence: bool,
@@ -318,6 +332,49 @@ struct Timeline {
     duration: Option<f64>,
 }
 
+/// Reads the container that script has named.
+enum Parser {
+    Mp4(segments::Parser),
+    WebM(Box<matroska::Parser>),
+}
+
+impl Parser {
+    fn of(mime: &str) -> Parser {
+        match is_webm(mime) {
+            true => Parser::WebM(Box::new(matroska::Parser::new(Use::Script))),
+            false => Parser::Mp4(segments::Parser::default()),
+        }
+    }
+
+    fn held(&self) -> usize {
+        match self {
+            Parser::Mp4(p) => p.held(),
+            Parser::WebM(p) => p.held(),
+        }
+    }
+
+    fn is_inside(&self) -> bool {
+        match self {
+            Parser::Mp4(p) => p.is_inside(),
+            Parser::WebM(p) => p.is_inside(),
+        }
+    }
+
+    fn reset(&mut self) {
+        match self {
+            Parser::Mp4(p) => p.reset(),
+            Parser::WebM(p) => p.reset(),
+        }
+    }
+
+    fn push(&mut self, bytes: Vec<u8>, take: &mut dyn FnMut(Event) -> bool) -> bool {
+        match self {
+            Parser::Mp4(p) => p.push(bytes, take),
+            Parser::WebM(p) => p.push(bytes, take),
+        }
+    }
+}
+
 struct Buffer {
     parser: Parser,
     line: Timeline,
@@ -328,6 +385,7 @@ impl Timeline {
     fn new(kinds: Kinds) -> Timeline {
         Timeline {
             kinds,
+            free: false,
             lanes: [None, None],
             offset: 0,
             sequence: false,
@@ -351,6 +409,9 @@ impl Timeline {
         match event {
             Event::Init(duration, configs) => {
                 let own = [configs[VIDEO].is_some(), configs[AUDIO].is_some()];
+                if self.free {
+                    self.kinds = own;
+                }
                 if own != self.kinds {
                     return false;
                 }
@@ -552,6 +613,15 @@ impl Buffer {
         true
     }
 
+    /// Script says that nothing more comes, so nothing waits for more.
+    fn finish(&mut self) {
+        let line = &mut self.line;
+        if let Parser::WebM(p) = &mut self.parser {
+            p.finish(&mut |event| line.take(event));
+        }
+        self.settle();
+    }
+
     fn reset(&mut self) {
         self.parser.reset();
         self.line.all().for_each(Lane::jump);
@@ -622,7 +692,7 @@ impl Inner {
                 }
                 self.next = self.next.saturating_add(1);
                 let buffer = Buffer {
-                    parser: Parser::default(),
+                    parser: Parser::of(mime),
                     line: Timeline::new(kinds),
                     held: HELD.share(),
                 };
@@ -635,6 +705,9 @@ impl Inner {
             }
             SourceOrder::Ended(ended) => {
                 self.ended = *ended;
+                if *ended {
+                    self.buffers.values_mut().for_each(Buffer::finish);
+                }
                 return SourceAnswer::Done;
             }
             SourceOrder::Drop(id) => {
@@ -682,6 +755,10 @@ impl Inner {
                 // Tracks can neither come nor go.
                 Some(kinds) if kinds == buffer.line.kinds => {
                     buffer.reset();
+                    let webm = matches!(buffer.parser, Parser::WebM(_));
+                    if webm != is_webm(&mime) {
+                        buffer.parser = Parser::of(&mime);
+                    }
                     SourceAnswer::Done
                 }
                 _ => SourceAnswer::Refused,
@@ -709,6 +786,88 @@ impl Stock {
         self.lock().order(order)
     }
 
+    // ----- the side of a file, see `webm` -----
+
+    /// The only buffer of a file.
+    pub const FILE: u32 = 1;
+
+    /// For a file of WebM.
+    pub fn of_file(purpose: Use) -> Stock {
+        let stock = Stock::default();
+        let mut line = Timeline::new([false; 2]);
+        line.free = true;
+        let buffer = Buffer {
+            parser: Parser::WebM(Box::new(matroska::Parser::new(purpose))),
+            line,
+            held: HELD.share(),
+        };
+        stock.lock().buffers.insert(Stock::FILE, buffer);
+        stock
+    }
+
+    fn file<T>(&self, work: impl FnOnce(&mut Buffer) -> T) -> Option<T> {
+        self.lock().buffers.get_mut(&Stock::FILE).map(work)
+    }
+
+    /// Asks what reads the file.
+    pub fn webm<T>(&self, ask: impl FnOnce(&mut matroska::Parser) -> T) -> Option<T> {
+        self.file(|b| match &mut b.parser {
+            Parser::WebM(p) => Some(ask(p)),
+            Parser::Mp4(_) => None,
+        })?
+    }
+
+    /// The next bytes of the file, while `at` plays.
+    pub fn feed(&self, bytes: Vec<u8>, at: f64) -> SourceAnswer {
+        let buffer = Stock::FILE;
+        self.order(SourceOrder::Append { buffer, bytes, at })
+    }
+
+    /// Up to where the file has been read.
+    pub fn time(&self) -> Option<i64> {
+        self.webm(|p| p.time())?
+    }
+
+    /// Bytes that are kept.
+    pub fn bytes(&self) -> usize {
+        self.file(|b| b.line.bytes()).unwrap_or(0)
+    }
+
+    /// Forgets all samples: what comes next is from another place of the file.
+    pub fn clear(&self, place: u64) {
+        self.webm(|p| p.jump(place));
+        self.file(|b| {
+            for lane in b.line.all() {
+                let next = lane.next;
+                *lane = Lane::new(lane.config.clone());
+                // No key is given out twice.
+                lane.next = next;
+            }
+            b.settle();
+        });
+        self.order(SourceOrder::Ended(false));
+    }
+
+    /// Forgets what is not needed to play from `at` on.
+    pub fn trim(&self, at: i64) {
+        self.file(|b| {
+            for lane in b.line.all() {
+                let start = lane.keys.range(..=(at, LAST)).next_back();
+                if let Some(start) = start.map(|(key, ())| key.0) {
+                    lane.remove(i64::MIN, start);
+                }
+            }
+            b.settle();
+        });
+    }
+
+    /// The first time from `at` on for which there is something of all tracks.
+    pub fn first_after(&self, at: i64) -> Option<i64> {
+        let ranges = self.file(|b| b.line.buffered(false))?;
+        let next = ranges.iter().find(|r| r.1 > at)?;
+        Some(next.0.max(at))
+    }
+
     // ----- the side of the player -----
 
     /// `None` until every buffer knows its tracks.
@@ -719,7 +878,7 @@ impl Stock {
             return None;
         }
         let size = s.lane(VIDEO).and_then(|l| match &*l.config {
-            Config::Video(avc) => Some((avc.width, avc.height)),
+            Config::Video(shape) => Some((shape.width, shape.height)),
             Config::Audio(_) => None,
         });
         let has_audio = s.lane(AUDIO).is_some();
@@ -815,6 +974,8 @@ mod tests {
             "Video/MP4; codecs=avc1.42E01E",
             "video/mp4; codecs=\"mp4a.40.5\"",
             "audio/mp4; codecs=\"mp4a.40.2\"; channels=2",
+            "audio/mp4; codecs=\"opus\"",
+            "audio/webm; codecs=opus",
             "video/mp4; codecs=\"avc1.640028\"; width=1920; height=1080; framerate=30",
         ] {
             assert_eq!(supports(good), mac, "{good}");
@@ -822,10 +983,13 @@ mod tests {
         for bad in [
             "",
             "video/mp4",
-            "video/webm; codecs=\"vp9\"",
+            "video/webm",
+            "video/webm; codecs=\"vp8\"",
+            "video/webm; codecs=\"avc1.640028\"",
+            "audio/webm; codecs=\"mp4a.40.2\"",
             "audio/mpeg",
             "audio/mp4; codecs=\"avc1.42E01E\"",
-            "audio/mp4; codecs=\"opus\"",
+            "video/mp4; codecs=\"vp9\"",
             "video/mp4; codecs=\"hvc1.1.6.L93.B0\"",
             "video/mp4; codecs=\"avc1\"",
             "video/mp4; codecs=\"avc1.6E0028\"",
@@ -840,6 +1004,41 @@ mod tests {
         ] {
             assert!(!supports(bad), "{bad}");
         }
+    }
+
+    /// The sound of a file of WebM as script gives it, in two pieces: the last
+    /// samples of a cluster come with it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn segments_of_webm() {
+        let webm: &[u8] = include_bytes!("../tests/data/red.webm");
+        if !supports("video/webm; codecs=\"vp9, opus\"") {
+            return;
+        }
+        let stock = Stock::default();
+        let add = SourceOrder::Add("video/webm; codecs=\"vp9, opus\"".into());
+        let SourceAnswer::Buffer(buffer) = stock.order(add) else {
+            panic!("refused")
+        };
+        for bytes in [&webm[..1500], &webm[1500..]] {
+            let bytes = bytes.to_vec();
+            let at = 0.0;
+            let done = appended(stock.order(SourceOrder::Append { buffer, bytes, at }));
+            assert!(!done.damaged && done.has_video && done.has_audio);
+        }
+        assert_eq!(stock.info().unwrap().size, Some((128, 64)));
+        assert!(stock.span(0, [true; 2]).unwrap() > 900_000);
+        // Another container from here on.
+        let retype = |mime: &str| stock.order(SourceOrder::Retype(buffer, mime.into()));
+        assert_eq!(
+            retype("video/mp4; codecs=\"avc1.4d400a, mp4a.40.2\""),
+            SourceAnswer::Done
+        );
+        let bytes = BOTH.to_vec();
+        let at = 0.0;
+        let done = appended(stock.order(SourceOrder::Append { buffer, bytes, at }));
+        assert!(!done.damaged);
+        assert_eq!(stock.info().unwrap().size, Some((64, 32)));
     }
 
     fn lane() -> Lane {

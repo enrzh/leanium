@@ -23,7 +23,7 @@
 //!   Packet ------------------------->
 //!            <------------------------   Samples | Nothing
 //!
-//!   Film --------------------------->
+//!   Film or Coded ------------------>
 //!            <------------------------   Done | Nothing
 //!   Frame, Data ... ---------------->
 //!            <------------------------   Done | Nothing
@@ -45,7 +45,7 @@ use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 0x6465_636f_0003;
+pub const BUILD: u64 = 0x6465_636f_0004;
 /// Longest [`Order::Data`] and [`News::Piece`].
 pub const MAX_DATA: usize = 256 << 10;
 /// Longest file of a picture.
@@ -64,10 +64,11 @@ pub const MAX_FRAME: usize = 16 << 20;
 pub const MAX_WANT: usize = 32 << 10;
 /// Most frames of sound that are read at once.
 pub const MAX_READ: u32 = 1 << 16;
-/// Longest description of AAC, and longest packet of it.
-pub const MAX_CONFIG: usize = 64;
+/// Longest description of a sound in packets or of a film without parameter
+/// sets, and longest packet of the sound.
+pub const MAX_CONFIG: usize = 64 << 10;
 /// See [`MAX_CONFIG`].
-pub const MAX_PACKET: usize = 8192;
+pub const MAX_PACKET: usize = 64 << 10;
 /// Most parameter sets of each kind, and the longest.
 pub const MAX_SETS: usize = 32;
 /// See [`MAX_SETS`].
@@ -89,6 +90,7 @@ const PACKETS: u16 = FIRST_OWN + 106;
 const PACKET: u16 = FIRST_OWN + 107;
 const PAPER: u16 = FIRST_OWN + 108;
 const SHEET: u16 = FIRST_OWN + 109;
+const CODED: u16 = FIRST_OWN + 110;
 
 const NOTHING: u16 = FIRST_OWN + 96;
 const DONE: u16 = FIRST_OWN + 97;
@@ -123,12 +125,12 @@ pub enum Order {
     Seek(u64),
     /// Decode so many frames of the sound.
     Read(u32),
-    /// Open a sound that comes in packets of AAC, with this
-    /// `AudioSpecificConfig`.
-    Packets(Vec<u8>),
+    /// Open a sound that comes in packets, by the number of its codec
+    /// (`lean_sys::aac::Codec`) and with its description.
+    Packets(u8, Vec<u8>),
     /// Decode the next one.
     Packet(Vec<u8>),
-    /// Open a film.
+    /// Open a film in H.264.
     Film {
         /// Its sequence parameter sets.
         sps: Vec<Vec<u8>>,
@@ -136,6 +138,17 @@ pub enum Order {
         pps: Vec<Vec<u8>>,
         /// Bytes of the length in front of each NAL unit.
         prefix: u8,
+        /// Of the pictures that come out.
+        width: u32,
+        /// Of the pictures that come out.
+        height: u32,
+    },
+    /// Open a film that needs no parameter sets.
+    Coded {
+        /// Whether it is AV1. Else it is VP9.
+        av1: bool,
+        /// What the file says about it.
+        config: Vec<u8>,
         /// Of the pictures that come out.
         width: u32,
         /// Of the pictures that come out.
@@ -177,9 +190,10 @@ impl Message for Order {
             Order::Bytes(_) => BYTES,
             Order::Seek(_) => SEEK,
             Order::Read(_) => READ,
-            Order::Packets(_) => PACKETS,
+            Order::Packets(..) => PACKETS,
             Order::Packet(_) => PACKET,
             Order::Film { .. } => FILM,
+            Order::Coded { .. } => CODED,
             Order::Frame(_) => FRAME,
             Order::Draw(_) => DRAW,
             Order::Forget(_) => FORGET,
@@ -210,7 +224,17 @@ impl Message for Order {
                 to.u32(*width);
                 to.u32(*height);
             }
-            Order::Bytes(bytes) | Order::Data(bytes) | Order::Packets(bytes) | Order::Packet(bytes) => to.bytes(bytes),
+            Order::Coded { av1, config, width, height } => {
+                to.bool(*av1);
+                to.bytes(config);
+                to.u32(*width);
+                to.u32(*height);
+            }
+            Order::Packets(codec, config) => {
+                to.u8(*codec);
+                to.bytes(config);
+            }
+            Order::Bytes(bytes) | Order::Data(bytes) | Order::Packet(bytes) => to.bytes(bytes),
         }
     }
 
@@ -223,7 +247,8 @@ impl Message for Order {
             BYTES => 4 + MAX_WANT,
             FILM => 2 * (4 + MAX_SETS * (4 + MAX_SET)) + 9,
             DATA => 4 + MAX_DATA,
-            PACKETS => 4 + MAX_CONFIG,
+            PACKETS => 5 + MAX_CONFIG,
+            CODED => 13 + MAX_CONFIG,
             PACKET => 4 + MAX_PACKET,
             _ => return None,
         }))
@@ -243,6 +268,12 @@ impl Message for Order {
             SEEK => Order::Seek(from.u64()?),
             READ => Order::Read(up_to(from.u32()?, MAX_READ as usize, "samples")?),
             FILM => Order::Film { sps: sets(from)?, pps: sets(from)?, prefix: from.u8()?, width: from.u32()?, height: from.u32()? },
+            CODED => Order::Coded {
+                av1: from.bool()?,
+                config: from.bytes(MAX_CONFIG, "description")?.to_vec(),
+                width: from.u32()?,
+                height: from.u32()?,
+            },
             FRAME => Order::Frame(up_to(from.u32()?, MAX_FRAME, "frame")?),
             PAPER => Order::Paper(up_to(from.u32()?, MAX_PAPER, "file")?),
             SHEET => {
@@ -253,7 +284,7 @@ impl Message for Order {
             DRAW => Order::Draw(from.u64()?),
             FORGET => Order::Forget(from.u64()?),
             DATA => Order::Data(from.bytes(MAX_DATA, "data")?.to_vec()),
-            PACKETS => Order::Packets(from.bytes(MAX_CONFIG, "description")?.to_vec()),
+            PACKETS => Order::Packets(from.u8()?, from.bytes(MAX_CONFIG, "description")?.to_vec()),
             PACKET => Order::Packet(from.bytes(MAX_PACKET, "packet")?.to_vec()),
             _ => return Err(Fault::Kind(kind)),
         })

@@ -7,7 +7,7 @@
 //! - [`OsPressure`] reads the OS memory-pressure signal and the footprint.
 //! - [`PressureWatch`] calls back when that signal changes.
 //! - [`audio`] decodes and plays sound with the system.
-//! - [`video`] decodes H.264 pictures with the system.
+//! - [`video`] decodes H.264, VP9 and AV1 pictures with the system.
 //! - [`PageVec`] and [`PageString`] are growable arrays that own whole pages
 //!   and unmap them when dropped.
 //! - [`Freeze`] and [`Frozen`] pack those arrays while a document is not used.
@@ -40,6 +40,7 @@
 pub mod aac;
 mod alone;
 pub mod audio;
+mod coding;
 mod crash;
 #[cfg(target_os = "macos")]
 mod escape;

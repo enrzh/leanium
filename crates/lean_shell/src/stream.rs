@@ -298,6 +298,35 @@ impl Stream {
         done
     }
 
+    /// At most `most` bytes at `at`, without waiting for them: none at the end,
+    /// and `None` if they have still to come, which they are asked to.
+    pub fn here(&self, reader: usize, at: usize, most: usize) -> Option<Vec<u8>> {
+        let mut guard = self.lock();
+        let s = &mut *guard;
+        if s.over() {
+            return None;
+        }
+        let block = s.blocks.get(&(at / BLOCK));
+        let part = block.and_then(|b| b.get(at % BLOCK..)).unwrap_or_default();
+        let part = part.get(..most).unwrap_or(part).to_vec();
+        let end = s.complete || s.len.is_some_and(|len| at >= len);
+        if part.is_empty() && end {
+            return Some(part);
+        }
+        if let Some(r) = s.readers.get_mut(reader) {
+            *r = Some(at);
+        }
+        s.missing = part.is_empty().then_some(at);
+        self.changed.notify_all();
+        (!part.is_empty()).then_some(part)
+    }
+
+    /// Whether any place can be read without the whole file before it.
+    pub fn is_open_to_all(&self) -> bool {
+        let s = self.lock();
+        s.ranged || s.complete
+    }
+
     /// Exactly `len` bytes at `at`, or nothing.
     pub fn exact(&self, reader: usize, at: usize, len: usize) -> Option<Vec<u8>> {
         let mut out = Vec::new();
@@ -396,6 +425,18 @@ mod tests {
         s.close();
         assert_eq!(s.next(BLOCK), None);
         assert_eq!(s.read(SOUND, 0, &mut four), 0);
+    }
+
+    #[test]
+    fn what_is_here_does_not_wait() {
+        let s = Stream::new();
+        assert!(s.start(Some(8 * BLOCK), true) && s.is_open_to_all());
+        assert_eq!(s.here(PICTURES, 5 * BLOCK, 9), None);
+        // Asked for, before anything else.
+        assert_eq!(s.next(BLOCK).unwrap().0, 5 * BLOCK);
+        assert!(s.append(5 * BLOCK, b"hello"));
+        assert_eq!(s.here(PICTURES, 5 * BLOCK + 1, 3), Some(b"ell".to_vec()));
+        assert_eq!(s.here(PICTURES, 8 * BLOCK, 3), Some(Vec::new()));
     }
 
     #[test]

@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use lean_decode::video::{Decoder, Picture};
+use lean_sys::video::Coding;
 
 use crate::fmp4::Demuxer;
 use crate::mp4::{Track, Video};
@@ -62,7 +63,7 @@ impl Film {
             return Ok(None);
         };
         let size = (track.width, track.height);
-        let decoder = decoder(&track.sps, &track.pps, track.length, size).ok_or(())?;
+        let decoder = decoder(&track.coding, size).ok_or(())?;
         Ok(Some(Film {
             source: source.clone(),
             track,
@@ -122,7 +123,7 @@ impl Film {
         self.last = time;
         if self.decoder.is_none() && !self.gone {
             let size = self.size();
-            self.decoder = decoder(&self.track.sps, &self.track.pps, self.track.length, size);
+            self.decoder = decoder(&self.track.coding, size);
             self.gone = self.decoder.is_none();
         }
         let decoder = self.decoder.as_mut()?;
@@ -181,20 +182,13 @@ fn prune(waiting: &mut Vec<(f64, Picture)>, time: f64) {
 }
 
 /// A decoder for pictures of this size, made smaller if they are large.
-pub(crate) fn decoder(
-    sps: &[Vec<u8>],
-    pps: &[Vec<u8>],
-    length: u8,
-    (width, height): (u32, u32),
-) -> Option<Decoder> {
+pub(crate) fn decoder(coding: &Coding, (width, height): (u32, u32)) -> Option<Decoder> {
     let long = width.max(height).max(1);
     let fit = |side: u32| match long > MAX_SHOWN {
         true => (u64::from(side) * u64::from(MAX_SHOWN) / u64::from(long)).max(1) as u32,
         false => side,
     };
-    let sps: Vec<&[u8]> = sps.iter().map(Vec::as_slice).collect();
-    let pps: Vec<&[u8]> = pps.iter().map(Vec::as_slice).collect();
-    Decoder::open(&sps, &pps, length, fit(width), fit(height))
+    Decoder::open(coding, fit(width), fit(height))
 }
 
 /// Where a top-level box is: its kind, its start, the bytes of its head and of
@@ -266,7 +260,10 @@ fn tables(source: &Stream) -> Result<Option<(Box<Track>, bool)>, ()> {
                     return Err(());
                 }
             }
-            demuxer.finish().map(|t| Some((Box::new(t), sounds))).ok_or(())
+            demuxer
+                .finish()
+                .map(|t| Some((Box::new(t), sounds)))
+                .ok_or(())
         }
         Video::Fragmented => Err(()),
     }
@@ -309,6 +306,9 @@ mod tests {
         assert!(film.decoder.as_ref().unwrap().process().is_some() && !film.is_lost());
         film.rest();
         let first = film.frame_at(0.0).unwrap();
-        assert!(first.pixels[0] > 200 && first.pixels[1] < 60, "it is not red");
+        assert!(
+            first.pixels[0] > 200 && first.pixels[1] < 60,
+            "it is not red"
+        );
     }
 }

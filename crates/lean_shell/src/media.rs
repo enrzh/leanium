@@ -13,7 +13,8 @@
 //! takes that of an older one.
 //!
 //! What script feeds piece by piece, through a `MediaSource`, is played by
-//! [`mse_play`](crate::mse_play) instead.
+//! [`mse_play`](crate::mse_play) instead, and so is a file of
+//! [`webm`](crate::webm).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,17 +31,21 @@ use lean_js::{
 use lean_net::{CancelHandle, Client};
 use lean_style::Url;
 
+use crate::codecs;
 use crate::controls::State;
 use crate::far::speaker::Speaker;
 use crate::film::{Film, Frame};
 use crate::held::Held;
 use crate::mse::Stock;
+use crate::mse_play::Left;
 use crate::script_host::Bell;
 use crate::security::{
     stream_subresource, Carriage, Credentials, Destination, PageSecurity, Part, RequestMode,
     SubresourceRequest, Tainting,
 };
+use crate::segments::AUDIO;
 use crate::stream::{Reader, Stream, HELD, MAX_WHOLE, SOUND as CLIP};
+use crate::webm::is_webm;
 
 /// Players that a document has at once.
 const MAX_PLAYERS: usize = 32;
@@ -64,7 +69,8 @@ pub fn use_sound() {
     SOUND.store(true, Ordering::Relaxed);
 }
 
-/// What `canPlayType` says: the same on every machine.
+/// What `canPlayType` says: the same on every machine, but for some codecs of
+/// films, see [`codecs`](crate::codecs).
 pub(crate) fn can_play_type(mime: &str) -> MediaSupport {
     if !cfg!(target_os = "macos") {
         return MediaSupport::No;
@@ -75,6 +81,11 @@ pub(crate) fn can_play_type(mime: &str) -> MediaSupport {
         .filter_map(|p| p.split_once('='))
         .find(|(name, _)| name.trim().eq_ignore_ascii_case("codecs"))
         .map(|(_, value)| value.trim().trim_matches('"').to_ascii_lowercase());
+    if let Some(answer) = codecs::webm(&essence, codecs.as_deref()) {
+        return answer;
+    }
+    let film = matches!(essence.as_str(), "video/mp4" | "video/x-m4v");
+    let mp4 = film || matches!(essence.as_str(), "audio/mp4" | "audio/x-m4a" | "audio/m4a");
     let allowed: &[&str] = match essence.as_str() {
         "audio/mpeg" | "audio/mp3" => &["mp3"],
         "audio/mp4" | "audio/x-m4a" | "audio/m4a" => {
@@ -94,7 +105,8 @@ pub(crate) fn can_play_type(mime: &str) -> MediaSupport {
             if list.split(',').all(|c| {
                 let c = c.trim();
                 let h264 = c.starts_with("avc1.") || c.starts_with("avc3.");
-                allowed.contains(&c) || h264 && essence.starts_with("video/")
+                let other = codecs::kind_of(c, false).filter(|_| mp4);
+                allowed.contains(&c) || h264 && film || other.is_some_and(|kind| film || kind == AUDIO)
             }) =>
         {
             MediaSupport::Probably
@@ -654,6 +666,8 @@ fn content_range(v: &str) -> Option<(u64, u64, Option<u64>)> {
 struct Player {
     link: Link,
     stream: Option<Arc<Stream>>,
+    /// A file that another kind of player goes on with.
+    webm: Option<Arc<Stream>>,
     clip: Option<Decoder>,
     film: Option<Film>,
     /// Of a `<video>`.
@@ -688,6 +702,7 @@ impl Player {
         Player {
             link,
             stream: None,
+            webm: None,
             clip: None,
             film: None,
             shows,
@@ -993,6 +1008,17 @@ fn play(commands: &Receiver<Command>, mut player: Player, id: MediaId) {
         for command in first.into_iter().chain(commands.try_iter()) {
             obey(&mut player, id, command);
         }
+        if let Some(stream) = player.webm.take() {
+            let left = Left {
+                want: player.want,
+                suspended: player.suspended,
+                volume: player.volume,
+                rate: player.rate,
+                keeps_pitch: player.keeps_pitch,
+                at: player.at,
+            };
+            return crate::mse_play::play_file(commands, player.link, stream, player.shows, id, &left);
+        }
         player.mind(id);
         player.step(id);
     }
@@ -1000,6 +1026,7 @@ fn play(commands: &Receiver<Command>, mut player: Player, id: MediaId) {
 
 fn obey(player: &mut Player, id: MediaId, command: Command) {
     match command {
+        Command::Load(stream) if is_webm(&stream) => player.webm = Some(stream),
         Command::Load(stream) => player.loaded(id, stream),
         // Of another kind of player.
         Command::Fed => {}
@@ -1066,8 +1093,11 @@ mod tests {
         assert_eq!(says("video/mp4; codecs=\"avc1.42E01E, mp4a.40.2\""), mac);
         assert!(!says("video/mp4; codecs=\"hvc1\""));
         assert!(!says("audio/mp4; codecs=\"avc1.42E01E\""));
-        assert!(!says("video/webm"));
-        assert!(!says("audio/mp4; codecs=\"opus\""));
+        assert!(!says("video/webm; codecs=\"vp8\""));
+        assert!(!says("audio/mpeg; codecs=\"opus\""));
+        for good in ["audio/webm; codecs=opus", "audio/mp4; codecs=\"opus\"", "video/mp4; codecs=\"avc1.42E01E, opus\""] {
+            assert_eq!(says(good), mac, "{good}");
+        }
         assert_eq!(content_range("bytes 0-9/10"), Some((0, 9, Some(10))));
         assert_eq!(content_range("bytes 0-9"), None);
     }
