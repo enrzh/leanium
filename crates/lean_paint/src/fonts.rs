@@ -10,7 +10,7 @@ use crate::features::{tune, Axis, FontVariation};
 use crate::glyphs::GlyphCache;
 use crate::installed;
 use crate::opened::{self, Face, Plan};
-use crate::webfont::{matching, unpack_font, FontError, FontFace, FontFaceStyle, WebFace};
+use crate::webfont::{font_width, matching, unpack_font, FontError, FontFace, FontFaceStyle, WebFace, NORMAL_WIDTH};
 use fontique::{
     Attributes, Blob, Collection, FallbackKey, FamilyId, FamilyInfo, FontInfo, FontInfoOverride,
     FontStyle, FontWeight, FontWidth, Language, ScriptExt,
@@ -87,6 +87,8 @@ pub struct FontRequest {
     pub families: Vec<FontFamily>,
     /// `font-weight`, 1 to 1000.
     pub weight: u16,
+    /// `font-stretch` in tenths of a percent: 1000 is normal, see [`font_width`](crate::font_width).
+    pub width: u16,
     /// True for `font-style: italic` or `oblique`.
     pub italic: bool,
     /// BCP 47 content language, such as `de` or `zh-Hant`. It picks between
@@ -108,6 +110,9 @@ impl Hash for FontRequest {
         self.italic.hash(state);
         self.lang.hash(state);
         self.font_synthesis.hash(state);
+        if self.width != NORMAL_WIDTH {
+            self.width.hash(state);
+        }
         if !self.variations.is_empty() {
             self.variations.hash(state);
         }
@@ -153,6 +158,7 @@ impl FontRequest {
         Self {
             families: families.into_iter().collect(),
             weight: 400,
+            width: NORMAL_WIDTH,
             italic: false,
             lang: None,
             font_synthesis: FontSynthesis::default(),
@@ -169,6 +175,12 @@ impl FontRequest {
     /// Sets the weight.
     pub fn with_weight(mut self, weight: u16) -> Self {
         self.weight = weight;
+        self
+    }
+
+    /// Sets the width, as a fraction of the normal one.
+    pub fn with_width(mut self, width: f32) -> Self {
+        self.width = font_width(width);
         self
     }
 
@@ -473,6 +485,7 @@ impl FontContext {
         };
         let web = WebFace {
             weight_axis: axis(b"wght"),
+            width_axis: axis(b"wdth"),
             size_axis: axis(b"opsz"),
             slant,
             data: Some(data.clone()),
@@ -762,13 +775,18 @@ impl Inner {
             .filter_map(|i| Some((*i, self.web.get(*i as usize)?)))
             .collect();
         let weight = request.weight.clamp(1, 1000);
-        for i in matching(&faces, weight, request.italic) {
+        for i in matching(&faces, request.width, weight, request.italic) {
             let web = &self.web[i as usize];
             let (low, high) = web.face.weight;
             let mut axes = Vec::new();
             if let Some((min, max)) = web.weight_axis {
                 let v = weight.max(low).min(high.max(low));
                 axes.push((*b"wght", f32::from(v).clamp(min, max).to_bits()));
+            }
+            if let Some((min, max)) = web.width_axis {
+                let (low, high) = web.face.width;
+                let v = request.width.max(low).min(high.max(low));
+                axes.push((*b"wdth", (f32::from(v) / 10.0).clamp(min, max).to_bits()));
             }
             let slanted = web.face.style != FontFaceStyle::Normal;
             let mut skew = 0;
@@ -805,7 +823,7 @@ impl Inner {
     /// Best face of a family. Does not load the font.
     fn face(&mut self, family: FamilyId, request: &FontRequest) -> Option<FontId> {
         let attributes = Attributes::new(
-            FontWidth::NORMAL,
+            FontWidth::from_ratio(f32::from(request.width) / 1000.0),
             if request.italic {
                 FontStyle::Italic
             } else {
@@ -824,9 +842,14 @@ impl Inner {
             .iter()
             .find(|a| a.tag.into_bytes() == *b"opsz")
             .map(|a| (a.min, a.max));
+        // Pages can ask for any width; what the font does not have is not another instance.
+        let within = |tag: [u8; 4], v: f32| match face.axes().iter().find(|a| a.tag.into_bytes() == tag) {
+            Some(a) if tag == *b"wdth" => v.max(a.min).min(a.max),
+            _ => v,
+        };
         let mut axes = synthesis
             .variation_settings()
-            .map(|(tag, v)| (tag.to_bytes(), v.to_bits()))
+            .map(|(tag, v)| (tag.to_bytes(), within(tag.to_bytes(), v).to_bits()))
             .collect();
         let mut opsz = opsz;
         if request.tunes() {

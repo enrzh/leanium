@@ -438,6 +438,7 @@ fn text() {
             ("for (const f of ['x', '12px', 'px serif', '12px a,', '12px ;', '', '-1px a', '12px a;b']) x.font = f; x.font", "italic bold 15px \"A B\", serif"),
             ("x.font = '12PT Arial'; x.font", "16px Arial"),
             ("x.font = '20px/1.2 A'; var m = x.measureText('abc'); [m.width, m.actualBoundingBoxLeft, m.actualBoundingBoxRight, m.actualBoundingBoxAscent, m instanceof TextMetrics].join()", "60,31,30,8,true"),
+            ("x.save(); x.font = 'condensed 20px A'; var w = [x.font, x.fontStretch]; x.fontStretch = 'expanded'; x.fontStretch = '80%'; w = w.concat(x.fontStretch).join(); x.restore(); w", "condensed 20px A,condensed,expanded"),
             ("x.textAlign = 'end'; x.textBaseline = 'top'; m = x.measureText('abc'); [m.actualBoundingBoxLeft, m.fontBoundingBoxAscent, m.fontBoundingBoxDescent, m.actualBoundingBoxAscent, m.alphabeticBaseline].join()", "61,0,14,-2,-10"),
             ("x.direction = 'rtl'; x.measureText('abc').actualBoundingBoxLeft", "1"),
             ("x.textAlign = 'x'; x.textBaseline = 'x'; x.direction = 'x'; x.wordSpacing = 'x'; [x.textAlign, x.textBaseline, x.direction, x.wordSpacing].join()", "end,top,rtl,0px"),

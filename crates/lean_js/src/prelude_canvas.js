@@ -395,12 +395,14 @@
 
     const units = { px: 1, pt: 4 / 3, pc: 16, in: 96, cm: 96 / 2.54, mm: 9.6 / 2.54, q: 2.4 / 2.54, rem: 16, em: 0, ex: 0, ch: 0, '%': 0 };
     const fontPattern = /^\s*((?:(?:normal|italic|oblique|small-caps|bold|bolder|lighter|\d{1,4}|(?:(?:ultra|extra|semi)-)?(?:condensed|expanded))\s+)*)(\d+\.?\d*|\.\d+)(px|pt|pc|in|cm|mm|q|rem|em|ex|ch|%)\s*(?:\/\s*[\w.%]+\s*)?(["'\s].*)$/i;
+    const widths = new Map([['ultra-condensed', 0.5], ['extra-condensed', 0.625], ['condensed', 0.75], ['semi-condensed', 0.875], ['normal', 1],
+      ['semi-expanded', 1.125], ['expanded', 1.25], ['extra-expanded', 1.5], ['ultra-expanded', 2]]);
     const parseFont = (text, element) => {
       const m = text.length < 2000 ? fontPattern.exec(text) : null;
       if (m === null || /[;{}!]|,\s*$/.test(m[4])) return null;
       const families = splitCss(m[4], ',').map((name) => name.trim());
       if (families.some((name) => name === '')) return null;
-      const font = { size: Number(m[2]), weight: 400, italic: false, smallCaps: false, families: families.join(', ') };
+      const font = { size: Number(m[2]), weight: 400, italic: false, smallCaps: false, stretch: 'normal', families: families.join(', ') };
       const unit = m[3].toLowerCase();
       const relative = () => (element && parseFloat(native.computed(element, 'font-size'))) || 10;
       font.size *= units[unit] || relative() * (unit === '%' ? 0.01 : unit === 'em' ? 1 : 0.5);
@@ -410,10 +412,11 @@
         else if (word === 'bold' || word === 'bolder') font.weight = 700;
         else if (word === 'lighter') font.weight = 100;
         else if (/^\d/.test(word)) font.weight = Number(word);
+        else if (widths.has(word) && word !== 'normal') font.stretch = word;
       }
       if (font.weight < 1 || font.weight > 1000) return null;
       font.text = `${font.italic ? 'italic ' : ''}${font.smallCaps ? 'small-caps ' : ''}`
-        + `${font.weight === 400 ? '' : font.weight === 700 ? 'bold ' : `${font.weight} `}${font.size}px ${font.families}`;
+        + `${font.weight === 400 ? '' : font.weight === 700 ? 'bold ' : `${font.weight} `}${font.stretch === 'normal' ? '' : `${font.stretch} `}${font.size}px ${font.families}`;
       return font;
     };
     const parseSpacing = (text, size) => {
@@ -470,7 +473,7 @@
       const rtl = direction === 'rtl'
         || (direction === 'inherit' && c.element !== null && native.computed(c.element, 'direction') === 'rtl');
       return [0, font.size, font.weight, font.italic ? 1 : 0, font.smallCaps ? 1 : 0,
-        parseSpacing(letterSpacing, font.size), parseSpacing(wordSpacing, font.size), align, baseline, rtl ? 1 : 0];
+        parseSpacing(letterSpacing, font.size), parseSpacing(wordSpacing, font.size), align, baseline, rtl ? 1 : 0, widths.get(c.s.stretch)];
     };
     const move = (c) => {
       const s = c.s;
@@ -774,6 +777,7 @@
         const font = parseFont(v, c.element);
         if (font === null) return;
         c.s.font = font;
+        c.s.stretch = font.stretch;
         c.dirty |= LETTERED;
       }
       get textAlign() { return aligns[this.#c.s.align]; }
@@ -801,7 +805,11 @@
       get fontKerning() { return this.#c.s.kerning; }
       set fontKerning(v) { this.#c.s.kerning = `${v}`; }
       get fontStretch() { return this.#c.s.stretch; }
-      set fontStretch(v) { this.#c.s.stretch = `${v}`; }
+      set fontStretch(v) {
+        if (!widths.has(`${v}`)) return;
+        this.#c.s.stretch = `${v}`;
+        this.#c.dirty |= LETTERED;
+      }
       get fontVariantCaps() { return this.#c.s.caps; }
       set fontVariantCaps(v) { this.#c.s.caps = `${v}`; }
       get textRendering() { return this.#c.s.rendering; }
