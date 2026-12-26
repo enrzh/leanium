@@ -1865,13 +1865,13 @@ impl JsHost for ShellHost {
         // In the process of a page, the browser knows the workers.
         if let Some(guest) = guest_of(&services.page.security) {
             guest.listen(services.bell.clone());
-            return true;
+            return crate::service::may_have(&services.page.security);
         }
         let guest = services.page.security.guest();
         if let Some(guest) = &guest {
             guest.listen(services.bell.clone(), Some(services.group.clone()));
         }
-        guest.is_some()
+        guest.is_some() && crate::service::may_have(&services.page.security)
     }
 
     fn service(&mut self, note: ServiceNote) -> Result<String, String> {
@@ -1879,7 +1879,7 @@ impl JsHost for ShellHost {
         if let Some(guest) = guest_of(&page) {
             return guest.told(note);
         }
-        page.guest().ok_or("there are no service workers here")?.told(note, &page)
+        page.guest().ok_or("the document can have no such workers")?.told(note, &page)
     }
 
     fn databases(&mut self) -> Option<Arc<Databases>> {

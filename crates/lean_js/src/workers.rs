@@ -586,6 +586,7 @@ struct Luggage {
     family: Arc<messages::Family>,
     trusted: TrustedTypes,
     service: bool,
+    shared: bool,
 }
 
 fn start(
@@ -631,6 +632,7 @@ fn start(
         family: shared.ports.borrow().family.clone(),
         trusted,
         service: false,
+        shared: false,
     };
     // V8 measures its limit from where the isolate is made; the rest is for
     // native code below that. Only what is touched takes memory.
@@ -982,8 +984,10 @@ pub(crate) struct Inside {
     page: Arc<Mailbox>,
     pub name: String,
     pub module: bool,
-    /// It is a service worker.
+    /// It is a service worker, or a shared one: it has no page, but whoever started it.
     pub service: bool,
+    /// It is a shared one.
+    pub shared: bool,
     /// Set by `close()`.
     pub closing: Cell<bool>,
     /// Its end of the implicit port.
@@ -1171,7 +1175,7 @@ impl JsHost for WorkerHost {
     }
     fn service(&mut self, note: service::ServiceNote) -> Result<String, String> {
         if !self.inside.service {
-            return Err("this is no service worker".to_owned());
+            return Err("there are no service or shared workers here".to_owned());
         }
         self.inside.report(Report::Service(note));
         Ok(String::new())
@@ -1206,6 +1210,7 @@ fn live(luggage: Luggage) -> Result<(), JsError> {
         name: luggage.name,
         module: luggage.module,
         service: luggage.service,
+        shared: luggage.shared,
         closing: Cell::new(false),
         port: RefCell::new(Some(luggage.port)),
         port_id: Cell::new(0),

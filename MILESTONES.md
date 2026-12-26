@@ -105,7 +105,7 @@ Frames and canvas are drawn, too. Older reference sets still show them empty (`t
 | Trusted types, `BroadcastChannel` | done | `crates/lean_shell/tests/{trusted_types,workers}.rs`, `crates/lean_js/tests/trusted.rs` |
 | HTTP/3 | partly | In `lean_net` behind the cargo feature `http3`, which is off by default; `crates/lean_net/tests/h3.rs` |
 | WebGL | open | `getContext('webgl')` returns null (`crates/lean_js/tests/canvas.rs`). |
-| Service workers, shared workers | open | No service workers. `SharedWorker` is a stub that ends with an error event. (Dedicated workers exist.) |
+| Service workers, shared workers | partly | Service workers: `lean_shell/src/service.rs`. `SharedWorker` (`service/shared.rs`, `lean_shell/tests/shared_workers.rs`, `lean_window/tests/page_shared_workers.rs`): one for the documents of an origin in a partition, not for `data:` URLs and not from `about:` documents. |
 | DevTools protocol | later | No code. `--js-console` and `--stats` are the only inspection tools. Not a criterion, see "Scope". |
 | Extensions | later | No code. Not a criterion, see "Scope". |
 | Process isolation | partly | `leanium-window --page-processes`, an experiment that is off by default: a page in a fenced process without network and profile (`leanium-page`, `lean_ipc`; `crates/lean_window/tests/page_{process,ui,sockets,media,frames}.rs`). Frames of other sites have processes of their own. Cookies for scripts, storage, databases and answers in parts and also last words, `BroadcastChannel` and service workers are written but not built (`page_{storage,streams,ends,services}.rs`), as are long pages, icons and what a crashed page says (`page_gaps.rs`), see "Processes" in `ARCHITECTURE.md`. By default all pages share one process. |

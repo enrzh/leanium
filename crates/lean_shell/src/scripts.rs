@@ -1289,6 +1289,8 @@ impl Driver {
         for note in self.security.service_news() {
             if note.what == "log" {
                 self.security.warn(format!("service worker: {}", note.texts.join(" ")));
+            } else if note.what == "shared-log" {
+                self.security.warn(format!("shared worker: {}", note.texts.join(" ")));
             } else {
                 self.answers.push_back(Answer::Service(note));
             }

@@ -13,7 +13,7 @@ use super::notes::{in_pieces, pack, unpack, Coming};
 use super::{keep, line};
 use crate::script_host::Bell;
 use crate::security::{document_of, PageSecurity};
-use crate::service::{may_have, Post};
+use crate::service::{may_share, Post};
 
 struct Letters {
     post: Weak<Post>,
@@ -29,7 +29,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A document that may have service workers. Dropping it says that it is gone.
+/// A document that may have service workers or shared ones. Dropping it says that it is gone.
 pub(crate) struct FarGuest {
     document: u32,
     post: Arc<Post>,
@@ -50,7 +50,7 @@ pub(crate) fn guest_of(page: &PageSecurity) -> Option<Arc<FarGuest>> {
         return Some(guest);
     }
     let line = line()?;
-    let document = document_of(page).filter(|_| may_have(page))?;
+    let document = document_of(page).filter(|_| may_share(page))?;
     let post = Arc::<Post>::default();
     let room = ParcelRoom::default().with_ports(true, move |room, note| {
         say(document, note, room);

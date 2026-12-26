@@ -28,15 +28,15 @@ pub(super) const MAX_START: Duration = Duration::from_secs(60);
 /// What `waitUntil` may be given.
 pub(super) const MAX_EVENT: Duration = Duration::from_secs(300);
 /// Requests of its own at a time, and those that wait.
-const MAX_FETCHES: usize = 16;
-const MAX_WAITING: usize = 1000;
+pub(super) const MAX_FETCHES: usize = 16;
+pub(super) const MAX_WAITING: usize = 1000;
 /// Events that have not ended.
 const MAX_EVENTS: usize = 1000;
-const FETCH_TIME: Duration = Duration::from_secs(300);
+pub(super) const FETCH_TIME: Duration = Duration::from_secs(300);
 /// Bytes of an answer that script has not read.
-const ENOUGH: usize = 1 << 20;
+pub(super) const ENOUGH: usize = 1 << 20;
 /// Bytes of one answer, and of those that wait for script to pass them on.
-const MAX_BODY: usize = 512 << 20;
+pub(super) const MAX_BODY: usize = 512 << 20;
 const MAX_VEIL: usize = 32 << 20;
 /// Bytes of all answers that are arriving and that nobody may read.
 const MAX_VEILING: usize = 2 * MAX_VEIL;
@@ -46,7 +46,7 @@ const MAX_PIECE: usize = 1 << 20;
 const MAX_HEAD: usize = 1 << 20;
 /// Bytes of what the worker is sent with its events, and of what it sends with
 /// requests that wait.
-const MAX_CARRIED: usize = 64 << 20;
+pub(super) const MAX_CARRIED: usize = 64 << 20;
 /// What a worker is told before its script has run, without its events: so many notes with so
 /// many bytes, then its questions fail. With twice as many it is ended.
 const MAX_TOLD: usize = 1000;
@@ -55,11 +55,11 @@ const MAX_TOLD_BYTES: usize = 16 << 20;
 const EACH_NOTE: usize = 256;
 const EACH_TEXT: usize = 32;
 /// Characters of what a page hears of an error.
-const MAX_LOG: usize = 1000;
+pub(super) const MAX_LOG: usize = 1000;
 pub(super) const MAX_SCRIPT: usize = 8 << 20;
-const MAX_SCRIPTS: usize = 200;
+pub(super) const MAX_SCRIPTS: usize = 200;
 /// Those that are fetched at a time.
-const MAX_IMPORTERS: usize = 6;
+pub(super) const MAX_IMPORTERS: usize = 6;
 /// Answers whose addresses are known. One that is forgotten counts as made by
 /// the worker.
 const MAX_SOURCES: usize = 1000;
@@ -129,7 +129,7 @@ impl Source {
 }
 
 /// The body of a request that waits.
-fn bytes_of((request, options): &(FetchRequest, FetchOptions)) -> usize {
+pub(super) fn bytes_of((request, options): &(FetchRequest, FetchOptions)) -> usize {
     request.body.as_ref().map_or(0, String::len) + options.body.as_ref().map_or(0, Vec::len)
 }
 
@@ -217,7 +217,7 @@ impl Running {
             source: script.text,
             allow_eval: page.allows_eval() && page.allows_wasm(),
         };
-        let begin = Beginning { jitless: JITLESS.load(Ordering::Relaxed), module: version.module, source, about, languages: net.languages().to_vec() };
+        let begin = Beginning { jitless: JITLESS.load(Ordering::Relaxed), module: version.module, source, about, languages: net.languages().to_vec(), shared: false };
         let plan = Plan { begin, page: page.clone(), place: place.clone(), group, profile: net.profile().clone() };
         let running = Arc::new(Running {
             version: version.id,
@@ -509,7 +509,8 @@ impl Running {
                     self.send(ServiceNote::new("sweep", 0, Vec::new()));
                 }
             }
-            ServiceReport::Ended => {}
+            // Only shared workers have connections.
+            ServiceReport::Ended | ServiceReport::Socket(_) => {}
         }
     }
 

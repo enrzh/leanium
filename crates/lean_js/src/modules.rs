@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use lean_dom::NodeId;
 use url::Url;
 
-use crate::error::JsError;
+use crate::error::{JsError, JsErrorKind};
 use crate::event_loop;
 use crate::ffi;
 use crate::policy::{self, ScriptMeta};
@@ -540,7 +540,11 @@ pub(crate) fn run(scope: &mut v8::PinScope, script: &ModuleScript) -> Result<(),
         Some(Entry::Ready(_))
     );
     let Some((_, promise)) = evaluate(tc, &script.key) else {
-        let thrown = event_loop::caught(tc);
+        let mut thrown = event_loop::caught(tc);
+        // None of it has run, which whoever made a worker is to hear.
+        if ffi::shared(tc).inside.is_some() && thrown.error.kind == JsErrorKind::Exception {
+            thrown.error.kind = JsErrorKind::Compile;
+        }
         if arrived && event_loop::fire_error(tc, &thrown) {
             return Ok(());
         }

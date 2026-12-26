@@ -277,7 +277,7 @@
         return internals.filledSheet(new CSSStyleSheet({ baseURL: arguments[2] }), name);
       }
       if (call === 20) return internals.isValid(name);
-      if (call === 29) return apply(service().note, undefined, apply(slice, arguments, [1]));
+      if (call === 29) return apply(services === 3 || begins(name, 'shared-') ? work().sharedNote : service().note, undefined, apply(slice, arguments, [1]));
       if (call === 30) return internals.permissionAnswered?.(name, arguments[2]);
       if (call === 31) return internals.fontAnswered?.(name, arguments[2]);
       if (call === 24) return goToFragment(name, arguments[2], { user: true, element: arguments[3] });
