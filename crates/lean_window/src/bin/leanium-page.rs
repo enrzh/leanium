@@ -180,6 +180,11 @@ impl Requests {
 
 /// Sends, and waits for room if there is none.
 fn send(port: &Port, about: u64, message: Up) -> Result<(), String> {
+    if matches!(message, Up::Favor(Favor::Save { .. })) {
+        // It would overtake a file that was made before it, and the press of the user is
+        // for the first of them. If that takes too long, so be it.
+        port.flush(PATIENCE);
+    }
     let message: FromHelper<Up> = Sent::Own(message);
     loop {
         match port.send(about, &message) {

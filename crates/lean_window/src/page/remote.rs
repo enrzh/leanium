@@ -633,6 +633,13 @@ impl Remote<'_> {
         })))
     }
 
+    /// Hands on the files that have arrived.
+    fn send_saved(&mut self, post: &Post) {
+        for save in self.saved() {
+            post.send(PageEvent::Update(self.passed, Update::Save(save)));
+        }
+    }
+
     /// Takes in what the page process says.
     fn hear(&mut self, about: u64, message: Up, post: &Post) -> Result<(), String> {
         match message {
@@ -656,6 +663,10 @@ impl Remote<'_> {
             Up::Ask(_) | Up::Want(_) | Up::Saved(_) | Up::Meta(..) => {}
             Up::Socket(_) | Up::Decoder(_) | Up::Decode(_) | Up::Speaker(_) => {}
             Up::Favor(favor) => {
+                if matches!(favor, Favor::Save { .. }) {
+                    // The page has made these before, so the press is for one of them.
+                    self.send_saved(post);
+                }
                 if let Some(event) = self.favor(about, favor)? {
                     post.send(event);
                 }
@@ -923,7 +934,7 @@ pub(super) fn show(
         }
         if let Some(r) = remote.as_mut() {
             r.attend(post);
-            r.saved().into_iter().for_each(|save| post.send(PageEvent::Update(r.passed, Update::Save(save))));
+            r.send_saved(post);
         }
         let waits = remote.as_ref().and_then(|r| r.far.waits());
         let (request, rows) = {
