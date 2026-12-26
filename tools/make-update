@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Makes what the updater of Leanium fetches, from finished apps:
+
+    tools/make-update APP... --out DIR --address https://HOST/PATH/ --key FILE
+    tools/make-update APP... --address https://HOST/PATH/ --dry-run
+
+For each app an archive, and one list of versions, `updates.list`, that has all of them and is
+signed with the key in FILE. The apps have to be signed with a Developer ID, hardened, notarized
+and stapled; only --unsigned, for tests, takes others. --dry-run checks everything and says what
+would be made, but needs no key and writes nothing. Nothing is ever uploaded, and the key is only
+handed on by its path to `leanium-sign` (cargo build --release -p lean_update --example leanium-sign).
+See UPDATES.md.
+"""
+
+import argparse
+import gzip
+import hashlib
+import io
+import os
+import plistlib
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+IDENTIFIER = "de.aiity.leanium"
+PROGRAMS = ["leanium-window", "leanium-watch", "leanium-page", "leanium-decode", "leanium-gpu"]
+SYSTEMS = {"arm64": "macos-arm64", "x86_64": "macos-x86_64"}
+LIST = "updates.list"
+MOST = 1 << 30
+
+
+def stop(why):
+    sys.exit(f"make-update: {why}")
+
+
+def output(*command):
+    done = subprocess.run([str(c) for c in command], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    return done.returncode, done.stdout
+
+
+def version(text, parts=None):
+    """Three numbers, as the updater reads them."""
+    numbers = str(text).split(".")
+    if parts:
+        numbers += ["0"] * (3 - len(numbers))
+    if len(numbers) != 3 or not all(re.fullmatch(r"0|[1-9][0-9]{0,5}", n) for n in numbers):
+        stop(f"{text} is no version like 1.2.3")
+    return ".".join(numbers)
+
+
+def look_at(app, unsigned):
+    """What the list says about an app."""
+    try:
+        with open(app / "Contents/Info.plist", "rb") as file:
+            info = plistlib.load(file)
+    except (OSError, ValueError) as error:
+        stop(f"{app} is no app: {error}")
+    if info.get("CFBundleIdentifier") != IDENTIFIER:
+        stop(f"{app} is not Leanium")
+    systems = None
+    for name in PROGRAMS:
+        code, archs = output("lipo", "-archs", app / "Contents/MacOS" / name)
+        archs = set(archs.split())
+        if code or not archs <= set(SYSTEMS):
+            stop(f"{name} of {app} is missing or no program")
+        systems = archs if systems is None else systems & archs
+    if not systems:
+        stop(f"the programs of {app} are for different processors")
+    if not unsigned:
+        check(app)
+    # The updater reads it as text.
+    if b"<key>CFBundleShortVersionString</key>" not in (app / "Contents/Info.plist").read_bytes():
+        stop(f"the Info.plist of {app} is not in XML")
+    return {
+        "version": version(info.get("CFBundleShortVersionString")),
+        "needs": version(info.get("LSMinimumSystemVersion", "11.0"), parts=3),
+        "systems": sorted(SYSTEMS[a] for a in systems),
+    }
+
+
+def check(app):
+    """Whether the system will let others run it, and whose it is."""
+    code, says = output("codesign", "--verify", "--deep", "--strict", "-R=anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13]", app)
+    if code:
+        stop(f"{app} is not signed with a Developer ID:\n{says}")
+    teams = set()
+    for path in [app] + [app / "Contents/MacOS" / name for name in PROGRAMS]:
+        _, says = output("codesign", "--display", "--verbose=4", path)
+        if not re.search(r"flags=0x[0-9a-f]+\([^)]*\bruntime\b", says):
+            stop(f"{path} is not hardened (codesign --options runtime)")
+        teams.update(re.findall(r"^TeamIdentifier=(.*)$", says, re.M))
+    if len(teams) != 1 or not re.fullmatch(r"[A-Z0-9]{10}", next(iter(teams))):
+        stop(f"the programs of {app} are not all signed by one team")
+    code, says = output("xcrun", "stapler", "validate", app)
+    if code:
+        stop(f"{app} has no ticket of the notary (xcrun stapler staple):\n{says}")
+
+
+def pack(app):
+    """The archive: the same bytes each time for the same app."""
+    out = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", fileobj=out, compresslevel=9, mtime=0) as packed:
+        with tarfile.open(fileobj=packed, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+            for path in [app] + sorted(app.rglob("*")):
+                name = str(Path("Leanium.app") / path.relative_to(app))
+                if path.is_symlink() or not (path.is_dir() or path.is_file()):
+                    stop(f"{path} is neither a file nor a folder, which the updater does not unpack")
+                if not re.fullmatch(r"[ -~]+", name) or re.search(r"[\\:]", name):
+                    stop(f"{path} has a name that the updater does not take")
+                entry = tarfile.TarInfo(name)
+                if path.is_dir():
+                    entry.type, entry.mode = tarfile.DIRTYPE, 0o755
+                    tar.addfile(entry)
+                else:
+                    data = path.read_bytes()
+                    entry.size, entry.mode = len(data), 0o755 if os.access(path, os.X_OK) else 0o644
+                    tar.addfile(entry, io.BytesIO(data))
+    return out.getvalue()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("apps", type=Path, nargs="+", metavar="APP", help="Leanium.app, one for each processor")
+    parser.add_argument("--address", required=True, help="where the archives will be")
+    parser.add_argument("--out", type=Path, help="folder for the archives and the list; no other archive is ever replaced")
+    parser.add_argument("--key", type=Path, help="file with the key, made by leanium-sign --new-key")
+    parser.add_argument("--days", type=int, default=90, help="so long the list counts (default 90): make a new one before that")
+    parser.add_argument("--dry-run", action="store_true", help="check and tell, but write nothing")
+    parser.add_argument("--unsigned", action="store_true", help="for tests: take apps that no one else could run")
+    target = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target")
+    parser.add_argument("--signer", type=Path, default=target / "release/examples/leanium-sign")
+    args = parser.parse_args()
+    if sys.platform != "darwin":
+        stop("only on macOS")
+    if not re.fullmatch(r"https://[^/@\\\s]+/[!-~]*", args.address):
+        stop("--address has to be an https address with a / behind the host")
+    if not 1 <= args.days <= 400:
+        stop("--days has to be from 1 to 400")
+    if not args.dry_run and not (args.out and args.key):
+        stop("--out and --key are needed, or --dry-run")
+
+    made = int(time.time())
+    lines, files, known = ["leanium-updates 1", f"made {made}", f"until {made + args.days * 86400}"], {}, set()
+    for app in args.apps:
+        app = app.resolve()
+        about = look_at(app, args.unsigned)
+        archive = pack(app)
+        if len(archive) > MOST:
+            stop(f"{app} is too large")
+        name = f"Leanium-{about['version']}-{'-'.join(s[len('macos-'):] for s in about['systems'])}.tar.gz"
+        files[name] = archive
+        for system in about["systems"]:
+            if (about["version"], system) in known:
+                stop(f"there are two apps with {about['version']} for {system}")
+            known.add((about["version"], system))
+            digest = hashlib.sha256(archive).hexdigest()
+            lines.append(f"app {about['version']} {system} {about['needs']} {len(archive)} {digest} {args.address.rstrip('/')}/{name}")
+    text = "\n".join(lines) + "\n"
+    if args.dry_run:
+        print(text + "(not signed, nothing written)")
+        return
+
+    changed = [name for name, data in files.items() if (args.out / name).exists() and (args.out / name).read_bytes() != data]
+    if changed:
+        stop(f"{changed[0]} is there already and is another one: a version that is out is never changed")
+    if not args.signer.is_file():
+        stop(f"no {args.signer}; build it first: cargo build --release -p lean_update --example leanium-sign")
+    signed = subprocess.run([str(args.signer.resolve()), str(args.key)], input=text.encode(), stdout=subprocess.PIPE)
+    if signed.returncode or not signed.stdout.startswith(text.encode()):
+        stop("the list was not signed, nothing is written")
+    args.out.mkdir(parents=True, exist_ok=True)
+    files[LIST] = signed.stdout
+    # The list last: it must not speak of what is not there.
+    for name, data in files.items():
+        with tempfile.NamedTemporaryFile(dir=args.out, prefix=".make-update-", delete=False) as file:
+            file.write(data)
+        os.chmod(file.name, 0o644)
+        os.replace(file.name, args.out / name)
+        print(args.out / name)
+
+
+if __name__ == "__main__":
+    main()
