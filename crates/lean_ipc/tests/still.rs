@@ -48,6 +48,9 @@ fn messages_arrive_as_sent() {
     assert!(is_refused(&Up::Want(Want { frame: Some(much), ..Want::default() })));
     there_and_back(Down::Piece(vec![7]));
     there_and_back(Down::Refused("no".into()));
+    there_and_back(Down::FindLink("next".into()));
+    there_and_back(Up::Link(Some([1.0, 2.0, 3.0, 4.0])));
+    there_and_back(Up::Link(None));
 }
 
 #[test]
@@ -66,6 +69,16 @@ fn hostile(message: &Up, change: impl FnOnce(&mut Vec<u8>)) -> Result<Up, lean_i
     let mut frames = Frames::default();
     frames.push(&bytes, &mut Vec::new());
     frames.next::<Up>().map(|m| m.expect("whole").message)
+}
+
+#[test]
+fn a_link_is_somewhere() {
+    let far = hostile(&Up::Link(Some([f32::INFINITY, f32::NAN, -5.0, 1e30])), |_| {});
+    // Either refused or cut to places that can be reckoned with.
+    if let Ok(got) = far {
+        let Up::Link(Some(area)) = got else { panic!("{got:?}") };
+        assert!(area.iter().all(|v| v.abs() <= 1e8) && area[2] >= 0.0, "{area:?}");
+    }
 }
 
 fn post(files: Vec<(u32, u64)>) -> Up {

@@ -37,6 +37,19 @@ const PICTURES: &str = "<title>waits</title><script>
     };
     onload = next</script>";
 
+/// The user works the controls: the page itself never does anything. The film has
+/// no end, and the button is at the left, the line from 44 to 192, the volume from 236
+/// to 292.
+const CONTROLS: &str = "<title>waits</title><style>body { margin: 0 }</style>
+    <video id=v controls loop src=/red.mp4 style='position:absolute;left:0;top:0;width:300px;height:150px'></video>
+    <div id=d style='position:absolute;top:200px'></div><script>
+    const say = (what) => d.append(what + '; ');
+    v.onerror = () => say('error ' + v.error.message);
+    v.onplaying = () => say('did play');
+    v.onpause = () => say('did pause');
+    v.onseeked = () => { if (v.paused) say('did seek ' + (v.currentTime > 0)) };
+    v.onvolumechange = () => say('volume ' + v.volume)</script>";
+
 /// Returns the address, and the ranges that were asked for.
 fn serve(page: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -73,8 +86,13 @@ fn serve(page: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
 }
 
 fn shows(name: &str, url: &str, text: &str) {
+    does(name, url, &format!("wait-for {text}"));
+}
+
+/// Opens the page and does what the lines say.
+fn does(name: &str, url: &str, lines: &str) {
     let file = std::env::temp_dir().join(format!("lean_window-page-media-{name}-{}.txt", std::process::id()));
-    std::fs::write(&file, format!("open {url}\nwait-loaded\nwait-for {text}\nquit\n")).unwrap();
+    std::fs::write(&file, format!("open {url}\nwait-loaded\n{lines}\nquit\n")).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_leanium-window"))
         .args(["--offscreen", "--page-processes", "--local-only", "--size", "640x480", "--script"])
         .arg(&file)
@@ -92,6 +110,15 @@ fn a_film_plays_in_a_page_process() {
     shows("film", &url, "ended 64x32");
     // The part that the player wants gets through to the server.
     assert!(asked.lock().unwrap().iter().any(|r| r.starts_with("0-")), "{:?}", asked.lock().unwrap());
+}
+
+#[test]
+fn the_controls_of_a_film_work_in_a_page_process() {
+    let (url, _) = serve(CONTROLS);
+    // Points are those of the window: the page begins 74 px below its top.
+    let steps = [(18, "did play"), (18, "did pause"), (114, "did seek true"), (264, "volume 0.5")];
+    let lines: Vec<String> = steps.iter().map(|(x, text)| format!("click {x} 206\nwait-for {text}\nwait 200")).collect();
+    does("controls", &url, &lines.join("\n"));
 }
 
 #[test]

@@ -260,6 +260,76 @@ fn a_script_waits_for_each_answer() {
     t.titled("true,n,false");
 }
 
+/// The strip has another colour once the button is down. The page itself is white, and
+/// so is a row that is missing.
+const BEHIND: &str = "<title>-</title><style>#s { position: absolute; left: 0; top: 200px; width: 50px; height: 120px; background: #123456 } button { display: block; width: 200px; height: 100px }</style>
+<button onmousedown='s.style.background = `#654321`' onclick='alert(`pressed`)'>x</button><div id=s></div>
+<script>setTimeout(() => alert('early'), 300)</script>";
+
+#[test]
+fn the_page_is_seen_behind_a_dialog() {
+    let (at, _) = serve(&[("/behind", BEHIND)]);
+    let mut t = Bench::new("behind");
+    t.b.navigate(&format!("{at}/behind"), Instant::now());
+    // In the strip, beside the dialog.
+    let color = |t: &Bench| t.pixels[(290 + HEIGHT as usize) * SIZE.0 as usize + 5] & 0xff_ffff;
+    // The window may be darker behind the dialog, but the channels keep their order.
+    let ordered = |c: u32, up: bool| {
+        let (r, g, b) = (c >> 16, c >> 8 & 0xff, c & 0xff);
+        if up { r < g && g < b } else { r > g && g > b }
+    };
+    let shows = |t: &mut Bench, message: &str, up: bool| {
+        t.until(message, |b| b.dialog().is_some_and(|d| d.1 == message));
+        let start = Instant::now();
+        while t.b.loading() || !ordered(color(t), up) {
+            assert!(start.elapsed() < Duration::from_secs(20), "{message}: {:06x}", color(t));
+            t.step();
+        }
+        assert!(t.b.dialog().is_some());
+    };
+    shows(&mut t, "early", true);
+    t.key("Enter");
+    t.until("no dialog", |b| b.dialog().is_none());
+    t.click(20.0, 20.0);
+    shows(&mut t, "pressed", false);
+}
+
+/// Every row has another size after each step, and the script is long enough for the
+/// browser to ask for rows of the layout before meanwhile.
+const GROWS: &str = "<title>grows</title><div id=g style='height:9000px;width:700px;background:#123456'></div><script>
+let n = 0;
+const step = () => {
+  const end = performance.now() + 15;
+  while (performance.now() < end);
+  g.style.width = 700 + n % 7 * 40 + 'px';
+  g.style.height = 9000 - n % 5 * 100 + 'px';
+  if (++n < 60) setTimeout(step, 5); else document.title = 'grown';
+};
+setTimeout(step, 50);</script>";
+
+#[test]
+fn a_page_that_changes_its_size_meanwhile_is_kept() {
+    let (at, _) = serve(&[("/grows", GROWS)]);
+    let mut t = Bench::new("grows");
+    t.b.navigate(&format!("{at}/grows"), Instant::now());
+    let (start, mut turn) = (Instant::now(), 0);
+    while t.b.title() != "grown" {
+        assert!(start.elapsed() < Duration::from_secs(30), "the page is given up: {:?}", t.b.title());
+        turn += 1;
+        // New rows are wanted all the time, and the window changes its size, too.
+        t.b.scroll_to((turn * 97 % 8000) as f32, Instant::now());
+        if turn % 10 == 0 {
+            let size = (SIZE.0 + turn / 10 % 3 * 50, SIZE.1);
+            t.b.resize(size, 1.0, Instant::now());
+            t.pixels.resize((size.0 * size.1) as usize, 0);
+        }
+        t.step();
+    }
+    assert_eq!(t.eval("n"), "60");
+    t.b.scroll_to(0.0, Instant::now());
+    t.until("all rows", |b| b.complete());
+}
+
 const AROUND: &str = "<title>-</title><script>onmessage = (e) => { document.title = e.data };</script>
 <iframe src=/inner style='display:block;width:300px;height:200px'></iframe>";
 const INNER: &str = "<a href=/data download='mine.txt' style='display:block;width:200px;height:40px'>x</a>
