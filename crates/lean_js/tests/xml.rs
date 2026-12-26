@@ -89,8 +89,8 @@ fn events_made_the_old_way() {
         &[
             ("const e = document.createEvent('CustomEvent'); e.initCustomEvent('a', true, false, 3); [e instanceof CustomEvent, e.type, e.bubbles, e.detail].join()", "true,a,true,3"),
             ("const m = document.createEvent('MouseEvents'); m.initMouseEvent('click', true, true, window, 1, 0, 0, 5, 6); [m.clientX, m.clientY, m.view === window].join()", "5,6,true"),
-            ("['Event', 'HTMLEvents', 'KeyboardEvent', 'UIEvents', 'MessageEvent', 'StorageEvent', 'TouchEvent', 'DragEvent'].map((k) => document.createEvent(k).constructor.name).join()", "Event,Event,KeyboardEvent,UIEvent,MessageEvent,StorageEvent,TouchEvent,DragEvent"),
-            ("['toString', '__proto__', 'PopStateEvent', ''].map((k) => { try { return document.createEvent(k); } catch (e) { return e.name; } }).join()", "NotSupportedError,NotSupportedError,NotSupportedError,NotSupportedError"),
+            ("['Event', 'HTMLEvents', 'KeyboardEvent', 'UIEvents', 'MessageEvent', 'StorageEvent', 'DragEvent'].map((k) => document.createEvent(k).constructor.name).join()", "Event,Event,KeyboardEvent,UIEvent,MessageEvent,StorageEvent,DragEvent"),
+            ("['toString', '__proto__', 'PopStateEvent', 'TouchEvent', ''].map((k) => { try { return document.createEvent(k); } catch (e) { return e.name; } }).join()", "NotSupportedError,NotSupportedError,NotSupportedError,NotSupportedError,NotSupportedError"),
         ],
     );
 }
