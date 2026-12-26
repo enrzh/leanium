@@ -850,3 +850,39 @@ fn script_gives_the_keyboard_to_a_far_frame() {
     t.key("e");
     t.until("one", |t| t.eval("all()") == "d|ae|c");
 }
+
+/// The page takes a second to say what was pressed.
+const SLOW: Pages = &[
+    ("/", "", "<title>-</title><iframe id=f src='FAR/field' width=300 height=200 style='position:absolute;left:0;top:50px'></iframe><script>
+        onmessage = (e) => document.title = e.data;
+        const busy = (ms) => { const start = performance.now(); while (performance.now() - start < ms); };
+        f.onpointerover = () => busy(1000);
+        onresize = () => f.dataset.width = innerWidth</script>"),
+    ("/field", "", "<input id=i style='position:absolute;left:10px;top:10px;width:200px;height:30px'><script>
+        i.oninput = () => parent.postMessage('typed ' + i.value, '*')</script>"),
+    ("/next", "", "<title>next</title>"),
+];
+
+#[test]
+fn a_size_and_the_way_out_do_not_wait_for_keys() {
+    let mut t = Bench::open(SLOW);
+    t.click(20.0, 70.0);
+    for key in ["a", "b"] {
+        t.key(key);
+    }
+    // The keys still go where the press went, in their order.
+    let size = (SIZE.0 - 40, SIZE.1);
+    t.b.resize(size, 1.0, Instant::now());
+    t.pixels = vec![0; (size.0 * size.1) as usize];
+    t.key("c");
+    t.titled("typed abc");
+    t.until("the size", |t| t.eval("f.dataset.width === `${innerWidth}`") == "true");
+    let next = t.eval("location.origin + '/next'");
+    t.click(20.0, 70.0);
+    t.key("d");
+    t.b.navigate(&next, Instant::now());
+    t.titled("next");
+    // Nothing of it is typed there.
+    t.key("e");
+    assert_eq!(t.eval("document.body.textContent"), "");
+}

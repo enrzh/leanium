@@ -949,7 +949,10 @@ pub(super) fn show(
                     r.far.give_up_keys(s.sent);
                 }
             }
-            if (s.requests.is_empty() || held.is_some()) && s.wanted.1.is_empty() && !s.news {
+            // But not what is no input: to leave, or another size.
+            let ahead = held.and_then(|_| far::overtakes(&s.requests));
+            let has_next = if held.is_some() { ahead.is_some() } else { !s.requests.is_empty() };
+            if !has_next && s.wanted.1.is_empty() && !s.news {
                 s.quiet = remote.as_ref().is_none_or(|r| r.quiet());
                 s = match held {
                     Some(until) => mailbox.wake.wait_timeout(s, until - now).unwrap_or_else(|e| e.into_inner()).0,
@@ -960,7 +963,13 @@ pub(super) fn show(
                 continue;
             }
             s.news = false;
-            let request = if held.is_some() { None } else { s.requests.pop_front() };
+            let request = match ahead {
+                // Numbers only go up, so that it has that of the last one before the keys.
+                Some(at) => s.requests.remove(at).map(|(_, request)| (remote.as_ref().map_or(0, |r| r.passed), request)),
+                None if held.is_some() => None,
+                None => s.requests.pop_front(),
+            };
+            let ahead = ahead.is_some();
             let mut rows = Vec::new();
             if request.is_none() {
                 if remote.as_ref().is_some_and(|r| s.wanted.0 == r.layout) {
@@ -973,6 +982,9 @@ pub(super) fn show(
         };
         if let Some((number, request)) = request {
             let mut passed = false;
+            if let Some(r) = remote.as_mut().filter(|_| ahead) {
+                r.idle = false;
+            }
             match request {
                 Request::Session(command) => {
                     // Nothing keeps the user on a page whose process is gone.
@@ -1002,7 +1014,7 @@ pub(super) fn show(
                 Request::Crash => std::process::abort(),
             }
             // What was passed on is done when the page process says so.
-            if !passed {
+            if !passed && !ahead {
                 mailbox.lock().done = number;
             }
             continue;

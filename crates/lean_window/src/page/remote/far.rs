@@ -37,7 +37,7 @@ use lean_ipc::act::Act;
 use lean_ipc::far_frame::{block, Near, Opened, Place, State, Word, MAX_CHUNK, MAX_FRAMES};
 use lean_shell::security::{Away, Embedder, Landed};
 
-pub(super) use input::{is_too_much, is_typed};
+pub(super) use input::{is_too_much, is_typed, overtakes};
 
 use super::*;
 use crate::far_page::{ground, Under};
