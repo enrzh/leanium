@@ -20,6 +20,12 @@ INTS(int, uint) INTS(int2, uint2) INTS(int3, uint3) INTS(int4, uint4)
 #define WHOLE(F, I, U) static inline I whole(F v) { U b = as_type<U>(v); \
   return I(clamp(as_type<F>(select(b, U(0u), (b & U(0x7fffffffu)) > U(0x7f800000u))), F(-2147483648.0f), F(2147483520.0f))); }
 WHOLE(float, int, uint) WHOLE(float2, int2, uint2) WHOLE(float3, int3, uint3) WHOLE(float4, int4, uint4)
+static inline float4 look(Flat s, float2 p) { return s.t.sample(s.s, p); }
+static inline float4 look(Flat s, float2 p, bias v) { return s.t.sample(s.s, p, v); }
+static inline float4 look(Flat s, float2 p, level v) { return s.t.sample(s.s, p, v); }
+static inline float4 look(Cube s, float3 p) { return s.t.sample(s.s, p); }
+static inline float4 look(Cube s, float3 p, bias v) { return s.t.sample(s.s, p, v); }
+static inline float4 look(Cube s, float3 p, level v) { return s.t.sample(s.s, p, v); }
 static inline uint at(int i, uint n) { return min(as_type<uint>(i), n - 1u); }
 static inline float2 proj(float3 p) { return p.xy / p.z; }
 static inline float2 proj(float4 p) { return p.xy / p.w; }
@@ -44,24 +50,48 @@ static inline float bend(float i, float n, float e) {
 }
 ";
 
+/// The text of an argument, which may have calls and changes in it. It can be written once only: [`Once::text`]
+/// takes it away, and there is no copy. What needs it more often wants a function in [`PRELUDE`].
+#[derive(Default)]
+pub struct Once(String);
+
+impl Once {
+    pub fn new(text: String) -> Once {
+        Once(text)
+    }
+    fn text(self) -> String {
+        self.0
+    }
+    /// As a value of type `to`.
+    fn wide(self, from: Type, to: Type) -> String {
+        if from == to { self.0 } else { format!("{}({})", name_of(to), self.0) }
+    }
+}
+
 /// The result of calling `name` with arguments of these types and texts, or
 /// `None` if there is no such function.
-pub fn call(name: &str, types: &[Type], a: &[String], stage: Stage, derivatives: bool) -> Option<(Type, String)> {
+pub fn call(name: &str, types: &[Type], args: Vec<Once>, stage: Stage, derivatives: bool) -> Option<(Type, String)> {
+    if args.len() != types.len() || args.len() > 3 {
+        return None;
+    }
+    let mut args = args.into_iter();
+    let mut next = || args.next().unwrap_or_default();
+    // Those that are not there are empty. The compiler sees to it that none is used twice.
+    let (x, y, z) = (next(), next(), next());
     let first = *types.first()?;
     let rows = first.rows;
     let is_vec = |t: Type| t.is_plain() && t.base == Base::Float && !t.is_matrix();
     let floats = types.iter().all(|t| is_vec(*t));
     let same = types.iter().all(|t| *t == first);
     let one = rows == 1;
-    let wide = |i: usize| if types[i] == first { a[i].clone() } else { format!("{}({})", name_of(first), a[i]) };
     // All of the first type, or those from `from` on a single number for all parts.
     let fits = |count: usize, from: usize| {
         floats && types.len() == count && types.iter().enumerate().all(|(i, t)| *t == first || (i >= from && *t == FLOAT))
     };
     if fits(1, 1) {
         let plain = match name {
-            "radians" => return Some((first, format!("({} * 0.017453292519943295f)", a[0]))),
-            "degrees" => return Some((first, format!("({} * 57.29577951308232f)", a[0]))),
+            "radians" => return Some((first, format!("({} * 0.017453292519943295f)", x.text()))),
+            "degrees" => return Some((first, format!("({} * 57.29577951308232f)", x.text()))),
             "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "exp" | "log" | "exp2" | "log2" | "sqrt" | "abs" | "sign" | "floor" | "ceil"
             | "fract" => Some(name),
             "inversesqrt" => Some("rsqrt"),
@@ -70,24 +100,23 @@ pub fn call(name: &str, types: &[Type], a: &[String], stage: Stage, derivatives:
             "fwidth" if derivatives && stage == Stage::Fragment => Some(name),
             "normalize" if one => Some("sign"),
             "normalize" => Some(name),
-            "length" => return Some((FLOAT, format!("{}({})", if one { "abs" } else { "length" }, a[0]))),
+            "length" => return Some((FLOAT, format!("{}({})", if one { "abs" } else { "length" }, x.text()))),
             _ => None,
         };
         if let Some(plain) = plain {
-            return Some((first, format!("{plain}({})", a[0])));
+            return Some((first, format!("{plain}({})", x.text())));
         }
     }
     if fits(2, 2) {
-        let (x, y) = (&a[0], &a[1]);
         match name {
-            "atan" => return Some((first, format!("atan2({x}, {y})"))),
-            "pow" => return Some((first, format!("pow({x}, {y})"))),
-            "distance" if one => return Some((FLOAT, format!("abs({x} - {y})"))),
-            "distance" => return Some((FLOAT, format!("distance({x}, {y})"))),
-            "dot" if one => return Some((FLOAT, format!("({x} * {y})"))),
-            "dot" => return Some((FLOAT, format!("dot({x}, {y})"))),
-            "cross" if rows == 3 => return Some((first, format!("cross({x}, {y})"))),
-            "reflect" => return Some((first, format!("{}({x}, {y})", if one { "mirror" } else { "reflect" }))),
+            "atan" => return Some((first, format!("atan2({}, {})", x.text(), y.text()))),
+            "pow" => return Some((first, format!("pow({}, {})", x.text(), y.text()))),
+            "distance" if one => return Some((FLOAT, format!("abs({} - {})", x.text(), y.text()))),
+            "distance" => return Some((FLOAT, format!("distance({}, {})", x.text(), y.text()))),
+            "dot" if one => return Some((FLOAT, format!("({} * {})", x.text(), y.text()))),
+            "dot" => return Some((FLOAT, format!("dot({}, {})", x.text(), y.text()))),
+            "cross" if rows == 3 => return Some((first, format!("cross({}, {})", x.text(), y.text()))),
+            "reflect" => return Some((first, format!("{}({}, {})", if one { "mirror" } else { "reflect" }, x.text(), y.text()))),
             _ => {}
         }
     }
@@ -99,33 +128,31 @@ pub fn call(name: &str, types: &[Type], a: &[String], stage: Stage, derivatives:
             _ => "",
         };
         if !word.is_empty() {
-            return Some((first, format!("{word}({}, {})", a[0], wide(1))));
+            return Some((first, format!("{word}({}, {})", x.text(), y.wide(types[1], first))));
         }
     }
     if name == "step" && floats && types.len() == 2 && (same || first == FLOAT) {
         let ty = types[1];
-        let edge = if same { a[0].clone() } else { format!("{}({})", name_of(ty), a[0]) };
-        return Some((ty, format!("step({edge}, {})", a[1])));
+        return Some((ty, format!("step({}, {})", x.wide(first, ty), y.text())));
     }
     if name == "smoothstep" && floats && types.len() == 3 && types[0] == types[1] && (same || first == FLOAT) {
         let ty = types[2];
-        let edge = |i: usize| if same { a[i].clone() } else { format!("{}({})", name_of(ty), a[i]) };
-        return Some((ty, format!("smoothstep({}, {}, {})", edge(0), edge(1), a[2])));
+        return Some((ty, format!("smoothstep({}, {}, {})", x.wide(first, ty), y.wide(first, ty), z.text())));
     }
     match name {
         "clamp" if fits(3, 1) && types[1] == types[2] => {
             // With bounds the wrong way round, Metal says nothing about the result.
-            return Some((first, format!("min(max({}, {}), {})", a[0], wide(1), wide(2))));
+            return Some((first, format!("min(max({}, {}), {})", x.text(), y.wide(types[1], first), z.wide(types[2], first))));
         }
-        "mix" if fits(3, 2) => return Some((first, format!("mix({}, {}, {})", a[0], a[1], wide(2)))),
+        "mix" if fits(3, 2) => return Some((first, format!("mix({}, {}, {})", x.text(), y.text(), z.wide(types[2], first)))),
         "faceforward" if fits(3, 3) => {
-            return Some((first, format!("{}({}, {}, {})", if one { "facing" } else { "faceforward" }, a[0], a[1], a[2])));
+            return Some((first, format!("{}({}, {}, {})", if one { "facing" } else { "faceforward" }, x.text(), y.text(), z.text())));
         }
         "refract" if fits(3, 2) && types[2] == FLOAT => {
-            return Some((first, format!("{}({}, {}, {})", if one { "bend" } else { "refract" }, a[0], a[1], a[2])));
+            return Some((first, format!("{}({}, {}, {})", if one { "bend" } else { "refract" }, x.text(), y.text(), z.text())));
         }
         "matrixCompMult" if types.len() == 2 && same && first.is_plain() && first.is_matrix() => {
-            return Some((first, format!("times({}, {})", a[0], a[1])));
+            return Some((first, format!("times({}, {})", x.text(), y.text())));
         }
         _ => {}
     }
@@ -140,20 +167,20 @@ pub fn call(name: &str, types: &[Type], a: &[String], stage: Stage, derivatives:
             _ => "",
         };
         if !sign.is_empty() && (first.base != Base::Bool || matches!(sign, "==" | "!=")) {
-            return Some((Type::new(Base::Bool, 1, rows), format!("({} {sign} {})", a[0], a[1])));
+            return Some((Type::new(Base::Bool, 1, rows), format!("({} {sign} {})", x.text(), y.text())));
         }
     }
     if types.len() == 1 && first.is_plain() && first.base == Base::Bool && rows > 1 {
         match name {
-            "any" | "all" => return Some((BOOL, format!("{name}({})", a[0]))),
-            "not" => return Some((first, format!("(!{})", a[0]))),
+            "any" | "all" => return Some((BOOL, format!("{name}({})", x.text()))),
+            "not" => return Some((first, format!("(!{})", x.text()))),
             _ => {}
         }
     }
-    texture(name, types, a, stage)
+    texture(name, types, [x, y, z], stage)
 }
 
-fn texture(name: &str, types: &[Type], a: &[String], stage: Stage) -> Option<(Type, String)> {
+fn texture(name: &str, types: &[Type], [s, p, z]: [Once; 3], stage: Stage) -> Option<(Type, String)> {
     let (sampler, at) = (*types.first()?, *types.get(1)?);
     if !sampler.is_sampler() || sampler.array > 0 {
         return None;
@@ -174,15 +201,14 @@ fn texture(name: &str, types: &[Type], a: &[String], stage: Stage) -> Option<(Ty
     if lod != (vertex && more.is_some()) {
         return None;
     }
-    let (s, p) = (&a[0], &a[1]);
-    let place = if project { format!("proj({p})") } else { p.clone() };
-    let how = match a.get(2) {
-        Some(level) if lod => format!(", level({level})"),
-        Some(shift) => format!(", bias({shift})"),
+    let place = if project { format!("proj({})", p.text()) } else { p.text() };
+    let how = match more {
+        Some(_) if lod => format!(", level({})", z.text()),
+        Some(_) => format!(", bias({})", z.text()),
         None if vertex => ", level(0.0f)".into(),
         None => String::new(),
     };
-    Some((vec(4), format!("{s}.t.sample({s}.s, {place}{how})")))
+    Some((vec(4), format!("look({}, {place}{how})", s.text())))
 }
 
 /// The value of a function of known numbers, for the bounds of arrays and loops.

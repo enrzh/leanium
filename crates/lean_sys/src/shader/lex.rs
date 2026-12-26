@@ -7,6 +7,8 @@ use std::sync::Arc;
 const MAX_SOURCE: usize = 256 << 10;
 /// Words that a shader may have, macros replaced.
 const MAX_WORDS: usize = 1 << 18;
+/// Parameters of a macro. Each word of it is compared with all of them.
+const MAX_PARAMS: usize = 256;
 /// Macros within macros, each of which counts twice.
 const MAX_DEPTH: usize = 128;
 
@@ -515,6 +517,9 @@ pub fn read(source: &str, known: &[&str]) -> Result<Source, Fault> {
                 if touches {
                     let end = body.iter().position(|w| w.tok == Tok::Sign(")"));
                     let Some(end) = end else { return fault(line, "')' is missing") };
+                    if end > 2 * MAX_PARAMS {
+                        return fault(line, "the macro has too many parameters");
+                    }
                     let mut names = Vec::new();
                     for (i, w) in body[1..end].iter().enumerate() {
                         match &w.tok {
@@ -612,6 +617,16 @@ mod tests {
         assert_eq!(text("#error no way"), "1: #error no way");
         assert_eq!(text("#if 1"), "0: #endif is missing");
         assert_eq!(text("#extension GL_X : require"), "1: the extension 'GL_X' is not supported");
+    }
+
+    #[test]
+    fn a_macro_has_a_limit_of_parameters() {
+        let with = |n: usize| {
+            let names: Vec<String> = (0..n).map(|i| format!("p{i}")).collect();
+            format!("#define F({}) p0\nF({})", names.join(","), vec!["7"; n].join(","))
+        };
+        assert_eq!(text(&with(256)), "7");
+        assert_eq!(text(&with(257)), "1: the macro has too many parameters");
     }
 
     #[test]

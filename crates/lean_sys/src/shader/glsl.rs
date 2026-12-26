@@ -38,6 +38,9 @@ const MAX_INLINE: u64 = 1 << 18;
 /// Bytes of all variables of a shader. As no function calls itself, no more of them live at
 /// once. Metal takes much more, but each of thousands of threads has its own.
 const MAX_MEMORY: u64 = 64 << 10;
+/// Signs of a sum after which what there is goes into a variable. Each is a bracket within another in the result, of
+/// which the compiler takes 256.
+const SIGNS: usize = 32;
 /// Clearing or copying so many bytes counts as a round.
 const ROUND: u64 = 256;
 /// Elements of an array.
@@ -724,6 +727,15 @@ impl Reader<'_> {
         Ok(())
     }
 
+    /// Counts a value that has no name. A small one lives in registers for a moment, but a large one takes the room of a
+    /// variable, for each place where it is made.
+    fn unnamed(&mut self, ty: Type) -> Res<()> {
+        if ty.array > 0 || matches!(ty.base, Base::Struct(_)) {
+            self.room(ty)?;
+        }
+        Ok(())
+    }
+
     /// Counts that something large is copied or cleared here.
     fn charge(&mut self, ty: Type) {
         let rounds = self.bytes(ty) / ROUND;
@@ -763,6 +775,16 @@ impl Reader<'_> {
         self.out.work = self.judge(main)?.saturating_add(self.start);
         let init = format!("  void init() {{\n{}{}  }}\n", self.init_temps, self.init);
         self.out.members.push_str(&init);
+        self.check_calls()
+    }
+
+    /// Whether no call stands in the result more often than it was counted. That would be a fault here, and not of the shader:
+    /// a text with a call in it was written twice. The work of such a shader could be without any limit.
+    fn check_calls(&self) -> Res<()> {
+        let counted: usize = self.functions.iter().map(|f| f.calls.len() + usize::from(f.has_body)).sum();
+        if own_calls(&self.out.members) > counted {
+            return fault(0, "the shader cannot be translated: a call would run more than once");
+        }
         Ok(())
     }
 
@@ -1401,6 +1423,7 @@ impl Reader<'_> {
     fn load(&mut self, ty: Type, regs: &Regs) -> Res<String> {
         if ty.array > 0 || matches!(ty.base, Base::Struct(_)) {
             let n = self.loader(ty)?;
+            self.unnamed(ty)?;
             return Ok(format!("g{n}({}{})", regs.at, regs.more));
         }
         let reg = |i: u32| format!("u[{}{}]", regs.at + i, regs.more);
@@ -1456,6 +1479,8 @@ impl Reader<'_> {
             let b = self.assignment()?;
             let code = format!("((void)({}), {})", self.value(&a)?, self.value(&b)?);
             a = self.make(b.ty, code);
+            self.unnamed(b.ty)?;
+            self.fits(&a)?;
         }
         Ok(a)
     }
@@ -1518,6 +1543,7 @@ impl Reader<'_> {
             return fault(c.line, "'?:' : there is no value");
         }
         let code = format!("({} ? {} : {})", self.value(&c)?, self.value(&a)?, self.value(&b)?);
+        self.unnamed(a.ty)?;
         let known = c.known.and_then(|c| if c != 0.0 { a.known } else { b.known });
         Ok(Expr { known, ..self.make(a.ty, code) })
     }
@@ -1526,20 +1552,36 @@ impl Reader<'_> {
         const LEVELS: &[&[&str]] = &[&["||"], &["^^"], &["&&"], &["==", "!="], &["<", ">", "<=", ">="], &["+", "-"], &["*", "/"]];
         let Some(signs) = LEVELS.get(level) else { return self.unary() };
         let mut a = self.binary(level + 1)?;
+        // What was put into variables. It is on the left of everything, so it always runs, and first.
+        let (mut early, mut count) = (String::new(), 0);
         loop {
-            let Tok::Sign(sign) = *self.peek() else { return Ok(a) };
+            let Tok::Sign(sign) = *self.peek() else { break };
             if !signs.contains(&sign) {
                 if level == LEVELS.len() - 1 && matches!(sign, "%" | "&" | "|" | "^" | "<<" | ">>") {
                     return self.fail(format!("'{sign}' : the language does not have it"));
                 }
-                return Ok(a);
+                break;
             }
             self.next();
             let b = self.binary(level + 1)?;
             a = self.operate(sign, &a, &b)?;
-            // Long sums are within each other in the result.
+            self.fits(&a)?;
+            count += 1;
+            if count % SIGNS == 0 && !is_short(&a.code) {
+                let name = self.temp(a.ty)?;
+                let _ = write!(early, "{}{name} = {}, ", a.before, a.code);
+                a = Expr { known: a.known, ..self.make(a.ty, name) };
+                if early.len() > MAX_EXPR {
+                    return fault(a.line, "the expression is too long");
+                }
+            }
+        }
+        if !early.is_empty() {
+            early.push_str(&a.before);
+            a.before = early;
             self.fits(&a)?;
         }
+        Ok(a)
     }
 
     fn operate(&mut self, sign: &str, a: &Expr, b: &Expr) -> Res<Expr> {
@@ -1840,7 +1882,8 @@ impl Reader<'_> {
         if let Some(v) = known.and_then(|v| builtins::fold(name, &types, &v)) {
             return Ok(self.constant(FLOAT, v));
         }
-        match builtins::call(name, &types, &codes, self.stage, self.derivatives) {
+        let codes = codes.into_iter().map(builtins::Once::new).collect();
+        match builtins::call(name, &types, codes, self.stage, self.derivatives) {
             Some((ty, code)) => {
                 let e = self.make(ty, code);
                 self.fits(&e)?;
@@ -1879,6 +1922,7 @@ impl Reader<'_> {
             let _ = write!(after, ", {} = {copy}", a.code);
             codes.push(copy);
         }
+        self.unnamed(result)?;
         let call = format!("f{f}({})", codes.join(", "));
         let code = if after.is_empty() {
             call
@@ -1987,6 +2031,24 @@ impl Reader<'_> {
 /// Whether a text is a name, a number or a part of a variable: it changes nothing and can stand there more than once.
 fn is_short(code: &str) -> bool {
     code.len() <= 64 && code.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'[' | b']'))
+}
+
+/// How often `f` and a number stand before a bracket: the names of the functions of the shader.
+pub(super) fn own_calls(code: &str) -> usize {
+    let code = code.as_bytes();
+    let is_word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    let mut start = 0;
+    let mut n = 0;
+    for (i, b) in code.iter().enumerate() {
+        if is_word(b) {
+            continue;
+        }
+        if let (b'(', Some([b'f', number @ ..])) = (b, code.get(start..i)) {
+            n += usize::from(!number.is_empty() && number.iter().all(u8::is_ascii_digit));
+        }
+        start = i + 1;
+    }
+    n
 }
 
 /// The numbers of a value, one by one.

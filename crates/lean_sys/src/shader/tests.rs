@@ -1,5 +1,6 @@
 //! Tests of the translator.
 
+use super::glsl::own_calls;
 use super::*;
 
 const VERTEX: &str = "attribute vec2 at; varying vec2 v; uniform mat4 m[2]; void main() { v = at; gl_Position = m[1] * vec4(at, 0.0, 1.0); }";
@@ -175,4 +176,147 @@ fn work_is_counted() {
     let plain = fragment("void main() { gl_FragColor = vec4(1.0); }").unwrap().work;
     let looped = fragment("void main() { for (int i = 0; i < 1000; i++) gl_FragColor += vec4(1.0); }").unwrap().work;
     assert!(plain > 0 && looped > 1000 * 5, "{plain} {looped}");
+}
+
+/// Both stages of a program with the same functions before the code, each with a call in it.
+fn both(code: &str) -> [String; 2] {
+    let before = "precision highp float; int n; uniform sampler2D s; uniform sampler2D ss[2]; uniform samplerCube c;
+        int f0() { n++; return n; } float f1() { n++; return 0.5; } vec2 f2() { n++; return vec2(0.5); } vec3 f3() { n++; return vec3(0.5); }
+        vec4 f4() { n++; return vec4(0.5); } mat2 f5() { n++; return mat2(1.0); } mat3 f6() { n++; return mat3(1.0); } mat4 f7() { n++; return mat4(1.0); }
+        ivec2 f8() { n++; return ivec2(1); } bvec3 f9() { n++; return bvec3(true); } bool f10() { n++; return true; }";
+    [("gl_Position", Stage::Vertex), ("gl_FragColor", Stage::Fragment)].map(|(out, stage)| {
+        let made = run(stage, &format!("{before} void main() {{ n = 0; {code}; {out} = vec4(float(n)); }}")).unwrap_or_else(|e| panic!("{code}: {e}"));
+        made.members
+    })
+}
+
+/// Every function that the language has, with a call and with a change in each argument.
+#[test]
+fn whatever_is_in_an_argument_is_there_once() {
+    // The type of a result does not matter: it is thrown away.
+    let mut all: Vec<String> = Vec::new();
+    for name in ["radians", "degrees", "sin", "cos", "tan", "asin", "acos", "atan", "exp", "log", "exp2", "log2", "sqrt", "inversesqrt", "abs", "sign", "floor",
+        "ceil", "fract", "normalize", "length"] {
+        all.extend((1..5).map(|t| format!("{name}(f{t}())")));
+    }
+    for name in ["atan", "pow", "distance", "dot", "reflect", "mod", "min", "max", "step"] {
+        all.extend((1..5).map(|t| format!("{name}(f{t}(), f{t}())")));
+    }
+    for name in ["mod", "min", "max"] {
+        all.extend((2..5).map(|t| format!("{name}(f{t}(), f1())")));
+    }
+    for name in ["clamp", "mix", "smoothstep", "faceforward"] {
+        all.extend((1..5).map(|t| format!("{name}(f{t}(), f{t}(), f{t}())")));
+    }
+    for t in 1..5 {
+        all.push(format!("clamp(f{t}(), f1(), f1())"));
+        all.push(format!("mix(f{t}(), f{t}(), f1())"));
+        all.push(format!("refract(f{t}(), f{t}(), f1())"));
+        all.push(format!("step(f1(), f{t}())"));
+        all.push(format!("smoothstep(f1(), f1(), f{t}())"));
+    }
+    all.extend((5..8).map(|t| format!("matrixCompMult(f{t}(), f{t}())")));
+    all.extend(["lessThan", "lessThanEqual", "greaterThan", "greaterThanEqual", "equal", "notEqual"].iter().flat_map(|name| {
+        [format!("{name}(f2(), f2())"), format!("{name}(f8(), f8())")]
+    }));
+    let more = "cross(f3(), f3());equal(f9(), f9());any(f9());all(f9());not(f9());
+        texture2D((f0(), s), f2());texture2D(ss[f0()], f2());texture2DProj((f0(), s), f3());texture2DProj(ss[f0()], f4());textureCube((f0(), c), f3());
+        -f4();+f4();!f10();f0() + f0();f4() * f1();f7() * f4();f4() * f7();f7() / f1();f1() - f7();f5() == f5();f3() != f3();f8() == f8();f10() ^^ f10();f10() && f10();
+        f10() ? f4() : f4();(f1(), f2(), f3());f4().wzyx;f4()[f0()];f7()[f0()][f0()];
+        float(f7());int(f4());bool(f1());vec2(f4());vec3(f1());vec3(f2(), f1());vec3(f1(), f4());vec4(f5());vec4(f1(), f7());ivec2(f4());bvec3(f4());
+        mat2(f7());mat3(f5());mat4(f1());mat4(f6());mat2(f2(), f2());mat2(f4());mat2(f1(), f3());mat3(f4(), f4(), f1())";
+    all.extend(more.split(';').map(|s| s.trim().to_owned()));
+    for code in &all {
+        let wanted = code.matches("()").count();
+        for text in both(code) {
+            assert_eq!(own_calls(&text) - 11 - 1, wanted, "{code}: {text}");
+        }
+        // Changes are no calls, so nothing else would notice them.
+        let mut changed = code.clone();
+        for (t, by) in [(10, "(n--, true)"), (0, "n--"), (1, "(n--, 0.5)"), (2, "(n--, vec2(0.5))"), (3, "(n--, vec3(0.5))"), (4, "(n--, vec4(0.5))"),
+            (5, "(n--, mat2(1.0))"), (6, "(n--, mat3(1.0))"), (7, "(n--, mat4(1.0))"), (8, "(n--, ivec2(1))"), (9, "(n--, bvec3(true))")] {
+            changed = changed.replace(&format!("f{t}()"), by);
+        }
+        for text in both(&changed) {
+            assert_eq!(text.matches("sub(").count(), wanted, "{changed}: {text}");
+        }
+    }
+    // Those of one stage only.
+    let texts = "texture2D((f(), s), p(), b());texture2DProj((f(), s), vec3(p(), 1.0), b());textureCube((f(), c), vec3(p(), 1.0), b());dFdx(p());dFdy(p());fwidth(p())";
+    for code in texts.split(';') {
+        let source = format!("#extension GL_OES_standard_derivatives : enable\nprecision highp float; uniform sampler2D s; uniform samplerCube c;
+            float f() {{ return 1.0; }} vec2 p() {{ return vec2(1.0); }} float b() {{ return 1.0; }} void main() {{ {code}; }}");
+        let text = std::thread::scope(|s| {
+            let work = std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(s, || translate(Stage::Fragment, &source, &["GL_OES_standard_derivatives"]));
+            work.unwrap().join().unwrap().unwrap().members
+        });
+        assert_eq!(own_calls(&text) - 4, code.matches("()").count(), "{code}: {text}");
+    }
+    for name in ["texture2DLod((f(), s), p(), l())", "texture2DProjLod((f(), s), vec3(p(), 1.0), l())", "textureCubeLod((f(), c), vec3(p(), 1.0), l())"] {
+        let text = vertex(&format!("uniform sampler2D s; uniform samplerCube c; float f() {{ return 1.0; }} vec2 p() {{ return vec2(1.0); }}
+            float l() {{ return 1.0; }} void main() {{ {name}; }}")).unwrap().members;
+        assert_eq!(own_calls(&text) - 4, 3, "{name}: {text}");
+    }
+}
+
+/// The shader of review 16: each function has the one before in a sampler.
+#[test]
+fn calls_in_samplers_do_not_double() {
+    let mut source = String::from("precision mediump float; uniform sampler2D s; uniform sampler2D ss[2]; int i;\nfloat f0() { return 0.5; }\n");
+    for n in 1..=200 {
+        let sampler = if n % 2 == 0 { format!("(f{0}(), s)", n - 1) } else { format!("ss[int(f{0}())]", n - 1) };
+        source += &format!("float f{n}() {{ return texture2D({sampler}, vec2(0.0)).x; }}\n");
+    }
+    let text = fragment(&(source + "void main() { gl_FragColor = vec4(f200()); }")).unwrap().members;
+    for n in 0..=200 {
+        assert_eq!(text.matches(&format!("f{n}(")).count(), 2, "f{n}");
+    }
+}
+
+#[test]
+fn a_call_that_was_written_twice_would_be_found() {
+    assert_eq!(own_calls("float f1(int p) { return f0() + gf0(1) + fill2(f12(f3())) + float2(1.0f) + a.f7 (2) + f(); }"), 4);
+}
+
+#[test]
+fn values_without_a_name_have_room_too() {
+    let before = "struct S { vec4 a[1000]; }; S f(S x) { return x; }";
+    let body = |code: &str| format!("precision mediump float; {before} void main() {{ S s; float r = {code}; gl_FragColor = vec4(r); }}");
+    fragment(&body("f(s).a[0].x")).unwrap();
+    for code in ["f(s).a[0].x + f(s).a[0].x + f(s).a[0].x", "f(f(f(s))).a[0].x", "(r > 0.0 ? s : s).a[0].x + (1, s).a[0].x"] {
+        let code = code.replace("r >", "gl_FragCoord.x >");
+        assert!(fragment(&body(&code)).unwrap_err().contains("too large"), "{code}");
+    }
+    let uniform = "precision mediump float; struct S { vec4 a[1000]; }; uniform S s; float f(S x) { return x.a[0].x; }
+        void main() { gl_FragColor = vec4(f(s) + f(s) + f(s) + f(s)); }";
+    assert!(fragment(uniform).unwrap_err().contains("too large"));
+}
+
+/// How deep the brackets of a text are.
+fn deep(text: &str) -> usize {
+    let (mut now, mut most) = (0usize, 0);
+    for c in text.chars() {
+        match c {
+            '(' | '[' | '{' => now += 1,
+            ')' | ']' | '}' => now -= 1,
+            _ => {}
+        }
+        most = most.max(now);
+    }
+    most
+}
+
+#[test]
+fn long_sums_are_not_deep() {
+    // The compiler takes 256.
+    for (one, sign) in [("gl_FragCoord.x", "+"), ("gl_FragCoord.xy", "*")] {
+        let sum = vec![one; 600].join(sign);
+        let t = text(&format!("void main() {{ vec2 a = vec2({sum}); gl_FragColor = vec4(a, a); }}"));
+        assert!(deep(&t) < 100, "{}", deep(&t));
+    }
+    let t = text(&format!("uniform int i; void main() {{ int a = {}; bool b = {}; gl_FragColor = vec4(a, b, b, b); }}", vec!["i"; 600].join("-"), vec!["i < 3"; 600].join("||")));
+    assert!(deep(&t) < 100, "{}", deep(&t));
+    // What is on the left still runs first, and once.
+    let t = text(&format!("int f() {{ return 1; }} void main() {{ gl_FragColor = vec4({}); }}", vec!["f()"; 300].join("+")));
+    assert_eq!(calls(&t, 0), 300);
 }
