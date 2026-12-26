@@ -51,7 +51,7 @@ impl Coming {
                 piece
             };
             let mut is_there = true;
-            while let Some(bytes) = next(&mut body).filter(|_| is_there) {
+            while let Some(bytes) = is_there.then(|| next(&mut body)).flatten() {
                 is_there = bytes.chunks(MAX_DATA).all(|piece| hand(&port, Down::Data(piece.to_vec()), &stop));
             }
             if is_there {
