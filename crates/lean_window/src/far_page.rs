@@ -218,9 +218,9 @@ struct Room {
     shown: bool,
     /// It has said what it shows.
     painted: bool,
-    /// The page is printed, with so many pixels for a CSS pixel.
-    /// And how large the frame was then, which the browser goes by.
-    paper: Option<(f32, Window)>,
+    /// The page is printed: which time, with how many pixels for a CSS pixel, and how large
+    /// the frame was then, which the browser goes by.
+    paper: Option<(u32, f32, Window)>,
     /// The last state that the page has told, and what the browser knows.
     state: State,
     told: Option<State>,
@@ -302,7 +302,7 @@ impl Rooms {
                 let Some(room) = self.all.get_mut(&number) else { return Ok(()) };
                 match other {
                     Word::Taken => room.awaiting = false,
-                    Word::Paper(scale) => room.paper = Some((scale, room.window)),
+                    Word::Paper(job, scale) => room.paper = Some((job, scale, room.window)),
                     Word::Detail(times) => {
                         let times = if times.is_finite() { times.clamp(0.25, 4.0) } else { 1.0 };
                         room.is_new |= std::mem::replace(&mut room.detail, times) != times;
@@ -392,10 +392,10 @@ impl Rooms {
                 }
             }
             // One that has nothing to show yet has a moment to change that.
-            if let Some((scale, window)) = room.paper.take_if(|_| room.painted || room.page.is_none()) {
+            if let Some((job, scale, window)) = room.paper.take_if(|_| room.painted || room.page.is_none()) {
                 let detail = scale / window.scale.max(0.01);
                 let picture = room.last.as_ref().and_then(|last| render(&self.rasterizer, last, window, detail));
-                send_picture(&say, picture, Word::Printed)?;
+                send_picture(&say, picture, |width, height| Word::Printed(job, width, height))?;
             }
             // It is not at rest before the browser has what there is to see.
             let state = State { busy: room.state.busy || room.awaiting, ..room.state };
@@ -409,7 +409,7 @@ impl Rooms {
 }
 
 /// Says a picture, whose size comes with `head`. Without one it is a pixel of nothing.
-fn send_picture(say: &impl Fn(Word) -> Result<(), String>, picture: Option<(u32, u32, Vec<u8>)>, head: fn(u32, u32) -> Word) -> Result<(), String> {
+fn send_picture(say: &impl Fn(Word) -> Result<(), String>, picture: Option<(u32, u32, Vec<u8>)>, head: impl Fn(u32, u32) -> Word) -> Result<(), String> {
     let (width, height, pixels) = picture.unwrap_or((1, 1, vec![0; 4]));
     say(head(width, height))?;
     pixels.chunks(MAX_CHUNK).try_for_each(|piece| say(Word::Pixels(piece.to_vec())))

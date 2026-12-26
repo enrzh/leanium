@@ -9,10 +9,14 @@
 //! fetched again as soon as it comes near, like an entry of its history. What script had there
 //! is lost. So a process stays if the user has pressed or typed something in one of its
 //! frames, if it plays something that can be heard, or if a document is the answer to a form
-//! with a body; the same for what is in these frames. All of that the browser has seen itself.
-//! If no process can go the frame waits, also in view.
+//! with a body; the same for what is in these frames. All of that the browser has seen itself,
+//! and so it has which tab is in view. If no process can go the frame waits, also in view.
+//!
+//! Script can post forms and play sounds, so for another tab a page in the background keeps
+//! only [`KEPT`] such processes: first those that the user has used, the last one longest. If
+//! that is not enough for the tab in view it is fewer after some time, and at last none.
 
-use std::sync::atomic::AtomicBool;
+use std::cmp::Reverse;
 use std::sync::Weak;
 
 use super::*;
@@ -21,10 +25,70 @@ use super::*;
 /// it to do so.
 const AGAIN: Duration = Duration::from_millis(500);
 
+/// So many processes a page in the background keeps for what would be lost with them.
+const KEPT: usize = 4;
+
 /// The threads of the pages that may have far frames.
 static PAGES: Mutex<Vec<Weak<Mailbox>>> = Mutex::new(Vec::new());
-/// A page in view needs a process of one that is not.
-static WANTED: AtomicBool = AtomicBool::new(false);
+/// Pages in view that need a process of one that is not.
+static WISHES: Mutex<Wishes<Mailbox>> = Mutex::new(Wishes(Vec::new()));
+
+struct Wish<T> {
+    who: Weak<T>,
+    /// When it has asked last, and how often nobody had anything to give.
+    asked: Instant,
+    tries: u32,
+    /// Another page has ended one for it.
+    given: bool,
+}
+
+/// Each is there until its page has what it needs, is not in view any more, or is gone.
+struct Wishes<T>(Vec<Wish<T>>);
+
+impl<T> Wishes<T> {
+    /// Returns whether the others have to look, which is not each time that a page asks.
+    fn ask(&mut self, who: &Arc<T>, now: Instant) -> bool {
+        match self.0.iter_mut().find(|w| w.who.as_ptr() == Arc::as_ptr(who)) {
+            Some(wish) if now.saturating_duration_since(wish.asked) < AGAIN => return false,
+            Some(wish) => {
+                wish.tries = wish.tries.saturating_add(u32::from(!wish.given));
+                (wish.asked, wish.given) = (now, false);
+            }
+            None => self.0.push(Wish { who: Arc::downgrade(who), asked: now, tries: 0, given: false }),
+        }
+        true
+    }
+
+    fn forget(&mut self, who: &Arc<T>) {
+        self.0.retain(|w| w.who.strong_count() > 0 && w.who.as_ptr() != Arc::as_ptr(who));
+    }
+
+    /// The first wish of another page.
+    fn others(&mut self, own: &Arc<T>, may: impl Fn(&Wish<T>) -> bool) -> Option<&mut Wish<T>> {
+        self.0.iter_mut().find(|w| w.who.strong_count() > 0 && w.who.as_ptr() != Arc::as_ptr(own) && may(w))
+    }
+}
+
+impl<T> Wish<T> {
+    /// How many processes with something to lose a page keeps.
+    fn leaves(&self) -> usize {
+        KEPT >> (self.tries / 2).min(8)
+    }
+}
+
+fn wishes() -> MutexGuard<'static, Wishes<Mailbox>> {
+    WISHES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What would be lost with a process: something, or also what the user did at that time.
+type Loss = Option<Instant>;
+
+/// Which of these processes goes first, if not more than so many are kept. A frame is often
+/// in one that began before its own, so that with the higher number is the inner one.
+fn least(losses: Vec<(Loss, u32)>, kept: usize) -> Option<u32> {
+    let is_one = losses.len() > kept;
+    losses.into_iter().min_by_key(|(loss, number)| (*loss, Reverse(*number))).filter(|_| is_one).map(|(_, number)| number)
+}
 
 /// Notes a page, for others that need a process.
 pub(super) fn note(mailbox: &Arc<Mailbox>) {
@@ -34,7 +98,9 @@ pub(super) fn note(mailbox: &Arc<Mailbox>) {
 }
 
 fn ask_others(own: &Arc<Mailbox>) {
-    WANTED.store(true, Ordering::Release);
+    if !wishes().ask(own, Instant::now()) {
+        return;
+    }
     let pages: Vec<_> = PAGES.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
     pages.iter().filter(|page| !Arc::ptr_eq(page, own)).for_each(|page| ring(page));
 }
@@ -58,12 +124,15 @@ impl Far {
     /// Whether a frame that waits does not any more.
     fn find_place(&mut self, number: u32) -> bool {
         let Some(landed) = self.frames.get(&number).and_then(|f| f.landed.as_ref()) else { return false };
-        // Never with another site, nor what a sandbox keeps apart with what it does not.
+        // Never with another site, nor what a sandbox keeps apart with what it does not. (One
+        // in a document of its own site does not come here, see `show_next`.)
         let shares = |s: &&Site| s.documents.is_of_home(&landed.judge) && s.documents.first().may_share(&landed.judge);
         let known = self.sites.iter().find(shares).map(|s| s.number);
         let judge = landed.judge.clone();
         let site = match known {
             Some(site) => Ok(Some(site)),
+            // The place is for a page in view.
+            None if !self.in_view && wishes().others(&self.mailbox, |_| true).is_some() => Ok(None),
             None => self.start(judge),
         };
         match site {
@@ -91,15 +160,15 @@ impl Far {
     pub(super) fn take_turns(&mut self) {
         self.give_one_away();
         let mut waiting: Vec<(f32, u32)> = self.frames.iter().filter(|(_, f)| f.waits).map(|(n, _)| (self.gap(*n), *n)).collect();
-        if waiting.is_empty() && self.frames.values().any(|f| f.visible) {
-            // Nobody has to go for this page any more. Another one asks again.
-            WANTED.store(false, Ordering::Release);
+        if self.sites.len() >= MAX_SITES || !waiting.iter().any(|(_, n)| self.frames.get(n).is_some_and(|f| self.is_due(f))) {
+            // Nobody has to go for this page any more.
+            wishes().forget(&self.mailbox);
         }
         waiting.sort_by(|a, b| a.0.total_cmp(&b.0));
         for (_, number) in waiting {
             // One that is closer may have ended it.
             let Some(frame) = self.frames.get(&number) else { continue };
-            let (is_claimed, is_seen) = (frame.me.is_some(), frame.is_seen());
+            let (is_claimed, is_seen) = (frame.me.is_some(), self.in_view && frame.is_seen());
             if frame.landed.is_none() {
                 if is_claimed && is_seen {
                     self.ask_again(number);
@@ -124,7 +193,12 @@ impl Far {
 
     /// When to look again whether there is a process, if a frame in view waits for one.
     pub(in crate::page::remote) fn turn_waits(&self) -> Option<Instant> {
-        self.frames.values().any(|f| f.waits && f.me.is_some() && f.is_seen()).then(|| Instant::now() + AGAIN)
+        self.frames.values().any(|f| self.is_due(f)).then(|| Instant::now() + AGAIN)
+    }
+
+    /// Whether the user looks at a frame that waits.
+    fn is_due(&self, frame: &Frame) -> bool {
+        self.in_view && frame.waits && frame.me.is_some() && frame.is_seen()
     }
 
     /// Ends a process for one in view. Returns whether there may be room now.
@@ -146,25 +220,37 @@ impl Far {
 
     /// A page in view needs a process, and this one is in the background.
     fn give_one_away(&mut self) {
-        if self.sites.is_empty() || self.frames.values().any(|f| f.visible) || !WANTED.load(Ordering::Acquire) {
+        // Frames on paper are all needed; and that ends.
+        if self.sites.is_empty() || self.in_view || self.job.is_some() {
             return;
         }
-        if let Some(site) = self.farthest(|f| !f.shown).or_else(|| self.farthest(|f| !f.visible)) {
-            // Unless another page was faster.
-            if WANTED.swap(false, Ordering::AcqRel) {
-                self.put_away(site);
-            }
+        // Held, so that no other page gives one for the same wish.
+        let mut wishes = wishes();
+        let Some(wish) = wishes.others(&self.mailbox, |w| !w.given) else { return };
+        let site = self.farthest(|f| !f.shown).or_else(|| self.farthest(|_| true)).or_else(|| self.least_needed(wish.leaves()));
+        wish.given = site.is_some();
+        drop(wishes);
+        if let Some(site) = site {
+            self.put_away(site);
         }
     }
 
-    /// Whether something in a frame, or in one in it, would be lost with the process.
-    fn is_needed(&self, number: u32) -> bool {
+    /// The process with the least to lose, if there are more than so many that have something.
+    fn least_needed(&self, kept: usize) -> Option<u32> {
+        let loss = |site: &Site| self.frames.iter().filter(|(_, f)| f.site == Some(site.number)).filter_map(|(n, _)| self.loss(*n)).max();
+        least(self.sites.iter().filter_map(|site| Some((loss(site)?, site.number))).collect(), kept)
+    }
+
+    /// What of a frame, or of one in it, would be lost with the process.
+    fn loss(&self, number: u32) -> Option<Loss> {
         let now = Instant::now();
-        self.frames.iter().filter(|(n, _)| self.is_within(**n, number)).any(|(_, f)| {
+        let of = |f: &Frame| {
             let site = self.site(f.site);
-            let posted = site.is_some_and(|s| f.open && s.documents.has_posted(f.room)) || f.landed.as_ref().is_some_and(|l| l.posted);
-            f.touched || posted || site.and_then(|s| s.process.as_ref()).is_some_and(|p| p.heard.is_recent(now))
-        })
+            let posted = || site.is_some_and(|s| f.open && s.documents.has_posted(f.room)) || f.landed.as_ref().is_some_and(|l| l.posted);
+            let heard = || site.and_then(|s| s.process.as_ref()).is_some_and(|p| p.heard.is_recent(now));
+            (f.touched.is_some() || posted() || heard()).then_some(f.touched)
+        };
+        self.frames.iter().filter(|(n, _)| self.is_within(**n, number)).filter_map(|(_, f)| of(f)).max()
     }
 
     /// The process that is farthest from the view, of those of whose frames all `may` go and
@@ -173,7 +259,7 @@ impl Far {
         let far = |site: &Site| {
             let own = || self.frames.iter().filter(|(_, f)| f.site == Some(site.number));
             let gap = own().map(|(n, _)| self.gap(*n)).fold(f32::INFINITY, f32::min);
-            own().all(|(n, f)| may(f) && !self.is_needed(*n)).then_some((gap, site.number))
+            own().all(|(n, f)| may(f) && self.loss(*n).is_none()).then_some((gap, site.number))
         };
         self.sites.iter().filter_map(far).max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, number)| number)
     }
@@ -200,9 +286,60 @@ impl Far {
     }
 }
 
+impl Drop for Far {
+    fn drop(&mut self) {
+        wishes().forget(&self.mailbox);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_in_the_background_keeps_some_that_are_needed() {
+        let start = Instant::now();
+        let at = |s| Some(start + Duration::from_secs(s));
+        let losses = vec![(at(5), 1), (None, 2), (at(9), 3), (None, 4), (at(7), 5)];
+        assert_eq!(least(losses.clone(), 5), None);
+        // Forms and sounds go before what the user has used, and the last of that stays longest.
+        let mut left = losses;
+        let mut order = Vec::new();
+        while let Some(number) = least(left.clone(), 0) {
+            left.retain(|l| l.1 != number);
+            order.push(number);
+        }
+        assert_eq!(order, [4, 2, 1, 5, 3]);
+    }
+
+    #[test]
+    fn a_wish_is_that_of_one_page() {
+        let (one, two, back) = (Arc::new(()), Arc::new(()), Arc::new(()));
+        let mut wishes = Wishes(Vec::new());
+        let start = Instant::now();
+        assert!(wishes.ask(&one, start) && !wishes.ask(&one, start), "not each time");
+        assert!(wishes.others(&one, |_| true).is_none());
+        // Another page that needs nothing takes nothing back.
+        wishes.forget(&two);
+        let wish = wishes.others(&back, |w| !w.given).unwrap();
+        assert_eq!(wish.leaves(), KEPT);
+        wish.given = true;
+        assert!(wishes.others(&back, |w| !w.given).is_none());
+        // One that was given counts as an answer; without any, others keep less and less.
+        assert!(wishes.ask(&one, start + AGAIN));
+        let mut kept = Vec::new();
+        for n in 2..9 {
+            kept.push(wishes.others(&back, |w| !w.given).unwrap().leaves());
+            assert!(wishes.ask(&one, start + AGAIN * n));
+        }
+        assert_eq!(kept, [4, 4, 2, 2, 1, 1, 0]);
+        // And a page that is gone wants nothing.
+        drop(one);
+        assert!(wishes.others(&back, |_| true).is_none());
+        assert!(wishes.ask(&two, start));
+        wishes.forget(&two);
+        assert!(wishes.0.is_empty());
+    }
 
     #[test]
     fn the_farthest_is_the_one_that_is_out_of_sight_most() {

@@ -46,8 +46,8 @@ pub(super) struct Coming {
 
 impl Coming {
     /// `first` goes before the bytes, and `say` makes a message of each part, both with what
-    /// they are about.
-    pub fn start(first: Option<(u64, Down)>, mut body: PageBody, port: Port, way: Arc<Way>, mailbox: Arc<Mailbox>, say: impl Fn(Part) -> (u64, Down) + Send + 'static) -> Result<Coming, String> {
+    /// they are about. `always`: the end is said also if nobody wants the rest.
+    pub fn start(first: Option<(u64, Down)>, mut body: PageBody, port: Port, way: Arc<Way>, mailbox: Arc<Mailbox>, always: bool, say: impl Fn(Part) -> (u64, Down) + Send + 'static) -> Result<Coming, String> {
         let cancel = body.cancel_handle();
         let stop = cancel.clone();
         way.going.store(true, Ordering::Release);
@@ -63,8 +63,9 @@ impl Coming {
             while let Some(bytes) = is_there.then(|| next(&mut body)).flatten() {
                 is_there = bytes.chunks(MAX_DATA).all(|piece| hand(&port, say(Part::Bytes(piece.to_vec())), &stop));
             }
-            if is_there {
-                hand(&port, say(Part::End(body.end().err())), &stop);
+            let is_told = is_there && hand(&port, say(Part::End(body.end().err())), &stop);
+            if always && !is_told {
+                hand_last(&port, say(Part::End(Some("nobody waits for the rest".into()))));
             }
             theirs.going.store(false, Ordering::Release);
             // The page may be quiet now.
@@ -101,5 +102,15 @@ fn hand(port: &Port, (about, message): (u64, Down), stop: &CancelHandle) -> bool
             }
             sent => return sent.is_ok(),
         }
+    }
+}
+
+/// The same for the last word, after that was stopped. A process that does not read for so
+/// long has other worries.
+fn hand_last(port: &Port, (about, message): (u64, Down)) {
+    let message: FromBrowser<Down> = Sent::Own(message);
+    let until = Instant::now() + Duration::from_secs(5);
+    while matches!(port.send(about, &message), Err(SendError::Full)) && Instant::now() < until {
+        port.flush(Duration::from_millis(100));
     }
 }

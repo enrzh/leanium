@@ -299,8 +299,9 @@ pub enum Word {
     /// Its pictures have so many pixels for one of the screen, along each side: it is scaled
     /// on the page.
     Detail(f32),
-    /// The page is printed: one picture more, with so many pixels for a CSS pixel.
-    Paper(f32),
+    /// The page is printed, for the time with this number: one picture more, with so many
+    /// pixels for a CSS pixel.
+    Paper(u32, f32),
 
     // From the browser to the page, about no frame, see [`crate::paper`].
     /// The next strip of a sheet. With none the sheets are not needed any more.
@@ -327,8 +328,8 @@ pub enum Word {
     // All that can wait.
     /// The page, about no frame: it is laid out for paper.
     Sheets(Box<Sheets>),
-    /// The picture for that has this size; the pixels follow.
-    Printed(u32, u32),
+    /// The picture for the printing with this number has this size; the pixels follow.
+    Printed(u32, u32, u32),
     /// Of a document.
     Bytes(Vec<u8>),
     /// That was all of a document, or it has broken off for this reason.
@@ -640,8 +641,9 @@ impl Word {
                 to.u8(28);
                 to.f32(*times);
             }
-            Word::Paper(scale) => {
+            Word::Paper(job, scale) => {
                 to.u8(29);
+                to.u32(*job);
                 to.f32(*scale);
             }
             Word::Sheet(strip) => {
@@ -652,8 +654,9 @@ impl Word {
                 });
             }
             // Of the other lane.
-            Word::Printed(width, height) => {
+            Word::Printed(job, width, height) => {
                 to.u8(6);
+                to.u32(*job);
                 to.u32(*width);
                 to.u32(*height);
             }
@@ -723,7 +726,7 @@ impl Word {
             26 => Word::Screen(Screen::read(from)?),
             27 => Word::Take(from.u64()?),
             28 => Word::Detail(from.f32()?),
-            29 => Word::Paper(from.f32()?),
+            29 => Word::Paper(from.u32()?, from.f32()?),
             30 => Word::Sheet(from.option(|from| Ok((from.u32()?, from.u32()?)))?),
             _ => return Err(Fault::Value("word")),
         })
@@ -741,8 +744,9 @@ impl Word {
             4 => Word::Letter(Box::new(Letter::read(from)?)),
             5 => Word::All(from.option(|from| text(from, MAX_REASON))?),
             6 => {
+                let job = from.u32()?;
                 let (width, height) = read_size(from)?;
-                Word::Printed(width, height)
+                Word::Printed(job, width, height)
             }
             7 => Word::Sheets(Box::new(Sheets::read(from)?)),
             _ => return Err(Fault::Value("word")),

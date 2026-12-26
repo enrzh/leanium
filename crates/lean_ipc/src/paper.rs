@@ -4,7 +4,7 @@
 //! ```text
 //! page:     Sheets               how many there are, how large, and where frames are on them
 //! browser:  Paper  -> frame      a picture for that
-//! frame:    Printed, Pixels ...
+//! frame:    Printed, Pixels ... with the number of the job, as one that is late may answer an older one
 //! browser:  Sheet(0, 0) -> page  a strip at a time, as sheets are large
 //! page:     Picture, Pixels ...  with holes for the frames, about no frame
 //! ```

@@ -190,7 +190,8 @@ fn make_room<T>(all: &mut Vec<T>, of: impl Fn(&T) -> &To, to: &To) -> bool {
 }
 
 /// A process for the frames of one site. Those that a sandbox gives an origin like no other
-/// are in another one than the rest of the site.
+/// are in another one than the rest of the site, but for those in a document of the site
+/// itself: they are where that is, as in the process of the page.
 struct Site {
     number: u32,
     documents: Arc<Documents>,
@@ -255,6 +256,9 @@ struct Frame {
     document: u32,
     /// Documents that were loaded in other processes before.
     loads: u32,
+    /// The page was told that the document has loaded before that came, as there was no process
+    /// for it, or before it was fetched again. It does not hear of that twice.
+    again: bool,
     state: State,
     size: Option<Window>,
     shown: bool,
@@ -288,8 +292,8 @@ struct Frame {
     keys: VecDeque<(Key, Mods)>,
     copies: bool,
     pressed: Option<Instant>,
-    /// The user has pressed or typed something in it since it is there.
-    touched: bool,
+    /// When the user has last pressed or typed something in the document that is there.
+    touched: Option<Instant>,
     /// The secondary button has gone down in it, and it has not said what is there.
     menu: Option<Instant>,
     hover: Option<Update>,
@@ -302,8 +306,14 @@ struct Frame {
 impl Frame {
     /// For the page it has loaded, although there is nothing.
     fn rest(&mut self) {
-        self.loads = self.loads.saturating_add(self.state.loads).max(1);
+        self.loads = self.loads.saturating_add(self.own_loads()).max(1);
         self.state = State { settled: true, ..State::default() };
+        self.again = true;
+    }
+
+    /// The documents that its process has loaded, but for one that the page knows of.
+    fn own_loads(&self) -> u32 {
+        own_loads(self.state, self.again)
     }
 
     /// Whether it is close to what the user sees.
@@ -325,9 +335,35 @@ impl Frame {
 
     /// What the page is told.
     fn sum(&self) -> State {
-        let State { settled, busy, editing, loads, .. } = self.state;
-        State { settled, busy, editing, loads: self.loads.saturating_add(loads), ..State::default() }
+        told_of(self.state, self.loads, self.again)
     }
+}
+
+fn own_loads(state: State, again: bool) -> u32 {
+    state.loads.saturating_sub(u32::from(again))
+}
+
+/// What the page is told of a frame with this state after so many `loads`. `again`: that it has
+/// loaded the document it is told already.
+fn told_of(state: State, loads: u32, again: bool) -> State {
+    let is_known = again && state.loads == 0;
+    State {
+        settled: state.settled || is_known,
+        busy: state.busy && !is_known,
+        editing: state.editing,
+        loads: loads.saturating_add(own_loads(state, again)),
+        ..State::default()
+    }
+}
+
+/// A document on its way to a frame that is not far any more.
+struct Home {
+    /// The process, that of the page if `None`, and the number that the frame had.
+    holder: Option<u32>,
+    number: u32,
+    way: Arc<coming::Way>,
+    /// Ends it when this is dropped. The process hears of it.
+    _coming: coming::Coming,
 }
 
 /// Width, height and pixels.
@@ -389,7 +425,7 @@ pub(super) struct Far {
     started: (mpsc::Sender<Started<Process>>, mpsc::Receiver<Started<Process>>),
     frames: BTreeMap<u32, Frame>,
     /// Documents on their way to frames that are not far any more.
-    homes: Vec<(Arc<coming::Way>, coming::Coming)>,
+    homes: Vec<Home>,
     /// The documents of the page, as that tells.
     spots: Option<Vec<Near>>,
     /// They, or their origins, are others now.
@@ -410,13 +446,17 @@ pub(super) struct Far {
     scroll: (f32, f32),
     /// For the window.
     out: Vec<Update>,
-    /// The height of the window, and when a process had to go for another one.
+    /// The height of the window, whether it shows this page, and when a process had to go for
+    /// another one.
     pub(super) tall: f32,
+    pub(super) in_view: bool,
     parted: Option<Instant>,
     /// The number of the last picture.
     serial: u64,
     /// What is printed; and the file, or none, for the page.
     job: Option<print::Job>,
+    /// The number of the last one.
+    jobs: u32,
     pub(super) file: Option<(String, Option<Vec<u8>>)>,
     /// Frames may need larger or smaller pictures.
     closer: bool,
@@ -466,9 +506,11 @@ impl Far {
             scroll: (0.0, 0.0),
             out: Vec::new(),
             tall: 0.0,
+            in_view: false,
             parted: None,
             serial: 0,
             job: None,
+            jobs: 0,
             file: None,
             closer: false,
             changed: BTreeSet::new(),
@@ -553,6 +595,7 @@ impl Far {
             origin: away.origin,
             document: 0,
             loads: 0,
+            again: false,
             state: State { busy: true, ..State::default() },
             size: None,
             shown: true,
@@ -577,7 +620,7 @@ impl Far {
             keys: VecDeque::new(),
             copies: false,
             pressed: None,
-            touched: false,
+            touched: None,
             menu: None,
             hover: None,
         };
@@ -613,10 +656,12 @@ impl Far {
             landed => {
                 self.quit(number);
                 if let Some(frame) = self.frames.get_mut(&number) {
-                    frame.loads = frame.loads.saturating_add(frame.state.loads);
+                    frame.loads = frame.loads.saturating_add(frame.own_loads());
+                    // Only what it has waited for.
+                    frame.again &= frame.waits;
                     frame.state = State { busy: true, ..State::default() };
                     (frame.open, frame.site, frame.origin) = (false, None, away.origin);
-                    (frame.pressed, frame.menu, frame.copies, frame.hover) = (None, None, false, None);
+                    (frame.pressed, frame.touched, frame.menu, frame.copies, frame.hover) = (None, None, None, false, None);
                     frame.keys.clear();
                     self.moved = true;
                     let origin = Some(frame.origin.clone()).filter(|o| !o.is_empty());
@@ -637,11 +682,12 @@ impl Far {
         let room = self.frames.get(&number).and_then(|f| f.parent).and_then(|p| self.frames.get(&p)).map(|p| p.room);
         let Some(document) = around.add(room, landed.judge.clone()) else { return self.fail(number, "too many documents") };
         let (got, body) = landed.into_got(document);
+        let holder = self.frames.get(&number).and_then(|f| f.holder);
         self.leave(number, self.parent(number));
         self.quit(number);
         self.frames.remove(&number);
         self.moved = true;
-        self.homes.retain(|(way, _)| way.is_going());
+        self.homes.retain(|home| home.way.is_going());
         if self.homes.len() >= MAX_HOMES {
             // The oldest has had its time.
             self.homes.remove(0);
@@ -649,14 +695,16 @@ impl Far {
         let way = Arc::new(coming::Way::default());
         // A page that is gone hears nothing of it.
         if let Ok(coming) = self.stream(Some(Word::Home(Box::new(got))), body, port, number, way.clone(), carried) {
-            self.homes.push((way, coming));
+            self.homes.push(Home { holder, number, way, _coming: coming });
         }
     }
 
     /// Hands a document to the process that shows it, as it comes from the server.
     fn stream(&self, first: Option<Word>, body: PageBody, port: Port, about: u32, way: Arc<coming::Way>, carried: Option<Taken>) -> Result<coming::Coming, String> {
         let about = u64::from(about);
-        coming::Coming::start(first.map(|word| (about, Down::Far(word))), body, port, way, self.mailbox.clone(), move |part| {
+        // Nobody closes a frame that has come home, so that has to hear of the end.
+        let always = first.is_some();
+        coming::Coming::start(first.map(|word| (about, Down::Far(word))), body, port, way, self.mailbox.clone(), always, move |part| {
             // Until all of it is sent.
             let _ = &carried;
             let word = match part {
@@ -903,6 +951,10 @@ impl Far {
             let state = state.unwrap_or(State { loads: 1, settled: true, ..State::default() });
             return self.say_holder(holder, number, Word::State(state));
         }
+        if matches!(word, Word::Close) {
+            // Also of one that has come home: nobody wants its document any more.
+            self.homes.retain(|home| (home.holder, home.number) != (holder, number));
+        }
         if self.frames.get(&number).is_none_or(|f| f.holder != holder) {
             return;
         }
@@ -986,7 +1038,7 @@ impl Far {
                 let mut entered = None;
                 if state.document != frame.document {
                     if let Some(judge) = documents.get_in(frame.room, state.document) {
-                        frame.document = state.document;
+                        (frame.document, frame.touched) = (state.document, None);
                         let origin = Some(judge.origin()).filter(|o| o != "null").unwrap_or_default();
                         if origin != frame.origin {
                             frame.origin = origin.clone();
@@ -1044,7 +1096,7 @@ impl Far {
                 }
                 None => self.say_to(number, Word::Choose(None)),
             },
-            Word::Printed(width, height) => self.printed(number, width, height)?,
+            Word::Printed(job, width, height) => self.printed(number, job, (width, height))?,
             Word::Picture(width, height) => {
                 frame.coming = Some((width, height, Vec::new()));
                 // What the others have announced comes, too.
@@ -1172,7 +1224,8 @@ pub(super) fn is_copy(key: &Key, mods: Mods) -> bool {
 impl Remote<'_> {
     /// Looks after the far frames of the page.
     pub(super) fn attend(&mut self, post: &Post) {
-        self.far.tall = self.viewport.height;
+        // Not what the page says of that.
+        (self.far.tall, self.far.in_view) = (self.viewport.height, self.rest.is_seen());
         self.far.step();
         self.far.follow_found((self.viewport.width, self.viewport.height));
         if !self.far.out.is_empty() {
@@ -1336,5 +1389,20 @@ mod tests {
         let primary = Mods { meta: true, ctrl: true, ..Mods::default() };
         assert!(is_copy(&Key::Text("C".into()), primary) && is_copy(&Key::Text("x".into()), primary));
         assert!(!is_copy(&Key::Text("c".into()), Mods::default()) && !is_copy(&Key::Enter, primary));
+    }
+
+    #[test]
+    fn a_page_hears_once_that_a_frame_has_loaded() {
+        let told = |loads, busy| {
+            let state = told_of(State { loads, busy, settled: !busy, ..State::default() }, 1, true);
+            (state.loads, state.busy, state.settled)
+        };
+        // There was no process for it, or it had to go. It comes after all, which is not for the
+        // page to know; but where it goes then is.
+        assert_eq!((told(0, true), told(1, false)), ((1, false, true), (1, false, true)));
+        assert_eq!((told(1, true), told(2, false)), ((1, true, false), (2, false, true)));
+        // As ever for the first document.
+        let first = told_of(State { loads: 1, busy: true, ..State::default() }, 0, false);
+        assert_eq!((first.loads, first.busy), (1, true));
     }
 }

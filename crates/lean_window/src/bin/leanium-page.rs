@@ -101,7 +101,9 @@ fn read(mut from: Receiver, to: mpsc::Sender<Heard>, dialogs: Dialogs, requests:
             Sent::Control(Control::Stop) => break,
             Sent::Control(_) => {}
             // The page reads it when it can; it may be running a script.
-            Sent::Own(Down::Data(bytes)) => document.push(bytes),
+            Sent::Own(Down::Data(bytes)) => {
+                document.push(bytes);
+            }
             Sent::Own(Down::All(why)) => document.end(why.map_or(Ok(()), Err)),
             // The main thread waits for this one.
             Sent::Own(Down::Answer(r)) => dialogs.answer(r.number, Answer { accept: r.accept, text: r.text, stop: r.stop }),

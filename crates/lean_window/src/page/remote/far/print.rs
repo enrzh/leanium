@@ -46,17 +46,69 @@ pub(super) struct Job {
     bytes: usize,
 }
 
-/// A picture for paper that a frame was asked for.
+/// Pictures for paper that a frame was asked for. It may still make one for an older job when
+/// the next one begins, so each has the number of its job.
 #[derive(Default)]
 pub(super) struct Printing {
-    /// The most that it may be, until it is announced.
+    /// The last job that it was asked for.
+    job: u32,
+    /// The most that the picture for that may be, until it is announced.
     asked: Option<(u32, u32)>,
-    coming: Option<Image>,
+    coming: Option<Arriving>,
+}
+
+/// A picture that is on its way. Of one for an older job only the length counts.
+struct Arriving {
+    job: u32,
+    size: (u32, u32),
+    left: usize,
+    pixels: Vec<u8>,
 }
 
 impl Printing {
+    fn ask(&mut self, job: u32, most: (u32, u32)) {
+        (self.job, self.asked) = (job, Some(most));
+    }
+
+    /// Whether nothing more comes for the last job.
     fn is_over(&self) -> bool {
-        self.asked.is_none() && self.coming.is_none()
+        self.asked.is_none() && self.coming.as_ref().is_none_or(|c| c.job != self.job)
+    }
+
+    fn begin(&mut self, job: u32, size: (u32, u32)) -> Result<(), String> {
+        let is_one = match self.asked {
+            _ if self.coming.is_some() => false,
+            // Halves may be rounded in another way there.
+            Some(most) if job == self.job => {
+                self.asked = None;
+                size.0 <= most.0.saturating_add(1) && size.1 <= most.1.saturating_add(1)
+            }
+            // It comes too late.
+            _ => job < self.job,
+        };
+        if !is_one {
+            return Err("a picture for paper that nobody asked for".into());
+        }
+        let left = (size.0 as usize).saturating_mul(size.1 as usize).saturating_mul(4);
+        self.coming = Some(Arriving { job, size, left, pixels: Vec::new() });
+        Ok(())
+    }
+
+    /// Takes the next pixels, and returns the picture if that was all of it.
+    fn take(&mut self, bytes: &[u8]) -> Result<Option<Image>, String> {
+        let Some(mut coming) = self.coming.take() else { return Ok(None) };
+        coming.left = coming.left.checked_sub(bytes.len()).filter(|_| !bytes.is_empty()).ok_or("more pixels than it said")?;
+        let is_late = coming.job != self.job;
+        if is_late {
+            coming.pixels = Vec::new();
+        } else {
+            coming.pixels.extend(bytes);
+        }
+        if coming.left > 0 {
+            self.coming = Some(coming);
+            return Ok(None);
+        }
+        Ok((!is_late).then_some((coming.size.0, coming.size.1, coming.pixels)))
     }
 }
 
@@ -75,6 +127,7 @@ impl Far {
         if !may || paper.all.is_empty() {
             return self.say_page(Word::Sheet(None));
         }
+        self.jobs = self.jobs.saturating_add(1);
         let (mut bytes, mut waiting, mut woken) = (0usize, BTreeSet::new(), Vec::new());
         let px = |css: f32| ((css * paper.scale).round() as u32).max(1);
         for (&number, frame) in &mut self.frames {
@@ -90,16 +143,13 @@ impl Far {
             if !frame.shown {
                 woken.push(number);
             }
-            // The one for the last job may still be under way: then it is as good.
-            if frame.printing.is_over() {
-                frame.printing.asked = Some((width, height));
-            }
+            frame.printing.ask(self.jobs, (width, height));
         }
         for number in &waiting {
             if woken.contains(number) {
                 self.say_to(*number, Word::Shown(true));
             }
-            self.say_to(*number, Word::Paper(paper.scale));
+            self.say_to(*number, Word::Paper(self.jobs, paper.scale));
         }
         self.job = Some(Job {
             paper,
@@ -117,30 +167,19 @@ impl Far {
     }
 
     /// A frame announces its picture for paper.
-    pub(super) fn printed(&mut self, number: u32, width: u32, height: u32) -> Result<(), String> {
-        let Some(frame) = self.frames.get_mut(&number) else { return Ok(()) };
-        match frame.printing.asked.take() {
-            // Halves may be rounded in another way there.
-            Some(most) if width <= most.0 + 1 && height <= most.1 + 1 => frame.printing.coming = Some((width, height, Vec::new())),
-            _ => return Err("a picture for paper that nobody asked for".into()),
-        }
-        Ok(())
+    pub(super) fn printed(&mut self, number: u32, job: u32, size: (u32, u32)) -> Result<(), String> {
+        self.frames.get_mut(&number).map_or(Ok(()), |frame| frame.printing.begin(job, size))
     }
 
     /// Pixels of a frame, if they are of that picture. Else they are returned.
     pub(super) fn print_pixels(&mut self, number: u32, bytes: Vec<u8>) -> Result<Option<Vec<u8>>, String> {
         let Some(frame) = self.frames.get_mut(&number) else { return Ok(None) };
-        let Some((width, height, mut all)) = frame.printing.coming.take() else { return Ok(Some(bytes)) };
-        let length = width as usize * height as usize * 4;
-        if bytes.is_empty() || all.len() + bytes.len() > length {
-            return Err("more pixels than it said".into());
+        if frame.printing.coming.is_none() {
+            return Ok(Some(bytes));
         }
-        all.extend(bytes);
-        if all.len() < length {
-            frame.printing.coming = Some((width, height, all));
-        } else if let Some(job) = &mut self.job {
+        if let Some((picture, job)) = frame.printing.take(&bytes)?.zip(self.job.as_mut()) {
             if job.waiting.remove(&number) {
-                job.pictures.insert(number, (width, height, all));
+                job.pictures.insert(number, picture);
             }
         }
         Ok(None)
@@ -254,4 +293,44 @@ fn png(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
     let mut pixmap = Pixmap::new(width, height).filter(|p| p.data().len() == rgba.len())?;
     pixmap.data_mut().copy_from_slice(rgba);
     Some(encode_png(&pixmap))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_for_an_older_job_is_dropped() {
+        let mut printing = Printing::default();
+        assert!(printing.begin(0, (1, 1)).is_err(), "nobody has asked");
+        printing.ask(1, (1, 1));
+        // The window is larger for the next one, and the first picture is under way.
+        printing.ask(2, (2, 1));
+        printing.begin(1, (1, 1)).unwrap();
+        assert!(!printing.is_over());
+        assert_eq!(printing.take(&[1; 4]), Ok(None));
+        printing.begin(2, (2, 1)).unwrap();
+        assert_eq!(printing.take(&[2; 4]), Ok(None));
+        assert_eq!(printing.take(&[2; 4]), Ok(Some((2, 1, vec![2; 8]))));
+        assert!(printing.is_over());
+        // Each is asked for once, and no more than so large.
+        assert!(printing.begin(2, (2, 1)).is_err());
+        printing.ask(3, (1, 1));
+        assert!(printing.begin(4, (1, 1)).is_err());
+        assert!(printing.begin(3, (9, 1)).is_err());
+    }
+
+    #[test]
+    fn half_a_picture_is_not_kept_for_the_next_job() {
+        let mut printing = Printing::default();
+        printing.ask(1, (1, 2));
+        printing.begin(1, (1, 2)).unwrap();
+        assert_eq!(printing.take(&[1; 4]), Ok(None));
+        printing.ask(2, (1, 1));
+        assert!(printing.begin(2, (1, 1)).is_err(), "the first has to end");
+        printing.asked = Some((1, 1));
+        assert_eq!(printing.take(&[1; 4]), Ok(None));
+        printing.begin(2, (1, 1)).unwrap();
+        assert!(printing.take(&[1; 5]).is_err());
+    }
 }

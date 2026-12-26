@@ -78,7 +78,11 @@ fn take_bytes(number: u32, word: Word) -> Option<Word> {
     let mut homes = homes();
     match word {
         Word::Bytes(bytes) => match homes.get_mut(&number) {
-            Some(home) => home.push(bytes),
+            Some(home) => {
+                if !home.push(bytes) {
+                    close_later(number);
+                }
+            }
             None => return Some(Word::Bytes(bytes)),
         },
         Word::All(why) => match homes.remove(&number) {
@@ -90,42 +94,61 @@ fn take_bytes(number: u32, word: Word) -> Option<Word> {
     None
 }
 
+/// A frame whose document has come home is gone: the browser need not fetch the rest. The
+/// thread that reads must not wait until there is room to say so.
+fn close_later(number: u32) {
+    let say = move || {
+        let _ = crate::far::line().map(|line| line.send(u64::from(number), Up::Far(Word::Close)));
+    };
+    // Else it comes, and is dropped here.
+    let _ = std::thread::Builder::new().name("frame closes".into()).stack_size(128 << 10).spawn(say);
+}
+
 /// The browser is gone, and with it what still comes.
 pub(crate) fn drop_homes() {
     homes().clear();
 }
 
 /// The connection to the other process. When it is dropped, that need not go on.
-struct Line(u32);
+struct Line {
+    number: u32,
+    /// The document has come here, and may still arrive.
+    is_home: std::cell::Cell<bool>,
+}
 
 impl Line {
     fn begin(number: u32, mail: &Arc<Mailbox>) -> Line {
         all().insert(number, Inbox { words: VecDeque::new(), home: None, mail: mail.clone() });
         mail.set_far(Some(number));
-        Line(number)
+        Line { number, is_home: Default::default() }
     }
 
     fn say(&self, word: Word) {
         // If the browser is gone, so is this process soon.
-        let _ = crate::far::line().map(|line| line.send(u64::from(self.0), Up::Far(word)));
+        let _ = crate::far::line().map(|line| line.send(u64::from(self.number), Up::Far(word)));
     }
 
     fn next(&self) -> Option<Word> {
-        all().get_mut(&self.0)?.words.pop_front()
+        all().get_mut(&self.number)?.words.pop_front()
     }
 
     fn home(&self) -> Option<(Got, Supplied)> {
-        all().get_mut(&self.0)?.home.take()
+        let home = all().get_mut(&self.number)?.home.take();
+        self.is_home.set(self.is_home.get() || home.is_some());
+        home
     }
 }
 
 impl Drop for Line {
     fn drop(&mut self) {
-        let inbox = all().remove(&self.0);
+        let inbox = all().remove(&self.number);
         if let Some(inbox) = &inbox {
             inbox.mail.set_far(None);
         }
-        self.say(Word::Close);
+        // Else it is said if the frame goes before all of that is here.
+        if !self.is_home.get() {
+            self.say(Word::Close);
+        }
     }
 }
 

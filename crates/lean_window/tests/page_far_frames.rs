@@ -1226,8 +1226,11 @@ fn sandboxed_frames_share_a_process_and_nothing_else() {
 
 const MANY: Pages = &[
     ("/", "", "<title>-</title><body><script>
+        const loads = [];
         for (let n = 0; n < 14; n++) {
             const f = document.createElement('iframe');
+            loads[n] = 0;
+            f.onload = () => loads[n]++;
             f.setAttribute('style', `position:absolute;left:0;top:${n * 2000}px;width:300px;height:200px`);
             f.src = `http://s${n}.localhost:${location.port}/red`;
             document.body.append(f);
@@ -1247,6 +1250,36 @@ fn a_frame_that_the_user_looks_at_does_not_wait() {
     }
     // That of the page, one that may be ready for the next, and those that are ending.
     t.until("no more processes than that", |_| processes() <= 14);
+    // Which of them had to wait or go is not for the page to know.
+    t.steps();
+    assert_eq!(t.eval("loads.every((n) => n === 1) || loads.join()"), "true");
+}
+
+const HOLDS: Pages = &[
+    ("/", "", "<title>-</title><body><script>
+        for (let n = 0; n < 12; n++) {
+            const f = document.createElement('iframe'), form = document.createElement('form');
+            f.name = form.target = 'f' + n;
+            form.method = 'post';
+            form.action = `http://h${n}.localhost:${location.port}/post`;
+            document.body.append(f, form);
+            form.submit();
+        }</script>"),
+    ("/post", "", "<body style='background:#ff0'>"),
+    ("/one", "", "<title>-</title><iframe src='FAR/red' width=300 height=200></iframe>"),
+    ("/red", "", "<body style='background:#f00'>"),
+];
+
+#[test]
+fn tabs_in_the_background_do_not_hold_all_processes() {
+    let mut t = Bench::open(HOLDS);
+    t.until("the first tab", |_| processes() >= 13);
+    let at = t.eval("location.href");
+    t.b.open_tab(&at, false, Instant::now());
+    t.until("the second tab", |_| processes() >= 26);
+    // Nobody has used any of these frames, but all of them are answers to forms.
+    t.b.open_tab(&format!("{at}one"), false, Instant::now());
+    t.colored((250, 150), 0xff_0000);
 }
 
 const NEEDED: Pages = &[

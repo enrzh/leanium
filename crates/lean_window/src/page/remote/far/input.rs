@@ -242,7 +242,7 @@ impl Far {
         match command {
             Command::Key { key, mods, down: true, .. } => {
                 if *key != Key::Escape && !key.is_modifier() {
-                    (frame.pressed, frame.touched) = (Some(Instant::now()), true);
+                    (frame.pressed, frame.touched) = (Some(Instant::now()), Some(Instant::now()));
                 }
                 if is_copy(key, *mods) {
                     frame.copies = true;
@@ -250,7 +250,7 @@ impl Far {
                 note(&mut frame.keys, (key.clone(), *mods));
             }
             Command::Compose { acts, .. } => {
-                frame.touched = true;
+                frame.touched = Some(Instant::now());
                 if *acts {
                     frame.pressed = Some(Instant::now());
                 }
@@ -417,7 +417,7 @@ impl Far {
                 note(&mut frame.wheels, (turn, *delta, *notched));
             }
             _ if presses => {
-                (frame.pressed, frame.touched) = (Some(given.when), true);
+                (frame.pressed, frame.touched) = (Some(given.when), Some(given.when));
                 frame.menu = (kind == Some(MouseKind::Down(2))).then_some(given.when);
                 note(&mut frame.downs, turn);
             }

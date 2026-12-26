@@ -28,18 +28,20 @@ pub fn supply(most: usize) -> (Supply, Supplied) {
 }
 
 impl Supply {
-    /// The next bytes. After the end there are none.
-    pub fn push(&mut self, bytes: Vec<u8>) {
+    /// The next bytes. After the end there are none. Returns `false`, and only once, if
+    /// nobody wants more of them.
+    pub fn push(&mut self, bytes: Vec<u8>) -> bool {
         if self.over {
-            return;
+            return true;
         }
         match self.left.checked_sub(bytes.len()) {
             Some(left) => {
                 self.left = left;
-                self.say(Message::Data(bytes));
+                self.over = !self.say(Message::Data(bytes));
             }
             None => self.end(Err("the document is too large".into())),
         }
+        !self.over
     }
 
     /// That was all, or it has broken off. The first word counts.
@@ -49,10 +51,11 @@ impl Supply {
         }
     }
 
-    fn say(&self, message: Message) {
-        // Nobody may want it any more.
-        let _ = self.to.send(message);
+    /// Returns whether somebody is still there for it.
+    fn say(&self, message: Message) -> bool {
+        let is_there = self.to.send(message).is_ok();
         self.wake.wake();
+        is_there
     }
 }
 
@@ -100,6 +103,15 @@ mod tests {
         from.push(b"y".to_vec());
         from.end(Err("late".into()));
         assert!(incoming.take().is_empty() && incoming.end() == Some(&Ok(())));
+    }
+
+    #[test]
+    fn it_is_known_once_that_nobody_wants_it() {
+        let (mut from, to) = supply(10);
+        assert!(from.push(vec![b'a']));
+        drop(Incoming::supplied(to, Kind::Html));
+        assert!(!from.push(vec![b'b']));
+        assert!(from.push(vec![b'c']));
     }
 
     #[test]
