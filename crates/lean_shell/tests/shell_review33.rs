@@ -308,6 +308,18 @@ impl Page<'_> {
     }
 }
 
+/// Does it with each of these, four at a time.
+fn at_once<T: Send + Copy, R: Send>(all: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R> {
+    let mut out = Vec::new();
+    for some in all.chunks(4) {
+        std::thread::scope(|s| {
+            let threads: Vec<_> = some.iter().map(|t| s.spawn(|| f(*t))).collect();
+            out.extend(threads.into_iter().map(|t| t.join().unwrap()));
+        });
+    }
+    out
+}
+
 const BOTH: Mods = Mods { ctrl: true, alt: true, shift: false, meta: false };
 
 /// A GIF of `size` with `frames` pictures of one pixel, `delay` hundredths of a second each.
@@ -552,8 +564,8 @@ fn tab_through_many_radio_groups() {
 #[test]
 fn places_to_snap_to_that_push_each_other() {
     // All assignments of the four corners to the two axes.
-    let mut worst = (0, String::new());
-    for n in 0..16u32 {
+    let one = |n: u32| {
+        let mut worst = (0, String::new());
         let align = |i: u32| if n >> i & 1 == 0 { "start none" } else { "none start" };
         let page = format!("<style>body{{margin:0}}#s{{width:100px;height:100px;overflow:scroll;scrollbar-width:none;scroll-snap-type:both mandatory;position:relative}}
             #s i{{position:absolute;width:100px;height:100px}}</style><div id=s><b style='position:absolute;width:1100px;height:1100px'></b>
@@ -573,7 +585,10 @@ fn places_to_snap_to_that_push_each_other() {
                 worst = (frames, format!("{n:04b}: {frames} frames in the third second, {at}"));
             }
         });
-    }
+        worst
+    };
+    // They wait most of the time, so some at once.
+    let worst = at_once((0..16).collect(), one).into_iter().max().unwrap();
     println!("{worst:?}");
     assert!(worst.0 < 10, "it never comes to rest: {}", worst.1);
 }
@@ -603,7 +618,8 @@ fn handlers_that_scroll() {
 /// Sizes at the ends of what numbers can say, and scrolling to them.
 #[test]
 fn scrolling_with_endless_sizes() {
-    for big in ["1e38px", "3e38px", "1e39px", "calc(infinity * 1px)", "calc(-infinity * 1px)", "calc(NaN * 1px)", "-3e38px"] {
+    let sizes = vec!["1e38px", "3e38px", "1e39px", "calc(infinity * 1px)", "calc(-infinity * 1px)", "calc(NaN * 1px)", "-3e38px"];
+    at_once(sizes, |big| {
         let w = alone(&format!("<style>body{{margin:0}}#s{{width:100px;height:100px;overflow:auto;scroll-behavior:smooth;scroll-snap-type:both mandatory}}</style>
             <div id=s><div style='height:1000px;width:1000px'></div><p id=t style='scroll-margin:{big};scroll-snap-align:center'>x</p></div>
             <div id=u style='scroll-margin:{big}'>y</div><div id=v style='height:{big};width:{big}'>z</div><p id=z>e</p><script>0</script>"));
@@ -624,7 +640,7 @@ fn scrolling_with_endless_sizes() {
             assert!(!at.contains("NaN"), "{big}: {at}");
             assert!(idle.1 < 5, "{big}: {idle:?}");
         });
-    }
+    });
 }
 
 /// What the end of a scrolling costs until the next frame.
