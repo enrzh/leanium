@@ -436,7 +436,7 @@ impl LayoutResult {
         let mut p = run(self, fonts, &View::of(Rect::new(0.0, 0.0, 0.0, 0.0)), None);
         let mut out = Vec::new();
         for part in parts {
-            self.part_rect(&mut p, *part, &mut out);
+            self.push_part_rects(&mut p, *part, &mut out);
         }
         out
     }
@@ -844,7 +844,7 @@ impl LayoutResult {
     }
 
     /// Adds where a part of a text box is.
-    fn part_rect(&self, p: &mut Painter, (id, first, end): Part, out: &mut Vec<Rect>) {
+    fn push_part_rects(&self, p: &mut Painter, (id, first, end): Part, out: &mut Vec<Rect>) {
         let t = &self.tree;
         let block = t.frame_of(id);
         if block == NONE {
