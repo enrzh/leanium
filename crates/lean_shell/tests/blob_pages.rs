@@ -93,8 +93,15 @@ impl Page<'_> {
         }
     }
 
+    /// How often a page, which may be one without scripts, has this text.
+    fn count(&mut self, text: &str) -> usize {
+        self.s.command(Command::Find(text.into()), Instant::now());
+        self.live(300);
+        self.updates.iter().rev().find_map(|u| if let Update::Found(f) = u { Some(f.count) } else { None }).unwrap()
+    }
+
     fn click(&mut self) {
-        for kind in [MouseKind::Move, MouseKind::Down(1), MouseKind::Up(1)] {
+        for kind in [MouseKind::Move, MouseKind::Down(0), MouseKind::Up(0)] {
             self.s.command(Command::Mouse { kind, point: (20.0, 20.0), mods: Mods::default() }, Instant::now());
         }
         self.live(100);
@@ -187,7 +194,7 @@ fn the_rules_of_the_maker_hold() {
     });
     // Its origin stays one like no other.
     let boxed = "content-security-policy: sandbox allow-scripts\r\n";
-    let (client, led) = after_click("location = make('<p id=p>x</p>')", boxed);
+    let (client, led) = after_click("location = make('<p id=p>x</p><script>0<\\/script>')", boxed);
     let (to, _) = led.unwrap();
     visit(&client, &to, |p| {
         assert_eq!(p.eval("origin"), "null");
@@ -200,10 +207,15 @@ fn the_rules_of_the_maker_hold() {
 #[test]
 fn text_and_pictures_are_shown_and_other_files_are_saved() {
     let (client, led) = after_click("location = make('<b>1</b>', 'text/plain;charset=utf-8')", "");
-    visit(&client, &led.unwrap().0, |p| assert_eq!(p.eval("document.body.textContent.trim() + document.querySelectorAll('b').length"), "<b>1</b>0"));
+    visit(&client, &led.unwrap().0, |p| assert_eq!(p.count("<b>1</b>"), 1));
     let picture = "location = URL.createObjectURL(new Blob([Uint8Array.from(atob('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'), c => c.charCodeAt(0))], { type: 'image/gif' }))";
     let (client, led) = after_click(picture, "");
-    visit(&client, &led.unwrap().0, |p| assert_eq!(p.eval("document.querySelectorAll('img').length"), "1"));
+    visit(&client, &led.unwrap().0, |p| {
+        // Nothing of it is read as text.
+        assert_eq!(p.count("GIF89a"), 0);
+        let size = p.s.paint(|layout, _, _| layout.content_size().height).unwrap();
+        assert!(size > 0.0);
+    });
     let (client, led) = after_click("window.open(make('PK', 'application/zip'))", "");
     match Arrived::ask(&client, &led.unwrap().0, options(), lean_net::CancelHandle::new()).unwrap() {
         Reply::File(file) => assert!(file.name().ends_with(".zip"), "{}", file.name()),
@@ -213,7 +225,7 @@ fn text_and_pictures_are_shown_and_other_files_are_saved() {
 
 #[test]
 fn a_place_in_it_is_no_load() {
-    let (client, led) = after_click("location = make('<a id=a href=\"#p\" style=\"display:block;height:50px\">x</a><p id=p>x</p>')", "");
+    let (client, led) = after_click("location = make('<a id=a href=\"#p\" style=\"display:block;height:50px\">x</a><p id=p>x</p><script>0<\\/script>')", "");
     let (to, _) = led.unwrap();
     visit(&client, &to, |p| {
         p.eval("a.click(); 0");

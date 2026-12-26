@@ -594,6 +594,7 @@ impl Driver {
         } else if seat.me == TOP {
             // One that script has made has a URL of its own, which names its origin.
             let url = security.made_url().unwrap_or(&page_url);
+            let config = JsConfig { opaque_origin: security.is_sandboxed("allow-same-origin"), ..config };
             let made = JsRuntime::new_or_return(config, host, document, url.as_str());
             made.map(|js| Js::new(js, windows())).map_err(|failed| Box::new((failed.0.to_string(), failed.1)))
         } else {

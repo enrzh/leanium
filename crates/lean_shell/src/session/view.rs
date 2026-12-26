@@ -590,8 +590,9 @@ impl LiveHost {
         let v = self.view.borrow();
         let page = &self.services.borrow().page.security;
         let told = v.messages.iter().rev().filter(|m| matches!(&*m.kind, "push" | "replace"));
-        let told = told.filter_map(|m| Url::parse(m.args.first()?).ok()).find(|u| super::may_become(page.made_url().unwrap_or(page.url()), u));
-        told.or_else(|| v.url.clone()).unwrap_or_else(|| page.url().clone()).into()
+        let own = page.made_url().unwrap_or(page.url());
+        let told = told.filter_map(|m| Url::parse(m.args.first()?).ok()).find(|u| super::may_become(own, u));
+        told.or_else(|| v.url.clone()).unwrap_or_else(|| own.clone()).into()
     }
 
     /// The rules for the document with that URL.

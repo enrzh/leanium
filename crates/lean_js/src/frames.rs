@@ -255,6 +255,8 @@ pub(crate) struct Place {
     pub name: RefCell<String>,
     pub sandbox: Cell<Option<Sandbox>>,
     origin: RefCell<Option<Origin>>,
+    /// Of a page: see [`JsConfig::opaque_origin`].
+    pub opaque: Cell<bool>,
     /// Not set while a snapshot is made.
     pub frames: OnceCell<Rc<Frames>>,
     /// Stands for all documents that are gone.
@@ -302,7 +304,10 @@ impl Shared {
     pub fn origin(&self) -> Origin {
         let origin = &mut *self.place.origin.borrow_mut();
         origin
-            .get_or_insert_with(|| Origin::of(&self.state.borrow().url))
+            .get_or_insert_with(|| match self.place.opaque.get() {
+                true => Origin::new_opaque(),
+                false => Origin::of(&self.state.borrow().url),
+            })
             .clone()
     }
 

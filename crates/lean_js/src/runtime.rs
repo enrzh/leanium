@@ -99,6 +99,9 @@ pub struct JsConfig {
     pub max_array_buffers: usize,
     /// Bounds on timers, nodes, strings and the like.
     pub limits: JsLimits,
+    /// The origin of the page is one like no other, whatever its address: a sandbox has
+    /// taken it away.
+    pub opaque_origin: bool,
 }
 
 impl Default for JsConfig {
@@ -115,6 +118,7 @@ impl Default for JsConfig {
             device_pixel_ratio: 1.0,
             max_array_buffers: 512 << 20,
             limits: JsLimits::default(),
+            opaque_origin: false,
         }
     }
 }
@@ -300,6 +304,7 @@ impl JsRuntime {
 
         let heap = Rc::new(Heap::new(buffer_refused));
         let shared = new_shared(&config, host, document, url, heap, inside, link);
+        shared.place.opaque.set(config.opaque_origin && shared.inside.is_none());
         Frames::plant(&shared, &config);
         workers::unpack_port(&shared);
         ffi::set_shared(&mut isolate, &shared);
