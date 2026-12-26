@@ -351,6 +351,41 @@
     tag(ImageData);
     return ImageData;
   });
+  // What `webkitGetAsEntry` gives. There are no folders.
+  section('FileSystem FileSystemEntry FileSystemFileEntry', () => {
+    class FileSystem {
+      constructor(key) { guard(key); }
+      get name() { return 'dropped'; }
+    }
+    tag(FileSystem);
+    let system;
+    class FileSystemEntry {
+      #name;
+      constructor(key, name) {
+        guard(key);
+        this.#name = name;
+      }
+      get isFile() { return true; }
+      get isDirectory() { return false; }
+      get name() { return this.#name; }
+      get fullPath() { return `/${this.#name}`; }
+      get filesystem() { return system ??= new FileSystem(only); }
+    }
+    tag(FileSystemEntry);
+    class FileSystemFileEntry extends FileSystemEntry {
+      #file;
+      constructor(key, file) {
+        super(key, file?.name);
+        this.#file = file;
+      }
+      file(callback) {
+        callback = callbackArg(callback);
+        later(() => callback(this.#file));
+      }
+    }
+    tag(FileSystemFileEntry);
+    return { FileSystem, FileSystemEntry, FileSystemFileEntry };
+  });
   lazy('DataTransferItem', () => {
     class DataTransferItem {
       #type; #give; #file;
@@ -363,7 +398,12 @@
       get kind() { return this.#file ? 'file' : 'string'; }
       get type() { return this.#type; }
       getAsString(callback) { if (callback != null && !this.#file) this.#give(callbackArg(callback)); }
-      getAsFile() { return this.#file; }
+      // `true` stands for one that cannot be had before it is dropped.
+      getAsFile() { return this.#file === true ? null : this.#file; }
+      webkitGetAsEntry() {
+        const file = this.getAsFile();
+        return file && new (the('FileSystemFileEntry'))(only, file);
+      }
     }
     tag(DataTransferItem);
     return DataTransferItem;
@@ -424,21 +464,31 @@
       #list;
       // 0: only the types can be seen, 1: all can be read, 2: and changed.
       #access = 2;
-      dropEffect = 'none'; effectAllowed = 'none';
+      #effect = 'none'; #allowed = 'none';
+      #image = null;
       static {
         internals.makeTransfer = (told) => {
-          const [access, allowed, effect, ...items] = each(told);
+          const { 0: access, 1: allowed, 2: effect, 3: files } = told;
           const t = new DataTransfer();
-          t.effectAllowed = allowed;
-          t.dropEffect = effect;
-          for (let i = 0; i < items.length; i += 2) t.#data.set(items[i], items[i + 1]);
+          t.#allowed = allowed;
+          t.#effect = effect;
+          const list = [];
+          let i = 4;
+          for (; i < 4 + files * 5; i += 5) {
+            const { 0: id, 1: name, 2: size, 3: type, 4: lastModified } = listSlice(told, i, i + 5);
+            listPush(list, access === 0 ? { type } : new (the('File'))(only, name, { file: [id, 0, size], type, lastModified }));
+          }
+          if (list.length) t.#setFiles(list);
+          for (; i < told.length; i += 2) t.#data.set(told[i], told[i + 1]);
           t.#access = access;
           return t;
         };
         // After the event, nothing in it can be seen any more.
         internals.endTransfer = (t) => {
-          const all = [`${t.effectAllowed}`, `${t.dropEffect}`, ...each(listFlat([...each(t.#data)]))];
+          const { 0: image = null, 1: x = 0, 2: y = 0 } = t.#image ?? [];
+          const all = [t.#allowed, t.#effect, image, `${x}`, `${y}`, ...each(listFlat([...each(t.#data)]))];
           t.#data = new Map();
+          t.#image = null;
           t.#setFiles([]);
           t.#access = 0;
           return all;
@@ -449,12 +499,19 @@
         this.#list = undefined;
       }
       get types() { return freeze([...each(this.#data.keys()), ...each(this.#files.length ? ['Files'] : [])]); }
-      get files() { return this.#list ??= freeze(asList('FileList', [...each(this.#files)])); }
+      get dropEffect() { return this.#effect; }
+      set dropEffect(v) { if (/^(?:none|copy|link|move)$/.test(v = `${v}`)) this.#effect = v; }
+      get effectAllowed() { return this.#allowed; }
+      set effectAllowed(v) {
+        if (this.#access === 2 && /^(?:none|copy|copyLink|copyMove|link|linkMove|move|all|uninitialized)$/.test(v = `${v}`)) this.#allowed = v;
+      }
+      // Before the drop only their number can be seen, in `items`.
+      get files() { return this.#list ??= freeze(asList('FileList', this.#access === 0 ? [] : [...each(this.#files)])); }
       #items() {
         const Item = the('DataTransferItem');
         return [...each(listMap([...each(this.#data)], ({ 0: type, 1: text }) => (
           new Item(only, type, (f) => { if (this.#access > 0) later(() => f(text)); })))),
-        ...each(listMap(this.#files, (file) => new Item(only, file.type, undefined, file)))];
+        ...each(listMap(this.#files, (file) => new Item(only, file.type, undefined, this.#access === 0 ? true : file)))];
       }
       get items() {
         const list = asList('DataTransferItemList', this.#items());
@@ -495,7 +552,11 @@
       getData(type) { return this.#access === 0 ? '' : this.#data.get(DataTransfer.#type(type)) ?? ''; }
       setData(type, text) { if (this.#access === 2) this.#data.set(DataTransfer.#type(type), `${text}`); }
       clearData(type) { if (this.#access !== 2) return; if (type === undefined) this.#data.clear(); else this.#data.delete(DataTransfer.#type(type)); }
-      setDragImage() {}
+      setDragImage(image, x, y) {
+        if (arguments.length < 3) throw new TypeError('setDragImage takes an element and a place in it');
+        if (!(image instanceof Element)) throw new TypeError('the image is not an element');
+        if (this.#access === 2) this.#image = [image, x | 0, y | 0];
+      }
     }
     tag(DataTransfer);
     return DataTransfer;

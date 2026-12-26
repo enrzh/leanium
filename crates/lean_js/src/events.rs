@@ -153,10 +153,15 @@ pub enum TransferAccess {
 }
 
 /// The content of a `DataTransfer`: what is dragged or in the clipboard.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Transfer {
     /// Types and texts.
     pub items: Vec<(String, String)>,
+    /// Files of the user. With [`TransferAccess::Types`] script learns of each only its
+    /// type, whatever else is said here. What script adds is not told.
+    pub files: Vec<crate::ChosenFile>,
+    /// What `setDragImage` was called with, and the place in it that is under the pointer.
+    pub image: Option<(NodeId, f64, f64)>,
     /// `effectAllowed`.
     pub effect_allowed: String,
     /// `dropEffect`: what script chose in `dragover`.
@@ -167,6 +172,8 @@ impl Default for Transfer {
     fn default() -> Self {
         Transfer {
             items: Vec::new(),
+            files: Vec::new(),
+            image: None,
             effect_allowed: "uninitialized".to_owned(),
             drop_effect: "none".to_owned(),
         }
@@ -690,6 +697,8 @@ pub(crate) enum Answer {
     Flag(bool),
     Text(String),
     Bytes(Vec<u8>),
+    /// Only in lists.
+    Node(NodeId),
     List(Vec<Answer>),
 }
 
@@ -716,6 +725,8 @@ impl Answer {
                 out.push(Answer::read(scope, item, false));
             }
             Answer::List(out)
+        } else if let Some(node) = crate::bindings::node_arg(scope, value).filter(|_| !lists) {
+            Answer::Node(node)
         } else {
             Answer::Nothing
         }
@@ -796,7 +807,18 @@ fn transfer_args<'a>(t: &'a Transfer, access: TransferAccess, out: &mut Vec<Arg<
         Arg::Number(f64::from(access as u8)),
         Arg::Text(&t.effect_allowed),
         Arg::Text(&t.drop_effect),
+        Arg::Number(t.files.len() as f64),
     ];
+    let seen = access != TransferAccess::Types;
+    for f in &t.files {
+        list.extend([
+            Arg::Number(if seen { f.id as f64 } else { 0.0 }),
+            Arg::Text(if seen { f.name.rsplit('/').next().unwrap_or_default() } else { "" }),
+            Arg::Number(if seen { f.size as f64 } else { 0.0 }),
+            Arg::Text(&f.mime),
+            Arg::Number(if seen { f.modified } else { 0.0 }),
+        ]);
+    }
     for (kind, text) in &t.items {
         list.extend([Arg::Text(kind), Arg::Text(text)]);
     }
@@ -1017,12 +1039,18 @@ impl JsRuntime {
                 let mut next = || list.next().unwrap_or(Answer::Nothing);
                 outcome.default_prevented = !next().is_true();
                 let (effect_allowed, drop_effect) = (next().text(), next().text());
+                let node = next();
+                let mut place = || next().text().parse().unwrap_or(0.0);
+                let (x, y) = (place(), place());
+                let image = if let Answer::Node(node) = node { Some((node, x, y)) } else { None };
                 let mut items = Vec::new();
                 while let (Some(kind), Some(text)) = (list.next(), list.next()) {
                     items.push((kind.text(), text.text()));
                 }
                 outcome.transfer = Some(Transfer {
                     items,
+                    files: transfer.map(|t| t.files.clone()).unwrap_or_default(),
+                    image,
                     effect_allowed,
                     drop_effect,
                 });

@@ -71,13 +71,13 @@
       const start = e ?? (now === undefined ? null : rare(7).rangeGet(now[0], 0));
       const target = start === null ? document.body : start.nodeType === 1 ? start : parentOf(start);
       the('DataTransfer');
-      const transfer = internals.makeTransfer([2, 'uninitialized', 'none']);
+      const transfer = internals.makeTransfer([2, 'uninitialized', 'none', 0]);
       const go = dispatch(target ?? document, new (the('ClipboardEvent'))(cuts ? 'cut' : 'copy', {
         bubbles: true, cancelable: true, composed: true, clipboardData: transfer,
       }), true);
       const all = internals.endTransfer(transfer);
       let own = go ? text : undefined;
-      if (!go) for (let i = 2; i + 1 < all.length; i += 2) if (all[i] === 'text/plain') own = `${all[i + 1]}`;
+      if (!go) for (let i = 5; i + 1 < all.length; i += 2) if (all[i] === 'text/plain') own = `${all[i + 1]}`;
       if (own === undefined) return true;
       if (own === '') return false;
       permissions().ask(4, own);
