@@ -1109,15 +1109,10 @@ impl Remote<'_> {
                 return Ok(false);
             }
             Command::Drag { drag, mods, files } => {
-                let Some(drag) = self.far.drag((**drag).clone(), *mods, files) else { return Ok(false) };
-                let mut mine = Vec::new();
-                if drag.step == Step::Drop {
-                    (self.process.used, self.pressed) = (true, Some(Instant::now()));
-                    mine = self.process.desk.drop_files(files);
+                self.far.drag((**drag).clone(), *mods, files);
+                if !self.drag_on(number)? {
+                    return Ok(false);
                 }
-                let command = Command::Drag { drag: Box::new(drag), mods: *mods, files: mine };
-                let Some(act) = hand::act(&command) else { return Ok(false) };
-                self.process.send(number, Down::Act(act))?;
             }
             // It is in a far frame.
             Command::FindNext { back } if self.far.seek_next(*back) => return Ok(false),
@@ -1138,6 +1133,22 @@ impl Remote<'_> {
         }
         self.passed = number;
         Ok(true)
+    }
+
+    /// Sends the page process what it is to know of a drag now. Returns whether that was anything.
+    fn drag_on(&mut self, number: u64) -> Result<bool, String> {
+        let mut any = false;
+        for (drag, mods, files) in self.far.drag_on() {
+            let mut mine = Vec::new();
+            if drag.step == Step::Drop {
+                (self.process.used, self.pressed) = (true, Some(Instant::now()));
+                mine = self.process.desk.drop_files(&files);
+            }
+            let Some(act) = hand::act(&Command::Drag { drag: Box::new(drag), mods, files: mine }) else { continue };
+            self.process.send(number, Down::Act(act))?;
+            any = true;
+        }
+        Ok(any)
     }
 
     /// Asks the page process where a link is.
@@ -1293,6 +1304,7 @@ pub(super) fn show(
         let report = remote.as_mut().and_then(|r| r.report(post));
         let prints = remote.as_ref().and_then(|r| r.far.print_waits());
         let turns = remote.as_ref().and_then(|r| r.far.turn_waits());
+        let drags = remote.as_ref().and_then(|r| r.far.drag_waits());
         let (request, rows, sharp, ahead) = {
             let mut s = mailbox.lock();
             if s.quit {
@@ -1312,7 +1324,7 @@ pub(super) fn show(
             let has_next = if held.is_some() { ahead.is_some() } else { !s.requests.is_empty() };
             if !has_next && s.wanted.1.is_empty() && s.sharp.1.is_empty() && !s.news {
                 s.quiet = remote.as_ref().is_none_or(|r| r.quiet());
-                s = match held.into_iter().chain(report).chain(prints).chain(turns).min() {
+                s = match held.into_iter().chain(report).chain(prints).chain(turns).chain(drags).min() {
                     Some(until) => mailbox.wake.wait_timeout(s, until.saturating_duration_since(now)).unwrap_or_else(|e| e.into_inner()).0,
                     None => mailbox.wake.wait(s).unwrap_or_else(|e| e.into_inner()),
                 };

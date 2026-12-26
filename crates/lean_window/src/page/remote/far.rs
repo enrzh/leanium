@@ -1190,7 +1190,7 @@ impl Far {
     /// Whether nothing is about to change.
     pub(super) fn is_quiet(&self) -> bool {
         // One that nobody has claimed the page is still busy with, or never was.
-        self.job.is_none() && self.file.is_none() && self.dock.landings().is_empty() && self.frames.values().all(|f| f.me.is_none() || !f.state.busy)
+        self.job.is_none() && self.file.is_none() && !self.holds_drop() && self.dock.landings().is_empty() && self.frames.values().all(|f| f.me.is_none() || !f.state.busy)
     }
 
     /// What is below a part of the page, in the pixels of that. `part` is where it
@@ -1244,6 +1244,10 @@ impl Remote<'_> {
         (self.far.tall, self.far.in_view) = (self.viewport.height, self.rest.is_seen());
         self.far.step();
         self.far.follow_found((self.viewport.width, self.viewport.height));
+        // If it cannot be sent, the page is about to end anyway.
+        if self.drag_on(self.passed).unwrap_or(false) {
+            self.idle = false;
+        }
         if !self.far.out.is_empty() {
             // The keyboard goes past the page, so its last number is too old.
             let about = self.process.mailbox.lock().done.max(self.passed);

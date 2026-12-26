@@ -448,7 +448,7 @@ impl Far {
     }
 
     /// Sends input to a frame, which is at rest again when it says so.
-    fn pass(&mut self, number: u32, turn: u64, command: &Command) {
+    pub(super) fn pass(&mut self, number: u32, turn: u64, command: &Command) {
         let (Some(act), Some(frame)) = (hand::act(command), self.frames.get_mut(&number)) else { return };
         frame.state.busy = true;
         self.say_to(number, Word::Act(turn, act));
