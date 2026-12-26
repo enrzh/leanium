@@ -138,6 +138,8 @@ pub(super) struct Input {
     pub focus: Option<NodeId>,
     /// Where the user leads it right now. If it goes elsewhere, that is script.
     pub(super) wanted: Option<NodeId>,
+    /// It is where the user has led it, by a click of his own or Tab.
+    led: bool,
     pub edit: Option<Edit>,
     /// The focus came by keyboard.
     ring: bool,
@@ -555,6 +557,7 @@ impl PageSession<'_> {
                 self.input.by_key = false;
                 self.view.borrow_mut().shows_focus = to.is_none();
                 self.set_focus(to);
+                self.led_to(to);
             }
             if let Some(edit) = self.input.edit.as_ref().filter(|e| Some(e.node) == to) {
                 let whole = edit.kind != TextKind::Area;
@@ -784,6 +787,9 @@ impl PageSession<'_> {
                     // A click of script or of a key leaves this as it is.
                     self.view.borrow_mut().shows_focus &= detail == 0;
                     self.set_focus(Some(control));
+                    if detail > 0 {
+                        self.led_to(Some(control));
+                    }
                     self.click(control, mods, detail);
                 }
             }
@@ -1198,6 +1204,12 @@ impl PageSession<'_> {
         self.input.wanted = outer;
     }
 
+    /// The user has clicked at this element, or come to it with Tab. If the focus is elsewhere
+    /// by now, script has moved it on.
+    fn led_to(&mut self, to: Option<NodeId>) {
+        self.input.led |= to.is_some() && to == self.input.focus;
+    }
+
     /// A frame was pressed.
     pub(super) fn focus_frame(&mut self, node: NodeId) {
         self.input.by_key = false;
@@ -1209,6 +1221,8 @@ impl PageSession<'_> {
     pub(super) fn focus_moved(&mut self, to: Option<NodeId>) {
         let to = to.filter(|&n| self.engine.doc(|d| connected(d, n)));
         let old = std::mem::replace(&mut self.input.focus, to);
+        // Who it was is said afterwards, see `led_to`.
+        self.input.led = false;
         if old != to {
             self.input.composing = None;
             self.focus_left(old);
@@ -1287,6 +1301,7 @@ impl PageSession<'_> {
         self.input.by_key = true;
         self.set_focus(Some(order[next]));
         self.input.by_key = false;
+        self.led_to(Some(order[next]));
         self.show = self.input.focus;
         self.tab_into_frame(back);
     }

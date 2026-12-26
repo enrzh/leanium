@@ -3231,7 +3231,7 @@ impl Browser {
             // The release may have gone elsewhere.
             self.down.retain(|d| d.1 != *key);
         }
-        if self.menu_key(key, mods, now) || self.offer_key(key, mods, again) {
+        if self.menu_key(key, mods, now) || self.offer_key(key, mods, again, now) {
             return true;
         }
         // The page does not see this one, so it cannot keep the user in.

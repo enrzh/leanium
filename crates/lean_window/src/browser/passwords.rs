@@ -88,6 +88,9 @@ struct Offer {
     /// Where it is in the window, and since when.
     place: Rect,
     since: Instant,
+    /// The user has come to the field by himself. Else script has led him there, perhaps
+    /// while he was about to press some key: then only a click on the list releases a login.
+    led: bool,
 }
 
 impl Offer {
@@ -95,6 +98,21 @@ impl Offer {
     fn seen(&self) -> usize {
         self.rows.len().min(ROWS)
     }
+
+    /// Whether the user can have seen it: it has been where it is for a while without any
+    /// input. What comes too early has the wait begin again, so that no series of clicks or
+    /// keys that was meant for something else gets through.
+    fn settled(&mut self, now: Instant) -> bool {
+        let settled = has_settled(self.since, now);
+        if !settled {
+            self.since = now;
+        }
+        settled
+    }
+}
+
+fn has_settled(since: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(since) >= SETTLES
 }
 
 #[derive(Default)]
@@ -159,7 +177,13 @@ impl Browser {
         if self.question().is_none() || self.zone_at(x, y) != Some(Zone::UrlBar) {
             return false;
         }
-        let settled = self.question().and_then(|q| q.since).is_some_and(|s| now.saturating_duration_since(s) >= SETTLES);
+        let settled = self.question().and_then(|q| q.since).is_some_and(|s| has_settled(s, now));
+        if !settled {
+            // As with the list, see `Offer::settled`.
+            if let Some(q) = self.tabs.get_mut(self.active).and_then(|t| t.question.as_mut()) {
+                q.since = Some(now);
+            }
+        }
         let width = self.size.0 as f32 / self.scale - if self.downloads.is_empty() { 0.0 } else { ui::BUTTON };
         if let Some(answer) = ui::answer_at(width, x).filter(|_| settled) {
             self.answer_password(answer);
@@ -238,8 +262,9 @@ impl Browser {
     }
 
     /// The field in front that could get a login: its page, number, origin and place in the
-    /// window. The origin is what the browser knows, see `page/remote.rs`.
-    fn login_place(&self) -> Option<(PageId, u32, &str, Rect)> {
+    /// window, and whether the user has led the keyboard there. The origin is what the browser
+    /// knows, see `page/remote.rs`.
+    fn login_place(&self) -> Option<(PageId, u32, &str, Rect, bool)> {
         let free = self.in_front
             && self.fullscreen().is_none()
             && self.asked().is_none()
@@ -253,7 +278,7 @@ impl Browser {
         let r = Rect::new((f.rect.x - dx) * by, (f.rect.y - dy) * by + ui::HEIGHT, f.rect.width * by, f.rect.height * by);
         let (w, h) = (self.size.0 as f32 / self.scale, self.size.1 as f32 / self.scale);
         let seen = r.width >= LEAST.0 && r.height >= LEAST.1 && r.x < w && r.x + r.width > 0.0 && r.y < h && r.y + r.height > ui::HEIGHT;
-        (seen && self.passwords.done != Some((s.page.id, f.number))).then_some((s.page.id, f.number, f.origin.as_str(), r))
+        (seen && self.passwords.done != Some((s.page.id, f.number))).then_some((s.page.id, f.number, f.origin.as_str(), r, f.led))
     }
 
     /// Where a list is for a field: below it, or above, but never over the bars.
@@ -266,7 +291,7 @@ impl Browser {
     }
 
     fn tend_offer(&mut self, now: Instant) {
-        let Some((page, field, origin, at)) = self.login_place().map(|(p, f, o, r)| (p, f, o.to_owned(), r)) else {
+        let Some((page, field, origin, at, led)) = self.login_place().map(|(p, f, o, r, l)| (p, f, o.to_owned(), r, l)) else {
             return self.close_offer();
         };
         let is_it = |o: &Offer| o.page == page && o.field == field && o.origin == origin;
@@ -280,7 +305,7 @@ impl Browser {
                 return;
             }
             let place = self.offer_rect(at, rows.len().min(ROWS));
-            self.passwords.offer = Some(Offer { page, field, origin, rows, marked: None, top: 0, place, since: now });
+            self.passwords.offer = Some(Offer { page, field, origin, rows, marked: None, top: 0, place, since: now, led });
             self.dirty = true;
             return;
         }
@@ -288,6 +313,10 @@ impl Browser {
         let place = self.offer_rect(at, rows);
         if let Some(o) = self.passwords.offer.as_mut().filter(|o| o.place != place) {
             (o.place, o.since) = (place, now);
+            self.dirty = true;
+        }
+        if let Some(o) = self.passwords.offer.as_mut().filter(|o| o.led != led) {
+            (o.led, o.since, o.marked) = (led, now, None);
             self.dirty = true;
         }
     }
@@ -315,10 +344,12 @@ impl Browser {
 
     /// The primary button went down. Returns whether that was for the list.
     pub(super) fn press_offer(&mut self, now: Instant) -> bool {
-        let Some(row) = self.offer_row() else { return false };
+        let row = self.offer_row();
         // It is where the field was when it was drawn last, and has been there for a while.
-        let place = self.login_place().zip(self.passwords.offer.as_ref()).map(|(at, o)| (self.offer_rect(at.3, o.seen()) == o.place, o.since));
-        let settled = place.is_some_and(|(same, since)| same && now.saturating_duration_since(since) >= SETTLES);
+        let same = self.login_place().zip(self.passwords.offer.as_ref()).is_some_and(|(at, o)| self.offer_rect(at.3, o.seen()) == o.place);
+        // Clicks beside it count too: the next one may be on it.
+        let settled = self.passwords.offer.as_mut().is_some_and(|o| o.settled(now)) && same;
+        let Some(row) = row else { return false };
         if let Some(row) = row.filter(|_| settled) {
             self.release_login(row);
         }
@@ -326,13 +357,20 @@ impl Browser {
     }
 
     /// A key while the list is there. Returns whether it was for the list.
-    pub(super) fn offer_key(&mut self, key: &Key, mods: Mods, again: bool) -> bool {
+    pub(super) fn offer_key(&mut self, key: &Key, mods: Mods, again: bool, now: Instant) -> bool {
+        let Some(settled) = self.passwords.offer.as_mut().map(|o| o.settled(now)) else { return false };
         if mods.shift || mods.ctrl || mods.alt || mods.meta {
             return false;
         }
         let Some(o) = &mut self.passwords.offer else { return false };
+        // The page gets these as if there was no list.
+        if !o.led && matches!(key, Key::Down | Key::Up | Key::Enter) {
+            return false;
+        }
         let last = o.rows.len().saturating_sub(1);
         let to = match (key, o.marked) {
+            // Nobody can have seen the list. Without a choice Enter is for the page, see below.
+            (Key::Down | Key::Up, _) | (Key::Enter, Some((_, true))) if !settled => return true,
             (Key::Down, None) => 0,
             (Key::Down, Some((at, _))) => at.saturating_add(1).min(last),
             (Key::Up, None) => last,

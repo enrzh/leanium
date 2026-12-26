@@ -135,6 +135,30 @@ fn a_script_that_sends_it_takes_the_field_away() {
 }
 
 #[test]
+fn a_field_says_who_has_led_the_user_there() {
+    let html = format!("{FORM}<label for=u>name</label><script>addEventListener('keydown', (e) => {{ if (e.key === 'x') p.focus() }})</script>");
+    with(&html, |p| {
+        let led = |p: &Page| p.field().map(|f| f.led);
+        p.eval("p.focus()");
+        assert_eq!(led(p), Some(false));
+        // The same field, but now he has clicked at it himself.
+        p.click(1);
+        assert_eq!(led(p), Some(true));
+        p.eval("u.focus()");
+        assert_eq!(led(p), Some(false));
+        p.key(Key::Tab);
+        assert_eq!(led(p), Some(true));
+        p.click(0);
+        p.key(Key::Text("x".into()));
+        assert_eq!(led(p), Some(false));
+        p.eval("document.querySelector('label').click()");
+        assert_eq!(led(p), Some(false));
+        p.click(3);
+        assert_eq!(led(p), Some(true));
+    });
+}
+
+#[test]
 fn a_login_goes_into_its_field_once() {
     let html = format!("{FORM}<script>const log = []; for (const t of ['input', 'change']) addEventListener(t, (e) => log.push(t + ' ' + e.target.id));</script>");
     with(&html, |p| {

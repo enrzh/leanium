@@ -762,7 +762,7 @@ impl Remote<'_> {
             }
             Tell::LoginField(field) => Update::LoginField(field.map(|f| {
                 let ([x, y, width, height], origin) = (f.area, self.process.documents.first().origin());
-                LoginField { origin, number: f.number, rect: Rect::new(x, y, width, height), fixed: f.fixed }
+                LoginField { origin, number: f.number, rect: Rect::new(x, y, width, height), fixed: f.fixed, led: f.led }
             })),
             Tell::Contains(yes) => {
                 self.searches = self.searches.checked_sub(1)?;

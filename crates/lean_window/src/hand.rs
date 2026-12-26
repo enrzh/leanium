@@ -158,7 +158,7 @@ pub fn tell(update: Update) -> Option<Tell> {
             Tell::Login { name: l.name, password: l.password }
         }
         Update::LoginField(field) => Tell::LoginField(field.map(|f| {
-            Field { number: f.number, area: [f.rect.x, f.rect.y, f.rect.width, f.rect.height], fixed: f.fixed }
+            Field { number: f.number, area: [f.rect.x, f.rect.y, f.rect.width, f.rect.height], fixed: f.fixed, led: f.led }
         })),
         // Files are not to be saved or sent from here.
         Update::Navigate { to, new_tab, replace } => {

@@ -35,6 +35,9 @@ pub struct LoginField {
     pub rect: Rect,
     /// It does not scroll with the page.
     pub fixed: bool,
+    /// The user has come there by a click or Tab. If not, script has led him there, who may
+    /// be about something else.
+    pub led: bool,
 }
 
 #[derive(Default)]
@@ -227,7 +230,7 @@ impl PageSession<'_> {
         }
         let (field, number) = (focus.filter(|_| l.fits)?, l.number);
         let (rect, fixed) = self.rect_of(field)?;
-        Some(LoginField { origin: self.security.origin().to_string(), number, rect, fixed })
+        Some(LoginField { origin: self.security.origin().to_string(), number, rect, fixed, led: self.input.led })
     }
 
     /// The user has released a login for the field with this number. It is for that field
