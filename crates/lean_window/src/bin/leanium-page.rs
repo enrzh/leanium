@@ -38,7 +38,7 @@ use lean_shell::dialogs::{Answer, Dialogs};
 use lean_shell::far;
 use lean_shell::security::{Judge, Permission, Pieces};
 use lean_shell::session::{
-    screen_told, supply, Arrived, Cancel, Command, FullscreenAnswer, PageSession, SessionOptions, Sheets, Supplied, Supply, Update, Whole,
+    screen_told, supply, Arrived, Cancel, Command, FullscreenAnswer, Moved, PageSession, SessionOptions, Sheets, Supplied, Supply, Update, Whole,
 };
 use lean_shell::Viewport;
 use lean_window::brush::Brush;
