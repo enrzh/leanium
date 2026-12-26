@@ -94,23 +94,41 @@
     for (let i = 0; i < values.length; i++) listPush(list, values[i]);
   };
   // Those of V8 that make an array would ask the old one for its constructor.
+  // The rest of the arguments makes a new one without that, with places of its
+  // own, so whatever is written there asks no prototype.
+  const packed = (...items) => items;
+  const copyOf = (list) => {
+    if (list.length <= 1000) return apply(packed, undefined, list);
+    const out = [];
+    for (let i = 0; i < list.length; i++) listPush(out, list[i]);
+    return out;
+  };
+  const listPut = (list, at, value) => {
+    if (at < list.length) list[at] = value;
+    else listPush(list, value);
+  };
   const listSlice = (list, from = 0, to = list.length) => {
+    if (from === 0 && to === list.length) return copyOf(list);
     const out = [];
     const end = to < 0 ? list.length + to : to < list.length ? to : list.length;
     for (let i = from >= 0 ? from : list.length + from > 0 ? list.length + from : 0; i < end; i++) listPush(out, list[i]);
     return out;
   };
   const listFilter = (list, f) => {
-    const out = [];
+    const out = copyOf(list);
+    let count = 0;
     for (let i = 0; i < list.length; i++) {
       const item = list[i];
-      if (f(item, i, list)) listPush(out, item);
+      if (f(item, i, list)) listPut(out, count++, item);
     }
+    out.length = count;
     return out;
   };
   const listMap = (list, f) => {
-    const out = [];
-    for (let i = 0; i < list.length; i++) listPush(out, f(list[i], i, list));
+    const out = copyOf(list);
+    let count = 0;
+    for (; count < list.length; count++) listPut(out, count, f(list[count], count, list));
+    out.length = count;
     return out;
   };
   const listFlatMap = (list, f) => {
@@ -226,13 +244,21 @@
       if (key !== 'constructor') defineProperty(Own.prototype, key, getOwnPropertyDescriptor(Base.prototype, key));
     }
     // The iterators that V8 makes have the `next` that the page sees.
+    class Steps {
+      constructor(steps, next) {
+        this.steps = steps;
+        this.step = next;
+      }
+      next() { return apply(this.step, this.steps, []); }
+      [iterator]() { return this; }
+    }
+    setPrototypeOf(Steps.prototype, null);
     for (const key of each(['keys', 'values', 'entries', iterator])) {
       const start = Own.prototype[key];
       if (start === undefined) continue;
       const { next } = getPrototypeOf(apply(start, new Own(), []));
       defineProperty(Own.prototype, key, { value() {
-        const steps = apply(start, this, []);
-        return { __proto__: null, next: () => apply(next, steps, []), [iterator]() { return this; } };
+        return new Steps(apply(start, this, []), next);
       } });
     }
     setPrototypeOf(Own.prototype, null);
@@ -643,14 +669,15 @@
   // that is not evident: see `asker` in `frames.rs`. Who it was is where no
   // script can read or write it, and `answerFor` gets the object.
   const noteAsker = (callback, noted) => {
-    if (native.asker(callback, noted)) defineProperty(noted, 'asked', { __proto__: null, value: true, writable: false, configurable: false });
+    // Most often there is nothing to note.
+    if (native.asker(callback) && native.asker(callback, noted)) defineProperty(noted, 'asked', { __proto__: null, value: true, writable: false, configurable: false });
   };
-  // A copy of a list of listeners with one more.
+  // A list of listeners with one more. It stays the same list: who goes through
+  // it looks at no more than there were at the start.
   const withLast = (list, l) => {
-    const all = [];
-    if (list !== undefined) for (let i = 0; i < list.length; i++) listPush(all, list[i]);
-    listPush(all, l);
-    return all;
+    if (list === undefined) return [l];
+    listPush(list, l);
+    return list;
   };
   const handlerOf = (target, type) => handlers.get(target)?.[type];
   const setHandler = (target, type, value, source) => {
@@ -755,8 +782,9 @@
       list = registry.get(target)?.[type];
     }
     if (list === undefined) return;
-    // `list` is replaced, never changed, by add and remove.
-    for (let i = 0; i < list.length; i++) {
+    // To remove one replaces `list`, to add one makes it longer.
+    const { length } = list;
+    for (let i = 0; i < length; i++) {
       const l = list[i];
       if (l.removed || l.capture !== capture) continue;
       if (l.once) unlisten(target, type, l);
@@ -796,9 +824,17 @@
   const unlisten = (target, type, l) => {
     l.removed = true;
     const lists = registry.get(target);
-    const rest = listFilter(lists[type], (x) => x !== l);
-    if (rest.length) lists[type] = rest;
-    else delete lists[type];
+    const list = lists[type];
+    if (list.length === 1 && list[0] === l) {
+      delete lists[type];
+      return;
+    }
+    const at = listIndexOf(list, l);
+    if (at < 0) return;
+    const rest = copyOf(list);
+    for (let i = at + 1; i < rest.length; i++) rest[i - 1] = rest[i];
+    listPop(rest);
+    lists[type] = rest;
   };
 
   // An interrupt or a full heap ends all script at once, without any `finally`.
@@ -844,6 +880,7 @@
   // that has asked for it if that is not evident: see `asker`. What is asked
   // about may be the object that has the function.
   const forLater = (f, about = f) => {
+    if (!native.asker(about)) return f;
     const noted = { asked: false };
     noteAsker(about, noted);
     if (!noted.asked) return f;
@@ -874,14 +911,17 @@
     }
     const path = nodes ?? around ?? [target];
     const on = nodes === undefined ? null : name;
-    // The window sees every event of the document except `load`.
-    if (nodes !== undefined && type !== 'load') {
-      const last = nodes[nodes.length - 1];
-      if (last === document) listPush(nodes, window);
-      else if (last?.nodeType === 9) {
-        const global = native.globalOf(last);
-        if (global) listPush(nodes, global);
-      }
+    // The window sees every event of the document except `load`. After a
+    // document, `eventPath` leaves a place for it, which is `undefined`.
+    if (nodes !== undefined) {
+      const end = nodes.length - 1;
+      const free = nodes[end] === undefined;
+      const last = free ? nodes[end - 1] : nodes[end];
+      const global = type === 'load' ? null : last === document ? window : last?.nodeType === 9 ? native.globalOf(last) : null;
+      if (free) {
+        if (global) nodes[end] = global;
+        else nodes.length = end;
+      } else if (global) listPush(nodes, global);
     }
     I.begin(event, target, path, trusted);
     const outer = presentEvent();
@@ -972,8 +1012,10 @@
       const capture = typeof options === 'object' && options !== null ? !!options.capture : !!options;
       const list = registry.get(target)?.[type];
       if (list === undefined) return;
-      const l = listFind(list, (x) => x.callback === callback && x.capture === capture);
-      if (l) unlisten(target, type, l);
+      for (let i = 0; i < list.length; i++) {
+        const l = list[i];
+        if (l.callback === callback && l.capture === capture) return unlisten(target, type, l);
+      }
     },
     dispatchEvent(event) {
       const I = internals.is(event) ? internals : native.kinOf(0, event)?.internals;
@@ -1177,8 +1219,13 @@
       get length() { return this.#tokens().length; }
       item(i) { need(arguments, 1); return this.#tokens()[i >>> 0] ?? null; }
       contains(t) { need(arguments, 1); return native.classToken(this.#element, typeof t === 'string' ? t : `${t}`, 0); }
-      add(...tokens) { for (const t of each(listMap(tokens, token))) native.classToken(this.#element, t, 1); }
-      remove(...tokens) { for (const t of each(listMap(tokens, token))) native.classToken(this.#element, t, 2); }
+      // No token is taken if one of them is wrong.
+      #each(tokens, what) {
+        for (let i = 0; i < tokens.length; i++) tokens[i] = token(tokens[i]);
+        for (let i = 0; i < tokens.length; i++) native.classToken(this.#element, tokens[i], what);
+      }
+      add(...tokens) { this.#each(tokens, 1); }
+      remove(...tokens) { this.#each(tokens, 2); }
       toggle(t, force = undefined) {
         need(arguments, 1);
         t = token(t);
