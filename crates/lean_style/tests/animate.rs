@@ -2014,3 +2014,18 @@ fn an_animated_float_says_what_the_keyframe_says() {
     assert_eq!(both(&p, "b"), "left none");
     assert_eq!(both(&p, "c"), "inline-start none");
 }
+
+#[test]
+fn geometry_of_svg_moves() {
+    let mut p = Page::new(
+        "<style>circle { r: 10px; cx: 50%; transition: r 1s linear } .on { r: 30px !important }</style>\
+         <svg><circle id=a /></svg>",
+    );
+    p.set("a", "class", "on");
+    p.tick(0.0);
+    p.tick(500.0);
+    assert_eq!(p.style("a").custom_property("--lean-svg-r"), Some("20px"));
+    let events = p.tick(1100.0);
+    assert!(events.iter().any(|e| e == "transitionend a r 1"), "{events:?}");
+    assert_eq!(p.style("a").custom_property("--lean-svg-r"), Some("30px"));
+}

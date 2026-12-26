@@ -306,10 +306,9 @@ impl BlockBuilder {
             None => (None, false),
         };
         if property.is_none() && !custom {
-            if !text.is_empty() && name.len() <= 2 {
-                if let Some((_, key)) = SVG_GEOMETRY.iter().find(|p| p.0.eq_ignore_ascii_case(name)) {
-                    return self.add_property(None, key, text, important, false);
-                }
+            if let Some(key) = crate::geometry::key(name) {
+                return crate::geometry::fits(key, text)
+                    && self.add_property(None, key, text, important, false);
             }
             // Only in sheets: a drawing has its own attributes at hand.
             let paint = paint_property(name).filter(|_| self.collect_dropped && !text.is_empty());
@@ -417,9 +416,9 @@ pub(crate) fn is_replaced(property: Property, text: &str) -> bool {
 /// style sheet they count as custom properties with a name from here, so that
 /// they cascade, inherit and resolve `var()`.
 ///
-/// The last four are not inherited, but those only matter on elements without
-/// children.
-pub const PAINT_PROPERTIES: [(&str, &str); 16] = [
+/// Those of gradient stops are not inherited, but they only matter on elements
+/// without children.
+pub const PAINT_PROPERTIES: [(&str, &str); 19] = [
     ("clip-rule", "--lean-clip-rule"),
     ("dominant-baseline", "--lean-dominant-baseline"),
     ("fill", "--lean-fill"),
@@ -436,24 +435,15 @@ pub const PAINT_PROPERTIES: [(&str, &str); 16] = [
     ("stop-color", "--lean-stop-color"),
     ("stop-opacity", "--lean-stop-opacity"),
     ("text-anchor", "--lean-text-anchor"),
-];
-
-/// Non-inherited SVG declarations carried through variable resolution.
-pub const SVG_GEOMETRY: [(&str, &str); 8] = [
-    ("cx", "--lean-svg-cx"),
-    ("cy", "--lean-svg-cy"),
-    ("r", "--lean-svg-r"),
-    ("rx", "--lean-svg-rx"),
-    ("ry", "--lean-svg-ry"),
-    ("x", "--lean-svg-x"),
-    ("y", "--lean-svg-y"),
-    ("d", "--lean-svg-d"),
+    ("marker-end", "--lean-marker-end"),
+    ("marker-mid", "--lean-marker-mid"),
+    ("marker-start", "--lean-marker-start"),
 ];
 
 fn paint_property(name: &str) -> Option<&'static str> {
     if !matches!(
         name.as_bytes().first(),
-        Some(b'c' | b'd' | b'f' | b's' | b't' | b'C' | b'D' | b'F' | b'S' | b'T')
+        Some(b'c' | b'd' | b'f' | b'm' | b's' | b't' | b'C' | b'D' | b'F' | b'M' | b'S' | b'T')
     ) {
         return None;
     }

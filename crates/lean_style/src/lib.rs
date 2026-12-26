@@ -40,6 +40,7 @@ mod dropped;
 mod easing;
 mod engine;
 mod forms;
+mod geometry;
 mod hints;
 mod interpolate;
 mod invalidate;
@@ -82,11 +83,12 @@ pub use animate::{
 pub use collect::{collect_sheets, SheetCache, SheetSet};
 pub use containers::ContainerSize;
 pub use counter_style::{CounterStyle, CounterSystem};
-pub use declarations::{supports_property, PAINT_PROPERTIES, SVG_GEOMETRY};
+pub use declarations::{supports_property, PAINT_PROPERTIES};
 pub use declared::{check_declaration, condition_text, DeclarationCheck};
 pub use dropped::DroppedCss;
 pub use easing::{Easing, StepPosition};
 pub use engine::{compute_styles, compute_styles_with};
+pub use geometry::SVG_GEOMETRY;
 pub use map::{StyleMap, StyleMemory};
 pub use media::{supports_condition, MediaQueryList};
 pub use more::{

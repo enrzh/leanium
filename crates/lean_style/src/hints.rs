@@ -28,6 +28,20 @@ impl HintContext {
     }
 }
 
+/// Presentation attributes of SVG that count for more than how a shape is
+/// painted, which is not for this crate.
+const SVG: [&str; 9] = [
+    "cursor",
+    "display",
+    "font-family",
+    "font-size",
+    "font-style",
+    "font-weight",
+    "letter-spacing",
+    "pointer-events",
+    "visibility",
+];
+
 /// Whether the attribute styles an element with this tag.
 fn relevant(tag: Atom, attr: Atom) -> bool {
     match tag {
@@ -110,9 +124,14 @@ pub(crate) fn hint_key(link: bool, doc: &Document, id: NodeId, key: &mut String)
         key.push_str(value);
         key.push('\0');
     };
+    let is_svg = doc.namespace(id) == Some(Namespace::Svg);
     for attr in doc.attrs(id) {
-        if attr.namespace == Namespace::None && relevant(tag, attr.name) {
-            add(doc.atom_str(attr.name), attr.value);
+        if attr.namespace != Namespace::None {
+            continue;
+        }
+        let name = doc.atom_str(attr.name);
+        if relevant(tag, attr.name) || is_svg && SVG.contains(&name) {
+            add(name, attr.value);
         }
     }
     match tag {
@@ -161,6 +180,20 @@ impl HintContext {
         if let Some(l) = doc.attr(id, a::LANG) {
             let l = l.trim();
             b.push(Value::Lang((!l.is_empty()).then(|| Rc::new(l.into()))));
+        }
+        if doc.namespace(id) == Some(Namespace::Svg) {
+            for name in SVG {
+                let Some(v) = doc.attr_by_name(id, name).map(str::trim) else {
+                    continue;
+                };
+                // Lengths need no unit here.
+                match v.parse::<f32>() {
+                    Ok(n) if n.is_finite() && matches!(name, "font-size" | "letter-spacing") => {
+                        b.add(name, &format!("{n}px"))
+                    }
+                    _ => b.add(name, v),
+                };
+            }
         }
         let picture = |t: &str| t.eq_ignore_ascii_case("image");
         if tag == a::INPUT && !doc.attr(id, a::TYPE).is_some_and(picture) {

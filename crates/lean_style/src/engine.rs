@@ -1103,7 +1103,7 @@ impl Styler {
             explicit_ids: IdSet::default(),
             sized: Bits::default(),
             names: NamesUsed::default(),
-            registry: Registry::default(),
+            registry: Registry::with_geometry(),
             pools,
             key: String::new(),
             clock: cx.now.filter(|t| t.is_finite()),
