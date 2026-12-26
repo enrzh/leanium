@@ -66,6 +66,9 @@ pub struct ServiceStart {
     pub module: bool,
     /// Its script.
     pub source: WorkerSource,
+    /// What `registration` is, in the words of `prelude_service.js`, and the
+    /// number of the worker in there.
+    pub about: Vec<String>,
     /// The databases of its origin.
     pub databases: Arc<Databases>,
     /// Whom it hears on a `BroadcastChannel`.
@@ -128,7 +131,7 @@ impl ServiceWorker {
     ///
     /// If there is no thread for it.
     pub fn start(start: ServiceStart) -> Result<ServiceWorker, String> {
-        let ServiceStart { mut config, module, source, databases, group } = start;
+        let ServiceStart { mut config, module, source, about, databases, group } = start;
         let heap = config.limits.worker_heap;
         config.max_old_space = Some(heap);
         config.semi_space = Some(1 << 20);
@@ -153,7 +156,7 @@ impl ServiceWorker {
             page: page.clone(),
             port: inner,
             config,
-            name: String::new(),
+            name: about.join("\n"),
             module,
             source,
             cache: None,

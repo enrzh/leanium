@@ -570,7 +570,7 @@
           }
         },
       }, EventTarget.prototype));
-      if (services === 2) return enterService(make, scope);
+      if (services === 2) return enterService(make, scope, name);
       setPrototypeOf(window, make('DedicatedWorkerGlobalScope', setPrototypeOf({
         postMessage(data, options) {
           if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');

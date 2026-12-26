@@ -220,10 +220,11 @@
       static {
         // Dispatches one and calls `done` with what went wrong, if anything,
         // when all that it was to wait for is over.
-        run = (event, done) => {
+        run = (event, done, after) => {
           event.#done = done;
           event.#count = 1;
           dispatch(window, event, true);
+          after?.();
           event.#leave();
         };
       }
@@ -331,8 +332,9 @@
       const request = internals.asked(url, method, pairs, body, { mode, credentials, redirect, cache, destination, referrer, referrerPolicy, integrity });
       const event = new FetchEvent('fetch', { request, clientId, resultingClientId, isReload: isReload === '1', cancelable: true });
       respondsWith(event, (answer) => reply(id, answer));
-      run(event, () => tell('settled', id, ['1']));
-      if (!respondsWith(event, null)) tell('pass', id);
+      run(event, () => tell('settled', id, ['1']), () => {
+        if (!respondsWith(event, null)) tell('pass', id);
+      });
     };
 
     class Client {
@@ -401,12 +403,13 @@
         async skipWaiting() { await ask('skip'); },
       },
       clients: new Clients(only),
+      // The registration, and the number of the worker itself.
+      born(texts) {
+        own = texts[12];
+        registration = take(texts, true);
+      },
       note(what, id, texts, body, value, ports) {
         switch (what) {
-          case 'born':
-            own = texts[12];
-            registration = take(texts, true);
-            return;
           case 'ran': return void tell('ran', id, [heard.fetch === undefined ? '' : '1']);
           case 'install': return void run(new InstallEvent('install'), settled(id));
           case 'activate': return void run(new ExtendableEvent('activate'), settled(id));
@@ -435,10 +438,11 @@
   };
   // Makes the global object of a worker, without what is for others, that of a
   // service worker.
-  const enterService = (make, scope) => {
+  const enterService = (make, scope, about) => {
     for (const name of ['XMLHttpRequest', 'XMLHttpRequestEventTarget', 'XMLHttpRequestUpload']) delete window[name];
     const parts = service();
     setPrototypeOf(window, make('ServiceWorkerGlobalScope', setPrototypeOf(parts.scope, scope)));
     expose('clients', parts.clients);
     defineHandlers([window], ['install', 'activate', 'fetch']);
+    parts.born(about.split('\n'));
   };
