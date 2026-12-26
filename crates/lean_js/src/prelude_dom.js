@@ -325,7 +325,10 @@
   };
   const getComputedStyle = (element, pseudo = undefined) => {
     if (!isElement(element)) throw new TypeError("parameter 1 is not of type 'Element'");
-    const read = pseudo ? () => '' : (name) => native.computed(element, name) ?? '';
+    // Without colons it counts as well; what is no pseudo-element has no values.
+    const which = pseudo ? /^(?:::?)?(before|after|first-line|first-letter)$|^::(marker)$/i.exec(pseudo) : null;
+    const front = which === null ? '' : `::${(which[1] ?? which[2]).toLowerCase()} `;
+    const read = pseudo && which === null ? () => '' : (name) => native.computed(element, front + name) ?? '';
     return new (styleClass())(only, { value: read }, true);
   };
 
