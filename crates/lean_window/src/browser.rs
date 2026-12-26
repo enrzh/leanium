@@ -24,6 +24,7 @@ use lean_sys::{OsPressure, OsPressureConfig, PressureLevel, PressureWatch};
 use crate::clipboard;
 use crate::downloads::Downloads;
 use crate::history::{Entry, History};
+use crate::hosts;
 use crate::input::{Key, Mods};
 use crate::keep::{Keeper, Recovery};
 use crate::lifecycle::{Holding, Picture, Rest, Return, TabState, HELD, STEP, SWEEP, SWEEPS, TEND, TEND_TOLD};
@@ -148,6 +149,8 @@ pub struct Options {
     pub downloads: Option<PathBuf>,
     /// Asks the user for files that a form is to send.
     pub chooser: Option<Chooser>,
+    /// The languages of the user, like `de-DE`: hosts in their scripts are shown in letters.
+    pub languages: Vec<String>,
     /// Contact this machine only, for measurements.
     pub local_only: bool,
     /// A process of its own for each page of `http` and `https`, fenced in. An
@@ -181,6 +184,7 @@ impl Default for Options {
             profile: None,
             downloads: None,
             chooser: None,
+            languages: Vec::new(),
             local_only: false,
             page_processes: false,
             page_program: None,
@@ -716,6 +720,8 @@ struct Entered {
 pub struct Browser {
     /// Bookmarks, suggestions and what goes with them.
     user: user::State,
+    /// Those of the languages of the user.
+    scripts: hosts::Scripts,
     /// The context menu.
     menu: menu::State,
     /// Has the tabs come back after a crash.
@@ -908,6 +914,7 @@ impl Browser {
         }
         let mut b = Browser {
             user: user::State::default(),
+            scripts: hosts::Scripts::of(&options.languages),
             menu: menu::State::default(),
             keeper,
             choosing: None,
@@ -1939,20 +1946,28 @@ impl Browser {
             return;
         }
         let url = self.tab().map_or("", |t| t.url());
-        let url = if url == "about:newtab" { "" } else { start_of(url) }.to_owned();
-        self.edit.set(&url);
+        let text = if url == "about:newtab" { String::new() } else { self.in_letters(url) };
+        self.edit.set(&text);
+    }
+
+    /// What the address bar has of an address: the start, with the host in its own
+    /// letters if they can be read as nothing else.
+    fn in_letters(&self, url: &str) -> String {
+        start_of(&hosts::shown(start_of(url), &self.scripts)).to_owned()
     }
 
     /// What the text in the address bar stands for: of a very long address,
     /// only the start is there.
     fn meant(&self) -> &str {
         let (text, url) = (self.edit.text(), self.tab().map_or("", |t| t.url()));
-        if text.len() < url.len() && text == start_of(url) { url } else { text }
+        if !text.is_empty() && text == self.in_letters(url) { url } else { text }
     }
 
-    /// What the user copies out of the address bar.
-    fn copied(&self) -> &str {
-        if self.edit.selected() == self.edit.text() { self.meant() } else { self.edit.selected() }
+    /// What the user copies out of the address bar, with the host as others need it.
+    fn copied(&self) -> String {
+        let all = self.edit.selected() == self.edit.text();
+        let part = if all { self.meant() } else { self.edit.selected() };
+        hosts::sent(part, self.tab().map_or("", |t| t.url()), &self.scripts)
     }
 
     // ----- events from pages -----
@@ -3421,7 +3436,7 @@ impl Browser {
         }
         match key {
             Key::Text(t) if mods.primary() && matches!(t.to_lowercase().as_str(), "c" | "x") => {
-                clipboard::write(self.copied());
+                clipboard::write(&self.copied());
                 if t.eq_ignore_ascii_case("x") {
                     self.edit.insert("");
                 }

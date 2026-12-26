@@ -333,3 +333,21 @@ fn a_link_in_a_frame_has_a_menu() {
         assert_eq!(t.b.menu(), None);
     });
 }
+
+#[test]
+fn a_host_is_in_letters_only_where_that_is_safe() {
+    let (at, _) = serve();
+    let port = at.rsplit(':').next().unwrap();
+    let options = || Options { languages: vec!["de-DE".into(), "ru".into()], ..Options::default() };
+    let mut t = Bench::new("letters", false, options());
+    t.open(&format!("http://xn--bcher-kva.localhost:{port}/next"));
+    assert_eq!(t.b.address(), format!("http://b\u{fc}cher.localhost:{port}/next"));
+    // Enter leads to the same page, whose address is what it was.
+    t.key("cmd+l");
+    t.key("Enter");
+    t.until("the page", |t| t.b.complete() && !t.b.loading());
+    assert_eq!(t.b.url(), format!("http://xn--bcher-kva.localhost:{port}/next"));
+    // The first letter is Cyrillic.
+    t.open(&format!("http://xn--pple-43d.localhost:{port}/next"));
+    assert_eq!(t.b.address(), t.b.url());
+}

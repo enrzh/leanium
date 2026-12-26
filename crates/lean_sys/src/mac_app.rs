@@ -122,7 +122,7 @@ fn string(text: &str) -> Retained<AnyObject> {
 }
 
 /// The text of an `NSString` that is not too long to be a URL.
-fn text_of(string: &AnyObject) -> Option<String> {
+pub(crate) fn text_of(string: &AnyObject) -> Option<String> {
     // SAFETY: an `NSString`; `UTF8String` is terminated by a zero and lives at
     // least as long as the autorelease pool around the caller.
     unsafe {

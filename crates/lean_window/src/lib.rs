@@ -38,6 +38,7 @@ mod fixed;
 pub mod gpu;
 pub mod hand;
 pub mod history;
+mod hosts;
 mod import;
 pub mod input;
 mod keep;
