@@ -350,6 +350,8 @@ pub(crate) struct Canvases {
     last: u32,
     /// The prelude has drawn something that [`flush`] did not see yet.
     pub pending: bool,
+    /// Some WebGL context has something to show.
+    pub gl_pending: bool,
 }
 
 impl Canvases {
@@ -379,6 +381,7 @@ impl Canvases {
     /// Takes out all.
     pub fn clear(&mut self) -> Vec<CanvasId> {
         self.pending = false;
+        self.gl_pending = false;
         self.list.drain(..).map(|s| s.id).collect()
     }
 
@@ -850,6 +853,7 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add(s, natives, "canvasText", measure);
     add(s, natives, "canvasPath", convert_path);
     add(s, natives, "canvasHit", hit);
+    crate::webgl::natives_into(s, natives);
 }
 
 pub(crate) fn draws_canvas(scope: Scope, _args: Args, mut rv: Ret) {
@@ -866,7 +870,7 @@ pub(crate) fn finish(scope: &mut v8::PinScope) {
     let shared = ffi::shared(scope);
     let hook = {
         let state = shared.state.borrow();
-        if !state.canvases.pending {
+        if !state.canvases.pending && !state.canvases.gl_pending {
             return;
         }
         state.hooks.draw.clone()
@@ -875,7 +879,9 @@ pub(crate) fn finish(scope: &mut v8::PinScope) {
         v8::scope!(let scope, scope);
         event_loop::call(scope, &hook, &[]);
     }
-    shared.state.borrow_mut().canvases.pending = false;
+    let canvases = &mut shared.state.borrow_mut().canvases;
+    canvases.pending = false;
+    canvases.gl_pending = false;
 }
 
 /// An `<img>` is about to get another picture: what script has drawn with the

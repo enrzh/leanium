@@ -234,7 +234,11 @@
     onSocket,
     () => values.fetchParts?.onArrived(),
     (id, list) => internals.onLayout?.(id, list),
-    (image) => (image === undefined ? canvasParts?.flush() : canvasParts?.leaves(image)),
+    (image) => {
+      if (image !== undefined) return canvasParts?.leaves(image);
+      canvasParts?.flush();
+      webglParts?.flush();
+    },
     (kind, ...more) => {
       recorded(kind, ...more);
       if (kind === 'loadEventStart') internals.fontsChanged?.();

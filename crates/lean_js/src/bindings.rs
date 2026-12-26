@@ -954,6 +954,7 @@ fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add(s, natives, "eventPath", event_path);
     add(s, natives, "part", native_part);
     add(s, natives, "drawsCanvas", crate::canvas::draws_canvas);
+    add(s, natives, "drawsWebGL", crate::webgl::draws_webgl);
     add(s, natives, "cssValue", crate::animations::css_value);
     add(s, natives, "registerProperty", crate::animations::register_property);
     if natives.group == 0 {
