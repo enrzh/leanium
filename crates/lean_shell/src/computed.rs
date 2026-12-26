@@ -3,9 +3,10 @@
 //! Covers what scripts ask for most, the rest as `lean_style` writes it.
 //! Properties that neither knows read as the empty string.
 
+use lean_dom::{Document, NodeId};
 use lean_paint::Affine;
 use lean_style::{
-    ComputedStyle, Direction, Display, LengthOrAuto, LengthPercentage, LineHeight, Position,
+    ComputedStyle, Direction, Display, LengthOrAuto, LengthPercentage, LineHeight, Position, StyleMap,
     TransformOp, WritingMode,
 };
 
@@ -191,6 +192,15 @@ pub(crate) fn is_sized(s: &ComputedStyle, property: &str) -> bool {
                 || inset_sides(s, property).is_some_and(|all| all.into_iter().any(|i| is_inset_sized(s, i)))
         }
     }
+}
+
+/// What does not depend on layout alone or on the style of the element: the paint
+/// of drawings, and `-lean-bbox` for `getBBox`. `None` for all others.
+pub(crate) fn other_value(doc: &Document, styles: &StyleMap, node: NodeId, property: &str, _: bool) -> Option<Option<String>> {
+    if property == "-lean-bbox" {
+        return Some(crate::svg_parts::own_box(doc, styles, node));
+    }
+    crate::svg_parts::paint_value(doc, styles, node, property).map(Some)
 }
 
 /// The value of `property`: what layout has made of it where scripts want to

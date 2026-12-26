@@ -79,6 +79,7 @@ pub mod session;
 mod shadow;
 mod stats;
 mod svg;
+mod svg_parts;
 pub mod sys;
 mod urls;
 mod warm;

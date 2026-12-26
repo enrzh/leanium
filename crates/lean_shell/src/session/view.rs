@@ -29,7 +29,7 @@ use super::moves::Moves;
 use super::play::Plays;
 use super::screen::Screen;
 use crate::canvas::{self, SharedCanvases};
-use crate::computed::{computed_value, is_sized, tracks};
+use crate::computed::{computed_value, other_value, is_sized, tracks};
 use crate::frames::{Whom, TOP};
 use crate::incremental::{style_anew, Look};
 use crate::page::LoadedImage;
@@ -1123,6 +1123,12 @@ impl JsHost for LiveHost {
             let view = self.view.borrow();
             let value = view.layout.as_ref().and_then(|l| l.grid_template(node, rows, &mut view.index.borrow_mut()));
             if value.is_some() {
+                return value;
+            }
+        }
+        {
+            let v = self.view.borrow();
+            if let Some(value) = other_value(dom.document, v.styles.as_ref()?, node, property, v.cx.now.is_some()) {
                 return value;
             }
         }

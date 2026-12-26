@@ -118,7 +118,22 @@ impl Places<'_> {
 
     /// See [`JsHost::layout_rect`](lean_js::JsHost::layout_rect).
     pub fn bounds(&self, node: NodeId) -> Option<[f64; 4]> {
-        self.rect(node).map(|r| [r.x, r.y, r.width, r.height].map(f64::from))
+        let r = self.rect(node).or_else(|| crate::svg_parts::seen(self.doc, self.styles, node, |svg| self.drawing(svg)))?;
+        Some([r.x, r.y, r.width, r.height].map(f64::from))
+    }
+
+    /// Where the content box of an `<svg>` begins in the window, how much larger
+    /// it is shown than it is, and its size.
+    fn drawing(&self, svg: NodeId) -> Option<([f32; 4], (f32, f32))> {
+        let r = self.rect(svg)?;
+        let Some(b) = self.layout.element_box(self.fonts, svg, &mut self.index.borrow_mut()) else {
+            return Some(([r.x, r.y, 1.0, 1.0], (r.width, r.height)));
+        };
+        let edge = |i: usize| b.border[i] + b.padding[i];
+        let larger = |seen: f32, own: f32| if own > 0.0 { seen / own } else { 1.0 };
+        let (sx, sy) = (larger(r.width, b.size.width), larger(r.height, b.size.height));
+        let size = ((b.size.width - edge(1) - edge(3)).max(0.0), (b.size.height - edge(0) - edge(2)).max(0.0));
+        Some(([r.x + edge(3) * sx, r.y + edge(0) * sy, sx, sy], size))
     }
 
     /// The size of the border box without transforms, for `width` and `height`
