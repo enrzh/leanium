@@ -284,8 +284,8 @@ off by default. A page can still end the process it is in; `MILESTONES.md` has
 the findings, and the evidence for each feature.
 
 Hosts: a host is read in one place, `url::Host::parse_cow`, which every crate gets
-through `url` (there is one version of it, and nothing else reads or decodes a
-host name). A host in ASCII only becomes lower case, as the URL standard has it;
+through `url` (there is one version of it; nothing else parses the host of a URL,
+and nothing decodes Punycode). A host in ASCII only becomes lower case, as the URL standard has it;
 for that, `idna` is a changed copy in `third_party/idna`, because the one of the
 registry refuses 764 of the 2,783 hosts in `url/` of the web platform tests. The
 window shows every host as the parser writes it, in Punycode, so also `bücher.de`:

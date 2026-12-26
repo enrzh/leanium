@@ -375,6 +375,8 @@ mod tests {
             "xn--a.xn--zca", "xn--u-ccb", "xn--acom-0w1b", "xn--8i7caa", "a.b.xn--c-bcb.d", ".xn--ph4h", "xn--a.pt",
             "xn--zn7c.com", "14.xn--7hb713l3v90n.-", "xn--1ch", "xn--0ug.xn--hdh", "xn--ab-j1t", "xn--1ug.example",
             "xn--a-yoc", "xn--9ob.xn--4xa380e", "10.0.0.xN--pokxncvks", "r3---sn-4g5e6nez.a.test", "a_b.-c-.test",
+            // A number beside a name from right to left.
+            "123.xn--mgbh0fb.xn--wgbh1c",
         ] {
             let wanted = host.to_ascii_lowercase();
             let url = parse(&format!("https://{host}/x"), None).expect(host);

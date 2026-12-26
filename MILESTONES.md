@@ -151,6 +151,7 @@ Open:
 |---|---|
 | A page can end the process: V8 aborts when one call makes an array of more than 2^27 - 1 elements, as `split` does with a string of 134 MB (`lean_js/src/limits.rs`) | none; process isolation confines it |
 | The optimizing compilers of V8 work on the thread of the page (dba6bf08, e540f5b3), because a compiler thread that finds the heap limit reached ends the process. This costs the page their time; how much is not recorded | `wave36-v8` (d5b950ac) lets them have their threads again. Not merged. Tried on top of join46, `a_page_cannot_raise_its_limit` of `lean_js/tests/limits.rs` failed in 7 of the first 8 runs (`join46/v8.out`) |
+| Hosts in ASCII with an invalid `xn--` label are refused | `wave45-idna` accepts them, see `ARCHITECTURE.md`, "Hosts"; not built when written |
 
 ## Not yet
 
