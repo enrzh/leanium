@@ -696,6 +696,7 @@ fn track(entry: &[u8], kind: usize) -> Option<Track> {
 
 fn shape(video: &[u8], name: &[u8], private: &[u8]) -> Option<Shape> {
     let coding = match name {
+        b"V_VP8" => Coding::Vp8,
         b"V_VP9" if decodes(Codec::Vp9) => Coding::Vp9,
         b"V_AV1" if decodes(Codec::Av1) => Coding::Av1(private.to_vec()),
         _ => return None,

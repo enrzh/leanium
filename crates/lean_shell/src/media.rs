@@ -1156,7 +1156,7 @@ mod tests {
         assert_eq!(says("video/mp4; codecs=\"avc1.42E01E, mp4a.40.2\""), mac);
         assert!(!says("video/mp4; codecs=\"hvc1\""));
         assert!(!says("audio/mp4; codecs=\"avc1.42E01E\""));
-        assert!(!says("video/webm; codecs=\"vp8\""));
+        assert_eq!(says("video/webm; codecs=\"vp8\""), mac);
         assert!(!says("audio/mpeg; codecs=\"opus\""));
         for good in ["audio/webm; codecs=opus", "audio/mp4; codecs=\"opus\"", "video/mp4; codecs=\"avc1.42E01E, opus\""] {
             assert_eq!(says(good), mac, "{good}");

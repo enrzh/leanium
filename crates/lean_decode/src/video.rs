@@ -1,11 +1,11 @@
-//! Films in H.264, VP9 and AV1. A [`Decoder`] takes the frames of a track one by one, in the
+//! Films in H.264, VP8, VP9 and AV1. A [`Decoder`] takes the frames of a track one by one, in the
 //! order of the file, and gives each its [`Picture`]. Its process is there as
 //! long as it or a picture of it: what the next frames build on is only there.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use lean_ipc::media::{News, Order, MAX_CONFIG, MAX_FRAME, MAX_SET, MAX_SETS};
+use lean_ipc::media::{FilmCodec, News, Order, MAX_CONFIG, MAX_FRAME, MAX_SET, MAX_SETS};
 use lean_sys::video::{fits, Coding};
 use lean_sys::Decodes;
 
@@ -48,8 +48,9 @@ impl Decoder {
                 Order::Film { sps: sps.clone(), pps: pps.clone(), prefix: *length, width, height }
             }
             Coding::Avc { .. } => return None,
-            Coding::Vp9 => Order::Coded { av1: false, config: Vec::new(), width, height },
-            Coding::Av1(config) if config.len() <= MAX_CONFIG => Order::Coded { av1: true, config: config.clone(), width, height },
+            Coding::Vp8 => Order::Coded { codec: FilmCodec::Vp8, config: Vec::new(), width, height },
+            Coding::Vp9 => Order::Coded { codec: FilmCodec::Vp9, config: Vec::new(), width, height },
+            Coding::Av1(config) if config.len() <= MAX_CONFIG => Order::Coded { codec: FilmCodec::Av1, config: config.clone(), width, height },
             Coding::Av1(_) => return None,
         };
         let mut live = Live::start(Decodes::Films, CROWDED).ok()?;

@@ -56,7 +56,7 @@ use crate::FIRST_OWN;
 pub mod fields;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 0x6465_636f_0007;
+pub const BUILD: u64 = 0x6465_636f_0008;
 /// Longest [`Order::Data`] and [`News::Piece`].
 pub const MAX_DATA: usize = 256 << 10;
 /// Longest file of a picture.
@@ -215,6 +215,18 @@ impl Words {
     }
 }
 
+/// What a film is coded in that needs no parameter sets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FilmCodec {
+    /// By the system.
+    Vp9 = 0,
+    /// By the system.
+    Av1 = 1,
+    /// By the decoder of `lean_decode`.
+    Vp8 = 2,
+}
+
 /// From the browser. All go the same lane, so that they stay in order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Order {
@@ -258,8 +270,8 @@ pub enum Order {
     },
     /// Open a film that needs no parameter sets.
     Coded {
-        /// Whether it is AV1. Else it is VP9.
-        av1: bool,
+        /// In what.
+        codec: FilmCodec,
         /// What the file says about it.
         config: Vec<u8>,
         /// Of the pictures that come out.
@@ -348,8 +360,8 @@ impl Message for Order {
                 to.u32(*width);
                 to.u32(*height);
             }
-            Order::Coded { av1, config, width, height } => {
-                to.bool(*av1);
+            Order::Coded { codec, config, width, height } => {
+                to.u8(*codec as u8);
                 to.bytes(config);
                 to.u32(*width);
                 to.u32(*height);
@@ -395,7 +407,12 @@ impl Message for Order {
             READ => Order::Read(up_to(from.u32()?, MAX_READ as usize, "samples")?),
             FILM => Order::Film { sps: sets(from)?, pps: sets(from)?, prefix: from.u8()?, width: from.u32()?, height: from.u32()? },
             CODED => Order::Coded {
-                av1: from.bool()?,
+                codec: match from.u8()? {
+                    0 => FilmCodec::Vp9,
+                    1 => FilmCodec::Av1,
+                    2 => FilmCodec::Vp8,
+                    _ => return Err(Fault::Value("codec")),
+                },
                 config: from.bytes(MAX_CONFIG, "description")?.to_vec(),
                 width: from.u32()?,
                 height: from.u32()?,

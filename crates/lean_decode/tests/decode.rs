@@ -177,6 +177,27 @@ fn a_film_that_the_system_refuses() {
     assert!(film.is_lost());
 }
 
+/// VP8 is decoded by our own code, in the same process behind the same fence.
+#[test]
+fn a_film_that_the_system_does_not_know() {
+    let _alone = alone();
+    let file: &[u8] = include_bytes!("data/moves.ivf");
+    let mut film = lean_decode::video::Decoder::open(&Coding::Vp8, 50, 38).expect("opens");
+    let mut rest = &file[32..];
+    let mut shown = 0;
+    while let Some((head, after)) = rest.split_first_chunk::<12>() {
+        let (frame, after) = after.split_at(u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize);
+        rest = after;
+        if let Some(picture) = film.decode(frame) {
+            let (width, height, pixels) = picture.rgba().expect("has pixels");
+            assert_eq!((width, height, pixels.len()), (50, 38, 50 * 38 * 4));
+            shown += 1;
+        }
+    }
+    assert_eq!(shown, 40);
+    assert!(film.decode(b"rubbish").is_none() && !film.is_lost());
+}
+
 #[test]
 fn rubbish_gives_nothing() {
     let _alone = alone();

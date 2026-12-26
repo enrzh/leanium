@@ -110,6 +110,8 @@ mod svg_text;
 mod svg_work;
 mod tilestore;
 mod vp8;
+#[cfg(test)]
+mod vp8_tests;
 mod webfont;
 pub mod webgl;
 

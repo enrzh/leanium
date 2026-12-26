@@ -18,6 +18,10 @@ pub(crate) fn kind_of(codec: &str, webm: bool) -> Option<usize> {
     if codec == "opus" || webm && codec == "vorbis" && decodes_vorbis() {
         return Some(AUDIO);
     }
+    // By our own decoder, so everywhere.
+    if webm && matches!(codec, "vp8" | "vp8.0") {
+        return Some(VIDEO);
+    }
     let known = match codec.split_once('.') {
         Some(("vp09", rest)) => vp9(rest).then_some(Codec::Vp9),
         Some(("av01", rest)) => av1(rest).then_some(Codec::Av1),
@@ -91,11 +95,10 @@ pub(crate) fn webm(essence: &str, codecs: Option<&str>) -> Option<MediaSupport> 
         "audio/webm" | "audio/ogg" | "application/ogg" => false,
         _ => return None,
     };
-    let video = || decodes(Codec::Vp9) || decodes(Codec::Av1);
     let good = |c: &str| kind_of(c.trim(), true).is_some_and(|kind| film || kind == AUDIO);
     Some(match codecs {
         _ if !cfg!(target_os = "macos") => MediaSupport::No,
-        None if !film || video() => MediaSupport::Maybe,
+        None => MediaSupport::Maybe,
         Some(list) if list.split(',').all(good) => MediaSupport::Probably,
         _ => MediaSupport::No,
     })
@@ -160,11 +163,13 @@ mod tests {
         for bad in ["vp8", "vp8.0", "vp9", "vorbis", "hev1.1.6", ""] {
             assert_eq!(kind_of(bad, false), None, "{bad}");
         }
-        assert_eq!(kind_of("vp8", true), None);
+        assert_eq!(kind_of("vp8", true), mac.then_some(VIDEO));
         let no = Some(MediaSupport::No);
         assert_eq!(webm("audio/webm", Some("vp9")), no);
-        assert_eq!(webm("video/webm", Some("vp8, vorbis")), no);
-        assert_eq!(webm("video/webm", None) != no, vp9);
+        assert_eq!(webm("audio/webm", Some("vp8")), no);
+        assert_eq!(webm("audio/ogg", Some("vp8, opus")), no);
+        assert_eq!(webm("video/webm", Some("vp8, opus")) != no, mac);
+        assert_eq!(webm("video/webm", None) != no, mac);
         assert_eq!(webm("audio/webm", Some("opus")) != no, mac);
         assert_eq!(webm("video/mp4", None), None);
     }

@@ -22,6 +22,8 @@ pub enum Coding {
     /// AV1, in temporal units. With the `av1C` record of the file, which may be
     /// empty: it is only needed if the pictures do not say the same.
     Av1(Vec<u8>),
+    /// VP8. The system does not take it: `lean_decode` has a decoder of its own.
+    Vp8,
 }
 
 /// A kind of film that only some machines decode.

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use lean_ipc::control::{begin, Control, FromBrowser, FromHelper, Role, Sent};
-use lean_ipc::media::{self, News, Order, BUILD, MAX_DATA, MAX_SHEETS, MAX_SHEET_AREA, MAX_SHEET_SIDE, MAX_WANT};
+use lean_ipc::media::{self, FilmCodec, News, Order, BUILD, MAX_DATA, MAX_SHEETS, MAX_SHEET_AREA, MAX_SHEET_SIDE, MAX_WANT};
 use lean_ipc::{Port, Receiver, SendError};
 use lean_sys::audio::{self, Source};
 use lean_sys::papers::{Cut, Goal, Paper, Refused, Words};
@@ -16,6 +16,7 @@ use lean_sys::video::{self, Coding};
 use lean_sys::{aac, Decodes};
 
 use crate::client::{lock, name, WIDE};
+use crate::vp8;
 
 /// How long the browser may not read.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -108,9 +109,14 @@ pub fn serve(what: Option<&str>) -> Result<(), String> {
         (Decodes::Films, Order::Film { sps, pps, prefix, width, height }) => {
             film(link, &Coding::Avc { length: prefix, sps, pps }, width, height)
         }
-        (Decodes::Films, Order::Coded { av1, config, width, height }) => {
-            film(link, &if av1 { Coding::Av1(config) } else { Coding::Vp9 }, width, height)
-        }
+        (Decodes::Films, Order::Coded { codec, config, width, height }) => match codec {
+            FilmCodec::Vp8 => match vp8::Decoder::open(width, height) {
+                Some(decoder) => pictures_of(link, decoder),
+                None => finish(&link),
+            },
+            FilmCodec::Vp9 => film(link, &Coding::Vp9, width, height),
+            FilmCodec::Av1 => film(link, &Coding::Av1(config), width, height),
+        },
         (Decodes::Sound, Order::Sound(length)) => sound(link, length),
         (Decodes::Sound, Order::Packets(codec, config)) => match aac::Codec::of(codec).and_then(|c| aac::Config::of(c, &config)).and_then(|c| aac::Decoder::open(&c)) {
             Some(decoder) => packets(link, decoder),
@@ -224,9 +230,56 @@ fn told_of(words: Words) -> media::Words {
     media::Words { boxes: words.boxes.into_iter().map(area).collect(), links: links.collect(), text: words.text }
 }
 
-fn film(mut link: Link, coding: &Coding, width: u32, height: u32) -> Result<(), String> {
-    let Some(mut decoder) = video::Decoder::open(coding, width, height) else { return finish(&link) };
-    let mut kept: HashMap<u64, video::Picture> = HashMap::new();
+/// What decodes a film: the system, or this crate.
+trait Film {
+    type Picture;
+    fn decode(&mut self, data: &[u8]) -> Option<Self::Picture>;
+    /// Whether nothing more will come of it.
+    fn is_stuck(&self) -> bool;
+    fn rgba(picture: &Self::Picture) -> Option<(u32, u32, Vec<u8>)>;
+}
+
+impl Film for video::Decoder {
+    type Picture = video::Picture;
+
+    fn decode(&mut self, data: &[u8]) -> Option<video::Picture> {
+        video::Decoder::decode(self, data)
+    }
+
+    fn is_stuck(&self) -> bool {
+        video::Decoder::is_stuck(self)
+    }
+
+    fn rgba(picture: &video::Picture) -> Option<(u32, u32, Vec<u8>)> {
+        picture.rgba()
+    }
+}
+
+impl Film for vp8::Decoder {
+    type Picture = vp8::Picture;
+
+    fn decode(&mut self, data: &[u8]) -> Option<vp8::Picture> {
+        vp8::Decoder::decode(self, data)
+    }
+
+    fn is_stuck(&self) -> bool {
+        false
+    }
+
+    fn rgba(picture: &vp8::Picture) -> Option<(u32, u32, Vec<u8>)> {
+        picture.rgba()
+    }
+}
+
+fn film(link: Link, coding: &Coding, width: u32, height: u32) -> Result<(), String> {
+    match video::Decoder::open(coding, width, height) {
+        Some(decoder) => pictures_of(link, decoder),
+        None => finish(&link),
+    }
+}
+
+fn pictures_of<F: Film>(mut link: Link, mut decoder: F) -> Result<(), String> {
+    let mut kept: HashMap<u64, F::Picture> = HashMap::new();
     link.say(News::Done)?;
     while let Some(order) = link.next()? {
         match order {
@@ -246,7 +299,7 @@ fn film(mut link: Link, coding: &Coding, width: u32, height: u32) -> Result<(), 
                     None => link.say(News::Nothing)?,
                 }
             }
-            Order::Draw(number) => match kept.get(&number).and_then(video::Picture::rgba) {
+            Order::Draw(number) => match kept.get(&number).and_then(F::rgba) {
                 Some((width, height, pixels)) => {
                     link.say(News::Size(width, height))?;
                     link.pieces(&pixels)?;

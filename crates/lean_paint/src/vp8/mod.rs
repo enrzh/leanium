@@ -3,14 +3,15 @@
 //! They are single key frames of VP8 (RFC 6386). A picture is decoded in rows
 //! of blocks of 16 x 16 pixels. What a row needs of the one before is its last
 //! line, before smoothing, for predictions, and eight lines after smoothing.
+//! `lean_decode` takes the parts of this for whole films, by the path of the file.
 //! So this keeps 24 lines and not the whole picture, which would take one and
 //! a half bytes per pixel.
 
-mod smooth;
+pub(crate) mod smooth;
 mod tables;
 
 use smooth::Edges;
-use tables::{AC_STEPS, BLOCK_MODES, COEFFICIENTS, DC_STEPS, UPDATES};
+pub(crate) use tables::{AC_STEPS, BLOCK_MODES, COEFFICIENTS, DC_STEPS, UPDATES};
 
 /// Finished lines that are kept for the next row, of each plane. Smoothing
 /// changes three of them and reads four, and enlarging the colours needs one
@@ -18,7 +19,7 @@ use tables::{AC_STEPS, BLOCK_MODES, COEFFICIENTS, DC_STEPS, UPDATES};
 const KEPT: usize = 8;
 
 /// Reads bits of different likelihood (section 7).
-struct Bits<'a> {
+pub(crate) struct Bits<'a> {
     data: &'a [u8],
     value: u64,
     range: u32,
@@ -29,7 +30,7 @@ struct Bits<'a> {
 }
 
 impl<'a> Bits<'a> {
-    fn new(data: &'a [u8]) -> Self {
+    pub(crate) fn new(data: &'a [u8]) -> Self {
         Self { data, value: 0, range: 255, count: -8, missing: 0 }
     }
 
@@ -48,13 +49,13 @@ impl<'a> Bits<'a> {
     }
 
     /// One zero after the end may still be meant.
-    fn is_over(&self) -> bool {
+    pub(crate) fn is_over(&self) -> bool {
         self.missing > 1
     }
 
     /// A bit that is 0 in `chance` of 256 cases.
     #[inline]
-    fn bit(&mut self, chance: u8) -> bool {
+    pub(crate) fn bit(&mut self, chance: u8) -> bool {
         if self.count < 0 {
             self.fill();
         }
@@ -73,16 +74,16 @@ impl<'a> Bits<'a> {
         one
     }
 
-    fn flag(&mut self) -> bool {
+    pub(crate) fn flag(&mut self) -> bool {
         self.bit(128)
     }
 
-    fn number(&mut self, bits: u32) -> i32 {
+    pub(crate) fn number(&mut self, bits: u32) -> i32 {
         (0..bits).fold(0, |n, _| n << 1 | i32::from(self.flag()))
     }
 
     /// A number with its sign, or 0 if there is none.
-    fn change(&mut self, bits: u32) -> i32 {
+    pub(crate) fn change(&mut self, bits: u32) -> i32 {
         if !self.flag() {
             return 0;
         }
@@ -95,7 +96,7 @@ impl<'a> Bits<'a> {
     }
 
     /// Follows a tree. Numbers above 0 are places in it, others results.
-    fn tree(&mut self, tree: &[i8], chances: &[u8]) -> usize {
+    pub(crate) fn tree(&mut self, tree: &[i8], chances: &[u8]) -> usize {
         let mut at = 0;
         loop {
             let next = tree[at + usize::from(self.bit(chances[at / 2]))];
@@ -109,37 +110,37 @@ impl<'a> Bits<'a> {
 
 /// How a block follows from the pixels around it. Those of whole blocks come
 /// first; with `EACH`, each of the 16 blocks in it has its own.
-const DC: usize = 0;
-const TM: usize = 1;
-const VE: usize = 2;
-const HE: usize = 3;
-const EACH: usize = 4;
-const BLOCK_TREE: [i8; 18] = [0, 2, -1, 4, -2, 6, 8, 12, -3, 10, -5, -6, -4, 14, -7, 16, -8, -9];
-const LUMA_TREE: [i8; 8] = [-(EACH as i8), 2, 4, 6, -(DC as i8), -(VE as i8), -(HE as i8), -(TM as i8)];
-const CHROMA_TREE: [i8; 6] = [-(DC as i8), 2, -(VE as i8), 4, -(HE as i8), -(TM as i8)];
-const SEGMENT_TREE: [i8; 6] = [2, 4, 0, -1, -2, -3];
+pub(crate) const DC: usize = 0;
+pub(crate) const TM: usize = 1;
+pub(crate) const VE: usize = 2;
+pub(crate) const HE: usize = 3;
+pub(crate) const EACH: usize = 4;
+pub(crate) const BLOCK_TREE: [i8; 18] = [0, 2, -1, 4, -2, 6, 8, 12, -3, 10, -5, -6, -4, 14, -7, 16, -8, -9];
+pub(crate) const LUMA_TREE: [i8; 8] = [-(EACH as i8), 2, 4, 6, -(DC as i8), -(VE as i8), -(HE as i8), -(TM as i8)];
+pub(crate) const CHROMA_TREE: [i8; 6] = [-(DC as i8), 2, -(VE as i8), 4, -(HE as i8), -(TM as i8)];
+pub(crate) const SEGMENT_TREE: [i8; 6] = [2, 4, 0, -1, -2, -3];
 
 /// Steps between the values of coefficients: of the constant part and others.
-type Steps = [i32; 2];
+pub(crate) type Steps = [i32; 2];
 
 #[derive(Clone, Copy, Default)]
-struct Segment {
-    quantizer: i32,
-    level: i32,
-    luma: Steps,
+pub(crate) struct Segment {
+    pub quantizer: i32,
+    pub level: i32,
+    pub luma: Steps,
     /// Those of the constant parts of all luma blocks.
-    second: Steps,
-    chroma: Steps,
+    pub second: Steps,
+    pub chroma: Steps,
 }
 
 /// What the blocks below and to the right need to know of a large block.
 #[derive(Clone, Copy, Default)]
-struct Neighbour {
+pub(crate) struct Neighbour {
     /// Modes of its four outer blocks.
-    modes: [u8; 4],
+    pub modes: [u8; 4],
     /// Whether those have coefficients: four of luma, two each of blue and
     /// red, and one of the constant parts.
-    filled: [u8; 9],
+    pub filled: [u8; 9],
 }
 
 /// A large block without what it looks like.
@@ -165,8 +166,8 @@ struct Plane {
 
 /// A block with the pixels around it: one line above with four more to the
 /// right, and a column to the left.
-const ROOM: usize = 1 + 16 + 4;
-type Room = [u8; ROOM * 17];
+pub(crate) const ROOM: usize = 1 + 16 + 4;
+pub(crate) type Room = [u8; ROOM * 17];
 
 impl Plane {
     fn new(size: usize, blocks: usize) -> Self {
@@ -476,7 +477,7 @@ impl<'a> Decoder<'a> {
             if usize::from(head.luma) == EACH {
                 level += self.changes[1];
             }
-            let edges = Edges::new(level.clamp(0, 63), self.sharpness);
+            let edges = Edges::new(level.clamp(0, 63), self.sharpness, true);
             let Some(edges) = edges else { continue };
             let planes = if self.simple { 1 } else { 3 };
             for plane in &mut self.planes[..planes] {
@@ -493,14 +494,14 @@ impl<'a> Decoder<'a> {
 }
 
 /// The coefficients of a large block, 16 for each of its 24 small ones.
-struct Coefficients {
-    values: [i32; 384],
+pub(crate) struct Coefficients {
+    pub values: [i32; 384],
     /// 0 without any, 1 if only the first is there, 2 for more.
-    used: [u8; 24],
+    pub used: [u8; 24],
 }
 
 impl Coefficients {
-    fn read(
+    pub(crate) fn read(
         &mut self,
         bits: &mut Bits,
         chances: &[[[[u8; 11]; 3]; 8]; 4],
@@ -544,7 +545,7 @@ impl Coefficients {
     }
 
     /// Adds a block to its prediction.
-    fn add(&mut self, i: usize, room: &mut Room, at: usize) {
+    pub(crate) fn add(&mut self, i: usize, room: &mut Room, at: usize) {
         let Some((block, _)) = self.values[16 * i..].split_first_chunk_mut::<16>() else {
             return;
         };
@@ -656,7 +657,7 @@ fn transform(block: &mut [i32; 16]) {
 
 /// Predicts a whole block (sections 12.2 and 12.3). `above` and `left` say
 /// whether there are blocks.
-fn predict(room: &mut Room, size: usize, mode: usize, above: bool, left: bool) {
+pub(crate) fn predict(room: &mut Room, size: usize, mode: usize, above: bool, left: bool) {
     let mut top = [0; 16];
     top[..size].copy_from_slice(&room[1..=size]);
     let corner = i32::from(room[0]);
@@ -689,7 +690,7 @@ fn predict(room: &mut Room, size: usize, mode: usize, above: bool, left: bool) {
 }
 
 /// Predicts a block of 4 x 4 pixels at a place in the room.
-fn predict_small(room: &mut Room, at: usize, mode: u8) {
+pub(crate) fn predict_small(room: &mut Room, at: usize, mode: u8) {
     let two = |a: u8, b: u8| (u16::from(a) + u16::from(b)).div_ceil(2) as u8;
     let three = |a: u8, b: u8, c: u8| ((u16::from(a) + 2 * u16::from(b) + u16::from(c) + 2) / 4) as u8;
     // The line above with four more, and all from the lower left on.
@@ -746,84 +747,5 @@ fn predict_small(room: &mut Room, at: usize, mode: u8) {
     };
     for (y, line) in lines.iter().enumerate() {
         room[at + y * ROOM..][..4].copy_from_slice(line);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use image_webp::vp8::Vp8Decoder;
-
-    /// Compares with a decoder that keeps the whole picture. Returns whether
-    /// there is one at all.
-    fn compare(data: &[u8], what: &dyn std::fmt::Display) -> bool {
-        // It has asserts for some broken streams.
-        let Ok(Ok(whole)) = std::panic::catch_unwind(|| Vp8Decoder::decode_frame(data)) else {
-            return false;
-        };
-        let d = Decoder::new(data).unwrap_or_else(|| panic!("{what}: nothing"));
-        let (w, h) = (d.width, d.height);
-        assert_eq!((w, h), (whole.width.into(), whole.height.into()), "{what}");
-        let stride = w.next_multiple_of(16);
-        let mut y = 0;
-        let count = d.lines(|l| {
-            assert!(l.luma == &whole.ybuf[y * stride..][..w], "{what}: luma {y}");
-            let far = if y % 2 == 0 { (y / 2).max(1) - 1 } else { (y / 2 + 1).min(h.div_ceil(2) - 1) };
-            for (line, at) in [y / 2, far].into_iter().enumerate() {
-                let row = at * stride / 2..(at + 1) * stride / 2;
-                assert!(l.blue[line] == &whole.ubuf[row.clone()], "{what}: blue {y} {line}");
-                assert!(l.red[line] == &whole.vbuf[row], "{what}: red {y} {line}");
-            }
-            y += 1;
-        });
-        assert_eq!((count, y), (h, h), "{what}");
-        true
-    }
-
-    fn encoded(w: u32, h: u32, quality: u8, noise: u32) -> Vec<u8> {
-        let mut seed = w * 31 + h;
-        let mut roll = || {
-            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            seed >> 8
-        };
-        let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i / 3 % w * 3 + i / 3 / w * 2 + i % 3 * 40 + roll() % noise) as u8).collect();
-        let mut out = Vec::new();
-        let mut e = image_webp::WebPEncoder::new(&mut out);
-        let mut params = image_webp::EncoderParams::default();
-        (params.use_lossy, params.lossy_quality) = (true, quality);
-        e.set_params(params);
-        e.encode(&rgb, w, h, image_webp::ColorType::Rgb8).unwrap();
-        out.split_off(20)
-    }
-
-    #[test]
-    fn rows_are_those_of_the_whole_picture() {
-        for (w, h) in [(1, 1), (16, 16), (17, 8), (33, 49), (150, 97)] {
-            for (quality, noise) in [(5, 1), (50, 60), (95, 255)] {
-                assert!(compare(&encoded(w, h, quality, noise), &format!("{w} x {h}, {quality}")));
-            }
-        }
-    }
-
-    #[test]
-    fn random_streams_give_the_same() {
-        let (mut seed, mut same) = (5u32, 0);
-        let mut roll = |sides: usize| {
-            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            (seed >> 8) as usize % sides
-        };
-        for round in 0..4000 {
-            let good = encoded(20 + roll(50) as u32, 20 + roll(40) as u32, 30 + roll(60) as u8, 1 + roll(200) as u32);
-            let mut data = good.clone();
-            // Mostly the head, where the modes, filters and steps are.
-            for _ in 0..1 + roll(3) {
-                let most = if roll(4) == 0 { data.len() } else { 40.min(data.len()) };
-                data[10 + roll(most - 10)] ^= 1 << roll(8);
-            }
-            // So that it does not end too soon.
-            data.extend((0..4000).map(|_| roll(256) as u8));
-            same += usize::from(compare(&data, &round));
-        }
-        assert!(same > 1000, "{same}");
     }
 }

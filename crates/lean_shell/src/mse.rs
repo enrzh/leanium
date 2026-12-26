@@ -1032,7 +1032,7 @@ mod tests {
             "",
             "video/mp4",
             "video/webm",
-            "video/webm; codecs=\"vp8\"",
+            "audio/webm; codecs=\"vp8\"",
             "video/webm; codecs=\"avc1.640028\"",
             "audio/webm; codecs=\"mp4a.40.2\"",
             "audio/mpeg",

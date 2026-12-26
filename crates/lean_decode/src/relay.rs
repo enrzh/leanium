@@ -419,7 +419,7 @@ mod tests {
         assert!(c.allows(2, &Order::Read(1)) && !c.allows(2, &Order::Read(1)));
         assert!(!Check::default().allows(1, &Order::Draw(9)));
         assert!(!Check::default().allows(1, &Order::Film { sps: vec![], pps: vec![], prefix: 4, width: 1 << 20, height: 1 }));
-        assert!(!Check::default().allows(1, &Order::Coded { av1: true, config: vec![], width: 0, height: 64 }));
+        assert!(!Check::default().allows(1, &Order::Coded { codec: lean_ipc::media::FilmCodec::Av1, config: vec![], width: 0, height: 64 }));
         assert!(!Check::default().allows(1, &Order::Picture { width: u32::MAX, height: u32::MAX, most: 1, length: 1 }));
         let sheet = |side| Order::Sheet { number: 0, page: [0; 2], corner: [0; 2], size: [side; 2] };
         let mut c = Check::default();
