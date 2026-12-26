@@ -31,6 +31,9 @@ const ROOM: (usize, usize) = (8 << 20, 4 << 20);
 const EACH: usize = 64;
 /// Bytes read at once.
 const READ: usize = 32 << 10;
+/// So long after the last message the room for long ones goes: a browser has one of these for
+/// each process.
+const CALM: Duration = Duration::from_secs(1);
 /// Most open files that wait for their messages.
 const MAX_WAITING: usize = 2 * lean_sys::MAX_HANDLES;
 
@@ -310,6 +313,8 @@ pub struct Receiver {
     buffer: Box<[u8]>,
     /// There is a time limit on the socket.
     limited: bool,
+    /// It is only [`CALM`], after which nothing is late.
+    calms: bool,
     /// What has ended it.
     failed: Option<LinkError>,
 }
@@ -324,6 +329,7 @@ pub fn connect(socket: UnixStream, patience: Duration) -> io::Result<(Port, Rece
         frames: Frames::default(),
         buffer: vec![0; READ].into(),
         limited: true,
+        calms: false,
         failed: None,
     };
     let shared = Arc::new(Shared { socket, queue: Mutex::default(), news: Condvar::new() });
@@ -396,18 +402,25 @@ impl Receiver {
                 }
                 return Ok(Some(message));
             }
-            if end.is_some() || self.limited {
+            if end.is_some() || self.limited || self.frames.is_large() {
                 let left = end.map(|end| end.saturating_duration_since(Instant::now()));
                 if left.is_some_and(|left| left.is_zero()) {
                     return Err(LinkError::Late);
                 }
-                unless_gone(self.socket.set_read_timeout(left))?;
-                self.limited = left.is_some();
+                // Asked for once, not with each message: `calms` stays until it is over.
+                let calms = left.is_none() && self.frames.is_large();
+                if !(calms && self.calms) {
+                    unless_gone(self.socket.set_read_timeout(left.or(calms.then_some(CALM))))?;
+                }
+                (self.limited, self.calms) = (left.is_some() || calms, calms);
             }
             let mut handles = Vec::new();
             let read = match lean_sys::receive_with_handles(self.socket.as_fd(), &mut self.buffer, &mut handles) {
                 Ok(read) => read,
                 Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                    if self.calms && self.frames.shrink() {
+                        continue;
+                    }
                     return Err(LinkError::Late);
                 }
                 Err(e) if e.kind() == io::ErrorKind::ConnectionReset => 0,

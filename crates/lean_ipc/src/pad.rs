@@ -3,6 +3,9 @@
 //! when it scrolls. They come with [`Laid`](crate::still::Laid), each as a picture that
 //! the browser asks for with [`Down::Pad`](crate::still::Down::Pad), if it does not have
 //! that one already. The rows of the page are without them.
+//!
+//! So are elements of which only `transform` and `opacity` are animated: with each step the
+//! page says where they are ([`Shift`]), and nothing is painted.
 
 use crate::favor::{area_in, area_out, Area};
 use crate::still::Window;
@@ -15,7 +18,9 @@ pub const MAX_BYTES: usize = 96 << 20;
 /// Longest side of one, in device pixels.
 pub const MAX_SIDE: u32 = 32_768;
 /// Longest list of them.
-pub(crate) const MAX: usize = 4 + MAX_PADS * 136;
+pub(crate) const MAX: usize = 4 + MAX_PADS * 140;
+/// Longest list of those that have moved.
+pub(crate) const MAX_SHIFTS: usize = 4 + MAX_PADS * 40;
 /// Largest number in a matrix or a place.
 const FAR: f32 = 1e8;
 
@@ -41,8 +46,8 @@ pub struct Moves {
     pub id: u64,
     /// `a b c d e f`, about the origin of the page.
     pub matrix: [f32; 6],
-    /// How it sticks, across and down.
-    pub stick: [Axis; 2],
+    /// How it sticks, across and down. `None` for one that the page moves, with [`Shift`].
+    pub stick: Option<[Axis; 2]>,
     /// How much of it is seen, up to 1.
     pub opacity: f32,
     /// The part of the page that it is seen in.
@@ -67,6 +72,37 @@ pub struct Axis {
 /// A number that can be added up and scaled.
 fn number(from: &mut Reader<'_>) -> Result<f32, Fault> {
     from.f32().map(|v| v.clamp(-FAR, FAR))
+}
+
+fn matrix(from: &mut Reader<'_>) -> Result<[f32; 6], Fault> {
+    let mut matrix = [0.0; 6];
+    for v in &mut matrix {
+        *v = number(from)?;
+    }
+    Ok(matrix)
+}
+
+/// Where one that the page moves is now, see [`Moves`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shift {
+    /// Its [`Moves::id`].
+    pub id: u64,
+    /// As [`Moves::matrix`].
+    pub matrix: [f32; 6],
+    /// How much of it is seen, up to 1.
+    pub opacity: f32,
+}
+
+pub(crate) fn write_shifts(all: &[Shift], to: &mut Writer) {
+    to.list(&all[..all.len().min(MAX_PADS)], |to, s| {
+        to.u64(s.id);
+        s.matrix.iter().for_each(|v| to.f32(*v));
+        to.f32(s.opacity);
+    });
+}
+
+pub(crate) fn read_shifts(from: &mut Reader<'_>) -> Result<Vec<Shift>, Fault> {
+    from.list(MAX_PADS, "parts that move", |from| Ok(Shift { id: from.u64()?, matrix: matrix(from)?, opacity: from.f32()?.clamp(0.0, 1.0) }))
 }
 
 impl Axis {
@@ -106,7 +142,7 @@ impl Pad {
         to.option(self.moves.as_ref(), |to, m| {
             to.u64(m.id);
             m.matrix.iter().for_each(|v| to.f32(*v));
-            m.stick.iter().for_each(|axis| axis.write(to));
+            to.option(m.stick.as_ref(), |to, stick| stick.iter().for_each(|axis| axis.write(to)));
             to.f32(m.opacity);
             to.option(m.clip.as_ref(), area_out);
         });
@@ -119,15 +155,11 @@ impl Pad {
             at: (from.i32()?, from.i32()?),
             size: (from.u32()?, from.u32()?),
             moves: from.option(|from| {
-                let id = from.u64()?;
-                let mut matrix = [0.0; 6];
-                for v in &mut matrix {
-                    *v = number(from)?;
-                }
+                let (id, matrix) = (from.u64()?, matrix(from)?);
                 Ok(Moves {
                     id,
                     matrix,
-                    stick: [Axis::read(from)?, Axis::read(from)?],
+                    stick: from.option(|from| Ok([Axis::read(from)?, Axis::read(from)?]))?,
                     opacity: from.f32()?.clamp(0.0, 1.0),
                     clip: from.option(area_in)?,
                 })

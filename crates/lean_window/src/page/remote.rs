@@ -113,6 +113,7 @@ mod order;
 mod packed;
 mod pads;
 mod patience;
+mod picture;
 mod rest;
 
 /// The program, next to this one.
@@ -906,6 +907,12 @@ impl Remote<'_> {
                 post.send(event);
                 self.process.shown()?;
             }
+            Up::Shifts(all) => {
+                if self.shift(&all) && self.rest.is_seen() {
+                    self.scene.announce();
+                    (post.waker)();
+                }
+            }
             Up::Done { quiet } => {
                 // An answer to nothing is none.
                 if about <= self.passed && about >= self.echoed {
@@ -1203,7 +1210,8 @@ pub(super) fn show(
         None => start_program(&shared.page_program, post.id as u32, || !mailbox.lock().quit)?,
     };
     let process = Process::start(begun, mailbox, dialogs, Arc::new(Documents::new(judge)), Common::of_tab(storage))?;
-    let far = far::Far::new(&shared.page_program, post.id as u32, dialogs, &process, shared.dark.load(Ordering::Acquire), shared.session.load.load_images);
+    let (dark, less_motion) = (shared.dark.load(Ordering::Acquire), shared.reduces_motion.load(Ordering::Acquire));
+    let far = far::Far::new(&shared.page_program, post.id as u32, dialogs, &process, (dark, less_motion), shared.session.load.load_images);
     process.send(0, Down::Open(Open {
         url: whole.url,
         made: whole.made,
@@ -1212,7 +1220,8 @@ pub(super) fn show(
         headers: whole.headers,
         sandbox: whole.sandbox,
         window: window(viewport),
-        dark: shared.dark.load(Ordering::Acquire),
+        dark,
+        less_motion,
         notifications,
         images: shared.session.load.load_images,
         freeze_after: u32::try_from(shared.session.freeze_after.as_millis()).unwrap_or(u32::MAX),
@@ -1302,6 +1311,7 @@ pub(super) fn show(
         }
         let waits = remote.as_ref().and_then(|r| r.far.waits());
         let report = remote.as_mut().and_then(|r| r.report(post));
+        let rest = remote.as_mut().and_then(|r| r.rest_pictures(Instant::now()));
         let prints = remote.as_ref().and_then(|r| r.far.print_waits());
         let turns = remote.as_ref().and_then(|r| r.far.turn_waits());
         let drags = remote.as_ref().and_then(|r| r.far.drag_waits());
@@ -1324,7 +1334,7 @@ pub(super) fn show(
             let has_next = if held.is_some() { ahead.is_some() } else { !s.requests.is_empty() };
             if !has_next && s.wanted.1.is_empty() && s.sharp.1.is_empty() && !s.news {
                 s.quiet = remote.as_ref().is_none_or(|r| r.quiet());
-                s = match held.into_iter().chain(report).chain(prints).chain(turns).chain(drags).min() {
+                s = match held.into_iter().chain(report).chain(rest).chain(prints).chain(turns).chain(drags).min() {
                     Some(until) => mailbox.wake.wait_timeout(s, until.saturating_duration_since(now)).unwrap_or_else(|e| e.into_inner()).0,
                     None => mailbox.wake.wait(s).unwrap_or_else(|e| e.into_inner()),
                 };

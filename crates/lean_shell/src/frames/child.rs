@@ -801,6 +801,9 @@ impl Page {
                 self.session.command(Command::Visible(on), now);
             }
             Order::Freeze => self.session.command(Command::Freeze, now),
+            Order::Relieve(pressure) => {
+                crate::relieve(pressure, None, Some(&mut self.session));
+            }
             Order::Turn(turn) => self.session.set_turn(turn),
             Order::Focus(back) => {
                 self.focused = true;

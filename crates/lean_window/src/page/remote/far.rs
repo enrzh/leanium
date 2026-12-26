@@ -42,6 +42,7 @@ use lean_shell::session::PageBody;
 pub(super) use input::{is_too_much, is_typed, overtakes};
 
 use super::*;
+use super::picture::Picture;
 use crate::far_page::{ground, Lead, Under};
 
 mod drag;
@@ -275,7 +276,7 @@ struct Frame {
     /// Width, height and pixels; and those that are on their way. No two pictures of the
     /// page have the same serial number.
     serial: u64,
-    picture: Option<Image>,
+    picture: Option<Picture>,
     coming: Option<Image>,
     /// One for paper.
     printing: print::Printing,
@@ -373,14 +374,14 @@ type Image = (u32, u32, Vec<u8>);
 
 /// What the pictures of a frame take: the one that is there, and the one that is
 /// announced as if it had come.
-fn weight(picture: Option<&Image>, coming: Option<&Image>) -> usize {
+fn weight(picture: Option<&Picture>, coming: Option<&Image>) -> usize {
     let announced = coming.map_or(0, |(width, height, _)| (*width as usize).saturating_mul(*height as usize).saturating_mul(4));
-    picture.map_or(0, |p| p.2.len()).saturating_add(announced)
+    picture.map_or(0, Picture::bytes).saturating_add(announced)
 }
 
 /// Whether there is room for a frame with this picture and the next one beside the
 /// `others`, and whether it can keep the old one until then.
-fn room_for(others: usize, picture: Option<&Image>, coming: Option<&Image>) -> Option<bool> {
+fn room_for(others: usize, picture: Option<&Picture>, coming: Option<&Image>) -> Option<bool> {
     let fits = |own: usize| others.saturating_add(own) <= MAX_PICTURES;
     if fits(weight(picture, coming)) {
         return Some(true);
@@ -406,6 +407,13 @@ pub(super) struct Below {
     lead: Lead,
 }
 
+impl Below {
+    /// With the picture that is there: width, height and pixels.
+    fn under<'a>(&self, picture: Option<(u32, u32, &'a [u8])>) -> Under<'a> {
+        Under { area: self.area, clip: self.clip, lead: self.lead, picture }
+    }
+}
+
 /// All far frames of a page.
 pub(super) struct Far {
     program: PageProgram,
@@ -419,6 +427,7 @@ pub(super) struct Far {
     loading: Share,
     common: Common,
     dark: bool,
+    less_motion: bool,
     images: bool,
     dock: Arc<Dock>,
     sites: Vec<Site>,
@@ -472,7 +481,7 @@ pub(super) struct Far {
 }
 
 impl Far {
-    pub(super) fn new(program: &PageProgram, instance: u32, dialogs: &Dialogs, process: &Process, dark: bool, images: bool) -> Far {
+    pub(super) fn new(program: &PageProgram, instance: u32, dialogs: &Dialogs, process: &Process, (dark, less_motion): (bool, bool), images: bool) -> Far {
         let (mailbox, common) = (process.mailbox.clone(), process.common.for_frames());
         let dock = Arc::new(Dock { landings: Mutex::default(), last: AtomicU32::new(1), common: common.clone(), mailbox: mailbox.clone() });
         let to = dock.clone();
@@ -488,6 +497,7 @@ impl Far {
             loading: process.loading.for_frames(),
             common,
             dark,
+            less_motion,
             images,
             dock,
             sites: Vec::new(),
@@ -837,11 +847,11 @@ impl Far {
             around: Vec::new(),
             window,
             dark: frame.dark.unwrap_or(self.dark),
+            less_motion: frame.motion.unwrap_or(self.less_motion),
             images: self.images,
         };
-        let motion = frame.motion.map(Word::Motion);
         let first = [Word::Open(Box::new(opened)), Word::Shown(frame.shown), Word::Visible(frame.visible), Word::Covered(frame.covered), Word::Detail(frame.detail)];
-        for word in first.into_iter().chain(motion) {
+        for word in first {
             self.say_to(number, word);
         }
         self.seek_in(number);
@@ -1122,6 +1132,10 @@ impl Far {
                 if bytes.is_empty() || all.len() + bytes.len() > length {
                     return Err("more pixels than it said".into());
                 }
+                if all.is_empty() {
+                    // As it grows, it would have up to twice as much. What is not written takes none.
+                    all.reserve_exact(length);
+                }
                 all.extend(bytes);
                 if all.len() < length {
                     frame.coming = Some((width, height, all));
@@ -1129,7 +1143,7 @@ impl Far {
                     // Its process has it, and says it again once it is needed.
                     if frame.is_seen() {
                         self.serial += 1;
-                        (frame.picture, frame.serial) = (Some((width, height, all)), self.serial);
+                        (frame.picture, frame.serial) = (Some(Picture::new((width, height), all)), self.serial);
                         self.changed.insert(number);
                     }
                     self.say_to(number, Word::Taken);
@@ -1198,19 +1212,42 @@ impl Far {
     /// `fixed`: the part is one of the window, and only frames that do not scroll count;
     /// else one of the page, with the others.
     pub(super) fn under(&self, part: [i64; 4], scale: f32, fixed: bool) -> Vec<(Below, Under<'_>)> {
+        let all = self.shown_below(part, scale, fixed).into_iter();
+        all.map(|(what, frame)| {
+            // What is not there yet is seen through, what will not come is grey.
+            let picture = frame.picture.as_ref().map(|p| (p.size().0, p.size().1, p.pixels()));
+            let under = what.under(picture.or((!frame.failed).then_some((0, 0, &[][..]))));
+            (what, under)
+        })
+        .collect()
+    }
+
+    /// The same without touching their pictures.
+    fn shown_below(&self, part: [i64; 4], scale: f32, fixed: bool) -> Vec<(Below, &Frame)> {
         self.below(part, scale, |number, frame| {
             if self.is_fixed(number) != fixed {
                 return None;
             }
-            // What is not there yet is seen through, what will not come is grey.
-            let picture = frame.picture.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice()));
-            Some((picture.map_or(Shows::Nothing(frame.failed), |_| Shows::Picture(frame.serial)), self.whole_at(number, (0.0, 0.0))?, frame.size.unwrap_or(Window { width: 0.0, height: 0.0, scale: 1.0 }), picture.or((!frame.failed).then_some((0, 0, &[][..])))))
+            let shows = if frame.picture.is_some() { Shows::Picture(frame.serial) } else { Shows::Nothing(frame.failed) };
+            Some((shows, self.whole_at(number, (0.0, 0.0))?, frame.size.unwrap_or(Window { width: 0.0, height: 0.0, scale: 1.0 }), frame))
         })
+    }
+
+    /// See [`Picture::rest`].
+    pub(super) fn rest_pictures(&mut self, now: Instant) -> Option<Instant> {
+        self.frames.values_mut().filter_map(|f| f.picture.as_mut()?.rest(now)).min()
+    }
+
+    /// Has all processes of frames give back what they can make again.
+    pub(super) fn relieve(&self, critical: bool) {
+        for frame in self.frames.values() {
+            self.say(frame, Word::Relieve(critical));
+        }
     }
 
     /// The same for frames of which `of` says where they are, how large by themselves, and
     /// what they show.
-    fn below<'a>(&'a self, part: [i64; 4], scale: f32, of: impl Fn(u32, &'a Frame) -> Option<(Shows, nest::Whole, Window, Option<(u32, u32, &'a [u8])>)>) -> Vec<(Below, Under<'a>)> {
+    fn below<'a, P>(&'a self, part: [i64; 4], scale: f32, of: impl Fn(u32, &'a Frame) -> Option<(Shows, nest::Whole, Window, P)>) -> Vec<(Below, P)> {
         let [left, top, width, height] = part;
         let px = |v: f32| (v * scale).round() as i64;
         let rect = |[x, y, w, h]: [f32; 4]| [px(x).saturating_sub(left), px(y).saturating_sub(top), px(w), px(h)];
@@ -1226,7 +1263,7 @@ impl Far {
             // Its picture is as large as the frame knows it is.
             let size = [size.width * scale, size.height * scale];
             let lead = Lead::of(whole.turn, [whole.area[0] * scale - left as f32, whole.area[1] * scale - top as f32], size);
-            Some((Below { shows, area, clip, lead }, Under { area, clip, lead, picture }))
+            Some((Below { shows, area, clip, lead }, picture))
         })
         .collect()
     }
@@ -1312,7 +1349,7 @@ impl Remote<'_> {
         let Some((last, ground)) = self.rows.0.get(&row).and_then(|p| p.below.as_ref()) else { return false };
         let g = scene.geometry();
         let height = g.content.1.saturating_sub(row.saturating_mul(TILE)).min(TILE);
-        let now = self.far.under([0, i64::from(row) * i64::from(TILE), g.content.0.into(), height.into()], g.scale, false);
+        let now = self.far.shown_below([0, i64::from(row) * i64::from(TILE), g.content.0.into(), height.into()], g.scale, false);
         *ground == self.far.ground && now.iter().map(|(what, _)| what).eq(last)
     }
 
@@ -1398,7 +1435,7 @@ mod tests {
         }
         assert_eq!(coming.len(), MAX_PICTURES / (SIDE as usize * SIDE as usize * 4));
         // The old picture goes if there is no room for both.
-        let (old, new) = (Some((10, 10, vec![0; 400])), Some((10, 10, Vec::new())));
+        let (old, new) = (Some(Picture::new((10, 10), vec![0; 400])), Some((10, 10, Vec::new())));
         assert_eq!(room_for(MAX_PICTURES - 800, old.as_ref(), new.as_ref()), Some(true));
         assert_eq!(room_for(MAX_PICTURES - 799, old.as_ref(), new.as_ref()), Some(false));
         assert_eq!(room_for(MAX_PICTURES - 399, old.as_ref(), new.as_ref()), None);

@@ -1,7 +1,8 @@
 //! In the process of a page: the boxes that do not scroll with it, each painted as a
 //! picture of its own. `position: fixed` boxes stay in the window ([`fixed`]); `sticky`
 //! ones are moved by the window, as the layers of a page without a process, if nothing
-//! that is painted later covers them. The others are painted with the rows, which are sent
+//! that is painted later covers them; so are elements of which only `transform` and
+//! `opacity` are animated, but the page says where they are. The others are painted with the rows, which are sent
 //! again when one of them is in another place. So is one with a frame of another site in
 //! it, as only the rows can show that where it is then.
 
@@ -19,8 +20,8 @@ use crate::moving::{cost, region};
 use crate::page::{swept, PICTURES};
 use crate::scene::MovingLayer;
 
-/// Most boxes that stick and have a picture of their own. The rest is for fixed ones.
-const MAX_STICKY: usize = MAX_PADS / 2;
+/// Most boxes that stick or are animated and have a picture of their own. The rest is for fixed ones.
+const MAX_MOVING: usize = MAX_PADS / 2;
 
 /// What is painted, with white where far frames are in the second.
 struct Shown {
@@ -103,6 +104,7 @@ impl Pads {
         let old = std::mem::take(&mut self.drawn);
         self.apart.clear();
         self.sticky.clear();
+        session.set_apart([]);
         self.window = Rect::new(0.0, 0.0, viewport.width, viewport.height);
         if session.fills_screen() {
             // That is fixed and painted with the rows, with the page at its top.
@@ -111,7 +113,9 @@ impl Pads {
         (self.window.x, self.window.y) = session.scroll();
         let scale = viewport.device_pixel_ratio;
         let far = session.far_frames();
-        let mut all = self.record_sticky(session, scale, &far);
+        let mut all = self.record_moving(session, scale, &far);
+        // The page is not painted again when one of these moves by itself.
+        session.set_apart(self.apart.iter().filter(|a| !a.sticky).map(|a| (a.node, a.part)));
         self.record_fixed(session, viewport, &far, &mut all);
         let mut room = MAX_BYTES;
         for (mut pad, shown) in all {
@@ -130,7 +134,7 @@ impl Pads {
         self.drawn.iter().map(|d| d.pad.clone()).collect()
     }
 
-    fn record_sticky(&mut self, session: &PageSession<'_>, scale: f32, far: &[lean_ipc::far_frame::Place]) -> Vec<(Pad, Rc<Shown>)> {
+    fn record_moving(&mut self, session: &PageSession<'_>, scale: f32, far: &[lean_ipc::far_frame::Place]) -> Vec<(Pad, Rc<Shown>)> {
         let window = self.window;
         self.sticky = session.paint(|result, fonts, _| result.sticky_boxes(fonts, window)).unwrap_or_default();
         let has_far = far.iter().any(|p| !p.fixed);
@@ -142,11 +146,16 @@ impl Pads {
             white.changed_area(&black).is_some()
         };
         self.apart = self.sticky.iter().filter_map(Apart::sticky).collect();
+        // A box that sticks as well is painted with the page when it fades.
+        let sticks = |a: &Apart| self.sticky.iter().any(|b| b.part == Some((a.node, a.part)));
+        let animated: Vec<Apart> = session.may_be_apart().into_iter().filter(|a| !sticks(a)).collect();
+        self.apart.extend(animated);
         while !self.apart.is_empty() {
             let split = session.paint(|result, fonts, _| {
                 // One answer for all rows.
                 let size = result.content_size();
-                let reach = self.sticky.iter().map(swept).fold((f32::INFINITY, f32::NEG_INFINITY), |(t, b), r| (t.min(r.y), b.max(r.bottom())));
+                let animated = self.apart.iter().map(|a| a.reach).filter(|r| r.height > 0.0);
+                let reach = self.sticky.iter().map(swept).chain(animated).fold((f32::INFINITY, f32::NEG_INFINITY), |(t, b), r| (t.min(r.y), b.max(r.bottom())));
                 let (top, bottom) = (reach.0.max(0.0), reach.1.min(size.height.max(window.height)));
                 let clip = Rect::new(0.0, top, size.width.max(window.width), (bottom - top).max(0.0));
                 result.split(fonts, &View { viewport: window, clip, fixed: false }, &self.apart).moving
@@ -158,7 +167,7 @@ impl Pads {
                 keep.retain(|k| moving.iter().any(|m| (m.node, m.part) == *k && !holds(m)));
             }
             if keep.len() == moving.len() {
-                return moving.into_iter().filter_map(|m| sticky(session, m, scale)).collect();
+                return moving.into_iter().filter_map(|m| moving_pad(session, m, scale)).collect();
             }
             // What is on the page now may cover some of the rest.
             self.apart.retain(|a| keep.contains(&(a.node, a.part)));
@@ -173,7 +182,8 @@ impl Pads {
         let moves = |b: &&StickyBox| b.axes.is_none_or(|a| a.iter().any(|a| a.range() != (0.0, 0.0)));
         let stuck: Vec<Rect> = self.stuck(&self.sticky).filter(moves).map(swept).collect();
         let free = |m: &&Moving| {
-            let own = self.sticky.iter().find(|b| b.part == Some((m.node, m.part))).map(swept);
+            let sticks = self.sticky.iter().find(|b| b.part == Some((m.node, m.part))).map(swept);
+            let own = sticks.or_else(|| self.apart.iter().find(|a| (a.node, a.part) == (m.node, m.part)).map(|a| a.reach));
             own.is_some_and(|own| !stuck.iter().any(|s| meet(s, &own)))
         };
         let mut room = PICTURES;
@@ -183,8 +193,11 @@ impl Pads {
             room = left.unwrap_or(room);
             left.is_some()
         };
-        let can = moving.iter().filter(|m| !m.fixed && m.stick.is_some()).filter(free).filter(fits);
-        can.take(MAX_STICKY).map(|m| (m.node, m.part)).collect()
+        let mut can: Vec<&Moving> = moving.iter().filter(|m| !m.fixed).filter(free).collect();
+        // These would be missed the most.
+        can.sort_by_key(|m| m.stick.is_none());
+        let can = can.into_iter().filter(fits);
+        can.take(MAX_MOVING).map(|m| (m.node, m.part)).collect()
     }
 
     fn record_fixed(&self, session: &PageSession<'_>, viewport: Viewport, far: &[lean_ipc::far_frame::Place], all: &mut Vec<(Pad, Rc<Shown>)>) {
@@ -256,13 +269,13 @@ fn nested(session: &PageSession<'_>, mut list: DisplayList, has_far: bool) -> Op
     })
 }
 
-fn sticky(session: &PageSession<'_>, m: Moving, scale: f32) -> Option<(Pad, Rc<Shown>)> {
+fn moving_pad(session: &PageSession<'_>, m: Moving, scale: f32) -> Option<(Pad, Rc<Shown>)> {
     let r = region(m.area, scale);
     let axis = |a: StickAxis| Axis { at: a.at, size: a.size, start: a.start, end: a.end, hold: a.hold };
     let moves = Moves {
         id: MovingLayer::id_of(m.node, m.part),
         matrix: [m.matrix.a, m.matrix.b, m.matrix.c, m.matrix.d, m.matrix.e, m.matrix.f],
-        stick: m.stick?.map(axis),
+        stick: m.stick.map(|axes| axes.map(axis)),
         opacity: m.opacity,
         clip: m.clip.map(|c| [c.x, c.y, c.width, c.height]),
     };

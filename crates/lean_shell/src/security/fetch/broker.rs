@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 use lean_ipc::frame_want::{Framed, MAX_SANDBOX, MAX_SANDBOXES, UNKNOWN};
 use lean_js::{FetchCache, FetchRedirect};
 use lean_net::Response;
-use lean_ipc::want::{Got, Want, MAX_BODY_BACK, MAX_SENT, MAX_SMALL, MAX_UPLOAD, MAX_URL};
+use lean_ipc::want::{Got, Want, MAX_BODY_BACK, MAX_FORM, MAX_SENT, MAX_SMALL, MAX_UPLOAD, MAX_URL};
 
 use super::*;
 use crate::security::frame::Embedding;
@@ -323,7 +323,7 @@ pub(crate) fn ask_for_frame(client: &Client, frame: &Embedding, url: &Url, to: &
         let long = url.as_str().len() > MAX_URL
             || sandbox.len() > MAX_SANDBOXES
             || sandbox.iter().any(|words| words.len() > MAX_SANDBOX)
-            || post.is_some_and(|body| !body.files.is_empty() || body.bytes.len() > MAX_SENT || body.kind.len() > MAX_SMALL);
+            || post.is_some_and(|body| body.kind.len() > MAX_SMALL);
         if long {
             return Err("the request is too large to be sent from here".into());
         }
@@ -332,7 +332,8 @@ pub(crate) fn ask_for_frame(client: &Client, frame: &Embedding, url: &Url, to: &
             url: url.into(),
             method: if post.is_some() { "POST" } else { "GET" }.into(),
             headers: post.map(|body| ("Content-Type".to_owned(), body.kind.clone())).into_iter().collect(),
-            body: post.map(|body| body.bytes.clone()).unwrap_or_default(),
+            // What is too long for the message follows in pieces.
+            body: post.map_or(Ok(Vec::new()), |body| body.whole(MAX_FORM))?,
             document: around,
             frame: Some(Framed { sandbox, led_by, form: rules.is_some(), fullscreen: frame.lets() }),
             ..Want::default()

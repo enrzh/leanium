@@ -41,7 +41,7 @@ use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 47;
+pub const BUILD: u64 = 48;
 /// Longest piece of a document.
 pub const MAX_DATA: usize = 64 << 10;
 /// Longest document of a page, as long as one that is shown in the browser itself.
@@ -116,6 +116,7 @@ const ICON: u16 = FIRST_OWN + 70;
 const ALL: u16 = FIRST_OWN + 71;
 const SEND: u16 = FIRST_OWN + 72;
 const PART: u16 = FIRST_OWN + 73;
+const SHIFTS: u16 = FIRST_OWN + 75;
 const SHARP: u16 = FIRST_OWN + 74;
 
 // What the browser does for a page aside from showing it, both ways the same:
@@ -211,6 +212,8 @@ pub struct Open {
     pub window: Window,
     /// The system is in dark mode.
     pub dark: bool,
+    /// The user wants less motion.
+    pub less_motion: bool,
     /// Whether the page may show notifications: 0 no, 1 the user has not been asked, 2 yes.
     pub notifications: u8,
     /// Pictures are loaded.
@@ -356,6 +359,7 @@ impl Message for Down {
                 to.list(&o.sandbox, |to, words| to.text(words));
                 o.window.write(to);
                 to.bool(o.dark);
+                to.bool(o.less_motion);
                 to.u8(o.notifications);
                 to.bool(o.images);
                 to.u32(o.freeze_after);
@@ -448,6 +452,7 @@ impl Message for Down {
                 sandbox: from.list(MAX_SANDBOXES, "sandboxes", |from| text(from, MAX_TEXT, "sandbox"))?,
                 window: Window::read(from)?,
                 dark: from.bool()?,
+                less_motion: from.bool()?,
                 notifications: Some(from.u8()?).filter(|n| *n <= 2).ok_or(Fault::Value("notifications"))?,
                 images: from.bool()?,
                 freeze_after: from.u32()?,
@@ -511,6 +516,8 @@ pub struct Laid {
 pub enum Up {
     /// The document, or the same at another size, is laid out.
     Laid(Laid),
+    /// Parts of the last layout that the page moves by itself are elsewhere now.
+    Shifts(Vec<pad::Shift>),
     /// A picture of a row: [`News::Head`], [`News::Piece`], [`News::Nothing`] or
     /// [`News::Same`].
     Picture(News),
@@ -579,6 +586,7 @@ impl Message for Up {
     fn kind(&self) -> u16 {
         match self {
             Up::Laid(_) => LAID,
+            Up::Shifts(_) => SHIFTS,
             Up::Picture(news) => news.kind(),
             Up::Done { .. } => DONE,
             Up::Tell(_) => TELL,
@@ -622,6 +630,7 @@ impl Message for Up {
                 l.window.write(to);
                 pad::write(&l.pads, to);
             }
+            Up::Shifts(all) => pad::write_shifts(all, to),
             Up::Done { quiet } => to.bool(*quiet),
             Up::Tell(tell) => tell.write(to),
             Up::Ask(question) => question.write(to),
@@ -656,6 +665,8 @@ impl Message for Up {
     fn rule(kind: u16) -> Option<Rule> {
         match kind {
             LAID => Some(Rule::urgent(MAX_TEXT + 40 + pad::MAX)),
+            // In one lane with the layout.
+            SHIFTS => Some(Rule::urgent(pad::MAX_SHIFTS)),
             DONE => Some(Rule::urgent(1)),
             TELL => Some(Rule::urgent(Tell::MAX)),
             ASK => Some(Rule::urgent(Question::MAX)),
@@ -703,6 +714,7 @@ impl Message for Up {
                 let window = Window::read(from)?;
                 Ok(Up::Laid(Laid { content, background, title, anchor, window, pads: pad::read(from, window)? }))
             }
+            SHIFTS => pad::read_shifts(from).map(Up::Shifts),
             DONE => from.bool().map(|quiet| Up::Done { quiet }),
             TELL => Tell::read(from).map(Up::Tell),
             ASK => Question::read(from).map(Up::Ask),

@@ -21,6 +21,8 @@ pub const HEAD: usize = 16;
 pub const MAX_BODY: usize = 4 << 20;
 /// Memory that is kept for the next messages.
 const KEEP: usize = 128 << 10;
+/// The same once nothing has come for a while.
+const SMALL: usize = 4 << 10;
 
 /// Which messages go first when several wait. Those of one lane stay in order;
 /// one that is urgent may arrive before others that were sent earlier.
@@ -141,6 +143,21 @@ impl Frames {
     /// Whether no message has begun.
     pub fn is_empty(&self) -> bool {
         self.start == self.bytes.len()
+    }
+
+    /// Nothing comes for now: gives back room that only a long message has needed. Returns
+    /// whether there was any.
+    pub fn shrink(&mut self) -> bool {
+        let is_large = self.is_large();
+        if is_large {
+            (self.bytes, self.start) = (Vec::new(), 0);
+        }
+        is_large
+    }
+
+    /// Whether [`shrink`](Self::shrink) would give anything back.
+    pub fn is_large(&self) -> bool {
+        self.is_empty() && self.bytes.capacity() > SMALL
     }
 
     /// How many open files belong to messages that are not complete.

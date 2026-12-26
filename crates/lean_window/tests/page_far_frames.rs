@@ -166,6 +166,22 @@ fn a_far_frame_is_seen_below_what_covers_it() {
     t.colored((40, 210), 0x00_00ff);
 }
 
+/// The picture of the frame is packed after a second, and what paints lets go after three.
+#[test]
+fn a_far_frame_at_rest_is_there_for_the_next_row() {
+    let mut t = Bench::open(PAINTED);
+    t.colored((120, 120), 0x00_ff00);
+    let end = Instant::now() + Duration::from_millis(3500);
+    while Instant::now() < end {
+        t.step();
+    }
+    // Only the page paints again, and the browser needs all of the frame.
+    t.eval("document.querySelectorAll('div')[1].style.left = '200px'; 0");
+    t.colored((120, 120), 0xff_0000);
+    t.colored((220, 120), 0x00_ff00);
+    t.colored((310, 190), 0xff_0000);
+}
+
 const MOVED: Pages = &[
     ("/", "", "<title>-</title><body style='background:#00f'>
         <iframe src='FAR/red' width=200 height=100 style='position:absolute;left:50%;top:150px;transform:translate(-50%,-50%)'></iframe>

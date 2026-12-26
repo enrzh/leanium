@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use lean_ipc::frame_want::{Framed, Lets, Shown, EMBEDDER, FAR, FIRST, UNKNOWN};
 use lean_ipc::still::MAX_DOCUMENT;
-use lean_ipc::want::{Got, Meta, Want, MAX_HEAD, MAX_HEADER, MAX_HEADERS};
+use lean_ipc::want::{Got, Meta, Want, MAX_FORM, MAX_HEAD, MAX_HEADER, MAX_HEADERS};
 use lean_net::CancelHandle;
 use lean_style::Url;
 
@@ -377,7 +377,7 @@ impl Documents {
         self.fetch_with(want, None)
     }
 
-    /// The same with a body that comes in pieces. The documents of frames have none.
+    /// The same with a body that comes in pieces.
     pub fn fetch_with(&self, mut want: Want, upload: Option<Upload>) -> Result<(Got, Vec<u8>), String> {
         // A far frame goes on. What is around it is not in its process, so what that
         // allows is not for the process to say.
@@ -385,11 +385,11 @@ impl Documents {
             let around = self.lock().around.get(&number).cloned().ok_or("a frame that is gone")?;
             let frame = want.frame.take().ok_or("not the document of a frame")?;
             let frame = Framed { sandbox: around.sandbox.clone(), fullscreen: around.fullscreen.clone(), ..frame };
-            return self.frame(&around.judge, Some(number), want, frame, Some(number));
+            return self.frame(&around.judge, Some(number), (want, upload), frame, Some(number));
         }
         let (judge, room) = self.get_with_room(want.document).ok_or("a request of a document that is gone")?;
         match want.frame.take() {
-            Some(frame) => self.frame(&judge, room, want, frame, None),
+            Some(frame) => self.frame(&judge, room, (want, upload), frame, None),
             None => judge.fetch_with(want, upload),
         }
     }
@@ -432,7 +432,7 @@ impl Documents {
 
     /// The document of a frame in the one of `judge`, which is in the far frame `room`.
     /// `from` is the number of the frame if it is a far one, which is the room then.
-    fn frame(&self, judge: &Judge, room: Option<u32>, want: Want, frame: Framed, from: Option<u32>) -> Result<(Got, Vec<u8>), String> {
+    fn frame(&self, judge: &Judge, room: Option<u32>, (want, upload): (Want, Option<Upload>), frame: Framed, from: Option<u32>) -> Result<(Got, Vec<u8>), String> {
         let url = Url::parse(&want.url).map_err(|e| e.to_string())?;
         if !matches!(url.scheme(), "http" | "https") {
             return Err("the URL is not allowed".into());
@@ -443,7 +443,15 @@ impl Documents {
         let post = if want.method == "POST" {
             let kind = want.headers.into_iter().find(|(name, _)| name.eq_ignore_ascii_case("content-type"));
             let kind = kind.map(|(_, kind)| kind).unwrap_or_default();
-            Some(form_body(kind, want.body).ok_or("no form sends that")?)
+            // Before it is read, as the page must not have it sent for nothing.
+            form_body(kind.clone(), Vec::new()).ok_or("no form sends that")?;
+            let body = match upload {
+                Some(upload) if want.length as usize != upload.len() || upload.len() > MAX_FORM => return Err("a form that is too large, or not there".into()),
+                Some(upload) => upload.whole()?,
+                None if want.length > 0 => return Err("a form that is not there".into()),
+                None => want.body,
+            };
+            Some(form_body(kind, body).ok_or("no form sends that")?)
         } else {
             None
         };

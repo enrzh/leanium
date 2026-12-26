@@ -3927,6 +3927,8 @@ impl<'a> PageSession<'a> {
                 Engine::Still(_) => 0,
             };
             let before = held(self);
+            // Frames have threads of their own, and are not waited for.
+            self.services.borrow().frames.relieve(pressure);
             self.low_memory(pressure);
             return before.saturating_sub(held(self));
         }

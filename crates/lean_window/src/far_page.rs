@@ -27,6 +27,7 @@ use lean_shell::dialogs::Dialogs;
 use lean_shell::far::{FarNews, FarPage, FarPicture};
 use lean_shell::session::{supply, Overlay, SessionOptions, Supply, Update};
 
+use crate::brush::Brush;
 use crate::favors::{self, File, Outgoing};
 use crate::hand;
 
@@ -239,14 +240,24 @@ pub struct Rooms {
     dialogs: Dialogs,
     ring: Arc<dyn Fn() + std::marker::Send + Sync>,
     send: Send,
-    rasterizer: Rasterizer,
+    brush: Brush,
 }
 
 impl Rooms {
     /// `ring` is called on any thread when there is something to
     /// [`tell`](Self::tell).
-    pub fn new(client: Arc<Client>, dialogs: Dialogs, rasterizer: Rasterizer, ring: Arc<dyn Fn() + std::marker::Send + Sync>, send: Send) -> Rooms {
-        Rooms { all: BTreeMap::new(), around: Vec::new(), client, dialogs, ring, send, rasterizer }
+    pub fn new(client: Arc<Client>, dialogs: Dialogs, ring: Arc<dyn Fn() + std::marker::Send + Sync>, send: Send) -> Rooms {
+        Rooms { all: BTreeMap::new(), around: Vec::new(), client, dialogs, ring, send, brush: Brush::default() }
+    }
+
+    /// When to call [`rest`](Self::rest), if nothing comes until then.
+    pub fn due(&self) -> Option<Instant> {
+        self.brush.due()
+    }
+
+    /// Lets go of what only painting needs, if there was none for a while.
+    pub fn rest(&self) {
+        self.brush.rest(Instant::now());
     }
 
     /// Takes in what the browser says.
@@ -309,6 +320,7 @@ impl Rooms {
                     }
                     word => {
                         match &word {
+                            Word::Relieve(critical) => self.brush.let_go(*critical),
                             Word::Size(window) => room.window = *window,
                             // The browser has forgotten the last one.
                             Word::Shown(on) => {
@@ -385,7 +397,7 @@ impl Rooms {
                         (room.last, room.is_new, room.painted) = (picture, true, true);
                     }
                     if room.shown && std::mem::take(&mut room.is_new) {
-                        let picture = room.last.as_ref().and_then(|last| render(&self.rasterizer, last, room.window, room.detail));
+                        let picture = room.last.as_ref().and_then(|last| render(self.brush.take(), last, room.window, room.detail));
                         send_picture(&say, picture, Word::Picture)?;
                         room.awaiting = true;
                     }
@@ -394,7 +406,7 @@ impl Rooms {
             // One that has nothing to show yet has a moment to change that.
             if let Some((job, scale, window)) = room.paper.take_if(|_| room.painted || room.page.is_none()) {
                 let detail = scale / window.scale.max(0.01);
-                let picture = room.last.as_ref().and_then(|last| render(&self.rasterizer, last, window, detail));
+                let picture = room.last.as_ref().and_then(|last| render(self.brush.take(), last, window, detail));
                 send_picture(&say, picture, |width, height| Word::Printed(job, width, height))?;
             }
             // It is not at rest before the browser has what there is to see.

@@ -11,6 +11,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use lean_ipc::far_frame::{self as wire, Opened, Word};
 use lean_ipc::frame_want::{Shown, UNKNOWN};
 use lean_ipc::want::Got;
+use lean_mem::MemoryPressure;
 use lean_net::Client;
 use lean_paint::{DisplayList, Point, RasterAssets, Rect};
 
@@ -122,6 +123,7 @@ impl FarPage {
         options.load.viewport = size;
         options.load.load_images = opened.images;
         options.dark = opened.dark;
+        options.reduced_motion = opened.less_motion;
         options.painted_is_told = false;
         let load = &mut options.load;
         load.scripts.max_heap = load.scripts.max_heap.min(MAX_HEAP);
@@ -195,6 +197,8 @@ impl FarPage {
             Word::Dark(on) => Order::DarkMode(on),
             Word::Motion(on) => Order::ReduceMotion(on),
             Word::Freeze => Order::Freeze,
+            Word::Relieve(true) => Order::Relieve(MemoryPressure::Critical),
+            Word::Relieve(false) => Order::Relieve(MemoryPressure::Moderate),
             Word::Focus(_, back) => Order::Focus(back),
             Word::Blur => Order::Blur,
             Word::Take(_) => Order::Take,
