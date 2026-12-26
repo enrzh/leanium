@@ -11,7 +11,7 @@ use lean_dom::{atoms, Document, NodeId};
 use lean_js::{
     AnimationClock, AnimationComposite, AnimationInfo, AnimationKeyframe, AnimationNumber, AnimationRequest, AnimationTiming, CssValue,
 };
-use lean_js::{BlobData, ChosenFile, Databases, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsValue, NavigationKind, NavigationRequest};
+use lean_js::{BlobData, ChosenFile, Databases, FieldEdit, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsValue, NavigationKind, NavigationRequest};
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, GlAnswer, GlAttributes, GlData, ClipArea, CodeCache, CodeCacheKey, ContentCheck, FontOrder, FoundFont, DomView, ElementLayout, FetchOptions, FetchRequest, JsError,
     JsHost, LinkSheet, LogLevel, Permission, PermissionAsk, MediaId, MediaRequest, MediaSupport, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, ServiceNote, SocketMessage, SocketRequest, SourceAnswer, SourceOrder, TopLayerKind, TrustedTypes, UserState, Waker, WorkerRequest, WriteOutcome,
@@ -1317,13 +1317,15 @@ impl JsHost for LiveHost {
             let services = &mut *self.services.borrow_mut();
             // One thing for each click or key.
             let is_free = ask.is_free();
-            if services.frames.seat.me != TOP || !is_free && services.just_touched().is_none() {
+            let framed = matches!(ask, PermissionAsk::StayAwake(_) | PermissionAsk::Place);
+            if services.frames.seat.me != TOP && !framed || !is_free && services.just_touched().is_none() {
                 return false;
             }
             // Text can be copied for as long as the click lasts. What is longer than what a page
             // process may send is refused here too.
             let (writes, fits) = match &ask {
                 PermissionAsk::WriteClipboard(text) => (true, text.len() <= lean_ipc::act::MAX_PASTE),
+                PermissionAsk::Files(text) => (false, text.len() <= lean_ipc::act::MAX_PASTE),
                 _ => (false, true),
             };
             if !fits {
@@ -1353,6 +1355,16 @@ impl JsHost for LiveHost {
     fn submit_form(&mut self, _: &DomView, form: NodeId, submitter: Option<NodeId>) -> bool {
         let nodes = [form].into_iter().chain(submitter).collect();
         self.view.borrow_mut().note("submit", Vec::new(), nodes);
+        true
+    }
+
+    fn field_edited(&mut self, field: NodeId, edit: FieldEdit) -> bool {
+        let args = match edit {
+            FieldEdit::Changed { kind, at, old, new } => vec![kind, at.to_string(), old, new],
+            FieldEdit::Undo => vec!["undo".to_owned()],
+            FieldEdit::Redo => vec!["redo".to_owned()],
+        };
+        self.view.borrow_mut().note("field", args, vec![field]);
         true
     }
 

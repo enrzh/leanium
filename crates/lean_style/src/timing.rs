@@ -97,6 +97,21 @@ impl EffectTiming {
         self
     }
 
+    /// The same for one that goes along with something else than the clock: without a
+    /// duration it takes the whole range, and it has to have an end.
+    pub(crate) fn for_a_line(mut self) -> Self {
+        /// Any number will do, as only its parts count.
+        const WHOLE: f64 = 1000.0;
+        if self.iterations.is_infinite() {
+            self.iterations = 1.0;
+        }
+        if self.duration <= 0.0 {
+            (self.delay, self.end_delay) = (0.0, 0.0);
+            self.duration = WHOLE / self.iterations.max(1e-3);
+        }
+        self
+    }
+
     /// How long the active phase is; may be infinite.
     pub fn active_duration(&self) -> f64 {
         match self.duration == 0.0 || self.iterations == 0.0 {

@@ -33,6 +33,8 @@ const SEARCH: Duration = Duration::from_secs(60);
 const LOOK: Duration = Duration::from_millis(100);
 /// Most that one page asks at once.
 const SEARCHES: usize = 100;
+/// Most documents of one page that keep the screen on: it and those in its frames.
+const AWAKE: usize = 128;
 
 /// Shows a notification: the origin it is from, its title and its text. Called by the thread
 /// of the window, so it must not wait.
@@ -131,18 +133,28 @@ fn written(place: Option<Place>) -> String {
 pub(super) struct Question {
     pub(super) page: PageId,
     /// Of all wishes that wait for the answer.
-    numbers: Vec<u32>,
-    kind: Kind,
-    origin: String,
+    pub(super) numbers: Vec<u32>,
+    pub(super) kind: Kind,
+    pub(super) origin: String,
     pub(super) until: Instant,
     /// Since when it is in sight.
     pub(super) since: Option<Instant>,
+    /// For [`Kind::Files`]: the name of the file or folder, and the handle.
+    pub(super) about: Option<(String, String)>,
 }
 
 /// When notifications were shown lately, how many texts a page has copied since which click,
-/// which page keeps the screen on, with the number of its wish, and which wait for their place.
+/// which page keeps the screen on, with the numbers of its wishes, and which wait for their place.
 #[derive(Default)]
-pub(super) struct State(Vec<Instant>, Option<(Instant, usize)>, Option<(PageId, u32)>, Vec<Search>);
+pub(super) struct State(Vec<Instant>, Option<(Instant, usize)>, Option<(PageId, Vec<u32>)>, Vec<Search>);
+
+impl Question {
+    /// What the page wants, after its origin.
+    fn wants(&self) -> String {
+        let name = self.about.as_ref().map_or(String::new(), |a| format!(" \u{201c}{}\u{201d}", a.0));
+        format!("{}{name}", self.kind.wants())
+    }
+}
 
 /// What a page gets if the user has not decided.
 fn undecided(kind: Kind) -> Option<String> {
@@ -178,6 +190,10 @@ impl Browser {
                     return self.locate(index, page, number, now);
                 }
                 Kind::Place
+            }
+            PermissionAsk::Files(words) => {
+                let answer = if from_loading { Some(None) } else { self.heed_files(index, number, origin, words, now).map(Some) };
+                return answer.into_iter().for_each(|a| self.answer_wish(index, from_loading, number, a));
             }
             PermissionAsk::StayAwake(on) => return self.stay_awake(index, from_loading, number, on),
             PermissionAsk::Notify { title, body } => {
@@ -215,7 +231,7 @@ impl Browser {
         }
         self.leave_fullscreen();
         if let Some(t) = self.tabs.get_mut(index) {
-            t.wish = Some(Question { page, numbers: vec![number], kind, origin, until: now + PATIENCE, since: None });
+            t.wish = Some(Question { page, numbers: vec![number], kind, origin, until: now + PATIENCE, since: None, about: None });
             self.toolbar_dirty = true;
         }
     }
@@ -261,20 +277,28 @@ impl Browser {
         let shown = self.tabs.get(index).and_then(|t| t.shown.as_ref()).filter(|_| !from_loading && index == self.active);
         let page = shown.map(|s| s.page.id);
         if !on {
-            // Its own only.
-            if self.notices.2.is_some_and(|(own, first)| Some(own) == page && first == number) {
-                self.let_sleep();
+            // Its own only, and not as long as another document in it wants that.
+            if let Some((_, numbers)) = self.notices.2.as_mut().filter(|held| Some(held.0) == page) {
+                numbers.retain(|n| *n != number);
+                if numbers.is_empty() {
+                    self.let_sleep();
+                }
             }
             return;
+        }
+        if let Some((_, numbers)) = self.notices.2.as_mut().filter(|held| Some(held.0) == page) {
+            if numbers.len() < AWAKE {
+                numbers.push(number);
+                return;
+            }
+            return self.answer_wish(index, from_loading, number, None);
         }
         let keeps = |page: &PageId| self.options.keeper.as_ref().is_some_and(|k| (k.0)(*page, true));
         match page.filter(keeps) {
             Some(page) => {
                 // The page that was here before.
-                if self.notices.2.is_some_and(|(own, _)| own != page) {
-                    self.let_sleep();
-                }
-                self.notices.2 = Some((page, number));
+                self.end_awake();
+                self.notices.2 = Some((page, vec![number]));
             }
             None => self.answer_wish(index, from_loading, number, None),
         }
@@ -291,14 +315,21 @@ impl Browser {
 
     /// Lets the screen go dark again if the page that has kept it on is not in front any more.
     fn tend_screen(&mut self) {
-        let Some((page, number)) = self.notices.2 else { return };
+        let Some(page) = self.notices.2.as_ref().map(|held| held.0) else { return };
         let of = |t: &super::Tab| t.shown.as_ref().is_some_and(|s| s.page.id == page);
         let at = self.tabs.iter().position(of);
         if at != Some(self.active) {
-            self.let_sleep();
-            if let Some(index) = at {
-                self.answer_wish(index, false, number, None);
-            }
+            self.end_awake();
+        }
+    }
+
+    /// The screen may go dark, and the page that has kept it on is told, if it is here still.
+    pub(super) fn end_awake(&mut self) {
+        let Some((page, numbers)) = self.notices.2.as_mut().map(|held| (held.0, std::mem::take(&mut held.1))) else { return };
+        self.let_sleep();
+        let of = |t: &super::Tab| t.shown.as_ref().is_some_and(|s| s.page.id == page);
+        if let Some(index) = self.tabs.iter().position(of) {
+            numbers.into_iter().for_each(|number| self.answer_wish(index, false, number, None));
         }
     }
 
@@ -325,7 +356,7 @@ impl Browser {
             (Kind::Notifications, true) => Some("granted".into()),
             (Kind::Notifications, false) => Some("denied".into()),
             // See `locate`.
-            (Kind::Clipboard, false) | (Kind::Place, _) => None,
+            (Kind::Clipboard, false) | (Kind::Place | Kind::Files, _) => None,
             (Kind::Clipboard, true) => {
                 let mut text = (self.options.pasteboard.as_ref()?.text)();
                 text.truncate(text.floor_char_boundary(MAX_PASTE));
@@ -367,12 +398,12 @@ impl Browser {
 
     /// The same for the bar.
     pub(super) fn wish_state(&self) -> Option<ui::WishState> {
-        self.wish().map(|q| ui::WishState { origin: q.origin.clone(), wants: q.kind.wants().into(), short: q.kind.short().into() })
+        self.wish().map(|q| ui::WishState { origin: q.origin.clone(), wants: q.wants(), short: q.kind.short().into() })
     }
 
     /// The question in sight as the user reads it, but for a long origin.
     pub fn permission_question(&self) -> Option<String> {
-        self.wish().map(|q| format!("{}{}", q.origin, q.kind.wants()))
+        self.wish().map(|q| format!("{}{}", q.origin, q.wants()))
     }
 
     /// Answers the question in sight, and keeps the answer. False if there is none.
@@ -382,6 +413,12 @@ impl Browser {
         }
         let Some(q) = self.tabs.get_mut(self.active).and_then(|t| t.wish.take()) else { return false };
         self.toolbar_dirty = true;
+        // That is for this file and this page only.
+        if let Some((_, handle)) = &q.about {
+            let answer = self.let_change(q.page, handle, allowed);
+            q.numbers.iter().for_each(|number| self.answer_wish(self.active, false, *number, Some(answer.clone())));
+            return true;
+        }
         {
             let mut store = self.store();
             store.permissions.set(&q.origin, q.kind, allowed);
@@ -407,6 +444,7 @@ impl Browser {
     pub(super) fn tend_wishes(&mut self, now: Instant) {
         self.tend_screen();
         self.tend_searches(now);
+        self.tend_handles(now);
         for index in 0..self.tabs.len() {
             let Some(t) = self.tabs.get_mut(index) else { continue };
             let page = t.shown.as_ref().map(|s| s.page.id);

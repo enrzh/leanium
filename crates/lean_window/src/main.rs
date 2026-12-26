@@ -246,6 +246,7 @@ fn parse_args() -> Result<Args, String> {
     if a.script.is_none() {
         a.options.chooser = lean_window::Chooser::of_system();
         a.options.saver = lean_window::Saver::of_system();
+        a.options.folders = lean_window::FolderChooser::of_system();
         a.options.notifier = lean_window::Notifier::of_system();
         a.options.keeper = lean_window::Keeper::of_system();
         a.options.locator = lean_window::Locator::of_system();

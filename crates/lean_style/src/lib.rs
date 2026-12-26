@@ -64,6 +64,7 @@ mod slots;
 mod space;
 mod state;
 mod stylesheet;
+mod timelines;
 mod timing;
 mod typed;
 mod vars;
@@ -102,6 +103,7 @@ pub use motion::{
     RangeName, Time, TransitionBehavior, TransitionProperty,
 };
 pub use parse::CALC_SIZE;
+pub use timelines::{Line, LineAxis, LineInset, LineScroller, Timeline};
 pub use properties::{
     BoxStyle, ComputedStyle, ExtraStyle, FineStyle, MotionStyle, PropertyId, RareStyle,
     ScrollStyle, TextStyle, VisualStyle,

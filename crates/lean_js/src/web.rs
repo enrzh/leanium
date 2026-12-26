@@ -783,6 +783,10 @@ fn btoa(scope: Scope, args: Args, mut rv: Ret) {
             "the string contains characters outside of the Latin1 range",
         );
     };
+    rv.set(js_str(scope, &base64_of(&bytes)).into());
+}
+
+pub(crate) fn base64_of(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let n = chunk.iter().fold(0u32, |n, &b| n << 8 | u32::from(b)) << (8 * (3 - chunk.len()));
@@ -794,7 +798,7 @@ fn btoa(scope: Scope, args: Args, mut rv: Ret) {
             }
         }
     }
-    rv.set(js_str(scope, &out).into());
+    out
 }
 
 /// Forgiving base64 decode of the Infra standard.
@@ -1137,10 +1141,11 @@ static CSS_NAMES: &str = "\
     scroll-margin-left scroll-margin-right scroll-padding-block scroll-padding-block-end \
     scroll-padding-block-start scroll-padding-bottom scroll-padding-inline \
     scroll-padding-inline-end scroll-padding-inline-start scroll-padding-left \
-    scroll-padding-right shape-image-threshold shape-margin text-box text-box-edge \
+    scroll-padding-right scroll-timeline scroll-timeline-axis scroll-timeline-name shape-image-threshold shape-margin text-box text-box-edge \
     text-box-trim text-combine-upright text-decoration-inset text-decoration-skip-ink \
     text-emphasis-color text-emphasis-position text-emphasis-style text-underline-position \
-    text-wrap-mode text-wrap-style transform-box white-space-collapse -webkit-animation \
+    text-wrap-mode text-wrap-style timeline-scope transform-box view-timeline view-timeline-axis \
+    view-timeline-inset view-timeline-name white-space-collapse -webkit-animation \
     -webkit-border-radius -webkit-clip-path -webkit-filter -webkit-mask-position \
     -webkit-mask-repeat -webkit-mask-size -webkit-text-stroke-color \
     -webkit-text-stroke-width -webkit-transform-origin";

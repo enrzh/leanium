@@ -7,6 +7,7 @@
 
 use crate::bindings::{add_native, node_arg, wrap, Args, Natives, Ret, Scope};
 use crate::ffi;
+use crate::host::FieldEdit;
 use crate::policy;
 use crate::runtime::JsRuntime;
 use crate::scripts::settle;
@@ -228,7 +229,10 @@ impl JsRuntime {
 /// - `8`: selects all of the host, or of the document;
 /// - `9`: the harmless markup of what is selected; `11`: the text of it. Only what is seen;
 /// - `10, element, itself`: puts the caret at the start of the host that has the focus, if
-///   nothing in it is selected. With `itself`, only if the element is the host.
+///   nothing in it is selected. With `itself`, only if the element is the host;
+/// - `12, field, kind, before, old, new`: tells the host what has changed in a text field, and
+///   what is in front of that; `13, field, redo`: has the last change there taken back, or made
+///   again. Whether the host does that.
 fn edit(scope: Scope, args: Args, mut rv: Ret) {
     let shared = ffi::shared(scope);
     let what = args.get(0).uint32_value(scope).unwrap_or(0);
@@ -334,6 +338,15 @@ fn edit(scope: Scope, args: Args, mut rv: Ret) {
         11 => {
             let text = copied(shared, true);
             rv.set(js_str(scope, &text).into());
+        }
+        12 | 13 => {
+            let Some(node) = node_arg(scope, args.get(1)) else { return };
+            let edit = match what {
+                12 => FieldEdit::Changed { kind: text(scope, 2), at: text(scope, 3).len(), old: text(scope, 4), new: text(scope, 5) },
+                _ if args.get(2).is_true() => FieldEdit::Redo,
+                _ => FieldEdit::Undo,
+            };
+            rv.set_bool(shared.host.borrow_mut().field_edited(node, edit));
         }
         _ => {}
     }

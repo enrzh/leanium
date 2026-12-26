@@ -124,13 +124,16 @@ pub(crate) enum News {
     Popup(Option<Popup>),
     Menu(Box<Menu>),
     /// It wants files from the user: the number of the question, and whether it
-    /// may be several.
-    Files(u64, bool),
+    /// may be several, and a folder.
+    Files(u64, bool, bool),
     /// The document with this number wants to fill the screen, or does not any
     /// more.
     Fullscreen(u64, Option<FullscreenAsk>),
     /// Another document in it does.
     FullscreenName(FullscreenName),
+    /// The document with this number would like something, see
+    /// [`Update::Permission`](crate::session::Update::Permission).
+    Permission(u64, Box<crate::security::WantsPermission>),
     Clipboard(String),
     /// The same with markup.
     Copied(Box<(String, String)>),

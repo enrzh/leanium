@@ -9,10 +9,11 @@ use lean_dom::{Document, NodeId};
 use lean_paint::FontContext;
 use lean_style::ComputedStyle;
 
-use crate::boxes::Frag;
+use crate::boxes::{Frag, Kind, DEAD, NONE};
 use crate::hit::TextPosition;
 use crate::paint::Painter;
 use crate::paint_box::color;
+use crate::places::BoxIndex;
 use crate::{LayoutResult, Rect};
 
 /// The parts of the text of boxes that are selected, and their style.
@@ -62,6 +63,21 @@ impl LayoutResult {
             false => self.part_rects(fonts, &plain),
         };
         (rects, plain, self.set_chosen(chosen))
+    }
+
+    /// The same for the text of a control, from one of its characters to another, in this
+    /// style. `None` if there is no such text, or it cannot be painted that way.
+    pub fn choose_in_field(&mut self, node: NodeId, (from, to): (usize, usize), style: &Rc<ComputedStyle>, index: &mut BoxIndex) -> Option<bool> {
+        let id = *self.boxes_of(node, index).first()?;
+        let t = &self.tree;
+        let control = t.boxes.get(id as usize).filter(|b| b.kind == Kind::Control && b.extra & DEAD == 0 && !t.turns)?;
+        let first = t.boxes.get(control.first as usize)?.first;
+        t.boxes.get(first as usize).filter(|b| b.kind == Kind::Text && b.next == NONE)?;
+        let (start, stop) = self.text_range(first)?;
+        let shown = t.text.get(start..stop)?;
+        let at = |n: usize| shown.char_indices().nth(n).map_or(stop, |c| start + c.0);
+        let part = (at(from), at(to), style.clone());
+        Some(self.set_chosen(HashMap::from([(first, part)])))
     }
 
     /// Nothing is selected any more. Returns whether the page looks different.

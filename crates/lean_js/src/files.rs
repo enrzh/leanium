@@ -15,7 +15,8 @@ pub struct ChosenFile {
     /// The host's number for it, below 2^53. No other file of the same host
     /// ever gets it. Script never sees it.
     pub id: u64,
-    /// Its name without the path. Anything up to the last `/` is cut off.
+    /// Its name without the path, or the way to it from the folder that the user has chosen,
+    /// which script learns as `webkitRelativePath`.
     pub name: String,
     /// Its size in bytes.
     pub size: u64,
@@ -66,9 +67,8 @@ fn chosen_files(scope: Scope, args: Args, mut rv: Ret) {
     let Some(files) = files else { return };
     let mut values: Vec<v8::Local<v8::Value>> = Vec::with_capacity(files.len().min(MAX_FILES) * 5);
     for f in files.iter().take(MAX_FILES) {
-        let name = f.name.rsplit('/').next().unwrap_or_default();
         values.push(v8::Number::new(scope, f.id as f64).into());
-        values.push(js_str(scope, name).into());
+        values.push(js_str(scope, &f.name).into());
         values.push(v8::Number::new(scope, f.size as f64).into());
         values.push(js_str(scope, &f.mime).into());
         values.push(v8::Number::new(scope, f.modified).into());

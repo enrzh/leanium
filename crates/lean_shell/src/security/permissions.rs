@@ -2,8 +2,10 @@
 //! notifications, to keep the screen on, or where the user is. Whether they get it is up to the browser, which asks the user but for text
 //! that he has just clicked to copy.
 //!
-//! Only the document of a tab may ask, not one in a frame, and only one whose origin says
-//! whom the user would trust: `https`, or this machine.
+//! Only the document of a tab may ask, and only if its origin says whom the user would trust:
+//! `https`, or this machine. One in a frame may keep the screen on and ask for the place too, if
+//! all around let it (see `fullscreen`). The user is asked in the name of the page then, which
+//! has let the frame do that.
 
 pub use lean_js::{Permission, PermissionAsk};
 
@@ -29,7 +31,7 @@ impl PageSecurity {
             PermissionAsk::WriteClipboard(_) => writes,
             PermissionAsk::StayAwake(_) => self.allows_waking(),
             PermissionAsk::Place => self.allows_place(),
-            PermissionAsk::Notifications | PermissionAsk::Notify { .. } => true,
+            PermissionAsk::Notifications | PermissionAsk::Notify { .. } | PermissionAsk::Files(_) => true,
         };
         let url = lean_style::Url::parse(&self.origin().to_string()).ok()?;
         let web = matches!(url.scheme(), "http" | "https") && super::is_trustworthy(&url);
@@ -38,8 +40,8 @@ impl PageSecurity {
 }
 
 impl Judge {
-    /// The origin by which the document may ask the user for this, if it may. It has to be
-    /// that of the tab.
+    /// The origin by which the document may ask the user for this, if it may. The user is asked
+    /// by that of the tab.
     pub fn asks_as(&self, ask: &PermissionAsk) -> Option<String> {
         self.security.asks_as(ask)
     }

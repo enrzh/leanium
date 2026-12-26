@@ -340,7 +340,7 @@ pub(crate) fn ask_for_frame(client: &Client, frame: &Embedding, url: &Url, to: &
             // What is too long for the message follows in pieces.
             body: post.map_or(Ok(Vec::new()), |body| body.whole(MAX_FORM))?,
             document: around,
-            frame: Some(Framed { sandbox, led_by, form: rules.is_some(), fullscreen: frame.lets() }),
+            frame: Some(Framed { sandbox, led_by, form: rules.is_some(), lent: frame.lent() }),
             ..Want::default()
         })
     };

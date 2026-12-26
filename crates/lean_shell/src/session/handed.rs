@@ -29,10 +29,12 @@ pub(super) fn read(number: u64, start: u64, into: &mut [u8]) -> std::io::Result<
 
 impl PickedFile {
     /// In a page process: a file that the browser knows by this number.
-    /// `modified` is in milliseconds since 1970.
+    /// `modified` is in milliseconds since 1970. The name can be a way, see [`PickedFile::within`].
     pub fn handed(number: u64, name: String, size: u64, modified: Option<u64>) -> PickedFile {
         let modified: Option<SystemTime> = modified.and_then(|ms| UNIX_EPOCH.checked_add(Duration::from_millis(ms)));
-        PickedFile { path: PathBuf::from(name), stamp: Some(Stamp { size, modified, place: (0, 0) }), number: Some(number) }
+        // Only what is in a folder has more than a name.
+        let within = name.contains('/').then(|| name.clone());
+        PickedFile { path: PathBuf::from(name), stamp: Some(Stamp { size, modified, place: (0, 0) }), number: Some(number), within }
     }
 
     /// The number that the browser has given it, if it is one of those.

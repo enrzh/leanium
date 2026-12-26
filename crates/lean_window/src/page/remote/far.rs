@@ -45,6 +45,7 @@ use super::*;
 use super::picture::Picture;
 use crate::far_page::{ground, Lead, Under};
 
+pub(super) mod asks;
 mod drag;
 mod favors;
 mod finds;
@@ -446,6 +447,7 @@ pub(super) struct Far {
     hovered: Option<u32>,
     list: Option<u32>,
     screens: screen::Screens,
+    asks: asks::Asks,
     finds: finds::Finds,
     drags: drag::Drags,
     /// The last look of the pointer that the page wanted.
@@ -511,6 +513,7 @@ impl Far {
             hovered: None,
             list: None,
             screens: screen::Screens::default(),
+            asks: asks::Asks::default(),
             finds: finds::Finds::default(),
             drags: drag::Drags::default(),
             hover: None,
@@ -840,7 +843,7 @@ impl Far {
             charset: whole.charset,
             headers: whole.headers,
             sandbox,
-            fullscreen: frame.around.lets(),
+            lent: frame.around.lent(),
             referrer,
             me,
             depth: u8::try_from(frame.depth).unwrap_or(u8::MAX),
@@ -867,6 +870,7 @@ impl Far {
     /// Does what there is to do, and hears the processes of the frames.
     fn step(&mut self) {
         self.follow_screen();
+        self.follow_asks();
         self.arrive();
         while let Ok((number, process)) = self.started.1.try_recv() {
             match process {
@@ -1163,6 +1167,7 @@ impl Far {
         match tell {
             // Only with the button down that went down in it.
             Tell::Drag(start) => return self.drag_begins(Some(number)).then(|| Update::Drag(Box::new(start))),
+            Tell::Permission { number: asked, what, title, body } => return self.wish(number, documents, asked, hand::asked(what, title, body)),
             Tell::DragTold { effect, dropped } => return self.drag_told(Some(number), dropped).then_some(Update::DragTold { effect, dropped }),
             _ => {}
         }

@@ -12,11 +12,16 @@ use lean_style::ComputedStyle;
 use super::hit::Selection;
 use super::{Engine, PageSession};
 
+/// A text field and the characters that are selected in it.
+type Field = (NodeId, (usize, usize));
+
 /// What is known about the selection in one version of the page.
 #[derive(Default)]
 pub(super) struct Marks {
     /// The selection as it was set, whether or not there is such a place.
     of: Option<Selection>,
+    /// The same in the edited field, by its characters, if nothing of the page is selected.
+    pub field: Option<Field>,
     /// The version of the page.
     at: u64,
     /// Where it is, in page coordinates.
@@ -40,18 +45,28 @@ impl PageSession<'_> {
     pub(super) fn has_other_selection(&self) -> bool {
         let m = &self.input.marks;
         // Without rules there is nothing to paint.
-        m.of != self.selected() && (m.of.is_none() || m.has_rules)
+        (m.of, m.field) != (self.selected(), self.selected_field()) && (m.of.is_none() && m.field.is_none() || m.has_rules)
+    }
+
+    fn selected_field(&self) -> Option<Field> {
+        let (node, text, range) = self.edited_part().filter(|_| self.selected().is_none())?;
+        let count = |at: usize| text.get(..at).map_or(0, |t| t.chars().count());
+        Some((node, (count(range.start), count(range.end))))
     }
 
     /// Finds out where the selection is and has it painted if it has a style.
     /// Returns whether the page looks different.
     pub(super) fn follow_selection(&mut self) -> bool {
-        let (of, at) = (self.selected(), self.generation());
-        if (self.input.marks.of, self.input.marks.at) == (of, at) || of.is_none() && self.input.marks.of.is_none() {
+        let (of, field, at) = (self.selected(), self.selected_field(), self.generation());
+        let m = &self.input.marks;
+        if (m.of, m.field, m.at) == (of, field, at) || of.is_none() && m.of.is_none() && field.is_none() && m.field.is_none() {
             return false;
         }
         let mut old = std::mem::take(&mut self.input.marks);
-        let mut new = Marks { of, at, ..Marks::default() };
+        let mut new = Marks { of, field, at, ..Marks::default() };
+        if let Some(field) = field {
+            return self.follow_field(old, new, field);
+        }
         // The document may have lost the text.
         let selection = self.selection();
         let live = matches!(self.engine, Engine::Live(_));
@@ -98,6 +113,43 @@ impl PageSession<'_> {
             new.plain = plain;
         }
         (new.all, new.styles, new.has_rules) = (all, known, has_rules);
+        if differs {
+            v.repainted();
+            new.at = v.generation;
+        }
+        self.input.marks = new;
+        differs
+    }
+
+    /// The same for what is selected in a text field, which looks as `::selection` of the field
+    /// says.
+    fn follow_field(&mut self, old: Marks, mut new: Marks, (node, part): Field) -> bool {
+        let live = matches!(self.engine, Engine::Live(_));
+        // In the same version there are no other rules.
+        let same = old.field.is_some() && old.at == new.at;
+        new.has_rules = !same || old.has_rules;
+        new.styles = if same { old.styles } else { HashMap::new() };
+        let services = &mut *self.services.borrow_mut();
+        let v = &mut *self.view.borrow_mut();
+        let (cx, states, styles) = (&v.cx, &v.states, &v.styles);
+        if let Some(styles) = styles.as_ref().filter(|_| new.has_rules && !new.styles.contains_key(&node)) {
+            let found = self.engine.view(|doc, view| {
+                if live && services.refresh_sheets(cx, doc) {
+                    services.follow_scopes(cx, doc, view, None);
+                }
+                let defined = |n| view.is_some_and(|v| v.is_defined(n));
+                let sheets = services.sheets(&defined);
+                styles.selections(doc, &sheets.dress(cx, Some(states)), sheets.document, &[node])
+            });
+            new.has_rules = !found.is_empty();
+            new.styles.insert(node, found.into_iter().next().flatten());
+        }
+        let style = new.styles.get(&node).cloned().flatten();
+        let differs = v.layout.as_mut().is_some_and(|layout| {
+            let chosen = style.and_then(|s| layout.choose_in_field(node, part, &s, v.index.get_mut()));
+            new.is_styled = chosen.is_some();
+            chosen.unwrap_or_else(|| old.is_styled && layout.choose_nothing())
+        });
         if differs {
             v.repainted();
             new.at = v.generation;

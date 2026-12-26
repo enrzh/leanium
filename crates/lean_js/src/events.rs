@@ -1739,14 +1739,15 @@ fn fullscreen(scope: Scope, args: Args, mut rv: Ret) {
 /// it; `(1, number)`: asks for the clipboard, `(2, number)` for notifications, both after
 /// an activation has been used up; `(3, number, title, body)`: shows one; `(4, number,
 /// text)`: puts that on the clipboard, for as long as an activation lasts; `(5, number)`: keeps
-/// the screen on, until there is an answer or `(6, number)`; `(7, number)`: asks where the user is. Whether there will
-/// be an answer. Only the document of the page may ask, as only that gets answers.
+/// the screen on, until there is an answer or `(6, number)`; `(7, number)`: asks where the user is; `(8, number,
+/// text, bytes)`: does something with files, and what is written goes behind the text. Whether there will
+/// be an answer. A document in a frame may only ask for the screen and the place.
 fn permission(scope: Scope, args: Args, mut rv: Ret) {
     let shared = ffi::shared(scope);
-    if !shared.place.is_main() || shared.inside.is_some() {
+    let what = args.get(0).uint32_value(scope).unwrap_or(0);
+    if !shared.place.is_main() && !(5..=7).contains(&what) || shared.inside.is_some() {
         return rv.set_int32(0);
     }
-    let what = args.get(0).uint32_value(scope).unwrap_or(0);
     if what == 0 {
         let now = shared.host.borrow_mut().notifications();
         return rv.set_int32(now as i32);
@@ -1758,6 +1759,15 @@ fn permission(scope: Scope, args: Args, mut rv: Ret) {
         5 => PermissionAsk::StayAwake(true),
         6 => PermissionAsk::StayAwake(false),
         7 => PermissionAsk::Place,
+        8 => {
+            let Some(mut text) = to_text(scope, args.get(2)) else { return };
+            if let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(args.get(3)) {
+                let mut bytes = vec![0; view.byte_length()];
+                view.copy_contents(&mut bytes);
+                text.push_str(&crate::web::base64_of(&bytes));
+            }
+            PermissionAsk::Files(text)
+        }
         4 => {
             let Some(text) = to_text(scope, args.get(2)) else { return };
             PermissionAsk::WriteClipboard(text)

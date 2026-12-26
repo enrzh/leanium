@@ -9,7 +9,7 @@ use lean_dom::{atoms as a, Document, NodeId};
 use lean_js::{ClipArea, ElementLayout, ScrollAlign, ScrollBox, ScrollIntoView};
 use lean_layout::{BoxIndex, LayoutResult};
 use lean_paint::{FontContext, Point, Rect};
-use lean_style::{ComputedStyle, Contain, Display, Overflow, PointerEvents, Position, StyleMap, Visibility};
+use lean_style::{ComputedStyle, Contain, Display, LengthOrAuto, Overflow, PointerEvents, Position, StyleMap, Visibility};
 
 use crate::computed::Used;
 use crate::shadow::around;
@@ -164,7 +164,24 @@ impl Places<'_> {
     pub fn used(&self, node: NodeId) -> Used {
         let size = self.size(node);
         let own = self.layout.element_box(self.fonts, node, &mut self.index.borrow_mut());
-        Used { size, padding: own.map(|b| b.padding), around: size.and_then(|_| self.around(node)) }
+        let around = size.and_then(|_| self.around(node));
+        Used { size, padding: own.map(|b| b.padding), around: around.map(|a| a.0), place: around.and_then(|a| self.place_in(node, a.1)) }
+    }
+
+    /// See [`Used::place`]. `by` is what [`around_in`](Self::around_in) says of that.
+    fn place_in(&self, node: NodeId, by: Option<(NodeId, [f32; 2])>) -> Option<(f32, f32)> {
+        let l = &self.styles.get(node)?.layout;
+        let nowhere = |one: &LengthOrAuto, other: &LengthOrAuto| (one, other) == (&LengthOrAuto::Auto, &LengthOrAuto::Auto);
+        if !matches!(l.position, Position::Absolute | Position::Fixed) || !nowhere(&l.top, &l.bottom) && !nowhere(&l.left, &l.right) {
+            return None;
+        }
+        let index = &mut *self.index.borrow_mut();
+        let own = self.layout.node_rect_with(node, index)?;
+        let (x, y) = match by {
+            Some((outer, [left, top])) => self.layout.node_rect_with(outer, index).map(|r| (r.x + left, r.y + top))?,
+            None => (0.0, 0.0),
+        };
+        Some((own.x - x, own.y - y))
     }
 
     /// The same of its `::before`, or its `::after`.
@@ -173,7 +190,8 @@ impl Places<'_> {
         Used {
             size: own.map(|b| (b.size.width, b.size.height)),
             padding: own.map(|b| b.padding),
-            around: own.and_then(|_| self.around_in(style.layout.position, Some(node))),
+            around: own.and_then(|_| self.around_in(style.layout.position, Some(node))).map(|a| a.0),
+            place: None,
         }
     }
 
@@ -181,12 +199,13 @@ impl Places<'_> {
     /// box that it is in, or for one that is taken out of the flow, all but
     /// the borders of the one that it is positioned in. `None` in a grid, where
     /// it is an area that only layout knows, and in a table.
-    fn around(&self, node: NodeId) -> Option<(f32, f32)> {
+    fn around(&self, node: NodeId) -> Option<((f32, f32), Option<(NodeId, [f32; 2])>)> {
         self.around_in(self.styles.get(node)?.layout.position, self.doc.flat_parent_element(node))
     }
 
-    /// The same for one with this `position` in the element `next`.
-    fn around_in(&self, position: Position, mut next: Option<NodeId>) -> Option<(f32, f32)> {
+    /// The same for one with this `position` in the element `next`. Also which element that is,
+    /// with its borders on the left and at the top, unless it is the window.
+    fn around_in(&self, position: Position, mut next: Option<NodeId>) -> Option<((f32, f32), Option<(NodeId, [f32; 2])>)> {
         let view = self.layout.viewport();
         let (fixed, out) = (position == Position::Fixed, matches!(position, Position::Absolute | Position::Fixed));
         while let Some(n) = next {
@@ -208,9 +227,10 @@ impl Places<'_> {
             }
             let b = self.layout.element_box(self.fonts, n, &mut self.index.borrow_mut())?;
             let edge = |i: usize| b.border[i] + if out { 0.0 } else { b.padding[i] };
-            return Some(((b.size.width - edge(1) - edge(3)).max(0.0), (b.size.height - edge(0) - edge(2)).max(0.0)));
+            let size = ((b.size.width - edge(1) - edge(3)).max(0.0), (b.size.height - edge(0) - edge(2)).max(0.0));
+            return Some((size, Some((n, [b.border[3], b.border[0]]))));
         }
-        Some((view.width, view.height))
+        Some(((view.width, view.height), None))
     }
 
     /// See [`JsHost::element_layout`](lean_js::JsHost::element_layout).
@@ -229,7 +249,7 @@ impl Places<'_> {
     }
 
     /// Whether the window has taken the `overflow` of an element.
-    fn gives_overflow_away(&self, node: NodeId) -> bool {
+    pub fn gives_overflow_away(&self, node: NodeId) -> bool {
         let root = self.doc.document_element();
         let shows = |s: &ComputedStyle| [s.layout.overflow_x, s.layout.overflow_y] == [Overflow::Visible; 2];
         root == Some(node)

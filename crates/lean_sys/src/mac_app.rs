@@ -264,6 +264,8 @@ const MENUS: [(&str, &[Item]); 5] = [
     (
         "Edit",
         &[
+            ("Undo", 'z', false),
+            ("Redo", 'z', true),
             ("Cut", 'x', false),
             ("Copy", 'c', false),
             ("Paste", 'v', false),

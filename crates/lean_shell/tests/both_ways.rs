@@ -182,6 +182,49 @@ fn selected_text_is_painted_as_the_page_says() {
     }
 }
 
+/// The same in fields, where the rule is that of the field.
+#[test]
+fn what_is_selected_in_a_field_is_painted_as_the_page_says() {
+    for (style, styled) in [("", false), ("input::selection,textarea::selection{background:lime;color:red}", true), ("p::selection{color:red}", false)] {
+        with(&format!("<style>{style}</style><input id=one value='one two'><textarea id=two>one\ntwo</textarea>"), |p| {
+            let red = |p: &mut Page| {
+                let area = lean_paint::Rect::new(0.0, 0.0, 600.0, 400.0);
+                let list = p.s.paint(|l, fonts, _| l.display_list(fonts, area)).unwrap();
+                list.text_runs().iter().filter(|r| (r.color.r, r.color.g) == (255, 0)).count()
+            };
+            for id in ["one", "two"] {
+                p.eval(&format!("{id}.focus(); {id}.setSelectionRange(1, 6); 0"));
+                assert_eq!(p.s.overlay().selection.is_empty(), styled, "{style} {id}");
+                assert_eq!(red(p) > 0, styled, "{style} {id}");
+                assert!(!p.s.is_dirty());
+                p.eval(&format!("{id}.setSelectionRange(2, 2); 0"));
+                assert!(p.s.overlay().selection.is_empty() && red(p) == 0, "{style} {id}");
+            }
+        });
+    }
+}
+
+/// Editors put their marks around words with `execCommand`, so that the user can take that back.
+#[test]
+fn what_a_command_does_in_a_field_can_be_taken_back() {
+    with("<textarea id=one></textarea><script>const seen = []; document.addEventListener('input', (e) => seen.push(e.inputType));</script>", |p| {
+        p.eval("one.focus(); 0");
+        "word".chars().for_each(|c| p.key(Key::Text(c.into()), false));
+        assert_eq!(p.eval("one.setSelectionRange(0, 4); document.execCommand('insertText', false, '**word**') + one.value"), "true**word**");
+        assert_eq!(p.eval("document.queryCommandEnabled('undo') + '|' + document.execCommand('undo')"), "true|true");
+        assert_eq!(p.eval("one.value + '|' + seen.at(-1)"), "word|historyUndo");
+        p.eval("document.execCommand('redo'); 0");
+        assert_eq!(p.eval("one.value"), "**word**");
+        let mods = Mods { meta: cfg!(target_os = "macos"), ctrl: !cfg!(target_os = "macos"), ..Mods::default() };
+        for left in ["word", ""] {
+            p.send(Command::Key { key: Key::Text("z".into()), mods, down: true, paste: None });
+            assert_eq!(p.eval("one.value"), left);
+        }
+        p.eval("one.value = 'other'; one.readOnly = true; 0");
+        assert_eq!(p.eval("document.execCommand('undo') + one.value"), "falseother");
+    });
+}
+
 #[test]
 fn typing_in_a_field_can_be_taken_back() {
     let html = "<input id=one><textarea id=two></textarea><input id=fixed value=a><script>const seen = [];

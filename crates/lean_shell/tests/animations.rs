@@ -147,6 +147,54 @@ fn an_animation_goes_its_way_and_tells() {
 }
 
 #[test]
+fn animations_go_along_with_the_page() {
+    let html = "<style>@keyframes grow{from{width:0}to{width:400px}} @keyframes in{from{height:0}to{height:100px}}
+        #bar{position:fixed;top:0;height:10px;background:red;animation:grow linear;animation-timeline:scroll()}
+        #box{margin-top:700px;width:50px;background:blue;height:100px}
+        #box div{animation:in linear both;animation-timeline:view();animation-range:entry;position:absolute}
+        #end{height:900px}</style><div id=bar></div><div id=box><div id=in></div></div><div id=end></div>";
+    with(html, |p| {
+        // 1700 px in a window of 300.
+        p.rests();
+        assert_eq!(p.eval("[bar.offsetWidth, document.documentElement.scrollHeight, CSS.supports('animation-timeline','view()')].join()"), "0,1700,true");
+        p.eval("scrollTo(0, 350)");
+        p.run(60);
+        assert_eq!(p.eval("bar.offsetWidth"), "100");
+        assert_eq!(p.pixel(90, 5), [255, 0, 0]);
+        assert_eq!(p.pixel(110, 5), [255, 255, 255]);
+        p.rests();
+        // At the very end it is still there.
+        p.eval("scrollTo(0, 5000)");
+        p.run(60);
+        assert_eq!(p.eval("bar.offsetWidth+','+document.getElementById('in').offsetHeight"), "400,100");
+        p.rests();
+        p.eval("bar.style.animationTimeline = 'none'");
+        p.run(60);
+        assert_eq!(p.eval("bar.offsetWidth"), "0");
+        p.rests();
+    });
+}
+
+#[test]
+fn animations_go_along_with_a_box_and_with_what_passes_it() {
+    let html = "<style>@keyframes go{from{width:0}to{width:100px}} .m{height:5px;animation:go linear both}
+        #s{width:100px;height:100px;overflow:auto;scroll-timeline:--s;timeline-scope:--v} #p{height:200px}
+        #v{height:50px;view-timeline:--v} #q{height:150px} #a,#b{animation-timeline:--s} #b{animation-range:50% 100%}
+        #c{animation-timeline:--v;animation-range:contain} body{timeline-scope:--s}</style>
+        <div id=s><div class=m id=b></div><div class=m id=c></div><div id=p></div><div id=v></div><div id=q></div></div><div class=m id=a></div>";
+    with(html, |p| {
+        // 410 px in 100. `v` begins at 210: all of it is seen from 160 to 210.
+        p.eval("const all = () => [a, b, c].map((e) => Math.round(e.offsetWidth)).join()");
+        for (to, want) in [("0", "0,0,0"), ("155", "50,0,0"), ("185", "60,19,50"), ("310", "100,100,100"), ("0", "0,0,0")] {
+            p.eval(&format!("s.scrollTop = {to}"));
+            p.run(60);
+            assert_eq!(p.eval("all()"), want, "{to}");
+            p.rests();
+        }
+    });
+}
+
+#[test]
 fn a_transition_begins_when_script_looks() {
     let html = format!(
         "{LOG}<style>#a{{height:50px;width:50px;background:red;opacity:1;transition:opacity .2s linear}}</style><div id=a></div><script>

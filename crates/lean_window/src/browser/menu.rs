@@ -45,6 +45,8 @@ enum Deed {
     Respell(String),
     /// What a shortcut with this letter does in the page.
     Letter(&'static str),
+    /// Takes the last change of a field back, or makes it again.
+    Turn(bool),
     Back,
     Forward,
     Reload,
@@ -134,6 +136,8 @@ fn entries(what: Menu, ways: (bool, bool), guesses: Vec<String>) -> Vec<Entry> {
         for guess in guesses.into_iter().filter(|_| changes) {
             add(&brief(&guess), true, Deed::Respell(guess.clone()));
         }
+        add("Undo", changes, Deed::Turn(false));
+        add("Redo", changes, Deed::Turn(true));
         add("Cut", changes && !selected.is_empty(), Deed::Letter("x"));
         add("Copy", !selected.is_empty(), Deed::Letter("c"));
         add("Paste", changes, Deed::Letter("v"));
@@ -384,6 +388,12 @@ impl Browser {
                 self.page_key(&key, mods, now);
                 self.key_up(&key, mods);
             }
+            Deed::Turn(redo) => {
+                let mac = cfg!(target_os = "macos");
+                let (key, mods) = (Key::Text("z".into()), Mods { meta: mac, ctrl: !mac, shift: redo, ..Mods::default() });
+                self.page_key(&key, mods, now);
+                self.key_up(&key, mods);
+            }
             Deed::Back => self.traverse(-1, now),
             Deed::Forward => self.traverse(1, now),
             Deed::Reload => self.reload(false, now),
@@ -443,9 +453,9 @@ mod tests {
         assert_eq!(labels(Menu { image, ..Menu::default() }), ["Open Image in New Tab", "Copy Image", "Copy Image Address", "Save Image"]);
         let selected = "two\n words ".to_owned();
         assert_eq!(labels(Menu { selected: selected.clone(), ..Menu::default() }), ["Copy", "Search for \u{201c}two words\u{201d}"]);
-        assert_eq!(labels(Menu { field: Some(true), ..Menu::default() }), ["word", "(Cut)", "(Copy)", "Paste", "Select All"]);
+        assert_eq!(labels(Menu { field: Some(true), ..Menu::default() }), ["word", "Undo", "Redo", "(Cut)", "(Copy)", "Paste", "Select All"]);
         let all = labels(Menu { selected, field: Some(false), ..Menu::default() });
-        assert_eq!(all[..4], ["(Cut)", "Copy", "(Paste)", "Select All"]);
+        assert_eq!(all[..6], ["(Undo)", "(Redo)", "(Cut)", "Copy", "(Paste)", "Select All"]);
     }
 
     #[test]

@@ -544,7 +544,6 @@ fn is_shape(text: &str) -> bool {
 /// Properties that scripts can read and animate, but that nobody lays out or
 /// paints yet. A page that asks first gets to know, so that it can do without.
 const AWAITED: &[&str] = &[
-    "animation-range",
     "corner-shape",
     "font-palette",
     "font-size-adjust",

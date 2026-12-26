@@ -1664,6 +1664,14 @@ pub trait JsHost {
         false
     }
 
+    /// Script has changed the text field with the focus by `document.execCommand`, or wants its
+    /// last change taken back. Returns whether the host sees to that; what is taken back is
+    /// another value of the field later.
+    fn field_edited(&mut self, field: NodeId, edit: FieldEdit) -> bool {
+        let _ = (field, edit);
+        false
+    }
+
     /// Milliseconds on a monotonic clock. All times of the page derive from it:
     /// timers, `performance.now()`, the time stamps of events and the argument
     /// of animation frame callbacks. So a host can supply virtual time, which
@@ -1771,6 +1779,18 @@ pub enum LinkSheet {
     },
 }
 
+/// What `document.execCommand` has done in a text field, or is to do there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FieldEdit {
+    /// `new` has taken the place of `old`, so many bytes of UTF-8 from the start. `kind` is the
+    /// `inputType`.
+    Changed { kind: String, at: usize, old: String, new: String },
+    /// The last change is to be taken back.
+    Undo,
+    /// The last one that was taken back is to be made again.
+    Redo,
+}
+
 /// What a page wants that needs a word of the user.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PermissionAsk {
@@ -1786,6 +1806,10 @@ pub enum PermissionAsk {
     /// its accuracy, heading, speed and time in milliseconds, with a space between them and `-`
     /// for what is not known. It is empty if nothing is.
     Place,
+    /// Something about files and folders that the user has chosen, or is to choose now: the words of
+    /// `prelude_handles.js`, one on each line. The answer begins with `+`, or with `-` and the name
+    /// of an error.
+    Files(String),
     /// To show notifications. The answer is `granted`, `denied`, or `default` if the user
     /// has not decided.
     Notifications,
@@ -1801,7 +1825,12 @@ pub enum PermissionAsk {
 impl PermissionAsk {
     /// Whether it may be asked for although the user has not just done something.
     pub fn is_free(&self) -> bool {
-        matches!(self, PermissionAsk::Notify { .. } | PermissionAsk::StayAwake(_) | PermissionAsk::Place)
+        match self {
+            PermissionAsk::Notify { .. } | PermissionAsk::StayAwake(_) | PermissionAsk::Place => true,
+            // Only the dialogs need a click.
+            PermissionAsk::Files(text) => !matches!(text.split('\n').next(), Some("open" | "save" | "folder")),
+            _ => false,
+        }
     }
 }
 

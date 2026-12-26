@@ -103,7 +103,7 @@ fn text_is_put_on_the_clipboard_after_a_click() {
 }
 
 #[test]
-fn a_frame_asks_for_nothing() {
+fn a_frame_asks_for_the_screen_and_the_place_alone() {
     let (mut js, host) = runtime(Permission::Granted);
     let doc = lean_dom::parse_html(b"<p>x", None);
     let init = FrameInit::new(Box::new(host.clone()), doc, "https://example.com/inner");
@@ -118,6 +118,17 @@ fn a_frame_asks_for_nothing() {
     js.run_until_idle(Duration::from_millis(50));
     js.in_frame(id, |js| check(js, &[("said.sort().join()", "NotAllowedError,error"), ("Notification.permission", "denied")])).unwrap();
     assert!(host.1.borrow().is_empty());
+    js.in_frame(id, |js| {
+        js.eval("said = []; navigator.wakeLock.request().then((l) => said.push(l.type));
+            navigator.geolocation.getCurrentPosition((p) => said.push(p.coords.latitude))", "t.js").unwrap();
+    })
+    .unwrap();
+    js.run_until_idle(Duration::from_millis(50));
+    let asked = std::mem::take(&mut *host.1.borrow_mut());
+    let [(_, PermissionAsk::StayAwake(true)), (place, PermissionAsk::Place)] = asked[..] else { panic!("{asked:?}") };
+    js.in_frame(id, |js| js.permission_answered(place, Some("1.5 -2.5 10 - - - - 1000"))).unwrap();
+    js.run_until_idle(Duration::from_millis(50));
+    js.in_frame(id, |js| check(js, &[("said.join()", "screen,1.5")])).unwrap();
 }
 
 #[test]

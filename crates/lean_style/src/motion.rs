@@ -168,7 +168,7 @@ pub(crate) fn nth<T: Clone>(list: &List<T>, i: usize, initial: T) -> T {
     }
 }
 
-fn list<T>(input: &mut Parser, one: impl FnMut(&mut Parser) -> Res<T>) -> Res<List<T>> {
+pub(crate) fn list<T>(input: &mut Parser, one: impl FnMut(&mut Parser) -> Res<T>) -> Res<List<T>> {
     let v = input.parse_comma_separated(one)?;
     match v.len() <= MAX_ITEMS {
         true => Ok(v.into()),
@@ -303,7 +303,7 @@ pub(crate) fn transition_property(i: &mut Parser, _: &Cx) -> Res<List<Transition
     })
 }
 
-fn set<T>(to: &mut Option<T>, i: &mut Parser, f: impl FnMut(&mut Parser) -> Res<T>) -> bool {
+pub(crate) fn set<T>(to: &mut Option<T>, i: &mut Parser, f: impl FnMut(&mut Parser) -> Res<T>) -> bool {
     if to.is_none() {
         *to = i.try_parse(f).ok();
         return to.is_some();
@@ -373,6 +373,7 @@ pub(crate) fn animation(input: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Re
         Value::AnimationFillMode(part!(fill, AnimationFill::None)),
         Value::AnimationPlayState(part!(state, AnimationPlayState::Running)),
         Value::AnimationComposition(List::EMPTY),
+        Value::AnimationTimeline(List::EMPTY),
         Value::AnimationRangeStart(List::EMPTY),
         Value::AnimationRangeEnd(List::EMPTY),
     ]);

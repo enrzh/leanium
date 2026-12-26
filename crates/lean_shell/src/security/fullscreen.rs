@@ -1,4 +1,6 @@
-//! Which documents may fill the screen (Permissions Policy, `fullscreen`).
+//! Which documents may fill the screen (Permissions Policy, `fullscreen`), keep it on
+//! (`screen-wake-lock`) and ask where the user is (`geolocation`). The rules are the same,
+//! but `allowfullscreen` is for the first alone.
 //!
 //! * A page may, unless its own `Permissions-Policy` forbids it.
 //! * A document in a frame may if the one around it may, if the header of that
@@ -16,12 +18,14 @@
 //! Origins are the real ones, after sandboxes: an opaque one is the same as no
 //! other, and only `*` lets it in. What cannot be understood lets nobody in.
 
-use lean_ipc::frame_want::{Lets, MAX_LET};
+use lean_ipc::frame_want::{Lent, Lets, MAX_LET};
 use lean_style::Url;
 
 use super::origin::Origin;
 
-const FEATURE: &str = "fullscreen";
+const FULLSCREEN: &str = "fullscreen";
+const WAKES: &str = "screen-wake-lock";
+const PLACES: &str = "geolocation";
 
 /// Origins that something is for.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -48,7 +52,48 @@ impl List {
 
 /// What a document may do itself, and hand on.
 #[derive(Clone, Debug)]
-pub(super) struct Fullscreen {
+pub(super) struct Rights {
+    pub fullscreen: Right,
+    pub wakes: Right,
+    pub places: Right,
+}
+
+impl Rights {
+    /// For a document of this origin with these headers.
+    pub fn new(own: &Origin, headers: &[(String, String)]) -> Rights {
+        let right = |feature| Right::new(feature, own, headers);
+        Rights { fullscreen: right(FULLSCREEN), wakes: right(WAKES), places: right(PLACES) }
+    }
+
+    /// See [`Right::enclose`].
+    pub fn enclose(&mut self, own: &Origin, (around, origin): (&Rights, &Origin), frame: &Grants) {
+        self.fullscreen.enclose(own, (&around.fullscreen, origin), &frame.fullscreen);
+        self.wakes.enclose(own, (&around.wakes, origin), &frame.wakes);
+        self.places.enclose(own, (&around.places, origin), &frame.places);
+    }
+
+    /// Allows what these allow, and nothing else.
+    pub fn allow_as(&mut self, other: &Rights) {
+        self.fullscreen.allowed = other.fullscreen.allowed;
+        self.wakes.allowed = other.wakes.allowed;
+        self.places.allowed = other.places.allowed;
+    }
+
+    /// What is left of what a frame in the document lets others do: nothing that the document may
+    /// not itself.
+    pub fn hand_on(&self, lent: Lent) -> Lent {
+        let if_own = |right: &Right, lets: Lets| if right.allowed { lets } else { Lets::default() };
+        Lent {
+            fullscreen: if_own(&self.fullscreen, lent.fullscreen),
+            wakes: if_own(&self.wakes, lent.wakes),
+            places: if_own(&self.places, lent.places),
+        }
+    }
+}
+
+/// The same for one thing.
+#[derive(Clone, Debug)]
+pub(super) struct Right {
     /// It may.
     pub allowed: bool,
     /// Its header. All of them have to agree. A document that is in the page
@@ -56,11 +101,10 @@ pub(super) struct Fullscreen {
     lists: Vec<List>,
 }
 
-impl Fullscreen {
-    /// For a document of this origin with these headers.
-    pub fn new(own: &Origin, headers: &[(String, String)]) -> Fullscreen {
-        let lists = header_lists(FEATURE, own, headers);
-        Fullscreen { allowed: lists.iter().all(|l| l.has(own)), lists }
+impl Right {
+    fn new(feature: &str, own: &Origin, headers: &[(String, String)]) -> Right {
+        let lists = header_lists(feature, own, headers);
+        Right { allowed: lists.iter().all(|l| l.has(own)), lists }
     }
 
     fn admits(&self, origin: &Origin) -> bool {
@@ -69,7 +113,7 @@ impl Fullscreen {
 
     /// Takes it from a document of the origin `own` in a frame of `by`, unless
     /// all agree.
-    pub fn enclose(&mut self, own: &Origin, by: (&Fullscreen, &Origin), frame: &Grant) {
+    fn enclose(&mut self, own: &Origin, by: (&Right, &Origin), frame: &Grant) {
         let (around, origin) = by;
         let let_in = match frame {
             Grant::Same => !own.is_opaque() && own == origin,
@@ -141,9 +185,42 @@ fn split(text: &str, at: char) -> Vec<&str> {
     parts
 }
 
-/// What an `<iframe>` says about it.
+/// What an `<iframe>` says about all of it.
 #[derive(Clone, Debug, Default)]
-pub(crate) enum Grant {
+pub(crate) struct Grants {
+    fullscreen: Grant,
+    wakes: Grant,
+    places: Grant,
+}
+
+impl Grants {
+    /// Reads the attributes, see [`Grant::new`].
+    pub fn new(allow: Option<&str>, allowfullscreen: bool, own: &Origin, src: impl Fn() -> Option<Origin>) -> Grants {
+        let grant = |feature, legacy| Grant::new(feature, allow, legacy, own, &src);
+        Grants { fullscreen: grant(FULLSCREEN, allowfullscreen), wakes: grant(WAKES, false), places: grant(PLACES, false) }
+    }
+
+    /// Everything for everybody.
+    pub fn open() -> Grants {
+        let all = || Grant::Lists(vec![List { all: true, origins: Vec::new() }]);
+        Grants { fullscreen: all(), wakes: all(), places: all() }
+    }
+
+    /// See [`Grant::lets`].
+    pub fn lent(&self, own: &Origin) -> Lent {
+        Lent { fullscreen: self.fullscreen.lets(own), wakes: self.wakes.lets(own), places: self.places.lets(own) }
+    }
+}
+
+impl From<&Lent> for Grants {
+    fn from(lent: &Lent) -> Grants {
+        Grants { fullscreen: Grant::from(&lent.fullscreen), wakes: Grant::from(&lent.wakes), places: Grant::from(&lent.places) }
+    }
+}
+
+/// What it says about one thing.
+#[derive(Clone, Debug, Default)]
+enum Grant {
     /// Nothing, so it is for the origin of the document around alone.
     #[default]
     Same,
@@ -155,10 +232,10 @@ impl Grant {
     /// Reads the attributes. `own` is the origin of the document with the
     /// frame, `src` that of what the frame is meant to show: a redirect
     /// elsewhere does not take the permission along.
-    pub fn new(allow: Option<&str>, allowfullscreen: bool, own: &Origin, src: impl Fn() -> Option<Origin>) -> Grant {
+    fn new(feature: &str, allow: Option<&str>, legacy: bool, own: &Origin, src: impl Fn() -> Option<Origin>) -> Grant {
         let list = |directive: &str| {
             let mut words = directive.split_ascii_whitespace();
-            if !words.next()?.eq_ignore_ascii_case(FEATURE) {
+            if !words.next()?.eq_ignore_ascii_case(feature) {
                 return None;
             }
             let words: Vec<&str> = words.collect();
@@ -180,7 +257,7 @@ impl Grant {
         let lists: Vec<List> = allow.unwrap_or("").split(';').filter_map(list).collect();
         match lists.is_empty() {
             false => Grant::Lists(lists),
-            true if allowfullscreen => Grant::Lists(vec![List { all: true, origins: Vec::new() }]),
+            true if legacy => Grant::Lists(vec![List { all: true, origins: Vec::new() }]),
             // Only for a frame that is meant to show this origin, not for one
             // that somebody has led here.
             true if src().as_ref() == Some(own) => Grant::Same,
@@ -190,7 +267,7 @@ impl Grant {
 
     /// The same for another process: one list of those that all agree on. `own` is the
     /// origin of the document with the frame.
-    pub fn lets(&self, own: &Origin) -> Lets {
+    fn lets(&self, own: &Origin) -> Lets {
         let origins = |all: &[Origin]| all.iter().filter(|o| !o.is_opaque()).map(Origin::to_string).take(MAX_LET).collect();
         match self {
             Grant::Same => Lets { all: false, origins: origins(std::slice::from_ref(own)) },
@@ -287,9 +364,9 @@ mod tests {
     #[test]
     fn it_is_the_same_in_another_process() {
         let a = Origin::of(&url("https://a.test/"));
-        let there = |allow: Option<&str>, legacy, src: &str| Grant::from(&Grant::new(allow, legacy, &a, || Some(Origin::of(&url(src)))).lets(&a));
-        let may = |grant: &Grant, to: &str| {
-            let e = Embedding::new(&page("https://a.test/", ""), None).with_grant(grant.clone());
+        let there = |allow: Option<&str>, legacy, src: &str| Grants::from(&Grants::new(allow, legacy, &a, || Some(Origin::of(&url(src)))).lent(&a));
+        let may = |grants: &Grants, to: &str| {
+            let e = Embedding::new(&page("https://a.test/", ""), None).with_grants(grants.clone());
             e.document(&url(to), &[], None).allows_fullscreen()
         };
         let b = there(Some("fullscreen"), false, "https://b.test:8443/x");
@@ -302,8 +379,31 @@ mod tests {
         assert!(may(&same, "https://a.test/") && !may(&same, "https://b.test/"));
         let agreed = there(Some("fullscreen https://b.test https://c.test; fullscreen *; fullscreen https://c.test"), true, "https://b.test/");
         assert!(may(&agreed, "https://c.test/") && !may(&agreed, "https://b.test/"));
-        let wild = Grant::from(&Lets { all: false, origins: vec!["*".into(), "https://b.test/x".into(), "null".into(), String::new()] });
+        let wild = Lets { all: false, origins: vec!["*".into(), "https://b.test/x".into(), "null".into(), String::new()] };
+        let wild = Grants::from(&Lent { fullscreen: wild, ..Lent::default() });
         assert!(!may(&wild, "https://b.test/") && !may(&wild, "data:text/html,x"));
+    }
+
+    #[test]
+    fn each_thing_is_let_by_its_own_name() {
+        use lean_js::PermissionAsk::{Notifications, Place, StayAwake};
+        let a = page("https://a.test/", "");
+        let may = |by: &PageSecurity, to: &str, allow| {
+            let there = framed(by, to, allow, true, None);
+            (there.asks_as(&StayAwake(true)).is_some(), there.asks_as(&Place).is_some())
+        };
+        let b = "https://b.test/";
+        assert_eq!(may(&a, "https://a.test/x", None), (true, true), "the same origin");
+        assert_eq!(may(&a, b, None), (false, false), "allowfullscreen is for something else");
+        assert_eq!(may(&a, b, Some("geolocation")), (false, true));
+        assert_eq!(may(&a, b, Some("screen-wake-lock *; geolocation 'none'")), (true, false));
+        assert_eq!(may(&a, "data:text/html,x", Some("screen-wake-lock *; geolocation *")), (false, false), "nobody can be named");
+        assert_eq!(may(&page("https://a.test/", "geolocation=(self)"), b, Some("geolocation; screen-wake-lock")), (true, false));
+        let over = Grants::new(Some("geolocation"), false, &Origin::of(&url("https://a.test/")), || Some(Origin::of(&url(b))));
+        let lent = over.lent(&Origin::of(&url("https://a.test/")));
+        assert_eq!((lent.places.origins.len(), lent.wakes.origins.len()), (1, 0));
+        assert_eq!(page("https://a.test/", "geolocation=()").rights.hand_on(lent), Lent::default());
+        assert!(a.asks_as(&Notifications).is_some());
     }
 
     #[test]

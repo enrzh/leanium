@@ -15,7 +15,7 @@ use lean_style::{Appearance, ComputedStyle, Cursor, Direction, Display, ElementS
 
 use super::clicked::Clicked;
 use super::edit::{from_utf16, to_utf16};
-use super::files::PickedFile;
+use super::files::{PickedFile, FOR_HANDLE};
 use super::forms::{self, Submission, TextKind};
 use super::hit::{Gesture, Selection, GESTURE};
 use super::order::{tab_order, Rules};
@@ -129,6 +129,8 @@ pub(super) struct Edit {
 /// The state of pointer and keyboard.
 #[derive(Default)]
 pub(super) struct Input {
+    /// What frames wait for.
+    pub(super) asks: super::asks::Asks,
     pub focus: Option<NodeId>,
     /// Where the user leads it right now. If it goes elsewhere, that is script.
     pub(super) wanted: Option<NodeId>,
@@ -1113,13 +1115,19 @@ impl PageSession<'_> {
             return;
         }
         let ask = ASKS.fetch_add(1, Ordering::Relaxed);
-        let multiple = self.engine.doc(|d| d.attr_by_name(control, "multiple").is_some());
+        let (multiple, folder) = self.engine.doc(|d| {
+            let has = |name| d.attr_by_name(control, name).is_some();
+            (has("multiple"), has("webkitdirectory"))
+        });
         self.input.choosing = Some((ask, control));
-        self.updates.push(Update::Files { ask, multiple });
+        self.updates.push(Update::Files { ask, multiple: multiple || folder, folder });
     }
 
     /// Notes what the user has chosen, if this document has asked for it.
     pub(super) fn take_files(&mut self, ask: u64, mut files: Vec<PickedFile>) {
+        if ask & FOR_HANDLE != 0 {
+            return self.take_handled(ask, files.pop());
+        }
         if let Some((_, frame)) = self.input.files_frame.take_if(|f| f.0 == ask) {
             self.order(frame, Order::Command(Command::Handed { ask, files }));
             return;
@@ -1127,7 +1135,8 @@ impl PageSession<'_> {
         let Some((_, control)) = self.input.choosing.take_if(|c| c.0 == ask) else { return };
         let (is_file, multiple) = self.engine.doc(|d| {
             let is_file = connected(d, control) && forms::input_type(d, control).as_deref() == Some("file");
-            (is_file, is_file && d.attr_by_name(control, "multiple").is_some())
+            let many = |name| d.attr_by_name(control, name).is_some();
+            (is_file, is_file && (many("multiple") || many("webkitdirectory")))
         });
         // Nothing chosen leaves things as they are.
         if !is_file || files.is_empty() {
@@ -1145,6 +1154,18 @@ impl PageSession<'_> {
         self.fire_plain(control, "input", true);
         self.fire_plain(control, "change", true);
         self.judge(&[control]);
+    }
+
+    /// The file that script wants to read by its handle.
+    fn take_handled(&mut self, ask: u64, file: Option<PickedFile>) {
+        let Ok(number) = u32::try_from(ask & !FOR_HANDLE) else { return };
+        let told = file.filter(|f| f.stamp.is_some()).and_then(|file| {
+            let services = &mut *self.services.borrow_mut();
+            let lent = &mut services.frames.desk.borrow_mut().lent;
+            services.files.offer_once(lent, self.security.origin(), &file)
+        });
+        let answer = told.map_or("-NotFoundError".to_owned(), |f| format!("+{} {} {}\n{}", f.id, f.size, f.modified, f.mime));
+        self.stir(|js| js.permission_answered(number, Some(&answer)));
     }
 
     /// Notes the state of a control before it is changed for the first time.
@@ -1637,6 +1658,13 @@ impl PageSession<'_> {
         }
     }
 
+    /// The edited field with its text and what is selected of that, if anything is.
+    pub(super) fn edited_part(&self) -> Option<(NodeId, &str, std::ops::Range<usize>)> {
+        let e = self.input.edit.as_ref()?;
+        let part = e.text.selection();
+        (!part.is_empty()).then(|| (e.node, e.text.text(), part))
+    }
+
     pub(super) fn write_area(&mut self, node: NodeId, value: &str) {
         self.set_value(node, Some(value));
     }
@@ -1785,6 +1813,27 @@ impl PageSession<'_> {
         let edit = self.input.edit.as_mut().filter(|e| done && Some(e.node) == node);
         if let Some(e) = edit {
             e.history.turned(redo);
+        }
+    }
+
+    /// `execCommand` has changed a text field, or wants a change taken back: see
+    /// [`FieldEdit`](lean_js::FieldEdit).
+    pub(super) fn field_by_script(&mut self, node: NodeId, args: &[String]) {
+        let is_edited = self.input.edit.as_ref().is_some_and(|e| e.node == node);
+        match args {
+            [what] if is_edited => self.turn_back(what == "redo"),
+            [kind, at, old, new] => {
+                // Of a password nothing is kept.
+                let kept = self.engine.doc(|d| forms::text_kind(d, node)).is_some_and(|k| k != TextKind::Password);
+                let Some(at) = at.parse().ok().filter(|_| kept) else { return };
+                if let Some(e) = self.input.edit.as_mut().filter(|_| is_edited) {
+                    return e.history.put(kind, at, old, new);
+                }
+                let mut history = self.input.left.take(node);
+                history.put(kind, at, old, new);
+                self.input.left.keep(node, history);
+            }
+            _ => {}
         }
     }
 
@@ -2058,6 +2107,10 @@ impl PageSession<'_> {
                 let x = within(s.x).min((content.right() - 1.0).max(content.x - 1.0));
                 out.caret = Some(Rect::new(x, top, 1.0, bottom - top));
             }
+            return out;
+        }
+        if self.input.marks.is_styled && self.input.marks.field.is_some() {
+            // The page paints it itself, as `input::selection` says.
             return out;
         }
         let (from, to) = (count(sel.start).min(stops.len() - 1), count(sel.end).min(stops.len() - 1));

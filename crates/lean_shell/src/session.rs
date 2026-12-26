@@ -24,6 +24,7 @@
 //! yet. `session/bridge.js` adds them; see there.
 
 mod again;
+mod asks;
 mod clicked;
 mod driver;
 mod edit;
@@ -80,7 +81,7 @@ use lean_style::{Damage, Display, ElementStates, FontFace, StyleChange, StyleCon
 
 pub(crate) use driver::drive;
 pub use edit::{Motion, TextEdit};
-pub use files::PickedFile;
+pub use files::{PickedFile, FOR_HANDLE};
 pub use handed::read_handed_through;
 pub use forms::FormBody;
 pub use freeze::{FormValue, Hold};
@@ -361,7 +362,8 @@ pub enum Command {
     /// An entry of the list in [`Update::Popup`] was chosen, or the list was
     /// closed.
     Choose(Option<usize>),
-    /// The user has chosen files for [`Update::Files`], or none.
+    /// The user has chosen files for [`Update::Files`], or none. With [`FOR_HANDLE`] in the
+    /// number it is the one file that script wants to read by its handle.
     Files {
         /// Its number.
         ask: u64,
@@ -523,6 +525,8 @@ pub enum Update {
         ask: u64,
         /// Whether it may be more than one.
         multiple: bool,
+        /// It is to be a folder. The answer begins with that, and then come the files in it.
+        folder: bool,
     },
     /// A document wants to fill the screen. Each question gets an answer with
     /// [`Command::Fullscreen`]; it is up to the browser to look whether the user
@@ -2430,7 +2434,7 @@ impl<'a> PageSession<'a> {
                 self.compose(text, caret, done, acts);
             }
             Command::Choose(option) => self.choose(option),
-            Command::Files { ask, paths } => self.take_files(ask, paths.into_iter().map(PickedFile::new).collect()),
+            Command::Files { ask, paths } => self.take_files(ask, PickedFile::all_of(paths)),
             Command::Handed { ask, files } => self.take_files(ask, files),
             Command::Fullscreen(answer) => self.answer_screen(answer),
             Command::Scroll(x, y) => self.scrolled(x, y),
@@ -2472,6 +2476,7 @@ impl<'a> PageSession<'a> {
                 let all = self.text();
                 self.updates.push(Update::Contains(all.contains(&text)));
             }
+            Command::Permission { number, answer } if self.answer_frame(number, &answer) => {}
             Command::Permission { number, answer } => {
                 self.stir(|js| js.permission_answered(number, answer.as_deref()));
             }
@@ -2703,6 +2708,11 @@ impl<'a> PageSession<'a> {
             "indeterminate" => {
                 if let Some(n) = node {
                     self.set_mixed(n, arg(0) == "1");
+                }
+            }
+            "field" => {
+                if let Some(field) = node {
+                    self.field_by_script(field, &m.args);
                 }
             }
             "submit" => {
@@ -3137,9 +3147,12 @@ impl<'a> PageSession<'a> {
             return false;
         }
         let started = Instant::now();
-        let new = self.update();
+        let mut new = self.update();
         // The layout has other things above what is seen, or begins elsewhere.
         self.page_moved();
+        if self.follow_layout() {
+            new |= self.update();
+        }
         if self.is_parsing() {
             let now = Instant::now();
             self.pace.next = now + self.pace.gap.max((now - started) * 10).min(PACE.1);

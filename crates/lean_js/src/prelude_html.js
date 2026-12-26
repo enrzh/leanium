@@ -232,8 +232,9 @@
     const same = now?.ids && now.ids.length === ids.length && listEvery(now.ids, (id, i) => id === ids[i]);
     if (!now || (told && !same)) {
       const list = listMap(ids, (id, i) => {
-        const { 1: name, 2: size, 3: type, 4: lastModified } = listSlice(told, i * 5, i * 5 + 5);
-        return new (the('File'))(only, name, { file: [id, 0, size], type, lastModified });
+        const { 1: path, 2: size, 3: type, 4: lastModified } = listSlice(told, i * 5, i * 5 + 5);
+        const end = apply(lastIndexOf, path, ['/']);
+        return new (the('File'))(only, apply(cut, path, [end + 1]), { file: [id, 0, size], type, lastModified, path: end < 0 || begins(path, '/') ? '' : path });
       });
       inputFiles.set(input, now = { ids: told && ids, list: freeze(asList('FileList', list)) });
     }
@@ -564,7 +565,7 @@
       number(p, 'width height');
       lengthOf(p, 'maxLength minLength');
       positive(p, 'size', 20);
-      bool(p, 'disabled readOnly required multiple formNoValidate switch alpha');
+      bool(p, 'disabled readOnly required multiple formNoValidate switch alpha webkitdirectory');
       keyword(p, 'colorSpace', 'limited-srgb display-p3', 'limited-srgb');
       keyword(p, 'type', 'hidden text search tel url email password date month week time datetime-local number range color '
         + 'checkbox radio file submit image reset button', 'text');

@@ -23,10 +23,15 @@ pub const MAX_TITLE: usize = 4096;
 pub const MAX_EXCERPT: usize = 1024;
 /// Longest title and text of a notification.
 pub const MAX_NOTICE: usize = 1024;
-/// The one of [`Tell::Permission`] with a long text.
+/// Those of [`Tell::Permission`] with a long text.
 const COPIES: u8 = 3;
+const FILES: u8 = 7;
 /// How many it is for, see `hand.rs` in `lean_window`.
-const ASKS: u8 = 7;
+const ASKS: u8 = 8;
+
+fn longest(what: u8) -> usize {
+    if matches!(what, COPIES | FILES) { MAX_PASTE } else { MAX_NOTICE }
+}
 
 /// Shift, control, alt and meta, one bit each.
 pub type Mods = u8;
@@ -493,7 +498,7 @@ impl Tell {
                 to.u32(*number);
                 to.u8(*what);
                 to.text(cut(title, MAX_NOTICE));
-                to.text(cut(body, if *what == COPIES { MAX_PASTE } else { MAX_NOTICE }));
+                to.text(cut(body, longest(*what)));
             }
             Tell::Login { name, password } => {
                 to.u8(15);
@@ -586,7 +591,7 @@ impl Tell {
                 if what >= ASKS {
                     return Err(Fault::Value("permission"));
                 }
-                Tell::Permission { number, what, title: text(from, MAX_NOTICE)?, body: text(from, if what == COPIES { MAX_PASTE } else { MAX_NOTICE })? }
+                Tell::Permission { number, what, title: text(from, MAX_NOTICE)?, body: text(from, longest(what))? }
             }
             15 => Tell::Login { name: text(from, MAX_NAME)?, password: secret(from)? },
             16 => Tell::LoginField(from.option(|from| Ok(Field { number: from.u32()?, area: area_in(from)?, fixed: from.bool()?, led: from.bool()? }))?),

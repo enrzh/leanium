@@ -33,7 +33,14 @@
     }), true);
     const replaceIn = (e, from, to, text, inputType, data) => {
       if (e.readOnly || e.disabled || (from === to && text === '')) return false;
+      const was = e.value;
       e.setRangeText(text, from, to, 'end');
+      if (!isSecret(e)) {
+        // The user can take it back. The field may have made other ends of lines of it.
+        const now = e.value;
+        const end = now.length - was.length + to;
+        rare(7).edit(12, e, inputType, apply(cut, was, [0, from]), apply(cut, was, [from, to]), apply(cut, now, [from, end]));
+      }
       told(e, inputType, data);
       return true;
     };
@@ -42,6 +49,8 @@
       let to = e.selectionEnd;
       if (name === 'inserttext') return replaceIn(e, from, to, value, 'insertText', value);
       if (name === 'selectall') return void e.select() === undefined;
+      // The events come with the change, later.
+      if (name === 'undo' || name === 'redo') return !e.readOnly && !e.disabled && rare(7).edit(13, e, name === 'redo') === true;
       const text = e.value;
       const unit = (i) => apply(charCodeAt, text, [i]) >> 10;
       const pair = (i) => unit(i) === 0x36 && unit(i + 1) === 0x37;
@@ -52,7 +61,7 @@
       if (from === to && to < text.length) to += pair(to) ? 2 : 1;
       return replaceIn(e, from, to, '', 'deleteContentForward', null);
     };
-    const forFields = { __proto__: null, inserttext: true, selectall: true, delete: true, forwarddelete: true };
+    const forFields = { __proto__: null, inserttext: true, selectall: true, delete: true, forwarddelete: true, undo: true, redo: true };
 
     // What is in there is never copied.
     const isSecret = (e) => isControl(e, 'input') && lower(ownAttr(e, 'type') ?? '') === 'password';

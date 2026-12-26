@@ -872,6 +872,10 @@ pub(crate) fn value_text(style: &ComputedStyle, value: Value) -> Option<String> 
         AnimationFillMode(v) => keywords!(v, "none");
         AnimationPlayState(v) => keywords!(v, "running");
         AnimationComposition(v) => keywords!(v, "replace");
+        AnimationTimeline(v) => crate::timelines::timelines_text(&v);
+        ScrollTimelineName | ViewTimelineName | TimelineScope(v) => crate::timelines::names_text(&v);
+        ScrollTimelineAxis | ViewTimelineAxis(v) => keywords!(v, "block");
+        ViewTimelineInset(v) => crate::timelines::insets_text(&v);
         AnimationRangeStart(v) => range_edges(&v, 0.0);
         AnimationRangeEnd(v) => range_edges(&v, 1.0);
         TransitionBehavior(v) => keywords!(v, "normal");

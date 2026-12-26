@@ -28,20 +28,31 @@ pub const EMBEDDER: u32 = 1 << 31;
 pub const MAX_SANDBOXES: usize = 64;
 /// See [`MAX_SANDBOXES`].
 pub const MAX_SANDBOX: usize = 4096;
-/// Most origins that a frame lets fill the screen, and the longest of them. More are
+/// Most origins that a frame lets do one thing, and the longest of them. More are
 /// left out, so they may not.
 pub const MAX_LET: usize = 64;
 /// See [`MAX_LET`].
 pub const MAX_LET_ORIGIN: usize = 512;
 const MAX_URL: usize = 64 << 10;
 
-/// Which documents a frame lets fill the screen, by its `allow` and `allowfullscreen`.
+/// Which documents a frame lets do one thing, by its `allow` and `allowfullscreen`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Lets {
     /// Each.
     pub all: bool,
     /// Those of these origins.
     pub origins: Vec<String>,
+}
+
+/// What a frame lets its documents do, by its `allow`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Lent {
+    /// Fill the screen.
+    pub fullscreen: Lets,
+    /// Keep the screen on.
+    pub wakes: Lets,
+    /// Ask where the user is.
+    pub places: Lets,
 }
 
 /// The frame that asks for a document. The one that it is in is named by the
@@ -55,8 +66,8 @@ pub struct Framed {
     pub led_by: u32,
     /// By a form.
     pub form: bool,
-    /// Whom the frame lets fill the screen.
-    pub fullscreen: Lets,
+    /// What the frame lets whom do.
+    pub lent: Lent,
 }
 
 /// A document for a frame. Its body, address and headers are those of the `Got`.
@@ -86,12 +97,25 @@ impl Lets {
     }
 }
 
+impl Lent {
+    /// The longest of all.
+    pub(crate) const MAX: usize = 3 * (MAX_LET * (MAX_LET_ORIGIN + 4) + 8);
+
+    pub(crate) fn write(&self, to: &mut Writer) {
+        [&self.fullscreen, &self.wakes, &self.places].into_iter().for_each(|lets| lets.write(to));
+    }
+
+    pub(crate) fn read(from: &mut Reader<'_>) -> Result<Lent, Fault> {
+        Ok(Lent { fullscreen: Lets::read(from)?, wakes: Lets::read(from)?, places: Lets::read(from)? })
+    }
+}
+
 impl Framed {
     pub(crate) fn write(&self, to: &mut Writer) {
         to.list(&self.sandbox, |to, words| to.text(words));
         to.u32(self.led_by);
         to.bool(self.form);
-        self.fullscreen.write(to);
+        self.lent.write(to);
     }
 
     pub(crate) fn read(from: &mut Reader<'_>) -> Result<Framed, Fault> {
@@ -99,7 +123,7 @@ impl Framed {
             sandbox: from.list(MAX_SANDBOXES, "sandboxes", |from| from.text(MAX_SANDBOX, "sandbox").map(str::to_owned))?,
             led_by: from.u32()?,
             form: from.bool()?,
-            fullscreen: Lets::read(from)?,
+            lent: Lent::read(from)?,
         })
     }
 }

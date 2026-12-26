@@ -11,6 +11,8 @@
 //! [`StyleMap::restyle`], which comes here for each element it looks at
 //! ([`Styler::animated`]).
 
+mod drive;
+
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -38,6 +40,7 @@ use crate::rules::FastMap;
 use crate::shorthands::Flow;
 use crate::space::Transforms;
 use crate::stylesheet::{Keyframe, Keyframes};
+use crate::timelines::{Line, Timeline};
 use crate::timing::{AnimationPhase, EffectTiming, Moment};
 use crate::values::*;
 use crate::vars::{CustomValue, Registry};
@@ -521,6 +524,11 @@ struct Animation {
     hold: Option<f64>,
     /// Stays at `start` until the next frame.
     waits: bool,
+    /// What it goes along with, if not with the clock. Then it has no `start`, and
+    /// `hold` is where that is.
+    line: Option<Rc<Line>>,
+    /// Not if a script has taken it from there.
+    driven: bool,
     /// For keyframes that do not say.
     easing: Easing,
     composite: Composite,
@@ -565,7 +573,9 @@ impl Animation {
         };
         let end = self.timing.end_time();
         match () {
-            _ if self.start.is_none() => PlayState::Paused,
+            _ if self.start.is_none() && (!self.is_driven() || self.is_paused_by_style()) => {
+                PlayState::Paused
+            }
             _ if self.rate > 0.0 && time >= end => PlayState::Finished,
             _ if self.rate < 0.0 && time <= 0.0 => PlayState::Finished,
             _ => PlayState::Running,
@@ -606,7 +616,7 @@ impl Animation {
 
     /// The time of the next change, if it is seen or not.
     fn next(&self, now: f64, seen: bool, iterations: bool) -> Option<f64> {
-        if self.state(now) != PlayState::Running || self.rate == 0.0 {
+        if self.state(now) != PlayState::Running || self.rate == 0.0 || self.is_driven() {
             return None;
         }
         let time = self.time(now)?;
@@ -1237,6 +1247,10 @@ pub(crate) struct Animations {
     iteration_events: bool,
     /// Some wait for the next frame.
     waiting: bool,
+    /// There may be some that go along with something else than the clock.
+    driven: bool,
+    /// Some of those have to be brought to their place, whatever is scrolled.
+    relined: bool,
 }
 
 /// The styles before a full run.
@@ -2268,6 +2282,8 @@ impl Styler {
                 since: now,
                 hold: None,
                 waits: self.between_frames,
+                line: None,
+                driven: false,
                 easing: Easing::Linear,
                 composite: Composite::Replace,
                 rule: None,
@@ -2376,6 +2392,18 @@ impl Styler {
                 ..Default::default()
             }
             .checked();
+            let line = nth(&m.animation_timeline, n, Timeline::Auto);
+            let line = (line != Timeline::Auto).then(|| {
+                Rc::new(Line {
+                    timeline: line,
+                    start: nth(&m.animation_range_start, n, RangeEdge::Normal),
+                    end: nth(&m.animation_range_end, n, RangeEdge::Normal),
+                })
+            });
+            let timing = match line {
+                Some(_) => timing.for_a_line(),
+                None => timing,
+            };
             let easing = nth(&m.animation_timing_function, n, Easing::Ease);
             let composite = nth(&m.animation_composition, n, Composite::Replace);
             let state = nth(&m.animation_play_state, n, AnimationPlayState::Running);
@@ -2393,8 +2421,19 @@ impl Styler {
                     a.tracks = None;
                     (a.rule, a.easing, a.composite) = (Some(rule), easing, composite);
                 }
+                let mut relined = line.is_some() && a.timing != timing;
                 a.timing = timing;
                 a.order = order;
+                if a.line != line {
+                    // With something else from now on, or from the start with the clock.
+                    relined = line.is_some();
+                    let paused = state == AnimationPlayState::Paused;
+                    (a.start, a.hold, a.waits) = match relined {
+                        true => (None, None, false),
+                        false => ((!paused).then_some(now), paused.then_some(0.0), false),
+                    };
+                    (a.since, a.line, a.driven) = (now, line, relined);
+                }
                 let was = match &mut a.kind {
                     Kind::Css { state: s, .. } if *s != state => {
                         *s = state;
@@ -2402,7 +2441,9 @@ impl Styler {
                     }
                     _ => false,
                 };
-                if was {
+                if was && a.is_driven() {
+                    relined = true;
+                } else if was {
                     match state {
                         AnimationPlayState::Paused if a.start.is_some() => {
                             a.hold = a.time(now);
@@ -2415,11 +2456,16 @@ impl Styler {
                         _ => {}
                     }
                 }
+                all.relined |= relined;
+                all.driven |= relined;
                 continue;
             }
             let paused = state == AnimationPlayState::Paused;
-            let waits = self.between_frames && !paused;
+            let driven = line.is_some();
+            let waits = self.between_frames && !paused && !driven;
             all.waiting |= waits;
+            all.relined |= driven;
+            all.driven |= driven;
             all.add(|id| Animation {
                 id,
                 key: place,
@@ -2430,10 +2476,12 @@ impl Styler {
                 order,
                 timing,
                 rate: 1.0,
-                start: (!paused).then_some(now),
+                start: (!paused && !driven).then_some(now),
                 since: now,
-                hold: paused.then_some(0.0),
+                hold: (paused && !driven).then_some(0.0),
                 waits,
+                line,
+                driven,
                 easing,
                 composite,
                 rule: Some(rule),
@@ -3150,6 +3198,10 @@ impl StyleMap {
                 if a.moment == Moment::IDLE && a.time(now).is_some() {
                     return Some(now);
                 }
+                let there = a.is_driven().then(|| a.at(now));
+                if there.is_some_and(|m| m.phase != a.moment.phase) {
+                    return Some(now);
+                }
                 let mut is_seen = || {
                     *seen.get_or_insert_with(|| {
                         let kind = match t.cost {
@@ -3160,6 +3212,10 @@ impl StyleMap {
                         t.slot != NONE && t.key.id().is_some_and(|n| is_seen(n, kind))
                     })
                 };
+                // It was brought elsewhere, and somebody sees it.
+                if there.is_some_and(|m| m.progress != a.shown) && is_seen() {
+                    return Some(now);
+                }
                 let active = a.moment.phase == AnimationPhase::Active;
                 let seen = active && a.state(now) == PlayState::Running && is_seen();
                 if let Some(at) = a.next(now, seen, all.iteration_events) {
@@ -3433,6 +3489,8 @@ impl StyleMap {
             since: now,
             hold: None,
             waits: false,
+            line: None,
+            driven: false,
             easing: Easing::Linear,
             composite,
             rule,
@@ -3534,7 +3592,17 @@ impl StyleMap {
         cx: &StyleContext,
         id: AnimationId,
     ) -> Result<(), AnimationError> {
+        if let Some(all) = &mut self.animations {
+            // It goes along again with what its style says.
+            if all.get(id)?.line.is_some() {
+                (all.driven, all.relined) = (true, true);
+            }
+        }
         self.change(cx, id, |a, now| {
+            if a.line.is_some() {
+                a.driven = true;
+                return Ok(());
+            }
             let end = a.timing.end_time();
             let time = a.time(now);
             let at = match time {
@@ -3563,6 +3631,7 @@ impl StyleMap {
                 None if end.is_infinite() => return Err(AnimationError::State),
                 None => end,
             };
+            a.driven = false;
             (a.start, a.hold) = (None, Some(at));
             Ok(())
         })
@@ -3579,6 +3648,7 @@ impl StyleMap {
             if a.rate == 0.0 || a.rate > 0.0 && end.is_infinite() {
                 return Err(AnimationError::State);
             }
+            a.driven = false;
             a.release(now, if a.rate > 0.0 { end } else { 0.0 });
             Ok(())
         })
@@ -3599,7 +3669,7 @@ impl StyleMap {
         if let Some(mut a) = all.all.get_mut(id.index as usize).and_then(Option::take) {
             all.cancelled(&a, now);
             (a.start, a.hold, a.moment, a.finished) = (None, None, Moment::IDLE, false);
-            a.waits = false;
+            (a.waits, a.driven) = (false, false);
             all.all[id.index as usize] = Some(a);
         }
         all.dirty.insert(key);
@@ -3653,6 +3723,7 @@ impl StyleMap {
     ) -> Result<(), AnimationError> {
         self.change(cx, id, |a, now| {
             let time = finite_time(time);
+            a.driven = false;
             match a.start {
                 Some(_) if a.rate != 0.0 => {
                     (a.start, a.since) = (Some(now - time / a.rate), now);
@@ -3671,6 +3742,7 @@ impl StyleMap {
         start: Option<f64>,
     ) -> Result<(), AnimationError> {
         self.change(cx, id, |a, now| {
+            a.driven = false;
             match start {
                 Some(s) => {
                     (a.start, a.hold) = (Some(finite_time(s)), None);
