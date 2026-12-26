@@ -983,10 +983,16 @@ async fn serve(inner: &Arc<Inner>, plan: Plan, env: WsEnv) -> Result<Finish, Net
         .parse()
         .map_err(|_| NetError::InvalidUrl("bad host".into()))?;
     let (key, policy, net) = (plan.key.clone(), plan.addresses, env.net.clone());
-    let dial = tokio::task::spawn_blocking(move || crate::conn::dial(&net.dial_env(), &key, &uri, policy));
+    // Not with `spawn_blocking`, which panics if the system has no thread left.
+    let (done, dial) = tokio::sync::oneshot::channel();
+    let dialer = std::thread::Builder::new().name("lean-ws-connect".into()).spawn(move || {
+        // Dropped if nobody waits any more, and the permit with it.
+        drop(done.send(crate::conn::dial(&net.dial_env(), &key, &uri, policy)));
+    });
+    dialer.map_err(|e| NetError::Connect(format!("no thread for the connection: {e}")))?;
     let dialed = match timeout_at(deadline, dial).await {
         Err(_) => return Err(NetError::Timeout),
-        Ok(Err(e)) => return Err(NetError::Connect(format!("connect task failed: {e}"))),
+        Ok(Err(_)) => return Err(NetError::Connect("the connection was given up".into())),
         Ok(Ok(r)) => r?,
     };
     // The permit lives as long as this future: until the socket is closed or the handle dropped.

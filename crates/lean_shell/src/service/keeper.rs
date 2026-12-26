@@ -503,9 +503,8 @@ impl Running {
             ServiceReport::Note(note) => {
                 let begins = note.what == "ran" && note.id == 1;
                 self.on_note(note, hub);
-                let Some(hub) = hub.upgrade().filter(|_| begins) else { return };
-                let unsure = lock(&hub.state).parts.get(&self.place).is_some_and(|p| p.shelf.is_unsure());
-                if unsure {
+                let shelf = hub.upgrade().filter(|_| begins).and_then(|hub| hub.shelf(&self.place));
+                if shelf.is_some_and(|shelf| shelf.is_unsure()) {
                     self.send(ServiceNote::new("sweep", 0, Vec::new()));
                 }
             }
@@ -530,10 +529,8 @@ impl Running {
                 }
             }
             "swept" => {
-                let Some(hub) = hub.upgrade() else { return };
-                let state = &mut *lock(&hub.state);
-                if let Some(part) = state.parts.get_mut(&self.place) {
-                    part.shelf.sweep(&texts);
+                if let Some(shelf) = hub.upgrade().and_then(|hub| hub.shelf(&self.place)) {
+                    shelf.sweep(&texts);
                 }
             }
             "settled" | "pass" | "refuse" | "respond" | "end" | "chunk" => {
@@ -573,13 +570,11 @@ impl Running {
                 // One from a cache is copied.
                 let own = first.parse().ok().and_then(|id| self.veil(id));
                 let Some(hub) = hub.upgrade() else { return };
-                let kept = {
-                    let state = &mut *lock(&hub.state);
-                    state.parts.get_mut(&self.place).is_some_and(|part| {
-                        let found = own.or_else(|| part.shelf.veiled(first).map(Arc::new));
-                        found.is_some_and(|veil| part.shelf.veil(name, &veil))
-                    })
-                };
+                // This may take a while. Only the thread of this worker waits for it.
+                let kept = hub.shelf(&self.place).is_some_and(|shelf| match own {
+                    Some(veil) => shelf.veil(name, &veil),
+                    None => shelf.copy_veil(first, name),
+                });
                 self.send(match kept {
                     true => ServiceNote::new("done", id, Vec::new()),
                     false => ServiceNote::new("fail", id, vec!["QuotaExceededError".into(), "there is no room for the body of the response".into()]),

@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 use lean_js::InterruptHandle;
 use lean_sys::ThreadClock;
 
+use crate::threads;
+
 /// A task takes at most this many times its limit.
 const WALL: u32 = 3;
 /// The CPU time is not more exact than this.
@@ -142,7 +144,7 @@ impl Watchdog {
     fn new(clock: Clock, interrupt: impl Fn() + Send + 'static) -> Watchdog {
         let shared = Arc::new((Mutex::new(State::default()), Condvar::new()));
         let (theirs, time) = (shared.clone(), clock.clone());
-        std::thread::spawn(lean_sys::same_job(move || {
+        let thread = threads::start("watchdog", move || {
             let (lock, wake) = &*theirs;
             let Ok(mut state) = lock.lock() else { return };
             while !state.quit {
@@ -171,7 +173,13 @@ impl Watchdog {
                     Err(()) => return,
                 }
             }
-        }));
+        });
+        if thread.is_err() {
+            // What nobody can stop must not begin.
+            if let Ok(mut state) = shared.0.lock() {
+                state.given_up = true;
+            }
+        }
         Watchdog { shared, clock }
     }
 
@@ -286,6 +294,11 @@ mod tests {
         }
         dog.disarm();
         assert!(!dog.arm(LIMIT));
+    }
+
+    #[test]
+    fn without_a_thread_no_script_runs() {
+        assert!(!threads::without(|| watchdog(None)).0.arm(LIMIT));
     }
 
     #[test]

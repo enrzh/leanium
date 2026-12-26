@@ -1317,48 +1317,56 @@ impl Client {
         let wake = Condvar::new();
         let (tx, rx) = mpsc::channel::<(usize, Result<T, NetError>)>();
         let workers = max_parallel.clamp(1, 64).min(n);
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                let tx = tx.clone();
-                let (sched, wake, keys, fetch) = (&sched, &wake, &keys, &fetch);
-                scope.spawn(move || loop {
-                    // Take the first pending request whose origin has a free slot.
-                    let idx = {
-                        let mut s = sched.lock().unwrap_or_else(|e| e.into_inner());
-                        loop {
-                            if s.pending.is_empty() {
-                                return;
-                            }
-                            let pick = s.pending.iter().position(|&i| {
-                                keys[i].is_empty() || self.net.is_h2_origin(&keys[i]) || s.inflight.get(&keys[i]).copied().unwrap_or(0) < limit
-                            });
-                            if let Some(p) = pick {
-                                let i = s.pending.remove(p);
-                                if !keys[i].is_empty() {
-                                    *s.inflight.entry(keys[i].clone()).or_insert(0) += 1;
-                                }
-                                break i;
-                            }
-                            s = wake.wait(s).unwrap_or_else(|e| e.into_inner());
-                        }
-                    };
-                    let result = fetch(&requests[idx]);
-                    {
-                        let mut s = sched.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(c) = s.inflight.get_mut(&keys[idx]) {
-                            *c -= 1;
-                            if *c == 0 {
-                                s.inflight.remove(&keys[idx]);
-                            }
-                        }
-                    }
-                    wake.notify_all();
-                    if tx.send((idx, result)).is_err() {
+        // Alone it never waits, as then nothing else is under way.
+        let work = |tx: mpsc::Sender<(usize, Result<T, NetError>)>| loop {
+            // Take the first pending request whose origin has a free slot.
+            let idx = {
+                let mut s = sched.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if s.pending.is_empty() {
                         return;
                     }
-                });
+                    let pick = s.pending.iter().position(|&i| {
+                        keys[i].is_empty() || self.net.is_h2_origin(&keys[i]) || s.inflight.get(&keys[i]).copied().unwrap_or(0) < limit
+                    });
+                    if let Some(p) = pick {
+                        let i = s.pending.remove(p);
+                        if !keys[i].is_empty() {
+                            *s.inflight.entry(keys[i].clone()).or_insert(0) += 1;
+                        }
+                        break i;
+                    }
+                    s = wake.wait(s).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            let result = fetch(&requests[idx]);
+            {
+                let mut s = sched.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(c) = s.inflight.get_mut(&keys[idx]) {
+                    *c -= 1;
+                    if *c == 0 {
+                        s.inflight.remove(&keys[idx]);
+                    }
+                }
             }
-            drop(tx);
+            wake.notify_all();
+            if tx.send((idx, result)).is_err() {
+                return;
+            }
+        };
+        std::thread::scope(|scope| {
+            let mut started = false;
+            for _ in 0..workers {
+                let (tx, work) = (tx.clone(), &work);
+                let thread = std::thread::Builder::new().name("lean-net-many".into());
+                started |= thread.spawn_scoped(scope, move || work(tx)).is_ok();
+            }
+            if started {
+                drop(tx);
+            } else {
+                // There is no thread to be had, so this one does it.
+                work(tx);
+            }
             for (i, r) in rx {
                 on_done(i, r);
             }

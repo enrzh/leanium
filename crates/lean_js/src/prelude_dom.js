@@ -3812,6 +3812,7 @@
       const s = stateOf(face);
       s.status = done ? 'loaded' : 'error';
       s.source = null;
+      if (!done) s.order = null;
       if (fontSet.has(face)) {
         (done ? came : lost).push(face);
         if (done) show(face);
@@ -3826,13 +3827,30 @@
       s.status = 'loading';
       if (fontSet.has(face)) internals.fontsChanged();
       const isFile = typeof s.source !== 'string';
-      const done = rare(8).scriptFont(s.number, LOAD, s.family, s.source, [s.style, s.weight, s.stretch, s.unicodeRange, s.display]);
+      // A copy, as the page may write into its own.
+      s.order = [s.family, isFile ? s.source.slice() : s.source, [s.style, s.weight, s.stretch, s.unicodeRange, s.display]];
+      const done = rare(8).scriptFont(s.number, LOAD, ...s.order);
       if (done !== undefined) return settle(face, done, isFile ? 'SyntaxError' : 'NetworkError');
       waiting.set(s.number, (now) => settle(face, now));
     };
     const show = (face) => {
-      const { number } = stateOf(face);
-      if (rare(8).scriptFont(number, SHOW)) shown.set(number, face);
+      const s = stateOf(face);
+      const { number, order } = s;
+      if (rare(8).scriptFont(number, SHOW)) {
+        shown.set(number, face);
+        return;
+      }
+      // The host gives away what is not shown if it needs the room. Then it is loaded once more.
+      if (!order || s.again) return;
+      s.again = true;
+      const end = (now) => {
+        s.again = false;
+        if (now && fontSet.has(face) && rare(8).scriptFont(number, SHOW)) shown.set(number, face);
+        internals.fontsChanged();
+      };
+      const done = rare(8).scriptFont(number, LOAD, ...order);
+      if (done === undefined) waiting.set(number, end);
+      else end(done);
     };
     const hide = (face) => {
       const { number } = stateOf(face);
@@ -3973,8 +3991,11 @@
         need(arguments, 1);
         const number = ++last;
         const answer = new Promise((resolve) => { waiting.set(number, resolve); });
-        if (facesFor(font, text, number) === undefined) await answer;
-        else waiting.delete(number);
+        try {
+          if (facesFor(font, text, number) === undefined) await answer;
+        } finally {
+          waiting.delete(number);
+        }
         await Promise.all(onTheirWay(font).map((face) => stateOf(face).loaded));
         const found = facesFor(font, text, 0);
         if (!found.every((f) => f.here)) throw failed('NetworkError');

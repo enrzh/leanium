@@ -710,6 +710,45 @@ fn a_page_leaves_little_behind() {
     assert!(left.elapsed() < Duration::from_millis(1000), "a page cannot refuse to go");
 }
 
+/// Answers that are never read, of a page that goes, of a request that is aborted,
+/// and of a frame that goes: the browser ends the connection long before its time.
+#[test]
+fn nobody_waits_for_answers_that_nobody_reads() {
+    let pages = [
+        ("fetch('/big', { keepalive: true }).then((r) => { window.r = r; document.title = 'here' })", false),
+        ("const c = new AbortController(); fetch('/big', { keepalive: true, signal: c.signal }).then((r) => { window.r = r; setTimeout(() => { c.abort(); document.title = 'here' }, 200) })", true),
+        ("onmessage = () => setTimeout(() => { f.remove(); document.title = 'here' }, 200); const f = document.createElement('iframe'); f.src = '/frame'; document.body.append(f)", true),
+    ];
+    for (script, stays) in pages {
+        let ended = Arc::new(AtomicUsize::new(0));
+        let theirs = ended.clone();
+        let w = world("", &format!("<body><script>{script}</script>"), move |seen, stream| match seen.url.as_str() {
+            "a.test/big" => {
+                begin(stream, "content-type: text/plain");
+                // More than all buffers on the way hold.
+                while stream.write_all(&[b'x'; 1 << 16]).is_ok() {}
+                theirs.fetch_add(1, Ordering::SeqCst);
+            }
+            "a.test/frame" => reply(stream, "content-type: text/html", "<script>fetch('/big', { keepalive: true }).then((r) => { window.r = r; parent.postMessage(1, '*') })</script>"),
+            _ => reply(stream, "", ""),
+        });
+        let has_ended = || {
+            let end = Instant::now() + Duration::from_secs(5);
+            while ended.load(Ordering::SeqCst) == 0 && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            ended.load(Ordering::SeqCst) > 0
+        };
+        w.open(|p| {
+            p.titled("here");
+            // An abort is passed on by the next turn.
+            p.rest(Duration::from_millis(100));
+            assert!(!stays || has_ended(), "{script}");
+        });
+        assert!(has_ended(), "{script}");
+    }
+}
+
 #[test]
 fn the_state_of_the_document_changes_in_order() {
     let page = "<script>const log = []; const say = (t) => log.push(t + ':' + document.readyState);

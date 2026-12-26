@@ -11,15 +11,16 @@
 //! z<name>     its size
 //! ```
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Mutex, Weak};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lean_js::{DatabaseStore, StoreChange};
 use lean_net::{AddressSpace, Profile};
 use lean_style::Url;
 
-use super::{Phase, Registration, Version};
+use super::{lock, Phase, Place, Registration, Version};
 
 /// Bytes of answers that nobody may read, for a partition.
 const MAX_VEILED: u64 = 64 << 20;
@@ -48,8 +49,43 @@ enum Kept {
     Memory(BTreeMap<Vec<u8>, Vec<u8>>),
 }
 
+/// Shelves with changes that are not written yet.
+pub(super) type Due = Mutex<Vec<Arc<Shelf>>>;
+
+/// What is kept for a place. Its files are behind a lock of their own, as they may take a
+/// while: whoever has the hub locked must not call anything here but [`keep`](Self::keep),
+/// [`forget`](Self::forget) and [`forget_registration`](Self::forget_registration). These only
+/// say what is to be written, and [`settle`](Self::settle) writes it later.
 pub(super) struct Shelf {
-    kept: Kept,
+    pub place: Place,
+    /// The user has removed the data.
+    closed: AtomicBool,
+    queue: Mutex<Queue>,
+    due: Weak<Due>,
+    disk: Mutex<Disk>,
+}
+
+/// Changes that are made together, and the scripts among them.
+struct Batch {
+    changes: Vec<StoreChange>,
+    scripts: Vec<(u32, Arc<Scripts>)>,
+}
+
+#[derive(Default)]
+struct Queue {
+    waiting: VecDeque<Batch>,
+    /// One of them is being written.
+    writes: bool,
+    /// Scripts that are in the file by now, until somebody has heard of it.
+    written: Vec<(u32, Arc<Scripts>)>,
+    /// How many batches there ever were.
+    count: u64,
+}
+
+#[derive(Default)]
+pub(super) struct Disk {
+    /// `None` until it is loaded.
+    kept: Option<Kept>,
     /// The veiled answers and their sizes.
     veils: HashMap<String, u64>,
     /// Those from before the browser was started, until somebody has said which of
@@ -89,17 +125,9 @@ fn key(kind: char, name: &str) -> Vec<u8> {
     format!("{kind}{name}").into_bytes()
 }
 
-impl Shelf {
-    pub fn open(profile: &Profile, origin: &str, site: &str) -> Shelf {
-        let kept = match crate::databases::workers(profile, origin, site) {
-            Some(store) => Kept::File(store),
-            None => Kept::Memory(BTreeMap::new()),
-        };
-        Shelf { kept, veils: HashMap::new(), unsure: HashSet::new() }
-    }
-
+impl Disk {
     fn get(&mut self, key: &[u8]) -> Option<Vec<u8>> {
-        match &mut self.kept {
+        match self.kept.as_mut()? {
             Kept::File(store) => store.get(key).ok()?,
             Kept::Memory(map) => map.get(key).cloned(),
         }
@@ -108,8 +136,9 @@ impl Shelf {
     /// Whether the changes were made.
     fn change(&mut self, changes: Vec<StoreChange>) -> bool {
         match &mut self.kept {
-            Kept::File(store) => store.commit(changes, false).is_ok(),
-            Kept::Memory(map) => {
+            None => false,
+            Some(Kept::File(store)) => store.commit(changes, false).is_ok(),
+            Some(Kept::Memory(map)) => {
                 for change in changes {
                     match change {
                         StoreChange::Put(k, v) => drop(map.insert(k, v)),
@@ -122,6 +151,36 @@ impl Shelf {
         }
     }
 
+    /// Whether a veiled answer of this size can get this name.
+    fn has_room(&self, name: &str, size: u64) -> bool {
+        let old = self.veils.get(name).copied();
+        let others = self.veils.values().sum::<u64>().saturating_sub(old.unwrap_or(0));
+        name.len() <= 64 && others.saturating_add(size) <= MAX_VEILED && (old.is_some() || self.veils.len() < 4096)
+    }
+
+    /// Writes a veiled answer, whose body has this size.
+    fn put_veil(&mut self, name: &str, bytes: Vec<u8>, size: u64) -> bool {
+        let changes = vec![
+            StoreChange::Put(key('v', name), bytes),
+            StoreChange::Put(key('z', name), size.to_le_bytes().to_vec()),
+        ];
+        let kept = self.change(changes);
+        if kept {
+            self.veils.insert(name.to_owned(), size);
+        }
+        kept
+    }
+
+    fn remove_veils(&mut self, names: &[String]) {
+        let names: Vec<&String> = names.iter().filter(|name| self.veils.contains_key(*name)).collect();
+        let changes: Vec<_> = names.iter().flat_map(|name| [StoreChange::Delete(key('v', name)), StoreChange::Delete(key('z', name))]).collect();
+        if !changes.is_empty() && self.change(changes) {
+            for name in names {
+                self.veils.remove(name);
+            }
+        }
+    }
+
     /// The entries of a kind, by name.
     fn all(&mut self, kind: u8, keys_only: bool) -> Vec<(String, Vec<u8>)> {
         let mut all = Vec::new();
@@ -130,24 +189,106 @@ impl Shelf {
             true
         };
         match &mut self.kept {
-            Kept::File(store) => drop(store.scan(&[kind], &[kind + 1], false, keys_only, &mut take)),
-            Kept::Memory(map) => map.range(vec![kind]..vec![kind + 1]).for_each(|(k, v)| {
+            None => {}
+            Some(Kept::File(store)) => drop(store.scan(&[kind], &[kind + 1], false, keys_only, &mut take)),
+            Some(Kept::Memory(map)) => map.range(vec![kind]..vec![kind + 1]).for_each(|(k, v)| {
                 take(k, v);
             }),
         }
         all
     }
+}
+
+impl Shelf {
+    pub fn new(place: Place, due: Weak<Due>) -> Shelf {
+        Shelf { place, closed: AtomicBool::new(false), queue: Mutex::default(), due, disk: Mutex::default() }
+    }
+
+    /// The user has removed the data: nothing is written or found any more. Never waits.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// How often something was to be written. What was loaded before that is old.
+    pub fn count(&self) -> u64 {
+        lock(&self.queue).count
+    }
+
+    /// The files, with all that was to be written.
+    fn disk(&self) -> MutexGuard<'_, Disk> {
+        let mut disk = lock(&self.disk);
+        if self.is_closed() {
+            *disk = Disk::default();
+        }
+        loop {
+            let batch = {
+                let queue = &mut *lock(&self.queue);
+                let batch = queue.waiting.pop_front();
+                queue.writes = batch.is_some();
+                batch
+            };
+            let Some(batch) = batch else { return disk };
+            if disk.change(batch.changes) {
+                lock(&self.queue).written.extend(batch.scripts);
+            }
+        }
+    }
+
+    fn note(self: &Arc<Self>, changes: Vec<StoreChange>, scripts: Vec<(u32, Arc<Scripts>)>) {
+        {
+            let queue = &mut *lock(&self.queue);
+            queue.count += 1;
+            queue.waiting.push_back(Batch { changes, scripts });
+        }
+        let Some(due) = self.due.upgrade() else { return };
+        let mut due = lock(&due);
+        if !due.iter().any(|other| Arc::ptr_eq(other, self)) {
+            due.push(self.clone());
+        }
+    }
+
+    /// Writes what is to be written, or waits until another thread has. The scripts that are
+    /// kept since the last time, with their versions.
+    pub fn settle(&self) -> Vec<(u32, Arc<Scripts>)> {
+        drop(self.disk());
+        std::mem::take(&mut lock(&self.queue).written)
+    }
+
+    pub fn is_settled(&self) -> bool {
+        let queue = lock(&self.queue);
+        queue.waiting.is_empty() && !queue.writes
+    }
+
+    /// Has the files be busy.
+    #[cfg(test)]
+    pub fn busy(&self) -> MutexGuard<'_, Disk> {
+        lock(&self.disk)
+    }
 
     /// The registrations of an earlier time.
-    pub fn load(&mut self) -> (Vec<Registration>, Vec<Version>) {
-        for (name, size) in self.all(b'z', false) {
-            self.veils.insert(name, size.try_into().map_or(0, u64::from_le_bytes));
+    pub fn load(&self, profile: &Profile) -> (Vec<Registration>, Vec<Version>) {
+        {
+            let mut disk = lock(&self.disk);
+            if disk.kept.is_none() {
+                disk.kept = Some(match crate::databases::workers(profile, &self.place.origin, &self.place.site) {
+                    Some(store) => Kept::File(store),
+                    None => Kept::Memory(BTreeMap::new()),
+                });
+                for (name, size) in disk.all(b'z', false) {
+                    disk.veils.insert(name, size.try_into().map_or(0, u64::from_le_bytes));
+                }
+                disk.unsure = disk.veils.keys().cloned().collect();
+            }
         }
-        self.unsure = self.veils.keys().cloned().collect();
-        let scripts: HashSet<String> = self.all(b's', true).into_iter().map(|(name, _)| name).collect();
+        let disk = &mut *self.disk();
+        let scripts: HashSet<String> = disk.all(b's', true).into_iter().map(|(name, _)| name).collect();
         let (mut registrations, mut versions) = (Vec::<Registration>::new(), Vec::<Version>::new());
         // Those that wait come last.
-        for (scope, bytes) in self.all(b'r', false).into_iter().chain(self.all(b'w', false)) {
+        for (scope, bytes) in disk.all(b'r', false).into_iter().chain(disk.all(b'w', false)) {
             let Some((r, v)) = texts(&bytes).and_then(|t| read(scope, &t)) else { continue };
             if !scripts.contains(&v.id.to_string()) {
                 continue;
@@ -162,71 +303,80 @@ impl Shelf {
         let known: HashSet<String> = versions.iter().map(|v| v.id.to_string()).collect();
         let lost: Vec<_> = scripts.difference(&known).map(|name| StoreChange::Delete(key('s', name))).collect();
         if !lost.is_empty() {
-            self.change(lost);
+            disk.change(lost);
         }
         (registrations, versions)
     }
 
-    /// Keeps a registration with its versions, the active one and the one that
+    /// Has a registration be kept with its versions, the active one and the one that
     /// waits, and with the scripts that are not here yet; those of `old` go. All
     /// of that happens, or nothing: whenever the browser ends, there is a version
     /// that can answer.
-    pub fn keep(&mut self, r: &Registration, active: Option<&Version>, waiting: Option<&Version>, old: Option<u32>) -> bool {
-        let Some(first) = active.or(waiting) else { return false };
+    pub fn keep(self: &Arc<Self>, r: &Registration, active: Option<&Version>, waiting: Option<&Version>, old: Option<u32>) {
+        let Some(first) = active.or(waiting) else { return };
         let second = waiting.filter(|_| active.is_some());
         let mut changes = vec![StoreChange::Put(key('r', &r.scope), record(r, first))];
         changes.push(match second {
             Some(v) => StoreChange::Put(key('w', &r.scope), record(r, v)),
             None => StoreChange::Delete(key('w', &r.scope)),
         });
+        let mut fresh = Vec::new();
         for v in [Some(first), second].into_iter().flatten() {
             let Some(scripts) = &v.fresh else { continue };
             let all = super::lock(&scripts.0);
             let parts = all.iter().flat_map(|(url, s)| [url.as_bytes(), s.mime.as_bytes(), s.text.as_bytes()]);
             changes.push(StoreChange::Put(key('s', &v.id.to_string()), join(parts)));
+            fresh.push((v.id, scripts.clone()));
         }
         changes.extend(old.map(|old| StoreChange::Delete(key('s', &old.to_string()))));
-        self.change(changes)
+        self.note(changes, fresh);
     }
 
-    pub fn scripts(&mut self, version: u32) -> Option<Scripts> {
-        let bytes = self.get(&key('s', &version.to_string()))?;
+    pub fn scripts(&self, version: u32) -> Option<Scripts> {
+        let bytes = self.disk().get(&key('s', &version.to_string()))?;
         let all = texts(&bytes)?;
         let all = all.chunks_exact(3).map(|s| (s[0].clone(), Script { mime: s[1].clone(), text: s[2].clone() }));
         Some(Scripts(Mutex::new(all.collect())))
     }
 
-    pub fn forget(&mut self, version: u32) {
-        self.change(vec![StoreChange::Delete(key('s', &version.to_string()))]);
+    pub fn forget(self: &Arc<Self>, version: u32) {
+        self.note(vec![StoreChange::Delete(key('s', &version.to_string()))], Vec::new());
     }
 
-    pub fn forget_registration(&mut self, scope: &str) {
-        self.change(vec![StoreChange::Delete(key('r', scope)), StoreChange::Delete(key('w', scope))]);
+    pub fn forget_registration(self: &Arc<Self>, scope: &str) {
+        self.note(vec![StoreChange::Delete(key('r', scope)), StoreChange::Delete(key('w', scope))], Vec::new());
     }
 
     /// Keeps an answer that nobody may read, if there is room for it.
-    pub fn veil(&mut self, name: &str, veil: &Veil) -> bool {
+    pub fn veil(&self, name: &str, veil: &Veil) -> bool {
         let size = veil.body.len() as u64;
-        if name.len() > 64 || self.veils.values().sum::<u64>().saturating_add(size) > MAX_VEILED || self.veils.len() >= 4096 {
+        let mut disk = self.disk();
+        if !disk.has_room(name, size) {
             return false;
         }
         let status = veil.status.to_string();
         let headers = veil.headers.iter().flat_map(|(k, v)| [k.as_bytes(), v.as_bytes()]);
         let bytes = join([veil.body.as_slice(), status.as_bytes(), veil.url.as_bytes()].into_iter().chain(headers));
-        let changes = vec![
-            StoreChange::Put(key('v', name), bytes),
-            StoreChange::Put(key('z', name), size.to_le_bytes().to_vec()),
-        ];
-        let kept = self.change(changes);
-        if kept {
-            self.veils.insert(name.to_owned(), size);
-        }
-        kept
+        disk.put_veil(name, bytes, size)
     }
 
-    pub fn veiled(&mut self, name: &str) -> Option<Veil> {
-        self.veils.get(name)?;
-        let bytes = self.get(&key('v', name))?;
+    /// Keeps one that is here under another name as well. It is only read if there is room.
+    pub fn copy_veil(&self, from: &str, name: &str) -> bool {
+        let mut disk = self.disk();
+        let Some(size) = disk.veils.get(from).copied().filter(|size| disk.has_room(name, *size)) else { return false };
+        if from == name {
+            return true;
+        }
+        let Some(bytes) = disk.get(&key('v', from)) else { return false };
+        disk.put_veil(name, bytes, size)
+    }
+
+    pub fn veiled(&self, name: &str) -> Option<Veil> {
+        let bytes = {
+            let mut disk = self.disk();
+            disk.veils.get(name)?;
+            disk.get(&key('v', name))?
+        };
         let parts = split(&bytes)?;
         let (body, rest) = parts.split_first()?;
         let rest: Vec<String> = rest.iter().map(|t| String::from_utf8_lossy(t).into_owned()).collect();
@@ -236,27 +386,21 @@ impl Shelf {
 
     /// Whether [`sweep`](Self::sweep) has something to do.
     pub fn is_unsure(&self) -> bool {
-        !self.unsure.is_empty()
+        !self.disk().unsure.is_empty()
     }
 
     /// Removes the veiled answers of an earlier time that no cache has: the
     /// browser had ended before that was done. Those that came since then may be
     /// on their way into one.
-    pub fn sweep(&mut self, used: &[String]) {
+    pub fn sweep(&self, used: &[String]) {
         let used: HashSet<&str> = used.iter().map(String::as_str).collect();
-        let lost: Vec<String> = std::mem::take(&mut self.unsure).into_iter().filter(|name| !used.contains(name.as_str())).collect();
-        let changes: Vec<_> = lost.iter().flat_map(|name| [StoreChange::Delete(key('v', name)), StoreChange::Delete(key('z', name))]).collect();
-        if !changes.is_empty() && self.change(changes) {
-            for name in &lost {
-                self.veils.remove(name);
-            }
-        }
+        let disk = &mut *self.disk();
+        let lost: Vec<String> = std::mem::take(&mut disk.unsure).into_iter().filter(|name| !used.contains(name.as_str())).collect();
+        disk.remove_veils(&lost);
     }
 
-    pub fn unveil(&mut self, name: &str) {
-        if self.veils.remove(name).is_some() {
-            self.change(vec![StoreChange::Delete(key('v', name)), StoreChange::Delete(key('z', name))]);
-        }
+    pub fn unveil(&self, names: &[String]) {
+        self.disk().remove_veils(names);
     }
 }
 
@@ -328,14 +472,23 @@ mod tests {
 
     #[test]
     fn veiled_answers_have_a_limit() {
-        let mut shelf = Shelf { kept: Kept::Memory(BTreeMap::new()), veils: HashMap::new(), unsure: HashSet::new() };
+        let shelf = Shelf::new(Place { origin: "https://a.test".into(), site: "https://a.test".into() }, Weak::new());
+        assert!(!shelf.veil("k1", &Veil { status: 200, url: String::new(), headers: Vec::new(), body: Vec::new() }), "it is not open");
+        shelf.load(&Profile::ephemeral());
         let veil = |n: usize| Veil { status: 200, url: "http://b.test/".into(), headers: vec![("a".into(), "b".into())], body: vec![7; n] };
         assert!(shelf.veil("k1", &veil(3)));
         let back = shelf.veiled("k1").unwrap();
         assert_eq!((back.status, back.body, back.headers.len()), (200, vec![7; 3], 1));
         assert!(!shelf.veil("k2", &veil(MAX_VEILED as usize)));
         assert!(shelf.veiled("k2").is_none());
-        shelf.unveil("k1");
-        assert!(shelf.veiled("k1").is_none());
+        // One from a cache gets another name.
+        assert!(shelf.copy_veil("k1", "k3") && shelf.copy_veil("k1", "k3"));
+        assert_eq!(shelf.veiled("k3").unwrap().body, vec![7; 3]);
+        assert!(!shelf.copy_veil("k2", "k4") && !shelf.copy_veil("k1", &"k".repeat(65)));
+        assert!(!shelf.veil("k4", &veil(MAX_VEILED as usize - 5)));
+        shelf.unveil(&["k1".into(), "nothing".into()]);
+        assert!(shelf.veiled("k1").is_none() && shelf.veiled("k3").is_some());
+        shelf.close();
+        assert!(shelf.veiled("k3").is_none() && !shelf.veil("k5", &veil(1)));
     }
 }

@@ -14,6 +14,7 @@ use crate::{paper_page, picture_page};
 use crate::pool::Wake;
 use crate::session::FormBody;
 use crate::security::{fetch_document, Ahead, Embedding, Initiator, Piece};
+use crate::threads;
 
 mod supply;
 
@@ -190,7 +191,7 @@ impl Incoming {
         let (theirs_to_end, saves, flow) = (cancel.clone(), ask.saves, Arc::<Flow>::default());
         let served = ask.served;
         let (max_bytes, mut until, their_flow) = (ask.max_bytes, Instant::now() + ask.timeout, flow.clone());
-        let thread = std::thread::spawn(lean_sys::same_job(move || {
+        let thread = threads::start("document", move || {
             let send = |m| {
                 let sent = tx.send(m).is_ok();
                 theirs.wake();
@@ -222,7 +223,8 @@ impl Incoming {
                 end = Err(why);
             }
             send(Message::End(end));
-        }));
+        });
+        let thread = thread.map_err(|e| format!("no thread for the document: {e}"))?;
         match messages.recv() {
             Ok(Message::Head(head)) => {
                 let mut incoming = Incoming { kind: Kind::Html, messages, bytes: Vec::new(), end: None, wake, thread: Some(thread), cancel, flow };

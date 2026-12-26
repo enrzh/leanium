@@ -426,8 +426,10 @@ fn script_brings_fonts() {
           document.fonts.add(new FontFace('Mine', bytes, { unicodeRange: 'U+6d' }));
           out.push(w(b) === w(a));
           await new FontFace('Mine', 'url(gone.ttf)').load().catch((e) => out.push(e.name));
+          const damaged = new FontFace('Mine', new TextEncoder().encode('OTTO and rubbish after it, more than a header has'));
+          await damaged.loaded.catch((e) => out.push(e.name, damaged.status));
           document.querySelector('p').textContent = out;
         })();</script>";
     let s = shot(html, vec![("/mine.ttf", "Content-Type: font/ttf", impact)]);
-    assert_eq!(s.text(), "true,true,true,true,true,loaded,true,true,true,true,NetworkError");
+    assert_eq!(s.text(), "true,true,true,true,true,loaded,true,true,true,true,NetworkError,SyntaxError,error");
 }

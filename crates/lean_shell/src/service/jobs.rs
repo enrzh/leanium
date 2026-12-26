@@ -11,7 +11,7 @@ use lean_style::Url;
 use super::errands::{Errand, MAX_ERRANDS};
 use super::keeper::{Running, MAX_SCRIPT};
 use super::shelf::{Script, Scripts};
-use super::{fresh_id, lock, Guest, Hub, Phase, Place, Post, Refusal, Registration, State, Version, MAX_JOBS, MAX_REGISTRATIONS};
+use super::{fresh_id, lock, Guest, Hub, Later, Phase, Place, Post, Refusal, Registration, State, Version, MAX_JOBS, MAX_REGISTRATIONS};
 use crate::security::{fetch_for_service, Destination, Origin, PageSecurity, RequestMode, SubresourceRequest, SubresourceResponse};
 
 /// After a page was opened, there is a look for a newer script, if there was
@@ -234,11 +234,12 @@ impl Hub {
         let gone = || failed("the user has removed the data of the site");
         // What is there already.
         let net = lock(&self.state).net.upgrade().ok_or_else(|| failed("the browser is closing"))?;
-        let (framing, old) = {
+        let (framing, mut old, kept) = {
+            let _later = Later(self, place);
             let state = &mut *lock(&self.state);
             let part = state.part_of(job).ok_or_else(gone)?;
             let framing = part.framing.clone();
-            let mut old = None;
+            let (mut old, mut kept) = (None, None);
             if let Some(i) = part.registrations.iter().position(|r| r.scope == job.scope && !(r.gone && job.page.is_none())) {
                 let newest = part.registrations[i].newest().and_then(|v| part.versions.get(&v));
                 let same = newest.is_some_and(|v| v.url == job.url && v.module == job.module);
@@ -257,7 +258,10 @@ impl Hub {
                 let found = version.filter(|_| same).and_then(|v| Some((v, part.versions.get(&v)?.fresh.clone())));
                 let scripts = match found {
                     Some((_, Some(scripts))) => Some(scripts),
-                    Some((v, None)) => part.shelf.scripts(v).map(Arc::new),
+                    Some((v, None)) => {
+                        kept = Some((v, part.shelf.clone()));
+                        None
+                    }
                     None => None,
                 };
                 old = Some((id, checked, scripts));
@@ -266,8 +270,12 @@ impl Hub {
             } else if part.registrations.len() >= MAX_REGISTRATIONS {
                 return Err(("QuotaExceededError", "the site has too many service workers".into()));
             }
-            (framing, old)
+            (framing, old, kept)
         };
+        // Read without the lock.
+        if let (Some((_, _, scripts)), Some((version, shelf))) = (&mut old, kept) {
+            *scripts = shelf.scripts(version).map(Arc::new);
+        }
 
         // The script, and what it had imported.
         let own = PageSecurity::of_service(&job.url, &[], job.space, framing.clone());
@@ -294,6 +302,7 @@ impl Hub {
         }
         if let Some((id, _, Some(scripts))) = &old {
             if is_same(&net, &own, job, scripts, &script, stale) {
+                let _later = Later(self, place);
                 let state = &mut *lock(&self.state);
                 let part = state.part_of(job).ok_or_else(gone)?;
                 let i = part.registrations.iter().position(|r| r.id == *id).ok_or_else(|| failed("the registration is gone"))?;
@@ -309,6 +318,7 @@ impl Hub {
         let version = fresh_id();
         let known = old.map(|(id, ..)| id);
         let (registration, running) = {
+            let _later = Later(self, place);
             let state = &mut *lock(&self.state);
             let part = state.part_of(job).ok_or_else(gone)?;
             let registration = known.filter(|id| part.registrations.iter().any(|r| r.id == *id));
@@ -349,6 +359,7 @@ impl Hub {
         let Some(hears) = running.has_run() else {
             running.end();
             lock(&self.state).give_up(place, registration, version);
+            self.write_down(place);
             return Err(failed("the script of the service worker has failed"));
         };
         {
@@ -370,28 +381,32 @@ impl Hub {
 
         let install = running.begin(ServiceNote::new("install", 0, Vec::new()), true);
         let end = install.map_or_else(|| Err("the worker has ended".to_owned()), |id| running.settle(id));
-        let state = &mut *lock(&self.state);
-        if end.is_err() {
-            running.end();
-            state.give_up(place, registration, version);
-            return Ok(());
+        {
+            let _later = Later(self, place);
+            let state = &mut *lock(&self.state);
+            if end.is_err() {
+                running.end();
+                state.give_up(place, registration, version);
+                return Ok(());
+            }
+            running.is_installed();
+            let part = state.part_of(job).ok_or_else(gone)?;
+            let r = part.registration(registration).ok_or_else(gone)?;
+            r.slots[0] = None;
+            let waited = r.slots[1].replace(version);
+            if let Some(v) = part.versions.get_mut(&version) {
+                v.phase = Phase::Installed;
+            }
+            if let Some(i) = part.registrations.iter().position(|r| r.id == registration) {
+                part.keep_installed(i, waited);
+            }
+            if let Some(old) = waited {
+                part.leave_out(old);
+                state.running_at(place).filter(|w| w.version == old).for_each(|w| w.end());
+            }
         }
-        running.is_installed();
-        let part = state.part_of(job).ok_or_else(gone)?;
-        let r = part.registration(registration).ok_or_else(gone)?;
-        r.slots[0] = None;
-        let waited = r.slots[1].replace(version);
-        if let Some(v) = part.versions.get_mut(&version) {
-            v.phase = Phase::Installed;
-        }
-        if let Some(i) = part.registrations.iter().position(|r| r.id == registration) {
-            part.keep_installed(i, waited);
-        }
-        if let Some(old) = waited {
-            part.leave_out(old);
-            state.running_at(place).filter(|w| w.version == old).for_each(|w| w.end());
-        }
-        state.broadcast(place, registration, false);
+        // It is written down by now.
+        lock(&self.state).broadcast(place, registration, false);
         Ok(())
     }
 
@@ -419,6 +434,7 @@ impl Hub {
                 }
             }
             drop(state);
+            self.write_down(place);
             whom.tell("done", id, vec!["1".into()]);
             return self.tend(place);
         }
@@ -462,7 +478,10 @@ impl Hub {
     /// registration that was taken back ends.
     pub(super) fn tend(self: &Arc<Self>, place: &Place) {
         let mut ready = Vec::new();
+        // Dropped without the lock.
+        let mut _gone = None;
         {
+            let _later = Later(self, place);
             let state = &mut *lock(&self.state);
             let Some(part) = state.parts.get_mut(place) else { return };
             let ends = |r: &&Registration| r.gone && r.slots[0].is_none() && !r.moving && !r.slots.iter().flatten().any(|v| part.uses(*v));
@@ -486,7 +505,7 @@ impl Hub {
             }
             ends.into_iter().for_each(|id| state.remove(place, id));
             if state.parts.get(place).is_some_and(super::Part::is_empty) {
-                state.parts.remove(place);
+                _gone = state.parts.remove(place);
             }
         }
         // There are no more of them than registrations.
@@ -499,7 +518,8 @@ impl Hub {
     /// The version that waits becomes the active one. What was begun before the
     /// browser had ended is done again.
     pub(super) fn activate(self: &Arc<Self>, place: &Place, registration: u32) {
-        let (version, running) = {
+        let version = {
+            let _later = Later(self, place);
             let state = &mut *lock(&self.state);
             let Some(part) = state.parts.get_mut(place) else { return };
             let Some(r) = part.registration(registration) else { return };
@@ -535,15 +555,16 @@ impl Hub {
             part.tell_ready();
             state.broadcast(place, registration, false);
             // The old one ends by itself once it has nothing to do.
-            (new, state.run(self, place, new, None))
+            new
         };
-        if let Ok(running) = running {
+        if let Ok(running) = self.run(place, version) {
             // Whether that works makes no difference any more.
             if let Some(id) = running.begin(ServiceNote::new("activate", 0, Vec::new()), true) {
                 let _ = running.settle(id);
             }
         }
         {
+            let _later = Later(self, place);
             let state = &mut *lock(&self.state);
             // If the browser is closing, its event may not have come to its end.
             let closing = state.net.strong_count() == 0;
@@ -558,8 +579,8 @@ impl Hub {
                     }
                 }
             }
-            state.broadcast(place, registration, false);
         }
+        lock(&self.state).broadcast(place, registration, false);
         self.turn.notify_all();
         // Another one may wait by now.
         self.tend(place);
@@ -587,20 +608,13 @@ impl State {
 }
 
 impl super::Part {
-    /// Writes a registration down, with its versions that are installed. The
-    /// scripts of `old` are of no use after that.
-    fn keep_installed(&mut self, i: usize, old: Option<u32>) {
+    /// Has a registration be written down, with its versions that are installed, see
+    /// [`Later`]. The scripts of `old` are of no use after that.
+    fn keep_installed(&self, i: usize, old: Option<u32>) {
         let Some(r) = self.registrations.get(i).filter(|r| !r.gone) else { return };
         let [_, waiting, active] = r.slots;
         let find = |id: Option<u32>| id.and_then(|id| self.versions.get(&id));
-        if self.shelf.keep(r, find(active), find(waiting), old) {
-            // From now on they are read when they are needed.
-            for id in [waiting, active].into_iter().flatten() {
-                if let Some(v) = self.versions.get_mut(&id) {
-                    v.fresh = None;
-                }
-            }
-        }
+        self.shelf.keep(r, find(active), find(waiting), old);
     }
 }
 

@@ -224,13 +224,15 @@ pub(crate) fn ask_document(
     let mut bare = url.clone();
     bare.set_fragment(None);
     let (version, space, begun) = {
-        let state = &mut *lock(&hub.state);
-        let part = state.part(client.profile(), &place, frame.map(|f| &f.framing));
+        // Dropped without the lock.
+        let _gone;
+        let mut state = hub.open(client.profile(), &place, frame.map(|f| &f.framing));
+        let part = state.parts.get_mut(&place)?;
         let found = part.matching(&bare).and_then(|r| r.slots[2]).and_then(|v| part.versions.get(&v));
         // A public page does not reach what is more private, not even here.
         let found = found.filter(|v| asker <= v.space).map(|v| (v.id, v.space, v.phase == Phase::Activating));
         if part.is_empty() {
-            state.parts.remove(&place);
+            _gone = state.parts.remove(&place);
         }
         found?
     };
@@ -276,7 +278,8 @@ impl Hub {
         loop {
             let v = state.parts.get(place)?.versions.get(&version).filter(|v| v.hears)?;
             if v.phase == Phase::Activated {
-                return state.run(self, place, version, None).ok();
+                drop(state);
+                return self.run(place, version).ok();
             }
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() || cancel.is_some_and(CancelHandle::is_cancelled) {
@@ -325,7 +328,7 @@ fn exchange(
         // Script has only passed on a name for it.
         let found = match veil.parse() {
             Ok(id) => running.veil(id),
-            Err(_) => lock(&hub.state).parts.get_mut(&running.place).and_then(|p| p.shelf.veiled(veil)).map(Arc::new),
+            Err(_) => hub.shelf(&running.place).and_then(|shelf| shelf.veiled(veil)).map(Arc::new),
         };
         let Some(veil) = found else { return End::Lost };
         let Veil { status, url, headers, body } = &*veil;

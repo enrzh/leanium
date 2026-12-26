@@ -155,6 +155,27 @@ fn the_window_and_the_page_can_be_read_and_used() {
     });
 }
 
+#[test]
+fn a_part_of_a_tab_never_means_another_tab() {
+    let (mut t, at) = (Bench::new(false), serve());
+    t.b.read_aloud(true);
+    t.open(&format!("{at}/"));
+    for path in ["/spell", "/?last"] {
+        t.b.open_tab(&format!("{at}{path}"), false, Instant::now());
+        t.until("the tab", |t| t.b.complete() && !t.b.loading());
+    }
+    let (tab, close) = (t.part("Tab", "spell"), t.part("Button", "Close spell"));
+    // One before it goes after it was read out.
+    assert!(t.b.close_tab(0, Instant::now()));
+    assert!(t.b.reader_wants(tab, Touch::Press, Instant::now()));
+    assert_eq!(t.b.title(), "spell");
+    assert!(t.b.reader_wants(close, Touch::Press, Instant::now()));
+    assert_eq!((t.b.tab_count().0, t.b.title()), (1, "one"));
+    // It is gone, and the last tab stays.
+    assert!(t.b.reader_wants(close, Touch::Press, Instant::now()));
+    assert_eq!(t.b.tab_count().0, 1);
+}
+
 struct Counts(usize);
 
 impl TreeChangeHandler for Counts {

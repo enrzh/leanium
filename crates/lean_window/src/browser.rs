@@ -320,6 +320,8 @@ impl Shown {
 
 #[derive(Default)]
 struct Tab {
+    /// Stays the same wherever the tab is.
+    number: access::TabNumber,
     /// Where a page wants to go by itself as soon as someone has seen it.
     later: Option<Navigation>,
     /// Since when it has done so without being on screen.
