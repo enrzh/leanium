@@ -95,6 +95,12 @@ struct Bench {
     screen: Arc<Mutex<Vec<bool>>>,
     /// How often it was asked where the user is.
     asked: Arc<Mutex<usize>>,
+    /// Who waits for the answer to that, if it takes its time.
+    late: Arc<Mutex<Option<Vec<Sender<Option<lean_sys::Place>>>>>>,
+}
+
+fn here() -> Option<lean_sys::Place> {
+    Some(lean_sys::Place { latitude: 52.5, longitude: 13.4, accuracy: 50.0, ..lean_sys::Place::default() })
 }
 
 impl Bench {
@@ -119,10 +125,14 @@ impl Bench {
             true
         };
         let asked = Arc::new(Mutex::new(0usize));
-        let theirs = asked.clone();
+        let late = Arc::new(Mutex::new(None::<Vec<Sender<Option<lean_sys::Place>>>>));
+        let (theirs, waits) = (asked.clone(), late.clone());
         let find = move |tell: Sender<Option<lean_sys::Place>>| {
             *theirs.lock().unwrap() += 1;
-            tell.send(Some(lean_sys::Place { latitude: 52.5, longitude: 13.4, accuracy: 50.0, ..lean_sys::Place::default() })).unwrap();
+            match &mut *waits.lock().unwrap() {
+                Some(all) => all.push(tell),
+                None => tell.send(here()).unwrap(),
+            }
         };
         let options = Options {
             keeper: Some(Keeper(Arc::new(keep))),
@@ -132,9 +142,28 @@ impl Bench {
             pasteboard: Some(Pasteboard { text: Arc::new(|| "copied".into()), put_text: Arc::new(copy), put_picture: Arc::new(|_| false), put_secret: Arc::new(|_| false) }),
             notifier: Some(Notifier(Arc::new(show))),
             profile,
+            windows: true,
             ..Options::default()
         };
-        Bench { b: Browser::new(options, SIZE, 1.0, waker), pixels: vec![0; (SIZE.0 * SIZE.1) as usize], wake, shown, copied, screen, asked }
+        Bench { b: Browser::new(options, SIZE, 1.0, waker), pixels: vec![0; (SIZE.0 * SIZE.1) as usize], wake, shown, copied, screen, asked, late }
+    }
+
+    /// The tab in front gets a window of its own, which is the one that is looked at from now on.
+    /// Returns the old one.
+    fn move_tab(&mut self) -> Browser {
+        let (key, mods) = parse_key("cmd+alt+t").unwrap();
+        self.b.key(&key, mods, Instant::now());
+        assert!(self.b.choose_menu("Move Tab to New Window", Instant::now()), "{:?}", self.b.menu());
+        let wish = self.b.take_wish().expect("a window");
+        let new = self.b.house().open(wish, SIZE, 1.0);
+        std::mem::replace(&mut self.b, new)
+    }
+
+    /// Opens a page in another tab.
+    fn open_beside(&mut self, url: &str) {
+        self.b.open_tab(url, false, Instant::now());
+        self.step();
+        self.until("the page", |t| t.b.complete() && !t.b.loading() && t.b.url() == url);
     }
 
     fn step(&mut self) {
@@ -375,6 +404,51 @@ fn a_frame_keeps_the_screen_on_while_it_is_there() {
         t.until("the screen", |t| t.screen.lock().unwrap().len() == 3);
         t.b.eval("document.querySelector('iframe').remove()");
         t.until("the end", |t| *t.screen.lock().unwrap() == [true, false, true, false]);
+    }
+}
+
+#[test]
+fn what_a_page_waits_for_goes_along_to_another_window() {
+    for page_processes in [false, true] {
+        let at = serve();
+        let mut t = Bench::new(page_processes, None);
+        t.open(&format!("{at}/"));
+        // The question itself.
+        t.open_beside(&format!("{at}/place"));
+        t.titled("1 no 1");
+        t.click(WRITE);
+        let question = format!("{at} wants to know where you are");
+        t.asked(&question);
+        let first = t.move_tab();
+        assert_eq!(first.permission_question(), None);
+        t.asked(&question);
+        *t.late.lock().unwrap() = Some(Vec::new());
+        t.answer(true);
+        t.until("the search", |t| t.late.lock().unwrap().as_ref().is_some_and(|all| all.len() == 1));
+        // The answer to it, which comes after another move.
+        t.open_beside(&format!("{at}/other"));
+        t.b.select_tab(0, Instant::now());
+        let second = t.move_tab();
+        let waits = t.late.lock().unwrap().take().unwrap();
+        waits.iter().for_each(|w| w.send(here()).unwrap());
+        t.titled("2 at 52.5 null");
+        drop((first, second));
+    }
+}
+
+#[test]
+fn the_screen_may_go_dark_when_a_tab_moves_and_its_page_knows() {
+    for page_processes in [false, true] {
+        let at = serve();
+        let mut t = Bench::new(page_processes, None);
+        t.open(&format!("{at}/"));
+        t.open_beside(&format!("{at}/awake"));
+        t.titled("1 on screen");
+        assert_eq!(*t.screen.lock().unwrap(), [true]);
+        let old = t.move_tab();
+        t.titled("2 over true");
+        assert_eq!(*t.screen.lock().unwrap(), [true, false]);
+        drop(old);
     }
 }
 

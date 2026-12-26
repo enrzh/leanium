@@ -114,7 +114,7 @@ impl Locator {
 }
 
 /// A page that waits for its place.
-struct Search {
+pub(super) struct Search {
     page: PageId,
     numbers: Vec<u32>,
     answer: Receiver<Option<Place>>,
@@ -263,6 +263,16 @@ impl Browser {
         self.notices.3.push(Search { page, numbers: vec![number], answer, until: now + SEARCH });
     }
 
+    /// That this page waits for its place, for another window.
+    pub(super) fn take_search(&mut self, page: PageId) -> Option<Search> {
+        let all = &mut self.notices.3;
+        all.iter().position(|s| s.page == page).map(|at| all.swap_remove(at))
+    }
+
+    pub(super) fn put_search(&mut self, search: Search) {
+        self.notices.3.push(search);
+    }
+
     /// Tells pages where the user is, once that is known.
     fn tend_searches(&mut self, now: Instant) {
         let mut done = Vec::new();
@@ -314,6 +324,11 @@ impl Browser {
             }
             None => self.answer_wish(index, from_loading, number, None),
         }
+    }
+
+    /// Whether this page keeps the screen on.
+    pub(super) fn is_awake_for(&self, page: PageId) -> bool {
+        self.notices.2.as_ref().is_some_and(|held| held.0 == page)
     }
 
     /// Also when the window is closed.
