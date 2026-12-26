@@ -2607,6 +2607,10 @@ impl Browser {
         let loaded = self.tabs.get(index).and_then(|t| t.loading.as_ref()?.info.as_ref());
         let viewport = self.viewport_for(loaded.map_or("", |i| i.url.as_str()));
         let active = index == self.active;
+        if active {
+            // The page that was asked says nothing any more.
+            self.contains = Some(false);
+        }
         let Some(t) = self.tabs.get_mut(index) else {
             return;
         };
