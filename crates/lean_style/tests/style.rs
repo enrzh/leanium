@@ -4207,6 +4207,9 @@ fn a_baseline_for_the_content_of_a_place_shows_both_halves() {
         ("place-content", "center center", "center"),
         ("place-items", "first baseline", "baseline"),
         ("place-self", "last baseline", "last baseline"),
+        ("place-items", "center legacy", "center legacy"),
+        ("place-items", "center legacy center", "center legacy center"),
+        ("place-items", "center center legacy", "center legacy center"),
     ] {
         let got = check_declaration(property, value);
         let want = DeclarationCheck::Valid(said.into());

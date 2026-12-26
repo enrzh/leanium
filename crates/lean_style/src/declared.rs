@@ -646,12 +646,17 @@ fn join(parts: &[String]) -> String {
 }
 
 /// Makes one part of `safe` and `unsafe` and the position behind them, and of
-/// `last baseline`.
+/// `last baseline` and `legacy left`.
 fn join_positions(parts: Vec<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::with_capacity(parts.len());
+    let is_side = |p: &str| matches!(p, "left" | "right" | "center");
     for p in parts {
+        let others = out.len() > 1;
         match out.last_mut() {
             Some(l) if matches!(&**l, "safe" | "unsafe" | "last") => *l = format!("{l} {p}"),
+            // Only what is said of `justify-items`, which is the second.
+            Some(l) if l == "legacy" && is_side(&p) => *l = format!("legacy {p}"),
+            Some(l) if others && p == "legacy" && is_side(l) => *l = format!("legacy {l}"),
             _ => out.push(p),
         }
     }
