@@ -222,7 +222,7 @@ fn the_real_request_gets_the_answer_once() {
         p.until("said()", "a load,b load,c load,d load,e load");
         p.eval(
             "window.got = []; window.script = (src) => document.head.append(Object.assign(document.createElement('script'), { src }));
-             script('/a.js'); fetch('/b.txt').then(r => r.text()).then(t => got.push(t)); import('/cm.js').then(m => got.push(m.default));
+             script('/a.js'); fetch('/b.txt').then(r => r.text()).then(t => got.push(t)); import('http://a.test/cm.js').then(m => got.push(m.default));
              fetch('/d.txt').then(r => r.text()).then(t => got.push('d ' + t)); link('sheet', { rel: 'stylesheet', href: '/e.css' }); 0",
         );
         p.until("got.sort().join() + ' ' + window.ran + ' ' + log.includes('sheet load')", "d text,module,text 1 true");

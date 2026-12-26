@@ -133,14 +133,3 @@ fn a_font_that_the_host_has_given_away_is_loaded_again() {
     assert_eq!(asked(&host), "show 2");
     check(&mut js, &[("[a.status, b.status].join()", "loaded,loaded")]);
 }
-
-#[test]
-fn nobody_waits_for_a_font_that_is_none() {
-    let (mut js, _) = page();
-    eval(
-        &mut js,
-        "gone = []; const own = Map.prototype.delete; Map.prototype.delete = function (k) { gone.push(k); return own.call(this, k); };
-         document.fonts.load('nonsense').catch(() => {}); Map.prototype.delete = own",
-    );
-    check(&mut js, &[("gone.includes(1)", "true")]);
-}

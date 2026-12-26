@@ -260,9 +260,11 @@ mod tests {
             timeout: Duration::from_secs(5),
         };
         threads::without(|| fetcher.submit(1, job()));
-        assert!(matches!(fetcher.next(Duration::from_secs(5)), Some((1, Err(_)))));
+        // Who waits may be woken for nothing.
+        let next = || (0..100).find_map(|_| fetcher.next(Duration::from_secs(5)));
+        assert!(matches!(next(), Some((1, Err(_)))));
         // The next one finds a thread again.
         fetcher.submit(2, job());
-        assert!(matches!(fetcher.next(Duration::from_secs(5)), Some((2, Ok(_)))));
+        assert!(matches!(next(), Some((2, Ok(_)))));
     }
 }
