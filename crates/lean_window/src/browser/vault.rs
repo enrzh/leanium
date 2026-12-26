@@ -10,6 +10,7 @@
 //! weak; what he types is in memory that is wiped. Someone who has the window read to him is
 //! never told one.
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use lean_ipc::access::{state, Role};
@@ -20,6 +21,7 @@ use lean_shell::security::Origin;
 use lean_style::Url;
 
 use super::access::Parts;
+use super::files::Wanted;
 use super::passwords::Errand;
 use super::{menu, type_into, Above, Browser};
 use crate::input::{Key, Mods};
@@ -27,6 +29,7 @@ use crate::page::PageId;
 use crate::passwords::allowed;
 use crate::settings::PASSWORDS;
 use crate::strength::{self, Marks};
+use crate::transfer::{Found, Login};
 use crate::ui::{self, Toolbar, ACCENT, FAINT, FIELD, INK, SURFACE, TEXT};
 use crate::urlbar::LineEdit;
 use crate::{clipboard, generator};
@@ -56,6 +59,8 @@ const WARNS: Color = Color::rgb(179, 38, 30);
 pub(super) enum Deed {
     Search,
     Add,
+    Import,
+    Export,
     Clear,
     Show(u64),
     Copy(u64),
@@ -69,6 +74,7 @@ pub(super) enum Deed {
     Password,
     Make,
     Save,
+    Replace,
     Yes,
     Cancel,
 }
@@ -93,6 +99,9 @@ impl Deed {
                 Deed::Save => 8,
                 Deed::Yes => 9,
                 Deed::Cancel => 10,
+                Deed::Import => 11,
+                Deed::Export => 12,
+                Deed::Replace => 13,
                 Deed::Show(id) => of(id, 0),
                 Deed::Copy(id) => of(id, 1),
                 Deed::Change(id) => of(id, 2),
@@ -107,6 +116,7 @@ enum Look {
     Button,
     Primary,
     Text,
+    Check,
 }
 
 /// A part of the page that does something, in CSS px of the window.
@@ -165,6 +175,7 @@ impl Hidden {
 enum Sure {
     Delete(u64),
     Clear,
+    Export,
 }
 
 /// A smaller window over the list.
@@ -172,6 +183,15 @@ enum Card {
     /// A login to add, or to change if it has a number.
     Edit { id: Option<u64>, site: LineEdit, name: LineEdit, password: Hidden, says: &'static str },
     Sure { what: Sure, title: &'static str, lines: Vec<String>, yes: &'static str },
+    /// What an import would do.
+    Preview { plan: Plan, replaces: bool, lines: Vec<String> },
+}
+
+/// The logins of a file, by what is saved already.
+struct Plan {
+    new: Vec<Login>,
+    /// Another password is saved for these.
+    differ: Vec<Login>,
 }
 
 /// A password in sight.
@@ -376,8 +396,14 @@ impl Browser {
         let usable = { let store = self.store(); store.passwords.is_usable() && !store.passwords.is_broken() };
         if usable {
             button(Deed::Add, "Add a password", top + 88.0);
+            if self.options.chooser.is_some() {
+                button(Deed::Import, "Import\u{2026}", top + 88.0);
+            }
         }
         let unlocks = self.options.authenticator.is_some();
+        if unlocks && self.options.saver.is_some() && !v.rows.is_empty() {
+            button(Deed::Export, "Export\u{2026}", top + 88.0);
+        }
         let rows = top + 130.0;
         let mut y = rows;
         for r in v.listed() {
@@ -422,7 +448,8 @@ impl Browser {
         let x = ((w - width) / 2.0).max(0.0).round();
         let height = match card {
             Card::Edit { .. } => 3.0 * 54.0 + 118.0,
-            Card::Sure { lines, .. } => 86.0 + lines.len() as f32 * LINE + 8.0,
+            Card::Sure { lines, .. } => 94.0 + lines.len() as f32 * LINE,
+            Card::Preview { lines, .. } => 124.0 + lines.len() as f32 * LINE,
         };
         // It is never over the bars, and its buttons are in sight as long as there is room.
         let y = (ui::HEIGHT + 24.0).min((h - height).max(ui::HEIGHT));
@@ -445,6 +472,16 @@ impl Browser {
                 let area = Rect::new(x + PAD, y + height - PAD - 30.0, self.toolbar.width_of("Make one") + 24.0, 30.0);
                 controls.push(Control { deed: Deed::Make, label: "Make one", area, look: Look::Button });
                 controls.extend([cancel, save]);
+            }
+            Card::Preview { plan, replaces, lines } => {
+                if !plan.differ.is_empty() {
+                    let area = Rect::new(x + PAD, y + 48.0 + lines.len() as f32 * LINE, width - 2.0 * PAD, 22.0);
+                    controls.push(Control { deed: Deed::Replace, label: "Replace the saved ones that differ", area, look: Look::Check });
+                }
+                let works = !plan.new.is_empty() || *replaces;
+                let yes = works.then(|| button(Deed::Yes, "Import", Look::Primary));
+                controls.push(button(Deed::Cancel, if works { "Cancel" } else { "Close" }, Look::Button));
+                controls.extend(yes);
             }
             Card::Sure { yes, .. } => {
                 let yes = button(Deed::Yes, *yes, Look::Primary);
@@ -655,6 +692,22 @@ impl Browser {
                 let done = self.store().passwords.ask_again(self.shared.client.profile(), &site);
                 self.tell(if done { "You will be asked again".into() } else { "This could not be saved".into() });
             }
+            Deed::Import => self.choose_file(Wanted::Logins),
+            Deed::Export => {
+                let lines = [
+                    "Every password is in the clear in the file. Whoever can",
+                    "read it has all of them, also in a backup or a cloud.",
+                    "Delete it as soon as you do not need it any more.",
+                ];
+                let lines = lines.map(str::to_owned).to_vec();
+                v.open_card(Card::Sure { what: Sure::Export, title: "Export all passwords?", lines, yes: "Export" }, Deed::Cancel);
+            }
+            Deed::Replace => {
+                if let Some(Card::Preview { replaces, .. }) = &mut v.card {
+                    *replaces = !*replaces;
+                }
+            }
+            Deed::Yes if matches!(v.card, Some(Card::Preview { .. })) => self.take_plan(),
             Deed::Make => {
                 if let (Some(Card::Edit { password, .. }), Some(new)) = (&mut v.card, generator::password(&FieldRules::default())) {
                     password.set(&new);
@@ -667,6 +720,7 @@ impl Browser {
                 let what = *what;
                 v.close_card();
                 let done = match what {
+                    Sure::Export => return self.unlock(Errand::Export),
                     Sure::Delete(id) => self.store().passwords.remove(self.shared.client.profile(), id),
                     Sure::Clear => self.clear_passwords(),
                 };
@@ -707,6 +761,64 @@ impl Browser {
         if let Some(Card::Edit { says: old, .. }) = &mut v.card {
             *old = says;
         }
+    }
+
+    /// The user has chosen a file: he sees what is in it before anything is saved.
+    pub(super) fn preview(&mut self, found: Found) {
+        let count = found.logins.len();
+        let (mut new, mut differ): (Vec<Login>, Vec<Login>) = (Vec::new(), Vec::new());
+        let (mut same, mut twice) = (0usize, 0usize);
+        let room = {
+            let store = self.store();
+            let (p, profile) = (&store.passwords, self.shared.client.profile());
+            let mut seen: HashSet<(String, String)> = HashSet::new();
+            for l in found.logins {
+                // The first one counts if a file has several.
+                if !seen.insert((l.origin.clone(), l.name.clone())) {
+                    twice += 1;
+                    continue;
+                }
+                match p.at(&l.origin, &l.name).map(|id| p.open(profile, id, &l.origin)) {
+                    None => new.push(l),
+                    Some(Some((_, old))) if old == l.password => same += 1,
+                    Some(_) => differ.push(l),
+                }
+            }
+            p.room()
+        };
+        let lines = [
+            (count, format!("{count} in the file")),
+            (new.len(), format!("{} new", new.len())),
+            (same, format!("{same} saved already")),
+            (differ.len(), format!("{} with another password than the saved one", differ.len())),
+            (twice, format!("{twice} more than once in the file; the first one counts")),
+            (found.left_out, format!("{} left out: no login, or none for a page with https", found.left_out)),
+            (new.len().saturating_sub(room), format!("There is only room for {room} more")),
+        ];
+        let mut lines: Vec<String> = lines.into_iter().filter(|l| l.0 > 0).map(|l| l.1).collect();
+        lines.push("The file has all of them in the clear: delete it afterwards.".into());
+        let Some(v) = self.vault_mut() else {
+            return self.tell("Nothing was imported: the list was closed".into());
+        };
+        v.open_card(Card::Preview { plan: Plan { new, differ }, replaces: false, lines }, Deed::Cancel);
+        self.dirty = true;
+    }
+
+    /// Saves what the preview has shown.
+    fn take_plan(&mut self) {
+        let Some(v) = self.vault_mut() else { return };
+        let Some(Card::Preview { plan, replaces, .. }) = v.card.take() else { return };
+        v.close_card();
+        let mut all = plan.new;
+        if replaces {
+            all.extend(plan.differ);
+        }
+        let done = self.store().passwords.save_all(self.shared.client.profile(), &all, replaces);
+        self.tell(match done {
+            Some((saved, 0)) => format!("Imported {saved} passwords. Now delete the file"),
+            Some((saved, left)) => format!("Imported {saved} passwords, no room for {left}. Now delete the file"),
+            None => "Nothing was imported".into(),
+        });
     }
 
     // ----- how it looks -----
@@ -800,13 +912,14 @@ impl Browser {
             Some(Card::Edit { id: None, .. }) => "Add a password",
             Some(Card::Edit { .. }) => "Change a password",
             Some(Card::Sure { title, .. }) => *title,
+            Some(Card::Preview { .. }) => "Import passwords",
         };
         let role = if v.card.is_some() { Role::Dialog } else { Role::Region };
         let group = parts.add(0, NUMBERS, role, title, places.card.unwrap_or(all));
         parts.set(v.card.is_some(), state::MODAL);
         let mut said: Vec<String> = Vec::new();
         match &v.card {
-            Some(Card::Sure { lines, .. }) => said.extend(lines.iter().cloned()),
+            Some(Card::Sure { lines, .. } | Card::Preview { lines, .. }) => said.extend(lines.iter().cloned()),
             Some(Card::Edit { says, .. }) => said.push((*says).to_owned()),
             None => {}
         }
@@ -827,11 +940,14 @@ impl Browser {
                 Deed::Search => Role::SearchField,
                 Deed::Password => Role::PasswordField,
                 Deed::Site | Deed::Name => Role::TextField,
+                Deed::Replace => Role::CheckBox,
                 _ => Role::Button,
             };
             parts.add(group, c.deed.number(), role, of.as_deref().unwrap_or(c.label), c.area);
             parts.set(true, state::PRESSABLE);
             parts.set(c.deed.is_text(), state::FOCUSABLE);
+            parts.set(c.deed == Deed::Replace, state::CHECKABLE);
+            parts.set(is_checked(v, c.deed), state::CHECKED);
             match (&v.card, c.deed) {
                 (_, Deed::Search) => parts.say(v.search.text()),
                 (Some(Card::Edit { site, .. }), Deed::Site) => parts.say(site.text()),
@@ -882,7 +998,8 @@ fn draw_card(t: &Toolbar, l: &mut DisplayList, card: &Card, r: Rect) {
             }
             t.text(l, says, TEXT, left, r.y + r.height - PAD - 48.0, WARNS);
         }
-        Card::Sure { title, lines, .. } => {
+        Card::Sure { lines, .. } | Card::Preview { lines, .. } => {
+            let title = if let Card::Sure { title, .. } = card { *title } else { "Import passwords" };
             t.text(l, title, 16.0, left, r.y + 24.0, INK);
             l.push_clip_rect(Rect::new(left, r.y, r.width - 2.0 * PAD, r.height));
             for (i, line) in lines.iter().enumerate() {
@@ -893,11 +1010,26 @@ fn draw_card(t: &Toolbar, l: &mut DisplayList, card: &Card, r: Rect) {
     }
 }
 
+fn is_checked(v: &Vault, deed: Deed) -> bool {
+    deed == Deed::Replace && matches!(v.card, Some(Card::Preview { replaces: true, .. }))
+}
+
 fn draw_control(t: &Toolbar, l: &mut DisplayList, c: &Control, r: Rect, v: &Vault, has_keys: bool) {
     let focused = has_keys && v.focus == c.deed;
     let radius = CornerRadii::uniform(6.0);
     if focused || c.look == Look::Text {
         l.fill_rounded_rect(Rect::new(r.x - 1.5, r.y - 1.5, r.width + 3.0, r.height + 3.0), CornerRadii::uniform(7.5), if focused { ACCENT } else { FAINT });
+    }
+    if c.look == Look::Check {
+        let square = Rect::new(r.x + 2.0, r.y + 4.0, 14.0, 14.0);
+        l.fill_rounded_rect(r, radius, SURFACE);
+        l.fill_rounded_rect(square, CornerRadii::uniform(3.0), if is_checked(v, c.deed) { ACCENT } else { FAINT });
+        if is_checked(v, c.deed) {
+            t.centered(l, "\u{2713}", 12.0, square, SURFACE);
+        } else {
+            l.fill_rounded_rect(Rect::new(square.x + 1.0, square.y + 1.0, 12.0, 12.0), CornerRadii::uniform(2.0), SURFACE);
+        }
+        return t.text(l, c.label, TEXT, r.x + 24.0, r.y + r.height / 2.0, INK);
     }
     if c.look != Look::Text {
         let (back, ink) = if c.look == Look::Primary { (ACCENT, SURFACE) } else { (FIELD, INK) };

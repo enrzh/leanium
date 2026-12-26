@@ -59,6 +59,7 @@ mod asks;
 mod blink;
 mod copy;
 mod dialogs;
+mod files;
 mod leave;
 mod lost;
 mod menu;
@@ -127,6 +128,32 @@ out";
     }
 }
 
+/// Asks the user where to save a file, with a name to begin with, and waits for the answer.
+#[derive(Clone)]
+pub struct Saver(pub Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>);
+
+impl std::fmt::Debug for Saver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Saver")
+    }
+}
+
+impl Saver {
+    /// The dialog of the system, which also asks before a file is replaced.
+    pub fn of_system() -> Option<Saver> {
+        const SCRIPT: &str = "on run argv
+return POSIX path of (choose file name default name (item 1 of argv)) & character id 0
+end run";
+        cfg!(target_os = "macos").then(|| {
+            Saver(Arc::new(|name| {
+                let out = std::process::Command::new("/usr/bin/osascript").args(["-e", SCRIPT, name]).output().ok()?;
+                let text = String::from_utf8(out.stdout).ok().filter(|_| out.status.success())?;
+                text.split_once('\0').map(|(path, _)| path).filter(|p| p.starts_with('/')).map(PathBuf::from)
+            }))
+        })
+    }
+}
+
 /// Settings.
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -158,6 +185,8 @@ pub struct Options {
     pub downloads: Option<PathBuf>,
     /// Asks the user for files that a form is to send.
     pub chooser: Option<Chooser>,
+    /// Asks him where to save a file with his passwords. Without it none is written.
+    pub saver: Option<Saver>,
     /// The clipboard, for pictures and for pages that may read it.
     pub pasteboard: Option<clipboard::Pasteboard>,
     /// Shows notifications of pages that the user has allowed that; without it none may.
@@ -207,6 +236,7 @@ impl Default for Options {
             profile: None,
             downloads: None,
             chooser: None,
+            saver: None,
             pasteboard: None,
             notifier: None,
             languages: Vec::new(),

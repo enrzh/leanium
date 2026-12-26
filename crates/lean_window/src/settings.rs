@@ -185,8 +185,15 @@ impl Store {
             field("Search engine", "search", s.search.as_deref(), "default; else https://host/?q=%s"),
             field("Start page", "start-page", s.start_page.as_deref(), "new tab"),
             self.permissions.list(),
-            self.password_list(),
+            self.password_list() + &self.bookmark_list(),
         ))
+    }
+
+    fn bookmark_list(&self) -> String {
+        format!(
+            "<h2>Bookmarks</h2><p>{} are kept. Those of another browser come from the HTML file that it exports.</p><form method=get action=\"{FORM}\"><input type=hidden name=import value=bookmarks><button>Import a file</button></form>",
+            self.bookmarks.len()
+        )
     }
 
     /// The way to `about:passwords`, and to delete all. No name or origin is in this page: it

@@ -166,7 +166,7 @@ Open:
 | Printing | Only as a PDF file, see M3. |
 | Accessibility tree | No code. |
 | Spell check | No code (`spellcheck` is only an attribute name). |
-| Password storage | Saved in encrypted profiles after a question in the bar, offered on the same origin, filled after a click or a key; `lean_window/tests/passwords.rs`, not built or run yet. Not in frames, no import, no generator. |
+| Password storage | Saved in encrypted profiles after a question in the bar, offered on the same origin, filled after a click or a key; `lean_window/tests/passwords.rs`, not built or run yet. New ones are made for a field that wants one, from the system's random numbers; `about:passwords` lists, shows, copies, changes and deletes them, marks weak and reused ones, reads the CSV files of Chrome, Safari, Firefox and Bitwarden and writes one; `lean_window/tests/vault.rs`, not built or run yet either. Not in frames. |
 | GPU compositing | An experiment, see M3. |
 | Linux and Windows builds | No build or test elsewhere than macOS is recorded. `lean_sys` has Linux branches for memory and pressure, the window has Linux and Windows data-directory paths; the window clipboard and the allocator switch are macOS code. |
 | DevTools, extensions | No code; later, see "Scope". |

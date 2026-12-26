@@ -9,6 +9,8 @@ use lean_ipc::secret::{Secret, MAX_NAME, MAX_PASSWORD};
 use lean_net::Profile;
 use lean_style::Url;
 
+use crate::transfer::Login;
+
 const HEAD: &str = "leanium-passwords 1";
 /// Their name in the profile, see [`Profile::remove_secrets`].
 pub const FILE: &str = "passwords";
@@ -124,6 +126,11 @@ impl Passwords {
         &self.never
     }
 
+    /// So many more can be saved.
+    pub fn room(&self) -> usize {
+        MAX_ENTRIES.saturating_sub(self.all.len())
+    }
+
     /// The logins of exactly this origin, the latest first.
     pub fn of<'a>(&'a self, origin: &'a str) -> impl Iterator<Item = &'a Entry> + 'a {
         self.all.iter().rev().filter(move |e| e.origin == origin)
@@ -211,6 +218,33 @@ impl Passwords {
             }
             room
         })
+    }
+
+    /// Saves many at once. One that is there already only gets another password if
+    /// `replaces`. Returns how many are saved now, and how many had no room; `None` if
+    /// nothing was written.
+    pub fn save_all(&mut self, profile: &Profile, logins: &[Login], replaces: bool) -> Option<(usize, usize)> {
+        let (mut saved, mut left) = (0, 0);
+        let done = self.change(profile, |p| {
+            for l in logins {
+                let fits = l.name.len() <= MAX_NAME && (1..=MAX_PASSWORD).contains(&l.password.expose().len());
+                let old = p.at(&l.origin, &l.name);
+                if !fits || !allowed(&l.origin) || old.is_some() && !replaces {
+                    continue;
+                }
+                if old.is_none() && p.all.len() >= MAX_ENTRIES {
+                    left += 1;
+                    continue;
+                }
+                // Without this one the others are not saved either.
+                let Some(sealed) = profile.seal_secret(&about(&l.origin, &l.name), l.password.expose().as_bytes()) else { return false };
+                p.all.retain(|e| Some(e.id) != old);
+                p.put(l.origin.clone(), l.name.clone(), sealed);
+                saved += 1;
+            }
+            true
+        });
+        done.then_some((saved, left))
     }
 
     /// The user does not want to be asked about a site any more.

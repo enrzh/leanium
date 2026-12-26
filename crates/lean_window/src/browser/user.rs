@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use lean_shell::session::Navigation;
 use lean_style::Url;
 
+use super::files::Wanted;
 use super::{Above, Browser, Kind};
 use crate::import;
 use crate::input::{Key, Mods};
@@ -77,14 +78,18 @@ impl Browser {
     }
 
     fn import(&mut self, path: &str) {
-        let text = match import::read(path) {
-            Ok(text) => text,
-            Err(e) => return self.tell(e),
-        };
+        match import::read(path) {
+            Ok(text) => self.import_text(&text),
+            Err(e) => self.tell(e),
+        }
+    }
+
+    /// Takes the bookmarks of a file.
+    pub(super) fn import_text(&mut self, text: &str) {
         let (added, kept) = {
             let mut store = self.store();
             let before = store.bookmarks.len();
-            import::parse(&text, |url, title, folder| {
+            import::parse(text, |url, title, folder| {
                 store.bookmarks.add(url, title, folder);
             });
             let added = store.bookmarks.len() - before;
@@ -163,6 +168,10 @@ impl Browser {
         }
         if pairs.iter().any(|p| p.0 == "passwords" && p.1 == "open") {
             self.load(index, Navigation::to(PASSWORDS), Kind::New, now);
+            return true;
+        }
+        if pairs.iter().any(|p| p.0 == "import" && p.1 == "bookmarks") {
+            self.choose_file(Wanted::Bookmarks);
             return true;
         }
         let mut all = true;

@@ -73,8 +73,8 @@ usage: leanium-window [OPTIONS] [URL]
 
 In the address bar: Cmd+D (Ctrl+D) keeps a bookmark or removes it,
 about:bookmarks lists them, about:bookmarks?import=FILE reads an exported
-bookmarks file, about:settings shows the settings
-and the saved passwords. Cmd++, Cmd+- and Cmd+0
+bookmarks file, about:settings shows the settings,
+about:passwords the saved passwords. Cmd++, Cmd+- and Cmd+0
 (Ctrl) make the pages of a site larger, smaller, or as they were.
 
 Exit codes: 0 success, 1 the script failed, 2 wrong usage, 3 no window possible.";
@@ -234,6 +234,7 @@ fn parse_args() -> Result<Args, String> {
     }
     if a.script.is_none() {
         a.options.chooser = lean_window::Chooser::of_system();
+        a.options.saver = lean_window::Saver::of_system();
         a.options.notifier = lean_window::Notifier::of_system();
         a.options.pasteboard = Some(lean_window::Pasteboard::of_system());
         a.options.languages = lean_sys::languages();

@@ -68,13 +68,14 @@ pub mod streams;
 mod strength;
 pub mod threads;
 pub mod tiles;
+mod transfer;
 pub mod ui;
 pub mod urlbar;
 mod zoom;
 
 #[cfg(target_os = "macos")]
 pub use browser::wanted;
-pub use browser::{Answer, Authenticator, Browser, Checker, Chooser, Notifier, Options, Reading, WhenChecked, NO_SEARCH};
+pub use browser::{Answer, Authenticator, Browser, Checker, Chooser, Notifier, Options, Reading, Saver, WhenChecked, NO_SEARCH};
 pub use clipboard::{keep_inside, Pasteboard};
 pub use keep::Recovery;
 pub use passwords::FILE as PASSWORDS;

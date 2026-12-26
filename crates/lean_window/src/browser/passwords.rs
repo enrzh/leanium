@@ -16,6 +16,7 @@ use lean_shell::session::{Command, Login};
 use lean_style::Url;
 
 use super::asks::{has_settled, Which, PATIENCE};
+use super::files::{self, Wanted};
 use super::{menu, vault, Above, Browser};
 use crate::generator;
 use crate::input::{Key, Mods};
@@ -150,6 +151,8 @@ pub(super) struct State {
     copied: Option<(Secret, Instant)>,
     /// `about:passwords`, while it is in front.
     pub(super) vault: Option<Box<vault::Vault>>,
+    /// The user chooses a file.
+    pub(super) files: files::State,
 }
 
 /// What is done once the system knows who the user is: for the login with this number and
@@ -157,6 +160,8 @@ pub(super) struct State {
 pub(super) enum Errand {
     Copy(u64, String),
     Show(u64, String),
+    /// All of them into a file.
+    Export,
 }
 
 impl State {
@@ -301,6 +306,7 @@ impl Browser {
         self.tend_offer(now);
         self.tend_copy(now);
         self.tend_vault(now);
+        self.tend_files();
     }
 
     // ----- the list at a field -----
@@ -564,6 +570,7 @@ impl Browser {
         let why = match &errand {
             Errand::Copy(_, origin) => format!("copy the password for {origin}"),
             Errand::Show(_, origin) => format!("show the password for {origin}"),
+            Errand::Export => "export all saved passwords".into(),
         };
         let answer = Arc::new(Mutex::new(None));
         self.passwords.asking = Some((errand, answer.clone()));
@@ -605,6 +612,8 @@ impl Browser {
                 Some(password) => self.show_password(id, password, now),
                 None => self.tell("Not shown".into()),
             },
+            Errand::Export if yes => self.choose_file(Wanted::Export),
+            Errand::Export => self.tell("Not exported".into()),
         }
     }
 

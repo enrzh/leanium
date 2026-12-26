@@ -15,7 +15,7 @@ use lean_ipc::access::Touch;
 use lean_net::{Profile, ProfileOptions};
 use lean_window::input::{parse_key, Key, Mods};
 use lean_window::ui::HEIGHT;
-use lean_window::{Authenticator, Browser, Options, Pasteboard};
+use lean_window::{Authenticator, Browser, Chooser, Options, Pasteboard, Saver};
 
 const SIZE: (u32, u32) = (800, 600);
 const SECRET: &str = "made-up-7c1";
@@ -72,6 +72,7 @@ impl Bench {
         });
         let (board, is_he) = (Arc::new(Mutex::new(String::new())), Arc::new(AtomicBool::new(false)));
         let (from, to, he) = (board.clone(), board.clone(), is_he.clone());
+        let (file, out) = (dir.clone(), dir.clone());
         let options = Options {
             page_processes,
             page_program: page_processes.then(|| env!("CARGO_BIN_EXE_leanium-page").into()),
@@ -86,6 +87,8 @@ impl Bench {
                     true
                 }),
             }),
+            chooser: Some(Chooser(Arc::new(move |_| vec![file.join("in")]))),
+            saver: Some(Saver(Arc::new(move |_| Some(out.join("out.csv"))))),
             ..Options::default()
         };
         let mut b = Browser::new(options, SIZE, 1.0, waker);
@@ -255,4 +258,57 @@ fn a_click_and_the_wheel_stay_in_the_window() {
     t.b.open_tab("about:blank", false, Instant::now());
     t.quiet();
     assert!(!t.has("Dialog", "Add a password") && !t.b.takes_text());
+}
+
+#[test]
+fn logins_come_from_a_file_and_go_into_one() {
+    let mut t = Bench::new("files", false);
+    t.open("about:passwords");
+    t.add("a.test", "me", SECRET);
+    t.add("b.test", "me", SECRET);
+    let file = format!(
+        "name,url,username,password,note\nx,https://a.test/in,me,{SECRET},\nx,https://b.test/,me,another-{SECRET},\nx,http://c.test/,you,\"q\"\"{SECRET}\",\nx,android://x@y/,me,{SECRET},\n"
+    );
+    std::fs::write(t.dir.join("in"), file).unwrap();
+    for replaces in [false, true] {
+        t.press("Button", "Import");
+        t.until("the preview", |t| t.has("Dialog", "Import passwords"));
+        let new = if replaces { "2 saved already" } else { "1 new" };
+        for line in ["3 in the file", new, "1 with another password", "1 left out", "delete it afterwards"] {
+            assert!(t.has("Text", line), "{line}");
+        }
+        if replaces {
+            t.press("CheckBox", "Replace");
+        }
+        t.press("Button", "Import");
+        t.until("the list", |t| t.has("Button", "Copy you at https://c.test"));
+    }
+    t.is_he.store(true, Ordering::Relaxed);
+    t.press("Button", "Copy me at https://b.test");
+    t.until("the copy", |t| *t.board.lock().unwrap() == format!("another-{SECRET}"));
+
+    // The file only comes after the warning and the question of the system.
+    t.is_he.store(false, Ordering::Relaxed);
+    let out = t.dir.join("out.csv");
+    t.press("Button", "Export");
+    t.until("the warning", |t| t.has("Dialog", "Export all passwords?"));
+    t.press("Button", "Export");
+    t.quiet();
+    assert!(!out.exists());
+    t.is_he.store(true, Ordering::Relaxed);
+    t.press("Button", "Export");
+    t.press("Button", "Export");
+    t.until("the file", |_| out.exists());
+    let text = std::fs::read_to_string(&out).unwrap();
+    assert!(text.contains(&format!("\"c.test\",\"https://c.test/\",\"you\",\"q\"\"{SECRET}\"")) && text.lines().count() == 4);
+}
+
+#[test]
+fn a_file_that_is_something_else_changes_nothing() {
+    let mut t = Bench::new("odd", false);
+    t.open("about:passwords");
+    std::fs::write(t.dir.join("in"), [0xff, 0xfe, 0, 1]).unwrap();
+    t.press("Button", "Import");
+    assert!(t.has("Region", "Passwords") && !t.dir.join("secret-passwords").exists());
+    assert!(!t.has("Button", "Export"));
 }
