@@ -46,6 +46,7 @@ mod layers;
 mod made;
 mod moves;
 mod order;
+mod outside;
 mod paper;
 mod play;
 mod presence;
@@ -211,6 +212,7 @@ impl Command {
         match self {
             Command::Mouse { kind, .. } => matches!(kind, MouseKind::Down(_)),
             Command::Paste { .. } => true,
+            Command::Drag { drag, .. } => drag.step == lean_ipc::drag::Step::Drop,
             Command::Key { key, down, .. } => *down && *key != Key::Escape && !key.is_modifier(),
             Command::Compose { acts, .. } => *acts,
             Command::Touch(_, touch) => *touch == Touch::Press,
@@ -436,6 +438,16 @@ pub enum Command {
         /// And as markup.
         html: String,
     },
+    /// Something is dragged over the page, or was dropped there: [`Update::DragTold`]. Or
+    /// what the page has said with [`Update::Drag`] goes on.
+    Drag {
+        /// What happens. Only with a drop there is data in it.
+        drag: Box<lean_ipc::drag::Drag>,
+        /// The modifiers held.
+        mods: Mods,
+        /// The files that are dropped.
+        files: Vec<PickedFile>,
+    },
 }
 
 /// What the page wants from the browser around it, or tells it.
@@ -554,6 +566,24 @@ pub enum Update {
     /// The words of the field that the user has just edited, after [`Command::Spell`], or
     /// that they are others now, or elsewhere.
     Words(Option<Box<Words>>),
+    /// The user begins to drag something of the page. The browser says with
+    /// [`Command::Drag`] how that goes on, and always that it has ended.
+    Drag(Box<lean_ipc::drag::Start>),
+    /// The user follows a link that another program opens, such as `mailto:`, see
+    /// `lean_sys::outside_scheme`. Up to the browser, which asks him.
+    Outside {
+        /// The address, and which document leads there.
+        to: Box<Navigation>,
+        /// The origin of that, `null` for one like no other.
+        origin: String,
+    },
+    /// What the document under a drag would do with it.
+    DragTold {
+        /// In one bit, see [`lean_ipc::drag::Drag::allowed`]; 0 for nothing.
+        effect: u8,
+        /// It was dropped there, and this was done.
+        dropped: bool,
+    },
 }
 
 /// Input that a page listens to.
@@ -2360,6 +2390,7 @@ impl<'a> PageSession<'a> {
                 // It was for this one only.
                 self.input.hosted.hold_html(None);
             }
+            Command::Drag { drag, mods, files } => self.drag(drag, mods, files),
             Command::Compose { text, caret, done, acts } => {
                 self.compose(text, caret, done, acts);
             }
@@ -2648,6 +2679,8 @@ impl<'a> PageSession<'a> {
                     self.navigate(url, None, false, arg(1) == "1", None, false);
                 } else if let Some(url) = made::made_url(&arg(0)) {
                     self.go_to_made(url, m.made, false, arg(1) == "1", None);
+                } else {
+                    self.lead_outside(Url::parse(&arg(0)).ok().as_ref());
                 }
             }
             "open" => {
@@ -2661,6 +2694,8 @@ impl<'a> PageSession<'a> {
                     self.navigate(url, None, true, false, None, false);
                 } else if let Some(url) = made::made_url(&arg(0)) {
                     self.go_to_made(url, m.made, true, false, None);
+                } else {
+                    return self.lead_outside(Url::parse(&arg(0)).ok().as_ref());
                 }
                 // It is used up, but the user has asked for this one, also if it is a file.
                 if let Some(Update::Navigate { to, new_tab: true, .. }) = self.updates.last_mut() {

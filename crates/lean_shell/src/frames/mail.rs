@@ -151,6 +151,12 @@ pub(crate) enum News {
     Console(String),
     /// What the user looks for. Only a far frame is asked.
     Found(Found),
+    /// See [`Update::Outside`](crate::session::Update::Outside).
+    Outside(Box<Navigation>, String),
+    /// The user begins to drag something in it.
+    Drag(Box<lean_ipc::drag::Start>),
+    /// See [`Update::DragTold`](crate::session::Update::DragTold).
+    DragTold(u8, bool),
 }
 
 /// How a frame is.

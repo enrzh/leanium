@@ -2218,7 +2218,12 @@
       if (typeof v === 'string' && /^until-found$/i.test(v)) putAttr(this, 'hidden', 'until-found');
       else flipAttr(this, 'hidden', !!v);
     },
-    get draggable() { return ownAttr(this, 'draggable') === 'true'; },
+    get draggable() {
+      const v = ownAttr(this, 'draggable') ?? '';
+      if (/^(?:true|false)$/i.test(v)) return v.length === 4;
+      const name = apply(localNameOf, this, []);
+      return name === 'img' || (name === 'a' && ownAttr(this, 'href') !== null);
+    },
     set draggable(v) { putAttr(this, 'draggable', !!v); },
     get spellcheck() { return ownAttr(this, 'spellcheck') !== 'false'; },
     set spellcheck(v) { putAttr(this, 'spellcheck', !!v); },

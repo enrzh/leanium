@@ -77,6 +77,7 @@ use lean_ipc::want::{Want, MAX_PIECE, WINDOW};
 
 use lean_ipc::access::Touch;
 use lean_ipc::act::{Field, Tell};
+use lean_ipc::drag::Step;
 use lean_ipc::far_frame::Word;
 use lean_ipc::favor::Favor;
 use lean_ipc::control::{greet_while, Control, FromBrowser, FromHelper, Role, Sent, Welcome, PROTOCOL};
@@ -995,6 +996,15 @@ impl Remote<'_> {
                 Box::new(NewPassword { field: self.login_field(&n.field), sure: n.sure, rules: n.rules })
             })),
             Tell::Words(words) => Update::Words(words.map(Box::new)),
+            // The origin is that of the document that the browser gave out under the number.
+            Tell::Outside { url, by } => {
+                let judge = self.process.documents.get(by).filter(|j| j.may_open_tabs())?;
+                self.pressed.take().filter(|at| at.elapsed() < ACTIVATION)?;
+                Update::Outside { to: Box::new(Navigation::to(url)), origin: judge.origin() }
+            }
+            // Only with the button down that went down on the page. The window looks once more.
+            Tell::Drag(start) => self.far.drag_begins(None).then(|| Update::Drag(Box::new(start)))?,
+            Tell::DragTold { effect, dropped } => self.far.drag_told(None, dropped).then_some(Update::DragTold { effect, dropped })?,
             Tell::Contains(yes) => {
                 self.searches = self.searches.checked_sub(1)?;
                 Update::Contains(yes)
@@ -1058,6 +1068,17 @@ impl Remote<'_> {
             Command::Fullscreen(answer) => {
                 self.far.answer_screen(*answer);
                 return Ok(false);
+            }
+            Command::Drag { drag, mods, files } => {
+                let Some(drag) = self.far.drag((**drag).clone(), *mods, files) else { return Ok(false) };
+                let mut mine = Vec::new();
+                if drag.step == Step::Drop {
+                    (self.process.used, self.pressed) = (true, Some(Instant::now()));
+                    mine = self.process.desk.drop_files(files);
+                }
+                let command = Command::Drag { drag: Box::new(drag), mods: *mods, files: mine };
+                let Some(act) = hand::act(&command) else { return Ok(false) };
+                self.process.send(number, Down::Act(act))?;
             }
             // It is in a far frame.
             Command::FindNext { back } if self.far.seek_next(*back) => return Ok(false),

@@ -1,0 +1,355 @@
+//! Drag and drop. The window owns a drag, whether it has begun on the page in front or comes
+//! from another program. The page is told where it is, and gets what is dragged only when the
+//! user lets go of it there, see `lean_ipc::drag`.
+//!
+//! | it begins                | only if                                               |
+//! |--------------------------|-------------------------------------------------------|
+//! | the page says so         | it is in front and the primary button is down on it   |
+//! | files of another program | the system says that they are over the window         |
+//!
+//! It ends with the button, with Escape, and if another page is in front. Names of files stay
+//! here until they are dropped: before, a page hears of their types only.
+//!
+//! SEAM: the user sees the first words of what he drags, not the picture that `setDragImage`
+//! names. Files that the page has no use for are not opened. What was dragged out of the window
+//! cannot come back in.
+
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use lean_ipc::drag::{Drag, Start, Step, COPY, LINK, MAX_DROPPED, MOVE};
+use lean_shell::session::{Command, Cursor, PickedFile};
+use lean_sys::Outgoing;
+
+use super::{Above, Browser};
+use crate::input::{Key, Mods};
+use crate::page::PageId;
+
+/// The page hears of movements at most so often,
+const OFTEN: Duration = Duration::from_millis(30);
+/// and of a drag that rests as well.
+const RESTS: Duration = Duration::from_millis(200);
+/// So long a page may take to say what it did with what was dropped.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// Takes what is dragged out of the window, with what may be done with it. Returns whether that
+/// works; then it says later what was done, on any thread.
+pub type Outlet = Rc<dyn Fn(&Outgoing, u8, Box<dyn FnOnce(u8) + Send>) -> bool>;
+
+/// The drag that goes on.
+struct Going {
+    page: PageId,
+    /// What is in it, for the drop.
+    drag: Drag,
+    files: Vec<PickedFile>,
+    label: String,
+    /// It has begun on the page.
+    own: bool,
+    mods: Mods,
+    /// What the page would do with it, in one bit.
+    effect: u8,
+    /// The page was told that it is over it, and not that it has left.
+    over: bool,
+    /// When the page was told of it last, and whether it was moved since.
+    told: Instant,
+    moved: bool,
+    dropped: Option<Instant>,
+    /// The system has it, and says here what was done.
+    outside: Option<Arc<Mutex<Option<u8>>>>,
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    going: Option<Box<Going>>,
+    outlet: Option<Outlet>,
+}
+
+impl State {
+    /// When there is something to do that nobody wakes the window for.
+    pub(super) fn wake_at(&self) -> Option<Instant> {
+        let g = self.going.as_ref().filter(|g| g.outside.is_none())?;
+        Some(match g.dropped {
+            Some(at) => at + PATIENCE,
+            None => g.told + if g.moved { OFTEN } else { RESTS },
+        })
+    }
+
+    pub(super) fn is_going(&self) -> bool {
+        self.going.is_some()
+    }
+
+    /// The shape of the pointer.
+    pub(super) fn cursor(&self) -> Option<Cursor> {
+        let g = self.going.as_ref()?;
+        Some(match g.effect {
+            _ if !g.over => Cursor::Grabbing,
+            COPY => Cursor::Copy,
+            LINK => Cursor::Alias,
+            MOVE => Cursor::Grabbing,
+            _ => Cursor::NoDrop,
+        })
+    }
+}
+
+impl Browser {
+    /// What is dragged out of the window goes there from now on. Without one it stays in it.
+    pub fn set_outlet(&mut self, outlet: Option<Outlet>) {
+        self.dragging.outlet = outlet;
+    }
+
+    /// Whether something is dragged, for tests.
+    pub fn is_dragging(&self) -> bool {
+        self.dragging.is_going()
+    }
+
+    /// A page says that the user drags something of it. `page` is the one in front, if that has
+    /// said it.
+    pub(super) fn begin_drag(&mut self, page: PageId, in_front: bool, start: Start, now: Instant) {
+        let held = in_front && self.pressed.is_some_and(|p| p.0 == 0) && self.asked().is_none() && !self.dragging.is_going();
+        let Start { allowed, items, label, .. } = start;
+        if !held {
+            let drag = Drag { step: Step::End, allowed, ..Drag::default() };
+            return self.tell_dragged(page, drag, Mods::default(), Vec::new());
+        }
+        let mods = self.pressed.take().map(|p| p.1).unwrap_or_default();
+        self.dragging.going = Some(Box::new(Going {
+            page,
+            drag: Drag { allowed, items, ..Drag::default() },
+            files: Vec::new(),
+            label,
+            own: true,
+            mods,
+            effect: 0,
+            over: false,
+            told: now,
+            moved: true,
+            dropped: None,
+            outside: None,
+        }));
+        self.dirty = true;
+        self.go_on_dragging(now);
+    }
+
+    /// Sends it to the page, wherever that is.
+    fn tell_dragged(&self, page: PageId, drag: Drag, mods: Mods, files: Vec<PickedFile>) {
+        let mut all = self.tabs.iter().filter_map(|t| t.shown.as_ref());
+        if let Some(s) = all.find(|s| s.page.id == page) {
+            s.page.send(Command::Drag { drag: Box::new(drag), mods, files });
+        }
+    }
+
+    fn drag_step(&self, step: Step) {
+        let Some(g) = &self.dragging.going else { return };
+        let at = self.page_point();
+        let whole = if step == Step::Drop { g.drag.clone() } else { g.drag.hushed() };
+        let files = if step == Step::Drop { g.files.clone() } else { Vec::new() };
+        self.tell_dragged(g.page, Drag { step, point: (at.x, at.y), effect: g.effect, ..whole }, g.mods, files);
+    }
+
+    fn go_on_dragging(&mut self, now: Instant) {
+        let inside = self.in_page() && self.asked().is_none();
+        let Some(g) = &mut self.dragging.going else { return };
+        (g.told, g.moved) = (now, false);
+        let (own, was_over) = (g.own, std::mem::replace(&mut g.over, inside));
+        if own {
+            self.drag_step(Step::Going);
+        }
+        if inside {
+            self.drag_step(Step::Over);
+        } else if was_over {
+            if let Some(g) = &mut self.dragging.going {
+                g.effect = 0;
+            }
+            self.drag_step(Step::Leave);
+        }
+    }
+
+    /// The pointer has moved. Returns whether that was for a drag.
+    pub(super) fn move_drag(&mut self, now: Instant) -> bool {
+        let Some(g) = &mut self.dragging.going else { return false };
+        if g.dropped.is_some() || g.outside.is_some() {
+            return true;
+        }
+        g.moved = true;
+        let due = now >= g.told + OFTEN;
+        self.dirty = true;
+        if !(self.leaves_window() && self.drag_out(now)) && due {
+            self.go_on_dragging(now);
+        }
+        true
+    }
+
+    fn leaves_window(&self) -> bool {
+        let (x, y) = (self.pointer.0 * self.scale, self.pointer.1 * self.scale);
+        x < 0.0 || y < 0.0 || x >= self.size.0 as f32 || y >= self.size.1 as f32
+    }
+
+    /// What was begun here goes on to other programs. Returns whether there is a way.
+    fn drag_out(&mut self, now: Instant) -> bool {
+        let (Some(g), Some(outlet)) = (&mut self.dragging.going, self.dragging.outlet.clone()) else { return false };
+        if !g.own {
+            return false;
+        }
+        let of = |kind: &str| g.drag.items.iter().find(|i| i.0 == kind).map(|i| i.1.clone()).unwrap_or_default();
+        let url = of("text/uri-list").lines().find(|l| !l.starts_with('#')).unwrap_or_default().to_owned();
+        // An address that other programs would open is one of the web.
+        let url = Some(url).filter(|u| ["http://", "https://", "mailto:"].iter().any(|s| u.starts_with(s))).unwrap_or_default();
+        let what = Outgoing { text: of("text/plain"), html: of("text/html"), url };
+        let (said, waker) = (Arc::new(Mutex::new(None)), self.waker.clone());
+        let later = said.clone();
+        let tell = Box::new(move |done: u8| {
+            *later.lock().unwrap_or_else(|e| e.into_inner()) = Some(done);
+            waker();
+        });
+        if !outlet(&what, g.drag.allowed & (COPY | LINK), tell) {
+            return false;
+        }
+        g.outside = Some(said);
+        // The page hears that it has left.
+        self.go_on_dragging(now);
+        true
+    }
+
+    /// The button came up. Returns whether that was for a drag.
+    pub(super) fn drop_drag(&mut self, now: Instant) -> bool {
+        let Some(g) = &self.dragging.going else { return false };
+        if g.dropped.is_some() || g.outside.is_some() {
+            return true;
+        }
+        self.go_on_dragging(now);
+        if self.dragging.going.as_ref().is_some_and(|g| g.over) {
+            self.touch(now);
+            self.drag_step(Step::Drop);
+            if let Some(g) = &mut self.dragging.going {
+                (g.over, g.dropped) = (false, Some(now));
+            }
+            self.dirty = true;
+        } else {
+            self.end_drag(0);
+        }
+        true
+    }
+
+    /// It is over. `effect` is what was done.
+    fn end_drag(&mut self, effect: u8) {
+        if let Some(g) = &mut self.dragging.going {
+            g.effect = effect;
+        }
+        let Some((over, own)) = self.dragging.going.as_ref().map(|g| (g.over, g.own)) else { return };
+        if over {
+            self.drag_step(Step::Leave);
+        }
+        if own {
+            self.drag_step(Step::End);
+        }
+        self.dragging.going = None;
+        self.dirty = true;
+    }
+
+    /// A key, or the end of one. Returns whether it was for a drag: until that has ended,
+    /// nothing else happens with the keyboard.
+    pub(super) fn drag_key(&mut self, key: &Key, mods: Mods, now: Instant) -> bool {
+        let Some(g) = &mut self.dragging.going else { return false };
+        g.mods = mods;
+        if *key == Key::Escape && g.dropped.is_none() && g.outside.is_none() {
+            self.end_drag(0);
+        } else {
+            // What it does with Option held may be something else.
+            self.move_drag(now);
+        }
+        true
+    }
+
+    /// The page says what it would do with it, or has done.
+    pub(super) fn heed_drag(&mut self, page: PageId, effect: u8, dropped: bool) {
+        let Some(g) = self.dragging.going.as_mut().filter(|g| g.page == page) else { return };
+        let effect = effect & g.drag.allowed & (COPY | LINK | MOVE);
+        if dropped && g.dropped.is_some() {
+            self.end_drag(effect);
+        } else if !dropped && g.over {
+            g.effect = effect;
+        }
+    }
+
+    /// Goes on with it as time passes.
+    pub(super) fn tend_drag(&mut self, now: Instant) {
+        let front = self.shown().map(|s| s.page.id);
+        let Some(g) = &self.dragging.going else { return };
+        if Some(g.page) != front {
+            return self.end_drag(0);
+        }
+        if let Some(said) = &g.outside {
+            let done = said.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(done) = done {
+                self.end_drag(done & (COPY | LINK));
+            }
+            return;
+        }
+        match g.dropped {
+            Some(at) if now >= at + PATIENCE => self.end_drag(0),
+            Some(_) => {}
+            None if now >= g.told + if g.moved { OFTEN } else { RESTS } => self.go_on_dragging(now),
+            None => {}
+        }
+    }
+
+    /// Files that the user drags out of another program are at this point of the window.
+    pub fn files_over(&mut self, paths: &[PathBuf], at: (f32, f32), mods: Mods, now: Instant) {
+        self.pointer = at;
+        if !self.dragging.is_going() {
+            let Some(page) = self.shown().map(|s| s.page.id) else { return };
+            // Folders are nothing that a page could read.
+            let files: Vec<PickedFile> = paths.iter().take(MAX_DROPPED).filter(|p| p.is_file()).cloned().map(PickedFile::new).collect();
+            if files.is_empty() {
+                return;
+            }
+            let kinds = files.iter().map(|f| f.kind().to_owned()).collect();
+            self.dragging.going = Some(Box::new(Going {
+                page,
+                drag: Drag { allowed: COPY | LINK | MOVE, kinds, ..Drag::default() },
+                files,
+                label: String::new(),
+                own: false,
+                mods,
+                effect: 0,
+                over: false,
+                told: now,
+                moved: true,
+                dropped: None,
+                outside: None,
+            }));
+            return self.go_on_dragging(now);
+        }
+        if let Some(g) = self.dragging.going.as_mut().filter(|g| !g.own) {
+            g.mods = mods;
+            self.move_drag(now);
+        }
+    }
+
+    /// They are not over the window any more.
+    pub fn files_left(&mut self) {
+        if self.dragging.going.as_ref().is_some_and(|g| !g.own && g.dropped.is_none()) {
+            self.end_drag(0);
+        }
+    }
+
+    /// The user has dropped them.
+    pub fn files_dropped(&mut self, paths: &[PathBuf], at: (f32, f32), mods: Mods, now: Instant) {
+        self.files_over(paths, at, mods, now);
+        if self.dragging.going.as_ref().is_some_and(|g| !g.own) {
+            self.drop_drag(now);
+        }
+    }
+
+    /// What the user sees under the pointer.
+    pub(super) fn drag_picture(&self) -> Option<Above> {
+        let g = self.dragging.going.as_ref().filter(|g| g.own && g.dropped.is_none() && g.outside.is_none())?;
+        let label = if g.label.is_empty() { "\u{2026}" } else { &g.label };
+        let short: String = if label.chars().count() > 40 { label.chars().take(39).chain(['\u{2026}']).collect() } else { label.to_owned() };
+        let (pixels, size) = self.toolbar.panel(&[short], self.scale);
+        let px = |v: f32| (v * self.scale).round() as i32;
+        Some(Above::new((px(self.pointer.0 + 12.0), px(self.pointer.1 + 12.0)), pixels, size.0))
+    }
+}

@@ -7,7 +7,7 @@
 //! every event and may change all of it, so nothing is carried over one but the host, and
 //! that is asked for again.
 //!
-//! SEAM: text cannot be dragged.
+//! SEAM: dragged text only leaves its place if it stays in the same host.
 
 use lean_dom::{Boundary, EditCommand, EditStep, Edited, Editing, EditingHost, Seen, StaticRange};
 use lean_layout::TextPosition;
@@ -342,6 +342,16 @@ impl PageSession<'_> {
             let style = v.styles.as_ref()?.get(element)?;
             (content_box(around, style), (style.text.font_size * 1.25).clamp(1.0, 1000.0))
         };
+        // Where an empty line begins.
+        let side = {
+            let v = self.view.borrow();
+            let text = v.styles.as_ref().and_then(|s| s.get(element)).map(|s| (s.text.text_align, s.text.direction == Direction::Rtl));
+            match text {
+                Some((TextAlign::Center, _)) => inner.width / 2.0,
+                Some((TextAlign::Right, _) | (TextAlign::Start, true) | (TextAlign::End, false)) => inner.width - 1.0,
+                _ => 0.0,
+            }
+        };
         if let Some(b) = before {
             let last = self.engine.doc(|d| {
                 let place = text_beside(d, Boundary::new(d.parent(b)?, d.node_index(b) + 1), d.parent(b)?, true)?;
@@ -358,21 +368,12 @@ impl PageSession<'_> {
             if let Some(r) = last {
                 return Some(match breaks {
                     0 => r,
-                    n => Rect::new(inner.x, r.y + n.min(4096) as f32 * r.height, 1.0, r.height),
+                    n => Rect::new(inner.x + side, r.y + n.min(4096) as f32 * r.height, 1.0, r.height),
                 });
             }
         }
         // The first thing in it may be a picture.
-        let style_side = {
-            let v = self.view.borrow();
-            let align = v.styles.as_ref().and_then(|s| s.get(element)).map(|s| s.text.text_align);
-            match align {
-                Some(TextAlign::Center) => inner.width / 2.0,
-                Some(TextAlign::Right) => inner.width - 1.0,
-                _ => 0.0,
-            }
-        };
-        Some(Rect::new(inner.x + style_side, inner.y + breaks.min(4096) as f32 * height, 1.0, height))
+        Some(Rect::new(inner.x + side, inner.y + breaks.min(4096) as f32 * height, 1.0, height))
     }
 
     /// The caret of a host, and the lines below what is composed.
@@ -429,7 +430,8 @@ impl PageSession<'_> {
         // It is wrapped: the edge of the block shows where.
         let (dx, dy) = self.scroll_for(host);
         let (r, _) = self.rect_of(host)?;
-        let x = if back { r.x + 1.0 } else { r.right() - 2.0 } - dx;
+        let left = back != self.way_in_host(host, at).unwrap_or(false);
+        let x = if left { r.x + 1.0 } else { r.right() - 2.0 } - dx;
         let there = self.text_at((x, from.y + from.height / 2.0 - dy))?;
         let there = self.engine.doc(|d| boundary_of(d, there));
         self.host_of(there.node).filter(|h| h.node == host)?;
@@ -502,11 +504,28 @@ impl PageSession<'_> {
         let Some((anchor, focus)) = self.chosen_in(host) else { return true };
         let (design, keeps) = (self.is_design(), self.keeps_space(host));
         let goal = self.input.hosted.goal.take();
+        // The arrows go by sight where some of it goes to the left.
+        let left = *key == Key::Left;
+        let way = Some(()).filter(|()| matches!(key, Key::Left | Key::Right)).and_then(|()| self.way_in_host(host, focus));
+        let letter = |s: &Self, at: Boundary, back: bool| s.engine.doc(|d| lean_dom::step(d, at, EditStep::Char, back, design, keeps));
+        let back = match (way, step) {
+            (Some(_), Some(EditStep::Word)) => left != self.runs_left(host, focus, |at, back| letter(self, at, back)),
+            (Some(reads_left), _) => left != reads_left,
+            (None, _) => back,
+        };
         let to = match step {
             // Without Shift, the selection is left at the end that the key is for.
             Some(EditStep::Char) if anchor != focus && !mods.shift => {
                 let first = self.engine.doc(|d| d.compare_boundaries(anchor, focus)) != Some(std::cmp::Ordering::Greater);
-                Some(if first == back { anchor } else { focus })
+                let seen = way.and_then(|_| {
+                    let (a, b) = (self.caret_rect(host, anchor)?, self.caret_rect(host, focus)?);
+                    ((a.y - b.y).abs() < a.height / 2.0).then_some((a.x < b.x) == left)
+                });
+                Some(if seen.unwrap_or(first == back) { anchor } else { focus })
+            }
+            Some(EditStep::Char) if way.is_some() => {
+                let to = self.place_beside(host, focus, left, way == Some(true), |at, back| letter(self, at, back));
+                to.or_else(|| letter(self, focus, back))
             }
             Some(EditStep::Line) => self.line_end(host, focus, back).or_else(|| self.engine.doc(|d| lean_dom::step(d, focus, EditStep::Line, back, design, keeps))),
             Some(step) => self.engine.doc(|d| lean_dom::step(d, focus, step, back, design, keeps)),
@@ -810,15 +829,63 @@ impl PageSession<'_> {
         let mut items = vec![("text/plain".to_owned(), text.clone())];
         items.extend(html.clone().map(|h| ("text/html".to_owned(), h)));
         let transfer = Transfer { items, ..Transfer::default() };
-        let clean = html.map(|h| lean_dom::clean_html(&h, &|link| Url::parse(link).ok().map(|u| u.to_string())));
-        let command = match clean.filter(|h| !h.trim().is_empty()) {
-            Some(html) => EditCommand::Html(html),
-            None if text.is_empty() => return,
-            None => EditCommand::Text(text),
-        };
+        let Some(command) = put_in(text, html) else { return };
         self.pause_undo(host);
         self.change_host("insertFromPaste", None, Some(transfer), &command);
         self.pause_undo(host);
+    }
+
+    /// Puts what is dropped at a point there. With `moves` it is what is selected in the same
+    /// host, and is taken away where it was. Returns whether anything is different.
+    pub(super) fn drop_in_host(&mut self, target: NodeId, point: (f32, f32), text: String, transfer: Transfer, moves: bool) -> bool {
+        let to = self.focus_to_edit(target, None);
+        if to.is_some() {
+            self.input.by_key = false;
+            self.set_focus(to);
+            self.led_to(to);
+        }
+        let Some(EditingHost { node: host, plain, .. }) = self.host_now() else { return false };
+        let at = self.hit(point).and_then(|h| h.text_offset);
+        let Some(mut to) = self.place_at(host, target, at, point) else { return false };
+        let html = transfer.items.iter().find(|i| i.0 == "text/html" && !plain).map(|i| i.1.clone());
+        let Some(command) = put_in(text, html) else { return false };
+        self.end_host_composition();
+        self.pause_undo(host);
+        if let Some((from, till)) = self.chosen_in(host).filter(|s| moves && s.0 != s.1) {
+            let order = |a, b| self.engine.doc(|d| d.compare_boundaries(a, b)).unwrap_or(std::cmp::Ordering::Equal);
+            let (from, till) = if order(from, till).is_gt() { (till, from) } else { (from, till) };
+            if order(from, to).is_le() && order(to, till).is_le() {
+                // Where it is already.
+                return false;
+            }
+            let mark = self.in_document(|d| {
+                let range = d.create_range();
+                let _ = d.set_range_start(range, to).and_then(|()| d.set_range_end(range, to));
+                range
+            });
+            self.change_host("deleteByDrag", None, None, &EditCommand::Delete { step: EditStep::Char, back: true });
+            let now = mark.and_then(|range| {
+                self.in_document(|d| {
+                    let now = d.range(range);
+                    d.drop_range(range);
+                    now
+                })
+            });
+            let Some(now) = now.flatten().map(|r| r.start).filter(|b| self.host_of(b.node).is_some_and(|h| h.node == host)) else { return true };
+            to = now;
+        }
+        self.choose_in_page(collapsed(to));
+        self.change_host("insertFromDrop", None, Some(transfer), &command);
+        self.pause_undo(host);
+        true
+    }
+
+    /// Does something with the document that script does not hear of.
+    fn in_document<R>(&mut self, f: impl FnOnce(&mut Document) -> R) -> Option<R> {
+        match &mut self.engine {
+            Engine::Still(d) => Some(f(&mut **d)),
+            Engine::Live(_) => self.stir(|js| js.with_document_mut(f)),
+        }
     }
 
     // ----- an input method -----
@@ -909,6 +976,15 @@ impl PageSession<'_> {
         }
         let transfer = Transfer { items: vec![("text/plain".to_owned(), word.to_owned())], ..Transfer::default() };
         self.change_host("insertReplacementText", None, Some(transfer), &EditCommand::Text(word.to_owned()));
+    }
+}
+
+/// What puts text from elsewhere into a host: its markup, if there is any that does no harm.
+fn put_in(text: String, html: Option<String>) -> Option<EditCommand> {
+    let clean = html.map(|h| lean_dom::clean_html(&h, &|link| Url::parse(link).ok().map(|u| u.to_string())));
+    match clean.filter(|h| !h.trim().is_empty()) {
+        Some(html) => Some(EditCommand::Html(html)),
+        None => Some(text).filter(|t| !t.is_empty()).map(EditCommand::Text),
     }
 }
 

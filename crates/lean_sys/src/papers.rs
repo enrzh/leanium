@@ -65,7 +65,7 @@ pub struct Words {
 /// Where a link leads. All other actions are left out.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Goal {
-    /// To an address with `http`, `https` or `mailto`, as the file has it.
+    /// To an address with `http` or `https`, or for another program, as the file has it.
     Web(String),
     /// To a page of this file, counted from 0, and to a place on it if the file says one:
     /// how far down that is, between 0 and 1.
@@ -489,7 +489,8 @@ mod imp {
                 let url: Option<Retained<AnyObject>> = msg_send![&*one, URL];
                 let address = url.and_then(|url| short(msg_send![&*url, absoluteString], MAX_ADDRESS));
                 if let Some(address) = address {
-                    let is_web = ["http://", "https://", "mailto:"].iter().any(|s| address.get(..s.len()).is_some_and(|a| a.eq_ignore_ascii_case(s)));
+                    let is_web = ["http://", "https://"].iter().any(|s| address.get(..s.len()).is_some_and(|a| a.eq_ignore_ascii_case(s)))
+                        || crate::outside_scheme(&address).is_some();
                     if is_web && address.bytes().all(|b| b.is_ascii_graphic()) {
                         out.push((place, Goal::Web(address)));
                     }

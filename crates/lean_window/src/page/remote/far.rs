@@ -17,6 +17,7 @@
 //! | frame: a key unused    | it is one that was sent to it                       |
 //! | frame: copied text     | the user has just copied there                      |
 //! | frame: list, new tab   | the user has just pressed something in it; a list opens where the frame is seen |
+//! | frame: a drag begins    | the button went down in it and is down; what is over it or dropped there, see `drag` |
 //! | frame: what is under the pointer, for the menu | the user has just pressed the other button in it, once for each press; addresses as `menu` has them |
 //! | frame: the page is to go elsewhere | its document may, by its sandbox and presses |
 //! | either: it fills the screen | see `screen`: a press in it, and the browser has judged all around it |
@@ -43,6 +44,7 @@ pub(super) use input::{is_too_much, is_typed, overtakes};
 use super::*;
 use crate::far_page::{ground, Lead, Under};
 
+mod drag;
 mod favors;
 mod finds;
 mod input;
@@ -436,6 +438,7 @@ pub(super) struct Far {
     list: Option<u32>,
     screens: screen::Screens,
     finds: finds::Finds,
+    drags: drag::Drags,
     /// The last look of the pointer that the page wanted.
     hover: Option<Update>,
     /// Clicks and movements of the wheel that the page was sent.
@@ -499,6 +502,7 @@ impl Far {
             list: None,
             screens: screen::Screens::default(),
             finds: finds::Finds::default(),
+            drags: drag::Drags::default(),
             hover: None,
             recent: VecDeque::new(),
             downs: Vec::new(),
@@ -1140,6 +1144,12 @@ impl Far {
 
     /// What of this the browser is to do.
     fn weigh(&mut self, number: u32, documents: &Documents, tell: Tell) -> Option<Update> {
+        match tell {
+            // Only with the button down that went down in it.
+            Tell::Drag(start) => return self.drag_begins(Some(number)).then(|| Update::Drag(Box::new(start))),
+            Tell::DragTold { effect, dropped } => return self.drag_told(Some(number), dropped).then_some(Update::DragTold { effect, dropped }),
+            _ => {}
+        }
         let frame = self.frames.get_mut(&number)?;
         Some(match tell {
             Tell::Hover { cursor, link } => {
@@ -1164,6 +1174,11 @@ impl Far {
                     documents.get_in(frame.room, by)?;
                 }
                 Update::Menu(Box::new(menu::judged(documents, by, link, image, selected, field)))
+            }
+            Tell::Outside { url, by } => {
+                let judge = documents.get_in(frame.room, by).filter(|j| j.may_open_tabs())?;
+                frame.pressed.take().filter(|at| at.elapsed() < ACTIVATION)?;
+                Update::Outside { to: Box::new(Navigation::to(url)), origin: judge.origin() }
             }
             // Of a page, not of a frame.
             _ => return None,

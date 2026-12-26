@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use lean_dom::NodeId;
 use lean_js::{
-    DomView, EventData, EventOutcome, EventTarget, FormEntry, FormValue, JsConfig, JsError, JsHost,
+    ChosenFile, DomView, EventData, EventOutcome, EventTarget, FormEntry, FormValue, JsConfig, JsError, JsHost,
     JsRuntime, KeyFields, Listening, LogLevel, Modifiers, MouseFields, PointerAction,
     PointerFields, PointerInput, PointerKind, PointerOutcome, TopLayerKind, Transfer,
     TransferAccess, TrustedEvent,
@@ -582,6 +582,31 @@ fn drag_and_clipboard() {
         TrustedEvent::new("paste", EventData::Clipboard(copied, TransferAccess::Read)),
     );
     assert_eq!(page.log(), "ClipboardEvent mine true");
+}
+
+/// Before the drop a page learns how many files there are and of which type, and nothing else.
+#[test]
+fn dropped_files() {
+    let mut page = Page::new("<div id=a draggable=true>x</div><img id=i><a id=l href=x>y</a><a id=n>z</a>");
+    assert_eq!(page.run("['a', 'i', 'l', 'n'].map((id) => $(id).draggable).join()"), "true,true,true,false");
+    page.run(
+        "const look = (e) => { const t = e.dataTransfer, i = t.items[0]; log.push(e.type, t.types.join('+'), t.files.length, t.files[0]?.name, t.items.length, i.kind, i.type, i.getAsFile()?.size, i.webkitGetAsEntry()?.fullPath); };
+         $('a').addEventListener('dragenter', look); $('a').addEventListener('drop', look);
+         $('a').addEventListener('dragstart', (e) => { const t = e.dataTransfer; t.effectAllowed = 'nonsense'; t.dropEffect = 'copyMove'; t.setDragImage($('i'), 3, 4); });",
+    );
+    let file = ChosenFile { id: 5, name: "/home/a.txt".into(), size: 9, mime: "text/plain".into(), modified: 1.0 };
+    let files = Transfer { files: vec![file.clone()], ..Transfer::default() };
+    let fire = |page: &mut Page, name, transfer: Transfer, access| {
+        page.fire("a", TrustedEvent::new(name, EventData::Drag(MouseFields::default(), transfer, access))).transfer.unwrap()
+    };
+    fire(&mut page, "dragenter", files.clone(), TransferAccess::Types);
+    assert_eq!(page.log(), "dragenter Files 0  1 file text/plain  ");
+    let after = fire(&mut page, "drop", files, TransferAccess::Read);
+    assert_eq!(page.log(), "drop Files 1 a.txt 1 file text/plain 9 /a.txt");
+    assert_eq!(after.files, [file]);
+    let start = fire(&mut page, "dragstart", Transfer::default(), TransferAccess::Write);
+    assert_eq!((start.effect_allowed.as_str(), start.drop_effect.as_str()), ("uninitialized", "none"));
+    assert_eq!(start.image, Some((page.id("i"), 3.0, 4.0)));
 }
 
 #[test]

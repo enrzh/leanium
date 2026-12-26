@@ -11,7 +11,7 @@
 //! is searched the text of all pages, up to [`TEXT`] bytes, and 12 bytes for each match.
 //!
 //! What comes from there is bounded and has been looked at by `lean_ipc`; a link gets here
-//! only with `http`, `https` or `mailto`, or as the number of a page and a place on it, and
+//! only with `http`, `https` or a scheme of other programs, or as the number of a page and a place on it, and
 //! is looked at once more.
 
 use std::collections::VecDeque;
@@ -574,7 +574,7 @@ impl Texts {
             To::Web(address) => {
                 let url = Url::parse(address).ok()?;
                 let web = matches!(url.scheme(), "http" | "https") && url.has_host();
-                (web || url.scheme() == "mailto").then(|| url.into())
+                (web || lean_sys::outside_scheme(url.as_str()).is_some()).then(|| url.into())
             }
             To::Sheet(page, _) if *page >= self.count => None,
             To::Sheet(page, None) => Some(format!("#page={}", page + 1)),

@@ -253,6 +253,9 @@ impl FarPage {
                 News::Files(ask, multiple) => FarNews::Update(Update::Files { ask, multiple }),
                 News::Save(what) => FarNews::Update(Update::Save(what)),
                 News::Found(found) => FarNews::Update(Update::Found(found)),
+                News::Outside(to, origin) => FarNews::Update(Update::Outside { to, origin }),
+                News::Drag(start) => FarNews::Update(Update::Drag(start)),
+                News::DragTold(effect, dropped) => FarNews::Update(Update::DragTold { effect, dropped }),
                 News::Fullscreen(_, ask) => FarNews::Word(Word::Screen(screen_told(ask.as_ref()))),
                 // The browser knows the names.
                 News::FullscreenName(_) | News::Console(_) => continue,

@@ -32,6 +32,7 @@
 
 use std::collections::HashMap;
 
+use lean_ipc::drag::MAX_DROPPED;
 use lean_ipc::favor::{Ask, Deed, Favor, List, Picked, Post, Question, Reply, Saved, MAX_FILES};
 use lean_ipc::frame_want::FIRST;
 use lean_shell::dialogs::DialogKind;
@@ -231,6 +232,13 @@ impl Desk {
             self.files.insert(number, file);
         }
         told
+    }
+
+    /// The same for files that he has dropped on it, which it can read from now on.
+    pub(super) fn drop_files(&mut self, files: &[PickedFile]) -> Vec<PickedFile> {
+        let paths: Vec<_> = files.iter().take(MAX_DROPPED).map(|f| f.path().to_owned()).collect();
+        let told = self.take(&paths, true).into_iter();
+        told.map(|f| PickedFile::handed(f.number, f.name, f.size, f.modified)).collect()
     }
 
     /// Bytes of a file, if the page has it and it is still the same.

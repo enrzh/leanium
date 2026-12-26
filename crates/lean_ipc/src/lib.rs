@@ -44,6 +44,7 @@ pub mod act;
 pub mod cast;
 pub mod control;
 pub mod devices;
+pub mod drag;
 pub mod far_frame;
 pub mod favor;
 pub mod frame;

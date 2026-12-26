@@ -77,6 +77,11 @@ impl PickedFile {
         self.path.file_name().unwrap_or_default().to_string_lossy().into_owned()
     }
 
+    /// Its type, by its name; empty if that is not known.
+    pub fn kind(&self) -> &'static str {
+        known_type(&self.name()).unwrap_or_default()
+    }
+
     fn check(&self, about: io::Result<Metadata>) -> io::Result<Stamp> {
         let gone = || io::Error::other(format!("{} is not the file any more that was chosen", self.path.display()));
         self.stamp.filter(|s| about.is_ok_and(|m| Stamp::of(&m) == Some(*s))).ok_or_else(gone)
@@ -257,8 +262,14 @@ impl Chosen {
 
     /// The user has chosen these files.
     pub fn choose(&mut self, lent: &mut Lent, origin: &Origin, control: NodeId, picked: Vec<PickedFile>) {
+        let told = self.offer(lent, origin, &picked);
+        self.controls.insert(control, Control { files: picked.into_iter().map(Held::Picked).collect(), told: Some(told) });
+    }
+
+    /// The user has dropped these files on the document, which can read them from now on.
+    pub fn offer(&mut self, lent: &mut Lent, origin: &Origin, picked: &[PickedFile]) -> Vec<ChosenFile> {
         static IDS: AtomicU64 = AtomicU64::new(1);
-        let (mut files, mut told) = (Vec::new(), Vec::new());
+        let mut told = Vec::new();
         for file in picked {
             let id = IDS.fetch_add(1, Ordering::Relaxed);
             let (name, stamp) = (file.name(), file.stamp);
@@ -270,10 +281,9 @@ impl Chosen {
                 name,
                 modified: since.map_or(0.0, |s| s.as_millis() as f64),
             });
-            self.keep(lent, origin, id, &file);
-            files.push(Held::Picked(file));
+            self.keep(lent, origin, id, file);
         }
-        self.controls.insert(control, Control { files, told: Some(told) });
+        told
     }
 
     /// The file can be read under this number until the document ends.

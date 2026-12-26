@@ -21,7 +21,7 @@ pub struct Menu {
 
 impl PageSession<'_> {
     /// The field for text that a press on this element is for.
-    fn field_at(&self, target: NodeId) -> Option<NodeId> {
+    pub(super) fn field_at(&self, target: NodeId) -> Option<NodeId> {
         let v = self.view.borrow();
         let boxed = |n| v.styles.as_ref().is_none_or(|s| has_box(s, n));
         self.engine.doc(|d| forms::focus_at(d, target, self.input.focus, &boxed).filter(|&n| forms::text_kind(d, n).is_some()))
@@ -83,7 +83,7 @@ impl PageSession<'_> {
 
     /// The address of the picture that an element shows, if one could have led there by
     /// a link.
-    fn image_at(&self, node: NodeId) -> Option<Url> {
+    pub(super) fn image_at(&self, node: NodeId) -> Option<Url> {
         let services = self.services.borrow();
         let src = self.engine.doc(|d| match d.tag(node) {
             Some(a::IMG) => services.pictures.source(node).or_else(|| d.attr_by_name(node, "src")).map(str::to_owned),

@@ -11,7 +11,7 @@ use lean_layout::HitResult;
 use lean_paint::{Affine, Point, Rect};
 use lean_style::Url;
 
-use super::input::content_box;
+use super::input::{content_box, Drags};
 use super::{
     Command, FormBody, Engine, Hold, Key, Listens, Mods, MouseKind, Navigation, PageSession,
     ReferrerPolicy, Update,
@@ -292,6 +292,14 @@ impl PageSession<'_> {
             News::Travel(_) => {}
             // It was not asked.
             News::Found(_) => {}
+            News::Outside(to, origin) => self.updates.push(Update::Outside { to, origin }),
+            News::Drag(start) => {
+                // The button comes up as the end of that.
+                self.input.frame_buttons = 0;
+                self.input.drags = Drags::from_frame(node);
+                self.updates.push(Update::Drag(start));
+            }
+            News::DragTold(effect, dropped) => self.updates.push(Update::DragTold { effect, dropped }),
             News::Console(text) => self.updates.push(Update::Console(text)),
         }
     }

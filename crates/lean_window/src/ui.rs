@@ -159,9 +159,9 @@ pub struct WishState {
     /// Its origin.
     pub origin: String,
     /// The rest of the sentence.
-    pub wants: &'static str,
+    pub wants: String,
     /// The same where there is little room.
-    pub short: &'static str,
+    pub short: String,
 }
 
 /// The answers to that, from where to where they are.
@@ -638,7 +638,7 @@ impl Toolbar {
         let answers = wish_answers(field.right() + 8.0);
         let room = (answers[0].2 - 8.0 - field.x - 14.0).max(0.0);
         // Without its end an origin says nothing, and neither does half a question.
-        let wants = if room < self.width_of(wish.wants) + LEAST_SITE { wish.short } else { wish.wants };
+        let wants = if room < self.width_of(&wish.wants) + LEAST_SITE { &wish.short } else { &wish.wants };
         let origin = self.end_of(&wish.origin, room - self.width_of(wants));
         l.push_clip_rect(Rect::new(field.x + 13.0, field.y, room, field.height));
         self.text(l, &format!("{origin}{wants}"), TEXT, field.x + 14.0, field.y + 15.0, INK);
@@ -968,7 +968,7 @@ mod tests {
         let x = URL_X + 14.0 + t.width_of("exam") + 1.0;
         assert_eq!(t.offset_at(&edit, x), 4);
 
-        let wish = WishState { origin: "https://a.test".into(), wants: " wants to read the clipboard", short: ": read clipboard?" };
+        let wish = WishState { origin: "https://a.test".into(), wants: " wants to read the clipboard".into(), short: ": read clipboard?".into() };
         let wish = Asks::Permission(wish);
         t.draw(&State { focused: false, asks: Some(&wish), ..state }, 1600, 2.0);
         assert!(t.pixels().pixels.contains(&0xff1a_73e8), "outline");

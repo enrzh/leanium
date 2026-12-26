@@ -27,6 +27,7 @@ use winit::window::{CursorIcon, Fullscreen, Theme, Window, WindowId};
 
 #[cfg(target_os = "macos")]
 mod mac;
+mod drops;
 
 const USAGE: &str = "\
 usage: leanium-window [OPTIONS] [URL]
@@ -236,6 +237,7 @@ fn parse_args() -> Result<Args, String> {
         a.options.chooser = lean_window::Chooser::of_system();
         a.options.saver = lean_window::Saver::of_system();
         a.options.notifier = lean_window::Notifier::of_system();
+        a.options.opener = Some(lean_window::Opener::of_system());
         a.options.pasteboard = Some(lean_window::Pasteboard::of_system());
         a.options.languages = lean_sys::languages();
         a.options.authenticator = lean_window::Authenticator::of_system();
@@ -409,6 +411,8 @@ struct Open {
     #[cfg(target_os = "macos")]
     watch: Option<lean_sys::EscapeWatch>,
     cursor: CursorIcon,
+    /// Files of other programs over the window.
+    drops: drops::Drops,
     /// The caret, while there is one and input methods may compose text.
     caret: Option<lean_paint::Rect>,
 }
@@ -491,6 +495,11 @@ impl App {
             browser.set_reduced_motion(lean_sys::reduces_motion());
             browser.set_dark_mode(window.theme() == Some(Theme::Dark));
             browser.set_checker(lean_window::Checker::of_system());
+            #[cfg(target_os = "macos")]
+            {
+                let from = window.clone();
+                browser.set_outlet(Some(std::rc::Rc::new(move |what, allowed, tell| lean_sys::drag_out(&*from, what, allowed, tell))));
+            }
         }
         // What the application was started to open; `tick` takes it.
         #[cfg(target_os = "macos")]
@@ -537,6 +546,7 @@ impl App {
             #[cfg(target_os = "macos")]
             watch: None,
             cursor: CursorIcon::Default,
+            drops: drops::Drops::default(),
             caret: None,
         });
         Ok(())
@@ -589,6 +599,7 @@ impl App {
             o.browser.set_reduced_motion(lean_sys::reduces_motion());
             o.browser.set_dark_mode(o.window.theme() == Some(Theme::Dark));
         }
+        let hovering = o.drops.serve(&mut o.browser, &o.window, scale_of(&o.window, self.args.scale), self.mods, now);
         // A moving page is advanced once per frame.
         if !o.browser.moving() || now >= self.frame_due {
             o.browser.update(now);
@@ -605,7 +616,7 @@ impl App {
             el.exit();
             return Ok(());
         }
-        let mut wake = None;
+        let mut wake = hovering;
         if let Some(r) = &mut self.runner {
             loop {
                 now = Instant::now();
@@ -877,6 +888,9 @@ impl ApplicationHandler<Wake> for App {
                     _ => {}
                 }
             }
+            WindowEvent::HoveredFile(path) => o.drops.hover(path),
+            WindowEvent::HoveredFileCancelled => o.drops.leave(),
+            WindowEvent::DroppedFile(path) => o.drops.drop(path),
             WindowEvent::Ime(Ime::Preedit(text, caret)) => b.compose(&text, caret.map(|c| c.1), now),
             WindowEvent::Ime(Ime::Commit(text)) => b.composed(&text, now),
             WindowEvent::CursorMoved { position, .. } => {

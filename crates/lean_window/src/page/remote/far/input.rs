@@ -321,6 +321,7 @@ impl Far {
         let kind = match wanted {
             Command::Mouse { kind, .. } => Some(kind),
             Command::Wheel { .. } => None,
+            Command::Drag { drag, .. } => return self.drag_in(number, drag.step),
             // Keys do not go through the page. If it has this one, it takes the keyboard to
             // be in the frame.
             Command::Key { .. } | Command::Paste { .. } => {
