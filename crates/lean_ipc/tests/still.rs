@@ -441,7 +441,7 @@ fn words_about_far_frames() {
 
 #[test]
 fn what_is_read_aloud_and_checked_arrives() {
-    for act in [Act::Access(true), Act::Touch(9, Touch::Press), Act::Touch(9, Touch::Show), Act::Spell(false), Act::Respell("word".into())] {
+    for act in [Act::Access(true), Act::Markup("<b>a</b>".into()), Act::Touch(9, Touch::Press), Act::Touch(9, Touch::Show), Act::Spell(false), Act::Respell("word".into())] {
         there_and_back(Down::Act(act));
     }
     let text = Node { id: 2, role: Role::Text, name: "Hello".into(), ..Node::default() };
@@ -449,6 +449,7 @@ fn what_is_read_aloud_and_checked_arrives() {
     there_and_back(Up::Access(Tree { nodes, focus: Some(2), cut: false }));
     there_and_back(Up::Tell(Tell::Words(Some(Words { text: "a wrd".into(), ..Words::default() }))));
     there_and_back(Up::Tell(Tell::Words(None)));
+    there_and_back(Up::Tell(Tell::Copied { text: "a".into(), html: "<b>a</b>".into() }));
 }
 
 #[test]

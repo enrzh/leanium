@@ -986,6 +986,7 @@ impl Far {
                 (self.hovered == Some(number)).then_some(hover)?
             }
             Tell::Clipboard(text) => std::mem::take(&mut frame.copies).then_some(Update::Clipboard(text))?,
+            Tell::Copied { text, html } => std::mem::take(&mut frame.copies).then(|| Update::Copied(Box::new((text, html))))?,
             Tell::Navigate { url, post, form, new_tab, replace, by, .. } => {
                 let judge = documents.get_in(frame.room, by)?;
                 let pressed = frame.is_pressed();

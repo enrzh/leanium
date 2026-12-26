@@ -49,7 +49,7 @@ fn note<T>(all: &mut VecDeque<T>, new: T) {
 
 /// Whether this comes from the keyboard.
 pub(in crate::page::remote) fn is_typed(request: Option<&(u64, Request)>) -> bool {
-    matches!(request, Some((_, Request::Session(Command::Key { .. } | Command::Compose { .. }))))
+    matches!(request, Some((_, Request::Session(Command::Key { .. } | Command::Markup(_) | Command::Compose { .. }))))
 }
 
 /// Where the first command is that does not have to wait for the keys before it: what is no
@@ -78,7 +78,7 @@ pub(in crate::page::remote) fn overtakes(requests: &VecDeque<(u64, Request)>) ->
 /// Whether more waits than there is room for.
 pub(in crate::page::remote) fn is_too_much(requests: &VecDeque<(u64, Request)>) -> bool {
     let bytes = |(_, request): &(u64, Request)| match request {
-        Request::Session(Command::Key { paste: Some(text), .. } | Command::Compose { text, .. }) => text.len(),
+        Request::Session(Command::Key { paste: Some(text), .. } | Command::Markup(text) | Command::Compose { text, .. }) => text.len(),
         _ => 0,
     };
     requests.len() > MAX_WAITING || requests.iter().map(bytes).fold(0, usize::saturating_add) > MAX_PASTED
@@ -223,7 +223,7 @@ impl Far {
                 return true;
             }
             Command::Files { ask, paths } => return self.hand(*ask, paths),
-            Command::Key { .. } | Command::Compose { .. } => {}
+            Command::Key { .. } | Command::Markup(_) | Command::Compose { .. } => {}
             _ => return false,
         }
         let moves = command.moves_keyboard();

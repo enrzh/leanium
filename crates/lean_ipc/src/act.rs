@@ -82,6 +82,9 @@ pub enum Act {
     Spell(bool),
     /// The user has chosen this for the word at the caret.
     Respell(String),
+    /// What is in the clipboard as markup, for the key that comes next and pastes. At most
+    /// [`MAX_PASTE`] long.
+    Markup(String),
 }
 
 /// What a page wants, or says.
@@ -101,6 +104,8 @@ pub enum Tell {
     WheelDefault,
     /// The clipboard is to get this.
     Clipboard(String),
+    /// The same with the markup for it. Both together are at most [`MAX_PASTE`] long.
+    Copied { text: String, html: String },
     /// The answer to [`Act::Eval`].
     Evaluated(Result<String, String>),
     /// The answer to [`Act::Contains`].
@@ -290,6 +295,11 @@ impl Act {
                 to.u8(43);
                 to.text(cut(word, MAX_WORD));
             }
+            Act::Markup(html) => {
+                to.u8(44);
+                // A part of it would be something else.
+                to.text(if html.len() <= MAX_PASTE { html.as_str() } else { "" });
+            }
         }
     }
 
@@ -323,6 +333,7 @@ impl Act {
             41 => Act::Touch(from.u32()?, Touch::read(from)?),
             42 => Act::Spell(from.bool()?),
             43 => Act::Respell(text(from, MAX_WORD)?),
+            44 => Act::Markup(text(from, MAX_PASTE)?),
             _ => return Err(Fault::Value("act")),
         })
     }
@@ -357,6 +368,12 @@ impl Tell {
             Tell::Clipboard(copied) => {
                 to.u8(6);
                 to.text(cut(copied, MAX_PASTE));
+            }
+            Tell::Copied { text, html } => {
+                to.u8(44);
+                let text = cut(text, MAX_PASTE);
+                to.text(text);
+                to.text(if text.len() + html.len() <= MAX_PASTE { html.as_str() } else { "" });
             }
             Tell::Evaluated(result) => {
                 to.u8(7);
@@ -446,6 +463,11 @@ impl Tell {
             4 => Tell::KeyDefault,
             5 => Tell::WheelDefault,
             6 => Tell::Clipboard(text(from, MAX_PASTE)?),
+            44 => {
+                let copied = text(from, MAX_PASTE)?;
+                let html = text(from, MAX_PASTE - copied.len())?;
+                Tell::Copied { text: copied, html }
+            }
             7 => {
                 let ok = from.bool()?;
                 let v = text(from, MAX_PASTE)?;

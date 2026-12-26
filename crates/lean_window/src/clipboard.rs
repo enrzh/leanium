@@ -11,7 +11,11 @@ pub fn keep_inside() {
     INSIDE.get_or_init(Mutex::default);
 }
 
+/// Markup for the text in [`INSIDE`].
+static INSIDE_HTML: Mutex<Option<String>> = Mutex::new(None);
+
 fn put(text: &str) {
+    *INSIDE_HTML.lock().unwrap_or_else(PoisonError::into_inner) = None;
     match INSIDE.get() {
         Some(own) => text.clone_into(&mut own.lock().unwrap_or_else(PoisonError::into_inner)),
         None => imp::write(text),
@@ -92,6 +96,28 @@ pub fn write(text: &str) {
     if !text.is_empty() {
         put(text);
     }
+}
+
+/// Puts text on the clipboard with the markup for it.
+pub fn write_rich(text: &str, html: &str) {
+    if html.is_empty() {
+        return write(text);
+    }
+    if INSIDE.get().is_some() {
+        put(text);
+        *INSIDE_HTML.lock().unwrap_or_else(PoisonError::into_inner) = Some(html.to_owned());
+    } else if !lean_sys::copy_html(text, html) {
+        write(text);
+    }
+}
+
+/// The markup on the clipboard, if there is any that is not too long to be pasted.
+pub fn read_html() -> Option<String> {
+    let html = match INSIDE.get() {
+        Some(_) => INSIDE_HTML.lock().unwrap_or_else(PoisonError::into_inner).clone(),
+        None => lean_sys::pasted_html(lean_ipc::act::MAX_PASTE),
+    };
+    html.filter(|h| !h.is_empty() && h.len() <= lean_ipc::act::MAX_PASTE)
 }
 
 /// An empty text clears it.

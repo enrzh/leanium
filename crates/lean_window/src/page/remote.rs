@@ -950,6 +950,9 @@ impl Remote<'_> {
             Tell::Clipboard(text) => {
                 std::mem::take(&mut self.copies).then_some(Update::Clipboard(text))?
             }
+            Tell::Copied { text, html } => {
+                std::mem::take(&mut self.copies).then(|| Update::Copied(Box::new((text, html))))?
+            }
             Tell::Menu { link, image, selected, field, by } => {
                 Update::Menu(Box::new(menu::judged(&self.process.documents, by, link, image, selected, field)))
             }
