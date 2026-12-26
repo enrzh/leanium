@@ -54,6 +54,7 @@ mod presence;
 mod screen;
 mod sheets;
 mod states;
+mod undo;
 pub(crate) mod view;
 mod whole;
 pub use whole::{PageBody, Whole};

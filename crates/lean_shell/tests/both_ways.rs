@@ -181,3 +181,41 @@ fn selected_text_is_painted_as_the_page_says() {
         });
     }
 }
+
+#[test]
+fn typing_in_a_field_can_be_taken_back() {
+    let html = "<input id=one><textarea id=two></textarea><input id=fixed value=a><script>const seen = [];
+        document.addEventListener('beforeinput', (e) => { if (e.target.id === 'fixed' && e.inputType === 'historyUndo') e.preventDefault(); });
+        document.addEventListener('input', (e) => seen.push(e.inputType));</script>";
+    with(html, |p| {
+        let turn = |p: &mut Page, shift: bool| {
+            let mods = Mods { shift, meta: cfg!(target_os = "macos"), ctrl: !cfg!(target_os = "macos"), ..Mods::default() };
+            p.send(Command::Key { key: Key::Text("z".into()), mods, down: true, paste: None });
+        };
+        for id in ["one", "two"] {
+            p.eval(&format!("{id}.focus(); 0"));
+            for c in ["a", "b", "c"] {
+                p.key(Key::Text(c.into()), false);
+            }
+            p.key(Key::Backspace, false);
+            assert_eq!(p.eval(&format!("{id}.value")), "ab");
+            turn(p, false);
+            assert_eq!(p.eval(&format!("{id}.value")), "abc");
+        }
+        assert_eq!(p.eval("seen.slice(-2).join()"), "deleteContentBackward,historyUndo");
+        // The first field still knows what was typed there.
+        p.eval("one.focus(); 0");
+        turn(p, false);
+        assert_eq!(p.eval("one.value + '|' + two.value"), "|abc");
+        turn(p, true);
+        assert_eq!(p.eval("one.value + '|' + seen.at(-1)"), "abc|historyRedo");
+        // What a script has put there is not ours to change.
+        p.eval("one.value = 'other'; 0");
+        turn(p, false);
+        assert_eq!(p.eval("one.value"), "other");
+        p.eval("fixed.focus(); fixed.setSelectionRange(1, 1); 0");
+        p.key(Key::Text("b".into()), false);
+        turn(p, false);
+        assert_eq!(p.eval("fixed.value"), "ab");
+    });
+}

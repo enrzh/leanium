@@ -19,6 +19,7 @@ use super::files::PickedFile;
 use super::forms::{self, Submission, TextKind};
 use super::hit::{Gesture, Selection, GESTURE};
 use super::order::{tab_order, Rules};
+use super::undo::{History, Left};
 use super::{connected, displayed, resolve_link_in, Command, Engine, Key, Mods, Motion, Navigation, PageSession, TextEdit, Update};
 use crate::download::{Answer, Offer, Save};
 use crate::bars::{Bar, Bars};
@@ -122,6 +123,7 @@ pub(super) struct Edit {
     text: TextEdit,
     /// The value when it was last reported by a `change` event.
     reported: String,
+    history: History,
 }
 
 /// The state of pointer and keyboard.
@@ -169,6 +171,8 @@ pub(super) struct Input {
     /// Text of the page that is selected, and whether the pointer still does.
     pub(super) selection: Option<Selection>,
     pub(super) selecting_page: bool,
+    /// What can be taken back in fields that had the focus.
+    left: Left,
     /// Its rectangles in a layout.
     pub(super) marks: super::highlight::Marks,
     pub(super) gesture: Gesture,
@@ -1288,6 +1292,10 @@ impl PageSession<'_> {
         let kind = to.and_then(|n| self.engine.doc(|d| forms::text_kind(d, n)));
         self.input.ring = to.is_some() && self.input.by_key;
         self.show_focus();
+        // Of a password nothing is kept.
+        if let Some(e) = self.input.edit.take().filter(|e| e.kind != TextKind::Password) {
+            self.input.left.keep(e.node, e.history);
+        }
         self.input.edit = to.zip(kind).map(|(node, kind)| {
             let value = self.engine.doc(|d| forms::value(d, node));
             let mut text = if kind == TextKind::Area { TextEdit::multiline() } else { TextEdit::default() };
@@ -1296,7 +1304,7 @@ impl PageSession<'_> {
             if self.input.by_key && kind != TextKind::Area {
                 text.select_all();
             }
-            Edit { node, kind, text, reported: value }
+            Edit { node, kind, text, reported: value, history: self.input.left.take(node) }
         });
         // A press puts the caret elsewhere before that is done.
         self.input.seeks_caret = !self.input.by_key || kind == Some(TextKind::Area);
@@ -1679,6 +1687,9 @@ impl PageSession<'_> {
         if limit.is_some_and(|l| length(&new) > l && length(&new) > length(&e.text)) || new == e.text {
             return;
         }
+        if !kind.starts_with("history") {
+            e.history.note(kind, &e.text, &new);
+        }
         e.text = new;
         let (value, kind_of) = (e.text.text().to_owned(), e.kind);
         if kind_of == TextKind::Area {
@@ -1743,7 +1754,26 @@ impl PageSession<'_> {
         }
     }
 
+    /// Takes back the last change of the edited field, or the last time that was done.
+    fn turn_back(&mut self, redo: bool) {
+        self.sync_edit();
+        let Some(new) = self.input.edit.as_mut().and_then(|e| e.history.turn(redo, &e.text)) else { return };
+        let node = self.input.edit.as_ref().map(|e| e.node);
+        let mut done = false;
+        self.change_text(if redo { "historyRedo" } else { "historyUndo" }, None, |t| {
+            // Script can have changed it once more.
+            (*t, done) = (new, true);
+        });
+        let edit = self.input.edit.as_mut().filter(|e| done && Some(e.node) == node);
+        if let Some(e) = edit {
+            e.history.turned(redo);
+        }
+    }
+
     fn end_composition(&mut self, data: String) {
+        if let Some(e) = &mut self.input.edit {
+            e.history.pause();
+        }
         if self.input.composing.take().is_some() {
             if let Some(node) = self.input.edit.as_ref().map(|e| e.node) {
                 self.fire(node, "compositionend", EventData::Composition { data });
@@ -1771,6 +1801,8 @@ impl PageSession<'_> {
             Key::Text(t) if mods.primary() => {
                 match t.to_lowercase().as_str() {
                     "a" => self.select_field(),
+                    "z" => self.turn_back(mods.shift),
+                    "y" if !cfg!(target_os = "macos") => self.turn_back(true),
                     "c" => {
                         if self.clipboard_event(node, "copy", None) {
                             let copied = self.chosen_in_field();
