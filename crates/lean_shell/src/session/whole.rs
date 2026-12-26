@@ -6,6 +6,9 @@ use super::*;
 /// Headers of a response that restrict the page.
 const RESTRICTING: [&str; 3] = ["content-security-policy", "content-security-policy-report-only", "referrer-policy"];
 
+/// The [kind](Whole::kind) of a PDF file.
+const PAPER: u8 = 5;
+
 /// See [`Whole::kind`].
 fn number_of(kind: Kind) -> u8 {
     match kind {
@@ -15,6 +18,7 @@ fn number_of(kind: Kind) -> u8 {
         Kind::Text => 3,
         // Only in frames, and for what script has made.
         Kind::Image => 4,
+        Kind::Paper => PAPER,
     }
 }
 
@@ -25,6 +29,7 @@ pub(super) fn kind_of(number: u8) -> Kind {
         1 => Kind::Srcdoc,
         2 => Kind::Xml,
         4 => Kind::Image,
+        PAPER => Kind::Paper,
         _ => Kind::Text,
     }
 }
@@ -50,7 +55,23 @@ pub struct Whole {
     pub bytes: Vec<u8>,
 }
 
+impl Whole {
+    /// How many bytes a document of this [`kind`](Self::kind) may have.
+    pub fn most_bytes(kind: u8) -> usize {
+        match kind {
+            PAPER => lean_ipc::still::MAX_PAPER,
+            _ => lean_ipc::still::MAX_DOCUMENT,
+        }
+    }
+}
+
 impl Arrived {
+    /// How many bytes it may have to be handed to another process, for
+    /// [`into_whole`](Self::into_whole).
+    pub fn most_bytes(&self) -> usize {
+        Whole::most_bytes(self.body.as_ref().map_or(0, |(incoming, _)| number_of(incoming.kind)))
+    }
+
     /// What the browser judges by when another process shows the document.
     pub fn judge(&self) -> crate::security::Judge {
         crate::security::Judge { security: self.security.clone(), client: self.client.clone() }

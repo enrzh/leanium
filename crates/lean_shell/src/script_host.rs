@@ -248,6 +248,8 @@ pub(crate) struct Services {
     decoded: usize,
     /// The pictures that they may draw.
     pub pictures: Pictures,
+    /// The PDF file that the document shows, if it is one around that.
+    pub paper: Option<crate::paper_page::Viewer>,
     /// The files that the user has chosen for its forms.
     pub files: Chosen,
     /// What was fetched for the layout that script sees, see
@@ -536,6 +538,7 @@ impl Services {
             canvases: Rc::new(RefCell::new(Canvases::new(Rc::new(ImageStore::new(decoded))))),
             decoded,
             pictures: Pictures::default(),
+            paper: None,
             files: Chosen::default(),
             tried: Tried::default(),
             without: RefCell::default(),

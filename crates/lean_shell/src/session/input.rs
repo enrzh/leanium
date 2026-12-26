@@ -828,6 +828,9 @@ impl PageSession<'_> {
 
     fn follow(&mut self, clicked: &Clicked, new_tab: bool) {
         let link = clicked.link;
+        if self.save_paper(clicked) {
+            return;
+        }
         let made = self.made(clicked);
         let referrer = if clicked.rel.split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case("noreferrer")) {
             Some(ReferrerPolicy::NoReferrer)

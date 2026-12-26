@@ -198,15 +198,15 @@ fn the_rules_of_the_maker_hold() {
 }
 
 #[test]
-fn text_and_pictures_are_shown_and_a_pdf_is_saved() {
+fn text_and_pictures_are_shown_and_other_files_are_saved() {
     let (client, led) = after_click("location = make('<b>1</b>', 'text/plain;charset=utf-8')", "");
     visit(&client, &led.unwrap().0, |p| assert_eq!(p.eval("document.body.textContent.trim() + document.querySelectorAll('b').length"), "<b>1</b>0"));
     let picture = "location = URL.createObjectURL(new Blob([Uint8Array.from(atob('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'), c => c.charCodeAt(0))], { type: 'image/gif' }))";
     let (client, led) = after_click(picture, "");
     visit(&client, &led.unwrap().0, |p| assert_eq!(p.eval("document.querySelectorAll('img').length"), "1"));
-    let (client, led) = after_click("window.open(make('%PDF-1.4 bill', 'application/pdf'))", "");
+    let (client, led) = after_click("window.open(make('PK', 'application/zip'))", "");
     match Arrived::ask(&client, &led.unwrap().0, options(), lean_net::CancelHandle::new()).unwrap() {
-        Reply::File(file) => assert!(file.name().ends_with(".pdf"), "{}", file.name()),
+        Reply::File(file) => assert!(file.name().ends_with(".zip"), "{}", file.name()),
         _ => panic!("not a file"),
     }
 }
