@@ -2432,7 +2432,7 @@ impl Browser {
         if active && !from_loading && matches!(update, Update::SameDocument { push: true, .. }) {
             self.keep_sight(true, now);
         }
-        if active && !from_loading && matches!(update, Update::WheelDefault { .. }) && self.pinch_left(command, now) {
+        if active && !from_loading && matches!(update, Update::WheelDefault { .. }) && self.pinch_left(command & !crate::page::LATE, now) {
             return;
         }
         let Some(t) = self.tabs.get_mut(index) else { return };
