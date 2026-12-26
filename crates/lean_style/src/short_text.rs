@@ -278,11 +278,35 @@ pub(crate) fn shorthand_value(s: &ComputedStyle, short: Shorthand) -> Option<Str
                 }
             })
         }
+        S::ScrollTimeline => {
+            let m = s.motion();
+            let (names, axes) = (&m.scroll_timeline_name, &m.scroll_timeline_axis);
+            rows(names.len(), |i| {
+                let name = item(names, i, Value::ScrollTimelineName, s).unwrap_or_default();
+                let axis = item(axes, i, Value::ScrollTimelineAxis, s).unwrap_or_default();
+                words(&[(&name, ""), (&axis, "block")], "none")
+            })
+        }
+        S::ViewTimeline => {
+            let m = s.motion();
+            let (names, axes) = (&m.view_timeline_name, &m.view_timeline_axis);
+            rows(names.len(), |i| {
+                let name = item(names, i, Value::ViewTimelineName, s).unwrap_or_default();
+                let axis = item(axes, i, Value::ViewTimelineAxis, s).unwrap_or_default();
+                let less = item(&m.view_timeline_inset, i, Value::ViewTimelineInset, s);
+                let less = less.unwrap_or_default();
+                words(&[(&name, ""), (&axis, "block"), (&less, "auto")], "none")
+            })
+        }
         S::Animation => {
             let m = s.motion();
             // The shorthand resets these but cannot say them.
             let normal = |v: &List<RangeEdge>| v.iter().all(|e| *e == RangeEdge::Normal);
-            if !normal(&m.animation_range_start) || !normal(&m.animation_range_end) {
+            let clock = |t: &crate::timelines::Timeline| *t == crate::timelines::Timeline::Auto;
+            if !normal(&m.animation_range_start)
+                || !normal(&m.animation_range_end)
+                || !m.animation_timeline.iter().all(clock)
+            {
                 return None;
             }
             let n = m.animation_name.len();

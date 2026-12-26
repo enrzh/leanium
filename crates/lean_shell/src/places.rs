@@ -249,7 +249,7 @@ impl Places<'_> {
     }
 
     /// Whether the window has taken the `overflow` of an element.
-    fn gives_overflow_away(&self, node: NodeId) -> bool {
+    pub fn gives_overflow_away(&self, node: NodeId) -> bool {
         let root = self.doc.document_element();
         let shows = |s: &ComputedStyle| [s.layout.overflow_x, s.layout.overflow_y] == [Overflow::Visible; 2];
         root == Some(node)

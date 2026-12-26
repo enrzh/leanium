@@ -3136,9 +3136,12 @@ impl<'a> PageSession<'a> {
             return false;
         }
         let started = Instant::now();
-        let new = self.update();
+        let mut new = self.update();
         // The layout has other things above what is seen, or begins elsewhere.
         self.page_moved();
+        if self.follow_layout() {
+            new |= self.update();
+        }
         if self.is_parsing() {
             let now = Instant::now();
             self.pace.next = now + self.pace.gap.max((now - started) * 10).min(PACE.1);

@@ -16,6 +16,7 @@ use crate::motion::{
 };
 use crate::parse::{self as p, Cx, Res};
 use crate::space::{matrix, matrix_text, Matrix4, Transforms};
+use crate::timelines::{self as t, LineAxis, LineInset, Timeline};
 use crate::values::*;
 use crate::vars::CustomProperties;
 
@@ -884,11 +885,24 @@ longhands! {
         "animation-fill-mode" animation_fill_mode: List<AnimationFill> = List::EMPTY, AnimationFillMode, m::fills;
         /// Initially `replace`.
         "animation-composition" animation_composition: List<Composite> = List::EMPTY, AnimationComposition, m::composites;
-        /// Initially `normal`. Only for timelines that are not the clock,
-        /// which there are none of yet.
+        /// Initially `auto`, which is the clock.
+        "animation-timeline" animation_timeline: List<Timeline> = List::EMPTY, AnimationTimeline, t::timelines;
+        /// Initially `normal`. Only for timelines that are not the clock.
         "animation-range-start" animation_range_start: List<RangeEdge> = List::EMPTY, AnimationRangeStart, |i: &mut Parser, c: &Cx| m::range_edges(i, c, 0.0);
         /// Initially `normal`.
         "animation-range-end" animation_range_end: List<RangeEdge> = List::EMPTY, AnimationRangeEnd, |i: &mut Parser, c: &Cx| m::range_edges(i, c, 1.0);
+        /// The names that how far the element is scrolled has as a timeline.
+        "scroll-timeline-name" scroll_timeline_name: List<AnimationName> = List::EMPTY, ScrollTimelineName, t::names;
+        /// Initially `block`.
+        "scroll-timeline-axis" scroll_timeline_axis: List<LineAxis> = List::EMPTY, ScrollTimelineAxis, t::axes;
+        /// The names that the way of the element through its scroller has.
+        "view-timeline-name" view_timeline_name: List<AnimationName> = List::EMPTY, ViewTimelineName, t::names;
+        /// Initially `block`.
+        "view-timeline-axis" view_timeline_axis: List<LineAxis> = List::EMPTY, ViewTimelineAxis, t::axes;
+        /// Initially `auto`.
+        "view-timeline-inset" view_timeline_inset: List<LineInset> = List::EMPTY, ViewTimelineInset, t::insets;
+        /// Names from further inside that count for all in the element; `all` for all.
+        "timeline-scope" timeline_scope: List<AnimationName> = List::EMPTY, TimelineScope, t::scope;
         /// Empty is `all`.
         "transition-property" transition_property: List<TransitionProperty> = List::EMPTY, TransitionProperty, m::transition_property;
         /// Initially 0.

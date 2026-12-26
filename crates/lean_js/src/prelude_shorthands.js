@@ -42,8 +42,10 @@
     add('border', 'line', `${listMap(['top', 'right', 'bottom', 'left'], (side) => line(`border-${side}`)).join(' ')} ${image('border-image')}`,
       `${LINE}|${LINE}|${LINE}|${LINE}|none|100%|1|0|stretch`);
     add('animation', 'layers', 'animation-duration animation-timing-function animation-delay animation-iteration-count animation-direction'
-      + ' animation-fill-mode animation-play-state animation-name animation-composition animation-range-start animation-range-end',
-    '0s|ease|0s|1|normal|none|running|none|replace|normal|normal');
+      + ' animation-fill-mode animation-play-state animation-name animation-composition animation-timeline animation-range-start animation-range-end',
+    '0s|ease|0s|1|normal|none|running|none|replace|auto|normal|normal');
+    add('scroll-timeline', 'layers', 'scroll-timeline-name scroll-timeline-axis', 'none|block');
+    add('view-timeline', 'layers', 'view-timeline-name view-timeline-axis view-timeline-inset', 'none|block|auto');
     add('background', 'layers', 'background-image background-position-x background-position-y background-size background-repeat'
       + ' background-attachment background-origin background-clip background-color', 'none|0%|0%|auto|repeat|scroll|padding-box|border-box|transparent');
     add('mask', 'layers', 'mask-image mask-position mask-size mask-repeat mask-origin mask-clip mask-composite', 'none|0% 0%|auto|repeat|border-box|border-box|add');
@@ -183,7 +185,7 @@
   }
 
   function isSingle(long) {
-    return long === 'background-color' || long === 'animation-composition' || long.startsWith('animation-range');
+    return long === 'background-color' || long === 'animation-composition' || long === 'animation-timeline' || long.startsWith('animation-range');
   }
 
   // Gives the words to the first of `slots` that takes them, each once: the
@@ -212,7 +214,7 @@
   // So many words a longhand may have in its shorthand.
   function mostWords(long) {
     if (/(?:-line|-position|-slice|-origin)$/.test(long)) return 5;
-    return /(?:-repeat|-style|-edge|-rotate|-count)$/.test(long) ? 2 : 1;
+    return /(?:-repeat|-style|-edge|-rotate|-count|timeline-inset)$/.test(long) ? 2 : 1;
   }
 
   function splitRow(name, kind, value, names, initial, check) {

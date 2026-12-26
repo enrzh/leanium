@@ -20,9 +20,10 @@ use super::view::{bring_up, View};
 use super::{Engine, PageSession, Probe};
 use crate::clock::Clock;
 use crate::incremental::for_layout;
-use crate::places::shift;
+use crate::places::{shift, Places};
 use crate::script_host::too_deep;
 use crate::shadow::{around, Sheets};
+use crate::timelines::Scopes;
 use crate::web_moves::Scripted;
 
 /// Between two frames, the time stands still for scripts. If no frame has come
@@ -67,6 +68,8 @@ pub(super) struct Moves {
     whole: Option<f64>,
     /// Those of a layout, by the count of [`View::geometry`].
     spots: RefCell<(u64, HashMap<NodeId, Option<Spot>>)>,
+    /// Where the page was when what goes along with scrolling was last moved.
+    driven: Option<Place>,
     /// `animationiteration` is listened to.
     iterates: bool,
     /// What scripts have to do with it.
@@ -91,6 +94,7 @@ impl Moves {
             unseen: RefCell::default(),
             whole: None,
             spots: RefCell::default(),
+            driven: None,
             iterates: false,
             web: Scripted::default(),
             layers: Layers::default(),
@@ -206,6 +210,9 @@ impl View {
     fn moves_at(&self, doc: &Document) -> Option<Instant> {
         let m = &self.moves;
         let styles = self.styles.as_ref().filter(|_| m.is_on && self.has_moves())?;
+        if self.is_undriven() {
+            return Some(m.at);
+        }
         let place = (self.geometry, self.scroll);
         if let Some((_, next)) = m.next.get().filter(|n| n.0 == place) {
             return next;
@@ -222,6 +229,30 @@ impl View {
         let next = next.map(|t| m.moment(t));
         m.next.set(Some((place, next)));
         next
+    }
+
+    /// Whether there may be animations that go along with scrolling, and are not where
+    /// that is now.
+    fn is_undriven(&self) -> bool {
+        let Some(styles) = self.styles.as_ref().filter(|s| s.has_driven()) else { return false };
+        let laid = self.layout.is_some() && self.fonts.is_some();
+        laid && self.moves.is_on && (styles.is_newly_driven() || self.moves.driven != Some((self.geometry, self.scroll)))
+    }
+
+    /// Brings those where they belong. Returns whether one was elsewhere.
+    fn drive(&mut self, doc: &Document) -> bool {
+        if !self.is_undriven() {
+            return false;
+        }
+        let (Some(styles), Some(layout), Some(fonts)) = (&mut self.styles, &self.layout, &self.fonts) else { return false };
+        self.moves.driven = Some((self.geometry, self.scroll));
+        let (index, scroll, start, scrolls) = (&self.index, self.scroll, self.start, &self.scrolls);
+        let mut scopes = Scopes::new();
+        let moved = styles.drive(|styles, node, line| {
+            Places { doc, styles, layout, fonts, index, scroll, start, scrolls }.along(node, line, &mut scopes)
+        });
+        self.moves.changed();
+        moved
     }
 
     /// Whether an element that moves may be in the window. When in doubt, it is.
@@ -414,6 +445,33 @@ impl PageSession<'_> {
             // It is laid out in a moment, and moves with the next frame.
             return;
         }
+        self.move_all();
+    }
+
+    /// A new layout has what goes along with scrolling in its place before anybody sees
+    /// it. Returns whether something is to be laid out or painted again for that.
+    pub(super) fn follow_layout(&mut self) -> bool {
+        let rests = !self.visible || self.parked || self.frozen || self.is_gone();
+        if rests || self.view.borrow().is_paused() || !self.view.borrow().is_undriven() || self.engine.doc(too_deep) {
+            return false;
+        }
+        let before = {
+            let v = &mut *self.view.borrow_mut();
+            if !self.engine.doc(|doc| v.drive(doc)) {
+                return false;
+            }
+            v.keep_time();
+            v.generation
+        };
+        if matches!(self.engine, Engine::Live(_)) && !self.view.borrow().look.is_kept() {
+            self.version(Probe::Fresh);
+        }
+        self.move_all();
+        let v = self.view.borrow();
+        v.computed || v.generation != before
+    }
+
+    fn move_all(&mut self) {
         {
             let services = &mut *self.services.borrow_mut();
             let v = &mut *self.view.borrow_mut();
@@ -425,6 +483,7 @@ impl PageSession<'_> {
                 }
                 let defined = |n| dom.is_some_and(|v| v.is_defined(n));
                 let sheets = services.sheets(&defined);
+                v.drive(doc);
                 // It may be others now that are seen.
                 v.moves_at(doc);
                 if dom.is_some() {

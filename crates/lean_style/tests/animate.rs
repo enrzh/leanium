@@ -115,6 +115,62 @@ fn a_transition_from_start_to_end() {
 }
 
 #[test]
+fn what_goes_along_with_scrolling_has_no_clock() {
+    const PAGE: &str = "<style>@keyframes go { from { opacity: 0 } to { opacity: 1 } }\
+         #a { animation: go linear; animation-timeline: scroll(); animation-range: 10% } .off { animation-timeline: auto !important;\
+         animation-duration: 1s !important } .still { animation-play-state: paused !important }</style><p id=a>x";
+    let mut p = Page::new(PAGE);
+    let a = p.id("a");
+    assert!(p.map.has_driven() && p.map.is_newly_driven());
+    // It has no effect until somebody knows where it is.
+    p.tick(0.0);
+    assert_eq!((p.style("a").rare.opacity, p.next()), (1.0, None));
+    let mut asked = Vec::new();
+    assert!(p.map.drive(|_, node, line| {
+        asked.push((node, line.clone()));
+        Some(0.25)
+    }));
+    assert_eq!(asked.len(), 1);
+    assert_eq!((asked[0].0, &asked[0].1.timeline), (a, &Timeline::Scroll(LineScroller::Nearest, LineAxis::Block)));
+    assert_eq!(asked[0].1.start, RangeEdge::At(None, LengthPercentage::Percent(0.1)));
+    assert_eq!(p.next(), Some(0.0));
+    assert_eq!(p.tick(0.0), ["animationstart a go 0"]);
+    assert_eq!(p.style("a").rare.opacity, 0.25);
+    // Time goes by, and nothing happens.
+    assert_eq!(p.next(), None);
+    p.tick(5000.0);
+    assert_eq!(p.style("a").rare.opacity, 0.25);
+    assert!(!p.map.drive(|_, _, _| Some(0.25)) && p.map.drive(|_, _, _| Some(0.5)));
+    // Nobody sees it: it waits.
+    p.seen = false;
+    assert_eq!(p.next(), None);
+    p.tick(5000.0);
+    assert_eq!(p.style("a").rare.opacity, 0.25);
+    p.seen = true;
+    assert_eq!(p.next(), Some(5000.0));
+    p.tick(5000.0);
+    assert_eq!(p.style("a").rare.opacity, 0.5);
+    // Over, and back again.
+    p.map.drive(|_, _, _| Some(1.5));
+    p.tick(5000.0);
+    assert_eq!((p.style("a").rare.opacity, p.next()), (1.0, None));
+    p.map.drive(|_, _, _| Some(0.75));
+    p.tick(5000.0);
+    p.tick(5000.0);
+    assert_eq!(p.style("a").rare.opacity, 0.75);
+    p.set("a", "class", "still");
+    p.map.drive(|_, _, _| Some(0.1));
+    p.tick(5000.0);
+    assert_eq!(p.style("a").rare.opacity, 0.75);
+    // With the clock from now on.
+    p.set("a", "class", "off");
+    p.tick(5000.0);
+    p.tick(5500.0);
+    assert_eq!(p.style("a").rare.opacity, 0.5);
+    assert!(!p.map.drive(|_, _, _| Some(0.1)) && !p.map.has_driven());
+}
+
+#[test]
 fn turning_around_is_shorter() {
     let mut p = Page::new(
         "<style>#a { width: 0px; transition: width 1s linear } .on { width: 100px !important }</style>\

@@ -1090,8 +1090,15 @@ pub(crate) fn is_fixed(id: P) -> bool {
         | P::AnimationDelay
         | P::AnimationFillMode
         | P::AnimationComposition
+        | P::AnimationTimeline
         | P::AnimationRangeStart
         | P::AnimationRangeEnd
+        | P::ScrollTimelineName
+        | P::ScrollTimelineAxis
+        | P::ViewTimelineName
+        | P::ViewTimelineAxis
+        | P::ViewTimelineInset
+        | P::TimelineScope
         | P::TransitionProperty
         | P::TransitionDuration
         | P::TransitionTimingFunction

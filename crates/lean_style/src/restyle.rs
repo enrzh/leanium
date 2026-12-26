@@ -259,6 +259,7 @@ pub(crate) fn damage_of(id: P, old: &ComputedStyle, new: &ComputedStyle) -> Dama
         | P::AnimationDelay
         | P::AnimationFillMode
         | P::AnimationComposition
+        | P::AnimationTimeline
         | P::AnimationRangeStart
         | P::AnimationRangeEnd
         | P::TransitionProperty

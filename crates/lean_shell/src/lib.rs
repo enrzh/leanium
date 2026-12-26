@@ -88,6 +88,7 @@ mod svg;
 mod svg_parts;
 pub mod sys;
 mod threads;
+mod timelines;
 mod urls;
 mod warm;
 mod watchdog;
