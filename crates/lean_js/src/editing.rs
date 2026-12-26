@@ -7,58 +7,64 @@
 
 use crate::bindings::{add_native, node_arg, wrap, Args, Natives, Ret, Scope};
 use crate::ffi;
+use crate::policy;
 use crate::runtime::JsRuntime;
 use crate::scripts::settle;
 use crate::state::{Shared, State};
 use crate::strings::{js_str, to_text};
-use lean_dom::{Boundary, Document, EditCommand, EditTree, Edited, EditingHost, NodeId};
+use lean_dom::{Boundary, Document, EditCommand, EditTree, Edited, EditingHost, NodeId, Seen};
+use std::cell::Cell;
 
-impl EditTree for State {
+/// The document of a page, with the rules for what gets into it.
+struct Page<'a> {
+    shared: &'a Shared,
+    state: &'a mut State,
+}
+
+impl EditTree for Page<'_> {
     fn doc(&self) -> &Document {
-        &self.doc
+        &self.state.doc
     }
 
     fn insert(&mut self, parent: NodeId, child: NodeId, before: Option<NodeId>) -> bool {
-        State::insert(self, parent, child, before).is_ok()
+        self.state.insert(parent, child, before).is_ok()
     }
 
     fn detach(&mut self, node: NodeId) -> bool {
-        State::detach(self, node);
-        self.doc.parent(node).is_none()
+        self.state.detach(node);
+        self.state.doc.parent(node).is_none()
     }
 
     fn replace(&mut self, node: NodeId, at: usize, count: usize, text: &str) -> bool {
-        self.replace_data(node, at, count, text).is_ok()
+        self.state.replace_data(node, at, count, text).is_ok()
     }
 
     fn set_attr(&mut self, node: NodeId, name: &str, value: Option<&str>) -> bool {
-        let name = self.doc.intern(name);
+        let name = self.state.doc.intern(name);
         match value {
-            Some(value) => self.set_attribute(node, name, value).is_ok(),
-            None => self.remove_attribute(node, name).is_ok(),
+            Some(value) => self.state.set_attribute(node, name, value).is_ok(),
+            None => self.state.remove_attribute(node, name).is_ok(),
         }
     }
 
     fn element(&mut self, tag: &str) -> Option<NodeId> {
-        self.may_create(1).then(|| self.doc.create_element(tag))
+        self.state.may_create(1).then(|| self.state.doc.create_element(tag))
     }
 
     fn text(&mut self, text: &str) -> Option<NodeId> {
-        self.may_create(1).then(|| self.doc.create_text(text))
+        self.state.may_create(1).then(|| self.state.doc.create_text(text))
     }
 
     fn copy(&mut self, node: NodeId) -> Option<NodeId> {
-        if !self.may_create(1) {
+        if !self.state.may_create(1) {
             return None;
         }
-        self.clone_node(node, false).ok()
+        self.state.clone_node(node, false).ok()
     }
 
     fn parse(&mut self, context: NodeId, html: &str) -> Vec<NodeId> {
-        if self.may_parse(html).is_none() {
-            return Vec::new();
-        }
-        self.parse_markup(context, html, false, false)
+        let Some(counted) = self.state.may_parse(html) else { return Vec::new() };
+        policy::parse_markup(self.shared, self.state, context, html, (false, false), counted)
     }
 }
 
@@ -89,7 +95,7 @@ fn host_of(state: &State, node: NodeId) -> Option<EditingHost> {
 /// follow, so nothing may be borrowed.
 fn change(
     scope: &mut v8::PinScope,
-    f: impl FnOnce(&mut lean_dom::Editing, &mut State, (Boundary, Boundary), bool) -> Option<Edited>,
+    f: impl FnOnce(&mut lean_dom::Editing, &mut Page<'_>, (Boundary, Boundary), bool) -> Option<Edited>,
 ) -> Option<Edited> {
     let shared = ffi::shared(scope);
     let host = {
@@ -102,7 +108,7 @@ fn change(
         let state = &mut *shared.state.borrow_mut();
         let at = selected(&state.doc)?;
         let mut editing = std::mem::take(&mut state.editing);
-        let done = f(&mut editing, state, at, keeps);
+        let done = f(&mut editing, &mut Page { shared, state: &mut *state }, at, keeps);
         state.editing = editing;
         if let Some(done) = &done {
             if done.selected != at || done.changed {
@@ -113,6 +119,34 @@ fn change(
     };
     settle(scope);
     done
+}
+
+/// How many elements are asked for their style when something is copied.
+const MOST_COPIED: usize = 20_000;
+
+/// What is selected, as far as the user sees it: markup, or only the texts.
+fn copied(shared: &Shared, plain: bool) -> String {
+    let state = &mut *shared.state.borrow_mut();
+    let Some((from, to)) = selected(&state.doc) else { return String::new() };
+    let view = state.view();
+    let left = Cell::new(MOST_COPIED);
+    let seen = |node: NodeId| {
+        let Some(rest) = left.get().checked_sub(1) else { return Seen::Nothing };
+        left.set(rest);
+        let is = |property: &str, values: &[&str]| {
+            let value = shared.host.borrow_mut().computed_style(&view, node, property);
+            value.is_some_and(|v| values.contains(&v.as_str()))
+        };
+        if is("display", &["none"]) {
+            Seen::Nothing
+        } else if is("visibility", &["hidden", "collapse"]) || is("user-select", &["none"]) {
+            Seen::Below
+        } else {
+            Seen::All
+        }
+    };
+    let copy = if plain { lean_dom::copy_text } else { lean_dom::copy_html };
+    copy(view.document, from, to, &seen)
 }
 
 impl JsRuntime {
@@ -189,9 +223,9 @@ impl JsRuntime {
 /// - `5`: whether `designMode` is on; `6, on`: sets that;
 /// - `7, name`: whether there is such a command;
 /// - `8`: selects all of the host, or of the document;
-/// - `9`: the harmless markup of what is selected;
-/// - `10, element`: puts the caret at the start of the host that has the focus, if nothing in
-///   it is selected.
+/// - `9`: the harmless markup of what is selected; `11`: the text of it. Only what is seen;
+/// - `10, element, itself`: puts the caret at the start of the host that has the focus, if
+///   nothing in it is selected. With `itself`, only if the element is the host.
 fn edit(scope: Scope, args: Args, mut rv: Ret) {
     let shared = ffi::shared(scope);
     let what = args.get(0).uint32_value(scope).unwrap_or(0);
@@ -277,25 +311,26 @@ fn edit(scope: Scope, args: Args, mut rv: Ret) {
             rv.set_bool(state.select_points(Some(all)));
         }
         9 => {
-            let html = {
-                let state = shared.state.borrow();
-                selected(&state.doc).map(|(a, b)| lean_dom::copy_html(&state.doc, a, b))
-            };
-            let html = html.map(|h| lean_dom::clean_html(&h, &|a| Some(a.to_owned())));
-            rv.set(js_str(scope, &html.unwrap_or_default()).into());
+            let html = lean_dom::clean_html(&copied(shared, false), &|a| Some(a.to_owned()));
+            rv.set(js_str(scope, &html).into());
         }
         10 => {
             let Some(node) = node_arg(scope, args.get(1)) else { return };
+            let itself = args.get(2).is_true();
             let host = {
                 let state = shared.state.borrow();
                 let now = selected(&state.doc).and_then(|at| host_of(&state, at.1.node)).map(|h| h.node);
-                host_of(&state, node).map(|h| h.node).filter(|h| now != Some(*h))
+                host_of(&state, node).map(|h| h.node).filter(|h| now != Some(*h) && (!itself || *h == node))
             };
             let Some(host) = host else { return };
             let keeps = keeps_space(shared, host);
             let state = &mut *shared.state.borrow_mut();
             let (start, _) = lean_dom::all_of(&state.doc, host, keeps);
             rv.set_bool(state.select_points(Some((start, start))));
+        }
+        11 => {
+            let text = copied(shared, true);
+            rv.set(js_str(scope, &text).into());
         }
         _ => {}
     }

@@ -90,6 +90,21 @@ impl Page<'_> {
         self.send(Command::Key { key: Key::Text("v".into()), mods, down: true, paste: Some(text.into()) });
     }
 
+    fn paste_rich(&mut self, mods: Mods, text: &str, html: &str) {
+        self.send(Command::Paste { key: Key::Text("v".into()), mods, text: text.into(), html: html.into() });
+    }
+
+    /// What was copied since the last time: text, and markup if there is any.
+    fn copied(&mut self) -> Option<(String, String)> {
+        let copied = self.updates.iter().rev().find_map(|u| match u {
+            Update::Copied(both) => Some((**both).clone()),
+            Update::Clipboard(text) => Some((text.clone(), String::new())),
+            _ => None,
+        });
+        self.updates.clear();
+        copied
+    }
+
     fn key(&mut self, key: Key, mods: Mods) {
         self.send(Command::Key { key: key.clone(), mods, down: true, paste: None });
         self.send(Command::Key { key, mods, down: false, paste: None });
@@ -313,23 +328,20 @@ fn the_clipboard() {
         assert_eq!(p.eval("e.textContent"), "");
         assert!(p.eval("log()").ends_with("beforeinput deleteByCut,input deleteByCut"));
         let html = "<b onclick='evil()'>fat</b><script>evil()</script><img src=x onerror='evil()'><a href='javascript:evil()'>l</a>";
-        p.send(Command::Markup(html.into()));
-        p.paste(MAIN, "fat");
+        p.paste_rich(MAIN, "fat", html);
         let now = p.eval("e.innerHTML");
         assert!(now.contains("<b>fat</b>") && !now.contains("evil"), "{now}");
         assert_eq!(p.eval("log()"), "beforeinput insertFromPaste,input insertFromPaste");
         // With Shift it is text, and what was sent for one key is not for the next.
         p.letter("a", MAIN);
-        p.send(Command::Markup("<i>no</i>".into()));
-        p.paste(Mods { shift: true, ..MAIN }, "yes");
+        p.paste_rich(Mods { shift: true, ..MAIN }, "yes", "<i>no</i>");
         p.paste(MAIN, "too");
         assert_eq!(p.eval("e.textContent + e.querySelectorAll('i').length"), "yestoo0");
     });
     // Only text.
     with(&format!("<div contenteditable=plaintext-only style='height:100px'></div>{TOOLS}"), |p| {
         p.click(5.0, 10.0);
-        p.send(Command::Markup("<i>no</i>".into()));
-        p.paste(MAIN, "yes");
+        p.paste_rich(MAIN, "yes", "<i>no</i>");
         p.letter("b", MAIN);
         assert_eq!(p.eval("e.innerHTML"), "yes");
     });
@@ -379,5 +391,78 @@ fn a_link_is_text_there() {
         p.write("x");
         assert!(p.eval("e.textContent").contains('x'));
         assert_eq!(p.eval("location.hash"), "");
+    });
+}
+
+#[test]
+fn only_what_is_seen_is_copied() {
+    let hidden = "<b style='display:none'>1</b><b style='visibility:hidden'>2<i style='visibility:visible'>b</i></b><b style='user-select:none'>3</b>";
+    let html = format!("<div contenteditable><p>a{hidden}<u>c</u></p></div>{TOOLS}");
+    with(&html, |p| {
+        p.click(1.0, 10.0);
+        p.letter("a", MAIN);
+        p.updates.clear();
+        p.letter("c", MAIN);
+        let (text, html) = p.copied().expect("copied");
+        assert_eq!(text.trim(), "abc");
+        assert!(html.contains("<i") && html.contains("<u>c</u>") && !html.contains(['1', '2', '3']), "{html}");
+    });
+    // The same on a page that cannot be edited.
+    with(&format!("<p style='margin:0;height:20px'>a{hidden}<u>c</u></p>"), |p| {
+        p.mouse(MouseKind::Down(0), 0.0, 10.0);
+        p.mouse(MouseKind::Move, 590.0, 10.0);
+        p.mouse(MouseKind::Up(0), 590.0, 10.0);
+        p.updates.clear();
+        p.letter("c", MAIN);
+        let (text, html) = p.copied().expect("copied");
+        assert_eq!(text.trim(), "abc");
+        assert!(!html.contains(['1', '2', '3']), "{html}");
+    });
+}
+
+#[test]
+fn a_listener_without_text_or_markup_leaves_the_clipboard() {
+    editor("<p>one</p>", |p| {
+        p.eval("e.addEventListener('copy', (v) => { v.clipboardData.setData('text/html', 'plain'); v.preventDefault(); }); 0");
+        p.letter("a", MAIN);
+        p.updates.clear();
+        p.letter("c", MAIN);
+        assert_eq!(p.copied(), None);
+    });
+}
+
+#[test]
+fn a_page_has_the_caret_right_after_the_focus() {
+    with(&format!("<div contenteditable><p>abc</p></div>{TOOLS}"), |p| {
+        assert_eq!(p.eval("e.focus(); getSelection().rangeCount + show()"), "1<p>|abc</p>");
+        p.letter("x", Mods::default());
+        p.shows("<p>x|abc</p>");
+    });
+}
+
+#[test]
+fn three_clicks_take_the_block() {
+    let inside = "<p style='margin:0'>one <b>two</b> three</p><div>four<br>five<p style='margin:0'>six</p></div>";
+    editor(inside, |p| {
+        for (y, text) in [(10.0, "one two three"), (30.0, "four"), (50.0, "five"), (70.0, "six")] {
+            p.click(3.0, y);
+            for _ in 0..2 {
+                p.mouse(MouseKind::Down(0), 3.0, y);
+                p.mouse(MouseKind::Up(0), 3.0, y);
+            }
+            assert_eq!(p.eval("getSelection().toString()"), text);
+        }
+        p.letter("x", Mods::default());
+        assert_eq!(p.eval("e.lastChild.lastChild.textContent"), "x");
+    });
+    // On a page as well.
+    with("<p style='margin:0'>one <b>two</b> three</p>", |p| {
+        p.click(3.0, 10.0);
+        for _ in 0..2 {
+            p.mouse(MouseKind::Down(0), 3.0, 10.0);
+            p.mouse(MouseKind::Up(0), 3.0, 10.0);
+        }
+        p.letter("c", MAIN);
+        assert_eq!(p.copied().map(|c| c.0), Some("one two three".into()));
     });
 }

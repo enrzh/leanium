@@ -7,7 +7,7 @@ use lean_dom::{atoms as a, Document, NodeId};
 use lean_js::{ScrollAlign, ScrollIntoView};
 use lean_layout::{HitResult, ScrollBox, TextPosition};
 use lean_paint::{FontContext, Point, Rect};
-use lean_style::{Display, UserSelect};
+use lean_style::{Display, UserSelect, Visibility};
 
 use super::glide::REST;
 use super::{around, connected, walk_shown, Key, Mods, MouseKind, PageSession, Update};
@@ -398,8 +398,58 @@ impl PageSession<'_> {
         self.update_listens();
     }
 
-    /// Selects the word there, or with `whole` all of its text.
+    /// The text of the block around a place, up to the next block or line break in it.
+    fn block_around(&self, at: TextPosition) -> Option<Selection> {
+        let host = self.host_now().map(|h| h.node);
+        let v = self.view.borrow();
+        let styles = v.styles.as_ref()?;
+        self.engine.doc(|d| {
+            let display = |n: NodeId| styles.get(n).map_or(Display::Contents, |s| s.layout.display);
+            let mut block = d.flat_parent(at.node)?;
+            while matches!(display(block), Display::Inline | Display::Contents) && Some(block) != host {
+                let Some(up) = d.flat_parent(block) else { break };
+                block = up;
+            }
+            let mut ends: Option<(NodeId, NodeId)> = None;
+            let (mut found, mut over) = (false, false);
+            walk_shown(d, block, |n| {
+                if over {
+                    return false;
+                }
+                if let Some(text) = d.text(n).filter(|_| d.is_text(n)) {
+                    if n == at.node || !text.trim().is_empty() {
+                        ends = Some((ends.map_or(n, |e| e.0), n));
+                    }
+                    found |= n == at.node;
+                    return false;
+                }
+                let own = display(n);
+                if n == block || own == Display::None {
+                    return n == block;
+                }
+                if d.tag(n) != Some(a::BR) && (own == Display::Contents || own.is_inline_level()) {
+                    return true;
+                }
+                // Another line, or another block.
+                over = found;
+                if !found {
+                    ends = None;
+                }
+                false
+            });
+            let (first, last) = ends.filter(|_| found)?;
+            let end = d.text(last)?.len();
+            Some(Selection { from: TextPosition { node: first, offset: 0 }, to: TextPosition { node: last, offset: end } })
+        })
+    }
+
+    /// Selects the word there, or with `whole` all of its block.
     pub(super) fn select_around(&mut self, at: TextPosition, whole: bool) {
+        if let Some(block) = whole.then(|| self.block_around(at)).flatten() {
+            self.input.selection = Some(block);
+            self.input.selecting_page = false;
+            return;
+        }
         let range = self.engine.doc(|d| {
             let text = d.text(at.node)?;
             if whole {
@@ -502,7 +552,7 @@ impl PageSession<'_> {
                     (end, last) = (p.offset, true);
                 }
                 let style = doc.flat_parent(n).and_then(|p| styles.get(p));
-                if style.is_none_or(|s| s.text.user_select != UserSelect::None) {
+                if style.is_none_or(|s| s.text.user_select != UserSelect::None && s.text.visibility == Visibility::Visible) {
                     if std::mem::take(&mut gap) && !out.is_empty() && !out.ends_with('\n') {
                         out.truncate(out.trim_end_matches(' ').len());
                         out.push('\n');

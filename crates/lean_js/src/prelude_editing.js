@@ -20,6 +20,7 @@
       return list && [...each(list)];
     };
 
+    const { charCodeAt } = String.prototype;
     const lower = (text) => apply(toLowerCase, text, []);
     // The control with the focus, if it has text that can be selected.
     const field = () => {
@@ -41,7 +42,8 @@
       if (name === 'inserttext') return replaceIn(e, from, to, value, 'insertText', value);
       if (name === 'selectall') return void e.select() === undefined;
       const text = e.value;
-      const pair = (i) => /^[\ud800-\udbff][\udc00-\udfff]$/.test(apply(cut, text, [i, i + 2]));
+      const unit = (i) => apply(charCodeAt, text, [i]) >> 10;
+      const pair = (i) => unit(i) === 0x36 && unit(i + 1) === 0x37;
       if (name === 'delete') {
         if (from === to && from > 0) from -= from > 1 && pair(from - 2) ? 2 : 1;
         return replaceIn(e, from, to, '', 'deleteContentBackward', null);
@@ -51,17 +53,19 @@
     };
     const forFields = { __proto__: null, inserttext: true, selectall: true, delete: true, forwarddelete: true };
 
+    // What is in there is never copied.
+    const isSecret = (e) => isA('HTMLInputElement', e) && lower(ownAttr(e, 'type') ?? '') === 'password';
     const chosenText = () => {
       const e = field();
       if (e !== null) return apply(cut, e.value, [e.selectionStart, e.selectionEnd]);
-      const now = rare(7).selection();
-      return now === undefined ? '' : rare(7).rangeGet(now[0], 6);
+      return rare(7).edit(11);
     };
     const isActive = () => rare(8).activation(0) > 1;
     // Only while the user has just done something, as with `navigator.clipboard`.
     const clip = (cuts) => {
       if (!isActive()) return false;
       const e = field();
+      if (e !== null && isSecret(e)) return false;
       const text = chosenText();
       const now = rare(7).selection();
       const start = e ?? (now === undefined ? null : rare(7).rangeGet(now[0], 0));
@@ -80,7 +84,7 @@
       if (go && cuts) {
         // The page has had its say, and may have moved everything.
         const f = field();
-        if (f !== null) return replaceIn(f, f.selectionStart, f.selectionEnd, '', 'deleteByCut', null);
+        if (f !== null) return !isSecret(f) && replaceIn(f, f.selectionStart, f.selectionEnd, '', 'deleteByCut', null);
         return rare(7).edit(1, 'cut') === true && change('delete', '', 'deleteByCut');
       }
       return true;
@@ -96,13 +100,17 @@
       return true;
     };
 
-    // After `focus()` nothing is selected in an element yet.
-    const enter = () => {
-      const now = native.focused(0);
-      if (now !== null && rare(7).edit(10, now) === true) {
+    // Puts the caret into an element that can be edited, if it is not there yet.
+    // With `itself`, not into one around it.
+    internals.enterHost = (to, itself) => {
+      if (rare(7).edit(10, to, itself) === true) {
         the('Selection');
         internals.selectionMoved();
       }
+    };
+    const enter = () => {
+      const now = native.focused(0);
+      if (now !== null) internals.enterHost(now, false);
     };
 
     let depth = 0;
@@ -111,7 +119,7 @@
       if (name === 'copy' || name === 'cut') {
         if (!isActive()) return false;
         const e = field();
-        if (e !== null) return e.selectionStart !== e.selectionEnd;
+        if (e !== null) return !isSecret(e) && e.selectionStart !== e.selectionEnd;
       }
       const e = field();
       if (e !== null && forFields[name]) return name === 'selectall' || !(e.readOnly || e.disabled);

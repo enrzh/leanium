@@ -2098,6 +2098,8 @@
     }
     if (to === null) return;
     native.focused(0, to);
+    // Editors look at the selection right after `focus()`.
+    if (ownAttr(to, 'contenteditable') !== null) internals.enterHost(to, true);
     focusEvents(to, ['focus', 'focusin'], old);
   };
   const isInert = (e) => {

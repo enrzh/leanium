@@ -1296,3 +1296,16 @@ fn object_prototype_does_not_lead_into_the_prelude() {
     js.run_until_idle(Duration::from_secs(1));
     check(&mut js, &[("leaks.join()", ""), ("localStorage.getItem('a')", "b")]);
 }
+
+#[test]
+fn styles_in_edited_markup_are_checked() {
+    let (mut js, _) = policed("<div id=h contenteditable>a</div>", &["bad"]);
+    check(
+        &mut js,
+        &[
+            ("var h = document.querySelector('#h'); getSelection().selectAllChildren(h);
+              document.execCommand('insertHTML', false, '<i style=\"--x: bad\">q</i><b style=\"--x: 1\">r</b>')", "true"),
+            ("`${h.textContent} ${h.querySelector('i').hasAttribute('style')} ${h.querySelector('b').hasAttribute('style')}`", "qr false true"),
+        ],
+    );
+}

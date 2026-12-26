@@ -9,9 +9,10 @@
 //!
 //! SEAM: text cannot be dragged.
 
-use lean_dom::{Boundary, EditCommand, EditStep, Edited, Editing, EditingHost, StaticRange};
+use lean_dom::{Boundary, EditCommand, EditStep, Edited, Editing, EditingHost, Seen, StaticRange};
 use lean_layout::TextPosition;
 use lean_paint::FontContext;
+use lean_style::{UserSelect, Visibility};
 
 use super::*;
 
@@ -723,7 +724,18 @@ impl PageSession<'_> {
 
     /// The markup from one place to another, with whole addresses and nothing that does harm.
     fn html_of(&self, from: Boundary, to: Boundary) -> String {
-        let html = self.engine.doc(|d| lean_dom::copy_html(d, from, to));
+        let html = {
+            let v = self.view.borrow();
+            let Some(styles) = &v.styles else { return String::new() };
+            // As for the text in `selected_text`.
+            let seen = |n: NodeId| match styles.get(n) {
+                None => Seen::Nothing,
+                Some(s) if s.layout.display == Display::None => Seen::Nothing,
+                Some(s) if s.text.user_select == UserSelect::None || s.text.visibility != Visibility::Visible => Seen::Below,
+                Some(_) => Seen::All,
+            };
+            self.engine.doc(|d| lean_dom::copy_html(d, from, to, &seen))
+        };
         let encoding = self.services.borrow().encoding;
         lean_dom::clean_html(&html, &|link| resolve_link_in(&self.page_url, &self.base, link, encoding).map(|u| u.to_string()))
     }
@@ -745,7 +757,12 @@ impl PageSession<'_> {
     pub(super) fn put_in_clipboard(&mut self, text: String, html: String) {
         // Without an element it says no more than the text.
         let fits = html.contains('<') && html.len() + text.len() <= lean_ipc::act::MAX_PASTE;
-        self.updates.push(if fits { Update::Copied(Box::new((text, html))) } else { Update::Clipboard(text) });
+        if fits {
+            self.updates.push(Update::Copied(Box::new((text, html))));
+        } else if !text.is_empty() {
+            // With neither, what is in the clipboard stays.
+            self.updates.push(Update::Clipboard(text));
+        }
     }
 
     fn paste_in_host(&mut self, host: NodeId, text: String, html: Option<String>) {
@@ -794,7 +811,9 @@ impl PageSession<'_> {
             return;
         }
         let old = self.input.hosted.composing.take().filter(|&(node, _, to)| {
-            self.engine.doc(|d| connected(d, node) && d.text(node).is_some_and(|t| to_utf16(t, t.len()) >= to))
+            // The node may be gone, and its number that of another one.
+            self.host_of(node).is_some_and(|h| h.node == host)
+                && self.engine.doc(|d| connected(d, node) && d.text(node).is_some_and(|t| to_utf16(t, t.len()) >= to))
         });
         if let Some((node, from, to)) = old {
             let part = (Boundary::new(node, from), Boundary::new(node, to));
