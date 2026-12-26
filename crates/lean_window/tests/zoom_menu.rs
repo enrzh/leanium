@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use lean_net::{OnLocked, Profile, ProfileOptions};
 use lean_window::input::{parse_key, Mods};
 use lean_window::ui::HEIGHT;
-use lean_window::{Browser, Options};
+use lean_window::{Browser, Options, Pasteboard};
 
 const SIZE: (u32, u32) = (600, 400);
 
@@ -260,7 +260,7 @@ fn the_menu_is_about_what_is_there() {
         assert_eq!(t.menu(5.0, 20.0), link);
         t.key("Escape");
         assert_eq!(t.b.menu(), None);
-        assert_eq!(t.menu(50.0, 60.0), ["Open Image in New Tab", "Copy Image Address", "Save Image"]);
+        assert_eq!(t.menu(50.0, 60.0), ["Open Image in New Tab", "Copy Image", "Copy Image Address", "Save Image"]);
         // Another press takes its place.
         let field = t.menu(5.0, 100.0);
         assert_eq!(field, ["(Cut)", "(Copy)", "Paste", "Select All"]);
@@ -320,6 +320,28 @@ fn entries_do_what_they_say() {
         assert!(!t.b.choose_menu("Forward", Instant::now()) && t.b.choose_menu("Back", Instant::now()));
         t.until("the page before", |t| t.b.url().ends_with("/menu") && !t.b.loading());
     });
+}
+
+#[test]
+fn an_image_is_copied_as_a_picture() {
+    for page_processes in [false, true] {
+        let (at, _) = serve();
+        let copied = Arc::new(Mutex::new(Vec::new()));
+        let theirs = copied.clone();
+        let put = move |png: &[u8]| {
+            theirs.lock().unwrap().push(png.to_vec());
+            true
+        };
+        let pasteboard = Some(Pasteboard { text: Arc::new(String::new), put_picture: Arc::new(put) });
+        let mut t = Bench::new("copied", page_processes, Options { pasteboard, ..Options::default() });
+        t.open(&format!("{at}/menu"));
+        t.menu(50.0, 60.0);
+        assert!(t.b.choose_menu("Copy Image", Instant::now()));
+        t.until("the picture", |_| !copied.lock().unwrap().is_empty());
+        let png = copied.lock().unwrap().remove(0);
+        // Its size is in the header: 300 and 40.
+        assert!(png.starts_with(b"\x89PNG") && png[16..24] == [0, 0, 1, 44, 0, 0, 0, 40]);
+    }
 }
 
 #[test]

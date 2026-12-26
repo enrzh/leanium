@@ -30,6 +30,7 @@ enum Deed {
     Open(Navigation),
     Save(Navigation),
     Copy(String),
+    CopyImage(Navigation),
     Search(String),
     /// What a shortcut with this letter does in the page.
     Letter(&'static str),
@@ -96,6 +97,7 @@ fn entries(what: Menu, ways: (bool, bool)) -> Vec<Entry> {
     }
     if let Some(to) = image {
         add("Open Image in New Tab", true, Deed::Open(to.clone()));
+        add("Copy Image", true, Deed::CopyImage(to.clone()));
         add("Copy Image Address", true, Deed::Copy(to.url.clone()));
         add("Save Image", true, Deed::Save(to));
     }
@@ -279,6 +281,7 @@ impl Browser {
             }
             Deed::Save(to) => self.save(Save::Fetch(Navigation { download: Some(String::new()), touched: Some(now), ..to })),
             Deed::Copy(text) => clipboard::write(&text),
+            Deed::CopyImage(to) => self.copy_image(to, now),
             Deed::Search(text) => {
                 let url = search_for(&text, &self.options.search_url);
                 self.open_tab(&url, false, now);
@@ -326,7 +329,7 @@ mod tests {
         let link = Some(Navigation::to("https://a.test/x"));
         assert_eq!(labels(Menu { link, ..Menu::default() }), ["(https://a.test/x)", "Open Link in New Tab", "Copy Link Address", "Save Link"]);
         let image = Some(Navigation::to("https://a.test/i.png"));
-        assert_eq!(labels(Menu { image, ..Menu::default() }), ["Open Image in New Tab", "Copy Image Address", "Save Image"]);
+        assert_eq!(labels(Menu { image, ..Menu::default() }), ["Open Image in New Tab", "Copy Image", "Copy Image Address", "Save Image"]);
         let selected = "two\n words ".to_owned();
         assert_eq!(labels(Menu { selected: selected.clone(), ..Menu::default() }), ["Copy", "Search for \u{201c}two words\u{201d}"]);
         assert_eq!(labels(Menu { field: Some(true), ..Menu::default() }), ["(Cut)", "(Copy)", "Paste", "Select All"]);

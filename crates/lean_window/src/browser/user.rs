@@ -56,7 +56,7 @@ impl Browser {
         self.store().settings.start_page.clone()
     }
 
-    fn tell(&mut self, text: String) {
+    pub(super) fn tell(&mut self, text: String) {
         self.user.notice = Some((text, Instant::now() + NOTICE));
     }
 

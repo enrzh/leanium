@@ -212,6 +212,7 @@ fn parse_args() -> Result<Args, String> {
     }
     if a.script.is_none() {
         a.options.chooser = lean_window::Chooser::of_system();
+        a.options.pasteboard = Some(lean_window::Pasteboard::of_system());
         a.options.languages = lean_sys::languages();
     }
     if a.offscreen && a.script.is_none() {

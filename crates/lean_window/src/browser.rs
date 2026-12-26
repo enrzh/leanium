@@ -47,6 +47,7 @@ use crate::ui::{self, Toolbar, Zone};
 use crate::urlbar::{interpret, written, LineEdit, Motion};
 use crate::zoom::Way;
 
+mod copy;
 mod dialogs;
 mod leave;
 mod menu;
@@ -149,6 +150,8 @@ pub struct Options {
     pub downloads: Option<PathBuf>,
     /// Asks the user for files that a form is to send.
     pub chooser: Option<Chooser>,
+    /// The clipboard, for pictures and for pages that may read it.
+    pub pasteboard: Option<clipboard::Pasteboard>,
     /// The languages of the user, like `de-DE`: hosts in their scripts are shown in letters.
     pub languages: Vec<String>,
     /// Contact this machine only, for measurements.
@@ -184,6 +187,7 @@ impl Default for Options {
             profile: None,
             downloads: None,
             chooser: None,
+            pasteboard: None,
             languages: Vec::new(),
             local_only: false,
             page_processes: false,
@@ -724,6 +728,8 @@ pub struct Browser {
     scripts: hosts::Scripts,
     /// The context menu.
     menu: menu::State,
+    /// The picture that is to be copied.
+    copy: copy::State,
     /// Has the tabs come back after a crash.
     keeper: Option<Keeper>,
     options: Options,
@@ -916,6 +922,7 @@ impl Browser {
             user: user::State::default(),
             scripts: hosts::Scripts::of(&options.languages),
             menu: menu::State::default(),
+            copy: copy::State::default(),
             keeper,
             choosing: None,
             full: None,
@@ -2009,6 +2016,7 @@ impl Browser {
             }
         }
         self.tend_menu();
+        self.tend_copies();
         if self.downloads.has_news() {
             self.listing &= !self.downloads.is_empty();
             self.toolbar_dirty = true;

@@ -55,6 +55,7 @@ mod mac_app;
 mod motion;
 mod pages;
 pub mod papers;
+mod pasteboard;
 mod pressure;
 #[cfg(all(feature = "probe", target_os = "macos"))]
 pub mod probe;
@@ -76,6 +77,7 @@ pub use languages::languages;
 #[cfg(target_os = "macos")]
 pub use mac_app::{add_menus, ask_before_quitting, has_url_to_open, take_app_events, watch_app, AppEvent};
 pub use motion::reduces_motion;
+pub use pasteboard::copy_png;
 pub use pages::{page_size, PageString, PageVec, HEAP_LIMIT};
 pub use pressure::{OsPressure, OsPressureConfig, PressureLevel};
 #[cfg(target_os = "macos")]
