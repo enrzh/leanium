@@ -44,7 +44,7 @@
   };
   const stripComments = (text) => (text.includes('/*') ? text.replace(/\/\*[^]*?(\*\/|$)/g, '') : text);
   // name -> [value, priority]
-  const parseDeclarations = (text) => {
+  const parseDeclarations = (text, properties = false) => {
     const map = new Map();
     for (const declaration of each(splitCss(stripComments(text), ';'))) {
       const colon = declaration.indexOf(':');
@@ -59,8 +59,11 @@
         priority = 'important';
       }
       if (value === '' && !name.startsWith('--')) continue;
-      map.delete(name);
-      map.set(name, [value, priority]);
+      if (properties) {
+        value = checkedValue(name, value);
+        if (value === undefined) continue;
+        putDeclaration(map, name, value, priority, checkedValue);
+      } else map.set(name, [value, priority]);
     }
     return map;
   };
@@ -107,15 +110,6 @@
     all.set(copied(form), text === value ? true : text ?? null);
     return text;
   };
-  const checked = (map) => {
-    for (const { 0: name, 1: one } of each(map)) {
-      const value = checkedValue(name, one[0]);
-      if (value === undefined) map.delete(name);
-      else one[0] = value;
-    }
-    return map;
-  };
-
   // The declarations of a `style` attribute, a CSS rule, or (read only) the
   // computed values of an element.
   // Names that stand for others, which are the ones a computed style lists.
@@ -150,9 +144,8 @@
       }
       // Descriptors, as in `@font-face`, are not properties.
       #parse(text) {
-        const map = parseDeclarations(text);
         const { loose } = this.#source;
-        if (!loose) return expandShorthands(checked(map), checkedValue);
+        const map = parseDeclarations(text, !loose);
         if (typeof loose === 'function') {
           for (const { 0: name, 1: one } of each(map)) {
             const value = one[1] ? undefined : loose(name, one[0]);
@@ -187,6 +180,8 @@
         need(arguments, 1);
         name = `${name}`;
         if (!name.startsWith('--')) name = name.toLowerCase();
+        const names = longhandsOf(name);
+        if (names && listEvery(names, (long) => this.#read().get(long)?.[1] === 'important')) return 'important';
         return this.#declared(name)?.[1] ?? '';
       }
       setProperty(name, value, priority = '') {
@@ -207,11 +202,11 @@
         const names = !loose && longhandsOf(name);
         const parts = names && splitShorthand(name, value, names, checkedValue);
         if (parts) {
-          if (!map.has(name) && listEvery(names, (long, i) => map.get(long)?.[0] === parts[i] && map.get(long)[1] === priority)) return;
+          if (!parts.pending && !map.has(name) && listEvery(names, (long, i) => map.get(long)?.[0] === parts[i] && map.get(long)[1] === priority)) return;
           map.delete(name);
           for (let i = 0; i < names.length; i++) {
             map.delete(names[i]);
-            map.set(names[i], [parts[i], priority]);
+            map.set(names[i], [parts[i], priority, parts.pending]);
           }
           return void this.#write(map);
         }
@@ -225,9 +220,7 @@
         map.delete(name);
         const names = longhandsOf(name);
         if (names) for (let i = 0; i < names.length; i++) map.delete(names[i]);
-        if (/^(margin|padding|border|background|font|flex|grid|transition|animation|inset|list-style|outline|text-decoration|mask|columns?)$/.test(name)) {
-          for (const other of each(map.keys())) if (other.startsWith(name + '-')) map.delete(other);
-        }
+
       }
       removeProperty(name) {
         need(arguments, 1);
