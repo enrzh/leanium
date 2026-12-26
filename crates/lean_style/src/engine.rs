@@ -1196,7 +1196,7 @@ impl Styler {
             let mut used = false;
             for selector in rule.selectors.slice() {
                 let pseudo = match (selector.pseudo_element().copied(), self.apart) {
-                    (Some(p), Some(apart)) if p == apart => Some(PseudoElement::Marker),
+                    (Some(p), Some(apart)) if p == apart => Some(PseudoElement::Other),
                     (_, Some(_)) => continue,
                     (Some(p), None) if !p.is_kept() => continue,
                     (p, None) => p,
@@ -1523,6 +1523,7 @@ impl Styler {
         }
         // Also of those without a box, which may get one from a container query.
         let mut inside = [0; PSEUDOS];
+        let is_control = crate::selector::is_text_control(doc, id);
         let mut pseudo = |which: usize| {
             let list = found.pseudo[which];
             if list == 0 {
@@ -1530,7 +1531,7 @@ impl Styler {
             }
             let own = &self.styles[element as usize].layout;
             let is_there = match which {
-                2 => own.display == Display::ListItem,
+                2 => own.display == Display::ListItem || is_control,
                 3 => own.overlay,
                 _ => true,
             };

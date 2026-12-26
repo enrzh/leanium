@@ -575,7 +575,41 @@
       static {
         readable = (stream) => stream.#r;
         internals.isReadable = (stream) => typeof stream === 'object' && stream !== null && #r in stream;
+        internals.isLocked = (stream) => isLocked(stream.#r);
         internals.isDisturbed = (stream) => stream.#r.disturbed;
+        // Reads all there is: `take` gets each piece, and `end` nothing or the
+        // error. `take` returns the error if it wants no more.
+        internals.drain = (stream, take, end) => {
+          const r = stream.#r;
+          const reader = newReader(r, false);
+          // Pieces that are there already come at once: one after the other,
+          // not each inside the one before.
+          let more = true;
+          let going = false;
+          const go = () => {
+            if (going) return;
+            going = true;
+            while (more) {
+              more = false;
+              read(reader, request);
+            }
+            going = false;
+          };
+          const request = {
+            chunk(piece) {
+              const error = take(piece);
+              if (error !== undefined) {
+                hush(cancelStream(r, error));
+                return end(error);
+              }
+              more = true;
+              go();
+            },
+            close: () => end(),
+            error: (e) => end(e),
+          };
+          go();
+        };
       }
       get locked() { return isLocked(this.#r); }
       cancel(reason = undefined) {

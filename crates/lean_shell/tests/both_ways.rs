@@ -155,3 +155,67 @@ fn an_editor_that_goes_both_ways() {
         assert_eq!(p.walk(Key::Right, 9), ["1", "2", "3", "4", "6", "5", "8", "9", "10"]);
     });
 }
+
+/// With a rule for `::selection` the page paints what is selected; else that is marked above it.
+#[test]
+fn selected_text_is_painted_as_the_page_says() {
+    let rule = "<style>::selection{background:lime;color:red}</style>";
+    for (style, styled) in [("", false), (rule, true), ("<style>i::selection{color:red}</style>", false)] {
+        with(&format!("{style}<p style='margin:0'>one two three</p>"), |p| {
+            let red = |p: &mut Page| {
+                let area = lean_paint::Rect::new(0.0, 0.0, 600.0, 400.0);
+                let list = p.s.paint(|l, fonts, _| l.display_list(fonts, area)).unwrap();
+                list.text_runs().iter().filter(|r| (r.color.r, r.color.g) == (255, 0)).count()
+            };
+            let before = p.s.generation();
+            p.mouse(MouseKind::Move, 2.0, 10.0);
+            p.mouse(MouseKind::Down(0), 2.0, 10.0);
+            p.mouse(MouseKind::Move, 60.0, 10.0);
+            p.mouse(MouseKind::Up(0), 60.0, 10.0);
+            assert_eq!(p.s.overlay().selection.is_empty(), styled, "{style}");
+            assert_eq!((red(p) > 0, p.s.generation() != before), (styled, styled), "{style}");
+            // It comes to rest, and goes with the selection.
+            assert!(!p.s.is_dirty());
+            p.click(300.0, 200.0);
+            assert!(p.s.overlay().selection.is_empty() && red(p) == 0 && !p.s.is_dirty(), "{style}");
+        });
+    }
+}
+
+#[test]
+fn typing_in_a_field_can_be_taken_back() {
+    let html = "<input id=one><textarea id=two></textarea><input id=fixed value=a><script>const seen = [];
+        document.addEventListener('beforeinput', (e) => { if (e.target.id === 'fixed' && e.inputType === 'historyUndo') e.preventDefault(); });
+        document.addEventListener('input', (e) => seen.push(e.inputType));</script>";
+    with(html, |p| {
+        let turn = |p: &mut Page, shift: bool| {
+            let mods = Mods { shift, meta: cfg!(target_os = "macos"), ctrl: !cfg!(target_os = "macos"), ..Mods::default() };
+            p.send(Command::Key { key: Key::Text("z".into()), mods, down: true, paste: None });
+        };
+        for id in ["one", "two"] {
+            p.eval(&format!("{id}.focus(); 0"));
+            for c in ["a", "b", "c"] {
+                p.key(Key::Text(c.into()), false);
+            }
+            p.key(Key::Backspace, false);
+            assert_eq!(p.eval(&format!("{id}.value")), "ab");
+            turn(p, false);
+            assert_eq!(p.eval(&format!("{id}.value")), "abc");
+        }
+        assert_eq!(p.eval("seen.slice(-2).join()"), "deleteContentBackward,historyUndo");
+        // The first field still knows what was typed there.
+        p.eval("one.focus(); 0");
+        turn(p, false);
+        assert_eq!(p.eval("one.value + '|' + two.value"), "|abc");
+        turn(p, true);
+        assert_eq!(p.eval("one.value + '|' + seen.at(-1)"), "abc|historyRedo");
+        // What a script has put there is not ours to change.
+        p.eval("one.value = 'other'; 0");
+        turn(p, false);
+        assert_eq!(p.eval("one.value"), "other");
+        p.eval("fixed.focus(); fixed.setSelectionRange(1, 1); 0");
+        p.key(Key::Text("b".into()), false);
+        turn(p, false);
+        assert_eq!(p.eval("fixed.value"), "ab");
+    });
+}

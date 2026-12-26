@@ -221,6 +221,8 @@ pub(crate) enum PseudoElement {
     Before,
     After,
     Marker,
+    /// Only controls with text have one, see [`is_text_control`].
+    Placeholder,
     /// Only elements in the top layer have one.
     Backdrop,
     FirstLetter,
@@ -233,15 +235,20 @@ pub(crate) enum PseudoElement {
 
 /// See [`StyleMap::pseudo_style`](crate::StyleMap::pseudo_style). The
 /// highlights come last.
-const APART: [&str; 6] = [
-    "placeholder",
+const APART: [&str; 5] = [
     "file-selector-button",
     "selection",
     "target-text",
     "grammar-error",
     "spelling-error",
 ];
-const FIRST_HIGHLIGHT: u8 = 2;
+const FIRST_HIGHLIGHT: u8 = 1;
+
+/// Whether `::placeholder` applies to an element. These never show a marker, so
+/// its style is kept where others have that of `::marker`.
+pub(crate) fn is_text_control(doc: &Document, id: NodeId) -> bool {
+    matches!(doc.tag(id), Some(lean_dom::atoms::INPUT | lean_dom::atoms::TEXTAREA))
+}
 
 impl PseudoElement {
     /// By its name without colons.
@@ -251,6 +258,7 @@ impl PseudoElement {
             _ if is("before") => PseudoElement::Before,
             _ if is("after") => PseudoElement::After,
             _ if is("marker") => PseudoElement::Marker,
+            _ if is("placeholder") => PseudoElement::Placeholder,
             _ if is("backdrop") => PseudoElement::Backdrop,
             _ if is("first-letter") => PseudoElement::FirstLetter,
             _ if is("first-line") => PseudoElement::FirstLine,
@@ -517,7 +525,7 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
         }
         Ok(match () {
             // The name from before there was a standard, in the sheets of many pages.
-            _ if !self.strict && is("-webkit-input-placeholder") => PseudoElement::Apart(0),
+            _ if !self.strict && is("-webkit-input-placeholder") => PseudoElement::Placeholder,
             _ if KNOWN.iter().any(|s| is(s)) => PseudoElement::Other,
             // Unknown `-webkit-` pseudo-elements are valid and match nothing.
             _ if !self.strict

@@ -111,7 +111,7 @@ pub(crate) struct RuleSet {
     /// Those from here on in bucket 0 need one of the attributes in `asked`.
     any: usize,
     asked: u32,
-    /// Those for `::backdrop`, which few elements have.
+    /// Those for `::backdrop` and `::placeholder`, which few elements have.
     pub backdrop: Vec<Rule>,
     ids: PageMap<Box<str>, u32>,
     classes: PageMap<Box<str>, u32>,
@@ -341,6 +341,10 @@ impl RuleSet {
         true
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.backdrop.is_empty() && self.buckets.iter().all(|b| b.is_empty())
+    }
+
     /// Notes what a rule needs that is kept elsewhere or added next.
     pub fn note(&mut self, s: &Selector<Selectors>) {
         let (has, defined) = uses(s);
@@ -351,7 +355,7 @@ impl RuleSet {
     /// Adds a rule that may match.
     pub fn add(&mut self, rule: Rule) {
         self.note(&rule.selector);
-        if rule.pseudo == Some(PseudoElement::Backdrop) {
+        if matches!(rule.pseudo, Some(PseudoElement::Backdrop | PseudoElement::Placeholder)) {
             self.backdrop.push(rule);
             return;
         }

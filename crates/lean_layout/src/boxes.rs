@@ -252,6 +252,8 @@ pub struct Control {
     pub measure: (u32, u32),
     /// Checked state, or a fraction for bars and sliders; negative is "unknown".
     pub value: f32,
+    /// The style of the `::placeholder` that it has now, or `NONE`.
+    pub hint: u32,
 }
 
 /// The part of a table box without captions, relative to the box.

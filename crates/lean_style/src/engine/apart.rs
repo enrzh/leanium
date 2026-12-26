@@ -1,6 +1,6 @@
 //! Styles of pseudo-elements that a [`StyleMap`] does not keep, for scripts
-//! that ask: `::placeholder`, `::selection`, and `::marker` or `::backdrop` of
-//! elements that show none. Almost every page has a rule for `::selection`
+//! that ask: `::selection`, and `::marker`, `::placeholder` or `::backdrop` of
+//! elements that have none. Almost every page has a rule for `::selection`
 //! that applies to all of its elements, and almost nobody wants to know.
 
 use std::cell::RefCell;
@@ -13,7 +13,7 @@ use super::{
 };
 use crate::map::StyleMap;
 use crate::properties::{ComputedStyle, PropertyId};
-use crate::selector::PseudoElement;
+use crate::selector::{is_text_control, PseudoElement};
 use crate::{SheetSet, StyleContext};
 
 /// The answers since the styles changed last: the element, the pseudo-element
@@ -60,7 +60,8 @@ impl StyleMap {
             PseudoElement::After => return self.after(id).cloned(),
             PseudoElement::FirstLetter => return self.first_letter(id).cloned(),
             PseudoElement::FirstLine => return self.first_line(id).cloned(),
-            PseudoElement::Marker => self.marker(id),
+            PseudoElement::Marker if !is_text_control(doc, id) => self.marker(id),
+            PseudoElement::Placeholder => self.placeholder(doc, id),
             PseudoElement::Backdrop => self.backdrop(id),
             _ => None,
         };
@@ -79,6 +80,20 @@ impl StyleMap {
         style
     }
 
+    /// The styles of the highlights of many elements at once, for who paints
+    /// selected text: `None` for those that no rule applies to, and nothing
+    /// at all if there is no rule in the page. In document order it is fastest.
+    pub fn selections(
+        &self,
+        doc: &Document,
+        cx: &StyleContext,
+        sheets: &SheetSet,
+        ids: &[NodeId],
+    ) -> Vec<Option<Rc<ComputedStyle>>> {
+        let which = PseudoElement::by_name("selection");
+        which.map_or(Vec::new(), |w| self.find_all_apart(doc, cx, sheets, ids, w))
+    }
+
     fn find_apart(
         &self,
         doc: &Document,
@@ -87,10 +102,24 @@ impl StyleMap {
         id: NodeId,
         which: PseudoElement,
     ) -> Option<Rc<ComputedStyle>> {
-        let own = self.get(id)?;
+        let all = self.find_all_apart(doc, cx, sheets, &[id], which);
+        all.into_iter().next().flatten()
+    }
+
+    fn find_all_apart(
+        &self,
+        doc: &Document,
+        cx: &StyleContext,
+        sheets: &SheetSet,
+        ids: &[NodeId],
+        which: PseudoElement,
+    ) -> Vec<Option<Rc<ComputedStyle>>> {
         let mut tree = Tree::new(doc, cx.states);
         tree.flat = self.is_flat() && cx.shadow.is_some();
         let mut engine = Engine::with(&tree, cx, sheets, false, Some(which));
+        if engine.shadows.is_none() && engine.rules.is_empty() {
+            return Vec::new();
+        }
         let mut undefined = std::collections::HashSet::new();
         if engine.has_defined() {
             find_undefined(doc, cx, doc.root(), &mut undefined);
@@ -99,8 +128,6 @@ impl StyleMap {
         if !Plan::new(0, 1, engine.has_has(), || tree_depth(&tree, cx)).is_direct() {
             engine.drop_has();
         }
-        let mut path: Vec<NodeId> = std::iter::successors(Some(id), |&n| tree.parent(n)).collect();
-        path.reverse();
         let Engine {
             rules,
             styler,
@@ -111,7 +138,19 @@ impl StyleMap {
             styler.root_font_size = root.text.font_size;
             styler.root_line = crate::cascade::line(root);
         }
-        let mut styles = vec![own.clone()];
+        // The styles of the elements themselves come first, each once.
+        let mut styles: Vec<Rc<ComputedStyle>> = Vec::new();
+        let mut places = std::collections::HashMap::new();
+        let own: Vec<Option<u32>> = ids
+            .iter()
+            .map(|&id| {
+                let own = self.get(id)?;
+                Some(*places.entry(Rc::as_ptr(own)).or_insert_with(|| {
+                    styles.push(own.clone());
+                    styles.len() as u32 - 1
+                }))
+            })
+            .collect();
         styler.adopt(&mut styles, None);
         styler.styles = styles;
         let link = styler.hint_cx.link.is_some();
@@ -126,30 +165,63 @@ impl StyleMap {
             Lists::default(),
         );
         let is_highlight = which.is_highlight();
-        let mut last = NONE;
-        for n in path {
-            // Highlights inherit from those of the elements around.
-            if n == id || is_highlight {
-                // With the rules of one pseudo-element, they are at the place of
-                // `::marker`.
-                let list = matcher.find(n).pseudo[2];
-                if list != 0 {
-                    let asked = match styler.has_attr || styler.has_siblings {
-                        true => styler.ask_attributes(doc, n, NONE, Some((list, &matcher.lists))),
-                        false => NONE,
-                    };
-                    let around = if last == NONE { 0 } else { last };
-                    let key = [around, list | PSEUDO, NONE, asked];
-                    let mut i = styler.style(key, &matcher.lists).0;
-                    if last != NONE {
-                        i = highlight_in(styler, last, i);
-                    }
-                    last = i;
-                }
+        // The elements that are open, how to close each, and the rules for it.
+        let mut open: Vec<(NodeId, usize, Option<(u32, u32)>)> = Vec::new();
+        // The highlight of an element by the one around it and its rules.
+        let mut within = std::collections::HashMap::new();
+        let mut out = Vec::with_capacity(ids.len());
+        for (&id, own) in ids.iter().zip(own) {
+            let Some(own) = own else {
+                out.push(None);
+                continue;
+            };
+            let mut path: Vec<NodeId> =
+                std::iter::successors(Some(id), |&n| tree.parent(n)).collect();
+            path.reverse();
+            let same = open.iter().zip(&path).take_while(|(o, n)| o.0 == **n);
+            let same = same.count();
+            if let Some(first) = open.get(same) {
+                matcher.close(first.1);
+                open.truncate(same);
             }
-            matcher.open(n);
+            for &n in &path[same..] {
+                let mut found = None;
+                // Highlights inherit from those of the elements around.
+                if n == id || is_highlight {
+                    // With the rules of one pseudo-element, they are at the
+                    // place of `::marker`.
+                    let list = matcher.find(n).pseudo[2];
+                    if list != 0 {
+                        let asked = match styler.has_attr || styler.has_siblings {
+                            true => {
+                                styler.ask_attributes(doc, n, NONE, Some((list, &matcher.lists)))
+                            }
+                            false => NONE,
+                        };
+                        found = Some((list, asked));
+                    }
+                }
+                open.push((n, matcher.open(n), found));
+            }
+            let mut last = NONE;
+            for (list, asked) in open.iter().filter_map(|o| o.2) {
+                let around = if last == NONE { own } else { last };
+                let key = [around, list | PSEUDO, NONE, asked];
+                last = match within.get(&(key, last == NONE)) {
+                    Some(&known) => known,
+                    None => {
+                        let mut i = styler.style(key, &matcher.lists).0;
+                        if last != NONE {
+                            i = highlight_in(styler, last, i);
+                        }
+                        within.insert((key, last == NONE), i);
+                        i
+                    }
+                };
+            }
+            out.push(styler.styles.get(last as usize).cloned());
         }
-        styler.styles.get(last as usize).cloned()
+        out
     }
 }
 

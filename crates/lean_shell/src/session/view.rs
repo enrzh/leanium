@@ -460,7 +460,7 @@ impl View {
     }
 
     /// The same if every box is where it was.
-    fn repainted(&mut self) {
+    pub(super) fn repainted(&mut self) {
         self.old = None;
         self.edited = true;
         self.generation += 1;

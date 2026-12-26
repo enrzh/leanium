@@ -37,6 +37,7 @@ mod box_map;
 mod boxes;
 mod breaks;
 mod build;
+mod chosen;
 mod clamp;
 mod columns;
 mod counters;
@@ -359,6 +360,8 @@ pub struct LayoutResult {
     pub(crate) zoomed: bool,
     /// The next version of the page, if it is not finished.
     pub(crate) pending: Option<Box<slices::Pending>>,
+    /// Selected text with a look of its own.
+    pub(crate) chosen: Option<Box<chosen::Chosen>>,
 }
 
 /// Builds the box tree and lays it out for a viewport.
@@ -472,6 +475,7 @@ pub(crate) fn build_boxes(
         moves: Default::default(),
         pending: None,
         zoomed: false,
+        chosen: None,
     }
 }
 

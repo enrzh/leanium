@@ -1497,7 +1497,12 @@ impl<'a> Update<'a> {
         }
         let n = t.m(new);
         (n.node, n.first) = (0, NONE);
+        let n_aux = n.aux;
+        let hint = t.controls.get(n_aux as usize).map_or(NONE, |c| c.hint);
         t.controls.truncate(mark.controls);
+        if let Some(c) = t.controls.get_mut(b.aux as usize) {
+            c.hint = hint;
+        }
         t.m(new).aux = b.aux;
         self.kill(&gone[1..], mark.abs);
         self.kill(&[new], mark.abs);
@@ -2966,7 +2971,20 @@ impl<'a> Update<'a> {
             || matches!(b.kind, Kind::Text | Kind::Break)
             || item && (mark != NONE || self.map.marker(node).is_some())
             || pseudo && !self.same_pseudo(node, id)
-            || !pseudo && self.has_generated(id)
+            || match b.kind {
+                Kind::Control => !self.same_hint(node, b.aux),
+                _ => !pseudo && self.has_generated(id),
+            }
+    }
+
+    /// Whether the `::placeholder` that a control shows looks as it did.
+    fn same_hint(&self, node: NodeId, control: u32) -> bool {
+        let hint = self.r.tree.controls.get(control as usize).map_or(NONE, |c| c.hint);
+        let Some(old) = self.r.styles.get(hint as usize) else {
+            return true;
+        };
+        let now = self.map.placeholder(self.doc, node);
+        now.is_some_and(|now| Rc::ptr_eq(now, old) || **now == **old)
     }
 
     /// The flags of a box that depend on its style.

@@ -572,21 +572,8 @@ impl PageSession<'_> {
         if self.has_chosen() {
             return self.chosen_marks();
         }
-        let Some(s) = self.selection() else { return Vec::new() };
-        let generation = self.generation();
-        if let Some((of, at, rects)) = &self.input.marks {
-            if (*of, *at) == (s, generation) {
-                return rects.clone();
-            }
-        }
-        let rects = {
-            let v = &mut *self.view.borrow_mut();
-            let fonts = v.fonts.get_or_insert_with(FontContext::new);
-            let Some(layout) = &v.layout else { return Vec::new() };
-            self.engine.doc(|doc| layout.selection_rects(doc, fonts, s.from, s.to))
-        };
-        self.input.marks = Some((s, generation, rects.clone()));
-        rects
+        self.follow_selection();
+        self.input.marks.all.clone()
     }
 
     /// The selected text, with a line for every block.

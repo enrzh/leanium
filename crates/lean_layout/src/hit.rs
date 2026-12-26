@@ -48,6 +48,9 @@ pub struct TextPosition {
     pub offset: usize,
 }
 
+/// A text box, and where a part of it begins and ends in the text of the tree.
+pub(crate) type Part = (u32, usize, usize);
+
 /// An element whose content can be scrolled, by the user or a script.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
@@ -167,7 +170,7 @@ impl Painter<'_> {
 
     /// The same in the order of the text, which is not that of the distances
     /// where it goes to the left.
-    fn ordered_edges(&mut self, f: &Frag) -> Vec<(usize, f32)> {
+    pub(crate) fn ordered_edges(&mut self, f: &Frag) -> Vec<(usize, f32)> {
         let mut all = self.edges_of(f);
         all.sort_by_key(|e| e.0);
         all
@@ -425,8 +428,27 @@ impl LayoutResult {
         from: TextPosition,
         to: TextPosition,
     ) -> Vec<Rect> {
+        self.part_rects(fonts, &self.selected_parts(doc, from, to))
+    }
+
+    /// The same for parts of text boxes.
+    pub(crate) fn part_rects(&self, fonts: &FontContext, parts: &[Part]) -> Vec<Rect> {
         let mut p = run(self, fonts, &View::of(Rect::new(0.0, 0.0, 0.0, 0.0)), None);
-        // Text boxes in between, in document order.
+        let mut out = Vec::new();
+        for part in parts {
+            self.part_rect(&mut p, *part, &mut out);
+        }
+        out
+    }
+
+    /// The text boxes from one place to another with what is selected of
+    /// each, in document order.
+    pub(crate) fn selected_parts(
+        &self,
+        doc: &Document,
+        from: TextPosition,
+        to: TextPosition,
+    ) -> Vec<Part> {
         let mut out = Vec::new();
         let ends = [from.node.index() as u32, to.node.index() as u32];
         let ordered = from.node == to.node && from.offset > to.offset;
@@ -450,7 +472,7 @@ impl LayoutResult {
                 }
             }
             if inside {
-                self.selected(&mut p, doc, id, &from, &to, &mut out);
+                out.extend(self.selected(doc, id, &from, &to));
             }
             false
         };
@@ -784,34 +806,30 @@ impl LayoutResult {
         Some((start, start + t.b(id).aux as usize))
     }
 
-    /// Adds the selected pieces of one text box.
+    /// What is selected of one text box.
     fn selected(
         &self,
-        p: &mut Painter,
         doc: &Document,
         id: u32,
         from: &TextPosition,
         to: &TextPosition,
-        out: &mut Vec<Rect>,
-    ) {
+    ) -> Option<Part> {
         let t = &self.tree;
         let b = *t.b(id);
         let st = &self.styles[b.style as usize];
         if st.text.user_select == UserSelect::None
             || st.text.visibility != lean_style::Visibility::Visible
         {
-            return;
+            return None;
         }
-        let Some((start, stop)) = self.text_range(id) else {
-            return;
-        };
+        let (start, stop) = self.text_range(id)?;
         let (mut first, mut end) = (start, stop);
         for (place, is_start) in [(from, true), (to, false)] {
             if place.node.index() as u32 != b.node {
                 continue;
             }
             let text = doc.text(place.node).zip(t.text.get(start..stop));
-            let Some((source, shown)) = text else { return };
+            let (source, shown) = text?;
             let (from, piece) = self.piece(id, source);
             let all = pairs(shown, piece, st);
             let i = all.partition_point(|p| from + p.1 < place.offset);
@@ -822,8 +840,14 @@ impl LayoutResult {
                 end = at;
             }
         }
+        (first < end).then_some((id, first, end))
+    }
+
+    /// Adds where a part of a text box is.
+    fn part_rect(&self, p: &mut Painter, (id, first, end): Part, out: &mut Vec<Rect>) {
+        let t = &self.tree;
         let block = t.frame_of(id);
-        if block == NONE || first >= end {
+        if block == NONE {
             return;
         }
         let Some(ifc) = t.ifcs.get(t.b(block).aux as usize) else {

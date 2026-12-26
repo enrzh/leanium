@@ -319,6 +319,8 @@ impl JsRuntime {
         ffi::watch_code(&mut isolate, &shared);
         isolate.set_modify_code_generation_from_strings_callback(policy::may_generate);
         isolate.set_allow_wasm_code_generation_callback(ffi::allow_wasm);
+        // With this, each context gets the two functions.
+        isolate.set_wasm_streaming_callback(crate::compiles::begin);
         // The only thread must not block, nor serve as a clock.
         isolate.set_allow_atomics_wait(false);
         isolate.set_host_import_module_dynamically_callback(modules::on_dynamic_import);
@@ -1794,6 +1796,7 @@ impl JsRuntime {
 /// belonged to that. Returns it. The context is still there.
 pub(crate) fn clear(scope: &mut v8::PinScope, document: Document, url: &str) -> Document {
     let shared = ffi::shared(scope);
+    crate::compiles::end(shared);
     shared.queues.borrow_mut().clear();
     end_messages(shared);
     crate::media::clear(shared);
@@ -1898,6 +1901,7 @@ impl Drop for JsRuntime {
         ffi::set_current(&mut self.isolate, &self.shared);
         forget_frames(&self.shared);
         ffi::enter_for_drop(&self.isolate);
+        crate::compiles::end_all(&self.shared);
         platform::close_tasks(&self.isolate);
     }
 }

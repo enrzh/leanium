@@ -81,6 +81,8 @@ pub struct Painter<'a> {
     pub probe: Option<Probe>,
     /// This is a first line with styles of its own.
     lead: bool,
+    /// The style of the highlight that the text is painted in.
+    pub(crate) chosen: Option<&'a ComputedStyle>,
     fonts: &'a FontContext,
     texts: RefMut<'a, TextCache>,
     /// Reused by `line_of_words`.
@@ -160,6 +162,7 @@ pub fn painter<'a>(
         ride: None,
         probe: point.map(Probe::new),
         lead: false,
+        chosen: None,
         fonts,
         texts: r.texts.borrow_mut(),
         glyphs: Vec::new(),
@@ -372,7 +375,7 @@ impl<'a> Painter<'a> {
     }
 
     /// Cuts off what is outside of an area.
-    fn clip_to(&mut self, area: Rect) {
+    pub(crate) fn clip_to(&mut self, area: Rect) {
         if let Some(p) = &mut self.probe {
             return p.enter(area);
         }
@@ -519,7 +522,7 @@ impl<'a> Painter<'a> {
             .then(|| Rect::new(x - FAR / 2.0, end - FAR, FAR, FAR))
     }
 
-    fn unclip(&mut self) {
+    pub(crate) fn unclip(&mut self) {
         match &mut self.probe {
             Some(p) => p.leave(),
             None => self.list.pop_clip(),
@@ -1467,6 +1470,9 @@ impl<'a> Painter<'a> {
             for f in t.frags_of(l) {
                 let (fx, fy) = (x + f.x, y + f.y);
                 match f.kind {
+                    FragKind::Text if self.r.chosen.is_some() && self.probe.is_none() => {
+                        self.text_with_chosen(f, (fx, fy), (y + l.y, l.h));
+                    }
                     FragKind::Text => self.text(f, fx, fy),
                     FragKind::Box if f.id == id => {
                         self.lead_background(id, Rect::new(fx, fy, f.w, f.h));
@@ -1517,7 +1523,7 @@ impl<'a> Painter<'a> {
     }
 
     /// Opacity of the inline boxes around some text; they are no layers.
-    fn inline_opacity(&self, id: u32) -> f32 {
+    pub(crate) fn inline_opacity(&self, id: u32) -> f32 {
         let mut o = 1.0;
         let mut p = self.t.b(id).parent;
         while p != NONE && self.t.b(p).kind == Kind::Inline {
@@ -1527,7 +1533,7 @@ impl<'a> Painter<'a> {
         o
     }
 
-    fn text(&mut self, f: &Frag, x: f32, y: f32) {
+    pub(crate) fn text(&mut self, f: &Frag, x: f32, y: f32) {
         let b = *self.t.b(f.id);
         let lead = match self.lead {
             true => self.t.leads.get(&f.id).copied(),
@@ -1571,11 +1577,13 @@ impl<'a> Painter<'a> {
             c.a = (f32::from(c.a) * fade).round() as u8;
             c
         };
-        let mut ink = dim(looks::ink(st));
-        if ink.a == 0 {
+        // Selected text has the look of its highlight.
+        let look = self.chosen.unwrap_or(st);
+        let mut ink = dim(looks::ink(look));
+        if ink.a == 0 && self.chosen.is_none() {
             ink = dim(self.behind(f.id).unwrap_or(ink));
         }
-        let stroke = looks::stroke(st).map(|(w, c)| (w, dim(c)));
+        let stroke = looks::stroke(look).map(|(w, c)| (w, dim(c)));
         // Innermost decoration first.
         let deco = |d: u32| {
             let k = t.decos.get(d as usize)?;
@@ -1599,8 +1607,15 @@ impl<'a> Painter<'a> {
                 Some(_) => more.push(line),
             }
         }
-        for s in st.text.text_shadow.iter().rev() {
-            let c = dim(color(s.color, st));
+        if let Some(st) = self.chosen.filter(|st| crate::build::decorates(st)) {
+            let line = decoration(st, &dim);
+            match first {
+                None => first = Some(line),
+                Some(_) => more.push(line),
+            }
+        }
+        for s in look.text.text_shadow.iter().rev() {
+            let c = dim(color(s.color, look));
             if c.a == 0 {
                 continue;
             }

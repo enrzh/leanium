@@ -780,6 +780,8 @@ pub(crate) enum Call {
     Service = 29,
     Permission = 30,
     Font = 31,
+    /// See `compiles.rs`.
+    Compile = 32,
 }
 
 fn mouse_args<'a>(m: &MouseFields, out: &mut Vec<Arg<'a>>) {

@@ -851,7 +851,7 @@ const RARE: &[(u32, &str)] = &[
         "player playing media imageSize imageSource fullscreen fontsLoading scriptFont fontsFor watchSight watchSize unwatch \
          watches pointer scrollIntoView elementsAt idleTime activation atob btoa \
          random allowsTypes typesViolated setScriptText trustSource typesLevel isHandler adoptSheets linkSheet setLinkSheet isOf nameIs registerProperty openWindow dialog maySteer mayOpen historyGo historyPush \
-         historyLength permission",
+         historyLength permission compileNamed compilePiece compileEnd",
     ),
 ];
 
@@ -939,6 +939,7 @@ fn all_natives(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     web::natives_into(s, natives);
     shadow::natives_into(s, natives);
     crate::streams::natives_into(s, natives);
+    crate::compiles::natives_into(s, natives);
     crate::layout::natives_into(s, natives);
     crate::frames::natives_into(s, natives);
     crate::files::natives_into(s, natives);

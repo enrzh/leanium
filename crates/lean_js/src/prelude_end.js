@@ -284,6 +284,7 @@
       if (call === 29) return apply(services === 3 || begins(name, 'shared-') ? work().sharedNote : service().note, undefined, apply(slice, arguments, [1]));
       if (call === 30) return internals.permissionAnswered?.(name, arguments[2]);
       if (call === 31) return internals.fontAnswered?.(name, arguments[2]);
+      if (call === 32) return the('Response'), internals.compileFrom(name, arguments[2]);
       if (call === 24) return goToFragment(name, arguments[2], { user: true, element: arguments[3] });
       if (call === 25) return onName.tell(name, arguments[2]);
       if (call === 21) {

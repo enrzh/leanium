@@ -6,7 +6,7 @@
 //! [`area_box`](LayoutResult::area_box).
 
 use lean_dom::NodeId;
-use lean_style::{Overflow, WhiteSpace};
+use lean_style::{Direction, Overflow, WhiteSpace};
 
 use crate::boxes::*;
 use crate::build::turned_content;
@@ -55,6 +55,12 @@ impl LayoutResult {
             }
         }
         let mut room = Room { left: from.max(-1e7), right: (to - block.w).min(1e7), down: 0.0 };
+        // What sticks out where the control begins is nowhere to scroll to, as in a box.
+        if style.text.direction == Direction::Rtl {
+            room.right = 0.0;
+        } else {
+            room.left = 0.0;
+        }
         if area {
             let mut end = block.h;
             // The caret can be on a line that the text only begins.
