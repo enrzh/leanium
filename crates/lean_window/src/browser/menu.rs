@@ -11,11 +11,13 @@ use lean_shell::session::{Command, Menu, Navigation};
 use super::access::TabNumber;
 use super::{Above, Browser, Kind, Tab};
 use crate::clipboard;
+use crate::downloads::Act;
 use crate::input::{Key, Mods};
 use crate::page::PageId;
 use crate::ui;
 use crate::urlbar::search_for;
 
+mod files;
 mod marks;
 mod tab;
 
@@ -50,6 +52,10 @@ enum Deed {
     Tab(tab::TabDeed),
     /// Something with bookmarks.
     Mark(marks::MarkDeed),
+    /// Something with a file on the list of downloads, by its number.
+    File(u64, Act),
+    /// Shows the folder for them.
+    Folder,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -382,6 +388,8 @@ impl Browser {
                 }
             }
             Deed::Mark(deed) => self.do_to_mark(deed, now),
+            Deed::File(number, act) => self.downloads.act_on(number, act),
+            Deed::Folder => self.downloads.open_folder(),
         }
         true
     }

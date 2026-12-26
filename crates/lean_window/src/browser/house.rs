@@ -291,7 +291,7 @@ impl House {
             Some(home) => Blocker::follow(shared.client.profile(), home.shared.client.profile()),
             None => Filters::of(shared.client.profile()).start(&shared.client, &waker),
         }
-        let downloads = Downloads::new(options.downloads.clone(), shared.client.clone(), shared.session.clone(), waker.clone());
+        let downloads = Downloads::new(options.downloads.clone(), shared.client.clone(), shared.session.clone(), options.file_opener.clone(), waker.clone());
         Rc::new(House {
             shared: Arc::new(shared),
             options,

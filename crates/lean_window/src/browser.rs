@@ -24,7 +24,7 @@ use lean_sys::{OsPressure, OsPressureConfig, PressureLevel, PressureWatch};
 
 use crate::clipboard;
 use crate::colors;
-use crate::downloads::Downloads;
+use crate::downloads::{Downloads, FileOpener};
 use crate::history::{Entry, History};
 use crate::hosts;
 use crate::input::{Key, Mods};
@@ -196,6 +196,8 @@ pub struct Options {
     pub profile: Option<Profile>,
     /// Where files are saved. Without a folder there are no downloads.
     pub downloads: Option<PathBuf>,
+    /// Opens a file that was saved, if the user wants that; without it none is opened.
+    pub file_opener: Option<FileOpener>,
     /// Asks the user for files that a form is to send.
     pub chooser: Option<Chooser>,
     /// Asks him where to save a file with his passwords. Without it none is written.
@@ -261,6 +263,7 @@ impl Default for Options {
             raster_threads: raster::DEFAULT_THREADS,
             profile: None,
             downloads: None,
+            file_opener: None,
             chooser: None,
             saver: None,
             pasteboard: None,
@@ -1928,6 +1931,7 @@ impl Browser {
         if !self.is_private() {
             self.forget_visits();
         }
+        self.downloads.forget();
         self.store().zooms.clear(self.shared.client.profile());
         self.store().permissions.clear(self.shared.client.profile());
         let (shared, lost) = (self.shared.clone(), self.house.list_lost());
@@ -3898,6 +3902,7 @@ impl Browser {
             Key::Right if mods.alt && !editing => self.traverse(1, now),
             // Alt writes another sign on a Mac.
             Key::Text(t) if mods.primary() && mods.alt && matches!(t.to_lowercase().as_str(), "b" | "\u{222b}") => self.open_marks_menu(0.0),
+            Key::Text(t) if mods.primary() && mods.alt && matches!(t.to_lowercase().as_str(), "l" | "\u{ac}" | "@") => self.open_files_menu(),
             Key::Text(t) if mods.primary() && mods.alt && matches!(t.to_lowercase().as_str(), "t" | "\u{2020}") => self.open_front_menu(),
             Key::Text(t) if mods.primary() && !mods.alt => match t.to_lowercase().as_str() {
                 "l" => self.focus_address(),

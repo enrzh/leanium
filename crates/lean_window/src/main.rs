@@ -250,6 +250,7 @@ fn parse_args() -> Result<Args, String> {
         a.options.keeper = lean_window::Keeper::of_system();
         a.options.locator = lean_window::Locator::of_system();
         a.options.opener = Some(lean_window::Opener::of_system());
+        a.options.file_opener = Some(lean_window::downloads::FileOpener::of_system());
         a.options.network = Some(lean_window::Network::of_system());
         a.options.pasteboard = Some(lean_window::Pasteboard::of_system());
         a.options.languages = lean_sys::languages();

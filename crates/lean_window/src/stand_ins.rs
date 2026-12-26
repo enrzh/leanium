@@ -88,6 +88,7 @@ pub fn equip(options: &mut Options) {
             true
         }),
     });
+    options.file_opener = Some(crate::downloads::FileOpener(Arc::new(|path| eprintln!("stand-in: opened: {}", path.display()))));
     options.authenticator = Some(Authenticator(Arc::new(|reason| {
         eprintln!("stand-in: the user agrees to {reason}");
         true

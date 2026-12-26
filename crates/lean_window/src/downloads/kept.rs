@@ -1,0 +1,127 @@
+//! The list of downloads in the profile: a line for each file, whose parts have tabs between
+//! them. What a page wants to save and the user has not agreed to is not in it.
+
+use std::path::PathBuf;
+
+use lean_net::ResumePoint;
+use lean_shell::download::Kept;
+
+pub(super) const NAME: &str = "downloads";
+pub(super) const MAX_FILE: usize = 2 << 20;
+const HEAD: &str = "leanium-downloads 1";
+const PARTS: usize = 11;
+
+/// An entry as it is written down.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Line {
+    /// It is there.
+    Done(String, PathBuf),
+    /// It is not, for this reason; and how it can go on.
+    Stopped(String, String, Option<Kept>),
+}
+
+pub(super) fn to_bytes(lines: &[Line]) -> Vec<u8> {
+    let mut out = HEAD.to_owned();
+    for line in lines {
+        let number = |n: Option<u64>| n.map_or_else(String::new, |n| n.to_string());
+        let parts = match line {
+            Line::Done(name, path) => {
+                let Some(path) = path.to_str() else { continue };
+                vec!["d".to_owned(), name.clone(), path.to_owned()]
+            }
+            Line::Stopped(name, why, None) => vec!["f".into(), name.clone(), why.clone()],
+            Line::Stopped(name, why, Some(k)) => {
+                let part = k.part.as_ref().map(|p| p.to_str());
+                // One with an odd name begins again.
+                let (part, resume) = match part {
+                    Some(Some(part)) => (part, k.resume.as_ref()),
+                    _ => ("", None),
+                };
+                vec![
+                    "s".into(),
+                    name.clone(),
+                    why.clone(),
+                    k.url.clone(),
+                    k.referrer.clone().unwrap_or_default(),
+                    number(k.space.map(u64::from)),
+                    k.cookies.to_string(),
+                    part.to_owned(),
+                    number(resume.map(|r| r.received)),
+                    resume.map(|r| r.validator.clone()).unwrap_or_default(),
+                    number(resume.and_then(|r| r.total)),
+                ]
+            }
+        };
+        if parts.iter().any(|p| p.contains(['\t', '\n', '\r'])) {
+            continue;
+        }
+        let line = parts.join("\t");
+        if out.len() + line.len() < MAX_FILE {
+            out.push('\n');
+            out.push_str(&line);
+        }
+    }
+    out.into_bytes()
+}
+
+pub(super) fn parse(bytes: &[u8], most: usize) -> Vec<Line> {
+    let Ok(text) = std::str::from_utf8(bytes) else { return Vec::new() };
+    let mut lines = text.split('\n');
+    if lines.next() != Some(HEAD) {
+        return Vec::new();
+    }
+    lines.filter_map(line).take(most).collect()
+}
+
+fn line(line: &str) -> Option<Line> {
+    let parts: Vec<&str> = line.splitn(PARTS + 1, '\t').collect();
+    let some = |text: &str| Some(text.to_owned()).filter(|t| !t.is_empty());
+    let whole = |path: &str| Some(PathBuf::from(path)).filter(|p| p.is_absolute());
+    match parts[..] {
+        ["d", name, path] => Some(Line::Done(name.into(), whole(path)?)),
+        ["f", name, why] => Some(Line::Stopped(name.into(), why.into(), None)),
+        ["s", name, why, url, referrer, space, cookies, part, received, validator, total] => {
+            let part = whole(part);
+            let resume = received.parse().ok().filter(|_| part.is_some() && !validator.is_empty());
+            let resume = resume.map(|received| ResumePoint { received, validator: validator.into(), total: total.parse().ok() });
+            let space = if space.is_empty() { None } else { Some(space.parse().ok()?) };
+            let kept = Kept { name: name.into(), part, url: url.into(), referrer: some(referrer), space, cookies: cookies.parse().ok()?, resume };
+            Some(Line::Stopped(name.into(), why.into(), Some(kept)))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_list_comes_back() {
+        let kept = Kept {
+            name: "b.bin".into(),
+            part: Some("/a/b.bin.part".into()),
+            url: "https://a.test/b?c".into(),
+            referrer: Some("https://a.test/".into()),
+            space: Some(2),
+            cookies: 1,
+            resume: Some(ResumePoint { received: 7, validator: "\"v\"".into(), total: Some(9) }),
+        };
+        let bare = Kept { part: None, referrer: None, space: None, cookies: 0, resume: None, ..kept.clone() };
+        let lines = [
+            Line::Done("a.txt".into(), "/a/a.txt".into()),
+            Line::Stopped("b.bin".into(), "it is late".into(), Some(kept)),
+            Line::Stopped("b.bin".into(), String::new(), Some(bare)),
+            Line::Stopped("c".into(), "HTTP 404".into(), None),
+        ];
+        let bytes = to_bytes(&lines);
+        assert_eq!(parse(&bytes, 50), lines);
+        assert_eq!(parse(&bytes, 1), lines[..1]);
+        // Nothing gets a line of its own by its name.
+        let odd = [Line::Stopped("a\nd\tx\t/etc/x".into(), String::new(), None)];
+        assert!(parse(&to_bytes(&odd), 50).is_empty());
+        for bad in [&b""[..], b"\xff", b"other\nd\ta\t/b", b"leanium-downloads 1\nd\ta\tb/c\nd\ta\ns\t\t\t\t\t\t\t\t\t\t\t\t"] {
+            assert!(parse(bad, 50).is_empty(), "{bad:?}");
+        }
+    }
+}
