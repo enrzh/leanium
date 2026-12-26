@@ -28,6 +28,8 @@ use crate::security::{Documents, Judge, PageSecurity};
 
 /// Most bytes of orders that wait. A process that takes so few is ended.
 const MAX_QUEUED: usize = 256 << 20;
+/// What an order counts for besides its bytes.
+const EACH: usize = 64;
 /// Pieces of reports that wait. Then the process is not read any more.
 const MAX_REPORTS: usize = 128;
 /// How often the process says whether script runs. One that is silent for longer is taken
@@ -68,7 +70,7 @@ impl Workshop {
     pub fn next(&self, send: impl FnMut(Piece) -> bool) -> bool {
         let Ok(Some(bytes)) = self.orders.recv() else { return false };
         let sent = !self.is_over() && in_pieces(&bytes, send);
-        self.waiting.fetch_sub(bytes.len(), Ordering::AcqRel);
+        self.waiting.fetch_sub(bytes.len() + EACH, Ordering::AcqRel);
         sent
     }
 
@@ -124,7 +126,8 @@ impl Orders {
     fn push(&self, order: Order, room: &ParcelRoom) {
         // What waits in the ports of a note follows it, when `_given` is dropped.
         let Some((bytes, _given)) = order.pack(room) else { return };
-        let all = self.waiting.fetch_add(bytes.len(), Ordering::AcqRel).saturating_add(bytes.len());
+        let size = bytes.len() + EACH;
+        let all = self.waiting.fetch_add(size, Ordering::AcqRel).saturating_add(size);
         if all > MAX_QUEUED {
             self.end();
         }
