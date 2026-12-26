@@ -1037,7 +1037,7 @@ impl PageSession<'_> {
         });
         if let Some(Submission { url, body: post, window: name }) = to {
             if self.security.allows_form_action(&url) {
-                self.login_sent(form);
+                self.login_sent(form, by);
                 let new_tab = match self.goal(&name) {
                     Goal::Window(id) => {
                         let to = self.navigation(url, post, None, true);

@@ -175,6 +175,81 @@ fn a_script_that_sends_it_takes_the_field_away() {
 }
 
 #[test]
+fn a_form_that_goes_away_was_sent_only_by_the_button_for_it() {
+    // What follows the password in the form, the line of what is clicked, and whether that
+    // is a login. All of them have the form go away.
+    let cases = [
+        ("<button>go</button>", 2, true),
+        ("<button>Rein</button>", 2, true),
+        ("<input type=submit value=ok>", 2, true),
+        ("<button type=button>Log in</button>", 2, true),
+        ("<button type=button>Rein</button>", 2, true),
+        ("<button role=button type=button><span>Einloggen</span></button>", 2, true),
+        ("<button type=button>Cancel</button><button>Rein</button>", 3, true),
+        ("<button type=button>Cancel</button><button>Rein</button>", 2, false),
+        ("<button>Abbrechen</button><button>Rein</button>", 2, false),
+        ("<button type=button>Other</button><button>Rein</button>", 2, false),
+        ("<button type=button>Other</button><button type=button>Sign in</button>", 2, false),
+        ("<button type=button aria-label=Close></button><button>Rein</button>", 2, false),
+        ("<button type=button>\u{d7}</button><button>Rein</button>", 2, false),
+        ("<button type=button>Show password</button><button>Rein</button>", 2, false),
+        ("<button type=button class=pw-eye></button><button>Rein</button>", 2, false),
+        ("<button type=button aria-pressed=false>Rein</button>", 2, false),
+        ("<button type=reset>Rein</button>", 2, false),
+        ("<input type=reset value=Rein>", 2, false),
+        ("<button disabled>Rein</button>", 2, false),
+        ("</form><button>Log in</button>", 2, true),
+        ("</form><button>Menu</button>", 2, false),
+        ("</form><form><button>Log in</button></form>", 2, false),
+    ];
+    let script = "<script>addEventListener('submit', (e) => e.preventDefault()); addEventListener('click', (e) => {
+        if (e.target.closest('button, [type=submit], [type=reset]')) setTimeout(() => document.querySelector('.all').remove(), 0); })</script>";
+    for formless in [false, true] {
+        for (rest, line, sends) in cases {
+            if formless && rest.contains("form>") {
+                continue;
+            }
+            let tag = if formless { "div" } else { "form" };
+            with(&format!("<div class=all><{tag}><input><input type=password>{rest}</{tag}></div>{script}"), |p| {
+                p.typed(0, "me");
+                p.typed(1, "made up");
+                p.click(line);
+                std::thread::sleep(Duration::from_millis(20));
+                p.settle();
+                let told = if sends { pair("me", "made up") } else { Vec::new() };
+                assert_eq!(p.logins(), told, "{formless}: {rest}");
+            });
+        }
+    }
+}
+
+#[test]
+fn a_login_that_was_refused_and_given_up_is_none() {
+    let html = format!("{FORM}<script>document.forms[0].onsubmit = (e) => e.preventDefault();
+        document.forms[0].insertAdjacentHTML('beforeend', '<button type=button onclick=\"this.form.remove()\">Cancel</button>')</script>");
+    with(&html, |p| {
+        p.typed(0, "me");
+        p.typed(1, "made up");
+        p.key(Key::Enter);
+        p.click(3);
+        assert!(p.logins().is_empty());
+    });
+    // A form that is really sent by such a button is not a login either.
+    // Enter presses the same one, but there the user means the form.
+    for by_key in [false, true] {
+        with("<form action='https://a.test/in'><input><input type=password><button>Cancel</button><button>go</button></form>", |p| {
+            p.typed(0, "me");
+            p.typed(1, "made up");
+            match by_key {
+                true => p.key(Key::Enter),
+                false => p.click(2),
+            }
+            assert_eq!(p.logins(), if by_key { pair("me", "made up") } else { Vec::new() });
+        });
+    }
+}
+
+#[test]
 fn a_field_says_who_has_led_the_user_there() {
     let html = format!("{FORM}<label for=u>name</label><script>addEventListener('keydown', (e) => {{ if (e.key === 'x') p.focus() }})</script>");
     with(&html, |p| {

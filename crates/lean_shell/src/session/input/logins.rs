@@ -8,6 +8,8 @@ use lean_ipc::secret::{Secret, MAX_NAME, MAX_PASSWORD};
 
 use super::*;
 
+mod buttons;
+
 /// So long after the user has sent a form by script its field may still go away.
 const WAITS: Duration = Duration::from_secs(60);
 /// Fields that are looked at if they belong to no form.
@@ -157,9 +159,13 @@ impl PageSession<'_> {
         }
     }
 
-    /// A form is sent.
-    pub(super) fn login_sent(&mut self, form: NodeId) {
+    /// A form is sent, by a button if there is one.
+    pub(super) fn login_sent(&mut self, form: NodeId, by: Option<NodeId>) {
         if self.is_framed() {
+            return;
+        }
+        // Enter in a field presses the first button, whatever that is; then it is known by now.
+        if self.input.logins.sent.is_none() && by.is_some_and(|b| self.engine.doc(|d| buttons::is_other(d, b))) {
             return;
         }
         let all = self.engine.doc(|d| forms::controls(d, form));
@@ -170,30 +176,38 @@ impl PageSession<'_> {
     }
 
     /// Before the page gets a command: Enter, or a click on a button, may be what sends a
-    /// login by script, which can empty the fields right away.
+    /// login by script, which can empty the fields right away. After any other button nothing
+    /// is sent: what goes away then was given up.
     pub(in crate::session) fn before_login(&mut self, command: &Command, now: Instant) {
         let Some(field) = self.input.logins.typed.filter(|_| !self.is_framed()) else { return };
-        let sends = match command {
-            Command::Key { key: Key::Enter, down: true, .. } => self.input.focus.is_some(),
-            Command::Mouse { kind: MouseKind::Up(0), point, .. } => self.hit(*point).is_some_and(|h| {
-                let is_button = |d: &Document, n: NodeId| {
-                    d.tag(n) == Some(a::BUTTON)
-                        || matches!(forms::input_type(d, n).as_deref(), Some("submit" | "button" | "image"))
-                        || d.attr_by_name(n, "role").is_some_and(|r| r.eq_ignore_ascii_case("button"))
-                };
-                self.engine.doc(|d| std::iter::once(h.node).chain(around(d, h.node)).any(|n| is_button(d, n)))
-            }),
-            _ => false,
+        let (at, enters) = match command {
+            Command::Key { key: Key::Enter, down: true, .. } => (self.input.focus, true),
+            Command::Key { key: Key::Text(t), down: true, .. } if t == " " => (self.input.focus, false),
+            Command::Mouse { kind: MouseKind::Up(0), point, .. } => (self.hit(*point).map(|h| h.node), false),
+            _ => return,
         };
-        if !sends {
-            return;
-        }
+        let Some(at) = at else { return };
         if !self.engine.doc(|d| d.is_alive(field) && connected(d, field)) {
-            self.input.logins.typed = None;
+            // It may have gone just now, after what has sent it.
+            if self.input.logins.sent.is_none() {
+                self.input.logins.typed = None;
+            }
             return;
         }
-        let all = self.engine.doc(|d| fields(d, field));
-        self.input.logins.sent = self.login_in(&all).map(|login| (field, login, now));
+        let (all, sends) = self.engine.doc(|d| {
+            let all = fields(d, field);
+            let button = std::iter::once(at).chain(around(d, at)).find(|&n| buttons::is_button(d, n));
+            let sends = match button {
+                Some(button) => Some(buttons::sends(d, button, field)),
+                None => (enters && all.contains(&at) && forms::text_kind(d, at) != Some(TextKind::Area)).then_some(true),
+            };
+            (all, sends)
+        });
+        match sends {
+            Some(true) => self.input.logins.sent = self.login_in(&all).map(|login| (field, login, now)),
+            Some(false) => self.input.logins.sent = None,
+            None => {}
+        }
     }
 
     /// Before the browser gets the updates: tells it of a login whose field is gone, and
