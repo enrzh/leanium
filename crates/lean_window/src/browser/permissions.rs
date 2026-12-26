@@ -1,5 +1,5 @@
-//! Asking the user for what a page may not do by itself: read the clipboard, and show
-//! notifications. Text that he has just clicked to copy goes to the clipboard without a
+//! Asking the user for what a page may not do by itself: read the clipboard, show
+//! notifications, and know where he is. Text that he has just clicked to copy goes to the clipboard without a
 //! question. A page in front may keep the screen on, without a question as well.
 //!
 //! The question is in the bar of the window, where no page can draw, see `asks`. It belongs to one page
@@ -7,12 +7,14 @@
 //! gets one answer for that; also with an answer that is kept, each look at the clipboard
 //! needs a click of its own. The origin is what the browser knows, see `page/remote.rs`.
 
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lean_ipc::act::{MAX_NOTICE, MAX_PASTE};
 use lean_shell::security::{Permission, PermissionAsk, WantsPermission};
 use lean_shell::session::Command;
+use lean_sys::Place;
 
 use super::asks::{Which, PATIENCE};
 use super::{Browser, ACTIVATION};
@@ -25,6 +27,12 @@ const NOTICES: usize = 10;
 const NOTICES_PER: Duration = Duration::from_secs(60);
 /// Most texts that are copied for one click: each starts a program of the system.
 const COPIES: usize = 10;
+/// How long a page waits for its place, with the question of the system, and how often it is
+/// looked whether it is there.
+const SEARCH: Duration = Duration::from_secs(60);
+const LOOK: Duration = Duration::from_millis(100);
+/// Most that one page asks at once.
+const SEARCHES: usize = 100;
 
 /// Shows a notification: the origin it is from, its title and its text. Called by the thread
 /// of the window, so it must not wait.
@@ -79,6 +87,46 @@ impl Keeper {
     }
 }
 
+/// Finds out where the user is, which it tells later, or drops the sender. Called by the thread
+/// of the window, and only for a page that he has allowed to know.
+#[derive(Clone)]
+pub struct Locator(pub Arc<dyn Fn(Sender<Option<Place>>) + Send + Sync>);
+
+impl std::fmt::Debug for Locator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Locator")
+    }
+}
+
+impl Locator {
+    /// That of the system, which asks the user too, once for this program.
+    pub fn of_system() -> Option<Locator> {
+        cfg!(target_os = "macos").then(|| {
+            Locator(Arc::new(|tell: Sender<Option<Place>>| {
+                lean_sys::locate(move |place| {
+                    let _ = tell.send(place);
+                });
+            }))
+        })
+    }
+}
+
+/// A page that waits for its place.
+struct Search {
+    page: PageId,
+    numbers: Vec<u32>,
+    answer: Receiver<Option<Place>>,
+    until: Instant,
+}
+
+/// What a page is told, see [`PermissionAsk::Place`]; nothing if that is not known.
+fn written(place: Option<Place>) -> String {
+    let Some(p) = place else { return String::new() };
+    let or = |v: Option<f64>| v.map_or("-".into(), |v| v.to_string());
+    let (altitude, within) = (or(p.altitude.map(|a| a.0)), or(p.altitude.map(|a| a.1)));
+    format!("{} {} {} {altitude} {within} {} {} {}", p.latitude, p.longitude, p.accuracy, or(p.heading), or(p.speed), p.at)
+}
+
 /// The question of a page.
 pub(super) struct Question {
     pub(super) page: PageId,
@@ -91,9 +139,9 @@ pub(super) struct Question {
 }
 
 /// When notifications were shown lately, how many texts a page has copied since which click,
-/// and which page keeps the screen on, with the number of its wish.
+/// which page keeps the screen on, with the number of its wish, and which wait for their place.
 #[derive(Default)]
-pub(super) struct State(Vec<Instant>, Option<(Instant, usize)>, Option<(PageId, u32)>);
+pub(super) struct State(Vec<Instant>, Option<(Instant, usize)>, Option<(PageId, u32)>, Vec<Search>);
 
 /// What a page gets if the user has not decided.
 fn undecided(kind: Kind) -> Option<String> {
@@ -121,6 +169,15 @@ impl Browser {
             }
             PermissionAsk::ReadClipboard => Kind::Clipboard,
             PermissionAsk::Notifications => Kind::Notifications,
+            PermissionAsk::Place => {
+                // What the user has decided holds without a click, but only in front.
+                let page = self.tabs.get(index).and_then(|t| t.shown.as_ref()).filter(|_| !from_loading && index == self.active).map(|s| s.page.id);
+                let may = self.store().permissions.of(&origin, Kind::Place);
+                if let (Some(page), Permission::Granted) = (page, may) {
+                    return self.locate(index, page, number, now);
+                }
+                Kind::Place
+            }
             PermissionAsk::StayAwake(on) => return self.stay_awake(index, from_loading, number, on),
             PermissionAsk::Notify { title, body } => {
                 let shown = self.notify(&origin, &title, &body, now);
@@ -136,6 +193,7 @@ impl Browser {
         let may = match kind {
             Kind::Notifications if self.options.notifier.is_none() => Permission::Denied,
             Kind::Clipboard if self.options.pasteboard.is_none() => Permission::Denied,
+            Kind::Place if self.options.locator.is_none() => Permission::Denied,
             _ => self.store().permissions.of(&origin, kind),
         };
         if may != Permission::Ask {
@@ -150,6 +208,42 @@ impl Browser {
         if let Some(t) = self.tabs.get_mut(index) {
             t.wish = Some(Question { page, number, kind, origin, until: now + PATIENCE, since: None });
             self.toolbar_dirty = true;
+        }
+    }
+
+    /// Finds out where the user is, for a page that may know.
+    fn locate(&mut self, index: usize, page: PageId, number: u32, now: Instant) {
+        if let Some(search) = self.notices.3.iter_mut().find(|s| s.page == page) {
+            if search.numbers.len() < SEARCHES {
+                search.numbers.push(number);
+                return;
+            }
+            return self.answer_wish(index, false, number, Some(String::new()));
+        }
+        let Some(locator) = self.options.locator.clone() else { return self.answer_wish(index, false, number, None) };
+        let (tell, answer) = channel();
+        (locator.0)(tell);
+        self.notices.3.push(Search { page, numbers: vec![number], answer, until: now + SEARCH });
+    }
+
+    /// Tells pages where the user is, once that is known.
+    fn tend_searches(&mut self, now: Instant) {
+        let mut done = Vec::new();
+        self.notices.3.retain_mut(|s| {
+            let place = match s.answer.try_recv() {
+                Ok(place) => place,
+                Err(TryRecvError::Empty) if now < s.until => return true,
+                Err(_) => None,
+            };
+            done.push((s.page, std::mem::take(&mut s.numbers), place));
+            false
+        });
+        for (page, numbers, place) in done {
+            let of = |t: &super::Tab| t.shown.as_ref().is_some_and(|s| s.page.id == page);
+            let Some(index) = self.tabs.iter().position(of) else { continue };
+            for number in numbers {
+                self.answer_wish(index, false, number, Some(written(place)));
+            }
         }
     }
 
@@ -214,7 +308,8 @@ impl Browser {
         match (kind, allowed) {
             (Kind::Notifications, true) => Some("granted".into()),
             (Kind::Notifications, false) => Some("denied".into()),
-            (Kind::Clipboard, false) => None,
+            // See `locate`.
+            (Kind::Clipboard, false) | (Kind::Place, _) => None,
             (Kind::Clipboard, true) => {
                 let mut text = (self.options.pasteboard.as_ref()?.text)();
                 text.truncate(text.floor_char_boundary(MAX_PASTE));
@@ -277,6 +372,10 @@ impl Browser {
             // In a private window it is for as long as that is open.
             store.permissions.keep(self.shared.client.profile());
         }
+        if q.kind == Kind::Place && allowed {
+            self.locate(self.active, q.page, q.number, Instant::now());
+            return true;
+        }
         let answer = self.decided(q.kind, allowed);
         self.answer_wish(self.active, false, q.number, answer);
         true
@@ -284,12 +383,14 @@ impl Browser {
 
     /// When the next question has waited long enough.
     pub(super) fn wishes_at(&self) -> Option<Instant> {
-        self.tabs.iter().filter_map(|t| t.wish.as_ref()).map(|q| q.until).min()
+        let look = (!self.notices.3.is_empty()).then(|| Instant::now() + LOOK);
+        self.tabs.iter().filter_map(|t| t.wish.as_ref()).map(|q| q.until).chain(look).min()
     }
 
     /// Drops questions of pages that are gone, and those that have waited too long.
     pub(super) fn tend_wishes(&mut self, now: Instant) {
         self.tend_screen();
+        self.tend_searches(now);
         for index in 0..self.tabs.len() {
             let Some(t) = self.tabs.get_mut(index) else { continue };
             let page = t.shown.as_ref().map(|s| s.page.id);

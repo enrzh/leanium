@@ -1782,6 +1782,10 @@ pub enum PermissionAsk {
     /// To keep the screen on from now on, or not any more, with the number of the first. The
     /// answer comes when it is over, and at once if it is refused.
     StayAwake(bool),
+    /// To know where the user is. The answer has the latitude, longitude, accuracy, altitude and
+    /// its accuracy, heading, speed and time in milliseconds, with a space between them and `-`
+    /// for what is not known. It is empty if nothing is.
+    Place,
     /// To show notifications. The answer is `granted`, `denied`, or `default` if the user
     /// has not decided.
     Notifications,
@@ -1797,7 +1801,7 @@ pub enum PermissionAsk {
 impl PermissionAsk {
     /// Whether it may be asked for although the user has not just done something.
     pub fn is_free(&self) -> bool {
-        matches!(self, PermissionAsk::Notify { .. } | PermissionAsk::StayAwake(_))
+        matches!(self, PermissionAsk::Notify { .. } | PermissionAsk::StayAwake(_) | PermissionAsk::Place)
     }
 }
 

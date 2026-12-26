@@ -141,3 +141,22 @@ fn notifications_go_by_the_answer() {
     js.permission_answered(number, Some(""));
     check(&mut js, &[("said.at(-1)", "show")]);
 }
+
+#[test]
+fn what_needs_no_click() {
+    let (mut js, host) = runtime(Permission::Denied);
+    eval(&mut js, "said = []; navigator.wakeLock.request().then((l) => { lock = l; l.onrelease = () => said.push(`over ${l.released}`); said.push(l.released) });
+        place = (o) => navigator.geolocation.getCurrentPosition((p) => said.push(`${p.coords.longitude} ${p.coords.altitude} ${p.timestamp}`), (e) => said.push(e.code), o); place()");
+    let asked = std::mem::take(&mut *host.1.borrow_mut());
+    let [(first, PermissionAsk::StayAwake(true)), (second, PermissionAsk::Place)] = asked[..] else { panic!("{asked:?}") };
+    js.permission_answered(second, Some("1.5 -2.5 10 - - - - 1000"));
+    js.permission_answered(first, None);
+    js.run_until_idle(Duration::from_millis(50));
+    check(&mut js, &[("said.join()", "false,-2.5 null 1000,over true")]);
+    eval(&mut js, "said = []; place(); place(); place({ timeout: 0 })");
+    let numbers: Vec<u32> = host.1.borrow().iter().map(|a| a.0).collect();
+    js.permission_answered(numbers[0], None);
+    js.permission_answered(numbers[1], Some(""));
+    js.run_until_idle(Duration::from_millis(50));
+    check(&mut js, &[("said.sort().join()", "1,2,3")]);
+}

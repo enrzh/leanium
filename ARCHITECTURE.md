@@ -313,6 +313,11 @@ counts memory and work and compiles on threads of its own. `lean_paint/src/webgl
 A site whose work hung or failed loses its contexts and gets no other until the browser ends. After three crashes or hangs
 within ten minutes nobody gets one.
 
+What a page may not do by itself goes through `PermissionAsk`: the page process passes a wish on, and the
+browser checks the origin and whether the tab is in front. The clipboard, notifications and the location need
+the word of the user, once for each site; only then is CoreLocation asked, in the browser (`lean_sys::locate`),
+which asks the user itself the first time. `navigator.wakeLock` needs no question and ends with the tab in front.
+
 ## Not there yet
 
 WebGL by default, service and shared workers, permission questions (full screen needs a

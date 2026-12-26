@@ -109,6 +109,9 @@ def info(number):
         "LSApplicationCategoryType": "public.app-category.productivity",
         "LSMinimumSystemVersion": "11.0",
         "NSHighResolutionCapable": True,
+        # What the system says when it asks whether Leanium may know the place.
+        "NSLocationUsageDescription": "Websites that you allow to know your location get it from Leanium.",
+        "NSLocationWhenInUseUsageDescription": "Websites that you allow to know your location get it from Leanium.",
         "NSPrincipalClass": "NSApplication",
         "NSSupportsAutomaticGraphicsSwitching": True,
         # What makes the system offer it as a browser. It asks the user before

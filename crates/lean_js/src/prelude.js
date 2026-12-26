@@ -1588,6 +1588,7 @@
       get mediaSession() { the('MediaSession'); return values.mediaSession; }
       get mediaCapabilities() { the('MediaCapabilities'); return values.mediaCapabilities; }
       get locks() { the('LockManager'); return values.lockManager; }
+      get geolocation() { the('Geolocation'); return values.geolocation; }
       get wakeLock() { the('WakeLock'); return values.wakeLock; }
       get storage() { the('StorageManager'); return values.storageManager; }
       sendBeacon(url, data = null) { return net().beacon(url, data); }

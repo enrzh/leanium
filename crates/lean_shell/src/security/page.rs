@@ -52,6 +52,8 @@ pub struct PageSecurity {
     clipboard: (bool, bool),
     /// They let it keep the screen on.
     wakes: bool,
+    /// They let it ask where the user is.
+    locates: bool,
     /// `content` of the `<meta>` policies already in `policies`.
     pub(super) seen_meta: Vec<String>,
     /// In the process of a page: the number by which the browser knows the
@@ -130,6 +132,7 @@ impl PageSecurity {
             fullscreen: Fullscreen::new(&origin, headers),
             clipboard: (keeps("clipboard-read", &origin, headers), keeps("clipboard-write", &origin, headers)),
             wakes: keeps("screen-wake-lock", &origin, headers),
+            locates: keeps("geolocation", &origin, headers),
             origin,
             policies,
             referrer_policy,
@@ -186,6 +189,11 @@ impl PageSecurity {
     /// Whether they let it keep the screen on.
     pub(super) fn allows_waking(&self) -> bool {
         self.wakes
+    }
+
+    /// Whether they let it ask where the user is.
+    pub(super) fn allows_place(&self) -> bool {
+        self.locates
     }
 
     /// What to call the document in front of the user: its host as it is on the

@@ -78,6 +78,7 @@ mod spelling;
 mod surface;
 mod thread_clock;
 #[cfg(target_os = "macos")]
+mod place;
 mod power;
 mod title_row;
 mod trouble;
@@ -114,6 +115,7 @@ pub use surface::WindowSurface;
 pub use thread_clock::ThreadClock;
 #[cfg(target_os = "macos")]
 pub use title_row::{click_count, double_click_action, RowAction, TitleButtons};
+pub use place::{locate, Place};
 pub use power::keep_screen_on;
 pub use trouble::Trouble;
 pub use watch::PressureWatch;

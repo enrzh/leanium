@@ -24,15 +24,17 @@ pub(crate) const FORGET: &str = "forget-permission";
 pub(crate) enum Kind {
     Clipboard,
     Notifications,
+    Place,
 }
 
 impl Kind {
-    const ALL: [Kind; 2] = [Kind::Clipboard, Kind::Notifications];
+    const ALL: [Kind; 3] = [Kind::Clipboard, Kind::Notifications, Kind::Place];
 
     fn name(self) -> &'static str {
         match self {
             Kind::Clipboard => "clipboard",
             Kind::Notifications => "notifications",
+            Kind::Place => "location",
         }
     }
 
@@ -45,6 +47,7 @@ impl Kind {
         match self {
             Kind::Clipboard => " wants to read the clipboard",
             Kind::Notifications => " wants to show notifications",
+            Kind::Place => " wants to know where you are",
         }
     }
 
@@ -53,6 +56,7 @@ impl Kind {
         match self {
             Kind::Clipboard => ": read clipboard?",
             Kind::Notifications => ": notifications?",
+            Kind::Place => ": your location?",
         }
     }
 }

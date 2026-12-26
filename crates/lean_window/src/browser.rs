@@ -51,7 +51,7 @@ use crate::zoom::Way;
 pub use access::wanted;
 pub use access::Reading;
 pub use passwords::{Answer, Authenticator};
-pub use permissions::{Keeper, Notifier};
+pub use permissions::{Keeper, Locator, Notifier};
 pub use drag::Outlet;
 pub use outside::Opener;
 pub use spelling::{Checker, WhenChecked};
@@ -202,6 +202,8 @@ pub struct Options {
     pub notifier: Option<Notifier>,
     /// Keeps the screen on for a page that wants that; without it none can.
     pub keeper: Option<Keeper>,
+    /// Finds out where the user is, for pages that he lets know; without it none can.
+    pub locator: Option<Locator>,
     /// The languages of the user, like `de-DE`: hosts in their scripts are shown in letters,
     /// and pages and servers hear of the first two. Without any it is `en-US`.
     pub languages: Vec<String>,
@@ -252,6 +254,7 @@ impl Default for Options {
             opener: None,
             notifier: None,
             keeper: None,
+            locator: None,
             languages: Vec::new(),
             authenticator: None,
             local_only: false,

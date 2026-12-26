@@ -26,7 +26,7 @@ pub const MAX_NOTICE: usize = 1024;
 /// The one of [`Tell::Permission`] with a long text.
 const COPIES: u8 = 3;
 /// How many it is for, see `hand.rs` in `lean_window`.
-const ASKS: u8 = 6;
+const ASKS: u8 = 7;
 
 /// Shift, control, alt and meta, one bit each.
 pub type Mods = u8;
