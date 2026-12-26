@@ -6,6 +6,7 @@
 //! page did nothing with that", it takes the key or the distance from its own
 //! list, not from the page.
 
+use crate::access::{Touch, Words, MAX_WORD};
 use crate::favor::{area_in, area_out, Area};
 use crate::secret::{Secret, MAX_NAME, MAX_PASSWORD};
 use crate::wire::{Fault, Reader, Writer};
@@ -71,6 +72,14 @@ pub enum Act {
     /// The user has released this name and password for the field with this number,
     /// see [`Tell::LoginField`].
     Fill { field: u32, name: String, password: Secret },
+    /// Someone reads the accessibility tree, or not any more, see [`crate::access`].
+    Access(bool),
+    /// He does this with the node of this number.
+    Touch(u32, Touch),
+    /// The words of the edited field are checked, or not: [`Tell::Words`].
+    Spell(bool),
+    /// The user has chosen this for the word at the caret.
+    Respell(String),
 }
 
 /// What a page wants, or says.
@@ -137,6 +146,8 @@ pub enum Tell {
     Login { name: String, password: Secret },
     /// The user is in a field of a login form, or not any more. The number names it.
     LoginField(Option<Field>),
+    /// The words of the field that the user has just edited, or that they are others now.
+    Words(Option<Words>),
 }
 
 /// A field that a saved login could go into.
@@ -152,7 +163,7 @@ pub struct Field {
     pub led: bool,
 }
 
-fn cut(text: &str, max: usize) -> &str {
+pub(crate) fn cut(text: &str, max: usize) -> &str {
     &text[..text.floor_char_boundary(max)]
 }
 
@@ -259,6 +270,23 @@ impl Act {
                 to.text(name);
                 to.text(password.expose());
             }
+            Act::Access(on) => {
+                to.u8(40);
+                to.bool(*on);
+            }
+            Act::Touch(node, touch) => {
+                to.u8(41);
+                to.u32(*node);
+                touch.write(to);
+            }
+            Act::Spell(on) => {
+                to.u8(42);
+                to.bool(*on);
+            }
+            Act::Respell(word) => {
+                to.u8(43);
+                to.text(cut(word, MAX_WORD));
+            }
         }
     }
 
@@ -288,6 +316,10 @@ impl Act {
             13 => Act::Fragment(text(from, MAX_URL)?),
             15 => Act::Permission { number: from.u32()?, answer: from.option(|from| text(from, MAX_PASTE))? },
             14 => Act::Fill { field: from.u32()?, name: text(from, MAX_NAME)?, password: secret(from)? },
+            40 => Act::Access(from.bool()?),
+            41 => Act::Touch(from.u32()?, Touch::read(from)?),
+            42 => Act::Spell(from.bool()?),
+            43 => Act::Respell(text(from, MAX_WORD)?),
             _ => return Err(Fault::Value("act")),
         })
     }
@@ -392,6 +424,10 @@ impl Tell {
                     to.bool(f.led);
                 });
             }
+            Tell::Words(words) => {
+                to.u8(40);
+                to.option(words.as_ref(), |to, w| w.write(to));
+            }
         }
     }
 
@@ -442,6 +478,7 @@ impl Tell {
             }
             15 => Tell::Login { name: text(from, MAX_NAME)?, password: secret(from)? },
             16 => Tell::LoginField(from.option(|from| Ok(Field { number: from.u32()?, area: area_in(from)?, fixed: from.bool()?, led: from.bool()? }))?),
+            40 => Tell::Words(from.option(Words::read)?),
             _ => return Err(Fault::Value("what a page tells")),
         })
     }

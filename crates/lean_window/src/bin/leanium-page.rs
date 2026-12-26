@@ -581,6 +581,7 @@ impl Page<'_, '_> {
             match favors::outgoing(update) {
                 Outgoing::Favor(favor) => send(self.port, self.command, Up::Favor(favor))?,
                 Outgoing::Nothing => {}
+                Outgoing::Other(Update::Access(tree)) => send(self.port, self.command, Up::Access(Arc::unwrap_or_clone(tree)))?,
                 Outgoing::Other(Update::Kept(turn, stays)) => send(self.port, 0, Up::Far(Word::Kept(turn, stays)))?,
                 Outgoing::Other(Update::Fullscreen(ask)) => send(self.port, 0, Up::Far(Word::Screen(screen_told(ask.as_ref()))))?,
                 Outgoing::Other(Update::WheelBack { turn: 0, .. }) => {}

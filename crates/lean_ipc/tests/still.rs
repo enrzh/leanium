@@ -1,5 +1,6 @@
 //! The messages of a page as still pictures.
 
+use lean_ipc::access::{Node, Role, Touch, Tree, Words};
 use lean_ipc::act::{Act, Field, Tell};
 use lean_ipc::devices::{asked, question, DecoderAct, DecoderNews, Refusal, SpeakerAct, SpeakerNews};
 use lean_ipc::favor::{Ask, Deed, Favor, List, Marks, Picked, PlayerMark, Post, Question, Reply, Saved, ScrollMark};
@@ -374,6 +375,18 @@ fn words_about_far_frames() {
     let blocks: Vec<_> = (1..4).filter_map(block).collect();
     assert!(blocks.len() == 3 && blocks.windows(2).all(|b| b[0].end == b[1].start) && block(u32::MAX).is_none());
     assert!(letter.fits() && !Letter { text: "a".repeat(MAX_LETTER + 1), ..letter }.fits());
+}
+
+#[test]
+fn what_is_read_aloud_and_checked_arrives() {
+    for act in [Act::Access(true), Act::Touch(9, Touch::Press), Act::Touch(9, Touch::Show), Act::Spell(false), Act::Respell("word".into())] {
+        there_and_back(Down::Act(act));
+    }
+    let text = Node { id: 2, role: Role::Text, name: "Hello".into(), ..Node::default() };
+    let nodes = vec![Node { id: 1, role: Role::Page, ..Node::default() }, text];
+    there_and_back(Up::Access(Tree { nodes, focus: Some(2), cut: false }));
+    there_and_back(Up::Tell(Tell::Words(Some(Words { text: "a wrd".into(), ..Words::default() }))));
+    there_and_back(Up::Tell(Tell::Words(None)));
 }
 
 #[test]

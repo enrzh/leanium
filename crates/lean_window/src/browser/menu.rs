@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use lean_paint::Rect;
 use lean_shell::download::Save;
-use lean_shell::session::{Menu, Navigation};
+use lean_shell::session::{Command, Menu, Navigation};
 
 use super::{Above, Browser, Kind, Tab};
 use crate::clipboard;
@@ -32,6 +32,8 @@ enum Deed {
     Copy(String),
     CopyImage(Navigation),
     Search(String),
+    /// Puts this in the place of the word that is written wrong.
+    Respell(String),
     /// What a shortcut with this letter does in the page.
     Letter(&'static str),
     Back,
@@ -83,7 +85,7 @@ pub(super) fn brief(text: &str) -> String {
 }
 
 /// What is in the menu. `ways` is whether there is a page to go back and forward to.
-fn entries(what: Menu, ways: (bool, bool)) -> Vec<Entry> {
+fn entries(what: Menu, ways: (bool, bool), guesses: Vec<String>) -> Vec<Entry> {
     let mut out = Vec::new();
     let mut add = |label: &str, usable: bool, deed: Deed| out.push(Entry { label: label.to_owned(), usable, deed });
     let Menu { link, image, selected, field } = what;
@@ -102,6 +104,9 @@ fn entries(what: Menu, ways: (bool, bool)) -> Vec<Entry> {
         add("Save Image", true, Deed::Save(to));
     }
     if let Some(changes) = field {
+        for guess in guesses.into_iter().filter(|_| changes) {
+            add(&brief(&guess), true, Deed::Respell(guess.clone()));
+        }
         add("Cut", changes && !selected.is_empty(), Deed::Letter("x"));
         add("Copy", !selected.is_empty(), Deed::Letter("c"));
         add("Paste", changes, Deed::Letter("v"));
@@ -140,7 +145,8 @@ impl Browser {
         }
         let history = self.tab().map(|t| (t.history.position(), &t.history));
         let can = |d| history.is_some_and(|(at, h)| h.offset(at, d).is_some());
-        let entries = entries(what, (can(-1), can(1)));
+        let guesses = self.guesses_there(page, at, &what.selected);
+        let entries = entries(what, (can(-1), can(1)), guesses);
         let widest = entries.iter().map(|e| self.toolbar.width_of(&e.label)).fold(0.0, f32::max);
         let width = (widest + 20.0).clamp(WIDTH.0, WIDTH.1);
         self.menu.open = Some(Open { page, at, width, entries, marked: None });
@@ -173,6 +179,11 @@ impl Browser {
         let left = m.at.0.min(w - width).max(0.0);
         let top = m.at.1.min(h - height).max(ui::HEIGHT);
         Some(Rect::new(left, top, width, height))
+    }
+
+    /// Where it is, and the marked entry.
+    pub(super) fn menu_place(&self) -> Option<(Rect, Option<usize>)> {
+        Some((self.menu_rect()?, self.menu.open.as_ref()?.marked))
     }
 
     /// The entry under the pointer.
@@ -282,6 +293,12 @@ impl Browser {
             Deed::Save(to) => self.save(Save::Fetch(Navigation { download: Some(String::new()), touched: Some(now), ..to })),
             Deed::Copy(text) => clipboard::write(&text),
             Deed::CopyImage(to) => self.copy_image(to, now),
+            Deed::Respell(word) => {
+                self.touch(now);
+                if let Some(s) = self.shown() {
+                    s.page.send(Command::Respell(word));
+                }
+            }
             Deed::Search(text) => {
                 let url = search_for(&text, &self.options.search_url);
                 self.open_tab(&url, false, now);
@@ -320,7 +337,7 @@ mod tests {
     use super::*;
 
     fn labels(what: Menu) -> Vec<String> {
-        entries(what, (true, false)).into_iter().map(|e| if e.usable { e.label } else { format!("({})", e.label) }).collect()
+        entries(what, (true, false), vec!["word".into()]).into_iter().map(|e| if e.usable { e.label } else { format!("({})", e.label) }).collect()
     }
 
     #[test]
@@ -332,7 +349,7 @@ mod tests {
         assert_eq!(labels(Menu { image, ..Menu::default() }), ["Open Image in New Tab", "Copy Image", "Copy Image Address", "Save Image"]);
         let selected = "two\n words ".to_owned();
         assert_eq!(labels(Menu { selected: selected.clone(), ..Menu::default() }), ["Copy", "Search for \u{201c}two words\u{201d}"]);
-        assert_eq!(labels(Menu { field: Some(true), ..Menu::default() }), ["(Cut)", "(Copy)", "Paste", "Select All"]);
+        assert_eq!(labels(Menu { field: Some(true), ..Menu::default() }), ["word", "(Cut)", "(Copy)", "Paste", "Select All"]);
         let all = labels(Menu { selected, field: Some(false), ..Menu::default() });
         assert_eq!(all[..4], ["(Cut)", "Copy", "(Paste)", "Select All"]);
     }

@@ -49,3 +49,7 @@ pollster = { version = "1", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = { version = "3", default-features = false } # MIT OR Apache-2.0; the keychain
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# Reads the accessibility tree as the system does (MIT OR Apache-2.0). `accesskit_macos` brings it.
+accesskit_consumer = "0.39.3"

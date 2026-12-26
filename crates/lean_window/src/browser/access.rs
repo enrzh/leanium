@@ -1,0 +1,765 @@
+//! What is in the window, for someone who does not see it: the bars, questions, lists and
+//! menus, and below them what the page in front says of itself ([`lean_ipc::access`]).
+//!
+//! Nothing of this is made until [`Browser::read_aloud`] says that somebody asks. Then the
+//! page in front is told to send its tree, and [`Browser::take_reading`] has the whole each
+//! time something is different, a few times a second at most. What somebody does with a part
+//! comes to [`Browser::reader_wants`], which does what a click there would do, with the same
+//! precautions.
+//!
+//! SEAM: the caret and the letters of a field are not told, only its text.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use lean_ipc::access::{state, Live, Node, Role, Touch, Tree};
+use lean_paint::Rect;
+use lean_shell::session::Command;
+
+use super::{zoom, Browser, Wake, ASKS, ENDED, ENDED_LOST, LOST};
+use crate::input::Mods;
+use crate::page::PageId;
+use crate::ui::{self, Zone};
+
+/// The least time between two trees.
+const GAP: Duration = Duration::from_millis(120);
+/// Most tabs, and most entries of a list, that are told.
+const MOST: usize = 500;
+/// Most letters of a text of the window.
+const LETTERS: usize = 2000;
+
+// The numbers of what is in the window. Those of the page are [`PAGE`] with the page's own.
+const WINDOW: u64 = 1;
+const STRIP: u64 = 2;
+const NEW_TAB: u64 = 3;
+const BAR: u64 = 4;
+const BACK: u64 = 5;
+const FORWARD: u64 = 6;
+const RELOAD: u64 = 7;
+const ADDRESS: u64 = 8;
+const DOWNLOADS: u64 = 9;
+const END_FIND: u64 = 10;
+const STANDING: u64 = 11;
+const FULL: u64 = 12;
+const NOTE: u64 = 13;
+const QUESTION: u64 = 20;
+const ANSWERS: u64 = 21;
+const DIALOG: u64 = 30;
+const MESSAGE: u64 = 31;
+const FIELD: u64 = 32;
+const STOP: u64 = 33;
+const CANCEL: u64 = 34;
+const OK: u64 = 35;
+const FOLDER: u64 = 36;
+const LIST: u64 = 40;
+const ROWS: u64 = 0x1_0000;
+const ACTS: u64 = 0x2_0000;
+const TABS: u64 = 0x3_0000;
+const PAGE: u64 = 1 << 32;
+
+/// The list that is open in the window. There is one at most that counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum List {
+    Menu,
+    Popup,
+    Suggestions,
+    Logins,
+    Downloads,
+}
+
+/// The tree of a page and where the page is.
+#[derive(Clone, Debug)]
+struct Below {
+    page: PageId,
+    /// Counts the trees.
+    number: u64,
+    tree: Arc<Tree>,
+    /// How far it is scrolled (CSS px of the page), and device pixels for each of them.
+    scroll: (f32, f32),
+    density: f32,
+}
+
+/// All that is in the window at a moment.
+#[derive(Clone, Debug)]
+pub struct Reading {
+    /// The parts of the window, places in CSS px of it, each after the one that it is in.
+    /// The numbers in [`Node::id`] are the own ones.
+    parts: Vec<Node>,
+    page: Option<Below>,
+    /// The number of the one with the keyboard.
+    focus: u64,
+    /// Device pixels for each CSS px of the window, and above the page.
+    scale: f32,
+    top: f32,
+}
+
+impl PartialEq for Reading {
+    fn eq(&self, other: &Reading) -> bool {
+        let below = |r: &Reading| r.page.as_ref().map(|b| (b.page, b.number, b.scroll, b.density));
+        self.focus == other.focus && self.scale == other.scale && self.top == other.top && below(self) == below(other) && self.parts == other.parts
+    }
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    on: bool,
+    /// The page that has been told.
+    told: Option<PageId>,
+    /// What it has said last, and how often it did.
+    tree: Option<(PageId, Arc<Tree>)>,
+    count: u64,
+    last: Option<Reading>,
+    /// `last` is not taken yet.
+    is_new: bool,
+    /// Not before this.
+    next: Option<Instant>,
+    /// It has to be looked at again then.
+    due: bool,
+}
+
+fn within(r: Rect) -> [f32; 4] {
+    [r.x, r.y, r.width, r.height]
+}
+
+/// Collects the parts of the window.
+#[derive(Default)]
+struct Parts(Vec<Node>);
+
+impl Parts {
+    /// Adds a part to another one, and returns its place for those in it.
+    fn add(&mut self, parent: u32, id: u64, role: Role, name: &str, area: Rect) -> u32 {
+        let name = match name.char_indices().nth(LETTERS) {
+            Some((end, _)) => &name[..end],
+            None => name,
+        };
+        self.0.push(Node { id: id as u32, parent, role, name: name.to_owned(), area: within(area), ..Node::default() });
+        self.0.len() as u32 - 1
+    }
+
+    fn set(&mut self, on: bool, bits: u32) {
+        if let Some(n) = self.0.last_mut().filter(|_| on) {
+            n.states |= bits;
+        }
+    }
+
+    fn say(&mut self, value: &str) {
+        if let Some(n) = self.0.last_mut() {
+            n.value = value.chars().take(LETTERS).collect();
+        }
+    }
+
+    fn button(&mut self, parent: u32, id: u64, name: &str, area: Rect, usable: bool) {
+        self.add(parent, id, Role::Button, name, area);
+        self.set(true, if usable { state::PRESSABLE } else { state::DISABLED });
+    }
+}
+
+impl Browser {
+    /// Somebody reads the window, or nobody does any more.
+    pub fn read_aloud(&mut self, on: bool) {
+        if self.access.on == on {
+            return;
+        }
+        let told = self.access.told;
+        // It is looked at with the next update, which is at once.
+        self.access = State { on, next: on.then(Instant::now), due: on, ..State::default() };
+        if let Some(s) = self.tabs.iter().filter_map(|t| t.shown.as_ref()).find(|s| !on && Some(s.page.id) == told) {
+            s.page.send(Command::Access(false));
+        }
+    }
+
+    /// The window as it is now, if that is another reading than the last one that was taken.
+    pub fn take_reading(&mut self) -> Option<Reading> {
+        std::mem::take(&mut self.access.is_new).then(|| self.access.last.clone()).flatten()
+    }
+
+    /// The last reading.
+    pub fn reading(&self) -> Option<&Reading> {
+        self.access.last.as_ref()
+    }
+
+    /// The page in front has said what is in it.
+    pub(super) fn heed_tree(&mut self, page: PageId, tree: Arc<Tree>) {
+        if self.access.told == Some(page) {
+            self.access.count += 1;
+            self.access.tree = Some((page, tree));
+        }
+    }
+
+    /// When the window is to be looked at again.
+    pub(super) fn reading_at(&self) -> Option<Instant> {
+        self.access.next.filter(|_| self.access.due)
+    }
+
+    /// Looks whether something is different, if somebody wants to know.
+    pub(super) fn tend_reading(&mut self, now: Instant) {
+        if !self.access.on {
+            return;
+        }
+        let front = self.shown().map(|s| s.page.id);
+        if front != self.access.told {
+            self.access.told = front;
+            self.access.tree = None;
+            if let Some(s) = self.shown() {
+                s.page.send(Command::Access(true));
+            }
+        }
+        if self.access.next.is_some_and(|t| now < t) {
+            self.access.due = true;
+            return;
+        }
+        (self.access.due, self.access.next) = (false, Some(now + GAP));
+        let reading = self.read_window();
+        if self.access.last.as_ref() != Some(&reading) {
+            (self.access.last, self.access.is_new) = (Some(reading), true);
+        }
+    }
+
+    /// The list in front of all else.
+    fn open_list(&self) -> Option<List> {
+        if self.has_menu() {
+            return Some(List::Menu);
+        }
+        if self.suggestion_rows().is_some() {
+            return Some(List::Suggestions);
+        }
+        if self.listing {
+            return Some(List::Downloads);
+        }
+        if self.popup_rect().is_some() {
+            return Some(List::Popup);
+        }
+        self.password_offer().map(|_| List::Logins)
+    }
+
+    fn read_window(&self) -> Reading {
+        let (w, h) = (self.size.0 as f32 / self.scale, self.size.1 as f32 / self.scale);
+        let mut p = Parts::default();
+        p.add(0, WINDOW, Role::Group, "Leanium", Rect::new(0.0, 0.0, w, h));
+        let mut focus = match self.fullscreen() {
+            Some(_) => {
+                p.button(0, FULL, "Leave full screen", Rect::new(0.0, 0.0, w, ui::HEIGHT), true);
+                None
+            }
+            None => self.read_bars(&mut p, w),
+        };
+        if self.tab().is_some_and(super::Tab::waits) {
+            let guilty = self.tab().is_some_and(|t| t.wake == Wake::Guilty);
+            let note = match (guilty, self.address().is_empty()) {
+                (true, false) => ENDED,
+                (false, false) => ASKS,
+                (true, true) => ENDED_LOST,
+                (false, true) => LOST,
+            };
+            p.button(0, NOTE, note, Rect::new(0.0, ui::HEIGHT, w, (h - ui::HEIGHT).max(0.0)), true);
+        }
+        if let Some(at) = self.read_dialog(&mut p) {
+            focus = focus.or(Some(at));
+        }
+        if let Some(at) = self.open_list().and_then(|list| self.read_list(&mut p, list, w)) {
+            focus = Some(at);
+        }
+        let page = self.shown().and_then(|s| {
+            let (page, tree) = self.access.tree.as_ref().filter(|t| t.0 == s.page.id && !t.1.nodes.is_empty())?;
+            Some(Below { page: *page, number: self.access.count, tree: tree.clone(), scroll: s.scroll.offset(), density: zoom::density(s) })
+        });
+        let in_page = page.as_ref().and_then(|b| b.tree.focus.or(b.tree.nodes.first().map(|n| n.id)));
+        let focus = focus.or(in_page.map(|id| PAGE | u64::from(id))).unwrap_or(WINDOW);
+        Reading { parts: p.0, page, focus, scale: self.scale, top: self.toolbar_px() as f32 }
+    }
+
+    /// The tabs and the bar below them. Returns what of it has the keyboard.
+    fn read_bars(&self, p: &mut Parts, w: f32) -> Option<u64> {
+        let downloads = !self.downloads.is_empty();
+        let count = self.tabs.len();
+        let place = |zone| ui::place_of(zone, w, count, downloads);
+        let strip = p.add(0, STRIP, Role::TabList, "Tabs", Rect::new(0.0, 0.0, w, ui::HEIGHT - 40.0));
+        for (i, t) in self.tabs.iter().enumerate().take(MOST) {
+            let (title, id) = (t.title(), TABS + 2 * i as u64);
+            let title = if title.is_empty() { "New Tab" } else { title.as_str() };
+            p.add(strip, id, Role::Tab, title, place(Zone::Tab(i)));
+            p.set(true, state::PRESSABLE | state::SELECTABLE);
+            p.set(i == self.active, state::SELECTED);
+            p.button(strip, id + 1, &format!("Close {title}"), place(Zone::CloseTab(i)), true);
+        }
+        p.button(strip, NEW_TAB, "New Tab", place(Zone::NewTab), true);
+        let history = self.tab().map(|t| (t.history.position(), &t.history));
+        let can = |d| history.is_some_and(|(at, h)| h.offset(at, d).is_some());
+        let bar = p.add(0, BAR, Role::ToolBar, "", Rect::new(0.0, ui::HEIGHT - 40.0, w, 40.0));
+        p.button(bar, BACK, "Back", place(Zone::Back), can(-1));
+        p.button(bar, FORWARD, "Forward", place(Zone::Forward), can(1));
+        p.button(bar, RELOAD, if self.loading() { "Stop" } else { "Reload" }, place(Zone::Reload), true);
+        let field = place(Zone::UrlBar);
+        let width = w - if downloads { ui::BUTTON } else { 0.0 };
+        let mut focus = None;
+        match &self.find {
+            Some(f) => {
+                p.add(bar, ADDRESS, Role::SearchField, "Find in page", field);
+                p.set(true, state::FOCUSABLE | state::PRESSABLE);
+                p.say(f.edit.text());
+                focus = f.focused.then_some(ADDRESS);
+                p.add(bar, STANDING, Role::Status, "", field);
+                p.0.last_mut().into_iter().for_each(|n| n.live = Live::Polite);
+                let says = ui::standing(&ui::FindState { edit: &f.edit, focused: f.focused, found: f.found });
+                p.say(&says);
+                p.button(bar, END_FIND, "End search", Rect::new(field.right() - 28.0, field.y, 28.0, field.height), true);
+            }
+            None => {
+                p.add(bar, ADDRESS, Role::TextField, "Address and search", field);
+                p.set(true, state::FOCUSABLE | state::PRESSABLE);
+                p.say(self.edit.text());
+                focus = focus.or(self.focused.then_some(ADDRESS));
+            }
+        }
+        if let Some(asks) = self.question_state() {
+            let from = ui::question_x(width).min(field.right());
+            let area = Rect::new(from, field.y, field.right() - from, field.height);
+            let answer = |from: f32, to: f32| Rect::new(from, field.y + 4.0, to - from, 22.0);
+            match asks {
+                ui::Asks::Password(q) => {
+                    let what = if q.update { "Update" } else { "Save" };
+                    let group = p.add(bar, QUESTION, Role::Alert, &format!("{what} the password of {} for {}?", q.name, q.origin), area);
+                    for (i, (_, label, from, to)) in ui::answers(width, q.update).into_iter().enumerate() {
+                        p.button(group, ANSWERS + i as u64, label, answer(from, to), true);
+                    }
+                }
+                ui::Asks::Permission(q) => {
+                    let group = p.add(bar, QUESTION, Role::Alert, &format!("{}{}", q.origin, q.wants), area);
+                    for (i, (_, label, from, to)) in ui::wish_answers(width).into_iter().enumerate() {
+                        p.button(group, ANSWERS + i as u64, label, answer(from, to), true);
+                    }
+                }
+            }
+        }
+        if downloads {
+            p.button(bar, DOWNLOADS, "Downloads", place(Zone::Downloads), true);
+            p.set(true, state::EXPANDABLE);
+            p.set(self.listing, state::EXPANDED);
+        }
+        focus
+    }
+
+    /// What a script asks. Returns what of it has the keyboard.
+    fn read_dialog(&self, p: &mut Parts) -> Option<u64> {
+        let d = self.dialog_parts()?;
+        let dialog = p.add(0, DIALOG, Role::AlertDialog, &format!("{} says", d.origin), d.all);
+        p.set(true, state::MODAL);
+        p.add(dialog, MESSAGE, Role::Text, d.message, d.all);
+        if let Some((area, text)) = d.field {
+            p.add(dialog, FIELD, Role::TextField, "Answer", area);
+            p.set(true, state::FOCUSABLE);
+            p.say(text);
+        }
+        if let Some((area, on)) = d.stop {
+            p.add(dialog, STOP, Role::CheckBox, "Stop this page from opening dialogs", area);
+            p.set(true, state::CHECKABLE | state::PRESSABLE);
+            p.set(on, state::CHECKED);
+        }
+        if let Some(area) = d.cancel {
+            p.button(dialog, CANCEL, "Cancel", area, true);
+        }
+        p.button(dialog, OK, "OK", d.ok, true);
+        Some(if d.field.is_some() { FIELD } else { OK })
+    }
+
+    /// Where a list is, its entries with whether each can be chosen, the marked one, and the
+    /// first in sight.
+    #[allow(clippy::type_complexity)]
+    fn list_rows(&self, list: List, w: f32) -> Option<(Rect, Vec<(String, bool)>, Option<usize>, usize)> {
+        Some(match list {
+            List::Menu => {
+                let (area, marked) = self.menu_place()?;
+                (area, self.menu()?, marked, 0)
+            }
+            List::Popup => {
+                let s = self.shown()?;
+                let options = s.live.popup.as_ref()?.options.iter().take(MOST).cloned().collect();
+                (self.popup_rect()?.0, options, Some(s.live.marked.0), s.live.marked.1)
+            }
+            List::Suggestions => {
+                let (rows, marked) = self.suggestion_rows()?;
+                let height = rows.len() as f32 * ui::ROW;
+                (Rect::new(ui::URL_X, ui::HEIGHT, (w - 8.0 - ui::URL_X).max(0.0), height), rows.into_iter().map(|r| (r, true)).collect(), marked, 0)
+            }
+            List::Logins => {
+                let (names, place) = self.password_offer()?;
+                let (top, marked) = self.offer_marked();
+                // Its first line only says what this is.
+                let area = Rect::new(place.x, place.y + ui::ROW, place.width, (place.height - ui::ROW).max(0.0));
+                (area, names.into_iter().take(MOST).map(|n| (n.to_owned(), true)).collect(), marked, top)
+            }
+            List::Downloads => return None,
+        })
+    }
+
+    /// Returns what of the list is marked, if the keyboard is there.
+    fn read_list(&self, p: &mut Parts, list: List, w: f32) -> Option<u64> {
+        if list == List::Downloads {
+            self.read_downloads(p);
+            return None;
+        }
+        let (area, rows, marked, top) = self.list_rows(list, w)?;
+        let (role, entry, name) = match list {
+            List::Menu => (Role::Menu, Role::MenuItem, "Context menu"),
+            List::Popup => (Role::ListBox, Role::Option, "Options"),
+            List::Suggestions => (Role::ListBox, Role::Option, "Suggestions"),
+            _ => (Role::ListBox, Role::Option, "Saved passwords"),
+        };
+        let group = p.add(0, LIST, role, name, area);
+        for (i, (label, usable)) in rows.iter().enumerate() {
+            let y = area.y + (i as f32 - top as f32) * ui::ROW;
+            p.add(group, ROWS + i as u64, entry, label, Rect::new(area.x, y, area.width, ui::ROW));
+            // What is out of sight cannot be clicked; the entries of a page's list are chosen
+            // in another way.
+            let seen = list == List::Popup || i >= top && y + ui::ROW <= area.y + area.height + 1.0;
+            p.set(*usable && seen, state::PRESSABLE);
+            p.set(!*usable, state::DISABLED);
+            p.set(entry == Role::Option, state::SELECTABLE);
+            p.set(entry == Role::Option && marked == Some(i), state::SELECTED);
+        }
+        let marked = marked.filter(|m| *m < rows.len()).map(|m| ROWS + m as u64);
+        // The keyboard stays in the field that such a list is for, until it has come to an entry.
+        marked.or((list == List::Menu).then_some(LIST))
+    }
+
+    fn read_downloads(&self, p: &mut Parts) {
+        let Some((x, y)) = self.list_at() else { return };
+        let rows = self.downloads.rows();
+        let (width, height) = ui::list_size(rows.len());
+        let list = p.add(0, LIST, Role::List, "Downloads", Rect::new(x, y, width, height));
+        let seen = rows.len().min(ui::LISTED);
+        for (i, r) in rows.iter().enumerate().take(seen) {
+            let area = Rect::new(x, y + i as f32 * ui::LIST_ROW, width, ui::LIST_ROW);
+            let row = p.add(list, ROWS + i as u64, Role::ListItem, &format!("{}, {}", r.name, r.state), area);
+            for (k, act) in r.acts.iter().enumerate().take(8) {
+                let b = ui::act_rect(i, k, r.acts.len());
+                let area = Rect::new(x + b.x, y + b.y, b.width, b.height);
+                p.button(row, ACTS + 8 * i as u64 + k as u64, &format!("{} {}", act.label(), r.name), area, true);
+            }
+        }
+        p.button(list, FOLDER, "Open folder", Rect::new(x, y + seen as f32 * ui::LIST_ROW, 120.0, 32.0), true);
+    }
+
+    /// Somebody who reads the window does something with a part of it. Returns false if that
+    /// has closed the last tab.
+    pub fn reader_wants(&mut self, id: u64, touch: Touch, now: Instant) -> bool {
+        if !self.access.on {
+            return true;
+        }
+        self.access.due = true;
+        self.access.next.get_or_insert(now);
+        if let Some(number) = id.checked_sub(PAGE).and_then(|n| u32::try_from(n).ok()) {
+            self.touch_page(number, touch, now);
+            return true;
+        }
+        if touch != Touch::Press && !(touch == Touch::Focus && id == ADDRESS) {
+            return true;
+        }
+        // Of the window as it is now, not as it was told.
+        let mut parts = self.read_window().parts;
+        let Some(at) = parts.iter().position(|n| u64::from(n.id) == id && n.is(state::PRESSABLE)) else { return true };
+        let area = parts.swap_remove(at).area;
+        if (TABS..PAGE).contains(&id) {
+            let tab = ((id - TABS) / 2) as usize;
+            self.close_menu();
+            if std::mem::take(&mut self.focused) {
+                self.sync_address();
+            }
+            if (id - TABS) % 2 == 1 {
+                return self.close_tab(tab, now);
+            }
+            self.select_tab(tab, now);
+            return true;
+        }
+        if id >= ROWS && self.open_list() == Some(List::Popup) {
+            self.choose(Some((id - ROWS) as usize));
+            return true;
+        }
+        if id == ADDRESS && self.find.is_none() {
+            if !self.focused {
+                self.close_menu();
+                self.focus_address();
+            }
+            return true;
+        }
+        let before = std::mem::replace(&mut self.pointer, (area[0] + area[2] / 2.0, area[1] + area[3] / 2.0));
+        let open = self.pointer_pressed(Mods::default(), now);
+        self.pointer_released(false, now);
+        self.pointer = before;
+        open
+    }
+
+    fn touch_page(&mut self, number: u32, touch: Touch, now: Instant) {
+        let front = self.shown().map(|s| s.page.id);
+        if front.is_none() || front != self.access.told || self.asked().is_some() {
+            return;
+        }
+        if touch != Touch::Show {
+            self.close_menu();
+            self.choose(None);
+            if let Some(f) = &mut self.find {
+                self.toolbar_dirty |= std::mem::take(&mut f.focused);
+            }
+            if std::mem::take(&mut self.focused) {
+                self.sync_address();
+            }
+        }
+        match touch {
+            Touch::Press => self.touch(now),
+            _ => self.act(now),
+        }
+        if let Some(s) = self.shown_mut() {
+            let sent = s.page.send(Command::Touch(number, touch));
+            if touch == Touch::Press {
+                s.acting = sent;
+            }
+        }
+    }
+}
+
+impl Reading {
+    /// The number, what it is, what it is called and what is in it, of all parts: first
+    /// those of the window.
+    pub fn all(&self) -> impl Iterator<Item = (u64, &Node)> {
+        let page = self.page.iter().flat_map(|b| &b.tree.nodes).map(|n| (PAGE | u64::from(n.id), n));
+        self.parts.iter().map(|n| (u64::from(n.id), n)).chain(page)
+    }
+
+    /// The first part with this role, as [`Role`] has its name, and a name or value that
+    /// contains `text`.
+    pub fn find(&self, role: &str, text: &str) -> Option<(u64, &Node)> {
+        let fits = |n: &Node| (role == "*" || format!("{:?}", n.role).eq_ignore_ascii_case(role)) && (n.name.contains(text) || n.value.contains(text));
+        self.all().find(|(_, n)| fits(n))
+    }
+
+    /// The one with the keyboard.
+    pub fn focused(&self) -> Option<(u64, &Node)> {
+        self.all().find(|(id, _)| *id == self.focus)
+    }
+}
+
+/// How `accesskit` has it.
+#[cfg(target_os = "macos")]
+mod for_system {
+    use lean_ipc::access::{self, state, Role as Own, Touch};
+    use lean_sys::accesskit::{
+        Action, ActionRequest, AriaCurrent, HasPopup, Invalid, Live, Node, NodeId, Rect, Role, Toggled, TreeId, TreeInfo, TreeUpdate,
+    };
+
+    use super::{Reading, PAGE, WINDOW};
+
+    fn role(own: Own) -> Role {
+        match own {
+            Own::Group | Own::Definition => Role::Group,
+            Own::Text => Role::Label,
+            Own::Page => Role::RootWebArea,
+            Own::Heading => Role::Heading,
+            Own::Link => Role::Link,
+            Own::Button => Role::Button,
+            Own::CheckBox => Role::CheckBox,
+            Own::Switch => Role::Switch,
+            Own::Radio => Role::RadioButton,
+            Own::RadioGroup => Role::RadioGroup,
+            Own::TextField => Role::TextInput,
+            Own::PasswordField => Role::PasswordInput,
+            Own::SearchField => Role::SearchInput,
+            Own::TextArea => Role::MultilineTextInput,
+            Own::SpinButton => Role::SpinButton,
+            Own::Slider => Role::Slider,
+            Own::ComboBox => Role::ComboBox,
+            Own::EditableComboBox => Role::EditableComboBox,
+            Own::ListBox => Role::ListBox,
+            Own::Option => Role::ListBoxOption,
+            Own::List => Role::List,
+            Own::ListItem => Role::ListItem,
+            Own::DescriptionList => Role::DescriptionList,
+            Own::Term => Role::Term,
+            Own::Table => Role::Table,
+            Own::Grid => Role::Grid,
+            Own::Row => Role::Row,
+            Own::Cell => Role::Cell,
+            Own::ColumnHeader => Role::ColumnHeader,
+            Own::RowHeader => Role::RowHeader,
+            Own::Caption => Role::Caption,
+            Own::Image => Role::Image,
+            Own::Figure => Role::Figure,
+            Own::Canvas => Role::Canvas,
+            Own::Main => Role::Main,
+            Own::Navigation => Role::Navigation,
+            Own::Banner => Role::Banner,
+            Own::ContentInfo => Role::ContentInfo,
+            Own::Complementary => Role::Complementary,
+            Own::Region => Role::Region,
+            Own::Search => Role::Search,
+            Own::Form => Role::Form,
+            Own::Article => Role::Article,
+            Own::Paragraph => Role::Paragraph,
+            Own::Quote => Role::Blockquote,
+            Own::Code => Role::Code,
+            Own::Math => Role::Math,
+            Own::Dialog => Role::Dialog,
+            Own::AlertDialog => Role::AlertDialog,
+            Own::Alert => Role::Alert,
+            Own::Status => Role::Status,
+            Own::Log => Role::Log,
+            Own::Timer => Role::Timer,
+            Own::Note => Role::Note,
+            Own::Tooltip => Role::Tooltip,
+            Own::Menu => Role::Menu,
+            Own::MenuBar => Role::MenuBar,
+            Own::MenuItem => Role::MenuItem,
+            Own::MenuItemCheckBox => Role::MenuItemCheckBox,
+            Own::MenuItemRadio => Role::MenuItemRadio,
+            Own::TabList => Role::TabList,
+            Own::Tab => Role::Tab,
+            Own::TabPanel => Role::TabPanel,
+            Own::ToolBar => Role::Toolbar,
+            Own::Tree => Role::Tree,
+            Own::TreeItem => Role::TreeItem,
+            Own::Progress => Role::ProgressIndicator,
+            Own::Meter => Role::Meter,
+            Own::ScrollBar => Role::ScrollBar,
+            Own::Separator => Role::Splitter,
+            Own::Disclosure => Role::DisclosureTriangle,
+            Own::Video => Role::Video,
+            Own::Audio => Role::Audio,
+            Own::Frame => Role::Iframe,
+            Own::Document => Role::Document,
+            Own::Application => Role::Application,
+        }
+    }
+
+    /// `area` in device pixels of the window.
+    fn node(own: &access::Node, area: [f32; 4], children: Vec<NodeId>) -> Node {
+        let mut n = Node::new(role(own.role));
+        let is = |bits| own.is(bits);
+        // Text is what is in it, not what it is called.
+        if own.role == Own::Text {
+            n.set_value(own.name.as_str());
+        } else if !own.name.is_empty() {
+            n.set_label(own.name.as_str());
+        }
+        if own.role == Own::Status && own.name.is_empty() && children.is_empty() {
+            n.set_label(own.value.as_str());
+        } else if !own.value.is_empty() {
+            n.set_value(own.value.as_str());
+        }
+        if !own.hint.is_empty() {
+            n.set_description(own.hint.as_str());
+        }
+        if !children.is_empty() {
+            n.set_children(children);
+        }
+        let [x, y, w, h] = area.map(f64::from);
+        n.set_bounds(Rect { x0: x, y0: y, x1: x + w.max(0.0), y1: y + h.max(0.0) });
+        if let Some([now, least, most]) = own.range {
+            n.set_numeric_value(f64::from(now));
+            n.set_min_numeric_value(f64::from(least));
+            n.set_max_numeric_value(f64::from(most));
+        }
+        if own.level > 0 {
+            // It begins with 0 there.
+            n.set_level(usize::from(own.level) - 1);
+        }
+        match own.live {
+            access::Live::Off => {}
+            access::Live::Polite => n.set_live(Live::Polite),
+            access::Live::Assertive => n.set_live(Live::Assertive),
+        }
+        if is(state::CHECKABLE) {
+            n.set_toggled(if is(state::MIXED) { Toggled::Mixed } else { is(state::CHECKED).into() });
+        }
+        if is(state::SELECTABLE) {
+            n.set_selected(is(state::SELECTED));
+        }
+        if is(state::EXPANDABLE) {
+            n.set_expanded(is(state::EXPANDED));
+        }
+        if is(state::INVALID) {
+            n.set_invalid(Invalid::True);
+        }
+        if is(state::POPUP) {
+            n.set_has_popup(HasPopup::Menu);
+        }
+        if is(state::CURRENT) {
+            n.set_aria_current(AriaCurrent::True);
+        }
+        let flags: [(u32, fn(&mut Node)); 6] = [
+            (state::DISABLED, Node::set_disabled),
+            (state::REQUIRED, Node::set_required),
+            (state::READ_ONLY, Node::set_read_only),
+            (state::MODAL, Node::set_modal),
+            (state::BUSY, Node::set_busy),
+            (state::MULTIPLE, Node::set_multiselectable),
+        ];
+        for (bits, set) in flags {
+            if is(bits) {
+                set(&mut n);
+            }
+        }
+        if is(state::PRESSABLE) {
+            n.add_action(Action::Click);
+        }
+        if is(state::FOCUSABLE) {
+            n.add_action(Action::Focus);
+        }
+        n.add_action(Action::ScrollIntoView);
+        n
+    }
+
+    /// The numbers of what is in each node of a list like that of [`access::Tree`].
+    fn children(nodes: &[access::Node], base: u64) -> Vec<Vec<NodeId>> {
+        let mut all = vec![Vec::new(); nodes.len()];
+        for (i, n) in nodes.iter().enumerate().skip(1) {
+            if let Some(list) = all.get_mut(n.parent as usize).filter(|_| (n.parent as usize) < i) {
+                list.push(NodeId(base | u64::from(n.id)));
+            }
+        }
+        all
+    }
+
+    impl Reading {
+        /// All of it for the system.
+        pub fn update(&self) -> TreeUpdate {
+            let mut out: Vec<(NodeId, Node)> = Vec::new();
+            let mut lists = children(&self.parts, 0);
+            if let (Some(root), Some(list)) = (self.page.as_ref().and_then(|b| b.tree.nodes.first()), lists.first_mut()) {
+                list.push(NodeId(PAGE | u64::from(root.id)));
+            }
+            for (i, (own, list)) in self.parts.iter().zip(lists).enumerate() {
+                let mut n = node(own, own.area.map(|v| v * self.scale), list);
+                if i == 0 {
+                    n.set_role(Role::Window);
+                }
+                out.push((NodeId(u64::from(own.id)), n));
+            }
+            if let Some(b) = &self.page {
+                let nodes = &b.tree.nodes;
+                for (own, list) in nodes.iter().zip(children(nodes, PAGE)) {
+                    let (dx, dy) = if own.is(state::FIXED) { (0.0, 0.0) } else { b.scroll };
+                    let [x, y, w, h] = own.area;
+                    let area = [(x - dx) * b.density, (y - dy) * b.density + self.top, w * b.density, h * b.density];
+                    out.push((NodeId(PAGE | u64::from(own.id)), node(own, area, list)));
+                }
+            }
+            // It has to be one of them, and each has to be there once: `accesskit` ends the
+            // program otherwise. Trees of pages are checked for that where they arrive.
+            let focus = if out.iter().any(|n| n.0 .0 == self.focus) { self.focus } else { WINDOW };
+            TreeUpdate { nodes: out, tree: Some(TreeInfo::new(NodeId(WINDOW))), tree_id: TreeId::ROOT, focus: NodeId(focus) }
+        }
+    }
+
+    /// What of a part somebody wants, if it is something that the window knows.
+    pub fn wanted(request: &ActionRequest) -> Option<(u64, Touch)> {
+        let touch = match request.action {
+            Action::Click => Touch::Press,
+            Action::Focus => Touch::Focus,
+            Action::ScrollIntoView => Touch::Show,
+            _ => return None,
+        };
+        (request.target_tree == TreeId::ROOT).then_some((request.target_node.0, touch))
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use for_system::wanted;

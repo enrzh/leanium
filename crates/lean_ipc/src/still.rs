@@ -18,6 +18,7 @@
 //!            <------------------------   Laid ..., Done about that number
 //! ```
 
+use crate::access::Tree;
 use crate::act::{Act, Tell};
 use crate::devices::{DecoderAct, DecoderNews, SpeakerAct, SpeakerNews};
 use crate::far_frame::Word;
@@ -33,7 +34,7 @@ use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 22;
+pub const BUILD: u64 = 23;
 /// Longest piece of a document.
 pub const MAX_DATA: usize = 64 << 10;
 /// Longest document of a page, as long as one that is shown in the browser itself.
@@ -78,6 +79,7 @@ const TELL: u16 = FIRST_OWN + 34;
 const ASK: u16 = FIRST_OWN + 35;
 const WANT: u16 = FIRST_OWN + 36;
 const LINK: u16 = FIRST_OWN + 37;
+const ACCESS: u16 = FIRST_OWN + 44;
 const META: u16 = FIRST_OWN + 56;
 // Both ways the same.
 const FAR: u16 = FIRST_OWN + 57;
@@ -388,6 +390,8 @@ pub enum Up {
     Saved(Saved),
     /// The answer to [`Down::FindLink`], on the page in CSS px.
     Link(Option<Area>),
+    /// The accessibility tree, after [`Act::Access`]. In the slow lane.
+    Access(Tree),
 
     /// Of a WebSocket; `about` is a number of the page process.
     Socket(SocketAct),
@@ -417,6 +421,7 @@ impl Message for Up {
             Up::Favor(_) => FAVOR,
             Up::Saved(_) => SAVED,
             Up::Link(_) => LINK,
+            Up::Access(_) => ACCESS,
             Up::Socket(_) => SOCKET,
             Up::Decoder(_) => DECODER,
             Up::Decode(order) => order.kind(),
@@ -451,6 +456,7 @@ impl Message for Up {
             Up::Favor(favor) => favor.write(to),
             Up::Saved(saved) => saved.write(to),
             Up::Link(area) => to.option(area.as_ref(), area_out),
+            Up::Access(tree) => tree.write(to),
             Up::Socket(act) => act.write(to),
             Up::Decoder(act) => act.write(to),
             Up::Decode(order) => order.write(to),
@@ -473,6 +479,7 @@ impl Message for Up {
             // In the slow lane, all of it, so that it stays in order.
             SAVED => Some(Rule::bulk(Saved::MAX)),
             LINK => Some(Rule::urgent(17)),
+            ACCESS => Some(Rule::bulk(Tree::MAX)),
             SOCKET => Some(Rule::bulk(SocketAct::MAX)),
             DECODER => Some(Rule::bulk(DecoderAct::MAX)),
             SPEAKER => Some(Rule::bulk(SpeakerAct::MAX)),
@@ -506,6 +513,7 @@ impl Message for Up {
             FAVOR => Favor::read(from).map(Up::Favor),
             SAVED => Saved::read(from).map(Up::Saved),
             LINK => from.option(area_in).map(Up::Link),
+            ACCESS => Tree::read(from).map(Up::Access),
             SOCKET => SocketAct::read(from).map(Up::Socket),
             DECODER => DecoderAct::read(from).map(Up::Decoder),
             SPEAKER => SpeakerAct::read(from).map(Up::Speaker),

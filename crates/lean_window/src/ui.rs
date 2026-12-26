@@ -145,7 +145,7 @@ pub struct WishState {
 }
 
 /// The answers to that, from where to where they are.
-fn wish_answers(width: f32) -> [(bool, &'static str, f32, f32); 2] {
+pub(crate) fn wish_answers(width: f32) -> [(bool, &'static str, f32, f32); 2] {
     let end = width - 12.0;
     [(true, "Allow", end - 130.0, end - 68.0), (false, "Block", end - 62.0, end)]
 }
@@ -168,7 +168,7 @@ pub struct FindState<'a> {
 }
 
 /// What there is to say about a search.
-fn standing(f: &FindState) -> String {
+pub(crate) fn standing(f: &FindState) -> String {
     let more = if f.found.more { "+" } else { "" };
     match (f.found.at, f.found.count) {
         _ if f.edit.text().is_empty() => String::new(),
@@ -183,7 +183,7 @@ fn standing(f: &FindState) -> String {
 
 /// The answers to the question whether to save a password, from `width` to the left: what
 /// each does, its label, and where it begins and ends.
-fn answers(width: f32, update: bool) -> [(Answer, &'static str, f32, f32); 3] {
+pub(crate) fn answers(width: f32, update: bool) -> [(Answer, &'static str, f32, f32); 3] {
     let end = width - 12.0;
     let (never, wide) = if width - URL_X > 620.0 { ("Never for this site", 140.0) } else { ("Never", 60.0) };
     let (b, a) = (end - wide - 6.0, end - wide - 6.0 - 74.0 - 6.0);
@@ -243,15 +243,35 @@ pub fn zone_at(width: f32, tabs: usize, x: f32, y: f32) -> Option<Zone> {
     }
 }
 
+/// Where a part of the bars is, for those who do not see it. `width` is that of the window,
+/// and `downloads` whether the button for them is there.
+pub(crate) fn place_of(zone: Zone, width: f32, tabs: usize, downloads: bool) -> Rect {
+    let wide = tab_width(width, tabs);
+    let button = |i: f32| Rect::new(8.0 + i * BUTTON + 1.0, TABS + 5.0, 30.0, 30.0);
+    match zone {
+        Zone::Tab(i) => Rect::new(4.0 + i as f32 * wide, 5.0, wide, TABS - 5.0),
+        Zone::CloseTab(i) => Rect::new(4.0 + (i + 1) as f32 * wide - 24.0, 11.0, 18.0, 18.0),
+        Zone::NewTab => Rect::new(4.0 + tabs as f32 * wide + 3.0, 5.0, 26.0, 26.0),
+        Zone::Back => button(0.0),
+        Zone::Forward => button(1.0),
+        Zone::Reload => button(2.0),
+        Zone::UrlBar => {
+            let end = width - 8.0 - if downloads { BUTTON } else { 0.0 };
+            Rect::new(URL_X, TABS + 5.0, (end - URL_X).max(0.0), 30.0)
+        }
+        Zone::Downloads => Rect::new(width - 3.0 - BUTTON, TABS + 5.0, 30.0, 30.0),
+    }
+}
+
 /// Whether the button for the downloads is at a point.
 pub(crate) fn on_downloads(width: f32, x: f32, y: f32) -> bool {
     (TABS..HEIGHT).contains(&y) && (width - 4.0 - BUTTON..width - 4.0).contains(&x)
 }
 
 /// Entries of the list of downloads in sight.
-const LISTED: usize = 8;
+pub(crate) const LISTED: usize = 8;
 const LIST_WIDTH: f32 = 380.0;
-const LIST_ROW: f32 = 46.0;
+pub(crate) const LIST_ROW: f32 = 46.0;
 const LIST_BUTTON: f32 = 62.0;
 
 /// Something in the list of downloads that can be clicked.
@@ -266,7 +286,7 @@ pub(crate) fn list_size(rows: usize) -> (f32, f32) {
     (LIST_WIDTH, rows.min(LISTED) as f32 * LIST_ROW + 32.0)
 }
 
-fn act_rect(row: usize, act: usize, acts: usize) -> Rect {
+pub(crate) fn act_rect(row: usize, act: usize, acts: usize) -> Rect {
     Rect::new(LIST_WIDTH - 8.0 - (acts - act) as f32 * LIST_BUTTON, row as f32 * LIST_ROW + 10.0, LIST_BUTTON - 4.0, 26.0)
 }
 

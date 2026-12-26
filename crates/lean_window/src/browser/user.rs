@@ -269,21 +269,18 @@ impl Browser {
         true
     }
 
+    /// What is in the list, and the marked entry.
+    pub(super) fn suggestion_rows(&self) -> Option<(Vec<String>, Option<usize>)> {
+        let row = |(url, title): &(String, String)| {
+            let url: String = url.chars().take(200).collect();
+            if title.is_empty() { url } else { format!("{title}  \u{2013}  {url}") }
+        };
+        self.suggesting().then(|| (self.user.found.iter().map(row).collect(), self.user.at))
+    }
+
     /// The list, to be drawn above the page.
     pub(super) fn suggestions(&mut self) -> Option<Above> {
-        if !self.suggesting() {
-            return None;
-        }
-        let rows: Vec<(String, bool)> = self
-            .user
-            .found
-            .iter()
-            .map(|(url, title)| {
-                let url: String = url.chars().take(200).collect();
-                let text = if title.is_empty() { url } else { format!("{title}  \u{2013}  {url}") };
-                (text, true)
-            })
-            .collect();
+        let rows: Vec<(String, bool)> = self.suggestion_rows()?.0.into_iter().map(|r| (r, true)).collect();
         let marked = (self.user.at.unwrap_or(usize::MAX), 0);
         let (pixels, size) = self.toolbar.list(&rows, marked, rows.len(), self.list_width(), self.scale);
         let px = |v: f32| (v * self.scale).round() as i32;

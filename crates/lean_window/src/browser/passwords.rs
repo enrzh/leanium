@@ -450,6 +450,12 @@ impl Browser {
         self.passwords.offer.as_ref().map(|o| (o.rows.iter().map(|r| r.1.as_str()).collect(), o.place))
     }
 
+    /// The first entry of the list in sight, and the one that the keys have come to.
+    pub(super) fn offer_marked(&self) -> (usize, Option<usize>) {
+        let offer = self.passwords.offer.as_ref();
+        offer.map_or((0, None), |o| (o.top, o.marked.filter(|m| m.1).map(|m| m.0)))
+    }
+
     // ----- the settings -----
 
     /// Deletes all passwords and the sites that are never asked about. That is a choice of
