@@ -32,7 +32,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, SystemTime};
 
 use lean_js::{BroadcastGroup, Parcel, ServiceNote};
-use lean_net::{AddressSpace, Client, MemoryCookieJar, Profile};
+use lean_net::{AddressSpace, Client, Profile};
 use lean_style::Url;
 
 use crate::script_host::Bell;
@@ -197,33 +197,9 @@ struct Hub {
     turn: Condvar,
 }
 
-/// The hub of each open profile, which its cookie jar stands for.
-static OPEN: Mutex<Vec<(Weak<MemoryCookieJar>, Arc<Hub>)>> = Mutex::new(Vec::new());
-
-fn known_hub(profile: &Profile) -> Option<Arc<Hub>> {
-    let jar = Arc::downgrade(&profile.cookie_jar());
-    lock(&OPEN).iter().find(|(j, _)| j.ptr_eq(&jar)).map(|(_, hub)| hub.clone())
-}
-
+/// The hub of a profile. It ends with that, also if nobody opens a page after.
 fn hub(client: &Arc<Client>) -> Arc<Hub> {
-    let jar = Arc::downgrade(&client.profile().cookie_jar());
-    let mut old = Vec::new();
-    let hub = {
-        let mut all = lock(&OPEN);
-        let mut i = 0;
-        while i < all.len() {
-            if all[i].0.strong_count() == 0 { old.push(all.swap_remove(i)) } else { i += 1 }
-        }
-        match all.iter().find(|(j, _)| j.ptr_eq(&jar)) {
-            Some((_, hub)) => hub.clone(),
-            None => {
-                let new = Arc::<Hub>::default();
-                all.push((jar, new.clone()));
-                new
-            }
-        }
-    };
-    drop(old);
+    let hub = client.profile().companion(Hub::default);
     let mut state = lock(&hub.state);
     if state.net.strong_count() == 0 {
         state.net = Arc::downgrade(client);
@@ -456,7 +432,7 @@ pub(crate) fn welcome(client: &Arc<Client>, page: &PageSecurity, bare: bool) {
 /// Removes the workers of a site, in its own pages and as a third party, or all.
 /// What is kept of them goes with the databases, after this.
 pub(crate) fn clear(profile: &Profile, is_of: &dyn Fn(&str, &str) -> bool) {
-    let Some(hub) = known_hub(profile) else { return };
+    let Some(hub) = profile.known_companion::<Hub>() else { return };
     let state = &mut *lock(&hub.state);
     state.parts.retain(|place, _| !is_of(&place.origin, &place.site));
     for running in &state.running {
@@ -632,3 +608,6 @@ impl Hub {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
