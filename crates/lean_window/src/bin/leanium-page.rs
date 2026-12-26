@@ -19,7 +19,7 @@ use lean_ipc::control::{self, Control, FromBrowser, FromHelper, Role, Sent};
 use lean_ipc::far_frame::{Place, Word};
 use lean_ipc::favor::{Favor, Marks, Saved, MAX_SAVED};
 use lean_ipc::scene::{Head, News, Pixels, MAX_PIECE};
-use lean_ipc::still::{Down, Laid, Open, Up, Window, BUILD, MAX_DOCUMENT, MAX_HEIGHT, MAX_WIDTH};
+use lean_ipc::still::{Down, Laid, Open, Up, Window, BUILD, MAX_HEIGHT, MAX_WIDTH};
 use lean_ipc::want::{Got, Want};
 use lean_ipc::{Port, Receiver, SendError};
 use lean_layout::View;
@@ -235,7 +235,7 @@ fn serve() -> Result<(), String> {
         Err(_) => return Ok(()),
     };
     let length = open.length as usize;
-    if length > MAX_DOCUMENT {
+    if length > Whole::most_bytes(open.kind) {
         return Err("the document is too large".into());
     }
     let mut bytes = Vec::with_capacity(length);

@@ -74,7 +74,7 @@ use lean_ipc::favor::Favor;
 use lean_ipc::control::{greet_while, Control, FromBrowser, FromHelper, Role, Sent, Welcome, PROTOCOL};
 use lean_ipc::helper::Helper;
 use lean_ipc::scene::{News, Painting, Pixels};
-use lean_ipc::still::{Down, Laid, Open, Up, Window, BUILD, MAX_DATA, MAX_DOCUMENT};
+use lean_ipc::still::{Down, Laid, Open, Up, Window, BUILD, MAX_DATA};
 use lean_ipc::{Port, Receiver, SendError};
 use lean_paint::{FontContext, ImageStore, Sampling};
 
@@ -831,7 +831,8 @@ pub(super) fn show(
 ) -> Result<(), String> {
     let started = Instant::now();
     let judge = arrived.judge();
-    let mut whole = arrived.into_whole(MAX_DOCUMENT)?;
+    let most = arrived.most_bytes();
+    let mut whole = arrived.into_whole(most)?;
     if cancel.is_cancelled() {
         return Ok(());
     }
