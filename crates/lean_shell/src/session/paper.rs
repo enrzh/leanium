@@ -165,6 +165,10 @@ impl PageSession<'_> {
         });
     }
 
+    pub(super) fn is_choosing_paper(&self) -> bool {
+        self.texts(|t| t.dragging) == Some(true)
+    }
+
     /// The pointer is up again.
     pub(super) fn end_choosing(&mut self) {
         let ended = self.texts(|t| {

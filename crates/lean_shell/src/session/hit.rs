@@ -58,17 +58,28 @@ impl PageSession<'_> {
 
     /// The elements around `node`, itself included, that can be scrolled,
     /// innermost first.
-    fn scrollers(&self, node: NodeId) -> Vec<ScrollBox> {
+    pub(super) fn scrollers(&self, node: NodeId) -> Vec<ScrollBox> {
         let v = self.view.borrow();
         let Some(layout) = &v.layout else { return Vec::new() };
         let all = layout.scroll_boxes();
-        if all.is_empty() {
-            return Vec::new();
-        }
         self.engine.doc(|doc| {
-            let around = std::iter::once(node).chain(around(doc, node));
-            around.filter_map(|n| all.iter().find(|b| b.node == n).copied()).collect()
+            // Nothing is in a text area but its text.
+            let area = (doc.tag(node) == Some(a::TEXTAREA)).then(|| layout.area_box(node, &mut v.index.borrow_mut())).flatten();
+            if all.is_empty() {
+                return area.into_iter().collect();
+            }
+            let around = around(doc, node).filter_map(|n| all.iter().find(|b| b.node == n).copied());
+            let own = all.iter().find(|b| b.node == node).copied();
+            area.or(own).into_iter().chain(around).collect()
         })
+    }
+
+    /// Something that can be scrolled, a text area too.
+    pub(super) fn scroll_box_of(&self, node: NodeId) -> Option<ScrollBox> {
+        let v = self.view.borrow();
+        let layout = v.layout.as_ref()?;
+        let own = layout.scroll_boxes().into_iter().find(|b| b.node == node);
+        own.or_else(|| layout.area_box(node, &mut v.index.borrow_mut()))
     }
 
     /// Scrolls the innermost element around `node` that can move that way.
@@ -148,7 +159,7 @@ impl PageSession<'_> {
     }
 
     /// What is scrolled, in coordinates of the viewport.
-    fn scrolled_now(&self, node: Option<NodeId>) -> Option<Scrolled> {
+    pub(super) fn scrolled_now(&self, node: Option<NodeId>) -> Option<Scrolled> {
         let v = self.view.borrow();
         let (layout, styles) = (v.layout.as_ref()?, v.styles.as_ref()?);
         let bright = |n: NodeId| {
@@ -167,7 +178,7 @@ impl PageSession<'_> {
                 dark: root.and_then(bright).unwrap_or(false),
             });
         };
-        let b = layout.scroll_boxes().into_iter().find(|b| b.node == node)?;
+        let b = self.scroll_box_of(node)?;
         let ((dx, dy), fixed) = self.engine.doc(|d| connected(d, node).then(|| shift(d, styles, &v.scrolls, node)))?;
         let (sx, sy) = if fixed { (0.0, 0.0) } else { v.scroll };
         let (tx, ty) = v.stuck(node);
@@ -254,11 +265,7 @@ impl PageSession<'_> {
         match to {
             Some((None, (x, y))) => self.updates.push(Update::ScrollTo(x, y)),
             Some((Some(node), (x, y))) => {
-                let start = {
-                    let v = self.view.borrow();
-                    let all = v.layout.as_ref().map(|l| l.scroll_boxes()).unwrap_or_default();
-                    all.iter().find(|b| b.node == node).map_or(Point::new(0.0, 0.0), |b| b.start)
-                };
+                let start = self.scroll_box_of(node).map_or(Point::new(0.0, 0.0), |b| b.start);
                 self.scroll_inside(node, Point::new(x + start.x, y + start.y));
             }
             None => {}

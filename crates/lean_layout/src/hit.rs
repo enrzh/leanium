@@ -114,6 +114,8 @@ impl Probe {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FieldLine {
     pub baseline: f32,
+    /// How high the line is.
+    pub height: f32,
     /// Where characters begin, in bytes of the text and in px, and the end of the last.
     /// In the order of the text.
     pub edges: Vec<(usize, f32)>,
@@ -324,7 +326,8 @@ impl LayoutResult {
             if at == NONE {
                 break None;
             }
-            if let Some(s) = self.scroll_box(at).filter(|s| s.scroll_x || s.scroll_y) {
+            let own = self.scroll_box(at).or_else(|| self.area_of(at));
+            if let Some(s) = own.filter(|s| s.scroll_x || s.scroll_y) {
                 break Some(s.node);
             }
             at = t.b(at).parent;
@@ -706,7 +709,8 @@ impl LayoutResult {
 
     /// The text that a form control shows, and where the characters of its lines are, from
     /// the top left corner of the control, scrolled as it is. `None` if it shows none, or if lines go down.
-    /// Of the lines below the control there is only the first: a text can be long.
+    /// Of the lines above and below what is seen there are only the start and the end, and
+    /// how high they are: a text can be long.
     pub fn field_lines(&self, fonts: &FontContext, node: NodeId) -> Option<(&str, Vec<FieldLine>)> {
         let t = &self.tree;
         let own = |b: &BoxRec| {
@@ -718,25 +722,28 @@ impl LayoutResult {
         let (start, stop) = self.text_range(block.first).filter(|_| text.next == NONE)?;
         let ifc = t.ifcs.get(block.aux as usize)?;
         let id = t.boxes.iter().position(|b| own(b))? as u32;
-        let left = block.x - self.scroll_of(id).x;
+        let scroll = self.scroll_of(id);
+        let (left, top) = (block.x - scroll.x, block.y - scroll.y);
         let mut p = run(self, fonts, &View::of(Rect::new(0.0, 0.0, 0.0, 0.0)), None);
         let mut out = Vec::new();
         for l in t.lines.get(ifc.line_start as usize..ifc.line_end as usize)? {
             for f in t.frags_of(l).iter().filter(|f| f.kind == FragKind::Text && f.id == block.first) {
                 let from = (f.a as usize).checked_sub(start)?;
-                let edges = p.ordered_edges(f).into_iter();
-                let edges = edges.map(|(at, x)| (from + at, left + f.x + x)).collect();
-                out.push(FieldLine { baseline: block.y + f.y, edges });
-            }
-            if block.y + l.y > control.h {
-                break;
+                let edges = match top + l.y + l.h < 0.0 || top + l.y > control.h {
+                    true => vec![(from, left + f.x), (from + f.b as usize, left + f.x + f.w)],
+                    false => {
+                        let edges = p.ordered_edges(f).into_iter();
+                        edges.map(|(at, x)| (from + at, left + f.x + x)).collect()
+                    }
+                };
+                out.push(FieldLine { baseline: top + f.y, height: l.h, edges });
             }
         }
         Some((t.text.get(start..stop)?, out))
     }
 
     /// The text of a text box in `Tree::text`.
-    fn text_range(&self, id: u32) -> Option<(usize, usize)> {
+    pub(crate) fn text_range(&self, id: u32) -> Option<(usize, usize)> {
         let t = &self.tree;
         let block = t.frame_of(id);
         let ifc = t.ifcs.get(t.boxes.get(block as usize)?.aux as usize)?;

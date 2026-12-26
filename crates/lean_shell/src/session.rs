@@ -2087,6 +2087,7 @@ impl<'a> PageSession<'a> {
         add(self.again_at(now));
         add(self.search_at(now).filter(|_| self.visible));
         add(self.words_at());
+        add(self.pull_at());
         add(self.read_at());
         if self.visible && self.is_held(now) && self.is_outdated() {
             add(Some(self.pace.next));
@@ -2390,6 +2391,7 @@ impl<'a> PageSession<'a> {
             return self.freeze();
         }
         self.view.borrow_mut().end_frame();
+        self.pull(now);
         self.play(now);
         let mut arrived = false;
         let was_parsing = self.is_parsing();
