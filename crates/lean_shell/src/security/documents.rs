@@ -29,6 +29,7 @@ use lean_net::CancelHandle;
 use lean_style::Url;
 
 use super::csp::Policy;
+use super::fetch::StreamPart;
 use super::frame::Embedding;
 use super::fullscreen::Grant;
 use super::judge::Judge;
@@ -343,6 +344,16 @@ impl Documents {
             Some(frame) => self.frame(&judge, room, want, frame, None),
             None => judge.fetch(want),
         }
+    }
+
+    /// The same for what script of a document reads while it arrives, see
+    /// [`Judge::stream`].
+    pub fn stream(&self, want: Want, cancel: &CancelHandle, sink: &mut dyn FnMut(StreamPart) -> bool) -> Result<(), String> {
+        if want.frame.is_some() {
+            return Err("the document of a frame comes as a whole".into());
+        }
+        let judge = self.get(want.document).ok_or("a request of a document that is gone")?;
+        judge.stream(want, cancel, sink)
     }
 
     /// Whether a document from there may be in the process.

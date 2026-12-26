@@ -59,6 +59,7 @@ pub mod sealed;
 pub mod scroll;
 mod settings;
 pub mod stats;
+pub mod streams;
 pub mod threads;
 pub mod tiles;
 pub mod ui;

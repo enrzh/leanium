@@ -71,6 +71,12 @@ impl CancelHandle {
         }
     }
 
+    /// Has `then` called when this is cancelled, at once if it is already: for who waits for
+    /// something else than the network. Not after the fetch has ended.
+    pub fn on_cancel(&self, then: impl FnOnce() + Send + 'static) {
+        self.st.on_cancel(Box::new(then));
+    }
+
     /// Whether [`cancel`](Self::cancel) was called.
     pub fn is_cancelled(&self) -> bool {
         self.st.flag.load(Ordering::SeqCst)

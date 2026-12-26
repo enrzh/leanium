@@ -29,7 +29,7 @@ use crate::rest;
 use crate::scene::News;
 use crate::socket::{SocketAct, SocketNews};
 use crate::store::{Keep, Kept, Note, Query};
-use crate::want::{Got, Meta, Want, MAX_GOT, MAX_META, MAX_PIECE, MAX_REASON, MAX_WANT};
+use crate::want::{Flow, Got, Meta, Want, MAX_GOT, MAX_META, MAX_PIECE, MAX_REASON, MAX_WANT};
 use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
@@ -83,6 +83,9 @@ const META: u16 = FIRST_OWN + 56;
 // Both ways the same.
 const FAR: u16 = FIRST_OWN + 57;
 const FAR_BULK: u16 = FIRST_OWN + 58;
+// Of an answer that comes bit by bit.
+const DONE: u16 = FIRST_OWN + 59;
+const FLOW: u16 = FIRST_OWN + 59;
 const REST: u16 = FIRST_OWN + 60;
 // See `store`.
 const KEEP: u16 = FIRST_OWN + 61;
@@ -185,8 +188,10 @@ pub enum Down {
     Got(Got),
     /// The next bytes of its body.
     Piece(Vec<u8>),
-    /// It cannot be had.
+    /// It cannot be had, or a stream has broken off.
     Refused(String),
+    /// That was all of a stream.
+    Done,
     /// What the user has done about a [`Favor`]; `about` is its number.
     Deed(Deed),
     /// The answer to [`Favor::Read`], `None` if the file cannot be read.
@@ -229,6 +234,7 @@ impl Message for Down {
             Down::Got(_) => GOT,
             Down::Piece(_) => PIECE_OF,
             Down::Refused(_) => REFUSED,
+            Down::Done => DONE,
             Down::Deed(_) => DEED,
             Down::Bytes(_) => BYTES,
             Down::FindLink(_) => FIND_LINK,
@@ -269,7 +275,7 @@ impl Message for Down {
             Down::Data(bytes) => to.bytes(bytes),
             Down::Row(at) | Down::Pad(at) => to.u32(*at),
             Down::Resize(window) => window.write(to),
-            Down::Shown => {}
+            Down::Shown | Down::Done => {}
             Down::Act(act) => act.write(to),
             Down::Answer(reply) => reply.write(to),
             Down::Got(got) => got.write(to),
@@ -302,6 +308,7 @@ impl Message for Down {
             GOT => Some(Rule::bulk(MAX_GOT)),
             PIECE_OF => Some(Rule::bulk(MAX_PIECE + 4)),
             REFUSED => Some(Rule::bulk(MAX_REASON + 4)),
+            DONE => Some(Rule::bulk(0)),
             DEED => Some(Rule::urgent(Deed::MAX)),
             BYTES => Some(Rule::bulk(MAX_READ + 5)),
             FIND_LINK => Some(Rule::urgent(MAX_TEXT + 4)),
@@ -346,6 +353,7 @@ impl Message for Down {
             GOT => Got::read(from).map(Down::Got),
             PIECE_OF => from.bytes(MAX_PIECE, "body").map(|b| Down::Piece(b.to_vec())),
             REFUSED => text(from, MAX_REASON, "reason").map(Down::Refused),
+            DONE => Ok(Down::Done),
             DEED => Deed::read(from).map(Down::Deed),
             BYTES => from.option(|from| from.bytes(MAX_READ, "file").map(<[u8]>::to_vec)).map(Down::Bytes),
             FIND_LINK => text(from, MAX_TEXT, "link").map(Down::FindLink),
@@ -397,6 +405,8 @@ pub enum Up {
     Ask(Question),
     /// Something to load; `about` is a number of the page process.
     Want(Want),
+    /// Of a stream; `about` is the number of its `Want`.
+    Flow(Flow),
     /// A policy of the document with this number, see [`crate::frame_want`]. It is
     /// urgent, so it is there before what that wants after it.
     Meta(u32, Meta),
@@ -438,6 +448,7 @@ impl Message for Up {
             Up::Tell(_) => TELL,
             Up::Ask(_) => ASK,
             Up::Want(_) => WANT,
+            Up::Flow(_) => FLOW,
             Up::Meta(..) => META,
             Up::Favor(_) => FAVOR,
             Up::Saved(_) => SAVED,
@@ -471,6 +482,7 @@ impl Message for Up {
             Up::Tell(tell) => tell.write(to),
             Up::Ask(question) => question.write(to),
             Up::Want(want) => want.write(to),
+            Up::Flow(flow) => flow.write(to),
             Up::Meta(document, meta) => {
                 to.u32(*document);
                 meta.write(to);
@@ -497,6 +509,7 @@ impl Message for Up {
             TELL => Some(Rule::urgent(Tell::MAX)),
             ASK => Some(Rule::urgent(Question::MAX)),
             WANT => Some(Rule::bulk(MAX_WANT)),
+            FLOW => Some(Rule::bulk(Flow::MAX)),
             META => Some(Rule::urgent(MAX_META + 16)),
             FAVOR => Some(Rule::urgent(Favor::MAX)),
             // In the slow lane, all of it, so that it stays in order.
@@ -534,6 +547,7 @@ impl Message for Up {
             TELL => Tell::read(from).map(Up::Tell),
             ASK => Question::read(from).map(Up::Ask),
             WANT => Want::read(from).map(Up::Want),
+            FLOW => Flow::read(from).map(Up::Flow),
             META => Ok(Up::Meta(from.u32()?, Meta::read(from)?)),
             FAVOR => Favor::read(from).map(Up::Favor),
             SAVED => Saved::read(from).map(Up::Saved),

@@ -11,7 +11,7 @@ use lean_ipc::secret::{Secret, MAX_PASSWORD};
 use lean_ipc::socket::{SocketAct, SocketNews, MAX_PART};
 use lean_ipc::still::{Down, Laid, Open, Up, Window};
 use lean_ipc::store::{self, Change, Cookies, Keep, Kept, Note, Query};
-use lean_ipc::want::{Got, Meta, Want};
+use lean_ipc::want::{Flow, Got, Meta, Want};
 use lean_ipc::{frame, Frames, Message};
 
 fn there_and_back<M: Message + PartialEq + std::fmt::Debug + Clone>(message: M) {
@@ -46,6 +46,10 @@ fn messages_arrive_as_sent() {
     there_and_back(Up::Laid(Laid { content: (1600, 9000), background: 0xffffff, title: "t".into(), window, pads: vec![fixed(), sticky()] }));
     let headers = vec![("accept".to_owned(), "*/*".to_owned())];
     there_and_back(Up::Want(Want { url: "http://127.0.0.1/a".into(), headers: headers.clone(), body: vec![1], ..Want::default() }));
+    there_and_back(Up::Want(Want { url: "http://127.0.0.1/a".into(), stream: true, ..Want::default() }));
+    there_and_back(Up::Flow(Flow::Taken(u32::MAX)));
+    there_and_back(Up::Flow(Flow::Stop));
+    there_and_back(Down::Done);
     there_and_back(Up::Meta(0, Meta::Policy("img-src 'none'".into())));
     there_and_back(Up::Meta(7, Meta::Referrer("no-referrer".into())));
     there_and_back(Down::Got(Got { status: 200, headers, charset: Some("utf-8".into()), length: 1, ..Got::default() }));

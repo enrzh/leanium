@@ -71,7 +71,7 @@ use std::os::fd::AsFd;
 use std::path::Path;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::atomic::AtomicUsize;
-use lean_ipc::want::{Want, MAX_PIECE};
+use lean_ipc::want::{Want, MAX_PIECE, WINDOW};
 
 use lean_ipc::act::Tell;
 use lean_ipc::far_frame::Word;
@@ -85,12 +85,13 @@ use lean_paint::{FontContext, ImageStore, Sampling};
 
 use lean_shell::far::{Share, Taken};
 use lean_shell::session::{Key, Login, LoginField};
-use lean_shell::security::{Documents, Judge, WantsPermission};
+use lean_shell::security::{Documents, Judge, StreamPart, WantsPermission};
 use lean_shell::session::Mods;
 
 use inlet::{Backlog, Inlet, Outlet};
 use order::Order;
 
+use super::flows::Flows;
 use super::help::{Common, Help};
 use super::*;
 use crate::hand;
@@ -238,6 +239,8 @@ struct Process {
     /// What it may have of those, and the ones that wait.
     loading: Share,
     turns: Backlog<(u64, Want)>,
+    /// Answers that it gets while they arrive.
+    flows: Arc<Flows>,
     /// Of the page and all its frames.
     common: Common,
     /// What the page has asked the user for.
@@ -269,8 +272,8 @@ impl Process {
         greet_while(&port, &mut from, &welcome, GREETING, || !mailbox.lock().quit).map_err(told)?;
         let (to, queue) = inlet::pipe(QUEUE, QUEUED);
         let theirs = mailbox.clone();
-        let tells = port.clone();
-        let help = Help::new(documents.clone(), common.clone(), move |about, message| send(&tells, about, message).is_ok());
+        let (tells, flows) = (port.clone(), Arc::new(Flows::default()));
+        let help = Help::new(documents.clone(), common.clone(), flows.clone(), move |about, message| send(&tells, about, message).is_ok());
         let thread = std::thread::Builder::new().name("page-ipc".into()).stack_size(128 << 10);
         // What it starts works for this page.
         thread.spawn(lean_sys::same_job(move || read(from, to, theirs, help))).map_err(told)?;
@@ -289,6 +292,7 @@ impl Process {
             documents,
             loading: Share::new(REQUESTS),
             turns: Backlog::new(WAITING, WAITING_BYTES),
+            flows,
             common,
             desk: desk::Desk::default(),
         })
@@ -387,6 +391,7 @@ impl Process {
         if self.turns.push((size, (about, want))) {
             return Ok(());
         }
+        self.flows.end(about);
         self.send(about, Down::Refused("too many requests at once".into()))
     }
 
@@ -404,6 +409,9 @@ impl Process {
     /// Makes a request on a thread of its own, and sends what the page may have of the
     /// answer.
     fn fetch(&self, about: u64, want: Want, turn: Taken) -> Result<(), String> {
+        if want.stream {
+            return self.stream(about, want, turn);
+        }
         let (documents, port, mailbox) = (self.documents.clone(), self.port.clone(), self.mailbox.clone());
         let common = self.common.clone();
         let spawned = std::thread::Builder::new().name("page-fetch".into()).spawn(move || {
@@ -421,6 +429,47 @@ impl Process {
             drop(turn);
             mailbox.lock().news = true;
             mailbox.wake.notify_one();
+        });
+        spawned.map(drop).map_err(told)
+    }
+
+    /// The same for an answer that is sent on as it arrives, for as long as that takes.
+    fn stream(&self, about: u64, want: Want, turn: Taken) -> Result<(), String> {
+        let Some(flow) = self.flows.get(about) else { return self.send(about, Down::Refused("too many requests at once".into())) };
+        let (documents, port, mailbox) = (self.documents.clone(), self.port.clone(), self.mailbox.clone());
+        let (common, flows) = (self.common.clone(), self.flows.clone());
+        let spawned = std::thread::Builder::new().name("page-stream".into()).spawn(move || {
+            let ring = || {
+                mailbox.lock().news = true;
+                mailbox.wake.notify_one();
+            };
+            let (mut turn, mut place, mut large) = (Some(turn), None, false);
+            let done = documents.stream(want, &flow.cancel, &mut |part| match part {
+                StreamPart::Head(got) => {
+                    let sent = send(&port, about, Down::Got(got)).is_ok();
+                    // It may last. If there are many, others wait for it.
+                    place = common.flows();
+                    if place.is_some() {
+                        drop(turn.take());
+                        ring();
+                    }
+                    sent
+                }
+                StreamPart::Data(bytes) => {
+                    // One that had to be looked at as a whole is here until all of it is taken.
+                    let carried = if bytes.len() > WINDOW { common.carry(bytes.len()) } else { common.carry(0) };
+                    large |= carried.is_none();
+                    !large && bytes.chunks(MAX_PIECE).all(|piece| flow.wait_for(piece.len()) && send(&port, about, Down::Piece(piece.to_vec())).is_ok())
+                }
+            });
+            flows.end(about);
+            let _ = match done {
+                _ if large => send(&port, about, Down::Refused("too much is loaded at once".into())),
+                Ok(()) => send(&port, about, Down::Done),
+                Err(why) => send(&port, about, Down::Refused(why)),
+            };
+            drop((turn, place));
+            ring();
         });
         spawned.map(drop).map_err(told)
     }
@@ -696,7 +745,7 @@ impl Remote<'_> {
             Up::Picture(_) => return Err("a picture that nobody asked for".into()),
             // Answered where they arrive.
             Up::Ask(_) | Up::Want(_) | Up::Saved(_) | Up::Meta(..) => {}
-            Up::Socket(_) | Up::Decoder(_) | Up::Decode(_) | Up::Speaker(_) | Up::Keep(_) | Up::Query(_) => {}
+            Up::Socket(_) | Up::Decoder(_) | Up::Decode(_) | Up::Speaker(_) | Up::Keep(_) | Up::Query(_) | Up::Flow(_) => {}
             Up::Favor(favor) => {
                 if matches!(favor, Favor::Save { .. }) {
                     // The page has made these before, so the press is for one of them.

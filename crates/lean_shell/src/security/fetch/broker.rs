@@ -52,8 +52,30 @@ fn of<T: Copy>(all: &[T], code: u8) -> Result<T, String> {
 /// Asks the browser, and waits for what it says: the head and the body.
 type Ask = Box<dyn Fn(Want) -> Result<(Got, Vec<u8>), String> + Send + Sync>;
 
+/// The rest of an answer that comes bit by bit: waits for the next bytes, `None` after
+/// the last. If it is dropped before, no more is wanted.
+pub type Pieces = Box<dyn FnMut() -> Option<Result<Vec<u8>, String>> + Send>;
+
+/// The same, but it only waits for the head, and no longer than until the request is
+/// cancelled.
+type AskForStream = Box<dyn Fn(Want, &CancelHandle) -> Result<(Got, Pieces), String> + Send + Sync>;
+
 /// One process has one browser.
 static BROKER: OnceLock<Ask> = OnceLock::new();
+static STREAMS: OnceLock<AskForStream> = OnceLock::new();
+
+/// Longest that the head of a stream may take, and most bytes of it: more than script
+/// gets of one in any page.
+const STREAM_PATIENCE: Duration = Duration::from_secs(86_400);
+const MAX_STREAM: usize = 512 << 20;
+
+/// A part of an answer that comes bit by bit, as the page may have it.
+pub enum StreamPart<'a> {
+    /// The head.
+    Head(Got),
+    /// The next bytes.
+    Data(&'a [u8]),
+}
 
 impl Judge {
     /// For a process without a network: the requests of this document, and of
@@ -63,58 +85,25 @@ impl Judge {
         let _ = BROKER.set(Box::new(ask));
     }
 
+    /// The same for answers that script reads while they arrive.
+    pub fn stream_through(&self, ask: impl Fn(Want, &CancelHandle) -> Result<(Got, Pieces), String> + Send + Sync + 'static) {
+        let _ = STREAMS.set(Box::new(ask));
+    }
+
     /// In the browser: fetches what the page process of this document wants,
     /// and returns what it may have.
     pub fn fetch(&self, want: Want) -> Result<(Got, Vec<u8>), String> {
-        let url = Url::parse(&want.url).map_err(|e| e.to_string())?;
-        if !matches!(url.scheme(), "http" | "https") {
-            return Err("the URL is not allowed".into());
-        }
-        let destination = of(&DESTINATIONS, want.destination)?;
-        let mut request = SubresourceRequest::new(url, destination);
-        request.mode = of(&MODES, want.mode)?;
-        request.credentials = of(&CREDENTIALS, want.credentials)?;
-        // What only `fetch` and `XMLHttpRequest` can choose. Elements ask with
-        // `GET` and nothing else, or other sites would get with the user's
-        // cookies what no page can send them.
-        if destination == Destination::Connect {
-            request.method = want.method;
-            request.headers = want.headers;
-            request.body = want.body;
-        } else if destination == Destination::Media {
-            // A player asks for a file in parts, and for nothing else.
-            let part = want.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("range"));
-            request.headers = part.and_then(|(_, range)| one_range(range)).map(|r| ("Range".to_owned(), r)).into_iter().collect();
-        }
-        match destination {
-            Destination::Module | Destination::Font if request.mode == RequestMode::NoCors => request.mode = RequestMode::Cors,
-            Destination::Worker => request.mode = RequestMode::SameOrigin,
-            _ => {}
-        }
-        if destination == Destination::Style {
-            request.accept = "text/css,*/*;q=0.1";
-        }
-        request.integrity = want.integrity;
-        request.nonce = want.nonce;
-        request.parser_inserted = want.parser_inserted;
-        request.of_sheet = want.of_sheet;
-        request.referrer_policy = want.referrer_policy.checked_sub(1).and_then(|i| POLICIES.get(usize::from(i)).copied());
-        let options = FetchOptions {
-            redirect: of(&REDIRECTS, want.redirect)?,
-            cache: of(&CACHES, want.cache)?,
-            referrer: want.referrer,
-            ..FetchOptions::default()
-        };
         let timeout = Duration::from_millis(u64::from(want.timeout_ms)).min(PATIENCE);
         let max = (want.max_bytes as usize).min(MAX_BODY_BACK);
+        let (request, options) = understood(want)?;
+        let destination = request.destination;
         // The page hears of refusals in its own process, not here.
         let page = self.security.silent();
         let done = run(&self.client, &page, &request, timeout, max, None, Some(options))
             .map_err(|failure| failure.tell(&page, &request))?;
 
         let hidden = done.tainting == Tainting::Opaque;
-        let tainting = done.tainting;
-        let (redirected, exposed) = if hidden { (false, Vec::new()) } else { (done.redirected, done.exposed.clone()) };
+        let seen = Seen::of(&done);
         // What script is to read is cut here, not where script runs.
         let mut response = if destination == Destination::Connect { done.filtered() } else { done.into_internal() };
         response.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("set-cookie") && !k.eq_ignore_ascii_case("set-cookie2"));
@@ -124,20 +113,114 @@ impl Judge {
         if response.body.len() > max {
             return Err("the response is too large".into());
         }
+        Ok(seen.got(response))
+    }
+
+    /// The same for what script reads while it arrives. Every piece comes to `sink`; if
+    /// that returns `false`, or `cancel` is used, the request ends.
+    pub fn stream(&self, want: Want, cancel: &CancelHandle, sink: &mut dyn FnMut(StreamPart) -> bool) -> Result<(), String> {
+        let timeout = Duration::from_millis(u64::from(want.timeout_ms)).min(STREAM_PATIENCE);
+        let max = (want.max_bytes as usize).min(MAX_STREAM);
+        let (request, options) = understood(want)?;
+        // The others are looked at as a whole before a page process gets them.
+        if request.destination != Destination::Connect {
+            return Err("only script reads what is still arriving".into());
+        }
+        // This is kept here until all of it is there.
+        let max = if checks_integrity(&request) { max.min(MAX_BODY_BACK) } else { max };
+        let how = Carriage { cancel: cancel.clone(), patient: true, unhurried: false };
+        let page = self.security.silent();
+        let mut hidden = false;
+        let parts: &mut dyn FnMut(Part) -> bool = &mut |part: Part| match part {
+            Part::Head(done) => {
+                hidden = done.tainting == Tainting::Opaque;
+                let seen = Seen::of(&done);
+                let (got, first) = seen.got(done.filtered());
+                sink(StreamPart::Head(Got { length: 0, ..got })) && (first.is_empty() || sink(StreamPart::Data(&first)))
+            }
+            // The page hears only when it ends, as in one process.
+            Part::Data(_) if hidden => true,
+            Part::Data(bytes) => sink(StreamPart::Data(bytes)),
+        };
+        run(&self.client, &page, &request, timeout, max, Some((&how, parts)), Some(options))
+            .map(drop)
+            .map_err(|failure| failure.tell(&page, &request))
+    }
+}
+
+/// What a page may know of an answer besides that itself.
+struct Seen {
+    tainting: Tainting,
+    redirected: bool,
+    exposed: Vec<String>,
+}
+
+impl Seen {
+    fn of(done: &SubresourceResponse) -> Seen {
+        let hidden = done.tainting == Tainting::Opaque;
+        let (redirected, exposed) = if hidden { (false, Vec::new()) } else { (done.redirected, done.exposed.clone()) };
+        Seen { tainting: done.tainting, redirected, exposed }
+    }
+
+    fn got(self, response: Response) -> (Got, Vec<u8>) {
         let got = Got {
             status: response.status,
             headers: response.headers,
             final_url: response.final_url,
             mime: response.mime,
             charset: response.charset,
-            tainting: code(&TAINTINGS, &tainting),
-            redirected,
-            exposed,
+            tainting: code(&TAINTINGS, &self.tainting),
+            redirected: self.redirected,
+            exposed: self.exposed,
             length: response.body.len() as u32,
             shown: None,
         };
-        Ok((got, response.body))
+        (got, response.body)
     }
+}
+
+/// The request that a page process means, as far as it may choose.
+fn understood(want: Want) -> Result<(SubresourceRequest, FetchOptions), String> {
+    let url = Url::parse(&want.url).map_err(|e| e.to_string())?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("the URL is not allowed".into());
+    }
+    let destination = of(&DESTINATIONS, want.destination)?;
+    let mut request = SubresourceRequest::new(url, destination);
+    request.mode = of(&MODES, want.mode)?;
+    request.credentials = of(&CREDENTIALS, want.credentials)?;
+    // What only `fetch` and `XMLHttpRequest` can choose. Elements ask with
+    // `GET` and nothing else, or other sites would get with the user's
+    // cookies what no page can send them.
+    if destination == Destination::Connect {
+        request.method = want.method;
+        request.headers = want.headers;
+        request.body = want.body;
+    } else if destination == Destination::Media {
+        // A player asks for a file in parts, and for nothing else.
+        let part = want.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("range"));
+        request.headers = part.and_then(|(_, range)| one_range(range)).map(|r| ("Range".to_owned(), r)).into_iter().collect();
+    }
+    match destination {
+        Destination::Module | Destination::Font if request.mode == RequestMode::NoCors => request.mode = RequestMode::Cors,
+        Destination::Worker => request.mode = RequestMode::SameOrigin,
+        _ => {}
+    }
+    if destination == Destination::Style {
+        request.accept = "text/css,*/*;q=0.1";
+    }
+    request.integrity = want.integrity;
+    request.nonce = want.nonce;
+    request.parser_inserted = want.parser_inserted;
+    request.of_sheet = want.of_sheet;
+    request.referrer_policy = want.referrer_policy.checked_sub(1).and_then(|i| POLICIES.get(usize::from(i)).copied());
+    let options = FetchOptions {
+        redirect: of(&REDIRECTS, want.redirect)?,
+        cache: of(&CACHES, want.cache)?,
+        referrer: want.referrer,
+        ..FetchOptions::default()
+    };
+    Ok((request, options))
 }
 
 /// `bytes=N-M` as it is sent, `None` if it is anything else.
@@ -257,6 +340,7 @@ pub(super) fn through(
     options: &FetchOptions,
     id: Option<u32>,
     (timeout, max_bytes): (Duration, usize),
+    how: Option<&Carriage>,
     sink: Option<&mut dyn FnMut(Part) -> bool>,
 ) -> Result<SubresourceResponse, Failure> {
     let Some(ask) = BROKER.get() else { return refuse("there is no network") };
@@ -306,10 +390,23 @@ pub(super) fn through(
         redirect: code(&REDIRECTS, &options.redirect),
         timeout_ms: u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX),
         max_bytes: u32::try_from(max_bytes).unwrap_or(u32::MAX),
+        stream: false,
         document,
         frame: None,
     };
-    let (got, body) = ask(want).map_err(Failure::Network)?;
+    // Only script reads what is not complete, and only of its own requests. What outlives the
+    // page (`keepalive`) must not end with its process.
+    let reads = request.destination == Destination::Connect && how.is_some_and(|how| !how.unhurried);
+    let (got, body, more) = match (how, STREAMS.get()) {
+        (Some(how), Some(ask)) if reads && sink.is_some() => {
+            let (got, more) = ask(Want { stream: true, ..want }, &how.cancel).map_err(Failure::Network)?;
+            (got, Vec::new(), Some(more))
+        }
+        _ => {
+            let (got, body) = ask(want).map_err(Failure::Network)?;
+            (got, body, None)
+        }
+    };
     let tainting = of(&TAINTINGS, got.tainting).map_err(Failure::Network)?;
     let response = Response {
         status: got.status,
@@ -323,7 +420,12 @@ pub(super) fn through(
     let unfollowed = options.redirect == FetchRedirect::Manual && tainting == Tainting::Opaque;
     page.note_response(request.destination, id, &result, &result.response.final_url, unfollowed);
     if let Some(sink) = sink {
-        sink(Part::Head(result.clone()));
+        let mut wanted = sink(Part::Head(result.clone()));
+        let mut more = more;
+        while wanted {
+            let Some(piece) = more.as_mut().and_then(|next| next()) else { break };
+            wanted = sink(Part::Data(&piece.map_err(Failure::Network)?));
+        }
     }
     Ok(result)
 }
