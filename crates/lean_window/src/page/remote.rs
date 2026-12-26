@@ -93,6 +93,7 @@ use lean_shell::session::Mods;
 
 use inlet::{Backlog, Inlet, Outlet};
 use order::Order;
+use patience::Patience;
 
 use super::ahead::{Ahead, Begun};
 use super::flows::Flows;
@@ -109,6 +110,7 @@ mod inlet;
 mod menu;
 mod order;
 mod pads;
+mod patience;
 mod rest;
 
 /// The program, next to this one.
@@ -117,6 +119,9 @@ const PROGRAM: &str = "leanium-page";
 /// a row.
 const GREETING: Duration = Duration::from_secs(10);
 const LAYOUT: Duration = Duration::from_secs(20);
+/// Time for the first layout in all, however long servers take and whatever the process says,
+/// without that in which the user is asked something. Scripts may run for long before it.
+const WHOLE_LAYOUT: Duration = Duration::from_secs(300);
 const ROW: Duration = Duration::from_secs(30);
 /// How often a wait looks whether the page is dropped.
 const LOOK: Duration = Duration::from_millis(50);
@@ -332,35 +337,31 @@ impl Process {
     }
 
     /// The next message from the connection itself; the backlog is not looked
-    /// at. It comes with its length. `whole` is what is left of the time for all that
-    /// is waited for; the process cannot make that longer by saying something.
-    fn receive(&mut self, patience: Duration, whole: &mut Duration) -> Result<(usize, (u64, Up)), String> {
-        let mut end = Instant::now() + patience;
+    /// at. It comes with its length. `patience` is for all that is waited for; the process
+    /// cannot make the whole of it longer by saying something.
+    fn receive(&mut self, patience: &mut Patience) -> Result<(usize, (u64, Up)), String> {
+        patience.renew(Instant::now());
         loop {
             // While the user thinks, or something loads, the page cannot go on.
             let (began, asks) = (Instant::now(), self.asking.load(Ordering::Acquire) > 0);
             self.begin_waiting()?;
             // How long a server may be silent has a limit elsewhere.
-            if asks || self.loading.held() > 0 || self.arriving.waits_for_server() {
-                end = Instant::now() + patience;
-            }
+            let loads = self.loading.held() > 0 || self.arriving.waits_for_server();
             if self.mailbox.lock().quit {
                 return Err("the page is dropped".into());
             }
             let next = self.from.recv_timeout(LOOK);
-            if !asks {
-                *whole = whole.saturating_sub(began.elapsed());
-            }
-            if whole.is_zero() {
+            patience.passes(began, Instant::now(), asks, loads);
+            if patience.is_used_up() {
                 return Err("the page process takes too long".into());
             }
             match next {
                 Ok((size, message)) => match self.serve(size, message)? {
                     Some(message) => return Ok((size, message)),
-                    None => end = Instant::now() + patience,
+                    None => patience.renew(Instant::now()),
                 },
                 Err(RecvTimeoutError::Disconnected) => return Err("the page process has ended".into()),
-                Err(RecvTimeoutError::Timeout) if Instant::now() >= end => return Err("the page process takes too long".into()),
+                Err(RecvTimeoutError::Timeout) if patience.is_over(Instant::now()) => return Err("the page process takes too long".into()),
                 Err(RecvTimeoutError::Timeout) => {}
             }
         }
@@ -537,10 +538,10 @@ impl Process {
     }
 
     fn laid(&mut self) -> Result<Laid, String> {
-        // Scripts may run for long before that. How much is kept meanwhile has a limit.
-        let mut whole = Duration::MAX;
+        // How much is kept meanwhile has a limit, too.
+        let mut patience = Patience::new(LAYOUT, WHOLE_LAYOUT);
         loop {
-            match self.receive(LAYOUT, &mut whole)? {
+            match self.receive(&mut patience)? {
                 (_, (_, Up::Laid(laid))) => {
                     self.order.begin();
                     return Ok(laid);
@@ -581,10 +582,10 @@ impl Process {
     fn picture(&mut self, about: u64, ask: Down, size: (u32, u32), row: Option<u32>) -> Result<Option<Answer>, String> {
         let known = matches!(ask, Down::Row(_, Some(_)));
         self.send(about, ask)?;
-        let (mut painting, mut whole) = (Painting::new(size), WHOLE_ROW);
+        let (mut painting, mut patience) = (Painting::new(size), Patience::new(ROW, WHOLE_ROW));
         let mut begun = false;
         loop {
-            let (number, news) = match self.receive(ROW, &mut whole)? {
+            let (number, news) = match self.receive(&mut patience)? {
                 (_, (number, Up::Picture(news))) => (number, news),
                 other => {
                     if let (_, (_, Up::Laid(laid))) = &other {

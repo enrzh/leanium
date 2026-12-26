@@ -24,17 +24,17 @@ use lean_net::{CancelHandle, Client, WebSocket, WsBudget, WsEvent, WsFlushed, Ws
 use lean_style::Url;
 
 use super::engine::{Engine, Plan, Starter};
-use super::keeper::{bytes_of, ENOUGH, FETCH_TIME, MAX_BODY, MAX_CARRIED, MAX_FETCHES, MAX_IMPORTERS, MAX_LOG, MAX_SCRIPT, MAX_SCRIPTS, MAX_START, MAX_WAITING};
+use super::keeper::{bytes_of, ENOUGH, FETCH_TIME, MAX_BODY, MAX_BUSY, MAX_CARRIED, MAX_FETCHES, MAX_IMPORTERS, MAX_LOG, MAX_SCRIPT, MAX_SCRIPTS, MAX_START, MAX_WAITING};
 use super::orders::Beginning;
 use super::{jobs, lock, Guest, Hub, Place, Post, JITLESS};
 use crate::security::{stream_subresource, Carriage, Destination, Origin, PageSecurity, Part, SubresourceRequest, Tainting};
 
 /// Service workers and shared ones that run at a time, in a profile.
 pub(super) const MAX_TOGETHER: usize = 12;
-/// How many of them may be shared ones, as those are not ended for others, and how many
-/// of these a place may have.
+/// How many of them may be shared ones, as those are not ended for others, and how many of
+/// these the pages of a site may have, with all the frames in them, whoever these are of.
 const MAX_SHARED: usize = 10;
-const MAX_OF_PLACE: usize = 8;
+const MAX_OF_SITE: usize = 4;
 /// Connections of one worker.
 const MAX_CLIENTS: usize = 1000;
 /// Bytes of the note that brings a port: there is nothing else in it.
@@ -204,7 +204,7 @@ impl Guest {
             None => None,
         };
         // Those that are ending count: their threads are still there.
-        if state.shared.len() >= MAX_SHARED || state.shared.iter().filter(|w| w.place == self.place).count() >= MAX_OF_PLACE {
+        if state.shared.len() >= MAX_SHARED || state.shared.iter().filter(|w| w.place.top() == self.place.top()).count() >= MAX_OF_SITE {
             return Err("too many shared workers run".into());
         }
         state.make_room()?;
@@ -431,6 +431,10 @@ impl Shared {
             }
             if !ran && began.elapsed() > MAX_START {
                 return Err("its script takes too long".into());
+            }
+            // Nobody gets an answer from it, and others want its place.
+            if engine.busy_for().is_some_and(|time| time > MAX_BUSY) {
+                return Err("it has run for too long without a break".into());
             }
         }
     }
@@ -826,11 +830,39 @@ mod tests {
     fn there_are_only_so_many() {
         let c = client();
         let page = document(&c, "http://a.test/", None);
-        for i in 0..MAX_OF_PLACE as u32 {
+        for i in 1..MAX_OF_SITE as u32 {
             ask(&page, i, AT, &i.to_string(), "classic", "0");
             assert_eq!(hears(&page), ("shared-ran".into(), i));
         }
-        ask(&page, 99, AT, "one more", "classic", "0");
-        assert_eq!(hears(&page), ("shared-error".into(), 99));
+        // A frame of another site takes from the same, and so does the next one.
+        const OTHER: &str = "blob:http://b.test/1";
+        let framed = document(&c, "http://b.test/", Some("http://a.test/"));
+        ask(&framed, 1, OTHER, "", "classic", "0");
+        assert_eq!(hears(&framed), ("shared-ran".into(), 1));
+        for (page, at) in [(&page, AT), (&framed, OTHER), (&document(&c, "http://c.test/", Some("http://a.test/")), "blob:http://c.test/1")] {
+            ask(page, 99, at, "one more", "classic", "0");
+            assert_eq!(hears(page), ("shared-error".into(), 99));
+        }
+        // What is there may still be shared, and other pages have their own.
+        ask(&page, 50, AT, "1", "classic", "0");
+        assert_eq!(hears(&page), ("shared-ran".into(), 50));
+        let other = document(&c, "http://b.test/", None);
+        ask(&other, 1, OTHER, "", "classic", "0");
+        assert_eq!(hears(&other), ("shared-ran".into(), 1));
+    }
+
+    #[test]
+    fn one_that_never_rests_is_ended() {
+        let c = client();
+        let [at_once, later] = [(); 2].map(|()| document(&c, "http://a.test/", None));
+        ask(&at_once, 1, AT, "at once", "classic", "for (;;);");
+        ask(&later, 1, AT, "later", "classic", "onconnect = () => { for (;;); }");
+        assert_eq!(hears(&later), ("shared-ran".into(), 1));
+        assert_eq!(hears(&at_once), ("shared-error".into(), 1));
+        assert_eq!(hears(&later), ("shared-error".into(), 1));
+        assert!(all(&later).is_empty());
+        // There is a new one for whoever asks again.
+        ask(&later, 2, AT, "later", "classic", "0");
+        assert_eq!(hears(&later), ("shared-ran".into(), 2));
     }
 }

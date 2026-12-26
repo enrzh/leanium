@@ -3,6 +3,12 @@
 //! last one, so there is never more than one piece of a body here, and a slow server costs
 //! nothing. The other end is in `outbox`.
 //!
+//! A body can be read again from its beginning, as the process keeps all of it until the
+//! request has ended: for a redirect, for a service worker that has not answered, and for a
+//! connection that is tried again. There is one reader at a time. The thread that makes the
+//! request is the only one that reads, and it lets go of a reader before it opens the next,
+//! also where the network tries again by itself (`h2conn` of `lean_net`).
+//!
 //! The process may say anything in a piece, as the body is its own. It may not send one
 //! that nobody has asked for, nor another length. One that does not answer is waited for only for a while.
 
@@ -202,6 +208,32 @@ mod tests {
             true
         });
         assert!(whole.unwrap() == piece(0, LENGTH));
+    }
+
+    /// As when a connection is lost in the middle and the request goes over another one.
+    #[test]
+    fn it_begins_anew_after_a_reader_that_has_stopped() {
+        let uploads = Arc::new(Uploads::default());
+        let (theirs, asked) = (uploads.clone(), Arc::new(Mutex::new(Vec::new())));
+        let notes = asked.clone();
+        let ask = move |from, length| {
+            lock(&notes).push(from);
+            theirs.hear(1, piece(from, length)).is_ok()
+        };
+        let cancel = CancelHandle::new();
+        let (upload, _open) = uploads.open(1, LENGTH, &cancel, ask.clone()).unwrap();
+        let one = lock(&uploads.0).as_ref().unwrap()[&1].clone();
+        // Within the first piece, at its end, and within the second.
+        for stops in [10, MAX_PART, MAX_PART + 10] {
+            let mut first = Pieces { one: one.clone(), ask: Arc::new(ask.clone()), cancel: cancel.clone(), next: 0, length: LENGTH, piece: io::Cursor::default() };
+            let mut bytes = vec![0; stops];
+            first.read_exact(&mut bytes).unwrap();
+            assert!(bytes == piece(0, stops as u32));
+            drop(first);
+            lock(&asked).clear();
+            assert!(upload.whole().unwrap() == piece(0, LENGTH));
+            assert_eq!(*lock(&asked), [0, MAX_PART as u32, MAX_PART as u32 * 2]);
+        }
     }
 
     #[test]

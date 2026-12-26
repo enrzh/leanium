@@ -8,6 +8,10 @@
 //! * no policy was added since;
 //! * the preload was allowed without a nonce and `integrity`, or with those of the real request.
 //!
+//! `referrerpolicy` is not compared, as in the standard: the key of a preload is its URL,
+//! destination, mode and credentials (HTML, "create a preload key"). The page has asked for
+//! both requests itself, so the server hears nothing that the page did not let it hear.
+//!
 //! So where a redirect has led is allowed for the real request, too. Its own URL, the type
 //! and `integrity` of what has come are looked at again for it.
 //!
@@ -349,6 +353,7 @@ impl PageSecurity {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::security::origin::ReferrerPolicy;
 
     const LONG: Duration = Duration::from_secs(5);
 
@@ -399,6 +404,12 @@ mod tests {
             change(&mut other);
             assert_eq!(claim(&p, &other), "none", "{other:?}");
         }
+        // But not this, by the standard.
+        let mut stricter = request(Script);
+        stricter.referrer_policy = ReferrerPolicy::parse("no-referrer");
+        assert!(stricter.referrer_policy.is_some());
+        assert_eq!(claim(&p, &stricter), "here");
+        preload(&p, request(Script));
         // A policy that has come since, a worker, and another origin.
         let mut stricter = p.clone();
         stricter.add_policy("script-src 'self'");
