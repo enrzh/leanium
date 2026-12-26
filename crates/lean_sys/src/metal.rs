@@ -258,9 +258,10 @@ impl Progress {
         self.troubles.last().cloned().unwrap_or_default()
     }
 
-    /// Work ended. Called on a thread of the system. If it was not `well`, it may still be the `fault` of others.
+    /// Work ended. Called on a thread of the system. If it was not `well`, it may still be the `fault` of others,
+    /// and if it was, it may have been too long.
     fn ended(&self, number: u64, well: bool, fault: bool) {
-        if !well && fault {
+        if fault {
             self.trouble();
         }
         let mut state = self.lock();
@@ -813,8 +814,10 @@ impl Gpu {
         let block = RcBlock::new(move |commands: *mut AnyObject| {
             // SAFETY: the system calls it with the commands, which have a status: 4 is done, 5 failed.
             let status: usize = if commands.is_null() { 5 } else { unsafe { msg_send![commands, status] } };
+            let is_victim = !commands.is_null() && status != 4 && is_victim(commands);
+            let ran = if commands.is_null() { 0.0 } else { time_of(commands) };
             crowd().end(&site);
-            progress.ended(number, status == 4, commands.is_null() || !is_victim(commands));
+            progress.ended(number, status == 4, is_fault(status == 4, is_victim, ran));
         });
         // SAFETY: the commands have no encoder open and were not handed over before. The block is copied
         // and called once, on another thread; all that it has can go there.
@@ -1172,8 +1175,9 @@ impl Gpu {
             Ok(made) => made.open(),
             Err(_) => {
                 self.lost = true;
-                self.progress.trouble();
-                Slot::give_up(ticket);
+                if Slot::give_up(ticket) {
+                    self.progress.trouble();
+                }
                 Err("the program takes too long to compile".into())
             }
         }
@@ -1437,10 +1441,10 @@ struct Slot(u64);
 /// Programs that are being compiled in the whole process.
 struct Compiling {
     next: u64,
-    /// Those that somebody waits for, each with its site.
-    now: Vec<(u64, Trouble)>,
-    /// Those that took too long.
-    left: Vec<u64>,
+    /// Those that somebody waits for, each with its site, and whether one of another site was left at any time meanwhile.
+    now: Vec<(u64, Trouble, bool)>,
+    /// Those that took too long, with their sites.
+    left: Vec<(u64, Trouble)>,
 }
 
 static COMPILING: Mutex<Compiling> = Mutex::new(Compiling { next: 0, now: Vec::new(), left: Vec::new() });
@@ -1460,18 +1464,24 @@ impl Slot {
         }
         c.next += 1;
         let ticket = c.next;
-        c.now.push((ticket, site.clone()));
+        let is_hindered = c.left.iter().any(|l| !l.1.is_same(site));
+        c.now.push((ticket, site.clone(), is_hindered));
         Some(Slot(ticket))
     }
 
-    /// Nobody waits for this one any more, so others need not wait for it either.
-    fn give_up(ticket: u64) {
+    /// Nobody waits for this one any more, so others need not wait for it either. Returns whether its site is to blame: not if
+    /// it may have waited for one of another site that hangs.
+    fn give_up(ticket: u64) -> bool {
         let mut c = compiling();
+        let mut is_fault = false;
         if let Some(i) = c.now.iter().position(|n| n.0 == ticket) {
-            c.now.swap_remove(i);
-            c.left.push(ticket);
+            let (_, site, is_hindered) = c.now.swap_remove(i);
+            c.now.iter_mut().filter(|n| !n.1.is_same(&site)).for_each(|n| n.2 = true);
+            c.left.push((ticket, site));
+            is_fault = !is_hindered;
         }
         COMPILED.notify_all();
+        is_fault
     }
 }
 
@@ -1479,7 +1489,7 @@ impl Drop for Slot {
     fn drop(&mut self) {
         let mut c = compiling();
         c.now.retain(|n| n.0 != self.0);
-        c.left.retain(|n| *n != self.0);
+        c.left.retain(|n| n.0 != self.0);
         COMPILED.notify_all();
     }
 }
@@ -1590,12 +1600,26 @@ impl Drop for Gpu {
     }
 }
 
-/// Whether work failed only because that of someone else did. The system says so in its text.
+/// Whether the site is to blame for work that ended `well` or not and `ran` for so many seconds. That time is its own, whoever else was
+/// there.
+fn is_fault(well: bool, is_victim: bool, ran: f64) -> bool {
+    ran > PATIENCE.as_secs_f64() || !(well || is_victim)
+}
+
+/// The seconds that the graphics processor was at some work.
+fn time_of(commands: *mut AnyObject) -> f64 {
+    // SAFETY: commands that ended, which have both times, in seconds.
+    let (begun, ended): (f64, f64) = unsafe { (msg_send![commands, GPUStartTime], msg_send![commands, GPUEndTime]) };
+    ended - begun
+}
+
+/// Whether work failed only because that of someone else did. The system says so in its text. It also ignores work for a
+/// while after some that failed; whose that was is noted then.
 fn is_victim(commands: *mut AnyObject) -> bool {
     // SAFETY: commands that ended, which the system still has; `error` is an `NSError` or null.
     autoreleasepool(|_| unsafe {
         let error: *mut AnyObject = msg_send![commands, error];
-        !error.is_null() && why(error).contains("InnocentVictim")
+        !error.is_null() && ["InnocentVictim", "SubmissionsIgnored"].iter().any(|w| why(error).contains(w))
     })
 }
 
@@ -1638,9 +1662,9 @@ mod tests {
         progress.lock().now = 2;
         drop(b);
         assert_eq!(progress.lock().bytes, 500);
-        progress.ended(1, true, true);
+        progress.ended(1, true, false);
         assert_eq!(progress.lock().bytes, 500);
-        progress.ended(2, true, true);
+        progress.ended(2, true, false);
         assert_eq!(progress.lock().bytes, 0);
         assert!(Held::new(MOST + 1, &progress).is_none());
         assert_eq!(progress.lock().bytes, 0);
@@ -1660,7 +1684,7 @@ mod tests {
     fn trouble_is_noted_whoever_waits() {
         let trouble = Trouble::default();
         let progress = progress(&trouble);
-        progress.ended(1, true, true);
+        progress.ended(1, true, false);
         assert!(progress.wait(1) && !trouble.is_noted());
         progress.ended(2, false, true);
         assert!(trouble.is_noted() && !progress.wait(2));
@@ -1711,6 +1735,18 @@ mod tests {
     }
 
     #[test]
+    fn long_work_is_a_fault_also_among_others() {
+        assert!(!is_fault(true, false, 0.01) && !is_fault(false, true, 0.01) && is_fault(false, false, 0.01));
+        assert!(is_fault(true, false, 5.5) && is_fault(false, true, 5.5));
+        // A time that is none blames nobody.
+        assert!(!is_fault(true, false, f64::NAN));
+        let trouble = Trouble::default();
+        let progress = progress(&trouble);
+        progress.ended(1, true, true);
+        assert!(trouble.is_noted() && progress.wait(1));
+    }
+
+    #[test]
     fn a_site_is_alone_only_if_nobody_else_was_there() {
         let (a, b, begun) = (Trouble::default(), Trouble::default(), Instant::now());
         let mut crowd = Crowd::default();
@@ -1743,8 +1779,10 @@ mod tests {
         // Waiting is nobody's fault.
         assert!(![&a, &b, &c].iter().any(|t| t.is_noted()));
         // One that hangs is not in the way of others.
-        Slot::give_up(one.0);
+        assert!(Slot::give_up(one.0));
         let three = Slot::take(&c, QUEUE).unwrap();
+        // Those that compiled meanwhile may have waited for it.
+        assert!(!Slot::give_up(two.0) && !Slot::give_up(three.0));
         drop((one, two, three));
         // Many that hang are the end of it, without a wait. Another test may have left one.
         let mut left = Vec::new();
