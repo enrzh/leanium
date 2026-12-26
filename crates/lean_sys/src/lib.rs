@@ -51,6 +51,7 @@ pub mod audio;
 mod coding;
 mod crash;
 mod dragging;
+mod exchange;
 #[cfg(target_os = "macos")]
 mod escape;
 mod fence;
@@ -91,6 +92,7 @@ pub use alone::{start_alone, Process};
 pub use crash::{close_inherited, current_job, keep_crashes_quiet, same_job, tell_crashes, Crash, Job, CRASH_RECORD, KEY};
 #[cfg(target_os = "macos")]
 pub use escape::{watch_escape, EscapeWatch};
+pub use exchange::exchange;
 pub use fence::{confine_decoder, confine_gpu, confine_page, Decodes};
 pub use fonts::{fallback_font, font_families};
 pub use frozen::{Arena, Freeze, Frozen, FrozenArenas, ThawError};
