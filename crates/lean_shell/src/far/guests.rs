@@ -17,6 +17,7 @@ use crate::service::{may_have, Post};
 
 struct Letters {
     post: Weak<Post>,
+    room: ParcelRoom,
     coming: Coming,
 }
 
@@ -32,6 +33,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) struct FarGuest {
     document: u32,
     post: Arc<Post>,
+    /// The ports that it has with its workers.
+    room: ParcelRoom,
 }
 
 impl std::fmt::Debug for FarGuest {
@@ -49,8 +52,11 @@ pub(crate) fn guest_of(page: &PageSecurity) -> Option<Arc<FarGuest>> {
     let line = line()?;
     let document = document_of(page).filter(|_| may_have(page))?;
     let post = Arc::<Post>::default();
-    lock(&LETTERS).insert(document, Letters { post: Arc::downgrade(&post), coming: Coming::default() });
-    let guest = Arc::new(FarGuest { document, post });
+    let room = ParcelRoom::default().with_ports(true, move |room, note| {
+        say(document, note, room);
+    });
+    lock(&LETTERS).insert(document, Letters { post: Arc::downgrade(&post), room: room.clone(), coming: Coming::default() });
+    let guest = Arc::new(FarGuest { document, post, room });
     page.set_far_guest(guest.clone());
     line.send(0, Up::Serve(Serve::Listen(document))).then_some(guest)
 }
@@ -62,10 +68,10 @@ pub(super) fn hear(about: u64, piece: Piece) {
         let mut all = lock(&LETTERS);
         let Some(letters) = all.get_mut(&document) else { return };
         // The browser sends nothing that is too long.
-        letters.coming.take(piece).ok().flatten().and_then(|bytes| Some((letters.post.upgrade()?, bytes)))
+        letters.coming.take(piece).ok().flatten().and_then(|bytes| Some((letters.post.upgrade()?, letters.room.clone(), bytes)))
     };
-    if let Some((post, bytes)) = told {
-        if let Ok(Some(note)) = unpack(&bytes, &ParcelRoom::default()) {
+    if let Some((post, room, bytes)) = told {
+        if let Ok(Some(note)) = unpack(&bytes, &room) {
             post.send(note);
         }
     }
@@ -92,16 +98,28 @@ impl FarGuest {
             let answer = keep::ask(|number| line.send(number, Up::Serve(Serve::Controller(self.document))));
             return Ok(answer.and_then(|bytes| String::from_utf8(bytes).ok()).unwrap_or_default());
         }
-        let bytes = pack(note).ok_or("that is too long for a service worker")?;
-        let _alone = lock(&SAYS);
-        in_pieces(&bytes, |piece| line.send(0, Up::Serve(Serve::Say(self.document, piece))));
+        say(self.document, note, &self.room).ok_or("that is too long for a service worker")?;
         Ok(String::new())
     }
 }
 
+/// Says something for a document. `None` if it is too long.
+fn say(document: u32, note: ServiceNote, room: &ParcelRoom) -> Option<()> {
+    let line = line()?;
+    let (bytes, given) = pack(note, room)?;
+    {
+        let _alone = lock(&SAYS);
+        in_pieces(&bytes, |piece| line.send(0, Up::Serve(Serve::Say(document, piece))));
+    }
+    // What waits in its ports follows.
+    drop(given);
+    Some(())
+}
+
 impl Drop for FarGuest {
     fn drop(&mut self) {
-        lock(&LETTERS).remove(&self.document);
+        let gone = lock(&LETTERS).remove(&self.document);
+        drop(gone);
         line().is_some_and(|line| line.send(0, Up::Serve(Serve::Gone(self.document))));
     }
 }

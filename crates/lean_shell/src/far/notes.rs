@@ -3,10 +3,12 @@
 
 use lean_ipc::serve::{Piece, MAX_NOTE, MAX_PIECE};
 use lean_ipc::wire::{Fault, Reader, Writer};
-use lean_js::{ParcelRoom, ServiceNote};
+use lean_js::{Given, ParcelRoom, ServiceNote};
 
 /// Most texts of a note, and most buffers that move with a message.
 const MAX_LIST: usize = 100_000;
+/// Most ports that move with a message.
+const MAX_PORTS: usize = 10_000;
 /// Most bytes of the texts of a note that comes from another process.
 const MAX_TEXTS: usize = 4 << 20;
 
@@ -56,29 +58,32 @@ pub(crate) fn bytes(from: &mut Reader<'_>) -> Result<Vec<u8>, Fault> {
     from.bytes(MAX_NOTE, "bytes").map(<[u8]>::to_vec)
 }
 
-pub(crate) fn write_note(to: &mut Writer, note: ServiceNote) {
+/// Ports of its message lead through `room` from then on, once `given` is dropped.
+pub(crate) fn write_note(to: &mut Writer, note: ServiceNote, room: &ParcelRoom, given: &mut Given) {
     to.text(&note.what);
     to.u32(note.id);
     to.list(&note.texts, |to, t| to.text(t));
     to.option(note.body.as_deref(), Writer::bytes);
-    to.option(note.parcel.map(lean_js::Parcel::into_bytes), |to, (data, buffers)| {
+    to.option(note.parcel.map(|parcel| room.open(parcel, given)), |to, (data, buffers, ports)| {
         to.bytes(&data);
         to.list(&buffers, |to, b| to.bytes(b));
+        to.list(&ports, |to, p| to.u32(*p));
     });
 }
 
 /// `None` for a message that there is no room for: it is lost, as is one that a page
-/// sends when too many wait.
+/// sends when too many wait. What is for a port has gone there, which is `None`, too.
 pub(crate) fn read_note(from: &mut Reader<'_>, room: &ParcelRoom) -> Result<Option<ServiceNote>, Fault> {
     let (what, id) = (text(from, 32)?, from.u32()?);
     let texts = from.list(MAX_LIST, "texts", |from| text(from, MAX_NOTE))?;
     let body = from.option(bytes)?;
-    let moved = from.option(|from| Ok((bytes(from)?, from.list(MAX_LIST, "buffers", bytes)?)))?;
+    let moved = from.option(|from| Ok((bytes(from)?, from.list(MAX_LIST, "buffers", bytes)?, from.list(MAX_PORTS, "ports", |from| from.u32())?)))?;
     let note = ServiceNote { body, ..ServiceNote::new(&what, id, texts) };
-    Ok(match moved {
+    let note = match moved {
         None => Some(note),
-        Some((data, buffers)) => room.parcel(data, buffers).map(|parcel| ServiceNote { parcel: Some(parcel), ..note }),
-    })
+        Some((data, buffers, ports)) => room.parcel(data, buffers, &ports).map(|parcel| ServiceNote { parcel: Some(parcel), ..note }),
+    };
+    Ok(note.and_then(|note| room.hear(note)))
 }
 
 /// Whether the browser takes a note of another process: it keeps some of the texts.
@@ -86,11 +91,12 @@ pub(crate) fn is_brief(note: &ServiceNote) -> bool {
     note.texts.iter().map(String::len).sum::<usize>() <= MAX_TEXTS
 }
 
-/// A note as bytes, `None` if it is longer than the other side takes.
-pub(crate) fn pack(note: ServiceNote) -> Option<Vec<u8>> {
-    let mut to = Writer::default();
-    write_note(&mut to, note);
-    Some(to.finish()).filter(|bytes| bytes.len() <= MAX_NOTE)
+/// A note as bytes, `None` if it is longer than the other side takes. The second is to be
+/// dropped once they are sent.
+pub(crate) fn pack(note: ServiceNote, room: &ParcelRoom) -> Option<(Vec<u8>, Given)> {
+    let (mut to, mut given) = (Writer::default(), Given::default());
+    write_note(&mut to, note, room, &mut given);
+    Some((to.finish(), given)).filter(|(bytes, _)| bytes.len() <= MAX_NOTE)
 }
 
 /// Undoes [`pack`].
@@ -108,9 +114,9 @@ mod tests {
     #[test]
     fn a_note_comes_as_it_was() {
         let room = ParcelRoom::default();
-        let parcel = |n: usize| room.parcel(vec![1; n], vec![vec![2; 5], Vec::new()]);
+        let parcel = |n: usize| room.parcel(vec![1; n], vec![vec![2; 5], Vec::new()], &[]);
         let note = ServiceNote { body: Some(vec![9; MAX_PIECE + 1]), parcel: parcel(3), ..ServiceNote::new("post", 7, vec!["\u{e4}".into(), String::new()]) };
-        let bytes = pack(note).unwrap();
+        let (bytes, _) = pack(note, &room).unwrap();
         let (mut coming, mut whole) = (Coming::default(), None);
         assert!(in_pieces(&bytes, |piece| {
             assert!(whole.is_none());
@@ -120,7 +126,7 @@ mod tests {
         assert!(!coming.has_begun());
         let note = unpack(&whole.unwrap(), &room).unwrap().unwrap();
         assert_eq!((note.what.as_str(), note.id, note.texts.len(), note.body.map(|b| b.len())), ("post", 7, 2, Some(MAX_PIECE + 1)));
-        assert_eq!(note.parcel.unwrap().into_bytes(), (vec![1; 3], vec![vec![2; 5], Vec::new()]));
+        assert_eq!(room.open(note.parcel.unwrap(), &mut Given::default()), (vec![1; 3], vec![vec![2; 5], Vec::new()], Vec::new()));
         // What waits has a limit, and room again once it is gone.
         let long = parcel(60 << 20).unwrap();
         assert!(parcel(60 << 20).is_none());
@@ -131,7 +137,7 @@ mod tests {
     #[test]
     fn what_is_no_note_is_refused() {
         let room = ParcelRoom::default();
-        let bytes = pack(ServiceNote::new("get", 1, vec!["x".into()])).unwrap();
+        let (bytes, _) = pack(ServiceNote::new("get", 1, vec!["x".into()]), &room).unwrap();
         assert!(unpack(&bytes[..bytes.len() - 1], &room).is_err());
         assert!(unpack(&[bytes.as_slice(), &[0]].concat(), &room).is_err());
         let mut coming = Coming::default();

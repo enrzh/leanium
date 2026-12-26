@@ -540,6 +540,11 @@ impl Guest {
         self.post.news()
     }
 
+    /// Something for the document that is not of a worker itself but of a port to one.
+    pub fn tell(&self, note: ServiceNote) {
+        self.post.send(note);
+    }
+
     /// What script of the document wants. `page` is what it may do now.
     pub fn told(&self, note: ServiceNote, page: &PageSecurity) -> Result<String, String> {
         let ServiceNote { what, id, texts, parcel, .. } = note;

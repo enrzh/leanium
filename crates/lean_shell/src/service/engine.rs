@@ -112,16 +112,42 @@ struct Seen {
     busy: Option<Instant>,
 }
 
+/// The way to such a process.
+struct Orders {
+    queue: mpsc::Sender<Option<Vec<u8>>>,
+    waiting: Arc<AtomicUsize>,
+    over: Arc<Over>,
+}
+
+impl Orders {
+    /// Never waits.
+    fn push(&self, order: Order, room: &ParcelRoom) {
+        // What waits in the ports of a note follows it, when `_given` is dropped.
+        let Some((bytes, _given)) = order.pack(room) else { return };
+        let all = self.waiting.fetch_add(bytes.len(), Ordering::AcqRel).saturating_add(bytes.len());
+        if all > MAX_QUEUED {
+            self.end();
+        }
+        if !self.over.is_set() {
+            let _ = self.queue.send(Some(bytes));
+        }
+    }
+
+    fn end(&self) {
+        self.over.0.store(true, Ordering::Release);
+        let _ = self.queue.send(None);
+    }
+}
+
 /// A worker in another process.
 pub(super) struct Far {
-    orders: mpsc::Sender<Option<Vec<u8>>>,
-    waiting: Arc<AtomicUsize>,
+    orders: Arc<Orders>,
     reports: Mutex<(mpsc::Receiver<Piece>, Coming)>,
-    over: Arc<Over>,
     seen: Mutex<Seen>,
     /// Bytes of the bodies that are arriving: those that were sent, and those that script
     /// has read.
     bodies: Mutex<HashMap<u32, (u64, u64)>>,
+    /// With the ports that it has with documents and other workers.
     room: ParcelRoom,
 }
 
@@ -149,14 +175,14 @@ impl Far {
         let (orders, queue) = mpsc::channel();
         let (reports, from) = mpsc::sync_channel(MAX_REPORTS);
         let (waiting, over) = (Arc::<AtomicUsize>::default(), Arc::<Over>::default());
+        let orders = Arc::new(Orders { queue: orders, waiting: waiting.clone(), over: over.clone() });
+        let to = orders.clone();
         let far = Far {
             orders,
-            waiting: waiting.clone(),
             reports: Mutex::new((from, Coming::default())),
-            over: over.clone(),
             seen: Mutex::new(Seen { heard: Instant::now(), busy: None }),
             bodies: Mutex::default(),
-            room: ParcelRoom::default(),
+            room: ParcelRoom::default().with_ports(false, move |room, note| to.push(Order::Note(note), room)),
         };
         far.push(Order::Begin(plan.begin));
         let (page, profile) = (plan.page.apart(), plan.profile);
@@ -177,19 +203,11 @@ impl Far {
 
     /// Never waits.
     fn push(&self, order: Order) {
-        let Some(bytes) = order.pack() else { return };
-        let all = self.waiting.fetch_add(bytes.len(), Ordering::AcqRel).saturating_add(bytes.len());
-        if all > MAX_QUEUED {
-            self.end();
-        }
-        if !self.over.is_set() {
-            let _ = self.orders.send(Some(bytes));
-        }
+        self.orders.push(order, &self.room);
     }
 
     fn end(&self) {
-        self.over.0.store(true, Ordering::Release);
-        let _ = self.orders.send(None);
+        self.orders.end();
     }
 
     /// As [`ServiceWorker::next`].
@@ -391,8 +409,8 @@ impl Here {
     }
 
     /// Passes on what the worker reports until it ends.
-    fn report(&self, say: &dyn Fn(Piece) -> bool) {
-        let tell = |report: Report| report.pack().is_none_or(|bytes| in_pieces(&bytes, say));
+    fn report(&self, room: &ParcelRoom, say: &dyn Fn(&[u8]) -> bool) {
+        let tell = |report: Report| report.pack(room).is_none_or(|(bytes, _given)| say(&bytes));
         let mut beat = Instant::now();
         loop {
             // The browser waits until script has read enough.
@@ -407,12 +425,12 @@ impl Here {
                     ServiceReport::Fetch(what) => Some(what.0.id),
                     _ => None,
                 };
-                let Some(bytes) = Report::Service(report).pack() else {
+                let Some((bytes, _given)) = Report::Service(report).pack(room) else {
                     // It is longer than anything that is sent.
                     asks.into_iter().for_each(|id| self.worker.fetched(id, Err("network error".to_owned()), None, false));
                     continue;
                 };
-                if !in_pieces(&bytes, say) || ends {
+                if !say(&bytes) || ends {
                     return;
                 }
             }
@@ -449,8 +467,20 @@ impl Here {
 ///
 /// If the browser says what it never says.
 pub fn work(first: Piece, mut next: impl FnMut() -> Option<Piece>, say: impl Fn(Piece) -> bool + Send + 'static) -> Result<(), String> {
-    let (room, mut coming) = (ParcelRoom::default(), Coming::default());
-    let (mut say, mut running) = (Some(say), None::<Arc<Here>>);
+    // Reports and what ports say come from several threads; the pieces of one stay together.
+    let say = Arc::new(Mutex::new(say));
+    let whole = move |bytes: &[u8]| {
+        let say = lock(&say);
+        in_pieces(bytes, |piece| say(piece))
+    };
+    let theirs = whole.clone();
+    let room = ParcelRoom::default().with_ports(true, move |room, note| {
+        if let Some((bytes, _given)) = Report::Service(ServiceReport::Note(note)).pack(room) {
+            theirs(&bytes);
+        }
+    });
+    let mut coming = Coming::default();
+    let (mut say, mut running) = (Some(whole), None::<Arc<Here>>);
     let mut piece = Some(first);
     while let Some(part) = piece {
         if let Some(bytes) = coming.take(part).map_err(|e| e.to_string())? {
@@ -459,7 +489,8 @@ pub fn work(first: Piece, mut next: impl FnMut() -> Option<Piece>, say: impl Fn(
                     let here = Arc::new(Here::begin(begin)?);
                     let (theirs, say) = (here.clone(), say.take().ok_or("a second service worker")?);
                     let thread = std::thread::Builder::new().name("service worker reports".to_owned());
-                    thread.spawn(move || theirs.report(&say)).map_err(|e| e.to_string())?;
+                    let room = room.clone();
+                    thread.spawn(move || theirs.report(&room, &say)).map_err(|e| e.to_string())?;
                     running = Some(here);
                 }
                 (Some(order), Some(here)) => here.obey(order)?,
@@ -509,13 +540,17 @@ mod tests {
         })
     }
 
+    fn bytes(report: Report) -> Vec<u8> {
+        report.pack(&ParcelRoom::default()).unwrap().0
+    }
+
     fn soon<T>(from: &mpsc::Receiver<T>) -> T {
         from.recv_timeout(Duration::from_secs(10)).unwrap()
     }
 
     #[test]
     fn a_process_gets_orders_and_is_believed_no_more_than_it_may() {
-        let said = vec![Report::Service(ServiceReport::Abort(7)).pack().unwrap(), Report::Busy(5000).pack().unwrap(), Report::Taken(1, u64::MAX).pack().unwrap(), vec![77]];
+        let said = vec![bytes(Report::Service(ServiceReport::Abort(7))), bytes(Report::Busy(5000)), bytes(Report::Taken(1, u64::MAX)), vec![77]];
         let (to, orders) = mpsc::channel();
         let engine = Engine::start(plan("https://a.test"), Some(process(said, to))).unwrap();
         assert!(matches!(soon(&orders), Some(Order::Begin(_))));

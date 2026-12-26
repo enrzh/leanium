@@ -110,6 +110,7 @@ mod platform;
 mod policy;
 mod quick;
 mod ranges;
+mod relay;
 mod remotes;
 mod runtime;
 mod scripts;
@@ -172,6 +173,7 @@ pub use messages::{BroadcastGroup, BroadcastLine, CastEar, Waker};
 pub use modules::{ModuleRequest, ModuleScript, ModuleSource, ModuleType};
 pub use mutation::{DomChange, MutationRecord, Mutations, ShadowChange};
 pub use platform::{use_lean_malloc, JsMode};
+pub use relay::{Given, ParcelRoom};
 pub use remotes::WindowMessage;
 pub use runtime::{InterruptHandle, JsConfig, JsMemory, JsRuntime, JsValue, MemoryPressure};
 pub use scripts::{script_kind, ResourceKind, ResourceRequest, ScriptKind};
@@ -180,5 +182,5 @@ pub use snapshot::{
     build as build_snapshot, staleness as snapshot_staleness, Staleness as SnapshotStaleness,
 };
 pub use sockets::{SocketClose, SocketMessage, SocketRequest};
-pub use workers::service::{Parcel, ParcelRoom, ServiceNote, ServiceReport, ServiceStart, ServiceWorker};
+pub use workers::service::{Parcel, ServiceNote, ServiceReport, ServiceStart, ServiceWorker};
 pub use workers::{WorkerHandle, WorkerRequest, WorkerScriptKind, WorkerSource};

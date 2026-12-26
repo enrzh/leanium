@@ -27,7 +27,7 @@ use crate::service::Guest;
 /// Most documents of a process that hear something. The browser knows no more of them.
 const MAX_GUESTS: usize = 1024;
 
-type Guests = Arc<Mutex<BTreeMap<u32, Arc<Guest>>>>;
+type Guests = Arc<Mutex<BTreeMap<u32, (Arc<Guest>, ParcelRoom)>>>;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -42,6 +42,7 @@ pub struct Attendant {
     news: Option<mpsc::Sender<u32>>,
     /// For which document something is coming.
     coming: (u32, Coming),
+    /// Counts what has come for all of them.
     room: ParcelRoom,
 }
 
@@ -64,7 +65,10 @@ impl Attendant {
                     return Err("too many documents".into());
                 }
                 let news = self.news()?;
-                lock(&self.guests).insert(document, guest.clone());
+                // Its ports speak through what waits for it.
+                let post = guest.clone();
+                let room = self.room.with_ports(false, move |_, note| post.tell(note));
+                lock(&self.guests).insert(document, (guest.clone(), room));
                 let first = news.clone();
                 // It rings while others wait, so it only says where to look.
                 guest.listen(Bell::of(Arc::new(move || {
@@ -88,19 +92,21 @@ impl Attendant {
                     return Err("notes of documents that are mixed up".into());
                 }
                 let Some(bytes) = coming.take(piece).map_err(|e| e.to_string())? else { return Ok(()) };
-                let note = unpack(&bytes, &self.room).map_err(|e| e.to_string())?;
+                let room = lock(&self.guests).get(&document).map_or_else(|| self.room.clone(), |(_, room)| room.clone());
+                let note = unpack(&bytes, &room).map_err(|e| e.to_string())?;
                 // Without a room for a message it is lost.
                 let Some(note) = note.filter(is_brief) else { return Ok(()) };
                 let id = note.id;
                 if self.told(document, note).is_none() && id != 0 {
                     // Script waits for a word, and nobody else has one.
                     let why = vec!["NotSupportedError".to_owned(), "there are no service workers here".to_owned()];
-                    let bytes = pack(ServiceNote::new("fail", id, why)).unwrap_or_default();
+                    let Some((bytes, _)) = pack(ServiceNote::new("fail", id, why), &room) else { return Ok(()) };
                     in_pieces(&bytes, |piece| (self.tell)(document.into(), Down::Serve(piece)));
                 }
             }
             Serve::Gone(document) => {
-                lock(&self.guests).remove(&document);
+                let gone = lock(&self.guests).remove(&document);
+                drop(gone);
                 if let Some(judge) = self.documents.get(document) {
                     judge.security.leave_services();
                 }
@@ -127,9 +133,10 @@ impl Attendant {
         let (guests, tell) = (self.guests.clone(), self.tell.clone());
         let run = move || {
             while let Ok(document) = from.recv() {
-                let guest = lock(&guests).get(&document).cloned();
-                for note in guest.map(|g| g.news()).into_iter().flatten() {
-                    let Some(bytes) = pack(note) else { continue };
+                let Some((guest, room)) = lock(&guests).get(&document).cloned() else { continue };
+                for note in guest.news() {
+                    // Dropped at the end of the round, when all of the note is sent.
+                    let Some((bytes, _given)) = pack(note, &room) else { continue };
                     if !in_pieces(&bytes, |piece| tell(document.into(), Down::Serve(piece))) {
                         return;
                     }
@@ -146,7 +153,8 @@ impl Attendant {
 impl Drop for Attendant {
     /// The process is gone, and with it all its documents.
     fn drop(&mut self) {
-        lock(&self.guests).clear();
+        let gone = std::mem::take(&mut *lock(&self.guests));
+        drop(gone);
         self.documents.leave_services();
     }
 }
@@ -175,7 +183,7 @@ mod tests {
     }
 
     fn say(all: &mut Attendant, document: u32, what: &str, texts: &[&str]) {
-        let bytes = pack(ServiceNote::new(what, 5, texts.iter().map(|t| (*t).to_owned()).collect())).unwrap();
+        let (bytes, _) = pack(ServiceNote::new(what, 5, texts.iter().map(|t| (*t).to_owned()).collect()), &ParcelRoom::default()).unwrap();
         in_pieces(&bytes, |piece| all.take(0, Serve::Say(document, piece)).is_ok());
     }
 

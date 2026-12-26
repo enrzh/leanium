@@ -16,6 +16,7 @@ use std::time::Duration;
 use crate::databases::Databases;
 use crate::event_loop::Activity;
 use crate::ffi::{self, MovedStore};
+use crate::relay::Line;
 use crate::runtime::MemoryPressure;
 use crate::strings::js_str;
 use crate::workers::{Order, Report};
@@ -285,10 +286,14 @@ impl Packet {
         (waiting < MAX_WAITING && total <= MAX_WAITING_BYTES[1]).then_some(packet)
     }
 
-    /// What of it can go to another process. Its ports cannot, and close.
-    pub fn into_bytes(mut self) -> (Vec<u8>, Vec<Vec<u8>>) {
-        let buffers = std::mem::take(&mut self.buffers);
-        (std::mem::take(&mut self.data), buffers.into_iter().map(MovedStore::into_bytes).collect())
+    /// Takes it apart. It is not on its way any more.
+    pub fn into_parts(mut self) -> (Vec<u8>, Vec<Vec<u8>>, Vec<Endpoint>) {
+        let buffers = std::mem::take(&mut self.buffers).into_iter().map(MovedStore::into_bytes).collect();
+        (std::mem::take(&mut self.data), buffers, std::mem::take(&mut self.ports))
+    }
+
+    pub fn set_ports(&mut self, ports: Vec<Endpoint>) {
+        self.ports = ports;
     }
 }
 
@@ -302,13 +307,35 @@ impl Drop for Packet {
 #[derive(Default)]
 struct Side {
     queue: VecDeque<Packet>,
-    /// Who receives, once the port has been started, and under which number.
-    home: Option<(Arc<Mailbox>, u32)>,
+    /// Who receives, once the port has been started.
+    home: Option<Home>,
     closed: bool,
 }
 
 struct Link {
     sides: [Mutex<Side>; 2],
+}
+
+/// Who receives what comes to a port, and under which number.
+#[derive(Clone)]
+pub(crate) enum Home {
+    Runtime(Arc<Mailbox>, u32),
+    /// Another process.
+    Line(Weak<Line>, u32),
+}
+
+impl Home {
+    /// There is a message, or the other end is gone.
+    fn ring(self) {
+        match self {
+            Home::Runtime(mailbox, id) => mailbox.push(Mail::Port(id)),
+            Home::Line(line, number) => {
+                if let Some(line) = line.upgrade() {
+                    line.ring(number);
+                }
+            }
+        }
+    }
 }
 
 /// One of the two ends of a link. Dropping it closes the link.
@@ -334,7 +361,7 @@ impl Endpoint {
         (end(0), end(1))
     }
 
-    fn send(&self, packet: Packet) {
+    pub fn send(&self, packet: Packet) {
         // Through itself a port cannot arrive anywhere.
         let lost = packet
             .ports
@@ -349,30 +376,30 @@ impl Endpoint {
             to.queue.push_back(packet);
             to.home.clone()
         };
-        if let Some((mailbox, id)) = home {
-            mailbox.push(Mail::Port(id));
+        if let Some(home) = home {
+            home.ring();
         }
     }
 
-    /// Lets messages come to `mailbox` from now on, with those that wait.
-    fn start(&self, mailbox: &Arc<Mailbox>, id: u32) {
+    /// Lets messages come to `home` from now on, with those that wait.
+    pub fn start_at(&self, home: Home) {
         let waiting = {
             let mut own = lock(&self.link.sides[self.side]);
             if own.home.is_some() {
                 return;
             }
-            own.home = Some((mailbox.clone(), id));
+            own.home = Some(home.clone());
             own.queue.len()
         };
         // One more if the other end is gone already.
         let gone = usize::from(lock(&self.link.sides[1 - self.side]).closed);
         for _ in 0..waiting + gone {
-            mailbox.push(Mail::Port(id));
+            home.clone().ring();
         }
     }
 
     /// The next message, or whether the other end is gone.
-    fn receive(&self) -> Result<Packet, bool> {
+    pub fn receive(&self) -> Result<Packet, bool> {
         let packet = lock(&self.link.sides[self.side]).queue.pop_front();
         packet.ok_or_else(|| lock(&self.link.sides[1 - self.side]).closed)
     }
@@ -394,8 +421,8 @@ impl Endpoint {
             std::mem::take(&mut own.queue)
         };
         let home = lock(&self.link.sides[1 - self.side]).home.clone();
-        if let Some((mailbox, id)) = home {
-            mailbox.push(Mail::Port(id));
+        if let Some(home) = home {
+            home.ring();
         }
         queue
     }
@@ -574,7 +601,7 @@ impl Ports {
 
     pub fn start(&self, id: u32, mailbox: &Arc<Mailbox>) {
         if let Some(end) = self.open.get(&id) {
-            end.start(mailbox, id);
+            end.start_at(Home::Runtime(mailbox.clone(), id));
         }
     }
 

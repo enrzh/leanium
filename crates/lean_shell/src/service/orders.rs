@@ -7,7 +7,7 @@
 use lean_ipc::serve::MAX_NOTE;
 use lean_ipc::wire::{Fault, Reader, Writer};
 use lean_js::{
-    FetchCache, FetchCredentials, FetchMode, FetchOptions, FetchRedirect, FetchRequest, FetchResponse, JsError, JsErrorKind, LogLevel,
+    FetchCache, FetchCredentials, FetchMode, FetchOptions, FetchRedirect, FetchRequest, FetchResponse, Given, JsError, JsErrorKind, LogLevel,
     ParcelRoom, ResponseInfo, ResponseKind, ServiceNote, ServiceReport, WorkerScriptKind, WorkerSource,
 };
 
@@ -117,8 +117,9 @@ fn read_headers(from: &mut Reader<'_>, most: usize) -> Result<Vec<(String, Strin
 
 impl Order {
     /// `None` if it is longer than an order may be.
-    pub fn pack(self) -> Option<Vec<u8>> {
-        let to = &mut Writer::default();
+    /// The second is to be dropped once the bytes are sent, see [`Given`].
+    pub fn pack(self, room: &ParcelRoom) -> Option<(Vec<u8>, Given)> {
+        let (to, mut given) = (&mut Writer::default(), Given::default());
         match self {
             Order::Begin(b) => {
                 to.u8(0);
@@ -129,7 +130,7 @@ impl Order {
             }
             Order::Note(note) => {
                 to.u8(1);
-                write_note(to, note);
+                write_note(to, note, room, &mut given);
             }
             Order::Script(kind, url, result) => {
                 to.u8(2);
@@ -163,7 +164,7 @@ impl Order {
                 write_result(to, result, |_, ()| {});
             }
         }
-        Some(std::mem::take(to).finish()).filter(|bytes| bytes.len() <= MAX_NOTE)
+        Some((std::mem::take(to).finish(), given)).filter(|(bytes, _)| bytes.len() <= MAX_NOTE)
     }
 
     /// `None` for a message that there is no room for.
@@ -209,8 +210,9 @@ fn whole<T>(bytes: &[u8], read: impl FnOnce(&mut Reader<'_>) -> Result<T, Fault>
 
 impl Report {
     /// `None` if it is longer than a report may be.
-    pub fn pack(self) -> Option<Vec<u8>> {
-        let to = &mut Writer::default();
+    /// The second is to be dropped once the bytes are sent, see [`Given`].
+    pub fn pack(self, room: &ParcelRoom) -> Option<(Vec<u8>, Given)> {
+        let (to, mut given) = (&mut Writer::default(), Given::default());
         match self {
             Report::Service(ServiceReport::Log(level, text)) => {
                 to.u8(0);
@@ -253,7 +255,7 @@ impl Report {
             }
             Report::Service(ServiceReport::Note(note)) => {
                 to.u8(5);
-                write_note(to, note);
+                write_note(to, note, room, &mut given);
             }
             Report::Service(ServiceReport::Ended) => to.u8(6),
             Report::Taken(id, bytes) => {
@@ -266,7 +268,7 @@ impl Report {
                 to.u32(time);
             }
         }
-        Some(std::mem::take(to).finish()).filter(|bytes| bytes.len() <= MAX_NOTE)
+        Some((std::mem::take(to).finish(), given)).filter(|(bytes, _)| bytes.len() <= MAX_NOTE)
     }
 
     /// `None` for a message that there is no room for.
@@ -328,8 +330,8 @@ mod tests {
 
     fn there(report: ServiceReport) -> String {
         let said = format!("{report:?}");
-        let bytes = Report::Service(report).pack().unwrap();
         let room = ParcelRoom::default();
+        let (bytes, _) = Report::Service(report).pack(&room).unwrap();
         // Cut off or with more behind it, it is no report.
         assert!(Report::unpack(&bytes[..bytes.len() - 1], &room).is_err());
         assert!(Report::unpack(&[bytes.as_slice(), &[1]].concat(), &room).is_err());
@@ -372,7 +374,7 @@ mod tests {
     #[test]
     fn orders_come_as_they_were() {
         let room = ParcelRoom::default();
-        let back = |order: Order| Order::unpack(&order.pack().unwrap(), &room).unwrap().unwrap();
+        let back = |order: Order| Order::unpack(&order.pack(&room).unwrap().0, &room).unwrap().unwrap();
         let source = WorkerSource { url: "https://a.test/sw.js".into(), mime: "text/javascript".into(), source: "0".into(), allow_eval: true };
         let begin = Beginning { jitless: true, module: false, source: source.clone(), about: vec!["1".into()] };
         let Order::Begin(b) = back(Order::Begin(begin)) else { panic!("something else") };
