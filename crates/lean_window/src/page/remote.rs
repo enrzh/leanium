@@ -1193,6 +1193,7 @@ pub(super) fn show(
     // The browser waits for the end of it before it ends itself.
     let _open = shared.pages.clone();
     let judge = arrived.judge();
+    let tally = judge.tally();
     let most = arrived.most_bytes();
     let notifications = arrived.notifications() as u8;
     let (mut whole, body) = arrived.into_parts(most)?;
@@ -1265,6 +1266,7 @@ pub(super) fn show(
     // Unless the user comes back to it, the window begins there.
     remote.scroll.1 = laid.anchor.unwrap_or(0.0).min((laid.content.1 as f32 / viewport.device_pixel_ratio - viewport.height).max(0.0));
     let event = remote.show_layout(&laid, started.elapsed())?;
+    post.send(PageEvent::Tally(tally));
     post.send(PageEvent::Loaded);
     post.send(event);
     remote.process.shown()?;

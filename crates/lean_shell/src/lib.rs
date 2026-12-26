@@ -28,6 +28,7 @@
 
 mod arrive;
 pub mod bars;
+pub mod blocker;
 mod canvas;
 mod clock;
 mod codecs;

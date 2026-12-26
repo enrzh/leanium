@@ -37,6 +37,7 @@ use super::made::MadePage;
 use super::navigate::{Confinement, Initiator};
 use super::origin::{is_trustworthy, Origin};
 use super::page::PageSecurity;
+use crate::blocker::Kind;
 use crate::session::{Arrived, FormBody, Navigation, PageBody, Reply, SessionOptions, Whole};
 
 /// Documents that are kept. The page does not say which of them are gone, so
@@ -455,6 +456,8 @@ impl Documents {
         } else {
             None
         };
+        // Here, so that no process is started for it.
+        judge.security.check_blocker(judge.client.profile(), &url, Kind::Frame)?;
         let (asked, posted) = (url.clone(), post.is_some());
         let around = Embedder { judge: judge.clone(), sandbox: frame.sandbox, fullscreen: frame.fullscreen };
         let initiator = self.initiator(frame.led_by, frame.form || post.is_some()).ok_or("led by a document that is gone")?;

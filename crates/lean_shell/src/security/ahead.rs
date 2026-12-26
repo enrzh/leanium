@@ -16,6 +16,7 @@ use lean_style::Url;
 use super::fetch::{fetch_subresource, Credentials, Destination, RequestMode, SubresourceRequest};
 use super::origin::{Origin, ReferrerPolicy};
 use super::page::PageSecurity;
+use crate::blocker::Kind;
 
 /// Most hosts connected to before the document is here.
 const MAX_HOSTS: usize = 4;
@@ -120,7 +121,7 @@ impl Ahead {
                 let new = hint.url.origin() != page.origin() && hosts.iter().all(|h| h.origin() != hint.url.origin());
                 if let Some(request) = hint.request.filter(|_| mode.is_some()) {
                     ahead.send(&client, &security, request);
-                } else if new && hint.url.scheme() == "https" && hosts.len() < MAX_HOSTS {
+                } else if new && hint.url.scheme() == "https" && hosts.len() < MAX_HOSTS && !security.is_blocked(client.profile(), &hint.url, Kind::Script) {
                     client.preconnect_for(hint.url.as_str(), Some(&site), AddressPolicy::AtLeast(AddressSpace::Public));
                     hosts.push(hint.url);
                 }

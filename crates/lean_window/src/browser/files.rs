@@ -19,6 +19,8 @@ const EXPORTED: &str = "Leanium Passwords.csv";
 pub(super) enum Wanted {
     Logins,
     Bookmarks,
+    /// A list for the blocker.
+    Filters,
     Export,
     /// To be shown in a tab.
     Page,
@@ -31,6 +33,7 @@ enum Chosen {
     Failed(String),
     Logins(Found),
     Bookmarks(String),
+    Filters(PathBuf, String),
     Export(PathBuf),
     Page(PathBuf),
 }
@@ -42,6 +45,7 @@ fn read(path: &Path, wanted: Wanted) -> Chosen {
     let read = match wanted {
         Wanted::Logins => transfer::read(path).map(Chosen::Logins),
         Wanted::Bookmarks => path.to_str().ok_or_else(|| "This name cannot be read".into()).and_then(import::read).map(Chosen::Bookmarks),
+        Wanted::Filters => path.to_str().ok_or_else(|| "This name cannot be read".into()).and_then(import::read).map(|text| Chosen::Filters(path.to_owned(), text)),
         Wanted::Export => Ok(Chosen::Export(path.to_owned())),
         Wanted::Page => Ok(Chosen::Page(path.to_owned())),
     };
@@ -84,6 +88,7 @@ impl Browser {
             Chosen::Failed(why) => self.tell(why),
             Chosen::Logins(found) => self.preview(found),
             Chosen::Bookmarks(text) => self.import_text(&text),
+            Chosen::Filters(path, text) => self.add_filters(&path, text, Instant::now()),
             Chosen::Export(path) => self.export_logins(&path),
             Chosen::Page(path) => match path.to_str().and_then(|p| interpret(p, &self.search_url())) {
                 Some(url) => self.open_tab(&url, false, Instant::now()),

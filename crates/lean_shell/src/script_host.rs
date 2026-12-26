@@ -176,6 +176,8 @@ pub(crate) struct Services {
     pub signature: u64,
     /// What it was parsed from.
     parsed: SheetCache,
+    /// What filter lists hide in the document.
+    pub hiding: crate::blocker::Hiding,
     /// Whether everything that `sheets` need was there.
     complete: bool,
     /// The sheets of shadow trees, see [`Services::follow_scopes`], and
@@ -579,6 +581,7 @@ impl Services {
             sheets: SheetSet::default(),
             signature: 0,
             parsed: SheetCache::default(),
+            hiding: crate::blocker::Hiding::default(),
             complete: true,
             scoped: Scoped::default(),
             scopes_complete: true,
@@ -625,13 +628,15 @@ impl Services {
     /// Collects the style sheets of the document again if it has others now, or
     /// if one has arrived or others apply. Returns whether that was so.
     pub fn refresh_sheets(&mut self, cx: &StyleContext<'static>, doc: &Document) -> bool {
+        self.hiding.follow(doc, &self.page.security);
         let signature = self.sign(doc);
         if signature == self.signature && self.sheets.fits(cx) {
             return false;
         }
         self.unpack_sheets();
+        let own = format!("{}\n{}", self.script_fonts.sheet, self.hiding.sheet());
         (self.sheets, self.complete) =
-            sheets_from_cache(doc, cx, (&self.css, &self.links, self.script_fonts.sheet.as_str()), &mut self.parsed, doc.scripting_enabled());
+            sheets_from_cache(doc, cx, (&self.css, &self.links, own.trim_start()), &mut self.parsed, doc.scripting_enabled());
         self.signature = signature;
         true
     }
@@ -763,7 +768,7 @@ impl Services {
     }
 
     fn sign(&self, doc: &Document) -> u64 {
-        sheet_signature(doc) ^ (self.arrivals + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        sheet_signature(doc) ^ (self.arrivals + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ self.hiding.version().rotate_left(48)
     }
 
     /// Whether `sheets` are those of the document as it is, and complete, as are

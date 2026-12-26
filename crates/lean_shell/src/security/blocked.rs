@@ -1,0 +1,119 @@
+//! Where the blocker of the user has its say: for every request of a document, next to the
+//! policies of the page. See [`crate::blocker`].
+//!
+//! In a page process there is no table, so nothing is refused there; the browser, which makes the
+//! requests, does it with what it knows of the document. A document that a tab is led to is not
+//! asked about, wherever that comes from.
+
+use lean_ipc::want::Want;
+use lean_net::Profile;
+use lean_style::Url;
+
+use super::fetch::Destination;
+use super::{Documents, Judge, PageSecurity};
+use crate::blocker::{self, Blocker, Kind};
+use std::sync::Arc;
+
+/// The destination of a [`Want`] that is no request, but asks what is hidden in a document.
+pub(super) const HIDING: u8 = 0xff;
+
+impl Destination {
+    /// What rules call it. `last` is for what goes on without the page.
+    pub(super) fn kind(self, last: bool) -> Kind {
+        match self {
+            Destination::Script | Destination::Module | Destination::Worker | Destination::WorkerImport => Kind::Script,
+            Destination::Style => Kind::Style,
+            Destination::Image => Kind::Image,
+            Destination::Font => Kind::Font,
+            Destination::Media => Kind::Media,
+            Destination::Object => Kind::Object,
+            Destination::Connect if last => Kind::Ping,
+            Destination::Connect => Kind::Xhr,
+        }
+    }
+}
+
+impl PageSecurity {
+    /// Whether a rule refuses a request of this document. Nobody is told.
+    pub(super) fn is_blocked(&self, profile: &Profile, url: &Url, kind: Kind) -> bool {
+        matches!(url.scheme(), "http" | "https" | "ws" | "wss")
+            && Blocker::working(profile).is_some_and(|b| b.refuses(&self.tally, &self.url, url, kind))
+    }
+
+    /// The same for a request that is about to be made: it is counted for the page.
+    pub(super) fn check_blocker(&self, profile: &Profile, url: &Url, kind: Kind) -> Result<(), String> {
+        if self.is_blocked(profile, url, kind) {
+            self.tally.add(url);
+            return Err("refused by a filter list of the user".into());
+        }
+        Ok(())
+    }
+
+    /// See [`Blocker::hide`].
+    pub(crate) fn hiding(&self, blocker: &Blocker, first: bool, names: &[u32]) -> Option<String> {
+        if !matches!(self.url.scheme(), "http" | "https") {
+            return None;
+        }
+        blocker.hide(&self.tally, &self.url, first, names)
+    }
+
+    /// The same in a page process. `None` if nothing is hidden, or nobody knows.
+    pub(crate) fn ask_for_hiding(&self, question: Vec<u8>) -> Option<Vec<u8>> {
+        super::fetch::ask_plainly(Want { document: super::document_of(self)?, destination: HIDING, body: question, ..Want::default() }).filter(|a| !a.is_empty())
+    }
+}
+
+impl Judge {
+    /// What the blocker has refused on the page.
+    pub fn tally(&self) -> Arc<blocker::Tally> {
+        self.security.tally.clone()
+    }
+}
+
+impl Documents {
+    /// The answer if a page process asks what is hidden in one of its documents, and not for a
+    /// file. It takes no time worth mentioning.
+    pub fn hiding(&self, want: &Want) -> Option<Vec<u8>> {
+        if want.destination != HIDING || want.frame.is_some() {
+            return None;
+        }
+        let judge = self.get(want.document);
+        Some(judge.map(|j| blocker::answer(j.client.profile(), &j.security, &want.body)).unwrap_or_default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::security::frame::Embedding;
+
+    #[test]
+    fn a_page_counts_for_its_frames_and_can_be_left_alone() {
+        let profile = Profile::ephemeral();
+        let url = |s: &str| Url::parse(s).unwrap();
+        let blocker = Blocker::of(&profile);
+        let mut b = blocker::Builder::default();
+        b.add("||ads.test^\n||frame.test^$subdocument\n@@||free.test^$document");
+        let page = PageSecurity::new(&url("https://a.test/"), &[], None);
+        let ad = url("https://ads.test/x.js");
+        assert!(page.check_blocker(&profile, &ad, Kind::Script).is_ok(), "it is off");
+        blocker.begin();
+        blocker.set(b.build().map(Arc::new), 1);
+        assert!(page.check_blocker(&profile, &ad, Kind::Script).is_err());
+        let embedding = Embedding::new(&page, None);
+        let inner = embedding.document(&url("https://b.test/"), &[], None);
+        assert!(inner.check_blocker(&profile, &ad, Kind::Image).is_err());
+        assert_eq!(page.tally.refused(), 1, "the same file");
+        assert!(embedding.admit(&profile, &mut url("https://frame.test/"), None).is_err());
+        assert!(page.check_blocker(&profile, &url("https://frame.test/x.js"), Kind::Script).is_ok());
+        assert!(page.socket_request(&profile, "wss://ads.test/", Vec::new()).is_err());
+        assert_eq!(page.tally.refused(), 3);
+        // The site at the top decides, not that of the frame.
+        blocker.leave_alone(["b.test".to_owned()]);
+        assert!(inner.is_blocked(&profile, &ad, Kind::Image));
+        blocker.leave_alone(["a.test".to_owned()]);
+        assert!(!inner.is_blocked(&profile, &ad, Kind::Image) && blocker.is_off_for("https://www.a.test/x"));
+        let free = PageSecurity::new(&url("https://free.test/"), &[], None);
+        assert!(!free.is_blocked(&profile, &ad, Kind::Script));
+    }
+}

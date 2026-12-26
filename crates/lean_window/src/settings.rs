@@ -1,10 +1,13 @@
 //! What the user keeps in the profile: settings, bookmarks, the pages that were
 //! seen, and the tabs to open again.
 
+use std::sync::Arc;
+
 use lean_net::Profile;
 use lean_shell::session::Navigation;
 
 use crate::bookmarks::{self, Bookmarks};
+use crate::filters::Filters;
 use crate::pages::{data_url, escape, STYLE};
 use crate::passwords::Passwords;
 use crate::recover::Saved;
@@ -98,6 +101,7 @@ pub(crate) struct Store {
     pub zooms: Zooms,
     pub permissions: Permissions,
     pub passwords: Passwords,
+    pub filters: Arc<Filters>,
 }
 
 /// The page with the saved logins.
@@ -114,6 +118,7 @@ impl Store {
             zooms: Zooms::load(profile),
             permissions: Permissions::load(profile),
             passwords: Passwords::load(profile),
+            filters: Filters::of(profile),
         }
     }
 
@@ -181,7 +186,7 @@ impl Store {
             field("Search engine", "search", s.search.as_deref(), "default; else https://host/?q=%s"),
             field("Start page", "start-page", s.start_page.as_deref(), "new tab"),
             self.permissions.list(),
-            self.password_list() + &self.bookmark_list() + &self.visit_list(),
+            self.filters.section() + &self.password_list() + &self.bookmark_list() + &self.visit_list(),
         ))
     }
 

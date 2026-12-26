@@ -1397,6 +1397,7 @@ impl<'a> PageSession<'a> {
         services.group = if third { seat.group.strangers.clone() } else { options.group.clone() };
         services.code = SiteCode::open(client.profile(), security.origin()).filter(|_| !third);
         services.profile = Some(client.profile().clone());
+        services.hiding = crate::blocker::Hiding::new(client.profile());
         services.frames.seat = seat.clone();
         services.frames.launch = Some(Launch { client: client.clone(), options: (*options).clone() });
         services.frames.enter(&security, &services.bell);

@@ -35,6 +35,7 @@ mod clipboard;
 pub mod downloads;
 pub mod far_page;
 pub mod favors;
+mod filters;
 mod fixed;
 mod generator;
 #[cfg(feature = "gpu")]

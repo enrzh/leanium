@@ -302,6 +302,11 @@ pub(crate) fn document_of(page: &PageSecurity) -> Option<u32> {
     BROKER.get().and(page.document)
 }
 
+/// In a page process: asks the browser for something that is no file, and waits for the answer.
+pub(crate) fn ask_plainly(want: Want) -> Option<Vec<u8>> {
+    BROKER.get()?(want).ok().map(|(_, answer)| answer)
+}
+
 /// In a page process: has the browser fetch the document of a frame, if that is
 /// on the web. What the page around it says is asked here once more, as the
 /// page hears of it here and `<meta>` policies count.
