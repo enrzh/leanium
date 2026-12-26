@@ -179,6 +179,9 @@ pub enum PageEvent {
     /// Something for the browser to do, and the number of the command it
     /// answers.
     Update(u64, Update),
+    /// The picture for the tab, from a page in a process of its own: see
+    /// [`lean_ipc::icon::Icon`]. Others send [`Update::Icon`].
+    Icon(Option<Arc<[u8]>>),
     /// Answer to [`PageHandle::find_link`].
     LinkRect(Option<Rect>),
     /// New memory figures.

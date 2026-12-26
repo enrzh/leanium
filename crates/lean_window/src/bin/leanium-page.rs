@@ -21,6 +21,7 @@ use lean_ipc::act::Act;
 use lean_ipc::control::{self, Control, FromBrowser, FromHelper, Role, Sent};
 use lean_ipc::far_frame::{Place, Word};
 use lean_ipc::favor::{Favor, Marks, Saved, MAX_SAVED};
+use lean_ipc::icon::{self, Icon};
 use lean_ipc::scene::{Head, News, Pixels, MAX_PIECE};
 use lean_ipc::serve::Piece;
 use lean_ipc::still::{Down, Laid, Open, Up, Window, BUILD, MAX_HEIGHT, MAX_WIDTH, PADS};
@@ -28,7 +29,7 @@ use lean_ipc::want::{Got, Want};
 use lean_ipc::{Port, Receiver, SendError};
 use lean_layout::View;
 use lean_net::{Client, ClientConfig};
-use lean_paint::{Color, DecodedImages, DeviceRect, DisplayList, RasterAssets, Rasterizer};
+use lean_paint::{Color, DecodedImages, DeviceRect, DisplayList, FontContext, ImageStore, RasterAssets, Rasterizer, Rect, Sampling};
 use lean_shell::bars::Bar;
 use lean_shell::dialogs::{Answer, Dialogs};
 use lean_shell::far;
@@ -669,6 +670,7 @@ impl Page<'_, '_> {
             send(self.port, self.command, Up::Favor(Favor::Marks(Marks { bars, ..marks.clone() })))?;
             (self.marks, self.bars) = (marks, overlay.bars);
         }
+        self.session.follow_icon();
         for update in self.session.take_updates() {
             match favors::outgoing(update) {
                 Outgoing::Favor(favor) => send(self.port, self.command, Up::Favor(favor))?,
@@ -676,6 +678,10 @@ impl Page<'_, '_> {
                 Outgoing::Other(Update::Access(tree)) => send(self.port, self.command, Up::Access(Arc::unwrap_or_clone(tree)))?,
                 Outgoing::Other(Update::Kept(turn, stays)) => send(self.port, 0, Up::Far(Word::Kept(turn, stays)))?,
                 Outgoing::Other(Update::Fullscreen(ask)) => send(self.port, 0, Up::Far(Word::Screen(screen_told(ask.as_ref()))))?,
+                Outgoing::Other(Update::Icon(file)) => {
+                    let icon = file.and_then(|file| self.session.paint(|_, fonts, _| small(&self.rasterizer, fonts, file)).flatten());
+                    send(self.port, self.command, Up::Icon(icon))?;
+                }
                 Outgoing::Other(Update::WheelBack { turn: 0, .. }) => {}
                 Outgoing::Other(Update::WheelBack { turn, .. }) => send(self.port, 0, Up::Far(Word::Unused(turn)))?,
                 Outgoing::Lost { name, by, large } => send(self.port, self.command, Up::Saved(Saved::Lost { name, by, large }))?,
@@ -750,6 +756,19 @@ impl Page<'_, '_> {
         let painted = self.pads.paint(&self.rasterizer, index);
         send_picture(self.port, PADS + u64::from(index), painted)
     }
+}
+
+/// Decodes the picture for the tab and makes it as large as the browser wants it. How
+/// large the file and its picture are has been looked at when it came.
+fn small(rasterizer: &Rasterizer, fonts: &FontContext, file: Arc<[u8]>) -> Option<Icon> {
+    let images = ImageStore::new(0);
+    let id = images.add(file).ok()?;
+    let mut list = DisplayList::new();
+    list.image(id, Rect::new(0.0, 0.0, icon::SIDE as f32, icon::SIDE as f32), None, Sampling::default());
+    let assets = RasterAssets::new(&list, fonts, &images);
+    let region = DeviceRect { x: 0, y: 0, width: icon::SIDE, height: icon::SIDE };
+    let pixmap = rasterizer.render_region(&list, &assets, 1.0, Color::TRANSPARENT, region).ok()?;
+    Icon::new(pixmap.data().to_vec())
 }
 
 fn measure(session: &PageSession<'_>, window: Window) -> Laid {

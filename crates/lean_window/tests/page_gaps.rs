@@ -92,3 +92,20 @@ fn a_page_begins_where_its_address_leads() {
     t.go("/#nothing");
     assert_eq!(t.b.scroll().0.1, 0.0);
 }
+
+/// A red picture, 2 by 2.
+const PICTURE: &[u8] = b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x02\x00\x00\x00\x02\x08\x02\x00\x00\x00\xfd\xd4\x9a\x73\x00\x00\x00\x10\x49\x44\x41\x54\x78\x9c\x63\xf8\xcf\xc0\x00\x44\x0c\x10\x0a\x00\x1f\xee\x03\xfd\x8b\x5f\x14\xd4\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82";
+
+#[test]
+fn a_tab_has_the_icon_of_its_page() {
+    let page = |icon: &str| format!("<!doctype html><title>t</title><link rel=icon href='{icon}'>text").into_bytes();
+    let mut t = Bench::new(vec![("/", "text/html", page("/icon")), ("/bad", "text/html", page("/broken")), ("/icon", "image/png", PICTURE.to_vec()), ("/broken", "image/png", b"no picture".to_vec())]);
+    t.go("/");
+    t.until("the icon", |t| t.b.has_icon());
+    t.go("/bad");
+    t.until("the file", |t| t.asked.lock().unwrap().iter().any(|p| p == "/broken"));
+    for _ in 0..50 {
+        t.step();
+    }
+    assert!(!t.b.has_icon());
+}

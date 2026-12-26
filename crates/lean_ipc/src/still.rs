@@ -25,6 +25,7 @@ use crate::devices::{DecoderAct, DecoderNews, SpeakerAct, SpeakerNews};
 use crate::far_frame::Word;
 use crate::favor::{area_in, area_out, Area, Deed, Favor, Question, Reply, Saved, MAX_READ};
 use crate::frame::{Message, Rule};
+use crate::icon::{self, Icon};
 use crate::media;
 use crate::pad::{self, Pad};
 use crate::rest;
@@ -102,6 +103,7 @@ const CAST: u16 = FIRST_OWN + 67;
 // Of service workers, both ways.
 const SERVE: u16 = FIRST_OWN + 68;
 const WORK: u16 = FIRST_OWN + 69;
+const ICON: u16 = FIRST_OWN + 70;
 
 // What the browser does for a page aside from showing it, both ways the same:
 // 64 to 95, and from 96 the numbers of `media` as they are.
@@ -483,6 +485,8 @@ pub enum Up {
     Serve(Serve),
     /// From the service worker that runs in this process.
     Work(Piece),
+    /// The picture for the tab from now on, `None` for none.
+    Icon(Option<Icon>),
 }
 
 impl Message for Up {
@@ -511,6 +515,7 @@ impl Message for Up {
             Up::Cast(_) => CAST,
             Up::Serve(_) => SERVE,
             Up::Work(_) => WORK,
+            Up::Icon(_) => ICON,
         }
     }
 
@@ -553,6 +558,7 @@ impl Message for Up {
             Up::Cast(cast) => cast.write(to),
             Up::Serve(serve) => serve.write(to),
             Up::Work(piece) => piece.write(to),
+            Up::Icon(icon) => to.option(icon.as_ref(), |to, icon| icon.write(to)),
             Up::Picture(news) => news.write(to),
         }
     }
@@ -583,6 +589,7 @@ impl Message for Up {
             CAST => Some(Rule::bulk(Cast::MAX)),
             SERVE => Some(Rule::bulk(Serve::MAX)),
             WORK => Some(Rule::bulk(Piece::MAX)),
+            ICON => Some(Rule::bulk(icon::BYTES + 5)),
             _ if MEDIA.contains(&kind) => media::Order::rule(kind),
             // Not a change: there are no looks here.
             65..=67 => News::rule(kind),
@@ -625,6 +632,7 @@ impl Message for Up {
             CAST => Cast::read(from).map(Up::Cast),
             SERVE => Serve::read(from).map(Up::Serve),
             WORK => Piece::read(from).map(Up::Work),
+            ICON => from.option(Icon::read).map(Up::Icon),
             _ if MEDIA.contains(&kind) => media::Order::read(kind, from).map(Up::Decode),
             65..=67 => News::read(kind, from).map(Up::Picture),
             _ => Err(Fault::Kind(kind)),

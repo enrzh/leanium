@@ -5,6 +5,7 @@ use lean_ipc::act::{Act, Field, Tell};
 use lean_ipc::devices::{asked, question, DecoderAct, DecoderNews, Refusal, SpeakerAct, SpeakerNews};
 use lean_ipc::favor::{Ask, Deed, Favor, List, Marks, Picked, PlayerMark, Post, Question, Reply, Saved, ScrollMark};
 use lean_ipc::frame_want::{Framed, Lets, Shown, MAX_LET, MAX_LET_ORIGIN, MAX_SANDBOXES, UNKNOWN};
+use lean_ipc::icon::{self, Icon};
 use lean_ipc::media;
 use lean_ipc::pad::{Axis, Moves, Pad, MAX_PADS};
 use lean_ipc::rest::{self, Hold, State};
@@ -121,6 +122,13 @@ fn sticky() -> Pad {
     let axis = Axis { at: 40.0, size: 20.0, start: Some(0.0), end: None, hold: (0.0, 900.0) };
     let moves = Moves { id: 9, matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], stick: [axis; 2], opacity: 0.5, clip: Some([0.0, 0.0, 10.0, 10.0]) };
     Pad { look: 2, holes: false, at: (80, 8000), size: (40, 40), moves: Some(moves) }
+}
+
+#[test]
+fn an_icon_has_one_size() {
+    there_and_back(Up::Icon(None));
+    there_and_back(Up::Icon(Icon::new(vec![7; icon::BYTES])));
+    assert!(Icon::new(vec![0; icon::BYTES - 4]).is_none());
 }
 
 #[test]

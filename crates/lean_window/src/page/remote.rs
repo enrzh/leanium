@@ -779,6 +779,7 @@ impl Remote<'_> {
             Up::Far(Word::Screen(said)) if about == 0 => self.far.screen(None, said, &mut self.pressed),
             Up::Far(word) => self.far.from_page(about, word),
             Up::Rest(reply) => self.rested(reply, post),
+            Up::Icon(icon) => post.send(PageEvent::Icon(icon.map(|i| i.into_pixels().into()))),
             // The browser takes it if somebody reads the page.
             Up::Access(tree) => post.send(PageEvent::Update(self.passed, Update::Access(Arc::new(tree)))),
             Up::Link(area) => {

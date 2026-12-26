@@ -252,7 +252,7 @@ struct Live {
     /// The entry of the list that Enter chooses, and the first one in sight.
     marked: (usize, usize),
     /// The picture for the tab.
-    icon: Option<Arc<[u8]>>,
+    icon: Option<ui::Icon>,
 }
 
 /// A page on its way. The current page stays visible until it can be shown.
@@ -390,7 +390,7 @@ impl Tab {
         title.chars().take(100).collect()
     }
 
-    fn icon(&self) -> Option<Arc<[u8]>> {
+    fn icon(&self) -> Option<ui::Icon> {
         self.shown.as_ref().and_then(|s| s.live.icon.clone())
     }
 
@@ -1287,6 +1287,11 @@ impl Browser {
     /// Whether the current page is an error page.
     pub fn failed(&self) -> bool {
         self.shown().is_some_and(|s| s.info.failed)
+    }
+
+    /// Whether the active tab has a picture, for tests.
+    pub fn has_icon(&self) -> bool {
+        self.tab().is_some_and(|t| t.icon().is_some())
     }
 
     /// Text of the address bar.
@@ -2328,6 +2333,15 @@ impl Browser {
                 self.on_dialog(index, id, *question);
                 self.leave_waits(index, now);
             }
+            PageEvent::Icon(icon) => {
+                let live = match (&mut t.loading, &mut t.shown) {
+                    (Some(l), _) if from_loading => &mut l.live,
+                    (_, Some(s)) => &mut s.live,
+                    _ => return,
+                };
+                live.icon = icon.map(ui::Icon::Pixels);
+                self.toolbar_dirty = true;
+            }
             PageEvent::LinkRect(r) => self.found_link = Some(r),
             PageEvent::Frozen(frozen) if !active && !from_loading => {
                 t.frozen = frozen;
@@ -2370,7 +2384,7 @@ impl Browser {
         match update {
             Update::Listens(l) => live.listens = l,
             Update::Icon(icon) => {
-                live.icon = icon;
+                live.icon = icon.map(ui::Icon::File);
                 self.toolbar_dirty = true;
             }
             Update::Hover { cursor, link } => (live.cursor, live.link) = (Some(cursor), link),
@@ -3745,7 +3759,7 @@ impl Browser {
                 let title = t.title();
                 if i != active && t.waits_for_answer() { format!("\u{25cf} {title}") } else { title }
             }).collect();
-            let icons: Vec<Option<Arc<[u8]>>> = self.tabs.iter().map(Tab::icon).collect();
+            let icons: Vec<Option<ui::Icon>> = self.tabs.iter().map(Tab::icon).collect();
             let history = self.tab().map(|t| (t.history.position(), &t.history));
             let can = |d| history.is_some_and(|(at, h)| h.offset(at, d).is_some());
             let (back, forward) = (can(-1), can(1));

@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use lean_mem::PageVec;
+use lean_ipc::icon::SIDE;
 use lean_paint::{
     render, Color, CornerRadii, DisplayList, FontContext, FontFamily, FontRequest, GenericFamily,
     ImageId, ImageStore, Point, Rect, Sampling,
@@ -65,12 +66,31 @@ pub enum Zone {
     Downloads,
 }
 
+/// The picture of a tab.
+#[derive(Clone)]
+pub enum Icon {
+    /// A file, which is decoded here: of a page in this process.
+    File(Arc<[u8]>),
+    /// [`lean_ipc::icon::Icon`], for one in a process of its own.
+    Pixels(Arc<[u8]>),
+}
+
+impl Icon {
+    /// Whether it is the same one, not one that looks like it.
+    fn is(&self, other: &Icon) -> bool {
+        match (self, other) {
+            (Icon::File(a), Icon::File(b)) | (Icon::Pixels(a), Icon::Pixels(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
 /// What the toolbar shows.
 pub struct State<'a> {
     /// Tab titles.
     pub tabs: &'a [String],
     /// Their pictures, as image files.
-    pub icons: &'a [Option<Arc<[u8]>>],
+    pub icons: &'a [Option<Icon>],
     /// Index of the active tab.
     pub active: usize,
     /// There is a page to go back to.
@@ -319,7 +339,7 @@ pub struct Toolbar {
     fonts: FontContext,
     images: ImageStore,
     /// The tab pictures that are in the store.
-    icons: Vec<(Arc<[u8]>, ImageId)>,
+    icons: Vec<(Icon, ImageId)>,
     request: FontRequest,
     pixels: PageVec<u32>,
     size: (u32, u32),
@@ -428,18 +448,22 @@ impl Toolbar {
     }
 
     /// Adds new tab pictures to the store and drops those of no tab.
-    fn keep_icons(&mut self, used: &[Option<Arc<[u8]>>]) {
+    fn keep_icons(&mut self, used: &[Option<Icon>]) {
         let images = &self.images;
-        self.icons.retain(|(bytes, id)| {
-            let kept = used.iter().flatten().any(|u| Arc::ptr_eq(u, bytes));
+        self.icons.retain(|(icon, id)| {
+            let kept = used.iter().flatten().any(|u| u.is(icon));
             if !kept {
                 images.remove(*id);
             }
             kept
         });
         for icon in used.iter().flatten() {
-            if !self.icons.iter().any(|(b, _)| Arc::ptr_eq(b, icon)) {
-                if let Ok(id) = self.images.add(icon.clone()) {
+            if !self.icons.iter().any(|(i, _)| i.is(icon)) {
+                let added = match icon {
+                    Icon::File(bytes) => self.images.add(bytes.clone()),
+                    Icon::Pixels(pixels) => self.images.add_premultiplied(SIDE, SIDE, pixels.to_vec()),
+                };
+                if let Ok(id) = added {
                     self.icons.push((icon.clone(), id));
                 }
             }
@@ -480,7 +504,7 @@ impl Toolbar {
             l.push_clip_rect(Rect::new(r.x + 10.0, r.y, room.max(0.0), r.height));
             let mut left = r.x + 10.0;
             let icon = s.icons.get(i).and_then(Option::as_ref);
-            if let Some((_, id)) = icon.and_then(|icon| self.icons.iter().find(|(b, _)| Arc::ptr_eq(b, icon))) {
+            if let Some((_, id)) = icon.and_then(|icon| self.icons.iter().find(|(i, _)| i.is(icon))) {
                 let at = Rect::new(left, r.y + (r.height - 16.0) / 2.0, 16.0, 16.0);
                 l.image(*id, at, None, Sampling::default());
                 left += 22.0;
