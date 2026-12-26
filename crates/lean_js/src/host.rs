@@ -1664,9 +1664,10 @@ pub enum FontOrder {
         /// The file, if there is no source.
         data: Option<Vec<u8>>,
     },
-    /// Text of the document may use it from now on.
+    /// Text of the document may use it from now on. If the host does not have it any more, it
+    /// says `false`, and is asked to load it again.
     Show,
-    /// Not any more.
+    /// Not any more. The host may forget it if it needs the room.
     Hide,
 }
 

@@ -3,16 +3,16 @@
 #[macro_use]
 mod common;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
 use common::check;
 use lean_js::{CanvasFont, DomView, FontOrder, FoundFont, JsConfig, JsHost, JsRuntime, LogLevel};
 
-/// What was asked, in short.
+/// What was asked, in short, and whether the next font to be shown was given away.
 #[derive(Clone, Default)]
-struct Host(Rc<RefCell<Vec<String>>>);
+struct Host(Rc<RefCell<Vec<String>>>, Rc<Cell<bool>>);
 
 impl JsHost for Host {
     no_trusted_types!();
@@ -21,7 +21,7 @@ impl JsHost for Host {
         let (said, answer) = match order {
             FontOrder::Load { text, data: Some(data) } => (format!("bytes {number} {} {}", text.family, data.len()), Some(data.first() == Some(&1))),
             FontOrder::Load { text, data: None } => (format!("load {number} {} {} {} {}", text.family, text.source, text.weight, text.unicode_range), None),
-            FontOrder::Show => (format!("show {number}"), Some(true)),
+            FontOrder::Show => (format!("show {number}"), Some(!self.1.replace(false))),
             FontOrder::Hide => (format!("hide {number}"), Some(true)),
         };
         self.0.borrow_mut().push(said);
@@ -110,4 +110,37 @@ fn load_waits_for_the_host_and_lists_the_faces() {
     js.run_until_idle(Duration::from_millis(50));
     check(&mut js, &[("out.join()", "SyntaxError,1,Sheet,400 700,loaded,true,NetworkError")]);
     check(&mut js, &[("[document.fonts.check('1em Sheet'), document.fonts.check('1em Gone')].join()", "true,false")]);
+}
+
+#[test]
+fn a_font_that_the_host_has_given_away_is_loaded_again() {
+    let (mut js, host) = page();
+    eval(&mut js, "a = new FontFace('A', new Uint8Array([1, 2, 3])); document.fonts.add(a); document.fonts.delete(a)");
+    assert_eq!(asked(&host), "bytes 1 A 3; show 1; hide 1");
+    host.1.set(true);
+    eval(&mut js, "document.fonts.add(a); document.fonts.delete(a)");
+    assert_eq!(asked(&host), "show 1; bytes 1 A 3; show 1; hide 1");
+    // One with a URL takes a while.
+    eval(&mut js, "b = new FontFace('B', 'url(b)'); document.fonts.add(b)");
+    js.font_answered(2, true);
+    eval(&mut js, "document.fonts.delete(b)");
+    asked(&host);
+    host.1.set(true);
+    eval(&mut js, "document.fonts.add(b)");
+    assert_eq!(asked(&host), "show 2; load 2 B url(b) normal U+0-10FFFF");
+    js.font_answered(2, true);
+    js.run_until_idle(Duration::from_millis(50));
+    assert_eq!(asked(&host), "show 2");
+    check(&mut js, &[("[a.status, b.status].join()", "loaded,loaded")]);
+}
+
+#[test]
+fn nobody_waits_for_a_font_that_is_none() {
+    let (mut js, _) = page();
+    eval(
+        &mut js,
+        "gone = []; const own = Map.prototype.delete; Map.prototype.delete = function (k) { gone.push(k); return own.call(this, k); };
+         document.fonts.load('nonsense').catch(() => {}); Map.prototype.delete = own",
+    );
+    check(&mut js, &[("gone.includes(1)", "true")]);
 }

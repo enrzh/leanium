@@ -465,14 +465,7 @@ impl FontContext {
     /// have a character, the last one is used.
     pub fn register_font_face(&self, data: Vec<u8>, face: FontFace) -> Result<(), FontError> {
         let data = Arc::new(unpack_font(data)?);
-        let blob: Arc<dyn AsRef<[u8]> + Send + Sync> = data.clone();
-        let font = Font::new(blob, 0).ok_or(FontError::Unsupported)?;
-        // Fewer than 16 are invalid, and `usvg` panics below 12.
-        // `units_per_em` puts a default in the place of 0.
-        let stated = skrifa::raw::FontRef::from_index(&data, 0).ok().and_then(|f| f.head().ok()).map(|h| h.units_per_em());
-        if font.num_glyphs() == 0 || font.units_per_em() < 16 || stated.is_some_and(|u| u < 16) {
-            return Err(FontError::Unsupported);
-        }
+        let font = read_font(&data)?;
         let axis = |tag: &[u8; 4]| {
             let axis = font.axes().get_by_tag(skrifa::Tag::new(tag))?;
             let (min, max) = (axis.min_value(), axis.max_value());
@@ -1269,4 +1262,23 @@ fn upright(fonts: &[FontInfo], index: usize) -> usize {
         return index;
     }
     others.find(|i| !slanted(&fonts[*i])).unwrap_or(index)
+}
+
+/// Reads unpacked font data, and refuses what cannot be drawn with.
+fn read_font(data: &Arc<Vec<u8>>) -> Result<Font, FontError> {
+    let blob: Arc<dyn AsRef<[u8]> + Send + Sync> = data.clone();
+    let font = Font::new(blob, 0).ok_or(FontError::Unsupported)?;
+    // Fewer than 16 are invalid, and `usvg` panics below 12.
+    // `units_per_em` puts a default in the place of 0.
+    let stated = skrifa::raw::FontRef::from_index(data, 0).ok().and_then(|f| f.head().ok()).map(|h| h.units_per_em());
+    if font.num_glyphs() == 0 || font.units_per_em() < 16 || stated.is_some_and(|u| u < 16) {
+        return Err(FontError::Unsupported);
+    }
+    Ok(font)
+}
+
+/// Whether [`FontContext::register_font_face`] takes this, which has gone through
+/// [`unpack_font`].
+pub fn is_font(data: &Arc<Vec<u8>>) -> bool {
+    read_font(data).is_ok()
 }

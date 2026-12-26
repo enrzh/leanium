@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use lean_dom::Document;
 use lean_js::{CanvasFont, FontText, FoundFont};
-use lean_paint::{unpack_font, FontContext};
+use lean_paint::{is_font, unpack_font, FontContext};
 use lean_style::{FontFace, FontSource, FontStyle, SheetOptions, Stylesheet, Url};
 
 use crate::canvas::DRAW_WAIT;
@@ -73,10 +73,8 @@ impl ScriptFonts {
     }
 
     fn keep(&mut self, number: u32, face: &FontFace, data: Vec<u8>) -> bool {
-        // The rest is checked when it is shown.
-        let is_font = matches!(data.get(..4), Some(b"\0\x01\0\0" | b"OTTO" | b"true" | b"ttcf"));
-        let bytes: usize = self.here.values().map(|h| h.data.len()).sum();
-        if !is_font || self.here.len() >= MAX_FACES || bytes.saturating_add(data.len()) > MAX_BYTES {
+        let data = Arc::new(data);
+        if !is_font(&data) || !self.make_room(data.len()) {
             return false;
         }
         // Another one for each font of the process: contexts outlive documents.
@@ -84,7 +82,24 @@ impl ScriptFonts {
         let url = format!("{SCHEME}{}", LAST.fetch_add(1, Ordering::Relaxed));
         // As it will be found among the rules.
         let Some(face) = first_face(&rule(face, &url), None) else { return false };
-        self.here.insert(number, Own { face, url, data: Arc::new(data) });
+        self.here.insert(number, Own { face, url, data });
+        true
+    }
+
+    /// Whether there is room for a font of so many bytes. Those that are not shown go for it,
+    /// the oldest first; script loads one again if it wants to show it after all.
+    fn make_room(&mut self, size: usize) -> bool {
+        let shown: usize = self.shown.iter().filter_map(|n| self.here.get(n)).map(|own| own.data.len()).sum();
+        if self.shown.len() >= MAX_FACES || shown.saturating_add(size) > MAX_BYTES {
+            return false;
+        }
+        let mut bytes: usize = self.here.values().map(|own| own.data.len()).sum();
+        let mut hidden: Vec<u32> = self.here.keys().copied().filter(|n| !self.shown.contains(n)).collect();
+        hidden.sort_unstable_by(|a, b| b.cmp(a));
+        while self.here.len() >= MAX_FACES || bytes.saturating_add(size) > MAX_BYTES {
+            let Some(old) = hidden.pop().and_then(|n| self.here.remove(&n)) else { return false };
+            bytes -= old.data.len();
+        }
         true
     }
 
@@ -215,12 +230,16 @@ impl Services {
         own.answers.push((number, done));
     }
 
-    /// Text may use the font from now on, in `fonts` at once.
+    /// Text may use the font from now on, in `fonts` at once. `false` if it is not here (any
+    /// more), or cannot be used.
     pub fn show_script_font(&mut self, number: u32, fonts: &FontContext) -> bool {
         let origin = self.font_origin();
         let own = &mut self.script_fonts;
         let Some(font) = own.here.get(&number).filter(|_| !own.shown.contains(&number)) else { return false };
-        fonts::register(fonts, &origin, &font.face, &font.url, font.data.to_vec());
+        // One that could not be taken away before is there already.
+        if !fonts::register(fonts, &origin, &font.face, &font.url, font.data.to_vec()) && !fonts::is_here(fonts, &origin, &font.face) {
+            return false;
+        }
         own.shown.push(number);
         own.write();
         // The sheets are collected again, as if one had arrived.
@@ -272,6 +291,41 @@ mod tests {
             unicode_range: word(range),
             display: word("auto"),
         }
+    }
+
+    #[test]
+    fn fonts_that_are_not_shown_make_room() {
+        let base = Url::parse("https://a.test/").unwrap();
+        let face = read(&text("x", "url(a)", "U+41"), &base).unwrap();
+        let mut all = ScriptFonts::default();
+        let own = |bytes: usize| Own { face: face.clone(), url: String::new(), data: Arc::new(vec![0; bytes]) };
+        for n in 1..=MAX_FACES as u32 {
+            assert!(all.make_room(1));
+            all.here.insert(n, own(1));
+        }
+        all.shown = vec![1, 3];
+        // The oldest that is not shown goes.
+        assert!(all.make_room(1));
+        assert!(all.here.contains_key(&1) && !all.here.contains_key(&2) && all.here.contains_key(&3));
+        assert_eq!(all.here.len(), MAX_FACES - 1);
+        // All the others go for one that is large, and nothing goes for one that is too large.
+        assert!(!all.make_room(MAX_BYTES));
+        assert_eq!(all.here.len(), MAX_FACES - 1);
+        assert!(all.make_room(MAX_BYTES - 2));
+        assert_eq!(all.here.len(), 2);
+        all.shown = (1..=MAX_FACES as u32).collect();
+        assert!(!all.make_room(1));
+    }
+
+    #[test]
+    fn only_a_font_is_kept() {
+        let base = Url::parse("https://a.test/").unwrap();
+        let face = read(&text("x", "url(a)", "U+41"), &base).unwrap();
+        let mut all = ScriptFonts::default();
+        for damaged in [&b"OTTO"[..], b"OTTO and rubbish after it, more than a header has", b"\0\x01\0\0\0\x01\0\0\0\0\0\0", b""] {
+            assert!(!all.keep(1, &face, damaged.to_vec()));
+        }
+        assert!(all.here.is_empty());
     }
 
     #[test]
