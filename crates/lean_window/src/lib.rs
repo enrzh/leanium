@@ -34,6 +34,7 @@ pub mod downloads;
 pub mod far_page;
 pub mod favors;
 mod fixed;
+mod generator;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod hand;

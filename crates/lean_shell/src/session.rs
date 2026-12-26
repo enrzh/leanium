@@ -81,7 +81,7 @@ pub use files::PickedFile;
 pub use handed::read_handed_through;
 pub use forms::FormBody;
 pub use freeze::{FormValue, Hold};
-pub use input::{Login, LoginField, Menu, MouseKind, Overlay, Popup};
+pub use input::{Login, LoginField, Menu, NewPassword, MouseKind, Overlay, Popup};
 pub use keys::{Key, Mods};
 pub use layers::{Moved, Piece};
 pub(crate) use find::fold;
@@ -410,6 +410,13 @@ pub enum Command {
         /// The password.
         password: Secret,
     },
+    /// The user has agreed to a new password for [`Update::NewPassword`].
+    FillNew {
+        /// The number of the field.
+        field: u32,
+        /// The password.
+        password: Secret,
+    },
     /// Someone reads the page: [`Update::Access`], or not any more.
     Access(bool),
     /// He does something with the node of this number.
@@ -539,6 +546,8 @@ pub enum Update {
     Login(Login),
     /// The user is in a field of a login form, it has moved, or that is over.
     LoginField(Option<LoginField>),
+    /// The same for a field for a new password. The numbers of both are of one row.
+    NewPassword(Option<Box<NewPassword>>),
     /// What is in the page, for someone who does not see it. It comes after
     /// [`Command::Access`] and when it is another one.
     Access(Arc<Tree>),
@@ -2392,6 +2401,7 @@ impl<'a> PageSession<'a> {
             }
             Command::Print => self.print(Some(now)),
             Command::Fill { field, name, password } => self.fill_login(field, &name, &password),
+            Command::FillNew { field, password } => self.fill_new(field, &password),
             Command::Access(on) => self.read_aloud(on),
             Command::Touch(node, touch) => self.touch_node(node, touch),
             Command::Spell(on) => self.spell(on),

@@ -36,7 +36,7 @@ mod editable;
 mod pull;
 mod spelling;
 mod logins;
-pub use logins::{Login, LoginField};
+pub use logins::{Login, LoginField, NewPassword};
 mod menu;
 pub use menu::Menu;
 

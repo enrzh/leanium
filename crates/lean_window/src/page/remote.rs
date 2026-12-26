@@ -76,7 +76,7 @@ use std::sync::atomic::AtomicUsize;
 use lean_ipc::want::{Want, MAX_PIECE, WINDOW};
 
 use lean_ipc::access::Touch;
-use lean_ipc::act::Tell;
+use lean_ipc::act::{Field, Tell};
 use lean_ipc::far_frame::Word;
 use lean_ipc::favor::Favor;
 use lean_ipc::control::{greet_while, Control, FromBrowser, FromHelper, Role, Sent, Welcome, PROTOCOL};
@@ -87,7 +87,7 @@ use lean_ipc::{Port, Receiver, SendError};
 use lean_paint::{FontContext, ImageStore, Sampling};
 
 use lean_shell::far::{Heard, Share, Taken};
-use lean_shell::session::{Key, Login, LoginField};
+use lean_shell::session::{Key, Login, LoginField, NewPassword};
 use lean_shell::security::{Documents, Judge, StreamPart, Upload, WantsPermission};
 use lean_shell::session::Mods;
 
@@ -990,9 +990,9 @@ impl Remote<'_> {
                 let origin = self.process.documents.first().origin();
                 self.process.used.then_some(Update::Login(Login { origin, name, password }))?
             }
-            Tell::LoginField(field) => Update::LoginField(field.map(|f| {
-                let ([x, y, width, height], origin) = (f.area, self.process.documents.first().origin());
-                LoginField { origin, number: f.number, rect: Rect::new(x, y, width, height), fixed: f.fixed, led: f.led }
+            Tell::LoginField(field) => Update::LoginField(field.map(|f| self.login_field(&f))),
+            Tell::NewField(new) => Update::NewPassword(new.map(|n| {
+                Box::new(NewPassword { field: self.login_field(&n.field), sure: n.sure, rules: n.rules })
             })),
             Tell::Words(words) => Update::Words(words.map(Box::new)),
             Tell::Contains(yes) => {
@@ -1000,6 +1000,12 @@ impl Remote<'_> {
                 Update::Contains(yes)
             }
         })
+    }
+
+    /// A field, with the origin of the page as the browser knows it.
+    fn login_field(&self, f: &Field) -> LoginField {
+        let ([x, y, width, height], origin) = (f.area, self.process.documents.first().origin());
+        LoginField { origin, number: f.number, rect: Rect::new(x, y, width, height), fixed: f.fixed, led: f.led }
     }
 
     /// Notes what was sent, to judge answers by.

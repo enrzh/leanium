@@ -15,7 +15,7 @@ use lean_mem::{MemoryAccount, MemoryPressure, PageVec};
 use lean_net::{AddressSpace, CacheMode, ClearWhat, Client, ClientConfig, Profile, ProfileMode};
 use lean_paint::{Point, Rect};
 use lean_shell::bars::{Bar, Bars, Scrolled};
-use lean_shell::session::{Command, Cursor, Found, FullscreenAnswer, FullscreenAsk, FullscreenName, Listens, LoginField, MouseKind, Navigation, Overlay, Popup, SessionOptions, Update};
+use lean_shell::session::{Command, Cursor, Found, FullscreenAnswer, FullscreenAsk, FullscreenName, Listens, LoginField, MouseKind, Navigation, NewPassword, Overlay, Popup, SessionOptions, Update};
 use lean_shell::download::Save;
 use lean_shell::security::Initiator;
 use lean_shell::{parse_input_url, TabStorage, Viewport};
@@ -249,6 +249,8 @@ struct Live {
     popup: Option<Popup>,
     /// The keyboard is in this field of a login form.
     login: Option<LoginField>,
+    /// It is in one for a new password.
+    new_password: Option<Box<NewPassword>>,
     /// The script waits for an answer to this.
     dialog: Option<Box<dialogs::Asked>>,
     /// The entry of the list that Enter chooses, and the first one in sight.
@@ -363,6 +365,8 @@ struct Tab {
     wish: Option<permissions::Question>,
     /// Whether to save the password that was sent here.
     question: Option<passwords::Question>,
+    /// The password that was made for its page and is not sent yet.
+    made: Option<passwords::Made>,
 }
 
 impl Tab {
@@ -2422,6 +2426,7 @@ impl Browser {
                 self.show_update(active);
             }
             Update::LoginField(field) => live.login = field,
+            Update::NewPassword(field) => live.new_password = field,
             Update::Access(tree) => {
                 if let Some(page) = t.shown.as_ref().filter(|_| !from_loading).map(|s| s.page.id) {
                     self.heed_tree(page, tree);

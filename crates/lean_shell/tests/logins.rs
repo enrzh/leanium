@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use lean_ipc::secret::Secret;
 use lean_net::Client;
-use lean_shell::session::{Arrived, Cancel, Command, Key, LoginField, Mods, MouseKind, Navigation, PageSession, SessionOptions, Update};
+use lean_shell::session::{Arrived, Cancel, Command, Key, LoginField, Mods, MouseKind, Navigation, NewPassword, PageSession, SessionOptions, Update};
 
 struct Page<'a> {
     s: PageSession<'a>,
@@ -74,6 +74,10 @@ impl Page<'_> {
     }
 
     /// The field that it has told of last.
+    fn new_field(&self) -> Option<NewPassword> {
+        self.updates.iter().rev().find_map(|u| if let Update::NewPassword(n) = u { Some(n.as_deref().cloned()) } else { None }).flatten()
+    }
+
     fn field(&self) -> Option<LoginField> {
         self.updates.iter().rev().find_map(|u| if let Update::LoginField(f) = u { Some(f.clone()) } else { None }).flatten()
     }
@@ -339,5 +343,57 @@ fn a_password_is_in_no_attribute() {
         p.typed(1, "made up 2");
         p.click(2);
         assert_eq!(p.logins().last(), Some(&("nobody".to_owned(), "made up 2".to_owned())));
+    });
+}
+
+#[test]
+fn a_new_password_is_offered_where_one_is_chosen() {
+    let cases = [
+        ("<form><input><input type=password autocomplete=new-password></form>", 1, Some(true)),
+        ("<form><input><input type=password autocomplete=new-password></form>", 0, None),
+        ("<form><input><input type=password><input type=password></form>", 1, Some(true)),
+        ("<form><input type=password><input type=password><input type=password></form>", 0, None),
+        ("<form><input type=password><input type=password><input type=password></form>", 2, Some(true)),
+        ("<form><input type=password autocomplete=current-password><input type=password></form>", 1, Some(true)),
+        ("<form><input><input type=password><button>Create account</button></form>", 1, Some(false)),
+        ("<form action='https://a.test/signup'><input><input type=password><button>Go</button></form>", 1, Some(false)),
+        ("<form><input><input type=password><button>Log in</button><button type=button>Register</button></form>", 1, None),
+        ("<form><input><input type=password value=x autocomplete=new-password></form>", 1, None),
+        ("<form><input><input type=password readonly autocomplete=new-password></form>", 1, None),
+    ];
+    for (html, line, sure) in cases {
+        with(html, |p| {
+            p.click(line);
+            assert_eq!(p.new_field().map(|n| n.sure), sure, "{html}");
+        });
+    }
+}
+
+#[test]
+fn a_new_password_goes_into_both_fields_and_is_sent() {
+    let html = "<form action='https://a.test/in'><input id=u><input id=p type=password minlength=8 maxlength=30 pattern='.{8,}' passwordrules='required: digit'>
+        <input id=q type=password maxlength=20><button>go</button></form>
+        <script>const log = []; for (const t of ['input', 'change']) addEventListener(t, (e) => log.push(t + ' ' + e.target.id));</script>";
+    with(html, |p| {
+        p.typed(0, "me");
+        p.eval("log.length = 0");
+        p.click(1);
+        let new = p.new_field().expect("a field");
+        assert_eq!((new.rules.least, new.rules.most), (Some(8), Some(20)));
+        assert_eq!((new.rules.pattern.as_str(), new.rules.rules.as_str()), (".{8,}", "required: digit"));
+        // The page has not heard of anything.
+        assert_eq!(p.eval("p.value + q.value + log"), "");
+        let fill = |field| Command::FillNew { field, password: Secret::new("made up") };
+        p.send(fill(new.field.number + 1));
+        assert_eq!(p.eval("p.value + q.value + log"), "");
+        p.send(fill(new.field.number));
+        assert_eq!(p.eval("[p.value, q.value, log].join()"), "made up,made up,input p,change p,input q,change q");
+        assert_eq!(p.new_field(), None);
+        p.eval("p.value = ''");
+        p.send(fill(new.field.number));
+        assert_eq!(p.eval("p.value"), "");
+        p.eval("p.value = q.value");
+        p.click(3);
+        assert_eq!(p.logins(), pair("me", "made up"));
     });
 }

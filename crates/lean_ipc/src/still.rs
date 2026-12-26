@@ -38,7 +38,7 @@ use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 39;
+pub const BUILD: u64 = 40;
 /// Longest piece of a document.
 pub const MAX_DATA: usize = 64 << 10;
 /// Longest document of a page, as long as one that is shown in the browser itself.
@@ -292,7 +292,7 @@ impl Message for Down {
     }
 
     fn is_secret(&self) -> bool {
-        matches!(self, Down::Act(Act::Fill { .. }))
+        matches!(self, Down::Act(Act::Fill { .. } | Act::FillNew { .. }))
     }
 
     fn write(&self, to: &mut Writer) {

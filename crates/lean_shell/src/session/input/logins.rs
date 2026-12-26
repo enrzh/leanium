@@ -9,6 +9,9 @@ use lean_ipc::secret::{Secret, MAX_NAME, MAX_PASSWORD};
 use super::*;
 
 mod buttons;
+mod fresh;
+
+pub use fresh::NewPassword;
 
 /// So long after the user has sent a form by script its field may still go away.
 const WAITS: Duration = Duration::from_secs(60);
@@ -49,6 +52,9 @@ pub(in crate::session) struct Logins {
     fits: bool,
     number: u32,
     told: Option<LoginField>,
+    /// The field that was looked at last is for a new password, also in others with it.
+    fresh: Option<fresh::Fresh>,
+    told_new: Option<NewPassword>,
     /// The field for a password that the user has typed into, or had filled.
     typed: Option<NodeId>,
     /// What was in the form when the user has sent it, or seemed to. If the field goes
@@ -233,6 +239,11 @@ impl PageSession<'_> {
             self.input.logins.told.clone_from(&field);
             self.updates.push(Update::LoginField(field));
         }
+        let new = self.new_field();
+        if new != self.input.logins.told_new {
+            self.input.logins.told_new.clone_from(&new);
+            self.updates.push(Update::NewPassword(new.map(Box::new)));
+        }
     }
 
     /// Whether script leads the tab elsewhere right now.
@@ -257,11 +268,23 @@ impl PageSession<'_> {
             l.looked = focus;
             // The whole form is only looked at once.
             l.fits = focus.is_some_and(|n| self.engine.doc(|d| login_of(d, n)).is_some());
-            l.number = l.number.wrapping_add(u32::from(l.fits));
+            l.fresh = focus.and_then(|n| self.engine.doc(|d| fresh::fresh_in(d, n)));
+            l.number = l.number.wrapping_add(u32::from(l.fits || l.fresh.is_some()));
         }
-        let (field, number) = (focus.filter(|_| l.fits)?, l.number);
+        let field = focus.filter(|_| l.fits)?;
+        self.place_of_login(field)
+    }
+
+    /// The same for a new password. The field was looked at before, by
+    /// [`login_field`](Self::login_field).
+    fn new_field(&self) -> Option<NewPassword> {
+        let (field, fresh) = (self.input.logins.looked?, self.input.logins.fresh.as_ref()?);
+        Some(NewPassword { field: self.place_of_login(field)?, sure: fresh.sure, rules: fresh.rules.clone() })
+    }
+
+    fn place_of_login(&self, field: NodeId) -> Option<LoginField> {
         let (rect, fixed) = self.rect_of(field)?;
-        Some(LoginField { origin: self.security.origin().to_string(), number, rect, fixed, led: self.input.led })
+        Some(LoginField { origin: self.security.origin().to_string(), number: self.input.logins.number, rect, fixed, led: self.input.led })
     }
 
     /// The user has released a login for the field with this number. It is for that field

@@ -17,6 +17,7 @@ use lean_style::Url;
 
 use super::asks::{has_settled, Which, PATIENCE};
 use super::{menu, Above, Browser};
+use crate::generator;
 use crate::input::{Key, Mods};
 use crate::page::PageId;
 use crate::passwords::{allowed, Known};
@@ -93,6 +94,17 @@ struct Offer {
     led: bool,
 }
 
+/// What a page has got from the generator and has not sent yet.
+pub(super) struct Made {
+    page: PageId,
+    origin: String,
+    password: Secret,
+}
+
+/// The entry of the list that stands for a new password; the store never gives this number.
+const NEW: u64 = 0;
+const NEW_NAME: &str = "Use a new strong password";
+
 impl Offer {
     /// How many are in sight.
     fn seen(&self) -> usize {
@@ -159,6 +171,18 @@ impl Browser {
             store.passwords.compare(self.shared.client.profile(), &login.origin, &login.name, &login.password)
         };
         let Login { origin, name, password } = login;
+        if let Some(t) = self.tabs.get_mut(index) {
+            // One of the generator the user has agreed to already.
+            let is_made = t.made.take_if(|m| m.origin == origin && m.password == password).is_some();
+            if is_made && known == Known::New {
+                t.question = None;
+                self.toolbar_dirty = true;
+                let saved = self.store().passwords.save(self.shared.client.profile(), &origin, &name, &password);
+                if saved {
+                    return self.tell("New password saved".into());
+                }
+            }
+        }
         let (name, update) = match known {
             Known::Same => (name, None),
             Known::Changed(name) => (name, Some(true)),
@@ -253,6 +277,14 @@ impl Browser {
             // A login often leads from one host of a site to another. On another site it ends:
             // there what it says could be taken for something of the page.
             let at = t.shown.as_ref().map_or("", |s| &s.info.url);
+            // The page is gone and nobody has seen it sent a form: it may have done so in its own
+            // way, and then only the user can say what is to become of the password.
+            let page = t.shown.as_ref().map(|s| s.page.id);
+            if let Some(m) = t.made.take_if(|m| page != Some(m.page)).filter(|_| t.question.is_none()) {
+                let until = now + PATIENCE;
+                t.question = Some(Question { origin: m.origin, name: String::new(), password: m.password, update: false, replaces: None, until, since: None });
+                gone = true;
+            }
             gone |= t.question.take_if(|q| now >= q.until || !is_on_site(at, &q.origin)).is_some();
         }
         self.toolbar_dirty |= gone;
@@ -285,7 +317,7 @@ impl Browser {
             && !self.has_menu()
             && !self.listing;
         let s = self.shown().filter(|s| free && s.used && s.live.popup.is_none())?;
-        let f = s.live.login.as_ref()?;
+        let f = s.live.new_password.as_ref().map(|n| &n.field).or(s.live.login.as_ref())?;
         let (dx, dy) = if f.fixed { (0.0, 0.0) } else { s.scroll.offset() };
         let by = self.enlarged();
         let r = Rect::new((f.rect.x - dx) * by, (f.rect.y - dy) * by + ui::HEIGHT, f.rect.width * by, f.rect.height * by);
@@ -313,8 +345,12 @@ impl Browser {
             if !allowed(&origin) {
                 return;
             }
-            let rows: Vec<(u64, String)> = self.store().passwords.of(&origin).map(|e| (e.id, e.name.clone())).collect();
+            let rows = self.offered(&origin);
             if rows.is_empty() {
+                // Not to try again each time to make one that this field does not take.
+                if self.shown().is_some_and(|s| s.live.new_password.is_some()) {
+                    self.passwords.done = Some((page, field));
+                }
                 return;
             }
             let place = self.offer_rect(at, rows.len().min(ROWS));
@@ -332,6 +368,33 @@ impl Browser {
             (o.led, o.since, o.marked) = (led, now, None);
             self.dirty = true;
         }
+    }
+
+    /// What the list for the field in front has. A new password is only offered where it would
+    /// be saved, and if one can be made that the field takes.
+    fn offered(&self, origin: &str) -> Vec<(u64, String)> {
+        let new = self.shown().and_then(|s| s.live.new_password.as_deref());
+        let store = self.store();
+        let mut rows: Vec<(u64, String)> = match new {
+            Some(n) if n.sure => Vec::new(),
+            _ => store.passwords.of(origin).map(|e| (e.id, e.name.clone())).collect(),
+        };
+        if new.is_some_and(|n| store.passwords.asks(origin) && generator::password(&n.rules).is_some()) {
+            rows.push((NEW, NEW_NAME.into()));
+        }
+        rows
+    }
+
+    /// The user wants a new password in this field. It is made now, and kept until the form is
+    /// sent.
+    fn release_new(&mut self, field: u32, origin: String) -> bool {
+        let rules = self.shown().and_then(|s| s.live.new_password.as_deref()).map(|n| n.rules.clone());
+        let Some(password) = rules.and_then(|r| generator::password(&r)) else { return false };
+        let Some(t) = self.tabs.get_mut(self.active) else { return false };
+        let Some(s) = &t.shown else { return false };
+        t.made = Some(Made { page: s.page.id, origin, password: password.clone() });
+        s.page.send(Command::FillNew { field, password });
+        true
     }
 
     /// What is under the pointer: something of the list, and which entry.
@@ -419,6 +482,9 @@ impl Browser {
         let chosen = self.passwords.offer.as_ref().filter(|_| same).and_then(|o| Some((o.rows.get(row)?.0, o.field, o.origin.clone())));
         self.end_offer();
         let Some((id, field, origin)) = chosen.filter(|c| allowed(&c.2)) else { return false };
+        if id == NEW {
+            return self.release_new(field, origin);
+        }
         let found = self.store().passwords.open(self.shared.client.profile(), id, &origin);
         match (found, self.shown()) {
             (Some((name, password)), Some(s)) => {
@@ -432,7 +498,7 @@ impl Browser {
     /// The list, to be drawn above the page.
     pub(super) fn offer_picture(&self) -> Option<Above> {
         let o = self.passwords.offer.as_ref()?;
-        let head = "Passwords for ";
+        let head = if o.rows.iter().all(|r| r.0 == NEW) { "New password for " } else { "Passwords for " };
         let room = o.place.width - 14.0 - self.toolbar.width_of(head);
         let mut rows = vec![(format!("{head}{}", self.toolbar.end_of(&o.origin, room)), false)];
         rows.extend(o.rows.iter().skip(o.top).take(ROWS).map(|r| {
