@@ -56,28 +56,52 @@ pub fn pasted_html(most: usize) -> Option<String> {
     use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject};
 
-    /// `NSUTF8StringEncoding`.
-    const UTF8: usize = 4;
     let board = AnyClass::get(c"NSPasteboard")?;
     objc2::rc::autoreleasepool(|_| {
-        // SAFETY: the methods take and return what is named here. `UTF8String` is terminated by
-        // a zero and lives as long as the pool, which ends after it was copied.
-        unsafe {
+        // SAFETY: the methods take and return what is named here, and the last one an `NSString`.
+        let html: Option<Retained<AnyObject>> = unsafe {
             let board: Option<Retained<AnyObject>> = msg_send![board, generalPasteboard];
             let kind = crate::mac_app::string("public.html");
-            let html: Option<Retained<AnyObject>> = msg_send![&*board?, stringForType: &*kind];
-            let html = html?;
-            let length: usize = msg_send![&*html, lengthOfBytesUsingEncoding: UTF8];
-            if length == 0 || length > most {
-                return None;
-            }
-            let bytes: *const std::ffi::c_char = msg_send![&*html, UTF8String];
-            if bytes.is_null() {
-                return None;
-            }
-            Some(std::ffi::CStr::from_ptr(bytes).to_string_lossy().into_owned())
-        }
+            msg_send![&*board?, stringForType: &*kind]
+        };
+        // SAFETY: it is an `NSString`.
+        unsafe { utf8_of(&*html?, most) }
     })
+}
+
+/// All of a string, also what is behind a zero in it. `None` if it is empty, longer than `most`
+/// bytes, or no UTF-8 can be made of it.
+///
+/// # Safety
+///
+/// `string` is an `NSString`.
+#[cfg(target_os = "macos")]
+unsafe fn utf8_of(string: &objc2::runtime::AnyObject, most: usize) -> Option<String> {
+    use objc2::msg_send;
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+
+    /// `NSUTF8StringEncoding`.
+    const UTF8: usize = 4;
+    // SAFETY: the methods are those of `NSString` and `NSData`, and take and return what is named
+    // here. `bytes` points to `length` bytes, both of the same data. They cannot change and live
+    // as long as that, which `data` holds until after they were copied. Without any,
+    // `bytes` may be null, so that is not read.
+    unsafe {
+        let length: usize = msg_send![string, lengthOfBytesUsingEncoding: UTF8];
+        if length == 0 || length > most {
+            return None;
+        }
+        let data: Option<Retained<AnyObject>> = msg_send![string, dataUsingEncoding: UTF8];
+        let data = data?;
+        let length: usize = msg_send![&*data, length];
+        let bytes: *const std::ffi::c_void = msg_send![&*data, bytes];
+        if length == 0 || bytes.is_null() {
+            return None;
+        }
+        let bytes = std::slice::from_raw_parts(bytes.cast::<u8>(), length);
+        Some(String::from_utf8_lossy(bytes).into_owned())
+    }
 }
 
 /// There is none.
@@ -129,4 +153,22 @@ pub fn copy_secret(_: &str) -> bool {
 #[cfg(not(target_os = "macos"))]
 pub fn copy_png(_: &[u8]) -> bool {
     false
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    /// The pasteboard itself is that of the user.
+    #[test]
+    fn a_zero_does_not_end_a_string() {
+        let of = |text: &str, most| {
+            // SAFETY: an `NSString`.
+            objc2::rc::autoreleasepool(|_| unsafe { utf8_of(&crate::mac_app::string(text), most) })
+        };
+        let html = "<b>a</b>\0<i>\u{e4}\u{1f600}</i>";
+        assert_eq!(of(html, html.len()).as_deref(), Some(html));
+        assert_eq!(of("\0", 9).as_deref(), Some("\0"));
+        assert_eq!((of(html, html.len() - 1), of("", 9)), (None, None));
+    }
 }
