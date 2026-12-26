@@ -320,6 +320,9 @@ pub(super) fn deliver(scope: &mut v8::PinScope, note: ServiceNote) {
         None => v8::null(scope).into(),
     });
     if let Some(Parcel(packet)) = note.parcel {
+        if packet.ports() > 0 {
+            crate::frames::set_waker(ffi::shared(scope));
+        }
         let found = {
             v8::tc_scope!(let tc, scope);
             let found = messages::unpack(tc, packet);
@@ -362,6 +365,10 @@ fn tell(scope: Scope, args: Args, mut rv: Ret) {
             return crate::bindings::throw_dom(scope, "QuotaExceededError", "too many ports in a message");
         }
         let Some(packet) = messages::pack(scope, args.get(4), args.get(5), args.get(6)) else { return };
+        if ports > 0 {
+            // From now on something can come through a port while the page rests.
+            crate::frames::set_waker(ffi::shared(scope));
+        }
         note.parcel = Some(Parcel(packet));
     }
     let answer = ffi::shared(scope).host.borrow_mut().service(note);

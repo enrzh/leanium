@@ -181,6 +181,10 @@ fn ports_lead_to_the_worker_and_back() {
         navigator.serviceWorker.controller.postMessage({}, [c.port2]);
         c.port1.postMessage('more') })";
     t.run(ask, "back early,back more,own x");
+    // The page rests when the answer comes, and nothing else comes with it.
+    let ask = "new Promise((ok) => { const c = new MessageChannel(); c.port1.onmessage = (e) => ok('late ' + e.data);
+        navigator.serviceWorker.controller.postMessage({}, [c.port2]); setTimeout(() => c.port1.postMessage('one'), 300) })";
+    t.run(ask, "late back one");
     // To a dedicated worker, which is in the process of the page.
     let ask = "new Promise((ok) => { const c = new MessageChannel(), code = 'onmessage = (e) => e.ports[0].postMessage(`from ` + e.data)';
         c.port1.onmessage = (e) => ok(e.data);

@@ -9,7 +9,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use lean_net::{Profile, ProfileOptions};
+use lean_shell::open_profile;
 use lean_window::{Browser, Options};
 
 /// Cookies that the server was sent, by path.
@@ -248,7 +248,7 @@ fn a_far_frame_has_storage_of_its_own() {
 fn storage_is_a_file_of_the_profile() {
     let dir = std::env::temp_dir().join(format!("lean_window-page-storage-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let profile = Profile::open_with_key(&dir, ProfileOptions::default(), [3; 32]).unwrap();
+    let profile = open_profile(&dir, Some([3; 32])).unwrap();
     let mut t = Bench::open(TABS, Options { profile: Some(profile), ..Options::default() });
     t.eval("localStorage.kept = 'yes'; 0");
     t.go("/two");
