@@ -817,7 +817,7 @@ const GIVEN: Pages = &[
         const heard = { one: '', two: '' };
         onmessage = (e) => heard[e.source === one.contentWindow ? 'one' : 'two'] += e.data;
         const all = () => `${p.value}|${heard.one}|${heard.two}`</script>"),
-    ("/keys", "", "<script>onkeydown = (e) => parent.postMessage(e.key, '*')</script>"),
+    ("/keys", "", "<input><script>onkeydown = (e) => parent.postMessage(e.key, '*')</script>"),
 ];
 
 #[test]
@@ -834,7 +834,7 @@ fn script_gives_the_keyboard_to_a_far_frame() {
     t.steps();
     assert_eq!(t.eval("all()"), "|a|");
     // After a press in the page it does, also if the press is what script answers to.
-    t.eval("b.onmousedown = (e) => { e.preventDefault(); two.contentWindow.focus() }; 0");
+    t.eval("b.onmousedown = (e) => { e.preventDefault(); b.focus(); two.contentWindow.focus() }; 0");
     t.click(320.0, 10.0);
     t.key("c");
     t.until("two", |t| t.eval("all()") == "|a|c");

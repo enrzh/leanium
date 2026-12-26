@@ -136,7 +136,7 @@ impl Far {
         }
         // The keyboard is only for those who have it to pass on.
         let may = parent.is_none_or(|p| self.keyboard.focus().is_some_and(|f| self.is_within(f, p)));
-        if turn != 0 || !may {
+        if turn != 0 || !may || !self.keyboard.may_have(number) {
             return None;
         }
         self.keyboard.enter(Some(number));

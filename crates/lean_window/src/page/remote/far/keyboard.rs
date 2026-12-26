@@ -108,7 +108,12 @@ impl Keyboard {
     /// Whether script in `by` may give it to the frame `to`, which is there: `by` has to have
     /// it, and not out of another frame. While a press is on its way, that decides.
     pub fn may_give(&self, to: u32, by: Option<u32>) -> bool {
-        self.aim.is_none() && self.focus == by && self.taken.is_none_or(|t| t == to)
+        self.aim.is_none() && self.focus == by && self.may_have(to)
+    }
+
+    /// Not if script has just taken it out of another one.
+    pub fn may_have(&self, to: u32) -> bool {
+        self.taken.is_none_or(|t| t == to)
     }
 
     /// The documents of these frames are gone. What was typed for them so far is lost, the
@@ -187,6 +192,7 @@ mod tests {
         // second one does not get it; the first one may again.
         k.take_out(1, None);
         assert!(!k.may_give(2, None) && k.may_give(1, None));
+        assert!(!k.may_have(2) && k.may_have(1));
         // While a press is on its way nothing is decided by script,
         k.sent(5, None, Instant::now());
         assert!(!k.may_give(2, None) && !k.may_give(1, None));
