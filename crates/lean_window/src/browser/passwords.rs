@@ -11,18 +11,17 @@ use std::time::{Duration, Instant};
 
 use lean_ipc::secret::Secret;
 use lean_paint::Rect;
+use lean_shell::security::Origin;
 use lean_shell::session::{Command, Login};
+use lean_style::Url;
 
-use super::asks::{Which, PATIENCE};
+use super::asks::{has_settled, Which, PATIENCE};
 use super::{menu, Above, Browser};
-use crate::clipboard;
 use crate::input::{Key, Mods};
 use crate::page::PageId;
 use crate::passwords::{allowed, Known};
 use crate::ui;
 
-/// What has just come up was not what the user wanted to click.
-const SETTLES: Duration = Duration::from_millis(500);
 /// Logins in sight.
 const ROWS: usize = 8;
 /// The least and the most width of the list, in CSS px.
@@ -87,6 +86,9 @@ struct Offer {
     /// Where it is in the window, and since when.
     place: Rect,
     since: Instant,
+    /// The user has come to the field by himself. Else script has led him there, perhaps
+    /// while he was about to press some key: then only a click on the list releases a login.
+    led: bool,
 }
 
 impl Offer {
@@ -94,6 +96,33 @@ impl Offer {
     fn seen(&self) -> usize {
         self.rows.len().min(ROWS)
     }
+
+    /// Whether the user can have seen it: it has been where it is for a while without any
+    /// input. What comes too early has the wait begin again, so that no series of clicks or
+    /// keys that was meant for something else gets through.
+    fn settled(&mut self, now: Instant) -> bool {
+        let settled = has_settled(self.since, now);
+        if !settled {
+            self.since = now;
+        }
+        settled
+    }
+}
+
+/// A user name as the bar and the list have it.
+fn named(name: &str) -> String {
+    let name = menu::brief(name);
+    if name.is_empty() { "(no name)".into() } else { name }
+}
+
+/// The origin of an address, `None` if it has none.
+fn origin_of(url: &str) -> Option<Origin> {
+    Some(Origin::of(&Url::parse(url).ok()?)).filter(|o| !o.is_opaque())
+}
+
+/// Whether an address is of the same site as an origin: the scheme and the registrable domain.
+fn is_on_site(url: &str, origin: &str) -> bool {
+    origin_of(url).zip(origin_of(origin)).is_some_and(|(a, b)| a.same_site(&b))
 }
 
 #[derive(Default)]
@@ -148,7 +177,10 @@ impl Browser {
 
     /// The same for the bar.
     pub(super) fn password_state(&self) -> Option<ui::AskState> {
-        self.question().map(|q| ui::AskState { update: q.update, origin: q.origin.clone() })
+        self.question().map(|q| {
+            let elsewhere = origin_of(self.url()).is_none_or(|o| o.to_string() != q.origin);
+            ui::AskState { update: q.update, name: named(&q.name), origin: q.origin.clone(), elsewhere }
+        })
     }
 
     /// Answers the question in the tab in front. Returns false if there is none, or what the
@@ -157,8 +189,20 @@ impl Browser {
         if self.question().is_none() {
             return false;
         }
-        let Some(q) = self.tabs.get_mut(self.active).and_then(|t| t.question.take()) else { return false };
+        let Some(mut q) = self.tabs.get_mut(self.active).and_then(|t| t.question.take()) else { return false };
         self.toolbar_dirty = true;
+        if answer == Answer::Save && !q.update {
+            // Another window may have saved one with this name since the question came up. That
+            // is not replaced before the user has read so.
+            let known = self.store().passwords.compare(self.shared.client.profile(), &q.origin, &q.name, &q.password);
+            if known == Known::Changed(q.name.clone()) {
+                (q.update, q.since) = (true, None);
+                if let Some(t) = self.tabs.get_mut(self.active) {
+                    t.question = Some(q);
+                }
+                return false;
+            }
+        }
         let done = {
             let (mut store, profile) = (self.store(), self.shared.client.profile());
             match answer {
@@ -193,7 +237,10 @@ impl Browser {
     pub(super) fn tend_passwords(&mut self, now: Instant) {
         let mut gone = false;
         for t in &mut self.tabs {
-            gone |= t.question.take_if(|q| now >= q.until).is_some();
+            // A login often leads from one host of a site to another. On another site it ends:
+            // there what it says could be taken for something of the page.
+            let at = t.shown.as_ref().map_or("", |s| &s.info.url);
+            gone |= t.question.take_if(|q| now >= q.until || !is_on_site(at, &q.origin)).is_some();
         }
         self.toolbar_dirty |= gone;
         self.tend_offer(now);
@@ -215,8 +262,9 @@ impl Browser {
     }
 
     /// The field in front that could get a login: its page, number, origin and place in the
-    /// window. The origin is what the browser knows, see `page/remote.rs`.
-    fn login_place(&self) -> Option<(PageId, u32, &str, Rect)> {
+    /// window, and whether the user has led the keyboard there. The origin is what the browser
+    /// knows, see `page/remote.rs`.
+    fn login_place(&self) -> Option<(PageId, u32, &str, Rect, bool)> {
         let free = self.in_front
             && self.fullscreen().is_none()
             && self.asked().is_none()
@@ -230,7 +278,7 @@ impl Browser {
         let r = Rect::new((f.rect.x - dx) * by, (f.rect.y - dy) * by + ui::HEIGHT, f.rect.width * by, f.rect.height * by);
         let (w, h) = (self.size.0 as f32 / self.scale, self.size.1 as f32 / self.scale);
         let seen = r.width >= LEAST.0 && r.height >= LEAST.1 && r.x < w && r.x + r.width > 0.0 && r.y < h && r.y + r.height > ui::HEIGHT;
-        (seen && self.passwords.done != Some((s.page.id, f.number))).then_some((s.page.id, f.number, f.origin.as_str(), r))
+        (seen && self.passwords.done != Some((s.page.id, f.number))).then_some((s.page.id, f.number, f.origin.as_str(), r, f.led))
     }
 
     /// Where a list is for a field: below it, or above, but never over the bars.
@@ -243,7 +291,7 @@ impl Browser {
     }
 
     fn tend_offer(&mut self, now: Instant) {
-        let Some((page, field, origin, at)) = self.login_place().map(|(p, f, o, r)| (p, f, o.to_owned(), r)) else {
+        let Some((page, field, origin, at, led)) = self.login_place().map(|(p, f, o, r, l)| (p, f, o.to_owned(), r, l)) else {
             return self.close_offer();
         };
         let is_it = |o: &Offer| o.page == page && o.field == field && o.origin == origin;
@@ -257,7 +305,7 @@ impl Browser {
                 return;
             }
             let place = self.offer_rect(at, rows.len().min(ROWS));
-            self.passwords.offer = Some(Offer { page, field, origin, rows, marked: None, top: 0, place, since: now });
+            self.passwords.offer = Some(Offer { page, field, origin, rows, marked: None, top: 0, place, since: now, led });
             self.dirty = true;
             return;
         }
@@ -265,6 +313,10 @@ impl Browser {
         let place = self.offer_rect(at, rows);
         if let Some(o) = self.passwords.offer.as_mut().filter(|o| o.place != place) {
             (o.place, o.since) = (place, now);
+            self.dirty = true;
+        }
+        if let Some(o) = self.passwords.offer.as_mut().filter(|o| o.led != led) {
+            (o.led, o.since, o.marked) = (led, now, None);
             self.dirty = true;
         }
     }
@@ -292,10 +344,12 @@ impl Browser {
 
     /// The primary button went down. Returns whether that was for the list.
     pub(super) fn press_offer(&mut self, now: Instant) -> bool {
-        let Some(row) = self.offer_row() else { return false };
+        let row = self.offer_row();
         // It is where the field was when it was drawn last, and has been there for a while.
-        let place = self.login_place().zip(self.passwords.offer.as_ref()).map(|(at, o)| (self.offer_rect(at.3, o.seen()) == o.place, o.since));
-        let settled = place.is_some_and(|(same, since)| same && now.saturating_duration_since(since) >= SETTLES);
+        let same = self.login_place().zip(self.passwords.offer.as_ref()).is_some_and(|(at, o)| self.offer_rect(at.3, o.seen()) == o.place);
+        // Clicks beside it count too: the next one may be on it.
+        let settled = self.passwords.offer.as_mut().is_some_and(|o| o.settled(now)) && same;
+        let Some(row) = row else { return false };
         if let Some(row) = row.filter(|_| settled) {
             self.release_login(row);
         }
@@ -303,13 +357,20 @@ impl Browser {
     }
 
     /// A key while the list is there. Returns whether it was for the list.
-    pub(super) fn offer_key(&mut self, key: &Key, mods: Mods, again: bool) -> bool {
+    pub(super) fn offer_key(&mut self, key: &Key, mods: Mods, again: bool, now: Instant) -> bool {
+        let Some(settled) = self.passwords.offer.as_mut().map(|o| o.settled(now)) else { return false };
         if mods.shift || mods.ctrl || mods.alt || mods.meta {
             return false;
         }
         let Some(o) = &mut self.passwords.offer else { return false };
+        // The page gets these as if there was no list.
+        if !o.led && matches!(key, Key::Down | Key::Up | Key::Enter) {
+            return false;
+        }
         let last = o.rows.len().saturating_sub(1);
         let to = match (key, o.marked) {
+            // Nobody can have seen the list. Enter too: Down before it has marked nothing.
+            (Key::Down | Key::Up | Key::Enter, _) if !settled => return true,
             (Key::Down, None) => 0,
             (Key::Down, Some((at, _))) => at.saturating_add(1).min(last),
             (Key::Up, None) => last,
@@ -362,8 +423,7 @@ impl Browser {
         let room = o.place.width - 14.0 - self.toolbar.width_of(head);
         let mut rows = vec![(format!("{head}{}", self.toolbar.end_of(&o.origin, room)), false)];
         rows.extend(o.rows.iter().skip(o.top).take(ROWS).map(|r| {
-            let name = menu::brief(&r.1);
-            (if name.is_empty() { "(no name)".into() } else { name }, true)
+            (named(&r.1), true)
         }));
         let marked = o.marked.map_or(usize::MAX, |m| m.0.saturating_sub(o.top) + 1);
         let (pixels, size) = self.toolbar.list(&rows, (marked, 0), rows.len(), o.place.width, self.scale);
@@ -430,18 +490,94 @@ impl Browser {
         let answer = self.passwords.asking.as_ref().and_then(|a| a.2.lock().unwrap_or_else(PoisonError::into_inner).take());
         if let Some((id, origin, yes)) = answer.and_then(|yes| self.passwords.asking.take().map(|a| (a.0, a.1, yes))) {
             let found = if yes { self.store().passwords.open(self.shared.client.profile(), id, &origin) } else { None };
-            if let Some((_, password)) = &found {
-                clipboard::write(password.expose());
+            let put = |p: &Secret| self.options.pasteboard.as_ref().is_some_and(|b| (b.put_secret)(p.expose()));
+            let copied = found.is_some_and(|(_, p)| put(&p));
+            if copied {
                 self.passwords.copied = Some((id, origin, now));
             }
-            self.tell(if found.is_some() { "Password copied for a minute".into() } else { "Not copied".into() });
+            self.tell(if copied { "Password copied for a minute".into() } else { "Not copied".into() });
         }
-        if let Some((id, origin, _)) = self.passwords.copied.take_if(|c| now >= c.2 + COPIED) {
-            // Only if nothing else was copied since.
-            let found = self.store().passwords.open(self.shared.client.profile(), id, &origin);
-            if found.is_some_and(|(_, p)| Secret::new(&clipboard::read()) == p) {
-                clipboard::clear();
+        if self.passwords.copied.as_ref().is_some_and(|c| now >= c.2 + COPIED) {
+            self.take_back_copy();
+        }
+    }
+
+    /// Takes a copied password off the clipboard, unless something else was copied since. Also
+    /// when the browser ends, as nobody would do it later.
+    pub(super) fn take_back_copy(&mut self) {
+        let Some((id, origin, _)) = self.passwords.copied.take() else { return };
+        let Some(board) = &self.options.pasteboard else { return };
+        let found = self.store().passwords.open(self.shared.client.profile(), id, &origin);
+        if found.is_some_and(|(_, p)| Secret::new(&(board.text)()) == p) {
+            (board.put_secret)("");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lean_net::{Profile, ProfileOptions};
+
+    use super::*;
+    use crate::clipboard::Pasteboard;
+    use crate::Options;
+
+    #[test]
+    fn a_question_stays_on_its_site() {
+        let login = "https://login.example.com";
+        for url in ["https://login.example.com/in", "https://www.example.com/", "https://example.com:8443/x"] {
+            assert!(is_on_site(url, login), "{url}");
+        }
+        for url in ["https://example.org/", "https://example.com.evil.test/", "http://www.example.com/", "data:text/html,x", "about:blank", ""] {
+            assert!(!is_on_site(url, login), "{url}");
+        }
+        assert!(is_on_site("https://www.a.co.uk/", "https://a.co.uk"));
+        assert!(!is_on_site("https://b.co.uk/", "https://a.co.uk"));
+    }
+
+    #[test]
+    fn a_copied_password_leaves_with_the_browser() {
+        let dir = std::env::temp_dir().join(format!("lean_window-copied-{}", std::process::id()));
+        for (other, late, left) in [(None, false, ""), (None, true, ""), (Some("mine"), false, "mine"), (Some("mine"), true, "mine")] {
+            let _ = std::fs::remove_dir_all(&dir);
+            // Not that of the user.
+            let board = Arc::new(Mutex::new(String::from("before")));
+            let (from, to) = (board.clone(), board.clone());
+            let pasteboard = Pasteboard {
+                text: Arc::new(move || from.lock().unwrap().clone()),
+                put_picture: Arc::new(|_| false),
+                put_secret: Arc::new(move |text| {
+                    *to.lock().unwrap() = text.to_owned();
+                    true
+                }),
+            };
+            let options = Options {
+                profile: Some(Profile::open_with_key(&dir, ProfileOptions::default(), [3; 32]).unwrap()),
+                pasteboard: Some(pasteboard),
+                authenticator: Some(Authenticator(Arc::new(|_| true))),
+                ..Options::default()
+            };
+            let mut b = Browser::new(options, (300, 200), 1.0, Arc::new(|| {}));
+            assert!(b.store().passwords.save(b.shared.client.profile(), "https://a.test", "me", &Secret::new("made up")));
+            let id = b.store().passwords.all()[0].id.to_string();
+            assert!(b.change_passwords("copy-password", &id));
+            let start = Instant::now();
+            while *board.lock().unwrap() == "before" {
+                assert!(start.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(2));
+                b.tend_copy(start);
             }
+            assert_eq!(*board.lock().unwrap(), "made up");
+            if let Some(other) = other {
+                *board.lock().unwrap() = other.to_owned();
+            }
+            if late {
+                b.tend_copy(start + COPIED);
+                assert_eq!(*board.lock().unwrap(), left);
+            }
+            drop(b);
+            assert_eq!(*board.lock().unwrap(), left);
         }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

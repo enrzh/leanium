@@ -399,6 +399,8 @@ pub struct Document {
     templates: HashMap<NodeId, NodeId>,
     /// The targets of processing instructions.
     targets: HashMap<NodeId, Atom>,
+    /// What is in the inputs that somebody has changed, see [`Document::current_value`].
+    typed: HashMap<NodeId, Box<str>>,
     /// Made with the first shadow root.
     pub(crate) shadow: Option<Box<ShadowStore>>,
     /// Made with the first range or iterator.
@@ -472,6 +474,7 @@ impl Document {
             doctypes: HashMap::new(),
             templates: HashMap::new(),
             targets: HashMap::new(),
+            typed: HashMap::new(),
             shadow: None,
             followers: None,
             names: HashMap::new(),
@@ -1160,6 +1163,9 @@ impl Document {
                     self.copied = self.recent.take();
                 }
                 self.copy_names(None, src, copy);
+                if let Some(typed) = self.typed.get(&src).cloned() {
+                    self.typed.insert(copy, typed);
+                }
                 copy
             }
             Some(kind @ (NodeKind::Text | NodeKind::Comment)) => {
@@ -1536,6 +1542,39 @@ impl Document {
     /// HTML attribute names are stored lowercase.
     pub fn attr_by_name(&self, id: NodeId, name: &str) -> Option<&str> {
         self.attr(id, self.peek_atom(name)?)
+    }
+
+    /// What is in an `<input>`: what the user or script has put there, else what the markup
+    /// says. The first is a state of its own as the HTML standard has it: attribute selectors
+    /// and the serializer see only the default, in the attribute `value`.
+    pub fn current_value(&self, id: NodeId) -> Option<&str> {
+        self.typed_value(id).or_else(|| self.attr(id, atoms::VALUE))
+    }
+
+    /// The same, but `None` if nobody has changed it.
+    pub fn typed_value(&self, id: NodeId) -> Option<&str> {
+        self.typed.get(&id).map(|v| &**v)
+    }
+
+    /// Puts something into an `<input>`. With `None` the default counts again, as after a reset.
+    /// Logged as a change of the attribute `value`, since the same depends on both.
+    pub fn set_typed_value(&mut self, id: NodeId, value: Option<&str>) -> Result<(), DomError> {
+        if self.tag(id) != Some(atoms::INPUT) || !self.is_html_element(id) {
+            return Err(DomError::WrongKind);
+        }
+        match value {
+            Some(v) => self.typed.insert(id, v.into()),
+            None => self.typed.remove(&id),
+        };
+        self.log(MutationKind::AttributeChanged, id, None, atoms::VALUE);
+        Ok(())
+    }
+
+    /// Copies it from an element of another document.
+    pub(crate) fn copy_typed(&mut self, from: &Document, src: NodeId, copy: NodeId) {
+        if let Some(typed) = from.typed.get(&src) {
+            self.typed.insert(copy, typed.clone());
+        }
     }
 
     /// All attributes in source order, including `id` and `class`.
@@ -2214,6 +2253,9 @@ impl Document {
         if n.flags & NAMED != 0 {
             self.forget_rare_names(id);
         }
+        if !self.typed.is_empty() {
+            self.typed.remove(&id);
+        }
         match n.kind {
             None => return,
             Some(NodeKind::Text | NodeKind::Comment) => {
@@ -2294,6 +2336,8 @@ impl Document {
             rare: entry(self.doctypes.capacity(), size_of::<(NodeId, Doctype)>())
                 + entry(self.templates.capacity(), size_of::<(NodeId, NodeId)>())
                 + entry(self.targets.capacity(), size_of::<(NodeId, Atom)>())
+                + entry(self.typed.capacity(), size_of::<(NodeId, Box<str>)>())
+                + self.typed.values().map(|v| v.len()).sum::<usize>()
                 + entry(self.names.capacity(), size_of::<((NodeId, Atom), RareName)>())
                 + self.followers.as_ref().map_or(0, |l| l.bytes())
                 + self.shadow.as_ref().map_or(0, |s| s.bytes()),

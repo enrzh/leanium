@@ -138,11 +138,18 @@ impl Passwords {
     pub fn compare(&self, profile: &Profile, origin: &str, name: &str, password: &Secret) -> Known {
         let same = |e: &Entry| self.open(profile, e.id, origin).is_some_and(|(_, p)| p == *password);
         if name.is_empty() {
-            // The name was on the page before, as many sites do it.
+            if self.of(origin).any(same) {
+                return Known::Same;
+            }
+            // Saving it would replace the one that has no name either.
+            if self.of(origin).any(|e| e.name.is_empty()) {
+                return Known::Changed(String::new());
+            }
+            // The name was on the page before, as many sites do it. Whose password that would
+            // replace is in the question.
             let mut of = self.of(origin);
             return match (of.next(), of.next()) {
                 (None, _) => Known::New,
-                _ if self.of(origin).any(same) => Known::Same,
                 (Some(only), None) => Known::Changed(only.name.clone()),
                 _ => Known::New,
             };
@@ -325,6 +332,30 @@ mod tests {
         assert!(p.open(&profile, id, "https://a.test").is_none());
         assert!(p.remove(&profile, id) && p.all().len() == 1);
         assert!(p.clear(&profile) && Passwords::load(&profile).all().is_empty());
+        drop(profile);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_login_without_a_name_replaces_none_in_silence() {
+        let dir = folder("nameless");
+        let profile = open(&dir);
+        let mut p = Passwords::load(&profile);
+        let [one, two, three] = ["made up 1", "made up 2", "made up 3"].map(Secret::new);
+        let at = "https://a.test";
+        assert_eq!(p.compare(&profile, at, "", &one), Known::New);
+        assert!(p.save(&profile, at, "me", &one));
+        assert_eq!(p.compare(&profile, at, "", &two), Known::Changed("me".into()));
+        // With several names nobody knows which: it is one of its own.
+        assert!(p.save(&profile, at, "you", &one));
+        assert_eq!(p.compare(&profile, at, "", &two), Known::New);
+        assert!(p.save(&profile, at, "", &two));
+        assert_eq!(p.compare(&profile, at, "", &three), Known::Changed(String::new()));
+        assert_eq!(p.compare(&profile, at, "", &one), Known::Same);
+        // Also if it is the only one.
+        assert!(p.clear(&profile) && p.save(&profile, at, "", &two));
+        assert_eq!(p.compare(&profile, at, "", &three), Known::Changed(String::new()));
+        assert_eq!(p.compare(&profile, at, "me", &three), Known::New);
         drop(profile);
         let _ = std::fs::remove_dir_all(&dir);
     }

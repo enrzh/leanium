@@ -4,6 +4,9 @@
 //! their own, derived from that of the profile with HKDF-SHA-256. Only a profile that is
 //! encrypted and written to keeps any: everything here fails for a plaintext, read-only or
 //! ephemeral one, so that nothing ever gets to the disk in the clear.
+//!
+//! A file that was changed is refused, but an older one that somebody has put back as a whole
+//! is not noticed: that would need a record outside of the profile.
 
 use ring::hkdf::{Salt, HKDF_SHA256};
 use zeroize::Zeroizing;

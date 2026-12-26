@@ -1563,7 +1563,7 @@ fn text_is_rtl(doc: &Document, id: NodeId) -> bool {
         if kinds.any(|k| k.eq_ignore_ascii_case(own)) {
             return false;
         }
-        return doc.attr(id, atoms::VALUE).and_then(first) == Some(true);
+        return doc.current_value(id).and_then(first) == Some(true);
     }
     let mut at = doc.first_child(id);
     while let Some(n) = at {

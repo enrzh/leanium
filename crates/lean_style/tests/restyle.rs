@@ -1340,3 +1340,24 @@ fn a_comment_in_a_textarea_is_no_text() {
     let get = |name: &str| property_value(map.get(t).unwrap(), name).unwrap();
     assert_eq!([get("top"), get("left")], ["1px"; 2]);
 }
+
+#[test]
+fn what_is_typed_changes_states_and_no_attribute_selector() {
+    let html = "<style>input:placeholder-shown { z-index: 1 } input:invalid { z-index: 2 }\
+        input[value*=c] { z-index: 9 }</style><input type=email placeholder=x>";
+    let mut doc = lean_dom::parse_html(html.as_bytes(), None);
+    let input = doc.descendants(doc.root()).find(|n| doc.tag_name(*n) == Some("input")).unwrap();
+    let cx = StyleContext::new(800.0, 600.0);
+    let sheets = collect_sheets(&doc, &cx);
+    let mut map = compute_styles_with(&doc, &cx, &sheets);
+    let mut z = |value: Option<&str>| {
+        doc.set_typed_value(input, value).unwrap();
+        map.restyle(&doc, &cx, &sheets, &[StyleChange::value(input)]);
+        format!("{:?}", map.get(input).unwrap().layout.z_index)
+    };
+    assert_eq!(z(Some("c")), "Index(2)");
+    assert_eq!(z(Some("c@d")), "Auto");
+    assert_eq!(z(Some("")), "Index(1)");
+    assert_eq!(z(Some("c")), "Index(2)");
+    assert_eq!(z(None), "Index(1)");
+}

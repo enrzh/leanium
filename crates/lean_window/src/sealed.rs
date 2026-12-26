@@ -87,7 +87,7 @@ pub fn open(dir: &Path, keys: &dyn Keys) -> Result<Profile, String> {
         fs::rename(&next, dir).map_err(text)?;
     }
     let marked = dir.join(MARK).exists();
-    let old = if marked || !dir.join("layout").exists() { None } else { Some(open_profile(dir, None).map_err(failed)?) };
+    let old = if marked || has_secrets(dir) || !dir.join("layout").exists() { None } else { Some(open_profile(dir, None).map_err(failed)?) };
     if old.as_ref().is_some_and(|p| p.mode() == ProfileMode::ReadOnly) {
         // Someone works with it.
         return old.ok_or_else(String::new);
@@ -124,6 +124,14 @@ pub fn open(dir: &Path, keys: &dyn Keys) -> Result<Profile, String> {
     fs::rename(&next, dir).map_err(text)?;
     remove(&gone).map_err(text)?;
     open_profile(dir, Some(key)).map_err(failed)
+}
+
+/// Whether something is there that only an encrypted profile has. Then it is one, also if a
+/// copy or a restored backup has lost the [`MARK`]: taken for an old one, it would be deleted
+/// with all passwords.
+fn has_secrets(dir: &Path) -> bool {
+    let all = fs::read_dir(dir).into_iter().flatten().flatten();
+    all.into_iter().any(|f| f.file_name().to_string_lossy().starts_with("secret-"))
 }
 
 fn remove(dir: &PathBuf) -> io::Result<()> {
@@ -238,6 +246,23 @@ mod tests {
         set(&p, "a=1; Max-Age=1000");
         drop(p);
         assert_eq!(cookies(&open(&at, &keys).unwrap()).len(), 1);
+    }
+
+    #[test]
+    fn a_lost_mark_costs_no_passwords() {
+        let d = dir("mark");
+        let (at, keys) = (d.0.join("Default"), Pocket::default());
+        let p = open(&at, &keys).unwrap();
+        p.write_secrets("passwords", b"made up").unwrap();
+        set(&p, "a=1; Max-Age=1000");
+        drop(p);
+        fs::remove_file(at.join(MARK)).unwrap();
+        // Without the key it stays as it is.
+        assert!(open(&at, &Pocket(RefCell::default(), true)).is_err());
+        let p = open(&at, &keys).unwrap();
+        assert!(p.is_encrypted() && at.join(MARK).exists());
+        assert_eq!(p.read_secrets("passwords", 100).unwrap().as_deref().map(|b| &b[..]), Some(&b"made up"[..]));
+        assert_eq!(cookies(&p).len(), 1);
     }
 
     /// Uses the keychain of the user, so it only runs when asked for.

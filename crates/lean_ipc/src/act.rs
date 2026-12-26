@@ -148,6 +148,8 @@ pub struct Field {
     pub area: Area,
     /// It does not scroll.
     pub fixed: bool,
+    /// The user has come there by a click or Tab, and not script for him.
+    pub led: bool,
 }
 
 fn cut(text: &str, max: usize) -> &str {
@@ -387,6 +389,7 @@ impl Tell {
                     to.u32(f.number);
                     area_out(to, &f.area);
                     to.bool(f.fixed);
+                    to.bool(f.led);
                 });
             }
         }
@@ -438,7 +441,7 @@ impl Tell {
                 Tell::Permission { number, what, title: text(from, MAX_NOTICE)?, body: text(from, MAX_NOTICE)? }
             }
             15 => Tell::Login { name: text(from, MAX_NAME)?, password: secret(from)? },
-            16 => Tell::LoginField(from.option(|from| Ok(Field { number: from.u32()?, area: area_in(from)?, fixed: from.bool()? }))?),
+            16 => Tell::LoginField(from.option(|from| Ok(Field { number: from.u32()?, area: area_in(from)?, fixed: from.bool()?, led: from.bool()? }))?),
             _ => return Err(Fault::Value("what a page tells")),
         })
     }

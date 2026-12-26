@@ -43,7 +43,7 @@ use crate::host::{DialogKind, JsHost, LogLevel, NavigationKind, NavigationReques
 use crate::messages::{self, Mail, Packet, Waker};
 use crate::remotes::{self, Remote, Remotes, WindowMessage};
 use crate::runtime::JsConfig;
-use crate::state::{Heap, Shared};
+use crate::state::{Heap, Shared, State};
 use crate::strings::{js_name, js_str, to_text};
 
 /// Where a context keeps the number of its frame. 0 is V8's.
@@ -1699,6 +1699,36 @@ fn global_of(scope: Scope, args: Args, mut rv: Ret) {
     }
 }
 
+/// `currentValue(input)`: what is in it, or `null`; see [`lean_dom::Document::current_value`].
+fn current_value(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = node_arg(scope, args.get(0)) else { return rv.set_null() };
+    let State { doc, strings, .. } = &mut *ffi::shared(scope).state.borrow_mut();
+    match doc.typed_value(node) {
+        Some(typed) => rv.set(js_str(scope, typed).into()),
+        None => match strings.attr_value(scope, doc, node, lean_dom::atoms::VALUE) {
+            Some(value) => rv.set(value.into()),
+            None => rv.set_null(),
+        },
+    }
+}
+
+/// `setCurrentValue(input, text)`; with `null` the attribute counts again. That is no change
+/// of an attribute: observers and custom elements do not hear of it.
+fn set_current_value(scope: Scope, args: Args, _rv: Ret) {
+    let Some(node) = node_arg(scope, args.get(0)) else { return };
+    let text = args.get(1);
+    let text = if text.is_null_or_undefined() { None } else { to_text(scope, text) };
+    let state = &mut *ffi::shared(scope).state.borrow_mut();
+    if state.doc.typed_value(node) == text.as_deref() {
+        return;
+    }
+    let before = state.doc.current_value(node).map(str::to_owned);
+    if state.doc.set_typed_value(node, text.as_deref()).is_ok() && state.doc.current_value(node) != before.as_deref() {
+        // Styles and the layout follow as if it was the attribute.
+        state.record(crate::mutation::MutationRecord::Attribute { element: node, name: lean_dom::atoms::VALUE });
+    }
+}
+
 /// `nodeKind(value)`: the `nodeType` of a node of any document, or 0.
 fn node_kind(scope: Scope, args: Args, mut rv: Ret) {
     use lean_dom::NodeKind;
@@ -2003,6 +2033,8 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add_native(s, natives, "kinOf", kin_of_object);
     add_native(s, natives, "globalOf", global_of);
     add_native(s, natives, "nodeKind", node_kind);
+    add_native(s, natives, "currentValue", current_value);
+    add_native(s, natives, "setCurrentValue", set_current_value);
     add_native(s, natives, "adopt", adopt_node);
     add_native(s, natives, "navigate", navigate);
     add_native(s, natives, "callsFor", calls_for);

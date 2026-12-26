@@ -82,7 +82,7 @@ impl Bench {
         let options = Options {
             page_processes,
             page_program: page_processes.then(|| env!("CARGO_BIN_EXE_leanium-page").into()),
-            pasteboard: Some(Pasteboard { text: Arc::new(|| "copied".into()), put_picture: Arc::new(|_| false) }),
+            pasteboard: Some(Pasteboard { text: Arc::new(|| "copied".into()), put_picture: Arc::new(|_| false), put_secret: Arc::new(|_| false) }),
             notifier: Some(Notifier(Arc::new(show))),
             profile,
             ..Options::default()
@@ -131,14 +131,18 @@ impl Bench {
         self.until(question, |t| t.b.permission_question().as_deref() == Some(question));
     }
 
-    /// Clicks in the bar of the window until that counts: what has just come up does not.
+    /// Clicks in the bar of the window until that counts: what has just come up does not, and
+    /// a click that comes too early has it wait again.
     fn answer(&mut self, allow: bool) {
         let start = Instant::now();
         while self.b.permission_question().is_some() {
             assert!(start.elapsed() < Duration::from_secs(20));
             // In the middle of the button.
             self.press(SIZE.0 as f32 - if allow { 111.0 } else { 43.0 }, HEIGHT - 20.0);
-            self.step();
+            let pressed = Instant::now();
+            while self.b.permission_question().is_some() && pressed.elapsed() < Duration::from_millis(600) {
+                self.step();
+            }
         }
         assert!(start.elapsed() > Duration::from_millis(300), "it was answered before anyone could read it");
     }

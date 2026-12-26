@@ -14,6 +14,11 @@ pub(super) const PATIENCE: Duration = Duration::from_secs(120);
 /// What has just come up was not what the user wanted to click.
 const SETTLES: Duration = Duration::from_millis(500);
 
+/// Whether it has been in sight for long enough.
+pub(super) fn has_settled(since: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(since) >= SETTLES
+}
+
 /// The question that is meant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Which {
@@ -63,8 +68,14 @@ impl Browser {
         if self.zone_at(x, y) != Some(Zone::UrlBar) || x < ui::question_x(width) {
             return false;
         }
-        let since = self.tabs.get_mut(self.active).and_then(|t| t.since(which)).and_then(|s| *s);
-        if since.is_some_and(|s| now.saturating_duration_since(s) >= SETTLES) {
+        let since = self.tabs.get_mut(self.active).and_then(|t| t.since(which));
+        let settled = since.as_ref().and_then(|s| **s).is_some_and(|s| has_settled(s, now));
+        if !settled {
+            // The wait begins again: no series of clicks meant for something else gets through.
+            if let Some(since) = since {
+                *since = Some(now);
+            }
+        } else {
             match which {
                 Which::Password => {
                     if let Some(answer) = ui::answer_at(width, x) {

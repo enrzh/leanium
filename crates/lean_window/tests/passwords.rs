@@ -26,6 +26,9 @@ for (const t of ['focusin', 'mousedown', 'mouseup', 'click', 'mousemove', 'keydo
     addEventListener(t, () => { seen.add(t); document.title = [u.value, p.value, [...seen].sort().join(' ')].join('|'); }, true);
 </script>";
 
+/// Script that leads the user to the password with his first key.
+const LEADS: &str = "<script>document.forms[0].onsubmit = (e) => e.preventDefault(); addEventListener('keydown', () => p.focus(), { once: true })</script>";
+
 fn serve() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let at = format!("http://{}", listener.local_addr().unwrap());
@@ -46,7 +49,11 @@ fn serve() -> String {
                 }
             }
             let path = String::from_utf8_lossy(&got).split(' ').nth(1).unwrap_or("").to_owned();
-            let body = if path == "/in" { "<title>in</title>in" } else { LOGIN };
+            let body = match path.as_str() {
+                "/in" => "<title>in</title>in".to_owned(),
+                "/script" => format!("{LOGIN}{LEADS}"),
+                _ => LOGIN.to_owned(),
+            };
             let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
         }
     });
@@ -104,7 +111,10 @@ impl Bench {
 
     /// Clicks at a point of the window, a moment later than now.
     fn click(&mut self, x: f32, y: f32) {
-        let now = Instant::now() + Duration::from_secs(1);
+        self.click_at(x, y, Instant::now() + Duration::from_secs(1));
+    }
+
+    fn click_at(&mut self, x: f32, y: f32, now: Instant) {
         self.b.pointer_moved(x, y);
         self.b.pointer_pressed(Mods::default(), now);
         self.b.pointer_released(false, now);
@@ -124,9 +134,14 @@ impl Bench {
         self.until("rest", |t| t.b.settled());
     }
 
+    /// Presses a key, a moment later than now.
     fn key(&mut self, name: &str) {
+        self.key_at(name, Instant::now() + Duration::from_secs(1));
+    }
+
+    fn key_at(&mut self, name: &str, now: Instant) {
         let (k, m) = parse_key(name).unwrap();
-        self.b.key(&k, m, Instant::now());
+        self.b.key(&k, m, now);
         self.b.key_up(&k, m);
     }
 
@@ -217,6 +232,102 @@ fn keys_choose_among_several() {
         assert!(t.b.title().starts_with("||"));
         t.key("enter");
         t.until("the login", |t| t.b.title().starts_with(&format!("one|{SECRET}one|")));
+    });
+}
+
+#[test]
+fn what_comes_too_early_releases_nothing() {
+    both("early", |t, at| {
+        // From before the question is there, so that the first click is too early for sure.
+        let mut now = Instant::now();
+        t.login(at, "me", SECRET);
+        // The question waits as well, and each click has it wait again.
+        for _ in 0..5 {
+            t.click_at(400.0, HEIGHT - 20.0, now);
+            assert!(t.b.password_question().is_some());
+            now += Duration::from_millis(400);
+        }
+        assert!(t.b.answer_password(Answer::Save));
+
+        for by_key in [false, true] {
+            let mut now = Instant::now();
+            t.open(&format!("{at}/"));
+            t.field(1);
+            assert!(t.names().is_some());
+            let place = t.b.password_offer().unwrap().1;
+            // Together much longer than the list has to wait.
+            for i in 0..6 {
+                match by_key {
+                    true => t.key_at(if i % 2 == 0 { "down" } else { "enter" }, now),
+                    false => t.click_at(place.x + 10.0, place.y + ROW * 1.5, now),
+                }
+                now += Duration::from_millis(400);
+            }
+            t.quiet();
+            assert!(t.b.title().starts_with("||"), "{}", t.b.title());
+            assert!(t.names().is_some());
+            now += Duration::from_millis(200);
+            match by_key {
+                true => {
+                    t.key_at("down", now);
+                    t.key_at("enter", now);
+                }
+                false => t.click_at(place.x + 10.0, place.y + ROW * 1.5, now),
+            }
+            t.until("the login", |t| t.b.title().starts_with(&format!("me|{SECRET}|")));
+        }
+    });
+}
+
+#[test]
+fn the_question_ends_on_another_site() {
+    both("elsewhere", |t, at| {
+        t.login(at, "me", SECRET);
+        assert!(t.b.password_question().is_some());
+        // Another page of the site changes nothing.
+        t.open(&format!("{at}/"));
+        assert_eq!(t.b.password_question(), Some((at, "me", false)));
+        // Another origin of it neither: hosts without a name are a site with all their ports.
+        let other = serve();
+        t.open(&format!("{other}/"));
+        assert_eq!(t.b.password_question(), Some((at, "me", false)));
+        t.open("data:text/html,<title>x</title>x");
+        t.quiet();
+        assert_eq!(t.b.password_question(), None);
+        assert!(!t.b.answer_password(Answer::Save));
+        t.open(&format!("{at}/"));
+        assert_eq!((t.b.password_question(), t.names()), (None, None));
+        assert!(!t.dir.join("secret-passwords").exists());
+
+        // What is saved on the way belongs to the origin of the login only.
+        t.login(at, "me", SECRET);
+        t.open(&format!("{other}/"));
+        assert!(t.b.answer_password(Answer::Save));
+        t.field(1);
+        assert_eq!(t.names(), None);
+        t.open(&format!("{at}/"));
+        t.field(1);
+        assert_eq!(t.names(), Some(vec!["me".to_owned()]));
+    });
+}
+
+#[test]
+fn where_script_has_led_the_user_only_a_click_releases() {
+    both("led", |t, at| {
+        t.login(at, "me", SECRET);
+        assert!(t.b.answer_password(Answer::Save));
+        t.open(&format!("{at}/script"));
+        t.key("down");
+        t.until("the list", |t| t.names().is_some());
+        t.quiet();
+        for key in ["down", "enter", "up", "enter"] {
+            t.key(key);
+        }
+        t.quiet();
+        assert!(t.b.title().starts_with("||"), "{}", t.b.title());
+        let place = t.b.password_offer().expect("the list").1;
+        t.click(place.x + 10.0, place.y + ROW * 1.5);
+        t.until("the login", |t| t.b.title().starts_with(&format!("me|{SECRET}|")));
     });
 }
 

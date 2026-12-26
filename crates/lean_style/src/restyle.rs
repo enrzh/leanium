@@ -105,6 +105,13 @@ impl StyleChange {
         }
     }
 
+    /// For an `<input>` that has something else in it, see
+    /// [`Document::current_value`]. The same depends on it as on the attribute `value`,
+    /// which has not changed.
+    pub fn value(node: NodeId) -> Self {
+        StyleChange::Attribute { node, name: "value".into(), old: None }
+    }
+
     /// For a node that was inserted.
     pub fn inserted(node: NodeId) -> Self {
         StyleChange::Inserted { node }

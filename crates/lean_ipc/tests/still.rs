@@ -345,7 +345,8 @@ fn passwords_arrive_and_are_never_printed() {
     assert!(!format!("{fill:?} {login:?}").contains("made up"));
     there_and_back(fill.clone());
     there_and_back(login);
-    there_and_back(Up::Tell(Tell::LoginField(Some(Field { number: 1, area: [1.0, 2.0, 3.0, 4.0], fixed: true }))));
+    there_and_back(Up::Tell(Tell::LoginField(Some(Field { number: 1, area: [1.0, 2.0, 3.0, 4.0], fixed: true, led: false }))));
+    there_and_back(Up::Tell(Tell::LoginField(Some(Field { number: 2, area: [0.0; 4], fixed: false, led: true }))));
     there_and_back(Up::Tell(Tell::LoginField(None)));
     // The next message in the same buffer is still read.
     let mut both = frame::encode(1, &fill, 0).expect("fits").0;

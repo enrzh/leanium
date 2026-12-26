@@ -78,7 +78,7 @@ pub use languages::languages;
 #[cfg(target_os = "macos")]
 pub use mac_app::{add_menus, ask_before_quitting, has_url_to_open, take_app_events, watch_app, AppEvent};
 pub use motion::reduces_motion;
-pub use pasteboard::copy_png;
+pub use pasteboard::{copy_png, copy_secret};
 pub use pages::{page_size, PageString, PageVec, HEAP_LIMIT};
 pub use pressure::{OsPressure, OsPressureConfig, PressureLevel};
 #[cfg(target_os = "macos")]

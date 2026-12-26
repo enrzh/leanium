@@ -1118,6 +1118,7 @@ impl Document {
                     let attrs = from.attrs(src).map(|a| (a.namespace, a.name, a.value));
                     self.init_attrs(copy, attrs, |doc, name| doc.intern(from.atom_str(name)));
                     self.copy_names(Some((from, &mut names)), src, copy);
+                    self.copy_typed(from, src, copy);
                     if from.is_integration_point(src) {
                         self.mark_integration_point(copy);
                     }

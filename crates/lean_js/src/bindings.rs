@@ -900,7 +900,7 @@ const ABOUT_A_NODE: &[&str] = &[
     "assignSlot", "assigned", "assignedSlot", "attachShadow", "composedEvent", "composedPath", "eventPath",
     "retarget", "rootInfo", "shadowRoot",
     // Frames and forms
-    "chosenFiles", "filesSet", "frameDocument", "globalOf", "nodeKind", "submitForm",
+    "chosenFiles", "currentValue", "filesSet", "frameDocument", "globalOf", "nodeKind", "setCurrentValue", "submitForm",
     // Layout and media
     "computed", "imageSize", "imageSource", "list", "offset", "offsetParent", "offsetSize", "playing", "rect", "scrollBox",
     "scrollIntoView", "scrollTo", "setTop", "skipped", "start",

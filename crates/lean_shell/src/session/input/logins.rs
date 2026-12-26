@@ -35,6 +35,9 @@ pub struct LoginField {
     pub rect: Rect,
     /// It does not scroll with the page.
     pub fixed: bool,
+    /// The user has come there by a click or Tab. If not, script has led him there, who may
+    /// be about something else.
+    pub led: bool,
 }
 
 #[derive(Default)]
@@ -120,7 +123,7 @@ impl PageSession<'_> {
         let origin = self.security.origin().to_string();
         self.engine.doc(|d| {
             let field = sent_in(d, all)?;
-            let password = Secret::new(d.attr(field, a::VALUE)?);
+            let password = Secret::new(d.current_value(field)?);
             let name = name_for(d, all, all.iter().copied().find(|&n| is_password(d, n))?);
             let name = name.map(|n| forms::value(d, n).trim().to_owned()).unwrap_or_default();
             let short = name.len() <= MAX_NAME && password.expose().len() <= MAX_PASSWORD;
@@ -227,7 +230,7 @@ impl PageSession<'_> {
         }
         let (field, number) = (focus.filter(|_| l.fits)?, l.number);
         let (rect, fixed) = self.rect_of(field)?;
-        Some(LoginField { origin: self.security.origin().to_string(), number, rect, fixed })
+        Some(LoginField { origin: self.security.origin().to_string(), number, rect, fixed, led: self.input.led })
     }
 
     /// The user has released a login for the field with this number. It is for that field
@@ -253,7 +256,7 @@ impl PageSession<'_> {
     /// Changes the text of a field, for which script gets the events of typing.
     fn put_in(&mut self, node: NodeId, text: &str) {
         self.remember(node);
-        self.set_attr(node, "value", Some(text));
+        self.set_value(node, Some(text));
         let edited = self.input.edit.as_ref().is_some_and(|e| e.node == node);
         self.sync_edit();
         self.fire(node, "input", EventData::Input { input_type: "insertReplacementText".into(), data: None, is_composing: false });

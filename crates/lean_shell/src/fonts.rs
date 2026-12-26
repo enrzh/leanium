@@ -233,8 +233,8 @@ pub(crate) fn needed(doc: &Document, styles: &StyleMap, roots: &[NodeId]) -> Vec
             add(style, doc.text(child).unwrap_or(""));
         }
         if matches!(doc.tag(node), Some(a::INPUT | a::TEXTAREA)) {
-            for name in [a::VALUE, a::PLACEHOLDER] {
-                add(style, doc.attr(node, name).unwrap_or(""));
+            for text in [doc.current_value(node), doc.attr(node, a::PLACEHOLDER)] {
+                add(style, text.unwrap_or(""));
             }
         }
         if style.layout.display == Display::ListItem {

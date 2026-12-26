@@ -257,3 +257,36 @@ fn positions_by_type() {
         .collect();
     assert_eq!(all, [(1, 3), (1, 2), (2, 2), (2, 1), (3, 1)]);
 }
+
+#[test]
+fn what_is_typed_is_no_attribute() {
+    let mut d = parse_html(b"<p><input value=markup><b>x</b></p>", None);
+    let (p, input, b) = (find(&d, "p"), find(&d, "input"), find(&d, "b"));
+    let markup = serialize(&d, p);
+    assert_eq!((d.current_value(input), d.typed_value(input)), (Some("markup"), None));
+    d.set_typed_value(input, Some("typed")).unwrap();
+    assert_eq!((d.current_value(input), d.attr(input, atoms::VALUE)), (Some("typed"), Some("markup")));
+    assert_eq!(serialize(&d, p), markup);
+    // Another default does not change it.
+    d.set_attr(input, "value", "other").unwrap();
+    assert_eq!(d.current_value(input), Some("typed"));
+
+    let input_in = |d: &Document, top| d.descendants(top).find(|&n| d.tag(n) == Some(atoms::INPUT)).unwrap();
+    let copy = d.clone_node(p, true);
+    let copied = input_in(&d, copy);
+    let mut other = Document::new();
+    let there = other.import_node(&d, p, true);
+    let there = input_in(&other, there);
+    assert_eq!((d.current_value(copied), other.current_value(there)), (Some("typed"), Some("typed")));
+    d.set_typed_value(input, None).unwrap();
+    assert_eq!((d.current_value(input), d.current_value(copied)), (Some("other"), Some("typed")));
+
+    assert!(d.set_typed_value(b, Some("x")).is_err());
+    // Whoever gets the id next has nothing of it.
+    d.remove(copy).unwrap();
+    assert_eq!(d.typed_value(copied), None);
+    for _ in 0..8 {
+        let new = d.create_element("input");
+        assert_eq!(d.current_value(new), None);
+    }
+}

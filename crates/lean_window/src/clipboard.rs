@@ -52,6 +52,9 @@ pub struct Pasteboard {
     pub text: Arc<dyn Fn() -> String + Send + Sync>,
     /// Puts a PNG file on it. Called by the thread of the window. False if that failed.
     pub put_picture: Arc<dyn Fn(&[u8]) -> bool + Send + Sync>,
+    /// Puts a password on it, for this computer only and not for a history of what was
+    /// copied; an empty one clears it. As with the picture.
+    pub put_secret: Arc<dyn Fn(&str) -> bool + Send + Sync>,
 }
 
 impl std::fmt::Debug for Pasteboard {
@@ -63,7 +66,7 @@ impl std::fmt::Debug for Pasteboard {
 impl Pasteboard {
     /// That of the system.
     pub fn of_system() -> Pasteboard {
-        Pasteboard { text: Arc::new(read), put_picture: Arc::new(lean_sys::copy_png) }
+        Pasteboard { text: Arc::new(read), put_picture: Arc::new(lean_sys::copy_png), put_secret: Arc::new(put_secret) }
     }
 }
 
@@ -74,9 +77,16 @@ pub fn write(text: &str) {
     }
 }
 
-/// Leaves nothing on it.
-pub fn clear() {
-    imp::write("");
+fn put_secret(text: &str) -> bool {
+    if text.is_empty() {
+        imp::write("");
+        return true;
+    }
+    if cfg!(target_os = "macos") {
+        return lean_sys::copy_secret(text);
+    }
+    imp::write(text);
+    true
 }
 
 /// The text on the clipboard.

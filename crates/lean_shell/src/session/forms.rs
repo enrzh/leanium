@@ -159,7 +159,7 @@ pub(crate) fn value(doc: &Document, node: NodeId) -> String {
         Some(a::SELECT) => chosen(doc, node).map(|o| option_value(doc, o)).unwrap_or_default(),
         Some(a::INPUT) => {
             let fallback = if is_checkable(doc, node) { "on" } else { "" };
-            doc.attr(node, a::VALUE).unwrap_or(fallback).to_owned()
+            doc.current_value(node).unwrap_or(fallback).to_owned()
         }
         _ => doc.attr(node, a::VALUE).unwrap_or("").to_owned(),
     }

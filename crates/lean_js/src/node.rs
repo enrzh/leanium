@@ -1483,6 +1483,9 @@ impl State {
                         None => doc.set_attr_ns(copy, ns, name, &value),
                     };
                 }
+                if let Some(typed) = doc.typed_value(node).map(str::to_owned) {
+                    let _ = doc.set_typed_value(copy, Some(&typed));
+                }
                 self.policy.copy_touched(node, copy);
                 copy
             }

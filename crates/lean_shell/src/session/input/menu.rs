@@ -37,6 +37,7 @@ impl PageSession<'_> {
         let chosen = self.input.edit.as_ref().is_some_and(|e| e.node == field && !e.text.selection().is_empty());
         self.input.by_key = false;
         self.set_focus(Some(field));
+        self.led_to(Some(field));
         if !chosen && self.input.edit.as_ref().is_some_and(|e| e.node == field) {
             self.place_caret(point, false);
         }

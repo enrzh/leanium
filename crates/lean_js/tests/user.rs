@@ -249,3 +249,32 @@ fn leaving_the_full_screen_for_the_one_below() {
     js.run_until_idle(Duration::from_secs(1));
     check(&mut js, &[("log + document.fullscreenElement.id", "outa")]);
 }
+
+#[test]
+fn what_is_in_an_input_is_no_attribute() {
+    let (mut js, _) = page(
+        "<form id=f><input id=a value=markup placeholder=x><input id=p type=password placeholder=x><input id=h type=hidden value=1></form>",
+    );
+    check(
+        &mut js,
+        &[
+            ("var told = 0; new MutationObserver((all) => told += all.length).observe(f, { attributes: true, subtree: true }); a.value = 'typed'; p.value = 'made up'; a.value + p.value", "typedmade up"),
+            ("a.getAttribute('value') + p.getAttribute('value') + p.hasAttribute('value')", "markupnullfalse"),
+            ("f.innerHTML.includes('typed') || p.outerHTML.includes('made')", "false"),
+            ("document.querySelectorAll('[value^=ty], [value*=made]').length + ',' + document.querySelectorAll('[value=markup]').length", "0,1"),
+            ("a.defaultValue + ',' + p.defaultValue", "markup,"),
+            ("document.querySelectorAll(':placeholder-shown').length", "0"),
+            ("told", "0"),
+            ("var c = f.cloneNode(true).children; c[0].value + c[1].value + c[0].getAttribute('value') + c[0].defaultValue", "typedmade upmarkupmarkup"),
+            // Another default is no other value, until there is a reset.
+            ("a.setAttribute('value', 'new'); a.value + a.defaultValue", "typednew"),
+            ("new FormData(f), f.reset(); [a.value, p.value, h.value].join()", "new,,1"),
+            ("document.querySelectorAll(':placeholder-shown').length", "1"),
+            ("a.setAttribute('value', 'more'); a.value", "more"),
+            // These have nothing but the attribute.
+            ("h.value = '2'; h.getAttribute('value') + h.outerHTML.includes('2')", "2true"),
+            ("p.value = 'x'; p.type = 'text'; p.value + p.getAttribute('value')", "xnull"),
+            ("var n = document.createElement('input'); n.type = 'number'; n.setAttribute('value', '3'); n.stepUp(); n.value + n.getAttribute('value')", "43"),
+        ],
+    );
+}

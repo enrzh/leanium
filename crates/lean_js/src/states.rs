@@ -122,7 +122,7 @@ pub(crate) fn is_rtl(doc: &Document, id: NodeId) -> bool {
 fn text_is_rtl(doc: &Document, id: NodeId) -> bool {
     let first = |text: &str| text.chars().find_map(letter_is_rtl);
     if doc.tag(id) == Some(atoms::INPUT) {
-        return doc.attr(id, atoms::VALUE).and_then(first) == Some(true);
+        return doc.current_value(id).and_then(first) == Some(true);
     }
     let mut at = doc.first_child(id);
     while let Some(n) = at {

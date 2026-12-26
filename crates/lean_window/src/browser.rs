@@ -1702,6 +1702,7 @@ impl Browser {
         if self.keeper.take().is_some() {
             lean_sys::keep_crashes_quiet();
         }
+        self.take_back_copy();
         // A second call finds no tabs and writes nothing.
         self.write_session();
         self.tabs.clear();
@@ -3269,7 +3270,7 @@ impl Browser {
             // The release may have gone elsewhere.
             self.down.retain(|d| d.1 != *key);
         }
-        if self.menu_key(key, mods, now) || self.offer_key(key, mods, again) {
+        if self.menu_key(key, mods, now) || self.offer_key(key, mods, again, now) {
             return true;
         }
         // The page does not see this one, so it cannot keep the user in.
