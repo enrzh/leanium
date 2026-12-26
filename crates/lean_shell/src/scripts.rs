@@ -56,6 +56,12 @@ use crate::web_storage::{News, WebStorage};
 use crate::shadow::{adopted_texts, undefined, AdoptedTexts, ScopeCounts};
 use loading::{Loading, Orders};
 
+/// The links that send for something before it is needed.
+#[path = "preload.rs"]
+mod preload;
+
+use preload::{hollow, Links, Next, Place};
+
 /// Looks after the workers of a page.
 #[path = "minder.rs"]
 mod minder;
@@ -125,7 +131,7 @@ pub struct SettleReport {
 pub struct SettleRequest {
     /// The URL, without query and fragment.
     pub url: String,
-    /// What for: `script`, `module`, `resource`, `fetch`, `guess`.
+    /// What for: `script`, `module`, `resource`, `fetch`, `guess`, `preload`.
     pub what: &'static str,
     /// When it was sent, after `load`; zero if before that.
     pub sent: Duration,
@@ -251,6 +257,8 @@ pub(crate) enum Tag {
     Worker(u32, u32, bool),
     /// A script or module that the parser has not reached, by URL.
     Ahead(String, bool),
+    /// What a `<link rel=preload>` asks for, by element and number of its request.
+    Preload(NodeId, u64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -445,6 +453,9 @@ struct Driver {
     inserted_modules: Vec<(ModuleScript, String)>,
     /// URLs of modules that did not arrive.
     lost_modules: HashSet<String>,
+    links: Links,
+    /// The parser has made elements that were not looked at, see [`Driver::look`].
+    parses: bool,
     /// Not yet delivered.
     answers: VecDeque<Answer>,
     /// Requests under way that the `load` event waits for.
@@ -647,6 +658,8 @@ impl Driver {
             return Err(Box::new(Failed { message: "started twice".into(), document, loading: Some(loading) }));
         };
         let early = loading.preloads.drain(..).map(|url| (url, None)).collect();
+        let mut links = std::mem::take(&mut loading.links);
+        let answers = links.told.drain(..).map(|(link, loaded)| Answer::Resource(link, loaded)).collect();
         let import_maps = std::mem::take(&mut loading.import_maps);
         let bell = services.borrow().bell.clone();
         let streams = Streams::new(&orders.client, &orders.budget, bell, opts.workers, !clock.skips());
@@ -675,7 +688,9 @@ impl Driver {
             module_requests: HashMap::new(),
             inserted_modules: Vec::new(),
             lost_modules: HashSet::new(),
-            answers: VecDeque::new(),
+            links,
+            parses: false,
+            answers,
             blocking: 0,
             received: 0,
             cx,
@@ -831,6 +846,9 @@ impl Driver {
     /// Sends the requests that scripts have made.
     fn collect(&mut self) {
         self.follow_policies();
+        // First, so that a request for the same finds what the links have sent for.
+        self.drain_mutations();
+        self.mind_links();
         while let Some(entry) = self.services.borrow_mut().past.take_due() {
             self.answers.push_back(Answer::Travel(entry));
         }
@@ -929,6 +947,7 @@ impl Driver {
                                 parser_inserted: false,
                                 ..SubresourceRequest::new(target, Destination::Module)
                             });
+                            self.links.module_sent(&url);
                             self.submit(Tag::Module(url), script_job(request, &self.opts));
                         }
                         None => {
@@ -946,6 +965,7 @@ impl Driver {
         let violations = self.security.take_violations(self.services.borrow().referrer.as_deref());
         self.answers.extend(violations.into_iter().map(|v| Answer::Violation(Box::new(v))));
         self.drain_mutations();
+        self.mind_links();
         if !self.services.borrow().pictures.live {
             self.mind_pictures();
         }
@@ -1040,6 +1060,9 @@ impl Driver {
     fn drain_mutations(&mut self) -> bool {
         let new = self.js.take_mutations();
         let changed = !new.is_empty();
+        if changed || !new.freed.is_empty() {
+            self.js.with_document(|doc| self.links.follow(doc, &new));
+        }
         self.report.mutations += new.records.len();
         {
             let services = &mut *self.services.borrow_mut();
@@ -1096,6 +1119,8 @@ impl Driver {
                 self.report.fetched += 1;
                 let result = module_source(result);
                 self.note_failure(Some(url.clone()), &result);
+                let came = result.is_ok();
+                let waiting = self.links.module_landed(&url, came);
                 match self.early.remove(&url) {
                     Some(_) if !self.wanted.contains(&url) => {
                         self.early.insert(url, Some(result));
@@ -1105,6 +1130,10 @@ impl Driver {
                         self.answers.push_back(module_answer(&url, result));
                         self.deliver();
                     }
+                }
+                if !waiting.is_empty() {
+                    self.answers.extend(waiting.into_iter().map(|link| Answer::Resource(link, came)));
+                    self.deliver();
                 }
                 self.run_ready_modules();
             }
@@ -1117,6 +1146,12 @@ impl Driver {
             }
             // Only leaves `Orders::next` as what it stands for.
             Tag::Ahead(..) => {}
+            Tag::Preload(link, number) => {
+                if let Some(loaded) = self.links.landed(link, number, &result) {
+                    self.answers.push_back(Answer::Resource(link, loaded));
+                    self.deliver();
+                }
+            }
             Tag::Worker(id, worker, first) => {
                 let source = self.worker_source(worker, first, result);
                 self.answers.push_back(Answer::Worker(id, source));

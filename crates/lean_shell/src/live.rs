@@ -348,9 +348,10 @@ impl Live {
         if self.course.is_none() {
             if let Some(l) = &mut self.d.loading {
                 l.receive();
-                if !l.is_busy() && l.assets.is_empty() {
-                    self.d.loading = None;
-                }
+            }
+            self.d.hear_sheets();
+            if self.d.loading.as_ref().is_some_and(|l| !l.is_busy() && l.assets.is_empty()) {
+                self.d.loading = None;
             }
         }
         if self.course.is_none() && !self.loaded {
@@ -446,6 +447,9 @@ impl Live {
         if pressure == MemoryPressure::Critical && self.activity != Activity::Active {
             self.stop_busy(MIND, "memory is short");
         }
+        if pressure == MemoryPressure::Critical {
+            self.d.security.drop_preloads();
+        }
         self.d.js.low_memory(pressure);
     }
 
@@ -503,6 +507,7 @@ impl Live {
     /// The changes to the document since the last call.
     pub fn take_mutations(&mut self) -> Mutations {
         self.d.drain_mutations();
+        self.d.mind_links();
         std::mem::take(&mut self.d.mutations)
     }
 
