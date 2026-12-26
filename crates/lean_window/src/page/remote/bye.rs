@@ -69,8 +69,10 @@ impl Process {
         if !want.outlives || want.stream || *left >= MAX_LEFT || want.body.len() > MAX_LEFT_BYTES {
             return;
         }
+        // All pages together have a limit, too.
+        let Some(counted) = Left::of_request() else { return };
         *left += 1;
-        let (documents, counted) = (self.documents.clone(), Left::new());
+        let documents = self.documents.clone();
         let run = move || {
             // The process hears nothing of it.
             let _ = documents.fetch(want);

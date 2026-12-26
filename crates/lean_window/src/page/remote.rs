@@ -424,7 +424,10 @@ impl Process {
         let (documents, port, mailbox) = (self.documents.clone(), self.port.clone(), self.mailbox.clone());
         let common = self.common.clone();
         // The browser waits a moment for it before it ends.
-        let left = want.outlives.then(lean_shell::Left::new);
+        let left = if want.outlives { lean_shell::Left::of_request() } else { None };
+        if want.outlives && left.is_none() {
+            return self.send(about, Down::Refused("too much is sent with keepalive".into()));
+        }
         let spawned = std::thread::Builder::new().name("page-fetch".into()).spawn(move || {
             // A page that is gone hears nothing of it.
             let answer = documents.fetch(want);

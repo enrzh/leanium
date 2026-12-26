@@ -11,7 +11,8 @@
 //! as much waits here the thread stops reading, so that the server notices.
 //!
 //! Requests with `keepalive` go on without the page. They are small, and
-//! nobody waits for them.
+//! nobody waits for them. Once the page is gone, they end with the head of the
+//! answer, as nobody can read the rest.
 
 use super::*;
 use crate::security::{stream_subresource, Carriage, Part};
@@ -21,9 +22,20 @@ use std::sync::{MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
 use crate::script_host::Bell;
+use crate::threads;
 
 /// The requests that go on although their pages may be gone.
 static LEFT_BEHIND: AtomicUsize = AtomicUsize::new(0);
+/// Those of them that are requests.
+static REQUESTS: AtomicUsize = AtomicUsize::new(0);
+/// Most of those in the whole process, whatever number of documents they are of:
+/// each has a thread.
+const MAX_REQUESTS: usize = 256;
+
+/// Counts one more, unless there are `most`.
+fn count(all: &AtomicUsize, most: usize) -> bool {
+    all.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < most).then_some(n + 1)).is_ok()
+}
 
 /// How many `keepalive` requests are under way in this process. Before it ends
 /// it should give them a moment.
@@ -32,20 +44,35 @@ pub fn left_behind() -> usize {
 }
 
 /// Counts one of them, or something else that is worth that moment.
-pub struct Left(());
+pub struct Left {
+    is_request: bool,
+}
 
 impl Left {
     /// From now on, until this is dropped.
     #[allow(clippy::new_without_default)]
     pub fn new() -> Left {
         LEFT_BEHIND.fetch_add(1, Ordering::AcqRel);
-        Left(())
+        Left { is_request: false }
+    }
+
+    /// The same for a request that nobody waits for. `None` if there are too
+    /// many of them; then it must not be made.
+    pub fn of_request() -> Option<Left> {
+        if !count(&REQUESTS, MAX_REQUESTS) {
+            return None;
+        }
+        LEFT_BEHIND.fetch_add(1, Ordering::AcqRel);
+        Some(Left { is_request: true })
     }
 }
 
 impl Drop for Left {
     fn drop(&mut self) {
         LEFT_BEHIND.fetch_sub(1, Ordering::AcqRel);
+        if self.is_request {
+            REQUESTS.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
@@ -72,6 +99,10 @@ struct Stream {
     /// The page has taken something, or wants no more.
     room: Condvar,
     cancelled: AtomicBool,
+    /// The page is gone: the request goes on until it is answered.
+    left: AtomicBool,
+    /// Until when the thread waits for script to read, if not for ever.
+    until: Option<Instant>,
     how: Carriage,
 }
 
@@ -82,10 +113,28 @@ struct Arrived {
     end: Option<Result<(), String>>,
     /// Script may not see the body.
     opaque: bool,
+    /// The head has arrived.
+    answered: bool,
+    /// Script has not read in time.
+    late: bool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a `keepalive` request takes of the limits of its document.
+struct Kept {
+    of: Arc<(AtomicUsize, AtomicUsize)>,
+    size: usize,
+    _left: Left,
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        self.of.0.fetch_sub(self.size, Ordering::Relaxed);
+        self.of.1.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 struct Order {
@@ -179,7 +228,9 @@ impl Streams {
         // likes. What nobody waits for has its time.
         let patient = self.max_bytes > 0 && !keepalive;
         let how = Carriage { patient, unhurried: keepalive, ..Carriage::default() };
-        let stream = Arc::new(Stream { how, ..Stream::default() });
+        // Script may keep an answer and never read it.
+        let until = keepalive.then(|| Instant::now() + job.timeout);
+        let stream = Arc::new(Stream { how, until, ..Stream::default() });
         let order = Order { stream: stream.clone(), job, page: page.clone() };
         if keepalive {
             self.leave_behind(order)?;
@@ -199,16 +250,16 @@ impl Streams {
         if bytes.load(Ordering::Relaxed) + size > MAX_KEPT.0 || number.load(Ordering::Relaxed) >= MAX_KEPT.1 {
             return Err("too much is sent with keepalive".into());
         }
+        let left = Left::of_request().ok_or("too much is sent with keepalive in all pages")?;
         bytes.fetch_add(size, Ordering::Relaxed);
         number.fetch_add(1, Ordering::Relaxed);
-        let (common, kept, left) = (self.common.clone(), self.kept.clone(), Left::new());
-        std::thread::spawn(lean_sys::same_job(move || {
-            let _left = left;
+        let kept = Kept { of: self.kept.clone(), size, _left: left };
+        let common = self.common.clone();
+        let run = move || {
             common.fetch(order);
-            kept.0.fetch_sub(size, Ordering::Relaxed);
-            kept.1.fetch_sub(1, Ordering::Relaxed);
-        }));
-        Ok(())
+            drop(kept);
+        };
+        threads::start("keepalive", run).map(drop).map_err(|e| format!("no thread for the request: {e}"))
     }
 
     /// Leaves threads to requests that take long, and starts others for what
@@ -232,8 +283,18 @@ impl Streams {
             queue.workers += 1;
             let (common, since, retired) = (self.common.clone(), Arc::default(), Arc::default());
             let theirs = (Arc::clone(&since), Arc::clone(&retired));
-            let thread = std::thread::spawn(lean_sys::same_job(move || common.work(&theirs.0, &theirs.1)));
+            let Ok(thread) = threads::start("fetch", move || common.work(&theirs.0, &theirs.1)) else {
+                queue.workers -= 1;
+                break;
+            };
             self.threads.push(Worker { thread, since, retired });
+        }
+        // Without a thread that will come to them, they fail.
+        if queue.workers == 0 && !queue.orders.is_empty() {
+            for order in queue.orders.drain(..) {
+                lock(&order.stream.state).end = Some(Err("there is no thread for the request".into()));
+            }
+            self.common.tell();
         }
     }
 
@@ -246,10 +307,8 @@ impl Streams {
     fn cancel(&mut self, id: u32) -> Option<u64> {
         let open = self.open.remove(&id)?;
         let _ = open.page.take_info(id);
-        if !open.keepalive {
-            open.stream.cancel();
-            lock(&self.common.queue).orders.retain(|o| !Arc::ptr_eq(&o.stream, &open.stream));
-        }
+        open.stream.cancel();
+        lock(&self.common.queue).orders.retain(|o| !Arc::ptr_eq(&o.stream, &open.stream));
         Some(open.flight)
     }
 
@@ -296,7 +355,10 @@ impl Drop for Streams {
     fn drop(&mut self) {
         let ids: Vec<u32> = self.open.keys().copied().collect();
         for id in ids {
-            self.cancel(id);
+            match self.open.get(&id).filter(|o| o.keepalive) {
+                Some(open) => open.stream.leave(),
+                None => drop(self.cancel(id)),
+            }
         }
         lock(&self.common.queue).orders.clear();
         for w in self.threads.drain(..) {
@@ -319,8 +381,24 @@ impl Stream {
         self.how.cancel.cancel();
     }
 
-    fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Relaxed)
+    /// Nobody can read the answer any more, but the request is to reach the
+    /// server. What has arrived goes, and the thread does not wait for room.
+    fn leave(&self) {
+        let answered = {
+            let mut state = lock(&self.state);
+            self.left.store(true, Ordering::Relaxed);
+            state.data = Vec::new();
+            self.room.notify_all();
+            state.answered
+        };
+        if answered {
+            self.how.cancel.cancel();
+        }
+    }
+
+    /// Whether somebody may read what arrives.
+    fn is_wanted(&self) -> bool {
+        !(self.cancelled.load(Ordering::Relaxed) || self.left.load(Ordering::Relaxed))
     }
 
     /// Takes a part from the network. Waits while there is too much. Returns
@@ -329,19 +407,31 @@ impl Stream {
         let mut state = lock(&self.state);
         match part {
             Part::Head(response) => {
+                state.answered = true;
                 state.opaque = response.tainting == Tainting::Opaque;
                 let r = response.filtered();
                 state.head = Some(FetchResponse { status: r.status, url: r.final_url, headers: r.headers, body: r.body });
             }
             Part::Data(_) if state.opaque => {}
             Part::Data(data) => {
-                while state.data.len() >= ENOUGH && !self.is_cancelled() {
-                    state = self.room.wait(state).unwrap_or_else(PoisonError::into_inner);
+                while state.data.len() >= ENOUGH && self.is_wanted() {
+                    let Some(until) = self.until else {
+                        state = self.room.wait(state).unwrap_or_else(PoisonError::into_inner);
+                        continue;
+                    };
+                    let rest = until.saturating_duration_since(Instant::now());
+                    if rest.is_zero() {
+                        state.late = true;
+                        return false;
+                    }
+                    state = self.room.wait_timeout(state, rest).unwrap_or_else(PoisonError::into_inner).0;
                 }
-                state.data.extend_from_slice(data);
+                if self.is_wanted() {
+                    state.data.extend_from_slice(data);
+                }
             }
         }
-        !self.is_cancelled()
+        self.is_wanted()
     }
 }
 
@@ -399,6 +489,10 @@ impl Common {
             more
         });
         self.budget.record(size, !local);
+        // A part of the answer must not look like all of it.
+        if lock(&stream.state).late {
+            return Err("the answer was not read in time".into());
+        }
         result
     }
 }
@@ -497,5 +591,77 @@ impl Driver {
             let error = NETWORK_ERROR.to_owned();
             if begun { self.js.end_response(id, Err(error)) } else { self.js.complete_fetch(id, Err(error)) }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A thread that has more for a stream which is full.
+    fn waits(stream: Stream) -> (Arc<Stream>, JoinHandle<bool>) {
+        let stream = Arc::new(stream);
+        lock(&stream.state).data = vec![0; ENOUGH];
+        let theirs = stream.clone();
+        (stream, std::thread::spawn(move || theirs.take(Part::Data(b"more"))))
+    }
+
+    #[test]
+    fn an_answer_that_nobody_can_read_holds_up_no_thread() {
+        for abort in [false, true] {
+            let (stream, thread) = waits(Stream::default());
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(!thread.is_finished());
+            if abort {
+                stream.cancel();
+            } else {
+                stream.leave();
+                assert!(lock(&stream.state).data.is_empty());
+            }
+            assert!(!thread.join().unwrap(), "more was wanted");
+        }
+    }
+
+    #[test]
+    fn a_request_that_is_left_goes_on_until_it_is_answered() {
+        let stream = Stream::default();
+        stream.leave();
+        assert!(!stream.how.cancel.is_cancelled());
+        let stream = Stream::default();
+        lock(&stream.state).answered = true;
+        stream.leave();
+        assert!(stream.how.cancel.is_cancelled());
+    }
+
+    #[test]
+    fn script_that_does_not_read_has_its_time() {
+        let until = Some(Instant::now() + Duration::from_millis(40));
+        let (stream, thread) = waits(Stream { until, ..Stream::default() });
+        assert!(!thread.join().unwrap());
+        assert!(lock(&stream.state).late);
+    }
+
+    #[test]
+    fn all_pages_together_have_a_limit() {
+        let all = AtomicUsize::new(0);
+        assert!(count(&all, 2) && count(&all, 2) && !count(&all, 2));
+        all.fetch_sub(1, Ordering::AcqRel);
+        assert!(count(&all, 2) && !count(&all, 2));
+    }
+
+    #[test]
+    fn without_threads_requests_fail() {
+        let opts = LoadOptions::default();
+        let budget = Arc::new(Budget::new(&opts, Instant::now()));
+        let client = Arc::new(Client::new(lean_net::ClientConfig::default()));
+        let mut streams = Streams::new(&client, &budget, Bell::default(), 2, true);
+        let page = Arc::new(PageSecurity::new(&Url::parse("http://a.test/").unwrap(), &[], None));
+        let job = || script_job(SubresourceRequest::new(Url::parse("data:,x").unwrap(), Destination::Connect), &opts);
+        crate::threads::without(|| {
+            assert!(streams.send(1, job(), &page, 1, true).is_err());
+            assert_eq!(streams.kept.1.load(Ordering::Relaxed), 0);
+            streams.send(2, job(), &page, 2, false).unwrap();
+        });
+        assert!(matches!(streams.next(|_| 0), Some((2, News::End(Err(_))))));
     }
 }
