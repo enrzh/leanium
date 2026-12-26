@@ -4,6 +4,8 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -42,13 +44,17 @@ struct Bench {
 
 impl Bench {
     fn new(pages: Vec<(&'static str, &'static str, Vec<u8>)>) -> Bench {
+        Bench::with(pages, env!("CARGO_BIN_EXE_leanium-page").into())
+    }
+
+    fn with(pages: Vec<(&'static str, &'static str, Vec<u8>)>, program: PathBuf) -> Bench {
         let asked = Asked::default();
         let at = serve(pages, asked.clone());
         let (tx, wake) = channel();
         let waker = Arc::new(move || {
             let _ = tx.send(());
         });
-        let options = Options { page_processes: true, page_program: Some(env!("CARGO_BIN_EXE_leanium-page").into()), system_pressure: false, ..Options::default() };
+        let options = Options { page_processes: true, page_program: Some(program), system_pressure: false, ..Options::default() };
         Bench { b: Browser::new(options, SIZE, 1.0, waker), pixels: vec![0; (SIZE.0 * SIZE.1) as usize], wake, at, asked }
     }
 
@@ -181,14 +187,20 @@ fn a_change_in_a_box_is_shown() {
     }
 }
 
-#[test]
-fn a_process_starts_while_its_document_is_fetched() {
+/// The program for pages, and a file to which each one that starts adds its number.
+fn signed(name: &str) -> (PathBuf, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("ahead-{}", std::process::id()));
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let (program, sign) = (dir.join("page"), dir.join("started"));
-    std::fs::write(&program, format!("#!/bin/sh\n: > '{}'\nexec '{}'\n", sign.display(), env!("CARGO_BIN_EXE_leanium-page"))).unwrap();
+    std::fs::write(&program, format!("#!/bin/sh\necho $$ >> '{}'\nexec '{}'\n", sign.display(), env!("CARGO_BIN_EXE_leanium-page"))).unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (program, sign)
+}
+
+#[test]
+fn a_process_starts_while_its_document_is_fetched() {
+    let (program, sign) = signed("ahead");
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let at = format!("http://127.0.0.1:{}/", listener.local_addr().unwrap().port());
     let seen = sign.clone();
@@ -221,13 +233,32 @@ fn a_process_starts_while_its_document_is_fetched() {
 }
 
 #[test]
-fn an_answer_without_a_page_leaves_the_old_one() {
-    // The process that was started for it ends unused.
-    let mut t = Bench::new(vec![("/", "text/html", b"<!doctype html><title>t</title>".to_vec()), ("/file", "application/octet-stream", vec![0; 9])]);
+fn a_process_without_a_page_ends() {
+    // Neither an error nor an answer without a page has any use for it.
+    let (program, sign) = signed("unused");
+    let mut t = Bench::with(vec![("/", "text/html", b"<!doctype html><title>t</title>".to_vec())], program);
+    let nothing = TcpListener::bind("127.0.0.1:0").unwrap();
+    let empty = format!("http://{}/", nothing.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in nothing.incoming().flatten() {
+            std::thread::spawn(move || {
+                let lines = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok);
+                lines.take_while(|l| !l.is_empty()).for_each(drop);
+                let _ = write!(stream, "HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n");
+            });
+        }
+    });
+    // Nobody listens there any more.
+    let closed = format!("http://{}/", TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap());
+    let started = || std::fs::read_to_string(&sign).unwrap_or_default().lines().map(str::to_owned).collect::<Vec<_>>();
+    let runs = |id: &str| Command::new("ps").args(["-p", id]).output().unwrap().status.success();
     t.go("/");
-    let there = t.b.page_processes().0;
-    t.b.navigate(&format!("{}/file", t.at), Instant::now());
-    t.until("the answer", |t| t.asked.lock().unwrap().iter().any(|p| p == "/file"));
-    t.until("the old page", |t| !t.b.loading());
-    assert_eq!((t.b.title(), t.b.page_processes().0), ("t", there));
+    assert_eq!(started().len(), 1);
+    t.b.navigate(&empty, Instant::now());
+    t.until("no page", |t| !t.b.loading());
+    assert_eq!(t.b.title(), "t");
+    t.b.navigate(&closed, Instant::now());
+    t.until("the error", |t| !t.b.loading() && t.b.complete() && t.b.title() != "t");
+    // One that was given up before it ran has not signed, so there may be fewer than three.
+    t.until("the end of all of them", |_| !started().iter().any(|id| runs(id)));
 }

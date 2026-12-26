@@ -501,6 +501,8 @@ fn run(
         .then(|| ahead::Ahead::start(shared.page_program.clone(), post.id as u32, mailbox.clone(), shared.pages.clone()))
         .flatten();
     let Some((mut arrived, mut failed)) = fetch(shared, to, storage.clone(), viewport, dialogs, &post) else { return };
+    // The page that explains an error is shown here, and stays.
+    let ahead = ahead.filter(|_| !failed);
     if cancel.is_cancelled() {
         return;
     }

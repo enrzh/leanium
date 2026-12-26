@@ -297,7 +297,11 @@ fn serve() -> Result<(), String> {
     let open = match first {
         Ok(Heard::Browser(_, Down::Open(open))) => open,
         // It is for frames of pages in other processes.
-        Ok(Heard::Browser(about, first @ Down::Far(_))) => return show_far((about, first), &port, (&messages, bell), dialogs, requests),
+        Ok(Heard::Browser(about, first @ Down::Far(_))) => {
+            // Each frame has its own.
+            drop(fonts);
+            return show_far((about, first), &port, (&messages, bell), dialogs, requests);
+        }
         Ok(Heard::Browser(_, Down::Work(piece))) => return work(piece, &port, &messages),
         Ok(Heard::Leave | Heard::End) => return Ok(()),
         Ok(_) => return Err("no document to begin with".into()),

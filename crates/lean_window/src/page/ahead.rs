@@ -37,7 +37,7 @@ impl Ahead {
             // If nobody waits any more, the process ends with this.
             drop(to.send(process));
         };
-        let thread = std::thread::Builder::new().name("page start".into()).stack_size(128 << 10);
+        let thread = std::thread::Builder::new().name("page start".into()).stack_size(256 << 10);
         thread.spawn(lean_sys::same_job(run)).ok()?;
         Some(Ahead { begun, wanted })
     }
