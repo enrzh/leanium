@@ -138,7 +138,9 @@ anything (`lean_sys::fence`). What they send is checked and bounded by `lean_ipc
 - `leanium-page` (experiment, `leanium-window --page-processes`): the document,
   its scripts, layout and raster of one page. It has no network, no profile
   and no cookies. The browser fetches for it and applies the rules of the
-  security layer itself (`lean_ipc::want`, `lean_window::page::remote`). It has the
+  security layer itself (`lean_ipc::want`, `lean_window::page::remote`). The browser also
+  asks the font service of the system for it (`lean_paint::ask_through`), and it links no
+  AppKit (`lean_window/build.rs`): each would cost memory in every process. It has the
   connections of WebSockets, starts the decoders and opens the loudspeakers for it
   (`lean_window::page::help`, `lean_shell::far`), and asks the user: lists, files,
   dialogs, downloads, find, printing (`remote/desk.rs`). Frames of the same site

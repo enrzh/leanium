@@ -234,6 +234,11 @@ fn favors_and_deeds_arrive_as_sent() {
     there_and_back(Down::Deed(Deed::Find("words".into())));
     there_and_back(Down::Deed(Deed::FindNext { back: true }));
     there_and_back(Down::Deed(Deed::Print));
+    for language in [None, Some("zh-TW".to_owned())] {
+        there_and_back(Up::Favor(Favor::Family { script: *b"Hani", language }));
+    }
+    // Any four bytes are a script here; what they mean is for the browser to say.
+    there_and_back(Up::Favor(Favor::Family { script: [0, 255, 7, 32], language: None }));
     there_and_back(Up::Favor(Favor::Save { url: "data:,a".into(), name: "a".into(), by: 3 }));
     there_and_back(Up::Saved(Saved::Head { name: "a".into(), mime: "text/plain".into(), length: 1, by: 3 }));
     there_and_back(Up::Saved(Saved::Page {

@@ -19,6 +19,8 @@ const MAX_LIST: usize = 1 << 20;
 pub const MAX_FILES: usize = 1000;
 /// Longest name of a file.
 pub const MAX_NAME: usize = 1024;
+/// Longest language in [`Favor::Family`].
+const MAX_LANGUAGE: usize = 32;
 /// Most bytes of a file that are asked for at once.
 pub const MAX_READ: usize = 1 << 20;
 /// Most rectangles of a kind in [`Marks`].
@@ -195,6 +197,14 @@ pub enum Favor {
         more: bool,
         /// The one that the user has gone to, from 0: one of these.
         at: Option<u32>,
+    },
+    /// The family that the system shows a script in. The answer is a
+    /// [`Down::Bytes`](crate::still::Down::Bytes) with the same `about`.
+    Family {
+        /// Its tag (ISO 15924).
+        script: [u8; 4],
+        /// Preferably for this one (BCP 47).
+        language: Option<String>,
     },
 }
 
@@ -599,6 +609,11 @@ impl Favor {
                 to.bool(*more);
                 to.option(*at, Writer::u32);
             }
+            Favor::Family { script, language } => {
+                to.u8(7);
+                to.u32(u32::from_be_bytes(*script));
+                to.option(language.as_deref(), |to, l| to.text(cut(l, MAX_LANGUAGE)));
+            }
         }
     }
 
@@ -623,6 +638,7 @@ impl Favor {
                 }
                 Favor::Found { count, more, at }
             }
+            7 => Favor::Family { script: from.u32()?.to_be_bytes(), language: from.option(|from| text(from, MAX_LANGUAGE))? },
             _ => return Err(Fault::Value("favor")),
         })
     }

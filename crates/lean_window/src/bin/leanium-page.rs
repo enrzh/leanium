@@ -279,6 +279,10 @@ fn serve() -> Result<(), String> {
     let cancel = Cancel::default();
     let stop = cancel.clone();
     thread.spawn(move || read(from, to, theirs, answers, bytes, stop)).map_err(told)?;
+    let (asks, own) = (port.clone(), reads.clone());
+    // The font service of the system takes more memory than a small page. A service worker has
+    // no such question: what it may say to the browser is another matter.
+    let through = move |script, language: Option<&str>| own.family(script, language, |number, favor| send(&asks, number, Up::Favor(favor)).is_ok());
     let asks = port.clone();
     lean_shell::session::read_handed_through(move |file, start, into| {
         reads.read(file, start, into, |number, favor| send(&asks, number, Up::Favor(favor)).is_ok())
@@ -295,11 +299,15 @@ fn serve() -> Result<(), String> {
         first => first.map_err(|_| ()),
     };
     let open = match first {
-        Ok(Heard::Browser(_, Down::Open(open))) => open,
+        Ok(Heard::Browser(_, Down::Open(open))) => {
+            lean_paint::ask_through(through);
+            open
+        }
         // It is for frames of pages in other processes.
         Ok(Heard::Browser(about, first @ Down::Far(_))) => {
             // Each frame has its own.
             drop(fonts);
+            lean_paint::ask_through(through);
             return show_far((about, first), &port, (&messages, bell), dialogs, requests);
         }
         Ok(Heard::Browser(_, Down::Work(piece))) => return work(piece, &port, &messages),

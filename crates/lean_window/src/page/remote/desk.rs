@@ -366,7 +366,7 @@ impl Remote<'_> {
             }
             Favor::Found { .. } => return Ok(None),
             // Answered where it arrives.
-            Favor::Read { .. } => return Ok(None),
+            Favor::Read { .. } | Favor::Family { .. } => return Ok(None),
         };
         Ok(Some(PageEvent::Update(about, update)))
     }

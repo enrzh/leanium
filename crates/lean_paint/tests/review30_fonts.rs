@@ -5,6 +5,9 @@
 #[path = "../src/installed.rs"]
 #[allow(dead_code)]
 mod installed;
+#[path = "../src/fallback.rs"]
+#[allow(dead_code)]
+mod fallback;
 
 /// What `installed.rs` takes from the crate.
 mod glyphs {
