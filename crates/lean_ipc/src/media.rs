@@ -30,6 +30,11 @@
 //!   Draw --------------------------->
 //!            <------------------------   Size, Piece ... | Nothing
 //!   Forget -------------------------->   (no answer)
+//!
+//!   Paper, Data ... ---------------->
+//!            <------------------------   Sheets | Locked | Nothing
+//!   Sheet -------------------------->
+//!            <------------------------   Piece ... | Nothing
 //! ```
 //!
 //! How many bytes belong to `Data` is said before them. How many pixels a
@@ -40,11 +45,19 @@ use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 0x6465_636f_0002;
+pub const BUILD: u64 = 0x6465_636f_0003;
 /// Longest [`Order::Data`] and [`News::Piece`].
 pub const MAX_DATA: usize = 256 << 10;
 /// Longest file of a picture.
 pub const MAX_PICTURE: usize = 64 << 20;
+/// Longest PDF file.
+pub const MAX_PAPER: usize = 32 << 20;
+/// Most pages of one that are told of.
+pub const MAX_SHEETS: usize = 5000;
+/// Longest side of a page, in points.
+pub const MAX_SHEET_SIDE: f32 = 200_000.0;
+/// Most pixels of a page that are drawn at once.
+pub const MAX_SHEET_AREA: u64 = 1 << 24;
 /// Longest compressed frame of a film.
 pub const MAX_FRAME: usize = 16 << 20;
 /// Most bytes of a sound file that are asked for at once.
@@ -74,6 +87,8 @@ const FORGET: u16 = FIRST_OWN + 104;
 const DATA: u16 = FIRST_OWN + 105;
 const PACKETS: u16 = FIRST_OWN + 106;
 const PACKET: u16 = FIRST_OWN + 107;
+const PAPER: u16 = FIRST_OWN + 108;
+const SHEET: u16 = FIRST_OWN + 109;
 
 const NOTHING: u16 = FIRST_OWN + 96;
 const DONE: u16 = FIRST_OWN + 97;
@@ -82,6 +97,8 @@ const OPENED: u16 = FIRST_OWN + 99;
 const SAMPLES: u16 = FIRST_OWN + 100;
 const SIZE: u16 = FIRST_OWN + 101;
 const PIECE: u16 = FIRST_OWN + 102;
+const SHEETS: u16 = FIRST_OWN + 103;
+const LOCKED: u16 = FIRST_OWN + 104;
 
 /// From the browser. All go the same lane, so that they stay in order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,7 +148,20 @@ pub enum Order {
     Draw(u64),
     /// Nobody wants the picture with this number any more.
     Forget(u64),
-    /// Bytes of a picture or a frame.
+    /// Open the PDF file that follows, with so many bytes.
+    Paper(u32),
+    /// Draw a part of one of its pages.
+    Sheet {
+        /// Counted from 0.
+        number: u32,
+        /// The size of the whole page in pixels, as the bits of an `f32`.
+        page: [u32; 2],
+        /// Where its upper left corner is in the picture, in the same way.
+        corner: [u32; 2],
+        /// The size of the picture.
+        size: [u32; 2],
+    },
+    /// Bytes of a picture, a frame or a PDF file.
     Data(Vec<u8>),
 }
 
@@ -153,6 +183,8 @@ impl Message for Order {
             Order::Frame(_) => FRAME,
             Order::Draw(_) => DRAW,
             Order::Forget(_) => FORGET,
+            Order::Paper(_) => PAPER,
+            Order::Sheet { .. } => SHEET,
             Order::Data(_) => DATA,
         }
     }
@@ -166,7 +198,11 @@ impl Message for Order {
                 to.u32(*length);
             }
             Order::Sound(v) | Order::Seek(v) | Order::Draw(v) | Order::Forget(v) => to.u64(*v),
-            Order::Read(v) | Order::Frame(v) => to.u32(*v),
+            Order::Read(v) | Order::Frame(v) | Order::Paper(v) => to.u32(*v),
+            Order::Sheet { number, page, corner, size } => {
+                to.u32(*number);
+                [page, corner, size].into_iter().flatten().for_each(|v| to.u32(*v));
+            }
             Order::Film { sps, pps, prefix, width, height } => {
                 to.list(sps, |to, set| to.bytes(set));
                 to.list(pps, |to, set| to.bytes(set));
@@ -182,7 +218,8 @@ impl Message for Order {
         Some(Rule::bulk(match kind {
             PICTURE => 20,
             SOUND | SEEK | DRAW | FORGET => 8,
-            READ | FRAME => 4,
+            READ | FRAME | PAPER => 4,
+            SHEET => 28,
             BYTES => 4 + MAX_WANT,
             FILM => 2 * (4 + MAX_SETS * (4 + MAX_SET)) + 9,
             DATA => 4 + MAX_DATA,
@@ -207,6 +244,12 @@ impl Message for Order {
             READ => Order::Read(up_to(from.u32()?, MAX_READ as usize, "samples")?),
             FILM => Order::Film { sps: sets(from)?, pps: sets(from)?, prefix: from.u8()?, width: from.u32()?, height: from.u32()? },
             FRAME => Order::Frame(up_to(from.u32()?, MAX_FRAME, "frame")?),
+            PAPER => Order::Paper(up_to(from.u32()?, MAX_PAPER, "file")?),
+            SHEET => {
+                let number = from.u32()?;
+                let mut pair = || Ok::<_, Fault>([from.u32()?, from.u32()?]);
+                Order::Sheet { number, page: pair()?, corner: pair()?, size: pair()? }
+            }
             DRAW => Order::Draw(from.u64()?),
             FORGET => Order::Forget(from.u64()?),
             DATA => Order::Data(from.bytes(MAX_DATA, "data")?.to_vec()),
@@ -246,6 +289,16 @@ pub enum News {
     Size(u32, u32),
     /// Its pixels: RGBA, row by row.
     Piece(Vec<u8>),
+    /// The PDF file is open.
+    Sheets {
+        /// How many pages it says it has.
+        all: u32,
+        /// The width and the height of the first ones in points, up to
+        /// [`MAX_SHEETS`].
+        sizes: Vec<(f32, f32)>,
+    },
+    /// The PDF file wants a password.
+    Locked,
 }
 
 impl Message for News {
@@ -258,12 +311,21 @@ impl Message for News {
             News::Samples(_) => SAMPLES,
             News::Size(..) => SIZE,
             News::Piece(_) => PIECE,
+            News::Sheets { .. } => SHEETS,
+            News::Locked => LOCKED,
         }
     }
 
     fn write(&self, to: &mut Writer) {
         match self {
-            News::Nothing | News::Done => {}
+            News::Nothing | News::Done | News::Locked => {}
+            News::Sheets { all, sizes } => {
+                to.u32(*all);
+                to.list(sizes, |to, (width, height)| {
+                    to.u32(width.to_bits());
+                    to.u32(height.to_bits());
+                });
+            }
             News::Want { at, length } => {
                 to.u64(*at);
                 to.u32(*length);
@@ -283,7 +345,8 @@ impl Message for News {
 
     fn rule(kind: u16) -> Option<Rule> {
         Some(Rule::bulk(match kind {
-            NOTHING | DONE => 0,
+            NOTHING | DONE | LOCKED => 0,
+            SHEETS => 8 + 8 * MAX_SHEETS,
             WANT => 12,
             OPENED => 20,
             SAMPLES => 4 + MAX_READ as usize * 4,
@@ -297,6 +360,17 @@ impl Message for News {
         Ok(match kind {
             NOTHING => News::Nothing,
             DONE => News::Done,
+            LOCKED => News::Locked,
+            SHEETS => {
+                let all = from.u32()?;
+                let sizes = from.list(MAX_SHEETS, "pages", |r| Ok((f32::from_bits(r.u32()?), f32::from_bits(r.u32()?))))?;
+                // Not a number is no side.
+                let side = |v: f32| v > 0.0 && v <= MAX_SHEET_SIDE;
+                if sizes.is_empty() || sizes.len() > all as usize || !sizes.iter().all(|s| side(s.0) && side(s.1)) {
+                    return Err(Fault::Value("pages"));
+                }
+                News::Sheets { all, sizes }
+            }
             WANT => {
                 let (at, length) = (from.u64()?, from.u32()?);
                 if length == 0 || length as usize > MAX_WANT {

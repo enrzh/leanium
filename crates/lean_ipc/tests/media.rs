@@ -3,7 +3,7 @@
 mod common;
 
 use common::{bytes, Random};
-use lean_ipc::media::{News, Order, MAX_FRAME, MAX_PACKET, MAX_WANT};
+use lean_ipc::media::{News, Order, MAX_FRAME, MAX_PACKET, MAX_PAPER, MAX_SHEETS, MAX_WANT};
 use lean_ipc::{Fault, Frames, Message};
 
 fn one<M: Message>(data: &[u8]) -> Result<Option<M>, Fault> {
@@ -25,6 +25,8 @@ fn orders() -> Vec<Order> {
         Order::Frame(9),
         Order::Draw(3),
         Order::Forget(3),
+        Order::Paper(77),
+        Order::Sheet { number: 4, page: [1.5f32.to_bits(), 2f32.to_bits()], corner: [(-3f32).to_bits(), 0], size: [5, 6] },
         Order::Data(vec![1, 2, 3]),
     ]
 }
@@ -39,6 +41,8 @@ fn news() -> Vec<News> {
         News::Samples(vec![]),
         News::Size(64, 32),
         News::Piece(vec![9; 100]),
+        News::Sheets { all: 9000, sizes: vec![(595.0, 842.5); MAX_SHEETS] },
+        News::Locked,
     ]
 }
 
@@ -63,10 +67,16 @@ fn what_cannot_be_is_refused() {
         News::Want { at: 0, length: 0 },
         News::Want { at: 0, length: MAX_WANT as u32 + 1 },
         News::Piece(vec![]),
+        News::Sheets { all: 1, sizes: vec![] },
+        News::Sheets { all: 1, sizes: vec![(1.0, 1.0); 2] },
+        News::Sheets { all: 1, sizes: vec![(0.0, 1.0)] },
+        News::Sheets { all: 1, sizes: vec![(1.0, f32::NAN)] },
+        News::Sheets { all: 1, sizes: vec![(1e9, 1.0)] },
     ] {
         assert!(one::<News>(&bytes(1, &m)).is_err(), "{m:?}");
     }
     assert!(one::<Order>(&bytes(1, &Order::Frame(MAX_FRAME as u32 + 1))).is_err());
+    assert!(one::<Order>(&bytes(1, &Order::Paper(MAX_PAPER as u32 + 1))).is_err());
     // One byte too many is not even sent, and not taken from someone who sends it.
     assert!(lean_ipc::frame::encode(1, &Order::Packets(vec![0; 65]), 0).is_err());
     let mut long = bytes(1, &Order::Packets(vec![0; 64]));
