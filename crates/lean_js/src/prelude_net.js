@@ -642,6 +642,7 @@
           else if (from) for (const { 0: k, 1: v } of each(from.#list)) h.append(k, v);
           return h;
         };
+        internals.headerOf = (h, name) => h.#list.get(name);
         internals.freeze = (h) => { h.#guard = 'immutable'; return h; };
       }
       #fill(init) {
@@ -750,6 +751,18 @@
           const { 0: one, 1: two } = body.stream.tee();
           body.stream = one;
           return { stream: two, type: body.type };
+        };
+        // Gives the body away, as `internals.drain` does.
+        internals.drainBody = (b, take, end) => {
+          const { stream, bytes } = b.#body;
+          if (b.#used || stream !== undefined && (internals.isDisturbed(stream) || internals.isLocked(stream))) {
+            return end(new TypeError('body stream already read'));
+          }
+          if (stream === undefined && bytes === null) return end();
+          b.#used = true;
+          if (stream !== undefined) return internals.drain(stream, take, end);
+          const error = take(bytes);
+          return error === undefined ? end() : end(error);
         };
         internals.use = (b) => { if (b.#body.stream || b.#body.bytes !== null) b.#used = true; };
       }
@@ -927,6 +940,21 @@
           new Response(noBody.includes(status) ? { bytes: null, type: null } : isA('ReadableStream', bytes) ? { stream: bytes, type: null } : { bytes, type: null }, null, only,
             { status, url, type, redirected, veil, source, headers: internals.freeze(headers), statusText: text ?? (/^(data|blob):/.test(url) && status === 200 ? 'OK' : '') });
         internals.veilOf = (r) => r.#veil;
+        // What `WebAssembly.compileStreaming` was given, see `compiles.rs`.
+        internals.compileFrom = (r, id) => {
+          const { compileNamed, compilePiece, compileEnd } = rare(8);
+          const refuse = (why) => compileEnd(id, new TypeError(why));
+          if (typeof r !== 'object' || r === null || !(#status in r)) return refuse('the source is not a Response');
+          if (r.#type !== 'basic' && r.#type !== 'cors' && r.#type !== 'default') return refuse(`nothing can be read of a response of the type '${r.#type}'`);
+          if (r.#status < 200 || r.#status > 299) return refuse(`the response has the status ${r.#status}`);
+          const type = internals.headerOf(r.#headers, 'content-type');
+          if (type === undefined || !/^[\t ]*application\/wasm[\t ]*$/i.test(type)) return refuse(`the type of the response is '${type ?? ''}', not 'application/wasm'`);
+          compileNamed(id, r.#url);
+          internals.drainBody(r, (piece) => {
+            const why = compilePiece(id, piece);
+            return why === undefined ? undefined : new TypeError(why);
+          }, function () { apply(compileEnd, undefined, arguments.length === 0 ? [id] : [id, arguments[0]]); });
+        };
         // What a service worker tells of an answer. Script can put properties of
         // its own in front of the public ones. Where it came from is not among
         // them: the host knows that by the number of the request, `source`.

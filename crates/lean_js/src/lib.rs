@@ -80,6 +80,7 @@ mod canvas_path;
 mod codecache;
 mod collect;
 mod collections;
+mod compiles;
 mod crypto;
 mod css_selectors;
 mod databases;

@@ -376,3 +376,137 @@ fn performance_entries() {
         ],
     );
 }
+
+/// `(module (func (export "f") (result i32) (i32.const 42)))`
+const MODULE: &[u8] = b"\0asm\x01\0\0\0\x01\x05\x01\x60\0\x01\x7f\x03\x02\x01\0\x07\x05\x01\x01f\0\0\x0a\x06\x01\x04\0\x41\x2a\x0b";
+
+impl Page {
+    /// V8 compiles on other threads.
+    fn compiled(&mut self) -> String {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let out = self.settle();
+            if !out.is_empty() || Instant::now() > end {
+                return out;
+            }
+        }
+    }
+    fn begin_wasm(&mut self, id: u32, status: u16, kind: &str, body: &[u8]) {
+        let response = FetchResponse {
+            status,
+            url: "https://a.example/s".to_owned(),
+            headers: vec![("Content-Type".to_owned(), kind.to_owned())],
+            body: body.to_vec(),
+        };
+        self.0.begin_response(id, response);
+    }
+}
+
+#[test]
+fn modules_are_compiled_as_they_arrive() {
+    let mut p = Page::new();
+    if run(&mut p.0, "typeof WebAssembly") == "undefined" {
+        return;
+    }
+    p.run("var said = (e) => log.push(e.name)");
+    // The promise of `fetch`, and pieces that end anywhere.
+    p.run("WebAssembly.instantiateStreaming(fetch('/s'), {}).then((r) => log.push(r.instance.exports.f(), r.module instanceof WebAssembly.Module), said)");
+    let id = p.last();
+    p.begin_wasm(id, 200, "Application/WASM ", &MODULE[..11]);
+    for piece in MODULE[11..].chunks(7) {
+        assert_eq!(p.settle(), "");
+        p.0.response_data(id, piece.to_vec());
+    }
+    p.0.end_response(id, Ok(()));
+    assert_eq!(p.compiled(), "42|true");
+    // One that script has made, and what is left of it.
+    let bytes = format!("new Uint8Array({MODULE:?})");
+    let out = |first: String, p: &mut Page| if first.is_empty() { p.compiled() } else { first };
+    let first = p.run(&format!(
+        "var made = (type, status = 200) => new Response({bytes}, {{ status, headers: type === undefined ? {{}} : {{ 'content-type': type }} }});
+         var r = made('application/wasm'); WebAssembly.compileStreaming(r).then((m) => log.push(WebAssembly.Module.exports(m)[0].name, r.bodyUsed), said)"
+    ));
+    assert_eq!(out(first, &mut p), "f|true");
+    // Script changes what it can.
+    let first = p.run("Array.prototype[Symbol.iterator] = Response.prototype.arrayBuffer = null;
+           Object.defineProperty(Response.prototype, 'headers', { value: null });
+           WebAssembly.compileStreaming(made('application/wasm')).then((m) => log.push('ok'), said)");
+    assert_eq!(out(first, &mut p), "ok");
+}
+
+#[test]
+fn not_every_response_is_a_module() {
+    let mut p = Page::new();
+    if run(&mut p.0, "typeof WebAssembly") == "undefined" {
+        return;
+    }
+    let bytes = format!("new Uint8Array({MODULE:?})");
+    p.run(&format!(
+        "var made = (type, status = 200, body = {bytes}) => new Response(body, {{ status, headers: type === undefined ? {{}} : {{ 'content-type': type }} }});
+         var used = made('application/wasm'); used.text(); var locked = made('application/wasm'); locked.body.getReader();
+         var words = made('application/wasm', 200, new ReadableStream({{ start(c) {{ c.enqueue('x') }} }}));
+         var broken = made('application/wasm', 200, new ReadableStream({{ start(c) {{ c.error(new RangeError) }} }}));"
+    ));
+    for (source, want) in [
+        ("made()", "TypeError"),
+        ("made('')", "TypeError"),
+        ("made('application/wasm; charset=x')", "TypeError"),
+        ("made('text/plain')", "TypeError"),
+        ("made('application/wasm', 404)", "TypeError"),
+        ("Response.error()", "TypeError"),
+        ("used", "TypeError"),
+        ("locked", "TypeError"),
+        ("words", "TypeError"),
+        ("broken", "RangeError"),
+        ("undefined", "TypeError"),
+        ("new Uint8Array(8)", "TypeError"),
+        ("Object.create(Response.prototype)", "TypeError"),
+        ("Promise.reject(new SyntaxError)", "SyntaxError"),
+        ("made('application/wasm', 200, '')", "CompileError"),
+        ("made('application/wasm', 200, 'no module')", "CompileError"),
+    ] {
+        let mut out = p.run(&format!("WebAssembly.compileStreaming({source}).then(() => log.push('ok'), (e) => log.push(e.name))"));
+        if out.is_empty() {
+            out = p.compiled();
+        }
+        assert_eq!(out, want, "{source}");
+    }
+}
+
+#[test]
+fn a_module_may_break_off() {
+    let mut p = Page::new();
+    if run(&mut p.0, "typeof WebAssembly") == "undefined" {
+        return;
+    }
+    let source = "var c = new AbortController(); WebAssembly.compileStreaming(fetch('/s', { signal: c.signal })).then(() => log.push('ok'), (e) => log.push(e.name))";
+    p.run(source);
+    let id = p.last();
+    p.begin_wasm(id, 200, "application/wasm", &MODULE[..20]);
+    p.settle();
+    p.0.end_response(id, Err("reset".into()));
+    assert_eq!(p.compiled(), "TypeError");
+    p.run(source);
+    let id = p.last();
+    p.begin_wasm(id, 200, "application/wasm", &MODULE[..20]);
+    p.settle();
+    let mut out = p.run("c.abort()");
+    if out.is_empty() {
+        out = p.compiled();
+    }
+    assert_eq!(out, "AbortError");
+    // A page that goes away meanwhile, with its document and as a whole.
+    for _ in 0..2 {
+        p.run(source);
+        let id = p.last();
+        p.begin_wasm(id, 200, "application/wasm", &MODULE[..20]);
+        p.settle();
+        let empty = lean_dom::parse_html(b"<p>", None);
+        p.0.replace_document(empty, "https://a.example/y").unwrap();
+        run(&mut p.0, "var log = []; var take = () => log.splice(0).join('|')");
+    }
+    p.run(source);
+    let id = p.last();
+    p.begin_wasm(id, 200, "application/wasm", &MODULE[..20]);
+    p.settle();
+}
