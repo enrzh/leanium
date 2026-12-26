@@ -349,6 +349,13 @@ impl AsciiDenyList {
     /// parsing) you need to check for IPv6 addresses first and not
     /// put them through UTS 46 processing.
     pub const URL: Self = Self::new(true, "%#/:<>?@[\\]^|");
+
+    /// Leanium: whether `b`, a lower-case ASCII byte, is on the list.
+    pub(crate) fn denies(self, b: u8) -> bool {
+        1u128
+            .checked_shl(u32::from(b))
+            .map_or(true, |bit| self.bits & bit != 0)
+    }
 }
 
 /// The _CheckHyphens_ mode.

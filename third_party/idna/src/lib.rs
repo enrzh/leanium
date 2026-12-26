@@ -106,12 +106,8 @@ pub fn domain_to_ascii_cow(
     domain: &[u8],
     ascii_deny_list: AsciiDenyList,
 ) -> Result<Cow<'_, str>, Errors> {
-    Uts46::new().to_ascii(
-        domain,
-        ascii_deny_list,
-        uts46::Hyphens::Allow,
-        uts46::DnsLength::Ignore,
-    )
+    // Leanium: one way for both functions.
+    domain_to_ascii_from_cow(Cow::Borrowed(domain), ascii_deny_list)
 }
 
 /// The [domain to ASCII](https://url.spec.whatwg.org/#concept-domain-to-ascii) algorithm;
@@ -133,12 +129,42 @@ pub fn domain_to_ascii_from_cow(
     domain: Cow<'_, [u8]>,
     ascii_deny_list: AsciiDenyList,
 ) -> Result<Cow<'_, str>, Errors> {
+    // Leanium: see `lower_cased`.
+    if domain.is_ascii() {
+        return lower_cased(domain, ascii_deny_list);
+    }
     Uts46::new().to_ascii_from_cow(
         domain,
         ascii_deny_list,
         uts46::Hyphens::Allow,
         uts46::DnsLength::Ignore,
     )
+}
+
+/// Leanium: a domain that is ASCII already. The URL standard only makes it lower case,
+/// whatever UTS #46 says to its `xn--` labels, and refuses the forbidden code points.
+fn lower_cased(
+    domain: Cow<'_, [u8]>,
+    ascii_deny_list: AsciiDenyList,
+) -> Result<Cow<'_, str>, Errors> {
+    let denied = |b: &u8| ascii_deny_list.denies(b.to_ascii_lowercase());
+    if domain.iter().any(denied) {
+        return Err(Errors::default());
+    }
+    match domain {
+        Cow::Borrowed(bytes) if !bytes.iter().any(u8::is_ascii_uppercase) => {
+            core::str::from_utf8(bytes)
+                .map(Cow::Borrowed)
+                .map_err(|_| Errors::default())
+        }
+        domain => {
+            let mut bytes = domain.into_owned();
+            bytes.make_ascii_lowercase();
+            String::from_utf8(bytes)
+                .map(Cow::Owned)
+                .map_err(|_| Errors::default())
+        }
+    }
 }
 
 /// The [domain to ASCII](https://url.spec.whatwg.org/#concept-domain-to-ascii) algorithm;

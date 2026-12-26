@@ -503,6 +503,9 @@ mod tests {
             ("*.b.test", "https://x.y.b.test/", true),
             ("*.b.test", "https://xb.test/", false),
             ("B.TEST", "https://b.test/", true),
+            // No valid name to IDNA, but the same one in both places.
+            ("XN--A.test", "https://xn--A.test/", true),
+            ("xn--a.test", "https://xn--b.test/", false),
             ("b.test/dir/", "https://b.test/dir/x.js", true),
             ("b.test/dir/", "https://b.test/other/x.js", false),
             ("b.test/dir", "https://b.test/dir/x.js", false),

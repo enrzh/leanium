@@ -283,15 +283,13 @@ their own by default. HTTP/3 and GPU compositing are behind cargo features that 
 off by default. A page can still end the process it is in; `MILESTONES.md` has
 the findings, and the evidence for each feature.
 
-Hosts: the crates `url` 2.5.9 and `idna` 1.1.0 refuse a host in ASCII whose `xn--`
-label is not valid Punycode or not a valid name, where the URL standard only
-makes it lower case. `url::Host::parse_cow` (`host.rs`) calls `idna` for every
-host, and no public function makes a `Url` of a special scheme any other way, so
-this cannot be solved around the crate. It takes a `url` with a way past `idna`
-for ASCII hosts, as a patched copy or a newer release (whether there is one has
-not been checked). Measured with the build of join46 on the three data files of
-`url/` in the web platform tests, by a page of our own and not by the runner: 764
-of 2,783 entries are refused wrongly, all of this kind, and none is accepted wrongly.
+Hosts: a host is read in one place, `url::Host::parse_cow`, which every crate gets
+through `url` (there is one version of it, and nothing else reads or decodes a
+host name). A host in ASCII only becomes lower case, as the URL standard has it;
+for that, `idna` is a changed copy in `third_party/idna`, because the one of the
+registry refuses 764 of the 2,783 hosts in `url/` of the web platform tests. The
+window shows every host as the parser writes it, in Punycode, so also `bücher.de`:
+no name can look like another one, and no rule about mixed scripts is needed.
 
 ## Engineering rules
 

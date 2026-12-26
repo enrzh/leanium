@@ -31,6 +31,23 @@ fn cookie_set_on_a_redirect_is_sent_on_the_next_hop() {
     assert_eq!(c.fetch(&Request::get(srv.url("/home"))).unwrap().body, b"sid=abc");
 }
 
+/// The host is no valid name to IDNA, and ASCII: the redirect, the connection, the `Host`
+/// header and the jar have to mean the same one.
+#[test]
+fn a_host_in_ascii_is_the_same_to_redirects_and_cookies() {
+    let srv = serve(|r| match r.path.split('?').next().unwrap_or("") {
+        "/set" => http(200, &[("Set-Cookie", "k=v; Path=/; Domain=XN--A.localhost")], b""),
+        "/hop" => http(302, &[("Location", &format!("http://XN--A.localhost:{}/echo", r.path.rsplit('?').next().unwrap_or("")))], b""),
+        _ => http(200, &[], format!("{}|{}", r.header("host").unwrap_or("-"), r.header("cookie").unwrap_or("-")).as_bytes()),
+    });
+    let port = srv.addr.port();
+    let (c, _jar) = client_with_jar();
+    c.fetch(&Request::get(format!("http://xn--a.localhost:{port}/set"))).unwrap();
+    let body = |url: String| String::from_utf8(c.fetch(&Request::get(url)).unwrap().body).unwrap();
+    assert_eq!(body(srv.url(&format!("/hop?{port}"))), format!("xn--a.localhost:{port}|k=v"));
+    assert_eq!(body(format!("http://xn--b.localhost:{port}/")), format!("xn--b.localhost:{port}|-"));
+}
+
 #[test]
 fn no_cookie_header_without_cookies_and_replacement_works() {
     let srv = serve(|r| match r.path.as_str() {
