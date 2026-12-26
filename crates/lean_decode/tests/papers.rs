@@ -244,7 +244,7 @@ fn radio_widgets_share_a_value_and_get_separate_appearance_states() {
 }
 
 /// The same objects as a file of today: a cross-reference stream, and all but streams in an
-/// object stream.
+/// object stream, both packed as programs do that.
 fn modern(objects: &[String]) -> Arc<[u8]> {
     let (pack, table) = (objects.len() + 1, objects.len() + 2);
     let mut out = b"%PDF-1.5\n".to_vec();
@@ -267,12 +267,25 @@ fn modern(objects: &[String]) -> Arc<[u8]> {
         }
     }
     row(&mut rows, 1, out.len(), 0);
-    let length = head.len() + body.len();
-    out.extend(format!("{pack} 0 obj\n<< /Type /ObjStm /N {packed} /First {} /Length {length} >>\nstream\n{head}{body}\nendstream\nendobj\n", head.len()).bytes());
+    let zip = |data: &[u8]| miniz_oxide::deflate::compress_to_vec_zlib(data, 6);
+    let data = zip(format!("{head}{body}").as_bytes());
+    out.extend(format!("{pack} 0 obj\n<< /Type /ObjStm /N {packed} /First {} /Filter /FlateDecode /Length {} >>\nstream\n", head.len(), data.len()).bytes());
+    out.extend(data);
+    out.extend(b"\nendstream\nendobj\n");
     let at = out.len();
     row(&mut rows, 1, at, 0);
-    out.extend(format!("{table} 0 obj\n<< /Type /XRef /Size {} /W [1 4 2] /Root 1 0 R /Length {} >>\nstream\n", table + 1, rows.len()).bytes());
-    out.extend(rows);
+    // Each row as the difference to the one above.
+    let mut above = [0u8; 7];
+    let mut lines = Vec::new();
+    for row in rows.chunks_exact(7) {
+        lines.push(2);
+        lines.extend(row.iter().zip(above).map(|(new, old)| new.wrapping_sub(old)));
+        above.copy_from_slice(row);
+    }
+    let data = zip(&lines);
+    let more = format!("/Info 2 0 R /ID [<0102> <0304>] /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 7 >> /Length {}", data.len());
+    out.extend(format!("{table} 0 obj\n<< /Type /XRef /Size {} /W [1 4 2] /Root 1 0 R {more} >>\nstream\n", table + 1).bytes());
+    out.extend(data);
     out.extend(format!("\nendstream\nendobj\nstartxref\n{at}\n%%EOF\n").bytes());
     out.into()
 }
@@ -305,14 +318,15 @@ fn a_file_with_object_streams_is_filled_in_twice() {
         ],
         &["<< /Type /XObject /Subtype /Form /BBox [0 0 20 20] /Length 0 >>\nstream\n\nendstream"],
     );
-    for original in [modern(&objects), objects_pdf(objects.clone(), "")] {
+    for original in [modern(&objects), objects_pdf(objects.clone(), "/Info 2 0 R /ID [<0102> <0304>] ")] {
         let paper = Paper::open(original.clone()).unwrap();
         assert_eq!(values(&paper), ["", "0"]);
         // Nothing has changed: the file itself.
         assert_eq!(paper.filled(values(&paper)).as_deref(), Some(&original[..]));
         let first = paper.filled(vec!["Jürgen Łódź".into(), "1".into()]).unwrap();
         assert!(first.starts_with(&original));
-        assert!(String::from_utf8_lossy(&first[original.len()..]).contains("/AS /J#61"));
+        let revision = String::from_utf8_lossy(&first[original.len()..]).into_owned();
+        assert!(["/AS /J#61", "/Info 2 0 R", "/ID [", "/Prev "].iter().all(|part| revision.contains(part)), "{revision}");
         let again = Paper::open(first.clone().into()).unwrap();
         assert_eq!(values(&again), ["Jürgen Łódź", "1"]);
         assert!(again.fields().iter().all(|f| f.painted));
