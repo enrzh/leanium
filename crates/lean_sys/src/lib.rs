@@ -38,6 +38,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod aac;
+#[cfg(target_os = "macos")]
+mod access;
 mod alone;
 pub mod audio;
 mod coding;
@@ -59,12 +61,15 @@ mod pasteboard;
 mod pressure;
 #[cfg(all(feature = "probe", target_os = "macos"))]
 pub mod probe;
+mod spelling;
 #[cfg(target_os = "macos")]
 mod surface;
 mod thread_clock;
 pub mod video;
 mod watch;
 mod who;
+#[cfg(target_os = "macos")]
+pub use access::{accesskit, WindowReader};
 pub use alone::{start_alone, Process};
 pub use crash::{close_inherited, current_job, keep_crashes_quiet, same_job, tell_crashes, Crash, Job, CRASH_RECORD, KEY};
 #[cfg(target_os = "macos")]
@@ -81,6 +86,8 @@ pub use motion::reduces_motion;
 pub use pasteboard::{copy_png, copy_secret};
 pub use pages::{page_size, PageString, PageVec, HEAP_LIMIT};
 pub use pressure::{OsPressure, OsPressureConfig, PressureLevel};
+#[cfg(target_os = "macos")]
+pub use spelling::SpellChecker;
 #[cfg(target_os = "macos")]
 pub use surface::WindowSurface;
 pub use thread_clock::ThreadClock;

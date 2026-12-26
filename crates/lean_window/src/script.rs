@@ -46,11 +46,15 @@
 //! | `crash TEXT` | ends the process by a crash in the first page whose address contains TEXT |
 //! | `expect-dialog TEXT` | waits for a dialog of the page in front whose message contains TEXT |
 //! | `dialog accept`, `dialog dismiss`, `dialog stop` | answers it; `stop` dismisses and allows no more |
+//! | `read-aloud on\|off` | has the browser tell what is in the window, as to VoiceOver |
+//! | `expect-part ROLE TEXT` | waits for a part of the window or page with this role (`*` for any) and a name or value that contains TEXT |
+//! | `press-part ROLE TEXT`, `focus-part ROLE TEXT` | the same, then presses it or gives it the keyboard as VoiceOver would |
 //! | `quit` | ends the script |
 
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use lean_ipc::access::Touch;
 use lean_paint::{encode_png, Pixmap};
 use lean_shell::JsonObject;
 
@@ -93,6 +97,9 @@ pub enum Command {
     RightClick(f32, f32, bool),
     CtrlClick(f32, f32),
     ExpectMenu(String),
+    ReadAloud(bool),
+    /// With what is done to it then.
+    Part(String, String, Option<Touch>),
     Menu(String),
     ExpectZoom(u32),
     Drag([f32; 4]),
@@ -182,6 +189,20 @@ fn parse_line(line: &str) -> Option<Command> {
         "ctrl-click" => pair().map(|(a, b)| Command::CtrlClick(a, b))?,
         "expect-menu" => Command::ExpectMenu(text()?),
         "menu" => Command::Menu(text()?),
+        "read-aloud" => Command::ReadAloud(match rest {
+            "on" => true,
+            "off" => false,
+            _ => return None,
+        }),
+        "expect-part" | "press-part" | "focus-part" => {
+            let (role, what) = rest.split_once(' ')?;
+            let touch = match name {
+                "press-part" => Some(Touch::Press),
+                "focus-part" => Some(Touch::Focus),
+                _ => None,
+            };
+            Command::Part(role.to_owned(), what.trim().to_owned(), touch)
+        }
         "expect-zoom" => Command::ExpectZoom(rest.parse().ok()?),
         "move" | "mouse-move" => pair().map(|(a, b)| Command::Move(a, b))?,
         "click-link" => Command::ClickLink(text()?),
@@ -481,7 +502,8 @@ impl Runner {
                 b.over_link() == *link,
                 format!("over a link: {}", b.over_link()),
             )?,
-            Command::ExpectDialog(_) | Command::ExpectMenu(_) => {}
+            Command::ReadAloud(on) => b.read_aloud(*on),
+            Command::ExpectDialog(_) | Command::ExpectMenu(_) | Command::Part(..) => {}
             Command::ExpectTabs(n) => {
                 expect(b.tab_count().0 == *n, format!("{} tabs", b.tab_count().0))?
             }
@@ -525,6 +547,16 @@ impl Runner {
             Command::ExpectMenu(text) => match b.menu() {
                 Some(all) if all.iter().any(|e| e.0.contains(text.as_str())) => Ok(None),
                 other if now - since > SCRIPT_PATIENCE => Err(format!("no menu has {text:?}, but {other:?}")),
+                _ => Ok(Some(soon)),
+            },
+            Command::Part(role, text, touch) => match b.reading().and_then(|r| r.find(role, text)).map(|p| p.0) {
+                Some(id) => {
+                    if let Some(touch) = touch {
+                        b.reader_wants(id, *touch, now);
+                    }
+                    Ok(None)
+                }
+                _ if now - since > SCRIPT_PATIENCE => Err(format!("nothing in the window is a {role} {text:?}")),
                 _ => Ok(Some(soon)),
             },
             Command::WaitIdle => {
@@ -762,6 +794,8 @@ mod tests {
         let s = parse("right-click 1 2\nshift-right-click 1 2\nctrl-click 1 2\nexpect-menu Save Link\nmenu Back\nexpect-zoom 110").unwrap();
         assert_eq!((&s[0].1, &s[1].1), (&Command::RightClick(1.0, 2.0, false), &Command::RightClick(1.0, 2.0, true)));
         assert_eq!((&s[3].1, &s[5].1), (&Command::ExpectMenu("Save Link".into()), &Command::ExpectZoom(110)));
+        let s = parse("read-aloud on\npress-part Button Two words").unwrap();
+        assert_eq!((&s[0].1, &s[1].1), (&Command::ReadAloud(true), &Command::Part("Button".into(), "Two words".into(), Some(Touch::Press))));
         for bad in [
             "open",
             "right-click 1",

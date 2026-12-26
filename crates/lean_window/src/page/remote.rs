@@ -73,6 +73,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::atomic::AtomicUsize;
 use lean_ipc::want::{Want, MAX_PIECE};
 
+use lean_ipc::access::Touch;
 use lean_ipc::act::Tell;
 use lean_ipc::far_frame::Word;
 use lean_ipc::favor::Favor;
@@ -690,6 +691,8 @@ impl Remote<'_> {
             }
             Up::Far(Word::Screen(said)) if about == 0 => self.far.screen(None, said, &mut self.pressed),
             Up::Far(word) => self.far.from_page(about, word),
+            // The browser takes it if somebody reads the page.
+            Up::Access(tree) => post.send(PageEvent::Update(self.passed, Update::Access(Arc::new(tree)))),
             Up::Link(area) => {
                 if std::mem::take(&mut self.seeks_link) {
                     let content = self.scene.geometry();
@@ -774,6 +777,7 @@ impl Remote<'_> {
                 let ([x, y, width, height], origin) = (f.area, self.process.documents.first().origin());
                 LoginField { origin, number: f.number, rect: Rect::new(x, y, width, height), fixed: f.fixed, led: f.led }
             })),
+            Tell::Words(words) => Update::Words(words.map(Box::new)),
             Tell::Contains(yes) => {
                 self.searches = self.searches.checked_sub(1)?;
                 Update::Contains(yes)
@@ -785,6 +789,7 @@ impl Remote<'_> {
     fn note(&mut self, number: u64, command: &Command) {
         let presses = match command {
             Command::Mouse { kind: MouseKind::Down(_), .. } | Command::Compose { acts: true, .. } => true,
+            Command::Touch(_, Touch::Press) | Command::Respell(_) => true,
             Command::Key { key, down: true, .. } => *key != Key::Escape && !key.is_modifier(),
             _ => false,
         };

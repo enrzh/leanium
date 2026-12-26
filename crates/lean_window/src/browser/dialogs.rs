@@ -133,7 +133,35 @@ impl Tab {
     }
 }
 
+/// A dialog for someone who does not see it. Places are in CSS px of the window.
+pub(super) struct Said<'a> {
+    pub origin: &'a str,
+    pub message: &'a str,
+    pub all: Rect,
+    pub ok: Rect,
+    pub cancel: Option<Rect>,
+    /// With what is in it.
+    pub field: Option<(Rect, &'a str)>,
+    /// With whether it is on.
+    pub stop: Option<(Rect, bool)>,
+}
+
 impl Browser {
+    /// What is asked in the tab in front.
+    pub(super) fn dialog_parts(&self) -> Option<Said<'_>> {
+        let a = self.asked()?;
+        let p = parts(a, self.size.0 as f32 / self.scale);
+        Some(Said {
+            origin: &a.question.origin,
+            message: &a.question.message,
+            all: p.all,
+            ok: p.ok,
+            cancel: p.cancel,
+            field: p.field.map(|r| (r, a.edit.text())),
+            stop: p.stop.map(|r| (r, a.stop)),
+        })
+    }
+
     /// Who asks what in the tab in front, if a script waits there.
     pub fn dialog(&self) -> Option<(&str, &str)> {
         self.asked().map(|a| (a.question.origin.as_str(), a.question.message.as_str()))

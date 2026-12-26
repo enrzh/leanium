@@ -29,8 +29,8 @@ pub(in crate::session) struct Spelling {
     field: Option<NodeId>,
     /// When its words are looked for.
     due: Option<Instant>,
-    /// The layout in which they were told, if they still hold.
-    told: Option<u64>,
+    /// What was told and holds, and the layout it was last found in.
+    told: Option<(u64, Words)>,
 }
 
 /// Whether the text of a field may be checked.
@@ -134,8 +134,9 @@ impl PageSession<'_> {
             return;
         }
         let (now, generation) = (Instant::now(), self.generation());
-        if s.told.is_some_and(|told| told != generation) {
-            self.forget_words();
+        // The words may be elsewhere soon. Until then they stay, or on a page that always
+        // moves something they would come and go.
+        if s.told.as_ref().is_some_and(|told| told.0 != generation) {
             self.input.spelling.due.get_or_insert(now + REST);
         }
         if self.input.spelling.due.is_none_or(|due| due > now) {
@@ -148,12 +149,13 @@ impl PageSession<'_> {
         self.input.spelling.due = None;
         // Script may have changed what it is.
         let field = self.input.spelling.field.filter(|&n| self.engine.doc(|d| connected(d, n) && may_check(d, n)));
-        let Some(field) = field else { return };
+        let Some(field) = field else { return self.forget_words() };
         let found = if self.input.edit.is_some() { self.words_in_field() } else { self.words_in_host(field) };
-        if let Some(found) = found {
-            self.updates.push(Update::Words(Some(Box::new(found))));
-            self.input.spelling.told = Some(generation);
+        let Some(found) = found else { return self.forget_words() };
+        if self.input.spelling.told.as_ref().is_none_or(|told| told.1 != found) {
+            self.updates.push(Update::Words(Some(Box::new(found.clone()))));
         }
+        self.input.spelling.told = Some((generation, found));
     }
 
     fn words_in_field(&mut self) -> Option<Words> {

@@ -23,6 +23,10 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
 objc2-io-surface = { version = "0.3", default-features = false, features = ["std", "libc", "objc2", "objc2-core-foundation", "IOSurfaceRef", "IOSurfaceTypes"] }
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "CALayer", "CATransaction"] }
 raw-window-handle = "0.6"
+# The accessibility tree of the window, for VoiceOver (MIT OR Apache-2.0; parts from Chromium, BSD).
+# Both have to be of versions that belong together.
+accesskit = "0.25.2"
+accesskit_macos = "0.27.3"
 
 [features]
 default = []

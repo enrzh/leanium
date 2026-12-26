@@ -361,6 +361,9 @@ enum Full {
 }
 
 struct Open {
+    /// Answers those who read the window for someone. It goes before the window.
+    #[cfg(target_os = "macos")]
+    reader: Option<mac::Reader>,
     window: Arc<Window>,
     /// Without the GPU.
     surface: Option<Surface>,
@@ -410,6 +413,9 @@ impl App {
         let scripted = self.runner.is_some();
         let mut attributes = Window::default_attributes()
             .with_title("Leanium")
+            // What reads the window has to be there before it is seen. Showing it later gives
+            // it the keyboard, so that of a script is there at once.
+            .with_visible(scripted || !cfg!(target_os = "macos"))
             // A scripted run should not take the keyboard from whoever is working.
             .with_active(!scripted);
         attributes = match self.args.scale {
@@ -417,6 +423,12 @@ impl App {
             None => attributes.with_inner_size(LogicalSize::new(w, h)),
         };
         let window = Arc::new(el.create_window(attributes).map_err(|e| e.to_string())?);
+        #[cfg(target_os = "macos")]
+        let reader = if scripted { None } else { mac::Reader::new(&window, self.proxy.clone()) };
+        #[cfg(target_os = "macos")]
+        if !scripted {
+            window.set_visible(true);
+        }
         let mut surface = None;
         if !self.args.gpu {
             surface = Some(Surface::new(&window, el)?);
@@ -448,6 +460,7 @@ impl App {
         if !scripted {
             browser.set_reduced_motion(lean_sys::reduces_motion());
             browser.set_dark_mode(window.theme() == Some(Theme::Dark));
+            browser.set_checker(lean_window::Checker::of_system());
         }
         // What the application was started to open; `tick` takes it.
         #[cfg(target_os = "macos")]
@@ -481,6 +494,8 @@ impl App {
             None => {}
         }
         self.open = Some(Open {
+            #[cfg(target_os = "macos")]
+            reader,
             window,
             surface,
             calm_at: None,
@@ -547,6 +562,11 @@ impl App {
         // A moving page is advanced once per frame.
         if !o.browser.moving() || now >= self.frame_due {
             o.browser.update(now);
+        }
+        #[cfg(target_os = "macos")]
+        if o.reader.as_mut().is_some_and(|r| !r.serve(&mut o.browser, now)) {
+            el.exit();
+            return Ok(());
         }
         #[cfg(target_os = "macos")]
         lean_sys::ask_before_quitting(self.runner.is_none() && o.browser.minds_quitting());
@@ -763,6 +783,10 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::CloseRequested => keep = !b.may_close(now),
             WindowEvent::Focused(on) => {
                 b.set_in_front(on);
+                #[cfg(target_os = "macos")]
+                if let Some(r) = &mut o.reader {
+                    r.set_focused(on);
+                }
                 if on {
                     // The user may come from the settings of the system.
                     self.asked = None;

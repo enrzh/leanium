@@ -47,9 +47,14 @@ use crate::ui::{self, Toolbar, Zone};
 use crate::urlbar::{interpret, written, LineEdit, Motion};
 use crate::zoom::Way;
 
+#[cfg(target_os = "macos")]
+pub use access::wanted;
+pub use access::Reading;
 pub use passwords::{Answer, Authenticator};
 pub use permissions::Notifier;
+pub use spelling::Checker;
 
+mod access;
 mod asks;
 mod copy;
 mod dialogs;
@@ -57,6 +62,7 @@ mod leave;
 mod menu;
 mod passwords;
 mod permissions;
+mod spelling;
 mod zoom;
 
 /// After this long without movement, tiles outside the view are dropped.
@@ -751,6 +757,10 @@ pub struct Browser {
     copy: copy::State,
     notices: permissions::State,
     passwords: passwords::State,
+    /// What someone reads who does not see the window.
+    access: access::State,
+    /// Words that are written wrong.
+    spelling: spelling::State,
     /// Has the tabs come back after a crash.
     keeper: Option<Keeper>,
     options: Options,
@@ -946,6 +956,8 @@ impl Browser {
             copy: copy::State::default(),
             notices: permissions::State::default(),
             passwords: passwords::State::default(),
+            access: access::State::default(),
+            spelling: spelling::State::default(),
             keeper,
             choosing: None,
             full: None,
@@ -1181,6 +1193,7 @@ impl Browser {
             self.leave_at(),
             self.wishes_at(),
             self.passwords_at(),
+            self.reading_at(),
         ]
         .into_iter()
         .flatten()
@@ -2133,6 +2146,8 @@ impl Browser {
         if self.alarmed.swap(false, Ordering::AcqRel) || now >= self.tend_at {
             self.tend(now);
         }
+        self.tend_spelling();
+        self.tend_reading(now);
     }
 
     /// Looks after the memory: discards tabs that were not used for long, and
@@ -2349,6 +2364,16 @@ impl Browser {
                 self.show_update(active);
             }
             Update::LoginField(field) => live.login = field,
+            Update::Access(tree) => {
+                if let Some(page) = t.shown.as_ref().filter(|_| !from_loading).map(|s| s.page.id) {
+                    self.heed_tree(page, tree);
+                }
+            }
+            Update::Words(words) => {
+                if let Some(page) = t.shown.as_ref().filter(|_| !from_loading).map(|s| s.page.id) {
+                    self.heed_words(page, words.map(|w| *w));
+                }
+            }
             Update::Login(login) if !from_loading => self.heed_login(index, login, now),
             Update::Menu(what) => {
                 if let Some(page) = t.shown.as_ref().filter(|_| active && !from_loading).map(|s| s.page.id) {
@@ -3797,6 +3822,7 @@ impl Browser {
                 let view = view_of(&s.info, s.scroll.offset(), area);
                 gaps = seen.map_or(gaps, |seen| compose(f, area, &self.tiles, &s.info, seen));
                 draw_overlay(f, area, (view.x, view.y), &s.live.overlay, zoom::density(s));
+                spelling::lines(&self.spelling, s, area, (view.x, view.y), zoom::density(s), |r, c| f.blend_rect(r, area, c));
                 self.bars_at = draw_bars(&mut self.bars, s, now, area, (view.x, view.y), zoom::density(s), |r, c| f.blend_rect(r, area, c));
             }
             _ => f.fill(area, bounds, 0xffff_ffff),
@@ -3886,6 +3912,7 @@ impl Browser {
             }
         }
         overlay_rects(area, (view.x, view.y), &s.live.overlay, scale, |r, color| gpu.rect(r, color));
+        spelling::lines(&self.spelling, s, area, (view.x, view.y), scale, |r, color| gpu.rect(r, color));
         let mut bars = std::mem::take(&mut self.bars);
         let next = draw_bars(&mut bars, s, now, area, (view.x, view.y), scale, |r, color| gpu.rect(r, color));
         (self.bars, self.bars_at) = (bars, next);
