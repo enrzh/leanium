@@ -1262,6 +1262,7 @@
       javaEnabled() { return false; }
       get clipboard() { the('Clipboard'); return internals.clipboard(); }
       get mediaSession() { the('MediaSession'); return values.mediaSession; }
+      get mediaCapabilities() { the('MediaCapabilities'); return values.mediaCapabilities; }
       get storage() { the('StorageManager'); return values.storageManager; }
       sendBeacon(url, data = null) { return net().beacon(url, data); }
       vibrate() { return false; }

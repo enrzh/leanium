@@ -559,6 +559,63 @@
     define(p, media().members);
   });
 
+  // What the host says of a type, with what sites ask for besides. Only what is
+  // decoded in hardware or is easy is ever supported, so it runs well, but for
+  // very many pixels.
+  section('MediaCapabilities', () => {
+    const positive = (v) => {
+      v = Number(v);
+      if (!(v > 0 && Number.isFinite(v))) throw new TypeError('a number of the configuration is not valid');
+      return v;
+    };
+    const read = (value, kind) => {
+      if (value === undefined) return null;
+      const type = `${value?.contentType}`;
+      if (!new RegExp(`^\\s*(?:${kind}|application)/[^\\s;,]+\\s*(?:;|$)`, 'i').test(type)) {
+        throw new TypeError(`'${type}' is not a valid type`);
+      }
+      return type;
+    };
+    const known = (type, from) => (from === 'file' ? rare(8).player(2, type) === 2 : rare(8).player(13, type));
+    // Whether it can be played, and whether without effort.
+    const judge = (config) => {
+      const from = `${config?.type}`;
+      if (!['file', 'media-source', 'webrtc'].includes(from)) throw new TypeError(`'${from}' is not a valid type of decoding`);
+      const { video, audio } = config;
+      const [film, sound] = [read(video, 'video'), read(audio, 'audio')];
+      if (film === null && sound === null) throw new TypeError('the configuration has neither video nor audio');
+      let [good, easy] = [from !== 'webrtc' && (config.keySystemConfiguration ?? null) === null, true];
+      if (film !== null) {
+        const [width, height, rate] = [positive(video.width), positive(video.height), positive(video.framerate)];
+        const area = width * height;
+        good &&= width <= 8192 && height <= 8192 && area <= 4096 * 2304 && rate <= 240
+          && (video.hdrMetadataType ?? null) === null
+          && (video.colorGamut ?? 'srgb') === 'srgb' && (video.transferFunction ?? 'srgb') === 'srgb'
+          && known(film, from);
+        easy = area * rate <= 3840 * 2160 * 30;
+      }
+      if (sound !== null) good &&= known(sound, from);
+      return [good, good && easy];
+    };
+    class MediaCapabilities {
+      constructor(key) { guard(key); }
+      async decodingInfo(configuration) {
+        const [supported, smooth] = judge(configuration);
+        return { supported, smooth, powerEfficient: smooth, keySystemAccess: null, configuration };
+      }
+      // Nothing is encoded here.
+      async encodingInfo(configuration) {
+        const { video, audio } = configuration ?? {};
+        if (read(video, 'video') === null && read(audio, 'audio') === null) {
+          throw new TypeError('the configuration has neither video nor audio');
+        }
+        return { supported: false, smooth: false, powerEfficient: false, configuration };
+      }
+    }
+    tag(MediaCapabilities);
+    return { MediaCapabilities, mediaCapabilities: new MediaCapabilities(only) };
+  });
+
   section('MediaError MediaSession MediaMetadata', () => {
     const MediaError = illegal('MediaError');
     constants(MediaError, '- MEDIA_ERR_ABORTED MEDIA_ERR_NETWORK MEDIA_ERR_DECODE MEDIA_ERR_SRC_NOT_SUPPORTED');
