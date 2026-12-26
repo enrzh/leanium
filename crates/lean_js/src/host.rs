@@ -1331,6 +1331,19 @@ pub trait JsHost {
         let _ = id;
     }
 
+    /// The loudspeakers and decoders for Web Audio, asked for once by each document that
+    /// uses it. Without, contexts run by a clock and nothing can be decoded.
+    fn audio_host(&mut self) -> Option<std::sync::Arc<dyn crate::AudioHost>> {
+        None
+    }
+
+    /// The sound of a player goes to an `AudioContext` from now on, and no longer to a
+    /// loudspeaker.
+    fn media_tap(&mut self, id: MediaId) -> Option<std::sync::Arc<dyn crate::AudioTap>> {
+        let _ = id;
+        None
+    }
+
     /// What the page says it plays has changed, for the controls of the system.
     /// Their buttons go to
     /// [`JsRuntime::media_session_action`](crate::JsRuntime::media_session_action).
@@ -1607,8 +1620,8 @@ pub trait JsHost {
         Permission::Denied
     }
 
-    /// The page of a tab wants something that needs a word of the user. All but
-    /// [`PermissionAsk::Notify`] come after an activation by the user, which has been
+    /// The page of a tab wants something that needs a word of the user. All that is not
+    /// [free](PermissionAsk::is_free) comes after an activation by the user, which has been
     /// used up but for [`PermissionAsk::WriteClipboard`]. Returns whether there will be an answer, with
     /// [`JsRuntime::permission_answered`](crate::JsRuntime::permission_answered)
     /// and this number; if not, it is refused.
@@ -1766,6 +1779,13 @@ pub enum PermissionAsk {
     /// To put this text on it. No question for the user, but he must just have done something
     /// in the page. Any answer says that it is there.
     WriteClipboard(String),
+    /// To keep the screen on from now on, or not any more, with the number of the first. The
+    /// answer comes when it is over, and at once if it is refused.
+    StayAwake(bool),
+    /// To know where the user is. The answer has the latitude, longitude, accuracy, altitude and
+    /// its accuracy, heading, speed and time in milliseconds, with a space between them and `-`
+    /// for what is not known. It is empty if nothing is.
+    Place,
     /// To show notifications. The answer is `granted`, `denied`, or `default` if the user
     /// has not decided.
     Notifications,
@@ -1776,6 +1796,13 @@ pub enum PermissionAsk {
         /// Its text.
         body: String,
     },
+}
+
+impl PermissionAsk {
+    /// Whether it may be asked for although the user has not just done something.
+    pub fn is_free(&self) -> bool {
+        matches!(self, PermissionAsk::Notify { .. } | PermissionAsk::StayAwake(_) | PermissionAsk::Place)
+    }
 }
 
 /// What a function of the embedder has told: see [`JsHost::told`].

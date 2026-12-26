@@ -165,7 +165,7 @@ anything (`lean_sys::fence`). What they send is checked and bounded by `lean_ipc
   browser leaves has 200 ms for its last words, while the window goes on (`remote/bye.rs`). Service
   workers are judged by the browser (`lean_shell::far::Attendant`, `lean_ipc::serve`), and the script of
   each one runs in a `leanium-page` of its own (`lean_window/src/page/service.rs`,
-  `lean_shell/src/service/engine.rs`). `BroadcastChannel` goes through the browser
+  `lean_shell/src/service/engine.rs`). `BroadcastChannel` and `navigator.locks` (`lean_js::LockBook`) go through the browser
   (`lean_shell::far::Caster`). Cookies for scripts, `localStorage`, `sessionStorage` and databases stay with the
   browser (`lean_ipc::store`, `lean_shell::far::Keeper`): the process names a document by its
   number, and origin and partition come from the browser's record of that. Answers that are read as
@@ -295,6 +295,12 @@ are read by our own code (`mp4.rs`); the player thread drives the pictures by th
 clock of the sound (`film.rs`). `controls` are drawn by the window (`controls.rs`).
 The headless binary and the tests use a clock in place of the sound output.
 
+Web Audio is in `lean_js::audio` (its interfaces in `prelude_audio.js`) *(not built yet)*. Each context
+computes on a thread of its own, which starts when the context first runs (after the user has done
+something), and waits without waking up while nothing can be heard. `lean_shell::web_audio` lends it a
+loudspeaker and the decoders, and takes the sound of players to it. There is no `AudioWorklet`, and
+`HRTF` sounds like `equalpower`.
+
 `MediaSource` (*merged with wave37, not built yet*): script appends fragmented
 MP4, `fmp4.rs` takes samples out of it, `mse.rs` keeps them within a limit, and
 `mse_play.rs` plays them. H.264 and AAC only. There is no WebM, no Opus, no VP8,
@@ -306,6 +312,11 @@ with limits on its size, its variables and its loops; only what it made reaches 
 counts memory and work and compiles on threads of its own. `lean_paint/src/webgl` has the rules of GL.
 A site whose work hung or failed loses its contexts and gets no other until the browser ends. After three crashes or hangs
 within ten minutes nobody gets one.
+
+What a page may not do by itself goes through `PermissionAsk`: the page process passes a wish on, and the
+browser checks the origin and whether the tab is in front. The clipboard, notifications and the location need
+the word of the user, once for each site; only then is CoreLocation asked, in the browser (`lean_sys::locate`),
+which asks the user itself the first time. `navigator.wakeLock` needs no question and ends with the tab in front.
 
 ## Not there yet
 

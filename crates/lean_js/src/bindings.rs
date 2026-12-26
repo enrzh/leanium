@@ -838,7 +838,7 @@ const RARE: &[(u32, &str)] = &[
     ),
     (
         6,
-        "closePort startPort ports posted post broadcast join leave worker terminate import \
+        "closePort startPort ports posted post broadcast join leave lockOrder worker terminate import \
          isModule send close shareBlob chosenFiles filesSet readFile service",
     ),
     (
@@ -922,6 +922,7 @@ fn native_part(scope: Scope, args: Args, mut rv: Ret) {
         group: ALL,
     };
     match args.get(0).uint32_value(scope) {
+        Some(10) => crate::audio::natives_into(scope, natives),
         Some(group @ 5..) => all_natives(scope, Natives { template, group }),
         Some(0) => crate::idb::natives_into(scope, natives),
         Some(1) => crate::canvas::natives_into(scope, natives),
@@ -1024,6 +1025,7 @@ fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add(s, natives, "join", join_channel);
     add(s, natives, "leave", leave_channel);
     add(s, natives, "broadcast", broadcast);
+    add(s, natives, "lockOrder", crate::locks::order);
     add(s, natives, "worker", create_worker);
     add(s, natives, "terminate", terminate_worker);
     add(s, natives, "import", import_script);

@@ -1,4 +1,4 @@
-//! In the process of a page: the `BroadcastChannel`s of its documents. Who hears whom is
+//! In the process of a page: the `BroadcastChannel`s of its documents, and their locks. Who hears whom is
 //! for the browser to say, see `lean_ipc::cast` and, for the other end,
 //! [`caster`](super::caster).
 
@@ -64,6 +64,16 @@ impl BroadcastLine for Casts {
             return None;
         }
         line.send(0, Up::Cast(Cast::Join { channel, document: self.0, name: name.to_owned() }));
+        Some(channel)
+    }
+
+    fn locks(&self, ear: CastEar) -> Option<u64> {
+        let line = line()?;
+        let channel = next_number();
+        if !lock(&CHANNELS).add(channel, 0, ear) {
+            return None;
+        }
+        line.send(0, Up::Cast(Cast::Locks { channel, document: self.0 }));
         Some(channel)
     }
 

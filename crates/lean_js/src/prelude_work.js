@@ -534,6 +534,8 @@
           fireMessage(window, { data: unpack(value, ports), ports }, { origin, source: source === null ? null : viewOf(source) });
           return;
         }
+        case 10: return internals.lockAnswered?.(id, args[0], args[1]);
+        case 11: return internals.audioNews?.(id, args[0], args[1], args[2]);
         case 8: return internals.idbWork !== undefined && internals.idbWork();
         case 9: return internals.idbSettle();
         case 7: return restored(args[0] === null ? null : unpack(args[0], []), args[1]);
@@ -550,7 +552,7 @@
     // language that were there before this script. V8 adds `WebAssembly` to each
     // context made from a snapshot.
     const workerNames = 'WebAssembly DOMException Event CustomEvent EventTarget MessageEvent ErrorEvent CloseEvent ProgressEvent '
-      + 'PromiseRejectionEvent AbortSignal AbortController URL URLSearchParams TextEncoder TextDecoder '
+      + 'PromiseRejectionEvent AbortSignal AbortController URL URLSearchParams URLPattern TextEncoder TextDecoder '
       + 'TextEncoderStream TextDecoderStream CompressionStream DecompressionStream ReadableStream ReadableStreamDefaultReader ReadableStreamBYOBReader '
       + 'ReadableStreamDefaultController ReadableByteStreamController ReadableStreamBYOBRequest WritableStream WritableStreamDefaultWriter '
       + 'WritableStreamDefaultController TransformStreamDefaultController '
@@ -565,7 +567,7 @@
       + 'IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBRecord '
       + 'IDBVersionChangeEvent DOMStringList Observable Subscriber '
       + 'Scheduler scheduler TaskController TaskSignal TaskPriorityChangeEvent TrustedHTML TrustedScript TrustedScriptURL '
-      + 'TrustedTypePolicy TrustedTypePolicyFactory trustedTypes Cache CacheStorage caches';
+      + 'TrustedTypePolicy TrustedTypePolicyFactory trustedTypes Cache CacheStorage caches LockManager Lock';
     const enterWorker = (port, name) => {
       const keep = new Set(each(workerNames.split(' ')));
       for (const key of each(languageNames)) keep.add(key);
@@ -586,7 +588,7 @@
       const pageNavigator = the('navigator');
       const members = {};
       for (const key of each(['userAgent', 'appVersion', 'appName', 'appCodeName', 'product', 'platform', 'language',
-        'languages', 'onLine', 'hardwareConcurrency'])) {
+        'languages', 'onLine', 'hardwareConcurrency', 'locks'])) {
         defineProperty(members, key, { get: () => pageNavigator[key], enumerable: true, configurable: true });
       }
       const navigator = create(make('WorkerNavigator', members));

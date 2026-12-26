@@ -1444,6 +1444,8 @@ impl Driver {
         let frames = self.media.frames();
         for (node, id, frame, readable) in &frames {
             self.services.borrow().canvases.borrow_mut().show_film(*node, id.0, frame, *readable);
+            let count = self.media.shown(*id);
+            self.js.media_update(*id, &lean_js::MediaUpdate::Frame { at: frame.at, size: (frame.width, frame.height), count });
         }
         !news.is_empty() || !frames.is_empty()
     }

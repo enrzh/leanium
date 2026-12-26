@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use lean_net::Profile;
 
-use crate::{clipboard, Authenticator, Notifier, Opener, Options, Pasteboard};
+use crate::{clipboard, Authenticator, Keeper, Locator, Notifier, Opener, Options, Pasteboard};
 
 /// Says that a profile was made here, so that no other one is ever opened with this key.
 const MARK: &str = "stand-ins";
@@ -72,6 +72,14 @@ pub fn equip(options: &mut Options) {
         }),
     });
     options.notifier = Some(Notifier(Arc::new(|origin, title, body| eprintln!("stand-in: {origin} shows {title:?}: {body:?}"))));
+    options.keeper = Some(Keeper(Arc::new(|on| {
+        eprintln!("stand-in: the screen {}", if on { "stays on" } else { "may go dark" });
+        true
+    })));
+    options.locator = Some(Locator(Arc::new(|tell: std::sync::mpsc::Sender<Option<lean_sys::Place>>| {
+        eprintln!("stand-in: a page is told where the user is");
+        let _ = tell.send(Some(lean_sys::Place { latitude: 52.5, longitude: 13.4, accuracy: 50.0, at: 1.7e12, ..lean_sys::Place::default() }));
+    })));
     options.opener = Some(Opener {
         // Named by the scheme: which programs there are is the matter of this machine.
         program: Arc::new(|url| lean_sys::outside_scheme(url).map(|scheme| format!("the program for {scheme}"))),

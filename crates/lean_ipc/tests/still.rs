@@ -134,7 +134,7 @@ fn what_is_under_the_pointer() {
     for answer in [None, Some("granted".to_owned())] {
         there_and_back(Down::Act(lean_ipc::act::Act::Permission { number: 7, answer }));
     }
-    let (bytes, _) = frame::encode(7, &Up::Tell(Tell::Permission { number: 7, what: 4, title: String::new(), body: String::new() }), 0).expect("fits");
+    let (bytes, _) = frame::encode(7, &Up::Tell(Tell::Permission { number: 7, what: 7, title: String::new(), body: String::new() }), 0).expect("fits");
     let mut frames = Frames::default();
     frames.push(&bytes, &mut Vec::new());
     assert!(frames.next::<Up>().is_err());
@@ -608,6 +608,7 @@ fn what_documents_keep() {
     there_and_back(Down::Note(Note::Poll));
     use lean_ipc::cast::{self, Cast, Heard};
     there_and_back(Up::Cast(Cast::Join { channel: 1, document: 2, name: "\u{e4}".into() }));
+    there_and_back(Up::Cast(Cast::Locks { channel: u64::MAX, document: 7 }));
     there_and_back(Up::Cast(Cast::Leave(u64::MAX)));
     there_and_back(Up::Cast(Cast::Say { channel: 1, bytes: vec![0; cast::MAX_PIECE], last: false }));
     there_and_back(Down::Cast(Heard { bytes: vec![1], last: true }));

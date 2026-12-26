@@ -1085,6 +1085,14 @@ impl JsHost for LiveHost {
         self.shell.media_close(id)
     }
 
+    fn audio_host(&mut self) -> Option<std::sync::Arc<dyn lean_js::AudioHost>> {
+        self.shell.audio_host()
+    }
+
+    fn media_tap(&mut self, id: MediaId) -> Option<std::sync::Arc<dyn lean_js::AudioTap>> {
+        self.shell.media_tap(id)
+    }
+
     fn request_fullscreen(&mut self, _: &DomView, element: Option<NodeId>) -> bool {
         if element.is_some() {
             // One thing for each click or key.
@@ -1308,8 +1316,8 @@ impl JsHost for LiveHost {
         let origin = {
             let services = &mut *self.services.borrow_mut();
             // One thing for each click or key.
-            let shows = matches!(ask, PermissionAsk::Notify { .. });
-            if services.frames.seat.me != TOP || !shows && services.just_touched().is_none() {
+            let is_free = ask.is_free();
+            if services.frames.seat.me != TOP || !is_free && services.just_touched().is_none() {
                 return false;
             }
             // Text can be copied for as long as the click lasts. What is longer than what a page
@@ -1321,7 +1329,7 @@ impl JsHost for LiveHost {
             if !fits {
                 return false;
             }
-            if !shows && !writes {
+            if !is_free && !writes {
                 services.touched = None;
             }
             services.page.security.asks_as(&ask)

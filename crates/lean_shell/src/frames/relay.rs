@@ -380,6 +380,14 @@ impl JsHost for Relay {
         self.0.borrow_mut().media_close(id)
     }
 
+    fn audio_host(&mut self) -> Option<std::sync::Arc<dyn lean_js::AudioHost>> {
+        self.0.borrow_mut().audio_host()
+    }
+
+    fn media_tap(&mut self, id: MediaId) -> Option<std::sync::Arc<dyn lean_js::AudioTap>> {
+        self.0.borrow_mut().media_tap(id)
+    }
+
     fn media_session(&mut self, info: &MediaSessionInfo) {
         self.0.borrow_mut().media_session(info)
     }

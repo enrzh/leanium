@@ -25,6 +25,8 @@ pub const MAX_EXCERPT: usize = 1024;
 pub const MAX_NOTICE: usize = 1024;
 /// The one of [`Tell::Permission`] with a long text.
 const COPIES: u8 = 3;
+/// How many it is for, see `hand.rs` in `lean_window`.
+const ASKS: u8 = 7;
 
 /// Shift, control, alt and meta, one bit each.
 pub type Mods = u8;
@@ -581,7 +583,7 @@ impl Tell {
             },
             17 => {
                 let (number, what) = (from.u32()?, from.u8()?);
-                if what > COPIES {
+                if what >= ASKS {
                     return Err(Fault::Value("permission"));
                 }
                 Tell::Permission { number, what, title: text(from, MAX_NOTICE)?, body: text(from, if what == COPIES { MAX_PASTE } else { MAX_NOTICE })? }

@@ -24,6 +24,7 @@ use crate::media::{Command, Link, FILM_TICK, SOUND, TICK};
 use crate::mse::{micros, seconds, Info, Key, Stock, GAP};
 use crate::segments::{Config, AUDIO, VIDEO};
 use crate::stream::Stream;
+use crate::web_audio::Tap;
 use crate::webm::{self, Feeder};
 
 /// How often the time is told.
@@ -274,6 +275,7 @@ impl Screen {
             width,
             height,
             pixels,
+            at: seconds(*shown),
         }))
     }
 
@@ -326,6 +328,7 @@ struct Show {
     screen: Option<Screen>,
     /// Only while it plays with sound.
     output: Option<(Speaker, Voice)>,
+    tap: Option<Arc<Tap>>,
     /// The sound has nothing more, or cannot be played: goes on without it.
     mute: bool,
     want: bool,
@@ -397,13 +400,13 @@ impl Show {
     /// `false` if the sound cannot be decoded.
     fn begin(&mut self, info: &Info) -> bool {
         let heard = info.has_audio && !self.mute && self.volume > 0.0;
-        if heard && SOUND.load(Ordering::Relaxed) {
+        if heard && (self.tap.is_some() || SOUND.load(Ordering::Relaxed)) {
             let Ok(voice) = Voice::open(&self.stock, micros(self.at)) else {
                 return false;
             };
             // Without a device the clock stands in.
             self.output = voice.and_then(|mut voice| {
-                let mut speaker = Speaker::open(f64::from(voice.rate), voice.channels)?;
+                let mut speaker = Speaker::of_player(self.tap.as_ref(), f64::from(voice.rate), voice.channels)?;
                 speaker.set_volume(self.volume);
                 speaker.set_rate(self.rate, self.keeps_pitch);
                 speaker.fill(&mut voice);
@@ -645,6 +648,10 @@ impl Show {
                 }
                 self.suspended = on;
             }
+            Command::Tap(tap) => {
+                self.halt();
+                self.tap = Some(tap);
+            }
         }
     }
 }
@@ -657,6 +664,7 @@ pub(crate) struct Left {
     pub rate: f64,
     pub keeps_pitch: bool,
     pub at: f64,
+    pub tap: Option<Arc<Tap>>,
 }
 
 /// The thread of a player of a `MediaSource`; `shows` for a `<video>`.
@@ -688,6 +696,7 @@ pub(crate) fn play_file(
     (show.want, show.suspended) = (left.want, left.suspended);
     (show.volume, show.at) = (left.volume, left.at);
     (show.rate, show.keeps_pitch) = (left.rate, left.keeps_pitch);
+    show.tap.clone_from(&left.tap);
     show.step();
     run(commands, show);
 }
@@ -705,6 +714,7 @@ impl Show {
             looked: None,
             idle: false,
             output: None,
+            tap: None,
             mute: false,
             want: false,
             suspended: false,

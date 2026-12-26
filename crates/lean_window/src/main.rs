@@ -247,6 +247,8 @@ fn parse_args() -> Result<Args, String> {
         a.options.chooser = lean_window::Chooser::of_system();
         a.options.saver = lean_window::Saver::of_system();
         a.options.notifier = lean_window::Notifier::of_system();
+        a.options.keeper = lean_window::Keeper::of_system();
+        a.options.locator = lean_window::Locator::of_system();
         a.options.opener = Some(lean_window::Opener::of_system());
         a.options.pasteboard = Some(lean_window::Pasteboard::of_system());
         a.options.languages = lean_sys::languages();

@@ -11,6 +11,7 @@ use lean_ipc::still::Up;
 use lean_sys::audio::{Samples, Speaker as Own};
 
 use super::Line;
+use crate::web_audio::{Tap, TapSpeaker};
 
 /// Time for the browser to open the output.
 const OPENING: Duration = Duration::from_secs(3);
@@ -19,6 +20,8 @@ const OPENING: Duration = Duration::from_secs(3);
 pub(crate) enum Speaker {
     Own(Own),
     Far(FarSpeaker),
+    /// Goes to an `AudioContext`.
+    Tap(TapSpeaker),
 }
 
 impl Speaker {
@@ -30,9 +33,18 @@ impl Speaker {
         }
     }
 
+    /// What a player opens: the same, unless its sound goes to a context.
+    pub fn of_player(tap: Option<&Arc<Tap>>, rate: f64, channels: u32) -> Option<Speaker> {
+        match tap {
+            Some(tap) => Some(Speaker::Tap(TapSpeaker::new(tap, rate, channels))),
+            None => Speaker::open(rate, channels),
+        }
+    }
+
     pub fn set_volume(&mut self, volume: f64) {
         match self {
             Speaker::Own(s) => s.set_volume(volume),
+            Speaker::Tap(s) => s.set_volume(volume),
             Speaker::Far(s) => {
                 s.volume = volume.clamp(0.0, 1.0) as f32;
                 if s.begun {
@@ -46,6 +58,7 @@ impl Speaker {
     pub fn set_rate(&mut self, rate: f64, keeps_pitch: bool) {
         match self {
             Speaker::Own(s) => s.set_rate(rate, keeps_pitch),
+            Speaker::Tap(s) => s.set_rate(rate),
             Speaker::Far(s) => (s.speed, s.keeps_pitch) = (rate.clamp(1.0 / 32.0, 32.0) as f32, keeps_pitch),
         }
     }
@@ -54,6 +67,7 @@ impl Speaker {
     pub fn fill(&mut self, source: &mut dyn Samples) {
         match self {
             Speaker::Own(s) => s.fill(source),
+            Speaker::Tap(s) => s.fill(source),
             // Until then the source is where the sound begins.
             Speaker::Far(s) => {
                 if s.begun || s.begin() {
@@ -67,6 +81,7 @@ impl Speaker {
     pub fn start(&mut self) -> bool {
         match self {
             Speaker::Own(s) => s.start(),
+            Speaker::Tap(_) => true,
             Speaker::Far(s) => s.begun,
         }
     }
@@ -75,6 +90,7 @@ impl Speaker {
     pub fn played(&self) -> u64 {
         match self {
             Speaker::Own(s) => s.played(),
+            Speaker::Tap(s) => s.played(),
             Speaker::Far(s) => lock(&s.shared.state).played.min(s.sent),
         }
     }
@@ -83,6 +99,7 @@ impl Speaker {
     pub fn is_empty(&self) -> bool {
         match self {
             Speaker::Own(s) => s.is_empty(),
+            Speaker::Tap(s) => s.is_empty(),
             Speaker::Far(s) => {
                 let state = lock(&s.shared.state);
                 state.over || state.played >= s.sent
