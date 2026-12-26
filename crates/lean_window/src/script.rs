@@ -759,8 +759,13 @@ mod tests {
         assert_eq!(s[4], (7, Command::Click(1.0, 2.0)));
         assert_eq!(s[6].1, Command::Type("two words".into()));
         assert_eq!(s.last().unwrap().1, Command::Quit);
+        let s = parse("right-click 1 2\nshift-right-click 1 2\nctrl-click 1 2\nexpect-menu Save Link\nmenu Back\nexpect-zoom 110").unwrap();
+        assert_eq!((&s[0].1, &s[1].1), (&Command::RightClick(1.0, 2.0, false), &Command::RightClick(1.0, 2.0, true)));
+        assert_eq!((&s[3].1, &s[5].1), (&Command::ExpectMenu("Save Link".into()), &Command::ExpectZoom(110)));
         for bad in [
             "open",
+            "right-click 1",
+            "expect-zoom x",
             "scroll x",
             "click 1",
             "glide 5 0",
