@@ -1,12 +1,12 @@
 //! The words of the field that the user has just edited, for the spell checker of the
 //! system. It belongs to the browser: this session says which words there are and where
-//! they are seen, all of them, and never learns which are wrong. So neither script nor
-//! what a page process may have been made to do can find out what the user has in his
+//! they are seen, all of those around the caret, and never learns which are wrong. So
+//! neither script nor what a page process may have been made to do can find out what the user has in his
 //! dictionary, and no time that script can measure depends on it.
 //!
 //! Only the field with the focus is looked at, only after the user has typed in it, and
 //! only when he pauses. Passwords, addresses and what says `spellcheck=false` are left
-//! alone, as is everything in a frame.
+//! alone, as is everything in a frame. What was a password once stays one.
 //! SEAM: text in a frame is not checked.
 
 use lean_ipc::access::{Word, Words, MAX_CHECKED, MAX_WORDS};
@@ -16,6 +16,8 @@ use lean_paint::FontContext;
 use super::*;
 use crate::shadow::walk_shown;
 
+/// How much of an element with `contenteditable` is looked at to find the caret there.
+const MAX_HOST: usize = 32 << 10;
 /// The user has stopped typing.
 const PAUSE: Duration = Duration::from_millis(400);
 /// The page has changed around the field.
@@ -50,7 +52,7 @@ fn may_check(d: &Document, node: NodeId) -> bool {
         Some(v) if v.is_empty() || v.eq_ignore_ascii_case("true") => Some(true),
         _ => None,
     };
-    plain && !secret && std::iter::once(node).chain(d.ancestors(node)).find_map(says) != Some(false)
+    plain && !secret && !d.holds_password(node) && std::iter::once(node).chain(d.ancestors(node)).find_map(says) != Some(false)
 }
 
 /// The words of a text as the bytes they go from and to.
@@ -75,6 +77,21 @@ fn words(text: &str) -> Vec<(usize, usize)> {
         }
     }
     out
+}
+
+/// The part of a text around the caret that is checked: whole words, unless one is as long
+/// as that itself.
+fn around(text: &str, caret: usize) -> std::ops::Range<usize> {
+    if text.len() <= MAX_CHECKED {
+        return 0..text.len();
+    }
+    let from = caret.min(text.len()).saturating_sub(MAX_CHECKED / 2).min(text.len() - MAX_CHECKED);
+    let (first, last) = (text.ceil_char_boundary(from), text.floor_char_boundary(from + MAX_CHECKED));
+    let part = &text[first..last];
+    let gap = |c: char| c.is_whitespace();
+    let start = if first == 0 { 0 } else { part.find(gap).unwrap_or(0) };
+    let end = if last == text.len() { part.len() } else { part.rfind(gap).unwrap_or(part.len()) };
+    if start < end { first + start..first + end } else { first..last }
 }
 
 /// The part of `r` that is in `within`, if that is any.
@@ -163,10 +180,12 @@ impl PageSession<'_> {
         let (stops, content) = self.stops()?;
         let e = self.input.edit.as_ref().filter(|e| e.kind != TextKind::Password)?;
         let fixed = self.rect_of(e.node)?.1;
-        let text = &e.text.text()[..e.text.text().floor_char_boundary(MAX_CHECKED)];
+        let whole = e.text.text();
+        let part = around(whole, e.text.caret());
+        let text = &whole[part.clone()];
         let within = |x: f32| x.clamp(content.x - 1.0, content.right());
         let last = stops.len().checked_sub(1)?;
-        let (mut at, mut count) = (0, 0);
+        let (mut at, mut count) = (0, whole[..part.start].chars().count());
         let mut out = Vec::new();
         for (from, to) in words(text) {
             count += text[at..from].chars().count();
@@ -184,6 +203,7 @@ impl PageSession<'_> {
     /// The words in an element with `contenteditable`, where only script changes the text.
     fn words_in_host(&mut self, host: NodeId) -> Option<Words> {
         let (area, fixed) = self.rect_of(host)?;
+        let caret = self.input.selection.as_ref().map(|s| s.to);
         let v = &mut *self.view.borrow_mut();
         let fonts = v.fonts.get_or_insert_with(FontContext::new);
         let (layout, styles) = (v.layout.as_ref()?, v.styles.as_ref()?);
@@ -198,7 +218,7 @@ impl PageSession<'_> {
             // Where each node begins in it.
             let mut parts: Vec<(usize, NodeId)> = Vec::new();
             walk_shown(d, host, |n| {
-                if text.len() >= MAX_CHECKED {
+                if text.len() >= MAX_HOST {
                     return false;
                 }
                 if let Some(t) = d.text(n).filter(|_| d.is_text(n)) {
@@ -216,12 +236,18 @@ impl PageSession<'_> {
                 }
                 true
             });
-            text.truncate(text.floor_char_boundary(MAX_CHECKED));
+            text.truncate(text.floor_char_boundary(MAX_HOST));
+            // SEAM: the caret of a script that draws its own is not known; then it is the start.
+            let caret = caret.and_then(|c| parts.iter().find(|p| p.1 == c.node).map(|p| p.0 + c.offset));
+            let part = around(&text, caret.unwrap_or(0));
+            let first = part.start;
+            // A place in the part.
             let place = |at: usize| {
+                let at = first + at;
                 let (start, node) = *parts.get(parts.partition_point(|p| p.0 <= at).checked_sub(1)?)?;
                 Some(TextPosition { node, offset: at - start })
             };
-            let all: Vec<_> = words(&text).into_iter().take(MAX_WORDS).filter_map(|(from, to)| {
+            let all: Vec<_> = words(&text[part.clone()]).into_iter().take(MAX_WORDS).filter_map(|(from, to)| {
                 // Its end is behind its last letter, not at the start of the next node.
                 let mut end = place(to - 1)?;
                 end.offset += 1;
@@ -233,7 +259,7 @@ impl PageSession<'_> {
                 let areas: Vec<_> = rects.iter().filter_map(|r| seen(r, &area)).collect();
                 (!areas.is_empty()).then_some(Word { from: *from as u32, to: *to as u32, areas })
             });
-            Some(Words { words: found.collect(), fixed, text: text.clone() })
+            Some(Words { words: found.collect(), fixed, text: text[part].to_owned() })
         })
     }
 
@@ -260,6 +286,25 @@ mod tests {
         let all: Vec<&str> = words(text).into_iter().map(|(from, to)| &text[from..to]).collect();
         assert_eq!(all, ["Don't", "quote", "\u{e4}b", "cd", "3rd"]);
         assert!(words("").is_empty());
+    }
+
+    #[test]
+    fn only_what_is_around_the_caret_is_checked() {
+        assert_eq!(around("a b", 9), 0..3);
+        let text = "\u{e4}bc ".repeat(4000);
+        for caret in [0, 7, 9000, text.len(), usize::MAX] {
+            let part = around(&text, caret);
+            assert!(part.len() <= MAX_CHECKED && part.len() > MAX_CHECKED - 20);
+            assert!(part.start <= caret && (part.end >= caret.min(text.len())));
+            let part = &text[part];
+            assert!(words(part).iter().all(|w| &part[w.0..w.1] == "\u{e4}bc"));
+        }
+        // One word.
+        let text = "\u{e4}".repeat(9000);
+        assert!(around(&text, 9001).len() <= MAX_CHECKED);
+        assert!(!text[around(&text, 9001)].is_empty());
+        let text = format!("{} {}", "a".repeat(9000), "b".repeat(9000));
+        assert!(!text[around(&text, 9000)].is_empty());
     }
 
     #[test]

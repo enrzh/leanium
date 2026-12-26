@@ -337,3 +337,35 @@ fn a_namespace_without_a_prefix_does_not_hide_an_attribute() {
     // Whoever looks by its name alone has to look closer.
     assert!(doc.has_rare_names(e));
 }
+
+#[test]
+fn an_input_that_was_for_a_password_still_is() {
+    let mut doc = Document::new();
+    let input = |doc: &mut Document, kind: &str| {
+        let e = doc.create_element("input");
+        doc.set_attr(e, "type", kind).unwrap();
+        e
+    };
+    let (shown, bare, plain) = (input(&mut doc, " PassWord"), input(&mut doc, "password"), input(&mut doc, "text"));
+    assert!(doc.holds_password(shown) && doc.holds_password(bare) && !doc.holds_password(plain));
+    doc.set_attr(shown, "TYPE", "text").unwrap();
+    doc.set_attr(shown, "type", "search").unwrap();
+    doc.remove_attr(bare, "type").unwrap();
+    doc.set_attr(plain, "type", "email").unwrap();
+    assert!(doc.holds_password(shown) && doc.holds_password(bare) && !doc.holds_password(plain));
+    // So are copies, here and elsewhere.
+    let copy = doc.clone_node(shown, true);
+    assert!(doc.holds_password(copy));
+    let mut other = Document::new();
+    let there = other.import_node(&doc, copy, true);
+    assert!(other.holds_password(there));
+    // But not what comes into its place.
+    doc.remove(shown).unwrap();
+    assert!(!doc.holds_password(shown));
+    let next = doc.create_element("input");
+    assert!(!doc.holds_password(next));
+    // Other elements have types too.
+    let button = doc.create_element("button");
+    doc.set_attr(button, "type", "password").unwrap();
+    assert!(!doc.holds_password(button));
+}

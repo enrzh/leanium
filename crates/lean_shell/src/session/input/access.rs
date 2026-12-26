@@ -271,6 +271,8 @@ impl<'a> Maker<'a> {
                 Some("range") => Role::Slider,
                 Some("number") => Role::SpinButton,
                 Some("password") => Role::PasswordField,
+                // The page shows it.
+                Some("text" | "") if doc.holds_password(node) => Role::PasswordField,
                 Some("search") => Role::SearchField,
                 Some(_) => Role::TextField,
             },
@@ -403,7 +405,9 @@ impl<'a> Maker<'a> {
                 match self.tag(n) {
                     // What is typed or chosen there belongs to the name.
                     "input" if forms::text_kind(doc, n) == Some(TextKind::Line) => {
-                        put(out, &forms::value(doc, n), NAME);
+                        if !doc.holds_password(n) {
+                            put(out, &forms::value(doc, n), NAME);
+                        }
                         continue;
                     }
                     "select" => {
@@ -498,6 +502,7 @@ impl<'a> Maker<'a> {
                     _ => "",
                 };
                 let own = if kind == "image" { self.attr(node, "alt") } else { doc.attr_by_name(node, "value") };
+                let own = own.filter(|_| !doc.holds_password(node));
                 put(out, own.filter(|v| !v.trim().is_empty()).unwrap_or(fallback), NAME);
             }
             "option" | "optgroup" => put(out, &forms::option_label(doc, node), NAME),
@@ -525,14 +530,16 @@ impl<'a> Maker<'a> {
     /// What stands in a control, and the numbers of it.
     fn value(&self, node: NodeId, role: Role) -> (String, Option<[f32; 3]>) {
         let doc = self.doc;
+        // Whatever the page says that it is.
+        if doc.holds_password(node) {
+            return Default::default();
+        }
         let mut text = String::new();
         let mut set = |t: &str| text.push_str(&t[..t.floor_char_boundary(MAX_LABEL)]);
         let mut range = None;
         match role {
             Role::TextField | Role::SearchField | Role::EditableComboBox | Role::TextArea | Role::SpinButton => {
-                // What a password is typed into has another role, but a page can give it this one.
                 match forms::text_kind(doc, node) {
-                    Some(TextKind::Password) => {}
                     Some(_) => set(&forms::value(doc, node)),
                     None => set(&doc.text_content(node)),
                 }

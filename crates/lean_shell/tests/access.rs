@@ -153,6 +153,32 @@ fn controls_have_names_values_and_states() {
 }
 
 #[test]
+fn a_password_is_never_told() {
+    let roles = ["textbox", "searchbox", "combobox", "spinbutton", "slider", "progressbar", "meter", "scrollbar", "button", "link", "img", "option", "heading"];
+    let all: String = roles.iter().map(|r| format!("<input type=password role={r} value=7351 aria-label=as-{r}><input type=password role={r} value=7351>")).collect();
+    let html = format!("{all}<label>Pin <input class=shown type=password value=7351></label><button>Go <input class=shown type=password value=7351></button>");
+    with(&html, |p| {
+        p.send(Command::Access(true));
+        let hidden = |tree: &Tree| {
+            assert!(!format!("{tree:?}").contains("7351"), "{:#?}", lines(tree));
+            assert!(tree.nodes.iter().all(|n| n.range.is_none()));
+        };
+        let tree = p.tree();
+        hidden(&tree);
+        assert_eq!(named(&tree, "as-slider").role, Role::Slider);
+        // Nor when the page shows it.
+        for kind in ["text", "number", "submit"] {
+            p.eval(&format!("document.querySelectorAll('input').forEach(i => i.type = '{kind}'); document.body.append('{kind}'); 1"));
+            let tree = p.tree();
+            hidden(&tree);
+            if kind == "text" {
+                assert_eq!(named(&tree, "Pin").role, Role::PasswordField);
+            }
+        }
+    });
+}
+
+#[test]
 fn it_follows_the_page_and_acts_in_it() {
     let html = "<button id=b onclick='b.textContent=\"Done\"'>Do</button><input id=i aria-label=Field><p style='margin-top:3000px' id=far>far";
     with(html, |p| {
@@ -238,6 +264,40 @@ fn some_fields_are_left_alone() {
             assert!(!p.updates.iter().any(|u| matches!(u, Update::Words(_))), "{field}");
         });
     }
+}
+
+#[test]
+fn a_password_that_the_page_shows_is_not_checked() {
+    with("<input id=i type=password style='display:block;width:300px;height:30px'>", |p| {
+        p.send(Command::Spell(true));
+        p.click((10.0, 10.0));
+        p.typed("wrod ");
+        p.eval("i.type = 'text'; i.blur(); i.focus(); i.setSelectionRange(5, 5); 1");
+        p.typed("wrod ");
+        assert!(p.eval("i.value").contains("wrod wrod"));
+        std::thread::sleep(Duration::from_millis(450));
+        p.settle();
+        assert!(!p.updates.iter().any(|u| matches!(u, Update::Words(_))));
+    });
+}
+
+#[test]
+fn of_a_long_text_only_what_is_around_the_caret_is_told() {
+    with("<textarea id=t style='display:block;width:400px;height:100px'></textarea>", |p| {
+        p.send(Command::Spell(true));
+        p.eval("t.value = 'before '.repeat(9000) + 'here' + ' after'.repeat(9000); 1");
+        p.click((10.0, 10.0));
+        p.eval("t.setSelectionRange(63004, 63004); 1");
+        p.typed("x");
+        let words = p.words();
+        assert!(words.text.len() <= lean_ipc::access::MAX_CHECKED);
+        assert!(words.text.contains(" herex after"));
+        assert!(words.text.trim().starts_with("before ") && words.text.trim().ends_with(" after"));
+        for w in &words.words {
+            let word = &words.text[w.from as usize..w.to as usize];
+            assert!(["before", "herex", "after"].contains(&word), "{word}");
+        }
+    });
 }
 
 #[test]
