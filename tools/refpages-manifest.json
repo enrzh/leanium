@@ -1,8 +1,8 @@
 {
- "date": "2026-12-22 23:50:48",
+ "date": "2026-12-26 15:42:00",
  "leanium": {
-  "bytes": 79627168,
-  "xxh64": "81989cff3a84c0a0"
+  "bytes": 91850544,
+  "xxh64": "a33d0e4d3474bd8d"
  },
  "macos": "27.2.1",
  "viewport": [
@@ -11,7 +11,7 @@
  ],
  "runs": 5,
  "pages_dir": null,
- "snapshots_dir": "/Volumes/Predator/Caches/leanium-refs/snapshots",
+ "snapshots_dir": "/Volumes/Predator/Projects/leanium/tools/bench/snapshots",
  "failed": [],
  "pages": [
   {
@@ -48,8 +48,8 @@
    "variants": [
     {
      "file": "borders.png",
-     "bytes": 37525,
-     "xxh64": "9c725517c69e1221",
+     "bytes": 38715,
+     "xxh64": "3883d8cbf65e49fb",
      "seen": 5
     }
    ]
@@ -68,8 +68,8 @@
    "variants": [
     {
      "file": "clip-path.png",
-     "bytes": 31514,
-     "xxh64": "873856005ecd8503",
+     "bytes": 35558,
+     "xxh64": "26c987f9599e7c5e",
      "seen": 5
     }
    ]
@@ -88,8 +88,8 @@
    "variants": [
     {
      "file": "compositing.png",
-     "bytes": 37291,
-     "xxh64": "0fc05d5798b051ca",
+     "bytes": 36924,
+     "xxh64": "6493838a8e3d0569",
      "seen": 5
     }
    ]
@@ -208,8 +208,8 @@
    "variants": [
     {
      "file": "floats-shape.png",
-     "bytes": 147976,
-     "xxh64": "c5481ec67a704f73",
+     "bytes": 147840,
+     "xxh64": "48019430a7c9663c",
      "seen": 5
     }
    ]
@@ -248,8 +248,8 @@
    "variants": [
     {
      "file": "forms.png",
-     "bytes": 48359,
-     "xxh64": "15d19c2bf423e7bc",
+     "bytes": 48349,
+     "xxh64": "3bdbf624a3559a40",
      "seen": 5
     }
    ]
@@ -288,8 +288,8 @@
    "variants": [
     {
      "file": "grid-areas.png",
-     "bytes": 36615,
-     "xxh64": "ffa18a669f7aba7c",
+     "bytes": 36595,
+     "xxh64": "0506d9f993e978c7",
      "seen": 5
     }
    ]
@@ -328,8 +328,8 @@
    "variants": [
     {
      "file": "iframes.png",
-     "bytes": 15124,
-     "xxh64": "86df71264587a236",
+     "bytes": 20905,
+     "xxh64": "a3c4181121bbe1e8",
      "seen": 5
     }
    ]
@@ -348,8 +348,8 @@
    "variants": [
     {
      "file": "images.png",
-     "bytes": 40409,
-     "xxh64": "beb185f47866748c",
+     "bytes": 40472,
+     "xxh64": "af95dead7832bff4",
      "seen": 5
     }
    ]
@@ -368,8 +368,8 @@
    "variants": [
     {
      "file": "lists.png",
-     "bytes": 37854,
-     "xxh64": "d094958cc80e2681",
+     "bytes": 37921,
+     "xxh64": "5b182495cbd968f8",
      "seen": 5
     }
    ]
@@ -428,8 +428,8 @@
    "variants": [
     {
      "file": "multicol.png",
-     "bytes": 314922,
-     "xxh64": "0fb106a17e4c8bc4",
+     "bytes": 315928,
+     "xxh64": "d030b9466dc42127",
      "seen": 5
     }
    ]
@@ -468,8 +468,8 @@
    "variants": [
     {
      "file": "script-dom.png",
-     "bytes": 39060,
-     "xxh64": "90ef57c339efc2c7",
+     "bytes": 44170,
+     "xxh64": "667833fdcf33ac9a",
      "seen": 5
     }
    ]
@@ -488,8 +488,8 @@
    "variants": [
     {
      "file": "scrolling.png",
-     "bytes": 99741,
-     "xxh64": "d3e538871acf316b",
+     "bytes": 96982,
+     "xxh64": "2996178aa5ecdad9",
      "seen": 5
     }
    ]
@@ -508,8 +508,8 @@
    "variants": [
     {
      "file": "selectors.png",
-     "bytes": 45299,
-     "xxh64": "08c670a70d71e530",
+     "bytes": 46236,
+     "xxh64": "470c09e777cea53a",
      "seen": 5
     }
    ]
@@ -528,8 +528,8 @@
    "variants": [
     {
      "file": "shadow-dom.png",
-     "bytes": 24120,
-     "xxh64": "83c47a2a6242b367",
+     "bytes": 28604,
+     "xxh64": "292f6860331db164",
      "seen": 5
     }
    ]
@@ -568,8 +568,8 @@
    "variants": [
     {
      "file": "sticky.png",
-     "bytes": 76537,
-     "xxh64": "06cdd72d0efe8ccf",
+     "bytes": 69183,
+     "xxh64": "ebdb9236e01c7783",
      "seen": 5
     }
    ]
@@ -588,8 +588,8 @@
    "variants": [
     {
      "file": "svg-paint.png",
-     "bytes": 37170,
-     "xxh64": "9385a83815d9b25a",
+     "bytes": 48900,
+     "xxh64": "90ce9610d9081f78",
      "seen": 5
     }
    ]
@@ -608,8 +608,8 @@
    "variants": [
     {
      "file": "svg-shapes.png",
-     "bytes": 38711,
-     "xxh64": "c1a98ee04478a2dd",
+     "bytes": 40071,
+     "xxh64": "10643f5301bc7de3",
      "seen": 5
     }
    ]
@@ -688,8 +688,8 @@
    "variants": [
     {
      "file": "text-decoration.png",
-     "bytes": 71168,
-     "xxh64": "f6c3bd087bdb702e",
+     "bytes": 76093,
+     "xxh64": "e3d4b32846e60035",
      "seen": 5
     }
    ]
@@ -728,8 +728,8 @@
    "variants": [
     {
      "file": "text-scripts.png",
-     "bytes": 73349,
-     "xxh64": "e0a5a14b978d101e",
+     "bytes": 73609,
+     "xxh64": "530ec639f0b6a8b7",
      "seen": 5
     }
    ]
@@ -788,8 +788,8 @@
    "variants": [
     {
      "file": "transforms.png",
-     "bytes": 59375,
-     "xxh64": "6bef8f7adcaa4c06",
+     "bytes": 59243,
+     "xxh64": "c480784d03c5cf42",
      "seen": 5
     }
    ]
@@ -828,8 +828,8 @@
    "variants": [
     {
      "file": "writing-mode.png",
-     "bytes": 30212,
-     "xxh64": "cbe2c697b7cac88a",
+     "bytes": 30255,
+     "xxh64": "9beb0d4fcb04bbec",
      "seen": 5
     }
    ]
@@ -859,7 +859,7 @@
    "kind": "snapshot",
    "path": "/",
    "full_page": true,
-   "source": "e254a59e5eec095d",
+   "source": "0303fb8bcad832bb",
    "size": [
     1280,
     1250
@@ -868,8 +868,8 @@
    "variants": [
     {
      "file": "hackernews.png",
-     "bytes": 435379,
-     "xxh64": "272fd95086931158",
+     "bytes": 417694,
+     "xxh64": "06184f47a3626416",
      "seen": 5
     }
    ]
@@ -879,17 +879,17 @@
    "kind": "snapshot",
    "path": "/",
    "full_page": true,
-   "source": "bc8bdc2d3b406ee7",
+   "source": "5218cb426e0d2701",
    "size": [
     1280,
-    7918
+    7925
    ],
    "stable": true,
    "variants": [
     {
      "file": "wikipedia.png",
-     "bytes": 3572328,
-     "xxh64": "77170829b85ce8cf",
+     "bytes": 3571838,
+     "xxh64": "6ecb96614bd91be1",
      "seen": 5
     }
    ]
@@ -899,17 +899,17 @@
    "kind": "snapshot",
    "path": "/",
    "full_page": true,
-   "source": "402786860a3bcd6a",
+   "source": "d12dfaf92ef334e9",
    "size": [
     1280,
-    7522
+    7530
    ],
    "stable": true,
    "variants": [
     {
      "file": "wikipedia-js.png",
-     "bytes": 3529053,
-     "xxh64": "dd4a088fae529033",
+     "bytes": 3528032,
+     "xxh64": "6a28e4bb1c295e55",
      "seen": 5
     }
    ]
@@ -929,7 +929,7 @@
     {
      "file": "paragraphs-12500.png",
      "bytes": 266025,
-     "xxh64": "7468d72bf455680f",
+     "xxh64": "b72cfd1cd41f0fdb",
      "seen": 5
     }
    ]

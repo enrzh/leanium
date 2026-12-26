@@ -56,10 +56,9 @@ now: empty frames (`iframes`), no SVG text (`svg-paint`), no canvas (`script-dom
 record again. Text depends on the fonts of the macOS version, which is noted
 in the manifest. Generated bench pages are drawn at their smallest size and only the top 720 rows.
 
-The current references are in `/Volumes/Predator/Caches/leanium-refs/2026-12-22` (11 MB, not in the repository;
-a copy of the manifest is `refpages-manifest.json`), drawn from the snapshots in `leanium-refs/snapshots`, with
-`stats.json` of the same engine beside them. To
-replace them after an intended change: `tools/lt refcheck record DIR --snapshots /Volumes/Predator/Caches/leanium-refs/snapshots`.
+The current references are in `/Volumes/Predator/Caches/leanium-refs/2026-12-26a` (11 MB, not in the repository;
+a copy of the manifest is `refpages-manifest.json`), drawn from the snapshots in the `tools/bench/snapshots` of the
+main checkout. To replace them after an intended change: `tools/lt refcheck record DIR --snapshots SNAPSHOTS`.
 
 A page is a file `refpages/<name>.html`; what it loads belongs in `refpages/assets/`.
 
