@@ -96,6 +96,15 @@
       return true;
     };
 
+    // After `focus()` nothing is selected in an element yet.
+    const enter = () => {
+      const now = native.focused(0);
+      if (now !== null && rare(7).edit(10, now) === true) {
+        the('Selection');
+        internals.selectionMoved();
+      }
+    };
+
     let depth = 0;
     internals.canCommand = (name) => {
       name = lower(name);
@@ -106,6 +115,7 @@
       }
       const e = field();
       if (e !== null && forFields[name]) return name === 'selectall' || !(e.readOnly || e.disabled);
+      enter();
       return rare(7).edit(1, name) === true;
     };
     internals.runCommand = (name, value) => {
@@ -117,6 +127,7 @@
         if (name === 'copy' || name === 'cut') return clip(name === 'cut');
         const e = field();
         if (e !== null && forFields[name]) return inField(e, name, `${value ?? ''}`);
+        enter();
         if (name === 'selectall') {
           if (rare(7).edit(8) !== true) return false;
           the('Selection');

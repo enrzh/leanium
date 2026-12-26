@@ -189,7 +189,9 @@ impl JsRuntime {
 /// - `5`: whether `designMode` is on; `6, on`: sets that;
 /// - `7, name`: whether there is such a command;
 /// - `8`: selects all of the host, or of the document;
-/// - `9`: the harmless markup of what is selected.
+/// - `9`: the harmless markup of what is selected;
+/// - `10, element`: puts the caret at the start of the host that has the focus, if nothing in
+///   it is selected.
 fn edit(scope: Scope, args: Args, mut rv: Ret) {
     let shared = ffi::shared(scope);
     let what = args.get(0).uint32_value(scope).unwrap_or(0);
@@ -281,6 +283,19 @@ fn edit(scope: Scope, args: Args, mut rv: Ret) {
             };
             let html = html.map(|h| lean_dom::clean_html(&h, &|a| Some(a.to_owned())));
             rv.set(js_str(scope, &html.unwrap_or_default()).into());
+        }
+        10 => {
+            let Some(node) = node_arg(scope, args.get(1)) else { return };
+            let host = {
+                let state = shared.state.borrow();
+                let now = selected(&state.doc).and_then(|at| host_of(&state, at.1.node)).map(|h| h.node);
+                host_of(&state, node).map(|h| h.node).filter(|h| now != Some(*h))
+            };
+            let Some(host) = host else { return };
+            let keeps = keeps_space(shared, host);
+            let state = &mut *shared.state.borrow_mut();
+            let (start, _) = lean_dom::all_of(&state.doc, host, keeps);
+            rv.set_bool(state.select_points(Some((start, start))));
         }
         _ => {}
     }

@@ -30,6 +30,12 @@ fn commands_change_and_tell() {
 }
 
 #[test]
+fn the_focus_is_enough() {
+    let mut js = page("<div id=h contenteditable>abc</div>");
+    assert_eq!(run(&mut js, "h.focus(); `${document.execCommand('insertText', false, 'x')} ${h.innerHTML}`"), "true xabc");
+}
+
+#[test]
 fn nothing_outside_of_a_host() {
     let mut js = page("<p id=h>abc</p>");
     let script = "s.selectAllChildren(h); `${document.execCommand('delete')} ${document.queryCommandEnabled('bold')} ${h.isContentEditable} ${h.innerHTML}`";
