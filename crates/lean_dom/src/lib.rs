@@ -169,6 +169,7 @@ mod document;
 mod encoding;
 mod guard;
 mod iter;
+mod editing;
 mod live;
 mod mutation;
 mod parse;
@@ -188,6 +189,10 @@ pub use document::{
     Node as NodeRecord, DEFAULT_MAX_DEPTH, AttrRef, Doctype, Document, DomError, MemoryReport, Namespace, NodeId, NodeKind, QuirksMode, ValueMode,
 };
 pub use iter::{Ancestors, Children, Descendants, SiblingIndexer};
+pub use editing::{
+    all_of, caret_near, clean_html, copy_html, editing_host, is_editing_command, reach, step, Command as EditCommand,
+    Done as Edited, Editing, Host as EditingHost, Step as EditStep, Tree as EditTree,
+};
 pub use live::{
     Boundary, IteratorId, IteratorWalk, RangeError, RangeId, Selection, SelectionDirection, StaticRange,
 };
