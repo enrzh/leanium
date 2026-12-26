@@ -9,6 +9,7 @@
 //!
 //! SEAM: the caret and the letters of a field are not told, only its text.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -54,8 +55,27 @@ const FOLDER: u64 = 36;
 const LIST: u64 = 40;
 const ROWS: u64 = 0x1_0000;
 const ACTS: u64 = 0x2_0000;
+// Two for each tab, by its own number: its place may be that of another one by the time that
+// somebody presses it.
 const TABS: u64 = 0x3_0000;
 const PAGE: u64 = 1 << 32;
+
+/// A number for each tab that there ever was.
+pub(super) struct TabNumber(u64);
+
+impl Default for TabNumber {
+    fn default() -> TabNumber {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        TabNumber(LAST.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+impl TabNumber {
+    /// The number of its button; that of its cross is the next one. Below [`PAGE`].
+    fn part(&self) -> u64 {
+        TABS + 2 * (self.0 % 0x7000_0000)
+    }
+}
 
 /// The list that is open in the window. There is one at most that counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,7 +288,7 @@ impl Browser {
         let place = |zone| ui::place_of(zone, w, count, downloads);
         let strip = p.add(0, STRIP, Role::TabList, "Tabs", Rect::new(0.0, 0.0, w, ui::HEIGHT - 40.0));
         for (i, t) in self.tabs.iter().enumerate().take(MOST) {
-            let (title, id) = (t.title(), TABS + 2 * i as u64);
+            let (title, id) = (t.title(), t.number.part());
             let title = if title.is_empty() { "New Tab" } else { title.as_str() };
             p.add(strip, id, Role::Tab, title, place(Zone::Tab(i)));
             p.set(true, state::PRESSABLE | state::SELECTABLE);
@@ -453,12 +473,13 @@ impl Browser {
         let Some(at) = parts.iter().position(|n| u64::from(n.id) == id && n.is(state::PRESSABLE)) else { return true };
         let area = parts.swap_remove(at).area;
         if (TABS..PAGE).contains(&id) {
-            let tab = ((id - TABS) / 2) as usize;
+            let closes = (id - TABS) % 2 == 1;
+            let Some(tab) = self.tabs.iter().position(|t| t.number.part() == id - u64::from(closes)) else { return true };
             self.close_menu();
             if std::mem::take(&mut self.focused) {
                 self.sync_address();
             }
-            if (id - TABS) % 2 == 1 {
+            if closes {
                 return self.close_tab(tab, now);
             }
             self.select_tab(tab, now);
