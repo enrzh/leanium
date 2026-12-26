@@ -311,7 +311,7 @@ impl Browser {
 
     // ----- the list at a field -----
 
-    fn close_offer(&mut self) {
+    pub(super) fn close_offer(&mut self) {
         self.dirty |= self.passwords.offer.take().is_some();
     }
 
@@ -332,6 +332,7 @@ impl Browser {
             && self.asked().is_none()
             && !self.in_field()
             && !self.has_menu()
+            && !self.is_covered()
             && !self.listing;
         let s = self.shown().filter(|s| free && s.used && s.live.popup.is_none())?;
         let f = s.live.new_password.as_ref().map(|n| &n.field).or(s.live.login.as_ref())?;

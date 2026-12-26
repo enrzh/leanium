@@ -289,6 +289,7 @@ impl Browser {
         self.pulls.beyond = (Stretch::None, Stretch::None);
         self.pulls.swipe = Some(Swipe { way, part: 0.0, slides: None, sheet });
         self.pulls.last = Some(now);
+        self.close_over_page();
         self.dirty = true;
         true
     }
@@ -347,6 +348,14 @@ impl Browser {
     /// Whether another page is seen than the one that is there.
     pub(super) fn is_covered(&self) -> bool {
         self.pulls.cover.is_some() || self.pulls.swipe.is_some()
+    }
+
+    /// What the window shows for a page goes when another one is seen in its place: nobody
+    /// chooses there for a page that is not seen.
+    pub(super) fn close_over_page(&mut self) {
+        self.close_menu();
+        self.close_offer();
+        self.choose(None);
     }
 
     pub(super) fn cover_wakes(&self) -> Option<Instant> {

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use lean_net::{Profile, ProfileOptions};
 use lean_window::input::{parse_key, Key, Mods};
+use lean_window::scroll::Phase;
 use lean_window::ui::{HEIGHT, ROW};
 use lean_window::{Answer, Browser, Options};
 
@@ -221,6 +222,43 @@ fn a_password_is_saved_and_comes_back_after_a_click() {
         t.login(at, "me", "made-up-2");
         assert_eq!(t.b.password_question(), Some((at, "me", true)));
         assert!(!String::from_utf8_lossy(&t.b.saved().to_bytes()).contains("made-up"));
+    });
+}
+
+/// While two fingers bring the page before, the one with the field is not what is seen.
+#[test]
+fn the_list_goes_with_its_page() {
+    both("swipe", |t, at| {
+        t.login(at, "me", SECRET);
+        assert!(t.b.answer_password(Answer::Save));
+        t.open(&format!("{at}/"));
+        t.field(1);
+        let place = t.b.password_offer().unwrap().1;
+        t.b.pointer_moved(500.0, HEIGHT + 250.0);
+        let slide = |t: &mut Bench, dx: f32, phase| t.b.scroll_phase(dx, 0.0, phase, Instant::now());
+        slide(t, 0.0, Phase::Began);
+        for _ in 0..8 {
+            slide(t, -30.0, Phase::Moved);
+        }
+        assert_eq!(t.names(), None);
+        t.key("down");
+        t.key("enter");
+        t.click(place.x + 10.0, place.y + ROW * 1.5);
+        for _ in 0..50 {
+            t.step();
+            assert_eq!(t.names(), None);
+        }
+        assert!(t.b.title().starts_with("||"), "{}", t.b.title());
+        for _ in 0..10 {
+            slide(t, 30.0, Phase::Moved);
+        }
+        slide(t, 0.0, Phase::Ended);
+        t.quiet();
+        // It is there again with its page.
+        assert_eq!(t.names(), Some(vec!["me".to_owned()]));
+        let place = t.b.password_offer().unwrap().1;
+        t.click(place.x + 10.0, place.y + ROW * 1.5);
+        t.until("the login", |t| t.b.title().starts_with(&format!("me|{SECRET}|")));
     });
 }
 

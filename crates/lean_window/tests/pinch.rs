@@ -9,6 +9,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use lean_ipc::access::Touch;
 use lean_window::input::{Key, Mods};
 use lean_window::scroll::Phase;
 use lean_window::ui::HEIGHT;
@@ -39,6 +40,11 @@ fn page(path: &str) -> &'static str {
         "/hears" => {
             "<p tabindex=0>hears</p><script>for (const k of ['pointerdown', 'mousedown', 'mouseup', 'click', 'keydown', 'keyup', 'input'])
              addEventListener(k, () => document.title = 'heard ' + k, true);</script>"
+        }
+        "/lists" => {
+            "<select id=s style='display:block;width:300px;height:50px'><option>one<option>two</select><button id=b style='width:300px;height:50px'>go</button>
+             <script>for (const k of ['input', 'change', 'click']) b.addEventListener(k, () => document.title = 'heard ' + k);
+             for (const k of ['input', 'change']) s.addEventListener(k, () => document.title = 'chosen');</script>"
         }
         "/slow" => "<div id=d></div>",
         "/next" => "<p>next</p>",
@@ -291,6 +297,56 @@ fn a_page_that_is_not_seen_is_not_pressed() {
         press(t);
         t.until("the keys", |t| t.b.title().starts_with("heard "));
     });
+}
+
+/// Lists and the menu that a page is asked for just before, and those who read the window.
+#[test]
+fn nothing_is_chosen_for_a_page_that_is_not_seen() {
+    for asks in ["list", "menu", "reader"] {
+        both(asks, |t, at| {
+            t.open(&format!("{at}/slow"));
+            t.until("the box", |t| t.red() == 5000);
+            t.settle();
+            t.open(&format!("{at}/lists"));
+            t.b.read_aloud(true);
+            let button = |t: &Bench| t.b.reading().and_then(|r| r.find("Button", "go")).map(|n| n.0);
+            t.until("the button", |t| button(t).is_some());
+            t.settle();
+            let id = button(t).unwrap();
+            match asks {
+                "list" => t.click(50.0, 25.0, Mods::default()),
+                "menu" => {
+                    t.b.pointer_moved(50.0, HEIGHT + 200.0);
+                    t.b.secondary(true, Mods::default(), Instant::now());
+                    t.b.secondary(false, Mods::default(), Instant::now());
+                }
+                _ => {}
+            }
+            t.b.pointer_moved(300.0, HEIGHT + 200.0);
+            t.slide(0.0, 0.0, Phase::Began);
+            for _ in 0..12 {
+                t.slide(-30.0, 2.0, Phase::Moved);
+            }
+            let begun = Instant::now();
+            while begun.elapsed() < Duration::from_millis(800) {
+                t.b.reader_wants(id, Touch::Press, Instant::now());
+                t.b.key(&Key::Down, Mods::default(), Instant::now());
+                t.b.key(&Key::Enter, Mods::default(), Instant::now());
+                t.click(50.0, 80.0, Mods::default());
+                t.step();
+                assert!(t.b.menu().is_none() && t.b.title() == "-", "{asks}: {}", t.b.title());
+            }
+            // It is seen again.
+            for _ in 0..12 {
+                t.slide(30.0, 0.0, Phase::Moved);
+            }
+            t.slide(0.0, 0.0, Phase::Ended);
+            t.settle();
+            assert!(t.b.url().ends_with("/lists") && t.b.title() == "-", "{asks}: {}", t.b.title());
+            t.b.reader_wants(id, Touch::Press, Instant::now());
+            t.titled("heard click");
+        });
+    }
 }
 
 #[test]

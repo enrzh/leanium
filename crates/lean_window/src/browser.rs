@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use lean_mem::{MemoryAccount, MemoryPressure, PageVec};
 use lean_net::{AddressSpace, CacheMode, ClearWhat, Client, ClientConfig, Profile, ProfileMode};
-use lean_paint::{Point, Rect};
+use lean_paint::Rect;
 use lean_shell::bars::{Bar, Bars, Scrolled};
 use lean_shell::session::{Command, Cursor, Found, FullscreenAnswer, FullscreenAsk, FullscreenName, Listens, LoginField, MouseKind, Navigation, NewPassword, Overlay, Popup, SessionOptions, Update};
 use lean_shell::download::Save;
@@ -1946,6 +1946,9 @@ impl Browser {
         if self.find.is_none() {
             return self.start_find();
         }
+        if self.is_covered() {
+            return;
+        }
         self.act(now);
         if let Some(s) = self.shown_mut() {
             s.target = None;
@@ -2164,6 +2167,7 @@ impl Browser {
                 self.on_event(i, id, event, now);
             }
         }
+        let covered = self.is_covered();
         self.tend_menu();
         self.tend_copies();
         self.tend_passwords(now);
@@ -2237,6 +2241,10 @@ impl Browser {
         }
         self.collect_tiles(now);
         self.tend_cover(now);
+        if covered && !self.is_covered() {
+            // The page is seen again, and nothing else may wake the window for its list.
+            self.tend_passwords(now);
+        }
         // What a script has drawn is shown when all of it is painted.
         let area = self.page_area();
         let whole = |s: &&Shown| s.info.scene.is_behind() && self.tiles.complete(&s.info, view_of(&s.info, s.scroll.offset(), area));
@@ -2508,6 +2516,9 @@ impl Browser {
             Update::Popup(p) => {
                 live.marked = p.as_ref().and_then(|p| p.selected).map_or((0, 0), |i| (i, i.saturating_sub(5)));
                 live.popup = p;
+                if active && self.is_covered() {
+                    self.choose(None);
+                }
                 self.show_update(active);
             }
             Update::LoginField(field) => live.login = field,
@@ -3159,13 +3170,13 @@ impl Browser {
             }
             return;
         }
-        if self.shown().is_some_and(|s| s.live.popup.is_some()) {
-            let row = self.popup_row();
-            return self.choose(row);
-        }
         // Nobody presses what is not seen.
         if self.is_covered() {
             return;
+        }
+        if self.shown().is_some_and(|s| s.live.popup.is_some()) {
+            let row = self.popup_row();
+            return self.choose(row);
         }
         if button == 0 && self.press_bar(now) {
             return;
@@ -3196,8 +3207,9 @@ impl Browser {
         }
     }
 
-    /// Ends the list of a `<select>`.
+    /// Ends the list of a `<select>`. For a page that is not seen nothing is chosen.
     fn choose(&mut self, option: Option<usize>) {
+        let option = option.filter(|_| !self.is_covered());
         if let Some(s) = self.shown_mut() {
             let usable = |p: &Popup| option.is_none_or(|i| p.options.get(i).is_some_and(|o| o.1));
             if s.live.popup.as_ref().is_some_and(usable) {
@@ -3386,7 +3398,7 @@ impl Browser {
 
     fn wheel(&mut self, delta: (f32, f32), notched: bool, now: Instant) {
         self.input_at.get_or_insert(now);
-        if self.asked().is_some() || self.has_menu() || self.scroll_vault(delta.1) {
+        if self.asked().is_some() || self.has_menu() || self.scroll_vault(delta.1) || self.is_covered() {
             return;
         }
         if self.shown().is_some_and(|s| s.live.popup.is_some()) {
@@ -3783,6 +3795,9 @@ impl Browser {
         if *key == Key::Escape && self.loading() {
             return self.stop();
         }
+        if self.is_covered() {
+            return;
+        }
         let Some(s) = self.shown_mut() else { return };
         if let Some(p) = &s.live.popup {
             let page = p.options.len().min(10) as isize;
@@ -3801,7 +3816,7 @@ impl Browser {
             }
             return;
         }
-        if key.is_modifier() && !s.live.listens.keys || self.is_covered() {
+        if key.is_modifier() && !s.live.listens.keys {
             return;
         }
         let Some(s) = self.shown_mut() else { return };

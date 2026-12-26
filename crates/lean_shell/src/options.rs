@@ -323,6 +323,22 @@ mod tests {
     }
 
     #[test]
+    fn names_below_localhost_are_this_machine_without_a_question() {
+        let find = resolver(vec![("given.localhost".into(), [10, 0, 0, 1].into())], true);
+        let of = |host: &str| find(host, 81).map(|all| all.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+        for host in ["localhost", "a.localhost", "A.b.LOCALHOST"] {
+            assert_eq!(of(host).unwrap(), ["127.0.0.1:81", "[::1]:81"], "{host}");
+        }
+        assert_eq!(of("given.localhost").unwrap(), ["10.0.0.1:81"]);
+        // An address needs nobody to find it, and others are not found.
+        assert_eq!((of("127.0.0.1"), of("[::1]")), (None, None));
+        for host in ["example.com", "notlocalhost", "localhost.example", "10.0.0.2"] {
+            assert_eq!(of(host), Some(Vec::new()), "{host}");
+        }
+        assert_eq!(resolver(Vec::new(), false)("a.localhost", 81), None);
+    }
+
+    #[test]
     fn defaults_are_sensible() {
         let o = LoadOptions::default();
         assert!(o.max_resources >= 100);
@@ -382,7 +398,12 @@ pub fn resolver(hosts: Vec<(String, std::net::IpAddr)>, only: bool) -> lean_net:
         let host = host.trim_start_matches('[').trim_end_matches(']');
         // All names below `localhost` are this machine for the network, too.
         let name = host.to_ascii_lowercase();
-        let local = name == "localhost" || name.ends_with(".localhost") || host.parse().is_ok_and(|ip: std::net::IpAddr| ip.is_loopback());
+        if name == "localhost" || name.ends_with(".localhost") {
+            // Whatever the resolver of the system makes of them.
+            let own: [std::net::IpAddr; 2] = [std::net::Ipv4Addr::LOCALHOST.into(), std::net::Ipv6Addr::LOCALHOST.into()];
+            return Some(own.map(|ip| std::net::SocketAddr::new(ip, port)).to_vec());
+        }
+        let local = host.parse().is_ok_and(|ip: std::net::IpAddr| ip.is_loopback());
         (!local).then(Vec::new)
     })
 }
