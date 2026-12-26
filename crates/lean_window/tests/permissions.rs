@@ -351,7 +351,7 @@ fn an_answer_is_kept_until_it_is_taken_back() {
     t.titled("1 NotAllowedError");
     // The settings take it back: their last control is the button for that.
     t.open("about:settings");
-    for key in ["Tab", "Tab", "Tab", "Tab", "Tab", "Tab", "Enter"] {
+    for key in ["Tab", "Tab", "Tab", "Tab", "Tab", "Tab", "Tab", "Enter"] {
         let (k, m) = parse_key(key).unwrap();
         t.b.key(&k, m, Instant::now());
         t.b.key_up(&k, m);

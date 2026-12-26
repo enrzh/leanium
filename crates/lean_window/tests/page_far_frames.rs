@@ -1074,7 +1074,7 @@ fn a_far_frame_stays_with_the_box_around_it() {
 /// A far frame with one of a third site in it, and one that is out of sight.
 const PRINTED: Pages = &[
     ("/", "", "<title>sheets</title><body style='background:#00f'><iframe src='FAR/red' width=300 height=200 style='margin:50px 0 0 20px'></iframe>
-        <iframe src='FAR/yellow' width=300 height=100 style='margin:1800px 0 200px 20px'></iframe>"),
+        <iframe src='FAR/yellow' width=300 height=100 style='margin:1800px 0 200px 20px'></iframe><script>0</script>"),
     ("/red", "", "<body style='background:#f00'><iframe src='THIRD/green' width=100 height=100 style='margin:50px'></iframe>"),
     ("/green", "", "<body style='background:#0f0'>"),
     ("/yellow", "", "<body style='background:#ff0'>"),
@@ -1139,12 +1139,12 @@ fn far_frames_are_printed_with_the_page() {
 
 const AWAY: Pages = &[
     ("/", "", "<title>-</title><body style='margin:0;height:9000px'><iframe src='FAR/red' style='border:0' width=300 height=200></iframe>
-        <div id=d style='position:absolute;left:0;top:0;width:50px;height:50px;background:#00f'></div>"),
+        <div id=d style='position:absolute;left:0;top:0;width:50px;height:50px;background:#00f'></div><script>0</script>"),
     ("/red", "", "<body style='background:#f00'>"),
 ];
 
 const LAZY: Pages = &[
-    ("/", "", "<title>-</title><body style='margin:0;height:9000px'><iframe src='FAR/red' loading=lazy style='border:0;position:absolute;left:0;top:7000px' width=300 height=200></iframe>"),
+    ("/", "", "<title>-</title><body style='margin:0;height:9000px'><iframe src='FAR/red' loading=lazy style='border:0;position:absolute;left:0;top:7000px' width=300 height=200></iframe><script>0</script>"),
     ("/red", "", "<body style='background:#f00'>"),
 ];
 
@@ -1225,7 +1225,7 @@ fn sandboxed_frames_share_a_process_and_nothing_else() {
 }
 
 const MANY: Pages = &[
-    ("/", "", "<title>-</title><body><script>
+    ("/", "", "<title>-</title><body style='height:27000px'><script>
         const loads = [];
         for (let n = 0; n < 14; n++) {
             const f = document.createElement('iframe');

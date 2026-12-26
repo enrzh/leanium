@@ -671,10 +671,10 @@ impl Windows {
     }
 
     /// Whether this is one of the first frames beside the document of the engine that
-    /// have its origin.
+    /// have its origin, or none as it has none: those in a sandbox write to each other, too.
     fn is_peer(&self, spot: &Spot, all: &[Spot]) -> bool {
         let Some(me) = all.iter().find(|s| s.id == self.me).filter(|me| me.around.is_some()) else { return false };
-        let is_beside = |s: &&Spot| s.id != me.id && s.around == me.around && matches!((&s.origin, &me.origin), (Some(Some(a)), Some(Some(b))) if a == b);
+        let is_beside = |s: &&Spot| s.id != me.id && s.around == me.around && s.origin.is_some() && s.origin == me.origin;
         all.iter().filter(is_beside).take(MAX_PEERS).any(|s| s.id == spot.id)
     }
 

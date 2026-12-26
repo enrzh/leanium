@@ -747,13 +747,15 @@ impl Frames {
             let at = place(self.list[i].node);
             let f = &mut self.list[i];
             let size = Viewport { width: at.size.0.max(1.0), height: at.size.1.max(1.0), device_pixel_ratio: at.ratio };
+            // Until it knows its place a frame takes itself to be seen.
+            let is_first = f.size.is_none();
             if f.size != Some(size) {
                 f.size = Some(size);
                 if let Some(mail) = &f.mail {
                     mail.order(Order::Size(size));
                 }
             }
-            if f.shown != at.shown {
+            if f.shown != at.shown || is_first {
                 f.shown = at.shown;
                 if let Some(mail) = &f.mail {
                     mail.order(Order::Shown(at.shown));

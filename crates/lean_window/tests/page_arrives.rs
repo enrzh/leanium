@@ -33,6 +33,8 @@ fn answer(mut stream: TcpStream, open: &Open) {
             let port = stream.local_addr().unwrap().port();
             write!(stream, "{}<script>location = 'http://127.0.0.1:{port}/slow'</script>", head("content-type: text/html"))
         }
+        // It is not one of those that wait for more.
+        "/favicon.ico" => write!(stream, "{}", head("content-type: image/png")),
         "/plain" => write!(stream, "{}<title>plain</title>", head("content-type: text/html")),
         _ => {
             // More is promised than comes.
