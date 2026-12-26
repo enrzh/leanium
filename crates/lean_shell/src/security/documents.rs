@@ -28,7 +28,6 @@ use lean_ipc::want::{Got, Meta, Want, MAX_HEAD, MAX_HEADER, MAX_HEADERS};
 use lean_net::CancelHandle;
 use lean_style::Url;
 
-use super::origin::is_trustworthy;
 use super::csp::Policy;
 use super::fetch::StreamPart;
 use super::frame::Embedding;
@@ -36,7 +35,7 @@ use super::fullscreen::Grant;
 use super::judge::Judge;
 use super::made::MadePage;
 use super::navigate::{Confinement, Initiator};
-use super::origin::Origin;
+use super::origin::{is_trustworthy, Origin};
 use super::page::PageSecurity;
 use crate::session::{Arrived, FormBody, Navigation, Reply, SessionOptions, Whole};
 
