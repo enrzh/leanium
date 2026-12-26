@@ -495,10 +495,10 @@
         resolve(null);
       }),
       // The same for what lasts: its number, or 0. It is `over` when the answer comes.
-      hold(what, over) {
+      hold(what, over, node) {
         const id = ++last;
         waiting.set(id, over);
-        if (rare(8).permission(what, id)) return id;
+        if (rare(8).permission(what, id, node)) return id;
         waiting.delete(id);
         return 0;
       },

@@ -207,6 +207,7 @@ impl Browser {
                 let answer = if from_loading { Some(None) } else { self.heed_files(index, number, origin, words, now).map(Some) };
                 return answer.into_iter().for_each(|a| self.answer_wish(index, from_loading, number, a));
             }
+            PermissionAsk::Small(film) => return self.heed_small(index, from_loading, number, film.is_some(), now),
             PermissionAsk::StayAwake(on) => return self.stay_awake(index, from_loading, number, on),
             PermissionAsk::Notify { title, body } => {
                 let shown = self.notify(&origin, &title, &body, now);
@@ -392,7 +393,7 @@ impl Browser {
         }
     }
 
-    fn answer_wish(&self, index: usize, from_loading: bool, number: u32, answer: Option<String>) {
+    pub(super) fn answer_wish(&self, index: usize, from_loading: bool, number: u32, answer: Option<String>) {
         let Some(t) = self.tabs.get(index) else { return };
         let page = match (&t.loading, &t.shown) {
             (Some(l), _) if from_loading => &l.page,

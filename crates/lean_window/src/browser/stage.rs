@@ -1,0 +1,404 @@
+//! What the pages play, outside of the window: with the keys of the keyboard that are for that,
+//! and a film in a small window above all others.
+//!
+//! There is one of each for all windows of the program. The keys belong to the page that has
+//! begun to play last, and the system never hears of what a private window plays. The small
+//! window belongs to the page that has asked for it just after the user has done something in
+//! it, and goes with that page. Which page that is and how large a picture may be is decided
+//! here and in `lean_ipc::stage`, whatever a page process says.
+
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
+
+use lean_ipc::stage::{Do, Film, Playing, NEXT, PREVIOUS};
+use lean_shell::session::Command;
+use lean_sys::StageKey;
+
+use super::{Browser, ACTIVATION};
+use crate::page::PageId;
+
+/// More than these do not wait for one window.
+const WAITING: usize = 64;
+
+/// What the system does. All of it is called by the thread of the window, and must not wait.
+pub trait StageTools: Send + Sync {
+    /// Shows what plays, or nothing any more.
+    fn playing(&self, playing: Option<&Playing>);
+    /// Shows a picture in the small window, or closes that. False if it cannot be had.
+    fn film(&self, film: Option<&Film>) -> bool;
+    /// Whether the film in it plays now.
+    fn plays(&self, plays: bool);
+    /// What the user has pressed since the last call.
+    fn pressed(&self) -> Vec<StageKey>;
+}
+
+/// See the top of the file. The copies of one are the same.
+#[derive(Clone)]
+pub struct Stage {
+    tools: Arc<dyn StageTools>,
+    list: Arc<Mutex<List>>,
+}
+
+impl std::fmt::Debug for Stage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Stage")
+    }
+}
+
+#[derive(Default)]
+struct List {
+    /// The one that has begun last is the last.
+    pages: Vec<(PageId, Playing)>,
+    /// The page whose film is in the small window, with the number of its wish.
+    small: Option<(PageId, u32)>,
+    /// For pages, maybe of other windows.
+    waiting: Vec<(PageId, Command)>,
+}
+
+impl List {
+    /// Whose the keys are.
+    fn owner(&self) -> Option<&(PageId, Playing)> {
+        self.pages.iter().rev().find(|p| p.1.plays).or(self.pages.last())
+    }
+
+    fn put(&mut self, page: PageId, playing: Option<Playing>) {
+        let at = self.pages.iter().position(|p| p.0 == page);
+        match (playing, at) {
+            (Some(new), Some(at)) if !new.plays || self.pages[at].1.plays => self.pages[at].1 = new,
+            (new, at) => {
+                if let Some(at) = at {
+                    self.pages.remove(at);
+                }
+                self.pages.extend(new.map(|new| (page, new)));
+            }
+        }
+    }
+
+    fn send(&mut self, page: PageId, command: Command) {
+        if self.waiting.len() < WAITING {
+            self.waiting.push((page, command));
+        }
+    }
+}
+
+impl Stage {
+    /// One with these tools.
+    pub fn new(tools: Arc<dyn StageTools>) -> Stage {
+        Stage { tools, list: Arc::default() }
+    }
+
+    /// That of the system.
+    pub fn of_system() -> Option<Stage> {
+        cfg!(target_os = "macos").then(|| Stage::new(Arc::new(System)))
+    }
+
+    fn list(&self) -> MutexGuard<'_, List> {
+        self.list.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What a page plays.
+    fn put(&self, page: PageId, playing: Option<Playing>) {
+        let mut list = self.list();
+        let old = list.owner().cloned();
+        list.put(page, playing);
+        let new = list.owner();
+        if new != old.as_ref() {
+            self.tools.playing(new.map(|n| &n.1));
+        }
+    }
+
+    /// Closes the small window. The page hears of it, unless it has said so itself.
+    fn close(&self, list: &mut List, tell: bool) {
+        if let Some((page, number)) = list.small.take() {
+            self.tools.film(None);
+            if tell {
+                list.send(page, Command::Permission { number, answer: None });
+            }
+        }
+    }
+
+    /// A page is gone.
+    fn forget(&self, page: PageId) {
+        self.put(page, None);
+        let mut list = self.list();
+        if list.small.is_some_and(|s| s.0 == page) {
+            self.close(&mut list, false);
+        }
+        list.waiting.retain(|w| w.0 != page);
+    }
+
+    /// Hands what the user has pressed to the pages that it is for.
+    fn press(&self, list: &mut List) {
+        for key in self.tools.pressed() {
+            let small = list.small.map(|s| s.0);
+            let owner = list.owner().map(|(page, playing)| (*page, playing.plays, playing.actions));
+            let mut to_owner = |what: Do, may: bool| {
+                if let Some((page, ..)) = owner.filter(|_| may) {
+                    list.send(page, Command::Stage(what));
+                }
+            };
+            let can = |bit: u8| owner.is_some_and(|o| o.2 & bit != 0);
+            match key {
+                StageKey::Play => to_owner(Do::Play, true),
+                StageKey::Pause => to_owner(Do::Pause, true),
+                StageKey::Toggle => to_owner(if owner.is_some_and(|o| o.1) { Do::Pause } else { Do::Play }, true),
+                StageKey::Next => to_owner(Do::Next, can(NEXT)),
+                StageKey::Previous => to_owner(Do::Previous, can(PREVIOUS)),
+                StageKey::Seek(at) => to_owner(Do::Seek(at.max(0.0) as f32), true),
+                // The page knows whether its film plays, also in a private window.
+                StageKey::SmallToggle => {
+                    if let Some(page) = small {
+                        list.send(page, Command::Stage(Do::Toggle));
+                    }
+                }
+                StageKey::SmallClose => {
+                    if let Some(page) = small {
+                        list.send(page, Command::Stage(Do::Pause));
+                    }
+                    self.close(list, true);
+                }
+            }
+        }
+    }
+}
+
+struct System;
+
+impl StageTools for System {
+    fn playing(&self, playing: Option<&Playing>) {
+        lean_sys::show_playing(playing.map(|p| lean_sys::NowPlaying {
+            title: &p.title,
+            artist: &p.artist,
+            album: &p.album,
+            plays: p.plays,
+            at: p.at.into(),
+            long: p.long.into(),
+            next: p.actions & NEXT != 0,
+            previous: p.actions & PREVIOUS != 0,
+        }));
+    }
+
+    fn film(&self, film: Option<&Film>) -> bool {
+        let Some(film) = film else {
+            lean_sys::close_small();
+            return true;
+        };
+        lean_sys::show_small(film.width, film.height, &film.pixels)
+    }
+
+    fn plays(&self, plays: bool) {
+        lean_sys::small_plays(plays);
+    }
+
+    fn pressed(&self) -> Vec<StageKey> {
+        lean_sys::take_stage_keys()
+    }
+}
+
+/// The pages of this window that are on a stage, until they or the window are gone.
+#[derive(Default)]
+pub(super) struct State {
+    stage: Option<Stage>,
+    pages: Vec<PageId>,
+}
+
+impl State {
+    fn note(&mut self, stage: &Stage, page: PageId) {
+        if !self.pages.contains(&page) {
+            self.stage.get_or_insert_with(|| stage.clone());
+            self.pages.push(page);
+        }
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        for page in self.pages.drain(..) {
+            if let Some(stage) = &self.stage {
+                stage.forget(page);
+            }
+        }
+    }
+}
+
+impl Browser {
+    fn stage_page(&self, index: usize, from_loading: bool) -> Option<PageId> {
+        self.tabs.get(index).and_then(|t| t.shown.as_ref()).filter(|_| !from_loading).map(|s| s.page.id)
+    }
+
+    /// A page plays something, or nothing any more.
+    pub(super) fn heed_playing(&mut self, index: usize, from_loading: bool, mut playing: Option<Playing>) {
+        let (Some(stage), Some(page)) = (self.options.stage.clone(), self.stage_page(index, from_loading)) else { return };
+        if stage.list().small.is_some_and(|s| s.0 == page) {
+            stage.tools.plays(playing.as_ref().is_some_and(|p| p.plays));
+        }
+        // The system shows it on the locked screen, too.
+        if self.is_private() {
+            return;
+        }
+        if let Some(p) = playing.as_mut().filter(|p| p.title.is_empty()) {
+            p.title = self.tabs.get(index).map(|t| t.title()).unwrap_or_default();
+        }
+        self.staged.note(&stage, page);
+        stage.put(page, playing);
+    }
+
+    /// A page wants its film in the small window, or not any more. An answer says that it is over.
+    pub(super) fn heed_small(&mut self, index: usize, from_loading: bool, number: u32, on: bool, now: Instant) {
+        let (stage, page) = (self.options.stage.clone(), self.stage_page(index, from_loading));
+        if !on {
+            if let (Some(stage), Some(page)) = (stage, page) {
+                let mut list = stage.list();
+                // Its own only.
+                if list.small == Some((page, number)) {
+                    stage.close(&mut list, false);
+                }
+            }
+            return;
+        }
+        let (front, since) = (index == self.active && self.in_front, self.in_front_since);
+        let shown = self.tabs.get_mut(index).and_then(|t| t.shown.as_mut()).filter(|_| !from_loading && front);
+        let touched = shown.and_then(|s| s.touched.take()).filter(|at| *at >= since && now.saturating_duration_since(*at) < ACTIVATION);
+        let (Some(stage), Some(page), Some(_)) = (stage, page, touched) else { return self.answer_wish(index, from_loading, number, None) };
+        {
+            let mut list = stage.list();
+            // The one that is there makes room, and hears of it.
+            stage.close(&mut list, true);
+            list.small = Some((page, number));
+        }
+        self.staged.note(&stage, page);
+    }
+
+    /// The next picture for it.
+    pub(super) fn heed_film(&mut self, index: usize, from_loading: bool, film: &Film) {
+        let (Some(stage), Some(page)) = (self.options.stage.clone(), self.stage_page(index, from_loading)) else { return };
+        let mut list = stage.list();
+        if !film.is_sound() || list.small.is_none_or(|s| s.0 != page) {
+            return;
+        }
+        if stage.tools.film(Some(film)) {
+            list.send(page, Command::Stage(Do::Shown));
+        } else {
+            stage.close(&mut list, true);
+        }
+    }
+
+    /// Lets go of pages that are gone, and hands the others what is for them.
+    pub(super) fn tend_stage(&mut self) {
+        // Nothing has been on it yet.
+        let Some(stage) = &self.staged.stage else { return };
+        let pages: Vec<PageId> = self.tabs.iter().filter_map(|t| t.shown.as_ref()).map(|s| s.page.id).collect();
+        self.staged.pages.retain(|page| {
+            let there = pages.contains(page);
+            if !there {
+                stage.forget(*page);
+            }
+            there
+        });
+        let mut list = stage.list();
+        stage.press(&mut list);
+        for (page, command) in list.waiting.extract_if(.., |w| pages.contains(&w.0)) {
+            if let Some(s) = self.tabs.iter().filter_map(|t| t.shown.as_ref()).find(|s| s.page.id == page) {
+                s.page.send(command);
+            }
+        }
+    }
+
+    /// Something waits for a page of this window.
+    pub(super) fn stage_at(&self) -> Option<Instant> {
+        let list = self.staged.stage.as_ref()?.list();
+        list.waiting.iter().any(|w| self.staged.pages.contains(&w.0)).then(Instant::now)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Tools {
+        said: Mutex<Vec<String>>,
+        keys: Mutex<Vec<StageKey>>,
+    }
+
+    impl Tools {
+        fn say(&self, what: String) {
+            self.said.lock().unwrap().push(what);
+        }
+
+        fn said(&self) -> Vec<String> {
+            std::mem::take(&mut self.said.lock().unwrap())
+        }
+    }
+
+    impl StageTools for Tools {
+        fn playing(&self, playing: Option<&Playing>) {
+            self.say(playing.map_or("nothing".into(), |p| format!("{} {}", p.title, p.plays)));
+        }
+
+        fn film(&self, film: Option<&Film>) -> bool {
+            self.say(format!("{film:?}"));
+            true
+        }
+
+        fn plays(&self, _: bool) {}
+
+        fn pressed(&self) -> Vec<StageKey> {
+            std::mem::take(&mut self.keys.lock().unwrap())
+        }
+    }
+
+    fn song(title: &str, plays: bool) -> Option<Playing> {
+        Some(Playing { title: title.into(), plays, ..Playing::default() })
+    }
+
+    #[test]
+    fn the_keys_belong_to_the_last_that_began() {
+        let tools = Arc::new(Tools::default());
+        let stage = Stage::new(tools.clone());
+        stage.put(1, song("a", true));
+        stage.put(2, song("b", true));
+        assert_eq!(tools.said(), ["a true", "b true"]);
+        // News of the other one is none for the system.
+        stage.put(1, song("c", true));
+        assert_eq!(tools.said(), [""; 0]);
+        let press = |key: StageKey| {
+            tools.keys.lock().unwrap().push(key);
+            let mut list = stage.list();
+            stage.press(&mut list);
+            list.waiting.drain(..).map(|w| (w.0, format!("{:?}", w.1))).collect::<Vec<_>>()
+        };
+        assert_eq!(press(StageKey::Toggle), [(2, "Stage(Pause)".to_owned())]);
+        // The page has nothing after it.
+        assert!(press(StageKey::Next).is_empty());
+        // While it rests, the one that plays has them.
+        stage.put(2, song("b", false));
+        assert_eq!(tools.said(), ["c true"]);
+        stage.forget(1);
+        assert_eq!(tools.said(), ["b false"]);
+        assert_eq!(press(StageKey::Toggle), [(2, "Stage(Play)".to_owned())]);
+        stage.forget(2);
+        assert_eq!(tools.said(), ["nothing"]);
+        assert!(press(StageKey::Play).is_empty());
+    }
+
+    #[test]
+    fn the_small_window_goes_with_its_page() {
+        let tools = Arc::new(Tools::default());
+        let stage = Stage::new(tools.clone());
+        stage.list().small = Some((1, 5));
+        tools.keys.lock().unwrap().push(StageKey::SmallClose);
+        {
+            let mut list = stage.list();
+            stage.press(&mut list);
+            let sent: Vec<_> = list.waiting.drain(..).map(|w| w.1).collect();
+            assert!(matches!(sent[..], [Command::Stage(Do::Pause), Command::Permission { number: 5, answer: None }]));
+        }
+        assert_eq!(tools.said(), ["None"]);
+        stage.list().small = Some((2, 6));
+        stage.forget(1);
+        assert!(stage.list().small.is_some());
+        stage.forget(2);
+        assert_eq!((stage.list().small, tools.said()), (None, vec!["None".to_owned()]));
+    }
+}

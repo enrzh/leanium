@@ -182,6 +182,10 @@ impl PageSession<'_> {
         if edited {
             return Some(Hold::Edited);
         }
+        // Also without sound.
+        if self.stage.is_small() {
+            return Some(Hold::Playing);
+        }
         // Also players that are in no document: `new Audio()`.
         if matches!(&self.engine, Engine::Live(l) if !self.frozen && l.is_heard()) {
             return Some(Hold::Playing);

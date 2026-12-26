@@ -4,7 +4,7 @@
 /// Probabilities of a prediction mode after those above and to the left
 /// (section 11.5).
 #[rustfmt::skip]
-pub(super) const BLOCK_MODES: [[[u8; 9]; 10]; 10] = [
+pub(crate) const BLOCK_MODES: [[[u8; 9]; 10]; 10] = [
     [
         [231, 120, 48, 89, 115, 113, 120, 152, 112],
         [152, 179, 64, 126, 170, 118, 46, 70, 95],
@@ -129,7 +129,7 @@ pub(super) const BLOCK_MODES: [[[u8; 9]; 10]; 10] = [
 
 /// How likely each probability of a coefficient is changed (section 13.4).
 #[rustfmt::skip]
-pub(super) const UPDATES: [[[[u8; 11]; 3]; 8]; 4] = [
+pub(crate) const UPDATES: [[[[u8; 11]; 3]; 8]; 4] = [
     [
         [
             [255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255],
@@ -302,7 +302,7 @@ pub(super) const UPDATES: [[[[u8; 11]; 3]; 8]; 4] = [
 
 /// The probabilities of coefficients before that (section 13.5).
 #[rustfmt::skip]
-pub(super) const COEFFICIENTS: [[[[u8; 11]; 3]; 8]; 4] = [
+pub(crate) const COEFFICIENTS: [[[[u8; 11]; 3]; 8]; 4] = [
     [
         [
             [128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128],
@@ -475,7 +475,7 @@ pub(super) const COEFFICIENTS: [[[[u8; 11]; 3]; 8]; 4] = [
 
 /// Steps of the constant part (section 14.1).
 #[rustfmt::skip]
-pub(super) const DC_STEPS: [u8; 128] = [
+pub(crate) const DC_STEPS: [u8; 128] = [
     4, 5, 6, 7, 8, 9, 10, 10, 11, 12, 13, 14, 15, 16, 17, 17,
     18, 19, 20, 20, 21, 21, 22, 22, 23, 23, 24, 25, 25, 26, 27, 28,
     29, 30, 31, 32, 33, 34, 35, 36, 37, 37, 38, 39, 40, 41, 42, 43,
@@ -488,7 +488,7 @@ pub(super) const DC_STEPS: [u8; 128] = [
 
 /// Steps of all others.
 #[rustfmt::skip]
-pub(super) const AC_STEPS: [u16; 128] = [
+pub(crate) const AC_STEPS: [u16; 128] = [
     4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
     20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35,
     36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51,

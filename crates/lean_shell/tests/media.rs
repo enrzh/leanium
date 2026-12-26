@@ -45,7 +45,22 @@ fn run(html: &'static str) -> (String, usize) {
             let film = head[..n].starts_with(b"GET /red.mp4 ");
             let pieces = head[..n].starts_with(b"GET /both-frag.mp4 ");
             let webm = head[..n].starts_with(b"GET /red.webm ");
-            let (kind, body) = if webm {
+            let old = head[..n].starts_with(b"GET /red-vp8.webm ");
+            let ogg = head[..n].starts_with(b"GET /tone.ogg ");
+            // The names of files only.
+            let list = std::str::from_utf8(&head[..n])
+                .ok()
+                .and_then(|h| h.strip_prefix("GET /hls/")?.split(' ').next())
+                .filter(|name| !name.contains('/'))
+                .and_then(|name| std::fs::read(format!("{}/tests/data/hls/{name}", env!("CARGO_MANIFEST_DIR"))).ok());
+            let is_list = list.is_some();
+            let (kind, body) = if let Some(body) = list {
+                ("application/octet-stream", body)
+            } else if old {
+                ("video/webm", include_bytes!("data/red-vp8.webm").to_vec())
+            } else if ogg {
+                ("audio/ogg", include_bytes!("data/tone-opus.ogg").to_vec())
+            } else if webm {
                 count.fetch_add(1, Ordering::SeqCst);
                 ("video/webm", include_bytes!("data/red.webm").to_vec())
             } else if pieces {
@@ -63,7 +78,7 @@ fn run(html: &'static str) -> (String, usize) {
             let head = String::from_utf8_lossy(&head[..n]).to_ascii_lowercase();
             let range = head
                 .split_once("\nrange: bytes=")
-                .filter(|_| film || webm)
+                .filter(|_| film || webm || old || ogg || is_list)
                 .and_then(|(_, rest)| rest.lines().next()?.trim().split_once('-'))
                 .and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)));
             let (status, extra, part) = match range {
@@ -228,7 +243,7 @@ fn webm_plays_where_the_machine_can() {
     );
     for part in [
         "same true;",
-        "vp8 false;",
+        "vp8 true;",
         "info true;",
         "size 128x64;",
         "ended;",
@@ -236,6 +251,75 @@ fn webm_plays_where_the_machine_can() {
         assert!(log.contains(part), "{log}");
     }
     assert!(asked >= 1);
+}
+
+/// VP8 with Opus in WebM, and Opus in Ogg, on every machine.
+#[test]
+fn old_films_and_ogg() {
+    let (log, _) = run(
+        r#"<!doctype html><p id=log></p><video id=v muted></video><script>
+        const note = (t) => { document.getElementById('log').textContent += t + ';' };
+        const v = document.getElementById('v'), a = new Audio();
+        note('can ' + v.canPlayType('video/webm; codecs="vp8, opus"') + ' ' + a.canPlayType('audio/ogg; codecs=opus'));
+        v.onloadedmetadata = () => note('film ' + v.videoWidth + 'x' + v.videoHeight);
+        v.onerror = () => note('film ' + v.error.message);
+        v.onended = () => {
+          const c = document.createElement('canvas').getContext('2d');
+          c.drawImage(v, 0, 0);
+          const [r, g, b] = c.getImageData(8, 8, 1, 1).data;
+          note('red ' + (r > 200 && g < 60 && b < 60));
+        };
+        v.src = '/red-vp8.webm';
+        v.play();
+        a.muted = true;
+        a.onloadedmetadata = () => { note('sound ' + a.duration.toFixed(1)); a.currentTime = 2.7; };
+        a.onended = () => note('sound over');
+        a.onerror = () => note('sound ' + a.error.message);
+        a.src = '/tone.ogg';
+        a.play();
+        const c = new OfflineAudioContext(1, 100, 48000);
+        for (const name of ['/tone.ogg', '/red-vp8.webm'])
+          fetch(name).then((r) => r.arrayBuffer()).then((b) => c.decodeAudioData(b))
+            .then((b) => note(name + ' ' + b.duration.toFixed(1)), (e) => note(name + ' ' + e.name));
+        </script>"#,
+    );
+    for part in [
+        "can probably probably;",
+        "film 64x32;",
+        "red true;",
+        "sound 3.0;",
+        "sound over;",
+        "/tone.ogg 3.0;",
+        "/red-vp8.webm 1.0;",
+    ] {
+        assert!(log.contains(part), "{part}: {log}");
+    }
+}
+
+/// Streams of HLS: locked pieces of TS, and pictures and sound apart in MP4.
+#[test]
+fn streams_in_pieces() {
+    let (log, _) = run(
+        r#"<!doctype html><p id=log></p><video id=a muted></video><video id=b muted></video><script>
+        const note = (t) => { document.getElementById('log').textContent += t + ';' };
+        note('can ' + document.getElementById('a').canPlayType('application/vnd.apple.mpegurl'));
+        for (const [id, list] of [['a', 'ts'], ['b', 'fmp4']]) {
+          const v = document.getElementById(id);
+          v.onloadedmetadata = () => {
+            note(id + ' ' + v.videoWidth + 'x' + v.videoHeight + ' ' + Math.round(v.duration));
+            v.currentTime = 5.5;
+          };
+          v.onseeked = () => note(id + ' at ' + v.currentTime);
+          v.onended = () => note(id + ' over');
+          v.onerror = () => note(id + ' ' + v.error.message);
+          v.src = '/hls/' + list + '.m3u8';
+          v.play();
+        }
+        </script>"#,
+    );
+    for part in ["can maybe;", "a 160x90 6;", "a at 5.5;", "a over;", "b 160x90 6;", "b at 5.5;", "b over;"] {
+        assert!(log.contains(part), "{part}: {log}");
+    }
 }
 
 /// Web Audio, which computes and decodes, but is not heard here. The sound of a player

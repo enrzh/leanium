@@ -19,12 +19,13 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use lean_dom::NodeId;
 use lean_decode::audio::Decoder;
 use lean_decode::Denied;
+use lean_ipc::stage::Film as Picture;
 use lean_js::{
     MediaFailure, MediaId, MediaPreload, MediaReadiness, MediaRequest, MediaSupport, MediaUpdate,
 };
@@ -36,9 +37,12 @@ use crate::controls::State;
 use crate::far::speaker::Speaker;
 use crate::film::{Film, Frame};
 use crate::held::Held;
+use crate::hls;
 use crate::mse::Stock;
 use crate::mse_play::Left;
+use crate::playlists::{Place, MARK, MAX_LIST};
 use crate::script_host::Bell;
+use crate::small::{shrink, Small};
 use crate::security::{
     stream_subresource, Carriage, Credentials, Destination, PageSecurity, Part, RequestMode,
     SubresourceRequest, Tainting,
@@ -46,14 +50,18 @@ use crate::security::{
 use crate::segments::AUDIO;
 use crate::web_audio::Tap;
 use crate::stream::{Reader, Stream, HELD, MAX_WHOLE, SOUND as CLIP};
-use crate::webm::is_webm;
+use crate::webm::{begins, is_ours, Feed, Feeder};
 
 /// Players that a document has at once.
 const MAX_PLAYERS: usize = 32;
+/// What is shorter, in seconds, is nothing that the keys of the keyboard are for.
+const NOISE: f64 = 5.0;
 /// What one request asks for.
 const PIECE: usize = 2 << 20;
 /// How long a piece of a file may take.
 const TIMEOUT: Duration = Duration::from_secs(120);
+/// And a piece of a stream, which is needed soon.
+const PATIENT: Duration = Duration::from_secs(30);
 /// A captured page is not finished while a file is on its way or a sound has
 /// just begun, but no longer than this.
 const PATIENCE: Duration = Duration::from_millis(1500);
@@ -85,6 +93,12 @@ pub(crate) fn can_play_type(mime: &str) -> MediaSupport {
     if let Some(answer) = codecs::webm(&essence, codecs.as_deref()) {
         return answer;
     }
+    // A list of what is in MP4, or in TS with the same codecs.
+    let stream = matches!(
+        essence.as_str(),
+        "application/vnd.apple.mpegurl" | "application/x-mpegurl" | "audio/mpegurl" | "audio/x-mpegurl"
+    );
+    let essence = if stream { "video/mp4".to_owned() } else { essence };
     let film = matches!(essence.as_str(), "video/mp4" | "video/x-m4v");
     let mp4 = film || matches!(essence.as_str(), "audio/mp4" | "audio/x-m4a" | "audio/m4a");
     let allowed: &[&str] = match essence.as_str() {
@@ -159,7 +173,8 @@ impl Link {
 }
 
 pub(crate) enum Command {
-    Load(Arc<Stream>),
+    /// And what asks for more, if it is not all here.
+    Load(Arc<Stream>, Option<Arc<Web>>),
     /// There are other samples than before, see [`mse_play`](crate::mse_play).
     Fed,
     Play,
@@ -228,6 +243,8 @@ pub(crate) struct PageMedia {
     players: HashMap<MediaId, Own>,
     /// Made with the first player.
     link: Option<(Sender<News>, Receiver<News>)>,
+    /// The film that the browser shows in a small window.
+    small: Option<Small>,
 }
 
 impl PageMedia {
@@ -437,6 +454,7 @@ impl PageMedia {
 
     /// The frames that have come since the last call.
     pub fn frames(&mut self) -> Vec<(NodeId, MediaId, Frame, bool)> {
+        let PageMedia { players, small, .. } = self;
         let take = |(&id, own): (&MediaId, &mut Own)| {
             let frame = own
                 .frame
@@ -444,9 +462,48 @@ impl PageMedia {
                 .unwrap_or_else(PoisonError::into_inner)
                 .take()?;
             own.shown = own.shown.saturating_add(1);
+            if let Some(small) = small.as_mut().filter(|s| s.film == own.element && s.free) {
+                small.next = shrink(frame.width, frame.height, &frame.pixels);
+                small.free = small.next.is_none();
+            }
             Some((own.element, id, frame, !own.opaque.load(Ordering::Acquire)))
         };
-        self.players.iter_mut().filter_map(take).collect()
+        players.iter_mut().filter_map(take).collect()
+    }
+
+    /// From now on the pictures of this film are for the small window, too.
+    pub fn show_small(&mut self, film: Option<NodeId>) {
+        self.small = film.map(|film| Small { film, next: None, free: true });
+    }
+
+    /// Whether the element has a player.
+    pub fn has(&self, film: NodeId) -> bool {
+        self.players.values().any(|own| own.element == film)
+    }
+
+    /// The next one for it.
+    pub fn take_small(&mut self) -> Option<Picture> {
+        self.small.as_mut()?.next.take()
+    }
+
+    /// It has shown the last one.
+    pub fn small_is_free(&mut self) {
+        if let Some(small) = &mut self.small {
+            small.free = true;
+        }
+    }
+
+    /// What the user would name if he was asked what plays: the film in the small window, or what
+    /// is heard and no short noise, or else what was named `last` and is still there.
+    pub fn on_stage(&self, last: Option<NodeId>) -> Option<(NodeId, State)> {
+        let of = |node: NodeId| self.states().find(|s| s.0 == node);
+        let small = self.small.as_ref().and_then(|s| of(s.film));
+        let heard = || {
+            let long = |s: &State| !s.duration.is_finite() || s.duration >= NOISE;
+            self.states().find(|(_, s)| s.playing && s.volume > 0.0 && long(s))
+        };
+        let old = || last.and_then(of).filter(|s| s.1.playing);
+        small.or_else(old).or_else(heard).or_else(|| last.and_then(of))
     }
 
     /// How many frames of a player have been shown.
@@ -497,6 +554,7 @@ fn load(own: &mut Own) {
     };
     own.loading = Some(Instant::now());
     let stream = own.stream.clone();
+    let mut more = None;
     match source {
         Source::Bytes(bytes, held) => {
             // The stream takes room of its own for its copy.
@@ -509,13 +567,20 @@ fn load(own: &mut Own) {
         }
         Source::Refused => stream.fail("the source is not allowed".into()),
         Source::Web(request) => {
-            let cancel = own.cancel.clone();
+            let web = Arc::new(Web {
+                client,
+                page,
+                request: *request,
+                cancel: own.cancel.clone(),
+                opaque: own.opaque.clone(),
+                url: OnceLock::new(),
+            });
+            more = Some(web.clone());
             let into = stream.clone();
-            let opaque = own.opaque.clone();
             let spawned = std::thread::Builder::new()
                 .name("media fetch".into())
                 .spawn(lean_sys::same_job(move || {
-                    if let Err(why) = fetch(&client, &page, &request, &cancel, &opaque, &into) {
+                    if let Err(why) = fetch(&web, &into) {
                         into.fail(why);
                     }
                 }));
@@ -524,28 +589,126 @@ fn load(own: &mut Own) {
             }
         }
     }
-    own.send(Command::Load(stream));
+    own.send(Command::Load(stream, more));
+}
+
+/// The way of a player to its server.
+pub(crate) struct Web {
+    client: Arc<Client>,
+    page: Arc<PageSecurity>,
+    request: SubresourceRequest,
+    cancel: CancelHandle,
+    opaque: Arc<AtomicBool>,
+    /// Where the file is, after all redirections.
+    url: OnceLock<String>,
+}
+
+/// Every list, key and piece of a stream is asked for like the first file.
+impl hls::Get for Arc<Web> {
+    fn get(&self, place: &Place, most: usize) -> Result<hls::Answer, String> {
+        let mut request = self.request.clone();
+        request.url = Url::parse(&place.url).map_err(|_| "no address")?;
+        if let Some((from, to)) = place.range {
+            if to.saturating_sub(from) >= most as u64 {
+                return Err("the piece is too large".into());
+            }
+            request.headers.push(("Range".into(), format!("bytes={from}-{to}")));
+        }
+        let how = Carriage {
+            cancel: self.cancel.clone(),
+            ..Carriage::default()
+        };
+        let (mut bytes, mut held, mut full) = (Vec::new(), HELD.share(), false);
+        let (mut url, mut whole, mut wrong) = (String::new(), false, None);
+        let mut take = |data: &[u8]| {
+            let all = bytes.len().saturating_add(data.len());
+            let fits = all <= most && held.grow_to(all) && bytes.try_reserve(data.len()).is_ok();
+            if fits {
+                bytes.extend_from_slice(data);
+            }
+            full |= !fits;
+            fits
+        };
+        let done = stream_subresource(
+            &self.client,
+            &self.page,
+            &request,
+            (PATIENT, most),
+            &how,
+            &mut |part| match part {
+                Part::Head(answer) => {
+                    if answer.tainting == Tainting::Opaque {
+                        self.opaque.store(true, Ordering::Release);
+                    }
+                    let response = answer.into_internal();
+                    let told = response.header("content-range").and_then(content_range);
+                    let good = match (response.status, place.range) {
+                        (206, Some(range)) => told.is_some_and(|t| (t.0, t.1) == range),
+                        (200..=299, _) => response.status != 206,
+                        _ => false,
+                    };
+                    whole = response.status != 206;
+                    url.clone_from(&response.final_url);
+                    if !good {
+                        wrong = Some(format!("HTTP status {}", response.status));
+                    }
+                    good && take(&response.body)
+                }
+                Part::Data(data) => take(data),
+            },
+        );
+        if let Some(why) = wrong {
+            return Err(why);
+        }
+        done?;
+        if full {
+            return Err("the piece is too large".into());
+        }
+        // A server without ranges has sent all.
+        if let Some((from, to)) = place.range.filter(|_| whole) {
+            let to = usize::try_from(to).ok().and_then(|to| to.checked_add(1));
+            let part = usize::try_from(from).ok().zip(to).and_then(|(from, to)| bytes.get(from..to));
+            bytes = part.ok_or("the piece is not there")?.to_vec();
+        }
+        Ok(hls::Answer { bytes, url, held })
+    }
+}
+
+/// The feeder of a stream whose first list is this file.
+fn list_feeder(stream: Arc<Stream>, web: Arc<Web>, shows: bool) -> (Box<dyn Feed>, Arc<Stock>) {
+    let from = web.clone();
+    let first = Box::new(move || {
+        let (mut text, mut piece) = (Vec::new(), vec![0; 64 << 10]);
+        loop {
+            let n = stream.read(CLIP, text.len(), &mut piece);
+            text.extend_from_slice(piece.get(..n)?);
+            if n < piece.len() {
+                break;
+            }
+            if text.len() > MAX_LIST {
+                return None;
+            }
+        }
+        stream.release(CLIP);
+        let text = String::from_utf8(text).ok().filter(|_| !stream.failed())?;
+        Some((text, from.url.get()?.clone()))
+    });
+    let (feeder, stock) = hls::Feeder::new(first, Box::new(web), shows);
+    (Box::new(feeder), stock)
 }
 
 /// Fills the stream: the first request tells whether the server has ranges,
 /// further ones follow what the player wants until it is gone.
-fn fetch(
-    client: &Client,
-    page: &PageSecurity,
-    request: &SubresourceRequest,
-    cancel: &CancelHandle,
-    opaque: &AtomicBool,
-    stream: &Stream,
-) -> Result<(), String> {
+fn fetch(web: &Web, stream: &Stream) -> Result<(), String> {
     let mut first: Option<Head> = None;
     let (mut from, mut to) = (0, PIECE - 1);
     loop {
-        let mut request = request.clone();
+        let mut request = web.request.clone();
         request
             .headers
             .push(("Range".into(), format!("bytes={from}-{to}")));
         let how = Carriage {
-            cancel: cancel.clone(),
+            cancel: web.cancel.clone(),
             ..Carriage::default()
         };
         let (mut at, mut stopped, mut wrong) = (from, false, None);
@@ -555,8 +718,8 @@ fn fetch(
             goes_on
         };
         let done = stream_subresource(
-            client,
-            page,
+            &web.client,
+            &web.page,
             &request,
             (TIMEOUT, MAX_WHOLE),
             &how,
@@ -567,12 +730,13 @@ fn fetch(
                     // script then.
                     let hidden = answer.tainting == Tainting::Opaque;
                     if hidden {
-                        opaque.store(true, Ordering::Release);
+                        web.opaque.store(true, Ordering::Release);
                     }
                     let response = answer.into_internal();
                     let head = Head::of(&response, hidden);
                     match accept(stream, first.as_ref(), &head, from) {
                         Ok(()) => {
+                            web.url.get_or_init(|| head.url.clone());
                             first.get_or_insert(head);
                         }
                         Err(why) => {
@@ -698,7 +862,7 @@ struct Player {
     link: Link,
     stream: Option<Arc<Stream>>,
     /// A file that another kind of player goes on with.
-    webm: Option<Arc<Stream>>,
+    webm: Option<(Box<dyn Feed>, Arc<Stock>)>,
     clip: Option<Decoder>,
     film: Option<Film>,
     /// Of a `<video>`.
@@ -1041,7 +1205,7 @@ fn play(commands: &Receiver<Command>, mut player: Player, id: MediaId) {
         for command in first.into_iter().chain(commands.try_iter()) {
             obey(&mut player, id, command);
         }
-        if let Some(stream) = player.webm.take() {
+        if let Some(source) = player.webm.take() {
             let left = Left {
                 want: player.want,
                 suspended: player.suspended,
@@ -1051,7 +1215,7 @@ fn play(commands: &Receiver<Command>, mut player: Player, id: MediaId) {
                 at: player.at,
                 tap: player.tap,
             };
-            return crate::mse_play::play_file(commands, player.link, stream, player.shows, id, &left);
+            return crate::mse_play::play_file(commands, player.link, source, player.shows, id, &left);
         }
         player.mind(id);
         player.step(id);
@@ -1060,8 +1224,14 @@ fn play(commands: &Receiver<Command>, mut player: Player, id: MediaId) {
 
 fn obey(player: &mut Player, id: MediaId, command: Command) {
     match command {
-        Command::Load(stream) if is_webm(&stream) => player.webm = Some(stream),
-        Command::Load(stream) => player.loaded(id, stream),
+        Command::Load(stream, _) if is_ours(&stream) => {
+            let (feeder, stock) = Feeder::new(stream, player.shows);
+            player.webm = Some((Box::new(feeder), stock));
+        }
+        Command::Load(stream, Some(web)) if begins(&stream, MARK) => {
+            player.webm = Some(list_feeder(stream, web, player.shows));
+        }
+        Command::Load(stream, _) => player.loaded(id, stream),
         // Of another kind of player.
         Command::Fed => {}
         Command::Play => {
@@ -1150,12 +1320,17 @@ mod tests {
         let says = |t| can_play_type(t) != MediaSupport::No;
         assert_eq!(says("audio/mpeg"), mac);
         assert_eq!(says("audio/mp4; codecs=\"mp4a.40.2\""), mac);
-        assert!(!says("audio/ogg"));
+        assert_eq!(says("audio/ogg"), mac);
+        assert_eq!(says("audio/ogg; codecs=opus"), mac);
+        assert!(!says("audio/ogg; codecs=vp9") && !says("audio/ogg; codecs=flac") && !says("video/ogg"));
         assert_eq!(says("video/mp4; codecs=\"avc1.42E01E, mp4a.40.2\""), mac);
         assert!(!says("video/mp4; codecs=\"hvc1\""));
         assert!(!says("audio/mp4; codecs=\"avc1.42E01E\""));
-        assert!(!says("video/webm; codecs=\"vp8\""));
+        assert_eq!(says("video/webm; codecs=\"vp8\""), mac);
         assert!(!says("audio/mpeg; codecs=\"opus\""));
+        for list in ["application/vnd.apple.mpegurl", "application/x-mpegURL", "audio/mpegurl; codecs=\"avc1.4d401e, mp4a.40.2\""] {
+            assert_eq!(says(list), mac, "{list}");
+        }
         for good in ["audio/webm; codecs=opus", "audio/mp4; codecs=\"opus\"", "video/mp4; codecs=\"avc1.42E01E, opus\""] {
             assert_eq!(says(good), mac, "{good}");
         }

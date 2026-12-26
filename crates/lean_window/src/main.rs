@@ -252,6 +252,7 @@ fn parse_args() -> Result<Args, String> {
         a.options.folders = lean_window::FolderChooser::of_system();
         a.options.notifier = lean_window::Notifier::of_system();
         a.options.keeper = lean_window::Keeper::of_system();
+        a.options.stage = lean_window::Stage::of_system();
         a.options.locator = lean_window::Locator::of_system();
         a.options.opener = Some(lean_window::Opener::of_system());
         a.options.file_opener = Some(lean_window::downloads::FileOpener::of_system());

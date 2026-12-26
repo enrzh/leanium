@@ -4,7 +4,7 @@ mod common;
 
 use common::{bytes, Random};
 use lean_ipc::media::fields::{Field, Kind, Notes};
-use lean_ipc::media::{Link, News, Order, To, Words, MAX_CONFIG, MAX_FRAME, MAX_LETTERS, MAX_LINKS, MAX_PACKET, MAX_PAPER, MAX_SHEETS, MAX_WANT};
+use lean_ipc::media::{FilmCodec, Link, News, Order, To, Words, MAX_CONFIG, MAX_FRAME, MAX_LETTERS, MAX_LINKS, MAX_PACKET, MAX_PAPER, MAX_SHEETS, MAX_WANT};
 use lean_ipc::{Fault, Frames, Message};
 
 fn one<M: Message>(data: &[u8]) -> Result<Option<M>, Fault> {
@@ -21,7 +21,7 @@ fn orders() -> Vec<Order> {
         Order::Seek(7),
         Order::Read(4096),
         Order::Film { sps: vec![vec![1, 2], vec![3]], pps: vec![vec![]], prefix: 4, width: 64, height: 32 },
-        Order::Coded { av1: true, config: vec![0x81; 9], width: 64, height: 32 },
+        Order::Coded { codec: FilmCodec::Vp8, config: vec![0x81; 9], width: 64, height: 32 },
         Order::Packets(1, vec![0x12, 0x10]),
         Order::Packet(vec![7; MAX_PACKET]),
         Order::Frame(9),

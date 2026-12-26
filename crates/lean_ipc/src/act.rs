@@ -11,6 +11,7 @@ use crate::drag::{self, Drag, Start};
 use crate::favor::{area_in, area_out, Area, Picked};
 use crate::fresh::NewField;
 use crate::secret::{Secret, MAX_NAME, MAX_PASSWORD};
+use crate::stage::{Do, Film, Playing};
 use crate::wire::{Fault, Reader, Writer};
 
 /// Longest address.
@@ -27,7 +28,7 @@ pub const MAX_NOTICE: usize = 1024;
 const COPIES: u8 = 3;
 const FILES: u8 = 7;
 /// How many it is for, see `hand.rs` in `lean_window`.
-const ASKS: u8 = 8;
+const ASKS: u8 = 10;
 
 fn longest(what: u8) -> usize {
     if matches!(what, COPIES | FILES) { MAX_PASTE } else { MAX_NOTICE }
@@ -103,6 +104,8 @@ pub enum Act {
     Look { scale: f32, left: f32, top: f32 },
     /// Which block is here in the window: [`Tell::Block`].
     Block(f32, f32),
+    /// What the user wants of what plays.
+    Stage(Do),
 }
 
 /// What a page wants, or says.
@@ -185,6 +188,10 @@ pub enum Tell {
     Outside { url: String, by: u32 },
     /// The answer to [`Act::Block`]: where that is in the window.
     Block(Option<Area>),
+    /// What it plays, or nothing any more.
+    Playing(Option<Playing>),
+    /// The next picture of the film in the small window.
+    Film(Film),
 }
 
 /// A field that a saved login could go into.
@@ -200,7 +207,8 @@ pub struct Field {
     pub led: bool,
 }
 
-pub(crate) fn cut(text: &str, max: usize) -> &str {
+/// The start of a text, not longer than so many bytes.
+pub fn cut(text: &str, max: usize) -> &str {
     &text[..text.floor_char_boundary(max)]
 }
 
@@ -355,6 +363,10 @@ impl Act {
                 to.u8(46);
                 point(to, (*x, *y));
             }
+            Act::Stage(what) => {
+                to.u8(70);
+                what.write(to);
+            }
         }
     }
 
@@ -404,6 +416,7 @@ impl Act {
                 let (x, y) = read_point(from)?;
                 Act::Block(x, y)
             }
+            70 => Act::Stage(Do::read(from)?),
             _ => return Err(Fault::Value("act")),
         })
     }
@@ -536,6 +549,14 @@ impl Tell {
                 to.text(cut(url, MAX_URL));
                 to.u32(*by);
             }
+            Tell::Playing(playing) => {
+                to.u8(70);
+                to.option(playing.as_ref(), |to, p| p.write(to));
+            }
+            Tell::Film(film) => {
+                to.u8(71);
+                film.write(to);
+            }
             Tell::Block(area) => {
                 to.u8(45);
                 to.option(area.as_ref(), area_out);
@@ -601,6 +622,8 @@ impl Tell {
             51 => Tell::DragTold { effect: from.u8()?, dropped: from.bool()? },
             52 => Tell::Outside { url: text(from, MAX_URL)?, by: from.u32()? },
             45 => Tell::Block(from.option(area_in)?),
+            70 => Tell::Playing(from.option(Playing::read)?),
+            71 => Tell::Film(Film::read(from)?),
             _ => return Err(Fault::Value("what a page tells")),
         })
     }

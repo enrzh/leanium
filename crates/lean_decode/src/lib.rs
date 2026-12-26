@@ -1,6 +1,7 @@
 //! `lean_decode`: AVIF pictures, sound (files, and packets of AAC, Opus and
 //! Vorbis), films in H.264, VP9 and AV1, and the pages of PDF files, decoded by the
-//! system, but not in this process.
+//! system, but not in this process. VP8, which the system does not know, is decoded
+//! there by [`vp8`].
 //!
 //! The decoders of the system are large, not written in Rust, and get bytes that
 //! a page has chosen. So they run in `leanium-decode`, a process that is fenced
@@ -47,6 +48,7 @@ pub mod relay;
 mod seats;
 pub mod serve;
 pub mod video;
+mod vp8;
 
 pub use client::{end_idle, Denied};
 pub use picture::decode_avif;

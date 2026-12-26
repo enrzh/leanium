@@ -1,7 +1,7 @@
 //! Smooths the edges between blocks (RFC 6386, section 15).
 
 /// How strongly the edges of a large block are smoothed.
-pub(super) struct Edges {
+pub(crate) struct Edges {
     /// Largest step over an edge of the block, and over one inside of it.
     outer: i16,
     inside: i16,
@@ -19,8 +19,8 @@ fn limit(v: i16) -> i16 {
 }
 
 impl Edges {
-    /// `None` if nothing is smoothed.
-    pub fn new(level: i32, sharpness: i32) -> Option<Self> {
+    /// `None` if nothing is smoothed. `key` for a picture that stands alone.
+    pub fn new(level: i32, sharpness: i32, key: bool) -> Option<Self> {
         if level == 0 {
             return None;
         }
@@ -30,9 +30,11 @@ impl Edges {
             _ => (level >> 2).min(9 - sharpness),
         };
         let flat = flat.max(1);
-        let sharp = match level {
-            40.. => 2,
-            15.. => 1,
+        let sharp = match (level, key) {
+            (40.., true) => 2,
+            (40.., false) => 3,
+            (20.., false) => 2,
+            (15.., _) => 1,
             _ => 0,
         };
         Some(Self {

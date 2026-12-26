@@ -171,3 +171,20 @@ fn what_needs_no_click() {
     js.run_until_idle(Duration::from_millis(50));
     check(&mut js, &[("said.sort().join()", "1,2,3")]);
 }
+
+#[test]
+fn a_film_for_the_small_window() {
+    let (mut js, host) = runtime(Permission::Denied);
+    click(&mut js);
+    eval(&mut js, "said = []; v = document.createElement('video'); v.requestPictureInPicture().catch((e) => said.push(e.name)); document.exitPictureInPicture().catch((e) => said.push(e.name))");
+    js.run_until_idle(Duration::from_millis(50));
+    // Nothing is loaded, so nobody is asked.
+    check(&mut js, &[
+        ("said.join()", "InvalidStateError,InvalidStateError"),
+        ("document.pictureInPictureElement", "null"),
+        ("document.pictureInPictureEnabled", "true"),
+        ("v.disablePictureInPicture = true, v.hasAttribute('disablepictureinpicture')", "true"),
+        ("v.onenterpictureinpicture", "null"),
+    ]);
+    assert!(host.1.borrow().is_empty());
+}

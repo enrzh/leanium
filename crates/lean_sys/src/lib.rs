@@ -8,6 +8,7 @@
 //! - [`PressureWatch`] calls back when that signal changes.
 //! - [`audio`] decodes and plays sound with the system.
 //! - [`video`] decodes H.264, VP9 and AV1 pictures with the system.
+//! - [`open_cbc`] opens the pieces of streams that are locked with AES-128.
 //! - [`PageVec`] and [`PageString`] are growable arrays that own whole pages
 //!   and unmap them when dropped.
 //! - [`Freeze`] and [`Frozen`] pack those arrays while a document is not used.
@@ -49,6 +50,7 @@ pub mod aac;
 mod access;
 mod alone;
 pub mod audio;
+mod cipher;
 mod coding;
 mod crash;
 mod dragging;
@@ -78,6 +80,7 @@ pub mod shader;
 mod sheet;
 pub mod sound;
 mod spelling;
+mod stage;
 #[cfg(target_os = "macos")]
 mod surface;
 mod thread_clock;
@@ -94,6 +97,7 @@ mod who;
 #[cfg(target_os = "macos")]
 pub use access::{accesskit, WindowReader};
 pub use alone::{start_alone, Process};
+pub use cipher::open_cbc;
 pub use crash::{close_inherited, current_job, keep_crashes_quiet, same_job, tell_crashes, Crash, Job, CRASH_RECORD, KEY};
 #[cfg(target_os = "macos")]
 pub use escape::{watch_escape, EscapeWatch};
@@ -127,6 +131,7 @@ pub use place::{locate, Place};
 pub use power::keep_screen_on;
 #[cfg(target_os = "macos")]
 pub use print::{print_sheets, DrawSheet};
+pub use stage::{close_small, show_playing, show_small, small_plays, take_stage_keys, NowPlaying, StageKey};
 pub use trouble::Trouble;
 pub use watch::PressureWatch;
 pub use who::authenticate;

@@ -470,6 +470,11 @@ impl Live {
         self.d.hears()
     }
 
+    /// The players.
+    pub fn media(&mut self) -> &mut crate::media::PageMedia {
+        &mut self.d.media
+    }
+
     /// Whether a player or an `AudioContext` is to be heard.
     pub fn is_heard(&self) -> bool {
         self.d.media.is_heard() || self.d.services.borrow().web_audio.is_heard()

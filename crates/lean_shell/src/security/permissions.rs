@@ -31,7 +31,7 @@ impl PageSecurity {
             PermissionAsk::WriteClipboard(_) => writes,
             PermissionAsk::StayAwake(_) => self.allows_waking(),
             PermissionAsk::Place => self.allows_place(),
-            PermissionAsk::Notifications | PermissionAsk::Notify { .. } | PermissionAsk::Files(_) => true,
+            PermissionAsk::Notifications | PermissionAsk::Notify { .. } | PermissionAsk::Files(_) | PermissionAsk::Small(_) => true,
         };
         let url = lean_style::Url::parse(&self.origin().to_string()).ok()?;
         let web = matches!(url.scheme(), "http" | "https") && super::is_trustworthy(&url);

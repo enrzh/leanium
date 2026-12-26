@@ -10,6 +10,7 @@ use lean_decode::audio::Decoder;
 use lean_js::{AudioClip, AudioHost, AudioOutput, AudioTap};
 use lean_sys::audio::Samples;
 
+use crate::clips;
 use crate::far::speaker::Speaker;
 use crate::media::SOUND;
 
@@ -88,6 +89,10 @@ impl AudioHost for WebAudio {
     }
 
     fn decode(&self, bytes: Vec<u8>) -> Option<AudioClip> {
+        if clips::is_ours(&bytes) {
+            let clips::Clip { rate, channels, samples } = clips::decode(&bytes, MAX_SAMPLES)?;
+            return Some(AudioClip { rate, channels, samples });
+        }
         let mut decoder = Decoder::open(Arc::new(bytes)).ok()?;
         let channels = decoder.channels().clamp(1, 2);
         let mut clip = AudioClip { rate: decoder.rate(), channels, samples: Vec::new() };

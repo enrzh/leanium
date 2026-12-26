@@ -70,6 +70,13 @@ fn push(event: AppEvent) {
     }
 }
 
+/// Wakes the window, if it wants that.
+pub(crate) fn wake() {
+    if let Some(wake) = WAKE.get() {
+        wake();
+    }
+}
+
 /// What has come since the last call.
 pub fn take_app_events() -> Vec<AppEvent> {
     waiting().drain(..).collect()

@@ -3694,6 +3694,9 @@
     get hidden() { return inert.has(this); },
     get fullscreenElement() { return fullscreenIn(this); },
     get fullscreenEnabled() { return this === document && rare(8).fullscreen(1); },
+    // Made with the first film that goes there.
+    get pictureInPictureElement() { return this === document ? internals.small?.film() ?? null : null; },
+    get pictureInPictureEnabled() { return this === document; },
     get pointerLockElement() { return null; },
     get activeElement() {
       if (inert.has(this)) return null;
@@ -3829,6 +3832,10 @@
     queryCommandSupported(name) { return rare(7).edit(7, `${name}`); },
     queryCommandEnabled(name) { return this === document && internals.canCommand(`${name}`); },
     exitFullscreen() { return fullscreen().leave(this); },
+    async exitPictureInPicture() {
+      the('PictureInPictureWindow');
+      return internals.small.leave();
+    },
     write(...text) { writeParts(this, text, ''); },
     writeln(...text) { writeParts(this, text, '\n'); },
     open(...args) {

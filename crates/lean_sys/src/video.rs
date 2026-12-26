@@ -453,6 +453,7 @@ mod mac {
                     let description = describe_avc(api, sps, pps, *length)?;
                     this.session = Some(Session::open(api, description, this.size)?);
                 }
+                Coding::Vp8 => return None,
                 Coding::Vp9 => this.codec = Some(Codec::Vp9),
                 Coding::Av1(record) => {
                     this.codec = Some(Codec::Av1);

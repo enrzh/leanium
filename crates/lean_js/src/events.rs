@@ -1740,8 +1740,10 @@ fn fullscreen(scope: Scope, args: Args, mut rv: Ret) {
 /// an activation has been used up; `(3, number, title, body)`: shows one; `(4, number,
 /// text)`: puts that on the clipboard, for as long as an activation lasts; `(5, number)`: keeps
 /// the screen on, until there is an answer or `(6, number)`; `(7, number)`: asks where the user is; `(8, number,
-/// text, bytes)`: does something with files, and what is written goes behind the text. Whether there will
-/// be an answer. A document in a frame may only ask for the screen and the place.
+/// text, bytes)`: does something with files, and what is written goes behind the text; `(9, number, film)`:
+/// shows that in a small window, after an activation has been used up, until there is an answer or
+/// `(10, number)`. Whether there will be an answer. A document in a frame may only ask for the screen and
+/// the place.
 fn permission(scope: Scope, args: Args, mut rv: Ret) {
     let shared = ffi::shared(scope);
     let what = args.get(0).uint32_value(scope).unwrap_or(0);
@@ -1768,6 +1770,11 @@ fn permission(scope: Scope, args: Args, mut rv: Ret) {
             }
             PermissionAsk::Files(text)
         }
+        9 => {
+            let Some(film) = node_arg(scope, args.get(2)) else { return };
+            PermissionAsk::Small(Some(film))
+        }
+        10 => PermissionAsk::Small(None),
         4 => {
             let Some(text) = to_text(scope, args.get(2)) else { return };
             PermissionAsk::WriteClipboard(text)
