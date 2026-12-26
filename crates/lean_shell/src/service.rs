@@ -88,6 +88,13 @@ struct Place {
     site: String,
 }
 
+impl Place {
+    /// The site of the page that all of it is in, see `PageSecurity::cache_site`.
+    fn top(&self) -> &str {
+        self.site.split_once('|').map_or(self.site.as_str(), |(top, _)| top)
+    }
+}
+
 /// Where a version is in its life.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {

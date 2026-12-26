@@ -22,7 +22,7 @@ use crate::security::{stream_subresource, Carriage, Destination, PageSecurity, P
 
 const HEAP: usize = 128 << 20;
 /// Script that does not come to rest for so long is stopped.
-const MAX_BUSY: Duration = Duration::from_secs(10);
+pub(super) const MAX_BUSY: Duration = Duration::from_secs(10);
 /// How long the script may take to run at first, with all that it imports.
 pub(super) const MAX_START: Duration = Duration::from_secs(60);
 /// What `waitUntil` may be given.
