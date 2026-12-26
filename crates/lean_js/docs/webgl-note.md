@@ -1,4 +1,7 @@
-# WebGL: what it would take (note, nothing is implemented; numbers are estimates)
+# WebGL: what it would take (note from before; numbers are estimates)
+
+WebGL 1 has its first stage on macOS on Apple silicon: `prelude_webgl.js`, `lean_paint/src/webgl/`, `lean_sys/src/metal.rs`. It
+differs from this note: Metal without `wgpu`, a translator of its own, and one call at a time. WebGL 2 is still open.
 
 1. **Shape.** Like canvas 2D: `getContext('webgl'|'webgl2')` opens a context at the host (`gl_open/gl_draw/gl_close`), calls are encoded into a command buffer that leaves with the end of the script call or at about 1 MB.
 2. **Objects** (buffers, textures, programs, ...) are numbers given out in `lean_js`, so that `create*` needs no answer; `v8::Weak` ends them as it does canvases.

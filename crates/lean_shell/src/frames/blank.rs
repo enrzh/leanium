@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use lean_dom::{Document, NodeId};
 use lean_js::{
-    CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ChosenFile, ClipArea, ContentCheck, DomChange, DomView, ElementLayout, FrameInit, FrameOrigin, ImageRequest, ImageState, InputFile, JsHost, LogLevel,
+    CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, GlAnswer, GlAttributes, GlData, ChosenFile, ClipArea, ContentCheck, DomChange, DomView, ElementLayout, FrameInit, FrameOrigin, ImageRequest, ImageState, InputFile, JsHost, LogLevel,
     NavigationRequest, ScrollBehavior, ScrollBox, ScrollIntoView, TrustedTypes,
 };
 use lean_style::StyleContext;
@@ -313,6 +313,25 @@ impl JsHost for Blank {
 
     fn canvas_decode(&mut self, id: CanvasId, file: &[u8], max_pixels: usize) -> Option<(u32, u32)> {
         self.shell.as_mut()?.canvas_decode(id, file, max_pixels)
+    }
+
+    fn draws_webgl(&mut self) -> bool {
+        self.legacy.is_some() && lean_paint::webgl::available()
+    }
+
+    fn webgl_open(&mut self, id: CanvasId, width: u32, height: u32, attributes: GlAttributes) -> Option<[u32; 2]> {
+        self.shell.as_mut()?.webgl_open(id, width, height, attributes)
+    }
+
+    fn webgl(&mut self, id: CanvasId, call: u32, numbers: &[f64], data: GlData) -> GlAnswer {
+        match &mut self.shell {
+            Some(shell) => shell.webgl(id, call, numbers, data),
+            None => GlAnswer::None,
+        }
+    }
+
+    fn webgl_show(&mut self, id: CanvasId) -> bool {
+        self.shell.as_mut().is_some_and(|s| s.webgl_show(id))
     }
 
     fn measure_text(&mut self, text: &str, font: &CanvasFont) -> Option<CanvasTextMetrics> {

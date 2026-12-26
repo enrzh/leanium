@@ -26,6 +26,8 @@ const HIDDEN: usize = 4 << 20;
 /// The canvases of a page.
 pub(crate) struct Canvases {
     store: CanvasStore,
+    /// Those that WebGL draws on.
+    gl: crate::webgl::Contexts,
     /// Shows them, and everything else that the page paints.
     pub images: Rc<ImageStore>,
     /// Which canvas an element shows.
@@ -51,6 +53,7 @@ impl Canvases {
     pub fn new(images: Rc<ImageStore>) -> Canvases {
         Canvases {
             store: CanvasStore::default(),
+            gl: Default::default(),
             images,
             nodes: HashMap::new(),
             frames: HashMap::new(),
@@ -71,7 +74,7 @@ impl Canvases {
 
     /// Bytes of the pixels, and of the pictures of frames.
     pub fn bytes(&self) -> usize {
-        self.store.memory().bytes + self.frames.values().map(|p| p.list.memory_usage()).sum::<usize>()
+        self.store.memory().bytes + self.gl.bytes() + self.frames.values().map(|p| p.list.memory_usage()).sum::<usize>()
     }
 
     pub fn open(&mut self, id: js::CanvasId, node: Option<NodeId>, width: u32, height: u32) -> bool {
@@ -86,6 +89,7 @@ impl Canvases {
     }
 
     pub fn close(&mut self, id: js::CanvasId) {
+        self.gl.close(id);
         self.store.close(id.0, &self.images);
         self.nodes.retain(|_, c| *c != id.0);
     }
@@ -241,6 +245,26 @@ impl Canvases {
         self.store.decode(id.0, file, max_pixels)
     }
 
+    // ----- WebGL, see `webgl.rs` -----
+
+    pub fn webgl_open(&mut self, id: js::CanvasId, width: u32, height: u32, attributes: js::GlAttributes) -> Option<[u32; 2]> {
+        self.gl.open(id, width, height, attributes)
+    }
+
+    pub fn webgl(&mut self, id: js::CanvasId, call: u32, numbers: &[f64], data: js::GlData) -> js::GlAnswer {
+        self.gl.call(id, call, numbers, data)
+    }
+
+    /// Puts what a context has drawn on its canvas. False if the context is lost.
+    pub fn webgl_show(&mut self, id: js::CanvasId) -> bool {
+        let (shown, works) = self.gl.show(id);
+        if let Some(shown) = shown {
+            self.store.replace(id.0, [0, 0, shown.width, shown.height], &shown.pixels, shown.premultiplied);
+            self.drawn = true;
+        }
+        works
+    }
+
     /// What a `<canvas>` shows, if script has drawn on it. Its size comes from
     /// the attributes, as before.
     pub fn picture(&self, doc: &Document, node: NodeId) -> Option<ResolvedImage> {
@@ -273,6 +297,7 @@ impl Canvases {
     /// What was drawn on since the last call, in pixels of the canvas.
     pub fn take_damage(&mut self) -> Vec<(ImageId, DeviceRect)> {
         self.drawn = false;
+        self.gl.painted();
         self.store.take_damage()
     }
 

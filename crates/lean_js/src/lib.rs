@@ -128,6 +128,7 @@ mod strings;
 mod timing;
 mod urls;
 mod web;
+mod webgl;
 mod workers;
 mod writing;
 
@@ -141,6 +142,7 @@ pub use canvas::{
     CanvasLine, CanvasPaint, CanvasSource, CanvasTextMetrics,
 };
 pub use canvas_path::{CanvasPath, PathVerb};
+pub use webgl::{GlAnswer, GlAttributes, GlData};
 pub use timing::{PerformanceRecord, RequestTiming};
 pub use codecache::{CodeCache, CodeCacheKey, CodeCacheStats};
 pub use databases::{DatabaseBackend, DatabaseStore, Databases, Entry as DatabaseEntry, StoreChange, StoreError};

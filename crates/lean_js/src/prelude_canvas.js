@@ -196,6 +196,11 @@
         const { width, height } = source;
         if (width === 0 || height === 0) throw new DOMException('the canvas is empty', 'InvalidStateError');
         const c = contexts.get(source);
+        if (c?.present !== undefined) {
+          // What was drawn with it before comes first.
+          flush();
+          c.present();
+        }
         return c === undefined ? null : { element: null, id: c.id, width, height };
       }
       throw new TypeError('the value is not an image');
@@ -935,9 +940,18 @@
     // ----- canvases -----
 
     const contextOf = (canvas, type, options, Context) => {
-      if (`${type}` !== '2d') return null;
+      type = `${type}`;
+      const wantsGL = drawsWebGL && Context === CanvasRenderingContext2D && (type === 'webgl' || type === 'experimental-webgl');
+      if (type !== '2d' && !wantsGL) return null;
       const known = contexts.get(canvas);
-      if (known !== undefined) return known.context;
+      // `present` is there with WebGL. A canvas has one kind of context.
+      if (known !== undefined) return wantsGL === (known.present !== undefined) ? known.context : null;
+      if (wantsGL) {
+        const made = webgl().open(canvas, options);
+        if (made === null) return null;
+        contexts.set(canvas, made);
+        return made.context;
+      }
       const context = new Context(only, canvas, options);
       const c = of(context);
       if (c.id === 0) return null;
@@ -949,7 +963,9 @@
     const encoded = (canvas, type, quality) => {
       type = `${type ?? 'image/png'}`.toLowerCase();
       flush();
-      let id = contexts.get(canvas)?.id;
+      const known = contexts.get(canvas);
+      known?.present?.();
+      let id = known?.id;
       const owner = {};
       id ??= lent.canvasOpen(owner, null, canvas.width, canvas.height);
       return lent.canvasEncode(id, type, quality);
@@ -994,11 +1010,39 @@
     tag(OffscreenCanvas);
     const resized = (canvas) => {
       const c = contexts.get(canvas);
-      if (c !== undefined) reset(c);
+      if (c === undefined) return;
+      if (c.present === undefined) return reset(c);
+      flush();
+      const [width, height] = lent.canvasFits(c.id, canvas.width, canvas.height);
+      put2(c.id, RESET, width, height);
+      flush();
+      c.resized(width, height);
+    };
+    // The pixels of a picture as RGBA, for textures; null if it is not there yet.
+    const pixelsOf = (source) => {
+      const image = imageOf(source);
+      if (image === null) {
+        // A canvas that nobody has drawn on is empty.
+        if (!(source instanceof OffscreenCanvas) && source.localName !== 'canvas') return null;
+        const { width, height } = source;
+        return { width, height, data: new Uint8Array(width * height * 4) };
+      }
+      const { width, height } = image;
+      const owner = {};
+      const id = copyOf(owner, image, 0, 0, width, height, width, height, false);
+      if (id === 0) return null;
+      flush();
+      try {
+        const data = lent.canvasRead(id, 0, 0, width, height);
+        return data === undefined ? null : { width, height, data };
+      } finally {
+        // Its memory is free before the owner is collected.
+        put2(id, RESET, 0, 0);
+      }
     };
     return {
       CanvasRenderingContext2D, OffscreenCanvasRenderingContext2D, CanvasGradient, CanvasPattern, Path2D, TextMetrics,
-      ImageBitmap, OffscreenCanvas, createImageBitmap, flush, leaves, resized, parseFont,
+      ImageBitmap, OffscreenCanvas, createImageBitmap, flush, leaves, resized, pixelsOf, parseFont,
       getContext: (canvas, type, options) => contextOf(canvas, type, options, CanvasRenderingContext2D),
       toDataURL(canvas, type, quality) {
         const file = encoded(canvas, type, quality);
@@ -1023,9 +1067,15 @@
   // Hosts that do not draw have none of these, so that pages look for another
   // way.
   let drawsCanvas = false;
+  let drawsWebGL = false;
   const exposeCanvas = () => {
     drawsCanvas = native.drawsCanvas();
     if (!drawsCanvas) return;
     lazy('CanvasRenderingContext2D OffscreenCanvasRenderingContext2D CanvasGradient CanvasPattern Path2D TextMetrics '
       + 'ImageBitmap OffscreenCanvas createImageBitmap', (name) => canvas2d()[name]);
+    // Asks only whether there is a way: nothing is opened before the first context.
+    drawsWebGL = native.drawsWebGL();
+    if (!drawsWebGL) return;
+    lazy('WebGLRenderingContext WebGLObject WebGLBuffer WebGLTexture WebGLRenderbuffer WebGLFramebuffer WebGLShader WebGLProgram '
+      + 'WebGLUniformLocation WebGLActiveInfo WebGLShaderPrecisionFormat WebGLContextEvent', (name) => webgl().interfaces[name]);
   };

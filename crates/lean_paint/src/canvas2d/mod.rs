@@ -971,6 +971,12 @@ impl CanvasSurface {
     /// not premultiplied. No part of the state matters. What lies outside of
     /// the canvas, or is missing in `pixels`, is left out.
     pub fn write(&mut self, area: [u32; 4], pixels: &[u8]) {
+        self.replace(area, pixels, false);
+    }
+
+    /// Like [`write`](Self::write), with colors that are premultiplied if `ready`.
+    /// Those that are more than their alpha are cut down to it.
+    pub fn replace(&mut self, area: [u32; 4], pixels: &[u8], ready: bool) {
         let [x, y, w, h] = area.map(|v| v as usize);
         let (width, height) = self.size();
         let (width, height) = (width as usize, height as usize);
@@ -983,7 +989,14 @@ impl CanvasSurface {
             for (to, from) in rows.zip(pixels.chunks_exact(w * 4).take(h)) {
                 let to = &mut to[x * 4..(x + seen) * 4];
                 to.copy_from_slice(&from[..seen * 4]);
-                premultiply(to);
+                if !ready {
+                    premultiply(to);
+                    continue;
+                }
+                for p in to.chunks_exact_mut(4) {
+                    let most = p[3];
+                    p[..3].iter_mut().for_each(|v| *v = (*v).min(most));
+                }
             }
         }
         let rect = IRect {
