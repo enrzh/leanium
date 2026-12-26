@@ -193,8 +193,7 @@ pub(crate) fn ask_document(
     bare.set_fragment(None);
     let (version, space) = {
         let state = &mut *lock(&hub.state);
-        let part = state.part(client.profile(), &place);
-        part.framing = part.framing.take().or_else(|| frame.map(|f| f.framing.clone()));
+        let part = state.part(client.profile(), &place, frame.map(|f| &f.framing));
         let found = part.matching(&bare).and_then(|r| r.slots[2]).and_then(|v| part.versions.get(&v));
         // A public page does not reach what is more private, not even here.
         let found = found.filter(|v| asker <= v.space).map(|v| (v.id, v.space));

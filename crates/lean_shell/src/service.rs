@@ -301,8 +301,14 @@ impl Part {
 }
 
 impl State {
-    fn part(&mut self, profile: &Profile, place: &Place) -> &mut Part {
-        self.parts.entry(place.clone()).or_insert_with(|| Part::open(profile, place))
+    /// The part of a place, for a document below `framing`: its workers are
+    /// third parties where that is one.
+    fn part(&mut self, profile: &Profile, place: &Place, framing: Option<&Arc<Framing>>) -> &mut Part {
+        let part = self.parts.entry(place.clone()).or_insert_with(|| Part::open(profile, place));
+        if part.framing.is_none() {
+            part.framing = framing.cloned();
+        }
+        part
     }
 
     /// Tells all documents and workers of a partition what a registration is
@@ -364,7 +370,7 @@ pub(crate) struct Guest {
     origin: Origin,
     id: String,
     url: Url,
-    framed: bool,
+    framing: Option<Arc<Framing>>,
     post: Arc<Post>,
 }
 
@@ -409,14 +415,13 @@ pub(crate) fn welcome(client: &Arc<Client>, page: &PageSecurity, bare: bool) {
         place: place.clone(),
         origin: page.origin().clone(),
         id: crate::databases::new_key().unwrap_or_default().iter().take(16).map(|b| format!("{b:02x}")).collect(),
-        framed: framing.is_some(),
+        framing: framing.clone(),
         url: url.clone(),
         post: Arc::default(),
     };
     let stale = {
         let state = &mut *lock(&hub.state);
-        let part = state.part(client.profile(), &place);
-        part.framing = part.framing.take().or(framing);
+        let part = state.part(client.profile(), &place, framing.as_ref());
         let found = part.matching(&url).map(|r| (r.id, r.slots[2], r.checked));
         part.seats.push(guest.seat(found.and_then(|(_, active, _)| active).filter(|_| !bare)));
         found.filter(|(.., checked)| checked.elapsed().map_or(true, |age| age > jobs::CHECK_EVERY)).map(|(id, ..)| id)
@@ -451,7 +456,7 @@ impl Guest {
         Seat {
             id: self.id.clone(),
             url: self.url.to_string(),
-            framed: self.framed,
+            framed: self.framing.is_some(),
             controller,
             wants_ready: false,
             post: self.post.clone(),
@@ -481,7 +486,7 @@ impl Guest {
         let mut state = lock(&self.hub.state);
         let net = state.net.upgrade().ok_or("the browser is closing")?;
         // The user may have removed all there was.
-        let part = state.part(net.profile(), &self.place);
+        let part = state.part(net.profile(), &self.place, self.framing.as_ref());
         if !part.seats.iter().any(|s| s.id == self.id) {
             part.seats.push(self.seat(None));
         }
