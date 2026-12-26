@@ -18,7 +18,7 @@
 //! `<meta>` is added to its record ([`Documents::restrict`]); requests, sockets and
 //! links that have begun keep the record as it was.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -91,18 +91,18 @@ impl Embedder {
         let to = Navigation { url: url.to_owned(), initiator: Some(by), ..Navigation::default() };
         let reply = Arrived::fetch_for(&self.judge.client, &to, SessionOptions::default(), Some(&embedding), CancelHandle::new());
         match reply {
-            Ok(Reply::Page(arrived)) => landed_of(*arrived, self.sandbox.clone()),
+            Ok(Reply::Page(arrived)) => landed_of(*arrived, self.sandbox.clone(), false),
             Ok(_) => Err("it is no page".into()),
             Err(why) => Err(why.to_string()),
         }
     }
 }
 
-fn landed_of(arrived: Arrived, sandbox: Vec<String>) -> Result<Landed, String> {
+fn landed_of(arrived: Arrived, sandbox: Vec<String>, posted: bool) -> Result<Landed, String> {
     let judge = arrived.judge();
     let (whole, body, referrer) = arrived.into_framed_parts(MAX_DOCUMENT)?;
     check_headers(&whole.headers)?;
-    Ok(Landed { judge, whole, body, sandbox, referrer })
+    Ok(Landed { judge, whole, body, sandbox, referrer, posted })
 }
 
 /// A document of another site than the process that has asked for it.
@@ -133,6 +133,8 @@ pub struct Landed {
     pub sandbox: Vec<String>,
     /// Its `document.referrer`.
     pub referrer: String,
+    /// It is the answer to a form with a body, or what that has led to.
+    pub posted: bool,
 }
 
 impl Landed {
@@ -163,6 +165,9 @@ struct All {
     last: u32,
     /// What is around the far frames in the process, by the numbers of these.
     around: BTreeMap<u32, Embedder>,
+    /// Those far frames in which a document is that was the answer to a form with a body:
+    /// it cannot be fetched again.
+    posted: BTreeSet<u32>,
 }
 
 impl Documents {
@@ -170,7 +175,7 @@ impl Documents {
     pub fn new(first: Judge) -> Documents {
         // By the address: a sandbox takes the origin away, not the site.
         let home = Origin::of(first.security.url());
-        let all = All { first: Arc::new(first), framed: BTreeMap::new(), last: FIRST, around: BTreeMap::new() };
+        let all = All { first: Arc::new(first), framed: BTreeMap::new(), last: FIRST, around: BTreeMap::new(), posted: BTreeSet::new() };
         Documents { home, all: Mutex::new(all), said: AtomicBool::new(false), away: OnceLock::new() }
     }
 
@@ -234,14 +239,27 @@ impl Documents {
         let _ = self.away.set(Box::new(away));
     }
 
-    /// The far frame with this number is in the process, and this is around it.
-    pub fn embed(&self, frame: u32, around: Embedder) {
-        self.lock().around.insert(frame, around);
+    /// The far frame with this number is in the process, and this is around it. `posted`: see
+    /// [`Landed::posted`].
+    pub fn embed(&self, frame: u32, around: Embedder, posted: bool) {
+        let mut all = self.lock();
+        all.around.insert(frame, around);
+        if posted {
+            all.posted.insert(frame);
+        }
+    }
+
+    /// Whether the document of a far frame, or one of this process in it, was the answer to
+    /// a form with a body.
+    pub fn has_posted(&self, frame: u32) -> bool {
+        self.lock().posted.contains(&frame)
     }
 
     /// It is gone.
     pub fn unembed(&self, frame: u32) {
-        self.lock().around.remove(&frame);
+        let mut all = self.lock();
+        all.around.remove(&frame);
+        all.posted.remove(&frame);
     }
 
     /// Whether an origin, as text, is one of the site of this process.
@@ -424,7 +442,7 @@ impl Documents {
         } else {
             None
         };
-        let asked = url.clone();
+        let (asked, posted) = (url.clone(), post.is_some());
         let around = Embedder { judge: judge.clone(), sandbox: frame.sandbox, fullscreen: frame.fullscreen };
         let initiator = self.initiator(frame.led_by, frame.form || post.is_some()).ok_or("led by a document that is gone")?;
         let to = Navigation { url: url.into(), post, initiator: Some(initiator), ..Navigation::default() };
@@ -437,7 +455,7 @@ impl Documents {
             Ok(Reply::Page(arrived)) => {
                 let own = arrived.judge();
                 let origin = Some(own.security.origin()).filter(|o| !o.is_opaque()).map(Origin::to_string).unwrap_or_default();
-                let landed = landed_of(*arrived, around.sandbox.clone());
+                let landed = landed_of(*arrived, around.sandbox.clone(), posted);
                 return self.send_away(Away { from, around, room, landed, origin }, asked);
             }
             // Nothing changes, there as here.
@@ -460,6 +478,15 @@ impl Documents {
         check_headers(&whole.headers)?;
         let length = u32::try_from(whole.bytes.len()).map_err(|e| e.to_string())?;
         let document = self.add(room, own).ok_or("too many documents")?;
+        if let Some(room) = room {
+            let all = &mut *self.lock();
+            if posted && all.around.contains_key(&room) {
+                all.posted.insert(room);
+            } else if from.is_some() {
+                // All that was in the frame before is gone.
+                all.posted.remove(&room);
+            }
+        }
         Ok(got_of(whole, referrer, document, length))
     }
 }
@@ -613,7 +640,12 @@ mod tests {
             Judge { security, client: client.clone() }
         };
         let frames = Documents::new(judge("http://evil.test/"));
-        frames.embed(7, Embedder { judge: judge(&format!("{bank}/page")), sandbox: Vec::new(), fullscreen: Lets::default() });
+        let around = Embedder { judge: judge(&format!("{bank}/page")), sandbox: Vec::new(), fullscreen: Lets::default() };
+        frames.embed(8, around.clone(), true);
+        frames.embed(7, around, false);
+        assert!(frames.has_posted(8) && !frames.has_posted(7));
+        frames.unembed(8);
+        assert!(!frames.has_posted(8));
         let page = EMBEDDER | 7;
         for form in [false, true] {
             let by = frames.initiator(page, form).unwrap();
@@ -650,7 +682,7 @@ mod tests {
             let security = embedding.document(&Url::parse("https://b.test/in").unwrap(), &[], None);
             // One in it is in the same sandbox.
             let inner = Embedding::new(&security, None).document(&Url::parse("https://b.test/deep").unwrap(), &[], None);
-            all.embed(frame, Embedder { judge: (*around).clone(), sandbox: words, fullscreen: Lets::default() });
+            all.embed(frame, Embedder { judge: (*around).clone(), sandbox: words, fullscreen: Lets::default() }, false);
             numbers.push([security, inner].map(|security| all.add(Some(frame), Judge { security, client: around.client.clone() }).unwrap()));
         }
         let (boxed, free) = (numbers[0], numbers[1]);
@@ -668,7 +700,7 @@ mod tests {
         let all = documents("https://b.test/", &[]);
         let judge = || (*all.first()).clone();
         let [one, two] = [1, 2].map(|room| {
-            all.embed(room, Embedder { judge: judge(), sandbox: Vec::new(), fullscreen: Lets::default() });
+            all.embed(room, Embedder { judge: judge(), sandbox: Vec::new(), fullscreen: Lets::default() }, false);
             all.add(Some(room), judge()).unwrap()
         });
         let own = all.add(None, judge()).unwrap();

@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use lean_ipc::still::{Down, Up};
 use lean_net::WsBudget;
-use lean_shell::far::{Attendant, Caster, Decoders, Keeper, Share, Speakers, Taken, MAX_SPEAKERS};
+use lean_shell::far::{Attendant, Caster, Decoders, Heard, Keeper, Share, Speakers, Taken, MAX_SPEAKERS};
 use lean_shell::security::Documents;
 use lean_shell::TabStorage;
 
@@ -101,6 +101,11 @@ impl Help {
         let caster = Caster::new(documents.clone(), tell.clone());
         let attendant = Attendant::new(documents.clone(), tell.clone());
         Help { documents, sockets, decoders: Decoders::new(tell.clone()), speakers: Speakers::new(common.speakers, tell), keeper, caster, attendant, flows, uploads }
+    }
+
+    /// When the page was heard last.
+    pub fn heard(&self) -> Heard {
+        self.speakers.heard()
     }
 
     /// Does what is for here; anything else is returned. After an error the page

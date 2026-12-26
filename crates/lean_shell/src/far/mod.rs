@@ -33,7 +33,7 @@ pub use attendant::Attendant;
 pub use caster::Caster;
 pub use keeper::Keeper;
 pub use share::{Share, Taken};
-pub use speakers::{Speakers, MAX_SPEAKERS};
+pub use speakers::{Heard, Speakers, MAX_SPEAKERS};
 pub use crate::frames::host::{far_pages, FarNews, FarPage, FarPicture};
 
 use crate::session::Command;

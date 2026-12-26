@@ -288,6 +288,8 @@ struct Frame {
     keys: VecDeque<(Key, Mods)>,
     copies: bool,
     pressed: Option<Instant>,
+    /// The user has pressed or typed something in it since it is there.
+    touched: bool,
     /// The secondary button has gone down in it, and it has not said what is there.
     menu: Option<Instant>,
     hover: Option<Update>,
@@ -575,6 +577,7 @@ impl Far {
             keys: VecDeque::new(),
             copies: false,
             pressed: None,
+            touched: false,
             menu: None,
             hover: None,
         };
@@ -762,9 +765,9 @@ impl Far {
         let (Some(landed), Some(window), Some(me), Some(port)) = (frame.landed.take(), frame.size, frame.me, site.port.clone()) else {
             return Err("a frame that is not ready".into());
         };
-        let Landed { judge, whole, body, sandbox, referrer } = landed;
+        let Landed { judge, whole, body, sandbox, referrer, posted } = landed;
         let document = site.documents.add(Some(room), judge).ok_or("too many documents")?;
-        site.documents.embed(room, frame.around.clone());
+        site.documents.embed(room, frame.around.clone(), posted);
         (frame.room, frame.document, frame.open) = (room, document, true);
         let carried = frame.carried.take();
         let opened = Opened {

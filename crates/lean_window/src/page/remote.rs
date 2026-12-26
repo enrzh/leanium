@@ -86,7 +86,7 @@ use lean_ipc::still::{Down, Laid, Open, Up, Window, BUILD, MAX_DATA, PADS};
 use lean_ipc::{Port, Receiver, SendError};
 use lean_paint::{FontContext, ImageStore, Sampling};
 
-use lean_shell::far::{Share, Taken};
+use lean_shell::far::{Heard, Share, Taken};
 use lean_shell::session::{Key, Login, LoginField};
 use lean_shell::security::{Documents, Judge, StreamPart, Upload, WantsPermission};
 use lean_shell::session::Mods;
@@ -275,6 +275,8 @@ struct Process {
     arriving: Arc<coming::Way>,
     /// Of the page and all its frames.
     common: Common,
+    /// When it was heard last.
+    heard: Heard,
     /// What the page has asked the user for.
     desk: desk::Desk,
 }
@@ -291,6 +293,7 @@ impl Process {
         let theirs = mailbox.clone();
         let (tells, flows, uploads) = (port.clone(), Arc::new(Flows::default()), Arc::new(Uploads::default()));
         let help = Help::new(documents.clone(), common.clone(), flows.clone(), uploads.clone(), move |about, message| send(&tells, about, message).is_ok());
+        let heard = help.heard();
         let thread = std::thread::Builder::new().name("page-ipc".into()).stack_size(512 << 10);
         // What it starts works for this page.
         thread.spawn(lean_sys::same_job(move || read(from, to, theirs, help))).map_err(told)?;
@@ -313,6 +316,7 @@ impl Process {
             uploads,
             arriving: Arc::default(),
             common,
+            heard,
             desk: desk::Desk::default(),
         })
     }

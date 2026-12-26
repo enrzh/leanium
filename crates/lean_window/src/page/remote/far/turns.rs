@@ -7,7 +7,10 @@
 //! whose frames are farthest from the view has to go. If all of this page are in view, tabs in
 //! the background are asked for one. What a frame has shown is known by its address, and is
 //! fetched again as soon as it comes near, like an entry of its history. What script had there
-//! is lost, and so is what was typed.
+//! is lost. So a process stays if the user has pressed or typed something in one of its
+//! frames, if it plays something that can be heard, or if a document is the answer to a form
+//! with a body; the same for what is in these frames. All of that the browser has seen itself.
+//! If no process can go the frame waits, also in view.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::Weak;
@@ -31,9 +34,7 @@ pub(super) fn note(mailbox: &Arc<Mailbox>) {
 }
 
 fn ask_others(own: &Arc<Mailbox>) {
-    if WANTED.swap(true, Ordering::AcqRel) {
-        return;
-    }
+    WANTED.store(true, Ordering::Release);
     let pages: Vec<_> = PAGES.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
     pages.iter().filter(|page| !Arc::ptr_eq(page, own)).for_each(|page| ring(page));
 }
@@ -109,7 +110,7 @@ impl Far {
                 continue;
             }
             let Some(frame) = self.frames.get_mut(&number) else { continue };
-            if is_claimed && !is_seen {
+            if is_claimed && !is_seen && frame.landed.as_ref().is_some_and(|l| !l.posted) {
                 // Its server does not wait that long. The address is kept.
                 (frame.landed, frame.carried) = (None, None);
             }
@@ -145,20 +146,34 @@ impl Far {
 
     /// A page in view needs a process, and this one is in the background.
     fn give_one_away(&mut self) {
-        if self.sites.is_empty() || self.frames.values().any(|f| f.visible) || !WANTED.swap(false, Ordering::AcqRel) {
+        if self.sites.is_empty() || self.frames.values().any(|f| f.visible) || !WANTED.load(Ordering::Acquire) {
             return;
         }
         if let Some(site) = self.farthest(|f| !f.shown).or_else(|| self.farthest(|f| !f.visible)) {
-            self.put_away(site);
+            // Unless another page was faster.
+            if WANTED.swap(false, Ordering::AcqRel) {
+                self.put_away(site);
+            }
         }
     }
 
-    /// The process that is farthest from the view, of those of whose frames all `may` go.
+    /// Whether something in a frame, or in one in it, would be lost with the process.
+    fn is_needed(&self, number: u32) -> bool {
+        let now = Instant::now();
+        self.frames.iter().filter(|(n, _)| self.is_within(**n, number)).any(|(_, f)| {
+            let site = self.site(f.site);
+            let posted = site.is_some_and(|s| f.open && s.documents.has_posted(f.room)) || f.landed.as_ref().is_some_and(|l| l.posted);
+            f.touched || posted || site.and_then(|s| s.process.as_ref()).is_some_and(|p| p.heard.is_recent(now))
+        })
+    }
+
+    /// The process that is farthest from the view, of those of whose frames all `may` go and
+    /// none is needed.
     fn farthest(&self, may: impl Fn(&Frame) -> bool) -> Option<u32> {
         let far = |site: &Site| {
             let own = || self.frames.iter().filter(|(_, f)| f.site == Some(site.number));
             let gap = own().map(|(n, _)| self.gap(*n)).fold(f32::INFINITY, f32::min);
-            own().all(|(_, f)| may(f)).then_some((gap, site.number))
+            own().all(|(n, f)| may(f) && !self.is_needed(*n)).then_some((gap, site.number))
         };
         self.sites.iter().filter_map(far).max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, number)| number)
     }

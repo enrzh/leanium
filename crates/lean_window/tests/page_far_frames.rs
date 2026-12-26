@@ -1248,3 +1248,56 @@ fn a_frame_that_the_user_looks_at_does_not_wait() {
     // That of the page, one that may be ready for the next, and those that are ending.
     t.until("no more processes than that", |_| processes() <= 14);
 }
+
+const NEEDED: Pages = &[
+    ("/", "", "<title>-</title><body><form id=form method=post target=posted></form><script>
+        const at = (n) => `http://s${n}.localhost:${location.port}`;
+        for (let n = 0; n < 14; n++) {
+            const f = document.createElement('iframe');
+            f.setAttribute('style', `position:absolute;left:0;top:${n * 2000}px;width:300px;height:200px`);
+            if (n === 1) f.name = 'posted'; else f.src = at(n) + '/red' + (n ? '' : '0');
+            document.body.append(f);
+        }
+        form.action = at(1) + '/post';
+        form.submit()</script>"),
+    ("/red0", "", "<body style='background:#f00'><script>onmousedown = () => document.body.style.background = '#0f0'</script>"),
+    ("/red", "", "<body style='background:#f00'><script>onmousedown = () => document.body.style.background = '#0f0'</script>"),
+    ("/post", "", "<body style='background:#ff0'>"),
+];
+
+#[test]
+fn a_frame_that_is_needed_keeps_its_process() {
+    let mut t = Bench::open(NEEDED);
+    let times = |t: &Bench, path: &str| t.sent.lock().unwrap().iter().filter(|s| s.0 == path).count();
+    t.colored((250, 150), 0xff_0000);
+    t.click(100.0, 100.0);
+    t.colored((250, 150), 0x00_ff00);
+    t.eval("scrollTo(0, 2000); 0");
+    t.colored((250, 150), 0xff_ff00);
+    // All others come and go meanwhile.
+    for n in (2..14).chain(2..14) {
+        t.eval(&format!("scrollTo(0, {}); 0", n * 2000));
+        t.colored((250, 150), 0xff_0000);
+    }
+    assert!(times(&t, "/red") > 12);
+    t.eval("scrollTo(0, 0); 0");
+    t.colored((250, 150), 0x00_ff00);
+    t.eval("scrollTo(0, 2000); 0");
+    t.colored((250, 150), 0xff_ff00);
+    assert_eq!((times(&t, "/red0"), times(&t, "/post")), (1, 1));
+    // With one more pressed in each of ten others nobody can go: the next one waits.
+    for n in 2..12 {
+        t.eval(&format!("scrollTo(0, {}); 0", n * 2000));
+        t.colored((250, 150), 0xff_0000);
+        t.click(100.0, 100.0);
+        t.colored((250, 150), 0x00_ff00);
+    }
+    t.eval("scrollTo(0, 24000); 0");
+    t.steps();
+    std::thread::sleep(Duration::from_secs(1));
+    t.steps();
+    t.colored((250, 150), 0xff_ffff);
+    // Until one is taken away.
+    t.eval("document.querySelector('iframe').remove(); 0");
+    t.colored((250, 150), 0xff_0000);
+}
