@@ -41,6 +41,8 @@ const MAX_HEAD: usize = 4 << 20;
 /// How often something is tried, and how many pieces in a row may be missing.
 const TRIES: u32 = 3;
 const MAX_SKIPPED: u32 = 5;
+/// And how many in a row may bring nothing that plays later than what is there.
+const MAX_IDLE: u32 = 20;
 /// The clock of a piece may be this far from what the list says.
 const FAR: i64 = 10 * SECOND;
 /// Bits in a second that are taken for granted at first, the share of the speed
@@ -224,6 +226,8 @@ struct Track {
     /// Failures in a row, and pieces that were left out.
     tries: u32,
     skipped: u32,
+    /// Pieces in a row that have brought it no further.
+    idle: u32,
 }
 
 impl Track {
@@ -236,7 +240,7 @@ impl Track {
         let all = &self.list.pieces;
         let found = all.iter().find(|p| p.end() > at).or(all.last());
         (self.next, self.end) = found.map_or((self.next, at), |p| (p.number, p.start));
-        (self.fresh, self.tries, self.skipped) = (true, 0, 0);
+        (self.fresh, self.tries, self.skipped, self.idle) = (true, 0, 0, 0);
     }
 
     fn is_over(&self) -> bool {
@@ -785,7 +789,13 @@ impl Work {
             Event::Init(..) => None,
         });
         let track = &mut self.tracks[index];
-        track.end = ends.max().unwrap_or(expected.saturating_add(piece.long));
+        let end = ends.max().unwrap_or(expected.saturating_add(piece.long));
+        // Else all pieces that there are would be fetched, one after the other, also at rest.
+        track.idle = if end > track.end { 0 } else { track.idle + 1 };
+        if track.idle > MAX_IDLE {
+            return Err(DAMAGED);
+        }
+        track.end = end;
         track.next = track.next.saturating_add(1);
         (track.fresh, track.tries, track.skipped) = (false, 0, 0);
         self.pending.push(Waiting { events, offset, held });
@@ -862,6 +872,7 @@ fn track(list: Pieces, url: String, tones: Tones) -> Track {
         grows: true,
         tries: 0,
         skipped: 0,
+        idle: 0,
     }
 }
 
@@ -994,6 +1005,16 @@ mod tests {
         assert_eq!(bad("#EXTM3U\n#EXTINF:2,\ngone.ts\n#EXT-X-ENDLIST\n"), MediaFailure::Network);
         let locked = "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://x\"\n#EXTINF:2,\npiece.ts\n#EXT-X-ENDLIST\n";
         assert_eq!(bad(locked), MediaFailure::NotSupported);
+    }
+
+    /// Pieces that take no time never get anywhere.
+    #[test]
+    fn pieces_without_length() {
+        let list = format!("#EXTM3U\n{}#EXT-X-ENDLIST\n", "#EXTINF:0,\npiece.ts\n".repeat(1000));
+        let (mut feeder, stock, asked, _) = open("x.m3u8", vec![("x.m3u8", list)], true);
+        assert_eq!(until(&mut feeder, &stock, 0, ALL, &|_, _| false).unwrap_err(), DAMAGED);
+        let loaded = asked.lock().unwrap().iter().filter(|n| *n == "piece.ts").count();
+        assert!((20..30).contains(&loaded), "{loaded}");
     }
 
     /// Sound that begins only after a long gap: what waits for it has an end.
