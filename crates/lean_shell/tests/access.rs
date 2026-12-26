@@ -316,6 +316,22 @@ fn a_word_is_where_it_is_seen() {
     });
 }
 
+/// Also in a field that is scrolled, where words that are not seen have no mark.
+#[test]
+fn a_word_is_where_it_is_seen_in_a_long_text() {
+    let page = "<style>*{font:20px Helvetica;margin:0;border:0;padding:0}</style><input id=i style='display:block;width:100px;height:30px'><span id=m></span>";
+    with(page, |p| {
+        p.send(Command::Spell(true));
+        p.click((10.0, 10.0));
+        p.typed("first and second and then wrod");
+        let words = p.words();
+        let long = p.eval("m.textContent = 'wrod'; m.getBoundingClientRect().width").parse::<f32>().unwrap();
+        let area = words.words.last().unwrap().areas[0];
+        assert!((area[0] + area[2] - 100.0).abs() < 1.5 && (area[2] - long).abs() < 1.5, "{area:?}, want {long}");
+        assert!(words.words.len() < 6 && words.words.iter().all(|w| w.areas[0][0] >= 0.0), "{words:?}");
+    });
+}
+
 #[test]
 fn another_word_goes_where_the_caret_is() {
     with("<input id=i value='a wrod b' style='display:block;width:300px;height:30px'>", |p| {

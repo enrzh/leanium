@@ -371,6 +371,17 @@ impl<'a> Painter<'a> {
         self.list.push_clip_rounded_rect(area, round);
     }
 
+    /// Cuts off what is outside of an area.
+    fn clip_to(&mut self, area: Rect) {
+        if let Some(p) = &mut self.probe {
+            return p.enter(area);
+        }
+        if let Some(a) = &mut self.apart {
+            a.enter(area, true);
+        }
+        self.list.push_clip_rect(area);
+    }
+
     /// The area that such a box shows, and how far that is inside of its
     /// border box `r` on each side.
     #[cold]
@@ -1384,7 +1395,15 @@ impl<'a> Painter<'a> {
                 if b.first != NONE {
                     let k = *self.t.b(b.first);
                     self.clip(id, self.rect(id, x, y));
-                    self.content(b.first, x + k.x, y + k.y);
+                    // Long text does not run into the padding, where icons may be.
+                    let cut = self.r.field_cut(id, x, y);
+                    if let Some(area) = cut {
+                        self.clip_to(area);
+                    }
+                    self.content(b.first, x + k.x - self.scrolled(id).x, y + k.y);
+                    if cut.is_some() {
+                        self.unclip();
+                    }
                     self.unclip();
                 }
                 return;

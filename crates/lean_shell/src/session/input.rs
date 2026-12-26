@@ -31,6 +31,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 mod access;
+mod caret;
 mod spelling;
 mod logins;
 pub use logins::{Login, LoginField};
@@ -143,6 +144,8 @@ pub(super) struct Input {
     /// It is where the user has led it, by a click of his own or Tab.
     led: bool,
     pub edit: Option<Edit>,
+    /// The caret has moved, and the field is to be scrolled to it.
+    seeks_caret: bool,
     /// The focus came by keyboard.
     ring: bool,
     /// The next focus change comes from the keyboard.
@@ -571,7 +574,7 @@ impl PageSession<'_> {
                 match self.input.clicks {
                     1 => self.input.selecting = true,
                     2 => self.edit_caret(TextEdit::select_word),
-                    _ if whole => self.edit_caret(TextEdit::select_all),
+                    _ if whole => self.select_field(),
                     _ => {}
                 }
             }
@@ -1234,6 +1237,7 @@ impl PageSession<'_> {
         if old != to {
             self.input.composing = None;
             self.focus_left(old);
+            self.rewind_field();
         }
         let kind = to.and_then(|n| self.engine.doc(|d| forms::text_kind(d, n)));
         self.input.ring = to.is_some() && self.input.by_key;
@@ -1248,6 +1252,8 @@ impl PageSession<'_> {
             }
             Edit { node, kind, text, reported: value }
         });
+        // A press puts the caret elsewhere before that is done.
+        self.input.seeks_caret = !self.input.by_key;
         if self.input.popup.is_some() && self.input.popup != to {
             self.input.popup = None;
             self.updates.push(Update::Popup(None));
@@ -1567,6 +1573,8 @@ impl PageSession<'_> {
         let Some(e) = &mut self.input.edit else { return };
         f(&mut e.text);
         self.tell_caret();
+        self.input.seeks_caret = true;
+        self.seek_caret();
     }
 
     fn tell_caret(&mut self) {
@@ -1583,6 +1591,9 @@ impl PageSession<'_> {
         if let Some(e) = &mut self.input.edit {
             let (start, end) = (from_utf16(e.text.text(), start), from_utf16(e.text.text(), end));
             e.text.select(start, end);
+            // Who selects all of it does not look for the end.
+            self.input.seeks_caret = e.text.selection() != (0..e.text.text().len()) || e.text.text().is_empty();
+            self.seek_caret();
         }
     }
 
@@ -1624,6 +1635,7 @@ impl PageSession<'_> {
         }
         self.login_typed(node, kind_of);
         self.tell_caret();
+        self.input.seeks_caret = true;
         self.fire(node, "input", fields());
         self.sync_edit();
         self.judge_again(node);
@@ -1689,7 +1701,7 @@ impl PageSession<'_> {
             Key::Text(t) if mods.primary() => {
                 let copied = if password { String::new() } else { e.text.selected().to_owned() };
                 match t.to_lowercase().as_str() {
-                    "a" => self.edit_caret(TextEdit::select_all),
+                    "a" => self.select_field(),
                     "c" => {
                         if self.clipboard_event(node, "copy", None) {
                             self.updates.push(Update::Clipboard(copied));
@@ -1849,6 +1861,7 @@ impl PageSession<'_> {
 
     fn marks(&mut self) -> Overlay {
         self.sync_edit();
+        self.seek_caret();
         let mut out = Overlay::default();
         out.selection = self.selection_marks();
         let Some(focus) = self.input.focus.filter(|_| out.selection.is_empty()) else { return out };
@@ -1881,7 +1894,9 @@ impl PageSession<'_> {
         }
         if sel.is_empty() {
             let s = stops[count(e.text.caret()).min(stops.len() - 1)];
-            if s.top < content.bottom() {
+            // Script can scroll a field away from the caret.
+            let shown = s.x > content.x - 1.5 && s.x < content.right() + 1.5;
+            if s.top < content.bottom() && (shown || e.kind == TextKind::Area) {
                 out.caret = Some(Rect::new(within(s.x), s.top, 1.0, s.height));
             }
             return out;
@@ -1954,6 +1969,8 @@ impl PageSession<'_> {
     fn place_caret(&mut self, point: (f32, f32), extend: bool) {
         self.sync_edit();
         let Some(node) = self.input.edit.as_ref().map(|e| e.node) else { return };
+        // The point is for the text as it was seen, not as a refresh would scroll it.
+        self.input.seeks_caret = false;
         if self.is_dirty() {
             self.refresh();
         }

@@ -282,6 +282,82 @@ fn what_is_typed_goes_where_the_caret_is_seen() {
     });
 }
 
+/// A field for one line shows the part of a long text where the caret is.
+#[test]
+fn a_long_text_is_scrolled_to_the_caret() {
+    let page = "<style>#i,#m{font:20px Helvetica;position:absolute;left:0}#i{top:0;width:100px;height:24px;padding:0 10px;border:0}
+        #m{top:300px;white-space:pre}</style><input id=i><input id=other style='position:absolute;top:100px'><span id=m></span>
+        <script>let scrolls = 0; i.onscroll = () => scrolls++; i.focus()</script>";
+    with(page, |p| {
+        let number = |p: &mut Page, js: &str| p.eval(js).parse::<f32>().unwrap();
+        let caret = |p: &mut Page| p.s.overlay().caret.map(|c| c.x);
+        let text = "abc def ghi jkl mno pqr stu vwx";
+        let long = number(p, &format!("m.textContent = '{text}'; m.getBoundingClientRect().width"));
+        p.type_text(text);
+        assert!((number(p, "i.scrollLeft") - (long - 100.0)).abs() < 1.5);
+        assert!((number(p, "i.scrollWidth") - (long + 20.0)).abs() < 2.0);
+        assert!((caret(p).unwrap() - 110.0).abs() < 1.5);
+        assert_eq!(p.eval("scrolls > 0"), "true");
+        // Within what is seen, the caret moves alone.
+        let end = number(p, "i.scrollLeft");
+        p.key(Key::Left);
+        assert_eq!(number(p, "i.scrollLeft"), end);
+        assert!(caret(p).unwrap() < 109.0);
+        // A click goes to the letter that is seen there.
+        p.click(12.0, 10.0);
+        let at = number(p, "i.selectionStart");
+        assert!(at > 10.0 && at < 31.0, "{at}");
+        p.key(Key::Home);
+        assert_eq!(number(p, "i.scrollLeft"), 0.0);
+        assert!((caret(p).unwrap() - 10.0).abs() < 1.5);
+        p.key(Key::End);
+        assert!((number(p, "i.scrollLeft") - end).abs() < 0.1);
+        // What is selected ends where the field does.
+        p.key_with(Key::Home, Mods { shift: true, ..Mods::default() });
+        assert_eq!(number(p, "i.scrollLeft"), 0.0);
+        let marks = p.s.overlay().selection;
+        assert!(marks.iter().all(|r| r.x >= 8.0 && r.right() <= 110.5) && !marks.is_empty(), "{marks:?}");
+        // Script scrolls it, not further than the text goes, and away from the caret.
+        assert!((number(p, "i.scrollLeft = 9999; i.scrollLeft") - end).abs() < 1.0);
+        p.eval("i.setSelectionRange(0, 0)");
+        assert_eq!(number(p, "i.scrollLeft"), 0.0);
+        p.eval("i.scrollLeft = 60");
+        assert_eq!(caret(p), None);
+        p.eval("i.setSelectionRange(20, 20)");
+        let x = caret(p).unwrap();
+        assert!((9.0..=111.5).contains(&x), "{x}");
+        // Less text needs no place, and without the focus the start is seen.
+        p.key(Key::End);
+        p.eval("i.value = 'ab'");
+        assert_eq!(number(p, "i.scrollLeft"), 0.0);
+        p.eval(&format!("i.value = '{text}'; i.setSelectionRange(31, 31)"));
+        assert!(number(p, "i.scrollLeft") > 10.0);
+        p.click_on("#other");
+        assert_eq!(number(p, "i.scrollLeft"), 0.0);
+    });
+}
+
+#[test]
+fn selecting_beyond_the_edge_scrolls_a_field() {
+    let page = "<input id=i style='font:20px Helvetica;position:absolute;left:0;top:0;width:100px;height:24px;padding:0;border:0'
+        value='abc def ghi jkl mno pqr stu vwx'><script>0</script>";
+    with(page, |p| {
+        p.mouse(MouseKind::Move, 1.0, 10.0);
+        p.mouse(MouseKind::Down(0), 1.0, 10.0);
+        assert_eq!(p.eval("i.scrollLeft"), "0");
+        for x in 0..12 {
+            p.mouse(MouseKind::Move, 150.0 + x as f32, 10.0);
+        }
+        p.mouse(MouseKind::Up(0), 162.0, 10.0);
+        assert_eq!(p.eval("i.selectionStart + ' ' + i.selectionEnd"), "0 31");
+        assert!(p.eval("i.scrollLeft").parse::<f32>().unwrap() > 100.0);
+        // All of it, chosen at once, leaves the text where it is.
+        p.key(Key::Home);
+        p.key_with(Key::Text("a".into()), Mods { meta: cfg!(target_os = "macos"), ctrl: !cfg!(target_os = "macos"), ..Mods::default() });
+        assert_eq!(p.eval("i.selectionEnd + ' ' + i.scrollLeft"), "31 0");
+    });
+}
+
 #[test]
 fn the_caret_has_a_colour_of_its_own() {
     let html = "<style>input{color:rgb(1,2,3)}</style><input id=a><input id=b style='caret-color:rgba(255,0,0,.5)'>

@@ -2910,6 +2910,7 @@ impl<'a> PageSession<'a> {
         self.meet_fragment();
         self.meet_passage();
         let new = !self.is_held(Instant::now()) && self.refresh_now();
+        let new = self.seek_caret() || new;
         self.view.borrow_mut().end_frame();
         new
     }
