@@ -248,6 +248,32 @@ fn caches_keep_responses() {
     assert_eq!(out, "two,200,z,2,,200,,v1,false,0,true,false,TypeError,true,false,");
 }
 
+/// A page that has put getters where promises are asked gets none from inside, nor what is
+/// in the hidden database.
+#[test]
+fn caches_give_a_page_nothing_from_inside() {
+    let (mut js, _) = page("");
+    let setup = "var c, asked = 0, inner = 0;
+        const Native = Promise, kept = Object.getOwnPropertyDescriptor(Native.prototype, 'constructor');
+        const watch = () => {
+            Object.defineProperty(Native.prototype, 'constructor', { get() { asked++; return Native }, configurable: true });
+            Object.defineProperty(Object.prototype, 'then', {
+                get() { if (Object.hasOwn(this, 'veil') || this instanceof IDBDatabase || this instanceof IDBTransaction) inner++; },
+                set(value) { Object.defineProperty(this, 'then', { value, writable: true, enumerable: true, configurable: true }) },
+                configurable: true,
+            });
+        };
+        const end = () => { Object.defineProperty(Native.prototype, 'constructor', kept); delete Object.prototype.then };
+        watch(); Promise.reject(0).then(() => {}, () => {}); ({ veil: 1 }).then; out.push(asked > 0, inner); asked = inner = 0; caches.has('v1')";
+    assert_eq!(after(&mut js, setup), "true,1");
+    let made = "end(); out.push(asked, inner); caches.open('v1').then((made) => { c = made; asked = inner = 0; watch(); c.put('/a', new Response(null)); c.put('/b', new Response(null)) })";
+    assert_eq!(after(&mut js, made), "0,0");
+    after(&mut js, "caches.match('/a'); c.match('/a'); c.matchAll(); c.keys(); caches.keys(); caches.open('v2'); 0");
+    after(&mut js, "c.delete('/a'); 0");
+    let rest = "end(); out.push(asked, inner); c.keys().then((all) => { out.push(all.length); return caches.delete('v1') }).then((is) => out.push(is))";
+    assert_eq!(after(&mut js, rest), "0,0,1,true");
+}
+
 #[test]
 fn view_transitions_only_change() {
     let (mut js, _) = page("<p id=p>");

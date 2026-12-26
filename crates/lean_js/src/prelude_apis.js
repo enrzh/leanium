@@ -617,17 +617,50 @@
 
   // They are a database of the origin, which `indexedDB.databases` leaves out.
   internals.cacheName = '\0caches';
+  const { next: goOn, throw: goWrong } = getPrototypeOf(function* () {}).prototype;
   const cacheParts = () => {
-    const asked = (r) => new Promise((resolve, reject) => {
-      r.onsuccess = () => resolve(r.result);
-      r.onerror = () => reject(r.error);
-    });
-    const finished = (tx) => new Promise((resolve, reject) => {
-      tx.oncomplete = () => resolve();
-      tx.onabort = () => reject(tx.error);
-    });
-    let opened = null;
-    const base = () => opened ??= whenSettled((async () => {
+    // Work that waits is a generator, and it yields functions that are given what to do then,
+    // or promises. `await` would ask a promise for its constructor, and what comes out of one
+    // is asked for `then`: a page could have put a getter there and get what is inside. So
+    // only what is for the page is ever in a promise.
+    const run = (work) => (done, failed) => {
+      const step = (how, value) => {
+        let at;
+        try {
+          at = apply(how, work, [value]);
+        } catch (e) {
+          return failed(e);
+        }
+        if (at.done) return done(at.value);
+        const good = (v) => step(goOn, v), bad = (e) => step(goWrong, e);
+        try {
+          if (typeof at.value === 'function') at.value(good, bad);
+          else whenSettled(Promise.resolve(at.value), good, bad);
+        } catch (e) {
+          bad(e);
+        }
+      };
+      step(goOn);
+    };
+    const flow = (f) => (...args) => run(apply(f, undefined, args));
+    const promised = (f, self) => new Promise((resolve, reject) => { run(f(self))(resolve, reject); });
+    // Only heard if it is waited for at once.
+    const asked = (r) => (done, failed) => {
+      r.onsuccess = () => done(r.result);
+      r.onerror = () => failed(r.error);
+    };
+    // This also later.
+    const finished = (tx) => {
+      let end, tell;
+      const ends = (how) => { end = how; tell?.(); };
+      tx.oncomplete = () => ends({ good: true });
+      tx.onabort = () => ends({ good: false, why: tx.error });
+      return (done, failed) => {
+        tell = () => { if (end.good) done(); else failed(end.why); };
+        if (end) tell();
+      };
+    };
+    const open = flow(function* () {
       const r = the('indexedDB').open(internals.cacheName, 2);
       r.onupgradeneeded = (e) => {
         const db = r.result;
@@ -637,17 +670,29 @@
         }
         r.transaction.objectStore('items').createIndex('veil', 'veil');
       };
-      const db = await asked(r);
-      db.onversionchange = () => {
-        db.close();
-        opened = null;
-      };
-      return db;
-    })(), undefined, (e) => {
-      opened = null;
-      throw e;
+      return yield asked(r);
     });
-    const begin = async (names, mode) => (await base()).transaction(names, mode);
+    // The database, and those that wait for it.
+    let opened = null, waiting = null;
+    const base = (done, failed) => {
+      if (opened !== null) return done(opened);
+      if (waiting !== null) return void listPush(waiting, { done, failed });
+      waiting = [{ done, failed }];
+      const theirs = () => {
+        const all = waiting;
+        waiting = null;
+        return each(all);
+      };
+      open()((db) => {
+        opened = db;
+        db.onversionchange = () => {
+          db.close();
+          opened = null;
+        };
+        for (const one of theirs()) one.done(db);
+      }, (e) => { for (const one of theirs()) one.failed(e); });
+    };
+    const begin = flow(function* (names, mode) { return (yield base).transaction(names, mode); });
     const range = () => the('IDBKeyRange');
     // `isRequest` comes with the class, which is made when it is first asked for.
     const requestOf = (r) => {
@@ -659,13 +704,14 @@
       return at < 0 ? url : url.slice(0, at);
     };
     // Entries of a cache in order, as `[key, item]`; `request` may be undefined.
-    const find = async (items, cache, request, options) => {
+    const find = flow(function* (items, cache, request, options) {
       const url = request && beforeHash(request.url);
       if (request && request.method !== 'GET' && !options?.ignoreMethod) return [];
       const search = !!options?.ignoreSearch;
       const only = url === undefined || search ? range().bound([cache], [cache, []]) : range().only([cache, url]);
       const index = items.index('at');
-      const { 0: keys, 1: all } = await Promise.all([asked(index.getAllKeys(only)), asked(index.getAll(only))]);
+      const keys = yield asked(index.getAllKeys(only));
+      const all = yield asked(index.getAll(only));
       const found = listSort(listMap(keys, (key, i) => [key, all[i]]), (a, b) => a[0] - b[0]);
       if (url === undefined) return found;
       const plain = withoutQuery(url);
@@ -677,7 +723,7 @@
           return name === '' || new Headers(item.asked).get(name) === request.headers.get(name);
         });
       });
-    };
+    });
     const responseOf = (item) => internals.received(item.status, item.from, new Headers(item.headers), item.body, item.type,
       item.redirected, item.statusText, item.veil);
     let idOf;
@@ -685,46 +731,58 @@
       #id;
       constructor(key, id) { guard(key); this.#id = id; }
       static { idOf = (c) => c.#id; }
-      async match(request, options) {
-        const items = (await begin('items')).objectStore('items');
-        const { 0: first } = await find(items, this.#id, requestOf(request), options);
-        return first && responseOf(first[1]);
+      match(request, options) {
+        return promised(function* (self) {
+          const items = (yield begin('items')).objectStore('items');
+          const { 0: first } = yield find(items, idOf(self), requestOf(request), options);
+          return first && responseOf(first[1]);
+        }, this);
       }
-      async matchAll(request, options) {
-        const items = (await begin('items')).objectStore('items');
-        const all = await find(items, this.#id, request === undefined ? undefined : requestOf(request), options);
-        return listMap(all, ({ 1: item }) => responseOf(item));
+      matchAll(request, options) {
+        return promised(function* (self) {
+          const items = (yield begin('items')).objectStore('items');
+          const all = yield find(items, idOf(self), request === undefined ? undefined : requestOf(request), options);
+          return listMap(all, ({ 1: item }) => responseOf(item));
+        }, this);
       }
-      async add(request) { return this.addAll([request]); }
-      async addAll(requests) {
-        const all = Array.from(requests, requestOf);
-        for (const r of each(all)) if (r.method !== 'GET' || !/^https?:/.test(r.url)) throw new TypeError('only http requests with GET can be added');
-        const responses = await Promise.all(listMap(all, (r) => fetch(r.clone())));
-        for (const r of each(responses)) if (!r.ok) throw new TypeError('a request has failed');
-        await store(this.#id, listMap(all, (r, i) => itemOf(r, responses[i])));
+      add(request) { return promised(addAll, { self: this, requests: [request] }); }
+      addAll(requests) { return promised(addAll, { self: this, requests }); }
+      put(request, response) {
+        return promised(function* (self) {
+          request = requestOf(request);
+          if (!isA('Response', response)) throw new TypeError('the value is not a Response');
+          yield store(idOf(self), [itemOf(request, response)]);
+        }, this);
       }
-      async put(request, response) {
-        request = requestOf(request);
-        if (!isA('Response', response)) throw new TypeError('the value is not a Response');
-        await store(this.#id, [itemOf(request, response)]);
+      delete(request, options) {
+        return promised(function* (self) {
+          const tx = yield begin('items', 'readwrite');
+          const items = tx.objectStore('items');
+          const done = finished(tx);
+          const all = yield find(items, idOf(self), requestOf(request), options);
+          for (const { 0: key } of each(all)) items.delete(key);
+          yield done;
+          unveil(listMap(all, ({ 1: item }) => item));
+          return all.length > 0;
+        }, this);
       }
-      async delete(request, options) {
-        const tx = await begin('items', 'readwrite');
-        const items = tx.objectStore('items');
-        const done = finished(tx);
-        const all = await find(items, this.#id, requestOf(request), options);
-        for (const { 0: key } of each(all)) items.delete(key);
-        await done;
-        unveil(listMap(all, ({ 1: item }) => item));
-        return all.length > 0;
-      }
-      async keys(request, options) {
-        const items = (await begin('items')).objectStore('items');
-        const all = await find(items, this.#id, request === undefined ? undefined : requestOf(request), options);
-        return listMap(all, ({ 1: item }) => new (the('Request'))(item.url, { method: item.method, headers: item.asked }));
+      keys(request, options) {
+        return promised(function* (self) {
+          const items = (yield begin('items')).objectStore('items');
+          const all = yield find(items, idOf(self), request === undefined ? undefined : requestOf(request), options);
+          return listMap(all, ({ 1: item }) => new (the('Request'))(item.url, { method: item.method, headers: item.asked }));
+        }, this);
       }
     }
-    const itemOf = async (request, response) => {
+    const addAll = function* ({ self, requests }) {
+      const id = idOf(self);
+      const all = Array.from(requests, requestOf);
+      for (const r of each(all)) if (r.method !== 'GET' || !/^https?:/.test(r.url)) throw new TypeError('only http requests with GET can be added');
+      const responses = yield Promise.all(listMap(all, (r) => fetch(r.clone())));
+      for (const r of each(responses)) if (!r.ok) throw new TypeError('a request has failed');
+      yield store(id, listMap(all, (r, i) => itemOf(r, responses[i])));
+    };
+    const itemOf = flow(function* (request, response) {
       if (request.method !== 'GET' || !/^https?:/.test(request.url)) throw new TypeError('only http requests with GET can be stored');
       if (response.status === 206) throw new TypeError('a part of a response cannot be stored');
       if (listSome((response.headers.get('vary') ?? '').split(','), (v) => v.trim() === '*')) throw new TypeError('the response varies with everything');
@@ -734,54 +792,63 @@
         status: response.status, statusText: response.statusText, headers: [...each(response.headers)], type: response.type,
         from: response.url, redirected: response.redirected,
         // Only a service worker can have the browser keep what nobody may read.
-        veil: response.type === 'opaque' ? await internals.keepVeil?.(internals.veilOf(response)) ?? '' : '',
-        body: response.body === null ? null : await response.bytes(),
+        veil: response.type === 'opaque' ? (yield internals.keepVeil?.(internals.veilOf(response))) ?? '' : '',
+        body: response.body === null ? null : yield response.bytes(),
       };
-    };
+    });
     // Has the browser forget the bodies of entries that are gone for good. What is
     // missed here goes when a worker starts after the next start of the browser.
     const unveil = (items) => {
       const names = listFilter(listMap(items, (item) => item.veil), (name) => name);
       if (names.length > 0 && services !== 0) rare(6).service('drop', 0, names, null);
     };
-    // The names of all that caches still have.
-    internals.veilNames = async () => {
-      const index = (await begin('items')).objectStore('items').index('veil');
-      return new Promise((resolve, reject) => {
+    // Gives the names of all that caches still have to `done`.
+    internals.veilNames = flow(function* () {
+      const index = (yield begin('items')).objectStore('items').index('veil');
+      return yield (done, failed) => {
         const names = [];
         const r = index.openKeyCursor(range().lowerBound('', true));
-        r.onerror = () => reject(r.error);
-        r.onsuccess = () => {
-          const cursor = r.result;
-          if (cursor === null) return resolve(names);
+        asked(r)((cursor) => {
+          if (cursor === null) return done(names);
           listPush(names, cursor.key);
           cursor.continue();
-        };
-      });
+        }, failed);
+      };
+    });
+    // Has all of this done at once, and tells what has come of each.
+    const settled = (all) => (done) => {
+      const out = listMap(all, () => null);
+      let left = all.length;
+      if (left === 0) return done(out);
+      const ends = (i, how) => {
+        out[i] = how;
+        if (--left === 0) done(out);
+      };
+      for (let i = 0; i < all.length; i++) all[i]((value) => ends(i, { good: true, value }), (why) => ends(i, { good: false, why }));
     };
-    // Takes promises for the items. If not all of them can be stored, nothing
+    // Takes the items as they are made. If not all of them can be stored, nothing
     // changes, and what the browser has kept for them goes again.
-    const store = async (cache, made) => {
-      const results = await Promise.allSettled(made);
-      const list = listMap(listFilter(results, (r) => r.status === 'fulfilled'), (r) => r.value);
+    const store = flow(function* (cache, made) {
+      const results = yield settled(made);
+      const list = listMap(listFilter(results, (r) => r.good), (r) => r.value);
       try {
-        const bad = listFind(results, (r) => r.status === 'rejected');
-        if (bad) throw bad.reason;
-        await replace(cache, list);
+        const bad = listFind(results, (r) => !r.good);
+        if (bad) throw bad.why;
+        yield replace(cache, list);
       } catch (e) {
         unveil(list);
         throw e;
       }
-    };
-    const replace = async (cache, list) => {
-      const tx = await begin(['items', 'names'], 'readwrite');
+    });
+    const replace = flow(function* (cache, list) {
+      const tx = yield begin(['items', 'names'], 'readwrite');
       const items = tx.objectStore('items');
       const done = finished(tx);
       const gone = [];
       try {
         for (const item of each(list)) {
           const request = { url: item.url, method: 'GET', headers: new Headers(item.asked) };
-          for (const { 0: key, 1: old } of each(await find(items, cache, request))) {
+          for (const { 0: key, 1: old } of each(yield find(items, cache, request))) {
             items.delete(key);
             listPush(gone, old);
           }
@@ -789,51 +856,56 @@
         }
       } catch (e) {
         // Half of it is not to happen either.
-        whenSettled(done, undefined, () => {});
         try { tx.abort(); } catch { /* it has ended already */ }
         throw e;
       }
-      await done;
+      yield done;
       // Not before: without the new ones, the old ones are still there.
       unveil(gone);
-    };
+    });
     const idNamed = (tx, name) => asked(tx.objectStore('names').index('name').getKey(`${name}`));
     class CacheStorage {
       constructor(key) { guard(key); }
-      async open(name) {
-        const tx = await begin('names', 'readwrite');
-        const id = await idNamed(tx, name) ?? await asked(tx.objectStore('names').add(`${name}`));
-        return new Cache(only, id);
+      open(name) {
+        return promised(function* () {
+          const tx = yield begin('names', 'readwrite');
+          const id = (yield idNamed(tx, name)) ?? (yield asked(tx.objectStore('names').add(`${name}`)));
+          return new Cache(only, id);
+        });
       }
-      async has(name) { return await idNamed(await begin('names'), name) !== undefined; }
-      async delete(name) {
-        const tx = await begin(['names', 'items'], 'readwrite');
-        const done = finished(tx);
-        const id = await idNamed(tx, name);
-        const gone = [];
-        if (id !== undefined) {
-          tx.objectStore('names').delete(id);
-          for (const { 0: key, 1: item } of each(await find(tx.objectStore('items'), id))) {
-            tx.objectStore('items').delete(key);
-            listPush(gone, item);
+      has(name) { return promised(function* () { return (yield idNamed(yield begin('names'), name)) !== undefined; }); }
+      delete(name) {
+        return promised(function* () {
+          const tx = yield begin(['names', 'items'], 'readwrite');
+          const done = finished(tx);
+          const id = yield idNamed(tx, name);
+          const gone = [];
+          if (id !== undefined) {
+            tx.objectStore('names').delete(id);
+            for (const { 0: key, 1: item } of each(yield find(tx.objectStore('items'), id))) {
+              tx.objectStore('items').delete(key);
+              listPush(gone, item);
+            }
           }
-        }
-        await done;
-        unveil(gone);
-        return id !== undefined;
+          yield done;
+          unveil(gone);
+          return id !== undefined;
+        });
       }
-      async keys() { return asked((await begin('names')).objectStore('names').getAll()); }
-      async match(request, options) {
-        request = requestOf(request);
-        const tx = await begin(['names', 'items']);
-        const ids = options?.cacheName === undefined ? await asked(tx.objectStore('names').getAllKeys())
-          : [await idNamed(tx, options.cacheName)];
-        for (const id of each(ids)) {
-          if (id === undefined) continue;
-          const { 0: first } = await find(tx.objectStore('items'), id, request, options);
-          if (first) return responseOf(first[1]);
-        }
-        return undefined;
+      keys() { return promised(function* () { return yield asked((yield begin('names')).objectStore('names').getAll()); }); }
+      match(request, options) {
+        return promised(function* () {
+          request = requestOf(request);
+          const tx = yield begin(['names', 'items']);
+          const ids = options?.cacheName === undefined ? yield asked(tx.objectStore('names').getAllKeys())
+            : [yield idNamed(tx, options.cacheName)];
+          for (const id of each(ids)) {
+            if (id === undefined) continue;
+            const { 0: first } = yield find(tx.objectStore('items'), id, request, options);
+            if (first) return responseOf(first[1]);
+          }
+          return undefined;
+        });
       }
     }
     tag(Cache);

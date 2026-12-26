@@ -399,11 +399,10 @@
 
     // Bodies that script may not see stay with the host. A cache keeps the name
     // of one, if there is room for it.
-    internals.keepVeil = async (veil) => {
+    internals.keepVeil = (veil) => {
       if (veil === undefined || veil === '') return '';
       const name = `k${the('crypto').randomUUID()}`;
-      await ask('keep', `${veil}`, name);
-      return name;
+      return whenSettled(ask('keep', `${veil}`, name), () => name);
     };
     let registration = null;
     let own = '';
@@ -430,7 +429,7 @@
           case 'fetch': return onFetch(id, texts, body);
           case 'sweep':
             the('caches');
-            return void whenSettled(internals.veilNames(), (names) => tell('swept', 0, names), () => {});
+            return void internals.veilNames()((names) => tell('swept', 0, names), () => {});
           case 'more': case 'stop': return void sending.get(id)?.(what === 'more');
           case 'message': {
             const message = work().incoming(value, ports);
