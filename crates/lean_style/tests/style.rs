@@ -2909,15 +2909,25 @@ fn first_letter_styles() {
 /// WPT css/css-flexbox/flexbox_first-letter.html.
 #[test]
 fn a_first_letter_is_no_item() {
-    let html = "<style>div{display:flex;order:3} div::first-letter{order:2;flex:2 3 4px;align-self:center;
+    let html =
+        "<style>div{display:flex;order:3} div::first-letter{order:2;flex:2 3 4px;align-self:center;
         justify-self:end;transform:scale(2);margin-left:5px}</style><div>Triceratops</div>";
     let doc = lean_dom::parse_html(html.as_bytes(), None);
     let map = compute_styles(&doc, &StyleContext::new(800.0, 600.0));
-    let div = doc.descendants(doc.root()).find(|n| doc.tag(*n) == Some(lean_dom::atoms::DIV)).unwrap();
+    let div = doc
+        .descendants(doc.root())
+        .find(|n| doc.tag(*n) == Some(lean_dom::atoms::DIV))
+        .unwrap();
     let letter = map.first_letter(div).unwrap();
     let of = |name| lean_style::property_value(letter, name).unwrap();
-    assert_eq!(["order", "flex-grow", "flex-shrink", "flex-basis"].map(of), ["0", "0", "1", "auto"]);
-    assert_eq!(["align-self", "justify-self", "transform", "margin-left"].map(of), ["auto", "auto", "none", "5px"]);
+    assert_eq!(
+        ["order", "flex-grow", "flex-shrink", "flex-basis"].map(of),
+        ["0", "0", "1", "auto"]
+    );
+    assert_eq!(
+        ["align-self", "justify-self", "transform", "margin-left"].map(of),
+        ["auto", "auto", "none", "5px"]
+    );
     assert_eq!(map.get(div).unwrap().rare.order, 3);
 }
 
@@ -5631,7 +5641,75 @@ fn places_to_try() {
 #[test]
 fn buttons_break_lines_as_what_is_around_them() {
     let p = Page::new("<div style='white-space: nowrap'><button id=a>x</button><input id=b type=button></div><button id=c>x</button>");
-    assert_eq!(property_value(&p.style("a"), "white-space").unwrap(), "nowrap");
+    assert_eq!(
+        property_value(&p.style("a"), "white-space").unwrap(),
+        "nowrap"
+    );
     assert_eq!(property_value(&p.style("b"), "white-space").unwrap(), "pre");
-    assert_eq!(property_value(&p.style("c"), "white-space").unwrap(), "normal");
+    assert_eq!(
+        property_value(&p.style("c"), "white-space").unwrap(),
+        "normal"
+    );
+}
+
+#[test]
+fn values_have_one_form_for_scripts() {
+    for (property, value, said) in [
+        ("background-position", "top", "center top"),
+        (
+            "background-position",
+            "10px, bottom left",
+            "10px center, left bottom",
+        ),
+        ("background-position", "center right 7%", "right 7% center"),
+        (
+            "object-position",
+            "bottom 10% right 20%",
+            "right 20% bottom 10%",
+        ),
+        ("offset-anchor", "auto", "auto"),
+        (
+            "background-size",
+            "1px, auto auto, cover",
+            "1px auto, auto, cover",
+        ),
+        ("border-top-left-radius", "1px 1px", "1px"),
+        ("grid-auto-flow", "dense row", "dense"),
+        ("grid-auto-flow", "dense column", "column dense"),
+        ("grid-template-areas", "\"a   ..  b\"", "\"a . b\""),
+        ("white-space-collapse", "Preserve", "preserve"),
+    ] {
+        let got = check_declaration(property, value);
+        let want = DeclarationCheck::Valid(said.into());
+        assert_eq!(got, want, "{property}: {value}");
+    }
+}
+
+#[test]
+fn half_of_white_space() {
+    for (css, whole, half) in [
+        ("white-space: pre", "pre", "preserve"),
+        (
+            "white-space: nowrap; white-space-collapse: preserve",
+            "pre",
+            "preserve",
+        ),
+        (
+            "white-space-collapse: preserve-breaks",
+            "pre-line",
+            "preserve-breaks",
+        ),
+        (
+            "white-space: pre; white-space-collapse: collapse",
+            "nowrap",
+            "collapse",
+        ),
+        // Not one of its own values.
+        ("white-space-collapse: pre", "normal", "collapse"),
+    ] {
+        let s = inline(css);
+        let of = |name| property_value(&s, name);
+        assert_eq!(of("white-space").as_deref(), Some(whole), "{css}");
+        assert_eq!(of("white-space-collapse").as_deref(), Some(half), "{css}");
+    }
 }

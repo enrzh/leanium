@@ -213,6 +213,7 @@ const ALIASES: &[(&str, PropertyId)] = &[
     ("contain-intrinsic-inline-size", P::ContainIntrinsicWidth),
     ("contain-intrinsic-block-size", P::ContainIntrinsicHeight),
     ("font-width", P::FontStretch),
+    ("white-space-collapse", P::WhiteSpace),
     ("-moz-tab-size", P::TabSize),
     ("-moz-text-size-adjust", P::TextSizeAdjust),
     ("color-adjust", P::PrintColorAdjust),

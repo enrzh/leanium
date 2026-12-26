@@ -310,6 +310,20 @@ impl BlockBuilder {
             let paint = paint_property(name).filter(|_| self.collect_dropped && !text.is_empty());
             return paint.is_some_and(|p| self.add_property(None, p, text, important, false));
         }
+        // It is kept as `white-space`, but does not take all of its values.
+        if name.eq_ignore_ascii_case("white-space-collapse") {
+            let not_its = [
+                "normal",
+                "nowrap",
+                "pre",
+                "pre-wrap",
+                "-moz-pre-wrap",
+                "pre-line",
+            ];
+            if not_its.iter().any(|w| text.eq_ignore_ascii_case(w)) {
+                return false;
+            }
+        }
         self.add_property(property, name, text, important, logical)
     }
 

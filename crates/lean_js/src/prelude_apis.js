@@ -681,7 +681,7 @@
       const theirs = () => {
         const all = waiting;
         waiting = null;
-        return each(all);
+        return all;
       };
       open()((db) => {
         opened = db;
@@ -689,8 +689,8 @@
           db.close();
           opened = null;
         };
-        for (const one of theirs()) one.done(db);
-      }, (e) => { for (const one of theirs()) one.failed(e); });
+        for (const one of each(theirs())) one.done(db);
+      }, (e) => { for (const one of each(theirs())) one.failed(e); });
     };
     const begin = flow(function* (names, mode) { return (yield base).transaction(names, mode); });
     const range = () => the('IDBKeyRange');

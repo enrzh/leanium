@@ -355,10 +355,11 @@ keywords! {
         CapitalizeFullBoth = "capitalize full-width full-size-kana",
         MathAuto = "math-auto",
     }
-    /// `white-space`.
+    /// `white-space`. The other names are those of `white-space-collapse`.
     WhiteSpace {
-        Normal = "normal", Nowrap = "nowrap", Pre = "pre",
-        PreWrap = "pre-wrap" | "-moz-pre-wrap", PreLine = "pre-line", BreakSpaces = "break-spaces",
+        Normal = "normal" | "collapse", Nowrap = "nowrap", Pre = "pre",
+        PreWrap = "pre-wrap" | "-moz-pre-wrap" | "preserve",
+        PreLine = "pre-line" | "preserve-breaks", BreakSpaces = "break-spaces",
     }
     /// `word-break`.
     WordBreak { Normal = "normal", BreakAll = "break-all", KeepAll = "keep-all", BreakWord = "break-word", KeepHangul = "keep-hangul", }
