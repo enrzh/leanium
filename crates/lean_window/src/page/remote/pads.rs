@@ -10,6 +10,7 @@ use lean_ipc::pad::Pad;
 use lean_layout::StickAxis;
 use lean_paint::{Affine, ImageId};
 
+use super::picture::Picture;
 use super::*;
 use crate::scene::MovingLayer;
 use crate::tiles::PxRect;
@@ -18,7 +19,7 @@ use crate::tiles::PxRect;
 struct Kept {
     size: (u32, u32),
     /// As the page has painted it, if far frames are seen through it.
-    raw: Option<Vec<u8>>,
+    raw: Option<Picture>,
     /// `None` if nothing is to be seen.
     picture: Option<ImageId>,
     /// For one that moves: the same address for the same look, so the window keeps its
@@ -39,6 +40,11 @@ impl Pads {
         for picture in std::mem::take(&mut self.kept).into_values().filter_map(|k| k.picture) {
             images.remove(picture);
         }
+    }
+
+    /// See [`Picture::rest`].
+    pub(super) fn rest(&mut self, now: Instant) -> Option<Instant> {
+        self.kept.values_mut().filter_map(|k| k.raw.as_mut()?.rest(now)).min()
     }
 }
 
@@ -63,7 +69,7 @@ impl Remote<'_> {
             let mut kept = Kept { size: pad.size, raw: None, picture: None, band: None };
             if let Some(rgba) = self.process.pad(index, pad.size)? {
                 if pad.holes && pad.moves.is_none() {
-                    kept.raw = Some(rgba);
+                    kept.raw = Some(Picture::new(pad.size, rgba));
                 } else {
                     kept.picture = Some(self.images.add_premultiplied(pad.size.0, pad.size.1, rgba).map_err(told)?);
                 }
@@ -91,7 +97,7 @@ impl Remote<'_> {
         for pad in &self.pads.all {
             // A process that is taken over could give one look to two sizes.
             let Some(kept) = self.pads.kept.get_mut(&pad.look).filter(|k| k.size == pad.size) else { continue };
-            let Some(mut rgba) = kept.raw.clone() else { continue };
+            let Some(mut rgba) = kept.raw.as_ref().map(|p| p.pixels().to_vec()) else { continue };
             let (width, height) = kept.size;
             for (_, under) in self.far.under([pad.at.0.into(), pad.at.1.into(), width.into(), height.into()], scale, true) {
                 under.lay(&mut rgba, width);

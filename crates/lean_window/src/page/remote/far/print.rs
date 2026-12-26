@@ -215,8 +215,8 @@ impl Far {
             let picture = job.pictures.get(&number).map(|(w, h, p)| (*w, *h, p.as_slice()));
             Some((Shows::Nothing(false), self.on_paper(&job.paper.places, number)?, frame.size?, picture.or(Some((0, 0, &[][..])))))
         });
-        for (_, under) in below {
-            under.lay(&mut strip, size.0);
+        for (what, picture) in below {
+            what.under(picture).lay(&mut strip, size.0);
         }
         ground(&mut strip, [255; 3]);
         job.sheet.append(&mut strip);

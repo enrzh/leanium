@@ -91,13 +91,15 @@ impl Remote<'_> {
         Ok(())
     }
 
-    /// Has the page process give back what it can make again.
+    /// Has the processes of the page give back what they can make again.
     pub(super) fn relieve(&mut self, pressure: MemoryPressure) -> Result<(), String> {
         if pressure == MemoryPressure::None {
             return Ok(());
         }
         self.rest.changed();
-        self.process.send(0, Down::Rest(Order::Relieve { critical: pressure == MemoryPressure::Critical }))
+        let critical = pressure == MemoryPressure::Critical;
+        self.far.relieve(critical);
+        self.process.send(0, Down::Rest(Order::Relieve { critical }))
     }
 
     /// Takes in what the page process says to these.
@@ -117,6 +119,11 @@ impl Remote<'_> {
                 post.send(PageEvent::Parting(hold.map(Hold::from), fields.into_iter().map(FormValue::from).collect()));
             }
         }
+    }
+
+    /// Packs the pictures that nobody has needed for a moment. Returns when to look again.
+    pub(super) fn rest_pictures(&mut self, now: Instant) -> Option<Instant> {
+        self.far.rest_pictures(now).into_iter().chain(self.pads.rest(now)).min()
     }
 
     /// Sends what the processes of the page hold, if that may have changed, or says when
