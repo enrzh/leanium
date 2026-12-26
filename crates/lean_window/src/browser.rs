@@ -3977,7 +3977,7 @@ impl Browser {
         if let Some(t) = self.tabs.get_mut(self.active) {
             t.picture = None;
         }
-        let Some(s) = self.shown() else { return Ok(()) };
+        let Some(s) = self.tabs.get(self.active).and_then(|t| t.shown.as_ref()) else { return Ok(()) };
         let view = view_of(&s.info, s.scroll.offset(), area);
         let (scale, mut gaps) = (zoom::density(s), Gaps::default());
         gpu.rect(area, s.info.background);
