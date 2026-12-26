@@ -108,6 +108,7 @@ mod far;
 mod inlet;
 mod menu;
 mod order;
+mod packed;
 mod pads;
 mod rest;
 
@@ -653,13 +654,15 @@ struct Painted {
     /// Frames of other sites are seen through it.
     holes: bool,
     /// Its pixels, if it has such holes. Not all are kept.
-    raw: Option<Vec<u8>>,
+    raw: Option<packed::Packed>,
+    /// What was put below it last, and the color below that.
+    below: Option<(Vec<far::Below>, [u8; 3])>,
 }
 
 impl Rows {
     /// Bytes of what is kept.
     fn bytes(&self) -> usize {
-        self.0.values().filter_map(|p| p.raw.as_ref()).map(Vec::len).sum()
+        self.0.values().filter_map(|p| p.raw.as_ref()).map(packed::Packed::bytes).sum()
     }
 
     /// Keeps no more than [`ROOM`], those that are near the view.
@@ -669,7 +672,7 @@ impl Rows {
         while all > ROOM {
             let far = self.0.iter_mut().filter(|(_, p)| p.raw.is_some()).max_by_key(|(r, _)| gap(**r));
             let Some(raw) = far.and_then(|(_, p)| p.raw.take()) else { break };
-            all = all.saturating_sub(raw.len());
+            all = all.saturating_sub(raw.bytes());
         }
     }
 }
@@ -762,19 +765,21 @@ impl Remote<'_> {
             Some(Answer::Pixels(rgba)) => rgba,
             // What is below may be another picture.
             Some(Answer::Same) if holes => {
-                self.compose(scene, row)?;
+                if !self.is_below(scene, row) || !scene.keep(row, None) {
+                    self.compose(scene, row)?;
+                }
                 return Ok(true);
             }
             Some(Answer::Same) => return Ok(scene.keep(row, None)),
             None => return Ok(false),
         };
         let looks = scene::looks(&rgba, width);
-        let painted = Painted { look: scene::look(&looks), holes: false, raw: None };
+        let painted = Painted { look: scene::look(&looks), holes: false, raw: None, below: None };
         if rgba.chunks_exact(4).all(|p| p[3] == 255) {
             self.rows.0.insert(row, painted);
             self.put(scene, row, rgba, looks)?;
         } else {
-            self.rows.0.insert(row, Painted { holes: true, raw: Some(rgba), ..painted });
+            self.rows.0.insert(row, Painted { holes: true, raw: Some(packed::Packed::new(&rgba)), ..painted });
             self.compose(scene, row)?;
             self.rows.trim(&view);
         }

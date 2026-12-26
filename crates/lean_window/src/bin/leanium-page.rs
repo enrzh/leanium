@@ -868,11 +868,13 @@ fn paint(session: &PageSession<'_>, rasterizer: &Rasterizer, window: Window, (la
     let (width, all) = laid.content;
     let height = all.saturating_sub(row.saturating_mul(TILE)).min(TILE);
     let geometry = Geometry { content: laid.content, scale: window.scale, shift: 0 };
+    let mut has_holes = false;
     let recorded = (height > 0).then(|| {
         let area = row_area(&geometry, row);
         // What fills the screen is fixed; the browser has the page at its top then.
         let view = View { viewport: pads.window(), clip: area, fixed: session.fills_screen() };
         let has_far = session.far_frames().iter().any(|f| !f.fixed && f.clip[1] < area.bottom() && f.clip[1] + f.clip[3] > area.y);
+        has_holes = has_far;
         session.paint(|result, fonts, images| {
             let mut list = pads.without(result, fonts, &view);
             let white = has_far.then(|| {
@@ -886,10 +888,11 @@ fn paint(session: &PageSession<'_>, rasterizer: &Rasterizer, window: Window, (la
             (list, assets, white)
         })
     });
-    // One with holes for far frames is painted twice, so that is not looked at here.
-    let base = (width, height, window.scale, laid.background);
-    let plain = recorded.as_ref().and_then(Option::as_ref).filter(|(_, _, white)| white.is_none()).map(|(list, ..)| list);
-    if plain.zip(known).is_some_and(|(list, look)| repeats.is_same(row, base, list, look)) {
+    // One with holes for far frames differs only there from what is painted with white, so it
+    // is enough to know that there are any.
+    let base = (width, height, window.scale, laid.background | u32::from(has_holes) << 24);
+    let drawn = recorded.as_ref().and_then(Option::as_ref).map(|(list, ..)| list);
+    if drawn.zip(known).is_some_and(|(list, look)| repeats.is_same(row, base, list, look)) {
         return send(port, about, Up::Picture(News::Same));
     }
     let [_, r, g, b] = laid.background.to_be_bytes();
@@ -898,20 +901,18 @@ fn paint(session: &PageSession<'_>, rasterizer: &Rasterizer, window: Window, (la
         let pixmap = rasterizer.render_region(list, assets, window.scale, Color::rgb(r, g, b), region).ok()?;
         Some(pixmap.data().to_vec())
     };
-    let mut plain = None;
+    let mut drawn = None;
     let pixels = recorded.flatten().and_then(|(list, assets, white)| {
         let mut pixels = render(&list, &assets)?;
-        if white.is_none() {
-            plain = Some(list);
-        }
         if let Some((list, assets)) = white {
             // The browser has the rest of the picture.
             cover(&mut pixels, &render(&list, &assets)?);
         }
+        drawn = Some(list);
         Some(pixels)
     });
     let look = pixels.as_ref().map(|p| scene::look(&scene::looks(p, width)));
-    if let (Some(list), Some(look)) = (plain, look) {
+    if let (Some(list), Some(look)) = (drawn, look) {
         repeats.put(row, base, list, look);
     }
     if known.is_some() && known == look {

@@ -53,8 +53,8 @@ mod print;
 mod screen;
 
 /// Most processes for frames of one page, and of all pages.
-const MAX_SITES: usize = 8;
-const MAX_PROCESSES: usize = 24;
+const MAX_SITES: usize = 16;
+const MAX_PROCESSES: usize = 32;
 /// Most bytes of the pictures of all far frames of a page.
 const MAX_PICTURES: usize = 256 << 20;
 /// What a document counts until it has ended: what waits of it between the server and the
@@ -188,7 +188,7 @@ fn make_room<T>(all: &mut Vec<T>, of: impl Fn(&T) -> &To, to: &To) -> bool {
     !matches!(to, To::New(..)) || new < MAX_FRAMES
 }
 
-/// A process for the frames of one site.
+/// A process for the frames of one site. One whose origin is like no other has it alone.
 struct Site {
     number: u32,
     documents: Arc<Documents>,
@@ -262,7 +262,9 @@ struct Frame {
     detail: f32,
     /// Where it is on the page, or in the far frame around it.
     place: Option<Place>,
-    /// Width, height and pixels; and those that are on their way.
+    /// Width, height and pixels; and those that are on their way. No two pictures of the
+    /// page have the same serial number.
+    serial: u64,
     picture: Option<Image>,
     coming: Option<Image>,
     /// One for paper.
@@ -292,6 +294,19 @@ struct Frame {
 }
 
 impl Frame {
+    /// Whether it is close to what the user sees.
+    fn is_seen(&self) -> bool {
+        self.shown && self.visible
+    }
+
+    /// Its picture is only here as long as it is close to what the user sees. The rows that
+    /// it is in stay as they are.
+    fn forget(&mut self) {
+        if !self.is_seen() {
+            self.picture = None;
+        }
+    }
+
     fn is_pressed(&self) -> bool {
         self.pressed.is_some_and(|at| at.elapsed() < ACTIVATION)
     }
@@ -321,6 +336,24 @@ fn room_for(others: usize, picture: Option<&Image>, coming: Option<&Image>) -> O
         return Some(true);
     }
     fits(weight(None, coming)).then_some(false)
+}
+
+/// What a far frame shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Shows {
+    /// The picture with this serial number.
+    Picture(u64),
+    /// None yet, or none any more: whether it has failed.
+    Nothing(bool),
+}
+
+/// What of a frame is below a part of the page. If it is the same, so are the pixels.
+#[derive(Debug, PartialEq)]
+pub(super) struct Below {
+    shows: Shows,
+    area: [i64; 4],
+    clip: [i64; 4],
+    lead: Lead,
 }
 
 /// All far frames of a page.
@@ -365,6 +398,8 @@ pub(super) struct Far {
     scroll: (f32, f32),
     /// For the window.
     out: Vec<Update>,
+    /// The number of the last picture.
+    serial: u64,
     /// What is printed; and the file, or none, for the page.
     job: Option<print::Job>,
     pub(super) file: Option<(String, Option<Vec<u8>>)>,
@@ -414,6 +449,7 @@ impl Far {
             pointer: ((0.0, 0.0), Mods::default()),
             scroll: (0.0, 0.0),
             out: Vec::new(),
+            serial: 0,
             job: None,
             file: None,
             closer: false,
@@ -507,6 +543,7 @@ impl Far {
             dark: None,
             detail: 1.0,
             place: None,
+            serial: 0,
             picture: None,
             coming: None,
             printing: print::Printing::default(),
@@ -612,7 +649,9 @@ impl Far {
 
     /// Finds a process for what a frame is to show, or starts one.
     fn settle(&mut self, number: u32, landed: Landed, carried: Option<Taken>) {
-        let known = self.sites.iter().find(|s| s.documents.is_of_home(&landed.judge)).map(|s| s.number);
+        // Never with another site, nor with one that a sandbox keeps apart.
+        let shares = |s: &&Site| s.documents.is_of_home(&landed.judge) && s.documents.first().may_share(&landed.judge);
+        let known = self.sites.iter().find(shares).map(|s| s.number);
         let site = match known {
             Some(site) => Ok(site),
             None => self.start(landed.judge.clone()),
@@ -897,8 +936,14 @@ impl Far {
                 self.closer |= frame.size != Some(*window);
                 frame.size = Some(*window);
             }
-            Word::Shown(on) => frame.shown = *on,
-            Word::Visible(on) => frame.visible = *on,
+            Word::Shown(on) => {
+                frame.shown = *on;
+                frame.forget();
+            }
+            Word::Visible(on) => {
+                frame.visible = *on;
+                frame.forget();
+            }
             Word::Covered(on) => frame.covered = *on,
             Word::Dark(on) => frame.dark = Some(*on),
             Word::Motion(on) => frame.motion = Some(*on),
@@ -1014,8 +1059,12 @@ impl Far {
                 if all.len() < length {
                     frame.coming = Some((width, height, all));
                 } else {
-                    frame.picture = Some((width, height, all));
-                    self.changed.insert(number);
+                    // Its process has it, and says it again once it is needed.
+                    if frame.is_seen() {
+                        self.serial += 1;
+                        (frame.picture, frame.serial) = (Some((width, height, all)), self.serial);
+                        self.changed.insert(number);
+                    }
                     self.say_to(number, Word::Taken);
                 }
             }
@@ -1069,20 +1118,20 @@ impl Far {
     /// is: left, top, width and height.
     /// `fixed`: the part is one of the window, and only frames that do not scroll count;
     /// else one of the page, with the others.
-    pub(super) fn under(&self, part: [i64; 4], scale: f32, fixed: bool) -> Vec<Under<'_>> {
+    pub(super) fn under(&self, part: [i64; 4], scale: f32, fixed: bool) -> Vec<(Below, Under<'_>)> {
         self.below(part, scale, |number, frame| {
             if self.is_fixed(number) != fixed {
                 return None;
             }
             // What is not there yet is seen through, what will not come is grey.
             let picture = frame.picture.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice()));
-            Some((self.whole_at(number, (0.0, 0.0))?, frame.size.unwrap_or(Window { width: 0.0, height: 0.0, scale: 1.0 }), picture.or((!frame.failed).then_some((0, 0, &[][..])))))
+            Some((picture.map_or(Shows::Nothing(frame.failed), |_| Shows::Picture(frame.serial)), self.whole_at(number, (0.0, 0.0))?, frame.size.unwrap_or(Window { width: 0.0, height: 0.0, scale: 1.0 }), picture.or((!frame.failed).then_some((0, 0, &[][..])))))
         })
     }
 
     /// The same for frames of which `of` says where they are, how large by themselves, and
     /// what they show.
-    fn below<'a>(&'a self, part: [i64; 4], scale: f32, of: impl Fn(u32, &'a Frame) -> Option<(nest::Whole, Window, Option<(u32, u32, &'a [u8])>)>) -> Vec<Under<'a>> {
+    fn below<'a>(&'a self, part: [i64; 4], scale: f32, of: impl Fn(u32, &'a Frame) -> Option<(Shows, nest::Whole, Window, Option<(u32, u32, &'a [u8])>)>) -> Vec<(Below, Under<'a>)> {
         let [left, top, width, height] = part;
         let px = |v: f32| (v * scale).round() as i64;
         let rect = |[x, y, w, h]: [f32; 4]| [px(x).saturating_sub(left), px(y).saturating_sub(top), px(w), px(h)];
@@ -1090,7 +1139,7 @@ impl Far {
         // One that is in another lies below that, which has a hole there.
         let mut all: Vec<_> = self.frames.iter().filter_map(|(n, f)| Some((f.depth, of(*n, f)?))).collect();
         all.sort_by_key(|(depth, _)| *depth);
-        all.into_iter().filter_map(|(_, (whole, size, picture))| {
+        all.into_iter().filter_map(|(_, (shows, whole, size, picture))| {
             let (area, clip) = (rect(whole.area), rect(whole.clip));
             if !seen(clip[0], clip[2], width) || !seen(clip[1], clip[3], height) {
                 return None;
@@ -1098,7 +1147,7 @@ impl Far {
             // Its picture is as large as the frame knows it is.
             let size = [size.width * scale, size.height * scale];
             let lead = Lead::of(whole.turn, [whole.area[0] * scale - left as f32, whole.area[1] * scale - top as f32], size);
-            Some(Under { area, clip, lead, picture })
+            Some((Below { shows, area, clip, lead }, Under { area, clip, lead, picture }))
         })
         .collect()
     }
@@ -1159,6 +1208,9 @@ impl Remote<'_> {
             if !areas.iter().any(|a| a[1] < bottom && a[1] + a[3] > top) {
                 continue;
             }
+            if self.is_below(&scene, row) {
+                continue;
+            }
             let bytes = g.content.0 as usize * TILE as usize * 4;
             if is_here && scene.make_room(row, bytes, ROOM, &view) {
                 any |= self.compose(&scene, row).is_ok();
@@ -1170,14 +1222,28 @@ impl Remote<'_> {
         any
     }
 
+    /// Whether what is below a row is what was put there last.
+    pub(super) fn is_below(&self, scene: &Scene, row: u32) -> bool {
+        let Some((last, ground)) = self.rows.0.get(&row).and_then(|p| p.below.as_ref()) else { return false };
+        let g = scene.geometry();
+        let height = g.content.1.saturating_sub(row.saturating_mul(TILE)).min(TILE);
+        let now = self.far.under([0, i64::from(row) * i64::from(TILE), g.content.0.into(), height.into()], g.scale, false);
+        *ground == self.far.ground && now.iter().map(|(what, _)| what).eq(last)
+    }
+
     /// Makes a row of what the page has painted and the far frames below that.
     pub(super) fn compose(&mut self, scene: &Scene, row: u32) -> Result<(), String> {
-        let Some(mut rgba) = self.rows.0.get(&row).and_then(|p| p.raw.clone()) else { return Ok(()) };
+        let Some(mut rgba) = self.rows.0.get(&row).and_then(|p| p.raw.as_ref()).map(packed::Packed::open) else { return Ok(()) };
         let g = scene.geometry();
         let width = g.content.0;
         let height = rgba.len() as i64 / (i64::from(width) * 4).max(1);
-        for under in self.far.under([0, i64::from(row) * i64::from(TILE), width.into(), height], g.scale, false) {
+        let mut below = Vec::new();
+        for (what, under) in self.far.under([0, i64::from(row) * i64::from(TILE), width.into(), height], g.scale, false) {
             under.lay(&mut rgba, width);
+            below.push(what);
+        }
+        if let Some(painted) = self.rows.0.get_mut(&row) {
+            painted.below = Some((below, self.far.ground));
         }
         // What else is behind a frame that is seen through is not known here.
         ground(&mut rgba, self.far.ground);

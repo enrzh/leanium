@@ -223,8 +223,9 @@ impl Far {
     /// The page, or the frame `parent`, says where the far frames in it are.
     pub(super) fn places(&mut self, parent: Option<u32>, places: Vec<Place>) {
         let holder = parent.and_then(|p| self.frames.get(&p)).and_then(|f| f.site);
-        for frame in self.frames.values_mut().filter(|f| f.holder == holder && f.parent == parent) {
-            frame.place = None;
+        let mut before = BTreeMap::new();
+        for (number, frame) in self.frames.iter_mut().filter(|(_, f)| f.holder == holder && f.parent == parent) {
+            before.insert(*number, frame.place.take());
         }
         for place in places {
             let number = place.frame;
@@ -232,7 +233,9 @@ impl Far {
             if let Some(frame) = self.frames.get_mut(&number).filter(own) {
                 frame.place = Some(place);
                 // The layout may have been shown before this was heard.
-                self.changed.insert(number);
+                if before.insert(number, None) != Some(Some(place)) {
+                    self.changed.insert(number);
+                }
             }
         }
         self.marked = true;

@@ -93,7 +93,7 @@ impl Remote<'_> {
             let Some(kept) = self.pads.kept.get_mut(&pad.look).filter(|k| k.size == pad.size) else { continue };
             let Some(mut rgba) = kept.raw.clone() else { continue };
             let (width, height) = kept.size;
-            for under in self.far.under([pad.at.0.into(), pad.at.1.into(), width.into(), height.into()], scale, true) {
+            for (_, under) in self.far.under([pad.at.0.into(), pad.at.1.into(), width.into(), height.into()], scale, true) {
                 under.lay(&mut rgba, width);
             }
             let made = self.images.add_premultiplied(width, height, rgba).ok();

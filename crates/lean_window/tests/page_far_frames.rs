@@ -1136,3 +1136,22 @@ fn far_frames_are_printed_with_the_page() {
     assert_eq!(t.eval("document.title"), "sheets");
     t.colored((30, 60), 0xff_0000);
 }
+
+const AWAY: Pages = &[
+    ("/", "", "<title>-</title><body style='margin:0;height:9000px'><iframe src='FAR/red' style='border:0' width=300 height=200></iframe>
+        <div id=d style='position:absolute;left:0;top:0;width:50px;height:50px;background:#00f'></div>"),
+    ("/red", "", "<body style='background:#f00'>"),
+];
+
+#[test]
+fn a_far_frame_that_was_out_of_sight_is_seen_again() {
+    let mut t = Bench::open(AWAY);
+    t.colored((250, 150), 0xff_0000);
+    t.eval("scrollTo(0, 8000); 0");
+    t.colored((250, 150), 0xff_ffff);
+    // Its row is made anew, for which its picture is needed again.
+    t.eval("d.style.background = '#0f0'; 0");
+    t.eval("scrollTo(0, 0); 0");
+    t.colored((20, 20), 0x00_ff00);
+    t.colored((250, 150), 0xff_0000);
+}

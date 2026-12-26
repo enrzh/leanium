@@ -174,9 +174,9 @@ impl Far {
         let part = [0, ((top * scale).round() as i64).saturating_add(from), size.0.into(), size.1.into()];
         let below = self.below(part, scale, |number, frame| {
             let picture = job.pictures.get(&number).map(|(w, h, p)| (*w, *h, p.as_slice()));
-            Some((self.on_paper(&job.paper.places, number)?, frame.size?, picture.or(Some((0, 0, &[][..])))))
+            Some((Shows::Nothing(false), self.on_paper(&job.paper.places, number)?, frame.size?, picture.or(Some((0, 0, &[][..])))))
         });
-        for under in below {
+        for (_, under) in below {
             under.lay(&mut strip, size.0);
         }
         ground(&mut strip, [255; 3]);

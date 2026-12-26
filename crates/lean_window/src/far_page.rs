@@ -214,6 +214,8 @@ struct Room {
     last: Option<FarPicture>,
     is_new: bool,
     detail: f32,
+    /// It is close to what the user sees. Else the browser wants no pictures.
+    shown: bool,
     /// It has said what it shows.
     painted: bool,
     /// The page is printed, with so many pixels for a CSS pixel.
@@ -306,8 +308,16 @@ impl Rooms {
                         room.is_new |= std::mem::replace(&mut room.detail, times) != times;
                     }
                     word => {
-                        if let Word::Size(window) = &word {
-                            room.window = *window;
+                        match &word {
+                            Word::Size(window) => room.window = *window,
+                            // The browser has forgotten the last one.
+                            Word::Shown(on) => {
+                                room.is_new |= *on && !room.shown && room.last.is_some();
+                                room.shown = *on;
+                            }
+                            // Painted anew as soon as somebody looks.
+                            Word::Visible(false) => (room.last, room.is_new) = (None, false),
+                            _ => {}
                         }
                         room.told = None;
                         if let Some(page) = &mut room.page {
@@ -324,7 +334,7 @@ impl Rooms {
     fn begin(&mut self, number: u32, mut opened: Opened) -> Room {
         let window = opened.window;
         let state = State { busy: true, ..State::default() };
-        let mut room = Room { supply: None, page: None, window, awaiting: false, last: None, is_new: false, detail: 1.0, painted: false, paper: None, state, told: None, bars: Vec::new(), players: Vec::new(), found: Default::default() };
+        let mut room = Room { supply: None, page: None, window, awaiting: false, last: None, is_new: false, detail: 1.0, shown: false, painted: false, paper: None, state, told: None, bars: Vec::new(), players: Vec::new(), found: Default::default() };
         let (supply, body) = supply(MAX_DOCUMENT);
         opened.around.clone_from(&self.around);
         let mut options = SessionOptions::default();
@@ -374,7 +384,7 @@ impl Rooms {
                     if let Some(picture) = page.picture() {
                         (room.last, room.is_new, room.painted) = (picture, true, true);
                     }
-                    if std::mem::take(&mut room.is_new) {
+                    if room.shown && std::mem::take(&mut room.is_new) {
                         let picture = room.last.as_ref().and_then(|last| render(&self.rasterizer, last, room.window, room.detail));
                         send_picture(&say, picture, Word::Picture)?;
                         room.awaiting = true;
