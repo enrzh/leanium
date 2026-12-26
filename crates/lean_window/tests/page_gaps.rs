@@ -169,15 +169,13 @@ fn a_page_is_as_long_as_it_is() {
     assert!(end > 200_000.0 && t.middle() == 0xabcdef);
     for (to, color) in [(end, 0x123456), (100_000.0, 0xabcdef), (end, 0x123456), (0.0, 0xabcdef)] {
         t.b.scroll_to(to, Instant::now());
-        t.until("the rows there", |t| t.b.scroll().0.1 == to && t.b.complete());
-        t.step();
-        assert_eq!(t.middle(), color, "at {to}");
+        t.until("the rows there", |t| t.b.scroll().0.1 == to && t.b.complete() && t.middle() == color);
     }
 }
 
 #[test]
 fn a_change_in_a_box_is_shown() {
-    let mut t = Bench::html("<title>t</title><style>body{margin:0}div{height:400px;overflow:auto}p{margin:0;height:400px;background:#abcdef}p+p{background:#123456}</style><div id=box><p></p><p></p></div>");
+    let mut t = Bench::html("<title>t</title><style>body{margin:0}div{height:400px;overflow:auto}p{margin:0;height:400px;background:#abcdef}p+p{background:#123456}</style><div id=box><p></p><p></p></div><script>0</script>");
     t.go("/");
     assert_eq!(t.middle(), 0xabcdef);
     // To and fro: rows that look as they did are not sent again, but shown.

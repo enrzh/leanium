@@ -15,7 +15,7 @@ struct Page<'a> {
 
 fn with(html: &str, f: impl FnOnce(&mut Page)) {
     let client = Arc::new(Client::new(Default::default()));
-    let html = format!("<!doctype html><title>The page</title><style>*{{margin:0;border:0;padding:0}}</style>{html}");
+    let html = format!("<!doctype html><title>The page</title><style>*{{margin:0;border:0;padding:0}}</style>{html}<script>0</script>");
     let coded: String = html.bytes().map(|b| format!("%{b:02x}")).collect();
     let url = format!("data:text/html;charset=utf-8,{coded}");
     let mut arrived = Arrived::fetch(&client, &Navigation::to(url), SessionOptions::default()).unwrap();

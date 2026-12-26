@@ -598,7 +598,8 @@ fn what_is_fixed_or_sticks_stays_and_can_be_clicked() {
     t.colored((350, 60), 0x00_ff00);
     t.colored((303, 60), 0xff_ff00);
     t.colored((350, 110), 0xff_ffff);
-    t.click(300.0, 20.0);
+    // Not where the yellow strip lies over it.
+    t.click(100.0, 20.0);
     t.titled("fixed 400");
     t.click(20.0, 60.0);
     t.titled("sticky");

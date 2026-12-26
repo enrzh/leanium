@@ -1204,7 +1204,8 @@ impl<F: FnOnce() -> Url> lean_layout::ImageResolver for Shown<'_, F> {
 pub(crate) fn too_deep(doc: &Document) -> bool {
     let limit = match doc.max_depth() {
         0 => return false,
-        limit => limit,
+        // What the parser finds further down becomes children of the elements at the limit.
+        limit => limit + 1,
     };
     if doc.has_shadow_roots() {
         // What is slotted is as deep as its slot.

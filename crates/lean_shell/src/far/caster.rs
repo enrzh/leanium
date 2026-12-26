@@ -255,7 +255,7 @@ mod tests {
     fn names_have_a_limit_and_leave_nothing_behind() {
         let client = Arc::new(Client::new(ClientConfig::default()));
         let (mut one, _heard) = process(&client, "https://a.test/1", &[]);
-        let long = |i: u64| format!("{i:0width$}", width = MAX_NAMES / 16);
+        let long = |i: u64| format!("{i:02}{}", "x".repeat(MAX_NAMES / 16 - 2));
         (0..16).for_each(|i| join(&mut one, i, &long(i)));
         let more = |one: &mut Caster, channel: u64| one.take(Cast::Join { channel, document: lean_ipc::frame_want::FIRST, name: "x".into() });
         assert!(more(&mut one, 16).is_err());

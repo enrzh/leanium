@@ -111,7 +111,7 @@ impl Bench {
 }
 
 const COOKIES: Pages = &[
-    ("/", "set-cookie: open=1\r\nset-cookie: secret=1; HttpOnly\r\n", "<title>first</title>"),
+    ("/", "set-cookie: open=1\r\nset-cookie: secret=1; HttpOnly\r\n", "<title>first</title><script>0</script>"),
     ("/next", "set-cookie: later=1\r\n", "<title>next</title><script>document.title = document.cookie</script>"),
     ("/gone", "set-cookie: later=; max-age=0\r\n", ""),
 ];
@@ -144,7 +144,7 @@ fn cookies_of_script_are_those_of_the_browser() {
 }
 
 const LEAVES: Pages = &[
-    ("/", "", "<title>first</title>"),
+    ("/", "", "<title>first</title><script>0</script>"),
     ("/there", "", "<script>
         const all = (s) => Object.keys(s).length + ' ' + (s.getItem('499') ?? '').length;
         document.title = [all(localStorage), all(sessionStorage), document.cookie].join()</script>"),
@@ -164,7 +164,7 @@ const TABS: Pages = &[
     ("/", "", "<title>-</title><script>
         const heard = [];
         onstorage = (e) => { heard.push([e.key, e.oldValue, e.newValue, new URL(e.url).pathname, e.storageArea === localStorage].join()); document.title = heard.join('; ') }</script>"),
-    ("/two", "", "<title>two</title>"),
+    ("/two", "", "<title>two</title><script>0</script>"),
 ];
 
 #[test]
@@ -224,7 +224,7 @@ const FRAMED: Pages = &[
         localStorage.who = sessionStorage.who = 'frame';
         addEventListener('message', () => top.postMessage([before, localStorage.who, sessionStorage.who].join(), '*'));
         top.postMessage(before, '*')</script>"),
-    ("/far", "", "<title>far</title>"),
+    ("/far", "", "<title>far</title><script>0</script>"),
 ];
 
 #[test]

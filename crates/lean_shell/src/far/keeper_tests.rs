@@ -73,7 +73,8 @@ fn a_process_gets_the_cookies_of_its_documents_and_no_others() {
         assert_eq!(text(document, "https://a.test/"), None);
     }
     // Nor does it change what it may not.
-    set(&mut keeper, "secret=2");
+    // The same cookie is one with the same path; `/x` would be another one.
+    set(&mut keeper, "secret=2; Path=/");
     set(&mut keeper, "new=1; HttpOnly");
     set(&mut keeper, "far=1; Domain=b.test");
     keeper.take(0, Keep::SetCookie { document: FIRST, url: "https://b.test/".into(), cookie: "far=1".into() }).unwrap();

@@ -191,6 +191,12 @@ impl<'a> Maker<'a> {
         self.styles.get(node).is_some_and(|s| s.text.visibility == Visibility::Visible)
     }
 
+    /// Whether the text right in an element is seen. That of a closed `<details>` has no
+    /// style of its own that would hide it.
+    fn shows_text(&self, node: NodeId) -> bool {
+        self.is_visible(node) && (self.tag(node) != "details" || self.attr(node, "open").is_some())
+    }
+
     /// Whether the header or footer is that of the page.
     fn is_of_page(&self, node: NodeId) -> bool {
         !self.doc.ancestors(node).any(|n| matches!(self.tag(n), "article" | "aside" | "main" | "nav" | "section"))
@@ -365,7 +371,7 @@ impl<'a> Maker<'a> {
             left -= 1;
             self.looks -= 1;
             if let Some(text) = doc.text(n).filter(|_| doc.is_text(n)) {
-                let seen = all || doc.flat_parent(n).is_some_and(|p| self.is_visible(p));
+                let seen = all || doc.flat_parent(n).is_some_and(|p| self.shows_text(p));
                 if seen {
                     // Words go on over elements within a line.
                     if text.starts_with(char::is_whitespace) && !out.is_empty() && !out.ends_with(' ') {
@@ -658,7 +664,7 @@ impl<'a> Maker<'a> {
             left -= 1;
             let (mut within, mut deep) = (parent, depth);
             if let Some(text) = doc.text(node).filter(|_| doc.is_text(node)) {
-                let seen = |p: NodeId| self.is_visible(p) && !is_blocked(doc, usable, p);
+                let seen = |p: NodeId| self.shows_text(p) && !is_blocked(doc, usable, p);
                 if text.trim().is_empty() || !doc.flat_parent(node).is_some_and(seen) {
                     continue;
                 }

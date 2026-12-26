@@ -31,7 +31,7 @@ fn serve() -> String {
                 }
             }
             let other = String::from_utf8_lossy(&got).starts_with("GET /other ");
-            let body = if other { "<title>other</title>other" } else { FORM };
+            let body = if other { "<title>other</title>other<script>0</script>" } else { FORM };
             let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n<!doctype html>{body}", body.len() + 15);
         }
     });

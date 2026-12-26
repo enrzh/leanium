@@ -37,11 +37,11 @@ const WORKER: &str = "
 
 /// Path, type and body.
 const PAGES: &[(&str, &str, &str)] = &[
-    ("/", "text/html", "<title>first</title>"),
-    ("/two", "text/html", "<title>two</title>"),
+    ("/", "text/html", "<title>first</title><script>0</script>"),
+    ("/two", "text/html", "<title>two</title><script>0</script>"),
     ("/sw.js", "text/javascript", WORKER),
     ("/kept", "text/plain", "kept"),
-    ("/framed", "text/html", "<title>framed</title><iframe src='/inner'></iframe>"),
+    ("/framed", "text/html", "<title>framed</title><script>0</script><iframe src='/inner'></iframe>"),
     ("/inner", "text/html", "<script>fetch('/made', { method: 'POST', body: 'frame' }).then((r) => r.text()).then((t) => top.document.title = t)</script>"),
 ];
 

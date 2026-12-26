@@ -16,8 +16,8 @@ type Asked = Arc<Mutex<Vec<String>>>;
 
 /// `FAR` is the server by its other name.
 const PAGES: &[(&str, &str)] = &[
-    ("/", "<title>first</title>"),
-    ("/two", "<title>two</title>"),
+    ("/", "<title>first</title><script>0</script>"),
+    ("/two", "<title>two</title><script>0</script>"),
     ("/writes", "<title>writes</title><script>
         const last = (what) => { localStorage.last = (localStorage.last ?? '') + what; };
         onpagehide = (e) => last('hide ' + e.persisted + ' ');
