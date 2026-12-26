@@ -1617,7 +1617,8 @@ impl JsHost for ShellHost {
     }
 
     fn webgl_open(&mut self, id: CanvasId, width: u32, height: u32, attributes: GlAttributes) -> Option<[u32; 2]> {
-        self.canvases.borrow_mut().webgl_open(id, width, height, attributes)
+        let origin = self.security().origin().clone();
+        self.canvases.borrow_mut().webgl_open(id, width, height, attributes, &origin)
     }
 
     fn webgl(&mut self, id: CanvasId, call: u32, numbers: &[f64], data: GlData) -> GlAnswer {

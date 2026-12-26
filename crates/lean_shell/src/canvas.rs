@@ -247,8 +247,8 @@ impl Canvases {
 
     // ----- WebGL, see `webgl.rs` -----
 
-    pub fn webgl_open(&mut self, id: js::CanvasId, width: u32, height: u32, attributes: js::GlAttributes) -> Option<[u32; 2]> {
-        self.gl.open(id, width, height, attributes)
+    pub fn webgl_open(&mut self, id: js::CanvasId, width: u32, height: u32, attributes: js::GlAttributes, origin: &crate::security::Origin) -> Option<[u32; 2]> {
+        self.gl.open(id, width, height, attributes, origin)
     }
 
     pub fn webgl(&mut self, id: js::CanvasId, call: u32, numbers: &[f64], data: js::GlData) -> js::GlAnswer {
