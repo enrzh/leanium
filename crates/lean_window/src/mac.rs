@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use lean_sys::{AppEvent, WindowReader};
+use lean_sys::{AppEvent, RowAction, TitleButtons, WindowReader};
 use lean_window::input::{Key, Mods};
 use lean_window::Browser;
 use winit::event_loop::EventLoopProxy;
@@ -48,6 +48,34 @@ impl Reader {
             self.0.tell(reading.update());
         }
         true
+    }
+}
+
+/// Has the tabs beside the buttons of the window, or alone in the row where those are gone.
+/// `scale` is how many pixels a CSS px has.
+pub fn fit_row(browser: &mut Browser, window: &Window, buttons: Option<&TitleButtons>, scale: f32) {
+    let Some(buttons) = buttons else { return };
+    if window.fullscreen().is_some() {
+        return browser.set_title_row(None);
+    }
+    buttons.place();
+    let by = (window.scale_factor() / f64::from(scale)) as f32;
+    let (left, right) = buttons.taken();
+    browser.set_title_row(Some((left as f32 * by, right as f32 * by)));
+}
+
+/// The primary button went down on a free place of the row: it moves the window, and twice does
+/// what the user has set in the system.
+pub fn press_row(window: &Window) {
+    if lean_sys::click_count() < 2 {
+        // Fails only if there is nothing to follow.
+        let _ = window.drag_window();
+        return;
+    }
+    match lean_sys::double_click_action() {
+        RowAction::Zoom => window.set_maximized(!window.is_maximized()),
+        RowAction::Minimize => window.set_minimized(true),
+        RowAction::None => {}
     }
 }
 

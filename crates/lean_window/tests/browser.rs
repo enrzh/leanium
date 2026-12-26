@@ -2332,3 +2332,45 @@ fn scrolling_and_typing_under_a_script_that_has_measured() {
     assert_eq!(t.eval("i.value + ' ' + p.offsetLeft"), "abc 0");
     assert_eq!((t.color(20.0, 2.0, 1.0), t.color(220.0, 2.0, 1.0)), (0xff0000, 0xffffff));
 }
+
+#[test]
+fn a_press_in_the_row_of_the_tabs() {
+    let site = Site::new("row", &[("one.html", "one"), ("two.html", "two")]);
+    let mut t = Bench::new(1.0);
+    t.open(&site.url("one.html"));
+    t.b.open_tab(&site.url("two.html"), false, Instant::now());
+    t.settle();
+    let on = |t: &mut Bench, x: f32, y: f32| {
+        t.b.pointer_moved(x, y);
+        t.b.is_on_title_row()
+    };
+    let width = SIZE.0 as f32;
+    assert!(!on(&mut t, width - 10.0, 10.0), "the system has a bar of its own");
+    t.b.set_title_row(Some((78.0, 0.0)));
+    assert!(t.b.needs_frame());
+    t.settle();
+    assert!(on(&mut t, width - 10.0, 10.0) && on(&mut t, 40.0, 10.0));
+    // Neither tabs and their crosses, nor what is below them, moves the window.
+    let start = [80.0, 90.0, 290.0, 310.0];
+    assert!(start.into_iter().all(|x| !on(&mut t, x, 10.0)));
+    assert!(!on(&mut t, width - 10.0, 40.0) && !on(&mut t, width - 10.0, HEIGHT + 10.0) && !on(&mut t, -1.0, 10.0));
+    t.click(90.0, 10.0);
+    assert_eq!(t.b.title(), "one.html", "the first tab is beside the buttons");
+    t.settle();
+    // A press on the free place leaves the address, as any other does.
+    t.key(if cfg!(target_os = "macos") { "cmd+l" } else { "ctrl+l" });
+    assert!(on(&mut t, width - 10.0, 10.0) && t.b.takes_text());
+    t.click(width - 10.0, 10.0);
+    assert!(!t.b.takes_text() && t.b.tab_count().0 == 2);
+    // In full screen there are no buttons, and nothing to move.
+    t.b.set_title_row(None);
+    assert!(!on(&mut t, width - 10.0, 10.0));
+    t.click(10.0, 10.0);
+    assert_eq!(t.b.title(), "one.html");
+    // There is room to take hold of the window however many tabs there are.
+    t.b.set_title_row(Some((78.0, 0.0)));
+    for _ in 0..40 {
+        t.b.open_tab("about:blank", true, Instant::now());
+    }
+    assert!(on(&mut t, width - 30.0, 10.0));
+}

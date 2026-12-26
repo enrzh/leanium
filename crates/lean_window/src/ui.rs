@@ -19,7 +19,7 @@ use crate::tiles::{new_id, to_argb, Image};
 use crate::urlbar::LineEdit;
 
 /// Height of the tab strip.
-const TABS: f32 = 34.0;
+pub const TABS: f32 = 34.0;
 /// Height of the toolbar below it.
 const TOOLBAR: f32 = 40.0;
 /// Height of both.
@@ -87,6 +87,8 @@ impl Icon {
 
 /// What the toolbar shows.
 pub struct State<'a> {
+    /// Where the tabs begin and end.
+    pub ends: Ends,
     /// Tab titles.
     pub tabs: &'a [String],
     /// Their pictures, as image files.
@@ -235,31 +237,59 @@ pub(crate) fn on_end_of_find(width: f32, x: f32, y: f32) -> bool {
     (TABS..HEIGHT).contains(&y) && (width - 8.0 - 28.0..width - 8.0).contains(&x)
 }
 
-fn tab_width(width: f32, count: usize) -> f32 {
-    ((width - NEW_TAB - 8.0) / count.max(1) as f32).clamp(24.0, TAB_MAX)
+/// Where the tabs begin, and how much of the strip is left behind the last thing in it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ends {
+    /// From the left end of the window.
+    pub left: f32,
+    /// From the right one.
+    pub right: f32,
+}
+
+/// So much of the strip is always free, to move the window with, if that has no other bar.
+const FREE: f32 = 60.0;
+
+impl Default for Ends {
+    /// Those of a strip under the bar of the system.
+    fn default() -> Ends {
+        Ends { left: 4.0, right: 4.0 }
+    }
+}
+
+impl Ends {
+    /// Those of a strip that is the bar of the window, whose buttons take so much of it at the
+    /// left or at the right.
+    pub fn beside(left: f32, right: f32) -> Ends {
+        Ends { left: left.max(4.0), right: right.max(0.0) + FREE }
+    }
+
+    /// Tabs become as narrow as it takes for all of them to be there.
+    fn tab_width(self, width: f32, count: usize) -> f32 {
+        ((width - self.left - NEW_TAB - self.right) / count.max(1) as f32).clamp(1.0, TAB_MAX)
+    }
 }
 
 /// What lies at a point of a toolbar `width` wide with `tabs` tabs.
-pub fn zone_at(width: f32, tabs: usize, x: f32, y: f32) -> Option<Zone> {
+pub fn zone_at(width: f32, ends: Ends, tabs: usize, x: f32, y: f32) -> Option<Zone> {
     if y < 0.0 || x < 0.0 {
         return None;
     }
     if y < TABS {
-        let w = tab_width(width, tabs);
-        let i = ((x - 4.0) / w).floor();
+        let w = ends.tab_width(width, tabs);
+        let i = ((x - ends.left) / w).floor();
         if i < 0.0 {
             return None;
         }
         let i = i as usize;
         if i < tabs {
-            let close = w >= 60.0 && x - 4.0 - i as f32 * w > w - 24.0;
+            let close = w >= 60.0 && x - ends.left - i as f32 * w > w - 24.0;
             return Some(if close {
                 Zone::CloseTab(i)
             } else {
                 Zone::Tab(i)
             });
         }
-        return (x < 4.0 + tabs as f32 * w + NEW_TAB).then_some(Zone::NewTab);
+        return (x < ends.left + tabs as f32 * w + NEW_TAB).then_some(Zone::NewTab);
     }
     if y >= HEIGHT {
         return None;
@@ -275,13 +305,13 @@ pub fn zone_at(width: f32, tabs: usize, x: f32, y: f32) -> Option<Zone> {
 
 /// Where a part of the bars is, for those who do not see it. `width` is that of the window,
 /// and `downloads` whether the button for them is there.
-pub(crate) fn place_of(zone: Zone, width: f32, tabs: usize, downloads: bool) -> Rect {
-    let wide = tab_width(width, tabs);
+pub(crate) fn place_of(zone: Zone, width: f32, ends: Ends, tabs: usize, downloads: bool) -> Rect {
+    let wide = ends.tab_width(width, tabs);
     let button = |i: f32| Rect::new(8.0 + i * BUTTON + 1.0, TABS + 5.0, 30.0, 30.0);
     match zone {
-        Zone::Tab(i) => Rect::new(4.0 + i as f32 * wide, 5.0, wide, TABS - 5.0),
-        Zone::CloseTab(i) => Rect::new(4.0 + (i + 1) as f32 * wide - 24.0, 11.0, 18.0, 18.0),
-        Zone::NewTab => Rect::new(4.0 + tabs as f32 * wide + 3.0, 5.0, 26.0, 26.0),
+        Zone::Tab(i) => Rect::new(ends.left + i as f32 * wide, 5.0, wide, TABS - 5.0),
+        Zone::CloseTab(i) => Rect::new(ends.left + (i + 1) as f32 * wide - 24.0, 11.0, 18.0, 18.0),
+        Zone::NewTab => Rect::new(ends.left + tabs as f32 * wide + 3.0, 5.0, 26.0, 26.0),
         Zone::Back => button(0.0),
         Zone::Forward => button(1.0),
         Zone::Reload => button(2.0),
@@ -485,14 +515,15 @@ impl Toolbar {
         l.fill_rect(Rect::new(0.0, 0.0, w, TABS), STRIP);
         l.fill_rect(Rect::new(0.0, TABS, w, TOOLBAR), SURFACE);
 
-        let tw = tab_width(w, s.tabs.len());
+        let left = s.ends.left;
+        let tw = s.ends.tab_width(w, s.tabs.len());
         for (i, title) in s.tabs.iter().enumerate() {
-            let r = Rect::new(4.0 + i as f32 * tw, 5.0, tw, TABS - 5.0);
+            let r = Rect::new(left + i as f32 * tw, 5.0, tw, TABS - 5.0);
             let over = matches!(s.hover, Some(Zone::Tab(h) | Zone::CloseTab(h)) if h == i);
             let radii = CornerRadii {
                 bottom_left: (0.0, 0.0),
                 bottom_right: (0.0, 0.0),
-                ..CornerRadii::uniform(8.0)
+                ..CornerRadii::uniform(8.0f32.min(tw / 2.0))
             };
             if i == s.active {
                 l.fill_rounded_rect(r, radii, SURFACE);
@@ -519,7 +550,7 @@ impl Toolbar {
                 self.centered(&mut l, "×", 15.0, c, INK);
             }
         }
-        let plus = Rect::new(4.0 + s.tabs.len() as f32 * tw + 3.0, 5.0, 26.0, 26.0);
+        let plus = Rect::new(left + s.tabs.len() as f32 * tw + 3.0, 5.0, 26.0, 26.0);
         if s.hover == Some(Zone::NewTab) {
             l.fill_rounded_rect(plus, CornerRadii::uniform(13.0), HOVER);
         }
@@ -853,7 +884,7 @@ mod tests {
 
     #[test]
     fn zones() {
-        let at = |x, y| zone_at(1000.0, 2, x, y);
+        let at = |x, y| zone_at(1000.0, Ends::default(), 2, x, y);
         assert_eq!(at(20.0, 10.0), Some(Zone::Tab(0)));
         assert_eq!(at(4.0 + TAB_MAX - 10.0, 10.0), Some(Zone::CloseTab(0)));
         assert_eq!(at(4.0 + TAB_MAX + 30.0, 10.0), Some(Zone::Tab(1)));
@@ -865,7 +896,28 @@ mod tests {
         assert_eq!(at(500.0, 50.0), Some(Zone::UrlBar));
         assert_eq!(at(500.0, HEIGHT), None);
         // Many tabs shrink and lose their cross.
-        assert_eq!(zone_at(400.0, 10, 4.0 + 35.0, 10.0), Some(Zone::Tab(0)));
+        assert_eq!(zone_at(400.0, Ends::default(), 10, 4.0 + 35.0, 10.0), Some(Zone::Tab(0)));
+    }
+
+    #[test]
+    fn tabs_stand_beside_the_buttons_of_the_window() {
+        for (ends, width) in [(Ends::beside(78.0, 0.0), 1000.0), (Ends::beside(0.0, 78.0), 1000.0), (Ends::beside(78.0, 0.0), 300.0)] {
+            for tabs in [1, 2, 9, 40, 100] {
+                let at = |x| zone_at(width, ends, tabs, x, 10.0);
+                assert_eq!(at(ends.left - 1.0), None, "that is for the buttons");
+                assert_eq!(at(ends.left + 0.5), Some(Zone::Tab(0)));
+                // What is drawn is what is clicked, and there is always something to move the window with.
+                let plus = place_of(Zone::NewTab, width, ends, tabs, false);
+                assert_eq!(at(plus.x + 13.0), Some(Zone::NewTab), "{tabs}");
+                assert!(plus.right() <= width - ends.right && at(width - ends.right + 1.0).is_none(), "{tabs} in {width}");
+                assert!(width - ends.right + 1.0 < width - 50.0);
+                let last = place_of(Zone::Tab(tabs - 1), width, ends, tabs, false);
+                assert_eq!(at(last.x + last.width * 0.3), Some(Zone::Tab(tabs - 1)));
+            }
+        }
+        // The bar below does not move.
+        assert_eq!(zone_at(1000.0, Ends::beside(78.0, 0.0), 2, 20.0, 50.0), Some(Zone::Back));
+        assert_eq!(Ends::beside(0.0, 0.0).left, Ends::default().left);
     }
 
     #[test]
@@ -943,6 +995,7 @@ mod tests {
         let mut edit = LineEdit::default();
         edit.set("example.org");
         let state = State {
+            ends: Ends::default(),
             tabs: &["One".into(), "Two".into()],
             icons: &[None, None],
             active: 1,
