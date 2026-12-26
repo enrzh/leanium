@@ -4,10 +4,12 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use super::Browser;
 use crate::transfer::{self, Found, Login};
 use crate::import;
+use crate::urlbar::interpret;
 
 /// The name that a file with logins has unless the user gives it another one.
 const EXPORTED: &str = "Leanium Passwords.csv";
@@ -18,6 +20,8 @@ pub(super) enum Wanted {
     Logins,
     Bookmarks,
     Export,
+    /// To be shown in a tab.
+    Page,
 }
 
 /// What came of it.
@@ -28,6 +32,7 @@ enum Chosen {
     Logins(Found),
     Bookmarks(String),
     Export(PathBuf),
+    Page(PathBuf),
 }
 
 #[derive(Default)]
@@ -38,6 +43,7 @@ fn read(path: &Path, wanted: Wanted) -> Chosen {
         Wanted::Logins => transfer::read(path).map(Chosen::Logins),
         Wanted::Bookmarks => path.to_str().ok_or_else(|| "This name cannot be read".into()).and_then(import::read).map(Chosen::Bookmarks),
         Wanted::Export => Ok(Chosen::Export(path.to_owned())),
+        Wanted::Page => Ok(Chosen::Page(path.to_owned())),
     };
     read.unwrap_or_else(Chosen::Failed)
 }
@@ -79,6 +85,10 @@ impl Browser {
             Chosen::Logins(found) => self.preview(found),
             Chosen::Bookmarks(text) => self.import_text(&text),
             Chosen::Export(path) => self.export_logins(&path),
+            Chosen::Page(path) => match path.to_str().and_then(|p| interpret(p, &self.options.search_url)) {
+                Some(url) => self.open_tab(&url, false, Instant::now()),
+                None => self.tell("This name cannot be read".into()),
+            },
         }
     }
 

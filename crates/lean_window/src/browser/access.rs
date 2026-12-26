@@ -291,7 +291,7 @@ impl Browser {
     fn read_bars(&self, p: &mut Parts, w: f32) -> Option<u64> {
         let downloads = !self.downloads.is_empty();
         let count = self.tabs.len();
-        let place = |zone| ui::place_of(zone, w, count, downloads);
+        let place = |zone| ui::place_of(zone, w, self.ends, count, downloads);
         let strip = p.add(0, STRIP, Role::TabList, "Tabs", Rect::new(0.0, 0.0, w, ui::HEIGHT - 40.0));
         for (i, t) in self.tabs.iter().enumerate().take(MOST) {
             let (title, id) = (t.title(), t.number.part());

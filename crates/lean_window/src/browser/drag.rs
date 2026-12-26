@@ -11,6 +11,8 @@
 //! pointer and the keyboard are for the pages again, whether or not that has said what it did. Names of files stay
 //! here until they are dropped: before, a page hears of their types only.
 //!
+//! At the upper and the lower end of the page, it scrolls.
+//!
 //! SEAM: the user sees the first words of what he drags, not the picture that `setDragImage`
 //! names. Files that the page has no use for are not opened. What was dragged out of the window
 //! cannot come back in.
@@ -27,11 +29,16 @@ use lean_sys::Outgoing;
 use super::{Above, Browser};
 use crate::input::{Key, Mods};
 use crate::page::PageId;
+use crate::ui;
 
 /// The page hears of movements at most so often,
 const OFTEN: Duration = Duration::from_millis(30);
 /// and of a drag that rests as well.
 const RESTS: Duration = Duration::from_millis(200);
+/// So near to the end of the page area it scrolls (CSS px),
+const EDGE: f32 = 36.0;
+/// and at most so far between two movements that the page hears of.
+const STRIDE: f32 = 24.0;
 /// So long a page may take to say what it did with what was dropped.
 const PATIENCE: Duration = Duration::from_secs(5);
 
@@ -92,6 +99,13 @@ impl State {
             _ => Cursor::NoDrop,
         })
     }
+}
+
+/// How far to scroll at these distances from the upper and the lower end.
+fn stride(above: f32, below: f32) -> f32 {
+    let near = |far: f32| ((EDGE - far.max(0.0)) / EDGE).max(0.0) * STRIDE;
+    // In a very low window both are near.
+    if above < below { -near(above) } else { near(below) }
 }
 
 impl Browser {
@@ -179,8 +193,31 @@ impl Browser {
         self.dirty = true;
         if !(self.leaves_window() && self.drag_out(now)) && due {
             self.go_on_dragging(now);
+            self.scroll_at_edge(now);
         }
         true
+    }
+
+    /// Scrolls if it is held at the upper or lower end of the page, and goes on with that.
+    fn scroll_at_edge(&mut self, now: Instant) {
+        if self.is_covered() || !self.dragging.going.as_ref().is_some_and(|g| g.over && g.dropped.is_none()) {
+            return;
+        }
+        let (top, bottom) = (ui::HEIGHT, self.size.1 as f32 / self.scale);
+        let by = stride(self.pointer.1 - top, bottom - self.pointer.1);
+        let old = self.scroll().0;
+        if by != 0.0 {
+            // Not as with two fingers, which pull at the ends of the page.
+            if self.shown_mut().is_some_and(|s| (s.target = None, s.scroll.by(0.0, by)).1) {
+                self.after_move(now);
+            }
+        }
+        if self.scroll().0 != old {
+            if let Some(g) = &mut self.dragging.going {
+                // Something else is under the pointer now.
+                g.moved = true;
+            }
+        }
     }
 
     fn leaves_window(&self) -> bool {
@@ -299,7 +336,10 @@ impl Browser {
         match g.dropped {
             Some(at) if now >= at + PATIENCE => self.end_drag(0),
             Some(_) => {}
-            None if now >= g.told + if g.moved { OFTEN } else { RESTS } => self.go_on_dragging(now),
+            None if now >= g.told + if g.moved { OFTEN } else { RESTS } => {
+                self.go_on_dragging(now);
+                self.scroll_at_edge(now);
+            }
             None => {}
         }
     }
@@ -361,5 +401,17 @@ impl Browser {
         let (pixels, size) = self.toolbar.panel(&[short], self.scale);
         let px = |v: f32| (v * self.scale).round() as i32;
         Some(Above::new((px(self.pointer.0 + 12.0), px(self.pointer.1 + 12.0)), pixels, size.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn it_scrolls_at_the_ends_only() {
+        assert_eq!((stride(0.0, 500.0), stride(500.0, 0.0)), (-STRIDE, STRIDE));
+        assert_eq!((stride(200.0, 200.0), stride(EDGE, 500.0)), (0.0, 0.0));
+        assert!(stride(500.0, 10.0) > stride(500.0, 30.0) && stride(500.0, 30.0) > 0.0);
     }
 }

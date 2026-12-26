@@ -793,6 +793,7 @@ impl Browser {
             (differ.len(), format!("{} with another password than the saved one", differ.len())),
             (twice, format!("{twice} more than once in the file; the first one counts")),
             (found.left_out, format!("{} left out: no login, or none for a page with https", found.left_out)),
+            (found.cut, format!("{} with a note or one-time code, which Leanium does not keep", found.cut)),
             (new.len().saturating_sub(room), format!("There is only room for {room} more")),
         ];
         let mut lines: Vec<String> = lines.into_iter().filter(|l| l.0 > 0).map(|l| l.1).collect();
