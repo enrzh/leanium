@@ -268,7 +268,8 @@ impl Table {
                 refused = true;
             }
         }
-        refused && self.exceptions(asked, &seen, &mut work) == 0
+        // If there was too much to do, an exception may have been missed.
+        refused && self.exceptions(asked, &seen, &mut work) == 0 && work < MAX_WORK
     }
 
     /// What exceptions say of a document as a whole: bits of `rule::OF_PAGES`.
@@ -405,24 +406,33 @@ fn matches(rule: &Rule, seen: &Seen, work: &mut u32) -> bool {
     glob(text, 0, rule.text, rule.flags & START != 0, end, work)
 }
 
-/// Where a part of a pattern ends if it stands at `from`. `^` is any sign that separates, or the
+/// Where a part of a pattern ends if it stands at `from`, and what it costs to see that: one for
+/// every few signs that were looked at.
+fn weighed(text: &[u8], from: usize, part: &[u8], work: &mut u32) -> Option<usize> {
+    let (to, seen) = stands(text, from, part);
+    *work = work.saturating_add(1 + (seen / 8) as u32);
+    to
+}
+
+/// Where a part of a pattern ends if it stands at `from`, and how many of its signs were looked
+/// at. `^` is any sign that separates, or the
 /// end of the address.
-fn stands(text: &[u8], from: usize, part: &[u8]) -> Option<usize> {
+fn stands(text: &[u8], from: usize, part: &[u8]) -> (Option<usize>, usize) {
     for (i, p) in part.iter().enumerate() {
         match (text.get(from + i), p) {
-            (None, b'^') if i + 1 == part.len() => return Some(text.len()),
-            (None, _) => return None,
-            (Some(t), b'^') if t.is_ascii_alphanumeric() || matches!(t, b'_' | b'-' | b'.' | b'%') => return None,
+            (None, b'^') if i + 1 == part.len() => return (Some(text.len()), i),
+            (None, _) => return (None, i),
+            (Some(t), b'^') if t.is_ascii_alphanumeric() || matches!(t, b'_' | b'-' | b'.' | b'%') => return (None, i),
             (Some(_), b'^') => {}
-            (Some(t), p) if t != p => return None,
+            (Some(t), p) if t != p => return (None, i),
             _ => {}
         }
     }
-    Some(from + part.len())
+    (Some(from + part.len()), part.len())
 }
 
 /// Whether a pattern with `*` fits from a place on, or with `fixed` just there; with `end` it
-/// has to go to the end.
+/// has to go to the end. It fits nowhere once there was too much [work](MAX_WORK).
 fn glob(text: &[u8], from: usize, pattern: &[u8], fixed: bool, end: bool, work: &mut u32) -> bool {
     let mut at = from;
     let mut parts = pattern.split(|b| *b == b'*').enumerate().peekable();
@@ -430,7 +440,7 @@ fn glob(text: &[u8], from: usize, pattern: &[u8], fixed: bool, end: bool, work: 
         let is_last = parts.peek().is_none();
         let ends = |to: usize| !(is_last && end) || to == text.len();
         if i == 0 && fixed {
-            match stands(text, at, part).filter(|to| ends(*to)) {
+            match weighed(text, at, part, work).filter(|to| ends(*to)) {
                 Some(to) => at = to,
                 None => return false,
             }
@@ -440,10 +450,20 @@ fn glob(text: &[u8], from: usize, pattern: &[u8], fixed: bool, end: bool, work: 
             at = at.max(text.len().saturating_sub(part.len()));
         }
         let first = part.first().copied().filter(|b| *b != b'^');
-        let found = (at..=text.len()).find_map(|i| {
-            *work = work.saturating_add(1);
-            (first.is_none() || text.get(i).copied() == first).then(|| stands(text, i, part).filter(|to| ends(*to))).flatten()
-        });
+        let mut found = None;
+        for i in at..=text.len() {
+            if *work >= MAX_WORK {
+                return false;
+            }
+            if first.is_some() && text.get(i).copied() != first {
+                *work += 1;
+                continue;
+            }
+            found = weighed(text, i, part, work).filter(|to| ends(*to));
+            if found.is_some() {
+                break;
+            }
+        }
         match found {
             Some(to) => at = to,
             None => return false,
@@ -773,7 +793,28 @@ mod tests {
         for rule in seen.names().iter().flat_map(|n| t.below(*n)).filter_map(|p| t.rule(p)) {
             t.fits(&rule, &asked, &seen, &mut work);
         }
-        assert!(work < 2 * MAX_WORK, "{work}");
+        assert!(work < MAX_WORK + 5000, "{work}");
+    }
+
+    #[test]
+    fn a_single_rule_cannot_either() {
+        // At every place of the address nearly all of the pattern fits.
+        let rule = |allow: &str| format!("{allow}/word/*{}b\n", "a".repeat(800));
+        let url = |end: &str| format!("https://a.test/word/{}{end}", "a".repeat(100_000));
+        let (long, fits) = (url(""), format!("https://a.test/word/{}b", "a".repeat(900)));
+        let asked = |url| Asked { url, by: "", third: true, kind: IMAGE };
+        let t = table(&rule(""));
+        let seen = Seen::new(&asked(&long));
+        let mut work = 0;
+        for rule in seen.names().iter().flat_map(|n| t.below(*n)).filter_map(|p| t.rule(p)) {
+            assert!(!t.fits(&rule, &asked(&long), &seen, &mut work));
+        }
+        assert!((MAX_WORK..MAX_WORK + 200).contains(&work), "{work}");
+        assert!(t.refuses(&asked(&fits)));
+        // An exception that nobody has got to the end of may have held.
+        let t = table(&format!("/word/\n{}", rule("@@")));
+        assert!(!t.refuses(&asked(&long)) && !t.refuses(&asked(&fits)));
+        assert!(t.refuses(&asked("https://a.test/word/x")));
     }
 
     #[test]
