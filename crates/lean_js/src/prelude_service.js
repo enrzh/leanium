@@ -349,7 +349,7 @@
       get type() { return 'window'; }
       postMessage(data, options) {
         if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
-        work().outgoing(data, options, (...packed) => rare(6).service('post', 0, [this.id], null, ...packed));
+        work().outgoing(data, options, (...packed) => rare(6).service('post', 0, [this.#fields[0]], null, ...packed));
       }
     }
     tag(Client);

@@ -320,19 +320,25 @@ impl State {
         for seat in &part.seats {
             seat.post.tell("changed", u32::from(gone), texts.clone());
         }
-        for running in self.running.iter().filter(|w| r.slots.contains(&Some(w.version))) {
+        for running in self.running_at(place).filter(|w| r.slots.contains(&Some(w.version))) {
             running.send(ServiceNote::new("changed", u32::from(gone), texts.clone()));
         }
     }
 
-    fn alive(&self, version: u32) -> Option<Arc<Running>> {
-        self.running.iter().find(|w| w.version == version && !w.is_over()).cloned()
+    /// Those that run for a place. A number of a version means nothing without
+    /// that: script may have made it up.
+    fn running_at<'a>(&'a self, place: &'a Place) -> impl Iterator<Item = &'a Arc<Running>> {
+        self.running.iter().filter(move |w| w.place == *place)
+    }
+
+    fn alive(&self, place: &Place, version: u32) -> Option<Arc<Running>> {
+        self.running_at(place).find(|w| w.version == version && !w.is_over()).cloned()
     }
 
     /// Has the worker of a version run. One that is `new` is given with its
     /// registration, which does not have it yet.
     fn run(&mut self, hub: &Arc<Hub>, place: &Place, version: u32, new: Option<u32>) -> Result<Arc<Running>, String> {
-        if let Some(running) = self.alive(version) {
+        if let Some(running) = self.alive(place, version) {
             return Ok(running);
         }
         self.running.retain(|w| !w.is_over());
@@ -525,7 +531,7 @@ impl Guest {
                 let (Ok(version), Some(parcel)) = (text(0).parse(), parcel) else { return Ok(String::new()) };
                 let from = part.seats.iter().find(|s| s.id == self.id).map(client_texts).unwrap_or_default();
                 // One that is redundant may still run.
-                let running = match state.alive(version) {
+                let running = match state.alive(&self.place, version) {
                     Some(running) => Ok(running),
                     None => state.run(&self.hub, &self.place, version, None),
                 };
@@ -598,7 +604,7 @@ impl Hub {
                 let post = part.seats.iter().find(|s| s.id == first).map(|s| s.post.clone());
                 if let Some(post) = post {
                     post.send(ServiceNote { parcel, ..ServiceNote::new("message", 0, from) });
-                } else if let Some(other) = first.parse().ok().and_then(|v| state.alive(v)) {
+                } else if let Some(other) = first.parse().ok().and_then(|v| state.alive(place, v)) {
                     // `registration.active.postMessage()` of a worker itself.
                     drop(state);
                     other.begin(ServiceNote { parcel, ..ServiceNote::new("message", 0, Vec::new()) }, false);

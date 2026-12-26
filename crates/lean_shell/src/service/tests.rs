@@ -11,6 +11,54 @@ fn url(text: &str) -> Url {
     Url::parse(text).unwrap()
 }
 
+const SITE: &str = "https://a.test/sw.js";
+
+/// Has a worker run for a page of `SITE`, as if it was installed.
+fn run(c: &Arc<Client>, page: &PageSecurity, script: &str) -> (Arc<Hub>, Place, Arc<Running>) {
+    welcome(c, page, false);
+    let guest = page.guest().unwrap();
+    let (hub, place) = (guest.hub.clone(), guest.place.clone());
+    let scripts = Scripts::default();
+    lock(&scripts.0).insert(SITE.to_owned(), shelf::Script { mime: "text/javascript".into(), text: script.to_owned() });
+    let state = &mut *lock(&hub.state);
+    let part = state.parts.get_mut(&place).unwrap();
+    let slots = [None, None, Some(5)];
+    part.registrations.push(Registration { id: 4, scope: "https://a.test/".into(), via: "imports".into(), slots, checked: SystemTime::now(), gone: false, moving: false });
+    let version = Version {
+        id: 5,
+        url: url(SITE),
+        module: false,
+        phase: Phase::Activated,
+        skips: false,
+        hears: true,
+        space: AddressSpace::Public,
+        headers: Vec::new(),
+        fresh: Some(Arc::new(scripts)),
+        seen: Weak::new(),
+    };
+    part.versions.insert(5, version);
+    let running = state.run(&hub, &place, 5, None).unwrap();
+    (hub.clone(), place, running)
+}
+
+#[test]
+fn nobody_reaches_the_worker_of_another_place() {
+    let c = client(Profile::ephemeral());
+    let page = PageSecurity::new(&url("https://a.test/"), &[], None);
+    let (hub, place, running) = run(&c, &page, "0");
+    let state = &mut *lock(&hub.state);
+    assert!(Arc::ptr_eq(&state.alive(&place, 5).unwrap(), &running));
+    let others = [
+        Place { origin: "https://b.test".into(), ..place.clone() },
+        Place { site: "https://b.test".into(), ..place.clone() },
+    ];
+    for other in others {
+        assert!(state.alive(&other, 5).is_none());
+        assert_eq!(state.running_at(&other).count(), 0);
+        assert!(state.run(&hub, &other, 5, None).is_err());
+    }
+}
+
 #[test]
 fn nothing_is_left_of_a_profile_that_is_closed() {
     let c = client(Profile::ephemeral());

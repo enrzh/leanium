@@ -155,7 +155,7 @@ impl State {
         }
         old.into_iter().flatten().for_each(|version| part.forget(version));
         self.broadcast(place, id, true);
-        for running in self.running.iter().filter(|w| old.contains(&Some(w.version))) {
+        for running in self.running_at(place).filter(|w| old.contains(&Some(w.version))) {
             running.end();
         }
         if let Some(part) = self.parts.get_mut(place) {
@@ -385,7 +385,7 @@ impl Hub {
         }
         if let Some(old) = waited {
             part.forget(old);
-            state.running.iter().filter(|w| w.version == old).for_each(|w| w.end());
+            state.running_at(place).filter(|w| w.version == old).for_each(|w| w.end());
         }
         state.broadcast(place, registration, false);
         Ok(())

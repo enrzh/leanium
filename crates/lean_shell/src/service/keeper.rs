@@ -314,7 +314,7 @@ impl Running {
         }
         self.end();
         if let Some(hub) = hub.upgrade() {
-            lock(&hub.state).running.retain(|w| w.version != self.version || !w.is_over());
+            lock(&hub.state).running.retain(|w| !Arc::ptr_eq(w, &self));
             hub.turn.notify_all();
         }
     }
