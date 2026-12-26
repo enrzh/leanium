@@ -83,7 +83,7 @@ impl<T: Send + 'static, R: Send + 'static> Fetcher<T, R> {
         budget: &Arc<Budget>,
         workers: usize,
         wake: &Wake,
-        prepare: fn(&Job, &PageSecurity, SubresourceResponse) -> Result<R, String>,
+        prepare: impl Fn(&Job, &PageSecurity, SubresourceResponse) -> Result<R, String> + Copy + Send + 'static,
     ) -> Self {
         let (jobs, queue) = mpsc::channel::<(T, Job, Arc<PageSecurity>)>();
         let (tx, results) = mpsc::channel();

@@ -21,6 +21,7 @@ use super::meta;
 use super::navigate::Confinement;
 use super::origin::Origin;
 use super::page::{Inner, PageSecurity};
+use crate::blocker::Tally;
 use crate::held::Held;
 use crate::stream::HELD;
 
