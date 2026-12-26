@@ -1443,7 +1443,8 @@ impl Reader<'_> {
             base => {
                 let value = format!("{}{}", reg(0), SIDES[usize::from(ty.rows)]);
                 match base {
-                    Base::Int => format!("whole({value})"),
+                    // The host puts their bits there.
+                    Base::Int => format!("as_type<{}>({value})", name_of(Type::new(Base::Int, 1, ty.rows))),
                     Base::Bool => format!("({value} != {})", zero(Type::new(Base::Float, 1, ty.rows))),
                     _ => value,
                 }

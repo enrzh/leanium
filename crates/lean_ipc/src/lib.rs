@@ -1,6 +1,6 @@
 //! `lean_ipc`: how the browser talks to the processes that work for it.
 //!
-//! Such a helper runs a page, or later decodes media. It works on what comes
+//! Such a helper runs a page, decodes media, or draws with the graphics processor. It works on what comes
 //! from the network, so it may be taken over, and then it sends whatever it
 //! likes. Everything here treats the other end that way: nothing it sends makes
 //! this one panic, wait without end, or take more memory than was agreed on.
@@ -28,6 +28,7 @@
 //! - [`cast`]: their `BroadcastChannel`s.
 //! - [`devices`]: its decoders and loudspeakers.
 //! - [`media`]: files and pictures for the decoders of the system.
+//! - [`gl`]: WebGL, for the process that has the graphics processor.
 //! - [`helper`]: starts and ends the process.
 //!
 //! What this cannot do: whether a message is *allowed* depends on what the
@@ -35,7 +36,8 @@
 //! site in it. Numbers of documents only say which one of its own a helper
 //! means; the browser looks up in its own table what that one may do.
 //!
-//! There is no shared memory yet, and no named object of the system anywhere.
+//! Memory is shared only for pictures of WebGL, `lean_sys::Sheet`: one end writes, the others have files that can only read, and look at a copy.
+//! No object of the system keeps a name.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
@@ -50,6 +52,7 @@ pub mod favor;
 pub mod frame;
 pub mod fresh;
 pub mod frame_want;
+pub mod gl;
 pub mod helper;
 pub mod icon;
 pub mod link;

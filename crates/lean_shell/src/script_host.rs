@@ -1633,7 +1633,7 @@ impl JsHost for ShellHost {
     }
 
     fn draws_webgl(&mut self) -> bool {
-        lean_paint::webgl::available()
+        lean_gpu::available()
     }
 
     fn webgl_open(&mut self, id: CanvasId, width: u32, height: u32, attributes: GlAttributes) -> Option<[u32; 2]> {

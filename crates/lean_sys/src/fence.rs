@@ -145,8 +145,52 @@ pub fn confine_decoder(what: Decodes) -> io::Result<()> {
     confine(&std::ffi::CString::new(profile)?)
 }
 
+/// Fences in the process that draws with the graphics processor for WebGL, for all pages. It may ask for the size of
+/// a page of memory and the number of processors, which Rust starts no thread without, and speak to
+/// `com.apple.MTLCompilerService`, a process of the system that compiles shaders. No file, not even of the system,
+/// no driver to open, no network, no other program, no machine code of its own.
+///
+/// The device is opened before, and with it the drivers for it, `AGXDeviceUserClient` and IOSurface; these connections
+/// stay, and are the way that is left: into the driver, with what Metal writes there. Call it before any byte of a page is here.
+///
+/// Tried on macOS 27.2 (arm64, M6) with a small Objective-C program, not with ours: with this profile and the device opened before,
+/// compiling shaders, pipelines, pictures, cubes, levels, depth, blending, 512 MB of buffers, more queues, three
+/// compilers at once and drawing into shared memory all work. Without the service no shader compiles; opened behind the fence there is no device.
+/// `IOSurfaceCreate` works too, also without a rule for it.
+/// If shaders do not compile after an update of macOS, allow `(iokit-open)` and the files of [`confine_decoder`] first, and take
+/// away one after the other.
+///
+/// `Ok` and errors as with [`confine_page`]; an error, too, if there is no graphics processor.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn confine_gpu() -> io::Result<()> {
+    if !crate::metal::prepare() {
+        return Err(io::Error::other("there is no graphics processor"));
+    }
+    put_up(
+        c"(version 1)
+(deny default)
+(allow sysctl-read (sysctl-name \"hw.pagesize\") (sysctl-name \"hw.pagesize_compat\") (sysctl-name \"hw.ncpu\"))
+(allow mach-lookup (global-name \"com.apple.MTLCompilerService\"))
+",
+    )
+}
+
+/// There is no way to the graphics processor here.
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+pub fn confine_gpu() -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 #[cfg(target_os = "macos")]
 fn confine(profile: &std::ffi::CStr) -> io::Result<()> {
+    // The fence has no way to the graphics processor, so nobody shall try.
+    #[cfg(target_arch = "aarch64")]
+    crate::metal::forbid();
+    put_up(profile)
+}
+
+#[cfg(target_os = "macos")]
+fn put_up(profile: &std::ffi::CStr) -> io::Result<()> {
     use std::ffi::{c_char, c_int, CStr};
 
     extern "C" {
@@ -154,9 +198,6 @@ fn confine(profile: &std::ffi::CStr) -> io::Result<()> {
         fn sandbox_free_error(error: *mut c_char);
     }
 
-    // The fence has no way to the graphics processor, so nobody shall try.
-    #[cfg(target_arch = "aarch64")]
-    crate::metal::forbid();
     let mut error = std::ptr::null_mut();
     // SAFETY: both pointers are valid during the call, and the text ends with 0.
     // It only changes what the system lets this process do.

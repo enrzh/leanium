@@ -23,9 +23,10 @@ This produces in `<target>/release/`:
 | `leanium-watch` | started by the window; brings the tabs back after a crash |
 | `leanium-page` | one page in a fenced process, only with `--page-processes` |
 | `leanium-decode` | decodes AVIF, sound and films (H.264, VP9, AV1) with the decoders of macOS, in a fenced process |
+| `leanium-gpu` | draws WebGL for all pages, in a fenced process, only with `--webgl` or the setting |
 
-The last three have to be next to the program that starts them. Without
-`leanium-decode` there are no AVIF pictures, no sound and no films. The first build downloads and unpacks V8 through the `v8`
+The last four have to be next to the program that starts them. Without
+`leanium-decode` there are no AVIF pictures, no sound and no films, without `leanium-gpu` no WebGL. The first build downloads and unpacks V8 through the `v8`
 crate; builds with and without the `pointer-compression` feature must not share
 a target directory. Tests: `cargo test -p <crate>`.
 
@@ -87,6 +88,7 @@ this machine, and neither installed nor registered.
     crates/lean_net     HTTP/1.1 and HTTP/2, TLS, cache, cookies, WebSocket, profile
     crates/lean_ipc     messages between the browser and its helper processes
     crates/lean_decode  decoders of the system behind a fence, `leanium-decode`
+    crates/lean_gpu     WebGL behind a fence, `leanium-gpu`
     crates/lean_style   CSS, selectors, cascade
     crates/lean_paint   fonts, images, SVG, display lists, software raster
     crates/lean_layout  box tree and layout

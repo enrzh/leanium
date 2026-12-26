@@ -1,0 +1,16 @@
+[package]
+name = "lean_gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "WebGL in a fenced process of its own"
+
+[[bin]]
+name = "leanium-gpu"
+path = "src/bin/leanium-gpu.rs"
+
+[dependencies]
+lean_ipc = { path = "../lean_ipc" }
+lean_paint = { path = "../lean_paint" }
+lean_sys = { path = "../lean_sys" }

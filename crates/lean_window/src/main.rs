@@ -46,7 +46,7 @@ usage: leanium-window [OPTIONS] [URL]
   --one-process       show all pages in the process of the window, as is the
                       default; either goes before the settings
   --webgl             experiment: pages can draw with WebGL, which is off without
-                      this or the setting; not with --page-processes
+                      this or the setting; in a fenced process (leanium-gpu)
   --console           print what pages write to the console
   --freeze-after S    freeze pages in background tabs after S seconds (default 30)
   --discard-after S   drop pages of tabs not used for S seconds and load them

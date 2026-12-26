@@ -27,6 +27,7 @@ use crate::devices::{DecoderAct, DecoderNews, SpeakerAct, SpeakerNews};
 use crate::far_frame::Word;
 use crate::favor::{area_in, area_out, Area, Deed, Favor, Question, Reply, Saved, MAX_READ};
 use crate::frame::{Message, Rule};
+use crate::gl;
 use crate::icon::{self, Icon};
 use crate::media;
 use crate::pad::{self, Pad};
@@ -40,7 +41,7 @@ use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 45;
+pub const BUILD: u64 = 46;
 /// Longest piece of a document.
 pub const MAX_DATA: usize = 64 << 10;
 /// Longest document of a page, as long as one that is shown in the browser itself.
@@ -118,7 +119,7 @@ const PART: u16 = FIRST_OWN + 73;
 const SHARP: u16 = FIRST_OWN + 74;
 
 // What the browser does for a page aside from showing it, both ways the same:
-// 64 to 95, and from 96 the numbers of `media` as they are.
+// 64 to 95, and from 96 the numbers of `media` as they are, then those of `gl`.
 const SOCKET: u16 = FIRST_OWN + 64;
 const DECODER: u16 = FIRST_OWN + 65;
 const SPEAKER: u16 = FIRST_OWN + 66;
@@ -275,6 +276,8 @@ pub enum Down {
     Decoded(media::News),
     /// Of a loudspeaker.
     Speaker(SpeakerNews),
+    /// Of a WebGL context; `about` has its number.
+    Gl(gl::News),
 
     /// Of a frame of another site; `about` is its number.
     Far(Word),
@@ -322,6 +325,7 @@ impl Message for Down {
             Down::Socket(_) => SOCKET,
             Down::Decoder(_) => DECODER,
             Down::Decoded(news) => news.kind(),
+            Down::Gl(news) => news.kind(),
             Down::Speaker(_) => SPEAKER,
             Down::Far(word) => if word.is_bulk() { FAR_BULK } else { FAR },
             Down::Rest(_) => REST,
@@ -381,6 +385,7 @@ impl Message for Down {
             Down::Socket(news) => news.write(to),
             Down::Decoder(news) => news.write(to),
             Down::Decoded(news) => news.write(to),
+            Down::Gl(news) => news.write(to),
             Down::Speaker(news) => news.write(to),
             Down::Far(word) => word.write(to),
             Down::Rest(order) => order.write(to),
@@ -425,6 +430,7 @@ impl Message for Down {
             CAST => Some(Rule::bulk(Heard::MAX)),
             SERVE | WORK => Some(Rule::bulk(Piece::MAX)),
             _ if MEDIA.contains(&kind) => media::News::rule(kind),
+            _ if gl::KINDS.contains(&kind) => gl::News::rule(kind),
             _ => None,
         }
     }
@@ -476,6 +482,7 @@ impl Message for Down {
             SERVE => Piece::read(from).map(Down::Serve),
             WORK => Piece::read(from).map(Down::Work),
             _ if MEDIA.contains(&kind) => media::News::read(kind, from).map(Down::Decoded),
+            _ if gl::KINDS.contains(&kind) => gl::News::read(kind, from).map(Down::Gl),
             _ => Err(Fault::Kind(kind)),
         }
     }
@@ -544,6 +551,8 @@ pub enum Up {
     Decode(media::Order),
     /// Of a loudspeaker; `about` is a number of the page process.
     Speaker(SpeakerAct),
+    /// Of a WebGL context, see [`crate::gl`]; `about` has a number of the page process.
+    Gl(gl::Order),
 
     /// Of a frame of another site; `about` is its number.
     Far(Word),
@@ -585,6 +594,7 @@ impl Message for Up {
             Up::Socket(_) => SOCKET,
             Up::Decoder(_) => DECODER,
             Up::Decode(order) => order.kind(),
+            Up::Gl(order) => order.kind(),
             Up::Speaker(_) => SPEAKER,
             Up::Far(word) => if word.is_bulk() { FAR_BULK } else { FAR },
             Up::Rest(_) => REST,
@@ -629,6 +639,7 @@ impl Message for Up {
             Up::Socket(act) => act.write(to),
             Up::Decoder(act) => act.write(to),
             Up::Decode(order) => order.write(to),
+            Up::Gl(order) => order.write(to),
             Up::Speaker(act) => act.write(to),
             Up::Far(word) => word.write(to),
             Up::Rest(reply) => reply.write(to),
@@ -671,6 +682,7 @@ impl Message for Up {
             WORK => Some(Rule::bulk(Piece::MAX)),
             ICON => Some(Rule::bulk(icon::BYTES + 5)),
             _ if MEDIA.contains(&kind) => media::Order::rule(kind),
+            _ if gl::KINDS.contains(&kind) => gl::Order::rule(kind),
             // Not a change: there are no looks here.
             65..=68 => News::rule(kind),
             _ => None,
@@ -715,6 +727,7 @@ impl Message for Up {
             WORK => Piece::read(from).map(Up::Work),
             ICON => from.option(Icon::read).map(Up::Icon),
             _ if MEDIA.contains(&kind) => media::Order::read(kind, from).map(Up::Decode),
+            _ if gl::KINDS.contains(&kind) => gl::Order::read(kind, from).map(Up::Gl),
             65..=68 => News::read(kind, from).map(Up::Picture),
             _ => Err(Fault::Kind(kind)),
         }

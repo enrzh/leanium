@@ -38,5 +38,5 @@ fn there_is_no_webgl_by_default() {
     let doc = &page.document;
     let p = doc.descendants(doc.root()).find(|&n| doc.tag_name(n) == Some("p")).unwrap();
     assert_eq!(doc.text_content(p), "true,true,undefined,undefined,true");
-    assert!(!lean_paint::webgl::available());
+    assert!(!lean_shell::has_webgl() && lean_gpu::process().is_none());
 }

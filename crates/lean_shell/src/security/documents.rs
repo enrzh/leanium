@@ -262,6 +262,11 @@ impl Documents {
         all.posted.remove(&frame);
     }
 
+    /// The site of this process, for what is counted by site; "" if it has none.
+    pub fn site_of_home(&self) -> String {
+        if self.home.is_opaque() { String::new() } else { self.home.site() }
+    }
+
     /// Whether an origin, as text, is one of the site of this process.
     pub fn is_origin_of_home(&self, origin: &str) -> bool {
         self.origin_of_home(origin).is_some()

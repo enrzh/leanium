@@ -1,6 +1,11 @@
 //! Where there is no way to the graphics processor, there are no contexts.
 
+use std::os::fd::OwnedFd;
+
 use super::{Answer, Attributes, Call, Data, Shown, Trouble};
+
+/// Memory that another process sees. There is none here.
+pub enum Shared {}
 
 /// A WebGL context. There is none here.
 pub enum Context {}
@@ -28,6 +33,15 @@ impl Context {
         match *self {}
     }
     pub fn painted(&mut self) {
+        match *self {}
+    }
+    pub fn show_in(&mut self, _to: &Shared) -> Option<(u32, u32)> {
+        match *self {}
+    }
+    pub fn share(&self, _file: &OwnedFd, _len: usize) -> Option<Shared> {
+        match *self {}
+    }
+    pub fn is_premultiplied(&self) -> bool {
         match *self {}
     }
 }

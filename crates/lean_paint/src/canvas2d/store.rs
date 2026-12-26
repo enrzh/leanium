@@ -125,6 +125,11 @@ impl CanvasStore {
             .is_some_and(|r| r.1)
     }
 
+    /// See [`CanvasSurface::fill`]. Returns false like [`draw`](Self::draw).
+    pub fn fill(&mut self, id: u32, area: [u32; 4], ready: bool, row: impl FnMut(usize, &mut [u8]) -> bool) -> bool {
+        self.with(id, 0, |s| s.fill(area, ready, row)).is_some_and(|r| r.1)
+    }
+
     /// See [`CanvasSurface::encode`].
     pub fn encode(
         &mut self,

@@ -340,3 +340,90 @@ fn a_sampler_with_a_call_in_it_works() {
     assert_eq!(pixel(&mut c, 4, 4), [255, 0, 0, 255]);
     assert_eq!(error(&mut c), NO_ERROR);
 }
+
+#[test]
+fn integers_keep_all_of_their_bits() {
+    let Some(mut c) = context() else { return };
+    let fragment = "precision highp float; uniform int a; uniform ivec2 b[2]; uniform bool c;
+        void main() { gl_FragColor = vec4(a - 16777216 == 1 ? 1.0 : 0.0, b[1].y == -16777217 ? 1.0 : 0.0, c ? 1.0 : 0.0, 1.0); }";
+    program(&mut c, 1, PLAIN, fragment);
+    points(&mut c, 9, &[-1.0, -1.0, 3.0, -1.0, -1.0, 3.0]);
+    let place = |c: &mut Context, name: &str| match c.call(Call::getUniformLocation, &[1.0], Data::Text(name.into())) {
+        Answer::Numbers(at) => [at[0], at[1]],
+        other => panic!("{other:?}"),
+    };
+    let (a, b, on) = (place(&mut c, "a"), place(&mut c, "b[1]"), place(&mut c, "c"));
+    let two: Vec<u8> = [7i32, -16777217].iter().flat_map(|v| v.to_le_bytes()).collect();
+    c.call(Call::uniform, &[a[0], a[1], 1.0, 1.0, 1.0, 16777217.0], Data::None);
+    c.call(Call::uniform, &[b[0], b[1], 1.0, 1.0, 2.0], Data::Bytes(two));
+    // As a float its bits would be -0.
+    c.call(Call::uniform, &[on[0], on[1], 1.0, 1.0, 1.0, f64::from(i32::MIN)], Data::None);
+    say(&mut c, Call::drawArrays, &[TRIANGLES, 0, 3]);
+    assert_eq!(error(&mut c), NO_ERROR);
+    assert_eq!(pixel(&mut c, 4, 4), [255; 4]);
+    let Answer::Numbers(v) = c.call(Call::getUniform, &[1.0, a[0], a[1]], Data::None) else { panic!() };
+    assert_eq!(v[1..], [16777217.0]);
+    let Answer::Numbers(v) = c.call(Call::getUniform, &[1.0, b[0], b[1]], Data::None) else { panic!() };
+    assert_eq!(v[1..], [7.0, -16777217.0]);
+}
+
+#[test]
+fn numbers_that_make_no_sense_are_refused() {
+    let Some(mut c) = context() else { return };
+    program(&mut c, 1, PLAIN, RED);
+    // More than 32 bits together.
+    c.call(Call::uniform, &[1.0, 0.0, 0.0, 65536.0, 65536.0, 1.0], Data::None);
+    assert_eq!(error(&mut c), INVALID_VALUE);
+    say(&mut c, Call::pixelStorei, &[UNPACK_COLORSPACE_CONVERSION, 5]);
+    assert_eq!(error(&mut c), INVALID_VALUE);
+    for v in [0, BROWSER_DEFAULT] {
+        say(&mut c, Call::pixelStorei, &[UNPACK_COLORSPACE_CONVERSION, v]);
+        assert_eq!(say(&mut c, Call::getParameter, &[UNPACK_COLORSPACE_CONVERSION]), Answer::Number(v.into()));
+    }
+    assert_eq!(error(&mut c), NO_ERROR);
+}
+
+#[test]
+fn many_objects_of_one_kind_leave_room_for_others() {
+    let Some(mut c) = context() else { return };
+    let mut made = 0;
+    for id in 1..=70000 {
+        say(&mut c, Call::create, &[0, id]);
+        made = id;
+        if error(&mut c) == OUT_OF_MEMORY {
+            break;
+        }
+    }
+    assert_eq!(made, 65537);
+    say(&mut c, Call::create, &[1, 80000]);
+    assert_eq!(error(&mut c), NO_ERROR);
+    // But all together have a limit.
+    let refused = (100_000..165_000).any(|id| {
+        say(&mut c, Call::create, &[1, id]);
+        error(&mut c) == OUT_OF_MEMORY
+    });
+    assert!(refused);
+}
+
+#[test]
+fn a_picture_goes_through_shared_memory() {
+    let Some(mut c) = context() else { return };
+    let (sheet, writes, _) = lean_sys::Sheet::new(8 * 8 * 4).unwrap();
+    let to = c.share(&writes, sheet.len()).unwrap();
+    program(&mut c, 1, PLAIN, RED);
+    points(&mut c, 9, &HALF);
+    say(&mut c, Call::drawArrays, &[TRIANGLES, 0, 3]);
+    assert_eq!(c.show_in(&to), Some((8, 8)));
+    let at = |x: usize, y: usize| {
+        let mut pixel = [7; 4];
+        assert!(sheet.read((y * 8 + x) * 4, &mut pixel));
+        pixel
+    };
+    // The lowest line comes first.
+    assert_eq!((at(1, 1), at(6, 6)), ([255, 0, 0, 255], [0; 4]));
+    assert_eq!(c.show_in(&to), None);
+    // What does not fit is still to be shown.
+    say(&mut c, Call::resize, &[100, 100]);
+    assert!(c.show_in(&to).is_none() && c.is_drawn() && !c.is_lost());
+    assert!(c.share(&writes, 1 << 20).is_none() && c.share(&writes, 100).is_none());
+}

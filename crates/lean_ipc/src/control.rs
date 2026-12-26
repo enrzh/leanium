@@ -40,6 +40,8 @@ pub enum Role {
     Page,
     /// Decodes a sound, a film or pictures, see [`media`](crate::media).
     Media,
+    /// Draws for WebGL with the graphics processor, see [`gl`](crate::gl).
+    Gpu,
 }
 
 impl Role {
@@ -47,6 +49,7 @@ impl Role {
         to.u8(match self {
             Role::Page => 1,
             Role::Media => 2,
+            Role::Gpu => 3,
         });
     }
 
@@ -54,6 +57,7 @@ impl Role {
         match from.u8()? {
             1 => Ok(Role::Page),
             2 => Ok(Role::Media),
+            3 => Ok(Role::Gpu),
             _ => Err(Fault::Value("role")),
         }
     }

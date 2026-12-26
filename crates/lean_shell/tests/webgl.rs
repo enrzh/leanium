@@ -1,5 +1,5 @@
 //! WebGL in captured pages, from a local HTTP server on 127.0.0.1. What it is
-//! without `allow` is in `webgl_off.rs`. Where there is no graphics processor,
+//! without `allow_webgl` is in `webgl_off.rs`. Needs `leanium-gpu` (`cargo build -p lean_gpu`). Where there is no graphics processor,
 //! `getContext('webgl')` is null and nothing else is tested.
 
 use std::io::{Read, Write};
@@ -32,7 +32,7 @@ fn serve(html: String) -> String {
 
 /// Runs a script with a context `g` of the canvas `c`, and helpers. Returns the text that it says, and the picture.
 fn shot(options: &str, script: &str) -> Option<(String, Pixmap)> {
-    lean_paint::webgl::allow();
+    lean_shell::allow_webgl();
     let html = format!(
         "<!doctype html><style>body{{margin:0;background:#00f}}canvas{{display:block}}</style><canvas id=c width=40 height=40></canvas><p></p><script>
          const say = (...v) => {{ document.querySelector('p').textContent += v.join() + ';'; }};
@@ -58,7 +58,7 @@ fn shot(options: &str, script: &str) -> Option<(String, Pixmap)> {
     let p = doc.descendants(doc.root()).find(|&n| doc.tag_name(n) == Some("p")).unwrap();
     let text = doc.text_content(p);
     if text == "none;" {
-        assert!(!lean_paint::webgl::available(), "a context was expected");
+        assert!(!lean_shell::has_webgl(), "a context was expected: is `leanium-gpu` built?");
         return None;
     }
     Some((text, Pixmap::decode_png(&c.png).unwrap()))
