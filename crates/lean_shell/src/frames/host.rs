@@ -205,6 +205,7 @@ impl FarPage {
             out.push(match news {
                 News::Hover(cursor, link) => FarNews::Update(Update::Hover { cursor, link }),
                 News::Popup(popup) => FarNews::Update(Update::Popup(popup)),
+                News::Menu(menu) => FarNews::Update(Update::Menu(menu)),
                 News::Clipboard(text) => FarNews::Update(Update::Clipboard(text)),
                 News::Key(key, mods) => FarNews::Unused(Command::Key { key, mods, down: true, paste: None }),
                 News::Travel(by) => FarNews::Word(Word::Travel(by)),

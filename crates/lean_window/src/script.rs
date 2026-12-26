@@ -22,6 +22,10 @@
 //! | `scroll-to Y` | jumps |
 //! | `glide DY SPEED` | scrolls at SPEED px per second, one step per frame |
 //! | `click X Y` | moves the pointer there and clicks |
+//! | `right-click X Y`, `shift-right-click X Y`, `ctrl-click X Y` | the same with the secondary button, with Shift, and with Control held |
+//! | `expect-menu TEXT` | waits for a context menu with an entry that contains TEXT |
+//! | `menu TEXT` | chooses the first entry of it that contains TEXT |
+//! | `expect-zoom N` | fails unless the user has the page in front at N percent |
 //! | `drag X Y X2 Y2` | drags the pointer from one point to the other within half a second |
 //! | `mouse-move X Y`, `move X Y` | moves the pointer |
 //! | `click-link TEXT` | scrolls to the first link whose text or address contains TEXT and clicks it |
@@ -86,6 +90,11 @@ pub enum Command {
     ScrollTo(f32),
     Glide(f32, f32),
     Click(f32, f32),
+    RightClick(f32, f32, bool),
+    CtrlClick(f32, f32),
+    ExpectMenu(String),
+    Menu(String),
+    ExpectZoom(u32),
     Drag([f32; 4]),
     Move(f32, f32),
     ClickLink(String),
@@ -168,6 +177,12 @@ fn parse_line(line: &str) -> Option<Command> {
             .filter(|p| p.1 > 0.0)
             .map(|(a, b)| Command::Glide(a, b))?,
         "click" => pair().map(|(a, b)| Command::Click(a, b))?,
+        "right-click" => pair().map(|(a, b)| Command::RightClick(a, b, false))?,
+        "shift-right-click" => pair().map(|(a, b)| Command::RightClick(a, b, true))?,
+        "ctrl-click" => pair().map(|(a, b)| Command::CtrlClick(a, b))?,
+        "expect-menu" => Command::ExpectMenu(text()?),
+        "menu" => Command::Menu(text()?),
+        "expect-zoom" => Command::ExpectZoom(rest.parse().ok()?),
         "move" | "mouse-move" => pair().map(|(a, b)| Command::Move(a, b))?,
         "click-link" => Command::ClickLink(text()?),
         "key" => parse_key(rest).map(|(k, m)| Command::Key(k, m))?,
@@ -382,6 +397,19 @@ impl Runner {
             Command::ScrollTo(y) => b.scroll_to(*y, now),
             Command::Glide(dy, speed) => b.glide(*dy, *speed, now),
             Command::Click(x, y) => click(b, *x, *y, now),
+            Command::RightClick(x, y, shift) => {
+                let mods = Mods { shift: *shift, ..Mods::default() };
+                b.pointer_moved(*x, *y);
+                b.secondary(true, mods, now);
+                b.secondary(false, mods, now);
+            }
+            Command::CtrlClick(x, y) => {
+                b.pointer_moved(*x, *y);
+                b.pointer_pressed(Mods { ctrl: true, ..Mods::default() }, now);
+                b.pointer_released(false, now);
+            }
+            Command::Menu(label) => expect(b.choose_menu(label, now), format!("the menu is {:?}", b.menu()))?,
+            Command::ExpectZoom(percent) => expect(b.zoom() == *percent, format!("the page is at {} %", b.zoom()))?,
             Command::Dialog(accept, stop) => expect(b.answer_dialog(*accept, *stop), "there is no dialog".into())?,
             Command::Move(x, y) => b.pointer_moved(*x, *y),
             Command::ClickLink(text) => b.find_link(text),
@@ -453,7 +481,7 @@ impl Runner {
                 b.over_link() == *link,
                 format!("over a link: {}", b.over_link()),
             )?,
-            Command::ExpectDialog(_) => {}
+            Command::ExpectDialog(_) | Command::ExpectMenu(_) => {}
             Command::ExpectTabs(n) => {
                 expect(b.tab_count().0 == *n, format!("{} tabs", b.tab_count().0))?
             }
@@ -492,6 +520,11 @@ impl Runner {
             Command::ExpectDialog(text) => match b.dialog() {
                 Some((_, message)) if message.contains(text.as_str()) => Ok(None),
                 _ if now - since > SCRIPT_PATIENCE => Err(format!("no dialog says {text:?}")),
+                _ => Ok(Some(soon)),
+            },
+            Command::ExpectMenu(text) => match b.menu() {
+                Some(all) if all.iter().any(|e| e.0.contains(text.as_str())) => Ok(None),
+                other if now - since > SCRIPT_PATIENCE => Err(format!("no menu has {text:?}, but {other:?}")),
                 _ => Ok(Some(soon)),
             },
             Command::WaitIdle => {

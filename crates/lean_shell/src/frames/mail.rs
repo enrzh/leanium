@@ -21,7 +21,7 @@ use crate::controls::PlayerControls;
 use crate::download::Save;
 use crate::options::Viewport;
 use crate::security::{Embedding, PageSecurity};
-use crate::session::{Cancel, Command, FullscreenAsk, FullscreenName, Key, Mods, Navigation, Popup};
+use crate::session::{Cancel, Command, FullscreenAsk, FullscreenName, Key, Menu, Mods, Navigation, Popup};
 
 /// News kept until the document around takes them.
 const MAX_NEWS: usize = 500;
@@ -115,6 +115,7 @@ pub(crate) enum News {
     Hover(Cursor, Option<String>),
     /// In coordinates of its viewport.
     Popup(Option<Popup>),
+    Menu(Box<Menu>),
     /// It wants files from the user: the number of the question, and whether it
     /// may be several.
     Files(u64, bool),

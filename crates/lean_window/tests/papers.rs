@@ -10,7 +10,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lean_window::input::Mods;
+use lean_window::input::{Key, Mods};
 use lean_window::ui::HEIGHT;
 use lean_window::{Browser, Options};
 
@@ -154,6 +154,20 @@ fn pages_are_shown_as_one_scrolls() {
         t.b.scroll_to(0.0, Instant::now());
         t.until("the top", |t| t.count(0x00ff_0000) > 100_000);
         t.saves(&pdf(&[RED, BLUE], ""));
+    });
+}
+
+#[test]
+fn pages_follow_the_size_that_the_user_wants() {
+    both("zoom", |t, base| {
+        t.open(&format!("{base}/bill.pdf"), "bill.pdf");
+        t.until("a page of 400 x 267", |t| t.count(0x00ff_0000) > 100_000);
+        for _ in 0..5 {
+            t.b.key(&Key::Text("-".into()), Mods { meta: true, ..Mods::default() }, Instant::now());
+        }
+        assert_eq!(t.b.zoom(), 50);
+        // Half as wide and high, and so the second one is seen, too.
+        t.until("smaller pages", |t| [0x00ff_0000, 0x0000_00ff].iter().all(|c| (24_000..28_000).contains(&t.count(*c))));
     });
 }
 

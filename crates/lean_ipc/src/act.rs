@@ -14,6 +14,8 @@ pub const MAX_URL: usize = 64 << 10;
 pub const MAX_PASTE: usize = 1 << 20;
 /// Longest title.
 pub const MAX_TITLE: usize = 4096;
+/// Longest start of a selected text, for the context menu.
+pub const MAX_EXCERPT: usize = 1024;
 
 /// Shift, control, alt and meta, one bit each.
 pub type Mods = u8;
@@ -106,6 +108,18 @@ pub enum Tell {
     Travel(i32),
     /// The address changed without a load.
     SameDocument { url: String, state: u32, push: bool },
+    /// The user has pressed for the context menu, and this is under the pointer.
+    Menu {
+        /// The address of the link, and of the picture.
+        link: Option<String>,
+        image: Option<String>,
+        /// The start of what is selected there.
+        selected: String,
+        /// It is a field for text, and whether one can type there.
+        field: Option<bool>,
+        /// The document of all this, see [`crate::frame_want`].
+        by: u32,
+    },
 }
 
 fn cut(text: &str, max: usize) -> &str {
@@ -300,6 +314,15 @@ impl Tell {
                 to.u32(*state);
                 to.bool(*push);
             }
+            Tell::Menu { link, image, selected, field, by } => {
+                to.u8(14);
+                for url in [link, image] {
+                    to.option(url.as_deref().filter(|u| u.len() <= MAX_URL), Writer::text);
+                }
+                to.text(cut(selected, MAX_EXCERPT));
+                to.option(*field, Writer::bool);
+                to.u32(*by);
+            }
         }
     }
 
@@ -334,6 +357,13 @@ impl Tell {
             11 => Tell::Reload,
             12 => Tell::Travel(from.i32()?),
             13 => Tell::SameDocument { url: text(from, MAX_URL)?, state: from.u32()?, push: from.bool()? },
+            14 => Tell::Menu {
+                link: from.option(|from| text(from, MAX_URL))?,
+                image: from.option(|from| text(from, MAX_URL))?,
+                selected: text(from, MAX_EXCERPT)?,
+                field: from.option(Reader::bool)?,
+                by: from.u32()?,
+            },
             _ => return Err(Fault::Value("what a page tells")),
         })
     }

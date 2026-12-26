@@ -48,6 +48,7 @@ use crate::zoom::Way;
 
 mod dialogs;
 mod leave;
+mod menu;
 mod zoom;
 
 /// After this long without movement, tiles outside the view are dropped.
@@ -715,6 +716,8 @@ struct Entered {
 pub struct Browser {
     /// Bookmarks, suggestions and what goes with them.
     user: user::State,
+    /// The context menu.
+    menu: menu::State,
     /// Has the tabs come back after a crash.
     keeper: Option<Keeper>,
     options: Options,
@@ -903,6 +906,7 @@ impl Browser {
         }
         let mut b = Browser {
             user: user::State::default(),
+            menu: menu::State::default(),
             keeper,
             choosing: None,
             full: None,
@@ -1987,6 +1991,7 @@ impl Browser {
                 self.on_event(i, id, event, now);
             }
         }
+        self.tend_menu();
         if self.downloads.has_news() {
             self.listing &= !self.downloads.is_empty();
             self.toolbar_dirty = true;
@@ -2287,6 +2292,11 @@ impl Browser {
                 live.marked = p.as_ref().and_then(|p| p.selected).map_or((0, 0), |i| (i, i.saturating_sub(5)));
                 live.popup = p;
                 self.show_update(active);
+            }
+            Update::Menu(what) => {
+                if let Some(page) = t.shown.as_ref().filter(|_| active && !from_loading).map(|s| s.page.id) {
+                    self.open_menu(page, *what, now);
+                }
             }
             Update::Files { ask, multiple } => {
                 let shown = t.shown.as_mut().filter(|_| !from_loading && active);
@@ -2736,6 +2746,9 @@ impl Browser {
     /// The pointer moved to a point of the window (CSS px).
     pub fn pointer_moved(&mut self, x: f32, y: f32) {
         self.pointer = (x, y);
+        if self.point_at_menu() {
+            return;
+        }
         if self.selecting {
             let at = self.toolbar.offset_at(&self.edit, x);
             self.edit.place(at, true);
@@ -2856,12 +2869,24 @@ impl Browser {
         }
         self.touch(now);
         self.pressed = Some((button, mods));
+        if button == 2 {
+            self.await_menu(now);
+        }
         self.send_pointer(MouseKind::Down(button), mods);
     }
 
     /// The secondary button went down, or up.
     pub fn secondary(&mut self, down: bool, mods: Mods, now: Instant) {
+        if down {
+            self.close_menu();
+        }
         if down && self.in_page() {
+            if let Some(f) = &mut self.find {
+                self.toolbar_dirty |= std::mem::take(&mut f.focused);
+            }
+            if std::mem::take(&mut self.focused) {
+                self.sync_address();
+            }
             self.press(2, mods, now);
         } else if self.pressed.take_if(|p| p.0 == 2).is_some() {
             self.send_pointer(MouseKind::Up(2), mods);
@@ -2926,6 +2951,9 @@ impl Browser {
     /// The primary button went down. Returns false if the last tab was closed.
     pub fn pointer_pressed(&mut self, mods: Mods, now: Instant) -> bool {
         self.input_at.get_or_insert(now);
+        if self.press_menu(now) {
+            return true;
+        }
         let (x, y) = self.pointer;
         if self.fullscreen().is_some() && y < ui::HEIGHT {
             self.leave_fullscreen();
@@ -2985,6 +3013,11 @@ impl Browser {
                 self.toolbar_dirty = true;
             }
             Some(Zone::UrlBar) => self.focus_address(),
+            // As on every Mac. Elsewhere Control opens links in new tabs.
+            None if y >= ui::HEIGHT && mods.ctrl && cfg!(target_os = "macos") => {
+                self.menu.by_control = true;
+                self.secondary(true, mods, now);
+            }
             None if y >= ui::HEIGHT => self.press(0, mods, now),
             None => {}
         }
@@ -2995,6 +3028,9 @@ impl Browser {
     /// button and for the shortcut modifier.
     pub fn pointer_released(&mut self, new_tab: bool, now: Instant) {
         self.selecting = false;
+        if std::mem::take(&mut self.menu.by_control) {
+            return self.secondary(false, Mods { ctrl: true, ..Mods::default() }, now);
+        }
         if std::mem::take(&mut self.on_bar) {
             self.bars.release(now);
             self.bars_at = Some(now);
@@ -3020,6 +3056,7 @@ impl Browser {
 
     /// The middle button went down.
     pub fn middle_pressed(&mut self, now: Instant) {
+        self.close_menu();
         if self.in_page() {
             self.press(1, Mods::default(), now);
         }
@@ -3037,7 +3074,7 @@ impl Browser {
 
     fn wheel(&mut self, delta: (f32, f32), notched: bool, now: Instant) {
         self.input_at.get_or_insert(now);
-        if self.asked().is_some() {
+        if self.asked().is_some() || self.has_menu() {
             return;
         }
         if self.shown().is_some_and(|s| s.live.popup.is_some()) {
@@ -3170,6 +3207,9 @@ impl Browser {
         if !again {
             // The release may have gone elsewhere.
             self.down.retain(|d| d.1 != *key);
+        }
+        if self.menu_key(key, mods, now) {
+            return true;
         }
         // The page does not see this one, so it cannot keep the user in.
         if *key == Key::Escape && (self.is_escaping(again, now) || self.fullscreen().is_some()) {
@@ -3659,6 +3699,7 @@ impl Browser {
             }
         }
         above.extend(self.dialog_picture());
+        above.extend(self.menu_picture());
         above.extend(self.suggestions());
         if let Some((x, y)) = self.list_at().filter(|_| self.listing) {
             let (pixels, size) = self.toolbar.downloads(&self.downloads.rows(), self.scale);
@@ -3731,6 +3772,7 @@ impl Browser {
             && !self.listing
             && self.asked().is_none()
             && self.popup_rect().is_none()
+            && !self.has_menu()
             && !self.toolbar_dirty
             && gpu.has_toolbar()
             && !self.loading()

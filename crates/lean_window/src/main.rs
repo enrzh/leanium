@@ -62,7 +62,8 @@ usage: leanium-window [OPTIONS] [URL]
 
 In the address bar: Cmd+D (Ctrl+D) keeps a bookmark or removes it,
 about:bookmarks lists them, about:bookmarks?import=FILE reads an exported
-bookmarks file, about:settings shows the settings.
+bookmarks file, about:settings shows the settings. Cmd++, Cmd+- and Cmd+0
+(Ctrl) make the pages of a site larger, smaller, or as they were.
 
 Exit codes: 0 success, 1 the script failed, 2 wrong usage, 3 no window possible.";
 

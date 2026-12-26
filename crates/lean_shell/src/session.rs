@@ -77,7 +77,7 @@ pub use files::PickedFile;
 pub use handed::read_handed_through;
 pub use forms::FormBody;
 pub use freeze::{FormValue, Hold};
-pub use input::{MouseKind, Overlay, Popup};
+pub use input::{Menu, MouseKind, Overlay, Popup};
 pub use keys::{Key, Mods};
 pub use layers::{Moved, Piece};
 pub use find::Found;
@@ -425,6 +425,8 @@ pub enum Update {
     },
     /// Show or close the list of a `<select>`.
     Popup(Option<Popup>),
+    /// Show the context menu where the pointer is.
+    Menu(Box<Menu>),
     /// Ask the user for files. The answer is [`Command::Files`].
     Files {
         /// To tell questions apart; no two in the process have the same.

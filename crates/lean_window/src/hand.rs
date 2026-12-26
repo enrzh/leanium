@@ -139,6 +139,12 @@ pub fn tell(update: Update) -> Option<Tell> {
         Update::KeyDefault(..) => Tell::KeyDefault,
         Update::WheelDefault { .. } => Tell::WheelDefault,
         Update::Clipboard(text) => Tell::Clipboard(text),
+        Update::Menu(menu) => {
+            // All of it is in one document.
+            let by = menu.link.as_ref().or(menu.image.as_ref()).map_or(FIRST, led_by);
+            let url = |to: Option<Navigation>| to.map(|t| t.url);
+            Tell::Menu { link: url(menu.link), image: url(menu.image), selected: menu.selected, field: menu.field, by }
+        }
         Update::Evaluated(result) => Tell::Evaluated(result),
         Update::Contains(yes) => Tell::Contains(yes),
         Update::Leave(yes) => Tell::Leave(yes),

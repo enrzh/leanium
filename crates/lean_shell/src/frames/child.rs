@@ -894,6 +894,7 @@ impl Page {
                             p
                         })));
                     }
+                    Update::Menu(menu) => self.mail.news(News::Menu(menu)),
                     Update::Fullscreen(Some(ask)) if state.going.is_some() => {
                         let answer = FullscreenAnswer::Refused(ask.number);
                         self.session.command(Command::Fullscreen(answer), Instant::now());
