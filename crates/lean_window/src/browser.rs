@@ -67,6 +67,7 @@ mod passwords;
 mod permissions;
 mod pinch;
 mod spelling;
+mod swipe;
 mod zoom;
 
 /// After this long without movement, tiles outside the view are dropped.
@@ -352,6 +353,8 @@ struct Tab {
     stops: lost::Stops,
     /// What it looked like when it was left.
     picture: Option<Picture>,
+    /// The same for other pages of its history.
+    sights: swipe::Sights,
     frozen: bool,
     /// When it was last shown.
     used: Option<Instant>,
@@ -785,6 +788,8 @@ pub struct Browser {
     spelling: spelling::State,
     /// Two fingers that make the page larger.
     pinch: pinch::State,
+    /// What they do at the ends of the page.
+    pulls: swipe::State,
     /// Has the tabs come back after a crash.
     keeper: Option<Keeper>,
     options: Options,
@@ -994,6 +999,8 @@ impl Browser {
             passwords: passwords::State::default(),
             access: access::State::default(),
             spelling: spelling::State::default(),
+            pinch: pinch::State::default(),
+            pulls: swipe::State::default(),
             keeper,
             choosing: None,
             full: None,
@@ -1160,7 +1167,7 @@ impl Browser {
 
     /// Whether the page is moving, so that frames are needed one after another.
     pub fn moving(&self) -> bool {
-        self.glides() || self.shown().is_some_and(|s| s.scroll.moving())
+        self.glides() || self.pulls_back() || self.shown().is_some_and(|s| s.scroll.moving())
     }
 
     /// How often the page was moved, which is once per frame.
@@ -1235,6 +1242,7 @@ impl Browser {
             self.reading_at(),
             self.spelling.wake_at(),
             self.pinch_wakes(),
+            self.cover_wakes(),
         ]
         .into_iter()
         .flatten()
@@ -1487,27 +1495,11 @@ impl Browser {
 
     /// Keeps what the active tab looks like.
     fn take_picture(&mut self) {
-        let area = self.page_area();
-        let Some(t) = self.tabs.get_mut(self.active) else { return };
-        let Some(s) = &mut t.shown else { return };
-        let view = view_of(&s.info, s.scroll.offset(), area);
-        if !self.tiles.complete(&s.info, view) {
-            // The one it was left with before may still be right.
-            return;
+        // Without a new one, the one it was left with before may still be right.
+        let Some(picture) = self.picture_now() else { return };
+        if let Some(t) = self.tabs.get_mut(self.active) {
+            t.picture = Some(picture);
         }
-        let area = PxRect::new(0, 0, area.w, area.h);
-        let mut pixels = PageVec::<u32>::zeroed(area.w as usize * area.h as usize);
-        let seen = Seen::new(&mut self.tiles, &s.info, view);
-        let place = lens::Place::of(s, area, view);
-        if let Some(lens) = &mut s.lens {
-            lens.prepare(&place, &self.tiles, &s.info, &seen);
-        }
-        let mut f = Frame::new(&mut pixels, area.w, area.h);
-        let _ = match &s.lens {
-            Some(lens) => lens.compose(&mut f, &place, &self.tiles, &s.info, &seen),
-            None => compose(&mut f, area, &self.tiles, &s.info, &seen),
-        };
-        t.picture = Some(Picture::new(pixels, (area.w, area.h), (view.x, view.y)));
     }
 
     fn leave_tab(&mut self, now: Instant) {
@@ -1522,6 +1514,7 @@ impl Browser {
         self.shared.raster.want(Vec::new(), &HashSet::new());
         self.tiles.clear();
         self.end_pinch();
+        self.end_pulls(false);
         self.focused = false;
         self.pressed = None;
         self.acted_at = None;
@@ -2162,7 +2155,7 @@ impl Browser {
         if self.moving() && self.ticked.is_none_or(|t| now >= t + UNSEEN) {
             self.ticked = Some(now);
             self.ticks += 1;
-            let glides = self.tick_glide(now);
+            let glides = self.tick_glide(now) | self.tick_pull(now);
             if self.shown_mut().is_some_and(|s| s.scroll.tick(now)) {
                 self.after_move(now);
             } else if !glides {
@@ -2187,6 +2180,7 @@ impl Browser {
             self.refresh_tiles();
         }
         self.collect_tiles(now);
+        self.tend_cover(now);
         // What a script has drawn is shown when all of it is painted.
         let area = self.page_area();
         let whole = |s: &&Shown| s.info.scene.is_behind() && self.tiles.complete(&s.info, view_of(&s.info, s.scroll.offset(), area));
@@ -2223,6 +2217,9 @@ impl Browser {
         self.tend_at = now + if told { TEND_TOLD.min(self.options.discard_after.max(TEND)) } else { TEND };
         let (count, others) = self.page_processes();
         let after = if count > FEW { SOONER.min(self.options.discard_after) } else { self.options.discard_after };
+        for t in &mut self.tabs {
+            t.holding.set_picture(t.picture.as_ref().map_or(0, Picture::bytes) + t.sights.bytes());
+        }
         let old = |t: &Tab| t.used.is_some_and(|u| now.saturating_duration_since(u) >= after);
         for (i, t) in self.tabs.iter_mut().enumerate() {
             if i != self.active && t.frozen && t.is_spare(now) && old(t) {
@@ -2272,6 +2269,7 @@ impl Browser {
         }
         let active = self.active;
         for t in &mut self.tabs {
+            t.sights.clear();
             let bytes = t.picture.as_ref().map_or(0, Picture::bytes);
             t.holding.set_picture(bytes);
         }
@@ -2431,6 +2429,9 @@ impl Browser {
             self.from_list(index, from_loading, to);
         }
         let active = index == self.active;
+        if active && !from_loading && matches!(update, Update::SameDocument { push: true, .. }) {
+            self.keep_sight(true, now);
+        }
         if active && !from_loading && matches!(update, Update::WheelDefault { .. }) && self.pinch_left(command, now) {
             return;
         }
@@ -2662,7 +2663,12 @@ impl Browser {
         if active {
             // The page that was asked says nothing any more.
             self.contains = Some(false);
+            let kind = self.tab().and_then(|t| t.loading.as_ref()).map(|l| l.kind);
+            if matches!(kind, Some(Kind::New | Kind::Traverse(_))) {
+                self.keep_sight(false, now);
+            }
             self.end_pinch();
+            self.end_pulls(true);
         }
         let Some(t) = self.tabs.get_mut(index) else {
             return;
@@ -3036,7 +3042,7 @@ impl Browser {
 
     /// Whether the pointer is over the page.
     fn in_page(&self) -> bool {
-        self.pointer.0 >= 0.0 && self.pointer.1 >= ui::HEIGHT && self.in_list().is_none()
+        self.pointer.0 >= 0.0 && self.pointer.1 >= ui::HEIGHT && self.in_list().is_none() && !self.is_covered()
     }
 
     /// Tells the page what the pointer does.
@@ -3322,16 +3328,23 @@ impl Browser {
     }
 
     fn scroll_now(&mut self, by: (f32, f32), notched: bool, now: Instant) {
+        let by = if notched { by } else { self.ease_pull(by) };
         let (dx, dy) = self.pan(by, now);
         let Some(s) = self.shown_mut() else { return };
         s.target = None;
+        let old = s.scroll.offset();
         let moved = !notched && s.scroll.by(dx, dy);
         if notched {
             s.scroll.ease_by(dx, dy, now);
         }
+        let new = s.scroll.offset();
         self.show_bars((dx != 0.0, dy != 0.0), now);
         if moved {
             self.after_move(now);
+        }
+        if !notched {
+            let went = (new.0 - old.0, new.1 - old.1);
+            self.pull_on(went, (dx - went.0, dy - went.1), now);
         }
     }
 
@@ -3826,7 +3839,7 @@ impl Browser {
         let area = self.page_area();
         let shown = self.tabs.get(self.active).and_then(|t| t.shown.as_ref()).filter(|_| self.showing == Showing::Page);
         let seen = shown.map(|s| Seen::new(&mut self.tiles, &s.info, view_of(&s.info, s.scroll.offset(), area)));
-        self.prepare_lens(area, seen.as_ref());
+        self.prepare_lens(self.pulled_area(), seen.as_ref());
         // What there is to draw is asked first, by the same code that draws it.
         let (w, h) = (w as i32, h as i32);
         let mut marks = Vec::with_capacity(self.drawn.marks.len());
@@ -3954,28 +3967,33 @@ impl Browser {
         let area = self.page_area();
         let bounds = f.bounds();
         let mut gaps = Gaps::default();
+        // The user may have pulled the page away.
+        let at = self.pulled_area();
+        let covered = self.draw_below(f, self.shown().map_or(0xffff_ffff, |s| s.info.background));
         match self.tabs.get(self.active) {
+            _ if covered => gaps.missing = 1,
             Some(t) if self.showing == Showing::Picture => {
-                if !t.picture.as_ref().is_some_and(|p| p.draw(f, area)) {
-                    f.fill(area, bounds, 0xffff_ffff);
+                if !t.picture.as_ref().is_some_and(|p| p.draw(f, at)) {
+                    f.fill(at, bounds, 0xffff_ffff);
                 }
                 gaps.missing = 1;
             }
             Some(Tab { shown: Some(s), .. }) => {
-                let place = lens::Place::of(s, area, view_of(&s.info, s.scroll.offset(), area));
+                let place = lens::Place::of(s, at, view_of(&s.info, s.scroll.offset(), at));
                 gaps = seen.map_or(gaps, |seen| match &s.lens {
                     Some(lens) => lens.compose(f, &place, &self.tiles, &s.info, seen),
-                    None => compose(f, area, &self.tiles, &s.info, seen),
+                    None => compose(f, at, &self.tiles, &s.info, seen),
                 });
                 let caret = self.blink.shows(&s.live.overlay, now);
                 // Where the page would be if all of its window were seen.
                 let (window, scroll, scale) = (place.window(), place.scroll(), place.density(zoom::density(s)));
-                overlay_rects(window, scroll, &s.live.overlay, scale, caret, |r, c| f.blend_rect(r, area, c));
-                spelling::lines(&self.spelling, s, window, scroll, scale, |r, c| f.blend_rect(r, area, c));
-                self.bars_at = draw_bars(&mut self.bars, s, now, window, scroll, scale, |r, c| f.blend_rect(r, area, c));
+                overlay_rects(window, scroll, &s.live.overlay, scale, caret, |r, c| f.blend_rect(r, at, c));
+                spelling::lines(&self.spelling, s, window, scroll, scale, |r, c| f.blend_rect(r, at, c));
+                self.bars_at = draw_bars(&mut self.bars, s, now, window, scroll, scale, |r, c| f.blend_rect(r, at, c));
             }
-            _ => f.fill(area, bounds, 0xffff_ffff),
+            _ => f.fill(at, bounds, 0xffff_ffff),
         }
+        self.draw_beside(f);
         for a in above {
             a.draw(f, area);
         }
@@ -4017,6 +4035,7 @@ impl Browser {
             && !self.toolbar_dirty
             && gpu.has_toolbar()
             && !self.loading()
+            && !self.is_pulled()
             && self.tab().is_some_and(|t| {
                 let whole = |s: &Shown| self.tiles.complete(&s.info, view_of(&s.info, s.scroll.offset(), area));
                 // Those that move are drawn in memory so far, and what is magnified.

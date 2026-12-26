@@ -907,10 +907,10 @@ impl ApplicationHandler<Wake> for App {
             },
             WindowEvent::PinchGesture { delta, phase, .. } => b.pinch(delta as f32, phase_of(phase), now),
             WindowEvent::DoubleTapGesture { .. } => b.smart_zoom(now),
-            WindowEvent::MouseWheel { delta, .. } => match delta {
-                // The system sends the momentum of a trackpad as more events.
+            WindowEvent::MouseWheel { delta, phase, .. } => match delta {
+                // The system sends the momentum of a trackpad as more events, with phases of its own.
                 MouseScrollDelta::PixelDelta(p) => {
-                    b.scroll_pixels(-p.x as f32 / scale, -p.y as f32 / scale, now)
+                    b.scroll_phase(-p.x as f32 / scale, -p.y as f32 / scale, phase_of(phase), now)
                 }
                 MouseScrollDelta::LineDelta(x, y) => b.scroll_lines(-x, -y, now),
             },
