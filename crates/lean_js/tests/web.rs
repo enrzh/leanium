@@ -130,7 +130,9 @@ fn handlers() {
             ("p.onclick = null; log = []; p.click(); log.join()", "2"),
             ("p.setAttribute('onclick', 'log.push(3)'); log = []; p.click(); log.join()", "2,3"),
             ("log = []; typeof window.onload + (document.body.onload === window.onload)", "functiontrue"),
-            ("'onclick' in p && 'onscroll' in window && 'ontouchstart' in document", "true"),
+            ("'onclick' in p && 'onscroll' in window && 'onscroll' in document", "true"),
+            // There is no touch screen.
+            ("['touchstart', 'touchmove', 'touchend', 'touchcancel'].some((t) => [window, document, p].some((o) => `on${t}` in o)) + ' ' + navigator.maxTouchPoints", "false 0"),
             ("p.onclick = (e) => { r = e.defaultPrevented; return false }; [p.dispatchEvent(new MouseEvent('click', { cancelable: true, clientX: 3 })), r].join()", "false,false"),
             ("new MouseEvent('x', { clientX: 3 }).clientX + new KeyboardEvent('x').key.length", "3"),
         ],
