@@ -7,8 +7,10 @@
 //! A page may start one download for each click or key press. All others wait
 //! in the list until the user agrees.
 
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -105,20 +107,29 @@ pub struct Row {
     pub acts: Vec<Act>,
 }
 
-/// All downloads of a window.
+/// All downloads of a profile. A clone is the same list, for another window.
+#[derive(Clone)]
 pub struct Downloads {
     dir: Option<PathBuf>,
-    items: Vec<Item>,
+    list: Rc<RefCell<List>>,
     client: Arc<Client>,
     session: SessionOptions,
     waker: Waker,
-    /// Something has changed since [`has_news`](Self::has_news) was asked.
-    news: Arc<AtomicBool>,
+    /// How often something has changed,
+    news: Arc<AtomicU64>,
+    /// and how much of that this window knows.
+    known: Cell<u64>,
+}
+
+#[derive(Default)]
+struct List {
+    items: Vec<Item>,
     /// The clicks and key presses that have started one each.
     used: Vec<Instant>,
 }
 
-impl Drop for Downloads {
+/// They end with the last window.
+impl Drop for List {
     fn drop(&mut self) {
         let running: Vec<Item> = self.items.drain(..).filter(Item::is_running).collect();
         running.iter().for_each(|i| i.lock().cancel.cancel());
@@ -143,22 +154,23 @@ fn same_touch(a: Instant, b: Instant) -> bool {
 impl Downloads {
     /// Files go to `dir`; without one, nothing is saved.
     pub fn new(dir: Option<PathBuf>, client: Arc<Client>, session: SessionOptions, waker: Waker) -> Downloads {
-        Downloads { dir, items: Vec::new(), client, session, waker, news: Arc::default(), used: Vec::new() }
+        Downloads { dir, list: Rc::default(), client, session, waker, news: Arc::default(), known: Cell::new(0) }
     }
 
     /// Whether the list looks different than when this was last asked.
     pub fn has_news(&self) -> bool {
-        self.news.swap(false, Ordering::AcqRel)
+        let now = self.news.load(Ordering::Acquire);
+        self.known.replace(now) != now
     }
 
     /// Whether there is anything on the list.
     pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
+        self.list.borrow().items.is_empty()
     }
 
     /// How many are under way.
     pub fn running(&self) -> usize {
-        self.items.iter().filter(|i| i.is_running()).count()
+        self.list.borrow().items.iter().filter(|i| i.is_running()).count()
     }
 
     /// Where the files go.
@@ -185,7 +197,7 @@ impl Downloads {
 
     /// Lists a file that will not come.
     fn note(&mut self, name: &str, why: &str) {
-        let failed = self.items.iter().filter(|i| matches!(i.lock().stage, Stage::Failed(_))).count();
+        let failed = self.list.borrow().items.iter().filter(|i| matches!(i.lock().stage, Stage::Failed(_))).count();
         if failed >= MAX_FAILED || !self.make_room() {
             return;
         }
@@ -194,29 +206,31 @@ impl Downloads {
             name => lean_net::safe_file_name(name),
         };
         let state = State { name, stage: Stage::Failed(why.to_owned()), cancel: CancelHandle::new() };
-        self.items.push(Item(Arc::new(Mutex::new(state))));
-        self.news.store(true, Ordering::Release);
+        self.list.borrow_mut().items.push(Item(Arc::new(Mutex::new(state))));
+        self.news.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Takes an old entry off a full list. `false` if none is over.
     fn make_room(&mut self) -> bool {
-        if self.items.len() < MAX_LISTED {
+        let items = &mut self.list.borrow_mut().items;
+        if items.len() < MAX_LISTED {
             return true;
         }
         let over = |i: &Item| matches!(i.lock().stage, Stage::Done | Stage::Stopped(..) | Stage::Failed(_));
-        let old = self.items.iter().position(over).map(|old| self.items.remove(old));
+        let old = items.iter().position(over).map(|old| items.remove(old));
         old.is_some()
     }
 
     fn put(&mut self, source: Source, (name, by_user, touched): (String, bool, Option<Instant>)) {
-        let agreed = by_user || touched.is_some_and(|at| !self.used.iter().any(|&u| same_touch(u, at)));
+        let agreed = by_user || touched.is_some_and(|at| !self.list.borrow().used.iter().any(|&u| same_touch(u, at)));
         if agreed {
-            self.used.extend(touched);
-            if self.used.len() > MAX_USED {
-                self.used.remove(0);
+            let used = &mut self.list.borrow_mut().used;
+            used.extend(touched);
+            if used.len() > MAX_USED {
+                used.remove(0);
             }
         } else {
-            let waiting = self.items.iter().filter(|i| matches!(i.lock().stage, Stage::Waiting(_))).count();
+            let waiting = self.list.borrow().items.iter().filter(|i| matches!(i.lock().stage, Stage::Waiting(_))).count();
             if waiting >= MAX_WAITING {
                 return;
             }
@@ -235,8 +249,8 @@ impl Downloads {
             return;
         }
         let item = Item(Arc::new(Mutex::new(State { name, stage: Stage::Waiting(source), cancel: CancelHandle::new() })));
-        self.items.push(item.clone());
-        self.news.store(true, Ordering::Release);
+        self.list.borrow_mut().items.push(item.clone());
+        self.news.fetch_add(1, Ordering::AcqRel);
         if agreed {
             self.start(&item);
         }
@@ -286,7 +300,7 @@ impl Downloads {
                 drop(state);
                 if first || told.elapsed() >= REPORT {
                     told = Instant::now();
-                    news.store(true, Ordering::Release);
+                    news.fetch_add(1, Ordering::AcqRel);
                     waker();
                 }
                 go
@@ -320,34 +334,37 @@ impl Downloads {
                 Err(Stopped { partial, .. }) => Stage::Stopped("Cancelled".into(), partial),
             };
             drop(state);
-            news.store(true, Ordering::Release);
+            news.fetch_add(1, Ordering::AcqRel);
             waker();
         });
         if begun.is_err() {
             item.lock().stage = Stage::Stopped("there are too many threads".into(), None);
         }
-        self.news.store(true, Ordering::Release);
+        self.news.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Does what a button says. The newest entry is number 0.
     pub fn act(&mut self, row: usize, act: Act) {
-        let Some(at) = self.items.len().checked_sub(row + 1) else { return };
-        let item = self.items[at].clone();
+        let found = {
+            let items = &self.list.borrow().items;
+            items.len().checked_sub(row + 1).and_then(|at| Some((at, items.get(at)?.clone())))
+        };
+        let Some((at, item)) = found else { return };
         match act {
             // The user has said so.
             Act::Save | Act::Resume => self.start(&item),
             Act::Cancel => item.lock().cancel.cancel(),
             Act::Remove => {
                 item.lock().cancel.cancel();
-                self.items.remove(at);
+                drop(self.list.borrow_mut().items.remove(at));
             }
         }
-        self.news.store(true, Ordering::Release);
+        self.news.fetch_add(1, Ordering::AcqRel);
     }
 
     /// The list, newest first.
     pub fn rows(&self) -> Vec<Row> {
-        self.items.iter().rev().map(|i| row(&i.lock())).collect()
+        self.list.borrow().items.iter().rev().map(|i| row(&i.lock())).collect()
     }
 
     /// Shows the folder in the file manager of the system.

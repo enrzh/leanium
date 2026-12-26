@@ -175,15 +175,16 @@ impl Browser {
     /// A page has sent a login.
     pub(super) fn heed_login(&mut self, index: usize, login: Login, now: Instant) {
         let used = self.tabs.get(index).and_then(|t| t.shown.as_ref()).is_some_and(|s| s.used);
-        if !used || login.password.is_empty() {
+        // Where the user has been in a private window is not written down, nor asked about.
+        if self.is_private() || !used || login.password.is_empty() {
             return;
         }
         let known = {
-            let store = self.store();
+            let store = self.home_store();
             if !store.passwords.asks(&login.origin) {
                 return;
             }
-            store.passwords.compare(self.shared.client.profile(), &login.origin, &login.name, &login.password)
+            store.passwords.compare(self.home_profile(), &login.origin, &login.name, &login.password)
         };
         let Login { origin, name, password } = login;
         if let Some(t) = self.tabs.get_mut(index) {
@@ -192,7 +193,7 @@ impl Browser {
             if is_made && known == Known::New {
                 t.question = None;
                 self.toolbar_dirty = true;
-                let saved = self.store().passwords.save(self.shared.client.profile(), &origin, &name, &password);
+                let saved = self.home_store().passwords.save(self.home_profile(), &origin, &name, &password);
                 if saved {
                     return self.tell("New password saved".into());
                 }
@@ -203,7 +204,7 @@ impl Browser {
             Known::Changed(name) => (name, Some(true)),
             Known::New => (name, Some(false)),
         };
-        let replaces = self.store().passwords.at(&origin, &name);
+        let replaces = self.home_store().passwords.at(&origin, &name);
         let question = update.map(|update| Question { origin, name, password, update, replaces, until: now + PATIENCE, since: None });
         if let Some(t) = self.tabs.get_mut(index) {
             // The last word counts.
@@ -237,8 +238,8 @@ impl Browser {
             // Another tab or window may have saved one with this name since the question came
             // up, which is newer than this one.
             let (now, known) = {
-                let store = self.store();
-                let known = store.passwords.compare(self.shared.client.profile(), &q.origin, &q.name, &q.password);
+                let store = self.home_store();
+                let known = store.passwords.compare(self.home_profile(), &q.origin, &q.name, &q.password);
                 (store.passwords.at(&q.origin, &q.name), known)
             };
             if now.is_some() && now != q.replaces && known != Known::Same {
@@ -256,7 +257,7 @@ impl Browser {
             }
         }
         let done = {
-            let (mut store, profile) = (self.store(), self.shared.client.profile());
+            let (mut store, profile) = (self.home_store(), self.home_profile());
             match answer {
                 Answer::Save => store.passwords.save(profile, &q.origin, &q.name, &q.password),
                 Answer::NotNow => true,
@@ -389,12 +390,12 @@ impl Browser {
     /// be saved, and if one can be made that the field takes.
     fn offered(&self, origin: &str) -> Vec<(u64, String)> {
         let new = self.shown().and_then(|s| s.live.new_password.as_deref());
-        let store = self.store();
+        let store = self.home_store();
         let mut rows: Vec<(u64, String)> = match new {
             Some(n) if n.sure => Vec::new(),
             _ => store.passwords.of(origin).map(|e| (e.id, e.name.clone())).collect(),
         };
-        if new.is_some_and(|n| store.passwords.asks(origin) && generator::password(&n.rules).is_some()) {
+        if !self.is_private() && new.is_some_and(|n| store.passwords.asks(origin) && generator::password(&n.rules).is_some()) {
             rows.push((NEW, NEW_NAME.into()));
         }
         rows
@@ -500,7 +501,7 @@ impl Browser {
         if id == NEW {
             return self.release_new(field, origin);
         }
-        let found = self.store().passwords.open(self.shared.client.profile(), id, &origin);
+        let found = self.home_store().passwords.open(self.home_profile(), id, &origin);
         match (found, self.shown()) {
             (Some((name, password)), Some(s)) => {
                 s.page.send(Command::Fill { field, name, password });
@@ -542,7 +543,7 @@ impl Browser {
     /// Deletes all passwords and the sites that are never asked about. That is a choice of
     /// its own, beside [`clear_data`](Self::clear_data).
     pub fn clear_passwords(&mut self) -> bool {
-        let done = self.store().passwords.clear(self.shared.client.profile());
+        let done = self.home_store().passwords.clear(self.home_profile());
         self.tabs.iter_mut().for_each(|t| t.question = None);
         self.toolbar_dirty = true;
         self.close_offer();
@@ -594,7 +595,7 @@ impl Browser {
     /// The system has answered whether it was the user.
     fn run(&mut self, errand: Errand, yes: bool, now: Instant) {
         let open = |id: u64, origin: &str| {
-            let found = if yes { self.store().passwords.open(self.shared.client.profile(), id, origin) } else { None };
+            let found = if yes { self.home_store().passwords.open(self.home_profile(), id, origin) } else { None };
             found.map(|(_, password)| password)
         };
         match errand {

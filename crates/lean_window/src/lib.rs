@@ -13,6 +13,7 @@
 //! * [`page`] runs each page, a [`lean_shell::session::PageSession`], on a
 //!   thread of its own and records display lists into a [`scene`]. However busy
 //!   its scripts are, scrolling goes on: [`raster`] threads paint the tiles.
+//! * [`House`] is what several windows of a profile have together, and what private ones have apart.
 //! * Bookmarks, settings and the tabs to open again are kept in the profile
 //!   (`settings`, `bookmarks`, `visits`, `import`).
 //! * [`tiles`], [`scroll`], [`history`], [`urlbar`] and [`ui`] are
@@ -80,7 +81,7 @@ mod zoom;
 
 #[cfg(target_os = "macos")]
 pub use browser::wanted;
-pub use browser::{Answer, Authenticator, Browser, Checker, Chooser, Notifier, Opener, Options, Outlet, Reading, Saver, WhenChecked, NO_SEARCH};
+pub use browser::{Answer, Authenticator, Browser, Checker, Chooser, House, Notifier, Opener, Options, Outlet, Reading, Saver, WhenChecked, Wish, NO_SEARCH};
 pub use clipboard::{keep_inside, Pasteboard};
 pub use keep::Recovery;
 pub use passwords::FILE as PASSWORDS;

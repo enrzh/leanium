@@ -188,6 +188,25 @@ impl Drop for TitleButtons {
     }
 }
 
+/// Has the system write nothing down about a window: it would keep its title, and what it looked
+/// like, to open it again. Returns false if there is none.
+pub fn keep_no_state(window: &impl HasWindowHandle) -> bool {
+    if MainThreadMarker::new().is_none() {
+        return false;
+    }
+    let Ok(handle) = window.window_handle() else { return false };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else { return false };
+    // SAFETY: the handle is one of a window that lives, so this is its `NSView`; a getter of that
+    // and a setter of the window it is in, on the main thread.
+    unsafe {
+        let view: &AnyObject = handle.ns_view.cast().as_ref();
+        let window: Option<Retained<AnyObject>> = msg_send![view, window];
+        let Some(window) = window else { return false };
+        let _: () = msg_send![&*window, setRestorable: false];
+    }
+    true
+}
+
 /// How often the primary button went down in a row, while that is worked on: 2 for a double
 /// click, with the time and distance that the user has set. 0 if it is something else.
 pub fn click_count() -> usize {

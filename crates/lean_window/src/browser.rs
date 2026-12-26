@@ -7,15 +7,16 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lean_mem::{MemoryAccount, MemoryPressure, PageVec};
-use lean_net::{AddressSpace, CacheMode, ClearWhat, Client, ClientConfig, Profile, ProfileMode};
+use lean_net::{AddressSpace, CacheMode, ClearWhat, Profile, ProfileMode};
 use lean_paint::{Point, Rect};
 use lean_shell::bars::{Bar, Bars, Scrolled};
-use lean_shell::session::{Command, Cursor, Found, FullscreenAnswer, FullscreenAsk, FullscreenName, Listens, LoginField, MouseKind, Navigation, NewPassword, Overlay, Popup, SessionOptions, Update};
+use lean_shell::session::{Command, Cursor, Found, FullscreenAnswer, FullscreenAsk, FullscreenName, Listens, LoginField, MouseKind, Navigation, NewPassword, Overlay, Popup, Update};
 use lean_shell::download::Save;
 use lean_shell::security::Initiator;
 use lean_shell::{parse_input_url, TabStorage, Viewport};
@@ -26,17 +27,15 @@ use crate::downloads::Downloads;
 use crate::history::{Entry, History};
 use crate::hosts;
 use crate::input::{Key, Mods};
-use crate::keep::{Keeper, Recovery};
+use crate::keep::Recovery;
 use crate::lifecycle::{Holding, Picture, Rest, Return, TabState, FEW, HELD, SOONER, STEP, SWEEP, SWEEPS, TEND, TEND_TOLD};
 use crate::moving::{Moving, Sight};
-use crate::page::{only_last_navigations, PageId, Inbox, LayoutInfo, PageEvent, PageHandle, PageMemory, PageProgram, Shared, Waker};
+use crate::page::{only_last_navigations, PageId, Inbox, LayoutInfo, PageEvent, PageHandle, PageMemory, Shared, Waker};
 use crate::raster::{self, Job, Raster};
 use crate::recover::{Saved, SavedTab, Wake};
 use crate::scene::{MovingLayer, Scene, Spot};
 use crate::scroll::Scroll;
-use crate::settings::Store;
 use crate::stats::{FrameSample, FrameStats};
-use crate::threads::Threads;
 use crate::tiles::{
     ahead, budget_for, changes, compose_layer, compose_page, joined, tile_cost, visible, Frame, Gaps, Image, Mark, Pixels, PxRect,
     Tile, TileCache, TileKey,
@@ -223,6 +222,11 @@ pub struct Options {
     pub recovery: Option<Recovery>,
     /// The tabs to begin with: those from before a crash.
     pub saved: Saved,
+    /// Whoever has the window can open more of them, see [`Browser::take_wish`]. Without that all tabs from
+    /// before are in one.
+    pub windows: bool,
+    /// The window is a private one, and shows that. Its profile has to be one that keeps nothing.
+    pub private: bool,
 }
 
 /// Leads nowhere. What is mistyped in a test does not leave the machine; the
@@ -258,6 +262,8 @@ impl Default for Options {
             page_program: None,
             recovery: None,
             saved: Saved::default(),
+            windows: false,
+            private: false,
         }
     }
 }
@@ -817,8 +823,11 @@ struct Entered {
 pub struct Browser {
     /// Bookmarks, suggestions and what goes with them.
     user: user::State,
-    /// Closed tabs, the one that is moved, and the list in the profile.
+    /// The tab that is moved, and the list in the profile.
     row: tabs::State,
+    /// What the windows of the profile share, and which of them this is.
+    house: Rc<House>,
+    window: u64,
     /// Those of the languages of the user.
     scripts: hosts::Scripts,
     /// The context menu.
@@ -836,10 +845,13 @@ pub struct Browser {
     pinch: pinch::State,
     /// What they do at the ends of the page.
     pulls: swipe::State,
-    /// Has the tabs come back after a crash.
-    keeper: Option<Keeper>,
     options: Options,
     shared: Arc<Shared>,
+    /// The threads that paint its tiles.
+    raster: Raster,
+    /// What the pages were told of the system.
+    motion: bool,
+    dark: bool,
     inbox: Inbox,
     waker: Waker,
     tabs: Vec<Tab>,
@@ -967,8 +979,11 @@ impl Drop for Browser {
     }
 }
 
+mod house;
 mod tabs;
 mod user;
+pub use house::{House, Wish};
+use house::What;
 mod vault;
 
 /// So much of an address is shown. A page can give itself one of megabytes.
@@ -986,35 +1001,14 @@ fn start_of(url: &str) -> &str {
 impl Browser {
     /// A browser without tabs for a window of `size` device pixels. `waker` is
     /// called on other threads when [`update`](Self::update) should run.
-    pub fn new(mut options: Options, size: (u32, u32), scale: f32, waker: Waker) -> Browser {
-        let profile = options.profile.clone().unwrap_or_else(Profile::ephemeral);
-        let cookies = profile.cookie_jar();
-        let store = Store::load(&profile);
-        if let Some(search) = store.settings.search.as_ref().filter(|_| !options.search_given) {
-            options.search_url.clone_from(search);
-        }
-        if let Some(on) = store.settings.page_processes.filter(|_| !options.page_processes_given) {
-            options.page_processes = on;
-        }
-        options.webgl |= store.settings.webgl;
-        if options.webgl {
-            lean_shell::allow_webgl();
-        }
-        let client = Client::new(ClientConfig {
-            cache_budget_bytes: options.http_cache_bytes,
-            cookie_jar: Some(cookies.clone()),
-            // Each idle connection holds 256 KB of buffers.
-            max_idle_connections: 6,
-            // Some sites set a cookie with every file.
-            cache_set_cookie_responses: true,
-            profile: Some(profile),
-            languages: if options.languages.is_empty() { vec!["en-US".into()] } else { options.languages.clone() },
-            test_resolver: options.local_only.then(|| lean_shell::resolver(Vec::new(), true)),
-            ..ClientConfig::default()
-        });
-        let mut session = SessionOptions { freeze_after: options.freeze_after, script_cookies: Some(cookies), ..SessionOptions::default() };
-        session.load.load_images = options.load_images;
-        session.load.scripts.console = options.console;
+    pub fn new(options: Options, size: (u32, u32), scale: f32, waker: Waker) -> Browser {
+        let (house, first) = House::found(options, waker);
+        Browser::in_house(house, first.what, size, scale)
+    }
+
+    /// One more window of a house.
+    fn in_house(house: Rc<House>, what: What, size: (u32, u32), scale: f32) -> Browser {
+        let (shared, waker, options) = (house.shared.clone(), house.waker(), house.options().clone());
         let pressure = OsPressure::new(OsPressureConfig {
             moderate_footprint: options.memory_budget.map(|b| b / 100 * 85),
             critical_footprint: options.memory_budget,
@@ -1029,22 +1023,15 @@ impl Browser {
                 wake();
             })
         });
-        let raster = Raster::new(options.raster_threads, session.load.image_decoded_budget, waker.clone());
-        let page_program = PageProgram { path: options.page_program.clone(), languages: client.languages().to_vec(), webgl: options.webgl };
-        let shared = Shared { client: Arc::new(client), threads: Threads::default(), raster, session, reduces_motion: AtomicBool::new(false), dark: AtomicBool::new(false), notifies: options.notifier.is_some(), page_processes: options.page_processes, page_program, pages: Arc::default(), store: Mutex::new(store) };
-        if options.page_processes {
-            crate::page::service_workers_apart(&shared.client, shared.page_program.clone());
-        }
-        let downloads = Downloads::new(options.downloads.clone(), shared.client.clone(), shared.session.clone(), waker.clone());
-        let mut saved = std::mem::take(&mut options.saved);
-        let keeper = options.recovery.take().map(|r| Keeper::new(r, std::mem::take(&mut saved.crashes)));
-        let row = {
-            let store = shared.store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            tabs::State::begin(&store, shared.client.profile(), &mut saved)
-        };
+        // The threads of a pool come and go with its work, so one that rests has none.
+        let raster = Raster::new(options.raster_threads, shared.session.load.image_decoded_budget, waker.clone());
+        let window = house.enter();
+        let motion = shared.reduces_motion.load(Ordering::Acquire);
+        let dark = shared.dark.load(Ordering::Acquire);
         let mut b = Browser {
             user: user::State::default(),
-            row,
+            row: tabs::State::default(),
+            window,
             scripts: hosts::Scripts::of(&options.languages),
             menu: menu::State::default(),
             copy: copy::State::default(),
@@ -1055,7 +1042,6 @@ impl Browser {
             dragging: drag::State::default(),
             pinch: pinch::State::default(),
             pulls: swipe::State::default(),
-            keeper,
             choosing: None,
             full: None,
             escaped: None,
@@ -1064,10 +1050,14 @@ impl Browser {
             sought: String::new(),
             in_front: true,
             in_front_since: Instant::now(),
-            downloads,
+            downloads: house.downloads(),
             listing: false,
             options,
-            shared: Arc::new(shared),
+            shared,
+            house,
+            raster,
+            motion,
+            dark,
             inbox: Inbox::default(),
             waker,
             tabs: Vec::new(),
@@ -1134,15 +1124,21 @@ impl Browser {
             stats: FrameStats::default(),
         };
         b.set_size(size, scale);
-        if !saved.tabs.is_empty() {
-            b.tabs = saved.tabs.into_iter().map(Tab::asleep).collect();
-            b.active = saved.active.min(b.tabs.len() - 1);
-            b.enter_tab(Instant::now());
-        }
+        b.furnish(what, Instant::now());
         b
     }
 
-    /// What comes back of the browser after a crash.
+    /// What it shares with the other windows of its profile, and the way to more of them.
+    pub fn house(&self) -> Rc<House> {
+        self.house.clone()
+    }
+
+    /// Whether this is a private window: nothing of it is kept.
+    pub fn is_private(&self) -> bool {
+        self.options.private
+    }
+
+    /// What comes back of the window after a crash.
     pub fn saved(&self) -> Saved {
         Saved::of(self.tabs.iter().map(Tab::save), self.active)
     }
@@ -1194,7 +1190,7 @@ impl Browser {
         self.resized.0.get_or_insert(now);
         self.resized_at = Some(now);
         self.settling = Some(now);
-        self.shared.raster.hurry(true);
+        self.raster.hurry(true);
         self.tidy_at = Some(now + TIDY_DELAY);
         self.refresh_tiles();
     }
@@ -1238,7 +1234,8 @@ impl Browser {
 
     /// Whether the user wants less motion, which all pages are told.
     pub fn set_reduced_motion(&mut self, on: bool) {
-        if self.shared.reduces_motion.swap(on, Ordering::AcqRel) == on {
+        self.shared.reduces_motion.store(on, Ordering::Release);
+        if std::mem::replace(&mut self.motion, on) == on {
             return;
         }
         for t in &self.tabs {
@@ -1251,7 +1248,8 @@ impl Browser {
 
     /// Whether the system is in dark mode, which all pages are told.
     pub fn set_dark_mode(&mut self, on: bool) {
-        if self.shared.dark.swap(on, Ordering::AcqRel) == on {
+        self.shared.dark.store(on, Ordering::Release);
+        if std::mem::replace(&mut self.dark, on) == on {
             return;
         }
         for t in &self.tabs {
@@ -1290,7 +1288,7 @@ impl Browser {
             self.blink.wake_at(),
             self.shown().and_then(|s| s.wheel.front()).map(|w| w.1),
             Some(self.tend_at),
-            self.keeper.as_ref().and_then(Keeper::wake_at),
+            self.house.looks_at(self.window),
             self.user.notice().map(|n| n.1),
             self.user.keeps_at(),
             self.row.wake_at(),
@@ -1341,7 +1339,7 @@ impl Browser {
             && !self.moving()
             && self.gaps == Gaps::default()
             && !self.scenes().any(|s| s.has_news() || s.is_behind())
-            && self.shared.raster.idle()
+            && self.raster.idle()
             && self
                 .inbox
                 .lock()
@@ -1425,7 +1423,7 @@ impl Browser {
 
     /// Number of raster threads, and the bytes of decoded images they hold.
     pub fn raster_usage(&self) -> (usize, usize) {
-        self.shared.raster.usage()
+        self.raster.usage()
     }
 
     /// How many pages are in processes of their own, and what these hold.
@@ -1490,10 +1488,8 @@ impl Browser {
         if let Some((notice, _)) = self.user.notice() {
             return notice.clone();
         }
-        self.tab()
-            .map(|t| t.title())
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| "Leanium".into())
+        let title = self.tab().map(|t| t.title()).filter(|t| !t.is_empty()).unwrap_or_else(|| "Leanium".into());
+        if self.is_private() { format!("{title} (Private)") } else { title }
     }
 
     /// Whether the pointer is over a link.
@@ -1575,7 +1571,7 @@ impl Browser {
         self.bars.clear();
         (self.bars_at, self.on_bar) = (None, false);
         // Nobody will paint its tiles now.
-        self.shared.raster.want(Vec::new(), &HashSet::new());
+        self.raster.want(Vec::new(), &HashSet::new());
         self.tiles.clear();
         self.end_pinch();
         self.end_pulls(false);
@@ -1649,7 +1645,7 @@ impl Browser {
             return true;
         }
         // The window goes with the last one.
-        if self.tabs.len() == 1 && self.holds_files(now) {
+        if self.tabs.len() == 1 && self.holds_files(false, now) {
             return true;
         }
         if self.holds_back(index, now, || leave::After::Close) {
@@ -1834,16 +1830,16 @@ impl Browser {
     /// Closes all tabs before the process ends. Their pages may send a last
     /// message, for which there is a moment. Blocks.
     pub fn close(&mut self) {
-        // Whatever goes wrong now, the user does not want it back.
-        if self.keeper.take().is_some() {
-            lean_sys::keep_crashes_quiet();
+        // The second time there is nothing left to do.
+        if !self.house.has(self.window) {
+            return;
         }
         self.take_back_copy();
-        // A second call finds no tabs and writes nothing.
         self.write_visits();
-        self.end_session();
-        self.tabs.clear();
-        self.active = 0;
+        if !self.leave_house() {
+            // The others go on, and nobody waits for this one.
+            return;
+        }
         let end = Instant::now() + LAST_WORDS;
         while Arc::strong_count(&self.shared.pages) > 1 || lean_shell::left_behind() > 0 {
             if Instant::now() >= end {
@@ -1865,7 +1861,10 @@ impl Browser {
     pub fn clear_data(&mut self) {
         // They tell where the user has been.
         self.forget_closed();
-        self.forget_visits();
+        // What ordinary windows have seen is not a matter of a private one.
+        if !self.is_private() {
+            self.forget_visits();
+        }
         self.store().zooms.clear(self.shared.client.profile());
         self.store().permissions.clear(self.shared.client.profile());
         let shared = self.shared.clone();
@@ -2001,6 +2000,9 @@ impl Browser {
     /// to fill the screen.
     pub fn set_in_front(&mut self, on: bool) {
         self.in_front = on;
+        if on {
+            self.house.to_front(self.window);
+        }
         self.in_front_since = Instant::now();
         self.escaped.take_if(|_| !on);
         if !on {
@@ -2172,10 +2174,7 @@ impl Browser {
     /// Handles what pages reported and every timer that is due.
     pub fn update(&mut self, now: Instant) {
         self.advance(now);
-        if let Some(mut k) = self.keeper.take() {
-            k.look(now, self.tabs.iter().map(Tab::pages), || self.saved());
-            self.keeper = Some(k);
-        }
+        self.house.look(self.window, now, self.tabs.iter().map(Tab::pages), || self.saved_window());
         self.keep_session(now);
         self.keep_visits(now);
     }
@@ -2290,7 +2289,7 @@ impl Browser {
         if self.tidy_at.is_some_and(|t| now >= t) {
             self.tidy_at = None;
             self.prefetch = false;
-            self.shared.raster.hurry(false);
+            self.raster.hurry(false);
             self.refresh_tiles();
             lean_sys::release_free_memory();
         }
@@ -2325,6 +2324,8 @@ impl Browser {
                 discard(t, now);
             }
         }
+        // The budget is for all windows, and each gives what it has.
+        let others = self.house.outside(self.window, others);
         let level = self.pressure.poll_with(others as u64);
         if level == PressureLevel::None {
             self.trimmed = false;
@@ -2360,7 +2361,7 @@ impl Browser {
                 s.page.relieve(pressure);
             }
             if !self.moving() {
-                self.shared.raster.trim();
+                self.raster.trim();
                 self.prefetch = false;
                 self.refresh_tiles();
             }
@@ -2934,7 +2935,7 @@ impl Browser {
         let Some(t) = self.tabs.get(self.active) else {
             return;
         };
-        let new = self.shared.raster.take();
+        let new = self.raster.take();
         let candidate = t.shown.as_ref().is_some_and(|s| s.next.is_some())
             || t.loading.as_ref().is_some_and(|l| l.info.is_some());
         if new.is_empty() && !candidate {
@@ -3050,7 +3051,7 @@ impl Browser {
                 wanted.push((&l.page, i.layout, rows));
             }
         }
-        self.shared.raster.want(plan.jobs, &plan.keep);
+        self.raster.want(plan.jobs, &plan.keep);
         let keep = plan.keep;
         // What is painted needs no picture any more. That makes room for others.
         let next = t.shown.as_ref().and_then(|s| s.next.as_deref());
@@ -3785,6 +3786,7 @@ impl Browser {
                 "l" => self.focus_address(),
                 "f" => self.start_find(),
                 "g" => self.find_next(mods.shift, now),
+                "n" => return self.want_window(mods.shift),
                 "t" if mods.shift => self.reopen_tab(now),
                 "t" => self.open_tab("about:newtab", false, now),
                 "," => self.open_own("about:settings", now),
@@ -3795,6 +3797,7 @@ impl Browser {
                 // Shift writes the other sign on some keyboards.
                 "[" | "{" if mods.shift => self.select_tab((self.active + count - 1) % count, now),
                 "]" | "}" if mods.shift => self.select_tab((self.active + 1) % count, now),
+                "w" if mods.shift && self.options.windows => return Some(!self.may_close(now)),
                 "w" => return Some(self.close_tab(self.active, now)),
                 "r" => self.reload(mods.shift, now),
                 "s" => self.save_page(now),
@@ -3838,7 +3841,7 @@ impl Browser {
                             self.focused = false;
                             self.reload(false, now);
                         }
-                    } else if let Some(url) = interpret(self.meant(), &self.options.search_url) {
+                    } else if let Some(url) = interpret(self.meant(), &self.search_url()) {
                         self.navigate(&url, now);
                     }
                 }
@@ -4089,6 +4092,7 @@ impl Browser {
                 downloads: !self.downloads.is_empty(),
                 full: full.as_ref(),
                 zoom: self.zoom_notice(),
+                private: self.is_private(),
                 asks: asks.as_ref(),
             };
             self.toolbar.draw(&state, w, self.scale);
@@ -4273,9 +4277,7 @@ impl Browser {
 
     /// Records the times of the frame that [`draw`](Self::draw) composed.
     pub fn frame_done(&mut self, started: Instant, presented: Instant, period: Duration) {
-        if let Some(k) = &mut self.keeper {
-            k.start();
-        }
+        self.house.is_seen();
         // The window can have the next size by now.
         let shown = self.shown().map(|s| s.info.viewport);
         if let Some(i) = self.resized.1.iter().rposition(|r| Some(r.0) == shown) {

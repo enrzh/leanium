@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, Document, Namespace, NodeId};
 use lean_layout::{layout_document, LayoutResult, NoImages, Size};
-use lean_net::Client;
+use lean_net::{Client, ProfileMode};
 use lean_paint::{unpack_font, FontContext, ImageError, ImageStore};
 use lean_style::{
     BackgroundImage, ComputedStyle, Content, ContentItem, FontFace, MediaQueryList, StyleContext, StyleMap, Url,
@@ -181,12 +181,14 @@ pub(crate) fn asset_fetcher(
     workers: usize,
     wake: &Wake,
 ) -> AssetFetcher {
-    Fetcher::with(client, page, budget, workers, wake, |job, page, response| {
+    // What has read a picture of a private window reads none of an ordinary one after it.
+    let partition = if client.profile().mode() == ProfileMode::Ephemeral { "private " } else { "" };
+    Fetcher::with(client, page, budget, workers, wake, move |job, page, response| {
         let picture = job.request.destination == Destination::Image;
         // Where it comes from in the end, not where it was asked for.
         let site = match job.request.url.scheme() {
             "http" | "https" if picture => {
-                Url::parse(response.final_url()).ok().map(|u| format!("{}|{}", page.cache_site(), Origin::of(&u).site()))
+                Url::parse(response.final_url()).ok().map(|u| format!("{partition}{}|{}", page.cache_site(), Origin::of(&u).site()))
             }
             _ => None,
         };

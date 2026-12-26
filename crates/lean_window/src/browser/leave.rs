@@ -52,15 +52,36 @@ impl Browser {
     /// are asked, and [`wants_quit`](Self::wants_quit) tells when all have
     /// agreed. Closing it again does not wait for them.
     pub fn may_close(&mut self, now: Instant) -> bool {
+        self.may_go(false, now)
+    }
+
+    /// The same if all windows are to be closed.
+    pub fn may_quit(&mut self, now: Instant) -> bool {
+        self.may_go(true, now)
+    }
+
+    fn may_go(&mut self, all: bool, now: Instant) -> bool {
         if self.quit != Quit::No {
             return true;
         }
-        if self.holds_files(now) {
+        if self.holds_files(all, now) {
             return false;
         }
         self.quit = Quit::Asking;
         self.ask_the_next(now);
         self.quit == Quit::Now
+    }
+
+    /// Whether its pages are still being asked.
+    pub fn is_asking(&self) -> bool {
+        self.quit == Quit::Asking
+    }
+
+    /// The window stays after all, as another one does.
+    pub fn stay_open(&mut self) {
+        if self.quit != Quit::No {
+            self.stay();
+        }
     }
 
     /// Whether the window should not just close: files are arriving, or a page wants to be asked

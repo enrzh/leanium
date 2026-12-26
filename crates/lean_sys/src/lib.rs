@@ -112,7 +112,7 @@ pub use spelling::SpellChecker;
 pub use surface::WindowSurface;
 pub use thread_clock::ThreadClock;
 #[cfg(target_os = "macos")]
-pub use title_row::{click_count, double_click_action, RowAction, TitleButtons};
+pub use title_row::{click_count, double_click_action, keep_no_state, RowAction, TitleButtons};
 pub use trouble::Trouble;
 pub use watch::PressureWatch;
 pub use who::authenticate;

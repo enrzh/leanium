@@ -42,6 +42,13 @@ pub(crate) const INK: Color = Color::rgb(32, 33, 36);
 pub(crate) const FAINT: Color = Color::rgb(150, 153, 158);
 pub(crate) const ACCENT: Color = Color::rgb(26, 115, 232);
 const HOVER: Color = Color::rgba(0, 0, 0, 20);
+/// Behind the tabs of a private window, and what is written there.
+const PRIVATE: Color = Color::rgb(62, 43, 92);
+const ON_PRIVATE: Color = Color::rgb(255, 255, 255);
+/// The same where the pointer is.
+const PRIVATE_HOVER: Color = Color::rgba(255, 255, 255, 40);
+/// Says so in words, at the end of the address.
+const PRIVATELY: &str = "Private";
 
 const ESCAPE: &str = "fills the screen. Press Esc to leave.";
 
@@ -118,6 +125,8 @@ pub struct State<'a> {
     pub zoom: Option<u32>,
     /// The question to the user, beside the address.
     pub asks: Option<&'a Asks>,
+    /// The window keeps nothing.
+    pub private: bool,
 }
 
 /// A question to the user.
@@ -518,7 +527,8 @@ impl Toolbar {
             self.centered(&mut l, ESCAPE, TEXT, Rect::new(0.0, 38.0, w, 22.0), SURFACE);
             return self.keep(&l, width, scale);
         }
-        l.fill_rect(Rect::new(0.0, 0.0, w, TABS), STRIP);
+        let (strip, ink, hover) = if s.private { (PRIVATE, ON_PRIVATE, PRIVATE_HOVER) } else { (STRIP, INK, HOVER) };
+        l.fill_rect(Rect::new(0.0, 0.0, w, TABS), strip);
         l.fill_rect(Rect::new(0.0, TABS, w, TOOLBAR), SURFACE);
 
         let left = s.ends.left;
@@ -534,8 +544,9 @@ impl Toolbar {
             if i == s.active {
                 l.fill_rounded_rect(r, radii, SURFACE);
             } else if over {
-                l.fill_rounded_rect(r, radii, HOVER);
+                l.fill_rounded_rect(r, radii, hover);
             }
+            let ink = if i == s.active { INK } else { ink };
             let close = tw >= 60.0;
             let room = tw - if close { 36.0 } else { 14.0 };
             l.push_clip_rect(Rect::new(r.x + 10.0, r.y, room.max(0.0), r.height));
@@ -546,21 +557,21 @@ impl Toolbar {
                 l.image(*id, at, None, Sampling::default());
                 left += 22.0;
             }
-            self.text(&mut l, title, 12.0, left, r.y + r.height / 2.0, INK);
+            self.text(&mut l, title, 12.0, left, r.y + r.height / 2.0, ink);
             l.pop_clip();
             if close {
                 let c = Rect::new(r.x + tw - 24.0, r.y + 6.0, 18.0, 18.0);
                 if s.hover == Some(Zone::CloseTab(i)) {
-                    l.fill_rounded_rect(c, CornerRadii::uniform(9.0), HOVER);
+                    l.fill_rounded_rect(c, CornerRadii::uniform(9.0), if i == s.active { HOVER } else { hover });
                 }
-                self.centered(&mut l, "×", 15.0, c, INK);
+                self.centered(&mut l, "×", 15.0, c, ink);
             }
         }
         let plus = Rect::new(left + s.tabs.len() as f32 * tw + 3.0, 5.0, 26.0, 26.0);
         if s.hover == Some(Zone::NewTab) {
-            l.fill_rounded_rect(plus, CornerRadii::uniform(13.0), HOVER);
+            l.fill_rounded_rect(plus, CornerRadii::uniform(13.0), hover);
         }
-        self.centered(&mut l, "+", 18.0, plus, INK);
+        self.centered(&mut l, "+", 18.0, plus, ink);
 
         let buttons = [
             ("←", s.back, Zone::Back),
@@ -622,11 +633,13 @@ impl Toolbar {
             let wide = self.width_of(&says);
             self.text(&mut l, &says, TEXT, end.x - wide - 4.0, field.y + 15.0, FAINT);
             room = (room - wide - 28.0).max(0.0);
-        } else if let Some(percent) = s.zoom {
-            let says = format!("{percent} %");
-            let wide = self.width_of(&says);
-            self.text(&mut l, &says, TEXT, field.right() - wide - 14.0, field.y + 15.0, ACCENT);
-            room = (room - wide - 14.0).max(0.0);
+        } else {
+            let zoom = s.zoom.map(|percent| (format!("{percent} %"), ACCENT));
+            for (says, color) in s.private.then(|| (PRIVATELY.to_owned(), PRIVATE)).into_iter().chain(zoom) {
+                let wide = self.width_of(&says);
+                self.text(&mut l, &says, TEXT, field.x + 14.0 + room - wide, field.y + 15.0, color);
+                room = (room - wide - 14.0).max(0.0);
+            }
         }
         let caret = self.width_of(&text[..edit.caret()]);
         self.shift = if focused {
@@ -1016,6 +1029,7 @@ mod tests {
             full: None,
             zoom: None,
             asks: None,
+            private: false,
         };
         t.draw(&state, 1600, 2.0);
         let (pixels, size) = (t.pixels().pixels, t.size());
@@ -1026,6 +1040,18 @@ mod tests {
         assert_eq!(t.offset_at(&edit, 700.0), edit.text().len());
         let x = URL_X + 14.0 + t.width_of("exam") + 1.0;
         assert_eq!(t.offset_at(&edit, x), 4);
+
+        let dark = 0xff3e_2b5c;
+        assert!(!pixels.contains(&dark));
+        let state = State { focused: false, ..state };
+        t.draw(&state, 1600, 2.0);
+        let ordinary = t.pixels().pixels.to_vec();
+        let state = State { private: true, ..state };
+        t.draw(&state, 1600, 2.0);
+        let private = t.pixels().pixels;
+        let state = State { private: false, ..state };
+        assert!(private[..1600].contains(&dark), "the row of the tabs");
+        assert!(private[1600 * 78..1600 * 138] != ordinary[1600 * 78..1600 * 138], "a word beside the address");
 
         let wish = WishState { origin: "https://a.test".into(), wants: " wants to read the clipboard".into(), short: ": read clipboard?".into() };
         let wish = Asks::Permission(wish);

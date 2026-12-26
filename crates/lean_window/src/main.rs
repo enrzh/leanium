@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -16,7 +17,7 @@ use lean_shell::session::Cursor;
 use lean_window::script::{self, Runner, Step};
 use lean_window::scroll::Phase;
 use lean_window::recover::{Saved, ARGUMENT};
-use lean_window::{offscreen, Browser, Options, Placement, Recovery};
+use lean_window::{offscreen, Browser, House, Options, Placement, Recovery, Wish};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, StartCause, TouchPhase, WindowEvent};
@@ -58,7 +59,8 @@ usage: leanium-window [OPTIONS] [URL]
                       user's data directory
   --downloads DIR     save files there instead of in the user's folder for
                       downloads; with --script nothing is saved without it
-  --incognito         keep nothing; the default with --script
+  --incognito         only private windows, which keep nothing; with --script
+                      nothing is kept anyway
   --clear-data        delete cookies, caches and all else that sites have left in
                       the profile, then quit; saved passwords stay
   --clear-passwords   delete the saved passwords, then quit; with --clear-data both
@@ -74,6 +76,8 @@ usage: leanium-window [OPTIONS] [URL]
                       tabs. Without --script the window itself is; private ones
                       too, as the tabs are only kept in memory
 
+Cmd+N opens another window, Cmd+Shift+N a private one: that knows nothing of
+the others and keeps nothing.
 In the address bar: Cmd+D (Ctrl+D) keeps a bookmark or removes it,
 about:history lists the pages that were seen, about:bookmarks lists them, about:bookmarks?import=FILE reads an exported
 bookmarks file, about:settings shows the settings,
@@ -248,6 +252,8 @@ fn parse_args() -> Result<Args, String> {
         a.options.languages = lean_sys::languages();
         a.options.authenticator = lean_window::Authenticator::of_system();
     }
+    a.options.windows = a.script.is_none();
+    a.options.private = a.incognito;
     if a.script.is_some() {
         // Whoever works at this computer has something else on it.
         lean_window::keep_inside();
@@ -381,6 +387,9 @@ impl Surface {
 /// Without a frame for this long, only the surface on screen is kept.
 const CALM: Duration = Duration::from_millis(500);
 
+/// Another window is so many points right of and below the one in front.
+const STEP: f64 = 24.0;
+
 /// The settings of the system are looked at this often at most.
 const ASKING: Duration = Duration::from_secs(1);
 
@@ -424,6 +433,10 @@ struct Open {
     drops: drops::Drops,
     /// The caret, while there is one and input methods may compose text.
     caret: Option<lean_paint::Rect>,
+    /// Time between two refreshes of its display.
+    period: Duration,
+    /// The next frame may be drawn from this time on.
+    frame_due: Instant,
 }
 
 struct App {
@@ -433,16 +446,19 @@ struct App {
     held: HashMap<PhysicalKey, Key>,
     /// Escape went down in fullscreen.
     escape: Arc<AtomicBool>,
-    open: Option<Open>,
+    /// The one in front is last.
+    windows: Vec<Open>,
+    /// What they have together.
+    house: Option<Rc<House>>,
+    /// All of them are to be closed, one after the other as their pages agree.
+    quitting: bool,
+    /// The one whose pages are asked about that.
+    asks: Option<WindowId>,
     runner: Option<Runner>,
     mods: Mods,
-    /// Time between two refreshes of the display.
-    period: Duration,
-    /// The next frame may be drawn from this time on.
-    frame_due: Instant,
     /// When the system was asked whether the user wants less motion.
     asked: Option<Instant>,
-    /// Where the window was seen last.
+    /// Where the ordinary window in front was seen last.
     place: Option<Placement>,
     exit: u8,
 }
@@ -490,8 +506,19 @@ fn place_of(window: &Window) -> Option<Placement> {
 impl App {
     /// Notes where the window is, for the next time.
     fn keep_place(&mut self) {
-        let Some(o) = self.open.as_ref().filter(|_| self.runner.is_none()) else { return };
-        let place = place_of(&o.window);
+        if self.runner.is_some() {
+            return;
+        }
+        let mut place = None;
+        for o in &mut self.windows {
+            if let Some(p) = place_of(&o.window) {
+                o.browser.set_place(p);
+                // Of a private one nothing is written down, not even this.
+                if !o.browser.is_private() {
+                    place = Some(p);
+                }
+            }
+        }
         if place.is_some() && place != self.place {
             if let (Some(place), Some(profile)) = (place, &self.args.options.profile) {
                 place.keep(profile);
@@ -500,8 +527,18 @@ impl App {
         }
     }
 
-    fn create(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
+    /// Where another window goes: a bit below the one in front, if there is room.
+    fn beside_front(&self, el: &ActiveEventLoop) -> Option<Placement> {
+        let front = self.windows.iter().rev().find_map(|o| place_of(&o.window))?;
+        let place = Placement { x: front.x + STEP, y: front.y + STEP, ..front };
+        Some(if place.is_on(&screens(el)) { place } else { front })
+    }
+
+    /// Opens a window: the first one, or one more that somebody wishes for.
+    fn create(&mut self, el: &ActiveEventLoop, wish: Option<Wish>) -> Result<(), String> {
         let (w, h) = self.args.size;
+        #[cfg(target_os = "macos")]
+        let private = self.args.incognito || wish.as_ref().is_some_and(Wish::is_private);
         let scripted = self.runner.is_some();
         let mut attributes = Window::default_attributes()
             .with_title("Leanium")
@@ -512,7 +549,11 @@ impl App {
             .with_active(!scripted);
         // As it was the last time, if there still is a screen there.
         let asked = scripted || self.args.size_given || self.args.scale.is_some();
-        let last = self.args.options.profile.as_ref().filter(|_| !asked).and_then(Placement::read).filter(|p| p.is_on(&screens(el)));
+        let known = |p: &Placement| p.is_good() && p.is_on(&screens(el));
+        let last = match &wish {
+            Some(wish) => wish.place().filter(known).or_else(|| self.beside_front(el)),
+            None => self.args.options.profile.as_ref().filter(|_| !asked).and_then(Placement::read).filter(known),
+        };
         attributes = match self.args.scale {
             _ if last.is_some() => {
                 let size = last.map_or((1280.0, 800.0), |p| (p.width, p.height));
@@ -531,6 +572,10 @@ impl App {
         let window = Arc::new(el.create_window(attributes).map_err(|e| e.to_string())?);
         if let Some(p) = last {
             window.set_outer_position(LogicalPosition::new(p.x, p.y));
+        }
+        #[cfg(target_os = "macos")]
+        if private && !lean_sys::keep_no_state(&*window) {
+            return Err("the system would keep what is in a private window".into());
         }
         #[cfg(target_os = "macos")]
         let reader = if scripted { None } else { mac::Reader::new(&window, self.proxy.clone()) };
@@ -558,19 +603,27 @@ impl App {
             true => Some(lean_window::gpu::Gpu::new(window.clone())?),
             false => None,
         };
-        self.period = period_of(&window).unwrap_or(self.period);
         let size = window.inner_size();
         let proxy = self.proxy.clone();
         let waker = Arc::new(move || {
             // Fails only when the event loop has ended.
             let _ = proxy.send_event(Wake);
         });
-        let mut browser = Browser::new(
-            self.args.options.clone(),
-            (size.width, size.height),
-            scale_of(&window, self.args.scale),
-            waker,
-        );
+        let (size, scale, first) = ((size.width, size.height), scale_of(&window, self.args.scale), wish.is_none());
+        let mut browser = match wish.and_then(|w| Some((self.house.clone()?, w))) {
+            Some((house, wish)) => house.open(wish, size, scale),
+            None => {
+                let options = self.args.options.clone();
+                self.args.options.saved = Saved::default();
+                let browser = Browser::new(options, size, scale, waker);
+                let house = browser.house();
+                if !scripted {
+                    house.stay();
+                }
+                self.house = Some(house);
+                browser
+            }
+        };
         let now = Instant::now();
         if !scripted {
             browser.set_reduced_motion(lean_sys::reduces_motion());
@@ -584,14 +637,19 @@ impl App {
         }
         // What the application was started to open; `tick` takes it.
         #[cfg(target_os = "macos")]
-        let handed = !scripted && lean_sys::has_url_to_open();
+        let handed = first && !scripted && lean_sys::has_url_to_open();
         #[cfg(not(target_os = "macos"))]
         let handed = false;
         #[cfg(target_os = "macos")]
-        if !scripted {
+        if first && !scripted {
+            use winit::platform::macos::ActiveEventLoopExtMacOS;
+            // It would make tabs of windows by itself.
+            el.set_allows_automatic_window_tabbing(false);
             lean_sys::add_menus();
         }
         match &self.args.url {
+            // It shows what it was opened for.
+            _ if !first => {}
             // It comes on top of tabs that are there again.
             Some(input) => {
                 let search = &self.args.options.search_url;
@@ -613,7 +671,8 @@ impl App {
             }
             None => {}
         }
-        self.open = Some(Open {
+        let period = period_of(&window).unwrap_or(Duration::from_micros(16_667));
+        self.windows.push(Open {
             #[cfg(target_os = "macos")]
             reader,
             #[cfg(target_os = "macos")]
@@ -631,12 +690,111 @@ impl App {
             cursor: CursorIcon::Default,
             drops: drops::Drops::default(),
             caret: None,
+            period,
+            frame_due: now,
         });
         Ok(())
     }
 
-    fn draw(&mut self) -> Result<(), String> {
-        let Some(o) = &mut self.open else {
+    /// Opens the other windows from before, behind the first one.
+    fn create_waiting(&mut self, el: &ActiveEventLoop) {
+        let Some(house) = self.house.clone() else { return };
+        let mut any = false;
+        while let Some(wish) = house.next_waiting() {
+            any = true;
+            self.create_more(el, wish);
+        }
+        if any && !self.windows.is_empty() {
+            let first = self.windows.remove(0);
+            first.window.focus_window();
+            self.windows.push(first);
+        }
+    }
+
+    fn create_more(&mut self, el: &ActiveEventLoop, wish: Wish) {
+        if let Err(e) = self.create(el, Some(wish)) {
+            eprintln!("leanium-window: cannot open another window: {e}");
+        }
+    }
+
+    /// Closes a window; the program ends with the last one.
+    fn close(&mut self, el: &ActiveEventLoop, id: WindowId) {
+        if self.windows.len() < 2 {
+            return el.exit();
+        }
+        self.keep_place();
+        if let Some(at) = self.windows.iter().position(|o| o.window.id() == id) {
+            let mut o = self.windows.remove(at);
+            o.window.set_visible(false);
+            o.browser.close();
+        }
+    }
+
+    /// What macOS asks of the program, for the window in front.
+    #[cfg(target_os = "macos")]
+    fn serve(&mut self, el: &ActiveEventLoop, now: Instant) {
+        for event in lean_sys::take_app_events() {
+            match event {
+                lean_sys::AppEvent::Open(url) => {
+                    // Other programs know nothing of private windows, so what they open is not for those.
+                    let Some(house) = self.house.clone() else { continue };
+                    let ordinary = |o: &&mut Open| o.browser.is_private() == house.is_private();
+                    match self.windows.iter_mut().rev().find(ordinary) {
+                        Some(o) => {
+                            o.browser.leave_fullscreen();
+                            o.browser.open_tab(&url, false, now);
+                            o.come_forward();
+                        }
+                        None => self.create_more(el, Wish::to(&url)),
+                    }
+                }
+                // Who asks twice means it.
+                lean_sys::AppEvent::Quit if self.quitting => return el.exit(),
+                lean_sys::AppEvent::Quit => self.quitting = true,
+                lean_sys::AppEvent::Shortcut { key, shift } => {
+                    let Some(o) = self.windows.last_mut() else { continue };
+                    if !mac::shortcut(&mut o.browser, key, shift, now) {
+                        let id = o.window.id();
+                        self.close(el, id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Asks the windows one by one whether they may be closed, the one in front first. Returns
+    /// whether all of them have agreed. If one stays, all do.
+    fn may_quit(&mut self, now: Instant) -> bool {
+        for o in self.windows.iter_mut().rev() {
+            if o.browser.wants_quit() {
+                continue;
+            }
+            if o.browser.is_asking() {
+                self.asks = Some(o.window.id());
+                return false;
+            }
+            // One that was asked and does not ask any more has been kept by its page.
+            let stays = self.asks == Some(o.window.id());
+            if !stays && o.browser.may_quit(now) {
+                continue;
+            }
+            // A page is asked, and may ask the user; or he is told of something.
+            if !stays {
+                o.come_forward();
+            }
+            if o.browser.is_asking() {
+                self.asks = Some(o.window.id());
+                return false;
+            }
+            (self.quitting, self.asks) = (false, None);
+            self.windows.iter_mut().for_each(|o| o.browser.stay_open());
+            return false;
+        }
+        true
+    }
+
+    fn draw(&mut self, id: WindowId) -> Result<(), String> {
+        let Some(o) = self.windows.iter_mut().find(|o| o.window.id() == id) else {
             return Ok(());
         };
         let size = o.window.inner_size();
@@ -658,69 +816,128 @@ impl App {
                 o.calm_at = Some(started + CALM);
             }
         }
-        o.browser.frame_done(started, Instant::now(), self.period);
+        o.browser.frame_done(started, Instant::now(), o.period);
         // Keep the beat of the display unless this frame was late.
-        self.frame_due = (self.frame_due + self.period).max(started + self.period / 2);
+        o.frame_due = (o.frame_due + o.period).max(started + o.period / 2);
         Ok(())
     }
 
     /// Handles everything that is due, then decides how long to sleep.
     fn tick(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
-        if self.asked.is_none_or(|t| Instant::now() >= t + ASKING) {
+        let now = Instant::now();
+        let asking = self.asked.is_none_or(|t| now >= t + ASKING);
+        if asking {
             self.keep_place();
         }
-        let Some(o) = &mut self.open else {
-            return Ok(());
-        };
-        let mut now = Instant::now();
         #[cfg(target_os = "macos")]
-        if self.runner.is_none() && !mac::serve(&mut o.browser, &o.window, now) {
-            el.exit();
-            return Ok(());
+        if self.runner.is_none() {
+            self.serve(el, now);
+            if el.exiting() {
+                return Ok(());
+            }
         }
         // The window is awake already; nobody wakes it for this. Scripts say it
         // themselves.
-        if self.runner.is_none() && self.asked.is_none_or(|t| now >= t + ASKING) {
+        if self.runner.is_none() && asking {
             self.asked = Some(now);
-            o.browser.set_reduced_motion(lean_sys::reduces_motion());
-            o.browser.set_dark_mode(o.window.theme() == Some(Theme::Dark));
-            // It may be on another display by now.
-            self.period = period_of(&o.window).unwrap_or(self.period);
+            let less = lean_sys::reduces_motion();
+            for o in &mut self.windows {
+                o.browser.set_reduced_motion(less);
+                o.browser.set_dark_mode(o.window.theme() == Some(Theme::Dark));
+                // It may be on another display by now.
+                o.period = period_of(&o.window).unwrap_or(o.period);
+            }
         }
-        let hovering = o.drops.serve(&mut o.browser, &o.window, scale_of(&o.window, self.args.scale), self.mods, now);
+        if self.escape.swap(false, Ordering::Relaxed) {
+            self.windows.iter_mut().for_each(|o| o.browser.escape_seen());
+        }
+        let ids: Vec<WindowId> = self.windows.iter().map(|o| o.window.id()).collect();
+        let (mut wake, mut wishes) = (None, Vec::new());
+        for id in ids {
+            let Some(o) = self.windows.iter_mut().find(|o| o.window.id() == id) else { continue };
+            let mut own = Around { args: &self.args, proxy: &self.proxy, escape: &self.escape, runner: &mut self.runner, mods: self.mods, quitting: self.quitting };
+            let (keep, at) = o.tick(&mut own)?;
+            wishes.extend(o.browser.take_wish());
+            wake = [wake, at].into_iter().flatten().min();
+            if !keep {
+                self.close(el, id);
+                if el.exiting() {
+                    return Ok(());
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        lean_sys::ask_before_quitting(self.runner.is_none() && self.windows.iter().any(|o| o.browser.minds_quitting()));
+        // All pages have agreed to the windows being closed.
+        if self.quitting && self.may_quit(now) {
+            el.exit();
+            return Ok(());
+        }
+        for wish in wishes {
+            self.create_more(el, wish);
+            // It has not said yet when it wants to be woken.
+            wake = Some(now);
+        }
+        el.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+        Ok(())
+    }
+
+    fn fail(&mut self, el: &ActiveEventLoop, message: &str, code: u8) {
+        eprintln!("leanium-window: {message}");
+        self.exit = code;
+        el.exit();
+    }
+}
+
+/// What a window needs of the program.
+struct Around<'a> {
+    args: &'a Args,
+    proxy: &'a EventLoopProxy<Wake>,
+    escape: &'a Arc<AtomicBool>,
+    runner: &'a mut Option<Runner>,
+    mods: Mods,
+    quitting: bool,
+}
+
+impl Open {
+    /// The user is to look at it.
+    fn come_forward(&self) {
+        self.window.set_minimized(false);
+        self.window.focus_window();
+    }
+
+    /// Handles everything that is due in this window. Returns whether it stays, and when to come
+    /// again.
+    fn tick(&mut self, app: &mut Around) -> Result<(bool, Option<Instant>), String> {
+        let o = self;
+        let mut now = Instant::now();
+        let hovering = o.drops.serve(&mut o.browser, &o.window, scale_of(&o.window, app.args.scale), app.mods, now);
         // A moving page is advanced once per frame.
-        if !o.browser.moving() || now >= self.frame_due {
+        if !o.browser.moving() || now >= o.frame_due {
             o.browser.update(now);
         }
         #[cfg(target_os = "macos")]
         if o.reader.as_mut().is_some_and(|r| !r.serve(&mut o.browser, now)) {
-            el.exit();
-            return Ok(());
+            return Ok((false, None));
         }
-        #[cfg(target_os = "macos")]
-        lean_sys::ask_before_quitting(self.runner.is_none() && o.browser.minds_quitting());
-        // All pages have agreed to the window being closed.
-        if o.browser.wants_quit() {
-            el.exit();
-            return Ok(());
+        // All pages have agreed to the window being closed. If all windows are, it waits for them.
+        if o.browser.wants_quit() && !app.quitting {
+            return Ok((false, None));
         }
         let mut wake = hovering;
-        if let Some(r) = &mut self.runner {
+        if let Some(r) = app.runner {
             loop {
                 now = Instant::now();
-                match r.step(&mut o.browser, now, self.period)? {
-                    Step::Done => {
-                        el.exit();
-                        return Ok(());
-                    }
+                match r.step(&mut o.browser, now, o.period)? {
+                    Step::Done => return Ok((false, None)),
                     Step::Resize(w, h) => {
-                        let s = self.args.scale.map_or(o.window.scale_factor(), f64::from);
+                        let s = app.args.scale.map_or(o.window.scale_factor(), f64::from);
                         let size =
                             PhysicalSize::new((f64::from(w) * s) as u32, (f64::from(h) * s) as u32);
                         if let Some(size) = o.window.request_inner_size(size) {
                             o.browser.resize(
                                 (size.width, size.height),
-                                scale_of(&o.window, self.args.scale),
+                                scale_of(&o.window, app.args.scale),
                                 now,
                             );
                         }
@@ -733,20 +950,17 @@ impl App {
             }
         }
         #[cfg(target_os = "macos")]
-        mac::fit_row(&mut o.browser, &o.window, o.buttons.as_ref(), scale_of(&o.window, self.args.scale));
+        mac::fit_row(&mut o.browser, &o.window, o.buttons.as_ref(), scale_of(&o.window, app.args.scale));
         let title = o.browser.window_title();
         if title != o.title {
             o.window.set_title(&title);
             o.title = title;
         }
-        if self.escape.swap(false, Ordering::Relaxed) {
-            o.browser.escape_seen();
-        }
         #[cfg(target_os = "macos")]
-        if o.browser.fullscreen().is_none() || self.runner.is_some() {
+        if o.browser.fullscreen().is_none() || app.runner.is_some() {
             o.watch = None;
         } else if o.watch.is_none() {
-            let (escape, proxy) = (self.escape.clone(), self.proxy.clone());
+            let (escape, proxy) = (app.escape.clone(), app.proxy.clone());
             o.watch = lean_sys::watch_escape(Box::new(move || {
                 escape.store(true, Ordering::Relaxed);
                 let _ = proxy.send_event(Wake);
@@ -763,7 +977,7 @@ impl App {
         }
         match (o.browser.fullscreen().is_some(), o.full) {
             // A script never takes the screen.
-            (true, Full::No) if self.runner.is_some() => {}
+            (true, Full::No) if app.runner.is_some() => {}
             (true, Full::No) if there => o.full = Full::Was,
             (true, Full::No) => {
                 o.window.set_fullscreen(Some(Fullscreen::Borderless(None)));
@@ -789,7 +1003,7 @@ impl App {
             }
             if let Some(r) = caret {
                 // The window can have another scale than the display.
-                let by = f64::from(scale_of(&o.window, self.args.scale)) / o.window.scale_factor();
+                let by = f64::from(scale_of(&o.window, app.args.scale)) / o.window.scale_factor();
                 let at = LogicalPosition::new(f64::from(r.x) * by, f64::from(r.y) * by);
                 o.window.set_ime_cursor_area(at, LogicalSize::new(f64::from(r.width) * by, f64::from(r.height) * by));
             }
@@ -801,14 +1015,14 @@ impl App {
             o.cursor = cursor;
         }
         if o.browser.needs_frame() {
-            if now >= self.frame_due {
+            if now >= o.frame_due {
                 o.window.request_redraw();
             } else {
-                wake = Some(wake.map_or(self.frame_due, |w| w.min(self.frame_due)));
+                wake = Some(wake.map_or(o.frame_due, |w| w.min(o.frame_due)));
             }
         }
         if let Some(at) = o.browser.next_wakeup(now) {
-            let at = at.max(self.frame_due);
+            let at = at.max(o.frame_due);
             wake = Some(wake.map_or(at, |w| w.min(at)));
         }
         if o.calm_at.take_if(|at| now >= *at).is_some() {
@@ -816,15 +1030,7 @@ impl App {
                 s.rest();
             }
         }
-        wake = [wake, o.calm_at].into_iter().flatten().min();
-        el.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
-        Ok(())
-    }
-
-    fn fail(&mut self, el: &ActiveEventLoop, message: &str, code: u8) {
-        eprintln!("leanium-window: {message}");
-        self.exit = code;
-        el.exit();
+        Ok((true, [wake, o.calm_at].into_iter().flatten().min()))
     }
 }
 
@@ -882,9 +1088,10 @@ fn key_of(key: &WinitKey) -> Option<Key> {
 
 impl ApplicationHandler<Wake> for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
-        if self.open.is_none() {
-            if let Err(e) = self.create(el) {
-                self.fail(el, &format!("cannot open a window: {e}"), 3);
+        if self.windows.is_empty() {
+            match self.create(el, None) {
+                Ok(()) => self.create_waiting(el),
+                Err(e) => self.fail(el, &format!("cannot open a window: {e}"), 3),
             }
         }
     }
@@ -893,20 +1100,26 @@ impl ApplicationHandler<Wake> for App {
 
     fn user_event(&mut self, _: &ActiveEventLoop, _: Wake) {}
 
-    fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         if let WindowEvent::RedrawRequested = event {
-            if let Err(e) = self.draw() {
+            if let Err(e) = self.draw(id) {
                 self.fail(el, &format!("cannot draw: {e}"), 3);
             }
             return;
         }
         let forced = self.args.scale;
-        let Some(o) = &mut self.open else { return };
-        let b = &mut o.browser;
         // This may be the key itself.
         if self.escape.swap(false, Ordering::Relaxed) {
-            b.escape_seen();
+            self.windows.iter_mut().for_each(|o| o.browser.escape_seen());
         }
+        if let WindowEvent::Focused(true) = event {
+            if let Some(at) = self.windows.iter().position(|o| o.window.id() == id) {
+                let front = self.windows.remove(at);
+                self.windows.push(front);
+            }
+        }
+        let Some(o) = self.windows.iter_mut().find(|o| o.window.id() == id) else { return };
+        let b = &mut o.browser;
         let now = Instant::now();
         let scale = scale_of(&o.window, forced);
         let mut keep = true;
@@ -1020,18 +1233,20 @@ impl ApplicationHandler<Wake> for App {
             _ => {}
         }
         if !keep {
-            el.exit();
+            self.close(el, id);
         }
     }
 
     /// On some systems the process ends right after this.
     fn exiting(&mut self, _: &ActiveEventLoop) {
         self.keep_place();
-        if let Some(o) = &mut self.open {
-            // The network and the disk may be slow; that need not be seen.
-            o.window.set_visible(false);
-            o.browser.close();
+        if let Some(house) = &self.house {
+            house.quit();
         }
+        // The network and the disk may be slow; that need not be seen.
+        self.windows.iter().for_each(|o| o.window.set_visible(false));
+        // The list of tabs knows them in this order.
+        self.windows.iter_mut().for_each(|o| o.browser.close());
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
@@ -1137,10 +1352,11 @@ fn main() -> ExitCode {
         escape: Arc::default(),
         runner: args.script.take().map(Runner::new),
         args,
-        open: None,
+        windows: Vec::new(),
+        house: None,
+        quitting: false,
+        asks: None,
         mods: Mods::default(),
-        period: Duration::from_micros(16_667),
-        frame_due: Instant::now(),
         asked: None,
         place: None,
         exit: 0,

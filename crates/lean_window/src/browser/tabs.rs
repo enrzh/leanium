@@ -5,109 +5,89 @@
 //! The list is written whenever the tabs have changed. A mark beside it says that a browser
 //! runs; it goes when that ends as it should. Whoever finds the mark comes after a power cut or
 //! something like it, and gets the tabs back; else they come back if the user wants that in the
-//! settings, or when he asks for closed tabs.
+//! settings, or when he asks for closed tabs. List, mark and closed tabs are of all windows
+//! together, see `house`.
 
 use std::time::{Duration, Instant};
 
-use lean_net::{Profile, ProfileMode};
-
+use super::house::{What, Wish};
 use super::{Browser, Tab};
-use crate::recover::Saved;
-use crate::settings::Store;
+use crate::placement::Placement;
+use crate::recover::SavedWindow;
 use crate::ui;
 
-/// Times that tabs were closed, to be undone one by one.
-const MOST: usize = 25;
 /// Time between two looks at whether the tabs have changed.
 const LOOK: Duration = Duration::from_secs(2);
-/// The name of the mark.
-const RUNS: &str = "running";
 /// A tab goes with the pointer once that has moved so far.
 const LOOSE: f32 = 10.0;
-/// So long the user has to close the window again although files are arriving.
-const SURE: Duration = Duration::from_secs(10);
 
 /// Tabs that were closed at once.
-struct Closed {
+pub(super) struct Closed {
     /// Where the first one was.
-    at: usize,
+    pub at: usize,
     /// The one in front.
-    active: usize,
-    tabs: Vec<Tab>,
+    pub active: usize,
+    pub tabs: Vec<Tab>,
+    /// They were a window, which was here.
+    pub window: bool,
+    pub place: Option<[f64; 4]>,
 }
 
 #[derive(Default)]
 pub(super) struct State {
-    closed: Vec<Closed>,
     /// Where a tab was taken hold of, and whether it goes with the pointer.
     held: Option<(f32, bool)>,
-    /// The user knows that files are arriving.
-    warned: Option<Instant>,
-    /// The mark is ours.
-    runs: bool,
     /// When the tabs were looked at, and when that is due again.
     looked: Option<Instant>,
     look_at: Option<Instant>,
-    /// The list of tabs as it was written last.
-    session: Vec<u8>,
+    /// Where the window is.
+    place: Option<[f64; 4]>,
+    /// The user wants another window.
+    wish: Option<Wish>,
 }
 
 impl State {
-    /// The tabs of the last window go into `saved` if they are to be there at once.
-    pub(super) fn begin(store: &Store, profile: &Profile, saved: &mut Saved) -> State {
-        let mut state = State::default();
-        // Another window has the profile, and those are its tabs.
-        if profile.mode() != ProfileMode::ReadWrite {
-            return state;
-        }
-        let cut_off = profile.read_own(RUNS, 16).is_some();
-        state.runs = profile.write_own(RUNS, b"1").is_ok();
-        if !saved.tabs.is_empty() {
-            return state;
-        }
-        let Some(last) = store.session(profile).filter(|s| s.tabs.iter().any(|t| t.url != "about:newtab")) else { return state };
-        if cut_off || store.settings.restore_tabs {
-            *saved = last;
-        } else {
-            let tabs = last.tabs.into_iter().map(Tab::asleep).collect();
-            state.closed.push(Closed { at: 0, active: last.active, tabs });
-        }
-        state
-    }
-
     /// When to look at the tabs again although nothing happens.
     pub(super) fn wake_at(&self) -> Option<Instant> {
         self.look_at
     }
 }
 
+/// What is kept of a tab that is closed; nothing if it had nothing.
+fn laid_down(mut tab: Tab) -> Option<Tab> {
+    tab.save_scroll();
+    let saved = tab.save();
+    if saved.url.is_empty() || saved.url.starts_with("about:") {
+        return None;
+    }
+    // What is on its way has no place in the history yet.
+    let history = tab.loading.is_none().then(|| std::mem::take(&mut tab.history)).filter(|h| !h.is_empty());
+    let mut asleep = Tab::asleep(saved);
+    if let Some(history) = history {
+        asleep.history = history;
+    }
+    Some(asleep)
+}
+
 impl Browser {
     // ----- closed tabs -----
 
     /// Keeps a tab that is closed.
-    pub(super) fn keep_closed(&mut self, at: usize, mut tab: Tab) {
-        tab.save_scroll();
-        let saved = tab.save();
-        if saved.url.is_empty() || saved.url.starts_with("about:") {
-            return;
+    pub(super) fn keep_closed(&mut self, at: usize, tab: Tab) {
+        if let Some(tab) = laid_down(tab) {
+            self.house.keep_closed(Closed { at, active: 0, tabs: vec![tab], window: false, place: None });
         }
-        // What is on its way has no place in the history yet.
-        let history = tab.loading.is_none().then(|| std::mem::take(&mut tab.history)).filter(|h| !h.is_empty());
-        let mut asleep = Tab::asleep(saved);
-        if let Some(history) = history {
-            asleep.history = history;
-        }
-        if self.row.closed.len() >= MOST {
-            self.row.closed.remove(0);
-        }
-        self.row.closed.push(Closed { at, active: 0, tabs: vec![asleep] });
     }
 
-    /// Opens again what was closed last.
+    /// Opens again what was closed last, in any of the windows: a tab here, a window as one.
     pub fn reopen_tab(&mut self, now: Instant) {
-        let Some(last) = self.row.closed.pop() else {
+        let Some(last) = self.house.last_closed() else {
             return self.tell("There is no closed tab".into());
         };
+        if last.window && self.options.windows && self.house.has_room() {
+            self.row.wish = Some(Wish::reopen(last, self.is_private()));
+            return;
+        }
         self.leave_tab(now);
         // An empty window has nothing that anyone would miss.
         if self.tabs.len() == 1 && self.url() == "about:newtab" && !self.loading() {
@@ -121,11 +101,76 @@ impl Browser {
     }
 
     pub(super) fn forget_closed(&mut self) {
-        self.row.closed.clear();
-        // It is written anew once the old one is deleted.
-        self.row.session.clear();
+        self.house.forget_closed();
         self.row.look_at = Some(Instant::now() + LOOK);
         self.row.looked = Some(Instant::now());
+    }
+
+    // ----- windows -----
+
+    /// The user wants another window. `None` if whoever has this one can open no other.
+    pub(super) fn want_window(&mut self, private: bool) -> Option<bool> {
+        self.ask_window(Wish::fresh(private)).then_some(true)
+    }
+
+    /// The same with something in it. False if there is no way.
+    pub(super) fn ask_window(&mut self, wish: Wish) -> bool {
+        if !self.options.windows {
+            return false;
+        }
+        if self.house.has_room() {
+            self.row.wish = Some(wish);
+        } else {
+            self.tell("There are too many windows".into());
+        }
+        true
+    }
+
+    /// The window that the user wants beside this one, to be opened with `House::open`.
+    pub fn take_wish(&mut self) -> Option<Wish> {
+        self.row.wish.take()
+    }
+
+    /// Where the window is, for the list.
+    pub fn set_place(&mut self, place: Placement) {
+        self.row.place = Some(place.into());
+    }
+
+    /// What a new window shows.
+    pub(super) fn furnish(&mut self, what: What, now: Instant) {
+        match what {
+            What::Nothing => {}
+            What::Fresh => {
+                // What the user begins with would be the first to know of a private window.
+                let start = self.start_page().filter(|_| !self.is_private());
+                self.open_tab(start.as_deref().unwrap_or("about:newtab"), false, now);
+            }
+            What::Go(to) => {
+                self.tabs.push(Tab::default());
+                self.enter_tab(now);
+                self.load(0, *to, super::Kind::New, now);
+            }
+            What::Tabs(tabs, active) => {
+                self.active = active.min(tabs.len().saturating_sub(1));
+                self.tabs = tabs;
+                self.enter_tab(now);
+            }
+        }
+    }
+
+    /// The window is closed. Returns whether everything ends with it.
+    pub(super) fn leave_house(&mut self) -> bool {
+        let saved = self.saved_window();
+        let (mut tabs, mut active) = (Vec::new(), 0);
+        for (i, tab) in std::mem::take(&mut self.tabs).into_iter().enumerate() {
+            if i <= self.active {
+                active = tabs.len();
+            }
+            tabs.extend(laid_down(tab));
+        }
+        let closed = Closed { at: 0, active: active.min(tabs.len().saturating_sub(1)), tabs, window: true, place: self.row.place };
+        self.active = 0;
+        self.house.leave(self.window, saved, closed)
     }
 
     // ----- the pointer -----
@@ -166,13 +211,12 @@ impl Browser {
     // ----- the end -----
 
     /// Whether the end of the window has to wait, as it would take files that are arriving with
-    /// it. The user is told, and may do it again.
-    pub(super) fn holds_files(&mut self, now: Instant) -> bool {
+    /// it: if it is the last one, or with it `all` are closed. The user is told, and may do it again.
+    pub(super) fn holds_files(&mut self, all: bool, now: Instant) -> bool {
         let files = self.downloads.running();
-        if files == 0 || self.row.warned.is_some_and(|t| now < t + SURE) {
+        if files == 0 || (!all && self.house.count() > 1) || !self.house.warns(now) {
             return false;
         }
-        self.row.warned = Some(now);
         self.leave_fullscreen();
         self.listing = true;
         (self.dirty, self.toolbar_dirty) = (true, true);
@@ -185,7 +229,7 @@ impl Browser {
 
     /// Writes the list of tabs if it has changed.
     pub(super) fn keep_session(&mut self, now: Instant) {
-        if self.tabs.is_empty() || !self.row.runs {
+        if self.tabs.is_empty() || !self.house.keeps_session() {
             return;
         }
         if let Some(at) = self.row.looked.map(|t| t + LOOK).filter(|at| now < *at) {
@@ -194,24 +238,11 @@ impl Browser {
             return;
         }
         (self.row.looked, self.row.look_at) = (Some(now), None);
-        self.write_session();
+        self.house.keep_session(self.window, self.saved_window());
     }
 
-    pub(super) fn write_session(&mut self) {
-        if self.tabs.is_empty() || !self.row.runs {
-            return;
-        }
-        let bytes = self.saved().to_bytes();
-        if bytes != self.row.session && self.shared.client.profile().write_own("session", &bytes).is_ok() {
-            self.row.session = bytes;
-        }
-    }
-
-    /// The browser ends as it should.
-    pub(super) fn end_session(&mut self) {
-        self.write_session();
-        if std::mem::take(&mut self.row.runs) {
-            let _ = self.shared.client.profile().remove_own(RUNS);
-        }
+    pub(super) fn saved_window(&self) -> SavedWindow {
+        let saved = self.saved();
+        SavedWindow { tabs: saved.tabs, active: saved.active, place: self.row.place }
     }
 }

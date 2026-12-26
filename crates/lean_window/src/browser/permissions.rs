@@ -247,9 +247,10 @@ impl Browser {
         if key != crate::permissions::FORGET {
             return false;
         }
-        let mut store = self.store();
+        // Those that the settings list, also if a private window shows them.
+        let mut store = self.home_store();
         if store.permissions.forget_named(value) {
-            store.permissions.keep(self.shared.client.profile());
+            store.permissions.keep(self.home_profile());
         }
         true
     }

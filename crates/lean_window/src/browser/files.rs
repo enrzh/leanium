@@ -85,7 +85,7 @@ impl Browser {
             Chosen::Logins(found) => self.preview(found),
             Chosen::Bookmarks(text) => self.import_text(&text),
             Chosen::Export(path) => self.export_logins(&path),
-            Chosen::Page(path) => match path.to_str().and_then(|p| interpret(p, &self.options.search_url)) {
+            Chosen::Page(path) => match path.to_str().and_then(|p| interpret(p, &self.search_url())) {
                 Some(url) => self.open_tab(&url, false, Instant::now()),
                 None => self.tell("This name cannot be read".into()),
             },
@@ -95,8 +95,8 @@ impl Browser {
     /// The user has read the warning, the system knows him, and this is where he wants it.
     fn export_logins(&mut self, path: &Path) {
         let (logins, all) = {
-            let store = self.store();
-            let (p, profile) = (&store.passwords, self.shared.client.profile());
+            let store = self.home_store();
+            let (p, profile) = (&store.passwords, self.home_profile());
             let open = |e: &crate::passwords::Entry| {
                 p.open(profile, e.id, &e.origin).map(|(name, password)| Login { origin: e.origin.clone(), name, password })
             };
