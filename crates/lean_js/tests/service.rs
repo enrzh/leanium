@@ -8,7 +8,7 @@ mod free;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use lean_js::{JsConfig, JsHost, JsRuntime, ServiceNote};
+use lean_js::{JsConfig, JsHost, JsRuntime, LogLevel, ServiceNote};
 
 #[derive(Clone, Default)]
 struct Host {
@@ -24,6 +24,9 @@ impl JsHost for Host {
     fn service(&mut self, note: ServiceNote) -> Result<String, String> {
         self.told.borrow_mut().push(note);
         Ok(String::new())
+    }
+    fn log(&mut self, _: LogLevel, message: &str) {
+        eprintln!("{message}");
     }
 }
 

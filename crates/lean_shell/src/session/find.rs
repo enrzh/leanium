@@ -50,7 +50,7 @@ use lean_style::{ContentVisibility, Damage, Display, StyleMap, Visibility};
 use lean_sys::{PageString, PageVec};
 
 use super::view::View;
-use super::{is_until_found, Engine, PageSession, Update};
+use super::{is_until_found, PageSession, Update};
 use crate::places::{shift, Places, Scrolls};
 use crate::shadow::around;
 

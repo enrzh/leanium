@@ -234,7 +234,7 @@ fn another_origin_gets_and_notices_nothing() {
             // Over the list, if there is one.
             t.b.pointer_moved(30.0, HEIGHT + 60.0);
             t.quiet();
-            seen.push(t.b.title());
+            seen.push(t.b.title().to_string());
         }
         assert_eq!(seen[0], seen[1]);
         assert!(t.b.clear_passwords() && !t.dir.join("secret-passwords").exists());

@@ -977,7 +977,7 @@ pub(super) fn show(
             r.send_saved(post);
         }
         let waits = remote.as_ref().and_then(|r| r.far.waits());
-        let (request, rows) = {
+        let (request, rows, ahead) = {
             let mut s = mailbox.lock();
             if s.quit {
                 return Ok(());
@@ -1020,7 +1020,7 @@ pub(super) fn show(
                     s.wanted.1.clear();
                 }
             }
-            (request, rows)
+            (request, rows, ahead)
         };
         if let Some((number, request)) = request {
             let mut passed = false;

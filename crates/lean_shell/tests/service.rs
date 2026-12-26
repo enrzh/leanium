@@ -320,7 +320,7 @@ fn they_are_in_the_profile_until_the_user_removes_them() {
     let dir = Dir(std::env::temp_dir().join(format!("leanium-service-{}", std::process::id())));
     {
         let c = client(server, open_profile(&dir.0, None).unwrap());
-        on(&c, "http://a.localhost/", Tab::register);
+        on(&c, "http://a.localhost/", |t| t.register());
     }
     // Threads of the first one may still have it for a moment.
     std::thread::sleep(Duration::from_secs(2));
