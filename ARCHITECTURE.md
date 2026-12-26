@@ -154,14 +154,16 @@ anything (`lean_sys::fence`). What they send is checked and bounded by `lean_ipc
   loudspeakers and decoders with these frames. Scrollbars of boxes and the
   controls of players go to the window as marks (`lean_ipc::favor::Marks`). What
   does not work there yet: frames of another site inside of a frame of the same one
-  (they stay empty), and in those of another site printing; in any
-  page process answers in parts. Fixed and sticky boxes are pictures of their own
+  (they stay empty), and in those of another site printing. Fixed and sticky boxes are pictures of their own
   (`pads.rs`, `lean_ipc::pad`, `remote/pads.rs`), which become the layers of the scene. The list is at the top
   of `remote.rs`. Whether pages get processes is said by `--page-processes` or
   `--one-process`, else by the settings, else by `PAGE_PROCESSES` in
   `lean_window/src/settings.rs`, which is off. Service workers are off with
-  processes, and cookies for scripts, `localStorage` and databases stay in the process
-  and end with it. *Merged with wave38
+  processes. Cookies for scripts, `localStorage`, `sessionStorage` and databases stay with the
+  browser (`lean_ipc::store`, `lean_shell::far::Keeper`): the process names a document by its
+  number, and origin and partition come from the browser's record of that. Answers that are read as
+  they come arrive in pieces, at most 1 MB ahead of the script (`lean_window/src/page/flows.rs`,
+  `streams.rs`). None of that is built yet. *Merged with wave38
   and wave39, not built yet; nor is wave40.*
 - `leanium-decode` (`lean_decode`): AVIF, sound and H.264. Each film and each sound
   has a process of its own; pictures share one only within one site on pages

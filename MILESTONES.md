@@ -108,7 +108,7 @@ Frames and canvas are drawn, too. Older reference sets still show them empty (`t
 | Service workers, shared workers | open | No service workers. `SharedWorker` is a stub that ends with an error event. (Dedicated workers exist.) |
 | DevTools protocol | later | No code. `--js-console` and `--stats` are the only inspection tools. Not a criterion, see "Scope". |
 | Extensions | later | No code. Not a criterion, see "Scope". |
-| Process isolation | partly | `leanium-window --page-processes`, an experiment that is off by default: a page in a fenced process without network and profile (`leanium-page`, `lean_ipc`; `crates/lean_window/tests/page_{process,ui,sockets,media,frames}.rs`). Frames of other sites have processes of their own. Cookies for scripts, storage, service workers and answers in parts do not work there yet, see "Processes" in `ARCHITECTURE.md`. By default all pages share one process. |
+| Process isolation | partly | `leanium-window --page-processes`, an experiment that is off by default: a page in a fenced process without network and profile (`leanium-page`, `lean_ipc`; `crates/lean_window/tests/page_{process,ui,sockets,media,frames}.rs`). Frames of other sites have processes of their own. Cookies for scripts, storage, databases and answers in parts are written but not built (`page_{storage,streams}.rs`); service workers do not work there yet, see "Processes" in `ARCHITECTURE.md`. By default all pages share one process. |
 | web-platform-tests in CI | partly | `tools/lt wpt` runs and compares them (`tools/wpt/README.md`; first results in `tools/wpt/BASELINE.md`). There is no CI configuration. |
 
 ## Scope
