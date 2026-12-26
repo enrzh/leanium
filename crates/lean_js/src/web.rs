@@ -1029,7 +1029,8 @@ fn computed_style(scope: Scope, args: Args, mut rv: Ret) {
     };
     let shared = ffi::shared(scope);
     let state = &mut *shared.state.borrow_mut();
-    if !state.is_connected(node) {
+    // Shapes can be measured wherever they are.
+    if !state.is_connected(node) && !property.starts_with("-lean-svg ") {
         return;
     }
     let view = state.view();
@@ -1086,6 +1087,7 @@ static CSS_NAMES: &str = "\
     left letter-spacing line-break line-height list-style list-style-image list-style-position \
     list-style-type margin margin-block margin-block-end margin-block-start margin-bottom \
     margin-inline margin-inline-end margin-inline-start margin-left margin-right margin-top \
+    marker-end marker-mid marker-start \
     mask mask-image mask-position mask-repeat mask-size max-block-size max-height \
     max-inline-size max-width min-block-size min-height min-inline-size min-width \
     mix-blend-mode object-fit object-position offset opacity order orphans outline \

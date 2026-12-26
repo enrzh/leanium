@@ -23,6 +23,18 @@ fn interfaces_are_what_their_objects_are_instances_of() {
             ("const tr = v.createSVGTransform(), pt = v.createSVGPoint(); tr.setRotate(90, 2, 3); pt.x=4; pt.y=3; const tp=pt.matrixTransform(tr.matrix); [tr.type,Math.round(tp.x),Math.round(tp.y),pt.matrixTransform({e:2}).x].join()", "4,2,5,6"),
             ("[c.r.baseVal.value, c.cx.baseVal.value, v.viewBox.baseVal.height, typeof c.getBBox, typeof v.querySelector('path').getTotalLength].join()", "4,1.5,20,function,function"),
             ("const t = c.transform.baseVal; t.numberOfItems + ' ' + t.consolidate().matrix", "2 matrix(2, 0, 0, 2, 3, 4)"),
+            // What scripts do to the list ends up in the attribute.
+            ("const g = document.createElementNS('http://www.w3.org/2000/svg', 'g'), l = g.transform.baseVal, t1 = v.createSVGTransform(); \
+              t1.setTranslate(1, 2); l.appendItem(t1); t1.setTranslate(3, 4); const t2 = v.createSVGTransform(); t2.setScale(2, 2); l.appendItem(t2); \
+              g.getAttribute('transform')", "translate(3 4) scale(2 2)"),
+            ("l.removeItem(0) === t1 && g.getAttribute('transform')", "scale(2 2)"),
+            ("t1.setTranslate(9, 9); g.setAttribute('transform', 'rotate(90, 5 6) skewX(45)'); t2.setScale(7, 7); \
+              [l.numberOfItems, l.getItem(0).type, l.getItem(0).angle, l.getItem(1).type, l.getItem(1).matrix.c.toFixed(2), g.getAttribute('transform')].join()",
+             "2,4,90,5,1.00,rotate(90, 5 6) skewX(45)"),
+            ("try { l.getItem(2) } catch (e) { e.name }", "IndexSizeError"),
+            ("try { t1.setScale(NaN, 1) } catch (e) { e.name }", "TypeError"),
+            ("try { new SVGTransform() } catch (e) { e.name + (t1 instanceof SVGTransform) }", "TypeErrortrue"),
+            ("String(new DOMMatrix([2, 0, 0, 4, 6, 8]).invertSelf())", "matrix(0.5, 0, 0, 0.25, -3, -2)"),
             ("document.createElementNS('http://www.w3.org/2000/svg', 'rect') instanceof SVGRectElement", "true"),
             ("SVGPathElement.prototype.hasOwnProperty('constructor') && 'getTotalLength' in SVGPathElement.prototype", "true"),
             ("try { new SVGPathElement() } catch (e) { e.name }", "TypeError"),
