@@ -3046,6 +3046,9 @@ fn named_getter(
     args: v8::PropertyCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) -> v8::Intercepted {
+    if crate::events::has_real(scope, args.holder(), name) {
+        return crate::events::real_value(scope, args.holder(), name, &mut rv);
+    }
     with_entry(scope, name, &args, |scope, node| {
         let object = {
             let state = &mut *ffi::shared(scope).state.borrow_mut();
@@ -3064,6 +3067,9 @@ fn named_query(
     args: v8::PropertyCallbackArguments,
     mut rv: v8::ReturnValue<v8::Integer>,
 ) -> v8::Intercepted {
+    if crate::events::has_real(scope, args.holder(), name) {
+        return crate::events::real_attributes(scope, args.holder(), name, &mut rv);
+    }
     with_entry(scope, name, &args, |_, _| {
         let attributes = v8::PropertyAttribute::READ_ONLY | v8::PropertyAttribute::DONT_ENUM;
         rv.set_int32(attributes.as_u32() as i32);

@@ -1,4 +1,4 @@
-//! What pages keep if they have processes of their own (`--page-processes`): it is with
+//! What pages keep, and say to each other, if they have processes of their own (`--page-processes`): it is with
 //! the browser, so it is there for the next page, for other tabs and for the network. The
 //! page is at `127.0.0.1`, frames of another site at `localhost`.
 #![cfg(target_os = "macos")]
@@ -167,6 +167,41 @@ fn another_tab_hears_of_storage_and_has_a_session_of_its_own() {
     t.b.select_tab(0, Instant::now());
     t.titled("a,1,2,/two,true; a,2,,/two,true");
     assert_eq!(t.eval("[localStorage.length, sessionStorage.tab].join()"), "0,one");
+}
+
+const CHANNELS: Pages = &[
+    ("/", "", "<title>-</title><script>
+        const heard = [];
+        const channel = new BroadcastChannel('news');
+        channel.onmessage = (e) => { heard.push(e.data.text ?? e.data.length); document.title = heard.join(); };
+        new BroadcastChannel('else').onmessage = () => document.title = 'wrong';
+        const text = 'const c = new BroadcastChannel(\"news\"); c.onmessage = (e) => { if (e.data.text === \"ask\") c.postMessage({ text: \"worker\" }); }; postMessage(0)';
+        const ready = new Promise((ok) => { new Worker(URL.createObjectURL(new Blob([text]))).onmessage = ok; });</script>"),
+    ("/two", "", "<title>two</title><script>onmessage = (e) => document.title = e.data</script><iframe src='FAR/in'></iframe>
+        <iframe sandbox='allow-scripts' srcdoc='<script>try { new BroadcastChannel(\"news\").postMessage({ text: \"boxed\" }) } catch {}</script>'></iframe>"),
+    ("/in", "", "<script>
+        const channel = new BroadcastChannel('news');
+        channel.onmessage = () => top.postMessage('wrong', '*');
+        channel.postMessage({ text: 'far' }); top.postMessage('sent', '*')</script>"),
+];
+
+/// Tabs and workers of one origin, but no frame of another site, and none in a sandbox.
+#[test]
+fn channels_reach_all_tabs_of_an_origin() {
+    let mut t = Bench::open(CHANNELS, Options::default());
+    t.eval("ready.then(() => document.title = 'ready'); 0");
+    t.titled("ready");
+    let two = format!("{}/two", t.at);
+    t.b.open_tab(&two, false, Instant::now());
+    t.titled("sent");
+    t.until("the tab", |t| t.b.complete() && t.b.settled());
+    t.eval("const c = new BroadcastChannel('news'); c.onmessage = (e) => document.title = 'back ' + e.data.text; c.postMessage({ text: 'ask' }); c.postMessage('x'.repeat(300000)); 0");
+    t.titled("back worker");
+    t.b.select_tab(0, Instant::now());
+    t.until("all of it", |t| t.b.title().split(',').count() == 3);
+    let title = t.b.title().to_owned();
+    // The worker says its word while the long one is on its way or after it.
+    assert!(["ask,300000,worker", "ask,worker,300000"].contains(&title.as_str()), "{title}");
 }
 
 const FRAMED: Pages = &[

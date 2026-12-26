@@ -4,8 +4,8 @@
 //! what the browser knows (address, title, history, how far it was scrolled) and what
 //! the page process says of its fields.
 //!
-//! The process is ended by dropping the page, not by asking it to go: it has no say in
-//! that. All it can do is claim that something keeps it, as script of any page can by
+//! The process is ended by dropping the page: it has a moment for its last words (`bye`),
+//! but no say in that. All it can do is claim that something keeps it, as script of any page can by
 //! playing something or leaving a request open.
 
 use lean_ipc::rest::{Field, Order, Reply};

@@ -54,7 +54,10 @@ use crate::tiles::TILE;
 mod flows;
 mod help;
 mod remote;
+mod service;
 mod sockets;
+
+pub(crate) use service::service_workers_apart;
 
 /// Shortest time between two frames of a page.
 const FRAME: Duration = Duration::from_micros(16_667);

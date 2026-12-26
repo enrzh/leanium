@@ -168,7 +168,7 @@ pub use media::{
     MediaPlayback, MediaPreload, MediaReadiness, MediaRequest, MediaSessionInfo, MediaSupport,
     MediaUpdate, SourceAnswer, SourceOrder,
 };
-pub use messages::{BroadcastGroup, Waker};
+pub use messages::{BroadcastGroup, BroadcastLine, CastEar, Waker};
 pub use modules::{ModuleRequest, ModuleScript, ModuleSource, ModuleType};
 pub use mutation::{DomChange, MutationRecord, Mutations, ShadowChange};
 pub use platform::{use_lean_malloc, JsMode};
@@ -180,5 +180,5 @@ pub use snapshot::{
     build as build_snapshot, staleness as snapshot_staleness, Staleness as SnapshotStaleness,
 };
 pub use sockets::{SocketClose, SocketMessage, SocketRequest};
-pub use workers::service::{Parcel, ServiceNote, ServiceReport, ServiceStart, ServiceWorker};
+pub use workers::service::{Parcel, ParcelRoom, ServiceNote, ServiceReport, ServiceStart, ServiceWorker};
 pub use workers::{WorkerHandle, WorkerRequest, WorkerScriptKind, WorkerSource};

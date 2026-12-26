@@ -158,8 +158,12 @@ anything (`lean_sys::fence`). What they send is checked and bounded by `lean_ipc
   (`pads.rs`, `lean_ipc::pad`, `remote/pads.rs`), which become the layers of the scene. The list is at the top
   of `remote.rs`. Whether pages get processes is said by `--page-processes` or
   `--one-process`, else by the settings, else by `PAGE_PROCESSES` in
-  `lean_window/src/settings.rs`, which is off. Service workers are off with
-  processes. Cookies for scripts, `localStorage`, `sessionStorage` and databases stay with the
+  `lean_window/src/settings.rs`, which is off. A page that the
+  browser leaves has 200 ms for its last words, while the window goes on (`remote/bye.rs`). Service
+  workers are judged by the browser (`lean_shell::far::Attendant`, `lean_ipc::serve`), and the script of
+  each one runs in a `leanium-page` of its own (`lean_window/src/page/service.rs`,
+  `lean_shell/src/service/engine.rs`). `BroadcastChannel` goes through the browser
+  (`lean_shell::far::Caster`). Cookies for scripts, `localStorage`, `sessionStorage` and databases stay with the
   browser (`lean_ipc::store`, `lean_shell::far::Keeper`): the process names a document by its
   number, and origin and partition come from the browser's record of that. Answers that are read as
   they come arrive in pieces, at most 1 MB ahead of the script (`lean_window/src/page/flows.rs`,

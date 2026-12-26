@@ -22,7 +22,7 @@ pub(crate) fn fetch_for_service(
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<SubresourceResponse, String> {
-    super::run(client, page, request, timeout, max_bytes, None, Some(options)).map_err(|failure| failure.tell(page, request))
+    super::run(client, page, request, timeout, max_bytes, None, Some((options, false))).map_err(|failure| failure.tell(page, request))
 }
 
 /// Takes the answer of a service worker for a request to `asked`.

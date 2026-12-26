@@ -24,6 +24,7 @@
 //! - [`frame_want`]: the documents of its frames.
 //! - [`rest`]: a page that nobody looks at stops, and what is kept of it.
 //! - [`store`]: cookies, storage and databases of its documents.
+//! - [`cast`]: their `BroadcastChannel`s.
 //! - [`devices`]: its decoders and loudspeakers.
 //! - [`media`]: files and pictures for the decoders of the system.
 //! - [`helper`]: starts and ends the process.
@@ -39,6 +40,7 @@
 
 pub mod access;
 pub mod act;
+pub mod cast;
 pub mod control;
 pub mod devices;
 pub mod far_frame;
@@ -52,6 +54,7 @@ pub mod pad;
 pub mod rest;
 pub mod scene;
 pub mod secret;
+pub mod serve;
 pub mod socket;
 pub mod still;
 pub mod store;

@@ -176,6 +176,15 @@ impl Documents {
         self.lock().first.clone()
     }
 
+    /// All of them are gone, also if somebody still looks at what is known of them.
+    pub(crate) fn leave_services(&self) {
+        let all: Vec<Arc<Judge>> = {
+            let all = self.lock();
+            std::iter::once(&all.first).chain(all.framed.values().map(|kept| &kept.judge)).cloned().collect()
+        };
+        all.iter().for_each(|judge| judge.security.leave_services());
+    }
+
     /// The one with a number, unless it is long gone.
     pub fn get(&self, number: u32) -> Option<Arc<Judge>> {
         self.get_with_room(number).map(|(judge, _)| judge)

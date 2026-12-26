@@ -63,6 +63,9 @@ pub struct Want {
     /// The body is wanted while it arrives, however long that takes. Only for what script
     /// reads; for anything else this is not heeded.
     pub stream: bool,
+    /// It goes on without the page (`keepalive`), so the browser makes it even if this comes
+    /// with the last words of the page, see [`crate::still::Down::Bye`].
+    pub outlives: bool,
     /// The document that wants it, see [`crate::frame_want`].
     pub document: u32,
     /// It is the document of a frame in that one.
@@ -189,6 +192,7 @@ impl Want {
         to.u32(self.timeout_ms);
         to.u32(self.max_bytes);
         to.bool(self.stream);
+        to.bool(self.outlives);
         to.u32(self.document);
         to.option(self.frame.as_ref(), |to, frame| frame.write(to));
     }
@@ -213,6 +217,7 @@ impl Want {
             timeout_ms: from.u32()?,
             max_bytes: from.u32()?,
             stream: from.bool()?,
+            outlives: from.bool()?,
             document: from.u32()?,
             frame: from.option(Framed::read)?,
         })

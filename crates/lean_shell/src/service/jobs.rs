@@ -1,7 +1,6 @@
 //! New versions: `register()`, `update()` and `unregister()`, the look for a
 //! newer script after a page was opened, installation and activation.
 
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
@@ -12,7 +11,7 @@ use lean_style::Url;
 use super::errands::{Errand, MAX_ERRANDS};
 use super::keeper::{Running, MAX_SCRIPT};
 use super::shelf::{Script, Scripts};
-use super::{fresh_id, lock, Guest, Hub, Phase, Place, Post, Refusal, Registration, State, Version, MAX_JOBS, MAX_REGISTRATIONS, OFFERED};
+use super::{fresh_id, lock, Guest, Hub, Phase, Place, Post, Refusal, Registration, State, Version, MAX_JOBS, MAX_REGISTRATIONS};
 use crate::security::{fetch_for_service, Destination, Origin, PageSecurity, RequestMode, SubresourceRequest, SubresourceResponse};
 
 /// After a page was opened, there is a look for a newer script, if there was
@@ -112,9 +111,6 @@ impl Guest {
     /// a job.
     pub(super) fn register(&self, id: u32, texts: &[String], page: &PageSecurity) -> Result<(), Refusal> {
         let [script, scope, kind, via, ..] = texts else { return Err(failed("that is no registration")) };
-        if !OFFERED.load(Ordering::Relaxed) {
-            return Err(("NotSupportedError", "there are no service workers here".into()));
-        }
         let url = Url::parse(script).map_err(|e| failed(e.to_string()))?;
         let scope = if scope.is_empty() { url.join("./") } else { Url::parse(scope) };
         let mut scope = scope.map_err(|e| failed(e.to_string()))?;

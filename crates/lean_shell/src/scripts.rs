@@ -65,7 +65,7 @@ use minder::Minder;
 #[path = "streams.rs"]
 mod streams;
 
-pub use streams::left_behind;
+pub use streams::{left_behind, Left};
 use streams::Streams;
 
 /// WebSockets.
@@ -1235,8 +1235,10 @@ impl Driver {
     /// Takes what service workers have for the document. Returns whether there
     /// was anything.
     fn read_service(&mut self) -> bool {
-        let Some(guest) = self.security.guest().filter(|g| g.has_news()) else { return false };
-        for note in guest.news() {
+        if !self.security.has_service_news() {
+            return false;
+        }
+        for note in self.security.service_news() {
             if note.what == "log" {
                 self.security.warn(format!("service worker: {}", note.texts.join(" ")));
             } else {

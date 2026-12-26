@@ -47,10 +47,11 @@ fn messages_arrive_as_sent() {
     there_and_back(Up::Laid(Laid { content: (1600, 9000), background: 0xffffff, title: "t".into(), window, pads: vec![fixed(), sticky()] }));
     let headers = vec![("accept".to_owned(), "*/*".to_owned())];
     there_and_back(Up::Want(Want { url: "http://127.0.0.1/a".into(), headers: headers.clone(), body: vec![1], ..Want::default() }));
-    there_and_back(Up::Want(Want { url: "http://127.0.0.1/a".into(), stream: true, ..Want::default() }));
+    there_and_back(Up::Want(Want { url: "http://127.0.0.1/a".into(), stream: true, outlives: true, ..Want::default() }));
     there_and_back(Up::Flow(Flow::Taken(u32::MAX)));
     there_and_back(Up::Flow(Flow::Stop));
     there_and_back(Down::Done);
+    there_and_back(Down::Bye);
     there_and_back(Up::Meta(0, Meta::Policy("img-src 'none'".into())));
     there_and_back(Up::Meta(7, Meta::Referrer("no-referrer".into())));
     there_and_back(Down::Got(Got { status: 200, headers, charset: Some("utf-8".into()), length: 1, ..Got::default() }));
@@ -480,6 +481,21 @@ fn what_documents_keep() {
     there_and_back(Down::Kept(Kept::News { area: 0, lost: true, bytes: Vec::new(), last: true }));
     there_and_back(Down::Note(Note::Stale(u64::MAX)));
     there_and_back(Down::Note(Note::Poll));
+    use lean_ipc::cast::{self, Cast, Heard};
+    there_and_back(Up::Cast(Cast::Join { channel: 1, document: 2, name: "\u{e4}".into() }));
+    there_and_back(Up::Cast(Cast::Leave(u64::MAX)));
+    there_and_back(Up::Cast(Cast::Say { channel: 1, bytes: vec![0; cast::MAX_PIECE], last: false }));
+    there_and_back(Down::Cast(Heard { bytes: vec![1], last: true }));
+    use lean_ipc::serve::{self, Piece, Serve};
+    let piece = |length: usize| Piece { bytes: vec![7; length], last: length < serve::MAX_PIECE };
+    for serve in [Serve::Listen(1), Serve::Controller(2), Serve::Gone(3), Serve::Say(4, piece(serve::MAX_PIECE))] {
+        there_and_back(Up::Serve(serve));
+    }
+    there_and_back(Up::Work(piece(9)));
+    there_and_back(Down::Work(piece(serve::MAX_PIECE)));
+    there_and_back(Down::Serve(piece(0)));
+    assert!(is_refused(&Up::Work(piece(serve::MAX_PIECE + 1))));
+    assert!(is_refused(&Up::Serve(Serve::Say(1, piece(serve::MAX_PIECE + 1)))));
 
     let change = Change { ear: 9, area: 1, url: "\"x\"".into(), key: Some("\"k\"".into()), value: None };
     assert_eq!(Change::unpack(&change.pack()), Ok(change.clone()));
@@ -491,6 +507,7 @@ fn what_documents_keep() {
     assert_eq!(Cookies::unpack(&cookies.pack()), Ok(cookies));
 
     assert!(is_refused(&Up::Keep(Keep::Area { ear: 1, document: 0, engine: 0, area: 2, items: false })));
+    assert!(is_refused(&Up::Cast(Cast::Say { channel: 1, bytes: vec![0; cast::MAX_PIECE + 1], last: true })));
     assert!(is_refused(&Up::Keep(Keep::Change { bytes: vec![0; store::MAX_PIECE + 1], last: true })));
     assert!(is_refused(&Up::Keep(Keep::SetCookie { document: 0, url: url(), cookie: "a".repeat(store::MAX_COOKIE + 1) })));
     assert!(is_refused(&Up::Keep(Keep::Cookie { document: 0, url: "a".repeat(store::MAX_URL + 1) })));

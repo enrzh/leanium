@@ -407,6 +407,11 @@ impl Far {
         self.sites.iter().filter_map(|s| s.process.as_ref()).map(Process::bytes).fold(0, usize::saturating_add)
     }
 
+    /// The processes of its frames.
+    pub(super) fn processes(&mut self) -> impl Iterator<Item = &mut Process> {
+        self.sites.iter_mut().filter_map(|s| s.process.as_mut())
+    }
+
     // ----- saying -----
 
     fn site(&self, number: Option<u32>) -> Option<&Site> {
@@ -739,7 +744,12 @@ impl Far {
         }
         // What the page has not taken it does not want any more.
         self.frames.retain(|_, f| f.me.is_some() || f.born.elapsed() < CLAIM);
-        self.sites.retain(|s| self.frames.values().any(|f| f.site == Some(s.number)));
+        let (used, unused) = std::mem::take(&mut self.sites).into_iter().partition(|s| self.frames.values().any(|f| f.site == Some(s.number)));
+        self.sites = used;
+        let unused: Vec<Site> = unused;
+        for (process, slot) in unused.into_iter().filter_map(|s| Some((s.process?, s._slot))) {
+            bye::see_off_later(process, slot);
+        }
         if std::mem::take(&mut self.moved) {
             self.tell_around();
         }

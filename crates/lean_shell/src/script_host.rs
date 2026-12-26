@@ -34,6 +34,7 @@ use crate::css::{names_fonts, sheet_signature, sheets_from_cache, CssCache, From
 use crate::feed::Feed;
 use crate::web_moves::{css_value, Captured, Scripted};
 use crate::web_storage::{WebStorage, Whose};
+use crate::far::guests::guest_of;
 use crate::frames::{blank, Asker, BlankOrigin, Goal, Step, Whom};
 use crate::session::files::Chosen;
 use crate::session::forms::{self, Submission};
@@ -91,6 +92,13 @@ impl Bell {
         if let Some(outer) = outer {
             outer();
         }
+    }
+
+    /// One that only calls somebody.
+    pub fn of(waker: Waker) -> Bell {
+        let bell = Bell::default();
+        bell.set_outer(waker);
+        bell
     }
 
     /// Whether it has rung since the last [`hush`](Self::hush).
@@ -491,7 +499,7 @@ impl Services {
 
     /// Whether other pages, or documents of this one, have sent something.
     pub fn has_post(&self) -> bool {
-        self.frames.has_post() || self.web.has_news() || self.page.security.guest().is_some_and(|g| g.has_news())
+        self.frames.has_post() || self.web.has_news() || self.page.security.has_service_news()
     }
 
     /// Has a page that listens to `storage` hear of what others change.
@@ -1440,8 +1448,15 @@ impl JsHost for ShellHost {
 
     fn broadcast_group(&mut self) -> Option<BroadcastGroup> {
         // A sandboxed document only has the address of its origin.
-        let alone = self.security().origin().is_opaque();
-        (!alone).then(|| self.services.borrow().group.clone())
+        let services = self.services.borrow();
+        let security = &services.page.security;
+        if security.origin().is_opaque() {
+            return None;
+        }
+        let group = &services.group;
+        // In the process of a page, the browser knows who else there is.
+        let line = document_of(security).map(|document| Arc::new(crate::far::casts::Casts(document)));
+        Some(line.map_or_else(|| group.clone(), |line| group.through(line)))
     }
 
     fn keeps_code_cache(&mut self) -> bool {
@@ -1778,15 +1793,23 @@ impl JsHost for ShellHost {
 
     fn offers_services(&mut self) -> bool {
         let services = self.services.borrow();
+        // In the process of a page, the browser knows the workers.
+        if let Some(guest) = guest_of(&services.page.security) {
+            guest.listen(services.bell.clone());
+            return true;
+        }
         let guest = services.page.security.guest();
         if let Some(guest) = &guest {
-            guest.listen(services.bell.clone(), services.group.clone());
+            guest.listen(services.bell.clone(), Some(services.group.clone()));
         }
         guest.is_some()
     }
 
     fn service(&mut self, note: ServiceNote) -> Result<String, String> {
         let page = self.services.borrow().page.security.clone();
+        if let Some(guest) = guest_of(&page) {
+            return guest.told(note);
+        }
         page.guest().ok_or("there are no service workers here")?.told(note, &page)
     }
 

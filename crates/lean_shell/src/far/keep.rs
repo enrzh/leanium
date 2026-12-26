@@ -61,13 +61,13 @@ static UNHEARD: Mutex<usize> = Mutex::new(0);
 /// One question to a database at a time.
 static QUERY: Mutex<()> = Mutex::new(());
 
-fn next_number() -> u64 {
+pub(super) fn next_number() -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(0);
     LAST.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 /// Says something and waits for the answer. `None` if there is none.
-fn ask(say: impl FnOnce(u64) -> bool) -> Option<Vec<u8>> {
+pub(super) fn ask(say: impl FnOnce(u64) -> bool) -> Option<Vec<u8>> {
     let number = next_number();
     let (done, answer) = mpsc::sync_channel(1);
     lock(&OPEN).as_mut()?.insert(number, Waiting { done, bytes: Vec::new() });

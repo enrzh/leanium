@@ -5,7 +5,7 @@
 //!
 //! What a far frame cannot do yet: lead other frames than its own elsewhere.
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use lean_ipc::far_frame::{self as wire, Opened, Word};
@@ -58,6 +58,30 @@ pub struct FarPage {
     state: Option<wire::State>,
     inner: Vec<wire::Near>,
     places: Vec<wire::Place>,
+}
+
+/// The threads of such pages.
+static ALIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// How many of them have not ended yet. After a page is dropped its scripts hear of that,
+/// and may still say something.
+pub fn far_pages() -> usize {
+    ALIVE.load(Ordering::Acquire)
+}
+
+struct Alive;
+
+impl Alive {
+    fn new() -> Alive {
+        ALIVE.fetch_add(1, Ordering::AcqRel);
+        Alive
+    }
+}
+
+impl Drop for Alive {
+    fn drop(&mut self) {
+        ALIVE.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 fn viewport(w: lean_ipc::still::Window) -> Viewport {
@@ -138,7 +162,12 @@ impl FarPage {
         let birth = Birth { client: client.clone(), options, seat, mail: mail.clone(), around };
         mail.order(Order::Size(size));
         let thread = std::thread::Builder::new().name("frame".into()).stack_size(8 << 20);
-        thread.spawn(lean_sys::same_job(move || child::live_from(birth, size, target, arrived))).map_err(|e| e.to_string())?;
+        let alive = Alive::new();
+        let live = move || {
+            let _alive = alive;
+            child::live_from(birth, size, target, arrived);
+        };
+        thread.spawn(lean_sys::same_job(live)).map_err(|e| e.to_string())?;
         Ok(FarPage { group, me, mail, bell, embedding, state: None, inner: Vec::new(), places: Vec::new() })
     }
 

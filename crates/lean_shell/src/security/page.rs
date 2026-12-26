@@ -1,12 +1,15 @@
 //! What a document is (origin, address space) and what it allows (policies).
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lean_dom::{atoms as a, Document, Namespace, NodeId};
+use lean_js::ServiceNote;
 use lean_net::{AddressSpace, CacheMode};
 use lean_style::Url;
 
 use super::violation::Violations;
+use crate::far::guests::FarGuest;
 use crate::service::Guest;
 use super::ahead::Ahead;
 use super::csp::{CspSubject, CspUse, Policy};
@@ -76,6 +79,8 @@ struct Shared {
     timings: Mutex<Timings>,
     /// What the document is to service workers, if it may have some.
     guest: Mutex<Option<Arc<Guest>>>,
+    /// The same in the process of a page, where the browser has the other one.
+    far_guest: Mutex<Option<Arc<FarGuest>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -342,6 +347,32 @@ impl PageSecurity {
 
     pub(crate) fn set_guest(&self, guest: Arc<Guest>) {
         *lock(&self.shared.guest) = Some(guest);
+    }
+
+    /// The document is gone, whoever still knows it.
+    pub(crate) fn leave_services(&self) {
+        // Dropped without the lock: others may have to be told.
+        let guest = lock(&self.shared.guest).take();
+        drop(guest);
+    }
+
+    pub(crate) fn far_guest(&self) -> Option<Arc<FarGuest>> {
+        lock(&self.shared.far_guest).clone()
+    }
+
+    pub(crate) fn set_far_guest(&self, guest: Arc<FarGuest>) {
+        *lock(&self.shared.far_guest) = Some(guest);
+    }
+
+    /// Whether service workers have something for the document.
+    pub(crate) fn has_service_news(&self) -> bool {
+        self.guest().is_some_and(|g| g.has_news()) || self.far_guest().is_some_and(|g| g.post().has_news())
+    }
+
+    pub(crate) fn service_news(&self) -> VecDeque<ServiceNote> {
+        let mut news = self.guest().map(|g| g.news()).unwrap_or_default();
+        news.extend(self.far_guest().into_iter().flat_map(|g| g.post().news()));
+        news
     }
 
     pub(super) fn violations(&self) -> MutexGuard<'_, Violations> {

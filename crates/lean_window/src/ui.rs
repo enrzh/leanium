@@ -194,6 +194,16 @@ pub(crate) fn answers(width: f32, update: bool) -> [(Answer, &'static str, f32, 
     ]
 }
 
+/// The middle of the button with this label, for scripts: of the question whether to save a
+/// password, which may be to `update` one, or of the other one.
+pub(crate) fn answer_place(width: f32, update: Option<bool>, label: &str) -> Option<(f32, f32)> {
+    let named = |all: &[(&str, f32, f32)]| all.iter().find(|a| a.0 == label).map(|a| ((a.1 + a.2) / 2.0, (TABS + HEIGHT) / 2.0));
+    match update {
+        Some(update) => named(&answers(width, update).map(|a| (a.1, a.2, a.3))),
+        None => named(&wish_answers(width).map(|a| (a.1, a.2, a.3))),
+    }
+}
+
 /// The answer at a point of the question. `width` is without what is right of it.
 pub(crate) fn answer_at(width: f32, x: f32) -> Option<Answer> {
     answers(width, false).into_iter().find(|a| (a.2..a.3).contains(&x)).map(|a| a.0)
