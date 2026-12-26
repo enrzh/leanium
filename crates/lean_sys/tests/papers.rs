@@ -1,7 +1,7 @@
 //! PDF files that are made here.
 #![cfg(target_os = "macos")]
 
-use lean_sys::papers::{Cut, Paper, Refused};
+use lean_sys::papers::{Cut, Goal, Paper, Refused};
 
 /// A file with these objects, counted from 1. The first is the catalogue.
 fn file(objects: &[String], trailer: &str) -> Vec<u8> {
@@ -95,4 +95,71 @@ fn what_is_not_opened() {
     ] {
         assert!(good.draw(0, &cut).is_none(), "{cut:?}");
     }
+}
+
+fn near(a: [f32; 4], b: [f32; 4]) -> bool {
+    a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.02)
+}
+
+/// Two lines of Helvetica, in points from the lower left.
+const LINES: &str = "BT /F 24 Tf 20 150 Td (Hello wide) Tj 0 -40 Td (world) Tj ET";
+
+#[test]
+fn text_and_where_it_is() {
+    // The first character is 17 wide and at 20, 150; its line is 24 high.
+    for (turn, first) in [
+        (0, [0.067, 0.158, 0.125, 0.278]),
+        (90, [0.722, 0.067, 0.842, 0.125]),
+        (180, [0.875, 0.722, 0.933, 0.842]),
+        (270, [0.158, 0.875, 0.278, 0.933]),
+    ] {
+        let paper = Paper::open(&page(&format!("/MediaBox [0 0 300 200] /Rotate {turn}"), LINES, "")).unwrap();
+        let words = paper.words(0).unwrap();
+        assert_eq!(words.text, "Hello wide\nworld");
+        assert_eq!(words.boxes.len(), words.text.chars().count());
+        assert!(near(words.boxes[0], first), "{turn}: {:?}", words.boxes[0]);
+        assert!(words.links.is_empty() && paper.words(1).is_none());
+    }
+}
+
+#[test]
+fn only_the_text_in_sight() {
+    let drawing = "BT /F 24 Tf 120 250 Td (in) Tj ET BT /F 24 Tf 600 600 Td (out) Tj ET";
+    let paper = Paper::open(&page("/MediaBox [0 0 900 800] /CropBox [100 100 400 300]", drawing, "")).unwrap();
+    let words = paper.words(0).unwrap();
+    assert_eq!(words.text.trim_end(), "in");
+    // 20 of 300 from the left, and up to 270 of 100 to 300.
+    assert!((words.boxes[0][0] - 0.067).abs() < 0.01 && (words.boxes[0][1] - 0.158).abs() < 0.02, "{:?}", words.boxes[0]);
+}
+
+#[test]
+fn links_to_the_web_and_to_pages() {
+    let link = |x: u32, what: &str| format!("<< /Type /Annot /Subtype /Link /Rect [{x} 100 {} 120] {what} >>", x + 10);
+    let action = |x: u32, what: &str| link(x, &format!("/A << {what} >>"));
+    let links = [
+        action(0, "/S /URI /URI (https://a.test/b?c=d)"),
+        link(10, "/Dest [5 0 R /Fit]"),
+        action(20, "/S /GoTo /D [3 0 R /XYZ 0 100 null]"),
+        // Nothing else leads anywhere.
+        action(30, "/S /URI /URI (javascript:alert\\(1\\))"),
+        action(40, "/S /URI /URI (file:///etc/hosts)"),
+        action(50, "/S /JavaScript /JS (app.alert\\(1\\))"),
+        action(60, "/S /Launch /F (/bin/ls)"),
+        action(70, "/S /GoToR /F (other.pdf) /D [0 /Fit]"),
+        action(80, "/S /URI /URI (b.html)"),
+        action(90, "/S /Named /N /NextPage"),
+        "<< /Type /Annot /Subtype /Text /Rect [100 100 110 120] /Contents (note) >>".to_owned(),
+    ];
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>".to_owned(),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R /Annots [{}] >>", links.join(" ")),
+        "<< /Length 0 >>\nstream\n\nendstream".to_owned(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R >>".to_owned(),
+    ];
+    let words = Paper::open(&file(&objects, "")).unwrap().words(0).unwrap();
+    let goals: Vec<_> = words.links.iter().map(|l| l.1.clone()).collect();
+    assert_eq!(goals, [Goal::Web("https://a.test/b?c=d".into()), Goal::Page(1), Goal::Page(0)]);
+    assert!(near(words.links[1].0, [0.033, 0.4, 0.067, 0.5]), "{:?}", words.links[1].0);
+    assert_eq!(words.text, "");
 }

@@ -4,6 +4,11 @@
 //!
 //! Core Graphics draws what is on the pages. It runs no script of the file and
 //! follows no link. What is in annotations and forms is not drawn.
+//!
+//! The text of a page, where its characters are and where its links lead comes from
+//! PDFKit, which is loaded at the first question for that. It needs nothing more of
+//! the fence (tried on macOS 27.2, arm64, with the profile of
+//! [`Decodes::Papers`](crate::Decodes::Papers)).
 
 use crate::PageVec;
 
@@ -37,6 +42,35 @@ impl Cut {
     }
 }
 
+/// Most characters of a page that are read, in units of UTF-16.
+pub const MAX_UNITS: usize = 1 << 16;
+/// Most links of a page that are looked at, and the longest address.
+pub const MAX_LINKS: usize = 500;
+/// See [`MAX_LINKS`].
+pub const MAX_ADDRESS: usize = 2048;
+
+/// What can be read on a page. Places are left, top, right and bottom, each from 0 to
+/// 1 in the page as it is seen.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Words {
+    /// Its characters, with a line break where a line ends and no other control
+    /// characters.
+    pub text: String,
+    /// Where each of them is. A line break has no width.
+    pub boxes: Vec<[f32; 4]>,
+    /// Its links, and where they lead.
+    pub links: Vec<([f32; 4], Goal)>,
+}
+
+/// Where a link leads. All other actions are left out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Goal {
+    /// To an address with `http` or `https`, as the file has it.
+    Web(String),
+    /// To a page of this file, counted from 0.
+    Page(usize),
+}
+
 /// A PDF file that is open.
 pub struct Paper(imp::Paper);
 
@@ -62,6 +96,11 @@ impl Paper {
     pub fn draw(&self, page: usize, cut: &Cut) -> Option<PageVec<u8>> {
         cut.is_sound(u64::MAX).then(|| self.0.draw(page, cut)).flatten()
     }
+
+    /// The text of a page and its links. `None` if it is damaged.
+    pub fn words(&self, page: usize) -> Option<Words> {
+        self.0.words(page)
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -86,14 +125,23 @@ mod imp {
         pub fn draw(&self, _: usize, _: &Cut) -> Option<crate::PageVec<u8>> {
             None
         }
+
+        pub fn words(&self, _: usize) -> Option<super::Words> {
+            None
+        }
     }
 }
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use super::{Cut, Refused};
+    use super::{Cut, Goal, Refused, Words, MAX_ADDRESS, MAX_LINKS, MAX_UNITS};
     use crate::PageVec;
-    use std::ffi::c_void;
+    use objc2::encode::{Encode, Encoding};
+    use objc2::msg_send;
+    use objc2::rc::{Allocated, Retained};
+    use objc2::runtime::{AnyClass, AnyObject};
+    use std::cell::OnceCell;
+    use std::ffi::{c_void, CStr};
     use std::ptr::{null, NonNull};
 
     type Ref = *const c_void;
@@ -106,6 +154,28 @@ mod imp {
         y: f64,
         width: f64,
         height: f64,
+    }
+
+    // SAFETY: a `CGRect` has a point and a size of two `CGFloat` each, which lie in
+    // memory as the four do here.
+    unsafe impl Encode for Rect {
+        const ENCODING: Encoding = Encoding::Struct(
+            "CGRect",
+            &[Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]), Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING])],
+        );
+    }
+
+    /// An `NSRange`.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Range {
+        at: usize,
+        length: usize,
+    }
+
+    // SAFETY: that is what an `NSRange` is.
+    unsafe impl Encode for Range {
+        const ENCODING: Encoding = Encoding::Struct("_NSRange", &[usize::ENCODING, usize::ENCODING]);
     }
 
     /// A `CGAffineTransform`.
@@ -197,6 +267,10 @@ mod imp {
     pub struct Paper {
         document: Owned,
         count: usize,
+        /// The bytes, which `document` has too.
+        data: Owned,
+        /// The `PDFDocument` that reads the text.
+        reader: OnceCell<Option<Retained<AnyObject>>>,
     }
 
     impl Paper {
@@ -205,10 +279,11 @@ mod imp {
                 // SAFETY: `CFDataCreate` copies the bytes, so nothing that the
                 // system keeps points into `data`. Each object is null or to be
                 // released, and holds what it was made from.
-                let document = unsafe {
+                let (data, document) = unsafe {
                     let copy = Owned::new(CFDataCreate(null(), data.as_ptr(), data.len() as isize)).ok_or(Refused::Damaged)?;
                     let provider = Owned::new(CGDataProviderCreateWithCFData(copy.get())).ok_or(Refused::Damaged)?;
-                    Owned::new(CGPDFDocumentCreateWithProvider(provider.get())).ok_or(Refused::Damaged)?
+                    let document = Owned::new(CGPDFDocumentCreateWithProvider(provider.get())).ok_or(Refused::Damaged)?;
+                    (copy, document)
                 };
                 // SAFETY: `document` is alive. One that opens with an empty
                 // password is unlocked from the start.
@@ -216,7 +291,7 @@ mod imp {
                 match () {
                     _ if !open => Err(Refused::Locked),
                     _ if count == 0 => Err(Refused::Damaged),
-                    _ => Ok(Paper { document, count }),
+                    _ => Ok(Paper { document, count, data, reader: OnceCell::new() }),
                 }
             })
         }
@@ -278,6 +353,155 @@ mod imp {
                 Some(out)
             })
         }
+
+        fn reader(&self) -> Option<&AnyObject> {
+            const PATH: &CStr = c"/System/Library/Frameworks/PDFKit.framework/PDFKit";
+            let open = || {
+                // SAFETY: the path is a C string; the framework is one of the system and is
+                // never closed, so its classes stay.
+                if unsafe { libc::dlopen(PATH.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) }.is_null() {
+                    return None;
+                }
+                let class = AnyClass::get(c"PDFDocument")?;
+                let data: *const AnyObject = self.data.get().cast();
+                // SAFETY: a new object, made as every other is. A `CFData` is an `NSData`,
+                // and this one is alive; the new object is null or keeps it.
+                unsafe {
+                    let new: Allocated<AnyObject> = msg_send![class, alloc];
+                    msg_send![new, initWithData: data]
+                }
+            };
+            self.reader.get_or_init(open).as_deref()
+        }
+
+        pub fn words(&self, page: usize) -> Option<Words> {
+            objc2::rc::autoreleasepool(|_| {
+                let Place { seen, turns, .. } = self.place(page)?;
+                let reader = self.reader()?;
+                // To a square with sides of 1.
+                let whole = Cut { page: (1.0, 1.0), corner: (0.0, 0.0), size: (1, 1) };
+                let to = onto(&seen, turns, &whole);
+                // SAFETY: `reader` is a `PDFDocument`. The methods take and return what their
+                // headers say; a page is only asked for by a number that there is.
+                let sheet: Retained<AnyObject> = unsafe {
+                    let count: usize = msg_send![reader, pageCount];
+                    if page >= count {
+                        return None;
+                    }
+                    let sheet: Option<Retained<AnyObject>> = msg_send![reader, pageAtIndex: page];
+                    sheet?
+                };
+                let mut out = Words::default();
+                read(&sheet, &to, &mut out);
+                out.links = links(reader, &sheet, &to);
+                Some(out)
+            })
+        }
+    }
+
+    /// The characters of a page, a `PDFPage`.
+    fn read(sheet: &AnyObject, to: &Transform, out: &mut Words) {
+        // SAFETY: a method without arguments that returns an `NSString` or nothing.
+        let text: Option<Retained<AnyObject>> = unsafe { msg_send![sheet, string] };
+        let units = text.map(|t| units(&t, MAX_UNITS)).unwrap_or_default();
+        let mut at = 0;
+        let mut last: Option<[f32; 4]> = None;
+        for c in char::decode_utf16(units.iter().copied()) {
+            let c = c.unwrap_or('\0');
+            let range = Range { at, length: c.len_utf16() };
+            at += range.length;
+            if matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+                if let Some([_, top, right, bottom]) = last.filter(|_| !out.text.ends_with('\n')) {
+                    out.text.push('\n');
+                    out.boxes.push([right, top, right, bottom]);
+                }
+                continue;
+            }
+            if c.is_control() {
+                continue;
+            }
+            // SAFETY: the range lies within the string of the page, and what comes back is a
+            // `PDFSelection` or nothing. Its method takes the page and returns a `CGRect`.
+            let bounds: Option<Rect> = unsafe {
+                let part: Option<Retained<AnyObject>> = msg_send![sheet, selectionForRange: range];
+                part.map(|part| msg_send![&*part, boundsForPage: sheet])
+            };
+            // What is outside of the page is not seen.
+            let Some(place) = bounds.and_then(|b| part_of(&b, to)) else { continue };
+            out.text.push(c);
+            out.boxes.push(place);
+            last = Some(place);
+        }
+    }
+
+    /// The first units of an `NSString`.
+    fn units(text: &AnyObject, most: usize) -> Vec<u16> {
+        // SAFETY: the methods of an `NSString`. The range lies within it, and `out` has
+        // room for that many units.
+        unsafe {
+            let length: usize = msg_send![text, length];
+            let mut out = vec![0u16; length.min(most)];
+            let () = msg_send![text, getCharacters: out.as_mut_ptr(), range: Range { at: 0, length: out.len() }];
+            out
+        }
+    }
+
+    /// A text of the system, if it is no longer than that.
+    fn short(text: Option<Retained<AnyObject>>, most: usize) -> Option<String> {
+        let units = units(&*text?, most + 1);
+        (units.len() <= most).then(|| String::from_utf16(&units).ok()).flatten()
+    }
+
+    fn links(reader: &AnyObject, sheet: &AnyObject, to: &Transform) -> Vec<([f32; 4], Goal)> {
+        let mut out = Vec::new();
+        // SAFETY: the methods of a `PDFPage`, an `NSArray`, a `PDFAnnotation`, an `NSURL`, a
+        // `PDFDestination` and a `PDFDocument`, with the types that their headers say. No
+        // element is asked for that there is not.
+        unsafe {
+            let all: Option<Retained<AnyObject>> = msg_send![sheet, annotations];
+            let Some(all) = all else { return out };
+            let count: usize = msg_send![&*all, count];
+            for i in 0..count.min(MAX_LINKS) {
+                let one: Retained<AnyObject> = msg_send![&*all, objectAtIndex: i];
+                if short(msg_send![&*one, type], 8).as_deref() != Some("Link") {
+                    continue;
+                }
+                let bounds: Rect = msg_send![&*one, bounds];
+                let Some(place) = part_of(&bounds, to) else { continue };
+                let url: Option<Retained<AnyObject>> = msg_send![&*one, URL];
+                let address = url.and_then(|url| short(msg_send![&*url, absoluteString], MAX_ADDRESS));
+                if let Some(address) = address {
+                    let is_web = ["http://", "https://"].iter().any(|s| address.get(..s.len()).is_some_and(|a| a.eq_ignore_ascii_case(s)));
+                    if is_web && address.bytes().all(|b| b.is_ascii_graphic()) {
+                        out.push((place, Goal::Web(address)));
+                    }
+                    continue;
+                }
+                let goal: Option<Retained<AnyObject>> = msg_send![&*one, destination];
+                let Some(goal) = goal else { continue };
+                let page: Option<Retained<AnyObject>> = msg_send![&*goal, page];
+                let Some(page) = page else { continue };
+                let number: usize = msg_send![reader, indexForPage: &*page];
+                let count: usize = msg_send![reader, pageCount];
+                if number < count {
+                    out.push((place, Goal::Page(number)));
+                }
+            }
+        }
+        out
+    }
+
+    /// Where something of a page is seen: left, top, right, bottom. `None` if it is
+    /// nowhere on it.
+    fn part_of(r: &Rect, t: &Transform) -> Option<[f32; 4]> {
+        let put = |x: f64, y: f64| (t.a * x + t.c * y + t.tx, 1.0 - (t.b * x + t.d * y + t.ty));
+        let (a, b) = (put(r.x, r.y), put(r.x + r.width, r.y + r.height));
+        if ![a.0, a.1, b.0, b.1].iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let (left, right, top, bottom) = (a.0.min(b.0), a.0.max(b.0), a.1.min(b.1), a.1.max(b.1));
+        let on = right > 0.0 && left < 1.0 && bottom > 0.0 && top < 1.0;
+        on.then(|| [left, top, right, bottom].map(|v| v.clamp(0.0, 1.0) as f32))
     }
 
     /// From the space of a page to that of the picture. In both, up is up.
