@@ -55,6 +55,7 @@ fn messages_arrive_as_sent() {
         sandbox: vec!["allow-scripts".into(), String::new()],
         window,
         dark: false,
+        less_motion: true,
         notifications: 1,
         images: true,
         freeze_after: 30_000,
@@ -419,6 +420,7 @@ fn words_about_far_frames() {
         around: around.clone(),
         window,
         dark: true,
+        less_motion: true,
         images: true,
     };
     let letter = Letter { from: 2, to: 0, by: 1, origin: String::new(), target: "*".into(), port: Some("0>2.1".into()), text: "\"hi\"".into() };

@@ -1210,7 +1210,8 @@ pub(super) fn show(
         None => start_program(&shared.page_program, post.id as u32, || !mailbox.lock().quit)?,
     };
     let process = Process::start(begun, mailbox, dialogs, Arc::new(Documents::new(judge)), Common::of_tab(storage))?;
-    let far = far::Far::new(&shared.page_program, post.id as u32, dialogs, &process, shared.dark.load(Ordering::Acquire), shared.session.load.load_images);
+    let (dark, less_motion) = (shared.dark.load(Ordering::Acquire), shared.reduces_motion.load(Ordering::Acquire));
+    let far = far::Far::new(&shared.page_program, post.id as u32, dialogs, &process, (dark, less_motion), shared.session.load.load_images);
     process.send(0, Down::Open(Open {
         url: whole.url,
         made: whole.made,
@@ -1219,7 +1220,8 @@ pub(super) fn show(
         headers: whole.headers,
         sandbox: whole.sandbox,
         window: window(viewport),
-        dark: shared.dark.load(Ordering::Acquire),
+        dark,
+        less_motion,
         notifications,
         images: shared.session.load.load_images,
         freeze_after: u32::try_from(shared.session.freeze_after.as_millis()).unwrap_or(u32::MAX),

@@ -257,6 +257,15 @@ fn a_spinner_turns_without_a_new_layout() {
     assert_eq!(t.b.layout_id(), layout);
 }
 
+/// It was only told of changes, so pages moved for those who had said no before.
+#[test]
+fn a_page_knows_from_the_start_that_less_motion_is_wanted() {
+    let mut t = Bench::html("<title>-</title><script>document.title = matchMedia('(prefers-reduced-motion: reduce)').matches</script>");
+    t.b.set_reduced_motion(true);
+    t.go("/");
+    t.until("less motion", |t| t.b.title() == "true");
+}
+
 /// The program for pages, and a file to which each one that starts adds its number.
 fn signed(name: &str) -> (PathBuf, PathBuf) {
     use std::os::unix::fs::PermissionsExt;

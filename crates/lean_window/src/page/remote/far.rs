@@ -427,6 +427,7 @@ pub(super) struct Far {
     loading: Share,
     common: Common,
     dark: bool,
+    less_motion: bool,
     images: bool,
     dock: Arc<Dock>,
     sites: Vec<Site>,
@@ -480,7 +481,7 @@ pub(super) struct Far {
 }
 
 impl Far {
-    pub(super) fn new(program: &PageProgram, instance: u32, dialogs: &Dialogs, process: &Process, dark: bool, images: bool) -> Far {
+    pub(super) fn new(program: &PageProgram, instance: u32, dialogs: &Dialogs, process: &Process, (dark, less_motion): (bool, bool), images: bool) -> Far {
         let (mailbox, common) = (process.mailbox.clone(), process.common.for_frames());
         let dock = Arc::new(Dock { landings: Mutex::default(), last: AtomicU32::new(1), common: common.clone(), mailbox: mailbox.clone() });
         let to = dock.clone();
@@ -496,6 +497,7 @@ impl Far {
             loading: process.loading.for_frames(),
             common,
             dark,
+            less_motion,
             images,
             dock,
             sites: Vec::new(),
@@ -845,11 +847,11 @@ impl Far {
             around: Vec::new(),
             window,
             dark: frame.dark.unwrap_or(self.dark),
+            less_motion: frame.motion.unwrap_or(self.less_motion),
             images: self.images,
         };
-        let motion = frame.motion.map(Word::Motion);
         let first = [Word::Open(Box::new(opened)), Word::Shown(frame.shown), Word::Visible(frame.visible), Word::Covered(frame.covered), Word::Detail(frame.detail)];
-        for word in first.into_iter().chain(motion) {
+        for word in first {
             self.say_to(number, word);
         }
         self.seek_in(number);

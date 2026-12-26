@@ -170,6 +170,8 @@ pub struct Opened {
     pub window: Window,
     /// The system is in dark mode.
     pub dark: bool,
+    /// The user wants less motion.
+    pub less_motion: bool,
     /// Pictures are loaded.
     pub images: bool,
 }
@@ -425,6 +427,7 @@ impl Opened {
         write_near(to, &self.around);
         self.window.write(to);
         to.bool(self.dark);
+        to.bool(self.less_motion);
         to.bool(self.images);
     }
 
@@ -444,6 +447,7 @@ impl Opened {
             around: read_near(from)?,
             window: Window::read(from)?,
             dark: from.bool()?,
+            less_motion: from.bool()?,
             images: from.bool()?,
         })
     }

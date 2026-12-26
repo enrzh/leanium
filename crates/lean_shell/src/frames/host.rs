@@ -123,6 +123,7 @@ impl FarPage {
         options.load.viewport = size;
         options.load.load_images = opened.images;
         options.dark = opened.dark;
+        options.reduced_motion = opened.less_motion;
         options.painted_is_told = false;
         let load = &mut options.load;
         load.scripts.max_heap = load.scripts.max_heap.min(MAX_HEAP);

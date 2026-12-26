@@ -212,6 +212,8 @@ pub struct Open {
     pub window: Window,
     /// The system is in dark mode.
     pub dark: bool,
+    /// The user wants less motion.
+    pub less_motion: bool,
     /// Whether the page may show notifications: 0 no, 1 the user has not been asked, 2 yes.
     pub notifications: u8,
     /// Pictures are loaded.
@@ -357,6 +359,7 @@ impl Message for Down {
                 to.list(&o.sandbox, |to, words| to.text(words));
                 o.window.write(to);
                 to.bool(o.dark);
+                to.bool(o.less_motion);
                 to.u8(o.notifications);
                 to.bool(o.images);
                 to.u32(o.freeze_after);
@@ -449,6 +452,7 @@ impl Message for Down {
                 sandbox: from.list(MAX_SANDBOXES, "sandboxes", |from| text(from, MAX_TEXT, "sandbox"))?,
                 window: Window::read(from)?,
                 dark: from.bool()?,
+                less_motion: from.bool()?,
                 notifications: Some(from.u8()?).filter(|n| *n <= 2).ok_or(Fault::Value("notifications"))?,
                 images: from.bool()?,
                 freeze_after: from.u32()?,

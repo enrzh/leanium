@@ -459,6 +459,7 @@ fn show(open: Open, body: Supplied, port: &Port, (messages, bell): (&Messages, m
     options.load.viewport = viewport(window);
     options.load.load_images = open.images;
     options.dark = open.dark;
+    options.reduced_motion = open.less_motion;
     options.freeze_after = Duration::from_millis(open.freeze_after.into());
     options.notifications = match open.notifications {
         1 => Permission::Ask,
