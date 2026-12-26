@@ -5,21 +5,24 @@
 //! The browser believes nothing of a question. Numbers in it are looked up among those of
 //! the same [`Desk`](lean_ipc::store::Keep::Desk), keys may be any bytes, and what the
 //! browser holds in memory for a process is limited for all its desks together: one
-//! question, the changes of transactions that are not over, and [`MAX_WAITING`] requests,
-//! connections and transactions.
+//! question, one answer, the changes of transactions that are not over, [`MAX_WAITING`]
+//! requests, connections and transactions, and [`MAX_OPEN`] databases. For questions, answers
+//! and changes there is a limit for all processes, too; who finds no room gets the failure of
+//! a full disk.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, LazyLock};
 
 use lean_ipc::still::Down;
 use lean_ipc::store::{Note, MAX_QUERY};
 use lean_ipc::wire::{Fault, Reader, Writer};
-use lean_js::{DatabaseAnswer, DatabaseAsk, DatabaseDesk, DatabaseEnd, DatabaseEntry, DatabaseEvent, DatabaseFail, DatabaseLine, DatabaseSaid, Databases, JsLimits};
+use lean_js::{DatabaseAnswer, DatabaseAsk, DatabaseDesk, DatabaseEnd, DatabaseEntry, DatabaseEvent, DatabaseFail, DatabaseLine, DatabaseSaid, Databases, JsLimits, MAX_DESCRIPTION};
 use lean_net::Profile;
 
 use super::keep;
 use super::keeper::{answer, Tell};
+use super::{Share, Taken};
 
 /// Longest name of a database, in bytes. Requests wait with them.
 const MAX_NAME: usize = 4 << 10;
@@ -31,6 +34,37 @@ const MAX_ENTRIES: usize = 500_000;
 const MAX_WAITING: usize = 50_000;
 /// Documents and workers of a process that use databases at a time.
 const MAX_DESKS: usize = 1024;
+/// Databases that a process uses at a time. The keys of each are in memory.
+const MAX_OPEN: usize = 64;
+/// Orders that wait for the thread of a process. Then the one that reads from the process
+/// waits, too, and so does the process.
+pub(super) const MAX_ORDERS: usize = 1000;
+/// Questions and answers up to this size always find room.
+const SMALL: usize = 1 << 20;
+/// What a longer question gets at a time, as nobody knows how long it will be.
+const STEP: usize = 4 << 20;
+/// Bytes of longer ones that all processes may have under way together.
+const MAX_LONG: usize = 6 * MAX_QUERY;
+/// Bytes of changes that are not made yet, of all processes together. One may have those of
+/// one transaction.
+const MAX_ALL_HELD: usize = 512 << 20;
+
+static LONG: LazyLock<Share> = LazyLock::new(|| Share::new(MAX_LONG));
+static ALL_HELD: AtomicUsize = AtomicUsize::new(0);
+
+/// Gives a question that has got so long the room that it needs besides what it has. `false`
+/// if there is none.
+pub(super) fn room_for_question(length: usize, has: &mut Vec<Taken>) -> bool {
+    grow(&LONG, length, has)
+}
+
+fn grow(all: &Share, length: usize, has: &mut Vec<Taken>) -> bool {
+    while length > SMALL + has.len() * STEP {
+        let Some(more) = all.take(STEP) else { return false };
+        has.push(more);
+    }
+    true
+}
 
 // ----- in the page process -----
 
@@ -71,16 +105,54 @@ impl Drop for End {
 pub(super) enum Order {
     /// Someone begins: a number, whose databases these are, and the site they are for.
     Begin(u64, Box<(Profile, String, String)>),
-    /// The number of a question, of who asks it, and what.
-    Ask(u64, u64, DatabaseAsk),
+    /// The number of a question, of who asks it, and what: `None` if there was no room for
+    /// it. Then the room that it has.
+    Ask(u64, u64, Option<DatabaseAsk>, Vec<Taken>),
     /// This one is gone.
     Leave(u64),
 }
 
+/// Bytes of changes of one process, as they count for all.
+struct Held {
+    all: &'static AtomicUsize,
+    own: usize,
+}
+
+impl Held {
+    /// Whether there may be so many more, which count from now on.
+    fn reserve(&mut self, more: usize) -> bool {
+        let sum = |all: usize| all.checked_add(more).filter(|sum| *sum <= MAX_ALL_HELD);
+        let fits = self.all.fetch_update(Ordering::AcqRel, Ordering::Acquire, sum).is_ok();
+        if fits {
+            self.own += more;
+        }
+        fits
+    }
+
+    /// There are so many.
+    fn set(&mut self, now: usize) {
+        if now > self.own {
+            self.all.fetch_add(now - self.own, Ordering::AcqRel);
+        } else {
+            self.all.fetch_sub(self.own - now, Ordering::AcqRel);
+        }
+        self.own = now;
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.set(0);
+    }
+}
+
+type Desks = HashMap<u64, (DatabaseDesk, Arc<AtomicBool>)>;
+
 /// The thread. When nothing more can come, it does what has come, and undoes what is not
 /// over. `busy` is set for as long as a question is not answered.
 pub(super) fn work(orders: &mpsc::Receiver<Order>, busy: &AtomicBool, tell: &Tell) {
-    let mut desks: HashMap<u64, (DatabaseDesk, Arc<AtomicBool>)> = HashMap::new();
+    let mut desks = Desks::new();
+    let mut held = Held { all: &ALL_HELD, own: 0 };
     while let Ok(order) = orders.recv() {
         match order {
             Order::Begin(id, whose) => {
@@ -99,8 +171,11 @@ pub(super) fn work(orders: &mpsc::Receiver<Order>, busy: &AtomicBool, tell: &Tel
                 let all = crate::databases::of(&profile, &origin, &site);
                 desks.insert(id, (DatabaseDesk::new(&all, JsLimits::default(), ring), rung));
             }
-            Order::Ask(about, id, ask) => {
-                let said = room_for(&ask, &desks).and_then(|()| {
+            Order::Ask(about, id, ask, taken) => {
+                // What has happened is said only once, so that has to get there. It is short.
+                let is_poll = matches!(ask, Some(DatabaseAsk::Poll));
+                let said = ask.ok_or(DatabaseFail::Full).and_then(|ask| {
+                    room_for(id, &ask, &desks, &mut held)?;
                     let (desk, rung) = desks.get_mut(&id).ok_or_else(|| DatabaseFail::Failed("there are no databases here".to_owned()))?;
                     if matches!(ask, DatabaseAsk::Poll) {
                         // Before it is looked at: what comes after that rings again.
@@ -108,39 +183,58 @@ pub(super) fn work(orders: &mpsc::Receiver<Order>, busy: &AtomicBool, tell: &Tel
                     }
                     desk.ask(ask)
                 });
-                let bytes = pack_answer(&said);
+                drop(taken);
+                held.set(desks.values().map(|(desk, _)| desk.held()).sum());
+                let mut bytes = pack_answer(&said);
                 drop(said);
+                // Until the process has taken it.
+                let carried = LONG.take(bytes.len());
+                if carried.is_none() && bytes.len() > SMALL && !is_poll {
+                    bytes = pack_answer(&Err(DatabaseFail::Full));
+                }
                 busy.store(false, Ordering::Release);
                 // If nobody is there any more, what was asked before still counts.
                 answer(tell, about, &bytes);
             }
             Order::Leave(id) => {
                 desks.remove(&id);
+                held.set(desks.values().map(|(desk, _)| desk.held()).sum());
             }
         }
     }
 }
 
-/// Whether the process may have more.
-fn room_for(ask: &DatabaseAsk, desks: &HashMap<u64, (DatabaseDesk, Arc<AtomicBool>)>) -> Result<(), DatabaseFail> {
-    let more = match ask {
-        DatabaseAsk::Open { .. } | DatabaseAsk::Begin { .. } => {
-            let waiting: usize = desks.values().map(|(desk, _)| desk.waiting()).sum();
-            return if waiting < MAX_WAITING { Ok(()) } else { Err(DatabaseFail::TooMany) };
+/// Whether the process may have more, for the desk with this number.
+fn room_for(id: u64, ask: &DatabaseAsk, desks: &Desks, all: &mut Held) -> Result<(), DatabaseFail> {
+    if matches!(ask, DatabaseAsk::Open { .. } | DatabaseAsk::Begin { .. }) {
+        let waiting: usize = desks.values().map(|(desk, _)| desk.waiting()).sum();
+        if waiting >= MAX_WAITING {
+            return Err(DatabaseFail::TooMany);
         }
-        DatabaseAsk::Put { key, value, entries, .. } => key.len() + value.len() + size(entries),
-        DatabaseAsk::Index { key, entries, .. } => key.len() + size(entries),
+    }
+    let more = match ask {
+        DatabaseAsk::Open { name, .. } => {
+            let open: HashSet<(usize, &str)> = desks.values().flat_map(|(desk, _)| desk.databases()).collect();
+            let is_open = desks.get(&id).is_some_and(|(desk, _)| open.contains(&(desk.whose(), name.as_str())));
+            return if is_open || open.len() < MAX_OPEN { Ok(()) } else { Err(DatabaseFail::TooMany) };
+        }
+        DatabaseAsk::Begin { stores, .. } => 4 * stores.len(),
+        DatabaseAsk::Put { key, value, entries, .. } => value.len().saturating_add(size(key, entries)),
+        DatabaseAsk::Index { key, entries, .. } => size(key, entries),
         DatabaseAsk::Describe { text, .. } => text.len(),
         DatabaseAsk::Generator { .. } => 64,
         // These give room, or need none for long.
         _ => return Ok(()),
     };
     let held: usize = desks.values().map(|(desk, _)| desk.held()).sum();
-    if held.saturating_add(more) <= JsLimits::default().transaction { Ok(()) } else { Err(DatabaseFail::Full) }
+    let fits = held.saturating_add(more) <= JsLimits::default().transaction && all.reserve(more);
+    if fits { Ok(()) } else { Err(DatabaseFail::Full) }
 }
 
-fn size(entries: &[DatabaseEntry]) -> usize {
-    entries.iter().map(|e| e.key.len() + 64).sum()
+/// What a record holds aside from its value. Its key is in each of its entries again.
+fn size(key: &[u8], entries: &[DatabaseEntry]) -> usize {
+    let own: usize = entries.iter().map(|e| e.key.len() + 64).sum();
+    own.saturating_add(key.len().saturating_mul(entries.len() + 1))
 }
 
 // ----- questions -----
@@ -164,6 +258,7 @@ pub(super) fn pack(ask: &DatabaseAsk) -> Option<Vec<u8>> {
         DatabaseAsk::Begin { stores: all, .. } | DatabaseAsk::Clear { indexes: all, .. } => all.len() <= MAX_STORES,
         DatabaseAsk::Put { value, entries, .. } => value.len() < MAX_QUERY && entries.len() <= MAX_ENTRIES,
         DatabaseAsk::Index { entries, .. } => entries.len() <= MAX_ENTRIES,
+        DatabaseAsk::Describe { text, .. } => text.len() <= MAX_DESCRIPTION,
         _ => true,
     };
     if !fits {
@@ -286,7 +381,7 @@ pub(super) fn unpack(question: &[u8]) -> Result<DatabaseAsk, Fault> {
         10 => DatabaseAsk::Clear { transaction: id, store: from.u32()?, indexes: stores(from)?, forever: from.bool()? },
         11 => DatabaseAsk::DropIndex { transaction: id, index: from.u32()? },
         12 => DatabaseAsk::Generator { transaction: id, store: from.u32()?, next: from.option(|from| from.u64().map(f64::from_bits))? },
-        13 => DatabaseAsk::Describe { transaction: id, text: text(from, MAX_QUERY)? },
+        13 => DatabaseAsk::Describe { transaction: id, text: text(from, MAX_DESCRIPTION)? },
         14 => DatabaseAsk::Scan { transaction: id, store: from.u32()?, index: from.u32()?, start: bytes(from)?, end: bytes(from)?, flags: from.u32()?, limit: from.u32()? },
         15 => DatabaseAsk::Commit { transaction: id, durable: from.bool()? },
         16 => DatabaseAsk::Abort(id),

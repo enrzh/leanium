@@ -12,9 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lean_js::{
-    DatabaseAnswer, DatabaseAsk, DatabaseBackend, DatabaseDesk, DatabaseEnd, DatabaseLine,
-    DatabaseStore, Databases, FrameId, FrameInit, JsConfig, JsError, JsHost,
-    JsLimits, JsRuntime, LogLevel, StoreChange, StoreError, WorkerRequest,
+    DatabaseAnswer, DatabaseAsk, DatabaseBackend, DatabaseDesk, DatabaseEnd, DatabaseEvent, DatabaseFail, DatabaseLine,
+    DatabaseSaid, DatabaseStore, Databases, FrameId, FrameInit, JsConfig, JsError, JsHost,
+    JsLimits, JsRuntime, LogLevel, StoreChange, StoreError, WorkerRequest, MAX_DESCRIPTION,
 };
 
 const PAGE: &str = "https://example.com/";
@@ -1489,4 +1489,85 @@ fn agrees_with_a_model() {
         }
         "#,
     );
+}
+
+fn events(desk: &mut DatabaseDesk) -> Vec<DatabaseEvent> {
+    match desk.ask(DatabaseAsk::Poll) {
+        Ok(DatabaseSaid::Events(events)) => events,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Everyone who opens a database gets its description, so it has a limit, and not all of
+/// them get it at once.
+#[test]
+fn descriptions_come_in_parts() {
+    let rung = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rings = rung.clone();
+    let ring = move || drop(rings.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let mut desk = DatabaseDesk::new(&Databases::in_memory(), JsLimits::default(), ring);
+    let open = |desk: &mut DatabaseDesk| desk.ask(DatabaseAsk::Open { name: "d".into(), version: Some(1) }).unwrap();
+    open(&mut desk);
+    let [DatabaseEvent::Opened { upgrade: Some((0, transaction)), .. }] = events(&mut desk)[..] else { panic!("not opened") };
+    let describe = |length| DatabaseAsk::Describe { transaction, text: "x".repeat(length) };
+    assert_eq!(desk.ask(describe(MAX_DESCRIPTION + 1)), Err(DatabaseFail::Full));
+    assert_eq!(desk.ask(describe(MAX_DESCRIPTION)), Ok(DatabaseSaid::Nothing));
+    assert_eq!(desk.held(), MAX_DESCRIPTION);
+    desk.ask(DatabaseAsk::Commit { transaction, durable: false }).unwrap();
+    assert_eq!(desk.held(), 0);
+    (0..20).for_each(|_| drop(open(&mut desk)));
+    let mut parts = Vec::new();
+    while parts.iter().sum::<usize>() < 20 {
+        let before = rung.load(std::sync::atomic::Ordering::Relaxed);
+        parts.push(events(&mut desk).len());
+        let is_done = parts.iter().sum::<usize>() == 20;
+        assert!(is_done || rung.load(std::sync::atomic::Ordering::Relaxed) > before, "nobody says that there is more");
+        assert!(parts.last() > Some(&0));
+    }
+    assert!(parts.len() >= 4, "{parts:?}");
+}
+
+/// What a desk says that it holds is what its transactions hold.
+#[test]
+fn a_desk_counts_what_it_holds() {
+    let mut desk = DatabaseDesk::new(&Databases::in_memory(), JsLimits::default(), || ());
+    desk.ask(DatabaseAsk::Open { name: "d".into(), version: Some(1) }).unwrap();
+    let [DatabaseEvent::Opened { connection, upgrade: Some((_, transaction)), .. }] = events(&mut desk)[..] else { panic!("not opened") };
+    let put = |transaction, key: u8| DatabaseAsk::Put { transaction, store: 1, key: vec![key], value: vec![0; 1000], entries: Vec::new(), add: false };
+    desk.ask(put(transaction, 1)).unwrap();
+    let one = desk.held();
+    assert!((1000..1200).contains(&one), "{one}");
+    desk.ask(put(transaction, 1)).unwrap();
+    assert_eq!(desk.held(), one);
+    desk.ask(put(transaction, 2)).unwrap();
+    assert_eq!(desk.held(), 2 * one);
+    desk.ask(DatabaseAsk::Commit { transaction, durable: false }).unwrap();
+    assert_eq!(desk.held(), 0);
+    // The names of the stores count, too.
+    let begin = DatabaseAsk::Begin { connection, stores: (0..100).collect(), writes: true };
+    let Ok(DatabaseSaid::Number(transaction)) = desk.ask(begin) else { panic!("no transaction") };
+    assert_eq!(desk.held(), 400);
+    events(&mut desk);
+    desk.ask(put(transaction, 3)).unwrap();
+    assert!(desk.held() > 400 + 1000);
+    desk.ask(DatabaseAsk::Abort(transaction)).unwrap();
+    assert_eq!(desk.held(), 0);
+    assert_eq!(desk.databases().map(|(_, name)| name.to_owned()).collect::<Vec<_>>(), ["d"]);
+    desk.ask(DatabaseAsk::Detach).unwrap();
+    assert_eq!(desk.databases().count(), 1);
+    desk.ask(DatabaseAsk::Close(connection)).unwrap();
+    assert_eq!(desk.databases().count(), 0);
+}
+
+/// Names and places cost memory, however empty a database is.
+#[test]
+fn an_origin_has_only_so_many_databases() {
+    let all = Databases::in_memory();
+    let mut desk = DatabaseDesk::new(&all, JsLimits::default(), || ());
+    let open = |desk: &mut DatabaseDesk, i: usize| desk.ask(DatabaseAsk::Open { name: i.to_string(), version: Some(1) });
+    let refused = (0..20_000).position(|i| open(&mut desk, i).is_err()).expect("an end");
+    assert!(refused >= 1000);
+    assert_eq!(open(&mut desk, refused), Err(DatabaseFail::Full));
+    // Those that are there still open.
+    assert!(open(&mut desk, 0).is_ok());
 }

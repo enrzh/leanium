@@ -113,6 +113,7 @@ impl Bench {
 const COOKIES: Pages = &[
     ("/", "set-cookie: open=1\r\nset-cookie: secret=1; HttpOnly\r\n", "<title>first</title>"),
     ("/next", "set-cookie: later=1\r\n", "<title>next</title><script>document.title = document.cookie</script>"),
+    ("/gone", "set-cookie: later=; max-age=0\r\n", ""),
 ];
 
 #[test]
@@ -128,6 +129,18 @@ fn cookies_of_script_are_those_of_the_browser() {
     t.go("/next");
     t.titled("open=1; mine=2; later=1");
     assert_eq!(t.eval("document.cookie = 'mine=; max-age=0'; document.cookie"), "open=1; later=1");
+    // Answers set and delete one in turn, and script sees it each time, whatever it has read before.
+    t.eval("(async () => {
+        const wrong = [];
+        for (let i = 0; i < 50; i++) for (const [path, seen] of [['/gone', 'open=1'], ['/next', 'open=1; later=1']]) {
+            const read = setInterval(() => document.cookie);
+            await fetch(path, { cache: 'no-store' });
+            clearInterval(read);
+            if (document.cookie !== seen) wrong.push(path + i + ' ' + document.cookie);
+        }
+        document.title = 'wrong ' + wrong.length + ' ' + wrong.slice(0, 3);
+    })(); 0");
+    t.titled("wrong 0");
 }
 
 const LEAVES: Pages = &[

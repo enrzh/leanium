@@ -103,6 +103,36 @@ fn a_copy_of_cookies_is_called_old_once() {
     assert!(next.number > number && next.text == "x=1; y=1", "{next:?}");
 }
 
+/// Whenever the change comes: once it is made, a copy without it is called old.
+#[test]
+fn a_change_while_cookies_are_read_is_not_missed() {
+    let client = client();
+    let jar = client.profile().cookie_jar();
+    for host in ["https://a.test/", "https://a.test./"] {
+        let at = Url::parse(host).unwrap();
+        let newest = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (to, said) = mpsc::channel();
+        let (to, theirs) = (Mutex::new(to), newest.clone());
+        let tell = move |about, message| match message {
+            Down::Note(Note::Stale(number)) => theirs.fetch_max(number, Ordering::AcqRel) < number,
+            other => lock(&to).send((about, other)).is_ok(),
+        };
+        let mut keeper = Keeper::new(Arc::new(Documents::new(judge(&client, host, &[]))), TabStorage::default(), tell);
+        for round in 0..500 {
+            let (jar, at) = (jar.clone(), at.clone());
+            // Two answers at the same time as the question of the script.
+            let answers = ["a", "b"].map(|name| {
+                let (jar, at) = (jar.clone(), at.clone());
+                std::thread::spawn(move || jar.set_from_script(&at, &format!("{name}={round}")))
+            });
+            let copy = cookies(&mut keeper, &said, FIRST, host).unwrap();
+            assert!(answers.into_iter().all(|a| a.join().unwrap()));
+            let is_old = copy.number < newest.load(Ordering::Acquire);
+            assert!(is_old || Some(copy.text) == jar.cookies_for_script(&at), "{round}");
+        }
+    }
+}
+
 /// A frame of another site has cookies and storage for the site of the page only.
 #[test]
 fn a_far_frame_has_its_own_partition() {
@@ -169,6 +199,52 @@ fn other_tabs_hear_of_a_change_and_the_same_engine_does_not() {
     write(&mut one, 1, 1, Some("\"s\""), Some("\"1\""));
     assert_eq!(items(&mut two, &second, 1, 1).as_deref(), Some("[]"));
     assert!(first.recv_timeout(Duration::from_millis(100)).is_err());
+}
+
+/// A process that does not read its news costs no more for having many documents, and each
+/// of them hears at least that something has changed.
+#[test]
+fn news_for_many_documents_have_a_limit() {
+    const EARS: u64 = 100;
+    let client = client();
+    let (mut one, _said) = keeper(judge(&client, "https://a.test/", &[]), &TabStorage::default());
+    let gate = Arc::new(Mutex::new(()));
+    let (to, said) = mpsc::channel();
+    let (to, theirs) = (Mutex::new(to), gate.clone());
+    let tell = move |about, message| {
+        drop(lock(&theirs));
+        lock(&to).send((about, message)).is_ok()
+    };
+    let documents = Arc::new(Documents::new(judge(&client, "https://a.test/", &[])));
+    let mut two = Keeper::new(documents, TabStorage::default(), tell);
+    (1..=EARS).for_each(|ear| open(&mut two, ear, 0));
+    // Those that go leave nothing.
+    for ear in 1000..3000 {
+        open(&mut two, ear, 0);
+        two.take(0, Keep::Shut(ear)).unwrap();
+    }
+    let ears = |keeper: &Keeper| lock(&keeper.bells.as_ref().unwrap().0.state).ears.len();
+    assert_eq!(ears(&two), EARS as usize);
+    open(&mut one, 1, 0);
+    let shut = lock(&gate);
+    write(&mut one, 1, 0, Some("\"k\""), Some(&format!("\"{}\"", "v".repeat(2 << 20))));
+    assert!(two.room.held() <= MAX_NEWS);
+    drop(shut);
+    let (mut told, mut lost) = (BTreeSet::new(), 0);
+    while told.len() < EARS as usize {
+        let (ear, message) = said.recv_timeout(Duration::from_secs(10)).expect("news for all");
+        if let Down::Kept(Kept::News { lost: is_lost, last: true, .. }) = message {
+            told.insert(ear);
+            lost += usize::from(is_lost);
+        }
+    }
+    assert!(lost >= EARS as usize - 1 - MAX_NEWS / (2 << 20), "{lost}");
+    // Everything is passed on, and there is room again.
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    while two.room.held() > 0 {
+        assert!(std::time::Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// What was written is there although the process is gone: the next one in the tab sees it.
@@ -316,7 +392,7 @@ fn databases_are_those_of_the_document() {
 
     let (mut two, said) = keeper(judge(&client, "https://a.test/other", &[]), &tab);
     desk(&mut two, 1, FIRST);
-    let (connection, None) = connect(&mut two, &said, 1, None) else { panic!("it was lost") };
+    let (connection, None) = connect(&mut two, &said, 1, Some(0)) else { panic!("it was lost") };
     let Ok(DatabaseSaid::Number(id)) = query(&mut two, &said, 1, DatabaseAsk::Begin { connection, stores: vec![1], writes: false }) else { panic!("no transaction") };
     query(&mut two, &said, 1, DatabaseAsk::Poll).unwrap();
     assert_eq!(query(&mut two, &said, 1, all(id)), Ok(DatabaseSaid::Rows(vec![(b"any\xFFbytes".to_vec(), Some(large))])));
@@ -383,7 +459,7 @@ fn questions_to_databases_have_an_order_and_an_end() {
 fn a_process_holds_only_so_many_changes() {
     let client = client();
     let (mut page, said) = keeper(judge(&client, "https://a.test/", &[]), &TabStorage::default());
-    let text = "x".repeat(48 << 20);
+    let key = vec![1; 48 << 20];
     let mut refused = false;
     for id in 1..=8 {
         desk(&mut page, id, FIRST);
@@ -396,7 +472,7 @@ fn a_process_holds_only_so_many_changes() {
                 _ => None,
             });
         }
-        let ask = DatabaseAsk::Describe { transaction: transaction.unwrap(), text: text.clone() };
+        let ask = DatabaseAsk::Put { transaction: transaction.unwrap(), store: 1, key: key.clone(), value: Vec::new(), entries: Vec::new(), add: false };
         match query(&mut page, &said, id, ask) {
             Ok(_) => assert!(!refused && id <= 5),
             Err(fail) => {
@@ -406,4 +482,60 @@ fn a_process_holds_only_so_many_changes() {
         }
     }
     assert!(refused);
+}
+
+/// Each open database costs the browser memory, and files. Script hears that it is too many,
+/// and goes on with those that it has.
+#[test]
+fn a_process_uses_only_so_many_databases() {
+    let client = client();
+    let (mut page, said) = keeper(judge(&client, "https://a.test/", &[]), &TabStorage::default());
+    let open = |page: &mut Keeper, desk, name: usize| query(page, &said, desk, DatabaseAsk::Open { name: name.to_string(), version: Some(0) });
+    desk(&mut page, 1, FIRST);
+    desk(&mut page, 2, FIRST);
+    let refused = (0..1000).position(|i| open(&mut page, 1 + i as u64 % 2, i).is_err()).expect("an end");
+    assert_eq!(refused, 64);
+    assert_eq!(open(&mut page, 1, refused), Err(DatabaseFail::TooMany));
+    // One that is open may be opened again, by the other document, too.
+    assert!(open(&mut page, 1, 1).is_ok() && open(&mut page, 2, 0).is_ok());
+    // Another process is not held up by that, and with a document its databases go.
+    let (mut other, heard) = keeper(judge(&client, "https://a.test/", &[]), &TabStorage::default());
+    desk(&mut other, 1, FIRST);
+    assert!(query(&mut other, &heard, 1, DatabaseAsk::Open { name: "new".into(), version: Some(0) }).is_ok());
+    page.take(0, Keep::Leave(2)).unwrap();
+    assert!(open(&mut page, 1, refused).is_ok());
+}
+
+/// While the thread with the databases waits for the process, the process waits, too, and
+/// nothing is lost or piles up.
+#[test]
+fn orders_for_databases_wait() {
+    let client = client();
+    let gate = Arc::new(Mutex::new(()));
+    let (to, said) = mpsc::channel();
+    let (to, theirs) = (Mutex::new(to), gate.clone());
+    let tell = move |about, message| {
+        drop(lock(&theirs));
+        lock(&to).send((about, message)).is_ok()
+    };
+    let mut page = Keeper::new(Arc::new(Documents::new(judge(&client, "https://a.test/", &[]))), TabStorage::default(), tell);
+    desk(&mut page, 1, FIRST);
+    let shut = lock(&gate);
+    send(&mut page, 6, 1, &databases::pack(&DatabaseAsk::Names).unwrap()).unwrap();
+    let done = Arc::new(AtomicUsize::new(0));
+    let count = done.clone();
+    let thread = std::thread::spawn(move || {
+        for id in 2..5000 {
+            desk(&mut page, id, FIRST);
+            page.take(0, Keep::Leave(id)).unwrap();
+            count.fetch_add(2, Ordering::AcqRel);
+        }
+        page
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(done.load(Ordering::Acquire) <= databases::MAX_ORDERS + 2);
+    drop(shut);
+    let mut page = thread.join().unwrap();
+    assert!(answered(&said, 6).is_some());
+    assert_eq!(names(&mut page, &said, 1), 0);
 }

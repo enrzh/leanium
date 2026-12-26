@@ -55,6 +55,7 @@ mod media;
 mod mp4;
 mod mse;
 mod mse_play;
+mod open_files;
 mod options;
 mod page;
 mod paper_page;

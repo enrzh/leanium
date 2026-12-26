@@ -142,7 +142,7 @@ pub use timing::{PerformanceRecord, RequestTiming};
 pub use codecache::{CodeCache, CodeCacheKey, CodeCacheStats};
 pub use databases::{DatabaseBackend, DatabaseStore, Databases, Entry as DatabaseEntry, StoreChange, StoreError};
 pub use desk::{
-    DatabaseAnswer, DatabaseAsk, DatabaseDesk, DatabaseEnd, DatabaseEvent, DatabaseFail, DatabaseLine,
+    DatabaseAnswer, DatabaseAsk, DatabaseDesk, DatabaseEnd, DatabaseEvent, DatabaseFail, DatabaseLine, MAX_DESCRIPTION,
     DatabaseSaid,
 };
 pub use error::{JsError, JsErrorKind};

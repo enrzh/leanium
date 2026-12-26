@@ -107,8 +107,8 @@ pub(super) fn hear(about: u64, kept: Kept) {
                 last.then(|| (listener.ear.upgrade(), std::mem::take(&mut listener.coming)))
             };
             if let Some((Some(ear), text)) = told {
-                let text = String::from_utf8(text).ok().filter(|_| !lost);
-                ear.tell(usize::from(area), text.as_deref());
+                let text = String::from_utf8(text).ok().filter(|_| !lost).map(Arc::<str>::from);
+                ear.tell(usize::from(area), text.as_ref());
             }
         }
     }

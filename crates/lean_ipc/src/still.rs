@@ -88,7 +88,7 @@ const META: u16 = FIRST_OWN + 56;
 const FAR: u16 = FIRST_OWN + 57;
 const FAR_BULK: u16 = FIRST_OWN + 58;
 // Of an answer that comes bit by bit.
-const DONE: u16 = FIRST_OWN + 59;
+const ENDED: u16 = FIRST_OWN + 59;
 const FLOW: u16 = FIRST_OWN + 59;
 const REST: u16 = FIRST_OWN + 60;
 // See `store`.
@@ -255,7 +255,7 @@ impl Message for Down {
             Down::Got(_) => GOT,
             Down::Piece(_) => PIECE_OF,
             Down::Refused(_) => REFUSED,
-            Down::Done => DONE,
+            Down::Done => ENDED,
             Down::Deed(_) => DEED,
             Down::Bytes(_) => BYTES,
             Down::FindLink(_) => FIND_LINK,
@@ -335,7 +335,7 @@ impl Message for Down {
             GOT => Some(Rule::bulk(MAX_GOT)),
             PIECE_OF => Some(Rule::bulk(MAX_PIECE + 4)),
             REFUSED => Some(Rule::bulk(MAX_REASON + 4)),
-            DONE => Some(Rule::bulk(0)),
+            ENDED => Some(Rule::bulk(0)),
             DEED => Some(Rule::urgent(Deed::MAX)),
             BYTES => Some(Rule::bulk(MAX_READ + 5)),
             FIND_LINK => Some(Rule::urgent(MAX_TEXT + 4)),
@@ -383,7 +383,7 @@ impl Message for Down {
             GOT => Got::read(from).map(Down::Got),
             PIECE_OF => from.bytes(MAX_PIECE, "body").map(|b| Down::Piece(b.to_vec())),
             REFUSED => text(from, MAX_REASON, "reason").map(Down::Refused),
-            DONE => Ok(Down::Done),
+            ENDED => Ok(Down::Done),
             DEED => Deed::read(from).map(Down::Deed),
             BYTES => from.option(|from| from.bytes(MAX_READ, "file").map(<[u8]>::to_vec)).map(Down::Bytes),
             FIND_LINK => text(from, MAX_TEXT, "link").map(Down::FindLink),

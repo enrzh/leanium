@@ -130,6 +130,9 @@ pub trait DatabaseBackend: Send {
 
 type Map = BTreeMap<Vec<u8>, Vec<u8>>;
 
+/// Most databases of an origin that are kept in memory.
+const MAX_DATABASES: usize = 5000;
+
 /// Keeps databases in memory.
 #[derive(Default)]
 struct Memory(HashMap<String, Arc<Mutex<Map>>>);
@@ -142,6 +145,9 @@ impl DatabaseBackend for Memory {
     }
 
     fn open(&mut self, name: &str) -> Result<Box<dyn DatabaseStore>, StoreError> {
+        if self.0.len() >= MAX_DATABASES && !self.0.contains_key(name) {
+            return Err(StoreError::Full);
+        }
         let map = self.0.entry(name.to_owned()).or_default();
         Ok(Box::new(MemoryStore(map.clone())))
     }
@@ -339,7 +345,7 @@ impl Databases {
         }
         let store = lock(&self.backend).open(name)?;
         let database = Arc::new(Database {
-            name: name.to_owned(),
+            name: name.into(),
             all: self.clone(),
             inner: Mutex::new(Inner::read(store)?),
         });
@@ -353,7 +359,7 @@ pub(crate) struct Handle(Arc<Database>);
 
 impl Clone for Handle {
     fn clone(&self) -> Handle {
-        if let Some((_, shares)) = lock(&self.0.all.open).get_mut(&self.0.name) {
+        if let Some((_, shares)) = lock(&self.0.all.open).get_mut(&*self.0.name) {
             *shares += 1;
         }
         Handle(self.0.clone())
@@ -371,13 +377,13 @@ impl std::ops::Deref for Handle {
 impl Drop for Handle {
     fn drop(&mut self) {
         let mut open = lock(&self.0.all.open);
-        if let Some((_, shares)) = open.get_mut(&self.0.name) {
+        if let Some((_, shares)) = open.get_mut(&*self.0.name) {
             *shares -= 1;
             if *shares > 0 {
                 return;
             }
         }
-        open.remove(&self.0.name);
+        open.remove(&*self.0.name);
         let inner = &mut *lock(&self.0.inner);
         inner.store = Box::new(MemoryStore(Arc::default()));
         if inner.version == 0 {
@@ -391,12 +397,17 @@ impl Drop for Handle {
 /// open for it.
 pub(crate) struct Detached {
     all: Arc<Databases>,
-    name: String,
+    name: Arc<str>,
     version: u64,
     description: Arc<str>,
 }
 
 impl Detached {
+    /// See [`Handle::place`].
+    pub fn place(&self) -> (usize, &str) {
+        (Arc::as_ptr(&self.all) as usize, &self.name)
+    }
+
     /// The database again, if it is still the same one.
     pub fn attach(&self, connection: u32, mail: &Arc<Mailbox>) -> Option<Handle> {
         let database = self.all.database(&self.name).ok()?;
@@ -406,7 +417,7 @@ impl Detached {
 
 /// A database that someone uses, or waits for.
 pub(crate) struct Database {
-    name: String,
+    name: Arc<str>,
     all: Arc<Databases>,
     inner: Mutex<Inner>,
 }
@@ -612,6 +623,11 @@ fn drop_pieces(changes: &mut Vec<StoreChange>, id: &[u8]) {
 }
 
 impl Handle {
+    /// Whose database this is, as a number, and its name.
+    pub fn place(&self) -> (usize, &str) {
+        (Arc::as_ptr(&self.all) as usize, &self.name)
+    }
+
     /// Queues a request; [`Database::go_on`] tells how it goes.
     pub fn request(&self, version: Option<u64>, mail: &Arc<Mailbox>) -> u32 {
         let id = next_id();
@@ -827,6 +843,7 @@ impl Handle {
         mail: &Arc<Mailbox>,
     ) -> Transaction {
         let id = next_id();
+        let scope = stores.len() * std::mem::size_of::<u32>();
         let inner = &mut *lock(&self.inner);
         inner.transactions.push(Running {
             id,
@@ -838,7 +855,9 @@ impl Handle {
         if inner.may_start(inner.transactions.len() - 1) {
             mail.push(Mail::Database);
         }
-        Transaction::new(self.clone(), id, writes)
+        let mut transaction = Transaction::new(self.clone(), id, writes);
+        transaction.scope = scope;
+        transaction
     }
 
     fn may_go(&self, transaction: u32) -> bool {
@@ -870,6 +889,8 @@ pub(crate) struct Transaction {
     /// Object stores without the large values up to this number.
     cleared_large: Vec<(u32, u64)>,
     bytes: usize,
+    /// Bytes of the list of its object stores.
+    scope: usize,
     grown: HashMap<u32, i64>,
     staged: Vec<Large>,
     /// Large values of records that are gone.
@@ -995,6 +1016,7 @@ impl Transaction {
             cleared: Vec::new(),
             cleared_large: Vec::new(),
             bytes: 0,
+            scope: 0,
             grown: HashMap::new(),
             staged: Vec::new(),
             dead: Vec::new(),
@@ -1006,9 +1028,14 @@ impl Transaction {
         self.id
     }
 
+    /// Whose database it is in.
+    pub fn place(&self) -> (usize, &str) {
+        self.database.place()
+    }
+
     /// Bytes of its changes, in memory.
     pub fn held(&self) -> usize {
-        self.bytes + self.meta.as_ref().map_or(0, |(_, description)| description.len())
+        self.bytes + self.scope + self.meta.as_ref().map_or(0, |(_, description)| description.len())
     }
 
     fn is_upgrade(&self) -> bool {

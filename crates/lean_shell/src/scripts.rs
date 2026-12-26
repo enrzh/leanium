@@ -1013,7 +1013,7 @@ impl Driver {
                     Answer::Travel((url, state)) => js.restore_history(&url, state.as_deref()),
                     Answer::Stored(news) => {
                         let mut args = vec![JsValue::Number(news.index as f64)];
-                        args.extend(news.change.map(JsValue::String));
+                        args.extend(news.change.as_deref().map(|text| JsValue::String(text.to_owned())));
                         js.bootstrap("web_storage", &args)?;
                     }
                     Answer::Service(note) => js.service_note(note),

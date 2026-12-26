@@ -45,6 +45,7 @@ use lean_net::{registrable_domain, ClearWhat, Profile, ProfileError, ProfileMode
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::{aead, digest, hmac};
 
+use crate::open_files::OpenFile;
 use crate::web_storage::Area;
 
 /// Bytes on the disk for all databases below one top-level site.
@@ -57,6 +58,8 @@ const HEAD: usize = 24;
 const SHORT: usize = 64;
 /// Files below this size are left as they are.
 const SMALL: u64 = 1 << 20;
+/// Most databases of a partition.
+const MAX_DATABASES: usize = 5000;
 /// What an entry costs on top of its bytes, at most.
 const ENTRY: u64 = 48;
 
@@ -267,7 +270,7 @@ struct FileStore {
     cipher: Arc<Cipher>,
     gate: Arc<Gate>,
     quota: u64,
-    file: Option<File>,
+    file: Option<Arc<OpenFile>>,
     /// The number of the file.
     id: [u8; 16],
     len: u64,
@@ -311,7 +314,7 @@ impl FileStore {
     /// Reads the batches of a file, as far as they are whole.
     fn read(&mut self, file: File) -> Result<(), StoreError> {
         let end = file.metadata().map_err(failed)?.len();
-        self.file = Some(file);
+        self.file = Some(OpenFile::new(&self.path, file));
         let mut head = [0; START as usize];
         if end < START || self.read_at(0, &mut head).is_err() || &head[..8] != MAGIC {
             return self.begin_again(end);
@@ -361,7 +364,7 @@ impl FileStore {
     /// Removes what is in the file after its good part, which was `end` long.
     fn cut(&mut self, end: u64) -> Result<(), StoreError> {
         if let Some(file) = &self.file {
-            file.set_len(self.len).map_err(failed)?;
+            file.with(|f| f.set_len(self.len)).map_err(failed)?;
         }
         self.gate.forget(end - self.len);
         self.synced = self.synced.min(self.len);
@@ -433,9 +436,11 @@ impl FileStore {
     }
 
     fn read_at(&mut self, at: u64, into: &mut [u8]) -> io::Result<()> {
-        let file = self.file.as_mut().ok_or(io::ErrorKind::NotFound)?;
-        file.seek(SeekFrom::Start(at))?;
-        file.read_exact(into)
+        let file = self.file.as_ref().ok_or(io::ErrorKind::NotFound)?;
+        file.with(|f| {
+            f.seek(SeekFrom::Start(at))?;
+            f.read_exact(into)
+        })
     }
 
     fn value(&mut self, at: u64, len: u32) -> Result<Vec<u8>, StoreError> {
@@ -526,14 +531,14 @@ impl FileStore {
         let new = self.file.is_none();
         if new {
             let path = self.path.clone();
-            self.file = Some(self.create(&path)?);
+            self.file = Some(OpenFile::new(&path, self.create(&path)?));
             gate.used.fetch_add(START, Ordering::Relaxed);
         }
         let written = self.write(changes, durable, new);
         if written.is_err() {
             // Whatever is there of it goes again, or would be cut off later.
             let len = self.len;
-            let cut = self.file.as_ref().is_none_or(|f| f.set_len(len).is_ok());
+            let cut = self.file.as_ref().is_none_or(|f| f.with(|f| f.set_len(len)).is_ok());
             if new || !cut {
                 self.file = None;
             }
@@ -552,11 +557,14 @@ impl FileStore {
             return Err(StoreError::Full);
         }
         let at = self.len;
-        let file = self.file.as_mut().ok_or_else(damaged)?;
-        file.seek(SeekFrom::Start(at)).map_err(failed)?;
-        file.write_all(&bytes).map_err(failed)?;
+        let file = self.file.as_ref().ok_or_else(damaged)?;
+        let written = file.with(|f| {
+            f.seek(SeekFrom::Start(at))?;
+            f.write_all(&bytes)?;
+            if durable { f.sync_data() } else { Ok(()) }
+        });
+        written.map_err(failed)?;
         if durable {
-            file.sync_data().map_err(failed)?;
             if first {
                 sync_dir(self.path.parent());
             }
@@ -581,6 +589,9 @@ impl FileStore {
         if let Err(e) = copied {
             let _ = fs::remove_file(&path);
             return Err(e);
+        }
+        if let Some(file) = &new.file {
+            file.moved(&self.path);
         }
         gate.used.fetch_add(new.len, Ordering::Relaxed);
         gate.forget(self.len);
@@ -739,7 +750,7 @@ impl Files {
         let file = File::open(path).ok()?;
         let end = file.metadata().ok()?.len();
         let mut s = FileStore::new(PathBuf::new(), "", self.cipher.clone(), Gate::new(Arc::default()), 0);
-        s.file = Some(file);
+        s.file = Some(OpenFile::for_now(file));
         let mut head = [0; START as usize];
         s.read_at(0, &mut head).ok().filter(|()| &head[..8] == MAGIC)?;
         s.id.copy_from_slice(&head[8..]);
@@ -750,20 +761,30 @@ impl Files {
     }
 }
 
-impl DatabaseBackend for Files {
-    fn names(&mut self) -> Result<Vec<String>, StoreError> {
+impl Files {
+    /// The files of the databases.
+    fn all(&self) -> Result<Vec<PathBuf>, StoreError> {
         let all = match fs::read_dir(&self.dir) {
             Ok(all) => all,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(failed(e)),
         };
-        let paths = all.flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "db"));
-        Ok(paths.filter_map(|p| self.name_of(&p)).collect())
+        Ok(all.flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "db")).collect())
+    }
+}
+
+impl DatabaseBackend for Files {
+    fn names(&mut self) -> Result<Vec<String>, StoreError> {
+        Ok(self.all()?.iter().filter_map(|p| self.name_of(p)).collect())
     }
 
     fn open(&mut self, name: &str) -> Result<Box<dyn DatabaseStore>, StoreError> {
         self.prepare()?;
-        let store = FileStore::open(self.path(name), name, self.cipher.clone(), self.gate.clone(), self.quota)?;
+        let path = self.path(name);
+        if !path.exists() && self.all()?.len() >= MAX_DATABASES {
+            return Err(StoreError::Full);
+        }
+        let store = FileStore::open(path, name, self.cipher.clone(), self.gate.clone(), self.quota)?;
         Ok(Box::new(store))
     }
 

@@ -28,6 +28,11 @@ const PART: u32 = 16;
 const ROW: usize = 48;
 /// Bytes after which a scan with `PART` stops.
 const PART_BYTES: usize = 1 << 20;
+/// Bytes of events after which the rest waits for the next question.
+const POLL_BYTES: usize = 4 << 20;
+
+/// Longest [`DatabaseAsk::Describe`]. Everyone who opens the database gets a copy.
+pub const MAX_DESCRIPTION: usize = 1 << 20;
 
 /// A question of script to the databases of its origin. Numbers are those of earlier
 /// answers.
@@ -290,6 +295,8 @@ pub(crate) struct Desk {
     requests: Vec<(u32, Handle)>,
     connections: HashMap<u32, Handle>,
     transactions: HashMap<u32, Transaction>,
+    /// The sum of what those hold.
+    held: usize,
     /// Connections that are taken out while the page is frozen.
     detached: HashMap<u32, Detached>,
     /// Those that could not come back, until script is told.
@@ -305,6 +312,7 @@ impl Desk {
             requests: Vec::new(),
             connections: HashMap::new(),
             transactions: HashMap::new(),
+            held: 0,
             detached: HashMap::new(),
             lost: Vec::new(),
         }
@@ -321,7 +329,7 @@ impl Desk {
                 self.requests.push((id, database));
                 DatabaseSaid::Number(id)
             }
-            DatabaseAsk::Poll => DatabaseSaid::Events(self.poll()),
+            DatabaseAsk::Poll => DatabaseSaid::Events(self.poll(mail)),
             DatabaseAsk::Acknowledge(id) => {
                 if let Some(database) = self.connections.get(&id) {
                     database.acknowledge(id);
@@ -346,6 +354,7 @@ impl Desk {
                 let database = self.connections.get(&connection).ok_or(DatabaseFail::Closed)?;
                 let t = database.begin(connection, stores, writes, mail);
                 let id = t.id();
+                self.held += t.held();
                 self.transactions.insert(id, t);
                 DatabaseSaid::Number(id)
             }
@@ -370,6 +379,9 @@ impl Desk {
                 DatabaseSaid::Amount(self.with(transaction, |t, room| t.generator(store, next, room))?)
             }
             DatabaseAsk::Describe { transaction, text } => {
+                if text.len() > MAX_DESCRIPTION {
+                    return Err(DatabaseFail::Full);
+                }
                 let describe = |t: &mut Transaction, _| {
                     if let Some((_, description)) = &mut t.meta {
                         *description = text;
@@ -384,11 +396,11 @@ impl Desk {
             }
             DatabaseAsk::Commit { transaction, durable } => {
                 let result = self.with(transaction, |t, _| t.commit(durable));
-                self.transactions.remove(&transaction);
+                self.end(transaction);
                 result.map(done)?
             }
             DatabaseAsk::Abort(id) => {
-                self.transactions.remove(&id);
+                self.end(id);
                 DatabaseSaid::Nothing
             }
             DatabaseAsk::Detach => {
@@ -414,18 +426,30 @@ impl Desk {
 
     fn with<R>(&mut self, id: u32, f: impl FnOnce(&mut Transaction, Room) -> Result<R, Fail>) -> Result<R, Fail> {
         let room = self.room();
-        self.transactions.get_mut(&id).ok_or(Fail::Gone).and_then(|t| f(t, room))
+        let t = self.transactions.get_mut(&id).ok_or(Fail::Gone)?;
+        let before = t.held();
+        let done = f(t, room);
+        self.held = (self.held + t.held()).saturating_sub(before);
+        done
     }
 
-    /// Bytes of changes that are not made yet, all in memory.
-    pub fn held(&self) -> usize {
-        self.transactions.values().map(Transaction::held).sum()
+    /// Forgets a transaction, which ends it.
+    fn end(&mut self, id: u32) {
+        if let Some(t) = self.transactions.remove(&id) {
+            self.held = self.held.saturating_sub(t.held());
+        }
     }
 
-    fn poll(&mut self) -> Vec<DatabaseEvent> {
+    fn poll(&mut self, mail: &Arc<Mailbox>) -> Vec<DatabaseEvent> {
         let mut events = Vec::new();
         let requests = std::mem::take(&mut self.requests);
+        let (mut bytes, mut rest) = (0, false);
         for (request, database) in requests {
+            if bytes > POLL_BYTES {
+                self.requests.push((request, database));
+                rest = true;
+                continue;
+            }
             events.push(match database.go_on(request) {
                 Progress::Wait => {
                     self.requests.push((request, database));
@@ -452,9 +476,11 @@ impl Desk {
                     self.connections.insert(opened.connection, database);
                     let upgrade = opened.upgrade.map(|(old, transaction)| {
                         let id = transaction.id();
+                        self.held += transaction.held();
                         self.transactions.insert(id, *transaction);
                         (old, id)
                     });
+                    bytes += opened.description.len();
                     DatabaseEvent::Opened {
                         request,
                         connection: opened.connection,
@@ -464,6 +490,9 @@ impl Desk {
                     }
                 }
             });
+        }
+        if rest {
+            mail.push(Mail::Database);
         }
         events.extend(self.lost.drain(..).map(DatabaseEvent::Lost));
         let mut connections: Vec<_> = self.connections.iter().collect();
@@ -644,6 +673,19 @@ impl DatabaseDesk {
 
     /// Bytes of changes that wait in memory for the end of their transactions.
     pub fn held(&self) -> usize {
-        self.desk.held()
+        self.desk.held
+    }
+
+    /// Whose databases it uses, as a number: another desk with the same one has the same.
+    pub fn whose(&self) -> usize {
+        Arc::as_ptr(&self.desk.all) as usize
+    }
+
+    /// The databases that it keeps open or may open again, with that number; some more than
+    /// once.
+    pub fn databases(&self) -> impl Iterator<Item = (usize, &str)> {
+        let desk = &self.desk;
+        let open = desk.requests.iter().map(|(_, d)| d).chain(desk.connections.values());
+        open.map(Handle::place).chain(desk.detached.values().map(Detached::place)).chain(desk.transactions.values().map(Transaction::place))
     }
 }

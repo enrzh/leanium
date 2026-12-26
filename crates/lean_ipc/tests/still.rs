@@ -24,6 +24,14 @@ fn there_and_back<M: Message + PartialEq + std::fmt::Debug + Clone>(message: M) 
 }
 
 #[test]
+fn the_two_ends_have_numbers_of_their_own() {
+    there_and_back(Up::Done { quiet: true });
+    // Both have a kind of their own, and that of the answer is not that of `Down::Data`.
+    assert_ne!(Down::Done.kind(), Up::Done { quiet: true }.kind());
+    assert_ne!(Down::Done.kind(), Down::Data(Vec::new()).kind());
+}
+
+#[test]
 fn messages_arrive_as_sent() {
     let window = Window { width: 800.0, height: 600.0, scale: 2.0 };
     there_and_back(Down::Open(Open {
