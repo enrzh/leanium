@@ -17,7 +17,9 @@ fn patterns_match_parts_of_urls() {
         (parts("'data\\\\:foo*'"), "data   foo* * *"),
         (parts("{ pathname: './z', baseURL: 'https://q.test/a/b?c#d' }"), "https q.test  /a/z * *"),
         (parts("{ protocol: 'https', port: '443' }"), "https *  * * *"),
-        (parts("'https://[::1]:3000/'"), "https [::1] 3000 / * *"),
+        // Without the backslashes the colons begin names, and `:` is none.
+        (parts("'https://[\\\\:\\\\:1]:3000/'"), "https [\\:\\:1] 3000 / * *"),
+        (parts("'https://[::1]:3000/'"), "TypeError"),
         (parts("{ pathname: '/caf\u{e9}/{:a}b' }"), "* * * /caf%C3%A9/{:a}b * *"),
         (parts("'nope'"), "TypeError"),
         (parts("{ pathname: '/:a/:a' }"), "TypeError"),

@@ -259,6 +259,8 @@ fn frames_that_load_again() {
 #[test]
 fn script_hears_of_the_next_picture_if_it_asks() {
     let (mut js, host) = player("<video src=a.mp4></video>");
+    // The source is looked at when script asks.
+    assert_eq!(run(&mut js, "v.paused"), "true");
     let id = host.0.borrow().players[0].id;
     js.media_update(id, &METADATA);
     log(&mut js);

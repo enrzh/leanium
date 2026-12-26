@@ -142,9 +142,11 @@ fn a_context_waits_for_the_user() {
     run(&mut js, "c.resume()");
     until(&mut js, "got.length === 2 && c.currentTime > 0.3");
     check(&mut js, &[("got.slice().sort().join()", "resumed,running")]);
-    // A tone of 440 Hz.
-    run(&mut js, "var f = new Uint8Array(a.frequencyBinCount); a.getByteFrequencyData(f); var top = f.indexOf(Math.max(...f)); s.stop()");
-    check(&mut js, &[("close(top * 8000 / 2048, 440, 5)", "true")]);
+    // A tone of 440 Hz. As bytes, all that is louder than -30 dB is the same. (`top` is the window.)
+    run(&mut js, "var f = new Float32Array(a.frequencyBinCount); a.getFloatFrequencyData(f); var loud = f.indexOf(Math.max(...f));
+        var b = new Uint8Array(f.length); a.getByteFrequencyData(b); s.stop()");
+    check(&mut js, &[("[b[loud], b[loud - 1], b[f.length - 1] < 100].join()", "255,255,true")]);
+    check(&mut js, &[("close(loud * 8000 / 2048, 440, 5)", "true")]);
     until(&mut js, "got.length === 3");
     run(&mut js, "c.suspend().then(() => note(c.state))");
     until(&mut js, "got.length === 5");
