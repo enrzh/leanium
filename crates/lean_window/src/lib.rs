@@ -56,6 +56,7 @@ pub mod script;
 pub mod sealed;
 pub mod scroll;
 mod settings;
+pub mod stand_ins;
 pub mod stats;
 pub mod threads;
 pub mod tiles;
@@ -64,7 +65,7 @@ pub mod urlbar;
 mod zoom;
 
 pub use browser::{Answer, Authenticator, Browser, Chooser, Notifier, Options, NO_SEARCH};
-pub use clipboard::Pasteboard;
+pub use clipboard::{keep_inside, Pasteboard};
 pub use keep::Recovery;
 pub use passwords::FILE as PASSWORDS;
 pub use lifecycle::{Return, TabState};

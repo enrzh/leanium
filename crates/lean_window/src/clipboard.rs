@@ -1,7 +1,22 @@
 //! The clipboard, through the tools that macOS ships. Elsewhere it is only
 //! shared inside the process; a system clipboard there needs a dependency.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+/// The clipboard of this process alone, once [`keep_inside`] was called.
+static INSIDE: OnceLock<Mutex<String>> = OnceLock::new();
+
+/// From now on the clipboard of the system is left alone, for scripts.
+pub fn keep_inside() {
+    INSIDE.get_or_init(Mutex::default);
+}
+
+fn put(text: &str) {
+    match INSIDE.get() {
+        Some(own) => text.clone_into(&mut own.lock().unwrap_or_else(PoisonError::into_inner)),
+        None => imp::write(text),
+    }
+}
 
 #[cfg(target_os = "macos")]
 mod imp {
@@ -73,13 +88,13 @@ impl Pasteboard {
 /// Puts text on the clipboard; an empty selection leaves it alone.
 pub fn write(text: &str) {
     if !text.is_empty() {
-        imp::write(text);
+        put(text);
     }
 }
 
-fn put_secret(text: &str) -> bool {
-    if text.is_empty() {
-        imp::write("");
+pub(crate) fn put_secret(text: &str) -> bool {
+    if text.is_empty() || INSIDE.get().is_some() {
+        put(text);
         return true;
     }
     if cfg!(target_os = "macos") {
@@ -91,5 +106,5 @@ fn put_secret(text: &str) -> bool {
 
 /// The text on the clipboard.
 pub fn read() -> String {
-    imp::read()
+    INSIDE.get().map_or_else(imp::read, |own| own.lock().unwrap_or_else(PoisonError::into_inner).clone())
 }

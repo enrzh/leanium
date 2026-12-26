@@ -45,6 +45,11 @@
 //! | `tabs FILE` | adds a line to FILE: the state of each tab and its address, the one in front marked by `*` |
 //! | `crash TEXT` | ends the process by a crash in the first page whose address contains TEXT |
 //! | `expect-dialog TEXT` | waits for a dialog of the page in front whose message contains TEXT |
+//! | `expect-question TEXT` | waits for a question in the bar that contains TEXT, such as `save the password of` or `wants to read the clipboard`; see `--stand-ins` |
+//! | `expect-no-question` | fails if there is one |
+//! | `click-question LABEL` | clicks the button with this label in it: `Save`, `Update`, `Not now`, `Allow`, `Block` ... A click within half a second after the question came is not taken |
+//! | `expect-login NAME` | waits for the list of saved logins at a field, with this name |
+//! | `click-login NAME` | clicks it there |
 //! | `dialog accept`, `dialog dismiss`, `dialog stop` | answers it; `stop` dismisses and allows no more |
 //! | `quit` | ends the script |
 
@@ -121,6 +126,11 @@ pub enum Command {
     Crash(String),
     ExpectDialog(String),
     Dialog(bool, bool),
+    ExpectQuestion(String),
+    ExpectNoQuestion,
+    ClickQuestion(String),
+    ExpectLogin(String),
+    ClickLogin(String),
     Quit,
 }
 
@@ -227,6 +237,11 @@ fn parse_line(line: &str) -> Option<Command> {
             "stop" => Command::Dialog(false, true),
             _ => return None,
         },
+        "expect-question" => Command::ExpectQuestion(text()?),
+        "expect-no-question" => Command::ExpectNoQuestion,
+        "click-question" => Command::ClickQuestion(text()?),
+        "expect-login" => Command::ExpectLogin(text()?),
+        "click-login" => Command::ClickLogin(text()?),
         "quit" => Command::Quit,
         _ => return None,
     })
@@ -481,7 +496,19 @@ impl Runner {
                 b.over_link() == *link,
                 format!("over a link: {}", b.over_link()),
             )?,
-            Command::ExpectDialog(_) | Command::ExpectMenu(_) => {}
+            Command::ExpectNoQuestion => match b.question_text() {
+                Some(text) => return Err(format!("there is a question: {text}")),
+                None => {}
+            },
+            Command::ClickQuestion(label) => {
+                let (x, y) = b.question_place(label).ok_or_else(|| format!("no such answer; the question is {:?}", b.question_text()))?;
+                click(b, x, y, now);
+            }
+            Command::ClickLogin(name) => {
+                let (x, y) = login_place(b, name).ok_or_else(|| format!("there is no login of {name:?}"))?;
+                click(b, x, y, now);
+            }
+            Command::ExpectDialog(_) | Command::ExpectMenu(_) | Command::ExpectQuestion(_) | Command::ExpectLogin(_) => {}
             Command::ExpectTabs(n) => {
                 expect(b.tab_count().0 == *n, format!("{} tabs", b.tab_count().0))?
             }
@@ -526,6 +553,16 @@ impl Runner {
                 Some(all) if all.iter().any(|e| e.0.contains(text.as_str())) => Ok(None),
                 other if now - since > SCRIPT_PATIENCE => Err(format!("no menu has {text:?}, but {other:?}")),
                 _ => Ok(Some(soon)),
+            },
+            Command::ExpectQuestion(text) => match b.question_text() {
+                Some(asked) if asked.contains(text.as_str()) => Ok(None),
+                other if now - since > SCRIPT_PATIENCE => Err(format!("no question says {text:?}, but {other:?}")),
+                _ => Ok(Some(soon)),
+            },
+            Command::ExpectLogin(name) => match login_place(b, name) {
+                Some(_) => Ok(None),
+                None if now - since > SCRIPT_PATIENCE => Err(format!("no list has a login of {name:?}")),
+                None => Ok(Some(soon)),
             },
             Command::WaitIdle => {
                 if b.settled() {
@@ -720,6 +757,14 @@ impl Runner {
 /// Bytes of a page, all parts.
 pub(crate) fn total(m: &crate::page::PageMemory) -> usize {
     m.total()
+}
+
+/// Where a saved login is in the list at a field.
+fn login_place(b: &Browser, name: &str) -> Option<(f32, f32)> {
+    let (names, at) = b.password_offer()?;
+    let row = names.iter().position(|n| *n == name)?;
+    // The first line says what this is.
+    Some((at.x + at.width / 2.0, at.y + (row as f32 + 1.5) * ui::ROW)).filter(|p| p.1 < at.y + at.height)
 }
 
 fn click(b: &mut Browser, x: f32, y: f32, now: Instant) {

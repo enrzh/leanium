@@ -56,6 +56,11 @@ usage: leanium-window [OPTIONS] [URL]
                       the profile, then quit; saved passwords stay
   --clear-passwords   delete the saved passwords, then quit; with --clear-data both
   --script FILE       run a script (see lean_window::script), then quit
+  --stand-ins         with --script and --profile, for tests: passwords can be
+                      saved and pages can ask for permissions, but with a key
+                      that is no secret, a clipboard inside the process, and
+                      somebody who always says that he is the user. DIR has to be
+                      new or made this way; implies --local-only
   --compositor NAME   who puts tiles together: cpu, or gpu if it was built in
   --offscreen         with --script: do not open a window
   --recover PROGRAM   with --script: after a crash, PROGRAM is started with the
@@ -82,6 +87,7 @@ struct Args {
     offscreen: bool,
     profile: Option<PathBuf>,
     incognito: bool,
+    stand_ins: bool,
     clear_data: bool,
     clear_passwords: bool,
     gpu: bool,
@@ -106,6 +112,7 @@ fn parse_args() -> Result<Args, String> {
         offscreen: false,
         profile: None,
         incognito: false,
+        stand_ins: false,
         clear_data: false,
         clear_passwords: false,
         gpu: false,
@@ -181,6 +188,7 @@ fn parse_args() -> Result<Args, String> {
             "--profile" => a.profile = Some(value()?.into()),
             "--downloads" => a.options.downloads = Some(value()?.into()),
             "--incognito" => a.incognito = true,
+            "--stand-ins" => a.stand_ins = true,
             "--compositor" => {
                 a.gpu = match value()?.as_str() {
                     "cpu" => false,
@@ -223,6 +231,16 @@ fn parse_args() -> Result<Args, String> {
         a.options.languages = lean_sys::languages();
         a.options.authenticator = lean_window::Authenticator::of_system();
     }
+    if a.script.is_some() {
+        // Whoever works at this computer has something else on it.
+        lean_window::keep_inside();
+    }
+    if a.stand_ins {
+        if a.script.is_none() || a.profile.is_none() {
+            return Err("--stand-ins needs --script and --profile".into());
+        }
+        lean_window::stand_ins::equip(&mut a.options);
+    }
     if a.offscreen && a.script.is_none() {
         return Err("--offscreen needs --script".into());
     }
@@ -259,6 +277,9 @@ fn open_profile(a: &Args) -> Result<Option<Profile>, String> {
         None if a.incognito || a.script.is_some() => return Ok(None),
         None => default_profile(),
     };
+    if let Some(dir) = dir.as_ref().filter(|_| a.stand_ins) {
+        return lean_window::stand_ins::open(dir, default_profile().as_deref()).map(Some);
+    }
     let opened = dir.map(|dir| {
         #[cfg(target_os = "macos")]
         if a.profile.is_none() {

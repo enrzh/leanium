@@ -1,0 +1,100 @@
+//! What a script gets in place of the things of the user, with `--stand-ins`: a profile of
+//! its own with a key that everybody knows, a clipboard inside the process, and somebody who
+//! always says that he is the user. Without these no scripted run ever sees a question about
+//! a password or a permission, because it has no place to keep the one and nothing to give
+//! for the other.
+//!
+//! Nothing here touches the keychain, the clipboard or the notifications of the system.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use lean_net::Profile;
+
+use crate::{clipboard, Authenticator, Notifier, Options, Pasteboard};
+
+/// Says that a profile was made here, so that no other one is ever opened with this key.
+const MARK: &str = "stand-ins";
+/// Not a secret.
+const KEY: [u8; 32] = *b"leanium stand-in key, no secret!";
+
+/// The path without links and dots, as far as it exists.
+fn real(path: &Path) -> PathBuf {
+    if let Ok(p) = fs::canonicalize(path) {
+        return p;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(up), Some(name)) if !up.as_os_str().is_empty() => real(up).join(name),
+        _ => std::env::current_dir().map(|d| d.join(path)).unwrap_or(path.to_path_buf()),
+    }
+}
+
+/// Opens a profile for a script: a new one, or one that was made here. `users` is the place
+/// of the user's own, which is refused also if it is not there yet.
+///
+/// # Errors
+///
+/// If there is something else, or it cannot be opened.
+pub fn open(dir: &Path, users: Option<&Path>) -> Result<Profile, String> {
+    let at = real(dir);
+    if users.is_some_and(|u| real(u) == at) {
+        return Err("this is the profile of the user".into());
+    }
+    let mark = at.join(MARK);
+    let is_new = match fs::read_dir(&at) {
+        Ok(mut all) => all.next().is_none(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => return Err(format!("cannot read {}: {e}", at.display())),
+    };
+    if !is_new && !mark.is_file() {
+        return Err(format!("{} was not made with --stand-ins", at.display()));
+    }
+    fs::create_dir_all(&at).and_then(|()| fs::write(&mark, "")).map_err(|e| format!("cannot write {}: {e}", mark.display()))?;
+    lean_shell::open_profile(&at, Some(KEY)).map_err(|e| format!("cannot open the profile {}: {e}", at.display()))
+}
+
+/// Puts the rest in place. Only this machine is contacted, as passwords in such a profile are
+/// not safe. What the system would have shown is written to the standard error.
+pub fn equip(options: &mut Options) {
+    clipboard::keep_inside();
+    options.local_only = true;
+    options.pasteboard = Some(Pasteboard {
+        text: Arc::new(clipboard::read),
+        put_picture: Arc::new(|png| {
+            eprintln!("stand-in: a picture of {} bytes is copied", png.len());
+            true
+        }),
+        put_secret: Arc::new(|text| {
+            eprintln!("stand-in: a password is {}", if text.is_empty() { "taken back" } else { "copied" });
+            clipboard::put_secret(text)
+        }),
+    });
+    options.notifier = Some(Notifier(Arc::new(|origin, title, body| eprintln!("stand-in: {origin} shows {title:?}: {body:?}"))));
+    options.authenticator = Some(Authenticator(Arc::new(|reason| {
+        eprintln!("stand-in: the user agrees to {reason}");
+        true
+    })));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_profiles_that_were_made_here_are_opened() {
+        let dir = std::env::temp_dir().join(format!("lean_window-stand-ins-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (own, others, users) = (dir.join("own"), dir.join("others"), dir.join("users"));
+        for _ in 0..2 {
+            assert!(open(&own, Some(&users)).unwrap().keeps_secrets());
+        }
+        fs::create_dir_all(&others).unwrap();
+        fs::write(others.join("cookies"), "x").unwrap();
+        assert!(open(&others, None).is_err());
+        assert_eq!(fs::read_dir(&others).unwrap().count(), 1, "it is left alone");
+        assert!(open(&dir.join("own/../users"), Some(&users)).is_err());
+        assert!(!users.exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

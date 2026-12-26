@@ -59,12 +59,35 @@ impl Browser {
         }
     }
 
+    /// The question in sight in words, for scripts.
+    pub fn question_text(&self) -> Option<String> {
+        let password = self.password_question().map(|(origin, name, update)| {
+            format!("{} the password of {name} for {origin}", if update { "update" } else { "save" })
+        });
+        password.or_else(|| self.permission_question())
+    }
+
+    /// Where the button with this label is in the window, for scripts: they click it as the
+    /// user does.
+    pub fn question_place(&self, label: &str) -> Option<(f32, f32)> {
+        let update = match self.bar_question()? {
+            Which::Password => Some(self.password_question()?.2),
+            Which::Permission => None,
+        };
+        ui::answer_place(self.question_width(), update, label)
+    }
+
+    /// The width that the question has, without what is right of it.
+    fn question_width(&self) -> f32 {
+        self.size.0 as f32 / self.scale - if self.downloads.is_empty() { 0.0 } else { ui::BUTTON }
+    }
+
     /// The primary button went down. Returns whether that was for the question; the address
     /// beside it is what it always is.
     pub(super) fn press_question(&mut self, now: Instant) -> bool {
         let (x, y) = self.pointer;
         let Some(which) = self.bar_question() else { return false };
-        let width = self.size.0 as f32 / self.scale - if self.downloads.is_empty() { 0.0 } else { ui::BUTTON };
+        let width = self.question_width();
         if self.zone_at(x, y) != Some(Zone::UrlBar) || x < ui::question_x(width) {
             return false;
         }
