@@ -51,6 +51,26 @@ impl Whole {
         let inside = x >= left && y >= top && x < left + width && y < top + height;
         ((x - self.area[0], y - self.area[1]), inside)
     }
+
+    /// Where a control of the frame is on the page, as far as the frame is seen there: of
+    /// one beyond that the edge that is nearest. The list that the window opens at it may
+    /// go beyond the frame, as in one process. `None` if nothing of the frame is seen.
+    pub fn keep(&self, control: [f32; 4]) -> Option<[f32; 4]> {
+        let [_, _, width, height] = self.clip;
+        if !(width > 0.0 && height > 0.0) {
+            return None;
+        }
+        let along = |i: usize| {
+            let (least, most) = (self.clip[i], self.clip[i] + self.clip[i + 2]);
+            // Whatever the process says, the edges are numbers and in order.
+            let held = |at: f32| at.max(least).min(most);
+            let start = self.area[i] + control[i];
+            let (from, to) = (held(start), held(start + control[i + 2]));
+            (from, (to - from).max(0.0))
+        };
+        let ((left, width), (top, height)) = (along(0), along(1));
+        Some([left, top, width, height])
+    }
 }
 
 /// Those of `all` that have a number of `own` and are in `root`, or in one before them.
@@ -320,6 +340,22 @@ mod tests {
         assert_eq!(ids(vec![near(a, b), near(b, a), near(a, a)]), [0; 0]);
         assert_eq!(ids(vec![near(a, 5), near(a, 5), near(b, 0), near(own.end, 5), near(5, a)]), [a]);
         assert!(!of_page().contains(&TOP) && of_page().contains(&1) && !of_page().contains(&own.start));
+    }
+
+    #[test]
+    fn a_list_opens_at_its_frame() {
+        let seen = Whole { area: [100.0, 50.0, 200.0, 100.0], clip: [100.0, 50.0, 200.0, 80.0] };
+        assert_eq!(seen.keep([10.0, 20.0, 60.0, 20.0]), Some([110.0, 70.0, 60.0, 20.0]));
+        // Partly beyond the edge: the list opens right there.
+        assert_eq!(seen.keep([10.0, 70.0, 60.0, 20.0]), Some([110.0, 120.0, 60.0, 10.0]));
+        // One that is scrolled away, and one that somebody wants over the page.
+        assert_eq!(seen.keep([10.0, 500.0, 60.0, 20.0]), Some([110.0, 130.0, 60.0, 0.0]));
+        assert_eq!(seen.keep([-80.0, -50.0, 5000.0, 20.0]), Some([100.0, 50.0, 200.0, 0.0]));
+        for wild in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e8, -1e8, f32::MAX] {
+            let [left, top, width, height] = seen.keep([wild; 4]).unwrap();
+            assert!(left >= 100.0 && top >= 50.0 && left + width <= 300.0 && top + height <= 130.0, "{wild}");
+        }
+        assert_eq!(Whole { clip: [100.0, 50.0, 0.0, 80.0], ..seen }.keep([10.0, 20.0, 60.0, 20.0]), None);
     }
 
     #[test]

@@ -14,7 +14,7 @@
 //! | frame: which document it is that has come, writes or leads | it was given out for that frame, and is under all its sandboxes |
 //! | frame: a key unused    | it is one that was sent to it                       |
 //! | frame: copied text     | the user has just copied there                      |
-//! | frame: list, new tab   | the user has just pressed something in it           |
+//! | frame: list, new tab   | the user has just pressed something in it; a list opens where the frame is seen |
 //! | frame: the page is to go elsewhere | its document may, by its sandbox and presses |
 //! | frame: anything of a page | never: the process is given up                   |
 //!
@@ -1000,9 +1000,9 @@ impl Far {
                     self.out.push(Update::Popup(None));
                 }
             }
-            Word::List(Some(mut list)) => match place.filter(|_| frame.is_pressed()) {
-                Some(nest::Whole { area: [left, top, ..], .. }) => {
-                    (list.area[0], list.area[1], list.fixed) = (list.area[0] + left, list.area[1] + top, false);
+            Word::List(Some(mut list)) => match place.filter(|_| frame.is_pressed()).and_then(|whole| whole.keep(list.area)) {
+                Some(area) => {
+                    (list.area, list.fixed) = (area, false);
                     self.list = Some(number);
                     self.out.push(Update::Popup(Some(desk::popup(list))));
                 }
