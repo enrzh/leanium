@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use lean_net::{OnLocked, Profile, ProfileOptions};
 use lean_window::input::{parse_key, Key, Mods};
 use lean_window::ui::HEIGHT;
-use lean_window::{Answer, Browser, Notifier, Options, Pasteboard};
+use lean_window::{Answer, Browser, Keeper, Notifier, Options, Pasteboard};
 
 const SIZE: (u32, u32) = (700, 300);
 
@@ -32,6 +32,8 @@ s.onclick = () => { const it = new Notification('title', { body: 'text' }); it.o
 const write = (text) => navigator.clipboard.writeText(text).then(() => say('written'), (e) => say(e.name));
 w.onclick = () => write(`of ${location.pathname}`);
 t.onclick = () => setTimeout(write, 6000, 'late');
+const stay = async () => { const it = await navigator.wakeLock.request(); say(`on ${it.type}`); it.onrelease = () => say(`over ${it.released}`); w.onclick = () => it.release(); };
+if (location.pathname === '/awake') stay().catch((e) => say(e.name));
 if (location.pathname === '/early') read();
 if (location.pathname === '/write') write('early');
 if (location.pathname === '/long') w.onclick = () => write('x'.repeat((1 << 20) + 1));
@@ -77,6 +79,7 @@ struct Bench {
     wake: Receiver<()>,
     shown: Arc<Mutex<Vec<String>>>,
     copied: Arc<Mutex<Vec<String>>>,
+    screen: Arc<Mutex<Vec<bool>>>,
 }
 
 impl Bench {
@@ -94,7 +97,14 @@ impl Bench {
             board.lock().unwrap().push(text.to_owned());
             true
         };
+        let screen = Arc::new(Mutex::new(Vec::new()));
+        let theirs = screen.clone();
+        let keep = move |on: bool| {
+            theirs.lock().unwrap().push(on);
+            true
+        };
         let options = Options {
+            keeper: Some(Keeper(Arc::new(keep))),
             page_processes,
             page_program: page_processes.then(|| env!("CARGO_BIN_EXE_leanium-page").into()),
             pasteboard: Some(Pasteboard { text: Arc::new(|| "copied".into()), put_text: Arc::new(copy), put_picture: Arc::new(|_| false), put_secret: Arc::new(|_| false) }),
@@ -102,7 +112,7 @@ impl Bench {
             profile,
             ..Options::default()
         };
-        Bench { b: Browser::new(options, SIZE, 1.0, waker), pixels: vec![0; (SIZE.0 * SIZE.1) as usize], wake, shown, copied }
+        Bench { b: Browser::new(options, SIZE, 1.0, waker), pixels: vec![0; (SIZE.0 * SIZE.1) as usize], wake, shown, copied, screen }
     }
 
     fn step(&mut self) {
@@ -215,6 +225,26 @@ fn a_page_copies_text_that_the_user_has_clicked_for() {
         t.titled("11 NotAllowedError");
         let copied = t.copied.lock().unwrap();
         assert_eq!((copied.len(), copied.last().map(String::as_str)), (11, Some("9")));
+    }
+}
+
+#[test]
+fn a_page_keeps_the_screen_on_while_it_is_in_front() {
+    for page_processes in [false, true] {
+        let at = serve();
+        let mut t = Bench::new(page_processes, None);
+        t.open(&format!("{at}/awake"));
+        t.titled("1 on screen");
+        t.until("the screen", |t| *t.screen.lock().unwrap() == [true]);
+        assert_eq!(t.b.permission_question(), None);
+        t.click(WRITE);
+        t.titled("2 over true");
+        t.until("the end", |t| *t.screen.lock().unwrap() == [true, false]);
+        // Another page does not go on with it.
+        t.open(&format!("{at}/awake?again"));
+        t.until("the screen", |t| t.screen.lock().unwrap().len() == 3);
+        t.open(&format!("{at}/"));
+        t.until("the end", |t| *t.screen.lock().unwrap() == [true, false, true, false]);
     }
 }
 

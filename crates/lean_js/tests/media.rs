@@ -257,6 +257,24 @@ fn frames_that_load_again() {
 }
 
 #[test]
+fn script_hears_of_the_next_picture_if_it_asks() {
+    let (mut js, host) = player("<video src=a.mp4></video>");
+    let id = host.0.borrow().players[0].id;
+    js.media_update(id, &METADATA);
+    log(&mut js);
+    let picture = |js: &mut JsRuntime, at: f64, count: u32| {
+        js.media_update(id, &MediaUpdate::Frame { at, size: (640, 400), count });
+        js.run_animation_frame();
+    };
+    picture(&mut js, 0.0, 1);
+    run(&mut js, "var seen = (now, m) => log.push([now === m.expectedDisplayTime, m.mediaTime, m.width, m.height, m.presentedFrames].join(' '));
+        requestAnimationFrame(() => log.push('frame')); v.requestVideoFrameCallback(seen); v.cancelVideoFrameCallback(v.requestVideoFrameCallback(() => log.push('never')))");
+    picture(&mut js, 0.5, 2);
+    picture(&mut js, 1.0, 3);
+    assert_eq!(log(&mut js), "true 0.5 640 400 2,frame");
+}
+
+#[test]
 fn from_opening_to_the_end() {
     let (mut js, host) = player("<video src=a.mp4></video>");
     check(&mut js, &[("[v.networkState, v.readyState, v.paused, v.duration, v.currentTime, v.preload].join()", "3,0,true,NaN,0,metadata")]);

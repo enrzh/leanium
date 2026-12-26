@@ -31,6 +31,8 @@ pub(crate) struct Frame {
     pub height: u32,
     /// Opaque RGBA.
     pub pixels: Vec<u8>,
+    /// When it is shown, in seconds from the start of the film.
+    pub at: f64,
 }
 
 pub(crate) struct Film {
@@ -158,6 +160,7 @@ impl Film {
             width,
             height,
             pixels,
+            at: *shown,
         })
     }
 

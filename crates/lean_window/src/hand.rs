@@ -170,6 +170,7 @@ pub(crate) fn asked(what: u8, title: String, body: String) -> PermissionAsk {
         0 => PermissionAsk::ReadClipboard,
         1 => PermissionAsk::Notifications,
         3 => PermissionAsk::WriteClipboard(body),
+        4 | 5 => PermissionAsk::StayAwake(what == 4),
         _ => PermissionAsk::Notify { title, body },
     }
 }
@@ -219,6 +220,7 @@ pub fn tell(update: Update) -> Option<Tell> {
                 PermissionAsk::Notifications => (1, String::new(), String::new()),
                 PermissionAsk::Notify { title, body } => (2, title, body),
                 PermissionAsk::WriteClipboard(text) => (3, String::new(), text),
+                PermissionAsk::StayAwake(on) => (if on { 4 } else { 5 }, String::new(), String::new()),
             };
             Tell::Permission { number: wish.number, what, title, body }
         }

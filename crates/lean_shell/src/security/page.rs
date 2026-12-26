@@ -50,6 +50,8 @@ pub struct PageSecurity {
     pub(super) fullscreen: Fullscreen,
     /// Its headers let it read the clipboard, if the user does, and write to it.
     clipboard: (bool, bool),
+    /// They let it keep the screen on.
+    wakes: bool,
     /// `content` of the `<meta>` policies already in `policies`.
     pub(super) seen_meta: Vec<String>,
     /// In the process of a page: the number by which the browser knows the
@@ -127,6 +129,7 @@ impl PageSecurity {
             url: url.clone(),
             fullscreen: Fullscreen::new(&origin, headers),
             clipboard: (keeps("clipboard-read", &origin, headers), keeps("clipboard-write", &origin, headers)),
+            wakes: keeps("screen-wake-lock", &origin, headers),
             origin,
             policies,
             referrer_policy,
@@ -178,6 +181,11 @@ impl PageSecurity {
     /// Whether the headers of the document let it read the clipboard, and write to it.
     pub(super) fn allows_clipboard(&self) -> (bool, bool) {
         self.clipboard
+    }
+
+    /// Whether they let it keep the screen on.
+    pub(super) fn allows_waking(&self) -> bool {
+        self.wakes
     }
 
     /// What to call the document in front of the user: its host as it is on the

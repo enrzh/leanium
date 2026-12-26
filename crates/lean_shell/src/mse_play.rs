@@ -275,6 +275,7 @@ impl Screen {
             width,
             height,
             pixels,
+            at: seconds(*shown),
         }))
     }
 

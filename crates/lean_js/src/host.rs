@@ -1620,8 +1620,8 @@ pub trait JsHost {
         Permission::Denied
     }
 
-    /// The page of a tab wants something that needs a word of the user. All but
-    /// [`PermissionAsk::Notify`] come after an activation by the user, which has been
+    /// The page of a tab wants something that needs a word of the user. All that is not
+    /// [free](PermissionAsk::is_free) comes after an activation by the user, which has been
     /// used up but for [`PermissionAsk::WriteClipboard`]. Returns whether there will be an answer, with
     /// [`JsRuntime::permission_answered`](crate::JsRuntime::permission_answered)
     /// and this number; if not, it is refused.
@@ -1779,6 +1779,9 @@ pub enum PermissionAsk {
     /// To put this text on it. No question for the user, but he must just have done something
     /// in the page. Any answer says that it is there.
     WriteClipboard(String),
+    /// To keep the screen on from now on, or not any more, with the number of the first. The
+    /// answer comes when it is over, and at once if it is refused.
+    StayAwake(bool),
     /// To show notifications. The answer is `granted`, `denied`, or `default` if the user
     /// has not decided.
     Notifications,
@@ -1789,6 +1792,13 @@ pub enum PermissionAsk {
         /// Its text.
         body: String,
     },
+}
+
+impl PermissionAsk {
+    /// Whether it may be asked for although the user has not just done something.
+    pub fn is_free(&self) -> bool {
+        matches!(self, PermissionAsk::Notify { .. } | PermissionAsk::StayAwake(_))
+    }
 }
 
 /// What a function of the embedder has told: see [`JsHost::told`].

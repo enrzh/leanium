@@ -1316,8 +1316,8 @@ impl JsHost for LiveHost {
         let origin = {
             let services = &mut *self.services.borrow_mut();
             // One thing for each click or key.
-            let shows = matches!(ask, PermissionAsk::Notify { .. });
-            if services.frames.seat.me != TOP || !shows && services.just_touched().is_none() {
+            let is_free = ask.is_free();
+            if services.frames.seat.me != TOP || !is_free && services.just_touched().is_none() {
                 return false;
             }
             // Text can be copied for as long as the click lasts. What is longer than what a page
@@ -1329,7 +1329,7 @@ impl JsHost for LiveHost {
             if !fits {
                 return false;
             }
-            if !shows && !writes {
+            if !is_free && !writes {
                 services.touched = None;
             }
             services.page.security.asks_as(&ask)

@@ -238,6 +238,15 @@ pub enum MediaUpdate {
     /// More or less is there than before. While it plays, less than
     /// [`MediaReadiness::FutureData`] means that it had to stop.
     Ready(MediaReadiness),
+    /// Another picture is shown. Costs nothing if script does not ask for that.
+    Frame {
+        /// Where it is in the film, in seconds.
+        at: f64,
+        /// Its size in pixels.
+        size: (u32, u32),
+        /// How many there have been.
+        count: u32,
+    },
     /// Where it is, while it plays; about four times a second will do.
     Time(f64),
     /// The duration is another one.
@@ -330,6 +339,8 @@ pub(crate) struct Players {
     /// In the order they were opened; the element keeps its player.
     open: Vec<(MediaId, v8::Weak<v8::Object>)>,
     pictures: HashSet<NodeId>,
+    /// Those whose next picture script waits for.
+    films: HashSet<MediaId>,
     /// With the first context or buffer of Web Audio.
     pub audio: Option<Box<crate::audio::Audio>>,
 }
@@ -470,6 +481,13 @@ impl JsRuntime {
         let (what, numbers, message) = match update {
             MediaUpdate::Metadata { duration, size } => {
                 (0, vec![*duration, size.0.into(), size.1.into()], None)
+            }
+            MediaUpdate::Frame { at, size, count } => {
+                // Once for each time that it is asked for.
+                if !self.shared().players.borrow_mut().films.remove(&id) {
+                    return;
+                }
+                (11, vec![*at, size.0.into(), size.1.into(), (*count).into()], None)
             }
             MediaUpdate::Ready(ready) => (1, vec![f64::from(*ready as u8)], None),
             MediaUpdate::Time(at) => (2, vec![*at], None),
@@ -712,7 +730,7 @@ fn open(scope: Scope, args: Args, mut rv: Ret) {
 }
 
 /// `player(what, id, …)`: 6 closes, 7 plays, 8 pauses, 9 seeks to a time, 10
-/// sets the rate and whether the pitch stays, 11 the volume.
+/// sets the rate and whether the pitch stays, 11 the volume, 14 asks for the next picture.
 fn command(scope: Scope, args: Args, _rv: Ret) {
     let id = MediaId(args.get(1).uint32_value(scope).unwrap_or(0));
     let value = args.get(2).number_value(scope).unwrap_or(0.0);
@@ -726,6 +744,10 @@ fn command(scope: Scope, args: Args, _rv: Ret) {
         if what == Some(6) {
             players.remove(at);
         }
+    }
+    if let Some(6 | 14) = what {
+        let films = &mut shared.players.borrow_mut().films;
+        let _ = if what == Some(14) { films.insert(id) } else { films.remove(&id) };
     }
     let mut host = shared.host.borrow_mut();
     match what {

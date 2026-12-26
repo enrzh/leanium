@@ -552,7 +552,7 @@
     // language that were there before this script. V8 adds `WebAssembly` to each
     // context made from a snapshot.
     const workerNames = 'WebAssembly DOMException Event CustomEvent EventTarget MessageEvent ErrorEvent CloseEvent ProgressEvent '
-      + 'PromiseRejectionEvent AbortSignal AbortController URL URLSearchParams TextEncoder TextDecoder '
+      + 'PromiseRejectionEvent AbortSignal AbortController URL URLSearchParams URLPattern TextEncoder TextDecoder '
       + 'TextEncoderStream TextDecoderStream CompressionStream DecompressionStream ReadableStream ReadableStreamDefaultReader ReadableStreamBYOBReader '
       + 'ReadableStreamDefaultController ReadableByteStreamController ReadableStreamBYOBRequest WritableStream WritableStreamDefaultWriter '
       + 'WritableStreamDefaultController TransformStreamDefaultController '

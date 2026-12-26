@@ -494,6 +494,15 @@
         waiting.delete(id);
         resolve(null);
       }),
+      // The same for what lasts: its number, or 0. It is `over` when the answer comes.
+      hold(what, over) {
+        const id = ++last;
+        waiting.set(id, over);
+        if (rare(8).permission(what, id)) return id;
+        waiting.delete(id);
+        return 0;
+      },
+      drop(id) { waiting.delete(id); },
     };
   })();
   lazy('Notification', () => {

@@ -1,5 +1,5 @@
-//! Which documents may ask for something: to read the clipboard or write to it, or to show
-//! notifications. Whether they get it is up to the browser, which asks the user but for text
+//! Which documents may ask for something: to read the clipboard or write to it, to show
+//! notifications, or to keep the screen on. Whether they get it is up to the browser, which asks the user but for text
 //! that he has just clicked to copy.
 //!
 //! Only the document of a tab may ask, not one in a frame, and only one whose origin says
@@ -27,6 +27,7 @@ impl PageSecurity {
         let allowed = match ask {
             PermissionAsk::ReadClipboard => reads,
             PermissionAsk::WriteClipboard(_) => writes,
+            PermissionAsk::StayAwake(_) => self.allows_waking(),
             PermissionAsk::Notifications | PermissionAsk::Notify { .. } => true,
         };
         let url = lean_style::Url::parse(&self.origin().to_string()).ok()?;
@@ -68,5 +69,8 @@ mod tests {
             let page = PageSecurity::new(&lean_style::Url::parse("https://a.test/").unwrap(), &headers, None);
             assert_eq!(page.asks_as(&PermissionAsk::WriteClipboard(String::new())).is_some(), may, "{value}");
         }
+        let headers = [("Permissions-Policy".to_owned(), "screen-wake-lock=()".to_owned())];
+        let page = PageSecurity::new(&lean_style::Url::parse("https://a.test/").unwrap(), &headers, None);
+        assert!(page.asks_as(&PermissionAsk::StayAwake(true)).is_none() && page.asks_as(&PermissionAsk::Notifications).is_some());
     }
 }

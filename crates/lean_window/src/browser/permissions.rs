@@ -1,6 +1,6 @@
 //! Asking the user for what a page may not do by itself: read the clipboard, and show
 //! notifications. Text that he has just clicked to copy goes to the clipboard without a
-//! question.
+//! question. A page in front may keep the screen on, without a question as well.
 //!
 //! The question is in the bar of the window, where no page can draw, see `asks`. It belongs to one page
 //! and goes with it. A page can ask only just after the user has done something in it, and
@@ -61,6 +61,24 @@ end run";
     }
 }
 
+/// Keeps the screen on, or not any more. Returns whether it does as it is told, and must not
+/// wait.
+#[derive(Clone)]
+pub struct Keeper(pub Arc<dyn Fn(bool) -> bool + Send + Sync>);
+
+impl std::fmt::Debug for Keeper {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Keeper")
+    }
+}
+
+impl Keeper {
+    /// That of the system.
+    pub fn of_system() -> Option<Keeper> {
+        cfg!(target_os = "macos").then(|| Keeper(Arc::new(lean_sys::keep_screen_on)))
+    }
+}
+
 /// The question of a page.
 pub(super) struct Question {
     pub(super) page: PageId,
@@ -72,10 +90,10 @@ pub(super) struct Question {
     pub(super) since: Option<Instant>,
 }
 
-/// When notifications were shown lately, and how many texts a page has copied since which
-/// click.
+/// When notifications were shown lately, how many texts a page has copied since which click,
+/// and which page keeps the screen on, with the number of its wish.
 #[derive(Default)]
-pub(super) struct State(Vec<Instant>, Option<(Instant, usize)>);
+pub(super) struct State(Vec<Instant>, Option<(Instant, usize)>, Option<(PageId, u32)>);
 
 /// What a page gets if the user has not decided.
 fn undecided(kind: Kind) -> Option<String> {
@@ -103,6 +121,7 @@ impl Browser {
             }
             PermissionAsk::ReadClipboard => Kind::Clipboard,
             PermissionAsk::Notifications => Kind::Notifications,
+            PermissionAsk::StayAwake(on) => return self.stay_awake(index, from_loading, number, on),
             PermissionAsk::Notify { title, body } => {
                 let shown = self.notify(&origin, &title, &body, now);
                 return self.answer_wish(index, from_loading, number, shown.then(String::new));
@@ -131,6 +150,45 @@ impl Browser {
         if let Some(t) = self.tabs.get_mut(index) {
             t.wish = Some(Question { page, number, kind, origin, until: now + PATIENCE, since: None });
             self.toolbar_dirty = true;
+        }
+    }
+
+    /// The page in front keeps the screen on, or not any more. An answer says that it is over.
+    fn stay_awake(&mut self, index: usize, from_loading: bool, number: u32, on: bool) {
+        let shown = self.tabs.get(index).and_then(|t| t.shown.as_ref()).filter(|_| !from_loading && index == self.active);
+        let page = shown.map(|s| s.page.id);
+        if !on {
+            // Its own only.
+            if self.notices.2.is_some_and(|(own, first)| Some(own) == page && first == number) {
+                self.let_sleep();
+            }
+            return;
+        }
+        let keeps = page.is_some() && self.options.keeper.as_ref().is_some_and(|k| (k.0)(true));
+        match page.filter(|_| keeps) {
+            Some(page) => self.notices.2 = Some((page, number)),
+            None => self.answer_wish(index, from_loading, number, None),
+        }
+    }
+
+    fn let_sleep(&mut self) {
+        if self.notices.2.take().is_some() {
+            if let Some(keeper) = &self.options.keeper {
+                (keeper.0)(false);
+            }
+        }
+    }
+
+    /// Lets the screen go dark again if the page that has kept it on is not in front any more.
+    fn tend_screen(&mut self) {
+        let Some((page, number)) = self.notices.2 else { return };
+        let of = |t: &super::Tab| t.shown.as_ref().is_some_and(|s| s.page.id == page);
+        let at = self.tabs.iter().position(of);
+        if at != Some(self.active) {
+            self.let_sleep();
+            if let Some(index) = at {
+                self.answer_wish(index, false, number, None);
+            }
         }
     }
 
@@ -231,6 +289,7 @@ impl Browser {
 
     /// Drops questions of pages that are gone, and those that have waited too long.
     pub(super) fn tend_wishes(&mut self, now: Instant) {
+        self.tend_screen();
         for index in 0..self.tabs.len() {
             let Some(t) = self.tabs.get_mut(index) else { continue };
             let page = t.shown.as_ref().map(|s| s.page.id);

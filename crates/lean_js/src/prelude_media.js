@@ -61,7 +61,7 @@
     // ----- the element -----
 
     const { 0: EMPTY, 1: IDLE, 2: LOADS, 3: NO_SOURCE } = [0, 1, 2, 3];
-    const { 0: CLOSE, 1: PLAY, 2: PAUSE, 3: SEEK, 4: RATE, 5: VOLUME } = [6, 7, 8, 9, 10, 11];
+    const { 0: CLOSE, 1: PLAY, 2: PAUSE, 3: SEEK, 4: RATE, 5: VOLUME, 6: FILM } = [6, 7, 8, 9, 10, 11, 14];
     const states = new WeakMap();
     // Those that play or load, which go on when script has lost them.
     const busy = new Set();
@@ -174,6 +174,7 @@
       if (s.rate !== 1 || !s.pitch) tell(s, RATE, s.rate, s.pitch);
       if (s.muted || s.volume !== 1) tell(s, VOLUME, s.muted ? 0 : s.volume);
       s.tap?.(s.id);
+      if (s.watchers?.size > 0) tell(s, FILM);
       if (!s.paused) tell(s, PLAY);
       return true;
     };
@@ -402,7 +403,43 @@
         s.network = IDLE;
         event(el, s, 'error');
       },
+      // Another picture, for those who have asked for it. They hear of it before the page
+      // is drawn.
+      function film(el, s, mediaTime, width, height, presentedFrames) {
+        const presentationTime = native.now();
+        nextFrame ??= native.part(4).nextFrame;
+        nextFrame((now) => {
+          const { watchers } = s;
+          s.watchers = undefined;
+          s.watching = watchers;
+          for (const { 0: id, 1: f } of each(watchers ?? [])) {
+            if (!watchers.has(id)) continue;
+            try {
+              apply(f, el, [now, { presentationTime, expectedDisplayTime: now, width, height, mediaTime, presentedFrames }]);
+            } catch (e) {
+              native.report(e);
+            }
+          }
+        }, () => {});
+      },
     ];
+    let nextFrame;
+    let watched = 0;
+    const videoMembers = {
+      requestVideoFrameCallback(callback) {
+        const s = stateOf(this);
+        callback = forLater(callbackArg(callback));
+        s.watchers ??= new Map();
+        s.watchers.set(++watched, callback);
+        tell(s, FILM);
+        return watched;
+      },
+      cancelVideoFrameCallback(id) {
+        const { watchers, watching } = stateOf(this);
+        watchers?.delete(id >>> 0);
+        watching?.delete(id >>> 0);
+      },
+    };
     const volume = (el, s) => {
       event(el, s, 'volumechange');
       tell(s, VOLUME, s.muted ? 0 : s.volume);
@@ -560,12 +597,15 @@
       hold(el, s);
     };
     const parts = { ranges, pairs, duration, event, error: fail };
-    return { host, members, stateOf, pictureState, decodePicture, parts };
+    return { host, members, videoMembers, stateOf, pictureState, decodePicture, parts };
   };
   let mediaParts;
   const media = () => (mediaParts ??= makeMedia());
   extend('HTMLMediaElement', (p) => {
     define(p, media().members);
+  });
+  extend('HTMLVideoElement', (p) => {
+    define(p, media().videoMembers);
   });
 
   // What the host says of a type, with what sites ask for besides. Only what is

@@ -199,6 +199,7 @@ struct Own {
     volume: f64,
     element: NodeId,
     frame: Arc<Mutex<Option<Frame>>>,
+    shown: u32,
     /// Set if a part of the file is of another origin without CORS.
     opaque: Arc<AtomicBool>,
     tap: Option<Arc<Tap>>,
@@ -384,6 +385,7 @@ impl PageMedia {
             volume: 1.0,
             element: request.element,
             frame,
+            shown: 0,
             opaque: Arc::default(),
             tap: None,
         };
@@ -435,15 +437,21 @@ impl PageMedia {
 
     /// The frames that have come since the last call.
     pub fn frames(&mut self) -> Vec<(NodeId, MediaId, Frame, bool)> {
-        let take = |(&id, own): (&MediaId, &Own)| {
+        let take = |(&id, own): (&MediaId, &mut Own)| {
             let frame = own
                 .frame
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .take()?;
+            own.shown = own.shown.saturating_add(1);
             Some((own.element, id, frame, !own.opaque.load(Ordering::Acquire)))
         };
-        self.players.iter().filter_map(take).collect()
+        self.players.iter_mut().filter_map(take).collect()
+    }
+
+    /// How many frames of a player have been shown.
+    pub fn shown(&self, id: MediaId) -> u32 {
+        self.players.get(&id).map_or(0, |own| own.shown)
     }
 
     /// Whether there may be anything to read.
