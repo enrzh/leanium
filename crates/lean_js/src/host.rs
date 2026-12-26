@@ -1664,6 +1664,14 @@ pub trait JsHost {
         false
     }
 
+    /// Script has changed the text field with the focus by `document.execCommand`, or wants its
+    /// last change taken back. Returns whether the host sees to that; what is taken back is
+    /// another value of the field later.
+    fn field_edited(&mut self, field: NodeId, edit: FieldEdit) -> bool {
+        let _ = (field, edit);
+        false
+    }
+
     /// Milliseconds on a monotonic clock. All times of the page derive from it:
     /// timers, `performance.now()`, the time stamps of events and the argument
     /// of animation frame callbacks. So a host can supply virtual time, which
@@ -1769,6 +1777,18 @@ pub enum LinkSheet {
         /// The text.
         text: String,
     },
+}
+
+/// What `document.execCommand` has done in a text field, or is to do there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FieldEdit {
+    /// `new` has taken the place of `old`, so many bytes of UTF-8 from the start. `kind` is the
+    /// `inputType`.
+    Changed { kind: String, at: usize, old: String, new: String },
+    /// The last change is to be taken back.
+    Undo,
+    /// The last one that was taken back is to be made again.
+    Redo,
 }
 
 /// What a page wants that needs a word of the user.

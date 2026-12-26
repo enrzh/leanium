@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use lean_dom::{Document, NodeId};
 use lean_js::{
-    AnimationClock, AnimationComposite, AnimationInfo, AnimationKeyframe, AnimationNumber, AnimationRequest, AnimationTiming, BlobData, BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, GlAnswer, GlAttributes, GlData, ChosenFile, ClipArea, CodeCache, CodeCacheKey, ContentCheck, FontOrder, FoundFont, CssValue, Databases, DialogKind, DomView, ElementLayout, FetchOptions, FetchRequest, FrameId, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsError, JsHost, JsValue, LinkSheet, LogLevel, MediaId, MediaRequest, MediaSessionInfo, MediaSupport, NavigationRequest, Permission, PermissionAsk, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, ServiceNote, SocketMessage, SocketRequest, SourceAnswer, SourceOrder, TopLayerKind, TrustedTypes, UserState, Waker, WindowMessage, WorkerRequest, WriteOutcome
+    AnimationClock, AnimationComposite, AnimationInfo, AnimationKeyframe, AnimationNumber, AnimationRequest, AnimationTiming, BlobData, BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, GlAnswer, GlAttributes, GlData, ChosenFile, ClipArea, CodeCache, CodeCacheKey, ContentCheck, FontOrder, FoundFont, CssValue, Databases, DialogKind, DomView, ElementLayout, FetchOptions, FetchRequest, FieldEdit, FrameId, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsError, JsHost, JsValue, LinkSheet, LogLevel, MediaId, MediaRequest, MediaSessionInfo, MediaSupport, NavigationRequest, Permission, PermissionAsk, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, ServiceNote, SocketMessage, SocketRequest, SourceAnswer, SourceOrder, TopLayerKind, TrustedTypes, UserState, Waker, WindowMessage, WorkerRequest, WriteOutcome
 };
 
 /// Passes everything on to the host that it has at the moment.
@@ -530,6 +530,10 @@ impl JsHost for Relay {
 
     fn open_made(&mut self, url: &str, name: &str, features: &str, blob: &BlobData) -> bool {
         self.0.borrow_mut().open_made(url, name, features, blob)
+    }
+
+    fn field_edited(&mut self, field: NodeId, edit: FieldEdit) -> bool {
+        self.0.borrow_mut().field_edited(field, edit)
     }
 
     fn submit_form(&mut self, view: &DomView, form: NodeId, submitter: Option<NodeId>) -> bool {

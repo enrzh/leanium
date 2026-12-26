@@ -1658,6 +1658,13 @@ impl PageSession<'_> {
         }
     }
 
+    /// The edited field with its text and what is selected of that, if anything is.
+    pub(super) fn edited_part(&self) -> Option<(NodeId, &str, std::ops::Range<usize>)> {
+        let e = self.input.edit.as_ref()?;
+        let part = e.text.selection();
+        (!part.is_empty()).then(|| (e.node, e.text.text(), part))
+    }
+
     pub(super) fn write_area(&mut self, node: NodeId, value: &str) {
         self.set_value(node, Some(value));
     }
@@ -1806,6 +1813,27 @@ impl PageSession<'_> {
         let edit = self.input.edit.as_mut().filter(|e| done && Some(e.node) == node);
         if let Some(e) = edit {
             e.history.turned(redo);
+        }
+    }
+
+    /// `execCommand` has changed a text field, or wants a change taken back: see
+    /// [`FieldEdit`](lean_js::FieldEdit).
+    pub(super) fn field_by_script(&mut self, node: NodeId, args: &[String]) {
+        let is_edited = self.input.edit.as_ref().is_some_and(|e| e.node == node);
+        match args {
+            [what] if is_edited => self.turn_back(what == "redo"),
+            [kind, at, old, new] => {
+                // Of a password nothing is kept.
+                let kept = self.engine.doc(|d| forms::text_kind(d, node)).is_some_and(|k| k != TextKind::Password);
+                let Some(at) = at.parse().ok().filter(|_| kept) else { return };
+                if let Some(e) = self.input.edit.as_mut().filter(|_| is_edited) {
+                    return e.history.put(kind, at, old, new);
+                }
+                let mut history = self.input.left.take(node);
+                history.put(kind, at, old, new);
+                self.input.left.keep(node, history);
+            }
+            _ => {}
         }
     }
 
@@ -2079,6 +2107,10 @@ impl PageSession<'_> {
                 let x = within(s.x).min((content.right() - 1.0).max(content.x - 1.0));
                 out.caret = Some(Rect::new(x, top, 1.0, bottom - top));
             }
+            return out;
+        }
+        if self.input.marks.is_styled && self.input.marks.field.is_some() {
+            // The page paints it itself, as `input::selection` says.
             return out;
         }
         let (from, to) = (count(sel.start).min(stops.len() - 1), count(sel.end).min(stops.len() - 1));

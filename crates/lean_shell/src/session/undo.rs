@@ -85,6 +85,16 @@ impl History {
         self.shrink();
     }
 
+    /// Script has put `new` in the place of `old` in the name of the user: always a step of its
+    /// own.
+    pub fn put(&mut self, kind: &str, at: usize, old: &str, new: &str) {
+        self.undone.clear();
+        self.bytes += old.len() + new.len();
+        self.done.push(Step { at, old: old.into(), new: new.into(), selected: at..at + old.len(), kind: kind.into() });
+        self.paused = true;
+        self.shrink();
+    }
+
     fn shrink(&mut self) {
         let mut gone = 0;
         while self.done.len() - gone > MOST_STEPS || self.bytes > MOST_BYTES && gone < self.done.len() {
@@ -203,6 +213,19 @@ mod tests {
         assert!(turn(&mut h, &mut e, false));
         change(&mut h, &mut e, "insertText", |e| e.insert("!"));
         assert!(!turn(&mut h, &mut e, true));
+    }
+
+    #[test]
+    fn what_script_does_for_the_user_is_a_step() {
+        let (mut h, mut e) = (History::default(), TextEdit::multiline());
+        change(&mut h, &mut e, "insertText", |e| e.insert("grün"));
+        e.sync("**grün**");
+        h.put("insertText", 0, "grün", "**grün**");
+        change(&mut h, &mut e, "insertText", |e| e.insert("!"));
+        assert!(e.text().contains('!') && turn(&mut h, &mut e, false) && e.text() == "**grün**");
+        assert!(turn(&mut h, &mut e, false) && e.text() == "grün" && e.selection() == (0..5));
+        assert!(turn(&mut h, &mut e, true) && e.text() == "**grün**");
+        assert!(turn(&mut h, &mut e, false) && turn(&mut h, &mut e, false) && e.text().is_empty());
     }
 
     #[test]

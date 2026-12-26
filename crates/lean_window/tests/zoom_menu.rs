@@ -263,7 +263,7 @@ fn the_menu_is_about_what_is_there() {
         assert_eq!(t.menu(50.0, 60.0), ["Open Image in New Tab", "Copy Image", "Copy Image Address", "Save Image"]);
         // Another press takes its place.
         let field = t.menu(5.0, 100.0);
-        assert_eq!(field, ["(Cut)", "(Copy)", "Paste", "Select All"]);
+        assert_eq!(field, ["Undo", "Redo", "(Cut)", "(Copy)", "Paste", "Select All"]);
         assert!(t.b.choose_menu("Select All", Instant::now()));
         t.until("the menu of the words", |t| {
             t.right_click(5.0, 100.0, Mods::default());

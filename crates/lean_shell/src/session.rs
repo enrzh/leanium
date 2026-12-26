@@ -2699,6 +2699,11 @@ impl<'a> PageSession<'a> {
                     self.set_mixed(n, arg(0) == "1");
                 }
             }
+            "field" => {
+                if let Some(field) = node {
+                    self.field_by_script(field, &m.args);
+                }
+            }
             "submit" => {
                 if let Some(form) = node {
                     self.submit(form, m.nodes.get(1).copied());
