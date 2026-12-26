@@ -137,8 +137,10 @@ impl Orders {
     }
 
     fn end(&self) {
-        self.over.0.store(true, Ordering::Release);
-        let _ = self.queue.send(None);
+        // Once is enough: nobody may be there to take them.
+        if !self.over.0.swap(true, Ordering::AcqRel) {
+            let _ = self.queue.send(None);
+        }
     }
 }
 
