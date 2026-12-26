@@ -6,7 +6,8 @@
 
 use std::fmt;
 
-use zeroize::Zeroizing;
+/// For what is on its way into a [`Secret`] or out of one.
+pub use zeroize::{Zeroize, Zeroizing};
 
 /// Longest password that is saved or filled in, in bytes.
 pub const MAX_PASSWORD: usize = 1024;

@@ -301,7 +301,7 @@ A site whose work hung or failed loses its contexts and gets no other until the 
 
 WebGL by default and in page processes, service and shared workers, permission questions (full screen needs a
 click, notifications are denied), page zoom, context menu, accessibility tree,
-spell check, password storage, DevTools, extensions, Linux and Windows builds (the
+spell check, DevTools, extensions, Linux and Windows builds (the
 repository records builds and tests on macOS only; `lean_sys` has Linux branches
 for memory and pressure, the window has Linux and Windows data-directory paths,
 the clipboard and the allocator switch are macOS code), pages in processes of

@@ -29,6 +29,15 @@ for (const t of ['focusin', 'mousedown', 'mouseup', 'click', 'mousemove', 'keydo
 /// Script that leads the user to the password with his first key.
 const LEADS: &str = "<script>document.forms[0].onsubmit = (e) => e.preventDefault(); addEventListener('keydown', () => p.focus(), { once: true })</script>";
 
+/// To sign up. It writes down what the page notices of a password.
+const SIGN_UP: &str = "<!doctype html><title>login</title><style>*{margin:0;border:0;padding:0}input,button{display:block;width:300px;height:40px}</style>
+<form action=/in method=post><input id=u name=u><input id=p name=p type=password minlength=8 maxlength=16 pattern='(?=.*\\d)[A-Za-z\\d]+'><input id=q type=password><button>go</button></form>
+<script>
+const seen = new Set();
+for (const t of ['focusin', 'input', 'change'])
+    addEventListener(t, () => { seen.add(t); document.title = [u.value, p.value.length, p.value == q.value, p.validity.valid, [...seen].sort().join(' ')].join('|'); }, true);
+</script>";
+
 fn serve() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let at = format!("http://{}", listener.local_addr().unwrap());
@@ -51,6 +60,7 @@ fn serve() -> String {
             let path = String::from_utf8_lossy(&got).split(' ').nth(1).unwrap_or("").to_owned();
             let body = match path.as_str() {
                 "/in" => "<title>in</title>in".to_owned(),
+                "/new" => SIGN_UP.to_owned(),
                 "/script" => format!("{LOGIN}{LEADS}"),
                 _ => LOGIN.to_owned(),
             };
@@ -397,5 +407,48 @@ fn never_is_never_and_private_windows_do_not_ask() {
         let mut private = Bench::new("never", false, true);
         private.login(at, "me", SECRET);
         assert_eq!(private.b.password_question(), None);
+    });
+}
+
+#[test]
+fn a_new_password_is_made_after_a_click_and_saved_when_sent() {
+    both("new", |t, at| {
+        t.open(&format!("{at}/new"));
+        t.field(1);
+        assert_eq!(t.names().map(|n| n.len()), Some(1));
+        assert!(t.b.title().starts_with("|0|true|"), "{}", t.b.title());
+        let place = t.b.password_offer().expect("the list").1;
+        t.click(place.x + 10.0, place.y + ROW * 1.5);
+        t.until("the password", |t| t.b.title().starts_with("|16|true|true|"));
+        t.quiet();
+        assert_eq!(t.names(), None);
+        // Nothing is saved before it is sent.
+        assert!(!t.dir.join("secret-passwords").exists());
+        t.key("enter");
+        t.until("the next page", |t| t.b.title() == "in" && t.b.complete());
+        t.quiet();
+        assert_eq!(t.b.password_question(), None);
+        t.open(&format!("{at}/"));
+        t.field(1);
+        assert_eq!(t.names(), Some(vec![String::new()]));
+    });
+}
+
+#[test]
+fn a_new_password_is_not_lost_with_its_page() {
+    both("lost", |t, at| {
+        t.open(&format!("{at}/new"));
+        t.field(1);
+        let place = t.b.password_offer().expect("the list").1;
+        t.click(place.x + 10.0, place.y + ROW * 1.5);
+        t.until("the password", |t| t.b.title().starts_with("|16|"));
+        t.open(&format!("{at}/"));
+        t.quiet();
+        assert_eq!(t.b.password_question(), Some((at, "", false)));
+        // Where none would be saved none is offered.
+        let mut private = Bench::new("lost", false, true);
+        private.open(&format!("{at}/new"));
+        private.field(1);
+        assert_eq!(private.names(), None);
     });
 }

@@ -15,7 +15,7 @@ use lean_mem::{MemoryAccount, MemoryPressure, PageVec};
 use lean_net::{AddressSpace, CacheMode, ClearWhat, Client, ClientConfig, Profile, ProfileMode};
 use lean_paint::{Point, Rect};
 use lean_shell::bars::{Bar, Bars, Scrolled};
-use lean_shell::session::{Command, Cursor, Found, FullscreenAnswer, FullscreenAsk, FullscreenName, Listens, LoginField, MouseKind, Navigation, Overlay, Popup, SessionOptions, Update};
+use lean_shell::session::{Command, Cursor, Found, FullscreenAnswer, FullscreenAsk, FullscreenName, Listens, LoginField, MouseKind, Navigation, NewPassword, Overlay, Popup, SessionOptions, Update};
 use lean_shell::download::Save;
 use lean_shell::security::Initiator;
 use lean_shell::{parse_input_url, TabStorage, Viewport};
@@ -59,6 +59,7 @@ mod asks;
 mod blink;
 mod copy;
 mod dialogs;
+mod files;
 mod leave;
 mod lost;
 mod menu;
@@ -127,6 +128,32 @@ out";
     }
 }
 
+/// Asks the user where to save a file, with a name to begin with, and waits for the answer.
+#[derive(Clone)]
+pub struct Saver(pub Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>);
+
+impl std::fmt::Debug for Saver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Saver")
+    }
+}
+
+impl Saver {
+    /// The dialog of the system, which also asks before a file is replaced.
+    pub fn of_system() -> Option<Saver> {
+        const SCRIPT: &str = "on run argv
+return POSIX path of (choose file name default name (item 1 of argv)) & character id 0
+end run";
+        cfg!(target_os = "macos").then(|| {
+            Saver(Arc::new(|name| {
+                let out = std::process::Command::new("/usr/bin/osascript").args(["-e", SCRIPT, name]).output().ok()?;
+                let text = String::from_utf8(out.stdout).ok().filter(|_| out.status.success())?;
+                text.split_once('\0').map(|(path, _)| path).filter(|p| p.starts_with('/')).map(PathBuf::from)
+            }))
+        })
+    }
+}
+
 /// Settings.
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -158,6 +185,8 @@ pub struct Options {
     pub downloads: Option<PathBuf>,
     /// Asks the user for files that a form is to send.
     pub chooser: Option<Chooser>,
+    /// Asks him where to save a file with his passwords. Without it none is written.
+    pub saver: Option<Saver>,
     /// The clipboard, for pictures and for pages that may read it.
     pub pasteboard: Option<clipboard::Pasteboard>,
     /// Shows notifications of pages that the user has allowed that; without it none may.
@@ -207,6 +236,7 @@ impl Default for Options {
             profile: None,
             downloads: None,
             chooser: None,
+            saver: None,
             pasteboard: None,
             notifier: None,
             languages: Vec::new(),
@@ -249,6 +279,8 @@ struct Live {
     popup: Option<Popup>,
     /// The keyboard is in this field of a login form.
     login: Option<LoginField>,
+    /// It is in one for a new password.
+    new_password: Option<Box<NewPassword>>,
     /// The script waits for an answer to this.
     dialog: Option<Box<dialogs::Asked>>,
     /// The entry of the list that Enter chooses, and the first one in sight.
@@ -363,6 +395,8 @@ struct Tab {
     wish: Option<permissions::Question>,
     /// Whether to save the password that was sent here.
     question: Option<passwords::Question>,
+    /// The password that was made for its page and is not sent yet.
+    made: Option<passwords::Made>,
 }
 
 impl Tab {
@@ -907,6 +941,7 @@ impl Drop for Browser {
 }
 
 mod user;
+mod vault;
 
 /// So much of an address is shown. A page can give itself one of megabytes.
 const MOST_SHOWN: usize = 2000;
@@ -926,7 +961,7 @@ impl Browser {
     pub fn new(mut options: Options, size: (u32, u32), scale: f32, waker: Waker) -> Browser {
         let profile = options.profile.clone().unwrap_or_else(Profile::ephemeral);
         let cookies = profile.cookie_jar();
-        let store = Store { can_copy: options.authenticator.is_some(), ..Store::load(&profile) };
+        let store = Store::load(&profile);
         if let Some(search) = store.settings.search.as_ref().filter(|_| !options.search_given) {
             options.search_url.clone_from(search);
         }
@@ -1838,6 +1873,9 @@ impl Browser {
 
     /// Opens the search in the page, or goes back to its field.
     fn start_find(&mut self) {
+        if self.search_vault() {
+            return;
+        }
         let Some(page) = self.shown().map(|s| s.page.id) else { return };
         if self.focused {
             self.focused = false;
@@ -2422,6 +2460,7 @@ impl Browser {
                 self.show_update(active);
             }
             Update::LoginField(field) => live.login = field,
+            Update::NewPassword(field) => live.new_password = field,
             Update::Access(tree) => {
                 if let Some(page) = t.shown.as_ref().filter(|_| !from_loading).map(|s| s.page.id) {
                     self.heed_tree(page, tree);
@@ -2934,6 +2973,9 @@ impl Browser {
             }
             return;
         }
+        if self.on_suggestion().is_none() && self.point_at_vault() {
+            return self.leave_page();
+        }
         if self.point_at_bars(Instant::now()) {
             return;
         }
@@ -3183,6 +3225,7 @@ impl Browser {
                 self.toolbar_dirty = true;
             }
             Some(Zone::UrlBar) => self.focus_address(),
+            None if self.press_vault(now) => {}
             // As on every Mac. Elsewhere Control opens links in new tabs.
             None if y >= ui::HEIGHT && mods.ctrl && cfg!(target_os = "macos") => {
                 self.menu.by_control = true;
@@ -3248,7 +3291,7 @@ impl Browser {
 
     fn wheel(&mut self, delta: (f32, f32), notched: bool, now: Instant) {
         self.input_at.get_or_insert(now);
-        if self.asked().is_some() || self.has_menu() {
+        if self.asked().is_some() || self.has_menu() || self.scroll_vault(delta.1) {
             return;
         }
         if self.shown().is_some_and(|s| s.live.popup.is_some()) {
@@ -3401,7 +3444,7 @@ impl Browser {
             self.edit_key(key, mods, now);
         } else if self.asked().is_some() {
             self.dialog_key(key, mods, again);
-        } else {
+        } else if !self.vault_key(key, mods, again, now) {
             self.page_key(key, mods, now);
         }
         true
@@ -3457,7 +3500,7 @@ impl Browser {
 
     /// Whether typed text goes into a field, so that an input method is of use.
     pub fn takes_text(&self) -> bool {
-        self.in_field() || self.asked().is_some_and(|a| a.takes_text()) || self.shown().is_some_and(|s| s.live.listens.editing)
+        self.in_field() || self.vault_takes_text() || self.asked().is_some_and(|a| a.takes_text()) || self.shown().is_some_and(|s| s.live.listens.editing)
     }
 
     /// Where the caret is in the window (CSS px), for the list of an input
@@ -3497,6 +3540,9 @@ impl Browser {
             if done {
                 self.dialog_text(text);
             }
+            return;
+        }
+        if self.vault_text(text, done) {
             return;
         }
         // The end of it may come by itself, without any key.
@@ -3874,6 +3920,7 @@ impl Browser {
                 above.push(Above::new((px(r.x), px(r.y)), pixels, size.0));
             }
         }
+        above.extend(self.vault_picture());
         above.extend(self.offer_picture());
         above.extend(self.dialog_picture());
         above.extend(self.menu_picture());
@@ -3952,7 +3999,7 @@ impl Browser {
             && self.asked().is_none()
             && self.popup_rect().is_none()
             && !self.has_menu()
-            && !self.passwords.has_offer()
+            && !self.passwords.is_drawn()
             && !self.toolbar_dirty
             && gpu.has_toolbar()
             && !self.loading()

@@ -3,10 +3,11 @@
 
 use lean_ipc::access::MAX_WORD;
 use lean_ipc::act::{Act, Field, Key as WireKey, Tell, MAX_PASTE, MAX_TITLE, MAX_URL};
+use lean_ipc::fresh::NewField;
 use lean_ipc::frame_want::{FIRST, UNKNOWN};
 use lean_ipc::secret::{MAX_NAME, MAX_PASSWORD};
 use lean_shell::security::PermissionAsk;
-use lean_shell::session::{Command, Cursor, Key, Listens, Mods, MouseKind, Navigation, Update};
+use lean_shell::session::{Command, Cursor, Key, Listens, LoginField, Mods, MouseKind, Navigation, Update};
 
 /// The number by which the browser knows the document that leads somewhere.
 pub(crate) fn led_by(to: &Navigation) -> u32 {
@@ -90,6 +91,9 @@ pub fn act(command: &Command) -> Option<Act> {
         Command::Fill { field, name, password } if name.len() <= MAX_NAME && password.expose().len() <= MAX_PASSWORD => {
             Act::Fill { field: *field, name: name.clone(), password: password.clone() }
         }
+        Command::FillNew { field, password } if password.expose().len() <= MAX_PASSWORD => {
+            Act::FillNew { field: *field, password: password.clone() }
+        }
         Command::Access(on) => Act::Access(*on),
         Command::Touch(node, touch) => Act::Touch(*node, *touch),
         Command::Spell(on) => Act::Spell(*on),
@@ -136,6 +140,7 @@ pub fn command(act: Act) -> Command {
         Act::Travel { url, state } => Command::Travel { url, state },
         Act::Fragment(fragment) => Command::Fragment(fragment),
         Act::Fill { field, name, password } => Command::Fill { field, name, password },
+        Act::FillNew { field, password } => Command::FillNew { field, password },
         Act::Permission { number, answer } => Command::Permission { number, answer },
         Act::Access(on) => Command::Access(on),
         Act::Touch(node, touch) => Command::Touch(node, touch),
@@ -158,6 +163,10 @@ pub(crate) fn asked(what: u8, title: String, body: String) -> PermissionAsk {
 /// The bits of [`Tell::Listens`].
 pub fn listens(bits: u8) -> Listens {
     Listens { keys: bits & 1 != 0, wheel: bits & 2 != 0, blocking_wheel: bits & 4 != 0, editing: bits & 8 != 0, unload: bits & 16 != 0 }
+}
+
+fn field_out(f: &LoginField) -> Field {
+    Field { number: f.number, area: [f.rect.x, f.rect.y, f.rect.width, f.rect.height], fixed: f.fixed, led: f.led }
 }
 
 /// What the browser is told of an update; `None` for what a page in a process of
@@ -198,9 +207,10 @@ pub fn tell(update: Update) -> Option<Tell> {
         Update::Login(l) if l.name.len() <= MAX_NAME && l.password.expose().len() <= MAX_PASSWORD => {
             Tell::Login { name: l.name, password: l.password }
         }
-        Update::LoginField(field) => Tell::LoginField(field.map(|f| {
-            Field { number: f.number, area: [f.rect.x, f.rect.y, f.rect.width, f.rect.height], fixed: f.fixed, led: f.led }
-        })),
+        Update::LoginField(field) => Tell::LoginField(field.map(|f| field_out(&f))),
+        Update::NewPassword(new) => {
+            Tell::NewField(new.map(|n| Box::new(NewField { field: field_out(&n.field), sure: n.sure, rules: n.rules })))
+        }
         Update::Words(words) => Tell::Words(words.map(|w| *w)),
         // Files are not to be saved or sent from here.
         Update::Navigate { to, new_tab, replace } => {

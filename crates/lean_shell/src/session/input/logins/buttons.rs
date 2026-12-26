@@ -33,7 +33,7 @@ const YES: &[&str] = &[
 const YES_PARTS: &[&str] = &["\u{767b}\u{5f55}", "\u{767b}\u{9304}", "\u{767b}\u{5165}", "\u{63d0}\u{4ea4}", "\u{7ee7}\u{7eed}", "\u{7e7c}\u{7e8c}", "\u{30ed}\u{30b0}\u{30a4}\u{30f3}", "\u{b85c}\u{adf8}\u{c778}"];
 
 /// Lower case, and one space around every word.
-fn words(text: &str) -> String {
+pub(super) fn words(text: &str) -> String {
     let mut out = String::from(" ");
     for c in text.chars() {
         if c.is_alphanumeric() {
@@ -48,7 +48,7 @@ fn words(text: &str) -> String {
     out
 }
 
-fn says(words: &str, whole: &[&str], parts: &[&str]) -> bool {
+pub(super) fn says(words: &str, whole: &[&str], parts: &[&str]) -> bool {
     whole.iter().any(|w| words.contains(&format!(" {w} "))) || parts.iter().any(|p| words.contains(*p))
 }
 
@@ -61,7 +61,7 @@ pub(super) fn is_button(d: &Document, n: NodeId) -> bool {
 }
 
 /// What a button says to the user, else what the page calls it.
-fn label(d: &Document, button: NodeId) -> String {
+pub(super) fn label(d: &Document, button: NodeId) -> String {
     let mut out = String::new();
     let mut add = |text: &str| {
         out.extend(text.chars().take(MOST_TEXT));

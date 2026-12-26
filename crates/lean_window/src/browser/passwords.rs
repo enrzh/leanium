@@ -9,14 +9,16 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use lean_ipc::secret::Secret;
+use lean_ipc::secret::{Secret, Zeroizing};
 use lean_paint::Rect;
 use lean_shell::security::Origin;
 use lean_shell::session::{Command, Login};
 use lean_style::Url;
 
 use super::asks::{has_settled, Which, PATIENCE};
-use super::{menu, Above, Browser};
+use super::files::{self, Wanted};
+use super::{menu, vault, Above, Browser};
+use crate::generator;
 use crate::input::{Key, Mods};
 use crate::page::PageId;
 use crate::passwords::{allowed, Known};
@@ -93,6 +95,17 @@ struct Offer {
     led: bool,
 }
 
+/// What a page has got from the generator and has not sent yet.
+pub(super) struct Made {
+    page: PageId,
+    origin: String,
+    password: Secret,
+}
+
+/// The entry of the list that stands for a new password; the store never gives this number.
+const NEW: u64 = 0;
+const NEW_NAME: &str = "Use a new strong password";
+
 impl Offer {
     /// How many are in sight.
     fn seen(&self) -> usize {
@@ -132,15 +145,29 @@ pub(super) struct State {
     offer: Option<Offer>,
     /// The field for which the user does not want it, or has had it.
     done: Option<(PageId, u32)>,
-    /// The system is asking who the user is, for this login.
-    asking: Option<(u64, String, Arc<Mutex<Option<bool>>>)>,
-    /// This login was copied then.
-    copied: Option<(u64, String, Instant)>,
+    /// The system is asking who the user is, for this.
+    asking: Option<(Errand, Arc<Mutex<Option<bool>>>)>,
+    /// This was copied then.
+    copied: Option<(Secret, Instant)>,
+    /// `about:passwords`, while it is in front.
+    pub(super) vault: Option<Box<vault::Vault>>,
+    /// The user chooses a file.
+    pub(super) files: files::State,
+}
+
+/// What is done once the system knows who the user is: for the login with this number and
+/// origin.
+pub(super) enum Errand {
+    Copy(u64, String),
+    Show(u64, String),
+    /// All of them into a file.
+    Export,
 }
 
 impl State {
-    pub(super) fn has_offer(&self) -> bool {
-        self.offer.is_some()
+    /// Whether something of this is drawn above the page.
+    pub(super) fn is_drawn(&self) -> bool {
+        self.offer.is_some() || self.vault.is_some()
     }
 }
 
@@ -159,6 +186,18 @@ impl Browser {
             store.passwords.compare(self.shared.client.profile(), &login.origin, &login.name, &login.password)
         };
         let Login { origin, name, password } = login;
+        if let Some(t) = self.tabs.get_mut(index) {
+            // One of the generator the user has agreed to already.
+            let is_made = t.made.take_if(|m| m.origin == origin && m.password == password).is_some();
+            if is_made && known == Known::New {
+                t.question = None;
+                self.toolbar_dirty = true;
+                let saved = self.store().passwords.save(self.shared.client.profile(), &origin, &name, &password);
+                if saved {
+                    return self.tell("New password saved".into());
+                }
+            }
+        }
         let (name, update) = match known {
             Known::Same => (name, None),
             Known::Changed(name) => (name, Some(true)),
@@ -243,7 +282,7 @@ impl Browser {
     /// When the next question has waited long enough, or a password is to leave the clipboard.
     pub(super) fn passwords_at(&self) -> Option<Instant> {
         let questions = self.tabs.iter().filter_map(|t| t.question.as_ref()).map(|q| q.until);
-        questions.chain(self.passwords.copied.as_ref().map(|c| c.2 + COPIED)).min()
+        questions.chain(self.passwords.copied.as_ref().map(|c| c.1 + COPIED)).chain(self.vault_at()).min()
     }
 
     /// Brings the question and the list up to date with the pages.
@@ -253,11 +292,21 @@ impl Browser {
             // A login often leads from one host of a site to another. On another site it ends:
             // there what it says could be taken for something of the page.
             let at = t.shown.as_ref().map_or("", |s| &s.info.url);
+            // The page is gone and nobody has seen it sent a form: it may have done so in its own
+            // way, and then only the user can say what is to become of the password.
+            let page = t.shown.as_ref().map(|s| s.page.id);
+            if let Some(m) = t.made.take_if(|m| page != Some(m.page)).filter(|_| t.question.is_none()) {
+                let until = now + PATIENCE;
+                t.question = Some(Question { origin: m.origin, name: String::new(), password: m.password, update: false, replaces: None, until, since: None });
+                gone = true;
+            }
             gone |= t.question.take_if(|q| now >= q.until || !is_on_site(at, &q.origin)).is_some();
         }
         self.toolbar_dirty |= gone;
         self.tend_offer(now);
         self.tend_copy(now);
+        self.tend_vault(now);
+        self.tend_files();
     }
 
     // ----- the list at a field -----
@@ -285,7 +334,7 @@ impl Browser {
             && !self.has_menu()
             && !self.listing;
         let s = self.shown().filter(|s| free && s.used && s.live.popup.is_none())?;
-        let f = s.live.login.as_ref()?;
+        let f = s.live.new_password.as_ref().map(|n| &n.field).or(s.live.login.as_ref())?;
         let (dx, dy) = if f.fixed { (0.0, 0.0) } else { s.scroll.offset() };
         let by = self.enlarged();
         let r = Rect::new((f.rect.x - dx) * by, (f.rect.y - dy) * by + ui::HEIGHT, f.rect.width * by, f.rect.height * by);
@@ -313,8 +362,12 @@ impl Browser {
             if !allowed(&origin) {
                 return;
             }
-            let rows: Vec<(u64, String)> = self.store().passwords.of(&origin).map(|e| (e.id, e.name.clone())).collect();
+            let rows = self.offered(&origin);
             if rows.is_empty() {
+                // Not to try again each time to make one that this field does not take.
+                if self.shown().is_some_and(|s| s.live.new_password.is_some()) {
+                    self.passwords.done = Some((page, field));
+                }
                 return;
             }
             let place = self.offer_rect(at, rows.len().min(ROWS));
@@ -332,6 +385,33 @@ impl Browser {
             (o.led, o.since, o.marked) = (led, now, None);
             self.dirty = true;
         }
+    }
+
+    /// What the list for the field in front has. A new password is only offered where it would
+    /// be saved, and if one can be made that the field takes.
+    fn offered(&self, origin: &str) -> Vec<(u64, String)> {
+        let new = self.shown().and_then(|s| s.live.new_password.as_deref());
+        let store = self.store();
+        let mut rows: Vec<(u64, String)> = match new {
+            Some(n) if n.sure => Vec::new(),
+            _ => store.passwords.of(origin).map(|e| (e.id, e.name.clone())).collect(),
+        };
+        if new.is_some_and(|n| store.passwords.asks(origin) && generator::password(&n.rules).is_some()) {
+            rows.push((NEW, NEW_NAME.into()));
+        }
+        rows
+    }
+
+    /// The user wants a new password in this field. It is made now, and kept until the form is
+    /// sent.
+    fn release_new(&mut self, field: u32, origin: String) -> bool {
+        let rules = self.shown().and_then(|s| s.live.new_password.as_deref()).map(|n| n.rules.clone());
+        let Some(password) = rules.and_then(|r| generator::password(&r)) else { return false };
+        let Some(t) = self.tabs.get_mut(self.active) else { return false };
+        let Some(s) = &t.shown else { return false };
+        t.made = Some(Made { page: s.page.id, origin, password: password.clone() });
+        s.page.send(Command::FillNew { field, password });
+        true
     }
 
     /// What is under the pointer: something of the list, and which entry.
@@ -419,6 +499,9 @@ impl Browser {
         let chosen = self.passwords.offer.as_ref().filter(|_| same).and_then(|o| Some((o.rows.get(row)?.0, o.field, o.origin.clone())));
         self.end_offer();
         let Some((id, field, origin)) = chosen.filter(|c| allowed(&c.2)) else { return false };
+        if id == NEW {
+            return self.release_new(field, origin);
+        }
         let found = self.store().passwords.open(self.shared.client.profile(), id, &origin);
         match (found, self.shown()) {
             (Some((name, password)), Some(s)) => {
@@ -432,7 +515,7 @@ impl Browser {
     /// The list, to be drawn above the page.
     pub(super) fn offer_picture(&self) -> Option<Above> {
         let o = self.passwords.offer.as_ref()?;
-        let head = "Passwords for ";
+        let head = if o.rows.iter().all(|r| r.0 == NEW) { "New password for " } else { "Passwords for " };
         let room = o.place.width - 14.0 - self.toolbar.width_of(head);
         let mut rows = vec![(format!("{head}{}", self.toolbar.end_of(&o.origin, room)), false)];
         rows.extend(o.rows.iter().skip(o.top).take(ROWS).map(|r| {
@@ -468,37 +551,32 @@ impl Browser {
         done
     }
 
-    /// What the list in `about:settings` can do. Returns whether it was something of that.
+    /// What `about:settings` can do. Returns whether it was something of that.
     pub(super) fn change_passwords(&mut self, key: &str, value: &str) -> bool {
-        let id = value.parse::<u64>().ok();
-        let done = match (key, id) {
-            ("delete-password", Some(id)) => self.store().passwords.remove(self.shared.client.profile(), id),
-            ("ask-again", _) => self.store().passwords.ask_again(self.shared.client.profile(), value),
-            ("clear-passwords", _) if value == "yes" => self.clear_passwords(),
-            ("copy-password", Some(id)) => {
-                self.copy_password(id);
-                return true;
-            }
-            _ => return false,
-        };
-        self.close_offer();
+        if key != "clear-passwords" || value != "yes" {
+            return false;
+        }
+        let done = self.clear_passwords();
         self.tell(if done { "Deleted".into() } else { "This could not be deleted".into() });
         true
     }
 
-    /// Asks the system who the user is, which takes as long as it takes.
-    fn copy_password(&mut self, id: u64) {
+    /// Asks the system who the user is, which takes as long as it takes, and then does that.
+    pub(super) fn unlock(&mut self, errand: Errand) {
         let Some(ask) = self.options.authenticator.clone() else { return };
-        if self.passwords.asking.as_ref().is_some_and(|a| Arc::strong_count(&a.2) > 1) {
+        if self.passwords.asking.as_ref().is_some_and(|a| Arc::strong_count(&a.1) > 1) {
             return;
         }
-        let origin = self.store().passwords.all().iter().find(|e| e.id == id).map(|e| e.origin.clone());
-        let Some(origin) = origin else { return };
+        let why = match &errand {
+            Errand::Copy(_, origin) => format!("copy the password for {origin}"),
+            Errand::Show(_, origin) => format!("show the password for {origin}"),
+            Errand::Export => "export all saved passwords".into(),
+        };
         let answer = Arc::new(Mutex::new(None));
-        self.passwords.asking = Some((id, origin.clone(), answer.clone()));
+        self.passwords.asking = Some((errand, answer.clone()));
         let waker = self.waker.clone();
         let _ = std::thread::Builder::new().name("authenticate".into()).spawn(move || {
-            let yes = (ask.0)(&format!("copy the password for {origin}"));
+            let yes = (ask.0)(&why);
             *answer.lock().unwrap_or_else(PoisonError::into_inner) = Some(yes);
             drop(answer);
             waker();
@@ -506,28 +584,45 @@ impl Browser {
     }
 
     fn tend_copy(&mut self, now: Instant) {
-        let answer = self.passwords.asking.as_ref().and_then(|a| a.2.lock().unwrap_or_else(PoisonError::into_inner).take());
-        if let Some((id, origin, yes)) = answer.and_then(|yes| self.passwords.asking.take().map(|a| (a.0, a.1, yes))) {
-            let found = if yes { self.store().passwords.open(self.shared.client.profile(), id, &origin) } else { None };
-            let put = |p: &Secret| self.options.pasteboard.as_ref().is_some_and(|b| (b.put_secret)(p.expose()));
-            let copied = found.is_some_and(|(_, p)| put(&p));
-            if copied {
-                self.passwords.copied = Some((id, origin, now));
-            }
-            self.tell(if copied { "Password copied for a minute".into() } else { "Not copied".into() });
+        let answer = self.passwords.asking.as_ref().and_then(|a| a.1.lock().unwrap_or_else(PoisonError::into_inner).take());
+        if let Some((errand, yes)) = answer.and_then(|yes| self.passwords.asking.take().map(|a| (a.0, yes))) {
+            self.run(errand, yes, now);
         }
-        if self.passwords.copied.as_ref().is_some_and(|c| now >= c.2 + COPIED) {
+        if self.passwords.copied.as_ref().is_some_and(|c| now >= c.1 + COPIED) {
             self.take_back_copy();
+        }
+    }
+
+    /// The system has answered whether it was the user.
+    fn run(&mut self, errand: Errand, yes: bool, now: Instant) {
+        let open = |id: u64, origin: &str| {
+            let found = if yes { self.store().passwords.open(self.shared.client.profile(), id, origin) } else { None };
+            found.map(|(_, password)| password)
+        };
+        match errand {
+            Errand::Copy(id, origin) => {
+                let put = |p: &Secret| self.options.pasteboard.as_ref().is_some_and(|b| (b.put_secret)(p.expose()));
+                let copied = open(id, &origin).filter(put);
+                self.tell(if copied.is_some() { "Password copied for a minute".into() } else { "Not copied".into() });
+                if let Some(password) = copied {
+                    self.passwords.copied = Some((password, now));
+                }
+            }
+            Errand::Show(id, origin) => match open(id, &origin) {
+                Some(password) => self.show_password(id, password, now),
+                None => self.tell("Not shown".into()),
+            },
+            Errand::Export if yes => self.choose_file(Wanted::Export),
+            Errand::Export => self.tell("Not exported".into()),
         }
     }
 
     /// Takes a copied password off the clipboard, unless something else was copied since. Also
     /// when the browser ends, as nobody would do it later.
     pub(super) fn take_back_copy(&mut self) {
-        let Some((id, origin, _)) = self.passwords.copied.take() else { return };
+        let Some((password, _)) = self.passwords.copied.take() else { return };
         let Some(board) = &self.options.pasteboard else { return };
-        let found = self.store().passwords.open(self.shared.client.profile(), id, &origin);
-        if found.is_some_and(|(_, p)| Secret::new(&(board.text)()) == p) {
+        if *Zeroizing::new((board.text)()) == password.expose() {
             (board.put_secret)("");
         }
     }
@@ -579,14 +674,16 @@ mod tests {
             };
             let mut b = Browser::new(options, (300, 200), 1.0, Arc::new(|| {}));
             assert!(b.store().passwords.save(b.shared.client.profile(), "https://a.test", "me", &Secret::new("made up")));
-            let id = b.store().passwords.all()[0].id.to_string();
-            assert!(b.change_passwords("copy-password", &id));
+            let id = b.store().passwords.all()[0].id;
+            b.unlock(Errand::Copy(id, "https://a.test".into()));
             let start = Instant::now();
             while *board.lock().unwrap() == "before" {
                 assert!(start.elapsed() < Duration::from_secs(20));
                 std::thread::sleep(Duration::from_millis(2));
                 b.tend_copy(start);
             }
+            // It is taken back even if the login is not there any more.
+            assert!(!late || b.store().passwords.remove(b.shared.client.profile(), id));
             assert_eq!(*board.lock().unwrap(), "made up");
             if let Some(other) = other {
                 *board.lock().unwrap() = other.to_owned();

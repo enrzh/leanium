@@ -9,6 +9,8 @@ use lean_ipc::secret::{Secret, MAX_NAME, MAX_PASSWORD};
 use lean_net::Profile;
 use lean_style::Url;
 
+use crate::transfer::Login;
+
 const HEAD: &str = "leanium-passwords 1";
 /// Their name in the profile, see [`Profile::remove_secrets`].
 pub const FILE: &str = "passwords";
@@ -65,6 +67,8 @@ pub(crate) struct Passwords {
     /// The file is there and cannot be read. It is left alone until the user deletes it.
     broken: bool,
     last: u64,
+    /// Another one after each change.
+    version: u64,
 }
 
 fn about(origin: &str, name: &str) -> String {
@@ -109,12 +113,22 @@ impl Passwords {
         self.broken
     }
 
+    /// Another number after each change.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
     pub fn all(&self) -> &[Entry] {
         &self.all
     }
 
     pub fn never(&self) -> &[String] {
         &self.never
+    }
+
+    /// So many more can be saved.
+    pub fn room(&self) -> usize {
+        MAX_ENTRIES.saturating_sub(self.all.len())
     }
 
     /// The logins of exactly this origin, the latest first.
@@ -185,6 +199,54 @@ impl Passwords {
         })
     }
 
+    /// Saves a login that the user has written down himself, in place of the one with this
+    /// number if there is one. It never takes the place of any other: false, as in
+    /// [`save`](Self::save).
+    pub fn replace(&mut self, profile: &Profile, id: Option<u64>, origin: &str, name: &str, password: &Secret) -> bool {
+        let fits = name.len() <= MAX_NAME && (1..=MAX_PASSWORD).contains(&password.expose().len());
+        if !fits || !allowed(origin) || self.at(origin, name).is_some_and(|other| Some(other) != id) {
+            return false;
+        }
+        let Some(sealed) = profile.seal_secret(&about(origin, name), password.expose().as_bytes()) else { return false };
+        self.change(profile, |p| {
+            let before = p.all.len();
+            p.all.retain(|e| Some(e.id) != id);
+            let found = id.is_none() || p.all.len() < before;
+            let room = found && p.all.len() < MAX_ENTRIES;
+            if room {
+                p.put(origin.to_owned(), name.to_owned(), sealed);
+            }
+            room
+        })
+    }
+
+    /// Saves many at once. One that is there already only gets another password if
+    /// `replaces`. Returns how many are saved now, and how many had no room; `None` if
+    /// nothing was written.
+    pub fn save_all(&mut self, profile: &Profile, logins: &[Login], replaces: bool) -> Option<(usize, usize)> {
+        let (mut saved, mut left) = (0, 0);
+        let done = self.change(profile, |p| {
+            for l in logins {
+                let fits = l.name.len() <= MAX_NAME && (1..=MAX_PASSWORD).contains(&l.password.expose().len());
+                let old = p.at(&l.origin, &l.name);
+                if !fits || !allowed(&l.origin) || old.is_some() && !replaces {
+                    continue;
+                }
+                if old.is_none() && p.all.len() >= MAX_ENTRIES {
+                    left += 1;
+                    continue;
+                }
+                // Without this one the others are not saved either.
+                let Some(sealed) = profile.seal_secret(&about(&l.origin, &l.name), l.password.expose().as_bytes()) else { return false };
+                p.all.retain(|e| Some(e.id) != old);
+                p.put(l.origin.clone(), l.name.clone(), sealed);
+                saved += 1;
+            }
+            true
+        });
+        done.then_some((saved, left))
+    }
+
     /// The user does not want to be asked about a site any more.
     pub fn never_ask(&mut self, profile: &Profile, origin: &str) -> bool {
         allowed(origin)
@@ -222,6 +284,7 @@ impl Passwords {
             self.all.clear();
             self.never.clear();
             self.broken = false;
+            self.version += 1;
         }
         done
     }
@@ -233,6 +296,7 @@ impl Passwords {
         }
         let before = (self.all.clone(), self.never.clone());
         if f(self) && profile.write_secrets(FILE, &self.to_bytes()).is_ok() {
+            self.version += 1;
             return true;
         }
         (self.all, self.never) = before;
@@ -393,5 +457,26 @@ mod tests {
         let mut p = Passwords::load(&profile);
         assert!(!p.is_usable() && !p.asks("https://a.test"));
         assert!(!p.save(&profile, "https://a.test", "me", &Secret::new("made up")));
+    }
+
+    #[test]
+    fn what_the_user_writes_replaces_only_what_he_means() {
+        let dir = folder("replace");
+        let profile = open(&dir);
+        let mut p = Passwords::load(&profile);
+        let (at, one, two) = ("https://a.test", Secret::new("made up 1"), Secret::new("made up 2"));
+        assert!(p.replace(&profile, None, at, "me", &one) && p.replace(&profile, None, at, "you", &two));
+        let before = p.version();
+        assert!(!p.replace(&profile, None, at, "me", &two), "there is one");
+        let (me, you) = (p.at(at, "me").unwrap(), p.at(at, "you").unwrap());
+        assert!(!p.replace(&profile, Some(me), at, "you", &one), "that is another one");
+        assert!(!p.replace(&profile, Some(999), at, "new", &one), "it is gone");
+        assert!(!p.replace(&profile, Some(me), "http://a.test", "me", &one) && !p.replace(&profile, Some(me), at, "me", &Secret::new("")));
+        assert!(p.version() == before && p.all().len() == 2);
+        assert!(p.replace(&profile, Some(me), "https://b.test", "me", &two) && p.version() != before);
+        assert!(p.at(at, "me").is_none() && p.at(at, "you") == Some(you));
+        let id = p.at("https://b.test", "me").unwrap();
+        assert!(p.open(&profile, id, "https://b.test").is_some_and(|(_, s)| s == two));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

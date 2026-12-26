@@ -8,6 +8,7 @@
 
 use crate::access::{Touch, Words, MAX_WORD};
 use crate::favor::{area_in, area_out, Area};
+use crate::fresh::NewField;
 use crate::secret::{Secret, MAX_NAME, MAX_PASSWORD};
 use crate::wire::{Fault, Reader, Writer};
 
@@ -74,6 +75,9 @@ pub enum Act {
     /// The user has released this name and password for the field with this number,
     /// see [`Tell::LoginField`].
     Fill { field: u32, name: String, password: Secret },
+    /// He has agreed to this new password for the field with this number, see
+    /// [`Tell::NewField`].
+    FillNew { field: u32, password: Secret },
     /// Someone reads the accessibility tree, or not any more, see [`crate::access`].
     Access(bool),
     /// He does this with the node of this number.
@@ -154,6 +158,8 @@ pub enum Tell {
     Login { name: String, password: Secret },
     /// The user is in a field of a login form, or not any more. The number names it.
     LoginField(Option<Field>),
+    /// The same for a field for a new password. Both come from one row of numbers.
+    NewField(Option<Box<NewField>>),
     /// The words of the field that the user has just edited, or that they are others now.
     Words(Option<Words>),
 }
@@ -278,6 +284,11 @@ impl Act {
                 to.text(name);
                 to.text(password.expose());
             }
+            Act::FillNew { field, password } => {
+                to.u8(60);
+                to.u32(*field);
+                to.text(password.expose());
+            }
             Act::Access(on) => {
                 to.u8(40);
                 to.bool(*on);
@@ -335,6 +346,7 @@ impl Act {
             13 => Act::Fragment(text(from, MAX_URL)?),
             15 => Act::Permission { number: from.u32()?, answer: from.option(|from| text(from, MAX_PASTE))? },
             14 => Act::Fill { field: from.u32()?, name: text(from, MAX_NAME)?, password: secret(from)? },
+            60 => Act::FillNew { field: from.u32()?, password: secret(from)? },
             40 => Act::Access(from.bool()?),
             41 => Act::Touch(from.u32()?, Touch::read(from)?),
             42 => Act::Spell(from.bool()?),
@@ -455,6 +467,10 @@ impl Tell {
                     to.bool(f.led);
                 });
             }
+            Tell::NewField(field) => {
+                to.u8(60);
+                to.option(field.as_deref(), |to, f| f.write(to));
+            }
             Tell::Words(words) => {
                 to.u8(40);
                 to.option(words.as_ref(), |to, w| w.write(to));
@@ -514,6 +530,7 @@ impl Tell {
             }
             15 => Tell::Login { name: text(from, MAX_NAME)?, password: secret(from)? },
             16 => Tell::LoginField(from.option(|from| Ok(Field { number: from.u32()?, area: area_in(from)?, fixed: from.bool()?, led: from.bool()? }))?),
+            60 => Tell::NewField(from.option(|from| NewField::read(from).map(Box::new))?),
             40 => Tell::Words(from.option(Words::read)?),
             _ => return Err(Fault::Value("what a page tells")),
         })

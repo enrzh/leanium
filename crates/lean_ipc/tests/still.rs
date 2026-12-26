@@ -4,6 +4,7 @@ use lean_ipc::access::{Node, Role, Touch, Tree, Words};
 use lean_ipc::act::{Act, Field, Key, Tell, MAX_PASTE};
 use lean_ipc::devices::{asked, question, DecoderAct, DecoderNews, Refusal, SpeakerAct, SpeakerNews};
 use lean_ipc::favor::{Ask, Deed, Favor, List, Marks, Picked, PlayerMark, Post, Question, Reply, Saved, ScrollMark};
+use lean_ipc::fresh::{FieldRules, NewField};
 use lean_ipc::frame_want::{Framed, Lets, Shown, MAX_LET, MAX_LET_ORIGIN, MAX_SANDBOXES, UNKNOWN};
 use lean_ipc::icon::{self, Icon};
 use lean_ipc::media;
@@ -488,6 +489,13 @@ fn passwords_arrive_and_are_never_printed() {
     there_and_back(Up::Tell(Tell::LoginField(Some(Field { number: 1, area: [1.0, 2.0, 3.0, 4.0], fixed: true, led: false }))));
     there_and_back(Up::Tell(Tell::LoginField(Some(Field { number: 2, area: [0.0; 4], fixed: false, led: true }))));
     there_and_back(Up::Tell(Tell::LoginField(None)));
+    let new = Down::Act(Act::FillNew { field: 8, password: Secret::new("made up") });
+    assert!(new.is_secret() && !format!("{new:?}").contains("made up"));
+    there_and_back(new);
+    let field = Field { number: 3, area: [0.0; 4], fixed: false, led: true };
+    let rules = FieldRules { least: Some(8), most: None, rules: "required: digit".into(), pattern: ".{8,}".into() };
+    there_and_back(Up::Tell(Tell::NewField(Some(Box::new(NewField { field, sure: true, rules })))));
+    there_and_back(Up::Tell(Tell::NewField(None)));
     // The next message in the same buffer is still read.
     let mut both = frame::encode(1, &fill, 0).expect("fits").0;
     both.extend(frame::encode(2, &Down::Act(Act::Fragment("x".into())), 0).expect("fits").0);

@@ -47,6 +47,7 @@ pub mod devices;
 pub mod far_frame;
 pub mod favor;
 pub mod frame;
+pub mod fresh;
 pub mod frame_want;
 pub mod helper;
 pub mod icon;
