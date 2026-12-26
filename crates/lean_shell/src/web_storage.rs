@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use lean_js::{DatabaseStore, HostArg, JsValue, StoreChange};
 
 use crate::far::keep::FarAreas;
+use crate::far::{Share, Taken};
 use crate::script_host::Bell;
 
 /// Bytes an area holds. Script has a lower limit, but a page with several
@@ -28,6 +29,8 @@ const MAX_BYTES: usize = 16 << 20;
 /// Changes that wait for a page. If there are more, as while it is frozen, it
 /// reads the area again.
 const MAX_WAITING: usize = 500;
+/// What each of them counts on top, where that is limited for all ears together.
+const EACH: usize = 128;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -36,10 +39,13 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// A change that another page has made to the area with this number: 0 for
 /// `localStorage`. The text is the last argument of `web_storage.js`; without
 /// one, there were too many.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) struct News {
     pub index: usize,
-    pub change: Option<String>,
+    /// The same for all who hear of it.
+    pub change: Option<Arc<str>>,
+    /// Its place among all that wait, until this is dropped.
+    _room: Option<Taken>,
 }
 
 /// Where a document hears of changes.
@@ -49,22 +55,32 @@ pub(crate) struct Ear {
     bell: Bell,
     /// The engine it is in. Documents that share one tell each other.
     engine: usize,
+    /// For the ears of a page process: bytes that may wait for all of them.
+    room: Option<Share>,
 }
 
 impl Ear {
     /// Without `change`, there were too many.
-    pub fn tell(&self, index: usize, change: Option<&str>) {
+    pub fn tell(&self, index: usize, change: Option<&Arc<str>>) {
         {
             let news = &mut *lock(&self.news);
             if news.iter().any(|n| n.index == index && n.change.is_none()) {
                 return;
             }
-            let waiting: usize = news.iter().filter_map(|n| n.change.as_ref()).map(String::len).sum();
-            match change.filter(|c| news.len() < MAX_WAITING && waiting + c.len() <= 2 * MAX_BYTES) {
-                Some(change) => news.push(News { index, change: Some(change.to_owned()) }),
+            let waiting: usize = news.iter().filter_map(|n| n.change.as_ref()).map(|c| c.len()).sum();
+            let fits = change.filter(|c| news.len() < MAX_WAITING && waiting + c.len() <= 2 * MAX_BYTES);
+            let next = fits.and_then(|change| {
+                let room = match &self.room {
+                    Some(room) => Some(room.take(change.len() + EACH)?),
+                    None => None,
+                };
+                Some(News { index, change: Some(change.clone()), _room: room })
+            });
+            match next {
+                Some(next) => news.push(next),
                 None => {
                     news.retain(|n| n.index != index);
-                    news.push(News { index, change: None });
+                    news.push(News { index, change: None, _room: None });
                 }
             }
         }
@@ -188,7 +204,8 @@ impl Area {
         inner.bytes = Some(left);
         let old = old.and_then(|v| String::from_utf8(v).ok());
         let text = |t: Option<&str>| t.unwrap_or("null").to_owned();
-        let change = format!("[{},{},{},{url}]", text(key), text(old.as_deref()), text(value));
+        // Made once, however many hear of it.
+        let change: Arc<str> = format!("[{},{},{},{url}]", text(key), text(old.as_deref()), text(value)).into();
         inner.ears.retain(|(index, ear)| {
             let Some(ear) = ear.upgrade() else { return false };
             if ear.engine != from.engine {
@@ -200,6 +217,8 @@ impl Area {
 
     fn listen(&self, index: usize, ear: &Arc<Ear>) {
         let ears = &mut lock(&self.0).ears;
+        // Nothing else drops those that are gone while nobody changes anything.
+        ears.retain(|(_, e)| e.strong_count() > 0);
         if !ears.iter().any(|(_, e)| std::ptr::eq(e.as_ptr(), Arc::as_ptr(ear))) {
             ears.push((index, Arc::downgrade(ear)));
         }
@@ -245,7 +264,17 @@ pub(crate) struct Whose {
 impl WebStorage {
     /// `engine` tells the engines of a process apart.
     pub fn new(engine: usize, bell: Bell, tab: TabStorage) -> WebStorage {
-        let ear = Arc::new(Ear { news: Mutex::default(), bell, engine });
+        WebStorage::make(engine, bell, tab, None)
+    }
+
+    /// For the browser: that of a document in a page process. `room` is what may wait for
+    /// all documents of the process. What finds none there is lost, as if there were too many.
+    pub fn of_process(engine: usize, bell: Bell, tab: TabStorage, room: Share) -> WebStorage {
+        WebStorage::make(engine, bell, tab, Some(room))
+    }
+
+    fn make(engine: usize, bell: Bell, tab: TabStorage, room: Option<Share>) -> WebStorage {
+        let ear = Arc::new(Ear { news: Mutex::default(), bell, engine, room });
         WebStorage { ear, far: None, areas: [None, None], tab }
     }
 
@@ -356,5 +385,42 @@ impl WebStorage {
     /// What others have changed.
     pub fn news(&self) -> Vec<News> {
         self.ear.take()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ear(engine: usize, room: Option<&Share>) -> Arc<Ear> {
+        Arc::new(Ear { news: Mutex::default(), bell: Bell::default(), engine, room: room.cloned() })
+    }
+
+    #[test]
+    fn a_change_is_one_text_for_all_and_has_a_limit_for_all() {
+        let area = Area::new(None);
+        let room = Share::new(10_000);
+        let (from, ears) = (ear(0, None), [1, 2, 3].map(|engine| ear(engine, Some(&room))));
+        ears.iter().for_each(|e| area.listen(0, e));
+        area.change(&from, Some("\"k\""), Some(&format!("\"{}\"", "v".repeat(1000))), "\"u\"");
+        assert!(room.held() > 3000);
+        let news = ears.each_ref().map(|e| e.take().remove(0));
+        let texts = news.each_ref().map(|n| n.change.clone().unwrap());
+        assert!(Arc::ptr_eq(&texts[0], &texts[1]) && Arc::ptr_eq(&texts[0], &texts[2]));
+        // It counts until it is passed on.
+        assert!(room.held() > 3000);
+        drop(news);
+        assert_eq!(room.held(), 0);
+        // There is room for one of these, and the others have to look again.
+        area.change(&from, Some("\"k\""), Some(&format!("\"{}\"", "v".repeat(5000))), "\"u\"");
+        assert_eq!(ears.each_ref().map(|e| e.take().remove(0).change.is_some()), [true, false, false]);
+        assert_eq!(room.held(), 0);
+    }
+
+    #[test]
+    fn those_who_are_gone_are_forgotten() {
+        let area = Area::new(None);
+        (0..100).for_each(|engine| area.listen(0, &ear(engine, None)));
+        assert!(lock(&area.0).ears.len() <= 1);
     }
 }

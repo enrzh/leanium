@@ -171,6 +171,52 @@ fn other_tabs_hear_of_a_change_and_the_same_engine_does_not() {
     assert!(first.recv_timeout(Duration::from_millis(100)).is_err());
 }
 
+/// A process that does not read its news costs no more for having many documents, and each
+/// of them hears at least that something has changed.
+#[test]
+fn news_for_many_documents_have_a_limit() {
+    const EARS: u64 = 100;
+    let client = client();
+    let (mut one, _said) = keeper(judge(&client, "https://a.test/", &[]), &TabStorage::default());
+    let gate = Arc::new(Mutex::new(()));
+    let (to, said) = mpsc::channel();
+    let (to, theirs) = (Mutex::new(to), gate.clone());
+    let tell = move |about, message| {
+        drop(lock(&theirs));
+        lock(&to).send((about, message)).is_ok()
+    };
+    let documents = Arc::new(Documents::new(judge(&client, "https://a.test/", &[])));
+    let mut two = Keeper::new(documents, TabStorage::default(), tell);
+    (1..=EARS).for_each(|ear| open(&mut two, ear, 0));
+    // Those that go leave nothing.
+    for ear in 1000..3000 {
+        open(&mut two, ear, 0);
+        two.take(0, Keep::Shut(ear)).unwrap();
+    }
+    let ears = |keeper: &Keeper| lock(&keeper.bells.as_ref().unwrap().0.state).ears.len();
+    assert_eq!(ears(&two), EARS as usize);
+    open(&mut one, 1, 0);
+    let shut = lock(&gate);
+    write(&mut one, 1, 0, Some("\"k\""), Some(&format!("\"{}\"", "v".repeat(2 << 20))));
+    assert!(two.room.held() <= MAX_NEWS);
+    drop(shut);
+    let (mut told, mut lost) = (BTreeSet::new(), 0);
+    while told.len() < EARS as usize {
+        let (ear, message) = said.recv_timeout(Duration::from_secs(10)).expect("news for all");
+        if let Down::Kept(Kept::News { lost: is_lost, last: true, .. }) = message {
+            told.insert(ear);
+            lost += usize::from(is_lost);
+        }
+    }
+    assert!(lost >= EARS as usize - 1 - MAX_NEWS / (2 << 20), "{lost}");
+    // Everything is passed on, and there is room again.
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    while two.room.held() > 0 {
+        assert!(std::time::Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// What was written is there although the process is gone: the next one in the tab sees it.
 #[test]
 fn storage_stays_when_the_process_goes() {

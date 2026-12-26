@@ -15,8 +15,9 @@
 //! begins with the first need: news for the process, and databases ([`databases`]).
 
 use std::collections::{BTreeSet, HashMap};
+use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{mpsc, Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 
 use lean_ipc::still::Down;
 use lean_ipc::store::{Change, Cookies, Keep, Kept, Note, Query, MAX_CHANGE, MAX_PIECE, MAX_QUERY};
@@ -24,6 +25,7 @@ use lean_net::{registrable_domain, CookieWatch, MemoryCookieJar};
 use lean_style::Url;
 
 use super::databases::{self, Order};
+use super::Share;
 use crate::script_host::{whose, Bell};
 use crate::security::{Documents, Judge, ScriptContext};
 use crate::web_storage::{Ear, TabStorage, WebStorage};
@@ -31,18 +33,73 @@ use crate::web_storage::{Ear, TabStorage, WebStorage};
 /// Documents of a process that use storage at a time. There are less than that in all
 /// frames of a page.
 const MAX_EARS: usize = 2048;
+/// Bytes of changes of storage that wait for one process, and for all. If there are more,
+/// the documents read the area again.
+const MAX_NEWS: usize = 32 << 20;
+const MAX_ALL_NEWS: usize = 256 << 20;
+
+static ALL_NEWS: LazyLock<Share> = LazyLock::new(|| Share::new(MAX_ALL_NEWS));
 
 /// Sends to the process, and waits for room if the message is not urgent. `false` if
 /// the process is gone.
 pub(super) type Tell = Arc<dyn Fn(u64, Down) -> bool + Send + Sync>;
 
-/// Something for the thread.
-enum Job {
-    /// This one has news from now on when it rings.
-    Ear(u64, Weak<Ear>, Arc<AtomicBool>),
-    /// It has.
-    News(u64),
-    Shut(u64),
+/// The ears of the process, for the thread that passes their news on. However often one
+/// rings and whatever the process does, there is no more here than [`MAX_EARS`].
+#[derive(Default)]
+struct Ringing {
+    ears: HashMap<u64, Weak<Ear>>,
+    /// Those that have rung.
+    rung: BTreeSet<u64>,
+    over: bool,
+}
+
+#[derive(Default)]
+struct Bells {
+    state: Mutex<Ringing>,
+    news: Condvar,
+}
+
+impl Bells {
+    /// Called with an area locked, by whatever process has changed it.
+    fn ring(&self, ear: u64) {
+        let state = &mut *lock(&self.state);
+        if state.ears.contains_key(&ear) && state.rung.insert(ear) {
+            self.news.notify_one();
+        }
+    }
+
+    /// Waits for the next one after this that has rung; all have their turn. `None` at the end.
+    fn next(&self, last: u64) -> Option<(u64, Weak<Ear>)> {
+        let mut state = lock(&self.state);
+        loop {
+            if state.over {
+                return None;
+            }
+            let after = state.rung.range((Excluded(last), Unbounded)).next().copied();
+            let next = after.or_else(|| state.rung.first().copied());
+            match next {
+                Some(id) => {
+                    // Before it is looked at: what comes after that rings again.
+                    state.rung.remove(&id);
+                    if let Some(ear) = state.ears.get(&id) {
+                        return Some((id, ear.clone()));
+                    }
+                }
+                None => state = self.news.wait(state).unwrap_or_else(PoisonError::into_inner),
+            }
+        }
+    }
+}
+
+/// Ends the thread when it is dropped.
+struct Ringer(Arc<Bells>);
+
+impl Drop for Ringer {
+    fn drop(&mut self) {
+        lock(&self.0.state).over = true;
+        self.0.news.notify_one();
+    }
 }
 
 /// Hears of the cookies of the sites that documents of the process are of.
@@ -83,7 +140,9 @@ pub struct Keeper {
     ears: HashMap<u64, Heard>,
     /// The pieces of a change that have come.
     change: Vec<u8>,
-    jobs: Option<mpsc::Sender<Job>>,
+    bells: Option<Ringer>,
+    /// For what waits for its ears.
+    room: Share,
     /// The number of the question to a database that is coming, who asks, and the pieces
     /// that have come.
     query: (u64, u64, Vec<u8>),
@@ -148,7 +207,7 @@ impl Keeper {
         static LAST: AtomicUsize = AtomicUsize::new(0);
         // 0 is that of the browser itself.
         let process = LAST.fetch_add(1, Ordering::Relaxed) + 1;
-        Keeper { documents, tab, tell: Arc::new(tell), process, cookies: None, ears: HashMap::new(), change: Vec::new(), jobs: None, query: (0, 0, Vec::new()), desks: None }
+        Keeper { documents, tab, tell: Arc::new(tell), process, cookies: None, ears: HashMap::new(), change: Vec::new(), bells: None, room: ALL_NEWS.part(MAX_NEWS), query: (0, 0, Vec::new()), desks: None }
     }
 
     /// Does what the process wants. After an error it is not to be listened to any more.
@@ -200,8 +259,11 @@ impl Keeper {
                 }
             }
             Keep::Shut(ear) => {
-                if self.ears.remove(&ear).is_some() {
-                    self.work(Job::Shut(ear))?;
+                self.ears.remove(&ear);
+                if let Some(Ringer(bells)) = &self.bells {
+                    let state = &mut *lock(&bells.state);
+                    state.ears.remove(&ear);
+                    state.rung.remove(&ear);
                 }
             }
             Keep::Sync => {
@@ -286,21 +348,12 @@ impl Keeper {
             None if self.ears.len() >= MAX_EARS => return false,
             Some(_) => {}
             None => {
-                let (bell, rung) = (Bell::default(), Arc::new(AtomicBool::new(false)));
+                let Ok(bells) = self.bells() else { return false };
+                let bell = Bell::default();
                 let engine = self.process << 32 | engine as usize;
-                let web = WebStorage::new(engine, bell.clone(), self.tab.clone());
-                let job = Job::Ear(ear, Arc::downgrade(web.ear()), rung.clone());
-                if self.work(job).is_err() {
-                    return false;
-                }
-                if let Some(jobs) = self.jobs.clone() {
-                    // Called with the area locked, by whatever process has changed it.
-                    bell.set_outer(Arc::new(move || {
-                        if !rung.swap(true, Ordering::AcqRel) {
-                            let _ = jobs.send(Job::News(ear));
-                        }
-                    }));
-                }
+                let web = WebStorage::of_process(engine, bell.clone(), self.tab.clone(), self.room.clone());
+                lock(&bells.state).ears.insert(ear, Arc::downgrade(web.ear()));
+                bell.set_outer(Arc::new(move || bells.ring(ear)));
                 self.ears.insert(ear, Heard { document, web });
             }
         }
@@ -310,17 +363,17 @@ impl Keeper {
         heard.web.has(area)
     }
 
-    /// Leaves something to the thread.
-    fn work(&mut self, job: Job) -> Result<(), String> {
-        if self.jobs.is_none() {
-            let (jobs, from) = mpsc::channel();
-            let tell = self.tell.clone();
-            let thread = std::thread::Builder::new().name("page-storage".into());
-            thread.spawn(lean_sys::same_job(move || work(&from, &tell))).map_err(|e| e.to_string())?;
-            self.jobs = Some(jobs);
+    /// The bells of the ears, and with the first need the thread that hears them.
+    fn bells(&mut self) -> Result<Arc<Bells>, String> {
+        if let Some(Ringer(bells)) = &self.bells {
+            return Ok(bells.clone());
         }
-        let jobs = self.jobs.as_ref().ok_or("no thread for storage")?;
-        jobs.send(job).map_err(|_| "the thread for storage is gone".to_owned())
+        let bells = Arc::<Bells>::default();
+        let (theirs, tell) = (bells.clone(), self.tell.clone());
+        let thread = std::thread::Builder::new().name("page-storage".into());
+        thread.spawn(lean_sys::same_job(move || work(&theirs, &tell))).map_err(|e| e.to_string())?;
+        self.bells = Some(Ringer(bells.clone()));
+        Ok(bells)
     }
 }
 
@@ -330,26 +383,14 @@ fn of_script(judge: &Judge, jar: Arc<MemoryCookieJar>) -> ScriptContext {
 }
 
 /// The thread. It ends with the [`Keeper`].
-fn work(jobs: &mpsc::Receiver<Job>, tell: &Tell) {
-    let mut ears: HashMap<u64, (Weak<Ear>, Arc<AtomicBool>)> = HashMap::new();
-    while let Ok(job) = jobs.recv() {
-        match job {
-            Job::Ear(id, ear, rung) => {
-                ears.insert(id, (ear, rung));
-            }
-            Job::News(id) => {
-                let Some((ear, rung)) = ears.get(&id) else { continue };
-                // Before it is looked at: what comes after that rings again.
-                rung.store(false, Ordering::Release);
-                for news in ear.upgrade().map(|ear| ear.take()).unwrap_or_default() {
-                    let area = u8::try_from(news.index).unwrap_or_default();
-                    let (lost, text) = (news.change.is_none(), news.change.unwrap_or_default());
-                    in_pieces(text.as_bytes(), |bytes, last| tell(id, Down::Kept(Kept::News { area, lost, bytes, last })));
-                }
-            }
-            Job::Shut(id) => {
-                ears.remove(&id);
-            }
+fn work(bells: &Bells, tell: &Tell) {
+    let mut last = 0;
+    while let Some((id, ear)) = bells.next(last) {
+        last = id;
+        for news in ear.upgrade().map(|ear| ear.take()).unwrap_or_default() {
+            let area = u8::try_from(news.index).unwrap_or_default();
+            let (lost, text) = (news.change.is_none(), news.change.as_deref().unwrap_or_default());
+            in_pieces(text.as_bytes(), |bytes, last| tell(id, Down::Kept(Kept::News { area, lost, bytes, last })));
         }
     }
 }

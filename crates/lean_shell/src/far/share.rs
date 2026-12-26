@@ -33,7 +33,13 @@ impl Share {
     /// for once for each page.
     #[must_use]
     pub fn for_frames(&self) -> Share {
-        Share { held: Arc::default(), most: self.most / 2, whole: Some(Box::new(self.clone())) }
+        self.part(self.most / 2)
+    }
+
+    /// A part with a limit of its own.
+    #[must_use]
+    pub fn part(&self, most: usize) -> Share {
+        Share { held: Arc::default(), most, whole: Some(Box::new(self.clone())) }
     }
 
     /// Takes so much, unless that is more than is left.
