@@ -17,7 +17,7 @@ use lean_sys::open_cbc;
 
 use crate::held::Held;
 use crate::media::can_play_type;
-use crate::mse::{seconds, Stock};
+use crate::mse::{seconds, weight, Stock};
 use crate::playlists::{self, Head, Lock, Piece, Pieces, Place, Playlist, Variant, MAX_LIST};
 use crate::segments::{self, Event, AUDIO, VIDEO};
 use crate::ts::{self, Tones, WRAP_MICROS};
@@ -32,6 +32,9 @@ const FIRST: i64 = 2 * SECOND;
 const MANY: usize = 48 << 20;
 const BEHIND: usize = 16 << 20;
 const KEPT: i64 = 5 * SECOND;
+/// The most of one track that waits for the first piece of the other one. Tests have
+/// less to load.
+const WAITING: usize = if cfg!(test) { 1 << 20 } else { MANY };
 /// The largest piece, and what comes before pieces.
 const MAX_PIECE: usize = 64 << 20;
 const MAX_HEAD: usize = 4 << 20;
@@ -273,6 +276,15 @@ fn join(old: &Pieces, new: &mut Pieces) {
     }
 }
 
+/// A piece that waits until every track has one.
+struct Waiting {
+    events: Vec<Event>,
+    /// What is added to its times.
+    offset: i64,
+    /// The room of the events.
+    held: Held,
+}
+
 /// What the thread does next.
 enum Job {
     Load(usize),
@@ -310,8 +322,7 @@ struct Work {
     tracks: Vec<Track>,
     /// What is added to the times of each stretch.
     offsets: BTreeMap<u64, i64>,
-    /// Pieces that wait until every track has one.
-    pending: Vec<(Vec<Event>, i64)>,
+    pending: Vec<Waiting>,
     /// Bits in a second.
     speed: Option<f64>,
     key: Option<(Arc<String>, [u8; 16])>,
@@ -629,8 +640,8 @@ impl Work {
         Ok(answer)
     }
 
-    /// All samples of a piece, and whether they have a clock.
-    fn read(&mut self, index: usize, piece: &Piece) -> Result<(Vec<Event>, bool), Option<Failure>> {
+    /// All samples of a piece with their room, and whether they have a clock.
+    fn read(&mut self, index: usize, piece: &Piece) -> Result<(Vec<Event>, Held, bool), Option<Failure>> {
         let mut events = Vec::new();
         if let Some(head) = &piece.head {
             let known = self.tracks[index].parser.as_ref().is_some_and(|p| p.0 == *head);
@@ -654,7 +665,7 @@ impl Work {
             // What was slow lately counts more than what was fast.
             self.speed = Some(self.speed.map_or(own, |old| if own < old { (old + 2.0 * own) / 3.0 } else { (2.0 * old + own) / 3.0 }));
         }
-        let Answer { bytes, held, .. } = answer;
+        let Answer { bytes, mut held, .. } = answer;
         let track = &mut self.tracks[index];
         let mut timed = true;
         match &mut track.parser {
@@ -670,7 +681,6 @@ impl Work {
             }
             _ => (events, timed) = ts::read(&bytes, track.tones, self.shows).ok_or(None)?,
         }
-        drop(held);
         // Each track has what is its own.
         let apart = self.tracks.len() > 1;
         let wants = [self.shows && index == 0, !apart || index == 1];
@@ -687,7 +697,13 @@ impl Work {
             Event::Init(_, configs) => configs.iter().any(Option::is_some),
             Event::Sample(s) => wants.get(s.kind) == Some(&true),
         });
-        Ok((events, timed))
+        // From the room of the file to that of what was in it.
+        let need = weight(&events);
+        held.give_back(held.bytes().saturating_sub(need));
+        if !held.grow_to(need) {
+            return Err(None);
+        }
+        Ok((events, held, timed))
     }
 
     /// Loads the next piece of a track.
@@ -701,7 +717,7 @@ impl Work {
             track.end = track.end.max(piece.start).saturating_add(piece.long);
             return Ok(());
         }
-        let (events, timed) = match self.read(index, &piece) {
+        let (events, held, timed) = match self.read(index, &piece) {
             Ok(found) => found,
             Err(Some(failure)) => return Err(failure),
             Err(None) => return self.trouble(index),
@@ -725,11 +741,14 @@ impl Work {
         track.end = ends.max().unwrap_or(expected.saturating_add(piece.long));
         track.next = track.next.saturating_add(1);
         (track.fresh, track.tries, track.skipped) = (false, 0, 0);
-        self.pending.push((events, offset));
+        self.pending.push(Waiting { events, offset, held });
         if self.tracks.iter().any(|t| t.fresh && !t.is_over()) {
-            return Ok(());
+            let all = self.pending.iter().fold(0usize, |sum, w| sum.saturating_add(w.held.bytes()));
+            return if all > WAITING { Err(DAMAGED) } else { Ok(()) };
         }
-        if !self.stock.give(std::mem::take(&mut self.pending), s.at) {
+        // The stock takes room of its own for them at once.
+        let pieces = std::mem::take(&mut self.pending).into_iter().map(|w| (w.events, w.offset)).collect();
+        if !self.stock.give(pieces, s.at) {
             return Err(DAMAGED);
         }
         let ahead = self.tracks[0].end.saturating_sub(s.at);
@@ -917,6 +936,19 @@ mod tests {
         assert_eq!(bad("#EXTM3U\n#EXTINF:2,\ngone.ts\n#EXT-X-ENDLIST\n"), MediaFailure::Network);
         let locked = "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://x\"\n#EXTINF:2,\npiece.ts\n#EXT-X-ENDLIST\n";
         assert_eq!(bad(locked), MediaFailure::NotSupported);
+    }
+
+    /// Sound that begins only after a long gap: what waits for it has an end.
+    #[test]
+    fn a_long_gap_in_one_track() {
+        let master = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",DEFAULT=YES,URI=\"s.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=900000,AUDIO=\"a\"\np.m3u8\n";
+        let pictures = format!("#EXTM3U\n{}#EXT-X-ENDLIST\n", "#EXT-X-DISCONTINUITY\n#EXTINF:2,\npiece.ts\n".repeat(1000));
+        let sound = "#EXTM3U\n#EXT-X-GAP\n#EXTINF:3600,\ngone.ts\n#EXTINF:2,\npiece.ts\n#EXT-X-ENDLIST\n";
+        let lists = vec![("m.m3u8", master.to_owned()), ("p.m3u8", pictures), ("s.m3u8", sound.to_owned())];
+        let (mut feeder, stock, asked, _) = open("m.m3u8", lists, true);
+        assert_eq!(until(&mut feeder, &stock, 0, ALL, &|_, _| false).unwrap_err(), DAMAGED);
+        let loaded = asked.lock().unwrap().iter().filter(|n| *n == "piece.ts").count();
+        assert!((2..100).contains(&loaded), "{loaded}");
     }
 
     /// The worst that can be had is left for a better one, and one that is gone for

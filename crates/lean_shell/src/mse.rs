@@ -674,6 +674,14 @@ pub(crate) fn seconds(micros: i64) -> f64 {
     micros as f64 / 1e6
 }
 
+/// What events take, with all that is around their bytes.
+pub(crate) fn weight(events: &[Event]) -> usize {
+    events.iter().fold(0, |sum: usize, event| match event {
+        Event::Sample(s) => sum.saturating_add(s.data.len()).saturating_add(COST),
+        Event::Init(..) => sum.saturating_add(COST),
+    })
+}
+
 struct Inner {
     buffers: BTreeMap<u32, Buffer>,
     next: u32,
@@ -841,14 +849,11 @@ impl Stock {
     /// Takes pieces that were read elsewhere, each with what is added to its
     /// times, while `at` plays. `false` if there is no room for them.
     pub fn give(&self, pieces: Vec<(Vec<Event>, i64)>, at: i64) -> bool {
-        let mut need = 0usize;
+        let need = pieces.iter().fold(0usize, |sum, p| sum.saturating_add(weight(&p.0)));
         let mut kinds = [false; 2];
         for event in pieces.iter().flat_map(|p| &p.0) {
-            match event {
-                Event::Sample(s) => need = need.saturating_add(s.data.len() + COST),
-                Event::Init(_, own) => {
-                    kinds = [kinds[VIDEO] || own[VIDEO].is_some(), kinds[AUDIO] || own[AUDIO].is_some()];
-                }
+            if let Event::Init(_, own) = event {
+                kinds = [kinds[VIDEO] || own[VIDEO].is_some(), kinds[AUDIO] || own[AUDIO].is_some()];
             }
         }
         let done = self.file(|b| {
