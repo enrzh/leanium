@@ -36,23 +36,28 @@ pub(crate) fn search_for(text: &str, search_url: &str) -> String {
 /// (`http://` for this computer), and anything else as a search. In
 /// `search_url`, `%s` stands for the search term.
 pub fn interpret(input: &str, search_url: &str) -> Option<String> {
+    typed(input, search_url).map(|(url, _)| url)
+}
+
+/// The same, and whether `https` in front is only a guess: the user has typed a host alone.
+pub(crate) fn typed(input: &str, search_url: &str) -> Option<(String, bool)> {
     let input = input.trim();
     if input.is_empty() {
         return None;
     }
-    let search = || Some(search_for(input, search_url));
+    let search = || Some((search_for(input, search_url), false));
     let lower = input.to_ascii_lowercase();
     if ["http://", "https://", "file:", "data:", "about:"]
         .iter()
         .any(|s| lower.starts_with(s))
     {
         return match Url::parse(input) {
-            Ok(url) => Some(url.into()),
+            Ok(url) => Some((url.into(), false)),
             Err(_) => search(),
         };
     }
     if input.starts_with('/') {
-        return Url::from_file_path(input).ok().map(Into::into);
+        return Url::from_file_path(input).ok().map(|url| (url.into(), false));
     }
     if input.contains(char::is_whitespace) {
         return search();
@@ -75,7 +80,7 @@ pub fn interpret(input: &str, search_url: &str) -> Option<String> {
     if local || port || (dotted && (!numeric || address)) {
         let scheme = if local { "http" } else { "https" };
         if let Ok(url) = Url::parse(&format!("{scheme}://{input}")) {
-            return Some(url.into());
+            return Some((url.into(), !local));
         }
     }
     search()
@@ -152,6 +157,13 @@ mod tests {
         );
         is("site:x.org", "https://search.test/?q=site%3Ax.org");
         assert_eq!(interpret("  ", SEARCH), None);
+    }
+
+    #[test]
+    fn https_is_a_guess_only_where_nobody_has_typed_it() {
+        for (input, guessed) in [("nas:5000", true), ("a.test/x", true), ("https://a.test/", false), ("localhost", false), ("rust", false), ("/tmp/a", false)] {
+            assert_eq!(typed(input, SEARCH).unwrap().1, guessed, "{input}");
+        }
     }
 
     #[test]

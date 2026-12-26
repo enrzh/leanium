@@ -41,8 +41,9 @@ use lean_shell::blocker::Tally;
 use lean_shell::dialogs::{Answer, Dialogs, Question};
 use lean_shell::download::Offer;
 use lean_shell::security::{Permission, PermissionAsk};
-use lean_shell::{relieve, TabStorage, Viewport};
+use lean_shell::{relieve, PageError, TabStorage, Viewport};
 
+use crate::browser::Network;
 use crate::fixed;
 use crate::pages;
 use crate::moving;
@@ -50,6 +51,7 @@ use crate::settings::Store;
 use crate::scene::{row_area, Band, Geometry, MovingLayer, Scene};
 use crate::threads::{Fonts, Threads};
 use crate::tiles::{Tile, TileKey, TILE};
+use crate::trouble::{self, Failed, Trouble};
 
 mod ahead;
 mod flows;
@@ -119,6 +121,8 @@ pub struct Shared {
     pub reduces_motion: AtomicBool,
     /// The system is in dark mode at the moment.
     pub dark: AtomicBool,
+    /// Tells whether this machine is in a network.
+    pub network: Option<Network>,
     /// There is a way to show notifications.
     pub notifies: bool,
     /// Pages of `http` and `https` get a process of their own, see `remote`.
@@ -194,6 +198,8 @@ pub enum PageEvent {
     Loaded,
     /// Before [`Loaded`](Self::Loaded): where the blocker counts what it refuses on the page.
     Tally(Arc<Tally>),
+    /// The same: it is the page that explains why nothing came.
+    Trouble(Box<Trouble>),
     /// A layout is ready to be painted.
     Layout(Box<LayoutInfo>),
     /// Caret, selection or focus ring moved.
@@ -508,6 +514,16 @@ impl Post {
     }
 }
 
+/// The page that explains why nothing came. The window hears of it first.
+fn explained(shared: &Shared, to: &Navigation, message: &str, post: &Post) -> Navigation {
+    let strict = trouble::plain(&to.url).is_some_and(|url| shared.client.profile().hsts_upgrade(&url).is_some());
+    let online = shared.network.as_ref().is_none_or(|n| (n.is_there)());
+    let failed = Failed { url: &to.url, message, guessed: to.guessed, posted: to.post.is_some(), online, strict };
+    let (page, trouble) = trouble::explain(&failed);
+    post.send(PageEvent::Trouble(Box::new(trouble)));
+    Navigation::to(page)
+}
+
 /// Fetches a document, or makes the page that explains why it did not arrive.
 fn fetch(shared: &Shared, to: &Navigation, storage: TabStorage, viewport: Viewport, dialogs: &Dialogs, post: &Post) -> Option<(Arrived, bool)> {
     let mut options = shared.session.clone();
@@ -530,7 +546,11 @@ fn fetch(shared: &Shared, to: &Navigation, storage: TabStorage, viewport: Viewpo
             None
         }
         Err(e) => {
-            let page = Navigation::to(pages::error(&to.url, &e.to_string()));
+            let message = match e {
+                PageError::InvalidUrl(why) => format!("invalid URL: {why}"),
+                PageError::Fetch { message, .. } | PageError::Unsaved { message, .. } => message,
+            };
+            let page = explained(shared, to, &message, post);
             Arrived::fetch(&shared.client, &page, options).ok().map(|p| (p, true))
         }
     }
@@ -569,7 +589,7 @@ fn run(
             Err(why) => {
                 // Never in this process instead. The page that says so is the
                 // browser's own.
-                let error = Navigation::to(pages::error(&to.url, &why));
+                let error = explained(shared, to, &why, &post);
                 let Some((page, _)) = fetch(shared, &error, storage, viewport, dialogs, &post) else { return };
                 (arrived, failed) = (page, true);
             }

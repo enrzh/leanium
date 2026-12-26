@@ -268,6 +268,7 @@ impl House {
             session,
             reduces_motion: AtomicBool::new(false),
             dark: AtomicBool::new(home.as_ref().is_some_and(|h| h.shared.dark.load(Ordering::Acquire))),
+            network: options.network.clone(),
             notifies: options.notifier.is_some(),
             page_processes: options.page_processes,
             page_program,

@@ -44,7 +44,7 @@ use crate::tiles::{
 #[cfg(feature = "gpu")]
 use crate::tiles::TILE;
 use crate::ui::{self, Toolbar, Zone};
-use crate::urlbar::{interpret, written, LineEdit, Motion};
+use crate::urlbar::{typed, written, LineEdit, Motion};
 use crate::zoom::Way;
 
 #[cfg(target_os = "macos")]
@@ -54,6 +54,7 @@ pub use passwords::{Answer, Authenticator};
 pub use permissions::{Keeper, Locator, Notifier};
 pub use drag::Outlet;
 pub use outside::Opener;
+pub use trouble::Network;
 pub use spelling::{Checker, WhenChecked};
 
 mod access;
@@ -75,6 +76,7 @@ mod permissions;
 mod pinch;
 mod spelling;
 mod swipe;
+mod trouble;
 mod zoom;
 
 /// After this long without movement, tiles outside the view are dropped.
@@ -200,6 +202,8 @@ pub struct Options {
     pub pasteboard: Option<clipboard::Pasteboard>,
     /// Opens what other programs are for, such as `mailto:`; without it nothing does.
     pub opener: Option<Opener>,
+    /// Tells of the network, to load again what did not come; without it nothing does.
+    pub network: Option<Network>,
     /// Shows notifications of pages that the user has allowed that; without it none may.
     pub notifier: Option<Notifier>,
     /// Keeps the screen on for a page that wants that; without it none can.
@@ -259,6 +263,7 @@ impl Default for Options {
             saver: None,
             pasteboard: None,
             opener: None,
+            network: None,
             notifier: None,
             keeper: None,
             locator: None,
@@ -314,6 +319,8 @@ struct Live {
     icon: Option<ui::Icon>,
     /// What the blocker has refused.
     tally: Option<Arc<lean_shell::blocker::Tally>>,
+    /// It is no page, but says why there is none.
+    trouble: Option<Box<crate::trouble::Trouble>>,
 }
 
 /// A page on its way. The current page stays visible until it can be shown.
@@ -846,6 +853,8 @@ pub struct Browser {
     /// The picture that is to be copied.
     copy: copy::State,
     notices: permissions::State,
+    /// Pages that did not come.
+    trouble: trouble::State,
     passwords: passwords::State,
     /// What someone reads who does not see the window.
     access: access::State,
@@ -1049,6 +1058,7 @@ impl Browser {
             menu: menu::State::default(),
             copy: copy::State::default(),
             notices: permissions::State::default(),
+            trouble: trouble::State::default(),
             passwords: passwords::State::default(),
             access: access::State::default(),
             spelling: spelling::State::default(),
@@ -1314,6 +1324,7 @@ impl Browser {
             self.leave_at(),
             self.wishes_at(),
             self.outside_at(),
+            self.trouble.wake_at(),
             self.passwords_at(),
             self.reading_at(),
             self.spelling.wake_at(),
@@ -1700,8 +1711,12 @@ impl Browser {
         if self.tabs.is_empty() {
             return self.open_tab(url, false, now);
         }
+        self.go_to(Navigation::to(url), now);
+    }
+
+    fn go_to(&mut self, to: Navigation, now: Instant) {
         self.focused = false;
-        self.load(self.active, Navigation::to(url), Kind::New, now);
+        self.load(self.active, to, Kind::New, now);
     }
 
     fn load(&mut self, index: usize, to: Navigation, kind: Kind, now: Instant) {
@@ -1842,7 +1857,8 @@ impl Browser {
             None => t.history.current().and_then(|e| e.initiator.as_ref()),
         };
         let mode = if hard { CacheMode::Reload } else { CacheMode::NoCache };
-        let to = again(url, initiator.map(|i| i.space), initiator, mode);
+        let guessed = t.loading.is_none() && t.trouble().is_some_and(|t| t.guessed);
+        let to = Navigation { guessed, ..again(url, initiator.map(|i| i.space), initiator, mode) };
         if !to.url.is_empty() {
             self.load(index, to, Kind::Reload, now);
             self.want(index);
@@ -2238,6 +2254,7 @@ impl Browser {
         self.tend_passwords(now);
         self.tend_wishes(now);
         self.tend_outside(now);
+        self.tend_trouble(now);
         self.tend_question(now);
         if self.downloads.has_news() {
             self.listing &= !self.downloads.is_empty();
@@ -2514,6 +2531,11 @@ impl Browser {
                 (_, Some(s)) => s.live.tally = Some(tally),
                 _ => {}
             },
+            PageEvent::Trouble(trouble) => {
+                if let Some(l) = t.loading.as_mut().filter(|_| from_loading) {
+                    l.live.trouble = Some(trouble);
+                }
+            }
             PageEvent::Icon(icon) => {
                 let live = match (&mut t.loading, &mut t.shown) {
                     (Some(l), _) if from_loading => &mut l.live,
@@ -2560,7 +2582,7 @@ impl Browser {
     /// A page has something for the browser to do.
     fn on_update(&mut self, index: usize, from_loading: bool, command: u64, mut update: Update, now: Instant) {
         if let Update::Navigate { to, .. } = &mut update {
-            if self.from_settings(index, from_loading, to, now) {
+            if self.from_trouble(index, from_loading, to, now) || self.from_settings(index, from_loading, to, now) {
                 return;
             }
             self.from_list(index, from_loading, to);
@@ -3889,8 +3911,8 @@ impl Browser {
                             self.focused = false;
                             self.reload(false, now);
                         }
-                    } else if let Some(url) = interpret(self.meant(), &self.search_url()) {
-                        self.navigate(&url, now);
+                    } else if let Some((url, guessed)) = typed(self.meant(), &self.search_url()) {
+                        self.go_to(Navigation { guessed, ..Navigation::to(url) }, now);
                     }
                 }
             }

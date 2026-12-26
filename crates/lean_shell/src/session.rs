@@ -251,6 +251,8 @@ pub struct Navigation {
     /// How many pages in a row have led here by `<meta http-equiv=refresh>`,
     /// without the user having done anything in them.
     pub refreshes: u32,
+    /// The user has typed a host alone, and `https` in front of it is a guess.
+    pub guessed: bool,
 }
 
 impl Navigation {
