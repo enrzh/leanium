@@ -334,6 +334,17 @@ fn what_script_nests_deep_is_shown() {
             assert!(p.shows("at the bottom"), "{tag} {n}");
             let high = p.eval("r.getBoundingClientRect().height").parse::<f32>().unwrap();
             assert!((high - 20.0).abs() < 1.0, "{tag} {n}: {high}");
+            // Up to a limit each has its own box.
+            if tag == "div" {
+                let deep = "(() => { let at = r; for (let i = 0; i < 515; i++) at = at.firstChild; return at.offsetWidth + ' ' + at.offsetHeight })()";
+                assert_eq!(p.eval(deep), "600 20");
+            }
+            if n == 520 {
+                p.eval("last.style.cssText = 'height:30px;background:red'; 0");
+                assert_eq!(p.eval("last.offsetHeight + ' ' + r.offsetHeight"), "30 30");
+                p.eval("last.style.cssText = ''; 0");
+                assert_eq!(p.eval("last.offsetHeight + ' ' + r.offsetHeight"), "20 20");
+            }
             // The page goes on: down there, and elsewhere.
             p.eval("last.textContent = 'another text'; p.style.height = '70px'; 0");
             assert!(p.shows("another text"), "{tag} {n}");
@@ -2243,4 +2254,226 @@ fn drawings_and_pseudo_elements_answer() {
         assert_eq!(p.eval("getComputedStyle(d,'::before').color+getComputedStyle(d,':after').color"), "rgb(255, 0, 0)rgb(0, 255, 0)");
         assert_eq!(p.eval("getComputedStyle(d,'::after').content+getComputedStyle(d,'::what').color"), "none");
     });
+}
+
+/// A text area with twenty lines of 20 px, of which five are seen.
+const AREA: &str = "<style>#t{font:16px/20px Helvetica;position:absolute;left:0;width:200px;height:100px;padding:0;border:0;resize:none}</style>
+    <textarea id=t style='top:0'></textarea><script>let scrolls = 0; t.onscroll = () => scrolls++;
+    t.value = Array.from({ length: 20 }, (_, i) => 'line ' + (i + 10)).join('\\n');</script>";
+
+#[test]
+fn a_text_area_is_scrolled_to_the_caret() {
+    with(AREA, |p| {
+        let top = |p: &mut Page| p.eval("t.scrollTop").parse::<f32>().unwrap();
+        let caret = |p: &mut Page| p.s.overlay().caret;
+        assert_eq!(p.eval("t.scrollHeight + ' ' + t.clientHeight"), "400 100");
+        p.click(10.0, 10.0);
+        assert_eq!(top(p), 0.0);
+        for _ in 0..4 {
+            p.key(Key::Down);
+        }
+        assert_eq!(top(p), 0.0);
+        p.key(Key::Down);
+        assert!((15.0..=22.0).contains(&top(p)), "{}", top(p));
+        assert_eq!(p.eval("scrolls > 0"), "true");
+        // What is typed goes where the caret is seen.
+        let at = caret(p).unwrap();
+        assert!(at.y >= 75.0 && at.bottom() <= 100.5, "{at:?}");
+        // By pages, and back.
+        p.key(Key::PageDown);
+        let far = top(p);
+        assert!((80.0..=110.0).contains(&far), "{far}");
+        assert!(caret(p).is_some());
+        let line = p.eval("t.value.slice(0, t.selectionStart).split('\\n').length").parse::<i32>().unwrap();
+        assert!((9..=11).contains(&line), "{line}");
+        p.key(Key::PageUp);
+        assert!(top(p) < 40.0);
+        (0..9).for_each(|_| p.key(Key::PageDown));
+        assert_eq!(top(p), 300.0);
+        assert_eq!(p.eval("t.selectionStart === t.value.length"), "true");
+        // A new line at the end has a place too.
+        p.key(Key::Enter);
+        assert_eq!(top(p), 320.0);
+        assert!(caret(p).unwrap().bottom() <= 100.5);
+        (0..9).for_each(|_| p.key(Key::PageUp));
+        assert_eq!((top(p), p.eval("t.selectionStart")), (0.0, "0".into()));
+        // What is pasted ends where the caret is.
+        let command = Mods { meta: cfg!(target_os = "macos"), ctrl: !cfg!(target_os = "macos"), ..Mods::default() };
+        let paste = Some("new\n".repeat(10));
+        p.send(Command::Key { key: Key::Text("v".into()), mods: command, down: true, paste });
+        assert!((95.0..=125.0).contains(&top(p)), "{}", top(p));
+        assert!(caret(p).is_some());
+        // Away from it, it is not seen, and nothing is outside of the field.
+        p.eval("t.scrollTop = 0");
+        assert_eq!(caret(p), None);
+        p.eval("t.select()");
+        let marks = p.s.overlay().selection;
+        assert!(!marks.is_empty() && marks.iter().all(|r| r.y >= 0.0 && r.bottom() <= 100.0), "{marks:?}");
+        // A click goes to the line that is seen there.
+        p.eval("t.scrollTop = 200");
+        p.click(1.0, 30.0);
+        assert_eq!(p.eval("t.value.slice(0, t.selectionStart).split('\\n').length"), "12");
+    });
+}
+
+#[test]
+fn the_wheel_turns_a_text_area() {
+    with(AREA, |p| {
+        p.mouse(MouseKind::Move, 10.0, 10.0);
+        p.send(Command::Wheel { point: (10.0, 10.0), delta: (0.0, 60.0), mods: Mods::default(), notched: false });
+        assert_eq!(p.eval("t.scrollTop"), "60");
+        p.eval("t.style.overflow = 'hidden'");
+        p.now += Duration::from_secs(1);
+        p.send(Command::Wheel { point: (10.0, 10.0), delta: (0.0, 60.0), mods: Mods::default(), notched: false });
+        assert_eq!(p.eval("t.scrollTop"), "60");
+    });
+}
+
+/// The page goes along with the caret, but not when script moves it.
+#[test]
+fn the_page_is_scrolled_to_the_caret() {
+    let page = "<div id=box style='height:100px;overflow:auto'><p style='height:150px'></p><input id=i></div><p style='height:1000px'></p>
+        <textarea id=t style='display:block;font:16px/20px Helvetica;height:600px;padding:0;border:0'></textarea><p style='height:900px'></p>";
+    with(page, |p| {
+        let at = |p: &mut Page| p.eval("scrollY").parse::<f32>().unwrap();
+        p.eval("i.focus({ preventScroll: true })");
+        assert_eq!((at(p), p.eval("box.scrollTop")), (0.0, "0".into()));
+        p.type_text("a");
+        assert!(p.eval("box.scrollTop").parse::<f32>().unwrap() > 50.0);
+        assert_eq!(at(p), 0.0);
+        p.eval("t.focus({ preventScroll: true }); t.value = 'x\\n'.repeat(25); t.setSelectionRange(0, 0)");
+        assert_eq!(at(p), 0.0);
+        p.type_text("b");
+        let first = at(p);
+        assert!((700.0..=760.0).contains(&first), "{first}");
+        for _ in 0..20 {
+            p.key(Key::Down);
+        }
+        let caret = p.s.overlay().caret.unwrap();
+        let now = at(p);
+        assert!(now > first && caret.y >= now && caret.bottom() <= now + 400.5, "{caret:?} {now}");
+        // Somewhere else, the next letter brings it back.
+        p.send(Command::Scroll(0.0, 0.0));
+        p.type_text("c");
+        assert!((at(p) - now).abs() < 1.0);
+    });
+}
+
+/// There script puts in what is typed, some of them a bit later.
+#[test]
+fn the_caret_of_a_script_is_followed() {
+    for late in ["f()", "setTimeout(f, 1)"] {
+        let page = format!("<div id=e contenteditable style='height:100px;overflow:auto;white-space:pre-wrap'></div><script>
+            const text = e.appendChild(document.createTextNode('a\\n'.repeat(40) + 'end'));
+            getSelection().collapse(text, 0);
+            e.onkeydown = (event) => {{
+                const f = () => getSelection().collapse(text, event.key === 'End' ? text.length : 0);
+                event.preventDefault();
+                {late};
+            }};</script>");
+        with(&page, |p| {
+            p.click(5.0, 5.0);
+            p.eval("getSelection().collapse(text, 0)");
+            assert_eq!(p.eval("e.scrollTop"), "0");
+            p.key(Key::End);
+            std::thread::sleep(Duration::from_millis(5));
+            p.eval("e.dataset.x = 1");
+            assert!(p.eval("e.scrollTop").parse::<f32>().unwrap() > 600.0, "{late}");
+            p.key(Key::Home);
+            std::thread::sleep(Duration::from_millis(5));
+            p.eval("e.dataset.x = 2");
+            assert_eq!(p.eval("e.scrollTop"), "0");
+        });
+    }
+}
+
+#[test]
+fn selecting_goes_on_while_the_pointer_rests_past_the_edge() {
+    let page = format!("{AREA}<div style='height:120px'></div><div id=b style='width:200px;height:60px;overflow:auto'></div><p id=q>below</p>
+        <div id=c></div><script>for (const [e, n] of [[b, 30], [c, 100]]) for (let i = 0; i < n; i++) e.append('row ' + i, document.createElement('br'));</script>");
+    with(&page, |p| {
+        let rest = |p: &mut Page| {
+            for _ in 0..150 {
+                p.now += Duration::from_millis(20);
+                p.settle();
+            }
+        };
+        p.mouse(MouseKind::Move, 1.0, 5.0);
+        p.mouse(MouseKind::Down(0), 1.0, 5.0);
+        p.mouse(MouseKind::Move, 50.0, 110.0);
+        rest(p);
+        p.mouse(MouseKind::Up(0), 50.0, 110.0);
+        assert_eq!(p.eval("t.scrollTop + ' ' + t.selectionStart"), "300 0");
+        assert!(p.eval("t.value.length - t.selectionEnd").parse::<i32>().unwrap() < 8);
+        // It ends with the button.
+        p.eval("t.scrollTop = 0");
+        rest(p);
+        assert_eq!(p.eval("t.scrollTop"), "0");
+        // A box, and then the page.
+        p.now += Duration::from_secs(1);
+        p.mouse(MouseKind::Move, 5.0, 130.0);
+        p.mouse(MouseKind::Down(0), 5.0, 130.0);
+        p.mouse(MouseKind::Move, 40.0, 190.0);
+        rest(p);
+        assert_eq!(p.eval("b.scrollTop + b.clientHeight === b.scrollHeight"), "true");
+        assert_eq!(p.eval("scrollY"), "0");
+        p.mouse(MouseKind::Move, 40.0, 450.0);
+        rest(p);
+        p.mouse(MouseKind::Up(0), 40.0, 450.0);
+        assert!(p.eval("scrollY").parse::<f32>().unwrap() > 1000.0);
+        assert!(p.updates.iter().any(|u| matches!(u, Update::ScrollTo(..))));
+        assert!(p.s.overlay().selection.len() > 100);
+    });
+}
+
+/// The document stops where the server waits; the page is shown by then.
+#[test]
+fn a_target_that_comes_late_is_scrolled_to() {
+    use std::io::{Read, Write};
+    for (tail, moves, want) in [
+        ("<p id=part>here</p>", false, Some(1000.0)),
+        // The user is somewhere else already.
+        ("<p id=part>here</p>", true, None),
+        ("<p id=other>here</p>", false, None),
+    ] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/#part", listener.local_addr().unwrap());
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (mut got, mut chunk) = (Vec::new(), [0u8; 2048]);
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(n) if n > 0 => got.extend_from_slice(&chunk[..n]),
+                    _ => return,
+                }
+            }
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\nconnection: close\r\n\r\n";
+            let start = "<!doctype html><style>body,p{margin:0}</style><script>0</script><div style='height:1000px'>start</div>";
+            let _ = stream.write_all(format!("{head}{start}").as_bytes());
+            let _ = stream.flush();
+            let _ = wait.recv();
+            let _ = stream.write_all(format!("{tail}<div style='height:2000px'></div>").as_bytes());
+        });
+        let client = Arc::new(Client::new(Default::default()));
+        let mut arrived = Arrived::fetch(&client, &Navigation::to(url), options()).unwrap();
+        // This waits for the place for two seconds.
+        let s = PageSession::open(&mut arrived, None, None, true, &Cancel::default()).unwrap();
+        let mut p = Page { s, now: Instant::now(), updates: Vec::new() };
+        p.settle();
+        if moves {
+            p.send(Command::Scroll(0.0, 50.0));
+        }
+        p.updates.clear();
+        go.send(()).unwrap();
+        server.join().unwrap();
+        let end = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < end {
+            p.settle();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(p.eval("document.readyState"), "complete");
+        let to: Vec<f32> = p.updates.iter().filter_map(|u| if let Update::ScrollTo(_, y) = u { Some(*y) } else { None }).collect();
+        assert_eq!(to, Vec::from_iter(want), "{tail} {moves}");
+    }
 }

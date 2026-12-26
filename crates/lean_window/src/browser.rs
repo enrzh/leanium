@@ -2940,7 +2940,8 @@ impl Browser {
 
     /// The pointer left the window.
     pub fn pointer_left(&mut self) {
-        if self.bars.is_dragging() {
+        // Where a button is held, the pointer is heard of outside of the window too.
+        if self.bars.is_dragging() || self.pressed.is_some() {
             return;
         }
         self.pointer = (-1.0, -1.0);
@@ -3205,6 +3206,10 @@ impl Browser {
             }
         }
         self.send_pointer(MouseKind::Up(button), mods);
+        let (x, y) = (self.pointer.0 * self.scale, self.pointer.1 * self.scale);
+        if x < 0.0 || y < 0.0 || x >= self.size.0 as f32 || y >= self.size.1 as f32 {
+            self.pointer_left();
+        }
     }
 
     /// The middle button went down.

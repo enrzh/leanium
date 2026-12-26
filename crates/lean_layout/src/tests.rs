@@ -1559,6 +1559,39 @@ fn deep_trees() {
     }
 }
 
+/// Elements that no page nests so deep are plain blocks, but each has its box.
+#[test]
+fn deep_elements_have_boxes() {
+    for kind in ["", "display:flex", "display:grid", "float:left", "position:absolute", "display:table-cell", "overflow:auto;opacity:0.5"] {
+        let mut doc = lean_dom::parse_html(b"<!DOCTYPE html><body style='margin:0'><p id=after>after", None);
+        let body = doc.last_child(doc.document_element().unwrap()).unwrap();
+        let after = doc.first_child(body).unwrap();
+        let mut at = doc.create_element("div");
+        doc.insert_before(body, at, Some(after)).unwrap();
+        let mut all = vec![at];
+        for i in 1..3000 {
+            let next = doc.create_element("div");
+            if i > 600 {
+                doc.set_attr(next, "style", kind).unwrap();
+            }
+            doc.append_child(at, next).unwrap();
+            all.push(next);
+            at = next;
+        }
+        doc.set_attr(at, "style", "width:50px;height:40px;padding:3px;background:rgb(1,2,3)").unwrap();
+        let out = lay_out(doc).out;
+        let r = out.node_rect(at).unwrap();
+        assert_eq!((r.width, r.height), (56.0, 46.0), "{kind}");
+        for i in [100, 511, 512, 700, 2000, 2998] {
+            let r = out.node_rect(all[i]).unwrap_or_else(|| panic!("{kind}: {i}"));
+            assert_eq!((r.width, r.height), (800.0, 46.0), "{kind}: {i}");
+        }
+        let list = out.display_list(&fonts(), Rect::new(0.0, 0.0, 800.0, 600.0));
+        let own = |c: &lean_paint::Command| matches!(c, lean_paint::Command::FillRect(_, c) if (c.r, c.g, c.b) == (1, 2, 3));
+        assert!(list.commands().iter().any(own), "{kind}");
+    }
+}
+
 #[test]
 fn nesting_is_not_exponential() {
     let start = std::time::Instant::now();
@@ -3468,6 +3501,14 @@ fn failed_pictures_are_their_text() {
             assert_eq!((r.width, r.height), size, "{html}");
         }
     }
+    // What does not fit into the height that a block is given is cut off, also after a change.
+    let (doc, styles) = styled(&format!("src=a width=40 height=30 style='display:block' {alt}"));
+    let mut p = Page { out: lay_out(&doc, &styles, false), doc };
+    let i = p.node("i");
+    p.out.update(&p.doc, &styles, &fonts(), &Missing(true), &[Change::Content(i)]);
+    let list = p.out.display_list(&fonts(), Rect::new(0.0, 0.0, 800.0, 600.0));
+    let cut = |c: &Command| matches!(c, Command::PushClipRect(r) if (r.width, r.height) == (40.0, 30.0));
+    assert!(list.commands().iter().any(cut), "{:?}", list.commands());
     // A block grows with its text. That it has failed is a change like others.
     let (doc, styles) = styled(&format!("src=a width=40 height=40 style='height:auto;display:block' {alt}"));
     let whole = Page { out: lay_out(&doc, &styles, true), doc };

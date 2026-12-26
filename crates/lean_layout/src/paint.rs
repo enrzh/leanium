@@ -1401,7 +1401,8 @@ impl<'a> Painter<'a> {
                     if let Some(area) = cut {
                         self.clip_to(area);
                     }
-                    self.content(b.first, x + k.x - self.r.scroll_of(id).x, y + k.y);
+                    let s = self.r.scroll_of(id);
+                    self.content(b.first, x + k.x - s.x, y + k.y - s.y);
                     if cut.is_some() {
                         self.unclip();
                     }

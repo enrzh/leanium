@@ -205,7 +205,7 @@ impl LoadedImages {
 
     /// The URL chosen for an element, even if it failed to load.
     pub fn url_for_node(&self, node: NodeId) -> Option<&str> {
-        self.by_node.get(&node).map(|u| crate::pictures::url_of(&u.0))
+        self.by_node.get(&node).map(|u| crate::pictures::url_of(&u.0)).filter(|u| !u.is_empty())
     }
 
     /// Number of distinct images.

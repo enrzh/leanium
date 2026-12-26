@@ -486,6 +486,9 @@ pub(crate) fn load_images(
         let request = match element.request {
             Ok(request) => request,
             Err(href) => {
+                // It has failed already, under a key that no address has.
+                images.by_node.insert(element.node, (String::new(), 1.0));
+                images.failed.insert(String::new());
                 // Relative references in a `data:` document have nothing to
                 // resolve against.
                 if base.cannot_be_a_base() && Url::parse(&href).is_err() && seen.insert(href.clone()) {

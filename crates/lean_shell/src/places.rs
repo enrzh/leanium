@@ -297,7 +297,8 @@ impl Places<'_> {
     }
 
     fn scroller(&self, node: NodeId) -> Option<lean_layout::ScrollBox> {
-        self.layout.scroll_boxes().into_iter().find(|b| b.node == node)
+        let own = self.layout.scroll_boxes().into_iter().find(|b| b.node == node);
+        own.or_else(|| self.layout.area_box(node, &mut self.index.borrow_mut()))
     }
 
     /// See [`JsHost::scroll_box`](lean_js::JsHost::scroll_box).
@@ -324,7 +325,8 @@ impl Places<'_> {
                 let all = self.layout.overflow_size(node, index);
                 let all = all.map_or([0.0; 2], |s| [s.width, s.height].map(f64::from));
                 let (at, more) = self.layout.field_scroll(node, index).unwrap_or_default();
-                ([at.into(), 0.0], [client[2].max(all[0]) + f64::from(more), client[3].max(all[1])])
+                let more = [more.width, more.height].map(f64::from);
+                ([at.x, at.y].map(f64::from), [client[2].max(all[0]) + more[0], client[3].max(all[1]) + more[1]])
             }
         };
         Some(ScrollBox { offset, content, client })
@@ -339,13 +341,16 @@ impl Places<'_> {
 
     /// What has to be seen of an element that is scrolled to, in the window,
     /// with the space that is to be left around it in what scrolls it.
-    fn target(&self, node: NodeId, around: Option<NodeId>, size: (f32, f32)) -> Option<Rect> {
+    fn target(&self, node: NodeId, part: Option<Rect>, around: Option<NodeId>, size: (f32, f32)) -> Option<Rect> {
         let mut r = self.rect(node)?;
+        if let Some(part) = part {
+            r = Rect::new(r.x + part.x, r.y + part.y, part.width, part.height);
+        }
         let index = &mut *self.index.borrow_mut();
         let mut add = |[top, right, bottom, left]: [f32; 4]| {
             r = Rect::new(r.x - left, r.y - top, r.width + left + right, r.height + top + bottom);
         };
-        if let (Some(own), Some(all)) = (self.layout.node_rect_with(node, index), self.layout.scroll_target(node, index)) {
+        if let (None, Some(own), Some(all)) = (part, self.layout.node_rect_with(node, index), self.layout.scroll_target(node, index)) {
             add([own.y - all.y, all.right() - own.right(), all.bottom() - own.bottom(), own.x - all.x]);
         }
         if let Some(s) = around.or_else(|| self.doc.document_element()).and_then(|n| self.styles.get(n)) {
@@ -400,14 +405,30 @@ pub(crate) trait Scrolls {
     /// Scrolls so that an element is in view: first the elements around it,
     /// then the page.
     fn show(&mut self, doc: &Document, node: NodeId, how: ScrollIntoView) {
+        self.show_part(doc, node, None, how);
+    }
+
+    /// The same for a `part` of it, from its corner. That can be scrolled in it.
+    fn show_part(&mut self, doc: &Document, node: NodeId, mut part: Option<Rect>, how: ScrollIntoView) {
         let place = |r: Rect, (x, y): (f32, f32), size: (f32, f32)| {
             let to_x = into_view(how.inline, (r.x + x, r.right() + x), size.0, x);
             (to_x, into_view(how.block, (r.y + y, r.bottom() + y), size.1, y))
         };
+        let own = |p: &Places| Some((p.border(node), p.scroller(node)?));
+        if let (Some(r), Some((border, b))) = (part, self.look(doc, own).flatten()) {
+            let offset = (b.offset.x, b.offset.y);
+            let inside = Rect::new(r.x - border[3], r.y - border[0], r.width, r.height);
+            let (x, y) = place(inside, offset, (b.rect.width, b.rect.height));
+            if (x, y) != offset {
+                self.scroll_element(node, Point::new(x, y));
+                let now = self.look(doc, |p| p.scroller(node)).flatten().map_or(b.offset, |b| b.offset);
+                part = Some(Rect::new(r.x + offset.0 - now.x, r.y + offset.1 - now.y, r.width, r.height));
+            }
+        }
         for around in self.look(doc, |p| p.scrollers(node)).unwrap_or_default() {
             let to = self.look(doc, |p| {
                 let (outer, border, b) = (p.rect(around)?, p.border(around), p.scroller(around)?);
-                let r = p.target(node, Some(around), (b.rect.width, b.rect.height))?;
+                let r = p.target(node, part, Some(around), (b.rect.width, b.rect.height))?;
                 let inside = Rect::new(r.x - outer.x - border[3], r.y - outer.y - border[0], r.width, r.height);
                 Some(place(inside, (b.offset.x, b.offset.y), (b.rect.width, b.rect.height)))
             });
@@ -421,7 +442,7 @@ pub(crate) trait Scrolls {
             }
             let view = p.layout.viewport();
             let size = (view.width, view.height);
-            let now = p.target(node, None, size)?;
+            let now = p.target(node, part, None, size)?;
             // To go to what sticks is to go where it belongs: it is in view
             // anyway. Only who wants no more than that can stay.
             let (dx, dy) = stuck(p.layout, p.fonts, &mut p.index.borrow_mut(), p.scroll, node);

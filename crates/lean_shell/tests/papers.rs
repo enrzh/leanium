@@ -42,12 +42,17 @@ fn pdf(pages: &[&str], trailer: &str) -> Vec<u8> {
     out.into_bytes()
 }
 
+/// Words that go on in the next line and on the next page.
+const ENDS: &str = "BT /F 24 Tf 20 150 Td (A long exam-) Tj 0 -30 Td (ple of the first) Tj ET";
+const GOES_ON: &str = "BT /F 24 Tf 20 150 Td (page ends here) Tj ET";
 const RED: &str = "1 0 0 rg 0 0 300 200 re f";
 const BLUE: &str = "0 0 1 rg 0 0 300 200 re f";
 /// A text, below it a link to the second page, to the web, and one with a script.
 const TEXT: &str = "%/Annots [<< /Type /Annot /Subtype /Link /Rect [20 20 80 50] /Dest [5 0 R /Fit] >> \
     << /Type /Annot /Subtype /Link /Rect [100 20 160 50] /A << /S /URI /URI (http://127.0.0.1:1/there) >> >> \
-    << /Type /Annot /Subtype /Link /Rect [180 20 240 50] /A << /S /URI /URI (javascript:alert\\(1\\)) >> >>]
+    << /Type /Annot /Subtype /Link /Rect [180 20 240 50] /A << /S /URI /URI (javascript:alert\\(1\\)) >> >> \
+    << /Type /Annot /Subtype /Link /Rect [20 60 80 90] /Dest [5 0 R /XYZ 0 100 0] >> \
+    << /Type /Annot /Subtype /Link /Rect [100 60 160 90] /A << /S /URI /URI (mailto:a@b.test) >> >>]
 BT /F 24 Tf 20 150 Td (Hello wide world) Tj ET";
 const MORE: &str = "BT /F 24 Tf 20 150 Td (A World of text) Tj ET";
 
@@ -55,6 +60,7 @@ const MORE: &str = "BT /F 24 Tf 20 150 Td (A World of text) Tj ET";
 fn file(path: &str) -> (&'static str, Vec<u8>) {
     match path {
         "/text.pdf" => ("x-a: b", pdf(&[TEXT, MORE], "")),
+        "/lines.pdf" => ("x-a: b", pdf(&[ENDS, GOES_ON, GOES_ON], "")),
         "/bill.pdf" => ("x-a: b", pdf(&[RED, BLUE], "")),
         // Its pages take long enough for somebody to end the process meanwhile.
         "/slow.pdf" => ("x-a: b", pdf(&[RED, BLUE].map(|c| format!("{c}\n").repeat(20_000)).each_ref().map(String::as_str), "")),
@@ -365,5 +371,83 @@ fn links_lead_to_pages_and_to_the_web() {
             _ => None,
         });
         assert_eq!(to, ("http://127.0.0.1:1/there".into(), false, true));
+    });
+}
+
+#[test]
+fn a_link_leads_to_a_place_on_a_page_and_mail_to_nowhere() {
+    let _alone = alone();
+    let base = serve();
+    read("/text.pdf", |s| {
+        assert_eq!(finds(s, "hello"), 1);
+        let hello = marks(s, 1).0[0];
+        s.command(Command::Find(String::new()), Instant::now());
+        let place = |x: f32, y: f32| (hello.x + (x - 20.0) * 96.0 / 72.0, hello.y + (168.5 - y) * 96.0 / 72.0);
+        let click = |s: &mut PageSession, at: (f32, f32)| {
+            [MouseKind::Move, MouseKind::Down(0), MouseKind::Up(0)].into_iter().for_each(|kind| mouse(s, kind, at));
+        };
+        click(s, place(40.0, 75.0));
+        let url = until(s, "the place", |u| match u {
+            Update::SameDocument { url, .. } => Some(url.clone()),
+            _ => None,
+        });
+        assert!(url.ends_with("#page=2&down=32768"), "{url}");
+        // As on any other page.
+        click(s, place(120.0, 75.0));
+        assert!(!live(s).iter().any(|u| matches!(u, Update::Navigate { .. } | Update::SameDocument { .. })));
+    });
+    // The middle of the second page, also for a new document. Others are pages that there are not.
+    let place = |fragment: &str| visit(&format!("{base}/text.pdf#{fragment}"), |s| s.anchor());
+    let (first, second) = (place("page=1&down=0").unwrap(), place("page=2&down=0").unwrap());
+    assert!(second > first + 266.0);
+    assert!((place("page=2&down=32768").unwrap() - second - 133.3).abs() < 1.0);
+    for bad in ["page=0&down=1", "page=9&down=1", "page=2&down=70000", "page=2&down=-1", "page=&down="] {
+        assert_eq!(place(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn matches_go_over_ends_and_all_can_be_selected() {
+    let _alone = alone();
+    read("/lines.pdf", |s| {
+        assert_eq!(finds(s, "long example of"), 1);
+        assert_eq!(marks(s, 2).0.len(), 2);
+        assert_eq!(finds(s, "first page"), 1);
+        let (parts, _) = marks(s, 2);
+        assert!(parts[1].y > parts[0].y + 200.0, "{parts:?}");
+        assert_eq!(finds(s, "page"), 2);
+        assert_eq!(finds(s, "here page ends"), 1);
+        s.command(Command::Find(String::new()), Instant::now());
+        let mods = Mods { meta: cfg!(target_os = "macos"), ctrl: !cfg!(target_os = "macos"), ..Mods::default() };
+        s.command(Command::Key { key: Key::Text("a".into()), mods, down: true, paste: None }, Instant::now());
+        live(s);
+        assert!(s.overlay().selection.len() >= 4);
+        let text = copied(s);
+        assert!(text.starts_with("A long") && text.matches("page ends here").count() == 2, "{text:?}");
+    });
+}
+
+/// The document moves on while the pointer rests below the window.
+#[test]
+fn selecting_scrolls_the_file() {
+    let _alone = alone();
+    visit(&format!("{}/lines.pdf", serve()), |s| {
+        let most = s.paint(|layout, _, _| layout.content_size().height).unwrap() - 400.0;
+        assert!(most > 100.0);
+        assert_eq!(finds(s, "long"), 1);
+        let long = marks(s, 1).0[0];
+        s.command(Command::Find(String::new()), Instant::now());
+        let at = (long.x + 1.0, long.y + long.height / 2.0);
+        for (kind, at) in [(MouseKind::Move, at), (MouseKind::Down(0), at), (MouseKind::Move, (300.0, 500.0))] {
+            mouse(s, kind, at);
+        }
+        let start = Instant::now();
+        while s.scroll().1 < most - 1.0 {
+            live(s);
+            assert!(start.elapsed() < Duration::from_secs(20), "{:?}", s.scroll());
+        }
+        mouse(s, MouseKind::Up(0), (300.0, 500.0));
+        let text = copied(s);
+        assert!(text.starts_with("long") && text.contains("page ends"), "{text:?}");
     });
 }

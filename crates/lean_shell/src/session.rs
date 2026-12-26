@@ -1197,6 +1197,9 @@ pub struct PageSession<'a> {
     last_entry: u32,
     /// What the fragment of the URL is for has been looked for.
     met: bool,
+    /// The page was shown without it. It is scrolled to when it comes, unless the user has
+    /// scrolled by then.
+    late_target: bool,
     /// The user looks for text.
     search: Option<find::Search>,
     framed: bool,
@@ -1413,6 +1416,7 @@ impl<'a> PageSession<'a> {
             entry: 0,
             last_entry: 0,
             met: false,
+            late_target: false,
             search: None,
             framed: *framed,
             passages,
@@ -1481,6 +1485,7 @@ impl<'a> PageSession<'a> {
         s.place_frames();
         s.autofocus();
         s.refresh_now();
+        s.await_target();
         true
     }
 
@@ -1525,6 +1530,7 @@ impl<'a> PageSession<'a> {
         }
         s.autofocus();
         s.refresh();
+        s.await_target();
         let left = {
             let frames = &s.services.borrow().frames;
             let left = frames.desk.borrow_mut().left.remove(&frames.seat.me);
@@ -1544,13 +1550,13 @@ impl<'a> PageSession<'a> {
         let failures = Failures { errors: None, services: self.services.clone() };
         let PageSession {
             engine, loading, again, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
-            security, budget, page_url, base, url, entry, last_entry, met, search, framed, passages, passage, states, title, bridge, before, pending, adopted, seen, assets,
+            security, budget, page_url, base, url, entry, last_entry, met, late_target, search, framed, passages, passage, states, title, bridge, before, pending, adopted, seen, assets,
             poll_at, poll, visible, hidden_since, frozen, frost, settled_pool, updates, input, defaults, listens, known, show,
             observed, parked, exit, inputs, used, printed, turn, gives, holds, _failures: _,
         } = self;
         PageSession {
             engine, loading, again, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
-            security, budget, page_url, base, url, entry, last_entry, met, search, framed, passages, passage, states, title, bridge, before, pending, adopted, seen, assets,
+            security, budget, page_url, base, url, entry, last_entry, met, late_target, search, framed, passages, passage, states, title, bridge, before, pending, adopted, seen, assets,
             poll_at, poll, visible, hidden_since, frozen, frost, settled_pool, updates, input, defaults, listens, known, show,
             observed, parked, exit, inputs, used, printed, turn, gives, holds, _failures: failures,
         }
@@ -1964,6 +1970,7 @@ impl<'a> PageSession<'a> {
                 .map(|r| r.y),
             None => decode(fragment, false).eq_ignore_ascii_case("top").then_some(0.0),
         })
+        .or_else(|| self.paper_place(fragment))
     }
 
     /// The origin and the policies of the document. Its
@@ -2087,6 +2094,7 @@ impl<'a> PageSession<'a> {
         add(self.again_at(now));
         add(self.search_at(now).filter(|_| self.visible));
         add(self.words_at());
+        add(self.pull_at());
         add(self.read_at());
         if self.visible && self.is_held(now) && self.is_outdated() {
             add(Some(self.pace.next));
@@ -2390,6 +2398,7 @@ impl<'a> PageSession<'a> {
             return self.freeze();
         }
         self.view.borrow_mut().end_frame();
+        self.pull(now);
         self.play(now);
         let mut arrived = false;
         let was_parsing = self.is_parsing();
@@ -2916,6 +2925,7 @@ impl<'a> PageSession<'a> {
         self.meet_fragment();
         self.meet_passage();
         let new = !self.is_held(Instant::now()) && self.refresh_now();
+        self.reach_target();
         let new = self.seek_caret() || new;
         self.view.borrow_mut().end_frame();
         new
@@ -3324,7 +3334,13 @@ impl<'a> PageSession<'a> {
                 let found = images::find(doc, styles, base, cx, roots);
                 for e in found.elements {
                     let Ok(request) = e.request else {
-                        images.by_node.remove(&e.node);
+                        // It has failed already, under a key that no address has.
+                        let shown = (String::new(), 1.0);
+                        images.failed.insert(String::new());
+                        if images.by_node.get(&e.node) != Some(&shown) {
+                            arrived.push(e.node);
+                            images.by_node.insert(e.node, shown);
+                        }
                         continue;
                     };
                     let key = pictures::key_of(&request);
@@ -3714,6 +3730,7 @@ impl<'a> PageSession<'a> {
             }
             old
         };
+        self.late_target &= old == (x, y);
         self.show_near();
         self.page_moved();
         self.load_near();
@@ -3940,6 +3957,25 @@ impl<'a> PageSession<'a> {
         }
     }
 
+    /// The page is shown now. What its fragment is for may be further down in a document that
+    /// is still arriving.
+    fn await_target(&mut self) {
+        let lacks = |f: &str| !f.is_empty() && self.engine.doc(|d| fragment_target(d, f)).is_none();
+        self.late_target = !self.is_loaded() && self.url.fragment().is_some_and(lacks);
+    }
+
+    /// Scrolls to it once it is there and laid out.
+    fn reach_target(&mut self) {
+        if !(self.late_target && self.met) || self.is_dirty() {
+            return;
+        }
+        self.late_target = false;
+        let fragment = self.url.fragment().unwrap_or("").to_owned();
+        if self.engine.doc(|d| fragment_target(d, &fragment)).is_some() {
+            self.go_to_target(&fragment);
+        }
+    }
+
     /// The user is led to a node: shows it if it is in something that is
     /// `hidden=until-found`, after a `beforematch` for it, or in a closed
     /// `<details>`. Script may take it out of the document meanwhile.
@@ -3983,14 +4019,18 @@ impl<'a> PageSession<'a> {
 
     /// Scrolls to the fragment of the URL and marks its element as `:target`.
     fn follow_fragment(&mut self) {
-        self.met = true;
+        (self.met, self.late_target) = (true, false);
         self.mark_target();
         let fragment = self.url.fragment().unwrap_or("").to_owned();
         if let Some(target) = self.engine.doc(|d| fragment_target(d, &fragment)) {
             self.uncover(target);
         }
         self.refresh_now();
-        if let Some(target) = self.engine.doc(|d| fragment_target(d, &fragment)) {
+        self.go_to_target(&fragment);
+    }
+
+    fn go_to_target(&mut self, fragment: &str) {
+        if let Some(target) = self.engine.doc(|d| fragment_target(d, fragment)) {
             if self.rect_of(target).is_some() {
                 return self.scroll_into_view(target, ScrollAlign::Start);
             }

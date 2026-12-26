@@ -1175,6 +1175,25 @@ fn a_picture_in_a_frame_is_a_document() {
     assert!(Arrived::fetch(&client(), &Navigation::to(server.url("/b.png")), options()).is_err());
 }
 
+/// An address that is none will never bring a picture, whether script waits for it or not.
+#[test]
+fn a_picture_without_a_real_address_is_its_text() {
+    for script in ["", "<script>0</script>"] {
+        let page = format!("<!doctype html><style>body{{margin:0;font:16px/20px sans-serif}}div{{width:300px}}</style>
+            <div id=d><img id=a src='http://[' width=40 height=70 alt='Portrait of a person'></div>{script}");
+        let server = Server::start(vec![route("/p.html", "text/html", &page)]);
+        let client = Arc::new(Client::new(Default::default()));
+        open(&client, server.url("/p.html"), |p| {
+            let high = |p: &mut Page| p.eval("d.offsetHeight");
+            p.until("the text", |p| high(p) == "20");
+            p.eval(&format!("a.src = '{}'; 0", "data:image/svg+xml,<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"9\" height=\"9\"/>"));
+            p.until("the picture", |p| p.eval("a.naturalWidth + ' ' + a.height") == "9 70");
+            p.eval("a.src = 'http://['; 0");
+            p.until("the text again", |p| high(p) == "20");
+        });
+    }
+}
+
 /// A picture keeps its place until it is known that it will not come. Then its
 /// text is there instead, also for the script that hears of it.
 #[test]

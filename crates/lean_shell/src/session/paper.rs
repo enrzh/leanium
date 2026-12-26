@@ -124,6 +124,26 @@ impl PageSession<'_> {
         }
     }
 
+    /// Where a fragment like `#page=2&down=9` leads, in page coordinates: the browser makes
+    /// these for links in the file, but anybody can write one.
+    pub(super) fn paper_place(&self, fragment: &str) -> Option<f32> {
+        let (page, down) = fragment.strip_prefix("page=")?.split_once("&down=")?;
+        let (page, down) = (page.parse::<u32>().ok()?.checked_sub(1)?, down.parse::<u16>().ok()?);
+        self.texts(|_| ())?;
+        self.know_sheets();
+        let area = self.sheet_area(page)?;
+        Some(area.y + area.height * f32::from(down) / f32::from(u16::MAX))
+    }
+
+    /// Selects all of the file. `false` if there is none.
+    pub(super) fn choose_paper(&mut self) -> bool {
+        let any = self.texts(Texts::choose_all) == Some(true);
+        if any {
+            self.update_listens();
+        }
+        any
+    }
+
     /// Whether something of the pages is selected, or is being.
     pub(super) fn has_chosen(&self) -> bool {
         self.texts(|t| t.chosen.is_some()) == Some(true)
@@ -163,6 +183,10 @@ impl PageSession<'_> {
                 chosen.to = to;
             }
         });
+    }
+
+    pub(super) fn is_choosing_paper(&self) -> bool {
+        self.texts(|t| t.dragging) == Some(true)
     }
 
     /// The pointer is up again.

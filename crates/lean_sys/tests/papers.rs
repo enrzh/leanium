@@ -148,6 +148,7 @@ fn links_to_the_web_and_to_pages() {
         action(70, "/S /GoToR /F (other.pdf) /D [0 /Fit]"),
         action(80, "/S /URI /URI (b.html)"),
         action(90, "/S /Named /N /NextPage"),
+        action(110, "/S /URI /URI (mailto:a@b.test)"),
         "<< /Type /Annot /Subtype /Text /Rect [100 100 110 120] /Contents (note) >>".to_owned(),
     ];
     let objects = [
@@ -159,7 +160,7 @@ fn links_to_the_web_and_to_pages() {
     ];
     let words = Paper::open(&file(&objects, "")).unwrap().words(0).unwrap();
     let goals: Vec<_> = words.links.iter().map(|l| l.1.clone()).collect();
-    assert_eq!(goals, [Goal::Web("https://a.test/b?c=d".into()), Goal::Page(1), Goal::Page(0)]);
+    assert_eq!(goals, [Goal::Web("https://a.test/b?c=d".into()), Goal::Page(1, None), Goal::Page(0, Some(0.5)), Goal::Web("mailto:a@b.test".into())]);
     assert!(near(words.links[1].0, [0.033, 0.4, 0.067, 0.5]), "{:?}", words.links[1].0);
     assert_eq!(words.text, "");
 }

@@ -10,7 +10,7 @@ use lean_js::{
     MediaControl, PointerInput, PointerOutcome, TopLayerKind, Transfer, TransferAccess, TrustedEvent,
 };
 use lean_layout::HitResult;
-use lean_paint::Rect;
+use lean_paint::{Point, Rect};
 use lean_style::{Appearance, ComputedStyle, Cursor, Display, ElementState, LengthPercentage, StyleMap, TextAlign, TextTransform, Url};
 
 use super::clicked::Clicked;
@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 
 mod access;
 mod caret;
+mod pull;
 mod spelling;
 mod logins;
 pub use logins::{Login, LoginField};
@@ -146,6 +147,12 @@ pub(super) struct Input {
     pub edit: Option<Edit>,
     /// The caret has moved, and the field is to be scrolled to it.
     seeks_caret: bool,
+    /// The user has moved it, and the page is to be scrolled to it.
+    follows_caret: bool,
+    /// The same for that of a script, which moves it later.
+    awaited: Option<caret::Awaited>,
+    /// Something is selected with the pointer beyond the edge of what is scrolled.
+    pull: Option<pull::Pull>,
     /// The focus came by keyboard.
     ring: bool,
     /// The next focus change comes from the keyboard.
@@ -321,6 +328,19 @@ struct Stop {
     height: f32,
 }
 
+/// The one that is closest to a point: first by lines, then in the line.
+fn closest(stops: &[Stop], x: f32, y: f32) -> Option<usize> {
+    let away = |s: &Stop| {
+        let dy = (s.top - y).max(y - s.top - s.height).max(0.0);
+        (dy, (s.x - x).abs())
+    };
+    let near = stops.iter().enumerate().min_by(|a, b| {
+        let (a, b) = (away(a.1), away(b.1));
+        a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
+    });
+    near.map(|(i, _)| i)
+}
+
 impl PageSession<'_> {
     // ----- events for scripts -----
 
@@ -484,15 +504,7 @@ impl PageSession<'_> {
             return;
         }
         match (kind, hit) {
-            (MouseKind::Move, Some(_)) => {
-                if self.input.selecting {
-                    self.place_caret(point, true);
-                } else if self.input.selecting_page && self.input.buttons & 1 != 0 {
-                    self.select_to(point);
-                } else if self.input.buttons & 1 != 0 {
-                    self.choose_to(point);
-                }
-            }
+            (MouseKind::Move, _) => self.select_on(point, now),
             (MouseKind::Down(button), Some(hit)) => self.pressed(hit, button, mods, now),
             (MouseKind::Up(button), _) => self.released(target, button, mods),
             _ => {}
@@ -615,6 +627,7 @@ impl PageSession<'_> {
     fn released(&mut self, target: Option<NodeId>, button: u8, mods: Mods) {
         self.input.buttons &= ![1, 4, 2].get(button as usize).copied().unwrap_or(0);
         self.input.selecting = false;
+        self.input.pull = None;
         if std::mem::take(&mut self.input.selecting_page) && self.selection().is_none() {
             self.input.selection = None;
             self.update_listens();
@@ -1246,6 +1259,7 @@ impl PageSession<'_> {
             self.input.composing = None;
             self.focus_left(old);
             self.rewind_field();
+            (self.input.follows_caret, self.input.awaited) = (false, None);
         }
         let kind = to.and_then(|n| self.engine.doc(|d| forms::text_kind(d, n)));
         self.input.ring = to.is_some() && self.input.by_key;
@@ -1261,7 +1275,7 @@ impl PageSession<'_> {
             Edit { node, kind, text, reported: value }
         });
         // A press puts the caret elsewhere before that is done.
-        self.input.seeks_caret = !self.input.by_key;
+        self.input.seeks_caret = !self.input.by_key || kind == Some(TextKind::Area);
         if self.input.popup.is_some() && self.input.popup != to {
             self.input.popup = None;
             self.updates.push(Update::Popup(None));
@@ -1354,6 +1368,9 @@ impl PageSession<'_> {
             // Whoever uses the keyboard wants to see where he is.
             self.view.borrow_mut().shows_focus = true;
             self.show_focus();
+        }
+        if down && !key.is_modifier() {
+            self.await_caret();
         }
         let (name, code, number) = key.names();
         let fields = |key_code: u32, char_code: u32| {
@@ -1452,6 +1469,9 @@ impl PageSession<'_> {
             if self.copy_from_paper() {
                 return true;
             }
+        }
+        if self.input.edit.is_none() && mods.primary() && matches!(key, Key::Text(t) if t.eq_ignore_ascii_case("a")) && self.choose_paper() {
+            return true;
         }
         let Some(focus) = self.input.focus else { return false };
         if self.input.edit.is_some() {
@@ -1646,7 +1666,7 @@ impl PageSession<'_> {
         }
         self.login_typed(node, kind_of);
         self.tell_caret();
-        self.input.seeks_caret = true;
+        (self.input.seeks_caret, self.input.follows_caret) = (true, true);
         self.fire(node, "input", fields());
         self.sync_edit();
         self.judge_again(node);
@@ -1659,6 +1679,7 @@ impl PageSession<'_> {
             return;
         }
         self.sync_edit();
+        self.await_caret();
         let Some(e) = &self.input.edit else { return };
         let (node, selected, chosen) = (e.node, e.text.selection(), e.text.selected().to_owned());
         if self.input.composing.is_none() {
@@ -1764,12 +1785,17 @@ impl PageSession<'_> {
             Key::Right => right,
             Key::Up if area && !line => Motion::Up,
             Key::Down if area && !line => Motion::Down,
+            Key::PageUp | Key::PageDown if area => {
+                self.page_in_area(*key == Key::PageDown, mods.shift);
+                return true;
+            }
             Key::Up => Motion::Top,
             Key::Down => Motion::Bottom,
             Key::Home => Motion::Start,
             Key::End => Motion::End,
             _ => return false,
         };
+        self.input.follows_caret = true;
         self.edit_caret(|t| t.move_caret(motion, mods.shift));
         true
     }
@@ -1895,28 +1921,47 @@ impl PageSession<'_> {
         let count = |offset: usize| e.text.text()[..offset].chars().count();
         let sel = e.text.selection();
         let within = |x: f32| x.clamp(content.x - 1.0, content.right());
+        // A text area is scrolled up to its border.
+        let area = e.kind == TextKind::Area;
+        let seen = if area { self.inside(focus, rect) } else { (f32::MIN, f32::MAX) };
         if let Some(range) = &self.input.composing {
             let (from, to) = (count(range.start.min(e.text.text().len())), count(range.end.min(e.text.text().len())));
             let mut marked = lines(&stops, from.min(stops.len() - 1), to.min(stops.len() - 1), within);
             for r in &mut marked {
                 (r.y, r.height) = (r.y + r.height - 1.0, 1.0);
             }
+            marked.retain(|r| r.y >= seen.0 && r.bottom() <= seen.1);
             out.composed = marked;
         }
         if sel.is_empty() {
             let s = stops[count(e.text.caret()).min(stops.len() - 1)];
             // Script can scroll a field away from the caret.
             let shown = s.x > content.x - 1.5 && s.x < content.right() + 1.5;
-            if s.top < content.bottom() && (shown || e.kind == TextKind::Area) {
+            let (top, bottom) = (s.top.max(seen.0), (s.top + s.height).min(seen.1));
+            if s.top < content.bottom() && bottom - top > 1.0 && (shown || area) {
                 // Beside the last letter, but not below the border or the ring.
                 let x = within(s.x).min((content.right() - 1.0).max(content.x - 1.0));
-                out.caret = Some(Rect::new(x, s.top, 1.0, s.height));
+                out.caret = Some(Rect::new(x, top, 1.0, bottom - top));
             }
             return out;
         }
         let (from, to) = (count(sel.start).min(stops.len() - 1), count(sel.end).min(stops.len() - 1));
         out.selection = lines(&stops, from, to, within);
+        if area {
+            for r in &mut out.selection {
+                let (top, bottom) = (r.y.max(seen.0), r.bottom().min(seen.1));
+                (r.y, r.height) = (top, bottom - top);
+            }
+            out.selection.retain(|r| r.height > 0.0);
+        }
         out
+    }
+
+    /// From where to where something is seen in a control that has this border box.
+    fn inside(&self, node: NodeId, r: Rect) -> (f32, f32) {
+        let v = self.view.borrow();
+        let style = v.styles.as_ref().and_then(|s| s.get(node));
+        style.map_or((r.y, r.bottom()), |s| (r.y + s.visual.border_top_width, r.bottom() - s.visual.border_bottom_width))
     }
 
     /// Where each character of the edited field begins, and the area of the text.
@@ -1927,15 +1972,17 @@ impl PageSession<'_> {
         let st = v.styles.as_ref()?.get(e.node)?.clone();
         let content = content_box(rect, &st);
         let size = st.text.font_size;
-        let mut pitch = 1.2 * size;
         let line = |x: f32, middle: f32| Stop { x, top: middle - 0.6 * size, height: 1.2 * size };
-        let middle = if e.kind == TextKind::Area { content.y + 0.6 * size } else { content.y + content.height / 2.0 };
+        let area = e.kind == TextKind::Area;
+        let moved = v.layout.as_ref().filter(|_| area).and_then(|l| l.field_scroll(e.node, &mut v.index.borrow_mut()));
+        let moved = moved.map_or(Point::default(), |m| m.0);
+        let middle = if area { content.y + 0.6 * size - moved.y } else { content.y + content.height / 2.0 };
         let align = match st.text.text_align {
             TextAlign::Center => 0.5,
             TextAlign::Right | TextAlign::End => 1.0,
             _ => 0.0,
         };
-        let start = content.x + align * content.width;
+        let start = content.x + align * content.width - moved.x;
         let text = e.text.text();
         if text.is_empty() {
             return Some((vec![line(start, middle)], content));
@@ -1943,12 +1990,7 @@ impl PageSession<'_> {
         let mut stops = Vec::with_capacity(text.len() + 1);
         let mut last = line(start, middle);
         let (shown, rows) = v.layout.as_ref()?.field_lines(v.fonts.as_ref()?, e.node).unwrap_or_default();
-        if let [first, second, ..] = &rows[..] {
-            pitch = match (second.baseline - first.baseline).abs() {
-                same if same < 1.0 => pitch,
-                other => other,
-            };
-        }
+        let pitch = rows.first().map(|r| r.height).filter(|h| *h >= 1.0).unwrap_or(1.2 * size);
         let mut rows = rows.iter().filter(|r| !r.edges.is_empty()).peekable();
         let mut row: Option<&lean_layout::FieldLine> = None;
         // Where the characters of the value are in what is shown. `text-transform` can make
@@ -1995,15 +2037,7 @@ impl PageSession<'_> {
         let fixed = self.rect_of(node).is_some_and(|r| r.1);
         let scroll = if fixed { (0.0, 0.0) } else { self.view.borrow().scroll };
         let (x, y) = (point.0 + scroll.0, point.1 + scroll.1);
-        let away = |s: &Stop| {
-            let dy = (s.top - y).max(y - s.top - s.height).max(0.0);
-            (dy, (s.x - x).abs())
-        };
-        let near = stops.iter().enumerate().min_by(|a, b| {
-            let (a, b) = (away(a.1), away(b.1));
-            a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
-        });
-        let Some(index) = near.map(|(i, _)| i) else { return };
+        let Some(index) = closest(&stops, x, y) else { return };
         self.edit_caret(|t| {
             let offset = t.text().char_indices().nth(index).map_or(t.text().len(), |(i, _)| i);
             t.place(offset, extend);

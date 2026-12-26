@@ -27,10 +27,13 @@ use crate::nodes::Nodes;
 use crate::turn::{inner_style, is_inner, map_style, Turn};
 use crate::{ImageResolver, ResolvedImage};
 
-/// Deepest box nesting. Elements further down are laid out as if they were
-/// children of the box at the limit, which is also what HTML parsers in
-/// browsers do.
+/// Deepest nesting of boxes of any kind, and of inline boxes in a block. Elements further
+/// down have plain blocks, see `plain`: all that goes through those does so with
+/// [`deep`](crate::engine::deep) or without recursion.
 const MAX_DEPTH: usize = 512;
+/// Deepest nesting of plain blocks. Elements even further down are laid out as if they were
+/// children of the box at the limit, which is also what HTML parsers in browsers do.
+const MAX_PLAIN: usize = 4096;
 /// The most bytes of text that the style makes in a document: `content`,
 /// counters and markers. The rest is cut off. A rule can put a long text
 /// into each of very many elements. A million numbered lines take 7 MB.
@@ -661,6 +664,14 @@ pub fn content_shift(st: &ComputedStyle) -> Option<f32> {
     }
 }
 
+/// Whether this is the box of a picture that has failed, with its text, and so high as the
+/// page says: what does not fit is not to be seen over what comes next.
+pub fn cuts_text(doc: &Document, node: NodeId, kind: Kind, st: &ComputedStyle) -> bool {
+    let l = &st.layout;
+    let fixed = !crate::sized::is_auto(&l.height) || !matches!(l.max_height, Size::None);
+    kind == Kind::Block && fixed && doc.tag(node) == Some(a::IMG) && doc.is_html_element(node)
+}
+
 pub fn clips(st: &ComputedStyle) -> bool {
     st.layout.overflow_x != Overflow::Visible
         || st.layout.overflow_y != Overflow::Visible
@@ -889,9 +900,23 @@ impl<'a> Builder<'a> {
             return;
         }
         // Table columns only carry sizes.
-        if self.ctx.len() + self.depth >= MAX_DEPTH {
+        let depth = self.ctx.len() + self.depth;
+        if depth >= MAX_DEPTH {
             self.entangled |= self.part;
-            self.enter(node, (style, style), deco, false, list);
+            let (kind, class) = match class_of(&st) {
+                Class::Inline if box_kind(&st) == Kind::Inline => (Kind::Inline, Class::Inline),
+                _ => (Kind::Block, Class::Block),
+            };
+            // A line has a piece of each inline box that is open.
+            let lines = self.ctx.len() - self.base();
+            let boxed = depth < MAX_PLAIN && (kind == Kind::Block || lines < MAX_DEPTH);
+            let mut style = style;
+            if boxed {
+                self.tree.plain = true;
+                style = self.derive(style, if kind == Kind::Block { PLAIN } else { PLAIN_INLINE });
+                self.open(kind, class, style, Some(node), 0);
+            }
+            self.enter(node, (style, style), deco, boxed, list);
             return;
         }
         let kind = box_kind(&st);
@@ -910,6 +935,9 @@ impl<'a> Builder<'a> {
         }
         if is_root || html && tag == a::FIELDSET {
             flags |= BFC;
+        }
+        if cuts_text(self.doc, node, kind, &st) {
+            flags |= CLIP;
         }
         self.open(kind, class_of(&st), style, Some(node), flags);
         if html && tag == a::LEGEND && kind == Kind::Block {
@@ -2855,6 +2883,9 @@ const LEAD: u8 = 9;
 const DISC: u8 = 10;
 const CIRCLE: u8 = 11;
 const SQUARE: u8 = 12;
+/// For what is nested too deep, see `plain`.
+const PLAIN: u8 = 13;
+const PLAIN_INLINE: u8 = 14;
 /// The style itself, see `turn::map_style`; plus 8 times the space around it
 /// and the number of its mode.
 const MAPPED: u8 = 16;
@@ -3294,6 +3325,41 @@ fn triangle(st: &mut ComputedStyle, down: bool) {
     v.border_left_style = BorderStyle::Solid;
 }
 
+/// The style for the box of an element that is nested very deep: it has its size, edges and
+/// background, but it stays in the flow, and nothing in it asks for more than a walk through
+/// the blocks around it.
+fn plain(of: &ComputedStyle, display: Display) -> ComputedStyle {
+    let mut st = of.anonymous_child(display);
+    st.visual = of.visual.clone();
+    let (from, to) = (&*of.layout, Rc::make_mut(&mut st.layout));
+    let size = |s: &Size, other: Size| match s {
+        Size::Length(LengthPercentage::Px(_)) => s.clone(),
+        _ => other,
+    };
+    to.width = size(&from.width, Size::Auto);
+    to.height = size(&from.height, Size::Auto);
+    to.min_width = size(&from.min_width, Size::Auto);
+    to.min_height = size(&from.min_height, Size::Auto);
+    to.max_width = size(&from.max_width, Size::None);
+    to.max_height = size(&from.max_height, Size::None);
+    to.box_sizing = from.box_sizing;
+    to.margin_top = from.margin_top.clone();
+    to.margin_right = from.margin_right.clone();
+    to.margin_bottom = from.margin_bottom.clone();
+    to.margin_left = from.margin_left.clone();
+    to.padding_top = from.padding_top.clone();
+    to.padding_right = from.padding_right.clone();
+    to.padding_bottom = from.padding_bottom.clone();
+    to.padding_left = from.padding_left.clone();
+    to.turn = from.turn;
+    st
+}
+
+/// Whether a style is one of those.
+pub fn is_plain(derived: &Derived, style: u32) -> bool {
+    derived.iter().any(|(k, v)| *v == style && matches!(k.1, PLAIN | PLAIN_INLINE))
+}
+
 /// The style of an anonymous box, or of placeholder text.
 pub fn derive(
     styles: &mut Vec<Rc<ComputedStyle>>,
@@ -3308,6 +3374,8 @@ pub fn derive(
     let special = match variant {
         INNER_BOX => Some(inner_style(parent, false)),
         LEAD => Some(inner_style(parent, true)),
+        PLAIN => Some(plain(parent, Display::Block)),
+        PLAIN_INLINE => Some(plain(parent, Display::Inline)),
         MAPPED.. => Some(map_style(
             parent,
             Turn::from_bits((variant - MAPPED) / 8),

@@ -200,7 +200,10 @@ fn told_of(words: Words) -> media::Words {
     let links = words.links.into_iter().take(media::MAX_LINKS).filter_map(|(place, goal)| {
         let to = match goal {
             Goal::Web(address) => media::To::Web(address),
-            Goal::Page(number) => media::To::Sheet(u32::try_from(number).ok()?),
+            Goal::Page(number, down) => {
+                let down = down.map(|v| (v.clamp(0.0, 1.0) * f32::from(u16::MAX)).round() as u16);
+                media::To::Sheet(u32::try_from(number).ok()?, down)
+            }
         };
         Some(media::Link { area: area(place), to })
     });

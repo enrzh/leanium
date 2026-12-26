@@ -11,7 +11,8 @@
 //! is searched the text of all pages, up to [`TEXT`] bytes, and 12 bytes for each match.
 //!
 //! What comes from there is bounded and has been looked at by `lean_ipc`; a link gets here
-//! only with `http` or `https`, or as the number of a page, and is looked at once more.
+//! only with `http`, `https` or `mailto`, or as the number of a page and a place on it, and
+//! is looked at once more.
 
 use std::collections::VecDeque;
 use std::ops::{Range, RangeInclusive};
@@ -42,6 +43,8 @@ const COPY: usize = 16 << 20;
 const TELL: Duration = Duration::from_millis(150);
 /// More steps from match to match do not wait for one.
 const STEPS: usize = 16;
+/// So many characters more than a word has are looked at on both sides of the end of a page.
+const AROUND: usize = 64;
 /// So much more it counts to be above or below a line than beside it.
 const STEEP: f32 = 3.0;
 
@@ -58,6 +61,8 @@ pub(crate) enum Unit {
     Letter,
     Word,
     Line,
+    /// All pages from the first to the last, whatever the places on them.
+    All,
 }
 
 /// What the user has selected. Which characters these are is known when the words of
@@ -85,6 +90,9 @@ impl Chosen {
     fn part(&self, page: u32, words: &Words, size: (f32, f32)) -> Range<usize> {
         let (a, b) = if self.from.page <= self.to.page { (self.from, self.to) } else { (self.to, self.from) };
         let all = words.boxes.len();
+        if self.unit == Unit::All {
+            return 0..all;
+        }
         let start = if page == a.page { caret(words, a.at, size) } else { 0 };
         let end = if page == b.page { caret(words, b.at, size) } else { all };
         let (mut start, mut end) = (start.min(end), start.max(end));
@@ -153,15 +161,66 @@ fn slice(text: &str, part: Range<usize>) -> &str {
     text.get(from..to).unwrap_or("")
 }
 
-/// The matches of a folded word in the text of a page, by the numbers of characters.
+/// The matches of a folded word in the text of a page, by the numbers of characters. A line
+/// can end in one: a space stands for that, or nothing where a word is divided.
 fn matches(text: &str, what: &str) -> Vec<(u32, u32)> {
+    let mut all = matches_with(text, what, None);
+    if ['-', '\u{ad}', '\u{2010}'].iter().any(|h| text.contains(&[*h, '\n'][..].iter().collect::<String>())) {
+        // The hyphen may be one of the word, or only there for the end of the line.
+        for keep in [true, false] {
+            all.extend(matches_with(text, what, Some(keep)));
+        }
+        all.sort_unstable();
+        let mut end = 0;
+        all.retain(|m| {
+            let free = m.0 >= end;
+            end = if free { m.1 } else { end };
+            free
+        });
+    }
+    all
+}
+
+/// With `keep`, the parts of a divided word are put together, with the hyphen or without.
+fn matches_with(text: &str, what: &str, keep: Option<bool>) -> Vec<(u32, u32)> {
     let (mut folded, mut from) = (String::with_capacity(text.len()), Vec::with_capacity(text.len()));
-    for (i, c) in text.chars().enumerate() {
-        fold(&mut folded, c);
+    let mut chars = text.chars().enumerate().peekable();
+    let mut last = ' ';
+    while let Some((i, c)) = chars.next() {
+        let divides = matches!(c, '-' | '\u{ad}' | '\u{2010}') && last.is_alphabetic();
+        last = c;
+        match keep.filter(|_| divides && chars.peek().is_some_and(|n| n.1 == '\n')) {
+            Some(keep) => {
+                chars.next();
+                if keep {
+                    folded.push('-');
+                }
+            }
+            None => fold(&mut folded, c),
+        }
         from.resize(folded.len(), i as u32);
     }
     let found = folded.match_indices(what).filter(|m| !m.1.is_empty());
     found.filter_map(|(at, m)| Some((*from.get(at)?, *from.get(at + m.len() - 1)? + 1))).collect()
+}
+
+/// The first match that begins on one page, behind its first `start` characters, and ends on
+/// the next one: where it begins, how many characters that page has, and how many of the
+/// next one belong to it.
+fn across(before: &str, start: u32, text: &str, what: &str) -> Option<(u32, u32, u32)> {
+    let most = 2 * what.chars().count() + AROUND;
+    let count = before.chars().count();
+    let skipped = count.saturating_sub(most).max(start as usize);
+    let mut both: String = before.chars().skip(skipped).collect();
+    let end = count.checked_sub(skipped).filter(|n| *n > 0)? as u32;
+    let mut next = end;
+    if !both.ends_with('\n') {
+        both.push('\n');
+        next += 1;
+    }
+    both.extend(text.chars().take(most));
+    let (from, to) = matches(&both, what).into_iter().find(|m| m.0 < end && m.1 > next)?;
+    Some((skipped as u32 + from, count as u32, to - next))
 }
 
 /// A match: characters of a page.
@@ -170,6 +229,8 @@ pub(crate) struct Hit {
     pub page: u32,
     from: u32,
     to: u32,
+    /// So many at the start of the next page belong to it.
+    over: u32,
 }
 
 /// Something that is searched on all pages, one after the other.
@@ -180,6 +241,8 @@ struct Search {
     next: u32,
     hits: Vec<Hit>,
     more: bool,
+    /// The text of the page in front of the next one.
+    before: Option<Arc<str>>,
     /// By page.
     texts: Vec<Option<Arc<str>>>,
     kept: usize,
@@ -209,7 +272,17 @@ struct Work {
 enum Step {
     Words(u32),
     Copy(Chosen, u32),
-    Find(u64, u32, Arc<str>, Option<Arc<str>>),
+    Find(Find),
+}
+
+/// A page to be searched.
+struct Find {
+    id: u64,
+    page: u32,
+    what: Arc<str>,
+    text: Option<Arc<str>>,
+    /// The page in front of it, and up to where matches are known there.
+    before: Option<(Arc<str>, u32)>,
 }
 
 impl Work {
@@ -221,7 +294,12 @@ impl Work {
         let copy = || self.copy.as_ref().map(|c| Step::Copy(c.what, c.next));
         let find = || {
             let s = self.search.as_ref().filter(|s| !s.is_done(count))?;
-            Some(Step::Find(s.id, s.next, s.what.clone(), s.texts.get(s.next as usize).cloned().flatten()))
+            let text = s.texts.get(s.next as usize).cloned().flatten();
+            let known = s.hits.last().filter(|h| h.page + 1 == s.next).map_or(0, |h| h.to);
+            // What begins on the page before and goes on here may have begun there again.
+            let known = known.max(s.hits.last().filter(|h| h.page + 2 == s.next).map_or(0, |h| h.over));
+            let before = s.before.clone().map(|text| (text, known));
+            Some(Step::Find(Find { id: s.id, page: s.next, what: s.what.clone(), text, before }))
         };
         page.or_else(copy).or_else(find)
     }
@@ -232,11 +310,18 @@ impl Search {
         self.more || self.next >= count
     }
 
-    /// The matches on a page have been looked for.
-    fn add(&mut self, page: u32, found: Vec<(u32, u32)>) {
+    /// The matches on a page have been looked for, and the one that goes on there.
+    fn add(&mut self, page: u32, mut found: Vec<(u32, u32)>, across: Option<(u32, u32, u32)>) {
+        if let (Some((from, to, over)), Some(page)) = (across, page.checked_sub(1)) {
+            self.more |= self.hits.len() >= MOST;
+            if !self.more {
+                self.hits.push(Hit { page, from, to, over });
+            }
+            found.retain(|m| m.0 >= over);
+        }
         let room = MOST - self.hits.len().min(MOST);
         self.more |= found.len() > room;
-        self.hits.extend(found.into_iter().take(room).map(|(from, to)| Hit { page, from, to }));
+        self.hits.extend(found.into_iter().take(room).map(|(from, to)| Hit { page, from, to, over: 0 }));
         self.next = page + 1;
     }
 
@@ -297,9 +382,11 @@ fn run(paper: &Paper, count: u32, work: &Mutex<Work>, bell: &Bell) {
                     None => false,
                 }
             }
-            Step::Find(id, page, what, text) => {
+            Step::Find(Find { id, page, what, text, before }) => {
                 let text = text.or_else(|| paper.words(page).map(|words| words.text.into()));
                 let found = text.as_ref().map(|text| matches(text, &what)).unwrap_or_default();
+                let both = text.as_ref().zip(before.as_ref());
+                let over = both.and_then(|(text, (before, start))| across(before, *start, text, &what));
                 let mut w = lock(work);
                 match &mut w.search {
                     Some(s) => {
@@ -307,7 +394,8 @@ fn run(paper: &Paper, count: u32, work: &Mutex<Work>, bell: &Bell) {
                             s.keep(page, text);
                         }
                         if s.id == id {
-                            s.add(page, found);
+                            s.add(page, found, over);
+                            s.before = text;
                         }
                         let tell = s.is_done(count) || s.told.is_none_or(|t| t.elapsed() >= TELL);
                         if tell {
@@ -485,13 +573,25 @@ impl Texts {
         match to {
             To::Web(address) => {
                 let url = Url::parse(address).ok()?;
-                (matches!(url.scheme(), "http" | "https") && url.has_host()).then(|| url.into())
+                let web = matches!(url.scheme(), "http" | "https") && url.has_host();
+                (web || url.scheme() == "mailto").then(|| url.into())
             }
-            To::Sheet(page) => (*page < self.count).then(|| format!("#page={}", page + 1)),
+            To::Sheet(page, _) if *page >= self.count => None,
+            To::Sheet(page, None) => Some(format!("#page={}", page + 1)),
+            To::Sheet(page, Some(down)) => Some(format!("#page={}&down={}", page + 1, down)),
         }
     }
 
     // ----- what is selected -----
+
+    /// Selects all pages. Returns whether there are any.
+    pub fn choose_all(&mut self) -> bool {
+        let Some(last) = self.count.checked_sub(1) else { return false };
+        let (from, to) = (Spot { page: 0, at: (0.0, 0.0) }, Spot { page: last, at: (1.0, 1.0) });
+        self.chosen = Some(Chosen { from, to, unit: Unit::All });
+        self.dragging = false;
+        true
+    }
 
     /// What the selection covers of a page.
     pub fn marks(&mut self, page: u32) -> Vec<[f32; 4]> {
@@ -537,7 +637,7 @@ impl Texts {
             }
             let id = old.as_ref().map_or(0, |s| s.id + 1);
             let (texts, kept) = old.map_or((Vec::new(), 0), |s| (s.texts, s.kept));
-            w.search = Some(Search { id, what: what.into(), next: 0, hits: Vec::new(), more: false, texts, kept, told: None });
+            w.search = Some(Search { id, what: what.into(), next: 0, hits: Vec::new(), more: false, before: None, texts, kept, told: None });
         }
         self.start();
     }
@@ -602,14 +702,19 @@ impl Texts {
             let w = lock(&self.work);
             let Some(s) = &w.search else { return Default::default() };
             let from = s.hits.partition_point(|h| h.page < page);
-            s.hits.iter().skip(from).take_while(|h| h.page == page).copied().collect()
+            // The last one of the page before may go on here.
+            let over = from.checked_sub(1).and_then(|i| s.hits.get(i)).filter(|h| h.over > 0 && h.page + 1 == page);
+            over.into_iter().chain(s.hits.iter().skip(from).take_while(|h| h.page == page)).copied().collect()
         };
         if hits.is_empty() {
             return Default::default();
         }
         let Some(words) = self.words(page) else { return Default::default() };
         let (now, others): (Vec<Hit>, Vec<Hit>) = hits.into_iter().partition(|h| self.here == Some(*h));
-        let all = |hits: Vec<Hit>| hits.into_iter().flat_map(|h| places(&words, h.from as usize..h.to as usize)).collect();
+        let all = |hits: Vec<Hit>| {
+            let part = |h: &Hit| if h.page == page { h.from as usize..h.to as usize } else { 0..h.over as usize };
+            hits.iter().flat_map(|h| places(&words, part(h))).collect()
+        };
         (all(others), all(now))
     }
 }
@@ -649,7 +754,7 @@ mod tests {
                 x += 1000;
             }
         }
-        Words { text: text.into(), boxes, links: vec![Link { area: [0, 0, 1000, 2000], to: To::Sheet(0) }] }
+        Words { text: text.into(), boxes, links: vec![Link { area: [0, 0, 1000, 2000], to: To::Sheet(0, None) }] }
     }
 
     fn spot(page: u32, x: f32, y: f32) -> Spot {
@@ -694,12 +799,33 @@ mod tests {
         assert_eq!(matches("One\n TWO", "e two"), [(2, 8)]);
         // This one gets longer in lower case.
         assert_eq!(matches("\u{130}b", "b"), [(1, 2)]);
+        // Divided words, with a hyphen of their own or not.
+        assert_eq!(matches("an exam-\nple", "example"), [(3, 12)]);
+        assert_eq!(matches("well-\nknown", "well-known"), [(0, 11)]);
+        assert_eq!(matches("well-\nknown", "well"), [(0, 4)]);
+        assert_eq!(matches("1 -\n2", "1 - 2"), [(0, 5)]);
         assert!(matches("abc", "").is_empty() && matches("", "a").is_empty());
     }
 
     #[test]
+    fn words_are_found_from_one_page_to_the_next() {
+        assert_eq!(across("the first page", 0, "ends here", "page ends"), Some((10, 14, 4)));
+        assert_eq!(across("the first page\n", 0, "ends here", "page ends"), Some((10, 15, 4)));
+        assert_eq!(across("an exam-", 0, "ple", "example"), Some((3, 8, 3)));
+        // Not what is on one of them, nor what a match has already.
+        assert_eq!(across("a page", 0, "a page", "page"), None);
+        assert_eq!((across("a a", 3, "a", "a a"), across("a a", 0, "", "a a"), across("", 0, "a", "a")), (None, None, None));
+        let long = "x".repeat(500) + "one";
+        assert_eq!(across(&long, 0, &("two".to_owned() + &long), "one two"), Some((500, 503, 3)));
+
+        let mut s = Search { id: 0, what: "a a".into(), next: 1, hits: Vec::new(), more: false, before: None, texts: Vec::new(), kept: 0, told: None };
+        s.add(1, vec![(0, 3), (4, 7)], Some((5, 6, 1)));
+        assert_eq!(s.hits, [Hit { page: 0, from: 5, to: 6, over: 1 }, Hit { page: 1, from: 4, to: 7, over: 0 }]);
+    }
+
+    #[test]
     fn steps_go_round_once_all_is_searched() {
-        let hits: Vec<Hit> = [0, 2, 2, 5].map(|page| Hit { page, from: 0, to: 1 }).to_vec();
+        let hits: Vec<Hit> = [0, 2, 2, 5].map(|page| Hit { page, from: 0, to: 1, over: 0 }).to_vec();
         assert_eq!(next(&hits, None, false, 1, false), Some(1));
         assert_eq!(next(&hits, None, true, 1, false), Some(0));
         assert_eq!(next(&hits, None, false, 6, false), None);
@@ -711,10 +837,10 @@ mod tests {
 
     #[test]
     fn matches_and_text_are_bounded() {
-        let mut s = Search { id: 0, what: "a".into(), next: 0, hits: Vec::new(), more: false, texts: Vec::new(), kept: 0, told: None };
-        s.add(0, vec![(0, 1); MOST - 1]);
+        let mut s = Search { id: 0, what: "a".into(), next: 0, hits: Vec::new(), more: false, before: None, texts: Vec::new(), kept: 0, told: None };
+        s.add(0, vec![(0, 1); MOST - 1], None);
         assert!(!s.is_done(2));
-        s.add(1, vec![(0, 1); 5]);
+        s.add(1, vec![(0, 1); 5], None);
         assert_eq!((s.hits.len(), s.more, s.next), (MOST, true, 2));
         let text: Arc<str> = "x".repeat(TEXT / 2).into();
         (0..4).for_each(|page| s.keep(page, &text));
