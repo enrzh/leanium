@@ -70,6 +70,7 @@ mod pool;
 mod relief;
 mod render;
 mod scan;
+mod script_fonts;
 mod script_host;
 mod stream;
 mod scripts;

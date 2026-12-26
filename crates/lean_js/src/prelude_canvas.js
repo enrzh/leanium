@@ -990,7 +990,7 @@
     };
     return {
       CanvasRenderingContext2D, OffscreenCanvasRenderingContext2D, CanvasGradient, CanvasPattern, Path2D, TextMetrics,
-      ImageBitmap, OffscreenCanvas, createImageBitmap, flush, leaves, resized,
+      ImageBitmap, OffscreenCanvas, createImageBitmap, flush, leaves, resized, parseFont,
       getContext: (canvas, type, options) => contextOf(canvas, type, options, CanvasRenderingContext2D),
       toDataURL(canvas, type, quality) {
         const file = encoded(canvas, type, quality);

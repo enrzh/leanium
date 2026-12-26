@@ -264,7 +264,7 @@ impl Early {
         match &asset {
             Asset::EarlyFont(url) => self.fonts.flies(url),
             Asset::Image(url) => self.images.push(url.clone()),
-            Asset::Font { .. } | Asset::Drawing(_) | Asset::Icon(_) => {}
+            Asset::Font { .. } | Asset::ScriptFont { .. } | Asset::Drawing(_) | Asset::Icon(_) => {}
         }
         self.in_flight += 1;
         self.fetcher.submit(asset, job);

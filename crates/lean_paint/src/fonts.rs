@@ -488,6 +488,33 @@ impl FontContext {
         Ok(())
     }
 
+    /// Takes away one face from [`register_font_face`](Self::register_font_face): of those with
+    /// these descriptors the one in place `nth`. As with
+    /// [`clear_font_faces`](Self::clear_font_faces), what was drawn with it before paints no
+    /// text there.
+    pub fn remove_font_face(&self, face: &FontFace, nth: usize) -> bool {
+        let inner = &mut *self.inner.borrow_mut();
+        let name = face.family.trim().to_lowercase();
+        let Some(family) = inner.web_families.get_mut(&name) else { return false };
+        let is_it = |i: &&u32| inner.web.get(**i as usize).is_some_and(|w| w.face == *face);
+        let Some(index) = family.iter().filter(is_it).nth(nth).copied() else { return false };
+        family.retain(|i| *i != index);
+        if family.is_empty() {
+            inner.web_families.remove(&name);
+        }
+        if let Some(web) = inner.web.get_mut(index as usize) {
+            if let Some(data) = web.data.take() {
+                inner.registered_bytes -= data.len();
+            }
+            web.face.unicode_range = Vec::new();
+        }
+        let records = &inner.records;
+        inner.loaded.retain(|id, _| records.get(id.0 as usize).is_some_and(|r| r.key.source != Source::Web(index)));
+        inner.clear_stacks();
+        self.glyphs.borrow_mut().clear();
+        true
+    }
+
     /// Forgets all faces from [`register_font_face`](Self::register_font_face)
     /// and frees their data, for when a page is left. Display lists that still
     /// use them paint no text there.

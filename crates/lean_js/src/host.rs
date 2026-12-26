@@ -978,6 +978,22 @@ pub trait JsHost {
         0
     }
 
+    /// What to do with the `FontFace` of this number. Returns whether that was done, or `None`
+    /// if [`JsRuntime::font_answered`](crate::JsRuntime::font_answered) says that later.
+    fn script_font(&mut self, view: &DomView, number: u32, order: FontOrder) -> Option<bool> {
+        let _ = (view, number, order);
+        Some(false)
+    }
+
+    /// The web fonts that a text needs, for `document.fonts`: those of style sheets, and those
+    /// of script that are shown. With `load`, those that are missing are fetched: `None` if
+    /// [`JsRuntime::font_answered`](crate::JsRuntime::font_answered) is called with that number
+    /// once nothing more comes.
+    fn fonts_for(&mut self, view: &DomView, font: &CanvasFont, text: &str, load: Option<u32>) -> Option<Vec<FoundFont>> {
+        let _ = (view, font, text, load);
+        Some(Vec::new())
+    }
+
     /// The value of a CSS property for `getComputedStyle`. `None` reads as
     /// the empty string.
     fn computed_style(&mut self, view: &DomView, node: NodeId, property: &str) -> Option<String> {
@@ -1633,6 +1649,57 @@ pub enum Permission {
     Ask,
     /// Yes.
     Granted,
+}
+
+/// See [`JsHost::script_font`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FontOrder {
+    /// Fetches the font, or takes it from these bytes, without showing it.
+    Load {
+        /// What the page has said about it.
+        text: FontText,
+        /// The file, if there is no source.
+        data: Option<Vec<u8>>,
+    },
+    /// Text of the document may use it from now on.
+    Show,
+    /// Not any more.
+    Hide,
+}
+
+/// The arguments of `new FontFace()`, as descriptors of `@font-face`. All of it is written by
+/// the page; empty means the default.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FontText {
+    /// `font-family`, with or without quotes.
+    pub family: String,
+    /// `src`
+    pub source: String,
+    /// `font-style`
+    pub style: String,
+    /// `font-weight`
+    pub weight: String,
+    /// `font-stretch`
+    pub stretch: String,
+    /// `unicode-range`
+    pub unicode_range: String,
+    /// `font-display`
+    pub display: String,
+}
+
+/// See [`JsHost::fonts_for`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoundFont {
+    /// That of the `FontFace`, or 0 for a face of a style sheet.
+    pub number: u32,
+    /// Whether text uses it already.
+    pub here: bool,
+    /// Its name.
+    pub family: String,
+    /// `normal`, `italic` or `oblique`.
+    pub style: &'static str,
+    /// From and to.
+    pub weight: (u16, u16),
 }
 
 /// What there is of the sheet of a `<link>`, see [`JsHost::link_sheet`].

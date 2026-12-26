@@ -312,7 +312,7 @@ pub(crate) fn load_sheets(
             adopted.get(&root).into_iter().flatten().for_each(|(number, text)| f(*number, text));
         };
         scoped.follow(doc, cx, &loader, None, Some(&Adopted { version: 1, sheets: &sheets }));
-        collect(doc, &cx.clone().with_loader(&loader), &mut SheetCache::default(), false)
+        collect(doc, &cx.clone().with_loader(&loader), &mut SheetCache::default(), false, "")
     };
     errors.extend(late_errors.into_inner());
     CssOutcome {
@@ -350,17 +350,17 @@ impl StylesheetLoader for FromCache<'_> {
 }
 
 /// Collects the sheets of the tree of `doc` from texts that are already here,
-/// for layout questions of a running script. With `hide`, `<noscript>` is not
+/// for layout questions of a running script; `own` are rules of the shell. With `hide`, `<noscript>` is not
 /// displayed. Also returns whether nothing was missing.
 pub(crate) fn sheets_from_cache(
     doc: &Document,
     cx: &StyleContext,
-    (cache, links): (&CssCache, &LinkSheets),
+    (cache, links, own): (&CssCache, &LinkSheets, &str),
     known: &mut SheetCache,
     hide: bool,
 ) -> (SheetSet, bool) {
     let loader = FromCache::new(cache, links);
-    let sheets = collect(doc, &cx.clone().with_loader(&loader), known, hide);
+    let sheets = collect(doc, &cx.clone().with_loader(&loader), known, hide, own);
     (sheets, loader.complete.get())
 }
 
@@ -384,10 +384,12 @@ pub(crate) fn has_noscript(doc: &Document) -> bool {
     doc.descendants(doc.root()).any(|n| doc.tag(n) == Some(a::NOSCRIPT))
 }
 
-/// `collect_sheets`. With `hide`, `<noscript>` is not displayed.
-fn collect(doc: &Document, cx: &StyleContext, known: &mut SheetCache, hide: bool) -> SheetSet {
+/// `collect_sheets`, and then the rules in `own`. With `hide`, `<noscript>` is not displayed.
+fn collect(doc: &Document, cx: &StyleContext, known: &mut SheetCache, hide: bool, own: &str) -> SheetSet {
     const HIDE: &str = "noscript{display:none!important}";
-    known.collect(doc, cx, (hide && has_noscript(doc)).then_some(HIDE))
+    let hide = if hide && has_noscript(doc) { HIDE } else { "" };
+    let last = format!("{own}{hide}");
+    known.collect(doc, cx, (!last.is_empty()).then_some(&last))
 }
 
 /// A hash over everything `collect_sheets` reads: if it stays the same, the

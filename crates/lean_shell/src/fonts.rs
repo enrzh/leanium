@@ -406,6 +406,22 @@ pub(crate) fn register(fonts: &FontContext, origin: &str, rule: &FontFace, url: 
     true
 }
 
+/// Takes the font of a rule away again.
+pub(crate) fn unregister(fonts: &FontContext, rule: &FontFace, url: &str) {
+    let face = descriptors(rule);
+    REGISTRY.with_borrow_mut(|r| {
+        if r.bytes != fonts.memory_usage().registered_font_bytes {
+            return;
+        }
+        let Some(at) = r.faces.iter().position(|k| k.url == url && k.face == face) else { return };
+        let nth = r.faces[..at].iter().filter(|k| k.face == face).count();
+        if fonts.remove_font_face(&face, nth) {
+            r.faces.remove(at);
+            r.bytes = fonts.memory_usage().registered_font_bytes;
+        }
+    });
+}
+
 /// Whether the font of a rule is registered for a page of `origin`.
 fn has(fonts: &FontContext, origin: &str, rule: &FontFace, url: &str) -> bool {
     let bytes = fonts.memory_usage().registered_font_bytes;

@@ -200,7 +200,11 @@ impl PageSecurity {
 
     /// Whether the picture of a `blob:` URL may be shown.
     pub(crate) fn allows_blob(&self, url: &Url, what: Destination) -> bool {
-        let what = if what == Destination::Object { CspUse::Object } else { CspUse::Image };
+        let what = match what {
+            Destination::Object => CspUse::Object,
+            Destination::Font => CspUse::Font,
+            _ => CspUse::Image,
+        };
         self.check_url(what, url, CspSubject::default()).is_ok()
     }
 

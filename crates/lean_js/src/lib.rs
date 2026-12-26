@@ -97,6 +97,7 @@ mod idb;
 mod layout;
 mod limits;
 mod link_sheets;
+mod script_fonts;
 mod markup;
 mod media;
 mod memo;
@@ -158,7 +159,7 @@ pub use frames::{FrameId, FrameInit, FrameOrigin, Sandbox};
 pub use files::{ChosenFile, InputFile};
 pub use host::UserState;
 pub use host::{
-    ClipArea, ConsoleHost, ContentCheck, ContentKind, DialogKind, PolicyViolation, TrustedTypes, DomView, ElementLayout, FetchCache,
+    ClipArea, ConsoleHost, FontOrder, FontText, FoundFont, ContentCheck, ContentKind, DialogKind, PolicyViolation, TrustedTypes, DomView, ElementLayout, FetchCache,
     HostArg, FetchCredentials, FetchMode, FetchOptions, FetchRedirect, FetchRequest, FetchResponse,
     FetchWorker, JsHost, LinkSheet, LogLevel, NavigationKind, NavigationRequest, Permission, PermissionAsk, ResponseInfo, ResponseKind,
     ScrollAlign, ScrollBehavior, ScrollBox, ScrollIntoView, WriteOutcome,

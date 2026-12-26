@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use lean_dom::{Document, NodeId};
 use lean_js::{
-    AnimationClock, AnimationComposite, AnimationInfo, AnimationKeyframe, AnimationNumber, AnimationRequest, AnimationTiming, BlobData, BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ChosenFile, ClipArea, CodeCache, CodeCacheKey, ContentCheck, CssValue, Databases, DialogKind, DomView, ElementLayout, FetchOptions, FetchRequest, FrameId, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsError, JsHost, JsValue, LinkSheet, LogLevel, MediaId, MediaRequest, MediaSessionInfo, MediaSupport, NavigationRequest, Permission, PermissionAsk, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, ServiceNote, SocketMessage, SocketRequest, SourceAnswer, SourceOrder, TopLayerKind, TrustedTypes, UserState, Waker, WindowMessage, WorkerRequest, WriteOutcome
+    AnimationClock, AnimationComposite, AnimationInfo, AnimationKeyframe, AnimationNumber, AnimationRequest, AnimationTiming, BlobData, BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ChosenFile, ClipArea, CodeCache, CodeCacheKey, ContentCheck, FontOrder, FoundFont, CssValue, Databases, DialogKind, DomView, ElementLayout, FetchOptions, FetchRequest, FrameId, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsError, JsHost, JsValue, LinkSheet, LogLevel, MediaId, MediaRequest, MediaSessionInfo, MediaSupport, NavigationRequest, Permission, PermissionAsk, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, ServiceNote, SocketMessage, SocketRequest, SourceAnswer, SourceOrder, TopLayerKind, TrustedTypes, UserState, Waker, WindowMessage, WorkerRequest, WriteOutcome
 };
 
 /// Passes everything on to the host that it has at the moment.
@@ -218,6 +218,14 @@ impl JsHost for Relay {
 
     fn set_link_sheet(&mut self, view: &DomView, link: NodeId, text: String) -> u32 {
         self.0.borrow_mut().set_link_sheet(view, link, text)
+    }
+
+    fn script_font(&mut self, view: &DomView, number: u32, order: FontOrder) -> Option<bool> {
+        self.0.borrow_mut().script_font(view, number, order)
+    }
+
+    fn fonts_for(&mut self, view: &DomView, font: &CanvasFont, text: &str, load: Option<u32>) -> Option<Vec<FoundFont>> {
+        self.0.borrow_mut().fonts_for(view, font, text, load)
     }
 
     fn computed_style(&mut self, view: &DomView, node: NodeId, property: &str) -> Option<String> {

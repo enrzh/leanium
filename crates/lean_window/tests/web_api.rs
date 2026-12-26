@@ -158,3 +158,36 @@ fn scripts_read_the_rules_of_sheets_that_are_open_to_them() {
         t.titled("SecurityError SecurityError 2px 3px SecurityError SecurityError 3px 4 5");
     }
 }
+
+#[test]
+fn scripts_bring_fonts() {
+    let Ok(impact) = std::fs::read("/System/Library/Fonts/Supplemental/Impact.ttf") else { return };
+    let page = "<!doctype html><style>span{font:40px serif;display:inline-block}</style><span id=a style='font-family:Impact'>mmmm</span><span id=b>mmmm</span><span id=c>mmmm</span>
+        <span id=d>mmmm</span><script>(async () => {
+        const w = (e) => e.offsetWidth, out = [], plain = w(d);
+        b.style.fontFamily = 'Far, serif'; c.style.fontFamily = 'Near, serif';
+        out.push(w(b) === plain);
+        const far = new FontFace('Far', 'url(/a.ttf)');
+        document.fonts.add(far);
+        out.push(far.status, document.fonts.status);
+        await document.fonts.ready;
+        out.push(far.status, w(b) === w(a));
+        const near = new FontFace('Near', await (await fetch('/a.ttf')).arrayBuffer());
+        document.fonts.add(near);
+        out.push(w(c) === w(a));
+        d.style.fontFamily = 'Sheet';
+        const list = await document.fonts.load('40px Sheet', 'm');
+        out.push(list.length, w(d) === w(a), document.fonts.check('40px Sheet', 'm'));
+        const blob = new FontFace('Blob', `url(${URL.createObjectURL(new Blob([await (await fetch('/a.ttf')).arrayBuffer()]))})`);
+        out.push((await blob.load()).status);
+        document.fonts.clear();
+        out.push(w(b) === plain, w(d) === w(a));
+        document.title = out.join();
+        })().catch((e) => { document.title = 'failed: ' + e; });</script><style>@font-face{font-family:Sheet;src:url(/a.ttf)}</style>";
+    let (at, _) = serve(vec![("/", HTML, page.into()), ("/a.ttf", "content-type: font/ttf\r\n", impact)]);
+    for page_processes in [false, true] {
+        let mut t = Bench::new(page_processes, Options::default());
+        t.open(&at);
+        t.titled("true,loading,loading,loaded,true,true,1,true,true,loaded,true,true");
+    }
+}

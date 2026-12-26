@@ -848,7 +848,7 @@ const RARE: &[(u32, &str)] = &[
     ),
     (
         8,
-        "player playing media imageSize imageSource fullscreen fontsLoading watchSight watchSize unwatch \
+        "player playing media imageSize imageSource fullscreen fontsLoading scriptFont fontsFor watchSight watchSize unwatch \
          watches pointer scrollIntoView elementsAt idleTime activation atob btoa \
          random allowsTypes typesViolated setScriptText trustSource typesLevel isHandler adoptSheets linkSheet setLinkSheet isOf nameIs registerProperty openWindow dialog maySteer mayOpen historyGo historyPush \
          historyLength permission",

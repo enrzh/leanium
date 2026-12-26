@@ -3796,18 +3796,86 @@
       function set(v) { if (this.body) putAttr(this.body, attribute, v === null ? '' : v); });
   }
   section('FontFace', () => {
-    // Fonts of the page load with its style sheets, not from script.
-    class FontFace {
-      constructor(family, source, descriptors) {
-        Object.assign(this, { style: 'normal', weight: 'normal', status: 'loaded', ...descriptors });
-        this.family = `${family}`;
-        this.loaded = Promise.resolve(this);
+    // The host loads and shows the fonts. `document.fonts` lists those of script only.
+    const LOAD = 0, SHOW = 1, HIDE = 2;
+    let last = 0;
+    // Who waits for an answer of the host, and the faces that are shown, by number.
+    const waiting = new Map();
+    const shown = new Map();
+    let stateOf;
+    const failed = (name) => new DOMException(name === 'SyntaxError' ? 'the font cannot be read' : 'the font could not be loaded', name);
+    const settle = (face, done, name = 'NetworkError') => {
+      const s = stateOf(face);
+      s.status = done ? 'loaded' : 'error';
+      s.source = null;
+      if (fontSet.has(face)) {
+        (done ? came : lost).push(face);
+        if (done) show(face);
+        internals.fontsChanged();
       }
-      load() { return this.loaded; }
+      if (done) s.resolve(face);
+      else s.reject(failed(name));
+    };
+    const start = (face) => {
+      const s = stateOf(face);
+      if (s.status !== 'unloaded') return;
+      s.status = 'loading';
+      if (fontSet.has(face)) internals.fontsChanged();
+      const isFile = typeof s.source !== 'string';
+      const done = rare(8).scriptFont(s.number, LOAD, s.family, s.source, [s.style, s.weight, s.stretch, s.unicodeRange, s.display]);
+      if (done !== undefined) return settle(face, done, isFile ? 'SyntaxError' : 'NetworkError');
+      waiting.set(s.number, (now) => settle(face, now));
+    };
+    const show = (face) => {
+      const { number } = stateOf(face);
+      if (rare(8).scriptFont(number, SHOW)) shown.set(number, face);
+    };
+    const hide = (face) => {
+      const { number } = stateOf(face);
+      if (shown.delete(number)) rare(8).scriptFont(number, HIDE);
+    };
+    class FontFace {
+      #s;
+      constructor(family, source, descriptors) {
+        need(arguments, 2);
+        const isFile = source instanceof ArrayBuffer || ArrayBuffer.isView(source);
+        const text = (key, fallback) => { const v = descriptors?.[key]; return v === undefined ? fallback : `${v}`; };
+        const s = this.#s = {
+          number: ++last, status: 'unloaded', family: `${family}`, source: isFile ? bytesOf(source) : `${source}`,
+          style: text('style', 'normal'), weight: text('weight', 'normal'), stretch: text('stretch', 'normal'),
+          unicodeRange: text('unicodeRange', 'U+0-10FFFF'), display: text('display', 'auto'),
+          variant: text('variant', 'normal'), featureSettings: text('featureSettings', 'normal'),
+          variationSettings: text('variationSettings', 'normal'), ascentOverride: text('ascentOverride', 'normal'),
+          descentOverride: text('descentOverride', 'normal'), lineGapOverride: text('lineGapOverride', 'normal'),
+          sizeAdjust: text('sizeAdjust', '100%'),
+        };
+        s.loaded = new Promise((resolve, reject) => { s.resolve = resolve; s.reject = reject; });
+        // Nobody has to look at it.
+        s.loaded.catch(() => {});
+        if (isFile) start(this);
+        else if (!/^\s*(?:url|local)\(/i.test(s.source)) settle(this, false, 'SyntaxError');
+      }
+      get status() { return this.#s.status; }
+      get loaded() { return this.#s.loaded; }
+      load() {
+        start(this);
+        return this.#s.loaded;
+      }
+      static { stateOf = (face) => face.#s; }
+    }
+    // What is changed after the font was loaded changes nothing any more.
+    for (const key of ['family', 'style', 'weight', 'stretch', 'unicodeRange', 'display', 'variant', 'featureSettings',
+      'variationSettings', 'ascentOverride', 'descentOverride', 'lineGapOverride', 'sizeAdjust']) {
+      accessor(FontFace.prototype, key,
+        function get() { return stateOf(this)[key]; },
+        function set(v) { stateOf(this)[key] = `${v}`; });
     }
     tag(FontFace);
+
     const fonts = new EventTarget();
     const fontSet = new Set();
+    let came = [];
+    let lost = [];
     // Fulfilled when the document has loaded and no font is on its way; a new
     // one each time that more fonts load.
     let ready;
@@ -3817,7 +3885,8 @@
       ready = new Promise((resolve) => { done = resolve; });
     };
     internals.fontsChanged = () => {
-      const now = rare(8).fontsLoading(0);
+      let now = rare(8).fontsLoading(0);
+      fontSet.forEach((face) => { now ||= stateOf(face).status === 'loading'; });
       if (now && !loading) {
         loading = true;
         if (done === null) wait();
@@ -3826,26 +3895,114 @@
       if (now || document.readyState !== 'complete') return;
       if (done !== null) done(fonts);
       done = null;
+      const [here, gone] = [came, lost];
+      came = [];
+      lost = [];
       if (!loading) return;
       loading = false;
-      native.task(() => dispatch(fonts, fontEvent('loadingdone'), true));
+      native.task(() => {
+        dispatch(fonts, fontEvent('loadingdone', here), true);
+        if (gone.length > 0) dispatch(fonts, fontEvent('loadingerror', gone), true);
+      });
+    };
+    internals.fontAnswered = (number, now) => {
+      const settled = waiting.get(number);
+      waiting.delete(number);
+      settled?.(now);
     };
     const FontFaceSetLoadEvent = eventClass('FontFaceSetLoadEvent', Event, { fontfaces: [] });
-    const fontEvent = (type) => new FontFaceSetLoadEvent(type);
+    const fontEvent = (type, fontfaces = []) => new FontFaceSetLoadEvent(type, { fontfaces });
     wait();
     internals.fontsChanged();
     defineHandlers([fonts], ['loading', 'loadingdone', 'loadingerror']);
+
+    // Faces of style sheets that script was told of.
+    const ofSheets = new Map();
+    const faceOfSheet = (family, style, weight) => {
+      const key = [family, style, weight].join('\n');
+      let face = ofSheets.get(key);
+      if (face === undefined) {
+        face = new FontFace(family, 'local(x)', { style, weight });
+        const s = stateOf(face);
+        s.status = 'loaded';
+        s.resolve(face);
+        ofSheets.set(key, face);
+      }
+      return face;
+    };
+    // The faces for a text in a font. With a number, they are loaded; nothing
+    // if that takes a while.
+    const facesFor = (font, text, number) => {
+      const f = canvas2d().parseFont(`${font}`, null);
+      if (f === null) throw new DOMException(`'${font}' is not a font`, 'SyntaxError');
+      // A space is in every font; which one is meant, a letter tells.
+      text = `${text}`.trim() || 'a';
+      const list = rare(8).fontsFor(f.size, f.weight, f.italic, f.families, text, number);
+      if (list === undefined) return undefined;
+      const out = [];
+      for (let i = 0; i < list.length; i += 5) {
+        const face = list[i] === 0 ? faceOfSheet(list[i + 2], list[i + 3], list[i + 4]) : shown.get(list[i]);
+        if (face !== undefined) out.push({ face, here: list[i + 1] });
+      }
+      return out;
+    };
+    const plainName = (name) => name.trim().replace(/^["']|["']$/g, '').toLowerCase();
+    // Those of script that are not here yet; they count whatever their range is.
+    const onTheirWay = (font) => {
+      const f = canvas2d().parseFont(`${font}`, null);
+      if (f === null) return [];
+      const names = f.families.split(',').map(plainName);
+      return [...fontSet].filter((face) => stateOf(face).status === 'loading' && names.includes(plainName(stateOf(face).family)));
+    };
+    const mine = (face) => {
+      if (!(face instanceof FontFace)) throw new TypeError('not a FontFace');
+      return face;
+    };
     define(fonts, {
       get status() { return loading ? 'loading' : 'loaded'; },
       get ready() { return ready; },
-      check: () => true,
-      load: async () => [],
-      add(f) { fontSet.add(f); return fonts; },
-      delete: (f) => fontSet.delete(f),
-      clear: () => fontSet.clear(),
-      has: (f) => fontSet.has(f),
-      forEach: (f) => fontSet.forEach(f),
+      check(font, text = ' ') {
+        need(arguments, 1);
+        return facesFor(font, text, 0).every((f) => f.here) && onTheirWay(font).length === 0;
+      },
+      async load(font, text = ' ') {
+        need(arguments, 1);
+        const number = ++last;
+        const answer = new Promise((resolve) => { waiting.set(number, resolve); });
+        if (facesFor(font, text, number) === undefined) await answer;
+        else waiting.delete(number);
+        await Promise.all(onTheirWay(font).map((face) => stateOf(face).loaded));
+        const found = facesFor(font, text, 0);
+        if (!found.every((f) => f.here)) throw failed('NetworkError');
+        return found.map((f) => f.face);
+      },
+      // Without waiting for text that needs it: then it is there at once.
+      add(face) {
+        if (fontSet.has(mine(face))) return fonts;
+        fontSet.add(face);
+        const { status } = stateOf(face);
+        if (status === 'unloaded') start(face);
+        else if (status === 'loaded') show(face);
+        else internals.fontsChanged();
+        return fonts;
+      },
+      delete(face) {
+        if (!fontSet.delete(mine(face))) return false;
+        hide(face);
+        internals.fontsChanged();
+        return true;
+      },
+      clear() {
+        fontSet.forEach(hide);
+        fontSet.clear();
+        internals.fontsChanged();
+      },
+      has: (face) => fontSet.has(face),
+      forEach(callback, self) { fontSet.forEach((face) => { apply(callback, self, [face, face, fonts]); }); },
       get size() { return fontSet.size; },
+      entries: () => fontSet.entries(),
+      keys: () => fontSet.values(),
+      values: () => fontSet.values(),
       [Symbol.iterator]: () => fontSet.values(),
     });
     return { FontFace, fonts };

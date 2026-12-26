@@ -755,6 +755,7 @@ pub(crate) enum Call {
     /// See `service.rs`.
     Service = 29,
     Permission = 30,
+    Font = 31,
 }
 
 fn mouse_args<'a>(m: &MouseFields, out: &mut Vec<Arg<'a>>) {
@@ -1186,6 +1187,12 @@ impl JsRuntime {
     /// see [`PermissionAsk`]. `None`: refused.
     pub fn permission_answered(&mut self, number: u32, answer: Option<&str>) {
         self.call_host(Call::Permission, &[Arg::Number(number.into()), answer.map_or(Arg::Nothing, Arg::Text)]);
+    }
+
+    /// The answer to [`JsHost::script_font`](crate::JsHost::script_font) or
+    /// [`JsHost::fonts_for`](crate::JsHost::fonts_for).
+    pub fn font_answered(&mut self, number: u32, done: bool) {
+        self.call_host(Call::Font, &[Arg::Number(number.into()), Arg::Flag(done)]);
     }
 
     /// Whether a form control, or a custom element that is one, has a value

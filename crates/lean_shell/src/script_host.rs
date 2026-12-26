@@ -16,7 +16,7 @@ use lean_js::{
 use lean_js::{ChosenFile, Databases, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsValue};
 use lean_net::Profile;
 use lean_js::{
-    BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchMode, FetchOptions, FetchRequest,
+    BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, FontOrder, FoundFont, DomView, ElementLayout, FetchMode, FetchOptions, FetchRequest,
     JsError, JsErrorKind, JsHost, LinkSheet, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, ServiceNote, SocketMessage, SocketRequest, Waker,
     WorkerRequest, WorkerScriptKind, TopLayerKind, TrustedTypes, UserState, WriteOutcome,
 };
@@ -31,6 +31,7 @@ use crate::places::{Places, Scrolls};
 use crate::codestore::SiteCode;
 use crate::computed::{computed_value, is_sized, tracks};
 use crate::link_sheets::LinkSheets;
+use crate::script_fonts::ScriptFonts;
 use crate::css::{names_fonts, sheet_signature, sheets_from_cache, CssCache, FromCache};
 use crate::feed::Feed;
 use crate::web_moves::{css_value, Captured, Scripted};
@@ -280,6 +281,8 @@ pub(crate) struct Services {
     looked_through: Option<u64>,
     /// The fonts that they draw with.
     pub canvas_fonts: CanvasFonts,
+    /// Those of `FontFace`.
+    pub script_fonts: ScriptFonts,
     /// The documents in this one.
     pub frames: Frames,
     pub web: WebStorage,
@@ -626,7 +629,7 @@ impl Services {
         }
         self.unpack_sheets();
         (self.sheets, self.complete) =
-            sheets_from_cache(doc, cx, (&self.css, &self.links), &mut self.parsed, doc.scripting_enabled());
+            sheets_from_cache(doc, cx, (&self.css, &self.links, self.script_fonts.sheet.as_str()), &mut self.parsed, doc.scripting_enabled());
         self.signature = signature;
         true
     }
@@ -641,8 +644,8 @@ impl Services {
         self.canvas_fonts.signature = signature;
         // Reading all sheets takes longer than what this is for, which most
         // pages do not have.
-        self.canvas_fonts.faces = if names_fonts(doc, &self.css) {
-            let (sheets, _) = sheets_from_cache(doc, cx, (&self.css, &self.links), &mut self.parsed, doc.scripting_enabled());
+        self.canvas_fonts.faces = if !self.script_fonts.sheet.is_empty() || names_fonts(doc, &self.css) {
+            let (sheets, _) = sheets_from_cache(doc, cx, (&self.css, &self.links, self.script_fonts.sheet.as_str()), &mut self.parsed, doc.scripting_enabled());
             sheets.font_faces(cx)
         } else {
             Vec::new()
@@ -659,7 +662,8 @@ impl Services {
         let faces: Vec<_> = crate::fonts::needed_by(&known.faces, font, text).into_iter().map(|i| known.faces[i].clone()).collect();
         let origin = self.page.security.url().origin().ascii_serialization();
         for face in faces {
-            if self.canvas_fonts.done.contains(&face) {
+            // Those of script were registered when they were shown.
+            if self.canvas_fonts.done.contains(&face) || self.script_fonts.of_rule(&face).is_some() {
                 continue;
             }
             self.canvas_fonts.done.push(face.clone());
@@ -1788,6 +1792,37 @@ impl JsHost for ShellHost {
         let stamp = services.set_link_sheet(view.document, link, text);
         (services.boxes.style_version, services.boxes.layout_version) = (u64::MAX, u64::MAX);
         stamp
+    }
+
+    fn script_font(&mut self, view: &DomView, number: u32, order: FontOrder) -> Option<bool> {
+        let services = &mut *self.services.borrow_mut();
+        if let FontOrder::Load { text, data } = order {
+            return services.load_script_font(view.document, number, &text, data, true);
+        }
+        let fonts = services.fonts.take().unwrap_or_else(FontContext::new);
+        let done = match order {
+            FontOrder::Show => services.show_script_font(number, &fonts),
+            _ => services.hide_script_font(number, &fonts),
+        };
+        services.fonts = Some(fonts);
+        // Every line can have another size.
+        services.boxes.layout = None;
+        (services.boxes.style_version, services.boxes.layout_version) = (u64::MAX, u64::MAX);
+        Some(done)
+    }
+
+    fn fonts_for(&mut self, view: &DomView, font: &CanvasFont, text: &str, load: Option<u32>) -> Option<Vec<FoundFont>> {
+        let services = &mut *self.services.borrow_mut();
+        if !services.loads_fonts() {
+            return Some(Vec::new());
+        }
+        // As for a canvas, which waits as well.
+        services.canvas_fonts.used = true;
+        services.know_fonts(&self.cx, view.document);
+        if load.is_some() {
+            services.fetch_fonts(font, text);
+        }
+        Some(services.found_fonts(&services.canvas_fonts.faces, services.fonts.as_ref(), font, text))
     }
 
     fn computed_style(&mut self, view: &DomView, node: NodeId, property: &str) -> Option<String> {

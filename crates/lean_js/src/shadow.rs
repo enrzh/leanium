@@ -37,6 +37,8 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
         "adoptSheets": adopt_sheets,
         "linkSheet": crate::link_sheets::link_sheet,
         "setLinkSheet": crate::link_sheets::set_link_sheet,
+        "scriptFont": crate::script_fonts::script_font,
+        "fontsFor": crate::script_fonts::fonts_for,
     }
 }
 
