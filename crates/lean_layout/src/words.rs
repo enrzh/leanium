@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use lean_paint::{FontContext, ShapedRun};
 use lean_sys::PageVec;
 
+use crate::strays::{self, Stray};
 use crate::text::{hash, TextCache};
 use crate::turn::Letters;
 
@@ -34,6 +35,8 @@ pub struct Words {
     bytes: PageVec<u8>,
     /// `sums[at + i]` is the width of a word up to and including byte `i`.
     sums: PageVec<f32>,
+    /// Text in other fonts than the first one, by the same places.
+    strays: Vec<Stray>,
 }
 
 impl Words {
@@ -69,6 +72,7 @@ impl Words {
             self.words.clear();
             self.bytes.clear();
             self.sums.clear();
+            self.strays.clear();
             self.slots.fill(EMPTY);
         }
         if self.words.len() * 2 < self.slots.len() {
@@ -87,7 +91,11 @@ impl Words {
     }
 
     pub fn memory(&self) -> usize {
-        self.slots.bytes() + self.words.bytes() + self.bytes.bytes() + self.sums.bytes()
+        self.slots.bytes()
+            + self.words.bytes()
+            + self.bytes.bytes()
+            + self.sums.bytes()
+            + self.strays.capacity() * size_of::<Stray>()
     }
 }
 
@@ -158,7 +166,15 @@ impl TextCache {
         for (i, c) in digits.iter().enumerate() {
             let a = usize::from(c - b'0');
             if t.one[a].is_nan() {
-                t.one[a] = total(&self.shape_now(info, false, &word[i..=i], fonts));
+                let runs = self.shape_now(info, false, &word[i..=i], fonts);
+                t.one[a] = total(&runs);
+                // Digits of another font may need higher lines; words know that.
+                let mut others = Vec::new();
+                self.faces.note(info, &runs, 0, &mut others, fonts);
+                if !others.is_empty() {
+                    ok = false;
+                    break;
+                }
             }
             let mut w = t.one[a] + carry;
             carry = 0.0;
@@ -323,6 +339,10 @@ impl TextCache {
                 continue;
             }
             let (a, z) = self.word(info, word, fonts);
+            if !self.words.strays.is_empty() {
+                let at = sums.len().saturating_sub(1);
+                strays::copy(&self.words.strays, (a, z), at, &mut self.found);
+            }
             sums.extend(self.words.sums[a..z].iter().map(|v| x + f64::from(*v)));
             x = sums.last().copied().unwrap_or(x);
         }
@@ -350,6 +370,7 @@ impl TextCache {
         });
         t.bytes.extend_from_slice(word.as_bytes());
         prefix_sums(&runs, word.len(), &mut t.sums);
+        self.faces.note(info, &runs, at, &mut t.strays, fonts);
         (at, at + word.len())
     }
 }

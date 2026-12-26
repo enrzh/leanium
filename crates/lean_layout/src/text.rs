@@ -5,13 +5,14 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 
 use lean_paint::{
-    BaseDirection, FontContext, FontFamily, FontFeature, FontRequest, GenericFamily, Orientation,
+    BaseDirection, FontContext, FontFamily, FontFeature, FontId, FontRequest, GenericFamily, Orientation,
     ShapeOptions, ShapedRun,
 };
 use lean_style::{ComputedStyle, FontStyle, FontSynthesis, FontVariantCaps, LineHeight, TextStyle};
 use lean_sys::PageVec;
 
 use crate::boxes::NONE;
+use crate::strays::{Faces, Stray};
 use crate::turn::Letters;
 use crate::words::{Joins, Words};
 
@@ -37,6 +38,9 @@ pub struct FontInfo {
     /// Lowercase letters are shown as small capitals.
     pub small_caps: bool,
     pub letters: Letters,
+    /// `line-height: normal`: lines also have room for fonts that stand in for
+    /// the first one.
+    pub grows: bool,
     /// Where some letters stand upright, lines are aligned at the middle of the
     /// letters, and all of the above is about that. This is how far the
     /// baseline of the font is below.
@@ -55,7 +59,10 @@ impl FontInfo {
         let i = self;
         let f = f32::to_bits;
         [
-            i.request | u32::from(i.small_caps) << 31 | (i.letters as u32) << 29,
+            i.request
+                | u32::from(i.small_caps) << 31
+                | (i.letters as u32) << 29
+                | u32::from(i.grows) << 28,
             f(i.size),
             f(i.ascent),
             f(i.descent),
@@ -104,6 +111,10 @@ pub struct TextCache {
     by_text: HashMap<usize, u32>,
     by_info: HashMap<[u32; 10], u32>,
     infos: Vec<FontInfo>,
+    pub faces: Faces,
+    /// What `widths` found in the text it was asked about, by the place in its
+    /// sums. Whoever asks takes it out.
+    pub found: Vec<Stray>,
     /// Fonts, and the features to use of them.
     requests: Vec<(FontRequest, Box<[FontFeature]>)>,
     /// Two generations: when `young` is full it replaces `old`.
@@ -149,6 +160,8 @@ impl TextCache {
             by_text: HashMap::new(),
             by_info: HashMap::new(),
             infos: Vec::new(),
+            faces: Faces::default(),
+            found: Vec::new(),
             requests: Vec::new(),
             young: Shelf::default(),
             old: Shelf::default(),
@@ -168,6 +181,7 @@ impl TextCache {
             by_text: self.by_text.clone(),
             by_info: self.by_info.clone(),
             infos: self.infos.clone(),
+            faces: self.faces.clone(),
             requests: self.requests.clone(),
             words: std::mem::take(&mut self.words),
             joins: std::mem::take(&mut self.joins),
@@ -202,11 +216,12 @@ impl TextCache {
             Some(&i) => i,
             None => {
                 // Styles that only differ in color and such share their words.
-                let info = self.measure(text, fonts);
+                let (info, first) = self.measure(text, fonts);
                 let n = self.infos.len() as u32;
                 let i = *self.by_info.entry(info.bits()).or_insert(n);
                 if i == n {
                     self.infos.push(info);
+                    self.faces.push(first.filter(|_| info.grows));
                 }
                 self.by_text.insert(key, i);
                 i
@@ -244,7 +259,7 @@ impl TextCache {
         !self.requests[request as usize].1.is_empty()
     }
 
-    fn measure(&mut self, t: &TextStyle, fonts: &FontContext) -> FontInfo {
+    fn measure(&mut self, t: &TextStyle, fonts: &FontContext) -> (FontInfo, Option<FontId>) {
         let (request, features) = (request(t), crate::looks::features(t));
         let size = if t.font_size.is_finite() {
             t.font_size.clamp(0.0, 10_000.0)
@@ -296,7 +311,7 @@ impl TextCache {
             self.requests.push((request, features));
             self.requests.len() - 1
         }) as u32;
-        FontInfo {
+        let info = FontInfo {
             request,
             size,
             ascent,
@@ -316,8 +331,10 @@ impl TextCache {
             small_caps: t.font_variant_caps == FontVariantCaps::SmallCaps
                 && t.font_synthesis_small_caps == FontSynthesis::Auto,
             letters,
+            grows: letters == Letters::Along && t.line_height == LineHeight::Normal,
             drop,
-        }
+        };
+        (info, id)
     }
 
     /// Shapes text without looking into the cache.
@@ -500,6 +517,7 @@ impl TextCache {
             + self.by_text.capacity() * 16
             + self.by_info.capacity() * 48
             + self.infos.capacity() * size_of::<FontInfo>()
+            + self.faces.memory()
             + self.requests.capacity() * size_of::<(FontRequest, Box<[FontFeature]>)>()
             + (self.young.capacity() + self.old.capacity()) * 8
             + self.young_bytes
