@@ -65,6 +65,7 @@ mod settings;
 pub mod stand_ins;
 pub mod stats;
 pub mod streams;
+mod strength;
 pub mod threads;
 pub mod tiles;
 pub mod ui;

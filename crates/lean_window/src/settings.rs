@@ -96,9 +96,10 @@ pub(crate) struct Store {
     pub zooms: Zooms,
     pub permissions: Permissions,
     pub passwords: Passwords,
-    /// The system can ask who the user is, so that passwords can be copied.
-    pub can_copy: bool,
 }
+
+/// The page with the saved logins.
+pub(crate) const PASSWORDS: &str = "about:passwords";
 
 impl Store {
     pub fn load(profile: &Profile) -> Store {
@@ -110,7 +111,6 @@ impl Store {
             zooms: Zooms::load(profile),
             permissions: Permissions::load(profile),
             passwords: Passwords::load(profile),
-            can_copy: false,
         }
     }
 
@@ -152,6 +152,9 @@ impl Store {
             Some(self.bookmarks.page())
         } else if to.url.eq_ignore_ascii_case("about:settings") {
             Some(self.settings_page())
+        } else if to.url.eq_ignore_ascii_case(PASSWORDS) {
+            // The window draws what is in it, see `browser/vault.rs`.
+            Some(data_url("<!doctype html><meta charset=utf-8><title>Passwords</title>"))
         } else {
             None
         }
@@ -186,33 +189,24 @@ impl Store {
         ))
     }
 
-    /// The saved logins, without a password: the page only has their numbers.
+    /// The way to `about:passwords`, and to delete all. No name or origin is in this page: it
+    /// is one like any other to those who show it.
     fn password_list(&self) -> String {
         let p = &self.passwords;
         if !p.is_usable() {
             return "<h2>Passwords</h2><p>This window keeps none.</p>".into();
         }
-        let button = |key: &str, value: &str, label: &str| {
-            format!("<form method=get action=\"{FORM}\" style=\"display:inline\"><input type=hidden name={key} value=\"{}\"><button>{label}</button></form>", escape(value))
+        let says: String = match p.all().len() {
+            _ if p.is_broken() => "The saved passwords cannot be read. None are saved or offered until they are deleted.".into(),
+            0 => "None are saved.".into(),
+            count => format!("{count} saved."),
         };
-        let mut out = String::from("<h2>Passwords</h2>");
-        if p.is_broken() {
-            out.push_str("<p>The saved passwords cannot be read. None are saved or offered until they are deleted.</p>");
-        } else if p.all().is_empty() {
-            out.push_str("<p>None are saved.</p>");
-        }
-        for e in p.all() {
-            let id = e.id.to_string();
-            let copy = if self.can_copy { button("copy-password", &id, "Copy password") } else { String::new() };
-            let name = if e.name.is_empty() { "(no name)" } else { e.name.as_str() };
-            out.push_str(&format!("<p><b>{}</b> <bdi>{}</bdi> {copy} {}</p>", escape(&e.origin), escape(name), button("delete-password", &id, "Delete")));
-        }
-        for n in p.never() {
-            out.push_str(&format!("<p><b>{}</b> never saved {}</p>", escape(n), button("ask-again", n, "Ask again")));
-        }
+        let mut out = format!(
+            "<h2>Passwords</h2><p>{says}</p><form method=get action=\"{FORM}\"><input type=hidden name=passwords value=open><button>Show the list</button></form>"
+        );
         if p.is_broken() || !p.all().is_empty() || !p.never().is_empty() {
             out.push_str(&format!(
-                "<form method=get action=\"{FORM}\"><p><label><input type=checkbox name=clear-passwords value=yes> All passwords and this list</label> <button>Delete all</button></p></form>"
+                "<form method=get action=\"{FORM}\"><p><label><input type=checkbox name=clear-passwords value=yes> All passwords, and the sites never asked about</label> <button>Delete all</button></p></form>"
             ));
         }
         out
@@ -254,5 +248,22 @@ mod tests {
         assert!(!is_on(&store));
         store.settings.webgl = true;
         assert!(is_on(&store));
+    }
+
+    #[test]
+    fn no_page_has_a_saved_login() {
+        let dir = std::env::temp_dir().join(format!("lean_window-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let profile = Profile::open_with_key(&dir, lean_net::ProfileOptions::default(), [3; 32]).unwrap();
+        let mut store = Store::load(&profile);
+        assert!(store.passwords.save(&profile, "https://a.test", "somebody", &lean_ipc::secret::Secret::new("made up")));
+        assert!(store.passwords.never_ask(&profile, "https://b.test"));
+        for url in ["about:passwords", "about:settings", "about:bookmarks", "ABOUT:Passwords"] {
+            let page = store.page(&Navigation::to(url)).unwrap();
+            for secret in ["a.test", "b.test", "somebody", "made"] {
+                assert!(!page.contains(secret), "{url} {secret}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

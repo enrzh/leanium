@@ -911,6 +911,7 @@ impl Drop for Browser {
 }
 
 mod user;
+mod vault;
 
 /// So much of an address is shown. A page can give itself one of megabytes.
 const MOST_SHOWN: usize = 2000;
@@ -930,7 +931,7 @@ impl Browser {
     pub fn new(mut options: Options, size: (u32, u32), scale: f32, waker: Waker) -> Browser {
         let profile = options.profile.clone().unwrap_or_else(Profile::ephemeral);
         let cookies = profile.cookie_jar();
-        let store = Store { can_copy: options.authenticator.is_some(), ..Store::load(&profile) };
+        let store = Store::load(&profile);
         if let Some(search) = store.settings.search.as_ref().filter(|_| !options.search_given) {
             options.search_url.clone_from(search);
         }
@@ -1842,6 +1843,9 @@ impl Browser {
 
     /// Opens the search in the page, or goes back to its field.
     fn start_find(&mut self) {
+        if self.search_vault() {
+            return;
+        }
         let Some(page) = self.shown().map(|s| s.page.id) else { return };
         if self.focused {
             self.focused = false;
@@ -2939,6 +2943,9 @@ impl Browser {
             }
             return;
         }
+        if self.on_suggestion().is_none() && self.point_at_vault() {
+            return self.leave_page();
+        }
         if self.point_at_bars(Instant::now()) {
             return;
         }
@@ -3188,6 +3195,7 @@ impl Browser {
                 self.toolbar_dirty = true;
             }
             Some(Zone::UrlBar) => self.focus_address(),
+            None if self.press_vault(now) => {}
             // As on every Mac. Elsewhere Control opens links in new tabs.
             None if y >= ui::HEIGHT && mods.ctrl && cfg!(target_os = "macos") => {
                 self.menu.by_control = true;
@@ -3253,7 +3261,7 @@ impl Browser {
 
     fn wheel(&mut self, delta: (f32, f32), notched: bool, now: Instant) {
         self.input_at.get_or_insert(now);
-        if self.asked().is_some() || self.has_menu() {
+        if self.asked().is_some() || self.has_menu() || self.scroll_vault(delta.1) {
             return;
         }
         if self.shown().is_some_and(|s| s.live.popup.is_some()) {
@@ -3406,7 +3414,7 @@ impl Browser {
             self.edit_key(key, mods, now);
         } else if self.asked().is_some() {
             self.dialog_key(key, mods, again);
-        } else {
+        } else if !self.vault_key(key, mods, again, now) {
             self.page_key(key, mods, now);
         }
         true
@@ -3462,7 +3470,7 @@ impl Browser {
 
     /// Whether typed text goes into a field, so that an input method is of use.
     pub fn takes_text(&self) -> bool {
-        self.in_field() || self.asked().is_some_and(|a| a.takes_text()) || self.shown().is_some_and(|s| s.live.listens.editing)
+        self.in_field() || self.vault_takes_text() || self.asked().is_some_and(|a| a.takes_text()) || self.shown().is_some_and(|s| s.live.listens.editing)
     }
 
     /// Where the caret is in the window (CSS px), for the list of an input
@@ -3502,6 +3510,9 @@ impl Browser {
             if done {
                 self.dialog_text(text);
             }
+            return;
+        }
+        if self.vault_text(text, done) {
             return;
         }
         // The end of it may come by itself, without any key.
@@ -3879,6 +3890,7 @@ impl Browser {
                 above.push(Above::new((px(r.x), px(r.y)), pixels, size.0));
             }
         }
+        above.extend(self.vault_picture());
         above.extend(self.offer_picture());
         above.extend(self.dialog_picture());
         above.extend(self.menu_picture());
@@ -3957,7 +3969,7 @@ impl Browser {
             && self.asked().is_none()
             && self.popup_rect().is_none()
             && !self.has_menu()
-            && !self.passwords.has_offer()
+            && !self.passwords.is_drawn()
             && !self.toolbar_dirty
             && gpu.has_toolbar()
             && !self.loading()

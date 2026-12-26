@@ -10,7 +10,7 @@ use lean_style::Url;
 use super::{Above, Browser, Kind};
 use crate::import;
 use crate::input::{Key, Mods};
-use crate::settings::{Store, FORM};
+use crate::settings::{Store, FORM, PASSWORDS};
 use crate::ui;
 use crate::urlbar::interpret;
 
@@ -160,6 +160,10 @@ impl Browser {
             // The checkbox comes after what says that it is off.
             pairs.retain(|p| p.0 != key);
             pairs.push((key.into_owned(), value.trim().to_owned()));
+        }
+        if pairs.iter().any(|p| p.0 == "passwords" && p.1 == "open") {
+            self.load(index, Navigation::to(PASSWORDS), Kind::New, now);
+            return true;
         }
         let mut all = true;
         for (key, value) in &pairs {

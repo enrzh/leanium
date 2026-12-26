@@ -17,7 +17,7 @@ use lean_ipc::access::{state, Live, Node, Role, Touch, Tree};
 use lean_paint::Rect;
 use lean_shell::session::Command;
 
-use super::{zoom, Browser};
+use super::{vault, zoom, Browser};
 use crate::input::Mods;
 use crate::page::PageId;
 use crate::ui::{self, Zone};
@@ -143,11 +143,11 @@ fn within(r: Rect) -> [f32; 4] {
 
 /// Collects the parts of the window.
 #[derive(Default)]
-struct Parts(Vec<Node>);
+pub(super) struct Parts(Vec<Node>);
 
 impl Parts {
     /// Adds a part to another one, and returns its place for those in it.
-    fn add(&mut self, parent: u32, id: u64, role: Role, name: &str, area: Rect) -> u32 {
+    pub(super) fn add(&mut self, parent: u32, id: u64, role: Role, name: &str, area: Rect) -> u32 {
         let name = match name.char_indices().nth(LETTERS) {
             Some((end, _)) => &name[..end],
             None => name,
@@ -156,13 +156,13 @@ impl Parts {
         self.0.len() as u32 - 1
     }
 
-    fn set(&mut self, on: bool, bits: u32) {
+    pub(super) fn set(&mut self, on: bool, bits: u32) {
         if let Some(n) = self.0.last_mut().filter(|_| on) {
             n.states |= bits;
         }
     }
 
-    fn say(&mut self, value: &str) {
+    pub(super) fn say(&mut self, value: &str) {
         if let Some(n) = self.0.last_mut() {
             n.value = value.chars().take(LETTERS).collect();
         }
@@ -266,13 +266,16 @@ impl Browser {
         if let Some(note) = self.tab().filter(|t| t.waits()).map(super::Tab::note) {
             p.button(0, NOTE, note, Rect::new(0.0, ui::HEIGHT, w, (h - ui::HEIGHT).max(0.0)), true);
         }
+        let vault = self.read_vault(&mut p);
+        focus = focus.or(vault);
         if let Some(at) = self.read_dialog(&mut p) {
             focus = focus.or(Some(at));
         }
         if let Some(at) = self.open_list().and_then(|list| self.read_list(&mut p, list, w)) {
             focus = Some(at);
         }
-        let page = self.shown().and_then(|s| {
+        // What is below the list of passwords is empty.
+        let page = self.shown().filter(|_| vault.is_none()).and_then(|s| {
             let (page, tree) = self.access.tree.as_ref().filter(|t| t.0 == s.page.id && !t.1.nodes.is_empty())?;
             Some(Below { page: *page, number: self.access.count, tree: tree.clone(), scroll: s.scroll.offset(), density: zoom::density(s) })
         });
@@ -472,6 +475,11 @@ impl Browser {
         let mut parts = self.read_window().parts;
         let Some(at) = parts.iter().position(|n| u64::from(n.id) == id && n.is(state::PRESSABLE)) else { return true };
         let area = parts.swap_remove(at).area;
+        if id >= vault::NUMBERS {
+            self.close_menu();
+            self.press_vault_part(id, now);
+            return true;
+        }
         if (TABS..PAGE).contains(&id) {
             let closes = (id - TABS) % 2 == 1;
             let Some(tab) = self.tabs.iter().position(|t| t.number.part() == id - u64::from(closes)) else { return true };
