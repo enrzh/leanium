@@ -7,28 +7,55 @@ use super::super::access::TabNumber;
 use super::super::leave::Quit;
 use super::super::{Browser, Tab};
 use super::{About, Deed, Entry};
+use crate::ui::{self, Zone};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TabDeed {
     Reload,
     Duplicate,
+    /// Pins it, or no more.
+    Pin,
+    /// Silences it, or no more.
+    Mute,
+    ToNewWindow,
+    ToOtherWindow,
     Close,
     CloseOthers,
     CloseRight,
     Reopen,
 }
 
-/// What is in the menu of the tab at `at` of `count`.
-fn entries(at: usize, count: usize, can_copy: bool, can_reopen: bool) -> Vec<Entry> {
+/// What the menu goes by.
+#[derive(Clone, Copy, Default)]
+struct Facts {
+    /// The place of the tab, and how many there are.
+    at: usize,
+    count: usize,
+    can_copy: bool,
+    can_reopen: bool,
+    pinned: bool,
+    muted: bool,
+    /// How many windows of this kind there are; 0 if there can be only one.
+    windows: usize,
+}
+
+/// What is in the menu of a tab.
+fn entries(f: Facts) -> Vec<Entry> {
+    let Facts { at, count, can_copy, can_reopen, .. } = f;
     [
         ("Reload", true, TabDeed::Reload),
         ("Duplicate", can_copy, TabDeed::Duplicate),
+        (if f.pinned { "Unpin Tab" } else { "Pin Tab" }, true, TabDeed::Pin),
+        (if f.muted { "Unmute Tab" } else { "Mute Tab" }, true, TabDeed::Mute),
+        ("Move Tab to New Window", count > 1, TabDeed::ToNewWindow),
+        ("Move Tab to Other Window", f.windows > 1, TabDeed::ToOtherWindow),
         ("Close Tab", true, TabDeed::Close),
         ("Close Other Tabs", count > 1, TabDeed::CloseOthers),
         ("Close Tabs to the Right", at + 1 < count, TabDeed::CloseRight),
         ("Reopen Closed Tab", can_reopen, TabDeed::Reopen),
     ]
     .into_iter()
+    .filter(|e| f.windows > 0 || !matches!(e.2, TabDeed::ToNewWindow | TabDeed::ToOtherWindow))
     .map(|(label, usable, deed)| Entry { label: label.to_owned(), usable, deed: Deed::Tab(deed) })
     .collect()
 }
@@ -36,14 +63,32 @@ fn entries(at: usize, count: usize, can_copy: bool, can_reopen: bool) -> Vec<Ent
 impl Browser {
     /// Opens the menu of a tab where the pointer is.
     pub(in crate::browser) fn open_tab_menu(&mut self, index: usize) {
+        self.show_tab_menu(index, self.pointer);
+    }
+
+    /// The same for the keyboard: that of the tab in front, below it.
+    pub(in crate::browser) fn open_front_menu(&mut self) {
+        let place = ui::place_of(Zone::Tab(self.active), self.size.0 as f32 / self.scale, self.ends, self.tab_row(), false);
+        self.show_tab_menu(self.active, (place.x, self.top()));
+    }
+
+    fn show_tab_menu(&mut self, index: usize, at: (f32, f32)) {
         if self.dragging.is_going() {
             return;
         }
         let Some(tab) = self.tabs.get(index) else { return };
-        let (number, can_copy) = (tab.number, tab.copied().is_some());
+        let number = tab.number;
+        let facts = Facts {
+            at: index,
+            count: self.tabs.len(),
+            can_copy: tab.copied().is_some(),
+            can_reopen: self.house.has_closed(),
+            pinned: tab.pinned,
+            muted: tab.muted,
+            windows: if self.options.windows { self.house.count() } else { 0 },
+        };
         self.take_keyboard();
-        let entries = entries(index, self.tabs.len(), can_copy, self.house.has_closed());
-        self.show_menu(About::Tab(number), self.pointer, entries);
+        self.show_menu(About::Tab(number), at, entries(facts));
     }
 
     /// Where a tab is now.
@@ -56,6 +101,10 @@ impl Browser {
         match deed {
             TabDeed::Reload => self.reload_tab(at, false, now),
             TabDeed::Duplicate => self.duplicate_tab(at, now),
+            TabDeed::Pin => self.pin_tab(at),
+            TabDeed::Mute => self.mute_tab(at, now),
+            TabDeed::ToNewWindow => self.tab_to_window(number, now),
+            TabDeed::ToOtherWindow => self.throw_tab(number),
             TabDeed::Close => {
                 if !self.close_tab(at, now) {
                     self.quit = Quit::Now;
@@ -68,13 +117,13 @@ impl Browser {
     }
 
     /// Closes the tabs at these places, but never this one, which comes to the front if the one
-    /// there is closed. A page that wants to be asked before is asked.
+    /// there is closed. Pinned ones stay. A page that wants to be asked before is asked.
     fn close_all_but(&mut self, number: TabNumber, goes: impl Fn(usize) -> bool, now: Instant) {
         if let Some(at) = self.place_of_tab(number).filter(|_| goes(self.active)) {
             self.select_tab(at, now);
         }
         // From the right, so that each comes back to its place.
-        let gone = |(i, t): (usize, &Tab)| (goes(i) && t.number != number).then_some(t.number);
+        let gone = |(i, t): (usize, &Tab)| (goes(i) && t.number != number && !t.pinned).then_some(t.number);
         let all: Vec<TabNumber> = self.tabs.iter().enumerate().filter_map(gone).collect();
         for tab in all.into_iter().rev() {
             if let Some(at) = self.place_of_tab(tab) {
@@ -91,9 +140,14 @@ mod tests {
 
     #[test]
     fn only_what_can_be_done_can_be_chosen() {
-        let usable = |at, count, copy, reopen| -> Vec<bool> { entries(at, count, copy, reopen).iter().map(|e| e.usable).collect() };
-        assert_eq!(usable(0, 1, false, false), [true, false, true, false, false, false]);
-        assert_eq!(usable(0, 3, true, true), [true; 6]);
-        assert_eq!(usable(2, 3, true, false), [true, true, true, true, false, false]);
+        let usable = |at, count, can_copy, can_reopen| -> Vec<bool> {
+            entries(Facts { at, count, can_copy, can_reopen, ..Facts::default() }).iter().map(|e| e.usable).collect()
+        };
+        assert_eq!(usable(0, 1, false, false), [true, false, true, true, true, false, false, false]);
+        assert_eq!(usable(0, 3, true, true), [true; 8]);
+        assert_eq!(usable(2, 3, true, false), [true, true, true, true, true, true, false, false]);
+        let with = |count, windows| entries(Facts { count, windows, ..Facts::default() });
+        let moves = |all: Vec<Entry>| all.into_iter().filter(|e| e.label.starts_with("Move")).map(|e| e.usable).collect::<Vec<_>>();
+        assert_eq!((moves(with(1, 0)), moves(with(1, 1)), moves(with(2, 2))), (vec![], vec![false, false], vec![true, true]));
     }
 }

@@ -65,6 +65,11 @@ impl Wish {
         Wish { private, place: None, what }
     }
 
+    /// The same at this place.
+    pub(super) fn at(self, place: Placement) -> Wish {
+        Wish { place: Some(place.into()), ..self }
+    }
+
     /// A new one with an empty tab, or the start page of the user.
     pub fn fresh(private: bool) -> Wish {
         Wish::of(private, What::Fresh)
@@ -276,6 +281,8 @@ impl House {
             store: Mutex::new(store),
             home: home.as_ref().map(|h| h.shared.clone()),
         };
+        // A page that begins to be heard gets a sign on its tab.
+        lean_sys::sound::watch(waker.clone());
         if options.page_processes {
             crate::page::service_workers_apart(&shared.client, shared.page_program.clone());
         }

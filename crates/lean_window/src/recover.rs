@@ -32,9 +32,12 @@ pub const MAX_WINDOWS: usize = 64;
 /// Bytes of a list: all of the above, 34 for each tab and 41 for each window.
 const MAX_LIST: usize = 2 << 20;
 /// First bytes of a list, with the version.
-const MAGIC: &[u8; 4] = b"LTL2";
-/// The same of one that knows of no windows. It is still read, as it may be in the profile.
-const BEFORE: &[u8; 4] = b"LTL1";
+const MAGIC: &[u8; 4] = b"LTL3";
+/// The same of one that knows of no windows, and of one without pinned tabs. They are still
+/// read, as they may be in the profile.
+const BEFORE: [&[u8; 4]; 2] = [b"LTL1", b"LTL2"];
+/// Added to when a tab loads again, if it is pinned.
+const PINNED: u8 = 0x80;
 
 /// When a tab loads its page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -65,6 +68,8 @@ pub struct SavedTab {
     /// How private the network was that the page came from that has led here;
     /// `None` if the user did.
     pub led: Option<u8>,
+    /// It stands in front of the others, and is small.
+    pub pinned: bool,
 }
 
 /// One of several windows.
@@ -189,7 +194,7 @@ impl Saved {
         number(&mut out, self.tabs.len());
         for t in &self.tabs {
             t.pages.iter().for_each(|p| out.extend(p.to_le_bytes()));
-            out.extend([t.wake as u8, t.led.map_or(0, |l| l + 1)]);
+            out.extend([t.wake as u8 | if t.pinned { PINNED } else { 0 }, t.led.map_or(0, |l| l + 1)]);
             [t.scroll.0, t.scroll.1].iter().for_each(|v| out.extend(v.to_le_bytes()));
             for text in [t.url.as_str(), cut(&t.title, MAX_TITLE)] {
                 number(&mut out, text.len());
@@ -212,7 +217,7 @@ impl Saved {
     fn parse(bytes: &[u8]) -> Option<Saved> {
         let mut r = Reader(bytes);
         let magic = r.take(4)?;
-        if magic != MAGIC && magic != BEFORE {
+        if magic != MAGIC && !BEFORE.iter().any(|b| magic == *b) {
             return None;
         }
         let crashes = r.length(ENOUGH)?;
@@ -222,15 +227,16 @@ impl Saved {
         for _ in 0..r.length(MAX_TABS)? {
             let pages = [r.u64()?, r.u64()?];
             let &[wake, led] = r.take(2)? else { return None };
+            let (pinned, wake) = (wake & PINNED != 0, wake & !PINNED);
             let wake = *[Wake::Shown, Wake::Asked, Wake::Guilty].get(usize::from(wake))?;
             let mut offset = || r.f32().filter(|v| v.is_finite() && *v >= 0.0);
             let scroll = (offset()?, offset()?);
             let url = r.text(MAX_URL)?;
             let title = r.text(MAX_TITLE)?;
-            tabs.push(SavedTab { url, title, scroll, pages, wake, led: led.checked_sub(1) });
+            tabs.push(SavedTab { url, title, scroll, pages, wake, led: led.checked_sub(1), pinned });
         }
         let mut windows = Vec::new();
-        if magic == MAGIC {
+        if magic != BEFORE[0] {
             let mut left = tabs.len();
             for _ in 0..r.length(MAX_WINDOWS)? {
                 let (count, active) = (r.u32()? as usize, r.u32()? as usize);
@@ -428,7 +434,7 @@ mod tests {
     use super::*;
 
     fn tab(url: &str, page: u64) -> SavedTab {
-        SavedTab { url: url.into(), title: format!("Ä {url}"), scroll: (0.0, 12.5), pages: [page, 0], wake: Wake::Shown, led: Some(1) }
+        SavedTab { url: url.into(), title: format!("Ä {url}"), scroll: (0.0, 12.5), pages: [page, 0], wake: Wake::Shown, led: Some(1), pinned: page % 2 == 0 }
     }
 
     fn saved() -> Saved {
@@ -520,7 +526,7 @@ mod tests {
         old.truncate(old.len() - 4);
         let length = (old.len() - 4) as u32;
         old[..4].copy_from_slice(&length.to_le_bytes());
-        old[4..8].copy_from_slice(BEFORE);
+        old[4..8].copy_from_slice(BEFORE[0]);
         assert_eq!(Saved::receive(&old[..]), saved());
     }
 

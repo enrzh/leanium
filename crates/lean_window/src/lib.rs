@@ -84,7 +84,7 @@ mod zoom;
 
 #[cfg(target_os = "macos")]
 pub use browser::wanted;
-pub use browser::{Answer, Authenticator, Browser, Checker, Chooser, House, Keeper, Locator, Network, Notifier, Opener, Options, Outlet, Reading, Saver, WhenChecked, Wish, NO_SEARCH};
+pub use browser::{Answer, Authenticator, Browser, Checker, Chooser, House, Keeper, Locator, Network, Notifier, Opener, Options, Outlet, Reading, Saver, Thrown, WhenChecked, Wish, NO_SEARCH};
 pub use clipboard::{keep_inside, Pasteboard};
 pub use keep::Recovery;
 pub use passwords::FILE as PASSWORDS;

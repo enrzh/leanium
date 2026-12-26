@@ -35,6 +35,9 @@ pub const ROW: f32 = 22.0;
 pub(crate) const TEXT: f32 = 13.0;
 const TAB_MAX: f32 = 220.0;
 const NEW_TAB: f32 = 34.0;
+/// The width of a pinned tab, and from which on others have a sign of sound that can be clicked.
+const PINNED: f32 = 36.0;
+const SIGNED: f32 = 84.0;
 /// Width of a button of the toolbar.
 pub(crate) const BUTTON: f32 = 32.0;
 pub(crate) const URL_X: f32 = 8.0 + 3.0 * BUTTON + 8.0;
@@ -47,6 +50,8 @@ const ESCAPE: &str = "fills the screen. Press Esc to leave.";
 /// Something that can be clicked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Zone {
+    /// The sign of sound of a tab: silences it, or no more.
+    Sound(usize),
     /// A tab.
     Tab(usize),
     /// The cross on a tab.
@@ -69,6 +74,33 @@ pub enum Zone {
     Mark(usize),
     /// The rest of them, for which there is no room.
     MoreMarks,
+}
+
+/// Whether a tab is heard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sound {
+    /// Nothing plays.
+    #[default]
+    None,
+    /// It is heard.
+    On,
+    /// The user has silenced it.
+    Muted,
+}
+
+/// The tabs in the row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TabRow {
+    /// How many.
+    pub tabs: usize,
+    /// How many of them are pinned; those come first.
+    pub pinned: usize,
+}
+
+impl From<usize> for TabRow {
+    fn from(tabs: usize) -> TabRow {
+        TabRow { tabs, pinned: 0 }
+    }
 }
 
 /// Something in the bookmark bar.
@@ -106,6 +138,10 @@ pub struct State<'a> {
     pub ends: Ends,
     /// Tab titles.
     pub tabs: &'a [String],
+    /// How many of them are pinned; those come first.
+    pub pinned: usize,
+    /// Whether each is heard.
+    pub sounds: &'a [Sound],
     /// Their pictures, as image files.
     pub icons: &'a [Option<Icon>],
     /// Index of the active tab.
@@ -303,38 +339,64 @@ impl Ends {
     }
 
     /// Tabs become as narrow as it takes for all of them to be there.
-    fn tab_width(self, width: f32, count: usize) -> f32 {
-        ((width - self.left - NEW_TAB - self.right) / count.max(1) as f32).clamp(1.0, TAB_MAX)
+    /// The width of a pinned one, and of another.
+    fn tab_widths(self, width: f32, row: TabRow) -> (f32, f32) {
+        let room = (width - self.left - NEW_TAB - self.right).max(0.0);
+        let pinned = row.pinned.min(row.tabs);
+        let small = (room / row.tabs.max(1) as f32).clamp(1.0, PINNED);
+        let rest = room - small * pinned as f32;
+        (small, (rest / (row.tabs - pinned).max(1) as f32).clamp(1.0, TAB_MAX))
+    }
+
+    /// Where a tab begins, and how wide it is. The one after the last is where the row ends.
+    fn tab(self, width: f32, row: TabRow, index: usize) -> (f32, f32) {
+        let (small, wide) = self.tab_widths(width, row);
+        let pinned = row.pinned.min(row.tabs);
+        if index < pinned {
+            (self.left + index as f32 * small, small)
+        } else {
+            (self.left + pinned as f32 * small + (index - pinned) as f32 * wide, wide)
+        }
+    }
+
+    /// The tab at `x`, which may be one that is not there. `None` before the first one.
+    fn index_at(self, width: f32, row: TabRow, x: f32) -> Option<usize> {
+        let (small, wide) = self.tab_widths(width, row);
+        let pinned = row.pinned.min(row.tabs);
+        let from = x - self.left;
+        let among = (from - pinned as f32 * small) / wide;
+        (from >= 0.0).then(|| if among < 0.0 { ((from / small) as usize).min(pinned.saturating_sub(1)) } else { pinned.saturating_add(among as usize) })
     }
 }
 
 /// The place in the row of tabs at `x`: the nearest one if there is none.
-pub(crate) fn tab_at(width: f32, ends: Ends, tabs: usize, x: f32) -> usize {
-    let at = ((x - ends.left) / ends.tab_width(width, tabs)).max(0.0) as usize;
-    at.min(tabs.saturating_sub(1))
+pub(crate) fn tab_at(width: f32, ends: Ends, row: TabRow, x: f32) -> usize {
+    ends.index_at(width, row, x).unwrap_or(0).min(row.tabs.saturating_sub(1))
+}
+
+/// The place in the row for a tab that is dropped at `x`: beside the others behind the last.
+pub(crate) fn gap_at(width: f32, ends: Ends, row: TabRow, x: f32) -> usize {
+    ends.index_at(width, row, x).unwrap_or(0).min(row.tabs)
 }
 
 /// What lies at a point of a toolbar `width` wide with `tabs` tabs.
-pub fn zone_at(width: f32, ends: Ends, tabs: usize, x: f32, y: f32) -> Option<Zone> {
+pub fn zone_at(width: f32, ends: Ends, row: impl Into<TabRow>, x: f32, y: f32) -> Option<Zone> {
+    let row = row.into();
     if y < 0.0 || x < 0.0 {
         return None;
     }
     if y < TABS {
-        let w = ends.tab_width(width, tabs);
-        let i = ((x - ends.left) / w).floor();
-        if i < 0.0 {
-            return None;
-        }
-        let i = i as usize;
-        if i < tabs {
-            let close = w >= 60.0 && x - ends.left - i as f32 * w > w - 24.0;
+        let i = ends.index_at(width, row, x)?;
+        if i < row.tabs {
+            let (from, w) = ends.tab(width, row, i);
+            let close = w >= 60.0 && x - from > w - 24.0;
             return Some(if close {
                 Zone::CloseTab(i)
             } else {
                 Zone::Tab(i)
             });
         }
-        return (x < ends.left + tabs as f32 * w + NEW_TAB).then_some(Zone::NewTab);
+        return (x < ends.tab(width, row, row.tabs).0 + NEW_TAB).then_some(Zone::NewTab);
     }
     if y >= HEIGHT {
         return None;
@@ -350,13 +412,18 @@ pub fn zone_at(width: f32, ends: Ends, tabs: usize, x: f32, y: f32) -> Option<Zo
 
 /// Where a part of the bars is, for those who do not see it. `width` is that of the window,
 /// and `downloads` whether the button for them is there.
-pub(crate) fn place_of(zone: Zone, width: f32, ends: Ends, tabs: usize, downloads: bool) -> Rect {
-    let wide = ends.tab_width(width, tabs);
+pub(crate) fn place_of(zone: Zone, width: f32, ends: Ends, row: impl Into<TabRow>, downloads: bool) -> Rect {
+    let row = row.into();
+    let tab = |i| ends.tab(width, row, i);
     let button = |i: f32| Rect::new(8.0 + i * BUTTON + 1.0, TABS + 5.0, 30.0, 30.0);
     match zone {
-        Zone::Tab(i) => Rect::new(ends.left + i as f32 * wide, 5.0, wide, TABS - 5.0),
-        Zone::CloseTab(i) => Rect::new(ends.left + (i + 1) as f32 * wide - 24.0, 11.0, 18.0, 18.0),
-        Zone::NewTab => Rect::new(ends.left + tabs as f32 * wide + 3.0, 5.0, 26.0, 26.0),
+        Zone::Tab(i) => Rect::new(tab(i).0, 5.0, tab(i).1, TABS - 5.0),
+        Zone::Sound(i) => {
+            let (x, w) = tab(i);
+            Rect::new(x + w - 42.0, 11.0, if w >= SIGNED { 18.0 } else { 0.0 }, 18.0)
+        }
+        Zone::CloseTab(i) => Rect::new(tab(i).0 + tab(i).1 - 24.0, 11.0, 18.0, 18.0),
+        Zone::NewTab => Rect::new(tab(row.tabs).0 + 3.0, 5.0, 26.0, 26.0),
         Zone::Back => button(0.0),
         Zone::Forward => button(1.0),
         Zone::Reload => button(2.0),
@@ -574,11 +641,11 @@ impl Toolbar {
             self.marks(&mut l, marks, s.hover, w);
         }
 
-        let left = s.ends.left;
-        let tw = s.ends.tab_width(w, s.tabs.len());
+        let row = TabRow { tabs: s.tabs.len(), pinned: s.pinned };
         for (i, title) in s.tabs.iter().enumerate() {
-            let r = Rect::new(left + i as f32 * tw, 5.0, tw, TABS - 5.0);
-            let over = matches!(s.hover, Some(Zone::Tab(h) | Zone::CloseTab(h)) if h == i);
+            let (from, tw) = s.ends.tab(w, row, i);
+            let r = Rect::new(from, 5.0, tw, TABS - 5.0);
+            let over = matches!(s.hover, Some(Zone::Tab(h) | Zone::Sound(h) | Zone::CloseTab(h)) if h == i);
             let radii = CornerRadii {
                 bottom_left: (0.0, 0.0),
                 bottom_right: (0.0, 0.0),
@@ -591,7 +658,9 @@ impl Toolbar {
             }
             let ink = if i == s.active { c.ink } else { ink };
             let close = tw >= 60.0;
-            let room = tw - if close { 36.0 } else { 14.0 };
+            let sound = s.sounds.get(i).copied().unwrap_or_default();
+            let signed = sound != Sound::None && tw >= SIGNED;
+            let room = tw - if signed { 54.0 } else if close { 36.0 } else { 14.0 };
             l.push_clip_rect(Rect::new(r.x + 10.0, r.y, room.max(0.0), r.height));
             let mut left = r.x + 10.0;
             let icon = s.icons.get(i).and_then(Option::as_ref);
@@ -600,8 +669,23 @@ impl Toolbar {
                 l.image(*id, at, None, Sampling::default());
                 left += 22.0;
             }
-            self.text(&mut l, title, 12.0, left, r.y + r.height / 2.0, ink);
+            if i < s.pinned && icon.is_none() {
+                // There is room for a letter.
+                let first: String = title.chars().take(1).collect();
+                self.text(&mut l, &first, 12.0, left + 3.0, r.y + r.height / 2.0, ink);
+            } else if i >= s.pinned {
+                self.text(&mut l, title, 12.0, left, r.y + r.height / 2.0, ink);
+            }
             l.pop_clip();
+            if signed {
+                let at = place_of(Zone::Sound(i), w, s.ends, row, s.downloads);
+                if s.hover == Some(Zone::Sound(i)) {
+                    l.fill_rounded_rect(at, CornerRadii::uniform(9.0), if i == s.active { c.hover } else { hover });
+                }
+                self.note(&mut l, at, sound, ink);
+            } else if sound != Sound::None {
+                self.note(&mut l, Rect::new((r.right() - 13.0).max(r.x), r.y + 1.0, 12.0, 12.0), sound, ink);
+            }
             if close {
                 let cross = Rect::new(r.x + tw - 24.0, r.y + 6.0, 18.0, 18.0);
                 if s.hover == Some(Zone::CloseTab(i)) {
@@ -610,7 +694,7 @@ impl Toolbar {
                 self.centered(&mut l, "×", 15.0, cross, ink);
             }
         }
-        let plus = Rect::new(left + s.tabs.len() as f32 * tw + 3.0, 5.0, 26.0, 26.0);
+        let plus = place_of(Zone::NewTab, w, s.ends, row, s.downloads);
         if s.hover == Some(Zone::NewTab) {
             l.fill_rounded_rect(plus, CornerRadii::uniform(13.0), hover);
         }
@@ -738,6 +822,14 @@ impl Toolbar {
         l.pop_clip();
         l.fill_rect(Rect::new(0.0, high - 1.0, w, 1.0), c.strip);
         self.keep(&l, width, high, scale);
+    }
+
+    /// The sign of sound, with a line through it if it is silenced.
+    fn note(&self, l: &mut DisplayList, at: Rect, sound: Sound, ink: Color) {
+        self.centered(l, "\u{266a}", at.height * 0.75, at, ink);
+        if sound == Sound::Muted {
+            l.fill_rect(Rect::new(at.x + 1.0, at.y + at.height / 2.0 - 1.0, at.width - 2.0, 2.0), ink);
+        }
     }
 
     /// The bookmark bar.
@@ -997,6 +1089,27 @@ mod tests {
     }
 
     #[test]
+    fn pinned_tabs_are_small_and_come_first() {
+        let row = TabRow { tabs: 4, pinned: 2 };
+        let at = |x| zone_at(1000.0, Ends::default(), row, x, 10.0);
+        assert_eq!((at(4.5), at(4.0 + PINNED - 1.0), at(4.0 + PINNED + 1.0)), (Some(Zone::Tab(0)), Some(Zone::Tab(0)), Some(Zone::Tab(1))));
+        let first = 4.0 + 2.0 * PINNED;
+        assert_eq!((at(first + 5.0), at(first + TAB_MAX - 5.0)), (Some(Zone::Tab(2)), Some(Zone::CloseTab(2))));
+        for width in [1000.0, 300.0, 120.0] {
+            let place = |zone| place_of(zone, width, Ends::default(), row, false);
+            for i in 0..4 {
+                let r = place(Zone::Tab(i));
+                assert_eq!(tab_at(width, Ends::default(), row, r.x + r.width / 2.0), i, "{width}");
+            }
+            assert!(place(Zone::NewTab).right() <= width);
+            assert_eq!(gap_at(width, Ends::default(), row, width), 4);
+        }
+        let sign = place_of(Zone::Sound(2), 1000.0, Ends::default(), row, false);
+        assert!(sign.width > 0.0 && sign.right() <= place_of(Zone::CloseTab(2), 1000.0, Ends::default(), row, false).x);
+        assert_eq!(place_of(Zone::Sound(0), 1000.0, Ends::default(), row, false).width, 0.0);
+    }
+
+    #[test]
     fn tabs_stand_beside_the_buttons_of_the_window() {
         for (ends, width) in [(Ends::beside(78.0, 0.0), 1000.0), (Ends::beside(0.0, 78.0), 1000.0), (Ends::beside(78.0, 0.0), 300.0)] {
             for tabs in [1, 2, 9, 40, 100] {
@@ -1111,6 +1224,8 @@ mod tests {
             private: false,
             star: None,
             marks: None,
+            pinned: 0,
+            sounds: &[],
         };
         t.draw(&state, 1600, 2.0);
         let (pixels, size) = (t.pixels().pixels, t.size());
@@ -1140,6 +1255,11 @@ mod tests {
         assert!(t.pixels().pixels.contains(&0xff1a_73e8), "outline");
         let at = |x| wish_answer_at(800.0 - BUTTON, x);
         assert_eq!([at(640.0), at(720.0), at(300.0)], [Some(true), Some(false), None]);
+        for sounds in [[Sound::On, Sound::None], [Sound::Muted, Sound::None]] {
+            let before = t.pixels().pixels.to_vec();
+            t.draw(&State { sounds: &sounds, ..state }, 1600, 2.0);
+            assert!(t.pixels().pixels != before, "{sounds:?}");
+        }
         // The star, and the bar below.
         t.draw(&State { focused: false, ..state }, 1600, 2.0);
         let without = t.pixels().pixels.to_vec();

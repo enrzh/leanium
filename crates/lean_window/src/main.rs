@@ -17,7 +17,7 @@ use lean_shell::session::Cursor;
 use lean_window::script::{self, Runner, Step};
 use lean_window::scroll::Phase;
 use lean_window::recover::{Saved, ARGUMENT};
-use lean_window::{offscreen, Browser, House, Options, Placement, Recovery, Wish};
+use lean_window::{offscreen, Browser, House, Options, Placement, Recovery, Thrown, Wish};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, StartCause, TouchPhase, WindowEvent};
@@ -714,6 +714,51 @@ impl App {
         }
     }
 
+    /// Brings a tab that has left this window to the one that it was dropped on, or returns the
+    /// one that it gets.
+    fn drop_tab(&mut self, id: WindowId, tab: &Thrown, now: Instant) -> Option<Wish> {
+        let forced = self.args.scale;
+        let from = self.windows.iter().position(|o| o.window.id() == id)?;
+        let giver = self.windows.get(from)?;
+        // The left end, the top and the size of what is in a window, in points, and points for
+        // each CSS px.
+        let area = |o: &Open| {
+            let scale = o.window.scale_factor();
+            let at = o.window.inner_position().ok()?.to_logical::<f64>(scale);
+            let size = o.window.inner_size().to_logical::<f64>(scale);
+            Some((at, size, f64::from(scale_of(&o.window, forced)) / scale))
+        };
+        let point = match tab.at {
+            Some((x, y)) => {
+                let (at, _, by) = area(giver)?;
+                Some((at.x + f64::from(x) * by, at.y + f64::from(y) * by))
+            }
+            None => None,
+        };
+        let to = match point {
+            // The one that is seen there. If that is not a row of tabs, the tab gets a window.
+            Some((x, y)) => self.windows.iter().enumerate().rev().find_map(|(i, o)| {
+                let (at, size, by) = area(o).filter(|_| o.window.is_minimized() != Some(true))?;
+                let (x, y) = (x - at.x, y - at.y);
+                let inside = (0.0..size.width).contains(&x) && (0.0..size.height).contains(&y);
+                inside.then_some((i, Some((x / by) as f32), y / by < f64::from(lean_window::ui::TABS)))
+            }),
+            None => self.windows.iter().enumerate().rev().find(|(_, o)| giver.browser.may_give_to(&o.browser)).map(|(i, _)| (i, None, true)),
+        };
+        if let Some((to, x, _)) = to.filter(|t| t.2 && t.0 != from) {
+            if let Ok([giver, taker]) = self.windows.get_disjoint_mut([from, to]) {
+                if giver.browser.hand_tab(tab, &mut taker.browser, x, now) {
+                    taker.come_forward();
+                }
+            }
+            return None;
+        }
+        let (x, y) = point?;
+        // The pointer is on the tab there, too.
+        let place = place_of(&giver.window).map(|p| Placement { x: x - 120.0, y: y - 17.0, ..p });
+        self.windows.get_mut(from)?.browser.part_with(tab, place, now)
+    }
+
     fn create_more(&mut self, el: &ActiveEventLoop, wish: Wish) {
         if let Err(e) = self.create(el, Some(wish)) {
             eprintln!("leanium-window: cannot open another window: {e}");
@@ -855,12 +900,13 @@ impl App {
             self.windows.iter_mut().for_each(|o| o.browser.escape_seen());
         }
         let ids: Vec<WindowId> = self.windows.iter().map(|o| o.window.id()).collect();
-        let (mut wake, mut wishes) = (None, Vec::new());
+        let (mut wake, mut wishes, mut thrown) = (None, Vec::new(), Vec::new());
         for id in ids {
             let Some(o) = self.windows.iter_mut().find(|o| o.window.id() == id) else { continue };
             let mut own = Around { args: &self.args, proxy: &self.proxy, escape: &self.escape, runner: &mut self.runner, mods: self.mods, quitting: self.quitting };
             let (keep, at) = o.tick(&mut own)?;
             wishes.extend(o.browser.take_wish());
+            thrown.extend(o.browser.take_thrown().map(|t| (id, t)));
             wake = [wake, at].into_iter().flatten().min();
             if !keep {
                 self.close(el, id);
@@ -875,6 +921,10 @@ impl App {
         if self.quitting && self.may_quit(now) {
             el.exit();
             return Ok(());
+        }
+        for (id, tab) in thrown {
+            wishes.extend(self.drop_tab(id, &tab, now));
+            wake = Some(now);
         }
         for wish in wishes {
             self.create_more(el, wish);

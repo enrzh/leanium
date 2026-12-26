@@ -78,9 +78,10 @@ impl Default for TabNumber {
 }
 
 impl TabNumber {
-    /// The number of its button; that of its cross is the next one. Below [`PAGE`].
+    /// The number of its button; those of its cross and its sign of sound are the next ones.
+    /// Below [`PAGE`].
     fn part(&self) -> u64 {
-        TABS + 2 * (self.0 % 0x7000_0000)
+        TABS + 3 * (self.0 % 0x5000_0000)
     }
 }
 
@@ -297,16 +298,25 @@ impl Browser {
     /// The tabs and the bar below them. Returns what of it has the keyboard.
     fn read_bars(&self, p: &mut Parts, w: f32) -> Option<u64> {
         let downloads = !self.downloads.is_empty();
-        let count = self.tabs.len();
-        let place = |zone| ui::place_of(zone, w, self.ends, count, downloads);
+        let row = self.tab_row();
+        let place = |zone| ui::place_of(zone, w, self.ends, row, downloads);
         let strip = p.add(0, STRIP, Role::TabList, "Tabs", Rect::new(0.0, 0.0, w, ui::HEIGHT - 40.0));
         for (i, t) in self.tabs.iter().enumerate().take(MOST) {
             let (title, id) = (t.title(), t.number.part());
             let title = if title.is_empty() { "New Tab" } else { title.as_str() };
-            p.add(strip, id, Role::Tab, title, place(Zone::Tab(i)));
+            let says = format!("{title}{}{}", if t.pinned { ", pinned" } else { "" }, match t.sound {
+                ui::Sound::None => "",
+                ui::Sound::On => ", plays sound",
+                ui::Sound::Muted => ", muted",
+            });
+            p.add(strip, id, Role::Tab, &says, place(Zone::Tab(i)));
             p.set(true, state::PRESSABLE | state::SELECTABLE);
             p.set(i == self.active, state::SELECTED);
             p.button(strip, id + 1, &format!("Close {title}"), place(Zone::CloseTab(i)), true);
+            if t.sound != ui::Sound::None {
+                let what = if t.muted { "Unmute" } else { "Mute" };
+                p.button(strip, id + 2, &format!("{what} {title}"), place(Zone::Sound(i)), true);
+            }
         }
         p.button(strip, NEW_TAB, "New Tab", place(Zone::NewTab), true);
         let history = self.tab().map(|t| (t.history.position(), &t.history));
@@ -506,14 +516,19 @@ impl Browser {
             return true;
         }
         if (TABS..PAGE).contains(&id) {
-            let closes = (id - TABS) % 2 == 1;
-            let Some(tab) = self.tabs.iter().position(|t| t.number.part() == id - u64::from(closes)) else { return true };
+            let part = (id - TABS) % 3;
+            let Some(tab) = self.tabs.iter().position(|t| t.number.part() == id - part) else { return true };
             self.close_menu();
             if std::mem::take(&mut self.focused) {
                 self.sync_address();
             }
-            if closes {
-                return self.close_tab(tab, now);
+            match part {
+                1 => return self.close_tab(tab, now),
+                2 => {
+                    self.mute_tab(tab, now);
+                    return true;
+                }
+                _ => {}
             }
             self.select_tab(tab, now);
             return true;

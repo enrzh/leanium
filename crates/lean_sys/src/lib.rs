@@ -75,6 +75,7 @@ mod pressure;
 pub mod probe;
 pub mod shader;
 mod sheet;
+pub mod sound;
 mod spelling;
 #[cfg(target_os = "macos")]
 mod surface;

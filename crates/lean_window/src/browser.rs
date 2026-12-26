@@ -75,6 +75,7 @@ mod outside;
 mod passwords;
 mod permissions;
 mod pinch;
+mod sound;
 mod spelling;
 mod swipe;
 mod trouble;
@@ -434,6 +435,11 @@ struct Tab {
     wish: Option<permissions::Question>,
     /// It leads to another program.
     outside: outside::State,
+    /// It stands in front of the others, and is small.
+    pinned: bool,
+    /// The user has silenced it, and whether it is heard.
+    muted: bool,
+    sound: ui::Sound,
     /// Whether to save the password that was sent here.
     question: Option<passwords::Question>,
     /// The password that was made for its page and is not sent yet.
@@ -503,14 +509,14 @@ impl Tab {
         // Nobody sends a form twice without having been asked, or gets
         // something else in its place without a word.
         let wake = if posted { Wake::Asked } else { self.wake };
-        SavedTab { url, title, scroll, pages: self.pages(), wake, led }
+        SavedTab { url, title, scroll, pages: self.pages(), wake, led, pinned: self.pinned }
     }
 
     /// A tab that has not loaded its page yet.
     fn asleep(from: SavedTab) -> Tab {
         let space = from.led.map(|l| SPACES.get(usize::from(l)).copied().unwrap_or(AddressSpace::Public));
         let initiator = again(from.url.clone(), space, None, CacheMode::Default).initiator;
-        let mut t = Tab { wake: from.wake, ..Tab::default() };
+        let mut t = Tab { wake: from.wake, pinned: from.pinned, ..Tab::default() };
         let (url, title) = (from.url.clone(), from.title.clone());
         if !url.is_empty() {
             t.history.push(Entry { url, title, scroll: from.scroll, document: 0, state: 0, initiator });
@@ -858,6 +864,8 @@ pub struct Browser {
     trouble: trouble::State,
     /// The bookmark bar.
     marks: marks::State,
+    /// The pages that are silenced.
+    sounds: sound::State,
     passwords: passwords::State,
     /// What someone reads who does not see the window.
     access: access::State,
@@ -1008,6 +1016,7 @@ mod house;
 mod tabs;
 mod user;
 pub use house::{House, Wish};
+pub use tabs::Thrown;
 use house::What;
 mod vault;
 
@@ -1063,6 +1072,7 @@ impl Browser {
             notices: permissions::State::default(),
             trouble: trouble::State::default(),
             marks: marks::State::default(),
+            sounds: sound::State::default(),
             passwords: passwords::State::default(),
             access: access::State::default(),
             spelling: spelling::State::default(),
@@ -1336,6 +1346,7 @@ impl Browser {
             self.wishes_at(),
             self.outside_at(),
             self.trouble.wake_at(),
+            self.sounds.wake_at(),
             self.passwords_at(),
             self.reading_at(),
             self.spelling.wake_at(),
@@ -1543,6 +1554,9 @@ impl Browser {
         if let Some(cursor) = self.dragging.cursor() {
             return cursor;
         }
+        if self.row.is_out() {
+            return Cursor::Grabbing;
+        }
         match self.hover {
             Some(Zone::UrlBar) if self.bar_question().is_none() => Cursor::Text,
             Some(_) => Cursor::Default,
@@ -1568,7 +1582,7 @@ impl Browser {
         let at = if background {
             self.tabs.len()
         } else {
-            (self.active + 1).min(self.tabs.len())
+            (self.active + 1).max(self.tab_row().pinned).min(self.tabs.len())
         };
         self.tabs.insert(at, Tab::default());
         if !background || self.tabs.len() == 1 {
@@ -2149,8 +2163,8 @@ impl Browser {
         // The button for the downloads is at the end of the lower bar only.
         let button = if self.downloads.is_empty() || y < ui::TABS { 0.0 } else { ui::BUTTON };
         let on_star = |zone: &Zone| *zone == Zone::UrlBar && x >= width - button - 8.0 - self.star_room();
-        ui::zone_at(width - button, self.ends, self.tabs.len(), x, y)
-            .map(|zone| if on_star(&zone) { Zone::Star } else { zone })
+        ui::zone_at(width - button, self.ends, self.tab_row(), x, y)
+            .map(|zone| if on_star(&zone) { Zone::Star } else { self.on_sound(zone, x) })
             .or_else(|| (!self.downloads.is_empty() && ui::on_downloads(width, x, y)).then_some(Zone::Downloads))
     }
 
@@ -2272,6 +2286,7 @@ impl Browser {
         self.tend_wishes(now);
         self.tend_outside(now);
         self.tend_trouble(now);
+        self.tend_sounds(now);
         self.tend_question(now);
         if self.downloads.has_news() {
             self.listing &= !self.downloads.is_empty();
@@ -3223,7 +3238,7 @@ impl Browser {
     /// The pointer left the window.
     pub fn pointer_left(&mut self) {
         // Where a button is held, the pointer is heard of outside of the window too.
-        if self.bars.is_dragging() || self.pressed.is_some() || self.dragging.is_going() {
+        if self.bars.is_dragging() || self.pressed.is_some() || self.dragging.is_going() || self.row.is_held() {
             return;
         }
         self.pointer = (-1.0, -1.0);
@@ -3316,7 +3331,7 @@ impl Browser {
     pub fn secondary(&mut self, down: bool, mods: Mods, now: Instant) {
         if down {
             self.close_menu();
-            if let Some(Zone::Tab(i) | Zone::CloseTab(i)) = self.zone_at(self.pointer.0, self.pointer.1) {
+            if let Some(Zone::Tab(i) | Zone::Sound(i) | Zone::CloseTab(i)) = self.zone_at(self.pointer.0, self.pointer.1) {
                 return self.open_tab_menu(i);
             }
             if self.in_marks(self.pointer.1) {
@@ -3441,11 +3456,12 @@ impl Browser {
             Some(Zone::Mark(i)) => self.press_mark(i, mods.primary(), now),
             Some(Zone::MoreMarks) => self.open_rest_menu(),
             // As on every Mac.
-            Some(Zone::Tab(i) | Zone::CloseTab(i)) if mods.ctrl && cfg!(target_os = "macos") => self.open_tab_menu(i),
+            Some(Zone::Tab(i) | Zone::Sound(i) | Zone::CloseTab(i)) if mods.ctrl && cfg!(target_os = "macos") => self.open_tab_menu(i),
             Some(Zone::Tab(i)) => {
                 self.select_tab(i, now);
                 self.hold_tab();
             }
+            Some(Zone::Sound(i)) => self.mute_tab(i, now),
             Some(Zone::CloseTab(i)) => return self.close_tab(i, now),
             Some(Zone::NewTab) => self.open_tab("about:newtab", false, now),
             Some(Zone::Back) => self.traverse(-1, now),
@@ -3525,7 +3541,7 @@ impl Browser {
     pub fn middle_pressed(&mut self, now: Instant) {
         self.close_menu();
         let zone = self.zone_at(self.pointer.0, self.pointer.1);
-        if let Some(Zone::Tab(i) | Zone::CloseTab(i)) = zone {
+        if let Some(Zone::Tab(i) | Zone::Sound(i) | Zone::CloseTab(i)) = zone {
             if !self.close_tab(i, now) {
                 self.quit = leave::Quit::Now;
             }
@@ -3684,7 +3700,7 @@ impl Browser {
             // The release may have gone elsewhere.
             self.down.retain(|d| d.1 != *key);
         }
-        if self.drag_key(key, mods, now) || self.menu_key(key, mods, now) || self.offer_key(key, mods, again, now) {
+        if self.tab_key(key) || self.drag_key(key, mods, now) || self.menu_key(key, mods, now) || self.offer_key(key, mods, again, now) {
             return true;
         }
         // The page does not see this one, so it cannot keep the user in.
@@ -3882,6 +3898,7 @@ impl Browser {
             Key::Right if mods.alt && !editing => self.traverse(1, now),
             // Alt writes another sign on a Mac.
             Key::Text(t) if mods.primary() && mods.alt && matches!(t.to_lowercase().as_str(), "b" | "\u{222b}") => self.open_marks_menu(0.0),
+            Key::Text(t) if mods.primary() && mods.alt && matches!(t.to_lowercase().as_str(), "t" | "\u{2020}") => self.open_front_menu(),
             Key::Text(t) if mods.primary() && !mods.alt => match t.to_lowercase().as_str() {
                 "l" => self.focus_address(),
                 "f" => self.start_find(),
@@ -4175,6 +4192,7 @@ impl Browser {
                 let title = t.title();
                 if i != active && t.waits_for_answer() { format!("\u{25cf} {title}") } else { title }
             }).collect();
+            let sounds: Vec<ui::Sound> = self.tabs.iter().map(|t| t.sound).collect();
             let icons: Vec<Option<ui::Icon>> = self.tabs.iter().map(Tab::icon).collect();
             let history = self.tab().map(|t| (t.history.position(), &t.history));
             let can = |d| history.is_some_and(|(at, h)| h.offset(at, d).is_some());
@@ -4184,6 +4202,8 @@ impl Browser {
             let state = ui::State {
                 ends: self.ends,
                 tabs: &titles,
+                pinned: self.tab_row().pinned,
+                sounds: &sounds,
                 icons: &icons,
                 active: self.active,
                 back,
@@ -4238,6 +4258,7 @@ impl Browser {
         above.extend(self.menu_picture());
         above.extend(self.suggestions());
         above.extend(self.drag_picture());
+        above.extend(self.tab_picture());
         if let Some((x, y)) = self.list_at().filter(|_| self.listing) {
             let (pixels, size) = self.toolbar.downloads(&self.downloads.rows(), self.scale);
             above.push(Above::new((px(x), px(y)), pixels, size.0));
@@ -4324,6 +4345,7 @@ impl Browser {
             && self.popup_rect().is_none()
             && !self.has_menu()
             && !self.dragging.is_going()
+            && !self.row.is_out()
             && !self.passwords.is_drawn()
             && !self.toolbar_dirty
             && gpu.has_toolbar()

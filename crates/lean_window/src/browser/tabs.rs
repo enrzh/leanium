@@ -8,10 +8,15 @@
 //! settings, or when he asks for closed tabs. List, mark and closed tabs are of all windows
 //! together, see `house`.
 
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use super::house::{What, Wish};
-use super::{Browser, Tab};
+use super::leave::Quit;
+use super::access::TabNumber;
+use super::{Above, Browser, Tab};
+use crate::input::Key;
+use crate::page::Inbox;
 use crate::placement::Placement;
 use crate::recover::SavedWindow;
 use crate::ui;
@@ -20,6 +25,27 @@ use crate::ui;
 const LOOK: Duration = Duration::from_secs(2);
 /// A tab goes with the pointer once that has moved so far.
 const LOOSE: f32 = 10.0;
+/// So far above or below the row it leaves that.
+const PULLED: f32 = 40.0;
+
+/// The tab that the user has hold of.
+struct Held {
+    tab: TabNumber,
+    /// Where he took it.
+    from: f32,
+    /// It goes with the pointer.
+    loose: bool,
+    /// It has left the row: where he lets go, it goes to another window.
+    out: bool,
+}
+
+/// A tab that goes to another window: whoever has the windows finds out which one is there, and
+/// calls [`Browser::hand_tab`] or [`Browser::part_with`].
+pub struct Thrown {
+    tab: TabNumber,
+    /// Where, in CSS px of this window; it may be outside of it. `None`: to the next window.
+    pub at: Option<(f32, f32)>,
+}
 
 /// Tabs that were closed at once.
 pub(super) struct Closed {
@@ -35,8 +61,8 @@ pub(super) struct Closed {
 
 #[derive(Default)]
 pub(super) struct State {
-    /// Where a tab was taken hold of, and whether it goes with the pointer.
-    held: Option<(f32, bool)>,
+    held: Option<Held>,
+    thrown: Option<Thrown>,
     /// When the tabs were looked at, and when that is due again.
     looked: Option<Instant>,
     look_at: Option<Instant>,
@@ -50,6 +76,16 @@ impl State {
     /// When to look at the tabs again although nothing happens.
     pub(super) fn wake_at(&self) -> Option<Instant> {
         self.look_at
+    }
+
+    /// The user has hold of a tab.
+    pub(super) fn is_held(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// And it has left the row.
+    pub(super) fn is_out(&self) -> bool {
+        self.held.as_ref().is_some_and(|h| h.out)
     }
 }
 
@@ -70,6 +106,12 @@ fn laid_down(mut tab: Tab) -> Option<Tab> {
 }
 
 impl Tab {
+    /// What its pages say goes to this window from now on.
+    fn tell(&self, inbox: &Inbox) {
+        let pages = self.shown.iter().map(|s| &s.page).chain(self.loading.iter().map(|l| &l.page));
+        pages.for_each(|p| p.send_to(inbox));
+    }
+
     /// Another tab with the same page, which is loaded once it is seen, and the same history.
     /// `None` if there is nothing to load. A page that came of a form asks the user first.
     pub(super) fn copied(&self) -> Option<Tab> {
@@ -83,6 +125,7 @@ impl Tab {
             e.scroll = saved.scroll;
         }
         let mut copy = Tab::asleep(saved);
+        copy.pinned = false;
         if let Some(history) = history {
             copy.history = history;
         }
@@ -94,9 +137,10 @@ impl Browser {
     /// Opens the page of a tab once more, beside it and in front.
     pub(super) fn duplicate_tab(&mut self, index: usize, now: Instant) {
         let Some(copy) = self.tabs.get(index).and_then(Tab::copied) else { return };
+        let at = (index + 1).max(self.tab_row().pinned);
         self.leave_tab(now);
-        self.active = index + 1;
-        self.tabs.insert(index + 1, copy);
+        self.active = at;
+        self.tabs.insert(at, copy);
         self.enter_tab(now);
         self.toolbar_dirty = true;
     }
@@ -127,6 +171,7 @@ impl Browser {
         let at = last.at.min(self.tabs.len());
         self.active = at + last.active.min(last.tabs.len().saturating_sub(1));
         drop(self.tabs.splice(at..at, last.tabs));
+        self.settle_row();
         self.enter_tab(now);
         self.toolbar_dirty = true;
     }
@@ -182,6 +227,9 @@ impl Browser {
             What::Tabs(tabs, active) => {
                 self.active = active.min(tabs.len().saturating_sub(1));
                 self.tabs = tabs;
+                // They may come from another window.
+                self.tabs.iter().for_each(|t| t.tell(&self.inbox));
+                self.settle_row();
                 self.enter_tab(now);
             }
         }
@@ -206,28 +254,68 @@ impl Browser {
 
     /// The button went down on the tab in front.
     pub(super) fn hold_tab(&mut self) {
-        self.row.held = Some((self.pointer.0, false));
+        let Some(tab) = self.tab().map(|t| t.number) else { return };
+        self.row.held = Some(Held { tab, from: self.pointer.0, loose: false, out: false });
     }
 
+    /// The button went up.
     pub(super) fn let_go_of_tab(&mut self) {
-        self.row.held = None;
+        let Some(held) = self.row.held.take() else { return };
+        if held.out {
+            self.row.thrown = Some(Thrown { tab: held.tab, at: Some(self.pointer) });
+            self.dirty = true;
+        }
+    }
+
+    /// Escape has a tab stay that was about to leave. Returns whether the key was for that.
+    pub(super) fn tab_key(&mut self, key: &Key) -> bool {
+        let stays = *key == Key::Escape && self.row.held.as_ref().is_some_and(|h| h.loose);
+        if stays {
+            self.row.held = None;
+            self.dirty = true;
+        }
+        stays
+    }
+
+    /// The name of the tab that has left the row, at the pointer.
+    pub(super) fn tab_picture(&self) -> Option<Above> {
+        let held = self.row.held.as_ref().filter(|h| h.out)?;
+        let title = super::menu::brief(&self.tabs.iter().find(|t| t.number == held.tab)?.title());
+        let (pixels, size) = self.toolbar.panel(&[title], self.scale);
+        let px = |v: f32| (v * self.scale).round() as i32;
+        Some(Above::new((px(self.pointer.0 + 12.0), px(self.pointer.1 + 12.0)), pixels, size.0))
     }
 
     /// The pointer has moved; true if a tab goes with it.
     pub(super) fn carry_tab(&mut self) -> bool {
-        let Some((from, loose)) = &mut self.row.held else { return false };
-        let x = self.pointer.0;
-        *loose |= (x - *from).abs() > LOOSE;
-        if !*loose {
+        let (x, y) = self.pointer;
+        let front = self.tab().map(|t| t.number);
+        // Where there is only one window, tabs stay in their row.
+        let leaves = self.options.windows && !(-PULLED..ui::TABS + PULLED).contains(&y);
+        // Another tab may have come to the front meanwhile.
+        if self.row.held.as_ref().is_some_and(|h| Some(h.tab) != front) {
+            self.row.held = None;
+            self.dirty = true;
+        }
+        let Some(held) = &mut self.row.held else { return false };
+        held.loose |= leaves || (x - held.from).abs() > LOOSE;
+        if !held.loose {
             return false;
         }
-        let to = ui::tab_at(self.size.0 as f32 / self.scale, self.ends, self.tabs.len(), x);
+        self.dirty |= held.out || leaves;
+        held.out = leaves;
+        if leaves {
+            return true;
+        }
+        let to = ui::tab_at(self.size.0 as f32 / self.scale, self.ends, self.tab_row(), x);
         self.move_tab(to);
         true
     }
 
-    /// Puts the tab in front at another place in the row.
+    /// Puts the tab in front at another place in the row. Pinned ones stay among themselves.
     pub fn move_tab(&mut self, to: usize) {
+        let pinned = self.tab_row().pinned;
+        let to = if self.tab().is_some_and(|t| t.pinned) { to.min(pinned.saturating_sub(1)) } else { to.max(pinned) };
         if to == self.active || to >= self.tabs.len() || self.active >= self.tabs.len() {
             return;
         }
@@ -235,6 +323,119 @@ impl Browser {
         self.tabs.insert(to, tab);
         self.active = to;
         (self.dirty, self.toolbar_dirty) = (true, true);
+    }
+
+    // ----- pinned tabs -----
+
+    /// How many tabs there are, and how many of them are pinned.
+    pub(super) fn tab_row(&self) -> ui::TabRow {
+        ui::TabRow { tabs: self.tabs.len(), pinned: self.tabs.iter().take_while(|t| t.pinned).count() }
+    }
+
+    /// Pins a tab, or no more. It goes to the others of its kind.
+    pub(super) fn pin_tab(&mut self, index: usize) {
+        if let Some(t) = self.tabs.get_mut(index) {
+            t.pinned = !t.pinned;
+            self.settle_row();
+            self.toolbar_dirty = true;
+        }
+    }
+
+    /// Puts pinned tabs in front of the others. The one in front stays that.
+    fn settle_row(&mut self) {
+        let front = self.tab().map(|t| t.number);
+        // Those of a kind stay in their order.
+        self.tabs.sort_by_key(|t| !t.pinned);
+        self.active = self.tabs.iter().position(|t| Some(t.number) == front).unwrap_or(self.active);
+    }
+
+    // ----- from window to window -----
+
+    /// A tab that goes to another window.
+    pub fn take_thrown(&mut self) -> Option<Thrown> {
+        self.row.thrown.take()
+    }
+
+    pub(super) fn throw_tab(&mut self, tab: TabNumber) {
+        self.row.thrown = Some(Thrown { tab, at: None });
+    }
+
+    /// Whether another window may get tabs of this one: a private one never gives any to an
+    /// ordinary one, or the other way round.
+    pub fn may_give_to(&self, other: &Browser) -> bool {
+        self.window != other.window && Rc::ptr_eq(&self.house, &other.house)
+    }
+
+    /// Takes a tab out of the window with all that it has. Its pages go on.
+    fn give_away(&mut self, tab: TabNumber, now: Instant) -> Option<Tab> {
+        let index = self.tabs.iter().position(|t| t.number == tab)?;
+        self.close_menu();
+        let was_front = index == self.active;
+        if was_front {
+            self.leave_tab(now);
+        }
+        let mut tab = self.tabs.remove(index);
+        (tab.leaving, tab.agreed) = (None, false);
+        // Nothing is lost on the way.
+        tab.tell(&Inbox::default());
+        if index < self.active {
+            self.active -= 1;
+        }
+        self.active = self.active.min(self.tabs.len().saturating_sub(1));
+        if was_front && !self.tabs.is_empty() {
+            self.enter_tab(now);
+        }
+        (self.dirty, self.toolbar_dirty) = (true, true);
+        Some(tab)
+    }
+
+    /// Puts a tab into the row of another window, at `x` (CSS px there) or at the end. With its
+    /// last tab this window ends. Returns false if that may not be.
+    pub fn hand_tab(&mut self, thrown: &Thrown, to: &mut Browser, x: Option<f32>, now: Instant) -> bool {
+        if !self.may_give_to(to) {
+            self.tell("Tabs stay in windows of their own kind, private or not".into());
+            return false;
+        }
+        let Some(tab) = self.give_away(thrown.tab, now) else { return false };
+        if self.tabs.is_empty() {
+            self.quit = Quit::Now;
+        }
+        let row = to.tab_row();
+        let at = x.map_or(row.tabs, |x| ui::gap_at(to.size.0 as f32 / to.scale, to.ends, row, x));
+        to.close_menu();
+        to.leave_tab(now);
+        tab.tell(&to.inbox);
+        to.active = at.min(to.tabs.len());
+        to.tabs.insert(to.active, tab);
+        to.settle_row();
+        to.enter_tab(now);
+        (to.dirty, to.toolbar_dirty) = (true, true);
+        true
+    }
+
+    /// A window for a tab that was let go of where there is none. `None` if it is the only one
+    /// here, which has a window already.
+    pub fn part_with(&mut self, thrown: &Thrown, place: Option<Placement>, now: Instant) -> Option<Wish> {
+        if self.tabs.len() < 2 || !self.options.windows {
+            return None;
+        }
+        if !self.house.has_room() {
+            self.tell("There are too many windows".into());
+            return None;
+        }
+        let tab = self.give_away(thrown.tab, now)?;
+        let wish = Wish::of(self.is_private(), What::Tabs(vec![tab], 0));
+        Some(match place {
+            Some(place) => wish.at(place),
+            None => wish,
+        })
+    }
+
+    /// The same from the menu.
+    pub(super) fn tab_to_window(&mut self, tab: TabNumber, now: Instant) {
+        if let Some(wish) = self.part_with(&Thrown { tab, at: None }, None, now) {
+            self.row.wish = Some(wish);
+        }
     }
 
     // ----- the end -----
