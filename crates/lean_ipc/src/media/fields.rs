@@ -1,14 +1,44 @@
-//! Passive controls only. Never send PDF dictionaries, actions or filenames.
+//! The fields of a form in a PDF file: where they are, of which kind, and what is in them.
+//! Nothing else of the file is told, above all no action, script, address or name.
 use super::{Area, Fault, MAX_SHEETS, Reader, Writer, area};
 
 /// Maximum size of an incremental update.
 pub const REVISION: usize = 3 << 20;
 /// Maximum widgets per document.
-pub const COUNT: usize = 512;
-/// Maximum UTF-8 bytes per value.
+pub const COUNT: usize = 2048;
+/// Longest value, in units of UTF-16.
 pub const LENGTH: usize = 4096;
+/// The same in bytes of UTF-8.
+pub const BYTES: usize = LENGTH * 3;
+/// Most options of a field, and the longest of their labels in bytes.
+pub const OPTIONS: usize = 512;
+/// See [`OPTIONS`].
+pub const LABEL: usize = 512;
 /// Maximum aggregate wire size.
-pub const BUDGET: usize = 512 << 10;
+pub const BUDGET: usize = 1 << 20;
+
+/// What the user has to know of a form.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Notes {
+    /// The file is signed. A copy keeps that, but is a changed one.
+    pub signed: bool,
+    /// Its fields cannot be filled in, as the file is encrypted.
+    pub encrypted: bool,
+    /// Scripts of the file calculate some of the values. They never run.
+    pub calculates: bool,
+    /// Its fields cannot be filled in, or not all of them.
+    pub unread: bool,
+}
+
+impl Notes {
+    pub(super) fn write(&self, to: &mut Writer) {
+        [self.signed, self.encrypted, self.calculates, self.unread].iter().for_each(|on| to.bool(*on));
+    }
+
+    pub(super) fn read(r: &mut Reader<'_>) -> Result<Self, Fault> {
+        Ok(Self { signed: r.bool()?, encrypted: r.bool()?, calculates: r.bool()?, unread: r.bool()? })
+    }
+}
 
 /// Display and edit semantics.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,7 +116,7 @@ impl Field {
         let page = r.u32()?;
         let group = r.u32()?;
         let rect = area(r)?;
-        let value = r.text(LENGTH, "value")?.to_owned();
+        let value = r.text(BYTES, "value")?.to_owned();
         let max = r.u16()?;
         let locked = r.bool()?;
         let required = r.bool()?;
@@ -97,10 +127,16 @@ impl Field {
             2 => Kind::Comb,
             3 => Kind::Check,
             4 => Kind::Radio,
-            5 => Kind::Choice(r.list(128, "options", |r| Ok(r.text(512, "label")?.to_owned()))?),
+            5 => Kind::Choice(r.list(OPTIONS, "options", |r| Ok(r.text(LABEL, "label")?.to_owned()))?),
             _ => return Err(Fault::Value("field type")),
         };
-        if page as usize >= MAX_SHEETS
+        let known = match &kind {
+            Kind::Check | Kind::Radio => value == "0" || value == "1",
+            Kind::Choice(labels) => value.is_empty() || value.parse::<usize>().is_ok_and(|i| i < labels.len()),
+            _ => !value.contains('\0'),
+        };
+        if !known
+            || page as usize >= MAX_SHEETS
             || max == 0
             || max as usize > LENGTH
             || rect[0] == rect[2]

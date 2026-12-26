@@ -1,7 +1,7 @@
 //! PDF files that are made here.
 #![cfg(target_os = "macos")]
 
-use lean_sys::papers::{Cut, Goal, Paper, Refused};
+use lean_sys::papers::{Cut, Face, Goal, Paper, Refused};
 
 /// A file with these objects, counted from 1. The first is the catalogue.
 fn file(objects: &[String], trailer: &str) -> Vec<u8> {
@@ -163,4 +163,44 @@ fn links_to_the_web_and_to_pages() {
     assert_eq!(goals, [Goal::Web("https://a.test/b?c=d".into()), Goal::Page(1, None), Goal::Page(0, Some(0.5)), Goal::Web("mailto:a@b.test".into())]);
     assert!(near(words.links[1].0, [0.033, 0.4, 0.067, 0.5]), "{:?}", words.links[1].0);
     assert_eq!(words.text, "");
+}
+
+#[test]
+fn fields_are_drawn_where_they_are_on_a_page_that_is_turned() {
+    // Black at the lower left of what is seen of the page before it is turned.
+    let picture = "0 g 0 0 50 40 re f";
+    for (turn, size, dark) in [(0, (300, 200), (25, 180)), (90, (200, 300), (20, 25)), (180, (300, 200), (275, 20)), (270, (200, 300), (180, 275))] {
+        for (flags, shows) in [(4, true), (6, false)] {
+            let objects = [
+                "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>".to_owned(),
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+                format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /CropBox [20 10 320 210] /Rotate {turn} /Annots [4 0 R] >>"),
+                format!("<< /Type /Annot /Subtype /Widget /F {flags} /T (a) /FT /Tx /Ff 1 /V (a) /Rect [20 10 70 50] /AP << /N 5 0 R >> >>"),
+                format!("<< /Type /XObject /Subtype /Form /BBox [0 0 50 40] /Length {} >>\nstream\n{picture}\nendstream", picture.len()),
+            ];
+            let paper = Paper::open(&file(&objects, "")).unwrap();
+            assert!(paper.has_form() && !paper.is_encrypted());
+            let all = Cut { page: (size.0 as f32, size.1 as f32), corner: (0.0, 0.0), size };
+            let pixels = paper.draw(0, &all).unwrap();
+            assert_eq!(at(&pixels, size.0, dark.0, dark.1) == [0, 0, 0, 255], shows, "{turn} {flags}");
+            assert_eq!(at(&pixels, size.0, size.0 / 2, size.1 / 2), WHITE, "{turn}");
+        }
+    }
+}
+
+#[test]
+fn faces_are_pages_of_a_file() {
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Annots [4 0 R] >>".to_owned(),
+        "<< /Type /Annot /Subtype /Widget /T (a) /FT /Tx /Rect [20 10 120 50] >>".to_owned(),
+    ];
+    let paper = Paper::open(&file(&objects, "")).unwrap();
+    let face = |right, text: &str| Face { page: 0, rect: [20.0, 10.0, right, 50.0], text: text.into() };
+    let made = Paper::open(&paper.faces(&[face(120.0, "Grüße"), face(120.0, "Łódź")]).unwrap()).unwrap();
+    assert_eq!((made.count(), made.size(0)), (2, Some((100.0, 40.0))));
+    assert!(made.words(0).unwrap().text.contains("Grüße") && made.words(1).unwrap().text.contains("Łódź"));
+    assert!(paper.faces(&[face(121.0, "")]).is_none());
+    assert!(paper.faces(&[Face { page: 1, ..face(120.0, "") }]).is_none());
 }
