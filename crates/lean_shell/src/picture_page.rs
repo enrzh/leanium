@@ -3,7 +3,8 @@
 //!
 //! The picture is what the request for the document has brought. It is not sent
 //! for again, so the policies of its own response do not keep it away. A tab
-//! has no such documents; there a picture is a file to be saved.
+//! has such documents only for what script has made (`blob:`); a picture from the
+//! network is a file to be saved there.
 
 use lean_style::Url;
 

@@ -1906,7 +1906,17 @@ fn open_window(scope: Scope, args: Args, mut rv: Ret) {
     if leads_to_files(&shared, &url) {
         return rv.set_bool(true);
     }
-    let opened = shared.host.borrow_mut().open_window(&url, &name, &features);
+    let blob = url
+        .starts_with("blob:")
+        .then(|| enter_task(scope, &shared, |scope| crate::media::blob_of(scope, &url)))
+        .flatten();
+    let opened = {
+        let mut host = shared.host.borrow_mut();
+        match &blob {
+            Some(blob) => host.open_made(&url, &name, &features, blob),
+            None => host.open_window(&url, &name, &features),
+        }
+    };
     if opened {
         use_activation(&shared);
     }

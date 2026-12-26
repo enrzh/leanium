@@ -85,7 +85,11 @@ impl Judge {
     /// Whether the document may call itself by this address, as with
     /// `history.pushState`.
     pub fn may_rename(&self, url: &str) -> bool {
-        Url::parse(url).is_ok_and(|to| self.security.origin().is_origin_of(&to))
+        // One that script has made changes nothing but its fragment.
+        Url::parse(url).is_ok_and(|to| match self.security.made_url() {
+            Some(_) => self.security.is_made_at(&to),
+            None => self.security.origin().is_origin_of(&to),
+        })
     }
 
     /// Connects a WebSocket for the document, with its origin, its cookies and

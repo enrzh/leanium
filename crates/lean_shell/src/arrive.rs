@@ -90,7 +90,7 @@ pub(crate) enum Kind {
     Xml,
     /// Text without markup.
     Text,
-    /// A picture, only in frames, see [`picture_page`](crate::picture_page).
+    /// A picture, only in frames and if script has made it, see [`picture_page`](crate::picture_page).
     Image,
 }
 
@@ -236,6 +236,17 @@ impl Incoming {
             cancel: CancelHandle::new(),
             flow: Arc::default(),
         }
+    }
+
+    /// The same for what script has made and has given the type `said`: that type, or
+    /// what the bytes look like, and whether it is a file to be saved instead.
+    pub fn look(bytes: &[u8], said: &str) -> (String, Kind, bool) {
+        let head = bytes.get(..SNIFF_LENGTH).unwrap_or(bytes);
+        let mime = compute_mime(Some(said).filter(|s| !s.trim().is_empty()), false, head);
+        let picture = picture_page::takes(&mime);
+        let kind = if picture { Kind::Image } else { Kind::of(&mime) };
+        let is_file = is_download(None, &mime, |m| picture || Kind::shows(m));
+        (mime, kind, is_file)
     }
 
     /// Decides whether an answer is shown, and how.

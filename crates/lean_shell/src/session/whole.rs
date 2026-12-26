@@ -13,7 +13,7 @@ fn number_of(kind: Kind) -> u8 {
         Kind::Srcdoc => 1,
         Kind::Xml => 2,
         Kind::Text => 3,
-        // Only in frames.
+        // Only in frames, and for what script has made.
         Kind::Image => 4,
     }
 }
@@ -32,8 +32,11 @@ pub(super) fn kind_of(number: u8) -> Kind {
 /// A document that is all there.
 #[derive(Debug)]
 pub struct Whole {
-    /// Its address after redirects.
+    /// Its address after redirects. Of a page that script has made, that of its maker,
+    /// whose origin it has.
     pub url: String,
+    /// The `blob:` address of such a page.
+    pub made: Option<String>,
     /// How it is parsed: a number that only this module reads.
     pub kind: u8,
     /// The encoding that the response named.
@@ -70,8 +73,10 @@ impl Arrived {
         let kind = number_of(incoming.kind);
         let mut headers = std::mem::take(&mut self.headers);
         headers.retain(|(name, _)| RESTRICTING.iter().any(|r| name.eq_ignore_ascii_case(r)));
-        let sandbox = self.security.tab().words();
-        Ok(Whole { url: self.url.to_string(), kind, charset, headers, sandbox, bytes })
+        let made = self.security.made_url().map(Url::to_string);
+        // What its maker was confined by is in no header, as nobody has sent it.
+        let sandbox = if made.is_some() { self.security.all_sandboxes() } else { self.security.tab().words() };
+        Ok(Whole { url: self.url.to_string(), made, kind, charset, headers, sandbox, bytes })
     }
 
     /// A document that another process has fetched. Nothing is known of where
@@ -81,6 +86,9 @@ impl Arrived {
         let kind = kind_of(whole.kind);
         let mut security = PageSecurity::new(&url, &whole.headers, Some(AddressSpace::Public));
         security.confine_tab(&crate::security::Confinement::from_words(&whole.sandbox));
+        if let Some(made) = &whole.made {
+            security = security.showing(&made::made_url(made).ok_or("not the address of a page that script has made")?);
+        }
         Ok(Arrived {
             security: security.numbered(lean_ipc::frame_want::FIRST),
             url,
@@ -107,6 +115,7 @@ mod tests {
     fn arrive(sandbox: &[&str]) -> Arrived {
         let whole = Whole {
             url: "https://a.test/".into(),
+            made: None,
             kind: 0,
             charset: None,
             headers: Vec::new(),
@@ -131,6 +140,12 @@ mod tests {
         }
         let again = boxed.into_whole(100).unwrap();
         assert_eq!(again.sandbox, ["allow-scripts allow-forms", "allow-scripts"]);
+        // Of a page that script has made, all count, and it has the origin of its maker.
+        let whole = Whole { url: "https://a.test/".into(), made: Some("blob:https://a.test/1".into()), kind: 0, charset: None, headers: Vec::new(), sandbox: Vec::new(), bytes: Vec::new() };
+        let client = Arc::new(Client::new(lean_net::ClientConfig::default()));
+        let made = Arrived::from_whole(&client, whole, SessionOptions::default()).unwrap();
+        assert_eq!((made.url(), made.security.origin().to_string().as_str()), ("blob:https://a.test/1", "https://a.test"));
+        assert_eq!(made.into_whole(100).unwrap().made.as_deref(), Some("blob:https://a.test/1"));
         // One that allows nothing is one, too.
         assert!(arrive(&[""]).security.is_sandboxed("allow-scripts"));
     }

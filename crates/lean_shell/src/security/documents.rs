@@ -31,6 +31,7 @@ use lean_style::Url;
 use super::csp::Policy;
 use super::frame::Embedding;
 use super::judge::Judge;
+use super::made::MadePage;
 use super::navigate::{Confinement, Initiator};
 use super::origin::Origin;
 use super::page::PageSecurity;
@@ -300,6 +301,26 @@ impl Documents {
         Some(Navigation { url: to.into(), post, initiator: Some(initiator), ..Navigation::default() })
     }
 
+    /// The same for what a document of the page has made under a `blob:` address, which
+    /// comes with the bytes. Whose it is, and what holds for it, is what the browser
+    /// knows of that document, and the address has to fit it. `None` if it does not, if
+    /// the document is unknown, or if it may not open tabs. A worker with policies of its
+    /// own is not known here; those of the page count.
+    pub fn to_made(&self, by: u32, url: &str, mime: &str, bytes: Vec<u8>, new_tab: bool) -> Option<Navigation> {
+        let judge = self.get(by)?;
+        let to = Url::parse(url).ok()?;
+        // A frame does not lead the page there, as nothing does that in a frame.
+        if (new_tab && !judge.may_open_tabs()) || (!new_tab && by != FIRST) {
+            return None;
+        }
+        let made = MadePage::new(&judge.security, &to, mime, bytes).ok()?;
+        let mut initiator = Initiator { made: Some(made), ..judge.security.as_initiator() };
+        if new_tab {
+            initiator.sandbox = judge.security.sandbox_of_popups();
+        }
+        Some(Navigation { url: to.into(), initiator: Some(initiator), ..Navigation::default() })
+    }
+
     /// Fetches what the page process wants, and returns what it may have.
     pub fn fetch(&self, mut want: Want) -> Result<(Got, Vec<u8>), String> {
         // A far frame goes on. What is around it is not in its process, so what that
@@ -482,6 +503,25 @@ mod tests {
         assert!(stranger.origin.is_opaque() && stranger.url.as_str() == "data:,");
         assert!(all.navigation(UNKNOWN, "https://b.test/", None, false, true).is_none());
         assert!(all.navigation(7, "https://b.test/", None, false, false).is_none());
+    }
+
+    #[test]
+    fn a_process_shows_only_what_its_own_documents_made() {
+        let page = documents("https://a.test/shop", &[("content-security-policy", "img-src 'none'")]);
+        let lead = |url: &str, by| page.to_made(by, url, "text/html", b"x".to_vec(), true);
+        let to = lead("blob:https://a.test/1#here", FIRST).unwrap();
+        assert_eq!(to.url, "blob:https://a.test/1#here");
+        assert_eq!(to.initiator.unwrap().origin.to_string(), "https://a.test");
+        for forged in ["blob:https://bank.test/1", "blob:null/1", "https://a.test/1", "blob:http://a.test/1"] {
+            assert!(lead(forged, FIRST).is_none(), "{forged}");
+        }
+        assert!(lead("blob:https://a.test/1", 77).is_none(), "of a document that nobody knows");
+        assert!(page.navigation(FIRST, "blob:https://a.test/1", None, false, false).is_none(), "without what is there");
+        // In a sandbox it opens nothing, and what it makes has no origin of others.
+        let boxed = documents("https://a.test/", &[("content-security-policy", "sandbox allow-scripts")]);
+        assert!(boxed.to_made(FIRST, "blob:null/1", "", Vec::new(), true).is_none());
+        let to = boxed.to_made(FIRST, "blob:null/1", "", Vec::new(), false).unwrap();
+        assert!(to.initiator.unwrap().origin.is_opaque());
     }
 
     /// The process of a far frame says that the page around it leads the frame to

@@ -105,7 +105,9 @@ impl PageSecurity {
     /// that the browser has a record of. To be called before they are used.
     pub(crate) fn tell_browser(&self) {
         let Some((tell, told)) = BROWSER.get() else { return };
-        let Some(document) = self.document.filter(|_| self.inner.is_none() && !self.silent) else { return };
+        // One that is in no frame has a record, wherever it comes from.
+        let has_record = self.inner.is_none() || self.made_url().is_some();
+        let Some(document) = self.document.filter(|_| has_record && !self.silent) else { return };
         let mut all = told.lock().unwrap_or_else(PoisonError::into_inner);
         if all.len() >= MAX_DOCUMENTS && !all.contains_key(&document) {
             if let Some(oldest) = all.keys().copied().find(|number| *number != FIRST) {
@@ -118,7 +120,7 @@ impl PageSecurity {
     }
 }
 
-fn name(policy: ReferrerPolicy) -> &'static str {
+pub(super) fn name(policy: ReferrerPolicy) -> &'static str {
     use ReferrerPolicy::*;
     match policy {
         NoReferrer => "no-referrer",

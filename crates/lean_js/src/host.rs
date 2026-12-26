@@ -1541,6 +1541,13 @@ pub trait JsHost {
         false
     }
 
+    /// The same for a `blob:` URL that stands for this at the moment; script may take
+    /// it back at once.
+    fn open_made(&mut self, url: &str, name: &str, features: &str, blob: &BlobData) -> bool {
+        let _ = blob;
+        self.open_window(url, name, features)
+    }
+
     /// Script submits a form, or a `submit` event that script caused was not
     /// canceled. `submitter` is the button. Returns whether the host does it;
     /// not called where a sandbox forbids it.
