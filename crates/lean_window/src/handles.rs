@@ -102,8 +102,8 @@ impl Own {
 /// Whether this place is not for pages: that of the system, of other programs, of the browser, and
 /// what begins with a dot in the home folder, where keys and settings are.
 fn is_closed(path: &Path, own: &Own) -> bool {
-    const PLACES: [&str; 11] = [
-        "/System", "/Library", "/Applications", "/usr", "/bin", "/sbin", "/etc", "/dev", "/private/etc", "/private/var/db", "/private/var/root",
+    const PLACES: [&str; 13] = [
+        "/System", "/Library", "/Applications", "/usr", "/opt", "/private/opt", "/bin", "/sbin", "/etc", "/dev", "/private/etc", "/private/var/db", "/private/var/root",
     ];
     if PLACES.iter().any(|p| path.starts_with(p)) || own.profile.as_ref().is_some_and(|p| path.starts_with(p)) {
         return true;
@@ -472,7 +472,7 @@ fn child(shelf: &Mutex<Shelf>, number: &str, how: &str, name: &str) -> Result<St
     }
     // As the disk has the name: for some, large and small letters are the same.
     let path = path.canonicalize().map_err(|e| fault(&e))?;
-    if path.parent() != Some(&folder) || is_closed(&path, home.as_deref()) {
+    if path.parent() != Some(&folder) || is_closed(&path, &own) {
         return Err(GONE);
     }
     look(&Known { path: path.clone(), is_folder })?;
@@ -659,13 +659,13 @@ mod tests {
     #[test]
     fn some_places_are_not_for_pages() {
         let own = Own { home: Some("/Users/me".into()), profile: Some("/Volumes/disk/own/profile".into()) };
-        for path in ["/etc/hosts", "/Users/me/.ssh/id", "/Users/me/Library/Keychains/x", "/Users/me/.zshrc", "/Library/x", "/Volumes/disk/own/profile/cookies"] {
+        for path in ["/etc/hosts", "/Users/me/.ssh/id", "/Users/me/Library/Keychains/x", "/Users/me/.zshrc", "/Library/x", "/opt/homebrew/bin/git", "/Volumes/disk/own/profile/cookies"] {
             assert!(is_closed(Path::new(path), &own), "{path}");
         }
         for path in ["/Users/me/Documents/.env", "/Volumes/disk/x", "/Volumes/disk/own/x", "/Users/me/Library/Mobile Documents/a.txt"] {
             assert!(!is_closed(Path::new(path), &own), "{path}");
         }
-        for path in ["/", "/Users", "/Users/me", "/Volumes", "/Users/me/Library", "/Volumes/disk/own/profile", "/Volumes/disk/own/profile/cache", "/Volumes/disk/own", "/Volumes/disk"] {
+        for path in ["/", "/Users", "/Users/me", "/Volumes", "/opt", "/opt/homebrew", "/Users/me/Library", "/Volumes/disk/own/profile", "/Volumes/disk/own/profile/cache", "/Volumes/disk/own", "/Volumes/disk"] {
             assert!(is_closed_folder(Path::new(path), &own), "{path}");
         }
         for path in ["/Users/me/Documents", "/Volumes/disk/owner"] {
