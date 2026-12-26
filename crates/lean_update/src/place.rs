@@ -75,7 +75,7 @@ impl App {
     }
 
     /// The folder for another one beside it, which is made if need be. Whether the app can be
-    /// changed there is seen by [`App::try_room`], with the lock of the folder.
+    /// changed there is seen by `App::try_room`, with the lock of the folder.
     ///
     /// # Errors
     ///
