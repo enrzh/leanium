@@ -145,6 +145,31 @@ fn a_commit_is_whole_or_not_there() {
     }
 }
 
+/// The file may be closed at any time to make room for others.
+#[test]
+fn a_file_that_was_closed_is_opened_again() {
+    let dir = Dir::new("closed");
+    let mut s = dir.open(Some(&[7; 32]));
+    let close = |s: &FileStore| s.file.as_ref().unwrap().close();
+    for round in 0..50u8 {
+        s.commit(vec![put("a", &[round; 500]), put(&round.to_string(), &[round; 100])], round % 7 == 0).unwrap();
+        close(&s);
+        assert_eq!(s.get(b"a").unwrap().unwrap(), [round; 500]);
+        close(&s);
+    }
+    // Also one that has taken the place of another.
+    let map = all(&mut s);
+    let before = s.len;
+    s.compact().unwrap();
+    close(&s);
+    assert!(s.len < before && all(&mut s) == map);
+    close(&s);
+    s.commit(vec![put("b", &[1; 100])], false).unwrap();
+    drop(s);
+    assert_eq!(all(&mut dir.open(Some(&[7; 32]))).len(), map.len() + 1);
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+}
+
 #[test]
 fn only_the_key_opens_it() {
     let dir = Dir::new("key");
