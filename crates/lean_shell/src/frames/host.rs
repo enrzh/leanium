@@ -216,6 +216,8 @@ impl FarPage {
                 News::Travel(by) => FarNews::Word(Word::Travel(by)),
                 News::Out(turn, back) => FarNews::Word(Word::Out(turn, back)),
                 News::Kept(turn, stays) => FarNews::Word(Word::Kept(turn, stays)),
+                // The browser has not asked about this one.
+                News::Wheel(0, ..) => continue,
                 News::Wheel(turn, ..) => FarNews::Word(Word::Unused(turn)),
                 News::Open(to) => FarNews::Update(Update::Navigate { to, new_tab: true, replace: false }),
                 News::Files(ask, multiple) => FarNews::Update(Update::Files { ask, multiple }),

@@ -832,11 +832,9 @@ impl Page {
             for update in updates {
                 match update {
                     Update::ScrollTo(x, y) => self.scroll_to(x, y),
-                    Update::WheelDefault { delta, .. } => {
-                        let (x, y) = self.session.scroll();
-                        self.session.show_bars((delta.0 != 0.0, delta.1 != 0.0), Instant::now());
-                        self.scroll_to(x + delta.0, y + delta.1);
-                    }
+                    // At its end it is for what is around the frame, which cannot know
+                    // that beforehand: the wheel may have been for a frame in this one.
+                    Update::WheelDefault { delta, notched } => self.roll(0, delta, notched),
                     Update::WheelBack { turn, delta, notched } => self.roll(turn, delta, notched),
                     Update::Kept(turn, stays) => self.mail.news(News::Kept(turn, stays)),
                     Update::KeyDefault(key, mods) => {
@@ -921,7 +919,7 @@ impl Page {
         self.session.take_exit().map(|(turn, back)| self.mail.news(News::Out(turn, back)));
     }
 
-    /// Scrolls with the wheel of this number, or leaves it to what is around the frame.
+    /// Scrolls with the wheel of this number (0: it has none), or leaves it to what is around the frame.
     fn roll(&mut self, turn: u64, delta: (f32, f32), notched: bool) {
         let (now, before) = (Instant::now(), self.session.scroll());
         self.session.show_bars((delta.0 != 0.0, delta.1 != 0.0), now);

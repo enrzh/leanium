@@ -211,6 +211,46 @@ fn what_the_user_does_reaches_the_frame() {
     });
 }
 
+/// The page only sees that something in the frame may scroll, not that nothing there can.
+#[test]
+fn the_wheel_leaves_a_nested_frame_at_its_end() {
+    let a = format!("{TELL}<iframe src=/b width=150 height=80 style='display:block'></iframe><div style='height:76px'></div>
+         <script>onmessage = e => tell(e.data); onscroll = () => tell('outer ' + scrollY)</script>");
+    let b = format!("{TELL}<div style='height:280px'></div><script>onscroll = () => tell('inner ' + scrollY); tell('there')</script>");
+    let top = "<iframe src=/a width=200 height=100></iframe><div style='height:2000px'></div>";
+    visit(top, vec![("/a", a), ("/b", b)], |p, _| {
+        p.hears("there");
+        p.turns(5, 5, WHITE);
+        let wheel = |p: &mut Page| {
+            // Another movement each time.
+            std::thread::sleep(Duration::from_millis(300));
+            p.mouse(MouseKind::Move, (50.0, 20.0));
+            for _ in 0..20 {
+                p.run();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let c = Command::Wheel { point: (50.0, 20.0), delta: (0.0, 30.0), mods: Mods::default(), notched: false };
+            p.0.command(c, Instant::now());
+            p.run();
+        };
+        let left = |p: &Page| p.1.iter().any(|u| matches!(u, Update::WheelDefault { .. } | Update::WheelBack { turn: 0, .. }));
+        wheel(p);
+        p.hears("inner 30");
+        // To the ends of both, one after the other.
+        p.eval("frames[0].frames[0].scrollTo(0, 1000); 0");
+        p.hears("inner 200");
+        assert!(!left(p));
+        wheel(p);
+        p.hears("outer 30");
+        assert!(!left(p));
+        // This one's end is at 58, where the nested one is still under the pointer.
+        p.eval("frames[0].scrollTo(0, 1000); 0");
+        p.hears("outer 58");
+        wheel(p);
+        p.wait("the page", |p| left(p));
+    });
+}
+
 #[test]
 fn links_lead_the_frame_or_the_page() {
     let a = format!("{TELL}<body><a href=/b style='position:absolute;left:0;top:0;width:50px;height:50px'>a</a>

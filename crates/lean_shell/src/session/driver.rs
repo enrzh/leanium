@@ -124,7 +124,7 @@ impl Around {
         let page = s.viewport().height * 0.875;
         match update {
             Update::ScrollTo(x, y) => scroll(s, x, y),
-            Update::WheelDefault { delta, .. } => scroll(s, x + delta.0, y + delta.1),
+            Update::WheelDefault { delta, .. } | Update::WheelBack { turn: 0, delta, .. } => scroll(s, x + delta.0, y + delta.1),
             Update::KeyDefault(key, mods) if !mods.ctrl && !mods.alt && !mods.meta => match key {
                 Key::Up => scroll(s, x, y - 40.0),
                 Key::Down => scroll(s, x, y + 40.0),

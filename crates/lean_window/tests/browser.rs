@@ -244,6 +244,33 @@ fn fragments_stay_in_the_document() {
     assert!(t.y() > 3000.0);
 }
 
+/// The page is asked first, and hears only from the frames that they have no use for it.
+#[test]
+fn the_wheel_goes_on_from_nested_frames() {
+    let frames = "<iframe style='border:0;display:block;width:300px;height:200px' srcdoc=\"<body style='margin:0;background:#f00'>\
+        <iframe style='border:0;display:block;width:200px;height:100px' srcdoc='<body style=&quot;margin:0;background:#0f0&quot;>'></iframe>\">\
+        </iframe><div style='height:3000px'></div>";
+    let site = Site::new("nested-wheel", &[("one.html", frames)]);
+    let mut t = Bench::new(1.0);
+    t.open(&site.url("one.html"));
+    let end = Instant::now() + Duration::from_secs(20);
+    while t.color(50.0, 50.0, 1.0) != 0x00_ff00 {
+        assert!(Instant::now() < end, "the nested frame is not there");
+        std::thread::sleep(Duration::from_millis(5));
+        t.b.scroll_to(0.0, Instant::now());
+        t.frame();
+        t.draw();
+    }
+    t.b.pointer_moved(50.0, HEIGHT + 50.0);
+    std::thread::sleep(Duration::from_millis(300));
+    t.settle();
+    t.b.scroll_pixels(0.0, 40.0, Instant::now());
+    t.until("the page", |b| b.scroll().0 .1 > 0.0);
+    std::thread::sleep(Duration::from_millis(300));
+    t.settle();
+    assert_eq!(t.y(), 40.0, "once");
+}
+
 #[test]
 fn keys_scroll_smoothly() {
     let site = Site::new("keys", &[("one.html", LONG)]);

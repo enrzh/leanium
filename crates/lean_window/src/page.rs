@@ -1060,12 +1060,17 @@ impl Worker<'_, '_> {
         }
         for update in self.session.take_updates() {
             self.changed();
+            // A frame has given it back, maybe long after the command.
+            let (command, update) = match update {
+                Update::WheelBack { delta, notched, .. } => (LATE, Update::WheelDefault { delta, notched }),
+                other => (self.command, other),
+            };
             // Places are those of the next layout, and all stays in its order.
             let waits = !self.later.is_empty() || !whole && matches!(update, Update::ScrollTo(..) | Update::Popup(_));
             if waits {
-                self.later.push((self.command, update));
+                self.later.push((command, update));
             } else {
-                self.post.send(PageEvent::Update(self.command, update));
+                self.post.send(PageEvent::Update(command, update));
             }
         }
     }

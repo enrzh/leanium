@@ -481,7 +481,8 @@ pub enum Update {
     /// The same for the wheel, which nothing here has a use for. It has been in a frame
     /// that has none either, so it may be another one than the last.
     WheelBack {
-        /// Its number.
+        /// Its number. 0 without page processes: then it is for the browser to scroll, as
+        /// with [`Update::WheelDefault`], but this may come after the command is done.
         turn: u64,
         /// From [`Command::Wheel`].
         delta: (f32, f32),
