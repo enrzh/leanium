@@ -900,6 +900,14 @@ pub struct Undecoded {
     form: Form,
 }
 
+impl Undecoded {
+    /// Whether it is a page of a PDF file, which another process draws. That can
+    /// take seconds.
+    pub fn is_sheet(&self) -> bool {
+        matches!(self.entry.source, Source::Sheet(..))
+    }
+}
+
 impl PartialEq for Undecoded {
     fn eq(&self, other: &Self) -> bool {
         self.entry.serial == other.entry.serial && self.form == other.form

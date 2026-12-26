@@ -540,11 +540,12 @@ fn fetch(
                     // The page never reads these bytes, so opaque ones can be
                     // played; a canvas that they are drawn on is not for
                     // script then.
-                    if answer.tainting == Tainting::Opaque {
+                    let hidden = answer.tainting == Tainting::Opaque;
+                    if hidden {
                         opaque.store(true, Ordering::Release);
                     }
                     let response = answer.into_internal();
-                    let head = Head::of(&response);
+                    let head = Head::of(&response, hidden);
                     match accept(stream, first.as_ref(), &head, from) {
                         Ok(()) => {
                             first.get_or_insert(head);
@@ -607,7 +608,9 @@ fn accept(stream: &Stream, first: Option<&Head>, head: &Head, from: usize) -> Re
             .then_some(())
             .ok_or_else(|| "the file is too large".into()),
         (Some(first), 206) => {
-            let same = head.url == first.url
+            // A service worker can make one part of what another site has.
+            let same = head.opaque == first.opaque
+                && head.url == first.url
                 && head.validator == first.validator
                 && head.range.map(|r| (r.0, r.2)) == first.range.map(|r| (from as u64, r.2));
             same.then_some(()).ok_or_else(changed)
@@ -620,6 +623,8 @@ fn accept(stream: &Stream, first: Option<&Head>, head: &Head, from: usize) -> Re
 /// What the head of an answer says.
 struct Head {
     status: u16,
+    /// The page may not read it.
+    opaque: bool,
     url: String,
     /// `ETag`, or else `Last-Modified`.
     validator: Option<String>,
@@ -629,12 +634,13 @@ struct Head {
 }
 
 impl Head {
-    fn of(response: &lean_net::Response) -> Head {
+    fn of(response: &lean_net::Response, opaque: bool) -> Head {
         let plain = response
             .header("content-encoding")
             .is_none_or(|v| v.trim().eq_ignore_ascii_case("identity"));
         Head {
             status: response.status,
+            opaque,
             url: response.final_url.clone(),
             validator: response
                 .header("etag")
@@ -1081,6 +1087,29 @@ mod tests {
         assert!(content::<_, char>(film(), Err(Denied::Busy)).is_err());
         assert!(content::<char, _>(Err(()), sound()).is_err());
         assert!(content::<_, char>(none, Err(Denied::Unfit)).is_err());
+    }
+
+    /// The head of a film that a service worker has made does not go together
+    /// with the rest of one that the page may not read.
+    #[test]
+    fn a_file_is_all_hidden_or_not_at_all() {
+        let head = |from: u64, opaque: bool| {
+            let response = lean_net::Response {
+                status: 206,
+                headers: vec![("content-range".into(), format!("bytes {from}-{}/100", from + 9))],
+                body: Vec::new(),
+                final_url: "https://b.test/film".into(),
+                mime: String::new(),
+                charset: None,
+            };
+            Head::of(&response, opaque)
+        };
+        let stream = Stream::new();
+        for opaque in [false, true] {
+            let first = head(0, opaque);
+            assert!(accept(&stream, Some(&first), &head(10, opaque), 10).is_ok());
+            assert!(accept(&stream, Some(&first), &head(10, !opaque), 10).is_err());
+        }
     }
 
     #[test]

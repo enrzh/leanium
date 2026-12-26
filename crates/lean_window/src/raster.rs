@@ -11,7 +11,9 @@
 //! nothing to do for a while.
 //!
 //! No tile waits for a large image: it is painted without at first, and again
-//! once another thread has decoded the image.
+//! once another thread has decoded the image. Pages of PDF files have a thread of
+//! their own, as a file can take seconds for one, and the pictures of other tabs
+//! would wait for that.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -65,8 +67,9 @@ struct State {
     hurry: bool,
     threads: usize,
     idle: usize,
-    /// There is a thread that decodes.
-    decodes: bool,
+    /// Whether there is a thread that decodes pictures, and one for pages of PDF
+    /// files.
+    decodes: [bool; 2],
 }
 
 impl State {
@@ -216,15 +219,31 @@ impl Raster {
     }
 }
 
-/// Decodes images that tiles wait for, those on screen first.
-fn decode(pool: &Arc<Pool>) {
+/// What to decode next: something that `fits`, for a tile on screen if there is
+/// one. Each draft says whether it is not, and what it waits for.
+fn choose<'a, T: 'a>(drafts: impl Iterator<Item = (bool, &'a [T])>, fits: impl Fn(&T) -> bool) -> Option<(usize, &'a T)> {
+    let mut later = None;
+    for (i, (hidden, images)) in drafts.enumerate() {
+        let Some(image) = images.iter().find(|image| fits(image)) else { continue };
+        if !hidden {
+            return Some((i, image));
+        }
+        later = later.or(Some((i, image)));
+    }
+    later
+}
+
+/// Decodes images that tiles wait for, those on screen first: pages of PDF files,
+/// or all others.
+fn decode(pool: &Arc<Pool>, sheets: bool) {
     let mut s = pool.lock();
     while !s.quit {
-        let next = s.drafts.iter().find(|d| !d.0.pack).or(s.drafts.first());
-        let Some((page, image)) = next.and_then(|d| Some((d.0.band.page, d.1.first()?.clone()))) else {
+        let next = choose(s.drafts.iter().map(|d| (d.0.pack, &d.1[..])), |i| i.is_sheet() == sheets);
+        let next = next.map(|(i, image)| (s.drafts[i].0.band.page, image.clone()));
+        let Some((page, image)) = next else {
             let (state, wait) = pool.decode.wait_timeout(s, PATIENCE).unwrap_or_else(|e| e.into_inner());
             s = state;
-            if wait.timed_out() && s.drafts.is_empty() {
+            if wait.timed_out() && !s.drafts.iter().any(|d| d.1.iter().any(|i| i.is_sheet() == sheets)) {
                 break;
             }
             continue;
@@ -242,7 +261,7 @@ fn decode(pool: &Arc<Pool>) {
         pool.staff(&mut s);
         pool.work.notify_all();
     }
-    s.decodes = false;
+    s.decodes[usize::from(sheets)] = false;
 }
 
 fn work(pool: &Arc<Pool>) {
@@ -289,17 +308,26 @@ fn work(pool: &Arc<Pool>) {
         s = pool.lock();
         if let Some(job) = job {
             s.drafts.push((job, missing));
-            if !s.decodes {
-                let pool = pool.clone();
-                s.decodes = std::thread::Builder::new().name("decode".into()).spawn(move || decode(&pool)).is_ok();
+            for sheets in [false, true] {
+                let needs = |d: &(Job, Vec<Undecoded>)| d.1.iter().any(|i| i.is_sheet() == sheets);
+                if !s.drafts.iter().any(needs) {
+                    continue;
+                }
+                let at = usize::from(sheets);
+                if !s.decodes[at] {
+                    let pool = pool.clone();
+                    let name = if sheets { "decode sheets" } else { "decode" };
+                    s.decodes[at] = std::thread::Builder::new().name(name.into()).spawn(move || decode(&pool, sheets)).is_ok();
+                }
+                if !s.decodes[at] {
+                    // Then this thread has to do it.
+                    let (again, others) = std::mem::take(&mut s.drafts).into_iter().partition(needs);
+                    s.drafts = others;
+                    let again: Vec<(Job, _)> = again;
+                    s.again.extend(again.into_iter().map(|d| d.0));
+                }
             }
-            if s.decodes {
-                pool.decode.notify_one();
-            } else {
-                // Then this thread has to do it.
-                let again = s.drafts.drain(..).map(|d| d.0).collect::<Vec<_>>();
-                s.again.extend(again);
-            }
+            pool.decode.notify_all();
         }
         s.idle += 1;
         s.busy.retain(|k| *k != key);
@@ -327,6 +355,19 @@ fn work(pool: &Arc<Pool>) {
 mod tests {
     use super::*;
     use lean_paint::{DisplayList, RasterAssets};
+
+    /// A PDF file that is slow does not hold up pictures, not even of tiles that
+    /// are less urgent.
+    #[test]
+    fn each_thread_takes_what_is_for_it() {
+        let drafts = [(false, vec!["sheet 1"]), (true, vec!["picture 1"]), (false, vec!["sheet 2", "picture 2"])];
+        let all = || drafts.iter().map(|(hidden, images)| (*hidden, &images[..]));
+        let fits = |what: &'static str| move |image: &&'static str| image.starts_with(what);
+        assert_eq!(choose(all(), fits("picture")), Some((2, &"picture 2")));
+        assert_eq!(choose(all().take(2), fits("picture")), Some((1, &"picture 1")));
+        assert_eq!(choose(all(), fits("sheet")), Some((0, &"sheet 1")));
+        assert_eq!(choose(all().skip(1).take(1), fits("sheet")), None);
+    }
 
     /// A tile is painted in the name of its page, for the record of a crash.
     #[test]

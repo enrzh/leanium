@@ -337,6 +337,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Handle {
     st: Arc<State>,
     th: Mutex<Option<JoinHandle<()>>>,
+    /// See [`Profile::companion`].
+    kin: Mutex<Vec<Arc<dyn std::any::Any + Send + Sync>>>,
 }
 
 impl Drop for Handle {
@@ -525,7 +527,7 @@ impl Profile {
         if writable && th.is_none() {
             *lock(&st.tx) = None;
         }
-        Ok(Profile { h: Arc::new(Handle { st, th: Mutex::new(th) }) })
+        Ok(Profile { h: Arc::new(Handle { st, th: Mutex::new(th), kin: Mutex::default() }) })
     }
 
     /// A profile that lives in memory only: nothing is read from or written to disk, HSTS and
@@ -551,11 +553,29 @@ impl Profile {
             secrets: None,
             store_deadline: Mutex::new(None),
         });
-        Profile { h: Arc::new(Handle { st, th: Mutex::new(None) }) }
+        Profile { h: Arc::new(Handle { st, th: Mutex::new(None), kin: Mutex::default() }) }
     }
 
     fn st(&self) -> &State {
         &self.h.st
+    }
+
+    /// What another crate keeps for as long as this profile is open, one of each type:
+    /// what `make` gives the first time. It is dropped with the last clone, so it must not have
+    /// one itself, and `make` must not ask for another companion.
+    pub fn companion<T: std::any::Any + Send + Sync>(&self, make: impl FnOnce() -> T) -> Arc<T> {
+        let mut all = lock(&self.h.kin);
+        if let Some(found) = all.iter().find_map(|one| one.clone().downcast::<T>().ok()) {
+            return found;
+        }
+        let new = Arc::new(make());
+        all.push(new.clone());
+        new
+    }
+
+    /// The [`companion`](Self::companion) of a type, if there is one.
+    pub fn known_companion<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        lock(&self.h.kin).iter().find_map(|one| one.clone().downcast::<T>().ok())
     }
 
     /// A reference that does not keep the profile open (for callbacks stored inside long-lived

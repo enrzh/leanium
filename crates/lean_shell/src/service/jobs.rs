@@ -9,6 +9,7 @@ use lean_js::{FetchCache, FetchCredentials, FetchOptions, FetchRedirect, Service
 use lean_net::{AddressSpace, Client};
 use lean_style::Url;
 
+use super::errands::{Errand, MAX_ERRANDS};
 use super::keeper::{Running, MAX_SCRIPT};
 use super::shelf::{Script, Scripts};
 use super::{fresh_id, lock, Guest, Hub, Phase, Place, Post, Refusal, Registration, State, Version, MAX_JOBS, MAX_REGISTRATIONS, OFFERED};
@@ -39,8 +40,11 @@ impl Whom {
 }
 
 /// A script to be looked for, and who waits for the registration.
-struct Job {
-    place: Place,
+pub(super) struct Job {
+    pub place: Place,
+    /// The number of the part that it is for. Once the user has removed that,
+    /// it must not go on with the next one.
+    part: u32,
     scope: String,
     url: Url,
     module: bool,
@@ -67,13 +71,13 @@ fn is_odd(url: &Url) -> bool {
 }
 
 /// Fetches a script. Nothing answers this but the network.
-fn fetch(client: &Arc<Client>, page: &PageSecurity, request: &SubresourceRequest, fresh: bool, follows: bool) -> Result<SubresourceResponse, String> {
+fn fetch(client: &Arc<Client>, page: &PageSecurity, request: &SubresourceRequest, fresh: bool, follows: bool, most: usize) -> Result<SubresourceResponse, String> {
     let options = FetchOptions {
         cache: if fresh { FetchCache::NoCache } else { FetchCache::Default },
         redirect: if follows { FetchRedirect::Follow } else { FetchRedirect::Error },
         ..FetchOptions::default()
     };
-    fetch_for_service(client, page, request, options, TIMEOUT, MAX_SCRIPT)
+    fetch_for_service(client, page, request, options, TIMEOUT, most)
 }
 
 fn text_of(response: SubresourceResponse) -> Result<(Script, Vec<(String, String)>), String> {
@@ -88,7 +92,7 @@ fn text_of(response: SubresourceResponse) -> Result<(Script, Vec<(String, String
 }
 
 /// Fetches what a service worker imports, under its own rules.
-pub(super) fn fetch_import(client: &Arc<Client>, page: &PageSecurity, kind: WorkerScriptKind, url: &str, fresh: bool) -> Result<Script, String> {
+pub(super) fn fetch_import(client: &Arc<Client>, page: &PageSecurity, kind: WorkerScriptKind, url: &str, fresh: bool, most: usize) -> Result<Script, String> {
     let request = WorkerRequest {
         id: 0,
         worker: 0,
@@ -99,7 +103,7 @@ pub(super) fn fetch_import(client: &Arc<Client>, page: &PageSecurity, kind: Work
         known: false,
     };
     let url = Url::parse(url).map_err(|e| e.to_string())?;
-    let response = fetch(client, page, &PageSecurity::worker_request(&request, url), fresh, true)?;
+    let response = fetch(client, page, &PageSecurity::worker_request(&request, url), fresh, true, most)?;
     text_of(response).map(|(script, _)| script)
 }
 
@@ -128,6 +132,7 @@ impl Guest {
         }
         let job = Job {
             place: self.place.clone(),
+            part: 0,
             scope: scope.into(),
             url,
             module: kind == "module",
@@ -143,6 +148,11 @@ impl Guest {
 }
 
 impl State {
+    /// The part that a job is for, unless the user has removed it.
+    fn part_of(&mut self, job: &Job) -> Option<&mut super::Part> {
+        self.parts.get_mut(&job.place).filter(|p| p.number == job.part)
+    }
+
     /// Ends a registration that nobody uses.
     fn remove(&mut self, place: &Place, id: u32) {
         let Some(part) = self.parts.get_mut(place) else { return };
@@ -155,7 +165,7 @@ impl State {
         }
         old.into_iter().flatten().for_each(|version| part.forget(version));
         self.broadcast(place, id, true);
-        for running in self.running.iter().filter(|w| old.contains(&Some(w.version))) {
+        for running in self.running_at(place).filter(|w| old.contains(&Some(w.version))) {
             running.end();
         }
         if let Some(part) = self.parts.get_mut(place) {
@@ -180,34 +190,31 @@ impl State {
 }
 
 impl Hub {
-    /// Has a job done on a thread of its own, after those before it.
-    fn queue(self: &Arc<Self>, job: Job) {
-        let jobs = {
-            let state = &mut *lock(&self.state);
-            let part = state.parts.get_mut(&job.place).filter(|p| p.queued < MAX_JOBS);
-            part.map(|part| {
+    /// Has a job done after those before it.
+    fn queue(self: &Arc<Self>, mut job: Job) {
+        let state = &mut *lock(&self.state);
+        let room = state.errands.len() < MAX_ERRANDS;
+        match state.parts.get_mut(&job.place).filter(|p| room && p.queued < MAX_JOBS) {
+            Some(part) => {
                 part.queued += 1;
-                part.jobs.clone()
-            })
-        };
-        let Some(jobs) = jobs else {
-            if let Some((whom, id)) = job.asked {
-                whom.tell("fail", id, vec!["TypeError".into(), "too many workers are registered at a time".into()]);
+                job.part = part.number;
+                state.send_for(self, Errand::Job(job), Duration::ZERO);
             }
-            return;
-        };
-        let hub = self.clone();
-        std::thread::spawn(lean_sys::same_job(move || {
-            let place = job.place.clone();
-            {
-                let _turn = lock(&jobs);
-                hub.work(job);
+            None => {
+                if let Some((whom, id)) = job.asked {
+                    whom.tell("fail", id, vec!["TypeError".into(), "too many workers are registered at a time".into()]);
+                }
             }
-            if let Some(part) = lock(&hub.state).parts.get_mut(&place) {
-                part.queued = part.queued.saturating_sub(1);
-            }
-            hub.tend(&place);
-        }));
+        }
+    }
+
+    pub(super) fn do_job(self: &Arc<Self>, job: Job) {
+        let (place, number) = (job.place.clone(), job.part);
+        self.work(job);
+        if let Some(part) = lock(&self.state).parts.get_mut(&place).filter(|p| p.number == number) {
+            part.queued = part.queued.saturating_sub(1);
+        }
+        self.tend(&place);
     }
 
     fn work(self: &Arc<Self>, mut job: Job) {
@@ -232,7 +239,7 @@ impl Hub {
         let (net, framing, old) = {
             let state = &mut *lock(&self.state);
             let net = state.net.upgrade().ok_or_else(|| failed("the browser is closing"))?;
-            let part = state.parts.get_mut(place).ok_or_else(gone)?;
+            let part = state.part_of(job).ok_or_else(gone)?;
             let framing = part.framing.clone();
             let mut old = None;
             if let Some(i) = part.registrations.iter().position(|r| r.scope == job.scope && !(r.gone && job.page.is_none())) {
@@ -276,7 +283,7 @@ impl Hub {
             parser_inserted: false,
             ..SubresourceRequest::new(job.url.clone(), Destination::Worker)
         };
-        let response = fetch(&net, job.page.as_ref().unwrap_or(&own), &request, stale || job.via != "all", false);
+        let response = fetch(&net, job.page.as_ref().unwrap_or(&own), &request, stale || job.via != "all", false, MAX_SCRIPT);
         let (script, headers) = response.and_then(text_of).map_err(|why| failed(format!("the script cannot be used: {why}")))?;
         let allowed = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("service-worker-allowed"));
         let widest = job.url.join(allowed.map_or("./", |(_, path)| path.trim())).map_err(|e| insecure(&e.to_string()))?;
@@ -291,7 +298,7 @@ impl Hub {
         if let Some((id, _, Some(scripts))) = &old {
             if is_same(&net, &own, job, scripts, &script, stale) {
                 let state = &mut *lock(&self.state);
-                let part = state.parts.get_mut(place).ok_or_else(gone)?;
+                let part = state.part_of(job).ok_or_else(gone)?;
                 let i = part.registrations.iter().position(|r| r.id == *id).ok_or_else(|| failed("the registration is gone"))?;
                 part.registrations[i].checked = SystemTime::now();
                 part.registrations[i].via.clone_from(&job.via);
@@ -306,7 +313,7 @@ impl Hub {
         let known = old.map(|(id, ..)| id);
         let (registration, running) = {
             let state = &mut *lock(&self.state);
-            let part = state.parts.get_mut(place).ok_or_else(gone)?;
+            let part = state.part_of(job).ok_or_else(gone)?;
             let registration = known.filter(|id| part.registrations.iter().any(|r| r.id == *id));
             let registration = registration.unwrap_or_else(|| {
                 let id = fresh_id();
@@ -349,7 +356,7 @@ impl Hub {
         };
         {
             let state = &mut *lock(&self.state);
-            let part = state.parts.get_mut(place).ok_or_else(gone)?;
+            let part = state.part_of(job).ok_or_else(gone)?;
             if let Some(v) = part.versions.get_mut(&version) {
                 v.hears = hears;
             }
@@ -373,7 +380,7 @@ impl Hub {
             return Ok(());
         }
         running.is_installed();
-        let part = state.parts.get_mut(place).ok_or_else(gone)?;
+        let part = state.part_of(job).ok_or_else(gone)?;
         let r = part.registration(registration).ok_or_else(gone)?;
         r.slots[0] = None;
         let waited = r.slots[1].replace(version);
@@ -385,7 +392,7 @@ impl Hub {
         }
         if let Some(old) = waited {
             part.forget(old);
-            state.running.iter().filter(|w| w.version == old).for_each(|w| w.end());
+            state.running_at(place).filter(|w| w.version == old).for_each(|w| w.end());
         }
         state.broadcast(place, registration, false);
         Ok(())
@@ -430,31 +437,27 @@ impl Hub {
 
     /// Looks for a newer script in a moment, for a page that was just opened.
     pub(super) fn look_later(self: &Arc<Self>, place: &Place, registration: u32) {
-        {
-            // Not again for the next page.
-            let state = &mut *lock(&self.state);
-            let Some(r) = state.parts.get_mut(place).and_then(|p| p.registration(registration)) else { return };
-            if r.moving || r.gone {
-                return;
-            }
+        let state = &mut *lock(&self.state);
+        // Once for all pages that are opened until then.
+        let known = state.errands.waiting().any(|e| e.looks_for(registration));
+        if !known && state.errands.len() < MAX_ERRANDS {
+            state.send_for(self, Errand::Look(place.clone(), registration), LOOK_DELAY);
         }
-        let (hub, place) = (Arc::downgrade(self), place.clone());
-        std::thread::spawn(lean_sys::same_job(move || {
-            std::thread::sleep(LOOK_DELAY);
-            let Some(hub) = hub.upgrade() else { return };
-            let job = {
-                let state = &mut *lock(&hub.state);
-                // Others may have looked, or the page may be gone already.
-                let recent = |r: &mut Registration| r.checked.elapsed().is_ok_and(|age| age < CHECK_EVERY);
-                match state.parts.get_mut(&place).and_then(|p| p.registration(registration)).map(recent) {
-                    Some(false) => state.job_for(&place, registration),
-                    _ => None,
-                }
-            };
-            if let Some(job) = job {
-                hub.queue(job);
+    }
+
+    pub(super) fn look(self: &Arc<Self>, place: &Place, registration: u32) {
+        let job = {
+            let state = &mut *lock(&self.state);
+            // Others may have looked, or the page may be gone already.
+            let recent = |r: &mut Registration| r.moving || r.checked.elapsed().is_ok_and(|age| age < CHECK_EVERY);
+            match state.parts.get_mut(place).and_then(|p| p.registration(registration)).map(recent) {
+                Some(false) => state.job_for(place, registration),
+                _ => None,
             }
-        }));
+        };
+        if let Some(job) = job {
+            self.queue(job);
+        }
     }
 
     /// Does what has become possible: a version that waits takes over if no
@@ -484,14 +487,15 @@ impl Hub {
                 state.parts.remove(place);
             }
         }
+        // There are no more of them than registrations.
+        let state = &mut *lock(&self.state);
         for id in ready {
-            let (hub, place) = (self.clone(), place.clone());
-            std::thread::spawn(lean_sys::same_job(move || hub.activate(&place, id)));
+            state.send_for(self, Errand::Activate(place.clone(), id), Duration::ZERO);
         }
     }
 
     /// The version that waits becomes the active one.
-    fn activate(self: &Arc<Self>, place: &Place, registration: u32) {
+    pub(super) fn activate(self: &Arc<Self>, place: &Place, registration: u32) {
         let (version, running) = {
             let state = &mut *lock(&self.state);
             let Some(part) = state.parts.get_mut(place) else { return };
@@ -553,6 +557,7 @@ impl State {
         let v = part.versions.get(&r.newest()?)?;
         Some(Job {
             place: place.clone(),
+            part: 0,
             scope: r.scope.clone(),
             url: v.url.clone(),
             module: v.module,
@@ -600,7 +605,7 @@ fn is_same(net: &Arc<Client>, page: &PageSecurity, job: &Job, old: &Scripts, new
             () => WorkerScriptKind::ModuleImport,
         };
         // One that is not to be had now is no reason for a new version.
-        fetch_import(net, page, kind, url, fresh).map_or(true, |now| now.text == script.text)
+        fetch_import(net, page, kind, url, fresh, MAX_SCRIPT).map_or(true, |now| now.text == script.text)
     })
 }
 

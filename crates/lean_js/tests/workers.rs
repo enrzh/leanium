@@ -980,3 +980,22 @@ fn stacks_in_workers_have_an_end() {
     page.until("seen.length === 3");
     assert_eq!(page.run("seen.join()"), "RangeError,RangeError,true");
 }
+
+/// Whoever answers for the host: a worker has the origin of the page that made
+/// it.
+#[test]
+fn a_first_script_from_another_origin_is_refused() {
+    let host = Host::default();
+    let doc = lean_dom::parse_html(b"<p>", None);
+    let mut js = JsRuntime::new(JsConfig::default(), Box::new(host.clone()), doc, PAGE).unwrap();
+    js.eval("w = new Worker('w.js'); w.onerror = () => { said = 'refused' }; w.onmessage = (e) => { said = e.data }; said = ''", "test.js").unwrap();
+    let request = host.0.borrow_mut().asked.remove(0);
+    let source = WorkerSource { url: "https://victim.test/x.js".into(), mime: String::new(), source: "postMessage(origin)".into(), allow_eval: true };
+    js.complete_worker_script(request.id, Ok(source));
+    let start = Instant::now();
+    while js.eval("said", "test.js").unwrap().to_string().is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        js.run_until_idle(Duration::from_millis(5));
+    }
+    assert_eq!(js.eval("said", "test.js").unwrap().to_string(), "refused");
+}

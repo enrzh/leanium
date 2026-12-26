@@ -19,6 +19,8 @@ const PATIENCE: Duration = Duration::from_secs(20);
 const ACTIVATION: Duration = Duration::from_secs(10);
 /// Larger bodies are not for script.
 const MAX_BODY: usize = 32 << 20;
+/// Bytes of a body that are given out at once.
+const PIECE: usize = 1 << 20;
 
 /// A request of a document that has passed the checks before it is sent.
 pub(crate) struct Asked<'a> {
@@ -44,7 +46,8 @@ pub(crate) struct Reply {
 
 /// A body that is here, or that the worker still sends.
 pub(crate) enum Body {
-    Whole(Option<Vec<u8>>),
+    /// One that nobody may read, and how much of it was given out.
+    Veiled(Arc<Veil>, usize),
     Arriving(Arriving),
 }
 
@@ -52,7 +55,11 @@ impl Body {
     /// The next bytes. `None` at the end.
     pub fn next(&mut self) -> Option<Result<Vec<u8>, String>> {
         match self {
-            Body::Whole(body) => body.take().map(Ok),
+            Body::Veiled(veil, at) => {
+                let piece = veil.body.get(*at..)?.chunks(PIECE).next()?;
+                *at += piece.len();
+                Some(Ok(piece.to_vec()))
+            }
             Body::Arriving(a) => a.running.piece(a.id, Instant::now() + a.patience, a.cancel.as_ref()),
         }
     }
@@ -193,8 +200,7 @@ pub(crate) fn ask_document(
     bare.set_fragment(None);
     let (version, space) = {
         let state = &mut *lock(&hub.state);
-        let part = state.part(client.profile(), &place);
-        part.framing = part.framing.take().or_else(|| frame.map(|f| f.framing.clone()));
+        let part = state.part(client.profile(), &place, frame.map(|f| &f.framing));
         let found = part.matching(&bare).and_then(|r| r.slots[2]).and_then(|v| part.versions.get(&v));
         // A public page does not reach what is more private, not even here.
         let found = found.filter(|v| asker <= v.space).map(|v| (v.id, v.space));
@@ -262,9 +268,19 @@ fn exchange(
     let Some(id) = running.begin(note, true) else { return End::Passed };
     let arriving = Arriving { running: running.clone(), id, cancel: cancel.cloned(), patience: 3 * PATIENCE };
     let Some(Some(texts)) = running.answer(id, until.min(Instant::now() + PATIENCE), cancel) else { return End::Failed };
-    let [status, _, kind, from, redirected, veil, headers @ ..] = texts.as_slice() else { return End::Passed };
-    let (status, redirected) = (status.parse().unwrap_or(0), redirected == "1");
-    if !takes(kind, redirected, status) {
+    let [status, _, kind, veil, source, redirected, headers @ ..] = texts.as_slice() else { return End::Passed };
+    let status = status.parse().unwrap_or(0);
+    // Where it came from is on record here. What is not has been made by the
+    // worker, or was in a cache: it is from the address that was asked for.
+    let source = source.parse().ok().and_then(|id| running.source(id));
+    let mut redirected = redirected == "1";
+    let (mut from, mut tainting) = (url.to_string(), if kind == "cors" { Tainting::Cors } else { Tainting::Basic });
+    if let Some(source) = source {
+        (from, tainting) = (source.url, source.tainting);
+        redirected |= source.redirected;
+    }
+    let real = if kind != "opaque" && tainting == Tainting::Cors { "cors" } else { kind.as_str() };
+    if !takes(real, redirected, status) {
         return End::Failed;
     }
     if kind == "opaque" {
@@ -276,14 +292,12 @@ fn exchange(
         let Some(veil) = found else { return End::Failed };
         let Veil { status, url, headers, body } = &*veil;
         let head = head_of(*status, url.clone(), headers.clone(), body);
-        return End::Reply(Reply { head, tainting: Tainting::Opaque, redirected: false, body: Body::Whole(Some(body.clone())) });
+        return End::Reply(Reply { head, tainting: Tainting::Opaque, redirected: false, body: Body::Veiled(veil.clone(), 0) });
     }
     if !matches!(kind.as_str(), "basic" | "cors" | "default") || !(200..600).contains(&status) {
         return End::Failed;
     }
     let headers: Vec<(String, String)> = headers.chunks_exact(2).map(|p| (p[0].to_ascii_lowercase(), p[1].clone())).collect();
-    let tainting = if kind == "cors" { Tainting::Cors } else { Tainting::Basic };
-    let from = if from.is_empty() { url.to_string() } else { from.clone() };
     End::Reply(Reply { head: head_of(status, from, headers, &[]), tainting, redirected, body: Body::Arriving(arriving) })
 }
 
