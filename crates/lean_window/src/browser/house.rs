@@ -65,6 +65,11 @@ impl Wish {
         Wish { private, place: None, what }
     }
 
+    /// The same at this place.
+    pub(super) fn at(self, place: Placement) -> Wish {
+        Wish { place: Some(place.into()), ..self }
+    }
+
     /// A new one with an empty tab, or the start page of the user.
     pub fn fresh(private: bool) -> Wish {
         Wish::of(private, What::Fresh)
@@ -268,6 +273,7 @@ impl House {
             session,
             reduces_motion: AtomicBool::new(false),
             dark: AtomicBool::new(home.as_ref().is_some_and(|h| h.shared.dark.load(Ordering::Acquire))),
+            network: options.network.clone(),
             notifies: options.notifier.is_some(),
             page_processes: options.page_processes,
             page_program,
@@ -275,6 +281,8 @@ impl House {
             store: Mutex::new(store),
             home: home.as_ref().map(|h| h.shared.clone()),
         };
+        // A page that begins to be heard gets a sign on its tab.
+        lean_sys::sound::watch(waker.clone());
         if options.page_processes {
             crate::page::service_workers_apart(&shared.client, shared.page_program.clone());
         }
@@ -283,7 +291,7 @@ impl House {
             Some(home) => Blocker::follow(shared.client.profile(), home.shared.client.profile()),
             None => Filters::of(shared.client.profile()).start(&shared.client, &waker),
         }
-        let downloads = Downloads::new(options.downloads.clone(), shared.client.clone(), shared.session.clone(), waker.clone());
+        let downloads = Downloads::new(options.downloads.clone(), shared.client.clone(), shared.session.clone(), options.file_opener.clone(), waker.clone());
         Rc::new(House {
             shared: Arc::new(shared),
             options,

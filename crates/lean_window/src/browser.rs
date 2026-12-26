@@ -24,7 +24,7 @@ use lean_sys::{OsPressure, OsPressureConfig, PressureLevel, PressureWatch};
 
 use crate::clipboard;
 use crate::colors;
-use crate::downloads::Downloads;
+use crate::downloads::{Downloads, FileOpener};
 use crate::history::{Entry, History};
 use crate::hosts;
 use crate::input::{Key, Mods};
@@ -44,7 +44,7 @@ use crate::tiles::{
 #[cfg(feature = "gpu")]
 use crate::tiles::TILE;
 use crate::ui::{self, Toolbar, Zone};
-use crate::urlbar::{interpret, written, LineEdit, Motion};
+use crate::urlbar::{typed, written, LineEdit, Motion};
 use crate::zoom::Way;
 
 #[cfg(target_os = "macos")]
@@ -54,6 +54,7 @@ pub use passwords::{Answer, Authenticator};
 pub use permissions::{Keeper, Locator, Notifier};
 pub use drag::Outlet;
 pub use outside::Opener;
+pub use trouble::Network;
 pub use spelling::{Checker, WhenChecked};
 
 mod access;
@@ -68,13 +69,17 @@ mod leave;
 mod list;
 mod lens;
 mod lost;
+mod marks;
 mod menu;
 mod outside;
 mod passwords;
 mod permissions;
 mod pinch;
+mod print;
+mod sound;
 mod spelling;
 mod swipe;
+mod trouble;
 mod zoom;
 
 /// After this long without movement, tiles outside the view are dropped.
@@ -192,6 +197,11 @@ pub struct Options {
     pub profile: Option<Profile>,
     /// Where files are saved. Without a folder there are no downloads.
     pub downloads: Option<PathBuf>,
+    /// Whoever has the window shows a print dialog, see [`Browser::take_print`]. Without it a page
+    /// that is printed is saved as a PDF file.
+    pub prints: bool,
+    /// Opens a file that was saved, if the user wants that; without it none is opened.
+    pub file_opener: Option<FileOpener>,
     /// Asks the user for files that a form is to send.
     pub chooser: Option<Chooser>,
     /// Asks him where to save a file with his passwords. Without it none is written.
@@ -200,6 +210,8 @@ pub struct Options {
     pub pasteboard: Option<clipboard::Pasteboard>,
     /// Opens what other programs are for, such as `mailto:`; without it nothing does.
     pub opener: Option<Opener>,
+    /// Tells of the network, to load again what did not come; without it nothing does.
+    pub network: Option<Network>,
     /// Shows notifications of pages that the user has allowed that; without it none may.
     pub notifier: Option<Notifier>,
     /// Keeps the screen on for a page that wants that; without it none can.
@@ -255,10 +267,13 @@ impl Default for Options {
             raster_threads: raster::DEFAULT_THREADS,
             profile: None,
             downloads: None,
+            file_opener: None,
+            prints: false,
             chooser: None,
             saver: None,
             pasteboard: None,
             opener: None,
+            network: None,
             notifier: None,
             keeper: None,
             locator: None,
@@ -314,6 +329,8 @@ struct Live {
     icon: Option<ui::Icon>,
     /// What the blocker has refused.
     tally: Option<Arc<lean_shell::blocker::Tally>>,
+    /// It is no page, but says why there is none.
+    trouble: Option<Box<crate::trouble::Trouble>>,
 }
 
 /// A page on its way. The current page stays visible until it can be shown.
@@ -426,6 +443,11 @@ struct Tab {
     wish: Option<permissions::Question>,
     /// It leads to another program.
     outside: outside::State,
+    /// It stands in front of the others, and is small.
+    pinned: bool,
+    /// The user has silenced it, and whether it is heard.
+    muted: bool,
+    sound: ui::Sound,
     /// Whether to save the password that was sent here.
     question: Option<passwords::Question>,
     /// The password that was made for its page and is not sent yet.
@@ -495,14 +517,14 @@ impl Tab {
         // Nobody sends a form twice without having been asked, or gets
         // something else in its place without a word.
         let wake = if posted { Wake::Asked } else { self.wake };
-        SavedTab { url, title, scroll, pages: self.pages(), wake, led }
+        SavedTab { url, title, scroll, pages: self.pages(), wake, led, pinned: self.pinned }
     }
 
     /// A tab that has not loaded its page yet.
     fn asleep(from: SavedTab) -> Tab {
         let space = from.led.map(|l| SPACES.get(usize::from(l)).copied().unwrap_or(AddressSpace::Public));
         let initiator = again(from.url.clone(), space, None, CacheMode::Default).initiator;
-        let mut t = Tab { wake: from.wake, ..Tab::default() };
+        let mut t = Tab { wake: from.wake, pinned: from.pinned, ..Tab::default() };
         let (url, title) = (from.url.clone(), from.title.clone());
         if !url.is_empty() {
             t.history.push(Entry { url, title, scroll: from.scroll, document: 0, state: 0, initiator });
@@ -846,6 +868,14 @@ pub struct Browser {
     /// The picture that is to be copied.
     copy: copy::State,
     notices: permissions::State,
+    /// Pages that did not come.
+    trouble: trouble::State,
+    /// The bookmark bar.
+    marks: marks::State,
+    /// The pages that are silenced.
+    sounds: sound::State,
+    /// What goes to the printer.
+    print: print::State,
     passwords: passwords::State,
     /// What someone reads who does not see the window.
     access: access::State,
@@ -996,6 +1026,8 @@ mod house;
 mod tabs;
 mod user;
 pub use house::{House, Wish};
+pub use print::Print;
+pub use tabs::Thrown;
 use house::What;
 mod vault;
 
@@ -1049,6 +1081,10 @@ impl Browser {
             menu: menu::State::default(),
             copy: copy::State::default(),
             notices: permissions::State::default(),
+            trouble: trouble::State::default(),
+            marks: marks::State::default(),
+            sounds: sound::State::default(),
+            print: print::State::default(),
             passwords: passwords::State::default(),
             access: access::State::default(),
             spelling: spelling::State::default(),
@@ -1138,7 +1174,9 @@ impl Browser {
             stats: FrameStats::default(),
         };
         b.toolbar.colors = colors::of(b.dark);
+        b.marks.on = b.home_store().settings.bookmark_bar;
         b.set_size(size, scale);
+        b.tend_marks(Instant::now());
         b.furnish(what, Instant::now());
         b
     }
@@ -1201,6 +1239,11 @@ impl Browser {
             return;
         }
         self.set_size(size, scale);
+        self.lay_out_again(now);
+    }
+
+    /// The page has another part of the window than before.
+    fn lay_out_again(&mut self, now: Instant) {
         self.resize_at.get_or_insert(now);
         self.resized.0.get_or_insert(now);
         self.resized_at = Some(now);
@@ -1211,7 +1254,7 @@ impl Browser {
     }
 
     fn toolbar_px(&self) -> i32 {
-        (ui::HEIGHT * self.scale).round() as i32
+        (self.top() * self.scale).round() as i32
     }
 
     /// The part of the window below the toolbar, in device pixels.
@@ -1314,6 +1357,8 @@ impl Browser {
             self.leave_at(),
             self.wishes_at(),
             self.outside_at(),
+            self.trouble.wake_at(),
+            self.sounds.wake_at(),
             self.passwords_at(),
             self.reading_at(),
             self.spelling.wake_at(),
@@ -1521,6 +1566,9 @@ impl Browser {
         if let Some(cursor) = self.dragging.cursor() {
             return cursor;
         }
+        if self.row.is_out() {
+            return Cursor::Grabbing;
+        }
         match self.hover {
             Some(Zone::UrlBar) if self.bar_question().is_none() => Cursor::Text,
             Some(_) => Cursor::Default,
@@ -1546,7 +1594,7 @@ impl Browser {
         let at = if background {
             self.tabs.len()
         } else {
-            (self.active + 1).min(self.tabs.len())
+            (self.active + 1).max(self.tab_row().pinned).min(self.tabs.len())
         };
         self.tabs.insert(at, Tab::default());
         if !background || self.tabs.len() == 1 {
@@ -1700,8 +1748,12 @@ impl Browser {
         if self.tabs.is_empty() {
             return self.open_tab(url, false, now);
         }
+        self.go_to(Navigation::to(url), now);
+    }
+
+    fn go_to(&mut self, to: Navigation, now: Instant) {
         self.focused = false;
-        self.load(self.active, Navigation::to(url), Kind::New, now);
+        self.load(self.active, to, Kind::New, now);
     }
 
     fn load(&mut self, index: usize, to: Navigation, kind: Kind, now: Instant) {
@@ -1842,7 +1894,8 @@ impl Browser {
             None => t.history.current().and_then(|e| e.initiator.as_ref()),
         };
         let mode = if hard { CacheMode::Reload } else { CacheMode::NoCache };
-        let to = again(url, initiator.map(|i| i.space), initiator, mode);
+        let guessed = t.loading.is_none() && t.trouble().is_some_and(|t| t.guessed);
+        let to = Navigation { guessed, ..again(url, initiator.map(|i| i.space), initiator, mode) };
         if !to.url.is_empty() {
             self.load(index, to, Kind::Reload, now);
             self.want(index);
@@ -1888,6 +1941,7 @@ impl Browser {
         if !self.is_private() {
             self.forget_visits();
         }
+        self.downloads.forget();
         self.store().zooms.clear(self.shared.client.profile());
         self.store().permissions.clear(self.shared.client.profile());
         let (shared, lost) = (self.shared.clone(), self.house.list_lost());
@@ -2104,22 +2158,20 @@ impl Browser {
         self.save(Save::Fetch(Navigation { url, download: Some(String::new()), touched: Some(now), ..Navigation::default() }));
     }
 
-    /// Has the page in front saved as a PDF file.
-    fn print_page(&mut self) {
-        if let Some(s) = self.shown() {
-            s.page.send(Command::Print);
-        }
-    }
-
     /// What of the toolbar is at a point.
     fn zone_at(&self, x: f32, y: f32) -> Option<Zone> {
         if self.fullscreen().is_some() {
             return None;
         }
+        if self.in_marks(y) {
+            return self.mark_at(x, y);
+        }
         let width = self.size.0 as f32 / self.scale;
         // The button for the downloads is at the end of the lower bar only.
         let button = if self.downloads.is_empty() || y < ui::TABS { 0.0 } else { ui::BUTTON };
-        ui::zone_at(width - button, self.ends, self.tabs.len(), x, y)
+        let on_star = |zone: &Zone| *zone == Zone::UrlBar && x >= width - button - 8.0 - self.star_room();
+        ui::zone_at(width - button, self.ends, self.tab_row(), x, y)
+            .map(|zone| if on_star(&zone) { Zone::Star } else { self.on_sound(zone, x) })
             .or_else(|| (!self.downloads.is_empty() && ui::on_downloads(width, x, y)).then_some(Zone::Downloads))
     }
 
@@ -2151,7 +2203,7 @@ impl Browser {
     }
 
     fn list_at(&self) -> Option<(f32, f32)> {
-        (!self.downloads.is_empty()).then(|| ((self.size.0 as f32 / self.scale - ui::list_size(0).0 - 8.0).max(0.0), ui::HEIGHT + 4.0))
+        (!self.downloads.is_empty()).then(|| ((self.size.0 as f32 / self.scale - ui::list_size(0).0 - 8.0).max(0.0), self.top() + 4.0))
     }
 
     /// Gives up the load in progress.
@@ -2205,6 +2257,7 @@ impl Browser {
         self.keep_session(now);
         self.keep_visits(now);
         self.tend_blocker();
+        self.tend_marks(now);
     }
 
     fn advance(&mut self, now: Instant) {
@@ -2239,6 +2292,9 @@ impl Browser {
         self.tend_passwords(now);
         self.tend_wishes(now);
         self.tend_outside(now);
+        self.tend_trouble(now);
+        self.tend_sounds(now);
+        self.tend_print();
         self.tend_question(now);
         if self.downloads.has_news() {
             self.listing &= !self.downloads.is_empty();
@@ -2515,6 +2571,11 @@ impl Browser {
                 (_, Some(s)) => s.live.tally = Some(tally),
                 _ => {}
             },
+            PageEvent::Trouble(trouble) => {
+                if let Some(l) = t.loading.as_mut().filter(|_| from_loading) {
+                    l.live.trouble = Some(trouble);
+                }
+            }
             PageEvent::Icon(icon) => {
                 let live = match (&mut t.loading, &mut t.shown) {
                     (Some(l), _) if from_loading => &mut l.live,
@@ -2561,7 +2622,7 @@ impl Browser {
     /// A page has something for the browser to do.
     fn on_update(&mut self, index: usize, from_loading: bool, command: u64, mut update: Update, now: Instant) {
         if let Update::Navigate { to, .. } = &mut update {
-            if self.from_settings(index, from_loading, to, now) {
+            if self.from_trouble(index, from_loading, to, now) || self.from_marks(index, from_loading, to, now) || self.from_settings(index, from_loading, to, now) {
                 return;
             }
             self.from_list(index, from_loading, to);
@@ -2642,7 +2703,12 @@ impl Browser {
                     self.toolbar_dirty = true;
                 }
             }
-            Update::Save(what) => self.save(what),
+            Update::Save(what) => {
+                let page = t.shown.as_ref().filter(|_| !from_loading).map(|s| s.page.id);
+                if let Some(what) = self.keep_from_printer(page, what, now) {
+                    self.save(what);
+                }
+            }
             // A page that is asked whether it may be left does not choose
             // where to.
             Update::Navigate { .. } | Update::Reload(_) | Update::Travel(_) if !from_loading && t.leaving.is_some() => {}
@@ -3185,7 +3251,7 @@ impl Browser {
     /// The pointer left the window.
     pub fn pointer_left(&mut self) {
         // Where a button is held, the pointer is heard of outside of the window too.
-        if self.bars.is_dragging() || self.pressed.is_some() || self.dragging.is_going() {
+        if self.bars.is_dragging() || self.pressed.is_some() || self.dragging.is_going() || self.row.is_held() {
             return;
         }
         self.pointer = (-1.0, -1.0);
@@ -3210,7 +3276,7 @@ impl Browser {
 
     /// Whether the pointer is over the page.
     fn in_page(&self) -> bool {
-        self.pointer.0 >= 0.0 && self.pointer.1 >= ui::HEIGHT && self.in_list().is_none() && !self.is_covered()
+        self.pointer.0 >= 0.0 && self.pointer.1 >= self.top() && self.in_list().is_none() && !self.is_covered()
     }
 
     /// Tells the page what the pointer does.
@@ -3278,8 +3344,14 @@ impl Browser {
     pub fn secondary(&mut self, down: bool, mods: Mods, now: Instant) {
         if down {
             self.close_menu();
-            if let Some(Zone::Tab(i) | Zone::CloseTab(i)) = self.zone_at(self.pointer.0, self.pointer.1) {
+            if let Some(Zone::Tab(i) | Zone::Sound(i) | Zone::CloseTab(i)) = self.zone_at(self.pointer.0, self.pointer.1) {
                 return self.open_tab_menu(i);
+            }
+            if self.in_marks(self.pointer.1) {
+                return match self.hovered_mark() {
+                    Some(i) => self.open_mark_menu(i),
+                    None => self.open_marks_menu(self.pointer.0),
+                };
             }
         }
         if down && self.in_page() {
@@ -3316,14 +3388,14 @@ impl Browser {
         let at = self.on_screen(p.rect, p.fixed);
         let (left, top, wide, high) = (at.x, at.y, at.width, at.height);
         let below = h - top - high;
-        let above = top - ui::HEIGHT;
+        let above = top - self.top();
         let up = below < 4.0 * ui::ROW && above > below;
         let room = (if up { above } else { below } / ui::ROW).floor().max(1.0) as usize;
         let rows = p.options.len().clamp(1, room.min(20));
         let height = rows as f32 * ui::ROW;
         let width = wide.max(80.0).min(w);
         // The page says where it is, and never covers the bars.
-        let y = if up { top - height } else { top + high }.max(ui::HEIGHT);
+        let y = if up { top - height } else { top + high }.max(self.top());
         Some((Rect::new(left.clamp(0.0, (w - width).max(0.0)), y, width, height), rows))
     }
 
@@ -3356,7 +3428,7 @@ impl Browser {
             return true;
         }
         let (x, y) = self.pointer;
-        if self.fullscreen().is_some() && y < ui::HEIGHT {
+        if self.fullscreen().is_some() && y < self.top() {
             self.leave_fullscreen();
             return true;
         }
@@ -3392,12 +3464,17 @@ impl Browser {
         }
         match zone {
             Some(Zone::Downloads) => self.toggle_list(),
+            Some(Zone::Star) => self.press_star(),
+            Some(Zone::Mark(_) | Zone::MoreMarks) if mods.ctrl && cfg!(target_os = "macos") => self.secondary(true, mods, now),
+            Some(Zone::Mark(i)) => self.press_mark(i, mods.primary(), now),
+            Some(Zone::MoreMarks) => self.open_rest_menu(),
             // As on every Mac.
-            Some(Zone::Tab(i) | Zone::CloseTab(i)) if mods.ctrl && cfg!(target_os = "macos") => self.open_tab_menu(i),
+            Some(Zone::Tab(i) | Zone::Sound(i) | Zone::CloseTab(i)) if mods.ctrl && cfg!(target_os = "macos") => self.open_tab_menu(i),
             Some(Zone::Tab(i)) => {
                 self.select_tab(i, now);
                 self.hold_tab();
             }
+            Some(Zone::Sound(i)) => self.mute_tab(i, now),
             Some(Zone::CloseTab(i)) => return self.close_tab(i, now),
             Some(Zone::NewTab) => self.open_tab("about:newtab", false, now),
             Some(Zone::Back) => self.traverse(-1, now),
@@ -3425,11 +3502,11 @@ impl Browser {
             Some(Zone::UrlBar) => self.focus_address(),
             None if self.press_vault(now) => {}
             // As on every Mac. Elsewhere Control opens links in new tabs.
-            None if y >= ui::HEIGHT && mods.ctrl && cfg!(target_os = "macos") => {
+            None if y >= self.top() && mods.ctrl && cfg!(target_os = "macos") => {
                 self.menu.by_control = true;
                 self.secondary(true, mods, now);
             }
-            None if y >= ui::HEIGHT => self.press(0, mods, now),
+            None if y >= self.top() => self.press(0, mods, now),
             None => {}
         }
         true
@@ -3477,10 +3554,12 @@ impl Browser {
     pub fn middle_pressed(&mut self, now: Instant) {
         self.close_menu();
         let zone = self.zone_at(self.pointer.0, self.pointer.1);
-        if let Some(Zone::Tab(i) | Zone::CloseTab(i)) = zone {
+        if let Some(Zone::Tab(i) | Zone::Sound(i) | Zone::CloseTab(i)) = zone {
             if !self.close_tab(i, now) {
                 self.quit = leave::Quit::Now;
             }
+        } else if let Some(Zone::Mark(i)) = zone {
+            self.press_mark(i, true, now);
         } else if self.in_page() {
             self.press(1, Mods::default(), now);
         }
@@ -3634,7 +3713,7 @@ impl Browser {
             // The release may have gone elsewhere.
             self.down.retain(|d| d.1 != *key);
         }
-        if self.drag_key(key, mods, now) || self.menu_key(key, mods, now) || self.offer_key(key, mods, again, now) {
+        if self.tab_key(key) || self.drag_key(key, mods, now) || self.menu_key(key, mods, now) || self.offer_key(key, mods, again, now) {
             return true;
         }
         // The page does not see this one, so it cannot keep the user in.
@@ -3830,6 +3909,10 @@ impl Browser {
             Key::Right if cfg!(target_os = "macos") && mods.primary() && !mods.shift && !editing => self.traverse(1, now),
             Key::Left if mods.alt && !editing => self.traverse(-1, now),
             Key::Right if mods.alt && !editing => self.traverse(1, now),
+            // Alt writes another sign on a Mac.
+            Key::Text(t) if mods.primary() && mods.alt && matches!(t.to_lowercase().as_str(), "b" | "\u{222b}") => self.open_marks_menu(0.0),
+            Key::Text(t) if mods.primary() && mods.alt && matches!(t.to_lowercase().as_str(), "l" | "\u{ac}" | "@") => self.open_files_menu(),
+            Key::Text(t) if mods.primary() && mods.alt && matches!(t.to_lowercase().as_str(), "t" | "\u{2020}") => self.open_front_menu(),
             Key::Text(t) if mods.primary() && !mods.alt => match t.to_lowercase().as_str() {
                 "l" => self.focus_address(),
                 "f" => self.start_find(),
@@ -3849,7 +3932,7 @@ impl Browser {
                 "w" => return Some(self.close_tab(self.active, now)),
                 "r" => self.reload(mods.shift, now),
                 "s" => self.save_page(now),
-                "p" => self.print_page(),
+                "p" => self.print_page(now),
                 "j" => self.toggle_list(),
                 "[" => self.traverse(-1, now),
                 "]" => self.traverse(1, now),
@@ -3890,8 +3973,8 @@ impl Browser {
                             self.focused = false;
                             self.reload(false, now);
                         }
-                    } else if let Some(url) = interpret(self.meant(), &self.search_url()) {
-                        self.navigate(&url, now);
+                    } else if let Some((url, guessed)) = typed(self.meant(), &self.search_url()) {
+                        self.go_to(Navigation { guessed, ..Navigation::to(url) }, now);
                     }
                 }
             }
@@ -4123,6 +4206,7 @@ impl Browser {
                 let title = t.title();
                 if i != active && t.waits_for_answer() { format!("\u{25cf} {title}") } else { title }
             }).collect();
+            let sounds: Vec<ui::Sound> = self.tabs.iter().map(|t| t.sound).collect();
             let icons: Vec<Option<ui::Icon>> = self.tabs.iter().map(Tab::icon).collect();
             let history = self.tab().map(|t| (t.history.position(), &t.history));
             let can = |d| history.is_some_and(|(at, h)| h.offset(at, d).is_some());
@@ -4132,6 +4216,8 @@ impl Browser {
             let state = ui::State {
                 ends: self.ends,
                 tabs: &titles,
+                pinned: self.tab_row().pinned,
+                sounds: &sounds,
                 icons: &icons,
                 active: self.active,
                 back,
@@ -4147,6 +4233,8 @@ impl Browser {
                 private: self.is_private(),
                 refused: self.refused,
                 asks: asks.as_ref(),
+                star: self.star(),
+                marks: self.marks.on.then_some(&self.marks.shown[..]),
             };
             self.toolbar.draw(&state, w, self.scale);
         }
@@ -4184,6 +4272,7 @@ impl Browser {
         above.extend(self.menu_picture());
         above.extend(self.suggestions());
         above.extend(self.drag_picture());
+        above.extend(self.tab_picture());
         if let Some((x, y)) = self.list_at().filter(|_| self.listing) {
             let (pixels, size) = self.toolbar.downloads(&self.downloads.rows(), self.scale);
             above.push(Above::new((px(x), px(y)), pixels, size.0));
@@ -4270,6 +4359,7 @@ impl Browser {
             && self.popup_rect().is_none()
             && !self.has_menu()
             && !self.dragging.is_going()
+            && !self.row.is_out()
             && !self.passwords.is_drawn()
             && !self.toolbar_dirty
             && gpu.has_toolbar()

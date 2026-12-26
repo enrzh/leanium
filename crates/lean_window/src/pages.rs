@@ -24,7 +24,7 @@ pub(crate) fn escape(text: &str) -> String {
 /// they are drawn as such.
 pub(crate) const STYLE: &str =
     "<style>body{font:16px/1.5 system-ui,sans-serif;color:#333;background:#f7f7f8;margin:0}\
-    main{max-width:560px;margin:96px auto;padding:0 24px}h1{font-size:24px;margin:0 0 12px}\
+    main{max-width:560px;margin:96px auto;padding:0 24px}h1{font-size:24px;margin:0 0 12px}h2{font-size:18px;margin:24px 0 8px}\
     p{margin:0 0 12px;overflow-wrap:anywhere}small{color:#666}\
     @media (prefers-color-scheme:dark){body{color:#e8eaed;background:#202124}small{color:#9aa0a6}\
     a:any-link{color:#8ab4f8}input:not([type=checkbox]),textarea,select,button{color:#e8eaed;background-color:#3c4043}\
@@ -42,16 +42,6 @@ pub fn builtin(url: &str) -> Option<String> {
         ),
         _ => "<!doctype html>".to_owned(),
     }))
-}
-
-/// The page shown when `url` could not be loaded.
-pub fn error(url: &str, message: &str) -> String {
-    data_url(&format!(
-        "<!doctype html><title>Cannot open page</title>{STYLE}<main><h1>This page cannot be opened</h1>\
-         <p>{}</p><p><small>{}</small></p></main>",
-        escape(message),
-        escape(url)
-    ))
 }
 
 /// Decodes `%XX`; damaged sequences stay as they are.
@@ -74,13 +64,6 @@ pub fn percent_decode(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn error_text_cannot_inject_markup() {
-        let page = percent_decode(&error("https://x.test/<script>", "a & b <img>"));
-        assert!(!page.contains("<script>") && !page.contains("<img>"));
-        assert!(page.contains("a &amp; b"));
-    }
 
     /// The value of a property in the first rule for `of` in a style.
     fn color(css: &str, of: &str, name: &str) -> lean_paint::Color {
@@ -110,9 +93,7 @@ mod tests {
             let is = crate::colors::contrast(ink, ground);
             assert!(is >= 4.5, "{what}: {is:.2}");
         }
-        for page in [builtin("about:newtab").unwrap(), error("https://x.test/", "no")] {
-            assert!(percent_decode(&page).contains("prefers-color-scheme:dark"));
-        }
+        assert!(percent_decode(&builtin("about:newtab").unwrap()).contains("prefers-color-scheme:dark"));
     }
 
     #[test]

@@ -681,7 +681,7 @@ impl Runner {
                     // Near the start of the first line, which is part of a wrapped link too.
                     let (dx, dy) = (r.width.min(12.0) / 2.0, r.height.min(16.0) / 2.0);
                     let z = b.enlarged();
-                    click(b, (r.x + dx - sx) * z, (r.y + dy - sy) * z + ui::HEIGHT, now);
+                    click(b, (r.x + dx - sx) * z, (r.y + dy - sy) * z + b.top(), now);
                     Ok(None)
                 }
             },

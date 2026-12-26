@@ -7,8 +7,8 @@
 //! interruption takes a new request.
 //!
 //! What has arrived is in `NAME.part`. The file gets its real name when it is
-//! complete, never that of a file that is there, and before that the mark of
-//! macOS for files from the internet. Nothing is ever opened.
+//! complete, never that of a file that is there. From its first byte on it has the
+//! mark of macOS for files from the internet. Nothing is ever opened here.
 
 use std::fmt;
 use std::fs::File;
@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use lean_net::{
-    create_unique, suggested_file_name, CancelHandle, Client, Download, DownloadFile, DownloadProgress, Request, Response,
-    ResumePoint,
+    create_unique, suggested_file_name, AddressPolicy, AddressSpace, CancelHandle, Client, CookieContext, CookiePartition, Download,
+    DownloadFile, DownloadProgress, RedirectMode, Request, RequestCookies, Response, ResumePoint,
 };
 use lean_style::Url;
 
@@ -181,6 +181,11 @@ impl Answer {
         }
     }
 
+    /// Its type.
+    pub fn mime(&self) -> &str {
+        &self.head.mime
+    }
+
     /// What the file is to be called.
     pub fn name(&self) -> &str {
         &self.name
@@ -251,7 +256,34 @@ fn may_name(to: &Navigation, url: &str) -> bool {
 
 fn new_part(dir: &Path, name: &str) -> Result<(PathBuf, File), String> {
     let dir = dir.canonicalize().map_err(|e| format!("cannot write to {}: {e}", dir.display()))?;
-    create_unique(&dir, &format!("{name}.part")).map_err(|e| format!("cannot write to {}: {e}", dir.display()))
+    let (part, file) = create_unique(&dir, &format!("{name}.part")).map_err(|e| format!("cannot write to {}: {e}", dir.display()))?;
+    // It may lie there for days.
+    if let Err(why) = mark(&part) {
+        let _ = std::fs::remove_file(&part);
+        return Err(why);
+    }
+    Ok((part, file))
+}
+
+/// What is written down of a download that has stopped, for the next start of the program.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Kept {
+    /// What the file is to be called.
+    pub name: String,
+    /// What there is of it.
+    pub part: Option<PathBuf>,
+    /// Where it comes from, after redirects.
+    pub url: String,
+    /// The page that has led there, as the server was told.
+    pub referrer: Option<String>,
+    /// How private the network of that page was: 0 for this machine, 1 for the local one and 2
+    /// for a public one. `None` if the user has asked for it.
+    pub space: Option<u8>,
+    /// Which cookies go with it: 0 for none, 1 for all of the site, 2 for those that go with a
+    /// link of another one.
+    pub cookies: u8,
+    /// Where it can go on.
+    pub resume: Option<ResumePoint>,
 }
 
 /// Why a download has ended before its end.
@@ -281,6 +313,60 @@ impl Drop for Partial {
 }
 
 impl Partial {
+    /// What to write down of it. `None` if it cannot be asked for again, or must not be written
+    /// down.
+    pub fn kept(&self) -> Option<Kept> {
+        let request = self.request.as_ref()?;
+        // A password in an address is not written down.
+        Url::parse(&request.url).ok().filter(|u| matches!(u.scheme(), "http" | "https") && u.username().is_empty() && u.password().is_none())?;
+        let referrer = request.headers.iter().find(|h| h.0.eq_ignore_ascii_case("referer")).map(|h| h.1.clone());
+        let of_tab = request.cookie_partition == Some(CookiePartition::top_level());
+        Some(Kept {
+            name: self.name.clone(),
+            part: self.part.clone(),
+            url: request.url.clone(),
+            referrer,
+            space: match request.addresses {
+                AddressPolicy::Any => None,
+                AddressPolicy::AtLeast(AddressSpace::Loopback) => Some(0),
+                AddressPolicy::AtLeast(AddressSpace::Local) => Some(1),
+                AddressPolicy::AtLeast(AddressSpace::Public) => Some(2),
+            },
+            cookies: match request.cookies {
+                // Those of a frame belong to the page around it, which is gone.
+                RequestCookies::Send(CookieContext::SameSite) if of_tab => 1,
+                RequestCookies::Send(CookieContext::CrossSiteNavigation) if of_tab => 2,
+                _ => 0,
+            },
+            resume: self.resume.clone(),
+        })
+    }
+
+    /// The same download after another start.
+    pub fn again(kept: Kept) -> Partial {
+        let mut request = Request::get(kept.url);
+        request.redirects = RedirectMode::Manual;
+        request.headers.extend(kept.referrer.map(|r| ("Referer".to_owned(), r)));
+        request.addresses = match kept.space {
+            None => AddressPolicy::Any,
+            Some(0) => AddressPolicy::AtLeast(AddressSpace::Loopback),
+            Some(1) => AddressPolicy::AtLeast(AddressSpace::Local),
+            Some(_) => AddressPolicy::AtLeast(AddressSpace::Public),
+        };
+        request.cookies = match kept.cookies {
+            1 => RequestCookies::Send(CookieContext::SameSite),
+            2 => RequestCookies::Send(CookieContext::CrossSiteNavigation),
+            _ => RequestCookies::Omit,
+        };
+        request.cookie_partition = Some(CookiePartition::top_level());
+        Partial { name: kept.name, part: kept.part, request: Some(request), resume: kept.resume }
+    }
+
+    /// Lets go of it. What is there stays, as it is written down.
+    pub fn leave(mut self) {
+        self.part = None;
+    }
+
     /// Whether another try can help.
     pub fn can_go_on(&self) -> bool {
         self.request.is_some()

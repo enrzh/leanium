@@ -41,6 +41,8 @@ pub(crate) struct Settings {
     pub page_processes: Option<bool>,
     /// Pages can draw with WebGL. Counts from the next start.
     pub webgl: bool,
+    /// There is a bookmark bar.
+    pub bookmark_bar: bool,
 }
 
 impl Settings {
@@ -60,6 +62,9 @@ impl Settings {
         if self.webgl {
             out.push_str("webgl on\n");
         }
+        if self.bookmark_bar {
+            out.push_str("bookmark-bar on\n");
+        }
         out.into_bytes()
     }
 
@@ -77,6 +82,7 @@ impl Settings {
                 "restore-tabs" => s.restore_tabs = value == "on",
                 "page-processes" => s.page_processes = as_switch(value),
                 "webgl" => s.webgl = value == "on",
+                "bookmark-bar" => s.bookmark_bar = value == "on",
                 _ => {}
             }
         }
@@ -102,6 +108,17 @@ pub(crate) struct Store {
     pub permissions: Permissions,
     pub passwords: Passwords,
     pub filters: Arc<Filters>,
+}
+
+/// The page where a bookmark is changed: this, and its address as a query value.
+pub(crate) const EDIT_BOOKMARK: &str = "about:bookmarks?edit=";
+
+/// The bookmark that such a page is about.
+fn edited(url: &str) -> Option<String> {
+    url.strip_prefix(EDIT_BOOKMARK)?;
+    let url = lean_style::Url::parse(url).ok()?;
+    let mut pairs = url.query_pairs();
+    pairs.next().map(|(_, value)| value.into_owned())
 }
 
 /// The page with the saved logins.
@@ -147,7 +164,9 @@ impl Store {
         if to.initiator.is_some() {
             None
         } else if to.url.eq_ignore_ascii_case("about:bookmarks") {
-            Some(self.bookmarks.page())
+            Some(self.bookmarks.page(self.settings.bookmark_bar))
+        } else if let Some(url) = edited(&to.url) {
+            Some(self.bookmarks.edit_page(&url).unwrap_or_else(|| self.bookmarks.page(self.settings.bookmark_bar)))
         } else if to.url.eq_ignore_ascii_case("about:history") {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
             Some(self.visits.page(now.map_or(0, |t| t.as_secs())))
@@ -173,11 +192,14 @@ impl Store {
         let on = if s.restore_tabs { " checked" } else { "" };
         let apart = if s.page_processes.unwrap_or(PAGE_PROCESSES) { " checked" } else { "" };
         let webgl = if s.webgl { " checked" } else { "" };
+        let bar = if s.bookmark_bar { " checked" } else { "" };
         data_url(&format!(
             "<!doctype html><meta charset=utf-8><title>Settings</title>{STYLE}<main><h1>Settings</h1>\
              <form method=get action=\"{FORM}\">{}{}\
              <p><input type=hidden name=restore-tabs value=off>\
              <label><input type=checkbox name=restore-tabs value=on{on}> Open the last tabs again</label></p>\
+             <p><input type=hidden name=bookmark-bar value=off>\
+             <label><input type=checkbox name=bookmark-bar value=on{bar}> Bookmark bar</label></p>\
              <p><input type=hidden name=page-processes value=off>\
              <label><input type=checkbox name=page-processes value=on{apart}> Each page in a process of its own, from the next start (experiment)</label></p>\
              <p><input type=hidden name=webgl value=off>\
@@ -241,6 +263,7 @@ mod tests {
             restore_tabs: true,
             page_processes: None,
             webgl: true,
+            bookmark_bar: true,
         };
         assert_eq!(Settings::parse(&s.to_bytes()), s);
         for on in [true, false] {
@@ -264,6 +287,14 @@ mod tests {
         assert!(!is_on(&store));
         store.settings.webgl = true;
         assert!(is_on(&store));
+    }
+
+    #[test]
+    fn the_address_of_a_bookmark_survives_the_way() {
+        for url in ["https://a.test/?x=1&y=a+b%20c#z", "https://a.test/\u{e4}"] {
+            assert_eq!(edited(&format!("{EDIT_BOOKMARK}{}", crate::urlbar::encode_query(url))).as_deref(), Some(url));
+        }
+        assert!(edited("about:bookmarks").is_none() && edited("https://a.test/?edit=x").is_none());
     }
 
     #[test]

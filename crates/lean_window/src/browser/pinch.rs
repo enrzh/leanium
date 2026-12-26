@@ -73,7 +73,7 @@ impl Browser {
     /// The pointer on the page as it is seen, in CSS px of the page.
     fn screen_point(&self) -> (f32, f32) {
         let enlarged = self.enlarged();
-        (self.pointer.0 / enlarged, (self.pointer.1 - ui::HEIGHT) / enlarged)
+        (self.pointer.0 / enlarged, (self.pointer.1 - self.top()) / enlarged)
     }
 
     /// The pointer relative to the window of the page.
@@ -87,7 +87,7 @@ impl Browser {
         let (dx, dy) = self.shown().filter(|_| !fixed).map_or((0.0, 0.0), |s| s.scroll.offset());
         let r = self.look().to_screen(Rect::new(r.x - dx, r.y - dy, r.width, r.height));
         let by = self.enlarged();
-        Rect::new(r.x * by, r.y * by + ui::HEIGHT, r.width * by, r.height * by)
+        Rect::new(r.x * by, r.y * by + self.top(), r.width * by, r.height * by)
     }
 
     fn can_pinch(&self) -> bool {

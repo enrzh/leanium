@@ -7,7 +7,8 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use lean_window::downloads::{Act, Row};
+use lean_net::{Profile, ProfileMode};
+use lean_window::downloads::{Act, FileOpener, Row};
 use lean_window::input::Mods;
 use lean_window::ui::HEIGHT;
 use lean_window::{Browser, Chooser, Options};
@@ -483,4 +484,89 @@ fn forms_in_frames_send_files_too() {
     t.saved(1);
     holds_both(&t.read("a.bin"));
     std::fs::remove_dir_all(files).unwrap();
+}
+
+/// What the profile of a window has kept is there in the next one, and goes on there.
+#[test]
+fn the_list_and_what_is_not_whole_survive_a_restart() {
+    let (base, asked) = serve();
+    let mut t = Bench::new("restart");
+    let place = std::env::temp_dir().join(format!("lean_window-downloads-profile-{}", std::process::id()));
+    let start = |t: &mut Bench, private: bool| {
+        let (tx, wake) = channel();
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let log = opened.clone();
+        // The one before ends first, and gives the profile back.
+        t.b.close();
+        t.b = Browser::new(Options::default(), SIZE, 1.0, Arc::new(|| {}));
+        let until = Instant::now() + Duration::from_secs(10);
+        let mine = || loop {
+            let profile = Profile::open(&place).unwrap();
+            if profile.mode() == ProfileMode::ReadWrite {
+                return profile;
+            }
+            assert!(Instant::now() < until, "somebody still has the profile");
+            drop(profile);
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let options = Options {
+            downloads: Some(t.dir.clone()),
+            file_opener: Some(FileOpener(Arc::new(move |path| log.lock().unwrap().push(path.to_owned())))),
+            profile: (!private).then(mine),
+            private,
+            ..Options::default()
+        };
+        t.b = Browser::new(options, SIZE, 1.0, Arc::new(move || drop(tx.send(()))));
+        t.wake = wake;
+        opened
+    };
+    let first = start(&mut t, false);
+    t.open(&format!("{base}/a"));
+    t.until("the file", |b| b.downloads().rows().iter().any(|r| r.state == "Saved"));
+    t.open(&format!("{base}/broken"));
+    t.until("the break", |b| b.downloads().rows()[0].acts.contains(&Act::Resume));
+    t.b.downloads().act(1, Act::Open);
+    assert!(first.lock().unwrap().is_empty(), "a click right after a change is for something else");
+
+    let second = start(&mut t, false);
+    let rows = t.rows();
+    assert_eq!(rows.iter().map(|r| (r.name.as_str(), r.acts.as_slice())).collect::<Vec<_>>(), [("a.bin", &[Act::Resume, Act::Remove][..]), ("a.bin", &[Act::Open, Act::Remove][..])]);
+    std::thread::sleep(Duration::from_millis(600));
+    t.b.downloads().act(1, Act::Open);
+    assert_eq!(*second.lock().unwrap(), [t.dir.canonicalize().unwrap().join("a.bin")]);
+    t.b.downloads().act(0, Act::Resume);
+    t.saved(2);
+    assert!(t.read("a (1).bin") == big());
+    assert_eq!(t.files(), ["a (1).bin", "a.bin"]);
+    assert_eq!(asked.lock().unwrap().iter().filter(|p| *p == "/broken").count(), 2);
+
+    // One that is gone is not opened.
+    std::fs::remove_file(t.dir.join("a.bin")).unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    t.b.downloads().act(1, Act::Open);
+    assert_eq!((second.lock().unwrap().len(), t.rows()[1].acts.clone()), (1, vec![Act::Remove]));
+
+    start(&mut t, true);
+    assert!(t.rows().is_empty(), "a private window knows nothing of it");
+    t.open(&format!("{base}/broken"));
+    t.until("the break", |b| b.downloads().rows().iter().any(|r| r.acts.contains(&Act::Resume)));
+    start(&mut t, false);
+    assert_eq!((t.rows().len(), t.files()), (2, vec!["a (1).bin".to_owned()]), "nothing of the private one is left");
+    t.b.downloads().forget();
+    start(&mut t, false);
+    assert!(t.rows().is_empty());
+    start(&mut t, true);
+    std::fs::remove_dir_all(place).unwrap();
+}
+
+#[test]
+fn the_keyboard_has_a_menu_for_files() {
+    let ((base, _), mut t) = (serve(), Bench::new("menu"));
+    t.open(&format!("{base}/a"));
+    t.saved(1);
+    let (key, mods) = lean_window::input::parse_key(if cfg!(target_os = "macos") { "cmd+alt+l" } else { "ctrl+alt+l" }).unwrap();
+    t.b.key(&key, mods, Instant::now());
+    assert!(t.b.choose_menu("Remove a.bin", Instant::now()), "{:?}", t.b.menu());
+    assert!(t.rows().is_empty());
+    assert_eq!(t.files(), ["a.bin"]);
 }

@@ -6,9 +6,16 @@
 //! plays such samples. Neither is `Send`: each stays on the thread that made it.
 
 #[cfg(target_os = "macos")]
-pub use mac::{Decoder, Speaker};
+pub use mac::Decoder;
+#[cfg(target_os = "macos")]
+pub(crate) use mac::Speaker as Output;
 #[cfg(not(target_os = "macos"))]
-pub use none::{Decoder, Speaker};
+pub use none::Decoder;
+#[cfg(not(target_os = "macos"))]
+pub(crate) use none::Speaker as Output;
+
+/// It belongs to the page that plays; see [`crate::sound`].
+pub use crate::sound::Speaker;
 
 /// Where the bytes of a file come from. Reading may wait for them.
 pub trait Source: Send + Sync {

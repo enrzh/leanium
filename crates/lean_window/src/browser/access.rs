@@ -44,6 +44,9 @@ const STANDING: u64 = 11;
 const FULL: u64 = 12;
 const NOTE: u64 = 13;
 const REFUSALS: u64 = 14;
+const STAR: u64 = 15;
+const MARKS: u64 = 16;
+const MORE_MARKS: u64 = 17;
 const QUESTION: u64 = 20;
 const ANSWERS: u64 = 21;
 const DIALOG: u64 = 30;
@@ -54,6 +57,8 @@ const CANCEL: u64 = 34;
 const OK: u64 = 35;
 const FOLDER: u64 = 36;
 const LIST: u64 = 40;
+/// One for each entry of the bookmark bar, which has not so many.
+const MARK: u64 = 0x1000;
 const ROWS: u64 = 0x1_0000;
 const ACTS: u64 = 0x2_0000;
 // Two for each tab, by its own number: its place may be that of another one by the time that
@@ -73,9 +78,10 @@ impl Default for TabNumber {
 }
 
 impl TabNumber {
-    /// The number of its button; that of its cross is the next one. Below [`PAGE`].
+    /// The number of its button; those of its cross and its sign of sound are the next ones.
+    /// Below [`PAGE`].
     fn part(&self) -> u64 {
-        TABS + 2 * (self.0 % 0x7000_0000)
+        TABS + 3 * (self.0 % 0x5000_0000)
     }
 }
 
@@ -262,13 +268,13 @@ impl Browser {
         p.add(0, WINDOW, Role::Group, "Leanium", Rect::new(0.0, 0.0, w, h));
         let mut focus = match self.fullscreen() {
             Some(_) => {
-                p.button(0, FULL, "Leave full screen", Rect::new(0.0, 0.0, w, ui::HEIGHT), true);
+                p.button(0, FULL, "Leave full screen", Rect::new(0.0, 0.0, w, self.top()), true);
                 None
             }
             None => self.read_bars(&mut p, w),
         };
         if let Some(note) = self.tab().filter(|t| t.waits()).map(super::Tab::note) {
-            p.button(0, NOTE, note, Rect::new(0.0, ui::HEIGHT, w, (h - ui::HEIGHT).max(0.0)), true);
+            p.button(0, NOTE, note, Rect::new(0.0, self.top(), w, (h - self.top()).max(0.0)), true);
         }
         let vault = self.read_vault(&mut p);
         focus = focus.or(vault);
@@ -292,16 +298,25 @@ impl Browser {
     /// The tabs and the bar below them. Returns what of it has the keyboard.
     fn read_bars(&self, p: &mut Parts, w: f32) -> Option<u64> {
         let downloads = !self.downloads.is_empty();
-        let count = self.tabs.len();
-        let place = |zone| ui::place_of(zone, w, self.ends, count, downloads);
+        let row = self.tab_row();
+        let place = |zone| ui::place_of(zone, w, self.ends, row, downloads);
         let strip = p.add(0, STRIP, Role::TabList, "Tabs", Rect::new(0.0, 0.0, w, ui::HEIGHT - 40.0));
         for (i, t) in self.tabs.iter().enumerate().take(MOST) {
             let (title, id) = (t.title(), t.number.part());
             let title = if title.is_empty() { "New Tab" } else { title.as_str() };
-            p.add(strip, id, Role::Tab, title, place(Zone::Tab(i)));
+            let says = format!("{title}{}{}", if t.pinned { ", pinned" } else { "" }, match t.sound {
+                ui::Sound::None => "",
+                ui::Sound::On => ", plays sound",
+                ui::Sound::Muted => ", muted",
+            });
+            p.add(strip, id, Role::Tab, &says, place(Zone::Tab(i)));
             p.set(true, state::PRESSABLE | state::SELECTABLE);
             p.set(i == self.active, state::SELECTED);
             p.button(strip, id + 1, &format!("Close {title}"), place(Zone::CloseTab(i)), true);
+            if t.sound != ui::Sound::None {
+                let what = if t.muted { "Unmute" } else { "Mute" };
+                p.button(strip, id + 2, &format!("{what} {title}"), place(Zone::Sound(i)), true);
+            }
         }
         p.button(strip, NEW_TAB, "New Tab", place(Zone::NewTab), true);
         let history = self.tab().map(|t| (t.history.position(), &t.history));
@@ -332,7 +347,10 @@ impl Browser {
                 focus = focus.or(self.focused.then_some(ADDRESS));
                 if let Some(says) = self.refusals_aloud().filter(|_| self.bar_question().is_none()) {
                     let wide = ui::REFUSALS.min(field.width);
-                    p.button(bar, REFUSALS, &says, Rect::new(field.right() - wide, field.y, wide, field.height), true);
+                    p.button(bar, REFUSALS, &says, Rect::new(field.right() - self.star_room() - wide, field.y, wide, field.height), true);
+                }
+                if let Some(kept) = self.star().filter(|_| self.star_room() > 0.0) {
+                    p.button(bar, STAR, if kept { "Edit bookmark" } else { "Bookmark this page" }, place(Zone::Star), true);
                 }
             }
         }
@@ -360,6 +378,14 @@ impl Browser {
             p.button(bar, DOWNLOADS, "Downloads", place(Zone::Downloads), true);
             p.set(true, state::EXPANDABLE);
             p.set(self.listing, state::EXPANDED);
+        }
+        if self.marks.on {
+            let bar = p.add(0, MARKS, Role::ToolBar, "Bookmarks", Rect::new(0.0, ui::HEIGHT, w, ui::MARKS));
+            for (i, m) in self.marks.shown.iter().enumerate() {
+                let more = m.zone == Zone::MoreMarks;
+                let (id, name) = if more { (MORE_MARKS, "More bookmarks") } else { (MARK + i as u64, m.label.as_str()) };
+                p.button(bar, id, name, m.area, true);
+            }
         }
         focus
     }
@@ -404,7 +430,7 @@ impl Browser {
             List::Suggestions => {
                 let (rows, marked) = self.suggestion_rows()?;
                 let height = rows.len() as f32 * ui::ROW;
-                (Rect::new(ui::URL_X, ui::HEIGHT, (w - 8.0 - ui::URL_X).max(0.0), height), rows.into_iter().map(|r| (r, true)).collect(), marked, 0)
+                (Rect::new(ui::URL_X, self.top(), (w - 8.0 - ui::URL_X).max(0.0), height), rows.into_iter().map(|r| (r, true)).collect(), marked, 0)
             }
             List::Logins => {
                 let (names, place) = self.password_offer()?;
@@ -490,14 +516,19 @@ impl Browser {
             return true;
         }
         if (TABS..PAGE).contains(&id) {
-            let closes = (id - TABS) % 2 == 1;
-            let Some(tab) = self.tabs.iter().position(|t| t.number.part() == id - u64::from(closes)) else { return true };
+            let part = (id - TABS) % 3;
+            let Some(tab) = self.tabs.iter().position(|t| t.number.part() == id - part) else { return true };
             self.close_menu();
             if std::mem::take(&mut self.focused) {
                 self.sync_address();
             }
-            if closes {
-                return self.close_tab(tab, now);
+            match part {
+                1 => return self.close_tab(tab, now),
+                2 => {
+                    self.mute_tab(tab, now);
+                    return true;
+                }
+                _ => {}
             }
             self.select_tab(tab, now);
             return true;

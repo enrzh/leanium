@@ -11,11 +11,14 @@ use lean_shell::session::{Command, Menu, Navigation};
 use super::access::TabNumber;
 use super::{Above, Browser, Kind, Tab};
 use crate::clipboard;
+use crate::downloads::Act;
 use crate::input::{Key, Mods};
 use crate::page::PageId;
 use crate::ui;
 use crate::urlbar::search_for;
 
+mod files;
+mod marks;
 mod tab;
 
 /// A page that takes longer to say what is there gets no menu any more.
@@ -45,8 +48,15 @@ enum Deed {
     Forward,
     Reload,
     Print,
+    SavePaper,
     /// Something with the tab that the menu is about.
     Tab(tab::TabDeed),
+    /// Something with bookmarks.
+    Mark(marks::MarkDeed),
+    /// Something with a file on the list of downloads, by its number.
+    File(u64, Act),
+    /// Shows the folder for them.
+    Folder,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -61,6 +71,8 @@ struct Entry {
 enum About {
     Page(PageId),
     Tab(TabNumber),
+    /// Something of the window that is there with any page.
+    Window,
 }
 
 struct Open {
@@ -136,7 +148,7 @@ fn entries(what: Menu, ways: (bool, bool), guesses: Vec<String>) -> Vec<Entry> {
         add("Back", ways.0, Deed::Back);
         add("Forward", ways.1, Deed::Forward);
         add("Reload", true, Deed::Reload);
-        add("Save as PDF", true, Deed::Print);
+        add("Save as PDF", true, Deed::SavePaper);
     }
     out
 }
@@ -175,12 +187,26 @@ impl Browser {
         let guesses = self.guesses_there(page, at, &what.selected);
         let link = what.link.clone().filter(|_| self.options.windows);
         let mut entries = entries(what, (can(-1), can(1)), guesses);
+        let paper = entries.iter().position(|e| e.deed == Deed::SavePaper).filter(|_| self.options.prints);
+        if let Some(at) = paper {
+            entries.insert(at, Entry { label: "Print\u{2026}".into(), usable: true, deed: Deed::Print });
+        }
         if let Some(to) = link {
             // After the address and the tab.
             let at = entries.len().min(2);
             drop(entries.splice(at..at, windows_for(to, self.is_private())));
         }
         self.show_menu(About::Page(page), at, entries);
+    }
+
+    /// The keyboard is for a menu of the window now, and not for the address any more.
+    fn take_keyboard(&mut self) {
+        if let Some(f) = &mut self.find {
+            self.toolbar_dirty |= std::mem::take(&mut f.focused);
+        }
+        if std::mem::take(&mut self.focused) {
+            self.sync_address();
+        }
     }
 
     fn show_menu(&mut self, about: About, at: (f32, f32), entries: Vec<Entry>) {
@@ -195,6 +221,7 @@ impl Browser {
         self.menu.open.as_ref().is_some_and(|m| match m.about {
             About::Page(page) => self.shown().is_some_and(|s| s.page.id == page),
             About::Tab(tab) => self.place_of_tab(tab).is_some(),
+            About::Window => true,
         })
     }
 
@@ -219,7 +246,7 @@ impl Browser {
         let (w, h) = (self.size.0 as f32 / self.scale, self.size.1 as f32 / self.scale);
         let (width, height) = (m.width.min(w), m.entries.len() as f32 * ui::ROW);
         let left = m.at.0.min(w - width).max(0.0);
-        let top = m.at.1.min(h - height).max(ui::HEIGHT);
+        let top = m.at.1.min(h - height).max(self.top());
         Some(Rect::new(left, top, width, height))
     }
 
@@ -234,7 +261,7 @@ impl Browser {
         let (x, y) = (self.pointer.0 - r.x, self.pointer.1 - r.y);
         let inside = x >= 0.0 && y >= 0.0 && x < r.width && y < r.height;
         let row = (y.max(0.0) / ui::ROW) as usize;
-        (inside && self.pointer.1 >= ui::HEIGHT && row < self.menu.open.as_ref()?.entries.len()).then_some(row)
+        (inside && self.pointer.1 >= self.top() && row < self.menu.open.as_ref()?.entries.len()).then_some(row)
     }
 
     /// The menu, to be drawn above the page.
@@ -359,12 +386,16 @@ impl Browser {
             Deed::Back => self.traverse(-1, now),
             Deed::Forward => self.traverse(1, now),
             Deed::Reload => self.reload(false, now),
-            Deed::Print => self.print_page(),
+            Deed::Print => self.print_page(now),
+            Deed::SavePaper => self.save_paper(),
             Deed::Tab(deed) => {
                 if let Some(About::Tab(tab)) = about {
                     self.do_to_tab(tab, deed, now);
                 }
             }
+            Deed::Mark(deed) => self.do_to_mark(deed, now),
+            Deed::File(number, act) => self.downloads.act_on(number, act),
+            Deed::Folder => self.downloads.open_folder(),
         }
         true
     }

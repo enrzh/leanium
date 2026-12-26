@@ -2,7 +2,12 @@
 //!
 //! Each has a thread that writes it while it arrives. The list shows how far it
 //! is, and offers what can be done: to cancel, to go on, to save what a page has
-//! started without the user, and to open the folder. No file is ever opened.
+//! started without the user, to open the folder, and to open a file that is there. That
+//! is only ever done when the user says so; the system then asks what it always asks for
+//! files from the web, as they have its mark.
+//!
+//! The list is kept in the profile, and so is what there is of a file that has not come
+//! whole. A private window has no profile and keeps neither.
 //!
 //! A page may start one download for each click or key press. All others wait
 //! in the list until the user agrees.
@@ -14,11 +19,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use lean_net::{CancelHandle, Client, DownloadProgress};
+use lean_net::{CancelHandle, Client, DownloadProgress, ProfileMode};
 use lean_shell::download::{Answer, Offer, Partial, Save, Stopped};
 use lean_shell::session::{Arrived, Navigation, Reply, SessionOptions};
 
 use crate::page::Waker;
+
+mod kept;
+
+use kept::Line;
 
 /// Files at the same time.
 const MAX_RUNNING: usize = 8;
@@ -31,6 +40,35 @@ const MAX_WAITING: usize = 5;
 const MAX_FAILED: usize = 5;
 /// Time between two reports of a transfer.
 const REPORT: Duration = Duration::from_millis(100);
+/// A file is not opened by a click that comes so soon after the list has changed: it was for
+/// something else.
+const CALM: Duration = Duration::from_millis(500);
+
+/// Opens a file with the program that is for it. Called on the thread of the window.
+#[derive(Clone)]
+pub struct FileOpener(pub Arc<dyn Fn(&Path) + Send + Sync>);
+
+impl std::fmt::Debug for FileOpener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FileOpener")
+    }
+}
+
+impl FileOpener {
+    /// The one of the system.
+    pub fn of_system() -> FileOpener {
+        FileOpener(Arc::new(|path| open(path.to_owned())))
+    }
+}
+
+/// Has the system open a file or a folder.
+fn open(path: PathBuf) {
+    let tool = if cfg!(target_os = "macos") { "/usr/bin/open" } else { "xdg-open" };
+    // Somebody has to wait for it, or it stays as a zombie.
+    let _ = std::thread::Builder::new().name("open".into()).spawn(move || {
+        let _ = std::process::Command::new(tool).arg(path).status();
+    });
+}
 
 /// What a thread works on.
 enum Source {
@@ -46,11 +84,16 @@ enum Stage {
     Stopped(String, Option<Partial>),
     /// It has never begun.
     Failed(String),
-    Done,
+    /// It is there.
+    Done(PathBuf),
 }
 
 struct State {
+    /// By this the list of the keyboard knows it.
+    number: u64,
     name: String,
+    /// When it was put on the list or became whole.
+    since: Instant,
     stage: Stage,
     cancel: CancelHandle,
 }
@@ -72,6 +115,8 @@ impl Item {
 /// What can be done with an entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
+    /// Open the file with the program for it.
+    Open,
     /// Save it after all.
     Save,
     /// End the transfer.
@@ -86,6 +131,7 @@ impl Act {
     /// What is on the button.
     pub fn label(self) -> &'static str {
         match self {
+            Act::Open => "Open",
             Act::Save => "Save",
             Act::Cancel => "Cancel",
             Act::Resume => "Resume",
@@ -115,28 +161,85 @@ pub struct Downloads {
     client: Arc<Client>,
     session: SessionOptions,
     waker: Waker,
+    opener: Option<FileOpener>,
     /// How often something has changed,
     news: Arc<AtomicU64>,
     /// and how much of that this window knows.
     known: Cell<u64>,
 }
 
-#[derive(Default)]
 struct List {
     items: Vec<Item>,
+    last_number: u64,
+    /// When something was put on it or taken off.
+    moved: Instant,
+    /// Whose profile it is kept in, and what is written there.
+    client: Arc<Client>,
+    written: Vec<u8>,
     /// The clicks and key presses that have started one each.
     used: Vec<Instant>,
+}
+
+impl List {
+    /// What there is to be written down.
+    fn lines(&self) -> Vec<Line> {
+        let line = |i: &Item| {
+            let s = i.lock();
+            match &s.stage {
+                Stage::Done(path) => Some(Line::Done(s.name.clone(), path.clone())),
+                Stage::Failed(why) => Some(Line::Stopped(s.name.clone(), why.clone(), None)),
+                Stage::Stopped(why, partial) => Some(Line::Stopped(s.name.clone(), why.clone(), partial.as_ref().and_then(Partial::kept))),
+                Stage::Waiting(_) | Stage::Running(_) => None,
+            }
+        };
+        self.items.iter().filter_map(line).collect()
+    }
+
+    /// Writes it down if it has changed. False if it cannot be kept.
+    fn keep(&mut self) -> bool {
+        let lines = self.lines();
+        let bytes = if lines.is_empty() { Vec::new() } else { kept::to_bytes(&lines) };
+        if bytes == self.written {
+            return true;
+        }
+        let profile = self.client.profile();
+        let done = if bytes.is_empty() { profile.remove_own(kept::NAME) } else { profile.write_own(kept::NAME, &bytes) };
+        // It is tried again with the next change, not all the time.
+        self.written = bytes;
+        done.is_ok()
+    }
 }
 
 /// They end with the last window.
 impl Drop for List {
     fn drop(&mut self) {
-        let running: Vec<Item> = self.items.drain(..).filter(Item::is_running).collect();
+        let running: Vec<Item> = self.items.iter().filter(|i| i.is_running()).cloned().collect();
         running.iter().for_each(|i| i.lock().cancel.cancel());
-        // They delete what is not complete.
+        // They let go of their files.
         let end = Instant::now() + Duration::from_millis(200);
         while running.iter().any(Item::is_running) && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(1));
+        }
+        for i in &running {
+            if let Stage::Stopped(why, _) = &mut i.lock().stage {
+                *why = "Interrupted".into();
+            }
+        }
+        // What could not be written before may be now.
+        if !self.lines().is_empty() {
+            self.written.clear();
+        }
+        if !self.keep() {
+            // What is not complete is deleted.
+            return;
+        }
+        for i in &self.items {
+            let mut state = i.lock();
+            if let Stage::Stopped(_, partial) = &mut state.stage {
+                if partial.as_ref().is_some_and(|p| p.kept().is_some()) {
+                    partial.take().into_iter().for_each(Partial::leave);
+                }
+            }
         }
     }
 }
@@ -152,15 +255,51 @@ fn same_touch(a: Instant, b: Instant) -> bool {
 }
 
 impl Downloads {
-    /// Files go to `dir`; without one, nothing is saved.
-    pub fn new(dir: Option<PathBuf>, client: Arc<Client>, session: SessionOptions, waker: Waker) -> Downloads {
-        Downloads { dir, list: Rc::default(), client, session, waker, news: Arc::default(), known: Cell::new(0) }
+    /// Files go to `dir`; without one, nothing is saved. Without an opener none is opened.
+    pub fn new(dir: Option<PathBuf>, client: Arc<Client>, session: SessionOptions, opener: Option<FileOpener>, waker: Waker) -> Downloads {
+        let profile = client.profile();
+        // One that another program has is not ours to go on with.
+        let mine = profile.mode() == ProfileMode::ReadWrite;
+        let written = profile.read_own(kept::NAME, kept::MAX_FILE).filter(|_| mine).unwrap_or_default();
+        let now = Instant::now();
+        let item = |(at, line): (usize, Line)| {
+            let (name, stage) = match line {
+                Line::Done(name, path) => (name, Stage::Done(path)),
+                Line::Stopped(name, why, kept) => (name, Stage::Stopped(why, kept.map(Partial::again))),
+            };
+            Item(Arc::new(Mutex::new(State { number: at as u64 + 1, name, since: now, stage, cancel: CancelHandle::new() })))
+        };
+        let items: Vec<Item> = kept::parse(&written, MAX_LISTED).into_iter().enumerate().map(item).collect();
+        let list = List { last_number: items.len() as u64, items, moved: now, client: client.clone(), written, used: Vec::new() };
+        Downloads { dir, list: Rc::new(RefCell::new(list)), client, session, waker, opener, news: Arc::default(), known: Cell::new(0) }
+    }
+
+    /// Takes everything off the list that is over. Files that are there stay.
+    pub fn forget(&mut self) {
+        let mut list = self.list.borrow_mut();
+        list.items.retain(Item::is_running);
+        list.moved = Instant::now();
+        list.keep();
+        self.news.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn list(&self, name: String, stage: Stage) -> Item {
+        let mut list = self.list.borrow_mut();
+        list.last_number += 1;
+        list.moved = Instant::now();
+        let item = Item(Arc::new(Mutex::new(State { number: list.last_number, name, since: list.moved, stage, cancel: CancelHandle::new() })));
+        list.items.push(item.clone());
+        item
     }
 
     /// Whether the list looks different than when this was last asked.
     pub fn has_news(&self) -> bool {
         let now = self.news.load(Ordering::Acquire);
-        self.known.replace(now) != now
+        let is_new = self.known.replace(now) != now;
+        if is_new {
+            self.list.borrow_mut().keep();
+        }
+        is_new
     }
 
     /// Whether there is anything on the list.
@@ -205,8 +344,7 @@ impl Downloads {
             "" => "download".to_owned(),
             name => lean_net::safe_file_name(name),
         };
-        let state = State { name, stage: Stage::Failed(why.to_owned()), cancel: CancelHandle::new() };
-        self.list.borrow_mut().items.push(Item(Arc::new(Mutex::new(state))));
+        self.list(name, Stage::Failed(why.to_owned()));
         self.news.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -216,7 +354,7 @@ impl Downloads {
         if items.len() < MAX_LISTED {
             return true;
         }
-        let over = |i: &Item| matches!(i.lock().stage, Stage::Done | Stage::Stopped(..) | Stage::Failed(_));
+        let over = |i: &Item| matches!(i.lock().stage, Stage::Done(_) | Stage::Stopped(..) | Stage::Failed(_));
         let old = items.iter().position(over).map(|old| items.remove(old));
         old.is_some()
     }
@@ -248,8 +386,7 @@ impl Downloads {
         if !self.make_room() {
             return;
         }
-        let item = Item(Arc::new(Mutex::new(State { name, stage: Stage::Waiting(source), cancel: CancelHandle::new() })));
-        self.list.borrow_mut().items.push(item.clone());
+        let item = self.list(name, Stage::Waiting(source));
         self.news.fetch_add(1, Ordering::AcqRel);
         if agreed {
             self.start(&item);
@@ -328,7 +465,8 @@ impl Downloads {
                     if let Some(name) = path.file_name() {
                         state.name = name.to_string_lossy().into_owned();
                     }
-                    Stage::Done
+                    state.since = Instant::now();
+                    Stage::Done(path)
                 }
                 Err(Stopped { why, partial }) if !state.cancel.is_cancelled() => Stage::Stopped(why, partial),
                 Err(Stopped { partial, .. }) => Stage::Stopped("Cancelled".into(), partial),
@@ -351,30 +489,56 @@ impl Downloads {
         };
         let Some((at, item)) = found else { return };
         match act {
+            Act::Open => self.open(&item),
             // The user has said so.
             Act::Save | Act::Resume => self.start(&item),
             Act::Cancel => item.lock().cancel.cancel(),
             Act::Remove => {
                 item.lock().cancel.cancel();
-                drop(self.list.borrow_mut().items.remove(at));
+                let mut list = self.list.borrow_mut();
+                list.moved = Instant::now();
+                drop(list.items.remove(at));
             }
         }
         self.news.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// The same for an entry by its number, wherever it is by now.
+    pub(crate) fn act_on(&mut self, number: u64, act: Act) {
+        let row = self.list.borrow().items.iter().rev().position(|i| i.lock().number == number);
+        if let Some(row) = row {
+            self.act(row, act);
+        }
+    }
+
+    /// The numbers of the entries, newest first.
+    pub(crate) fn numbers(&self) -> Vec<u64> {
+        self.list.borrow().items.iter().rev().map(|i| i.lock().number).collect()
+    }
+
+    fn open(&self, item: &Item) {
+        let mut state = item.lock();
+        let (Stage::Done(path), Some(opener)) = (&state.stage, &self.opener) else { return };
+        if state.since.max(self.list.borrow().moved).elapsed() < CALM {
+            return;
+        }
+        // A link in its place could lead to what has no mark.
+        if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+            (opener.0)(path);
+        } else {
+            state.stage = Stage::Stopped("The file is not there any more".into(), None);
+        }
+    }
+
     /// The list, newest first.
     pub fn rows(&self) -> Vec<Row> {
-        self.list.borrow().items.iter().rev().map(|i| row(&i.lock())).collect()
+        self.list.borrow().items.iter().rev().map(|i| row(&i.lock(), self.opener.is_some())).collect()
     }
 
     /// Shows the folder in the file manager of the system.
     pub fn open_folder(&self) {
         let Some(dir) = self.dir.as_ref().and_then(|d| d.canonicalize().ok()).filter(|d| d.is_dir()) else { return };
-        let tool = if cfg!(target_os = "macos") { "/usr/bin/open" } else { "xdg-open" };
-        // Somebody has to wait for it, or it stays as a zombie.
-        let _ = std::thread::Builder::new().name("folder".into()).spawn(move || {
-            let _ = std::process::Command::new(tool).arg(dir).status();
-        });
+        open(dir);
     }
 }
 
@@ -384,7 +548,7 @@ fn name_of(to: &Navigation) -> String {
     named.map_or_else(|| lean_net::suggested_file_name(None, &to.url, ""), lean_net::safe_file_name)
 }
 
-fn row(state: &State) -> Row {
+fn row(state: &State, opens: bool) -> Row {
     let (text, part, acts) = match &state.stage {
         Stage::Waiting(_) => ("A page wants to save this".to_owned(), None, vec![Act::Save, Act::Remove]),
         Stage::Running(DownloadProgress { received, total: Some(total) }) => {
@@ -397,7 +561,8 @@ fn row(state: &State) -> Row {
             (why.clone(), None, if again { vec![Act::Resume, Act::Remove] } else { vec![Act::Remove] })
         }
         Stage::Failed(why) => (why.clone(), None, vec![Act::Remove]),
-        Stage::Done => ("Saved".to_owned(), None, vec![Act::Remove]),
+        Stage::Done(_) if opens => ("Saved".to_owned(), None, vec![Act::Open, Act::Remove]),
+        Stage::Done(_) => ("Saved".to_owned(), None, vec![Act::Remove]),
     };
     Row { name: state.name.clone(), state: text, part, acts }
 }

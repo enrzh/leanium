@@ -1,0 +1,235 @@
+//! Bookmarks in the window: the star beside the address, the bar below it, which is off until the
+//! user wants it, and what the list in `about:bookmarks` lets him do. The menus are in
+//! `menu/marks.rs`. All windows show the same, also private ones; see `Shared::home`.
+
+use std::time::Instant;
+
+use lean_paint::Rect;
+use lean_shell::session::Navigation;
+use lean_style::Url;
+
+use super::menu::brief;
+use super::{Browser, Kind};
+use crate::bookmarks::{Bookmark, Stand};
+use crate::settings::{EDIT_BOOKMARK, FORM};
+use crate::ui::{self, Marked, Zone};
+use crate::urlbar::encode_query;
+
+/// Most entries of the bar, whatever room there is.
+const MOST: usize = 100;
+/// The most width of one (CSS px), and of the button for the rest.
+const WIDEST: f32 = 160.0;
+const MORE: f32 = 28.0;
+
+/// What an entry of the bar leads to.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Leads {
+    Page(String),
+    Folder(String),
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    /// The bar is there.
+    pub(super) on: bool,
+    /// The bookmarks and the width that it was made for.
+    made: Option<(u64, f32)>,
+    /// What is in it, and what each leads to; the button for the rest comes last.
+    pub(super) shown: Vec<Marked>,
+    pub(super) leads: Vec<Leads>,
+}
+
+/// What a bookmark is called.
+pub(super) fn name_of(b: &Bookmark) -> String {
+    let name = brief(&b.title);
+    if name.is_empty() { brief(b.url.split_once("://").map_or(&b.url, |(_, rest)| rest)) } else { name }
+}
+
+impl Browser {
+    /// Where the page begins, below the bars (CSS px).
+    pub fn top(&self) -> f32 {
+        ui::HEIGHT + if self.marks.on { ui::MARKS } else { 0.0 }
+    }
+
+    /// Follows what this window or another one has changed.
+    pub(super) fn tend_marks(&mut self, now: Instant) {
+        let (on, revision) = {
+            let store = self.home_store();
+            (store.settings.bookmark_bar, store.bookmarks.revision())
+        };
+        let width = self.size.0 as f32 / self.scale;
+        if self.marks.on != on {
+            self.marks = State { on, ..State::default() };
+            self.set_size(self.size, self.scale);
+            self.lay_out_again(now);
+        }
+        if self.marks.made == Some((revision, width)) {
+            return;
+        }
+        (self.marks.shown, self.marks.leads) = if on { self.stand_in_row(width) } else { Default::default() };
+        self.marks.made = Some((revision, width));
+        self.toolbar_dirty = true;
+    }
+
+    /// What there is room for in the bar.
+    fn stand_in_row(&self, width: f32) -> (Vec<Marked>, Vec<Leads>) {
+        let (mut shown, mut leads, mut x) = (Vec::new(), Vec::new(), 8.0);
+        let store = self.home_store();
+        let all = store.bookmarks.bar();
+        for stand in &all {
+            let (label, to) = match stand {
+                Stand::Page(b) => (name_of(b), Leads::Page(b.url.clone())),
+                Stand::Folder(name) => (format!("{} \u{25be}", brief(name)), Leads::Folder((*name).to_owned())),
+            };
+            let wide = (self.toolbar.width_of(&label) + 16.0).min(WIDEST);
+            let rest = if shown.len() + 1 < all.len() { MORE } else { 0.0 };
+            if x + wide + rest > width - 8.0 || shown.len() >= MOST {
+                break;
+            }
+            shown.push(Marked { label, area: Rect::new(x, ui::HEIGHT + 2.0, wide, ui::MARKS - 5.0), zone: Zone::Mark(shown.len()) });
+            leads.push(to);
+            x += wide + 2.0;
+        }
+        if shown.len() < all.len() {
+            let area = Rect::new((width - 8.0 - MORE).max(0.0), ui::HEIGHT + 2.0, MORE, ui::MARKS - 5.0);
+            shown.push(Marked { label: "\u{bb}".into(), area, zone: Zone::MoreMarks });
+        }
+        (shown, leads)
+    }
+
+    /// What of the bar is at a point.
+    pub(super) fn mark_at(&self, x: f32, y: f32) -> Option<Zone> {
+        let hit = |m: &&Marked| (m.area.x..m.area.right()).contains(&x) && (m.area.y..m.area.bottom()).contains(&y);
+        self.marks.shown.iter().find(hit).map(|m| m.zone)
+    }
+
+    /// The one under the pointer.
+    pub(super) fn hovered_mark(&self) -> Option<usize> {
+        match self.mark_at(self.pointer.0, self.pointer.1)? {
+            Zone::Mark(i) => Some(i),
+            _ => None,
+        }
+    }
+
+    /// Whether a point is in the bar.
+    pub(super) fn in_marks(&self, y: f32) -> bool {
+        self.marks.on && self.fullscreen().is_none() && (ui::HEIGHT..self.top()).contains(&y)
+    }
+
+    /// The pages of the bar are opened here, or behind this one; folders have a menu.
+    pub(super) fn press_mark(&mut self, index: usize, behind: bool, now: Instant) {
+        match self.marks.leads.get(index).cloned() {
+            Some(Leads::Page(url)) if behind => self.open_tab(&url, true, now),
+            Some(Leads::Page(url)) => self.navigate(&url, now),
+            Some(Leads::Folder(name)) => {
+                let x = self.marks.shown.get(index).map_or(0.0, |m| m.area.x);
+                self.open_folder_menu(&name, x);
+            }
+            None => {}
+        }
+    }
+
+    // ----- the star -----
+
+    /// The page in front, if it can be a bookmark and there is a star for it.
+    fn starred(&self) -> Option<&str> {
+        let free = !self.focused && self.find.is_none() && self.bar_question().is_none();
+        let url = self.shown().filter(|s| free && !s.info.failed)?.info.url.as_str();
+        ["http://", "https://"].iter().any(|s| url.starts_with(s)).then_some(url)
+    }
+
+    /// Whether the page in front is a bookmark, if it can be one.
+    pub(super) fn star(&self) -> Option<bool> {
+        self.starred().map(|url| self.home_store().bookmarks.contains(url))
+    }
+
+    /// How much of the address field the star takes.
+    pub(super) fn star_room(&self) -> f32 {
+        let width = self.size.0 as f32 / self.scale - if self.downloads.is_empty() { 0.0 } else { ui::BUTTON };
+        if self.starred().is_some() { ui::star_room(width) } else { 0.0 }
+    }
+
+    /// A page that is no bookmark becomes one. For one that is there is a menu.
+    pub(super) fn press_star(&mut self) {
+        let Some(url) = self.starred().map(str::to_owned) else { return };
+        if self.star() == Some(true) {
+            self.open_star_menu(url);
+        } else {
+            self.bookmark_page();
+        }
+    }
+
+    // ----- changes -----
+
+    /// Shows the bar in all windows, or no more.
+    pub(super) fn show_marks(&mut self, on: bool) {
+        let kept = {
+            let mut store = self.home_store();
+            store.settings.bookmark_bar = on;
+            store.keep_settings(self.home_profile())
+        };
+        if !kept {
+            self.tell("Set until this window closes".into());
+        }
+        (self.waker)();
+    }
+
+    pub(super) fn drop_mark(&mut self, url: &str) {
+        let kept = {
+            let mut store = self.home_store();
+            store.bookmarks.remove(url).then(|| store.keep_bookmarks(self.home_profile()))
+        };
+        if let Some(kept) = kept {
+            self.tell(if kept { "Bookmark removed" } else { "Bookmark removed (until this window closes)" }.into());
+            (self.waker)();
+        }
+    }
+
+    /// Shows the page where the user changes a bookmark.
+    pub(super) fn edit_mark(&mut self, url: &str, now: Instant) {
+        self.open_tab(&format!("{EDIT_BOOKMARK}{}", encode_query(url)), false, now);
+    }
+
+    /// Takes the links and the form of `about:bookmarks`, as `from_settings` does. Returns
+    /// whether it was that.
+    pub(super) fn from_marks(&mut self, index: usize, from_loading: bool, to: &Navigation, now: Instant) -> bool {
+        if from_loading || to.touched.is_none() || !to.url.starts_with(FORM) {
+            return false;
+        }
+        let ours = self.tabs.get(index).is_some_and(|t| {
+            let shown = t.shown.as_ref().is_some_and(|s| s.info.url == "about:bookmarks" || s.info.url.starts_with(EDIT_BOOKMARK));
+            shown && t.history.current().is_some_and(|e| e.initiator.is_none())
+        });
+        let Some(url) = Url::parse(&to.url).ok().filter(|_| ours) else { return false };
+        let pairs: Vec<(String, String)> = url.query_pairs().take(8).map(|(k, v)| (k.into_owned(), v.trim().to_owned())).collect();
+        let of = |key: &str| pairs.iter().find(|p| p.0 == key).map(|p| p.1.as_str());
+        if let Some(on) = of("bookmark-bar") {
+            self.show_marks(on == "on");
+            self.reload_tab(index, false, now);
+        } else if let Some(url) = of("remove-bookmark") {
+            self.drop_mark(url);
+            self.reload_tab(index, false, now);
+        } else if let Some(url) = of("edit-bookmark") {
+            self.load(index, Navigation::to(format!("{EDIT_BOOKMARK}{}", encode_query(url))), Kind::New, now);
+        } else if let Some(was) = of("change-bookmark") {
+            let new = |key| of(key).unwrap_or("");
+            let kept = {
+                let mut store = self.home_store();
+                let done = store.bookmarks.change(was, new("url"), new("title"), new("folder"));
+                done.then(|| store.keep_bookmarks(self.home_profile()))
+            };
+            match kept {
+                Some(kept) => {
+                    self.tell(if kept { "Bookmark saved" } else { "Bookmark changed until this window closes" }.into());
+                    (self.waker)();
+                    self.load(index, Navigation::to("about:bookmarks"), Kind::Replace, now);
+                }
+                // What was typed stays there.
+                None => self.tell("That is no web address, or another bookmark has it".into()),
+            }
+        } else {
+            self.load(index, Navigation::to("about:bookmarks"), Kind::Replace, now);
+        }
+        true
+    }
+}

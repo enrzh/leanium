@@ -1,11 +1,13 @@
 //! The user's bookmarks: the list, what matches typed text, and the page that
 //! shows them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use lean_style::Url;
 
 use crate::pages::{data_url, escape, STYLE};
+use crate::settings::FORM;
+use crate::urlbar::encode_query;
 use crate::visits::Match;
 
 const MOST: usize = 10_000;
@@ -29,6 +31,24 @@ pub(crate) struct Bookmarks {
     list: Vec<Bookmark>,
     urls: HashSet<String>,
     bytes: usize,
+    /// Goes up with each change.
+    revision: u64,
+}
+
+/// What stands in the bookmark bar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Stand<'a> {
+    Page(&'a Bookmark),
+    Folder(&'a str),
+}
+
+/// What other browsers call their bar when they export it: what is in it stands in ours.
+const BARS: [&str; 6] = ["Bookmarks bar", "Bookmarks Bar", "Bookmarks Toolbar", "Favorites bar", "Favorites Bar", "Lesezeichenleiste"];
+
+/// The name of a folder in the bar; empty for the bar itself.
+fn in_bar(folder: &str) -> &str {
+    let rest = |bar: &&str| folder.strip_prefix(*bar).and_then(|r| if r.is_empty() { Some(r) } else { r.strip_prefix(" / ") });
+    BARS.iter().find_map(rest).unwrap_or(folder)
 }
 
 /// The address as it is kept, if it is one that may be bookmarked.
@@ -83,6 +103,7 @@ impl Bookmarks {
             return false;
         }
         self.bytes += size;
+        self.revision += 1;
         self.list.push(Bookmark { url, title, folder });
         true
     }
@@ -92,9 +113,57 @@ impl Bookmarks {
         if !self.urls.remove(&url) {
             return false;
         }
+        self.revision += 1;
         self.list.retain(|b| b.url != url);
         self.bytes = self.list.iter().map(|b| b.url.len() + b.title.len() + b.folder.len()).sum();
         true
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn get(&self, url: &str) -> Option<&Bookmark> {
+        let url = address(url).filter(|u| self.urls.contains(u))?;
+        self.list.iter().find(|b| b.url == url)
+    }
+
+    /// Changes the one with the address `was`, which stays at its place. False if there is none,
+    /// the new address is none or that of another one, or there is no room.
+    pub fn change(&mut self, was: &str, url: &str, title: &str, folder: &str) -> bool {
+        let (Some(was), Some(url)) = (address(was), address(url)) else { return false };
+        if url != was && self.urls.contains(&url) {
+            return false;
+        }
+        let (title, folder) = (line(title), line(folder));
+        let Some(b) = self.list.iter_mut().find(|b| b.url == was) else { return false };
+        let size = |b: &Bookmark| b.url.len() + b.title.len() + b.folder.len();
+        let new = Bookmark { url, title, folder };
+        let bytes = self.bytes.saturating_sub(size(b)).saturating_add(size(&new));
+        if bytes > MAX_ALL {
+            return false;
+        }
+        self.urls.remove(&was);
+        self.urls.insert(new.url.clone());
+        *b = new;
+        (self.bytes, self.revision) = (bytes, self.revision + 1);
+        true
+    }
+
+    /// What stands in the bar: the pages in no folder, and each folder where its first page is.
+    pub fn bar(&self) -> Vec<Stand<'_>> {
+        let mut seen = HashSet::new();
+        let all = self.list.iter();
+        all.filter_map(|b| match in_bar(&b.folder) {
+            "" => Some(Stand::Page(b)),
+            folder => seen.insert(folder).then_some(Stand::Folder(folder)),
+        })
+        .collect()
+    }
+
+    /// The pages in a folder of the bar.
+    pub fn in_folder<'a>(&'a self, folder: &'a str) -> impl Iterator<Item = &'a Bookmark> + 'a {
+        self.list.iter().filter(move |b| in_bar(&b.folder) == folder)
     }
 
     /// Up to `most` pages that have every word of
@@ -131,8 +200,8 @@ impl Bookmarks {
         all
     }
 
-    /// The contents of `about:bookmarks`.
-    pub fn page(&self) -> String {
+    /// The contents of `about:bookmarks`. `bar` is whether there is a bookmark bar.
+    pub fn page(&self, bar: bool) -> String {
         let mut html = format!("<!doctype html><meta charset=utf-8><title>Bookmarks</title>{STYLE}<main><h1>Bookmarks</h1>");
         if self.list.is_empty() {
             html.push_str(
@@ -140,21 +209,53 @@ impl Bookmarks {
                  <code>about:bookmarks?import=/path/to/bookmarks.html</code> in the address bar.</p>",
             );
         }
-        let mut folder = "";
+        let (switch, says) = if bar { ("off", "Hide the bookmark bar") } else { ("on", "Show the bookmark bar") };
+        html.push_str(&format!("<p><a href=\"{FORM}?bookmark-bar={switch}\">{says}</a></p>"));
+        // Each folder once, where its first page is.
+        let mut places: HashMap<&str, usize> = HashMap::from([("", 0)]);
+        let mut folders: Vec<(&str, Vec<&Bookmark>)> = vec![("", Vec::new())];
         for b in &self.list {
-            if b.folder != folder {
-                folder = &b.folder;
+            let at = *places.entry(&b.folder).or_insert(folders.len());
+            if at == folders.len() {
+                folders.push((&b.folder, Vec::new()));
+            }
+            folders[at].1.push(b);
+        }
+        let mut last = "";
+        for (folder, b) in folders.iter().flat_map(|(folder, all)| all.iter().map(move |b| (*folder, *b))) {
+            if folder != last {
+                last = folder;
                 html.push_str(&format!("<h2>{}</h2>", escape(folder)));
             }
             let title = if b.title.is_empty() { &b.url } else { &b.title };
             html.push_str(&format!(
-                "<p><a href=\"{}\">{}</a><br><small>{}</small></p>",
+                "<p><a href=\"{0}\">{1}</a><br><small>{0} \
+                 <a aria-label=\"Edit {1}\" href=\"{FORM}?edit-bookmark={2}\">Edit</a> \
+                 <a aria-label=\"Remove {1}\" href=\"{FORM}?remove-bookmark={2}\">Remove</a></small></p>",
                 escape(&b.url),
                 escape(title),
-                escape(&b.url)
+                encode_query(&b.url)
             ));
         }
         data_url(&html)
+    }
+
+    /// The page where the user changes one of them.
+    pub fn edit_page(&self, url: &str) -> Option<String> {
+        let b = self.get(url)?;
+        let field = |label: &str, name: &str, value: &str| {
+            format!("<p><label><b>{label}</b><br><input name={name} value=\"{}\" size=48></label></p>", escape(value))
+        };
+        Some(data_url(&format!(
+            "<!doctype html><meta charset=utf-8><title>Edit bookmark</title>{STYLE}<main><h1>Edit bookmark</h1>\
+             <form method=get action=\"{FORM}\"><input type=hidden name=change-bookmark value=\"{}\">{}{}{}\
+             <p><small>Without a folder it stands in the bookmark bar itself.</small></p><p><button>Save</button></p></form>\
+             <p><a href=\"{FORM}?bookmarks=list\">Back to the list</a></p></main>",
+            escape(&b.url),
+            field("Name", "title", &b.title),
+            field("Address", "url", &b.url),
+            field("Folder", "folder", &b.folder),
+        )))
     }
 }
 
@@ -188,10 +289,44 @@ mod tests {
     }
 
     #[test]
+    fn one_can_be_changed_and_stays_at_its_place() {
+        let mut all = Bookmarks::default();
+        for (url, folder) in [("https://a.test/", ""), ("https://b.test/", "Work"), ("https://c.test/", "")] {
+            assert!(all.add(url, "x", folder));
+        }
+        let before = all.revision();
+        assert!(all.change("https://b.test/", "https://d.test", "New", "Home") && all.revision() > before);
+        assert_eq!(all.list[1], Bookmark { url: "https://d.test/".into(), title: "New".into(), folder: "Home".into() });
+        assert!(all.contains("https://d.test/") && !all.contains("https://b.test/"));
+        for (was, url) in [("https://b.test/", "https://e.test/"), ("https://d.test/", "https://a.test/"), ("https://d.test/", "javascript:1")] {
+            assert!(!all.change(was, url, "", ""), "{was} {url}");
+        }
+        let bytes = all.list.iter().map(|b| b.url.len() + b.title.len() + b.folder.len()).sum::<usize>();
+        assert_eq!(all.bytes, bytes);
+    }
+
+    #[test]
+    fn the_bar_has_pages_and_folders() {
+        let mut all = Bookmarks::default();
+        for (url, folder) in [("https://a.test/", "Bookmarks bar"), ("https://b.test/", "Bookmarks bar / Work"), ("https://c.test/", ""), ("https://d.test/", "Work"), ("https://e.test/", "Bookmarks barn")] {
+            assert!(all.add(url, "", folder));
+        }
+        let names: Vec<&str> = all.bar().iter().map(|s| match s { Stand::Page(b) => &*b.url, Stand::Folder(f) => f }).collect();
+        assert_eq!(names, ["https://a.test/", "Work", "https://c.test/", "Bookmarks barn"]);
+        assert_eq!(all.in_folder("Work").map(|b| &*b.url).collect::<Vec<_>>(), ["https://b.test/", "https://d.test/"]);
+        // In the list each folder is there once.
+        all.add("https://f.test/", "", "Work");
+        let page = crate::pages::percent_decode(&all.page(true));
+        assert_eq!(page.matches("<h2>Work</h2>").count(), 1);
+        assert!(page.contains("Hide the bookmark bar"));
+        assert!(all.edit_page("https://a.test/").is_some() && all.edit_page("https://x.test/").is_none());
+    }
+
+    #[test]
     fn a_title_cannot_inject_markup() {
         let mut all = Bookmarks::default();
         all.add("https://a.test/?\"<x>", "<script>x</script>", "<img>");
-        let page = crate::pages::percent_decode(&all.page());
+        let page = crate::pages::percent_decode(&all.page(false));
         assert!(!page.contains("<script>") && !page.contains("<img>") && !page.contains("<x>"));
     }
 }

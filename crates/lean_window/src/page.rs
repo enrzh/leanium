@@ -41,8 +41,9 @@ use lean_shell::blocker::Tally;
 use lean_shell::dialogs::{Answer, Dialogs, Question};
 use lean_shell::download::Offer;
 use lean_shell::security::{Permission, PermissionAsk};
-use lean_shell::{relieve, TabStorage, Viewport};
+use lean_shell::{relieve, PageError, TabStorage, Viewport};
 
+use crate::browser::Network;
 use crate::fixed;
 use crate::pages;
 use crate::moving;
@@ -50,6 +51,7 @@ use crate::settings::Store;
 use crate::scene::{row_area, Band, Geometry, MovingLayer, Scene};
 use crate::threads::{Fonts, Threads};
 use crate::tiles::{Tile, TileKey, TILE};
+use crate::trouble::{self, Failed, Trouble};
 
 mod ahead;
 mod flows;
@@ -119,6 +121,8 @@ pub struct Shared {
     pub reduces_motion: AtomicBool,
     /// The system is in dark mode at the moment.
     pub dark: AtomicBool,
+    /// Tells whether this machine is in a network.
+    pub network: Option<Network>,
     /// There is a way to show notifications.
     pub notifies: bool,
     /// Pages of `http` and `https` get a process of their own, see `remote`.
@@ -194,6 +198,8 @@ pub enum PageEvent {
     Loaded,
     /// Before [`Loaded`](Self::Loaded): where the blocker counts what it refuses on the page.
     Tally(Arc<Tally>),
+    /// The same: it is the page that explains why nothing came.
+    Trouble(Box<Trouble>),
     /// A layout is ready to be painted.
     Layout(Box<LayoutInfo>),
     /// Caret, selection or focus ring moved.
@@ -289,6 +295,7 @@ pub struct PageHandle {
     mailbox: Arc<Mailbox>,
     cancel: Cancel,
     dialogs: Dialogs,
+    address: Address,
 }
 
 impl Drop for PageHandle {
@@ -320,7 +327,8 @@ impl PageHandle {
         let id = next_id();
         let mailbox = Arc::new(Mailbox::default());
         let cancel = Cancel::default();
-        let post = Post { id, inbox: inbox.clone(), waker: waker.clone() };
+        let address: Address = Arc::new(Mutex::new(inbox.clone()));
+        let post = Post { id, inbox: address.clone(), waker: waker.clone() };
         let (sh, mb, stop) = (shared.clone(), mailbox.clone(), cancel.clone());
         let failed = post.clone();
         let ask = post.clone();
@@ -337,7 +345,23 @@ impl PageHandle {
             // Out of threads: nothing will arrive. Report an empty page.
             failed.send(PageEvent::Loaded);
         }
-        PageHandle { id, mailbox, cancel, dialogs }
+        PageHandle { id, mailbox, cancel, dialogs, address }
+    }
+
+    /// Has all events of the page come to this inbox from now on, also those that wait in the
+    /// last one.
+    pub fn send_to(&self, inbox: &Inbox) {
+        let mut address = self.address.lock().unwrap_or_else(|e| e.into_inner());
+        if Arc::ptr_eq(&address, inbox) {
+            return;
+        }
+        let mut left = address.lock().unwrap_or_else(|e| e.into_inner());
+        type Events = VecDeque<(PageId, PageEvent)>;
+        let (mut own, others): (Events, Events) = std::mem::take(&mut *left).into_iter().partition(|e| e.0 == self.id);
+        *left = others;
+        drop(left);
+        inbox.lock().unwrap_or_else(|e| e.into_inner()).append(&mut own);
+        *address = inbox.clone();
     }
 
     fn request(&self, request: Request) -> u64 {
@@ -482,10 +506,13 @@ pub(crate) fn only_last_navigations(events: &mut VecDeque<(PageId, PageEvent)>) 
     *events = kept;
 }
 
+/// Where the events of a page go: another window may have its tab by then.
+type Address = Arc<Mutex<Inbox>>;
+
 #[derive(Clone)]
 struct Post {
     id: PageId,
-    inbox: Inbox,
+    inbox: Address,
     waker: Waker,
 }
 
@@ -495,17 +522,29 @@ const CROWD: usize = 64;
 impl Post {
     /// Whether the window has not come to look at a lot of this page.
     fn is_crowded(&self) -> bool {
-        let inbox = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
+        let inbox = self.inbox.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let inbox = inbox.lock().unwrap_or_else(|e| e.into_inner());
         inbox.iter().filter(|e| e.0 == self.id).count() >= CROWD
     }
 
     fn send(&self, event: PageEvent) {
-        self.inbox
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_back((self.id, event));
+        {
+            // It is held until the event is there, or that would be left behind.
+            let inbox = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
+            inbox.lock().unwrap_or_else(|e| e.into_inner()).push_back((self.id, event));
+        }
         (self.waker)();
     }
+}
+
+/// The page that explains why nothing came. The window hears of it first.
+fn explained(shared: &Shared, to: &Navigation, message: &str, post: &Post) -> Navigation {
+    let strict = trouble::plain(&to.url).is_some_and(|url| shared.client.profile().hsts_upgrade(&url).is_some());
+    let online = shared.network.as_ref().is_none_or(|n| (n.is_there)());
+    let failed = Failed { url: &to.url, message, guessed: to.guessed, posted: to.post.is_some(), online, strict };
+    let (page, trouble) = trouble::explain(&failed);
+    post.send(PageEvent::Trouble(Box::new(trouble)));
+    Navigation::to(page)
 }
 
 /// Fetches a document, or makes the page that explains why it did not arrive.
@@ -530,7 +569,11 @@ fn fetch(shared: &Shared, to: &Navigation, storage: TabStorage, viewport: Viewpo
             None
         }
         Err(e) => {
-            let page = Navigation::to(pages::error(&to.url, &e.to_string()));
+            let message = match e {
+                PageError::InvalidUrl(why) => format!("invalid URL: {why}"),
+                PageError::Fetch { message, .. } | PageError::Unsaved { message, .. } => message,
+            };
+            let page = explained(shared, to, &message, post);
             Arrived::fetch(&shared.client, &page, options).ok().map(|p| (p, true))
         }
     }
@@ -569,7 +612,7 @@ fn run(
             Err(why) => {
                 // Never in this process instead. The page that says so is the
                 // browser's own.
-                let error = Navigation::to(pages::error(&to.url, &why));
+                let error = explained(shared, to, &why, &post);
                 let Some((page, _)) = fetch(shared, &error, storage, viewport, dialogs, &post) else { return };
                 (arrived, failed) = (page, true);
             }
@@ -1516,7 +1559,7 @@ mod tests {
     #[test]
     fn a_page_waits_for_the_window() {
         let (inbox, waker): (Inbox, Waker) = (Inbox::default(), Arc::new(|| {}));
-        let [one, other] = [1, 2].map(|id| Post { id, inbox: inbox.clone(), waker: waker.clone() });
+        let [one, other] = [1, 2].map(|id| Post { id, inbox: Arc::new(Mutex::new(inbox.clone())), waker: waker.clone() });
         for _ in 0..CROWD {
             assert!(!one.is_crowded());
             one.send(PageEvent::Loaded);
@@ -1524,6 +1567,22 @@ mod tests {
         assert!(one.is_crowded() && !other.is_crowded());
         inbox.lock().unwrap().clear();
         assert!(!one.is_crowded());
+    }
+
+    #[test]
+    fn the_events_of_a_page_go_with_its_tab() {
+        let (old, new, waker): (Inbox, Inbox, Waker) = (Inbox::default(), Inbox::default(), Arc::new(|| {}));
+        let address: Address = Arc::new(Mutex::new(old.clone()));
+        let post = Post { id: 1, inbox: address.clone(), waker: waker.clone() };
+        let other = Post { id: 2, inbox: Arc::new(Mutex::new(old.clone())), waker };
+        let page = PageHandle { id: 1, mailbox: Arc::default(), cancel: Cancel::default(), dialogs: Dialogs::new(|_| {}), address };
+        post.send(PageEvent::Loaded);
+        other.send(PageEvent::Loaded);
+        page.send_to(&new);
+        page.send_to(&new);
+        post.send(PageEvent::Loaded);
+        let ids = |inbox: &Inbox| inbox.lock().unwrap().iter().map(|e| e.0).collect::<Vec<_>>();
+        assert_eq!((ids(&old), ids(&new)), (vec![2], vec![1, 1]));
     }
 
     #[test]

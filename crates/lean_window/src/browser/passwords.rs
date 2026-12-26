@@ -339,7 +339,7 @@ impl Browser {
         let f = s.live.new_password.as_ref().map(|n| &n.field).or(s.live.login.as_ref())?;
         let r = self.on_screen(f.rect, f.fixed);
         let (w, h) = (self.size.0 as f32 / self.scale, self.size.1 as f32 / self.scale);
-        let seen = r.width >= LEAST.0 && r.height >= LEAST.1 && r.x < w && r.x + r.width > 0.0 && r.y < h && r.y + r.height > ui::HEIGHT;
+        let seen = r.width >= LEAST.0 && r.height >= LEAST.1 && r.x < w && r.x + r.width > 0.0 && r.y < h && r.y + r.height > self.top();
         (seen && self.passwords.done != Some((s.page.id, f.number))).then_some((s.page.id, f.number, f.origin.as_str(), r, f.led))
     }
 
@@ -348,8 +348,8 @@ impl Browser {
         let (w, h) = (self.size.0 as f32 / self.scale, self.size.1 as f32 / self.scale);
         let (width, height) = (field.width.clamp(WIDTH.0, WIDTH.1).min(w), (rows + 1) as f32 * ui::ROW);
         let below = field.y + field.height;
-        let top = if below + height <= h || field.y - height < ui::HEIGHT { below.min(h - height) } else { field.y - height };
-        Rect::new(field.x.min(w - width).max(0.0), top.max(ui::HEIGHT), width, height)
+        let top = if below + height <= h || field.y - height < self.top() { below.min(h - height) } else { field.y - height };
+        Rect::new(field.x.min(w - width).max(0.0), top.max(self.top()), width, height)
     }
 
     fn tend_offer(&mut self, now: Instant) {
@@ -418,7 +418,7 @@ impl Browser {
     fn offer_row(&self) -> Option<Option<usize>> {
         let o = self.passwords.offer.as_ref()?;
         let (x, y) = (self.pointer.0 - o.place.x, self.pointer.1 - o.place.y);
-        let inside = x >= 0.0 && y >= 0.0 && x < o.place.width && y < o.place.height && self.pointer.1 >= ui::HEIGHT;
+        let inside = x >= 0.0 && y >= 0.0 && x < o.place.width && y < o.place.height && self.pointer.1 >= self.top();
         let row = (y.max(0.0) / ui::ROW) as usize;
         // The first line only says what this is.
         inside.then(|| row.checked_sub(1).filter(|r| *r < o.seen()).map(|r| r + o.top))

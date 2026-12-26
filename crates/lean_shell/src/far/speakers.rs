@@ -122,7 +122,8 @@ impl Speakers {
             let (to, from) = mpsc::channel();
             let (waiting, share, heard) = (self.waiting.clone(), self.share.clone(), self.heard.clone());
             let thread = std::thread::Builder::new().name("page-sound".into()).stack_size(256 << 10);
-            thread.spawn(move || play(&from, &waiting, &share, &heard, &tell)).map_err(|e| e.to_string())?;
+            // What it plays is that of the page.
+            thread.spawn(lean_sys::same_job(move || play(&from, &waiting, &share, &heard, &tell))).map_err(|e| e.to_string())?;
             self.to = Some(to);
         }
         let more = weight(&act);

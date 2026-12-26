@@ -24,6 +24,7 @@
 //! - [`shader`] translates the shaders of WebGL for it, on all systems. It has no `unsafe`, but `metal` relies on it.
 //! - [`Trouble`] remembers that work on the graphics processor has failed.
 //! - [`reduces_motion`] asks whether the user wants less motion.
+//! - [`has_network`] and [`NetworkWatch`] (macOS) tell of the network of this machine.
 //! - [`tell_crashes`] sends a [`Crash`] through a pipe before a signal ends the
 //!   process, with the [`Job`] of the thread.
 //! - [`send_with_handles`] and [`receive_with_handles`] pass open files to
@@ -64,6 +65,7 @@ pub mod metal;
 #[cfg(target_os = "macos")]
 mod mac_app;
 mod motion;
+mod network;
 mod opener;
 mod pages;
 pub mod papers;
@@ -73,12 +75,15 @@ mod pressure;
 pub mod probe;
 pub mod shader;
 mod sheet;
+pub mod sound;
 mod spelling;
 #[cfg(target_os = "macos")]
 mod surface;
 mod thread_clock;
 mod place;
 mod power;
+#[cfg(target_os = "macos")]
+mod print;
 #[cfg(target_os = "macos")]
 mod title_row;
 mod trouble;
@@ -103,6 +108,7 @@ pub use languages::languages;
 #[cfg(target_os = "macos")]
 pub use mac_app::{add_menus, ask_before_quitting, has_url_to_open, take_app_events, watch_app, AppEvent};
 pub use motion::reduces_motion;
+pub use network::{has_network, NetworkWatch};
 pub use opener::{open_outside, outside_scheme, program_for, MAX_OUTSIDE};
 pub use pasteboard::{copy_html, copy_png, copy_secret, pasted_html};
 pub use pages::{page_size, PageString, PageVec, HEAP_LIMIT};
@@ -117,6 +123,8 @@ pub use thread_clock::ThreadClock;
 pub use title_row::{click_count, double_click_action, keep_no_state, RowAction, TitleButtons};
 pub use place::{locate, Place};
 pub use power::keep_screen_on;
+#[cfg(target_os = "macos")]
+pub use print::{print_sheets, DrawSheet};
 pub use trouble::Trouble;
 pub use watch::PressureWatch;
 pub use who::authenticate;
