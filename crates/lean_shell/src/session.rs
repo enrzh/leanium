@@ -623,6 +623,7 @@ impl Arrived {
         }
         let load = &options.load;
         let failed = |message| PageError::Fetch { url: url.to_string(), message };
+        crate::service::prepare(load.scripts.jitless);
         let ahead = Ahead::default();
         let began = Instant::now();
         let ask = Ask {
@@ -636,6 +637,7 @@ impl Arrived {
             max_bytes: load.max_document_bytes,
             cache_mode: load.cache_mode,
             ahead: ahead.clone(),
+            served: load.scripts.enabled,
         };
         let (head, mut incoming) = Incoming::open(client, ask).map_err(failed)?;
         if head.is_file {
@@ -667,6 +669,9 @@ impl Arrived {
         security.note_navigation(began, response.status);
         let referrer = ahead.referrer();
         security.set_ahead(ahead);
+        if load.scripts.enabled {
+            crate::service::welcome(client, &security, load.cache_mode == CacheMode::Reload);
+        }
         // The user wants to go there, or it is a page of the same origin. Never in
         // a frame, where the page around it could watch.
         let clicked = to.touched.is_some_and(|at| began.saturating_duration_since(at) < crate::frames::ACTIVATION);

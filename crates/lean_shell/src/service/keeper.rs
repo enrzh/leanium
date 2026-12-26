@@ -1,0 +1,564 @@
+//! A service worker that runs: a thread that hears what it reports, gives it
+//! scripts and answers, and ends it when it has nothing to do or does not come
+//! to rest.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::time::{Duration, Instant};
+
+use lean_js::{
+    BroadcastGroup, FetchOptions, FetchRequest, FetchResponse, JsConfig, JsLimits, JsMode, LogLevel, ServiceNote, ServiceReport,
+    ServiceStart, ServiceWorker, WorkerScriptKind, WorkerSource,
+};
+use lean_net::{CancelHandle, Client};
+use lean_style::Url;
+
+use super::shelf::{Scripts, Veil};
+use super::{lock, Hub, Place, Version, IDLE, JITLESS};
+use crate::security::{stream_subresource, Carriage, Destination, PageSecurity, Part, SubresourceRequest, Tainting};
+
+const HEAP: usize = 128 << 20;
+/// Script that does not come to rest for so long is stopped.
+const MAX_BUSY: Duration = Duration::from_secs(10);
+/// How long the script may take to run at first, with all that it imports.
+pub(super) const MAX_START: Duration = Duration::from_secs(60);
+/// What `waitUntil` may be given.
+pub(super) const MAX_EVENT: Duration = Duration::from_secs(300);
+/// Requests of its own at a time, and those that wait.
+const MAX_FETCHES: usize = 16;
+const MAX_WAITING: usize = 1000;
+/// Events that have not ended.
+const MAX_EVENTS: usize = 1000;
+const FETCH_TIME: Duration = Duration::from_secs(300);
+/// Bytes of an answer that script has not read.
+const ENOUGH: usize = 1 << 20;
+/// Bytes of one answer, and of those that wait for script to pass them on.
+const MAX_BODY: usize = 512 << 20;
+const MAX_VEIL: usize = 32 << 20;
+/// Pieces of an answer that nobody has taken yet. Script waits for each.
+const MAX_PIECES: usize = 4;
+pub(super) const MAX_SCRIPT: usize = 8 << 20;
+const MAX_SCRIPTS: usize = 200;
+
+/// Something that the worker was told of, until it says that it is done.
+struct Event {
+    began: Instant,
+    /// Someone waits for its answer.
+    read: bool,
+    /// What it was answered with: `None` for nothing.
+    head: Option<Option<Vec<String>>>,
+    pieces: VecDeque<Vec<u8>>,
+    /// The body is complete, or never will be.
+    end: Option<bool>,
+    settled: Option<Result<(), String>>,
+}
+
+#[derive(Default)]
+struct Desk {
+    /// Whether its script has run well, once it has.
+    ran: Option<bool>,
+    hears: bool,
+    over: bool,
+    last: u32,
+    used: Option<Instant>,
+    /// What came before its script had run.
+    held: Vec<ServiceNote>,
+    events: HashMap<u32, Event>,
+    fetches: HashMap<u32, CancelHandle>,
+    queue: VecDeque<(FetchRequest, FetchOptions)>,
+    veils: VecDeque<(u32, Arc<Veil>)>,
+}
+
+impl Desk {
+    fn has_work(&self) -> bool {
+        self.ran.is_none() || self.events.values().any(|e| e.settled.is_none() || e.read)
+    }
+
+    /// Forgets an event that nobody waits for any more.
+    fn tidy(&mut self, id: u32) {
+        if self.events.get(&id).is_some_and(|e| e.settled.is_some() && !e.read) {
+            self.events.remove(&id);
+        }
+    }
+}
+
+pub(super) struct Running {
+    pub version: u32,
+    pub place: Place,
+    worker: ServiceWorker,
+    page: PageSecurity,
+    net: Weak<Client>,
+    scripts: Arc<Scripts>,
+    /// Until it is installed, it may import what it has not imported before.
+    installs: AtomicBool,
+    /// Its script has not run to its end.
+    failed: AtomicBool,
+    began: Instant,
+    desk: Mutex<Desk>,
+    turn: Condvar,
+}
+
+impl Running {
+    #[allow(clippy::too_many_arguments)]
+    pub fn start(
+        hub: &Arc<Hub>,
+        place: &Place,
+        version: &Version,
+        installs: bool,
+        (scripts, about): (Arc<Scripts>, Vec<String>),
+        page: PageSecurity,
+        group: Option<BroadcastGroup>,
+        net: &Arc<Client>,
+    ) -> Result<Arc<Running>, String> {
+        let script = lock(&scripts.0).get(version.url.as_str()).cloned().ok_or("its script is lost")?;
+        let config = JsConfig {
+            mode: if JITLESS.load(Ordering::Relaxed) { JsMode::Jitless } else { JsMode::Jit },
+            max_array_buffers: 2 * HEAP,
+            limits: JsLimits { worker_heap: HEAP, ..JsLimits::default() },
+            ..JsConfig::small()
+        };
+        let source = WorkerSource {
+            url: version.url.to_string(),
+            mime: script.mime,
+            source: script.text,
+            allow_eval: page.allows_eval() && page.allows_wasm(),
+        };
+        let databases = crate::databases::of(net.profile(), &place.origin, &place.site);
+        let start = ServiceStart { config, module: version.module, source, about, databases, group };
+        let running = Arc::new(Running {
+            version: version.id,
+            place: place.clone(),
+            worker: ServiceWorker::start(start)?,
+            page,
+            net: Arc::downgrade(net),
+            scripts,
+            installs: AtomicBool::new(installs),
+            failed: AtomicBool::new(false),
+            began: Instant::now(),
+            desk: Mutex::default(),
+            turn: Condvar::new(),
+        });
+        let (theirs, hub) = (running.clone(), Arc::downgrade(hub));
+        let thread = std::thread::Builder::new().name("service worker keeper".to_owned());
+        thread.spawn(lean_sys::same_job(move || theirs.keep(&hub))).map_err(|e| {
+            running.end();
+            format!("no thread for the worker: {e}")
+        })?;
+        Ok(running)
+    }
+
+    pub fn is_over(&self) -> bool {
+        lock(&self.desk).over
+    }
+
+    pub fn is_idle(&self) -> bool {
+        !lock(&self.desk).has_work()
+    }
+
+    pub fn last_used(&self) -> Instant {
+        lock(&self.desk).used.unwrap_or(self.began)
+    }
+
+    /// Ends it, whatever it does. Never waits.
+    pub fn end(&self) {
+        let desk = &mut *lock(&self.desk);
+        desk.over = true;
+        desk.held.clear();
+        desk.queue.clear();
+        desk.fetches.values().for_each(CancelHandle::cancel);
+        desk.veils.clear();
+        for event in desk.events.values_mut() {
+            event.end.get_or_insert(false);
+            event.settled.get_or_insert_with(|| Err("the worker has ended".to_owned()));
+        }
+        self.worker.handle().terminate();
+        self.turn.notify_all();
+    }
+
+    /// It is installed: from now on it has the scripts that it has.
+    pub fn is_installed(&self) {
+        self.installs.store(false, Ordering::Relaxed);
+    }
+
+    // ----- what it is told -----
+
+    /// Tells it something that is no event.
+    pub fn send(&self, note: ServiceNote) {
+        let desk = &mut *lock(&self.desk);
+        match desk.ran {
+            _ if desk.over => {}
+            None => desk.held.push(note),
+            Some(_) => self.worker.send(note),
+        }
+    }
+
+    /// Begins an event. Its number, unless the worker takes no more. With `read`,
+    /// the caller waits for an answer and has to call [`leave`](Self::leave).
+    pub fn begin(&self, mut note: ServiceNote, read: bool) -> Option<u32> {
+        let desk = &mut *lock(&self.desk);
+        if desk.over || desk.events.len() >= MAX_EVENTS {
+            return None;
+        }
+        desk.last = desk.last.wrapping_add(1).max(1);
+        let id = desk.last;
+        desk.used = Some(Instant::now());
+        let event = Event { began: Instant::now(), read, head: None, pieces: VecDeque::new(), end: None, settled: None };
+        desk.events.insert(id, event);
+        note.id = id;
+        match desk.ran {
+            None => desk.held.push(note),
+            Some(_) => self.worker.send(note),
+        }
+        Some(id)
+    }
+
+    /// Waits until `look` finds something, the time is over, or nobody wants it.
+    fn wait<T>(&self, until: Instant, cancel: Option<&CancelHandle>, mut look: impl FnMut(&mut Desk) -> Option<T>) -> Option<T> {
+        let mut desk = lock(&self.desk);
+        loop {
+            if let Some(found) = look(&mut desk) {
+                return Some(found);
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() || desk.over || cancel.is_some_and(CancelHandle::is_cancelled) {
+                return None;
+            }
+            let nap = if cancel.is_some() { left.min(Duration::from_millis(50)) } else { left };
+            desk = match self.turn.wait_timeout(desk, nap) {
+                Ok((desk, _)) => desk,
+                Err(e) => e.into_inner().0,
+            };
+        }
+    }
+
+    /// Whether its script has run well, and whether it listens to `fetch`.
+    pub fn has_run(&self) -> Option<bool> {
+        self.wait(self.began + MAX_START, None, |desk| desk.ran.map(|well| (well, desk.hears))).filter(|r| r.0).map(|r| r.1)
+    }
+
+    /// Waits for the end of an event.
+    pub fn settle(&self, id: u32) -> Result<(), String> {
+        let end = self.wait(Instant::now() + MAX_EVENT, None, |desk| match desk.events.get(&id) {
+            Some(event) => event.settled.clone(),
+            None => Some(Err("the worker has ended".to_owned())),
+        });
+        self.leave(id);
+        end.unwrap_or_else(|| Err("it takes too long".to_owned()))
+    }
+
+    /// The start of an answer: `None` if there is none in time, or none at all.
+    pub fn answer(&self, id: u32, until: Instant, cancel: Option<&CancelHandle>) -> Option<Option<Vec<String>>> {
+        self.wait(until, cancel, |desk| {
+            let event = desk.events.get_mut(&id)?;
+            event.head.take().or_else(|| event.settled.is_some().then_some(None))
+        })
+    }
+
+    /// More of the body. `None` at its end.
+    pub fn piece(&self, id: u32, until: Instant, cancel: Option<&CancelHandle>) -> Option<Result<Vec<u8>, String>> {
+        let found = self.wait(until, cancel, |desk| {
+            let event = desk.events.get_mut(&id)?;
+            match event.pieces.pop_front() {
+                Some(piece) => Some(Some(Ok(piece))),
+                None => event.end.map(|well| (!well).then(|| Err("the service worker has broken off".to_owned()))),
+            }
+        });
+        if matches!(found, Some(Some(Ok(_)))) {
+            self.send(ServiceNote::new("more", id, Vec::new()));
+        }
+        found.unwrap_or_else(|| Some(Err("the service worker takes too long".to_owned())))
+    }
+
+    /// Nobody waits for an answer any more.
+    pub fn leave(&self, id: u32) {
+        let stops = {
+            let desk = &mut *lock(&self.desk);
+            desk.used = Some(Instant::now());
+            let Some(event) = desk.events.get_mut(&id) else { return };
+            event.read = false;
+            event.pieces.clear();
+            let stops = event.end.is_none();
+            desk.tidy(id);
+            stops
+        };
+        if stops {
+            self.send(ServiceNote::new("stop", id, Vec::new()));
+        }
+    }
+
+    /// An answer that nobody may read, by the number of the request.
+    pub fn veil(&self, id: u32) -> Option<Arc<Veil>> {
+        lock(&self.desk).veils.iter().find(|(i, _)| *i == id).map(|(_, veil)| veil.clone())
+    }
+
+    // ----- what it reports -----
+
+    fn keep(self: Arc<Self>, hub: &Weak<Hub>) {
+        let mut looked = Instant::now();
+        loop {
+            match self.worker.next(Duration::from_millis(500)) {
+                Some(ServiceReport::Ended) => break,
+                Some(report) => self.on_report(report, hub),
+                None => {}
+            }
+            if self.failed.load(Ordering::Relaxed) {
+                self.end();
+            }
+            if looked.elapsed() > Duration::from_millis(400) {
+                looked = Instant::now();
+                if self.should_end() {
+                    self.end();
+                }
+            }
+        }
+        self.end();
+        if let Some(hub) = hub.upgrade() {
+            lock(&hub.state).running.retain(|w| w.version != self.version || !w.is_over());
+            hub.turn.notify_all();
+        }
+    }
+
+    fn should_end(&self) -> bool {
+        if self.net.strong_count() == 0 || self.worker.handle().busy_for().is_some_and(|t| t > MAX_BUSY) {
+            return true;
+        }
+        let desk = &mut *lock(&self.desk);
+        for event in desk.events.values_mut().filter(|e| e.settled.is_none() && e.began.elapsed() > MAX_EVENT) {
+            event.settled = Some(Err("it takes too long".to_owned()));
+            self.turn.notify_all();
+        }
+        desk.events.retain(|_, e| e.settled.is_none() || e.read);
+        if desk.ran.is_none() {
+            return self.began.elapsed() > MAX_START;
+        }
+        !desk.has_work() && desk.used.unwrap_or(self.began).elapsed() > IDLE
+    }
+
+    /// Tells the documents what a developer wants to know.
+    fn complain(&self, hub: &Weak<Hub>, text: String) {
+        let Some(hub) = hub.upgrade() else { return };
+        let state = lock(&hub.state);
+        for seat in state.parts.get(&self.place).into_iter().flat_map(|p| &p.seats) {
+            seat.post.tell("log", 0, vec![text.clone()]);
+        }
+    }
+
+    fn on_report(self: &Arc<Self>, report: ServiceReport, hub: &Weak<Hub>) {
+        match report {
+            ServiceReport::Log(level, text) => {
+                if matches!(level, LogLevel::Error) {
+                    self.complain(hub, text);
+                }
+            }
+            ServiceReport::Error(error) => self.complain(hub, error.to_string()),
+            ServiceReport::Need { kind, url } => self.import(kind, url),
+            ServiceReport::Fetch(what) => self.fetch(*what),
+            ServiceReport::Abort(id) => {
+                let desk = &mut *lock(&self.desk);
+                desk.queue.retain(|(request, _)| request.id != id);
+                if let Some(cancel) = desk.fetches.get(&id) {
+                    cancel.cancel();
+                }
+            }
+            ServiceReport::Note(note) => self.on_note(note, hub),
+            ServiceReport::Ended => {}
+        }
+    }
+
+    fn on_note(self: &Arc<Self>, note: ServiceNote, hub: &Weak<Hub>) {
+        let ServiceNote { what, id, texts, body, parcel } = note;
+        let first = texts.first().map_or("", String::as_str);
+        match what.as_str() {
+            "ran" => {
+                let desk = &mut *lock(&self.desk);
+                desk.ran = Some(id == 1);
+                desk.hears = first == "1";
+                desk.used = Some(Instant::now());
+                desk.held.drain(..).for_each(|note| self.worker.send(note));
+                // One without its script is of no use.
+                if id != 1 {
+                    self.failed.store(true, Ordering::Relaxed);
+                }
+            }
+            "settled" | "pass" | "refuse" | "respond" | "end" | "chunk" => {
+                let desk = &mut *lock(&self.desk);
+                desk.used = Some(Instant::now());
+                let Some(event) = desk.events.get_mut(&id) else {
+                    if what == "chunk" {
+                        self.worker.send(ServiceNote::new("stop", id, Vec::new()));
+                    }
+                    return;
+                };
+                match what.as_str() {
+                    "settled" => {
+                        let why = || texts.get(1).cloned().unwrap_or_default();
+                        event.settled = Some(if first == "1" { Ok(()) } else { Err(why()) });
+                        // `respondWith()` counts until the body is complete.
+                        event.end.get_or_insert(false);
+                    }
+                    "pass" => event.head = Some(Some(Vec::new())),
+                    "refuse" => event.head = Some(None),
+                    "respond" => event.head = Some(Some(texts)),
+                    "end" => event.end = Some(first == "1"),
+                    _ if event.read && event.pieces.len() < MAX_PIECES => event.pieces.extend(body),
+                    _ => self.worker.send(ServiceNote::new("stop", id, Vec::new())),
+                }
+                desk.tidy(id);
+            }
+            "keep" => {
+                let Some(name) = texts.get(1) else { return };
+                // One from a cache is copied.
+                let own = first.parse().ok().and_then(|id| self.veil(id));
+                let Some(hub) = hub.upgrade() else { return };
+                let state = &mut *lock(&hub.state);
+                let Some(part) = state.parts.get_mut(&self.place) else { return };
+                let found = own.or_else(|| part.shelf.veiled(first).map(Arc::new));
+                if let Some(veil) = found {
+                    part.shelf.veil(name, &veil);
+                }
+            }
+            _ => {
+                if let Some(hub) = hub.upgrade() {
+                    hub.told_by(self, &what, id, &texts, parcel);
+                }
+            }
+        }
+        self.turn.notify_all();
+    }
+
+    /// Gives it a script that it imports: one that it has had since it was
+    /// installed, or, until then, a new one.
+    fn import(self: &Arc<Self>, kind: WorkerScriptKind, url: String) {
+        let found = lock(&self.scripts.0).get(&url).cloned();
+        if let Some(script) = found {
+            let source = WorkerSource { url: url.clone(), mime: script.mime, source: script.text, allow_eval: false };
+            return self.worker.script(kind, url, Ok(source));
+        }
+        if !self.installs.load(Ordering::Relaxed) {
+            return self.worker.script(kind, url, Err("it was not imported when the worker was installed".to_owned()));
+        }
+        let own = self.clone();
+        std::thread::spawn(lean_sys::same_job(move || {
+            let result = own.net.upgrade().ok_or_else(|| "the browser is closing".to_owned());
+            let result = result.and_then(|net| super::jobs::fetch_import(&net, &own.page, kind, &url, false));
+            let result = result.and_then(|script| {
+                let all = &mut *lock(&own.scripts.0);
+                let size: usize = all.values().map(|s| s.text.len()).sum();
+                if all.len() >= MAX_SCRIPTS || size.saturating_add(script.text.len()) > MAX_SCRIPT {
+                    return Err("the worker imports too much".to_owned());
+                }
+                all.insert(url.clone(), script.clone());
+                Ok(WorkerSource { url: url.clone(), mime: script.mime, source: script.text, allow_eval: false })
+            });
+            own.worker.script(kind, url, result);
+        }));
+    }
+
+    // ----- its own requests -----
+
+    fn fetch(self: &Arc<Self>, what: (FetchRequest, FetchOptions)) {
+        let id = what.0.id;
+        let cancel = {
+            let desk = &mut *lock(&self.desk);
+            if desk.over {
+                return;
+            }
+            if desk.fetches.len() >= MAX_FETCHES {
+                if desk.queue.len() < MAX_WAITING {
+                    desk.queue.push_back(what);
+                } else {
+                    self.worker.fetched(id, Err("network error".to_owned()), None, false);
+                }
+                return;
+            }
+            let cancel = CancelHandle::new();
+            desk.fetches.insert(id, cancel.clone());
+            cancel
+        };
+        let own = self.clone();
+        std::thread::spawn(lean_sys::same_job(move || {
+            let mut next = Some((what, cancel));
+            while let Some((what, cancel)) = next.take() {
+                let id = what.0.id;
+                own.fetch_now(what, cancel);
+                let desk = &mut *lock(&own.desk);
+                desk.fetches.remove(&id);
+                next = desk.queue.pop_front().filter(|_| !desk.over).map(|what| {
+                    let cancel = CancelHandle::new();
+                    desk.fetches.insert(what.0.id, cancel.clone());
+                    (what, cancel)
+                });
+            }
+        }));
+    }
+
+    /// Makes a request under the rules of the worker. What it may not see stays
+    /// here, under the number of the request.
+    fn fetch_now(&self, (mut request, options): (FetchRequest, FetchOptions), cancel: CancelHandle) {
+        let id = request.id;
+        let fail = || self.worker.fetched(id, Err("network error".to_owned()), None, false);
+        let (Some(net), Ok(url)) = (self.net.upgrade(), Url::parse(&request.url)) else { return fail() };
+        if self.page.note_options(&mut request, options).is_err() {
+            return fail();
+        }
+        let mut wanted = SubresourceRequest::new(url, Destination::Connect);
+        wanted.method = request.method;
+        wanted.headers = request.headers;
+        wanted.body = request.body.map(String::into_bytes).unwrap_or_default();
+        let how = Carriage { cancel: cancel.clone(), ..Carriage::default() };
+        let mut veil: Option<Veil> = None;
+        let (mut begun, mut cut) = (false, false);
+        let result = stream_subresource(&net, &self.page, &wanted, (FETCH_TIME, MAX_BODY), &how, &mut |part| {
+            match part {
+                Part::Head(response) if response.tainting == Tainting::Opaque => {
+                    let r = response.into_internal();
+                    veil = Some(Veil { status: r.status, url: r.final_url, headers: r.headers, body: r.body });
+                }
+                Part::Head(response) => {
+                    let r = response.filtered();
+                    begun = true;
+                    let info = self.page.take_info(id);
+                    let head = FetchResponse { status: r.status, url: r.final_url, headers: r.headers, body: Vec::new() };
+                    self.worker.fetched(id, Ok(head), info, true);
+                    self.worker.data(id, &r.body);
+                }
+                Part::Data(data) => match &mut veil {
+                    Some(veil) => {
+                        if veil.body.len().saturating_add(data.len()) > MAX_VEIL {
+                            cut = true;
+                            return false;
+                        }
+                        veil.body.extend_from_slice(data);
+                    }
+                    None => {
+                        self.worker.data(id, data);
+                        while self.worker.backlog(id) > ENOUGH && !cancel.is_cancelled() {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                },
+            }
+            !cancel.is_cancelled()
+        });
+        let info = self.page.take_info(id);
+        if begun {
+            return self.worker.end(id, result.map_err(|_| "network error".to_owned()));
+        }
+        // A part of one is as bad as none, but script does not learn of it.
+        let whole = result.is_ok() && !cut;
+        let Some(veil) = veil else { return fail() };
+        if whole && !cancel.is_cancelled() {
+            let desk = &mut *lock(&self.desk);
+            if !desk.over {
+                desk.veils.push_back((id, Arc::new(veil)));
+            }
+            let mut size: usize = desk.veils.iter().map(|(_, v)| v.body.len()).sum();
+            while size > 2 * MAX_VEIL || desk.veils.len() > 256 {
+                let Some((_, old)) = desk.veils.pop_front() else { break };
+                size -= old.body.len();
+            }
+        }
+        self.worker.fetched(id, Ok(FetchResponse::default()), info, false);
+    }
+}

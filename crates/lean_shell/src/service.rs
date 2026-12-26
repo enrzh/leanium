@@ -1,0 +1,634 @@
+//! Service workers: scripts of a site that stay when its pages are gone, and
+//! answer the requests of those.
+//!
+//! What belongs to an origin below a top-level site ([`Place`], the partition
+//! that databases have) is a [`Part`]: its registrations, the versions of their
+//! scripts, and the documents that are open ([`Guest`]). The [`Hub`] of a profile
+//! has all of them, behind one lock, which is never held while something runs or
+//! is fetched. `shelf` keeps scripts in the profile, `keeper` has the workers that
+//! run, `jobs` brings new versions in, and `serve` asks for answers.
+//!
+//! The rules:
+//!
+//! * Only documents of a trustworthy origin, in trustworthy ones, have any; none
+//!   in a sandbox without `allow-same-origin`, and none in the process of a page
+//!   ([`offer_service_workers`]), as the browser would have to judge what comes from
+//!   there. For all others `navigator.serviceWorker` does not exist.
+//! * A worker hears of the requests of documents of its own partition only. What
+//!   it answers passes the checks for the document again: policies, types and
+//!   integrity. What nobody may read stays here ([`Veil`]): script has a name for it.
+//! * No answer, a bad one or a late one leads to the network.
+//! * A worker without work ends after [`IDLE`], and there are never more than
+//!   [`MAX_ALIVE`].
+
+mod jobs;
+mod keeper;
+mod serve;
+mod shelf;
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, SystemTime};
+
+use lean_js::{BroadcastGroup, Parcel, ServiceNote};
+use lean_net::{AddressSpace, Client, MemoryCookieJar, Profile};
+use lean_style::Url;
+
+use crate::script_host::Bell;
+use crate::security::{is_in_page_process, is_trustworthy, Framing, Origin, PageSecurity};
+use keeper::Running;
+use shelf::{Scripts, Shelf};
+
+pub(crate) use serve::{ask, ask_document, Asked, Reply};
+
+/// Workers that run at a time, in a profile.
+const MAX_ALIVE: usize = 4;
+/// How long one stays that has nothing to do.
+const IDLE: Duration = Duration::from_secs(20);
+/// Registrations of a partition.
+const MAX_REGISTRATIONS: usize = 32;
+/// Jobs of a partition that wait for each other.
+const MAX_JOBS: usize = 32;
+/// Notes that wait for a document.
+const MAX_NOTES: usize = 2000;
+
+static OFFERED: AtomicBool = AtomicBool::new(true);
+static JITLESS: AtomicBool = AtomicBool::new(false);
+
+/// Whether pages have service workers. A browser that gives pages a process of
+/// their own switches them off.
+pub fn offer_service_workers(on: bool) {
+    OFFERED.store(on, Ordering::Relaxed);
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// An origin, and the site that its storage is for.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Place {
+    origin: String,
+    site: String,
+}
+
+/// Where a version is in its life.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Installing,
+    Installed,
+    Activating,
+    Activated,
+}
+
+impl Phase {
+    fn name(self) -> &'static str {
+        match self {
+            Phase::Installing => "installing",
+            Phase::Installed => "installed",
+            Phase::Activating => "activating",
+            Phase::Activated => "activated",
+        }
+    }
+}
+
+/// A script of a registration, with all that it has imported.
+struct Version {
+    id: u32,
+    url: Url,
+    module: bool,
+    phase: Phase,
+    /// `skipWaiting()`
+    skips: bool,
+    /// It listens to `fetch`.
+    hears: bool,
+    space: AddressSpace,
+    headers: Vec<(String, String)>,
+    /// Until they are on the shelf.
+    fresh: Option<Arc<Scripts>>,
+    /// Those that a running worker has.
+    seen: Weak<Scripts>,
+}
+
+struct Registration {
+    id: u32,
+    scope: String,
+    /// `updateViaCache`
+    via: String,
+    /// The versions that are installing, waiting and active.
+    slots: [Option<u32>; 3],
+    checked: SystemTime,
+    /// `unregister()`: it ends with its last document.
+    gone: bool,
+    /// A version is being activated.
+    moving: bool,
+}
+
+impl Registration {
+    fn newest(&self) -> Option<u32> {
+        self.slots.iter().find_map(|s| *s)
+    }
+}
+
+/// Notes on the way to a document.
+#[derive(Default)]
+struct Post {
+    notes: Mutex<VecDeque<ServiceNote>>,
+    bell: Mutex<Option<Bell>>,
+}
+
+impl Post {
+    fn send(&self, note: ServiceNote) {
+        {
+            let mut notes = lock(&self.notes);
+            if notes.len() >= MAX_NOTES {
+                return;
+            }
+            notes.push_back(note);
+        }
+        let bell = lock(&self.bell).clone();
+        if let Some(bell) = bell {
+            bell.ring();
+        }
+    }
+
+    fn tell(&self, what: &str, id: u32, texts: Vec<String>) {
+        self.send(ServiceNote::new(what, id, texts));
+    }
+}
+
+/// A document that is open, as the hub knows it.
+struct Seat {
+    id: String,
+    url: String,
+    framed: bool,
+    controller: Option<u32>,
+    /// It has asked for `navigator.serviceWorker.ready`.
+    wants_ready: bool,
+    post: Arc<Post>,
+}
+
+/// What there is in a partition.
+struct Part {
+    shelf: Shelf,
+    registrations: Vec<Registration>,
+    versions: HashMap<u32, Version>,
+    seats: Vec<Seat>,
+    /// One job at a time.
+    jobs: Arc<Mutex<()>>,
+    queued: usize,
+    group: Option<BroadcastGroup>,
+    framing: Option<Arc<Framing>>,
+}
+
+#[derive(Default)]
+struct State {
+    parts: HashMap<Place, Part>,
+    running: Vec<Arc<Running>>,
+    net: Weak<Client>,
+}
+
+/// All service workers of a profile.
+#[derive(Default)]
+struct Hub {
+    state: Mutex<State>,
+    /// Something has been activated, or has ended.
+    turn: Condvar,
+}
+
+/// The hub of each open profile, which its cookie jar stands for.
+static OPEN: Mutex<Vec<(Weak<MemoryCookieJar>, Arc<Hub>)>> = Mutex::new(Vec::new());
+
+fn known_hub(profile: &Profile) -> Option<Arc<Hub>> {
+    let jar = Arc::downgrade(&profile.cookie_jar());
+    lock(&OPEN).iter().find(|(j, _)| j.ptr_eq(&jar)).map(|(_, hub)| hub.clone())
+}
+
+fn hub(client: &Arc<Client>) -> Arc<Hub> {
+    let jar = Arc::downgrade(&client.profile().cookie_jar());
+    let mut old = Vec::new();
+    let hub = {
+        let mut all = lock(&OPEN);
+        let mut i = 0;
+        while i < all.len() {
+            if all[i].0.strong_count() == 0 { old.push(all.swap_remove(i)) } else { i += 1 }
+        }
+        match all.iter().find(|(j, _)| j.ptr_eq(&jar)) {
+            Some((_, hub)) => hub.clone(),
+            None => {
+                let new = Arc::<Hub>::default();
+                all.push((jar, new.clone()));
+                new
+            }
+        }
+    };
+    drop(old);
+    let mut state = lock(&hub.state);
+    if state.net.strong_count() == 0 {
+        state.net = Arc::downgrade(client);
+    }
+    drop(state);
+    hub
+}
+
+/// A number that nobody else has.
+fn fresh_id() -> u32 {
+    let bytes = crate::databases::new_key().unwrap_or_default();
+    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]).max(1)
+}
+
+/// Whether a document may have service workers, given what is around it.
+fn is_eligible(url: &Url, framing: Option<&Framing>) -> bool {
+    OFFERED.load(Ordering::Relaxed)
+        && !is_in_page_process()
+        && matches!(url.scheme(), "http" | "https")
+        && is_trustworthy(url)
+        && framing.is_none_or(|f| f.hosts().all(is_trustworthy))
+}
+
+impl Part {
+    fn open(profile: &Profile, place: &Place) -> Part {
+        let mut shelf = Shelf::open(profile, &place.origin, &place.site);
+        let (registrations, versions) = shelf.load();
+        Part {
+            shelf,
+            registrations,
+            versions: versions.into_iter().map(|v| (v.id, v)).collect(),
+            seats: Vec::new(),
+            jobs: Arc::default(),
+            queued: 0,
+            group: None,
+            framing: None,
+        }
+    }
+
+    /// The registration for a URL: the one with the longest scope.
+    fn matching(&self, url: &Url) -> Option<&Registration> {
+        let all = self.registrations.iter().filter(|r| !r.gone && r.newest().is_some());
+        all.filter(|r| url.as_str().starts_with(&r.scope)).max_by_key(|r| r.scope.len())
+    }
+
+    fn registration(&mut self, id: u32) -> Option<&mut Registration> {
+        self.registrations.iter_mut().find(|r| r.id == id)
+    }
+
+    fn of_version(&self, id: u32) -> Option<&Registration> {
+        self.registrations.iter().find(|r| r.slots.contains(&Some(id)))
+    }
+
+    /// Whether a document is controlled by a version.
+    fn uses(&self, version: u32) -> bool {
+        self.seats.iter().any(|s| s.controller == Some(version))
+    }
+
+    /// A registration in the words of `prelude_service.js`.
+    fn describe(&self, r: &Registration) -> Vec<String> {
+        let mut texts = vec![r.id.to_string(), r.scope.clone(), r.via.clone()];
+        for slot in r.slots {
+            texts.extend(self.about(slot));
+        }
+        texts
+    }
+
+    /// Number, URL and state of a version.
+    fn about(&self, id: Option<u32>) -> [String; 3] {
+        let version = id.and_then(|id| self.versions.get(&id));
+        version.map_or_else(Default::default, |v| [v.id.to_string(), v.url.to_string(), v.phase.name().to_owned()])
+    }
+
+    /// Whether nothing would be missed.
+    fn is_empty(&self) -> bool {
+        self.registrations.is_empty() && self.seats.is_empty() && self.queued == 0
+    }
+
+    /// A version is of no use any more.
+    fn forget(&mut self, version: u32) {
+        self.versions.remove(&version);
+        self.shelf.forget(version);
+        for seat in &mut self.seats {
+            seat.controller.take_if(|c| *c == version);
+        }
+    }
+
+    /// Tells documents that wait for it that there is an active worker.
+    fn tell_ready(&mut self) {
+        for i in 0..self.seats.len() {
+            let Some(url) = Url::parse(&self.seats[i].url).ok().filter(|_| self.seats[i].wants_ready) else { continue };
+            let found = self.matching(&url).filter(|r| r.slots[2].is_some()).map(|r| self.describe(r));
+            if let Some(texts) = found {
+                self.seats[i].wants_ready = false;
+                self.seats[i].post.tell("ready", 0, texts);
+            }
+        }
+    }
+}
+
+impl State {
+    fn part(&mut self, profile: &Profile, place: &Place) -> &mut Part {
+        self.parts.entry(place.clone()).or_insert_with(|| Part::open(profile, place))
+    }
+
+    /// Tells all documents and workers of a partition what a registration is
+    /// now.
+    fn broadcast(&self, place: &Place, registration: u32, gone: bool) {
+        let Some(part) = self.parts.get(place) else { return };
+        let Some(r) = part.registrations.iter().find(|r| r.id == registration) else { return };
+        let texts = part.describe(r);
+        for seat in &part.seats {
+            seat.post.tell("changed", u32::from(gone), texts.clone());
+        }
+        for running in self.running.iter().filter(|w| r.slots.contains(&Some(w.version))) {
+            running.send(ServiceNote::new("changed", u32::from(gone), texts.clone()));
+        }
+    }
+
+    fn alive(&self, version: u32) -> Option<Arc<Running>> {
+        self.running.iter().find(|w| w.version == version && !w.is_over()).cloned()
+    }
+
+    /// Has the worker of a version run. One that is `new` is given with its
+    /// registration, which does not have it yet.
+    fn run(&mut self, hub: &Arc<Hub>, place: &Place, version: u32, new: Option<u32>) -> Result<Arc<Running>, String> {
+        if let Some(running) = self.alive(version) {
+            return Ok(running);
+        }
+        self.running.retain(|w| !w.is_over());
+        if self.running.len() >= MAX_ALIVE {
+            let idle = self.running.iter().filter(|w| w.is_idle()).min_by_key(|w| w.last_used());
+            idle.ok_or("too many service workers run")?.end();
+            self.running.retain(|w| !w.is_over());
+        }
+        let net = self.net.upgrade().ok_or("the profile is closed")?;
+        let part = self.parts.get_mut(place).ok_or("the user has removed the data of the site")?;
+        let registration = part.registrations.iter().find(|r| new == Some(r.id) || r.slots.contains(&Some(version)));
+        let registration = registration.ok_or("there is no such worker")?;
+        let mut about = part.describe(registration);
+        about.push(version.to_string());
+        let found = part.versions.get_mut(&version).ok_or("there is no such worker")?;
+        if new.is_some() {
+            about.splice(3..6, [version.to_string(), found.url.to_string(), Phase::Installing.name().to_owned()]);
+        }
+        let scripts = match found.fresh.clone().or_else(|| found.seen.upgrade()) {
+            Some(scripts) => scripts,
+            None => Arc::new(part.shelf.scripts(version).ok_or("its script is lost")?),
+        };
+        found.seen = Arc::downgrade(&scripts);
+        let page = PageSecurity::of_service(&found.url, &found.headers, found.space, part.framing.clone());
+        let running = Running::start(hub, place, found, new.is_some(), (scripts, about), page, part.group.clone(), &net)?;
+        self.running.push(running.clone());
+        Ok(running)
+    }
+}
+
+/// A document that may have service workers. Dropping it says that it is gone.
+pub(crate) struct Guest {
+    hub: Arc<Hub>,
+    place: Place,
+    origin: Origin,
+    id: String,
+    url: Url,
+    framed: bool,
+    post: Arc<Post>,
+}
+
+impl std::fmt::Debug for Guest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Guest").field("url", &self.url.as_str()).finish_non_exhaustive()
+    }
+}
+
+impl Drop for Guest {
+    fn drop(&mut self) {
+        let mut state = lock(&self.hub.state);
+        let Some(part) = state.parts.get_mut(&self.place) else { return };
+        part.seats.retain(|s| s.id != self.id);
+        if part.is_empty() {
+            state.parts.remove(&self.place);
+            return;
+        }
+        drop(state);
+        self.hub.tend(&self.place);
+    }
+}
+
+/// To be called before a document is fetched for a page that stays open.
+pub(crate) fn prepare(jitless: bool) {
+    JITLESS.store(jitless, Ordering::Relaxed);
+}
+
+/// Makes a document known that has just begun to arrive, and gives it its
+/// worker, unless the user has asked for a page without.
+pub(crate) fn welcome(client: &Arc<Client>, page: &PageSecurity, bare: bool) {
+    let (url, framing) = (page.url(), page.framing());
+    if page.origin().is_opaque() || !page.origin().is_origin_of(url) || !is_eligible(url, framing.as_deref()) {
+        return;
+    }
+    let mut url = url.clone();
+    url.set_fragment(None);
+    let place = Place { origin: page.origin().to_string(), site: page.cache_site() };
+    let hub = hub(client);
+    let guest = Guest {
+        hub: hub.clone(),
+        place: place.clone(),
+        origin: page.origin().clone(),
+        id: crate::databases::new_key().unwrap_or_default().iter().take(16).map(|b| format!("{b:02x}")).collect(),
+        framed: framing.is_some(),
+        url: url.clone(),
+        post: Arc::default(),
+    };
+    let stale = {
+        let state = &mut *lock(&hub.state);
+        let part = state.part(client.profile(), &place);
+        part.framing = part.framing.take().or(framing);
+        let found = part.matching(&url).map(|r| (r.id, r.slots[2], r.checked));
+        part.seats.push(guest.seat(found.and_then(|(_, active, _)| active).filter(|_| !bare)));
+        found.filter(|(.., checked)| checked.elapsed().map_or(true, |age| age > jobs::CHECK_EVERY)).map(|(id, ..)| id)
+    };
+    page.set_guest(Arc::new(guest));
+    // One that was left waiting may take over now.
+    hub.tend(&place);
+    if let Some(id) = stale {
+        hub.look_later(&place, id);
+    }
+}
+
+/// Removes the workers of a site, in its own pages and as a third party, or all.
+/// What is kept of them goes with the databases, after this.
+pub(crate) fn clear(profile: &Profile, is_of: &dyn Fn(&str, &str) -> bool) {
+    let Some(hub) = known_hub(profile) else { return };
+    let state = &mut *lock(&hub.state);
+    state.parts.retain(|place, _| !is_of(&place.origin, &place.site));
+    for running in &state.running {
+        if is_of(&running.place.origin, &running.place.site) {
+            running.end();
+        }
+    }
+    state.running.retain(|w| !w.is_over());
+    hub.turn.notify_all();
+}
+
+type Refusal = (&'static str, String);
+
+impl Guest {
+    fn seat(&self, controller: Option<u32>) -> Seat {
+        Seat {
+            id: self.id.clone(),
+            url: self.url.to_string(),
+            framed: self.framed,
+            controller,
+            wants_ready: false,
+            post: self.post.clone(),
+        }
+    }
+
+    /// Who hears when there is something for the document.
+    pub fn listen(&self, bell: Bell, group: BroadcastGroup) {
+        *lock(&self.post.bell) = Some(bell);
+        if let Some(part) = lock(&self.hub.state).parts.get_mut(&self.place) {
+            part.group = Some(group);
+        }
+    }
+
+    pub fn has_news(&self) -> bool {
+        !lock(&self.post.notes).is_empty()
+    }
+
+    pub fn news(&self) -> VecDeque<ServiceNote> {
+        std::mem::take(&mut *lock(&self.post.notes))
+    }
+
+    /// What script of the document wants. `page` is what it may do now.
+    pub fn told(&self, note: ServiceNote, page: &PageSecurity) -> Result<String, String> {
+        let ServiceNote { what, id, texts, parcel, .. } = note;
+        let text = |i: usize| texts.get(i).map_or("", String::as_str);
+        let mut state = lock(&self.hub.state);
+        let net = state.net.upgrade().ok_or("the browser is closing")?;
+        // The user may have removed all there was.
+        let part = state.part(net.profile(), &self.place);
+        if !part.seats.iter().any(|s| s.id == self.id) {
+            part.seats.push(self.seat(None));
+        }
+        let url_of = |text: &str| Url::parse(text).ok().filter(|u| self.origin.is_origin_of(u));
+        match what.as_str() {
+            "controller" => {
+                let controller = part.seats.iter().find(|s| s.id == self.id).and_then(|s| s.controller);
+                return Ok(controller.filter(|c| part.versions.contains_key(c)).map(|c| part.about(Some(c)).join("\n")).unwrap_or_default());
+            }
+            "ready" => {
+                part.seats.iter_mut().filter(|s| s.id == self.id).for_each(|s| s.wants_ready = true);
+                part.tell_ready();
+            }
+            "get" => match url_of(text(0)) {
+                Some(url) => {
+                    let texts = part.matching(&url).map(|r| part.describe(r)).unwrap_or_default();
+                    self.post.tell("done", id, texts);
+                }
+                None => self.post.tell("fail", id, vec!["SecurityError".into(), "the URL has another origin".into()]),
+            },
+            "list" => {
+                let all = part.registrations.iter().filter(|r| !r.gone && r.newest().is_some());
+                self.post.tell("done", id, all.flat_map(|r| part.describe(r)).collect());
+            }
+            "register" => {
+                drop(state);
+                if let Err((name, why)) = self.register(id, &texts, page) {
+                    self.post.tell("fail", id, vec![name.into(), why]);
+                }
+            }
+            "update" | "unregister" => {
+                drop(state);
+                self.hub.wish(&self.place, &what, text(0), id, jobs::Whom::Page(self.post.clone()));
+            }
+            "post" => {
+                let (Ok(version), Some(parcel)) = (text(0).parse(), parcel) else { return Ok(String::new()) };
+                let from = part.seats.iter().find(|s| s.id == self.id).map(client_texts).unwrap_or_default();
+                // One that is redundant may still run.
+                let running = match state.alive(version) {
+                    Some(running) => Ok(running),
+                    None => state.run(&self.hub, &self.place, version, None),
+                };
+                drop(state);
+                let note = ServiceNote { parcel: Some(parcel), ..ServiceNote::new("message", 0, from) };
+                match running {
+                    Ok(running) => {
+                        running.begin(note, false);
+                    }
+                    Err(why) => page.warn(format!("a message to a service worker is lost: {why}")),
+                }
+            }
+            "drop" => texts.iter().for_each(|name| part.shelf.unveil(name)),
+            _ => return Err("this is not for a page".into()),
+        }
+        Ok(String::new())
+    }
+}
+
+/// A document as a `Client`.
+fn client_texts(seat: &Seat) -> Vec<String> {
+    let kind = if seat.framed { "nested" } else { "top-level" };
+    vec![seat.id.clone(), seat.url.clone(), kind.to_owned(), "1".to_owned()]
+}
+
+impl Hub {
+    /// What a worker wants that has to do with documents or its registration.
+    fn told_by(self: &Arc<Self>, running: &Arc<Running>, what: &str, id: u32, texts: &[String], parcel: Option<Parcel>) {
+        let first = texts.first().map_or("", String::as_str);
+        let done = |texts: Vec<String>| running.send(ServiceNote::new("done", id, texts));
+        let fail = |name: &str, why: &str| running.send(ServiceNote::new("fail", id, vec![name.to_owned(), why.to_owned()]));
+        let (place, version) = (&running.place, running.version);
+        let mut state = lock(&self.state);
+        let Some(part) = state.parts.get_mut(place) else {
+            return fail("InvalidStateError", "the registration is gone");
+        };
+        match what {
+            "skip" => {
+                if let Some(v) = part.versions.get_mut(&version) {
+                    v.skips = true;
+                }
+                drop(state);
+                done(Vec::new());
+                self.tend(place);
+            }
+            "claim" => {
+                let Some(own) = part.of_version(version).filter(|r| r.slots[2] == Some(version)).map(|r| r.id) else {
+                    return fail("InvalidStateError", "only the active worker can claim documents");
+                };
+                let about = part.about(Some(version)).to_vec();
+                for i in 0..part.seats.len() {
+                    let Ok(url) = Url::parse(&part.seats[i].url) else { continue };
+                    if part.seats[i].controller != Some(version) && part.matching(&url).is_some_and(|r| r.id == own) {
+                        part.seats[i].controller = Some(version);
+                        part.seats[i].post.tell("controller", 0, about.clone());
+                    }
+                }
+                drop(state);
+                done(Vec::new());
+                // Another registration may have lost its last document.
+                self.tend(place);
+            }
+            "clients" => {
+                let all = part.seats.iter().filter(|s| first == "1" || s.controller == Some(version));
+                done(all.flat_map(client_texts).collect());
+            }
+            "client" => done(part.seats.iter().find(|s| s.id == first).map(client_texts).unwrap_or_default()),
+            "post" => {
+                let from = part.about(Some(version)).to_vec();
+                let post = part.seats.iter().find(|s| s.id == first).map(|s| s.post.clone());
+                if let Some(post) = post {
+                    post.send(ServiceNote { parcel, ..ServiceNote::new("message", 0, from) });
+                } else if let Some(other) = first.parse().ok().and_then(|v| state.alive(v)) {
+                    // `registration.active.postMessage()` of a worker itself.
+                    drop(state);
+                    other.begin(ServiceNote { parcel, ..ServiceNote::new("message", 0, Vec::new()) }, false);
+                }
+            }
+            "drop" => texts.iter().for_each(|name| part.shelf.unveil(name)),
+            "update" | "unregister" => {
+                drop(state);
+                self.wish(place, what, first, id, jobs::Whom::Worker(running.clone()));
+            }
+            _ => {}
+        }
+    }
+}

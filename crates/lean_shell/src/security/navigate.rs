@@ -125,7 +125,7 @@ pub(crate) enum Piece<'a> {
 /// The document goes to `sink` while it arrives: first its head, then the
 /// pieces of its body. `false` from there ends the request. It has to see to it
 /// that a page has an end, as a file may be of any size. `saves` says that no page
-/// is wanted.
+/// is wanted; `served`, that service workers may answer.
 pub(crate) fn fetch_document(
     client: &Arc<Client>,
     url: &Url,
@@ -136,6 +136,7 @@ pub(crate) fn fetch_document(
     saves: bool,
     cancel: &CancelHandle,
     ahead: &Ahead,
+    served: bool,
     sink: &mut dyn FnMut(Piece) -> bool,
 ) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
@@ -165,6 +166,22 @@ pub(crate) fn fetch_document(
         if let Some(rules) = initiator.and_then(|i| i.form.as_ref()) {
             if !rules.policies.iter().all(|p| p.allows_form_action(&current, &rules.origin, hop > 0)) {
                 return Err("the content security policy of the page forbids sending the form there (form-action)".into());
+            }
+        }
+        if served && post.is_none() && !saves && cache_mode != CacheMode::Reload {
+            let until = deadline;
+            if let Some((mut reply, space)) = crate::service::ask_document(client, &current, frame, initiator, cancel, until) {
+                if let Some(frame) = frame {
+                    frame.accepts(&current, &reply.head)?;
+                }
+                let request = Request::get(current.as_str());
+                let head = Piece::Head { response: reply.head, space: Some(space), total: None, request };
+                let mut wanted = sink(head);
+                while wanted {
+                    let Some(piece) = reply.body.next() else { break };
+                    wanted = sink(Piece::Data(&piece?));
+                }
+                return Ok(());
             }
         }
         cross_site |= from.as_ref().is_some_and(|(origin, _)| !origin.same_site(&Origin::of(&current)));

@@ -889,6 +889,8 @@ impl Browser {
             })
         });
         let raster = Raster::new(options.raster_threads, session.load.image_decoded_budget, waker.clone());
+        // The browser would have to judge what comes from there.
+        lean_shell::offer_service_workers(!options.page_processes);
         let shared = Shared { client: Arc::new(client), threads: Threads::default(), raster, session, reduces_motion: AtomicBool::new(false), dark: AtomicBool::new(false), page_processes: options.page_processes, page_program: options.page_program.clone(), pages: Arc::default(), store: Mutex::new(store) };
         let downloads = Downloads::new(options.downloads.clone(), shared.client.clone(), shared.session.clone(), waker.clone());
         let mut saved = std::mem::take(&mut options.saved);

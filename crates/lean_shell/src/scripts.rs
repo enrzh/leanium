@@ -24,7 +24,7 @@ use lean_dom::{atoms as a, Document, NodeId};
 use lean_js::{TrustedTypes, MediaControl,
     EventData, EventTarget, TrustedEvent,
     script_kind, FetchResponse, FrameId, FrameInit, FrameOrigin, IdleState, JsConfig, JsError, JsErrorKind, JsHost, JsLimits, JsMode,
-    JsRuntime, JsValue, Listening, ModuleRequest, ModuleScript, ModuleSource, ModuleType, Mutations, ScriptKind, WorkerScriptKind, WorkerSource,
+    JsRuntime, JsValue, Listening, ModuleRequest, ModuleScript, ModuleSource, ModuleType, Mutations, ScriptKind, ServiceNote, WorkerScriptKind, WorkerSource,
 };
 use lean_layout::LayoutResult;
 use lean_net::Client;
@@ -391,6 +391,8 @@ enum Answer {
     Travel(crate::past::Entry),
     /// Another page has changed `localStorage`.
     Stored(News),
+    /// Something about service workers.
+    Service(ServiceNote),
     /// What brings a message from another frame to its listeners.
     Letter(Letter),
     /// A policy of the document has refused something, or would have.
@@ -1013,6 +1015,7 @@ impl Driver {
                         args.extend(news.change.map(JsValue::String));
                         js.bootstrap("web_storage", &args)?;
                     }
+                    Answer::Service(note) => js.service_note(note),
                     Answer::Violation(what) => js.policy_violated(None, &what),
                     Answer::Letter(_) => {}
                 }
@@ -1050,7 +1053,7 @@ impl Driver {
     /// Takes one result from the network, if there is one within `wait`.
     /// Returns whether there was.
     fn receive(&mut self, wait: Duration) -> bool {
-        if self.read_streams() | self.read_sockets() | self.read_media() | self.read_frames() | self.read_storage() | self.read_pictures() {
+        if self.read_streams() | self.read_sockets() | self.read_media() | self.read_frames() | self.read_storage() | self.read_service() | self.read_pictures() {
             self.received += 1;
             return true;
         }
@@ -1225,6 +1228,20 @@ impl Driver {
             return false;
         }
         self.answers.extend(services.web.news().into_iter().map(Answer::Stored));
+        true
+    }
+
+    /// Takes what service workers have for the document. Returns whether there
+    /// was anything.
+    fn read_service(&mut self) -> bool {
+        let Some(guest) = self.security.guest().filter(|g| g.has_news()) else { return false };
+        for note in guest.news() {
+            if note.what == "log" {
+                self.security.warn(format!("service worker: {}", note.texts.join(" ")));
+            } else {
+                self.answers.push_back(Answer::Service(note));
+            }
+        }
         true
     }
 

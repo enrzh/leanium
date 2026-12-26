@@ -195,7 +195,7 @@ fn fits(response: &Response, destination: Destination) -> bool {
 }
 
 /// In the page process: whether requests go to the browser.
-pub(super) fn installed() -> bool {
+pub(crate) fn installed() -> bool {
     BROKER.get().is_some()
 }
 
