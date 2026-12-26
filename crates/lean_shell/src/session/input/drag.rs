@@ -303,7 +303,13 @@ impl PageSession<'_> {
     }
 
     fn drag_in_frame(&mut self, frame: NodeId, mut drag: Box<Drag>, mods: Mods, files: Vec<PickedFile>) {
-        let Some(area) = self.frame_area(frame) else { return };
+        let Some(area) = self.frame_area(frame) else {
+            // The browser waits for an answer.
+            if matches!(drag.step, Step::Over | Step::Drop) {
+                self.updates.push(Update::DragTold { effect: 0, dropped: drag.step == Step::Drop });
+            }
+            return;
+        };
         drag.point = (drag.point.0 - area.x, drag.point.1 - area.y);
         self.order(frame, Order::Command(Command::Drag { drag, mods, files }));
     }
@@ -440,6 +446,8 @@ impl PageSession<'_> {
             return true;
         }
         let Some(text) = words_of(&load.items) else { return false };
+        // What is selected here is what is dragged only if it was dragged from here.
+        let moves = moves && self.input.drags.text_in == Some(taker);
         if self.engine.doc(|d| forms::text_kind(d, taker)).is_none() {
             return self.drop_in_host(target, point, text, load, moves);
         }

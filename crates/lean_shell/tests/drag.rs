@@ -209,6 +209,32 @@ fn text_moves_within_an_editor() {
     });
 }
 
+/// What is dragged from elsewhere takes nothing away here, whatever may be done with it.
+#[test]
+fn a_move_from_elsewhere_keeps_what_is_selected() {
+    with("<div id=a draggable=true>one</div><div><input id=i value='one two' style='width:200px'></div><p id=e contenteditable style='margin:0'>three four</p>", |p| {
+        p.eval("$('a').addEventListener('dragstart', (e) => { e.dataTransfer.setData('text/plain', 'x'); e.dataTransfer.effectAllowed = 'move'; }); $('i').focus(); $('i').setSelectionRange(0, 4); 0");
+        let start = p.pull(5.0, 5.0).expect("it begins");
+        assert_eq!(start.allowed, MOVE);
+        assert_eq!(p.drop_at(190.0, 50.0, start.allowed, start.items), Some((MOVE, true)));
+        assert_eq!(p.eval("$('i').value"), "one twox");
+        p.drag(Step::End, 0.0, 0.0, 0, Vec::new(), Vec::new());
+        p.eval("$('e').focus(); getSelection().setBaseAndExtent($('e').firstChild, 0, $('e').firstChild, 6); 0");
+        assert_eq!(p.drop_at(590.0, 90.0, MOVE, text("y")), Some((MOVE, true)));
+        assert_eq!(p.eval("$('e').textContent"), "three foury");
+    });
+}
+
+/// Script that hears of the focus leads it to another editor.
+#[test]
+fn nothing_is_put_where_it_was_not_dropped() {
+    with("<p id=e contenteditable style='margin:0;height:40px'>one</p><p id=f contenteditable style='margin:0;height:40px'>two</p>", |p| {
+        p.eval("$('e').addEventListener('focus', () => $('f').focus()); 0");
+        assert_eq!(p.drop_at(590.0, 5.0, ANY, text("x")), Some((0, true)));
+        assert_eq!(p.eval("$('e').textContent + ' ' + $('f').textContent"), "one two");
+    });
+}
+
 #[test]
 fn files_have_names_only_after_the_drop() {
     let dir = std::env::temp_dir().join(format!("lean_shell-drag-{}", std::process::id()));

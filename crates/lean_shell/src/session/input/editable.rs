@@ -845,6 +845,10 @@ impl PageSession<'_> {
             self.led_to(to);
         }
         let Some(EditingHost { node: host, plain, .. }) = self.host_now() else { return false };
+        // Script has heard of the focus, and may have led it elsewhere.
+        if !self.engine.doc(|d| connected(d, target) && std::iter::once(target).chain(around(d, target)).any(|n| n == host)) {
+            return false;
+        }
         let at = self.hit(point).and_then(|h| h.text_offset);
         let Some(mut to) = self.place_at(host, target, at, point) else { return false };
         let html = transfer.items.iter().find(|i| i.0 == "text/html" && !plain).map(|i| i.1.clone());
