@@ -8,7 +8,8 @@ use lean_ipc::serve::MAX_NOTE;
 use lean_ipc::wire::{Fault, Reader, Writer};
 use lean_js::{
     FetchCache, FetchCredentials, FetchMode, FetchOptions, FetchRedirect, FetchRequest, FetchResponse, Given, JsError, JsErrorKind, LogLevel,
-    ParcelRoom, ResponseInfo, ResponseKind, ServiceNote, ServiceReport, WorkerScriptKind, WorkerSource,
+    ParcelRoom, ResponseInfo, ResponseKind, ServiceNote, ServiceReport, SocketClose, SocketEvent, SocketMessage, SocketOrder, SocketRequest,
+    WorkerScriptKind, WorkerSource,
 };
 
 use crate::far::notes::{bytes, is_brief, is_crowded, read_note, text, write_note};
@@ -20,6 +21,9 @@ const MAX_TEXT: usize = 64 << 10;
 const MAX_HEADERS: usize = 4096;
 /// Longest text for a developer.
 const MAX_SAID: usize = 16 << 10;
+/// Most subprotocols of a WebSocket, and the longest one.
+const MAX_PROTOCOLS: usize = 100;
+const MAX_PROTOCOL: usize = 1024;
 /// Most texts that say what a registration is.
 const MAX_ABOUT: usize = 64;
 
@@ -43,6 +47,8 @@ pub(super) struct Beginning {
     pub about: Vec<String>,
     /// Those that requests name, see [`lean_net::Client::languages`].
     pub languages: Vec<String>,
+    /// It is a shared worker, and `about` its name.
+    pub shared: bool,
 }
 
 /// What the browser tells it.
@@ -54,12 +60,15 @@ pub(super) enum Order {
     Fetched(u32, Result<FetchResponse, String>, Option<ResponseInfo>, bool),
     Data(u32, Vec<u8>),
     End(u32, Result<(), String>),
+    /// Of a WebSocket.
+    Socket(u32, SocketEvent),
 }
 
 /// What it reports.
 pub(super) enum Report {
     Service(ServiceReport),
-    /// So many bytes of a body have been read by script, in all.
+    /// So many bytes of a body have been read by script, in all, or of a WebSocket
+    /// ([`lean_js::ServiceWorker::socket_key`]).
     Taken(u32, u64),
     /// Script has been running for so many milliseconds; 0 if it rests. This comes often.
     Busy(u32),
@@ -117,6 +126,103 @@ fn read_headers(from: &mut Reader<'_>, most: usize) -> Result<Vec<(String, Strin
     from.list(MAX_HEADERS, "headers", |from| Ok((text(from, most)?, text(from, most)?)))
 }
 
+fn write_message(to: &mut Writer, message: &SocketMessage) {
+    match message {
+        SocketMessage::Text(text) => {
+            to.bool(false);
+            to.text(text);
+        }
+        SocketMessage::Binary(bytes) => {
+            to.bool(true);
+            to.bytes(bytes);
+        }
+    }
+}
+
+fn read_message(from: &mut Reader<'_>) -> Result<SocketMessage, Fault> {
+    Ok(if from.bool()? { SocketMessage::Binary(bytes(from)?) } else { SocketMessage::Text(text(from, MAX_NOTE)?) })
+}
+
+fn write_event(to: &mut Writer, event: SocketEvent) {
+    match event {
+        SocketEvent::Opened { protocol, extensions } => {
+            to.u8(0);
+            to.text(&protocol);
+            to.text(&extensions);
+        }
+        SocketEvent::Message(message) => {
+            to.u8(1);
+            write_message(to, &message);
+        }
+        SocketEvent::Closed(close) => {
+            to.u8(2);
+            to.option(close.code, Writer::u16);
+            say(to, &close.reason);
+        }
+        SocketEvent::Failed(why) => {
+            to.u8(3);
+            say(to, &why);
+        }
+        SocketEvent::Sent(count) => {
+            to.u8(4);
+            to.u32(u32::try_from(count).unwrap_or(u32::MAX));
+        }
+    }
+}
+
+fn read_event(from: &mut Reader<'_>) -> Result<SocketEvent, Fault> {
+    Ok(match from.u8()? {
+        0 => SocketEvent::Opened { protocol: text(from, MAX_TEXT)?, extensions: text(from, MAX_TEXT)? },
+        1 => SocketEvent::Message(read_message(from)?),
+        2 => SocketEvent::Closed(SocketClose { code: from.option(Reader::u16)?, reason: said(from)? }),
+        3 => SocketEvent::Failed(said(from)?),
+        4 => SocketEvent::Sent(from.u32()? as usize),
+        _ => return Err(Fault::Value("event of a WebSocket")),
+    })
+}
+
+fn write_socket(to: &mut Writer, order: SocketOrder) {
+    match order {
+        SocketOrder::Open(request) => {
+            to.u8(0);
+            to.u32(request.id);
+            to.text(&request.url);
+            to.list(&request.protocols, |to, p| to.text(p));
+        }
+        SocketOrder::Send(id, message) => {
+            to.u8(1);
+            to.u32(id);
+            write_message(to, &message);
+        }
+        SocketOrder::Close(id, code, reason) => {
+            to.u8(2);
+            to.u32(id);
+            to.option(code, Writer::u16);
+            say(to, &reason);
+        }
+        SocketOrder::Drop(id) => {
+            to.u8(3);
+            to.u32(id);
+        }
+    }
+}
+
+fn read_socket(from: &mut Reader<'_>) -> Result<SocketOrder, Fault> {
+    let (kind, id) = (from.u8()?, from.u32()?);
+    Ok(match kind {
+        0 => SocketOrder::Open(SocketRequest {
+            id,
+            url: text(from, MAX_URL)?,
+            protocols: from.list(MAX_PROTOCOLS, "protocols", |from| text(from, MAX_PROTOCOL))?,
+            worker: None,
+        }),
+        1 => SocketOrder::Send(id, read_message(from)?),
+        2 => SocketOrder::Close(id, from.option(Reader::u16)?, said(from)?),
+        3 => SocketOrder::Drop(id),
+        _ => return Err(Fault::Value("word about a WebSocket")),
+    })
+}
+
 impl Order {
     /// `None` if it is longer than an order may be.
     /// The second is to be dropped once the bytes are sent, see [`Given`].
@@ -130,6 +236,7 @@ impl Order {
                 write_source(to, &b.source);
                 to.list(&b.about, |to, t| to.text(t));
                 to.list(&b.languages, |to, t| to.text(t));
+                to.bool(b.shared);
             }
             Order::Note(note) if is_crowded(&note) => return None,
             Order::Note(note) => {
@@ -167,6 +274,11 @@ impl Order {
                 to.u32(id);
                 write_result(to, result, |_, ()| {});
             }
+            Order::Socket(id, event) => {
+                to.u8(6);
+                to.u32(id);
+                write_event(to, event);
+            }
         }
         Some((std::mem::take(to).finish(), given)).filter(|(bytes, _)| bytes.len() <= MAX_NOTE)
     }
@@ -184,6 +296,7 @@ impl Order {
                 source: read_source(from)?,
                 about: from.list(MAX_ABOUT, "texts", |from| text(from, MAX_URL))?,
                 languages: from.list(2, "languages", |from| text(from, 35))?,
+                shared: from.bool()?,
             }),
             1 => match read_note(from, room)? {
                 Some(note) => Order::Note(note),
@@ -200,6 +313,7 @@ impl Order {
             }
             4 => Order::Data(from.u32()?, bytes(from)?),
             5 => Order::End(from.u32()?, read_result(from, |_| Ok(()))?),
+            6 => Order::Socket(from.u32()?, read_event(from)?),
             _ => return Err(Fault::Value("order")),
         }))
     }
@@ -264,6 +378,16 @@ impl Report {
                 write_note(to, note, room, &mut given);
             }
             Report::Service(ServiceReport::Ended) => to.u8(6),
+            Report::Service(ServiceReport::Socket(order)) => {
+                to.u8(9);
+                // It would be refused there, and the process ended.
+                if let SocketOrder::Open(r) = &order {
+                    if r.protocols.len() > MAX_PROTOCOLS || r.protocols.iter().any(|p| p.len() > MAX_PROTOCOL) || r.url.len() > MAX_URL {
+                        return None;
+                    }
+                }
+                write_socket(to, order);
+            }
             Report::Taken(id, bytes) => {
                 to.u8(7);
                 to.u32(id);
@@ -325,6 +449,7 @@ impl Report {
             6 => ServiceReport::Ended,
             7 => return Ok(Some(Report::Taken(from.u32()?, from.u64()?))),
             8 => return Ok(Some(Report::Busy(from.u32()?))),
+            9 => ServiceReport::Socket(read_socket(from)?),
             _ => return Err(Fault::Value("report")),
         })))
     }
@@ -353,6 +478,11 @@ mod tests {
         there(ServiceReport::Need { kind: WorkerScriptKind::ModuleImport, url: "https://a.test/m.js".into() });
         there(ServiceReport::Error(JsError { kind: JsErrorKind::Exception, message: "m".into(), url: "u".into(), line: 1, column: 2, stack: "s".into() }));
         there(ServiceReport::Note(ServiceNote { body: Some(vec![1, 2]), ..ServiceNote::new("chunk", 4, vec!["t".into()]) }));
+        let request = SocketRequest { id: 5, url: "wss://a.test/".into(), protocols: vec!["p".into()], worker: None };
+        there(ServiceReport::Socket(SocketOrder::Open(request)));
+        there(ServiceReport::Socket(SocketOrder::Send(5, SocketMessage::Binary(vec![1]))));
+        there(ServiceReport::Socket(SocketOrder::Close(5, Some(1000), "r".into())));
+        there(ServiceReport::Socket(SocketOrder::Drop(5)));
         let request = FetchRequest {
             id: 3,
             url: "https://a.test/".into(),
@@ -382,9 +512,20 @@ mod tests {
         let room = ParcelRoom::default();
         let back = |order: Order| Order::unpack(&order.pack(&room).unwrap().0, &room).unwrap().unwrap();
         let source = WorkerSource { url: "https://a.test/sw.js".into(), mime: "text/javascript".into(), source: "0".into(), allow_eval: true };
-        let begin = Beginning { jitless: true, module: false, source: source.clone(), about: vec!["1".into()], languages: vec!["de".into()] };
+        let begin = Beginning { jitless: true, module: false, source: source.clone(), about: vec!["1".into()], languages: vec!["de".into()], shared: true };
         let Order::Begin(b) = back(Order::Begin(begin)) else { panic!("something else") };
+        assert!(b.shared);
         assert_eq!((b.jitless, b.module, b.source, b.about.len(), b.languages), (true, false, source.clone(), 1, vec!["de".to_owned()]));
+        for event in [
+            SocketEvent::Opened { protocol: "p".into(), extensions: String::new() },
+            SocketEvent::Message(SocketMessage::Text("\u{e4}".into())),
+            SocketEvent::Closed(SocketClose { code: Some(1000), reason: "r".into() }),
+            SocketEvent::Failed("no".into()),
+            SocketEvent::Sent(3),
+        ] {
+            let said = format!("{event:?}");
+            assert!(matches!(back(Order::Socket(7, event)), Order::Socket(7, e) if format!("{e:?}") == said));
+        }
         let Order::Script(kind, _, Ok(found)) = back(Order::Script(WorkerScriptKind::Import, "u".into(), Ok(source.clone()))) else { panic!("something else") };
         assert_eq!((kind, found), (WorkerScriptKind::Import, source));
         let answer = FetchResponse { status: 200, url: "u".into(), headers: vec![("k".into(), "v".into())], body: vec![1] };

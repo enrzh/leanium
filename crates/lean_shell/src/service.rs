@@ -25,6 +25,8 @@
 //!   integrity. What nobody may read stays here ([`Veil`]): script has a name for it.
 //! * No answer or a late one leads to the network, an error is what the document
 //!   gets.
+//! * Shared workers (`shared`) use the same engine and the same guests, but need no
+//!   registration and no secure document: a [`Guest`] that `serves` not has only those.
 //! * A worker without work ends after [`IDLE`], and there are never more than
 //!   [`MAX_ALIVE`].
 
@@ -34,6 +36,7 @@ mod jobs;
 mod keeper;
 mod orders;
 mod serve;
+mod shared;
 mod shelf;
 
 use std::collections::{HashMap, VecDeque};
@@ -217,6 +220,8 @@ struct State {
     running: Vec<Arc<Running>>,
     errands: errands::Errands,
     net: Weak<Client>,
+    /// Those that documents share, also some that are ending.
+    shared: Vec<Arc<shared::Shared>>,
     /// Who starts a process for a worker, if they run in some.
     starter: Option<Starter>,
 }
@@ -378,6 +383,20 @@ impl State {
         self.running_at(place).find(|w| w.version == version && !w.is_over()).cloned()
     }
 
+    /// Ends the service worker that has had nothing to do for the longest time.
+    fn end_idle(&mut self) -> Result<(), String> {
+        let idle = self.running.iter().filter(|w| w.is_idle()).min_by_key(|w| w.last_used());
+        idle.ok_or("too many service workers run")?.end();
+        self.running.retain(|w| !w.is_over());
+        Ok(())
+    }
+
+    /// For one more worker of either kind.
+    fn make_room(&mut self) -> Result<(), String> {
+        self.running.retain(|w| !w.is_over());
+        if self.running.len() + self.shared.len() >= shared::MAX_TOGETHER { self.end_idle() } else { Ok(()) }
+    }
+
     /// Has the worker of a version run. One that is `new` is given with its
     /// registration, which does not have it yet.
     fn run(&mut self, hub: &Arc<Hub>, place: &Place, version: u32, new: Option<u32>) -> Result<Arc<Running>, String> {
@@ -386,10 +405,9 @@ impl State {
         }
         self.running.retain(|w| !w.is_over());
         if self.running.len() >= MAX_ALIVE {
-            let idle = self.running.iter().filter(|w| w.is_idle()).min_by_key(|w| w.last_used());
-            idle.ok_or("too many service workers run")?.end();
-            self.running.retain(|w| !w.is_over());
+            self.end_idle()?;
         }
+        self.make_room()?;
         let net = self.net.upgrade().ok_or("the profile is closed")?;
         let part = self.parts.get_mut(place).ok_or("the user has removed the data of the site")?;
         let registration = part.registrations.iter().find(|r| new == Some(r.id) || r.slots.contains(&Some(version)));
@@ -412,7 +430,8 @@ impl State {
     }
 }
 
-/// A document that may have service workers. Dropping it says that it is gone.
+/// A document that may have service workers or shared ones. Dropping it says that it is
+/// gone.
 pub(crate) struct Guest {
     hub: Arc<Hub>,
     place: Place,
@@ -421,6 +440,10 @@ pub(crate) struct Guest {
     url: Url,
     framing: Option<Arc<Framing>>,
     post: Arc<Post>,
+    /// Whether it may have service workers, and so has a seat.
+    serves: bool,
+    /// For channels in this process.
+    group: Mutex<Option<BroadcastGroup>>,
 }
 
 impl std::fmt::Debug for Guest {
@@ -432,7 +455,8 @@ impl std::fmt::Debug for Guest {
 impl Drop for Guest {
     fn drop(&mut self) {
         let mut state = lock(&self.hub.state);
-        let Some(part) = state.parts.get_mut(&self.place) else { return };
+        self.leave_shared(&state.shared);
+        let Some(part) = state.parts.get_mut(&self.place).filter(|_| self.serves) else { return };
         part.seats.retain(|s| s.id != self.id);
         if part.is_empty() {
             state.parts.remove(&self.place);
@@ -450,6 +474,12 @@ pub(crate) fn may_have(page: &PageSecurity) -> bool {
     page.origin().is_origin_of(url) && !page.origin().is_opaque() && is_eligible(url, framing.as_deref())
 }
 
+/// Whether a document may have shared workers: one of the web that has the origin of its
+/// address.
+pub(crate) fn may_share(page: &PageSecurity) -> bool {
+    matches!(page.url().scheme(), "http" | "https") && page.origin().is_origin_of(page.url())
+}
+
 /// To be called before a document is fetched for a page that stays open.
 pub(crate) fn prepare(jitless: bool) {
     // Frames that a page process asks for come without the options of the user, and are no
@@ -463,9 +493,10 @@ pub(crate) fn prepare(jitless: bool) {
 /// worker, unless the user has asked for a page without.
 pub(crate) fn welcome(client: &Arc<Client>, page: &PageSecurity, bare: bool) {
     // The one of a page asks the browser, which knows them all.
-    if is_in_page_process() || !may_have(page) {
+    if is_in_page_process() || !may_share(page) {
         return;
     }
+    let serves = may_have(page);
     let framing = page.framing();
     let mut url = page.url().clone();
     url.set_fragment(None);
@@ -479,7 +510,12 @@ pub(crate) fn welcome(client: &Arc<Client>, page: &PageSecurity, bare: bool) {
         framing: framing.clone(),
         url: url.clone(),
         post: Arc::default(),
+        serves,
+        group: Mutex::default(),
     };
+    if !serves {
+        return page.set_guest(Arc::new(guest));
+    }
     let stale = {
         let state = &mut *lock(&hub.state);
         let part = state.part(client.profile(), &place, framing.as_ref());
@@ -506,6 +542,7 @@ pub(crate) fn clear(profile: &Profile, is_of: &dyn Fn(&str, &str) -> bool) {
             running.end();
         }
     }
+    state.shared.iter().filter(|w| is_of(&w.place.origin, &w.place.site)).for_each(|w| w.end());
     state.running.retain(|w| !w.is_over());
     hub.turn.notify_all();
 }
@@ -529,6 +566,8 @@ impl Guest {
     pub fn listen(&self, bell: Bell, group: Option<BroadcastGroup>) {
         self.post.listen(bell);
         let Some(group) = group else { return };
+        let old = lock(&self.group).replace(group.clone());
+        drop(old);
         let old = lock(&self.hub.state).parts.get_mut(&self.place).and_then(|part| part.group.replace(group));
         // Without the lock.
         drop(old);
@@ -549,6 +588,13 @@ impl Guest {
 
     /// What script of the document wants. `page` is what it may do now.
     pub fn told(&self, note: ServiceNote, page: &PageSecurity) -> Result<String, String> {
+        if note.what == "shared-connect" {
+            self.share(note, page);
+            return Ok(String::new());
+        }
+        if !self.serves {
+            return Err("there are no service workers here".into());
+        }
         let ServiceNote { what, id, texts, parcel, .. } = note;
         let text = |i: usize| texts.get(i).map_or("", String::as_str);
         // Dropped after the lock.

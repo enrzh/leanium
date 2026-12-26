@@ -7,6 +7,10 @@
 //! process of a worker names nobody: there is one worker in it, and the browser knows
 //! which.
 //!
+//! Shared workers go the same way: a page asks for one with a note ([`Serve::Say`]), the
+//! browser looks for the one that the document may share, and its script runs in a process
+//! that is told [`Down::Work`](crate::still::Down::Work).
+//!
 //! What is said is a note, an order or a report of `lean_shell`, as bytes that this
 //! crate does not look at, in pieces ([`Piece`]). The pieces of one stay together. All of
 //! it is in the bulk lane, so that it stays in order and a flood waits.

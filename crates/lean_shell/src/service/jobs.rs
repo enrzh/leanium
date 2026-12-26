@@ -70,7 +70,7 @@ fn is_odd(url: &Url) -> bool {
 }
 
 /// Fetches a script. Nothing answers this but the network.
-fn fetch(client: &Arc<Client>, page: &PageSecurity, request: &SubresourceRequest, fresh: bool, follows: bool, most: usize) -> Result<SubresourceResponse, String> {
+pub(super) fn fetch(client: &Arc<Client>, page: &PageSecurity, request: &SubresourceRequest, fresh: bool, follows: bool, most: usize) -> Result<SubresourceResponse, String> {
     let options = FetchOptions {
         cache: if fresh { FetchCache::NoCache } else { FetchCache::Default },
         redirect: if follows { FetchRedirect::Follow } else { FetchRedirect::Error },
@@ -79,7 +79,7 @@ fn fetch(client: &Arc<Client>, page: &PageSecurity, request: &SubresourceRequest
     fetch_for_service(client, page, request, options, TIMEOUT, most)
 }
 
-fn text_of(response: SubresourceResponse) -> Result<(Script, Vec<(String, String)>), String> {
+pub(super) fn text_of(response: SubresourceResponse) -> Result<(Script, Vec<(String, String)>), String> {
     let response = response.into_internal();
     if !(200..300).contains(&response.status) {
         return Err(format!("HTTP {}", response.status));

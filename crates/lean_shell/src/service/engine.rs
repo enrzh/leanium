@@ -1,4 +1,4 @@
-//! Where the script of a service worker runs: in this process, or, if pages have
+//! Where the script of a service worker, or a shared one, runs: in this process, or, if pages have
 //! processes of their own, in one like theirs. That is started by whoever starts those
 //! (a [`Starter`]); what goes to and fro is in `orders`.
 //!
@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use lean_ipc::frame_want::FIRST;
 use lean_ipc::serve::Piece;
-use lean_js::{BroadcastGroup, FetchResponse, ParcelRoom, ResponseInfo, ServiceNote, ServiceReport, ServiceStart, ServiceWorker, WorkerScriptKind, WorkerSource};
+use lean_js::{BroadcastGroup, FetchResponse, ParcelRoom, ResponseInfo, ServiceNote, ServiceReport, ServiceStart, ServiceWorker, SocketEvent, SocketOrder, WorkerScriptKind, WorkerSource};
 use lean_net::{Client, ClientConfig, Profile};
 
 use super::orders::{Beginning, Order, Report};
@@ -112,6 +112,25 @@ struct Seen {
     heard: Instant,
     /// Since when script runs.
     busy: Option<Instant>,
+}
+
+/// Counts an event of a WebSocket among what is arriving, see [`ServiceWorker::socket`].
+fn count(bodies: &mut HashMap<u32, (u64, u64)>, id: u32, event: &SocketEvent) {
+    let key = ServiceWorker::socket_key(id);
+    match event {
+        SocketEvent::Opened { .. } => {
+            bodies.insert(key, (0, 0));
+        }
+        SocketEvent::Message(message) => {
+            if let Some(body) = bodies.get_mut(&key) {
+                body.0 += message.cost() as u64;
+            }
+        }
+        SocketEvent::Sent(_) => {}
+        SocketEvent::Closed(_) | SocketEvent::Failed(_) => {
+            bodies.remove(&key);
+        }
+    }
 }
 
 /// The way to such a process.
@@ -234,7 +253,12 @@ impl Far {
                 Err(why) => Err(why),
             };
             match report {
-                Ok(Some(Report::Service(report))) => return Some(report),
+                Ok(Some(Report::Service(report))) => {
+                    if let ServiceReport::Socket(SocketOrder::Drop(id)) = &report {
+                        lock(&self.bodies).remove(&ServiceWorker::socket_key(*id));
+                    }
+                    return Some(report);
+                }
                 Ok(Some(Report::Taken(id, bytes))) => {
                     if let Some(body) = lock(&self.bodies).get_mut(&id) {
                         body.1 = bytes.min(body.0);
@@ -278,9 +302,9 @@ impl Engine {
         if let Some(starter) = starter {
             return Far::start(plan, starter).map(Engine::Far);
         }
-        let Beginning { jitless, module, source, about, languages } = plan.begin;
+        let Beginning { jitless, module, source, about, languages, shared } = plan.begin;
         let databases = crate::databases::of(&plan.profile, &plan.place.origin, &plan.place.site);
-        let start = ServiceStart { config: keeper::config(jitless, &languages), module, source, about, databases, group: plan.group };
+        let start = ServiceStart { config: keeper::config(jitless, &languages), module, source, about, databases, group: plan.group, shared };
         ServiceWorker::start(start).map(Engine::Here)
     }
 
@@ -355,6 +379,16 @@ impl Engine {
         }
     }
 
+    pub fn socket(&self, id: u32, event: SocketEvent) {
+        match self {
+            Engine::Here(worker) => worker.socket(id, event),
+            Engine::Far(far) => {
+                count(&mut lock(&far.bodies), id, &event);
+                far.push(Order::Socket(id, event));
+            }
+        }
+    }
+
     pub fn end(&self, id: u32, result: Result<(), String>) {
         match self {
             Engine::Here(worker) => worker.end(id, result),
@@ -378,11 +412,11 @@ struct Here {
 
 impl Here {
     fn begin(begin: Beginning) -> Result<Here, String> {
-        let Beginning { jitless, module, source, about, languages } = begin;
+        let Beginning { jitless, module, source, about, languages, shared } = begin;
         // Both are with the browser, and go by its record.
         let databases = crate::far::databases::elsewhere(Some(FIRST));
         let group = BroadcastGroup::default().through(Arc::new(crate::far::casts::Casts(FIRST)));
-        let start = ServiceStart { config: keeper::config(jitless, &languages), module, source, about, databases, group: Some(group) };
+        let start = ServiceStart { config: keeper::config(jitless, &languages), module, source, about, databases, group: Some(group), shared };
         Ok(Here { worker: ServiceWorker::start(start)?, bodies: Mutex::default() })
     }
 
@@ -407,6 +441,10 @@ impl Here {
                 lock(&self.bodies).remove(&id);
                 self.worker.end(id, result);
             }
+            Order::Socket(id, event) => {
+                count(&mut lock(&self.bodies), id, &event);
+                self.worker.socket(id, event);
+            }
         }
         Ok(())
     }
@@ -419,17 +457,28 @@ impl Here {
             // The browser waits until script has read enough.
             let (open, unread) = {
                 let bodies = lock(&self.bodies);
-                (!bodies.is_empty(), bodies.values().any(|(come, told)| come > told))
+                // A connection can rest for hours.
+                let is_socket = |key: u32| ServiceWorker::socket_key(key) == key;
+                (bodies.keys().any(|key| !is_socket(*key)), bodies.values().any(|(come, told)| come > told))
             };
             let nap = if unread { 5 } else if open { 20 } else { 200 };
             if let Some(report) = self.worker.next(Duration::from_millis(nap)) {
                 let ends = matches!(report, ServiceReport::Ended);
+                let mut opens = None;
+                match &report {
+                    ServiceReport::Socket(SocketOrder::Drop(id)) => drop(lock(&self.bodies).remove(&ServiceWorker::socket_key(*id))),
+                    ServiceReport::Socket(SocketOrder::Open(request)) => opens = Some(request.id),
+                    _ => {}
+                }
                 let asks = match &report {
                     ServiceReport::Fetch(what) => Some(what.0.id),
                     _ => None,
                 };
                 let Some((bytes, _given)) = Report::Service(report).pack(room) else {
                     // It is longer than anything that is sent.
+                    if let Some(id) = opens {
+                        self.worker.socket(id, SocketEvent::Failed("the request is too long".to_owned()));
+                    }
                     asks.into_iter().for_each(|id| self.worker.fetched(id, Err("network error".to_owned()), None, false));
                     continue;
                 };
@@ -515,7 +564,7 @@ mod tests {
         let page = PageSecurity::new(&url, &[], None);
         let source = WorkerSource { url: url.to_string(), mime: "text/javascript".into(), source: "0".into(), allow_eval: true };
         Plan {
-            begin: Beginning { jitless: true, module: false, source, about: Vec::new(), languages: Vec::new() },
+            begin: Beginning { jitless: true, module: false, source, about: Vec::new(), languages: Vec::new(), shared: false },
             place: Place { origin: place.into(), site: page.cache_site() },
             page,
             group: None,
