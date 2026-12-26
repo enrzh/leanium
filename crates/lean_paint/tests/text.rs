@@ -112,6 +112,28 @@ fn weight_and_style_pick_other_faces() {
     assert!(w(&system.clone().with_weight(800)) > w(&system));
 }
 
+/// Two slanted faces of this family say that they are upright.
+#[cfg(target_os = "macos")]
+#[test]
+fn upright_text_is_never_slanted() {
+    let fonts = FontContext::new();
+    let request = |weight, italic| {
+        FontRequest::new([FontFamily::Named("Helvetica Neue".into())]).with_weight(weight).with_italic(italic)
+    };
+    for weight in [100, 200, 300, 400, 500, 600, 700, 900] {
+        let [upright, slanted] = [false, true].map(|italic| {
+            // The left edge of the ink moves up the letter if it is slanted.
+            let picture = page(&fonts, &[("l", request(weight, italic), 160.0)], 200, 200, 1.0);
+            let left = |y: usize| {
+                let row = &picture.data()[y * 200 * 4..(y + 1) * 200 * 4];
+                row.chunks(4).position(|p| p[0] < 128).expect("ink") as i32
+            };
+            left(60) - left(130)
+        });
+        assert!(upright.abs() <= 1 && slanted > 10, "{weight}: {upright} {slanted}");
+    }
+}
+
 #[test]
 fn unknown_families_fall_through() {
     let fonts = FontContext::new();

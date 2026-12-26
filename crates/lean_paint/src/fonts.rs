@@ -816,6 +816,7 @@ impl Inner {
         let info = self.family(family)?;
         let index =
             info.match_index(attributes.width, attributes.style, attributes.weight, true)?;
+        let index = upright(info.fonts(), index);
         let face = info.fonts().get(index)?;
         let synthesis = face.synthesis(attributes.width, attributes.style, attributes.weight);
         let opsz = face
@@ -1191,4 +1192,31 @@ fn is_emoji_by_default(c: char) -> bool {
         | 0x1F1E6..=0x1F202 | 0x1F21A | 0x1F22F | 0x1F232..=0x1F23A | 0x1F250..=0x1F251
         | 0x1F300..=0x1F64F | 0x1F680..=0x1F6FF | 0x1F7E0..=0x1F7EB | 0x1F900..=0x1F9FF
         | 0x1FA70..=0x1FAFF)
+}
+
+/// Two faces of Helvetica Neue, Medium Italic and Thin Italic, do not say where it is
+/// asked for that they are slanted. One that has a double by what it says of itself is
+/// not taken if only its name tells that it is.
+fn upright(fonts: &[FontInfo], index: usize) -> usize {
+    let same = |a: &FontInfo, b: &FontInfo| {
+        (a.width(), a.style(), a.weight()) == (b.width(), b.style(), b.weight())
+    };
+    let slanted = |face: &FontInfo| {
+        let Some(data) = face.load(None) else {
+            return false;
+        };
+        let Ok(font) = skrifa::FontRef::from_index(data.as_ref(), face.index()) else {
+            return false;
+        };
+        let mut names = skrifa::MetadataProvider::localized_strings(&font, skrifa::string::StringId::SUBFAMILY_NAME);
+        names.any(|name| name.chars().collect::<String>().ends_with("Italic"))
+    };
+    let Some(face) = fonts.get(index).filter(|f| f.style() == FontStyle::Normal) else {
+        return index;
+    };
+    let mut others = (0..fonts.len()).filter(|i| *i != index && same(&fonts[*i], face)).peekable();
+    if others.peek().is_none() || !slanted(face) {
+        return index;
+    }
+    others.find(|i| !slanted(&fonts[*i])).unwrap_or(index)
 }
