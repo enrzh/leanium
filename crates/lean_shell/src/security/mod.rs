@@ -2,6 +2,7 @@
 //!
 //! * `origin`: origins, sites and referrer policies (HTML, Referrer Policy).
 //! * `csp`: Content Security Policy Level 3.
+//! * `blocked`: the filter lists of the user.
 //! * `integrity`: Subresource Integrity.
 //! * `preloads`: what `<link rel=preload>` has sent for, until it is used.
 //! * `page`: [`PageSecurity`], what a document is and allows, and its inline content.
@@ -63,6 +64,7 @@
 //! ([`lean_net::ClientConfig::test_address_spaces`]).
 
 mod ahead;
+mod blocked;
 mod csp;
 mod documents;
 mod fetch;

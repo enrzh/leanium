@@ -9,12 +9,16 @@ use super::frame::{Embedding, Framing};
 use super::navigate::Initiator;
 use super::origin::Origin;
 use super::page::PageSecurity;
+use crate::blocker::Tally;
 
 impl PageSecurity {
     /// For the requests of a service worker: under the policies that came with
     /// its script, and below the same site as its documents.
     pub(crate) fn of_service(url: &Url, headers: &[(String, String)], space: AddressSpace, framing: Option<Arc<Framing>>) -> PageSecurity {
         let mut page = PageSecurity::new(url, headers, Some(space));
+        if let Some(top) = framing.as_ref().and_then(|f| f.hosts().last()) {
+            page.tally = Arc::new(Tally::of(top));
+        }
         page.framing = framing;
         page.silent = true;
         page

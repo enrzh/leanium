@@ -9,6 +9,7 @@ use lean_net::{AddressSpace, CacheMode};
 use lean_style::Url;
 
 use super::violation::Violations;
+use crate::blocker::Tally;
 use crate::far::guests::FarGuest;
 use crate::service::Guest;
 use super::ahead::Ahead;
@@ -55,6 +56,8 @@ pub struct PageSecurity {
     /// In the process of a page: the number by which the browser knows the
     /// document, and with that what is in it and has its origin.
     pub(super) document: Option<u32>,
+    /// What the blocker has refused on the page, with its frames and workers.
+    pub(super) tally: Arc<Tally>,
     shared: Arc<Shared>,
 }
 
@@ -139,6 +142,7 @@ impl PageSecurity {
             tab: Confinement::default(),
             seen_meta: Vec::new(),
             document: None,
+            tally: Arc::new(Tally::of(url)),
             shared: Arc::default(),
         }
     }
@@ -218,7 +222,7 @@ impl PageSecurity {
 
     /// For a worker of the page, whose notes are among those of the page.
     pub(crate) fn beside(self, page: &PageSecurity) -> PageSecurity {
-        PageSecurity { shared: page.shared.clone(), silent: true, document: page.document, ..self }
+        PageSecurity { shared: page.shared.clone(), silent: true, document: page.document, tally: page.tally.clone(), ..self }
     }
 
     /// The same rules, but the page does not hear of what they refuse.

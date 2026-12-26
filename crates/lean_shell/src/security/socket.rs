@@ -7,6 +7,7 @@ use lean_style::Url;
 use super::csp::{CspSubject, CspUse};
 use super::origin::{is_trustworthy, Origin};
 use super::page::{short, PageSecurity};
+use crate::blocker::Kind;
 
 impl PageSecurity {
     /// What to ask the network for, for a `new WebSocket()` of the page or of a
@@ -42,6 +43,7 @@ impl PageSecurity {
             url = secure;
         }
         self.check_url(CspUse::Connect, &url, CspSubject::default())?;
+        self.check_blocker(profile, &url, Kind::Socket)?;
         // Of the same site if a request over HTTP would be.
         let mut like = url.clone();
         let twin = if url.scheme() == "wss" { "https" } else { "http" };

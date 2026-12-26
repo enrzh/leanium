@@ -30,7 +30,7 @@ pub(crate) use served::fetch_for_service;
 
 pub use broker::{Pieces, StreamPart};
 pub use upload::Upload;
-pub(crate) use broker::{ask_for_frame, document_of, installed as is_in_page_process};
+pub(crate) use broker::{ask_for_frame, ask_plainly, document_of, installed as is_in_page_process};
 
 /// Lifetime of a preflight result without `Access-Control-Max-Age`, and the
 /// longest one accepted.
@@ -306,6 +306,9 @@ fn is_safelisted_response_header(name: &str) -> bool {
 /// are no cookies and nothing that a content security policy covers. `files`
 /// is how many will be wanted from there at once.
 pub(crate) fn preconnect(client: &Client, page: &PageSecurity, url: &Url, files: usize) {
+    if page.is_blocked(client.profile(), url, crate::blocker::Kind::Script) {
+        return;
+    }
     client.preconnect_many_for(url.as_str(), files, Some(&page.cache_site()), AddressPolicy::AtLeast(page.space));
 }
 
@@ -537,6 +540,8 @@ fn ask(call: &Call, how: Option<&Carriage>, mut sink: Option<&mut dyn FnMut(Part
         upgrade(client, page, &mut url, request.destination)?;
         let subject = subject_of(request, (redirects > 0).then_some(&asked));
         page.check_url(request.destination.csp(), &url, subject).map_err(Failure::Refused)?;
+        let last = how.is_some_and(|how| how.unhurried);
+        page.check_blocker(client.profile(), &url, request.destination.kind(last)).map_err(Failure::Refused)?;
 
         match url.scheme() {
             "data" => {}

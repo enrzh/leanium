@@ -11,6 +11,7 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use lean_ipc::still::{Down, Up};
+use lean_ipc::want::{Got, MAX_PIECE};
 use lean_net::WsBudget;
 use lean_shell::far::{Attendant, Caster, Decoders, Heard, Keeper, Painters, Share, Speakers, Taken, MAX_SPEAKERS};
 use lean_shell::security::Documents;
@@ -91,6 +92,7 @@ pub(super) struct Help {
     flows: Arc<Flows>,
     uploads: Arc<Uploads>,
     painters: Painters,
+    tell: Box<dyn Fn(u64, Down) -> bool + Send + Sync>,
 }
 
 impl Help {
@@ -103,7 +105,7 @@ impl Help {
         let caster = Caster::new(documents.clone(), tell.clone());
         let attendant = Attendant::new(documents.clone(), tell.clone());
         let painters = Painters::new(documents.site_of_home(), move |about, news, file| draw(about, Down::Gl(news), file));
-        Help { painters, documents, sockets, decoders: Decoders::new(tell.clone()), speakers: Speakers::new(common.speakers, tell), keeper, caster, attendant, flows, uploads }
+        Help { painters, documents, sockets, decoders: Decoders::new(tell.clone()), speakers: Speakers::new(common.speakers, tell.clone()), keeper, caster, attendant, flows, uploads, tell: Box::new(tell) }
     }
 
     /// When the page was heard last.
@@ -128,6 +130,12 @@ impl Help {
             Up::Flow(word) => self.flows.hear(about, word),
             Up::Part(piece) => self.uploads.hear(about, piece)?,
             Up::Want(want) => {
+                // Styles wait for it, so it does not wait behind requests.
+                if let Some(answer) = self.documents.hiding(&want) {
+                    let head = Got { length: answer.len() as u32, ..Got::default() };
+                    let _ = (self.tell)(about, Down::Got(head)) && answer.chunks(MAX_PIECE).all(|piece| (self.tell)(about, Down::Piece(piece.to_vec())));
+                    return Ok(None);
+                }
                 // Before anything that is said of it.
                 if want.stream {
                     self.flows.begin(about);

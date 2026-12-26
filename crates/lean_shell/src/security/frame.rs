@@ -17,6 +17,7 @@ use lean_net::{AddressPolicy, AddressSpace, CookieContext, CookiePartition, Prof
 use lean_style::Url;
 
 use super::csp::{CspSubject, CspUse, Policy};
+use crate::blocker::Kind;
 use super::fullscreen::Grant;
 use super::navigate::Confinement;
 use super::origin::{is_trustworthy, Origin};
@@ -228,7 +229,8 @@ impl Embedding {
             return Err("the document contains itself".into());
         }
         let subject = CspSubject { redirected_from: from, ..CspSubject::default() };
-        self.by.check_url(CspUse::Frame, url, subject)
+        self.by.check_url(CspUse::Frame, url, subject)?;
+        self.by.check_blocker(profile, url, Kind::Frame)
     }
 
     /// Whether the document wants to be shown there. `X-Frame-Options` only
@@ -324,6 +326,7 @@ impl Embedding {
         page.tab = self.by.tab.clone();
         page.secure |= self.framing.secure;
         page.framing = Some(self.framing.clone());
+        page.tally = self.by.tally.clone();
         page
     }
 }
