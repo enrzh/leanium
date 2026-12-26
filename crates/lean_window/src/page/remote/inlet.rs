@@ -82,7 +82,7 @@ impl<T> Drop for Inlet<T> {
 }
 
 /// Messages that are kept because something else is waited for. As that is not read
-/// on demand, too much of it is a fault.
+/// on demand, too much of it is a fault, or refused.
 pub(super) struct Backlog<T> {
     all: std::collections::VecDeque<(usize, T)>,
     bytes: usize,
@@ -104,6 +104,10 @@ impl<T> Backlog<T> {
         self.bytes = bytes;
         self.all.push_back((size, message));
         true
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.all.is_empty()
     }
 
     pub fn pop(&mut self) -> Option<T> {
@@ -154,6 +158,6 @@ mod tests {
         assert_eq!(kept.pop(), Some('a'));
         assert!(kept.push((60, 'd')) && kept.push((0, 'e')) && !kept.push((0, 'f')));
         assert_eq!([kept.pop(), kept.pop(), kept.pop(), kept.pop()], [Some('c'), Some('d'), Some('e'), None]);
-        assert_eq!(kept.bytes, 0);
+        assert!(kept.bytes == 0 && kept.is_empty());
     }
 }

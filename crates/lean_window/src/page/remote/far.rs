@@ -21,9 +21,10 @@
 //! Nothing here waits for a process of frames, not even for its start: that is done
 //! on a thread. One that does not read is given up by the connection.
 //!
-//! Requests, sockets and loudspeakers are counted for all of the page. What comes in
-//! at sockets is counted for all frames together, beside the page. Decoders are
-//! counted by the job as ever.
+//! Requests, sockets, loudspeakers and bytes that wait are counted for all of the page,
+//! and its frames here have at most half of each together, see `lean_shell::far::Share`.
+//! What comes in at sockets is counted for all frames together, beside the page. Decoders
+//! are counted by the job as ever.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -262,8 +263,8 @@ pub(super) struct Far {
     /// The documents in the process of the page, and the way there.
     home: Arc<Documents>,
     page: Port,
-    /// Requests of the page and all its frames, and what else these share.
-    loading: Arc<AtomicUsize>,
+    /// What all of them may have of the requests of the page, and of what else there is.
+    loading: Share,
     common: Common,
     dark: bool,
     images: bool,
@@ -317,7 +318,7 @@ impl Far {
             dialogs: dialogs.clone(),
             home: process.documents.clone(),
             page: process.port.clone(),
-            loading: process.loading.clone(),
+            loading: process.loading.for_frames(),
             common: process.common.for_frames(),
             dark,
             images,
