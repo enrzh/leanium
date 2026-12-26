@@ -44,9 +44,11 @@ use crate::tiles::{
 use crate::tiles::TILE;
 use crate::ui::{self, Toolbar, Zone};
 use crate::urlbar::{interpret, written, LineEdit, Motion};
+use crate::zoom::Way;
 
 mod dialogs;
 mod leave;
+mod zoom;
 
 /// After this long without movement, tiles outside the view are dropped.
 const TIDY_DELAY: Duration = Duration::from_secs(2);
@@ -788,6 +790,8 @@ pub struct Browser {
     tidy_at: Option<Instant>,
     /// The keys that delete browsing data were pressed once.
     clear_until: Option<Instant>,
+    /// The bar tells the size of the page; see `zoom.rs`.
+    zoom_until: Option<Instant>,
     /// The window is being closed; see `leave.rs`.
     quit: leave::Quit,
     loading_at: Option<Instant>,
@@ -947,6 +951,7 @@ impl Browser {
             resize_at: None,
             tidy_at: None,
             clear_until: None,
+            zoom_until: None,
             quit: Default::default(),
             loading_at: None,
             input_at: None,
@@ -1053,15 +1058,6 @@ impl Browser {
         )
     }
 
-    fn viewport(&self) -> Viewport {
-        let a = self.page_area();
-        Viewport {
-            width: a.w as f32 / self.scale,
-            height: a.h as f32 / self.scale,
-            device_pixel_ratio: self.scale,
-        }
-    }
-
     // ----- state for the owner and for scripts -----
 
     /// Whether something changed since the last frame.
@@ -1131,6 +1127,7 @@ impl Browser {
             self.resize_at,
             self.tidy_at,
             self.clear_until,
+            self.zoom_until,
             self.loading_at,
             self.hover_at,
             self.bars_at,
@@ -1523,7 +1520,7 @@ impl Browser {
         // The address bar shows this while the page loads.
         let mut to = to;
         to.url = written(to.url);
-        let viewport = self.viewport();
+        let viewport = self.viewport_for(&to.url);
         let visible = index == self.active;
         let Some(t) = self.tabs.get_mut(index) else {
             return;
@@ -1683,6 +1680,8 @@ impl Browser {
     /// Deletes cookies, caches and everything else that sites have left. Open
     /// pages stay as they are.
     pub fn clear_data(&self) {
+        // They tell where the user has been.
+        self.store().zooms.clear(self.shared.client.profile());
         let shared = self.shared.clone();
         // The disk may be slow.
         let _ = std::thread::Builder::new().name("clear".into()).spawn(move || {
@@ -2013,7 +2012,7 @@ impl Browser {
                 }
             }
             if let Some(l) = self.tab().and_then(|t| t.loading.as_ref()).filter(|_| self.resize_at.is_none()) {
-                l.page.send(Command::Resize(viewport));
+                l.page.send(Command::Resize(self.viewport_for(l.info.as_ref().map_or(&l.url, |i| &i.url))));
             }
         }
         self.settle_wheel(done, now);
@@ -2067,6 +2066,9 @@ impl Browser {
         }
         if self.clear_until.is_some_and(|t| now >= t) {
             self.clear_until = None;
+        }
+        if self.zoom_until.take_if(|t| now >= *t).is_some() {
+            self.toolbar_dirty = true;
         }
         if self.alarmed.swap(false, Ordering::AcqRel) || now >= self.tend_at {
             self.tend(now);
@@ -2154,7 +2156,7 @@ impl Browser {
     }
 
     fn on_event(&mut self, index: usize, id: u64, event: PageEvent, now: Instant) {
-        let (active, viewport) = (index == self.active, self.viewport());
+        let (active, viewport) = (index == self.active, self.viewport_of(index));
         let Some(t) = self.tabs.get_mut(index) else {
             return;
         };
@@ -2465,7 +2467,9 @@ impl Browser {
 
     /// Replaces the current page by the one that was loading.
     fn commit(&mut self, index: usize, now: Instant) {
-        let viewport = self.viewport();
+        // It may have been led to another site on the way.
+        let loaded = self.tabs.get(index).and_then(|t| t.loading.as_ref()?.info.as_ref());
+        let viewport = self.viewport_for(loaded.map_or("", |i| i.url.as_str()));
         let active = index == self.active;
         let Some(t) = self.tabs.get_mut(index) else {
             return;
@@ -2571,7 +2575,7 @@ impl Browser {
 
     /// Shows the layout for the new window size at the same place of the page.
     fn adopt_layout(&mut self, index: usize) {
-        let viewport = self.viewport();
+        let viewport = self.viewport_of(index);
         let Some(s) = self.tabs.get_mut(index).and_then(|t| t.shown.as_mut()) else {
             return;
         };
@@ -2803,7 +2807,8 @@ impl Browser {
 
     /// Tells the page what the pointer does.
     fn send_pointer(&mut self, kind: MouseKind, mods: Mods) {
-        let point = (self.pointer.0, self.pointer.1 - ui::HEIGHT);
+        let point = self.page_point();
+        let point = (point.x, point.y);
         if let Some(s) = self.shown_mut() {
             let number = s.page.send(Command::Mouse { kind, point, mods });
             if kind != MouseKind::Move {
@@ -2881,16 +2886,18 @@ impl Browser {
         let p = s.live.popup.as_ref()?;
         let (x, y) = if p.fixed { (0.0, 0.0) } else { s.scroll.offset() };
         let (w, h) = (self.size.0 as f32 / self.scale, self.size.1 as f32 / self.scale);
-        let (left, top) = (p.rect.x - x, p.rect.y - y + ui::HEIGHT);
-        let below = h - top - p.rect.height;
+        let enlarged = self.enlarged();
+        let (left, top) = ((p.rect.x - x) * enlarged, (p.rect.y - y) * enlarged + ui::HEIGHT);
+        let (wide, high) = (p.rect.width * enlarged, p.rect.height * enlarged);
+        let below = h - top - high;
         let above = top - ui::HEIGHT;
         let up = below < 4.0 * ui::ROW && above > below;
         let room = (if up { above } else { below } / ui::ROW).floor().max(1.0) as usize;
         let rows = p.options.len().clamp(1, room.min(20));
         let height = rows as f32 * ui::ROW;
-        let width = p.rect.width.max(80.0).min(w);
+        let width = wide.max(80.0).min(w);
         // The page says where it is, and never covers the bars.
-        let y = if up { top - height } else { top + p.rect.height }.max(ui::HEIGHT);
+        let y = if up { top - height } else { top + high }.max(ui::HEIGHT);
         Some((Rect::new(left.clamp(0.0, (w - width).max(0.0)), y, width, height), rows))
     }
 
@@ -3036,7 +3043,8 @@ impl Browser {
         if self.shown().is_some_and(|s| s.live.popup.is_some()) {
             return self.mark(if delta.1 > 0.0 { 1 } else { -1 });
         }
-        let point = (self.pointer.0, self.pointer.1 - ui::HEIGHT);
+        let (point, enlarged) = (self.page_point(), self.enlarged());
+        let (point, delta) = ((point.x, point.y), (delta.0 / enlarged, delta.1 / enlarged));
         let Some(s) = self.shown_mut() else { return };
         let listens = s.live.listens;
         if listens.wheel {
@@ -3071,7 +3079,8 @@ impl Browser {
 
     /// The pointer relative to the page.
     fn page_point(&self) -> Point {
-        Point::new(self.pointer.0, self.pointer.1 - ui::HEIGHT)
+        let enlarged = self.enlarged();
+        Point::new(self.pointer.0 / enlarged, (self.pointer.1 - ui::HEIGHT) / enlarged)
     }
 
     /// The pointer has moved. Returns whether that is only for a scrollbar of
@@ -3241,8 +3250,9 @@ impl Browser {
     /// method. It is the pointer if nobody knows.
     pub fn caret(&self) -> Rect {
         let over = self.shown().filter(|_| !self.in_field()).map(|s| (&s.live.overlay, s.scroll.offset()));
+        let enlarged = self.enlarged();
         match over.and_then(|(o, scroll)| Some((o.caret?, if o.fixed { (0.0, 0.0) } else { scroll }))) {
-            Some((r, (dx, dy))) => Rect::new(r.x - dx, r.y - dy + ui::HEIGHT, r.width, r.height),
+            Some((r, (dx, dy))) => Rect::new((r.x - dx) * enlarged, (r.y - dy) * enlarged + ui::HEIGHT, r.width * enlarged, r.height * enlarged),
             None => Rect::new(self.pointer.0.max(0.0), self.pointer.1.max(0.0), 1.0, 20.0),
         }
     }
@@ -3324,7 +3334,10 @@ impl Browser {
             }
             // It cannot be undone, so it takes two.
             Key::Backspace if mods.primary() && mods.shift => match self.clear_until.take() {
-                Some(_) => self.clear_data(),
+                Some(_) => {
+                    self.clear_data();
+                    self.follow_zoom(now);
+                }
                 None => self.clear_until = Some(now + CLEAR_AGAIN),
             },
             Key::Tab if mods.ctrl => {
@@ -3350,6 +3363,9 @@ impl Browser {
                     self.select_tab((d.as_bytes()[0] - b'1') as usize, now)
                 }
                 "9" => self.select_tab(count - 1, now),
+                "+" | "=" => self.change_zoom(Way::Larger, now),
+                "-" | "_" => self.change_zoom(Way::Smaller, now),
+                "0" => self.change_zoom(Way::Usual, now),
                 _ => return None,
             },
             _ => return None,
@@ -3444,10 +3460,11 @@ impl Browser {
 
     /// Keys that scroll.
     fn scroll_key(&mut self, key: &Key, mods: Mods, now: Instant) {
+        let line = LINE / self.enlarged();
         let Some(s) = self.shown_mut() else { return };
         s.target = None;
         // Keep some of the old view in sight.
-        let page = (s.info.viewport.height * 0.875).max(LINE);
+        let page = (s.info.viewport.height * 0.875).max(line);
         let x = s.scroll.offset().0;
         let sideways = matches!(key, Key::Left | Key::Right);
         match key {
@@ -3461,10 +3478,10 @@ impl Browser {
             Key::End => s.scroll.ease_to(x, s.scroll.limits().1, now),
             Key::Up if mods.primary() => s.scroll.ease_to(x, 0.0, now),
             Key::Down if mods.primary() => s.scroll.ease_to(x, s.scroll.limits().1, now),
-            Key::Up => s.scroll.ease_by(0.0, -LINE, now),
-            Key::Down => s.scroll.ease_by(0.0, LINE, now),
-            Key::Left => s.scroll.ease_by(-LINE, 0.0, now),
-            Key::Right => s.scroll.ease_by(LINE, 0.0, now),
+            Key::Up => s.scroll.ease_by(0.0, -line, now),
+            Key::Down => s.scroll.ease_by(0.0, line, now),
+            Key::Left => s.scroll.ease_by(-line, 0.0, now),
+            Key::Right => s.scroll.ease_by(line, 0.0, now),
             _ => return,
         }
         self.show_bars((sideways, !sideways), now);
@@ -3603,6 +3620,7 @@ impl Browser {
                 hover: self.hover,
                 downloads: !self.downloads.is_empty(),
                 full: full.as_ref(),
+                zoom: self.zoom_notice(),
             };
             self.toolbar.draw(&state, w, self.scale);
         }
@@ -3672,8 +3690,8 @@ impl Browser {
             Some(Tab { shown: Some(s), .. }) => {
                 let view = view_of(&s.info, s.scroll.offset(), area);
                 gaps = seen.map_or(gaps, |seen| compose(f, area, &self.tiles, &s.info, seen));
-                draw_overlay(f, area, (view.x, view.y), &s.live.overlay, self.scale);
-                self.bars_at = draw_bars(&mut self.bars, s, now, area, (view.x, view.y), self.scale, |r, c| f.blend_rect(r, area, c));
+                draw_overlay(f, area, (view.x, view.y), &s.live.overlay, zoom::density(s));
+                self.bars_at = draw_bars(&mut self.bars, s, now, area, (view.x, view.y), zoom::density(s), |r, c| f.blend_rect(r, area, c));
             }
             _ => f.fill(area, bounds, 0xffff_ffff),
         }
@@ -3734,13 +3752,12 @@ impl Browser {
         self.gaps = Gaps::default();
         self.showing = Showing::Page;
         let bar = self.toolbar.size();
-        let scale = self.scale;
         if let Some(t) = self.tabs.get_mut(self.active) {
             t.picture = None;
         }
         let Some(s) = self.shown() else { return Ok(()) };
         let view = view_of(&s.info, s.scroll.offset(), area);
-        let mut gaps = Gaps::default();
+        let (scale, mut gaps) = (zoom::density(s), Gaps::default());
         gpu.rect(area, s.info.background);
         for spot in s.info.scene.spots(&visible(view, s.info.content_px)) {
             let (x, y) = (area.x + (spot.col * TILE) as i32 - view.x, area.y + (spot.row * TILE) as i32 - view.y);

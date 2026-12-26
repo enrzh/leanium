@@ -58,6 +58,7 @@ pub mod threads;
 pub mod tiles;
 pub mod ui;
 pub mod urlbar;
+mod zoom;
 
 pub use browser::{Browser, Chooser, Options, NO_SEARCH};
 pub use keep::Recovery;

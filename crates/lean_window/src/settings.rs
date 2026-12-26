@@ -7,6 +7,7 @@ use lean_shell::session::Navigation;
 use crate::bookmarks::{self, Bookmarks};
 use crate::pages::{data_url, escape, STYLE};
 use crate::recover::Saved;
+use crate::zoom::Zooms;
 
 const HEAD: &str = "leanium-settings 1";
 const MAX_FILE: usize = 64 << 10;
@@ -63,13 +64,14 @@ impl Settings {
 pub(crate) struct Store {
     pub settings: Settings,
     pub bookmarks: Bookmarks,
+    pub zooms: Zooms,
 }
 
 impl Store {
     pub fn load(profile: &Profile) -> Store {
         let settings = profile.read_own("settings", MAX_FILE).map(|b| Settings::parse(&b));
         let marks = profile.read_own("bookmarks", bookmarks::MAX_FILE).map(|b| Bookmarks::parse(&b));
-        Store { settings: settings.unwrap_or_default(), bookmarks: marks.unwrap_or_default() }
+        Store { settings: settings.unwrap_or_default(), bookmarks: marks.unwrap_or_default(), zooms: Zooms::load(profile) }
     }
 
     /// False if nothing is kept beyond this window.
