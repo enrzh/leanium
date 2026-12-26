@@ -163,6 +163,21 @@ fn with_current(value: &str, current: Rgba) -> Option<String> {
     Some(out)
 }
 
+/// A colour as `lean_style` reads it. `None` if it is none, or transparent.
+pub(crate) fn work_out(value: &str, current: Rgba) -> Option<Rgba> {
+    if value.len() > MAX_COLOR || value.contains([';', '}']) {
+        return None;
+    }
+    let mut doc = lean_dom::parse_html(b"<b>", None);
+    let b = doc.descendants(doc.root()).find(|&n| doc.tag_name(n) == Some("b"))?;
+    let css = format!("color:{};background-color:{value}", css_color(current));
+    doc.set_attr(b, "style", &css).ok()?;
+    let styles = lean_style::compute_styles(&doc, &lean_style::StyleContext::new(1.0, 1.0));
+    let color = styles.get(b)?.visual.background_color.resolve(current);
+    // Also what a value that is none leaves behind.
+    (color != Rgba::TRANSPARENT).then_some(color)
+}
+
 /// What drawings of one page have in common.
 #[derive(Default)]
 struct Shared {
@@ -184,16 +199,7 @@ impl Shared {
         if self.colors.len() > 2000 {
             self.colors.clear();
         }
-        let work_out = |(value, current): &(String, Rgba)| {
-            let mut doc = lean_dom::parse_html(b"<b>", None);
-            let b = doc.descendants(doc.root()).find(|&n| doc.tag_name(n) == Some("b"))?;
-            let css = format!("color:{};background-color:{value}", css_color(*current));
-            doc.set_attr(b, "style", &css).ok()?;
-            let styles = lean_style::compute_styles(&doc, &lean_style::StyleContext::new(1.0, 1.0));
-            let color = styles.get(b)?.visual.background_color.resolve(*current);
-            // Also what a value that is none leaves behind.
-            (color != Rgba::TRANSPARENT).then(|| css_color(color))
-        };
+        let work_out = |(value, current): &(String, Rgba)| work_out(value, *current).map(css_color);
         let key = (with_current(value, current)?, current);
         self.colors.entry(key).or_insert_with_key(work_out).clone()
     }
@@ -340,7 +346,7 @@ impl Writer<'_> {
             return;
         }
         for (property, usual) in [("stroke-width", Some("1")), ("stroke-dasharray", None), ("stroke-dashoffset", None)] {
-            let Some(value) = self.stroke_value(node, property).or(usual.map(str::to_owned)) else { continue };
+            let Some(value) = paint_text(self.doc, self.styles, node, property).or(usual.map(str::to_owned)) else { continue };
             let lengths = value.split([' ', ',']).filter(|v| !v.is_empty()).map(|v| {
                 let v = v.strip_suffix("px").unwrap_or(v).parse::<f32>().ok()?;
                 Some(format!("{}", v / scale))
@@ -349,23 +355,6 @@ impl Writer<'_> {
                 let _ = write!(css, "{property}:{};", lengths.join(" "));
             }
         }
-    }
-
-    /// A property of strokes, from the element or what it inherits from.
-    fn stroke_value(&self, node: NodeId, property: &str) -> Option<String> {
-        let custom = PAINT_PROPERTIES.iter().find(|p| p.0 == property)?.1;
-        let of = |n: NodeId| self.styles.get(n).and_then(|s| s.custom_property(custom));
-        for n in std::iter::once(node).chain(self.doc.ancestors(node)) {
-            let style = self.styles.get(n).map(|s| &**s);
-            let text = self.doc.attr_by_name(n, "style").unwrap_or("");
-            let written = text.split(';').filter_map(|d| d.split_once(':')).rfind(|d| d.0.trim() == property);
-            let sheet = of(n).filter(|v| self.doc.parent(n).and_then(of) != Some(*v));
-            let value = written.map(|d| d.1).or(sheet).or_else(|| self.doc.attr_by_name(n, property));
-            if let Some(v) = value {
-                return Some(substitute(v, style).trim().to_owned());
-            }
-        }
-        None
     }
 
     fn in_text(&self, node: NodeId) -> bool {
@@ -571,9 +560,31 @@ impl Writer<'_> {
     }
 }
 
+/// One of [`PAINT_PROPERTIES`] as written, from the element or what it inherits
+/// from.
+pub(crate) fn paint_text(doc: &Document, styles: &StyleMap, node: NodeId, property: &str) -> Option<String> {
+    let custom = PAINT_PROPERTIES.iter().find(|p| p.0 == property)?.1;
+    let of = |n: NodeId| styles.get(n).and_then(|s| s.custom_property(custom));
+    // These are not inherited.
+    let most = if property.starts_with("stop-") { 1 } else { usize::MAX };
+    for n in std::iter::once(node).chain(doc.ancestors(node)).take(most) {
+        let style = styles.get(n).map(|s| &**s);
+        let text = doc.attr_by_name(n, "style").unwrap_or("");
+        let written = text.split(';').filter_map(|d| d.split_once(':')).rfind(|d| d.0.trim() == property);
+        let sheet = of(n).filter(|v| doc.parent(n).and_then(of) != Some(*v));
+        // Attributes of other elements mean something else.
+        let attribute = || doc.attr_by_name(n, property).filter(|_| doc.namespace(n) == Some(Namespace::Svg));
+        let value = written.map(|d| d.1).or(sheet).or_else(attribute);
+        if let Some(v) = value.filter(|v| v.trim() != "inherit") {
+            return Some(substitute(v, style).trim().to_owned());
+        }
+    }
+    None
+}
+
 /// The transform that style sheets give an element inside a drawing. It
 /// replaces the attribute.
-fn matrix(style: &ComputedStyle) -> Option<String> {
+pub(crate) fn matrix(style: &ComputedStyle) -> Option<String> {
     use lean_style::TransformOp as T;
     if !style.is_transformed() {
         return None;

@@ -99,3 +99,23 @@ fn growth_is_linear() {
         5_000,
     );
 }
+
+/// Scripts and style sheets leave many elements behind that have nothing in
+/// them. Each one has a place, which is a box and nothing else.
+#[test]
+fn empty_elements_are_small() {
+    const N: usize = 100_000;
+    let fonts = FontContext::new();
+    let make = |empty: &str| format!("<p>{}x</p>", empty.repeat(50)).repeat(N / 50);
+    let (without, _) = layout(&make(""), &fonts);
+    let (with, time) = layout(&make("<b></b>"), &fonts);
+    let each = with.memory_usage().saturating_sub(without.memory_usage()) / N;
+    println!("{N} empty elements: {time:?}, {each} bytes each");
+    assert_eq!(with.stats().lines, without.stats().lines);
+    assert!(each <= 64, "{each}");
+    assert_linear("empty elements", make_empty, 20_000);
+}
+
+fn make_empty(n: usize) -> String {
+    "<b></b>".repeat(n)
+}

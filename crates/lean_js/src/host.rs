@@ -966,6 +966,9 @@ pub trait JsHost {
 
     /// The value of a CSS property for `getComputedStyle`. `None` reads as
     /// the empty string.
+    ///
+    /// That of a pseudo-element has its name in front, as in `::before color`.
+    /// `-lean-bbox` is what `getBBox` says, four numbers.
     fn computed_style(&mut self, view: &DomView, node: NodeId, property: &str) -> Option<String> {
         let _ = (view, node, property);
         None

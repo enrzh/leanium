@@ -81,6 +81,7 @@ mod sized;
 mod sized_tests;
 mod skip;
 mod slices;
+mod strays;
 mod subgrid;
 mod table;
 #[cfg(test)]

@@ -90,7 +90,10 @@
   Object.assign(members, {
     SVGGraphicsElement(p) {
       define(p, {
-        getBBox() { return boxOf(this); },
+        getBBox() {
+          const box = native.computed(this, '-lean-bbox');
+          return box === undefined ? boxOf(this) : newRect(...box.split(' ').map(Number));
+        },
         getCTM() { return null; },
         getScreenCTM() { return null; },
         get transform() { return transformList(this); },

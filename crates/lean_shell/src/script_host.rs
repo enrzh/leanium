@@ -29,7 +29,7 @@ use crate::canvas::{self, CanvasFonts, Canvases, SharedCanvases, DRAW_WAIT};
 use crate::clock::Clock;
 use crate::places::{Places, Scrolls};
 use crate::codestore::SiteCode;
-use crate::computed::{computed_value, is_sized, tracks};
+use crate::computed::{computed_value, other_value, is_sized, tracks};
 use crate::css::{names_fonts, sheet_signature, sheets_from_cache, CssCache, FromCache};
 use crate::feed::Feed;
 use crate::web_moves::{css_value, Captured, Scripted};
@@ -1782,6 +1782,13 @@ impl JsHost for ShellHost {
             let services = self.services.borrow();
             let value = services.boxes.layout.as_ref().and_then(|l| l.grid_template(node, rows, &mut services.boxes.index.borrow_mut()));
             if value.is_some() {
+                return value;
+            }
+        }
+        {
+            let services = self.services.borrow();
+            let styles = services.boxes.styles.as_ref()?;
+            if let Some(value) = other_value(view.document, styles, node, property, services.moves.is_on) {
                 return value;
             }
         }

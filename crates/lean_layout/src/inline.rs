@@ -16,6 +16,7 @@ use lean_style::{
 use crate::boxes::*;
 use crate::engine::{finite, Cb, Engine, Lined};
 use crate::flow::Flow;
+use crate::strays::{self, Stray};
 use crate::text::FontInfo;
 use crate::turn::{Letters, Turn};
 
@@ -172,6 +173,8 @@ pub struct Scratch {
     entries: Vec<Entry>,
     open: Vec<Open>,
     groups: Vec<Group>,
+    /// Text whose font needs its own room above and below the baseline.
+    tall: Vec<Stray>,
     lines: Vec<Line>,
     frags: Vec<Frag>,
     bidi: bool,
@@ -206,6 +209,7 @@ impl Scratch {
         self.entries.clear();
         self.open.clear();
         self.groups.clear();
+        self.tall.clear();
         self.lines.clear();
         self.frags.clear();
         self.bidi = false;
@@ -223,6 +227,7 @@ impl Scratch {
         std::mem::swap(&mut self.clones, &mut o.clones);
         std::mem::swap(&mut self.breaks, &mut o.breaks);
         std::mem::swap(&mut self.sums, &mut o.sums);
+        std::mem::swap(&mut self.tall, &mut o.tall);
         (self.lead, self.tabs, self.keeps) = (o.lead, o.tabs, o.keeps);
     }
 
@@ -629,6 +634,9 @@ impl Engine<'_> {
                                 &mut s.sums,
                                 &mut line_at,
                             );
+                            if !self.texts.found.is_empty() {
+                                s.tall.append(&mut self.texts.found);
+                            }
                             off = stop;
                         }
                     }
@@ -903,6 +911,8 @@ impl Engine<'_> {
             return tabs || self.texts.letters(info) == Letters::Combined;
         }
         let runs = self.texts.shape(info, true, text, self.fonts);
+        let t = &mut self.texts;
+        t.faces.note(info, &runs, off, &mut t.found, self.fonts);
         let mut x = sums.last().copied().unwrap_or(0.0);
         // Bytes inside a cluster repeat its start, which marks them as
         // places where the text cannot be cut.
@@ -1535,7 +1545,7 @@ impl Engine<'_> {
             // Without what comes next on the line.
             let mut before = (l, r);
             loop {
-                if !s.atoms.is_empty() && !fl.floats.is_empty() {
+                if !(s.atoms.is_empty() && s.tall.is_empty()) && !fl.floats.is_empty() {
                     let tall = self.tallest(s, start, q);
                     before = (l, r);
                     if tall > strut {
@@ -1553,7 +1563,7 @@ impl Engine<'_> {
                     } else {
                         End::Soft
                     };
-                    let (l0, r0) = match s.atoms.is_empty() {
+                    let (l0, r0) = match s.atoms.is_empty() && s.tall.is_empty() {
                         true => (l, r),
                         false => before,
                     };
@@ -1746,15 +1756,17 @@ impl Engine<'_> {
         }
     }
 
-    /// The height of the highest box on a part of a line.
+    /// The height of the highest box or font on a part of a line.
     fn tallest(&self, s: &Scratch, from: u32, to: u32) -> f32 {
         let at = s.items.partition_point(|k| k.off < from);
-        s.items[at..]
+        let boxes = s.items[at..]
             .iter()
             .take_while(|k| k.off < to)
             .filter(|k| k.is == Is::Atom)
-            .map(|k| s.atoms[k.len as usize].h)
-            .fold(0.0, f32::max)
+            .map(|k| s.atoms[k.len as usize].h);
+        let fonts = strays::within(&s.tall, from, to);
+        let fonts = fonts.iter().map(|t| t.above + t.below);
+        boxes.chain(fonts).fold(0.0, f32::max)
     }
 
     /// The background of a first line with a style of its own. `at` is the left
@@ -2073,6 +2085,12 @@ impl Engine<'_> {
                         *s.open.last_mut().map_or(&mut filled, |o| &mut o.filled) = true;
                         let (t, b) = (o.shift - o.font.above, o.shift + o.font.below);
                         add(&mut s.groups, o.group, t, b);
+                    }
+                    if !s.tall.is_empty() && a < z {
+                        for t in strays::within(&s.tall, a, z) {
+                            let (t, b) = (o.shift - t.above, o.shift + t.below);
+                            add(&mut s.groups, o.group, t, b);
+                        }
                     }
                     if s.bidi && counted < z {
                         // Spaces at the end follow the direction of the block.

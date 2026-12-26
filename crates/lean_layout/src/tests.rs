@@ -3368,3 +3368,51 @@ fn elements_with_nothing_inside_have_a_place() {
     assert_eq!(high("\n <b></b>\n"), 0.0);
     assert_eq!(high("x <b style='line-height:60px'></b>"), 60.0);
 }
+
+/// With `line-height: normal` a line has room for the fonts that stand in for
+/// the first one, but only if they are on that line.
+#[test]
+fn lines_grow_with_fonts_that_stand_in() {
+    let high = |line: &str, inside: &str| {
+        let style = format!("font:14px/{line} sans-serif");
+        page(&format!("<div id=a style='{style}'>{inside}</div>")).rect("a").height
+    };
+    let one = high("normal", "abc");
+    let other = high("normal", "\u{6f22}\u{5b57}");
+    assert!(other > one, "{other} and {one}");
+    for (inside, want) in [
+        ("abc \u{6f22} abc", other),
+        ("<u>abc</u> 12 <u>\u{6f22}</u>", other),
+        ("abc<br>\u{6f22}", one + other),
+        ("\u{6f22}<br>abc<br>\u{5b57}\u{6f22} \u{6f22}<br>12", 2.0 * (one + other)),
+        // Known words, from the table.
+        ("\u{6f22} \u{6f22} abc<br>abc", one + other),
+        ("<span style='line-height:5px'>\u{6f22}</span>", one),
+    ] {
+        assert_eq!(high("normal", inside), want, "{inside}");
+    }
+    assert_eq!(high("20px", "abc \u{6f22}"), 20.0);
+    assert_eq!(high("1.5", "\u{6f22}"), 21.0);
+    // The same in text from right to left.
+    let rtl = high("normal", "<span dir=rtl>\u{5d0} \u{6f22}</span>");
+    assert!(rtl >= other, "{rtl}");
+}
+
+/// Margins that vanish where a column ends still count for the height of all.
+#[test]
+fn margins_count_for_the_height_of_columns() {
+    let p = "<p style='margin:16px 0'>";
+    for (inside, want) in [
+        (format!("{p}a</p>{p}b</p>"), 44.0),
+        (format!("{p}a</p>{p}b</p>{p}c</p>"), 62.0),
+        (format!("{p}a</p>"), 36.0),
+        (format!("{p}a<br>b</p>"), 56.0),
+        (format!("{p}a<br>b</p>{p}c</p>"), 56.0),
+        ("<div>a</div><div>b</div>".into(), 20.0),
+        ("<div>a</div><div style='margin-top:30px'>b</div>".into(), 35.0),
+        ("<div style='margin-bottom:50px'>a</div>".into(), 35.0),
+    ] {
+        let p = page(&format!("<div id=a style='columns:2'>{inside}</div>"));
+        assert_eq!(p.rect("a").height, want, "{inside}");
+    }
+}

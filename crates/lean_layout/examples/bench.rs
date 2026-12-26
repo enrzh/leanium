@@ -196,6 +196,11 @@ fn main() {
             "<p>The same few words again.</p>\n".repeat(100_000)
         }),
         ("article", || article(5_000)),
+        // Fonts that stand in for the first one.
+        ("mixed", || {
+            let line = "<p>The word \u{6f22}\u{5b57} and \u{4eee}\u{540d} in a line of words.</p>\n";
+            line.repeat(50_000)
+        }),
         ("table", || {
             let row = "<tr><td>one<td>two words<td>3<td><a href=#>link</a>";
             format!("<table>{}</table>", row.repeat(10_000))

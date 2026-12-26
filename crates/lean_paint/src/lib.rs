@@ -71,6 +71,7 @@ mod avif;
 mod canvas;
 mod canvas2d;
 mod clip_path;
+mod path_box;
 mod color;
 mod decode;
 mod display_list;
@@ -123,6 +124,7 @@ pub use canvas2d::{
     CanvasStore, CanvasSurface, CanvasTextMetrics, CanvasVerb,
 };
 pub use clip_path::{ClipPart, ClipPath};
+pub use path_box::svg_path_bounds;
 pub use effects::{BlendMode, Filter};
 pub use features::{FontFeature, FontVariation};
 pub use fonts::{

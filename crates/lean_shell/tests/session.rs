@@ -2057,3 +2057,20 @@ fn an_observer_without_an_end() {
         });
     }
 }
+
+#[test]
+fn drawings_and_pseudo_elements_answer() {
+    let page = "<style>body{margin:0}svg{position:absolute;left:10px;top:20px;padding:3px;border:2px solid}\
+        #d{color:lime}#d::before{content:'x';color:red}</style>\
+        <svg id=s width=200 height=100 viewBox='0 0 100 100'><g id=g transform='translate(10 5)'>\
+        <rect id=r x=1 y=2 width=20 height=10 fill=red stroke-width=4 /></g></svg><div id=d>a</div>";
+    with(page, |p| {
+        p.eval("const f=(r)=>[r.x,r.y,r.width,r.height].join()");
+        assert_eq!(p.eval("f(r.getBoundingClientRect())"), "76,32,20,10");
+        assert_eq!(p.eval("f(r.getBBox())"), "1,2,20,10");
+        assert_eq!(p.eval("f(s.getBoundingClientRect())"), "10,20,210,110");
+        assert_eq!(p.eval("const c=getComputedStyle(r);c.fill+c.strokeWidth"), "rgb(255, 0, 0)4px");
+        assert_eq!(p.eval("getComputedStyle(d,'::before').color+getComputedStyle(d,':after').color"), "rgb(255, 0, 0)rgb(0, 255, 0)");
+        assert_eq!(p.eval("getComputedStyle(d,'::after').content+getComputedStyle(d,'::what').color"), "none");
+    });
+}
