@@ -598,7 +598,11 @@ impl Far {
         let (program, instance, mailbox, dialogs) = (self.program.clone(), self.instance, self.mailbox.clone(), self.dialogs.clone());
         let (theirs, common, to) = (documents.clone(), self.common.clone(), self.started.0.clone());
         let bell = mailbox.clone();
-        launch((number, slot), to, bell, move || Process::start(program.as_deref(), instance, &mailbox, &dialogs, theirs, common)).map_err(told)?;
+        launch((number, slot), to, bell, move || {
+            let begun = start_program(program.as_deref(), instance, || !mailbox.lock().quit)?;
+            Process::start(begun, &mailbox, &dialogs, theirs, common)
+        })
+        .map_err(told)?;
         self.sites.push(Site { number, documents, port: None, told: Vec::new(), process: None, _slot: None });
         Ok(number)
     }

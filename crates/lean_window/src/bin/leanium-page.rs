@@ -47,6 +47,8 @@ use lean_window::tiles::TILE;
 
 /// How long the browser may not read.
 const PATIENCE: Duration = Duration::from_secs(10);
+/// What comes right after the greeting is there within this.
+const SOON: Duration = Duration::from_millis(3);
 /// Shortest time between two frames of an animation.
 const FRAME: Duration = Duration::from_micros(16_667);
 /// A page whose next timer is at least this far away counts as quiet.
@@ -251,7 +253,7 @@ fn serve() -> Result<(), String> {
         return Err("started without the settings for the allocator".into());
     }
     let (port, mut from) = lean_ipc::connect(socket, PATIENCE).map_err(told)?;
-    control::begin(&port, &mut from, BUILD, |welcome| {
+    let welcome = control::begin(&port, &mut from, BUILD, |welcome| {
         if welcome.role != Role::Page {
             return Err("this program only shows pages".into());
         }
@@ -281,7 +283,18 @@ fn serve() -> Result<(), String> {
     lean_shell::session::read_handed_through(move |file, start, into| {
         reads.read(file, start, into, |number, favor| send(&asks, number, Up::Favor(favor)).is_ok())
     });
-    let open = match messages.recv() {
+    // The process of a page is started before its document is there. The others hear at
+    // once what they are for.
+    let mut fonts = None;
+    let first = match messages.recv_timeout(SOON) {
+        Err(RecvTimeoutError::Timeout) if welcome.instance != 0 => {
+            fonts = Some(FontContext::new());
+            messages.recv().map_err(|_| ())
+        }
+        Err(RecvTimeoutError::Timeout) => messages.recv().map_err(|_| ()),
+        first => first.map_err(|_| ()),
+    };
+    let open = match first {
         Ok(Heard::Browser(_, Down::Open(open))) => open,
         // It is for frames of pages in other processes.
         Ok(Heard::Browser(about, first @ Down::Far(_))) => return show_far((about, first), &port, (&messages, bell), dialogs, requests),
@@ -303,7 +316,7 @@ fn serve() -> Result<(), String> {
             Err(_) => return Ok(()),
         }
     }
-    show(open, bytes, &port, (&messages, bell), dialogs, requests, &cancel)
+    show(open, bytes, &port, (&messages, bell), dialogs, requests, &cancel, fonts)
 }
 
 /// The scripts have been told that all is over. Whatever they still wanted to say is on its
@@ -390,7 +403,8 @@ fn show_far(first: (u64, Down), port: &Port, (messages, bell): (&Messages, mpsc:
     }
 }
 
-fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, mpsc::Sender<Heard>), dialogs: Dialogs, requests: Arc<Requests>, cancel: &Cancel) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)]
+fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, mpsc::Sender<Heard>), dialogs: Dialogs, requests: Arc<Requests>, cancel: &Cancel, fonts: Option<FontContext>) -> Result<(), String> {
     let window = open.window;
     let mut options = SessionOptions::default();
     options.load.viewport = viewport(window);
@@ -412,7 +426,7 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
     connect(&arrived.judge(), port, requests.clone());
     far::write_acts(hand::act);
     // Without one it has already ended.
-    let Some(mut session) = PageSession::open(&mut arrived, fragment.as_deref(), None, true, cancel) else { return Ok(()) };
+    let Some(mut session) = PageSession::open(&mut arrived, fragment.as_deref(), fonts, true, cancel) else { return Ok(()) };
     // One ring is enough until the page has heard it.
     let rung = Arc::new(AtomicBool::new(false));
     let ringing = rung.clone();

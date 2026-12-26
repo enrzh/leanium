@@ -94,6 +94,7 @@ use lean_shell::session::Mods;
 use inlet::{Backlog, Inlet, Outlet};
 use order::Order;
 
+use super::ahead::{Ahead, Begun};
 use super::flows::Flows;
 use super::help::{Common, Help};
 use super::*;
@@ -220,7 +221,7 @@ fn relay(mut from: impl Read, mut to: impl Write) {
 }
 
 /// Starts a program that shows pages, and greets it for as long as `wanted` says so.
-pub(super) fn start_program(program: Option<&Path>, instance: u32, wanted: impl Fn() -> bool) -> Result<(Helper, Port, Receiver), String> {
+pub(super) fn start_program(program: Option<&Path>, instance: u32, wanted: impl Fn() -> bool) -> Result<Begun, String> {
     let program = match program {
         Some(program) => program.to_owned(),
         None => std::env::current_exe().map_err(told)?.with_file_name(PROGRAM),
@@ -274,14 +275,12 @@ struct Process {
 
 impl Process {
     fn start(
-        program: Option<&Path>,
-        instance: u32,
+        (helper, port, from): Begun,
         mailbox: &Arc<Mailbox>,
         dialogs: &Dialogs,
         documents: Arc<Documents>,
         common: Common,
     ) -> Result<Process, String> {
-        let (helper, port, from) = start_program(program, instance, || !mailbox.lock().quit)?;
         let (to, queue) = inlet::pipe(QUEUE, QUEUED);
         let theirs = mailbox.clone();
         let (tells, flows) = (port.clone(), Arc::new(Flows::default()));
@@ -1045,6 +1044,7 @@ pub(super) fn show(
     post: &Post,
     fonts: &mut Fonts,
     storage: TabStorage,
+    ahead: Option<Ahead>,
 ) -> Result<(), String> {
     let started = Instant::now();
     // The browser waits for the end of it before it ends itself.
@@ -1062,7 +1062,11 @@ pub(super) fn show(
         *address = format!("{address}#{fragment}");
     }
     let url = address.clone();
-    let process = Process::start(shared.page_program.as_deref(), post.id as u32, mailbox, dialogs, Arc::new(Documents::new(judge)), Common::of_tab(storage))?;
+    let begun = match ahead {
+        Some(ahead) => ahead.take()?,
+        None => start_program(shared.page_program.as_deref(), post.id as u32, || !mailbox.lock().quit)?,
+    };
+    let process = Process::start(begun, mailbox, dialogs, Arc::new(Documents::new(judge)), Common::of_tab(storage))?;
     let far = far::Far::new(shared.page_program.as_deref(), post.id as u32, dialogs, &process, shared.dark.load(Ordering::Acquire), shared.session.load.load_images);
     let length = u32::try_from(whole.bytes.len()).map_err(told)?;
     process.send(0, Down::Open(Open {

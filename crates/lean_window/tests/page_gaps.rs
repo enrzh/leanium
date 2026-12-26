@@ -180,3 +180,54 @@ fn a_change_in_a_box_is_shown() {
         t.until("the other half", |t| t.middle() == color);
     }
 }
+
+#[test]
+fn a_process_starts_while_its_document_is_fetched() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("ahead-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (program, sign) = (dir.join("page"), dir.join("started"));
+    std::fs::write(&program, format!("#!/bin/sh\n: > '{}'\nexec '{}'\n", sign.display(), env!("CARGO_BIN_EXE_leanium-page"))).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = format!("http://127.0.0.1:{}/", listener.local_addr().unwrap().port());
+    let seen = sign.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let seen = seen.clone();
+            // A connection may be made ahead of time and say nothing.
+            std::thread::spawn(move || {
+                let lines = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok);
+                lines.take_while(|l| !l.is_empty()).for_each(drop);
+                // No answer before the process is there.
+                let end = Instant::now() + Duration::from_secs(10);
+                while !seen.exists() && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let title = if seen.exists() { "ahead" } else { "late" };
+                let body = format!("<!doctype html><title>{title}</title><p>text");
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: text/html\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+            });
+        }
+    });
+    let (tx, wake) = channel();
+    let waker = Arc::new(move || {
+        let _ = tx.send(());
+    });
+    let options = Options { page_processes: true, page_program: Some(program), system_pressure: false, ..Options::default() };
+    let mut t = Bench { b: Browser::new(options, SIZE, 1.0, waker), pixels: vec![0; (SIZE.0 * SIZE.1) as usize], wake, at, asked: Asked::default() };
+    t.go("");
+    assert_eq!(t.b.title(), "ahead");
+}
+
+#[test]
+fn an_answer_without_a_page_leaves_the_old_one() {
+    // The process that was started for it ends unused.
+    let mut t = Bench::new(vec![("/", "text/html", b"<!doctype html><title>t</title>".to_vec()), ("/file", "application/octet-stream", vec![0; 9])]);
+    t.go("/");
+    let there = t.b.page_processes().0;
+    t.b.navigate(&format!("{}/file", t.at), Instant::now());
+    t.until("the answer", |t| t.asked.lock().unwrap().iter().any(|p| p == "/file"));
+    t.until("the old page", |t| !t.b.loading());
+    assert_eq!((t.b.title(), t.b.page_processes().0), ("t", there));
+}
