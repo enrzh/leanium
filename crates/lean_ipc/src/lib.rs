@@ -15,6 +15,7 @@
 //!   and how much a stream may send.
 //! - [`scene`]: what a page looks like, and its tiles.
 //! - [`still`]: the first messages of a page process.
+//! - [`access`]: what a page is to who does not see it, and words to be checked.
 //! - [`act`]: input on its way to a page, and what the page wants.
 //! - [`secret`]: passwords, which are wiped after use.
 //! - [`favor`]: what a page asks of the user, and the files it gets.
@@ -34,6 +35,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod access;
 pub mod act;
 pub mod control;
 pub mod devices;
