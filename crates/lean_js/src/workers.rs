@@ -1304,6 +1304,10 @@ fn live(luggage: Luggage) -> Result<(), JsError> {
             }
             IdleState::Idle => None,
         };
+        // It has closed itself: whoever started it is to know now, not when something comes.
+        if ended() {
+            break;
+        }
         // What came may have led to more, or be the last of the first module.
         if js.has_module_requests() || module.as_ref().is_some_and(|m| js.is_module_ready(m)) {
             continue;
