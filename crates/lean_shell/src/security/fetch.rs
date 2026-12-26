@@ -24,10 +24,12 @@ use crate::service::Asked;
 
 mod broker;
 mod served;
+mod upload;
 
 pub(crate) use served::fetch_for_service;
 
 pub use broker::{Pieces, StreamPart};
+pub use upload::Upload;
 pub(crate) use broker::{ask_for_frame, document_of, installed as is_in_page_process};
 
 /// Lifetime of a preflight result without `Access-Control-Max-Age`, and the
@@ -141,6 +143,8 @@ pub struct SubresourceRequest {
     /// real request, see [`super::preloads`].
     #[doc(hidden)]
     pub preload: Option<u64>,
+    /// In the browser: the body, if the page process hands it over in pieces. `body` is empty then.
+    pub upload: Option<Upload>,
 }
 
 impl SubresourceRequest {
@@ -164,6 +168,7 @@ impl SubresourceRequest {
             accept: "*/*",
             of_sheet: matches!(destination, Destination::Style | Destination::Image | Destination::Font),
             preload: None,
+            upload: None,
         }
     }
 
@@ -495,6 +500,7 @@ fn ask(call: &Call, how: Option<&Carriage>, mut sink: Option<&mut dyn FnMut(Part
         return refuse("the method needs CORS");
     }
     let mut body = request.body.clone();
+    let mut upload = request.upload.clone();
     let mut headers: Vec<(String, String)> =
         request.headers.iter().filter(|(k, v)| !is_forbidden(k, v)).cloned().collect();
     if connect && request.mode == RequestMode::NoCors {
@@ -550,9 +556,14 @@ fn ask(call: &Call, how: Option<&Carriage>, mut sink: Option<&mut dyn FnMut(Part
             _ => return refuse("the URL is not allowed"),
         }
 
-        if ours && redirects == 0 {
+        // A service worker gets a body as a whole, and none that is longer than it takes.
+        let long = upload.as_ref().filter(|_| ours && redirects == 0);
+        let may_ask = long.is_none_or(|u| crate::service::may_answer(page, u.len()));
+        if ours && redirects == 0 && may_ask {
+            let whole = long.map(Upload::whole).transpose().map_err(Failure::Network)?;
+            let body = whole.as_deref().unwrap_or(&body);
             let asked = Asked {
-                request, options, url: &url, method: &method, headers: &headers, body: &body, until: deadline,
+                request, options, url: &url, method: &method, headers: &headers, body, until: deadline,
                 referrer: referrer.as_ref(), cancel: how.map(|how| &how.cancel),
             };
             if let Some(reply) = crate::service::ask(page, &asked).map_err(Failure::Network)? {
@@ -596,6 +607,7 @@ fn ask(call: &Call, how: Option<&Carriage>, mut sink: Option<&mut dyn FnMut(Part
             req.headers.push(("Accept-Encoding".into(), "identity".into()));
         }
         req.body.clone_from(&body);
+        req.body_stream = upload.as_ref().map(Upload::body);
         req.redirects = RedirectMode::Manual;
         req.cookies = match (include, cross_site) {
             (false, _) => RequestCookies::Omit,
@@ -733,6 +745,7 @@ fn ask(call: &Call, how: Option<&Carriage>, mut sink: Option<&mut dyn FnMut(Part
         {
             method = "GET".into();
             body.clear();
+            upload = None;
             headers.retain(|(k, _)| {
                 let k = k.to_ascii_lowercase();
                 !matches!(k.as_str(), "content-type" | "content-encoding" | "content-language" | "content-location")

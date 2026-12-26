@@ -57,6 +57,7 @@ mod help;
 mod remote;
 mod service;
 mod sockets;
+mod uploads;
 
 pub(crate) use service::service_workers_apart;
 

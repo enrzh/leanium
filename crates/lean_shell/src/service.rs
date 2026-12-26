@@ -52,7 +52,7 @@ use keeper::Running;
 use shelf::{Scripts, Shelf};
 
 pub use engine::{work as work_as_service_worker, Reports, Starter as ServiceStarter, Workshop};
-pub(crate) use serve::{ask, ask_document, Asked, Reply};
+pub(crate) use serve::{ask, ask_document, may_answer, Asked, Reply};
 
 /// Workers that run at a time, in a profile.
 const MAX_ALIVE: usize = 4;

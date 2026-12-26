@@ -66,7 +66,7 @@ impl Process {
 
     /// Makes a request whose answer nobody waits for.
     fn leave_behind(&self, want: Want, left: &mut usize) {
-        if !want.outlives || want.stream || *left >= MAX_LEFT || want.body.len() > MAX_LEFT_BYTES {
+        if !want.outlives || want.stream || want.length > 0 || *left >= MAX_LEFT || want.body.len() > MAX_LEFT_BYTES {
             return;
         }
         *left += 1;
@@ -83,6 +83,8 @@ impl Process {
 impl Drop for Remote<'_> {
     /// When the page is over, not when its process is given up.
     fn drop(&mut self) {
+        // Nobody reads the rest of the document.
+        self.coming.stop();
         if self.process.mailbox.lock().quit {
             see_off(std::iter::once(&mut self.process).chain(self.far.processes()));
         }

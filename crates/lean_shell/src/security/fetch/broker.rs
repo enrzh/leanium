@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 use lean_ipc::frame_want::{Framed, MAX_SANDBOX, MAX_SANDBOXES, UNKNOWN};
 use lean_js::{FetchCache, FetchRedirect};
 use lean_net::Response;
-use lean_ipc::want::{Got, Want, MAX_BODY_BACK, MAX_SENT, MAX_SMALL, MAX_URL};
+use lean_ipc::want::{Got, Want, MAX_BODY_BACK, MAX_SENT, MAX_SMALL, MAX_UPLOAD, MAX_URL};
 
 use super::*;
 use crate::security::frame::Embedding;
@@ -49,7 +49,8 @@ fn of<T: Copy>(all: &[T], code: u8) -> Result<T, String> {
     all.get(usize::from(code)).copied().ok_or_else(|| "an impossible request".to_owned())
 }
 
-/// Asks the browser, and waits for what it says: the head and the body.
+/// Asks the browser, and waits for what it says: the head and the body. A body longer than
+/// [`MAX_SENT`] has to be taken out of the [`Want`] first.
 type Ask = Box<dyn Fn(Want) -> Result<(Got, Vec<u8>), String> + Send + Sync>;
 
 /// The rest of an answer that comes bit by bit: waits for the next bytes, `None` after
@@ -93,9 +94,14 @@ impl Judge {
     /// In the browser: fetches what the page process of this document wants,
     /// and returns what it may have.
     pub fn fetch(&self, want: Want) -> Result<(Got, Vec<u8>), String> {
+        self.fetch_with(want, None)
+    }
+
+    /// The same with the body, if that does not come with the request.
+    pub fn fetch_with(&self, want: Want, upload: Option<Upload>) -> Result<(Got, Vec<u8>), String> {
         let timeout = Duration::from_millis(u64::from(want.timeout_ms)).min(PATIENCE);
         let max = (want.max_bytes as usize).min(MAX_BODY_BACK);
-        let (request, options) = understood(want)?;
+        let (request, options) = understood(want, upload)?;
         let destination = request.destination;
         // The page hears of refusals in its own process, not here.
         let page = self.security.silent();
@@ -118,10 +124,10 @@ impl Judge {
 
     /// The same for what script reads while it arrives. Every piece comes to `sink`; if
     /// that returns `false`, or `cancel` is used, the request ends.
-    pub fn stream(&self, want: Want, cancel: &CancelHandle, sink: &mut dyn FnMut(StreamPart) -> bool) -> Result<(), String> {
+    pub fn stream(&self, want: Want, upload: Option<Upload>, cancel: &CancelHandle, sink: &mut dyn FnMut(StreamPart) -> bool) -> Result<(), String> {
         let timeout = Duration::from_millis(u64::from(want.timeout_ms)).min(STREAM_PATIENCE);
         let max = (want.max_bytes as usize).min(MAX_STREAM);
-        let (request, options) = understood(want)?;
+        let (request, options) = understood(want, upload)?;
         // The others are looked at as a whole before a page process gets them.
         if request.destination != Destination::Connect {
             return Err("only script reads what is still arriving".into());
@@ -180,10 +186,13 @@ impl Seen {
 }
 
 /// The request that a page process means, as far as it may choose.
-fn understood(want: Want) -> Result<(SubresourceRequest, FetchOptions), String> {
+fn understood(want: Want, upload: Option<Upload>) -> Result<(SubresourceRequest, FetchOptions), String> {
     let url = Url::parse(&want.url).map_err(|e| e.to_string())?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err("the URL is not allowed".into());
+    }
+    if want.length as usize != upload.as_ref().map_or(0, Upload::len) {
+        return Err("a body that is not there".into());
     }
     let destination = of(&DESTINATIONS, want.destination)?;
     let mut request = SubresourceRequest::new(url, destination);
@@ -196,6 +205,7 @@ fn understood(want: Want) -> Result<(SubresourceRequest, FetchOptions), String> 
         request.method = want.method;
         request.headers = want.headers;
         request.body = want.body;
+        request.upload = upload;
     } else if destination == Destination::Media {
         // A player asks for a file in parts, and for nothing else.
         let part = want.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("range"));
@@ -366,8 +376,10 @@ pub(super) fn through(
     };
     page.check_url(request.destination.csp(), &url, subject).map_err(Failure::Refused)?;
     // The browser ends the connection for what is longer than it takes.
+    // A long body of script goes there bit by bit.
+    let most = if request.destination == Destination::Connect { MAX_UPLOAD } else { MAX_SENT };
     let long = [url.as_str().len(), options.referrer.as_ref().map_or(0, String::len)].iter().any(|n| *n > MAX_URL)
-        || request.body.len() > MAX_SENT
+        || request.body.len() > most
         || request.method.len() > 64
         || request.nonce.len() > MAX_SMALL
         || request.integrity.iter().any(|i| i.len() > MAX_SMALL);
@@ -382,6 +394,7 @@ pub(super) fn through(
         method: request.method.clone(),
         headers: request.headers.clone(),
         body: request.body.clone(),
+        length: 0,
         integrity: request.integrity.clone(),
         nonce: request.nonce.clone(),
         parser_inserted: request.parser_inserted,

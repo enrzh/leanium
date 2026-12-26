@@ -17,6 +17,7 @@ use lean_shell::TabStorage;
 
 use super::flows::Flows;
 use super::sockets::{Sockets, MAX_SOCKETS};
+use super::uploads::Uploads;
 
 /// What a page shares with its frames in other processes, so that it gets no more
 /// for having them.
@@ -87,17 +88,19 @@ pub(super) struct Help {
     caster: Caster,
     attendant: Attendant,
     flows: Arc<Flows>,
+    uploads: Arc<Uploads>,
 }
 
 impl Help {
-    /// For the page with these documents. `flows` hears of its streams. `tell` sends to its process and waits for
+    /// For the page with these documents. `flows` hears of its streams, and `uploads`
+    /// gets the bodies of its requests. `tell` sends to its process and waits for
     /// room; it returns `false` if that is gone.
-    pub fn new(documents: Arc<Documents>, common: Common, flows: Arc<Flows>, tell: impl Fn(u64, Down) -> bool + Clone + Send + Sync + 'static) -> Help {
+    pub fn new(documents: Arc<Documents>, common: Common, flows: Arc<Flows>, uploads: Arc<Uploads>, tell: impl Fn(u64, Down) -> bool + Clone + Send + Sync + 'static) -> Help {
         let sockets = Sockets::new(documents.clone(), common.sockets, common.budget, tell.clone());
         let keeper = Keeper::new(documents.clone(), common.storage, tell.clone());
         let caster = Caster::new(documents.clone(), tell.clone());
         let attendant = Attendant::new(documents.clone(), tell.clone());
-        Help { documents, sockets, decoders: Decoders::new(tell.clone()), speakers: Speakers::new(common.speakers, tell), keeper, caster, attendant, flows }
+        Help { documents, sockets, decoders: Decoders::new(tell.clone()), speakers: Speakers::new(common.speakers, tell), keeper, caster, attendant, flows, uploads }
     }
 
     /// Does what is for here; anything else is returned. After an error the page
@@ -114,6 +117,7 @@ impl Help {
             Up::Cast(cast) => self.caster.take(cast)?,
             Up::Serve(serve) => self.attendant.take(about, serve)?,
             Up::Flow(word) => self.flows.hear(about, word),
+            Up::Part(piece) => self.uploads.hear(about, piece)?,
             Up::Want(want) => {
                 // Before anything that is said of it.
                 if want.stream {
@@ -128,9 +132,10 @@ impl Help {
 }
 
 impl Drop for Help {
-    /// The process is gone, and nobody wants its streams.
+    /// The process is gone. Nobody wants its streams, and the rest of its bodies will not come.
     fn drop(&mut self) {
         self.flows.close();
+        self.uploads.close();
     }
 }
 

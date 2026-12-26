@@ -1,7 +1,7 @@
 //! The browser's side of a page in a process of its own (`--page-processes`):
 //! the broker. It stays on the thread that the page would have had. The browser
-//! fetches the document, with its cookies and cache, and hands the bytes to
-//! `leanium-page`; what comes back are pictures of rows of tiles, which go into
+//! fetches the document, with its cookies and cache, decides whether it is a page, and hands
+//! the bytes to `leanium-page` as they come (`remote/coming.rs`); what comes back are pictures of rows of tiles, which go into
 //! a [`Scene`] like those of a page in this process.
 //!
 //! What a page loads it asks for here, see `lean_ipc::want`: `Judge::fetch`
@@ -13,7 +13,8 @@
 //!
 //! Boxes that are fixed or stick are pictures of their own, see `pads`. What fills
 //! the screen is painted with the rows, so the page is scrolled to its top meanwhile.
-//! Answers that a page reads as they come arrive in parts, see `flows`.
+//! Answers that a page reads as they come arrive in parts, see `flows`, and long bodies of
+//! requests are asked for in parts, see `uploads`.
 //! Boxes that scroll have their rows painted again for each step, as there are no
 //! layers here. Their scrollbars and the controls of players come with the marks
 //! (`lean_ipc::favor::Marks`) and the window draws them; what the pointer does to
@@ -87,7 +88,7 @@ use lean_paint::{FontContext, ImageStore, Sampling};
 
 use lean_shell::far::{Share, Taken};
 use lean_shell::session::{Key, Login, LoginField};
-use lean_shell::security::{Documents, Judge, StreamPart, WantsPermission};
+use lean_shell::security::{Documents, Judge, StreamPart, Upload, WantsPermission};
 use lean_shell::session::Mods;
 
 use inlet::{Backlog, Inlet, Outlet};
@@ -96,10 +97,12 @@ use order::Order;
 use super::ahead::{Ahead, Begun};
 use super::flows::Flows;
 use super::help::{Common, Help};
+use super::uploads::{self, Uploads};
 use super::*;
 use crate::hand;
 
 mod bye;
+mod coming;
 mod desk;
 mod far;
 mod inlet;
@@ -265,6 +268,10 @@ struct Process {
     turns: Backlog<(u64, Want)>,
     /// Answers that it gets while they arrive.
     flows: Arc<Flows>,
+    /// Bodies of its requests that it sends when they are asked for.
+    uploads: Arc<Uploads>,
+    /// Its document is still arriving.
+    arriving: Arc<coming::Way>,
     /// Of the page and all its frames.
     common: Common,
     /// What the page has asked the user for.
@@ -281,8 +288,8 @@ impl Process {
     ) -> Result<Process, String> {
         let (to, queue) = inlet::pipe(QUEUE, QUEUED);
         let theirs = mailbox.clone();
-        let (tells, flows) = (port.clone(), Arc::new(Flows::default()));
-        let help = Help::new(documents.clone(), common.clone(), flows.clone(), move |about, message| send(&tells, about, message).is_ok());
+        let (tells, flows, uploads) = (port.clone(), Arc::new(Flows::default()), Arc::new(Uploads::default()));
+        let help = Help::new(documents.clone(), common.clone(), flows.clone(), uploads.clone(), move |about, message| send(&tells, about, message).is_ok());
         let thread = std::thread::Builder::new().name("page-ipc".into()).stack_size(512 << 10);
         // What it starts works for this page.
         thread.spawn(lean_sys::same_job(move || read(from, to, theirs, help))).map_err(told)?;
@@ -302,6 +309,8 @@ impl Process {
             loading: Share::new(REQUESTS),
             turns: Backlog::new(WAITING, WAITING_BYTES),
             flows,
+            uploads,
+            arriving: Arc::default(),
             common,
             desk: desk::Desk::default(),
         })
@@ -331,7 +340,8 @@ impl Process {
             // While the user thinks, or something loads, the page cannot go on.
             let (began, asks) = (Instant::now(), self.asking.load(Ordering::Acquire) > 0);
             self.begin_waiting()?;
-            if asks || self.loading.held() > 0 {
+            // How long a server may be silent has a limit elsewhere.
+            if asks || self.loading.held() > 0 || self.arriving.waits_for_server() {
                 end = Instant::now() + patience;
             }
             if self.mailbox.lock().quit {
@@ -423,11 +433,17 @@ impl Process {
         }
         let (documents, port, mailbox) = (self.documents.clone(), self.port.clone(), self.mailbox.clone());
         let common = self.common.clone();
+        let body = match self.body(about, &want, &lean_net::CancelHandle::new()) {
+            Ok(body) => body,
+            Err(why) => return self.send(about, Down::Refused(why)),
+        };
         // The browser waits a moment for it before it ends.
         let left = want.outlives.then(lean_shell::Left::new);
         let spawned = std::thread::Builder::new().name("page-fetch".into()).spawn(move || {
             // A page that is gone hears nothing of it.
-            let answer = documents.fetch(want);
+            let (upload, open) = body.unzip();
+            let answer = documents.fetch_with(want, upload);
+            drop(open);
             // Until all of it is sent.
             let carried = common.carry(answer.as_ref().map_or(0, |(_, body)| body.len()));
             let _ = match answer {
@@ -445,18 +461,36 @@ impl Process {
         spawned.map(drop).map_err(told)
     }
 
+    /// The body of a request, if that is still with the process.
+    fn body(&self, about: u64, want: &Want, cancel: &lean_net::CancelHandle) -> Result<Option<(Upload, uploads::Open)>, String> {
+        if want.length == 0 {
+            return Ok(None);
+        }
+        let port = self.port.clone();
+        let ask = move |from, length| send(&port, about, Down::Send { from, length }).is_ok();
+        self.uploads.open(about, want.length, cancel, ask).map(Some).ok_or_else(|| "two bodies for one request".into())
+    }
+
     /// The same for an answer that is sent on as it arrives, for as long as that takes.
     fn stream(&self, about: u64, want: Want, turn: Taken) -> Result<(), String> {
         let Some(flow) = self.flows.get(about) else { return self.send(about, Down::Refused("too many requests at once".into())) };
         let (documents, port, mailbox) = (self.documents.clone(), self.port.clone(), self.mailbox.clone());
         let (common, flows) = (self.common.clone(), self.flows.clone());
+        let body = match self.body(about, &want, &flow.cancel) {
+            Ok(body) => body,
+            Err(why) => {
+                flows.end(about);
+                return self.send(about, Down::Refused(why));
+            }
+        };
         let spawned = std::thread::Builder::new().name("page-stream".into()).spawn(move || {
             let ring = || {
                 mailbox.lock().news = true;
                 mailbox.wake.notify_one();
             };
             let (mut turn, mut place, mut large) = (Some(turn), None, false);
-            let done = documents.stream(want, &flow.cancel, &mut |part| match part {
+            let (upload, open) = body.unzip();
+            let done = documents.stream(want, upload, &flow.cancel, &mut |part| match part {
                 StreamPart::Head(got) => {
                     let sent = send(&port, about, Down::Got(got)).is_ok();
                     // It may last. If there are many, others wait for it.
@@ -474,6 +508,7 @@ impl Process {
                     !large && bytes.chunks(MAX_PIECE).all(|piece| flow.wait_for(piece.len()) && send(&port, about, Down::Piece(piece.to_vec())).is_ok())
                 }
             });
+            drop(open);
             flows.end(about);
             let _ = match done {
                 _ if large => send(&port, about, Down::Refused("too much is loaded at once".into())),
@@ -677,6 +712,8 @@ struct Remote<'a> {
     pads: pads::Pads,
     /// What is done while nobody looks at it.
     rest: rest::Rest,
+    /// Its document, as long as that arrives.
+    coming: coming::Coming,
 }
 
 /// The size of everything. How large that can be was checked when it was read.
@@ -825,7 +862,7 @@ impl Remote<'_> {
             Up::Picture(_) => return Err("a picture that nobody asked for".into()),
             // Answered where they arrive.
             Up::Ask(_) | Up::Want(_) | Up::Saved(_) | Up::Meta(..) => {}
-            Up::Socket(_) | Up::Decoder(_) | Up::Decode(_) | Up::Speaker(_) | Up::Keep(_) | Up::Query(_) | Up::Cast(_) | Up::Serve(_) | Up::Flow(_) | Up::Work(_) => {}
+            Up::Socket(_) | Up::Decoder(_) | Up::Decode(_) | Up::Speaker(_) | Up::Keep(_) | Up::Query(_) | Up::Cast(_) | Up::Serve(_) | Up::Flow(_) | Up::Part(_) | Up::Work(_) => {}
             Up::Favor(favor) => {
                 if matches!(favor, Favor::Save { .. }) {
                     // The page has made these before, so the press is for one of them.
@@ -1021,7 +1058,7 @@ impl Remote<'_> {
     }
 
     fn quiet(&self) -> bool {
-        self.idle && self.passed == self.echoed && self.process.loading.held() == 0 && self.process.turns.is_empty() && self.far.is_quiet()
+        self.idle && self.passed == self.echoed && self.process.loading.held() == 0 && self.process.turns.is_empty() && !self.process.arriving.is_going() && self.far.is_quiet()
     }
 }
 
@@ -1050,7 +1087,7 @@ pub(super) fn show(
     let judge = arrived.judge();
     let most = arrived.most_bytes();
     let notifications = arrived.notifications() as u8;
-    let mut whole = arrived.into_whole(most)?;
+    let (mut whole, body) = arrived.into_parts(most)?;
     if cancel.is_cancelled() {
         return Ok(());
     }
@@ -1066,7 +1103,6 @@ pub(super) fn show(
     };
     let process = Process::start(begun, mailbox, dialogs, Arc::new(Documents::new(judge)), Common::of_tab(storage))?;
     let far = far::Far::new(&shared.page_program, post.id as u32, dialogs, &process, shared.dark.load(Ordering::Acquire), shared.session.load.load_images);
-    let length = u32::try_from(whole.bytes.len()).map_err(told)?;
     process.send(0, Down::Open(Open {
         url: whole.url,
         made: whole.made,
@@ -1079,13 +1115,8 @@ pub(super) fn show(
         notifications,
         images: shared.session.load.load_images,
         freeze_after: u32::try_from(shared.session.freeze_after.as_millis()).unwrap_or(u32::MAX),
-        length,
     }))?;
-    for piece in whole.bytes.chunks(MAX_DATA) {
-        process.send(0, Down::Data(piece.to_vec()))?;
-    }
-    // The page process has them; here they would stay as long as the page.
-    drop(whole.bytes);
+    let coming = coming::Coming::start(body, process.port.clone(), process.arriving.clone(), mailbox.clone())?;
     let fonts = fonts.get_or_insert_with(FontContext::new);
     let scene = Arc::new(Scene::new(Geometry { content: (1, 1), scale: viewport.device_pixel_ratio, shift: 0 }));
     let mut remote = Remote {
@@ -1115,6 +1146,7 @@ pub(super) fn show(
         rows: Rows::default(),
         pads: pads::Pads::default(),
         rest: rest::Rest::new(visible),
+        coming,
     };
     let laid = remote.process.laid()?;
     // Unless the user comes back to it, the window begins there.

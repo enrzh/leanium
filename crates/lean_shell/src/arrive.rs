@@ -15,6 +15,10 @@ use crate::pool::Wake;
 use crate::session::FormBody;
 use crate::security::{fetch_document, Ahead, Embedding, Initiator, Piece};
 
+mod supply;
+
+pub use supply::{supply, Supplied, Supply};
+
 /// The encoding may be declared in this many bytes.
 const PRESCAN: usize = 1024;
 /// A document that looks like it was made to grow is looked at for this long,
@@ -49,13 +53,15 @@ pub(crate) struct Head {
     pub is_file: bool,
 }
 
-/// Keeps the network from running away from the disk. A page has its limit
-/// instead.
+/// Keeps the network from running away from the disk, or from the process that shows
+/// the page. A page that is shown here has its limit instead.
 #[derive(Default)]
 struct Flow {
     is_file: AtomicBool,
     /// It is a PDF file: large, but not without end, so it may take its time.
     is_paper: AtomicBool,
+    /// It goes on to another process, which may be slow.
+    is_handed: AtomicBool,
     waiting: Mutex<usize>,
     room: Condvar,
 }
@@ -65,13 +71,17 @@ impl Flow {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Bytes have been sent on. Waits until there is room for more.
-    fn sent(&self, bytes: usize, cancel: &CancelHandle) {
+    /// Bytes have been sent on. Waits until there is room for more, and says how long that took:
+    /// it is not the fault of the server.
+    fn sent(&self, bytes: usize, cancel: &CancelHandle) -> Duration {
+        let start = Instant::now();
         let mut waiting = self.waiting();
         *waiting += bytes;
-        while self.is_file.load(Ordering::Acquire) && *waiting > AHEAD && !cancel.is_cancelled() {
+        let is_bounded = || self.is_file.load(Ordering::Acquire) || self.is_handed.load(Ordering::Acquire);
+        while is_bounded() && *waiting > AHEAD && !cancel.is_cancelled() {
             waiting = self.room.wait_timeout(waiting, Duration::from_millis(100)).unwrap_or_else(PoisonError::into_inner).0;
         }
+        start.elapsed()
     }
 
     fn taken(&self, bytes: usize) {
@@ -179,7 +189,7 @@ impl Incoming {
         let framed = frame.is_some();
         let (theirs_to_end, saves, flow) = (cancel.clone(), ask.saves, Arc::<Flow>::default());
         let served = ask.served;
-        let (max_bytes, until, their_flow) = (ask.max_bytes, Instant::now() + ask.timeout, flow.clone());
+        let (max_bytes, mut until, their_flow) = (ask.max_bytes, Instant::now() + ask.timeout, flow.clone());
         let thread = std::thread::spawn(lean_sys::same_job(move || {
             let send = |m| {
                 let sent = tx.send(m).is_ok();
@@ -202,7 +212,7 @@ impl Incoming {
                         }
                     }
                     refused.is_none() && send(Message::Data(data.to_vec())) && {
-                        their_flow.sent(data.len(), &theirs_to_end);
+                        until += their_flow.sent(data.len(), &theirs_to_end);
                         true
                     }
                 }

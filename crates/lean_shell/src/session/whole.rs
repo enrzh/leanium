@@ -34,7 +34,7 @@ pub(super) fn kind_of(number: u8) -> Kind {
     }
 }
 
-/// A document that is all there.
+/// A document without its bytes, or with all of them.
 #[derive(Debug)]
 pub struct Whole {
     /// Its address after redirects. Of a page that script has made, that of its maker,
@@ -51,7 +51,7 @@ pub struct Whole {
     /// The sandboxes of its tab, if a document in one has opened that: what
     /// each allows.
     pub sandbox: Vec<String>,
-    /// The bytes.
+    /// The bytes. None if they come after it, see [`Arrived::into_parts`].
     pub bytes: Vec<u8>,
 }
 
@@ -62,6 +62,48 @@ impl Whole {
             PAPER => lean_ipc::still::MAX_PAPER,
             _ => lean_ipc::still::MAX_PAGE,
         }
+    }
+}
+
+/// The bytes of a document on their way from the network. Dropping it ends the request.
+pub struct PageBody {
+    incoming: Incoming,
+    /// Bytes that it may still have.
+    left: usize,
+    failed: Option<String>,
+}
+
+impl PageBody {
+    /// Waits for the next bytes, `None` after the last ones. For a thread that may wait.
+    /// The server waits, too, if nobody asks for a while.
+    pub fn next_piece(&mut self) -> Option<Vec<u8>> {
+        if self.failed.is_some() {
+            return None;
+        }
+        let piece = self.incoming.next_piece()?;
+        match self.left.checked_sub(piece.len()) {
+            Some(left) => {
+                self.left = left;
+                Some(piece)
+            }
+            None => {
+                self.failed = Some("the document is too large for a page process".into());
+                None
+            }
+        }
+    }
+
+    /// How it has ended, after the last bytes.
+    pub fn end(&self) -> Result<(), String> {
+        match &self.failed {
+            Some(why) => Err(why.clone()),
+            None => self.incoming.end().cloned().unwrap_or(Ok(())),
+        }
+    }
+
+    /// Ends the request from another thread. Whoever waits for the next bytes hears of it.
+    pub fn cancel_handle(&self) -> lean_net::CancelHandle {
+        self.incoming.cancel_handle()
     }
 }
 
@@ -101,20 +143,40 @@ impl Arrived {
         if let Some(Err(why)) = incoming.end() {
             return Err(why.clone());
         }
-        let kind = number_of(incoming.kind);
+        Ok(self.head(number_of(incoming.kind), charset, bytes))
+    }
+
+    /// The same at once, with the body to be read while it arrives, up to `max` bytes.
+    pub fn into_parts(mut self, max: usize) -> Result<(Whole, PageBody), String> {
+        let (incoming, charset) = self.body.take().ok_or("there is no body")?;
+        incoming.hand_on();
+        Ok((self.head(number_of(incoming.kind), charset, Vec::new()), PageBody { incoming, left: max, failed: None }))
+    }
+
+    fn head(mut self, kind: u8, charset: Option<String>, bytes: Vec<u8>) -> Whole {
         let mut headers = std::mem::take(&mut self.headers);
         headers.retain(|(name, _)| RESTRICTING.iter().any(|r| name.eq_ignore_ascii_case(r)));
         let made = self.security.made_url().map(Url::to_string);
         // What its maker was confined by is in no header, as nobody has sent it.
         let sandbox = if made.is_some() { self.security.all_sandboxes() } else { self.security.tab().words() };
-        Ok(Whole { url: self.url.to_string(), made, kind, charset, headers, sandbox, bytes })
+        Whole { url: self.url.to_string(), made, kind, charset, headers, sandbox, bytes }
     }
 
     /// A document that another process has fetched. Nothing is known of where
     /// it came from, so it counts as public and has no referrer.
-    pub fn from_whole(client: &Arc<Client>, whole: Whole, options: SessionOptions) -> Result<Arrived, String> {
+    pub fn from_whole(client: &Arc<Client>, mut whole: Whole, options: SessionOptions) -> Result<Arrived, String> {
+        let incoming = Incoming::of(std::mem::take(&mut whole.bytes), kind_of(whole.kind));
+        Self::from_head(client, whole, incoming, options)
+    }
+
+    /// The same for one that is still arriving there.
+    pub fn from_supply(client: &Arc<Client>, whole: Whole, body: Supplied, options: SessionOptions) -> Result<Arrived, String> {
+        let incoming = Incoming::supplied(body, kind_of(whole.kind));
+        Self::from_head(client, whole, incoming, options)
+    }
+
+    fn from_head(client: &Arc<Client>, whole: Whole, incoming: Incoming, options: SessionOptions) -> Result<Arrived, String> {
         let url = Url::parse(&whole.url).map_err(|e| e.to_string())?;
-        let kind = kind_of(whole.kind);
         let mut security = PageSecurity::new(&url, &whole.headers, Some(AddressSpace::Public));
         security.confine_tab(&crate::security::Confinement::from_words(&whole.sandbox));
         if let Some(made) = &whole.made {
@@ -124,7 +186,7 @@ impl Arrived {
             security: security.numbered(lean_ipc::frame_want::FIRST),
             url,
             status: 200,
-            body: Some((Incoming::of(whole.bytes, kind), whole.charset)),
+            body: Some((incoming, whole.charset)),
             options,
             client: client.clone(),
             errors: Vec::new(),
@@ -162,6 +224,15 @@ mod tests {
     fn a_page_may_be_as_long_as_without_a_process() {
         let here = SessionOptions::default().load.max_document_bytes;
         assert_eq!((Whole::most_bytes(number_of(Kind::Html)), Whole::most_bytes(PAPER)), (here, here));
+    }
+
+    #[test]
+    fn the_bytes_come_after_the_head() {
+        let (whole, mut body) = arrive(&[]).into_parts(100).unwrap();
+        assert!(whole.bytes.is_empty() && whole.url == "https://a.test/");
+        assert_eq!((body.next_piece(), body.next_piece(), body.end()), (Some(b"<p>x".to_vec()), None, Ok(())));
+        let (_, mut body) = arrive(&[]).into_parts(3).unwrap();
+        assert!(body.next_piece().is_none() && body.next_piece().is_none() && body.end().is_err());
     }
 
     #[test]

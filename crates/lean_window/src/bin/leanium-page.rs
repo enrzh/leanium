@@ -2,6 +2,7 @@
 //! `leanium-window --page-processes`. It gets the socket to the browser as its
 //! standard input, puts up the fence, and only then takes the document.
 //!
+//! The document is parsed and shown while it arrives, as in a page without a process.
 //! It shows pictures of rows of the page, and goes on running its scripts and
 //! timers. A thread reads from the browser, so that the page can wait for both.
 //! There is no network and no profile. See `lean_ipc::still`.
@@ -24,7 +25,7 @@ use lean_ipc::favor::{Favor, Marks, Saved, MAX_SAVED};
 use lean_ipc::icon::{self, Icon};
 use lean_ipc::scene::{self, Head, News, Pixels, MAX_PIECE};
 use lean_ipc::serve::Piece;
-use lean_ipc::still::{Down, Laid, Open, Up, Window, BUILD, MAX_HEIGHT, MAX_WIDTH, PADS};
+use lean_ipc::still::{Down, Laid, Open, Up, Window, BUILD, MAX_HEIGHT, MAX_PAGE, MAX_PAPER, MAX_WIDTH, PADS};
 use lean_ipc::want::{Got, Want};
 use lean_ipc::{Port, Receiver, SendError};
 use lean_layout::View;
@@ -33,15 +34,19 @@ use lean_paint::{Color, DecodedImages, DeviceRect, DisplayList, FontContext, Ima
 use lean_shell::bars::Bar;
 use lean_shell::dialogs::{Answer, Dialogs};
 use lean_shell::far;
-use lean_shell::security::{Judge, Permission};
-use lean_shell::session::{screen_told, Arrived, Cancel, Command, FullscreenAnswer, PageSession, SessionOptions, Update, Whole};
+use lean_shell::security::{Judge, Permission, Pieces};
+use lean_shell::session::{
+    screen_told, supply, Arrived, Cancel, Command, FullscreenAnswer, PageSession, SessionOptions, Supplied, Supply, Update, Whole,
+};
 use lean_shell::Viewport;
 use lean_window::far_page::{cover, Rooms};
 use lean_window::favors::{self, File, Outgoing, Reads};
 use lean_window::hand;
 use lean_window::pads::Pads;
+use lean_window::repeat::Repeats;
 use lean_window::resting::Resting;
 use lean_window::scene::{row_area, Geometry};
+use lean_window::outbox::Outbox;
 use lean_window::streams::Streams;
 use lean_window::tiles::TILE;
 
@@ -88,11 +93,15 @@ enum Heard {
 type Messages = mpsc::Receiver<Heard>;
 
 /// Reads from the browser until it ends the page.
-fn read(mut from: Receiver, to: mpsc::Sender<Heard>, dialogs: Dialogs, requests: Arc<Requests>, reads: Arc<Reads>, cancel: Cancel) {
+#[allow(clippy::too_many_arguments)]
+fn read(mut from: Receiver, to: mpsc::Sender<Heard>, dialogs: Dialogs, requests: Arc<Requests>, reads: Arc<Reads>, cancel: Cancel, answers: Port, mut document: Supply) {
     while let Ok(Some(envelope)) = from.next::<FromBrowser<Down>>() {
         match envelope.message {
             Sent::Control(Control::Stop) => break,
             Sent::Control(_) => {}
+            // The page reads it when it can; it may be running a script.
+            Sent::Own(Down::Data(bytes)) => document.push(bytes),
+            Sent::Own(Down::All(why)) => document.end(why.map_or(Ok(()), Err)),
             // The main thread waits for this one.
             Sent::Own(Down::Answer(r)) => dialogs.answer(r.number, Answer { accept: r.accept, text: r.text, stop: r.stop }),
             Sent::Own(Down::Got(got)) => {
@@ -109,6 +118,10 @@ fn read(mut from: Receiver, to: mpsc::Sender<Heard>, dialogs: Dialogs, requests:
                 if let Some(why) = requests.streams.end(envelope.about, Err(why)) {
                     requests.end(envelope.about, Err(why));
                 }
+            }
+            Sent::Own(Down::Send { from, length }) => {
+                let port = answers.clone();
+                requests.outbox.asked(envelope.about, from, length, move |about, up| send(&port, about, up).is_ok());
             }
             Sent::Own(Down::Done) => drop(requests.streams.end(envelope.about, Ok(()))),
             Sent::Own(Down::Bytes(bytes)) => reads.answer(envelope.about, bytes),
@@ -128,6 +141,7 @@ fn read(mut from: Receiver, to: mpsc::Sender<Heard>, dialogs: Dialogs, requests:
             }
         }
     }
+    drop(document);
     dialogs.close();
     requests.close();
     far::close();
@@ -153,13 +167,15 @@ struct Requests {
     last: AtomicU64,
     /// Those whose answers are read while they arrive.
     streams: Arc<Streams>,
+    /// Bodies that are sent when the browser asks for them.
+    outbox: Arc<Outbox>,
     /// How many of those that outlive the page are at the browser.
     handed: AtomicUsize,
 }
 
 impl Requests {
     fn new() -> Requests {
-        Requests { open: Mutex::new(Some(HashMap::new())), last: AtomicU64::new(0), streams: Arc::default(), handed: AtomicUsize::new(0) }
+        Requests { open: Mutex::new(Some(HashMap::new())), last: AtomicU64::new(0), streams: Arc::default(), outbox: Arc::default(), handed: AtomicUsize::new(0) }
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<HashMap<u64, Request>>> {
@@ -172,8 +188,9 @@ impl Requests {
 
     /// Asks the browser and waits for the answer. It makes sure that there is
     /// one in the end, or ends the connection.
-    fn ask(&self, port: &Port, want: Want) -> Outcome {
+    fn ask(&self, port: &Port, mut want: Want) -> Outcome {
         let number = self.next();
+        let _held = self.outbox.hold(number, &mut want);
         let (done, answer) = mpsc::sync_channel(1);
         match self.lock().as_mut() {
             Some(open) => open.insert(number, Request { done, head: None, body: Vec::new() }),
@@ -278,7 +295,10 @@ fn serve() -> Result<(), String> {
     let bytes = reads.clone();
     let cancel = Cancel::default();
     let stop = cancel.clone();
-    thread.spawn(move || read(from, to, theirs, answers, bytes, stop)).map_err(told)?;
+    let sends = port.clone();
+    // Before the head is there it is not known what it is. The browser knows the limit for that.
+    let (document, supplied) = supply(MAX_PAGE.max(MAX_PAPER));
+    thread.spawn(move || read(from, to, theirs, answers, bytes, stop, sends, document)).map_err(told)?;
     let asks = port.clone();
     lean_shell::session::read_handed_through(move |file, start, into| {
         reads.read(file, start, into, |number, favor| send(&asks, number, Up::Favor(favor)).is_ok())
@@ -307,20 +327,7 @@ fn serve() -> Result<(), String> {
         Ok(_) => return Err("no document to begin with".into()),
         Err(_) => return Ok(()),
     };
-    let length = open.length as usize;
-    if length > Whole::most_bytes(open.kind) {
-        return Err("the document is too large".into());
-    }
-    let mut bytes = Vec::with_capacity(length);
-    while bytes.len() < length {
-        match messages.recv() {
-            Ok(Heard::Leave | Heard::End) => return Ok(()),
-            Ok(Heard::Browser(_, Down::Data(data))) if !data.is_empty() && data.len() <= length - bytes.len() => bytes.extend_from_slice(&data),
-            Ok(_) => return Err("not the bytes of the document".into()),
-            Err(_) => return Ok(()),
-        }
-    }
-    show(open, bytes, &port, (&messages, bell), dialogs, requests, &cancel, fonts)
+    show(open, supplied, &port, (&messages, bell), dialogs, requests, &cancel, fonts)
 }
 
 /// The scripts have been told that all is over. Whatever they still wanted to say is on its
@@ -347,9 +354,16 @@ fn connect(judge: &Judge, port: &Port, requests: Arc<Requests>) {
     let (asks, same) = (port.clone(), requests.clone());
     judge.fetch_through(move |want| requests.ask(&asks, want));
     let asks = port.clone();
-    judge.stream_through(move |want, cancel| {
-        let port = asks.clone();
-        same.streams.ask(same.next(), want, cancel, move |about, up| send(&port, about, up).is_ok())
+    judge.stream_through(move |mut want, cancel| {
+        let (port, number) = (asks.clone(), same.next());
+        let held = same.outbox.hold(number, &mut want);
+        let (got, mut next) = same.streams.ask(number, want, cancel, move |about, up| send(&port, about, up).is_ok())?;
+        // The answer may begin before all of the body is sent.
+        let pieces: Pieces = Box::new(move || {
+            let _ = &held;
+            next()
+        });
+        Ok((got, pieces))
     });
     let tells = port.clone();
     judge.tell_policies(move |document, meta| {
@@ -416,7 +430,7 @@ fn show_far(first: (u64, Down), port: &Port, (messages, bell): (&Messages, mpsc:
 }
 
 #[allow(clippy::too_many_arguments)]
-fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, mpsc::Sender<Heard>), dialogs: Dialogs, requests: Arc<Requests>, cancel: &Cancel, fonts: Option<FontContext>) -> Result<(), String> {
+fn show(open: Open, body: Supplied, port: &Port, (messages, bell): (&Messages, mpsc::Sender<Heard>), dialogs: Dialogs, requests: Arc<Requests>, cancel: &Cancel, fonts: Option<FontContext>) -> Result<(), String> {
     let window = open.window;
     let mut options = SessionOptions::default();
     options.load.viewport = viewport(window);
@@ -431,8 +445,8 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
     options.load.dialogs = dialogs;
     let client = Arc::new(client());
     let fragment = open.made.as_ref().unwrap_or(&open.url).split_once('#').map(|(_, f)| f.to_owned());
-    let whole = Whole { url: open.url, made: open.made, kind: open.kind, charset: open.charset, headers: open.headers, sandbox: open.sandbox, bytes };
-    let mut arrived = Arrived::from_whole(&client, whole, options)?;
+    let whole = Whole { url: open.url, made: open.made, kind: open.kind, charset: open.charset, headers: open.headers, sandbox: open.sandbox, bytes: Vec::new() };
+    let mut arrived = Arrived::from_supply(&client, whole, body, options)?;
     connect(&arrived.judge(), port, requests.clone());
     far::write_acts(hand::act);
     // Without one it has already ended.
@@ -459,6 +473,7 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
         resting: Resting::default(),
         laid: None,
         pads: Pads::default(),
+        repeats: Repeats::default(),
         places: Vec::new(),
         marks: Marks::default(),
         bars: Vec::new(),
@@ -566,9 +581,9 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
                 // Its figures are looked at after this.
                 page.answered = None;
             }
-            Some((_, Down::Open(_) | Down::Data(_))) => return Err("a second document".into()),
+            Some((_, Down::Open(_))) => return Err("a second document".into()),
             // Taken by the reading thread.
-            Some((_, Down::Answer(_) | Down::Got(_) | Down::Piece(_) | Down::Refused(_) | Down::Bytes(_))) => {}
+            Some((_, Down::Data(_) | Down::All(_) | Down::Answer(_) | Down::Got(_) | Down::Piece(_) | Down::Refused(_) | Down::Bytes(_) | Down::Send { .. })) => {}
             Some((0, Down::Far(Word::Screen(said)))) => {
                 if let Some(answer) = FullscreenAnswer::of(said) {
                     page.answered = None;
@@ -607,6 +622,8 @@ struct Page<'a, 'p> {
     laid: Option<Laid>,
     /// What does not scroll, as it was sent with that.
     pads: Pads,
+    /// What rows were painted from.
+    repeats: Repeats,
     /// Where frames were then that other processes show.
     places: Vec<Place>,
     /// What was sent last of what is drawn over the page.
@@ -667,13 +684,15 @@ impl Page<'_, '_> {
             let mut changed: Vec<_> = self.session.take_canvas_damage().into_iter().map(|(image, _)| image).collect();
             changed.extend(self.session.take_framed());
             self.pads.outdate(&changed);
+            self.repeats.outdate(&changed);
             self.unsent = true;
         }
         self.unsent |= self.session.generation() != self.generation;
         // What sticks but has to be painted with the page.
         self.unsent |= self.visible && !self.awaiting && self.pads.have_moved(&self.session);
         if self.unsent && !self.awaiting && !more && (self.visible || self.laid.is_none()) {
-            let anchor = self.laid.is_none().then(|| self.anchor()).flatten();
+            // It may be further down in a document that is still arriving.
+            let anchor = (self.laid.is_none() || self.session.is_fetching()).then(|| self.anchor()).flatten();
             let mut laid = Laid { anchor, ..measure(&self.session, self.window) };
             laid.pads = self.pads.record(&self.session, viewport(self.window));
             self.generation = self.session.generation();
@@ -761,16 +780,17 @@ impl Page<'_, '_> {
     }
 
     /// Drops what is only there to paint. The page itself has done so.
-    fn hide(&self) {
+    fn hide(&mut self) {
+        self.repeats.clear();
         self.rasterizer.purge();
         self.images.trim(0);
         lean_sys::release_free_memory();
     }
 
     /// Paints a row of tiles in one piece and sends it.
-    fn paint(&self, row: u32, known: Option<u64>) -> Result<(), String> {
+    fn paint(&mut self, row: u32, known: Option<u64>) -> Result<(), String> {
         match &self.laid {
-            Some(laid) => paint(&self.session, &self.rasterizer, self.window, (laid, &self.pads), (row, known), self.port),
+            Some(laid) => paint(&self.session, &self.rasterizer, self.window, (laid, &self.pads, &mut self.repeats), (row, known), self.port),
             None => Err("a row before there is a layout".into()),
         }
     }
@@ -812,7 +832,7 @@ fn measure(session: &PageSession<'_>, window: Window) -> Laid {
 }
 
 /// Paints a row of tiles in one piece and sends it, unless its look is `known`.
-fn paint(session: &PageSession<'_>, rasterizer: &Rasterizer, window: Window, (laid, pads): (&Laid, &Pads), (row, known): (u32, Option<u64>), port: &Port) -> Result<(), String> {
+fn paint(session: &PageSession<'_>, rasterizer: &Rasterizer, window: Window, (laid, pads, repeats): (&Laid, &Pads, &mut Repeats), (row, known): (u32, Option<u64>), port: &Port) -> Result<(), String> {
     let about = u64::from(row) + 1;
     let (width, all) = laid.content;
     let height = all.saturating_sub(row.saturating_mul(TILE)).min(TILE);
@@ -835,21 +855,35 @@ fn paint(session: &PageSession<'_>, rasterizer: &Rasterizer, window: Window, (la
             (list, assets, white)
         })
     });
+    // One with holes for far frames is painted twice, so that is not looked at here.
+    let base = (width, height, window.scale, laid.background);
+    let plain = recorded.as_ref().and_then(Option::as_ref).filter(|(_, _, white)| white.is_none()).map(|(list, ..)| list);
+    if plain.zip(known).is_some_and(|(list, look)| repeats.is_same(row, base, list, look)) {
+        return send(port, about, Up::Picture(News::Same));
+    }
     let [_, r, g, b] = laid.background.to_be_bytes();
     let render = |list: &DisplayList, assets: &RasterAssets| {
         let region = DeviceRect { x: 0, y: 0, width, height };
         let pixmap = rasterizer.render_region(list, assets, window.scale, Color::rgb(r, g, b), region).ok()?;
         Some(pixmap.data().to_vec())
     };
+    let mut plain = None;
     let pixels = recorded.flatten().and_then(|(list, assets, white)| {
         let mut pixels = render(&list, &assets)?;
+        if white.is_none() {
+            plain = Some(list);
+        }
         if let Some((list, assets)) = white {
             // The browser has the rest of the picture.
             cover(&mut pixels, &render(&list, &assets)?);
         }
         Some(pixels)
     });
-    if known.is_some() && known == pixels.as_ref().map(|p| scene::look(&scene::looks(p, width))) {
+    let look = pixels.as_ref().map(|p| scene::look(&scene::looks(p, width)));
+    if let (Some(list), Some(look)) = (plain, look) {
+        repeats.put(row, base, list, look);
+    }
+    if known.is_some() && known == look {
         return send(port, about, Up::Picture(News::Same));
     }
     send_picture(port, about, pixels.map(|pixels| ((width, height), pixels)))
