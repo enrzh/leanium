@@ -332,6 +332,11 @@ pub(crate) fn find(doc: &Document, styles: &StyleMap, base: &Url, cx: &StyleCont
                 };
                 let lazy = doc.tag(node) == Some(a::IMG) && is_lazy(doc, node);
                 found.elements.push(Element { node, request, density, lazy });
+            } else if doc.tag(node) == Some(a::IMG)
+                && (doc.attr(node, a::SRCSET).is_some() || doc.parent(node).and_then(|p| doc.tag(p)) == Some(a::PICTURE))
+            {
+                // No usable candidate. Layout cannot decide this from the attributes alone.
+                found.elements.push(Element { node, request: Err(String::new()), density: 1.0, lazy: false });
             }
         }
         if doc.namespace(node) == Some(Namespace::Svg) && doc.tag_name(node) == Some("use") {
@@ -491,7 +496,7 @@ pub(crate) fn load_images(
                 images.failed.insert(String::new());
                 // Relative references in a `data:` document have nothing to
                 // resolve against.
-                if base.cannot_be_a_base() && Url::parse(&href).is_err() && seen.insert(href.clone()) {
+                if !href.is_empty() && base.cannot_be_a_base() && Url::parse(&href).is_err() && seen.insert(href.clone()) {
                     errors.push(ResourceError {
                         url: href.trim().chars().take(120).collect(),
                         kind: ResourceKind::Image,

@@ -131,7 +131,16 @@ pub(crate) fn for_layout(
     if result.changed.iter().filter(|c| c.1 == Damage::Relayout).count() > MANY_CHANGES {
         return None;
     }
-    let mut changes = Change::list(changes, result);
+    let mut boxes = Change::list(changes, result);
+    // title ordinarily affects only style, but can supply an image's text.
+    for change in changes {
+        if let StyleChange::Attribute { node, name, .. } = change {
+            if &**name == "title" && doc.tag(*node) == Some(a::IMG) && doc.attr(*node, a::ALT).is_none() {
+                boxes.push(Change::Content(*node));
+            }
+        }
+    }
+    let mut changes = boxes;
     // Those that `style_changes` adds for nodes that nothing is around.
     changes.retain(|c| !matches!(c, Change::Removed { parent, .. } if *parent == doc.root()));
     // What is not displayed has no boxes, and nothing around it changes.

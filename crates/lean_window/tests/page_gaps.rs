@@ -102,6 +102,19 @@ fn a_page_begins_where_its_address_leads() {
     assert_eq!(t.b.scroll().0.1, 0.0);
 }
 
+#[test]
+fn failed_picture_uses_the_selected_source() {
+    let mut t = Bench::new(vec![
+        ("/", "text/html", br#"<!doctype html><style>body{font:16px/20px sans-serif}</style>
+            <picture><source srcset="/missing.png 1x">
+            <img src="/good.png" width=40 height=40 title="Portrait of a person who writes"
+                 onerror="if(this.width > 100) document.title='fallback'"></picture>"#.to_vec()),
+        ("/good.png", "image/png", PICTURE.to_vec()),
+    ]);
+    t.go("/");
+    t.until("alternative text in onerror", |t| t.b.title() == "fallback");
+}
+
 /// A red picture, 2 by 2.
 const PICTURE: &[u8] = b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x02\x00\x00\x00\x02\x08\x02\x00\x00\x00\xfd\xd4\x9a\x73\x00\x00\x00\x10\x49\x44\x41\x54\x78\x9c\x63\xf8\xcf\xc0\x00\x44\x0c\x10\x0a\x00\x1f\xee\x03\xfd\x8b\x5f\x14\xd4\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82";
 

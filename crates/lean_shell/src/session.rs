@@ -3388,9 +3388,15 @@ impl<'a> PageSession<'a> {
                     let here = matches!(images.by_url.get(&key), Some(Some(_)));
                     // Then its text is shown.
                     let failed = !here && pictures.has_failed(&key);
-                    let new = failed && images.failed.insert(key.clone());
+                    let changed = if failed {
+                        images.failed.insert(key.clone())
+                    } else {
+                        // A script can retry even the same URL.
+                        images.failed.remove(&key)
+                    };
                     let shown = (key, e.density);
-                    if new || (here || failed) && images.by_node.get(&e.node) != Some(&shown) {
+                    let old = images.by_node.get(&e.node);
+                    if changed || (here || failed || old.is_some()) && old != Some(&shown) {
                         arrived.push(e.node);
                     }
                     images.by_node.insert(e.node, shown);

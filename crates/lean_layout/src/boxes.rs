@@ -224,8 +224,6 @@ pub struct Replaced {
     pub broken: bool,
     /// A film; without a picture it shows a play button.
     pub video: bool,
-    /// Alternative text in `Tree::text`.
-    pub alt: (u32, u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -499,11 +499,6 @@ impl Pictures {
         self.files.iter().filter(|(_, f)| f.stage == Stage::Failed).map(|(k, _)| k.to_string())
     }
 
-    /// Whether the picture of an element is known not to come.
-    pub fn is_broken(&self, node: NodeId) -> bool {
-        self.of.get(&node).is_some_and(|p| matches!(p.state, State::Failed))
-    }
-
     /// Whether a file is known not to come.
     pub fn has_failed(&self, key: &str) -> bool {
         self.files.get(key).is_some_and(|f| f.stage == Stage::Failed)

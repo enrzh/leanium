@@ -672,6 +672,13 @@ pub fn cuts_text(doc: &Document, node: NodeId, kind: Kind, st: &ComputedStyle) -
     kind == Kind::Block && fixed && doc.tag(node) == Some(a::IMG) && doc.is_html_element(node)
 }
 
+// An explicitly empty alt suppresses the title as well.
+fn alternative(doc: &Document, node: NodeId) -> &str {
+    doc.attr(node, a::ALT)
+        .or_else(|| doc.attr(node, a::TITLE))
+        .unwrap_or("")
+}
+
 pub fn clips(st: &ComputedStyle) -> bool {
     st.layout.overflow_x != Overflow::Visible
         || st.layout.overflow_y != Overflow::Visible
@@ -1042,7 +1049,7 @@ impl<'a> Builder<'a> {
             if let Some(f) = self.frames.last_mut() {
                 f.child = None;
             }
-            let alt = self.doc.attr(node, a::ALT).unwrap_or("").trim();
+            let alt = alternative(self.doc, node);
             self.text(alt, inside, deco, None);
         }
     }
@@ -1363,25 +1370,25 @@ impl<'a> Builder<'a> {
             a::IMG => {
                 let mut r = self.natural(node, None, None);
                 if r.image.is_none() {
-                    let sized = !matches!(st.layout.width, Size::Auto)
-                        || !matches!(st.layout.height, Size::Auto);
-                    let alt = attr(a::ALT).unwrap_or("").trim();
-                    let gone = !alt.is_empty() && self.is_gone(node);
-                    let deep = self.ctx.len() + self.depth >= MAX_DEPTH;
-                    let in_line = class == Class::Inline && !alt.is_empty() && (gone || !sized);
-                    // Unavailable image: its text takes its place.
-                    if (in_line || gone) && deep {
-                        self.text(alt, style, deco, Some(node));
-                        return true;
-                    }
-                    if in_line || gone {
-                        // A box like any other, see `element`: scripts ask where it is.
+                    let failed = self.is_gone(node);
+                    let alt = alternative(self.doc, node);
+                    if failed && !alt.is_empty() {
+                        if self.ctx.len() + self.depth >= MAX_DEPTH {
+                            self.text(alt, style, deco, Some(node));
+                            return true;
+                        }
+                        // A normal box so scripts can measure the text in onerror.
                         return false;
                     }
-                    r.broken = sized && attr(a::SRC).is_some();
-                    r.w = Some(0.0);
-                    r.h = Some(0.0);
-                    r.alt = self.keep_text(alt);
+                    // Reserve space for a missing-image marker only without alt.
+                    r.broken = failed
+                        && attr(a::ALT).is_none()
+                        && (attr(a::SRC).is_some()
+                            || attr(a::SRCSET).is_some()
+                            || self.doc.parent(node).and_then(|p| self.doc.tag(p)) == Some(a::PICTURE));
+                    let side = if r.broken { 16.0 } else { 0.0 };
+                    r.w = Some(side);
+                    r.h = Some(side);
                 }
                 self.replaced(node, style, class, r);
             }
@@ -1468,7 +1475,6 @@ impl<'a> Builder<'a> {
             },
             broken: false,
             video: false,
-            alt: (0, 0),
         }
     }
 
@@ -1489,7 +1495,6 @@ impl<'a> Builder<'a> {
             ratio: known.ratio.filter(good),
             broken: false,
             video: false,
-            alt: (0, 0),
         }
     }
 

@@ -1202,7 +1202,11 @@ fn a_failed_picture_is_its_text() {
         <div><img id=a src=/text.png width=40 height=40 alt='Portrait of a person who writes' onerror='L.push(this.width)'></div>
         <div><img id=b src=/text.png width=40 height=40 style='display:block;height:auto' alt='Portrait of a person who writes' onerror='L.push(this.height)'></div>
         <div><img id=c src=/text.png width=40 height=40 alt=''></div><script>var L = []</script>";
-    let server = Server::start(vec![route("/p.html", "text/html", page), route("/text.png", "image/png", "no picture").after(700)]);
+    let server = Server::start(vec![
+        route("/p.html", "text/html", page),
+        route("/text.png", "image/png", "no picture").after(700),
+        route("/again.png", "image/png", "bad").after(700),
+    ]);
     let client = Arc::new(Client::new(Default::default()));
     open(&client, server.url("/p.html"), |p| {
         assert_eq!(p.eval("L.length + ' ' + a.width + ' ' + a.height"), "0 40 40");
@@ -1210,8 +1214,23 @@ fn a_failed_picture_is_its_text() {
         assert_eq!(p.eval("L[0] > 200 && L[1] >= 80 || L.join()"), "true");
         assert_eq!(p.eval("a.width > 200 && a.parentNode.offsetHeight == 20 && b.width == 40 && b.offsetHeight >= 80"), "true");
         assert_eq!(p.eval("c.width + ' ' + c.height"), "40 40");
+        assert_eq!(p.eval("a.src='/again.png'; a.width + ' ' + a.height"), "40 40");
+        p.until("second failure", |p| p.eval("L.length == 3 && a.width > 200") == "true");
         // Another one that comes has the size again.
         p.eval(&format!("a.src = '{}'; 0", "data:image/svg+xml,<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"9\" height=\"9\"/>"));
         p.until("the picture", |p| p.eval("a.naturalWidth + ' ' + a.width + ' ' + a.height") == "9 40 40");
+    });
+}
+
+#[test]
+fn a_picture_without_a_matching_source_uses_its_title() {
+    let page = "<!doctype html><picture><source media='not all' srcset='/unused.png'>
+        <img id=a width=40 height=40 title='Portrait of a person who writes'></picture>";
+    let server = Server::start(vec![route("/p.html", "text/html", page)]);
+    let client = Arc::new(Client::new(Default::default()));
+    open(&client, server.url("/p.html"), |p| {
+        p.until("title", |p| p.eval("a.width > 100") == "true");
+        assert_eq!(p.eval("a.title='x'; a.width < 40"), "true");
+        assert_eq!(p.eval("a.alt=''; a.width"), "40");
     });
 }

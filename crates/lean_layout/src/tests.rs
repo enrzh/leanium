@@ -3484,7 +3484,10 @@ fn failed_pictures_are_their_text() {
         (format!("src=a style='width:40px;aspect-ratio:1/1' {alt}"), true, None),
         (format!("src=a style='display:block' {alt}"), false, Some((300.0, 20.0))),
         (format!("src=a width=40 height=70 style='display:block' {alt}"), false, Some((40.0, 70.0))),
+        ("src=a".into(), false, Some((16.0, 16.0))),
         ("src=a width=40 height=40".into(), false, Some((40.0, 40.0))),
+        ("src=a width=40 height=40 title='Portrait of a person who writes'".into(), true, None),
+        ("src=a width=40 height=40 alt='' title='ignored'".into(), false, Some((40.0, 40.0))),
         ("src=a width=40 height=40 alt=''".into(), false, Some((40.0, 40.0))),
     ];
     let styled = |html: &str| {
@@ -3507,6 +3510,15 @@ fn failed_pictures_are_their_text() {
         if let Some(size) = size {
             assert_eq!((r.width, r.height), size, "{html}");
         }
+    }
+    for attrs in ["src=a", "srcset='a 1x'", "src=a width=200 height=80"] {
+        let (doc, styles) = styled(&format!("{attrs} alt=first title=second"));
+        let mut p = Page { out: lay_out(&doc, &styles, false), doc };
+        assert!(p.lines().concat().is_empty());
+        assert!(p.paint().text_runs().is_empty());
+        let i = p.node("i");
+        p.out.update(&p.doc, &styles, &fonts(), &Missing(true), &[Change::Content(i)]);
+        assert_eq!(p.lines().concat(), "first");
     }
     // What does not fit into the height that a block is given is cut off, also after a change.
     let (doc, styles) = styled(&format!("src=a width=40 height=30 style='display:block' {alt}"));

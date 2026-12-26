@@ -1189,8 +1189,9 @@ impl<F: FnOnce() -> Url> lean_layout::ImageResolver for Shown<'_, F> {
         image.map(|i| crate::render::resolved(i, density))
     }
 
-    fn has_failed(&self, _: &Document, node: NodeId) -> bool {
-        self.pictures.is_broken(node)
+    fn has_failed(&self, doc: &Document, node: NodeId) -> bool {
+        // Script can measure the new source before the old request is forgotten.
+        pictures::shown(doc, node, &self.base, self.cx).is_none_or(|key| self.pictures.has_failed(&key))
     }
 
     fn url_image(&self, url: &str) -> Option<lean_layout::ResolvedImage> {

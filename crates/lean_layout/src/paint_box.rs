@@ -481,7 +481,7 @@ impl Painter<'_> {
         }
         let Some(image) = p.image else {
             if p.broken {
-                self.missing_picture(id, area, p.alt);
+                self.missing_picture(area);
             } else if p.video {
                 self.video(area);
             }
@@ -514,7 +514,7 @@ impl Painter<'_> {
         }
     }
 
-    fn missing_picture(&mut self, id: u32, r: Rect, alt: (u32, u32)) {
+    fn missing_picture(&mut self, r: Rect) {
         if r.width < 4.0 || r.height < 4.0 {
             return;
         }
@@ -524,17 +524,6 @@ impl Painter<'_> {
             radii: CornerRadii::ZERO,
             sides: [side; 4],
         });
-        let (a, n) = (alt.0 as usize, alt.1 as usize);
-        let style = self.t.b(id).style;
-        let font = self.font(style);
-        if n > 0 && r.width > font.size * 2.0 && r.height >= font.line_height() {
-            let t = self.t;
-            let text = t.text.get(a..a + n).unwrap_or("");
-            self.list.push_clip_rect(r);
-            let at = Point::new(r.x + 4.0, r.y + 2.0 + font.above);
-            self.plain_text(style, text, at);
-            self.list.pop_clip();
-        }
     }
 
     /// A film without a picture: a dark screen with a play button.
