@@ -12,6 +12,7 @@ use crate::pages::{data_url, escape, STYLE};
 use crate::passwords::Passwords;
 use crate::recover::Saved;
 use crate::permissions::Permissions;
+use crate::updates::Updates;
 use crate::visits::Visits;
 use crate::zoom::Zooms;
 
@@ -108,6 +109,8 @@ pub(crate) struct Store {
     pub permissions: Permissions,
     pub passwords: Passwords,
     pub filters: Arc<Filters>,
+    /// None if this program cannot have any.
+    pub updates: Option<Arc<Updates>>,
 }
 
 /// The page where a bookmark is changed: this, and its address as a query value.
@@ -136,6 +139,7 @@ impl Store {
             permissions: Permissions::load(profile),
             passwords: Passwords::load(profile),
             filters: Filters::of(profile),
+            updates: Updates::of(profile),
         }
     }
 
@@ -208,7 +212,7 @@ impl Store {
             field("Search engine", "search", s.search.as_deref(), "default; else https://host/?q=%s"),
             field("Start page", "start-page", s.start_page.as_deref(), "new tab"),
             self.permissions.list(),
-            self.filters.section() + &self.password_list() + &self.bookmark_list() + &self.visit_list(),
+            self.updates.as_ref().map(|u| u.section()).unwrap_or_default() + &self.filters.section() + &self.password_list() + &self.bookmark_list() + &self.visit_list(),
         ))
     }
 

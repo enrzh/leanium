@@ -185,7 +185,7 @@ impl Kept {
             return split(saved);
         }
         self.owns = true;
-        let cut_off = profile.read_own(RUNS, 16).is_some();
+        let cut_off = profile.read_own(RUNS, 16).is_some() | crate::updates::has_come_again(profile);
         self.runs = profile.write_own(RUNS, b"1").is_ok();
         if !saved.tabs.is_empty() {
             return split(saved);

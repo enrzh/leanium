@@ -1,0 +1,19 @@
+[package]
+name = "lean_update"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Updates of Leanium: the signed list of versions, the archive, and the swap of the app"
+
+[dependencies]
+# Both are in the tree already, through lean_net.
+ring = "0.17" # Apache-2.0 AND ISC: Ed25519 and SHA-256
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] } # MIT OR Apache-2.0
+# Exchanges two folders by one rename.
+lean_sys = { path = "../lean_sys" }
+
+[[test]]
+# It is also the programs of the apps that it makes.
+name = "programs"
+harness = false
