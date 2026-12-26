@@ -47,6 +47,14 @@ impl Kind {
             Kind::Notifications => " wants to show notifications",
         }
     }
+
+    /// The same where there is little room.
+    pub fn short(self) -> &'static str {
+        match self {
+            Kind::Clipboard => ": read clipboard?",
+            Kind::Notifications => ": notifications?",
+        }
+    }
 }
 
 /// What the user has said, the latest last. Whom he has not been asked about is not here.

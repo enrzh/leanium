@@ -1,7 +1,7 @@
 //! Asking the user for what a page may not do by itself: read the clipboard, and show
 //! notifications.
 //!
-//! The question is in the bar of the window, where no page can draw. It belongs to one page
+//! The question is in the bar of the window, where no page can draw, see `asks`. It belongs to one page
 //! and goes with it. A page can ask only just after the user has done something in it, and
 //! gets one answer for that; also with an answer that is kept, each look at the clipboard
 //! needs a click of its own. The origin is what the browser knows, see `page/remote.rs`.
@@ -13,15 +13,12 @@ use lean_ipc::act::{MAX_NOTICE, MAX_PASTE};
 use lean_shell::security::{Permission, PermissionAsk, WantsPermission};
 use lean_shell::session::Command;
 
+use super::asks::{Which, PATIENCE};
 use super::{Browser, ACTIVATION};
 use crate::page::{PageId, Shared};
 use crate::permissions::Kind;
-use crate::ui::{self, Zone};
+use crate::ui;
 
-/// A question that nobody answers goes.
-const PATIENCE: Duration = Duration::from_secs(120);
-/// What has just come up was not what the user wanted to click.
-const SETTLES: Duration = Duration::from_millis(500);
 /// Most notifications in [`NOTICES_PER`], of all pages.
 const NOTICES: usize = 10;
 const NOTICES_PER: Duration = Duration::from_secs(60);
@@ -63,13 +60,13 @@ end run";
 
 /// The question of a page.
 pub(super) struct Question {
-    page: PageId,
+    pub(super) page: PageId,
     number: u32,
     kind: Kind,
     origin: String,
-    until: Instant,
+    pub(super) until: Instant,
     /// Since when it is in sight.
-    since: Option<Instant>,
+    pub(super) since: Option<Instant>,
 }
 
 /// When notifications were shown lately.
@@ -169,37 +166,19 @@ impl Browser {
         true
     }
 
-    /// The question, if it is in sight: it is in the place of the address.
+    /// The question, if it is in sight.
     fn wish(&self) -> Option<&Question> {
-        let free = !self.focused && self.find.is_none() && self.fullscreen().is_none();
-        let t = self.tab()?;
-        let page = t.shown.as_ref()?.page.id;
-        t.wish.as_ref().filter(|q| free && q.page == page)
+        self.tab()?.wish.as_ref().filter(|_| self.bar_question() == Some(Which::Permission))
     }
 
     /// The same for the bar.
     pub(super) fn wish_state(&self) -> Option<ui::WishState> {
-        self.wish().map(|q| ui::WishState { origin: q.origin.clone(), wants: q.kind.wants() })
+        self.wish().map(|q| ui::WishState { origin: q.origin.clone(), wants: q.kind.wants(), short: q.kind.short() })
     }
 
     /// The question in sight as the user reads it, but for a long origin.
     pub fn permission_question(&self) -> Option<String> {
         self.wish().map(|q| format!("{}{}", q.origin, q.kind.wants()))
-    }
-
-    /// The primary button went down. Returns whether that was for the question.
-    pub(super) fn press_wish(&mut self, now: Instant) -> bool {
-        let (x, y) = self.pointer;
-        let Some(q) = self.wish() else { return false };
-        let settled = q.since.is_some_and(|s| now.saturating_duration_since(s) >= SETTLES);
-        if self.zone_at(x, y) != Some(Zone::UrlBar) {
-            return false;
-        }
-        let width = self.size.0 as f32 / self.scale - if self.downloads.is_empty() { 0.0 } else { ui::BUTTON };
-        if let Some(allowed) = ui::wish_answer_at(width, x).filter(|_| settled) {
-            self.answer_permission(allowed);
-        }
-        true
     }
 
     /// Answers the question in sight, and keeps the answer. False if there is none.
@@ -234,13 +213,6 @@ impl Browser {
             self.toolbar_dirty = true;
             if Some(q.page) == page {
                 self.answer_wish(index, false, q.number, undecided(q.kind));
-            }
-        }
-        let seen = self.wish().is_some();
-        if let Some(q) = self.tabs.get_mut(self.active).and_then(|t| t.wish.as_mut()) {
-            if q.since.is_some() != seen {
-                q.since = seen.then_some(now);
-                self.toolbar_dirty = true;
             }
         }
     }

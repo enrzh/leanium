@@ -1,10 +1,11 @@
 //! The messages of a page as still pictures.
 
-use lean_ipc::act::Act;
+use lean_ipc::act::{Act, Field, Tell};
 use lean_ipc::devices::{asked, question, DecoderAct, DecoderNews, Refusal, SpeakerAct, SpeakerNews};
 use lean_ipc::favor::{Ask, Deed, Favor, List, Marks, Picked, PlayerMark, Post, Question, Reply, Saved, ScrollMark};
 use lean_ipc::frame_want::{Framed, Lets, Shown, MAX_LET, MAX_LET_ORIGIN, MAX_SANDBOXES, UNKNOWN};
 use lean_ipc::media;
+use lean_ipc::secret::{Secret, MAX_PASSWORD};
 use lean_ipc::socket::{SocketAct, SocketNews, MAX_PART};
 use lean_ipc::still::{Down, Laid, Open, Up, Window};
 use lean_ipc::want::{Got, Meta, Want};
@@ -333,4 +334,31 @@ fn words_about_far_frames() {
     let blocks: Vec<_> = (1..4).filter_map(block).collect();
     assert!(blocks.len() == 3 && blocks.windows(2).all(|b| b[0].end == b[1].start) && block(u32::MAX).is_none());
     assert!(letter.fits() && !Letter { text: "a".repeat(MAX_LETTER + 1), ..letter }.fits());
+}
+
+#[test]
+fn passwords_arrive_and_are_never_printed() {
+    let (name, password) = ("me".to_owned(), Secret::new("made up"));
+    let fill = Down::Act(Act::Fill { field: 7, name: name.clone(), password: password.clone() });
+    let login = Up::Tell(Tell::Login { name, password });
+    assert!(fill.is_secret() && login.is_secret() && !Down::Act(Act::Fragment("x".into())).is_secret());
+    assert!(!format!("{fill:?} {login:?}").contains("made up"));
+    there_and_back(fill.clone());
+    there_and_back(login);
+    there_and_back(Up::Tell(Tell::LoginField(Some(Field { number: 1, area: [1.0, 2.0, 3.0, 4.0], fixed: true }))));
+    there_and_back(Up::Tell(Tell::LoginField(None)));
+    // The next message in the same buffer is still read.
+    let mut both = frame::encode(1, &fill, 0).expect("fits").0;
+    both.extend(frame::encode(2, &Down::Act(Act::Fragment("x".into())), 0).expect("fits").0);
+    let mut frames = Frames::default();
+    frames.push(&both, &mut Vec::new());
+    assert_eq!(frames.next::<Down>().expect("right").expect("whole").message, fill);
+    assert_eq!(frames.next::<Down>().expect("right").expect("whole").about, 2);
+    // One that is too long is refused.
+    let long = Up::Tell(Tell::Login { name: String::new(), password: Secret::new(&"x".repeat(MAX_PASSWORD + 1)) });
+    if let Ok((bytes, _)) = frame::encode(1, &long, 0) {
+        let mut frames = Frames::default();
+        frames.push(&bytes, &mut Vec::new());
+        assert!(frames.next::<Up>().is_err());
+    }
 }

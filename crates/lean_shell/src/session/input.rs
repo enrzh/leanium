@@ -30,6 +30,8 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+mod logins;
+pub use logins::{Login, LoginField};
 mod menu;
 pub use menu::Menu;
 
@@ -181,6 +183,8 @@ pub(super) struct Input {
     pub(super) bars: Bars<Option<NodeId>>,
     /// The button went down on one of them, so script hears nothing of it.
     pub(super) on_bar: bool,
+    /// What the browser is told of logins.
+    logins: logins::Logins,
 }
 
 impl Input {
@@ -1027,6 +1031,7 @@ impl PageSession<'_> {
         });
         if let Some(Submission { url, body: post, window: name }) = to {
             if self.security.allows_form_action(&url) {
+                self.login_sent(form);
                 let new_tab = match self.goal(&name) {
                     Goal::Window(id) => {
                         let to = self.navigation(url, post, None, true);
@@ -1587,12 +1592,13 @@ impl PageSession<'_> {
             return;
         }
         e.text = new;
-        let (value, area) = (e.text.text().to_owned(), e.kind == TextKind::Area);
-        if area {
+        let (value, kind_of) = (e.text.text().to_owned(), e.kind);
+        if kind_of == TextKind::Area {
             self.write_area(node, &value);
         } else {
             self.set_attr(node, "value", Some(&value));
         }
+        self.login_typed(node, kind_of);
         self.tell_caret();
         self.fire(node, "input", fields());
         self.sync_edit();

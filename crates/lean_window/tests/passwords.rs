@@ -1,0 +1,258 @@
+//! Saving passwords and filling them in, with and without page processes. The profiles are
+//! made for this and their key is made up, as all names and passwords are. Nothing here
+//! touches the keychain or the clipboard.
+#![cfg(target_os = "macos")]
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use lean_net::{Profile, ProfileOptions};
+use lean_window::input::{parse_key, Key, Mods};
+use lean_window::ui::{HEIGHT, ROW};
+use lean_window::{Answer, Browser, Options};
+
+const SIZE: (u32, u32) = (600, 400);
+const SECRET: &str = "made-up-7c1";
+
+const LOGIN: &str = "<!doctype html><title>login</title><style>*{margin:0;border:0;padding:0}input,button{display:block;width:300px;height:40px}</style>
+<form action=/in method=post><input id=u name=u><input id=p name=p type=password><button>go</button></form>
+<script>
+const seen = new Set();
+for (const t of ['focusin', 'mousedown', 'mouseup', 'click', 'mousemove', 'keydown', 'input', 'change', 'blur'])
+    addEventListener(t, () => { seen.add(t); document.title = [u.value, p.value, [...seen].sort().join(' ')].join('|'); }, true);
+</script>";
+
+fn serve() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let (mut got, mut chunk) = (Vec::new(), [0u8; 2048]);
+            loop {
+                let text = String::from_utf8_lossy(&got).into_owned();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let length = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:")?.trim().parse().ok());
+                    if body.len() >= length.unwrap_or(0) {
+                        break;
+                    }
+                }
+                match stream.read(&mut chunk) {
+                    Ok(n) if n > 0 => got.extend_from_slice(&chunk[..n]),
+                    _ => break,
+                }
+            }
+            let path = String::from_utf8_lossy(&got).split(' ').nth(1).unwrap_or("").to_owned();
+            let body = if path == "/in" { "<title>in</title>in" } else { LOGIN };
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    at
+}
+
+struct Bench {
+    b: Browser,
+    pixels: Vec<u32>,
+    wake: Receiver<()>,
+    dir: PathBuf,
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Bench {
+    fn new(name: &str, page_processes: bool, private: bool) -> Bench {
+        let dir = std::env::temp_dir().join(format!("lean_window-passwords-{name}-{page_processes}-{private}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let profile = (!private).then(|| Profile::open_with_key(&dir, ProfileOptions::default(), [3; 32]).unwrap());
+        let (tx, wake) = channel();
+        let waker = Arc::new(move || {
+            let _ = tx.send(());
+        });
+        let page_program = page_processes.then(|| env!("CARGO_BIN_EXE_leanium-page").into());
+        let options = Options { page_processes, page_program, profile, ..Options::default() };
+        Bench { b: Browser::new(options, SIZE, 1.0, waker), pixels: vec![0; (SIZE.0 * SIZE.1) as usize], wake, dir }
+    }
+
+    fn step(&mut self) {
+        let _ = self.wake.recv_timeout(Duration::from_millis(5));
+        self.b.update(Instant::now());
+        if self.b.needs_frame() {
+            self.b.draw(&mut self.pixels, Instant::now());
+        }
+    }
+
+    fn until(&mut self, what: &str, mut done: impl FnMut(&mut Bench) -> bool) {
+        let start = Instant::now();
+        while !done(self) {
+            assert!(start.elapsed() < Duration::from_secs(20), "waiting for: {what}; {:?}", self.b.title());
+            self.step();
+        }
+    }
+
+    fn open(&mut self, url: &str) {
+        self.b.navigate(url, Instant::now());
+        self.step();
+        self.until("the page", |t| t.b.complete() && !t.b.loading() && t.b.url() == url);
+    }
+
+    /// Clicks at a point of the window, a moment later than now.
+    fn click(&mut self, x: f32, y: f32) {
+        let now = Instant::now() + Duration::from_secs(1);
+        self.b.pointer_moved(x, y);
+        self.b.pointer_pressed(Mods::default(), now);
+        self.b.pointer_released(false, now);
+    }
+
+    fn field(&mut self, line: u8) {
+        self.click(20.0, HEIGHT + f32::from(line) * 40.0 + 20.0);
+        self.until("the page to hear of it", |t| t.b.title().contains("focusin"));
+        self.quiet();
+    }
+
+    /// What was going to happen has happened.
+    fn quiet(&mut self) {
+        for _ in 0..30 {
+            self.step();
+        }
+        self.until("rest", |t| t.b.settled());
+    }
+
+    fn key(&mut self, name: &str) {
+        let (k, m) = parse_key(name).unwrap();
+        self.b.key(&k, m, Instant::now());
+        self.b.key_up(&k, m);
+    }
+
+    fn typed(&mut self, text: &str) {
+        for c in text.chars() {
+            let key = Key::Text(c.to_string());
+            self.b.key(&key, Mods::default(), Instant::now());
+            self.b.key_up(&key, Mods::default());
+        }
+        self.quiet();
+    }
+
+    /// Logs in as the user does.
+    fn login(&mut self, at: &str, name: &str, password: &str) {
+        self.open(&format!("{at}/"));
+        self.field(0);
+        self.typed(name);
+        self.field(1);
+        self.typed(password);
+        self.key("enter");
+        self.until("the next page", |t| t.b.title() == "in" && t.b.complete());
+        self.quiet();
+    }
+
+    fn names(&self) -> Option<Vec<String>> {
+        self.b.password_offer().map(|o| o.0.into_iter().map(str::to_owned).collect())
+    }
+}
+
+fn both(name: &str, f: impl Fn(&mut Bench, &str)) {
+    for page_processes in [false, true] {
+        f(&mut Bench::new(name, page_processes, false), &serve());
+    }
+}
+
+#[test]
+fn a_password_is_saved_and_comes_back_after_a_click() {
+    both("click", |t, at| {
+        t.login(at, "me", SECRET);
+        assert_eq!(t.b.password_question(), Some((at, "me", false)));
+        // The button is in the bar.
+        t.click(400.0, HEIGHT - 20.0);
+        assert_eq!(t.b.password_question(), None);
+        let raw = std::fs::read(t.dir.join("secret-passwords")).unwrap();
+        assert!(!raw.windows(SECRET.len()).any(|w| w == SECRET.as_bytes()));
+
+        t.open(&format!("{at}/"));
+        assert_eq!(t.names(), None);
+        t.field(1);
+        assert_eq!(t.names(), Some(vec!["me".to_owned()]));
+        assert!(t.b.title().starts_with("||"), "{}", t.b.title());
+        // The first line is only a label.
+        let place = t.b.password_offer().unwrap().1;
+        t.click(place.x + 10.0, place.y + ROW * 0.5);
+        t.quiet();
+        assert!(t.b.title().starts_with("||"), "{}", t.b.title());
+        t.click(place.x + 10.0, place.y + ROW * 1.5);
+        t.until("the login", |t| t.b.title().starts_with(&format!("me|{SECRET}|")));
+        t.quiet();
+        assert_eq!(t.names(), None);
+
+        // The same again is no question, another one is.
+        t.key("enter");
+        t.until("the next page", |t| t.b.title() == "in" && t.b.complete());
+        t.quiet();
+        assert_eq!(t.b.password_question(), None);
+        t.login(at, "me", "made-up-2");
+        assert_eq!(t.b.password_question(), Some((at, "me", true)));
+        assert!(!String::from_utf8_lossy(&t.b.saved().to_bytes()).contains("made-up"));
+    });
+}
+
+#[test]
+fn keys_choose_among_several() {
+    both("keys", |t, at| {
+        for name in ["one", "two"] {
+            t.login(at, name, &format!("{SECRET}{name}"));
+            assert!(t.b.answer_password(Answer::Save));
+        }
+        t.open(&format!("{at}/"));
+        t.field(0);
+        assert_eq!(t.names(), Some(vec!["two".to_owned(), "one".to_owned()]));
+        t.key("escape");
+        assert_eq!(t.names(), None);
+        t.field(1);
+        t.key("down");
+        t.key("down");
+        assert!(t.b.title().starts_with("||"));
+        t.key("enter");
+        t.until("the login", |t| t.b.title().starts_with(&format!("one|{SECRET}one|")));
+    });
+}
+
+#[test]
+fn another_origin_gets_and_notices_nothing() {
+    both("origin", |t, at| {
+        t.login(at, "me", SECRET);
+        assert!(t.b.answer_password(Answer::Save));
+        let other = serve();
+        let mut seen = Vec::new();
+        for site in [at, other.as_str()] {
+            t.open(&format!("{site}/"));
+            t.field(0);
+            assert_eq!(t.names().is_some(), site == at);
+            // Over the list, if there is one.
+            t.b.pointer_moved(30.0, HEIGHT + 60.0);
+            t.quiet();
+            seen.push(t.b.title());
+        }
+        assert_eq!(seen[0], seen[1]);
+        assert!(t.b.clear_passwords() && !t.dir.join("secret-passwords").exists());
+        t.open(&format!("{at}/"));
+        t.field(0);
+        assert_eq!(t.names(), None);
+    });
+}
+
+#[test]
+fn never_is_never_and_private_windows_do_not_ask() {
+    both("never", |t, at| {
+        t.login(at, "me", SECRET);
+        assert!(t.b.answer_password(Answer::Never));
+        t.login(at, "me", SECRET);
+        assert_eq!(t.b.password_question(), None);
+        let mut private = Bench::new("never", false, true);
+        private.login(at, "me", SECRET);
+        assert_eq!(private.b.password_question(), None);
+    });
+}

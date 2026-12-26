@@ -74,6 +74,11 @@ pub fn write(text: &str) {
     }
 }
 
+/// Leaves nothing on it.
+pub fn clear() {
+    imp::write("");
+}
+
 /// The text on the clipboard.
 pub fn read() -> String {
     imp::read()

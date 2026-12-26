@@ -1,0 +1,97 @@
+//! The questions in the bar of the window: whether to save a password, and whether a page may
+//! do something. One is in sight at a time, beside the address. The first one stays, the
+//! other waits behind it, or lapses. A click answers only the one in sight, and only after
+//! that has been there for a while.
+
+use std::time::{Duration, Instant};
+
+use super::{Browser, Tab};
+use crate::ui::{self, Zone};
+
+/// A question that nobody answers goes. It is the same for all, so that the one that ends
+/// first has come first.
+pub(super) const PATIENCE: Duration = Duration::from_secs(120);
+/// What has just come up was not what the user wanted to click.
+const SETTLES: Duration = Duration::from_millis(500);
+
+/// The question that is meant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Which {
+    Password,
+    Permission,
+}
+
+impl Tab {
+    /// The question that is first, whether or not there is room for it.
+    fn first_question(&self) -> Option<Which> {
+        let page = self.shown.as_ref().map(|s| s.page.id);
+        let password = self.question.as_ref().map(|q| (q.until, Which::Password));
+        let wish = self.wish.as_ref().filter(|q| Some(q.page) == page).map(|q| (q.until, Which::Permission));
+        password.into_iter().chain(wish).min_by_key(|q| q.0).map(|q| q.1)
+    }
+
+    /// Since when a question is in sight.
+    fn since(&mut self, which: Which) -> Option<&mut Option<Instant>> {
+        match which {
+            Which::Password => self.question.as_mut().map(|q| &mut q.since),
+            Which::Permission => self.wish.as_mut().map(|q| &mut q.since),
+        }
+    }
+}
+
+impl Browser {
+    /// The question in sight.
+    pub(super) fn bar_question(&self) -> Option<Which> {
+        let free = !self.focused && self.find.is_none() && self.fullscreen().is_none();
+        self.tab().filter(|_| free)?.first_question()
+    }
+
+    /// The same for the bar.
+    pub(super) fn question_state(&self) -> Option<ui::Asks> {
+        match self.bar_question()? {
+            Which::Password => self.password_state().map(ui::Asks::Password),
+            Which::Permission => self.wish_state().map(ui::Asks::Permission),
+        }
+    }
+
+    /// The primary button went down. Returns whether that was for the question; the address
+    /// beside it is what it always is.
+    pub(super) fn press_question(&mut self, now: Instant) -> bool {
+        let (x, y) = self.pointer;
+        let Some(which) = self.bar_question() else { return false };
+        let width = self.size.0 as f32 / self.scale - if self.downloads.is_empty() { 0.0 } else { ui::BUTTON };
+        if self.zone_at(x, y) != Some(Zone::UrlBar) || x < ui::question_x(width) {
+            return false;
+        }
+        let since = self.tabs.get_mut(self.active).and_then(|t| t.since(which)).and_then(|s| *s);
+        if since.is_some_and(|s| now.saturating_duration_since(s) >= SETTLES) {
+            match which {
+                Which::Password => {
+                    if let Some(answer) = ui::answer_at(width, x) {
+                        self.answer_password(answer);
+                    }
+                }
+                Which::Permission => {
+                    if let Some(allowed) = ui::wish_answer_at(width, x) {
+                        self.answer_permission(allowed);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Notes since when the question is in sight. All others begin anew when they are.
+    pub(super) fn tend_question(&mut self, now: Instant) {
+        let (active, seen) = (self.active, self.bar_question());
+        for (i, t) in self.tabs.iter_mut().enumerate() {
+            for which in [Which::Password, Which::Permission] {
+                let is_seen = i == active && seen == Some(which);
+                if let Some(since) = t.since(which).filter(|s| s.is_some() != is_seen) {
+                    *since = is_seen.then_some(now);
+                    self.toolbar_dirty = true;
+                }
+            }
+        }
+    }
+}

@@ -52,7 +52,9 @@ usage: leanium-window [OPTIONS] [URL]
   --downloads DIR     save files there instead of in the user's folder for
                       downloads; with --script nothing is saved without it
   --incognito         keep nothing; the default with --script
-  --clear-data        delete cookies, caches and all else in the profile, then quit
+  --clear-data        delete cookies, caches and all else that sites have left in
+                      the profile, then quit; saved passwords stay
+  --clear-passwords   delete the saved passwords, then quit; with --clear-data both
   --script FILE       run a script (see lean_window::script), then quit
   --compositor NAME   who puts tiles together: cpu, or gpu if it was built in
   --offscreen         with --script: do not open a window
@@ -62,7 +64,8 @@ usage: leanium-window [OPTIONS] [URL]
 
 In the address bar: Cmd+D (Ctrl+D) keeps a bookmark or removes it,
 about:bookmarks lists them, about:bookmarks?import=FILE reads an exported
-bookmarks file, about:settings shows the settings. Cmd++, Cmd+- and Cmd+0
+bookmarks file, about:settings shows the settings
+and the saved passwords. Cmd++, Cmd+- and Cmd+0
 (Ctrl) make the pages of a site larger, smaller, or as they were.
 
 Exit codes: 0 success, 1 the script failed, 2 wrong usage, 3 no window possible.";
@@ -80,6 +83,7 @@ struct Args {
     profile: Option<PathBuf>,
     incognito: bool,
     clear_data: bool,
+    clear_passwords: bool,
     gpu: bool,
     /// Started after a crash with the list of tabs on its standard input.
     recovered: bool,
@@ -103,6 +107,7 @@ fn parse_args() -> Result<Args, String> {
         profile: None,
         incognito: false,
         clear_data: false,
+        clear_passwords: false,
         gpu: false,
         recovered: false,
         again: Vec::new(),
@@ -185,6 +190,7 @@ fn parse_args() -> Result<Args, String> {
                 };
             }
             "--clear-data" => a.clear_data = true,
+            "--clear-passwords" => a.clear_passwords = true,
             "--recover" => recover = Some(value()?.into()),
             ARGUMENT => {
                 a.recovered = true;
@@ -215,6 +221,7 @@ fn parse_args() -> Result<Args, String> {
         a.options.notifier = lean_window::Notifier::of_system();
         a.options.pasteboard = Some(lean_window::Pasteboard::of_system());
         a.options.languages = lean_sys::languages();
+        a.options.authenticator = lean_window::Authenticator::of_system();
     }
     if a.offscreen && a.script.is_none() {
         return Err("--offscreen needs --script".into());
@@ -225,8 +232,8 @@ fn parse_args() -> Result<Args, String> {
     if a.incognito && a.profile.is_some() {
         return Err("--incognito keeps nothing, so it takes no --profile".into());
     }
-    if a.clear_data && (a.incognito || a.script.is_some() || a.url.is_some()) {
-        return Err("--clear-data only takes --profile".into());
+    if (a.clear_data || a.clear_passwords) && (a.incognito || a.script.is_some() || a.url.is_some()) {
+        return Err("--clear-data and --clear-passwords only take --profile".into());
     }
     Ok(a)
 }
@@ -895,8 +902,17 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if args.clear_data {
+    if args.clear_data || args.clear_passwords {
         let Some(profile) = args.options.profile.take() else { return ExitCode::from(1) };
+        if args.clear_passwords {
+            if let Err(e) = profile.remove_secrets(lean_window::PASSWORDS) {
+                eprintln!("leanium-window: cannot delete the passwords: {e}");
+                return ExitCode::from(1);
+            }
+            if !args.clear_data {
+                return ExitCode::SUCCESS;
+            }
+        }
         let client = Client::new(ClientConfig { profile: Some(profile), ..ClientConfig::default() });
         let done = lean_shell::clear_data(&client, ClearWhat::All, None);
         client.profile().flush();

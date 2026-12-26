@@ -84,7 +84,7 @@ use lean_ipc::{Port, Receiver, SendError};
 use lean_paint::{FontContext, ImageStore, Sampling};
 
 use lean_shell::far::{Share, Taken};
-use lean_shell::session::Key;
+use lean_shell::session::{Key, Login, LoginField};
 use lean_shell::security::{Documents, Judge, WantsPermission};
 use lean_shell::session::Mods;
 
@@ -760,6 +760,16 @@ impl Remote<'_> {
                 let origin = self.process.documents.first().asks_as(&ask)?;
                 Update::Permission(Box::new(WantsPermission { number, origin, ask }))
             }
+            // For the site that the browser has loaded, whatever the page says, and only if
+            // the user has done anything there.
+            Tell::Login { name, password } => {
+                let origin = self.process.documents.first().origin();
+                self.process.used.then_some(Update::Login(Login { origin, name, password }))?
+            }
+            Tell::LoginField(field) => Update::LoginField(field.map(|f| {
+                let ([x, y, width, height], origin) = (f.area, self.process.documents.first().origin());
+                LoginField { origin, number: f.number, rect: Rect::new(x, y, width, height), fixed: f.fixed }
+            })),
             Tell::Contains(yes) => {
                 self.searches = self.searches.checked_sub(1)?;
                 Update::Contains(yes)

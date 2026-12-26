@@ -10,11 +10,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lean_net::{OnLocked, Profile, ProfileOptions};
-use lean_window::input::{parse_key, Mods};
+use lean_window::input::{parse_key, Key, Mods};
 use lean_window::ui::HEIGHT;
-use lean_window::{Browser, Notifier, Options, Pasteboard};
+use lean_window::{Answer, Browser, Notifier, Options, Pasteboard};
 
 const SIZE: (u32, u32) = (700, 300);
+
+const LOGIN: &str = "<!doctype html><title>login</title><style>*{margin:0;border:0;padding:0}input,button{display:block;width:200px;height:50px}</style>
+<form action=/in method=post><input name=u value=me><input id=p name=p type=password><button>go</button></form><button id=c>clipboard</button>
+<script>c.onclick = () => navigator.clipboard.readText();</script>";
 
 const PAGE: &str = "<!doctype html><title>-</title><style>*{margin:0;border:0}button{display:block;width:200px;height:50px}</style>
 <button id=c>clipboard</button><button id=n>notifications</button><button id=s>show</button><button id=t>late</button>
@@ -39,13 +43,21 @@ fn serve() -> String {
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
             let (mut got, mut chunk) = (Vec::new(), [0u8; 2048]);
-            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+            loop {
+                let text = String::from_utf8_lossy(&got).into_owned();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let length = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:")?.trim().parse().ok());
+                    if body.len() >= length.unwrap_or(0) {
+                        break;
+                    }
+                }
                 match stream.read(&mut chunk) {
                     Ok(n) if n > 0 => got.extend_from_slice(&chunk[..n]),
                     _ => break,
                 }
             }
-            let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{PAGE}", PAGE.len());
+            let body = if got.starts_with(b"GET /login ") { LOGIN } else { PAGE };
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
         }
     });
     at
@@ -200,11 +212,73 @@ fn notifications_are_shown_with_their_origin() {
     }
 }
 
+/// Types a password into the form and sends that.
+fn log_in(t: &mut Bench) {
+    t.click(75.0);
+    for key in ["made", "-up"] {
+        t.b.key(&Key::Text(key.into()), Mods::default(), Instant::now());
+        t.b.key_up(&Key::Text(key.into()), Mods::default());
+    }
+    let (k, m) = parse_key("Enter").unwrap();
+    t.b.key(&k, m, Instant::now());
+    t.b.key_up(&k, m);
+    t.until("the next page", |t| t.b.title() == "-" && t.b.complete() && !t.b.loading());
+    t.until("the question", |t| t.b.password_question().is_some());
+}
+
+#[test]
+fn one_question_is_in_sight_at_a_time() {
+    for page_processes in [false, true] {
+        let dir = std::env::temp_dir().join(format!("lean_window-questions-{page_processes}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let at = serve();
+        let wants = format!("{at} wants to read the clipboard");
+        // The key is made up, as the password is.
+        let profile = Profile::open_with_key(&dir, ProfileOptions::default(), [3; 32]).unwrap();
+        let mut t = Bench::new(page_processes, Some(profile));
+        t.open(&format!("{at}/login"));
+        log_in(&mut t);
+        // The page asks for something else: that waits.
+        t.click(CLIPBOARD);
+        t.until("rest", |t| t.b.settled());
+        assert!(t.b.password_question().is_some() && t.b.permission_question().is_none());
+        assert!(!t.b.answer_permission(true));
+        assert!(t.b.answer_password(Answer::NotNow));
+        // It comes up where the other one was. What was meant for that does not answer it.
+        assert_eq!((t.b.password_question(), t.b.permission_question()), (None, Some(wants.clone())));
+        t.press(SIZE.0 as f32 - 111.0, HEIGHT - 20.0);
+        t.step();
+        t.press(SIZE.0 as f32 - 111.0, HEIGHT - 20.0);
+        assert_eq!(t.b.permission_question(), Some(wants.clone()));
+        assert!(!t.b.answer_password(Answer::Save));
+        // Nor does a click on the address, which is beside it.
+        t.press(150.0, HEIGHT - 20.0);
+        assert_eq!(t.b.permission_question(), None);
+        let (k, m) = parse_key("Escape").unwrap();
+        t.b.key(&k, m, Instant::now());
+        t.b.key_up(&k, m);
+        t.click(210.0);
+        t.asked(&wants);
+        t.answer(true);
+        t.titled("1 copied");
+
+        // The other way round: the question of a page goes with it, and the next is in sight.
+        let at = serve();
+        t.open(&format!("{at}/login"));
+        t.click(175.0);
+        t.asked(&format!("{at} wants to read the clipboard"));
+        log_in(&mut t);
+        assert_eq!(t.b.permission_question(), None);
+        drop(t);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 fn profile(dir: &Path) -> Option<Profile> {
     // It is free again once the last page of the old browser is gone.
     let options = ProfileOptions { on_locked: OnLocked::Fail, ..ProfileOptions::default() };
     let opened = (0..500).find_map(|_| {
-        let opened = Profile::open_with(dir, options.clone()).ok();
+        let opened = Profile::open_with_key(dir, options.clone(), [3; 32]).ok();
         opened.or_else(|| {
             std::thread::sleep(Duration::from_millis(10));
             None

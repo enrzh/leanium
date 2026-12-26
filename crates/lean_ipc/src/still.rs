@@ -212,6 +212,10 @@ impl Message for Down {
         }
     }
 
+    fn is_secret(&self) -> bool {
+        matches!(self, Down::Act(Act::Fill { .. }))
+    }
+
     fn write(&self, to: &mut Writer) {
         match self {
             Down::Open(o) => {
@@ -391,6 +395,10 @@ impl Message for Up {
             Up::Speaker(_) => SPEAKER,
             Up::Far(word) => if word.is_bulk() { FAR_BULK } else { FAR },
         }
+    }
+
+    fn is_secret(&self) -> bool {
+        matches!(self, Up::Tell(Tell::Login { .. }))
     }
 
     fn write(&self, to: &mut Writer) {

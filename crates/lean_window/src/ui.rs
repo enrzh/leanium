@@ -12,6 +12,7 @@ use lean_paint::{
 };
 use lean_shell::session::{Found, FullscreenName};
 
+use crate::browser::Answer;
 use crate::downloads::{Act, Row};
 use crate::tiles::{new_id, to_argb, Image};
 use crate::urlbar::LineEdit;
@@ -93,8 +94,40 @@ pub struct State<'a> {
     pub full: Option<&'a FullscreenName>,
     /// The size of the page in percent, for a moment after it has changed.
     pub zoom: Option<u32>,
-    /// A page wants something: the question is in place of the address.
-    pub wish: Option<&'a WishState>,
+    /// The question to the user, beside the address.
+    pub asks: Option<&'a Asks>,
+}
+
+/// A question to the user.
+pub enum Asks {
+    /// Whether to save a password.
+    Password(AskState),
+    /// Whether a page may do something.
+    Permission(WishState),
+}
+
+/// Room that a question leaves for the end of an origin, or else it is said in fewer words.
+const LEAST_SITE: f32 = 100.0;
+
+/// Where a question begins, right of the address. `width` is without what is right of both.
+pub(crate) fn question_x(width: f32) -> f32 {
+    let field = (width - 8.0 - URL_X).max(0.0);
+    URL_X + (field * 0.3).min(220.0) + 6.0
+}
+
+/// The part of an address that says who it belongs to.
+fn site_of(address: &str) -> &str {
+    let host = address.find("://").map_or(0, |i| i + 3);
+    let end = address[host..].find(['/', '?', '#']).map_or(address.len(), |i| host + i);
+    &address[..end]
+}
+
+/// What there is to say about a password that was sent.
+pub struct AskState {
+    /// It is to replace another one.
+    pub update: bool,
+    /// The origin it was sent from.
+    pub origin: String,
 }
 
 /// The question whether a page may do something.
@@ -103,6 +136,8 @@ pub struct WishState {
     pub origin: String,
     /// The rest of the sentence.
     pub wants: &'static str,
+    /// The same where there is little room.
+    pub short: &'static str,
 }
 
 /// The answers to that, from where to where they are.
@@ -140,6 +175,24 @@ fn standing(f: &FindState) -> String {
         (None, 1) if !f.found.more => "1 match".into(),
         (None, n) => format!("{n}{more} matches"),
     }
+}
+
+/// The answers to the question whether to save a password, from `width` to the left: what
+/// each does, its label, and where it begins and ends.
+fn answers(width: f32, update: bool) -> [(Answer, &'static str, f32, f32); 3] {
+    let end = width - 12.0;
+    let (never, wide) = if width - URL_X > 620.0 { ("Never for this site", 140.0) } else { ("Never", 60.0) };
+    let (b, a) = (end - wide - 6.0, end - wide - 6.0 - 74.0 - 6.0);
+    [
+        (Answer::Save, if update { "Update" } else { "Save" }, a - 64.0, a),
+        (Answer::NotNow, "Not now", b - 74.0, b),
+        (Answer::Never, never, end - wide, end),
+    ]
+}
+
+/// The answer at a point of the question. `width` is without what is right of it.
+pub(crate) fn answer_at(width: f32, x: f32) -> Option<Answer> {
+    answers(width, false).into_iter().find(|a| (a.2..a.3).contains(&x)).map(|a| a.0)
 }
 
 /// Whether the button that ends the search is at a point. `width` is without
@@ -437,8 +490,18 @@ impl Toolbar {
             self.centered(&mut l, "↓", 18.0, r, INK);
         }
         let field = Rect::new(URL_X, TABS + 5.0, (end - URL_X).max(0.0), 30.0);
-        if let Some(wish) = s.wish {
-            self.wish(&mut l, wish, field);
+        if let Some(asks) = s.asks {
+            // Where the user is stays in sight, whatever the question is about.
+            let from = question_x(end + 8.0).min(field.right());
+            let place = Rect::new(field.x, field.y, (from - 6.0 - field.x).max(0.0), field.height);
+            l.fill_rounded_rect(place, CornerRadii::uniform(15.0), FIELD);
+            let shown = self.end_of(site_of(s.edit.text()), (place.width - 28.0).max(0.0));
+            self.text(&mut l, &shown, TEXT, place.x + 14.0, place.y + 15.0, INK);
+            let rest = Rect::new(from, field.y, field.right() - from, field.height);
+            match asks {
+                Asks::Password(asks) => self.question(&mut l, asks, rest),
+                Asks::Permission(wish) => self.wish(&mut l, wish, rest),
+            }
             l.fill_rect(Rect::new(0.0, HEIGHT - 1.0, w, 1.0), STRIP);
             return self.keep(&l, width, scale);
         }
@@ -516,15 +579,37 @@ impl Toolbar {
         l.fill_rounded_rect(inner, CornerRadii::uniform(13.0), SURFACE);
         let answers = wish_answers(field.right() + 8.0);
         let room = (answers[0].2 - 8.0 - field.x - 14.0).max(0.0);
-        // Without its end an origin says nothing.
-        let origin = self.end_of(&wish.origin, (room - self.width_of(wish.wants)).max(room / 2.0));
+        // Without its end an origin says nothing, and neither does half a question.
+        let wants = if room < self.width_of(wish.wants) + LEAST_SITE { wish.short } else { wish.wants };
+        let origin = self.end_of(&wish.origin, room - self.width_of(wants));
         l.push_clip_rect(Rect::new(field.x + 13.0, field.y, room, field.height));
-        self.text(l, &format!("{origin}{}", wish.wants), TEXT, field.x + 14.0, field.y + 15.0, INK);
+        self.text(l, &format!("{origin}{wants}"), TEXT, field.x + 14.0, field.y + 15.0, INK);
         l.pop_clip();
         for (_, label, from, to) in answers {
             let r = Rect::new(from, field.y + 4.0, to - from, 22.0);
             l.fill_rounded_rect(r, CornerRadii::uniform(11.0), FIELD);
             self.centered(l, label, 12.0, r, INK);
+        }
+    }
+
+    /// Whether to save a password.
+    fn question(&self, l: &mut DisplayList, asks: &AskState, field: Rect) {
+        l.fill_rounded_rect(field, CornerRadii::uniform(15.0), ACCENT);
+        let inner = Rect::new(field.x + 1.0, field.y + 1.0, (field.width - 2.0).max(0.0), 28.0);
+        l.fill_rounded_rect(inner, CornerRadii::uniform(14.0), SURFACE);
+        let buttons = answers(field.right() + 8.0, asks.update);
+        let (x, room) = (field.x + 14.0, buttons[0].2 - 8.0 - field.x - 14.0);
+        let head = if asks.update { "Update the password for " } else { "Save the password for " };
+        // The buttons say the rest.
+        let head = if room < self.width_of(head) + LEAST_SITE { "For " } else { head };
+        let origin = self.end_of(&asks.origin, room - self.width_of(head) - self.width_of("?"));
+        l.push_clip_rect(Rect::new(x, field.y, room.max(0.0), field.height));
+        self.text(l, &format!("{head}{origin}?"), TEXT, x, field.y + 15.0, INK);
+        l.pop_clip();
+        for (i, (_, label, from, to)) in buttons.into_iter().enumerate() {
+            let r = Rect::new(from, field.y + 4.0, to - from, 22.0);
+            l.fill_rounded_rect(r, CornerRadii::uniform(11.0), if i == 0 { ACCENT } else { FIELD });
+            self.centered(l, label, 12.0, r, if i == 0 { SURFACE } else { INK });
         }
     }
 
@@ -759,7 +844,7 @@ mod tests {
             find: None,
             full: None,
             zoom: None,
-            wish: None,
+            asks: None,
         };
         t.draw(&state, 1600, 2.0);
         let (pixels, size) = (t.pixels().pixels, t.size());
@@ -771,10 +856,12 @@ mod tests {
         let x = URL_X + 14.0 + t.width_of("exam") + 1.0;
         assert_eq!(t.offset_at(&edit, x), 4);
 
-        let wish = WishState { origin: "https://a.test".into(), wants: " wants to read the clipboard" };
-        t.draw(&State { focused: false, wish: Some(&wish), ..state }, 1600, 2.0);
+        let wish = WishState { origin: "https://a.test".into(), wants: " wants to read the clipboard", short: ": read clipboard?" };
+        let wish = Asks::Permission(wish);
+        t.draw(&State { focused: false, asks: Some(&wish), ..state }, 1600, 2.0);
         assert!(t.pixels().pixels.contains(&0xff1a_73e8), "outline");
         let at = |x| wish_answer_at(800.0 - BUTTON, x);
         assert_eq!([at(640.0), at(720.0), at(300.0)], [Some(true), Some(false), None]);
+        assert_eq!(["https://a.test:8/b?c", "https://a.test", "about:newtab", ""].map(site_of), ["https://a.test:8", "https://a.test", "about:newtab", ""]);
     }
 }
