@@ -949,7 +949,7 @@
         const to = native.resolve(`${url}`);
         if (to === null) throw new TypeError(`Failed to parse URL from ${url}`);
         if (![301, 302, 303, 307, 308].includes(status)) throw new RangeError('the status is not that of a redirect');
-        return new Response(null, { status: 200 }, only, {
+        return new Response({ bytes: null, type: null }, null, only, {
           status, url: '', type: 'default', redirected: false, headers: internals.freeze(new Headers({ location: to })),
         });
       }

@@ -487,6 +487,7 @@ fn globals_made_on_first_use_look_like_the_others() {
             // What the page puts there stays, and the engine keeps its own.
             ("Headers = 5; Headers", "5"),
             ("new Response('a', { headers: { b: 'c' } }).headers.get('b')", "c"),
+            ("String(Response.redirect('https://o.example/y').body)", "null"),
             ("delete window.Range; typeof Range + document.createRange().collapsed", "undefinedtrue"),
             ("new File([], 'a') instanceof Blob && new Request('/x') instanceof Request", "true"),
             ("localStorage === localStorage && screen === window.screen", "true"),
