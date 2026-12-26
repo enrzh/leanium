@@ -10,6 +10,7 @@ use lean_sys::shader::{link, translate, Base, Stage, LIMITS};
 use super::names::*;
 use super::objects::*;
 use super::pixels::{self, Unpack};
+use super::texts::Texts;
 use super::{Answer, Attributes, Call, Data, Trouble};
 
 /// Texture units of both stages.
@@ -18,8 +19,12 @@ pub const UNITS: usize = 32;
 const MOST_OBJECTS: usize = 1 << 16;
 /// The stack that `translate` wants.
 const STACK: usize = 16 << 20;
-/// Bytes of a shader.
-const MOST_SOURCE: usize = 1 << 20;
+/// Shaders, and programs.
+const MOST_SHADERS: usize = 1024;
+/// Bytes of a shader. The translator takes no more.
+const MOST_SOURCE: usize = 256 << 10;
+/// Bytes that a program or a pipeline counts for besides its text. This is a guess, as the system does not say.
+pub const PROGRAM: usize = 16 << 10;
 /// Pictures that wait for the rest of their texture go to the graphics processor above this.
 const MANY_WAITING: usize = 32 << 20;
 
@@ -204,6 +209,8 @@ pub struct Context {
     lost: bool,
     links: u32,
     waiting: Rc<Cell<usize>>,
+    /// What shaders and programs take.
+    pub(super) texts: Texts,
 }
 
 /// The numbers of a call.
@@ -287,6 +294,7 @@ impl Context {
             lost: false,
             links: 0,
             waiting: Rc::default(),
+            texts: Texts::default(),
         })
     }
 
@@ -302,11 +310,15 @@ impl Context {
 
     /// Bytes that it holds.
     pub fn bytes(&self) -> usize {
-        self.gpu.bytes().saturating_add(self.waiting.get())
+        self.gpu.bytes().saturating_add(self.waiting.get()).saturating_add(self.texts.bytes())
     }
 
     /// Does what a call asks for. What is wrong with it waits for `getError`.
     pub fn call(&mut self, call: Call, numbers: &[f64], data: Data) -> Answer {
+        if !self.lost && self.gpu.is_lost() {
+            // Another context of the site had trouble, or work failed since the last call.
+            self.lose();
+        }
         if call == Call::getError {
             return Answer::Number(if self.errors.is_empty() { NO_ERROR } else { self.errors.remove(0) }.into());
         }
@@ -548,11 +560,21 @@ impl Context {
             Call::shaderSource => {
                 let Data::Text(text) = data else { return Err(INVALID_VALUE) };
                 check(text.len() <= MOST_SOURCE, OUT_OF_MEMORY)?;
-                self.shader(a.u(0))?.source = text;
+                // A text can have more memory than it needs.
+                let text = String::from(text.into_boxed_str());
+                self.shader(a.u(0))?.shares[0] = None;
+                let share = self.texts.count(text.len());
+                let shader = self.shader(a.u(0))?;
+                // Without room it has none, and not the old one, which is not counted any more.
+                (shader.source, shader.shares[0]) = if share.is_some() { (text, share) } else { (String::new(), None) };
+                check(shader.shares[0].is_some(), OUT_OF_MEMORY)?;
             }
             Call::compileShader => {
                 let derivatives = a.b(1);
+                let texts = self.texts.clone();
                 let shader = self.shader(a.u(0))?;
+                // What it was before may still be a part of a program, so that has a share of its own.
+                (shader.done, shader.shares[1]) = (None, None);
                 let stage = if shader.kind == VERTEX_SHADER { Stage::Vertex } else { Stage::Fragment };
                 let known: &[&str] = if derivatives { &["GL_OES_standard_derivatives"] } else { &[] };
                 // A page's thread may not have the stack for what is within each other in a shader.
@@ -561,6 +583,11 @@ impl Context {
                     Ok(done) => (Some(Rc::new(done)), String::new()),
                     Err(log) => (None, log),
                 };
+                shader.shares[1] = texts.count(shader.log.len() + shader.done.as_ref().map_or(0, |d| d.size()));
+                if shader.shares[1].is_none() {
+                    (shader.done, shader.log) = (None, "there is no memory for more shaders".into());
+                    return Err(OUT_OF_MEMORY);
+                }
             }
             Call::getShaderParameter => {
                 let shader = self.shader(a.u(0))?;
@@ -594,9 +621,10 @@ impl Context {
                 check(a.u(1) < LIMITS.attributes, INVALID_VALUE)?;
                 check(!name.starts_with("gl_"), INVALID_OPERATION)?;
                 check(name.len() <= 256, INVALID_VALUE)?;
+                let share = self.texts.count(name.len() + 64).ok_or(OUT_OF_MEMORY)?;
                 let program = self.program(a.u(0))?;
                 check(program.wanted.len() < 1024, OUT_OF_MEMORY)?;
-                program.wanted.insert(name, a.u(1));
+                program.wanted.insert(name, (a.u(1), share));
             }
             Call::linkProgram => self.link_program(a.u(0))?,
             Call::validateProgram => {
@@ -834,6 +862,7 @@ impl Context {
         check(id != 0, INVALID_VALUE)?;
         let count = o.buffers.len().max(o.textures.len()).max(o.renders.len()).max(o.frames.len()).max(o.shaders.len()).max(o.programs.len());
         check(count < MOST_OBJECTS, OUT_OF_MEMORY)?;
+        check(!matches!(kind, kind::SHADER | kind::PROGRAM) || o.shaders.len().max(o.programs.len()) < MOST_SHADERS, OUT_OF_MEMORY)?;
         match kind {
             kind::BUFFER => drop(o.buffers.insert(id, BufferObject { target: 0, usage: STATIC_DRAW, data: None })),
             kind::TEXTURE => drop(o.textures.insert(id, Tex::new())),
@@ -841,7 +870,7 @@ impl Context {
             kind::FRAME => drop(o.frames.insert(id, Frame { parts: [Attached::None; 4], bound: false })),
             kind::SHADER => {
                 check(matches!(what, VERTEX_SHADER | FRAGMENT_SHADER), INVALID_ENUM)?;
-                o.shaders.insert(id, ShaderObject { kind: what, source: String::new(), done: None, log: String::new(), deleted: false });
+                o.shaders.insert(id, ShaderObject { kind: what, source: String::new(), done: None, shares: [None, None], log: String::new(), deleted: false });
             }
             kind::PROGRAM => drop(o.programs.insert(id, ProgramObject::default())),
             _ => return Err(INVALID_ENUM),
@@ -951,12 +980,16 @@ impl Context {
             own.find(|s| s.kind == kind).and_then(|s| s.done.clone())
         };
         let linked = match (of(VERTEX_SHADER), of(FRAGMENT_SHADER)) {
-            (Some(v), Some(f)) => link(&v, &f, &|name| program.wanted.get(name).copied()),
+            (Some(v), Some(f)) => link(&v, &f, &|name| program.wanted.get(name).map(|w| w.0)),
             _ => Err("a vertex shader and a fragment shader have to be attached and compiled".into()),
         };
         let serial = self.links.wrapping_add(1);
         self.links = serial;
         let made = linked.and_then(|linked| {
+            // The text, what the compiler makes of it, the names and the values.
+            let names: usize = linked.uniforms.iter().map(|u| u.name.len() + 64).sum();
+            let values: usize = linked.registers().iter().map(|r| *r as usize * 16).sum();
+            let share = self.texts.count(linked.source().len() * 2 + PROGRAM + names + values).ok_or("there is no memory for more programs")?;
             let own = self.gpu.program(&linked)?;
             let mut locations = Vec::new();
             for (i, u) in linked.uniforms.iter().enumerate() {
@@ -970,6 +1003,8 @@ impl Context {
                 units: [vec![0; linked.samplers()[0].len()], vec![0; linked.samplers()[1].len()]],
                 locations,
                 linked,
+                share,
+                pipeline_shares: Vec::new(),
             })
         });
         let program = self.program(id)?;

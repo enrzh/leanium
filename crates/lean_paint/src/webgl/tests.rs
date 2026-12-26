@@ -266,3 +266,77 @@ fn an_index_with_an_effect_has_it_once() {
     let p = pixel(&mut c, 4, 4);
     assert!(p[0] == 255 && p[1].abs_diff(128) <= 1 && p[2..] == [255, 255], "{p:?}");
 }
+
+/// Of review 16.
+#[test]
+fn trouble_of_one_context_ends_the_others_of_the_site() {
+    let Some(mut other) = context() else { return };
+    let site = Trouble::default();
+    let mut two: Vec<Context> = (0..2).map(|_| Context::new(8, 8, ALL, &[Trouble::default(), site.clone()]).unwrap()).collect();
+    for c in &mut two {
+        program(c, 1, PLAIN, RED);
+        points(c, 9, &HALF);
+        say(c, Call::drawArrays, &[TRIANGLES, 0, 3]);
+        assert_eq!(error(c), NO_ERROR);
+    }
+    site.note();
+    for c in &mut two {
+        assert!(c.is_lost());
+        assert_eq!(say(c, Call::drawArrays, &[TRIANGLES, 0, 3]), Answer::None);
+        assert_eq!(error(c), CONTEXT_LOST);
+        assert!(c.show().is_none());
+    }
+    program(&mut other, 1, PLAIN, RED);
+    assert!(!other.is_lost());
+}
+
+/// Of review 16: many shaders with long sources.
+#[test]
+fn sources_of_shaders_have_a_limit() {
+    let Some(mut c) = context() else { return };
+    let source = |c: &mut Context, id: u32, len: usize| {
+        c.call(Call::shaderSource, &[f64::from(id)], Data::Text("x".repeat(len)));
+    };
+    say(&mut c, Call::create, &[4, 1, VERTEX_SHADER]);
+    source(&mut c, 1, 1 << 20);
+    assert_eq!(error(&mut c), OUT_OF_MEMORY, "one that is too long");
+    let before = c.bytes();
+    let mut refused = 0;
+    for id in 2..200 {
+        say(&mut c, Call::create, &[4, id, VERTEX_SHADER]);
+        source(&mut c, id, 256 << 10);
+        refused += u32::from(error(&mut c) == OUT_OF_MEMORY);
+    }
+    assert_eq!(refused, 198 - 128);
+    assert!(c.bytes() - before <= 32 << 20);
+    // A source that takes the place of another, and one that is deleted.
+    for _ in 0..200 {
+        source(&mut c, 2, 256 << 10);
+        assert_eq!(error(&mut c), NO_ERROR);
+    }
+    for id in 2..200 {
+        say(&mut c, Call::remove, &[4, id]);
+    }
+    assert_eq!(c.bytes(), before);
+    // There is a limit to how many there are, too.
+    let mut made = 0;
+    for id in 1000..3000 {
+        say(&mut c, Call::create, &[4, id, VERTEX_SHADER]);
+        made += u32::from(error(&mut c) == NO_ERROR);
+    }
+    assert_eq!(made, 1023);
+}
+
+#[test]
+fn a_sampler_with_a_call_in_it_works() {
+    let Some(mut c) = context() else { return };
+    let fragment = "precision mediump float; uniform sampler2D s; uniform sampler2D ss[2]; int n;
+        float f() { n++; return 0.0; }
+        void main() { n = 0; vec4 a = texture2D((f(), s), vec2(0.5)) + texture2D(ss[int(f())], vec2(0.5)) + texture2D((n++, s), vec2(0.5));
+        gl_FragColor = vec4(n == 3 ? 1.0 : 0.0, a.rg, 1.0); }";
+    program(&mut c, 1, PLAIN, fragment);
+    points(&mut c, 9, &[-1.0, -1.0, 3.0, -1.0, -1.0, 3.0]);
+    say(&mut c, Call::drawArrays, &[TRIANGLES, 0, 3]);
+    assert_eq!(pixel(&mut c, 4, 4), [255, 0, 0, 255]);
+    assert_eq!(error(&mut c), NO_ERROR);
+}

@@ -4,7 +4,7 @@ use lean_sys::metal::{
     Buffer, Draw, Fetch, Format, Kind, Number, Setup, Shape, Source, Spot, Stencil, Target, Texture, Vertices,
 };
 
-use super::context::{refused, Attrib, Context, Outcome, Side};
+use super::context::{refused, Attrib, Context, Outcome, Side, PROGRAM};
 use super::names::*;
 use super::objects::{blend, Surface};
 use super::pixels::has_alpha;
@@ -451,9 +451,18 @@ impl Context {
             if !ready.pipelines.contains_key(&setup) {
                 if ready.pipelines.len() >= 256 {
                     ready.pipelines.clear();
+                    ready.pipeline_shares.clear();
                 }
+                let share = self.texts.count(PROGRAM).or_else(|| {
+                    // Those that this program has can be made again.
+                    ready.pipelines.clear();
+                    ready.pipeline_shares.clear();
+                    self.texts.count(PROGRAM)
+                });
+                let share = share.ok_or(OUT_OF_MEMORY)?;
                 let made = gpu.pipeline(&ready.program, &setup).map_err(|_| INVALID_OPERATION)?;
                 ready.pipelines.insert(setup.clone(), made);
+                ready.pipeline_shares.push(share);
             }
             let pipeline = ready.pipelines.get(&setup).ok_or(INVALID_OPERATION)?;
             let tests_depth = s.depth_test && surface.depth;

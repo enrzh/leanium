@@ -295,7 +295,7 @@ WebGL 1 is an experiment that is off (`--webgl`, or the box in the settings), an
 the process of the browser on Apple silicon. `lean_sys/src/shader` makes text for Metal of shaders,
 with limits on its size, its variables and its loops; only what it made reaches `lean_sys::metal`, which
 counts memory and work and compiles on threads of its own. `lean_paint/src/webgl` has the rules of GL.
-A site whose work hung or failed gets no other context until the browser ends.
+A site whose work hung or failed loses its contexts and gets no other until the browser ends.
 
 ## Not there yet
 

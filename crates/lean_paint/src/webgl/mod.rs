@@ -22,6 +22,8 @@ mod objects;
 mod pixels;
 #[cfg(test)]
 mod tests;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod texts;
 
 pub use calls::{Call, CALLS};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

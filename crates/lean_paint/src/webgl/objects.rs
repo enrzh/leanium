@@ -9,6 +9,7 @@ use lean_sys::shader::{Base, Linked, Shader, Type};
 
 use super::names::*;
 use super::pixels::has_alpha;
+use super::texts::Share;
 
 /// Bytes of pictures that wait for the rest of their texture.
 const MOST_WAITING: usize = 128 << 20;
@@ -212,6 +213,8 @@ pub struct ShaderObject {
     pub kind: u32,
     pub source: String,
     pub done: Option<Rc<Shader>>,
+    /// Of the source, and of what it became with the log.
+    pub shares: [Option<Share>; 2],
     pub log: String,
     pub deleted: bool,
 }
@@ -228,12 +231,16 @@ pub struct Ready {
     pub units: [Vec<u32>; 2],
     /// What each location stands for: a uniform and the element of its array.
     pub locations: Vec<(usize, u32)>,
+    /// Of all this, and of the pipelines.
+    pub share: Share,
+    pub pipeline_shares: Vec<Share>,
 }
 
 #[derive(Default)]
 pub struct ProgramObject {
     pub shaders: Vec<u32>,
-    pub wanted: HashMap<String, u32>,
+    /// The places that attributes are to have.
+    pub wanted: HashMap<String, (u32, Share)>,
     pub ready: Option<Ready>,
     pub linked: bool,
     pub valid: bool,
