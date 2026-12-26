@@ -24,6 +24,7 @@ use lean_ipc::far_frame::{Place, Word};
 use lean_ipc::favor::{Favor, Marks, Saved, MAX_SAVED};
 use lean_ipc::icon::{self, Icon};
 use lean_ipc::scene::{self, Head, News, Pixels, MAX_PIECE};
+use lean_ipc::pad::Shift;
 use lean_ipc::rest::Order;
 use lean_ipc::serve::Piece;
 use lean_ipc::still::{Down, Laid, Open, Sharp, Up, Window, BUILD, MAX_HEIGHT, MAX_PAGE, MAX_PAPER, MAX_WIDTH, PADS, SHARPS};
@@ -47,7 +48,7 @@ use lean_window::hand;
 use lean_window::pads::Pads;
 use lean_window::repeat::Repeats;
 use lean_window::resting::Resting;
-use lean_window::scene::{row_area, Geometry};
+use lean_window::scene::{row_area, Geometry, MovingLayer};
 use lean_window::sheets;
 use lean_window::outbox::Outbox;
 use lean_window::streams::Streams;
@@ -738,6 +739,7 @@ impl Page<'_, '_> {
             send(self.port, 0, Up::Laid(laid.clone()))?;
             self.laid = Some(laid);
         }
+        self.shift()?;
         // The search goes on with this, too, whether or not it is sent.
         let overlay = self.session.overlay();
         let marks = favors::marks(&overlay);
@@ -804,6 +806,21 @@ impl Page<'_, '_> {
             send(self.port, self.command, Up::Done { quiet })?;
         }
         Ok(())
+    }
+
+    /// Says where animations have moved what the browser has pictures of. While it takes in a
+    /// layout none of them goes on.
+    fn shift(&mut self) -> Result<(), String> {
+        if self.awaiting || !self.visible {
+            return Ok(());
+        }
+        let shift = |m: Moved| Shift {
+            id: MovingLayer::id_of(m.piece.0, m.piece.1),
+            matrix: [m.matrix.a, m.matrix.b, m.matrix.c, m.matrix.d, m.matrix.e, m.matrix.f],
+            opacity: m.opacity,
+        };
+        let all: Vec<Shift> = self.session.take_moved().into_iter().map(shift).collect();
+        if all.is_empty() { Ok(()) } else { send(self.port, 0, Up::Shifts(all)) }
     }
 
     /// Sends a strip of a sheet, or drops all of them.

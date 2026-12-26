@@ -907,6 +907,12 @@ impl Remote<'_> {
                 post.send(event);
                 self.process.shown()?;
             }
+            Up::Shifts(all) => {
+                if self.shift(&all) && self.rest.is_seen() {
+                    self.scene.announce();
+                    (post.waker)();
+                }
+            }
             Up::Done { quiet } => {
                 // An answer to nothing is none.
                 if about <= self.passed && about >= self.echoed {

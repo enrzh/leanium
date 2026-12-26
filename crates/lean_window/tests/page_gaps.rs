@@ -233,6 +233,30 @@ fn a_change_in_a_box_is_shown() {
     }
 }
 
+/// The process of the page only says where it is, and paints nothing.
+#[test]
+fn a_spinner_turns_without_a_new_layout() {
+    let mut t = Bench::html("<title>t</title><style>@keyframes r{to{transform:rotate(1turn)}}body{margin:0}</style>\
+        <div style='position:absolute;left:290px;top:185px;width:20px;height:4px;background:#ff0000;animation:r 1s linear infinite'></div>\
+        <p style='position:absolute;top:0'>words</p>");
+    t.go("/");
+    // It begins on the page and is taken off it with the next layout.
+    let wait = |t: &mut Bench, time: u64, seen: &mut dyn FnMut(&Bench)| {
+        let end = Instant::now() + Duration::from_millis(time);
+        while Instant::now() < end {
+            t.step();
+            seen(t);
+        }
+    };
+    wait(&mut t, 700, &mut |_| ());
+    let (layout, mut looks) = (t.b.layout_id(), std::collections::HashSet::new());
+    wait(&mut t, 1500, &mut |t| {
+        looks.insert(t.pixels.clone());
+    });
+    assert!(looks.len() > 15, "{} pictures", looks.len());
+    assert_eq!(t.b.layout_id(), layout);
+}
+
 /// The program for pages, and a file to which each one that starts adds its number.
 fn signed(name: &str) -> (PathBuf, PathBuf) {
     use std::os::unix::fs::PermissionsExt;

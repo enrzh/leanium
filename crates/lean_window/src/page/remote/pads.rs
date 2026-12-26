@@ -1,12 +1,13 @@
 //! What does not scroll with a page in a process of its own: boxes that are fixed, and
-//! those that stick to the window, which moves them without asking the page. The page
+//! those that stick to the window, which moves them without asking the page. Also elements
+//! that are moved or faded by an animation, of which the page only says where they are. The page
 //! process says with each layout where they are (`lean_ipc::pad`); here their pictures
 //! become the layers of the [`Scene`] that a page in this process has. One with the same
 //! look as before is not asked for again.
 
 use std::collections::HashMap;
 
-use lean_ipc::pad::Pad;
+use lean_ipc::pad::{Pad, Shift};
 use lean_layout::StickAxis;
 use lean_paint::{Affine, ImageId};
 
@@ -48,7 +49,28 @@ impl Pads {
     }
 }
 
+/// The corner of its picture is the origin of its list.
+fn placed([a, b, c, d, e, f]: [f32; 6], (x, y): (f32, f32)) -> Affine {
+    Affine::new(a, b, c, d, e, f).concat(&Affine::translate(x, y))
+}
+
 impl Remote<'_> {
+    /// Moves those that the page moves. Returns whether any of them is there.
+    pub(super) fn shift(&mut self, all: &[Shift]) -> bool {
+        let scale = self.scene.geometry().scale;
+        let mut any = false;
+        for s in all {
+            let Some(pad) = self.pads.all.iter_mut().find(|p| p.moves.as_ref().is_some_and(|m| m.id == s.id && m.stick.is_none())) else { continue };
+            let corner = (pad.at.0 as f32 / scale, pad.at.1 as f32 / scale);
+            any |= self.scene.move_layer(s.id, placed(s.matrix, corner), s.opacity);
+            if let Some(m) = &mut pad.moves {
+                // For the next time that they are laid.
+                (m.matrix, m.opacity) = (s.matrix, s.opacity);
+            }
+        }
+        any
+    }
+
     /// Gets the pictures that are missing and puts all into the scene. How many and how
     /// large they are was checked when they were read.
     pub(super) fn show_pads(&mut self, scene: &Scene, pads: &[Pad]) -> Result<(), String> {
@@ -137,13 +159,12 @@ impl Remote<'_> {
                 kept.band = Some(Arc::new(Band { list: Arc::new(list), assets, scale, page: current_job() }));
             }
             let Some(band) = kept.band.clone() else { continue };
-            let [a, b, c, d, e, f] = m.matrix;
             moving.push(MovingLayer {
                 id: m.id,
                 band,
                 area,
-                matrix: Affine::new(a, b, c, d, e, f).concat(&Affine::translate(x, y)),
-                stick: Some(m.stick.map(|s| StickAxis { at: s.at, size: s.size, start: s.start, end: s.end, hold: s.hold })),
+                matrix: placed(m.matrix, (x, y)),
+                stick: m.stick.map(|axes| axes.map(|s| StickAxis { at: s.at, size: s.size, start: s.start, end: s.end, hold: s.hold })),
                 opacity: m.opacity,
                 clip: m.clip.map(|[x, y, width, height]| Rect::new(x, y, width, height)),
                 fixed: false,

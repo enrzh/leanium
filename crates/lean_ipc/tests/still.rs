@@ -9,7 +9,7 @@ use lean_ipc::fresh::{FieldRules, NewField};
 use lean_ipc::frame_want::{Framed, Lets, Shown, MAX_LET, MAX_LET_ORIGIN, MAX_SANDBOXES, UNKNOWN};
 use lean_ipc::icon::{self, Icon};
 use lean_ipc::media;
-use lean_ipc::pad::{Axis, Moves, Pad, MAX_PADS};
+use lean_ipc::pad::{Axis, Moves, Pad, Shift, MAX_PADS};
 use lean_ipc::rest::{self, Hold, State};
 use lean_ipc::secret::{Secret, MAX_PASSWORD};
 use lean_ipc::scene::{look, looks};
@@ -70,7 +70,9 @@ fn messages_arrive_as_sent() {
     there_and_back(Down::Act(Act::Block(1.0, 2.0)));
     there_and_back(Up::Tell(Tell::Block(Some([1.0, 2.0, 3.0, 4.0]))));
     there_and_back(Down::Resize(window));
-    there_and_back(Up::Laid(Laid { content: (1600, 9000), background: 0xffffff, title: "t".into(), anchor: Some(12.5), window, pads: vec![fixed(), sticky()] }));
+    there_and_back(Up::Laid(Laid { content: (1600, 9000), background: 0xffffff, title: "t".into(), anchor: Some(12.5), window, pads: vec![fixed(), sticky(), animated()] }));
+    let shift = Shift { id: 7, matrix: [1.0, 0.0, 0.0, 1.0, 30.0, 0.0], opacity: 0.25 };
+    there_and_back(Up::Shifts(vec![shift; MAX_PADS]));
     let headers = vec![("accept".to_owned(), "*/*".to_owned())];
     there_and_back(Up::Want(Want { url: "http://127.0.0.1/a".into(), headers: headers.clone(), body: vec![1], ..Want::default() }));
     there_and_back(Up::Want(Want { url: "http://127.0.0.1/a".into(), stream: true, outlives: true, ..Want::default() }));
@@ -148,9 +150,14 @@ fn fixed() -> Pad {
     Pad { look: 1, holes: true, at: (0, 0), size: (1600, 100), moves: None }
 }
 
+fn animated() -> Pad {
+    let own = sticky();
+    Pad { moves: own.moves.map(|m| Moves { stick: None, ..m }), ..own }
+}
+
 fn sticky() -> Pad {
     let axis = Axis { at: 40.0, size: 20.0, start: Some(0.0), end: None, hold: (0.0, 900.0) };
-    let moves = Moves { id: 9, matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], stick: [axis; 2], opacity: 0.5, clip: Some([0.0, 0.0, 10.0, 10.0]) };
+    let moves = Moves { id: 9, matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], stick: Some([axis; 2]), opacity: 0.5, clip: Some([0.0, 0.0, 10.0, 10.0]) };
     Pad { look: 2, holes: false, at: (80, 8000), size: (40, 40), moves: Some(moves) }
 }
 

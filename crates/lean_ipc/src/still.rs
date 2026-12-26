@@ -116,6 +116,7 @@ const ICON: u16 = FIRST_OWN + 70;
 const ALL: u16 = FIRST_OWN + 71;
 const SEND: u16 = FIRST_OWN + 72;
 const PART: u16 = FIRST_OWN + 73;
+const SHIFTS: u16 = FIRST_OWN + 75;
 const SHARP: u16 = FIRST_OWN + 74;
 
 // What the browser does for a page aside from showing it, both ways the same:
@@ -511,6 +512,8 @@ pub struct Laid {
 pub enum Up {
     /// The document, or the same at another size, is laid out.
     Laid(Laid),
+    /// Parts of the last layout that the page moves by itself are elsewhere now.
+    Shifts(Vec<pad::Shift>),
     /// A picture of a row: [`News::Head`], [`News::Piece`], [`News::Nothing`] or
     /// [`News::Same`].
     Picture(News),
@@ -579,6 +582,7 @@ impl Message for Up {
     fn kind(&self) -> u16 {
         match self {
             Up::Laid(_) => LAID,
+            Up::Shifts(_) => SHIFTS,
             Up::Picture(news) => news.kind(),
             Up::Done { .. } => DONE,
             Up::Tell(_) => TELL,
@@ -622,6 +626,7 @@ impl Message for Up {
                 l.window.write(to);
                 pad::write(&l.pads, to);
             }
+            Up::Shifts(all) => pad::write_shifts(all, to),
             Up::Done { quiet } => to.bool(*quiet),
             Up::Tell(tell) => tell.write(to),
             Up::Ask(question) => question.write(to),
@@ -656,6 +661,8 @@ impl Message for Up {
     fn rule(kind: u16) -> Option<Rule> {
         match kind {
             LAID => Some(Rule::urgent(MAX_TEXT + 40 + pad::MAX)),
+            // In one lane with the layout.
+            SHIFTS => Some(Rule::urgent(pad::MAX_SHIFTS)),
             DONE => Some(Rule::urgent(1)),
             TELL => Some(Rule::urgent(Tell::MAX)),
             ASK => Some(Rule::urgent(Question::MAX)),
@@ -703,6 +710,7 @@ impl Message for Up {
                 let window = Window::read(from)?;
                 Ok(Up::Laid(Laid { content, background, title, anchor, window, pads: pad::read(from, window)? }))
             }
+            SHIFTS => pad::read_shifts(from).map(Up::Shifts),
             DONE => from.bool().map(|quiet| Up::Done { quiet }),
             TELL => Tell::read(from).map(Up::Tell),
             ASK => Question::read(from).map(Up::Ask),
