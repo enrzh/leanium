@@ -41,6 +41,24 @@ fn both_ways_and_a_proper_end() {
     assert_eq!(count, from_helper().len());
 }
 
+/// The room for a long message goes after a second of silence. Nobody notices.
+#[test]
+fn silence_after_a_long_message_ends_nothing() {
+    let ((_browser, mut from_page), (page, _from_window)) = pair();
+    let long = Up::Own(News::Piece(vec![7; lean_ipc::scene::MAX_PIECE]));
+    let sender = thread::spawn(move || {
+        for _ in 0..2 {
+            page.send(1, &long).unwrap();
+            thread::sleep(Duration::from_millis(1300));
+            page.send(2, &Up::Own(News::Nothing)).unwrap();
+        }
+        thread::sleep(Duration::from_millis(1300));
+    });
+    let about: Vec<u64> = std::iter::from_fn(|| from_page.next::<Up>().unwrap()).map(|e| e.about).collect();
+    assert_eq!(about, [1, 2, 1, 2]);
+    sender.join().unwrap();
+}
+
 #[test]
 fn greetings() {
     let ((browser, mut from_page), (page, mut from_window)) = pair();

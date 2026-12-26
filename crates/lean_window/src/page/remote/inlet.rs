@@ -7,24 +7,35 @@ use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-/// Bytes on their way, and whether nobody takes them any more.
+/// What is on its way.
+#[derive(Default)]
+struct Load {
+    messages: usize,
+    bytes: usize,
+    /// Nobody takes them any more.
+    over: bool,
+}
+
 #[derive(Default)]
 struct Scale {
-    load: Mutex<(usize, bool)>,
+    load: Mutex<Load>,
     less: Condvar,
 }
 
 impl Scale {
-    fn lock(&self) -> MutexGuard<'_, (usize, bool)> {
+    fn lock(&self) -> MutexGuard<'_, Load> {
         self.load.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 /// Where the messages come in. It is the end of them when this is dropped.
 pub(super) struct Outlet<T> {
-    to: mpsc::SyncSender<(usize, T)>,
+    /// Without a limit of its own: a channel with one takes its room at once, 80 KB here for
+    /// each process.
+    to: mpsc::Sender<(usize, T)>,
     scale: Arc<Scale>,
-    most: usize,
+    /// Messages and bytes.
+    most: (usize, usize),
 }
 
 /// Where they are taken out.
@@ -36,19 +47,22 @@ pub(super) struct Inlet<T> {
 /// For so many messages, and so many bytes of all of them. A message that is longer
 /// than that by itself goes through alone.
 pub(super) fn pipe<T>(messages: usize, bytes: usize) -> (Outlet<T>, Inlet<T>) {
-    let ((to, from), scale) = (mpsc::sync_channel(messages), Arc::new(Scale::default()));
-    (Outlet { to, scale: scale.clone(), most: bytes }, Inlet { from, scale })
+    let ((to, from), scale) = (mpsc::channel(), Arc::new(Scale::default()));
+    (Outlet { to, scale: scale.clone(), most: (messages.max(1), bytes) }, Inlet { from, scale })
 }
 
 impl<T> Outlet<T> {
     /// Waits for room. `false` if nobody takes messages any more.
     pub fn send(&self, size: usize, message: T) -> bool {
-        let full = |load: &mut (usize, bool)| !load.1 && load.0 > 0 && load.0.saturating_add(size) > self.most;
+        let full = |load: &mut Load| {
+            !load.over && load.messages > 0 && (load.messages >= self.most.0 || load.bytes.saturating_add(size) > self.most.1)
+        };
         let mut load = self.scale.less.wait_while(self.scale.lock(), full).unwrap_or_else(PoisonError::into_inner);
-        if load.1 {
+        if load.over {
             return false;
         }
-        load.0 = load.0.saturating_add(size);
+        load.messages += 1;
+        load.bytes = load.bytes.saturating_add(size);
         drop(load);
         self.to.send((size, message)).is_ok()
     }
@@ -57,7 +71,8 @@ impl<T> Outlet<T> {
 impl<T> Inlet<T> {
     fn taken(&self, (size, message): (usize, T)) -> (usize, T) {
         let mut load = self.scale.lock();
-        load.0 = load.0.saturating_sub(size);
+        load.messages = load.messages.saturating_sub(1);
+        load.bytes = load.bytes.saturating_sub(size);
         drop(load);
         self.scale.less.notify_one();
         (size, message)
@@ -76,7 +91,7 @@ impl<T> Inlet<T> {
 
 impl<T> Drop for Inlet<T> {
     fn drop(&mut self) {
-        self.scale.lock().1 = true;
+        self.scale.lock().over = true;
         self.scale.less.notify_one();
     }
 }
@@ -129,16 +144,32 @@ mod tests {
             [(500, 1), (500, 2), (1, 3), (5000, 4), (1, 5)].map(|(size, n)| to.send(size, n))
         });
         let start = std::time::Instant::now();
-        while from.scale.lock().0 < 1000 {
+        while from.scale.lock().bytes < 1000 {
             assert!(start.elapsed() < Duration::from_secs(20));
             std::thread::yield_now();
         }
         std::thread::sleep(Duration::from_millis(50));
-        assert_eq!(from.scale.lock().0, 1000);
+        assert_eq!(from.scale.lock().bytes, 1000);
         let got: Vec<u32> = std::iter::from_fn(|| from.recv_timeout(Duration::from_secs(20)).ok()).map(|m| m.1).collect();
         assert_eq!(got, [1, 2, 3, 4, 5]);
         assert_eq!(sender.join().unwrap(), [true; 5]);
-        assert_eq!(from.scale.lock().0, 0);
+        let left = from.scale.lock();
+        assert_eq!((left.bytes, left.messages), (0, 0));
+    }
+
+    #[test]
+    fn small_messages_have_a_limit_too() {
+        let (to, from) = pipe::<u32>(3, 1000);
+        let sender = std::thread::spawn(move || (0..10).all(|n| to.send(0, n)));
+        let start = std::time::Instant::now();
+        while from.scale.lock().messages < 3 {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(from.scale.lock().messages, 3);
+        let got: Vec<u32> = std::iter::from_fn(|| from.recv_timeout(Duration::from_secs(20)).ok()).map(|m| m.1).collect();
+        assert!(got == (0..10).collect::<Vec<_>>() && sender.join().unwrap());
     }
 
     #[test]
