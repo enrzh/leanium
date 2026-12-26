@@ -457,10 +457,8 @@ impl PageSession<'_> {
         let mut best: Option<(f32, Boundary, f32)> = None;
         let mut now = at;
         for _ in 0..MOST_STEPS {
-            let next = self.engine.doc(|d| lean_dom::step(d, now, EditStep::Char, back, design, keeps))?;
-            if next == now {
-                break;
-            }
+            let next = self.engine.doc(|d| lean_dom::step(d, now, EditStep::Char, back, design, keeps));
+            let Some(next) = next.filter(|n| *n != now) else { break };
             now = next;
             let Some(r) = self.caret_rect(host, now) else { continue };
             if !other(&r) {
