@@ -53,6 +53,7 @@ const CHANGE: u16 = 64;
 const HEAD: u16 = 65;
 const PIECE: u16 = 66;
 const NOTHING: u16 = 67;
+const SAME: u16 = 68;
 const PAINT: u16 = 64;
 
 fn check(right: bool, what: &'static str) -> Result<(), Fault> {
@@ -354,6 +355,30 @@ pub enum News {
     Piece(Vec<u8>),
     /// There is no such look any more; this ends the question, too.
     Nothing,
+    /// The picture is still the one whose [`look`] came with the question, which this ends.
+    Same,
+}
+
+/// Names the pixels of a row of tiles, `width` to a line, four bytes each: one number for
+/// each tile. Equal numbers mean equal pixels, as long as nobody tries: a page can only
+/// have the browser show what it has painted before.
+pub fn looks(pixels: &[u8], width: u32) -> Vec<u64> {
+    const FACTOR: u64 = 0x517c_c1b7_2722_0a95;
+    let mix = |h: u64, v: u64| (h.rotate_left(5) ^ v).wrapping_mul(FACTOR);
+    let mut all = vec![mix(1, pixels.len() as u64); width.div_ceil(TILE) as usize];
+    for line in pixels.chunks((width as usize * 4).max(4)) {
+        for (h, part) in all.iter_mut().zip(line.chunks(TILE as usize * 4)) {
+            let (pairs, rest) = part.as_chunks::<8>();
+            *h = pairs.iter().fold(*h, |h, v| mix(h, u64::from_le_bytes(*v)));
+            *h = rest.iter().fold(*h, |h, v| mix(h, u64::from(*v)));
+        }
+    }
+    all
+}
+
+/// One number for all of them.
+pub fn look(looks: &[u64]) -> u64 {
+    looks.iter().fold(looks.len() as u64, |h, v| (h.rotate_left(23) ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15))
 }
 
 impl Message for News {
@@ -363,6 +388,7 @@ impl Message for News {
             News::Head(_) => HEAD,
             News::Piece(_) => PIECE,
             News::Nothing => NOTHING,
+            News::Same => SAME,
         }
     }
 
@@ -381,7 +407,7 @@ impl Message for News {
                 to.u32(value);
             }
             News::Piece(bytes) => to.bytes(bytes),
-            News::Nothing => {}
+            News::Nothing | News::Same => {}
         }
     }
 
@@ -391,7 +417,7 @@ impl Message for News {
             // In one lane, so that they stay in order.
             HEAD => Some(Rule::bulk(13)),
             PIECE => Some(Rule::bulk(MAX_PIECE + 4)),
-            NOTHING => Some(Rule::bulk(0)),
+            NOTHING | SAME => Some(Rule::bulk(0)),
             _ => None,
         }
     }
@@ -411,6 +437,7 @@ impl Message for News {
             }
             PIECE => from.bytes(MAX_PIECE, "piece").map(|b| News::Piece(b.to_vec())),
             NOTHING => Ok(News::Nothing),
+            SAME => Ok(News::Same),
             _ => Err(Fault::Kind(kind)),
         }
     }

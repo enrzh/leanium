@@ -81,7 +81,7 @@ use lean_ipc::far_frame::Word;
 use lean_ipc::favor::Favor;
 use lean_ipc::control::{greet_while, Control, FromBrowser, FromHelper, Role, Sent, Welcome, PROTOCOL};
 use lean_ipc::helper::Helper;
-use lean_ipc::scene::{News, Painting, Pixels};
+use lean_ipc::scene::{self, News, Painting, Pixels};
 use lean_ipc::still::{Down, Laid, Open, Up, Window, BUILD, MAX_DATA, PADS};
 use lean_ipc::{Port, Receiver, SendError};
 use lean_paint::{FontContext, ImageStore, Sampling};
@@ -141,8 +141,10 @@ const WAITING: usize = 1024;
 const WAITING_BYTES: usize = 16 << 20;
 /// Keys and wheel turns that an answer can be about.
 const RECENT: usize = 64;
-/// Most bytes of the pictures of one page. A longer page is cut off.
-const ROOM: usize = 64 << 20;
+/// Most bytes of the pictures of rows that wait to be made into tiles, and as many of those
+/// that show frames of other sites. That is a window of 2880 by 1800 pixels; a larger one is
+/// filled in several rounds.
+const ROOM: usize = 24 << 20;
 /// Most bytes of what a page process prints that are passed on.
 const MAX_SAID: usize = 64 << 10;
 
@@ -519,21 +521,26 @@ impl Process {
 
     /// Asks for a row and returns its pixels, `width` * `height` of them. `None` if
     /// there are none, or a newer layout is there: its rows are asked for with that.
-    fn row(&mut self, row: u32, width: u32, height: u32) -> Result<Option<Vec<u8>>, String> {
+    /// `known` is its look as it is known here.
+    fn row(&mut self, row: u32, width: u32, height: u32, known: Option<u64>) -> Result<Option<Answer>, String> {
         if self.order.is_old() {
             return Ok(None);
         }
-        self.picture(u64::from(row) + 1, Down::Row(row), (width, height), Some(row))
+        self.picture(u64::from(row) + 1, Down::Row(row, known), (width, height), Some(row))
     }
 
     /// The same for something that does not scroll. That is only asked for before the page
     /// may send another layout.
     fn pad(&mut self, index: u32, size: (u32, u32)) -> Result<Option<Vec<u8>>, String> {
-        self.picture(PADS + u64::from(index), Down::Pad(index), size, None)
+        match self.picture(PADS + u64::from(index), Down::Pad(index), size, None)? {
+            Some(Answer::Pixels(rgba)) => Ok(Some(rgba)),
+            _ => Ok(None),
+        }
     }
 
     /// Asks for a picture and waits for it.
-    fn picture(&mut self, about: u64, ask: Down, size: (u32, u32), row: Option<u32>) -> Result<Option<Vec<u8>>, String> {
+    fn picture(&mut self, about: u64, ask: Down, size: (u32, u32), row: Option<u32>) -> Result<Option<Answer>, String> {
+        let known = matches!(ask, Down::Row(_, Some(_)));
         self.send(about, ask)?;
         let (mut painting, mut whole) = (Painting::new(size), WHOLE_ROW);
         let mut begun = false;
@@ -563,12 +570,17 @@ impl Process {
                     self.order.answered()?;
                     return Ok(None);
                 }
+                News::Same if known && !begun => {
+                    let is_current = self.order.answered()?;
+                    return Ok(is_current.then_some(Answer::Same));
+                }
+                News::Same => return Err("the same as nothing".into()),
                 News::Change(_) => return Err("a change that nobody asked for".into()),
             };
             if let Some(picture) = picture.map_err(told)? {
                 let is_current = self.order.answered()?;
                 return match picture.pixels {
-                    Pixels::Plain => Ok(is_current.then_some(picture.bytes)),
+                    Pixels::Plain => Ok(is_current.then_some(Answer::Pixels(picture.bytes))),
                     _ => Err("pixels that were not agreed on".into()),
                 };
             }
@@ -582,6 +594,43 @@ fn send(port: &Port, about: u64, message: Down) -> Result<(), String> {
         match port.send(about, &message) {
             Err(SendError::Full) if port.flush(GREETING) => {}
             sent => return sent.map_err(told),
+        }
+    }
+}
+
+/// What a page process says to the question for a picture.
+enum Answer {
+    Pixels(Vec<u8>),
+    /// It looks as it did.
+    Same,
+}
+
+/// The rows as the page process has painted them last, as far as that is known.
+#[derive(Default)]
+struct Rows(BTreeMap<u32, Painted>);
+
+struct Painted {
+    look: u64,
+    /// Frames of other sites are seen through it.
+    holes: bool,
+    /// Its pixels, if it has such holes. Not all are kept.
+    raw: Option<Vec<u8>>,
+}
+
+impl Rows {
+    /// Bytes of what is kept.
+    fn bytes(&self) -> usize {
+        self.0.values().filter_map(|p| p.raw.as_ref()).map(Vec::len).sum()
+    }
+
+    /// Keeps no more than [`ROOM`], those that are near the view.
+    fn trim(&mut self, view: &std::ops::Range<u32>) {
+        let gap = |r: u32| view.start.saturating_sub(r).max(r.saturating_sub(view.end.saturating_sub(1)));
+        let mut all = self.bytes();
+        while all > ROOM {
+            let far = self.0.iter_mut().filter(|(_, p)| p.raw.is_some()).max_by_key(|(r, _)| gap(**r));
+            let Some(raw) = far.and_then(|(_, p)| p.raw.take()) else { break };
+            all = all.saturating_sub(raw.len());
         }
     }
 }
@@ -624,21 +673,18 @@ struct Remote<'a> {
     refreshes: u32,
     /// Its frames of other sites.
     far: far::Far,
-    /// The rows of the scene that show some of these, as the page has painted them:
-    /// seen through where the frame is.
-    raw: BTreeMap<u32, Vec<u8>>,
+    /// The rows of the scene as the page has painted them. They are seen through where
+    /// such a frame is.
+    rows: Rows,
     /// What does not scroll with the page.
     pads: pads::Pads,
     /// What is done while nobody looks at it.
     rest: rest::Rest,
 }
 
-/// The size of everything, cut to what is kept in memory.
+/// The size of everything. How large that can be was checked when it was read.
 fn geometry(laid: &Laid, scale: f32) -> Geometry {
-    let (width, height) = laid.content;
-    let row = width as usize * TILE as usize * 4;
-    let rows = u32::try_from((ROOM / row.max(1)).max(1)).unwrap_or(u32::MAX);
-    Geometry { content: (width, height.min(rows.saturating_mul(TILE))), scale, shift: 0 }
+    Geometry { content: laid.content, scale, shift: 0 }
 }
 
 /// The part of an area that is on a page of this size. A click there does not
@@ -664,19 +710,42 @@ impl Remote<'_> {
             return Ok(false);
         }
         let (width, height) = (g.content.0, g.content.1.saturating_sub(row * TILE).min(TILE));
-        let Some(rgba) = self.process.row(row, width, height)? else { return Ok(false) };
+        let view = view_rows(self.viewport, self.scroll.1);
+        // The window asks again once it has made tiles of some.
+        if !scene.make_room(row, width as usize * height as usize * 4, ROOM, &view) {
+            return Ok(false);
+        }
+        let known = self.rows.0.get(&row).filter(|p| scene.knows(row) && (!p.holes || p.raw.is_some()));
+        let (known, holes) = (known.map(|p| p.look), known.is_some_and(|p| p.holes));
+        let rgba = match self.process.row(row, width, height, known)? {
+            Some(Answer::Pixels(rgba)) => rgba,
+            // What is below may be another picture.
+            Some(Answer::Same) if holes => {
+                self.compose(scene, row)?;
+                return Ok(true);
+            }
+            Some(Answer::Same) => return Ok(scene.keep(row, None)),
+            None => return Ok(false),
+        };
+        let looks = scene::looks(&rgba, width);
+        let painted = Painted { look: scene::look(&looks), holes: false, raw: None };
         if rgba.chunks_exact(4).all(|p| p[3] == 255) {
-            self.put(scene, row, rgba)?;
+            self.rows.0.insert(row, painted);
+            self.put(scene, row, rgba, looks)?;
         } else {
-            self.raw.insert(row, rgba);
+            self.rows.0.insert(row, Painted { holes: true, raw: Some(rgba), ..painted });
             self.compose(scene, row)?;
+            self.rows.trim(&view);
         }
         Ok(true)
     }
 
     /// Puts the pixels of a row into the scene.
-    fn put(&mut self, scene: &Scene, row: u32, rgba: Vec<u8>) -> Result<(), String> {
-        let g = scene.geometry();
+    fn put(&mut self, scene: &Scene, row: u32, rgba: Vec<u8>, looks: Vec<u64>) -> Result<(), String> {
+        if scene.keep(row, Some(&looks)) {
+            return Ok(());
+        }
+        let (g, bytes) = (scene.geometry(), rgba.len());
         let (width, height) = (g.content.0, g.content.1.saturating_sub(row * TILE).min(TILE));
         let id = self.images.add_rgba(width, height, rgba).map_err(told)?;
         let mut list = DisplayList::new();
@@ -685,7 +754,7 @@ impl Remote<'_> {
         let assets = RasterAssets::new(&list, self.fonts, &self.images);
         // The assets keep it; the next one gets another number.
         self.images.remove(id);
-        scene.put(row, Band { list: Arc::new(list), assets, scale: g.scale, page: current_job() });
+        scene.put_picture(row, Band { list: Arc::new(list), assets, scale: g.scale, page: current_job() }, bytes, looks);
         Ok(())
     }
 
@@ -697,7 +766,8 @@ impl Remote<'_> {
         let viewport = Viewport { width: window.width, height: window.height, device_pixel_ratio: window.scale };
         let geometry = geometry(laid, viewport.device_pixel_ratio);
         let scene = Arc::new(Scene::after(&self.scene, geometry));
-        self.raw.clear();
+        let count = geometry.content.1.div_ceil(TILE);
+        self.rows.0.retain(|row, _| *row < count);
         let [_, r, g, b] = laid.background.to_be_bytes();
         self.far.ground = [r, g, b];
         if self.rest.is_seen() {
@@ -1040,7 +1110,7 @@ pub(super) fn show(
         pressed: None,
         refreshes: to.refreshes,
         far,
-        raw: BTreeMap::new(),
+        rows: Rows::default(),
         pads: pads::Pads::default(),
         rest: rest::Rest::new(visible),
     };

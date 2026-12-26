@@ -184,8 +184,9 @@ pub enum Down {
     Open(Open),
     /// The next bytes of the document.
     Data(Vec<u8>),
-    /// Paint this row of tiles; `about` is the row and one.
-    Row(u32),
+    /// Paint this row of tiles; `about` is the row and one. If it is known what it looked
+    /// like last (see [`crate::scene::look`]), that comes along.
+    Row(u32, Option<u64>),
     /// Paint this one of [`Laid::pads`]; `about` is [`PADS`] and the index.
     Pad(u32),
     /// The window has another size.
@@ -248,7 +249,7 @@ impl Message for Down {
         match self {
             Down::Open(_) => OPEN,
             Down::Data(_) => DATA,
-            Down::Row(_) => ROW,
+            Down::Row(..) => ROW,
             Down::Pad(_) => PAD,
             Down::Resize(_) => RESIZE,
             Down::Shown => SHOWN,
@@ -300,7 +301,11 @@ impl Message for Down {
                 to.u32(o.length);
             }
             Down::Data(bytes) => to.bytes(bytes),
-            Down::Row(at) | Down::Pad(at) => to.u32(*at),
+            Down::Row(at, look) => {
+                to.u32(*at);
+                to.option(*look, Writer::u64);
+            }
+            Down::Pad(at) => to.u32(*at),
             Down::Resize(window) => window.write(to),
             Down::Shown | Down::Done | Down::Bye => {}
             Down::Act(act) => act.write(to),
@@ -328,7 +333,8 @@ impl Message for Down {
         match kind {
             OPEN => Some(Rule::urgent(2 * MAX_URL + MAX_HEADERS * 2 * (MAX_HEADER + 4) + MAX_SANDBOXES * (MAX_TEXT + 4) + 256)),
             DATA => Some(Rule::bulk(MAX_DATA + 4)),
-            ROW | PAD => Some(Rule::urgent(4)),
+            ROW => Some(Rule::urgent(13)),
+            PAD => Some(Rule::urgent(4)),
             RESIZE => Some(Rule::urgent(12)),
             SHOWN => Some(Rule::urgent(0)),
             ACT => Some(Rule::urgent(Act::MAX)),
@@ -376,7 +382,7 @@ impl Message for Down {
                 length: from.u32()?,
             })),
             DATA => from.bytes(MAX_DATA, "document").map(|b| Down::Data(b.to_vec())),
-            ROW => from.u32().map(Down::Row),
+            ROW => Ok(Down::Row(from.u32()?, from.option(|from| from.u64())?)),
             PAD => from.u32().map(Down::Pad),
             RESIZE => Window::read(from).map(Down::Resize),
             SHOWN => Ok(Down::Shown),
@@ -430,7 +436,8 @@ pub struct Laid {
 pub enum Up {
     /// The document, or the same at another size, is laid out.
     Laid(Laid),
-    /// A picture of a row: [`News::Head`], [`News::Piece`] or [`News::Nothing`].
+    /// A picture of a row: [`News::Head`], [`News::Piece`], [`News::Nothing`] or
+    /// [`News::Same`].
     Picture(News),
     /// The message with the number in `about` is handled, and what came of it
     /// was sent before. `quiet`: nothing more will happen for a while.
@@ -592,7 +599,7 @@ impl Message for Up {
             ICON => Some(Rule::bulk(icon::BYTES + 5)),
             _ if MEDIA.contains(&kind) => media::Order::rule(kind),
             // Not a change: there are no looks here.
-            65..=67 => News::rule(kind),
+            65..=68 => News::rule(kind),
             _ => None,
         }
     }
@@ -634,7 +641,7 @@ impl Message for Up {
             WORK => Piece::read(from).map(Up::Work),
             ICON => from.option(Icon::read).map(Up::Icon),
             _ if MEDIA.contains(&kind) => media::Order::read(kind, from).map(Up::Decode),
-            65..=67 => News::read(kind, from).map(Up::Picture),
+            65..=68 => News::read(kind, from).map(Up::Picture),
             _ => Err(Fault::Kind(kind)),
         }
     }

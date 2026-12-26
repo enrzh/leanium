@@ -10,6 +10,7 @@ use lean_ipc::media;
 use lean_ipc::pad::{Axis, Moves, Pad, MAX_PADS};
 use lean_ipc::rest::{self, Hold, State};
 use lean_ipc::secret::{Secret, MAX_PASSWORD};
+use lean_ipc::scene::{look, looks};
 use lean_ipc::socket::{SocketAct, SocketNews, MAX_PART};
 use lean_ipc::still::{Down, Laid, Open, Up, Window};
 use lean_ipc::store::{self, Change, Cookies, Keep, Kept, Note, Query};
@@ -42,7 +43,8 @@ fn messages_arrive_as_sent() {
         length: 3,
     }));
     there_and_back(Down::Data(vec![1, 2, 3]));
-    there_and_back(Down::Row(9));
+    there_and_back(Down::Row(9, None));
+    there_and_back(Down::Row(9, Some(u64::MAX)));
     there_and_back(Down::Pad(3));
     there_and_back(Down::Resize(window));
     there_and_back(Up::Laid(Laid { content: (1600, 9000), background: 0xffffff, title: "t".into(), anchor: Some(12.5), window, pads: vec![fixed(), sticky()] }));
@@ -122,6 +124,24 @@ fn sticky() -> Pad {
     let axis = Axis { at: 40.0, size: 20.0, start: Some(0.0), end: None, hold: (0.0, 900.0) };
     let moves = Moves { id: 9, matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], stick: [axis; 2], opacity: 0.5, clip: Some([0.0, 0.0, 10.0, 10.0]) };
     Pad { look: 2, holes: false, at: (80, 8000), size: (40, 40), moves: Some(moves) }
+}
+
+#[test]
+fn a_row_is_known_by_its_look() {
+    // Three tiles, the last one a column wide.
+    let width = 513;
+    let pixels = vec![9u8; width as usize * 4 * 3];
+    let all = looks(&pixels, width);
+    assert_eq!((all.len(), look(&all)), (3, look(&looks(&pixels, width))));
+    for (at, tile) in [(0, 0), (255 * 4, 0), (256 * 4 + 3, 1), (512 * 4, 2), (pixels.len() - 1, 2), (513 * 4 * 2 + 300 * 4, 1)] {
+        let mut other = pixels.clone();
+        other[at] = 8;
+        let now = looks(&other, width);
+        assert!((0..3).all(|i| (now[i] == all[i]) == (i != tile)) && look(&now) != look(&all), "{at}");
+    }
+    // Another size is another picture.
+    assert_ne!(looks(&pixels[..width as usize * 8], width), all);
+    assert!(looks(&[], 0).is_empty());
 }
 
 #[test]

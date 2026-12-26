@@ -58,7 +58,9 @@ pub struct Geometry {
 }
 
 struct Row {
-    band: Arc<Band>,
+    /// `None` if all that was needed of it is painted: a picture is larger than the
+    /// tiles made of it. The page is asked again for it then.
+    band: Option<Arc<Band>>,
     /// One per column.
     stamps: Box<[u64]>,
     /// Those of the band that this one has replaced, as something to show
@@ -66,6 +68,21 @@ struct Row {
     before: Box<[u64]>,
     /// Recorded from an earlier layout.
     stale: bool,
+    /// What it looks like, one number per column, if the page sends pictures.
+    looks: Box<[u64]>,
+    /// Bytes of such a picture.
+    bytes: usize,
+    /// The band is gone, and a tile is missing.
+    wanted: bool,
+    /// The UI thread has not seen this band.
+    unseen: bool,
+}
+
+impl Row {
+    fn drop_band(&mut self) -> Option<Arc<Band>> {
+        self.bytes = 0;
+        self.band.take()
+    }
 }
 
 /// A part that does not scroll.
@@ -182,8 +199,10 @@ impl Scene {
             for (&row, r) in &from.rows {
                 // The last row can have another height now.
                 if tile_size(old.content, 0, row) == tile_size(new.content, 0, row) {
-                    let (stamps, before) = (r.stamps.clone(), r.before.clone());
-                    to.rows.insert(row, Row { band: r.band.clone(), stamps, before, stale: true });
+                    let (stamps, before, looks) = (r.stamps.clone(), r.before.clone(), r.looks.clone());
+                    // Pictures are not kept twice. What is painted is shown until there are others.
+                    let band = r.band.clone().filter(|_| looks.is_empty());
+                    to.rows.insert(row, Row { band, stamps, before, stale: true, looks, bytes: 0, wanted: r.wanted, unseen: false });
                 }
             }
         }
@@ -201,23 +220,23 @@ impl Scene {
 
     // ----- for the page thread -----
 
-    /// Whether a row is recorded from the current layout.
+    /// Whether a row is recorded from the current layout, and nothing more is needed of it.
     pub fn is_fresh(&self, row: u32) -> bool {
-        self.lock().rows.get(&row).is_some_and(|r| !r.stale)
+        self.lock().rows.get(&row).is_some_and(|r| !r.stale && !(r.wanted && r.band.is_none()))
     }
 
     /// The fonts and images of some band. New bands mostly use the same.
     pub fn some_assets(&self, near: u32) -> RasterAssets {
         let c = self.lock();
         let before = c.rows.range(..=near).next_back();
-        before.or(c.rows.iter().next()).map(|(_, r)| r.band.assets.clone()).unwrap_or_default()
+        before.or(c.rows.iter().next()).and_then(|(_, r)| Some(r.band.as_ref()?.assets.clone())).unwrap_or_default()
     }
 
     /// Puts in a newly recorded row.
     pub fn put(&self, row: u32, band: Band) {
         let geometry = self.geometry;
         let columns = geometry.content.0.div_ceil(TILE) as usize;
-        let known = self.lock().rows.get(&row).map(|r| r.band.clone());
+        let known = self.lock().rows.get(&row).and_then(|r| r.band.clone());
         // Compared without the lock. Nobody else puts rows in.
         let part = |i: usize| {
             let (width, height) = tile_size(geometry.content, i as u32, row);
@@ -231,16 +250,85 @@ impl Scene {
             (Some(changed), Some(old)) => {
                 let mut stamps = old.stamps.clone();
                 stamps.iter_mut().zip(changed).filter(|(_, c)| *c).for_each(|(s, _)| *s = stamp());
-                Row { band: Arc::new(band), stamps, before: old.stamps, stale: false }
+                Row { band: Some(Arc::new(band)), stamps, before: old.stamps, stale: false, ..old }
             }
             _ => Row {
-                band: Arc::new(band),
+                band: Some(Arc::new(band)),
                 stamps: (0..columns).map(|_| stamp()).collect(),
                 before: Box::default(),
                 stale: false,
+                looks: Box::default(),
+                bytes: 0,
+                wanted: false,
+                unseen: false,
             },
         };
         c.rows.insert(row, row_now);
+    }
+
+    // ----- the same for pictures of rows from another process -----
+
+    /// Whether a row is the one that was put in last, for this layout.
+    pub fn is_current(&self, row: u32) -> bool {
+        self.lock().rows.get(&row).is_some_and(|r| !r.stale)
+    }
+
+    /// Whether it is enough to know that a row looks as it did.
+    pub fn knows(&self, row: u32) -> bool {
+        self.lock().rows.get(&row).is_some_and(|r| !r.looks.is_empty() && !r.wanted)
+    }
+
+    /// The row still looks like this. Returns false if it does not, or if its picture is
+    /// needed.
+    pub fn keep(&self, row: u32, looks: Option<&[u64]>) -> bool {
+        let mut c = self.lock();
+        let Some(r) = c.rows.get_mut(&row).filter(|r| !r.wanted && looks.is_none_or(|l| *r.looks == *l)) else { return false };
+        r.stale = false;
+        true
+    }
+
+    /// Puts in the picture of a row of `bytes` bytes. Tiles that look the same keep their
+    /// stamps.
+    pub fn put_picture(&self, row: u32, band: Band, bytes: usize, looks: Vec<u64>) {
+        let mut c = self.lock();
+        let old = c.rows.remove(&row).filter(|r| r.looks.len() == looks.len());
+        let known = old.as_ref().map(|r| (&r.stamps, &r.looks));
+        let same = |(i, look): (usize, &u64)| known.and_then(|(stamps, looks)| stamps.get(i).filter(|_| looks.get(i) == Some(look)).copied());
+        let stamps: Box<[u64]> = looks.iter().enumerate().map(|l| same(l).unwrap_or_else(stamp)).collect();
+        let before = old.map_or_else(Box::default, |old| if old.stamps == stamps { old.before } else { old.stamps });
+        let row_now = Row { band: Some(Arc::new(band)), stamps, before, stale: false, looks: looks.into(), bytes, wanted: false, unseen: true };
+        let gone = c.rows.insert(row, row_now);
+        drop(c);
+        drop(gone);
+    }
+
+    /// Makes room for the picture of a row: those that are farther from `view` go, until all
+    /// have at most `most` bytes. Returns false if there are none.
+    pub fn make_room(&self, row: u32, bytes: usize, most: usize, view: &std::ops::Range<u32>) -> bool {
+        let gap = |r: u32| view.start.saturating_sub(r).max(r.saturating_sub(view.end.saturating_sub(1)));
+        let mut c = self.lock();
+        let mut gone = Vec::new();
+        let mut all: usize = c.rows.iter().filter(|(r, _)| **r != row).map(|(_, r)| r.bytes).sum();
+        while all > 0 && all.saturating_add(bytes) > most {
+            let far = c.rows.iter_mut().filter(|(r, now)| **r != row && now.bytes > 0).max_by_key(|(r, _)| gap(**r));
+            let Some((_, r)) = far.filter(|(r, _)| gap(**r) > gap(row)) else { return false };
+            all = all.saturating_sub(r.bytes);
+            gone.extend(r.drop_band());
+        }
+        drop(c);
+        true
+    }
+
+    /// The page has to paint this row again.
+    pub fn forget(&self, row: u32) {
+        if let Some(r) = self.lock().rows.get_mut(&row) {
+            (r.stale, r.wanted) = (true, true);
+        }
+    }
+
+    /// Bytes of the pictures.
+    pub fn picture_bytes(&self) -> usize {
+        self.lock().rows.values().map(|r| r.bytes).sum()
     }
 
     /// Puts in the parts that do not scroll, given as rectangles of `band`.
@@ -308,8 +396,9 @@ impl Scene {
         let mut any = false;
         let mut c = self.lock();
         for (&row, r) in &mut c.rows {
-            let Some(area) = area(&r.band.list) else { continue };
-            r.band = fresh(&r.band);
+            let Some(band) = &r.band else { continue };
+            let Some(area) = area(&band.list) else { continue };
+            r.band = Some(fresh(band));
             let edge = |v: f32| f64::from(v) * f64::from(self.geometry.scale);
             let height = f64::from(tile_size(self.geometry.content, 0, row).1);
             if edge(area.y) - 1.0 >= height || edge(area.bottom()) + 1.0 <= 0.0 {
@@ -366,7 +455,7 @@ impl Scene {
         // They stand in the list, also with a list in their place.
         let has = |list: &DisplayList| list.images().iter().any(|d| frames.contains(&d.image));
         let mut c = self.lock();
-        let rows = c.rows.iter_mut().filter(|(_, r)| has(&r.band.list));
+        let rows = c.rows.iter_mut().filter(|(_, r)| r.band.as_ref().is_some_and(|b| has(&b.list)));
         let rows = rows.map(|(row, r)| {
             r.stale = true;
             *row
@@ -390,7 +479,8 @@ impl Scene {
     /// Returns whether there is room for more.
     pub fn trim(&self, near: std::ops::RangeInclusive<u32>) -> bool {
         let mut c = self.lock();
-        let mut bytes: usize = c.rows.values().map(|r| r.band.list.memory_usage()).sum();
+        let size = |r: &Row| r.band.as_ref().map_or(0, |b| b.list.memory_usage());
+        let mut bytes: usize = c.rows.values().map(size).sum();
         let room = bytes < BUDGET;
         while bytes > BUDGET {
             let gap = |r: u32| near.start().saturating_sub(r).max(r.saturating_sub(*near.end()));
@@ -398,7 +488,7 @@ impl Scene {
             let far = ends.into_iter().flatten().copied().max_by_key(|r| gap(*r));
             let Some(far) = far.filter(|r| gap(*r) > 0) else { break };
             if let Some(r) = c.rows.remove(&far) {
-                bytes -= r.band.list.memory_usage();
+                bytes -= size(&r);
             }
         }
         room
@@ -452,6 +542,39 @@ impl Scene {
         tiles.iter().map(spot).collect()
     }
 
+    /// A tile is missing for which there is no job. Returns whether the page has to be asked
+    /// for the row again.
+    pub fn want(&self, row: u32) -> bool {
+        let mut c = self.lock();
+        let Some(r) = c.rows.get_mut(&row).filter(|r| r.band.is_none()) else { return false };
+        r.wanted = true;
+        true
+    }
+
+    /// The UI thread has asked for what it needs of these rows.
+    pub fn saw(&self, rows: impl Iterator<Item = u32>) {
+        let mut c = self.lock();
+        for row in rows {
+            if let Some(r) = c.rows.get_mut(&row) {
+                r.unseen = false;
+            }
+        }
+    }
+
+    /// Drops the pictures of rows that no tile has to be made of any more: `done` says so
+    /// of each. Returns whether there were any.
+    pub fn shed(&self, done: impl Fn(&TileKey) -> bool) -> bool {
+        let mut c = self.lock();
+        let mut gone = Vec::new();
+        for (&row, r) in c.rows.iter_mut().filter(|(_, r)| r.bytes > 0 && !r.unseen) {
+            if (0..).zip(r.stamps.iter()).all(|(col, &stamp)| done(&TileKey { stamp, col, row })) {
+                gone.extend(r.drop_band());
+            }
+        }
+        drop(c);
+        !gone.is_empty()
+    }
+
     /// The parts that do not scroll, where they are in the page area, and what
     /// to show of them until they are painted.
     /// `None` if the page has not recorded them yet.
@@ -479,7 +602,8 @@ impl Scene {
         layers.map(job).collect()
     }
 
-    /// The job that paints a tile. `None` if the row was replaced just now.
+    /// The job that paints a tile. `None` if the row was replaced just now, or if its
+    /// picture is gone; see [`Scene::want`].
     pub fn job(&self, key: TileKey, pack: bool) -> Option<Job> {
         let (width, height) = tile_size(self.geometry.content, key.col, key.row);
         let c = self.lock();
@@ -489,7 +613,7 @@ impl Scene {
         }
         Some(Job {
             key,
-            band: r.band.clone(),
+            band: r.band.clone()?,
             region: DeviceRect { x: (key.col * TILE) as i32 + self.geometry.shift, y: 0, width, height },
             background: Color::WHITE,
             pack,
@@ -565,6 +689,51 @@ mod tests {
         assert!(s.is_fresh(0) && s.is_fresh(3) && !s.is_fresh(11));
         s.clear();
         assert!(s.trim(0..=0) && !s.is_fresh(3));
+    }
+
+    #[test]
+    fn pictures_go_once_they_are_painted() {
+        let s = Scene::new(G);
+        s.put_picture(0, band(&[1.0]), 100, vec![1, 2, 3]);
+        let first = stamps(&s, 0);
+        let key = |i: usize| TileKey { stamp: first[i].unwrap(), col: i as u32, row: 0 };
+        // Not before somebody has looked at it, and not while a tile is missing.
+        assert!(!s.shed(|_| true));
+        s.saw([0, 7].into_iter());
+        assert!(!s.shed(|k| k.col != 1) && s.job(key(1), false).is_some());
+        assert!(s.shed(|_| true) && s.picture_bytes() == 0 && s.job(key(1), false).is_none());
+        // The tiles are still what is shown. If one is lost, the page is asked.
+        assert!(s.is_fresh(0) && s.knows(0) && stamps(&s, 0) == first);
+        assert!(s.want(0) && !s.want(9) && !s.is_fresh(0) && !s.knows(0) && !s.keep(0, None));
+        s.put_picture(0, band(&[1.0]), 100, vec![1, 5, 3]);
+        let now = stamps(&s, 0);
+        assert!(s.is_fresh(0) && now[0] == first[0] && now[1] != first[1] && now[2] == first[2]);
+        assert_eq!(s.spots(&[(1, 0)])[0].before.map(|k| k.stamp), first[1]);
+        assert!(!s.want(0));
+        // The next layout looks the same, or not.
+        let next = Scene::after(&s, G);
+        assert!(!next.is_fresh(0) && next.knows(0) && next.picture_bytes() == 0 && stamps(&next, 0) == now);
+        assert!(!next.keep(0, Some(&[1, 2, 3])) && next.keep(0, Some(&[1, 5, 3])) && next.is_fresh(0));
+        next.forget(0);
+        assert!(!next.is_fresh(0) && !next.is_current(0) && !next.knows(0));
+    }
+
+    #[test]
+    fn pictures_far_from_the_view_make_room() {
+        let s = Scene::new(Geometry { content: (100, 1_000_000), ..G });
+        let put = |row: u32, view: std::ops::Range<u32>| {
+            let room = s.make_room(row, 10, 30, &view);
+            if room {
+                s.put_picture(row, band(&[]), 10, vec![1]);
+            }
+            room
+        };
+        assert!((0..3).all(|r| put(r, 0..2)));
+        assert!(!put(3, 0..2), "it is the farthest");
+        assert!(put(9, 8..10) && s.picture_bytes() == 30);
+        assert!(s.want(0) && !s.want(1) && !s.want(9), "the first one went");
+        // One that is too large for all is let in alone.
+        assert!(s.make_room(9, 99, 30, &(9..10)) && s.picture_bytes() == 10);
     }
 
     #[test]

@@ -534,6 +534,7 @@ impl Plan {
     /// Adds tiles of a layout. Returns the rows that the page has to record.
     fn add(&mut self, have: &Tiles, info: &LayoutInfo, tiles: &[(u32, u32)], place: Place) -> Vec<u32> {
         let mut rows = Vec::new();
+        info.scene.saw(tiles.iter().map(|t| t.1));
         for spot in info.scene.spots(tiles) {
             if !spot.fresh && rows.last() != Some(&spot.row) {
                 rows.push(spot.row);
@@ -552,7 +553,15 @@ impl Plan {
             });
             self.keep.insert(key);
             if self.seen.insert(key) && !useful {
-                self.jobs.extend(info.scene.job(key, self.packs || place == Place::Far));
+                let job = info.scene.job(key, self.packs || place == Place::Far);
+                if job.is_none() && there.is_none() {
+                    // Another layout may have what this tile is made of.
+                    self.seen.remove(&key);
+                    if info.scene.want(spot.row) && rows.last() != Some(&spot.row) {
+                        rows.push(spot.row);
+                    }
+                }
+                self.jobs.extend(job);
             }
         }
         rows
@@ -2757,6 +2766,7 @@ impl Browser {
             }
             None => Vec::new(),
         };
+        let came = !new.is_empty();
         for (key, mut tile) in new {
             // It may have been asked for so long ago that nobody needs it.
             if !self.tiles.keep.contains(&key) {
@@ -2780,12 +2790,15 @@ impl Browser {
         let commit = loaded.is_some_and(|(i, scroll)| complete(i, scroll));
         let next = t.shown.as_ref().and_then(|s| Some((s.next.as_ref()?, s)));
         let adopt = next.is_some_and(|(n, s)| complete(n, s.scroll_after(n)));
+        // Pictures that all tiles are made of go, and make room for others.
+        let sheds = came && t.shown.as_ref().is_some_and(|s| s.info.scene.picture_bytes() + s.next.as_ref().map_or(0, |n| n.scene.picture_bytes()) > 0);
+        let sheds = sheds || came && loaded.is_some_and(|(i, _)| i.scene.picture_bytes() > 0);
         if commit {
             self.commit(self.active, now);
         } else if adopt {
             self.adopt_layout(self.active);
         }
-        if commit || adopt {
+        if commit || adopt || sheds {
             self.refresh_tiles();
         }
     }
@@ -2801,6 +2814,7 @@ impl Browser {
         let mut moving = std::mem::take(&mut self.tiles.moving);
         let have = &self.tiles;
         let mut plan = Plan { packs: self.packs, ..Plan::default() };
+        let mut wanted = Vec::new();
         if let Some(s) = &t.shown {
             let view = view_of(&s.info, s.scroll.offset(), area);
             plan.add_layers(have, &s.info);
@@ -2824,18 +2838,27 @@ impl Browser {
                 rows.extend(plan.add(have, newest, near, Place::Near));
                 rows.extend(plan.add(have, newest, far, Place::Far));
             }
-            s.page.want_rows(newest.layout, rows);
+            wanted.push((&s.page, newest.layout, rows));
         }
         if let Some(l) = &t.loading {
             if let Some(i) = &l.info {
                 plan.add_layers(have, i);
                 plan.add_moving(&mut moving, have, i, view_of(i, l.scroll, area));
                 let rows = plan.add(have, i, &visible(view_of(i, l.scroll, area), i.content_px), Place::Screen);
-                l.page.want_rows(i.layout, rows);
+                wanted.push((&l.page, i.layout, rows));
             }
         }
         self.shared.raster.want(plan.jobs, &plan.keep);
         let keep = plan.keep;
+        // What is painted needs no picture any more. That makes room for others.
+        let next = t.shown.as_ref().and_then(|s| s.next.as_deref());
+        let shown = t.shown.as_ref().map(|s| &*s.info);
+        for info in shown.into_iter().chain(next).chain(t.loading.as_ref().and_then(|l| l.info.as_deref())) {
+            info.scene.shed(|k| self.tiles.cache.contains(k) || !keep.contains(k));
+        }
+        for (page, layout, rows) in wanted {
+            page.want_rows(layout, rows);
+        }
         self.tiles.cache.retain(|k| keep.contains(k));
         self.tiles.layers.retain(|k, _| keep.contains(k));
         self.tiles.keep = keep;

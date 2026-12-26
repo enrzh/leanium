@@ -153,3 +153,30 @@ fn a_tab_in_the_background_waits_until_it_is_seen() {
     t.until("the page", |t| t.b.complete() && !t.b.loading());
     assert_eq!(t.b.title(), "t");
 }
+
+#[test]
+fn a_page_is_as_long_as_it_is() {
+    // Pictures of all of it would be 480 MB.
+    let mut t = Bench::html("<title>t</title><style>body{margin:0}div{height:200000px;background:#abcdef}p{margin:0;height:400px;background:#123456}</style><div></div><p id=end></p>");
+    t.go("/");
+    let end = t.b.scroll().1.1;
+    assert!(end > 200_000.0 && t.middle() == 0xabcdef);
+    for (to, color) in [(end, 0x123456), (100_000.0, 0xabcdef), (end, 0x123456), (0.0, 0xabcdef)] {
+        t.b.scroll_to(to, Instant::now());
+        t.until("the rows there", |t| t.b.scroll().0.1 == to && t.b.complete());
+        t.step();
+        assert_eq!(t.middle(), color, "at {to}");
+    }
+}
+
+#[test]
+fn a_change_in_a_box_is_shown() {
+    let mut t = Bench::html("<title>t</title><style>body{margin:0}div{height:400px;overflow:auto}p{margin:0;height:400px;background:#abcdef}p+p{background:#123456}</style><div id=box><p></p><p></p></div>");
+    t.go("/");
+    assert_eq!(t.middle(), 0xabcdef);
+    // To and fro: rows that look as they did are not sent again, but shown.
+    for (to, color) in [(400, 0x123456), (0, 0xabcdef), (400, 0x123456)] {
+        t.b.eval(&format!("document.getElementById('box').scrollTop = {to}"));
+        t.until("the other half", |t| t.middle() == color);
+    }
+}

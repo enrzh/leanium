@@ -22,7 +22,7 @@ use lean_ipc::control::{self, Control, FromBrowser, FromHelper, Role, Sent};
 use lean_ipc::far_frame::{Place, Word};
 use lean_ipc::favor::{Favor, Marks, Saved, MAX_SAVED};
 use lean_ipc::icon::{self, Icon};
-use lean_ipc::scene::{Head, News, Pixels, MAX_PIECE};
+use lean_ipc::scene::{self, Head, News, Pixels, MAX_PIECE};
 use lean_ipc::serve::Piece;
 use lean_ipc::still::{Down, Laid, Open, Up, Window, BUILD, MAX_HEIGHT, MAX_WIDTH, PADS};
 use lean_ipc::want::{Got, Want};
@@ -479,15 +479,15 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
             None => None,
         };
         let message = match message {
-            Some(other) if page.awaiting && !matches!(other.1, Down::Row(_) | Down::Pad(_) | Down::Shown) => {
+            Some(other) if page.awaiting && !matches!(other.1, Down::Row(..) | Down::Pad(_) | Down::Shown) => {
                 later.push_back(other);
                 continue;
             }
             other => other,
         };
         match message {
-            Some((_, Down::Row(row))) => {
-                page.paint(row)?;
+            Some((_, Down::Row(row, known))) => {
+                page.paint(row, known)?;
                 continue;
             }
             Some((_, Down::Pad(index))) => {
@@ -744,9 +744,9 @@ impl Page<'_, '_> {
     }
 
     /// Paints a row of tiles in one piece and sends it.
-    fn paint(&self, row: u32) -> Result<(), String> {
+    fn paint(&self, row: u32, known: Option<u64>) -> Result<(), String> {
         match &self.laid {
-            Some(laid) => paint(&self.session, &self.rasterizer, self.window, (laid, &self.pads), row, self.port),
+            Some(laid) => paint(&self.session, &self.rasterizer, self.window, (laid, &self.pads), (row, known), self.port),
             None => Err("a row before there is a layout".into()),
         }
     }
@@ -787,8 +787,8 @@ fn measure(session: &PageSession<'_>, window: Window) -> Laid {
     }
 }
 
-/// Paints a row of tiles in one piece and sends it.
-fn paint(session: &PageSession<'_>, rasterizer: &Rasterizer, window: Window, (laid, pads): (&Laid, &Pads), row: u32, port: &Port) -> Result<(), String> {
+/// Paints a row of tiles in one piece and sends it, unless its look is `known`.
+fn paint(session: &PageSession<'_>, rasterizer: &Rasterizer, window: Window, (laid, pads): (&Laid, &Pads), (row, known): (u32, Option<u64>), port: &Port) -> Result<(), String> {
     let about = u64::from(row) + 1;
     let (width, all) = laid.content;
     let height = all.saturating_sub(row.saturating_mul(TILE)).min(TILE);
@@ -825,6 +825,9 @@ fn paint(session: &PageSession<'_>, rasterizer: &Rasterizer, window: Window, (la
         }
         Some(pixels)
     });
+    if known.is_some() && known == pixels.as_ref().map(|p| scene::look(&scene::looks(p, width))) {
+        return send(port, about, Up::Picture(News::Same));
+    }
     send_picture(port, about, pixels.map(|pixels| ((width, height), pixels)))
 }
 

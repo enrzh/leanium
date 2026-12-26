@@ -57,6 +57,7 @@ pub fn from_helper() -> Vec<FromHelper<News>> {
         News::Head(Head { size: (256, 10), pixels: Pixels::Lz4(9) }),
         News::Piece(vec![1, 2, 3]),
         News::Nothing,
+        News::Same,
     ];
     let shared = [Control::Grant(5), Control::Cancel].map(FromHelper::Control);
     own.into_iter().map(FromHelper::Own).chain(shared).collect()
