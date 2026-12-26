@@ -1752,6 +1752,41 @@ pub(crate) fn document_named_query(
 
 type Finds = fn(&mut v8::PinScope, v8::Local<v8::Object>, v8::Local<v8::Name>) -> bool;
 
+/// What an object with a handler for names has under a name of its own, or has got from its
+/// prototypes. A handler that masks nothing is only asked if there is no such property, but
+/// optimized code goes by the shape of the object: that of one with its properties in a
+/// dictionary stays the same when it gets another one, and V8 then asks the handler still
+/// and believes it that there is nothing. So each handler looks here first.
+pub(crate) fn has_real(scope: &v8::PinScope, holder: v8::Local<v8::Object>, name: v8::Local<v8::Name>) -> bool {
+    holder.has_real_named_property(scope, name) == Some(true)
+}
+
+/// Its value, see [`has_real`].
+pub(crate) fn real_value(
+    scope: &mut v8::PinScope,
+    holder: v8::Local<v8::Object>,
+    name: v8::Local<v8::Name>,
+    rv: &mut v8::ReturnValue<v8::Value>,
+) -> v8::Intercepted {
+    // If that throws, nobody else is to be asked.
+    if let Some(value) = holder.get_real_named_property(scope, name) {
+        rv.set(value);
+    }
+    v8::Intercepted::kYes
+}
+
+/// The same for the attributes.
+pub(crate) fn real_attributes(
+    scope: &mut v8::PinScope,
+    holder: v8::Local<v8::Object>,
+    name: v8::Local<v8::Name>,
+    rv: &mut v8::ReturnValue<v8::Integer>,
+) -> v8::Intercepted {
+    let found = holder.get_real_named_property_attributes(scope, name);
+    rv.set_int32(found.map_or(0, |a| a.as_u32() as i32));
+    v8::Intercepted::kYes
+}
+
 fn named(
     scope: &mut v8::PinScope,
     name: v8::Local<v8::Name>,
@@ -1761,6 +1796,9 @@ fn named(
     call: Call,
 ) -> v8::Intercepted {
     let holder = args.holder();
+    if has_real(scope, holder, name) {
+        return real_value(scope, holder, name, &mut rv);
+    }
     crate::frames::about(scope, holder, v8::Intercepted::kNo, |scope| {
         if !has(scope, holder, name) {
             return v8::Intercepted::kNo;
@@ -1791,6 +1829,9 @@ fn is_named(
     has: Finds,
 ) -> v8::Intercepted {
     let holder = args.holder();
+    if has_real(scope, holder, name) {
+        return real_attributes(scope, holder, name, &mut rv);
+    }
     crate::frames::about(scope, holder, v8::Intercepted::kNo, |scope| {
         if !has(scope, holder, name) {
             return v8::Intercepted::kNo;

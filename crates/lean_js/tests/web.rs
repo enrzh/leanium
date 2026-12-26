@@ -581,3 +581,35 @@ fn replacing_and_inserting() {
         ],
     );
 }
+
+/// Objects that are asked for names of elements have ordinary properties too, also those
+/// that are set after optimized code has found nothing under the name.
+#[test]
+fn properties_that_come_later_are_found() {
+    let (mut js, host) = page("<form id=f><input name=a></form><p id=p>x</p>");
+    run(
+        &mut js,
+        "f = document.getElementById('f'); all = f.children;
+         // Many properties, one less: those are in a dictionary then.
+         for (const o of [document, f, all]) { for (let i = 0; i < 300; i++) o['k' + i] = i; delete o.k7; }
+         made = (o, name) => {
+           const get = new Function('o', `return o.${name}`), has = new Function('o', `return '${name}' in o`);
+           const own = new Function('o', `o.${name} || (o.${name} = 'set'); return o.${name}`);
+           for (let i = 0; i < 5000; i++) { const e = document.createElement('p'); get(e); has(e); own(e); }
+           const before = [];
+           for (let i = 0; i < 5; i++) before.push(get(o), has(o));
+           return [...new Set(before), own(o), get(o), has(o)].join();
+         }; 0",
+    );
+    check(
+        &mut js,
+        &[
+            ("made(document, 'late1')", ",false,set,set,true"),
+            ("made(f, 'late2')", ",false,set,set,true"),
+            ("made(all, 'late3')", ",false,set,set,true"),
+            ("made(window, 'late4')", ",false,set,set,true"),
+            ("[f.a.name, f.a === f.elements.a, 'a' in f].join()", "a,true,true"),
+        ],
+    );
+    assert!(host.0.borrow().errors.is_empty());
+}
