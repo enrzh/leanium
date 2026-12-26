@@ -174,8 +174,8 @@ fn answer(s: &mut TcpStream, path: &str, head: &str, body: &[u8]) {
         // One link for both, as many scripts do it.
         "/again" => send("200 OK", web, &html(format!(
             "<div {LINK} id=go>again</div><a id=k></a><script>go.onclick = () => {{
-                k.href = URL.createObjectURL(new Blob(['one'])); k.download = '1.txt'; k.click();
-                k.href = URL.createObjectURL(new Blob(['two'])); k.download = '2.txt'; k.click();
+                k.href = URL.createObjectURL(new Blob(['one'])); k.download = '1.txt'; k.click(); URL.revokeObjectURL(k.href);
+                k.href = URL.createObjectURL(new Blob(['two'])); k.download = '2.txt'; k.click(); URL.revokeObjectURL(k.href);
                 k.removeAttribute('href') }}</script>"
         ))),
         "/boxed" => send("200 OK", web, &html("<iframe sandbox='allow-scripts' src=/a></iframe>".into())),

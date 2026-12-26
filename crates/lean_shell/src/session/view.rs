@@ -497,12 +497,29 @@ impl View {
         }
     }
 
+    /// Whether so many bytes more may wait for clicks to be followed.
+    fn has_room_for(&self, more: usize) -> bool {
+        let all = self.messages.iter().filter_map(|m| m.clicked.as_deref());
+        let waits = all.fold(0, |sum: usize, c| sum.saturating_add(c.weight()));
+        waits.saturating_add(more) <= MAX_WAITING
+    }
+
+    /// The engine holds the blob that the last click on `node` leads to, if there is room.
+    fn hold(&mut self, node: NodeId, key: String, size: usize) -> bool {
+        // One alone may have any size. It is there anyway.
+        let first = !self.messages.iter().any(|m| m.clicked.as_ref().is_some_and(|c| c.held.is_some()));
+        let fits = first || self.has_room_for(size);
+        let last = self.messages.iter_mut().rev().find(|m| m.kind == "activate" && m.nodes.first() == Some(&node));
+        let Some(clicked) = last.and_then(|m| m.clicked.as_mut()).filter(|c| fits && c.held.is_none()) else { return false };
+        clicked.held = Some((key, size));
+        true
+    }
+
     /// Script has clicked an element, perhaps one in a link.
     fn note_click(&mut self, node: NodeId, clicked: Option<Clicked>) {
         let more = clicked.as_ref().map_or(0, Clicked::weight);
-        let waits: usize = self.messages.iter().filter_map(|m| m.clicked.as_deref()).map(Clicked::weight).sum();
         let held = self.messages.len();
-        if waits.saturating_add(more) <= MAX_WAITING {
+        if self.has_room_for(more) {
             self.note("activate", Vec::new(), vec![node]);
             if let Some(new) = self.messages.get_mut(held) {
                 new.clicked = clicked.map(Box::new);
@@ -828,6 +845,8 @@ impl JsHost for LiveHost {
         if name.starts_with("storage ") {
             return self.shell.told(dom, name, values);
         }
+        // With what `pushState` has just said.
+        let page = (name == "activate").then(|| self.page_now());
         let v = &mut *self.view.borrow_mut();
         let (mut args, mut nodes) = (Vec::new(), Vec::new());
         for value in values {
@@ -838,11 +857,24 @@ impl JsHost for LiveHost {
                 HostArg::Value(_) => {}
             }
         }
-        if name != "activate" {
+        if name == "held" {
+            // `bridge.js` has been given a `blob:` URL below.
+            let size = args.get(1).and_then(|n| n.parse::<f64>().ok()).unwrap_or(f64::MAX) as usize;
+            let held = nodes.first().copied().is_some_and(|node| !args.is_empty() && v.hold(node, args.swap_remove(0), size));
+            return JsValue::Bool(held);
+        }
+        let Some(page) = page else {
             v.note(name, args, nodes);
-        } else if let Some(node) = nodes.first().copied().filter(|n| dom.document.is_element(*n)) {
-            let link = link_of(dom.document, node);
-            v.note_click(node, link.map(|link| Clicked::read(dom.document, link)));
+            return JsValue::Undefined;
+        };
+        if let Some(node) = nodes.first().copied().filter(|n| dom.document.is_element(*n)) {
+            let clicked = link_of(dom.document, node).map(|link| {
+                let encoding = self.services.borrow().encoding;
+                Clicked::read(dom.document, link, page.url(), &page.base(dom.document), encoding)
+            });
+            let blob = clicked.as_ref().and_then(|c| c.blob()).map(|u| u.to_string());
+            v.note_click(node, clicked);
+            return blob.map_or(JsValue::Undefined, JsValue::String);
         }
         JsValue::Undefined
     }

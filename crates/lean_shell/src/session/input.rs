@@ -6,7 +6,7 @@
 
 use lean_dom::{atoms as a, Document, NodeId};
 use lean_js::{
-    EventData, EventTarget, JsRuntime, KeyFields, Listening, MouseFields, PointerAction, PointerFields,
+    BlobData, EventData, EventTarget, JsRuntime, KeyFields, Listening, MouseFields, PointerAction, PointerFields,
     MediaControl, PointerInput, PointerOutcome, TopLayerKind, Transfer, TransferAccess, TrustedEvent,
 };
 use lean_layout::HitResult;
@@ -19,7 +19,7 @@ use super::files::PickedFile;
 use super::forms::{self, Submission, TextKind};
 use super::hit::{Gesture, Selection, GESTURE};
 use super::order::{tab_order, Rules};
-use super::{code_in, connected, displayed, resolve_link_in, Command, Engine, Key, Mods, Motion, Navigation, PageSession, TextEdit, Update};
+use super::{connected, displayed, resolve_link_in, Command, Engine, Key, Mods, Motion, Navigation, PageSession, TextEdit, Update};
 use crate::download::{Answer, Offer, Save};
 use crate::bars::{Bar, Bars};
 use crate::controls::{self, Part, PlayerControls, State};
@@ -614,7 +614,7 @@ impl PageSession<'_> {
             1 => {
                 if self.fire(target, "auxclick", self.click_fields(1, detail, mods)) {
                     if let Some(Action::Follow(link)) = self.engine.doc(|d| action_of(d, target)) {
-                        let clicked = self.engine.doc(|d| Clicked::read(d, link));
+                        let clicked = self.clicked(link);
                         self.follow(&clicked, true);
                     }
                 }
@@ -742,7 +742,7 @@ impl PageSession<'_> {
         match action {
             Action::Check(_) => {}
             Action::Follow(link) => {
-                let clicked = self.engine.doc(|d| Clicked::read(d, link));
+                let clicked = self.clicked(link);
                 self.follow(&clicked, new_tab || mods.primary());
             }
             Action::Submit(by) => {
@@ -811,26 +811,51 @@ impl PageSession<'_> {
         before
     }
 
+    /// What a link says now.
+    fn clicked(&self, link: NodeId) -> Clicked {
+        let encoding = self.services.borrow().encoding;
+        self.engine.doc(|d| Clicked::read(d, link, &self.page_url, &self.base, encoding))
+    }
+
+    /// What the `blob:` URL of a link stands for, or stood for when it was clicked. What
+    /// the engine holds for that is given back here, whatever becomes of the click.
+    fn made(&mut self, clicked: &Clicked) -> Option<BlobData> {
+        let url = clicked.blob()?;
+        let Engine::Live(l) = &mut self.engine else { return None };
+        let held = clicked.held.as_ref().and_then(|(key, _)| l.js().blob(key));
+        held.or_else(|| l.js().blob(url.as_str()))
+    }
+
     fn follow(&mut self, clicked: &Clicked, new_tab: bool) {
         let link = clicked.link;
+        let made = self.made(clicked);
         let referrer = if clicked.rel.split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case("noreferrer")) {
             Some(ReferrerPolicy::NoReferrer)
         } else {
             clicked.policy.as_deref().and_then(ReferrerPolicy::parse)
         };
+        if clicked.blob().is_some() && clicked.download.is_some() && !new_tab {
+            return self.save_made(clicked, made);
+        }
         if self.save_link(clicked, new_tab) {
             return;
         }
-        if let Some(code) = code_in(&self.base, &clicked.href) {
+        if let Some(code) = clicked.whole.as_ref().filter(|u| u.scheme() == "javascript") {
             // There is nothing to save, and it is not to be run instead.
             if new_tab || clicked.download.is_some() {
                 return;
             }
-            return self.run_code(&code, &clicked.target);
+            return self.run_code(code, &clicked.target);
         }
-        let encoding = self.services.borrow().encoding;
-        let url = resolve_link_in(&self.page_url, &self.base, &clicked.href, encoding);
-        let Some(url) = url else { return };
+        if let (Some(url), Some(made)) = (clicked.blob(), made) {
+            // As with `location`: a frame shows what its own document has made. No other
+            // window can, and neither can the page itself.
+            if !new_tab && self.is_framed() && self.goal(&clicked.target) == Goal::Here && self.may_leave_for(url, link) {
+                self.lead_to_made(url.clone(), made, referrer);
+            }
+            return;
+        }
+        let Some(url) = clicked.url.clone() else { return };
         let bare = |u: &Url| {
             let mut u = u.clone();
             u.set_fragment(None);
@@ -853,14 +878,8 @@ impl PageSession<'_> {
     /// another origin its answer decides, as for any link.
     fn save_link(&mut self, clicked: &Clicked, new_tab: bool) -> bool {
         let Some(name) = clicked.download.clone().filter(|_| !new_tab) else { return false };
-        let Ok(url) = self.base.join(&clicked.href) else { return false };
+        let Some(url) = clicked.whole.clone() else { return false };
         let save = match url.scheme() {
-            "blob" => {
-                let Engine::Live(l) = &mut self.engine else { return true };
-                let Some(data) = l.js().blob(url.as_str()) else { return true };
-                let touched = self.services.borrow().just_touched();
-                Save::Take(Offer::from(Answer::of(&name, &data.mime, data.bytes, touched).made_in(&self.security)))
-            }
             "http" | "https" | "data" if url.scheme() == "data" || url.origin() == self.page_url.origin() => {
                 Save::Fetch(Navigation { download: Some(name), ..self.navigation(url, None, None, false) })
             }
@@ -870,6 +889,17 @@ impl PageSession<'_> {
             self.updates.push(Update::Save(save));
         }
         true
+    }
+
+    /// The same for what script has made, if there is such a thing.
+    fn save_made(&mut self, clicked: &Clicked, made: Option<BlobData>) {
+        let (Some(data), Some(name)) = (made, &clicked.download) else { return };
+        if self.sandboxed("allow-downloads") {
+            return;
+        }
+        let touched = self.services.borrow().just_touched();
+        let answer = Answer::of(name, &data.mime, data.bytes, touched).made_in(&self.security);
+        self.updates.push(Update::Save(Save::Take(Offer::from(answer))));
     }
 
     // ----- forms -----
