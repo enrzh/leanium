@@ -183,7 +183,7 @@ fn pages_are_shown_and_the_file_can_be_saved() {
             assert!(red > 100_000 && blue > 100_000 && grey == 0, "{name}: {red} {blue} {grey}");
             let good = Some((name.to_owned(), "application/pdf".to_owned(), pdf(&[RED, BLUE], "")));
             assert_eq!(saved(s), good);
-            s.command(Command::Print, Instant::now());
+            s.command(Command::Print { keep: true }, Instant::now());
             assert_eq!(taken(live(s)), good, "printing gives the same file");
         });
     }
@@ -479,7 +479,7 @@ fn press_tab_type_and_print_a_filled_copy() {
         for key in [Key::Text("abc".into()), Key::Text("Z".into()), Key::Tab, Key::Text("D".into())] {
             s.command(Command::Key { key, mods: Mods::default(), down: true, paste: None }, Instant::now());
         }
-        s.command(Command::Print, Instant::now());
+        s.command(Command::Print { keep: true }, Instant::now());
         let (name, _, printed) = taken(live(s)).unwrap();
         assert_eq!(name, "form-filled.pdf");
         let original = file("/form.pdf").1;
@@ -503,7 +503,7 @@ fn the_browser_asks_before_values_are_lost() {
         assert_ne!(unload(live(s)), Some(true));
         s.command(Command::Key { key: Key::Text("a".into()), mods: Mods::default(), down: true, paste: None }, Instant::now());
         assert_eq!(unload(live(s)), Some(true));
-        s.command(Command::Print, Instant::now());
+        s.command(Command::Print { keep: true }, Instant::now());
         let printed = taken(live(s)).unwrap().2;
         assert!(String::from_utf8_lossy(&printed).contains("/V <FEFF0061>"));
     });

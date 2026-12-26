@@ -279,7 +279,8 @@ fn favors_and_deeds_arrive_as_sent() {
     assert!(hostile(&Up::Favor(Favor::Found { count: 3, more: true, at: Some(3) }), |_| {}).is_err());
     there_and_back(Down::Deed(Deed::Find("words".into())));
     there_and_back(Down::Deed(Deed::FindNext { back: true }));
-    there_and_back(Down::Deed(Deed::Print));
+    there_and_back(Down::Deed(Deed::Print { keep: false }));
+    there_and_back(Down::Deed(Deed::Print { keep: true }));
     for language in [None, Some("zh-TW".to_owned())] {
         there_and_back(Up::Favor(Favor::Family { script: *b"Hani", language }));
     }

@@ -51,12 +51,14 @@ pub struct Sheet {
 }
 
 impl PageSession<'_> {
-    /// Sends the page to be saved as a PDF file. `touched` is when the user
-    /// has asked for that.
-    pub(super) fn print(&mut self, touched: Option<Instant>) {
+    /// Sends the page as a PDF file, to be saved or (without `keep`) printed. `touched` is
+    /// when the user has asked for that.
+    pub(super) fn print(&mut self, touched: Option<Instant>, keep: bool) {
         // What is shown is a PDF file already.
         if let Some(file) = self.paper_file(touched) {
-            self.paper_is_saved();
+            if keep {
+                self.paper_is_saved();
+            }
             return self.updates.push(Update::Save(Save::Take(Offer::from(file))));
         }
         if self.services.borrow().paper.is_some() {

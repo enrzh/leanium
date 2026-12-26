@@ -41,18 +41,19 @@ impl Browser {
     pub(super) fn print_page(&mut self, now: Instant) {
         let page = self.shown().map(|s| s.page.id);
         self.print.asked = page.filter(|_| self.options.prints).map(|p| (p, now));
-        self.make_paper();
+        // What was filled in is on paper then, and nowhere else.
+        self.make_paper(self.print.asked.is_none());
     }
 
     /// Saves the page in front as a PDF file.
     pub(super) fn save_paper(&mut self) {
         self.print.asked = None;
-        self.make_paper();
+        self.make_paper(true);
     }
 
-    fn make_paper(&mut self) {
+    fn make_paper(&mut self, keep: bool) {
         if let Some(s) = self.shown() {
-            s.page.send(Command::Print);
+            s.page.send(Command::Print { keep });
         }
     }
 

@@ -406,8 +406,12 @@ pub enum Command {
         /// The one before.
         back: bool,
     },
-    /// "Save as PDF". The file comes as [`Update::Save`].
-    Print,
+    /// Makes a PDF file, which comes as [`Update::Save`].
+    Print {
+        /// It is to be saved, so what is filled in there is not lost any more. A printer
+        /// keeps nothing.
+        keep: bool,
+    },
     /// The tab is about to leave the page: `beforeunload`. The answer is
     /// [`Update::Leave`].
     Leave,
@@ -2471,7 +2475,7 @@ impl<'a> PageSession<'a> {
             Command::Permission { number, answer } => {
                 self.stir(|js| js.permission_answered(number, answer.as_deref()));
             }
-            Command::Print => self.print(Some(now)),
+            Command::Print { keep } => self.print(Some(now), keep),
             Command::Fill { field, name, password } => self.fill_login(field, &name, &password),
             Command::FillNew { field, password } => self.fill_new(field, &password),
             Command::Access(on) => self.read_aloud(on),
@@ -2682,7 +2686,7 @@ impl<'a> PageSession<'a> {
                 let boxed = || self.sandboxed("allow-modals") || self.sandboxed("allow-downloads");
                 if touched.is_some() && touched != self.printed && !boxed() {
                     self.printed = touched;
-                    self.print(touched);
+                    self.print(touched, true);
                 }
             }
             "focus" => self.focus_told(node),

@@ -256,7 +256,7 @@ pub fn command(deed: Deed) -> Command {
         }
         Deed::Find(words) => Command::Find(words),
         Deed::FindNext { back } => Command::FindNext { back },
-        Deed::Print => Command::Print,
+        Deed::Print { keep } => Command::Print { keep },
     }
 }
 

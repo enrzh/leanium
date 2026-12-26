@@ -450,9 +450,9 @@ impl Remote<'_> {
             Command::Files { ask, paths } => self.process.hand(*ask, paths)?.1,
             Command::Find(words) => Deed::Find(words.clone()),
             Command::FindNext { back } => Deed::FindNext { back: *back },
-            Command::Print => {
+            Command::Print { keep } => {
                 self.process.desk.printing = Some(Instant::now());
-                Deed::Print
+                Deed::Print { keep: *keep }
             }
             _ => return None,
         })
