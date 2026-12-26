@@ -11,7 +11,7 @@ use lean_js::{
 };
 use lean_layout::HitResult;
 use lean_paint::Rect;
-use lean_style::{Appearance, ComputedStyle, Cursor, Display, ElementState, LengthPercentage, StyleMap, TextAlign, Url};
+use lean_style::{Appearance, ComputedStyle, Cursor, Display, ElementState, LengthPercentage, StyleMap, TextAlign, TextTransform, Url};
 
 use super::clicked::Clicked;
 use super::edit::{from_utf16, to_utf16};
@@ -1923,11 +1923,15 @@ impl PageSession<'_> {
         }
         let mut rows = rows.iter().filter(|r| !r.edges.is_empty()).peekable();
         let mut row: Option<&lean_layout::FieldLine> = None;
-        // Where the characters of the value are in what is shown, which has as many: dots
-        // stand for those of a password.
-        let mut places = shown.char_indices().map(|c| c.0);
+        // Where the characters of the value are in what is shown. `text-transform` can make
+        // several of one, or none; a dot stands for each of a password.
+        let case = if e.kind == TextKind::Password { TextTransform::None } else { st.text.text_transform };
+        let lang = st.text.lang.as_ref().map_or("", |l| l);
+        let mut lengths = lean_layout::shown_lengths(text, case, lang);
+        let (mut rest, mut end) = (shown.chars(), 0);
         for c in text.chars() {
-            let at = places.next().unwrap_or(shown.len());
+            let at = end;
+            end += rest.by_ref().take(lengths.next().unwrap_or(1)).map(char::len_utf8).sum::<usize>();
             while let Some(next) = rows.next_if(|r| r.edges[0].0 <= at) {
                 row = Some(next);
             }
@@ -1937,7 +1941,7 @@ impl PageSession<'_> {
                 let i = r.edges.partition_point(|e| e.0 < at);
                 let middle = rect.y + r.baseline - 0.35 * size;
                 stops.push(line(x_at(i), middle));
-                last = line(x_at(i + 1), middle);
+                last = line(x_at(r.edges.partition_point(|e| e.0 < end)), middle);
             } else {
                 // White space at the end of a line that is wrapped, or the end of a line.
                 stops.push(last);

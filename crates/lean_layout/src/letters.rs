@@ -34,6 +34,43 @@ pub fn transform(
     out
 }
 
+/// How many characters [`transform`] makes of each one of a text that nothing is in front of.
+/// Only the case of letters changes that.
+pub fn shown_lengths<'a>(
+    text: &'a str,
+    t: TextTransform,
+    lang: &str,
+) -> impl Iterator<Item = usize> + 'a {
+    let case = t.parts().0;
+    let (greek, turkic) = (is_lang(lang, "el"), turkic(lang));
+    let (mut inside, mut last) = (false, ' ');
+    text.chars().map(move |c| {
+        let before = std::mem::replace(&mut last, c);
+        match case {
+            TextTransform::Uppercase if greek && matches!(c, '\u{300}' | '\u{301}' | '\u{342}') => {
+                0
+            }
+            // With a dialytika and an accent.
+            TextTransform::Uppercase if greek && matches!(c, '\u{390}' | '\u{3B0}') => 1,
+            TextTransform::Uppercase => c.to_uppercase().count(),
+            TextTransform::Lowercase if turkic && c == '\u{307}' && before == 'I' => 0,
+            TextTransform::Lowercase if turkic && c == '\u{130}' => 1,
+            TextTransform::Lowercase => c.to_lowercase().count(),
+            TextTransform::Capitalize => {
+                let word = c.is_alphanumeric() || (inside && matches!(c, '\'' | '\u{2019}'));
+                let first = word && !inside;
+                inside = word;
+                if first {
+                    c.to_uppercase().count()
+                } else {
+                    1
+                }
+            }
+            _ => 1,
+        }
+    })
+}
+
 /// Whether `lang` is a language or a variety of it.
 pub fn is_lang(lang: &str, of: &str) -> bool {
     let (Some(start), rest) = (lang.get(..of.len()), lang.as_bytes().get(of.len())) else {
@@ -247,6 +284,48 @@ mod tests {
         assert_eq!(t("μαΐου ή άι", Uppercase, "el"), "ΜΑΪΟΥ Ή ΑΪ");
         assert_eq!(t("ijs ij", Capitalize, "nl"), "IJs IJ");
         assert_eq!(t("ǆ ﬁx it's", Capitalize, ""), "ǅ Fix It's");
+    }
+
+    #[test]
+    fn each_character_has_its_length() {
+        let of = |text, t, lang| shown_lengths(text, t, lang).collect::<Vec<_>>();
+        assert_eq!(of("aßb", Uppercase, "de"), [1, 2, 1]);
+        assert_eq!(of("ßß ß", Capitalize, "de"), [2, 1, 1, 2]);
+        assert_eq!(of("α\u{301}β", Uppercase, "el"), [1, 0, 1]);
+        assert_eq!(of("I\u{307}İ", Lowercase, "tr"), [1, 0, 1]);
+        assert_eq!(of("ßİ", TextTransform::None, ""), [1, 1]);
+        let texts = [
+            "Straße 5 ﬃ ŉ ǆ ǰ",
+            "μαΐου ή άι ΰ \u{1FD3} ᾳ ς ΟΔΟΣ α\u{301}\u{342}",
+            "ijs ij Ij it's ’tis",
+            "I\u{307}İıi I \u{307}",
+            "ｶa ゃ\n\tb",
+        ];
+        let cases = [
+            TextTransform::None,
+            Uppercase,
+            Lowercase,
+            Capitalize,
+            FullWidth,
+            UppercaseFullWidth,
+            FullSizeKana,
+        ];
+        for text in texts {
+            for t in cases {
+                for lang in ["", "tr", "el", "nl"] {
+                    // Up to each place, as long as no word is cut.
+                    for (i, _) in text.match_indices(' ').chain([(text.len(), "")]) {
+                        let part = &text[..i];
+                        let all = transform(part, t, Option::None, lang, true).chars().count();
+                        assert_eq!(
+                            shown_lengths(part, t, lang).sum::<usize>(),
+                            all,
+                            "{part:?} {t:?} {lang}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

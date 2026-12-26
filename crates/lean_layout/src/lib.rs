@@ -107,6 +107,7 @@ use lean_style::{
 pub use apart::{Apart, Moving, Split, Stays};
 pub use hit::{FieldLine, HitResult, ScrollBox, TextPosition};
 pub use lean_paint::{Point, Rect};
+pub use letters::shown_lengths;
 pub use places::{BoxIndex, ElementBox};
 pub use skip::layout_near;
 pub use slices::Progress;

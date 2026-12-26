@@ -282,6 +282,42 @@ fn what_is_typed_goes_where_the_caret_is_seen() {
     });
 }
 
+/// `text-transform` can show more characters than there are, or fewer.
+#[test]
+fn the_caret_is_right_in_a_text_of_another_length() {
+    let style = "font:20px Helvetica;padding:0;border:0;position:absolute;left:0;top:0;width:300px;height:24px";
+    let page = format!(
+        "<style>#m{{font:20px Helvetica;position:absolute;top:300px;white-space:pre}}</style>\
+        <input id=i style='{style}'><span id=m></span><script>\
+        const wide = (text) => {{ m.textContent = text; return m.getBoundingClientRect().width }}</script>"
+    );
+    with(&page, |p| {
+        for (kind, lang, case, value, before, shown) in [
+            ("text", "de", "uppercase", "Straße 5 ßx", "Straße ", "STRASSE "),
+            ("text", "de", "uppercase", "Straße 5 ßx", "Straße 5 ß", "STRASSE 5 SS"),
+            ("text", "de", "capitalize", "ßa ßb", "ßa ß", "Ssa Ss"),
+            ("text", "el", "uppercase", "α\u{301}β γν", "α\u{301}β γ", "ΑΒ Γ"),
+            ("password", "de", "uppercase", "ßßab", "ßßa", "•••"),
+        ] {
+            p.eval(&format!("i.blur(); i.type = '{kind}'; i.lang = '{lang}'; i.style.textTransform = '{case}'; i.value = {value:?}; 1"));
+            let x = p.eval(&format!("wide({shown:?})")).parse::<f32>().unwrap();
+            p.click(x + 1.0, 8.0);
+            let caret = p.s.overlay().caret.unwrap();
+            assert!((caret.x - x).abs() < 1.5, "{value} {case}: {caret:?}, want {x}");
+            p.type_text("|");
+            assert_eq!(p.eval("i.value"), value.replacen(before, &format!("{before}|"), 1));
+        }
+        // The selection is as long as what is seen.
+        p.eval("i.blur(); i.type = 'text'; i.lang = 'de'; i.style.textTransform = 'uppercase'; i.value = 'aßb'; 1");
+        p.eval("i.focus(); 1");
+        p.eval("i.setSelectionRange(1, 2); 1");
+        let (from, to) = (p.eval("wide('A')").parse::<f32>().unwrap(), p.eval("wide('ASS')").parse::<f32>().unwrap());
+        let marked = p.s.overlay().selection;
+        assert_eq!(marked.len(), 1);
+        assert!((marked[0].x - from).abs() < 1.5 && (marked[0].right() - to).abs() < 1.5, "{marked:?}, want {from} to {to}");
+    });
+}
+
 #[test]
 fn the_caret_has_a_colour_of_its_own() {
     let html = "<style>input{color:rgb(1,2,3)}</style><input id=a><input id=b style='caret-color:rgba(255,0,0,.5)'>
