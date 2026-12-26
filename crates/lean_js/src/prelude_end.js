@@ -160,6 +160,7 @@
   const finish = () => {
     settle();
     if (workerPort !== undefined) return work().enterWorker(workerPort, workerName);
+    settleServices();
     // Pages look whether it is there, and then go another way.
     if (!takesSources) for (const name of ['MediaSource', 'SourceBuffer', 'SourceBufferList']) delete window[name];
     defineProperty(window, 'document', { configurable: false });
@@ -168,7 +169,7 @@
   const configure = () => {
     hideSharedMemory();
     heard = create(null);
-    [userAgent, language, startUrl, innerWidth, innerHeight, pixelRatio, workerPort, workerName, ownOrigin, takesSources] = native.environment();
+    [userAgent, language, startUrl, innerWidth, innerHeight, pixelRatio, workerPort, workerName, ownOrigin, takesSources, services] = native.environment();
     href = startUrl;
     splitUrl();
     followClock();
@@ -275,6 +276,7 @@
         return internals.filledSheet(new CSSStyleSheet({ baseURL: arguments[2] }), name);
       }
       if (call === 20) return internals.isValid(name);
+      if (call === 29) return apply(service().note, undefined, apply(slice, arguments, [1]));
       if (call === 24) return goToFragment(name, arguments[2], { user: true, element: arguments[3] });
       if (call === 25) return onName.tell(name, arguments[2]);
       if (call === 21) {

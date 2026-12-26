@@ -672,7 +672,7 @@
       });
     };
     const responseOf = (item) => internals.received(item.status, item.from, new Headers(item.headers), item.body, item.type,
-      item.redirected, item.statusText);
+      item.redirected, item.statusText, item.veil);
     let idOf;
     class Cache {
       #id;
@@ -706,7 +706,7 @@
         const items = tx.objectStore('items');
         const done = finished(tx);
         const all = await find(items, this.#id, requestOf(request), options);
-        for (const [key] of all) items.delete(key);
+        for (const [key, item] of all) discard(items, key, item);
         await done;
         return all.length > 0;
       }
@@ -724,8 +724,15 @@
       return {
         url: beforeHash(request.url), method: request.method, asked: [...request.headers],
         status: response.status, statusText: response.statusText, headers: [...response.headers], type: response.type,
-        from: response.url, redirected: response.redirected, body: response.body === null ? null : await response.bytes(),
+        from: response.url, redirected: response.redirected,
+        // Only a service worker can have the browser keep what nobody may read.
+        veil: response.type === 'opaque' ? internals.keepVeil?.(internals.veilOf(response)) ?? '' : '',
+        body: response.body === null ? null : await response.bytes(),
       };
+    };
+    const discard = (items, key, item) => {
+      items.delete(key);
+      if (item.veil && services !== 0) rare(6).service('drop', 0, [item.veil], null);
     };
     const store = async (cache, list) => {
       const tx = await begin(['items', 'names'], 'readwrite');
@@ -734,7 +741,7 @@
       for (const item of list) {
         const request = { url: item.url, method: 'GET', headers: new Headers(item.asked) };
         const old = await find(items, cache, request);
-        for (const [key] of old) items.delete(key);
+        for (const [key, item] of old) discard(items, key, item);
         items.add({ ...item, cache });
       }
       await done;
@@ -754,7 +761,7 @@
         const id = await idNamed(tx, name);
         if (id !== undefined) {
           tx.objectStore('names').delete(id);
-          for (const [key] of await find(tx.objectStore('items'), id)) tx.objectStore('items').delete(key);
+          for (const [key, item] of await find(tx.objectStore('items'), id)) discard(tx.objectStore('items'), key, item);
         }
         await done;
         return id !== undefined;

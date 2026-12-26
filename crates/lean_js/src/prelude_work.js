@@ -260,6 +260,14 @@
       if (to && !to.closed) enqueue(to, message);
       else for (const port of message.ports) port.close();
     };
+    // The same for natives that take a message along: `use` gets what to give them.
+    const outgoing = (data, options, use) => {
+      const { plain, buffers, ports } = pack(data, transferOf(options));
+      const ids = ports.map((port) => goRemote(internals.pipeOf(port)));
+      use(plain, buffers, ids);
+      for (const port of ports) internals.takePipe(port);
+      for (const gone of ids) remote.delete(gone);
+    };
     const closePipe = (pipe) => {
       if (pipe === null || pipe.closed) return;
       pipe.closed = true;
@@ -436,6 +444,10 @@
       remote.set(n, end);
       return new MessagePort(only, end);
     });
+    const incoming = (value, ids) => {
+      const ports = portsOf(ids);
+      return { data: unpack(value, ports), ports };
+    };
     // Something came from another thread or page, see `messages::Event`.
     const receive = (event, id, ...args) => {
       const pipe = remote.get(id);
@@ -509,6 +521,7 @@
     const enterWorker = (port, name) => {
       const keep = new Set(workerNames.split(' '));
       for (const key of languageNames) keep.add(key);
+      if (services === 2) for (const key of innerServiceNames.split(' ')) keep.add(key);
       for (const key of ownKeys(window)) if (typeof key !== 'string' || !keep.has(key)) Reflect.deleteProperty(window, key);
       inWorker = true;
       lazy('FileReaderSync', () => (the('FileReader'), values.FileReaderSync));
@@ -557,6 +570,7 @@
           }
         },
       }, EventTarget.prototype));
+      if (services === 2) return enterService(make, scope);
       setPrototypeOf(window, make('DedicatedWorkerGlobalScope', setPrototypeOf({
         postMessage(data, options) {
           if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
@@ -568,7 +582,7 @@
     };
     return {
       structuredClone, MessagePort, MessageChannel, makeBroadcastChannel, makeWorker, makeSharedWorker,
-      clone, pack, unpack, postTo, transferOf, fireMessage, receive, enterWorker,
+      clone, pack, unpack, postTo, transferOf, fireMessage, receive, enterWorker, outgoing, incoming,
     };
   };
   let workParts;

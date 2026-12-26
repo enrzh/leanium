@@ -32,6 +32,9 @@ use crate::sockets::{self, SocketEvent, SocketMessage, SocketOrder, SocketReques
 use crate::state::Shared;
 use crate::streams::Piece;
 
+#[path = "service.rs"]
+pub(crate) mod service;
+
 /// What a worker needs a script for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkerScriptKind {
@@ -113,6 +116,8 @@ pub(crate) enum Report {
     /// Whether a policy with this name may be made, if there is one or not.
     /// The worker waits for [`Order::Policy`].
     Policy(String, bool),
+    /// From a service worker.
+    Service(service::ServiceNote),
     /// The last thing it says.
     Ended,
 }
@@ -148,6 +153,8 @@ pub(crate) enum Order {
     Piece(u32, Piece, Option<Ticket>),
     /// What happened to a WebSocket, by the worker's number.
     Socket(u32, SocketEvent, Option<Ticket>),
+    /// To a service worker.
+    Service(service::ServiceNote),
 }
 
 // ----- handles -----
@@ -565,6 +572,7 @@ struct Luggage {
     unix_origin: Option<f64>,
     family: Arc<messages::Family>,
     trusted: TrustedTypes,
+    service: bool,
 }
 
 fn start(
@@ -609,6 +617,7 @@ fn start(
         unix_origin,
         family: shared.ports.borrow().family.clone(),
         trusted,
+        service: false,
     };
     // V8 measures its limit from where the isolate is made; the rest is for
     // native code below that. Only what is touched takes memory.
@@ -675,6 +684,8 @@ pub(crate) fn on_report(scope: &mut v8::PinScope, id: u32, report: Report) {
             }
         }
         Report::Socket(order) => sockets::on_order(shared, id, order),
+        // None of them belongs to a page.
+        Report::Service(_) => {}
         Report::Untrusted(sink, text) => shared.host.borrow_mut().worker_types_violated(id, &sink, &text),
         Report::Policy(name, again) => {
             let allowed = shared.host.borrow_mut().worker_allows_policy(id, &name, again);
@@ -958,6 +969,8 @@ pub(crate) struct Inside {
     page: Arc<Mailbox>,
     pub name: String,
     pub module: bool,
+    /// It is a service worker.
+    pub service: bool,
     /// Set by `close()`.
     pub closing: Cell<bool>,
     /// Its end of the implicit port.
@@ -1143,6 +1156,13 @@ impl JsHost for WorkerHost {
     fn broadcast_group(&mut self) -> Option<BroadcastGroup> {
         self.group.clone()
     }
+    fn service(&mut self, note: service::ServiceNote) -> Result<String, String> {
+        if !self.inside.service {
+            return Err("this is no service worker".to_owned());
+        }
+        self.inside.report(Report::Service(note));
+        Ok(String::new())
+    }
     fn now(&mut self) -> f64 {
         self.now + self.at.elapsed().as_secs_f64() * 1e3
     }
@@ -1172,6 +1192,7 @@ fn live(luggage: Luggage) -> Result<(), JsError> {
         page: luggage.page,
         name: luggage.name,
         module: luggage.module,
+        service: luggage.service,
         closing: Cell::new(false),
         port: RefCell::new(Some(luggage.port)),
         port_id: Cell::new(0),
@@ -1220,10 +1241,12 @@ fn live(luggage: Luggage) -> Result<(), JsError> {
     if inside.module {
         module = Some(js.add_module_script(root, &url, Some(&source)));
     } else {
-        if let Err(error) = js.run_script(root, &source, &url) {
-            js.report_uncaught(&error);
+        let ran = js.run_script(root, &source, &url);
+        if let Err(error) = &ran {
+            js.report_uncaught(error);
         }
         js.start_port(inside.port_id.get());
+        service::ran(&mut js, &inside, ran.is_ok());
     }
     drop(source);
 
@@ -1240,10 +1263,12 @@ fn live(luggage: Luggage) -> Result<(), JsError> {
             inside.report(Report::Need { kind, url });
         }
         if let Some(script) = module.take_if(|script| js.is_module_ready(script)) {
-            if let Err(error) = js.run_module(&script) {
-                js.report_uncaught(&error);
+            let ran = js.run_module(&script);
+            if let Err(error) = &ran {
+                js.report_uncaught(error);
             }
             js.start_port(inside.port_id.get());
+            service::ran(&mut js, &inside, ran.is_ok());
             continue;
         }
         let (activity, pressure) = mail.take_notes();
@@ -1386,5 +1411,6 @@ pub(crate) fn on_order(scope: &mut v8::PinScope, order: Order) {
         Order::Socket(id, event, ticket) => {
             sockets::accept(ffi::shared(scope), id, event, ticket);
         }
+        Order::Service(note) => service::deliver(scope, note),
     }
 }

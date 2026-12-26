@@ -839,7 +839,7 @@ const RARE: &[(u32, &str)] = &[
     (
         6,
         "closePort startPort ports posted post broadcast join leave worker terminate import \
-         isModule send close shareBlob chosenFiles filesSet readFile writeClipboard",
+         isModule send close shareBlob chosenFiles filesSet readFile writeClipboard service",
     ),
     (
         7,
@@ -945,6 +945,7 @@ fn all_natives(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     crate::writing::natives_into(s, natives);
     crate::events::natives_into(s, natives);
     crate::media::natives_into(s, natives);
+    workers::service::natives_into(s, natives);
 }
 
 /// Functions only the prelude sees.
@@ -3756,7 +3757,8 @@ fn environment(scope: Scope, _args: Args, mut rv: Ret) {
     let origin = ffi::shared(scope).origin();
     let feeds = crate::media::feeds(ffi::shared(scope));
     let state = ffi::shared(scope).state.borrow();
-    let values: [v8::Local<v8::Value>; 10] = [
+    let services = workers::service::kind(ffi::shared(scope));
+    let values: [v8::Local<v8::Value>; 11] = [
         js_str(scope, &state.user_agent).into(),
         js_str(scope, &state.language).into(),
         js_str(scope, &state.url).into(),
@@ -3771,6 +3773,8 @@ fn environment(scope: Scope, _args: Args, mut rv: Ret) {
         js_str(scope, origin.text()).into(),
         // Whether there is a `MediaSource`.
         v8::Boolean::new(scope, feeds).into(),
+        // What it has to do with service workers.
+        v8::Integer::new(scope, services).into(),
     ];
     rv.set(v8::Array::new_with_elements(scope, &values).into());
 }

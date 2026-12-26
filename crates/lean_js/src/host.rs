@@ -800,6 +800,26 @@ pub trait JsHost {
         JsValue::Undefined
     }
 
+    /// Whether script of the document finds `navigator.serviceWorker`. Asked
+    /// when the document starts. A host that says so has to answer
+    /// [`service`](JsHost::service); the default does not.
+    fn offers_services(&mut self) -> bool {
+        false
+    }
+
+    /// Script wants something that has to do with service workers, see
+    /// [`ServiceNote`](crate::ServiceNote). Script gets the text, or the reason
+    /// as an exception. Other answers come with
+    /// [`JsRuntime::service_note`](crate::JsRuntime::service_note).
+    ///
+    /// # Errors
+    ///
+    /// If that is not possible.
+    fn service(&mut self, note: crate::ServiceNote) -> Result<String, String> {
+        let _ = note;
+        Err("there are no service workers here".to_owned())
+    }
+
     /// The files in an `<input type=file>` that the user has chosen there.
     /// Empty if there are none, also after the user has taken them back or has
     /// reset the form. `None` if the host does not know better than script:
