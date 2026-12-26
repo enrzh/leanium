@@ -14,6 +14,7 @@ use lean_paint::{
 use lean_shell::session::{Found, FullscreenName};
 
 use crate::browser::Answer;
+use crate::colors::{self, Colors, NOTICE, ON_NOTICE, PANEL};
 use crate::downloads::{Act, Row};
 use crate::tiles::{new_id, to_argb, Image};
 use crate::urlbar::LineEdit;
@@ -35,18 +36,6 @@ const NEW_TAB: f32 = 34.0;
 pub(crate) const BUTTON: f32 = 32.0;
 pub(crate) const URL_X: f32 = 8.0 + 3.0 * BUTTON + 8.0;
 
-const STRIP: Color = Color::rgb(222, 225, 230);
-pub(crate) const SURFACE: Color = Color::rgb(255, 255, 255);
-pub(crate) const FIELD: Color = Color::rgb(241, 243, 244);
-pub(crate) const INK: Color = Color::rgb(32, 33, 36);
-pub(crate) const FAINT: Color = Color::rgb(150, 153, 158);
-pub(crate) const ACCENT: Color = Color::rgb(26, 115, 232);
-const HOVER: Color = Color::rgba(0, 0, 0, 20);
-/// Behind the tabs of a private window, and what is written there.
-const PRIVATE: Color = Color::rgb(62, 43, 92);
-const ON_PRIVATE: Color = Color::rgb(255, 255, 255);
-/// The same where the pointer is.
-const PRIVATE_HOVER: Color = Color::rgba(255, 255, 255, 40);
 /// Says so in words, at the end of the address.
 const PRIVATELY: &str = "Private";
 
@@ -391,6 +380,8 @@ pub(crate) fn list_part(rows: &[Row], x: f32, y: f32) -> Option<ListPart> {
 
 /// Draws the toolbar and keeps its pixels.
 pub struct Toolbar {
+    /// The colours of all that is drawn here.
+    pub(crate) colors: &'static Colors,
     fonts: FontContext,
     images: ImageStore,
     /// The tab pictures that are in the store.
@@ -414,6 +405,7 @@ impl Toolbar {
     /// Nothing is drawn yet.
     pub fn new() -> Self {
         Toolbar {
+            colors: colors::of(false),
             fonts: FontContext::new(),
             images: ImageStore::new(1 << 20),
             icons: Vec::new(),
@@ -527,19 +519,20 @@ impl Toolbar {
 
     /// Draws everything for a window `width` device pixels wide.
     pub fn draw(&mut self, s: &State, width: u32, scale: f32) {
+        let c = self.colors;
         self.keep_icons(s.icons);
         let w = width as f32 / scale;
         let mut l = DisplayList::new();
         if let Some(name) = s.full {
-            l.fill_rect(Rect::new(0.0, 0.0, w, HEIGHT), INK);
+            l.fill_rect(Rect::new(0.0, 0.0, w, HEIGHT), NOTICE);
             let name = self.who(name, w - 32.0);
-            self.centered(&mut l, &name, TEXT, Rect::new(0.0, 12.0, w, 22.0), SURFACE);
-            self.centered(&mut l, ESCAPE, TEXT, Rect::new(0.0, 38.0, w, 22.0), SURFACE);
+            self.centered(&mut l, &name, TEXT, Rect::new(0.0, 12.0, w, 22.0), ON_NOTICE);
+            self.centered(&mut l, ESCAPE, TEXT, Rect::new(0.0, 38.0, w, 22.0), ON_NOTICE);
             return self.keep(&l, width, scale);
         }
-        let (strip, ink, hover) = if s.private { (PRIVATE, ON_PRIVATE, PRIVATE_HOVER) } else { (STRIP, INK, HOVER) };
+        let (strip, ink, hover) = if s.private { (c.private, c.on_private, c.private_hover) } else { (c.strip, c.ink, c.hover) };
         l.fill_rect(Rect::new(0.0, 0.0, w, TABS), strip);
-        l.fill_rect(Rect::new(0.0, TABS, w, TOOLBAR), SURFACE);
+        l.fill_rect(Rect::new(0.0, TABS, w, TOOLBAR), c.surface);
 
         let left = s.ends.left;
         let tw = s.ends.tab_width(w, s.tabs.len());
@@ -552,11 +545,11 @@ impl Toolbar {
                 ..CornerRadii::uniform(8.0f32.min(tw / 2.0))
             };
             if i == s.active {
-                l.fill_rounded_rect(r, radii, SURFACE);
+                l.fill_rounded_rect(r, radii, c.surface);
             } else if over {
                 l.fill_rounded_rect(r, radii, hover);
             }
-            let ink = if i == s.active { INK } else { ink };
+            let ink = if i == s.active { c.ink } else { ink };
             let close = tw >= 60.0;
             let room = tw - if close { 36.0 } else { 14.0 };
             l.push_clip_rect(Rect::new(r.x + 10.0, r.y, room.max(0.0), r.height));
@@ -570,11 +563,11 @@ impl Toolbar {
             self.text(&mut l, title, 12.0, left, r.y + r.height / 2.0, ink);
             l.pop_clip();
             if close {
-                let c = Rect::new(r.x + tw - 24.0, r.y + 6.0, 18.0, 18.0);
+                let cross = Rect::new(r.x + tw - 24.0, r.y + 6.0, 18.0, 18.0);
                 if s.hover == Some(Zone::CloseTab(i)) {
-                    l.fill_rounded_rect(c, CornerRadii::uniform(9.0), if i == s.active { HOVER } else { hover });
+                    l.fill_rounded_rect(cross, CornerRadii::uniform(9.0), if i == s.active { c.hover } else { hover });
                 }
-                self.centered(&mut l, "×", 15.0, c, ink);
+                self.centered(&mut l, "×", 15.0, cross, ink);
             }
         }
         let plus = Rect::new(left + s.tabs.len() as f32 * tw + 3.0, 5.0, 26.0, 26.0);
@@ -591,9 +584,9 @@ impl Toolbar {
         for (i, (icon, on, zone)) in buttons.into_iter().enumerate() {
             let r = Rect::new(8.0 + i as f32 * BUTTON + 1.0, TABS + 5.0, 30.0, 30.0);
             if on && s.hover == Some(zone) {
-                l.fill_rounded_rect(r, CornerRadii::uniform(15.0), HOVER);
+                l.fill_rounded_rect(r, CornerRadii::uniform(15.0), c.hover);
             }
-            self.centered(&mut l, icon, 18.0, r, if on { INK } else { FAINT });
+            self.centered(&mut l, icon, 18.0, r, if on { c.ink } else { c.faint });
         }
 
         let mut end = w - 8.0;
@@ -601,59 +594,59 @@ impl Toolbar {
             end -= BUTTON;
             let r = Rect::new(end + 5.0, TABS + 5.0, 30.0, 30.0);
             if s.hover == Some(Zone::Downloads) {
-                l.fill_rounded_rect(r, CornerRadii::uniform(15.0), HOVER);
+                l.fill_rounded_rect(r, CornerRadii::uniform(15.0), c.hover);
             }
-            self.centered(&mut l, "↓", 18.0, r, INK);
+            self.centered(&mut l, "↓", 18.0, r, c.ink);
         }
         let field = Rect::new(URL_X, TABS + 5.0, (end - URL_X).max(0.0), 30.0);
         if let Some(asks) = s.asks {
             // Where the user is stays in sight, whatever the question is about.
             let from = question_x(end + 8.0).min(field.right());
             let place = Rect::new(field.x, field.y, (from - 6.0 - field.x).max(0.0), field.height);
-            l.fill_rounded_rect(place, CornerRadii::uniform(15.0), FIELD);
+            l.fill_rounded_rect(place, CornerRadii::uniform(15.0), c.field);
             let shown = self.end_of(site_of(s.edit.text()), (place.width - 28.0).max(0.0));
-            self.text(&mut l, &shown, TEXT, place.x + 14.0, place.y + 15.0, INK);
+            self.text(&mut l, &shown, TEXT, place.x + 14.0, place.y + 15.0, c.ink);
             let rest = Rect::new(from, field.y, field.right() - from, field.height);
             match asks {
                 Asks::Password(asks) => self.question(&mut l, asks, rest),
                 Asks::Permission(wish) => self.wish(&mut l, wish, rest),
             }
-            l.fill_rect(Rect::new(0.0, HEIGHT - 1.0, w, 1.0), STRIP);
+            l.fill_rect(Rect::new(0.0, HEIGHT - 1.0, w, 1.0), c.strip);
             return self.keep(&l, width, scale);
         }
         let (edit, focused) = s.find.map_or((s.edit, s.focused), |f| (f.edit, f.focused));
         if focused {
-            l.fill_rounded_rect(field, CornerRadii::uniform(15.0), ACCENT);
+            l.fill_rounded_rect(field, CornerRadii::uniform(15.0), c.accent);
             let inner = Rect::new(
                 field.x + 2.0,
                 field.y + 2.0,
                 (field.width - 4.0).max(0.0),
                 26.0,
             );
-            l.fill_rounded_rect(inner, CornerRadii::uniform(13.0), SURFACE);
+            l.fill_rounded_rect(inner, CornerRadii::uniform(13.0), c.surface);
         } else {
-            l.fill_rounded_rect(field, CornerRadii::uniform(15.0), FIELD);
+            l.fill_rounded_rect(field, CornerRadii::uniform(15.0), c.field);
         }
         let text = edit.text();
         let mut room = (field.width - 28.0).max(0.0);
         if let Some(f) = &s.find {
             let end = Rect::new(field.right() - 28.0, field.y, 28.0, field.height);
-            self.centered(&mut l, "×", 15.0, end, INK);
+            self.centered(&mut l, "×", 15.0, end, c.ink);
             let says = standing(f);
             let wide = self.width_of(&says);
-            self.text(&mut l, &says, TEXT, end.x - wide - 4.0, field.y + 15.0, FAINT);
+            self.text(&mut l, &says, TEXT, end.x - wide - 4.0, field.y + 15.0, c.faint);
             room = (room - wide - 28.0).max(0.0);
         } else {
-            let zoom = s.zoom.map(|percent| (format!("{percent} %"), ACCENT));
+            let zoom = s.zoom.map(|percent| (format!("{percent} %"), c.link));
             // The count stands at the end, where `on_refusals` looks for it.
             let refused = s.refused.filter(|_| zoom.is_none() && !focused && field.width > 2.0 * REFUSALS);
             if let Some((count, is_off)) = refused {
                 let says = if is_off { "Blocker off".to_owned() } else { format!("{count} blocked") };
                 let wide = self.width_of(&says);
-                self.text(&mut l, &says, TEXT, field.right() - wide - 14.0, field.y + 15.0, FAINT);
+                self.text(&mut l, &says, TEXT, field.right() - wide - 14.0, field.y + 15.0, c.faint);
                 room = (room - REFUSALS).max(0.0);
             }
-            for (says, color) in s.private.then(|| (PRIVATELY.to_owned(), PRIVATE)).into_iter().chain(zoom) {
+            for (says, color) in s.private.then(|| (PRIVATELY.to_owned(), c.private_word)).into_iter().chain(zoom) {
                 let wide = self.width_of(&says);
                 self.text(&mut l, &says, TEXT, field.x + 14.0 + room - wide, field.y + 15.0, color);
                 room = (room - wide - 14.0).max(0.0);
@@ -675,7 +668,7 @@ impl Toolbar {
             );
             l.fill_rect(
                 Rect::new(x + from, field.y + 6.0, to - from, 18.0),
-                Color::rgb(180, 213, 254),
+                c.selected,
             );
         }
         if text.is_empty() {
@@ -685,54 +678,56 @@ impl Toolbar {
                 TEXT,
                 x,
                 field.y + 15.0,
-                FAINT,
+                c.faint,
             );
         } else {
-            self.text(&mut l, text, TEXT, x, field.y + 15.0, INK);
+            self.text(&mut l, text, TEXT, x, field.y + 15.0, c.ink);
         }
         if focused {
-            l.fill_rect(Rect::new(x + caret, field.y + 6.0, 1.0, 18.0), INK);
+            l.fill_rect(Rect::new(x + caret, field.y + 6.0, 1.0, 18.0), c.ink);
         }
         l.pop_clip();
-        l.fill_rect(Rect::new(0.0, HEIGHT - 1.0, w, 1.0), STRIP);
+        l.fill_rect(Rect::new(0.0, HEIGHT - 1.0, w, 1.0), c.strip);
         self.keep(&l, width, scale);
     }
 
     /// The question of a page. Neither answer stands out.
     fn wish(&self, l: &mut DisplayList, wish: &WishState, field: Rect) {
-        l.fill_rounded_rect(field, CornerRadii::uniform(15.0), ACCENT);
+        let c = self.colors;
+        l.fill_rounded_rect(field, CornerRadii::uniform(15.0), c.accent);
         let inner = Rect::new(field.x + 2.0, field.y + 2.0, (field.width - 4.0).max(0.0), 26.0);
-        l.fill_rounded_rect(inner, CornerRadii::uniform(13.0), SURFACE);
+        l.fill_rounded_rect(inner, CornerRadii::uniform(13.0), c.surface);
         let answers = wish_answers(field.right() + 8.0);
         let room = (answers[0].2 - 8.0 - field.x - 14.0).max(0.0);
         // Without its end an origin says nothing, and neither does half a question.
         let wants = if room < self.width_of(&wish.wants) + LEAST_SITE { &wish.short } else { &wish.wants };
         let origin = self.end_of(&wish.origin, room - self.width_of(wants));
         l.push_clip_rect(Rect::new(field.x + 13.0, field.y, room, field.height));
-        self.text(l, &format!("{origin}{wants}"), TEXT, field.x + 14.0, field.y + 15.0, INK);
+        self.text(l, &format!("{origin}{wants}"), TEXT, field.x + 14.0, field.y + 15.0, c.ink);
         l.pop_clip();
         for (_, label, from, to) in answers {
             let r = Rect::new(from, field.y + 4.0, to - from, 22.0);
-            l.fill_rounded_rect(r, CornerRadii::uniform(11.0), FIELD);
-            self.centered(l, label, 12.0, r, INK);
+            l.fill_rounded_rect(r, CornerRadii::uniform(11.0), c.field);
+            self.centered(l, label, 12.0, r, c.ink);
         }
     }
 
     /// Whether to save a password.
     fn question(&self, l: &mut DisplayList, asks: &AskState, field: Rect) {
-        l.fill_rounded_rect(field, CornerRadii::uniform(15.0), ACCENT);
+        let c = self.colors;
+        l.fill_rounded_rect(field, CornerRadii::uniform(15.0), c.accent);
         let inner = Rect::new(field.x + 1.0, field.y + 1.0, (field.width - 2.0).max(0.0), 28.0);
-        l.fill_rounded_rect(inner, CornerRadii::uniform(14.0), SURFACE);
+        l.fill_rounded_rect(inner, CornerRadii::uniform(14.0), c.surface);
         let buttons = answers(field.right() + 8.0, asks.update);
         let (x, room) = (field.x + 14.0, buttons[0].2 - 8.0 - field.x - 14.0);
         let says = self.asks_for(asks, room);
         l.push_clip_rect(Rect::new(x, field.y, room.max(0.0), field.height));
-        self.text(l, &says, TEXT, x, field.y + 15.0, INK);
+        self.text(l, &says, TEXT, x, field.y + 15.0, c.ink);
         l.pop_clip();
         for (i, (_, label, from, to)) in buttons.into_iter().enumerate() {
             let r = Rect::new(from, field.y + 4.0, to - from, 22.0);
-            l.fill_rounded_rect(r, CornerRadii::uniform(11.0), if i == 0 { ACCENT } else { FIELD });
-            self.centered(l, label, 12.0, r, if i == 0 { SURFACE } else { INK });
+            l.fill_rounded_rect(r, CornerRadii::uniform(11.0), if i == 0 { c.accent } else { c.field });
+            self.centered(l, label, 12.0, r, if i == 0 { c.on_accent } else { c.ink });
         }
     }
 
@@ -784,7 +779,7 @@ impl Toolbar {
 
     fn keep(&mut self, l: &DisplayList, width: u32, scale: f32) {
         let height = (HEIGHT * scale).round() as u32;
-        if let Ok(p) = render(l, &self.images, &self.fonts, width, height, scale, SURFACE) {
+        if let Ok(p) = render(l, &self.images, &self.fonts, width, height, scale, self.colors.surface) {
             self.pixels = to_argb(p.data());
             self.size = (width, height);
             self.id = new_id();
@@ -817,17 +812,18 @@ impl Toolbar {
         scale: f32,
     ) -> (PageVec<u32>, (u32, u32)) {
         let height = rows as f32 * ROW;
+        let c = self.colors;
         let mut l = DisplayList::new();
-        l.fill_rect(Rect::new(0.0, 0.0, width, height), Color::rgb(118, 118, 118));
-        l.fill_rect(Rect::new(1.0, 1.0, width - 2.0, height - 2.0), SURFACE);
+        l.fill_rect(Rect::new(0.0, 0.0, width, height), c.edge);
+        l.fill_rect(Rect::new(1.0, 1.0, width - 2.0, height - 2.0), c.surface);
         l.push_clip_rect(Rect::new(1.0, 1.0, width - 2.0, height - 2.0));
         for (i, (label, usable)) in options.iter().enumerate().skip(marked.1).take(rows) {
             let y = (i - marked.1) as f32 * ROW;
             let on = i == marked.0 && *usable;
             if on {
-                l.fill_rect(Rect::new(1.0, y, width - 2.0, ROW), ACCENT);
+                l.fill_rect(Rect::new(1.0, y, width - 2.0, ROW), c.accent);
             }
-            let color = if on { SURFACE } else if *usable { INK } else { FAINT };
+            let color = if on { c.on_accent } else if *usable { c.ink } else { c.faint };
             self.text(&mut l, label, TEXT, 7.0, y + ROW / 2.0, color);
         }
         l.pop_clip();
@@ -840,28 +836,29 @@ impl Toolbar {
 
     /// Draws the list of downloads. Returns the pixels and their size.
     pub(crate) fn downloads(&self, rows: &[Row], scale: f32) -> (PageVec<u32>, (u32, u32)) {
+        let c = self.colors;
         let (width, height) = list_size(rows.len());
         let mut l = DisplayList::new();
-        l.fill_rounded_rect(Rect::new(0.0, 0.0, width, height), CornerRadii::uniform(8.0), FAINT);
-        l.fill_rounded_rect(Rect::new(1.0, 1.0, width - 2.0, height - 2.0), CornerRadii::uniform(7.0), SURFACE);
+        l.fill_rounded_rect(Rect::new(0.0, 0.0, width, height), CornerRadii::uniform(8.0), c.edge);
+        l.fill_rounded_rect(Rect::new(1.0, 1.0, width - 2.0, height - 2.0), CornerRadii::uniform(7.0), c.surface);
         for (i, r) in rows.iter().take(LISTED).enumerate() {
             let y = i as f32 * LIST_ROW;
             let room = width - 24.0 - r.acts.len() as f32 * LIST_BUTTON;
             l.push_clip_rect(Rect::new(12.0, y, room, LIST_ROW));
-            self.text(&mut l, &r.name, TEXT, 12.0, y + 15.0, INK);
-            self.text(&mut l, &r.state, 11.0, 12.0, y + 31.0, FAINT);
+            self.text(&mut l, &r.name, TEXT, 12.0, y + 15.0, c.ink);
+            self.text(&mut l, &r.state, 11.0, 12.0, y + 31.0, c.faint);
             l.pop_clip();
             if let Some(part) = r.part {
-                l.fill_rect(Rect::new(12.0, y + 40.0, room, 3.0), FIELD);
-                l.fill_rect(Rect::new(12.0, y + 40.0, room * part, 3.0), ACCENT);
+                l.fill_rect(Rect::new(12.0, y + 40.0, room, 3.0), c.field);
+                l.fill_rect(Rect::new(12.0, y + 40.0, room * part, 3.0), c.accent);
             }
             for (k, act) in r.acts.iter().enumerate() {
                 let b = act_rect(i, k, r.acts.len());
-                l.fill_rounded_rect(b, CornerRadii::uniform(13.0), FIELD);
-                self.centered(&mut l, act.label(), 12.0, b, INK);
+                l.fill_rounded_rect(b, CornerRadii::uniform(13.0), c.field);
+                self.centered(&mut l, act.label(), 12.0, b, c.ink);
             }
         }
-        self.text(&mut l, "Open folder", TEXT, 12.0, height - 16.0, ACCENT);
+        self.text(&mut l, "Open folder", TEXT, 12.0, height - 16.0, c.link);
         let (w, h) = ((width * scale).ceil() as u32, (height * scale).ceil() as u32);
         match render(&l, &self.images, &self.fonts, w, h, scale, Color::TRANSPARENT) {
             Ok(p) => (to_argb(p.data()), (w, h)),
@@ -886,7 +883,7 @@ impl Toolbar {
         l.fill_rounded_rect(
             Rect::new(0.0, 0.0, width, height),
             CornerRadii::uniform(6.0),
-            Color::rgba(20, 22, 26, 215),
+            PANEL,
         );
         for (i, line) in lines.iter().enumerate() {
             self.text(
@@ -895,7 +892,7 @@ impl Toolbar {
                 TEXT,
                 10.0,
                 6.0 + 17.0 * i as f32 + 8.5,
-                Color::WHITE,
+                ON_NOTICE,
             );
         }
         let px = |v: f32| (v * scale).ceil().max(1.0) as u32;
@@ -1078,6 +1075,17 @@ mod tests {
         assert!(t.pixels().pixels.contains(&0xff1a_73e8), "outline");
         let at = |x| wish_answer_at(800.0 - BUTTON, x);
         assert_eq!([at(640.0), at(720.0), at(300.0)], [Some(true), Some(false), None]);
+        // The same in the other look, of which nothing is left in the first one.
+        t.colors = colors::of(true);
+        t.draw(&State { focused: false, asks: None, ..state }, 1600, 2.0);
+        let (night, seen) = (colors::of(true), t.pixels().pixels);
+        let has = |pixels: &[u32], c| pixels.contains(&colors::pixel(c));
+        for (what, c) in [("strip", night.strip), ("bar", night.surface), ("field", night.field)] {
+            assert!(has(seen, c), "{what}");
+        }
+        assert!(!has(seen, colors::of(false).strip) && !has(seen, colors::of(false).field));
+        let (list, _) = t.list(&[("One".into(), true), ("Two".into(), false)], (0, 0), 2, 100.0, 1.0);
+        assert!(has(&list, night.accent) && has(&list, night.surface) && !has(&list, Color::WHITE));
         assert_eq!(["https://a.test:8/b?c", "https://a.test", "about:newtab", ""].map(site_of), ["https://a.test:8", "https://a.test", "about:newtab", ""]);
     }
 }

@@ -13,7 +13,7 @@ use lean_shell::dialogs::{Answer, DialogKind, Question};
 use super::{type_into, Above, Browser, Tab};
 use crate::input::{Key, Mods};
 use crate::page::{PageHandle, PageId};
-use crate::ui::{self, Toolbar, ACCENT, FAINT, FIELD, INK, SURFACE, TEXT};
+use crate::ui::{self, Toolbar, TEXT};
 use crate::urlbar::LineEdit;
 
 /// Widest dialog.
@@ -289,24 +289,25 @@ impl Browser {
         let a = self.asked()?;
         let p = parts(a, self.size.0 as f32 / self.scale);
         let t = &self.toolbar;
+        let c = t.colors;
         let at = |r: Rect| Rect::new(r.x - p.all.x, r.y - p.all.y, r.width, r.height);
         let (w, h) = (p.all.width, p.all.height);
         let mut l = DisplayList::new();
         let round = |l: &mut DisplayList, r: Rect, radius: f32, color: Color| l.fill_rounded_rect(r, CornerRadii::uniform(radius), color);
-        round(&mut l, Rect::new(0.0, 0.0, w, h), 10.0, FAINT);
-        round(&mut l, Rect::new(1.0, 1.0, w - 2.0, h - 2.0), 9.0, SURFACE);
+        round(&mut l, Rect::new(0.0, 0.0, w, h), 10.0, c.edge);
+        round(&mut l, Rect::new(1.0, 1.0, w - 2.0, h - 2.0), 9.0, c.surface);
         // The end of a long name says whose it is.
         let says = " says";
         let who = t.end_of(&a.question.origin, w - 2.0 * PAD - t.width_of(says));
-        t.text(&mut l, &format!("{who}{says}"), TEXT, PAD, PAD + 8.0, FAINT);
+        t.text(&mut l, &format!("{who}{says}"), TEXT, PAD, PAD + 8.0, c.faint);
         l.push_clip_rect(Rect::new(PAD, PAD + 20.0, w - 2.0 * PAD, h - PAD - 20.0));
         for (i, line) in a.lines.iter().enumerate() {
-            t.text(&mut l, line, TEXT, PAD, PAD + 28.0 + (i as f32 + 0.5) * LINE, INK);
+            t.text(&mut l, line, TEXT, PAD, PAD + 28.0 + (i as f32 + 0.5) * LINE, c.ink);
         }
         l.pop_clip();
         if let Some(r) = p.field.map(at) {
-            round(&mut l, r, 6.0, ACCENT);
-            round(&mut l, Rect::new(r.x + 1.5, r.y + 1.5, r.width - 3.0, r.height - 3.0), 5.0, SURFACE);
+            round(&mut l, r, 6.0, c.accent);
+            round(&mut l, Rect::new(r.x + 1.5, r.y + 1.5, r.width - 3.0, r.height - 3.0), 5.0, c.surface);
             let text = a.edit.text();
             let room = r.width - 16.0;
             let to = |end: usize| t.width_of(text.get(..end).unwrap_or(text));
@@ -317,28 +318,28 @@ impl Browser {
             let selected = a.edit.selection();
             if !selected.is_empty() {
                 let (from, end) = (to(selected.start), to(selected.end));
-                l.fill_rect(Rect::new(x + from, r.y + 6.0, end - from, 18.0), Color::rgb(180, 213, 254));
+                l.fill_rect(Rect::new(x + from, r.y + 6.0, end - from, 18.0), c.selected);
             }
-            t.text(&mut l, text, TEXT, x, r.y + r.height / 2.0, INK);
-            l.fill_rect(Rect::new(x + caret, r.y + 7.0, 1.0, 16.0), INK);
+            t.text(&mut l, text, TEXT, x, r.y + r.height / 2.0, c.ink);
+            l.fill_rect(Rect::new(x + caret, r.y + 7.0, 1.0, 16.0), c.ink);
             l.pop_clip();
         }
         if let Some(r) = p.stop.map(at) {
             let square = Rect::new(r.x, r.y + 4.0, 14.0, 14.0);
-            round(&mut l, square, 3.0, if a.stop { ACCENT } else { FAINT });
+            round(&mut l, square, 3.0, if a.stop { c.accent } else { c.edge });
             if a.stop {
-                t.centered(&mut l, "✓", 12.0, square, SURFACE);
+                t.centered(&mut l, "✓", 12.0, square, c.on_accent);
             } else {
-                round(&mut l, Rect::new(square.x + 1.0, square.y + 1.0, 12.0, 12.0), 2.0, SURFACE);
+                round(&mut l, Rect::new(square.x + 1.0, square.y + 1.0, 12.0, 12.0), 2.0, c.surface);
             }
-            t.text(&mut l, "Stop this page from opening dialogs", TEXT, r.x + 22.0, r.y + 11.0, INK);
+            t.text(&mut l, "Stop this page from opening dialogs", TEXT, r.x + 22.0, r.y + 11.0, c.ink);
         }
         if let Some(r) = p.cancel.map(at) {
-            round(&mut l, r, 15.0, FIELD);
-            t.centered(&mut l, "Cancel", TEXT, r, INK);
+            round(&mut l, r, 15.0, c.field);
+            t.centered(&mut l, "Cancel", TEXT, r, c.ink);
         }
-        round(&mut l, at(p.ok), 15.0, ACCENT);
-        t.centered(&mut l, "OK", TEXT, at(p.ok), SURFACE);
+        round(&mut l, at(p.ok), 15.0, c.accent);
+        t.centered(&mut l, "OK", TEXT, at(p.ok), c.on_accent);
         let (pixels, size) = t.picture(&l, w, h, self.scale);
         let px = |v: f32| (v * self.scale).round() as i32;
         Some(Above::new((px(p.all.x), px(p.all.y)), pixels, size.0))

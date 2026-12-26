@@ -1161,7 +1161,8 @@ impl ApplicationHandler<Wake> for App {
             _ if self.runner.is_some() => {}
             // A scripted window may well be behind others.
             WindowEvent::Occluded(on) => b.set_covered(on),
-            WindowEvent::ThemeChanged(theme) => b.set_dark_mode(theme == Theme::Dark),
+            // Of the system, so it is the same for all of them.
+            WindowEvent::ThemeChanged(theme) => self.windows.iter_mut().for_each(|o| o.browser.set_dark_mode(theme == Theme::Dark)),
             WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
                 // Shortcuts go by the key; text goes by what it produces.
                 let typed = event

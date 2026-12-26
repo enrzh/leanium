@@ -32,6 +32,7 @@ mod bookmarks;
 pub mod browser;
 pub mod brush;
 mod clipboard;
+mod colors;
 pub mod downloads;
 pub mod far_page;
 pub mod favors;

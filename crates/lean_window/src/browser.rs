@@ -23,6 +23,7 @@ use lean_shell::{parse_input_url, TabStorage, Viewport};
 use lean_sys::{OsPressure, OsPressureConfig, PressureLevel, PressureWatch};
 
 use crate::clipboard;
+use crate::colors;
 use crate::downloads::Downloads;
 use crate::history::{Entry, History};
 use crate::hosts;
@@ -1136,6 +1137,7 @@ impl Browser {
             settles: Vec::new(),
             stats: FrameStats::default(),
         };
+        b.toolbar.colors = colors::of(b.dark);
         b.set_size(size, scale);
         b.furnish(what, Instant::now());
         b
@@ -1259,12 +1261,16 @@ impl Browser {
         }
     }
 
-    /// Whether the system is in dark mode, which all pages are told.
+    /// Whether the system is in dark mode. The window follows with the next frame, and all
+    /// pages are told, which stay as they are otherwise.
     pub fn set_dark_mode(&mut self, on: bool) {
         self.shared.dark.store(on, Ordering::Release);
         if std::mem::replace(&mut self.dark, on) == on {
             return;
         }
+        self.toolbar.colors = colors::of(on);
+        self.panel = None;
+        (self.dirty, self.toolbar_dirty) = (true, true);
         for t in &self.tabs {
             let pages = t.shown.iter().map(|s| &s.page).chain(t.loading.iter().map(|l| &l.page));
             for p in pages {
@@ -4188,15 +4194,16 @@ impl Browser {
     fn paint(&mut self, f: &mut Frame, seen: Option<&Seen>, above: &[Above], now: Instant) -> Gaps {
         let area = self.page_area();
         let bounds = f.bounds();
+        let blank = colors::pixel(self.toolbar.colors.blank);
         let mut gaps = Gaps::default();
         // The user may have pulled the page away.
         let at = self.pulled_area();
-        let covered = self.draw_below(f, self.shown().map_or(0xffff_ffff, |s| s.info.background));
+        let covered = self.draw_below(f, self.shown().map_or(blank, |s| s.info.background));
         match self.tabs.get(self.active) {
             _ if covered => gaps.missing = 1,
             Some(t) if self.showing == Showing::Picture => {
                 if !t.picture.as_ref().is_some_and(|p| p.draw(f, at)) {
-                    f.fill(at, bounds, 0xffff_ffff);
+                    f.fill(at, bounds, blank);
                 }
                 gaps.missing = 1;
             }
@@ -4209,11 +4216,11 @@ impl Browser {
                 let caret = self.blink.shows(&s.live.overlay, now);
                 // Where the page would be if all of its window were seen.
                 let (window, scroll, scale) = (place.window(), place.scroll(), place.density(zoom::density(s)));
-                overlay_rects(window, scroll, &s.live.overlay, scale, caret, |r, c| f.blend_rect(r, at, c));
+                overlay_rects(window, scroll, &s.live.overlay, scale, caret, ring_on(s), |r, c| f.blend_rect(r, at, c));
                 spelling::lines(&self.spelling, s, window, scroll, scale, |r, c| f.blend_rect(r, at, c));
                 self.bars_at = draw_bars(&mut self.bars, s, now, window, scroll, scale, |r, c| f.blend_rect(r, at, c));
             }
-            _ => f.fill(at, bounds, 0xffff_ffff),
+            _ => f.fill(at, bounds, blank),
         }
         self.draw_beside(f);
         for a in above {
@@ -4231,7 +4238,7 @@ impl Browser {
             };
             let height = (2.0 * self.scale).round() as i32;
             let bar = PxRect::new(0, area.y - height, (self.size.0 as f32 * part) as i32, height);
-            f.fill(bar, bounds, 0xff1a_73e8);
+            f.fill(bar, bounds, colors::pixel(self.toolbar.colors.accent));
         }
         if let Some(p) = self.panel.as_ref().filter(|_| self.panel_on) {
             p.picture.draw(f, area);
@@ -4303,7 +4310,7 @@ impl Browser {
             }
         }
         let caret = self.blink.shows(&s.live.overlay, now);
-        overlay_rects(area, (view.x, view.y), &s.live.overlay, scale, caret, |r, color| gpu.rect(r, color));
+        overlay_rects(area, (view.x, view.y), &s.live.overlay, scale, caret, ring_on(s), |r, color| gpu.rect(r, color));
         spelling::lines(&self.spelling, s, area, (view.x, view.y), scale, |r, color| gpu.rect(r, color));
         let mut bars = std::mem::take(&mut self.bars);
         let next = draw_bars(&mut bars, s, now, area, (view.x, view.y), scale, |r, color| gpu.rect(r, color));
@@ -4497,7 +4504,7 @@ fn type_into(edit: &mut LineEdit, key: &Key, mods: Mods) {
 
 /// The rectangles of an overlay in premultiplied colours, with the caret if that is seen just
 /// now.
-fn overlay_rects(area: PxRect, scroll: (i32, i32), o: &Overlay, scale: f32, caret: bool, mut rect: impl FnMut(PxRect, u32)) {
+fn overlay_rects(area: PxRect, scroll: (i32, i32), o: &Overlay, scale: f32, caret: bool, ring: u32, mut rect: impl FnMut(PxRect, u32)) {
     let (dx, dy) = if o.fixed { (0, 0) } else { scroll };
     let px = |r: &Rect| {
         let edge = |v: f32| (v * scale).clamp(-1e8, 1e8).round() as i32;
@@ -4534,9 +4541,15 @@ fn overlay_rects(area: PxRect, scroll: (i32, i32), o: &Overlay, scale: f32, care
             PxRect::new(r.x - t, r.y, t, h - 2 * t),
             PxRect::new(r.x + r.w, r.y, t, h - 2 * t),
         ] {
-            rect(side, 0xff1a_73e8);
+            rect(side, ring);
         }
     }
+}
+
+/// The colour of the ring around what has the keyboard in a page. It goes by the page, which may
+/// be light in a dark system.
+fn ring_on(s: &Shown) -> u32 {
+    colors::pixel(colors::of(colors::is_dark(s.info.background)).accent)
 }
 
 /// The rectangles of a scrollbar in premultiplied colours: rows at the round
@@ -4547,7 +4560,7 @@ fn bar_rects(bar: &Bar, now: Instant, origin: (i32, i32), scale: f32, mut rect: 
     let px = |v: f32| (v * scale).clamp(-1e8, 1e8).round() as i32;
     let (left, top) = (px(bar.clip.x), px(bar.clip.y));
     let (right, bottom) = (px(bar.clip.right()), px(bar.clip.bottom()));
-    let ink = if bar.shape.dark { 0xd0 } else { 0x30 } as f32;
+    let ink = f32::from(colors::of(bar.shape.dark).bar);
     let mut pill = |r: &Rect, alpha: f32| {
         let (x0, y0, x1, y1) = (px(r.x), px(r.y), px(r.right()), px(r.bottom()));
         let mut fill = |x0: i32, y0: i32, x1: i32, y1: i32, part: f32| {
@@ -4618,13 +4631,12 @@ fn own_bars(s: &Shown) -> Option<Scrolled> {
 /// What the scrollbars of the page need to know, relative to its area.
 fn scrolled(s: &Shown) -> Scrolled {
     let (v, (x, y)) = (s.info.viewport, s.scroll.limits());
-    let [_, r, g, b] = s.info.background.to_be_bytes().map(u32::from);
     Scrolled {
         area: Rect::new(0.0, 0.0, v.width, v.height),
         content: (v.width + x, v.height + y),
         offset: s.scroll.offset(),
         ways: (x > 0.5, y > 0.5),
-        dark: r * 3 + g * 6 + b < 1000,
+        dark: colors::is_dark(s.info.background),
     }
 }
 

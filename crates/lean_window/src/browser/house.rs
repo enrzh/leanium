@@ -15,7 +15,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -267,7 +267,7 @@ impl House {
             threads: Threads::default(),
             session,
             reduces_motion: AtomicBool::new(false),
-            dark: AtomicBool::new(false),
+            dark: AtomicBool::new(home.as_ref().is_some_and(|h| h.shared.dark.load(Ordering::Acquire))),
             notifies: options.notifier.is_some(),
             page_processes: options.page_processes,
             page_program,

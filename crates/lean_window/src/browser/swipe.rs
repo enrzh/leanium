@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use lean_mem::PageVec;
 
 use super::{lens, view_of, Browser, Seen, Tab};
+use crate::colors;
 use crate::lifecycle::Picture;
 use crate::pull::{Lock, Stretch, Way};
 use crate::scroll::Phase;
@@ -31,8 +32,6 @@ const SIGHTS: usize = 4;
 const SIGHTS_BYTES: usize = 4 << 20;
 /// Documents that change their address at every turn are not pictured each time.
 const SIGHT_AGAIN: Duration = Duration::from_secs(1);
-/// What is seen where there is no page.
-const NOWHERE: u32 = 0xffe8_e8e8;
 /// The edge of the upper page.
 const EDGE: u32 = 0x3000_0000;
 
@@ -72,10 +71,10 @@ impl Sheet {
 }
 
 /// Draws the page that is not there, or nothing.
-fn draw_sheet(sheet: Option<&Sheet>, f: &mut Frame, area: PxRect) {
+fn draw_sheet(sheet: Option<&Sheet>, f: &mut Frame, area: PxRect, unknown: u32) {
     match sheet.filter(|s| s.size == (area.w, area.h)) {
         Some(s) => f.copy(area.x, area.y, Image { pixels: &s.pixels, width: area.w as u32, id: s.id }, area),
-        None => f.fill(area, area, NOWHERE),
+        None => f.fill(area, area, unknown),
     }
 }
 
@@ -388,13 +387,14 @@ impl Browser {
 
     /// Draws what is seen where the page is not. Returns whether that is all.
     pub(super) fn draw_below(&self, f: &mut Frame, background: u32) -> bool {
+        let unknown = colors::pixel(self.toolbar.colors.unknown);
         let area = self.page_area();
         if let Some(c) = &self.pulls.cover {
-            draw_sheet(c.sheet.as_ref(), f, area);
+            draw_sheet(c.sheet.as_ref(), f, area, unknown);
             return true;
         }
         match &self.pulls.swipe {
-            Some(s) if s.way < 0 => draw_sheet(s.sheet.as_ref(), f, area),
+            Some(s) if s.way < 0 => draw_sheet(s.sheet.as_ref(), f, area, unknown),
             Some(_) => {}
             None if self.pulled() != (0, 0) => f.fill(area, area, background),
             None => {}
@@ -405,10 +405,11 @@ impl Browser {
     /// Draws what is seen over the page.
     pub(super) fn draw_beside(&self, f: &mut Frame) {
         let Some(s) = &self.pulls.swipe else { return };
+        let unknown = colors::pixel(self.toolbar.colors.unknown);
         let area = self.page_area();
         let x = if s.way < 0 { self.pulled_area().x } else { area.x + area.w - (s.part * area.w as f32).round() as i32 };
         if s.way > 0 {
-            draw_sheet(s.sheet.as_ref(), f, PxRect::new(x, area.y, area.w, area.h));
+            draw_sheet(s.sheet.as_ref(), f, PxRect::new(x, area.y, area.w, area.h), unknown);
         }
         let wide = self.scale.ceil().max(1.0) as i32;
         f.blend_rect(PxRect::new(x - wide, area.y, wide, area.h), area, EDGE);

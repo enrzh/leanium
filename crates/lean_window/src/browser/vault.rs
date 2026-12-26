@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use lean_ipc::access::{state, Role};
 use lean_ipc::fresh::FieldRules;
 use lean_ipc::secret::{Secret, Zeroize, Zeroizing, MAX_NAME, MAX_PASSWORD};
-use lean_paint::{Color, CornerRadii, DisplayList, Rect};
+use lean_paint::{CornerRadii, DisplayList, Rect};
 use lean_shell::security::Origin;
 use lean_style::Url;
 
@@ -30,7 +30,7 @@ use crate::passwords::allowed;
 use crate::settings::PASSWORDS;
 use crate::strength::{self, Marks};
 use crate::transfer::{Found, Login};
-use crate::ui::{self, Toolbar, ACCENT, FAINT, FIELD, INK, SURFACE, TEXT};
+use crate::ui::{self, Toolbar, TEXT};
 use crate::urlbar::LineEdit;
 use crate::{clipboard, generator};
 
@@ -51,8 +51,6 @@ pub(super) const NUMBERS: u64 = 0xE100_0000;
 const TOLD: usize = 500;
 /// Most letters that stand for a password in its field.
 const DOTS: usize = 40;
-
-const WARNS: Color = Color::rgb(179, 38, 30);
 
 /// Something in the page that the user can do or write into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -831,8 +829,8 @@ impl Browser {
         let p = self.vault_places(v);
         let (t, mut l) = (&self.toolbar, DisplayList::new());
         let up = |y: f32| y - ui::HEIGHT;
-        l.fill_rect(Rect::new(0.0, 0.0, w, h), SURFACE);
-        t.text(&mut l, "Passwords", 22.0, p.left, 26.0 - v.top, INK);
+        l.fill_rect(Rect::new(0.0, 0.0, w, h), t.colors.surface);
+        t.text(&mut l, "Passwords", 22.0, p.left, 26.0 - v.top, t.colors.ink);
         let empty = {
             let store = self.home_store();
             let s = &store.passwords;
@@ -847,7 +845,7 @@ impl Browser {
             }
         };
         if let Some(text) = empty {
-            t.text(&mut l, text, TEXT, p.left, up(p.rows) + ENTRY / 2.0, FAINT);
+            t.text(&mut l, text, TEXT, p.left, up(p.rows) + ENTRY / 2.0, t.colors.faint);
         }
         let in_sight = |y: f32, height: f32| y + height > 0.0 && y < h;
         let room = (p.width - 4.0 * 62.0 - 8.0).max(40.0);
@@ -856,38 +854,38 @@ impl Browser {
             if !in_sight(y, ENTRY) {
                 continue;
             }
-            l.fill_rect(Rect::new(p.left, y, p.width, 1.0), FIELD);
-            t.text(&mut l, &t.end_of(&r.origin, room), TEXT, p.left, y + 16.0, INK);
+            l.fill_rect(Rect::new(p.left, y, p.width, 1.0), t.colors.field);
+            t.text(&mut l, &t.end_of(&r.origin, room), TEXT, p.left, y + 16.0, t.colors.ink);
             l.push_clip_rect(Rect::new(p.left, y, room, ENTRY));
             match v.bare.as_ref().filter(|b| b.id == r.id) {
                 Some(b) => plain(t, &mut l, &b.password, p.left, y + 34.0),
                 None => {
                     let name = named(&r.name);
-                    t.text(&mut l, &name, TEXT, p.left, y + 34.0, FAINT);
+                    t.text(&mut l, &name, TEXT, p.left, y + 34.0, t.colors.faint);
                     let says = match (r.marks.weak, r.marks.reused) {
                         (true, true) => "Weak, and used more than once",
                         (true, false) => "Weak",
                         (false, true) => "Used more than once",
                         _ => "",
                     };
-                    t.text(&mut l, says, TEXT, p.left + t.width_of(&name) + 12.0, y + 34.0, WARNS);
+                    t.text(&mut l, says, TEXT, p.left + t.width_of(&name) + 12.0, y + 34.0, t.colors.warns);
                 }
             }
             l.pop_clip();
         }
         if !v.never.is_empty() {
-            t.text(&mut l, "Never saved for", TEXT, p.left, up(p.never) + 24.0, INK);
+            t.text(&mut l, "Never saved for", TEXT, p.left, up(p.never) + 24.0, t.colors.ink);
             for (i, site) in v.never.iter().enumerate() {
                 let y = up(p.never) + 40.0 + i as f32 * NEVER;
                 if in_sight(y, NEVER) {
-                    t.text(&mut l, &t.end_of(site, (p.width - 100.0).max(40.0)), TEXT, p.left, y + NEVER / 2.0, INK);
+                    t.text(&mut l, &t.end_of(site, (p.width - 100.0).max(40.0)), TEXT, p.left, y + NEVER / 2.0, t.colors.ink);
                 }
             }
         }
         if let (Some(card), Some(area)) = (&v.card, p.card) {
-            l.fill_rect(Rect::new(0.0, 0.0, w, h), Color::rgba(0, 0, 0, 60));
+            l.fill_rect(Rect::new(0.0, 0.0, w, h), t.colors.veil);
             let r = Rect::new(area.x, up(area.y), area.width, area.height);
-            l.fill_rounded_rect(r, CornerRadii::uniform(10.0), SURFACE);
+            l.fill_rounded_rect(r, CornerRadii::uniform(10.0), t.colors.surface);
             draw_card(t, &mut l, card, r);
         }
         for c in &p.controls {
@@ -983,7 +981,7 @@ fn plain(t: &Toolbar, l: &mut DisplayList, password: &Secret, mut x: f32, middle
     let mut buffer = [0u8; 4];
     for c in password.expose().chars() {
         let c: &str = c.encode_utf8(&mut buffer);
-        t.text(l, c, TEXT, x, middle, INK);
+        t.text(l, c, TEXT, x, middle, t.colors.ink);
         x += t.width_of(c);
     }
     buffer.zeroize();
@@ -993,18 +991,18 @@ fn draw_card(t: &Toolbar, l: &mut DisplayList, card: &Card, r: Rect) {
     let left = r.x + PAD;
     match card {
         Card::Edit { id, says, .. } => {
-            t.text(l, if id.is_some() { "Change a password" } else { "Add a password" }, 16.0, left, r.y + 24.0, INK);
+            t.text(l, if id.is_some() { "Change a password" } else { "Add a password" }, 16.0, left, r.y + 24.0, t.colors.ink);
             for (i, label) in ["Site", "User name", if id.is_some() { "New password (empty: as it is)" } else { "Password" }].into_iter().enumerate() {
-                t.text(l, label, 12.0, left, r.y + 52.0 + i as f32 * 54.0, FAINT);
+                t.text(l, label, 12.0, left, r.y + 52.0 + i as f32 * 54.0, t.colors.faint);
             }
-            t.text(l, says, TEXT, left, r.y + r.height - PAD - 48.0, WARNS);
+            t.text(l, says, TEXT, left, r.y + r.height - PAD - 48.0, t.colors.warns);
         }
         Card::Sure { lines, .. } | Card::Preview { lines, .. } => {
             let title = if let Card::Sure { title, .. } = card { *title } else { "Import passwords" };
-            t.text(l, title, 16.0, left, r.y + 24.0, INK);
+            t.text(l, title, 16.0, left, r.y + 24.0, t.colors.ink);
             l.push_clip_rect(Rect::new(left, r.y, r.width - 2.0 * PAD, r.height));
             for (i, line) in lines.iter().enumerate() {
-                t.text(l, line, TEXT, left, r.y + 52.0 + i as f32 * LINE, INK);
+                t.text(l, line, TEXT, left, r.y + 52.0 + i as f32 * LINE, t.colors.ink);
             }
             l.pop_clip();
         }
@@ -1019,31 +1017,31 @@ fn draw_control(t: &Toolbar, l: &mut DisplayList, c: &Control, r: Rect, v: &Vaul
     let focused = has_keys && v.focus == c.deed;
     let radius = CornerRadii::uniform(6.0);
     if focused || c.look == Look::Text {
-        l.fill_rounded_rect(Rect::new(r.x - 1.5, r.y - 1.5, r.width + 3.0, r.height + 3.0), CornerRadii::uniform(7.5), if focused { ACCENT } else { FAINT });
+        l.fill_rounded_rect(Rect::new(r.x - 1.5, r.y - 1.5, r.width + 3.0, r.height + 3.0), CornerRadii::uniform(7.5), if focused { t.colors.accent } else { t.colors.edge });
     }
     if c.look == Look::Check {
         let square = Rect::new(r.x + 2.0, r.y + 4.0, 14.0, 14.0);
-        l.fill_rounded_rect(r, radius, SURFACE);
-        l.fill_rounded_rect(square, CornerRadii::uniform(3.0), if is_checked(v, c.deed) { ACCENT } else { FAINT });
+        l.fill_rounded_rect(r, radius, t.colors.surface);
+        l.fill_rounded_rect(square, CornerRadii::uniform(3.0), if is_checked(v, c.deed) { t.colors.accent } else { t.colors.edge });
         if is_checked(v, c.deed) {
-            t.centered(l, "\u{2713}", 12.0, square, SURFACE);
+            t.centered(l, "\u{2713}", 12.0, square, t.colors.on_accent);
         } else {
-            l.fill_rounded_rect(Rect::new(square.x + 1.0, square.y + 1.0, 12.0, 12.0), CornerRadii::uniform(2.0), SURFACE);
+            l.fill_rounded_rect(Rect::new(square.x + 1.0, square.y + 1.0, 12.0, 12.0), CornerRadii::uniform(2.0), t.colors.surface);
         }
-        return t.text(l, c.label, TEXT, r.x + 24.0, r.y + r.height / 2.0, INK);
+        return t.text(l, c.label, TEXT, r.x + 24.0, r.y + r.height / 2.0, t.colors.ink);
     }
     if c.look != Look::Text {
-        let (back, ink) = if c.look == Look::Primary { (ACCENT, SURFACE) } else { (FIELD, INK) };
+        let (back, ink) = if c.look == Look::Primary { (t.colors.accent, t.colors.on_accent) } else { (t.colors.field, t.colors.ink) };
         if focused {
-            l.fill_rounded_rect(Rect::new(r.x - 0.5, r.y - 0.5, r.width + 1.0, r.height + 1.0), radius, SURFACE);
+            l.fill_rounded_rect(Rect::new(r.x - 0.5, r.y - 0.5, r.width + 1.0, r.height + 1.0), radius, t.colors.surface);
         }
         l.fill_rounded_rect(r, radius, back);
         if v.hover == Some(c.deed) {
-            l.fill_rounded_rect(r, radius, Color::rgba(0, 0, 0, 20));
+            l.fill_rounded_rect(r, radius, t.colors.hover);
         }
         return t.centered(l, c.label, TEXT, r, ink);
     }
-    l.fill_rounded_rect(r, radius, SURFACE);
+    l.fill_rounded_rect(r, radius, t.colors.surface);
     let (room, middle) = (r.width - 16.0, r.y + r.height / 2.0);
     l.push_clip_rect(Rect::new(r.x + 6.0, r.y, room + 4.0, r.height));
     let dots;
@@ -1060,14 +1058,14 @@ fn draw_control(t: &Toolbar, l: &mut DisplayList, c: &Control, r: Rect, v: &Vaul
     let at = to(caret);
     let x = r.x + 8.0 - (at - room).max(0.0);
     if focused && !selected.is_empty() {
-        l.fill_rect(Rect::new(x + to(selected.start), r.y + 5.0, to(selected.end) - to(selected.start), r.height - 10.0), Color::rgb(180, 213, 254));
+        l.fill_rect(Rect::new(x + to(selected.start), r.y + 5.0, to(selected.end) - to(selected.start), r.height - 10.0), t.colors.selected);
     }
     if text.is_empty() && c.deed == Deed::Search {
-        t.text(l, "Search", TEXT, x, middle, FAINT);
+        t.text(l, "Search", TEXT, x, middle, t.colors.faint);
     }
-    t.text(l, text, TEXT, x, middle, INK);
+    t.text(l, text, TEXT, x, middle, t.colors.ink);
     if focused {
-        l.fill_rect(Rect::new(x + at, r.y + 6.0, 1.0, r.height - 12.0), INK);
+        l.fill_rect(Rect::new(x + at, r.y + 6.0, 1.0, r.height - 12.0), t.colors.ink);
     }
     l.pop_clip();
 }
