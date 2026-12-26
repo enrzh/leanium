@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use lean_ipc::secret::Secret;
 use lean_paint::Rect;
+use lean_shell::security::Origin;
 use lean_shell::session::{Command, Login};
+use lean_style::Url;
 
 use super::asks::{has_settled, Which, PATIENCE};
 use super::{menu, Above, Browser};
@@ -106,6 +108,12 @@ impl Offer {
         }
         settled
     }
+}
+
+/// The origin of an address, `None` if it has none.
+fn origin_of(url: &str) -> Option<String> {
+    let origin = Origin::of(&Url::parse(url).ok()?);
+    (!origin.is_opaque()).then(|| origin.to_string())
 }
 
 #[derive(Default)]
@@ -205,7 +213,10 @@ impl Browser {
     pub(super) fn tend_passwords(&mut self, now: Instant) {
         let mut gone = false;
         for t in &mut self.tabs {
-            gone |= t.question.take_if(|q| now >= q.until).is_some();
+            // It ends where the tab is on another site: there it would speak for one that is
+            // not to be seen, and what it says could be taken for that of the page.
+            let at = t.shown.as_ref().and_then(|s| origin_of(&s.info.url));
+            gone |= t.question.take_if(|q| now >= q.until || at.as_ref() != Some(&q.origin)).is_some();
         }
         self.toolbar_dirty |= gone;
         self.tend_offer(now);

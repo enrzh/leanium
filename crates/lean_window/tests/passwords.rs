@@ -279,6 +279,24 @@ fn what_comes_too_early_releases_nothing() {
 }
 
 #[test]
+fn the_question_ends_on_another_origin() {
+    both("elsewhere", |t, at| {
+        t.login(at, "me", SECRET);
+        assert!(t.b.password_question().is_some());
+        // Another page of the site changes nothing.
+        t.open(&format!("{at}/"));
+        assert_eq!(t.b.password_question(), Some((at, "me", false)));
+        let other = serve();
+        t.open(&format!("{other}/"));
+        assert_eq!(t.b.password_question(), None);
+        assert!(!t.b.answer_password(Answer::Save));
+        t.open(&format!("{at}/"));
+        assert_eq!((t.b.password_question(), t.names()), (None, None));
+        assert!(!t.dir.join("secret-passwords").exists());
+    });
+}
+
+#[test]
 fn where_script_has_led_the_user_only_a_click_releases() {
     both("led", |t, at| {
         t.login(at, "me", SECRET);
