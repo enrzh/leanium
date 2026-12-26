@@ -52,6 +52,11 @@ impl SocketMessage {
         }
     }
 
+    /// What it counts for while it waits for script.
+    pub fn cost(&self) -> usize {
+        self.len().saturating_add(OVERHEAD)
+    }
+
     /// Whether the payload is empty.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -71,30 +76,41 @@ pub struct SocketClose {
 
 /// What the host reports of a connection.
 #[derive(Debug)]
-pub(crate) enum SocketEvent {
+pub enum SocketEvent {
+    /// It is there.
     Opened {
+        /// The subprotocol that the server has chosen.
         protocol: String,
+        /// The extensions in use.
         extensions: String,
     },
+    /// Something has arrived.
     Message(SocketMessage),
+    /// The server has closed it.
     Closed(SocketClose),
+    /// It never was there, or broke off.
     Failed(String),
     /// So many messages have left.
     Sent(usize),
 }
 
 impl SocketEvent {
-    fn is_last(&self) -> bool {
+    /// Whether nothing can follow.
+    pub fn is_last(&self) -> bool {
         matches!(self, SocketEvent::Closed(_) | SocketEvent::Failed(_))
     }
 }
 
 /// What a worker wants done.
 #[derive(Debug)]
-pub(crate) enum SocketOrder {
+pub enum SocketOrder {
+    /// A new connection.
     Open(SocketRequest),
+    /// A message on the one with this number.
     Send(u32, SocketMessage),
+    /// `close()`, with the code and the reason of script.
     Close(u32, Option<u16>, String),
+    /// Nobody wants to hear of it any more.
     Drop(u32),
 }
 

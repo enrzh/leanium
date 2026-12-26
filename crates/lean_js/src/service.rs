@@ -5,6 +5,11 @@
 //! (scopes, life cycle, which requests it hears of) is the embedder's business.
 //! Documents and service workers speak with the embedder in [`ServiceNote`]s;
 //! the other end of those is `prelude_service.js`, which says what they mean.
+//!
+//! A shared worker is one of these, too, with another global object: documents ask for
+//! one with the note `shared-connect` and hear `shared-error`, and it is told `connect`
+//! (`prelude_work.js`). It may have connections, whose events it is given with
+//! [`ServiceWorker::socket`].
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
@@ -86,6 +91,8 @@ pub struct ServiceStart {
     pub databases: Arc<Databases>,
     /// Whom it hears on a `BroadcastChannel`.
     pub group: Option<BroadcastGroup>,
+    /// It is a shared worker, and `about` its name.
+    pub shared: bool,
 }
 
 /// What a service worker wants or has done.
@@ -106,8 +113,10 @@ pub enum ServiceReport {
         /// The absolute URL.
         url: String,
     },
-    /// Something for service workers only.
+    /// Something for service workers and shared ones only.
     Note(ServiceNote),
+    /// Something about a WebSocket of a shared worker.
+    Socket(SocketOrder),
     /// It has ended, and says nothing more.
     Ended,
 }
@@ -121,7 +130,12 @@ pub struct ServiceWorker {
     waiting: Mutex<HashMap<u32, Arc<AtomicUsize>>>,
     /// The outer end of the port that all workers have.
     _port: Endpoint,
+    shared: bool,
 }
+
+/// Sets the number of a WebSocket apart from those of requests, where both count what
+/// script has not read. No request has one so high.
+const SOCKET: u32 = 1 << 31;
 
 impl std::fmt::Debug for ServiceWorker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -144,7 +158,7 @@ impl ServiceWorker {
     ///
     /// If there is no thread for it.
     pub fn start(start: ServiceStart) -> Result<ServiceWorker, String> {
-        let ServiceStart { mut config, module, source, about, databases, group } = start;
+        let ServiceStart { mut config, module, source, about, databases, group, shared } = start;
         let heap = config.limits.worker_heap;
         config.max_old_space = Some(heap);
         config.semi_space = Some(1 << 20);
@@ -180,11 +194,12 @@ impl ServiceWorker {
             family: family.clone(),
             trusted: TrustedTypes::Free,
             service: true,
+            shared,
         };
         let stack = crate::platform::stack_size() + (3 << 20);
         let thread = std::thread::Builder::new().name("service worker".to_owned()).stack_size(stack);
         thread.spawn(lean_sys::same_job(move || run(luggage))).map_err(|e| format!("no thread for the worker: {e}"))?;
-        Ok(ServiceWorker { handle, page, family, waiting: Mutex::default(), _port: outer })
+        Ok(ServiceWorker { handle, page, family, waiting: Mutex::default(), _port: outer, shared })
     }
 
     /// For watching it.
@@ -208,6 +223,12 @@ impl ServiceWorker {
             Report::Policy(..) => {
                 self.order(Order::Policy(true));
                 return None;
+            }
+            Report::Socket(order) if self.shared => {
+                if let SocketOrder::Drop(id) = &order {
+                    self.lock().remove(&(id | SOCKET));
+                }
+                ServiceReport::Socket(order)
             }
             Report::Socket(SocketOrder::Open(request)) => {
                 let why = "a service worker has no connections".to_owned();
@@ -268,6 +289,32 @@ impl ServiceWorker {
         }
     }
 
+    /// The key of a WebSocket for [`backlog`](Self::backlog).
+    pub fn socket_key(id: u32) -> u32 {
+        id | SOCKET
+    }
+
+    /// What has become of a WebSocket of a shared worker.
+    pub fn socket(&self, id: u32, event: SocketEvent) {
+        let key = id | SOCKET;
+        let ticket = match &event {
+            SocketEvent::Opened { .. } => {
+                self.lock().insert(key, Arc::default());
+                None
+            }
+            SocketEvent::Message(message) => {
+                let Some(waiting) = self.lock().get(&key).cloned() else { return };
+                Some(Ticket::new(&waiting, message.cost()))
+            }
+            SocketEvent::Sent(_) => None,
+            SocketEvent::Closed(_) | SocketEvent::Failed(_) => {
+                self.lock().remove(&key);
+                None
+            }
+        };
+        self.order(Order::Socket(id, event, ticket));
+    }
+
     /// Has it give back memory.
     pub fn low_memory(&self, pressure: MemoryPressure) {
         self.handle.0.mail.set_pressure(pressure);
@@ -289,10 +336,10 @@ impl JsRuntime {
 }
 
 /// For `environment()`: 1 if there are service workers for this document, 2 if
-/// it is one.
+/// it is one, 3 if it is a shared worker.
 pub(crate) fn kind(shared: &Shared) -> i32 {
     match &shared.inside {
-        Some(inside) => 2 * i32::from(inside.service),
+        Some(inside) => if inside.shared { 3 } else { 2 * i32::from(inside.service) },
         None => shared.host.try_borrow_mut().map_or(0, |mut host| i32::from(host.offers_services())),
     }
 }

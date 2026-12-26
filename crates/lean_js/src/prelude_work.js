@@ -422,20 +422,66 @@
     };
     const makeSharedWorker = () => {
       class SharedWorker extends EventTarget {
-        #port = new MessageChannel().port1;
-        constructor(url) {
+        #port;
+        constructor(url, options) {
           if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
           url = typed('TrustedScriptURL', url, 'SharedWorker constructor');
-          if (native.resolve(`${url}`) === null) throw new DOMException(`'${url}' is not a valid URL`, 'SyntaxError');
+          const to = native.resolve(`${url}`);
+          if (to === null) throw new DOMException(`'${url}' is not a valid URL`, 'SyntaxError');
+          const isDictionary = options === undefined || options === null || typeof options === 'object' || typeof options === 'function';
+          const name = isDictionary ? `${options?.name ?? ''}` : `${options}`;
+          const type = isDictionary ? `${options?.type ?? 'classic'}` : 'classic';
+          const credentials = isDictionary ? `${options?.credentials ?? 'same-origin'}` : 'same-origin';
+          if (type !== 'classic' && type !== 'module') throw new TypeError(`'${type}' is not a type of worker`);
+          if (!['same-origin', 'omit', 'include'].includes(credentials)) throw new TypeError(`'${credentials}' is not a valid value for 'credentials'`);
+          const parts = native.url(to);
+          const protocol = parts[1];
+          if (protocol !== 'data:' && (parts[10] === 'null' || parts[10] !== ownOrigin)) {
+            throw new DOMException(`the script at '${to}' has another origin`, 'SecurityError');
+          }
           super();
-          native.log(3, `SharedWorker is not supported yet: ${url}`);
-          later(() => dispatch(this, new (the('ErrorEvent'))('error', { cancelable: true, message: 'workers are not supported' }), true));
+          const { port1, port2 } = new MessageChannel();
+          this.#port = port1;
+          const id = ++lastShared;
+          sharedOnes.set(id, this);
+          // One that another document has made is known if the worker runs.
+          const blob = protocol === 'blob:' ? objectUrls.get(beforeHash(to)) : undefined;
+          try {
+            if (protocol === 'data:') throw new DOMException('shared workers of data: URLs are not supported', 'NotSupportedError');
+            outgoing(undefined, [port2], (...packed) => rare(6).service('shared-connect', id, [to, name, type, credentials],
+              blob ? internals.blobBytes(blob) : null, ...packed));
+          } catch (e) {
+            later(() => sharedNote('shared-error', id, [`${e?.message}`]));
+          }
         }
         get port() { return this.#port; }
       }
       defineHandlers([SharedWorker.prototype], ['error']);
       tag(SharedWorker);
       return SharedWorker;
+    };
+
+    const sharedOnes = new Map();
+    let lastShared = 0;
+    // What the host says about shared workers, and what it says to one.
+    const sharedNote = (what, id, texts, body, value, ids) => {
+      switch (what) {
+        case 'shared-error': {
+          const worker = sharedOnes.get(id);
+          sharedOnes.delete(id);
+          const [message] = texts;
+          native.log(3, `the shared worker does not run: ${message}`);
+          if (worker) dispatch(worker, new (the('ErrorEvent'))('error', { cancelable: true, message }), true);
+          return;
+        }
+        // It runs, so there is nothing more to tell of.
+        case 'shared-ran': return void sharedOnes.delete(id);
+        case 'ran': return void rare(6).service('ran', id, [], null);
+        case 'connect': {
+          const ports = Object.freeze([...incoming(value, ids).ports]);
+          dispatch(window, new (the('MessageEvent'))('connect', { data: '', ports, source: ports[0] }), true);
+        }
+      }
     };
 
     // New ports for native ones that have arrived.
@@ -571,6 +617,13 @@
         },
       }, EventTarget.prototype));
       if (services === 2) return enterService(make, scope, name);
+      if (services === 3) {
+        // It is spoken to through the ports of `connect` only.
+        for (const key of ['onmessage', 'onmessageerror']) delete window[key];
+        setPrototypeOf(window, make('SharedWorkerGlobalScope', setPrototypeOf({ close() { rare(6).close(); } }, scope)));
+        defineHandlers([window], ['connect']);
+        return void expose('name', name);
+      }
       setPrototypeOf(window, make('DedicatedWorkerGlobalScope', setPrototypeOf({
         postMessage(data, options) {
           if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
@@ -582,7 +635,7 @@
     };
     return {
       structuredClone, MessagePort, MessageChannel, makeBroadcastChannel, makeWorker, makeSharedWorker,
-      clone, pack, unpack, postTo, transferOf, fireMessage, receive, enterWorker, outgoing, incoming,
+      clone, pack, unpack, postTo, transferOf, fireMessage, receive, enterWorker, outgoing, incoming, sharedNote,
     };
   };
   let workParts;
