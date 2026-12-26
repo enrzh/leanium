@@ -151,6 +151,13 @@ pub trait ImageResolver {
     /// `list-style-image`, `content`), already absolute.
     fn url_image(&self, url: &str) -> Option<ResolvedImage>;
 
+    /// Whether the picture of an `<img>` will not come. Its `alt` text then
+    /// takes its place, whatever size it was to have. While that is not known
+    /// the place stays free, or pages would jump as they load.
+    fn has_failed(&self, _doc: &Document, _element: NodeId) -> bool {
+        false
+    }
+
     /// Which dimensions an image really has. SVG documents may have only a
     /// ratio, or nothing at all, and backgrounds then fit the box. The caller
     /// answers with [`ImageStore::intrinsic_size`](lean_paint::ImageStore);

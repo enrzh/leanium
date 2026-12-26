@@ -147,6 +147,8 @@ pub struct LoadedImages {
     /// What scripts have drawn.
     pub(crate) canvases: SharedCanvases,
     pub(crate) by_url: HashMap<String, LoadedImage>,
+    /// Those of elements that were asked for and did not come.
+    pub(crate) failed: HashSet<String>,
     /// The URL an element shows, and its pixels per CSS px.
     pub(crate) by_node: HashMap<NodeId, (String, f32)>,
     /// Pictures made from inline `<svg>` elements.
@@ -171,6 +173,7 @@ impl LoadedImages {
             store,
             canvases,
             by_url: HashMap::new(),
+            failed: HashSet::new(),
             by_node: HashMap::new(),
             drawings: RefCell::new(Drawings::new(page)),
             fonts: RefCell::default(),

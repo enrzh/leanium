@@ -2,7 +2,7 @@
 //! host that answers its scripts.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -60,6 +60,8 @@ pub(crate) struct Images {
     pub canvases: SharedCanvases,
     /// By absolute URL; `None` for those that are on their way or failed.
     pub by_url: HashMap<String, Option<LoadedImage>>,
+    /// Those that will not come, by the same names.
+    pub failed: HashSet<String>,
     /// What elements show, and its pixels per CSS px.
     pub by_node: HashMap<NodeId, (String, f32)>,
     /// Pictures made from inline `<svg>` elements.
@@ -97,6 +99,9 @@ impl lean_layout::ImageResolver for Resolver<'_> {
         }
         let (url, density) = self.0.by_node.get(&element)?;
         self.0.at(url).map(|i| resolved(i, *density))
+    }
+    fn has_failed(&self, _: &Document, element: NodeId) -> bool {
+        self.0.by_node.get(&element).is_some_and(|u| self.0.failed.contains(&u.0))
     }
     fn url_image(&self, url: &str) -> Option<ResolvedImage> {
         self.0.at(url).map(|i| resolved(i, 1.0))

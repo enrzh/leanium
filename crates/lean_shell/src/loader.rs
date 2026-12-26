@@ -296,7 +296,7 @@ impl PageLoader {
             services.tried.urls.extend(services.pictures.failed());
             ((services.canvases.clone(), std::mem::take(&mut services.pictures.by_url)), std::mem::take(&mut services.tried))
         };
-        let images: LoadedImages = load_images(
+        let mut images: LoadedImages = load_images(
             &self.client,
             &security,
             &document,
@@ -311,6 +311,8 @@ impl PageLoader {
             pictures,
             &mut tried,
         );
+        let missing = |key: &&String| tried.urls.contains(*key) && !images.by_url.contains_key(*key);
+        images.failed = images.by_node.values().map(|u| &u.0).filter(missing).cloned().collect();
         drop(laid);
         timings.fetch_images = t.elapsed();
         timings.to_first_paint_ready = started.elapsed();

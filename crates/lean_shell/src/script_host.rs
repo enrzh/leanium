@@ -997,7 +997,7 @@ impl Services {
         !here.is_empty()
     }
 
-    /// The picture of an element has arrived otherwise.
+    /// The picture of an element has arrived otherwise, or will not come.
     pub fn show_picture(&mut self, node: NodeId) {
         if self.without.borrow_mut().remove(&node) {
             self.boxes.arrived(node);
@@ -1187,6 +1187,10 @@ impl<F: FnOnce() -> Url> lean_layout::ImageResolver for Shown<'_, F> {
             self.without.borrow_mut().insert(node);
         }
         image.map(|i| crate::render::resolved(i, density))
+    }
+
+    fn has_failed(&self, _: &Document, node: NodeId) -> bool {
+        self.pictures.is_broken(node)
     }
 
     fn url_image(&self, url: &str) -> Option<lean_layout::ResolvedImage> {

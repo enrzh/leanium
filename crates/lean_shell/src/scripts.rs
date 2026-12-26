@@ -1326,7 +1326,7 @@ impl Driver {
         }
         let ready = services.pictures.take_ready();
         if !services.pictures.live {
-            ready.iter().filter(|r| r.1).for_each(|r| services.show_picture(r.0));
+            ready.iter().for_each(|r| services.show_picture(r.0));
         }
         self.answers.extend(ready.into_iter().map(|(node, loaded)| Answer::Picture(node, loaded)));
     }

@@ -1174,3 +1174,25 @@ fn a_picture_in_a_frame_is_a_document() {
     });
     assert!(Arrived::fetch(&client(), &Navigation::to(server.url("/b.png")), options()).is_err());
 }
+
+/// A picture keeps its place until it is known that it will not come. Then its
+/// text is there instead, also for the script that hears of it.
+#[test]
+fn a_failed_picture_is_its_text() {
+    let page = "<!doctype html><style>body{margin:0;font:16px/20px sans-serif}div{width:300px}</style>
+        <div><img id=a src=/text.png width=40 height=40 alt='Portrait of a person who writes' onerror='L.push(this.width)'></div>
+        <div><img id=b src=/text.png width=40 height=40 style='display:block;height:auto' alt='Portrait of a person who writes' onerror='L.push(this.height)'></div>
+        <div><img id=c src=/text.png width=40 height=40 alt=''></div><script>var L = []</script>";
+    let server = Server::start(vec![route("/p.html", "text/html", page), route("/text.png", "image/png", "no picture").after(700)]);
+    let client = Arc::new(Client::new(Default::default()));
+    open(&client, server.url("/p.html"), |p| {
+        assert_eq!(p.eval("L.length + ' ' + a.width + ' ' + a.height"), "0 40 40");
+        p.until("both events", |p| p.eval("L.length") == "2");
+        assert_eq!(p.eval("L[0] > 200 && L[1] >= 80 || L.join()"), "true");
+        assert_eq!(p.eval("a.width > 200 && a.parentNode.offsetHeight == 20 && b.width == 40 && b.offsetHeight >= 80"), "true");
+        assert_eq!(p.eval("c.width + ' ' + c.height"), "40 40");
+        // Another one that comes has the size again.
+        p.eval(&format!("a.src = '{}'; 0", "data:image/svg+xml,<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"9\" height=\"9\"/>"));
+        p.until("the picture", |p| p.eval("a.naturalWidth + ' ' + a.width + ' ' + a.height") == "9 40 40");
+    });
+}

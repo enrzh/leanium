@@ -59,6 +59,10 @@ impl lean_layout::ImageResolver for PageImages<'_> {
         images.for_node(element).map(|i| resolved(i, images.density(element)))
     }
 
+    fn has_failed(&self, _: &Document, element: NodeId) -> bool {
+        self.0.images.by_node.get(&element).is_some_and(|u| self.0.images.failed.contains(&u.0))
+    }
+
     fn url_image(&self, url: &str) -> Option<lean_layout::ResolvedImage> {
         self.0.images.get(url).map(|i| resolved(i, 1.0))
     }

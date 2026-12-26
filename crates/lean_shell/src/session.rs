@@ -1353,6 +1353,7 @@ impl<'a> PageSession<'a> {
                 store,
                 canvases,
                 by_url: HashMap::new(),
+                failed: HashSet::new(),
                 by_node: HashMap::new(),
                 drawings: RefCell::new(Drawings::new(&security)),
             },
@@ -3339,8 +3340,11 @@ impl<'a> PageSession<'a> {
                         }
                     }
                     let here = matches!(images.by_url.get(&key), Some(Some(_)));
+                    // Then its text is shown.
+                    let failed = !here && pictures.has_failed(&key);
+                    let new = failed && images.failed.insert(key.clone());
                     let shown = (key, e.density);
-                    if here && images.by_node.get(&e.node) != Some(&shown) {
+                    if new || (here || failed) && images.by_node.get(&e.node) != Some(&shown) {
                         arrived.push(e.node);
                     }
                     images.by_node.insert(e.node, shown);
@@ -3479,7 +3483,22 @@ impl<'a> PageSession<'a> {
         let v = &mut *self.view.borrow_mut();
         let image = result.ok().and_then(|body| images::add(&v.images.store, body).ok());
         self.services.borrow_mut().pictures.landed(&url, image);
-        let Some(image) = image else { return };
+        let Some(image) = image else {
+            // The text of an `<img>` takes its place, and script that hears of
+            // it may measure that before the page has looked at the element.
+            let nodes = self.services.borrow().pictures.users(&url);
+            for (node, density) in nodes {
+                v.images.by_node.entry(node).or_insert_with(|| (url.clone(), density));
+            }
+            let shows: Vec<_> = v.images.by_node.iter().filter(|(_, u)| u.0 == url).map(|(n, _)| *n).collect();
+            let before = v.arrived.len();
+            self.engine.doc(|d| v.arrived.extend(shows.into_iter().filter(|n| connected(d, *n))));
+            self.pending.arrived |= v.arrived.len() > before;
+            v.images.failed.insert(url);
+            v.layout_version = None;
+            return;
+        };
+        v.images.failed.remove(&url);
         v.images.store.load_svg_fonts(image.id, v.fonts.get_or_insert_with(FontContext::new));
         if !v.images.by_url.contains_key(&url) {
             // Only an element has asked for it that is not shown.
