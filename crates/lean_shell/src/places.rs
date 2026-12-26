@@ -259,9 +259,16 @@ impl Places<'_> {
         if Some(top) == root {
             return vec![top];
         }
+        let within = |r: Rect| px >= r.x && py >= r.y && px < r.right() && py < r.bottom();
+        // Whether a box lets what is in it be seen there.
+        let mut lets = std::collections::HashMap::new();
+        let mut is_seen = |of: NodeId| {
+            let boxes = std::iter::successors(self.clipping_ancestor(of), |by| self.clipping_ancestor(*by));
+            boxes.into_iter().all(|by| *lets.entry(by).or_insert_with(|| self.clipped_to(by).is_none_or(within)))
+        };
         let is_there = |n: &NodeId| {
             let shown = self.styles.get(*n).is_some_and(|s| s.text.visibility == Visibility::Visible && s.text.pointer_events != PointerEvents::None);
-            shown && (Some(*n) == root || self.rect(*n).is_some_and(|r| px >= r.x && py >= r.y && px < r.right() && py < r.bottom()))
+            shown && (Some(*n) == root || self.rect(*n).is_some_and(within) && is_seen(*n))
         };
         let mut rest: Vec<NodeId> = self.doc.descendants(self.doc.root()).filter(|n| *n != top && self.doc.is_element(*n)).filter(is_there).collect();
         rest.push(top);
