@@ -26,6 +26,11 @@ const WORKER: &str = "
         for (const [name, value] of [['url', 'http://b.localhost/x.js'], ['type', 'basic'], ['redirected', true]]) Object.defineProperty(r, name, { value });
         e.respondWith(r);
       }
+      if (url.pathname === '/large') e.respondWith(new Response(new Uint8Array(5e6).map((_, i) => i % 251)));
+      if (url.pathname === '/flow') {
+        const parts = [new Uint8Array(3e6).fill(1), new Uint8Array(1).fill(2), new Uint8Array(2e6).fill(3)];
+        e.respondWith(new Response(new ReadableStream({ pull(c) { parts.length ? c.enqueue(parts.shift()) : c.close(); } })));
+      }
       if (url.pathname === '/moved') e.respondWith(fetch('/secret?moved'));
       if (url.pathname === '/other') e.respondWith(fetch('http://b.localhost/secret', { mode: 'no-cors' }));
     });";
@@ -240,6 +245,21 @@ fn an_answer_cannot_pretend_to_be_from_elsewhere() {
         assert_eq!(t.promised("(await fetch('/w.js')).url"), "http://a.localhost/w.js");
         // One that is passed on has the address that it came from.
         assert_eq!(t.promised("(await fetch('/moved')).url"), "http://a.localhost/secret?moved");
+    });
+}
+
+/// They come in pieces, each of which somebody has asked for.
+#[test]
+fn large_bodies_arrive_as_they_were() {
+    let (server, _) = serve();
+    let c = client(server, Profile::ephemeral());
+    on(&c, "http://a.localhost/", |t| {
+        t.register();
+        let body = |path: &str| format!("(async () => {{ window.b = await (await fetch('{path}')).bytes(); return b.length }})()");
+        assert_eq!(t.promised(&body("/large")), "5000000");
+        assert_eq!(t.eval("b.every((n, i) => n === i % 251)"), "true");
+        assert_eq!(t.promised(&body("/flow")), "5000001");
+        assert_eq!(t.eval("[b[0], b[2999999], b[3000000], b[3000001], b[5000000]].join()"), "1,1,2,3,3");
     });
 }
 

@@ -104,3 +104,20 @@ fn only_what_came_from_the_network_has_another_address() {
     assert!(!answer.iter().any(|t| t.contains("b.test")), "{answer:?}");
     running.end();
 }
+
+#[test]
+fn bodies_are_counted_in_bytes() {
+    let c = client(Profile::ephemeral());
+    let page = PageSecurity::new(&url("https://a.test/"), &[], None);
+    let (_, _, running) = run(&c, &page, "onmessage = (e) => e.waitUntil(new Promise(() => {}))");
+    let event = |bytes: usize| running.begin(ServiceNote { body: Some(vec![0; bytes]), ..ServiceNote::new("message", 0, Vec::new()) }, true);
+    let first = event(40 << 20).unwrap();
+    assert!(event(40 << 20).is_none(), "together they are too much");
+    assert!(event(10 << 20).is_some());
+    // A piece that nobody has asked for breaks the answer off.
+    let chunk = ServiceNote { body: Some(vec![0; 9]), ..ServiceNote::new("chunk", first, Vec::new()) };
+    running.on_note(chunk, &Weak::new());
+    let soon = std::time::Instant::now() + Duration::from_secs(5);
+    assert!(running.piece(first, soon, None).unwrap().is_err());
+    running.end();
+}

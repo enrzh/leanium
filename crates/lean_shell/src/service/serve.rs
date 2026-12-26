@@ -19,6 +19,8 @@ const PATIENCE: Duration = Duration::from_secs(20);
 const ACTIVATION: Duration = Duration::from_secs(10);
 /// Larger bodies are not for script.
 const MAX_BODY: usize = 32 << 20;
+/// Bytes of a body that are given out at once.
+const PIECE: usize = 1 << 20;
 
 /// A request of a document that has passed the checks before it is sent.
 pub(crate) struct Asked<'a> {
@@ -44,7 +46,8 @@ pub(crate) struct Reply {
 
 /// A body that is here, or that the worker still sends.
 pub(crate) enum Body {
-    Whole(Option<Vec<u8>>),
+    /// One that nobody may read, and how much of it was given out.
+    Veiled(Arc<Veil>, usize),
     Arriving(Arriving),
 }
 
@@ -52,7 +55,11 @@ impl Body {
     /// The next bytes. `None` at the end.
     pub fn next(&mut self) -> Option<Result<Vec<u8>, String>> {
         match self {
-            Body::Whole(body) => body.take().map(Ok),
+            Body::Veiled(veil, at) => {
+                let piece = veil.body.get(*at..)?.chunks(PIECE).next()?;
+                *at += piece.len();
+                Some(Ok(piece.to_vec()))
+            }
             Body::Arriving(a) => a.running.piece(a.id, Instant::now() + a.patience, a.cancel.as_ref()),
         }
     }
@@ -285,7 +292,7 @@ fn exchange(
         let Some(veil) = found else { return End::Failed };
         let Veil { status, url, headers, body } = &*veil;
         let head = head_of(*status, url.clone(), headers.clone(), body);
-        return End::Reply(Reply { head, tainting: Tainting::Opaque, redirected: false, body: Body::Whole(Some(body.clone())) });
+        return End::Reply(Reply { head, tainting: Tainting::Opaque, redirected: false, body: Body::Veiled(veil.clone(), 0) });
     }
     if !matches!(kind.as_str(), "basic" | "cors" | "default") || !(200..600).contains(&status) {
         return End::Failed;

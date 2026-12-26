@@ -283,8 +283,11 @@
     }
     tag(FetchEvent);
 
-    // Answers that are on their way: what to do when there is room for more.
+    // Answers that are on their way: what to do when the host wants more of one.
+    // Each time it takes one piece of at most this size, so nothing piles up
+    // there.
     const sending = new Map();
+    const PIECE = 1 << 20;
     const reply = async (id, answer) => {
       let response;
       let body;
@@ -299,23 +302,31 @@
         native.log(3, `the service worker has no answer: ${show(e)}`);
         return tell('refuse', id);
       }
+      const room = () => new Promise((resolve) => sending.set(id, resolve));
+      let more = room();
+      // Whether somebody wants what comes after it.
+      const pass = async (view) => {
+        const bytes = ArrayBuffer.isView(view) ? new Uint8Array(view.buffer, view.byteOffset, view.byteLength) : new Uint8Array(view);
+        for (let at = 0; at < bytes.length; at += PIECE) {
+          if (!await more) return false;
+          more = room();
+          tell('chunk', id, [], bytes.subarray(at, at + PIECE));
+        }
+        return true;
+      };
       tell('respond', id, parts);
       const type = parts[2];
-      if (type === 'opaque' || type === 'opaqueredirect' || type === 'error') return;
+      if (type === 'opaque' || type === 'opaqueredirect' || type === 'error') return void sending.delete(id);
       try {
         if (!body.stream) {
           internals.use(response);
-          if (body.bytes !== null && body.bytes.length > 0) tell('chunk', id, [], body.bytes);
+          if (body.bytes !== null && !await pass(body.bytes)) return;
         } else {
           const reader = body.stream.getReader();
           for (;;) {
             const { done, value } = await reader.read();
             if (done) break;
-            const bytes = ArrayBuffer.isView(value) ? value : new Uint8Array(value);
-            const more = new Promise((resolve) => sending.set(id, resolve));
-            tell('chunk', id, [], bytes);
-            // Nobody wants the rest.
-            if (!await more) return void reader.cancel().catch(() => {});
+            if (!await pass(value)) return void reader.cancel().catch(() => {});
           }
         }
         tell('end', id, ['1']);
