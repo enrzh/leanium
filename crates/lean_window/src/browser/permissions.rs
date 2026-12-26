@@ -69,10 +69,10 @@ end run";
     }
 }
 
-/// Keeps the screen on, or not any more. Returns whether it does as it is told, and must not
-/// wait.
+/// Keeps the screen on for a page, by its number in this process, or not any more; it goes on
+/// until the last one says so. Returns whether it does as it is told, and must not wait.
 #[derive(Clone)]
-pub struct Keeper(pub Arc<dyn Fn(bool) -> bool + Send + Sync>);
+pub struct Keeper(pub Arc<dyn Fn(PageId, bool) -> bool + Send + Sync>);
 
 impl std::fmt::Debug for Keeper {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -258,17 +258,24 @@ impl Browser {
             }
             return;
         }
-        let keeps = page.is_some() && self.options.keeper.as_ref().is_some_and(|k| (k.0)(true));
-        match page.filter(|_| keeps) {
-            Some(page) => self.notices.2 = Some((page, number)),
+        let keeps = |page: &PageId| self.options.keeper.as_ref().is_some_and(|k| (k.0)(*page, true));
+        match page.filter(keeps) {
+            Some(page) => {
+                // The page that was here before.
+                if self.notices.2.is_some_and(|(own, _)| own != page) {
+                    self.let_sleep();
+                }
+                self.notices.2 = Some((page, number));
+            }
             None => self.answer_wish(index, from_loading, number, None),
         }
     }
 
-    fn let_sleep(&mut self) {
-        if self.notices.2.take().is_some() {
+    /// Also when the window is closed.
+    pub(super) fn let_sleep(&mut self) {
+        if let Some((page, _)) = self.notices.2.take() {
             if let Some(keeper) = &self.options.keeper {
-                (keeper.0)(false);
+                (keeper.0)(page, false);
             }
         }
     }

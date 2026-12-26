@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use lean_ipc::access::Touch;
 use lean_net::{OnLocked, Profile, ProfileOptions};
 use lean_window::input::{parse_key, Key, Mods};
-use lean_window::{Browser, Options, Placement, Wish};
+use lean_window::{Browser, Keeper, Options, Placement, Wish};
 
 struct Dir(PathBuf);
 
@@ -221,6 +221,38 @@ fn windows_have_the_same_profile_and_tabs_of_their_own() {
     t.key(0, "cmd+shift+t");
     t.settle();
     assert!(t.all[0].url().starts_with(&site) && t.all[0].tab_count().0 == 2 && t.all[0].take_wish().is_none());
+}
+
+#[test]
+fn each_window_keeps_the_screen_on_for_itself() {
+    let (at, _) = serve();
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let log = said.clone();
+    let keeper = Keeper(Arc::new(move |page, on| {
+        log.lock().unwrap().push((page, on));
+        true
+    }));
+    let mut t = Bench::new(Options { keeper: Some(keeper), ..Options::default() });
+    t.open(0, &at);
+    t.open_window(Wish::to(&at));
+    t.settle();
+    // One in a house of its own.
+    t.open_window(Wish::fresh(true));
+    t.open(2, &at);
+    for i in 0..3 {
+        assert_eq!(t.ask(i, "navigator.wakeLock.request().then((l) => (window.l = l).type)"), "screen");
+        t.until("it", |_| said.lock().unwrap().len() == i + 1);
+    }
+    let pages: Vec<u64> = said.lock().unwrap().iter().map(|s| s.0).collect();
+    assert!(said.lock().unwrap().iter().all(|s| s.1) && pages[0] != pages[1] && pages[1] != pages[2] && pages[0] != pages[2]);
+    // One lets go, one is closed: the other goes on.
+    assert_eq!(t.ask(0, "l.release()"), "undefined");
+    t.until("the first", |_| said.lock().unwrap().len() == 4);
+    t.close(2);
+    assert_eq!(said.lock().unwrap()[3..], [(pages[0], false), (pages[2], false)]);
+    assert_eq!(t.ask(1, "l.released"), "false");
+    t.close(1);
+    assert_eq!(said.lock().unwrap().last(), Some(&(pages[1], false)));
 }
 
 #[test]

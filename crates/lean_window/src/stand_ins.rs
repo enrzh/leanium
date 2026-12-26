@@ -72,8 +72,8 @@ pub fn equip(options: &mut Options) {
         }),
     });
     options.notifier = Some(Notifier(Arc::new(|origin, title, body| eprintln!("stand-in: {origin} shows {title:?}: {body:?}"))));
-    options.keeper = Some(Keeper(Arc::new(|on| {
-        eprintln!("stand-in: the screen {}", if on { "stays on" } else { "may go dark" });
+    options.keeper = Some(Keeper(Arc::new(|page, on| {
+        eprintln!("stand-in: the screen {} for page {page}", if on { "stays on" } else { "may go dark" });
         true
     })));
     options.locator = Some(Locator(Arc::new(|tell: std::sync::mpsc::Sender<Option<lean_sys::Place>>| {

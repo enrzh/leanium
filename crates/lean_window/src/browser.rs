@@ -1858,6 +1858,7 @@ impl Browser {
         }
         self.take_back_copy();
         self.write_visits();
+        self.let_sleep();
         if !self.leave_house() {
             // The others go on, and nobody waits for this one.
             return;

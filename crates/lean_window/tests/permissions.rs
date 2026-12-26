@@ -103,7 +103,7 @@ impl Bench {
         };
         let screen = Arc::new(Mutex::new(Vec::new()));
         let theirs = screen.clone();
-        let keep = move |on: bool| {
+        let keep = move |_: u64, on: bool| {
             theirs.lock().unwrap().push(on);
             true
         };
