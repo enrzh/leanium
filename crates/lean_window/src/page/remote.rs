@@ -283,7 +283,7 @@ impl Process {
         let theirs = mailbox.clone();
         let (tells, flows) = (port.clone(), Arc::new(Flows::default()));
         let help = Help::new(documents.clone(), common.clone(), flows.clone(), move |about, message| send(&tells, about, message).is_ok());
-        let thread = std::thread::Builder::new().name("page-ipc".into()).stack_size(128 << 10);
+        let thread = std::thread::Builder::new().name("page-ipc".into()).stack_size(512 << 10);
         // What it starts works for this page.
         thread.spawn(lean_sys::same_job(move || read(from, to, theirs, help))).map_err(told)?;
         Ok(Process {

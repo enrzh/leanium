@@ -37,7 +37,7 @@ fn run(program: &PageProgram, mut workshop: Workshop) -> Result<(), String> {
     let tell = move |about, message| send(&tells, about, message, || true);
     let keeper = Keeper::new(workshop.documents().clone(), TabStorage::default(), tell.clone());
     let caster = Caster::new(workshop.documents().clone(), tell);
-    let thread = std::thread::Builder::new().name("service-ipc".into()).stack_size(128 << 10);
+    let thread = std::thread::Builder::new().name("service-ipc".into()).stack_size(512 << 10);
     thread.spawn(lean_sys::same_job(move || read(from, &reports, keeper, caster))).map_err(|e| e.to_string())?;
     while workshop.next(|piece| send(&port, 0, Down::Work(piece), || !workshop.is_over())) {}
     // The thread hears of it.
