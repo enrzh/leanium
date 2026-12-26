@@ -261,7 +261,9 @@
     const fill = ({ prototype }, names) => {
       // V8 keeps what the object was like before each of hundreds of names, together megabytes,
       // unless it is a table by then: that is what becomes of one that has lost something.
-      prototype.first = prototype.last = 0;
+      // Defined, as an assignment would heed what a page has put on `Object.prototype`.
+      defineProperty(prototype, 'first', { value: 0, writable: true, enumerable: true, configurable: true });
+      defineProperty(prototype, 'last', { value: 0, writable: true, enumerable: true, configurable: true });
       delete prototype.first;
       delete prototype.last;
       for (const name of each(names)) {

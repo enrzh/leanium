@@ -327,14 +327,15 @@
   }
 
   function splitPlaces(name, words) {
-    // `safe center`, `last baseline` and `legacy left` are one value each.
+    // `safe center`, `last baseline` and `legacy left` are one value each. `legacy` is for
+    // `justify-items` alone, so in `center legacy` the first word is the other half.
     const parts = [];
     for (let i = 0; i < words.length; i++) {
       const word = words[i];
       const next = words[i + 1] ?? '';
       if (/^(?:first|last|safe|unsafe)$/i.test(word) && next) listPush(parts, `${word} ${words[++i]}`);
       else if (/^legacy$/i.test(word) && /^(?:left|right|center)$/i.test(next)) listPush(parts, `${word} ${words[++i]}`);
-      else if (/^(?:left|right|center)$/i.test(word) && /^legacy$/i.test(next)) listPush(parts, `${words[++i]} ${word}`);
+      else if (parts.length > 0 && /^(?:left|right|center)$/i.test(word) && /^legacy$/i.test(next)) listPush(parts, `${words[++i]} ${word}`);
       else listPush(parts, word);
     }
     if (parts.length > 2) return null;

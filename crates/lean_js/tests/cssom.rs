@@ -129,6 +129,35 @@ fn place_content_with_a_baseline() {
     );
 }
 
+/// `legacy` goes with `justify-items` only, so before it is a value of its own.
+#[test]
+fn place_items_with_legacy() {
+    let mut js = checked("");
+    check(
+        &mut js,
+        &[
+            ("one('place-items', 'center legacy', 'align-items', 'justify-items')", "center legacy|center|legacy"),
+            ("one('place-items', 'center center legacy', 'align-items', 'justify-items')", "center legacy center|center|legacy center"),
+            ("one('place-items', 'start legacy left', 'align-items', 'justify-items')", "start legacy left|start|legacy left"),
+            ("one('place-items', 'legacy center', 'align-items', 'justify-items')", "||"),
+        ],
+    );
+}
+
+/// The names of properties are put on their prototype whatever a page has done to all objects.
+#[test]
+fn styles_of_a_page_that_has_changed_all_objects() {
+    let (mut js, _) = page("<p id=b>");
+    check(
+        &mut js,
+        &[
+            ("said = 0; Object.defineProperty(Object.prototype, 'first', { value: 1, configurable: true });
+              Object.defineProperty(Object.prototype, 'last', { set() { said++ }, configurable: true });
+              b.style.color = 'red'; [b.style.color, 'first' in CSSStyleProperties.prototype, Object.hasOwn(CSSStyleProperties.prototype, 'first'), said].join()", "red,true,false,0"),
+        ],
+    );
+}
+
 /// A page whose styles are checked by the engine, as in the browser.
 fn checked(html: &str) -> lean_js::JsRuntime {
     struct Checks;
