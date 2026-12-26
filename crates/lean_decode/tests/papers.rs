@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use lean_decode::end_idle;
 use lean_decode::papers::{Paper, Refused};
+use lean_ipc::media::To;
 use lean_sys::papers::Cut;
 
 /// `end_idle` is for all processes of this one.
@@ -16,12 +17,16 @@ fn alone() -> MutexGuard<'static, ()> {
     ALONE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+const FONT: &str = "/Resources << /Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>";
+
 /// A file with a page of 300 x 200 points for each of these drawings.
 fn pdf(pages: &[&str], trailer: &str) -> Arc<[u8]> {
     let kids: String = (0..pages.len()).map(|i| format!("{} 0 R ", 3 + 2 * i)).collect();
     let mut objects = vec!["<< /Type /Catalog /Pages 2 0 R >>".to_owned(), format!("<< /Type /Pages /Kids [{kids}] /Count {} >>", pages.len())];
     for (i, drawing) in pages.iter().enumerate() {
-        objects.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents {} 0 R >>", 4 + 2 * i));
+        // A comment at the start of a drawing has more entries for its page.
+        let more = drawing.strip_prefix('%').and_then(|d| d.lines().next()).unwrap_or("");
+        objects.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents {} 0 R {FONT} {more} >>", 4 + 2 * i));
         objects.push(format!("<< /Length {} >>\nstream\n{drawing}\nendstream", drawing.len()));
     }
     let (mut out, mut places) = ("%PDF-1.4\n".to_owned(), String::new());
@@ -126,4 +131,35 @@ fn a_file_that_ends_its_process_again_and_again_is_given_up() {
     // It stays so.
     assert!(color(&paper, 5).is_none());
     assert_eq!(paper.process(), None);
+}
+
+#[test]
+fn text_is_read_behind_the_fence() {
+    let _alone = alone();
+    let text = "%/Annots [<< /Type /Annot /Subtype /Link /Rect [20 145 100 175] /A << /S /URI /URI (https://a.test/) >> >>]\nBT /F 24 Tf 20 150 Td (Hello) Tj ET";
+    let paper = Paper::open(pdf(&[text, RED], "")).unwrap();
+    let words = paper.words(0).unwrap();
+    assert_eq!((words.text.as_str(), words.boxes.len(), words.links.len()), ("Hello", 5, 1));
+    assert_eq!(words.links[0].to, To::Web("https://a.test/".into()));
+    // It draws as before, and there is another process once this one has ended.
+    assert_eq!(color(&paper, 1), Some([255, 0, 0, 255]));
+    end_idle();
+    assert_eq!(paper.process(), None);
+    assert_eq!(paper.words(0), Some(words));
+    assert_eq!(paper.words(1).map(|w| w.text), Some(String::new()));
+    assert!(paper.words(2).is_none());
+    assert_eq!((paper.failed(), paper.is_lost()), (0, false));
+}
+
+#[test]
+fn text_that_ends_its_process_does_not_keep_pages_from_being_drawn() {
+    let _alone = alone();
+    let slow = format!("BT /F 9 Tf 20 150 Td ({}) Tj ET\n", "Hello wide world ".repeat(20)).repeat(200);
+    let paper = Paper::open(pdf(&[slow.as_str(); 5], "")).unwrap();
+    end_idle();
+    assert_eq!(hunted(|| (0..4).filter(|n| paper.words(*n).is_some()).count()), 0);
+    // No text any more, of no page.
+    assert!(paper.words(4).is_none());
+    assert_eq!((paper.failed(), paper.is_lost()), (0, false));
+    assert!(color(&paper, 4).is_some());
 }

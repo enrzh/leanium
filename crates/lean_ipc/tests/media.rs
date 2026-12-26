@@ -3,7 +3,7 @@
 mod common;
 
 use common::{bytes, Random};
-use lean_ipc::media::{News, Order, MAX_CONFIG, MAX_FRAME, MAX_PACKET, MAX_PAPER, MAX_SHEETS, MAX_WANT};
+use lean_ipc::media::{Link, News, Order, To, Words, MAX_CONFIG, MAX_FRAME, MAX_LETTERS, MAX_LINKS, MAX_PACKET, MAX_PAPER, MAX_SHEETS, MAX_WANT};
 use lean_ipc::{Fault, Frames, Message};
 
 fn one<M: Message>(data: &[u8]) -> Result<Option<M>, Fault> {
@@ -28,8 +28,18 @@ fn orders() -> Vec<Order> {
         Order::Forget(3),
         Order::Paper(77),
         Order::Sheet { number: 4, page: [1.5f32.to_bits(), 2f32.to_bits()], corner: [(-3f32).to_bits(), 0], size: [5, 6] },
+        Order::Words(4),
         Order::Data(vec![1, 2, 3]),
     ]
+}
+
+fn link(address: &str, area: [u16; 4]) -> Link {
+    Link { area, to: To::Web(address.into()) }
+}
+
+/// With a link to a page and one to this address.
+fn words(text: &str, boxes: &[[u16; 4]], address: &str) -> Words {
+    Words { text: text.into(), boxes: boxes.to_vec(), links: vec![Link { area: [1; 4], to: To::Sheet(7) }, link(address, [1, 2, 3, 4])] }
 }
 
 fn news() -> Vec<News> {
@@ -44,6 +54,7 @@ fn news() -> Vec<News> {
         News::Piece(vec![9; 100]),
         News::Sheets { all: 9000, sizes: vec![(595.0, 842.5); MAX_SHEETS] },
         News::Locked,
+        News::Words(words("a\nä", &[[0, 0, 9, 9], [9, 0, 9, 9], [0, 9, u16::MAX, u16::MAX]], "https://a.test/?b")),
     ]
 }
 
@@ -55,6 +66,9 @@ fn there_and_back() {
     for m in news() {
         assert_eq!(one(&bytes(1, &m)), Ok(Some(m)));
     }
+    let full = |letters| News::Words(Words { text: "ß".repeat(letters), boxes: vec![[1; 4]; letters], links: vec![link("http://a", [0; 4]); MAX_LINKS] });
+    assert_eq!(one(&bytes(1, &full(MAX_LETTERS))), Ok(Some(full(MAX_LETTERS))));
+    assert!(one::<News>(&bytes(1, &full(MAX_LETTERS + 1))).is_err());
 }
 
 #[test]
@@ -73,6 +87,17 @@ fn what_cannot_be_is_refused() {
         News::Sheets { all: 1, sizes: vec![(0.0, 1.0)] },
         News::Sheets { all: 1, sizes: vec![(1.0, f32::NAN)] },
         News::Sheets { all: 1, sizes: vec![(1e9, 1.0)] },
+        // More or fewer places than characters, control characters, places that end
+        // before they begin, and addresses of other kinds.
+        News::Words(words("ab", &[[0; 4]], "http://a")),
+        News::Words(words("ä", &[[0; 4]; 2], "http://a")),
+        News::Words(words("\u{1b}", &[[0; 4]], "http://a")),
+        News::Words(words("a", &[[2, 0, 1, 0]], "http://a")),
+        News::Words(words("a", &[[0, 2, 0, 1]], "http://a")),
+        News::Words(words("a", &[[0; 4]], "javascript:alert(1)")),
+        News::Words(words("a", &[[0; 4]], "file:///etc/hosts")),
+        News::Words(words("a", &[[0; 4]], "https://a/ b")),
+        News::Words(words("a", &[[0; 4]], "")),
     ] {
         assert!(one::<News>(&bytes(1, &m)).is_err(), "{m:?}");
     }

@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use lean_ipc::control::{begin, Control, FromBrowser, FromHelper, Role, Sent};
-use lean_ipc::media::{News, Order, BUILD, MAX_DATA, MAX_SHEETS, MAX_SHEET_AREA, MAX_SHEET_SIDE, MAX_WANT};
+use lean_ipc::media::{self, News, Order, BUILD, MAX_DATA, MAX_SHEETS, MAX_SHEET_AREA, MAX_SHEET_SIDE, MAX_WANT};
 use lean_ipc::{Port, Receiver, SendError};
 use lean_sys::audio::{self, Source};
-use lean_sys::papers::{Cut, Paper, Refused};
+use lean_sys::papers::{Cut, Goal, Paper, Refused, Words};
 use lean_sys::video::{self, Coding};
 use lean_sys::{aac, Decodes};
 
@@ -176,7 +176,14 @@ fn papers(mut link: Link, length: u32) -> Result<(), String> {
     let sizes: Vec<(f32, f32)> = (0..paper.count().min(MAX_SHEETS)).map(size).collect();
     link.say(News::Sheets { all: u32::try_from(paper.count()).unwrap_or(u32::MAX), sizes })?;
     while let Some(order) = link.next()? {
-        let Order::Sheet { number, page, corner, size } = order else { return Err("not an order about a page".into()) };
+        let (number, page, corner, size) = match order {
+            Order::Sheet { number, page, corner, size } => (number, page, corner, size),
+            Order::Words(number) => {
+                link.say(paper.words(number as usize).map_or(News::Nothing, |words| News::Words(told_of(words))))?;
+                continue;
+            }
+            _ => return Err("not an order about a page".into()),
+        };
         let both = |v: [u32; 2]| (f32::from_bits(v[0]), f32::from_bits(v[1]));
         let cut = Cut { page: both(page), corner: both(corner), size: (size[0], size[1]) };
         match cut.is_sound(MAX_SHEET_AREA).then(|| paper.draw(number as usize, &cut)).flatten() {
@@ -185,6 +192,19 @@ fn papers(mut link: Link, length: u32) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The same as the browser gets it.
+fn told_of(words: Words) -> media::Words {
+    let area = |v: [f32; 4]| v.map(|v| (v * f32::from(u16::MAX)).round() as u16);
+    let links = words.links.into_iter().take(media::MAX_LINKS).filter_map(|(place, goal)| {
+        let to = match goal {
+            Goal::Web(address) => media::To::Web(address),
+            Goal::Page(number) => media::To::Sheet(u32::try_from(number).ok()?),
+        };
+        Some(media::Link { area: area(place), to })
+    });
+    media::Words { boxes: words.boxes.into_iter().map(area).collect(), links: links.collect(), text: words.text }
 }
 
 fn film(mut link: Link, coding: &Coding, width: u32, height: u32) -> Result<(), String> {

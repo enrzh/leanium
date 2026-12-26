@@ -1,12 +1,12 @@
-//! PDF files. What comes out are the sizes of the pages and pictures of parts of
-//! them, drawn when they are asked for.
+//! PDF files. What comes out are the sizes of the pages, pictures of parts of them,
+//! drawn when they are asked for, and the text of a page with its links.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use lean_ipc::media::{News, Order, MAX_PAPER, MAX_SHEET_AREA};
+use lean_ipc::media::{News, Order, To, Words, MAX_PAPER, MAX_SHEET_AREA};
 use lean_sys::papers::Cut;
 use lean_sys::{Decodes, PageVec};
 
@@ -17,10 +17,12 @@ const OPEN: Duration = Duration::from_secs(10);
 /// Time to draw a part of a page. A row of a page process may take as long as a
 /// few of these.
 const DRAW: Duration = Duration::from_secs(7);
+/// Time to read the text of a page.
+const READ: Duration = Duration::from_secs(5);
 /// How often one part is tried again because the process has gone just then.
 const AGAIN: u32 = 4;
 /// After so many pages that end their process or keep it busy without end, the
-/// file gets no other one.
+/// file gets no other one. After so many whose text does that, no text is read.
 const STRIKES: u32 = 3;
 
 /// Why a file is not shown.
@@ -60,6 +62,8 @@ pub struct Paper {
     sizes: Vec<(f32, f32)>,
     /// Pages that are not drawn again.
     failed: Mutex<HashSet<u32>>,
+    /// Pages whose text is not read again.
+    mute: Mutex<HashSet<u32>>,
     strikes: AtomicU32,
     bell: OnceLock<Bell>,
 }
@@ -88,7 +92,7 @@ impl Paper {
         let (live, all, sizes) = open(&bytes)?;
         let slot = Arc::new(Mutex::new(Slot { live: Some(live), used: Some(Instant::now()) }));
         mind(&slot);
-        Ok(Paper { bytes, slot, all, sizes, failed: Mutex::default(), strikes: AtomicU32::new(0), bell: OnceLock::new() })
+        Ok(Paper { bytes, slot, all, sizes, failed: Mutex::default(), mute: Mutex::default(), strikes: AtomicU32::new(0), bell: OnceLock::new() })
     }
 
     /// The sizes of its pages as they are seen, in points. If it has very many
@@ -140,13 +144,63 @@ impl Paper {
             return None;
         }
         let bytes = usize::try_from(u64::from(cut.size.0) * u64::from(cut.size.1) * 4).ok()?;
-        let mut slot = lock(&self.slot);
+        let slot = lock(&self.slot);
         // Those who have waited meanwhile for the lock hear of it here.
         if self.is_lost() || lock(&self.failed).contains(&page) {
             return None;
         }
         let bits = |v: (f32, f32)| [v.0.to_bits(), v.1.to_bits()];
         let order = Order::Sheet { number: page, page: bits(cut.page), corner: bits(cut.corner), size: [cut.size.0, cut.size.1] };
+        let out = self.ask(slot, &order, DRAW, |live, end| {
+            let mut into = PageVec::<u8>::zeroed(bytes);
+            live.pieces(end, &mut into).map(|good| good.then_some(into))
+        });
+        match out {
+            Ok(Some(pixels)) => return Some(pixels),
+            // Another time.
+            Err(Refused::Busy) => return None,
+            Ok(None) => self.give_up(page, false),
+            Err(why) => self.give_up(page, why == Refused::Lost),
+        }
+        None
+    }
+
+    /// What can be read on a page, and its links. Waits for that, and for others that
+    /// draw. `None` if there is nothing to be had. A page whose text cannot be read is
+    /// drawn all the same.
+    pub fn words(&self, page: u32) -> Option<Words> {
+        if page as usize >= self.sizes.len() {
+            return None;
+        }
+        let slot = lock(&self.slot);
+        let is_mute = |mute: &HashSet<u32>| mute.len() >= STRIKES as usize || mute.contains(&page);
+        if self.is_lost() || is_mute(&lock(&self.mute)) {
+            return None;
+        }
+        let heard = self.ask(slot, &Order::Words(page), READ, |live, end| match live.next(end)? {
+            News::Words(words) => Some(Some(words)),
+            News::Nothing => Some(None),
+            _ => None,
+        });
+        if heard == Err(Refused::Lost) {
+            lock(&self.mute).insert(page);
+        }
+        let mut words = heard.ok()??;
+        let count = self.sizes.len();
+        words.links.retain(|link| !matches!(link.to, To::Sheet(number) if number as usize >= count));
+        Some(words)
+    }
+
+    /// Asks the process, and a new one if it has gone meanwhile. `hear` takes the
+    /// answer; after `None` the process must go. [`Refused::Busy`]: there is no room for
+    /// a process now; [`Refused::Lost`]: it has ended because of this, or so it seems.
+    fn ask<T>(
+        &self,
+        mut slot: MutexGuard<'_, Slot>,
+        order: &Order,
+        time: Duration,
+        mut hear: impl FnMut(&mut Live, Instant) -> Option<T>,
+    ) -> Result<T, Refused> {
         let (mut new, mut crashed, mut out) = (false, false, None);
         for _ in 0..AGAIN {
             if slot.live.is_none() {
@@ -156,8 +210,7 @@ impl Paper {
                         slot.live = Some(live);
                         new = true;
                     }
-                    // Another time.
-                    Err(Refused::Busy) => return None,
+                    Err(Refused::Busy) => return Err(Refused::Busy),
                     _ => {
                         crashed = true;
                         break;
@@ -165,12 +218,10 @@ impl Paper {
                 }
             }
             let Some(live) = slot.live.as_mut() else { break };
-            let mut into = PageVec::<u8>::zeroed(bytes);
-            let end = Instant::now() + DRAW;
+            let end = Instant::now() + time;
             live.ask();
-            let done = live.send(end, order.clone()).and_then(|()| live.pieces(end, &mut into));
-            if let Some(good) = done {
-                (crashed, out) = (false, good.then_some(into));
+            out = live.send(end, order.clone()).and_then(|()| hear(live, end));
+            if out.is_some() {
                 break;
             }
             // Ended by the browser before it was asked. That is not its fault.
@@ -192,10 +243,7 @@ impl Paper {
         if new {
             mind(&self.slot);
         }
-        if out.is_none() {
-            self.give_up(page, crashed);
-        }
-        out
+        out.ok_or(if crashed { Refused::Lost } else { Refused::Damaged })
     }
 }
 
@@ -211,6 +259,7 @@ mod tests {
             all: 9,
             sizes: vec![(10.0, 10.0); 9],
             failed: Mutex::default(),
+            mute: Mutex::default(),
             strikes: AtomicU32::new(0),
             bell: OnceLock::new(),
         };
