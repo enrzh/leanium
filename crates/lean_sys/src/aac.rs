@@ -310,7 +310,7 @@ impl Config {
 }
 
 /// Frames of a packet of Opus, by its first two bytes (RFC 6716, 3.1).
-fn opus_frames(packet: &[u8]) -> Option<usize> {
+pub(crate) fn opus_frames(packet: &[u8]) -> Option<usize> {
     let first = *packet.first()?;
     let each = match first >> 3 {
         n @ 0..=11 => [480, 960, 1920, 2880][usize::from(n & 3)],

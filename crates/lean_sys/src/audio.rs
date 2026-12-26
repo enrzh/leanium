@@ -173,6 +173,7 @@ mod mac {
     use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
     use super::Source;
+    use crate::aac;
 
     type Status = i32;
     type Handle = *mut c_void;
@@ -211,6 +212,16 @@ mod mac {
         buffers: [Buffer; 1],
     }
 
+    /// `AudioStreamPacketDescription`
+    #[allow(dead_code)] // Written by the system.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Packet {
+        start: i64,
+        frames: u32,
+        size: u32,
+    }
+
     /// `AudioQueueBuffer`
     #[allow(dead_code)] // Read by the system.
     #[repr(C)]
@@ -240,6 +251,16 @@ mod mac {
             *mut Handle,
         ) -> Status,
         close: unsafe extern "C" fn(Handle) -> Status,
+        file_get: unsafe extern "C" fn(Handle, u32, *mut u32, *mut c_void) -> Status,
+        packets: unsafe extern "C" fn(
+            Handle,
+            u8,
+            *mut u32,
+            *mut Packet,
+            i64,
+            *mut u32,
+            *mut c_void,
+        ) -> Status,
         wrap: unsafe extern "C" fn(Handle, u8, *mut Handle) -> Status,
         get: unsafe extern "C" fn(Handle, u32, *mut u32, *mut c_void) -> Status,
         set: unsafe extern "C" fn(Handle, u32, u32, *const c_void) -> Status,
@@ -296,6 +317,8 @@ mod mac {
         Some(Api {
             open: symbol!("AudioFileOpenWithCallbacks"),
             close: symbol!("AudioFileClose"),
+            file_get: symbol!("AudioFileGetProperty"),
+            packets: symbol!("AudioFileReadPacketData"),
             wrap: symbol!("ExtAudioFileWrapAudioFileID"),
             get: symbol!("ExtAudioFileGetProperty"),
             set: symbol!("ExtAudioFileSetProperty"),
@@ -364,6 +387,23 @@ mod mac {
         i64::try_from(source.len()).unwrap_or(i64::MAX)
     }
 
+    /// Frames of Opus that are decoded in front of a place: 80 ms, as RFC 7845
+    /// has it.
+    const BEFORE: u64 = 3840;
+
+    /// Where a file of Opus is read.
+    struct Opus {
+        decoder: aac::Decoder,
+        /// Frames of a packet.
+        each: usize,
+        /// The packet that is next, and room for it.
+        next: u64,
+        data: Vec<u8>,
+        /// Decoded, and how much of it has been given out.
+        ready: Vec<i16>,
+        used: usize,
+    }
+
     /// A sound file.
     pub struct Decoder {
         api: &'static Api,
@@ -372,6 +412,8 @@ mod mac {
         rate: f64,
         channels: u32,
         frames: u64,
+        /// Instead of `ext`, for that codec.
+        opus: Option<Opus>,
         /// What `file` reads; the file holds the address of the box.
         source: Box<Arc<dyn Source>>,
     }
@@ -390,6 +432,7 @@ mod mac {
                 rate: 0.0,
                 channels: 0,
                 frames: 0,
+                opus: None,
                 source: Box::new(source),
             };
             // SAFETY: the callbacks match the types; `this.source` lives until
@@ -430,6 +473,10 @@ mod mac {
             }
             this.rate = own.rate;
             this.channels = own.channels.min(2);
+            if own.id == code(b"opus") {
+                // Of more channels nobody tells the order here.
+                return (own.channels <= 2).then(|| this.open_opus()).flatten();
+            }
             let client = pcm(this.rate, this.channels);
             // SAFETY: `client` is a format of the size given.
             let status = unsafe {
@@ -461,6 +508,104 @@ mod mac {
             Some(this)
         }
 
+        /// Reads a packet into `into`, from its start on.
+        fn packet(&self, number: u64, into: &mut Vec<u8>) -> bool {
+            into.resize(aac::MAX_PACKET, 0);
+            let (mut size, mut one) = (into.len() as u32, 1);
+            let mut told = Packet::default();
+            let number = i64::try_from(number).unwrap_or(i64::MAX);
+            // SAFETY: there is room for `size` bytes and for one description.
+            let status = unsafe {
+                let to = into.as_mut_ptr().cast();
+                (self.api.packets)(self.file, 0, &mut size, &mut told, number, &mut one, to)
+            };
+            into.truncate(size as usize);
+            status == 0 && one == 1
+        }
+
+        /// Opus in an MP4 file, of which the system neither tells the length nor
+        /// finds a place: so it is read packet by packet, as if all were as long
+        /// as the first.
+        fn open_opus(mut self) -> Option<Decoder> {
+            let mut packets = 0u64;
+            let mut size = 8;
+            // SAFETY: the property is a `UInt64`.
+            let status = unsafe {
+                let to = (&mut packets as *mut u64).cast();
+                (self.api.file_get)(self.file, code(b"pcnt"), &mut size, to)
+            };
+            let mut data = Vec::new();
+            if status != 0 || !self.packet(0, &mut data) {
+                return None;
+            }
+            let each = aac::opus_frames(&data)?;
+            let mut head = b"OpusHead\x01".to_vec();
+            head.extend([self.channels as u8, 0, 0, 0x80, 0xbb, 0, 0, 0, 0, 0]);
+            let config = aac::Config::of(aac::Codec::Opus, &head)?;
+            self.rate = f64::from(config.rate());
+            self.frames = packets.checked_mul(each as u64).filter(|&f| f > 0)?;
+            self.opus = Some(Opus {
+                decoder: aac::Decoder::open(&config)?,
+                each,
+                next: 0,
+                data,
+                ready: Vec::new(),
+                used: 0,
+            });
+            Some(self)
+        }
+
+        /// Goes to a frame of Opus. What is before it is decoded, too, as each
+        /// packet needs some before it.
+        fn seek_opus(&mut self, frame: u64) -> bool {
+            let channels = self.channels as usize;
+            let Some(opus) = &mut self.opus else {
+                return false;
+            };
+            let first = frame.saturating_sub(BEFORE) / opus.each as u64;
+            let skip = frame - first * opus.each as u64;
+            (opus.next, opus.used) = (first, 0);
+            opus.ready.clear();
+            let mut left = skip as usize * channels;
+            while left > 0 {
+                let mut some = [0; 4096];
+                let n = left.min(some.len());
+                match self.read_opus(&mut some[..n]) {
+                    0 => return true,
+                    frames => left -= (frames * channels).min(left),
+                }
+            }
+            true
+        }
+
+        fn read_opus(&mut self, into: &mut [i16]) -> usize {
+            let channels = self.channels as usize;
+            let mut done = 0;
+            // Out of `self`, whose file is read meanwhile.
+            let Some(mut opus) = self.opus.take() else {
+                return 0;
+            };
+            while done < into.len() {
+                let rest = opus.ready.get(opus.used..).unwrap_or_default();
+                let n = rest.len().min(into.len() - done);
+                if n > 0 {
+                    into[done..done + n].copy_from_slice(&rest[..n]);
+                    (done, opus.used) = (done + n, opus.used + n);
+                    continue;
+                }
+                opus.ready.clear();
+                opus.used = 0;
+                let more = opus.next.saturating_mul(opus.each as u64) < self.frames;
+                if !more || !self.packet(opus.next, &mut opus.data) {
+                    break;
+                }
+                opus.next += 1;
+                opus.decoder.decode(&opus.data, &mut opus.ready);
+            }
+            self.opus = Some(opus);
+            done / channels.max(1)
+        }
+
         /// Samples per second.
         pub fn rate(&self) -> f64 {
             self.rate
@@ -478,7 +623,11 @@ mod mac {
 
         /// Goes to a frame.
         pub fn seek(&mut self, frame: u64) -> bool {
-            let frame = i64::try_from(frame.min(self.frames)).unwrap_or(0);
+            let frame = frame.min(self.frames);
+            if self.opus.is_some() {
+                return self.seek_opus(frame);
+            }
+            let frame = i64::try_from(frame).unwrap_or(0);
             // SAFETY: `ext` is open.
             unsafe { (self.api.seek)(self.ext, frame) == 0 }
         }
@@ -487,6 +636,9 @@ mod mac {
         /// frames; 0 at the end and for damaged data.
         pub fn read(&mut self, into: &mut [i16]) -> usize {
             let room = into.len() / self.channels.max(1) as usize;
+            if self.opus.is_some() {
+                return self.read_opus(&mut into[..room * self.channels as usize]);
+            }
             let mut frames = u32::try_from(room).unwrap_or(0).min(1 << 16);
             if frames == 0 {
                 return 0;
@@ -712,6 +864,7 @@ mod mac {
             assert_eq!(offset_of!(Buffer, data), 8);
             assert_eq!(size_of::<BufferList>(), 24);
             assert_eq!(size_of::<Format>(), 40);
+            assert_eq!(size_of::<Packet>(), 16);
             assert_eq!(offset_of!(QueueBuffer, data), 8);
             assert_eq!(offset_of!(QueueBuffer, size), 16);
             assert_eq!(offset_of!(QueueBuffer, descriptions_count), 48);
