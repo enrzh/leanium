@@ -84,6 +84,7 @@ mod crypto;
 mod css_selectors;
 mod databases;
 mod desk;
+mod editing;
 mod error;
 mod event_loop;
 mod events;

@@ -509,7 +509,7 @@
     },
     KeyboardEvent: modifierState,
     PointerEvent: { getCoalescedEvents() { return []; }, getPredictedEvents() { return []; } },
-    InputEvent: { getTargetRanges() { return []; } },
+    InputEvent: { getTargetRanges() { return internals.targetRanges?.(this) ?? []; } },
   };
   // Name -> parent and fields.
   let eventTable;

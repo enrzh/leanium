@@ -109,6 +109,7 @@ fn prepare(scope: &mut v8::PinScope, state: &mut State) -> Vec<Candidate> {
             .iter()
             .chain(&state.running)
             .chain(&state.kept)
+            .chain(state.editing.held())
             .copied(),
     );
     state.observers.held_nodes(&mut listed);

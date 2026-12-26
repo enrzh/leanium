@@ -520,7 +520,7 @@ impl State {
     }
 
     /// `replaceData`, and all that comes down to it.
-    fn replace_data(
+    pub(crate) fn replace_data(
         &mut self,
         node: NodeId,
         offset: usize,

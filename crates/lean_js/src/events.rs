@@ -208,6 +208,19 @@ pub enum EventData {
         /// Whether an input method is at work.
         is_composing: bool,
     },
+    /// `InputEvent` where a page can be edited: with all that `Input` has, and more.
+    Edit {
+        /// `inputType`
+        input_type: String,
+        /// `data`
+        data: Option<String>,
+        /// Whether an input method is at work.
+        is_composing: bool,
+        /// `dataTransfer`, for what comes from the clipboard. It can be read.
+        transfer: Option<Transfer>,
+        /// `getTargetRanges()`: what will be different.
+        ranges: Vec<lean_dom::StaticRange>,
+    },
     /// `CompositionEvent`
     Composition {
         /// `data`: the text so far.
@@ -541,7 +554,7 @@ fn takes_text(doc: &Document, element: NodeId) -> bool {
             ];
             OTHERS.iter().any(|o| kind.eq_ignore_ascii_case(o))
         }),
-        _ => attribute("contenteditable").is_some_and(|v| !v.eq_ignore_ascii_case("false")),
+        _ => lean_dom::editing_host(doc, element, false).is_some(),
     }
 }
 
@@ -859,6 +872,18 @@ impl EventData {
                 out.push(Arg::Text(data));
                 8
             }
+            EventData::Edit { input_type, data, is_composing, transfer, ranges } => {
+                out.push(Arg::Text(input_type));
+                out.push(data.as_deref().map_or(Arg::Nothing, Arg::Text));
+                out.push(Arg::Flag(*is_composing));
+                match transfer {
+                    Some(t) => transfer_args(t, TransferAccess::Read, &mut out),
+                    None => out.push(Arg::Nothing),
+                }
+                let ends = ranges.iter().flat_map(|r| [r.start, r.end]);
+                out.push(Arg::List(ends.flat_map(|b| [Arg::Node(b.node), Arg::Number(b.offset as f64)]).collect()));
+                11
+            }
             EventData::Clipboard(transfer, access) => {
                 transfer_args(transfer, *access, &mut out);
                 9
@@ -877,6 +902,7 @@ impl EventData {
     fn transfer(&self) -> Option<&Transfer> {
         match self {
             EventData::Drag(_, t, _) | EventData::Clipboard(t, _) => Some(t),
+            EventData::Edit { transfer, .. } => transfer.as_ref(),
             _ => None,
         }
     }

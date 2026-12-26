@@ -746,12 +746,13 @@ impl State {
         // Often called for each of many small trees.
         let mut nodes = std::mem::take(&mut self.scratch);
         subtree(&self.doc, root, &mut nodes);
-        let special = !self.pinned.is_empty() || !self.running.is_empty() || !self.kept.is_empty();
+        let special = !self.pinned.is_empty() || !self.running.is_empty() || !self.kept.is_empty() || !self.editing.held().is_empty();
         let held = |n: &NodeId| {
             self.wrappers.get(*n).is_some()
                 || (special
                     && (self.pinned.contains(n)
                         || self.running.contains(n)
+                        || self.editing.held().contains(n)
                         || self.kept.contains(n)))
         };
         if !nodes.iter().any(held) {

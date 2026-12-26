@@ -2208,11 +2208,7 @@
     set translate(v) { putAttr(this, 'translate', v ? 'yes' : 'no'); },
     get contentEditable() { return ownAttr(this, 'contenteditable') ?? 'inherit'; },
     set contentEditable(v) { putAttr(this, 'contenteditable', v); },
-    get isContentEditable() {
-      const holder = this.closest('[contenteditable]');
-      const v = holder ? ownAttr(holder, 'contenteditable') : undefined;
-      return v !== undefined && v !== 'false';
-    },
+    get isContentEditable() { return rare(7).edit(4, this) === true; },
     get innerText() { return renderedText(this); },
     set innerText(text) {
       if (apply(localNameOf, this, []) === 'script') return void rare(8).setScriptText(this, text, 'HTMLScriptElement innerText');
@@ -3183,6 +3179,7 @@
         dispatch(document, new Event('selectionchange'), true);
       });
     };
+    internals.selectionMoved = selected;
     class Range extends NodeRange {
       #id;
       constructor() {
@@ -3658,8 +3655,11 @@
     get scrollingElement() { return this.documentElement; },
     get dir() { return this.documentElement?.dir ?? ''; },
     set dir(v) { if (this.documentElement) putAttr(this.documentElement, 'dir', v); },
-    get designMode() { return 'off'; },
-    set designMode(v) {},
+    get designMode() { return this === document && rare(7).edit(5) ? 'on' : 'off'; },
+    set designMode(v) {
+      v = apply(toLowerCase, `${v}`, []);
+      if (this === document && (v === 'on' || v === 'off')) rare(7).edit(6, v === 'on');
+    },
     get doctype() {
       for (let n = this.firstChild; n; n = n.nextSibling) if (n.nodeType === 10) return n;
       return null;
@@ -3777,9 +3777,9 @@
       }
       return new (the('CaretPosition'))(only, element, 0);
     },
-    execCommand() { return false; },
-    queryCommandSupported() { return false; },
-    queryCommandEnabled() { return false; },
+    execCommand(name, ui = false, value = '') { return this === document && internals.runCommand(`${name}`, value); },
+    queryCommandSupported(name) { return rare(7).edit(7, `${name}`); },
+    queryCommandEnabled(name) { return this === document && internals.canCommand(`${name}`); },
     exitFullscreen() { return fullscreen().leave(this); },
     write(...text) { writeParts(this, text, ''); },
     writeln(...text) { writeParts(this, text, '\n'); },
