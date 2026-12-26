@@ -133,3 +133,21 @@ fn a_font_that_the_host_has_given_away_is_loaded_again() {
     assert_eq!(asked(&host), "show 2");
     check(&mut js, &[("[a.status, b.status].join()", "loaded,loaded")]);
 }
+
+/// A page cannot see who waits, so the memory has to tell.
+#[test]
+fn nobody_waits_for_a_font_that_is_none() {
+    const COUNT: usize = 20_000;
+    let (mut js, host) = page();
+    let round = format!("for (let i = 0; i < {COUNT}; i++) document.fonts.load('nonsense').catch(() => {{}})");
+    let mut used = || {
+        eval(&mut js, &round);
+        js.collect_garbage();
+        js.memory_usage().heap_used
+    };
+    // What the first one leaves behind is there once.
+    let (_, before, after) = (used(), used(), used());
+    // Each would be a promise, its function and an entry of a map, more than 100 bytes.
+    assert!(after.saturating_sub(before) < COUNT * 40, "{before} {after}");
+    assert_eq!(asked(&host), "");
+}

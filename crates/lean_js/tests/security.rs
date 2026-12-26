@@ -1103,6 +1103,11 @@ fn replaced_functions_see_nothing_from_inside() {
       const kept = getOwnPropertyDescriptor(Array.prototype, 'constructor');
       defineProperty(Array.prototype, 'constructor', { ...kept, value: { [Symbol.species]: species } });
       undo[undo.length] = [Array.prototype, 'constructor', kept];
+      // `then` and `await` ask a promise for the same.
+      const NativePromise = Promise;
+      const speciesOfPromise = function (run) { const made = new NativePromise(run); if (on && !busy) { note(run, 'species of a promise'); note(made, 'species of a promise'); } return made; };
+      undo[undo.length] = [Promise.prototype, 'constructor', getOwnPropertyDescriptor(Promise.prototype, 'constructor')];
+      defineProperty(Promise.prototype, 'constructor', { get() { if (on && !busy) note(this, 'constructor of a promise'); return { [Symbol.species]: speciesOfPromise }; }, configurable: true });
       defineProperty(Object.prototype, 'then', {
         get() { if (on && !busy) note(this, 'then'); },
         set(value) { defineProperty(this, 'then', { value, writable: true, enumerable: true, configurable: true }); },
@@ -1169,8 +1174,39 @@ fn replaced_functions_see_nothing_from_inside() {
         }
     }
     let end = "on = false; delete Object.prototype.then; for (let i = undo.length - 1; i >= 0; i--) defineProperty(undo[i][0], undo[i][1], undo[i][2]); seen.length > 5000";
-    check(&mut js, &[(end, "true"), ("found()", "")]);
+    check(&mut js, &[(end, "true")]);
+    // Who has a promise has what it comes to.
+    let values = "for (const v of new Set(seen.slice())) \
+                  try { if (Object.prototype.toString.call(v) === '[object Promise]') Promise.prototype.then.call(v, (x) => note(x, 'a promise'), (x) => note(x, 'a promise')) } catch {} 0";
+    check(&mut js, &[("from.includes('constructor of a promise')", "true"), (values, "0")]);
+    js.run_until_idle(Duration::from_millis(200));
+    check(&mut js, &[("found()", "")]);
     }
+}
+
+/// Those that the prelude waits for with `whenSettled`, or takes with `Promise.resolve`.
+#[test]
+fn promises_from_inside_do_not_ask_for_a_constructor() {
+    let mut js = JsRuntime::new(JsConfig::default(), Box::new(Painter), lean_dom::parse_html(b"<p>x", None), "https://example.com/").unwrap();
+    const WATCH: &str = "var asked = 0, out = [];
+        const kept = [[Promise.prototype, 'constructor'], [Promise, Symbol.species]].map(([o, k]) => [o, k, Object.getOwnPropertyDescriptor(o, k)]), Native = Promise;
+        const watch = () => { for (const [o, k] of kept) Object.defineProperty(o, k, { get() { asked++; return Native }, configurable: true }) };
+        const end = () => { for (const [o, k, d] of kept) Object.defineProperty(o, k, d) };
+        watch(); Promise.reject(0).then(() => {}, () => {}); const works = asked; asked = 0; works > 0";
+    check(&mut js, &[(WATCH, "true")]);
+    let uses = "const face = new FontFace('x', 'url(x)');
+        const reader = new ReadableStream({ pull(c) { c.enqueue('piece'); c.close() } }).getReader(); const read = reader.read();
+        let sink; const written = new WritableStream({ write(v) { sink = v } }).getWriter().write('text');
+        const pipe = ReadableStream.from(['a']).pipeTo(new WritableStream({ write(v) { out.push(v) } })); 0";
+    check(&mut js, &[(uses, "0")]);
+    js.run_until_idle(Duration::from_millis(200));
+    // Nothing is left on those that the page gets, and they do what they should.
+    let after = "const seen = asked; end();
+        const own = [face.loaded, read, written, pipe].some((p) => Object.hasOwn(p, 'constructor') || !(p instanceof Promise));
+        read.then((r) => out.push(r.value)); [seen, own, sink].join()";
+    check(&mut js, &[(after, "0,false,text")]);
+    js.run_until_idle(Duration::from_millis(200));
+    check(&mut js, &[("out.join()", "a,piece")]);
 }
 
 /// The functions of a frame outlive it: they may no more than before.

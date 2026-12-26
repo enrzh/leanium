@@ -181,12 +181,45 @@
   // Promises. What is made here is what the page knows as such, but `then`, the
   // constructor and its functions are those from before any script of the page.
   const { Promise: NativePromise, queueMicrotask } = window;
-  const { then: promiseThen } = NativePromise.prototype;
-  const whenSettled = (promise, done, failed) => apply(promiseThen, promise, [done, failed]);
+  const { prototype: promisePrototype } = NativePromise;
+  const { then: promiseThen } = promisePrototype;
+  // `then` asks the promise for its constructor and that for a species, and `resolve` asks
+  // for the first. A page can put a getter there, which would get the promise. As long as it
+  // has not, nothing is done, for V8 is faster then.
+  const { species } = Symbol;
+  const { get: speciesOfPromise } = getOwnPropertyDescriptor(NativePromise, species);
+  const isPromiseUntouched = () => {
+    const made = getOwnPropertyDescriptor(promisePrototype, 'constructor');
+    if (made === undefined || !Object.hasOwn(made, 'value') || made.value !== NativePromise) return false;
+    const kind = getOwnPropertyDescriptor(NativePromise, species);
+    return kind !== undefined && Object.hasOwn(kind, 'get') && kind.get === speciesOfPromise;
+  };
+  // Else the promise has a constructor of its own for as long as `f` runs, which is nothing
+  // of the page. Only one that the page has frozen cannot get it, so the page has that.
+  const withConstructor = (promise, constructor, f) => {
+    const own = getOwnPropertyDescriptor(promise, 'constructor');
+    if (!Reflect.defineProperty(promise, 'constructor', { __proto__: null, value: constructor, configurable: true })) return f();
+    try {
+      return f();
+    } finally {
+      if (own === undefined) Reflect.deleteProperty(promise, 'constructor');
+      else Reflect.defineProperty(promise, 'constructor', setPrototypeOf(own, null));
+    }
+  };
+  const whenSettled = (promise, done, failed) => {
+    const run = () => apply(promiseThen, promise, [done, failed]);
+    const isPlain = getPrototypeOf(promise) === promisePrototype && !Object.hasOwn(promise, 'constructor') && isPromiseUntouched();
+    // Without a constructor it is that of V8.
+    return isPlain ? run() : withConstructor(promise, undefined, run);
+  };
   const { resolve: promiseResolve, reject: promiseReject } = NativePromise;
   const Promise = function (run) { return new NativePromise(run); };
   defineProperty(Promise, 'prototype', { __proto__: null, value: NativePromise.prototype });
-  Promise.resolve = (value) => apply(promiseResolve, NativePromise, [value]);
+  Promise.resolve = (value) => {
+    const run = () => apply(promiseResolve, NativePromise, [value]);
+    const isAsked = typeof value === 'object' && value !== null && !isPromiseUntouched() && getPrototypeOf(value) === promisePrototype;
+    return isAsked ? withConstructor(value, NativePromise, run) : run();
+  };
   Promise.reject = (error) => apply(promiseReject, NativePromise, [error]);
   Promise.withResolvers = () => {
     const d = {};
