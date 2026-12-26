@@ -5884,7 +5884,7 @@ fn only_controls_with_text_have_a_placeholder() {
     );
     let cx = StyleContext::new(1000.0, 500.0);
     let sheets = collect_sheets(&doc, &cx);
-    let map = compute_styles(&doc, &cx, &sheets);
+    let map = compute_styles(&doc, &cx);
     let node = |tag: &str| {
         let mut all = doc.descendants(doc.root());
         all.find(|&n| doc.tag_name(n) == Some(tag)).unwrap()
@@ -5901,4 +5901,27 @@ fn only_controls_with_text_have_a_placeholder() {
     }
     assert!(map.placeholder(&doc, node("li")).is_none());
     assert_eq!(color(map.marker(node("li"))).as_deref(), Some("rgb(255, 0, 0)"));
+}
+
+#[test]
+fn highlights_of_many_elements_are_as_asked_one_by_one() {
+    let html = "<!doctype html><style>::selection { background: lime } .a::selection { color: red }
+          b::selection { background: blue; color: currentcolor } i { color: teal }</style>
+          <div class=a><p>x <b>y <i>z</i></b></p><i>u</i></div><p><i>v</i></p>";
+    let doc = parse_html(html.as_bytes(), Some("utf-8"));
+    let cx = StyleContext::new(1000.0, 500.0);
+    let sheets = collect_sheets(&doc, &cx);
+    let map = compute_styles(&doc, &cx);
+    let all: Vec<NodeId> = doc.descendants(doc.root()).filter(|&n| doc.is_element(n)).collect();
+    let found = map.selections(&doc, &cx, &sheets, &all);
+    assert_eq!(found.len(), all.len());
+    for (&n, style) in all.iter().zip(&found) {
+        let one = map.pseudo_style(&doc, &cx, &sheets, n, "selection");
+        assert_eq!(style.as_deref(), one.as_deref(), "{:?}", doc.tag_name(n));
+    }
+    // Nothing is looked at without a rule.
+    let doc = parse_html(b"<!doctype html><style>p { color: red }</style><p>x", Some("utf-8"));
+    let sheets = collect_sheets(&doc, &cx);
+    let all: Vec<NodeId> = doc.descendants(doc.root()).filter(|&n| doc.is_element(n)).collect();
+    assert!(compute_styles(&doc, &cx).selections(&doc, &cx, &sheets, &all).is_empty());
 }

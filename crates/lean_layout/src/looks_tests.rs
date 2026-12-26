@@ -632,3 +632,47 @@ fn placeholders_follow_the_rules() {
         assert_eq!(hints(&list), want, "{name}={value}");
     }
 }
+
+/// Selected text is painted once more, on its own ground and in its colour.
+#[test]
+fn selected_text_has_a_look() {
+    let html = "<!DOCTYPE html><style>body{font-size:20px;color:blue} ::selection{background:lime;color:red}\
+         .n{user-select:none}</style><p>one two three</p><p class=n>none</p><p>four</p>";
+    let mut p = page(html);
+    let texts: Vec<NodeId> = {
+        let all = p.doc.descendants(p.doc.root());
+        all.filter(|n| p.doc.text(*n).is_some_and(|t| t == "one two three" || t == "four")).collect()
+    };
+    let at = |i: usize, offset| crate::TextPosition { node: texts[i], offset };
+    let cx = lean_style::StyleContext::new(800.0, 600.0);
+    let sheets = lean_style::collect_sheets(&p.doc, &cx);
+    let styles = lean_style::compute_styles(&p.doc, &cx);
+    let before = hints(&p.paint());
+    let doc = &p.doc;
+    let find = |ids: &[NodeId]| styles.selections(doc, &cx, &sheets, ids);
+    let (all, plain, new) = p.out.choose(doc, &fonts(), at(0, 4), at(1, 4), find);
+    assert_eq!((all.len(), plain.len(), new), (2, 0, true));
+    assert_eq!(all, p.out.selection_rects(doc, &fonts(), at(0, 4), at(1, 4)));
+    let list = p.out.display_list(&fonts(), Rect::new(0.0, 0.0, 800.0, 600.0));
+    let red = hints(&list).iter().filter(|h| h.1 == [255, 0, 0, 255]).count();
+    let blue = hints(&list).iter().filter(|h| h.1 == [0, 0, 255, 255]).count();
+    // The first beside and in the selection; the last only there.
+    assert_eq!((red, blue), (2, 3));
+    let lime = Color::rgb(0, 255, 0);
+    let ground = list.commands().iter().filter_map(|c| match c {
+        Command::FillRect(r, c) if *c == lime => Some(*r),
+        _ => None,
+    });
+    let ground: Vec<Rect> = ground.collect();
+    assert_eq!(ground.len(), 2);
+    for (a, b) in ground.iter().zip(&all) {
+        assert!((a.x - b.x).abs() < 0.01 && (a.width - b.width).abs() < 0.01);
+        assert!((a.y - b.y).abs() < 0.01 && (a.height - b.height).abs() < 0.01);
+    }
+    let (_, _, new) = p.out.choose(doc, &fonts(), at(0, 4), at(1, 4), find);
+    assert!(!new);
+    // Without a style it is for others to mark.
+    let (all, plain, new) = p.out.choose(doc, &fonts(), at(0, 4), at(1, 4), |_| Vec::new());
+    assert!(all == plain && new && !p.out.choose_nothing());
+    assert_eq!(hints(&p.paint()), before);
+}

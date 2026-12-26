@@ -341,6 +341,10 @@ impl RuleSet {
         true
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.backdrop.is_empty() && self.buckets.iter().all(|b| b.is_empty())
+    }
+
     /// Notes what a rule needs that is kept elsewhere or added next.
     pub fn note(&mut self, s: &Selector<Selectors>) {
         let (has, defined) = uses(s);

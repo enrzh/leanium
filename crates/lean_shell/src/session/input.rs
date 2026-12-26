@@ -170,7 +170,7 @@ pub(super) struct Input {
     pub(super) selection: Option<Selection>,
     pub(super) selecting_page: bool,
     /// Its rectangles in a layout.
-    pub(super) marks: Option<(Selection, u64, Vec<Rect>)>,
+    pub(super) marks: super::highlight::Marks,
     pub(super) gesture: Gesture,
     /// What the wheel was last told to, where the pointer was, and when.
     wheeled: Option<Wheeled>,
@@ -1957,7 +1957,12 @@ impl PageSession<'_> {
         let host = self.host_now().map(|h| h.node);
         let mut out = Overlay::default();
         out.selection = self.selection_marks();
-        let Some(focus) = self.input.focus.or(host).filter(|_| out.selection.is_empty()) else { return out };
+        let selects = !out.selection.is_empty();
+        if self.input.marks.is_styled && !self.has_chosen() {
+            // The page paints those itself.
+            out.selection = self.input.marks.plain.clone();
+        }
+        let Some(focus) = self.input.focus.or(host).filter(|_| !selects) else { return out };
         let Some((rect, fixed)) = self.rect_of(focus) else { return out };
         out.fixed = fixed;
         // Controls that the page has styled show the focus themselves.

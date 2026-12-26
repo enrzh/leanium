@@ -152,7 +152,8 @@ impl PageSession<'_> {
         }
         let scroll = if marks.fixed { (0.0, 0.0) } else { self.view.borrow().scroll };
         let (x, y) = (point.0 + scroll.0, point.1 + scroll.1);
-        let on = marks.selection.iter().any(|r| x >= r.x && x < r.right() && y >= r.y && y < r.bottom());
+        let on = if on_page { self.selection_marks() } else { marks.selection };
+        let on = on.iter().any(|r| x >= r.x && x < r.right() && y >= r.y && y < r.bottom());
         on.then(|| edit.map(|e| e.0).or_else(|| self.host_now().map(|h| h.node)))
     }
 
