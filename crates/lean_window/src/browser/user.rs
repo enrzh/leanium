@@ -185,6 +185,10 @@ impl Browser {
             self.choose_file(Wanted::Bookmarks);
             return true;
         }
+        if pairs.iter().any(|p| p.0 == "filter-file" && p.1 == "open") {
+            self.choose_file(Wanted::Filters);
+            return true;
+        }
         if pairs.iter().any(|p| p.0 == "history" && p.1 == "open") {
             self.load(index, Navigation::to("about:history"), Kind::New, now);
             return true;
@@ -198,7 +202,7 @@ impl Browser {
         }
         let mut all = true;
         for (key, value) in &pairs {
-            all &= self.forget_permission(key, value) || self.change_passwords(key, value) || self.set(key, value);
+            all &= self.forget_permission(key, value) || self.change_passwords(key, value) || self.change_filters(key, value) || self.set(key, value);
         }
         if !all {
             self.tell("Not everything was a setting".into());

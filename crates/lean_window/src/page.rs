@@ -37,6 +37,7 @@ use lean_paint::{DeviceRect, DisplayList, RasterAssets, Rect};
 use lean_shell::session::{
     Arrived, Cancel, Command, FormValue, Hold, MouseKind, Navigation, Overlay, PageSession, Reply, SessionMemory, SessionOptions, Update,
 };
+use lean_shell::blocker::Tally;
 use lean_shell::dialogs::{Answer, Dialogs, Question};
 use lean_shell::download::Offer;
 use lean_shell::security::{Permission, PermissionAsk};
@@ -184,6 +185,8 @@ pub enum PageEvent {
     NoPage(Option<Offer>),
     /// The document has arrived; scripts and layout follow.
     Loaded,
+    /// Before [`Loaded`](Self::Loaded): where the blocker counts what it refuses on the page.
+    Tally(Arc<Tally>),
     /// A layout is ready to be painted.
     Layout(Box<LayoutInfo>),
     /// Caret, selection or focus ring moved.
@@ -565,6 +568,7 @@ fn run(
             }
         }
     }
+    post.send(PageEvent::Tally(arrived.judge().tally()));
     post.send(PageEvent::Loaded);
     let builtin = failed || pages::builtin(&to.url).is_some();
     // The fragment is not sent to the server and may be missing after a redirect.

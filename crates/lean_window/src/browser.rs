@@ -59,6 +59,7 @@ pub use spelling::{Checker, WhenChecked};
 mod access;
 mod asks;
 mod blink;
+mod blocker;
 mod copy;
 mod dialogs;
 mod files;
@@ -297,6 +298,8 @@ struct Live {
     marked: (usize, usize),
     /// The picture for the tab.
     icon: Option<ui::Icon>,
+    /// What the blocker has refused.
+    tally: Option<Arc<lean_shell::blocker::Tally>>,
 }
 
 /// A page on its way. The current page stays visible until it can be shown.
@@ -919,6 +922,8 @@ pub struct Browser {
     clear_until: Option<Instant>,
     /// The bar tells the size of the page; see `zoom.rs`.
     zoom_until: Option<Instant>,
+    /// What the bar says of the blocker.
+    refused: Option<(u32, bool)>,
     /// The window is being closed; see `leave.rs`.
     quit: leave::Quit,
     loading_at: Option<Instant>,
@@ -1107,6 +1112,7 @@ impl Browser {
             tidy_at: None,
             clear_until: None,
             zoom_until: None,
+            refused: None,
             quit: Default::default(),
             loading_at: None,
             input_at: None,
@@ -1134,6 +1140,7 @@ impl Browser {
             stats: FrameStats::default(),
         };
         b.set_size(size, scale);
+        b.start_blocker();
         if !saved.tabs.is_empty() {
             b.tabs = saved.tabs.into_iter().map(Tab::asleep).collect();
             b.active = saved.active.min(b.tabs.len() - 1);
@@ -2178,6 +2185,7 @@ impl Browser {
         }
         self.keep_session(now);
         self.keep_visits(now);
+        self.tend_blocker();
     }
 
     fn advance(&mut self, now: Instant) {
@@ -2476,6 +2484,11 @@ impl Browser {
                 self.on_dialog(index, id, *question);
                 self.leave_waits(index, now);
             }
+            PageEvent::Tally(tally) => match (&mut t.loading, &mut t.shown) {
+                (Some(l), _) if from_loading => l.live.tally = Some(tally),
+                (_, Some(s)) => s.live.tally = Some(tally),
+                _ => {}
+            },
             PageEvent::Icon(icon) => {
                 let live = match (&mut t.loading, &mut t.shown) {
                     (Some(l), _) if from_loading => &mut l.live,
@@ -3373,6 +3386,7 @@ impl Browser {
                 self.selecting = true;
                 self.toolbar_dirty = true;
             }
+            Some(Zone::UrlBar) if self.press_refusals(x, now) => {}
             Some(Zone::UrlBar) => self.focus_address(),
             None if self.press_vault(now) => {}
             // As on every Mac. Elsewhere Control opens links in new tabs.
@@ -4089,6 +4103,7 @@ impl Browser {
                 downloads: !self.downloads.is_empty(),
                 full: full.as_ref(),
                 zoom: self.zoom_notice(),
+                refused: self.refused,
                 asks: asks.as_ref(),
             };
             self.toolbar.draw(&state, w, self.scale);

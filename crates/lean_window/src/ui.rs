@@ -116,6 +116,8 @@ pub struct State<'a> {
     pub full: Option<&'a FullscreenName>,
     /// The size of the page in percent, for a moment after it has changed.
     pub zoom: Option<u32>,
+    /// How many files of the page the blocker has refused, and whether it is off for the site.
+    pub refused: Option<(u32, bool)>,
     /// The question to the user, beside the address.
     pub asks: Option<&'a Asks>,
 }
@@ -235,6 +237,14 @@ pub(crate) fn answer_at(width: f32, x: f32) -> Option<Answer> {
 /// what is right of the field.
 pub(crate) fn on_end_of_find(width: f32, x: f32, y: f32) -> bool {
     (TABS..HEIGHT).contains(&y) && (width - 8.0 - 28.0..width - 8.0).contains(&x)
+}
+
+/// Room for what the blocker says at the end of the address field.
+const REFUSALS: f32 = 104.0;
+
+/// Whether a place in the address field is there. `width` is without what is right of the field.
+pub(crate) fn on_refusals(width: f32, x: f32) -> bool {
+    width - 8.0 - URL_X > 2.0 * REFUSALS && (width - 8.0 - REFUSALS..width - 8.0).contains(&x)
 }
 
 /// Where the tabs begin, and how much of the strip is left behind the last thing in it.
@@ -627,6 +637,11 @@ impl Toolbar {
             let wide = self.width_of(&says);
             self.text(&mut l, &says, TEXT, field.right() - wide - 14.0, field.y + 15.0, ACCENT);
             room = (room - wide - 14.0).max(0.0);
+        } else if let Some((count, is_off)) = s.refused.filter(|_| !focused && field.width > 2.0 * REFUSALS) {
+            let says = if is_off { "Blocker off".to_owned() } else { format!("{count} blocked") };
+            let wide = self.width_of(&says);
+            self.text(&mut l, &says, TEXT, field.right() - wide - 14.0, field.y + 15.0, FAINT);
+            room = (room - REFUSALS).max(0.0);
         }
         let caret = self.width_of(&text[..edit.caret()]);
         self.shift = if focused {
@@ -1015,6 +1030,7 @@ mod tests {
             find: None,
             full: None,
             zoom: None,
+            refused: Some((3, false)),
             asks: None,
         };
         t.draw(&state, 1600, 2.0);
