@@ -29,14 +29,13 @@ pub mod serve;
 #[cfg(test)]
 mod tests;
 
+use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-
-use lean_ipc::frame::Message;
-use lean_ipc::link::{Port, SendError};
-use lean_ipc::gl::Order;
-use std::os::fd::OwnedFd;
 use std::time::Duration;
+
+use lean_ipc::gl::Order;
+use lean_ipc::{Message, Port, SendError};
 
 pub use context::{Context, Frame};
 pub use lean_ipc::gl::Look;
@@ -83,7 +82,9 @@ fn push<M: Message>(port: &Port, about: u64, message: &M, file: Option<&OwnedFd>
         match port.send_with(about, message, files.into_iter().collect()) {
             Ok(()) => return true,
             // Who does not read is ended elsewhere.
-            Err(SendError::Full) => drop(port.flush(Duration::from_secs(1))),
+            Err(SendError::Full) => {
+                port.flush(Duration::from_secs(1));
+            }
             Err(_) => return false,
         }
     }

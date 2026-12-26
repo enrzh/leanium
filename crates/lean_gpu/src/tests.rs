@@ -381,7 +381,9 @@ fn a_page_process_that_breaks_the_rules_loses_the_context() {
     }
     // Numbers only rise.
     let (tell, heard) = mpsc::channel();
-    let tell = Box::new(move |number: u64, _: News, _: Option<std::os::fd::OwnedFd>| drop(tell.send(number)));
+    let tell = Box::new(move |number: u64, _: News, _: Option<std::os::fd::OwnedFd>| {
+        let _ = tell.send(number);
+    });
     let mut own = Own::open(office.clone(), [1, 1], Look::default(), "x", 5, tell).unwrap();
     assert!(own.send(5, Order::Painted).is_err() && own.send(6, Order::Painted).is_ok() && own.send(u32::MAX.into(), Order::Painted).is_err());
     assert_eq!((heard.recv_timeout(LATE), heard.recv_timeout(LATE)), (Ok(5), Ok(6)));

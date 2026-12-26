@@ -69,8 +69,9 @@ impl Relay {
     }
 
     #[cfg(test)]
-    pub(crate) fn within(self, office: Office) -> Relay {
-        Relay { office: Some(office), ..self }
+    pub(crate) fn within(mut self, office: Office) -> Relay {
+        self.office = Some(office);
+        self
     }
 
     /// An order from the page. Never waits.
