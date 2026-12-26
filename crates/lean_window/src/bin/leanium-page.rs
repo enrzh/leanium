@@ -534,7 +534,7 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
             }
             // About a frame that is gone.
             Some((_, Down::Far(_))) => {}
-            Some((_, Down::Socket(_) | Down::Decoder(_) | Down::Decoded(_) | Down::Speaker(_) | Down::Kept(_) | Down::Note(_) | Down::Done | Down::Bye)) => {}
+            Some((_, Down::Socket(_) | Down::Decoder(_) | Down::Decoded(_) | Down::Speaker(_) | Down::Kept(_) | Down::Note(_) | Down::Cast(_) | Down::Done | Down::Bye)) => {}
             None => {}
         }
         page.run(Instant::now());

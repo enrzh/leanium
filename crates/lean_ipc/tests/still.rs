@@ -481,6 +481,11 @@ fn what_documents_keep() {
     there_and_back(Down::Kept(Kept::News { area: 0, lost: true, bytes: Vec::new(), last: true }));
     there_and_back(Down::Note(Note::Stale(u64::MAX)));
     there_and_back(Down::Note(Note::Poll));
+    use lean_ipc::cast::{self, Cast, Heard};
+    there_and_back(Up::Cast(Cast::Join { channel: 1, document: 2, name: "\u{e4}".into() }));
+    there_and_back(Up::Cast(Cast::Leave(u64::MAX)));
+    there_and_back(Up::Cast(Cast::Say { channel: 1, bytes: vec![0; cast::MAX_PIECE], last: false }));
+    there_and_back(Down::Cast(Heard { bytes: vec![1], last: true }));
 
     let change = Change { ear: 9, area: 1, url: "\"x\"".into(), key: Some("\"k\"".into()), value: None };
     assert_eq!(Change::unpack(&change.pack()), Ok(change.clone()));
@@ -492,6 +497,7 @@ fn what_documents_keep() {
     assert_eq!(Cookies::unpack(&cookies.pack()), Ok(cookies));
 
     assert!(is_refused(&Up::Keep(Keep::Area { ear: 1, document: 0, engine: 0, area: 2, items: false })));
+    assert!(is_refused(&Up::Cast(Cast::Say { channel: 1, bytes: vec![0; cast::MAX_PIECE + 1], last: true })));
     assert!(is_refused(&Up::Keep(Keep::Change { bytes: vec![0; store::MAX_PIECE + 1], last: true })));
     assert!(is_refused(&Up::Keep(Keep::SetCookie { document: 0, url: url(), cookie: "a".repeat(store::MAX_COOKIE + 1) })));
     assert!(is_refused(&Up::Keep(Keep::Cookie { document: 0, url: "a".repeat(store::MAX_URL + 1) })));

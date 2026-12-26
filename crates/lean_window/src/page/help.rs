@@ -1,6 +1,6 @@
 //! What the browser does for a page in a process of its own that has no network,
 //! may start no other process and reaches no device, see `lean_shell::far`:
-//! WebSockets, decoders, loudspeakers, and what documents keep. All of it is taken in
+//! WebSockets, decoders, loudspeakers, what documents keep, and their channels. All of it is taken in
 //! by the thread that reads from the page process, and none of it makes that thread wait,
 //! except for the process itself, if that does not read answers about storage.
 //!
@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use lean_ipc::still::{Down, Up};
 use lean_net::WsBudget;
-use lean_shell::far::{Decoders, Keeper, Share, Speakers, Taken, MAX_SPEAKERS};
+use lean_shell::far::{Caster, Decoders, Keeper, Share, Speakers, Taken, MAX_SPEAKERS};
 use lean_shell::security::Documents;
 use lean_shell::TabStorage;
 
@@ -84,6 +84,7 @@ pub(super) struct Help {
     decoders: Decoders,
     speakers: Speakers,
     keeper: Keeper,
+    caster: Caster,
     flows: Arc<Flows>,
 }
 
@@ -93,7 +94,8 @@ impl Help {
     pub fn new(documents: Arc<Documents>, common: Common, flows: Arc<Flows>, tell: impl Fn(u64, Down) -> bool + Clone + Send + Sync + 'static) -> Help {
         let sockets = Sockets::new(documents.clone(), common.sockets, common.budget, tell.clone());
         let keeper = Keeper::new(documents.clone(), common.storage, tell.clone());
-        Help { documents, sockets, decoders: Decoders::new(tell.clone()), speakers: Speakers::new(common.speakers, tell), keeper, flows }
+        let caster = Caster::new(documents.clone(), tell.clone());
+        Help { documents, sockets, decoders: Decoders::new(tell.clone()), speakers: Speakers::new(common.speakers, tell), keeper, caster, flows }
     }
 
     /// Does what is for here; anything else is returned. After an error the page
@@ -107,6 +109,7 @@ impl Help {
             Up::Speaker(act) => self.speakers.act(about, act)?,
             Up::Keep(keep) => self.keeper.take(about, keep)?,
             Up::Query(query) => self.keeper.query(about, query)?,
+            Up::Cast(cast) => self.caster.take(cast)?,
             Up::Flow(word) => self.flows.hear(about, word),
             Up::Want(want) => {
                 // Before anything that is said of it.

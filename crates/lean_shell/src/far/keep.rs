@@ -61,7 +61,7 @@ static UNHEARD: Mutex<usize> = Mutex::new(0);
 /// One question to a database at a time.
 static QUERY: Mutex<()> = Mutex::new(());
 
-fn next_number() -> u64 {
+pub(super) fn next_number() -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(0);
     LAST.fetch_add(1, Ordering::Relaxed) + 1
 }

@@ -409,13 +409,41 @@ struct Member {
     name: String,
     mailbox: Weak<Mailbox>,
     id: u32,
+    /// Its messages go this way, and come from there.
+    far: Option<Far>,
+}
+
+/// What is called with each message for a channel, from any thread. It does not wait.
+pub type CastEar = Box<dyn Fn(Vec<u8>) + Send + Sync>;
+
+/// The way to whoever knows all channels of an origin, where the pages of that have
+/// processes of their own. See [`BroadcastGroup::through`].
+pub trait BroadcastLine: Send + Sync {
+    /// A channel with this name is opened. Returns a number for it, `None` if it cannot be.
+    fn join(&self, name: &str, ear: CastEar) -> Option<u64>;
+    /// It is closed.
+    fn leave(&self, channel: u64);
+    /// Says something to all others.
+    fn send(&self, channel: u64, data: &[u8]);
+}
+
+/// A channel that is open there.
+struct Far {
+    line: Arc<dyn BroadcastLine>,
+    channel: u64,
+}
+
+impl Drop for Far {
+    fn drop(&mut self) {
+        self.line.leave(self.channel);
+    }
 }
 
 /// Pages that hear each other on `BroadcastChannel`s, as far as they have the
 /// same origin. A host that shows several gives all of them the same group,
 /// see [`JsHost::broadcast_group`](crate::JsHost::broadcast_group).
 #[derive(Clone, Default)]
-pub struct BroadcastGroup(Arc<Mutex<Vec<Member>>>);
+pub struct BroadcastGroup(Arc<Mutex<Vec<Member>>>, Option<Arc<dyn BroadcastLine>>);
 
 impl std::fmt::Debug for BroadcastGroup {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -424,21 +452,44 @@ impl std::fmt::Debug for BroadcastGroup {
 }
 
 impl BroadcastGroup {
-    fn join(&self, origin: String, name: String, mailbox: &Arc<Mailbox>, id: u32) {
-        let mut members = lock(&self.0);
-        members.retain(|m| m.mailbox.strong_count() > 0);
-        members.push(Member {
-            origin,
-            name,
-            mailbox: Arc::downgrade(mailbox),
-            id,
+    /// The same for a document whose channels are known elsewhere: all that has the origin
+    /// of the document goes through `line`, and nothing of that is delivered here.
+    #[must_use]
+    pub fn through(&self, line: Arc<dyn BroadcastLine>) -> BroadcastGroup {
+        BroadcastGroup(self.0.clone(), Some(line))
+    }
+
+    /// `shared` is false if nobody but this page can have the origin.
+    fn join(&self, origin: String, shared: bool, name: String, mailbox: &Arc<Mailbox>, id: u32) {
+        let far = self.1.as_ref().filter(|_| shared).and_then(|line| {
+            let to = Arc::downgrade(mailbox);
+            let ear = move |data| {
+                if let Some(mailbox) = to.upgrade() {
+                    mailbox.push(Mail::Broadcast(id, Arc::new(data)));
+                }
+            };
+            Some(Far { channel: line.join(&name, Box::new(ear))?, line: line.clone() })
         });
+        let gone: Vec<Member> = {
+            let mut members = lock(&self.0);
+            let (gone, mut open): (Vec<_>, Vec<_>) = members.drain(..).partition(|m| m.mailbox.strong_count() == 0);
+            open.push(Member { origin, name, mailbox: Arc::downgrade(mailbox), id, far });
+            *members = open;
+            gone
+        };
+        // Not with the lock: it may take a moment to say so.
+        drop(gone);
     }
 
     fn leave(&self, mailbox: &Arc<Mailbox>, id: Option<u32>) {
         let own = Arc::as_ptr(mailbox);
-        let mut members = lock(&self.0);
-        members.retain(|m| m.mailbox.as_ptr() != own || id.is_some_and(|id| id != m.id));
+        let gone: Vec<Member> = {
+            let mut members = lock(&self.0);
+            let (open, gone) = members.drain(..).partition(|m| m.mailbox.as_ptr() != own || id.is_some_and(|id| id != m.id));
+            *members = open;
+            gone
+        };
+        drop(gone);
     }
 
     /// Sends to all other members of the channel.
@@ -450,6 +501,11 @@ impl BroadcastGroup {
             let Some(from) = members.iter().find(is_self) else {
                 return;
             };
+            if let Some(far) = &from.far {
+                let (line, channel) = (far.line.clone(), far.channel);
+                drop(members);
+                return line.send(channel, &data);
+            }
             members
                 .iter()
                 .filter(|m| m.name == from.name && m.origin == from.origin && !is_self(m))
@@ -813,12 +869,13 @@ pub(crate) fn join(scope: &mut v8::PinScope, name: String) -> Option<u32> {
     // none, not even to themselves in other pages.
     let origin = shared.origin();
     let of_page = |main: std::rc::Rc<crate::state::Shared>| main.origin() == origin;
-    let origin = if origin.text() == "null" && shared.place.main().is_none_or(of_page) {
+    let known = origin.text() != "null";
+    let origin = if !known && shared.place.main().is_none_or(of_page) {
         format!("opaque {:p}", Arc::as_ptr(&ports.family))
     } else {
         origin.key().to_owned()
     };
-    group.join(origin, name, &shared.mail, ports.last);
+    group.join(origin, known, name, &shared.mail, ports.last);
     Some(ports.last)
 }
 

@@ -20,6 +20,7 @@
 
 use crate::access::Tree;
 use crate::act::{Act, Tell};
+use crate::cast::{Cast, Heard};
 use crate::devices::{DecoderAct, DecoderNews, SpeakerAct, SpeakerNews};
 use crate::far_frame::Word;
 use crate::favor::{area_in, area_out, Area, Deed, Favor, Question, Reply, Saved, MAX_READ};
@@ -95,6 +96,8 @@ const QUERY: u16 = FIRST_OWN + 62;
 const KEPT: u16 = FIRST_OWN + 61;
 const NOTE: u16 = FIRST_OWN + 62;
 const BYE: u16 = FIRST_OWN + 63;
+// See `cast`, both ways.
+const CAST: u16 = FIRST_OWN + 67;
 
 // What the browser does for a page aside from showing it, both ways the same:
 // 64 to 95, and from 96 the numbers of `media` as they are.
@@ -221,6 +224,8 @@ pub enum Down {
     Kept(Kept),
     /// The same, urgent.
     Note(Note),
+    /// For a `BroadcastChannel`, whose number is in `about`, see [`crate::cast`].
+    Cast(Heard),
     /// The page is over, for whatever reason. Its scripts hear of it (`pagehide`), what it
     /// has still to say comes, and then the process ends. The browser does not wait long.
     Bye,
@@ -252,6 +257,7 @@ impl Message for Down {
             Down::Rest(_) => REST,
             Down::Kept(_) => KEPT,
             Down::Note(_) => NOTE,
+            Down::Cast(_) => CAST,
             Down::Bye => BYE,
         }
     }
@@ -299,6 +305,7 @@ impl Message for Down {
             Down::Rest(order) => order.write(to),
             Down::Kept(kept) => kept.write(to),
             Down::Note(note) => note.write(to),
+            Down::Cast(heard) => heard.write(to),
         }
     }
 
@@ -328,6 +335,7 @@ impl Message for Down {
             KEPT => Some(Rule::bulk(Kept::MAX)),
             NOTE => Some(Rule::urgent(Note::MAX)),
             BYE => Some(Rule::urgent(0)),
+            CAST => Some(Rule::bulk(Heard::MAX)),
             _ if MEDIA.contains(&kind) => media::News::rule(kind),
             _ => None,
         }
@@ -374,6 +382,7 @@ impl Message for Down {
             KEPT => Kept::read(from).map(Down::Kept),
             NOTE => Note::read(from).map(Down::Note),
             BYE => Ok(Down::Bye),
+            CAST => Heard::read(from).map(Down::Cast),
             _ if MEDIA.contains(&kind) => media::News::read(kind, from).map(Down::Decoded),
             _ => Err(Fault::Kind(kind)),
         }
@@ -448,6 +457,8 @@ pub enum Up {
     Keep(Keep),
     /// To a database.
     Query(Query),
+    /// Of the `BroadcastChannel`s of documents, see [`crate::cast`].
+    Cast(Cast),
 }
 
 impl Message for Up {
@@ -473,6 +484,7 @@ impl Message for Up {
             Up::Rest(_) => REST,
             Up::Keep(_) => KEEP,
             Up::Query(_) => QUERY,
+            Up::Cast(_) => CAST,
         }
     }
 
@@ -511,6 +523,7 @@ impl Message for Up {
             Up::Rest(reply) => reply.write(to),
             Up::Keep(keep) => keep.write(to),
             Up::Query(query) => query.write(to),
+            Up::Cast(cast) => cast.write(to),
             Up::Picture(news) => news.write(to),
         }
     }
@@ -538,6 +551,7 @@ impl Message for Up {
             // In one lane with `Tell`: a page may write something and go.
             KEEP => Some(Rule::urgent(Keep::MAX)),
             QUERY => Some(Rule::bulk(Query::MAX)),
+            CAST => Some(Rule::bulk(Cast::MAX)),
             _ if MEDIA.contains(&kind) => media::Order::rule(kind),
             // Not a change: there are no looks here.
             65..=67 => News::rule(kind),
@@ -575,6 +589,7 @@ impl Message for Up {
             REST => rest::Reply::read(from).map(Up::Rest),
             KEEP => Keep::read(from).map(Up::Keep),
             QUERY => Query::read(from).map(Up::Query),
+            CAST => Cast::read(from).map(Up::Cast),
             _ if MEDIA.contains(&kind) => media::Order::read(kind, from).map(Up::Decode),
             65..=67 => News::read(kind, from).map(Up::Picture),
             _ => Err(Fault::Kind(kind)),

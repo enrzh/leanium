@@ -1440,8 +1440,15 @@ impl JsHost for ShellHost {
 
     fn broadcast_group(&mut self) -> Option<BroadcastGroup> {
         // A sandboxed document only has the address of its origin.
-        let alone = self.security().origin().is_opaque();
-        (!alone).then(|| self.services.borrow().group.clone())
+        let services = self.services.borrow();
+        let security = &services.page.security;
+        if security.origin().is_opaque() {
+            return None;
+        }
+        let group = &services.group;
+        // In the process of a page, the browser knows who else there is.
+        let line = document_of(security).map(|document| Arc::new(crate::far::casts::Casts(document)));
+        Some(line.map_or_else(|| group.clone(), |line| group.through(line)))
     }
 
     fn keeps_code_cache(&mut self) -> bool {
