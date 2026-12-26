@@ -122,6 +122,7 @@ impl PageLoader {
             max_bytes: opts.max_document_bytes,
             cache_mode: opts.cache_mode,
             ahead: ahead.clone(),
+            served: false,
         };
         let (head, mut incoming) = Incoming::open(&self.client, ask).map_err(failed)?;
         if head.is_file {

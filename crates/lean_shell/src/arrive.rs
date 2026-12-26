@@ -148,6 +148,8 @@ pub(crate) struct Ask<'a> {
     pub saves: bool,
     /// Takes what the server announces before it answers.
     pub ahead: Ahead,
+    /// Service workers may answer.
+    pub served: bool,
 }
 
 /// The body of a document whose head is here. Dropping it ends the request.
@@ -176,6 +178,7 @@ impl Incoming {
         let (frame, cancel, ahead) = (ask.frame.cloned(), ask.cancel, ask.ahead);
         let framed = frame.is_some();
         let (theirs_to_end, saves, flow) = (cancel.clone(), ask.saves, Arc::<Flow>::default());
+        let served = ask.served;
         let (max_bytes, until, their_flow) = (ask.max_bytes, Instant::now() + ask.timeout, flow.clone());
         let thread = std::thread::spawn(lean_sys::same_job(move || {
             let send = |m| {
@@ -204,7 +207,7 @@ impl Incoming {
                     }
                 }
             };
-            let mut end = fetch_document(&client, &url, initiator.as_ref(), frame.as_ref(), post.as_ref(), limits, saves, &theirs_to_end, &ahead, &mut sink);
+            let mut end = fetch_document(&client, &url, initiator.as_ref(), frame.as_ref(), post.as_ref(), limits, saves, &theirs_to_end, &ahead, served, &mut sink);
             if let Some(why) = refused {
                 end = Err(why);
             }

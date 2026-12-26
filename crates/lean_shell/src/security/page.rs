@@ -7,6 +7,7 @@ use lean_net::{AddressSpace, CacheMode};
 use lean_style::Url;
 
 use super::violation::Violations;
+use crate::service::Guest;
 use super::ahead::Ahead;
 use super::csp::{CspSubject, CspUse, Policy};
 use super::fetch::{Destination, Preflights, SubresourceRequest};
@@ -71,6 +72,8 @@ struct Shared {
     /// What the server has announced before the document came.
     ahead: Mutex<Ahead>,
     timings: Mutex<Timings>,
+    /// What the document is to service workers, if it may have some.
+    guest: Mutex<Option<Arc<Guest>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -323,6 +326,14 @@ impl PageSecurity {
     /// What was blocked, changed or would have been reported so far, each once.
     pub fn warnings(&self) -> Vec<String> {
         lock(&self.shared.warnings).clone()
+    }
+
+    pub(crate) fn guest(&self) -> Option<Arc<Guest>> {
+        lock(&self.shared.guest).clone()
+    }
+
+    pub(crate) fn set_guest(&self, guest: Arc<Guest>) {
+        *lock(&self.shared.guest) = Some(guest);
     }
 
     pub(super) fn violations(&self) -> MutexGuard<'_, Violations> {

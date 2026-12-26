@@ -19,10 +19,14 @@ use super::navigate::redirect_target;
 use super::origin::{is_trustworthy, Origin, ReferrerPolicy};
 use super::timing::allows_timing;
 use super::page::{element_nonce, short, PageSecurity};
+use crate::service::Asked;
 
 mod broker;
+mod served;
 
-pub(crate) use broker::{ask_for_frame, document_of};
+pub(crate) use served::fetch_for_service;
+
+pub(crate) use broker::{ask_for_frame, document_of, installed as is_in_page_process};
 
 /// Lifetime of a preflight result without `Access-Control-Max-Age`, and the
 /// longest one accepted.
@@ -383,6 +387,8 @@ fn run(
     let deadline = Instant::now() + timeout;
     let own = &page.origin;
     let mut request = request.clone();
+    // A service worker is not asked for what is for service workers.
+    let ours = told.is_none();
     let (id, options) = match told {
         Some(options) => (None, Some(options)),
         None => page.complete_request(&mut request).unzip(),
@@ -472,6 +478,16 @@ fn run(
                 }
             }
             _ => return refuse("the URL is not allowed"),
+        }
+
+        if ours && redirects == 0 {
+            let asked = Asked {
+                request, options: &options, url: &url, method: &method, headers: &headers, body: &body, until: deadline,
+                referrer: referrer.as_ref(), cancel: how.map(|how| &how.cancel),
+            };
+            if let Some(reply) = crate::service::ask(page, &asked).map_err(Failure::Network)? {
+                return served::check(page, request, id, reply, &url, max_bytes, sink);
+            }
         }
 
         let left = deadline.saturating_duration_since(Instant::now());

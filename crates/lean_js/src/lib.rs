@@ -175,4 +175,5 @@ pub use snapshot::{
     build as build_snapshot, staleness as snapshot_staleness, Staleness as SnapshotStaleness,
 };
 pub use sockets::{SocketClose, SocketMessage, SocketRequest};
+pub use workers::service::{Parcel, ServiceNote, ServiceReport, ServiceStart, ServiceWorker};
 pub use workers::{WorkerHandle, WorkerRequest, WorkerScriptKind, WorkerSource};

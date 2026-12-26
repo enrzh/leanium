@@ -319,8 +319,13 @@ impl Embedding {
 }
 
 impl Framing {
+    /// The most public place that a document around came from.
+    pub(super) fn space(&self) -> AddressSpace {
+        self.space
+    }
+
     /// The URLs around, the innermost first.
-    pub(super) fn hosts(&self) -> impl Iterator<Item = &Url> {
+    pub(crate) fn hosts(&self) -> impl Iterator<Item = &Url> {
         self.around.iter().map(|a| &a.url)
     }
 

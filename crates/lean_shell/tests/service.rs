@@ -1,0 +1,280 @@
+//! Service workers: who may have one, what they answer, how long they stay.
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use lean_net::{AddressSpace, ClearWhat, Client, ClientConfig, Profile};
+use lean_shell::session::{Arrived, Cancel, Command, Navigation, PageSession, SessionOptions, Update};
+use lean_shell::{clear_data, open_profile, TabStorage};
+
+const WORKER: &str = "
+    addEventListener('install', (e) => e.waitUntil(caches.open('v1').then((c) => c.add('/kept'))));
+    addEventListener('activate', (e) => e.waitUntil(clients.claim()));
+    addEventListener('message', (e) => e.source.postMessage('heard ' + e.data));
+    addEventListener('fetch', (e) => {
+      const url = new URL(e.request.url);
+      if (url.pathname === '/made') e.respondWith(new Response('made by ' + e.request.method, { headers: { 'x-from': 'worker' } }));
+      if (url.pathname === '/kept') e.respondWith(caches.match('/kept'));
+      if (url.pathname === '/bad') e.respondWith(Promise.reject(new Error('no')));
+      if (url.pathname === '/page/offline') e.respondWith(new Response('<!doctype html><title>offline</title>', { headers: { 'content-type': 'text/html' } }));
+      if (url.pathname === '/other') e.respondWith(fetch('http://b.localhost/secret', { mode: 'no-cors' }));
+    });";
+
+#[derive(Default)]
+struct Site {
+    /// By path: headers and body.
+    files: HashMap<String, (String, String)>,
+    /// Requests as they came, without their headers.
+    asked: Vec<String>,
+    /// Those for scripts of service workers that said so.
+    marked: usize,
+}
+
+type Shared = Arc<Mutex<Site>>;
+
+fn serve() -> (SocketAddr, Shared) {
+    let site = Shared::default();
+    let ours = site.clone();
+    let mut files = HashMap::new();
+    let js = "Content-Type: text/javascript";
+    for (path, head, body) in [
+        ("/sw.js", js, WORKER),
+        ("/dir/sw.js", js, "0"),
+        ("/wide/sw.js", "Content-Type: text/javascript\r\nService-Worker-Allowed: /", "0"),
+        ("/text.js", "Content-Type: text/plain", "0"),
+        ("/throws.js", js, "throw new Error('no')"),
+        ("/kept", "Content-Type: text/plain", "from the server"),
+        ("/bad", "Content-Type: text/plain", "the network"),
+        ("/secret", "Content-Type: text/plain", "secret"),
+    ] {
+        files.insert(path.to_owned(), (head.to_owned(), body.to_owned()));
+    }
+    site.lock().unwrap().files = files;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let site = ours.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut lines = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    lines.push(line.trim().to_ascii_lowercase());
+                }
+                let length = lines.iter().find_map(|l| l.strip_prefix("content-length: ")?.parse().ok()).unwrap_or(0);
+                let _ = reader.read_exact(&mut vec![0; length]);
+                let mut words = lines.first().map_or("", String::as_str).split(' ');
+                let (method, path) = (words.next().unwrap_or_default(), words.next().unwrap_or_default().to_owned());
+                let (head, body) = {
+                    let site = &mut *site.lock().unwrap();
+                    site.asked.push(format!("{method} {path}"));
+                    site.marked += usize::from(lines.iter().any(|l| l == "service-worker: script"));
+                    let page = || ("Content-Type: text/html".to_owned(), "<!doctype html><title>online</title>".to_owned());
+                    site.files.get(&path).cloned().unwrap_or_else(page)
+                };
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\n{head}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            });
+        }
+    });
+    (addr, site)
+}
+
+fn client(server: SocketAddr, profile: Profile) -> Arc<Client> {
+    Arc::new(Client::new(ClientConfig {
+        test_address_spaces: vec![(server, AddressSpace::Public)],
+        test_resolver: Some(Arc::new(move |_, _| Some(vec![server]))),
+        profile: Some(profile),
+        ..ClientConfig::default()
+    }))
+}
+
+struct Tab<'a>(PageSession<'a>);
+
+/// Opens a page and closes it after `f`.
+fn on<R>(client: &Arc<Client>, url: &str, f: impl FnOnce(&mut Tab) -> R) -> R {
+    let mut options = SessionOptions::default();
+    options.load.tab = TabStorage::default();
+    let mut arrived = Arrived::fetch(client, &Navigation::to(url), options).unwrap();
+    let mut tab = Tab(PageSession::open(&mut arrived, None, None, true, &Cancel::default()).unwrap());
+    tab.wait("document.readyState", "complete");
+    f(&mut tab)
+}
+
+impl Tab<'_> {
+    fn eval(&mut self, js: &str) -> String {
+        self.0.command(Command::Eval(js.into()), Instant::now());
+        self.0.run(Instant::now());
+        self.0.refresh();
+        let answer = self.0.take_updates().into_iter().rev().find_map(|u| match u {
+            Update::Evaluated(r) => Some(r.unwrap_or_else(|e| panic!("{js}: {e}"))),
+            _ => None,
+        });
+        answer.unwrap()
+    }
+
+    fn wait(&mut self, js: &str, want: &str) {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let got = self.eval(js);
+            if got == want {
+                return;
+            }
+            assert!(Instant::now() < end, "{js}: {got}, not {want}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// What a promise comes to.
+    fn promised(&mut self, js: &str) -> String {
+        self.eval(&format!("window.end = ''; (async () => {js})().then((v) => {{ end = 'is ' + v }}, (e) => {{ end = 'is ' + e.name }}); 0"));
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let got = self.eval("end");
+            if let Some(got) = got.strip_prefix("is ") {
+                return got.to_owned();
+            }
+            assert!(Instant::now() < end, "{js} has not ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Registers the worker and waits until it has the page.
+    fn register(&mut self) {
+        assert_eq!(self.promised("(await navigator.serviceWorker.register('/sw.js')).scope"), "http://a.localhost/");
+        self.wait("navigator.serviceWorker.controller?.state ?? ''", "activated");
+    }
+}
+
+fn times(site: &Shared, what: &str) -> usize {
+    site.lock().unwrap().asked.iter().filter(|a| *a == what).count()
+}
+
+struct Dir(PathBuf);
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn only_secure_documents_have_them() {
+    let (server, _) = serve();
+    let c = client(server, Profile::ephemeral());
+    let there = "'serviceWorker' in navigator";
+    assert_eq!(on(&c, "http://a.localhost/", |t| t.eval(there)), "true");
+    assert_eq!(on(&c, "http://a.test/", |t| t.eval(there)), "false");
+}
+
+#[test]
+fn what_cannot_be_registered() {
+    let (server, _) = serve();
+    let c = client(server, Profile::ephemeral());
+    on(&c, "http://a.localhost/", |t| {
+        let mut register = |what: &str| t.promised(&format!("(await navigator.serviceWorker.register({what})).scope"));
+        assert_eq!(register("'http://b.localhost/sw.js'"), "SecurityError");
+        assert_eq!(register("'/sw.js', { scope: 'http://b.localhost/' }"), "SecurityError");
+        assert_eq!(register("'/dir/sw.js', { scope: '/' }"), "SecurityError");
+        assert_eq!(register("'/dir%2fsw.js'"), "TypeError");
+        assert_eq!(register("'/text.js'"), "TypeError");
+        assert_eq!(register("'/throws.js'"), "TypeError");
+        assert_eq!(register("'/dir/sw.js'"), "http://a.localhost/dir/");
+        assert_eq!(register("'/wide/sw.js', { scope: '/x' }"), "http://a.localhost/x");
+        assert_eq!(t.promised("(await navigator.serviceWorker.getRegistrations()).length"), "2");
+    });
+}
+
+#[test]
+fn it_answers_for_its_pages() {
+    let (server, site) = serve();
+    let c = client(server, Profile::ephemeral());
+    on(&c, "http://a.localhost/", |t| {
+        t.register();
+        assert_eq!(site.lock().unwrap().marked, 1);
+        assert_eq!(t.promised("(await fetch('/made', { method: 'POST', body: 'x' })).text()"), "made by POST");
+        assert_eq!(t.promised("(await fetch('/made')).headers.get('x-from')"), "worker");
+        assert_eq!(times(&site, "post /made") + times(&site, "get /made"), 0);
+        assert_eq!(t.promised("(await fetch('/kept')).text()"), "from the server");
+        assert_eq!(times(&site, "get /kept"), 1, "only when it was installed");
+        // What it does not want, and what it fails to do.
+        assert_eq!(t.promised("(await fetch('/secret')).text()"), "secret");
+        assert_eq!(t.promised("(await fetch('/bad')).text()"), "the network");
+        // Nobody may read it because a worker passes it on.
+        assert_eq!(t.promised("(await fetch('/other', { mode: 'no-cors' })).type"), "opaque");
+        assert_eq!(t.promised("(await (await fetch('/other', { mode: 'no-cors' })).text()).length"), "0");
+        assert_ne!(t.promised("(await fetch('/other')).type"), "opaque");
+        t.eval("navigator.serviceWorker.onmessage = (e) => { document.title = e.data }; navigator.serviceWorker.controller.postMessage('you'); 0");
+        t.wait("document.title", "heard you");
+    });
+    on(&c, "http://a.localhost/page/offline", |t| {
+        assert_eq!(t.eval("document.title"), "offline");
+        assert_eq!(t.eval("navigator.serviceWorker.controller !== null"), "true");
+    });
+    assert_eq!(times(&site, "get /page/offline"), 0);
+    // Not for others.
+    assert_eq!(on(&c, "http://b.localhost/page/offline", |t| t.eval("document.title")), "online");
+}
+
+#[test]
+fn a_new_version_waits_for_the_old_one_to_go() {
+    let (server, site) = serve();
+    let c = client(server, Profile::ephemeral());
+    on(&c, "http://a.localhost/", |t| {
+        t.register();
+        t.eval("navigator.serviceWorker.ready.then((r) => { window.r = r }); 0");
+        t.wait("typeof r", "object");
+        // The same bytes are the same version.
+        t.promised("(await r.update()).scope");
+        assert_eq!(t.eval("r.installing === null && r.waiting === null"), "true");
+        site.lock().unwrap().files.get_mut("/sw.js").unwrap().1.push_str("\naddEventListener('message', (e) => { if (e.data === 'go') skipWaiting(); });");
+        t.promised("(await r.update()).scope");
+        t.wait("r.waiting?.state", "installed");
+        assert_eq!(t.eval("r.waiting !== navigator.serviceWorker.controller"), "true");
+        t.eval("window.old = navigator.serviceWorker.controller; r.waiting.postMessage('go'); 0");
+        t.wait("navigator.serviceWorker.controller !== old && old.state", "redundant");
+    });
+}
+
+#[test]
+fn unregistered_ones_go_with_their_last_page() {
+    let (server, _) = serve();
+    let c = client(server, Profile::ephemeral());
+    on(&c, "http://a.localhost/", |t| {
+        t.register();
+        assert_eq!(t.promised("(await navigator.serviceWorker.getRegistration()).unregister()"), "true");
+        assert_eq!(t.promised("(await fetch('/made')).text()"), "made by GET");
+        assert_eq!(t.promised("(await navigator.serviceWorker.getRegistrations()).length"), "0");
+    });
+    on(&c, "http://a.localhost/page/offline", |t| assert_eq!(t.eval("document.title"), "online"));
+}
+
+#[test]
+fn they_are_in_the_profile_until_the_user_removes_them() {
+    let (server, _) = serve();
+    let dir = Dir(std::env::temp_dir().join(format!("leanium-service-{}", std::process::id())));
+    {
+        let c = client(server, open_profile(&dir.0, None).unwrap());
+        on(&c, "http://a.localhost/", Tab::register);
+    }
+    // Threads of the first one may still have it for a moment.
+    std::thread::sleep(Duration::from_secs(2));
+    let c = client(server, open_profile(&dir.0, None).unwrap());
+    let title = |c: &Arc<Client>| on(c, "http://a.localhost/page/offline", |t| t.eval("document.title"));
+    assert_eq!(title(&c), "offline");
+    clear_data(&c, ClearWhat::Cookies, Some("b.localhost")).unwrap();
+    assert_eq!(title(&c), "offline");
+    on(&c, "http://a.localhost/", |t| {
+        clear_data(&c, ClearWhat::Cookies, None).unwrap();
+        assert_eq!(t.promised("(await navigator.serviceWorker.getRegistrations()).length"), "0");
+        assert_eq!(t.promised("(await fetch('/kept')).text()"), "from the server");
+    });
+    assert_eq!(title(&c), "online");
+}

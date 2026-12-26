@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use lean_dom::{Document, NodeId};
 use lean_js::{
-    AnimationClock, AnimationComposite, AnimationInfo, AnimationKeyframe, AnimationNumber, AnimationRequest, AnimationTiming, BlobData, BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ChosenFile, ClipArea, CodeCache, CodeCacheKey, ContentCheck, CssValue, Databases, DialogKind, DomView, ElementLayout, FetchOptions, FetchRequest, FrameId, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsError, JsHost, JsValue, LogLevel, MediaId, MediaRequest, MediaSessionInfo, MediaSupport, NavigationRequest, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, SourceAnswer, SourceOrder, TopLayerKind, TrustedTypes, UserState, Waker, WindowMessage, WorkerRequest, WriteOutcome
+    AnimationClock, AnimationComposite, AnimationInfo, AnimationKeyframe, AnimationNumber, AnimationRequest, AnimationTiming, BlobData, BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ChosenFile, ClipArea, CodeCache, CodeCacheKey, ContentCheck, CssValue, Databases, DialogKind, DomView, ElementLayout, FetchOptions, FetchRequest, FrameId, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsError, JsHost, JsValue, LogLevel, MediaId, MediaRequest, MediaSessionInfo, MediaSupport, NavigationRequest, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, ServiceNote, SocketMessage, SocketRequest, SourceAnswer, SourceOrder, TopLayerKind, TrustedTypes, UserState, Waker, WindowMessage, WorkerRequest, WriteOutcome
 };
 
 /// Passes everything on to the host that it has at the moment.
@@ -134,6 +134,14 @@ impl JsHost for Relay {
 
     fn store_code_cache(&mut self, key: &CodeCacheKey, bytes: Vec<u8>) {
         self.0.borrow_mut().store_code_cache(key, bytes)
+    }
+
+    fn offers_services(&mut self) -> bool {
+        self.0.borrow_mut().offers_services()
+    }
+
+    fn service(&mut self, note: ServiceNote) -> Result<String, String> {
+        self.0.borrow_mut().service(note)
     }
 
     fn told(&mut self, view: &DomView, name: &str, values: &[HostArg]) -> JsValue {

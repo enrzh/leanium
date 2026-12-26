@@ -1,0 +1,300 @@
+//! The event `fetch`: requests of documents, and for documents, that a service
+//! worker may answer.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use lean_js::{FetchCache, FetchOptions, FetchRedirect, ServiceNote};
+use lean_net::{compute_mime, parse_content_type, AddressSpace, CancelHandle, Client, Response};
+use lean_style::Url;
+
+use super::keeper::Running;
+use super::shelf::Veil;
+use super::{hub, is_eligible, lock, Hub, Phase, Place};
+use crate::security::{asks_for, Credentials, Destination, Embedding, Initiator, Origin, PageSecurity, RequestMode, SubresourceRequest, Tainting};
+
+/// A worker has so long to begin an answer, before the network is asked.
+const PATIENCE: Duration = Duration::from_secs(20);
+/// And so long for a version that is being activated.
+const ACTIVATION: Duration = Duration::from_secs(10);
+/// Larger bodies are not for script.
+const MAX_BODY: usize = 32 << 20;
+
+/// A request of a document that has passed the checks before it is sent.
+pub(crate) struct Asked<'a> {
+    pub request: &'a SubresourceRequest,
+    pub options: &'a FetchOptions,
+    pub url: &'a Url,
+    pub method: &'a str,
+    pub headers: &'a [(String, String)],
+    pub body: &'a [u8],
+    pub referrer: Option<&'a Url>,
+    pub until: Instant,
+    pub cancel: Option<&'a CancelHandle>,
+}
+
+/// The answer of a service worker.
+pub(crate) struct Reply {
+    /// Without a body.
+    pub head: Response,
+    pub tainting: Tainting,
+    pub redirected: bool,
+    pub body: Body,
+}
+
+/// A body that is here, or that the worker still sends.
+pub(crate) enum Body {
+    Whole(Option<Vec<u8>>),
+    Arriving(Arriving),
+}
+
+impl Body {
+    /// The next bytes. `None` at the end.
+    pub fn next(&mut self) -> Option<Result<Vec<u8>, String>> {
+        match self {
+            Body::Whole(body) => body.take().map(Ok),
+            Body::Arriving(a) => a.running.piece(a.id, Instant::now() + a.patience, a.cancel.as_ref()),
+        }
+    }
+}
+
+/// Tells the worker when nobody wants the rest.
+pub(crate) struct Arriving {
+    running: Arc<Running>,
+    id: u32,
+    cancel: Option<CancelHandle>,
+    patience: Duration,
+}
+
+impl Drop for Arriving {
+    fn drop(&mut self) {
+        self.running.leave(self.id);
+    }
+}
+
+/// What a worker did with a request.
+enum End {
+    /// It does not want to answer.
+    Passed,
+    /// There is no answer that could be used.
+    Failed,
+    Reply(Reply),
+}
+
+/// Asks the service worker of a document. `None` leads to the network.
+///
+/// # Errors
+///
+/// If the request may have had an effect already, so that it must not be sent
+/// again.
+pub(crate) fn ask(page: &PageSecurity, asked: &Asked) -> Result<Option<Reply>, String> {
+    let Some(guest) = page.guest().filter(|g| g.origin == *page.origin()) else { return Ok(None) };
+    let is_event_stream = asked.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("accept") && v.contains("text/event-stream"));
+    let has_name = !asked.url.username().is_empty() || asked.url.password().is_some();
+    if !matches!(asked.url.scheme(), "http" | "https") || is_event_stream || has_name || asked.body.len() > MAX_BODY {
+        return Ok(None);
+    }
+    let controller = || {
+        let state = lock(&guest.hub.state);
+        let seat = state.parts.get(&guest.place)?.seats.iter().find(|s| s.id == guest.id)?;
+        seat.controller
+    };
+    let Some(running) = controller().and_then(|version| guest.hub.awake(&guest.place, version, asked.until, asked.cancel)) else {
+        return Ok(None);
+    };
+    let (request, options) = (asked.request, asked.options);
+    let mut url = asked.url.clone();
+    url.set_fragment(None);
+    let mode = match request.mode {
+        RequestMode::NoCors => "no-cors",
+        RequestMode::Cors => "cors",
+        RequestMode::SameOrigin => "same-origin",
+    };
+    let credentials = match request.credentials {
+        Credentials::Omit => "omit",
+        Credentials::SameOrigin => "same-origin",
+        Credentials::Include => "include",
+    };
+    let redirect = match options.redirect {
+        FetchRedirect::Follow => "follow",
+        FetchRedirect::Error => "error",
+        FetchRedirect::Manual => "manual",
+    };
+    let cache = match options.cache {
+        FetchCache::Default => "default",
+        FetchCache::NoStore => "no-store",
+        FetchCache::Reload => "reload",
+        FetchCache::NoCache => "no-cache",
+        FetchCache::ForceCache => "force-cache",
+        FetchCache::OnlyIfCached => "only-if-cached",
+    };
+    let destination = match request.destination {
+        Destination::Script | Destination::Module | Destination::WorkerImport => "script",
+        Destination::Style => "style",
+        Destination::Image => "image",
+        Destination::Font => "font",
+        Destination::Media => "video",
+        Destination::Object => "object",
+        Destination::Connect => "",
+        Destination::Worker => "worker",
+    };
+    let referrer = asked.referrer.map(|r| {
+        let mut r = r.clone();
+        r.set_fragment(None);
+        String::from(r)
+    });
+    let mut texts: Vec<String> = [url.as_str(), asked.method, mode, credentials, redirect, cache, destination].map(str::to_owned).into();
+    texts.extend([referrer.unwrap_or_default(), options.referrer_policy.clone(), request.integrity.join(" "), guest.id.clone()]);
+    texts.extend([String::new(), String::new()]);
+    if !asked.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept")) {
+        texts.extend(["accept".to_owned(), request.accept.to_owned()]);
+    }
+    texts.extend(asked.headers.iter().flat_map(|(k, v)| [k.clone(), v.clone()]));
+    let is_safe = matches!(asked.method, "GET" | "HEAD");
+    let note = ServiceNote { body: Some(asked.body.to_vec()).filter(|b| !b.is_empty()), ..ServiceNote::new("fetch", 0, texts) };
+    let takes = |kind: &str, redirected: bool, status: u16| {
+        let ranged = asked.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("range"));
+        let typed = match kind {
+            "opaque" => request.mode == RequestMode::NoCors,
+            "cors" => request.mode != RequestMode::SameOrigin,
+            _ => true,
+        };
+        // A player that wants a part has no use for all of it.
+        let whole = request.destination == Destination::Media && ranged && status == 200;
+        typed && !whole && (!redirected || options.redirect == FetchRedirect::Follow)
+    };
+    match exchange(&guest.hub, &running, note, &url, (asked.until, asked.cancel), &takes) {
+        End::Reply(reply) => Ok(Some(reply)),
+        End::Passed => Ok(None),
+        End::Failed if is_safe => Ok(None),
+        End::Failed => Err("the service worker did not answer".to_owned()),
+    }
+}
+
+/// Asks the service worker whose scope a document is in for that. `None` leads
+/// to the network.
+pub(crate) fn ask_document(
+    client: &Arc<Client>,
+    url: &Url,
+    frame: Option<&Embedding>,
+    by: Option<&Initiator>,
+    cancel: &CancelHandle,
+    until: Instant,
+) -> Option<(Reply, AddressSpace)> {
+    let has_name = !url.username().is_empty() || url.password().is_some();
+    if has_name || !is_eligible(url, frame.map(|f| &*f.framing)) {
+        return None;
+    }
+    let origin = Origin::of(url);
+    let (site, asker) = asks_for(&origin, frame, by)?;
+    let place = Place { origin: origin.to_string(), site };
+    let hub = hub(client);
+    let mut bare = url.clone();
+    bare.set_fragment(None);
+    let (version, space) = {
+        let state = &mut *lock(&hub.state);
+        let part = state.part(client.profile(), &place);
+        part.framing = part.framing.take().or_else(|| frame.map(|f| f.framing.clone()));
+        let found = part.matching(&bare).and_then(|r| r.slots[2]).and_then(|v| part.versions.get(&v));
+        // A public page does not reach what is more private, not even here.
+        let found = found.filter(|v| asker <= v.space).map(|v| (v.id, v.space));
+        if part.is_empty() {
+            state.parts.remove(&place);
+        }
+        found?
+    };
+    let running = hub.awake(&place, version, until, Some(cancel))?;
+    let referrer = by.filter(|i| i.origin == origin).map(|i| {
+        let mut url = i.url.clone();
+        url.set_fragment(None);
+        String::from(url)
+    });
+    let destination = if frame.is_some() { "iframe" } else { "document" };
+    let mut texts: Vec<String> = [bare.as_str(), "GET", "navigate", "include", "manual", "default", destination].map(str::to_owned).into();
+    texts.extend([referrer.unwrap_or_default(), String::new(), String::new(), String::new(), String::new(), String::new()]);
+    texts.extend(["accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"].map(str::to_owned));
+    let takes = |kind: &str, redirected: bool, _: u16| kind != "opaque" && kind != "cors" && !redirected;
+    match exchange(&hub, &running, ServiceNote::new("fetch", 0, texts), &bare, (until, Some(cancel)), &takes) {
+        End::Reply(mut reply) => {
+            // Whatever it was made of, this is what was asked for.
+            reply.head.final_url = url.to_string();
+            Some((reply, space))
+        }
+        _ => None,
+    }
+}
+
+impl Hub {
+    /// The worker of a version that listens to `fetch`, started if it does not
+    /// run. Waits until it is activated.
+    fn awake(self: &Arc<Self>, place: &Place, version: u32, until: Instant, cancel: Option<&CancelHandle>) -> Option<Arc<Running>> {
+        let until = until.min(Instant::now() + ACTIVATION);
+        let mut state = lock(&self.state);
+        loop {
+            let v = state.parts.get(place)?.versions.get(&version).filter(|v| v.hears)?;
+            if v.phase == Phase::Activated {
+                return state.run(self, place, version, None).ok();
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() || cancel.is_some_and(CancelHandle::is_cancelled) {
+                return None;
+            }
+            state = match self.turn.wait_timeout(state, left.min(Duration::from_millis(100))) {
+                Ok((state, _)) => state,
+                Err(e) => e.into_inner().0,
+            };
+        }
+    }
+}
+
+/// Tells a worker of a request and waits for the start of its answer. `takes`
+/// says whether one of a type, which may have been redirected, with a status can
+/// be used.
+fn exchange(
+    hub: &Hub,
+    running: &Arc<Running>,
+    note: ServiceNote,
+    url: &Url,
+    (until, cancel): (Instant, Option<&CancelHandle>),
+    takes: &dyn Fn(&str, bool, u16) -> bool,
+) -> End {
+    // Without it, nothing has happened.
+    let Some(id) = running.begin(note, true) else { return End::Passed };
+    let arriving = Arriving { running: running.clone(), id, cancel: cancel.cloned(), patience: 3 * PATIENCE };
+    let Some(Some(texts)) = running.answer(id, until.min(Instant::now() + PATIENCE), cancel) else { return End::Failed };
+    let [status, _, kind, from, redirected, veil, headers @ ..] = texts.as_slice() else { return End::Passed };
+    let (status, redirected) = (status.parse().unwrap_or(0), redirected == "1");
+    if !takes(kind, redirected, status) {
+        return End::Failed;
+    }
+    if kind == "opaque" {
+        // Script has only passed on a name for it.
+        let found = match veil.parse() {
+            Ok(id) => running.veil(id),
+            Err(_) => lock(&hub.state).parts.get_mut(&running.place).and_then(|p| p.shelf.veiled(veil)).map(Arc::new),
+        };
+        let Some(veil) = found else { return End::Failed };
+        let Veil { status, url, headers, body } = &*veil;
+        let head = head_of(*status, url.clone(), headers.clone(), body);
+        return End::Reply(Reply { head, tainting: Tainting::Opaque, redirected: false, body: Body::Whole(Some(body.clone())) });
+    }
+    if !matches!(kind.as_str(), "basic" | "cors" | "default") || !(200..600).contains(&status) {
+        return End::Failed;
+    }
+    let headers: Vec<(String, String)> = headers.chunks_exact(2).map(|p| (p[0].to_ascii_lowercase(), p[1].clone())).collect();
+    let tainting = if kind == "cors" { Tainting::Cors } else { Tainting::Basic };
+    let from = if from.is_empty() { url.to_string() } else { from.clone() };
+    End::Reply(Reply { head: head_of(status, from, headers, &[]), tainting, redirected, body: Body::Arriving(arriving) })
+}
+
+/// The head of a response, as the network would give it.
+fn head_of(status: u16, final_url: String, mut headers: Vec<(String, String)>, start: &[u8]) -> Response {
+    // The body is not packed any more, whatever was said of it.
+    headers.retain(|(name, _)| !matches!(name.as_str(), "content-encoding" | "content-length" | "set-cookie" | "set-cookie2"));
+    let find = |name: &str| headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+    let nosniff = find("x-content-type-options").is_some_and(|v| v.trim().eq_ignore_ascii_case("nosniff"));
+    let said = find("content-type");
+    let mime = compute_mime(said, nosniff, start);
+    let charset = said.and_then(|said| parse_content_type(said).1);
+    Response { status, headers, body: Vec::new(), final_url, mime, charset }
+}

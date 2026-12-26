@@ -14,7 +14,7 @@ use lean_js::{
 use lean_js::{BlobData, ChosenFile, Databases, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsValue, NavigationKind, NavigationRequest};
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchOptions, FetchRequest, JsError,
-    JsHost, LogLevel, MediaId, MediaRequest, MediaSupport, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, SourceAnswer, SourceOrder, TopLayerKind, TrustedTypes, UserState, Waker, WorkerRequest, WriteOutcome,
+    JsHost, LogLevel, MediaId, MediaRequest, MediaSupport, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, ServiceNote, SocketMessage, SocketRequest, SourceAnswer, SourceOrder, TopLayerKind, TrustedTypes, UserState, Waker, WorkerRequest, WriteOutcome,
 };
 use lean_layout::{layout_near, BoxIndex, Change, LayoutResult, Progress, ResolvedImage, Size, Updated};
 use lean_paint::{FontContext, ImageStore, Point, Rect};
@@ -1131,6 +1131,14 @@ impl JsHost for LiveHost {
 
     fn databases(&mut self) -> Option<std::sync::Arc<Databases>> {
         self.shell.databases()
+    }
+
+    fn offers_services(&mut self) -> bool {
+        self.shell.offers_services()
+    }
+
+    fn service(&mut self, note: ServiceNote) -> Result<String, String> {
+        self.shell.service(note)
     }
 
     fn empty_frame_inserted(&mut self, view: &DomView, element: NodeId) -> bool {

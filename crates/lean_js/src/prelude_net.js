@@ -841,6 +841,14 @@
       }
       static {
         internals.requestOptions = (r) => r.#options;
+        // For the event `fetch`: the request that a document has made, with what
+        // script cannot ask for itself.
+        internals.asked = (url, method, headers, bytes, options) => {
+          const r = new Request(url, { method, body: method === 'GET' || method === 'HEAD' ? undefined : bytes ?? undefined });
+          assign(r.#options, options);
+          r.#headers = internals.freeze(new Headers(headers));
+          return r;
+        };
         internals.isRequest = (r) => typeof r === 'object' && r !== null && #url in r;
       }
       get url() { return this.#url; }
@@ -855,7 +863,7 @@
       get referrerPolicy() { return this.#options.referrerPolicy; }
       get integrity() { return this.#options.integrity; }
       get keepalive() { return this.#options.keepalive; }
-      get destination() { return ''; }
+      get destination() { return this.#options.destination ?? ''; }
       get duplex() { return 'half'; }
       clone() {
         cloning = run();
@@ -870,7 +878,8 @@
     // For these, there is no body, whatever arrives.
     const noBody = [101, 103, 204, 205, 304];
     class Response extends Body {
-      #status; #statusText; #url; #type; #redirected; #headers;
+      // An opaque one has a name for what the host keeps of it.
+      #status; #statusText; #url; #type; #redirected; #headers; #veil;
       // `made` is for the engine: a finished body, headers and the rest.
       constructor(body, init, key, made) {
         if (key === only) {
@@ -881,6 +890,7 @@
           this.#type = made.type;
           this.#redirected = made.redirected;
           this.#headers = made.headers;
+          this.#veil = made.veil;
           return;
         }
         init = init ?? {};
@@ -901,9 +911,10 @@
         if (content.type && !this.#headers.has('content-type')) this.#headers.set('content-type', content.type);
       }
       static {
-        internals.received = (status, url, headers, bytes, type, redirected, text) =>
+        internals.received = (status, url, headers, bytes, type, redirected, text, veil) =>
           new Response(noBody.includes(status) ? { bytes: null, type: null } : isA('ReadableStream', bytes) ? { stream: bytes, type: null } : { bytes, type: null }, null, only,
-            { status, url, type, redirected, headers: internals.freeze(headers), statusText: text ?? (/^(data|blob):/.test(url) && status === 200 ? 'OK' : '') });
+            { status, url, type, redirected, veil, headers: internals.freeze(headers), statusText: text ?? (/^(data|blob):/.test(url) && status === 200 ? 'OK' : '') });
+        internals.veilOf = (r) => r.#veil;
       }
       get status() { return this.#status; }
       get statusText() { return this.#statusText; }
@@ -916,7 +927,7 @@
         const headers = internals.headers(this.#headers, 'none');
         return new Response(internals.cloneBody(this), null, only, {
           status: this.#status, statusText: this.#statusText, url: this.#url, type: this.#type,
-          redirected: this.#redirected, headers: this.#type === 'default' ? headers : internals.freeze(headers),
+          redirected: this.#redirected, veil: this.#veil, headers: this.#type === 'default' ? headers : internals.freeze(headers),
         });
       }
       static json(data, init) {
@@ -1061,7 +1072,7 @@
             if (data === true && noBody.includes(status)) forgetFetch(id), data = null;
             if (data === true) data = arriving(id, signal);
             // Nothing of an opaque response is here to begin with.
-            if (type === 'opaque') resolve(internals.received(0, '', headers, null, type, false));
+            if (type === 'opaque') resolve(internals.received(0, '', headers, null, type, false, undefined, id));
             else if (type === 'opaqueredirect') {
               resolve(internals.received(0, beforeHash(request.url), headers, null, type, false));
             } else resolve(internals.received(status, url, headers, data, type, redirected));

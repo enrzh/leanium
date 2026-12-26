@@ -62,6 +62,8 @@ const ENTRY: u64 = 48;
 
 /// The file with the `localStorage` of a partition. Databases end in `.db`.
 const ITEMS: &str = "items.local";
+/// The file with its service workers.
+const WORKERS: &str = "workers.local";
 
 fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -892,6 +894,20 @@ impl Storage {
         area
     }
 
+    /// What is kept of the service workers of an origin, in a file of its own.
+    fn workers(&self, origin: &str, site: &str) -> Option<Box<dyn DatabaseStore>> {
+        let about = format!("{origin}\n{site}");
+        let parts = &mut *lock(&self.parts);
+        let (root, cipher) = self.files.as_ref()?;
+        self.look(parts, root, cipher);
+        let part = part(&about, root.join(cipher.name(&about)), &parts.all);
+        let part = parts.all.entry(about.clone()).or_insert(part);
+        let (dir, gate) = (part.dir.clone(), part.gate.clone());
+        let store = FileStore::open(dir.join(WORKERS), "workers", cipher.clone(), gate.clone(), self.quota).ok()?;
+        let files = Files { dir, about, cipher: cipher.clone(), gate, quota: self.quota };
+        Some(Box::new(Items { files, store }))
+    }
+
     /// Finds the partitions on the disk, and how large they are.
     fn look(&self, parts: &mut Parts, root: &Path, cipher: &Cipher) {
         if std::mem::replace(&mut parts.known, true) {
@@ -1019,9 +1035,19 @@ pub(crate) fn area(profile: &Profile, origin: &str, site: &str) -> Arc<Area> {
     storage(profile, None).area(origin, site)
 }
 
+/// What is kept of the service workers of an origin, as above. `None` if that
+/// is in memory.
+pub(crate) fn workers(profile: &Profile, origin: &str, site: &str) -> Option<Box<dyn DatabaseStore>> {
+    storage(profile, None).workers(origin, site)
+}
+
 /// They count as [`ClearWhat::Cookies`].
 pub(crate) fn clear(profile: &Profile, what: ClearWhat, site: Option<&str>) -> io::Result<()> {
     if matches!(what, ClearWhat::Cookies | ClearWhat::All) {
+        // First those that run, as they would write again.
+        let of = site.map(domain);
+        let is_of = |origin: &str, top: &str| of.as_ref().is_none_or(|s| *s == domain(origin) || *s == domain(top));
+        crate::service::clear(profile, &is_of);
         storage(profile, None).clear(site)?;
     }
     Ok(())

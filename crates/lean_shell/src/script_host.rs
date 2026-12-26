@@ -17,7 +17,7 @@ use lean_js::{ChosenFile, Databases, FrameInit, HostArg, ImageRequest, ImageStat
 use lean_net::Profile;
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchMode, FetchOptions, FetchRequest,
-    JsError, JsErrorKind, JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, Waker,
+    JsError, JsErrorKind, JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, ServiceNote, SocketMessage, SocketRequest, Waker,
     WorkerRequest, WorkerScriptKind, TopLayerKind, TrustedTypes, UserState, WriteOutcome,
 };
 use lean_layout::{BoxIndex, LayoutResult, Size, Updated};
@@ -489,7 +489,7 @@ impl Services {
 
     /// Whether other pages, or documents of this one, have sent something.
     pub fn has_post(&self) -> bool {
-        self.frames.has_post() || self.web.has_news()
+        self.frames.has_post() || self.web.has_news() || self.page.security.guest().is_some_and(|g| g.has_news())
     }
 
     /// Has a page that listens to `storage` hear of what others change.
@@ -1771,6 +1771,20 @@ impl JsHost for ShellHost {
         let used = is_sized(&style, property).then(|| self.ask(view, |p| Some(p.used(node)))).flatten().unwrap_or_default();
         let moves = self.services.borrow().moves.is_on;
         computed_value(&style, property, used, moves)
+    }
+
+    fn offers_services(&mut self) -> bool {
+        let services = self.services.borrow();
+        let guest = services.page.security.guest();
+        if let Some(guest) = &guest {
+            guest.listen(services.bell.clone(), services.group.clone());
+        }
+        guest.is_some()
+    }
+
+    fn service(&mut self, note: ServiceNote) -> Result<String, String> {
+        let page = self.services.borrow().page.security.clone();
+        page.guest().ok_or("there are no service workers here")?.told(note, &page)
     }
 
     fn databases(&mut self) -> Option<Arc<Databases>> {

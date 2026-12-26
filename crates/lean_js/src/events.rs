@@ -752,6 +752,8 @@ pub(crate) enum Call {
     TrustedSink = 26,
     TrustedAttribute = 27,
     StyleSheet = 28,
+    /// See `service.rs`.
+    Service = 29,
 }
 
 fn mouse_args<'a>(m: &MouseFields, out: &mut Vec<Arg<'a>>) {
