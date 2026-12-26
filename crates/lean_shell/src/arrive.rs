@@ -15,6 +15,10 @@ use crate::pool::Wake;
 use crate::session::FormBody;
 use crate::security::{fetch_document, Ahead, Embedding, Initiator, Piece};
 
+mod supply;
+
+pub use supply::{supply, Supplied, Supply};
+
 /// The encoding may be declared in this many bytes.
 const PRESCAN: usize = 1024;
 /// A document that looks like it was made to grow is looked at for this long,
@@ -49,13 +53,15 @@ pub(crate) struct Head {
     pub is_file: bool,
 }
 
-/// Keeps the network from running away from the disk. A page has its limit
-/// instead.
+/// Keeps the network from running away from the disk, or from the process that shows
+/// the page. A page that is shown here has its limit instead.
 #[derive(Default)]
 struct Flow {
     is_file: AtomicBool,
     /// It is a PDF file: large, but not without end, so it may take its time.
     is_paper: AtomicBool,
+    /// It goes on to another process, which may be slow.
+    is_handed: AtomicBool,
     waiting: Mutex<usize>,
     room: Condvar,
 }
@@ -69,7 +75,8 @@ impl Flow {
     fn sent(&self, bytes: usize, cancel: &CancelHandle) {
         let mut waiting = self.waiting();
         *waiting += bytes;
-        while self.is_file.load(Ordering::Acquire) && *waiting > AHEAD && !cancel.is_cancelled() {
+        let is_bounded = || self.is_file.load(Ordering::Acquire) || self.is_handed.load(Ordering::Acquire);
+        while is_bounded() && *waiting > AHEAD && !cancel.is_cancelled() {
             waiting = self.room.wait_timeout(waiting, Duration::from_millis(100)).unwrap_or_else(PoisonError::into_inner).0;
         }
     }

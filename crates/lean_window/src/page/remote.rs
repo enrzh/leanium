@@ -1,7 +1,7 @@
 //! The browser's side of a page in a process of its own (`--page-processes`):
 //! the broker. It stays on the thread that the page would have had. The browser
-//! fetches the document, with its cookies and cache, and hands the bytes to
-//! `leanium-page`; what comes back are pictures of rows of tiles, which go into
+//! fetches the document, with its cookies and cache, decides whether it is a page, and hands
+//! the bytes to `leanium-page` as they come (`remote/coming.rs`); what comes back are pictures of rows of tiles, which go into
 //! a [`Scene`] like those of a page in this process.
 //!
 //! What a page loads it asks for here, see `lean_ipc::want`: `Judge::fetch`
@@ -71,7 +71,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use lean_ipc::want::{Want, MAX_PIECE, WINDOW};
 
 use lean_ipc::access::Touch;
@@ -100,6 +100,7 @@ use super::*;
 use crate::hand;
 
 mod bye;
+mod coming;
 mod desk;
 mod far;
 mod inlet;
@@ -265,6 +266,8 @@ struct Process {
     turns: Backlog<(u64, Want)>,
     /// Answers that it gets while they arrive.
     flows: Arc<Flows>,
+    /// Its document is still arriving.
+    arriving: Arc<AtomicBool>,
     /// Of the page and all its frames.
     common: Common,
     /// What the page has asked the user for.
@@ -302,6 +305,7 @@ impl Process {
             loading: Share::new(REQUESTS),
             turns: Backlog::new(WAITING, WAITING_BYTES),
             flows,
+            arriving: Arc::default(),
             common,
             desk: desk::Desk::default(),
         })
@@ -331,7 +335,8 @@ impl Process {
             // While the user thinks, or something loads, the page cannot go on.
             let (began, asks) = (Instant::now(), self.asking.load(Ordering::Acquire) > 0);
             self.begin_waiting()?;
-            if asks || self.loading.held() > 0 {
+            // How long a server may be silent has a limit elsewhere.
+            if asks || self.loading.held() > 0 || self.arriving.load(Ordering::Acquire) {
                 end = Instant::now() + patience;
             }
             if self.mailbox.lock().quit {
@@ -677,6 +682,8 @@ struct Remote<'a> {
     pads: pads::Pads,
     /// What is done while nobody looks at it.
     rest: rest::Rest,
+    /// Its document, as long as that arrives.
+    coming: coming::Coming,
 }
 
 /// The size of everything. How large that can be was checked when it was read.
@@ -1021,7 +1028,7 @@ impl Remote<'_> {
     }
 
     fn quiet(&self) -> bool {
-        self.idle && self.passed == self.echoed && self.process.loading.held() == 0 && self.process.turns.is_empty() && self.far.is_quiet()
+        self.idle && self.passed == self.echoed && self.process.loading.held() == 0 && self.process.turns.is_empty() && !self.process.arriving.load(Ordering::Acquire) && self.far.is_quiet()
     }
 }
 
@@ -1050,7 +1057,7 @@ pub(super) fn show(
     let judge = arrived.judge();
     let most = arrived.most_bytes();
     let notifications = arrived.notifications() as u8;
-    let mut whole = arrived.into_whole(most)?;
+    let (mut whole, body) = arrived.into_parts(most)?;
     if cancel.is_cancelled() {
         return Ok(());
     }
@@ -1066,7 +1073,6 @@ pub(super) fn show(
     };
     let process = Process::start(begun, mailbox, dialogs, Arc::new(Documents::new(judge)), Common::of_tab(storage))?;
     let far = far::Far::new(&shared.page_program, post.id as u32, dialogs, &process, shared.dark.load(Ordering::Acquire), shared.session.load.load_images);
-    let length = u32::try_from(whole.bytes.len()).map_err(told)?;
     process.send(0, Down::Open(Open {
         url: whole.url,
         made: whole.made,
@@ -1079,13 +1085,8 @@ pub(super) fn show(
         notifications,
         images: shared.session.load.load_images,
         freeze_after: u32::try_from(shared.session.freeze_after.as_millis()).unwrap_or(u32::MAX),
-        length,
     }))?;
-    for piece in whole.bytes.chunks(MAX_DATA) {
-        process.send(0, Down::Data(piece.to_vec()))?;
-    }
-    // The page process has them; here they would stay as long as the page.
-    drop(whole.bytes);
+    let coming = coming::Coming::start(body, process.port.clone(), process.arriving.clone(), mailbox.clone())?;
     let fonts = fonts.get_or_insert_with(FontContext::new);
     let scene = Arc::new(Scene::new(Geometry { content: (1, 1), scale: viewport.device_pixel_ratio, shift: 0 }));
     let mut remote = Remote {
@@ -1115,6 +1116,7 @@ pub(super) fn show(
         rows: Rows::default(),
         pads: pads::Pads::default(),
         rest: rest::Rest::new(visible),
+        coming,
     };
     let laid = remote.process.laid()?;
     // Unless the user comes back to it, the window begins there.

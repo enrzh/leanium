@@ -2,6 +2,7 @@
 //! `leanium-window --page-processes`. It gets the socket to the browser as its
 //! standard input, puts up the fence, and only then takes the document.
 //!
+//! The document is parsed and shown while it arrives, as in a page without a process.
 //! It shows pictures of rows of the page, and goes on running its scripts and
 //! timers. A thread reads from the browser, so that the page can wait for both.
 //! There is no network and no profile. See `lean_ipc::still`.
@@ -24,7 +25,7 @@ use lean_ipc::favor::{Favor, Marks, Saved, MAX_SAVED};
 use lean_ipc::icon::{self, Icon};
 use lean_ipc::scene::{self, Head, News, Pixels, MAX_PIECE};
 use lean_ipc::serve::Piece;
-use lean_ipc::still::{Down, Laid, Open, Up, Window, BUILD, MAX_HEIGHT, MAX_WIDTH, PADS};
+use lean_ipc::still::{Down, Laid, Open, Up, Window, BUILD, MAX_HEIGHT, MAX_PAGE, MAX_PAPER, MAX_WIDTH, PADS};
 use lean_ipc::want::{Got, Want};
 use lean_ipc::{Port, Receiver, SendError};
 use lean_layout::View;
@@ -34,7 +35,9 @@ use lean_shell::bars::Bar;
 use lean_shell::dialogs::{Answer, Dialogs};
 use lean_shell::far;
 use lean_shell::security::{Judge, Permission};
-use lean_shell::session::{screen_told, Arrived, Cancel, Command, FullscreenAnswer, PageSession, SessionOptions, Update, Whole};
+use lean_shell::session::{
+    screen_told, supply, Arrived, Cancel, Command, FullscreenAnswer, PageSession, SessionOptions, Supplied, Supply, Update, Whole,
+};
 use lean_shell::Viewport;
 use lean_window::far_page::{cover, Rooms};
 use lean_window::favors::{self, File, Outgoing, Reads};
@@ -88,11 +91,14 @@ enum Heard {
 type Messages = mpsc::Receiver<Heard>;
 
 /// Reads from the browser until it ends the page.
-fn read(mut from: Receiver, to: mpsc::Sender<Heard>, dialogs: Dialogs, requests: Arc<Requests>, reads: Arc<Reads>, cancel: Cancel) {
+fn read(mut from: Receiver, to: mpsc::Sender<Heard>, dialogs: Dialogs, requests: Arc<Requests>, reads: Arc<Reads>, cancel: Cancel, mut document: Supply) {
     while let Ok(Some(envelope)) = from.next::<FromBrowser<Down>>() {
         match envelope.message {
             Sent::Control(Control::Stop) => break,
             Sent::Control(_) => {}
+            // The page reads it when it can; it may be running a script.
+            Sent::Own(Down::Data(bytes)) => document.push(bytes),
+            Sent::Own(Down::All(why)) => document.end(why.map_or(Ok(()), Err)),
             // The main thread waits for this one.
             Sent::Own(Down::Answer(r)) => dialogs.answer(r.number, Answer { accept: r.accept, text: r.text, stop: r.stop }),
             Sent::Own(Down::Got(got)) => {
@@ -128,6 +134,7 @@ fn read(mut from: Receiver, to: mpsc::Sender<Heard>, dialogs: Dialogs, requests:
             }
         }
     }
+    drop(document);
     dialogs.close();
     requests.close();
     far::close();
@@ -278,7 +285,9 @@ fn serve() -> Result<(), String> {
     let bytes = reads.clone();
     let cancel = Cancel::default();
     let stop = cancel.clone();
-    thread.spawn(move || read(from, to, theirs, answers, bytes, stop)).map_err(told)?;
+    // Before the head is there it is not known what it is. The browser knows the limit for that.
+    let (document, supplied) = supply(MAX_PAGE.max(MAX_PAPER));
+    thread.spawn(move || read(from, to, theirs, answers, bytes, stop, document)).map_err(told)?;
     let asks = port.clone();
     lean_shell::session::read_handed_through(move |file, start, into| {
         reads.read(file, start, into, |number, favor| send(&asks, number, Up::Favor(favor)).is_ok())
@@ -307,20 +316,7 @@ fn serve() -> Result<(), String> {
         Ok(_) => return Err("no document to begin with".into()),
         Err(_) => return Ok(()),
     };
-    let length = open.length as usize;
-    if length > Whole::most_bytes(open.kind) {
-        return Err("the document is too large".into());
-    }
-    let mut bytes = Vec::with_capacity(length);
-    while bytes.len() < length {
-        match messages.recv() {
-            Ok(Heard::Leave | Heard::End) => return Ok(()),
-            Ok(Heard::Browser(_, Down::Data(data))) if !data.is_empty() && data.len() <= length - bytes.len() => bytes.extend_from_slice(&data),
-            Ok(_) => return Err("not the bytes of the document".into()),
-            Err(_) => return Ok(()),
-        }
-    }
-    show(open, bytes, &port, (&messages, bell), dialogs, requests, &cancel, fonts)
+    show(open, supplied, &port, (&messages, bell), dialogs, requests, &cancel, fonts)
 }
 
 /// The scripts have been told that all is over. Whatever they still wanted to say is on its
@@ -416,7 +412,7 @@ fn show_far(first: (u64, Down), port: &Port, (messages, bell): (&Messages, mpsc:
 }
 
 #[allow(clippy::too_many_arguments)]
-fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, mpsc::Sender<Heard>), dialogs: Dialogs, requests: Arc<Requests>, cancel: &Cancel, fonts: Option<FontContext>) -> Result<(), String> {
+fn show(open: Open, body: Supplied, port: &Port, (messages, bell): (&Messages, mpsc::Sender<Heard>), dialogs: Dialogs, requests: Arc<Requests>, cancel: &Cancel, fonts: Option<FontContext>) -> Result<(), String> {
     let window = open.window;
     let mut options = SessionOptions::default();
     options.load.viewport = viewport(window);
@@ -431,8 +427,8 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
     options.load.dialogs = dialogs;
     let client = Arc::new(client());
     let fragment = open.made.as_ref().unwrap_or(&open.url).split_once('#').map(|(_, f)| f.to_owned());
-    let whole = Whole { url: open.url, made: open.made, kind: open.kind, charset: open.charset, headers: open.headers, sandbox: open.sandbox, bytes };
-    let mut arrived = Arrived::from_whole(&client, whole, options)?;
+    let whole = Whole { url: open.url, made: open.made, kind: open.kind, charset: open.charset, headers: open.headers, sandbox: open.sandbox, bytes: Vec::new() };
+    let mut arrived = Arrived::from_supply(&client, whole, body, options)?;
     connect(&arrived.judge(), port, requests.clone());
     far::write_acts(hand::act);
     // Without one it has already ended.
@@ -566,9 +562,9 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
                 // Its figures are looked at after this.
                 page.answered = None;
             }
-            Some((_, Down::Open(_) | Down::Data(_))) => return Err("a second document".into()),
+            Some((_, Down::Open(_))) => return Err("a second document".into()),
             // Taken by the reading thread.
-            Some((_, Down::Answer(_) | Down::Got(_) | Down::Piece(_) | Down::Refused(_) | Down::Bytes(_))) => {}
+            Some((_, Down::Data(_) | Down::All(_) | Down::Answer(_) | Down::Got(_) | Down::Piece(_) | Down::Refused(_) | Down::Bytes(_))) => {}
             Some((0, Down::Far(Word::Screen(said)))) => {
                 if let Some(answer) = FullscreenAnswer::of(said) {
                     page.answered = None;

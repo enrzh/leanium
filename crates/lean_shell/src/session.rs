@@ -53,7 +53,8 @@ mod sheets;
 mod states;
 pub(crate) mod view;
 mod whole;
-pub use whole::Whole;
+pub use whole::{PageBody, Whole};
+pub use crate::arrive::{supply, Supplied, Supply};
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};

@@ -83,6 +83,8 @@ impl Process {
 impl Drop for Remote<'_> {
     /// When the page is over, not when its process is given up.
     fn drop(&mut self) {
+        // Nobody reads the rest of the document.
+        self.coming.stop();
         if self.process.mailbox.lock().quit {
             see_off(std::iter::once(&mut self.process).chain(self.far.processes()));
         }

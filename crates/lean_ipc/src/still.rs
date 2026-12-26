@@ -7,8 +7,8 @@
 //!
 //! ```text
 //! browser                               page process
-//!   Open, Data ... ------------------->   as many bytes as Open says
-//!            <------------------------   Laid, again when the page changes
+//!   Open, Data ... ------------------->   as they arrive, the last one is All
+//!            <------------------------   Laid, maybe before All; again when the page changes
 //!   Pad  ---- about PADS + index ---->   only before Shown, see `pad`
 //!            <------------------------   Head, Piece ... | Nothing
 //!   Shown --------------------------->   the next Laid may come
@@ -38,7 +38,7 @@ use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 28;
+pub const BUILD: u64 = 29;
 /// Longest piece of a document.
 pub const MAX_DATA: usize = 64 << 10;
 /// Longest document of a page, as long as one that is shown in the browser itself.
@@ -104,6 +104,7 @@ const CAST: u16 = FIRST_OWN + 67;
 const SERVE: u16 = FIRST_OWN + 68;
 const WORK: u16 = FIRST_OWN + 69;
 const ICON: u16 = FIRST_OWN + 70;
+const ALL: u16 = FIRST_OWN + 71;
 
 // What the browser does for a page aside from showing it, both ways the same:
 // 64 to 95, and from 96 the numbers of `media` as they are.
@@ -173,8 +174,6 @@ pub struct Open {
     pub images: bool,
     /// Milliseconds after which the page stops when nobody looks at it.
     pub freeze_after: u32,
-    /// Bytes that follow in [`Down::Data`].
-    pub length: u32,
 }
 
 /// From the browser.
@@ -182,8 +181,11 @@ pub struct Open {
 pub enum Down {
     /// The first message after the greeting.
     Open(Open),
-    /// The next bytes of the document.
+    /// The next bytes of the document, at most [`MAX_PAGE`] in all. The browser sends them as they
+    /// come from the server, and has decided before that this is a page that may be shown.
     Data(Vec<u8>),
+    /// That was all of it, or it has broken off for this reason.
+    All(Option<String>),
     /// Paint this row of tiles; `about` is the row and one. If it is known what it looked
     /// like last (see [`crate::scene::look`]), that comes along.
     Row(u32, Option<u64>),
@@ -249,6 +251,7 @@ impl Message for Down {
         match self {
             Down::Open(_) => OPEN,
             Down::Data(_) => DATA,
+            Down::All(_) => ALL,
             Down::Row(..) => ROW,
             Down::Pad(_) => PAD,
             Down::Resize(_) => RESIZE,
@@ -298,9 +301,9 @@ impl Message for Down {
                 to.u8(o.notifications);
                 to.bool(o.images);
                 to.u32(o.freeze_after);
-                to.u32(o.length);
             }
             Down::Data(bytes) => to.bytes(bytes),
+            Down::All(why) => to.option(why.as_deref(), |to, why| to.text(&why[..why.floor_char_boundary(MAX_REASON)])),
             Down::Row(at, look) => {
                 to.u32(*at);
                 to.option(*look, Writer::u64);
@@ -332,7 +335,9 @@ impl Message for Down {
     fn rule(kind: u16) -> Option<Rule> {
         match kind {
             OPEN => Some(Rule::urgent(2 * MAX_URL + MAX_HEADERS * 2 * (MAX_HEADER + 4) + MAX_SANDBOXES * (MAX_TEXT + 4) + 256)),
+            // In one lane, so that the end comes last.
             DATA => Some(Rule::bulk(MAX_DATA + 4)),
+            ALL => Some(Rule::bulk(MAX_REASON + 5)),
             ROW => Some(Rule::urgent(13)),
             PAD => Some(Rule::urgent(4)),
             RESIZE => Some(Rule::urgent(12)),
@@ -379,9 +384,9 @@ impl Message for Down {
                 notifications: Some(from.u8()?).filter(|n| *n <= 2).ok_or(Fault::Value("notifications"))?,
                 images: from.bool()?,
                 freeze_after: from.u32()?,
-                length: from.u32()?,
             })),
             DATA => from.bytes(MAX_DATA, "document").map(|b| Down::Data(b.to_vec())),
+            ALL => from.option(|from| text(from, MAX_REASON, "reason")).map(Down::All),
             ROW => Ok(Down::Row(from.u32()?, from.option(|from| from.u64())?)),
             PAD => from.u32().map(Down::Pad),
             RESIZE => Window::read(from).map(Down::Resize),

@@ -48,9 +48,10 @@ fn messages_arrive_as_sent() {
         notifications: 1,
         images: true,
         freeze_after: 30_000,
-        length: 3,
     }));
     there_and_back(Down::Data(vec![1, 2, 3]));
+    there_and_back(Down::All(None));
+    there_and_back(Down::All(Some("cut off".into())));
     there_and_back(Down::Row(9, None));
     there_and_back(Down::Row(9, Some(u64::MAX)));
     there_and_back(Down::Pad(3));
