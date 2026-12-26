@@ -1489,7 +1489,7 @@ impl<'a> Builder<'a> {
         let doc = self.doc;
         let attr = |n| doc.attr(node, n);
         let kind = attr(a::TYPE).unwrap_or("text").trim().to_ascii_lowercase();
-        let value = attr(a::VALUE);
+        let value = doc.current_value(node);
         let mut c = Control {
             kind: ControlKind::Text,
             cols: 0.0,
@@ -1530,7 +1530,8 @@ impl<'a> Builder<'a> {
                         .unwrap_or(d)
                 };
                 let (min, max) = (num(a::MIN, 0.0), num(a::MAX, 100.0));
-                let v = num(a::VALUE, (min + max) / 2.0);
+                let own = value.and_then(|v| v.trim().parse::<f32>().ok());
+                let v = own.unwrap_or((min + max) / 2.0);
                 c.kind = ControlKind::Range;
                 c.value = if max > min {
                     ((v - min) / (max - min)).clamp(0.0, 1.0)

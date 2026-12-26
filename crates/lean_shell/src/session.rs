@@ -2806,6 +2806,19 @@ impl<'a> PageSession<'a> {
         self.touched(change);
     }
 
+    /// Puts something into an `<input>`, as the user does it. `None` takes it back to what the
+    /// markup says, which stays as it is in any case.
+    fn set_value(&mut self, node: NodeId, value: Option<&str>) {
+        if self.engine.doc(|d| d.typed_value(node) == value) {
+            return;
+        }
+        self.before_edit();
+        self.engine.edit(|d| {
+            let _ = d.set_typed_value(node, value);
+        });
+        self.touched(StyleChange::value(node));
+    }
+
     /// The document will be changed behind the back of script.
     fn before_edit(&mut self) {
         // The records of what script did end there.
@@ -3190,7 +3203,7 @@ impl<'a> PageSession<'a> {
                     out.push(' ');
                 }
                 if doc.tag(n) == Some(a::INPUT) {
-                    out.push_str(doc.attr(n, a::VALUE).unwrap_or(""));
+                    out.push_str(doc.current_value(n).unwrap_or(""));
                 }
                 true
             });

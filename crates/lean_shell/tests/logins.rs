@@ -197,3 +197,32 @@ fn not_every_field_is_for_a_login() {
         });
     }
 }
+
+#[test]
+fn a_password_is_in_no_attribute() {
+    let html = "<style>input[value*=made]{color:rgb(1,2,3)}input:placeholder-shown{color:rgb(4,5,6)}</style>
+        <form action='https://a.test/in'><input name=u id=u value=nobody><input name=p id=p type=password placeholder=x><button>go</button></form>
+        <script>const color = () => getComputedStyle(p).color; const seen = () => [p.outerHTML, u.outerHTML, p.getAttribute('value'),
+            document.querySelector('[value*=made], [value=me]')].join().search(/made|\"me\"/);</script>";
+    with(html, |p| {
+        assert_eq!(p.eval("color()"), "rgb(4, 5, 6)");
+        // Filled in, and typed.
+        p.click(1);
+        let number = p.field().expect("a field").number;
+        p.send(Command::Fill { field: number, name: "me".into(), password: Secret::new("made up") });
+        p.key(Key::Text("x".into()));
+        assert!(p.eval("p.value").contains("made up"));
+        assert_eq!(p.eval("[u.value, u.defaultValue, seen(), color() === 'rgb(1, 2, 3)', color() === 'rgb(4, 5, 6)'].join()"), "me,nobody,-1,false,false");
+        assert_eq!(p.eval("const c = p.form.cloneNode(true).querySelector('[type=password]'); c.value === p.value && c.getAttribute('value') === null"), "true");
+        // It is back after sleep, and a reset leads to the markup.
+        p.s.command(Command::Freeze, p.now);
+        p.send(Command::Visible(true));
+        assert!(p.eval("p.value").contains("made up"));
+        p.eval("p.form.reset()");
+        assert_eq!(p.eval("[u.value, p.value, color()].join()"), "nobody,,rgb(4, 5, 6)");
+        // What is sent is what is in it.
+        p.typed(1, "made up 2");
+        p.click(2);
+        assert_eq!(p.logins().last(), Some(&("nobody".to_owned(), "made up 2".to_owned())));
+    });
+}

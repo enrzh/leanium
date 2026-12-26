@@ -238,8 +238,9 @@
     inputFiles.set(input, { list });
     rare(6).filesSet(input, parts);
   };
-  // The value a control had in the markup. Rendering reads attributes and text,
-  // so that is where script changes go too.
+  // What a control had in the markup. Rendering reads whether it is checked, and the text of
+  // a <textarea>, in the document, so that is where script changes go too. What is in an
+  // <input> is a state of its own, see `currentValue`.
   const initial = new WeakMap();
   const keep = (element, key, value) => {
     let all = initial.get(element);
@@ -508,7 +509,11 @@
         },
         reset() {
           if (!dispatch(this, new Event('reset', { bubbles: true, cancelable: true }), true)) return;
-          for (const e of this.elements) if (e.localName === 'input' && e.type === 'file') e.value = '';
+          for (const e of this.elements) {
+            if (e.localName !== 'input') continue;
+            if (e.type === 'file') e.value = '';
+            else native.setCurrentValue(e, null);
+          }
           if (formNames.length === 0) return;
           for (const e of this.querySelectorAll(formNames.join())) {
             const callback = upgraded.get(e)?.formReset;
@@ -551,8 +556,8 @@
       define(p, formOf);
       define(p, validity);
       define(p, textControl);
-      // The value of the markup, which script has not replaced.
-      const initialText = (e) => initial.get(e)?.value ?? ownAttr(e, 'value') ?? '';
+      // The value of the markup. What is in the control now is no attribute.
+      const initialText = (e) => ownAttr(e, 'value') ?? '';
       // These show the attribute as it is.
       const plain = /^(?:hidden|submit|image|reset|button|checkbox|radio)$/;
       const valueAs = (e, n) => { e.value = Number.isNaN(n) ? '' : inputValues().textsOf[e.type](n); };
@@ -564,8 +569,9 @@
             const list = filesOf(this);
             return list.length ? `C:\\fakepath\\${list[0].name}` : '';
           }
-          if (plain.test(type)) return ownAttr(this, 'value') ?? (type === 'checkbox' || type === 'radio' ? 'on' : '');
-          return inputValues().sanitize(this, type, ownAttr(this, 'value') ?? '', initialText(this));
+          const own = native.currentValue(this);
+          if (plain.test(type)) return own ?? (type === 'checkbox' || type === 'radio' ? 'on' : '');
+          return inputValues().sanitize(this, type, own ?? '', initialText(this));
         },
         set value(v) {
           const { type } = this;
@@ -575,16 +581,17 @@
           }
           v = v === null ? '' : `${v}`;
           if (plain.test(type)) {
+            // It may have been typed when this was a field.
+            native.setCurrentValue(this, null);
             if (ownAttr(this, 'value') !== v) putAttr(this, 'value', v);
             return;
           }
           const old = this.value;
-          keep(this, 'value', ownAttr(this, 'value') ?? '');
           v = inputValues().sanitize(this, type, v, initialText(this));
-          if (ownAttr(this, 'value') !== v && (v !== '' || ownAttr(this, 'value') !== null)) putAttr(this, 'value', v);
+          native.setCurrentValue(this, v);
           if (old !== v) caretToEnd(this);
         },
-        get defaultValue() { return initial.get(this)?.value ?? ownAttr(this, 'value') ?? ''; },
+        get defaultValue() { return initialText(this); },
         set defaultValue(v) { putAttr(this, 'value', v); },
         get checked() { return ownAttr(this, 'checked') !== null; },
         set checked(v) {

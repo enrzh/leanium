@@ -315,7 +315,7 @@ fn is_empty(doc: &Document, node: NodeId, tag: Option<Atom>) -> bool {
             let mut all = doc.children(node);
             all.all(|n| !doc.is_text(n) || doc.text(n).is_none_or(str::is_empty))
         }
-        _ => doc.attr(node, a::VALUE).is_none_or(str::is_empty),
+        _ => doc.current_value(node).is_none_or(str::is_empty),
     }
 }
 
@@ -373,7 +373,7 @@ fn in_range(doc: &Document, node: NodeId, kind: Kind) -> Option<bool> {
     if least.is_none() && most.is_none() {
         return None;
     }
-    let value = doc.attr(node, a::VALUE).and_then(|v| kind.number(v));
+    let value = doc.current_value(node).and_then(|v| kind.number(v));
     let Some(v) = value.filter(|_| kind != Kind::Range) else {
         // A slider cannot leave its range.
         return Some(true);
@@ -420,7 +420,7 @@ fn is_valid(
     if is_empty(doc, node, tag) {
         return Some(!is_required);
     }
-    let value = doc.attr(node, a::VALUE).unwrap_or("");
+    let value = doc.current_value(node).unwrap_or("");
     if kind.is_field() && !matches!(kind, Kind::Text | Kind::Email | Kind::Url) {
         // What is no such value counts as none.
         let Some(v) = kind.number(value) else {

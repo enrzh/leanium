@@ -307,7 +307,7 @@ impl PageSession<'_> {
                     if self.engine.doc(|d| forms::text_kind(d, node)) == Some(TextKind::Area) {
                         self.write_area(node, text);
                     } else {
-                        self.set_attr(node, "value", Some(text));
+                        self.set_value(node, Some(text));
                     }
                 }
                 ControlState::Checked(on) => {

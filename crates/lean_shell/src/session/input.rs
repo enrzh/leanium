@@ -1098,7 +1098,7 @@ impl PageSession<'_> {
         if !self.defaults.iter().any(|d| d.0 == node) {
             let state = self.engine.doc(|d| {
                 let area = forms::text_kind(d, node) == Some(TextKind::Area);
-                let value = if area { Some(d.text_content(node)) } else { d.attr(node, a::VALUE).map(str::to_owned) };
+                let value = if area { Some(d.text_content(node)) } else { d.current_value(node).map(str::to_owned) };
                 (value, d.attr(node, a::CHECKED).is_some(), d.attr(node, a::SELECTED).is_some())
             });
             self.defaults.push((node, state));
@@ -1110,14 +1110,16 @@ impl PageSession<'_> {
         self.services.borrow_mut().files.reset(&nodes);
         self.acquit(&nodes);
         nodes.extend(nodes.clone().into_iter().flat_map(|n| self.engine.doc(|d| forms::options(d, n))));
+        // Whoever has put something in: the markup counts again.
+        for &node in &nodes {
+            self.set_value(node, None);
+        }
         for (node, (value, checked, selected)) in self.defaults.clone() {
             if !nodes.contains(&node) {
                 continue;
             }
             if self.engine.doc(|d| forms::text_kind(d, node)) == Some(TextKind::Area) {
                 self.write_area(node, value.as_deref().unwrap_or(""));
-            } else {
-                self.set_attr(node, "value", value.as_deref());
             }
             self.set_attr(node, "checked", checked.then_some(""));
             self.set_attr(node, "selected", selected.then_some(""));
@@ -1611,7 +1613,7 @@ impl PageSession<'_> {
         if kind_of == TextKind::Area {
             self.write_area(node, &value);
         } else {
-            self.set_attr(node, "value", Some(&value));
+            self.set_value(node, Some(&value));
         }
         self.login_typed(node, kind_of);
         self.tell_caret();
