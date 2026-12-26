@@ -64,7 +64,7 @@ impl Installed {
 mod index {
     use super::*;
     use crate::glyphs::QuickState;
-    use fontique::{Script, ScriptExt};
+    use fontique::Script;
     use skrifa::raw::tables::name::{Name, NameId, NameRecord};
     use skrifa::raw::{FontData, FontRead};
     use std::collections::HashMap;
@@ -208,7 +208,7 @@ mod index {
 
         fn fallback(&self, key: &FallbackKey) -> Option<FamilyId> {
             let script = key.script();
-            let name = lean_sys::fallback_font(script.sample()?, key.locale_str())?;
+            let name = crate::fallback::find(key)?;
             if let Some(id) = self.by_name(&name) {
                 return Some(id);
             }

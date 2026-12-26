@@ -375,6 +375,10 @@ impl Process {
             (_, Up::Ask(question)) => self.consent(question, &self.documents.first())?,
             (about, Up::Want(want)) => self.want(size, about, want)?,
             (about, Up::Favor(Favor::Read { file, start, length })) => self.read_file(about, file, start, length)?,
+            (about, Up::Favor(Favor::Family { script, language })) => {
+                let name = lean_paint::fallback_family(script, language.as_deref());
+                self.send(about, Down::Bytes(name.map(String::into_bytes)))?;
+            }
             (_, Up::Saved(saved)) => self.desk.save(saved)?,
             other => return Ok(Some(other)),
         }

@@ -76,6 +76,7 @@ mod color;
 mod decode;
 mod display_list;
 mod effects;
+mod fallback;
 mod features;
 mod fonts;
 mod geometry;
@@ -126,6 +127,7 @@ pub use canvas2d::{
 pub use clip_path::{ClipPart, ClipPath};
 pub use path_box::svg_path_bounds;
 pub use effects::{BlendMode, Filter};
+pub use fallback::{ask_through, fallback_family};
 pub use features::{FontFeature, FontVariation};
 pub use fonts::{
     FontBudget, FontContext, FontFamily, FontId, FontMemory, FontMetrics, FontRequest, FontSynthesis,

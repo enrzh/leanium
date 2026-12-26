@@ -38,7 +38,7 @@ use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 31;
+pub const BUILD: u64 = 34;
 /// Longest piece of a document.
 pub const MAX_DATA: usize = 64 << 10;
 /// Longest document of a page, as long as one that is shown in the browser itself.
@@ -218,7 +218,8 @@ pub enum Down {
     Done,
     /// What the user has done about a [`Favor`]; `about` is its number.
     Deed(Deed),
-    /// The answer to [`Favor::Read`], `None` if the file cannot be read.
+    /// The answer to [`Favor::Read`], `None` if the file cannot be read, and to
+    /// [`Favor::Family`], the name in UTF-8.
     Bytes(Option<Vec<u8>>),
     /// Where is the first link whose text or address contains this? For scripts of
     /// tests; `about` is its number, as with [`Down::Act`].
@@ -480,7 +481,7 @@ pub enum Up {
     /// urgent, so it is there before what that wants after it.
     Meta(u32, Meta),
     /// Something that the user or the browser has to do; `about` is the number
-    /// of the last command, for [`Favor::Read`] one of the page process.
+    /// of the last command, for [`Favor::Read`] and [`Favor::Family`] one of the page process.
     Favor(Favor),
     /// A file to be saved.
     Saved(Saved),

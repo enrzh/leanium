@@ -280,24 +280,32 @@ impl Reads {
         self.open.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The family that the system shows a script in, as the browser says. `ask` as in
+    /// [`Reads::read`].
+    pub fn family(&self, script: [u8; 4], language: Option<&str>, ask: impl Fn(u64, Favor) -> bool) -> Option<String> {
+        let bytes = self.ask(Favor::Family { script, language: language.map(str::to_owned) }, ask)?;
+        String::from_utf8(bytes).ok()
+    }
+
+    fn ask(&self, favor: Favor, ask: impl Fn(u64, Favor) -> bool) -> Option<Vec<u8>> {
+        let number = self.last.fetch_add(1, Ordering::Relaxed) + 1;
+        let (done, answer) = mpsc::sync_channel(1);
+        self.lock().as_mut()?.insert(number, done);
+        if !ask(number, favor) {
+            return None;
+        }
+        answer.recv().ok()?
+    }
+
     /// Fills `into` with the bytes of a file from `start` on. `ask` sends a
     /// question with a number; the thread waits for the answers.
     pub fn read(&self, file: u64, start: u64, into: &mut [u8], ask: impl Fn(u64, Favor) -> bool) -> bool {
         let mut at = start;
         for piece in into.chunks_mut(MAX_READ) {
-            let number = self.last.fetch_add(1, Ordering::Relaxed) + 1;
-            let (done, answer) = mpsc::sync_channel(1);
-            match self.lock().as_mut() {
-                Some(open) => open.insert(number, done),
-                None => return false,
-            };
             // No longer than `MAX_READ`.
             let length = piece.len() as u32;
-            if !ask(number, Favor::Read { file, start: at, length }) {
-                return false;
-            }
-            match answer.recv() {
-                Ok(Some(bytes)) if bytes.len() == piece.len() => piece.copy_from_slice(&bytes),
+            match self.ask(Favor::Read { file, start: at, length }, &ask) {
+                Some(bytes) if bytes.len() == piece.len() => piece.copy_from_slice(&bytes),
                 _ => return false,
             }
             at = at.saturating_add(u64::from(length));
@@ -408,6 +416,12 @@ mod tests {
             true
         };
         assert!(!reads.read(7, 4, &mut into, short));
+        let family = |number: u64, favor: Favor| {
+            assert_eq!(favor, Favor::Family { script: *b"Thai", language: None });
+            reads.answer(number, Some(b"Thonburi".to_vec()));
+            true
+        };
+        assert_eq!(reads.family(*b"Thai", None, family).as_deref(), Some("Thonburi"));
         reads.close();
         assert!(!reads.read(7, 4, &mut into, |_, _| true));
     }
