@@ -195,6 +195,8 @@ struct Pre {
     macros: HashMap<Arc<str>, Macro>,
     /// Words made so far, thrown away ones included.
     made: usize,
+    /// The last word that `expand` put out is the name of a macro within itself, which stays as it is.
+    is_final: bool,
 }
 
 impl Pre {
@@ -209,10 +211,21 @@ impl Pre {
     /// Replaces macros. `within` are those that are being replaced.
     fn expand(&mut self, words: &[Word], within: &mut Vec<Arc<str>>, out: &mut Vec<Word>) -> Result<(), Fault> {
         let mut i = 0;
-        while let Some(word) = words.get(i) {
-            i += 1;
+        // The end of what a macro became, if that is a macro whose arguments are in `words`.
+        let mut again: Option<Word> = None;
+        loop {
+            let word = match again.take() {
+                Some(word) => word,
+                None => {
+                    let Some(word) = words.get(i) else { break };
+                    i += 1;
+                    word.clone()
+                }
+            };
+            let word = &word;
             let line = word.line;
             self.count(1, line)?;
+            self.is_final = false;
             let Tok::Name(name) = &word.tok else {
                 out.push(word.clone());
                 continue;
@@ -223,6 +236,7 @@ impl Pre {
             }
             let known = self.macros.get(name).filter(|_| !within.contains(name));
             let Some(known) = known else {
+                self.is_final = within.contains(name);
                 out.push(word.clone());
                 continue;
             };
@@ -286,10 +300,19 @@ impl Pre {
                 }
             };
             let body: Vec<Word> = body.into_iter().map(|w| Word { tok: w.tok, line }).collect();
+            let before = out.len();
             within.push(name.clone());
             let done = self.deeper(&body, within, out, line);
             within.pop();
             done?;
+            // Its last word may take the brackets that come after it. Each time some of `words` go, so this has an end.
+            let has_brackets = words.get(i).map(|w| &w.tok) == Some(&Tok::Sign("("));
+            if out.len() > before && has_brackets && !self.is_final {
+                let is_open = |w: &Word| matches!(&w.tok, Tok::Name(n) if self.macros.get(n).is_some_and(|m| m.params.is_some()));
+                if out.last().is_some_and(is_open) {
+                    again = out.pop();
+                }
+            }
         }
         Ok(())
     }
@@ -331,7 +354,7 @@ impl Pre {
         }
         let mut out = Vec::new();
         self.expand(&plain, &mut Vec::new(), &mut out)?;
-        let mut sum = Sum { words: &out, at: 0, line };
+        let mut sum = Sum { words: &out, at: 0, line, counts: true };
         let value = sum.level(0, 0)?;
         if sum.at < out.len() {
             return fault(line, "the condition goes on after its end");
@@ -345,6 +368,8 @@ struct Sum<'a> {
     words: &'a [Word],
     at: usize,
     line: u32,
+    /// Whether the value matters. What is on the right of `0 &&` or `1 ||` only has to be well formed.
+    counts: bool,
 }
 
 const LEVELS: &[&[&str]] =
@@ -359,7 +384,11 @@ impl Sum<'_> {
                 break;
             }
             self.at += 1;
-            let b = self.level(level + 1, depth)?;
+            let counts = self.counts;
+            self.counts &= !(*sign == "&&" && a == 0 || *sign == "||" && a != 0);
+            let b = self.level(level + 1, depth);
+            self.counts = counts;
+            let b = b?;
             a = match *sign {
                 "||" => (a != 0 || b != 0).into(),
                 "&&" => (a != 0 && b != 0).into(),
@@ -377,6 +406,7 @@ impl Sum<'_> {
                 "+" => a.wrapping_add(b),
                 "-" => a.wrapping_sub(b),
                 "*" => a.wrapping_mul(b),
+                _ if b == 0 && !self.counts => 0,
                 _ if b == 0 => return fault(self.line, "a division by zero"),
                 "/" => a.wrapping_div(b),
                 _ => a.wrapping_rem(b),
@@ -407,6 +437,7 @@ impl Sum<'_> {
                 self.at += 1;
                 Ok(v)
             }
+            Some(Tok::Name(_)) if !self.counts => Ok(0),
             Some(Tok::Name(name)) => fault(self.line, format!("'{name}' is not defined")),
             _ => fault(self.line, "the condition is not complete"),
         }
@@ -429,7 +460,7 @@ pub fn read(source: &str, known: &[&str]) -> Result<Source, Fault> {
         return fault(0, "the shader is too long");
     }
     let text = without_comments(source)?;
-    let mut pre = Pre { macros: HashMap::new(), made: 0 };
+    let mut pre = Pre { macros: HashMap::new(), made: 0, is_final: false };
     let number = |v| Macro { params: None, body: vec![Word { tok: Tok::Int(v), line: 0 }] };
     for (name, v) in [("GL_ES", 1), ("__VERSION__", 100), ("__FILE__", 0), ("GL_FRAGMENT_PRECISION_HIGH", 1)] {
         pre.macros.insert(name.into(), number(v));
@@ -617,6 +648,30 @@ mod tests {
         assert_eq!(text("#error no way"), "1: #error no way");
         assert_eq!(text("#if 1"), "0: #endif is missing");
         assert_eq!(text("#extension GL_X : require"), "1: the extension 'GL_X' is not supported");
+    }
+
+    #[test]
+    fn what_a_macro_becomes_can_take_the_brackets_after_it() {
+        let with = |rest: &str| text(&format!("#define F(x) ((x) + 1)\n#define G F\n#define H G\n#define I(x) x F\n{rest}"));
+        assert_eq!(with("G(2)"), "( ( 2 ) + 1 )");
+        assert_eq!(with("H\n(2) H"), "( ( 2 ) + 1 ) F");
+        assert_eq!(with("I(7)(G(3))"), "7 ( ( ( ( 3 ) + 1 ) ) + 1 )");
+        // A macro within itself stays.
+        assert_eq!(text("#define F(x) x F\nF(1)(2)"), "1 F ( 2 )");
+        assert_eq!(text("#define F(x) G\n#define G F\nG(1)(2)(3)"), "F ( 2 ) ( 3 )");
+        assert_eq!(text("#define E\nE(2)"), "( 2 )");
+    }
+
+    #[test]
+    fn a_condition_stops_where_its_value_is_known() {
+        let is = |c: &str| text(&format!("#if {c}\na\n#else\nb\n#endif"));
+        assert_eq!(is("0 && (1 / 0)"), "b");
+        assert_eq!(is("-1 || NONE % 0 == NONE"), "a");
+        assert_eq!(is("0 && (1 || 1 / 0) || 1"), "a");
+        assert_eq!(is("1 && 1 / 0"), "1: a division by zero");
+        assert_eq!(is("0 || NONE"), "1: 'NONE' is not defined");
+        assert_eq!(is("(0 && 1 / 0) + 1 / 0"), "1: a division by zero");
+        assert_eq!(is("0 && ("), "1: the condition is not complete");
     }
 
     #[test]
