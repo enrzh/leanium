@@ -1,5 +1,6 @@
 //! The messages of a page as still pictures.
 
+use lean_ipc::act::Act;
 use lean_ipc::devices::{asked, question, DecoderAct, DecoderNews, Refusal, SpeakerAct, SpeakerNews};
 use lean_ipc::favor::{Ask, Deed, Favor, List, Marks, Picked, PlayerMark, Post, Question, Reply, Saved, ScrollMark};
 use lean_ipc::frame_want::{Framed, Shown, MAX_SANDBOXES, UNKNOWN};
@@ -234,7 +235,11 @@ fn words_about_far_frames() {
         Word::Size(window),
         Word::Shown(true),
         Word::Freeze,
-        Word::Focus(true),
+        Word::Focus(7, true),
+        Word::Act(1 << 40, Act::Wheel { point: (1.0, 2.0), delta: (0.0, 3.0), mods: 0, notched: true }),
+        Word::Wheel(8, (0.0, -3.0), true),
+        Word::Kept(9, true),
+        Word::Unused(10),
         Word::Around(around),
         Word::Close,
         Word::Claim(2),
@@ -244,7 +249,7 @@ fn words_about_far_frames() {
         Word::Taken,
         Word::State(state),
         Word::Travel(-2),
-        Word::Out(false),
+        Word::Out(11, false),
         Word::Tell(Tell::KeyDefault),
         Word::List(None),
         Word::Picture(300, 150),

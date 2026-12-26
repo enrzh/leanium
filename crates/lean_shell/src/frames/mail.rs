@@ -102,6 +102,8 @@ pub(crate) enum Order {
     DarkMode(bool),
     Freeze,
     ReduceMotion(bool),
+    /// The number of the input that comes next, see `PageSession::set_turn`.
+    Turn(u64),
     /// The keyboard comes with Tab, and whether backwards; or it leaves.
     Focus(bool),
     Blur,
@@ -124,8 +126,14 @@ pub(crate) enum News {
     Clipboard(String),
     /// A key that nobody wanted.
     Key(Key, Mods),
-    /// The keyboard leaves it with Tab, and whether backwards.
-    Out(bool),
+    /// The keyboard leaves it with Tab, and whether backwards. With the number of that
+    /// key, or 0.
+    Out(u64, bool),
+    /// See [`Update::Kept`](crate::session::Update::Kept).
+    Kept(u64, bool),
+    /// Nothing in it scrolls with the wheel of this number: the distance, and whether
+    /// that has notches.
+    Wheel(u64, (f32, f32), bool),
     /// So far beyond the ends of its history. In a frame of the page, that would be the
     /// history of the page.
     Travel(i32),
@@ -560,7 +568,7 @@ impl Mailbox {
     pub fn news(&self, news: News) {
         self.tell(|s| {
             // Few, and the page would wait for them.
-            if s.news.len() < MAX_NEWS || matches!(news, News::Fullscreen(..) | News::FullscreenName(_)) {
+            if s.news.len() < MAX_NEWS || matches!(news, News::Fullscreen(..) | News::FullscreenName(_) | News::Kept(..) | News::Out(..)) {
                 s.news.push(news);
             }
         });

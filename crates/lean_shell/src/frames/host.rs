@@ -143,16 +143,22 @@ impl FarPage {
         Ok(FarPage { group, me, mail, bell, embedding, state: None, inner: Vec::new(), places: Vec::new() })
     }
 
-    /// Input of the user.
-    pub fn command(&mut self, command: Command) {
+    /// Input of the user, and its number, see [`PageSession::set_turn`](crate::session::PageSession::set_turn).
+    pub fn command(&mut self, turn: u64, command: Command) {
         // The browser waits to hear that it is at rest again.
         self.state = None;
+        if turn != 0 {
+            self.mail.order(Order::Turn(turn));
+        }
         self.mail.order(Order::Command(command));
     }
 
     /// What the browser says of the frame.
     pub fn hear(&mut self, word: Word) {
         self.state = None;
+        if let Word::Focus(turn, _) = word {
+            self.mail.order(Order::Turn(turn));
+        }
         self.mail.order(match word {
             Word::Size(window) => Order::Size(viewport(window)),
             Word::Shown(on) => Order::Shown(on),
@@ -161,7 +167,7 @@ impl FarPage {
             Word::Dark(on) => Order::DarkMode(on),
             Word::Motion(on) => Order::ReduceMotion(on),
             Word::Freeze => Order::Freeze,
-            Word::Focus(back) => Order::Focus(back),
+            Word::Focus(_, back) => Order::Focus(back),
             Word::Blur => Order::Blur,
             Word::Choose(entry) => Order::Command(Command::Choose(entry.map(|e| e as usize))),
             Word::Around(all) => return self.group.reflect(child::spots(all)),
@@ -202,7 +208,9 @@ impl FarPage {
                 News::Clipboard(text) => FarNews::Update(Update::Clipboard(text)),
                 News::Key(key, mods) => FarNews::Unused(Command::Key { key, mods, down: true, paste: None }),
                 News::Travel(by) => FarNews::Word(Word::Travel(by)),
-                News::Out(back) => FarNews::Word(Word::Out(back)),
+                News::Out(turn, back) => FarNews::Word(Word::Out(turn, back)),
+                News::Kept(turn, stays) => FarNews::Word(Word::Kept(turn, stays)),
+                News::Wheel(turn, ..) => FarNews::Word(Word::Unused(turn)),
                 News::Open(to) => FarNews::Update(Update::Navigate { to, new_tab: true, replace: false }),
                 News::Files(ask, multiple) => FarNews::Update(Update::Files { ask, multiple }),
                 News::Save(what) => FarNews::Update(Update::Save(what)),

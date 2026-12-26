@@ -238,9 +238,19 @@ impl PageSession<'_> {
             News::FullscreenName(name) => self.frame_screen_name(node, name),
             News::Clipboard(text) => self.updates.push(Update::Clipboard(text)),
             News::Key(key, mods) => self.updates.push(Update::KeyDefault(key, mods)),
-            News::Out(back) => {
+            News::Out(turn, back) => {
+                // It may come while there is other input under way.
+                let other = std::mem::replace(&mut self.turn, turn);
                 if self.input.focus == Some(node) {
                     self.focus_next(back);
+                }
+                self.keep_turn();
+                self.turn = other;
+            }
+            News::Kept(turn, stays) => self.updates.push(Update::Kept(turn, stays)),
+            News::Wheel(turn, delta, notched) => {
+                if !self.wheel_inside(node, delta, Instant::now()) {
+                    self.updates.push(Update::WheelBack { turn, delta, notched });
                 }
             }
             News::Open(to) => self.updates.push(Update::Navigate { to, new_tab: true, replace: false }),
@@ -252,6 +262,38 @@ impl PageSession<'_> {
     }
 
     // ----- input that is for a frame -----
+
+    /// In a page process: the number of the input that comes next. If that may move the
+    /// keyboard ([`Command::moves_keyboard`]), it is answered once under this number: by
+    /// the frame that gets it, or with [`Update::Kept`].
+    pub fn set_turn(&mut self, turn: u64) {
+        self.turn = turn;
+    }
+
+    /// The input under way was for nothing but this document.
+    pub(super) fn keep_turn(&mut self) {
+        let turn = std::mem::take(&mut self.turn);
+        if turn != 0 {
+            let stays = self.input.focus.is_some_and(|f| self.frame(f).is_some());
+            self.updates.push(Update::Kept(turn, stays));
+        }
+    }
+
+    /// The input under way is for that frame, which has the next order about it.
+    fn pass_turn(&mut self, node: NodeId) {
+        let turn = std::mem::take(&mut self.turn);
+        if turn != 0 {
+            self.order(node, Order::Turn(turn));
+        }
+    }
+
+    /// The document does nothing with the wheel.
+    pub(super) fn leave_wheel(&mut self, delta: (f32, f32), notched: bool) {
+        let turn = std::mem::take(&mut self.turn);
+        // The browser knows which one the page is at.
+        let is_known = turn == 0 || !self.is_framed();
+        self.updates.push(if is_known { Update::WheelDefault { delta, notched } } else { Update::WheelBack { turn, delta, notched } });
+    }
 
     /// Passes on what the pointer does if it is over a frame, or was pressed
     /// there. Returns whether it is.
@@ -276,6 +318,10 @@ impl PageSession<'_> {
             _ => {}
         }
         let point = (self.input.point.0 - area.x, self.input.point.1 - area.y);
+        // Of the others only the last one counts.
+        if matches!(kind, MouseKind::Down(_) | MouseKind::Up(_)) {
+            self.pass_turn(node);
+        }
         self.order(node, Order::Command(Command::Mouse { kind, point, mods }));
         true
     }
@@ -294,13 +340,14 @@ impl PageSession<'_> {
         };
         if !inside {
             if !self.wheel_inside(node, delta, now) {
-                self.updates.push(Update::WheelDefault { delta, notched });
+                self.leave_wheel(delta, notched);
             }
             return true;
         }
         self.input.gesture = Some((Some(node), now));
         if let Some(area) = self.frame_area(node) {
             let point = (self.input.point.0 - area.x, self.input.point.1 - area.y);
+            self.pass_turn(node);
             self.order(node, Order::Command(Command::Wheel { point, delta, mods, notched }));
         }
         true
@@ -309,6 +356,7 @@ impl PageSession<'_> {
     /// Passes a key on if the keyboard is in a frame. Returns whether it is.
     pub(super) fn key_in_frame(&mut self, key: &Key, mods: Mods, down: bool, paste: &Option<String>) -> bool {
         let Some(node) = self.input.focus.filter(|&f| self.frame(f).is_some()) else { return false };
+        self.pass_turn(node);
         self.order(node, Order::Command(Command::Key { key: key.clone(), mods, down, paste: paste.clone() }));
         true
     }
@@ -330,6 +378,7 @@ impl PageSession<'_> {
     /// Tab has led into the frame that has the focus now.
     pub(super) fn tab_into_frame(&mut self, back: bool) {
         if let Some(node) = self.input.focus {
+            self.pass_turn(node);
             self.order(node, Order::Focus(back));
         }
     }
@@ -449,6 +498,7 @@ impl PageSession<'_> {
     pub(crate) fn enter(&mut self, back: bool) {
         self.set_focus(None);
         self.focus_next(back);
+        self.keep_turn();
     }
 
     pub(crate) fn unfocus(&mut self) {
@@ -457,8 +507,9 @@ impl PageSession<'_> {
         self.update_listens();
     }
 
-    /// Whether Tab has led out of it since the last call, and whether backwards.
-    pub(crate) fn take_exit(&mut self) -> Option<bool> {
+    /// Whether Tab has led out of it since the last call: the number of that key, and
+    /// whether backwards.
+    pub(crate) fn take_exit(&mut self) -> Option<(u64, bool)> {
         self.exit.take()
     }
 }

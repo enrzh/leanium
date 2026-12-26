@@ -150,7 +150,7 @@ impl Rooms {
             if let Some(room) = u32::try_from(about).ok().and_then(|n| self.all.get_mut(&n)) {
                 room.told = None;
                 if let Some(page) = &mut room.page {
-                    page.command(favors::command(deed));
+                    page.command(0, favors::command(deed));
                 }
             }
             return Ok(());
@@ -240,7 +240,7 @@ impl Rooms {
                         FarNews::Word(word) => say(word)?,
                         FarNews::Unused(command) => {
                             if let Some(act) = hand::act(&command) {
-                                say(Word::Act(act))?;
+                                say(Word::Act(0, act))?;
                             }
                         }
                         FarNews::Update(update) => {
@@ -304,7 +304,7 @@ fn size(window: Window) -> Option<(u32, u32)> {
 
 fn obey(page: &mut FarPage, word: Word) {
     match word {
-        Word::Act(act) => page.command(hand::command(act)),
+        Word::Act(turn, act) => page.command(turn, hand::command(act)),
         other => page.hear(other),
     }
 }

@@ -147,7 +147,8 @@ anything (`lean_sys::fence`). What they send is checked and bounded by `lean_ipc
   judged by. Frames of another site have a process for each site (`remote/far.rs`,
   `far_page`, `lean_ipc::far_frame`): the browser puts their pictures below what
   covers them in the page, gives them input, and writes the origin on letters
-  between the processes. Such a frame can have others in it, also one of the site of
+  between the processes. What is typed after a press waits in the browser until the
+  processes have said where that went (`remote/far/keyboard.rs`). Such a frame can have others in it, also one of the site of
   the page, up to four deep (`remote/far/nest.rs`). A page shares its limits for requests, sockets,
   loudspeakers and decoders with these frames. Scrollbars of boxes and the
   controls of players go to the window as marks (`lean_ipc::favor::Marks`). What

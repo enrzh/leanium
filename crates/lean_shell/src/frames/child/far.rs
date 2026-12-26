@@ -154,6 +154,8 @@ impl Birth {
         let (before, mut told) = (state.loads, wire::State { busy: true, ..wire::State::default() });
         let mut around = None;
         let mut coming = Coming::default();
+        // The number of the input that comes next.
+        let mut turn = 0;
         let next = loop {
             if mail.is_ended() {
                 break None;
@@ -178,11 +180,13 @@ impl Birth {
                     Order::DarkMode(on) => line.say(Word::Dark(on)),
                     Order::ReduceMotion(on) => line.say(Word::Motion(on)),
                     Order::Freeze => line.say(Word::Freeze),
-                    Order::Focus(back) => line.say(Word::Focus(back)),
+                    Order::Turn(number) => turn = number,
+                    Order::Focus(back) => line.say(Word::Focus(std::mem::take(&mut turn), back)),
                     Order::Blur => line.say(Word::Blur),
                     Order::Command(command) => {
+                        let turn = std::mem::take(&mut turn);
                         if let Some(act) = ACTS.get().and_then(|write| write(&command)) {
-                            line.say(Word::Act(act));
+                            line.say(Word::Act(turn, act));
                         }
                     }
                 }
@@ -215,7 +219,8 @@ impl Birth {
                     }
                     // In the process of a far frame, that one is told of all.
                     Word::Around(all) if !group.is_far() => group.put_into(me, document, spots(all)),
-                    Word::Out(back) => mail.news(News::Out(back)),
+                    Word::Out(turn, back) => mail.news(News::Out(turn, back)),
+                    Word::Wheel(turn, delta, notched) => mail.news(News::Wheel(turn, delta, notched)),
                     // Back to what was here before the frame went away.
                     Word::Travel(by) => {
                         if let Some(target) = state.back(by, &target.embedding) {

@@ -32,7 +32,6 @@
 //! process than the page, so script of the two cannot reach into each other's
 //! document. What a far frame does not do yet:
 //!
-//! * leave the wheel to a frame around it, far or not: at its end the page scrolls;
 //! * be turned or scaled by the page: it is drawn where its box is;
 //! * show what the page has painted behind it: where its document paints nothing, there
 //!   is the color of the page;
@@ -70,6 +69,7 @@ use std::sync::atomic::AtomicUsize;
 use lean_ipc::want::{Want, MAX_PIECE};
 
 use lean_ipc::act::Tell;
+use lean_ipc::far_frame::Word;
 use lean_ipc::favor::Favor;
 use lean_ipc::control::{greet_while, Control, FromBrowser, FromHelper, Role, Sent, Welcome, PROTOCOL};
 use lean_ipc::helper::Helper;
@@ -630,6 +630,13 @@ impl Remote<'_> {
                     post.send(event);
                 }
             }
+            // No frame had a use for it, nor anything in the page.
+            Up::Far(Word::Unused(turn)) => {
+                if let Some(at) = self.wheels.iter().position(|w| w.0 == turn) {
+                    let (_, delta, notched) = self.wheels.remove(at).unwrap_or_default();
+                    post.send(PageEvent::Update(turn | LATE, Update::WheelDefault { delta, notched }));
+                }
+            }
             Up::Far(word) => self.far.from_page(about, word),
             Up::Link(area) => {
                 if std::mem::take(&mut self.seeks_link) {
@@ -747,7 +754,7 @@ impl Remote<'_> {
                 self.process.send(number, Down::Resize(window(*to)))?;
             }
             // The page does not see what is typed into a frame of another site.
-            other if self.far.takes(other) => return Ok(false),
+            other if self.far.takes(number, other) => return Ok(false),
             other => {
                 self.far.note(number, other);
                 let message = match self.deed(other) {
@@ -888,18 +895,33 @@ pub(super) fn show(
             r.attend(post);
             r.saved().into_iter().for_each(|save| post.send(PageEvent::Update(r.passed, Update::Save(save))));
         }
+        let waits = remote.as_ref().and_then(|r| r.far.waits());
         let (request, rows) = {
             let mut s = mailbox.lock();
             if s.quit {
                 return Ok(());
             }
-            if s.requests.is_empty() && s.wanted.1.is_empty() && !s.news {
+            // Keys wait until it is known whose they are, and all that comes after them.
+            let now = Instant::now();
+            let mut held = waits.filter(|_| far::is_typed(s.requests.front()));
+            if held.is_some_and(|until| now >= until || far::is_too_much(&s.requests)) {
+                held = None;
+                if let Some(r) = remote.as_mut() {
+                    r.far.give_up_keys(s.sent);
+                }
+            }
+            if (s.requests.is_empty() || held.is_some()) && s.wanted.1.is_empty() && !s.news {
                 s.quiet = remote.as_ref().is_none_or(|r| r.quiet());
-                s = mailbox.wake.wait(s).unwrap_or_else(|e| e.into_inner());
+                s = match held {
+                    Some(until) => mailbox.wake.wait_timeout(s, until - now).unwrap_or_else(|e| e.into_inner()).0,
+                    None => mailbox.wake.wait(s).unwrap_or_else(|e| e.into_inner()),
+                };
                 s.quiet = false;
+                // It may be a key.
+                continue;
             }
             s.news = false;
-            let request = s.requests.pop_front();
+            let request = if held.is_some() { None } else { s.requests.pop_front() };
             let mut rows = Vec::new();
             if request.is_none() {
                 if remote.as_ref().is_some_and(|r| s.wanted.0 == r.layout) {

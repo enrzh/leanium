@@ -202,6 +202,11 @@ impl Command {
             _ => false,
         }
     }
+
+    /// Whether the keyboard may be elsewhere after it: a press, and Tab.
+    pub fn moves_keyboard(&self) -> bool {
+        matches!(self, Command::Mouse { kind: MouseKind::Down(_), .. } | Command::Key { key: Key::Tab, down: true, .. })
+    }
 }
 
 /// Where to go.
@@ -438,6 +443,19 @@ pub enum Update {
     KeyDefault(Key, Mods),
     /// The page did nothing with the wheel, so the browser scrolls.
     WheelDefault {
+        /// From [`Command::Wheel`].
+        delta: (f32, f32),
+        /// From [`Command::Wheel`].
+        notched: bool,
+    },
+    /// In a page process: the input of this number, see [`PageSession::set_turn`], was for
+    /// no frame that another process shows. Whether the keyboard stays in one that has it.
+    Kept(u64, bool),
+    /// The same for the wheel, which nothing here has a use for. It has been in a frame
+    /// that has none either, so it may be another one than the last.
+    WheelBack {
+        /// Its number.
+        turn: u64,
         /// From [`Command::Wheel`].
         delta: (f32, f32),
         /// From [`Command::Wheel`].
@@ -1152,7 +1170,10 @@ pub struct PageSession<'a> {
     /// It is in a frame that is far from what the user sees.
     parked: bool,
     /// Tab has led out of the frame that it is in, and whether backwards.
-    exit: Option<bool>,
+    /// With the number of that key.
+    exit: Option<(u64, bool)>,
+    /// The number of the input under way that nobody has answered yet, or 0.
+    turn: u64,
     /// The user has pressed something in the page at some time.
     used: bool,
     /// The click or key press that `print()` has answered last.
@@ -1344,6 +1365,7 @@ impl<'a> PageSession<'a> {
             observed: (0, (0.0, 0.0)),
             parked: false,
             exit: None,
+            turn: 0,
             used: false,
             printed: None,
             inputs: None,
@@ -2191,6 +2213,7 @@ impl<'a> PageSession<'a> {
         if let Command::Covered(on) = command {
             return self.cover(on);
         }
+        let moves_keyboard = command.moves_keyboard();
         self.pace.urgent |= !matches!(command, Command::Eval(_));
         if !matches!(command, Command::Freeze | Command::Visible(false)) {
             self.thaw();
@@ -2249,6 +2272,10 @@ impl<'a> PageSession<'a> {
                 self.updates.push(Update::Leave(!stays));
             }
         }
+        if moves_keyboard {
+            self.keep_turn();
+        }
+        self.turn = 0;
         if self.frozen && !self.frost.is_asleep() {
             self.put_aside(false);
         }

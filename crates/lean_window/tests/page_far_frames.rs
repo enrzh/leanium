@@ -189,6 +189,114 @@ fn input_goes_to_the_frame_that_it_is_for() {
     t.titled("heard");
 }
 
+/// What is under the pointer keeps the page busy, so the press gets nowhere for a while.
+const HASTY: Pages = &[
+    ("/", "", "<title>-</title><input id=p style='width:200px;height:30px'><button id=b style='position:absolute;left:300px;top:0;width:50px;height:30px'></button>
+        <iframe id=f src='FAR/field' width=300 height=200 style='position:absolute;left:0;top:50px'></iframe><input id=q style='position:absolute;left:0;top:260px'><script>
+        let heard = '';
+        onkeydown = (e) => heard += e.key;
+        onmessage = (e) => document.title = e.data;
+        const busy = () => { const start = performance.now(); while (performance.now() - start < 300); };
+        f.onpointerover = busy;
+        b.onmousedown = (e) => { busy(); e.preventDefault() }</script>"),
+    ("/field", "", "<input id=i style='position:absolute;left:10px;top:10px;width:200px;height:30px'><script>
+        i.oninput = () => parent.postMessage('typed ' + i.value, '*')</script>"),
+];
+
+#[test]
+fn what_is_typed_right_after_a_press_goes_where_that_went() {
+    let mut t = Bench::open(HASTY);
+    // The keyboard is in the page before.
+    t.click(20.0, 10.0);
+    t.key("x");
+    t.until("the page", |t| t.eval("p.value") == "x");
+    t.click(20.0, 70.0);
+    for key in ["a", "b", "c"] {
+        t.key(key);
+    }
+    t.titled("typed abc");
+    assert_eq!(t.eval("p.value + heard"), "xx");
+    // A press beside it that leaves the keyboard where it is.
+    t.click(320.0, 10.0);
+    t.key("d");
+    t.titled("typed abcd");
+    assert_eq!(t.eval("p.value + heard"), "xx");
+    // One that does not.
+    t.click(20.0, 10.0);
+    t.key("y");
+    t.until("the page", |t| t.eval("heard") == "xy");
+    assert_eq!(t.b.title(), "typed abcd");
+}
+
+#[test]
+fn what_is_typed_right_after_tab_goes_where_that_led() {
+    let mut t = Bench::open(HASTY);
+    t.click(20.0, 10.0);
+    // Over the button, into the frame, and out of it.
+    for key in ["x", "Tab", "Tab", "a", "b", "Tab", "z"] {
+        t.key(key);
+    }
+    t.titled("typed ab");
+    t.until("the page", |t| t.eval("q.value") == "z");
+    assert_eq!(t.eval("p.value + heard"), "xxTabTabz");
+}
+
+const BUTTONS: Pages = &[
+    ("/", "", "<title>-</title><iframe src='FAR/buttons' width=300 height=200></iframe><script>
+        const heard = [];
+        onmessage = (e) => { heard.push(e.data); document.title = heard.join() }</script>"),
+    ("/buttons", "", "<script>
+        onmousedown = (e) => parent.postMessage('down ' + e.clientX, '*');
+        onmouseup = (e) => parent.postMessage('up ' + e.clientX, '*')</script>"),
+];
+
+#[test]
+fn a_frame_hears_only_the_end_of_its_own_presses() {
+    let mut t = Bench::open(BUTTONS);
+    t.b.pointer_moved(500.0, 300.0 + HEIGHT);
+    t.b.pointer_pressed(Mods::default(), Instant::now());
+    t.b.pointer_moved(50.0, 50.0 + HEIGHT);
+    t.b.pointer_released(false, Instant::now());
+    t.click(70.0, 50.0);
+    t.titled("down 70,up 70");
+    t.b.pointer_moved(80.0, 50.0 + HEIGHT);
+    t.b.pointer_pressed(Mods::default(), Instant::now());
+    t.b.pointer_moved(200.0, 150.0 + HEIGHT);
+    t.b.pointer_released(false, Instant::now());
+    t.titled("down 70,up 70,down 80,up 200");
+}
+
+const ROLLED: Pages = &[
+    ("/", "", "<title>-</title><iframe src='FAR/rolls' width=400 height=300></iframe><div style='height:3000px'></div><script>
+        const heard = [];
+        onmessage = (e) => { heard.push(e.data); document.title = e.data }</script>"),
+    ("/rolls", "", "<iframe src='NEAR/still' width=200 height=150></iframe><div style='height:400px'></div><script>
+        onscroll = () => parent.postMessage('scrolled ' + scrollY, '*')</script>"),
+    ("/still", "", "<body style='background:#f00'>"),
+];
+
+#[test]
+fn the_wheel_goes_to_the_next_frame_that_can_scroll() {
+    let mut t = Bench::open(ROLLED);
+    t.colored((100, 50), 0xff_0000);
+    t.b.pointer_moved(100.0, 50.0 + HEIGHT);
+    for _ in 0..20 {
+        t.step();
+    }
+    t.b.scroll_pixels(0.0, 40.0, Instant::now());
+    t.titled("scrolled 40");
+    assert_eq!(t.eval("scrollY"), "0");
+    // Another movement, up to the end of it, does not move the page yet.
+    std::thread::sleep(Duration::from_millis(300));
+    t.b.scroll_pixels(0.0, 1000.0, Instant::now());
+    t.titled("scrolled 250");
+    assert_eq!(t.eval("scrollY"), "0");
+    // The next one does. The frame in it is out of sight by then.
+    std::thread::sleep(Duration::from_millis(300));
+    t.b.scroll_pixels(0.0, 30.0, Instant::now());
+    t.until("the page", |t| t.eval("scrollY") == "30");
+}
+
 const LETTERS: Pages = &[
     ("/", "", "<title>-</title><iframe name=one src='FAR/letters'></iframe><iframe name=two src='FAR/letters'></iframe><script>
         const heard = [];
@@ -332,7 +440,7 @@ fn a_far_frame_has_far_frames() {
     t.eval("ask(); 0");
     t.titled("right true true true");
     t.click(100.0, 165.0);
-    t.titled("click 50,115");
+    // At once: two processes have to say where the press went.
     t.key("a");
     t.titled("via a true true");
     assert_eq!(

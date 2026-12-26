@@ -8,7 +8,7 @@
 //!   the frame has to have a number of that;
 //! * where a frame is on the page follows from the places of all that are around it.
 //!   What its process says is cut off it can only cut off more;
-//! * input reaches a frame only out of what the frame around it was sent.
+//! * input reaches a frame only out of what the frame around it was sent, see `input`.
 //!
 //! What is around a frame here is the next far frame, or the page. There may be frames in
 //! between that are of the same site as that one, so in its process: it knows how these are
@@ -158,16 +158,20 @@ impl Far {
             site.documents.unembed(frame.room);
         }
         let inner: Vec<u32> = self.frames.iter().filter(|(_, f)| f.parent == Some(number)).map(|(n, _)| *n).collect();
-        for number in inner {
-            self.close(number);
-            self.quit(number);
-            self.frames.remove(&number);
+        for inner in inner {
+            self.leave(inner, Some(number));
+            self.close(inner);
+            self.quit(inner);
+            self.frames.remove(&inner);
         }
         if let Some(frame) = self.frames.get_mut(&number) {
             frame.open = false;
             frame.inner.clear();
             frame.marks = Overlay::default();
             frame.recent.clear();
+            frame.downs.clear();
+            frame.wheels.clear();
+            frame.gesture = None;
         }
         self.moved = true;
         self.marked = true;

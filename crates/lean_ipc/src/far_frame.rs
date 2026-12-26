@@ -19,11 +19,22 @@
 //!                                 Open, Bytes ... ------------->
 //!                                 Size, Shown, Focus ... ------>
 //!   Act (for that frame) ------>  Act, from its own list ------>
+//!   Kept, or               <------------------------------- Kept, Out
+//!             <---- Wheel        <-------------------------- Unused
 //!             <---- Status, Out   <------------- Status, Out, Tell
 //!   Letter <------------------ writes the origin -----------> Letter
 //!                                 <-------------- Picture, Pixels ...
 //!                                 Taken ----------------------->
 //! ```
+//!
+//! # Input and its numbers
+//!
+//! The browser numbers what the user does ([`Down::Act`](crate::still::Down::Act), and
+//! `Act` here). A process that has a press or the Tab key says under the same number
+//! what became of it, once: that it was for a frame in another process (`Act`, or
+//! `Focus` with Tab), that the keyboard leaves the frame (`Out`), or none of these
+//! (`Kept`). Until then nobody is given the keys that come next. The number is 0 for
+//! what is about no such input.
 
 use crate::act::{Act, Tell, MAX_PASTE};
 use crate::favor::{Favor, List};
@@ -199,13 +210,16 @@ pub enum Word {
     Motion(bool),
     /// Rest until it is seen again.
     Freeze,
-    /// The keyboard comes with Tab, and whether backwards.
-    Focus(bool),
+    /// The keyboard comes with the Tab key of this number, and whether backwards.
+    Focus(u64, bool),
     /// The keyboard leaves.
     Blur,
-    /// Input. From the page around: what the browser has sent it was for this
-    /// frame. From the frame: it had no use for that.
-    Act(Act),
+    /// Input, and its number. From the page around: what the browser has sent it under
+    /// that was for this frame. From the frame: it had no use for that.
+    Act(u64, Act),
+    /// To what is around a frame: that has no use for the wheel of this number, which may
+    /// scroll what is around it. The distance, and whether the wheel has notches.
+    Wheel(u64, (f32, f32), bool),
     /// The documents that the browser is told of, or tells of, are others now. From a
     /// page: its own. From a frame: those in it. To a frame: all. To what is around
     /// a frame: those in that.
@@ -215,6 +229,13 @@ pub enum Word {
     Travel(i32),
     /// Nobody needs the frame any more.
     Close,
+
+    // From the page, or the process of a frame, to the browser.
+    /// The press or the Tab key of this number was for no other process. Whether the
+    /// keyboard stays in the far frame in it that has it.
+    Kept(u64, bool),
+    /// Nothing there scrolls with the wheel of this number.
+    Unused(u64),
 
     // From the page around it, to the browser.
     /// There is a stand-in, with this number on the page.
@@ -235,8 +256,8 @@ pub enum Word {
     // From the frame, some of it also to the page around it.
     /// How it is.
     State(State),
-    /// The keyboard leaves it with Tab, and whether backwards.
-    Out(bool),
+    /// The keyboard leaves it with the Tab key of this number, and whether backwards.
+    Out(u64, bool),
     /// What it wants of the browser: only a few of these count.
     Tell(Tell),
     /// The list of a `<select>`, in the coordinates of the frame.
@@ -411,6 +432,11 @@ impl Word {
             to.u8(kind);
             to.bool(on);
         };
+        let numbered = |to: &mut Writer, kind: u8, turn: u64, on: bool| {
+            to.u8(kind);
+            to.u64(turn);
+            to.bool(on);
+        };
         match self {
             Word::Size(window) => {
                 to.u8(0);
@@ -422,10 +448,11 @@ impl Word {
             Word::Dark(on) => flag(to, 4, *on),
             Word::Motion(on) => flag(to, 5, *on),
             Word::Freeze => to.u8(6),
-            Word::Focus(back) => flag(to, 7, *back),
+            Word::Focus(turn, back) => numbered(to, 7, *turn, *back),
             Word::Blur => to.u8(8),
-            Word::Act(act) => {
+            Word::Act(turn, act) => {
                 to.u8(9);
+                to.u64(*turn);
                 act.write(to);
             }
             Word::Around(all) => {
@@ -462,7 +489,7 @@ impl Word {
                 to.u8(18);
                 to.i32(*by);
             }
-            Word::Out(back) => flag(to, 19, *back),
+            Word::Out(turn, back) => numbered(to, 19, *turn, *back),
             Word::Tell(tell) => {
                 to.u8(20);
                 tell.write(to);
@@ -474,6 +501,16 @@ impl Word {
             Word::Origin(origin) => {
                 to.u8(22);
                 to.option(origin.as_deref(), Writer::text);
+            }
+            Word::Kept(turn, stays) => numbered(to, 23, *turn, *stays),
+            Word::Unused(turn) => {
+                to.u8(24);
+                to.u64(*turn);
+            }
+            Word::Wheel(turn, delta, notched) => {
+                numbered(to, 25, *turn, *notched);
+                to.f32(delta.0);
+                to.f32(delta.1);
             }
             // Of the other lane.
             Word::Picture(width, height) => {
@@ -509,9 +546,9 @@ impl Word {
             4 => Word::Dark(from.bool()?),
             5 => Word::Motion(from.bool()?),
             6 => Word::Freeze,
-            7 => Word::Focus(from.bool()?),
+            7 => Word::Focus(from.u64()?, from.bool()?),
             8 => Word::Blur,
-            9 => Word::Act(Act::read(from)?),
+            9 => Word::Act(from.u64()?, Act::read(from)?),
             10 => Word::Around(read_near(from)?),
             11 => Word::Close,
             12 => Word::Claim(from.u32()?),
@@ -527,10 +564,16 @@ impl Word {
             16 => Word::Taken,
             17 => Word::State(State::read(from)?),
             18 => Word::Travel(from.i32()?),
-            19 => Word::Out(from.bool()?),
+            19 => Word::Out(from.u64()?, from.bool()?),
             20 => Word::Tell(Tell::read(from)?),
             21 => Word::List(from.option(List::read)?),
             22 => Word::Origin(from.option(|from| text(from, MAX_ORIGIN))?),
+            23 => Word::Kept(from.u64()?, from.bool()?),
+            24 => Word::Unused(from.u64()?),
+            25 => {
+                let (turn, notched) = (from.u64()?, from.bool()?);
+                Word::Wheel(turn, (from.f32()?, from.f32()?), notched)
+            }
             _ => return Err(Fault::Value("word")),
         })
     }

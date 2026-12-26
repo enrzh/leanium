@@ -509,6 +509,7 @@ impl Birth {
             touched: None,
             status: Status { loads: state.loads, busy: true, ..Status::default() },
             focused: false,
+            rolled: None,
             weighed: false,
             held: false,
             seat,
@@ -559,6 +560,8 @@ impl Birth {
                     Order::Size(size) => state.size = Some(size),
                     Order::Shown(on) => state.shown = on,
                     Order::Visible(on) => state.visible = on,
+                    // Nothing here has a use for it.
+                    Order::Turn(turn) => self.mail.news(News::Kept(turn, false)),
                     _ => {}
                 }
             }
@@ -587,6 +590,9 @@ impl Drop for Errand {
 }
 
 /// The numbers of documents.
+/// Movements of the wheel closer than this belong together.
+const GESTURE: Duration = Duration::from_millis(200);
+
 static DOCUMENTS: AtomicU64 = AtomicU64::new(1);
 
 enum After {
@@ -610,6 +616,8 @@ struct Page {
     status: Status,
     /// The keyboard is here.
     focused: bool,
+    /// When the wheel was last left to it, and whether it scrolled then.
+    rolled: Option<(Instant, bool)>,
     weighed: bool,
     held: bool,
     seat: Seat,
@@ -792,6 +800,7 @@ impl Page {
                 self.session.command(Command::Visible(on), now);
             }
             Order::Freeze => self.session.command(Command::Freeze, now),
+            Order::Turn(turn) => self.session.set_turn(turn),
             Order::Focus(back) => {
                 self.focused = true;
                 self.session.enter(back);
@@ -820,6 +829,8 @@ impl Page {
                         self.session.show_bars((delta.0 != 0.0, delta.1 != 0.0), Instant::now());
                         self.scroll_to(x + delta.0, y + delta.1);
                     }
+                    Update::WheelBack { turn, delta, notched } => self.roll(turn, delta, notched),
+                    Update::Kept(turn, stays) => self.mail.news(News::Kept(turn, stays)),
                     Update::KeyDefault(key, mods) => {
                         if !self.scroll_key(&key, mods) {
                             self.mail.news(News::Key(key, mods));
@@ -897,7 +908,21 @@ impl Page {
                 }
             }
         }
-        self.session.take_exit().map(|back| self.mail.news(News::Out(back)));
+        self.session.take_exit().map(|(turn, back)| self.mail.news(News::Out(turn, back)));
+    }
+
+    /// Scrolls with the wheel of this number, or leaves it to what is around the frame.
+    fn roll(&mut self, turn: u64, delta: (f32, f32), notched: bool) {
+        let (now, before) = (Instant::now(), self.session.scroll());
+        self.session.show_bars((delta.0 != 0.0, delta.1 != 0.0), now);
+        self.scroll_to(before.0 + delta.0, before.1 + delta.1);
+        // One movement stays with what it began to scroll, also at its end.
+        let begun = self.rolled.filter(|r| now.saturating_duration_since(r.0) < GESTURE).map(|r| r.1);
+        let own = begun.unwrap_or_else(|| self.session.scroll() != before);
+        self.rolled = Some((now, own));
+        if !own {
+            self.mail.news(News::Wheel(turn, delta, notched));
+        }
     }
 
     fn scroll_to(&mut self, x: f32, y: f32) {

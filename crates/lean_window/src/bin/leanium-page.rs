@@ -29,7 +29,7 @@ use lean_shell::bars::Bar;
 use lean_shell::dialogs::{Answer, Dialogs};
 use lean_shell::far;
 use lean_shell::security::Judge;
-use lean_shell::session::{Arrived, Cancel, Command, PageSession, SessionOptions, Whole};
+use lean_shell::session::{Arrived, Cancel, Command, PageSession, SessionOptions, Update, Whole};
 use lean_shell::Viewport;
 use lean_window::far_page::{cover, Rooms};
 use lean_window::favors::{self, File, Outgoing, Reads};
@@ -397,6 +397,7 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
                     Act::Visible(on) => *on,
                     _ => page.visible,
                 };
+                page.session.set_turn(number);
                 page.session.command(hand::command(act), Instant::now());
             }
             Some((number, Down::Deed(deed))) => {
@@ -531,6 +532,8 @@ impl Page<'_, '_> {
             match favors::outgoing(update) {
                 Outgoing::Favor(favor) => send(self.port, self.command, Up::Favor(favor))?,
                 Outgoing::Nothing => {}
+                Outgoing::Other(Update::Kept(turn, stays)) => send(self.port, 0, Up::Far(Word::Kept(turn, stays)))?,
+                Outgoing::Other(Update::WheelBack { turn, .. }) => send(self.port, 0, Up::Far(Word::Unused(turn)))?,
                 Outgoing::Lost { name, by, large } => send(self.port, self.command, Up::Saved(Saved::Lost { name, by, large }))?,
                 Outgoing::File(File { name, mime, bytes, by }) => {
                     let length = bytes.len() as u64;

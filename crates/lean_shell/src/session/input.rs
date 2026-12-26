@@ -644,7 +644,7 @@ impl PageSession<'_> {
             if inside {
                 return;
             }
-            self.updates.push(Update::WheelDefault { delta, notched });
+            self.leave_wheel(delta, notched);
         }
     }
 
@@ -1206,7 +1206,7 @@ impl PageSession<'_> {
             Some(i) => i == if back { 0 } else { order.len() - 1 },
         };
         if last && self.is_framed() {
-            self.exit = Some(back);
+            self.exit = Some((std::mem::take(&mut self.turn), back));
             return self.set_focus(None);
         }
         if order.is_empty() {
