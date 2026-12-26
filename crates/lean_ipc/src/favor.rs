@@ -198,7 +198,7 @@ pub enum Favor {
     },
 }
 
-/// A file that the page has made, to be saved: the head, then as many bytes as it
+/// A file that the page has made, to be saved or shown: the head, then as many bytes as it
 /// says. One file comes after the other.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Saved {
@@ -212,6 +212,22 @@ pub enum Saved {
         length: u64,
         /// The document that has made it, see [`crate::frame_want`].
         by: u32,
+    },
+    /// The same for a page that the tab, or a new one, is led to: what script has made
+    /// under a `blob:` address.
+    Page {
+        /// That address.
+        url: String,
+        /// Its content type.
+        mime: String,
+        /// How many bytes follow.
+        length: u64,
+        /// The document that has made it and leads there.
+        by: u32,
+        /// It opens in a new tab.
+        new_tab: bool,
+        /// It takes the place of the page in the history.
+        replace: bool,
     },
     /// The next bytes, not none.
     Piece(Vec<u8>),
@@ -239,6 +255,15 @@ impl Saved {
                 to.u64(*length);
                 to.u32(*by);
             }
+            Saved::Page { url, mime, length, by, new_tab, replace } => {
+                to.u8(3);
+                to.text(url);
+                to.text(cut(mime, MAX_NAME));
+                to.u64(*length);
+                to.u32(*by);
+                to.bool(*new_tab);
+                to.bool(*replace);
+            }
             Saved::Piece(bytes) => {
                 to.u8(1);
                 to.bytes(bytes);
@@ -260,6 +285,14 @@ impl Saved {
                 bytes => Saved::Piece(bytes.to_vec()),
             },
             2 => Saved::Lost { name: text(from, MAX_NAME)?, by: from.u32()?, large: from.bool()? },
+            3 => Saved::Page {
+                url: text(from, MAX_URL)?,
+                mime: text(from, MAX_NAME)?,
+                length: from.u64()?,
+                by: from.u32()?,
+                new_tab: from.bool()?,
+                replace: from.bool()?,
+            },
             _ => return Err(Fault::Value("saved")),
         })
     }

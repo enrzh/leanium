@@ -10,6 +10,7 @@
 //! | saving an address    | it is of the origin of the document, or `data:`, and no sandbox forbids it |
 //! | saving bytes         | no sandbox forbids it, as for the one above        |
 //! | saving a PDF         | the user prints, or as for other bytes             |
+//! | showing bytes        | their address (`blob:`) is of the origin of the document; in a new tab, if no sandbox forbids it and the user has just pressed something |
 //! | results of a search  | the user searches the page                         |
 //! | dialogs of scripts   | no other is open, the document is of the origin of the page, and no sandbox forbids it |
 //! | the one before the page is left | the browser wants to leave it, and the user has used it |
@@ -74,7 +75,16 @@ struct Made {
     large: bool,
     /// The press that it is for, in a far frame.
     touched: Option<Instant>,
+    /// It is to be shown.
+    page: Option<Page>,
     bytes: Vec<u8>,
+}
+
+/// Where a page is to be shown that script has made.
+struct Page {
+    url: String,
+    new_tab: bool,
+    replace: bool,
 }
 
 /// A file that is not saved.
@@ -112,13 +122,22 @@ impl Desk {
     /// Takes in a part of a file that the page has made.
     pub(super) fn save(&mut self, saved: Saved) -> Result<(), String> {
         let mut made = match (saved, self.coming.take()) {
+            (Saved::Page { url, mime, length, by, new_tab, replace }, None) => {
+                self.press = None;
+                let page = Some(Page { url, new_tab, replace });
+                let kept = !self.is_strict && self.has_room(length);
+                // The page that the last one leads to counts, as with other addresses.
+                if kept && !new_tab {
+                    self.made.retain(|m| m.page.as_ref().is_none_or(|p| p.new_tab));
+                }
+                Made { name: String::new(), mime, by, left: length, kept, large: false, touched: None, page, bytes: Vec::new() }
+            }
             (Saved::Head { name, mime, length, by }, None) => {
-                let held: usize = self.made.iter().map(|m| m.bytes.len()).sum();
                 let touched = self.press.take();
                 let may = touched.is_some() || !self.is_strict;
-                let kept = may && self.made.len() < MAX_DONE && usize::try_from(length).is_ok_and(|l| l <= MAX_FILE.saturating_sub(held));
+                let kept = may && self.has_room(length);
                 let large = length > MAX_FILE as u64;
-                Made { name, mime, by, left: length, kept, large, touched, bytes: Vec::new() }
+                Made { name, mime, by, left: length, kept, large, touched, page: None, bytes: Vec::new() }
             }
             (Saved::Piece(bytes), Some(mut made)) => {
                 made.left = made.left.checked_sub(bytes.len() as u64).ok_or("a file is longer than it said")?;
@@ -141,10 +160,16 @@ impl Desk {
         } else if made.kept {
             made.bytes.shrink_to_fit();
             self.made.push(made);
-        } else if made.touched.is_some() || !self.is_strict {
+        } else if made.page.is_none() && (made.touched.is_some() || !self.is_strict) {
             self.lose(made.name, made.by, if made.large { LARGE } else { CROWDED });
         }
         Ok(())
+    }
+
+    /// Whether so many bytes more may wait here.
+    fn has_room(&self, length: u64) -> bool {
+        let held: usize = self.made.iter().map(|m| m.bytes.len()).sum();
+        self.made.len() < MAX_DONE && usize::try_from(length).is_ok_and(|l| l <= MAX_FILE.saturating_sub(held))
     }
 
     fn lose(&mut self, name: String, by: u32, why: &'static str) {
@@ -322,10 +347,14 @@ impl Remote<'_> {
         Ok(Some(PageEvent::Update(about, update)))
     }
 
-    /// The files that have arrived meanwhile.
-    pub(super) fn saved(&mut self) -> Vec<Save> {
+    /// The files that have arrived meanwhile, and the pages to be shown.
+    pub(super) fn saved(&mut self) -> Vec<Update> {
         let mut out = Vec::new();
         for made in std::mem::take(&mut self.process.desk.made) {
+            if let Some(page) = made.page {
+                out.extend(self.lead_to(page, made.by, &made.mime, made.bytes));
+                continue;
+            }
             // The user has asked for this one, not the page.
             let printed = self.process.desk.printing.take_if(|_| made.by == FIRST && made.mime == "application/pdf").filter(|at| at.elapsed() < PRINTING);
             if printed.is_none() && !self.process.documents.get(made.by).is_some_and(|who| who.may_save()) {
@@ -336,15 +365,24 @@ impl Remote<'_> {
             if touched.is_none() && made.bytes.len() > MAX_UNASKED {
                 self.process.desk.lose(made.name, made.by, UNASKED);
             } else {
-                out.push(Save::Take(Offer::from(Answer::of(&made.name, &made.mime, made.bytes, touched))));
+                out.push(Update::Save(Save::Take(Offer::from(Answer::of(&made.name, &made.mime, made.bytes, touched)))));
             }
         }
         for lost in std::mem::take(&mut self.process.desk.lost) {
             if self.process.documents.get(lost.by).is_some_and(|who| who.may_save()) {
-                out.push(Save::Failed { name: lost.name, why: lost.why.to_owned() });
+                out.push(Update::Save(Save::Failed { name: lost.name, why: lost.why.to_owned() }));
             }
         }
         out
+    }
+
+    /// Leads the tab, or a new one, to a page that script has made, if what the browser
+    /// knows of the document that says so allows it.
+    fn lead_to(&mut self, page: Page, by: u32, mime: &str, bytes: Vec<u8>) -> Option<Update> {
+        let Page { url, new_tab, replace } = page;
+        let mut to = self.process.documents.to_made(by, &url, mime, bytes, new_tab)?;
+        to.touched = self.pressed.take().filter(|at| at.elapsed() < ACTIVATION);
+        Some(Update::Navigate { to, new_tab, replace })
     }
 
     fn post(&mut self, post: Post) -> Option<Update> {
@@ -422,6 +460,25 @@ mod tests {
         assert_eq!((desk.made.len(), desk.lost.len()), (2, MAX_DONE));
         desk.save(head(2)).unwrap();
         assert!(desk.save(head(1)).is_err(), "one after the other");
+    }
+
+    #[test]
+    fn of_pages_for_the_tab_the_last_one_counts() {
+        let page = |url: &str, new_tab| Saved::Page { url: url.into(), mime: String::new(), length: 1, by: FIRST, new_tab, replace: false };
+        let mut desk = Desk::default();
+        for (url, new_tab) in [("a", false), ("b", true), ("c", false)] {
+            desk.save(page(url, new_tab)).unwrap();
+            assert!(desk.save(page("d", false)).is_err(), "one after the other");
+            desk.save(page(url, new_tab)).unwrap();
+            desk.save(Saved::Piece(vec![1])).unwrap();
+        }
+        let left = |desk: &Desk| desk.made.iter().filter_map(|m| m.page.as_ref()).map(|p| p.url.clone()).collect::<Vec<_>>();
+        assert_eq!(left(&desk), ["b", "c"]);
+        // Nor does a far frame lead there.
+        let mut far = Desk { is_strict: true, press: Some(Instant::now()), ..Desk::default() };
+        far.save(page("a", true)).unwrap();
+        far.save(Saved::Piece(vec![1])).unwrap();
+        assert!(far.made.is_empty() && far.lost.is_empty() && far.press.is_none());
     }
 
     #[test]

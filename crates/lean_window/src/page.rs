@@ -488,7 +488,9 @@ fn run(
     if cancel.is_cancelled() {
         return;
     }
-    if shared.page_processes && !failed && remote::wants(&to.url) {
+    // A page that script has made goes where that of its maker would.
+    let address = if to.url.starts_with("blob:") { arrived.judge().url().to_owned() } else { to.url.clone() };
+    if shared.page_processes && !failed && remote::wants(&address) {
         match remote::show(shared, arrived, to, viewport, mailbox, cancel, dialogs, &post, fonts) {
             Ok(()) => return,
             Err(why) => {
