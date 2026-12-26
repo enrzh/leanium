@@ -14,8 +14,14 @@ struct Page<'a> {
 }
 
 fn with(html: &str, f: impl FnOnce(&mut Page)) {
+    // Nothing is evaluated in a page without a script.
+    still(&format!("{html}<script>0</script>"), f);
+}
+
+/// The page as it is: without a script of its own it has no engine for them.
+fn still(html: &str, f: impl FnOnce(&mut Page)) {
     let client = Arc::new(Client::new(Default::default()));
-    let html = format!("<!doctype html><title>The page</title><style>*{{margin:0;border:0;padding:0}}</style>{html}<script>0</script>");
+    let html = format!("<!doctype html><title>The page</title><style>*{{margin:0;border:0;padding:0}}</style>{html}");
     let coded: String = html.bytes().map(|b| format!("%{b:02x}")).collect();
     let url = format!("data:text/html;charset=utf-8,{coded}");
     let mut arrived = Arrived::fetch(&client, &Navigation::to(url), SessionOptions::default()).unwrap();
@@ -124,6 +130,31 @@ fn html_and_aria_say_what_things_are() {
         assert!(named(&tree, "Bold").is(state::CHECKABLE | state::CHECKED | state::PRESSABLE | state::FOCUSABLE));
         assert!(named(&tree, "Home").is(state::PRESSABLE));
         assert_eq!(tree.nodes.iter().find(|n| n.role == Role::Alert).unwrap().live, Live::Assertive);
+    });
+}
+
+#[test]
+fn a_page_without_scripts_is_read_as_well() {
+    let html = "<main><h1>News</h1><a href='#far'>Down</a><label>Name <input value=Ada></label><input type=password value=7351 aria-label=Key>
+        <details><summary>More</summary><p>inside</p></details></main><p style='margin-top:3000px' id=far>far";
+    still(html, |p| {
+        p.send(Command::Eval("1".into()));
+        assert!(p.updates.iter().any(|u| matches!(u, Update::Evaluated(Err(_)))), "it has an engine for scripts");
+        p.send(Command::Access(true));
+        let tree = p.tree();
+        let all = lines(&tree);
+        for want in ["Page The page", "-Main", "--Heading News", "--Link Down", "--TextField Name", "--PasswordField Key"] {
+            assert!(all.iter().any(|l| l == want), "no {want:?} in {all:#?}");
+        }
+        assert!(!all.iter().any(|l| l.contains("inside")) && !format!("{tree:?}").contains("7351"));
+        let (link, field) = (named(&tree, "Down"), named(&tree, "Name"));
+        assert_eq!(field.value, "Ada");
+        assert!(link.is(state::PRESSABLE) && link.area[2] > 0.0 && link.area[3] > 0.0);
+        // What is done in it is told, too.
+        p.send(Command::Touch(field.id, Touch::Focus));
+        assert_eq!(p.tree().focus, Some(field.id));
+        p.typed("x");
+        assert!(named(&p.tree(), "Name").value.contains('x'));
     });
 }
 
