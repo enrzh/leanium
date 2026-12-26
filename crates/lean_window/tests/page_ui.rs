@@ -217,6 +217,32 @@ fn a_page_reads_and_sends_what_was_chosen() {
     assert!(body.windows(big.len()).any(|w| w == big), "the other one is whole");
 }
 
+/// The old way to send files without leaving the page. The browser asks for them bit by bit.
+const INTO: &str = "<title>-</title><form method=post action=/sent enctype=multipart/form-data target=n>
+<input type=file name=f multiple style='display:block;width:300px;height:40px' id=f>
+<button style='display:block;width:300px;height:40px'>send</button></form>
+<iframe name=n onload='document.title = n.document.title || `ready`'></iframe>
+<script>f.onchange = () => document.title = `${f.files.length} chosen`</script>";
+
+#[test]
+fn files_go_into_a_frame() {
+    let (at, posted) = serve(&[("/into", INTO), ("/sent", "<title>sent</title>")]);
+    let mut t = Bench::new("into");
+    let big: Vec<u8> = (0..3_000_000).map(|i| (i / 7 % 251) as u8 + 1).collect();
+    t.write("a.txt", b"hello");
+    t.write("b.bin", &big);
+    t.open(&format!("{at}/into"));
+    t.click(20.0, 20.0);
+    t.titled("2 chosen");
+    t.click(20.0, 60.0);
+    t.titled("sent");
+    let posted = posted.lock().unwrap();
+    let body = &posted.first().expect("a form").1;
+    assert!(String::from_utf8_lossy(&body[..300]).contains("filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--"));
+    assert!(body.windows(big.len()).any(|w| w == big), "the other one is whole");
+    assert!(body.ends_with(b"--\r\n"), "and so is the end");
+}
+
 #[test]
 fn a_script_alone_gets_no_files() {
     let (at, _) = serve(&[("/files", FILES)]);

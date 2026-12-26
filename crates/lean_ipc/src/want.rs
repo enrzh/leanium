@@ -12,6 +12,9 @@ use crate::wire::{Fault, Reader, Writer};
 pub const MAX_URL: usize = 64 << 10;
 /// Longest body that is sent along.
 pub const MAX_SENT: usize = 1 << 20;
+/// Longest form that leads a frame, with its files. The browser holds all of it, as a redirect
+/// may ask for it again.
+pub const MAX_FORM: usize = 32 << 20;
 /// Longest body that is handed over in pieces.
 pub const MAX_UPLOAD: usize = 512 << 20;
 /// Longest of these pieces. There is one at a time.

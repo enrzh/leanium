@@ -19,6 +19,9 @@ use super::files::{Chosen, Held, Made, PickedFile};
 use crate::shadow::{above, around, below};
 use crate::urls::encode;
 
+/// Bytes of a file that are read at once: another process may have to hand them over.
+const READ: usize = 256 << 10;
+
 /// What a form sends with POST.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FormBody {
@@ -55,6 +58,32 @@ impl FormBody {
             }
             Ok(Box::new(all.chain(piece(from, bytes.len()))))
         }))
+    }
+
+    /// All of it at once, for a process that cannot send files itself. At most `most` bytes.
+    pub(crate) fn whole(&self, most: usize) -> Result<Vec<u8>, String> {
+        let mut all = Vec::new();
+        let mut from = 0;
+        let mut put = |all: &mut Vec<u8>, to: usize| -> Result<(), &'static str> {
+            let bytes = self.bytes.get(std::mem::replace(&mut from, to)..to).ok_or("a file that is nowhere in the form")?;
+            all.extend_from_slice(bytes);
+            if all.len() <= most { Ok(()) } else { Err("the form is too large to be sent from here") }
+        };
+        for (at, file) in &self.files {
+            put(&mut all, *at)?;
+            let failed = |e| format!("cannot read a file: {e}");
+            let size = usize::try_from(file.size().map_err(failed)?).unwrap_or(usize::MAX);
+            let begin = all.len();
+            let end = begin.checked_add(size).filter(|end| *end <= most).ok_or("the files are too large to be sent from here")?;
+            all.resize(end, 0);
+            let mut start = 0;
+            for part in all[begin..].chunks_mut(READ) {
+                file.read_at(start, part).map_err(failed)?;
+                start += part.len() as u64;
+            }
+        }
+        put(&mut all, self.bytes.len())?;
+        Ok(all)
     }
 }
 
