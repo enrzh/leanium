@@ -69,7 +69,7 @@ impl Browser {
     pub(super) fn follow_zoom(&mut self, now: Instant) {
         self.resize_at.get_or_insert(now);
         self.settling = Some(now);
-        self.shared.raster.hurry(true);
+        self.raster.hurry(true);
         self.tidy_at = Some(now + TIDY_DELAY);
         self.refresh_tiles();
     }

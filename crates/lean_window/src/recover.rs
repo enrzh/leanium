@@ -27,10 +27,14 @@ const MAX_URL: usize = 32 << 10;
 /// Bytes of all addresses together.
 const MAX_URLS: usize = 1 << 20;
 const MAX_TITLE: usize = 200;
-/// Bytes of a list: all of the above, and 34 for each tab.
+/// Windows that come back.
+pub const MAX_WINDOWS: usize = 64;
+/// Bytes of a list: all of the above, 34 for each tab and 41 for each window.
 const MAX_LIST: usize = 2 << 20;
 /// First bytes of a list, with the version.
-const MAGIC: &[u8; 4] = b"LTL1";
+const MAGIC: &[u8; 4] = b"LTL2";
+/// The same of one that knows of no windows. It is still read, as it may be in the profile.
+const BEFORE: &[u8; 4] = b"LTL1";
 
 /// When a tab loads its page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -63,12 +67,36 @@ pub struct SavedTab {
     pub led: Option<u8>,
 }
 
-/// All of a window.
+/// One of several windows.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Saved {
+pub struct SavedWindow {
     /// Its tabs from left to right.
     pub tabs: Vec<SavedTab>,
     /// The one in front.
+    pub active: usize,
+    /// Where it was: left, top, width and height in points.
+    pub place: Option<[f64; 4]>,
+}
+
+/// What a list says of a window whose tabs are among those of all.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Share {
+    /// How many tabs it has. They come after those of the windows before it.
+    pub tabs: usize,
+    /// Which of them is in front.
+    pub active: usize,
+    /// See [`SavedWindow::place`].
+    pub place: Option<[f64; 4]>,
+}
+
+/// All of a window, or of all windows.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Saved {
+    /// Its tabs from left to right, or those of one window after the other.
+    pub tabs: Vec<SavedTab>,
+    /// How they belong to windows, the one in front last. Empty if there is one only.
+    pub windows: Vec<Share>,
+    /// The one in front, in the window in front.
     pub active: usize,
     /// When it has crashed, in seconds since 1970: within the last minute.
     pub crashes: Vec<u64>,
@@ -96,7 +124,58 @@ impl Saved {
         }
         // There is nothing that could load by itself.
         tabs.iter_mut().filter(|t| t.url.is_empty()).for_each(|t| t.wake = t.wake.max(Wake::Asked));
-        Saved { active: active.min(tabs.len().saturating_sub(1)), tabs, crashes: Vec::new() }
+        Saved { active: active.min(tabs.len().saturating_sub(1)), tabs, ..Saved::default() }
+    }
+
+    /// The tabs of all these windows, the one in front last. Windows without tabs do not count,
+    /// and if there are too many it is the last ones that do.
+    pub fn join(windows: Vec<SavedWindow>) -> Saved {
+        let mut windows: Vec<SavedWindow> = windows.into_iter().filter(|w| !w.tabs.is_empty()).collect();
+        windows.drain(..windows.len().saturating_sub(MAX_WINDOWS));
+        let (mut shares, mut tabs) = (Vec::new(), Vec::new());
+        let mut room = MAX_TABS;
+        // The one in front has the first right to the room there is.
+        for w in windows.iter_mut().rev() {
+            w.tabs.truncate(room);
+            room -= w.tabs.len();
+        }
+        for w in windows.into_iter().filter(|w| !w.tabs.is_empty()) {
+            shares.push(Share { tabs: w.tabs.len(), active: w.active.min(w.tabs.len() - 1), place: w.place });
+            tabs.extend(w.tabs);
+        }
+        let active = shares.last().map_or(0, |last| tabs.len() - last.tabs + last.active);
+        Saved { windows: shares, ..Saved::of(tabs.into_iter(), active) }
+    }
+
+    /// The windows, the one in front last. None if there are no tabs.
+    pub fn split(self) -> Vec<SavedWindow> {
+        let Saved { mut tabs, windows, active, .. } = self;
+        if tabs.is_empty() {
+            return Vec::new();
+        }
+        if windows.is_empty() {
+            return vec![SavedWindow { active: active.min(tabs.len() - 1), tabs, place: None }];
+        }
+        let mut all = Vec::new();
+        for share in windows {
+            let rest = tabs.split_off(share.tabs.min(tabs.len()));
+            let own = std::mem::replace(&mut tabs, rest);
+            if !own.is_empty() {
+                all.push(SavedWindow { active: share.active.min(own.len() - 1), tabs: own, place: share.place });
+            }
+        }
+        all
+    }
+
+    /// Without the tabs that have no address, as those have nothing to come back with.
+    pub fn with_addresses(self) -> Saved {
+        let mut windows = self.split();
+        for w in &mut windows {
+            let before = w.tabs.iter().take(w.active).filter(|t| t.url.is_empty()).count();
+            w.tabs.retain(|t| !t.url.is_empty());
+            w.active = w.active.saturating_sub(before).min(w.tabs.len().saturating_sub(1));
+        }
+        Saved::join(windows)
     }
 
     /// The bytes for the pipe, with their length in front.
@@ -117,6 +196,13 @@ impl Saved {
                 out.extend(text.as_bytes());
             }
         }
+        number(&mut out, self.windows.len());
+        for w in &self.windows {
+            number(&mut out, w.tabs);
+            number(&mut out, w.active);
+            out.push(u8::from(w.place.is_some()));
+            w.place.unwrap_or_default().iter().for_each(|v| out.extend(v.to_le_bytes()));
+        }
         let length = (out.len() - 4) as u32;
         out[..4].copy_from_slice(&length.to_le_bytes());
         out
@@ -125,7 +211,8 @@ impl Saved {
     /// Reads what follows the length. `None` if anything is wrong with it.
     fn parse(bytes: &[u8]) -> Option<Saved> {
         let mut r = Reader(bytes);
-        if r.take(4)? != MAGIC {
+        let magic = r.take(4)?;
+        if magic != MAGIC && magic != BEFORE {
             return None;
         }
         let crashes = r.length(ENOUGH)?;
@@ -142,7 +229,26 @@ impl Saved {
             let title = r.text(MAX_TITLE)?;
             tabs.push(SavedTab { url, title, scroll, pages, wake, led: led.checked_sub(1) });
         }
-        (r.0.is_empty() && (tabs.is_empty() || active < tabs.len())).then_some(Saved { tabs, active, crashes })
+        let mut windows = Vec::new();
+        if magic == MAGIC {
+            let mut left = tabs.len();
+            for _ in 0..r.length(MAX_WINDOWS)? {
+                let (count, active) = (r.u32()? as usize, r.u32()? as usize);
+                left = left.checked_sub(count).filter(|_| active < count)?;
+                let has_place = match r.take(1)? {
+                    [0] => false,
+                    [1] => true,
+                    _ => return None,
+                };
+                let mut number = || r.f64().filter(|v| v.is_finite());
+                let place = [number()?, number()?, number()?, number()?];
+                windows.push(Share { tabs: count, active, place: has_place.then_some(place) });
+            }
+            if left > 0 && !windows.is_empty() {
+                return None;
+            }
+        }
+        (r.0.is_empty() && (tabs.is_empty() || active < tabs.len())).then_some(Saved { tabs, windows, active, crashes })
     }
 
     /// What a new window finds on its standard input; nothing if that is not
@@ -197,6 +303,10 @@ impl<'a> Reader<'a> {
 
     fn f32(&mut self) -> Option<f32> {
         Some(f32::from_bits(self.u32()?))
+    }
+
+    fn f64(&mut self) -> Option<f64> {
+        Some(f64::from_bits(self.u64()?))
     }
 
     fn length(&mut self, most: usize) -> Option<usize> {
@@ -322,7 +432,7 @@ mod tests {
     }
 
     fn saved() -> Saved {
-        Saved { tabs: vec![tab("http://a.test/", 5), tab("http://b.test/", 6), tab("about:newtab", 7)], active: 1, crashes: vec![100] }
+        Saved { tabs: vec![tab("http://a.test/", 5), tab("http://b.test/", 6), tab("about:newtab", 7)], active: 1, crashes: vec![100], ..Saved::default() }
     }
 
     fn crash(culprit: Option<u64>) -> Crash {
@@ -372,6 +482,46 @@ mod tests {
         assert!(bytes.len() < MAX_LIST, "{}", bytes.len());
         assert_eq!(Saved::receive(&bytes[..]).tabs.len(), MAX_TABS);
         assert_eq!(Saved::of(std::iter::empty(), 3), Saved::default());
+    }
+
+    #[test]
+    fn windows_keep_their_tabs_and_places() {
+        let window = |urls: &[&str], active, place| SavedWindow { tabs: urls.iter().map(|u| tab(u, 1)).collect(), active, place };
+        let (one, two) = (window(&["http://a.test/", ""], 1, Some([-5.5, 20.0, 900.0, 700.0])), window(&["http://b.test/", "http://c.test/"], 0, None));
+        let all = Saved::join(vec![one.clone(), SavedWindow::default(), two.clone()]);
+        assert_eq!((all.tabs.len(), all.windows.len(), all.active), (4, 2, 2));
+        let back = Saved::receive(&all.to_bytes()[..]);
+        assert_eq!(back, all);
+        let split = back.split();
+        assert_eq!((split.len(), split[0].active, split[0].place), (2, 1, one.place));
+        assert_eq!(split[1], two);
+        // What has no address goes, also with its window.
+        let left = all.with_addresses().split();
+        assert_eq!((left[0].tabs.len(), left[0].active, left[1].tabs.len()), (1, 0, 2));
+        assert_eq!(Saved::join(vec![window(&[""], 0, None), two.clone()]).with_addresses().split(), [two.clone()]);
+        // One window as it always was.
+        assert_eq!(saved().split(), [SavedWindow { tabs: saved().tabs, active: 1, place: None }]);
+        // Shares that do not fit the tabs are no list.
+        for (tabs, active) in [(3, 0), (5, 0), (4, 4)] {
+            let bad = Saved { windows: vec![Share { tabs, active, place: None }], ..Saved::join(vec![one.clone(), two.clone()]) };
+            assert_eq!(Saved::receive(&bad.to_bytes()[..]), Saved::default(), "{tabs} {active}");
+        }
+        // Too much of everything: the window in front keeps most.
+        let many = |n: usize| SavedWindow { tabs: vec![tab("x", 1); n], active: n - 1, place: None };
+        let all = Saved::join((0..MAX_WINDOWS + 3).map(|_| many(1)).chain([many(MAX_TABS)]).collect());
+        assert_eq!((all.tabs.len(), all.windows.len(), all.active), (MAX_TABS, 1, MAX_TABS - 1));
+        assert_eq!(Saved::join((0..MAX_WINDOWS + 3).map(|_| many(1)).collect()).windows.len(), MAX_WINDOWS);
+    }
+
+    #[test]
+    fn a_list_from_before_there_were_windows() {
+        let mut old = saved().to_bytes();
+        // The number of windows, which is 0, was not there.
+        old.truncate(old.len() - 4);
+        let length = (old.len() - 4) as u32;
+        old[..4].copy_from_slice(&length.to_le_bytes());
+        old[4..8].copy_from_slice(BEFORE);
+        assert_eq!(Saved::receive(&old[..]), saved());
     }
 
     #[test]

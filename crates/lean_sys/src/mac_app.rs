@@ -251,9 +251,12 @@ const MENUS: [(&str, &[Item]); 5] = [
         "File",
         &[
             ("New Tab", 't', false),
+            ("New Window", 'n', false),
+            ("New Private Window", 'n', true),
             ("Open File\u{2026}", 'o', false),
             ("Open Location\u{2026}", 'l', false),
             ("Close Tab", 'w', false),
+            ("Close Window", 'w', true),
             ("Save Page", 's', false),
             ("Save as PDF", 'p', false),
         ],

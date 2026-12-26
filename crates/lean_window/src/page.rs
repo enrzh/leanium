@@ -44,7 +44,6 @@ use lean_shell::{relieve, TabStorage, Viewport};
 
 use crate::fixed;
 use crate::pages;
-use crate::raster::Raster;
 use crate::moving;
 use crate::settings::Store;
 use crate::scene::{row_area, Band, Geometry, MovingLayer, Scene};
@@ -113,8 +112,6 @@ pub struct Shared {
     pub client: Arc<Client>,
     /// The threads that run pages.
     pub threads: Threads,
-    /// The threads that paint tiles.
-    pub raster: Raster,
     /// How pages behave; the viewport is that of the window at the time.
     pub session: SessionOptions,
     /// The user wants less motion at the moment.
@@ -131,6 +128,16 @@ pub struct Shared {
     pub pages: Arc<()>,
     /// Bookmarks and settings, for the pages that show them.
     pub(crate) store: Mutex<Store>,
+    /// For private windows: what the ordinary ones have. The user finds his bookmarks, settings
+    /// and passwords there; nothing goes there by itself.
+    pub(crate) home: Option<Arc<Shared>>,
+}
+
+impl Shared {
+    /// Where bookmarks, settings and passwords are.
+    pub(crate) fn home(&self) -> &Shared {
+        self.home.as_deref().unwrap_or(self)
+    }
 }
 
 /// The program for pages in processes of their own, and what all of them are told.
@@ -507,7 +514,7 @@ fn fetch(shared: &Shared, to: &Navigation, storage: TabStorage, viewport: Viewpo
     options.painted_is_told = true;
     options.load.tab = storage;
     options.load.dialogs = dialogs.clone();
-    let own = shared.store.lock().unwrap_or_else(std::sync::PoisonError::into_inner).page(to);
+    let own = shared.home().store.lock().unwrap_or_else(std::sync::PoisonError::into_inner).page(to);
     let special = own.or_else(|| pages::builtin(&to.url)).map(Navigation::to);
     match Arrived::ask(&shared.client, special.as_ref().unwrap_or(to), options.clone(), CancelHandle::new()) {
         Ok(Reply::Page(page)) => Some((*page, false)),

@@ -25,6 +25,8 @@ const WIDTH: (f32, f32) = (140.0, 420.0);
 /// What an entry does.
 #[derive(Clone, Debug, PartialEq)]
 enum Deed {
+    /// In another window, which may be a private one.
+    Window(Navigation, bool),
     /// It only says something.
     Nothing,
     Open(Navigation),
@@ -127,6 +129,19 @@ fn entries(what: Menu, ways: (bool, bool), guesses: Vec<String>) -> Vec<Entry> {
     out
 }
 
+/// The windows that a link can be opened in, from a private one or not.
+fn windows_for(to: Navigation, private: bool) -> Vec<Entry> {
+    let entry = |label: &str, deed: Deed| Entry { label: label.to_owned(), usable: true, deed };
+    // The private one learns the address and nothing else, as if it was typed. That is only for
+    // addresses that every page may open.
+    let bare = ["https://", "http://"].iter().any(|s| to.url.starts_with(s)).then(|| Navigation::to(&to.url));
+    let mut out = vec![entry("Open Link in New Window", Deed::Window(to, private))];
+    if let Some(bare) = bare.filter(|_| !private) {
+        out.push(entry("Open Link in New Private Window", Deed::Window(bare, true)));
+    }
+    out
+}
+
 impl Browser {
     /// The secondary button has gone down in the page in front.
     pub(super) fn await_menu(&mut self, now: Instant) {
@@ -146,7 +161,13 @@ impl Browser {
         let history = self.tab().map(|t| (t.history.position(), &t.history));
         let can = |d| history.is_some_and(|(at, h)| h.offset(at, d).is_some());
         let guesses = self.guesses_there(page, at, &what.selected);
-        let entries = entries(what, (can(-1), can(1)), guesses);
+        let link = what.link.clone().filter(|_| self.options.windows);
+        let mut entries = entries(what, (can(-1), can(1)), guesses);
+        if let Some(to) = link {
+            // After the address and the tab.
+            let at = entries.len().min(2);
+            drop(entries.splice(at..at, windows_for(to, self.is_private())));
+        }
         let widest = entries.iter().map(|e| self.toolbar.width_of(&e.label)).fold(0.0, f32::max);
         let width = (widest + 20.0).clamp(WIDTH.0, WIDTH.1);
         self.menu.open = Some(Open { page, at, width, entries, marked: None });
@@ -290,6 +311,9 @@ impl Browser {
                 self.tabs.push(Tab::default());
                 self.load(at, Navigation { touched: Some(now), ..to }, Kind::New, now);
             }
+            Deed::Window(to, private) => {
+                self.ask_window(Wish::of(private, What::Go(Box::new(Navigation { touched: Some(now), ..to }))));
+            }
             Deed::Save(to) => self.save(Save::Fetch(Navigation { download: Some(String::new()), touched: Some(now), ..to })),
             Deed::Copy(text) => clipboard::write(&text),
             Deed::CopyImage(to) => self.copy_image(to, now),
@@ -300,7 +324,7 @@ impl Browser {
                 }
             }
             Deed::Search(text) => {
-                let url = search_for(&text, &self.options.search_url);
+                let url = search_for(&text, &self.search_url());
                 self.open_tab(&url, false, now);
             }
             Deed::Letter(letter) => {
@@ -338,6 +362,16 @@ mod tests {
 
     fn labels(what: Menu) -> Vec<String> {
         entries(what, (true, false), vec!["word".into()]).into_iter().map(|e| if e.usable { e.label } else { format!("({})", e.label) }).collect()
+    }
+
+    #[test]
+    fn a_private_window_gets_the_bare_address() {
+        let labels = |url: &str, private| windows_for(Navigation { touched: Some(Instant::now()), ..Navigation::to(url) }, private);
+        let from = labels("https://a.test/x", false);
+        assert_eq!(from.iter().map(|e| e.label.as_str()).collect::<Vec<_>>(), ["Open Link in New Window", "Open Link in New Private Window"]);
+        assert!(matches!(&from[1].deed, Deed::Window(to, true) if to.touched.is_none() && to.initiator.is_none()));
+        assert_eq!(labels("file:///x", false).len(), 1);
+        assert!(matches!(&labels("https://a.test/x", true)[..], [Entry { deed: Deed::Window(_, true), .. }]), "from there no way leads back");
     }
 
     #[test]

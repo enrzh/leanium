@@ -127,17 +127,13 @@ impl Store {
         profile.write_own("bookmarks", &self.bookmarks.to_bytes()).is_ok()
     }
 
-    /// The tabs of the last window.
+    /// The tabs of the last windows.
     pub fn session(&self, profile: &Profile) -> Option<Saved> {
         let bytes = profile.read_own("session", MAX_SESSION)?;
         let mut saved = Saved::receive(&bytes[..]);
-        // What was crashes then does not count now, and a tab without an
-        // address has nothing to come back with.
+        // What was crashes then does not count now.
         saved.crashes.clear();
-        let before = saved.tabs.iter().take(saved.active).filter(|t| t.url.is_empty()).count();
-        saved.tabs.retain(|t| !t.url.is_empty());
-        saved.active = saved.active.saturating_sub(before).min(saved.tabs.len().saturating_sub(1));
-        Some(saved)
+        Some(saved.with_addresses())
     }
 
     /// The pages that this makes. Only the user opens them: what a page leads

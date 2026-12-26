@@ -1,0 +1,546 @@
+//! What the windows of a profile have together, and how there comes to be another one.
+//!
+//! All windows of a profile are in one house: they share its connections, cookies, caches, stores,
+//! page threads, downloads, closed tabs and the list of tabs that comes back. Each has tabs, tiles
+//! and an address bar of its own. The first one ([`Browser::new`]) makes the house, the others come
+//! from [`House::open`].
+//!
+//! Private windows are in a house of their own beside it, which has everything anew: a network
+//! client with a profile that is in memory only, and so also its own connections, names of hosts,
+//! storage, workers, channels and permissions. A tab never goes from one house to the other, and
+//! neither does what a page has open. Of the ordinary house a private one knows bookmarks,
+//! settings and passwords, as the user looks for them there ([`Shared::home`]); a page gets none
+//! of it unless the user chooses so. It writes nothing down: no list of tabs, no closed tabs, no
+//! page that was seen. All of it is gone with its last window.
+
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use lean_net::{ClearWhat, Client, ClientConfig, Profile, ProfileMode};
+use lean_shell::session::{Navigation, SessionOptions};
+
+use super::tabs::Closed;
+use super::{Browser, Options, Tab};
+use crate::downloads::Downloads;
+use crate::keep::Keeper;
+use crate::page::{PageProgram, Shared, Waker};
+use crate::placement::Placement;
+use crate::recover::{Saved, SavedWindow, MAX_WINDOWS};
+use crate::settings::Store;
+use crate::threads::Threads;
+
+/// Times that tabs were closed, to be undone one by one.
+const MOST_CLOSED: usize = 25;
+/// The name of the mark that says that a browser runs.
+const RUNS: &str = "running";
+/// So long the user has to close all again although files are arriving.
+const SURE: Duration = Duration::from_secs(10);
+/// So long the pages of the last private window have to end before what they left is deleted.
+const LAST_PAGES: Duration = Duration::from_secs(5);
+
+/// What a new window shows.
+pub(super) enum What {
+    /// Nothing; whoever has asked for it opens something.
+    Nothing,
+    /// What the user begins with.
+    Fresh,
+    Go(Box<Navigation>),
+    /// These, and the one in front.
+    Tabs(Vec<Tab>, usize),
+}
+
+/// A window that is to be there.
+pub struct Wish {
+    private: bool,
+    place: Option<[f64; 4]>,
+    pub(super) what: What,
+}
+
+impl Wish {
+    pub(super) fn of(private: bool, what: What) -> Wish {
+        Wish { private, place: None, what }
+    }
+
+    /// A new one with an empty tab, or the start page of the user.
+    pub fn fresh(private: bool) -> Wish {
+        Wish::of(private, What::Fresh)
+    }
+
+    /// An ordinary one with this address.
+    pub fn to(url: &str) -> Wish {
+        Wish::of(false, What::Go(Box::new(Navigation::to(url))))
+    }
+
+    fn again(from: SavedWindow) -> Wish {
+        Wish { private: false, place: from.place, what: What::Tabs(from.tabs.into_iter().map(Tab::asleep).collect(), from.active) }
+    }
+
+    pub(super) fn reopen(closed: Closed, private: bool) -> Wish {
+        Wish { private, place: closed.place, what: What::Tabs(closed.tabs, closed.active) }
+    }
+
+    /// Whether it is a private one.
+    pub fn is_private(&self) -> bool {
+        self.private
+    }
+
+    /// Where it was, if it was there before.
+    pub fn place(&self) -> Option<Placement> {
+        self.place.map(Placement::from)
+    }
+}
+
+/// A window of the house.
+struct Resident {
+    id: u64,
+    /// Its tabs as they were seen last.
+    saved: SavedWindow,
+    /// Bytes that its pages hold in processes of their own.
+    outside: usize,
+    /// It is there. Those that go when all of it ends are still in the list.
+    open: bool,
+}
+
+/// What changes.
+#[derive(Default)]
+struct Kept {
+    closed: Vec<Closed>,
+    /// The one in front is last.
+    windows: Vec<Resident>,
+    last_id: u64,
+    /// Windows from before that are not open again yet.
+    waiting: Vec<SavedWindow>,
+    /// The list and the mark in the profile are ours to write.
+    owns: bool,
+    /// The mark is there.
+    runs: bool,
+    /// The list of tabs as it was written last.
+    session: Vec<u8>,
+    /// The user knows that files are arriving.
+    warned: Option<Instant>,
+    /// Has the tabs come back after a crash.
+    keeper: Option<Keeper>,
+}
+
+impl Kept {
+    fn joined(&self) -> Saved {
+        Saved::join(self.windows.iter().map(|w| w.saved.clone()).collect())
+    }
+
+    fn put(&mut self, window: u64, saved: SavedWindow) {
+        if let Some(w) = self.windows.iter_mut().find(|w| w.id == window) {
+            w.saved = saved;
+        }
+    }
+
+    fn tell_keeper(&mut self) {
+        let all = self.joined();
+        if let Some(k) = &mut self.keeper {
+            k.tell(all);
+        }
+    }
+
+    fn write(&mut self, profile: &Profile) {
+        if !self.runs {
+            return;
+        }
+        let all = self.joined();
+        if all.tabs.is_empty() {
+            return;
+        }
+        let bytes = all.to_bytes();
+        if bytes != self.session && profile.write_own("session", &bytes).is_ok() {
+            self.session = bytes;
+        }
+    }
+
+    fn keep(&mut self, closed: Closed) {
+        if self.closed.len() >= MOST_CLOSED {
+            self.closed.remove(0);
+        }
+        self.closed.push(closed);
+    }
+
+    /// Finds the tabs of the last windows. Returns those that are to be there at once: the ones
+    /// from a crash that are in `saved`, or those from the profile.
+    fn begin(&mut self, store: &Store, profile: &Profile, saved: Saved, several: bool) -> Vec<SavedWindow> {
+        let split = |mut saved: Saved| {
+            if !several {
+                // All of them in the one that there is.
+                saved.windows.clear();
+            }
+            saved.split()
+        };
+        // Another program has the profile, and those are its tabs.
+        if profile.mode() != ProfileMode::ReadWrite {
+            return split(saved);
+        }
+        self.owns = true;
+        let cut_off = profile.read_own(RUNS, 16).is_some();
+        self.runs = profile.write_own(RUNS, b"1").is_ok();
+        if !saved.tabs.is_empty() {
+            return split(saved);
+        }
+        let Some(last) = store.session(profile).filter(|s| s.tabs.iter().any(|t| t.url != "about:newtab")) else { return Vec::new() };
+        let mut windows = split(last);
+        if cut_off || store.settings.restore_tabs {
+            return windows;
+        }
+        // The one that was in front comes back first, into the window that is there.
+        let front = windows.pop();
+        for (w, window) in windows.into_iter().map(|w| (w, true)).chain(front.map(|w| (w, false))) {
+            let tabs = w.tabs.into_iter().map(Tab::asleep).collect();
+            self.keep(Closed { at: 0, active: w.active, tabs, window, place: w.place });
+        }
+        Vec::new()
+    }
+}
+
+/// See the module.
+pub struct House {
+    pub(super) shared: Arc<Shared>,
+    options: Options,
+    waker: Waker,
+    downloads: Downloads,
+    kept: RefCell<Kept>,
+    /// The ordinary one, if this is private.
+    home: Option<Rc<House>>,
+    /// And the other way round, while there are private windows.
+    private: RefCell<Weak<House>>,
+    /// The program goes on without windows of this house.
+    stays: Cell<bool>,
+    /// All windows are being closed, to be there again.
+    quits: Cell<bool>,
+}
+
+impl House {
+    /// The house of the first window, and what that shows.
+    pub(super) fn found(mut options: Options, waker: Waker) -> (Rc<House>, Wish) {
+        let mut saved = std::mem::take(&mut options.saved);
+        let recovery = options.recovery.take();
+        let house = House::build(options, waker, None);
+        let mut kept = house.kept.borrow_mut();
+        kept.keeper = recovery.map(|r| Keeper::new(r, std::mem::take(&mut saved.crashes)));
+        let mut windows = {
+            let store = house.shared.store.lock().unwrap_or_else(PoisonError::into_inner);
+            kept.begin(&store, house.shared.client.profile(), saved, house.options.windows)
+        };
+        let first = windows.pop().map_or(Wish::of(false, What::Nothing), Wish::again);
+        kept.waiting = windows;
+        drop(kept);
+        (house, first)
+    }
+
+    fn build(mut options: Options, waker: Waker, home: Option<Rc<House>>) -> Rc<House> {
+        let profile = options.profile.clone().unwrap_or_else(Profile::ephemeral);
+        let cookies = profile.cookie_jar();
+        let store = Store::load(&profile);
+        if let Some(on) = store.settings.page_processes.filter(|_| !options.page_processes_given) {
+            options.page_processes = on;
+        }
+        options.webgl |= store.settings.webgl;
+        if options.webgl {
+            lean_shell::allow_webgl();
+        }
+        let client = Client::new(ClientConfig {
+            cache_budget_bytes: options.http_cache_bytes,
+            cookie_jar: Some(cookies.clone()),
+            // Each idle connection holds 256 KB of buffers.
+            max_idle_connections: 6,
+            // Some sites set a cookie with every file.
+            cache_set_cookie_responses: true,
+            profile: Some(profile),
+            languages: if options.languages.is_empty() { vec!["en-US".into()] } else { options.languages.clone() },
+            test_resolver: options.local_only.then(|| lean_shell::resolver(Vec::new(), true)),
+            ..ClientConfig::default()
+        });
+        let mut session = SessionOptions { freeze_after: options.freeze_after, script_cookies: Some(cookies), ..SessionOptions::default() };
+        session.load.load_images = options.load_images;
+        session.load.scripts.console = options.console;
+        let page_program = PageProgram { path: options.page_program.clone(), languages: client.languages().to_vec(), webgl: options.webgl };
+        let shared = Shared {
+            client: Arc::new(client),
+            threads: Threads::default(),
+            session,
+            reduces_motion: AtomicBool::new(false),
+            dark: AtomicBool::new(false),
+            notifies: options.notifier.is_some(),
+            page_processes: options.page_processes,
+            page_program,
+            pages: Arc::default(),
+            store: Mutex::new(store),
+            home: home.as_ref().map(|h| h.shared.clone()),
+        };
+        if options.page_processes {
+            crate::page::service_workers_apart(&shared.client, shared.page_program.clone());
+        }
+        let downloads = Downloads::new(options.downloads.clone(), shared.client.clone(), shared.session.clone(), waker.clone());
+        Rc::new(House {
+            shared: Arc::new(shared),
+            options,
+            waker,
+            downloads,
+            kept: RefCell::default(),
+            home,
+            private: RefCell::default(),
+            stays: Cell::new(false),
+            quits: Cell::new(false),
+        })
+    }
+
+    /// The options of its windows.
+    pub(super) fn options(&self) -> &Options {
+        &self.options
+    }
+
+    pub(super) fn waker(&self) -> Waker {
+        self.waker.clone()
+    }
+
+    /// The list of files, for one more window.
+    pub(super) fn downloads(&self) -> Downloads {
+        self.downloads.clone()
+    }
+
+    /// Whether nothing of it is kept.
+    pub fn is_private(&self) -> bool {
+        self.options.private
+    }
+
+    fn root(&self) -> &House {
+        self.home.as_deref().unwrap_or(self)
+    }
+
+    /// The one for private windows: the one there is, or a new one that knows of nothing.
+    fn beside(self: &Rc<House>) -> Rc<House> {
+        if self.is_private() {
+            return self.clone();
+        }
+        if let Some(there) = self.private.borrow().upgrade().filter(|h| h.count() > 0) {
+            return there;
+        }
+        let options = Options {
+            private: true,
+            profile: None,
+            recovery: None,
+            saved: Saved::default(),
+            // The system would keep what they say, and pages could be found out by them.
+            notifier: None,
+            console: false,
+            ..self.options.clone()
+        };
+        let new = House::build(options, self.waker.clone(), Some(self.clone()));
+        *self.private.borrow_mut() = Rc::downgrade(&new);
+        new
+    }
+
+    /// Another window, in this house or in the one beside it.
+    pub fn open(self: &Rc<House>, wish: Wish, size: (u32, u32), scale: f32) -> Browser {
+        let house = match (wish.private, &self.home) {
+            (true, _) => self.beside(),
+            (false, Some(home)) => home.clone(),
+            (false, None) => self.clone(),
+        };
+        Browser::in_house(house, wish.what, size, scale)
+    }
+
+    /// The next window from before that is not open yet.
+    pub fn next_waiting(&self) -> Option<Wish> {
+        let mut kept = self.kept.borrow_mut();
+        (!kept.waiting.is_empty()).then(|| Wish::again(kept.waiting.remove(0)))
+    }
+
+    /// The program goes on when the last window of this house is closed, and may open another one.
+    pub fn stay(&self) {
+        self.stays.set(true);
+    }
+
+    /// The program ends: the windows that are closed from now on are there again after the next
+    /// start if the user wants that, and a crash brings nothing back.
+    pub fn quit(&self) {
+        self.root().quits.set(true);
+        self.root().end_keeper();
+    }
+
+    fn end_keeper(&self) {
+        if self.kept.borrow_mut().keeper.take().is_some() {
+            lean_sys::keep_crashes_quiet();
+        }
+    }
+
+    // ----- its windows -----
+
+    pub(super) fn enter(&self) -> u64 {
+        let kept = &mut *self.kept.borrow_mut();
+        if !kept.windows.iter().any(|w| w.open) {
+            // Those that were there last come back from the closed ones, if at all.
+            kept.windows.clear();
+            if kept.owns && !kept.runs {
+                kept.runs = self.shared.client.profile().write_own(RUNS, b"1").is_ok();
+            }
+        }
+        kept.last_id += 1;
+        kept.windows.push(Resident { id: kept.last_id, saved: SavedWindow::default(), outside: 0, open: true });
+        kept.last_id
+    }
+
+    /// How many windows it has.
+    pub fn count(&self) -> usize {
+        self.kept.borrow().windows.iter().filter(|w| w.open).count()
+    }
+
+    /// Whether there is room for one more window.
+    pub(super) fn has_room(&self) -> bool {
+        let root = self.root();
+        let beside = root.private.borrow().upgrade().map_or(0, |h| h.count());
+        root.count() + beside < MAX_WINDOWS
+    }
+
+    pub(super) fn has(&self, window: u64) -> bool {
+        self.kept.borrow().windows.iter().any(|w| w.id == window && w.open)
+    }
+
+    pub(super) fn to_front(&self, window: u64) {
+        let windows = &mut self.kept.borrow_mut().windows;
+        if let Some(at) = windows.iter().position(|w| w.id == window) {
+            let front = windows.remove(at);
+            windows.push(front);
+        }
+    }
+
+    /// Notes what the pages of a window hold outside of this process, and says how much that is
+    /// for all windows.
+    pub(super) fn outside(&self, window: u64, bytes: usize) -> usize {
+        let windows = &mut self.kept.borrow_mut().windows;
+        windows.iter_mut().filter(|w| w.id == window).for_each(|w| w.outside = bytes);
+        windows.iter().filter(|w| w.open).fold(0, |sum, w| sum.saturating_add(w.outside))
+    }
+
+    /// Whether what a window has is of use once that is closed: the program goes on.
+    fn goes_on(&self, others: bool) -> bool {
+        let root = self.root();
+        !root.quits.get() && (others || root.stays.get() || (self.home.is_some() && root.count() > 0))
+    }
+
+    /// A window is closed: these are its tabs, for the list in the profile and to be opened
+    /// again. Returns whether all of the house is to end, and has time for that.
+    pub(super) fn leave(&self, window: u64, saved: SavedWindow, closed: Closed) -> bool {
+        let kept = &mut *self.kept.borrow_mut();
+        let others = kept.windows.iter().any(|w| w.open && w.id != window);
+        let goes_on = self.goes_on(others);
+        if !others && !goes_on && kept.keeper.take().is_some() {
+            // Whatever goes wrong now, the user does not want it back.
+            lean_sys::keep_crashes_quiet();
+        }
+        if let Some(k) = &mut kept.keeper {
+            k.forget(window);
+        }
+        if goes_on && others {
+            kept.windows.retain(|w| w.id != window);
+        } else {
+            // Without tabs it is as it was seen last.
+            if !saved.tabs.is_empty() {
+                kept.put(window, saved);
+            }
+            kept.windows.iter_mut().filter(|w| w.id == window).for_each(|w| w.open = false);
+        }
+        kept.write(self.shared.client.profile());
+        if goes_on {
+            if !self.is_private() && !closed.tabs.is_empty() {
+                kept.keep(closed);
+            }
+        }
+        if others {
+            kept.tell_keeper();
+            return false;
+        }
+        if std::mem::take(&mut kept.runs) {
+            let _ = self.shared.client.profile().remove_own(RUNS);
+        }
+        if let Some(k) = &mut kept.keeper {
+            // After a crash there is nothing to come back with.
+            k.tell(Saved::default());
+        }
+        if goes_on && self.is_private() {
+            self.wipe();
+        }
+        !goes_on
+    }
+
+    /// Everything that private windows have left goes. It is in memory only, and would go with
+    /// the last who has it; but workers may run on for a while.
+    fn wipe(&self) {
+        let shared = self.shared.clone();
+        let _ = std::thread::Builder::new().name("clear".into()).spawn(move || {
+            let end = Instant::now() + LAST_PAGES;
+            while Arc::strong_count(&shared.pages) > 1 && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = lean_shell::clear_data(&shared.client, ClearWhat::All, None);
+        });
+    }
+
+    // ----- the lists of tabs -----
+
+    /// Tells the watcher of the tabs of a window, if it is time for that.
+    pub(super) fn look(&self, window: u64, now: Instant, pages: impl Iterator<Item = [u64; 2]> + Clone, save: impl FnOnce() -> SavedWindow) {
+        let kept = &mut *self.kept.borrow_mut();
+        if kept.keeper.as_mut().is_some_and(|k| k.is_due(window, now, pages)) {
+            kept.put(window, save());
+            kept.tell_keeper();
+        }
+    }
+
+    pub(super) fn looks_at(&self, window: u64) -> Option<Instant> {
+        self.kept.borrow().keeper.as_ref()?.wake_at(window)
+    }
+
+    /// The first frame is there.
+    pub(super) fn is_seen(&self) {
+        if let Some(k) = &mut self.kept.borrow_mut().keeper {
+            k.start();
+        }
+    }
+
+    /// Whether the list in the profile is kept up to date.
+    pub(super) fn keeps_session(&self) -> bool {
+        self.kept.borrow().runs
+    }
+
+    pub(super) fn keep_session(&self, window: u64, saved: SavedWindow) {
+        let kept = &mut *self.kept.borrow_mut();
+        kept.put(window, saved);
+        kept.write(self.shared.client.profile());
+    }
+
+    pub(super) fn keep_closed(&self, closed: Closed) {
+        // Of a private window nothing comes back, not even in another one.
+        if !self.is_private() {
+            self.kept.borrow_mut().keep(closed);
+        }
+    }
+
+    pub(super) fn last_closed(&self) -> Option<Closed> {
+        self.kept.borrow_mut().closed.pop()
+    }
+
+    pub(super) fn forget_closed(&self) {
+        let kept = &mut *self.kept.borrow_mut();
+        kept.closed.clear();
+        // It is written anew once the old one is deleted.
+        kept.session.clear();
+    }
+
+    /// Whether the user has to hear that files are arriving; once.
+    pub(super) fn warns(&self, now: Instant) -> bool {
+        let warned = &mut self.kept.borrow_mut().warned;
+        if warned.is_some_and(|t| now < t + SURE) {
+            return false;
+        }
+        *warned = Some(now);
+        true
+    }
+}

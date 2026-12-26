@@ -345,10 +345,10 @@ impl Browser {
         }
         let Some(had) = self.passwords.vault.as_ref().map(|v| v.version) else { return };
         let made = {
-            let store = self.store();
+            let store = self.home_store();
             let p = &store.passwords;
             (had != Some(p.version())).then(|| {
-                let profile = self.shared.client.profile();
+                let profile = self.home_profile();
                 let all: Vec<(&str, Option<Secret>)> =
                     p.all().iter().map(|e| (e.name.as_str(), p.open(profile, e.id, &e.origin).map(|o| o.1))).collect();
                 let marks = strength::marks(&all);
@@ -393,7 +393,7 @@ impl Browser {
             controls.push(Control { deed, label, area: Rect::new(x, y, wide, BUTTON), look: Look::Button });
             x += wide + 8.0;
         };
-        let usable = { let store = self.store(); store.passwords.is_usable() && !store.passwords.is_broken() };
+        let usable = { let store = self.home_store(); store.passwords.is_usable() && !store.passwords.is_broken() };
         if usable {
             button(Deed::Add, "Add a password", top + 88.0);
             if self.options.chooser.is_some() {
@@ -431,7 +431,7 @@ impl Browser {
                 y += NEVER;
             }
         }
-        if self.store().passwords.is_broken() || !v.rows.is_empty() || !v.never.is_empty() {
+        if self.home_store().passwords.is_broken() || !v.rows.is_empty() || !v.never.is_empty() {
             controls.push(Control { deed: Deed::Clear, label: "Delete all", area: Rect::new(left, y + 16.0, 90.0, BUTTON), look: Look::Button });
             y += 16.0 + BUTTON;
         }
@@ -689,7 +689,7 @@ impl Browser {
             }
             Deed::AskAgain(i) => {
                 let Some(site) = v.never.get(i).cloned() else { return };
-                let done = self.store().passwords.ask_again(self.shared.client.profile(), &site);
+                let done = self.home_store().passwords.ask_again(self.home_profile(), &site);
                 self.tell(if done { "You will be asked again".into() } else { "This could not be saved".into() });
             }
             Deed::Import => self.choose_file(Wanted::Logins),
@@ -721,7 +721,7 @@ impl Browser {
                 v.close_card();
                 let done = match what {
                     Sure::Export => return self.unlock(Errand::Export),
-                    Sure::Delete(id) => self.store().passwords.remove(self.shared.client.profile(), id),
+                    Sure::Delete(id) => self.home_store().passwords.remove(self.home_profile(), id),
                     Sure::Clear => self.clear_passwords(),
                 };
                 self.tell(if done { "Deleted".into() } else { "This could not be deleted".into() });
@@ -739,8 +739,8 @@ impl Browser {
         let says = match site_of(site.text()) {
             None => "This is no address that passwords are kept for",
             Some(origin) => {
-                let mut store = self.store();
-                let profile = self.shared.client.profile();
+                let mut store = self.home_store();
+                let profile = self.home_profile();
                 // A login keeps the password that it has unless there is another one.
                 let password = typed.or_else(|| store.passwords.open(profile, id?, &old?).map(|o| o.1));
                 match password {
@@ -769,8 +769,8 @@ impl Browser {
         let (mut new, mut differ): (Vec<Login>, Vec<Login>) = (Vec::new(), Vec::new());
         let (mut same, mut twice) = (0usize, 0usize);
         let room = {
-            let store = self.store();
-            let (p, profile) = (&store.passwords, self.shared.client.profile());
+            let store = self.home_store();
+            let (p, profile) = (&store.passwords, self.home_profile());
             let mut seen: HashSet<(String, String)> = HashSet::new();
             for l in found.logins {
                 // The first one counts if a file has several.
@@ -814,7 +814,7 @@ impl Browser {
         if replaces {
             all.extend(plan.differ);
         }
-        let done = self.store().passwords.save_all(self.shared.client.profile(), &all, replaces);
+        let done = self.home_store().passwords.save_all(self.home_profile(), &all, replaces);
         self.tell(match done {
             Some((saved, 0)) => format!("Imported {saved} passwords. Now delete the file"),
             Some((saved, left)) => format!("Imported {saved} passwords, no room for {left}. Now delete the file"),
@@ -834,7 +834,7 @@ impl Browser {
         l.fill_rect(Rect::new(0.0, 0.0, w, h), SURFACE);
         t.text(&mut l, "Passwords", 22.0, p.left, 26.0 - v.top, INK);
         let empty = {
-            let store = self.store();
+            let store = self.home_store();
             let s = &store.passwords;
             if !s.is_usable() {
                 Some("This window keeps none.")

@@ -4,7 +4,7 @@
 use std::sync::{MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use lean_net::ProfileMode;
+use lean_net::{Profile, ProfileMode};
 use lean_shell::session::Navigation;
 use lean_style::Url;
 
@@ -65,9 +65,25 @@ impl Browser {
         self.shared.store.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Where bookmarks, settings, passwords and the pages that were seen are: for a private
+    /// window with the ordinary ones.
+    pub(super) fn home_store(&self) -> MutexGuard<'_, Store> {
+        self.shared.home().store.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn home_profile(&self) -> &Profile {
+        self.shared.home().client.profile()
+    }
+
+    /// The search engine as it is set now, in whichever window.
+    pub(super) fn search_url(&self) -> String {
+        let set = if self.options.search_given { None } else { self.home_store().settings.search.clone() };
+        set.unwrap_or_else(|| self.options.search_url.clone())
+    }
+
     /// Opened when the window starts without anything else to show.
     pub fn start_page(&self) -> Option<String> {
-        self.store().settings.start_page.clone()
+        self.home_store().settings.start_page.clone()
     }
 
     pub(super) fn tell(&mut self, text: String) {
@@ -78,13 +94,13 @@ impl Browser {
     pub(super) fn bookmark_page(&mut self) {
         let Some((url, title)) = self.shown().map(|s| (s.info.url.clone(), s.info.title.clone())) else { return };
         let (done, kept) = {
-            let mut store = self.store();
+            let mut store = self.home_store();
             let done = if store.bookmarks.remove(&url) {
                 Some("Bookmark removed")
             } else {
                 store.bookmarks.add(&url, &title, "").then_some("Bookmark added")
             };
-            (done, done.is_none() || store.keep_bookmarks(self.shared.client.profile()))
+            (done, done.is_none() || store.keep_bookmarks(self.home_profile()))
         };
         let note = if kept { "" } else { " (until this window closes)" };
         self.tell(format!("{}{note}", done.unwrap_or("This page cannot be bookmarked")));
@@ -100,13 +116,13 @@ impl Browser {
     /// Takes the bookmarks of a file.
     pub(super) fn import_text(&mut self, text: &str) {
         let (added, kept) = {
-            let mut store = self.store();
+            let mut store = self.home_store();
             let before = store.bookmarks.len();
             import::parse(text, |url, title, folder| {
                 store.bookmarks.add(url, title, folder);
             });
             let added = store.bookmarks.len() - before;
-            (added, added == 0 || store.keep_bookmarks(self.shared.client.profile()))
+            (added, added == 0 || store.keep_bookmarks(self.home_profile()))
         };
         let note = if kept { "" } else { " (until this window closes)" };
         self.tell(format!("Imported {added} bookmarks{note}"));
@@ -114,10 +130,10 @@ impl Browser {
 
     /// Changes one setting. Returns whether that was one.
     fn set(&mut self, key: &str, value: &str) -> bool {
-        let search = self.options.search_url.clone();
+        let search = self.search_url();
         let web = |v: &str| v.starts_with("https://") || v.starts_with("http://");
         let kept = {
-            let mut store = self.store();
+            let mut store = self.home_store();
             let done = match key {
                 "search" if value.is_empty() || (web(value) && value.contains("%s") && !value.contains(char::is_whitespace)) => {
                     store.settings.search = Some(value.to_owned()).filter(|v| !v.is_empty());
@@ -147,7 +163,7 @@ impl Browser {
                 }
                 _ => false,
             };
-            done.then(|| store.keep_settings(self.shared.client.profile()))
+            done.then(|| store.keep_settings(self.home_profile()))
         };
         let Some(kept) = kept else {
             self.tell("That is no setting".into());
@@ -236,8 +252,8 @@ impl Browser {
         let shown = self.tabs.get(index).and_then(|t| t.shown.as_ref()).filter(|_| !from_loading);
         // No web page can have this address.
         let ours = shown.is_some_and(|s| match s.info.url.as_str() {
-            "about:bookmarks" => self.store().bookmarks.contains(&to.url),
-            "about:history" => self.store().visits.contains(&to.url),
+            "about:bookmarks" => self.home_store().bookmarks.contains(&to.url),
+            "about:history" => self.home_store().visits.contains(&to.url),
             _ => false,
         });
         if ours {
@@ -251,7 +267,7 @@ impl Browser {
     pub(super) fn suggest(&mut self) {
         let typed = self.edit.text().to_owned();
         let mut found = {
-            let store = self.store();
+            let store = self.home_store();
             let mut found = store.bookmarks.matching(&typed, ROWS);
             found.extend(store.visits.matching(&typed, 2 * ROWS));
             found
@@ -352,7 +368,7 @@ impl Browser {
         if self.composing.is_some() || self.edit.caret() != typed.len() {
             return;
         }
-        let Some((host, url)) = self.store().visits.site(&typed) else { return };
+        let Some((host, url)) = self.home_store().visits.site(&typed) else { return };
         let Some(rest) = host.get(typed.len()..) else { return };
         let whole = format!("{typed}{rest}");
         self.edit.set(&whole);
@@ -376,10 +392,11 @@ impl Browser {
     }
 
     fn note_page(&mut self, index: usize, note: impl FnOnce(&mut Visits, &str, &str) -> bool) {
-        let shown = self.tabs.get(index).and_then(|t| t.shown.as_ref()).filter(|s| !s.info.failed);
+        // What is seen in a private window is noted nowhere, not even for itself.
+        let shown = self.tabs.get(index).and_then(|t| t.shown.as_ref()).filter(|s| !s.info.failed && !self.is_private());
         let Some(s) = shown else { return };
-        let changed = note(&mut self.store().visits, &s.info.url, &s.info.title);
-        if changed && self.shared.client.profile().mode() == ProfileMode::ReadWrite {
+        let changed = note(&mut self.home_store().visits, &s.info.url, &s.info.title);
+        if changed && self.home_profile().mode() == ProfileMode::ReadWrite {
             self.user.keep_at.get_or_insert_with(|| Instant::now() + KEEP);
         }
     }
@@ -392,14 +409,14 @@ impl Browser {
 
     pub(super) fn write_visits(&mut self) {
         if self.user.keep_at.take().is_some() {
-            self.store().visits.keep(self.shared.client.profile());
+            self.home_store().visits.keep(self.home_profile());
         }
     }
 
     pub(super) fn forget_visits(&mut self) {
         self.user.keep_at = None;
         self.user.forget();
-        self.store().visits.clear(self.shared.client.profile());
+        self.home_store().visits.clear(self.home_profile());
     }
 
     /// Shows a page of the browser itself: in the tab that has it, or a new one.

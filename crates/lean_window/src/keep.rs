@@ -28,24 +28,30 @@ pub struct Recovery {
     pub args: Vec<OsString>,
 }
 
-/// Keeps a watcher up to date. Nothing of it is on the way of the user: another
-/// thread starts the watcher, after the first frame, and writes to it.
+/// What was seen of a window.
+struct Seen {
+    window: u64,
+    /// Its pages.
+    pages: Vec<[u64; 2]>,
+    looked: Option<Instant>,
+    /// Something may have changed since.
+    pending: bool,
+}
+
+/// Keeps a watcher up to date, one for all windows. Nothing of it is on the way of the user:
+/// another thread starts the watcher, after the first frame, and writes to it.
 pub(crate) struct Keeper {
     how: Option<Recovery>,
     lists: Option<Sender<Vec<u8>>>,
     /// What was sent last.
     sent: Saved,
-    /// The pages in it.
-    pages: Vec<[u64; 2]>,
-    looked: Option<Instant>,
-    /// Something may have changed since.
-    pending: bool,
-    pub crashes: Vec<u64>,
+    seen: Vec<Seen>,
+    crashes: Vec<u64>,
 }
 
 impl Keeper {
     pub fn new(how: Recovery, crashes: Vec<u64>) -> Keeper {
-        Keeper { how: Some(how), lists: None, sent: Saved::default(), pages: Vec::new(), looked: None, pending: true, crashes }
+        Keeper { how: Some(how), lists: None, sent: Saved::default(), seen: Vec::new(), crashes }
     }
 
     /// Starts the watcher, unless that was done. Without one, all goes on as if
@@ -59,25 +65,43 @@ impl Keeper {
         }
     }
 
-    /// When to look again although nothing happens.
-    pub fn wake_at(&self) -> Option<Instant> {
-        self.looked.filter(|_| self.pending && self.lists.is_some()).map(|t| t + LOOK)
+    /// When to look at a window again although nothing happens.
+    pub fn wake_at(&self, window: u64) -> Option<Instant> {
+        let seen = self.seen.iter().find(|s| s.window == window).filter(|s| s.pending && self.lists.is_some())?;
+        seen.looked.map(|t| t + LOOK)
     }
 
-    /// Sends what has changed. `pages` are those there are, `save` tells the rest.
-    pub fn look(&mut self, now: Instant, pages: impl Iterator<Item = [u64; 2]> + Clone, save: impl FnOnce() -> Saved) {
-        let Some(lists) = &self.lists else { return };
-        let same = pages.clone().eq(self.pages.iter().copied());
-        if same && self.looked.is_some_and(|t| now < t + LOOK) {
-            self.pending = true;
-            return;
+    /// Whether to look at a window now, which has these pages. Then [`tell`](Self::tell) is to follow.
+    pub fn is_due(&mut self, window: u64, now: Instant, pages: impl Iterator<Item = [u64; 2]> + Clone) -> bool {
+        if self.lists.is_none() {
+            return false;
+        }
+        let at = self.seen.iter().position(|s| s.window == window).unwrap_or_else(|| {
+            self.seen.push(Seen { window, pages: Vec::new(), looked: None, pending: true });
+            self.seen.len() - 1
+        });
+        let Some(seen) = self.seen.get_mut(at) else { return false };
+        let same = pages.clone().eq(seen.pages.iter().copied());
+        if same && seen.looked.is_some_and(|t| now < t + LOOK) {
+            seen.pending = true;
+            return false;
         }
         if !same {
-            self.pages = pages.collect();
+            seen.pages = pages.collect();
         }
-        self.looked = Some(now);
-        self.pending = false;
-        let saved = Saved { crashes: self.crashes.clone(), ..save() };
+        (seen.looked, seen.pending) = (Some(now), false);
+        true
+    }
+
+    /// A window is gone.
+    pub fn forget(&mut self, window: u64) {
+        self.seen.retain(|s| s.window != window);
+    }
+
+    /// Sends the tabs of all windows, if anything of them has changed.
+    pub fn tell(&mut self, all: Saved) {
+        let Some(lists) = &self.lists else { return };
+        let saved = Saved { crashes: self.crashes.clone(), ..all };
         if saved != self.sent {
             if lists.send(saved.to_bytes()).is_err() {
                 // The watcher is gone.
