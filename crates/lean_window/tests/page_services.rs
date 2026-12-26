@@ -1,0 +1,196 @@
+//! Service workers and caches of pages that have processes of their own
+//! (`--page-processes`): the browser says who answers for whom, and the script of a worker
+//! runs in a process like that of a page.
+#![cfg(target_os = "macos")]
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use lean_window::{Browser, Options};
+
+const WORKER: &str = "
+    const news = new BroadcastChannel('news');
+    news.onmessage = (e) => news.postMessage('worker heard ' + e.data);
+    addEventListener('install', (e) => { skipWaiting(); e.waitUntil(caches.open('v1').then((c) => c.add('/kept'))) });
+    addEventListener('activate', (e) => e.waitUntil(clients.claim()));
+    addEventListener('message', (e) => e.source.postMessage([e.data.text, new Uint8Array(e.data.buffer)[2], e.data.buffer.byteLength, e.source.url].join()));
+    addEventListener('fetch', (e) => {
+      const { pathname } = new URL(e.request.url);
+      if (pathname === '/made') e.respondWith(e.request.text().then((t) => new Response('made of ' + t, { headers: { 'x-from': 'worker' } })));
+      if (pathname === '/kept') e.respondWith(caches.match('/kept'));
+      if (pathname === '/passed') e.respondWith(fetch('/kept'));
+      if (pathname === '/large') e.respondWith(new Response(new Uint8Array(3e6).fill(7)));
+      if (pathname === '/offline') e.respondWith(new Response('<title>made offline</title><script>document.title += \" \" + !!navigator.serviceWorker.controller</script>', { headers: { 'content-type': 'text/html' } }));
+      if (pathname === '/end') while (true);
+    });";
+
+/// Path, type and body.
+const PAGES: &[(&str, &str, &str)] = &[
+    ("/", "text/html", "<title>first</title>"),
+    ("/two", "text/html", "<title>two</title>"),
+    ("/sw.js", "text/javascript", WORKER),
+    ("/kept", "text/plain", "kept"),
+    ("/framed", "text/html", "<title>framed</title><iframe src='/inner'></iframe>"),
+    ("/inner", "text/html", "<script>fetch('/made', { method: 'POST', body: 'frame' }).then((r) => r.text()).then((t) => top.document.title = t)</script>"),
+];
+
+type Asked = Arc<Mutex<Vec<String>>>;
+
+fn serve(asked: Asked) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let asked = asked.clone();
+            std::thread::spawn(move || {
+                let mut lines = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok);
+                let path = lines.next().unwrap_or_default().split(' ').nth(1).unwrap_or_default().to_owned();
+                lines.take_while(|l| !l.is_empty()).for_each(drop);
+                asked.lock().unwrap().push(path.clone());
+                let (status, kind, body) = PAGES.iter().find(|p| p.0 == path).map_or(("404 X", "text/plain", "none"), |p| ("200 OK", p.1, p.2));
+                let _ = write!(stream, "HTTP/1.1 {status}\r\nconnection: close\r\ncontent-type: {kind}\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+            });
+        }
+    });
+    at
+}
+
+struct Bench {
+    b: Browser,
+    wake: Receiver<()>,
+    at: String,
+    asked: Asked,
+}
+
+impl Bench {
+    /// Opens the first page.
+    fn open() -> Bench {
+        let asked = Asked::default();
+        let at = serve(asked.clone());
+        let (tx, wake) = channel();
+        let waker = Arc::new(move || {
+            let _ = tx.send(());
+        });
+        let options = Options { page_processes: true, page_program: Some(env!("CARGO_BIN_EXE_leanium-page").into()), ..Options::default() };
+        let mut t = Bench { b: Browser::new(options, (400, 300), 1.0, waker), wake, at, asked };
+        t.go("/");
+        t
+    }
+
+    /// The same with a worker that controls it.
+    fn served() -> Bench {
+        let mut t = Bench::open();
+        t.run("navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.controller ?? new Promise((ok) => navigator.serviceWorker.oncontrollerchange = ok)).then(() => 'served')", "served");
+        t
+    }
+
+    fn go(&mut self, path: &str) {
+        self.b.navigate(&format!("{}{path}", self.at), Instant::now());
+        self.step();
+        self.until(path, |t| t.b.complete() && t.b.settled());
+    }
+
+    fn step(&mut self) {
+        let _ = self.wake.recv_timeout(Duration::from_millis(5));
+        self.b.update(Instant::now());
+        if self.b.needs_frame() {
+            self.b.draw(&mut vec![0; 400 * 300], Instant::now());
+        }
+    }
+
+    fn until(&mut self, what: &str, mut done: impl FnMut(&mut Bench) -> bool) {
+        let start = Instant::now();
+        while !done(self) {
+            assert!(start.elapsed() < Duration::from_secs(40), "waiting for: {what}; {:?}", self.b.title());
+            self.step();
+        }
+    }
+
+    fn titled(&mut self, title: &str) {
+        self.until(title, |t| t.b.title() == title);
+    }
+
+    /// Has the page run something that comes to a text in the end.
+    fn run(&mut self, promise: &str, result: &str) {
+        self.b.eval(&format!("document.title = '-'; Promise.resolve({promise}).then((v) => document.title = v, (e) => document.title = e.name); 0"));
+        self.until("the script", |t| t.b.take_evaluated().is_some());
+        self.titled(result);
+    }
+
+    fn times(&self, path: &str) -> usize {
+        self.asked.lock().unwrap().iter().filter(|p| *p == path).count()
+    }
+}
+
+#[test]
+fn a_worker_answers_for_pages_in_other_processes() {
+    let mut t = Bench::served();
+    t.run("fetch('/made', { method: 'POST', body: 'words' }).then(async (r) => await r.text() + ' ' + r.headers.get('x-from'))", "made of words worker");
+    assert_eq!(t.times("/made"), 0);
+    // Out of the cache, which the page sees as well.
+    let before = t.times("/kept");
+    t.run("fetch('/kept').then((r) => r.text())", "kept");
+    t.run("caches.open('v1').then((c) => c.match('/kept')).then((r) => r.text())", "kept");
+    assert_eq!(t.times("/kept"), before);
+    // Its own requests are made by the browser, and none of them is its own to answer.
+    t.run("fetch('/passed').then(async (r) => 'passed ' + await r.text())", "passed kept");
+    assert_eq!((t.times("/kept"), t.times("/passed")), (before + 1, 0));
+    t.run("fetch('/large').then((r) => r.arrayBuffer()).then((b) => b.byteLength + ' ' + new Uint8Array(b)[2999999])", "3000000 7");
+    // What it does not answer goes to the network.
+    t.run("fetch('/two').then((r) => r.status)", "200");
+    assert_eq!(t.times("/two"), 1);
+    t.go("/framed");
+    t.titled("made of frame");
+    // A whole document.
+    t.go("/offline");
+    t.titled("made offline true");
+    assert_eq!(t.times("/offline"), 0);
+}
+
+#[test]
+fn messages_go_both_ways() {
+    let mut t = Bench::served();
+    let at = t.at.clone();
+    let ask = "new Promise((ok) => { navigator.serviceWorker.onmessage = (e) => ok(e.data);
+        const buffer = new Uint8Array([1, 2, 3, 4]).buffer;
+        navigator.serviceWorker.controller.postMessage({ text: '\\u00e4', buffer }, [buffer]);
+        if (buffer.byteLength !== 0) ok('it did not move') })";
+    t.run(ask, &format!("\u{e4},3,4,{at}/"));
+    let channel = "new Promise((ok) => { const c = new BroadcastChannel('news'); c.onmessage = (e) => ok(e.data); c.postMessage('x') })";
+    t.run(channel, "worker heard x");
+}
+
+#[test]
+fn the_browser_judges_what_a_page_wants() {
+    let mut t = Bench::open();
+    let other = t.at.replace("127.0.0.1", "localhost");
+    t.run(&format!("navigator.serviceWorker.register('{other}/sw.js')"), "SecurityError");
+    assert_eq!(t.times("/sw.js"), 0);
+    t.run("navigator.serviceWorker.getRegistrations().then((all) => all.length)", "0");
+    t.run("navigator.serviceWorker.controller === null", "true");
+    t.run("navigator.serviceWorker.register('/none.js')", "TypeError");
+}
+
+/// Script that does not come to rest is ended with its process, and the browser goes on.
+#[test]
+fn a_worker_that_hangs_is_ended() {
+    let mut t = Bench::served();
+    t.run("fetch('/end').then((r) => r.status)", "404");
+    assert_eq!(t.times("/end"), 1);
+    // The next request gets a new one.
+    t.run("fetch('/made', { method: 'POST', body: 'again' }).then((r) => r.text())", "made of again");
+}
+
+#[test]
+fn unregistered_ones_go_with_their_last_page() {
+    let mut t = Bench::served();
+    t.run("navigator.serviceWorker.ready.then((r) => r.unregister())", "true");
+    // It still has this page.
+    t.run("fetch('/kept').then((r) => r.text())", "kept");
+    t.go("/two");
+    t.run("navigator.serviceWorker.getRegistrations().then((all) => all.length + ' ' + navigator.serviceWorker.controller)", "0 null");
+    t.run("fetch('/made').then((r) => r.status)", "404");
+}

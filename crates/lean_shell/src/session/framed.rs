@@ -48,8 +48,11 @@ impl Arrived {
         incoming.check(got.charset.as_deref())?;
         // Where it came from is for the browser to know.
         let security = frame.document(&at, &got.headers, Some(AddressSpace::Public));
+        let security = if far.is_some() { security } else { security.numbered(shown.document) };
+        // It says so when the document goes, also if that never has a script.
+        crate::far::guests::guest_of(&security);
         Ok(Arrived {
-            security: if far.is_some() { security } else { security.numbered(shown.document) },
+            security,
             url: at,
             status: got.status,
             body: Some((incoming, got.charset)),

@@ -1,7 +1,7 @@
 //! What the browser does for a page in a process of its own that has no network,
 //! may start no other process and reaches no device, see `lean_shell::far`:
-//! WebSockets, decoders, loudspeakers, what documents keep, and their channels. All of it is taken in
-//! by the thread that reads from the page process, and none of it makes that thread wait,
+//! WebSockets, decoders, loudspeakers, what documents keep, their channels and their
+//! service workers. All of it is taken in by the thread that reads from the page process, and none of it makes that thread wait,
 //! except for the process itself, if that does not read answers about storage.
 //!
 //! So are the policies that a document sets with `<meta>`: a socket that it opens
@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use lean_ipc::still::{Down, Up};
 use lean_net::WsBudget;
-use lean_shell::far::{Caster, Decoders, Keeper, Share, Speakers, Taken, MAX_SPEAKERS};
+use lean_shell::far::{Attendant, Caster, Decoders, Keeper, Share, Speakers, Taken, MAX_SPEAKERS};
 use lean_shell::security::Documents;
 use lean_shell::TabStorage;
 
@@ -85,6 +85,7 @@ pub(super) struct Help {
     speakers: Speakers,
     keeper: Keeper,
     caster: Caster,
+    attendant: Attendant,
     flows: Arc<Flows>,
 }
 
@@ -95,7 +96,8 @@ impl Help {
         let sockets = Sockets::new(documents.clone(), common.sockets, common.budget, tell.clone());
         let keeper = Keeper::new(documents.clone(), common.storage, tell.clone());
         let caster = Caster::new(documents.clone(), tell.clone());
-        Help { documents, sockets, decoders: Decoders::new(tell.clone()), speakers: Speakers::new(common.speakers, tell), keeper, caster, flows }
+        let attendant = Attendant::new(documents.clone(), tell.clone());
+        Help { documents, sockets, decoders: Decoders::new(tell.clone()), speakers: Speakers::new(common.speakers, tell), keeper, caster, attendant, flows }
     }
 
     /// Does what is for here; anything else is returned. After an error the page
@@ -110,6 +112,7 @@ impl Help {
             Up::Keep(keep) => self.keeper.take(about, keep)?,
             Up::Query(query) => self.keeper.query(about, query)?,
             Up::Cast(cast) => self.caster.take(cast)?,
+            Up::Serve(serve) => self.attendant.take(about, serve)?,
             Up::Flow(word) => self.flows.hear(about, word),
             Up::Want(want) => {
                 // Before anything that is said of it.

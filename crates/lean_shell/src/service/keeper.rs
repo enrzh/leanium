@@ -9,11 +9,13 @@ use std::time::{Duration, Instant};
 
 use lean_js::{
     BroadcastGroup, FetchOptions, FetchRequest, FetchResponse, JsConfig, JsLimits, JsMode, LogLevel, ResponseKind, ServiceNote, ServiceReport,
-    ServiceStart, ServiceWorker, WorkerScriptKind, WorkerSource,
+    WorkerScriptKind, WorkerSource,
 };
 use lean_net::{CancelHandle, Client};
 use lean_style::Url;
 
+use super::engine::{Engine, Plan, Starter};
+use super::orders::Beginning;
 use super::shelf::{Scripts, Veil};
 use super::{lock, Hub, Place, Version, IDLE, JITLESS};
 use crate::security::{stream_subresource, Carriage, Destination, PageSecurity, Part, SubresourceRequest, Tainting};
@@ -136,7 +138,7 @@ impl Desk {
 pub(super) struct Running {
     pub version: u32,
     pub place: Place,
-    worker: ServiceWorker,
+    worker: Engine,
     page: PageSecurity,
     net: Weak<Client>,
     scripts: Arc<Scripts>,
@@ -151,6 +153,22 @@ pub(super) struct Running {
     turn: Condvar,
 }
 
+/// The settings of the engine for one.
+pub(super) fn config(jitless: bool) -> JsConfig {
+    JsConfig {
+        mode: if jitless { JsMode::Jitless } else { JsMode::Jit },
+        max_array_buffers: 2 * HEAP,
+        limits: JsLimits { worker_heap: HEAP, ..JsLimits::default() },
+        ..JsConfig::small()
+    }
+}
+
+/// What a note takes in memory for as long as it waits.
+fn weight(note: &ServiceNote) -> usize {
+    let texts = note.texts.iter().map(String::len).sum::<usize>();
+    note.body.as_ref().map_or(0, Vec::len) + texts + note.parcel.as_ref().map_or(0, lean_js::Parcel::bytes)
+}
+
 impl Running {
     #[allow(clippy::too_many_arguments)]
     pub fn start(
@@ -162,26 +180,21 @@ impl Running {
         page: PageSecurity,
         group: Option<BroadcastGroup>,
         net: &Arc<Client>,
+        starter: Option<Starter>,
     ) -> Result<Arc<Running>, String> {
         let script = lock(&scripts.0).get(version.url.as_str()).cloned().ok_or("its script is lost")?;
-        let config = JsConfig {
-            mode: if JITLESS.load(Ordering::Relaxed) { JsMode::Jitless } else { JsMode::Jit },
-            max_array_buffers: 2 * HEAP,
-            limits: JsLimits { worker_heap: HEAP, ..JsLimits::default() },
-            ..JsConfig::small()
-        };
         let source = WorkerSource {
             url: version.url.to_string(),
             mime: script.mime,
             source: script.text,
             allow_eval: page.allows_eval() && page.allows_wasm(),
         };
-        let databases = crate::databases::of(net.profile(), &place.origin, &place.site);
-        let start = ServiceStart { config, module: version.module, source, about, databases, group };
+        let begin = Beginning { jitless: JITLESS.load(Ordering::Relaxed), module: version.module, source, about };
+        let plan = Plan { begin, page: page.clone(), place: place.clone(), group, profile: net.profile().clone() };
         let running = Arc::new(Running {
             version: version.id,
             place: place.clone(),
-            worker: ServiceWorker::start(start)?,
+            worker: Engine::start(plan, starter)?,
             page,
             net: Arc::downgrade(net),
             scripts,
@@ -226,7 +239,7 @@ impl Running {
             event.end.get_or_insert(false);
             event.settled.get_or_insert_with(|| Err("the worker has ended".to_owned()));
         }
-        self.worker.handle().terminate();
+        self.worker.terminate();
         self.turn.notify_all();
     }
 
@@ -251,7 +264,7 @@ impl Running {
     /// the caller waits for an answer and has to call [`leave`](Self::leave).
     pub fn begin(&self, mut note: ServiceNote, read: bool) -> Option<u32> {
         let desk = &mut *lock(&self.desk);
-        let carries = note.body.as_ref().map_or(0, Vec::len) + note.texts.iter().map(String::len).sum::<usize>();
+        let carries = weight(&note);
         let all: usize = desk.events.values().map(|e| e.carries).sum();
         if desk.over || desk.events.len() >= MAX_EVENTS || carries > MAX_CARRIED.saturating_sub(all) {
             return None;
@@ -395,7 +408,7 @@ impl Running {
     }
 
     fn should_end(&self) -> bool {
-        if self.net.strong_count() == 0 || self.worker.handle().busy_for().is_some_and(|t| t > MAX_BUSY) {
+        if self.net.strong_count() == 0 || self.worker.busy_for().is_some_and(|t| t > MAX_BUSY) {
             return true;
         }
         let desk = &mut *lock(&self.desk);
@@ -595,6 +608,10 @@ impl Running {
         let cancel = {
             let desk = &mut *lock(&self.desk);
             if desk.over {
+                return;
+            }
+            // A worker does not use a number twice, but one that was taken over could.
+            if desk.fetches.contains_key(&id) || desk.queue.iter().any(|(request, _)| request.id == id) {
                 return;
             }
             if desk.fetches.len() >= MAX_FETCHES {

@@ -217,6 +217,25 @@ fn relay(mut from: impl Read, mut to: impl Write) {
     }
 }
 
+/// Starts a program that shows pages, and greets it for as long as `wanted` says so.
+pub(super) fn start_program(program: Option<&Path>, instance: u32, wanted: impl Fn() -> bool) -> Result<(Helper, Port, Receiver), String> {
+    let program = match program {
+        Some(program) => program.to_owned(),
+        None => std::env::current_exe().map_err(told)?.with_file_name(PROGRAM),
+    };
+    let (said, errors) = std::io::pipe().map_err(told)?;
+    let none: &[&str] = &[];
+    let (helper, socket) = Helper::start(&program, none, Some(errors.as_fd())).map_err(told)?;
+    // Else the pipe would not end with the process.
+    drop(errors);
+    let thread = std::thread::Builder::new().name("page errors".into()).stack_size(64 << 10);
+    thread.spawn(move || relay(said, std::io::stderr())).map_err(told)?;
+    let (port, mut from) = lean_ipc::connect(socket, GREETING).map_err(told)?;
+    let welcome = Welcome { protocol: PROTOCOL, build: BUILD, role: Role::Page, instance };
+    greet_while(&port, &mut from, &welcome, GREETING, wanted).map_err(told)?;
+    Ok((helper, port, from))
+}
+
 struct Process {
     /// Killed when this is dropped, see `bye` for what comes before.
     helper: Helper,
@@ -260,20 +279,7 @@ impl Process {
         documents: Arc<Documents>,
         common: Common,
     ) -> Result<Process, String> {
-        let program = match program {
-            Some(program) => program.to_owned(),
-            None => std::env::current_exe().map_err(told)?.with_file_name(PROGRAM),
-        };
-        let (said, errors) = std::io::pipe().map_err(told)?;
-        let none: &[&str] = &[];
-        let (helper, socket) = Helper::start(&program, none, Some(errors.as_fd())).map_err(told)?;
-        // Else the pipe would not end with the process.
-        drop(errors);
-        let thread = std::thread::Builder::new().name("page errors".into()).stack_size(64 << 10);
-        thread.spawn(move || relay(said, std::io::stderr())).map_err(told)?;
-        let (port, mut from) = lean_ipc::connect(socket, GREETING).map_err(told)?;
-        let welcome = Welcome { protocol: PROTOCOL, build: BUILD, role: Role::Page, instance };
-        greet_while(&port, &mut from, &welcome, GREETING, || !mailbox.lock().quit).map_err(told)?;
+        let (helper, port, from) = start_program(program, instance, || !mailbox.lock().quit)?;
         let (to, queue) = inlet::pipe(QUEUE, QUEUED);
         let theirs = mailbox.clone();
         let (tells, flows) = (port.clone(), Arc::new(Flows::default()));
@@ -752,7 +758,7 @@ impl Remote<'_> {
             Up::Picture(_) => return Err("a picture that nobody asked for".into()),
             // Answered where they arrive.
             Up::Ask(_) | Up::Want(_) | Up::Saved(_) | Up::Meta(..) => {}
-            Up::Socket(_) | Up::Decoder(_) | Up::Decode(_) | Up::Speaker(_) | Up::Keep(_) | Up::Query(_) | Up::Cast(_) | Up::Flow(_) => {}
+            Up::Socket(_) | Up::Decoder(_) | Up::Decode(_) | Up::Speaker(_) | Up::Keep(_) | Up::Query(_) | Up::Cast(_) | Up::Serve(_) | Up::Flow(_) | Up::Work(_) => {}
             Up::Favor(favor) => {
                 if matches!(favor, Favor::Save { .. }) {
                     // The page has made these before, so the press is for one of them.

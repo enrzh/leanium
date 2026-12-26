@@ -486,6 +486,16 @@ fn what_documents_keep() {
     there_and_back(Up::Cast(Cast::Leave(u64::MAX)));
     there_and_back(Up::Cast(Cast::Say { channel: 1, bytes: vec![0; cast::MAX_PIECE], last: false }));
     there_and_back(Down::Cast(Heard { bytes: vec![1], last: true }));
+    use lean_ipc::serve::{self, Piece, Serve};
+    let piece = |length: usize| Piece { bytes: vec![7; length], last: length < serve::MAX_PIECE };
+    for serve in [Serve::Listen(1), Serve::Controller(2), Serve::Gone(3), Serve::Say(4, piece(serve::MAX_PIECE))] {
+        there_and_back(Up::Serve(serve));
+    }
+    there_and_back(Up::Work(piece(9)));
+    there_and_back(Down::Work(piece(serve::MAX_PIECE)));
+    there_and_back(Down::Serve(piece(0)));
+    assert!(is_refused(&Up::Work(piece(serve::MAX_PIECE + 1))));
+    assert!(is_refused(&Up::Serve(Serve::Say(1, piece(serve::MAX_PIECE + 1)))));
 
     let change = Change { ear: 9, area: 1, url: "\"x\"".into(), key: Some("\"k\"".into()), value: None };
     assert_eq!(Change::unpack(&change.pack()), Ok(change.clone()));

@@ -5,6 +5,9 @@
 //! It shows pictures of rows of the page, and goes on running its scripts and
 //! timers. A thread reads from the browser, so that the page can wait for both.
 //! There is no network and no profile. See `lean_ipc::still`.
+//!
+//! Or it is the process of a service worker, if the first message is for one, see
+//! `lean_ipc::serve`. Then it shows nothing.
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, VecDeque};
@@ -19,6 +22,7 @@ use lean_ipc::control::{self, Control, FromBrowser, FromHelper, Role, Sent};
 use lean_ipc::far_frame::{Place, Word};
 use lean_ipc::favor::{Favor, Marks, Saved, MAX_SAVED};
 use lean_ipc::scene::{Head, News, Pixels, MAX_PIECE};
+use lean_ipc::serve::Piece;
 use lean_ipc::still::{Down, Laid, Open, Up, Window, BUILD, MAX_HEIGHT, MAX_WIDTH, PADS};
 use lean_ipc::want::{Got, Want};
 use lean_ipc::{Port, Receiver, SendError};
@@ -280,6 +284,7 @@ fn serve() -> Result<(), String> {
         Ok(Heard::Browser(_, Down::Open(open))) => open,
         // It is for frames of pages in other processes.
         Ok(Heard::Browser(about, first @ Down::Far(_))) => return show_far((about, first), &port, (&messages, bell), dialogs, requests),
+        Ok(Heard::Browser(_, Down::Work(piece))) => return work(piece, &port, &messages),
         Ok(Heard::Leave | Heard::End) => return Ok(()),
         Ok(_) => return Err("no document to begin with".into()),
         Err(_) => return Ok(()),
@@ -335,6 +340,19 @@ fn connect(judge: &Judge, port: &Port, requests: Arc<Requests>) {
     });
     let line = port.clone();
     far::connect(move |about, message| send(&line, about, message).is_ok());
+}
+
+/// Runs a service worker until the browser ends this process. The worker asks for nothing
+/// here: its requests are reports.
+fn work(first: Piece, port: &Port, messages: &Messages) -> Result<(), String> {
+    let line = port.clone();
+    far::connect(move |about, message| send(&line, about, message).is_ok());
+    let says = port.clone();
+    let next = || match messages.recv() {
+        Ok(Heard::Browser(_, Down::Work(piece))) => Some(piece),
+        _ => None,
+    };
+    lean_shell::work_as_service_worker(first, next, move |piece| send(&says, 0, Up::Work(piece)).is_ok())
 }
 
 /// Shows frames of pages in other processes until the browser ends this one. They
@@ -534,7 +552,7 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
             }
             // About a frame that is gone.
             Some((_, Down::Far(_))) => {}
-            Some((_, Down::Socket(_) | Down::Decoder(_) | Down::Decoded(_) | Down::Speaker(_) | Down::Kept(_) | Down::Note(_) | Down::Cast(_) | Down::Done | Down::Bye)) => {}
+            Some((_, Down::Socket(_) | Down::Decoder(_) | Down::Decoded(_) | Down::Speaker(_) | Down::Kept(_) | Down::Note(_) | Down::Cast(_) | Down::Serve(_) | Down::Work(_) | Down::Done | Down::Bye)) => {}
             None => {}
         }
         page.run(Instant::now());

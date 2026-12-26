@@ -54,6 +54,7 @@ pub mod pad;
 pub mod rest;
 pub mod scene;
 pub mod secret;
+pub mod serve;
 pub mod socket;
 pub mod still;
 pub mod store;

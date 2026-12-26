@@ -567,13 +567,20 @@ pub(crate) fn limited_allocator(budget: Arc<BufferBudget>) -> v8::UniqueRef<v8::
 }
 
 /// The memory of an array buffer on its way to another isolate.
-pub(crate) struct MovedStore(v8::SharedRef<v8::BackingStore>);
+pub(crate) struct MovedStore(Store);
+
+enum Store {
+    Shared(v8::SharedRef<v8::BackingStore>),
+    /// From another process. It becomes a store where it arrives, as a process that only
+    /// passes it on may have no V8.
+    Plain(Vec<u8>),
+}
 
 // SAFETY: it is only made by `take`, which cuts the array buffer off, so that
 // nothing on the old thread can reach the bytes and this is the only way to
 // them. The count of references is atomic, and the allocator that frees the
 // memory, `BufferBudget`, may be used on any thread and is kept alive by the
-// store.
+// store. Plain bytes may go anywhere.
 unsafe impl Send for MovedStore {}
 
 impl MovedStore {
@@ -583,14 +590,29 @@ impl MovedStore {
         let store = buffer.get_backing_store();
         // It only fails with a key, and ours have none.
         if buffer.detach(None) == Some(true) && buffer.was_detached() {
-            return MovedStore(store);
+            return MovedStore(Store::Shared(store));
         }
         let nothing = v8::ArrayBuffer::new_backing_store_from_vec(Vec::new());
-        MovedStore(nothing.make_shared())
+        MovedStore(Store::Shared(nothing.make_shared()))
+    }
+
+    /// One with these bytes.
+    pub fn of(bytes: Vec<u8>) -> MovedStore {
+        MovedStore(Store::Plain(bytes))
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        match self.0 {
+            Store::Shared(store) => store.iter().map(std::cell::Cell::get).collect(),
+            Store::Plain(bytes) => bytes,
+        }
     }
 
     pub fn into_inner(self) -> v8::SharedRef<v8::BackingStore> {
-        self.0
+        match self.0 {
+            Store::Shared(store) => store,
+            Store::Plain(bytes) => v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared(),
+        }
     }
 }
 

@@ -1,0 +1,390 @@
+//! What the browser and a service worker in a process of its own tell each other, as
+//! bytes: orders to the worker, and what that reports. See [`engine`](super::engine).
+//!
+//! The browser reads reports as if somebody had taken the process over: numbers name
+//! nothing but what the worker has asked for itself, and all lengths have a limit.
+
+use lean_ipc::serve::MAX_NOTE;
+use lean_ipc::wire::{Fault, Reader, Writer};
+use lean_js::{
+    FetchCache, FetchCredentials, FetchMode, FetchOptions, FetchRedirect, FetchRequest, FetchResponse, JsError, JsErrorKind, LogLevel,
+    ParcelRoom, ResponseInfo, ResponseKind, ServiceNote, ServiceReport, WorkerScriptKind, WorkerSource,
+};
+
+use crate::far::notes::{bytes, is_brief, read_note, text, write_note};
+
+/// Longest address, and longest text of a request.
+const MAX_URL: usize = 2 << 20;
+const MAX_TEXT: usize = 64 << 10;
+/// Headers of a request or an answer.
+const MAX_HEADERS: usize = 4096;
+/// Longest text for a developer.
+const MAX_SAID: usize = 16 << 10;
+/// Most texts that say what a registration is.
+const MAX_ABOUT: usize = 64;
+
+const LEVELS: [LogLevel; 5] = [LogLevel::Debug, LogLevel::Log, LogLevel::Info, LogLevel::Warn, LogLevel::Error];
+const ERRORS: [JsErrorKind; 5] =
+    [JsErrorKind::Compile, JsErrorKind::Exception, JsErrorKind::Terminated, JsErrorKind::OutOfMemory, JsErrorKind::Config];
+const SCRIPTS: [WorkerScriptKind; 5] =
+    [WorkerScriptKind::Classic, WorkerScriptKind::Module, WorkerScriptKind::Import, WorkerScriptKind::ModuleImport, WorkerScriptKind::JsonImport];
+const KINDS: [ResponseKind; 4] = [ResponseKind::Basic, ResponseKind::Cors, ResponseKind::Opaque, ResponseKind::OpaqueRedirect];
+const MODES: [FetchMode; 3] = [FetchMode::Cors, FetchMode::NoCors, FetchMode::SameOrigin];
+const CREDENTIALS: [FetchCredentials; 3] = [FetchCredentials::SameOrigin, FetchCredentials::Omit, FetchCredentials::Include];
+const REDIRECTS: [FetchRedirect; 3] = [FetchRedirect::Follow, FetchRedirect::Error, FetchRedirect::Manual];
+const CACHES: [FetchCache; 6] =
+    [FetchCache::Default, FetchCache::NoStore, FetchCache::Reload, FetchCache::NoCache, FetchCache::ForceCache, FetchCache::OnlyIfCached];
+
+/// What a worker is made of.
+pub(super) struct Beginning {
+    pub jitless: bool,
+    pub module: bool,
+    pub source: WorkerSource,
+    pub about: Vec<String>,
+}
+
+/// What the browser tells it.
+pub(super) enum Order {
+    /// The first one.
+    Begin(Beginning),
+    Note(ServiceNote),
+    Script(WorkerScriptKind, String, Result<WorkerSource, String>),
+    Fetched(u32, Result<FetchResponse, String>, Option<ResponseInfo>, bool),
+    Data(u32, Vec<u8>),
+    End(u32, Result<(), String>),
+}
+
+/// What it reports.
+pub(super) enum Report {
+    Service(ServiceReport),
+    /// So many bytes of a body have been read by script, in all.
+    Taken(u32, u64),
+    /// Script has been running for so many milliseconds; 0 if it rests. This comes often.
+    Busy(u32),
+}
+
+/// The place in a list. All values are in there.
+fn code<T: PartialEq>(all: &[T], value: &T) -> u8 {
+    all.iter().position(|v| v == value).unwrap_or(0) as u8
+}
+
+fn of<T: Copy>(all: &[T], from: &mut Reader<'_>) -> Result<T, Fault> {
+    all.get(usize::from(from.u8()?)).copied().ok_or(Fault::Value("kind of something about service workers"))
+}
+
+/// A text for a developer, or a reason, no longer than it may be.
+fn say(to: &mut Writer, text: &str) {
+    to.text(&text[..text.floor_char_boundary(MAX_SAID)]);
+}
+
+fn said(from: &mut Reader<'_>) -> Result<String, Fault> {
+    text(from, MAX_SAID)
+}
+
+fn write_result<T>(to: &mut Writer, result: Result<T, String>, write: impl FnOnce(&mut Writer, T)) {
+    to.bool(result.is_ok());
+    match result {
+        Ok(value) => write(to, value),
+        Err(why) => say(to, &why),
+    }
+}
+
+fn read_result<T>(from: &mut Reader<'_>, read: impl FnOnce(&mut Reader<'_>) -> Result<T, Fault>) -> Result<Result<T, String>, Fault> {
+    Ok(if from.bool()? { Ok(read(from)?) } else { Err(said(from)?) })
+}
+
+fn write_source(to: &mut Writer, source: &WorkerSource) {
+    to.text(&source.url);
+    to.text(&source.mime);
+    to.text(&source.source);
+    to.bool(source.allow_eval);
+}
+
+fn read_source(from: &mut Reader<'_>) -> Result<WorkerSource, Fault> {
+    Ok(WorkerSource { url: text(from, MAX_URL)?, mime: text(from, MAX_URL)?, source: text(from, MAX_NOTE)?, allow_eval: from.bool()? })
+}
+
+fn write_headers(to: &mut Writer, headers: &[(String, String)]) {
+    to.list(headers, |to, (name, value)| {
+        to.text(name);
+        to.text(value);
+    });
+}
+
+fn read_headers(from: &mut Reader<'_>, most: usize) -> Result<Vec<(String, String)>, Fault> {
+    from.list(MAX_HEADERS, "headers", |from| Ok((text(from, most)?, text(from, most)?)))
+}
+
+impl Order {
+    /// `None` if it is longer than an order may be.
+    pub fn pack(self) -> Option<Vec<u8>> {
+        let to = &mut Writer::default();
+        match self {
+            Order::Begin(b) => {
+                to.u8(0);
+                to.bool(b.jitless);
+                to.bool(b.module);
+                write_source(to, &b.source);
+                to.list(&b.about, |to, t| to.text(t));
+            }
+            Order::Note(note) => {
+                to.u8(1);
+                write_note(to, note);
+            }
+            Order::Script(kind, url, result) => {
+                to.u8(2);
+                to.u8(code(&SCRIPTS, &kind));
+                to.text(&url);
+                write_result(to, result, |to, source| write_source(to, &source));
+            }
+            Order::Fetched(id, result, info, streamed) => {
+                to.u8(3);
+                to.u32(id);
+                write_result(to, result, |to, r| {
+                    to.u16(r.status);
+                    to.text(&r.url);
+                    write_headers(to, &r.headers);
+                    to.bytes(&r.body);
+                });
+                to.option(info, |to, info| {
+                    to.u8(code(&KINDS, &info.kind));
+                    to.bool(info.redirected);
+                });
+                to.bool(streamed);
+            }
+            Order::Data(id, bytes) => {
+                to.u8(4);
+                to.u32(id);
+                to.bytes(&bytes);
+            }
+            Order::End(id, result) => {
+                to.u8(5);
+                to.u32(id);
+                write_result(to, result, |_, ()| {});
+            }
+        }
+        Some(std::mem::take(to).finish()).filter(|bytes| bytes.len() <= MAX_NOTE)
+    }
+
+    /// `None` for a message that there is no room for.
+    pub fn unpack(all: &[u8], room: &ParcelRoom) -> Result<Option<Order>, Fault> {
+        whole(all, |from| Order::read(from, room))
+    }
+
+    fn read(from: &mut Reader<'_>, room: &ParcelRoom) -> Result<Option<Order>, Fault> {
+        Ok(Some(match from.u8()? {
+            0 => Order::Begin(Beginning {
+                jitless: from.bool()?,
+                module: from.bool()?,
+                source: read_source(from)?,
+                about: from.list(MAX_ABOUT, "texts", |from| text(from, MAX_URL))?,
+            }),
+            1 => match read_note(from, room)? {
+                Some(note) => Order::Note(note),
+                None => return Ok(None),
+            },
+            2 => Order::Script(of(&SCRIPTS, from)?, text(from, MAX_URL)?, read_result(from, read_source)?),
+            3 => {
+                let id = from.u32()?;
+                let result = read_result(from, |from| {
+                    Ok(FetchResponse { status: from.u16()?, url: text(from, MAX_URL)?, headers: read_headers(from, MAX_URL)?, body: bytes(from)? })
+                })?;
+                let info = from.option(|from| Ok(ResponseInfo { kind: of(&KINDS, from)?, redirected: from.bool()? }))?;
+                Order::Fetched(id, result, info, from.bool()?)
+            }
+            4 => Order::Data(from.u32()?, bytes(from)?),
+            5 => Order::End(from.u32()?, read_result(from, |_| Ok(()))?),
+            _ => return Err(Fault::Value("order")),
+        }))
+    }
+}
+
+/// Reads all of it.
+fn whole<T>(bytes: &[u8], read: impl FnOnce(&mut Reader<'_>) -> Result<T, Fault>) -> Result<T, Fault> {
+    let mut from = Reader::new(bytes);
+    let value = read(&mut from)?;
+    from.finish()?;
+    Ok(value)
+}
+
+impl Report {
+    /// `None` if it is longer than a report may be.
+    pub fn pack(self) -> Option<Vec<u8>> {
+        let to = &mut Writer::default();
+        match self {
+            Report::Service(ServiceReport::Log(level, text)) => {
+                to.u8(0);
+                to.u8(code(&LEVELS, &level));
+                say(to, &text);
+            }
+            Report::Service(ServiceReport::Error(e)) => {
+                to.u8(1);
+                to.u8(code(&ERRORS, &e.kind));
+                [&e.message, &e.url, &e.stack].into_iter().for_each(|t| say(to, t));
+                to.u32(e.line);
+                to.u32(e.column);
+            }
+            Report::Service(ServiceReport::Fetch(what)) => {
+                let (request, options) = *what;
+                to.u8(2);
+                to.u32(request.id);
+                to.text(&request.url);
+                to.text(&request.method);
+                write_headers(to, &request.headers);
+                to.option(request.body.as_deref(), Writer::text);
+                to.u8(code(&MODES, &options.mode));
+                to.u8(code(&CREDENTIALS, &options.credentials));
+                to.u8(code(&REDIRECTS, &options.redirect));
+                to.u8(code(&CACHES, &options.cache));
+                to.text(&options.integrity);
+                to.option(options.referrer.as_deref(), Writer::text);
+                to.text(&options.referrer_policy);
+                to.bool(options.keepalive);
+                to.option(options.body.as_deref(), Writer::bytes);
+            }
+            Report::Service(ServiceReport::Abort(id)) => {
+                to.u8(3);
+                to.u32(id);
+            }
+            Report::Service(ServiceReport::Need { kind, url }) => {
+                to.u8(4);
+                to.u8(code(&SCRIPTS, &kind));
+                to.text(&url);
+            }
+            Report::Service(ServiceReport::Note(note)) => {
+                to.u8(5);
+                write_note(to, note);
+            }
+            Report::Service(ServiceReport::Ended) => to.u8(6),
+            Report::Taken(id, bytes) => {
+                to.u8(7);
+                to.u32(id);
+                to.u64(bytes);
+            }
+            Report::Busy(time) => {
+                to.u8(8);
+                to.u32(time);
+            }
+        }
+        Some(std::mem::take(to).finish()).filter(|bytes| bytes.len() <= MAX_NOTE)
+    }
+
+    /// `None` for a message that there is no room for.
+    pub fn unpack(all: &[u8], room: &ParcelRoom) -> Result<Option<Report>, Fault> {
+        whole(all, |from| Report::read(from, room))
+    }
+
+    fn read(from: &mut Reader<'_>, room: &ParcelRoom) -> Result<Option<Report>, Fault> {
+        Ok(Some(Report::Service(match from.u8()? {
+            0 => ServiceReport::Log(of(&LEVELS, from)?, said(from)?),
+            1 => {
+                let kind = of(&ERRORS, from)?;
+                let (message, url, stack) = (said(from)?, said(from)?, said(from)?);
+                ServiceReport::Error(JsError { kind, message, url, stack, line: from.u32()?, column: from.u32()? })
+            }
+            2 => {
+                let request = FetchRequest {
+                    id: from.u32()?,
+                    url: text(from, MAX_URL)?,
+                    method: text(from, MAX_TEXT)?,
+                    headers: read_headers(from, MAX_TEXT)?,
+                    body: from.option(|from| text(from, MAX_NOTE))?,
+                    worker: None,
+                };
+                let options = FetchOptions {
+                    mode: of(&MODES, from)?,
+                    credentials: of(&CREDENTIALS, from)?,
+                    redirect: of(&REDIRECTS, from)?,
+                    cache: of(&CACHES, from)?,
+                    integrity: text(from, MAX_TEXT)?,
+                    referrer: from.option(|from| text(from, MAX_URL))?,
+                    referrer_policy: text(from, MAX_TEXT)?,
+                    keepalive: from.bool()?,
+                    body: from.option(bytes)?,
+                };
+                if request.headers.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() > MAX_URL {
+                    return Err(Fault::Long("headers"));
+                }
+                ServiceReport::Fetch(Box::new((request, options)))
+            }
+            3 => ServiceReport::Abort(from.u32()?),
+            4 => ServiceReport::Need { kind: of(&SCRIPTS, from)?, url: text(from, MAX_URL)? },
+            5 => match read_note(from, room)? {
+                Some(note) if is_brief(&note) => ServiceReport::Note(note),
+                Some(_) => return Err(Fault::Long("note")),
+                None => return Ok(None),
+            },
+            6 => ServiceReport::Ended,
+            7 => return Ok(Some(Report::Taken(from.u32()?, from.u64()?))),
+            8 => return Ok(Some(Report::Busy(from.u32()?))),
+            _ => return Err(Fault::Value("report")),
+        })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn there(report: ServiceReport) -> String {
+        let said = format!("{report:?}");
+        let bytes = Report::Service(report).pack().unwrap();
+        let room = ParcelRoom::default();
+        // Cut off or with more behind it, it is no report.
+        assert!(Report::unpack(&bytes[..bytes.len() - 1], &room).is_err());
+        assert!(Report::unpack(&[bytes.as_slice(), &[1]].concat(), &room).is_err());
+        let Some(Report::Service(back)) = Report::unpack(&bytes, &room).unwrap() else { panic!("something else") };
+        assert_eq!(format!("{back:?}"), said);
+        said
+    }
+
+    #[test]
+    fn reports_come_as_they_were() {
+        there(ServiceReport::Log(LogLevel::Warn, "x".into()));
+        there(ServiceReport::Abort(9));
+        there(ServiceReport::Need { kind: WorkerScriptKind::ModuleImport, url: "https://a.test/m.js".into() });
+        there(ServiceReport::Error(JsError { kind: JsErrorKind::Exception, message: "m".into(), url: "u".into(), line: 1, column: 2, stack: "s".into() }));
+        there(ServiceReport::Note(ServiceNote { body: Some(vec![1, 2]), ..ServiceNote::new("chunk", 4, vec!["t".into()]) }));
+        let request = FetchRequest {
+            id: 3,
+            url: "https://a.test/".into(),
+            method: "PUT".into(),
+            headers: vec![("a".into(), "b".into())],
+            body: Some("text".into()),
+            worker: None,
+        };
+        let options = FetchOptions {
+            mode: FetchMode::SameOrigin,
+            credentials: FetchCredentials::Include,
+            redirect: FetchRedirect::Manual,
+            cache: FetchCache::OnlyIfCached,
+            integrity: "i".into(),
+            referrer: Some(String::new()),
+            referrer_policy: "origin".into(),
+            keepalive: true,
+            body: Some(vec![255]),
+        };
+        there(ServiceReport::Fetch(Box::new((request, options))));
+        assert!(Report::unpack(&[99], &ParcelRoom::default()).is_err());
+        assert!(Report::unpack(&[], &ParcelRoom::default()).is_err());
+    }
+
+    #[test]
+    fn orders_come_as_they_were() {
+        let room = ParcelRoom::default();
+        let back = |order: Order| Order::unpack(&order.pack().unwrap(), &room).unwrap().unwrap();
+        let source = WorkerSource { url: "https://a.test/sw.js".into(), mime: "text/javascript".into(), source: "0".into(), allow_eval: true };
+        let begin = Beginning { jitless: true, module: false, source: source.clone(), about: vec!["1".into()] };
+        let Order::Begin(b) = back(Order::Begin(begin)) else { panic!("something else") };
+        assert_eq!((b.jitless, b.module, b.source, b.about.len()), (true, false, source.clone(), 1));
+        let Order::Script(kind, _, Ok(found)) = back(Order::Script(WorkerScriptKind::Import, "u".into(), Ok(source.clone()))) else { panic!("something else") };
+        assert_eq!((kind, found), (WorkerScriptKind::Import, source));
+        let answer = FetchResponse { status: 200, url: "u".into(), headers: vec![("k".into(), "v".into())], body: vec![1] };
+        let info = Some(ResponseInfo { kind: ResponseKind::Cors, redirected: true });
+        let Order::Fetched(5, Ok(found), i, true) = back(Order::Fetched(5, Ok(answer.clone()), info, true)) else { panic!("something else") };
+        assert_eq!((found, i), (answer, info));
+        assert!(matches!(back(Order::Data(6, vec![1, 2])), Order::Data(6, b) if b == [1, 2]));
+        assert!(matches!(back(Order::End(6, Err("no".into()))), Order::End(6, Err(why)) if why == "no"));
+        assert!(matches!(back(Order::End(6, Ok(()))), Order::End(6, Ok(()))));
+    }
+}

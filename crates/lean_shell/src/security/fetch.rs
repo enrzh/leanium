@@ -381,17 +381,18 @@ fn run(
     timeout: Duration,
     max_bytes: usize,
     sink: Option<(&Carriage, &mut dyn FnMut(Part) -> bool)>,
-    // What script has asked for, if another process has read it from there.
-    told: Option<FetchOptions>,
+    // What script has asked for, if another process has read it from there, and whether a
+    // service worker may answer it.
+    told: Option<(FetchOptions, bool)>,
 ) -> Result<SubresourceResponse, Failure> {
     let (how, mut sink) = sink.unzip();
     let deadline = Instant::now() + timeout;
     let own = &page.origin;
     let mut request = request.clone();
     // A service worker is not asked for what is for service workers.
-    let ours = told.is_none();
+    let ours = told.as_ref().is_none_or(|(_, ours)| *ours);
     let (id, options) = match told {
-        Some(options) => (None, Some(options)),
+        Some((options, _)) => (None, Some(options)),
         None => page.complete_request(&mut request).unzip(),
     };
     let options: FetchOptions = options.unwrap_or_default();

@@ -29,6 +29,7 @@ use crate::media;
 use crate::pad::{self, Pad};
 use crate::rest;
 use crate::scene::News;
+use crate::serve::{Piece, Serve};
 use crate::socket::{SocketAct, SocketNews};
 use crate::store::{Keep, Kept, Note, Query};
 use crate::want::{Flow, Got, Meta, Want, MAX_GOT, MAX_META, MAX_PIECE, MAX_REASON, MAX_WANT};
@@ -98,6 +99,9 @@ const NOTE: u16 = FIRST_OWN + 62;
 const BYE: u16 = FIRST_OWN + 63;
 // See `cast`, both ways.
 const CAST: u16 = FIRST_OWN + 67;
+// Of service workers, both ways.
+const SERVE: u16 = FIRST_OWN + 68;
+const WORK: u16 = FIRST_OWN + 69;
 
 // What the browser does for a page aside from showing it, both ways the same:
 // 64 to 95, and from 96 the numbers of `media` as they are.
@@ -226,6 +230,12 @@ pub enum Down {
     Note(Note),
     /// For a `BroadcastChannel`, whose number is in `about`, see [`crate::cast`].
     Cast(Heard),
+    /// For the document whose number is in `about`, from its service workers, see
+    /// [`crate::serve`].
+    Serve(Piece),
+    /// For the service worker that runs in this process. The first one makes it the
+    /// process of a worker.
+    Work(Piece),
     /// The page is over, for whatever reason. Its scripts hear of it (`pagehide`), what it
     /// has still to say comes, and then the process ends. The browser does not wait long.
     Bye,
@@ -258,6 +268,8 @@ impl Message for Down {
             Down::Kept(_) => KEPT,
             Down::Note(_) => NOTE,
             Down::Cast(_) => CAST,
+            Down::Serve(_) => SERVE,
+            Down::Work(_) => WORK,
             Down::Bye => BYE,
         }
     }
@@ -306,6 +318,7 @@ impl Message for Down {
             Down::Kept(kept) => kept.write(to),
             Down::Note(note) => note.write(to),
             Down::Cast(heard) => heard.write(to),
+            Down::Serve(piece) | Down::Work(piece) => piece.write(to),
         }
     }
 
@@ -336,6 +349,7 @@ impl Message for Down {
             NOTE => Some(Rule::urgent(Note::MAX)),
             BYE => Some(Rule::urgent(0)),
             CAST => Some(Rule::bulk(Heard::MAX)),
+            SERVE | WORK => Some(Rule::bulk(Piece::MAX)),
             _ if MEDIA.contains(&kind) => media::News::rule(kind),
             _ => None,
         }
@@ -383,6 +397,8 @@ impl Message for Down {
             NOTE => Note::read(from).map(Down::Note),
             BYE => Ok(Down::Bye),
             CAST => Heard::read(from).map(Down::Cast),
+            SERVE => Piece::read(from).map(Down::Serve),
+            WORK => Piece::read(from).map(Down::Work),
             _ if MEDIA.contains(&kind) => media::News::read(kind, from).map(Down::Decoded),
             _ => Err(Fault::Kind(kind)),
         }
@@ -459,6 +475,11 @@ pub enum Up {
     Query(Query),
     /// Of the `BroadcastChannel`s of documents, see [`crate::cast`].
     Cast(Cast),
+    /// Of the service workers of a document, see [`crate::serve`]; `about` is a number of
+    /// the page process if there is an answer.
+    Serve(Serve),
+    /// From the service worker that runs in this process.
+    Work(Piece),
 }
 
 impl Message for Up {
@@ -485,6 +506,8 @@ impl Message for Up {
             Up::Keep(_) => KEEP,
             Up::Query(_) => QUERY,
             Up::Cast(_) => CAST,
+            Up::Serve(_) => SERVE,
+            Up::Work(_) => WORK,
         }
     }
 
@@ -524,6 +547,8 @@ impl Message for Up {
             Up::Keep(keep) => keep.write(to),
             Up::Query(query) => query.write(to),
             Up::Cast(cast) => cast.write(to),
+            Up::Serve(serve) => serve.write(to),
+            Up::Work(piece) => piece.write(to),
             Up::Picture(news) => news.write(to),
         }
     }
@@ -552,6 +577,8 @@ impl Message for Up {
             KEEP => Some(Rule::urgent(Keep::MAX)),
             QUERY => Some(Rule::bulk(Query::MAX)),
             CAST => Some(Rule::bulk(Cast::MAX)),
+            SERVE => Some(Rule::bulk(Serve::MAX)),
+            WORK => Some(Rule::bulk(Piece::MAX)),
             _ if MEDIA.contains(&kind) => media::Order::rule(kind),
             // Not a change: there are no looks here.
             65..=67 => News::rule(kind),
@@ -590,6 +617,8 @@ impl Message for Up {
             KEEP => Keep::read(from).map(Up::Keep),
             QUERY => Query::read(from).map(Up::Query),
             CAST => Cast::read(from).map(Up::Cast),
+            SERVE => Serve::read(from).map(Up::Serve),
+            WORK => Piece::read(from).map(Up::Work),
             _ if MEDIA.contains(&kind) => media::Order::read(kind, from).map(Up::Decode),
             65..=67 => News::read(kind, from).map(Up::Picture),
             _ => Err(Fault::Kind(kind)),

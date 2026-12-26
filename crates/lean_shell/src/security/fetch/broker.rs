@@ -99,7 +99,7 @@ impl Judge {
         let destination = request.destination;
         // The page hears of refusals in its own process, not here.
         let page = self.security.silent();
-        let done = run(&self.client, &page, &request, timeout, max, None, Some(options))
+        let done = run(&self.client, &page, &request, timeout, max, None, Some((options, true)))
             .map_err(|failure| failure.tell(&page, &request))?;
 
         let hidden = done.tainting == Tainting::Opaque;
@@ -142,7 +142,7 @@ impl Judge {
             Part::Data(_) if hidden => true,
             Part::Data(bytes) => sink(StreamPart::Data(bytes)),
         };
-        run(&self.client, &page, &request, timeout, max, Some((&how, parts)), Some(options))
+        run(&self.client, &page, &request, timeout, max, Some((&how, parts)), Some((options, true)))
             .map(drop)
             .map_err(|failure| failure.tell(&page, &request))
     }

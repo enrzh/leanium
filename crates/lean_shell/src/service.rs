@@ -11,9 +11,13 @@
 //! The rules:
 //!
 //! * Only documents of a trustworthy origin, in trustworthy ones, have any; none
-//!   in a sandbox without `allow-same-origin`, and none in the process of a page
-//!   ([`offer_service_workers`]), as the browser would have to judge what comes from
-//!   there. For all others `navigator.serviceWorker` does not exist.
+//!   in a sandbox without `allow-same-origin`. For all others
+//!   `navigator.serviceWorker` does not exist.
+//! * All of this is in the browser. A page in a process of its own says what it wants
+//!   for a document by its number (`far::Attendant`); the origin, the partition and the
+//!   scope are looked up here. The script of a worker runs in a process like that of a
+//!   page then ([`service_workers_apart`], `engine`), and nothing that it reports is
+//!   believed: it can do what script of its site could, and no more.
 //! * A worker hears of the requests of documents of its own partition only. What
 //!   it answers passes the checks for the document again: policies, types and
 //!   integrity. What nobody may read stays here ([`Veil`]): script has a name for it.
@@ -22,9 +26,11 @@
 //! * A worker without work ends after [`IDLE`], and there are never more than
 //!   [`MAX_ALIVE`].
 
+mod engine;
 mod errands;
 mod jobs;
 mod keeper;
+mod orders;
 mod serve;
 mod shelf;
 
@@ -39,9 +45,11 @@ use lean_style::Url;
 
 use crate::script_host::Bell;
 use crate::security::{is_in_page_process, is_trustworthy, Framing, Origin, PageSecurity};
+use engine::Starter;
 use keeper::Running;
 use shelf::{Scripts, Shelf};
 
+pub use engine::{work as work_as_service_worker, Reports, Starter as ServiceStarter, Workshop};
 pub(crate) use serve::{ask, ask_document, Asked, Reply};
 
 /// Workers that run at a time, in a profile.
@@ -52,16 +60,16 @@ const IDLE: Duration = Duration::from_secs(20);
 const MAX_REGISTRATIONS: usize = 32;
 /// Jobs of a partition that wait for each other.
 const MAX_JOBS: usize = 32;
-/// Notes that wait for a document.
+/// Notes that wait for a document, and the bytes of messages among them.
 const MAX_NOTES: usize = 2000;
+const MAX_POSTED: usize = 64 << 20;
 
-static OFFERED: AtomicBool = AtomicBool::new(true);
 static JITLESS: AtomicBool = AtomicBool::new(false);
 
-/// Whether pages have service workers. A browser that gives pages a process of
-/// their own switches them off.
-pub fn offer_service_workers(on: bool) {
-    OFFERED.store(on, Ordering::Relaxed);
+/// For a browser that gives pages processes of their own: so do its service workers get
+/// one each, by `starter`. To be called before the first page is opened.
+pub fn service_workers_apart(client: &Arc<Client>, starter: Starter) {
+    lock(&hub(client).state).starter = Some(starter);
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -135,16 +143,19 @@ impl Registration {
 
 /// Notes on the way to a document.
 #[derive(Default)]
-struct Post {
+pub(crate) struct Post {
     notes: Mutex<VecDeque<ServiceNote>>,
     bell: Mutex<Option<Bell>>,
 }
 
 impl Post {
-    fn send(&self, note: ServiceNote) {
+    pub(crate) fn send(&self, note: ServiceNote) {
         {
             let mut notes = lock(&self.notes);
-            if notes.len() >= MAX_NOTES {
+            let weight = |n: &ServiceNote| n.parcel.as_ref().map_or(0, Parcel::bytes);
+            // One long message always has room.
+            let is_full = note.parcel.is_some() && !notes.is_empty() && notes.iter().map(weight).sum::<usize>() + weight(&note) > MAX_POSTED;
+            if notes.len() >= MAX_NOTES || is_full {
                 return;
             }
             notes.push_back(note);
@@ -157,6 +168,19 @@ impl Post {
 
     fn tell(&self, what: &str, id: u32, texts: Vec<String>) {
         self.send(ServiceNote::new(what, id, texts));
+    }
+
+    /// Who hears when there is something.
+    pub(crate) fn listen(&self, bell: Bell) {
+        *lock(&self.bell) = Some(bell);
+    }
+
+    pub(crate) fn has_news(&self) -> bool {
+        !lock(&self.notes).is_empty()
+    }
+
+    pub(crate) fn news(&self) -> VecDeque<ServiceNote> {
+        std::mem::take(&mut *lock(&self.notes))
     }
 }
 
@@ -191,6 +215,8 @@ struct State {
     running: Vec<Arc<Running>>,
     errands: errands::Errands,
     net: Weak<Client>,
+    /// Who starts a process for a worker, if they run in some.
+    starter: Option<Starter>,
 }
 
 /// All service workers of a profile.
@@ -222,9 +248,7 @@ fn fresh_id() -> u32 {
 
 /// Whether a document may have service workers, given what is around it.
 fn is_eligible(url: &Url, framing: Option<&Framing>) -> bool {
-    OFFERED.load(Ordering::Relaxed)
-        && !is_in_page_process()
-        && matches!(url.scheme(), "http" | "https")
+    matches!(url.scheme(), "http" | "https")
         && is_trustworthy(url)
         && framing.is_none_or(|f| f.hosts().all(is_trustworthy))
 }
@@ -380,7 +404,7 @@ impl State {
         };
         found.seen = Arc::downgrade(&scripts);
         let page = PageSecurity::of_service(&found.url, &found.headers, found.space, part.framing.clone());
-        let running = Running::start(hub, place, found, new.is_some(), (scripts, about), page, part.group.clone(), &net)?;
+        let running = Running::start(hub, place, found, new.is_some(), (scripts, about), page, part.group.clone(), &net, self.starter.clone())?;
         self.running.push(running.clone());
         Ok(running)
     }
@@ -417,19 +441,31 @@ impl Drop for Guest {
     }
 }
 
+/// Whether script of a document finds service workers. In the process of a page less is
+/// known of what is around it, and the browser has the last word.
+pub(crate) fn may_have(page: &PageSecurity) -> bool {
+    let (url, framing) = (page.url(), page.framing());
+    page.origin().is_origin_of(url) && !page.origin().is_opaque() && is_eligible(url, framing.as_deref())
+}
+
 /// To be called before a document is fetched for a page that stays open.
 pub(crate) fn prepare(jitless: bool) {
-    JITLESS.store(jitless, Ordering::Relaxed);
+    // Frames that a page process asks for come without the options of the user, and are no
+    // reason to compile after all.
+    if jitless {
+        JITLESS.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Makes a document known that has just begun to arrive, and gives it its
 /// worker, unless the user has asked for a page without.
 pub(crate) fn welcome(client: &Arc<Client>, page: &PageSecurity, bare: bool) {
-    let (url, framing) = (page.url(), page.framing());
-    if page.origin().is_opaque() || !page.origin().is_origin_of(url) || !is_eligible(url, framing.as_deref()) {
+    // The one of a page asks the browser, which knows them all.
+    if is_in_page_process() || !may_have(page) {
         return;
     }
-    let mut url = url.clone();
+    let framing = page.framing();
+    let mut url = page.url().clone();
     url.set_fragment(None);
     let place = Place { origin: page.origin().to_string(), site: page.cache_site() };
     let hub = hub(client);
@@ -486,20 +522,22 @@ impl Guest {
         }
     }
 
-    /// Who hears when there is something for the document.
-    pub fn listen(&self, bell: Bell, group: BroadcastGroup) {
-        *lock(&self.post.bell) = Some(bell);
+    /// Who hears when there is something for the document. `group` is for channels in
+    /// this process.
+    pub fn listen(&self, bell: Bell, group: Option<BroadcastGroup>) {
+        self.post.listen(bell);
+        let Some(group) = group else { return };
         if let Some(part) = lock(&self.hub.state).parts.get_mut(&self.place) {
             part.group = Some(group);
         }
     }
 
     pub fn has_news(&self) -> bool {
-        !lock(&self.post.notes).is_empty()
+        self.post.has_news()
     }
 
     pub fn news(&self) -> VecDeque<ServiceNote> {
-        std::mem::take(&mut *lock(&self.post.notes))
+        self.post.news()
     }
 
     /// What script of the document wants. `page` is what it may do now.

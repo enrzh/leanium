@@ -5,15 +5,19 @@
 //! spot.
 //!
 //! For the browser there is what answers: [`Decoders`], [`Speakers`] and, for cookies,
-//! storage and databases, [`Keeper`], and for channels [`Caster`]; its sockets are in the window. A [`Share`] says how much a page may have of something.
+//! storage and databases, [`Keeper`], for channels [`Caster`], and for service workers
+//! [`Attendant`]; its sockets are in the window. A [`Share`] says how much a page may have of something.
 //!
 //! Documents and their files are asked for elsewhere, in `security::fetch`.
 
+mod attendant;
 mod caster;
 pub(crate) mod casts;
 pub(crate) mod databases;
+pub(crate) mod guests;
 pub(crate) mod keep;
 mod keeper;
+pub(crate) mod notes;
 mod share;
 pub(crate) mod socket;
 pub(crate) mod speaker;
@@ -25,6 +29,7 @@ use lean_ipc::act::Act;
 use lean_ipc::still::{Down, Up};
 
 pub use lean_decode::relay::Decoders;
+pub use attendant::Attendant;
 pub use caster::Caster;
 pub use keeper::Keeper;
 pub use share::{Share, Taken};
@@ -82,6 +87,7 @@ pub fn hear(about: u64, message: Down) -> Option<Down> {
         Down::Kept(kept) => keep::hear(about, kept),
         Down::Note(note) => keep::note(about, note),
         Down::Cast(heard) => casts::hear(about, heard),
+        Down::Serve(piece) => guests::hear(about, piece),
         // Of a frame that another process shows. In that one, it is for the caller.
         Down::Far(word) => {
             let number = u32::try_from(about).ok();

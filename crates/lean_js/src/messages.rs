@@ -272,6 +272,24 @@ impl Packet {
     pub fn bytes(&self) -> usize {
         self.bytes
     }
+
+    /// One that has come from another process as bytes. `None` if too much of that is
+    /// still on its way, as `count` says.
+    pub fn of_bytes(count: &Arc<OnTheWay>, data: Vec<u8>, buffers: Vec<Vec<u8>>) -> Option<Packet> {
+        let bytes = data.len() + 256 + buffers.iter().map(|b| b.len() + 64).sum::<usize>();
+        let waiting = count.waiting.fetch_add(1, Ordering::Relaxed);
+        let total = count.bytes.fetch_add(bytes, Ordering::Relaxed).saturating_add(bytes);
+        // From here on, dropping it takes back what was counted.
+        let buffers = buffers.into_iter().map(MovedStore::of).collect();
+        let packet = Packet { data, buffers, ports: Vec::new(), count: count.clone(), bytes };
+        (waiting < MAX_WAITING && total <= MAX_WAITING_BYTES[1]).then_some(packet)
+    }
+
+    /// What of it can go to another process. Its ports cannot, and close.
+    pub fn into_bytes(mut self) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let buffers = std::mem::take(&mut self.buffers);
+        (std::mem::take(&mut self.data), buffers.into_iter().map(MovedStore::into_bytes).collect())
+    }
 }
 
 impl Drop for Packet {
