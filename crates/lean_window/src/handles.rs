@@ -145,9 +145,22 @@ pub(crate) struct Shelf {
     numbers: HashMap<PathBuf, usize>,
     /// What the user lets it change, with all that is inside.
     changes: Vec<PathBuf>,
+    /// Files that are not written to their end, as they are called until then.
+    begun: Vec<PathBuf>,
+    /// The page is gone, and nothing is begun any more.
+    over: bool,
 }
 
 impl Shelf {
+    /// The page is gone. What it has not written to the end goes at once: the program may end
+    /// before the thread that writes it does, and of a private window nothing may stay.
+    pub fn close(&mut self) {
+        self.over = true;
+        for path in self.begun.drain(..) {
+            let _ = fs::remove_file(path);
+        }
+    }
+
     /// An empty one, for a user whose home is there, and the profile of his browser.
     pub fn new(home: Option<&Path>, profile: Option<&Path>) -> Shelf {
         static LAST: AtomicU64 = AtomicU64::new(0);
@@ -371,7 +384,17 @@ impl Worker {
         }
         let number = LAST.fetch_add(1, Ordering::Relaxed);
         let path = known.path.parent().ok_or(GONE)?.join(format!("{SWAP}{}-{number}", std::process::id()));
-        let file = File::options().write(true).create_new(true).mode(0o600).open(&path).map_err(|e| fault(&e))?;
+        let file = {
+            let mut shelf = lock(shelf);
+            if shelf.over {
+                return Err(REFUSED);
+            }
+            let file = File::options().write(true).create_new(true).mode(0o600).open(&path).map_err(|e| fault(&e))?;
+            // Those that have come to their end meanwhile are not there any more.
+            shelf.begun.retain(|p| self.swaps.values().any(|s| s.path == *p));
+            shelf.begun.push(path.clone());
+            file
+        };
         let swap = Swap { file, path, to: known.path };
         if keep {
             let mut from = File::open(&swap.to).map_err(|e| fault(&e))?;
@@ -642,6 +665,25 @@ mod tests {
         assert_eq!(said(lock(&shelf).choose(vec![dir.join("new.txt")], Choice::Save)), "1 f new.txt");
         assert!(dir.join("new.txt").exists());
         assert_eq!(said(lock(&shelf).choose(Vec::new(), Choice::Open)), "!AbortError");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn nothing_is_left_of_what_a_page_was_writing() {
+        let dir = scratch("left");
+        let shelf = Mutex::new(Shelf { first: 0, ..Shelf::new(None, None) });
+        let mut worker = Worker::default();
+        assert_eq!(said(lock(&shelf).choose(vec![dir.join("in/a.txt")], Choice::Save)), "0 f a.txt");
+        for _ in 0..3 {
+            let done = said(worker.work(&shelf, "start\n0\n0"));
+            assert_eq!(said(worker.work(&shelf, &format!("end\n{done}"))), "");
+        }
+        said(worker.work(&shelf, "start\n0\n1"));
+        assert_eq!((fs::read_dir(dir.join("in")).unwrap().count(), lock(&shelf).begun.len()), (4, 1));
+        // The worker is there still, as when the program ends.
+        lock(&shelf).close();
+        assert_eq!(fs::read_dir(dir.join("in")).unwrap().count(), 3);
+        assert_eq!(said(worker.work(&shelf, "start\n0\n0")), "!NotAllowedError");
         fs::remove_dir_all(&dir).unwrap();
     }
 

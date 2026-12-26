@@ -1929,6 +1929,8 @@ impl Browser {
         self.take_back_copy();
         self.write_visits();
         self.let_sleep();
+        // What its pages have not written to the end goes with them.
+        self.handles = handles::State::default();
         if !self.leave_house() {
             // The others go on, and nobody waits for this one.
             return;
@@ -1989,7 +1991,7 @@ impl Browser {
         let profile = self.home_profile().path().map(std::path::Path::to_owned);
         let _ = std::thread::Builder::new().name("chooser".into()).spawn(move || {
             let chosen = folders.and_then(|f| (f.0)("The page gets all files in this folder"));
-            let paths = match (chooser, chosen) {
+            let paths: Vec<std::path::PathBuf> = match (chooser, chosen) {
                 // Some folders look like files, as programs do, and what follows one would be taken
                 // for what is in it.
                 (Some(chooser), _) => (chooser.0)(multiple).into_iter().filter(|p| !p.is_dir()).collect(),

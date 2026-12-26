@@ -63,6 +63,12 @@ pub(super) struct Drawer {
     chosen: Option<Instant>,
 }
 
+impl Drop for Drawer {
+    fn drop(&mut self) {
+        self.shelf.lock().unwrap_or_else(PoisonError::into_inner).close();
+    }
+}
+
 #[derive(Default)]
 pub(super) struct State {
     drawers: Vec<Drawer>,
