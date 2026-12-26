@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use lean_net::{AddressPolicy, AddressSpace, CacheMode, Client, Profile, RedirectMode, Request, RequestCookies};
+use lean_net::{AddressPolicy, AddressSpace, CacheMode, CancelHandle, Client, Profile, RedirectMode, Request, RequestCookies};
 use lean_shell::blocker::{site_of, Blocker, Builder, Counts, Table, MAX_TABLE};
 use lean_style::Url;
 
@@ -76,6 +76,8 @@ struct State {
     /// Another one whenever the texts are others: the table says which it is of.
     stamp: u64,
     is_loaded: bool,
+    /// How often it was turned off: what was begun before that is not gone on with.
+    ends: u64,
     /// A thread is at work, and something has changed since it looked.
     busy: bool,
     again: bool,
@@ -88,6 +90,8 @@ struct State {
 pub(crate) struct Filters {
     state: Mutex<State>,
     next: AtomicU64,
+    /// Ends the request that is under way.
+    asks: Mutex<Option<CancelHandle>>,
 }
 
 fn now() -> u64 {
@@ -201,8 +205,9 @@ fn fetch(from: &str, ask: impl Fn(&Url, bool) -> Result<Said, String>) -> Result
     Err("The server leads around in circles".into())
 }
 
-fn ask(client: &Client, url: &Url, first: bool) -> Result<Said, String> {
+fn ask(client: &Client, url: &Url, first: bool, cancel: CancelHandle) -> Result<Said, String> {
     let mut r = Request::get(url.as_str());
+    r.cancel = Some(cancel);
     r.headers = vec![("Accept".into(), "text/plain,*/*;q=0.5".into()), ("Accept-Language".into(), "en".into())];
     r.timeout = Some(PATIENCE);
     r.max_response_bytes = Some(MAX_LIST);
@@ -305,7 +310,7 @@ impl Filters {
         let (filters, client, waker) = (self.clone(), client.clone(), waker.clone());
         let begun = std::thread::Builder::new().name("filters".into()).spawn(move || {
             while filters.goes_on() {
-                filters.round(client.profile(), |url, first| ask(&client, url, first));
+                filters.round(client.profile(), |url, first| ask(&client, url, first, filters.may_ask()?));
                 waker();
             }
         });
@@ -321,17 +326,48 @@ impl Filters {
         state.busy
     }
 
+    /// What ends the next request. An error if the user has turned it off meanwhile.
+    fn may_ask(&self) -> Result<CancelHandle, String> {
+        let state = self.lock();
+        if !state.on {
+            return Err("It is off".into());
+        }
+        // Whoever turns it off does so before or after, but not in between.
+        let cancel = CancelHandle::new();
+        *self.asks.lock().unwrap_or_else(PoisonError::into_inner) = Some(cancel.clone());
+        drop(state);
+        Ok(cancel)
+    }
+
     /// The table that there is, then the lists that are due, then the table of those.
     fn round(&self, profile: &Profile, ask: impl Fn(&Url, bool) -> Result<Said, String>) {
         let blocker = Blocker::of(profile);
-        if !self.lock().on {
+        let (on, ends) = {
+            let state = self.lock();
+            (state.on, state.ends)
+        };
+        if !on {
             return blocker.end();
         }
         self.renew(profile, &blocker);
         let due: Vec<List> = self.lock().lists.iter().filter(|l| l.is_due(now())).cloned().collect();
+        // One that the user has taken out, or all of them, are not asked for any more.
+        let is_wanted = |list: &List| {
+            let state = self.lock();
+            state.on && state.ends == ends && state.lists.iter().any(|l| l.place == list.place && l.from == list.from)
+        };
         for list in due {
-            let came = fetch(&list.from, &ask).and_then(|text| Ok((check(&text, list.used)?, text)));
+            if !is_wanted(&list) {
+                continue;
+            }
+            // The way there may lead over several addresses.
+            let ask = |url: &Url, first: bool| if is_wanted(&list) { ask(url, first) } else { Err("It is not wanted any more".into()) };
+            let came = fetch(&list.from, ask).and_then(|text| Ok((check(&text, list.used)?, text)));
             let mut state = self.lock();
+            if !state.on || state.ends != ends {
+                // It is still due when it is on again.
+                break;
+            }
             // The user may have taken it out meanwhile.
             let Some(l) = state.lists.iter_mut().find(|l| l.place == list.place && l.from == list.from) else { continue };
             l.tried = now();
@@ -385,7 +421,15 @@ impl Filters {
     pub fn change(&self, profile: &Profile, key: &str, value: &str) -> Option<Result<(), String>> {
         let mut state = self.lock();
         match key {
-            "blocker" if matches!(value, "on" | "off") => state.on = value == "on",
+            "blocker" if matches!(value, "on" | "off") => {
+                let was = std::mem::replace(&mut state.on, value == "on");
+                if was && !state.on {
+                    state.ends += 1;
+                    if let Some(asks) = self.asks.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                        asks.cancel();
+                    }
+                }
+            }
             "filter-list-0" | "filter-list-1" | "filter-list-2" | "filter-list-3" if matches!(value, "on" | "off") => {
                 let at = key.bytes().last().map_or(0, |b| usize::from(b.wrapping_sub(b'0')));
                 let (_, from) = KNOWN.get(at)?;
@@ -607,6 +651,42 @@ mod tests {
         filters.round(&profile, |_, _| panic!("asked"));
         assert!(!blocker.is_on() && blocker.counts().is_none());
         assert!(filters.change(&profile, "search", "x").is_none() && filters.change(&profile, "filter-add", "http://x.test/").unwrap().is_err());
+    }
+
+    #[test]
+    fn nothing_more_is_asked_for_once_it_is_off() {
+        let profile = Profile::ephemeral();
+        let filters = Filters::of(&profile);
+        for (key, value) in [("filter-list-0", "on"), ("filter-list-1", "on"), ("filter-list-2", "on"), ("blocker", "on")] {
+            filters.change(&profile, key, value).unwrap().unwrap();
+        }
+        let asked = std::cell::RefCell::new(Vec::new());
+        // Turned off during the first one, which leads elsewhere.
+        let cancel = filters.may_ask().unwrap();
+        filters.round(&profile, |url, _| {
+            asked.borrow_mut().push(url.to_string());
+            filters.change(&profile, "blocker", "off").unwrap().unwrap();
+            said(302, Some("https://other.test/list"), "")
+        });
+        assert_eq!(asked.take(), [ONE]);
+        assert!(cancel.is_cancelled() && filters.may_ask().is_err());
+        // One that has come all the same is not kept, and has not failed either.
+        filters.change(&profile, "blocker", "on").unwrap().unwrap();
+        filters.round(&profile, |url, _| {
+            asked.borrow_mut().push(url.to_string());
+            filters.change(&profile, "blocker", "off").unwrap().unwrap();
+            said(200, None, "||ads.test^")
+        });
+        assert_eq!(asked.take(), [ONE]);
+        assert!(filters.lock().lists.iter().all(|l| l.tried == 0 && l.used == 0 && l.why.is_empty()));
+        // Nor is one that was taken out before it was its turn.
+        filters.change(&profile, "blocker", "on").unwrap().unwrap();
+        filters.round(&profile, |url, _| {
+            asked.borrow_mut().push(url.to_string());
+            filters.change(&profile, "filter-list-1", "off").unwrap().unwrap();
+            said(200, None, "||ads.test^")
+        });
+        assert_eq!(asked.take(), [ONE, KNOWN[2].1]);
     }
 
     #[test]
