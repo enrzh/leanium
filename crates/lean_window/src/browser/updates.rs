@@ -20,6 +20,8 @@ impl Browser {
         if self.in_front && !self.is_private() {
             if let Some(to) = updates.news() {
                 self.tell(format!("Leanium {to} is ready, and comes with the next start"));
+            } else if updates.has_run_out() {
+                self.tell("Leanium cannot learn of newer versions: the list of them is out of date".into());
             }
         }
     }

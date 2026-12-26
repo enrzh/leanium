@@ -44,6 +44,9 @@ const LOOK: u64 = 60;
 const MAX_HOPS: usize = 5;
 /// The server may be silent for so long.
 const PATIENCE: Duration = Duration::from_secs(60);
+/// And an answer may take so long in all. What has come of an archive by then is kept, and the
+/// next look goes on from there.
+const WHOLE: Duration = Duration::from_secs(2 * 3600);
 
 #[derive(Clone, Debug, Default, PartialEq)]
 enum Standing {
@@ -73,6 +76,17 @@ struct State {
     news: Option<Version>,
     /// The user wants the new version now.
     restart: bool,
+    /// Whether the list has run out. The user is told once, until there is a good one again.
+    old: Old,
+}
+
+/// What the user knows of a list that has run out.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Old {
+    #[default]
+    No,
+    New,
+    Told,
 }
 
 impl State {
@@ -226,6 +240,16 @@ impl Updates {
         self.lock().news.take()
     }
 
+    /// Whether the user is to hear that the list has run out. Says so once.
+    pub fn has_run_out(&self) -> bool {
+        let mut state = self.lock();
+        let is_new = state.old == Old::New;
+        if is_new {
+            state.old = Old::Told;
+        }
+        is_new
+    }
+
     /// Now and then: looks if it is time. All windows call this, but one thread is enough.
     pub fn tend(self: &Arc<Self>, client: &Arc<Client>, waker: &Waker) {
         if !self.is_time(now()) || client.profile().mode() != ProfileMode::ReadWrite {
@@ -293,6 +317,12 @@ impl Updates {
         if state.on && state.ends == ends {
             (state.tried, state.failed) = (now(), seen.found.is_err());
             let before = std::mem::take(&mut state.standing);
+            let is_over = seen.found.as_ref().is_err_and(|e| *e == list::Wrong::Over.to_string());
+            state.old = match state.old {
+                Old::No if is_over => Old::New,
+                _ if seen.found.is_ok() => Old::No,
+                old => old,
+            };
             state.standing = seen.found.map_or_else(Standing::Failed, Standing::Known);
             if let Standing::Known(Found::Ready(to)) = state.standing {
                 state.news = Some(to).filter(|_| before != state.standing);
@@ -336,12 +366,13 @@ impl Updates {
 
 /// Asks for an address, and goes where the server leads, over https only.
 fn ask(client: &Client, cancel: &CancelHandle, url: &str, from: u64, to: &mut dyn Sink) -> Result<(), String> {
-    ask_over("https", client, cancel, url, from, to)
+    ask_over("https", WHOLE, client, cancel, url, from, to)
 }
 
-fn ask_over(scheme: &str, client: &Client, cancel: &CancelHandle, url: &str, from: u64, to: &mut dyn Sink) -> Result<(), String> {
+fn ask_over(scheme: &str, whole: Duration, client: &Client, cancel: &CancelHandle, url: &str, from: u64, to: &mut dyn Sink) -> Result<(), String> {
     let mut url = Url::parse(url).map_err(|_| "The address of the update is none")?;
     let to = RefCell::new(to);
+    let end = Instant::now() + whole;
     for hop in 0..=MAX_HOPS {
         if url.scheme() != scheme {
             return Err("Updates only come over https".into());
@@ -377,7 +408,10 @@ fn ask_over(scheme: &str, client: &Client, cancel: &CancelHandle, url: &str, fro
                 }
                 status => good(to.borrow_mut().head(status, head.header("content-range"))),
             },
-            |data| good(to.borrow_mut().data(data)),
+            |data| {
+                let done = to.borrow_mut().data(data);
+                good(done.and_then(|()| if Instant::now() < end { Ok(()) } else { Err("The server is too slow".into()) }))
+            },
         );
         if let Some(location) = leads.into_inner() {
             url = location.and_then(|l| url.join(&l).ok()).ok_or("The server leads nowhere")?;
@@ -490,7 +524,7 @@ mod tests {
             String::from_utf8(all).unwrap().to_ascii_lowercase()
         });
         let mut kept = Kept::default();
-        let done = ask_over("http", &Client::new(lean_net::ClientConfig::default()), &CancelHandle::new(), &url, from, &mut kept);
+        let done = ask_over("http", WHOLE, &Client::new(lean_net::ClientConfig::default()), &CancelHandle::new(), &url, from, &mut kept);
         (done, kept, heard.join().unwrap())
     }
 
@@ -517,6 +551,41 @@ mod tests {
         assert!(refused("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/\r\nContent-Length: 0\r\n\r\n"));
         let plain = ask(&Client::new(lean_net::ClientConfig::default()), &CancelHandle::new(), "http://127.0.0.1:9/", 0, &mut Kept::default());
         assert_eq!(plain, Err("Updates only come over https".into()));
+    }
+
+    #[test]
+    fn a_server_that_drips_has_an_end() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/list", server.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut to, _) = server.accept().unwrap();
+            let _ = to.read(&mut [0; 4096]);
+            let _ = to.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 1000\r\n\r\n");
+            while to.write_all(b"x").is_ok() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let mut kept = Kept::default();
+        let done = ask_over("http", Duration::from_millis(350), &Client::new(lean_net::ClientConfig::default()), &CancelHandle::new(), &url, 0, &mut kept);
+        assert_eq!(done, Err("The server is too slow".into()));
+        assert!(!kept.2.is_empty(), "what has come is kept");
+    }
+
+    #[test]
+    fn a_list_that_has_run_out_is_told_once() {
+        let (u, profile) = (updates(), Profile::ephemeral());
+        u.switch(&profile, true);
+        let over = || Seen { made: 1, found: Err(list::Wrong::Over.to_string()) };
+        u.take(&profile, 0, Seen { made: 1, found: Err("The server answered 500".into()) });
+        assert!(!u.has_run_out());
+        u.take(&profile, 0, over());
+        assert!(u.has_run_out() && !u.has_run_out());
+        u.take(&profile, 0, over());
+        assert!(!u.has_run_out(), "every hour would be too often");
+        u.take(&profile, 0, Seen { made: 2, found: Ok(Found::Newest) });
+        u.take(&profile, 0, over());
+        assert!(u.has_run_out());
     }
 
     #[test]
