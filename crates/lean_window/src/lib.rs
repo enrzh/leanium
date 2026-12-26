@@ -14,7 +14,7 @@
 //!   thread of its own and records display lists into a [`scene`]. However busy
 //!   its scripts are, scrolling goes on: [`raster`] threads paint the tiles.
 //! * Bookmarks, settings and the tabs to open again are kept in the profile
-//!   (`settings`, `bookmarks`, `import`).
+//!   (`settings`, `bookmarks`, `visits`, `import`).
 //! * [`tiles`], [`scroll`], [`history`], [`urlbar`] and [`ui`] are
 //!   the parts, testable without a window.
 //! * Tabs in the background give up what they hold in steps; see [`TabState`].
@@ -53,6 +53,7 @@ pub mod offscreen;
 pub mod moving;
 pub mod page;
 pub mod pages;
+mod placement;
 mod permissions;
 pub mod raster;
 pub mod recover;
@@ -73,6 +74,7 @@ pub mod tiles;
 mod transfer;
 pub mod ui;
 pub mod urlbar;
+mod visits;
 mod zoom;
 
 #[cfg(target_os = "macos")]
@@ -81,5 +83,6 @@ pub use browser::{Answer, Authenticator, Browser, Checker, Chooser, Notifier, Op
 pub use clipboard::{keep_inside, Pasteboard};
 pub use keep::Recovery;
 pub use passwords::FILE as PASSWORDS;
+pub use placement::Placement;
 pub use settings::PAGE_PROCESSES;
 pub use lifecycle::{Return, TabState};

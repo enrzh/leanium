@@ -1,5 +1,5 @@
-//! What the user keeps in the profile: settings, bookmarks, and the tabs to
-//! open again.
+//! What the user keeps in the profile: settings, bookmarks, the pages that were
+//! seen, and the tabs to open again.
 
 use lean_net::Profile;
 use lean_shell::session::Navigation;
@@ -9,6 +9,7 @@ use crate::pages::{data_url, escape, STYLE};
 use crate::passwords::Passwords;
 use crate::recover::Saved;
 use crate::permissions::Permissions;
+use crate::visits::Visits;
 use crate::zoom::Zooms;
 
 /// Whether pages get processes of their own if neither the command line nor the
@@ -93,6 +94,7 @@ fn as_switch(value: &str) -> Option<bool> {
 pub(crate) struct Store {
     pub settings: Settings,
     pub bookmarks: Bookmarks,
+    pub visits: Visits,
     pub zooms: Zooms,
     pub permissions: Permissions,
     pub passwords: Passwords,
@@ -108,6 +110,7 @@ impl Store {
         Store {
             settings: settings.unwrap_or_default(),
             bookmarks: marks.unwrap_or_default(),
+            visits: Visits::load(profile),
             zooms: Zooms::load(profile),
             permissions: Permissions::load(profile),
             passwords: Passwords::load(profile),
@@ -116,9 +119,6 @@ impl Store {
 
     /// False if nothing is kept beyond this window.
     pub fn keep_settings(&self, profile: &Profile) -> bool {
-        if !self.settings.restore_tabs {
-            let _ = profile.remove_own("session");
-        }
         profile.write_own("settings", &self.settings.to_bytes()).is_ok()
     }
 
@@ -127,11 +127,8 @@ impl Store {
         profile.write_own("bookmarks", &self.bookmarks.to_bytes()).is_ok()
     }
 
-    /// The tabs to open again, if the user wants that.
+    /// The tabs of the last window.
     pub fn session(&self, profile: &Profile) -> Option<Saved> {
-        if !self.settings.restore_tabs {
-            return None;
-        }
         let bytes = profile.read_own("session", MAX_SESSION)?;
         let mut saved = Saved::receive(&bytes[..]);
         // What was crashes then does not count now, and a tab without an
@@ -150,6 +147,9 @@ impl Store {
             None
         } else if to.url.eq_ignore_ascii_case("about:bookmarks") {
             Some(self.bookmarks.page())
+        } else if to.url.eq_ignore_ascii_case("about:history") {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            Some(self.visits.page(now.map_or(0, |t| t.as_secs())))
         } else if to.url.eq_ignore_ascii_case("about:settings") {
             Some(self.settings_page())
         } else if to.url.eq_ignore_ascii_case(PASSWORDS) {
@@ -185,7 +185,7 @@ impl Store {
             field("Search engine", "search", s.search.as_deref(), "default; else https://host/?q=%s"),
             field("Start page", "start-page", s.start_page.as_deref(), "new tab"),
             self.permissions.list(),
-            self.password_list() + &self.bookmark_list(),
+            self.password_list() + &self.bookmark_list() + &self.visit_list(),
         ))
     }
 
@@ -193,6 +193,14 @@ impl Store {
         format!(
             "<h2>Bookmarks</h2><p>{} are kept. Those of another browser come from the HTML file that it exports.</p><form method=get action=\"{FORM}\"><input type=hidden name=import value=bookmarks><button>Import a file</button></form>",
             self.bookmarks.len()
+        )
+    }
+
+    fn visit_list(&self) -> String {
+        format!(
+            "<h2>History</h2><p>{} pages.</p><form method=get action=\"{FORM}\"><input type=hidden name=history value=open><button>Show the list</button></form>\
+             <form method=get action=\"{FORM}\"><input type=hidden name=clear-history value=yes><button>Delete all</button></form>",
+            self.visits.len()
         )
     }
 

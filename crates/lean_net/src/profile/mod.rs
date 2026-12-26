@@ -674,9 +674,12 @@ impl Profile {
         }
         let site = site.map(site_of_key);
         let site = site.as_deref();
-        // The list of tabs to open again is browsing data; bookmarks and settings are not.
+        // The tabs to open again and what tells where the user has been are browsing data;
+        // bookmarks and settings are not.
         if what == ClearWhat::All && site.is_none() {
-            let _ = self.remove_own("session");
+            for name in ["session", "visits", "zoom", "permissions"] {
+                let _ = self.remove_own(name);
+            }
         }
         if matches!(what, ClearWhat::Cache | ClearWhat::All) {
             // Writes still queued would otherwise bring the data back right after.

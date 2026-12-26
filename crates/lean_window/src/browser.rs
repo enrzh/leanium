@@ -817,6 +817,8 @@ struct Entered {
 pub struct Browser {
     /// Bookmarks, suggestions and what goes with them.
     user: user::State,
+    /// Closed tabs, the one that is moved, and the list in the profile.
+    row: tabs::State,
     /// Those of the languages of the user.
     scripts: hosts::Scripts,
     /// The context menu.
@@ -961,6 +963,7 @@ impl Drop for Browser {
     }
 }
 
+mod tabs;
 mod user;
 mod vault;
 
@@ -1031,12 +1034,13 @@ impl Browser {
         let downloads = Downloads::new(options.downloads.clone(), shared.client.clone(), shared.session.clone(), waker.clone());
         let mut saved = std::mem::take(&mut options.saved);
         let keeper = options.recovery.take().map(|r| Keeper::new(r, std::mem::take(&mut saved.crashes)));
-        if saved.tabs.is_empty() {
+        let row = {
             let store = shared.store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            saved = store.session(shared.client.profile()).unwrap_or(saved);
-        }
+            tabs::State::begin(&store, shared.client.profile(), &mut saved)
+        };
         let mut b = Browser {
             user: user::State::default(),
+            row,
             scripts: hosts::Scripts::of(&options.languages),
             menu: menu::State::default(),
             copy: copy::State::default(),
@@ -1282,6 +1286,8 @@ impl Browser {
             Some(self.tend_at),
             self.keeper.as_ref().and_then(Keeper::wake_at),
             self.user.notice().map(|n| n.1),
+            self.user.keeps_at(),
+            self.row.wake_at(),
             self.leave_at(),
             self.wishes_at(),
             self.outside_at(),
@@ -1636,6 +1642,10 @@ impl Browser {
         if index >= self.tabs.len() {
             return true;
         }
+        // The window goes with the last one.
+        if self.tabs.len() == 1 && self.holds_files(now) {
+            return true;
+        }
         if self.holds_back(index, now, || leave::After::Close) {
             return true;
         }
@@ -1644,7 +1654,8 @@ impl Browser {
             self.tiles.clear();
             self.focused = false;
         }
-        self.tabs.remove(index);
+        let gone = self.tabs.remove(index);
+        self.keep_closed(index, gone);
         self.sweeps = SWEEPS;
         self.tend_at = now + SWEEP;
         if self.tabs.is_empty() {
@@ -1823,7 +1834,8 @@ impl Browser {
         }
         self.take_back_copy();
         // A second call finds no tabs and writes nothing.
-        self.write_session();
+        self.write_visits();
+        self.end_session();
         self.tabs.clear();
         self.active = 0;
         let end = Instant::now() + LAST_WORDS;
@@ -1844,8 +1856,10 @@ impl Browser {
 
     /// Deletes cookies, caches and everything else that sites have left. Open
     /// pages stay as they are.
-    pub fn clear_data(&self) {
+    pub fn clear_data(&mut self) {
         // They tell where the user has been.
+        self.forget_closed();
+        self.forget_visits();
         self.store().zooms.clear(self.shared.client.profile());
         self.store().permissions.clear(self.shared.client.profile());
         let shared = self.shared.clone();
@@ -2136,6 +2150,7 @@ impl Browser {
             self.keeper = Some(k);
         }
         self.keep_session(now);
+        self.keep_visits(now);
     }
 
     fn advance(&mut self, now: Instant) {
@@ -2608,6 +2623,8 @@ impl Browser {
                         initiator: t.history.current().and_then(|e| e.initiator.clone()),
                     };
                     s.info.url = url;
+                    // A page that nobody has used does not fill the list.
+                    let visited = push && s.used;
                     if push {
                         t.save_scroll();
                         t.history.push(entry);
@@ -2616,6 +2633,9 @@ impl Browser {
                     }
                     if active {
                         self.sync_address();
+                    }
+                    if visited {
+                        self.visited(index);
                     }
                 }
                 _ => {}
@@ -2654,6 +2674,7 @@ impl Browser {
                             e.title.clone_from(&title);
                         }
                         s.info.title = title;
+                        self.renamed(index);
                     }
                     _ => {}
                 }
@@ -2840,6 +2861,9 @@ impl Browser {
             self.bars.clear();
             self.sync_address();
             self.after_move(now);
+        }
+        if matches!(kind, Kind::New | Kind::Replace) {
+            self.visited(index);
         }
         if let Some(to) = self.tabs.get_mut(index).and_then(|t| t.later.take()) {
             self.refresh(index, to, false, now);
@@ -3041,6 +3065,9 @@ impl Browser {
     pub fn pointer_moved(&mut self, x: f32, y: f32) {
         self.pointer = (x, y);
         if self.move_drag(Instant::now()) || self.point_at_menu() {
+            return;
+        }
+        if self.carry_tab() {
             return;
         }
         self.point_at_offer();
@@ -3292,7 +3319,10 @@ impl Browser {
         }
         match zone {
             Some(Zone::Downloads) => self.toggle_list(),
-            Some(Zone::Tab(i)) => self.select_tab(i, now),
+            Some(Zone::Tab(i)) => {
+                self.select_tab(i, now);
+                self.hold_tab();
+            }
             Some(Zone::CloseTab(i)) => return self.close_tab(i, now),
             Some(Zone::NewTab) => self.open_tab("about:newtab", false, now),
             Some(Zone::Back) => self.traverse(-1, now),
@@ -3333,6 +3363,7 @@ impl Browser {
     /// button and for the shortcut modifier.
     pub fn pointer_released(&mut self, new_tab: bool, now: Instant) {
         self.selecting = false;
+        self.let_go_of_tab();
         if self.drop_drag(now) {
             return;
         }
@@ -3369,7 +3400,12 @@ impl Browser {
     /// The middle button went down.
     pub fn middle_pressed(&mut self, now: Instant) {
         self.close_menu();
-        if self.in_page() {
+        let zone = self.zone_at(self.pointer.0, self.pointer.1);
+        if let Some(Zone::Tab(i) | Zone::CloseTab(i)) = zone {
+            if !self.close_tab(i, now) {
+                self.quit = leave::Quit::Now;
+            }
+        } else if self.in_page() {
             self.press(1, Mods::default(), now);
         }
     }
@@ -3711,13 +3747,27 @@ impl Browser {
                 let step = if mods.shift { count - 1 } else { 1 };
                 self.select_tab((self.active + step) % count, now);
             }
+            // As in Chrome. In a text field they move the caret.
+            Key::Left if mods.primary() && mods.alt => self.select_tab((self.active + count - 1) % count, now),
+            Key::Right if mods.primary() && mods.alt => self.select_tab((self.active + 1) % count, now),
+            Key::Left if cfg!(target_os = "macos") && mods.primary() && !mods.shift && !editing => self.traverse(-1, now),
+            Key::Right if cfg!(target_os = "macos") && mods.primary() && !mods.shift && !editing => self.traverse(1, now),
             Key::Left if mods.alt && !editing => self.traverse(-1, now),
             Key::Right if mods.alt && !editing => self.traverse(1, now),
             Key::Text(t) if mods.primary() && !mods.alt => match t.to_lowercase().as_str() {
                 "l" => self.focus_address(),
                 "f" => self.start_find(),
                 "g" => self.find_next(mods.shift, now),
+                "t" if mods.shift => self.reopen_tab(now),
                 "t" => self.open_tab("about:newtab", false, now),
+                "," => self.open_own("about:settings", now),
+                "y" if !editing => self.open_own("about:history", now),
+                "b" if mods.shift => self.open_own("about:bookmarks", now),
+                "o" if !editing => self.open_file(),
+                "." if self.loading() => self.stop(),
+                // Shift writes the other sign on some keyboards.
+                "[" | "{" if mods.shift => self.select_tab((self.active + count - 1) % count, now),
+                "]" | "}" if mods.shift => self.select_tab((self.active + 1) % count, now),
                 "w" => return Some(self.close_tab(self.active, now)),
                 "r" => self.reload(mods.shift, now),
                 "s" => self.save_page(now),
@@ -3752,7 +3802,9 @@ impl Browser {
                 }
             }
             Key::Enter => {
-                if !self.command(now) {
+                if let Some(url) = self.user.completed(self.edit.text()) {
+                    self.navigate(&url, now);
+                } else if !self.command(now) {
                     if self.meant().starts_with("blob:") {
                         // It is the page that is there, or nothing.
                         if self.tab().is_some_and(|t| t.url() == self.meant()) {
@@ -3773,6 +3825,9 @@ impl Browser {
                 type_into(&mut self.edit, key, mods);
                 if self.edit.text() != before {
                     self.suggest();
+                    if matches!(key, Key::Text(_)) {
+                        self.complete();
+                    }
                 }
             }
         }

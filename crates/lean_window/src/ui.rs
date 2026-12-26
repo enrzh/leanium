@@ -239,6 +239,12 @@ fn tab_width(width: f32, count: usize) -> f32 {
     ((width - NEW_TAB - 8.0) / count.max(1) as f32).clamp(24.0, TAB_MAX)
 }
 
+/// The place in the row of tabs at `x`: the nearest one if there is none.
+pub(crate) fn tab_at(width: f32, tabs: usize, x: f32) -> usize {
+    let at = ((x - 4.0) / tab_width(width, tabs)).max(0.0) as usize;
+    at.min(tabs.saturating_sub(1))
+}
+
 /// What lies at a point of a toolbar `width` wide with `tabs` tabs.
 pub fn zone_at(width: f32, tabs: usize, x: f32, y: f32) -> Option<Zone> {
     if y < 0.0 || x < 0.0 {

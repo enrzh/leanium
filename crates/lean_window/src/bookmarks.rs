@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use lean_style::Url;
 
 use crate::pages::{data_url, escape, STYLE};
+use crate::visits::Match;
 
 const MOST: usize = 10_000;
 const MAX_URL: usize = 8 << 10;
@@ -37,9 +38,30 @@ fn address(url: &str) -> Option<String> {
 }
 
 /// A line of text of limited length.
-fn line(text: &str) -> String {
+pub(crate) fn line(text: &str) -> String {
     let spaced = text.chars().map(|c| if c.is_control() { ' ' } else { c });
     spaced.take(MAX_TITLE).collect::<String>().trim().to_owned()
+}
+
+/// How well a page matches what was typed, in lower case, if it has all words of that: 0 if its
+/// address begins with it, 1 if its title does.
+pub(crate) fn rank(url: &str, title: &str, typed: &str, words: &[&str]) -> Option<u8> {
+    if words.is_empty() {
+        return None;
+    }
+    let (url, title) = (url.to_lowercase(), title.to_lowercase());
+    if !words.iter().all(|w| url.contains(w) || title.contains(w)) {
+        return None;
+    }
+    let host = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    Some(if host.starts_with(typed) || url.starts_with(typed) {
+        0
+    } else if title.starts_with(typed) {
+        1
+    } else {
+        2
+    })
 }
 
 impl Bookmarks {
@@ -75,33 +97,16 @@ impl Bookmarks {
         true
     }
 
-    /// Up to `most` addresses with their titles that have every word of
+    /// Up to `most` pages that have every word of
     /// `typed`, those that begin with it first.
-    pub fn matching(&self, typed: &str, most: usize) -> Vec<(String, String)> {
+    pub fn matching(&self, typed: &str, most: usize) -> Vec<Match> {
         let typed = typed.trim().to_lowercase();
         let words: Vec<&str> = typed.split_whitespace().collect();
-        if words.is_empty() {
-            return Vec::new();
-        }
-        let mut found: Vec<(u8, &Bookmark)> = Vec::new();
-        for b in &self.list {
-            let (url, title) = (b.url.to_lowercase(), b.title.to_lowercase());
-            if !words.iter().all(|w| url.contains(w) || title.contains(w)) {
-                continue;
-            }
-            let host = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
-            let host = host.strip_prefix("www.").unwrap_or(host);
-            let rank = if host.starts_with(&typed) || url.starts_with(&typed) {
-                0
-            } else if title.starts_with(&typed) {
-                1
-            } else {
-                2
-            };
-            found.push((rank, b));
-        }
+        let mut found: Vec<(u8, &Bookmark)> =
+            self.list.iter().filter_map(|b| Some((rank(&b.url, &b.title, &typed, &words)?, b))).collect();
         found.sort_by_key(|f| f.0);
-        found.into_iter().take(most).map(|(_, b)| (b.url.clone(), b.title.clone())).collect()
+        let whole = |(rank, b): (u8, &Bookmark)| Match { rank, weight: 1, url: b.url.clone(), title: b.title.clone() };
+        found.into_iter().take(most).map(whole).collect()
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -177,7 +182,7 @@ mod tests {
         all.add("https://x.test/rust", "Other", "");
         all.add("https://y.test/", "Rust book", "");
         all.add("https://www.rust-lang.org/", "Home", "");
-        let urls: Vec<String> = all.matching("Rust", 8).into_iter().map(|m| m.0).collect();
+        let urls: Vec<String> = all.matching("Rust", 8).into_iter().map(|m| m.url).collect();
         assert_eq!(urls, ["https://www.rust-lang.org/", "https://y.test/", "https://x.test/rust"]);
         assert!(all.matching(" ", 8).is_empty() && all.matching("rust nothing", 8).is_empty());
     }

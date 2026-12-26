@@ -16,7 +16,7 @@ use lean_shell::session::Cursor;
 use lean_window::script::{self, Runner, Step};
 use lean_window::scroll::Phase;
 use lean_window::recover::{Saved, ARGUMENT};
-use lean_window::{offscreen, Browser, Options, Recovery};
+use lean_window::{offscreen, Browser, Options, Placement, Recovery};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, StartCause, TouchPhase, WindowEvent};
@@ -33,7 +33,8 @@ mod drops;
 const USAGE: &str = "\
 usage: leanium-window [OPTIONS] [URL]
 
-  --size WxH          window size in CSS px (default 1280x800)
+  --size WxH          window size in CSS px (default: as the last time, or
+                      1280x800)
   --scale N           device pixels per CSS px instead of the display's factor
   --search-url URL    search engine; %s stands for the search term, instead of
                       the one in the settings
@@ -74,7 +75,7 @@ usage: leanium-window [OPTIONS] [URL]
                       too, as the tabs are only kept in memory
 
 In the address bar: Cmd+D (Ctrl+D) keeps a bookmark or removes it,
-about:bookmarks lists them, about:bookmarks?import=FILE reads an exported
+about:history lists the pages that were seen, about:bookmarks lists them, about:bookmarks?import=FILE reads an exported
 bookmarks file, about:settings shows the settings,
 about:passwords the saved passwords. Cmd++, Cmd+- and Cmd+0
 (Ctrl) make the pages of a site larger, smaller, or as they were.
@@ -87,6 +88,8 @@ const WATCHER: &str = if cfg!(windows) { "leanium-watch.exe" } else { "leanium-w
 struct Args {
     options: Options,
     size: (u32, u32),
+    /// It was asked for, so the last place of the window does not count.
+    size_given: bool,
     scale: Option<f32>,
     url: Option<String>,
     script: Option<Vec<(usize, script::Command)>>,
@@ -112,6 +115,7 @@ fn parse_args() -> Result<Args, String> {
     let mut a = Args {
         options: Options { page_processes: lean_window::PAGE_PROCESSES, ..Options::default() },
         size: (1280, 800),
+        size_given: false,
         scale: None,
         url: None,
         script: None,
@@ -142,6 +146,7 @@ fn parse_args() -> Result<Args, String> {
                         (1..=16_384).contains(&s.0) && (1..=16_384).contains(&s.1)
                     })
                     .ok_or(format!("not a size: {v}"))?;
+                a.size_given = true;
             }
             "--scale" => {
                 let v = value()?;
@@ -434,6 +439,8 @@ struct App {
     frame_due: Instant,
     /// When the system was asked whether the user wants less motion.
     asked: Option<Instant>,
+    /// Where the window was seen last.
+    place: Option<Placement>,
     exit: u8,
 }
 
@@ -450,7 +457,46 @@ fn scale_of(window: &Window, forced: Option<f32>) -> f32 {
     forced.unwrap_or(window.scale_factor() as f32)
 }
 
+/// Time between two refreshes of the display that the window is on.
+fn period_of(window: &Window) -> Option<Duration> {
+    let mhz = window.current_monitor()?.refresh_rate_millihertz()?;
+    Some(Duration::from_secs_f64(1000.0 / f64::from(mhz.clamp(20_000, 500_000))))
+}
+
+/// The screens there are, in points.
+fn screens(el: &ActiveEventLoop) -> Vec<[f64; 4]> {
+    let screen = |m: winit::monitor::MonitorHandle| {
+        let (at, size) = (m.position().to_logical::<f64>(m.scale_factor()), m.size().to_logical::<f64>(m.scale_factor()));
+        [at.x, at.y, size.width, size.height]
+    };
+    el.available_monitors().map(screen).collect()
+}
+
+/// Where a window is, unless it fills the screen or cannot be seen.
+fn place_of(window: &Window) -> Option<Placement> {
+    let hidden = window.is_minimized() == Some(true) || window.is_visible() == Some(false);
+    if hidden || window.fullscreen().is_some() {
+        return None;
+    }
+    let scale = window.scale_factor();
+    let at = window.outer_position().ok()?.to_logical::<f64>(scale);
+    let size = window.inner_size().to_logical::<f64>(scale);
+    Some(Placement { x: at.x, y: at.y, width: size.width, height: size.height })
+}
+
 impl App {
+    /// Notes where the window is, for the next time.
+    fn keep_place(&mut self) {
+        let Some(o) = self.open.as_ref().filter(|_| self.runner.is_none()) else { return };
+        let place = place_of(&o.window);
+        if place.is_some() && place != self.place {
+            if let (Some(place), Some(profile)) = (place, &self.args.options.profile) {
+                place.keep(profile);
+            }
+            self.place = place;
+        }
+    }
+
     fn create(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
         let (w, h) = self.args.size;
         let scripted = self.runner.is_some();
@@ -461,11 +507,21 @@ impl App {
             .with_visible(scripted || !cfg!(target_os = "macos"))
             // A scripted run should not take the keyboard from whoever is working.
             .with_active(!scripted);
+        // As it was the last time, if there still is a screen there.
+        let asked = scripted || self.args.size_given || self.args.scale.is_some();
+        let last = self.args.options.profile.as_ref().filter(|_| !asked).and_then(Placement::read).filter(|p| p.is_on(&screens(el)));
         attributes = match self.args.scale {
+            _ if last.is_some() => {
+                let size = last.map_or((1280.0, 800.0), |p| (p.width, p.height));
+                attributes.with_inner_size(LogicalSize::new(size.0, size.1))
+            }
             Some(s) => attributes.with_inner_size(PhysicalSize::new(w as f32 * s, h as f32 * s)),
             None => attributes.with_inner_size(LogicalSize::new(w, h)),
         };
         let window = Arc::new(el.create_window(attributes).map_err(|e| e.to_string())?);
+        if let Some(p) = last {
+            window.set_outer_position(LogicalPosition::new(p.x, p.y));
+        }
         #[cfg(target_os = "macos")]
         let reader = if scripted { None } else { mac::Reader::new(&window, self.proxy.clone()) };
         #[cfg(target_os = "macos")]
@@ -481,12 +537,7 @@ impl App {
             true => Some(lean_window::gpu::Gpu::new(window.clone())?),
             false => None,
         };
-        if let Some(mhz) = window
-            .current_monitor()
-            .and_then(|m| m.refresh_rate_millihertz())
-        {
-            self.period = Duration::from_secs_f64(1000.0 / f64::from(mhz.clamp(20_000, 500_000)));
-        }
+        self.period = period_of(&window).unwrap_or(self.period);
         let size = window.inner_size();
         let proxy = self.proxy.clone();
         let waker = Arc::new(move || {
@@ -592,6 +643,9 @@ impl App {
 
     /// Handles everything that is due, then decides how long to sleep.
     fn tick(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
+        if self.asked.is_none_or(|t| Instant::now() >= t + ASKING) {
+            self.keep_place();
+        }
         let Some(o) = &mut self.open else {
             return Ok(());
         };
@@ -607,6 +661,8 @@ impl App {
             self.asked = Some(now);
             o.browser.set_reduced_motion(lean_sys::reduces_motion());
             o.browser.set_dark_mode(o.window.theme() == Some(Theme::Dark));
+            // It may be on another display by now.
+            self.period = period_of(&o.window).unwrap_or(self.period);
         }
         let hovering = o.drops.serve(&mut o.browser, &o.window, scale_of(&o.window, self.args.scale), self.mods, now);
         // A moving page is advanced once per frame.
@@ -938,6 +994,7 @@ impl ApplicationHandler<Wake> for App {
 
     /// On some systems the process ends right after this.
     fn exiting(&mut self, _: &ActiveEventLoop) {
+        self.keep_place();
         if let Some(o) = &mut self.open {
             // The network and the disk may be slow; that need not be seen.
             o.window.set_visible(false);
@@ -1053,6 +1110,7 @@ fn main() -> ExitCode {
         period: Duration::from_micros(16_667),
         frame_due: Instant::now(),
         asked: None,
+        place: None,
         exit: 0,
     };
     if let Err(e) = el.run_app(&mut app) {

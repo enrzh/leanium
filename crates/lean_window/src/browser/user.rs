@@ -1,9 +1,10 @@
-//! Bookmarks, suggestions in the address bar, settings and the tabs to open
-//! again, as far as the browser acts on them.
+//! Bookmarks, the pages that were seen, suggestions in the address bar and
+//! settings, as far as the browser acts on them.
 
 use std::sync::{MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use lean_net::ProfileMode;
 use lean_shell::session::Navigation;
 use lean_style::Url;
 
@@ -14,13 +15,14 @@ use crate::input::{Key, Mods};
 use crate::settings::{Store, FORM, PASSWORDS};
 use crate::ui;
 use crate::urlbar::interpret;
+use crate::visits::{Match, Visits};
 
 /// Suggestions in the list.
 const ROWS: usize = 8;
 /// So long the window title tells what was done.
 const NOTICE: Duration = Duration::from_secs(3);
-/// Time between two looks at whether the tabs to open again have changed.
-const LOOK: Duration = Duration::from_secs(2);
+/// So long after a page was seen that is written to the profile, with all that come until then.
+const KEEP: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 pub(super) struct State {
@@ -31,9 +33,10 @@ pub(super) struct State {
     /// The text they were found for.
     typed: String,
     notice: Option<(String, Instant)>,
-    looked: Option<Instant>,
-    /// The list of tabs as it was written last.
-    session: Vec<u8>,
+    /// What was written in the address bar for the user, and where it leads.
+    whole: Option<(String, String)>,
+    /// When the pages that were seen are written.
+    keep_at: Option<Instant>,
 }
 
 impl State {
@@ -44,6 +47,16 @@ impl State {
     pub(super) fn forget(&mut self) {
         self.found.clear();
         self.at = None;
+        self.whole = None;
+    }
+
+    pub(super) fn keeps_at(&self) -> Option<Instant> {
+        self.keep_at
+    }
+
+    /// Where this text leads if it was completed.
+    pub(super) fn completed(&self, text: &str) -> Option<String> {
+        self.whole.as_ref().filter(|w| w.0 == text).map(|w| w.1.clone())
     }
 }
 
@@ -143,8 +156,6 @@ impl Browser {
         if key == "search" && !value.is_empty() {
             self.options.search_url = value.to_owned();
         }
-        self.user.session.clear();
-        self.user.looked = None;
         self.tell(if kept { "Setting saved".into() } else { "Set until this window closes".into() });
         true
     }
@@ -172,6 +183,17 @@ impl Browser {
         }
         if pairs.iter().any(|p| p.0 == "import" && p.1 == "bookmarks") {
             self.choose_file(Wanted::Bookmarks);
+            return true;
+        }
+        if pairs.iter().any(|p| p.0 == "history" && p.1 == "open") {
+            self.load(index, Navigation::to("about:history"), Kind::New, now);
+            return true;
+        }
+        if pairs.iter().any(|p| p.0 == "clear-history" && p.1 == "yes") {
+            self.forget_visits();
+            self.forget_closed();
+            self.tell("History deleted".into());
+            self.load(index, Navigation::to("about:settings"), Kind::Replace, now);
             return true;
         }
         let mut all = true;
@@ -208,12 +230,17 @@ impl Browser {
         true
     }
 
-    /// A click in the list of bookmarks is as good as typing the address: the
-    /// list is a `data:` page, which may not lead to the local network.
+    /// A click in the list of bookmarks or of pages that were seen is as good as typing the
+    /// address: the list is a `data:` page, which may not lead to the local network.
     pub(super) fn from_list(&self, index: usize, from_loading: bool, to: &mut Navigation) {
         let shown = self.tabs.get(index).and_then(|t| t.shown.as_ref()).filter(|_| !from_loading);
         // No web page can have this address.
-        if shown.is_some_and(|s| s.info.url == "about:bookmarks") && self.store().bookmarks.contains(&to.url) {
+        let ours = shown.is_some_and(|s| match s.info.url.as_str() {
+            "about:bookmarks" => self.store().bookmarks.contains(&to.url),
+            "about:history" => self.store().visits.contains(&to.url),
+            _ => false,
+        });
+        if ours {
             *to = Navigation { url: std::mem::take(&mut to.url), touched: to.touched, ..Navigation::default() };
         }
     }
@@ -223,8 +250,22 @@ impl Browser {
     /// The user has changed the text of the address bar.
     pub(super) fn suggest(&mut self) {
         let typed = self.edit.text().to_owned();
-        let found = self.store().bookmarks.matching(&typed, ROWS);
-        self.user.found = found;
+        let mut found = {
+            let store = self.store();
+            let mut found = store.bookmarks.matching(&typed, ROWS);
+            found.extend(store.visits.matching(&typed, 2 * ROWS));
+            found
+        };
+        // Bookmarks come first among the same.
+        found.sort_by_key(|m| m.rank);
+        let mut rows: Vec<(String, String)> = Vec::new();
+        for Match { url, title, .. } in found {
+            if rows.len() < ROWS && rows.iter().all(|r| r.0 != url) {
+                rows.push((url, title));
+            }
+        }
+        self.user.whole = None;
+        self.user.found = rows;
         self.user.typed = typed;
         self.user.at = None;
         self.dirty = true;
@@ -304,24 +345,84 @@ impl Browser {
         Some(Above::new((px(ui::URL_X), px(ui::HEIGHT)), pixels, size.0))
     }
 
-    // ----- tabs to open again -----
-
-    /// Writes the list of tabs if it has changed and the user wants them back.
-    pub(super) fn keep_session(&mut self, now: Instant) {
-        if self.user.looked.is_some_and(|t| now < t + LOOK) || self.tabs.is_empty() {
+    /// Writes the rest of the host that the user goes to most behind what he has typed. It is
+    /// marked, so that the next letter is in its place and Backspace takes it away.
+    pub(super) fn complete(&mut self) {
+        let typed = self.edit.text().to_owned();
+        if self.composing.is_some() || self.edit.caret() != typed.len() {
             return;
         }
-        self.user.looked = Some(now);
-        self.write_session();
+        let Some((host, url)) = self.store().visits.site(&typed) else { return };
+        let Some(rest) = host.get(typed.len()..) else { return };
+        let whole = format!("{typed}{rest}");
+        self.edit.set(&whole);
+        self.edit.select(typed.len(), whole.len());
+        // The list still belongs to it.
+        self.user.typed.clone_from(&whole);
+        self.user.whole = Some((whole, url));
+        (self.dirty, self.toolbar_dirty) = (true, true);
     }
 
-    pub(super) fn write_session(&mut self) {
-        if self.tabs.is_empty() || !self.store().settings.restore_tabs {
-            return;
-        }
-        let bytes = self.saved().to_bytes();
-        if bytes != self.user.session && self.shared.client.profile().write_own("session", &bytes).is_ok() {
-            self.user.session = bytes;
+    // ----- pages that were seen -----
+
+    /// The page of this tab is another one than before.
+    pub(super) fn visited(&mut self, index: usize) {
+        self.note_page(index, |v, url, title| v.add(url, title, seconds()));
+    }
+
+    /// It has another title.
+    pub(super) fn renamed(&mut self, index: usize) {
+        self.note_page(index, |v, url, title| v.rename(url, title));
+    }
+
+    fn note_page(&mut self, index: usize, note: impl FnOnce(&mut Visits, &str, &str) -> bool) {
+        let shown = self.tabs.get(index).and_then(|t| t.shown.as_ref()).filter(|s| !s.info.failed);
+        let Some(s) = shown else { return };
+        let changed = note(&mut self.store().visits, &s.info.url, &s.info.title);
+        if changed && self.shared.client.profile().mode() == ProfileMode::ReadWrite {
+            self.user.keep_at.get_or_insert_with(|| Instant::now() + KEEP);
         }
     }
+
+    pub(super) fn keep_visits(&mut self, now: Instant) {
+        if self.user.keep_at.is_some_and(|t| now >= t) {
+            self.write_visits();
+        }
+    }
+
+    pub(super) fn write_visits(&mut self) {
+        if self.user.keep_at.take().is_some() {
+            self.store().visits.keep(self.shared.client.profile());
+        }
+    }
+
+    pub(super) fn forget_visits(&mut self) {
+        self.user.keep_at = None;
+        self.user.forget();
+        self.store().visits.clear(self.shared.client.profile());
+    }
+
+    /// Shows a page of the browser itself: in the tab that has it, or a new one.
+    pub(super) fn open_own(&mut self, url: &str, now: Instant) {
+        if let Some(at) = self.tabs.iter().position(|t| t.url() == url) {
+            self.select_tab(at, now);
+            // It is made anew each time.
+            if at == self.active && url != "about:settings" {
+                self.reload(false, now);
+            }
+        } else if self.tabs.len() > self.active && self.url() == "about:newtab" && !self.loading() {
+            self.navigate(url, now);
+        } else {
+            self.open_tab(url, false, now);
+        }
+    }
+
+    /// Asks the user for a file to show.
+    pub(super) fn open_file(&mut self) {
+        self.choose_file(Wanted::Page);
+    }
+}
+
+fn seconds() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO).as_secs()
 }
