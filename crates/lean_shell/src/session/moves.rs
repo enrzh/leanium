@@ -247,7 +247,7 @@ impl View {
         let (Some(styles), Some(layout), Some(fonts)) = (&mut self.styles, &self.layout, &self.fonts) else { return false };
         self.moves.driven = Some((self.geometry, self.scroll));
         let (index, scroll, start, scrolls) = (&self.index, self.scroll, self.start, &self.scrolls);
-        let mut scopes = Scopes::new();
+        let mut scopes = Scopes::default();
         let moved = styles.drive(|styles, node, line| {
             Places { doc, styles, layout, fonts, index, scroll, start, scrolls }.along(node, line, &mut scopes)
         });

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use lean_dom::NodeId;
+use lean_layout::ScrollBox;
 use lean_style::{
     Direction, Display, LengthOrAuto, Line, LineAxis, LineInset, LineScroller, Overflow, RangeEdge, RangeName, Timeline, WritingMode,
 };
@@ -17,8 +18,23 @@ const MAX_SCOPE: usize = 50_000;
 /// Less than this cannot be scrolled.
 const LEAST: f32 = 0.01;
 
-/// The names found for `timeline-scope`, which many animations may ask for at once.
-pub(crate) type Scopes = HashMap<(NodeId, Rc<str>), Option<Source>>;
+/// What is found once for all animations of a page as it is now, as many of them may ask for it.
+#[derive(Default)]
+pub(crate) struct Scopes {
+    /// The names of `timeline-scope`.
+    names: HashMap<(NodeId, Rc<str>), Option<Source>>,
+    /// All that scrolls, once somebody has asked for one of them.
+    boxes: Option<HashMap<NodeId, ScrollBox>>,
+}
+
+impl Scopes {
+    /// The box of an element that scrolls; `all` lists them.
+    fn scroller(&mut self, node: NodeId, all: impl FnOnce() -> Vec<ScrollBox>) -> Option<ScrollBox> {
+        // Of two for one element the first one counts.
+        let boxes = self.boxes.get_or_insert_with(|| all().into_iter().rev().map(|b| (b.node, b)).collect());
+        boxes.get(&node).copied()
+    }
+}
 
 /// What a timeline is about.
 #[derive(Clone)]
@@ -63,9 +79,9 @@ impl Places<'_> {
             Timeline::View(axis, inset) => Source::Subject(node, *axis, inset.clone()),
         };
         let (port, places) = match source {
-            Source::Scroller(of, axis) => (self.port(of, axis)?.0, None),
+            Source::Scroller(of, axis) => (self.port(of, axis, scopes)?.0, None),
             Source::Subject(subject, axis, inset) => {
-                let (port, across) = self.port(self.nearest(subject), axis)?;
+                let (port, across) = self.port(self.nearest(subject), axis, scopes)?;
                 let r = self.layout.node_rect_with(subject, &mut self.index.borrow_mut())?;
                 let (from, to) = if across { (r.x, r.right()) } else { (r.y, r.bottom()) };
                 let start = if port.back { port.to - to } else { from - port.from };
@@ -127,7 +143,7 @@ impl Places<'_> {
 
     /// What is scrolled, and whether that is sideways. `None` if there is nothing to
     /// scroll.
-    fn port(&self, of: Option<NodeId>, axis: LineAxis) -> Option<(Port, bool)> {
+    fn port(&self, of: Option<NodeId>, axis: LineAxis, scopes: &mut Scopes) -> Option<(Port, bool)> {
         let style = of.or_else(|| self.doc.document_element()).and_then(|n| self.styles.get(n))?;
         let upright = style.text.writing_mode == WritingMode::HorizontalTb;
         let across = match axis {
@@ -139,7 +155,7 @@ impl Places<'_> {
         let along = |x: f32, y: f32| if across { x } else { y };
         let (from, size, content, offset, mut back) = match of {
             Some(node) => {
-                let b = self.layout.scroll_boxes().into_iter().find(|b| b.node == node)?;
+                let b = scopes.scroller(node, || self.layout.scroll_boxes())?;
                 let back = across && style.text.direction == Direction::Rtl;
                 let (from, size) = (along(b.rect.x, b.rect.y), along(b.rect.width, b.rect.height));
                 (from, size, along(b.content.width, b.content.height), along(b.offset.x, b.offset.y), back)
@@ -176,7 +192,7 @@ impl Places<'_> {
                     // With several, nobody knows which one is meant.
                     first.filter(|_| all.next().is_none())
                 };
-                return scopes.entry((n, name.clone())).or_insert_with(find).clone();
+                return scopes.names.entry((n, name.clone())).or_insert_with(find).clone();
             }
         }
         None
@@ -215,7 +231,24 @@ fn share(at: f32, from: f32, to: f32, most: f32) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::share;
+    use std::cell::Cell;
+
+    use lean_dom::NodeId;
+
+    use super::{share, Scopes};
+
+    #[test]
+    fn what_scrolls_is_listed_once_for_all_animations() {
+        let (listed, mut scopes) = (Cell::new(0), Scopes::default());
+        for i in 1..100 {
+            let all = || {
+                listed.set(listed.get() + 1);
+                Vec::new()
+            };
+            assert!(scopes.scroller(NodeId::from_index(i).unwrap(), all).is_none());
+        }
+        assert_eq!(listed.get(), 1);
+    }
 
     #[test]
     fn a_share_of_the_way() {
