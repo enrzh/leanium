@@ -69,6 +69,12 @@ impl Whole {
         Whole::of(place.within(&outer))
     }
 
+    /// The box on the page around all of it, also what is cut off: it says how far away the
+    /// frame is, which nothing of `clip` does if none of it is seen.
+    pub fn bounds(&self) -> [f32; 4] {
+        around(self.turn, self.area)
+    }
+
     /// The box on the page around something in the frame.
     pub fn part(&self, [x, y, width, height]: [f32; 4]) -> [f32; 4] {
         let (x, y) = led(self.turn, (x, y));
@@ -484,6 +490,7 @@ mod tests {
         assert_eq!((inner.place((260.0, 40.0)).1, inner.place((310.0, 60.0)).1), (false, false));
         let hidden = outer.inner(Place::new(1, [0.0, 500.0, 10.0, 10.0]));
         assert!(hidden.clip[3] == 0.0 && !hidden.place((105.0, 555.0)).1);
+        assert_eq!(hidden.bounds(), hidden.area);
         // A frame in between cuts off more, but nothing brings back what is cut off.
         let cut = |clip| outer.inner(Place { clip, ..Place::new(1, [10.0, 10.0, 50.0, 50.0]) }).clip;
         assert_eq!(cut([10.0, 10.0, 20.0, 5.0]), [110.0, 60.0, 20.0, 5.0]);
@@ -496,7 +503,7 @@ mod tests {
         // A quarter to the right, and twice as large: it goes down and to the left.
         let turn = Turn::new([0.0, 2.0, -2.0, 0.0]);
         let outer = Whole::of(Place::turned(1, [300.0, 50.0, 100.0, 60.0], turn));
-        assert_eq!(outer.clip, [180.0, 50.0, 120.0, 200.0]);
+        assert_eq!((outer.clip, outer.bounds()), ([180.0, 50.0, 120.0, 200.0], outer.clip));
         assert_eq!(outer.place((280.0, 70.0)), ((10.0, 10.0), true));
         assert!(!outer.place((310.0, 70.0)).1);
         let inner = outer.inner(Place::new(2, [20.0, 10.0, 30.0, 30.0]));

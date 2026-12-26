@@ -153,7 +153,10 @@ impl Far {
 
     /// How far a frame is from what the user sees. One that is nowhere is farther than all.
     fn gap(&self, number: u32) -> f32 {
-        self.whole(number).map_or(f32::INFINITY, |w| gap(w.area[1], w.area[3], self.scroll.1, self.tall))
+        self.whole(number).map_or(f32::INFINITY, |w| {
+            let [_, top, _, height] = w.bounds();
+            gap(top, height, self.scroll.1, self.tall)
+        })
     }
 
     /// Gives frames that wait their turn, the nearest first.

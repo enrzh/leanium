@@ -28,7 +28,8 @@ impl Patience {
     /// Time has passed in which the process may have waited for the user, or for a server.
     pub fn passes(&mut self, from: Instant, to: Instant, for_user: bool, for_server: bool) {
         if for_user || for_server {
-            self.renew(from);
+            // Silence begins where that may have ended.
+            self.renew(to);
         }
         if !for_user {
             self.whole = self.whole.saturating_sub(to.saturating_duration_since(from));
@@ -75,6 +76,25 @@ mod tests {
         // The user may think for as long as he likes.
         assert_eq!(waits(true, false), Duration::from_secs(3600));
         assert_eq!(waits(true, true), Duration::from_secs(3600));
+    }
+
+    /// The thread may get its turn late.
+    #[test]
+    fn one_long_wait_for_somebody_else_is_no_silence() {
+        for (for_user, for_server) in [(true, false), (false, true)] {
+            let mut patience = Patience::new(SILENCE, WHOLE);
+            let start = Instant::now();
+            patience.renew(start);
+            let end = start + SILENCE * 2;
+            patience.passes(start, end, for_user, for_server);
+            assert!(!patience.is_over(end) && !patience.is_over(end + SILENCE - STEP));
+            assert!(patience.is_over(end + SILENCE));
+        }
+        let mut patience = Patience::new(SILENCE, WHOLE);
+        let start = Instant::now();
+        patience.renew(start);
+        patience.passes(start, start + SILENCE * 2, false, false);
+        assert!(patience.is_over(start + SILENCE * 2));
     }
 
     #[test]
