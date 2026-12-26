@@ -134,7 +134,7 @@
       for (let child = element.lastChild; child; child = child.previousSibling) {
         if (details && child !== element.querySelector(':scope > summary')) continue;
         if (host && !child.assignedSlot) continue;
-        todo.push({ node: child, style, inSelect, svgText: text, end: null });
+        listPush(todo, { node: child, style, inSelect, svgText: text, end: null });
       }
     };
 
@@ -143,7 +143,7 @@
       enter(root, top, root.localName === 'select', root.namespaceURI !== SVG || root.localName === 'text');
     }
     while (todo.length) {
-      const item = todo.pop();
+      const item = listPop(todo);
       if (item.end) {
         item.end();
         continue;
@@ -167,7 +167,7 @@
       if (inSelect) {
         if (html && name === 'optgroup') {
           block(1);
-          todo.push({ end: () => block(1) });
+          listPush(todo, { end: () => block(1) });
         }
         enter(node, item.style, true, true);
         continue;
@@ -185,33 +185,33 @@
         const count = html && name === 'p' ? 2 : /^(?:inline|contents|ruby|math|table-(?:row|cell|column|header|footer))/.test(display) ? 0 : 1;
         if (count) {
           block(count);
-          ends.push(() => block(count));
+          listPush(ends, () => block(count));
         }
       }
       if (display === 'table-row') {
         if (rows++ && visible) hard('\n');
         const outer = cells;
         cells = 0;
-        ends.push(() => { cells = outer; });
+        listPush(ends, () => { cells = outer; });
       } else if (display === 'table-cell') {
         if (cells++ && visible) hard('\t');
       } else if (display === 'table' || display === 'inline-table') {
         const outer = [rows, cells];
         rows = 0;
         cells = 0;
-        ends.push(() => { rows = outer[0]; cells = outer[1]; });
+        listPush(ends, () => { rows = outer[0]; cells = outer[1]; });
       }
       // A box in a line that is one piece: spaces around it stay.
       const replaced = html && /^(?:audio|canvas|embed|iframe|img|input|object|select|textarea|video)$/.test(name);
       if (visible && (display.startsWith('inline-') || (display === 'inline' && (replaced || name === 'svg')))) {
         if (space) flush();
         start = true;
-        ends.push(() => {
+        listPush(ends, () => {
           space = false;
           start = false;
         });
       }
-      if (ends.length) todo.push({ end: () => { for (let i = ends.length - 1; i >= 0; i--) ends[i](); } });
+      if (ends.length) listPush(todo, { end: () => { for (let i = ends.length - 1; i >= 0; i--) ends[i](); } });
       if (!(html && closed.test(name))) enter(node, style, html && name === 'select', item.svgText);
     }
     return out;

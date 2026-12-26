@@ -11,7 +11,7 @@
   const FORM = 'application/x-www-form-urlencoded';
   // Numbers that need not be whole. What is not above `floor` is ignored.
   const real = (proto, list, fallback = 0, floor = -Infinity) => {
-    for (const name of list.split(' ')) {
+    for (const name of each(list.split(' '))) {
       accessor(proto, name,
         function get() {
           const n = realOf(ownAttr(this, name));
@@ -62,18 +62,18 @@
         const name = ownAttr(e, 'name');
         if (!name) return ownAttr(e, 'required') !== null && !e.checked;
         const { form } = e;
-        const group = [...(form ?? e.getRootNode()).querySelectorAll('input[type="radio" i]')].filter((x) => ownAttr(x, 'name') === name && x.form === form);
-        if (!group.includes(e)) group.push(e);
-        return group.some((x) => ownAttr(x, 'required') !== null) && !group.some((x) => x.checked);
+        const group = listFilter([...each((form ?? e.getRootNode()).querySelectorAll('input[type="radio" i]'))], (x) => ownAttr(x, 'name') === name && x.form === form);
+        if (!group.includes(e)) listPush(group, e);
+        return listSome(group, (x) => ownAttr(x, 'required') !== null) && !listSome(group, (x) => x.checked);
       }
       if (ownAttr(e, 'required') === null) return false;
       if (type === 'checkbox') return !e.checked;
       if (type === 'file') return e.files.length === 0;
       if (type === 'select') {
         const all = e.options;
-        const [first] = all;
+        const { 0: first } = all;
         const placeholder = !e.multiple && e.size <= 1 && first !== undefined && first.value === '' && first.parentNode === e ? first : null;
-        return ![...e.selectedOptions].some((o) => o !== placeholder && !o.disabled);
+        return !listSome([...each(e.selectedOptions)], (o) => o !== placeholder && !o.disabled);
       }
       return !noEmptiness.test(type) && ownAttr(e, 'readonly') === null && value === '';
     };
@@ -86,15 +86,15 @@
       out.valueMissing = !isDisabled(e) && missing(e, type, value);
       if (localName !== 'input' || value === '') return out;
       const text = /^(?:text|search|tel|url|email|password)$/.test(type);
-      const values = type === 'email' && ownAttr(e, 'multiple') !== null ? value.split(',').map((v) => v.trim()) : [value];
-      if (type === 'email') out.typeMismatch = !values.every((v) => EMAIL.test(v));
+      const values = type === 'email' && ownAttr(e, 'multiple') !== null ? listMap(value.split(','), (v) => v.trim()) : [value];
+      if (type === 'email') out.typeMismatch = !listEvery(values, (v) => EMAIL.test(v));
       else if (type === 'url') out.typeMismatch = native.url(value) === null;
       const pattern = text ? ownAttr(e, 'pattern') : null;
       if (pattern !== null) {
         try {
           new RegExp(pattern, 'v');
           const whole = new RegExp(`^(?:${pattern})$`, 'v');
-          out.patternMismatch = !values.every((v) => whole.test(v));
+          out.patternMismatch = !listEvery(values, (v) => whole.test(v));
         } catch {}
       }
       const read = numbersOf[type];
@@ -102,7 +102,7 @@
       const n = read(value);
       if (Number.isNaN(n)) return out;
       const limit = (name) => read((ownAttr(e, name) ?? '').trim());
-      const [min, max] = [limit('min'), limit('max')];
+      const { 0: min, 1: max } = [limit('min'), limit('max')];
       const least = type === 'range' && Number.isNaN(min) ? 0 : min;
       const most = type === 'range' && Number.isNaN(max) ? Math.max(100, least) : max;
       if (type === 'time' && most < least) out.rangeUnderflow = out.rangeOverflow = n > most && n < least;
@@ -112,7 +112,7 @@
       }
       const step = (ownAttr(e, 'step') ?? '').trim();
       if (/^any$/i.test(step)) return out;
-      const [usual, scale, start] = stepsOf[type];
+      const { 0: usual, 1: scale, 2: start } = stepsOf[type];
       const own = numbersOf.number(step);
       const size = (own > 0 ? own : usual) * scale;
       const initialValue = read(ownAttr(e, 'value') ?? '');
@@ -127,7 +127,7 @@
     const examine = (controls, show = false) => {
       let right = true;
       let first = null;
-      for (const e of controls) {
+      for (const e of each(controls)) {
         if (internals.isValid(e) !== false) continue;
         right = false;
         if (dispatch(e, new Event('invalid', { cancelable: true }), true)) first ??= e;
@@ -177,33 +177,32 @@
       return id ? this.getRootNode().getElementById?.(id) ?? null : this.closest('form');
     },
     get labels() {
-      const byId = this.id ? [...document.querySelectorAll(`label[for="${CSS.escape(this.id)}"]`)] : [];
+      const byId = this.id ? [...each(document.querySelectorAll(`label[for="${CSS.escape(this.id)}"]`))] : [];
       const around = this.closest('label');
-      return native.nodeList(this, around && !byId.includes(around) ? [...byId, around] : byId);
+      return native.nodeList(this, around && !byId.includes(around) ? [...each(byId), around] : byId);
     },
   };
   // The controls of a form in the order of the tree, also those that are
   // elsewhere and name it.
   const controlsOf = (form) => {
-    const kinds = ['button, fieldset, input:not([type=image i]), object, output, select, textarea', ...formNames];
+    const kinds = ['button, fieldset, input:not([type=image i]), object, output, select, textarea', ...each(formNames)];
     const id = form.id;
     const all = [];
-    for (const e of form.querySelectorAll(kinds.join())) {
-      if (ownAttr(e, 'form') === null || ownAttr(e, 'form') === id) all.push(e);
+    for (const e of each(form.querySelectorAll(kinds.join()))) {
+      if (ownAttr(e, 'form') === null || ownAttr(e, 'form') === id) listPush(all, e);
     }
     if (id === '' || !form.isConnected) return all;
-    const others = [...form.getRootNode().querySelectorAll(`[form="${CSS.escape(id)}"]`)]
-      .filter((e) => !form.contains(e) && e.matches(kinds.join()));
+    const others = listFilter([...each(form.getRootNode().querySelectorAll(`[form="${CSS.escape(id)}"]`))], (e) => !form.contains(e) && e.matches(kinds.join()));
     if (others.length === 0) return all;
-    return [...all, ...others].sort((a, b) => (a.compareDocumentPosition(b) & 4 ? -1 : 1));
+    return listSort([...each(all), ...each(others)], (a, b) => (a.compareDocumentPosition(b) & 4 ? -1 : 1));
   };
   // One, a list of several, or undefined.
   const controlNamed = (all, name) => {
-    const found = all.filter((e) => e.id === name || ownAttr(e, 'name') === name);
+    const found = listFilter(all, (e) => e.id === name || ownAttr(e, 'name') === name);
     return found.length < 2 ? found[0] : asList('RadioNodeList', found);
   };
   internals.formControl = (form, name) => controlNamed(controlsOf(form), name)
-    ?? controlNamed([...form.querySelectorAll('img')], name);
+    ?? controlNamed([...each(form.querySelectorAll('img'))], name);
   const popoverTarget = {
     get popoverTargetElement() { return internals.elementNamed(this, 'popovertarget'); },
     set popoverTargetElement(v) { internals.nameElement(this, 'popovertarget', v); },
@@ -215,14 +214,14 @@
     let now = inputFiles.get(input);
     const told = rare(6).chosenFiles(input);
     const ids = [];
-    if (told) for (let i = 0; i < told.length; i += 5) ids[ids.length] = told[i];
-    const same = now?.ids && now.ids.length === ids.length && now.ids.every((id, i) => id === ids[i]);
+    if (told) for (let i = 0; i < told.length; i += 5) listPush(ids, told[i]);
+    const same = now?.ids && now.ids.length === ids.length && listEvery(now.ids, (id, i) => id === ids[i]);
     if (!now || (told && !same)) {
-      const list = ids.map((id, i) => {
-        const [, name, size, type, lastModified] = told.slice(i * 5, i * 5 + 5);
+      const list = listMap(ids, (id, i) => {
+        const { 1: name, 2: size, 3: type, 4: lastModified } = listSlice(told, i * 5, i * 5 + 5);
         return new (the('File'))(only, name, { file: [id, 0, size], type, lastModified });
       });
-      inputFiles.set(input, now = { ids: told && ids, list: Object.freeze(asList('FileList', list)) });
+      inputFiles.set(input, now = { ids: told && ids, list: freeze(asList('FileList', list)) });
     }
     return now.list;
   };
@@ -232,8 +231,8 @@
       const file = list[i];
       if (!internals.isFile(file)) throw new TypeError('the list has something that is not a File');
       const id = internals.fileId(file);
-      if (id === undefined) parts.push(file.name, file.type, internals.blobBytes(file));
-      else parts.push(id);
+      if (id === undefined) listAdd(parts, file.name, file.type, internals.blobBytes(file));
+      else listPush(parts, id);
     }
     inputFiles.set(input, { list });
     rare(6).filesSet(input, parts);
@@ -248,7 +247,7 @@
     if (!(key in all)) all[key] = value;
   };
   const urlPart = (proto, names) => {
-    for (const name of names) {
+    for (const name of each(names)) {
       accessor(proto, name,
         function get() { return native.url(this.href)?.[URL_PARTS.indexOf(name)] ?? (name === 'protocol' ? ':' : ''); },
         function set(v) {
@@ -257,7 +256,7 @@
         });
     }
   };
-  const optionsOf = (select) => [...select.querySelectorAll('option')];
+  const optionsOf = (select) => [...each(select.querySelectorAll('option'))];
   const rowMembers = {
     get rows() { return this.querySelectorAll(':scope > tr'); },
     insertRow(index = -1) {
@@ -278,7 +277,7 @@
 
   // Handlers that an element has on behalf of the window, with its accessors.
   const forWindow = (p) => {
-    for (const type of windowEvents) {
+    for (const type of each(windowEvents)) {
       if (!('on' + type in p)) defineProperty(p, 'on' + type, getOwnPropertyDescriptor(window, 'on' + type));
     }
   };
@@ -290,7 +289,7 @@
       string(p, 'target rel download type hreflang name ping coords charset rev shape');
       keyword(p, 'referrerPolicy', policies);
       tokenProperty(p, 'relList', 'rel');
-      urlPart(p, URL_PARTS.slice(1));
+      urlPart(p, listSlice(URL_PARTS, 1));
       define(p, {
         toString() { return this.href; },
         get text() { return this.textContent; },
@@ -303,7 +302,7 @@
       bool(p, 'noHref');
       keyword(p, 'referrerPolicy', policies);
       tokenProperty(p, 'relList', 'rel');
-      urlPart(p, URL_PARTS.slice(1));
+      urlPart(p, listSlice(URL_PARTS, 1));
     },
     HTMLBaseElement(p) { actionOf(p, 'href'); string(p, 'target'); },
     HTMLLinkElement(p) {
@@ -356,9 +355,9 @@
       string(p, 'name');
       define(p, {
         assignedNodes(options) { return rare(5).assigned(this, !!options?.flatten); },
-        assignedElements(options) { return rare(5).assigned(this, !!options?.flatten).filter((n) => n instanceof Element); },
+        assignedElements(options) { return listFilter(rare(5).assigned(this, !!options?.flatten), (n) => n instanceof Element); },
         assign(...nodes) {
-          if (!nodes.every((n) => n instanceof Element || n instanceof Text)) throw new TypeError('only elements and text have a slot');
+          if (!listEvery(nodes, (n) => n instanceof Element || n instanceof Text)) throw new TypeError('only elements and text have a slot');
           rare(5).assignSlot(this, nodes);
         },
       });
@@ -453,7 +452,7 @@
       keyword(p, 'kind', 'subtitles captions descriptions chapters metadata', 'subtitles', 'metadata');
     },
     HTMLCanvasElement(p) {
-      for (const [name, fallback] of [['width', 300], ['height', 150]]) {
+      for (const { 0: name, 1: fallback } of each([['width', 300], ['height', 150]])) {
         accessor(p, name,
           function get() {
             const n = reflect.integerOf(ownAttr(this, name));
@@ -487,8 +486,8 @@
       define(p, {
         get elements() {
           const all = controlsOf(this);
-          for (const e of all) {
-            for (const name of [ownAttr(e, 'name'), e.id]) {
+          for (const e of each(all)) {
+            for (const name of each([ownAttr(e, 'name'), e.id])) {
               if (name && !(name in all)) defineProperty(all, name, { value: controlNamed(all, name), configurable: true });
             }
           }
@@ -509,23 +508,23 @@
         },
         reset() {
           if (!dispatch(this, new Event('reset', { bubbles: true, cancelable: true }), true)) return;
-          for (const e of this.elements) {
+          for (const e of each(this.elements)) {
             if (e.localName !== 'input') continue;
             if (e.type === 'file') e.value = '';
             else native.setCurrentValue(e, null);
           }
           if (formNames.length === 0) return;
-          for (const e of this.querySelectorAll(formNames.join())) {
+          for (const e of each(this.querySelectorAll(formNames.join()))) {
             const callback = upgraded.get(e)?.formReset;
             if (callback) guarded(() => apply(callback, e, []));
           }
         },
         // Each of them hears about it.
         checkValidity() {
-          return validation().examine([...this.elements]);
+          return validation().examine([...each(this.elements)]);
         },
         reportValidity() {
-          return validation().examine([...this.elements], true);
+          return validation().examine([...each(this.elements)], true);
         },
       });
     },
@@ -577,7 +576,7 @@
           const { type } = this;
           if (type === 'file') {
             if (v !== null && `${v}` !== '') throw new DOMException('only the user can choose a file', 'InvalidStateError');
-            return setFiles(this, Object.freeze(asList('FileList', [])));
+            return setFiles(this, freeze(asList('FileList', [])));
           }
           v = v === null ? '' : `${v}`;
           if (plain.test(type)) {
@@ -598,7 +597,7 @@
           keep(this, 'checked', ownAttr(this, 'checked') !== null);
           if (v && this.type === 'radio' && this.name) {
             const group = (this.form ?? document).querySelectorAll(`input[type=radio i][name="${CSS.escape(this.name)}"][checked]`);
-            for (const other of group) if (other !== this) dropAttr(other, 'checked');
+            for (const other of each(group)) if (other !== this) dropAttr(other, 'checked');
           }
           if ((ownAttr(this, 'checked') !== null) !== !!v) flipAttr(this, 'checked', !!v);
         },
@@ -719,11 +718,11 @@
           return all;
         },
         get length() { return optionsOf(this).length; },
-        set length(n) { for (const o of optionsOf(this).slice(n)) o.remove(); },
+        set length(n) { for (const o of each(listSlice(optionsOf(this), n))) o.remove(); },
         get selectedOptions() {
-          const chosen = optionsOf(this).filter((o) => ownAttr(o, 'selected') !== null);
+          const chosen = listFilter(optionsOf(this), (o) => ownAttr(o, 'selected') !== null);
           if (this.multiple) return chosen;
-          const one = chosen.at(-1) ?? optionsOf(this).find((o) => !o.disabled);
+          const one = listLast(chosen) ?? listFind(optionsOf(this), (o) => !o.disabled);
           return one && !unselected.has(this) ? [one] : [];
         },
         get selectedIndex() {
@@ -731,18 +730,18 @@
           return o ? optionsOf(this).indexOf(o) : -1;
         },
         set selectedIndex(v) {
-          optionsOf(this).forEach((o, i) => flipAttr(o, 'selected', i === v));
+          listEach(optionsOf(this), (o, i) => flipAttr(o, 'selected', i === v));
           if (v < 0) unselected.add(this);
           else unselected.delete(this);
         },
         get value() { return this.selectedOptions[0]?.value ?? ''; },
-        set value(v) { this.selectedIndex = optionsOf(this).findIndex((o) => o.value === `${v}`); },
+        set value(v) { this.selectedIndex = listFindIndex(optionsOf(this), (o) => o.value === `${v}`); },
         add(option, before = null) {
           if (typeof before === 'number') before = optionsOf(this)[before] ?? null;
           (before?.parentNode ?? this).insertBefore(option, before);
         },
         item(i) { return optionsOf(this)[i] ?? null; },
-        namedItem(name) { return optionsOf(this).find((o) => o.id === name) ?? null; },
+        namedItem(name) { return listFind(optionsOf(this), (o) => o.id === name) ?? null; },
         remove(i) {
           if (i === undefined) Element.prototype.remove.call(this);
           else optionsOf(this)[i]?.remove();
@@ -817,7 +816,7 @@
         createTBody() { return this.appendChild(document.createElement('tbody')); },
         createCaption() { return this.caption ?? this.insertBefore(document.createElement('caption'), this.firstChild); },
         insertRow(index = -1) {
-          const body = [...this.tBodies].at(-1) ?? this.createTBody();
+          const body = listLast([...each(this.tBodies)]) ?? this.createTBody();
           return rowMembers.insertRow.call(body, index);
         },
         deleteRow(index) { rowMembers.deleteRow.call(this, index); },
@@ -831,8 +830,8 @@
       emptied(p, 'bgColor');
       define(p, {
         get cells() { return this.querySelectorAll(':scope > td, :scope > th'); },
-        get rowIndex() { return [...this.closest('table')?.rows ?? []].indexOf(this); },
-        get sectionRowIndex() { return [...this.parentNode?.children ?? []].indexOf(this); },
+        get rowIndex() { return [...each(this.closest('table')?.rows ?? [])].indexOf(this); },
+        get sectionRowIndex() { return [...each(this.parentNode?.children ?? [])].indexOf(this); },
         insertCell(index = -1) {
           return this.insertBefore(document.createElement('td'), index < 0 ? null : this.cells[index] ?? null);
         },
@@ -846,7 +845,7 @@
       emptied(p, 'bgColor');
       bool(p, 'noWrap');
       keyword(p, 'scope', 'row col rowgroup colgroup');
-      define(p, { get cellIndex() { return [...this.parentNode?.children ?? []].indexOf(this); } });
+      define(p, { get cellIndex() { return [...each(this.parentNode?.children ?? [])].indexOf(this); } });
     },
     HTMLOListElement(p) { signed(p, 'start', 1); bool(p, 'reversed compact'); string(p, 'type'); },
     HTMLUListElement(p) { bool(p, 'compact'); string(p, 'type'); },
@@ -905,7 +904,7 @@
       [name]: function (...args) {
         if (!new.target) throw new TypeError(`${name} is a constructor`);
         const element = document.createElement(tagName);
-        fill(element, ...args);
+        fill(element, ...each(args));
         return element;
       },
     }[name];

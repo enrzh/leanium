@@ -30,8 +30,8 @@ use std::time::{Duration, Instant};
 use lean_dom::{atoms as a, Document, NodeId};
 use lean_style::Url;
 use lean_js::{
-    DomView, FrameId, FrameInit, FrameOrigin, HostArg, JsError, JsHost, JsRuntime, JsValue, LogLevel, NavigationKind,
-    NavigationRequest, TrustedTypes, Waker,
+    ContentCheck, DomView, FrameId, FrameInit, FrameOrigin, HostArg, JsError, JsHost, JsRuntime, JsValue, LogLevel,
+    NavigationKind, NavigationRequest, TrustedTypes, Waker,
 };
 
 use super::blank::{self, blank};
@@ -218,9 +218,21 @@ struct StandIn {
 }
 
 impl JsHost for StandIn {
-    // No script runs in it.
+    // No script of a page runs in it, only `frames.js`: all that could become
+    // some is refused, first of all `javascript:` URLs.
+    fn has_content_policy(&mut self) -> bool {
+        true
+    }
+
+    fn allows(&mut self, _: &ContentCheck) -> bool {
+        false
+    }
+
+    /// As [`allows`](JsHost::allows) refuses it all, nothing is left to ask for.
+    /// The engine takes the strictest of its documents for those that are gone,
+    /// and this one must not decide that.
     fn trusted_types(&mut self) -> TrustedTypes {
-        TrustedTypes::Required
+        TrustedTypes::Free
     }
 
     fn allows_trusted_policy(&mut self, _: &str, _: bool) -> bool {
@@ -821,5 +833,23 @@ fn arrange(d: &mut Document, elements: &[NodeId]) {
     }
     for &n in elements {
         let _ = d.append_child(root, n);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lean_js::ContentKind;
+
+    /// Whoever gets a `javascript:` URL to a stand-in runs nothing there.
+    #[test]
+    fn no_script_of_a_page_in_a_stand_in() {
+        let windows = Windows::new(Arc::default(), TOP);
+        let (mut host, ..) = windows.top(Clock::skipping(), Arc::new(|| {}));
+        assert!(host.has_content_policy());
+        for kind in [ContentKind::JavascriptUrl, ContentKind::Eval, ContentKind::Handler, ContentKind::Script] {
+            let check = ContentCheck { kind, text: "javascript:1", nonce: "", integrity: "", parser_inserted: false };
+            assert!(!host.allows(&check), "{kind:?}");
+        }
     }
 }

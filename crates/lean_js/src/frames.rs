@@ -828,17 +828,42 @@ pub(crate) fn stranger(scope: &mut v8::PinScope, callback: v8::Local<v8::Object>
     (!Rc::ptr_eq(&from, &home)).then_some(if from.place.dead { GONE } else { from.place.id })
 }
 
-/// `asker(callback)`: what [`stranger`] says, or `undefined`.
+/// Where [`asker`] keeps the number of a frame in an object. Script has no way
+/// to it, not even with the object in its hands.
+fn asker_key<'s>(scope: &v8::PinScope<'s, '_, ()>) -> v8::Local<'s, v8::Private> {
+    v8::Private::for_api(scope, Some(js_name(scope, "lean_js:asker")))
+}
+
+/// `asker(callback, noted)`: notes in the second object what [`stranger`] says,
+/// for [`set_answer`]. Returns whether there was anything to note.
 fn asker(scope: Scope, args: Args, mut rv: Ret) {
-    if let Ok(callback) = v8::Local::<v8::Object>::try_from(args.get(0)) {
+    rv.set_bool(false);
+    let callback = v8::Local::<v8::Object>::try_from(args.get(0));
+    let noted = v8::Local::<v8::Object>::try_from(args.get(1));
+    if let (Ok(callback), Ok(noted)) = (callback, noted) {
         if let Some(from) = stranger(scope, callback) {
-            rv.set_uint32(from);
+            let key = asker_key(scope);
+            let from = v8::Integer::new_from_unsigned(scope, from);
+            noted.set_private(scope, key, from.into());
+            rv.set_bool(true);
         }
     }
 }
 
-/// `answerFor(id)`: a listener comes that this frame has asked for; without an
-/// argument, it is done.
+/// The frame that [`asker`] has noted in an object. A value without such a note
+/// proves nothing, and what comes of it is in the name of nobody.
+fn noted_asker(scope: &mut v8::PinScope, noted: v8::Local<v8::Value>) -> u32 {
+    let Ok(noted) = v8::Local::<v8::Object>::try_from(noted) else {
+        return GONE;
+    };
+    let key = asker_key(scope);
+    let from = noted.get_private(scope, key);
+    let from = from.and_then(|n| v8::Local::<v8::Integer>::try_from(n).ok());
+    from.and_then(|n| u32::try_from(n.value()).ok()).unwrap_or(GONE)
+}
+
+/// `answerFor(noted)`: a listener comes that the frame has asked for which
+/// [`asker`] has noted there; without an argument, it is done.
 fn set_answer(scope: Scope, args: Args, _rv: Ret) {
     let Some((frames, _)) = here(scope) else {
         return;
@@ -852,7 +877,8 @@ fn set_answer(scope: Scope, args: Args, _rv: Ret) {
     }
     let trace = v8::StackTrace::current_stack_trace(scope, WHOLE_STACK);
     let depth = trace.map_or(0, |t| t.get_frame_count());
-    let before = answer_for(scope, args.get(0).uint32_value(scope));
+    let from = noted_asker(scope, args.get(0));
+    let before = answer_for(scope, Some(from));
     frames.askers.borrow_mut().push((depth, before));
 }
 

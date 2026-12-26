@@ -31,22 +31,22 @@
       else if (c === ')' || c === ']' || c === '}') {
         if (depth > 0) depth--;
         if (separator === '}' && c === '}' && depth === 0) {
-          out.push(text.slice(start, i + 1));
+          listPush(out, text.slice(start, i + 1));
           start = i + 1;
         }
       } else if (c === separator && depth === 0) {
-        out.push(text.slice(start, i));
+        listPush(out, text.slice(start, i));
         start = i + 1;
       }
     }
-    if (text.slice(start).trim()) out.push(text.slice(start));
+    if (text.slice(start).trim()) listPush(out, text.slice(start));
     return out;
   };
   const stripComments = (text) => (text.includes('/*') ? text.replace(/\/\*[^]*?(\*\/|$)/g, '') : text);
   // name -> [value, priority]
   const parseDeclarations = (text) => {
     const map = new Map();
-    for (const declaration of splitCss(stripComments(text), ';')) {
+    for (const declaration of each(splitCss(stripComments(text), ';'))) {
       const colon = declaration.indexOf(':');
       if (colon < 1) continue;
       let name = declaration.slice(0, colon).trim();
@@ -66,7 +66,7 @@
   };
   const formatDeclarations = (map) => {
     let out = '';
-    for (const [name, [value, priority]] of map) {
+    for (const { 0: name, 1: { 0: value, 1: priority } } of each(map)) {
       out += `${out && ' '}${name}: ${value}${priority && ' !important'};`;
     }
     return out;
@@ -74,7 +74,7 @@
 
   // Not a literal here, as that would stay in memory with the function.
   const cssNames = () => native.cssNames().split(' ');
-  const cssNameSet = () => (cssNameSet.set ??= new Set(cssNames()));
+  const cssNameSet = () => (cssNameSet.set ??= new Set(each(cssNames())));
 
   // A value as CSSOM shows it, or `undefined` if the property does not take it.
   // Pages set the same few properties over and over: what the host has said is
@@ -108,7 +108,7 @@
     return text;
   };
   const checked = (map) => {
-    for (const [name, one] of map) {
+    for (const { 0: name, 1: one } of each(map)) {
       const value = checkedValue(name, one[0]);
       if (value === undefined) map.delete(name);
       else one[0] = value;
@@ -154,7 +154,7 @@
         const { loose } = this.#source;
         if (!loose) return expandShorthands(checked(map), checkedValue);
         if (typeof loose === 'function') {
-          for (const [name, one] of map) {
+          for (const { 0: name, 1: one } of each(map)) {
             const value = one[1] ? undefined : loose(name, one[0]);
             if (value === undefined) map.delete(name);
             else one[0] = value;
@@ -162,7 +162,7 @@
         }
         return map;
       }
-      #names() { return this.#computed ? longhands ??= cssNames().filter((name) => name[0] !== '-' && !shorthand.test(name)) : [...this.#read().keys()]; }
+      #names() { return this.#computed ? longhands ??= listFilter(cssNames(), (name) => name[0] !== '-' && !shorthand.test(name)) : [...each(this.#read().keys())]; }
       #write(map) {
         this.#map = map;
         this.#text = formatStyle(map, checkedValue);
@@ -207,7 +207,7 @@
         const names = !loose && longhandsOf(name);
         const parts = names && splitShorthand(name, value, names, checkedValue);
         if (parts) {
-          if (!map.has(name) && names.every((long, i) => map.get(long)?.[0] === parts[i] && map.get(long)[1] === priority)) return;
+          if (!map.has(name) && listEvery(names, (long, i) => map.get(long)?.[0] === parts[i] && map.get(long)[1] === priority)) return;
           map.delete(name);
           for (let i = 0; i < names.length; i++) {
             map.delete(names[i]);
@@ -223,9 +223,9 @@
       }
       #dropLonghands(map, name) {
         map.delete(name);
-        for (const long of longhandsOf(name) ?? []) map.delete(long);
+        for (const long of each(longhandsOf(name) ?? [])) map.delete(long);
         if (/^(margin|padding|border|background|font|flex|grid|transition|animation|inset|list-style|outline|text-decoration|mask|columns?)$/.test(name)) {
-          for (const other of map.keys()) if (other.startsWith(name + '-')) map.delete(other);
+          for (const other of each(map.keys())) if (other.startsWith(name + '-')) map.delete(other);
         }
       }
       removeProperty(name) {
@@ -258,7 +258,7 @@
     tag(CSSStyleDeclaration);
     const heirOf = (name) => {
       const made = { [name]: class extends CSSStyleDeclaration {
-        constructor(key = undefined, ...rest) { guard(key); super(heir, ...rest); }
+        constructor(key = undefined, ...rest) { guard(key); super(heir, ...each(rest)); }
       } }[name];
       tag(made);
       return made;
@@ -270,7 +270,7 @@
       configurable: true,
     });
     const fill = ({ prototype }, names) => {
-      for (const name of names) {
+      for (const name of each(names)) {
         const accessor = property(name);
         const camel = name.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
         defineProperty(prototype, name, accessor);
@@ -288,7 +288,7 @@
       + 'font-feature-settings font-variation-settings font-named-instance font-display font-language-override ascent-override '
       + 'descent-override line-gap-override').split(' '));
     const CSSPositionTryDescriptors = heirOf('CSSPositionTryDescriptors');
-    fill(CSSPositionTryDescriptors, cssNames().filter((name) => /^(?:margin|inset|top$|right$|bottom$|left$|(?:min-|max-)?(?:width|height|(?:block|inline)-size)$|(?:align|justify|place)-self$|position-a)/.test(name)));
+    fill(CSSPositionTryDescriptors, listFilter(cssNames(), (name) => /^(?:margin|inset|top$|right$|bottom$|left$|(?:min-|max-)?(?:width|height|(?:block|inline)-size)$|(?:align|justify|place)-self$|position-a)/.test(name)));
     return { CSSStyleDeclaration, CSSStyleProperties, CSSPageDescriptors, CSSFontFaceDescriptors, CSSPositionTryDescriptors };
   });
   // What `@page` takes.
@@ -297,11 +297,11 @@
     switch (name) {
       case 'size': {
         const parts = lower.split(/\s+/);
-        const turned = parts.filter((v) => v === 'portrait' || v === 'landscape');
-        const paper = parts.filter((v) => /^(?:a[345]|b[45]|jis-b[45]|letter|legal|ledger)$/.test(v));
+        const turned = listFilter(parts, (v) => v === 'portrait' || v === 'landscape');
+        const paper = listFilter(parts, (v) => /^(?:a[345]|b[45]|jis-b[45]|letter|legal|ledger)$/.test(v));
         if (lower === 'auto') return lower;
-        if (turned.length < 2 && paper.length < 2 && turned.length + paper.length === parts.length) return [...paper, ...turned].join(' ');
-        if (parts.length > 2 || parts.some((v) => /^-|%/.test(v) || checkedValue('margin-top', v) === undefined || v === 'auto')) return undefined;
+        if (turned.length < 2 && paper.length < 2 && turned.length + paper.length === parts.length) return [...each(paper), ...each(turned)].join(' ');
+        if (parts.length > 2 || listSome(parts, (v) => /^-|%/.test(v) || checkedValue('margin-top', v) === undefined || v === 'auto')) return undefined;
         return parts[0] === parts[1] ? parts[0] : lower;
       }
       case 'page-orientation': return /^(?:upright|rotate-left|rotate-right)$/.test(lower) ? lower : undefined;
@@ -345,7 +345,7 @@
     let first = true;
     const push = (end, block) => {
       const part = text.slice(start, end).trim();
-      if (part !== '' && part !== ';') out.push(declarations ? [part, block] : part);
+      if (part !== '' && part !== ';') listPush(out, declarations ? [part, block] : part);
       start = end;
       first = true;
       at = false;
@@ -408,18 +408,18 @@
       constructor(key = undefined, text = undefined, changed = undefined) {
         guard(key);
         this.#changed = changed;
-        this.#set(splitCss(`${text ?? ''}`, ',').map(mediaQuery));
+        this.#set(listMap(splitCss(`${text ?? ''}`, ','), mediaQuery));
       }
       // The numbers are its own properties, as few lists ever change.
       #set(list) {
         const old = this.#list.length;
         this.#list = list;
-        list.forEach((value, i) => defineProperty(this, i, { value, enumerable: true, configurable: true }));
+        listEach(list, (value, i) => defineProperty(this, i, { value, enumerable: true, configurable: true }));
         for (let i = list.length; i < old; i++) delete this[i];
       }
       get mediaText() { return this.#list.join(', '); }
       set mediaText(text) {
-        this.#set(splitCss(text === null ? '' : `${text}`, ',').map(mediaQuery));
+        this.#set(listMap(splitCss(text === null ? '' : `${text}`, ','), mediaQuery));
         this.#changed();
       }
       get length() { return this.#list.length; }
@@ -429,23 +429,23 @@
       }
       appendMedium(medium) {
         need(arguments, 1);
-        const made = splitCss(`${medium}`, ',').map(mediaQuery);
+        const made = listMap(splitCss(`${medium}`, ','), mediaQuery);
         if (made.length !== 1 || this.#list.includes(made[0])) return;
-        this.#set([...this.#list, made[0]]);
+        this.#set([...each(this.#list), made[0]]);
         this.#changed();
       }
       deleteMedium(medium) {
         need(arguments, 1);
-        const made = splitCss(`${medium}`, ',').map(mediaQuery);
+        const made = listMap(splitCss(`${medium}`, ','), mediaQuery);
         if (made.length !== 1) return;
-        const rest = this.#list.filter((m) => m !== made[0]);
+        const rest = listFilter(this.#list, (m) => m !== made[0]);
         if (rest.length === this.#list.length) throw new DOMException('there is no such medium', 'NotFoundError');
         this.#set(rest);
         this.#changed();
       }
       toString() { return this.mediaText; }
       static {
-        fillMedia = (media, text) => media.#set(splitCss(text, ',').map(mediaQuery));
+        fillMedia = (media, text) => media.#set(listMap(splitCss(text, ','), mediaQuery));
       }
     }
     defineProperty(MediaList.prototype, Symbol.iterator, { value: Array.prototype.values, writable: true, configurable: true });
@@ -482,10 +482,10 @@
         let own = '';
         let loose = '';
         const flush = () => {
-          if (loose !== '') list.push(new classes.CSSNestedDeclarations(heir, { kind: 'nested', prelude: '', body: loose }, s.rule, s.sheet));
+          if (loose !== '') listPush(list, new classes.CSSNestedDeclarations(heir, { kind: 'nested', prelude: '', body: loose }, s.rule, s.sheet));
           loose = '';
         };
-        for (const [text, block] of splitRules(s.body, true)) {
+        for (const { 0: text, 1: block } of each(splitRules(s.body, true))) {
           if (!block) {
             if (s.kind === 'page' || (list.length === 0 && s.kind === 'style')) own += text;
             else loose += text;
@@ -494,22 +494,22 @@
           const made = parse(text, s.rule, s.sheet, true);
           if (made) {
             flush();
-            list.push(made);
+            listPush(list, made);
           }
         }
         flush();
         if (s.kind === 'style' || s.kind === 'page') s.body = own;
       } else {
-        for (const text of splitRules(s.body)) {
+        for (const text of each(splitRules(s.body))) {
           const made = parse(text, s.rule, s.sheet, false);
-          if (made) list.push(made);
+          if (made) listPush(list, made);
         }
         s.body = '';
       }
       return s.rules = asList('CSSRuleList', list);
     };
     const block = (header, rules, style = '') => {
-      const lines = rules.map((r) => `\n  ${r.cssText}`).join('');
+      const lines = listMap(rules, (r) => `\n  ${r.cssText}`).join('');
       return `${header} {${style && `\n  ${style}`}${lines}\n}`;
     };
     const plainBlock = (header, style) => `${header} { ${style && `${style} `}}`;
@@ -537,7 +537,7 @@
           }
           case 'nested': return declarations(s).cssText;
           case 'page': {
-            const rules = rulesOf(s).map((r) => `${r.cssText} `).join('');
+            const rules = listMap(rulesOf(s), (r) => `${r.cssText} `).join('');
             const style = declarations(s).cssText;
             return `@page ${prelude && `${prelude} `}{ ${style && `${style} `}${rules}}`;
           }
@@ -566,7 +566,7 @@
           const s = rule.#s;
           s.parent = parent;
           s.sheet = sheet;
-          for (const r of s.rules ?? []) setOwner(r, rule, sheet);
+          for (const r of each(s.rules ?? [])) setOwner(r, rule, sheet);
         };
         // What goes into the text of the sheet.
         internals.ruleText = (rule) => rule.#s.source ?? rule.cssText;
@@ -583,36 +583,36 @@
       const parts = splitRules(clean, nests && !/^\s*@/.test(clean) && findCss(clean, '{') < 0);
       let made = null;
       if (parts.length === 1 && typeof parts[0] === 'string') made = parse(parts[0], parent, sheet, nests);
-      else if (nests && parts.length > 0 && parts.every((p) => typeof p !== 'string' && !p[1]) && parseDeclarations(clean).size > 0) {
+      else if (nests && parts.length > 0 && listEvery(parts, (p) => typeof p !== 'string' && !p[1]) && parseDeclarations(clean).size > 0) {
         made = new classes.CSSNestedDeclarations(heir, { kind: 'nested', prelude: '', body: clean }, parent, sheet);
       }
       if (made === null) throw new DOMException('the rule cannot be parsed', 'SyntaxError');
       const kindAt = (i) => (rules[i] ? of(rules[i]).kind : '');
       const early = (kind) => kind === 'import' || kind === 'layer-statement';
       const { kind } = of(made);
-      const wrong = kind === 'import' ? parent || rules.slice(0, index).some((r) => !early(of(r).kind))
+      const wrong = kind === 'import' ? parent || listSome(listSlice(rules, 0, index), (r) => !early(of(r).kind))
         : parent ? kind === 'namespace'
-          : kind === 'namespace' ? rules.slice(index).some((r) => of(r).kind === 'import') || rules.slice(0, index).some((r) => !early(of(r).kind) && of(r).kind !== 'namespace')
+          : kind === 'namespace' ? listSome(listSlice(rules, index), (r) => of(r).kind === 'import') || listSome(listSlice(rules, 0, index), (r) => !early(of(r).kind) && of(r).kind !== 'namespace')
             : !early(kind) && (kindAt(index) === 'import' || kindAt(index) === 'namespace');
       if (wrong) throw new DOMException('the rule may not be there', 'HierarchyRequestError');
-      if (kind === 'namespace' && rules.some((r) => !early(of(r).kind) && of(r).kind !== 'namespace')) {
+      if (kind === 'namespace' && listSome(rules, (r) => !early(of(r).kind) && of(r).kind !== 'namespace')) {
         throw new DOMException('there are other rules already', 'InvalidStateError');
       }
-      rules.splice(index, 0, made);
+      listSplice(rules, index, 0, made);
       return [index, parts.closed ? clean.trim() : made.cssText];
     };
     const remove = (rules, index) => {
       index >>>= 0;
       if (index >= rules.length) throw new DOMException('the index is out of range', 'IndexSizeError');
       detach(rules[index]);
-      rules.splice(index, 1);
+      listSplice(rules, index, 1);
     };
     const holdsRules = (cls) => define(cls.prototype, {
       get cssRules() { return rulesOf(of(this)); },
       insertRule(text, index = 0) {
         need(arguments, 1);
         const s = of(this);
-        const [at] = insert(rulesOf(s), text, index, this, s.sheet, s.nests);
+        const { 0: at } = insert(rulesOf(s), text, index, this, s.sheet, s.nests);
         changed(s);
         return at;
       },
@@ -666,7 +666,7 @@
     cls('CSSScopeRule', grouping, { get start() { return of(this).from; }, get end() { return of(this).to; } });
     cls('CSSLayerBlockRule', grouping, { get name() { return of(this).prelude; } });
     cls('CSSStartingStyleRule', grouping);
-    cls('CSSLayerStatementRule', CSSRule, { get nameList() { return Object.freeze(of(this).prelude.split(', ')); } });
+    cls('CSSLayerStatementRule', CSSRule, { get nameList() { return freeze(of(this).prelude.split(', ')); } });
     cls('CSSImportRule', CSSRule, {
       get href() { return of(this).href; },
       get media() { return of(this).media; },
@@ -677,8 +677,8 @@
     });
     cls('CSSFontFaceRule', CSSRule);
     const pageSelector = (text) => {
-      const all = splitCss(stripComments(text), ',').map((one) => {
-        const [, name, rest] = /^\s*((?!auto\b)-?[_a-z\x80-\uffff][\w\x80-\uffff-]*)?((?::(?:left|right|first|blank))*)\s*$/i.exec(one) ?? [];
+      const all = listMap(splitCss(stripComments(text), ','), (one) => {
+        const { 1: name, 2: rest } = /^\s*((?!auto\b)-?[_a-z\x80-\uffff][\w\x80-\uffff-]*)?((?::(?:left|right|first|blank))*)\s*$/i.exec(one) ?? [];
         return rest === undefined || (!name && rest === '') ? null : (name ?? '') + rest.toLowerCase();
       });
       return all.includes(null) || (all.length === 0 && text.trim() !== '') ? null : all.join(', ');
@@ -712,9 +712,9 @@
       appendRule(text) {
         const s = of(this);
         const made = parse(stripComments(`${text}`), this, s.sheet, false);
-        if (made) rulesOf(s).push(made), changed(s);
+        if (made) listPush(rulesOf(s), made), changed(s);
       },
-      findRule(key) { return rulesOf(of(this)).findLast((r) => r.keyText === keyframe(`${key}`)) ?? null; },
+      findRule(key) { return listFindLast(rulesOf(of(this)), (r) => r.keyText === keyframe(`${key}`)) ?? null; },
       deleteRule(key) {
         const i = rulesOf(of(this)).lastIndexOf(this.findRule(key));
         if (i >= 0) remove(rulesOf(of(this)), i), changed(of(this));
@@ -730,12 +730,12 @@
     // Descriptors as properties: `name=descriptor`, or the same in kebab case.
     const describes = (name, list, writable) => {
       const { prototype } = classes[name];
-      for (const item of list.split(' ')) {
+      for (const item of each(list.split(' '))) {
         const key = item.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
         accessor(prototype, item, function get() { return descriptor(this, key) ?? ''; }, writable && function set(v) {
           const s = of(this);
           const all = parseDeclarations(s.body);
-          const [made] = parseDeclarations(`${key}: ${v}`).values();
+          const made = parseDeclarations(`${key}: ${v}`).values().next().value;
           if (made === undefined || made[1] !== '' || splitCss(`${v}`, ';').length !== 1) return;
           all.set(key, made);
           s.body = formatDeclarations(all);
@@ -757,7 +757,7 @@
     describes('CSSFontPaletteValuesRule', 'fontFamily basePalette overrideColors');
     cls('CSSPositionTryRule', CSSRule, { get name() { return of(this).prelude; } });
     cls('CSSViewTransitionRule', CSSRule, {
-      get types() { return Object.freeze((descriptor(this, 'types') ?? '').split(/\s+/).filter((v) => v !== '' && v !== 'none')); },
+      get types() { return freeze(listFilter((descriptor(this, 'types') ?? '').split(/\s+/), (v) => v !== '' && v !== 'none')); },
     });
     describes('CSSViewTransitionRule', 'navigation');
     cls('CSSNamespaceRule', CSSRule, {
@@ -766,12 +766,12 @@
     });
     cls('CSSNestedDeclarations', CSSRule);
     holdsRules(grouping);
-    for (const name of ['CSSStyleRule', 'CSSFontFaceRule', 'CSSPageRule', 'CSSKeyframeRule', 'CSSNestedDeclarations', 'CSSMarginRule', 'CSSPositionTryRule']) hasStyle(classes[name]);
+    for (const name of each(['CSSStyleRule', 'CSSFontFaceRule', 'CSSPageRule', 'CSSKeyframeRule', 'CSSNestedDeclarations', 'CSSMarginRule', 'CSSPositionTryRule'])) hasStyle(classes[name]);
 
     const keyframe = (text) => {
-      const parts = text.split(',').map((p) => p.trim().toLowerCase());
-      const fits = parts.every((p) => p === 'from' || p === 'to' || (/^\+?(\d*\.)?\d+(e[+-]?\d+)?%$/.test(p) && parseFloat(p) <= 100));
-      return fits ? parts.map((p) => ({ from: '0%', to: '100%' }[p] ?? `${parseFloat(p)}%`)).join(', ') : null;
+      const parts = listMap(text.split(','), (p) => p.trim().toLowerCase());
+      const fits = listEvery(parts, (p) => p === 'from' || p === 'to' || (/^\+?(\d*\.)?\d+(e[+-]?\d+)?%$/.test(p) && parseFloat(p) <= 100));
+      return fits ? listMap(parts, (p) => ({ from: '0%', to: '100%' }[p] ?? `${parseFloat(p)}%`)).join(', ') : null;
     };
     const urlOf = (text) => {
       const quoted = /^(["'])((?:\\.|(?!\1)[^])*)\1/.exec(text);
@@ -781,7 +781,7 @@
     };
     const IDENT = '-?(?:[a-z_\\\\]|[^\\x00-\\x7f]|-)(?:[\\w-]|\\\\.|[^\\x00-\\x7f])*';
     const isIdent = (text) => new RegExp(`^${IDENT}$`, 'i').test(text);
-    const isLayer = (text) => text.split('.').every(isIdent);
+    const isLayer = (text) => listEvery(text.split('.'), isIdent);
     // The rule in a text without comments; `null` if it is not valid.
     const parse = (text, parent, sheet, nested) => {
       if (parent && of(parent).depth >= 100) return null;
@@ -864,8 +864,8 @@
         return null;
       }
       if (kind === 'layer') {
-        const names = prelude.split(',').map((n) => n.trim());
-        return names.every(isLayer) ? make('CSSLayerStatementRule', { kind: 'layer-statement', prelude: names.join(', ') }) : null;
+        const names = listMap(prelude.split(','), (n) => n.trim());
+        return listEvery(names, isLayer) ? make('CSSLayerStatementRule', { kind: 'layer-statement', prelude: names.join(', ') }) : null;
       }
       if (kind === 'namespace') {
         const prefix = new RegExp(`^${IDENT}(?=\\s)`, 'i').exec(prelude)?.[0] ?? '';
@@ -960,14 +960,13 @@
         const text = this.#source();
         if (text !== this.#seen) {
           this.#seen = text;
-          const rules = splitRules(stripComments(text)).map((t) => parse(t, null, this, false))
-            .filter((rule) => rule !== null && (this.#owner !== null || of(rule).kind !== 'import'));
+          const rules = listFilter(listMap(splitRules(stripComments(text)), (t) => parse(t, null, this, false)), (rule) => rule !== null && (this.#owner !== null || of(rule).kind !== 'import'));
           // The list stays the same object.
           if (this.#rules === null) this.#rules = asList('CSSRuleList', rules);
           else {
-            this.#rules.forEach(detach);
+            listEach(this.#rules, detach);
             this.#rules.length = 0;
-            rules.forEach((rule, i) => { this.#rules[i] = rule; });
+            listEach(rules, (rule, i) => { this.#rules[i] = rule; });
           }
         }
         return this.#rules;
@@ -977,12 +976,12 @@
         if (this.#owner === null) this.#text = text;
         else if (this.#owner.localName === 'style') native.sheetText(this.#owner, text, false);
         else this.#stamp = rare(8).setLinkSheet(this.#owner, text);
-        for (const style of adopters.get(this) ?? []) native.sheetText(style, text, false);
+        for (const style of each(adopters.get(this) ?? [])) native.sheetText(style, text, false);
         if (sheetIds.has(this)) rare(8).adoptSheets(null, [sheetIds.get(this)], [text]);
       }
       // The rules have changed, and stay the objects they are.
       #rewrite() {
-        const text = this.#rules.map(internals.ruleText).join('\n');
+        const text = listMap(this.#rules, internals.ruleText).join('\n');
         this.#store(text);
         if (this.#stamp !== 0) this.#seen = text;
         else if (this.#owner?.localName === 'link') {
@@ -998,7 +997,7 @@
           throw new DOMException('a sheet made by script cannot import others', 'SyntaxError');
         }
         const rules = this.cssRules;
-        const [at, clean] = insert(rules, text, index, null, this, false);
+        const { 0: at, 1: clean } = insert(rules, text, index, null, this, false);
         if (at === rules.length - 1 && this.#owner?.localName === 'style') {
           // The usual case for CSS-in-JS: grow without rewriting.
           const more = `${this.#seen === '' || this.#seen.endsWith('\n') ? '' : '\n'}${clean}\n`;
@@ -1051,14 +1050,14 @@
   const adopters = new WeakMap();
   let adopted = [];
   const adopt = (list) => {
-    if (list.length === adopted.length && list.every((sheet, i) => sheet === adopted[i].sheet)) return;
-    for (const { style } of adopted) style.remove();
-    adopted = list.map((sheet) => {
+    if (list.length === adopted.length && listEvery(list, (sheet, i) => sheet === adopted[i].sheet)) return;
+    for (const { style } of each(adopted)) style.remove();
+    adopted = listMap(list, (sheet) => {
       const style = document.createElement('style');
       native.sheetText(style, internals.sheetText(sheet), false);
       let all = adopters.get(sheet);
       if (!all) adopters.set(sheet, (all = []));
-      all.push(style);
+      listPush(all, style);
       document.head?.appendChild(style);
       return { sheet, style };
     });
@@ -1080,15 +1079,15 @@
       return sheet;
     };
     const changed = () => {
-      const sheets = list.filter(Boolean);
+      const sheets = listFilter(list, Boolean);
       if (owner === document) return adopt(sheets);
       // Only told if the embedder can do anything with it.
       if (!native.stylesShadows()) return;
-      const ids = sheets.map((sheet) => {
+      const ids = listMap(sheets, (sheet) => {
         if (!sheetIds.has(sheet)) sheetIds.set(sheet, ++lastSheet);
         return sheetIds.get(sheet);
       });
-      rare(8).adoptSheets(owner, ids, sheets.map(internals.sheetText));
+      rare(8).adoptSheets(owner, ids, listMap(sheets, internals.sheetText));
     };
     const proxy = new Proxy(list, {
       set(target, key, value) {
@@ -1124,9 +1123,9 @@
     adoptedLists.set(owner, (entry = {
       proxy,
       replace(sheets) {
-        sheets = [...sheets].map(fits);
+        sheets = listMap([...each(sheets)], fits);
         list.length = 0;
-        sheets.forEach((sheet, i) => { list[i] = sheet; });
+        listEach(sheets, (sheet, i) => { list[i] = sheet; });
         changed();
       },
     }));
@@ -1186,24 +1185,24 @@
   // Sixteen numbers in column order, as `matrix3d()` lists them.
   const makeMatrix = () => {
     const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
-    const from2d = ([a, b, c, d, e, f]) => [a, b, 0, 0, c, d, 0, 0, 0, 0, 1, 0, e, f, 0, 1];
-    const times = (p, q) => identity.map((_, i) => {
+    const from2d = ({ 0: a, 1: b, 2: c, 3: d, 4: e, 5: f }) => [a, b, 0, 0, c, d, 0, 0, 0, 0, 1, 0, e, f, 0, 1];
+    const times = (p, q) => listMap(identity, (_, i) => {
       const row = i % 4;
       const column = i - row;
       return p[row] * q[column] + p[row + 4] * q[column + 1] + p[row + 8] * q[column + 2] + p[row + 12] * q[column + 3];
     });
     const parse = (text) => {
       let m = identity;
-      for (const [, name, list] of `${text}`.matchAll(/\b([a-z0-9]+)\(([^()]*)\)/gi)) {
-        const v = list.split(/[\s,]+/).filter(Boolean).map(parseFloat);
-        if (v.some(Number.isNaN)) throw new DOMException(`cannot parse '${text}'`, 'SyntaxError');
+      for (const { 1: name, 2: list } of each(`${text}`.matchAll(/\b([a-z0-9]+)\(([^()]*)\)/gi))) {
+        const v = listMap(listFilter(list.split(/[\s,]+/), Boolean), parseFloat);
+        if (listSome(v, Number.isNaN)) throw new DOMException(`cannot parse '${text}'`, 'SyntaxError');
         const step = new DOMMatrix();
         switch (name.toLowerCase()) {
           case 'matrix': case 'matrix3d': m = times(m, new DOMMatrix(v).toFloat64Array()); break;
-          case 'translate': case 'translate3d': m = times(m, step.translate(...v).toFloat64Array()); break;
+          case 'translate': case 'translate3d': m = times(m, step.translate(...each(v)).toFloat64Array()); break;
           case 'translatex': m = times(m, step.translate(v[0]).toFloat64Array()); break;
           case 'translatey': m = times(m, step.translate(0, v[0]).toFloat64Array()); break;
-          case 'scale': m = times(m, step.scale(...v).toFloat64Array()); break;
+          case 'scale': m = times(m, step.scale(...each(v)).toFloat64Array()); break;
           case 'rotate': m = times(m, step.rotate(v[0]).toFloat64Array()); break;
           default: throw new DOMException(`cannot parse '${text}'`, 'SyntaxError');
         }
@@ -1217,7 +1216,7 @@
         if (typeof init === 'string') this.#m = parse(init);
         else if (init instanceof DOMMatrix) this.#m = init.#m;
         else if (init?.length === 6) this.#m = from2d(init);
-        else if (init?.length === 16) this.#m = [...init];
+        else if (init?.length === 16) this.#m = [...each(init)];
         else if (init !== undefined && init !== null) throw new TypeError('expected 6 or 16 numbers');
       }
       static #of(m) { const r = new this(); r.#m = m; return r; }
@@ -1226,8 +1225,8 @@
       static fromMatrix(m) { return new this(m instanceof DOMMatrix ? m : m && [m.a, m.b, m.c, m.d, m.e, m.f]); }
       static fromFloat32Array(m) { return new this(m); }
       static fromFloat64Array(m) { return new this(m); }
-      get is2D() { return [2, 3, 6, 7, 8, 9, 11, 14].every((i) => !this.#m[i]) && this.#m[10] === 1 && this.#m[15] === 1; }
-      get isIdentity() { return this.#m.every((v, i) => v === identity[i]); }
+      get is2D() { return listEvery([2, 3, 6, 7, 8, 9, 11, 14], (i) => !this.#m[i]) && this.#m[10] === 1 && this.#m[15] === 1; }
+      get isIdentity() { return listEvery(this.#m, (v, i) => v === identity[i]); }
       multiply(other) { return DOMMatrix.#of(times(this.#m, DOMMatrix.fromMatrix(other).#m)); }
       translate(x = 0, y = 0, z = 0) {
         return DOMMatrix.#of(times(this.#m, identity.with(12, x).with(13, y).with(14, z)));
@@ -1239,37 +1238,37 @@
       rotate(x = 0, y, z) {
         // Only around the z axis.
         const angle = (y === undefined && z === undefined ? x : z ?? 0) * Math.PI / 180;
-        const [c, s] = [Math.cos(angle), Math.sin(angle)];
+        const { 0: c, 1: s } = [Math.cos(angle), Math.sin(angle)];
         return DOMMatrix.#of(times(this.#m, from2d([c, s, -s, c, 0, 0])));
       }
       flipX() { return this.scale(-1, 1); }
       flipY() { return this.scale(1, -1); }
       inverse() {
         // Gauss-Jordan on [m | identity], by columns.
-        const m = [0, 1, 2, 3].map((c) => [...this.#m.slice(4 * c, 4 * c + 4), ...identity.slice(4 * c, 4 * c + 4)]);
+        const m = listMap([0, 1, 2, 3], (c) => [...each(listSlice(this.#m, 4 * c, 4 * c + 4)), ...each(listSlice(identity, 4 * c, 4 * c + 4))]);
         for (let i = 0; i < 4; i++) {
           let best = i;
           for (let k = i + 1; k < 4; k++) if (Math.abs(m[k][i]) > Math.abs(m[best][i])) best = k;
-          if (!m[best][i]) return DOMMatrix.#of(identity.map(() => NaN));
-          [m[i], m[best]] = [m[best], m[i]];
+          if (!m[best][i]) return DOMMatrix.#of(listMap(identity, () => NaN));
+          [m[i], m[best]] = each([m[best], m[i]]);
           const pivot = m[i][i];
-          m[i] = m[i].map((v) => v / pivot);
+          m[i] = listMap(m[i], (v) => v / pivot);
           for (let k = 0; k < 4; k++) {
             const factor = m[k][i];
-            if (k !== i && factor) m[k] = m[k].map((v, j) => v - factor * m[i][j]);
+            if (k !== i && factor) m[k] = listMap(m[k], (v, j) => v - factor * m[i][j]);
           }
         }
-        return DOMMatrix.#of(m.flatMap((c) => c.slice(4)));
+        return DOMMatrix.#of(listFlatMap(m, (c) => listSlice(c, 4)));
       }
       transformPoint({ x = 0, y = 0, z = 0, w = 1 } = {}) {
         const m = this.#m;
-        return new (the('DOMPoint'))(...[0, 1, 2, 3].map((r) => m[r] * x + m[r + 4] * y + m[r + 8] * z + m[r + 12] * w));
+        return new (the('DOMPoint'))(...each(listMap([0, 1, 2, 3], (r) => m[r] * x + m[r + 4] * y + m[r + 8] * z + m[r + 12] * w)));
       }
       toFloat64Array() { return new Float64Array(this.#m); }
       toFloat32Array() { return new Float32Array(this.#m); }
       toString() {
         const m = this.#m;
-        return this.is2D ? `matrix(${[0, 1, 4, 5, 12, 13].map((i) => m[i]).join(', ')})` : `matrix3d(${m.join(', ')})`;
+        return this.is2D ? `matrix(${listMap([0, 1, 4, 5, 12, 13], (i) => m[i]).join(', ')})` : `matrix3d(${m.join(', ')})`;
       }
     }
     const access = (i) => ({
@@ -1278,10 +1277,10 @@
     const { get, put } = DOMMatrix;
     delete DOMMatrix.get;
     delete DOMMatrix.put;
-    for (const name of ['multiply', 'translate', 'scale', 'rotate']) {
+    for (const name of each(['multiply', 'translate', 'scale', 'rotate'])) {
       define(DOMMatrix.prototype, {
         [`${name}Self`](...args) {
-          this[name](...args).toFloat64Array().forEach((v, i) => put(this, i, v));
+          listEach(this[name](...each(args)).toFloat64Array(), (v, i) => put(this, i, v));
           return this;
         },
       });
@@ -1314,7 +1313,7 @@
   // With `args` as of `scrollTo` and `scrollBy`.
   const scroll = (target, relative, args) => {
     if (args.length === 0) return;
-    let [x, y] = args;
+    let { 0: x, 1: y } = args;
     let behavior;
     if (args.length === 1) {
       if (typeof x !== 'object' && x !== undefined) throw new TypeError('the options are not an object');
@@ -1389,9 +1388,9 @@
         guard(key);
         this.#element = element;
         const names = element.getAttributeNames();
-        names.forEach((name, i) => { this[i] = new Attr(only, element, name, ''); });
+        listEach(names, (name, i) => { this[i] = new Attr(only, element, name, ''); });
         defineProperty(this, 'length', { value: names.length });
-        for (const name of names) {
+        for (const name of each(names)) {
           if (!(name in this)) defineProperty(this, name, { value: this.getNamedItem(name), configurable: true });
         }
       }
@@ -1448,9 +1447,7 @@
         if (typeof k === 'string') dropAttr(owner(t), dataName(k));
         return true;
       },
-      ownKeys: (t) => owner(t).getAttributeNames()
-        .filter((n) => n.startsWith('data-') && !/[A-Z]/.test(n))
-        .map((n) => n.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())),
+      ownKeys: (t) => listMap(listFilter(owner(t).getAttributeNames(), (n) => n.startsWith('data-') && !/[A-Z]/.test(n)), (n) => n.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())),
       getOwnPropertyDescriptor(t, k) {
         const value = typeof k === 'string' ? ownAttr(owner(t), dataName(k)) : null;
         return value === null ? undefined : { value, writable: true, enumerable: true, configurable: true };
@@ -1492,8 +1489,8 @@
     defineProperty(proto, name, { get, set, enumerable: true, configurable: true });
   // Each word is `property` or `property=attribute`.
   const words = (list, f) => {
-    for (const word of list.split(' ')) {
-      const [name, attribute = name.toLowerCase()] = word.split('=');
+    for (const word of each(list.split(' '))) {
+      const { 0: name, 1: attribute = name.toLowerCase() } = word.split('=');
       f(name, copied(attribute));
     }
   };
@@ -1620,23 +1617,23 @@
       let list = lists.get(this);
       if (list === undefined) {
         const element = this;
-        const tokens = () => (ownAttr(element, attribute) ?? '').split(/\s+/).filter(Boolean);
-        const store = (t) => putAttr(element, attribute, [...new Set(t)].join(' '));
+        const tokens = () => listFilter((ownAttr(element, attribute) ?? '').split(/\s+/), Boolean);
+        const store = (t) => putAttr(element, attribute, [...each(new Set(each(t)))].join(' '));
         list = {
           get length() { return tokens().length; },
           get value() { return ownAttr(element, attribute) ?? ''; },
           set value(v) { putAttr(element, attribute, v); },
           item: (i) => tokens()[i] ?? null,
           contains: (t) => tokens().includes(`${t}`),
-          add: (...t) => store([...tokens(), ...t]),
-          remove: (...t) => store(tokens().filter((x) => !t.includes(x))),
+          add: (...t) => store([...each(tokens()), ...each(t)]),
+          remove: (...t) => store(listFilter(tokens(), (x) => !t.includes(x))),
           toggle(t, force = !this.contains(t)) {
             if (force) this.add(t);
             else this.remove(t);
             return force;
           },
           supports: (t) => supported?.includes(`${t}`.toLowerCase()) ?? false,
-          forEach: (f) => tokens().forEach(f),
+          forEach: (f) => listEach(tokens(), f),
           toString: () => ownAttr(element, attribute) ?? '',
           [Symbol.iterator]: () => tokens().values(),
         };
@@ -1701,7 +1698,7 @@
       if (uri == null || uri === '') return null;
       for (let e = scopeOf(this); e; e = e.parentElement) {
         if (e.namespaceURI === uri && e.prefix !== null) return e.prefix;
-        for (const name of e.getAttributeNames()) {
+        for (const name of each(e.getAttributeNames())) {
           if (name.startsWith('xmlns:') && e.getAttribute(name) === uri) return name.slice(6);
         }
       }
@@ -1709,9 +1706,9 @@
     },
     isDefaultNamespace(uri) { need(arguments, 1); return namespaceOf(scopeOf(this), null) === (uri === '' ? null : uri ?? null); },
   });
-  for (const target of [Node, Node.prototype]) {
-    for (const [name, value] of [['DISCONNECTED', 1], ['PRECEDING', 2], ['FOLLOWING', 4],
-      ['CONTAINS', 8], ['CONTAINED_BY', 16], ['IMPLEMENTATION_SPECIFIC', 32]]) {
+  for (const target of each([Node, Node.prototype])) {
+    for (const { 0: name, 1: value } of each([['DISCONNECTED', 1], ['PRECEDING', 2], ['FOLLOWING', 4],
+      ['CONTAINS', 8], ['CONTAINED_BY', 16], ['IMPLEMENTATION_SPECIFIC', 32]])) {
       defineProperty(target, `DOCUMENT_POSITION_${name}`, { value, enumerable: true });
     }
   }
@@ -1753,7 +1750,7 @@
       let good = true;
       pattern.lastIndex = 0;
       while (good && pattern.lastIndex < end) {
-        const [, name, double, single] = pattern.exec(data) ?? [];
+        const { 1: name, 2: double, 3: single } = pattern.exec(data) ?? [];
         good = name !== undefined && xmlName.test(name) && !parts.has(name);
         if (!good) break;
         parts.set(name, (double ?? single).replace(/&(?:#(\d+)|#x([\da-fA-F]+)|(\w+));|&/g, (all, decimal, hex, entity) => {
@@ -1768,7 +1765,7 @@
     };
     const signs = { '&': 'amp', '"': 'quot', '<': 'lt', '>': 'gt' };
     const store = (node, parts) => {
-      node.data = [...parts].map(([name, value]) => `${name}="${value.replace(/[&"<>]/g, (c) => `&${signs[c]};`)}"`).join(' ');
+      node.data = listMap([...each(parts)], ({ 0: name, 1: value }) => `${name}="${value.replace(/[&"<>]/g, (c) => `&${signs[c]};`)}"`).join(' ');
     };
     const checkName = (name) => {
       if (!xmlName.test(name)) throw new DOMException('that is no name', 'InvalidCharacterError');
@@ -1777,7 +1774,7 @@
       get target() { return rare(5).instructionTarget(this); },
       get sheet() { return null; },
       hasAttributes() { return partsOf(this.data).size > 0; },
-      getAttributeNames() { return [...partsOf(this.data).keys()]; },
+      getAttributeNames() { return [...each(partsOf(this.data).keys())]; },
       getAttribute(name) { need(arguments, 1); return partsOf(this.data).get(`${name}`) ?? null; },
       hasAttribute(name) { need(arguments, 1); return partsOf(this.data).has(`${name}`); },
       setAttribute(name, value) {
@@ -1832,7 +1829,7 @@
     if (args.length < n) throw new TypeError(`${n} argument${n > 1 ? 's' : ''} required, but only ${args.length} present`);
   };
   const byNamespace = (root, ns, name) => rare(5).byNamespace(root, `${ns ?? ''}`, `${name}`);
-  for (const { prototype } of [Element, Document, DocumentFragment]) {
+  for (const { prototype } of each([Element, Document, DocumentFragment])) {
     define(prototype, { moveBefore(node, child) { rare(5).moveBefore(this, node, child); } });
   }
 
@@ -1888,11 +1885,11 @@
     insertAdjacentElement(where, element) { need(arguments, 2); return insertAt(this, where, element); },
     insertAdjacentText(where, text) { need(arguments, 2); insertAt(this, where, document.createTextNode(text)); },
     setHTMLUnsafe(html) { native.setMarkup(this, html, true, 'Element setHTMLUnsafe'); },
-    getHTML(options) { return rare(5).getHTML(this, !!options?.serializableShadowRoots, [...options?.shadowRoots ?? []]); },
+    getHTML(options) { return rare(5).getHTML(this, !!options?.serializableShadowRoots, [...each(options?.shadowRoots ?? [])]); },
     getBoundingClientRect() { return boxOf(this); },
     getClientRects() {
       const r = native.rect(this);
-      return asList('DOMRectList', r === undefined ? [] : [newRect(...r)]);
+      return asList('DOMRectList', r === undefined ? [] : [newRect(...each(r))]);
     },
     get clientWidth() { return clientBox(this, 6) ?? (isViewport(this) ? innerWidth : Math.round(boxOf(this).width)); },
     get clientHeight() { return clientBox(this, 7) ?? (isViewport(this) ? innerHeight : Math.round(boxOf(this).height)); },
@@ -1981,18 +1978,18 @@
       const value = ownAttr(e, attribute);
       if (value === null) return none(e, attribute), null;
       const set = referred?.get(e)?.[attribute];
-      if (set !== undefined && value === '') return set.map((r) => r.deref()).filter((x) => x && around(e, x));
+      if (set !== undefined && value === '') return listFilter(listMap(set, (r) => r.deref()), (x) => x && around(e, x));
       none(e, attribute);
       const root = e.getRootNode();
-      return value.split(/[ \t\n\f\r]+/).map((id) => (id === '' ? null : root.getElementById?.(id)
-        ?? (root.nodeType === 1 ? root.querySelector(`#${CSS.escape(id)}`) : null))).filter(Boolean);
+      return listFilter(listMap(value.split(/[ \t\n\f\r]+/), (id) => (id === '' ? null : root.getElementById?.(id)
+        ?? (root.nodeType === 1 ? root.querySelector(`#${CSS.escape(id)}`) : null))), Boolean);
     };
     const refer = (e, attribute, list) => {
-      for (const x of list) if (!(x instanceof Element)) throw new TypeError('the value is not an Element');
+      for (const x of each(list)) if (!(x instanceof Element)) throw new TypeError('the value is not an Element');
       putAttr(e, attribute, '');
       let of = (referred ??= new WeakMap()).get(e);
       if (of === undefined) referred.set(e, of = create(null));
-      of[attribute] = list.map((x) => new WeakRef(x));
+      of[attribute] = listMap(list, (x) => new WeakRef(x));
     };
     // For `popoverTargetElement` and `commandForElement` too.
     internals.elementNamed = (e, attribute) => named(e, attribute)?.[0] ?? null;
@@ -2019,12 +2016,12 @@
           let of = (shown ??= new WeakMap()).get(this);
           if (of === undefined) shown.set(this, of = create(null));
           const old = of[attribute];
-          if (old?.length === now.length && now.every((x, i) => x === old[i])) return old;
-          return of[attribute] = Object.freeze(now);
+          if (old?.length === now.length && listEvery(now, (x, i) => x === old[i])) return old;
+          return of[attribute] = freeze(now);
         },
         function set(v) {
           if (v === null || v === undefined) dropAttr(this, attribute);
-          else refer(this, attribute, [...v]);
+          else refer(this, attribute, [...each(v)]);
         });
     });
   }
@@ -2052,7 +2049,7 @@
       const all = waiting;
       waiting = [];
       // Whoever leaves has what was wanted also if there is one below.
-      for (const [element, resolve, reject] of all) if (element === to || element === null && old !== to) resolve(); else refuse(element, reject);
+      for (const { 0: element, 1: resolve, 2: reject } of each(all)) if (element === to || element === null && old !== to) resolve(); else refuse(element, reject);
     };
     return {
       enter: (element, options) => new Promise((resolve, reject) => {
@@ -2060,26 +2057,26 @@
         if (navigationUI !== undefined && !['auto', 'show', 'hide'].includes(`${navigationUI}`)) throw new TypeError(`'${navigationUI}' is not a kind of navigation UI`);
         const possible = element.isConnected && element.ownerDocument === document && element.localName !== 'dialog'
           && /^http:\/\/www\.w3\.org\/(?:1999\/xhtml|2000\/svg|1998\/Math\/MathML)$/.test(element.namespaceURI)
-          && !native.topLayer(0).includes(element) && rare(8).fullscreen(1);
+          && listIndexOf(native.topLayer(0), element) < 0 && rare(8).fullscreen(1);
         if (possible && rare(8).fullscreen(0) === element) return resolve();
         if (!possible) return refuse(element, reject);
         // The host may answer at once.
         const one = [element, resolve, reject];
-        waiting.push(one);
+        listPush(waiting, one);
         if (rare(8).fullscreen(2, element)) return undefined;
-        waiting = waiting.filter((w) => w !== one);
+        waiting = listFilter(waiting, (w) => w !== one);
         return refuse(element, reject);
       }),
       leave: (doc) => new Promise((resolve, reject) => {
         if (doc !== document || rare(8).fullscreen(0) === null) throw new TypeError('no element fills the screen');
-        waiting.push([null, resolve, reject]);
+        listPush(waiting, [null, resolve, reject]);
         if (!rare(8).fullscreen(2, null)) internals.fullscreenChanged(null);
       }),
     };
   })();
 
   const focusEvents = (target, names, relatedTarget) => {
-    for (const name of names) {
+    for (const name of each(names)) {
       const bubbles = name.startsWith('focus') && name !== 'focus';
       dispatch(target, new (the('FocusEvent'))(name, { bubbles, composed: true, relatedTarget }), true);
     }
@@ -2117,7 +2114,7 @@
       const root = native.shadowRoot(this, true);
       if (root?.delegatesFocus) {
         // Not if the focus is in there already.
-        if (!root.activeElement) [...root.querySelectorAll('*')].find((e) => focusable(e) && !isInert(e))?.focus();
+        if (!root.activeElement) listFind([...each(root.querySelectorAll('*'))], (e) => focusable(e) && !isInert(e))?.focus();
         return;
       }
       if (this.isConnected && focusable(this) && !isInert(this)) moveFocus(this);
@@ -2267,11 +2264,11 @@
       static { internals.validityFlag = (v, name) => !!v.#flags()[name]; }
       get valid() {
         const now = this.#flags();
-        return !FLAGS.some((name) => now[name]);
+        return !listSome(FLAGS, (name) => now[name]);
       }
     }
     const FLAGS = 'valueMissing typeMismatch patternMismatch tooLong tooShort rangeUnderflow rangeOverflow stepMismatch badInput customError'.split(' ');
-    for (const name of FLAGS) define(ValidityState.prototype, { get [name]() { return internals.validityFlag(this, name); } });
+    for (const name of each(FLAGS)) define(ValidityState.prototype, { get [name]() { return internals.validityFlag(this, name); } });
     tag(ValidityState);
     return ValidityState;
   });
@@ -2303,9 +2300,9 @@
       get labels() {
         const { id } = this.#inForm();
         const root = this.#element.getRootNode();
-        const byId = id && root.querySelectorAll ? [...root.querySelectorAll(`label[for="${CSS.escape(id)}"]`)] : [];
+        const byId = id && root.querySelectorAll ? [...each(root.querySelectorAll(`label[for="${CSS.escape(id)}"]`))] : [];
         const around = this.#element.closest('label');
-        return native.nodeList(this.#element, around && !byId.includes(around) ? [around, ...byId] : byId);
+        return native.nodeList(this.#element, around && !byId.includes(around) ? [around, ...each(byId)] : byId);
       }
       get willValidate() { return ownAttr(this.#inForm(), 'disabled') === null; }
       get validity() {
@@ -2319,7 +2316,7 @@
       }
       setValidity(flags = {}, message = '') {
         this.#inForm();
-        const bad = Object.values(flags).some(Boolean);
+        const bad = listSome(Object.values(flags), Boolean);
         if (bad && !message) throw new TypeError('a message is required for a flag that is set');
         this.#flags = { ...flags };
         this.#message = bad ? `${message}` : '';
@@ -2330,7 +2327,7 @@
       reportValidity() { return internals.examine([this.#inForm()], true); }
     }
     const said = new WeakMap();
-    for (const name of ownKeys(Element.prototype)) {
+    for (const name of each(ownKeys(Element.prototype))) {
       if (typeof name !== 'string' || name !== 'role' && !/^aria[A-Z]/.test(name)) continue;
       const list = name.endsWith('Elements');
       accessor(ElementInternals.prototype, name, function get() {
@@ -2338,7 +2335,7 @@
       }, function set(v) {
         let all = said.get(internalsHere(this));
         if (all === undefined) said.set(this, all = create(null));
-        all[name] = v === null || v === undefined ? null : list ? Object.freeze([...v]) : name.endsWith('Element') ? v : `${v}`;
+        all[name] = v === null || v === undefined ? null : list ? freeze([...each(v)]) : name.endsWith('Element') ? v : `${v}`;
       });
     }
     tag(ElementInternals);
@@ -2356,7 +2353,7 @@
     get innerHTML() { return rare(5).getHTML(this, false, []); },
     set innerHTML(html) { native.setMarkup(this, html, false, 'ShadowRoot innerHTML'); },
     setHTMLUnsafe(html) { native.setMarkup(this, html, true, 'ShadowRoot setHTMLUnsafe'); },
-    getHTML(options) { return rare(5).getHTML(this, !!options?.serializableShadowRoots, [...options?.shadowRoots ?? []]); },
+    getHTML(options) { return rare(5).getHTML(this, !!options?.serializableShadowRoots, [...each(options?.shadowRoots ?? [])]); },
     get activeElement() {
       const active = native.focused(0);
       if (active === null) return null;
@@ -2364,7 +2361,7 @@
       return seen.getRootNode() === this ? seen : null;
     },
     get styleSheets() {
-      const all = [...this.querySelectorAll('style, link[rel~="stylesheet" i]')].filter((e) => !adopted.some((a) => a.style === e)).map(sheetOf).filter(Boolean);
+      const all = listFilter(listMap(listFilter([...each(this.querySelectorAll('style, link[rel~="stylesheet" i]'))], (e) => !listSome(adopted, (a) => a.style === e)), sheetOf), Boolean);
       return asList('StyleSheetList', all);
     },
     get adoptedStyleSheets() { return adoptedBy(this).proxy; },
@@ -2397,12 +2394,12 @@
   const hideUnslotted = () => {
     if (native.stylesShadows()) return;
     // An empty tree means that the component did not get to render.
-    for (const host of rare(5).shadowHosts()) {
+    for (const host of each(rare(5).shadowHosts())) {
       const visible = new Set();
-      for (const slot of native.shadowRoot(host, true).querySelectorAll('slot')) {
+      for (const slot of each(native.shadowRoot(host, true).querySelectorAll('slot'))) {
         if (!slot.closest('[hidden]')) visible.add(ownAttr(slot, 'name') ?? '');
       }
-      for (const child of [...host.childNodes]) {
+      for (const child of each([...each(host.childNodes)])) {
         if (child instanceof Element) {
           if (visible.has(ownAttr(child, 'slot') ?? '')) continue;
           native.setStyle(child, `${ownAttr(child, 'style') ?? ''};display:none !important`);
@@ -2443,9 +2440,9 @@
       get oldValue() { return this.#r[7]; }
     }
     tag(MutationRecord);
-    const recordsOf = (id) => native.records(id).map((r) => {
+    const recordsOf = (id) => listMap(native.records(id), (r) => {
       const record = new MutationRecord(only, r);
-      for (const list of [record.addedNodes, record.removedNodes]) {
+      for (const list of each([record.addedNodes, record.removedNodes])) {
         defineProperty(list, 'item', { value: (i) => list[i] ?? null });
       }
       return record;
@@ -2467,19 +2464,19 @@
         const bits = (options.childList ? 1 : 0) | (attributes ? 2 : 0) | (data ? 4 : 0)
           | (options.subtree ? 8 : 0) | (options.attributeOldValue ? 16 : 0)
           | (options.characterDataOldValue ? 32 : 0);
-        native.observe(this.#id, target, bits, filter && [...filter].map(String));
+        native.observe(this.#id, target, bits, filter && listMap([...each(filter)], String));
         mutationObservers.set(this.#id, { observer: this, callback: this.#callback });
       }
       disconnect() {
         native.disconnect(this.#id);
         mutationObservers.delete(this.#id);
-        for (const o of helpersOf(this)) o.disconnect();
+        for (const o of each(helpersOf(this))) o.disconnect();
       }
-      takeRecords() { return [...recordsOf(this.#id), ...helpersOf(this).flatMap((o) => o.takeRecords())]; }
+      takeRecords() { return [...each(recordsOf(this.#id)), ...each(listFlatMap(helpersOf(this), (o) => o.takeRecords()))]; }
     }
     tag(MutationObserver);
     internals.deliver = () => {
-      for (const id of native.waiting()) {
+      for (const id of each(native.waiting())) {
         const entry = mutationObservers.get(id);
         const records = recordsOf(id);
         if (entry === undefined || records.length === 0) continue;
@@ -2507,7 +2504,7 @@
       if (watchers.has(id)) return;
       if (watchers.size >= sweepWatchers) {
         // All targets of some may have been freed.
-        for (const old of watchers.keys()) if (!rare(8).watches(old)) watchers.delete(old);
+        for (const old of each(watchers.keys())) if (!rare(8).watches(old)) watchers.delete(old);
         sweepWatchers = Math.max(64, watchers.size * 2);
       }
       watchers.set(id, receive);
@@ -2525,14 +2522,14 @@
           targets.add(target);
           if (seen.has(target)) return;
           seen.add(target);
-          if (waiting.push(target) === 1) later(deliver);
+          if (listPush(waiting, target) === 1) later(deliver);
         },
         remove(target) {
           if (target) targets.delete(target);
           else targets.clear();
         },
         take() {
-          const list = waiting.filter((t) => targets.has(t)).map(make);
+          const list = listMap(listFilter(waiting, (t) => targets.has(t)), make);
           waiting = [];
           return list;
         },
@@ -2542,16 +2539,16 @@
       if (!isElement(target)) throw new TypeError("parameter 1 is not of type 'Element'");
     };
     const parseMargin = (text) => {
-      const sides = `${text ?? '0px'}`.trim().split(/\s+/).map((side) => {
+      const sides = listMap(`${text ?? '0px'}`.trim().split(/\s+/), (side) => {
         const m = side === '' ? [0, 0, 'px'] : /^([+-]?(?:\d+\.?\d*|\.\d+))(px|%)$/i.exec(side);
         if (m === null) throw new DOMException('a margin must be given in pixels or percent', 'SyntaxError');
         return [Number(m[1]), m[2].toLowerCase()];
       });
       if (sides.length > 4) throw new DOMException('a margin has at most four sides', 'SyntaxError');
-      const [top, right = top, bottom = top, left = right] = sides;
+      const { 0: top, 1: right = top, 2: bottom = top, 3: left = right } = sides;
       return [top, right, bottom, left];
     };
-    const showMargin = (sides) => sides.map((side) => side.join('')).join(' ');
+    const showMargin = (sides) => listMap(sides, (side) => side.join('')).join(' ');
     class IntersectionObserverEntry {
       constructor(key, target, time, isIntersecting, ratio, bounds, part, root) {
         guard(key);
@@ -2581,23 +2578,25 @@
         this.#scrollMargin = parseMargin(options?.scrollMargin);
         const thresholds = options?.threshold ?? 0;
         const list = typeof thresholds === 'object' ? Array.from(thresholds, Number) : [Number(thresholds)];
-        if (!list.every(Number.isFinite)) throw new TypeError('a threshold is not a finite number');
-        if (!list.every((t) => t >= 0 && t <= 1)) throw new RangeError('a threshold must be between 0 and 1');
-        this.#thresholds = Object.freeze(list.length ? list.sort((a, b) => a - b) : [0]);
+        if (!listEvery(list, Number.isFinite)) throw new TypeError('a threshold is not a finite number');
+        if (!listEvery(list, (t) => t >= 0 && t <= 1)) throw new RangeError('a threshold must be between 0 and 1');
+        this.#thresholds = freeze(list.length ? listSort(list, (a, b) => a - b) : [0]);
       }
       observe(target) {
         needElement(target);
         if (!(target instanceof Element) && observeElsewhere(this, 'IntersectionObserver', this.#callback, target, {
           rootMargin: this.rootMargin, scrollMargin: this.scrollMargin, threshold: this.#thresholds,
         })) return;
-        const margins = [...this.#margin, ...this.#scrollMargin].flatMap(([value, unit]) => [value, unit === '%' ? 1 : 0]);
+        const margins = listFlatMap([...each(this.#margin), ...each(this.#scrollMargin)], ({ 0: value, 1: unit }) => [value, unit === '%' ? 1 : 0]);
         if (rare(8).watchSight(this.#id, target, this.#root, margins, this.#thresholds)) {
           watching(this.#id, (list) => {
-            for (const [node, time, on, ratio, ...r] of list) {
+            for (const one of each(list)) {
+              const { 0: node, 1: time, 2: on, 3: ratio } = one;
+              const r = listSlice(one, 4);
               const record = new IntersectionObserverEntry(only, node, time, on !== 0, ratio,
                 new DOMRectReadOnly(r[0], r[1], r[2], r[3]), new DOMRectReadOnly(r[4], r[5], r[6], r[7]),
                 new DOMRectReadOnly(r[8], r[9], r[10], r[11]));
-              if (this.#records.push(record) === 1) native.task(() => this.#deliver());
+              if (listPush(this.#records, record) === 1) native.task(() => this.#deliver());
             }
           });
           return;
@@ -2620,14 +2619,14 @@
       }
       unobserve(target) {
         needElement(target);
-        if (!(target instanceof Element)) return helpersOf(this).forEach((o) => o.unobserve(target));
+        if (!(target instanceof Element)) return listEach(helpersOf(this), (o) => o.unobserve(target));
         this.#once?.remove(target);
         unwatch(this.#id, target);
       }
       disconnect() {
         this.#once?.remove();
         this.#records = [];
-        for (const o of helpersOf(this)) o.disconnect();
+        for (const o of each(helpersOf(this))) o.disconnect();
         unwatch(this.#id);
       }
       get root() { return this.#root; }
@@ -2638,12 +2637,12 @@
       get trackVisibility() { return false; }
     }
     tag(IntersectionObserver);
-    const resizeEntry = (target, [left, top, width, height], border, vertical) => {
-      const size = (w, h) => Object.freeze([as('ResizeObserverSize',
+    const resizeEntry = (target, { 0: left, 1: top, 2: width, 3: height }, border, vertical) => {
+      const size = (w, h) => freeze([as('ResizeObserverSize',
         vertical ? { inlineSize: h, blockSize: w } : { inlineSize: w, blockSize: h })]);
       return as('ResizeObserverEntry', {
         target, contentRect: new DOMRectReadOnly(left, top, width, height),
-        borderBoxSize: Object.freeze([as('ResizeObserverSize', { inlineSize: border[0], blockSize: border[1] })]),
+        borderBoxSize: freeze([as('ResizeObserverSize', { inlineSize: border[0], blockSize: border[1] })]),
         contentBoxSize: size(width, height),
         devicePixelContentBoxSize: size(Math.round(width * pixelRatio), Math.round(height * pixelRatio)),
       });
@@ -2658,7 +2657,7 @@
         const box = resizeBoxes.indexOf(`${options?.box ?? 'content-box'}`);
         if (box < 0) throw new TypeError(`'${options.box}' is not a box`);
         if (rare(8).watchSize(this.#id, target, box)) {
-          watching(this.#id, (list) => this.#deliver(list.map(([node, x, y, w, h, inline, block, vertical]) =>
+          watching(this.#id, (list) => this.#deliver(listMap(list, ({ 0: node, 1: x, 2: y, 3: w, 4: h, 5: inline, 6: block, 7: vertical }) =>
             resizeEntry(node, [x, y, w, h], [inline, block], vertical !== 0))));
           return;
         }
@@ -2673,14 +2672,14 @@
       }
       unobserve(target) {
         needElement(target);
-        if (!(target instanceof Element)) return helpersOf(this).forEach((o) => o.unobserve(target));
+        if (!(target instanceof Element)) return listEach(helpersOf(this), (o) => o.unobserve(target));
         this.#once?.remove(target);
         unwatch(this.#id, target);
       }
       disconnect() {
         this.#once?.remove();
         unwatch(this.#id);
-        for (const o of helpersOf(this)) o.disconnect();
+        for (const o of each(helpersOf(this))) o.disconnect();
       }
     }
     tag(ResizeObserver);
@@ -2688,25 +2687,25 @@
   });
   section('PerformanceObserver', () => {
     let entryTypes;
-    const supported = () => entryTypes ??= Object.freeze(native.reportsPerformance()
+    const supported = () => entryTypes ??= freeze(native.reportsPerformance()
       ? ['largest-contentful-paint', 'mark', 'measure', 'navigation', 'paint', 'resource'] : ['mark', 'measure']);
     class PerformanceObserver {
       #callback; #types = new Set(); #records = [];
       constructor(callback) { this.#callback = callbackArg(callback); }
       static #observers = new Set();
       static #seen(entry) {
-        for (const o of PerformanceObserver.#observers) o.#take(entry);
+        for (const o of each(PerformanceObserver.#observers)) o.#take(entry);
       }
       #take(entry) {
-        if (this.#types.has(entry.entryType) && this.#records.push(entry) === 1) later(() => this.#deliver());
+        if (this.#types.has(entry.entryType) && listPush(this.#records, entry) === 1) later(() => this.#deliver());
       }
       #deliver() {
-        const records = this.takeRecords().sort((a, b) => a.startTime - b.startTime);
+        const records = listSort(this.takeRecords(), (a, b) => a.startTime - b.startTime);
         if (records.length === 0) return;
         const list = as('PerformanceObserverEntryList', {
-          getEntries: () => [...records],
-          getEntriesByName: (name, type) => records.filter((e) => e.name === name && (type === undefined || e.entryType === type)),
-          getEntriesByType: (type) => records.filter((e) => e.entryType === type),
+          getEntries: () => [...each(records)],
+          getEntriesByName: (name, type) => listFilter(records, (e) => e.name === name && (type === undefined || e.entryType === type)),
+          getEntriesByType: (type) => listFilter(records, (e) => e.entryType === type),
         });
         apply(this.#callback, this, [list, this]);
       }
@@ -2714,10 +2713,10 @@
         const types = options?.entryTypes ?? (options?.type === undefined ? null : [options.type]);
         if (types === null) throw new TypeError('either `entryTypes` or `type` is needed');
         if (options.entryTypes) this.#types.clear();
-        for (const type of types) {
+        for (const type of each(types)) {
           if (!PerformanceObserver.supportedEntryTypes.includes(type)) continue;
           this.#types.add(type);
-          if (options.buffered) for (const entry of the('performance').getEntriesByType(type)) this.#take(entry);
+          if (options.buffered) for (const entry of each(the('performance').getEntriesByType(type))) this.#take(entry);
         }
         internals.measured = PerformanceObserver.#seen;
         if (this.#types.size) PerformanceObserver.#observers.add(this);
@@ -2727,7 +2726,7 @@
         this.#types.clear();
         this.#records = [];
       }
-      takeRecords() { return this.#records.splice(0); }
+      takeRecords() { return listSplice(this.#records, 0); }
       static get supportedEntryTypes() { return supported(); }
     }
     tag(PerformanceObserver);
@@ -2777,7 +2776,7 @@
   const upgrade = (element, definition, fresh = false) => {
     upgraded.set(element, null);
     setPrototypeOf(element, definition.prototype);
-    constructing().push({ definition, element, fresh });
+    listPush(constructing(), { definition, element, fresh });
     try {
       // In a construction that is only stood for, this is not an error of the page.
       // Elements that extend one of HTML are upgraded there too, where it is one.
@@ -2789,10 +2788,10 @@
       native.report(e);
       return;
     } finally {
-      constructing().pop();
+      listPop(constructing());
     }
     upgraded.set(element, definition);
-    for (const name of element.getAttributeNames()) {
+    for (const name of each(element.getAttributeNames())) {
       const value = ownAttr(element, name);
       const attr = value === null ? element.getAttributeNode(name) : null;
       if (attr === null) guarded(() => attributeChanged(element, definition, name, null, value, null));
@@ -2863,7 +2862,7 @@
     if (kind === 5) {
       // A copy of the document `data`; `newTarget` is whether with all in it.
       const copy = dressInert(native.documentOf(newTarget ? data.doctype : null, native.contentType(data)), getPrototypeOf(data));
-      if (newTarget) for (const child of [...data.childNodes]) if (child.nodeType !== 10) copy.appendChild(apply(copyNode, child, [true]));
+      if (newTarget) for (const child of each([...each(data.childNodes)])) if (child.nodeType !== 10) copy.appendChild(apply(copyNode, child, [true]));
       return copy;
     }
     if (kind > 0) {
@@ -2902,7 +2901,7 @@
   // Upgrades what is in and below a node, or only the elements with one name.
   const upgradeTree = (root, name) => {
     if (definitions.size === 0) return;
-    for (const element of native.customElements(root, name)) {
+    for (const element of each(native.customElements(root, name))) {
       const definition = definitionOf(element);
       if (definition && !upgraded.has(element)) {
         upgrade(element, definition);
@@ -2948,17 +2947,17 @@
           adopted: callback('adopted'),
           attributeChanged: callback('attributeChanged'),
           observed: new Set(),
-          disabled: new Set([...constructor.disabledFeatures ?? []].map(String)),
+          disabled: new Set(each(listMap([...each(constructor.disabledFeatures ?? [])], String))),
           formAssociated: localName === name && constructor.formAssociated ? Object : undefined,
         };
         if (definition.attributeChanged) {
-          definition.observed = new Set([...constructor.observedAttributes ?? []].map(String));
+          definition.observed = new Set(each(listMap([...each(constructor.observedAttributes ?? [])], String)));
         }
         if (definition.formAssociated) {
           definition.formAssociated = callback('formAssociated') ?? Object;
           definition.formDisabled = callback('formDisabled');
           definition.formReset = callback('formReset');
-          formNames.push(name);
+          listPush(formNames, name);
         }
         if (definitions.has(name)) throw new DOMException(`"${name}" was defined meanwhile`, 'NotSupportedError');
         if (definitions.size === 0) {
@@ -3045,7 +3044,7 @@
   lazy('customElements', () => new (the('CustomElementRegistry'))(only), true);
   // There is one for a window. Documents without a window have none.
   define(Document.prototype, { get customElementRegistry() { return this === document ? the('customElements') : null; } });
-  for (const { prototype } of [Element, ShadowRoot]) {
+  for (const { prototype } of each([Element, ShadowRoot])) {
     define(prototype, { get customElementRegistry() { return this.ownerDocument === document ? the('customElements') : null; } });
   }
 
@@ -3166,7 +3165,7 @@
       constructor(init) {
         super(heir);
         const { startContainer, startOffset, endContainer, endOffset } = init;
-        for (const node of [startContainer, endContainer]) {
+        for (const node of each([startContainer, endContainer])) {
           if (!isNode(node) && !isA('Attr', node)) throw new TypeError('a container is not a node');
           if (node.nodeType === 10 || node.nodeType === 2) throw new DOMException('a range cannot be in a doctype', 'InvalidNodeTypeError');
         }
@@ -3225,7 +3224,7 @@
       }
       #boxes() {
         const all = rare(7).rangeRects(this.#id);
-        if (all !== undefined) return Array.from({ length: all.length / 4 }, (_, i) => newRect(...all.slice(i * 4, i * 4 + 4)));
+        if (all !== undefined) return Array.from({ length: all.length / 4 }, (_, i) => newRect(...each(listSlice(all, i * 4, i * 4 + 4))));
         // The host does not know: that of the element around it.
         const node = this.commonAncestorContainer;
         const element = node instanceof Element ? node : node?.parentElement;
@@ -3234,11 +3233,11 @@
       getClientRects() { return asList('DOMRectList', this.#boxes()); }
       getBoundingClientRect() {
         const all = this.#boxes();
-        const large = all.filter((r) => r.width > 0 && r.height > 0);
+        const large = listFilter(all, (r) => r.width > 0 && r.height > 0);
         if (large.length === 0) return all[0] ?? newRect();
-        const left = Math.min(...large.map((r) => r.left));
-        const top = Math.min(...large.map((r) => r.top));
-        return newRect(left, top, Math.max(...large.map((r) => r.right)) - left, Math.max(...large.map((r) => r.bottom)) - top);
+        const left = Math.min(...each(listMap(large, (r) => r.left)));
+        const top = Math.min(...each(listMap(large, (r) => r.top)));
+        return newRect(left, top, Math.max(...each(listMap(large, (r) => r.right))) - left, Math.max(...each(listMap(large, (r) => r.bottom))) - top);
       }
       toString() { return rare(7).rangeGet(this.#id, 6); }
       detach() {}
@@ -3251,8 +3250,8 @@
     }
     const { select } = Range;
     delete Range.select;
-    for (const target of [Range, Range.prototype]) {
-      ['START_TO_START', 'START_TO_END', 'END_TO_END', 'END_TO_START'].forEach((name, value) =>
+    for (const target of each([Range, Range.prototype])) {
+      listEach(['START_TO_START', 'START_TO_END', 'END_TO_END', 'END_TO_START'], (name, value) =>
         defineProperty(target, name, { value, enumerable: true }));
     }
     tag(Range);
@@ -3288,7 +3287,7 @@
       #end(focus) {
         const now = this.#now;
         if (!now) return [null, 0];
-        const [range, backward] = now;
+        const { 0: range, 1: backward } = now;
         return focus === backward ? [range.startContainer, range.startOffset] : [range.endContainer, range.endOffset];
       }
       get anchorNode() { return this.#end(false)[0]; }
@@ -3336,7 +3335,7 @@
       collapseToEnd() { this.#toEnd(false); }
       extend(node, offset = 0) {
         this.#need();
-        select(...between(this.anchorNode, this.anchorOffset, node, offset));
+        select(...each(between(this.anchorNode, this.anchorOffset, node, offset)));
       }
       selectAllChildren(node) {
         const range = new Range();
@@ -3344,7 +3343,7 @@
         range.setEnd(node, node.childNodes.length);
         select(range, false);
       }
-      setBaseAndExtent(a, i, b, j) { select(...between(a, i, b, j)); }
+      setBaseAndExtent(a, i, b, j) { select(...each(between(a, i, b, j))); }
       deleteFromDocument() { this.#now?.[0].deleteContents(); }
       containsNode(node, partly = false) { return rare(7).selectionHas(node, partly); }
       // Moving by characters, words and lines takes layout.
@@ -3429,7 +3428,7 @@
     state.parsed = state.text.length;
     doc.replaceChildren();
     // These documents are fragments, which cannot take a doctype.
-    for (const node of [...rare(5).parseDocument(state.text, 'text/html').childNodes]) {
+    for (const node of each([...each(rare(5).parseDocument(state.text, 'text/html').childNodes)])) {
       if (node.nodeType !== 10) doc.appendChild(node);
     }
   };
@@ -3541,11 +3540,11 @@
       return (supported(property) ?? supported(`(${property})`)) === true;
     },
   };
-  for (const [name, words] of [['Element', 'slot before after replaceWith remove prepend append replaceChildren'],
+  for (const { 0: name, 1: words } of each([['Element', 'slot before after replaceWith remove prepend append replaceChildren'],
     ['Document', 'fullscreen prepend append replaceChildren'], ['DocumentFragment', 'prepend append replaceChildren'],
-    ['CharacterData', 'before after replaceWith remove'], ['DocumentType', 'before after replaceWith remove']]) {
+    ['CharacterData', 'before after replaceWith remove'], ['DocumentType', 'before after replaceWith remove']])) {
     const value = { __proto__: null };
-    for (const word of words.split(' ')) value[word] = true;
+    for (const word of each(words.split(' '))) value[word] = true;
     defineProperty(window[name].prototype, Symbol.unscopables, { value, configurable: true });
   }
   const registered = new Set();
@@ -3569,9 +3568,9 @@
     __proto__: null, svgevents: 'Event',
   };
   // Not `TouchEvent`: there is no touch screen, which pages also ask this way.
-  for (const name of ('Event UIEvent MouseEvent KeyboardEvent FocusEvent CompositionEvent CustomEvent MessageEvent '
-    + 'StorageEvent HashChangeEvent BeforeUnloadEvent DragEvent').split(' ')) legacyEvents[name.toLowerCase()] = name;
-  for (const name of ['Event', 'UIEvent', 'MouseEvent']) legacyEvents[`${name.toLowerCase()}s`] = name;
+  for (const name of each(('Event UIEvent MouseEvent KeyboardEvent FocusEvent CompositionEvent CustomEvent MessageEvent '
+    + 'StorageEvent HashChangeEvent BeforeUnloadEvent DragEvent').split(' '))) legacyEvents[name.toLowerCase()] = name;
+  for (const name of each(['Event', 'UIEvent', 'MouseEvent'])) legacyEvents[`${name.toLowerCase()}s`] = name;
   legacyEvents.htmlevents = 'Event';
   legacyEvents.textevent = 'TextEvent';
   // By the numbers in `collections.rs`.
@@ -3601,7 +3600,7 @@
     if (kind === 1) openDocument();
     if (!rare(5).write(document, text)) native.log(3, 'document.write puts its markup behind the running script');
   };
-  internals.openWindow = (...args) => window.open(...args);
+  internals.openWindow = (...args) => window.open(...each(args));
   internals.openHere = (doc) => {
     canWrite(doc);
     if (inert.has(doc)) {
@@ -3622,16 +3621,16 @@
     // page and never sent.
     get cookie() {
       if (inert.has(this)) return '';
-      return native.cookie() ?? [...cookies].map(([k, v]) => (k ? `${k}=${v}` : v)).join('; ');
+      return native.cookie() ?? listMap([...each(cookies)], ({ 0: k, 1: v }) => (k ? `${k}=${v}` : v)).join('; ');
     },
     set cookie(text) {
       text = `${text}`;
       if (inert.has(this) || native.cookie(text)) return;
-      const [pair, ...attributes] = text.split(';');
+      const [pair, ...attributes] = each(text.split(';'));
       const at = pair.indexOf('=');
       const name = at < 0 ? '' : pair.slice(0, at).trim();
-      const gone = attributes.some((a) => {
-        const [k, v = ''] = a.split('=');
+      const gone = listSome(attributes, (a) => {
+        const { 0: k, 1: v = '' } = a.split('=');
         const key = k.trim().toLowerCase();
         return (key === 'max-age' && Number(v) <= 0) || (key === 'expires' && Date.parse(v) <= Date.now());
       });
@@ -3671,12 +3670,12 @@
       return values.implementation ?? (the('DOMImplementation'), values.implementation);
     },
     get styleSheets() {
-      const all = [...this.querySelectorAll('style, link[rel~="stylesheet" i]')].filter((e) => !adopted.some((a) => a.style === e)).map(sheetOf).filter(Boolean);
+      const all = listFilter(listMap(listFilter([...each(this.querySelectorAll('style, link[rel~="stylesheet" i]'))], (e) => !listSome(adopted, (a) => a.style === e)), sheetOf), Boolean);
       return asList('StyleSheetList', all);
     },
     get adoptedStyleSheets() { return inert.has(this) ? inert.get(this).sheets ??= [] : adoptedBy(document).proxy; },
     set adoptedStyleSheets(v) {
-      if (inert.has(this)) inert.get(this).sheets = [...v];
+      if (inert.has(this)) inert.get(this).sheets = [...each(v)];
       else adoptedBy(document).replace(v);
     },
     get fonts() { return values.fonts ?? (the('FontFace'), values.fonts); },
@@ -3729,7 +3728,7 @@
       node.parentNode?.removeChild(node);
       native.madeBy(this, node);
       if (from !== this && definitions.size > 0) {
-        for (const element of native.customElements(node)) {
+        for (const element of each(native.customElements(node))) {
           const adopted = upgraded.get(element)?.adopted;
           if (adopted) guarded(() => apply(adopted, element, [from, this]));
         }
@@ -3761,9 +3760,9 @@
       const hit = (node, from, to) => {
         range.setStart(node, from);
         range.setEnd(node, to);
-        return [...range.getClientRects()].find((r) => x >= r.left && x <= r.right && y >= r.top && y <= r.bottom);
+        return listFind([...each(range.getClientRects())], (r) => x >= r.left && x <= r.right && y >= r.top && y <= r.bottom);
       };
-      for (const node of element.childNodes) {
+      for (const node of each(element.childNodes)) {
         if (node.nodeType !== 3 || node.length === 0 || !hit(node, 0, node.length)) continue;
         // Halves what is left as long as one half has the place in it.
         let from = 0;
@@ -3785,7 +3784,7 @@
     write(...text) { writeParts(this, text, ''); },
     writeln(...text) { writeParts(this, text, '\n'); },
     open(...args) {
-      if (args.length > 2) return (elsewhere(this) ?? internals).openWindow(...args);
+      if (args.length > 2) return (elsewhere(this) ?? internals).openWindow(...each(args));
       (elsewhere(this) ?? internals).openHere(this);
       return this;
     },
@@ -3793,8 +3792,8 @@
     clear() {},
   });
 
-  for (const [name, attribute] of [['fgColor', 'text'], ['linkColor', 'link'], ['vlinkColor', 'vlink'],
-    ['alinkColor', 'alink'], ['bgColor', 'bgcolor']]) {
+  for (const { 0: name, 1: attribute } of each([['fgColor', 'text'], ['linkColor', 'link'], ['vlinkColor', 'vlink'],
+    ['alinkColor', 'alink'], ['bgColor', 'bgcolor']])) {
     accessor(Document.prototype, name,
       function get() { return (this.body && ownAttr(this.body, attribute)) ?? ''; },
       function set(v) { if (this.body) putAttr(this.body, attribute, v === null ? '' : v); });
@@ -3814,7 +3813,7 @@
       s.source = null;
       if (!done) s.order = null;
       if (fontSet.has(face)) {
-        (done ? came : lost).push(face);
+        listPush((done ? came : lost), face);
         if (done) show(face);
         internals.fontsChanged();
       }
@@ -3873,7 +3872,7 @@
         };
         s.loaded = new Promise((resolve, reject) => { s.resolve = resolve; s.reject = reject; });
         // Nobody has to look at it.
-        s.loaded.catch(() => {});
+        whenSettled(s.loaded, undefined, () => {});
         if (isFile) start(this);
         else if (!/^\s*(?:url|local)\(/i.test(s.source)) settle(this, false, 'SyntaxError');
       }
@@ -3886,8 +3885,8 @@
       static { stateOf = (face) => face.#s; }
     }
     // What is changed after the font was loaded changes nothing any more.
-    for (const key of ['family', 'style', 'weight', 'stretch', 'unicodeRange', 'display', 'variant', 'featureSettings',
-      'variationSettings', 'ascentOverride', 'descentOverride', 'lineGapOverride', 'sizeAdjust']) {
+    for (const key of each(['family', 'style', 'weight', 'stretch', 'unicodeRange', 'display', 'variant', 'featureSettings',
+      'variationSettings', 'ascentOverride', 'descentOverride', 'lineGapOverride', 'sizeAdjust'])) {
       accessor(FontFace.prototype, key,
         function get() { return stateOf(this)[key]; },
         function set(v) { stateOf(this)[key] = `${v}`; });
@@ -3917,7 +3916,7 @@
       if (now || document.readyState !== 'complete') return;
       if (done !== null) done(fonts);
       done = null;
-      const [here, gone] = [came, lost];
+      const { 0: here, 1: gone } = [came, lost];
       came = [];
       lost = [];
       if (!loading) return;
@@ -3964,7 +3963,7 @@
       const out = [];
       for (let i = 0; i < list.length; i += 5) {
         const face = list[i] === 0 ? faceOfSheet(list[i + 2], list[i + 3], list[i + 4]) : shown.get(list[i]);
-        if (face !== undefined) out.push({ face, here: list[i + 1] });
+        if (face !== undefined) listPush(out, { face, here: list[i + 1] });
       }
       return out;
     };
@@ -3973,8 +3972,8 @@
     const onTheirWay = (font) => {
       const f = canvas2d().parseFont(`${font}`, null);
       if (f === null) return [];
-      const names = f.families.split(',').map(plainName);
-      return [...fontSet].filter((face) => stateOf(face).status === 'loading' && names.includes(plainName(stateOf(face).family)));
+      const names = listMap(f.families.split(','), plainName);
+      return listFilter([...each(fontSet)], (face) => stateOf(face).status === 'loading' && names.includes(plainName(stateOf(face).family)));
     };
     const mine = (face) => {
       if (!(face instanceof FontFace)) throw new TypeError('not a FontFace');
@@ -3985,7 +3984,7 @@
       get ready() { return ready; },
       check(font, text = ' ') {
         need(arguments, 1);
-        return facesFor(font, text, 0).every((f) => f.here) && onTheirWay(font).length === 0;
+        return listEvery(facesFor(font, text, 0), (f) => f.here) && onTheirWay(font).length === 0;
       },
       async load(font, text = ' ') {
         need(arguments, 1);
@@ -3996,10 +3995,10 @@
         } finally {
           waiting.delete(number);
         }
-        await Promise.all(onTheirWay(font).map((face) => stateOf(face).loaded));
+        await Promise.all(listMap(onTheirWay(font), (face) => stateOf(face).loaded));
         const found = facesFor(font, text, 0);
-        if (!found.every((f) => f.here)) throw failed('NetworkError');
-        return found.map((f) => f.face);
+        if (!listEvery(found, (f) => f.here)) throw failed('NetworkError');
+        return listMap(found, (f) => f.face);
       },
       // Without waiting for text that needs it: then it is there at once.
       add(face) {
@@ -4025,10 +4024,10 @@
       has: (face) => fontSet.has(face),
       forEach(callback, self) { fontSet.forEach((face) => { apply(callback, self, [face, face, fonts]); }); },
       get size() { return fontSet.size; },
-      entries: () => fontSet.entries(),
-      keys: () => fontSet.values(),
-      values: () => fontSet.values(),
-      [Symbol.iterator]: () => fontSet.values(),
+      entries: () => listMap([...each(fontSet)], (face) => [face, face]).values(),
+      keys: () => [...each(fontSet)].values(),
+      values: () => [...each(fontSet)].values(),
+      [Symbol.iterator]: () => [...each(fontSet)].values(),
     });
     return { FontFace, fonts };
   });

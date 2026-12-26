@@ -13,9 +13,21 @@
 // behind `lazy` or `section`, so that a page pays only for those it touches.
 (function (native, window) {
   'use strict';
-  const { apply, ownKeys } = Reflect;
-  const { assign, defineProperty, defineProperties, create, getPrototypeOf, setPrototypeOf, getOwnPropertyDescriptor } = Object;
-  const objectPrototype = Object.prototype;
+  const { apply, ownKeys } = window.Reflect;
+  const { assign, defineProperty, defineProperties, create, freeze, getPrototypeOf, setPrototypeOf, getOwnPropertyDescriptor } = window.Object;
+  const objectPrototype = window.Object.prototype;
+  // The static functions as they are now: from here on, these names do not mean
+  // what a page may have made of them.
+  const keepStatics = (from, to) => {
+    const keys = ownKeys(from);
+    for (let i = 0; i < keys.length; i++) defineProperty(to, keys[i], getOwnPropertyDescriptor(from, keys[i]));
+    return freeze(to);
+  };
+  const plainObject = window.Object;
+  const Object = keepStatics(plainObject, (v) => plainObject(v));
+  const Reflect = keepStatics(window.Reflect, { __proto__: null });
+  const JSON = keepStatics(window.JSON, { __proto__: null });
+  const Math = keepStatics(window.Math, { __proto__: null });
   // For V8, an object that has been a prototype has one shape of its own, and
   // not one more for each of its properties, all of which stay.
   // Functions that few pages need, in groups: see `RARE` in `bindings.rs`.
@@ -29,9 +41,16 @@
   // for others of its origin. So nothing that the page must not see, and no
   // decision that it must not change, may go through them: not through a method
   // of an array, a string or a regular expression, and neither through `...` or
-  // a pattern like `[a, b]`, which ask the array for its iterator.
+  // a pattern like `[a, b]`, which ask the array for its iterator. So here
+  // `...` and `for (const x of ...)` always go through `each`, what an array
+  // holds is taken apart by `{ 0: a, 1: b }`, and lists of what is inside are
+  // changed and searched with the functions below. A test looks for that:
+  // `preludes_walk_nothing_by_the_iterator_of_the_page`.
   const { startsWith, includes, indexOf, toLowerCase, slice: cut } = String.prototype;
-  const { slice } = Array.prototype;
+  const arrayPrototype = Array.prototype;
+  const { slice } = arrayPrototype;
+  const { isArray } = Array;
+  const { iterator } = Symbol;
   const { stringify } = JSON;
   const asText = String;
   const begins = (text, start) => apply(startsWith, text, [start]);
@@ -39,17 +58,187 @@
     const at = apply(indexOf, url, ['#']);
     return at < 0 ? url : apply(cut, url, [0, at]);
   };
+  // The items of an array, for `for`, `...` and constructors of collections:
+  // its own iterator and the result of each step in one. Whatever else has an
+  // iterator is asked for that, which for the collections below is this as well.
+  class Walk {
+    constructor(list) {
+      this.list = list;
+      this.at = 0;
+      this.value = undefined;
+      this.done = false;
+    }
+    next() {
+      if (this.at < this.list.length) {
+        this.value = this.list[this.at++];
+      } else {
+        this.value = undefined;
+        this.done = true;
+      }
+      return this;
+    }
+    [iterator]() { return this; }
+  }
+  setPrototypeOf(Walk.prototype, null);
+  const each = (list) => (isArray(list) ? new Walk(list) : list);
+  // What a page may put in the place of a method of an array, it can have called
+  // with the array. These do the same without.
+  // To write behind the end asks the prototype for a setter first.
+  const listPush = (list, value) => {
+    const at = list.length;
+    if (getPrototypeOf(arrayPrototype) === objectPrototype && !(at in arrayPrototype)) list[at] = value;
+    else defineProperty(list, at, { __proto__: null, value, writable: true, enumerable: true, configurable: true });
+    return at + 1;
+  };
+  const listAdd = (list, ...values) => {
+    for (let i = 0; i < values.length; i++) listPush(list, values[i]);
+  };
+  // Those of V8 that make an array would ask the old one for its constructor.
+  const listSlice = (list, from = 0, to = list.length) => {
+    const out = [];
+    const end = to < 0 ? list.length + to : to < list.length ? to : list.length;
+    for (let i = from >= 0 ? from : list.length + from > 0 ? list.length + from : 0; i < end; i++) listPush(out, list[i]);
+    return out;
+  };
+  const listFilter = (list, f) => {
+    const out = [];
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      if (f(item, i, list)) listPush(out, item);
+    }
+    return out;
+  };
+  const listMap = (list, f) => {
+    const out = [];
+    for (let i = 0; i < list.length; i++) listPush(out, f(list[i], i, list));
+    return out;
+  };
+  const listFlatMap = (list, f) => {
+    const out = [];
+    for (let i = 0; i < list.length; i++) {
+      const made = f(list[i], i, list);
+      if (!isArray(made)) listPush(out, made);
+      else for (let k = 0; k < made.length; k++) listPush(out, made[k]);
+    }
+    return out;
+  };
+  const listFlat = (list) => listFlatMap(list, (x) => x);
+  const listConcat = (one, two) => listFlat([one, two]);
+  const listEach = (list, f) => {
+    for (let i = 0; i < list.length; i++) f(list[i], i, list);
+  };
+  const listFindIndex = (list, f) => {
+    for (let i = 0; i < list.length; i++) if (f(list[i], i, list)) return i;
+    return -1;
+  };
+  const listFind = (list, f) => {
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      if (f(item, i, list)) return item;
+    }
+  };
+  const listFindLast = (list, f) => {
+    for (let i = list.length - 1; i >= 0; i--) {
+      const item = list[i];
+      if (f(item, i, list)) return item;
+    }
+  };
+  const listIndexOf = (list, item) => {
+    for (let i = 0; i < list.length; i++) if (list[i] === item) return i;
+    return -1;
+  };
+  const listSome = (list, f) => listFindIndex(list, f) >= 0;
+  const listEvery = (list, f) => {
+    for (let i = 0; i < list.length; i++) if (!f(list[i], i, list)) return false;
+    return true;
+  };
+  const listReduce = (list, f, ...first) => {
+    let i = first.length === 0 ? 1 : 0;
+    let all = i === 0 ? first[0] : list[0];
+    for (; i < list.length; i++) all = f(all, list[i], i, list);
+    return all;
+  };
+  const listSplice = (list, at, count = list.length - at, ...added) => {
+    const out = listSlice(list, at, at + count);
+    const rest = listSlice(list, at + count);
+    if (at < list.length) list.length = at;
+    for (let i = 0; i < added.length; i++) listPush(list, added[i]);
+    for (let i = 0; i < rest.length; i++) listPush(list, rest[i]);
+    return out;
+  };
+  const listUnshift = (list, value) => {
+    listPush(list, value);
+    for (let i = list.length - 1; i > 0; i--) list[i] = list[i - 1];
+    list[0] = value;
+  };
+  const listLast = (list) => (list.length === 0 ? undefined : list[list.length - 1]);
+  // These write to no new place.
+  const { shift: takeFirst, pop: takeLast, sort: putInOrder, reverse: turnAround } = arrayPrototype;
+  const listShift = (list) => apply(takeFirst, list, []);
+  const listPop = (list) => apply(takeLast, list, []);
+  const listSort = (list, order) => apply(putInOrder, list, [order]);
+  const listReverse = (list) => apply(turnAround, list, []);
+  // Promises. What is made here is what the page knows as such, but `then`, the
+  // constructor and its functions are those from before any script of the page.
+  const { Promise: NativePromise, queueMicrotask } = window;
+  const { then: promiseThen } = NativePromise.prototype;
+  const whenSettled = (promise, done, failed) => apply(promiseThen, promise, [done, failed]);
+  const { resolve: promiseResolve, reject: promiseReject } = NativePromise;
+  const Promise = function (run) { return new NativePromise(run); };
+  defineProperty(Promise, 'prototype', { __proto__: null, value: NativePromise.prototype });
+  Promise.resolve = (value) => apply(promiseResolve, NativePromise, [value]);
+  Promise.reject = (error) => apply(promiseReject, NativePromise, [error]);
+  Promise.withResolvers = () => {
+    const d = {};
+    d.promise = new NativePromise((resolve, reject) => { d.resolve = resolve; d.reject = reject; });
+    return d;
+  };
+  Promise.allSettled = (list) => new NativePromise((resolve) => {
+    const out = [];
+    let left = list.length;
+    if (left === 0) resolve(out);
+    for (let i = 0; i < list.length; i++) {
+      listPush(out, undefined);
+      const settle = (result) => {
+        out[i] = result;
+        if (--left === 0) resolve(out);
+      };
+      whenSettled(Promise.resolve(list[i]), (value) => settle({ status: 'fulfilled', value }), (reason) => settle({ status: 'rejected', reason }));
+    }
+  });
+  Promise.all = (list) => new NativePromise((resolve, reject) => {
+    const out = [];
+    let left = list.length;
+    if (left === 0) resolve(out);
+    for (let i = 0; i < list.length; i++) {
+      listPush(out, undefined);
+      whenSettled(Promise.resolve(list[i]), (value) => {
+        out[i] = value;
+        if (--left === 0) resolve(out);
+      }, reject);
+    }
+  });
   // Collections with methods of their own. What a page gets is a `PageMap`.
   const { Map: PageMap, Set: PageSet } = window;
   const keepOwn = (Base) => {
     const Own = class extends Base {};
-    for (const key of ownKeys(Base.prototype)) {
+    for (const key of each(ownKeys(Base.prototype))) {
       if (key !== 'constructor') defineProperty(Own.prototype, key, getOwnPropertyDescriptor(Base.prototype, key));
+    }
+    // The iterators that V8 makes have the `next` that the page sees.
+    for (const key of each(['keys', 'values', 'entries', iterator])) {
+      const start = Own.prototype[key];
+      if (start === undefined) continue;
+      const { next } = getPrototypeOf(apply(start, new Own(), []));
+      defineProperty(Own.prototype, key, { value() {
+        const steps = apply(start, this, []);
+        return { __proto__: null, next: () => apply(next, steps, []), [iterator]() { return this; } };
+      } });
     }
     setPrototypeOf(Own.prototype, null);
     return Own;
   };
-  const [Map, Set, WeakMap, WeakSet] = [PageMap, PageSet, window.WeakMap, window.WeakSet].map(keepOwn);
+  const { 0: Map, 1: Set, 2: WeakMap, 3: WeakSet } = listMap([PageMap, PageSet, window.WeakMap, window.WeakSet], keepOwn);
   // For the files in `bootstrap.list`: a way to the embedder that script cannot
   // see, see `JsHost::told`.
   const { tellHost } = native;
@@ -59,13 +248,13 @@
   } = window;
   const document = window.document;
   // `let`: a runtime made from a snapshot sets them again in `configure`.
-  let [userAgent, languages, startUrl, innerWidth, innerHeight, pixelRatio, workerPort, workerName, ownOrigin, takesSources, services] = native.environment();
+  let { 0: userAgent, 1: languages, 2: startUrl, 3: innerWidth, 4: innerHeight, 5: pixelRatio, 6: workerPort, 7: workerName, 8: ownOrigin, 9: takesSources, 10: services } = native.environment();
   let inWorker = false;
   // Always the same list; `configure` forgets it.
   let languageList = null;
-  const languagesNow = () => languageList ??= Object.freeze(languages.split(','));
+  const languagesNow = () => languageList ??= freeze(languages.split(','));
   // What V8 has put on the global object.
-  const languageNames = ownKeys(window).filter((name) => typeof name === 'string'
+  const languageNames = listFilter(ownKeys(window), (name) => typeof name === 'string'
     && !/^(HTML|SVG|Node|Document|Element$|EventTarget$|CharacterData$|Text$|Comment$|document$|\w+AnimationFrame$)/.test(name));
 
   const expose = (name, value) =>
@@ -77,7 +266,7 @@
   const makers = create(null);
   const the = (name) => values[name] ?? (values[name] = makers[name](name));
   const lazy = (names, make, visible = false) => {
-    for (const name of names.split(' ')) {
+    for (const name of each(names.split(' '))) {
       makers[name] = make;
       native.provide(name, visible);
     }
@@ -92,16 +281,16 @@
   // A part of a string keeps all of it in memory. A name of a property does not.
   const copied = (text) => ownKeys({ [text]: 0 })[0];
   const define = (target, members) => {
-    for (const key of ownKeys(members)) {
+    for (const key of each(ownKeys(members))) {
       const d = getOwnPropertyDescriptor(members, key);
       d.enumerable = typeof key === 'string';
       defineProperty(target, key, d);
     }
   };
   // Numbers the names in a list, as properties of an interface.
-  const constants = (cls, list) => list.split(' ').forEach((key, value) => {
+  const constants = (cls, list) => listEach(list.split(' '), (key, value) => {
     if (key === '-') return;
-    for (const target of [cls, cls.prototype]) defineProperty(target, key, { value, enumerable: true });
+    for (const target of each([cls, cls.prototype])) defineProperty(target, key, { value, enumerable: true });
   });
   // The prototypes of interfaces. Their objects are not plain ones to
   // `structuredClone`.
@@ -110,7 +299,7 @@
     platform.set(cls.prototype, name);
     // The members of a class are not enumerable by themselves, unlike those
     // of an interface.
-    for (const target of [cls.prototype, cls]) {
+    for (const target of each([cls.prototype, cls])) {
       const names = Object.getOwnPropertyNames(target);
       for (let i = 0; i < names.length; i++) {
         const key = names[i];
@@ -201,12 +390,12 @@
       const path = this.#path;
       if (!this.#busy()) return [];
       // Around shadow trees, more is known than the nodes with listeners.
-      const plain = Array.isArray(path);
+      const plain = isArray(path);
       const nodes = plain ? path : path.nodes;
       const list = rare(5).composedPath(plain ? path[0] : path.origin, this.#composed,
         plain ? null : path.related, this.#current === window ? document : this.#current);
-      if (list === undefined) return nodes.slice();
-      if (nodes[nodes.length - 1] === window) list[list.length] = window;
+      if (list === undefined) return listSlice(nodes);
+      if (nodes[nodes.length - 1] === window) listPush(list, window);
       return list;
     }
     initEvent(type, bubbles = false, cancelable = false) {
@@ -264,7 +453,7 @@
     }
   }
   tag(Event);
-  for (const [name, value] of [['NONE', 0], ['CAPTURING_PHASE', 1], ['AT_TARGET', 2], ['BUBBLING_PHASE', 3]]) {
+  for (const { 0: name, 1: value } of each([['NONE', 0], ['CAPTURING_PHASE', 1], ['AT_TARGET', 2], ['BUBBLING_PHASE', 3]])) {
     defineProperty(Event, name, { value, enumerable: true });
     defineProperty(Event.prototype, name, { value, enumerable: true });
   }
@@ -382,7 +571,7 @@
     + 'ProgressEvent MessageEvent ErrorEvent PromiseRejectionEvent PopStateEvent '
     + 'HashChangeEvent PageTransitionEvent StorageEvent SubmitEvent FormDataEvent ToggleEvent '
     + 'CloseEvent MediaQueryListEvent BeforeUnloadEvent SecurityPolicyViolationEvent IDBVersionChangeEvent CommandEvent', (name) => {
-    const [parent, fields] = (eventTable ??= makeEventTable())[name];
+    const { 0: parent, 1: fields } = (eventTable ??= makeEventTable())[name];
     const cls = eventClass(name, the(parent), fields);
     if (eventMembers[name] !== undefined) define(cls.prototype, eventMembers[name]);
     if (name === 'WheelEvent') constants(cls, 'DOM_DELTA_PIXEL DOM_DELTA_LINE DOM_DELTA_PAGE');
@@ -399,7 +588,7 @@
   // handler is an entry of the listener list, so it keeps its place there.
   let handlers = new WeakMap();
   // Events that `<body onload=...>` hears on behalf of the window.
-  const windowEvents = new Set(native.handlerNames(1).split(' '));
+  const windowEvents = new Set(each(native.handlerNames(1).split(' ')));
 
   // The types that someone listens to, for the browser: 1 if none of them can
   // prevent anything, else 2.
@@ -420,7 +609,7 @@
   const onName = (type) => {
     const known = onNames[type];
     if (known !== undefined) return known;
-    const [name] = ownKeys({ ['on' + type]: 0 });
+    const { 0: name } = ownKeys({ ['on' + type]: 0 });
     if (onCount < 200) {
       onCount++;
       onNames[type] = name;
@@ -450,25 +639,51 @@
     return target.ownerDocument === document ? 1 : 2;
   };
 
+  // Notes in an object of the prelude which document has asked for a callback, if
+  // that is not evident: see `asker` in `frames.rs`. Who it was is where no
+  // script can read or write it, and `answerFor` gets the object.
+  const noteAsker = (callback, noted) => {
+    if (native.asker(callback, noted)) defineProperty(noted, 'asked', { __proto__: null, value: true, writable: false, configurable: false });
+  };
+  // A copy of a list of listeners with one more.
+  const withLast = (list, l) => {
+    const all = [];
+    if (list !== undefined) for (let i = 0; i < list.length; i++) listPush(all, list[i]);
+    listPush(all, l);
+    return all;
+  };
   const handlerOf = (target, type) => handlers.get(target)?.[type];
   const setHandler = (target, type, value, source) => {
     let all = handlers.get(target);
     if (all === undefined) handlers.set(target, (all = create(null)));
     let h = all[type];
-    if (h === undefined) h = all[type] = { value: null, source: null, entry: null, from: undefined };
-    h.value = typeof value === 'function' || (typeof value === 'object' && value) ? value : null;
-    h.source = source;
-    h.from = value === null ? undefined : native.asker(value);
+    const fresh = { value: null, source, entry: null, asked: false };
+    if (typeof value === 'function' || (typeof value === 'object' && value)) {
+      fresh.value = value;
+      noteAsker(value, fresh);
+    }
+    // Who has asked for a handler never changes. For another, there is another
+    // object.
+    if (h === undefined || h.asked || fresh.asked) {
+      if (h !== undefined && h.entry !== null) {
+        fresh.entry = h.entry;
+        h.entry.callback = fresh;
+      }
+      h = all[type] = fresh;
+    } else {
+      h.value = fresh.value;
+      h.source = source;
+    }
     if (h.value === null) {
       if (h.entry !== null) unlisten(target, type, h.entry);
       h.entry = null;
     } else if (h.entry === null) {
       const passive = passiveTypes[type] === true && isRoot(target);
       if (!(heard[type] >= (passive ? 1 : 2))) hear(type, passive);
-      h.entry = { callback: h, handler: true, capture: false, once: false, passive, removed: false };
+      h.entry = { callback: h, handler: true, asked: false, capture: false, once: false, passive, removed: false };
       let lists = registry.get(target);
       if (lists === undefined) registry.set(target, (lists = create(null)));
-      lists[type] = [...lists[type] ?? [], h.entry];
+      lists[type] = withLast(lists[type], h.entry);
     }
   };
   // The attribute behind a handler, or null.
@@ -547,9 +762,10 @@
       if (l.once) unlisten(target, type, l);
       I.passive(event, l.passive);
       const cb = l.callback;
-      // The document that has asked for the call, if it is not evident.
-      const from = l.handler ? cb.from : l.from;
-      if (from !== undefined) native.answerFor(from);
+      // The document that has asked for the call answers, if it is not evident.
+      const noted = l.handler ? cb : l;
+      const { asked } = noted;
+      if (asked) native.answerFor(noted);
       try {
         if (l.handler) callHandler(cb.value, event, target);
         else if (typeof cb === 'function') apply(cb, target, [event]);
@@ -558,7 +774,7 @@
         thrown++;
         native.report(e);
       }
-      if (from !== undefined) native.answerFor();
+      if (asked) native.answerFor();
       I.passive(event, false);
       if (I.stoppedNow(event)) return;
     }
@@ -566,7 +782,7 @@
   // All listeners and handlers of a target go.
   const forgetListeners = (target) => {
     const lists = registry.get(target);
-    for (const type in lists) for (const l of lists[type]) l.removed = true;
+    for (const type in lists) for (let i = 0, list = lists[type]; i < list.length; i++) list[i].removed = true;
     registry.delete(target);
     handlers.delete(target);
   };
@@ -575,12 +791,12 @@
   forgetListeners.attribute = (target, type) => {
     let all = handlers.get(target);
     if (all === undefined) handlers.set(target, (all = create(null)));
-    all[type] = { value: null, source: apply(getAttribute, target, [onName(type)]), entry: null, from: undefined };
+    all[type] = { value: null, source: apply(getAttribute, target, [onName(type)]), entry: null, asked: false };
   };
   const unlisten = (target, type, l) => {
     l.removed = true;
     const lists = registry.get(target);
-    const rest = lists[type].filter((x) => x !== l);
+    const rest = listFilter(lists[type], (x) => x !== l);
     if (rest.length) lists[type] = rest;
     else delete lists[type];
   };
@@ -628,10 +844,11 @@
   // that has asked for it if that is not evident: see `asker`. What is asked
   // about may be the object that has the function.
   const forLater = (f, about = f) => {
-    const from = native.asker(about);
-    if (from === undefined) return f;
+    const noted = { asked: false };
+    noteAsker(about, noted);
+    if (!noted.asked) return f;
     return function () {
-      native.answerFor(from);
+      native.answerFor(noted);
       try {
         return apply(f, this, arguments);
       } finally {
@@ -660,10 +877,10 @@
     // The window sees every event of the document except `load`.
     if (nodes !== undefined && type !== 'load') {
       const last = nodes[nodes.length - 1];
-      if (last === document) nodes[nodes.length] = window;
+      if (last === document) listPush(nodes, window);
       else if (last?.nodeType === 9) {
         const global = native.globalOf(last);
-        if (global) nodes[nodes.length] = global;
+        if (global) listPush(nodes, global);
       }
     }
     I.begin(event, target, path, trusted);
@@ -694,7 +911,7 @@
     const found = native.composedEvent(target, onName(type), event.composed, related);
     if (found === null) return !event.defaultPrevented;
     if (found[0] === target) return found;
-    const [nodes, targets, relateds, atTarget, clear] = found;
+    const { 0: nodes, 1: targets, 2: relateds, 3: atTarget, 4: clear } = found;
     let last = nodes.length - 1;
     if (type !== 'load' && nodes[last] === document) {
       nodes[last + 1] = window;
@@ -706,7 +923,7 @@
     I.begin(event, target, { nodes, origin: target, related }, trusted);
     const outer = presentEvent();
     setPresent(event);
-    for (const capture of [true, false]) {
+    for (const capture of each([true, false])) {
       for (let n = 0; n <= last && !I.stopped(event); n++) {
         const i = capture ? last - n : n;
         if (!capture && !atTarget[i] && !event.bubbles) continue;
@@ -735,12 +952,15 @@
       if (signal?.aborted) return;
       let lists = registry.get(target);
       if (lists === undefined) registry.set(target, (lists = create(null)));
-      const list = lists[type] ?? [];
-      for (const l of list) if (l.callback === callback && l.capture === capture) return;
+      const list = lists[type];
+      if (list !== undefined) {
+        for (let i = 0; i < list.length; i++) if (list[i].callback === callback && list[i].capture === capture) return;
+      }
       const passive = o.passive === undefined ? passiveTypes[type] === true && isRoot(target) : !!o.passive;
       if (!(heard[type] >= (passive ? 1 : 2))) hear(type, passive);
-      const l = { callback, capture, once: !!o.once, passive, removed: false, from: native.asker(callback) };
-      lists[type] = [...list, l];
+      const l = { callback, handler: false, asked: false, capture, once: !!o.once, passive, removed: false };
+      noteAsker(callback, l);
+      lists[type] = withLast(list, l);
       if (signal) {
         signal.addEventListener('abort', () => l.removed || unlisten(target, type, l), { once: true });
       }
@@ -750,8 +970,9 @@
       const target = this ?? window;
       type = `${type}`;
       const capture = typeof options === 'object' && options !== null ? !!options.capture : !!options;
-      const l = registry.get(target)?.[type]
-        ?.find((x) => x.callback === callback && x.capture === capture);
+      const list = registry.get(target)?.[type];
+      if (list === undefined) return;
+      const l = listFind(list, (x) => x.callback === callback && x.capture === capture);
       if (l) unlisten(target, type, l);
     },
     dispatchEvent(event) {
@@ -783,17 +1004,17 @@
     configurable: true,
   });
   const defineHandlers = (targets, types) => {
-    for (let type of types) {
+    for (let type of each(types)) {
       type = copied(type);
       const accessor = handlerAccessor(type);
-      for (const target of targets) defineProperty(target, 'on' + type, accessor);
+      for (const target of each(targets)) defineProperty(target, 'on' + type, accessor);
     }
   };
   {
     // In a block of its own, so that the list goes.
     const handlerNames = native.handlerNames().split(' ');
     defineHandlers([HTMLElement.prototype, SVGElement.prototype, Document.prototype, window], handlerNames);
-    defineHandlers([window], [...windowEvents].filter((type) => !handlerNames.includes(type)));
+    defineHandlers([window], listFilter([...each(windowEvents)], (type) => !handlerNames.includes(type)));
   }
   defineHandlers([Document.prototype], ['readystatechange', 'visibilitychange']);
   defineHandlers([Document.prototype, Element.prototype], ['fullscreenchange', 'fullscreenerror']);
@@ -832,7 +1053,7 @@
       }
       static any(signals) {
         const s = internals.signal();
-        for (const other of signals) {
+        for (const other of each(signals)) {
           if (other.aborted) {
             internals.abort(s, other.reason);
             break;
@@ -855,15 +1076,15 @@
 
   // ----- additions to the node interfaces -----
 
-  for (const cls of [EventTarget, Node, Document, DocumentFragment, DocumentType, CharacterData,
-    Text, Comment, Element, HTMLElement, SVGElement, NodeList, HTMLCollection, ShadowRoot]) tag(cls);
+  for (const cls of each([EventTarget, Node, Document, DocumentFragment, DocumentType, CharacterData,
+    Text, Comment, Element, HTMLElement, SVGElement, NodeList, HTMLCollection, ShadowRoot])) tag(cls);
 
   const kinds = {
     ELEMENT_NODE: 1, ATTRIBUTE_NODE: 2, TEXT_NODE: 3, CDATA_SECTION_NODE: 4,
     ENTITY_REFERENCE_NODE: 5, ENTITY_NODE: 6, PROCESSING_INSTRUCTION_NODE: 7, COMMENT_NODE: 8, DOCUMENT_NODE: 9,
     DOCUMENT_TYPE_NODE: 10, DOCUMENT_FRAGMENT_NODE: 11, NOTATION_NODE: 12,
   };
-  for (const target of [Node, Node.prototype]) {
+  for (const target of each([Node, Node.prototype])) {
     for (const name in kinds) defineProperty(target, name, { value: kinds[name], enumerable: true });
   }
 
@@ -893,7 +1114,7 @@
     const toNode = (x) => (isNode(x) ? x : document.createTextNode(x));
     if (items.length === 1) return toNode(items[0]);
     const fragment = document.createDocumentFragment();
-    for (const item of items) fragment.appendChild(toNode(item));
+    for (const item of each(items)) fragment.appendChild(toNode(item));
     return fragment;
   };
   const parentNode = {
@@ -905,7 +1126,7 @@
       if (node) this.appendChild(node);
     },
   };
-  for (const cls of [Document, DocumentFragment, Element]) define(cls.prototype, parentNode);
+  for (const cls of each([Document, DocumentFragment, Element])) define(cls.prototype, parentNode);
   // The nearest sibling that is not itself among the inserted items.
   const viable = (node, step, items) => {
     do node = node[step]; while (node && items.includes(node));
@@ -934,7 +1155,7 @@
       else parent.insertBefore(node, next);
     },
   };
-  for (const cls of [CharacterData, Element, DocumentType]) define(cls.prototype, childNode);
+  for (const cls of each([CharacterData, Element, DocumentType])) define(cls.prototype, childNode);
 
   section('DOMTokenList', () => {
     const SPACE = /[\t\n\f\r ]/;
@@ -952,12 +1173,12 @@
       get value() { return ownAttr(this.#element, 'class') ?? ''; }
       set value(v) { putAttr(this.#element, 'class', v); }
       supports(token) { need(arguments, 1); throw new TypeError('no tokens are known to be supported'); }
-      #tokens() { return [...new Set(this.value.split(/[\t\n\f\r ]+/).filter(Boolean))]; }
+      #tokens() { return [...each(new Set(each(listFilter(this.value.split(/[\t\n\f\r ]+/), Boolean))))]; }
       get length() { return this.#tokens().length; }
       item(i) { need(arguments, 1); return this.#tokens()[i >>> 0] ?? null; }
       contains(t) { need(arguments, 1); return native.classToken(this.#element, typeof t === 'string' ? t : `${t}`, 0); }
-      add(...tokens) { for (const t of tokens.map(token)) native.classToken(this.#element, t, 1); }
-      remove(...tokens) { for (const t of tokens.map(token)) native.classToken(this.#element, t, 2); }
+      add(...tokens) { for (const t of each(listMap(tokens, token))) native.classToken(this.#element, t, 1); }
+      remove(...tokens) { for (const t of each(listMap(tokens, token))) native.classToken(this.#element, t, 2); }
       toggle(t, force = undefined) {
         need(arguments, 1);
         t = token(t);
@@ -975,11 +1196,11 @@
         const i = tokens.indexOf(a);
         if (i < 0) return false;
         tokens[i] = b;
-        this.value = [...new Set(tokens)].join(' ');
+        this.value = [...each(new Set(each(tokens)))].join(' ');
         return true;
       }
       toString() { return this.#element && this.value; }
-      forEach(f, self = undefined) { this.#tokens().forEach((t, i) => apply(f, self, [t, i, this])); }
+      forEach(f, self = undefined) { listEach(this.#tokens(), (t, i) => apply(f, self, [t, i, this])); }
       keys() { return this.#tokens().keys(); }
       entries() { return this.#tokens().entries(); }
       values() { return this.#tokens().values(); }
@@ -1044,7 +1265,7 @@
   let parts = {};
   const splitUrl = () => {
     const values = native.url(href) ?? ['about:blank', 'about:', '', '', '', '', '', 'blank', '', '', 'null'];
-    URL_PARTS.forEach((name, i) => { parts[name] = values[i]; });
+    listEach(URL_PARTS, (name, i) => { parts[name] = values[i]; });
   };
   splitUrl();
   // Returns whether the document may have that URL.
@@ -1126,7 +1347,7 @@
       return other;
     };
     internals.placeOf = (self) => (self === values.location ? own : undefined);
-    for (const name of URL_PARTS) {
+    for (const name of each(URL_PARTS)) {
       if (name === 'username' || name === 'password') continue;
       defineProperty(Location.prototype, name, {
         get() { return placeOf(this).parts[name]; },
@@ -1163,7 +1384,7 @@
     } else {
       list.length = ++steps.at;
       if (steps.at === 100) {
-        list.shift();
+        listShift(list);
         steps.at--;
       }
     }
@@ -1307,17 +1528,17 @@
     const now = native.now();
     // Nothing here keeps the element.
     const held = element && new WeakRef(element);
-    if (journal === null) internals.record(now, kind, held, ...more);
-    else if (journal.length < 1000) journal.push([now, kind, held, ...more]);
+    if (journal === null) internals.record(now, kind, held, ...each(more));
+    else if (journal.length < 1000) listPush(journal, [now, kind, held, ...each(more)]);
   };
   section('Performance performance', () => {
     // Times of the document since the origin. What has not happened is 0.
     let navigated = null;
     const timing = {};
-    for (const name of ['navigationStart', 'fetchStart', 'domainLookupStart', 'domainLookupEnd',
+    for (const name of each(['navigationStart', 'fetchStart', 'domainLookupStart', 'domainLookupEnd',
       'connectStart', 'connectEnd', 'secureConnectionStart', 'redirectStart', 'redirectEnd', 'unloadEventStart', 'unloadEventEnd', 'requestStart', 'responseStart', 'responseEnd', 'domLoading',
       'domInteractive', 'domContentLoadedEventStart', 'domContentLoadedEventEnd', 'domComplete',
-      'loadEventStart', 'loadEventEnd']) timing[name] = 0;
+      'loadEventStart', 'loadEventEnd'])) timing[name] = 0;
     const startTiming = () => {
       for (const name in timing) timing[name] = /^(dom[CI]|load|unload|redirect|secure)/.test(name) ? 0 : timeOrigin;
     };
@@ -1334,7 +1555,7 @@
         }
         return;
       }
-      n = n.map((v) => Math.floor(v * 10) / 10);
+      n = listMap(n, (v) => Math.floor(v * 10) / 10);
       const common = { name, entryType: kind, startTime: Math.max(0, n[0]), duration: 0 };
       const toJSON = function toJSON() { return { ...this, toJSON: undefined }; };
       let made;
@@ -1347,7 +1568,7 @@
         // The entry does not keep the element.
         defineProperty(made, 'element', { get: () => (held?.deref()?.isConnected ? held.deref() : null), configurable: true });
       } else {
-        const [start, end, requestStart, responseStart, responseStatus, transferSize, encodedBodySize, decodedBodySize] = n;
+        const { 0: start, 1: end, 2: requestStart, 3: responseStart, 4: responseStatus, 5: transferSize, 6: encodedBodySize, 7: decodedBodySize } = n;
         const early = requestStart && start;
         const request = {
           ...common, duration: Math.max(0, end - start), initiatorType, nextHopProtocol, workerStart: 0, redirectStart: 0,
@@ -1396,9 +1617,9 @@
       constructor(key) { guard(key); super(); }
       #add(e) {
         if (e.entryType !== 'resource') {
-          if (this.#loading.length < 200) this.#loading.push(e);
+          if (this.#loading.length < 200) listPush(this.#loading, e);
         } else if (this.#resources.length < this.#room) {
-          this.#resources.push(e);
+          listPush(this.#resources, e);
           if (this.#resources.length === this.#room) later(() => dispatch(this, new Event('resourcetimingbufferfull')));
         }
       }
@@ -1434,25 +1655,25 @@
         const start = time(options ? from.start : from) ?? 0;
         const end = time(options ? from.end : to) ?? native.now();
         const e = entry(name, 'measure', start, end - start, options ? from.detail : null);
-        if (this.#measures.length < 10_000) this.#measures.push(e);
+        if (this.#measures.length < 10_000) listPush(this.#measures, e);
         internals.measured?.(e);
         return e;
       }
       clearMarks(name) { if (name === undefined) this.#marks.clear(); else this.#marks.delete(`${name}`); }
-      clearMeasures(name) { this.#measures = name === undefined ? [] : this.#measures.filter((e) => e.name !== `${name}`); }
+      clearMeasures(name) { this.#measures = name === undefined ? [] : listFilter(this.#measures, (e) => e.name !== `${name}`); }
       clearResourceTimings() { this.#resources = []; }
       setResourceTimingBufferSize(size) { this.#room = Math.min(size >>> 0, 10_000); }
-      getEntries() { return [...this.#loading, ...this.#resources, ...this.#marks.values(), ...this.#measures].sort((a, b) => a.startTime - b.startTime); }
+      getEntries() { return listSort([...each(this.#loading), ...each(this.#resources), ...each(this.#marks.values()), ...each(this.#measures)], (a, b) => a.startTime - b.startTime); }
       getEntriesByName(name, type) {
-        return this.getEntries().filter((e) => e.name === `${name}` && (type === undefined || e.entryType === type));
+        return listFilter(this.getEntries(), (e) => e.name === `${name}` && (type === undefined || e.entryType === type));
       }
-      getEntriesByType(type) { return this.getEntries().filter((e) => e.entryType === type); }
+      getEntriesByType(type) { return listFilter(this.getEntries(), (e) => e.entryType === type); }
       toJSON() { return { timeOrigin }; }
     }
     tag(Performance);
     const known = journal;
     journal = null;
-    for (const event of known) internals.record(...event);
+    for (const event of each(known)) internals.record(...each(event));
     return { Performance, performance };
   });
 
@@ -1471,12 +1692,14 @@
     const areas = new WeakMap();
     const areaOf = (storage) => areas.get(storage) ?? guard(storage);
     const tellOthers = (name, ...change) => {
-      for (const other of native.kin(true) ?? []) other.internals.stored(name, ...change, href);
+      const others = native.kin(true);
+      if (others === undefined) return;
+      for (let i = 0; i < others.length; i++) others[i].internals.stored(name, change[0], change[1], change[2], href);
     };
     class Storage {
       constructor(key) { guard(key); }
       get length() { return areaOf(this).items.size; }
-      key(i) { return [...areaOf(this).items.keys()][i] ?? null; }
+      key(i) { return [...each(areaOf(this).items.keys())][i] ?? null; }
       getItem(k) { return areaOf(this).items.get(`${k}`) ?? null; }
       setItem(k, v) {
         const area = areaOf(this);
@@ -1522,7 +1745,7 @@
         if (isItem(target, key)) areas.get(target).storage.removeItem(key);
         return Reflect.deleteProperty(target, key);
       },
-      ownKeys: (target) => [...new Set([...areas.get(target).items.keys(), ...ownKeys(target)])],
+      ownKeys: (target) => [...each(new Set(each([...each(areas.get(target).items.keys()), ...each(ownKeys(target))])))],
       getOwnPropertyDescriptor: (target, key) => (isItem(target, key)
         ? { value: areas.get(target).items.get(key), writable: true, enumerable: true, configurable: true }
         : getOwnPropertyDescriptor(target, key)),
@@ -1546,8 +1769,8 @@
     class StorageManager {
       constructor(key) { guard(key); }
       async estimate() {
-        const usage = [localStorage, sessionStorage].reduce((n, s) => n + areaOf(s).length * 2, 0);
-        const [used, most] = native.part(0).idbUsage(0);
+        const usage = listReduce([localStorage, sessionStorage], (n, s) => n + areaOf(s).length * 2, 0);
+        const { 0: used, 1: most } = native.part(0).idbUsage(0);
         return { usage: usage + used, quota: 20_000_000 + most };
       }
       async persist() { return false; }

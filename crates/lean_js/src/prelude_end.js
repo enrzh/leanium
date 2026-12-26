@@ -53,7 +53,7 @@
     const end = native.now() + time;
     const step = () => {
       const now = native.now();
-      for (const [id, [f, limit]] of idle) {
+      for (const { 0: id, 1: { 0: f, 1: limit } } of each(idle)) {
         if (id > last) break;
         const late = now >= limit;
         if (!late && now >= end) continue;
@@ -97,7 +97,7 @@
     reportError(e) { native.report(e); },
     postMessage(data, options, transfer) {
       if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
-      const [target, list] = targetOf(options, transfer, arguments.length);
+      const { 0: target, 1: list } = targetOf(options, transfer, arguments.length);
       // Script of another document has got hold of this function.
       if (native.callsFor() !== ownFrame) return work().postTo(ownFrame, data, list, target);
       const { clone, fireMessage } = work();
@@ -117,7 +117,7 @@
     },
     cancelIdleCallback(id) { idle.delete(Number(id)); },
   });
-  for (const [name, axis] of [['scrollX', 0], ['scrollY', 1], ['pageXOffset', 0], ['pageYOffset', 1]]) {
+  for (const { 0: name, 1: axis } of each([['scrollX', 0], ['scrollY', 1], ['pageXOffset', 0], ['pageYOffset', 1]])) {
     defineProperty(window, name, {
       get: () => native.scrollBox(null)?.[axis] ?? 0,
       // Pages may put something else there.
@@ -162,7 +162,7 @@
     if (workerPort !== undefined) return work().enterWorker(workerPort, workerName);
     settleServices();
     // Pages look whether it is there, and then go another way.
-    if (!takesSources) for (const name of ['MediaSource', 'SourceBuffer', 'SourceBufferList']) delete window[name];
+    if (!takesSources) for (const name of each(['MediaSource', 'SourceBuffer', 'SourceBufferList'])) delete window[name];
     defineProperty(window, 'document', { configurable: false });
     defineProperty(window, 'top', { configurable: false });
   };
@@ -170,7 +170,7 @@
     hideSharedMemory();
     heard = create(null);
     languageList = null;
-    [userAgent, languages, startUrl, innerWidth, innerHeight, pixelRatio, workerPort, workerName, ownOrigin, takesSources, services] = native.environment();
+    [userAgent, languages, startUrl, innerWidth, innerHeight, pixelRatio, workerPort, workerName, ownOrigin, takesSources, services] = each(native.environment());
     href = startUrl;
     splitUrl();
     followClock();
@@ -236,7 +236,7 @@
     (id, list) => internals.onLayout?.(id, list),
     (image) => (image === undefined ? canvasParts?.flush() : canvasParts?.leaves(image)),
     (kind, ...more) => {
-      recorded(kind, ...more);
+      recorded(kind, ...each(more));
       if (kind === 'loadEventStart') internals.fontsChanged?.();
     },
     the,
@@ -254,7 +254,7 @@
       if (call === 15) return internals.formControl(name, arguments[2]);
       if (call === 16) {
         const name = arguments[2];
-        const found = [...document.querySelectorAll('embed[name], form[name], iframe[name], img[name], object')].filter((e) => {
+        const found = listFilter([...each(document.querySelectorAll('embed[name], form[name], iframe[name], img[name], object'))], (e) => {
           const own = ownAttr(e, 'name');
           return own === name || e.id === name && (e.localName === 'object' || e.localName === 'img' && own !== '');
         });
@@ -263,7 +263,7 @@
       }
       if (call === 17) return internals.animations?.reported(name);
       if (call === 18) {
-        const [, target, type, transition, title, elapsedTime, pseudoElement, id] = arguments;
+        const { 1: target, 2: type, 3: transition, 4: title, 5: elapsedTime, 6: pseudoElement, 7: id } = arguments;
         const init = { bubbles: true, elapsedTime, pseudoElement, animation: internals.animations?.byId(id) ?? null };
         init[transition ? 'propertyName' : 'animationName'] = title;
         return dispatch(target, new (the(transition ? 'TransitionEvent' : 'AnimationEvent'))(type, init), true);
@@ -302,8 +302,8 @@
         return call === 26 ? internals.typedSink(name, arguments[2], arguments[3]) : internals.typedAttribute(name, arguments[2], arguments[3], arguments[4]);
       }
       if (call === 23) {
-        const [, target, disposition, statusCode, lineNumber, columnNumber, documentURI, referrer, blockedURI, effectiveDirective,
-          originalPolicy, sourceFile, sample] = arguments;
+        const { 1: target, 2: disposition, 3: statusCode, 4: lineNumber, 5: columnNumber, 6: documentURI, 7: referrer, 8: blockedURI, 9: effectiveDirective,
+          10: originalPolicy, 11: sourceFile, 12: sample } = arguments;
         return dispatch(target ?? (inWorker ? window : document), new (the('SecurityPolicyViolationEvent'))('securitypolicyviolation', {
           bubbles: true, composed: true, disposition, statusCode, lineNumber, columnNumber, documentURI, referrer, blockedURI,
           violatedDirective: effectiveDirective, effectiveDirective, originalPolicy, sourceFile, sample,

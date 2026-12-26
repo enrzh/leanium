@@ -31,23 +31,23 @@
           const iterate = init[Symbol.iterator];
           if (iterate !== undefined && iterate !== null) {
             if (typeof iterate !== 'function') throw new TypeError('the value cannot be iterated');
-            for (const pair of init) {
+            for (const pair of each(init)) {
               if ((typeof pair !== 'object' && typeof pair !== 'function') || pair === null) throw new TypeError('each pair must be a sequence');
-              const items = [...pair];
+              const items = [...each(pair)];
               if (items.length !== 2) throw new TypeError('each pair must be a name and a value');
-              this.#list.push([text(items[0]), text(items[1])]);
+              listPush(this.#list, [text(items[0]), text(items[1])]);
             }
           } else {
             const seen = new Map();
-            for (const k of Reflect.ownKeys(init)) {
+            for (const k of each(Reflect.ownKeys(init))) {
               if (getOwnPropertyDescriptor(init, k)?.enumerable) seen.set(text(k), text(init[k]));
             }
-            this.#list = [...seen];
+            this.#list = [...each(seen)];
           }
         } else this.#parse(text(init));
       }
       #parse(from) {
-        const pairs = from.replace(/^\?/, '').split('&').filter(Boolean).map((part) => {
+        const pairs = listMap(listFilter(from.replace(/^\?/, '').split('&'), Boolean), (part) => {
           const at = part.indexOf('=');
           return at < 0 ? [decodePart(part), ''] : [decodePart(part.slice(0, at)), decodePart(part.slice(at + 1))];
         });
@@ -56,7 +56,7 @@
       #fill(pairs) {
         const list = this.#list;
         list.length = 0;
-        for (const pair of pairs) list.push(pair);
+        for (const pair of each(pairs)) listPush(list, pair);
       }
       static {
         internals.bindParams = (params, from, changed) => {
@@ -66,34 +66,34 @@
       }
       #touch() { this.#changed?.(this.toString()); }
       get size() { return this.#list.length; }
-      append(name, value) { need(arguments, 2); this.#list.push([text(name), text(value)]); this.#touch(); }
+      append(name, value) { need(arguments, 2); listPush(this.#list, [text(name), text(value)]); this.#touch(); }
       delete(name, value = undefined) {
         need(arguments, 1);
         name = text(name);
         if (value !== undefined) value = text(value);
-        this.#fill(this.#list.filter((p) => p[0] !== name || (value !== undefined && p[1] !== value)));
+        this.#fill(listFilter(this.#list, (p) => p[0] !== name || (value !== undefined && p[1] !== value)));
         this.#touch();
       }
-      get(name) { need(arguments, 1); name = text(name); return this.#list.find((p) => p[0] === name)?.[1] ?? null; }
-      getAll(name) { need(arguments, 1); name = text(name); return this.#list.filter((p) => p[0] === name).map((p) => p[1]); }
+      get(name) { need(arguments, 1); name = text(name); return listFind(this.#list, (p) => p[0] === name)?.[1] ?? null; }
+      getAll(name) { need(arguments, 1); name = text(name); return listMap(listFilter(this.#list, (p) => p[0] === name), (p) => p[1]); }
       has(name, value = undefined) {
         need(arguments, 1);
         name = text(name);
         if (value !== undefined) value = text(value);
-        return this.#list.some((p) => p[0] === name && (value === undefined || p[1] === value));
+        return listSome(this.#list, (p) => p[0] === name && (value === undefined || p[1] === value));
       }
       set(name, value) {
         need(arguments, 2);
         name = text(name);
         value = text(value);
-        const first = this.#list.find((p) => p[0] === name);
+        const first = listFind(this.#list, (p) => p[0] === name);
         if (first) {
           first[1] = value;
-          this.#fill(this.#list.filter((p) => p[0] !== name || p === first));
-        } else this.#list.push([name, value]);
+          this.#fill(listFilter(this.#list, (p) => p[0] !== name || p === first));
+        } else listPush(this.#list, [name, value]);
         this.#touch();
       }
-      sort() { this.#list.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)); this.#touch(); }
+      sort() { listSort(this.#list, (a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)); this.#touch(); }
       forEach(f, self = undefined) {
         if (typeof f !== 'function') throw new TypeError('the callback is not a function');
         for (let i = 0; i < this.#list.length; i++) apply(f, self, [this.#list[i][1], this.#list[i][0], this]);
@@ -102,7 +102,7 @@
       keys() { return iterator(this.#list, (p) => p[0]); }
       values() { return iterator(this.#list, (p) => p[1]); }
       entries() { return iterator(this.#list, (p) => [p[0], p[1]]); }
-      toString() { return this.#list.map(([k, v]) => `${encodeForm(k)}=${encodeForm(v)}`).join('&'); }
+      toString() { return listMap(this.#list, ({ 0: k, 1: v }) => `${encodeForm(k)}=${encodeForm(v)}`).join('&'); }
     }
     const next = getPrototypeOf([].values()).next;
     const steps = new WeakMap();
@@ -216,7 +216,7 @@
       toString() { return this.#parts[0]; }
       toJSON() { return this.#parts[0]; }
     }
-    URL_PARTS.forEach((name, i) => defineProperty(URL.prototype, name, {
+    listEach(URL_PARTS, (name, i) => defineProperty(URL.prototype, name, {
       get() { return internals.urlPart(this, i); },
       set: name === 'origin' ? undefined : function set(v) { internals.setUrlPart(this, name, `${v}`); },
       enumerable: true,
@@ -234,9 +234,9 @@
     return new Uint8Array(data);
   };
   const joinBytes = (chunks) => {
-    const out = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+    const out = new Uint8Array(listReduce(chunks, (n, c) => n + c.length, 0));
     let at = 0;
-    for (const c of chunks) {
+    for (const c of each(chunks)) {
       out.set(c, at);
       at += c.length;
     }
@@ -362,7 +362,7 @@
         throw new TypeError('the parts have to be a sequence');
       }
       const out = [];
-      for (const c of chunks) out.push(internals.isBlob(c) || ArrayBuffer.isView(c) || isBuffer(c) ? c : `${c}`);
+      for (const c of each(chunks)) listPush(out, internals.isBlob(c) || ArrayBuffer.isView(c) || isBuffer(c) ? c : `${c}`);
       return out;
     };
     let fillBlob;
@@ -379,12 +379,12 @@
           return;
         }
         // A file has read its arguments already.
-        const [list, { endings, type }] = chunks === ready ? options : [chunks === undefined ? [] : partsOf(chunks), optionsOf(options, false)];
+        const { 0: list, 1: { endings, type } } = chunks === ready ? options : [chunks === undefined ? [] : partsOf(chunks), optionsOf(options, false)];
         if (list.length === 1 && typeof list[0] === 'object' && #bytes in list[0]) {
           this.#bytes = list[0].#bytes;
           this.#file = list[0].#file;
         } else {
-          this.#bytes = joinBytes(list.map((c) => (typeof c === 'string' ? native.encode(endings === 'native' ? c.replace(/\r\n?/g, '\n') : c)
+          this.#bytes = joinBytes(listMap(list, (c) => (typeof c === 'string' ? native.encode(endings === 'native' ? c.replace(/\r\n?/g, '\n') : c)
             : internals.isBlob(c) ? internals.blobBytes(c) : bytesOf(c))));
         }
         this.#type = type;
@@ -466,7 +466,7 @@
   // Text in an encoding that somebody has named, unless its first bytes say
   // which one it is.
   internals.decodeAs = (bytes, label) => {
-    const [a, b, c] = bytes;
+    const { 0: a, 1: b, 2: c } = bytes;
     const mark = a === 0xef && b === 0xbb && c === 0xbf ? 'utf-8' : a === 0xff && b === 0xfe ? 'utf-16le' : a === 0xfe && b === 0xff ? 'utf-16be' : null;
     const name = mark ?? native.encodingOf(`${label}`) ?? 'utf-8';
     return new (the('TextDecoder'))(name).decode(bytes);
@@ -557,17 +557,17 @@
       #list = [];
       constructor(form, submitter) {
         if (form === undefined) return;
-        for (const e of form.elements) {
+        for (const e of each(form.elements)) {
           if (e.localName.includes('-')) {
             const value = internalsOf.has(e) ? internals.formValue(internalsOf.get(e)) : null;
             const name = ownAttr(e, 'name');
             if (value === null || ownAttr(e, 'disabled') !== null) continue;
-            if (value instanceof FormData) for (const [k, v] of value) this.append(k, v);
+            if (value instanceof FormData) for (const { 0: k, 1: v } of each(value)) this.append(k, v);
             else if (name) this.append(name, value);
             continue;
           }
           if (!e.name || e.disabled || /^(button|fieldset|object|output)$/.test(e.localName)) continue;
-          if (e.localName === 'select') for (const o of e.selectedOptions) this.append(e.name, o.value);
+          if (e.localName === 'select') for (const o of each(e.selectedOptions)) this.append(e.name, o.value);
           else if (e.localName === 'input') {
             if (/^(submit|button|reset|image)$/.test(e.type)) continue;
             if (e.type === 'file') {
@@ -583,22 +583,22 @@
         if (submitter?.name) this.append(submitter.name, submitter.value);
       }
       append(k, v, name) {
-        this.#list.push([`${k}`, internals.isBlob(v) ? (internals.isFile(v) && name === undefined ? v : new (the('File'))([v], name ?? 'blob', { type: v.type })) : `${v}`]);
+        listPush(this.#list, [`${k}`, internals.isBlob(v) ? (internals.isFile(v) && name === undefined ? v : new (the('File'))([v], name ?? 'blob', { type: v.type })) : `${v}`]);
       }
       set(k, v, name) {
-        const at = this.#list.findIndex((p) => p[0] === `${k}`);
+        const at = listFindIndex(this.#list, (p) => p[0] === `${k}`);
         this.delete(k);
         this.append(k, v, name);
-        if (at >= 0) this.#list.splice(at, 0, this.#list.pop());
+        if (at >= 0) listSplice(this.#list, at, 0, listPop(this.#list));
       }
-      delete(k) { this.#list = this.#list.filter((p) => p[0] !== `${k}`); }
-      get(k) { return this.#list.find((p) => p[0] === `${k}`)?.[1] ?? null; }
-      getAll(k) { return this.#list.filter((p) => p[0] === `${k}`).map((p) => p[1]); }
-      has(k) { return this.#list.some((p) => p[0] === `${k}`); }
-      forEach(f, self) { for (const [k, v] of this) apply(f, self, [v, k, this]); }
-      keys() { return this.#list.map((p) => p[0]).values(); }
-      values() { return this.#list.map((p) => p[1]).values(); }
-      entries() { return this.#list.map((p) => [...p]).values(); }
+      delete(k) { this.#list = listFilter(this.#list, (p) => p[0] !== `${k}`); }
+      get(k) { return listFind(this.#list, (p) => p[0] === `${k}`)?.[1] ?? null; }
+      getAll(k) { return listMap(listFilter(this.#list, (p) => p[0] === `${k}`), (p) => p[1]); }
+      has(k) { return listSome(this.#list, (p) => p[0] === `${k}`); }
+      forEach(f, self) { for (const { 0: k, 1: v } of each(this)) apply(f, self, [v, k, this]); }
+      keys() { return listMap(this.#list, (p) => p[0]).values(); }
+      values() { return listMap(this.#list, (p) => p[1]).values(); }
+      entries() { return listMap(this.#list, (p) => [...each(p)]).values(); }
       [Symbol.iterator]() { return this.entries(); }
     }
     tag(FormData);
@@ -644,8 +644,8 @@
           throw new TypeError("parameter 1 is not of type 'HeadersInit'");
         }
         const pairs = typeof init[Symbol.iterator] === 'function' ? init : Object.entries(init);
-        for (const pair of pairs) {
-          const [k, v, ...rest] = pair;
+        for (const pair of each(pairs)) {
+          const [k, v, ...rest] = each(pair);
           if (v === undefined || rest.length) throw new TypeError('a header must be a name and a value');
           this.append(k, v);
         }
@@ -674,8 +674,8 @@
       append(k, v) {
         const entry = this.#check(k, v);
         if (entry === undefined) return;
-        [k, v] = entry;
-        if (k === 'set-cookie') this.#cookies.push(v);
+        [k, v] = each(entry);
+        if (k === 'set-cookie') listPush(this.#cookies, v);
         const old = this.#list.get(k);
         const all = old === undefined ? v : `${old}, ${v}`;
         if (this.#guard === 'request-no-cors' && !isSimple(k, all)) return;
@@ -685,10 +685,10 @@
         const entry = this.#check(k, v);
         if (entry === undefined) return;
         if (entry[0] === 'set-cookie') this.#cookies = [entry[1]];
-        this.#list.set(...entry);
+        this.#list.set(...each(entry));
       }
       get(k) { return this.#list.get(this.#name(k)) ?? null; }
-      getSetCookie() { return [...this.#cookies]; }
+      getSetCookie() { return [...each(this.#cookies)]; }
       has(k) { return this.#list.has(this.#name(k)); }
       delete(k) {
         k = this.#name(k);
@@ -696,10 +696,10 @@
         if (k === 'set-cookie') this.#cookies = [];
         this.#list.delete(k);
       }
-      forEach(f, self) { for (const [k, v] of this) apply(f, self, [v, k, this]); }
-      keys() { return [...this].map((p) => p[0]).values(); }
-      values() { return [...this].map((p) => p[1]).values(); }
-      entries() { return [...this.#list].sort((a, b) => (a[0] < b[0] ? -1 : 1)).values(); }
+      forEach(f, self) { for (const { 0: k, 1: v } of each(this)) apply(f, self, [v, k, this]); }
+      keys() { return listMap([...each(this)], (p) => p[0]).values(); }
+      values() { return listMap([...each(this)], (p) => p[1]).values(); }
+      entries() { return listSort([...each(this.#list)], (a, b) => (a[0] < b[0] ? -1 : 1)).values(); }
       [Symbol.iterator]() { return this.entries(); }
     }
     tag(Headers);
@@ -717,13 +717,13 @@
         const boundary = `----formdata-${the('crypto').randomUUID()}`;
         const quote = (s) => s.replace(/\r\n|\r|\n/g, '%0D%0A').replace(/"/g, '%22');
         const chunks = [];
-        for (const [k, v] of body) {
+        for (const { 0: k, 1: v } of each(body)) {
           const file = internals.isFile(v);
-          chunks.push(native.encode(`--${boundary}\r\nContent-Disposition: form-data; name="${quote(k)}"${
+          listAdd(chunks, native.encode(`--${boundary}\r\nContent-Disposition: form-data; name="${quote(k)}"${
             file ? `; filename="${quote(v.name)}"\r\nContent-Type: ${v.type || 'application/octet-stream'}` : ''}\r\n\r\n`),
           file ? internals.blobBytes(v) : native.encode(v), native.encode('\r\n'));
         }
-        chunks.push(native.encode(`--${boundary}--\r\n`));
+        listPush(chunks, native.encode(`--${boundary}--\r\n`));
         return { bytes: joinBytes(chunks), type: `multipart/form-data; boundary=${boundary}` };
       }
       return { bytes: native.encode(`${body}`), type: 'text/plain;charset=UTF-8' };
@@ -737,7 +737,7 @@
           const body = b.#body;
           if (b.bodyUsed || body.stream?.locked) throw new TypeError('body stream already read');
           if (!body.stream) return body;
-          const [one, two] = body.stream.tee();
+          const { 0: one, 1: two } = body.stream.tee();
           body.stream = one;
           return { stream: two, type: body.type };
         };
@@ -759,7 +759,7 @@
         this.#used = true;
         if (!b.stream) return b.bytes;
         const chunks = [];
-        for await (const chunk of b.stream) chunks.push(bytesOf(chunk));
+        for await (const chunk of each(b.stream)) listPush(chunks, bytesOf(chunk));
         return joinBytes(chunks);
       }
       async text() { return native.decode(await this.#take(), 0, false).replace(/^\uFEFF/, ''); }
@@ -770,7 +770,7 @@
       async formData() {
         const text = native.decode(await this.#take(), 0, false);
         const data = new (the('FormData'))();
-        for (const [k, v] of new (the('URLSearchParams'))(text)) data.append(k, v);
+        for (const { 0: k, 1: v } of each(new (the('URLSearchParams'))(text))) data.append(k, v);
         return data;
       }
     }
@@ -799,7 +799,7 @@
         super(heir, body);
         const url = from ? from.#url : native.resolve(`${input}`);
         if (url === null) throw new TypeError(`Failed to parse URL from ${input}`);
-        const [, , user, password] = native.url(url);
+        const { 2: user, 3: password } = native.url(url);
         if (user || password) throw new TypeError(`the URL contains a user name or password: ${url}`);
         this.#url = url;
         const old = from?.#options ?? {};
@@ -921,7 +921,7 @@
         // its own in front of the public ones. Where it came from is not among
         // them: the host knows that by the number of the request, `source`.
         internals.partsOf = (r) => [`${r.#status}`, r.#statusText, r.#type, `${r.#veil ?? ''}`, `${r.#source ?? ''}`, r.#redirected ? '1' : '',
-          ...[...r.#headers].flat()];
+          ...each(listFlat([...each(r.#headers)]))];
       }
       get status() { return this.#status; }
       get statusText() { return this.#statusText; }
@@ -969,7 +969,7 @@
         return null;
       }
       const { mode, credentials, redirect, cache, integrity, referrer, referrerPolicy, keepalive } = options;
-      const id = native.fetch(url, method, [...headers].flat(), bytes, [
+      const id = native.fetch(url, method, listFlat([...each(headers)]), bytes, [
         Math.max(0, MODES.indexOf(mode)), Math.max(0, CREDENTIALS.indexOf(credentials)),
         Math.max(0, REDIRECTS.indexOf(redirect)), Math.max(0, CACHES.indexOf(cache)), integrity ?? '',
         referrer === 'about:client' ? undefined : referrer, referrerPolicy ?? '', keepalive ? 1 : 0,
@@ -1058,7 +1058,7 @@
       follow(id, (piece) => {
         if (piece === null) done(joinBytes(chunks));
         else if (typeof piece === 'string') callbacks.failed(piece);
-        else chunks.push(piece);
+        else listPush(chunks, piece);
       });
     };
     const fetch = async (input, init) => {
@@ -1239,7 +1239,7 @@
         need(arguments, 1);
         return this.#received?.get(k) ?? null; }
       getAllResponseHeaders() {
-        return this.#received ? [...this.#received].map(([k, v]) => `${k}: ${v}\r\n`).join('') : '';
+        return this.#received ? listMap([...each(this.#received)], ({ 0: k, 1: v }) => `${k}: ${v}\r\n`).join('') : '';
       }
       get responseText() {
         if (this.#type !== '' && this.#type !== 'text') throw new DOMException('the response is not text', 'InvalidStateError');
@@ -1286,8 +1286,8 @@
       }
     }
     defineHandlers([XMLHttpRequest.prototype], ['readystatechange']);
-    ['UNSENT', 'OPENED', 'HEADERS_RECEIVED', 'LOADING', 'DONE'].forEach((name, value) => {
-      for (const target of [XMLHttpRequest, XMLHttpRequest.prototype]) defineProperty(target, name, { value, enumerable: true });
+    listEach(['UNSENT', 'OPENED', 'HEADERS_RECEIVED', 'LOADING', 'DONE'], (name, value) => {
+      for (const target of each([XMLHttpRequest, XMLHttpRequest.prototype])) defineProperty(target, name, { value, enumerable: true });
     });
     tag(XMLHttpRequestEventTarget);
     tag(XMLHttpRequestUpload);
@@ -1297,16 +1297,16 @@
 
   // ----- connections -----
 
-  const states = (cls, names) => names.split(' ').forEach((name, value) => {
-    for (const target of [cls, cls.prototype]) defineProperty(target, name, { value, enumerable: true });
+  const states = (cls, names) => listEach(names.split(' '), (name, value) => {
+    for (const target of each([cls, cls.prototype])) defineProperty(target, name, { value, enumerable: true });
   });
   // Those that are not closed; they live as long as the connection.
   const sockets = new Map();
   let socketParts;
   const onSocket = () => {
-    const [id, ...event] = socketParts?.socketEvent() ?? [];
+    const [id, ...event] = each(socketParts?.socketEvent() ?? []);
     const socket = sockets.get(id);
-    if (socket) internals.socketEvent(socket, ...event);
+    if (socket) internals.socketEvent(socket, ...each(event));
   };
   lazy('WebSocket', () => {
     socketParts = native.part(2);
@@ -1320,7 +1320,7 @@
         if (href.includes('#')) wrong('the URL of a WebSocket has no fragment');
         const many = (typeof protocols === 'object' || typeof protocols === 'function') && protocols?.[Symbol.iterator];
         const asked = many ? Array.from(protocols, (p) => `${p}`) : [`${protocols}`];
-        if (!asked.every((p) => /^[!#$%&'*+\-.^`|~\w]+$/.test(p)) || new Set(asked.map((p) => p.toLowerCase())).size !== asked.length) {
+        if (!listEvery(asked, (p) => /^[!#$%&'*+\-.^`|~\w]+$/.test(p)) || new Set(each(listMap(asked, (p) => p.toLowerCase()))).size !== asked.length) {
           wrong('the protocols are not valid or not unique');
         }
         this.#url = href;
@@ -1331,10 +1331,10 @@
       }
       static {
         internals.socketEvent = (socket, kind, ...args) => {
-          if (kind === 0) socket.#opened(...args);
+          if (kind === 0) socket.#opened(...each(args));
           else if (kind === 1) socket.#message(args[0]);
-          else if (kind === 2) socket.#closed(...args);
-          else socket.#fail(...args);
+          else if (kind === 2) socket.#closed(...each(args));
+          else socket.#fail(...each(args));
         };
       }
       #opened(protocol, extensions) {
@@ -1421,7 +1421,7 @@
       }
       #connect() {
         const headers = new (the('Headers'))({ accept: 'text/event-stream', 'cache-control': 'no-cache' });
-        if (this.#last !== '') headers.set('last-event-id', String.fromCharCode(...new (the('TextEncoder'))().encode(this.#last.slice(0, 1000))));
+        if (this.#last !== '') headers.set('last-event-id', String.fromCharCode(...each(new (the('TextEncoder'))().encode(this.#last.slice(0, 1000)))));
         this.#text = this.#type = '';
         this.#data = [];
         this.#size = 0;
@@ -1493,7 +1493,7 @@
         const field = colon < 0 ? line : line.slice(0, colon);
         const value = colon < 0 ? '' : line.slice(line[colon + 1] === ' ' ? colon + 2 : colon + 1);
         if (field === 'data') {
-          this.#data.push(value);
+          listPush(this.#data, value);
           this.#size += value.length + 32;
         }
         else if (field === 'event') this.#type = value;
