@@ -1013,7 +1013,7 @@
       if (c === undefined) return;
       if (c.present === undefined) return reset(c);
       flush();
-      const [width, height] = lent.canvasFits(c.id, canvas.width, canvas.height);
+      const { 0: width, 1: height } = lent.canvasFits(c.id, canvas.width, canvas.height);
       put2(c.id, RESET, width, height);
       flush();
       c.resized(width, height);

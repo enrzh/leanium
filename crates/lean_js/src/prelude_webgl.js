@@ -7,7 +7,7 @@
     const lent = native.part(1);
     // The numbers that the host knows its calls by: `calls.rs` of `lean_paint` has the same list.
     const C = create(null);
-    ('fail getError resize sync lose create remove is '
+    listEach(('fail getError resize sync lose create remove is '
       + 'activeTexture attachShader bindAttribLocation bindBuffer bindFramebuffer bindRenderbuffer bindTexture '
       + 'blendColor blendEquation blendFunc bufferData bufferSubData checkFramebufferStatus clear clearColor '
       + 'clearDepth clearStencil colorMask compileShader copyTexImage2D copyTexSubImage2D cullFace depthFunc depthMask '
@@ -18,7 +18,7 @@
       + 'getUniformLocation getVertexAttrib getVertexAttribOffset hint isEnabled lineWidth linkProgram pixelStorei '
       + 'polygonOffset readPixels renderbufferStorage sampleCoverage scissor shaderSource stencilFunc stencilMask '
       + 'stencilOp texImage2D texSubImage2D texParameter uniform useProgram validateProgram vertexAttrib '
-      + 'vertexAttribPointer viewport getAttachedShaders').split(' ').forEach((name, i) => { C[name] = i; });
+      + 'vertexAttribPointer viewport getAttachedShaders').split(' '), (name, i) => { C[name] = i; });
     const INVALID_ENUM = 0x500;
     const INVALID_VALUE = 0x501;
     const INVALID_OPERATION = 0x502;
@@ -41,12 +41,17 @@
       return Made;
     };
     // In the order of `kind` in `context.rs`.
-    const kinds = ['WebGLBuffer', 'WebGLTexture', 'WebGLRenderbuffer', 'WebGLFramebuffer', 'WebGLShader', 'WebGLProgram'].map(child);
-    const [BUFFER, TEXTURE, RENDER, FRAME, SHADER, PROGRAM] = [0, 1, 2, 3, 4, 5];
+    const kinds = listMap(['WebGLBuffer', 'WebGLTexture', 'WebGLRenderbuffer', 'WebGLFramebuffer', 'WebGLShader', 'WebGLProgram'], child);
+    const BUFFER = 0;
+    const TEXTURE = 1;
+    const RENDER = 2;
+    const FRAME = 3;
+    const SHADER = 4;
+    const PROGRAM = 5;
     const WebGLUniformLocation = object('WebGLUniformLocation');
     const facts = (name, keys) => {
       const Made = object(name);
-      for (const key of keys) {
+      for (const key of each(keys)) {
         defineProperty(Made.prototype, key, {
           get: { [key]() { return inner.get(this)[key]; } }[key], enumerable: true, configurable: true,
         });
@@ -79,14 +84,14 @@
     };
     // Those that were drawn on since the last look. They stay alive until then.
     const drawn = new Set();
-    const run = (s, code, data, ...numbers) => (s.lost ? null : lent.gl(s.id, code, data, ...numbers));
+    const run = (s, code, data, ...numbers) => (s.lost ? null : lent.gl(s.id, code, data, ...each(numbers)));
     const paint = (s, code, ...numbers) => {
       if (s.lost) return;
       if (!drawn.has(s)) {
         drawn.add(s);
         lent.glPending();
       }
-      lent.gl(s.id, code, null, ...numbers);
+      lent.gl(s.id, code, null, ...each(numbers));
     };
     const fail = (s, error) => { run(s, C.fail, null, error); };
     const lose = (s, restorable) => {
@@ -110,7 +115,7 @@
       s.size = size;
       s.lost = false;
       s.life++;
-      s.objects = kinds.map(() => new Map());
+      s.objects = listMap(kinds, () => new Map());
       s.extensions = create(null);
       s.unpack = [0, 0];
       // An empty one is seen, too.
@@ -171,7 +176,7 @@
       const at = inner.get(location);
       if (at?.serial === undefined) throw new TypeError('the value is not a WebGLUniformLocation');
       if (at.s !== s || at.life !== s.life) return fail(s, INVALID_OPERATION);
-      lent.gl(s.id, C.uniform, data, at.serial, at.at, integers, cols, rows, ...numbers);
+      lent.gl(s.id, C.uniform, data, at.serial, at.at, integers, cols, rows, ...each(numbers));
     };
     const matrix = (context, location, transpose, value, side) => {
       const s = stateOf(context);
@@ -265,7 +270,7 @@
       getExtension(name) {
         const s = stateOf(this);
         name = `${name}`.toLowerCase();
-        const key = Object.keys(extensions).find((k) => k.toLowerCase() === name);
+        const key = listFind(Object.keys(extensions), (k) => k.toLowerCase() === name);
         if (key === undefined || s.lost) return null;
         return s.extensions[key] ??= extensions[key](s);
       }
@@ -308,7 +313,8 @@
       lineWidth(width) { run(stateOf(this), C.lineWidth, null, width); }
       pixelStorei(name, value) {
         const s = stateOf(this);
-        [name, value] = [name >>> 0, value | 0];
+        name >>>= 0;
+        value |= 0;
         if (name === 0x9240) s.unpack[0] = value;
         if (name === 0x9241) s.unpack[1] = value;
         run(s, C.pixelStorei, null, name, value);
@@ -338,7 +344,7 @@
         if (value === null) return null;
         if (name in named) return objectOf(s, named[name], value);
         if (name in listed) return new listed[name](value);
-        return name === 0xc23 ? value.map(Boolean) : value; // COLOR_WRITEMASK
+        return name === 0xc23 ? listMap(value, Boolean) : value; // COLOR_WRITEMASK
       }
 
       // ----- buffers and attributes -----
@@ -425,7 +431,8 @@
       }
       getShaderPrecisionFormat(stage, type) {
         const s = stateOf(this);
-        [stage, type] = [stage >>> 0, type >>> 0];
+        stage >>>= 0;
+        type >>>= 0;
         if ((stage !== 0x8b30 && stage !== 0x8b31) || type < 0x8df0 || type > 0x8df5) return fail(s, INVALID_ENUM), null;
         if (s.lost) return null;
         // Numbers are floats with 32 bits, whatever the shader says. So are integers.
@@ -437,19 +444,21 @@
       isProgram(program) { return is(stateOf(this), PROGRAM, program); }
       attachShader(program, shader) {
         const s = stateOf(this);
-        const [a, b] = [idOf(s, program, PROGRAM, true), idOf(s, shader, SHADER, true)];
+        const a = idOf(s, program, PROGRAM, true);
+        const b = idOf(s, shader, SHADER, true);
         if (a > 0 && b > 0) run(s, C.attachShader, null, a, b);
       }
       detachShader(program, shader) {
         const s = stateOf(this);
-        const [a, b] = [idOf(s, program, PROGRAM, true), idOf(s, shader, SHADER, true)];
+        const a = idOf(s, program, PROGRAM, true);
+        const b = idOf(s, shader, SHADER, true);
         if (a > 0 && b > 0) run(s, C.detachShader, null, a, b);
       }
       getAttachedShaders(program) {
         const s = stateOf(this);
         const id = idOf(s, program, PROGRAM, true);
         const list = id > 0 ? run(s, C.getAttachedShaders, null, id) : null;
-        return list === null ? null : list.map((n) => objectOf(s, SHADER, n));
+        return list === null ? null : listMap(list, (n) => objectOf(s, SHADER, n));
       }
       linkProgram(program) {
         const s = stateOf(this);
@@ -518,10 +527,11 @@
         if (at.s !== s || at.life !== s.life) return fail(s, INVALID_OPERATION), null;
         const found = id > 0 ? run(s, C.getUniform, null, id, at.serial, at.at) : null;
         if (found === null) return null;
-        const [type, ...values] = found;
+        const type = found[0];
+        const values = listSlice(found, 1);
         if (type === 0x8b56) return values[0] !== 0;
         if (values.length === 1) return values[0];
-        if (type >= 0x8b57 && type <= 0x8b59) return values.map(Boolean);
+        if (type >= 0x8b57 && type <= 0x8b59) return listMap(values, Boolean);
         return type >= 0x8b53 && type <= 0x8b55 ? new Int32Array(values) : new Float32Array(values);
       }
       uniform1f(location, x) { uniform(stateOf(this), location, 0, 1, 1, null, x); }
@@ -559,16 +569,18 @@
       generateMipmap(target) { run(stateOf(this), C.generateMipmap, null, target >>> 0); }
       texImage2D(target, level, internal, ...rest) {
         const s = stateOf(this);
-        [target, level, internal] = [target >>> 0, level | 0, internal | 0];
+        target >>>= 0;
+        level |= 0;
+        internal |= 0;
         if (rest.length >= 6) {
-          const [width, height, border, format, type, pixels = null] = rest;
+          const { 0: width, 1: height, 2: border, 3: format, 4: type, 5: pixels = null } = rest;
           if (pixels !== null && !ArrayBuffer.isView(pixels)) throw new TypeError('the pixels are not an array');
           if (pixels !== null && !suits(type >>> 0, pixels)) return fail(s, INVALID_OPERATION);
           run(s, C.texImage2D, pixels, target, level, internal, width | 0, height | 0, border | 0, format >>> 0, type >>> 0, 0);
           return;
         }
         if (rest.length < 3) throw new TypeError('there are not enough arguments');
-        const [format, type, source] = rest;
+        const { 0: format, 1: type, 2: source } = rest;
         const picture = pictureOf(source);
         if (picture === null) return fail(s, INVALID_VALUE);
         asItIs(s, source, () => {
@@ -577,9 +589,12 @@
       }
       texSubImage2D(target, level, x, y, ...rest) {
         const s = stateOf(this);
-        [target, level, x, y] = [target >>> 0, level | 0, x | 0, y | 0];
+        target >>>= 0;
+        level |= 0;
+        x |= 0;
+        y |= 0;
         if (rest.length >= 5) {
-          const [width, height, format, type, pixels] = rest;
+          const { 0: width, 1: height, 2: format, 3: type, 4: pixels } = rest;
           if (pixels === null || pixels === undefined) return fail(s, INVALID_VALUE);
           if (!ArrayBuffer.isView(pixels)) throw new TypeError('the pixels are not an array');
           if (!suits(type >>> 0, pixels)) return fail(s, INVALID_OPERATION);
@@ -587,7 +602,7 @@
           return;
         }
         if (rest.length < 3) throw new TypeError('there are not enough arguments');
-        const [format, type, source] = rest;
+        const { 0: format, 1: type, 2: source } = rest;
         const picture = pictureOf(source);
         if (picture === null) return fail(s, INVALID_VALUE);
         asItIs(s, source, () => {
@@ -629,7 +644,9 @@
       }
       getFramebufferAttachmentParameter(target, attachment, name) {
         const s = stateOf(this);
-        [target, attachment, name] = [target >>> 0, attachment >>> 0, name >>> 0];
+        target >>>= 0;
+        attachment >>>= 0;
+        name >>>= 0;
         const value = run(s, C.getFramebufferAttachmentParameter, null, target, attachment, name);
         if (value === null || name !== 0x8cd1) return value;
         const type = run(s, C.getFramebufferAttachmentParameter, null, target, attachment, 0x8cd0);
@@ -661,7 +678,12 @@
       }
       readPixels(x, y, width, height, format, type, pixels) {
         const s = stateOf(this);
-        [x, y, width, height, format, type] = [x | 0, y | 0, width | 0, height | 0, format >>> 0, type >>> 0];
+        x |= 0;
+        y |= 0;
+        width |= 0;
+        height |= 0;
+        format >>>= 0;
+        type >>>= 0;
         if (pixels === null || pixels === undefined) return fail(s, INVALID_VALUE);
         if (!ArrayBuffer.isView(pixels)) throw new TypeError('the pixels are not an array');
         if (!suits(type, pixels)) return fail(s, INVALID_OPERATION);
@@ -721,10 +743,10 @@
       + 'INVALID_FRAMEBUFFER_OPERATION 506 UNPACK_FLIP_Y_WEBGL 9240 UNPACK_PREMULTIPLY_ALPHA_WEBGL 9241 CONTEXT_LOST_WEBGL 9242 '
       + 'UNPACK_COLORSPACE_CONVERSION_WEBGL 9243 BROWSER_DEFAULT_WEBGL 9244';
     const words = list.split(' ');
-    for (let i = 0; i < 32; i++) words.push(`TEXTURE${i}`, (0x84c0 + i).toString(16));
+    for (let i = 0; i < 32; i++) listAdd(words, `TEXTURE${i}`, (0x84c0 + i).toString(16));
     for (let i = 0; i < words.length; i += 2) {
       const value = parseInt(words[i + 1], 16);
-      for (const target of [WebGLRenderingContext, WebGLRenderingContext.prototype]) {
+      for (const target of each([WebGLRenderingContext, WebGLRenderingContext.prototype])) {
         defineProperty(target, words[i], { value, enumerable: true });
       }
     }
@@ -733,7 +755,7 @@
       WebGLRenderingContext, WebGLObject, WebGLUniformLocation, WebGLContextEvent,
       WebGLActiveInfo: infoOf({}).constructor, WebGLShaderPrecisionFormat: precisionOf({}).constructor,
     };
-    for (const kind of kinds) interfaces[kind.name] = kind;
+    for (const kind of each(kinds)) interfaces[kind.name] = kind;
     return {
       interfaces,
       // What `contexts` in prelude_canvas.js keeps of such a context, or null if there is none to be had.
@@ -765,7 +787,7 @@
           },
         };
       },
-      flush() { for (const s of [...drawn]) show(s); },
+      flush() { for (const s of each(drawn)) show(s); },
     };
   };
   let webglParts;
