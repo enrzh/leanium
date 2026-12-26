@@ -2170,6 +2170,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lean_update"
+version = "0.0.1"
+dependencies = [
+ "flate2",
+ "lean_sys",
+ "ring",
+]
+
+[[package]]
 name = "lean_window"
 version = "0.0.1"
 dependencies = [
@@ -2183,6 +2192,7 @@ dependencies = [
  "lean_shell",
  "lean_style",
  "lean_sys",
+ "lean_update",
  "nix",
  "pollster",
  "security-framework",
