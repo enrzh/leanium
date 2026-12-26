@@ -241,6 +241,7 @@ impl FarPage {
                 News::Popup(popup) => FarNews::Update(Update::Popup(popup)),
                 News::Menu(menu) => FarNews::Update(Update::Menu(menu)),
                 News::Clipboard(text) => FarNews::Update(Update::Clipboard(text)),
+                News::Copied(both) => FarNews::Update(Update::Copied(both)),
                 News::Key(key, mods) => FarNews::Unused(Command::Key { key, mods, down: true, paste: None }),
                 News::Travel(by) => FarNews::Word(Word::Travel(by)),
                 News::Out(turn, back) => FarNews::Word(Word::Out(turn, back)),

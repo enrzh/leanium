@@ -56,6 +56,7 @@ pub use spelling::{Checker, WhenChecked};
 
 mod access;
 mod asks;
+mod blink;
 mod copy;
 mod dialogs;
 mod leave;
@@ -827,6 +828,8 @@ pub struct Browser {
     bars: Bars<()>,
     /// When a scrollbar, also one inside the page, looks different next.
     bars_at: Option<Instant>,
+    /// The caret of the page.
+    blink: blink::Blink,
     /// An input method is at work; in the address, on this range.
     composing: Option<Option<std::ops::Range<usize>>>,
     /// It has taken its text back, and may commit it now.
@@ -1019,6 +1022,7 @@ impl Browser {
             hover_at: None,
             bars: Bars::default(),
             bars_at: None,
+            blink: blink::Blink::default(),
             composing: None,
             uncomposed: false,
             preedit: String::new(),
@@ -1214,6 +1218,7 @@ impl Browser {
             self.loading_at,
             self.hover_at,
             self.bars_at,
+            self.blink.wake_at(),
             self.shown().and_then(|s| s.wheel.front()).map(|w| w.1),
             Some(self.tend_at),
             self.keeper.as_ref().and_then(Keeper::wake_at),
@@ -2150,6 +2155,7 @@ impl Browser {
             self.bars_at = None;
             self.dirty = true;
         }
+        self.dirty |= self.blink.is_due(now);
         if self.loading_at.is_some_and(|t| now >= t) {
             self.loading_at = self.loading().then(|| now + LOADING_FRAME);
             self.dirty = true;
@@ -2554,6 +2560,7 @@ impl Browser {
                 self.toolbar_dirty = true;
             }
             Update::Clipboard(text) if active && !from_loading => clipboard::write(&text),
+            Update::Copied(both) if active && !from_loading => clipboard::write_rich(&both.0, &both.1),
             Update::KeyDefault(key, mods) if active && !from_loading => self.scroll_key(&key, mods, now),
             Update::WheelDefault { delta, notched } => {
                 // The answer may come too late.
@@ -3652,6 +3659,11 @@ impl Browser {
         }
         let pastes = mods.primary() && matches!(key, Key::Text(t) if t.eq_ignore_ascii_case("v"));
         let paste = pastes.then(clipboard::read);
+        // Only what can be edited makes something of it, and with Shift the user wants text.
+        let rich = pastes && !mods.shift && s.live.listens.editing;
+        if let Some(html) = rich.then(clipboard::read_html).flatten() {
+            s.page.send(Command::Markup(html));
+        }
         s.acting = s.page.send(Command::Key { key: key.clone(), mods, down: true, paste });
         let press = (s.page.id, key.clone());
         if !self.down.contains(&press) {
@@ -3895,7 +3907,8 @@ impl Browser {
             Some(Tab { shown: Some(s), .. }) => {
                 let view = view_of(&s.info, s.scroll.offset(), area);
                 gaps = seen.map_or(gaps, |seen| compose(f, area, &self.tiles, &s.info, seen));
-                draw_overlay(f, area, (view.x, view.y), &s.live.overlay, zoom::density(s));
+                let caret = self.blink.shows(&s.live.overlay, now);
+                draw_overlay(f, area, (view.x, view.y), &s.live.overlay, zoom::density(s), caret);
                 spelling::lines(&self.spelling, s, area, (view.x, view.y), zoom::density(s), |r, c| f.blend_rect(r, area, c));
                 self.bars_at = draw_bars(&mut self.bars, s, now, area, (view.x, view.y), zoom::density(s), |r, c| f.blend_rect(r, area, c));
             }
@@ -3985,7 +3998,8 @@ impl Browser {
                 None => gaps.missing += 1,
             }
         }
-        overlay_rects(area, (view.x, view.y), &s.live.overlay, scale, |r, color| gpu.rect(r, color));
+        let caret = self.blink.shows(&s.live.overlay, now);
+        overlay_rects(area, (view.x, view.y), &s.live.overlay, scale, caret, |r, color| gpu.rect(r, color));
         spelling::lines(&self.spelling, s, area, (view.x, view.y), scale, |r, color| gpu.rect(r, color));
         let mut bars = std::mem::take(&mut self.bars);
         let next = draw_bars(&mut bars, s, now, area, (view.x, view.y), scale, |r, color| gpu.rect(r, color));
@@ -4181,12 +4195,13 @@ fn type_into(edit: &mut LineEdit, key: &Key, mods: Mods) {
 
 /// Draws selection, caret and focus ring of a page scrolled by `scroll`
 /// device pixels.
-fn draw_overlay(f: &mut Frame, area: PxRect, scroll: (i32, i32), o: &Overlay, scale: f32) {
-    overlay_rects(area, scroll, o, scale, |r, color| f.blend_rect(r, area, color));
+fn draw_overlay(f: &mut Frame, area: PxRect, scroll: (i32, i32), o: &Overlay, scale: f32, caret: bool) {
+    overlay_rects(area, scroll, o, scale, caret, |r, color| f.blend_rect(r, area, color));
 }
 
-/// The rectangles of an overlay in premultiplied colours.
-fn overlay_rects(area: PxRect, scroll: (i32, i32), o: &Overlay, scale: f32, mut rect: impl FnMut(PxRect, u32)) {
+/// The rectangles of an overlay in premultiplied colours, with the caret if that is seen just
+/// now.
+fn overlay_rects(area: PxRect, scroll: (i32, i32), o: &Overlay, scale: f32, caret: bool, mut rect: impl FnMut(PxRect, u32)) {
     let (dx, dy) = if o.fixed { (0, 0) } else { scroll };
     let px = |r: &Rect| {
         let edge = |v: f32| (v * scale).clamp(-1e8, 1e8).round() as i32;
@@ -4203,7 +4218,7 @@ fn overlay_rects(area: PxRect, scroll: (i32, i32), o: &Overlay, scale: f32, mut 
     for r in &o.selection {
         rect(px(r), 0x5a09_2951);
     }
-    if let Some(c) = &o.caret {
+    if let Some(c) = o.caret.as_ref().filter(|_| caret) {
         let mut r = px(c);
         r.w = (scale.round() as i32).max(1);
         let [red, green, blue, alpha] = o.caret_ink;

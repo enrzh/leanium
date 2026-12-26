@@ -910,6 +910,7 @@ impl Page {
                     Update::Files { ask, multiple } => self.mail.news(News::Files(ask, multiple)),
                     Update::Save(what) => self.mail.news(News::Save(what)),
                     Update::Clipboard(text) => self.mail.news(News::Clipboard(text)),
+                    Update::Copied(both) => self.mail.news(News::Copied(both)),
                     Update::Console(text) => self.mail.news(News::Console(text)),
                     Update::Found(found) => self.mail.news(News::Found(found)),
                     _ => {}

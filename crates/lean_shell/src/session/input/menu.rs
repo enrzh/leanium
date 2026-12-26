@@ -33,7 +33,7 @@ impl PageSession<'_> {
         if !self.engine.doc(|d| d.is_alive(target) && connected(d, target)) {
             return;
         }
-        let Some(field) = self.field_at(target) else { return };
+        let Some(field) = self.field_at(target) else { return self.menu_in_host(target, point) };
         let chosen = self.input.edit.as_ref().is_some_and(|e| e.node == field && !e.text.selection().is_empty());
         self.input.by_key = false;
         self.set_focus(Some(field));
@@ -63,7 +63,10 @@ impl PageSession<'_> {
                 let secret = e.kind == TextKind::Password;
                 (if secret { String::new() } else { e.text.selected().to_owned() }, Some(!fixed))
             }
-            None => (self.selected_at(point).unwrap_or_default(), None),
+            None => {
+                let edits = self.is_pressed_to_edit(target);
+                (self.selected_at(point).unwrap_or_default(), edits.then_some(true))
+            }
         };
         let selected = selected[..selected.floor_char_boundary(MAX_EXCERPT)].to_owned();
         self.updates.push(Update::Menu(Box::new(Menu { link, image, selected, field })));
@@ -91,7 +94,7 @@ impl PageSession<'_> {
     }
 
     /// The selected text, if the point is on it.
-    fn selected_at(&mut self, point: (f32, f32)) -> Option<String> {
+    pub(super) fn selected_at(&mut self, point: (f32, f32)) -> Option<String> {
         let scroll = self.view.borrow().scroll;
         let (x, y) = (point.0 + scroll.0, point.1 + scroll.1);
         let on = |r: &Rect| x >= r.x && x < r.right() && y >= r.y && y < r.bottom();

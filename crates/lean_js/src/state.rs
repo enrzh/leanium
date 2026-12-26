@@ -302,6 +302,8 @@ pub(crate) struct State {
     pub memo: crate::memo::Memo,
     /// Ranges, the selection and node iterators of the page.
     pub ranges: crate::ranges::Ranges,
+    /// What the user has changed where the page can be edited.
+    pub editing: lean_dom::Editing,
     /// Fragments that script takes for documents, and whether they are XML
     /// documents.
     /// The names that properties of the document have, with the versions they
@@ -497,6 +499,7 @@ impl State {
             selectors: SelectorCache::default(),
             memo: Default::default(),
             ranges: Default::default(),
+            editing: Default::default(),
             names: Default::default(),
             name_version: 0,
             inert: Default::default(),

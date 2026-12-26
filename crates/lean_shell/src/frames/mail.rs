@@ -129,6 +129,8 @@ pub(crate) enum News {
     /// Another document in it does.
     FullscreenName(FullscreenName),
     Clipboard(String),
+    /// The same with markup.
+    Copied(Box<(String, String)>),
     /// A key that nobody wanted.
     Key(Key, Mods),
     /// The keyboard leaves it with Tab, and whether backwards. With the number of that

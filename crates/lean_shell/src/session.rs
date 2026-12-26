@@ -417,6 +417,8 @@ pub enum Command {
     Spell(bool),
     /// The user has chosen this for the word at the caret.
     Respell(String),
+    /// What is in the clipboard as markup, for the key that comes next and pastes.
+    Markup(String),
 }
 
 /// What the page wants from the browser around it, or tells it.
@@ -481,6 +483,9 @@ pub enum Update {
     FullscreenName(FullscreenName),
     /// The clipboard gets this text.
     Clipboard(String),
+    /// The clipboard gets this text, and the markup for it. Both are not longer than a text
+    /// alone may be.
+    Copied(Box<(String, String)>),
     /// The page did nothing with a key, so the browser may scroll.
     KeyDefault(Key, Mods),
     /// The page did nothing with the wheel, so the browser scrolls.
@@ -2329,8 +2334,13 @@ impl<'a> PageSession<'a> {
             Command::ReduceMotion(_) | Command::Covered(_) | Command::DarkMode(_) => {}
             Command::Mouse { kind, point, mods } => self.mouse(kind, point, mods, now),
             Command::Wheel { point, delta, mods, notched } => self.wheel(point, delta, mods, notched, now),
+            Command::Markup(html) => self.hold_html(html),
             Command::Key { key, mods, down, paste } => {
                 self.key(key, mods, down, paste);
+                if down {
+                    // It was for this one only.
+                    self.input.hosted.forget_html();
+                }
             }
             Command::Compose { text, caret, done, acts } => {
                 self.compose(text, caret, done, acts);
@@ -2673,12 +2683,14 @@ impl<'a> PageSession<'a> {
         Listens {
             keys: self.heard(&["keydown", "keypress", "keyup"])
                 || self.input.focus.is_some()
+                || self.host_now().is_some()
                 || self.input.selection.is_some()
                 || self.has_chosen(),
             // Over an element that scrolls, the page decides who moves.
             wheel: self.heard(&["wheel", "mousewheel"]) || self.input.over_scroller,
             blocking_wheel: blocks("wheel") || blocks("mousewheel") || self.input.over_scroller,
             editing: self.input.edit.is_some()
+                || self.host_now().is_some()
                 || self.input.focus.and_then(|f| self.frame(f)).is_some_and(|s| s.editing),
             unload: self.heard(&["beforeunload"]),
         }

@@ -946,6 +946,7 @@ fn text_is_selected_and_copied() {
         p.key_with(Key::Text("c".into()), Mods { meta: true, ..Mods::default() });
         let copied = p.updates.iter().rev().find_map(|u| match u {
             Update::Clipboard(t) => Some(t.clone()),
+            Update::Copied(both) => Some(both.0.clone()),
             _ => None,
         });
         assert_eq!(copied.as_deref().map(str::trim_end), Some("first line\nsecond line"));

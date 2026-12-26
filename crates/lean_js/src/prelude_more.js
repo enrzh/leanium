@@ -271,9 +271,9 @@
 
   define(Document.prototype, {
     createAttributeNS(ns, name) { return new (the('Attr'))(only, null, `${name}`, '', ns === '' ? null : ns); },
-    queryCommandState() { return false; },
+    queryCommandState(name) { return this === document && rare(7).edit(2, `${name}`) === true; },
     queryCommandIndeterm() { return false; },
-    queryCommandValue() { return ''; },
+    queryCommandValue(name) { return this === document ? internals.commandValue(`${name}`) : ''; },
     caretRangeFromPoint(x = 0, y = 0) {
       const at = this.caretPositionFromPoint(x, y);
       if (!at) return null;

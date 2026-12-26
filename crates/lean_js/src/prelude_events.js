@@ -22,6 +22,7 @@
       ['CompositionEvent', 'data'],
       ['ClipboardEvent', 'clipboardData'],
       ['ToggleEvent', 'oldState newState'],
+      ['InputEvent', 'inputType data isComposing dataTransfer targetRanges'],
     ];
     // What follows from the other fields, if script asks.
     const mouseRest = {
@@ -50,12 +51,14 @@
       init.at = target;
       for (let i = 0; i < values.length; i++) init[names[i]] = values[i];
       let transfer;
-      if (kind === 4 || kind === 9) {
-        const last = names[names.length - 1];
+      if (kind === 4 || kind === 9 || (kind === 11 && init.dataTransfer !== null)) {
+        const last = kind === 11 ? 'dataTransfer' : names[names.length - 1];
         the('DataTransfer');
         transfer = init[last] = internals.makeTransfer(init[last]);
       }
-      const go = dispatch(target, new (the(entry[0]))(type, init), true);
+      const event = new (the(entry[0]))(type, init);
+      if (kind === 11) internals.keepRanges(event, init.targetRanges);
+      const go = dispatch(target, event, true);
       return transfer === undefined ? go : [go, ...each(internals.endTransfer(transfer))];
     };
 

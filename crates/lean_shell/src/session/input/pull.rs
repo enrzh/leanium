@@ -92,7 +92,7 @@ impl PageSession<'_> {
     }
 
     /// Where something that is scrolled is in the viewport.
-    fn seen_of(&self, node: NodeId) -> Option<Rect> {
+    pub(super) fn seen_of(&self, node: NodeId) -> Option<Rect> {
         self.rect_of(node)?;
         self.scrolled_now(Some(node)).map(|s| s.area)
     }

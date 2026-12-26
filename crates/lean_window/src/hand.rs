@@ -93,6 +93,7 @@ pub fn act(command: &Command) -> Option<Act> {
         Command::Access(on) => Act::Access(*on),
         Command::Touch(node, touch) => Act::Touch(*node, *touch),
         Command::Spell(on) => Act::Spell(*on),
+        Command::Markup(html) if html.len() <= MAX_PASTE => Act::Markup(html.clone()),
         Command::Respell(word) if word.len() <= MAX_WORD => Act::Respell(word.clone()),
         _ => return None,
     })
@@ -133,6 +134,7 @@ pub fn command(act: Act) -> Command {
         Act::Touch(node, touch) => Command::Touch(node, touch),
         Act::Spell(on) => Command::Spell(on),
         Act::Respell(word) => Command::Respell(word),
+        Act::Markup(html) => Command::Markup(html),
     }
 }
 
@@ -166,6 +168,7 @@ pub fn tell(update: Update) -> Option<Tell> {
         Update::KeyDefault(..) => Tell::KeyDefault,
         Update::WheelDefault { .. } => Tell::WheelDefault,
         Update::Clipboard(text) => Tell::Clipboard(text),
+        Update::Copied(both) => Tell::Copied { text: both.0, html: both.1 },
         Update::Menu(menu) => {
             // All of it is in one document.
             let by = menu.link.as_ref().or(menu.image.as_ref()).map_or(FIRST, led_by);

@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 
 mod access;
 mod caret;
+mod editable;
 mod pull;
 mod spelling;
 mod logins;
@@ -203,6 +204,8 @@ pub(super) struct Input {
     reading: Option<access::Reading>,
     /// Words that the browser checks.
     spelling: spelling::Spelling,
+    /// What is known of the element that the page can be edited in.
+    pub(super) hosted: editable::Hosted,
 }
 
 impl Input {
@@ -542,8 +545,10 @@ impl PageSession<'_> {
         let (node, link) = (hit.node, hit.link_href_node);
         let v = self.view.borrow();
         let set = v.styles.as_ref().and_then(|s| s.get(node)).map(|s| s.text.cursor);
+        let hosted = self.host_of(node).is_some();
         self.engine.doc(|doc| {
             let cursor = match set.unwrap_or(Cursor::Auto) {
+                Cursor::Auto if hosted => Cursor::Text,
                 Cursor::Auto if forms::text_kind(doc, node).is_some() => Cursor::Text,
                 Cursor::Auto if link.is_some() => Cursor::Pointer,
                 Cursor::Auto => hit.cursor,
@@ -577,6 +582,7 @@ impl PageSession<'_> {
                 let boxed = |n| v.styles.as_ref().is_none_or(|s| has_box(s, n));
                 self.engine.doc(|d| forms::focus_at(d, target, self.input.focus, &boxed))
             };
+            let to = self.focus_to_edit(target, to);
             // A press on a label moves the focus when the click arrives.
             let label = self.engine.doc(|d| matches!(action_of(d, target), Some(Action::Label(_))));
             if !label || to.is_some() {
@@ -597,7 +603,8 @@ impl PageSession<'_> {
             }
             if self.input.edit.as_ref().map(|e| e.node) != to || to.is_none() {
                 // Links and controls are pressed, not selected.
-                let pressed = hit.link_href_node.is_some() || self.engine.doc(|d| action_of(d, target)).is_some();
+                let edits = self.is_pressed_to_edit(target);
+                let pressed = !edits && (hit.link_href_node.is_some() || self.engine.doc(|d| action_of(d, target)).is_some());
                 // What is on the page of a file is selected there.
                 let pressed = self.choose_from(target, point, !pressed, mods.shift) || pressed;
                 let at = hit.text_offset.filter(|_| !pressed);
@@ -606,6 +613,9 @@ impl PageSession<'_> {
                 self.select_from(at, mods.shift);
                 if let Some(at) = at.filter(|_| self.input.clicks > 1) {
                     self.select_around(at, self.input.clicks > 2);
+                }
+                if edits {
+                    self.press_in_host(target, hit.text_offset, point, mods.shift);
                 }
             }
             let select = to.filter(|&n| self.engine.doc(|d| d.tag(n) == Some(a::SELECT)));
@@ -789,6 +799,8 @@ impl PageSession<'_> {
     fn act(&mut self, action: Action, target: NodeId, mods: Mods, new_tab: bool, detail: u32) {
         match action {
             Action::Check(_) => {}
+            // Where it can be edited, it is text.
+            Action::Follow(link) if !mods.primary() && self.host_of(link).is_some() => {}
             Action::Follow(link) => {
                 let clicked = self.clicked(link);
                 self.follow(&clicked, new_tab || mods.primary());
@@ -1226,6 +1238,7 @@ impl PageSession<'_> {
             let text = e.text.text().get(range.clone()).unwrap_or_default().to_owned();
             self.end_composition(text);
         }
+        self.end_host_composition();
         self.report_change();
         if self.bridge.is_none() {
             return self.focus_moved(to);
@@ -1257,6 +1270,7 @@ impl PageSession<'_> {
         self.input.led = false;
         if old != to {
             self.input.composing = None;
+            self.input.hosted.leave();
             self.focus_left(old);
             self.rewind_field();
             (self.input.follows_caret, self.input.awaited) = (false, None);
@@ -1458,11 +1472,15 @@ impl PageSession<'_> {
                 return true;
             }
         }
+        if self.host_now().is_some() {
+            return self.host_key(key, mods, paste);
+        }
         if self.input.edit.is_none() && mods.primary() && matches!(key, Key::Text(t) if t.eq_ignore_ascii_case("c")) {
             if let Some(text) = self.selected_text() {
+                let html = self.marked_html();
                 let node = self.key_target();
                 if node.is_none_or(|n| self.clipboard_event(n, "copy", None)) {
-                    self.updates.push(Update::Clipboard(text));
+                    self.put_in_clipboard(text, html);
                 }
                 return true;
             }
@@ -1680,6 +1698,9 @@ impl PageSession<'_> {
         }
         self.sync_edit();
         self.await_caret();
+        if self.host_now().is_some() {
+            return self.compose_in_host(&text, caret, done);
+        }
         let Some(e) = &self.input.edit else { return };
         let (node, selected, chosen) = (e.node, e.text.selection(), e.text.selected().to_owned());
         if self.input.composing.is_none() {
@@ -1813,7 +1834,10 @@ impl PageSession<'_> {
         let out = self.stir(|js| js.dispatch(node.into(), &event)).unwrap_or_default();
         if out.default_prevented && text.is_none() {
             let items = out.transfer.map(|t| t.items).unwrap_or_default();
-            if let Some((_, text)) = items.into_iter().find(|i| i.0 == plain) {
+            let of = |kind: &str| items.iter().find(|i| i.0 == kind).map(|i| i.1.clone());
+            if let Some(html) = of("text/html") {
+                self.put_in_clipboard(of(plain).unwrap_or_default(), html);
+            } else if let Some(text) = of(plain) {
                 self.updates.push(Update::Clipboard(text));
             }
         }
@@ -1899,9 +1923,11 @@ impl PageSession<'_> {
     fn marks(&mut self) -> Overlay {
         self.sync_edit();
         self.seek_caret();
+        self.mirror_host();
+        let host = self.host_now().map(|h| h.node);
         let mut out = Overlay::default();
         out.selection = self.selection_marks();
-        let Some(focus) = self.input.focus.filter(|_| out.selection.is_empty()) else { return out };
+        let Some(focus) = self.input.focus.or(host).filter(|_| out.selection.is_empty()) else { return out };
         let Some((rect, fixed)) = self.rect_of(focus) else { return out };
         out.fixed = fixed;
         // Controls that the page has styled show the focus themselves.
@@ -1915,6 +1941,10 @@ impl PageSession<'_> {
         };
         if self.input.ring || (self.input.edit.is_some() && native) {
             out.ring = Some(rect);
+        }
+        if let Some(host) = host {
+            (out.caret, out.composed) = self.host_marks(host);
+            return out;
         }
         let Some((stops, content)) = self.stops() else { return out };
         let Some(e) = &self.input.edit else { return out };

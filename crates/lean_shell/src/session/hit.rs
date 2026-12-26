@@ -420,9 +420,13 @@ impl PageSession<'_> {
 
     /// The pointer moved while text is being selected.
     pub(super) fn select_to(&mut self, point: (f32, f32)) {
-        if let Some(to) = self.text_at(point) {
+        if let Some(to) = self.text_at(point).filter(|to| !self.is_beside_host(to.node)) {
+            let old = self.input.selection.map(|s| s.to);
             if let Some(s) = &mut self.input.selection {
                 s.to = to;
+            }
+            if old.is_some_and(|old| old != to) {
+                self.tell_host_selection();
             }
         }
     }
