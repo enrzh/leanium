@@ -176,6 +176,10 @@ pub struct Options {
     pub page_processes_given: bool,
     /// The program for them; without it `leanium-page` next to this one.
     pub page_program: Option<PathBuf>,
+    /// Pages can draw with WebGL: an experiment that is off by default, as shaders of pages then reach the graphics
+    /// processor through this process. The settings can turn it on as well. For the whole program, until it
+    /// ends; page processes never have it.
+    pub webgl: bool,
     /// Come back after a crash.
     pub recovery: Option<Recovery>,
     /// The tabs to begin with: those from before a crash.
@@ -209,6 +213,7 @@ impl Default for Options {
             local_only: false,
             page_processes: false,
             page_processes_given: false,
+            webgl: false,
             page_program: None,
             recovery: None,
             saved: Saved::default(),
@@ -924,6 +929,10 @@ impl Browser {
         }
         if let Some(on) = store.settings.page_processes.filter(|_| !options.page_processes_given) {
             options.page_processes = on;
+        }
+        options.webgl |= store.settings.webgl;
+        if options.webgl {
+            lean_paint::webgl::allow();
         }
         let client = Client::new(ClientConfig {
             cache_budget_bytes: options.http_cache_bytes,

@@ -123,6 +123,10 @@ impl Browser {
                     store.settings.page_processes = Some(value == "on").filter(|on| *on != crate::settings::PAGE_PROCESSES);
                     true
                 }
+                "webgl" if matches!(value, "on" | "off") => {
+                    store.settings.webgl = value == "on";
+                    true
+                }
                 _ => false,
             };
             done.then(|| store.keep_settings(self.shared.client.profile()))
