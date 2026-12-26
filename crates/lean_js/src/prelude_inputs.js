@@ -113,7 +113,7 @@
         case 'text': case 'search': case 'tel': case 'password': return strip(value);
         case 'url': return trim(strip(value));
         case 'email':
-          return ownAttr(e, 'multiple') === null ? trim(strip(value)) : strip(value).split(',').map(trim).join(',');
+          return ownAttr(e, 'multiple') === null ? trim(strip(value)) : listMap(strip(value).split(','), trim).join(',');
         case 'color': return /^#[\da-f]{6}$/i.test(value) ? value.toLowerCase() : '#000000';
         case 'number': case 'date': case 'month': case 'week': case 'time':
           return Number.isNaN(numbersOf[type](value)) ? '' : value;

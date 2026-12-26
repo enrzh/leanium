@@ -8,12 +8,12 @@
   section('MediaSource SourceBuffer SourceBufferList', () => {
     const { ranges, pairs, duration: tellDuration, event, error: fail } = media().parts;
     // By the numbers in `source` of media.rs.
-    const [ADD, APPEND, REMOVE, RESET, RETYPE, SET, BUFFERED, DROP, DURATION, ENDED] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    const { 0: ADD, 1: APPEND, 2: REMOVE, 3: RESET, 4: RETYPE, 5: SET, 6: BUFFERED, 7: DROP, 8: DURATION, 9: ENDED } = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
     const badState = (why) => new DOMException(why, 'InvalidStateError');
     const full = () => new DOMException('there is no room for more media', 'QuotaExceededError');
     const send = (target, type) => dispatch(target, new Event(type), true);
     const fire = (target, type) => native.task(() => send(target, type));
-    const order = (m, what, ...args) => (m.s === null ? false : rare(8).player(12, m.s.id, what, ...args));
+    const order = (m, what, ...args) => (m.s === null ? false : rare(8).player(12, m.s.id, what, ...each(args)));
     const supported = (type) => rare(8).player(13, type);
     const finite = (v) => {
       v = Number(v);
@@ -44,7 +44,7 @@
     }
     // Of the buffers in it, those that count for the list.
     const refill = (list, buffers, type) => {
-      setList(list, buffers.map((b) => b.target));
+      setList(list, listMap(buffers, (b) => b.target));
       fire(list, type);
     };
     const isActive = (b) => b.active;
@@ -52,8 +52,8 @@
     // ----- the source, by its record -----
 
     const inBuffer = (b) => pairs(order(b.m, BUFFERED, b.id) || []);
-    const endOf = (b) => inBuffer(b).at(-1)?.[1] ?? 0;
-    const lastEnd = (m) => m.buffers.reduce((end, b) => Math.max(end, endOf(b)), 0);
+    const endOf = (b) => listLast(inBuffer(b))?.[1] ?? 0;
+    const lastEnd = (m) => listReduce(m.buffers, (end, b) => Math.max(end, endOf(b)), 0);
     const setDuration = (m, v) => {
       if (Object.is(v, m.duration)) return;
       m.duration = v;
@@ -76,7 +76,7 @@
     };
     const needsOpen = (m) => {
       if (m.state !== 'open') throw badState('the MediaSource is not open');
-      if (m.buffers.some((b) => b.updating)) throw badState('a SourceBuffer is being updated');
+      if (listSome(m.buffers, (b) => b.updating)) throw badState('a SourceBuffer is being updated');
     };
     // What both lists of ranges have.
     const common = (a, b) => {
@@ -84,29 +84,29 @@
       for (let i = 0, j = 0; i < a.length && j < b.length;) {
         const from = Math.max(a[i][0], b[j][0]);
         const to = Math.min(a[i][1], b[j][1]);
-        if (from < to) out.push([from, to]);
+        if (from < to) listPush(out, [from, to]);
         if (a[i][1] < b[j][1]) i++;
         else j++;
       }
       return out;
     };
     const buffered = (m) => {
-      const lists = m.buffers.filter(isActive).map(inBuffer);
+      const lists = listMap(listFilter(m.buffers, isActive), inBuffer);
       if (lists.length === 0) return [];
       if (m.state === 'ended') {
-        const last = Math.max(...lists.map((list) => list.at(-1)?.[1] ?? 0));
-        for (const list of lists) if (list.length > 0) list.at(-1)[1] = last;
+        const last = Math.max(...each(listMap(lists, (list) => listLast(list)?.[1] ?? 0)));
+        for (const list of each(lists)) if (list.length > 0) listLast(list)[1] = last;
       }
-      return lists.reduce(common);
+      return listReduce(lists, common);
     };
     // `null` for all of it.
     const seekable = (m) => {
       if (Number.isNaN(m.duration)) return [];
       if (m.duration !== Infinity) return null;
       const here = buffered(m);
-      if (m.live === null) return here.length === 0 ? [] : [[0, here.at(-1)[1]]];
+      if (m.live === null) return here.length === 0 ? [] : [[0, listLast(here)[1]]];
       if (here.length === 0) return [m.live];
-      return [[Math.min(m.live[0], here[0][0]), Math.max(m.live[1], here.at(-1)[1])]];
+      return [[Math.min(m.live[0], here[0][0]), Math.max(m.live[1], listLast(here)[1])]];
     };
     const forget = (b) => {
       b.turn++;
@@ -125,9 +125,9 @@
       m.duration = NaN;
       m.el = m.s = m.live = null;
       m.buffers = [];
-      if (buffers.some(isActive)) refill(m.active, [], 'removesourcebuffer');
+      if (listSome(buffers, isActive)) refill(m.active, [], 'removesourcebuffer');
       if (buffers.length > 0) refill(m.list, [], 'removesourcebuffer');
-      buffers.forEach(forget);
+      listEach(buffers, forget);
       fire(m.source, 'sourceclose');
     };
 
@@ -165,7 +165,7 @@
         if (id === null) throw new DOMException('there are too many buffers', 'QuotaExceededError');
         if (typeof id !== 'number') throw badState('the MediaSource has no player');
         const buffer = new SourceBuffer(only, m, id);
-        m.buffers = [...m.buffers, stateOf(buffer)];
+        m.buffers = [...each(m.buffers), stateOf(buffer)];
         refill(m.list, m.buffers, 'addsourcebuffer');
         return buffer;
       }
@@ -180,8 +180,8 @@
           fire(buffer, 'updateend');
         }
         forget(b);
-        m.buffers = m.buffers.filter((other) => other !== b);
-        if (active) refill(m.active, m.buffers.filter(isActive), 'removesourcebuffer');
+        m.buffers = listFilter(m.buffers, (other) => other !== b);
+        if (active) refill(m.active, listFilter(m.buffers, isActive), 'removesourcebuffer');
         refill(m.list, m.buffers, 'removesourcebuffer');
         order(m, DROP, b.id);
       }
@@ -194,7 +194,7 @@
       }
       setLiveSeekableRange(start, end) {
         need(arguments, 2);
-        [start, end] = [finite(start), finite(end)];
+        [start, end] = each([finite(start), finite(end)]);
         if (this.#m.state !== 'open') throw badState('the MediaSource is not open');
         if (start < 0 || start > end) throw new TypeError('the range is not valid');
         this.#m.live = [start, end];
@@ -263,13 +263,13 @@
       send(b.target, 'update');
       send(b.target, 'updateend');
     };
-    const appended = (b, [damaged, length, offset, last]) => {
+    const appended = (b, { 0: damaged, 1: length, 2: offset, 3: last }) => {
       const { m } = b;
       if (length !== null) {
         if (Number.isNaN(m.duration)) setDuration(m, length);
         if (!b.active) {
           b.active = true;
-          refill(m.active, m.buffers.filter(isActive), 'addsourcebuffer');
+          refill(m.active, listFilter(m.buffers, isActive), 'addsourcebuffer');
         }
       }
       if (b.mode === 'sequence') b.offset = offset;
@@ -389,6 +389,6 @@
     defineHandlers([MediaSource.prototype], ['sourceopen', 'sourceended', 'sourceclose']);
     defineHandlers([SourceBuffer.prototype], ['updatestart', 'update', 'updateend', 'error', 'abort']);
     defineHandlers([SourceBufferList.prototype], ['addsourcebuffer', 'removesourcebuffer']);
-    for (const cls of [MediaSource, SourceBuffer, SourceBufferList]) tag(cls);
+    for (const cls of each([MediaSource, SourceBuffer, SourceBufferList])) tag(cls);
     return { MediaSource, SourceBuffer, SourceBufferList };
   });

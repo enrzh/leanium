@@ -31,7 +31,7 @@
   // Interfaces of objects that only the engine makes. `what` is the parent, if
   // that is not Object.
   values.EventTarget = EventTarget;
-  for (const [names, parent] of [
+  for (const { 0: names, 1: parent } of each([
     ['ResizeObserverEntry ResizeObserverSize IdleDeadline TimeRanges Touch '
       + 'PerformanceEntry '
       + 'PerformanceObserverEntryList PerformanceTiming PerformanceNavigation PerformanceServerTiming'],
@@ -39,7 +39,7 @@
     ['PerformanceMeasure PerformanceResourceTiming PerformancePaintTiming '
       + 'PerformanceLongTaskTiming PerformanceEventTiming LargestContentfulPaint LayoutShift', 'PerformanceEntry'],
     ['PerformanceNavigationTiming', 'PerformanceResourceTiming'],
-  ]) lazy(names, (name) => illegal(name, parent && the(parent)));
+  ])) lazy(names, (name) => illegal(name, parent && the(parent)));
 
   lazy('PerformanceMark', () => {
     class PerformanceMark extends the('PerformanceEntry') {
@@ -55,7 +55,7 @@
 
   // The elements of SVG. What layout knows is their box.
   const lengths = (proto, list) => {
-    for (const name of list.split(' ')) {
+    for (const name of each(list.split(' '))) {
       accessor(proto, name, function get() {
         const element = this;
         const length = {
@@ -75,14 +75,14 @@
     const text = ownAttr(element, attribute) ?? '';
     let list = [];
     try {
-      list = [...text.matchAll(/\w+\s*\([^)]*\)/g)].map(([t]) => ({ matrix: new (the('DOMMatrix'))(t), type: 1 }));
+      list = listMap([...each(text.matchAll(/\w+\s*\([^)]*\)/g))], ({ 0: t }) => ({ matrix: new (the('DOMMatrix'))(t), type: 1 }));
     } catch { /* What cannot be parsed counts as nothing. */ }
     asList('SVGTransformList', list);
     define(list, {
       get numberOfItems() { return list.length; },
       getItem: (i) => list[i],
       consolidate: () => (list.length === 0 ? null
-        : { type: 1, matrix: list.reduce((m, t) => m.multiply(t.matrix), new (the('DOMMatrix'))()) }),
+        : { type: 1, matrix: listReduce(list, (m, t) => m.multiply(t.matrix), new (the('DOMMatrix'))()) }),
     });
     return { baseVal: list, animVal: list };
   };
@@ -92,7 +92,7 @@
       define(p, {
         getBBox() {
           const box = native.computed(this, '-lean-bbox');
-          return box === undefined ? boxOf(this) : newRect(...box.split(' ').map(Number));
+          return box === undefined ? boxOf(this) : newRect(...each(listMap(box.split(' '), Number)));
         },
         getCTM() { return null; },
         getScreenCTM() { return null; },
@@ -113,8 +113,8 @@
       lengths(p, box);
       define(p, {
         get viewBox() {
-          const v = (ownAttr(this, 'viewBox') ?? '').trim().split(/[\s,]+/).map(Number);
-          const rect = v.length === 4 && !v.some(Number.isNaN) ? newRect(...v) : newRect();
+          const v = listMap((ownAttr(this, 'viewBox') ?? '').trim().split(/[\s,]+/), Number);
+          const rect = v.length === 4 && !listSome(v, Number.isNaN) ? newRect(...each(v)) : newRect();
           return { baseVal: rect, animVal: rect };
         },
         createSVGPoint() { return new (the('DOMPoint'))(); },
@@ -192,19 +192,19 @@
   const makeTrack = (kind, label, language, id = '') => {
     const track = new (the('TextTrack'))(only);
     const cues = asList('TextTrackCueList', []);
-    define(cues, { getCueById: (name) => cues.find((c) => c.id === `${name}`) ?? null });
+    define(cues, { getCueById: (name) => listFind(cues, (c) => c.id === `${name}`) ?? null });
     define(track, {
       kind, label, language, id, mode: 'disabled', cues, activeCues: asList('TextTrackCueList', []),
       oncuechange: null, inBandMetadataTrackDispatchType: '',
       addCue(cue) {
-        cues.push(cue);
+        listPush(cues, cue);
         cue.track = track;
-        cues.sort((a, b) => a.startTime - b.startTime);
+        listSort(cues, (a, b) => a.startTime - b.startTime);
       },
       removeCue(cue) {
-        const at = cues.indexOf(cue);
+        const at = listIndexOf(cues, cue);
         if (at < 0) throw new DOMException('the cue is not in the track', 'NotFoundError');
-        cues.splice(at, 1);
+        listSplice(cues, at, 1);
       },
     });
     return track;
@@ -231,10 +231,10 @@
     constants(p.constructor, 'NETWORK_EMPTY NETWORK_IDLE NETWORK_LOADING NETWORK_NO_SOURCE');
     define(p, {
       get textTracks() {
-        const list = [...this.querySelectorAll('track')].map(trackOf).concat(addedTracks.get(this) ?? []);
+        const list = listConcat(listMap([...each(this.querySelectorAll('track'))], trackOf), addedTracks.get(this) ?? []);
         asList('TextTrackList', list);
         define(list, {
-          getTrackById: (id) => list.find((t) => t.id === `${id}`) ?? null,
+          getTrackById: (id) => listFind(list, (t) => t.id === `${id}`) ?? null,
           addEventListener() {}, removeEventListener() {}, onchange: null, onaddtrack: null, onremovetrack: null,
         });
         return list;
@@ -242,7 +242,7 @@
       addTextTrack(kind, label = '', language = '') {
         const track = makeTrack(`${kind}`, `${label}`, `${language}`);
         track.mode = 'hidden';
-        addedTracks.set(this, [...addedTracks.get(this) ?? [], track]);
+        addedTracks.set(this, [...each(addedTracks.get(this) ?? []), track]);
         return track;
       },
     });
@@ -258,7 +258,7 @@
     deleteTFoot() { this.tFoot?.remove(); },
     deleteCaption() { this.caption?.remove(); },
   }));
-  for (const [name, type] of [['HTMLFieldSetElement', 'fieldset'], ['HTMLOutputElement', 'output']]) {
+  for (const { 0: name, 1: type } of each([['HTMLFieldSetElement', 'fieldset'], ['HTMLOutputElement', 'output']])) {
     extend(name, (p) => {
       define(p, validity);
       define(p, { get type() { return type; }, get willValidate() { return false; } });
@@ -307,7 +307,7 @@
       ask: (what, ...more) => new Promise((resolve) => {
         const id = ++last;
         waiting.set(id, resolve);
-        if (rare(8).permission(what, id, ...more)) return;
+        if (rare(8).permission(what, id, ...each(more))) return;
         waiting.delete(id);
         resolve(null);
       }),
@@ -320,7 +320,7 @@
         Object.assign(this, { body: '', tag: '', icon: '', ...options, title: `${title}` });
         const done = (shown) => dispatch(this, new Event(shown ? 'show' : 'error'), true);
         if (permissions().notifications() !== 'granted') later(() => done(false));
-        else permissions().ask(3, this.title, `${this.body}`).then((answer) => done(answer !== null));
+        else whenSettled(permissions().ask(3, this.title, `${this.body}`), (answer) => done(answer !== null));
       }
       close() {}
       static get permission() { return permissions().notifications(); }
@@ -340,7 +340,7 @@
     class ImageData {
       constructor(a, b, c) {
         const given = typeof a === 'object';
-        const [width, height] = given ? [b >>> 0, c === undefined ? a.length / 4 / b : c >>> 0] : [a >>> 0, b >>> 0];
+        const { 0: width, 1: height } = given ? [b >>> 0, c === undefined ? a.length / 4 / b : c >>> 0] : [a >>> 0, b >>> 0];
         if (!width || !height || (given && a.length !== width * height * 4)) {
           throw new DOMException('the size does not fit', given ? 'InvalidStateError' : 'IndexSizeError');
         }
@@ -372,11 +372,11 @@
     class ClipboardItem {
       #items = new Map(); #style;
       constructor(items, { presentationStyle = 'unspecified' } = {}) {
-        for (const [type, data] of Object.entries(items)) this.#items.set(type.trim().toLowerCase(), data);
+        for (const { 0: type, 1: data } of each(Object.entries(items))) this.#items.set(type.trim().toLowerCase(), data);
         if (this.#items.size === 0) throw new TypeError('there is nothing in the item');
         this.#style = `${presentationStyle}`;
       }
-      get types() { return Object.freeze([...this.#items.keys()]); }
+      get types() { return freeze([...each(this.#items.keys())]); }
       get presentationStyle() { return this.#style; }
       async getType(type) {
         if (!this.#items.has(type = `${type}`)) throw new DOMException(`the item has no ${type}`, 'NotFoundError');
@@ -398,7 +398,7 @@
         if (await permissions().ask(4, `${text}`) === null) throw refused();
       }
       async write(items) {
-        items = [...items];
+        items = [...each(items)];
         if (items.length !== 1 || !(items[0] instanceof ClipboardItem) || !items[0].types.includes('text/plain')) throw refused();
         await this.writeText(await (await items[0].getType('text/plain')).text());
       }
@@ -436,7 +436,7 @@
         };
         // After the event, nothing in it can be seen any more.
         internals.endTransfer = (t) => {
-          const all = [`${t.effectAllowed}`, `${t.dropEffect}`, ...[...t.#data].flat()];
+          const all = [`${t.effectAllowed}`, `${t.dropEffect}`, ...each(listFlat([...each(t.#data)]))];
           t.#data = new Map();
           t.#setFiles([]);
           t.#access = 0;
@@ -447,22 +447,22 @@
         this.#files = files;
         this.#list = undefined;
       }
-      get types() { return Object.freeze([...this.#data.keys(), ...(this.#files.length ? ['Files'] : [])]); }
-      get files() { return this.#list ??= Object.freeze(asList('FileList', [...this.#files])); }
+      get types() { return freeze([...each(this.#data.keys()), ...(each(this.#files.length ? ['Files'] : []))]); }
+      get files() { return this.#list ??= freeze(asList('FileList', [...each(this.#files)])); }
       #items() {
         const Item = the('DataTransferItem');
-        return [...[...this.#data].map(([type, text]) => (
-          new Item(only, type, (f) => { if (this.#access > 0) later(() => f(text)); }))),
-        ...this.#files.map((file) => new Item(only, file.type, undefined, file))];
+        return [...each(listMap([...each(this.#data)], ({ 0: type, 1: text }) => (
+          new Item(only, type, (f) => { if (this.#access > 0) later(() => f(text)); })))),
+        ...each(listMap(this.#files, (file) => new Item(only, file.type, undefined, file)))];
       }
       get items() {
         const list = asList('DataTransferItemList', this.#items());
         // Again as things are now, after a change.
-        const renew = () => list.splice(0, list.length, ...this.#items());
+        const renew = () => listSplice(list, 0, list.length, ...each(this.#items()));
         const hidden = (name, value) => defineProperty(list, name, { value });
         hidden('add', (data, type) => {
           if (this.#access !== 2) return null;
-          if (internals.isFile(data)) this.#setFiles([...this.#files, data]);
+          if (internals.isFile(data)) this.#setFiles([...each(this.#files), data]);
           else {
             if (type === undefined) throw new TypeError('the data is not a File, and has no type');
             type = DataTransfer.#type(type);
@@ -470,13 +470,13 @@
             this.#data.set(type, `${data}`);
           }
           renew();
-          return list.find((item) => (internals.isFile(data) ? item.getAsFile() === data : item.type === type && item.kind === 'string'));
+          return listFind(list, (item) => (internals.isFile(data) ? item.getAsFile() === data : item.type === type && item.kind === 'string'));
         });
         hidden('remove', (i) => {
           if (this.#access !== 2) throw new DOMException('the data cannot be changed', 'InvalidStateError');
-          const texts = [...this.#data.keys()];
+          const texts = [...each(this.#data.keys())];
           if (i < texts.length) this.#data.delete(texts[i]);
-          else this.#setFiles(this.#files.filter((_, k) => k !== i - texts.length));
+          else this.#setFiles(listFilter(this.#files, (_, k) => k !== i - texts.length));
           renew();
         });
         hidden('clear', () => {
@@ -506,8 +506,8 @@
   const { HTMLDocument } = window;
   values.HTMLDocument = HTMLDocument;
   tag(HTMLDocument);
-  for (const cls of [Node, Document, HTMLDocument, DocumentFragment, DocumentType, CharacterData, Text,
-    Comment, Element, HTMLElement, SVGElement, ShadowRoot]) inheritStatics(cls.prototype);
+  for (const cls of each([Node, Document, HTMLDocument, DocumentFragment, DocumentType, CharacterData, Text,
+    Comment, Element, HTMLElement, SVGElement, ShadowRoot])) inheritStatics(cls.prototype);
   lazy('XMLDocument', () => illegal('XMLDocument', Document));
 
   // ----- crypto.subtle -----
@@ -529,7 +529,7 @@
     };
     const nameOf = (list, algorithm, what) => {
       const wanted = `${typeof algorithm === 'object' && algorithm !== null ? algorithm.name : algorithm}`.toUpperCase();
-      return list.find((name) => name === wanted) ?? fail('NotSupportedError', `the ${what} '${wanted}' is not supported`);
+      return listFind(list, (name) => name === wanted) ?? fail('NotSupportedError', `the ${what} '${wanted}' is not supported`);
     };
     const hashOf = (algorithm) => HASHES.indexOf(nameOf(HASHES, algorithm, 'hash'));
     const curveOf = (algorithm) => {
@@ -543,7 +543,7 @@
         return fail('DataError', 'the key is not in base64url');
       }
     };
-    const toBase64Url = (bytes) => rare(8).btoa(String.fromCharCode(...bytes))
+    const toBase64Url = (bytes) => rare(8).btoa(String.fromCharCode(...each(bytes)))
       .replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '');
     const hexOf = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 
@@ -557,8 +557,8 @@
         guard(key);
         this.#type = type;
         this.#extractable = !!extractable;
-        this.#algorithm = Object.freeze(algorithm);
-        this.#usages = Object.freeze(usages);
+        this.#algorithm = freeze(algorithm);
+        this.#usages = freeze(usages);
         this.#bytes = bytes;
       }
       static {
@@ -580,8 +580,8 @@
     tag(CryptoKey);
 
     const usagesOf = (name, usages) => {
-      const all = [...new Set([...usages].map(String))];
-      if (all.some((u) => !USAGES[name].includes(u))) fail('SyntaxError', `a key for ${name} cannot have these usages`);
+      const all = [...each(new Set(each(listMap([...each(usages)], String))))];
+      if (listSome(all, (u) => !USAGES[name].includes(u))) fail('SyntaxError', `a key for ${name} cannot have these usages`);
       return all;
     };
     const makeSecret = (name, algorithm, bytes, extractable, usages) => {
@@ -589,7 +589,7 @@
       const length = bytes.length * 8;
       if (name === 'HMAC') {
         if (length === 0) fail('DataError', 'the key is empty');
-        const full = { name, hash: Object.freeze({ name: HASHES[hashOf(algorithm.hash)] }), length };
+        const full = { name, hash: freeze({ name: HASHES[hashOf(algorithm.hash)] }), length };
         return new CryptoKey(only, 'secret', extractable, full, usages, bytes);
       }
       if (![128, 192, 256].includes(length)) fail('DataError', 'an AES key has 128, 192 or 256 bits');
@@ -624,7 +624,7 @@
         if (format === 'jwk') {
           if (data.d !== undefined) fail('NotSupportedError', 'private keys are not supported');
           if (data.crv !== CURVES[curve]) fail('DataError', 'the key is for another curve');
-          const [x, y] = [fromBase64Url(data.x), fromBase64Url(data.y)];
+          const { 0: x, 1: y } = [fromBase64Url(data.x), fromBase64Url(data.y)];
           if (x.length !== size || y.length !== size) fail('DataError', 'the key has the wrong length');
           point = joinBytes([Uint8Array.of(4), x, y]);
         } else if (format === 'spki') {
@@ -643,7 +643,7 @@
         if (!extractable) fail('InvalidAccessError', 'the key is not extractable');
         const { name, namedCurve, hash, length } = algorithm;
         if (format === 'raw') return bytes.slice().buffer;
-        const common = { key_ops: [...usages], ext: true };
+        const common = { key_ops: [...each(usages)], ext: true };
         if (format === 'jwk' && name === 'ECDSA') {
           const middle = (bytes.length + 1) / 2;
           return { kty: 'EC', crv: namedCurve, x: toBase64Url(bytes.subarray(1, middle)), y: toBase64Url(bytes.subarray(middle)), ...common };
@@ -692,7 +692,7 @@
       }
     }
     const missing = (name) => ({ async [name]() { fail('NotSupportedError', `${name}() is not supported`); } });
-    for (const name of ['deriveBits', 'deriveKey', 'wrapKey', 'unwrapKey']) define(SubtleCrypto.prototype, missing(name));
+    for (const name of each(['deriveBits', 'deriveKey', 'wrapKey', 'unwrapKey'])) define(SubtleCrypto.prototype, missing(name));
     tag(SubtleCrypto);
     return { CryptoKey, SubtleCrypto, subtle: new SubtleCrypto(only) };
   };

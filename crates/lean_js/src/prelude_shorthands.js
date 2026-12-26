@@ -40,21 +40,21 @@
   // The value of each longhand, or `null` if the value has to stay whole.
   function splitShorthand(name, value, names, check) {
     if (/(?:var|env|attr)\(/i.test(value)) return null;
-    const words = splitCss(value.replace(/[\t\n\r\f]+/g, ' '), ' ').filter((w) => w !== '');
+    const words = listFilter(splitCss(value.replace(/[\t\n\r\f]+/g, ' '), ' '), (w) => w !== '');
     const wide = /^(?:inherit|initial|unset|revert|revert-layer)$/i;
     let parts = words;
     const place = name.startsWith('place-');
-    if (words.length > 1 && words.some((w) => wide.test(w))) return null;
+    if (words.length > 1 && listSome(words, (w) => wide.test(w))) return null;
     if (place && words.length > 1) {
       // `safe center`, `last baseline` and `legacy left` are one value each.
       parts = [];
       for (let i = 0; i < words.length; i++) {
         const word = words[i];
         const next = words[i + 1] ?? '';
-        if (/^(?:first|last|safe|unsafe)$/i.test(word) && next) parts.push(`${word} ${words[++i]}`);
-        else if (/^legacy$/i.test(word) && /^(?:left|right|center)$/i.test(next)) parts.push(`${word} ${words[++i]}`);
-        else if (/^(?:left|right|center)$/i.test(word) && /^legacy$/i.test(next)) parts.push(`${words[++i]} ${word}`);
-        else parts.push(word);
+        if (/^(?:first|last|safe|unsafe)$/i.test(word) && next) listPush(parts, `${word} ${words[++i]}`);
+        else if (/^legacy$/i.test(word) && /^(?:left|right|center)$/i.test(next)) listPush(parts, `${word} ${words[++i]}`);
+        else if (/^(?:left|right|center)$/i.test(word) && /^legacy$/i.test(next)) listPush(parts, `${words[++i]} ${word}`);
+        else listPush(parts, word);
       }
     }
     const n = parts.length;
@@ -62,14 +62,14 @@
     if (names.length === 2) parts = [parts[0], parts[1] ?? parts[0]];
     else parts = [parts[0], parts[1] ?? parts[0], parts[2] ?? parts[0], parts[3] ?? parts[1] ?? parts[0]];
     if (place) {
-      parts = parts.map((v) => v.replace(/^first +baseline$/i, 'baseline'));
+      parts = listMap(parts, (v) => v.replace(/^first +baseline$/i, 'baseline'));
       if (name === 'place-content' && n === 1 && /baseline$/i.test(parts[0])) parts[1] = 'start';
     }
     const out = [];
     for (let i = 0; i < parts.length; i++) {
       const one = check(names[i], parts[i]);
       if (one === undefined) return null;
-      out.push(one);
+      listPush(out, one);
     }
     return out;
   }
@@ -82,11 +82,11 @@
       const one = map.get(names[i]);
       if (one === undefined || (priority !== undefined && one[1] !== priority)) return null;
       priority = one[1];
-      values.push(one[0]);
+      listPush(values, one[0]);
     }
-    const whole = values.every((v) => v === values[0]);
+    const whole = listEvery(values, (v) => v === values[0]);
     let text;
-    if (values.some((v) => /(?:var|env|attr)\(/i.test(v) || /^(?:inherit|initial|unset|revert|revert-layer)$/.test(v))) {
+    if (listSome(values, (v) => /(?:var|env|attr)\(/i.test(v) || /^(?:inherit|initial|unset|revert|revert-layer)$/.test(v))) {
       if (!whole) return null;
       text = values[0];
     } else {
@@ -97,7 +97,7 @@
           if (values[2] === values[0]) count = values[1] === values[0] ? 1 : 2;
         }
       } else if (whole) count = 1;
-      text = values.slice(0, count).join(' ');
+      text = listSlice(values, 0, count).join(' ');
     }
     // What the engine would not read back stays in longhands.
     return check(name, text) === undefined ? null : [text, priority];
@@ -107,7 +107,7 @@
   // as their longhands.
   function expandShorthands(map, check) {
     let any = false;
-    for (const name of map.keys()) any ||= longhandsOf(name) !== null;
+    for (const name of each(map.keys())) any ||= longhandsOf(name) !== null;
     if (!any) return map;
     const out = new Map();
     const put = (name, value, priority) => {
@@ -115,12 +115,12 @@
       out.delete(name);
       out.set(name, [value, priority]);
     };
-    for (const [name, [value, priority]] of map) {
+    for (const { 0: name, 1: { 0: value, 1: priority } } of each(map)) {
       const names = longhandsOf(name);
       const parts = names && splitShorthand(name, value, names, check);
       if (parts) for (let i = 0; i < names.length; i++) put(names[i], parts[i], priority);
       else {
-        if (names) for (const long of names) if (priority !== '' || !out.get(long)?.[1]) out.delete(long);
+        if (names) for (const long of each(names)) if (priority !== '' || !out.get(long)?.[1]) out.delete(long);
         put(name, value, priority);
       }
     }
@@ -131,13 +131,13 @@
   function formatStyle(map, check) {
     const done = new Set();
     const out = new Map();
-    for (const [name, one] of map) {
+    for (const { 0: name, 1: one } of each(map)) {
       if (done.has(name)) continue;
       const over = shorthandOver(name);
       const names = over && longhandsOf(over);
       const joined = names && joinShorthand(map, over, names, check);
       if (joined) {
-        for (const long of names) done.add(long);
+        for (const long of each(names)) done.add(long);
         out.set(over, joined);
       } else out.set(name, one);
     }

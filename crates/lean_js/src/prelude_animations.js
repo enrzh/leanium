@@ -20,7 +20,7 @@
     const curves = {
       __proto__: null, ease: [0.25, 0.1, 0.25, 1], 'ease-in': [0.42, 0, 1, 1], 'ease-out': [0, 0, 0.58, 1], 'ease-in-out': [0.42, 0, 0.58, 1],
     };
-    const curve = ([x1, y1, x2, y2]) => {
+    const curve = ({ 0: x1, 1: y1, 2: x2, 3: y2 }) => {
       const on = (a, b, t) => (((1 - 3 * b + 3 * a) * t + (3 * b - 6 * a)) * t + 3 * a) * t;
       const outside = (x) => {
         if (x < 0) return x1 > 0 ? x * y1 / x1 : y1 === 0 && x2 > 0 ? x * y2 / x2 : 0;
@@ -51,25 +51,25 @@
     const lines = (points) => (x) => {
       let i = 1;
       while (i < points.length - 1 && points[i][0] <= x) i++;
-      const [[x1, y1], [x2, y2]] = [points[i - 1], points[i]];
+      const { 0: { 0: x1, 1: y1 }, 1: { 0: x2, 1: y2 } } = [points[i - 1], points[i]];
       return x1 === x2 ? (x < x1 ? y1 : y2) : y1 + (x - x1) / (x2 - x1) * (y2 - y1);
     };
     // The points of `linear()`, with places for those that have none.
     const linearPoints = (body) => {
       const points = [];
-      for (const part of body.split(',')) {
+      for (const part of each(body.split(','))) {
         const words = part.trim().split(/\s+/);
-        const outputs = words.filter((w) => isNumber.test(w));
-        const places = words.filter((w) => w.endsWith('%') && isNumber.test(w.slice(0, -1))).map((w) => parseFloat(w) / 100);
+        const outputs = listFilter(words, (w) => isNumber.test(w));
+        const places = listMap(listFilter(words, (w) => w.endsWith('%') && isNumber.test(w.slice(0, -1))), (w) => parseFloat(w) / 100);
         if (outputs.length !== 1 || places.length > 2 || outputs.length + places.length !== words.length) return null;
-        points.push([places[0] ?? null, +outputs[0]]);
-        if (places.length === 2) points.push([places[1], +outputs[0]]);
+        listPush(points, [places[0] ?? null, +outputs[0]]);
+        if (places.length === 2) listPush(points, [places[1], +outputs[0]]);
       }
       if (points.length < 2) return null;
       points[0][0] ??= 0;
-      points.at(-1)[0] ??= 1;
+      listLast(points)[0] ??= 1;
       let most = -Infinity;
-      for (const p of points) if (p[0] !== null) most = p[0] = Math.max(most, p[0]);
+      for (const p of each(points)) if (p[0] !== null) most = p[0] = Math.max(most, p[0]);
       for (let i = 1, last = 0; i < points.length; i++) {
         if (points[i][0] === null) continue;
         for (let k = last + 1; k < i; k++) points[k][0] = points[last][0] + (points[i][0] - points[last][0]) * (k - last) / (i - last);
@@ -79,18 +79,18 @@
     };
     const straight = { text: 'linear', at: (x) => x };
     // The text of an easing as it is shown and what it does, or an exception.
-    const easings = new Map([['linear', straight]]);
+    const easings = new Map(each([['linear', straight]]));
     const readEasing = (given) => {
       const text = stripComments(`${given}`).replace(/\\([0-9a-f]{1,6})\s?/gi, (_, code) => String.fromCodePoint(Math.min(parseInt(code, 16), 0x10ffff)))
         .trim().toLowerCase();
       if (text in curves) return { text, at: curve(curves[text]) };
       if (text === 'step-start') return easingOf('steps(1, start)');
       if (text === 'step-end') return easingOf('steps(1)');
-      const [, name, body] = /^(cubic-bezier|steps|linear)\(([^()]*)\)?$/.exec(text) ?? wrong(`'${given}' is not a timing function`);
-      const args = body.split(',').map((a) => a.trim());
+      const { 1: name, 2: body } = /^(cubic-bezier|steps|linear)\(([^()]*)\)?$/.exec(text) ?? wrong(`'${given}' is not a timing function`);
+      const args = listMap(body.split(','), (a) => a.trim());
       if (name === 'cubic-bezier') {
-        const n = args.map(Number);
-        if (n.length === 4 && args.every((a) => isNumber.test(a)) && n[0] >= 0 && n[0] <= 1 && n[2] >= 0 && n[2] <= 1) {
+        const n = listMap(args, Number);
+        if (n.length === 4 && listEvery(args, (a) => isNumber.test(a)) && n[0] >= 0 && n[0] <= 1 && n[2] >= 0 && n[2] <= 1) {
           return { text: `cubic-bezier(${n.join(', ')})`, at: curve(n) };
         }
       } else if (name === 'steps') {
@@ -101,7 +101,7 @@
         }
       } else {
         const points = linearPoints(body);
-        if (points !== null) return { text: `linear(${points.map(([x, y]) => `${y} ${+(x * 100).toFixed(4)}%`).join(', ')})`, at: lines(points) };
+        if (points !== null) return { text: `linear(${listMap(points, ({ 0: x, 1: y }) => `${y} ${+(x * 100).toFixed(4)}%`).join(', ')})`, at: lines(points) };
       }
       return wrong(`'${given}' is not a timing function`);
     };
@@ -203,11 +203,11 @@
       return [convert(value)];
     };
     const offsetOf = (value) => (value === null || value === undefined ? null : finite(value));
-    const compositeOf = (value) => oneOf([...COMPOSITES, 'auto'], value, 'composite operation');
-    const animated = (object) => Object.keys(object).filter((key) => cssNameOf(key) !== null).sort((a, b) => (a < b ? -1 : 1));
+    const compositeOf = (value) => oneOf([...each(COMPOSITES), 'auto'], value, 'composite operation');
+    const animated = (object) => listSort(listFilter(Object.keys(object), (key) => cssNameOf(key) !== null), (a, b) => (a < b ? -1 : 1));
     const spread = (frames) => {
       const all = frames.length;
-      for (const f of frames) f.at = f.offset;
+      for (const f of each(frames)) f.at = f.offset;
       if (all === 0) return;
       frames[all - 1].at ??= 1;
       if (all > 1) frames[0].at ??= 0;
@@ -230,7 +230,7 @@
         if (text !== undefined) frame.css[cssNameOf(key)] = text;
       };
       if (iterate !== undefined && iterate !== null) {
-        for (const one of { [Symbol.iterator]: () => apply(iterate, given, []) }) {
+        for (const one of each({ [Symbol.iterator]: () => apply(iterate, given, []) })) {
           if (one !== null && one !== undefined && typeof one !== 'object' && typeof one !== 'function') wrong('a keyframe has to be an object');
           const source = one ?? {};
           const { composite, easing, offset } = source;
@@ -239,8 +239,8 @@
             composite: composite === undefined ? 'auto' : compositeOf(composite), easing: easing === undefined ? 'linear' : `${easing}`,
           };
           frame.offset = offsetOf(offset);
-          for (const key of animated(source)) read(frame, key, `${source[key]}`);
-          frames.push(frame);
+          for (const key of each(animated(source))) read(frame, key, `${source[key]}`);
+          listPush(frames, frame);
         }
       } else {
         const { composite, easing, offset } = given;
@@ -248,31 +248,31 @@
         const curves = easing === undefined ? [] : listOf(easing, (e) => `${e}`);
         const offsets = offset === undefined ? [] : listOf(offset, offsetOf);
         const byPlace = new Map();
-        for (const key of animated(given)) {
+        for (const key of each(animated(given))) {
           const values = listOf(given[key], (v) => `${v}`);
-          values.forEach((value, i) => {
+          listEach(values, (value, i) => {
             const at = values.length === 1 ? 1 : i / (values.length - 1);
             let frame = byPlace.get(at);
             if (frame === undefined) byPlace.set(at, frame = { offset: null, at, css: create(null), composite: 'auto', easing: 'linear' });
             read(frame, key, value);
           });
         }
-        frames.push(...[...byPlace.values()].sort((a, b) => a.at - b.at));
-        frames.forEach((frame, i) => {
+        listAdd(frames, ...each(listSort([...each(byPlace.values())], (a, b) => a.at - b.at)));
+        listEach(frames, (frame, i) => {
           frame.offset = offsets[i] ?? null;
           if (curves.length > 0) frame.easing = curves[i % curves.length];
           if (composites.length > 0) frame.composite = composites[i % composites.length];
         });
-        places = offsets.some((o) => o !== null);
-        for (const unused of curves.slice(frames.length)) easingOf(unused);
+        places = listSome(offsets, (o) => o !== null);
+        for (const unused of each(listSlice(curves, frames.length))) easingOf(unused);
       }
       let last = 0;
-      for (const { offset } of frames) {
+      for (const { offset } of each(frames)) {
         if (offset === null) continue;
         if (!(offset >= last && offset <= 1)) wrong('the offsets of keyframes have to go up from 0 to 1');
         last = offset;
       }
-      for (const frame of frames) frame.easing = easingOf(frame.easing).text;
+      for (const frame of each(frames)) frame.easing = easingOf(frame.easing).text;
       if (places) spread(frames);
       return frames;
     };
@@ -320,8 +320,8 @@
     };
     const timingList = ({ timing: t, iterationComposite }) => [t.delay, t.endDelay, lengthOf(t), t.iterations, t.iterationStart, DIRECTIONS.indexOf(t.direction),
       t.fill === 'auto' ? 0 : FILLS.indexOf(t.fill), t.easing, iterationComposite === 'accumulate'];
-    const frameList = (e) => framesOf(e).flatMap((f) => [f.at, f.easing, f.composite === 'auto' ? 3 : COMPOSITES.indexOf(f.composite),
-      Object.entries(f.css).map(([name, value]) => `${name}: ${value};`).join(' ')]);
+    const frameList = (e) => listFlatMap(framesOf(e), (f) => [f.at, f.easing, f.composite === 'auto' ? 3 : COMPOSITES.indexOf(f.composite),
+      listMap(Object.entries(f.css), ({ 0: name, 1: value }) => `${name}: ${value};`).join(' ')]);
     // Those of a style sheet are asked for when script wants to see them.
     const framesOf = (e) => {
       if (e.frames !== null) return e.frames;
@@ -329,8 +329,8 @@
       const frames = [];
       for (let i = 0; i < list.length; i += 4) {
         const css = create(null);
-        for (const [name, [value]] of parseDeclarations(list[i + 3])) css[name] = value;
-        frames.push({ offset: list[i], at: list[i], easing: list[i + 1], composite: COMPOSITES[list[i + 2]] ?? 'auto', css });
+        for (const { 0: name, 1: { 0: value } } of each(parseDeclarations(list[i + 3]))) css[name] = value;
+        listPush(frames, { offset: list[i], at: list[i], easing: list[i + 1], composite: COMPOSITES[list[i + 2]] ?? 'auto', css });
       }
       return frames;
     };
@@ -351,7 +351,7 @@
         let e;
         if (arguments.length === 1 && target instanceof KeyframeEffect) {
           const from = effectState(target);
-          e = { ...from, owner: null, timing: { ...from.timing }, frames: framesOf(from).map((f) => ({ ...f, css: assign(create(null), f.css) })) };
+          e = { ...from, owner: null, timing: { ...from.timing }, frames: listMap(framesOf(from), (f) => ({ ...f, css: assign(create(null), f.css) })) };
         } else {
           need(arguments, 2);
           if (target !== null && target !== undefined && !isElement(target)) wrong("parameter 1 is not of type 'Element'");
@@ -396,7 +396,7 @@
         if (e.owner !== null && e.owner.id !== 0) host.timing(e.target, e.owner.id, timingList(e));
       }
       getKeyframes() {
-        return framesOf(effectState(this)).map((f) => {
+        return listMap(framesOf(effectState(this)), (f) => {
           const out = inform({ offset: f.offset, computedOffset: f.at, easing: f.easing, composite: f.composite });
           for (const name in f.css) out[scriptNameOf(name)] = f.css[name];
           return out;
@@ -425,7 +425,7 @@
       constructor(options = undefined, key) { super(heir, key === only ? null : finite(options?.originTime ?? 0)); }
     }
     const documentTimeline = new DocumentTimeline();
-    const timelines = new WeakMap([[document, documentTimeline]]);
+    const timelines = new WeakMap(each([[document, documentTimeline]]));
     const timelineOf = (doc) => {
       let timeline = timelines.get(doc);
       if (timeline === undefined) timelines.set(doc, timeline = new DocumentTimeline(undefined, only));
@@ -456,7 +456,7 @@
       else all.add(a.self);
       known.set(a.id, new WeakRef(a.self));
       if (known.size < prune) return;
-      for (const id of [...known.keys()]) {
+      for (const id of each([...each(known.keys())])) {
         if (byId(id) !== undefined) continue;
         known.delete(id);
         if (moves) host.drop(null, id);
@@ -546,7 +546,7 @@
         a.id = 0;
         return a;
       }
-      const [start, time, rate, playing, delay, endDelay, duration, iterations, iterationStart, direction, fill, easing, waits] = info;
+      const { 0: start, 1: time, 2: rate, 3: playing, 4: delay, 5: endDelay, 6: duration, 7: iterations, 8: iterationStart, 9: direction, 10: fill, 11: easing, 12: waits } = info;
       a.rate = rate;
       a.start = start === null ? null : start - (a.timeline === null ? 0 : originOf(a.timeline) ?? 0);
       a.hold = start === null || playing === 3 ? time : null;
@@ -569,7 +569,7 @@
     const promiseOf = (p, self) => {
       if (p.promise === null) {
         p.promise = new Promise((resolve, reject) => { p.resolve = resolve; p.reject = reject; });
-        p.promise.catch(() => {});
+        whenSettled(p.promise, undefined, () => {});
         if (p.over) p.resolve(self);
       }
       return p.promise;
@@ -591,9 +591,9 @@
     const frame = () => {
       if (!asked) return;
       clearTimeout(fallback);
-      const all = [...waiting];
+      const all = [...each(waiting)];
       waiting.clear();
-      for (const a of all) {
+      for (const a of each(all)) {
         // What is in no window is not shown and has to wait.
         const { target = null } = a.effect ?? {};
         if (a.byHost) {
@@ -603,9 +603,9 @@
         } else if (target === null || target.ownerDocument === document) ready(a);
         else waiting.add(a);
       }
-      const over = [...ended];
+      const over = [...each(ended)];
       ended.clear();
-      for (const a of over) settle(a);
+      for (const a of each(over)) settle(a);
       replaceOld();
     };
     // The events come after the promises, so this is a call of its own.
@@ -613,8 +613,8 @@
       asked = false;
       const due = events;
       events = [];
-      due.sort((a, b) => a.when - b.when);
-      for (const { a, type, currentTime, timelineTime } of due) {
+      listSort(due, (a, b) => a.when - b.when);
+      for (const { a, type, currentTime, timelineTime } of each(due)) {
         dispatch(a.self, new AnimationPlaybackEvent(type, { currentTime, timelineTime }), true);
       }
       if (!again) return;
@@ -636,7 +636,7 @@
     };
     const announce = (a, type, currentTime) => {
       const timelineTime = nowOf(a);
-      events.push({ a, type, currentTime, timelineTime, when: timelineTime ?? -Infinity });
+      listPush(events, { a, type, currentTime, timelineTime, when: timelineTime ?? -Infinity });
       askFrame();
     };
 
@@ -710,7 +710,6 @@
       if (a.finishing) finishNow(a);
       if (!a.byHost) push(a);
     };
-    const { queueMicrotask } = window;
 
     const covers = (set, name) => {
       for (let at = name.length; at > 0; at = name.lastIndexOf('-', at - 1)) if (set.has(name.slice(0, at))) return true;
@@ -727,20 +726,20 @@
       if (moves) return;
       const byTarget = new Map();
       const removed = [];
-      const all = [...known.keys()].map(byId).filter(Boolean).map(state);
+      const all = listMap(listFilter(listMap([...each(known.keys())], byId), Boolean), state);
       if (all.length < 2) return;
-      for (const a of all.sort((x, y) => y.serial - x.serial)) {
+      for (const a of each(listSort(all, (x, y) => y.serial - x.serial))) {
         const e = a.effect;
         if (a.css !== null || e === null || e.target === null || a.timeline === null || stateOf(a) !== 'finished' || !isRelevant(a)) continue;
         let of = byTarget.get(e.target);
         if (of === undefined) byTarget.set(e.target, of = create(null));
         const above = of[e.pseudo ?? ''] ??= new Set();
-        const names = e.frames.flatMap((f) => Object.keys(f.css));
-        if (a.replaced === 'active' && names.every((name) => covers(above, name))) {
-          removed.unshift(a);
-        } else for (const name of names) above.add(name);
+        const names = listFlatMap(e.frames, (f) => Object.keys(f.css));
+        if (a.replaced === 'active' && listEvery(names, (name) => covers(above, name))) {
+          listUnshift(removed, a);
+        } else for (const name of each(names)) above.add(name);
       }
-      removed.forEach(remove);
+      listEach(removed, remove);
     };
 
     const seek = (a, time) => {
@@ -1025,7 +1024,7 @@
     class CSSTransition extends Animation {
       get transitionProperty() { return state(this).css; }
     }
-    for (const cls of [AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline, Animation, CSSAnimation, CSSTransition]) tag(cls);
+    for (const cls of each([AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline, Animation, CSSAnimation, CSSTransition])) tag(cls);
 
     // An animation of a style sheet that script sees for the first time.
     const adoptOne = (id, node, pseudo, kind, name) => {
@@ -1048,12 +1047,12 @@
       const out = [];
       const list = moves ? host.list(node, below) : [];
       for (let i = 0; i < list.length; i += 5) {
-        const found = byId(list[i]) ?? (list[i + 3] === 0 || list[i + 1] === null ? undefined : adoptOne(...list.slice(i, i + 5)));
-        if (found !== undefined && state(found).css !== null) out.push(found);
+        const found = byId(list[i]) ?? (list[i + 3] === 0 || list[i + 1] === null ? undefined : adoptOne(...each(listSlice(list, i, i + 5))));
+        if (found !== undefined && state(found).css !== null) listPush(out, found);
       }
-      const own = [...known.keys()].map(byId).filter((x) => x !== undefined && state(x).css === null).sort((x, y) => state(x).serial - state(y).serial);
-      for (const x of own) if (isRelevant(state(x)) && state(x).replaced !== 'removed') out.push(x);
-      return out.filter((x) => fits(state(x).effect));
+      const own = listSort(listFilter(listMap([...each(known.keys())], byId), (x) => x !== undefined && state(x).css === null), (x, y) => state(x).serial - state(y).serial);
+      for (const x of each(own)) if (isRelevant(state(x)) && state(x).replaced !== 'removed') listPush(out, x);
+      return listFilter(out, (x) => fits(state(x).effect));
     };
     // The host says that something happened to it.
     const reported = (id) => {
@@ -1078,7 +1077,7 @@
       byId,
       reported(ids) {
         if (ids === undefined) return flush();
-        ids.forEach(reported);
+        listEach(ids, reported);
         frame();
       },
       animate(element, keyframes, options) {
@@ -1117,7 +1116,7 @@
     },
     getAnimations(options) { return animations().of(this, options); },
   });
-  for (const { prototype } of [Document, ShadowRoot]) define(prototype, {
+  for (const { prototype } of each([Document, ShadowRoot])) define(prototype, {
     getAnimations() { return isNode(this) ? animations().in(this) : need([], 1); },
   });
   define(Document.prototype, { get timeline() { return isNode(this) ? animations().timelineOf(this) : need([], 1); } });

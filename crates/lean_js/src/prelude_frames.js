@@ -57,14 +57,14 @@
     throw new DOMException(`Blocked a frame with origin "${ownOrigin}" from accessing a cross-origin frame.`, 'SecurityError');
   };
   // Asked for by the language itself, and by promises.
-  const silent = new Set(['then', Symbol.toStringTag, Symbol.hasInstance, Symbol.isConcatSpreadable]);
+  const silent = new Set(each(['then', Symbol.toStringTag, Symbol.hasInstance, Symbol.isConcatSpreadable]));
 
   const makeViews = () => {
     const views = new Map();
     const crossNames = ['window', 'self', 'location', 'close', 'closed', 'focus', 'blur', 'frames', 'length',
       'top', 'opener', 'parent', 'postMessage'];
     // Functions of the event target of a window look for the window itself.
-    const selfish = new Set(['addEventListener', 'removeEventListener', 'dispatchEvent']);
+    const selfish = new Set(each(['addEventListener', 'removeEventListener', 'dispatchEvent']));
     const isObject = (v) => (typeof v === 'object' && v !== null) || typeof v === 'function';
     // Turns the windows of other documents into views of this one.
     const mapped = (v) => {
@@ -78,14 +78,14 @@
       const functions = {
         postMessage(data, options, transfer) {
           if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
-          const [target, list] = targetOf(options, transfer, arguments.length);
+          const { 0: target, 1: list } = targetOf(options, transfer, arguments.length);
           work().postTo(id, data, list, target);
         },
         close() {}, blur() {},
         // As the element does it, which is the only one that the document may focus.
         focus() {
           if (native.frameParent(id) !== ownFrame) return;
-          for (const e of document.querySelectorAll('iframe')) if (viewIds.get(e.contentWindow) === id) return e.focus();
+          for (const e of each(document.querySelectorAll('iframe'))) if (viewIds.get(e.contentWindow) === id) return e.focus();
         },
       };
       const location = new Proxy(create(null), {
@@ -140,7 +140,7 @@
         if (key === 'postMessage') return functions.postMessage;
         const value = Reflect.get(peer, key);
         if (typeof value === 'function' && selfish.has(key)) {
-          if (boundTo !== peer) [boundTo, bound] = [peer, new Map()];
+          if (boundTo !== peer) [boundTo, bound] = each([peer, new Map()]);
           let f = bound.get(value);
           if (f === undefined) bound.set(value, (f = { [key](...args) { return apply(value, peer, args); } }[key]));
           return f;
@@ -169,8 +169,8 @@
         ownKeys() {
           const peer = native.peer(id);
           if (peer) return ownKeys(peer);
-          const keys = [...crossNames];
-          for (let i = native.frameCount(id) - 1; i >= 0; i--) keys.unshift(`${i}`);
+          const keys = [...each(crossNames)];
+          for (let i = native.frameCount(id) - 1; i >= 0; i--) listUnshift(keys, `${i}`);
           return keys;
         },
         getOwnPropertyDescriptor(_, key) {
@@ -206,7 +206,7 @@
       if (view === undefined) {
         if (views.size >= prune) {
           // Nobody gets a window that is gone from here any more.
-          for (const old of views.keys()) if (native.frameParent(old) === undefined) views.delete(old);
+          for (const old of each(views.keys())) if (native.frameParent(old) === undefined) views.delete(old);
           prune = 2 * views.size + 64;
         }
         views.set(id, (view = make(id)));
@@ -221,7 +221,7 @@
   // A document only observes its own nodes. For those of others, an observer
   // has one there: observer -> class -> that one.
   const helpers = new WeakMap();
-  const helpersOf = (observer) => [...helpers.get(observer)?.values() ?? []];
+  const helpersOf = (observer) => [...each(helpers.get(observer)?.values() ?? [])];
   const observeElsewhere = (observer, name, callback, target, options) => {
     const cls = isNode(target) ? native.kinOf(0, target)?.the(name) : undefined;
     if (cls === undefined) return false;
@@ -239,11 +239,11 @@
   // documents of one origin know of each other.
   let own;
   const kin = (id) => id !== undefined ? viewOf(id)
-    : own ??= {
+    : own ??= freeze({
       __proto__: null,
       the, internals, registry, handlers, viewIds, stores,
       placeOf: (self) => internals.placeOf?.(self),
-    };
+    });
   // Called when this document has its place.
   const settle = () => {
     ownFrame = native.frameSelf();
@@ -262,7 +262,7 @@
     name: [() => native.frameName(), (v) => native.frameName(`${v}`)],
   };
   for (const name in windowGetters) {
-    const [get, set] = windowGetters[name];
+    const { 0: get, 1: set } = windowGetters[name];
     defineProperty(window, name, { get, set, enumerable: true, configurable: true });
   }
   const openWindow = (url = '', target = '_blank', features = '') => {

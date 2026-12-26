@@ -60,7 +60,7 @@
       get state() { return this.#state; }
       postMessage(data, options) {
         if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
-        work().outgoing(data, options, (...packed) => rare(6).service('post', 0, [this.#id], null, ...packed));
+        work().outgoing(data, options, (...packed) => rare(6).service('post', 0, [this.#id], null, ...each(packed)));
       }
     }
     defineHandlers([ServiceWorker.prototype], ['statechange', 'error']);
@@ -81,7 +81,7 @@
         // `texts`: number, scope, `updateViaCache`, and number, URL and state of
         // the three workers. Without `make`, only one that script has is changed.
         take = (texts, make, gone = false) => {
-          const [id, scope, via] = texts;
+          const { 0: id, 1: scope, 2: via } = texts;
           let r = registrations.get(id);
           const isNew = r === undefined;
           if (isNew) {
@@ -91,16 +91,16 @@
           r.#via = via;
           const old = r.#workers;
           const states = new Map();
-          r.#workers = [3, 6, 9].map((i) => {
+          r.#workers = listMap([3, 6, 9], (i) => {
             const worker = workerOf(texts[i], texts[i + 1], texts[i + 2]);
             if (worker !== null) states.set(worker, texts[i + 2]);
             return worker;
           });
           if (gone) registrations.delete(id);
-          const [installing] = r.#workers;
+          const { 0: installing } = r.#workers;
           if (!isNew && installing !== null && !old.includes(installing)) dispatch(r, new Event('updatefound'), true);
-          for (const worker of old) if (worker !== null && !states.has(worker)) become(worker, 'redundant');
-          for (const [worker, state] of [...states]) become(worker, state);
+          for (const worker of each(old)) if (worker !== null && !states.has(worker)) become(worker, 'redundant');
+          for (const { 0: worker, 1: state } of each([...each(states)])) become(worker, state);
           return r;
         };
       }
@@ -122,7 +122,7 @@
       asked.delete(id);
       if (question === undefined) return;
       if (what === 'done') return question.yes(texts);
-      const [name, why] = texts;
+      const { 0: name, 1: why } = texts;
       question.no(name === 'TypeError' ? new TypeError(why) : new DOMException(why, name));
     };
 
@@ -131,7 +131,7 @@
       const controls = () => {
         if (controller === undefined) {
           const texts = tell('controller').split('\n');
-          controller = texts.length === 3 ? workerOf(...texts) : null;
+          controller = texts.length === 3 ? workerOf(...each(texts)) : null;
         }
         return controller;
       };
@@ -175,16 +175,16 @@
         async getRegistrations() {
           const texts = await ask('list');
           const all = [];
-          for (let i = 0; i + 12 <= texts.length; i += 12) all.push(take(texts.slice(i, i + 12), true));
-          return Object.freeze(all);
+          for (let i = 0; i + 12 <= texts.length; i += 12) listPush(all, take(listSlice(texts, i, i + 12), true));
+          return freeze(all);
         }
         startMessages() {
           const all = waiting;
           waiting = null;
-          all?.forEach((message) => native.task(() => fire(message)));
+          if (all !== undefined) listEach(all, (message) => native.task(() => fire(message)));
         }
       }
-      const fire = ([worker, message]) => work().fireMessage(container, message, { origin: ownOrigin, source: workerOf(...worker) });
+      const fire = ({ 0: worker, 1: message }) => work().fireMessage(container, message, { origin: ownOrigin, source: workerOf(...each(worker)) });
       defineHandlers([ServiceWorkerContainer.prototype], ['controllerchange', 'message', 'messageerror']);
       const onmessage = getOwnPropertyDescriptor(ServiceWorkerContainer.prototype, 'onmessage');
       defineProperty(ServiceWorkerContainer.prototype, 'onmessage', {
@@ -201,13 +201,13 @@
         note(what, id, texts, body, value, ports) {
           if (what === 'ready') return void ready?.yes(take(texts, true));
           if (what === 'controller') {
-            controller = texts.length === 3 ? workerOf(...texts) : null;
+            controller = texts.length === 3 ? workerOf(...each(texts)) : null;
             return void dispatch(container, new Event('controllerchange'), true);
           }
           if (what !== 'message') return heardBy(what, id, texts);
           const message = [texts, work().incoming(value, ports)];
           if (waiting === null) fire(message);
-          else waiting.push(message);
+          else listPush(waiting, message);
         },
       };
     }
@@ -231,7 +231,7 @@
       waitUntil(promise) {
         if (this.#done === null) throw new DOMException('the event is over', 'InvalidStateError');
         this.#count++;
-        Promise.resolve(promise).then(() => {}, (e) => { this.#failed ??= show(e); }).then(() => this.#leave());
+        whenSettled(whenSettled(Promise.resolve(promise), () => {}, (e) => { this.#failed ??= show(e); }), () => this.#leave());
       }
       #leave() {
         if (--this.#count > 0) return;
@@ -253,7 +253,7 @@
       get origin() { return this.#init.origin ?? ''; }
       get lastEventId() { return ''; }
       get source() { return this.#init.source ?? null; }
-      get ports() { return this.#init.ports ?? Object.freeze([]); }
+      get ports() { return this.#init.ports ?? freeze([]); }
     }
     tag(ExtendableMessageEvent);
     let respondsWith;
@@ -339,9 +339,9 @@
     };
     const onFetch = (id, texts, body) => {
       const [url, method, mode, credentials, redirect, cache, destination, referrer, referrerPolicy, integrity,
-        clientId, resultingClientId, isReload, ...headers] = texts;
+        clientId, resultingClientId, isReload, ...headers] = each(texts);
       const pairs = [];
-      for (let i = 0; i + 1 < headers.length; i += 2) pairs.push([headers[i], headers[i + 1]]);
+      for (let i = 0; i + 1 < headers.length; i += 2) listPush(pairs, [headers[i], headers[i + 1]]);
       the('Request');
       const request = internals.asked(url, method, pairs, body, { mode, credentials, redirect, cache, destination, referrer, referrerPolicy, integrity });
       const event = new FetchEvent('fetch', { request, clientId, resultingClientId, isReload: isReload === '1', cancelable: true });
@@ -363,7 +363,7 @@
       get type() { return 'window'; }
       postMessage(data, options) {
         if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
-        work().outgoing(data, options, (...packed) => rare(6).service('post', 0, [this.#fields[0]], null, ...packed));
+        work().outgoing(data, options, (...packed) => rare(6).service('post', 0, [this.#fields[0]], null, ...each(packed)));
       }
     }
     tag(Client);
@@ -389,7 +389,7 @@
         if (type !== 'window' && type !== 'all') return [];
         const texts = await ask('clients', options?.includeUncontrolled ? '1' : '');
         const all = [];
-        for (let i = 0; i + 4 <= texts.length; i += 4) all.push(clientOf(texts.slice(i, i + 4)));
+        for (let i = 0; i + 4 <= texts.length; i += 4) listPush(all, clientOf(listSlice(texts, i, i + 4)));
         return all;
       }
       async openWindow() { throw new DOMException('no window may be opened', 'InvalidAccessError'); }
@@ -430,11 +430,11 @@
           case 'fetch': return onFetch(id, texts, body);
           case 'sweep':
             the('caches');
-            return void internals.veilNames().then((names) => tell('swept', 0, names)).catch(() => {});
+            return void whenSettled(internals.veilNames(), (names) => tell('swept', 0, names), () => {});
           case 'more': case 'stop': return void sending.get(id)?.(what === 'more');
           case 'message': {
             const message = work().incoming(value, ports);
-            const init = { data: message.data, ports: Object.freeze([...message.ports]), origin: ownOrigin, source: clientOf(texts) };
+            const init = { data: message.data, ports: freeze([...each(message.ports)]), origin: ownOrigin, source: clientOf(texts) };
             return void run(new ExtendableMessageEvent('message', init), settled(id));
           }
           default: return heardBy(what, id, texts);
@@ -448,7 +448,7 @@
   const addServices = (proto) => define(proto, { get serviceWorker() { return service().container; } });
   // Leaves a document only the names that mean something there.
   const settleServices = () => {
-    for (const name of innerServiceNames.split(' ')) if (services !== 1 || !serviceNames.includes(name)) delete window[name];
+    for (const name of each(innerServiceNames.split(' '))) if (services !== 1 || !serviceNames.includes(name)) delete window[name];
     if (services !== 1) delete window.ServiceWorkerContainer;
     // One that the snapshot has already.
     else if (values.Navigator !== undefined) addServices(values.Navigator.prototype);
@@ -456,7 +456,7 @@
   // Makes the global object of a worker, without what is for others, that of a
   // service worker.
   const enterService = (make, scope, about) => {
-    for (const name of ['XMLHttpRequest', 'XMLHttpRequestEventTarget', 'XMLHttpRequestUpload']) delete window[name];
+    for (const name of each(['XMLHttpRequest', 'XMLHttpRequestEventTarget', 'XMLHttpRequestUpload'])) delete window[name];
     const parts = service();
     setPrototypeOf(window, make('ServiceWorkerGlobalScope', setPrototypeOf(parts.scope, scope)));
     expose('clients', parts.clients);
