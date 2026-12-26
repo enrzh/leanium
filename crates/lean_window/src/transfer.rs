@@ -24,6 +24,8 @@ const ADDRESS: &[&str] = &["url", "login_uri"];
 const NAME: &[&str] = &["username", "login_username"];
 const PASSWORD: &[&str] = &["password", "login_password"];
 const KIND: &[&str] = &["type"];
+/// What is not kept here: notes and the secrets of one-time codes.
+const MORE: &[&str] = &["note", "notes", "otpauth", "login_totp"];
 
 /// A login of a file.
 #[derive(Debug, PartialEq)]
@@ -39,6 +41,8 @@ pub(crate) struct Found {
     pub logins: Vec<Login>,
     /// Rows that are no login, or none for a page with `https`.
     pub left_out: usize,
+    /// Logins with a note or a one-time code, which is not taken over.
+    pub cut: usize,
 }
 
 type Cell = Zeroizing<String>;
@@ -134,6 +138,8 @@ pub(crate) fn parse(text: &str) -> Result<Found, &'static str> {
         return Err("This is no file with passwords of a browser that is known");
     };
     let kind = place(KIND);
+    let more: Vec<usize> =
+        (0..head.len()).filter(|&i| head.get(i).is_some_and(|c| MORE.iter().any(|n| c.trim().eq_ignore_ascii_case(n)))).collect();
     let mut found = Found::default();
     let mut count = 0;
     while let Some(row) = rows.next()? {
@@ -145,7 +151,10 @@ pub(crate) fn parse(text: &str) -> Result<Found, &'static str> {
         let is_login = row.len() == head.len() && kind.is_none_or(|k| cell(k).eq_ignore_ascii_case("login"));
         let fits = cell(name).len() <= MAX_NAME && (1..=MAX_PASSWORD).contains(&cell(password).len());
         match origin_of(cell(address)).filter(|_| is_login && fits) {
-            Some(origin) => found.logins.push(Login { origin, name: cell(name).to_owned(), password: Secret::new(cell(password)) }),
+            Some(origin) => {
+                found.cut += usize::from(more.iter().any(|&i| !cell(i).trim().is_empty()));
+                found.logins.push(Login { origin, name: cell(name).to_owned(), password: Secret::new(cell(password)) });
+            }
             None => found.left_out += 1,
         }
     }
@@ -228,6 +237,10 @@ mod tests {
             assert_eq!(all(text), one("https://a.test", "me", "made up"), "{text}");
         }
         assert_eq!(parse(bitwarden).unwrap().left_out, 1);
+        assert_eq!(parse(bitwarden).unwrap().cut, 0, "none of the logins has a note");
+        let more = "Title,URL,Username,Password,Notes,OTPAuth\na,https://a.test/,me,x,,otpauth://totp/x\nb,https://b.test/,me,x,words,\nc,https://c.test/,me,x, ,\n";
+        let found = parse(more).unwrap();
+        assert_eq!((found.logins.len(), found.cut), (3, 2));
         // The order says nothing.
         assert_eq!(all("\u{feff}password,note,username,url\nmade up,x,me,https://a.test"), one("https://a.test", "me", "made up"));
     }
@@ -283,7 +296,7 @@ mod tests {
         let login = |origin: &str, name: &str, password: &str| Login { origin: origin.into(), name: name.into(), password: Secret::new(password) };
         let logins = vec![login("https://a.test", "m\"e", "made, up\"\"\n"), login("http://localhost:81", "", "\u{fc}")];
         let bytes = table(&logins);
-        assert_eq!(parse(std::str::from_utf8(&bytes).unwrap()).unwrap(), Found { logins, left_out: 0 });
+        assert_eq!(parse(std::str::from_utf8(&bytes).unwrap()).unwrap(), Found { logins, ..Found::default() });
 
         let dir = std::env::temp_dir().join(format!("lean_window-transfer-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
