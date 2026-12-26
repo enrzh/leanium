@@ -2579,6 +2579,10 @@ impl<'a> PageSession<'a> {
                 } else if let Some(url) = made::made_url(&arg(0)) {
                     self.go_to_made(url, m.made, true, false, None);
                 }
+                // It is used up, but the user has asked for this one, also if it is a file.
+                if let Some(Update::Navigate { to, new_tab: true, .. }) = self.updates.last_mut() {
+                    to.touched = to.touched.or(touched);
+                }
             }
             "test input" => {
                 if let Some(inputs) = &mut self.inputs {
