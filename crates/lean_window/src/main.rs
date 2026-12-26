@@ -553,7 +553,8 @@ impl App {
     }
 
     /// Opens a window: the first one, or one more that somebody wishes for.
-    fn create(&mut self, el: &ActiveEventLoop, wish: Option<Wish>) -> Result<(), String> {
+    /// What it was to show stays in `wish` if there is no window for it.
+    fn create(&mut self, el: &ActiveEventLoop, wish: &mut Option<Wish>) -> Result<(), String> {
         let (w, h) = self.args.size;
         #[cfg(target_os = "macos")]
         let private = self.args.incognito || wish.as_ref().is_some_and(Wish::is_private);
@@ -568,7 +569,7 @@ impl App {
         // As it was the last time, if there still is a screen there.
         let asked = scripted || self.args.size_given || self.args.scale.is_some();
         let known = |p: &Placement| p.is_good() && p.is_on(&screens(el));
-        let last = match &wish {
+        let last = match &*wish {
             Some(wish) => wish.place().filter(known).or_else(|| self.beside_front(el)),
             None => self.args.options.profile.as_ref().filter(|_| !asked).and_then(Placement::read).filter(known),
         };
@@ -628,7 +629,8 @@ impl App {
             let _ = proxy.send_event(Wake);
         });
         let (size, scale, first) = ((size.width, size.height), scale_of(&window, self.args.scale), wish.is_none());
-        let mut browser = match wish.and_then(|w| Some((self.house.clone()?, w))) {
+        // From here on nothing fails.
+        let mut browser = match self.house.clone().and_then(|h| Some((h, wish.take()?))) {
             Some((house, wish)) => house.open(wish, size, scale),
             None => {
                 let options = self.args.options.clone();
@@ -775,8 +777,21 @@ impl App {
     }
 
     fn create_more(&mut self, el: &ActiveEventLoop, wish: Wish) {
-        if let Err(e) = self.create(el, Some(wish)) {
-            eprintln!("leanium-window: cannot open another window: {e}");
+        let mut wish = Some(wish);
+        let Err(e) = self.create(el, &mut wish) else { return };
+        eprintln!("leanium-window: cannot open another window: {e}");
+        // A tab that was to have it has pages, and maybe what the user has typed there.
+        let Some(wish) = wish else { return };
+        match self.windows.iter_mut().rev().find(|o| o.browser.is_private() == wish.is_private()) {
+            Some(o) => {
+                o.browser.take_back(wish, Instant::now());
+                o.come_forward();
+            }
+            None => {
+                if let Some(house) = &self.house {
+                    house.keep_unopened(wish);
+                }
+            }
         }
     }
 
@@ -1181,7 +1196,7 @@ fn key_of(key: &WinitKey) -> Option<Key> {
 impl ApplicationHandler<Wake> for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.windows.is_empty() {
-            match self.create(el, None) {
+            match self.create(el, &mut None) {
                 Ok(()) => self.create_waiting(el),
                 Err(e) => self.fail(el, &format!("cannot open a window: {e}"), 3),
             }

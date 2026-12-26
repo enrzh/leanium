@@ -541,6 +541,17 @@ impl House {
         }
     }
 
+    /// A window that could not be opened, when there is none that could have its tabs: they are
+    /// among the closed ones.
+    pub fn keep_unopened(&self, wish: Wish) {
+        if let (false, What::Tabs(tabs, active)) = (wish.private, wish.what) {
+            let tabs: Vec<Tab> = tabs.into_iter().filter_map(super::tabs::laid_down).collect();
+            if !tabs.is_empty() {
+                self.root().keep_closed(Closed { at: 0, active: active.min(tabs.len() - 1), tabs, window: true, place: wish.place });
+            }
+        }
+    }
+
     pub(super) fn last_closed(&self) -> Option<Closed> {
         self.kept.borrow_mut().closed.pop()
     }

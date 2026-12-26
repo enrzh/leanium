@@ -224,3 +224,31 @@ fn no_tab_goes_from_a_private_window_or_to_one() {
     let wish = d.all[1].b.part_with(&thrown, None, Instant::now()).expect("a window");
     assert!(wish.is_private());
 }
+
+#[test]
+fn a_tab_is_not_lost_when_there_is_no_window_for_it() {
+    let site = serve();
+    let mut d = Desk::new(&site, &["/a", "/b"]);
+    d.click(0, 50.0, 200.0);
+    d.until("the click", |d| d.all[0].b.title() == "/b!");
+    let page = d.all[0].b.saved().tabs[1].pages[0];
+    d.choose(0, "Move Tab to New Window");
+    let wish = d.all[0].b.take_wish().expect("a window");
+    assert_eq!(d.tabs(0), ["/a"]);
+    d.all[0].b.take_back(wish, Instant::now());
+    d.settle();
+    assert_eq!((d.tabs(0), d.all[0].b.title()), (["/a", "/b!"].map(String::from).to_vec(), "/b!"));
+    assert_eq!(d.all[0].b.saved().tabs[1].pages[0], page, "it was not loaded anew");
+    d.click(0, 50.0, 200.0);
+    d.until("another click", |d| d.all[0].b.title() == "/b!!");
+
+    // Nobody is there who could have it: it can be opened again.
+    d.choose(0, "Move Tab to New Window");
+    let wish = d.all[0].b.take_wish().expect("a window");
+    d.all[0].b.house().keep_unopened(wish);
+    assert_eq!(d.tabs(0), ["/a"]);
+    d.all[0].b.reopen_tab(Instant::now());
+    let wish = d.all[0].b.take_wish().expect("the window that was not opened");
+    d.open(wish);
+    assert_eq!(d.all[1].b.url(), format!("{site}/b"));
+}

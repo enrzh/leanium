@@ -90,7 +90,7 @@ impl State {
 }
 
 /// What is kept of a tab that is closed; nothing if it had nothing.
-fn laid_down(mut tab: Tab) -> Option<Tab> {
+pub(super) fn laid_down(mut tab: Tab) -> Option<Tab> {
     tab.save_scroll();
     let saved = tab.save();
     if saved.url.is_empty() || saved.url.starts_with("about:") {
@@ -434,6 +434,34 @@ impl Browser {
             Some(place) => wish.at(place),
             None => wish,
         })
+    }
+
+    /// There is no window for this after all, so what it was to show comes here.
+    pub fn take_back(&mut self, wish: Wish, now: Instant) {
+        match wish.what {
+            What::Tabs(tabs, active) if !tabs.is_empty() => {
+                self.close_menu();
+                self.leave_tab(now);
+                self.active = self.tabs.len() + active.min(tabs.len() - 1);
+                for mut tab in tabs {
+                    tab.tell(&self.inbox);
+                    self.unpack(&mut tab);
+                    self.tabs.push(tab);
+                }
+                self.settle_row();
+                self.enter_tab(now);
+            }
+            What::Go(to) => {
+                self.leave_tab(now);
+                self.active = self.tabs.len();
+                self.tabs.push(Tab::default());
+                self.enter_tab(now);
+                self.load(self.active, *to, super::Kind::New, now);
+            }
+            _ => {}
+        }
+        self.tell("Another window could not be opened".into());
+        (self.dirty, self.toolbar_dirty) = (true, true);
     }
 
     /// The same from the menu.
