@@ -18,6 +18,8 @@
 //! - [`confine_decoder`] does so for one that runs a decoder of the system. Only such
 //!   a process may give bytes of a page to the decoders of [`aac`], [`audio`], [`papers`] and [`video`] and to [`decode_avif`];
 //!   all others go through `lean_decode`.
+//! - [`confine_gpu`] does so for the one that draws with the graphics processor for all pages.
+//! - [`Sheet`] is memory for pictures that two processes see.
 //! - `metal` (macOS on Apple silicon) draws with the graphics processor, for WebGL.
 //! - [`shader`] translates the shaders of WebGL for it, on all systems. It has no `unsafe`, but `metal` relies on it.
 //! - [`Trouble`] remembers that work on the graphics processor has failed.
@@ -67,6 +69,7 @@ mod pressure;
 #[cfg(all(feature = "probe", target_os = "macos"))]
 pub mod probe;
 pub mod shader;
+mod sheet;
 mod spelling;
 #[cfg(target_os = "macos")]
 mod surface;
@@ -81,7 +84,7 @@ pub use alone::{start_alone, Process};
 pub use crash::{close_inherited, current_job, keep_crashes_quiet, same_job, tell_crashes, Crash, Job, CRASH_RECORD, KEY};
 #[cfg(target_os = "macos")]
 pub use escape::{watch_escape, EscapeWatch};
-pub use fence::{confine_decoder, confine_page, Decodes};
+pub use fence::{confine_decoder, confine_gpu, confine_page, Decodes};
 pub use fonts::{fallback_font, font_families};
 pub use frozen::{Arena, Freeze, Frozen, FrozenArenas, ThawError};
 pub use handles::{receive_with_handles, send_with_handles, widen_socket, MAX_HANDLES};
@@ -93,6 +96,7 @@ pub use motion::reduces_motion;
 pub use pasteboard::{copy_html, copy_png, copy_secret, pasted_html};
 pub use pages::{page_size, PageString, PageVec, HEAP_LIMIT};
 pub use pressure::{OsPressure, OsPressureConfig, PressureLevel};
+pub use sheet::{Sheet, MAX_SHEET};
 #[cfg(target_os = "macos")]
 pub use spelling::SpellChecker;
 #[cfg(target_os = "macos")]

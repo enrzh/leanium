@@ -1,8 +1,9 @@
 //! The graphics processor, for WebGL (`lean_paint::webgl`).
 //!
-//! Nothing of it is there before [`Gpu::open`]: the framework is opened by its path, not linked,
+//! Only the process for it uses it, which is [fenced in](crate::confine_gpu) and has nothing else. Nothing of it is
+//! there before [`Gpu::open`]: the framework is opened by its path, not linked,
 //! so programs that never draw with it do not load it. A process that is [fenced
-//! in](crate::confine_page) gets none.
+//! in](crate::confine_page) for something else gets none.
 //!
 //! The functions check every range themselves, so that no arguments make them read or write
 //! outside of a buffer or a picture. What they cannot check is the program, so they take only a
@@ -20,12 +21,13 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_void, CStr};
+use std::os::fd::OwnedFd;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use block2::RcBlock;
+use block2::{Block, RcBlock};
 use objc2::encode::{Encode, Encoding};
 use objc2::msg_send;
 use objc2::rc::{autoreleasepool, Retained};
@@ -33,6 +35,7 @@ use objc2::runtime::{AnyClass, AnyObject};
 
 use crate::mac_app::{string, text_of};
 use crate::shader::Linked;
+use crate::sheet::{imp::Map, MAX_SHEET, SHEET_PAGE};
 use crate::Trouble;
 
 type Object = Retained<AnyObject>;
@@ -81,6 +84,12 @@ static ALL: AtomicUsize = AtomicUsize::new(0);
 /// This process gets no graphics processor from now on.
 pub(crate) fn forbid() {
     FENCED.store(true, Ordering::Relaxed);
+}
+
+/// Has the graphics processor ready before a fence goes up, behind which it could not be opened. False if there is none.
+pub(crate) fn prepare() -> bool {
+    allow();
+    available() && autoreleasepool(|_| device().is_some())
 }
 
 /// Lets this process use the graphics processor, which it does not do by itself, unless it is fenced in.
@@ -635,6 +644,24 @@ enum Encoder {
     Copy(Object),
 }
 
+/// Memory that another process sees, see [`Sheet`](crate::Sheet), to draw into.
+pub struct Shared {
+    object: Object,
+    // After what the system has of it.
+    memory: Option<Map>,
+    /// Work that writes to it may still be under way.
+    busy: Cell<bool>,
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        if self.busy.get() {
+            // It has to stay where it is. This happens once for a context that is lost.
+            std::mem::forget(self.memory.take());
+        }
+    }
+}
+
 /// A connection to the graphics processor. It stays on its thread.
 pub struct Gpu {
     device: Object,
@@ -654,8 +681,22 @@ pub struct Gpu {
     lost: bool,
 }
 
-/// `MTLCreateSystemDefaultDevice`, from the framework of the system.
+/// The device, for all threads.
+struct Device(Object);
+
+// SAFETY: the system says that a device may be used on any thread, also at the same time.
+unsafe impl Send for Device {}
+// SAFETY: as above.
+unsafe impl Sync for Device {}
+
+/// The graphics processor. It is asked for once, as a fence may be around this process later.
 fn device() -> Option<Object> {
+    static DEVICE: OnceLock<Option<Device>> = OnceLock::new();
+    DEVICE.get_or_init(|| find_device().map(Device)).as_ref().map(|d| d.0.clone())
+}
+
+/// `MTLCreateSystemDefaultDevice`, from the framework of the system.
+fn find_device() -> Option<Object> {
     const PATH: &CStr = c"/System/Library/Frameworks/Metal.framework/Metal";
     // SAFETY: the path is a C string; the framework is one of the system and is never closed, so its
     // classes and functions stay.
@@ -1082,6 +1123,52 @@ impl Gpu {
                 }
                 Ok(std::slice::from_raw_parts(from.cast::<u8>(), len).to_vec())
             }
+        })
+    }
+
+    /// Memory to [`show`](Self::show) in: `len` bytes behind a file that another process has sent.
+    pub fn share(&self, file: &OwnedFd, len: usize) -> Result<Shared, Refused> {
+        if len == 0 || len > MAX_SHEET || len % SHEET_PAGE != 0 {
+            return Err(Refused::Wrong);
+        }
+        let memory = Map::new(file, len, true).map_err(|_| Refused::Memory)?;
+        // SAFETY: a method of every device. The memory begins with a page and has whole ones, and stays until the buffer
+        // and all work that writes to it are gone, see `Shared`; nobody has to be told when that is.
+        let object: Option<Object> = autoreleasepool(|_| unsafe {
+            let nobody: Option<&Block<dyn Fn(*mut c_void, usize)>> = None;
+            msg_send![&*self.device, newBufferWithBytesNoCopy: memory.at.as_ptr(), length: len, options: 0usize, deallocator: nobody]
+        });
+        Ok(Shared { object: object.ok_or(Refused::Memory)?, memory: Some(memory), busy: Cell::new(false) })
+    }
+
+    /// Writes the largest level of a flat picture to such memory as RGBA, line by line, and waits for it.
+    pub fn show(&mut self, texture: &Texture, to: &Shared) -> Result<(), Refused> {
+        let (w, h) = (texture.width as usize, texture.height as usize);
+        if texture.kind != Kind::Flat || to.memory.as_ref().is_none_or(|m| m.len < w * h * 4) {
+            return Err(Refused::Wrong);
+        }
+        autoreleasepool(|_| {
+            let encoder = self.copies(w * h)?;
+            // SAFETY: the memory has room for all of it.
+            unsafe {
+                let () = msg_send![
+                    &*encoder,
+                    copyFromTexture: &*texture.object,
+                    sourceSlice: 0usize,
+                    sourceLevel: 0usize,
+                    sourceOrigin: Three { x: 0, y: 0, z: 0 },
+                    sourceSize: Three { x: w, y: h, z: 1 },
+                    toBuffer: &*to.object,
+                    destinationOffset: 0usize,
+                    destinationBytesPerRow: w * 4,
+                    destinationBytesPerImage: w * h * 4
+                ];
+            }
+            to.busy.set(true);
+            self.hand_over()?;
+            self.wait_for(self.sent)?;
+            to.busy.set(false);
+            Ok(())
         })
     }
 

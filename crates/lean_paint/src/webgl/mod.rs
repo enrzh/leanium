@@ -2,7 +2,8 @@
 //!
 //! Shaders come in GLSL ES 1.00, and [`lean_sys::shader`] makes text for Metal of them in
 //! which every index is held within its array. [`Context`] keeps the state of one context, checks every
-//! call, and draws with `lean_sys::metal`. Nothing of that is there before [`allow`]. It exists on macOS on Apple silicon; elsewhere
+//! call, and draws with `lean_sys::metal`. Only `leanium-gpu` does so, a process of its own, see `lean_gpu`; the browser and
+//! pages have the types and no context. Nothing of that is there before [`allow`]. It exists on macOS on Apple silicon; elsewhere
 //! [`available`] is false and only the translator is there.
 //!
 //! Line 0 of every texture and of the drawing buffer is the lowest one, as GL has it.
@@ -30,6 +31,10 @@ pub use calls::{Call, CALLS};
 pub use context::Context;
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 pub use none::Context;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use lean_sys::metal::Shared;
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+pub use none::Shared;
 pub use lean_sys::Trouble;
 
 /// Lets this process make contexts, as the user has to want it. Loads nothing.

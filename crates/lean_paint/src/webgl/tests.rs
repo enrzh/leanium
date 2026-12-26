@@ -404,3 +404,26 @@ fn many_objects_of_one_kind_leave_room_for_others() {
     });
     assert!(refused);
 }
+
+#[test]
+fn a_picture_goes_through_shared_memory() {
+    let Some(mut c) = context() else { return };
+    let (sheet, writes, _) = lean_sys::Sheet::new(8 * 8 * 4).unwrap();
+    let to = c.share(&writes, sheet.len()).unwrap();
+    program(&mut c, 1, PLAIN, RED);
+    points(&mut c, 9, &HALF);
+    say(&mut c, Call::drawArrays, &[TRIANGLES, 0, 3]);
+    assert_eq!(c.show_in(&to), Some((8, 8)));
+    let at = |x: usize, y: usize| {
+        let mut pixel = [7; 4];
+        assert!(sheet.read((y * 8 + x) * 4, &mut pixel));
+        pixel
+    };
+    // The lowest line comes first.
+    assert_eq!((at(1, 1), at(6, 6)), ([255, 0, 0, 255], [0; 4]));
+    assert_eq!(c.show_in(&to), None);
+    // What does not fit is still to be shown.
+    say(&mut c, Call::resize, &[100, 100]);
+    assert!(c.show_in(&to).is_none() && c.is_drawn() && !c.is_lost());
+    assert!(c.share(&writes, 1 << 20).is_none() && c.share(&writes, 100).is_none());
+}

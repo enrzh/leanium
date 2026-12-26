@@ -1,7 +1,9 @@
 //! What a context draws, clears and reads.
 
+use std::os::fd::OwnedFd;
+
 use lean_sys::metal::{
-    Buffer, Draw, Fetch, Format, Kind, Number, Setup, Shape, Source, Spot, Stencil, Target, Texture, Vertices,
+    Buffer, Draw, Fetch, Format, Kind, Number, Setup, Shape, Shared, Source, Spot, Stencil, Target, Texture, Vertices,
 };
 
 use super::context::{refused, Attrib, Context, Outcome, Side, PROGRAM};
@@ -652,7 +654,28 @@ impl Context {
             }
             low += 1;
         }
-        Some(Shown { width, height, pixels, premultiplied: self.has.premultiplied || !self.has.alpha })
+        Some(Shown { width, height, pixels, premultiplied: self.is_premultiplied() })
+    }
+
+    /// The same into memory that another process sees, with the lowest line first. Returns the size. If it does not
+    /// fit there it is still to be shown.
+    pub fn show_in(&mut self, to: &Shared) -> Option<(u32, u32)> {
+        if self.is_lost() || !self.drawn {
+            return None;
+        }
+        self.gpu.show(&self.screen.color, to).ok()?;
+        self.drawn = false;
+        Some(self.size())
+    }
+
+    /// Memory for that, behind a file that the other process has sent.
+    pub fn share(&self, file: &OwnedFd, len: usize) -> Option<Shared> {
+        self.gpu.share(file, len).ok()
+    }
+
+    /// Whether the colors that are shown are multiplied by alpha already.
+    pub fn is_premultiplied(&self) -> bool {
+        self.has.premultiplied || !self.has.alpha
     }
 
     /// The page was painted with what [`show`](Self::show) returned: the next drawing begins empty, unless it is
