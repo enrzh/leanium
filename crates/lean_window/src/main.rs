@@ -257,6 +257,7 @@ fn parse_args() -> Result<Args, String> {
         a.options.authenticator = lean_window::Authenticator::of_system();
     }
     a.options.windows = a.script.is_none();
+    a.options.prints = cfg!(target_os = "macos") && a.script.is_none();
     a.options.private = a.incognito;
     if a.script.is_some() {
         // Whoever works at this computer has something else on it.
@@ -1001,6 +1002,13 @@ impl Open {
                         break;
                     }
                 }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(lean_window::Print { title, sheets }) = o.browser.take_print() {
+            let sizes = sheets.sizes().to_vec();
+            if !lean_sys::print_sheets(&o.window, &title, sizes, Box::new(move |sheet, size| sheets.draw(sheet, size))) {
+                o.browser.print_failed();
             }
         }
         #[cfg(target_os = "macos")]

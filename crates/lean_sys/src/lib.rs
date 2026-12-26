@@ -83,6 +83,8 @@ mod thread_clock;
 #[cfg(target_os = "macos")]
 mod place;
 mod power;
+#[cfg(target_os = "macos")]
+mod print;
 mod title_row;
 mod trouble;
 pub mod video;
@@ -123,6 +125,8 @@ pub use title_row::{click_count, double_click_action, keep_no_state, RowAction, 
 pub use place::{locate, Place};
 #[cfg(target_os = "macos")]
 pub use power::keep_screen_on;
+#[cfg(target_os = "macos")]
+pub use print::{print_sheets, DrawSheet};
 pub use trouble::Trouble;
 pub use watch::PressureWatch;
 pub use who::authenticate;

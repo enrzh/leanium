@@ -181,6 +181,11 @@ impl Answer {
         }
     }
 
+    /// Its type.
+    pub fn mime(&self) -> &str {
+        &self.head.mime
+    }
+
     /// What the file is to be called.
     pub fn name(&self) -> &str {
         &self.name

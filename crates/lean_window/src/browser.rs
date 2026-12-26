@@ -75,6 +75,7 @@ mod outside;
 mod passwords;
 mod permissions;
 mod pinch;
+mod print;
 mod sound;
 mod spelling;
 mod swipe;
@@ -196,6 +197,9 @@ pub struct Options {
     pub profile: Option<Profile>,
     /// Where files are saved. Without a folder there are no downloads.
     pub downloads: Option<PathBuf>,
+    /// Whoever has the window shows a print dialog, see [`Browser::take_print`]. Without it a page
+    /// that is printed is saved as a PDF file.
+    pub prints: bool,
     /// Opens a file that was saved, if the user wants that; without it none is opened.
     pub file_opener: Option<FileOpener>,
     /// Asks the user for files that a form is to send.
@@ -264,6 +268,7 @@ impl Default for Options {
             profile: None,
             downloads: None,
             file_opener: None,
+            prints: false,
             chooser: None,
             saver: None,
             pasteboard: None,
@@ -869,6 +874,8 @@ pub struct Browser {
     marks: marks::State,
     /// The pages that are silenced.
     sounds: sound::State,
+    /// What goes to the printer.
+    print: print::State,
     passwords: passwords::State,
     /// What someone reads who does not see the window.
     access: access::State,
@@ -1019,6 +1026,7 @@ mod house;
 mod tabs;
 mod user;
 pub use house::{House, Wish};
+pub use print::Print;
 pub use tabs::Thrown;
 use house::What;
 mod vault;
@@ -1076,6 +1084,7 @@ impl Browser {
             trouble: trouble::State::default(),
             marks: marks::State::default(),
             sounds: sound::State::default(),
+            print: print::State::default(),
             passwords: passwords::State::default(),
             access: access::State::default(),
             spelling: spelling::State::default(),
@@ -2148,13 +2157,6 @@ impl Browser {
         self.save(Save::Fetch(Navigation { url, download: Some(String::new()), touched: Some(now), ..Navigation::default() }));
     }
 
-    /// Has the page in front saved as a PDF file.
-    fn print_page(&mut self) {
-        if let Some(s) = self.shown() {
-            s.page.send(Command::Print);
-        }
-    }
-
     /// What of the toolbar is at a point.
     fn zone_at(&self, x: f32, y: f32) -> Option<Zone> {
         if self.fullscreen().is_some() {
@@ -2291,6 +2293,7 @@ impl Browser {
         self.tend_outside(now);
         self.tend_trouble(now);
         self.tend_sounds(now);
+        self.tend_print();
         self.tend_question(now);
         if self.downloads.has_news() {
             self.listing &= !self.downloads.is_empty();
@@ -2699,7 +2702,12 @@ impl Browser {
                     self.toolbar_dirty = true;
                 }
             }
-            Update::Save(what) => self.save(what),
+            Update::Save(what) => {
+                let page = t.shown.as_ref().filter(|_| !from_loading).map(|s| s.page.id);
+                if let Some(what) = self.keep_from_printer(page, what, now) {
+                    self.save(what);
+                }
+            }
             // A page that is asked whether it may be left does not choose
             // where to.
             Update::Navigate { .. } | Update::Reload(_) | Update::Travel(_) if !from_loading && t.leaving.is_some() => {}
@@ -3923,7 +3931,7 @@ impl Browser {
                 "w" => return Some(self.close_tab(self.active, now)),
                 "r" => self.reload(mods.shift, now),
                 "s" => self.save_page(now),
-                "p" => self.print_page(),
+                "p" => self.print_page(now),
                 "j" => self.toggle_list(),
                 "[" => self.traverse(-1, now),
                 "]" => self.traverse(1, now),

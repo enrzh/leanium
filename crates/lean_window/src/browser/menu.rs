@@ -48,6 +48,7 @@ enum Deed {
     Forward,
     Reload,
     Print,
+    SavePaper,
     /// Something with the tab that the menu is about.
     Tab(tab::TabDeed),
     /// Something with bookmarks.
@@ -147,7 +148,7 @@ fn entries(what: Menu, ways: (bool, bool), guesses: Vec<String>) -> Vec<Entry> {
         add("Back", ways.0, Deed::Back);
         add("Forward", ways.1, Deed::Forward);
         add("Reload", true, Deed::Reload);
-        add("Save as PDF", true, Deed::Print);
+        add("Save as PDF", true, Deed::SavePaper);
     }
     out
 }
@@ -186,6 +187,10 @@ impl Browser {
         let guesses = self.guesses_there(page, at, &what.selected);
         let link = what.link.clone().filter(|_| self.options.windows);
         let mut entries = entries(what, (can(-1), can(1)), guesses);
+        let paper = entries.iter().position(|e| e.deed == Deed::SavePaper).filter(|_| self.options.prints);
+        if let Some(at) = paper {
+            entries.insert(at, Entry { label: "Print\u{2026}".into(), usable: true, deed: Deed::Print });
+        }
         if let Some(to) = link {
             // After the address and the tab.
             let at = entries.len().min(2);
@@ -381,7 +386,8 @@ impl Browser {
             Deed::Back => self.traverse(-1, now),
             Deed::Forward => self.traverse(1, now),
             Deed::Reload => self.reload(false, now),
-            Deed::Print => self.print_page(),
+            Deed::Print => self.print_page(now),
+            Deed::SavePaper => self.save_paper(),
             Deed::Tab(deed) => {
                 if let Some(About::Tab(tab)) = about {
                     self.do_to_tab(tab, deed, now);
