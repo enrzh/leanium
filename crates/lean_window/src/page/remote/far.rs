@@ -41,7 +41,7 @@ use lean_shell::session::PageBody;
 pub(super) use input::{is_too_much, is_typed, overtakes};
 
 use super::*;
-use crate::far_page::{ground, Under};
+use crate::far_page::{ground, Lead, Under};
 
 mod favors;
 mod finds;
@@ -257,6 +257,8 @@ struct Frame {
     covered: bool,
     motion: Option<bool>,
     dark: Option<bool>,
+    /// How many pixels its pictures have for one of the screen.
+    detail: f32,
     /// Where it is on the page, or in the far frame around it.
     place: Option<Place>,
     /// Width, height and pixels; and those that are on their way.
@@ -360,6 +362,8 @@ pub(super) struct Far {
     scroll: (f32, f32),
     /// For the window.
     out: Vec<Update>,
+    /// Frames may need larger or smaller pictures.
+    closer: bool,
     /// Frames that look different.
     changed: BTreeSet<u32>,
     /// What is drawn over them is not told yet.
@@ -404,6 +408,7 @@ impl Far {
             pointer: ((0.0, 0.0), Mods::default()),
             scroll: (0.0, 0.0),
             out: Vec::new(),
+            closer: false,
             changed: BTreeSet::new(),
             marked: false,
             ground: [255; 3],
@@ -492,6 +497,7 @@ impl Far {
             covered: false,
             motion: None,
             dark: None,
+            detail: 1.0,
             place: None,
             picture: None,
             coming: None,
@@ -724,7 +730,7 @@ impl Far {
             images: self.images,
         };
         let motion = frame.motion.map(Word::Motion);
-        let first = [Word::Open(Box::new(opened)), Word::Shown(frame.shown), Word::Visible(frame.visible), Word::Covered(frame.covered)];
+        let first = [Word::Open(Box::new(opened)), Word::Shown(frame.shown), Word::Visible(frame.visible), Word::Covered(frame.covered), Word::Detail(frame.detail)];
         for word in first.into_iter().chain(motion) {
             self.say_to(number, word);
         }
@@ -755,6 +761,9 @@ impl Far {
                 }
                 Err(why) => self.give_up(number, &why),
             }
+        }
+        if std::mem::take(&mut self.closer) {
+            self.look_closer();
         }
         self.open_ready();
         let numbers: Vec<u32> = self.sites.iter().map(|s| s.number).collect();
@@ -872,7 +881,11 @@ impl Far {
         };
         let Some(frame) = self.frames.get_mut(&number) else { return };
         match &word {
-            Word::Size(window) => frame.size = Some(*window),
+            Word::Size(window) => {
+                // How large its pictures are depends on that, too.
+                self.closer |= frame.size != Some(*window);
+                frame.size = Some(*window);
+            }
             Word::Shown(on) => frame.shown = *on,
             Word::Visible(on) => frame.visible = *on,
             Word::Covered(on) => frame.covered = *on,
@@ -1057,12 +1070,13 @@ impl Far {
         all.sort_by_key(|(f, _)| f.depth);
         all.into_iter().filter_map(|(f, whole)| {
             let (area, clip) = (rect(whole.area), rect(whole.clip));
+            let lead = Lead::of(whole.turn, [whole.area[0] * scale - left as f32, whole.area[1] * scale - top as f32], [whole.area[2] * scale, whole.area[3] * scale]);
             if !seen(clip[0], clip[2], width) || !seen(clip[1], clip[3], height) {
                 return None;
             }
             // What is not there yet is seen through, what will not come is grey.
             let picture = f.picture.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice()));
-            Some(Under { area, clip, picture: picture.or((!f.failed).then_some((0, 0, &[][..]))) })
+            Some(Under { area, clip, lead, picture: picture.or((!f.failed).then_some((0, 0, &[][..]))) })
         })
         .collect()
     }

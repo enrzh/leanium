@@ -44,6 +44,7 @@ use crate::favor::{Favor, List};
 use crate::frame::Rule;
 use crate::frame_want::{Lets, MAX_LET, MAX_LET_ORIGIN, MAX_SANDBOX, MAX_SANDBOXES};
 use crate::still::Window;
+use crate::turn::{around, both, led, Turn};
 use crate::want::{Got, MAX_GOT, MAX_HEAD, MAX_HEADER, MAX_HEADERS, MAX_REASON, MAX_SMALL, MAX_URL};
 use crate::wire::{Fault, Reader, Writer};
 
@@ -93,8 +94,10 @@ pub struct Near {
 pub struct Place {
     /// Its number.
     pub frame: u32,
-    /// What its document fills.
+    /// What its document fills: where its top left corner is, and its own size.
     pub area: [f32; 4],
+    /// How it is scaled and turned around that corner.
+    pub turn: Option<Turn>,
     /// Outside of this it is not seen: the frames around it end there that the same
     /// process shows.
     pub clip: [f32; 4],
@@ -105,14 +108,22 @@ pub struct Place {
 impl Place {
     /// One that nothing cuts off.
     pub fn new(frame: u32, area: [f32; 4]) -> Place {
-        Place { frame, area, clip: area, fixed: false }
+        Place::turned(frame, area, None)
+    }
+
+    /// The same for one that is scaled or turned around its top left corner.
+    pub fn turned(frame: u32, area: [f32; 4], turn: Option<Turn>) -> Place {
+        Place { frame, area, turn, clip: around(turn, area), fixed: false }
     }
 
     /// The same as seen from around the frame that it is in, which is at `outer`.
     #[must_use]
-    pub fn within(self, outer: [f32; 4]) -> Place {
-        let moved = |[x, y, width, height]: [f32; 4]| [x + outer[0], y + outer[1], width, height];
-        Place { area: moved(self.area), clip: overlap(moved(self.clip), outer), ..self }
+    pub fn within(self, outer: &Place) -> Place {
+        let moved = |[x, y, width, height]: [f32; 4]| {
+            let (x, y) = led(outer.turn, (x, y));
+            [x + outer.area[0], y + outer.area[1], width, height]
+        };
+        Place { area: moved(self.area), turn: both(outer.turn, self.turn), clip: overlap(around(outer.turn, moved(self.clip)), outer.clip), ..self }
     }
 }
 
@@ -284,6 +295,9 @@ pub enum Word {
     Choose(Option<u32>),
     /// The last picture is taken in.
     Taken,
+    /// Its pictures have so many pixels for one of the screen, along each side: it is scaled
+    /// on the page.
+    Detail(f32),
 
     // From the frame, some of it also to the page around it.
     /// How it is.
@@ -320,6 +334,10 @@ fn text(from: &mut Reader<'_>, max: usize) -> Result<String, Fault> {
 
 fn cut(text: &str, max: usize) -> &str {
     &text[..text.floor_char_boundary(max)]
+}
+
+fn four(from: &mut Reader<'_>) -> Result<[f32; 4], Fault> {
+    Ok([from.f32()?, from.f32()?, from.f32()?, from.f32()?])
 }
 
 fn write_near(to: &mut Writer, all: &[Near]) {
@@ -532,6 +550,7 @@ impl Word {
                 to.list(&all, |to, place| {
                     to.u32(place.frame);
                     place.area.iter().chain(&place.clip).for_each(|v| to.f32(*v));
+                    to.option(place.turn, |to, turn| turn.numbers().iter().for_each(|v| to.f32(*v)));
                     to.bool(place.fixed);
                 });
             }
@@ -583,6 +602,10 @@ impl Word {
                 to.u8(27);
                 to.u64(*turn);
             }
+            Word::Detail(times) => {
+                to.u8(28);
+                to.f32(*times);
+            }
             // Of the other lane.
             Word::Picture(width, height) => {
                 to.u8(0);
@@ -630,8 +653,10 @@ impl Word {
             13 => Word::Places(from.list(MAX_FRAMES, "frames", |from| {
                 Ok(Place {
                     frame: from.u32()?,
-                    area: [from.f32()?, from.f32()?, from.f32()?, from.f32()?],
-                    clip: [from.f32()?, from.f32()?, from.f32()?, from.f32()?],
+                    area: four(from)?,
+                    clip: four(from)?,
+                    // One that cannot be is none.
+                    turn: from.option(four)?.and_then(Turn::new),
                     fixed: from.bool()?,
                 })
             })?),
@@ -652,6 +677,7 @@ impl Word {
             }
             26 => Word::Screen(Screen::read(from)?),
             27 => Word::Take(from.u64()?),
+            28 => Word::Detail(from.f32()?),
             _ => return Err(Fault::Value("word")),
         })
     }

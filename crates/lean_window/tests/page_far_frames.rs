@@ -185,6 +185,45 @@ fn a_far_frame_is_where_a_transform_moves_it() {
     t.titled("press 30,20");
 }
 
+/// Half as large, a quarter to the right, and in a frame of the site of the page that is twice
+/// as large.
+const TURNED: Pages = &[
+    ("/", "", "<title>-</title><body style='background:#00f'>
+        <iframe src='FAR/halves' width=200 height=100 style='position:absolute;left:0;top:0;transform-origin:0 0;transform:scale(.5)'></iframe>
+        <iframe src='FAR/halves' width=200 height=100 style='position:absolute;left:300px;top:0;transform-origin:0 0;transform:rotate(90deg)'></iframe>
+        <iframe src='/near' width=100 height=50 style='position:absolute;left:350px;top:0;transform-origin:0 0;transform:scale(2)'></iframe>
+        <script>onmessage = (e) => document.title = e.data</script>"),
+    ("/near", "", "<iframe src='FAR/halves' width=200 height=100></iframe>"),
+    // The left half is red, the right one green.
+    ("/halves", "", "<body style='background:#f00'><div style='position:absolute;left:100px;top:0;width:100px;height:100px;background:#0f0'></div>
+        <script>onmousedown = (e) => top.postMessage(`press ${Math.round(e.clientX)},${Math.round(e.clientY)}`, '*')</script>"),
+];
+
+#[test]
+fn a_far_frame_is_scaled_and_turned() {
+    let mut t = Bench::open(TURNED);
+    // 100 by 50.
+    t.colored((25, 25), 0xff_0000);
+    t.colored((75, 25), 0x00_ff00);
+    t.colored((25, 60), 0x00_00ff);
+    t.click(30.0, 20.0);
+    t.titled("press 60,40");
+    // From 200 to 300, and 200 down.
+    t.colored((250, 50), 0xff_0000);
+    t.colored((250, 150), 0x00_ff00);
+    t.colored((190, 50), 0x00_00ff);
+    t.click(280.0, 60.0);
+    t.titled("press 60,20");
+    // The upper left quarter of it, as large as the whole.
+    t.colored((540, 90), 0xff_0000);
+    t.colored((540, 110), 0x00_00ff);
+    t.click(370.0, 40.0);
+    t.titled("press 10,20");
+    // It goes on moving.
+    t.eval("document.querySelector('iframe').style.transform = 'none'; 0");
+    t.colored((90, 90), 0xff_0000);
+}
+
 const INPUT: Pages = &[
     ("/", "", "<title>-</title><div style='height:50px'></div><iframe id=f src='FAR/field' width=300 height=200></iframe>
         <script>onkeydown = () => document.title = 'heard'; onmessage = (e) => document.title = e.data</script>"),

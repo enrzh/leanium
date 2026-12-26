@@ -59,6 +59,7 @@ pub mod secret;
 pub mod serve;
 pub mod socket;
 pub mod still;
+pub mod turn;
 pub mod store;
 pub mod table;
 pub mod want;

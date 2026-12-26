@@ -18,6 +18,7 @@ use std::time::Instant;
 use lean_ipc::favor::{Deed, Favor, Marks, Saved, MAX_SAVED};
 use lean_ipc::far_frame::{Near, Opened, State, Word, MAX_CHUNK, MAX_FRAMES, MAX_PIXELS, EVERY_FRAME};
 use lean_ipc::still::{Down, Up, Window, MAX_DOCUMENT};
+use lean_ipc::turn::{back, Turn};
 use lean_net::Client;
 use lean_paint::{Color, DeviceRect, DisplayList, Rasterizer, Rect};
 use lean_shell::bars::Bar;
@@ -39,13 +40,67 @@ pub fn cover(black: &mut [u8], white: &[u8]) {
     }
 }
 
+/// How a pixel of the page leads to one of the picture below it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Lead {
+    /// One for one, from the top left corner.
+    Straight,
+    /// The frame is turned or scaled.
+    Turned {
+        /// Where its top left corner is.
+        corner: [f32; 2],
+        /// Its own size, in pixels of the page.
+        size: [f32; 2],
+        /// What leads back to that, as in `lean_ipc::turn::back`.
+        back: [f32; 4],
+    },
+    /// Nothing of it is seen: it is on its edge.
+    Nowhere,
+}
+
+impl Lead {
+    /// For a frame that is turned around its top left corner, all in pixels of the page.
+    pub fn of(turn: Option<Turn>, corner: [f32; 2], size: [f32; 2]) -> Lead {
+        match back(turn) {
+            _ if turn.is_none() => Lead::Straight,
+            Some(back) if size.iter().all(|v| *v > 0.0) => Lead::Turned { corner, size, back },
+            _ => Lead::Nowhere,
+        }
+    }
+}
+
+/// The color between four pixels of a picture, `at` in pixels of it. Beyond the edge it is
+/// that of the edge.
+fn between((width, height, pixels): (u32, u32, &[u8]), at: [f32; 2]) -> [u8; 4] {
+    if width == 0 || height == 0 {
+        return [0; 4];
+    }
+    let axis = |at: f32, size: u32| {
+        let at = (at - 0.5).clamp(0.0, (size - 1) as f32);
+        let from = at as usize;
+        (from, (from + 1).min(size as usize - 1), ((at - from as f32) * 256.0) as u32)
+    };
+    let ((left, right, dx), (top, bottom, dy)) = (axis(at[0], width), axis(at[1], height));
+    let px = |x: usize, y: usize| {
+        let at = (y * width as usize + x) * 4;
+        pixels.get(at..at + 4).map_or([0; 4], |p| [p[0], p[1], p[2], p[3]].map(u32::from))
+    };
+    let (a, b, c, d) = (px(left, top), px(right, top), px(left, bottom), px(right, bottom));
+    std::array::from_fn(|i| {
+        let (up, down) = (a[i] * (256 - dx) + b[i] * dx, c[i] * (256 - dx) + d[i] * dx);
+        ((up * (256 - dy) + down * dy + (1 << 15)) >> 16) as u8
+    })
+}
+
 /// A picture that belongs below a part of a page. In device pixels of that part.
 #[derive(Clone, Copy)]
 pub struct Under<'a> {
-    /// Where the frame is: left, top, width and height.
+    /// Where the frame is: left, top, width and height. If it is turned, only `lead` counts.
     pub area: [i64; 4],
     /// The part of that which is seen, as it may be in another frame.
     pub clip: [i64; 4],
+    /// Which of its pixels is where.
+    pub lead: Lead,
     /// Width, height and pixels (RGBA) of what it shows, from its top left corner.
     /// Without one it is grey.
     pub picture: Option<(u32, u32, &'a [u8])>,
@@ -60,6 +115,11 @@ impl Under<'_> {
         let row = width as usize * 4;
         if row == 0 {
             return;
+        }
+        match self.lead {
+            Lead::Straight => {}
+            Lead::Turned { corner, size, back } => return self.lay_turned(over, row, (corner, size, back)),
+            Lead::Nowhere => return,
         }
         for (y, line) in over.chunks_exact_mut(row).enumerate() {
             let down = (y as i64).saturating_sub(top);
@@ -79,6 +139,39 @@ impl Under<'_> {
                     }
                     // A frame that has just grown shows nothing there until its next one.
                     Some(_) => [0; 4],
+                    None => [0xe0, 0xe0, 0xe0, 255],
+                };
+                blend(to, color, through);
+            }
+        }
+    }
+}
+
+impl Under<'_> {
+    fn lay_turned(&self, over: &mut [u8], row: usize, (corner, size, [a, b, c, d]): ([f32; 2], [f32; 2], [f32; 4])) {
+        let [left, top, wide, high] = self.clip;
+        let along = |from: i64, size: i64, most: usize| {
+            let end = |at: i64| at.clamp(0, most as i64) as usize;
+            // The edges are smooth, so there is something of it in the next pixel.
+            (end(from.saturating_sub(1)), end(from.saturating_add(size).saturating_add(1)))
+        };
+        let (from, to) = along(left, wide, row / 4);
+        let (first, last) = along(top, high, over.len() / row);
+        for (y, line) in over.chunks_exact_mut(row).enumerate().take(last).skip(first) {
+            for (x, to) in line.chunks_exact_mut(4).enumerate().take(to).skip(from) {
+                let through = 255 - u32::from(to[3]);
+                if through == 0 {
+                    continue;
+                }
+                let (dx, dy) = (x as f32 + 0.5 - corner[0], y as f32 + 0.5 - corner[1]);
+                // From 0 to 1 over the frame, and as much more as a pixel of the page is.
+                let at = [(a * dx + c * dy) / size[0], (b * dx + d * dy) / size[1]];
+                let more = [(a.abs() + c.abs()) / size[0], (b.abs() + d.abs()) / size[1]];
+                if !(0..2).all(|i| at[i] >= -more[i] && at[i] <= 1.0 + more[i]) {
+                    continue;
+                }
+                let color = match self.picture {
+                    Some(picture) => between(picture, [at[0] * picture.0 as f32, at[1] * picture.1 as f32]),
                     None => [0xe0, 0xe0, 0xe0, 255],
                 };
                 blend(to, color, through);
@@ -116,6 +209,11 @@ struct Room {
     window: Window,
     /// The browser has not taken in the last picture.
     awaiting: bool,
+    /// What it shows, whether the browser is to have a picture of that, and how many pixels
+    /// that has for one of the screen.
+    last: Option<FarPicture>,
+    is_new: bool,
+    detail: f32,
     /// The last state that the page has told, and what the browser knows.
     state: State,
     told: Option<State>,
@@ -197,6 +295,10 @@ impl Rooms {
                 let Some(room) = self.all.get_mut(&number) else { return Ok(()) };
                 match other {
                     Word::Taken => room.awaiting = false,
+                    Word::Detail(times) => {
+                        let times = if times.is_finite() { times.clamp(0.25, 4.0) } else { 1.0 };
+                        room.is_new |= std::mem::replace(&mut room.detail, times) != times;
+                    }
                     word => {
                         if let Word::Size(window) = &word {
                             room.window = *window;
@@ -216,7 +318,7 @@ impl Rooms {
     fn begin(&mut self, number: u32, mut opened: Opened) -> Room {
         let window = opened.window;
         let state = State { busy: true, ..State::default() };
-        let mut room = Room { supply: None, page: None, window, awaiting: false, state, told: None, bars: Vec::new(), players: Vec::new(), found: Default::default() };
+        let mut room = Room { supply: None, page: None, window, awaiting: false, last: None, is_new: false, detail: 1.0, state, told: None, bars: Vec::new(), players: Vec::new(), found: Default::default() };
         let (supply, body) = supply(MAX_DOCUMENT);
         opened.around.clone_from(&self.around);
         let mut options = SessionOptions::default();
@@ -264,22 +366,10 @@ impl Rooms {
                 }
                 if !room.awaiting {
                     if let Some(picture) = page.picture() {
-                        let picture = picture.and_then(|FarPicture { list, white, assets, at }| {
-                            let (width, height) = size(room.window)?;
-                            let scale = room.window.scale;
-                            let px = |v: f32| (v * scale).round() as i32;
-                            let region = DeviceRect { x: px(at.x), y: px(at.y), width, height };
-                            let render = |list: &DisplayList| {
-                                let pixmap = self.rasterizer.render_region(list, &assets, scale, Color::rgba(0, 0, 0, 0), region).ok()?;
-                                Some(pixmap.data().to_vec())
-                            };
-                            let mut pixels = render(&list)?;
-                            if let Some(white) = white {
-                                // The browser has the rest of the picture.
-                                cover(&mut pixels, &render(&white)?);
-                            }
-                            Some((width, height, pixels))
-                        });
+                        (room.last, room.is_new) = (picture, true);
+                    }
+                    if std::mem::take(&mut room.is_new) {
+                        let picture = room.last.as_ref().and_then(|last| render(&self.rasterizer, last, room.window, room.detail));
                         let (width, height, pixels) = picture.unwrap_or((1, 1, vec![0; 4]));
                         say(Word::Picture(width, height))?;
                         for piece in pixels.chunks(MAX_CHUNK) {
@@ -298,6 +388,25 @@ impl Rooms {
         }
         Ok(())
     }
+}
+
+/// Makes the picture of what a frame shows, with `detail` pixels for one of the screen.
+fn render(rasterizer: &Rasterizer, picture: &FarPicture, window: Window, detail: f32) -> Option<(u32, u32, Vec<u8>)> {
+    let FarPicture { list, white, assets, at } = picture;
+    let window = Window { scale: window.scale * detail, ..window };
+    let (width, height) = size(window)?;
+    let px = |v: f32| (v * window.scale).round() as i32;
+    let region = DeviceRect { x: px(at.x), y: px(at.y), width, height };
+    let render = |list: &DisplayList| {
+        let pixmap = rasterizer.render_region(list, assets, window.scale, Color::rgba(0, 0, 0, 0), region).ok()?;
+        Some(pixmap.data().to_vec())
+    };
+    let mut pixels = render(list)?;
+    if let Some(white) = white {
+        // The browser has the rest of the picture.
+        cover(&mut pixels, &render(white)?);
+    }
+    Some((width, height, pixels))
 }
 
 /// The size of the picture of a frame, if it is not too large for one.
@@ -351,7 +460,7 @@ mod tests {
         assert_eq!(row.chunks(4).map(|p| p[3]).collect::<Vec<_>>(), [255, 0, 128, 255]);
         let blue: Vec<u8> = [0, 0, 255, 255].repeat(4);
         let area = [1, 0, 3, 1];
-        Under { area, clip: area, picture: Some((4, 1, &blue)) }.lay(&mut row, 4);
+        Under { area, clip: area, lead: Lead::Straight, picture: Some((4, 1, &blue)) }.lay(&mut row, 4);
         assert_eq!(&row[..8], [200, 0, 0, 255, 0, 0, 255, 255]);
         assert_eq!((&row[8..11], &row[12..]), (&[128, 0, 127][..], &[255, 0, 0, 255][..]));
     }
@@ -362,15 +471,15 @@ mod tests {
         let red = [255, 0, 0, 255];
         // It begins above and left of the part, and its picture is still too small.
         let whole = [-1, -1, 4, 2];
-        Under { area: whole, clip: whole, picture: Some((3, 2, &red.repeat(6))) }.lay(&mut part, 4);
+        Under { area: whole, clip: whole, lead: Lead::Straight, picture: Some((3, 2, &red.repeat(6))) }.lay(&mut part, 4);
         let px = |i: usize| [part[i * 4], part[i * 4 + 1], part[i * 4 + 2], part[i * 4 + 3]];
         assert_eq!([px(0), px(1), px(2), px(3), px(4)], [red, red, [0; 4], [0; 4], [0; 4]]);
         let (far, all) = ([i64::MIN, i64::MIN, i64::MAX, i64::MAX], [0, 0, 4, 2]);
-        Under { area: far, clip: far, picture: None }.lay(&mut part, 4);
-        Under { area: all, clip: all, picture: None }.lay(&mut part, 0);
+        Under { area: far, clip: far, lead: Lead::Straight, picture: None }.lay(&mut part, 4);
+        Under { area: all, clip: all, lead: Lead::Straight, picture: None }.lay(&mut part, 0);
         assert_eq!(&part[12..16], [0; 4]);
         // Only a part of it is seen in the frame around it.
-        Under { area: all, clip: [3, 0, 9, 1], picture: None }.lay(&mut part, 4);
+        Under { area: all, clip: [3, 0, 9, 1], lead: Lead::Straight, picture: None }.lay(&mut part, 4);
         assert_eq!((&part[12..16], &part[16..20]), (&[0xe0, 0xe0, 0xe0, 255][..], &[0; 4][..]));
     }
 
@@ -379,7 +488,7 @@ mod tests {
         // Half covered by the page with black, and half red itself.
         let mut part = vec![0, 0, 0, 128];
         let area = [0, 0, 1, 1];
-        Under { area, clip: area, picture: Some((1, 1, &[128, 0, 0, 128])) }.lay(&mut part, 1);
+        Under { area, clip: area, lead: Lead::Straight, picture: Some((1, 1, &[128, 0, 0, 128])) }.lay(&mut part, 1);
         assert_eq!(part, [64, 0, 0, 192]);
         ground(&mut part, [0, 0, 255]);
         assert_eq!(part, [64, 0, 63, 255]);
@@ -391,5 +500,31 @@ mod tests {
     fn a_frame_that_is_too_large_has_no_picture() {
         assert_eq!(size(Window { width: 300.0, height: 150.0, scale: 2.0 }), Some((600, 300)));
         assert_eq!(size(Window { width: 32_768.0, height: 32_768.0, scale: 8.0 }), None);
+    }
+
+    #[test]
+    fn a_turned_frame_is_below_its_hole() {
+        // Two by one pixels, red and green, a quarter to the right: one below the other.
+        let mut part = vec![0; 3 * 3 * 4];
+        let picture = [[255, 0, 0, 255], [0, 255, 0, 255]].concat();
+        let lead = Lead::of(Turn::new([0.0, 1.0, -1.0, 0.0]), [2.0, 0.0], [2.0, 1.0]);
+        // The page covers all but the hole.
+        for (i, p) in part.chunks_mut(4).enumerate() {
+            p[3] = if i % 3 == 1 && i < 6 { 0 } else { 255 };
+        }
+        Under { area: [0; 4], clip: [1, 0, 1, 2], lead, picture: Some((2, 1, &picture)) }.lay(&mut part, 3);
+        assert_eq!((&part[4..8], &part[16..20]), (&picture[..4], &picture[4..]));
+        assert_eq!((&part[..4], &part[28..32]), (&[0, 0, 0, 255][..], &[0, 0, 0, 255][..]));
+        // Twice as large, from a picture that is as large as that already.
+        let lead = Lead::of(Turn::new([2.0, 0.0, 0.0, 2.0]), [0.0, 0.0], [1.0, 1.0]);
+        let mut part = vec![0; 2 * 2 * 4];
+        let picture: Vec<u8> = (0..4).flat_map(|i| [i * 50, 0, 0, 255]).collect();
+        Under { area: [0; 4], clip: [0, 0, 2, 2], lead, picture: Some((2, 2, &picture)) }.lay(&mut part, 2);
+        assert_eq!(part, picture);
+        // On its edge, and without a picture yet.
+        assert_eq!(Lead::of(Turn::new([0.0, 0.0, 0.0, 1.0]), [0.0; 2], [1.0; 2]), Lead::Nowhere);
+        let mut part = vec![0; 2 * 2 * 4];
+        Under { area: [0; 4], clip: [i64::MIN, i64::MIN, i64::MAX, i64::MAX], lead, picture: Some((0, 0, &[])) }.lay(&mut part, 2);
+        assert_eq!(part, [0; 16]);
     }
 }
