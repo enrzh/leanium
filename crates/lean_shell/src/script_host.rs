@@ -48,7 +48,7 @@ use crate::past::Past;
 use crate::pictures::{self, Asks, Pictures};
 use crate::pool::{fetch_one, Wake};
 use crate::scripts::{Patience, SocketOrder};
-use crate::security::{Destination, PageSecurity, ScriptContext};
+use crate::security::{document_of, Destination, PageSecurity, ScriptContext};
 use crate::shadow::{Scoped, Sheets};
 
 /// A page is not finished while it waits for the answer to a request, but no
@@ -293,9 +293,9 @@ pub(crate) struct Services {
 }
 
 /// Whose storage a document sees. Those with an origin of their own have none.
-fn whose(profile: &Option<Profile>, security: &PageSecurity) -> Option<Whose> {
+pub(crate) fn whose(profile: &Option<Profile>, security: &PageSecurity) -> Option<Whose> {
     let origin = security.origin();
-    (!origin.is_opaque()).then(|| Whose { profile: profile.clone(), origin: origin.to_string(), site: security.cache_site() })
+    (!origin.is_opaque()).then(|| Whose { document: document_of(security), profile: profile.clone(), origin: origin.to_string(), site: security.cache_site() })
 }
 
 /// What script has changed in a `<picture>`.
@@ -1793,6 +1793,9 @@ impl JsHost for ShellHost {
     fn databases(&mut self) -> Option<Arc<Databases>> {
         let services = self.services.borrow();
         let security = &services.page.security;
+        if crate::far::line().is_some() {
+            return Some(crate::far::databases::elsewhere(document_of(security)));
+        }
         let profile = services.profile.as_ref().filter(|_| !security.origin().is_opaque())?;
         Some(crate::databases::of(profile, &security.origin().to_string(), &security.cache_site()))
     }

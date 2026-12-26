@@ -1,5 +1,6 @@
 //! What `prelude_idb.js` needs from [`databases`](crate::databases), and the
-//! keys of IndexedDB as bytes.
+//! keys of IndexedDB as bytes. What it asks goes to a [`Desk`], here or in another
+//! process.
 //!
 //! A key travels between the prelude and this module as a string of bytes
 //! (one-byte characters) whose order is that of the keys:
@@ -14,11 +15,12 @@
 //! No key is the beginning of another one, so two of them can follow each
 //! other, as in the entries of an index.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use crate::bindings::{add_native, list_length, throw_dom, throw_type_error, Args, Ret, Scope, Natives};
-use crate::databases::{Databases, Detached, Entry, Fail, Handle, Progress, Room, Source, Transaction, ENTRY};
+use crate::databases::{Databases, Entry, ENTRY};
+use crate::desk::{DatabaseAnswer, DatabaseAsk, DatabaseEnd, DatabaseEvent, DatabaseFail, DatabaseSaid, Desk, COUNT};
 use crate::ffi;
 use crate::messages;
 use crate::state::Shared;
@@ -29,74 +31,89 @@ const MAX_KEY: usize = 1 << 20;
 /// Arrays within arrays.
 const MAX_DEPTH: usize = 256;
 
+/// Who answers.
+enum End {
+    Here(Desk),
+    /// `None` if nobody is there any more.
+    Far(Option<Box<dyn DatabaseEnd>>),
+}
+
 /// What script of one document has to do with databases.
 #[derive(Default)]
 pub(crate) struct Idb {
-    requests: Vec<(u32, Handle)>,
-    connections: HashMap<u32, Handle>,
-    transactions: HashMap<u32, Transaction>,
-    /// Connections that are taken out while the page is frozen.
-    detached: HashMap<u32, Detached>,
-    /// Those that could not come back, until script is told.
-    lost: Vec<u32>,
+    /// Once there was a question.
+    end: Option<End>,
+    /// Transactions that wait or run.
+    running: HashSet<u32>,
 }
 
 impl Idb {
-    /// Takes the connections out that do nothing, as script cannot answer a
-    /// `versionchange` event for now and would keep others waiting.
-    pub fn detach(&mut self) {
-        let detached = &mut self.detached;
-        self.connections.retain(|&id, database| {
-            let gone = database.detach(id);
-            let stays = gone.is_none();
-            detached.extend(gone.map(|gone| (id, gone)));
-            stays
+    /// Those are used from now on, if there are none yet.
+    fn begin(&mut self, all: Arc<Databases>, shared: &Shared) {
+        self.end.get_or_insert_with(|| match all.line() {
+            None => End::Here(Desk::new(all.clone(), shared.limits)),
+            Some(line) => {
+                let mail = Arc::downgrade(&shared.mail);
+                End::Far(line.begin(Arc::new(move || {
+                    if let Some(mail) = mail.upgrade() {
+                        mail.push(messages::Mail::Database);
+                    }
+                })))
+            }
         });
     }
 
-    /// Puts them back. Script gets the event `close` for each that is lost, as
-    /// the database was changed or deleted meanwhile.
-    pub fn attach(&mut self, mail: &Arc<messages::Mailbox>) {
-        for (id, gone) in std::mem::take(&mut self.detached) {
-            match gone.attach(id, mail) {
-                Some(database) => {
-                    self.connections.insert(id, database);
-                }
-                None => self.lost.push(id),
-            }
+    fn ask(&mut self, mail: &Arc<messages::Mailbox>, ask: DatabaseAsk) -> DatabaseAnswer {
+        let over = match &ask {
+            DatabaseAsk::Commit { transaction, .. } | DatabaseAsk::Abort(transaction) => Some(*transaction),
+            _ => None,
+        };
+        let begins = matches!(ask, DatabaseAsk::Begin { .. });
+        let answer = match &mut self.end {
+            Some(End::Here(desk)) => desk.ask(mail, ask),
+            Some(End::Far(Some(end))) => end.ask(ask),
+            // Nothing is open.
+            None | Some(End::Far(None)) => match ask {
+                DatabaseAsk::Poll => Ok(DatabaseSaid::Events(Vec::new())),
+                DatabaseAsk::Acknowledge(_) | DatabaseAsk::Close(_) | DatabaseAsk::Abort(_) => Ok(DatabaseSaid::Nothing),
+                DatabaseAsk::Begin { .. } => Err(DatabaseFail::Closed),
+                DatabaseAsk::Open { .. } | DatabaseAsk::Names => Err(DatabaseFail::Failed("the databases are gone".to_owned())),
+                _ => Err(DatabaseFail::Gone),
+            },
+        };
+        if let Some(id) = over {
+            self.running.remove(&id);
         }
-        if !self.lost.is_empty() {
-            mail.push(messages::Mail::Database);
+        match &answer {
+            Ok(DatabaseSaid::Number(id)) if begins => {
+                self.running.insert(*id);
+            }
+            Ok(DatabaseSaid::Events(events)) => self.running.extend(events.iter().filter_map(|e| match e {
+                DatabaseEvent::Opened { upgrade, .. } => upgrade.map(|(_, id)| id),
+                _ => None,
+            })),
+            _ => {}
+        }
+        answer
+    }
+
+    /// The page is frozen and gives up the connections that do nothing, or it goes on.
+    pub fn rest(&mut self, frozen: bool, mail: &Arc<messages::Mailbox>) {
+        if self.end.is_some() {
+            // Nothing can be said against that.
+            let _ = self.ask(mail, if frozen { DatabaseAsk::Detach } else { DatabaseAsk::Attach });
         }
     }
 
     /// Ends everything, as the document goes away.
     pub fn clear(&mut self) {
-        // Aborted before anyone hears that the connection is gone.
-        self.transactions.clear();
-        self.detached.clear();
-        self.lost.clear();
-        for (id, database) in self.connections.drain() {
-            database.close(id);
-        }
-        for (id, database) in self.requests.drain(..) {
-            database.withdraw(id);
-        }
+        self.end = None;
+        self.running.clear();
     }
 
     /// Transactions that wait or run.
     pub fn transactions(&self) -> usize {
-        self.transactions.len()
-    }
-
-    fn len(&self) -> usize {
-        self.requests.len() + self.transactions.len()
-    }
-}
-
-impl Drop for Idb {
-    fn drop(&mut self) {
-        self.clear();
+        self.running.len()
     }
 }
 
@@ -117,29 +134,24 @@ impl Shared {
     pub(crate) fn share_databases(&self) {
         let _ = self.databases();
     }
-
-    fn room(&self, all: &Databases) -> Room {
-        Room {
-            total: if all.is_in_memory() {
-                self.limits.databases_in_memory as u64
-            } else {
-                self.limits.databases as u64
-            },
-            changes: self.limits.transaction,
-        }
-    }
 }
 
-fn throw(scope: &mut v8::PinScope, fail: Fail) {
+fn throw(scope: &mut v8::PinScope, fail: DatabaseFail) {
     match fail {
-        Fail::Constraint(why) => throw_dom(scope, "ConstraintError", why),
-        Fail::Full => throw_dom(
+        DatabaseFail::Constraint(why) => throw_dom(scope, "ConstraintError", &why),
+        DatabaseFail::Full => throw_dom(
             scope,
             "QuotaExceededError",
             "the databases of this origin are too large",
         ),
-        Fail::Failed(why) => throw_dom(scope, "UnknownError", &why),
-        Fail::Gone => throw_dom(scope, "TransactionInactiveError", "the transaction is over"),
+        DatabaseFail::Failed(why) => throw_dom(scope, "UnknownError", &why),
+        DatabaseFail::Gone => throw_dom(scope, "TransactionInactiveError", "the transaction is over"),
+        DatabaseFail::Closed => throw_dom(scope, "InvalidStateError", "the connection is closed"),
+        DatabaseFail::TooMany => throw_dom(
+            scope,
+            "QuotaExceededError",
+            "too many requests or transactions are waiting",
+        ),
     }
 }
 
@@ -255,7 +267,7 @@ fn encode<'s>(
 /// The length of the key at the beginning, 0 if there is none. Script can change
 /// what the prelude holds a key in, so any bytes may come here: arrays are not
 /// deeper than `encode` makes them, and `decode` relies on that.
-fn key_length(bytes: &[u8]) -> usize {
+pub(crate) fn key_length(bytes: &[u8]) -> usize {
     let mut depth = 0;
     let mut at = 0;
     loop {
@@ -412,7 +424,7 @@ fn key<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, mut rv: Ret) {
                 Ok(()) if all.contains(&out) => {}
                 Ok(()) => {
                     let Some(left) = room.checked_sub(out.len() + ENTRY) else {
-                        return throw(scope, Fail::Full);
+                        return throw(scope, DatabaseFail::Full);
                     };
                     room = left;
                     all.insert(out.clone());
@@ -442,39 +454,51 @@ fn value(scope: Scope, args: Args, mut rv: Ret) {
 
 // ----- databases -----
 
-/// The databases, or `None` after throwing.
-fn databases(scope: &mut v8::PinScope) -> Option<Arc<Databases>> {
-    let found = ffi::shared(scope).databases();
-    if found.is_none() {
-        throw_dom(
-            scope,
-            "SecurityError",
-            "a document with an opaque origin has no databases",
-        );
+/// Whether there are databases to ask. If not, it has thrown.
+fn has_databases(scope: &mut v8::PinScope) -> bool {
+    let shared = ffi::shared(scope);
+    match shared.databases() {
+        Some(all) => {
+            shared.idb.borrow_mut().begin(all, shared);
+            true
+        }
+        None => {
+            throw_dom(
+                scope,
+                "SecurityError",
+                "a document with an opaque origin has no databases",
+            );
+            false
+        }
     }
-    found
+}
+
+/// The answer to a question, or `None` after throwing what goes wrong.
+fn ask(scope: &mut v8::PinScope, ask: DatabaseAsk) -> Option<DatabaseSaid> {
+    let shared = ffi::shared(scope);
+    let answer = shared.idb.borrow_mut().ask(&shared.mail, ask);
+    match answer {
+        Ok(said) => Some(said),
+        Err(fail) => {
+            throw(scope, fail);
+            None
+        }
+    }
 }
 
 /// `idbOpen(version, name)`: asks for a connection; without a version, for the
 /// current one. With -1, asks to delete the database. Returns a number.
 fn open(scope: Scope, args: Args, mut rv: Ret) {
-    let Some(all) = databases(scope) else { return };
+    if !has_databases(scope) {
+        return;
+    }
     let Some(name) = to_text(scope, args.get(1)) else {
         return;
     };
     let version = args.get(0).number_value(scope).unwrap_or(0.0);
     let version = (version >= 0.0).then_some(version as u64);
-    let shared = ffi::shared(scope);
-    if shared.idb.borrow().len() >= shared.limits.timers {
-        return throw_dom(scope, "QuotaExceededError", "too many requests are waiting");
-    }
-    match all.database(&name) {
-        Ok(database) => {
-            let id = database.request(version, &shared.mail);
-            shared.idb.borrow_mut().requests.push((id, database));
-            rv.set_uint32(id);
-        }
-        Err(fail) => throw(scope, fail),
+    if let Some(DatabaseSaid::Number(id)) = ask(scope, DatabaseAsk::Open { name, version }) {
+        rv.set_uint32(id);
     }
 }
 
@@ -490,106 +514,33 @@ fn open(scope: Scope, args: Args, mut rv: Ret) {
 /// - 5, transaction: may start
 /// - 6, connection: lost
 fn poll(scope: Scope, _args: Args, mut rv: Ret) {
-    let shared = ffi::shared(scope);
-    let mut events: Vec<v8::Local<v8::Value>> = Vec::new();
-    let requests: Vec<_> = shared.idb.borrow().requests.clone();
-    for (id, database) in requests {
-        let progress = database.go_on(id);
-        let done = !matches!(progress, Progress::Wait | Progress::Blocked(_));
-        let id_value = v8::Integer::new_from_unsigned(scope, id).into();
-        let list: Vec<v8::Local<v8::Value>> = match progress {
-            Progress::Wait => continue,
-            Progress::Blocked(version) => vec![
-                v8::Integer::new(scope, 0).into(),
-                id_value,
-                v8::Number::new(scope, version as f64).into(),
-            ],
-            Progress::TooLow(version) => {
-                let why = format!("the database has version {version} already");
-                vec![
-                    v8::Integer::new(scope, 1).into(),
-                    id_value,
-                    js_str(scope, "VersionError").into(),
-                    js_str(scope, &why).into(),
-                ]
+    let Some(DatabaseSaid::Events(events)) = ask(scope, DatabaseAsk::Poll) else { return };
+    let mut all: Vec<v8::Local<v8::Value>> = Vec::with_capacity(events.len());
+    for event in events {
+        let kind = |n: i32| v8::Integer::new(scope, n).into();
+        let id = |id: u32| v8::Integer::new_from_unsigned(scope, id).into();
+        let number = |n: u64| v8::Number::new(scope, n as f64).into();
+        let list: Vec<v8::Local<v8::Value>> = match event {
+            DatabaseEvent::Blocked { request, version } => vec![kind(0), id(request), number(version)],
+            DatabaseEvent::Failed { request, name, why } => {
+                vec![kind(1), id(request), js_str(scope, &name).into(), js_str(scope, &why).into()]
             }
-            Progress::Failed(fail) => {
-                let (name, why) = match fail {
-                    Fail::Full => ("QuotaExceededError", "there is no space left".to_owned()),
-                    Fail::Failed(why) => ("UnknownError", why),
-                    _ => ("UnknownError", "the database cannot be opened".to_owned()),
-                };
-                vec![
-                    v8::Integer::new(scope, 1).into(),
-                    id_value,
-                    js_str(scope, name).into(),
-                    js_str(scope, &why).into(),
-                ]
-            }
-            Progress::Deleted(version) => vec![
-                v8::Integer::new(scope, 2).into(),
-                id_value,
-                v8::Number::new(scope, version as f64).into(),
-            ],
-            Progress::Open(opened) => {
-                let idb = &mut *shared.idb.borrow_mut();
-                idb.connections.insert(opened.connection, database.clone());
-                let mut list = vec![
-                    v8::Integer::new(scope, 3).into(),
-                    id_value,
-                    v8::Integer::new_from_unsigned(scope, opened.connection).into(),
-                    v8::Number::new(scope, opened.version as f64).into(),
-                    js_str(scope, &opened.description).into(),
-                ];
-                if let Some((old, transaction)) = opened.upgrade {
-                    list.push(v8::Number::new(scope, old as f64).into());
-                    list.push(v8::Integer::new_from_unsigned(scope, transaction.id()).into());
-                    idb.transactions.insert(transaction.id(), *transaction);
+            DatabaseEvent::Deleted { request, version } => vec![kind(2), id(request), number(version)],
+            DatabaseEvent::Opened { request, connection, version, description, upgrade } => {
+                let description = js_str(scope, &description).into();
+                let mut list = vec![kind(3), id(request), id(connection), number(version), description];
+                if let Some((old, transaction)) = upgrade {
+                    list.extend([number(old), id(transaction)]);
                 }
                 list
             }
+            DatabaseEvent::Change { connection, old, new } => vec![kind(4), id(connection), number(old), number(new)],
+            DatabaseEvent::Start(transaction) => vec![kind(5), id(transaction)],
+            DatabaseEvent::Lost(connection) => vec![kind(6), id(connection)],
         };
-        if done {
-            shared.idb.borrow_mut().requests.retain(|(r, _)| *r != id);
-        }
-        events.push(v8::Array::new_with_elements(scope, &list).into());
+        all.push(v8::Array::new_with_elements(scope, &list).into());
     }
-    let idb = &mut *shared.idb.borrow_mut();
-    for id in idb.lost.drain(..) {
-        let list = [
-            v8::Integer::new(scope, 6).into(),
-            v8::Integer::new_from_unsigned(scope, id).into(),
-        ];
-        events.push(v8::Array::new_with_elements(scope, &list).into());
-    }
-    let mut connections: Vec<_> = idb.connections.iter().collect();
-    connections.sort_unstable_by_key(|(id, _)| **id);
-    for (&id, database) in connections {
-        if let Some((old, new)) = database.take_notice(id) {
-            let list = [
-                v8::Integer::new(scope, 4).into(),
-                v8::Integer::new_from_unsigned(scope, id).into(),
-                v8::Number::new(scope, old as f64).into(),
-                v8::Number::new(scope, new as f64).into(),
-            ];
-            events.push(v8::Array::new_with_elements(scope, &list).into());
-        }
-    }
-    let mut waiting: Vec<_> = idb
-        .transactions
-        .values_mut()
-        .filter(|t| t.may_go())
-        .collect();
-    waiting.sort_unstable_by_key(|t| t.id());
-    for t in waiting {
-        t.started = true;
-        let list = [
-            v8::Integer::new(scope, 5).into(),
-            v8::Integer::new_from_unsigned(scope, t.id()).into(),
-        ];
-        events.push(v8::Array::new_with_elements(scope, &list).into());
-    }
-    rv.set(v8::Array::new_with_elements(scope, &events).into());
+    rv.set(v8::Array::new_with_elements(scope, &all).into());
 }
 
 fn id(scope: &v8::PinScope, args: &Args) -> u32 {
@@ -599,34 +550,21 @@ fn id(scope: &v8::PinScope, args: &Args) -> u32 {
 /// `idbAcknowledge(connection)`: the event `versionchange` has fired.
 fn acknowledge(scope: Scope, args: Args, _rv: Ret) {
     let id = id(scope, &args);
-    let database = ffi::shared(scope)
-        .idb
-        .borrow()
-        .connections
-        .get(&id)
-        .cloned();
-    if let Some(database) = database {
-        database.acknowledge(id);
-    }
+    ask(scope, DatabaseAsk::Acknowledge(id));
 }
 
 /// `idbClose(connection)`. What runs on it goes on to its end.
 fn close(scope: Scope, args: Args, _rv: Ret) {
     let id = id(scope, &args);
-    let idb = &mut *ffi::shared(scope).idb.borrow_mut();
-    idb.detached.remove(&id);
-    if let Some(database) = idb.connections.remove(&id) {
-        database.close(id);
-    }
+    ask(scope, DatabaseAsk::Close(id));
 }
 
 /// `idbNames(0)`: names and versions of all databases, one after the other.
 fn names(scope: Scope, _args: Args, mut rv: Ret) {
-    let Some(all) = databases(scope) else { return };
-    let list = match all.list() {
-        Ok(list) => list,
-        Err(fail) => return throw(scope, fail),
-    };
+    if !has_databases(scope) {
+        return;
+    }
+    let Some(DatabaseSaid::Names(list)) = ask(scope, DatabaseAsk::Names) else { return };
     let mut out = Vec::new();
     for (name, version) in list {
         out.push(js_str(scope, &name).into());
@@ -638,10 +576,15 @@ fn names(scope: Scope, _args: Args, mut rv: Ret) {
 /// `idbUsage(0)`: bytes used, and how many there may be.
 fn usage(scope: Scope, _args: Args, mut rv: Ret) {
     let shared = ffi::shared(scope);
-    let (used, total) = match shared.databases() {
-        Some(all) => (all.usage(), shared.room(&all).total),
-        None => (0, 0),
-    };
+    let mut found = (0, 0);
+    if let Some(all) = shared.databases() {
+        let idb = &mut *shared.idb.borrow_mut();
+        idb.begin(all, shared);
+        if let Ok(DatabaseSaid::Usage(used, total)) = idb.ask(&shared.mail, DatabaseAsk::Usage) {
+            found = (used, total);
+        }
+    }
+    let (used, total) = found;
     let out = [used, total].map(|n| v8::Number::new(scope, n as f64).into());
     rv.set(v8::Array::new_with_elements(scope, &out).into());
 }
@@ -660,54 +603,11 @@ fn numbers(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Vec<u32> {
 /// `idbBegin(connection, stores, writes)`: returns the number of a transaction
 /// that waits for its turn.
 fn begin(scope: Scope, args: Args, mut rv: Ret) {
-    let id = id(scope, &args);
+    let connection = id(scope, &args);
     let stores = numbers(scope, args.get(1));
-    let shared = ffi::shared(scope);
-    let idb = &mut *shared.idb.borrow_mut();
-    if idb.len() >= shared.limits.timers {
-        return throw_dom(
-            scope,
-            "QuotaExceededError",
-            "too many transactions are waiting",
-        );
-    }
-    if idb.detached.contains_key(&id) {
-        // The host runs script of a frozen page.
-        idb.attach(&shared.mail);
-    }
-    if let Some(database) = idb.connections.get(&id) {
-        let t = database.begin(id, stores, args.get(2).is_true(), &shared.mail);
-        rv.set_uint32(t.id());
-        idb.transactions.insert(t.id(), t);
-    } else {
-        throw_dom(scope, "InvalidStateError", "the connection is closed");
-    }
-}
-
-/// Runs `f` with a transaction, and throws what goes wrong.
-fn with<R>(
-    scope: &mut v8::PinScope,
-    args: &Args,
-    f: impl FnOnce(&mut Transaction, Room) -> Result<R, Fail>,
-) -> Option<R> {
-    let id = id(scope, args);
-    let shared = ffi::shared(scope);
-    let result = {
-        let idb = &mut *shared.idb.borrow_mut();
-        match idb.transactions.get_mut(&id) {
-            Some(t) => {
-                let room = shared.room(t.databases());
-                f(t, room)
-            }
-            None => Err(Fail::Gone),
-        }
-    };
-    match result {
-        Ok(r) => Some(r),
-        Err(fail) => {
-            throw(scope, fail);
-            None
-        }
+    let writes = args.get(2).is_true();
+    if let Some(DatabaseSaid::Number(id)) = ask(scope, DatabaseAsk::Begin { connection, stores, writes }) {
+        rv.set_uint32(id);
     }
 }
 
@@ -726,7 +626,7 @@ fn entries(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Option<Vec<
         };
         let key = bytes_from_js(scope, key);
         let Some(left) = room.checked_sub(key.len() + ENTRY) else {
-            throw(scope, Fail::Full);
+            throw(scope, DatabaseFail::Full);
             return None;
         };
         room = left;
@@ -775,91 +675,73 @@ fn unpack(scope: Scope, args: Args, mut rv: Ret) {
 
 /// `idbPut(transaction, store, key, bytes, entries, add)`
 fn put(scope: Scope, args: Args, _rv: Ret) {
+    let transaction = id(scope, &args);
     let store = args.get(1).uint32_value(scope).unwrap_or(0);
     let key = bytes_from_js(scope, args.get(2));
-    let data = taken(scope, args.get(3));
+    let value = taken(scope, args.get(3));
     let Some(entries) = entries(scope, args.get(4)) else {
         return;
     };
     let add = args.get(5).is_true();
-    with(scope, &args, |t, room| {
-        t.put(store, &key, data, &entries, add, room)
-    });
+    ask(scope, DatabaseAsk::Put { transaction, store, key, value, entries, add });
 }
 
 /// `idbIndex(transaction, store, key, entries)`: adds a record to an index that
 /// is new.
 fn index(scope: Scope, args: Args, _rv: Ret) {
+    let transaction = id(scope, &args);
     let store = args.get(1).uint32_value(scope).unwrap_or(0);
     let key = bytes_from_js(scope, args.get(2));
     let Some(entries) = entries(scope, args.get(3)) else {
         return;
     };
-    with(scope, &args, |t, room| {
-        t.add_entries(store, &key, &entries, room)
-    });
+    ask(scope, DatabaseAsk::Index { transaction, store, key, entries });
 }
 
 /// `idbDelete(transaction, store, start, end)`
 fn delete(scope: Scope, args: Args, _rv: Ret) {
+    let transaction = id(scope, &args);
     let store = args.get(1).uint32_value(scope).unwrap_or(0);
     let start = bytes_from_js(scope, args.get(2));
     let end = bytes_from_js(scope, args.get(3));
-    with(scope, &args, |t, room| {
-        t.delete(store, (&start, &end), room)
-    });
+    ask(scope, DatabaseAsk::Delete { transaction, store, start, end });
 }
 
 /// `idbClear(transaction, store, indexes, forever)`
 fn clear(scope: Scope, args: Args, _rv: Ret) {
+    let transaction = id(scope, &args);
     let store = args.get(1).uint32_value(scope).unwrap_or(0);
     let indexes = numbers(scope, args.get(2));
     let forever = args.get(3).is_true();
-    with(scope, &args, |t, _| {
-        if forever {
-            t.drop_store(store, &indexes)
-        } else {
-            t.clear(store, &indexes)
-        }
-    });
+    ask(scope, DatabaseAsk::Clear { transaction, store, indexes, forever });
 }
 
 /// `idbDropIndex(transaction, index)`
 fn drop_index(scope: Scope, args: Args, _rv: Ret) {
+    let transaction = id(scope, &args);
     let index = args.get(1).uint32_value(scope).unwrap_or(0);
-    with(scope, &args, |t, _| t.drop_index(index));
+    ask(scope, DatabaseAsk::DropIndex { transaction, index });
 }
 
 /// `idbGenerator(transaction, store, next)`: reads or sets the next number.
 fn generator(scope: Scope, args: Args, mut rv: Ret) {
+    let transaction = id(scope, &args);
     let store = args.get(1).uint32_value(scope).unwrap_or(0);
     let next = args.get(2);
     let next = next.is_number().then(|| next.number_value(scope)).flatten();
-    if let Some(n) = with(scope, &args, |t, room| t.generator(store, next, room)) {
+    if let Some(DatabaseSaid::Amount(n)) = ask(scope, DatabaseAsk::Generator { transaction, store, next }) {
         rv.set_double(n);
     }
 }
 
 /// `idbDescribe(transaction, description)`: what the next connection gets.
 fn describe(scope: Scope, args: Args, _rv: Ret) {
+    let transaction = id(scope, &args);
     let Some(text) = to_text(scope, args.get(1)) else {
         return;
     };
-    with(scope, &args, |t, _| {
-        if let Some((_, description)) = &mut t.meta {
-            *description = text;
-        }
-        Ok(())
-    });
+    ask(scope, DatabaseAsk::Describe { transaction, text });
 }
-
-const REVERSE: u32 = 1;
-const UNIQUE: u32 = 2;
-const VALUES: u32 = 4;
-const COUNT: u32 = 8;
-const PART: u32 = 16;
-/// Bytes after which a scan with `PART` stops.
-const PART_BYTES: usize = 1 << 20;
 
 /// `idbScan(transaction, store, index, start, end, flags, limit)`: goes through
 /// the records of a store or, unless `index` is 0, the entries of an index, from
@@ -868,92 +750,18 @@ const PART_BYTES: usize = 1 << 20;
 /// there may be more even if there are fewer than `limit`, but not if there are
 /// none.
 fn scan(scope: Scope, args: Args, mut rv: Ret) {
+    let transaction = id(scope, &args);
     let store = args.get(1).uint32_value(scope).unwrap_or(0);
     let index = args.get(2).uint32_value(scope).unwrap_or(0);
     let start = bytes_from_js(scope, args.get(3));
     let end = bytes_from_js(scope, args.get(4));
     let flags = args.get(5).uint32_value(scope).unwrap_or(0);
-    let limit = args.get(6).uint32_value(scope).unwrap_or(0) as usize;
-    let max_string = ffi::shared(scope).limits.string.max(1 << 20);
-    let (reverse, unique) = (flags & REVERSE != 0, flags & UNIQUE != 0 && index != 0);
-    let (values, count) = (flags & VALUES != 0, flags & COUNT != 0);
-    let part = flags & PART != 0;
-    let source = if index == 0 {
-        Source::Store(store)
-    } else {
-        Source::Index(index)
+    let limit = args.get(6).uint32_value(scope).unwrap_or(0);
+    let rows = match ask(scope, DatabaseAsk::Scan { transaction, store, index, start, end, flags, limit }) {
+        Some(DatabaseSaid::Rows(rows)) => rows,
+        Some(DatabaseSaid::Amount(number)) if flags & COUNT != 0 => return rv.set_double(number),
+        _ => return,
     };
-    type Row = (Vec<u8>, Option<Vec<u8>>);
-    let found = with(scope, &args, |t, _| {
-        let mut rows: Vec<Row> = Vec::new();
-        let mut number = 0;
-        let mut bytes = 0;
-        if unique {
-            // One entry for each key: the first, in both directions.
-            let (mut start, mut end) = (start, end);
-            while rows.len() < limit {
-                let mut key: Option<Vec<u8>> = None;
-                t.scan(source, (&start, &end), reverse, false, true, &mut |k, _| {
-                    key = Some(k.to_vec());
-                    Ok(false)
-                })?;
-                let Some(mut entry) = key else { break };
-                let length = key_length(&entry);
-                let past = [&entry[..length], &[0xFF]].concat();
-                if reverse {
-                    let own = entry[..length].to_vec();
-                    t.scan(source, (&own, &past), false, false, true, &mut |k, _| {
-                        entry = k.to_vec();
-                        Ok(false)
-                    })?;
-                    end = own;
-                } else {
-                    start = past;
-                }
-                bytes += entry.len();
-                rows.push((entry, None));
-                if bytes > max_string {
-                    return Err(Fail::Full);
-                }
-            }
-        } else {
-            let own_values = values && index == 0;
-            let few = limit <= 2;
-            t.scan(
-                source,
-                (&start, &end),
-                reverse,
-                own_values,
-                few,
-                &mut |k, v| {
-                    number += 1;
-                    if !count {
-                        bytes += k.len() + v.as_ref().map_or(0, Vec::len);
-                        rows.push((k.to_vec(), v));
-                        // As many as the page can take, in any case.
-                        if bytes > max_string {
-                            return Err(Fail::Full);
-                        }
-                    }
-                    Ok(number < limit && !(part && bytes > PART_BYTES))
-                },
-            )?;
-        }
-        if values && index != 0 {
-            for (k, v) in &mut rows {
-                *v = t.get(store, &k[key_length(k)..])?;
-                bytes += v.as_ref().map_or(0, Vec::len);
-                if bytes > max_string {
-                    return Err(Fail::Full);
-                }
-            }
-        }
-        Ok((rows, number))
-    });
-    let Some((rows, number)) = found else { return };
-    if count {
-        return rv.set_double(number as f64);
-    }
     let mut out = Vec::with_capacity(rows.len() * 3);
     for (k, v) in rows {
         let (first, primary) = if index == 0 {
@@ -976,18 +784,15 @@ fn scan(scope: Scope, args: Args, mut rv: Ret) {
 
 /// `idbCommit(transaction, durable)`
 fn commit(scope: Scope, args: Args, _rv: Ret) {
+    let transaction = id(scope, &args);
     let durable = args.get(1).is_true();
-    with(scope, &args, |t, _| t.commit(durable));
-    let id = id(scope, &args);
-    let gone = ffi::shared(scope).idb.borrow_mut().transactions.remove(&id);
-    drop(gone);
+    ask(scope, DatabaseAsk::Commit { transaction, durable });
 }
 
 /// `idbAbort(transaction)`
 fn abort(scope: Scope, args: Args, _rv: Ret) {
-    let id = id(scope, &args);
-    let gone = ffi::shared(scope).idb.borrow_mut().transactions.remove(&id);
-    drop(gone);
+    let transaction = id(scope, &args);
+    ask(scope, DatabaseAsk::Abort(transaction));
 }
 
 /// `idbPoke(0)`: has the prelude called in a task of its own.

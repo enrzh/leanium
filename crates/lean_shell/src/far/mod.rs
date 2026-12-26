@@ -4,11 +4,14 @@
 //! process of the browser there is no [`line`], and everything is done on the
 //! spot.
 //!
-//! For the browser there is what answers: [`Decoders`] and [`Speakers`]; its
-//! sockets are in the window. A [`Share`] says how much a page may have of something.
+//! For the browser there is what answers: [`Decoders`], [`Speakers`] and, for cookies,
+//! storage and databases, [`Keeper`]; its sockets are in the window. A [`Share`] says how much a page may have of something.
 //!
 //! Documents and their files are asked for elsewhere, in `security::fetch`.
 
+pub(crate) mod databases;
+pub(crate) mod keep;
+mod keeper;
 mod share;
 pub(crate) mod socket;
 pub(crate) mod speaker;
@@ -20,6 +23,7 @@ use lean_ipc::act::Act;
 use lean_ipc::still::{Down, Up};
 
 pub use lean_decode::relay::Decoders;
+pub use keeper::Keeper;
 pub use share::{Share, Taken};
 pub use speakers::{Speakers, MAX_SPEAKERS};
 pub use crate::frames::host::{FarNews, FarPage, FarPicture};
@@ -61,12 +65,19 @@ pub(crate) fn line() -> Option<&'static Line> {
     LINE.get()
 }
 
+/// The browser is gone. Script that waits for something it keeps goes on without.
+pub fn close() {
+    keep::close();
+}
+
 /// Takes what the browser says, if it is for what is asked for here; else it is
 /// returned. Never waits, so that the thread which reads can call it.
 pub fn hear(about: u64, message: Down) -> Option<Down> {
     match lean_decode::far::hear(about, message)? {
         Down::Socket(news) => socket::hear(about, news),
         Down::Speaker(news) => speaker::hear(about, news),
+        Down::Kept(kept) => keep::hear(about, kept),
+        Down::Note(note) => keep::note(about, note),
         // Of a frame that another process shows. In that one, it is for the caller.
         Down::Far(word) => {
             let number = u32::try_from(about).ok();

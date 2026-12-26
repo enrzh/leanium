@@ -16,6 +16,9 @@ pub const MAX_SENT: usize = 1 << 20;
 pub const MAX_BODY_BACK: usize = 16 << 20;
 /// Longest piece of it.
 pub const MAX_PIECE: usize = 64 << 10;
+/// Bytes of a [`Want::stream`] that may be on their way. No more are sent before the page
+/// has [taken](Flow::Taken) some.
+pub const WINDOW: usize = 1 << 20;
 /// Longest reason for a refusal.
 pub const MAX_REASON: usize = 1024;
 /// Most headers.
@@ -57,10 +60,45 @@ pub struct Want {
     pub redirect: u8,
     pub timeout_ms: u32,
     pub max_bytes: u32,
+    /// The body is wanted while it arrives, however long that takes. Only for what script
+    /// reads; for anything else this is not heeded.
+    pub stream: bool,
     /// The document that wants it, see [`crate::frame_want`].
     pub document: u32,
     /// It is the document of a frame in that one.
     pub frame: Option<Framed>,
+}
+
+/// What a page process says of a [`Want::stream`] that is under way. In the lane of the
+/// `Want`, so that it does not come before that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flow {
+    /// So many bytes are used up; as many more may be sent.
+    Taken(u32),
+    /// No more is wanted.
+    Stop,
+}
+
+impl Flow {
+    pub(crate) const MAX: usize = 5;
+
+    pub(crate) fn write(self, to: &mut Writer) {
+        match self {
+            Flow::Taken(bytes) => {
+                to.u8(0);
+                to.u32(bytes);
+            }
+            Flow::Stop => to.u8(1),
+        }
+    }
+
+    pub(crate) fn read(from: &mut Reader<'_>) -> Result<Flow, Fault> {
+        match from.u8()? {
+            0 => from.u32().map(Flow::Taken),
+            1 => Ok(Flow::Stop),
+            _ => Err(Fault::Value("word about a stream")),
+        }
+    }
 }
 
 /// What a `<meta>` of the page has set. The browser does not read the page, so it
@@ -102,7 +140,7 @@ pub struct Got {
     pub redirected: bool,
     /// Headers that script may see of another origin.
     pub exposed: Vec<String>,
-    /// Bytes of the body that follow.
+    /// Bytes of the body that follow; 0 for a [`Want::stream`], where the end is said.
     pub length: u32,
     /// It is the document of a frame.
     pub shown: Option<Shown>,
@@ -150,6 +188,7 @@ impl Want {
         to.u8(self.redirect);
         to.u32(self.timeout_ms);
         to.u32(self.max_bytes);
+        to.bool(self.stream);
         to.u32(self.document);
         to.option(self.frame.as_ref(), |to, frame| frame.write(to));
     }
@@ -173,6 +212,7 @@ impl Want {
             redirect: from.u8()?,
             timeout_ms: from.u32()?,
             max_bytes: from.u32()?,
+            stream: from.bool()?,
             document: from.u32()?,
             frame: from.option(Framed::read)?,
         })

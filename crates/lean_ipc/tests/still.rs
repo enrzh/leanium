@@ -11,7 +11,8 @@ use lean_ipc::rest::{self, Hold, State};
 use lean_ipc::secret::{Secret, MAX_PASSWORD};
 use lean_ipc::socket::{SocketAct, SocketNews, MAX_PART};
 use lean_ipc::still::{Down, Laid, Open, Up, Window};
-use lean_ipc::want::{Got, Meta, Want};
+use lean_ipc::store::{self, Change, Cookies, Keep, Kept, Note, Query};
+use lean_ipc::want::{Flow, Got, Meta, Want};
 use lean_ipc::{frame, Frames, Message};
 
 fn there_and_back<M: Message + PartialEq + std::fmt::Debug + Clone>(message: M) {
@@ -46,6 +47,10 @@ fn messages_arrive_as_sent() {
     there_and_back(Up::Laid(Laid { content: (1600, 9000), background: 0xffffff, title: "t".into(), window, pads: vec![fixed(), sticky()] }));
     let headers = vec![("accept".to_owned(), "*/*".to_owned())];
     there_and_back(Up::Want(Want { url: "http://127.0.0.1/a".into(), headers: headers.clone(), body: vec![1], ..Want::default() }));
+    there_and_back(Up::Want(Want { url: "http://127.0.0.1/a".into(), stream: true, ..Want::default() }));
+    there_and_back(Up::Flow(Flow::Taken(u32::MAX)));
+    there_and_back(Up::Flow(Flow::Stop));
+    there_and_back(Down::Done);
     there_and_back(Up::Meta(0, Meta::Policy("img-src 'none'".into())));
     there_and_back(Up::Meta(7, Meta::Referrer("no-referrer".into())));
     there_and_back(Down::Got(Got { status: 200, headers, charset: Some("utf-8".into()), length: 1, ..Got::default() }));
@@ -452,4 +457,41 @@ fn what_a_page_keeps_has_a_limit() {
     most.pop();
     assert!(!most.is_empty());
     there_and_back(Up::Rest(rest::Reply::Parting { hold: None, fields: most }));
+}
+
+#[test]
+fn what_documents_keep() {
+    let url = || "http://127.0.0.1/".to_owned();
+    for keep in [
+        Keep::Cookie { document: 2, url: url() },
+        Keep::SetCookie { document: 2, url: url(), cookie: "a=1".into() },
+        Keep::Area { ear: 1 << 40, document: 2, engine: 3, area: 1, items: true },
+        Keep::Change { bytes: vec![1; store::MAX_PIECE], last: false },
+        Keep::Shut(1),
+        Keep::Sync,
+        Keep::Desk { desk: 4, document: 2 },
+        Keep::Leave(4),
+    ] {
+        there_and_back(Up::Keep(keep));
+    }
+    there_and_back(Up::Query(Query { desk: 4, bytes: vec![1; store::MAX_PIECE], last: true }));
+    there_and_back(Down::Kept(Kept::No));
+    there_and_back(Down::Kept(Kept::Part { bytes: vec![1; store::MAX_PIECE], last: true }));
+    there_and_back(Down::Kept(Kept::News { area: 0, lost: true, bytes: Vec::new(), last: true }));
+    there_and_back(Down::Note(Note::Stale(u64::MAX)));
+    there_and_back(Down::Note(Note::Poll));
+
+    let change = Change { ear: 9, area: 1, url: "\"x\"".into(), key: Some("\"k\"".into()), value: None };
+    assert_eq!(Change::unpack(&change.pack()), Ok(change.clone()));
+    assert!(Change::unpack(&Change { area: 2, ..change.clone() }.pack()).is_err());
+    let mut longer = change.pack();
+    longer.push(0);
+    assert!(Change::unpack(&longer).is_err());
+    let cookies = Cookies { number: 3, text: "a=1; b=2".into() };
+    assert_eq!(Cookies::unpack(&cookies.pack()), Ok(cookies));
+
+    assert!(is_refused(&Up::Keep(Keep::Area { ear: 1, document: 0, engine: 0, area: 2, items: false })));
+    assert!(is_refused(&Up::Keep(Keep::Change { bytes: vec![0; store::MAX_PIECE + 1], last: true })));
+    assert!(is_refused(&Up::Keep(Keep::SetCookie { document: 0, url: url(), cookie: "a".repeat(store::MAX_COOKIE + 1) })));
+    assert!(is_refused(&Up::Keep(Keep::Cookie { document: 0, url: "a".repeat(store::MAX_URL + 1) })));
 }

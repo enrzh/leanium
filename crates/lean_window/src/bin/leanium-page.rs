@@ -37,6 +37,7 @@ use lean_window::hand;
 use lean_window::pads::Pads;
 use lean_window::resting::Resting;
 use lean_window::scene::{row_area, Geometry};
+use lean_window::streams::Streams;
 use lean_window::tiles::TILE;
 
 /// How long the browser may not read.
@@ -82,9 +83,22 @@ fn read(mut from: Receiver, to: mpsc::Sender<Heard>, dialogs: Dialogs, requests:
             Sent::Control(_) => {}
             // The main thread waits for this one.
             Sent::Own(Down::Answer(r)) => dialogs.answer(r.number, Answer { accept: r.accept, text: r.text, stop: r.stop }),
-            Sent::Own(Down::Got(got)) => requests.got(envelope.about, got),
-            Sent::Own(Down::Piece(bytes)) => requests.piece(envelope.about, &bytes),
-            Sent::Own(Down::Refused(why)) => requests.end(envelope.about, Err(why)),
+            Sent::Own(Down::Got(got)) => {
+                if let Some(got) = requests.streams.got(envelope.about, got) {
+                    requests.got(envelope.about, got);
+                }
+            }
+            Sent::Own(Down::Piece(bytes)) => {
+                if let Some(bytes) = requests.streams.piece(envelope.about, bytes) {
+                    requests.piece(envelope.about, &bytes);
+                }
+            }
+            Sent::Own(Down::Refused(why)) => {
+                if let Some(why) = requests.streams.end(envelope.about, Err(why)) {
+                    requests.end(envelope.about, Err(why));
+                }
+            }
+            Sent::Own(Down::Done) => drop(requests.streams.end(envelope.about, Ok(()))),
             Sent::Own(Down::Bytes(bytes)) => reads.answer(envelope.about, bytes),
             Sent::Own(message) => {
                 let Some(message) = far::hear(envelope.about, message) else { continue };
@@ -96,6 +110,7 @@ fn read(mut from: Receiver, to: mpsc::Sender<Heard>, dialogs: Dialogs, requests:
     }
     dialogs.close();
     requests.close();
+    far::close();
     reads.close();
     // The bell of the page has a sender, too.
     let _ = to.send(Heard::End);
@@ -116,21 +131,27 @@ struct Requests {
     /// `None` once the browser is gone.
     open: Mutex<Option<HashMap<u64, Request>>>,
     last: AtomicU64,
+    /// Those whose answers are read while they arrive.
+    streams: Arc<Streams>,
 }
 
 impl Requests {
     fn new() -> Requests {
-        Requests { open: Mutex::new(Some(HashMap::new())), last: AtomicU64::new(0) }
+        Requests { open: Mutex::new(Some(HashMap::new())), last: AtomicU64::new(0), streams: Arc::default() }
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<HashMap<u64, Request>>> {
         self.open.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn next(&self) -> u64 {
+        self.last.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
     /// Asks the browser and waits for the answer. It makes sure that there is
     /// one in the end, or ends the connection.
     fn ask(&self, port: &Port, want: Want) -> Outcome {
-        let number = self.last.fetch_add(1, Ordering::Relaxed) + 1;
+        let number = self.next();
         let (done, answer) = mpsc::sync_channel(1);
         match self.lock().as_mut() {
             Some(open) => open.insert(number, Request { done, head: None, body: Vec::new() }),
@@ -177,6 +198,7 @@ impl Requests {
     /// Whoever waits, or would, gets an error.
     fn close(&self) {
         *self.lock() = None;
+        self.streams.close();
     }
 }
 
@@ -263,8 +285,13 @@ fn viewport(window: Window) -> Viewport {
 
 /// Has what the documents of the process need asked of the browser.
 fn connect(judge: &Judge, port: &Port, requests: Arc<Requests>) {
-    let asks = port.clone();
+    let (asks, same) = (port.clone(), requests.clone());
     judge.fetch_through(move |want| requests.ask(&asks, want));
+    let asks = port.clone();
+    judge.stream_through(move |want, cancel| {
+        let port = asks.clone();
+        same.streams.ask(same.next(), want, cancel, move |about, up| send(&port, about, up).is_ok())
+    });
     let tells = port.clone();
     judge.tell_policies(move |document, meta| {
         // If it cannot be said, the connection is over, and with it all requests.
@@ -461,7 +488,7 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
             }
             // About a frame that is gone.
             Some((_, Down::Far(_))) => {}
-            Some((_, Down::Socket(_) | Down::Decoder(_) | Down::Decoded(_) | Down::Speaker(_))) => {}
+            Some((_, Down::Socket(_) | Down::Decoder(_) | Down::Decoded(_) | Down::Speaker(_) | Down::Kept(_) | Down::Note(_) | Down::Done)) => {}
             None => {}
         }
         page.run(Instant::now());

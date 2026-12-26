@@ -26,6 +26,7 @@ mod served;
 
 pub(crate) use served::fetch_for_service;
 
+pub use broker::{Pieces, StreamPart};
 pub(crate) use broker::{ask_for_frame, document_of, installed as is_in_page_process};
 
 /// Lifetime of a preflight result without `Access-Control-Max-Age`, and the
@@ -396,7 +397,7 @@ fn run(
     let options: FetchOptions = options.unwrap_or_default();
     let request = &request;
     if broker::installed() && matches!(request.url.scheme(), "http" | "https") {
-        return broker::through(client, page, request, &options, id, (timeout, max_bytes), sink);
+        return broker::through(client, page, request, &options, id, (timeout, max_bytes), how, sink);
     }
     let cache_mode = match options.cache {
         FetchCache::Default => page.cache_mode(),

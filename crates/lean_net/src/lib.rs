@@ -314,7 +314,7 @@ pub use address::{AddressPolicy, AddressSpace};
 pub use client::{IdleTimeout, Priority, CacheMode, CacheOutcome, Client, ClientConfig, CookieJar, Fetched, NetProtocol, RedirectMode, Request, RequestCookies, Response, MAX_REDIRECTS};
 pub use conn::{NetStats, TestResolver};
 pub use ctl::{CancelHandle, EarlyHints};
-pub use cookies::{is_public_suffix, registrable_domain, CookieContext, CookieInfo, CookiePartition, MemoryCookieJar, SameSite};
+pub use cookies::{is_public_suffix, registrable_domain, CookieContext, CookieInfo, CookiePartition, CookieWatch, MemoryCookieJar, SameSite};
 pub use doh::DohConfig;
 pub use download::{Download, DownloadFailed, DownloadFile, DownloadProgress, Downloaded, ResumePoint};
 pub use error::NetError;

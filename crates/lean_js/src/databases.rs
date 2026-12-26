@@ -1,6 +1,6 @@
 //! What is behind IndexedDB: transactions over an ordered store of bytes that
-//! the host provides. Nothing here knows JavaScript; see `idb.rs` for the
-//! functions of the prelude and `prelude_idb.js` for the interfaces.
+//! the host provides. Nothing here knows JavaScript; see `desk.rs` for what one
+//! document does with them, `idb.rs` for the functions of the prelude and `prelude_idb.js` for the interfaces.
 //!
 //! All pages and workers of an origin share one [`Databases`]. A
 //! [`Database`] that someone has open knows all connections, waiting requests
@@ -32,6 +32,7 @@ use std::ops::Bound::{Excluded, Included};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use crate::desk::DatabaseLine;
 use crate::messages::{Mail, Mailbox};
 
 /// Values from this size on are kept in pieces.
@@ -244,6 +245,8 @@ pub struct Databases {
     /// Bytes in all of them; `None` until someone has to know.
     used: Mutex<Option<u64>>,
     in_memory: bool,
+    /// Another process has them, and all this is empty.
+    line: Option<Arc<dyn DatabaseLine>>,
 }
 
 impl std::fmt::Debug for Databases {
@@ -255,22 +258,36 @@ impl std::fmt::Debug for Databases {
 impl Databases {
     /// Those of a backend.
     pub fn new(backend: Box<dyn DatabaseBackend>) -> Arc<Databases> {
-        Databases::make(backend, false)
+        Databases::make(backend, false, None)
+    }
+
+    /// Databases that another process has. Nothing but this may be used for them here.
+    pub fn elsewhere(line: Arc<dyn DatabaseLine>) -> Arc<Databases> {
+        Databases::make(Box::new(Memory::default()), true, Some(line))
+    }
+
+    pub(crate) fn line(&self) -> Option<&dyn DatabaseLine> {
+        self.line.as_deref()
     }
 
     /// Databases that are gone with the last one who uses them, such as those
     /// of a private window. They get the lower
     /// [limit](crate::JsLimits::databases_in_memory).
     pub fn in_memory() -> Arc<Databases> {
-        Databases::make(Box::new(Memory::default()), true)
+        Databases::make(Box::new(Memory::default()), true, None)
     }
 
-    fn make(backend: Box<dyn DatabaseBackend>, in_memory: bool) -> Arc<Databases> {
+    fn make(
+        backend: Box<dyn DatabaseBackend>,
+        in_memory: bool,
+        line: Option<Arc<dyn DatabaseLine>>,
+    ) -> Arc<Databases> {
         Arc::new(Databases {
             backend: Mutex::new(backend),
             open: Mutex::default(),
             used: Mutex::new(None),
             in_memory,
+            line,
         })
     }
 
@@ -871,9 +888,13 @@ pub(crate) struct Room {
 }
 
 /// An entry that a record has in an index.
-pub(crate) struct Entry {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    /// The index.
     pub index: u32,
+    /// Its key there.
     pub key: Vec<u8>,
+    /// No other record may have that.
     pub unique: bool,
 }
 
@@ -985,8 +1006,9 @@ impl Transaction {
         self.id
     }
 
-    pub fn databases(&self) -> &Databases {
-        &self.database.all
+    /// Bytes of its changes, in memory.
+    pub fn held(&self) -> usize {
+        self.bytes + self.meta.as_ref().map_or(0, |(_, description)| description.len())
     }
 
     fn is_upgrade(&self) -> bool {

@@ -1,7 +1,8 @@
 //! What the browser does for a page in a process of its own that has no network,
 //! may start no other process and reaches no device, see `lean_shell::far`:
-//! WebSockets, decoders and loudspeakers. All of it is taken in by the thread
-//! that reads from the page process, and none of it makes that thread wait.
+//! WebSockets, decoders, loudspeakers, and what documents keep. All of it is taken in
+//! by the thread that reads from the page process, and none of it makes that thread wait,
+//! except for the process itself, if that does not read answers about storage.
 //!
 //! So are the policies that a document sets with `<meta>`: a socket that it opens
 //! after that is judged by them, as are the requests that are made after it.
@@ -10,9 +11,11 @@ use std::sync::Arc;
 
 use lean_ipc::still::{Down, Up};
 use lean_net::WsBudget;
-use lean_shell::far::{Decoders, Share, Speakers, Taken, MAX_SPEAKERS};
+use lean_shell::far::{Decoders, Keeper, Share, Speakers, Taken, MAX_SPEAKERS};
 use lean_shell::security::Documents;
+use lean_shell::TabStorage;
 
+use super::flows::Flows;
 use super::sockets::{Sockets, MAX_SOCKETS};
 
 /// What a page shares with its frames in other processes, so that it gets no more
@@ -25,23 +28,40 @@ pub(super) struct Common {
     budget: Arc<WsBudget>,
     /// Bytes of answers, and of documents, that no process has taken yet.
     answers: Share,
+    /// Answers that arrive bit by bit.
+    streams: Share,
+    /// The `sessionStorage` of the tab.
+    storage: TabStorage,
 }
 
+/// Most answers of a page that go on arriving after their heads. Those beyond that count as
+/// requests under way for as long as they last.
+const MAX_STREAMS: usize = 64;
 /// Most of those. All requests at once could have four times as much.
 const MAX_ANSWERS: usize = 256 << 20;
 
 impl Default for Common {
     fn default() -> Common {
         let (sockets, speakers) = (Share::new(MAX_SOCKETS), Share::new(MAX_SPEAKERS));
-        Common { sockets, speakers, budget: Arc::default(), answers: Share::new(MAX_ANSWERS) }
+        Common { sockets, speakers, budget: Arc::default(), answers: Share::new(MAX_ANSWERS), streams: Share::new(MAX_STREAMS), storage: TabStorage::default() }
     }
 }
 
 impl Common {
+    /// For a page in the tab with this `sessionStorage`.
+    pub fn of_tab(storage: TabStorage) -> Common {
+        Common { storage, ..Common::default() }
+    }
+
     /// Room for an answer of so many bytes until it is sent, `None` if too much waits
     /// already.
     pub fn carry(&self, bytes: usize) -> Option<Taken> {
         self.answers.take(bytes)
+    }
+
+    /// A place for an answer that goes on arriving.
+    pub fn flows(&self) -> Option<Taken> {
+        self.streams.take(1)
     }
 
     /// For the processes of its frames, all of them of other sites and all together: at
@@ -52,6 +72,8 @@ impl Common {
             speakers: self.speakers.for_frames(),
             budget: Arc::new(WsBudget::for_frames()),
             answers: self.answers.for_frames(),
+            streams: self.streams.for_frames(),
+            storage: self.storage.clone(),
         }
     }
 }
@@ -61,14 +83,17 @@ pub(super) struct Help {
     sockets: Sockets,
     decoders: Decoders,
     speakers: Speakers,
+    keeper: Keeper,
+    flows: Arc<Flows>,
 }
 
 impl Help {
-    /// For the page with these documents. `tell` sends to its process and waits for
+    /// For the page with these documents. `flows` hears of its streams. `tell` sends to its process and waits for
     /// room; it returns `false` if that is gone.
-    pub fn new(documents: Arc<Documents>, common: Common, tell: impl Fn(u64, Down) -> bool + Clone + Send + Sync + 'static) -> Help {
+    pub fn new(documents: Arc<Documents>, common: Common, flows: Arc<Flows>, tell: impl Fn(u64, Down) -> bool + Clone + Send + Sync + 'static) -> Help {
         let sockets = Sockets::new(documents.clone(), common.sockets, common.budget, tell.clone());
-        Help { documents, sockets, decoders: Decoders::new(tell.clone()), speakers: Speakers::new(common.speakers, tell) }
+        let keeper = Keeper::new(documents.clone(), common.storage, tell.clone());
+        Help { documents, sockets, decoders: Decoders::new(tell.clone()), speakers: Speakers::new(common.speakers, tell), keeper, flows }
     }
 
     /// Does what is for here; anything else is returned. After an error the page
@@ -80,9 +105,26 @@ impl Help {
             Up::Decoder(act) => self.decoders.act(about, act)?,
             Up::Decode(order) => self.decoders.order(about, order)?,
             Up::Speaker(act) => self.speakers.act(about, act)?,
+            Up::Keep(keep) => self.keeper.take(about, keep)?,
+            Up::Query(query) => self.keeper.query(about, query)?,
+            Up::Flow(word) => self.flows.hear(about, word),
+            Up::Want(want) => {
+                // Before anything that is said of it.
+                if want.stream {
+                    self.flows.begin(about);
+                }
+                return Ok(Some(Up::Want(want)));
+            }
             other => return Ok(Some(other)),
         }
         Ok(None)
+    }
+}
+
+impl Drop for Help {
+    /// The process is gone, and nobody wants its streams.
+    fn drop(&mut self) {
+        self.flows.close();
     }
 }
 

@@ -23,6 +23,7 @@
 //! - [`socket`]: its WebSockets.
 //! - [`frame_want`]: the documents of its frames.
 //! - [`rest`]: a page that nobody looks at stops, and what is kept of it.
+//! - [`store`]: cookies, storage and databases of its documents.
 //! - [`devices`]: its decoders and loudspeakers.
 //! - [`media`]: files and pictures for the decoders of the system.
 //! - [`helper`]: starts and ends the process.
@@ -53,6 +54,7 @@ pub mod scene;
 pub mod secret;
 pub mod socket;
 pub mod still;
+pub mod store;
 pub mod table;
 pub mod want;
 pub mod wire;
