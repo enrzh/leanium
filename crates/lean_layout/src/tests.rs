@@ -3501,6 +3501,14 @@ fn failed_pictures_are_their_text() {
             assert_eq!((r.width, r.height), size, "{html}");
         }
     }
+    // What does not fit into the height that a block is given is cut off, also after a change.
+    let (doc, styles) = styled(&format!("src=a width=40 height=30 style='display:block' {alt}"));
+    let mut p = Page { out: lay_out(&doc, &styles, false), doc };
+    let i = p.node("i");
+    p.out.update(&p.doc, &styles, &fonts(), &Missing(true), &[Change::Content(i)]);
+    let list = p.out.display_list(&fonts(), Rect::new(0.0, 0.0, 800.0, 600.0));
+    let cut = |c: &Command| matches!(c, Command::PushClipRect(r) if (r.width, r.height) == (40.0, 30.0));
+    assert!(list.commands().iter().any(cut), "{:?}", list.commands());
     // A block grows with its text. That it has failed is a change like others.
     let (doc, styles) = styled(&format!("src=a width=40 height=40 style='height:auto;display:block' {alt}"));
     let whole = Page { out: lay_out(&doc, &styles, true), doc };

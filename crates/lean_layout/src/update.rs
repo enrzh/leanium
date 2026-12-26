@@ -2976,6 +2976,9 @@ impl<'a> Update<'a> {
         if b.kind == Kind::Inline {
             return flags;
         }
+        if self.node_of(id).is_some_and(|n| build::cuts_text(self.doc, n, b.kind, st)) {
+            flags |= CLIP;
+        }
         if finish::is_item(&self.r.tree, id) {
             flags |= BFC;
             if st.layout.z_index != lean_style::ZIndex::Auto {

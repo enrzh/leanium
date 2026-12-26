@@ -3327,7 +3327,13 @@ impl<'a> PageSession<'a> {
                 let found = images::find(doc, styles, base, cx, roots);
                 for e in found.elements {
                     let Ok(request) = e.request else {
-                        images.by_node.remove(&e.node);
+                        // It has failed already, under a key that no address has.
+                        let shown = (String::new(), 1.0);
+                        images.failed.insert(String::new());
+                        if images.by_node.get(&e.node) != Some(&shown) {
+                            arrived.push(e.node);
+                            images.by_node.insert(e.node, shown);
+                        }
                         continue;
                     };
                     let key = pictures::key_of(&request);

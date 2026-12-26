@@ -664,6 +664,14 @@ pub fn content_shift(st: &ComputedStyle) -> Option<f32> {
     }
 }
 
+/// Whether this is the box of a picture that has failed, with its text, and so high as the
+/// page says: what does not fit is not to be seen over what comes next.
+pub fn cuts_text(doc: &Document, node: NodeId, kind: Kind, st: &ComputedStyle) -> bool {
+    let l = &st.layout;
+    let fixed = !crate::sized::is_auto(&l.height) || !matches!(l.max_height, Size::None);
+    kind == Kind::Block && fixed && doc.tag(node) == Some(a::IMG) && doc.is_html_element(node)
+}
+
 pub fn clips(st: &ComputedStyle) -> bool {
     st.layout.overflow_x != Overflow::Visible
         || st.layout.overflow_y != Overflow::Visible
@@ -927,6 +935,9 @@ impl<'a> Builder<'a> {
         }
         if is_root || html && tag == a::FIELDSET {
             flags |= BFC;
+        }
+        if cuts_text(self.doc, node, kind, &st) {
+            flags |= CLIP;
         }
         self.open(kind, class_of(&st), style, Some(node), flags);
         if html && tag == a::LEGEND && kind == Kind::Block {

@@ -312,7 +312,8 @@ impl PageLoader {
             &mut tried,
         );
         let missing = |key: &&String| tried.urls.contains(*key) && !images.by_url.contains_key(*key);
-        images.failed = images.by_node.values().map(|u| &u.0).filter(missing).cloned().collect();
+        let failed: Vec<String> = images.by_node.values().map(|u| &u.0).filter(missing).cloned().collect();
+        images.failed.extend(failed);
         drop(laid);
         timings.fetch_images = t.elapsed();
         timings.to_first_paint_ready = started.elapsed();
