@@ -42,6 +42,14 @@ impl Judge {
         if origin.is_opaque() { "null".into() } else { origin.to_string() }
     }
 
+    /// Whether two far frames of one page with these documents may be in one process: both are
+    /// of the same site, also with the site of the tab to which their storage belongs, and
+    /// none has an origin like no other, which a sandbox gives it to be kept apart.
+    pub fn may_share(&self, other: &Judge) -> bool {
+        let opaque = |judge: &Judge| judge.security.origin().is_opaque();
+        !opaque(self) && !opaque(other) && self.security.cache_site() == other.security.cache_site()
+    }
+
     /// Whether the document of a frame may lead the whole page elsewhere. `touched`
     /// is whether the user has just done something in it.
     pub fn may_leave_page(&self, touched: bool) -> bool {

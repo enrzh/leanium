@@ -275,6 +275,14 @@ impl Documents {
         self.is_home(judge.security.url())
     }
 
+    /// Whether a far frame may go on to a document of the site of this process there. Not if
+    /// one of both has an origin like no other: then others may be in the process, or come.
+    fn stays(&self, judge: &Judge) -> bool {
+        let first = self.first();
+        let opaque = |judge: &Judge| judge.security.origin().is_opaque();
+        first.may_share(judge) || (opaque(&first) && opaque(judge))
+    }
+
     /// Notes a document that the process gets, in the far frame `room` or in none.
     /// Returns its number, `None` if these are used up.
     pub fn add(&self, room: Option<u32>, judge: Judge) -> Option<u32> {
@@ -427,7 +435,7 @@ impl Documents {
         let options = SessionOptions::default();
         let reply = Arrived::fetch_for(&judge.client, &to, options, Some(&embedding), CancelHandle::new());
         let arrived = match reply {
-            Ok(Reply::Page(arrived)) if self.is_home(arrived.security().url()) => *arrived,
+            Ok(Reply::Page(arrived)) if self.is_home(arrived.security().url()) && (from.is_none() || self.stays(&arrived.judge())) => *arrived,
             // What came of it is not for the page to know: whether the user is
             // signed in there, for instance.
             Ok(Reply::Page(arrived)) => {
@@ -512,6 +520,18 @@ mod tests {
         let headers: Vec<_> = headers.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
         let client = Arc::new(lean_net::Client::new(lean_net::ClientConfig::default()));
         Documents::new(Judge { security: PageSecurity::new(&Url::parse(page).unwrap(), &headers, None), client })
+    }
+
+    #[test]
+    fn what_is_sandboxed_is_alone() {
+        let judge = |page: &str, policy: &str| (*documents(page, &[("content-security-policy", policy)]).first()).clone();
+        let (one, other) = (judge("https://a.test/1", ""), judge("https://www.a.test/2", ""));
+        let (boxed, third) = (judge("https://a.test/1", "sandbox allow-scripts"), judge("https://b.test/", ""));
+        assert!(one.may_share(&other) && !one.may_share(&third));
+        assert!(!one.may_share(&boxed) && !boxed.may_share(&one) && !boxed.may_share(&boxed));
+        // The same goes for a frame that leads itself there. One that is alone stays so.
+        let (all, alone) = (Documents::new(one.clone()), Documents::new(boxed.clone()));
+        assert!(all.stays(&other) && !all.stays(&boxed) && alone.stays(&boxed) && !alone.stays(&one));
     }
 
     fn frame(url: &str) -> Want {
