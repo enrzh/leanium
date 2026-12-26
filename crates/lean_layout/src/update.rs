@@ -3125,13 +3125,20 @@ impl<'a> Update<'a> {
     /// Whether children without a box have generated content, which is among
     /// the boxes of `node` then.
     fn holds_generated(&self, node: NodeId) -> bool {
-        self.nodes.children(node).any(|n| {
-            let st = self.map.get(n).filter(|_| self.doc.is_element(n));
-            st.is_some_and(|s| s.layout.display == Display::Contents)
-                && (self.map.before(n).is_some()
-                    || self.map.after(n).is_some()
-                    || self.holds_generated(n))
-        })
+        let mut open = vec![node];
+        while let Some(at) = open.pop() {
+            for n in self.nodes.children(at) {
+                let st = self.map.get(n).filter(|_| self.doc.is_element(n));
+                if st.is_none_or(|s| s.layout.display != Display::Contents) {
+                    continue;
+                }
+                if self.map.before(n).is_some() || self.map.after(n).is_some() {
+                    return true;
+                }
+                open.push(n);
+            }
+        }
+        false
     }
 
     /// Whether a box has generated content, also in anonymous boxes.

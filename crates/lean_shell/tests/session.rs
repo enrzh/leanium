@@ -282,6 +282,34 @@ fn what_is_typed_goes_where_the_caret_is_seen() {
     });
 }
 
+/// Script can nest elements deeper than the parser does.
+#[test]
+fn what_script_nests_deep_is_shown() {
+    let page = "<style>span:has(b){color:rgb(1,2,3)}</style><p id=p>first</p><div id=r></div><script>
+        const nest = (tag, n, text) => {
+            let at = r;
+            for (let i = 0; i < n; i++) at = at.appendChild(document.createElement(tag));
+            at.textContent = text;
+            return at;
+        };</script>";
+    for (tag, n) in [("div", 520), ("span", 3000), ("div", 9000)] {
+        with(page, |p| {
+            p.eval(&format!("globalThis.last = nest('{tag}', {n}, 'at the bottom'); 0"));
+            assert!(p.shows("at the bottom"), "{tag} {n}");
+            let high = p.eval("r.getBoundingClientRect().height").parse::<f32>().unwrap();
+            assert!((high - 20.0).abs() < 1.0, "{tag} {n}: {high}");
+            // The page goes on: down there, and elsewhere.
+            p.eval("last.textContent = 'another text'; p.style.height = '70px'; 0");
+            assert!(p.shows("another text"), "{tag} {n}");
+            assert_eq!(p.eval("p.offsetHeight"), "70");
+            assert!(p.s.paint(|l, fonts, _| l.display_list(fonts, lean_layout::Rect::new(0.0, 0.0, 600.0, 400.0)).text_runs().len()).unwrap() >= 2);
+            p.click(5.0, 110.0);
+            p.eval("r.firstChild.remove(); 0");
+            assert!(!p.shows("another text"));
+        });
+    }
+}
+
 /// A field for one line shows the part of a long text where the caret is.
 #[test]
 fn a_long_text_is_scrolled_to_the_caret() {
