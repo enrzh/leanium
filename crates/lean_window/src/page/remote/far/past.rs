@@ -74,21 +74,17 @@ impl Far {
             Ok(at) => (at, frame.past.urls[at].clone()),
             Err(beyond) => return self.say_up(number, Word::Travel(beyond)),
         };
-        if self.loading.load(Ordering::Acquire) >= REQUESTS {
-            return;
-        }
-        let (around, dock, loading) = (frame.around.clone(), self.dock.clone(), self.loading.clone());
-        loading.fetch_add(1, Ordering::AcqRel);
+        let Some(turn) = self.loading.take(1) else { return };
+        let (around, dock) = (frame.around.clone(), self.dock.clone());
         frame.past.under_way = true;
         let run = move || {
             let landed = around.again(&url);
             let origin = landed.as_ref().map(|l| l.judge.origin()).ok().filter(|o| o != "null").unwrap_or_default();
-            loading.fetch_sub(1, Ordering::AcqRel);
+            drop(turn);
             dock.leave(To::Back(number, at), Away { from: None, around, room: None, landed, origin });
         };
         let spawned = std::thread::Builder::new().name("frame history".into()).spawn(run);
         if spawned.is_err() {
-            self.loading.fetch_sub(1, Ordering::AcqRel);
             if let Some(frame) = self.frames.get_mut(&number) {
                 frame.past.under_way = false;
             }
@@ -97,7 +93,7 @@ impl Far {
 
     /// An entry of the history of a frame has come. If nothing has, the frame stays as it
     /// is, and so it does if it has gone elsewhere meanwhile.
-    pub(super) fn come_back(&mut self, number: u32, at: usize, away: Away) {
+    pub(super) fn come_back(&mut self, number: u32, at: usize, away: Away, carried: Option<Taken>) {
         let Some(frame) = self.frames.get_mut(&number) else { return };
         if !std::mem::take(&mut frame.past.under_way) {
             return;
@@ -105,7 +101,7 @@ impl Far {
         match &away.landed {
             Ok(landed) => {
                 self.remember(number, Some(at), landed);
-                self.show_next(number, away);
+                self.show_next(number, away, carried);
             }
             Err(why) => eprintln!("leanium-window: a frame does not go back: {why}"),
         }

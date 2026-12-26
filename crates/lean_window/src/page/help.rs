@@ -6,53 +6,53 @@
 //! So are the policies that a document sets with `<meta>`: a socket that it opens
 //! after that is judged by them, as are the requests that are made after it.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use lean_ipc::still::{Down, Up};
 use lean_net::WsBudget;
-use lean_shell::far::{Decoders, Speakers};
+use lean_shell::far::{Decoders, Share, Speakers, Taken, MAX_SPEAKERS};
 use lean_shell::security::Documents;
 
-use super::sockets::Sockets;
+use super::sockets::{Sockets, MAX_SOCKETS};
 
-/// What a page shares with its frames in other processes, so that these get no more
-/// for it.
-#[derive(Clone, Default)]
+/// What a page shares with its frames in other processes, so that it gets no more
+/// for having them.
+#[derive(Clone)]
 pub(super) struct Common {
-    /// How many sockets and loudspeakers there are.
-    sockets: Arc<AtomicUsize>,
-    speakers: Arc<AtomicUsize>,
+    sockets: Share,
+    speakers: Share,
     /// For what comes in at the sockets.
     budget: Arc<WsBudget>,
-    /// Bytes of answers that the process has not taken yet.
-    answers: Arc<AtomicUsize>,
+    /// Bytes of answers, and of documents, that no process has taken yet.
+    answers: Share,
 }
 
 /// Most of those. All requests at once could have four times as much.
 const MAX_ANSWERS: usize = 256 << 20;
 
-/// Counts an answer until it is sent.
-pub(super) struct Carried(Arc<AtomicUsize>, usize);
-
-impl Drop for Carried {
-    fn drop(&mut self) {
-        self.0.fetch_sub(self.1, Ordering::AcqRel);
+impl Default for Common {
+    fn default() -> Common {
+        let (sockets, speakers) = (Share::new(MAX_SOCKETS), Share::new(MAX_SPEAKERS));
+        Common { sockets, speakers, budget: Arc::default(), answers: Share::new(MAX_ANSWERS) }
     }
 }
 
 impl Common {
-    /// Room for an answer of so many bytes, `None` if too much waits already.
-    pub fn carry(&self, bytes: usize) -> Option<Carried> {
-        let more = |held: usize| held.checked_add(bytes).filter(|sum| *sum <= MAX_ANSWERS);
-        self.answers.fetch_update(Ordering::AcqRel, Ordering::Acquire, more).ok()?;
-        Some(Carried(self.answers.clone(), bytes))
+    /// Room for an answer of so many bytes until it is sent, `None` if too much waits
+    /// already.
+    pub fn carry(&self, bytes: usize) -> Option<Taken> {
+        self.answers.take(bytes)
     }
 
-    /// For the processes of its frames, all of them of other sites: what comes in
-    /// for these takes no room of the page.
+    /// For the processes of its frames, all of them of other sites and all together: at
+    /// most half of everything. What comes in at their sockets takes no room of the page.
     pub fn for_frames(&self) -> Common {
-        Common { budget: Arc::new(WsBudget::for_frames()), ..self.clone() }
+        Common {
+            sockets: self.sockets.for_frames(),
+            speakers: self.speakers.for_frames(),
+            budget: Arc::new(WsBudget::for_frames()),
+            answers: self.answers.for_frames(),
+        }
     }
 }
 
@@ -92,14 +92,17 @@ mod tests {
 
     #[test]
     fn answers_wait_for_the_process_only_up_to_a_limit() {
+        const EACH: usize = 16 << 20;
         let page = Common::default();
-        let mut held: Vec<Carried> = std::iter::from_fn(|| page.carry(16 << 20)).take(64).collect();
-        assert_eq!(held.len(), MAX_ANSWERS / (16 << 20));
-        assert!(page.for_frames().carry(1).is_none());
+        let frames = page.for_frames();
+        let theirs: Vec<Taken> = std::iter::from_fn(|| frames.carry(EACH)).take(64).collect();
+        assert_eq!(theirs.len(), MAX_ANSWERS / 2 / EACH);
+        let mut held: Vec<Taken> = std::iter::from_fn(|| page.carry(EACH)).take(64).collect();
+        assert_eq!(held.len() + theirs.len(), MAX_ANSWERS / EACH);
         held.pop();
-        assert!(page.carry(1).is_some());
-        drop(held);
-        assert_eq!(page.answers.load(Ordering::Acquire), 0);
+        assert!(page.carry(1).is_some() && frames.carry(1).is_none());
+        drop((held, theirs));
+        assert_eq!(page.answers.held(), 0);
     }
 
     #[test]
@@ -107,6 +110,9 @@ mod tests {
         let page = Common::default();
         let frames = page.for_frames();
         assert!(!Arc::ptr_eq(&page.budget, &frames.budget));
-        assert!(Arc::ptr_eq(&page.sockets, &frames.sockets) && Arc::ptr_eq(&page.speakers, &frames.speakers));
+        for (all, part) in [(&page.sockets, &frames.sockets), (&page.speakers, &frames.speakers)] {
+            let taken: Vec<Taken> = std::iter::from_fn(|| part.take(1)).take(1000).collect();
+            assert_eq!((taken.len(), all.held()), (all.most() / 2, all.most() / 2));
+        }
     }
 }

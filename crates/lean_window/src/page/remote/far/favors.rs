@@ -7,6 +7,10 @@
 //! allows, is what the browser knows of it. The document has to be under all sandboxes
 //! of the frame with the press: else one in a sandbox could speak for another frame of
 //! its process.
+//!
+//! Dialogs are for documents of the origin of the page alone, so for a far frame only if
+//! it is in one of another site in turn. The page process and that of the frame keep to
+//! that as well, but one that was taken over may not.
 
 use lean_ipc::favor::{Ask, Deed, Favor, Reply, Saved};
 use lean_shell::bars::Bar;
@@ -31,7 +35,7 @@ impl Far {
                 if question.ask == Ask::Leave || self.pressed_in(site, &process.documents, question.document).is_none() {
                     return process.send(0, Down::Answer(Reply { number: question.number, ..Reply::default() }));
                 }
-                process.consent(question)
+                process.consent(question, &self.home.first())
             }
             Up::Saved(saved) => {
                 if let Saved::Head { by, .. } | Saved::Lost { by, .. } = &saved {

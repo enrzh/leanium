@@ -17,9 +17,13 @@
 
 use std::ops::Range;
 
-use lean_ipc::far_frame::{block, overlap, Letter, MAX_SPOTS};
+use lean_ipc::far_frame::{block, overlap, Letter, EVERY_FRAME, MAX_SPOTS};
 
 use super::*;
+
+/// Most bytes of the names of all documents that one process tells of a frame, or of
+/// the page. All of them go to every other process.
+const MAX_NAMES: usize = 32 << 10;
 
 /// Of the numbers of documents, those of the page and its own frames.
 fn of_page() -> Range<u32> {
@@ -51,13 +55,42 @@ impl Whole {
         let inside = x >= left && y >= top && x < left + width && y < top + height;
         ((x - self.area[0], y - self.area[1]), inside)
     }
+
+    /// Where a control of the frame is on the page, as far as the frame is seen there: of
+    /// one beyond that the edge that is nearest. The list that the window opens at it may
+    /// go beyond the frame, as in one process. `None` if nothing of the frame is seen.
+    pub fn keep(&self, control: [f32; 4]) -> Option<[f32; 4]> {
+        let [_, _, width, height] = self.clip;
+        if !(width > 0.0 && height > 0.0) {
+            return None;
+        }
+        let along = |i: usize| {
+            let (least, most) = (self.clip[i], self.clip[i] + self.clip[i + 2]);
+            // Whatever the process says, the edges are numbers and in order.
+            let held = |at: f32| at.max(least).min(most);
+            let start = self.area[i] + control[i];
+            let (from, to) = (held(start), held(start + control[i + 2]));
+            (from, (to - from).max(0.0))
+        };
+        let ((left, width), (top, height)) = (along(0), along(1));
+        Some([left, top, width, height])
+    }
 }
 
 /// Those of `all` that have a number of `own` and are in `root`, or in one before them.
+/// Names for which there is no room are lost.
 fn sound(all: Vec<Near>, root: u32, own: Range<u32>) -> Vec<Near> {
     let mut seen = BTreeSet::from([root]);
     let mut has = |near: &Near| own.contains(&near.id) && near.around.is_some_and(|a| seen.contains(&a)) && seen.insert(near.id);
-    all.into_iter().filter(|near| has(near)).collect()
+    let mut room = MAX_NAMES;
+    let named = |mut near: Near| {
+        match room.checked_sub(near.name.len()) {
+            Some(left) => room = left,
+            None => near.name = String::new(),
+        }
+        near
+    };
+    all.into_iter().filter(|near| has(near)).map(named).collect()
 }
 
 impl Far {
@@ -212,7 +245,7 @@ impl Far {
             let origin = match far {
                 _ if near.id == TOP => known(self.home.first().origin()),
                 Some((_, frame)) => known(frame.origin.clone()),
-                None => near.origin.as_ref().map(|origin| origin.clone().filter(|o| documents.is_origin_of_home(o))),
+                None => near.origin.as_ref().map(|origin| origin.as_deref().and_then(|o| documents.origin_of_home(o))),
             };
             out.push(Near { origin, ..near.clone() });
             if let Some((number, _)) = far {
@@ -235,8 +268,22 @@ impl Far {
         out
     }
 
+    /// Tells a process which documents there are, once for all of its frames. If it has
+    /// not read what it was told before, it hears only this.
+    pub(super) fn tell_site(&mut self, number: Option<u32>, around: &[Near]) {
+        let Some(site) = self.sites.iter_mut().find(|s| Some(s.number) == number && s.told != around) else { return };
+        if let Some(port) = &site.port {
+            site.told = around.to_vec();
+            let message: FromBrowser<Down> = Sent::Own(Down::Far(Word::Around(around.to_vec())));
+            let _ = port.send_latest(EVERY_FRAME.into(), &message);
+        }
+    }
+
     pub(super) fn tell_around(&mut self) {
         let around = self.around();
+        // The others hear of it with their first frame.
+        let open: BTreeSet<u32> = self.frames.values().filter(|f| f.open).filter_map(|f| f.site).collect();
+        open.into_iter().for_each(|site| self.tell_site(Some(site), &around));
         let numbers: Vec<u32> = self.frames.keys().copied().collect();
         for number in numbers {
             let mut inner = Vec::new();
@@ -246,16 +293,8 @@ impl Far {
             let above = frame.holder.is_none() && frame.me.is_some() && frame.told_inner != inner;
             if above {
                 frame.told_inner = inner.clone();
-            }
-            let itself = frame.open && frame.told != around;
-            if itself {
-                frame.told = around.clone();
-            }
-            if above {
-                self.say_up(number, Word::Around(inner));
-            }
-            if itself {
-                self.say_to(number, Word::Around(around.clone()));
+                let message: FromBrowser<Down> = Sent::Own(Down::Far(Word::Around(inner)));
+                let _ = self.page.send_latest(number.into(), &message);
             }
         }
     }
@@ -324,6 +363,36 @@ mod tests {
         assert_eq!(ids(vec![near(a, b), near(b, a), near(a, a)]), [0; 0]);
         assert_eq!(ids(vec![near(a, 5), near(a, 5), near(b, 0), near(own.end, 5), near(5, a)]), [a]);
         assert!(!of_page().contains(&TOP) && of_page().contains(&1) && !of_page().contains(&own.start));
+    }
+
+    /// What one process tells is told to all others.
+    #[test]
+    fn names_have_so_much_room_together() {
+        let own = block(3).unwrap();
+        let named = |i: u32, length: usize| Near { name: "n".repeat(length), ..near(own.start + i, 5) };
+        let all: Vec<Near> = (0..200).map(|i| named(i, 1024)).chain([named(200, 0)]).collect();
+        let told = sound(all, 5, own.clone());
+        assert_eq!(told.len(), 201);
+        assert_eq!(told.iter().map(|n| n.name.len()).sum::<usize>(), MAX_NAMES);
+        // Those that are usual stay.
+        let all: Vec<Near> = (0..256).map(|i| named(i, 100)).collect();
+        assert!(sound(all, 5, own.clone()).iter().all(|n| n.name.len() == 100));
+    }
+
+    #[test]
+    fn a_list_opens_at_its_frame() {
+        let seen = Whole { area: [100.0, 50.0, 200.0, 100.0], clip: [100.0, 50.0, 200.0, 80.0] };
+        assert_eq!(seen.keep([10.0, 20.0, 60.0, 20.0]), Some([110.0, 70.0, 60.0, 20.0]));
+        // Partly beyond the edge: the list opens right there.
+        assert_eq!(seen.keep([10.0, 70.0, 60.0, 20.0]), Some([110.0, 120.0, 60.0, 10.0]));
+        // One that is scrolled away, and one that somebody wants over the page.
+        assert_eq!(seen.keep([10.0, 500.0, 60.0, 20.0]), Some([110.0, 130.0, 60.0, 0.0]));
+        assert_eq!(seen.keep([-80.0, -50.0, 5000.0, 20.0]), Some([100.0, 50.0, 200.0, 0.0]));
+        for wild in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e8, -1e8, f32::MAX] {
+            let [left, top, width, height] = seen.keep([wild; 4]).unwrap();
+            assert!(left >= 100.0 && top >= 50.0 && left + width <= 300.0 && top + height <= 130.0, "{wild}");
+        }
+        assert_eq!(Whole { clip: [100.0, 50.0, 0.0, 80.0], ..seen }.keep([10.0, 20.0, 60.0, 20.0]), None);
     }
 
     #[test]

@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use lean_ipc::favor::{Deed, Favor, Marks, Saved, MAX_SAVED};
-use lean_ipc::far_frame::{Opened, State, Word, MAX_CHUNK, MAX_FRAMES, MAX_PIXELS};
+use lean_ipc::far_frame::{Near, Opened, State, Word, MAX_CHUNK, MAX_FRAMES, MAX_PIXELS, EVERY_FRAME};
 use lean_ipc::still::{Down, Up, Window, MAX_DOCUMENT};
 use lean_net::Client;
 use lean_paint::{Color, DeviceRect, DisplayList, Rasterizer};
@@ -130,6 +130,8 @@ struct Room {
 /// All frames that this process shows, by the numbers that the browser gave them.
 pub struct Rooms {
     all: BTreeMap<u32, Room>,
+    /// All documents of the page, as the browser has told last.
+    around: Vec<Near>,
     client: Arc<Client>,
     dialogs: Dialogs,
     ring: Arc<dyn Fn() + std::marker::Send + Sync>,
@@ -141,7 +143,7 @@ impl Rooms {
     /// `ring` is called on any thread when there is something to
     /// [`tell`](Self::tell).
     pub fn new(client: Arc<Client>, dialogs: Dialogs, rasterizer: Rasterizer, ring: Arc<dyn Fn() + std::marker::Send + Sync>, send: Send) -> Rooms {
-        Rooms { all: BTreeMap::new(), client, dialogs, ring, send, rasterizer }
+        Rooms { all: BTreeMap::new(), around: Vec::new(), client, dialogs, ring, send, rasterizer }
     }
 
     /// Takes in what the browser says.
@@ -158,6 +160,17 @@ impl Rooms {
         let Down::Far(word) = message else { return Err("something about a page, of which there is none".into()) };
         let number = u32::try_from(about).map_err(|_| "a frame that cannot be")?;
         match word {
+            Word::Around(all) if number == EVERY_FRAME => {
+                for room in self.all.values_mut() {
+                    room.told = None;
+                    // One that is still arriving gets them once it is there.
+                    if let Some(page) = &mut room.page {
+                        page.hear(Word::Around(all.clone()));
+                    }
+                }
+                self.around = all;
+                Ok(())
+            }
             Word::Open(opened) => {
                 if self.all.contains_key(&number) || self.all.len() >= MAX_FRAMES {
                     return Err("a second document for a frame".into());
@@ -211,7 +224,8 @@ impl Rooms {
     fn begin(&mut self, number: u32) -> Result<(), String> {
         let Some(room) = self.all.get_mut(&number) else { return Ok(()) };
         let whole = |(opened, bytes): &mut (Opened, Vec<u8>)| bytes.len() >= opened.length as usize;
-        let Some((opened, bytes)) = room.opening.take_if(whole) else { return Ok(()) };
+        let Some((mut opened, bytes)) = room.opening.take_if(whole) else { return Ok(()) };
+        opened.around.clone_from(&self.around);
         let mut options = SessionOptions::default();
         options.load.dialogs = self.dialogs.clone();
         let send = self.send.clone();

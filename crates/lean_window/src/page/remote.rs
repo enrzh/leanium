@@ -78,6 +78,7 @@ use lean_ipc::still::{Down, Laid, Open, Up, Window, BUILD, MAX_DATA, MAX_DOCUMEN
 use lean_ipc::{Port, Receiver, SendError};
 use lean_paint::{FontContext, ImageStore, Sampling};
 
+use lean_shell::far::{Share, Taken};
 use lean_shell::session::Key;
 use lean_shell::security::{Documents, Judge};
 use lean_shell::session::Mods;
@@ -119,8 +120,12 @@ const WHOLE_ROW: Duration = Duration::from_secs(90);
 const ACTIVATION: Duration = Duration::from_secs(5);
 /// Most pages in a row that lead on by `<meta http-equiv=refresh>`.
 const REFRESHES: u32 = 20;
-/// Requests of one page that the browser works on at once.
+/// Requests of one page that the browser works on at once, half of them at most for its
+/// far frames.
 const REQUESTS: usize = 64;
+/// Those of one process that wait for others to end, and their bytes. More are refused.
+const WAITING: usize = 1024;
+const WAITING_BYTES: usize = 16 << 20;
 /// Keys and wheel turns that an answer can be about.
 const RECENT: usize = 64;
 /// Most bytes of the pictures of one page. A longer page is cut off.
@@ -218,8 +223,9 @@ struct Process {
     /// What the browser knows of the documents in the process. Requests under way
     /// keep the policies that they have begun with.
     documents: Arc<Documents>,
-    /// How many of those there are.
-    loading: Arc<AtomicUsize>,
+    /// What it may have of those, and the ones that wait.
+    loading: Share,
+    turns: Backlog<(u64, Want)>,
     /// Of the page and all its frames.
     common: Common,
     /// What the page has asked the user for.
@@ -269,7 +275,8 @@ impl Process {
             leaving: false,
             asking: Arc::default(),
             documents,
-            loading: Arc::default(),
+            loading: Share::new(REQUESTS),
+            turns: Backlog::new(WAITING, WAITING_BYTES),
             common,
             desk: desk::Desk::default(),
         })
@@ -298,7 +305,8 @@ impl Process {
         loop {
             // While the user thinks, or something loads, the page cannot go on.
             let (began, asks) = (Instant::now(), self.asking.load(Ordering::Acquire) > 0);
-            if asks || self.loading.load(Ordering::Acquire) > 0 {
+            self.begin_waiting()?;
+            if asks || self.loading.held() > 0 {
                 end = Instant::now() + patience;
             }
             if self.mailbox.lock().quit {
@@ -312,7 +320,7 @@ impl Process {
                 return Err("the page process takes too long".into());
             }
             match next {
-                Ok((size, message)) => match self.serve(message)? {
+                Ok((size, message)) => match self.serve(size, message)? {
                     Some(message) => return Ok((size, message)),
                     None => end = Instant::now() + patience,
                 },
@@ -325,12 +333,12 @@ impl Process {
 
     /// Does what does not wait for its turn: the page may not go on before that.
     /// Returns every other message.
-    fn serve(&mut self, message: (u64, Up)) -> Result<Option<(u64, Up)>, String> {
+    fn serve(&mut self, size: usize, message: (u64, Up)) -> Result<Option<(u64, Up)>, String> {
         match message {
             // Whether these may is for `far` to say.
             other @ (_, Up::Ask(_) | Up::Saved(_)) if self.desk.is_strict => return Ok(Some(other)),
-            (_, Up::Ask(question)) => self.consent(question)?,
-            (about, Up::Want(want)) => self.fetch(about, want)?,
+            (_, Up::Ask(question)) => self.consent(question, &self.documents.first())?,
+            (about, Up::Want(want)) => self.want(size, about, want)?,
             (about, Up::Favor(Favor::Read { file, start, length })) => self.read_file(about, file, start, length)?,
             (_, Up::Saved(saved)) => self.desk.save(saved)?,
             other => return Ok(Some(other)),
@@ -343,10 +351,11 @@ impl Process {
         if let Some(message) = self.backlog.pop() {
             return Ok(Some(message));
         }
+        self.begin_waiting()?;
         loop {
             match self.from.try_recv() {
-                Ok((_, message)) => {
-                    if let Some(message) = self.serve(message)? {
+                Ok((size, message)) => {
+                    if let Some(message) = self.serve(size, message)? {
                         return Ok(Some(message));
                     }
                 }
@@ -356,15 +365,35 @@ impl Process {
         }
     }
 
-    /// Makes a request of the page, on a thread of its own, and sends what the
-    /// page may have of the answer.
-    fn fetch(&mut self, about: u64, want: Want) -> Result<(), String> {
-        if self.loading.load(Ordering::Acquire) >= REQUESTS {
-            return self.send(about, Down::Refused("too many requests at once".into()));
+    /// Makes a request of the page, once there is room for it.
+    fn want(&mut self, size: usize, about: u64, want: Want) -> Result<(), String> {
+        if self.turns.is_empty() {
+            if let Some(turn) = self.loading.take(1) {
+                return self.fetch(about, want, turn);
+            }
         }
-        let (documents, port, loading, mailbox) = (self.documents.clone(), self.port.clone(), self.loading.clone(), self.mailbox.clone());
+        if self.turns.push((size, (about, want))) {
+            return Ok(());
+        }
+        self.send(about, Down::Refused("too many requests at once".into()))
+    }
+
+    /// Makes the requests that have waited, as far as there is room now. When one ends
+    /// the thread of the page is woken, so it comes here.
+    fn begin_waiting(&mut self) -> Result<(), String> {
+        while !self.turns.is_empty() {
+            let Some(turn) = self.loading.take(1) else { break };
+            let Some((about, want)) = self.turns.pop() else { break };
+            self.fetch(about, want, turn)?;
+        }
+        Ok(())
+    }
+
+    /// Makes a request on a thread of its own, and sends what the page may have of the
+    /// answer.
+    fn fetch(&self, about: u64, want: Want, turn: Taken) -> Result<(), String> {
+        let (documents, port, mailbox) = (self.documents.clone(), self.port.clone(), self.mailbox.clone());
         let common = self.common.clone();
-        loading.fetch_add(1, Ordering::AcqRel);
         let spawned = std::thread::Builder::new().name("page-fetch".into()).spawn(move || {
             // A page that is gone hears nothing of it.
             let answer = documents.fetch(want);
@@ -376,7 +405,8 @@ impl Process {
                     .and_then(|()| body.chunks(MAX_PIECE).try_for_each(|piece| send(&port, about, Down::Piece(piece.to_vec())))),
                 Err(why) => send(&port, about, Down::Refused(why)),
             };
-            loading.fetch_sub(1, Ordering::AcqRel);
+            // Before the bell: another one may wait for this place.
+            drop(turn);
             mailbox.lock().news = true;
             mailbox.wake.notify_one();
         });
@@ -780,7 +810,7 @@ impl Remote<'_> {
     }
 
     fn quiet(&self) -> bool {
-        self.idle && self.passed == self.echoed && self.process.loading.load(Ordering::Acquire) == 0 && self.far.is_quiet()
+        self.idle && self.passed == self.echoed && self.process.loading.held() == 0 && self.process.turns.is_empty() && self.far.is_quiet()
     }
 }
 

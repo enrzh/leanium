@@ -39,6 +39,8 @@ use crate::session::{Arrived, FormBody, Navigation, Reply, SessionOptions, Whole
 /// Documents that are kept. The page does not say which of them are gone, so
 /// the oldest go, but for that of the tab.
 const KEPT: usize = 512;
+/// Longest origin: 253 for the name of the host, and what is around that.
+const MAX_ORIGIN: usize = 280;
 
 /// What the browser knows of the documents of one page process.
 pub struct Documents {
@@ -219,7 +221,14 @@ impl Documents {
 
     /// Whether an origin, as text, is one of the site of this process.
     pub fn is_origin_of_home(&self, origin: &str) -> bool {
-        Url::parse(origin).is_ok_and(|url| self.is_home(&url))
+        self.origin_of_home(origin).is_some()
+    }
+
+    /// The same, and how that origin is written: a process may say an address instead,
+    /// with anything behind it. None is longer than a name on the network can be.
+    pub fn origin_of_home(&self, origin: &str) -> Option<String> {
+        let url = Url::parse(origin).ok().filter(|url| self.is_home(url))?;
+        Some(Origin::of(&url).to_string()).filter(|own| own.len() <= MAX_ORIGIN)
     }
 
     /// Whether a letter for the origin `target` may go to a document of the page with
@@ -577,6 +586,20 @@ mod tests {
     }
 
     #[test]
+    fn origins_are_told_as_they_are_written() {
+        let all = documents("https://a.test/", &[]);
+        let told = |origin: &str| all.origin_of_home(origin);
+        for own in ["https://a.test", "https://in.a.test", "https://a.test:8"] {
+            assert_eq!(told(own).as_deref(), Some(own));
+        }
+        let long = format!("https://x.a.test/{}", "a".repeat(4000));
+        assert_eq!(told(&long).as_deref(), Some("https://x.a.test"));
+        assert_eq!(told("https://user:secret@A.test:443/?q#f").as_deref(), Some("https://a.test"));
+        assert!(told(&format!("https://{}a.test", "a.".repeat(1500))).is_none());
+        assert!(told("https://b.test").is_none() && told("null").is_none() && told("").is_none());
+    }
+
+    #[test]
     fn letters_for_other_sites_do_not_reach_the_process() {
         let all = documents("https://a.test:8/page", &[]);
         for tab in [true, false] {
@@ -624,8 +647,27 @@ mod tests {
         assert!(all.first().security.policies().is_empty() && all.get(framed + 1).is_none());
         // Dialogs and files go by the sandbox of the document that wants them.
         let framed = all.get(framed).unwrap();
-        assert!(!framed.may_ask() && !framed.may_save() && framed.download("https://a.test/x", String::new()).is_none());
-        assert!(all.first().may_ask() && all.first().download("https://a.test/x", String::new()).is_some());
+        let top = all.first();
+        assert!(!framed.may_ask(&top) && !framed.may_save() && framed.download("https://a.test/x", String::new()).is_none());
+        assert!(top.may_ask(&top) && all.first().download("https://a.test/x", String::new()).is_some());
+    }
+
+    /// A frame of another origin does not speak for the page around it, whatever its
+    /// process says, and whether or not it is of the same site.
+    #[test]
+    fn only_the_origin_of_the_page_has_dialogs() {
+        let boxed = [("content-security-policy", "sandbox allow-scripts allow-modals")];
+        let first = |url: &str, headers: &[(&str, &str)]| documents(url, headers).first();
+        let top = first("https://a.test/", &[]);
+        assert!(top.may_ask(&top) && first("https://a.test/in", &[]).may_ask(&top));
+        for other in ["https://b.test/", "https://in.a.test/", "https://a.test:8/", "http://a.test/"] {
+            assert!(!first(other, &[]).may_ask(&top), "{other}");
+        }
+        assert!(!first("https://a.test/", &boxed).may_ask(&top));
+        // Origins like no other differ, though script knows both as `null`.
+        let top = first("https://a.test/", &boxed);
+        assert!(top.may_ask(&top.clone()) && !first("https://a.test/", &boxed).may_ask(&top));
+        assert!(!first("https://b.test/", &boxed).may_ask(&top));
     }
 
     #[test]

@@ -8,16 +8,16 @@
 //! bytes of a socket that it has not read; then the network has to wait.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use lean_ipc::socket::{SocketAct, SocketNews, EACH, MAX_MESSAGE, MAX_PART, WINDOW};
 use lean_ipc::still::Down;
 use lean_net::{WebSocket, WsBudget, WsEvent};
+use lean_shell::far::{Share, Taken};
 use lean_shell::security::Documents;
 
 /// Most sockets of a page at once, with its frames in other processes.
-const MOST: usize = 64;
+pub(super) const MAX_SOCKETS: usize = 64;
 /// Most bytes that all of them keep of what is to be sent.
 const TOTAL: usize = 64 << 20;
 
@@ -60,7 +60,7 @@ impl Bell {
 /// The sockets of a page. When this is dropped they are closed.
 pub(super) struct Sockets {
     documents: Arc<Documents>,
-    count: Arc<AtomicUsize>,
+    share: Share,
     bell: Arc<Bell>,
     all: Arc<Mutex<All>>,
     /// For what comes in.
@@ -71,25 +71,9 @@ pub(super) struct Sockets {
 
 type All = BTreeMap<u64, Socket>;
 
-/// Counts a socket as long as it is there.
-struct Counted(Arc<AtomicUsize>);
-
-impl Counted {
-    fn new(count: &Arc<AtomicUsize>) -> Counted {
-        count.fetch_add(1, Ordering::AcqRel);
-        Counted(count.clone())
-    }
-}
-
-impl Drop for Counted {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 struct Socket {
-    /// `None` for one that is over.
-    _counted: Option<Counted>,
+    /// Its place among those of the page. `None` for one that is over.
+    _place: Option<Taken>,
     /// Or why there is none.
     net: Result<WebSocket, String>,
     /// The message that the page has not sent in full.
@@ -113,7 +97,7 @@ enum Out {
 
 impl Socket {
     fn new(net: Result<WebSocket, String>) -> Socket {
-        Socket { _counted: None, net, part: Vec::new(), binary: false, room: WINDOW, sent: 0, told: 0, error: String::new() }
+        Socket { _place: None, net, part: Vec::new(), binary: false, room: WINDOW, sent: 0, told: 0, error: String::new() }
     }
 
     /// Bytes that are kept for the server.
@@ -186,9 +170,10 @@ impl Socket {
 }
 
 impl Sockets {
-    /// `count` is of all sockets of the page, and `budget` for all of them.
-    pub fn new(documents: Arc<Documents>, count: Arc<AtomicUsize>, budget: Arc<WsBudget>, tell: impl Fn(u64, Down) -> bool + Send + 'static) -> Sockets {
-        Sockets { documents, count, bell: Arc::default(), all: Arc::default(), budget, tell: Some(Box::new(tell)) }
+    /// `share` is what they may have of the sockets of the page, and `budget` is for all
+    /// of them.
+    pub fn new(documents: Arc<Documents>, share: Share, budget: Arc<WsBudget>, tell: impl Fn(u64, Down) -> bool + Send + 'static) -> Sockets {
+        Sockets { documents, share, bell: Arc::default(), all: Arc::default(), budget, tell: Some(Box::new(tell)) }
     }
 
     /// Does what the page wants. After an error the page process is not to be
@@ -235,14 +220,14 @@ impl Sockets {
             thread.spawn(move || pump(&all, &bell, &tell)).map_err(|e| e.to_string())?;
         }
         let bell = self.bell.clone();
+        // The numbers of those that are over still count for this process.
+        let place = if lock(&self.all).len() < self.share.most() { self.share.take(1) } else { None };
         let net = match self.documents.get(document) {
-            // The numbers of those that are over still count for this process.
-            _ if self.count.load(Ordering::Acquire).max(lock(&self.all).len()) >= MOST => Err("too many sockets at once".into()),
+            _ if place.is_none() => Err("too many sockets at once".into()),
             None => Err("the document is gone".into()),
             Some(judge) => judge.socket(url, protocols, self.budget.clone(), Arc::new(move || bell.ring())),
         };
-        let counted = Some(Counted::new(&self.count));
-        lock(&self.all).insert(id, Socket { _counted: counted, ..Socket::new(net) });
+        lock(&self.all).insert(id, Socket { _place: place, ..Socket::new(net) });
         self.bell.ring();
         Ok(())
     }

@@ -593,9 +593,9 @@ const ASKS: Pages = &[
         onmessage = (e) => document.title = e.data</script>"),
     // Nothing of this comes to anything before there is a click.
     ("/asks", "", "<input id=i type=file style='display:none'><script>
-        // A link of its own for each: where one leads is read after the script.
+        // One link for all: it leads where it did when it was clicked.
+        const a = document.createElement('a');
         const save = (text) => {
-            const a = document.createElement('a');
             a.download = 'made.txt';
             a.href = URL.createObjectURL(new Blob([text]));
             document.body.append(a);

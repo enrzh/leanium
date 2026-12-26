@@ -5,10 +5,11 @@
 //! spot.
 //!
 //! For the browser there is what answers: [`Decoders`] and [`Speakers`]; its
-//! sockets are in the window.
+//! sockets are in the window. A [`Share`] says how much a page may have of something.
 //!
 //! Documents and their files are asked for elsewhere, in `security::fetch`.
 
+mod share;
 pub(crate) mod socket;
 pub(crate) mod speaker;
 mod speakers;
@@ -19,7 +20,8 @@ use lean_ipc::act::Act;
 use lean_ipc::still::{Down, Up};
 
 pub use lean_decode::relay::Decoders;
-pub use speakers::Speakers;
+pub use share::{Share, Taken};
+pub use speakers::{Speakers, MAX_SPEAKERS};
 pub use crate::frames::host::{FarNews, FarPage, FarPicture};
 
 use crate::session::Command;

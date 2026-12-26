@@ -164,6 +164,31 @@ fn urgent_ones_pass_the_others() {
 }
 
 #[test]
+fn only_the_last_word_waits() {
+    let (a, b) = UnixStream::pair().unwrap();
+    let (port, _from) = connect(a, PATIENCE).unwrap();
+    // More than the system takes at once, so that what is urgent waits.
+    for _ in 0..60 {
+        port.send(1, &Up::Own(News::Piece(vec![1; 60_000]))).unwrap();
+    }
+    thread::sleep(Duration::from_millis(200));
+    let word = |n: u64| Up::Own(News::Change(change(n)));
+    port.send_latest(7, &word(0)).unwrap();
+    port.send(2, &Up::Control(Control::Cancel)).unwrap();
+    port.send_latest(8, &word(1)).unwrap();
+    // Far more than there is room for.
+    for n in 2..50_000 {
+        port.send_latest(7, &word(n)).unwrap();
+    }
+    drop(port);
+    let (_other, mut from) = connect(b, PATIENCE).unwrap();
+    let all = std::iter::from_fn(|| from.next::<Up>().unwrap()).filter(|e| e.about != 1);
+    let all: Vec<_> = all.map(|e| (e.about, e.message)).collect();
+    // The last one, where the first one was.
+    assert_eq!(all, [(7, word(49_999)), (2, Up::Control(Control::Cancel)), (8, word(1))]);
+}
+
+#[test]
 fn processes_end() {
     let start = |program: &str, args: &[&str]| Helper::start(Path::new(program), args, None).unwrap();
     // One that is gone is heard of, also if it was before anybody listened.
