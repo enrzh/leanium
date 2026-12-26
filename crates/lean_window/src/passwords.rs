@@ -122,6 +122,11 @@ impl Passwords {
         self.all.iter().rev().filter(move |e| e.origin == origin)
     }
 
+    /// The one that a login would be saved in place of. After each change it is another.
+    pub fn at(&self, origin: &str, name: &str) -> Option<u64> {
+        self.of(origin).find(|e| e.name == name).map(|e| e.id)
+    }
+
     /// Whether the user may be asked about this origin.
     pub fn asks(&self, origin: &str) -> bool {
         self.usable && !self.broken && allowed(origin) && !self.never.iter().any(|n| n == origin)
@@ -319,6 +324,7 @@ mod tests {
             assert_eq!(p.of(other).count(), 0);
         }
         let id = p.all()[0].id;
+        assert_eq!((p.at("https://a.test", "me"), p.at("https://a.test", "you"), p.at("https://b.test", "me")), (Some(id), None, None));
         assert!(p.open(&profile, id, "https://a.test").is_some_and(|(n, s)| n == "me" && s == one));
         assert!(p.open(&profile, id, "https://www.a.test").is_none());
         assert!(!p.asks("https://b.test") && p.asks("https://a.test"));
@@ -346,6 +352,8 @@ mod tests {
         assert_eq!(p.compare(&profile, at, "", &one), Known::New);
         assert!(p.save(&profile, at, "me", &one));
         assert_eq!(p.compare(&profile, at, "", &two), Known::Changed("me".into()));
+        let before = p.at(at, "me");
+        assert!(before.is_some() && p.save(&profile, at, "me", &one) && p.at(at, "me") > before);
         // With several names nobody knows which: it is one of its own.
         assert!(p.save(&profile, at, "you", &one));
         assert_eq!(p.compare(&profile, at, "", &two), Known::New);

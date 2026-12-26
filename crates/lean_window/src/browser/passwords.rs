@@ -67,6 +67,8 @@ pub(super) struct Question {
     password: Secret,
     /// There is another password for this name.
     update: bool,
+    /// The saved login that it would replace, as it was when the question came up.
+    replaces: Option<u64>,
     pub(super) until: Instant,
     /// Since when it is in sight.
     pub(super) since: Option<Instant>,
@@ -162,7 +164,8 @@ impl Browser {
             Known::Changed(name) => (name, Some(true)),
             Known::New => (name, Some(false)),
         };
-        let question = update.map(|update| Question { origin, name, password, update, until: now + PATIENCE, since: None });
+        let replaces = self.store().passwords.at(&origin, &name);
+        let question = update.map(|update| Question { origin, name, password, update, replaces, until: now + PATIENCE, since: None });
         if let Some(t) = self.tabs.get_mut(index) {
             // The last word counts.
             t.question = question;
@@ -191,14 +194,24 @@ impl Browser {
         }
         let Some(mut q) = self.tabs.get_mut(self.active).and_then(|t| t.question.take()) else { return false };
         self.toolbar_dirty = true;
-        if answer == Answer::Save && !q.update {
-            // Another window may have saved one with this name since the question came up. That
-            // is not replaced before the user has read so.
-            let known = self.store().passwords.compare(self.shared.client.profile(), &q.origin, &q.name, &q.password);
-            if known == Known::Changed(q.name.clone()) {
-                (q.update, q.since) = (true, None);
-                if let Some(t) = self.tabs.get_mut(self.active) {
-                    t.question = Some(q);
+        if answer == Answer::Save {
+            // Another tab or window may have saved one with this name since the question came
+            // up, which is newer than this one.
+            let (now, known) = {
+                let store = self.store();
+                let known = store.passwords.compare(self.shared.client.profile(), &q.origin, &q.name, &q.password);
+                (store.passwords.at(&q.origin, &q.name), known)
+            };
+            if now.is_some() && now != q.replaces && known != Known::Same {
+                if q.update {
+                    // The same question once more would not tell him why.
+                    self.tell("Not saved: a newer password was saved since".into());
+                } else {
+                    // That is not replaced before the user has read so.
+                    (q.update, q.replaces, q.since) = (true, now, None);
+                    if let Some(t) = self.tabs.get_mut(self.active) {
+                        t.question = Some(q);
+                    }
                 }
                 return false;
             }
