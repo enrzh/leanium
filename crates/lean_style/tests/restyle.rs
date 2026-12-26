@@ -1347,7 +1347,9 @@ fn what_is_typed_changes_states_and_no_attribute_selector() {
         input[value*=c] { z-index: 9 }</style><input type=email placeholder=x>";
     let mut doc = lean_dom::parse_html(html.as_bytes(), None);
     let input = doc.descendants(doc.root()).find(|n| doc.tag_name(*n) == Some("input")).unwrap();
-    let cx = StyleContext::new(800.0, 600.0);
+    // Without them nobody knows the states of a form.
+    let states = ElementStates::new();
+    let cx = StyleContext::new(800.0, 600.0).with_states(&states);
     let sheets = collect_sheets(&doc, &cx);
     let mut map = compute_styles_with(&doc, &cx, &sheets);
     let mut z = |value: Option<&str>| {

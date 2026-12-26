@@ -122,7 +122,7 @@ fn a_script_that_sends_it_takes_the_field_away() {
         assert_eq!(p.logins(), pair("me", "made up"));
     });
     // A field that goes away without that was not sent, and one that stays neither.
-    with(FORM, |p| {
+    with(&format!("{FORM}<script>0</script>"), |p| {
         p.typed(1, "made up");
         p.eval("document.forms[0].remove()");
         assert!(p.logins().is_empty());
