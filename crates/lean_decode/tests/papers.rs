@@ -155,6 +155,29 @@ fn text_is_read_behind_the_fence() {
     assert_eq!((paper.failed(), paper.is_lost()), (0, false));
 }
 
+/// The browser is an app, where the system treats a program otherwise than where cargo puts it.
+/// So this runs the test for the text and the one for fields again, from inside of one.
+#[test]
+fn an_app_reads_text_and_draws_fields_too() {
+    let own = std::env::current_exe().unwrap();
+    let dir = std::env::temp_dir().join(format!("leanium-decode-app-{}", std::process::id()));
+    let app = dir.join("Some.app/Contents");
+    for part in ["MacOS", "Helpers"] {
+        std::fs::create_dir_all(app.join(part)).unwrap();
+    }
+    let info = "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>some</string>\
+        <key>CFBundleIdentifier</key><string>test.leanium.some</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>";
+    std::fs::write(app.join("Info.plist"), info).unwrap();
+    std::fs::copy(&own, app.join("MacOS/some")).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_leanium-decode"), app.join("Helpers/leanium-decode")).unwrap();
+    let names = ["text_is_read_behind_the_fence", "what_is_in_a_field_is_drawn_with_the_page"];
+    let out = Command::new(app.join("MacOS/some")).arg("--exact").args(names).output();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let out = out.unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && said.contains("2 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+}
+
 #[test]
 fn text_that_ends_its_process_does_not_keep_pages_from_being_drawn() {
     let _alone = alone();
