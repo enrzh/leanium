@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use lean_dom::{Document, NodeId};
 use lean_js::{
-    AnimationClock, AnimationComposite, AnimationInfo, AnimationKeyframe, AnimationNumber, AnimationRequest, AnimationTiming, BlobData, BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ChosenFile, ClipArea, CodeCache, CodeCacheKey, ContentCheck, FontOrder, FoundFont, CssValue, Databases, DialogKind, DomView, ElementLayout, FetchOptions, FetchRequest, FrameId, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsError, JsHost, JsValue, LinkSheet, LogLevel, MediaId, MediaRequest, MediaSessionInfo, MediaSupport, NavigationRequest, Permission, PermissionAsk, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, ServiceNote, SocketMessage, SocketRequest, SourceAnswer, SourceOrder, TopLayerKind, TrustedTypes, UserState, Waker, WindowMessage, WorkerRequest, WriteOutcome
+    AnimationClock, AnimationComposite, AnimationInfo, AnimationKeyframe, AnimationNumber, AnimationRequest, AnimationTiming, BlobData, BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, GlAnswer, GlAttributes, GlData, ChosenFile, ClipArea, CodeCache, CodeCacheKey, ContentCheck, FontOrder, FoundFont, CssValue, Databases, DialogKind, DomView, ElementLayout, FetchOptions, FetchRequest, FrameId, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsError, JsHost, JsValue, LinkSheet, LogLevel, MediaId, MediaRequest, MediaSessionInfo, MediaSupport, NavigationRequest, Permission, PermissionAsk, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, ServiceNote, SocketMessage, SocketRequest, SourceAnswer, SourceOrder, TopLayerKind, TrustedTypes, UserState, Waker, WindowMessage, WorkerRequest, WriteOutcome
 };
 
 /// Passes everything on to the host that it has at the moment.
@@ -426,6 +426,22 @@ impl JsHost for Relay {
 
     fn canvas_decode(&mut self, id: CanvasId, file: &[u8], max_pixels: usize) -> Option<(u32, u32)> {
         self.0.borrow_mut().canvas_decode(id, file, max_pixels)
+    }
+
+    fn draws_webgl(&mut self) -> bool {
+        self.0.borrow_mut().draws_webgl()
+    }
+
+    fn webgl_open(&mut self, id: CanvasId, width: u32, height: u32, attributes: GlAttributes) -> Option<[u32; 2]> {
+        self.0.borrow_mut().webgl_open(id, width, height, attributes)
+    }
+
+    fn webgl(&mut self, id: CanvasId, call: u32, numbers: &[f64], data: GlData) -> GlAnswer {
+        self.0.borrow_mut().webgl(id, call, numbers, data)
+    }
+
+    fn webgl_show(&mut self, id: CanvasId) -> bool {
+        self.0.borrow_mut().webgl_show(id)
     }
 
     fn measure_text(&mut self, text: &str, font: &CanvasFont) -> Option<CanvasTextMetrics> {

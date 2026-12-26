@@ -13,7 +13,7 @@ use lean_js::{
 };
 use lean_js::{BlobData, ChosenFile, Databases, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsValue, NavigationKind, NavigationRequest};
 use lean_js::{
-    BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, FontOrder, FoundFont, DomView, ElementLayout, FetchOptions, FetchRequest, JsError,
+    BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, GlAnswer, GlAttributes, GlData, ClipArea, CodeCache, CodeCacheKey, ContentCheck, FontOrder, FoundFont, DomView, ElementLayout, FetchOptions, FetchRequest, JsError,
     JsHost, LinkSheet, LogLevel, Permission, PermissionAsk, MediaId, MediaRequest, MediaSupport, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, ServiceNote, SocketMessage, SocketRequest, SourceAnswer, SourceOrder, TopLayerKind, TrustedTypes, UserState, Waker, WorkerRequest, WriteOutcome,
 };
 use lean_layout::{layout_near, BoxIndex, Change, LayoutResult, Progress, ResolvedImage, Size, Updated};
@@ -1418,6 +1418,22 @@ impl JsHost for LiveHost {
 
     fn canvas_decode(&mut self, id: CanvasId, file: &[u8], max_pixels: usize) -> Option<(u32, u32)> {
         self.shell.canvas_decode(id, file, max_pixels)
+    }
+
+    fn draws_webgl(&mut self) -> bool {
+        self.shell.draws_webgl()
+    }
+
+    fn webgl_open(&mut self, id: CanvasId, width: u32, height: u32, attributes: GlAttributes) -> Option<[u32; 2]> {
+        self.shell.webgl_open(id, width, height, attributes)
+    }
+
+    fn webgl(&mut self, id: CanvasId, call: u32, numbers: &[f64], data: GlData) -> GlAnswer {
+        self.shell.webgl(id, call, numbers, data)
+    }
+
+    fn webgl_show(&mut self, id: CanvasId) -> bool {
+        self.shell.webgl_show(id)
     }
 
     fn measure_text(&mut self, text: &str, font: &CanvasFont) -> Option<CanvasTextMetrics> {
