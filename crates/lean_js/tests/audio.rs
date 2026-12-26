@@ -155,6 +155,23 @@ fn a_context_waits_for_the_user() {
     check(&mut js, &[("got.slice(2).sort().join()", "InvalidStateError,closed,closed,ended,suspended,suspended")]);
 }
 
+/// More changes than a parameter plans.
+#[test]
+fn what_is_changed_before_a_context_runs_is_not_kept() {
+    let (mut js, _) = open();
+    run(&mut js, "var c = new AudioContext({ sampleRate: 8000 }), s = c.createConstantSource(), g = c.createGain(), a = c.createAnalyser(), o = c.createOscillator();
+        s.connect(g).connect(a).connect(c.destination); s.start();
+        for (let i = 0; i < 150000; i++) g.gain.value = i;
+        for (let i = 0; i < 1000; i++) { c.suspend(); g.gain.setTargetAtTime(i, 0, 1); }
+        const wave = c.createPeriodicWave([0, 1], [0, 0]); for (let i = 0; i < 1000; i++) o.setPeriodicWave(wave);
+        g.gain.setValueAtTime(0.25, 0)");
+    js.user_activated();
+    run(&mut js, "c.resume()");
+    until(&mut js, "c.currentTime > 0.3");
+    run(&mut js, "var d = new Float32Array(32); a.getFloatTimeDomainData(d)");
+    check(&mut js, &[("d[31]", "0.25"), ("o.type", "custom")]);
+}
+
 #[test]
 fn files_are_decoded_for_the_rate_of_the_context() {
     let (mut js, _) = open();

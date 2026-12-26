@@ -14,6 +14,11 @@ pub(crate) const SILENCE: Block = [0.0; BLOCK];
 /// Bytes that all contexts of a page, with its frames, may hold for buffers and delays, and for
 /// what offline ones compute.
 pub(crate) const MAX_HELD: usize = 512 << 20;
+/// Beyond that there is room for small things: nodes, orders and changes of parameters. So they
+/// go on when no more sound fits.
+const MAX_SMALL: usize = 256 << 20;
+/// What an order on its way or a planned change counts.
+const SMALL: usize = 256;
 
 /// What is taken of that until it is dropped.
 #[derive(Debug)]
@@ -21,7 +26,21 @@ pub(crate) struct Held(Arc<AtomicUsize>, usize);
 
 impl Held {
     pub fn take(all: &Arc<AtomicUsize>, bytes: usize) -> Option<Held> {
-        let more = |held: usize| held.checked_add(bytes).filter(|sum| *sum <= MAX_HELD);
+        Held::up_to(MAX_HELD, all, bytes)
+    }
+
+    /// For an order or a change.
+    pub fn small(all: &Arc<AtomicUsize>) -> Option<Held> {
+        Held::up_to(MAX_HELD + MAX_SMALL, all, SMALL)
+    }
+
+    /// For a node with so many parameters and outputs.
+    pub fn node(all: &Arc<AtomicUsize>, params: usize, outputs: usize) -> Option<Held> {
+        Held::up_to(MAX_HELD + MAX_SMALL, all, 1024 * (1 + params + outputs))
+    }
+
+    fn up_to(most: usize, all: &Arc<AtomicUsize>, bytes: usize) -> Option<Held> {
+        let more = |held: usize| held.checked_add(bytes).filter(|sum| *sum <= most);
         all.try_update(Ordering::Relaxed, Ordering::Relaxed, more).ok()?;
         Some(Held(all.clone(), bytes))
     }
@@ -30,6 +49,28 @@ impl Held {
 impl Drop for Held {
     fn drop(&mut self) {
         self.0.fetch_sub(self.1, Ordering::Relaxed);
+    }
+}
+
+/// A list of numbers that script has given, counted for as long as it is somewhere.
+#[derive(Debug)]
+pub(crate) struct Curve {
+    values: Vec<f32>,
+    _held: Held,
+}
+
+impl Curve {
+    pub fn take(all: &Arc<AtomicUsize>, values: Vec<f32>) -> Option<Arc<Curve>> {
+        let held = Held::take(all, values.len() * 4)?;
+        Some(Arc::new(Curve { values, _held: held }))
+    }
+}
+
+impl std::ops::Deref for Curve {
+    type Target = [f32];
+
+    fn deref(&self) -> &[f32] {
+        &self.values
     }
 }
 
@@ -684,7 +725,7 @@ pub(crate) enum Kind {
     Compressor(Compressor),
     Delay(Delay),
     Convolver(Option<Box<Room>>, usize),
-    Shaper(Option<Arc<[f32]>>),
+    Shaper(Option<Arc<Curve>>),
     Splitter,
     Merger,
     Media(Vec<Arc<dyn AudioTap>>),

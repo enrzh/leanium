@@ -4,6 +4,7 @@
 use std::f32::consts::TAU;
 use std::sync::{Arc, OnceLock};
 
+use super::nodes::Held;
 use super::param::{Block, BLOCK};
 
 /// Of a length that is a power of two.
@@ -60,11 +61,18 @@ pub(crate) const MAX_PARTIALS: usize = TABLE / 2;
 
 /// One turn of a wave, for each octave with only as many partials as there is room for.
 #[derive(Debug)]
-pub(crate) struct Wave(Vec<Vec<f32>>);
+pub(crate) struct Wave {
+    levels: Vec<Vec<f32>>,
+    /// For one that script has made.
+    _held: Option<Held>,
+}
 
 impl Wave {
+    /// What one takes: a level for each octave.
+    pub const BYTES: usize = (MAX_PARTIALS.ilog2() as usize + 1) * (TABLE + 1) * 4;
+
     /// Of these factors for cosines and sines, from the first partial on.
-    pub fn new(cos: &[f32], sin: &[f32], normalizes: bool) -> Wave {
+    pub fn new(cos: &[f32], sin: &[f32], normalizes: bool, held: Option<Held>) -> Wave {
         let fft = Fft::new(TABLE);
         let mut factor = None;
         let mut levels = Vec::new();
@@ -85,7 +93,7 @@ impl Wave {
             levels.push(re);
             most /= 2;
         }
-        Wave(levels)
+        Wave { levels, _held: held }
     }
 
     /// 1 square, 2 sawtooth, 3 triangle.
@@ -103,7 +111,7 @@ impl Wave {
                 }
             };
             let sin: Vec<f32> = (0..MAX_PARTIALS).map(part).collect();
-            Arc::new(Wave::new(&[], &sin, true))
+            Arc::new(Wave::new(&[], &sin, true, None))
         };
         KNOWN[kind as usize - 1].get_or_init(make).clone()
     }
@@ -113,7 +121,7 @@ impl Wave {
         // With so many partials all are below half the rate.
         let room = 0.5 / step.abs().max(1e-9);
         let level = (MAX_PARTIALS as f64 / room).log2().ceil().max(0.0) as usize;
-        let Some(table) = self.0.get(level) else { return 0.0 };
+        let Some(table) = self.levels.get(level) else { return 0.0 };
         let place = place * TABLE as f64;
         let i = (place as usize).min(TABLE - 1);
         table[i] + (table[i + 1] - table[i]) * (place - i as f64) as f32

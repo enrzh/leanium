@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 
 use super::fft::{Response, Wave};
-use super::nodes::{Bus, Compressor, Delay, Filter, Held, Kind, Listener, Moment, Oscillator, Panning, Pcm, Player, Seen, Times};
+use super::nodes::{Bus, Compressor, Curve, Delay, Filter, Held, Kind, Listener, Moment, Oscillator, Panning, Pcm, Player, Seen, Times};
 use super::param::{Block, Param, Shown, Step, BLOCK};
 use super::AudioTap;
 
@@ -72,6 +72,8 @@ pub(crate) struct Extra {
     pub filter: Option<(Vec<f64>, Vec<f64>)>,
     pub seen: Option<Arc<Mutex<Seen>>>,
     pub reduction: Option<Arc<std::sync::atomic::AtomicU32>>,
+    /// What the node itself is counted with.
+    pub room: Option<Held>,
 }
 
 #[derive(Debug)]
@@ -115,7 +117,7 @@ pub(crate) enum Order {
     Start { node: u32, at: f64, offset: f64, length: Option<f64> },
     Stop(u32, f64),
     Response(u32, Option<Arc<Response>>, Option<Held>),
-    Curve(u32, Option<Arc<[f32]>>),
+    Curve(u32, Option<Arc<Curve>>),
     Panning(u32, Panning),
     Tap(u32, Arc<dyn AudioTap>),
 }
@@ -139,6 +141,7 @@ struct Node {
     quiet: usize,
     /// What a room takes.
     held: Option<Held>,
+    _room: Option<Held>,
 }
 
 impl Node {
@@ -212,10 +215,12 @@ impl Engine {
             Order::Connect { from, output, to, port } => self.connect(from, output, to, port),
             Order::Disconnect { from, output, to } => self.disconnect(from, output, to),
             Order::Param { node, param, change } => {
+                let held = Held::small(&self.held);
                 let Some(param) = self.node(node).and_then(|n| n.params.get_mut(param as usize)) else { return };
                 match change {
-                    Change::Value(value, turn) => param.set(value, now, turn),
-                    Change::Plan(at, step) => param.add(at.max(now), step, now),
+                    Change::Value(..) | Change::Plan(..) if held.is_none() => {}
+                    Change::Value(value, turn) => param.set(value, now, turn, held),
+                    Change::Plan(at, step) => param.add(at.max(now), step, now, held),
                     Change::Cancel(at, holds) => param.cancel(at.max(now), holds),
                     Change::Slow(is_slow) => param.is_slow = is_slow,
                 }
@@ -331,8 +336,10 @@ impl Engine {
             is_lost: false,
             is_early: false,
             is_mute: false,
-            quiet: 0,
+            // Nothing has ever come in.
+            quiet: usize::MAX,
             held: None,
+            _room: extra.room,
         });
         let place = self.free.pop().unwrap_or_else(|| {
             self.nodes.push(None);
@@ -419,7 +426,7 @@ impl Engine {
     }
 
     /// Lets go of what script cannot reach and nobody can hear.
-    fn sweep(&mut self) {
+    pub fn sweep(&mut self) {
         loop {
             let is_gone = |place: usize, n: &Node| {
                 // What it gives to itself counts neither way.
@@ -815,6 +822,27 @@ mod tests {
         b.node(500, kind::OSCILLATOR, Extra::default());
         b.start(500, 1000.0);
         assert!(b.0.rests().is_some_and(|t| t > 900.0 && t < 1000.0));
+    }
+
+    #[test]
+    fn what_is_lost_before_it_runs_is_let_go() {
+        let mut b = Bench::new();
+        let room = b.0.held.clone();
+        for i in 1..=100 {
+            let extra = |params| Extra { room: Held::node(&room, params, 1), ..Extra::default() };
+            b.node(2 * i, kind::OSCILLATOR, extra(2));
+            b.node(2 * i + 1, kind::GAIN, extra(1));
+            b.wire(2 * i, 2 * i + 1);
+            b.wire(2 * i + 1, 0);
+            b.0.obey(Order::Curve(2 * i, Curve::take(&room, vec![0.0; 1000])));
+        }
+        b.start(2, 0.0);
+        assert_eq!(room.load(std::sync::atomic::Ordering::Relaxed), 100 * 7 * 1024);
+        b.0.obey(Order::Lost((2..=201).collect()));
+        b.0.sweep();
+        // One will be heard.
+        assert_eq!((b.0.places.len(), b.0.wires), (3, 2));
+        assert_eq!(room.load(std::sync::atomic::Ordering::Relaxed), 7 * 1024);
     }
 
     #[test]

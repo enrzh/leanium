@@ -22,7 +22,8 @@ const STUCK: Duration = Duration::from_secs(1);
 const REST: f64 = 0.2;
 
 pub(crate) enum Word {
-    Order(Order),
+    /// With what it is counted with while it waits here.
+    Order(Order, Option<Held>),
     /// Script wants it to run, or not.
     Run(bool),
     /// The page is frozen, or not any more.
@@ -110,14 +111,22 @@ pub(crate) fn run(words: &Receiver<Word>, mut engine: Engine, clock: &Clock, hos
             // The time went on without it.
             engine.frame = engine.frame.max(clock.frame(engine.rate));
         }
+        let mut is_lost = false;
         for word in first.into_iter().chain(words.try_iter()) {
             match word {
-                Word::Order(order) => engine.obey(order),
+                Word::Order(order, _held) => {
+                    is_lost |= matches!(order, Order::Lost(_));
+                    engine.obey(order);
+                }
                 Word::Run(on) => is_on = on,
                 Word::Freeze(on) => is_frozen = on,
                 Word::Wake => {}
                 Word::Render(frames, room) => return render(words, &mut engine, frames, room, ear),
             }
+        }
+        if is_lost && (!is_on || is_frozen || engine.rests().is_some()) {
+            // Otherwise it does that itself.
+            engine.sweep();
         }
         if !is_on || is_frozen {
             way = None;
@@ -255,7 +264,7 @@ mod tests {
             let ear: Ear = Box::new(move |news| if let News::Ended(ids) = news { say.send(ids).unwrap() });
             run(&words, engine, &own, &host, &ear);
         });
-        to.send(Word::Order(Order::Node { id: 0, kind: kind::DESTINATION, extra: Extra { outputs: 2, ..Extra::default() }, params: Vec::new() })).unwrap();
+        to.send(Word::Order(Order::Node { id: 0, kind: kind::DESTINATION, extra: Extra { outputs: 2, ..Extra::default() }, params: Vec::new() }, None)).unwrap();
         to.send(Word::Run(true)).unwrap();
         let count = || opened.load(std::sync::atomic::Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(100));
@@ -263,10 +272,10 @@ mod tests {
         let now = clock.frame(44_100.0);
         assert!(now > 1000, "{now}");
         let params = vec![Arc::new(Shown::new(1.0))];
-        to.send(Word::Order(Order::Node { id: 2, kind: kind::CONSTANT, extra: Extra::default(), params })).unwrap();
-        to.send(Word::Order(Order::Connect { from: 2, output: 0, to: 0, port: Port::Input(0) })).unwrap();
-        to.send(Word::Order(Order::Start { node: 2, at: 0.0, offset: 0.0, length: None })).unwrap();
-        to.send(Word::Order(Order::Stop(2, 0.05))).unwrap();
+        to.send(Word::Order(Order::Node { id: 2, kind: kind::CONSTANT, extra: Extra::default(), params }, None)).unwrap();
+        to.send(Word::Order(Order::Connect { from: 2, output: 0, to: 0, port: Port::Input(0) }, None)).unwrap();
+        to.send(Word::Order(Order::Start { node: 2, at: 0.0, offset: 0.0, length: None }, None)).unwrap();
+        to.send(Word::Order(Order::Stop(2, 0.05), None)).unwrap();
         assert_eq!(heard.recv_timeout(Duration::from_secs(5)), Ok(vec![2]));
         assert_eq!(count(), 1);
         assert!(clock.frame(44_100.0) >= now);

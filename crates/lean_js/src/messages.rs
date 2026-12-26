@@ -246,6 +246,8 @@ pub(crate) struct Family {
     databases: Mutex<HashMap<String, Arc<Databases>>>,
     /// Bytes that Web Audio holds, see `audio::nodes::Held`.
     pub sounds: Arc<AtomicUsize>,
+    /// The same for files that are to be decoded.
+    pub sound_files: Arc<AtomicUsize>,
 }
 
 impl Family {

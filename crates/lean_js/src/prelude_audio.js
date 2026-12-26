@@ -7,6 +7,7 @@
     + 'ChannelSplitterNode ChannelMergerNode MediaElementAudioSourceNode OfflineAudioCompletionEvent', () => {
     const lent = native.part(10);
     const fail = (name, why) => { throw new DOMException(why, name); };
+    const noRoom = () => fail('NotSupportedError', 'there is no memory for so much sound');
     const real = (v) => {
       v = +v;
       if (v - v !== 0) throw new TypeError('the number is not finite');
@@ -290,7 +291,7 @@
     const sendSound = (n) => {
       const b = n.sound === null ? { arrays: [], rate: 1 } : buffers.get(n.sound);
       const done = b.arrays === null ? lent.audioData(1, n.context.id, n.id, b.id, 0) : lent.audioData(0, n.context.id, n.id, b.arrays, b.rate);
-      if (!done) fail('NotSupportedError', 'there is no memory for so much sound');
+      if (!done) noRoom();
     };
     class AudioBufferSourceNode extends AudioScheduledSourceNode {
       constructor(context, options) {
@@ -348,8 +349,8 @@
       setPeriodicWave(wave) {
         const { lists, raw } = need(waves, wave);
         const n = need(nodes, this);
+        if (!lent.audioData(4, n.context.id, n.id, lists, raw)) noRoom();
         n.type = 'custom';
-        lent.audioData(4, n.context.id, n.id, lists, raw);
       }
     }
     named(OscillatorNode, 'frequency detune');
@@ -561,7 +562,7 @@
     kept(WaveShaperNode, 'curve', (v, n) => {
       const curve = v === null ? null : new Float32Array(v);
       if (curve !== null && curve.length < 2) fail('InvalidStateError', 'a curve has two values at least');
-      lent.audioData(3, n.context.id, n.id, curve === null ? [] : [curve], 0);
+      if (!lent.audioData(3, n.context.id, n.id, curve === null ? [] : [curve], 0)) noRoom();
       return curve;
     });
     kept(WaveShaperNode, 'oversample', (v) => (v === 'none' || v === '2x' || v === '4x' ? v : undefined));
@@ -722,7 +723,7 @@
       async startRendering() {
         const c = need(contexts, this);
         if (c.done !== null) fail('InvalidStateError', 'it has been started before');
-        if (!lent.audioDo(8, c.id)) fail('NotSupportedError', 'there is no memory for so much sound');
+        if (!lent.audioDo(8, c.id)) noRoom();
         c.done = Promise.withResolvers();
         open.set(c.id, c);
         later(c, 'running');

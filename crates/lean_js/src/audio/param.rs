@@ -4,6 +4,8 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use super::nodes::{Curve, Held};
+
 /// Frames that are computed at once.
 pub(crate) const BLOCK: usize = 128;
 pub(crate) type Block = [f32; BLOCK];
@@ -17,13 +19,33 @@ pub(crate) enum Step {
     Linear(f32),
     Exponential(f32),
     Target { to: f32, tau: f64 },
-    Curve { values: Arc<[f32]>, length: f64 },
+    Curve { values: Arc<Curve>, length: f64 },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct Change {
     at: f64,
     step: Step,
+    /// What it is counted with.
+    _held: Option<Held>,
+}
+
+/// Copies are there for a moment only.
+impl Clone for Change {
+    fn clone(&self) -> Change {
+        Change { at: self.at, step: self.step.clone(), _held: None }
+    }
+}
+
+impl Change {
+    /// Whether nothing is left of it if `next` comes at the same time.
+    fn is_replaced_by(&self, next: &Step) -> bool {
+        match next {
+            Step::Set(_) => !matches!(self.step, Step::Linear(_) | Step::Exponential(_)),
+            Step::Target { .. } => matches!(self.step, Step::Target { tau, .. } if tau > 0.0),
+            _ => false,
+        }
+    }
 }
 
 /// The value as script reads it: the number of its last change by script, and its bits. So
@@ -109,11 +131,11 @@ impl Plan {
             }
         }
         match self.changes.front() {
-            Some(Change { at, step: Step::Linear(to) }) => {
+            Some(Change { at, step: Step::Linear(to), .. }) => {
                 let part = ((t - self.from) / (at - self.from)).clamp(0.0, 1.0);
                 self.value + (to - self.value) * part as f32
             }
-            Some(Change { at, step: Step::Exponential(to) }) => {
+            Some(Change { at, step: Step::Exponential(to), .. }) => {
                 if self.value == 0.0 || (self.value < 0.0) != (*to < 0.0) {
                     return self.value;
                 }
@@ -160,13 +182,20 @@ impl Param {
     }
 
     /// Script has set the value.
-    pub fn set(&mut self, value: f32, now: f64, turn: u32) {
+    pub fn set(&mut self, value: f32, now: f64, turn: u32, held: Option<Held>) {
         self.turn = turn;
-        self.add(now, Step::Set(value), now);
+        self.add(now, Step::Set(value), now, held);
     }
 
-    pub fn add(&mut self, at: f64, step: Step, now: f64) {
+    pub fn add(&mut self, at: f64, step: Step, now: f64, held: Option<Held>) {
         let plan = &mut self.plan;
+        let mut place = plan.changes.partition_point(|c| c.at <= at);
+        // While the time stands still, a page may go on changing the same.
+        while let Some(last) = place.checked_sub(1).filter(|i| plan.changes[*i].at == at && plan.changes[*i].is_replaced_by(&step)) {
+            plan.changes.remove(last);
+            place = last;
+            plan.begun = true;
+        }
         if plan.changes.len() >= MAX_CHANGES {
             return;
         }
@@ -174,8 +203,7 @@ impl Param {
         if !plan.begun && plan.changes.is_empty() && matches!(step, Step::Linear(_) | Step::Exponential(_)) {
             (plan.from, plan.begun) = (now, true);
         }
-        let place = plan.changes.partition_point(|c| c.at <= at);
-        plan.changes.insert(place, Change { at, step });
+        plan.changes.insert(place, Change { at, step, _held: held });
     }
 
     /// Forgets what comes from `at` on. With `holds`, the value stays as it is then.
@@ -187,9 +215,9 @@ impl Param {
             let value = then.at(at);
             self.plan.changes.retain(|c| c.at <= at);
             match next {
-                Some(Step::Linear(_)) if !is_curve(&then) => self.add(at, Step::Linear(value), at),
-                Some(Step::Exponential(_)) if !is_curve(&then) => self.add(at, Step::Exponential(value), at),
-                _ if then.going.is_some() => self.add(at, Step::Set(value), at),
+                Some(Step::Linear(_)) if !is_curve(&then) => self.add(at, Step::Linear(value), at, None),
+                Some(Step::Exponential(_)) if !is_curve(&then) => self.add(at, Step::Exponential(value), at, None),
+                _ if then.going.is_some() => self.add(at, Step::Set(value), at, None),
                 _ => {}
             }
         } else {
@@ -241,11 +269,11 @@ mod tests {
     #[test]
     fn a_plan_is_followed() {
         let mut p = param(1.0);
-        p.add(1.0, Step::Set(0.0), 0.0);
-        p.add(2.0, Step::Linear(10.0), 0.0);
-        p.add(3.0, Step::Exponential(1000.0), 0.0);
-        p.add(4.0, Step::Target { to: 0.0, tau: 1.0 }, 0.0);
-        p.add(6.0, Step::Curve { values: [0.0, 1.0, 5.0].into(), length: 2.0 }, 0.0);
+        p.add(1.0, Step::Set(0.0), 0.0, None);
+        p.add(2.0, Step::Linear(10.0), 0.0, None);
+        p.add(3.0, Step::Exponential(1000.0), 0.0, None);
+        p.add(4.0, Step::Target { to: 0.0, tau: 1.0 }, 0.0, None);
+        p.add(6.0, Step::Curve { values: Curve::take(&Arc::default(), vec![0.0, 1.0, 5.0]).unwrap(), length: 2.0 }, 0.0, None);
         for (t, value) in [(0.5, 1.0), (1.0, 0.0), (1.5, 5.0), (2.5, 100.0), (3.5, 1000.0), (5.0, 367.8794), (6.5, 0.5), (7.5, 3.0), (9.0, 5.0)] {
             near(p.plan.at(t), value);
         }
@@ -255,14 +283,33 @@ mod tests {
     fn a_plan_can_be_cancelled() {
         let mut p = param(0.0);
         // The first ramp starts when it is planned.
-        p.add(3.0, Step::Linear(2.0), 1.0);
+        p.add(3.0, Step::Linear(2.0), 1.0, None);
         near(p.plan.at(2.0), 1.0);
         p.cancel(2.5, true);
         near(p.plan.at(2.25), 1.25);
         near(p.plan.at(9.0), 1.5);
-        p.add(10.0, Step::Set(7.0), 9.0);
+        p.add(10.0, Step::Set(7.0), 9.0, None);
         p.cancel(9.5, false);
         near(p.plan.at(11.0), 1.5);
+    }
+
+    #[test]
+    fn what_is_changed_while_the_time_stands_still_does_not_grow() {
+        let all = Arc::default();
+        let mut p = param(1.0);
+        for i in 0..1000 {
+            p.set(i as f32, 0.0, i, Held::small(&all));
+            p.add(0.0, Step::Target { to: 5.0, tau: 1.0 }, 0.0, Held::small(&all));
+            p.add(0.0, Step::Target { to: i as f32 + 1.0, tau: 1.0 }, 0.0, Held::small(&all));
+        }
+        assert_eq!(p.plan.changes.len(), 2);
+        near(p.plan.at(0.0), 999.0);
+        near(p.plan.at(100.0), 1000.0);
+        assert_eq!(all.load(Ordering::Relaxed), 0);
+        // A ramp that ends then is something else.
+        p.add(102.0, Step::Linear(3.0), 100.0, None);
+        p.add(102.0, Step::Set(7.0), 100.0, None);
+        assert_eq!(p.plan.changes.len(), 2);
     }
 
     #[test]
@@ -272,8 +319,8 @@ mod tests {
         let turn = shown.set(5.0);
         p.run(0.0, 0.001, None);
         assert_eq!(shown.get(), 5.0);
-        p.set(5.0, 0.2, turn);
-        p.add(0.2, Step::Linear(6.0), 0.2);
+        p.set(5.0, 0.2, turn, None);
+        p.add(0.2, Step::Linear(6.0), 0.2, None);
         p.run(1.0, 0.001, None);
         assert!(p.is_constant);
         assert_eq!((p.first(), shown.get()), (6.0, 6.0));

@@ -15,7 +15,7 @@ mod param;
 mod thread;
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -23,7 +23,7 @@ pub use self::clip::AudioClip;
 use self::clip::at_rate;
 use self::engine::{kind, ranges, Change, Engine, Extra, Mixing, Order, Port, MAX_CHANNELS, MAX_NODES};
 use self::fft::{Fft, Response, Wave};
-use self::nodes::{biquad, Held, Panning, Pcm, Seen, LOOK};
+use self::nodes::{biquad, Curve, Held, Panning, Pcm, Seen, LOOK};
 use self::param::{Shown, Step};
 use self::thread::{Clock, News, Word};
 use crate::bindings::{add_native, throw_dom, Args, Natives, Ret, Scope};
@@ -121,6 +121,9 @@ struct Context {
     words: Arc<Sender<Word>>,
     /// Until it runs for the first time.
     waits: Option<(Receiver<Word>, Engine)>,
+    /// The thread is there, for those who may call it from elsewhere.
+    begun: Arc<AtomicBool>,
+    held: Arc<AtomicUsize>,
     clock: Arc<Clock>,
     rate: f64,
     channels: usize,
@@ -130,13 +133,31 @@ struct Context {
 }
 
 impl Context {
-    fn order(&self, order: Order) {
-        let _ = self.words.send(Word::Order(order));
+    fn order(&mut self, order: Order) {
+        let is_lost = matches!(order, Order::Lost(_));
+        // Nobody would read them yet, and most replace what was said before.
+        if let Some((_, engine)) = &mut self.waits {
+            engine.obey(order);
+            if is_lost {
+                engine.sweep();
+            }
+            return;
+        }
+        // One that computes does not look at them any more.
+        if self.frames > 0 {
+            return;
+        }
+        let held = Held::small(&self.held);
+        // What makes room goes in any case.
+        if held.is_some() || is_lost {
+            let _ = self.words.send(Word::Order(order, held));
+        }
     }
 
     /// Starts the thread, once.
     fn begin(&mut self, id: u32, host: &Arc<dyn AudioHost>, mail: &Arc<Mailbox>) -> bool {
         let Some((words, engine)) = self.waits.take() else { return true };
+        self.begun.store(true, Ordering::Release);
         let (clock, host, mail) = (self.clock.clone(), host.clone(), Arc::downgrade(mail));
         let ear: thread::Ear = Box::new(move |news| {
             if let Some(mail) = mail.upgrade() {
@@ -148,7 +169,7 @@ impl Context {
     }
 }
 
-type Job = (u32, Vec<u8>, f64);
+type Job = (u32, Vec<u8>, f64, Held);
 
 /// Files that wait for being decoded, and whether there is a thread that does it.
 #[derive(Default)]
@@ -161,6 +182,8 @@ struct Jobs {
 pub(crate) struct Audio {
     host: Arc<dyn AudioHost>,
     held: Arc<AtomicUsize>,
+    /// The same for files that wait to be decoded.
+    files: Arc<AtomicUsize>,
     contexts: HashMap<u32, Context>,
     /// Those that script has not seen the samples of.
     buffers: HashMap<u32, (Arc<Pcm>, Option<v8::Weak<v8::Object>>)>,
@@ -219,9 +242,9 @@ impl Audio {
 
     /// Has a file decoded for a context with this rate, on a thread that ends when there is
     /// nothing more to do.
-    fn decode(&mut self, number: u32, bytes: Vec<u8>, rate: f64, mail: &Arc<Mailbox>) -> bool {
+    fn decode(&mut self, number: u32, (bytes, room): (Vec<u8>, Held), rate: f64, mail: &Arc<Mailbox>) -> bool {
         let lock = |jobs: &Arc<Mutex<Jobs>>, f: &mut dyn FnMut(&mut Jobs)| f(&mut jobs.lock().unwrap_or_else(PoisonError::into_inner));
-        let (mut job, mut is_busy, mut fits) = (Some((number, bytes, rate)), true, false);
+        let (mut job, mut is_busy, mut fits) = (Some((number, bytes, rate, room)), true, false);
         lock(&self.jobs, &mut |jobs| {
             fits = jobs.waiting.len() < MAX_JOBS;
             if fits {
@@ -239,7 +262,7 @@ impl Audio {
                 next = jobs.waiting.pop_front();
                 jobs.is_busy = next.is_some();
             });
-            let Some((number, bytes, rate)) = next else { return };
+            let Some((number, bytes, rate, _room)) = next else { return };
             let pcm = host.decode(bytes).and_then(|clip| at_rate(&clip, rate, &held));
             let Some(mail) = mail.upgrade() else { return };
             mail.push(Mail::Audio(AudioMail::Decoded(number, pcm)));
@@ -301,10 +324,11 @@ fn with<T>(shared: &Shared, f: impl FnOnce(&mut Audio) -> T) -> T {
     let audio = players.audio.get_or_insert_with(|| {
         let host = shared.host.borrow_mut().audio_host().unwrap_or_else(|| Arc::new(Nobody));
         crate::frames::set_waker(shared);
-        let held = shared.ports.borrow().family.sounds.clone();
+        let family = shared.ports.borrow().family.clone();
         Box::new(Audio {
             host,
-            held,
+            held: family.sounds.clone(),
+            files: family.sound_files.clone(),
             contexts: HashMap::new(),
             buffers: HashMap::new(),
             last: 0,
@@ -341,7 +365,7 @@ fn open(scope: Scope, args: Args, mut rv: Ret) {
             let to = Arc::downgrade(&words_in);
             audio.host.opened(Box::new(move |on| to.upgrade().is_some_and(|to| to.send(Word::Freeze(on)).is_ok())));
         }
-        let context = Context { words: words_in, waits: Some((words, engine)), clock: Arc::default(), rate, channels, frames, nodes: HashMap::new(), last: 0 };
+        let context = Context { words: words_in, waits: Some((words, engine)), begun: Arc::default(), held: audio.held.clone(), clock: Arc::default(), rate, channels, frames, nodes: HashMap::new(), last: 0 };
         audio.contexts.insert(id, context);
         id
     });
@@ -371,10 +395,11 @@ fn node(scope: Scope, args: Args, mut rv: Ret) {
         if context.nodes.len() >= MAX_NODES {
             return None;
         }
+        let params: Vec<_> = ranges(kind, context.rate as f32).iter().map(|r| Arc::new(Shown::new(r.0))).collect();
+        extra.room = Some(Held::node(&context.held, params.len(), extra.outputs.min(MAX_CHANNELS))?);
         // The first is the destination.
         context.last += 1;
         let id = context.last;
-        let params: Vec<_> = ranges(kind, context.rate as f32).iter().map(|r| Arc::new(Shown::new(r.0))).collect();
         context.order(Order::Node { id, kind, extra, params: params.clone() });
         context.nodes.insert(id, Node { kind, object, params, look, reduction });
         Some(id)
@@ -411,7 +436,7 @@ fn param(scope: Scope, args: Args, mut rv: Ret) {
             3 => Change::Plan(b, Step::Linear(a as f32)),
             4 => Change::Plan(b, Step::Exponential(a as f32)),
             5 => Change::Plan(b, Step::Target { to: a as f32, tau: c }),
-            6 => Change::Plan(b, Step::Curve { values: curve?.into(), length: c }),
+            6 => Change::Plan(b, Step::Curve { values: Curve::take(&context.held, curve?)?, length: c }),
             7 => Change::Cancel(b, false),
             8 => Change::Cancel(b, true),
             9 => Change::Slow(a != 0.0),
@@ -446,7 +471,11 @@ fn act(scope: Scope, args: Args, mut rv: Ret) {
             let may = n[0] == 0.0 || shared.state.borrow().live.activation(now).0;
             let done = may && with(shared, |audio| {
                 let Audio { contexts, host, .. } = audio;
-                contexts.get_mut(&id).is_some_and(|c| (n[0] == 0.0 || c.begin(id, host, &shared.mail)) && c.words.send(Word::Run(n[0] != 0.0)).is_ok())
+                let on = n[0] != 0.0;
+                contexts.get_mut(&id).is_some_and(|c| {
+                    // One that has never run rests already.
+                    (!on && c.waits.is_some()) || ((!on || c.begin(id, host, &shared.mail)) && c.words.send(Word::Run(on)).is_ok())
+                })
             });
             return rv.set_bool(done);
         }
@@ -466,9 +495,9 @@ fn act(scope: Scope, args: Args, mut rv: Ret) {
         11 => {
             let tap = shared.host.borrow_mut().media_tap(MediaId(n[0] as u32));
             let Some(tap) = tap else { return };
-            let to = context(scope, id, |c| Some(Arc::downgrade(&c.words)));
+            let Some((to, begun)) = context(scope, id, |c| Some((Arc::downgrade(&c.words), c.begun.clone()))) else { return };
             tap.wakes(Box::new(move || {
-                if let Some(to) = to.as_ref().and_then(std::sync::Weak::upgrade) {
+                if let Some(to) = to.upgrade().filter(|_| begun.load(Ordering::Acquire)) {
                     let _ = to.send(Word::Wake);
                 }
             }));
@@ -516,10 +545,14 @@ fn data(scope: Scope, args: Args, mut rv: Ret) {
                     Order::Response(node, Some(Arc::new(Response::new(channels, context.rate as f32, extra == 0.0))), Some(held))
                 }
             }
-            3 => Order::Curve(node, channels.pop().map(Into::into)),
+            3 => match channels.pop().map(|values| Curve::take(held, values)) {
+                Some(None) => return false,
+                curve => Order::Curve(node, curve.flatten()),
+            },
             _ => {
+                let Some(held) = Held::take(held, Wave::BYTES) else { return false };
                 let part = |i: usize| channels.get(i).and_then(|c| c.get(1..)).unwrap_or_default();
-                Order::Wave(node, Arc::new(Wave::new(part(0), part(1), extra == 0.0)))
+                Order::Wave(node, Arc::new(Wave::new(part(0), part(1), extra == 0.0, Some(held))))
             }
         });
         true
@@ -600,6 +633,9 @@ fn decode(scope: Scope, args: Args, mut rv: Ret) {
     if buffer.was_detached() {
         return throw_dom(scope, "DataCloneError", "the buffer has been taken before");
     }
+    let shared = ffi::shared(scope);
+    // Before there is a copy.
+    let Some(room) = with(shared, |audio| Held::take(&audio.files, buffer.byte_length())) else { return rv.set_uint32(0) };
     let bytes = v8::Uint8Array::new(scope, buffer, 0, buffer.byte_length()).map(|view| {
         let mut bytes = vec![0; view.byte_length()];
         view.copy_contents(&mut bytes);
@@ -609,10 +645,9 @@ fn decode(scope: Scope, args: Args, mut rv: Ret) {
         return throw_dom(scope, "DataCloneError", "the buffer cannot be taken");
     }
     let rate = number(scope, &args, 1);
-    let shared = ffi::shared(scope);
     let id = with(shared, |audio| {
         let id = audio.new_number();
-        if audio.decode(id, bytes.unwrap_or_default(), rate, &shared.mail) { id } else { 0 }
+        if audio.decode(id, (bytes.unwrap_or_default(), room), rate, &shared.mail) { id } else { 0 }
     });
     rv.set_uint32(id);
 }
