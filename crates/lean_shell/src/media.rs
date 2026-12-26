@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 use lean_dom::NodeId;
 use lean_decode::audio::Decoder;
 use lean_decode::Denied;
+use lean_ipc::stage::Film as Picture;
 use lean_js::{
     MediaFailure, MediaId, MediaPreload, MediaReadiness, MediaRequest, MediaSupport, MediaUpdate,
 };
@@ -41,6 +42,7 @@ use crate::mse::Stock;
 use crate::mse_play::Left;
 use crate::playlists::{Place, MARK, MAX_LIST};
 use crate::script_host::Bell;
+use crate::small::{shrink, Small};
 use crate::security::{
     stream_subresource, Carriage, Credentials, Destination, PageSecurity, Part, RequestMode,
     SubresourceRequest, Tainting,
@@ -52,6 +54,8 @@ use crate::webm::{begins, is_ours, Feed, Feeder};
 
 /// Players that a document has at once.
 const MAX_PLAYERS: usize = 32;
+/// What is shorter, in seconds, is nothing that the keys of the keyboard are for.
+const NOISE: f64 = 5.0;
 /// What one request asks for.
 const PIECE: usize = 2 << 20;
 /// How long a piece of a file may take.
@@ -239,6 +243,8 @@ pub(crate) struct PageMedia {
     players: HashMap<MediaId, Own>,
     /// Made with the first player.
     link: Option<(Sender<News>, Receiver<News>)>,
+    /// The film that the browser shows in a small window.
+    small: Option<Small>,
 }
 
 impl PageMedia {
@@ -448,6 +454,7 @@ impl PageMedia {
 
     /// The frames that have come since the last call.
     pub fn frames(&mut self) -> Vec<(NodeId, MediaId, Frame, bool)> {
+        let PageMedia { players, small, .. } = self;
         let take = |(&id, own): (&MediaId, &mut Own)| {
             let frame = own
                 .frame
@@ -455,9 +462,48 @@ impl PageMedia {
                 .unwrap_or_else(PoisonError::into_inner)
                 .take()?;
             own.shown = own.shown.saturating_add(1);
+            if let Some(small) = small.as_mut().filter(|s| s.film == own.element && s.free) {
+                small.next = shrink(frame.width, frame.height, &frame.pixels);
+                small.free = small.next.is_none();
+            }
             Some((own.element, id, frame, !own.opaque.load(Ordering::Acquire)))
         };
-        self.players.iter_mut().filter_map(take).collect()
+        players.iter_mut().filter_map(take).collect()
+    }
+
+    /// From now on the pictures of this film are for the small window, too.
+    pub fn show_small(&mut self, film: Option<NodeId>) {
+        self.small = film.map(|film| Small { film, next: None, free: true });
+    }
+
+    /// Whether the element has a player.
+    pub fn has(&self, film: NodeId) -> bool {
+        self.players.values().any(|own| own.element == film)
+    }
+
+    /// The next one for it.
+    pub fn take_small(&mut self) -> Option<Picture> {
+        self.small.as_mut()?.next.take()
+    }
+
+    /// It has shown the last one.
+    pub fn small_is_free(&mut self) {
+        if let Some(small) = &mut self.small {
+            small.free = true;
+        }
+    }
+
+    /// What the user would name if he was asked what plays: the film in the small window, or what
+    /// is heard and no short noise, or else what was named `last` and is still there.
+    pub fn on_stage(&self, last: Option<NodeId>) -> Option<(NodeId, State)> {
+        let of = |node: NodeId| self.states().find(|s| s.0 == node);
+        let small = self.small.as_ref().and_then(|s| of(s.film));
+        let heard = || {
+            let long = |s: &State| !s.duration.is_finite() || s.duration >= NOISE;
+            self.states().find(|(_, s)| s.playing && s.volume > 0.0 && long(s))
+        };
+        let old = || last.and_then(of).filter(|s| s.1.playing);
+        small.or_else(old).or_else(heard).or_else(|| last.and_then(of))
     }
 
     /// How many frames of a player have been shown.

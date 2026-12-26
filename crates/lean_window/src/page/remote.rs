@@ -1041,6 +1041,9 @@ impl Remote<'_> {
                 Box::new(NewPassword { field: self.login_field(&n.field), sure: n.sure, rules: n.rules })
             })),
             Tell::Words(words) => Update::Words(words.map(Box::new)),
+            // Both were measured when they were read, see `lean_ipc::stage`.
+            Tell::Playing(playing) => Update::Playing(playing.map(Box::new)),
+            Tell::Film(film) => Update::Film(Box::new(film)),
             // The origin is that of the document that the browser gave out under the number.
             Tell::Outside { url, by } => {
                 let judge = self.process.documents.get(by).filter(|j| j.may_open_tabs())?;

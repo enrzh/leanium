@@ -76,6 +76,7 @@ pub mod probe;
 pub mod shader;
 mod sheet;
 mod spelling;
+mod stage;
 #[cfg(target_os = "macos")]
 mod surface;
 mod thread_clock;
@@ -122,6 +123,7 @@ pub use title_row::{click_count, double_click_action, keep_no_state, RowAction, 
 pub use place::{locate, Place};
 #[cfg(target_os = "macos")]
 pub use power::keep_screen_on;
+pub use stage::{close_small, show_playing, show_small, small_plays, take_stage_keys, NowPlaying, StageKey};
 pub use trouble::Trouble;
 pub use watch::PressureWatch;
 pub use who::authenticate;

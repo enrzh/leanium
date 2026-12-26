@@ -311,7 +311,11 @@ takes both (`clips.rs`). VP8, which the system does not know, has a decoder of o
 (`lean_decode/src/vp8.rs`). HTTP Live Streaming plays without script: `playlists.rs` reads the lists, `ts.rs`
 pieces of MPEG-TS and plain AAC, and the thread of `hls.rs` loads pieces ahead into the stock of `mse_play.rs`,
 in the quality that the connection allows. It asks for every list, key and piece through the gate, with the
-request of the element.
+request of the element. What the page plays goes to the browser when it changes (`session/stage.rs`,
+`lean_ipc::stage`), which shows it in the system's list of what plays and takes the media keys
+(`lean_window/src/browser/stage.rs`, `lean_sys::stage`); of a private window the system hears nothing. A film
+can have a small window above all others, one for the program, after a click and until its page is gone: the
+page sends one small picture at a time (`small.rs`), and the browser checks its size and whose it is.
 
 WebGL 1 is an experiment that is off (`--webgl`, or the box in the settings), and only on
 Apple silicon. It runs in `leanium-gpu`, see above, never in the process of the browser or of a page. `lean_sys/src/shader` makes text for Metal of shaders,

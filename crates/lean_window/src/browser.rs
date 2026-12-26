@@ -55,6 +55,7 @@ pub use permissions::{Keeper, Locator, Notifier};
 pub use drag::Outlet;
 pub use outside::Opener;
 pub use spelling::{Checker, WhenChecked};
+pub use stage::{Stage, StageTools};
 
 mod access;
 mod asks;
@@ -74,6 +75,7 @@ mod passwords;
 mod permissions;
 mod pinch;
 mod spelling;
+mod stage;
 mod swipe;
 mod zoom;
 
@@ -204,6 +206,8 @@ pub struct Options {
     pub notifier: Option<Notifier>,
     /// Keeps the screen on for a page that wants that; without it none can.
     pub keeper: Option<Keeper>,
+    /// Shows what plays, and a film in a small window; without it the system hears of nothing, and no film gets one.
+    pub stage: Option<Stage>,
     /// Finds out where the user is, for pages that he lets know; without it none can.
     pub locator: Option<Locator>,
     /// The languages of the user, like `de-DE`: hosts in their scripts are shown in letters,
@@ -261,6 +265,7 @@ impl Default for Options {
             opener: None,
             notifier: None,
             keeper: None,
+            stage: None,
             locator: None,
             languages: Vec::new(),
             authenticator: None,
@@ -846,6 +851,7 @@ pub struct Browser {
     /// The picture that is to be copied.
     copy: copy::State,
     notices: permissions::State,
+    staged: stage::State,
     passwords: passwords::State,
     /// What someone reads who does not see the window.
     access: access::State,
@@ -1049,6 +1055,7 @@ impl Browser {
             menu: menu::State::default(),
             copy: copy::State::default(),
             notices: permissions::State::default(),
+            staged: stage::State::default(),
             passwords: passwords::State::default(),
             access: access::State::default(),
             spelling: spelling::State::default(),
@@ -1313,6 +1320,7 @@ impl Browser {
             self.row.wake_at(),
             self.leave_at(),
             self.wishes_at(),
+            self.stage_at(),
             self.outside_at(),
             self.passwords_at(),
             self.reading_at(),
@@ -2237,6 +2245,7 @@ impl Browser {
         self.tend_copies();
         self.tend_passwords(now);
         self.tend_wishes(now);
+        self.tend_stage();
         self.tend_outside(now);
         self.tend_question(now);
         if self.downloads.has_news() {
@@ -2783,6 +2792,8 @@ impl Browser {
             Update::Contains(yes) => self.contains = Some(yes),
             Update::Outside { to, origin } => self.heed_outside(index, from_loading, origin, to.url, now),
             Update::Permission(wish) => self.heed_wish(index, from_loading, *wish, now),
+            Update::Playing(playing) => self.heed_playing(index, from_loading, playing.map(|p| *p)),
+            Update::Film(film) => self.heed_film(index, from_loading, &film),
             Update::Leave(leave) if !from_loading => self.on_leave(index, leave, now),
             _ => {}
         }

@@ -1085,6 +1085,10 @@ impl JsHost for LiveHost {
         self.shell.media_close(id)
     }
 
+    fn media_session(&mut self, info: &lean_js::MediaSessionInfo) {
+        self.services.borrow_mut().session = Some(Box::new(info.clone()));
+    }
+
     fn audio_host(&mut self) -> Option<std::sync::Arc<dyn lean_js::AudioHost>> {
         self.shell.audio_host()
     }

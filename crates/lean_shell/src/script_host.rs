@@ -257,6 +257,8 @@ pub(crate) struct Services {
     pub scrolled: Vec<Option<NodeId>>,
     /// When the user has last clicked or typed in the document.
     pub touched: Option<Instant>,
+    /// What the page has said in `navigator.mediaSession`.
+    pub session: Option<Box<lean_js::MediaSessionInfo>>,
     /// Whether the page may show notifications, as was known when it came.
     pub notifications: lean_js::Permission,
     /// The user has done something in it at some time.
@@ -623,6 +625,7 @@ impl Services {
             scrolls: HashMap::new(),
             scrolled: Vec::new(),
             touched: None,
+            session: None,
             notifications: lean_js::Permission::Denied,
             acted: false,
         }

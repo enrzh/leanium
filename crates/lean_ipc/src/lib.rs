@@ -64,6 +64,7 @@ pub mod scene;
 pub mod secret;
 pub mod serve;
 pub mod socket;
+pub mod stage;
 pub mod still;
 pub mod turn;
 pub mod store;

@@ -84,6 +84,7 @@ mod stream;
 mod scripts;
 pub mod security;
 mod segments;
+mod small;
 mod service;
 pub mod session;
 mod shadow;

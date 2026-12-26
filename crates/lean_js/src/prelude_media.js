@@ -426,6 +426,7 @@
     let nextFrame;
     let watched = 0;
     const videoMembers = {
+      requestPictureInPicture() { return small().enter(this); },
       requestVideoFrameCallback(callback) {
         const s = stateOf(this);
         callback = forLater(callbackArg(callback));
@@ -606,6 +607,73 @@
   });
   extend('HTMLVideoElement', (p) => {
     define(p, media().videoMembers);
+    defineHandlers([p], ['enterpictureinpicture', 'leavepictureinpicture']);
+  });
+
+  // The film in a small window of the browser, one for the page. The browser
+  // says by its answer that it is over, see `hold` in prelude_more.js.
+  const small = () => {
+    the('PictureInPictureWindow');
+    return internals.small;
+  };
+  section('PictureInPictureWindow PictureInPictureEvent', () => {
+    let now = null;
+    const sizes = new WeakMap();
+    class PictureInPictureWindow extends EventTarget {
+      constructor(key) {
+        guard(key);
+        super();
+      }
+      get width() { return sizes.get(this).width; }
+      get height() { return sizes.get(this).height; }
+    }
+    defineHandlers([PictureInPictureWindow.prototype], ['resize']);
+    tag(PictureInPictureWindow);
+    class PictureInPictureEvent extends Event {
+      #pane;
+      constructor(type, init) {
+        super(type, init);
+        const pane = init?.pictureInPictureWindow;
+        if (!sizes.has(pane)) throw new TypeError('the event has no window');
+        this.#pane = pane;
+      }
+      get pictureInPictureWindow() { return this.#pane; }
+    }
+    tag(PictureInPictureEvent);
+    const say = (type, { film, pane }) => native.task(() => {
+      dispatch(film, new PictureInPictureEvent(type, { bubbles: true, pictureInPictureWindow: pane }), true);
+    });
+    const end = (entry) => {
+      if (now !== entry) return;
+      now = null;
+      sizes.set(entry.pane, { width: 0, height: 0 });
+      say('leavepictureinpicture', entry);
+    };
+    internals.small = {
+      film: () => now?.film ?? null,
+      async enter(film) {
+        const { ready, width, height } = media().stateOf(film);
+        if (now?.film === film) return now.pane;
+        if (ready === 0 || !(width > 0 && height > 0)) throw new DOMException('the film has not been loaded', 'InvalidStateError');
+        if (ownAttr(film, 'disablepictureinpicture') !== null) throw new DOMException('the element does not want that', 'InvalidStateError');
+        const entry = { film, number: 0, pane: new PictureInPictureWindow(only) };
+        entry.number = permissions().hold(8, () => end(entry), film);
+        if (entry.number === 0) throw new DOMException('the user has to ask for it', 'NotAllowedError');
+        sizes.set(entry.pane, { width: 400, height: Math.round(400 * height / width) });
+        // The browser has only one.
+        if (now !== null) end(now);
+        now = entry;
+        say('enterpictureinpicture', entry);
+        return entry.pane;
+      },
+      async leave() {
+        if (now === null) throw new DOMException('no film is in a small window', 'InvalidStateError');
+        permissions().drop(now.number);
+        rare(8).permission(9, now.number);
+        end(now);
+      },
+    };
+    return { PictureInPictureWindow, PictureInPictureEvent };
   });
 
   // What the host says of a type, with what sites ask for besides. Only what is

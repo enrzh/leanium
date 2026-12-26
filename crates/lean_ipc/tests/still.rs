@@ -660,3 +660,24 @@ fn drags() {
     there_and_back(Up::Tell(Tell::DragTold { effect: COPY, dropped: true }));
     there_and_back(Up::Tell(Tell::Outside { url: "mailto:a@b.test".into(), by: 3 }));
 }
+
+#[test]
+fn what_plays() {
+    use lean_ipc::stage::{Do, Film, Playing, MAX_HEIGHT, MAX_NAME, MAX_WIDTH, NEXT};
+    for d in [Do::Play, Do::Pause, Do::Next, Do::Previous, Do::Seek(1.5), Do::Shown, Do::Toggle] {
+        there_and_back(Down::Act(Act::Stage(d)));
+    }
+    let playing = Playing { title: "a".into(), artist: "b".into(), album: String::new(), plays: true, at: 1.5, long: 60.0, actions: NEXT };
+    there_and_back(Up::Tell(Tell::Playing(Some(playing.clone()))));
+    there_and_back(Up::Tell(Tell::Playing(None)));
+    assert!(is_refused(&Up::Tell(Tell::Playing(Some(Playing { actions: 4, ..playing.clone() })))));
+    assert!(is_refused(&Up::Tell(Tell::Playing(Some(Playing { at: -1.0, ..playing.clone() })))));
+    // A long name is cut, not refused.
+    assert!(!is_refused(&Up::Tell(Tell::Playing(Some(Playing { title: "a".repeat(MAX_NAME + 9), ..playing })))));
+    let film = |width: u32, height: u32, bytes: usize| Up::Tell(Tell::Film(Film { width, height, pixels: vec![7; bytes] }));
+    there_and_back(film(2, 3, 24));
+    there_and_back(film(MAX_WIDTH, MAX_HEIGHT, (MAX_WIDTH * MAX_HEIGHT * 4) as usize));
+    for bad in [film(2, 3, 23), film(0, 3, 0), film(MAX_WIDTH + 1, 1, (MAX_WIDTH as usize + 1) * 4), film(1, MAX_HEIGHT + 1, (MAX_HEIGHT as usize + 1) * 4)] {
+        assert!(is_refused(&bad));
+    }
+}

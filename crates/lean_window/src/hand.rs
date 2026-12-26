@@ -1,6 +1,7 @@
 //! Input and what a page wants, between the types of the engine and those of
 //! the messages to a page process. Both processes use this.
 
+use lean_dom::NodeId;
 use lean_ipc::access::MAX_WORD;
 use lean_ipc::favor::Picked;
 use lean_ipc::act::{Act, Field, Key as WireKey, Tell, MAX_PASTE, MAX_TITLE, MAX_URL};
@@ -113,6 +114,7 @@ pub fn act(command: &Command) -> Option<Act> {
         }
         Command::Look { scale, left, top } => Act::Look { scale: *scale, left: *left, top: *top },
         Command::Block((x, y)) => Act::Block(*x, *y),
+        Command::Stage(what) => Act::Stage(*what),
         Command::Respell(word) if word.len() <= MAX_WORD => Act::Respell(word.clone()),
         _ => return None,
     })
@@ -154,6 +156,7 @@ pub fn command(act: Act) -> Command {
         Act::Touch(node, touch) => Command::Touch(node, touch),
         Act::Spell(on) => Command::Spell(on),
         Act::Respell(word) => Command::Respell(word),
+        Act::Stage(what) => Command::Stage(what),
         Act::Look { scale, left, top } => Command::Look { scale, left, top },
         Act::Block(x, y) => Command::Block((x, y)),
         Act::Paste { key, mods: m, text, html } => Command::Paste { key: key_in(key), mods: mods(m), text, html },
@@ -172,6 +175,9 @@ pub(crate) fn asked(what: u8, title: String, body: String) -> PermissionAsk {
         3 => PermissionAsk::WriteClipboard(body),
         4 | 5 => PermissionAsk::StayAwake(what == 4),
         6 => PermissionAsk::Place,
+        // Which film it is only the page has to know.
+        7 => PermissionAsk::Small(Some(NodeId::DOCUMENT)),
+        8 => PermissionAsk::Small(None),
         _ => PermissionAsk::Notify { title, body },
     }
 }
@@ -222,6 +228,7 @@ pub fn tell(update: Update) -> Option<Tell> {
                 PermissionAsk::Notify { title, body } => (2, title, body),
                 PermissionAsk::WriteClipboard(text) => (3, String::new(), text),
                 PermissionAsk::Place => (6, String::new(), String::new()),
+                PermissionAsk::Small(film) => (if film.is_some() { 7 } else { 8 }, String::new(), String::new()),
                 PermissionAsk::StayAwake(on) => (if on { 4 } else { 5 }, String::new(), String::new()),
             };
             Tell::Permission { number: wish.number, what, title, body }
@@ -235,6 +242,8 @@ pub fn tell(update: Update) -> Option<Tell> {
             Tell::NewField(new.map(|n| Box::new(NewField { field: field_out(&n.field), sure: n.sure, rules: n.rules })))
         }
         Update::Words(words) => Tell::Words(words.map(|w| *w)),
+        Update::Playing(playing) => Tell::Playing(playing.map(|p| *p)),
+        Update::Film(film) => Tell::Film(*film),
         Update::Outside { to, .. } => Tell::Outside { by: led_by(&to), url: to.url },
         Update::Drag(start) => Tell::Drag(*start),
         Update::DragTold { effect, dropped } => Tell::DragTold { effect, dropped },

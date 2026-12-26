@@ -452,6 +452,7 @@
       number(p, 'width height');
       links(p, 'poster');
       bool(p, 'playsInline');
+      bool(p, 'disablePictureInPicture');
       tokenProperty(p, 'controlsList', 'controlslist', ['nodownload', 'nofullscreen', 'noremoteplayback']);
       define(p, {
         get videoWidth() { return media().stateOf(this).width; },

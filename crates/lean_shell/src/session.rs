@@ -53,6 +53,7 @@ mod play;
 mod presence;
 mod screen;
 mod sheets;
+mod stage;
 mod states;
 mod undo;
 pub(crate) mod view;
@@ -441,6 +442,8 @@ pub enum Command {
     Spell(bool),
     /// The user has chosen this for the word at the caret.
     Respell(String),
+    /// What he wants of what plays: [`Update::Playing`].
+    Stage(lean_ipc::stage::Do),
     /// The key that pastes went down, as [`Command::Key`], and the clipboard has markup too.
     Paste {
         /// The key.
@@ -582,6 +585,11 @@ pub enum Update {
     /// The words of the field that the user has just edited, after [`Command::Spell`], or
     /// that they are others now, or elsewhere.
     Words(Option<Box<Words>>),
+    /// What the page plays, when that is another thing or goes on in another way.
+    Playing(Option<Box<lean_ipc::stage::Playing>>),
+    /// The next picture of the film in the small window, see [`PermissionAsk::Small`](lean_js::PermissionAsk::Small).
+    /// Another one comes after [`Do::Shown`](lean_ipc::stage::Do::Shown).
+    Film(Box<lean_ipc::stage::Film>),
     /// The user begins to drag something of the page. The browser says with
     /// [`Command::Drag`] how that goes on, and always that it has ended.
     Drag(Box<lean_ipc::drag::Start>),
@@ -1305,6 +1313,7 @@ pub struct PageSession<'a> {
     frozen: bool,
     /// What it has put aside then.
     frost: freeze::Frost,
+    stage: stage::Stage,
     settled_pool: bool,
     updates: Vec<Update>,
     /// What was printed and waits for the browser.
@@ -1516,6 +1525,7 @@ impl<'a> PageSession<'a> {
             hidden_since: now,
             frozen: false,
             frost: freeze::Frost::default(),
+            stage: stage::Stage::default(),
             settled_pool: false,
             updates: Vec::new(),
             sheets: None,
@@ -2462,6 +2472,7 @@ impl<'a> PageSession<'a> {
                 self.updates.push(Update::Contains(all.contains(&text)));
             }
             Command::Permission { number, answer } => {
+                self.end_small(number);
                 self.stir(|js| js.permission_answered(number, answer.as_deref()));
             }
             Command::Print => self.print(Some(now)),
@@ -2471,6 +2482,7 @@ impl<'a> PageSession<'a> {
             Command::Touch(node, touch) => self.touch_node(node, touch),
             Command::Spell(on) => self.spell(on),
             Command::Respell(word) => self.respell(&word),
+            Command::Stage(what) => self.work_stage(what),
             Command::Leave => {
                 let stays = self.asks_to_stay();
                 self.updates.push(Update::Leave(!stays));
@@ -2538,6 +2550,7 @@ impl<'a> PageSession<'a> {
         self.go_again(now);
         self.tell_trouble();
         self.follow_paper();
+        self.follow_stage();
         // The longer nothing comes, the less often it is worth looking.
         self.poll = if arrived { Duration::from_millis(2) } else { (self.poll * 2).min(self.longest_poll()) };
         self.poll_at = Instant::now() + self.poll;
@@ -2615,7 +2628,10 @@ impl<'a> PageSession<'a> {
             }
         }
         let wants = std::mem::take(&mut self.view.borrow_mut().wants);
-        self.updates.extend(wants.into_iter().map(|w| Update::Permission(Box::new(w))));
+        for wish in wants {
+            self.note_small(&wish);
+            self.updates.push(Update::Permission(Box::new(wish)));
+        }
         self.follow_sheets();
         self.follow_iterations();
         if self.listens_now() != self.listens {

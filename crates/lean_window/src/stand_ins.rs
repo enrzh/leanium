@@ -12,7 +12,32 @@ use std::sync::Arc;
 
 use lean_net::Profile;
 
-use crate::{clipboard, Authenticator, Keeper, Locator, Notifier, Opener, Options, Pasteboard};
+use crate::{clipboard, Authenticator, Keeper, Locator, Notifier, Opener, Options, Pasteboard, Stage, StageTools};
+
+/// Says what the system would show of what plays.
+struct StandIn;
+
+impl StageTools for StandIn {
+    fn playing(&self, playing: Option<&lean_ipc::stage::Playing>) {
+        match playing {
+            Some(p) => eprintln!("stand-in: {:?} {}", p.title, if p.plays { "plays" } else { "rests" }),
+            None => eprintln!("stand-in: nothing plays"),
+        }
+    }
+
+    fn film(&self, film: Option<&lean_ipc::stage::Film>) -> bool {
+        if film.is_none() {
+            eprintln!("stand-in: the small window is closed");
+        }
+        true
+    }
+
+    fn plays(&self, _: bool) {}
+
+    fn pressed(&self) -> Vec<lean_sys::StageKey> {
+        Vec::new()
+    }
+}
 
 /// Says that a profile was made here, so that no other one is ever opened with this key.
 const MARK: &str = "stand-ins";
@@ -76,6 +101,7 @@ pub fn equip(options: &mut Options) {
         eprintln!("stand-in: the screen {}", if on { "stays on" } else { "may go dark" });
         true
     })));
+    options.stage = Some(Stage::new(Arc::new(StandIn)));
     options.locator = Some(Locator(Arc::new(|tell: std::sync::mpsc::Sender<Option<lean_sys::Place>>| {
         eprintln!("stand-in: a page is told where the user is");
         let _ = tell.send(Some(lean_sys::Place { latitude: 52.5, longitude: 13.4, accuracy: 50.0, at: 1.7e12, ..lean_sys::Place::default() }));
