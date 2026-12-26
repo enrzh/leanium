@@ -414,6 +414,9 @@ pub struct Document {
     targets: HashMap<NodeId, Atom>,
     /// What is in the inputs that somebody has changed, see [`Document::current_value`].
     typed: HashMap<NodeId, Box<str>>,
+    /// Inputs that were for a password and say something else now, see
+    /// [`Document::holds_password`].
+    unmasked: HashSet<NodeId>,
     /// Made with the first shadow root.
     pub(crate) shadow: Option<Box<ShadowStore>>,
     /// Made with the first range or iterator.
@@ -488,6 +491,7 @@ impl Document {
             templates: HashMap::new(),
             targets: HashMap::new(),
             typed: HashMap::new(),
+            unmasked: HashSet::new(),
             shadow: None,
             followers: None,
             names: HashMap::new(),
@@ -1160,6 +1164,9 @@ impl Document {
         match n.kind {
             Some(NodeKind::Element) => {
                 let copy = self.create_element_ns(n.ns, Atom(n.b));
+                if self.unmasked.contains(&src) {
+                    self.unmasked.insert(copy);
+                }
                 let attrs: Vec<(Namespace, Atom, String)> = self
                     .attrs(src)
                     .map(|a| (a.namespace, a.name, a.value.to_owned()))
@@ -1602,8 +1609,31 @@ impl Document {
         Ok(())
     }
 
-    /// Copies it from an element of another document.
+    /// Whether an element is an `<input type=password>` or has been one since it was made,
+    /// also if the page shows the password by giving it another type.
+    pub fn holds_password(&self, id: NodeId) -> bool {
+        self.unmasked.contains(&id) || self.is_masked(id)
+    }
+
+    /// Whether it is one now.
+    fn is_masked(&self, id: NodeId) -> bool {
+        self.tag(id) == Some(atoms::INPUT)
+            && self.is_html_element(id)
+            && self.attr(id, atoms::TYPE).is_some_and(|t| t.trim().eq_ignore_ascii_case("password"))
+    }
+
+    /// Before the type of an element changes.
+    fn note_type(&mut self, id: NodeId, key: u32) {
+        if key == AttrSlot::key(Namespace::None, atoms::TYPE) && self.is_masked(id) {
+            self.unmasked.insert(id);
+        }
+    }
+
+    /// Copies it from an element of another document, and whether it holds a password.
     pub(crate) fn copy_typed(&mut self, from: &Document, src: NodeId, copy: NodeId) {
+        if from.unmasked.contains(&src) {
+            self.unmasked.insert(copy);
+        }
         if let Some(typed) = from.typed.get(&src) {
             self.typed.insert(copy, typed.clone());
         }
@@ -1836,6 +1866,7 @@ impl Document {
         let e = self.element_slot(id)?;
         steps::add(self.elements[e].attrs_len as usize);
         let key = AttrSlot::key(namespace, name);
+        self.note_type(id, key);
         let noted = self.shadow.is_some()
             && [atoms::SLOT.0, atoms::NAME.0].contains(&key)
             && self.attr(id, name).unwrap_or("") != value;
@@ -1915,6 +1946,7 @@ impl Document {
         let Some(index) = self.slots(id).iter().position(|s| s.name == key) else {
             return Ok(false);
         };
+        self.note_type(id, key);
         let e = n.a as usize;
         let data = self.elements[e];
         let old = self.slots(id)[index];
@@ -2288,6 +2320,9 @@ impl Document {
         if !self.typed.is_empty() {
             self.typed.remove(&id);
         }
+        if !self.unmasked.is_empty() {
+            self.unmasked.remove(&id);
+        }
         match n.kind {
             None => return,
             Some(NodeKind::Text | NodeKind::Comment) => {
@@ -2370,6 +2405,7 @@ impl Document {
                 + entry(self.targets.capacity(), size_of::<(NodeId, Atom)>())
                 + entry(self.typed.capacity(), size_of::<(NodeId, Box<str>)>())
                 + self.typed.values().map(|v| v.len()).sum::<usize>()
+                + entry(self.unmasked.capacity(), size_of::<NodeId>())
                 + entry(self.names.capacity(), size_of::<((NodeId, Atom), RareName)>())
                 + self.followers.as_ref().map_or(0, |l| l.bytes())
                 + self.shadow.as_ref().map_or(0, |s| s.bytes()),
