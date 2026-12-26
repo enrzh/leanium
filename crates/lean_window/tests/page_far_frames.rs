@@ -806,6 +806,8 @@ fn a_far_frame_fills_the_screen_if_all_around_let_it() {
     t.colored((500, 300), 0xff_ffff);
     t.colored((10, 290), 0xff_0000);
     t.colored((10, 310), 0x00_aa00);
+    // A press only counts in a frame that has settled where it is.
+    t.steps();
     t.click(100.0, 315.0);
     t.titled("refused");
     assert!(t.b.fullscreen().is_none());
