@@ -925,6 +925,8 @@ pub(super) fn show(
     for piece in whole.bytes.chunks(MAX_DATA) {
         process.send(0, Down::Data(piece.to_vec()))?;
     }
+    // The page process has them; here they would stay as long as the page.
+    drop(whole.bytes);
     let fonts = fonts.get_or_insert_with(FontContext::new);
     let scene = Arc::new(Scene::new(Geometry { content: (1, 1), scale: viewport.device_pixel_ratio, shift: 0 }));
     let mut remote = Remote {

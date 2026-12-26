@@ -56,11 +56,11 @@ pub struct Whole {
 }
 
 impl Whole {
-    /// How many bytes a document of this [`kind`](Self::kind) may have.
+    /// How many bytes a document of this [`kind`](Self::kind) may have that is a page.
     pub fn most_bytes(kind: u8) -> usize {
         match kind {
             PAPER => lean_ipc::still::MAX_PAPER,
-            _ => lean_ipc::still::MAX_DOCUMENT,
+            _ => lean_ipc::still::MAX_PAGE,
         }
     }
 }
@@ -155,6 +155,13 @@ mod tests {
         };
         let client = Arc::new(Client::new(lean_net::ClientConfig::default()));
         Arrived::from_whole(&client, whole, SessionOptions::default()).unwrap()
+    }
+
+    /// Neither way of showing a page takes longer ones than the other.
+    #[test]
+    fn a_page_may_be_as_long_as_without_a_process() {
+        let here = SessionOptions::default().load.max_document_bytes;
+        assert_eq!((Whole::most_bytes(number_of(Kind::Html)), Whole::most_bytes(PAPER)), (here, here));
     }
 
     #[test]

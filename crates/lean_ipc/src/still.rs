@@ -33,9 +33,11 @@ use crate::FIRST_OWN;
 pub const BUILD: u64 = 22;
 /// Longest piece of a document.
 pub const MAX_DATA: usize = 64 << 10;
-/// Longest document.
+/// Longest document of a page, as long as one that is shown in the browser itself.
+pub const MAX_PAGE: usize = 32 << 20;
+/// Longest one of a frame, which comes in one answer.
 pub const MAX_DOCUMENT: usize = 8 << 20;
-/// Longest one that is a PDF file.
+/// Longest PDF file.
 pub const MAX_PAPER: usize = media::MAX_PAPER;
 /// Widest page that is painted, in device pixels.
 pub const MAX_WIDTH: u32 = 8192;
