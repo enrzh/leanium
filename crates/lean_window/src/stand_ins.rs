@@ -25,7 +25,7 @@ impl StageTools for StandIn {
         }
     }
 
-    fn film(&self, film: Option<&lean_ipc::stage::Film>) -> bool {
+    fn film(&self, film: Option<(&lean_ipc::stage::Film, &str)>) -> bool {
         if film.is_none() {
             eprintln!("stand-in: the small window is closed");
         }

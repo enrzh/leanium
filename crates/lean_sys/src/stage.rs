@@ -80,13 +80,14 @@ pub fn show_playing(playing: Option<NowPlaying<'_>>) {
 }
 
 /// Shows a picture of a film in the small window, which opens with the first. The pixels are
-/// opaque RGBA, in rows from the top. False if there is no window.
-pub fn show_small(width: u32, height: u32, pixels: &[u8]) -> bool {
+/// opaque RGBA, in rows from the top. `site` is whose film it is: that stands above the picture,
+/// where no film gets to. False if there is no window.
+pub fn show_small(width: u32, height: u32, pixels: &[u8], site: &str) -> bool {
     #[cfg(target_os = "macos")]
-    return mac::show_small(width, height, pixels);
+    return mac::show_small(width, height, pixels, site);
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (width, height, pixels);
+        let _ = (width, height, pixels, site);
         false
     }
 }
@@ -105,6 +106,31 @@ pub fn close_small() {
     mac::close_small();
 }
 
+/// The row above the film, with the site and the button that closes the window.
+#[cfg(target_os = "macos")]
+const BAR: f64 = 28.0;
+
+/// Where the row and the film are in a window of this size: left, bottom, width and height.
+#[cfg(target_os = "macos")]
+fn places(wide: f64, high: f64) -> [[f64; 4]; 2] {
+    let film = (high - BAR).max(0.0);
+    [[0.0, film, wide, BAR], [0.0, 0.0, wide, film]]
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_film_gets_to_the_name_of_its_site() {
+        for (wide, high) in [(400.0, 253.0), (160.0, 88.0), (400.0, 728.0)] {
+            let [bar, film] = places(wide, high);
+            assert_eq!((bar[2], bar[3], film[2]), (wide, BAR, wide));
+            assert!(film[1] + film[3] <= bar[1] && bar[1] + bar[3] <= high && film[3] > 0.0);
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod mac {
     use std::cell::RefCell;
@@ -117,7 +143,7 @@ mod mac {
     use objc2::{msg_send, sel, MainThreadMarker};
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
-    use super::{press, NowPlaying, StageKey};
+    use super::{places, press, NowPlaying, StageKey, BAR};
     use crate::mac_app::string;
 
     type Object = Retained<AnyObject>;
@@ -147,11 +173,14 @@ mod mac {
     /// The small window.
     struct Small {
         panel: Object,
+        /// Shows the film, below the row with the site.
         layer: Object,
+        /// The name of the site.
+        label: Object,
         button: Object,
         /// What the buttons call. They do not keep it.
         _target: Object,
-        size: (u32, u32),
+        site: String,
         plays: bool,
     }
 
@@ -324,7 +353,11 @@ mod mac {
         if plays { symbol("pause.fill", "Pause") } else { symbol("play.fill", "Play") }
     }
 
-    fn open(width: u32, height: u32) -> Option<Small> {
+    fn rect([x, y, wide, high]: [f64; 4]) -> CGRect {
+        CGRect::new(CGPoint::new(x, y), CGSize::new(wide, high))
+    }
+
+    fn open(width: u32, height: u32, site: &str) -> Option<Small> {
         const WIDE: f64 = 400.0;
         const EDGE: f64 = 20.0;
         const BUTTON: f64 = 32.0;
@@ -337,10 +370,18 @@ mod mac {
         const FLOATING: isize = 3;
         /// `NSWindowCollectionBehaviorCanJoinAllSpaces | …FullScreenAuxiliary`
         const EVERYWHERE: usize = 1 | 1 << 8;
-        /// Which edges give way: below and right for one at the top left; all but below for one
-        /// in the middle at the bottom.
+        /// What gives way: the edges below and right for one at the top left; all but the one below
+        /// for one in the middle at the bottom; the width and what is below for a row at the
+        /// top; width and height for the film.
         const TOP_LEFT: usize = 4 | 8;
         const BOTTOM: usize = 1 | 4 | 32;
+        const TOP: usize = 2 | 8;
+        const ALL: usize = 2 | 16;
+        /// `NSLineBreakByTruncatingHead`: the end of a name says whose it is.
+        const END: usize = 3;
+        /// The label is lower than the row, in the middle of it, right of the button.
+        const LINE: f64 = 16.0;
+        const LEFT: f64 = 36.0;
         let target = target()?;
         let black_white = class(c"NSColor")?;
         // SAFETY: this is the main thread, and the types are those of AppKit. The window is not
@@ -348,7 +389,8 @@ mod mac {
         unsafe {
             let screen: Option<Object> = msg_send![class(c"NSScreen")?, mainScreen];
             let free: CGRect = msg_send![&*screen?, visibleFrame];
-            let high = (WIDE * f64::from(height) / f64::from(width)).clamp(60.0, 700.0);
+            let high = (WIDE * f64::from(height) / f64::from(width)).clamp(60.0, 700.0) + BAR;
+            let [bar, film] = places(WIDE, high);
             let place = CGRect::new(
                 CGPoint::new(free.origin.x + free.size.width - WIDE - EDGE, free.origin.y + EDGE),
                 CGSize::new(WIDE, high),
@@ -362,16 +404,23 @@ mod mac {
             let _: () = msg_send![&*panel, setHidesOnDeactivate: false];
             let _: () = msg_send![&*panel, setBecomesKeyOnlyIfNeeded: true];
             let _: () = msg_send![&*panel, setMovableByWindowBackground: true];
-            let _: () = msg_send![&*panel, setMinSize: CGSize::new(160.0, 60.0)];
+            let _: () = msg_send![&*panel, setMinSize: CGSize::new(160.0, 60.0 + BAR)];
             let _: () = msg_send![&*panel, setTitle: &*string("Leanium")];
             let black: Object = msg_send![black_white, blackColor];
             let _: () = msg_send![&*panel, setBackgroundColor: &*black];
             let view: Option<Object> = msg_send![&*panel, contentView];
             let view = view?;
             let _: () = msg_send![&*view, setWantsLayer: true];
-            let layer: Option<Object> = msg_send![&*view, layer];
+            // The film has a view of its own, so that nothing of it is above that.
+            let empty: Allocated<AnyObject> = msg_send![class(c"NSView")?, alloc];
+            let screen: Object = msg_send![empty, initWithFrame: rect(film)];
+            let _: () = msg_send![&*screen, setAutoresizingMask: ALL];
+            let _: () = msg_send![&*screen, setWantsLayer: true];
+            let _: () = msg_send![&*view, addSubview: &*screen];
+            let layer: Option<Object> = msg_send![&*screen, layer];
             let layer = layer?;
             let _: () = msg_send![&*layer, setContentsGravity: &*string("resizeAspect")];
+            let _: () = msg_send![&*layer, setMasksToBounds: true];
             let white: Object = msg_send![black_white, whiteColor];
             let button = |picture: Object, action: Sel, x: f64, y: f64, edges: usize| -> Object {
                 let button: Object = msg_send![class(c"NSButton").unwrap_or(black_white), buttonWithImage: &*picture, target: &*target, action: action];
@@ -384,11 +433,19 @@ mod mac {
             };
             // The class is there, as the panel is.
             class(c"NSButton")?;
-            let _ = button(symbol("xmark.circle.fill", "Close")?, sel!(leaniumClose:), 6.0, high - BUTTON - 6.0, TOP_LEFT);
+            let _ = button(symbol("xmark.circle.fill", "Close")?, sel!(leaniumClose:), 2.0, high - (BAR + BUTTON) / 2.0, TOP_LEFT);
+            let label: Object = msg_send![class(c"NSTextField")?, labelWithString: &*string(site)];
+            let line = [LEFT, bar[1] + (BAR - LINE) / 2.0, WIDE - LEFT - 8.0, LINE];
+            let _: () = msg_send![&*label, setFrame: rect(line)];
+            let _: () = msg_send![&*label, setAutoresizingMask: TOP];
+            let _: () = msg_send![&*label, setLineBreakMode: END];
+            let _: () = msg_send![&*label, setTextColor: &*white];
+            let font: Object = msg_send![class(c"NSFont")?, systemFontOfSize: 12.0f64];
+            let _: () = msg_send![&*label, setFont: &*font];
+            let _: () = msg_send![&*view, addSubview: &*label];
             let button = button(face(true)?, sel!(leaniumToggle:), (WIDE - BUTTON) / 2.0, 6.0, BOTTOM);
-            let _: () = msg_send![&*panel, setContentAspectRatio: CGSize::new(f64::from(width), f64::from(height))];
             let _: () = msg_send![&*panel, orderFrontRegardless];
-            Some(Small { panel, layer, button, _target: target, size: (width, height), plays: true })
+            Some(Small { panel, layer, label, button, _target: target, site: site.to_owned(), plays: true })
         }
     }
 
@@ -429,7 +486,7 @@ mod mac {
         }
     }
 
-    pub fn show_small(width: u32, height: u32, pixels: &[u8]) -> bool {
+    pub fn show_small(width: u32, height: u32, pixels: &[u8], site: &str) -> bool {
         if MainThreadMarker::new().is_none() {
             return false;
         }
@@ -437,14 +494,14 @@ mod mac {
             let Some(image) = image(width, height, pixels) else { return false };
             SMALL.with_borrow_mut(|small| {
                 if small.is_none() {
-                    *small = open(width, height);
+                    *small = open(width, height, site);
                 }
                 let Some(s) = small else { return false };
-                // SAFETY: a layer shows an `NSImage` and retains it.
+                // SAFETY: a layer shows an `NSImage` and retains it; a label takes a string.
                 unsafe {
-                    if s.size != (width, height) {
-                        s.size = (width, height);
-                        let _: () = msg_send![&*s.panel, setContentAspectRatio: CGSize::new(f64::from(width), f64::from(height))];
+                    if s.site != site {
+                        site.clone_into(&mut s.site);
+                        let _: () = msg_send![&*s.label, setStringValue: &*string(site)];
                     }
                     let _: () = msg_send![&*s.layer, setContents: &*image];
                 }

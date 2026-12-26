@@ -24,8 +24,9 @@ const WAITING: usize = 64;
 pub trait StageTools: Send + Sync {
     /// Shows what plays, or nothing any more.
     fn playing(&self, playing: Option<&Playing>);
-    /// Shows a picture in the small window, or closes that. False if it cannot be had.
-    fn film(&self, film: Option<&Film>) -> bool;
+    /// Shows a picture in the small window with the site that it is from, always and where the film
+    /// does not get to, or closes the window. False if it cannot be had.
+    fn film(&self, film: Option<(&Film, &str)>) -> bool;
     /// Whether the film in it plays now.
     fn plays(&self, plays: bool);
     /// What the user has pressed since the last call.
@@ -45,12 +46,21 @@ impl std::fmt::Debug for Stage {
     }
 }
 
+/// Whose film is in the small window.
+#[derive(Clone, Debug, PartialEq)]
+struct Small {
+    page: PageId,
+    /// That of its wish.
+    number: u32,
+    /// As the browser knows it, and not as the page says.
+    site: String,
+}
+
 #[derive(Default)]
 struct List {
     /// The one that has begun last is the last.
     pages: Vec<(PageId, Playing)>,
-    /// The page whose film is in the small window, with the number of its wish.
-    small: Option<(PageId, u32)>,
+    small: Option<Small>,
     /// For pages, maybe of other windows.
     waiting: Vec<(PageId, Command)>,
 }
@@ -109,7 +119,7 @@ impl Stage {
 
     /// Closes the small window. The page hears of it, unless it has said so itself.
     fn close(&self, list: &mut List, tell: bool) {
-        if let Some((page, number)) = list.small.take() {
+        if let Some(Small { page, number, .. }) = list.small.take() {
             self.tools.film(None);
             if tell {
                 list.send(page, Command::Permission { number, answer: None });
@@ -121,7 +131,7 @@ impl Stage {
     fn forget(&self, page: PageId) {
         self.put(page, None);
         let mut list = self.list();
-        if list.small.is_some_and(|s| s.0 == page) {
+        if list.small.as_ref().is_some_and(|s| s.page == page) {
             self.close(&mut list, false);
         }
         list.waiting.retain(|w| w.0 != page);
@@ -130,7 +140,7 @@ impl Stage {
     /// Hands what the user has pressed to the pages that it is for.
     fn press(&self, list: &mut List) {
         for key in self.tools.pressed() {
-            let small = list.small.map(|s| s.0);
+            let small = list.small.as_ref().map(|s| s.page);
             let owner = list.owner().map(|(page, playing)| (*page, playing.plays, playing.actions));
             let mut to_owner = |what: Do, may: bool| {
                 if let Some((page, ..)) = owner.filter(|_| may) {
@@ -178,12 +188,12 @@ impl StageTools for System {
         }));
     }
 
-    fn film(&self, film: Option<&Film>) -> bool {
-        let Some(film) = film else {
+    fn film(&self, film: Option<(&Film, &str)>) -> bool {
+        let Some((film, site)) = film else {
             lean_sys::close_small();
             return true;
         };
-        lean_sys::show_small(film.width, film.height, &film.pixels)
+        lean_sys::show_small(film.width, film.height, &film.pixels, site)
     }
 
     fn plays(&self, plays: bool) {
@@ -242,7 +252,7 @@ impl Browser {
     /// A page plays something, or nothing any more.
     pub(super) fn heed_playing(&mut self, index: usize, from_loading: bool, mut playing: Option<Playing>) {
         let (Some(stage), Some(page)) = (self.options.stage.clone(), self.stage_page(index, from_loading)) else { return };
-        if stage.list().small.is_some_and(|s| s.0 == page) {
+        if stage.list().small.as_ref().is_some_and(|s| s.page == page) {
             stage.tools.plays(playing.as_ref().is_some_and(|p| p.plays));
         }
         // The system shows it on the locked screen, too.
@@ -256,14 +266,15 @@ impl Browser {
         stage.put(page, playing);
     }
 
-    /// A page wants its film in the small window, or not any more. An answer says that it is over.
-    pub(super) fn heed_small(&mut self, index: usize, from_loading: bool, number: u32, on: bool, now: Instant) {
+    /// A page of `origin` wants its film in the small window, or not any more. An answer says that it
+    /// is over.
+    pub(super) fn heed_small(&mut self, index: usize, from_loading: bool, number: u32, origin: &str, on: bool, now: Instant) {
         let (stage, page) = (self.options.stage.clone(), self.stage_page(index, from_loading));
         if !on {
             if let (Some(stage), Some(page)) = (stage, page) {
                 let mut list = stage.list();
                 // Its own only.
-                if list.small == Some((page, number)) {
+                if list.small.as_ref().is_some_and(|s| (s.page, s.number) == (page, number)) {
                     stage.close(&mut list, false);
                 }
             }
@@ -277,7 +288,8 @@ impl Browser {
             let mut list = stage.list();
             // The one that is there makes room, and hears of it.
             stage.close(&mut list, true);
-            list.small = Some((page, number));
+            let site = origin.split_once("://").map_or(origin, |o| o.1).to_owned();
+            list.small = Some(Small { page, number, site });
         }
         self.staged.note(&stage, page);
     }
@@ -286,10 +298,8 @@ impl Browser {
     pub(super) fn heed_film(&mut self, index: usize, from_loading: bool, film: &Film) {
         let (Some(stage), Some(page)) = (self.options.stage.clone(), self.stage_page(index, from_loading)) else { return };
         let mut list = stage.list();
-        if !film.is_sound() || list.small.is_none_or(|s| s.0 != page) {
-            return;
-        }
-        if stage.tools.film(Some(film)) {
+        let Some(site) = list.small.as_ref().filter(|s| film.is_sound() && s.page == page).map(|s| s.site.clone()) else { return };
+        if stage.tools.film(Some((film, &site))) {
             list.send(page, Command::Stage(Do::Shown));
         } else {
             stage.close(&mut list, true);
@@ -343,7 +353,7 @@ mod tests {
             self.say(playing.map_or("nothing".into(), |p| format!("{} {}", p.title, p.plays)));
         }
 
-        fn film(&self, film: Option<&Film>) -> bool {
+        fn film(&self, film: Option<(&Film, &str)>) -> bool {
             self.say(format!("{film:?}"));
             true
         }
@@ -353,6 +363,10 @@ mod tests {
         fn pressed(&self) -> Vec<StageKey> {
             std::mem::take(&mut self.keys.lock().unwrap())
         }
+    }
+
+    fn small(page: PageId, number: u32) -> Option<Small> {
+        Some(Small { page, number, site: "a.test".into() })
     }
 
     fn song(title: &str, plays: bool) -> Option<Playing> {
@@ -396,7 +410,7 @@ mod tests {
         let (mut one, mut other) = (State::default(), State::default());
         one.note(&stage, 1);
         stage.put(1, song("a", true));
-        stage.list().small = Some((1, 5));
+        stage.list().small = small(1, 5);
         assert_eq!(tools.said(), ["a true"]);
         let page = one.take(1).unwrap();
         drop(one);
@@ -411,7 +425,7 @@ mod tests {
     fn the_small_window_goes_with_its_page() {
         let tools = Arc::new(Tools::default());
         let stage = Stage::new(tools.clone());
-        stage.list().small = Some((1, 5));
+        stage.list().small = small(1, 5);
         tools.keys.lock().unwrap().push(StageKey::SmallClose);
         {
             let mut list = stage.list();
@@ -420,10 +434,11 @@ mod tests {
             assert!(matches!(sent[..], [Command::Stage(Do::Pause), Command::Permission { number: 5, answer: None }]));
         }
         assert_eq!(tools.said(), ["None"]);
-        stage.list().small = Some((2, 6));
+        stage.list().small = small(2, 6);
         stage.forget(1);
         assert!(stage.list().small.is_some());
         stage.forget(2);
-        assert_eq!((stage.list().small, tools.said()), (None, vec!["None".to_owned()]));
+        assert!(stage.list().small.is_none());
+        assert_eq!(tools.said(), ["None"]);
     }
 }

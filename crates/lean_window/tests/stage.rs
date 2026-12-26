@@ -58,6 +58,8 @@ struct Tools {
     /// How often the system has heard of something.
     told: Mutex<usize>,
     film: Mutex<Option<Film>>,
+    /// The site that stands above it.
+    site: Mutex<String>,
     films: Mutex<usize>,
     keys: Mutex<Vec<StageKey>>,
 }
@@ -68,8 +70,11 @@ impl StageTools for Tools {
         *self.told.lock().unwrap() += 1;
     }
 
-    fn film(&self, film: Option<&Film>) -> bool {
-        *self.film.lock().unwrap() = film.cloned();
+    fn film(&self, film: Option<(&Film, &str)>) -> bool {
+        *self.film.lock().unwrap() = film.map(|f| f.0.clone());
+        if let Some((_, site)) = film {
+            site.clone_into(&mut self.site.lock().unwrap());
+        }
         *self.films.lock().unwrap() += usize::from(film.is_some());
         true
     }
@@ -151,6 +156,7 @@ fn a_film_in_a_small_window() {
         // One picture after the other.
         t.until("pictures", |t| *t.tools.films.lock().unwrap() > 3);
         assert!(t.tools.film.lock().unwrap().as_ref().is_some_and(|f| f.is_sound() && f.pixels[0] > 200 && f.pixels[1] < 60));
+        assert_eq!(format!("http://{}", t.tools.site.lock().unwrap()), at);
         if private {
             t.press(StageKey::Next);
         } else {
