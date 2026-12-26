@@ -1908,7 +1908,9 @@ impl PageSession<'_> {
             // Script can scroll a field away from the caret.
             let shown = s.x > content.x - 1.5 && s.x < content.right() + 1.5;
             if s.top < content.bottom() && (shown || e.kind == TextKind::Area) {
-                out.caret = Some(Rect::new(within(s.x), s.top, 1.0, s.height));
+                // Beside the last letter, but not below the border or the ring.
+                let x = within(s.x).min((content.right() - 1.0).max(content.x - 1.0));
+                out.caret = Some(Rect::new(x, s.top, 1.0, s.height));
             }
             return out;
         }
