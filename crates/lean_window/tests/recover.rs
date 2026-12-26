@@ -1,8 +1,10 @@
 //! Windows that crash and come back, and the watcher that does it.
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
+use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -13,14 +15,15 @@ const WATCHER: &str = env!("CARGO_BIN_EXE_leanium-watch");
 const WINDOW: &str = env!("CARGO_BIN_EXE_leanium-window");
 
 /// A folder that goes away again. Its name is in the arguments of everything
-/// that is started, so that what is left of it can be found.
-struct Dir(PathBuf);
+/// that is started, so that what is left of it can be found among the process
+/// groups that were started for it.
+struct Dir(PathBuf, RefCell<Vec<u32>>);
 
 impl Dir {
     fn new(name: &str) -> Dir {
         let dir = std::env::temp_dir().join(format!("lean_window-recover-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        Dir(dir.canonicalize().unwrap())
+        Dir(dir.canonicalize().unwrap(), RefCell::default())
     }
 
     fn at(&self, name: &str) -> PathBuf {
@@ -39,13 +42,37 @@ impl Dir {
         path
     }
 
+    /// Starts a program in a process group of its own, in which what it starts is
+    /// as well.
+    fn start(&self, program: &mut Command) -> Child {
+        let child = program.process_group(0).spawn().unwrap();
+        self.1.borrow_mut().push(child.id());
+        child
+    }
+
+    /// The commands that run in these groups and have the folder in their arguments.
+    /// Only those are asked for: to read the arguments of any process of the system
+    /// may take as long as that one is stuck.
+    fn left(&self) -> Vec<String> {
+        let groups: Vec<String> = self.1.borrow().iter().map(u32::to_string).collect();
+        assert!(!groups.is_empty(), "nothing was started");
+        let mut ps = Command::new("ps");
+        ps.args(["-o", "command="]);
+        if cfg!(target_os = "macos") {
+            ps.args(["-g", &groups.join(",")]);
+        } else {
+            // There `-g` is for sessions.
+            ps.arg("-ax");
+        }
+        let all = String::from_utf8_lossy(&ps.output().unwrap().stdout).into_owned();
+        all.lines().filter(|l| l.contains(self.0.to_str().unwrap())).map(str::to_owned).collect()
+    }
+
     /// Waits until nothing runs any more that has the folder in its arguments.
     fn until_nobody_is_left(&self) {
         let start = Instant::now();
         loop {
-            let all = Command::new("ps").args(["-axo", "pid=,command="]).output().unwrap().stdout;
-            let all = String::from_utf8_lossy(&all).into_owned();
-            let left: Vec<&str> = all.lines().filter(|l| l.contains(self.0.to_str().unwrap())).collect();
+            let left = self.left();
             if left.is_empty() {
                 return;
             }
@@ -80,10 +107,10 @@ fn record() -> Vec<u8> {
     out
 }
 
-fn watcher(window: &Path) -> Child {
+fn watcher(dir: &Dir, window: &Path) -> Child {
     let mut c = Command::new(WATCHER);
     c.args([KEY.as_ref(), window.as_os_str(), "--size".as_ref(), "9x9".as_ref()]);
-    c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap()
+    dir.start(c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()))
 }
 
 fn saved() -> Saved {
@@ -97,7 +124,7 @@ fn the_watcher_starts_the_window_after_a_crash_only() {
     let window = dir.program("window", &format!("echo \"$@\" > {0}/args; cat > {0}/list; mv {0}/list {0}/whole", dir.0.display()));
     let list = saved().to_bytes();
     for end in [vec![], b"rubbish".to_vec(), vec![255; 300], record()[..30].to_vec()] {
-        let mut w = watcher(&window);
+        let mut w = watcher(&dir, &window);
         let mut pipe = w.stdin.take().unwrap();
         pipe.write_all(&[&list[..], &end].concat()).unwrap();
         std::thread::sleep(Duration::from_millis(50));
@@ -108,7 +135,7 @@ fn the_watcher_starts_the_window_after_a_crash_only() {
         assert!(!dir.at("args").exists(), "{end:?}");
     }
 
-    let mut w = watcher(&window);
+    let mut w = watcher(&dir, &window);
     w.stdin.take().unwrap().write_all(&[&list[..], &list, &record()].concat()).unwrap();
     assert!(w.wait().unwrap().success());
     until("the list", 20, || dir.at("whole").exists());
@@ -120,7 +147,7 @@ fn the_watcher_starts_the_window_after_a_crash_only() {
     std::fs::remove_file(dir.at("whole")).unwrap();
 
     // A list that is none: the window comes back, but empty.
-    let mut w = watcher(&window);
+    let mut w = watcher(&dir, &window);
     w.stdin.take().unwrap().write_all(&[&[9, 0, 0, 0][..], b"not a list"[..9].as_ref(), &record()].concat()).unwrap();
     assert!(w.wait().unwrap().success());
     until("the list", 20, || dir.at("whole").exists());
@@ -164,13 +191,13 @@ fn a_window_comes_back_twice() {
     script(2, "wait-loaded\nexpect-scroll 499 501\ntabs DIR/out\ntab 2\nwait 300\ntabs DIR/out\nclick 300 300\nwait-loaded\n\
                tabs DIR/out\nwait 600\ncrash b.html\nwait 20000");
     script(3, "wait 500\ntabs DIR/out\nclick 300 300\nwait-loaded\nwait 600\ncrash b.html\nwait 20000");
-    let first = Command::new(WINDOW)
-        .args(["--offscreen", "--local-only", "--recover", window.to_str().unwrap(), "--script", dir.at("1").to_str().unwrap()])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap();
-    assert!(!first.success());
+    let mut first = dir.start(
+        Command::new(WINDOW)
+            .args(["--offscreen", "--local-only", "--recover", window.to_str().unwrap(), "--script", dir.at("1").to_str().unwrap()])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null()),
+    );
+    assert!(!first.wait().unwrap().success());
     until("the third window", 60, || dir.read("out").lines().count() == 5);
     dir.until_nobody_is_left();
     assert_eq!(dir.read("n").trim(), "3", "after the third time it stays away");
@@ -193,16 +220,12 @@ fn nothing_is_left_of_a_window_that_ends() {
     let script = dir.at("script");
     for (text, kill) in [("wait 1500", false), ("wait 30000", true)] {
         std::fs::write(&script, format!("open data:text/html,x\nwait-loaded\n{text}")).unwrap();
-        let mut w = Command::new(WINDOW)
-            .args(["--offscreen", "--recover", dir.at("never").to_str().unwrap(), "--script", script.to_str().unwrap()])
-            .stdin(Stdio::null())
-            .spawn()
-            .unwrap();
-        let watchers = || {
-            let all = Command::new("ps").args(["-axo", "command="]).output().unwrap().stdout;
-            let all = String::from_utf8_lossy(&all).into_owned();
-            all.lines().filter(|l| l.starts_with(WATCHER) && l.contains(dir.0.to_str().unwrap())).count()
-        };
+        let mut w = dir.start(
+            Command::new(WINDOW)
+                .args(["--offscreen", "--recover", dir.at("never").to_str().unwrap(), "--script", script.to_str().unwrap()])
+                .stdin(Stdio::null()),
+        );
+        let watchers = || dir.left().iter().filter(|l| l.starts_with(WATCHER)).count();
         until("the watcher", 60, || watchers() == 1);
         if kill {
             w.kill().unwrap();
