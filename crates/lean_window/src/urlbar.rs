@@ -12,7 +12,7 @@ pub(crate) fn written(address: String) -> String {
 }
 
 /// Percent-encodes a query value.
-fn encode_query(text: &str) -> String {
+pub(crate) fn encode_query(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for b in text.bytes() {
         match b {

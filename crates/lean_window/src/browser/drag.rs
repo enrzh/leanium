@@ -203,7 +203,7 @@ impl Browser {
         if self.is_covered() || !self.dragging.going.as_ref().is_some_and(|g| g.over && g.dropped.is_none()) {
             return;
         }
-        let (top, bottom) = (ui::HEIGHT, self.size.1 as f32 / self.scale);
+        let (top, bottom) = (self.top(), self.size.1 as f32 / self.scale);
         let by = stride(self.pointer.1 - top, bottom - self.pointer.1);
         let old = self.scroll().0;
         if by != 0.0 {

@@ -383,7 +383,7 @@ impl Browser {
         let (w, h) = (self.size.0 as f32 / self.scale, self.size.1 as f32 / self.scale);
         let width = (w - 2.0 * PAD).clamp(200.0, WIDTH);
         let left = ((w - width) / 2.0).max(0.0).round();
-        let top = ui::HEIGHT - v.top;
+        let top = self.top() - v.top;
         let mut controls = vec![Control { deed: Deed::Search, label: "Search", area: Rect::new(left, top + 48.0, width, 30.0), look: Look::Text }];
         let mut x = left;
         let mut button = |deed, label: &'static str, y: f32| {
@@ -450,7 +450,7 @@ impl Browser {
             Card::Preview { lines, .. } => 124.0 + lines.len() as f32 * LINE,
         };
         // It is never over the bars, and its buttons are in sight as long as there is room.
-        let y = (ui::HEIGHT + 24.0).min((h - height).max(ui::HEIGHT));
+        let y = (self.top() + 24.0).min((h - height).max(self.top()));
         let mut at = x + width - PAD;
         let mut button = |deed, label: &'static str, look| {
             let wide = self.toolbar.width_of(label) + 32.0;
@@ -494,13 +494,13 @@ impl Browser {
         let v = self.vault()?;
         let (x, y) = self.pointer;
         let hit = |r: Rect| x >= r.x && x < r.right() && y >= r.y && y < r.bottom();
-        (y >= ui::HEIGHT).then(|| self.vault_places(v).controls.into_iter().find(|c| hit(c.area)).map(|c| c.deed)).flatten()
+        (y >= self.top()).then(|| self.vault_places(v).controls.into_iter().find(|c| hit(c.area)).map(|c| c.deed)).flatten()
     }
 
     /// The pointer has moved. Returns whether it is over this page, which nobody else is
     /// told of.
     pub(super) fn point_at_vault(&mut self) -> bool {
-        if self.pointer.1 < ui::HEIGHT || self.vault().is_none() {
+        if self.pointer.1 < self.top() || self.vault().is_none() {
             return false;
         }
         let hover = self.vault_hit();
@@ -513,7 +513,7 @@ impl Browser {
 
     /// The primary button went down. Returns whether that was for this page.
     pub(super) fn press_vault(&mut self, now: Instant) -> bool {
-        if self.pointer.1 < ui::HEIGHT || self.vault().is_none() {
+        if self.pointer.1 < self.top() || self.vault().is_none() {
             return false;
         }
         if let Some(deed) = self.vault_hit() {
@@ -525,7 +525,7 @@ impl Browser {
     /// Returns whether the wheel was for this page.
     pub(super) fn scroll_vault(&mut self, by: f32) -> bool {
         let Some(height) = self.vault().map(|v| self.vault_places(v).height) else { return false };
-        let room = self.size.1 as f32 / self.scale - ui::HEIGHT;
+        let room = self.size.1 as f32 / self.scale - self.top();
         if let Some(v) = self.vault_mut().filter(|v| v.card.is_none()) {
             v.top = (v.top + by).min(height - room).max(0.0);
             self.dirty = true;
@@ -573,7 +573,7 @@ impl Browser {
     pub(super) fn vault_key(&mut self, key: &Key, mods: Mods, again: bool, now: Instant) -> bool {
         let Some(v) = self.vault() else { return false };
         let (focus, has_card) = (v.focus, v.card.is_some());
-        let view = (self.size.1 as f32 / self.scale - ui::HEIGHT - 40.0).max(ENTRY);
+        let view = (self.size.1 as f32 / self.scale - self.top() - 40.0).max(ENTRY);
         self.dirty = true;
         match key {
             Key::Tab if !mods.primary() => self.step_vault(mods.shift),
@@ -644,7 +644,7 @@ impl Browser {
         if let Some(v) = self.vault_mut() {
             v.focus = deed;
         }
-        let over = area.y - PAD - ui::HEIGHT;
+        let over = area.y - PAD - self.top();
         let under = area.bottom() + PAD - bottom;
         if places.card.is_none() && (over < 0.0 || under > 0.0) {
             self.scroll_vault(if over < 0.0 { over } else { under });
@@ -825,10 +825,10 @@ impl Browser {
     /// The page, to be drawn above the empty one.
     pub(super) fn vault_picture(&self) -> Option<Above> {
         let v = self.vault()?;
-        let (w, h) = (self.size.0 as f32 / self.scale, (self.size.1 as f32 / self.scale - ui::HEIGHT).max(1.0));
+        let (w, h) = (self.size.0 as f32 / self.scale, (self.size.1 as f32 / self.scale - self.top()).max(1.0));
         let p = self.vault_places(v);
         let (t, mut l) = (&self.toolbar, DisplayList::new());
-        let up = |y: f32| y - ui::HEIGHT;
+        let up = |y: f32| y - self.top();
         l.fill_rect(Rect::new(0.0, 0.0, w, h), t.colors.surface);
         t.text(&mut l, "Passwords", 22.0, p.left, 26.0 - v.top, t.colors.ink);
         let empty = {
@@ -905,7 +905,7 @@ impl Browser {
         let v = self.vault()?;
         let places = self.vault_places(v);
         let (w, h) = (self.size.0 as f32 / self.scale, self.size.1 as f32 / self.scale);
-        let all = Rect::new(0.0, ui::HEIGHT, w, (h - ui::HEIGHT).max(0.0));
+        let all = Rect::new(0.0, self.top(), w, (h - self.top()).max(0.0));
         let title = match &v.card {
             None => "Passwords",
             Some(Card::Edit { id: None, .. }) => "Add a password",

@@ -157,6 +157,12 @@ impl Browser {
                     store.settings.page_processes = Some(value == "on").filter(|on| *on != crate::settings::PAGE_PROCESSES);
                     true
                 }
+                "bookmark-bar" if matches!(value, "on" | "off") => {
+                    store.settings.bookmark_bar = value == "on";
+                    // The other windows follow.
+                    (self.waker)();
+                    true
+                }
                 "webgl" if matches!(value, "on" | "off") => {
                     store.settings.webgl = value == "on";
                     true
@@ -307,7 +313,7 @@ impl Browser {
         if !self.suggesting() {
             return None;
         }
-        let (x, y) = (self.pointer.0 - ui::URL_X, self.pointer.1 - ui::HEIGHT);
+        let (x, y) = (self.pointer.0 - ui::URL_X, self.pointer.1 - self.top());
         if !(0.0..self.list_width()).contains(&x) || y < 0.0 {
             return None;
         }
@@ -363,7 +369,7 @@ impl Browser {
         let marked = (self.user.at.unwrap_or(usize::MAX), 0);
         let (pixels, size) = self.toolbar.list(&rows, marked, rows.len(), self.list_width(), self.scale);
         let px = |v: f32| (v * self.scale).round() as i32;
-        Some(Above::new((px(ui::URL_X), px(ui::HEIGHT)), pixels, size.0))
+        Some(Above::new((px(ui::URL_X), px(self.top())), pixels, size.0))
     }
 
     /// Writes the rest of the host that the user goes to most behind what he has typed. It is

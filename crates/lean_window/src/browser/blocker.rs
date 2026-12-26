@@ -45,7 +45,7 @@ impl Browser {
     pub(super) fn press_refusals(&mut self, x: f32, now: Instant) -> bool {
         let width = self.size.0 as f32 / self.scale - if self.downloads.is_empty() { 0.0 } else { ui::BUTTON };
         let free = !self.focused && self.find.is_none() && self.zoom_notice().is_none() && self.bar_question().is_none();
-        if !free || self.refused.is_none() || !ui::on_refusals(width, x) {
+        if !free || self.refused.is_none() || !ui::on_refusals(width - self.star_room(), x) {
             return false;
         }
         self.switch_blocker(now);

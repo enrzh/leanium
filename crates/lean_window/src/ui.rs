@@ -26,6 +26,9 @@ const TOOLBAR: f32 = 40.0;
 /// Height of both.
 pub const HEIGHT: f32 = TABS + TOOLBAR;
 
+/// Height of the bookmark bar, which is below them if the user wants it.
+pub const MARKS: f32 = 28.0;
+
 /// Height of an entry in the list of a `<select>`.
 pub const ROW: f32 = 22.0;
 
@@ -60,6 +63,22 @@ pub enum Zone {
     UrlBar,
     /// Opens the list of downloads.
     Downloads,
+    /// The star at the end of the address: the page is a bookmark, or becomes one.
+    Star,
+    /// A page or a folder in the bookmark bar.
+    Mark(usize),
+    /// The rest of them, for which there is no room.
+    MoreMarks,
+}
+
+/// Something in the bookmark bar.
+pub struct Marked {
+    /// What is written there.
+    pub label: String,
+    /// Where it is in the window.
+    pub area: Rect,
+    /// What it is.
+    pub zone: Zone,
 }
 
 /// The picture of a tab.
@@ -118,6 +137,10 @@ pub struct State<'a> {
     pub asks: Option<&'a Asks>,
     /// The window keeps nothing.
     pub private: bool,
+    /// Whether the page is a bookmark, if it can be one.
+    pub star: Option<bool>,
+    /// The bookmark bar, if there is one.
+    pub marks: Option<&'a [Marked]>,
 }
 
 /// A question to the user.
@@ -245,6 +268,14 @@ pub(crate) fn on_refusals(width: f32, x: f32) -> bool {
     width - 8.0 - URL_X > 2.0 * REFUSALS && (width - 8.0 - REFUSALS..width - 8.0).contains(&x)
 }
 
+/// Room for the star at the end of the address field, and the least width of a field with one.
+const STAR: (f32, f32) = (28.0, 160.0);
+
+/// How much of the address field the star takes. `width` is without what is right of the field.
+pub(crate) fn star_room(width: f32) -> f32 {
+    if width - 8.0 - URL_X > STAR.1 { STAR.0 } else { 0.0 }
+}
+
 /// Where the tabs begin, and how much of the strip is left behind the last thing in it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ends {
@@ -334,6 +365,11 @@ pub(crate) fn place_of(zone: Zone, width: f32, ends: Ends, tabs: usize, download
             Rect::new(URL_X, TABS + 5.0, (end - URL_X).max(0.0), 30.0)
         }
         Zone::Downloads => Rect::new(width - 3.0 - BUTTON, TABS + 5.0, 30.0, 30.0),
+        Zone::Star => {
+            let end = width - if downloads { BUTTON } else { 0.0 };
+            Rect::new(end - 8.0 - STAR.0, TABS + 5.0, star_room(end), 30.0)
+        }
+        Zone::Mark(_) | Zone::MoreMarks => Rect::new(0.0, HEIGHT, width, MARKS),
     }
 }
 
@@ -523,16 +559,20 @@ impl Toolbar {
         self.keep_icons(s.icons);
         let w = width as f32 / scale;
         let mut l = DisplayList::new();
+        let high = HEIGHT + if s.marks.is_some() { MARKS } else { 0.0 };
         if let Some(name) = s.full {
-            l.fill_rect(Rect::new(0.0, 0.0, w, HEIGHT), NOTICE);
+            l.fill_rect(Rect::new(0.0, 0.0, w, high), NOTICE);
             let name = self.who(name, w - 32.0);
             self.centered(&mut l, &name, TEXT, Rect::new(0.0, 12.0, w, 22.0), ON_NOTICE);
             self.centered(&mut l, ESCAPE, TEXT, Rect::new(0.0, 38.0, w, 22.0), ON_NOTICE);
-            return self.keep(&l, width, scale);
+            return self.keep(&l, width, high, scale);
         }
         let (strip, ink, hover) = if s.private { (c.private, c.on_private, c.private_hover) } else { (c.strip, c.ink, c.hover) };
         l.fill_rect(Rect::new(0.0, 0.0, w, TABS), strip);
         l.fill_rect(Rect::new(0.0, TABS, w, TOOLBAR), c.surface);
+        if let Some(marks) = s.marks {
+            self.marks(&mut l, marks, s.hover, w);
+        }
 
         let left = s.ends.left;
         let tw = s.ends.tab_width(w, s.tabs.len());
@@ -611,8 +651,8 @@ impl Toolbar {
                 Asks::Password(asks) => self.question(&mut l, asks, rest),
                 Asks::Permission(wish) => self.wish(&mut l, wish, rest),
             }
-            l.fill_rect(Rect::new(0.0, HEIGHT - 1.0, w, 1.0), c.strip);
-            return self.keep(&l, width, scale);
+            l.fill_rect(Rect::new(0.0, high - 1.0, w, 1.0), c.strip);
+            return self.keep(&l, width, high, scale);
         }
         let (edit, focused) = s.find.map_or((s.edit, s.focused), |f| (f.edit, f.focused));
         if focused {
@@ -628,7 +668,16 @@ impl Toolbar {
             l.fill_rounded_rect(field, CornerRadii::uniform(15.0), c.field);
         }
         let text = edit.text();
-        let mut room = (field.width - 28.0).max(0.0);
+        let star = s.star.filter(|_| s.find.is_none() && !focused && field.width > STAR.1);
+        let right = field.right() - if star.is_some() { STAR.0 } else { 0.0 };
+        let mut room = (right - field.x - 28.0).max(0.0);
+        if let Some(kept) = star {
+            let r = Rect::new(right + 1.0, field.y + 2.0, 26.0, 26.0);
+            if s.hover == Some(Zone::Star) {
+                l.fill_rounded_rect(r, CornerRadii::uniform(13.0), c.hover);
+            }
+            self.centered(&mut l, if kept { "★" } else { "☆" }, 15.0, r, if kept { c.link } else { c.ink });
+        }
         if let Some(f) = &s.find {
             let end = Rect::new(field.right() - 28.0, field.y, 28.0, field.height);
             self.centered(&mut l, "×", 15.0, end, c.ink);
@@ -639,11 +688,11 @@ impl Toolbar {
         } else {
             let zoom = s.zoom.map(|percent| (format!("{percent} %"), c.link));
             // The count stands at the end, where `on_refusals` looks for it.
-            let refused = s.refused.filter(|_| zoom.is_none() && !focused && field.width > 2.0 * REFUSALS);
+            let refused = s.refused.filter(|_| zoom.is_none() && !focused && right - field.x > 2.0 * REFUSALS);
             if let Some((count, is_off)) = refused {
                 let says = if is_off { "Blocker off".to_owned() } else { format!("{count} blocked") };
                 let wide = self.width_of(&says);
-                self.text(&mut l, &says, TEXT, field.right() - wide - 14.0, field.y + 15.0, c.faint);
+                self.text(&mut l, &says, TEXT, right - wide - 14.0, field.y + 15.0, c.faint);
                 room = (room - REFUSALS).max(0.0);
             }
             for (says, color) in s.private.then(|| (PRIVATELY.to_owned(), c.private_word)).into_iter().chain(zoom) {
@@ -687,8 +736,22 @@ impl Toolbar {
             l.fill_rect(Rect::new(x + caret, field.y + 6.0, 1.0, 18.0), c.ink);
         }
         l.pop_clip();
-        l.fill_rect(Rect::new(0.0, HEIGHT - 1.0, w, 1.0), c.strip);
-        self.keep(&l, width, scale);
+        l.fill_rect(Rect::new(0.0, high - 1.0, w, 1.0), c.strip);
+        self.keep(&l, width, high, scale);
+    }
+
+    /// The bookmark bar.
+    fn marks(&self, l: &mut DisplayList, marks: &[Marked], hover: Option<Zone>, w: f32) {
+        let c = self.colors;
+        l.fill_rect(Rect::new(0.0, HEIGHT, w, MARKS), c.surface);
+        for m in marks {
+            if hover == Some(m.zone) {
+                l.fill_rounded_rect(m.area, CornerRadii::uniform(6.0), c.hover);
+            }
+            l.push_clip_rect(Rect::new(m.area.x + 7.0, m.area.y, (m.area.width - 14.0).max(0.0), m.area.height));
+            self.text(l, &m.label, 12.0, m.area.x + 8.0, m.area.y + m.area.height / 2.0, c.ink);
+            l.pop_clip();
+        }
     }
 
     /// The question of a page. Neither answer stands out.
@@ -777,8 +840,8 @@ impl Toolbar {
         starts.find(|t| self.width_of(t) <= room).unwrap_or_default()
     }
 
-    fn keep(&mut self, l: &DisplayList, width: u32, scale: f32) {
-        let height = (HEIGHT * scale).round() as u32;
+    fn keep(&mut self, l: &DisplayList, width: u32, high: f32, scale: f32) {
+        let height = (high * scale).round() as u32;
         if let Ok(p) = render(l, &self.images, &self.fonts, width, height, scale, self.colors.surface) {
             self.pixels = to_argb(p.data());
             self.size = (width, height);
@@ -1046,6 +1109,8 @@ mod tests {
             refused: Some((3, false)),
             asks: None,
             private: false,
+            star: None,
+            marks: None,
         };
         t.draw(&state, 1600, 2.0);
         let (pixels, size) = (t.pixels().pixels, t.size());
@@ -1075,6 +1140,15 @@ mod tests {
         assert!(t.pixels().pixels.contains(&0xff1a_73e8), "outline");
         let at = |x| wish_answer_at(800.0 - BUTTON, x);
         assert_eq!([at(640.0), at(720.0), at(300.0)], [Some(true), Some(false), None]);
+        // The star, and the bar below.
+        t.draw(&State { focused: false, ..state }, 1600, 2.0);
+        let without = t.pixels().pixels.to_vec();
+        t.draw(&State { focused: false, star: Some(false), ..state }, 1600, 2.0);
+        assert!(t.pixels().pixels != without);
+        let marks = [Marked { label: "News".into(), area: Rect::new(8.0, HEIGHT + 2.0, 60.0, 24.0), zone: Zone::Mark(0) }];
+        t.draw(&State { focused: false, marks: Some(&marks), ..state }, 1600, 2.0);
+        assert_eq!(t.size(), (1600, 204));
+        assert!(t.pixels().pixels[1600 * 150..1600 * 200].iter().any(|p| *p != 0xffff_ffff), "its label");
         // The same in the other look, of which nothing is left in the first one.
         t.colors = colors::of(true);
         t.draw(&State { focused: false, asks: None, ..state }, 1600, 2.0);

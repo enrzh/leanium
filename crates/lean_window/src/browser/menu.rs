@@ -16,6 +16,7 @@ use crate::page::PageId;
 use crate::ui;
 use crate::urlbar::search_for;
 
+mod marks;
 mod tab;
 
 /// A page that takes longer to say what is there gets no menu any more.
@@ -47,6 +48,8 @@ enum Deed {
     Print,
     /// Something with the tab that the menu is about.
     Tab(tab::TabDeed),
+    /// Something with bookmarks.
+    Mark(marks::MarkDeed),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -61,6 +64,8 @@ struct Entry {
 enum About {
     Page(PageId),
     Tab(TabNumber),
+    /// Something of the window that is there with any page.
+    Window,
 }
 
 struct Open {
@@ -183,6 +188,16 @@ impl Browser {
         self.show_menu(About::Page(page), at, entries);
     }
 
+    /// The keyboard is for a menu of the window now, and not for the address any more.
+    fn take_keyboard(&mut self) {
+        if let Some(f) = &mut self.find {
+            self.toolbar_dirty |= std::mem::take(&mut f.focused);
+        }
+        if std::mem::take(&mut self.focused) {
+            self.sync_address();
+        }
+    }
+
     fn show_menu(&mut self, about: About, at: (f32, f32), entries: Vec<Entry>) {
         let widest = entries.iter().map(|e| self.toolbar.width_of(&e.label)).fold(0.0, f32::max);
         let width = (widest + 20.0).clamp(WIDTH.0, WIDTH.1);
@@ -195,6 +210,7 @@ impl Browser {
         self.menu.open.as_ref().is_some_and(|m| match m.about {
             About::Page(page) => self.shown().is_some_and(|s| s.page.id == page),
             About::Tab(tab) => self.place_of_tab(tab).is_some(),
+            About::Window => true,
         })
     }
 
@@ -219,7 +235,7 @@ impl Browser {
         let (w, h) = (self.size.0 as f32 / self.scale, self.size.1 as f32 / self.scale);
         let (width, height) = (m.width.min(w), m.entries.len() as f32 * ui::ROW);
         let left = m.at.0.min(w - width).max(0.0);
-        let top = m.at.1.min(h - height).max(ui::HEIGHT);
+        let top = m.at.1.min(h - height).max(self.top());
         Some(Rect::new(left, top, width, height))
     }
 
@@ -234,7 +250,7 @@ impl Browser {
         let (x, y) = (self.pointer.0 - r.x, self.pointer.1 - r.y);
         let inside = x >= 0.0 && y >= 0.0 && x < r.width && y < r.height;
         let row = (y.max(0.0) / ui::ROW) as usize;
-        (inside && self.pointer.1 >= ui::HEIGHT && row < self.menu.open.as_ref()?.entries.len()).then_some(row)
+        (inside && self.pointer.1 >= self.top() && row < self.menu.open.as_ref()?.entries.len()).then_some(row)
     }
 
     /// The menu, to be drawn above the page.
@@ -365,6 +381,7 @@ impl Browser {
                     self.do_to_tab(tab, deed, now);
                 }
             }
+            Deed::Mark(deed) => self.do_to_mark(deed, now),
         }
         true
     }

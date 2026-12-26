@@ -58,9 +58,9 @@ struct Parts {
     stop: Option<Rect>,
 }
 
-fn parts(a: &Asked, window: f32) -> Parts {
+fn parts(a: &Asked, window: f32, top: f32) -> Parts {
     let width = (window - 16.0).clamp(200.0, WIDTH);
-    let (x, y) = (((window - width) / 2.0).max(0.0).round(), ui::HEIGHT + 12.0);
+    let (x, y) = (((window - width) / 2.0).max(0.0).round(), top + 12.0);
     let (left, inner) = (x + PAD, width - 2.0 * PAD);
     let mut at = y + PAD + 28.0 + a.lines.len() as f32 * LINE + 8.0;
     let mut row = |shown: bool, height: f32| {
@@ -150,7 +150,7 @@ impl Browser {
     /// What is asked in the tab in front.
     pub(super) fn dialog_parts(&self) -> Option<Said<'_>> {
         let a = self.asked()?;
-        let p = parts(a, self.size.0 as f32 / self.scale);
+        let p = parts(a, self.size.0 as f32 / self.scale, self.top());
         Some(Said {
             origin: &a.question.origin,
             message: &a.question.message,
@@ -272,7 +272,7 @@ impl Browser {
         let window = self.size.0 as f32 / self.scale;
         let (x, y) = self.pointer;
         let hit = |r: Rect| x >= r.x && x < r.right() && y >= r.y && y < r.bottom();
-        let Some(p) = self.asked().map(|a| parts(a, window)) else { return };
+        let Some(p) = self.asked().map(|a| parts(a, window, self.top())) else { return };
         if hit(p.ok) {
             self.answer_dialog(true, false);
         } else if p.cancel.is_some_and(hit) {
@@ -287,7 +287,7 @@ impl Browser {
 
     pub(super) fn dialog_picture(&self) -> Option<Above> {
         let a = self.asked()?;
-        let p = parts(a, self.size.0 as f32 / self.scale);
+        let p = parts(a, self.size.0 as f32 / self.scale, self.top());
         let t = &self.toolbar;
         let c = t.colors;
         let at = |r: Rect| Rect::new(r.x - p.all.x, r.y - p.all.y, r.width, r.height);

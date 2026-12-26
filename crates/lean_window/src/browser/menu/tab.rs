@@ -41,13 +41,7 @@ impl Browser {
         }
         let Some(tab) = self.tabs.get(index) else { return };
         let (number, can_copy) = (tab.number, tab.copied().is_some());
-        // The keyboard is for the menu now.
-        if let Some(f) = &mut self.find {
-            self.toolbar_dirty |= std::mem::take(&mut f.focused);
-        }
-        if std::mem::take(&mut self.focused) {
-            self.sync_address();
-        }
+        self.take_keyboard();
         let entries = entries(index, self.tabs.len(), can_copy, self.house.has_closed());
         self.show_menu(About::Tab(number), self.pointer, entries);
     }

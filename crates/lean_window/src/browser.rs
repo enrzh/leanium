@@ -69,6 +69,7 @@ mod leave;
 mod list;
 mod lens;
 mod lost;
+mod marks;
 mod menu;
 mod outside;
 mod passwords;
@@ -855,6 +856,8 @@ pub struct Browser {
     notices: permissions::State,
     /// Pages that did not come.
     trouble: trouble::State,
+    /// The bookmark bar.
+    marks: marks::State,
     passwords: passwords::State,
     /// What someone reads who does not see the window.
     access: access::State,
@@ -1059,6 +1062,7 @@ impl Browser {
             copy: copy::State::default(),
             notices: permissions::State::default(),
             trouble: trouble::State::default(),
+            marks: marks::State::default(),
             passwords: passwords::State::default(),
             access: access::State::default(),
             spelling: spelling::State::default(),
@@ -1148,7 +1152,9 @@ impl Browser {
             stats: FrameStats::default(),
         };
         b.toolbar.colors = colors::of(b.dark);
+        b.marks.on = b.home_store().settings.bookmark_bar;
         b.set_size(size, scale);
+        b.tend_marks(Instant::now());
         b.furnish(what, Instant::now());
         b
     }
@@ -1211,6 +1217,11 @@ impl Browser {
             return;
         }
         self.set_size(size, scale);
+        self.lay_out_again(now);
+    }
+
+    /// The page has another part of the window than before.
+    fn lay_out_again(&mut self, now: Instant) {
         self.resize_at.get_or_insert(now);
         self.resized.0.get_or_insert(now);
         self.resized_at = Some(now);
@@ -1221,7 +1232,7 @@ impl Browser {
     }
 
     fn toolbar_px(&self) -> i32 {
-        (ui::HEIGHT * self.scale).round() as i32
+        (self.top() * self.scale).round() as i32
     }
 
     /// The part of the window below the toolbar, in device pixels.
@@ -2131,10 +2142,15 @@ impl Browser {
         if self.fullscreen().is_some() {
             return None;
         }
+        if self.in_marks(y) {
+            return self.mark_at(x, y);
+        }
         let width = self.size.0 as f32 / self.scale;
         // The button for the downloads is at the end of the lower bar only.
         let button = if self.downloads.is_empty() || y < ui::TABS { 0.0 } else { ui::BUTTON };
+        let on_star = |zone: &Zone| *zone == Zone::UrlBar && x >= width - button - 8.0 - self.star_room();
         ui::zone_at(width - button, self.ends, self.tabs.len(), x, y)
+            .map(|zone| if on_star(&zone) { Zone::Star } else { zone })
             .or_else(|| (!self.downloads.is_empty() && ui::on_downloads(width, x, y)).then_some(Zone::Downloads))
     }
 
@@ -2166,7 +2182,7 @@ impl Browser {
     }
 
     fn list_at(&self) -> Option<(f32, f32)> {
-        (!self.downloads.is_empty()).then(|| ((self.size.0 as f32 / self.scale - ui::list_size(0).0 - 8.0).max(0.0), ui::HEIGHT + 4.0))
+        (!self.downloads.is_empty()).then(|| ((self.size.0 as f32 / self.scale - ui::list_size(0).0 - 8.0).max(0.0), self.top() + 4.0))
     }
 
     /// Gives up the load in progress.
@@ -2220,6 +2236,7 @@ impl Browser {
         self.keep_session(now);
         self.keep_visits(now);
         self.tend_blocker();
+        self.tend_marks(now);
     }
 
     fn advance(&mut self, now: Instant) {
@@ -2582,7 +2599,7 @@ impl Browser {
     /// A page has something for the browser to do.
     fn on_update(&mut self, index: usize, from_loading: bool, command: u64, mut update: Update, now: Instant) {
         if let Update::Navigate { to, .. } = &mut update {
-            if self.from_trouble(index, from_loading, to, now) || self.from_settings(index, from_loading, to, now) {
+            if self.from_trouble(index, from_loading, to, now) || self.from_marks(index, from_loading, to, now) || self.from_settings(index, from_loading, to, now) {
                 return;
             }
             self.from_list(index, from_loading, to);
@@ -3231,7 +3248,7 @@ impl Browser {
 
     /// Whether the pointer is over the page.
     fn in_page(&self) -> bool {
-        self.pointer.0 >= 0.0 && self.pointer.1 >= ui::HEIGHT && self.in_list().is_none() && !self.is_covered()
+        self.pointer.0 >= 0.0 && self.pointer.1 >= self.top() && self.in_list().is_none() && !self.is_covered()
     }
 
     /// Tells the page what the pointer does.
@@ -3302,6 +3319,12 @@ impl Browser {
             if let Some(Zone::Tab(i) | Zone::CloseTab(i)) = self.zone_at(self.pointer.0, self.pointer.1) {
                 return self.open_tab_menu(i);
             }
+            if self.in_marks(self.pointer.1) {
+                return match self.hovered_mark() {
+                    Some(i) => self.open_mark_menu(i),
+                    None => self.open_marks_menu(self.pointer.0),
+                };
+            }
         }
         if down && self.in_page() {
             if let Some(f) = &mut self.find {
@@ -3337,14 +3360,14 @@ impl Browser {
         let at = self.on_screen(p.rect, p.fixed);
         let (left, top, wide, high) = (at.x, at.y, at.width, at.height);
         let below = h - top - high;
-        let above = top - ui::HEIGHT;
+        let above = top - self.top();
         let up = below < 4.0 * ui::ROW && above > below;
         let room = (if up { above } else { below } / ui::ROW).floor().max(1.0) as usize;
         let rows = p.options.len().clamp(1, room.min(20));
         let height = rows as f32 * ui::ROW;
         let width = wide.max(80.0).min(w);
         // The page says where it is, and never covers the bars.
-        let y = if up { top - height } else { top + high }.max(ui::HEIGHT);
+        let y = if up { top - height } else { top + high }.max(self.top());
         Some((Rect::new(left.clamp(0.0, (w - width).max(0.0)), y, width, height), rows))
     }
 
@@ -3377,7 +3400,7 @@ impl Browser {
             return true;
         }
         let (x, y) = self.pointer;
-        if self.fullscreen().is_some() && y < ui::HEIGHT {
+        if self.fullscreen().is_some() && y < self.top() {
             self.leave_fullscreen();
             return true;
         }
@@ -3413,6 +3436,10 @@ impl Browser {
         }
         match zone {
             Some(Zone::Downloads) => self.toggle_list(),
+            Some(Zone::Star) => self.press_star(),
+            Some(Zone::Mark(_) | Zone::MoreMarks) if mods.ctrl && cfg!(target_os = "macos") => self.secondary(true, mods, now),
+            Some(Zone::Mark(i)) => self.press_mark(i, mods.primary(), now),
+            Some(Zone::MoreMarks) => self.open_rest_menu(),
             // As on every Mac.
             Some(Zone::Tab(i) | Zone::CloseTab(i)) if mods.ctrl && cfg!(target_os = "macos") => self.open_tab_menu(i),
             Some(Zone::Tab(i)) => {
@@ -3446,11 +3473,11 @@ impl Browser {
             Some(Zone::UrlBar) => self.focus_address(),
             None if self.press_vault(now) => {}
             // As on every Mac. Elsewhere Control opens links in new tabs.
-            None if y >= ui::HEIGHT && mods.ctrl && cfg!(target_os = "macos") => {
+            None if y >= self.top() && mods.ctrl && cfg!(target_os = "macos") => {
                 self.menu.by_control = true;
                 self.secondary(true, mods, now);
             }
-            None if y >= ui::HEIGHT => self.press(0, mods, now),
+            None if y >= self.top() => self.press(0, mods, now),
             None => {}
         }
         true
@@ -3502,6 +3529,8 @@ impl Browser {
             if !self.close_tab(i, now) {
                 self.quit = leave::Quit::Now;
             }
+        } else if let Some(Zone::Mark(i)) = zone {
+            self.press_mark(i, true, now);
         } else if self.in_page() {
             self.press(1, Mods::default(), now);
         }
@@ -3851,6 +3880,8 @@ impl Browser {
             Key::Right if cfg!(target_os = "macos") && mods.primary() && !mods.shift && !editing => self.traverse(1, now),
             Key::Left if mods.alt && !editing => self.traverse(-1, now),
             Key::Right if mods.alt && !editing => self.traverse(1, now),
+            // Alt writes another sign on a Mac.
+            Key::Text(t) if mods.primary() && mods.alt && matches!(t.to_lowercase().as_str(), "b" | "\u{222b}") => self.open_marks_menu(0.0),
             Key::Text(t) if mods.primary() && !mods.alt => match t.to_lowercase().as_str() {
                 "l" => self.focus_address(),
                 "f" => self.start_find(),
@@ -4168,6 +4199,8 @@ impl Browser {
                 private: self.is_private(),
                 refused: self.refused,
                 asks: asks.as_ref(),
+                star: self.star(),
+                marks: self.marks.on.then_some(&self.marks.shown[..]),
             };
             self.toolbar.draw(&state, w, self.scale);
         }
