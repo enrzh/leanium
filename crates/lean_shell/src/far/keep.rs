@@ -228,7 +228,7 @@ impl FarAreas {
     pub fn hear_of(&mut self, area: usize) {
         if !self.listens_to(area) {
             let message = self.open(area, false);
-            line().is_some_and(|line| line.send(0, Up::Keep(message)));
+            let _ = line().is_some_and(|line| line.send(0, Up::Keep(message)));
         }
     }
 
@@ -273,7 +273,7 @@ impl Drop for FarAreas {
     fn drop(&mut self) {
         lock(&LISTENERS).remove(&self.id);
         if self.hears != [false; 2] {
-            line().is_some_and(|line| line.send(0, Up::Keep(Keep::Shut(self.id))));
+            let _ = line().is_some_and(|line| line.send(0, Up::Keep(Keep::Shut(self.id))));
         }
     }
 }
@@ -309,5 +309,5 @@ pub(super) fn query(desk: u64, question: &[u8]) -> Option<Vec<u8>> {
 /// Undoes [`begin_desk`].
 pub(super) fn end_desk(desk: u64) {
     lock(&RINGS).remove(&desk);
-    line().is_some_and(|line| line.send(0, Up::Keep(Keep::Leave(desk))));
+    let _ = line().is_some_and(|line| line.send(0, Up::Keep(Keep::Leave(desk))));
 }

@@ -1504,7 +1504,9 @@ fn events(desk: &mut DatabaseDesk) -> Vec<DatabaseEvent> {
 fn descriptions_come_in_parts() {
     let rung = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let rings = rung.clone();
-    let ring = move || drop(rings.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let ring = move || {
+        rings.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    };
     let mut desk = DatabaseDesk::new(&Databases::in_memory(), JsLimits::default(), ring);
     let open = |desk: &mut DatabaseDesk| desk.ask(DatabaseAsk::Open { name: "d".into(), version: Some(1) }).unwrap();
     open(&mut desk);

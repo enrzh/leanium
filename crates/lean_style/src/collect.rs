@@ -14,7 +14,7 @@ use crate::media::MediaQueryList;
 use crate::parse::Env;
 use crate::stylesheet::{FontFace, Keyframes, LayerPath, Stylesheet, ANONYMOUS};
 use crate::vars::Registered;
-use crate::StyleContext;
+use crate::{LoadedCss, StyleContext};
 
 /// Bounds for `@import`.
 const MAX_IMPORT_DEPTH: usize = 8;

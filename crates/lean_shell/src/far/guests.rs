@@ -120,6 +120,6 @@ impl Drop for FarGuest {
     fn drop(&mut self) {
         let gone = lock(&LETTERS).remove(&self.document);
         drop(gone);
-        line().is_some_and(|line| line.send(0, Up::Serve(Serve::Gone(self.document))));
+        let _ = line().is_some_and(|line| line.send(0, Up::Serve(Serve::Gone(self.document))));
     }
 }

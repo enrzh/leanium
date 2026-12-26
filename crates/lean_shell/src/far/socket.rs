@@ -229,7 +229,9 @@ mod tests {
     fn what_the_browser_says_arrives_in_order() {
         let rung = Arc::new(AtomicU64::new(0));
         let bell = rung.clone();
-        let wake: WsWake = Arc::new(move || drop(bell.fetch_add(1, Ordering::Relaxed)));
+        let wake: WsWake = Arc::new(move || {
+            bell.fetch_add(1, Ordering::Relaxed);
+        });
         let inner = Arc::new(Inner { state: Mutex::default(), wake });
         let id = u64::MAX;
         lock(&ALL).insert(id, inner.clone());

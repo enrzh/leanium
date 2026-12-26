@@ -193,7 +193,8 @@ fn a_tab_stops_by_itself() {
     t.b.open_tab(&format!("{at}/other"), true, Instant::now());
     t.until("the tab behind is frozen", |b| b.tab_memory().get(1).is_some_and(|t| t.state == TabState::Frozen));
     t.show(1);
-    assert_eq!((t.b.title(), t.eval("document.visibilityState")), ("other".into(), "visible".into()));
+    assert_eq!(t.b.title(), "other");
+    assert_eq!(t.eval("document.visibilityState"), "visible");
     t.until("the one that was left is, too", |b| b.tab_memory()[0].state == TabState::Frozen);
     // And a second time.
     t.show(0);

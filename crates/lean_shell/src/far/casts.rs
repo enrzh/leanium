@@ -68,7 +68,7 @@ impl BroadcastLine for Casts {
     }
 
     fn leave(&self, channel: u64) {
-        line().is_some_and(|line| line.send(0, Up::Cast(Cast::Leave(channel))));
+        let _ = line().is_some_and(|line| line.send(0, Up::Cast(Cast::Leave(channel))));
         let gone = lock(&CHANNELS).remove(channel);
         drop(gone);
     }

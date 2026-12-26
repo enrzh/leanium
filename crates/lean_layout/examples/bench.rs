@@ -190,7 +190,7 @@ fn main() {
         return measure("page", &html, rounds);
     }
     type Case = (&'static str, fn() -> String);
-    let cases: [Case; 6] = [
+    let cases: [Case; 7] = [
         ("paragraphs", || paragraphs(100_000)),
         ("same text", || {
             "<p>The same few words again.</p>\n".repeat(100_000)
