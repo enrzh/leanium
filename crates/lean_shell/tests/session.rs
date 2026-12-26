@@ -1071,6 +1071,64 @@ fn pointers_can_be_captured() {
     });
 }
 
+/// What the context menu is about, by the address of the link, that of the picture, the
+/// selected text and the field.
+type Under = (Option<String>, Option<String>, String, Option<bool>);
+
+impl Page<'_> {
+    fn under(&mut self, x: f32, y: f32, mods: Mods) -> Option<Under> {
+        self.updates.clear();
+        self.send(Command::Mouse { kind: MouseKind::Move, point: (x, y), mods });
+        self.send(Command::Mouse { kind: MouseKind::Down(2), point: (x, y), mods });
+        self.send(Command::Mouse { kind: MouseKind::Up(2), point: (x, y), mods });
+        self.updates.iter().find_map(|u| match u {
+            Update::Menu(m) => {
+                let url = |to: &Option<lean_shell::session::Navigation>| to.as_ref().map(|t| t.url.clone());
+                Some((url(&m.link), url(&m.image), m.selected.clone(), m.field))
+            }
+            _ => None,
+        })
+    }
+}
+
+#[test]
+fn the_context_menu_knows_what_is_there() {
+    let html = "<style>*{margin:0;border:0;padding:0}p,a,input,img{display:block;height:20px;width:300px}</style>
+        <p>first line</p><a href='https://B\u{fc}cher.test/a b'>link</a><a href='javascript:1'>code</a>
+        <a href='https://a.test/'><img src='https://a.test/i.png'></a>
+        <input id=i value=words><input type=password value=secret><input readonly value=fixed><p id=no>no</p>
+        <script>no.oncontextmenu = (e) => e.preventDefault();</script>";
+    with(html, |p| {
+        let none = Mods::default();
+        let empty = || Some((None, None, String::new(), None));
+        assert_eq!(p.under(5.0, 10.0, none), empty());
+        assert_eq!(p.under(5.0, 30.0, none).unwrap().0.as_deref(), Some("https://xn--bcher-kva.test/a%20b"));
+        assert_eq!(p.under(5.0, 50.0, none), empty());
+        let on = p.under(5.0, 70.0, none).unwrap();
+        assert_eq!((on.0.as_deref(), on.1.as_deref()), (Some("https://a.test/"), Some("https://a.test/i.png")));
+        // The press gives the keyboard to the field, for what is chosen then.
+        assert_eq!(p.under(5.0, 90.0, none), Some((None, None, String::new(), Some(true))));
+        assert_eq!(p.eval("document.activeElement.id"), "i");
+        let command = Mods { meta: cfg!(target_os = "macos"), ctrl: !cfg!(target_os = "macos"), ..none };
+        p.key_with(Key::Text("a".into()), command);
+        assert_eq!(p.under(5.0, 90.0, none), Some((None, None, "words".into(), Some(true))));
+        p.key_with(Key::Text("c".into()), command);
+        assert!(p.updates.contains(&Update::Clipboard("words".into())), "{:?}", p.updates);
+        // Nobody hears of a password.
+        assert_eq!(p.under(5.0, 110.0, none).unwrap().3, Some(true));
+        p.key_with(Key::Text("a".into()), command);
+        assert_eq!(p.under(5.0, 110.0, none), Some((None, None, String::new(), Some(true))));
+        assert_eq!(p.under(5.0, 130.0, none).unwrap().3, Some(false));
+        assert_eq!(p.under(5.0, 150.0, none), None);
+        assert_eq!(p.under(5.0, 150.0, Mods { shift: true, ..none }), empty());
+        // Selected text, only if the pointer is on it.
+        p.click(5.0, 10.0);
+        p.click_again(5.0, 10.0);
+        assert_eq!(p.under(5.0, 10.0, none).unwrap().2, "first");
+        assert_eq!(p.under(290.0, 10.0, none), empty());
+    });
+}
+
 #[test]
 fn clipboards_carry_what_script_puts_in() {
     let html = "<input id=i value=abc><script>

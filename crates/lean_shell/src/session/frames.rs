@@ -231,6 +231,12 @@ impl PageSession<'_> {
                 self.input.popup_frame = Some(node);
                 self.updates.push(Update::Popup(Some(popup)));
             }
+            // It opens where the pointer is, which only the browser knows for sure.
+            News::Menu(menu) => {
+                if self.input.frame == Some(node) {
+                    self.updates.push(Update::Menu(menu));
+                }
+            }
             News::Files(ask, multiple) => {
                 self.input.files_frame = Some((ask, node));
                 self.updates.push(Update::Files { ask, multiple });

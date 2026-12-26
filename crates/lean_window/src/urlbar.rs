@@ -26,6 +26,11 @@ fn encode_query(text: &str) -> String {
     out
 }
 
+/// The address of a search for any text, see [`interpret`].
+pub(crate) fn search_for(text: &str, search_url: &str) -> String {
+    search_url.replace("%s", &encode_query(text.trim()))
+}
+
 /// Turns address bar input into a URL: a URL as it is, an absolute path as a
 /// `file:` URL, something that looks like a host with `https://` in front
 /// (`http://` for this computer), and anything else as a search. In
@@ -35,7 +40,7 @@ pub fn interpret(input: &str, search_url: &str) -> Option<String> {
     if input.is_empty() {
         return None;
     }
-    let search = || Some(search_url.replace("%s", &encode_query(input)));
+    let search = || Some(search_for(input, search_url));
     let lower = input.to_ascii_lowercase();
     if ["http://", "https://", "file:", "data:", "about:"]
         .iter()

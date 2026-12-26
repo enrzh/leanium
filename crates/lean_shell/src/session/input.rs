@@ -30,6 +30,9 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+mod menu;
+pub use menu::Menu;
+
 /// Numbers the questions for files.
 static ASKS: AtomicU64 = AtomicU64::new(1);
 
@@ -576,7 +579,13 @@ impl PageSession<'_> {
             }
         }
         if button == 2 {
-            self.fire(target, "contextmenu", self.click_fields(2, 0, mods));
+            if go {
+                self.focus_for_menu(target, point);
+            }
+            // With Shift the user wants the menu, whatever the page makes of that.
+            if mods.shift || self.fire(target, "contextmenu", self.click_fields(2, 0, mods)) {
+                self.open_menu(target, hit.link_href_node, point);
+            }
         }
     }
 
@@ -834,11 +843,7 @@ impl PageSession<'_> {
             return;
         }
         let made = self.made(clicked);
-        let referrer = if clicked.rel.split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case("noreferrer")) {
-            Some(ReferrerPolicy::NoReferrer)
-        } else {
-            clicked.policy.as_deref().and_then(ReferrerPolicy::parse)
-        };
+        let referrer = clicked.referrer();
         if clicked.blob().is_some() && clicked.download.is_some() && !new_tab {
             return self.save_made(clicked, made);
         }

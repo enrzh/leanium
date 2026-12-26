@@ -98,6 +98,7 @@ use crate::hand;
 mod desk;
 mod far;
 mod inlet;
+mod menu;
 mod order;
 
 /// The program, next to this one.
@@ -730,6 +731,9 @@ impl Remote<'_> {
             // Once, after the user has copied or cut.
             Tell::Clipboard(text) => {
                 std::mem::take(&mut self.copies).then_some(Update::Clipboard(text))?
+            }
+            Tell::Menu { link, image, selected, field, by } => {
+                Update::Menu(Box::new(menu::judged(&self.process.documents, by, link, image, selected, field)))
             }
             Tell::Evaluated(result) => {
                 self.evals = self.evals.checked_sub(1)?;

@@ -29,7 +29,7 @@ use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 15;
+pub const BUILD: u64 = 16;
 /// Longest piece of a document.
 pub const MAX_DATA: usize = 64 << 10;
 /// Longest document.
@@ -106,7 +106,9 @@ impl Window {
     pub(crate) fn read(from: &mut Reader<'_>) -> Result<Window, Fault> {
         let w = Window { width: from.f32()?, height: from.f32()?, scale: from.f32()? };
         let side = 1.0..=32_768.0;
-        if side.contains(&w.width) && side.contains(&w.height) && (0.25..=8.0).contains(&w.scale) {
+        // That of the display, and how much larger or smaller the user wants the page.
+        let scale = 0.0625..=40.0;
+        if side.contains(&w.width) && side.contains(&w.height) && scale.contains(&w.scale) {
             Ok(w)
         } else {
             Err(Fault::Value("window"))

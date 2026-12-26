@@ -63,6 +63,35 @@ fn messages_arrive_as_sent() {
 }
 
 #[test]
+fn windows_of_pages_that_are_larger_or_smaller() {
+    for scale in [0.0625, 2.2, 10.0, 40.0] {
+        there_and_back(Down::Resize(Window { width: 60.0, height: 40.0, scale }));
+    }
+    for scale in [0.0, -1.0, 41.0, f32::NAN, f32::INFINITY] {
+        let (bytes, _) = frame::encode(7, &Down::Resize(Window { width: 60.0, height: 40.0, scale }), 0).expect("fits");
+        let mut frames = Frames::default();
+        frames.push(&bytes, &mut Vec::new());
+        assert!(frames.next::<Down>().is_err(), "{scale}");
+    }
+}
+
+#[test]
+fn what_is_under_the_pointer() {
+    use lean_ipc::act::{Tell, MAX_EXCERPT, MAX_URL};
+    let link = Some("http://a.test/".to_owned());
+    for field in [None, Some(false), Some(true)] {
+        there_and_back(Up::Tell(Tell::Menu { link: link.clone(), image: None, selected: "words".into(), field, by: 3 }));
+    }
+    // What is too long is cut, but no address.
+    let long = Tell::Menu { link, image: Some("a".repeat(MAX_URL + 1)), selected: "\u{e4}".repeat(MAX_EXCERPT), field: None, by: 0 };
+    let (bytes, _) = frame::encode(7, &Up::Tell(long), 0).expect("fits");
+    let mut frames = Frames::default();
+    frames.push(&bytes, &mut Vec::new());
+    let got = frames.next::<Up>().expect("right").expect("whole").message;
+    assert!(matches!(got, Up::Tell(Tell::Menu { link: Some(_), image: None, selected, .. }) if selected.len() == MAX_EXCERPT));
+}
+
+#[test]
 fn impossible_sizes_are_refused() {
     let wide = Up::Laid(Laid { content: (1 << 20, 1), background: 0, title: String::new(), window: Window { width: 1.0, height: 1.0, scale: 1.0 } });
     let (bytes, _) = frame::encode(0, &wide, 0).expect("fits");

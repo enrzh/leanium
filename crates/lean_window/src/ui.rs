@@ -91,6 +91,8 @@ pub struct State<'a> {
     /// The host of the document that fills the screen. That is all there is
     /// to see then, and the way out.
     pub full: Option<&'a FullscreenName>,
+    /// The size of the page in percent, for a moment after it has changed.
+    pub zoom: Option<u32>,
 }
 
 /// The search in the page.
@@ -435,6 +437,11 @@ impl Toolbar {
             let wide = self.width_of(&says);
             self.text(&mut l, &says, TEXT, end.x - wide - 4.0, field.y + 15.0, FAINT);
             room = (room - wide - 28.0).max(0.0);
+        } else if let Some(percent) = s.zoom {
+            let says = format!("{percent} %");
+            let wide = self.width_of(&says);
+            self.text(&mut l, &says, TEXT, field.right() - wide - 14.0, field.y + 15.0, ACCENT);
+            room = (room - wide - 14.0).max(0.0);
         }
         let caret = self.width_of(&text[..edit.caret()]);
         self.shift = if focused {
@@ -705,6 +712,7 @@ mod tests {
             downloads: true,
             find: None,
             full: None,
+            zoom: None,
         };
         t.draw(&state, 1600, 2.0);
         let (pixels, size) = (t.pixels().pixels, t.size());

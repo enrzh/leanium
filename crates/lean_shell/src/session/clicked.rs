@@ -8,6 +8,7 @@ use lean_dom::{atoms as a, Document, NodeId};
 use lean_style::Url;
 
 use super::resolve_link_in;
+use crate::security::ReferrerPolicy;
 
 /// Most bytes of links that wait to be followed, with the blobs that they lead to. A
 /// click beyond that is lost, but for a single one.
@@ -49,6 +50,15 @@ impl Clicked {
     /// The `blob:` URL that it leads to.
     pub fn blob(&self) -> Option<&Url> {
         self.whole.as_ref().filter(|u| u.scheme() == "blob")
+    }
+
+    /// What it says about the referrer.
+    pub fn referrer(&self) -> Option<ReferrerPolicy> {
+        if self.rel.split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case("noreferrer")) {
+            Some(ReferrerPolicy::NoReferrer)
+        } else {
+            self.policy.as_deref().and_then(ReferrerPolicy::parse)
+        }
     }
 
     /// The bytes that it takes.
