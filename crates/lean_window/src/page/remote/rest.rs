@@ -55,12 +55,14 @@ impl Remote<'_> {
         }
         if visible {
             // There are no rows. The window asks for them once it looks.
+            // The page process sends the layout again, with what does not scroll.
             self.scene.put_layers(&[], None);
             self.scene.announce();
             (post.waker)();
         } else {
             self.scene.clear();
             self.raw.clear();
+            self.pads.clear(&self.images);
             lean_sys::release_free_memory();
         }
         // What it holds is told as soon as it has done its part.

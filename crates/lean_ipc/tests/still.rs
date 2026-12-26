@@ -5,7 +5,8 @@ use lean_ipc::devices::{asked, question, DecoderAct, DecoderNews, Refusal, Speak
 use lean_ipc::favor::{Ask, Deed, Favor, List, Marks, Picked, PlayerMark, Post, Question, Reply, Saved, ScrollMark};
 use lean_ipc::frame_want::{Framed, Lets, Shown, MAX_LET, MAX_LET_ORIGIN, MAX_SANDBOXES, UNKNOWN};
 use lean_ipc::media;
-use lean_ipc::rest::{self, Field, Hold, State};
+use lean_ipc::pad::{Axis, Moves, Pad, MAX_PADS};
+use lean_ipc::rest::{self, Hold, State};
 use lean_ipc::secret::{Secret, MAX_PASSWORD};
 use lean_ipc::socket::{SocketAct, SocketNews, MAX_PART};
 use lean_ipc::still::{Down, Laid, Open, Up, Window};
@@ -39,8 +40,9 @@ fn messages_arrive_as_sent() {
     }));
     there_and_back(Down::Data(vec![1, 2, 3]));
     there_and_back(Down::Row(9));
+    there_and_back(Down::Pad(3));
     there_and_back(Down::Resize(window));
-    there_and_back(Up::Laid(Laid { content: (1600, 9000), background: 0xffffff, title: "t".into(), window }));
+    there_and_back(Up::Laid(Laid { content: (1600, 9000), background: 0xffffff, title: "t".into(), window, pads: vec![fixed(), sticky()] }));
     let headers = vec![("accept".to_owned(), "*/*".to_owned())];
     there_and_back(Up::Want(Want { url: "http://127.0.0.1/a".into(), headers: headers.clone(), body: vec![1], ..Want::default() }));
     there_and_back(Up::Meta(0, Meta::Policy("img-src 'none'".into())));
@@ -103,9 +105,45 @@ fn what_is_under_the_pointer() {
     assert!(matches!(got, Up::Tell(Tell::Menu { link: Some(_), image: None, selected, .. }) if selected.len() == MAX_EXCERPT));
 }
 
+/// A header as wide as a window of 800 px with two pixels each.
+fn fixed() -> Pad {
+    Pad { look: 1, holes: true, at: (0, 0), size: (1600, 100), moves: None }
+}
+
+fn sticky() -> Pad {
+    let axis = Axis { at: 40.0, size: 20.0, start: Some(0.0), end: None, hold: (0.0, 900.0) };
+    let moves = Moves { id: 9, matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], stick: [axis; 2], opacity: 0.5, clip: Some([0.0, 0.0, 10.0, 10.0]) };
+    Pad { look: 2, holes: false, at: (80, 8000), size: (40, 40), moves: Some(moves) }
+}
+
+#[test]
+fn parts_that_do_not_scroll_stay_in_the_window() {
+    let laid = |pads: Vec<Pad>| {
+        let window = Window { width: 800.0, height: 600.0, scale: 2.0 };
+        Up::Laid(Laid { content: (1600, 9000), background: 0, title: String::new(), window, pads })
+    };
+    let read = |pads| hostile(&laid(pads), |_| {});
+    assert!(read(vec![fixed(), sticky()]).is_ok());
+    // Over the bars of the window, or beside the page.
+    for at in [(0, -1), (1, 0), (0, 1101), (i32::MAX, 0)] {
+        assert!(read(vec![Pad { at, ..fixed() }]).is_err(), "{at:?}");
+    }
+    assert!(read(vec![Pad { size: (0, 10), ..fixed() }]).is_err() && read(vec![Pad { size: (40_000, 1), ..sticky() }]).is_err());
+    // Together they are too large.
+    let large = Pad { size: (1600, 1200), ..fixed() };
+    assert!(read(vec![large.clone(); 13]).is_ok() && read(vec![large; 14]).is_err());
+    assert!(matches!(read(vec![fixed(); MAX_PADS + 1]), Ok(Up::Laid(l)) if l.pads.len() == MAX_PADS));
+    let mut wild = sticky();
+    let m = wild.moves.as_mut().unwrap();
+    (m.opacity, m.matrix[4]) = (7.0, 1e30);
+    let Ok(Up::Laid(l)) = read(vec![wild]) else { panic!("refused") };
+    let m = l.pads[0].moves.as_ref().unwrap();
+    assert_eq!((m.opacity, m.matrix[4]), (1.0, 1e8));
+}
+
 #[test]
 fn impossible_sizes_are_refused() {
-    let wide = Up::Laid(Laid { content: (1 << 20, 1), background: 0, title: String::new(), window: Window { width: 1.0, height: 1.0, scale: 1.0 } });
+    let wide = Up::Laid(Laid { content: (1 << 20, 1), background: 0, title: String::new(), window: Window { width: 1.0, height: 1.0, scale: 1.0 }, pads: Vec::new() });
     let (bytes, _) = frame::encode(0, &wide, 0).expect("fits");
     let mut frames = Frames::default();
     frames.push(&bytes, &mut Vec::new());
@@ -302,7 +340,7 @@ fn words_about_far_frames() {
         Word::Around(around),
         Word::Close,
         Word::Claim(2),
-        Word::Places(vec![Place { frame: 1, area: [1.0, 2.0, 3.0, 4.0], clip: [1.0, 2.0, 2.0, 0.0] }]),
+        Word::Places(vec![Place { frame: 1, area: [1.0, 2.0, 3.0, 4.0], clip: [1.0, 2.0, 2.0, 0.0], fixed: true }]),
         Word::Open(Box::new(opened)),
         Word::Choose(Some(1)),
         Word::Taken,
@@ -330,7 +368,7 @@ fn words_about_far_frames() {
     assert!(matches!(hostile(&Up::Far(many), |_| {}), Ok(Up::Far(Word::Places(all))) if all.len() == MAX_FRAMES));
     // In a frame at 10,20 that is as large as what is seen of it.
     let inner = Place::new(1, [50.0, -5.0, 100.0, 40.0]).within([10.0, 20.0, 80.0, 30.0]);
-    assert_eq!(inner, Place { frame: 1, area: [60.0, 15.0, 100.0, 40.0], clip: [60.0, 20.0, 30.0, 30.0] });
+    assert_eq!(inner, Place { frame: 1, area: [60.0, 15.0, 100.0, 40.0], clip: [60.0, 20.0, 30.0, 30.0], fixed: false });
     assert_eq!(inner.within([100.0, 0.0, 200.0, 35.0]).clip, [160.0, 20.0, 30.0, 15.0]);
     assert_eq!(inner.within([0.0, 0.0, 20.0, 20.0]).clip[2..], [0.0, 0.0]);
     let blocks: Vec<_> = (1..4).filter_map(block).collect();
@@ -366,8 +404,8 @@ fn passwords_arrive_and_are_never_printed() {
     }
 }
 
-fn field(state: State) -> Field {
-    Field { index: 3, name: ["input".into(), "text".into(), String::new(), "i".into()], state }
+fn field(state: State) -> rest::Field {
+    rest::Field { index: 3, name: ["input".into(), "text".into(), String::new(), "i".into()], state }
 }
 
 #[test]

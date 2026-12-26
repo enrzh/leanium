@@ -984,3 +984,25 @@ fn a_far_frame_may_be_faint() {
     near(20, 80, [127, 127, 0]);
     near(220, 20, [127, 0, 127]);
 }
+
+const STAYS: Pages = &[
+    ("/page", "", "<body style='height:3000px'><div style='position:fixed;left:100px;top:50px;width:200px;height:100px;background:#0000ff'>
+        <iframe src='FAR/in' width=100 height=60></iframe></div>
+        <iframe src='FAR/in' width=100 height=60 style='position:sticky;top:200px'></iframe>
+        <script>onmessage = (e) => document.title = e.data</script>"),
+    ("/in", "", "<body style='background:#ff0000'><script>onclick = (e) => top.postMessage(`click ${e.clientX},${e.clientY}`, '*')</script>"),
+];
+
+#[test]
+fn a_far_frame_stays_with_the_box_around_it() {
+    let mut t = Bench::open(STAYS);
+    t.colored((120, 70), 0xff_0000);
+    t.colored((250, 70), 0x00_00ff);
+    t.b.scroll_to(500.0, Instant::now());
+    t.colored((120, 70), 0xff_0000);
+    t.colored((250, 70), 0x00_00ff);
+    // It sticks and is painted with the page.
+    t.colored((20, 220), 0xff_0000);
+    t.click(120.0, 70.0);
+    t.titled("click 20,20");
+}

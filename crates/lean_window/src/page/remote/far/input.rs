@@ -272,7 +272,7 @@ impl Far {
                 self.pointer = (*point, *mods);
                 (*point, None)
             }
-            Command::Scroll(x, y) => return self.scroll = (*x, *y),
+            Command::Scroll(x, y) => return self.scrolled((*x, *y)),
             _ => return,
         };
         let press = match kind {

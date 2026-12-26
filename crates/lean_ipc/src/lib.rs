@@ -45,6 +45,7 @@ pub mod frame_want;
 pub mod helper;
 pub mod link;
 pub mod media;
+pub mod pad;
 pub mod rest;
 pub mod scene;
 pub mod secret;

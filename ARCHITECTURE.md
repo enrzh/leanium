@@ -155,7 +155,8 @@ anything (`lean_sys::fence`). What they send is checked and bounded by `lean_ipc
   controls of players go to the window as marks (`lean_ipc::favor::Marks`). What
   does not work there yet: frames of another site inside of a frame of the same one
   (they stay empty), and in those of another site printing; in any
-  page process fixed and sticky boxes, and answers in parts. The list is at the top
+  page process answers in parts. Fixed and sticky boxes are pictures of their own
+  (`pads.rs`, `lean_ipc::pad`, `remote/pads.rs`), which become the layers of the scene. The list is at the top
   of `remote.rs`. Whether pages get processes is said by `--page-processes` or
   `--one-process`, else by the settings, else by `PAGE_PROCESSES` in
   `lean_window/src/settings.rs`, which is off. Service workers are off with

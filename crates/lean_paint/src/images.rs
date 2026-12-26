@@ -586,14 +586,27 @@ impl ImageStore {
             return Err(ImageError::BadSize);
         }
         premultiply(&mut rgba);
-        let pixels = Pixels {
-            cut: None,
-            width,
-            height,
-            data: rgba.as_slice().into(),
-        };
+        Ok(self.add_pixels(width, height, &rgba))
+    }
+
+    /// The same for pixels that are premultiplied, as those of a [`Pixmap`](crate::Pixmap).
+    /// No channel gets above alpha, whoever has made them.
+    pub fn add_premultiplied(&self, width: u32, height: u32, mut rgba: Vec<u8>) -> Result<ImageId, ImageError> {
+        check_size(width, height)?;
+        if rgba.len() as u64 != u64::from(width) * u64::from(height) * 4 {
+            return Err(ImageError::BadSize);
+        }
+        for px in rgba.as_chunks_mut::<4>().0 {
+            let a = px[3];
+            px[..3].iter_mut().for_each(|c| *c = (*c).min(a));
+        }
+        Ok(self.add_pixels(width, height, &rgba))
+    }
+
+    fn add_pixels(&self, width: u32, height: u32, rgba: &[u8]) -> ImageId {
+        let pixels = Pixels { cut: None, width, height, data: rgba.into() };
         let inner = &mut *self.inner.borrow_mut();
-        Ok(inner.insert(Entry::new(Source::Raw(Arc::new(pixels)), width, height)))
+        inner.insert(Entry::new(Source::Raw(Arc::new(pixels)), width, height))
     }
 
     pub(crate) fn insert(&self, entry: Entry) -> ImageId {

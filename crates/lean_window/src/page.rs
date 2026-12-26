@@ -69,7 +69,7 @@ const PREPARE: Duration = Duration::from_millis(4);
 /// Time for recording more rows before the page looks for other work.
 const SLICE: Duration = Duration::from_millis(2);
 /// Most bytes for the pictures of all that moves on top of a page.
-const PICTURES: usize = 16 << 20;
+pub(crate) const PICTURES: usize = 16 << 20;
 /// Views that are recorded ahead of the current one, and half as many behind:
 /// at a fast 5000 px/s this lasts for half a second of script.
 const AHEAD: u32 = 4;
@@ -640,7 +640,7 @@ impl Laid {
 }
 
 /// All places that a sticky box can be in.
-fn swept(b: &StickyBox) -> Rect {
+pub(crate) fn swept(b: &StickyBox) -> Rect {
     let Some([x, y]) = b.axes else { return Rect::new(-1e9, -1e9, 2e9, 2e9) };
     let (left, right) = x.range();
     let (up, down) = y.range();

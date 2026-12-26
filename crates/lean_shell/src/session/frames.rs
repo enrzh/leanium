@@ -150,33 +150,35 @@ impl PageSession<'_> {
     }
 
     /// The frames of this document that other processes show, and those of the frames in
-    /// it that this process shows: where they are on the page. Boxes that are fixed are
-    /// where the top of the page has them.
+    /// it that this process shows: where they are on the page, or in the window if a box
+    /// around them is fixed. While something fills the screen the page is at its top.
     pub fn far_frames(&self) -> Vec<far_frame::Place> {
+        let filled = self.fills_screen();
         self.far_at(|node| {
-            let (rect, _) = self.rect_of(node)?;
+            let (rect, fixed) = self.rect_of(node)?;
             let v = self.view.borrow();
             let area = content_box(rect, v.styles.as_ref()?.get(node)?);
-            Some(area)
+            Some((area, fixed && !filled))
         })
     }
 
     /// The same in the viewport, for a document that is in a frame itself.
     pub(crate) fn far_places(&self) -> Vec<far_frame::Place> {
-        self.far_at(|node| self.frame_area(node))
+        self.far_at(|node| Some((self.frame_area(node)?, false)))
     }
 
-    /// `area` is what the frame of an element fills.
-    fn far_at(&self, area: impl Fn(NodeId) -> Option<Rect>) -> Vec<far_frame::Place> {
+    /// `area` is what the frame of an element fills, and whether that is fixed.
+    fn far_at(&self, area: impl Fn(NodeId) -> Option<(Rect, bool)>) -> Vec<far_frame::Place> {
         let (far, near) = {
             let services = self.services.borrow();
             (services.frames.far(), services.frames.far_within())
         };
-        let seen = |node: NodeId| area(node).filter(|r| r.width >= 1.0 && r.height >= 1.0).map(|r| [r.x, r.y, r.width, r.height]);
-        let mut all: Vec<_> = far.into_iter().filter_map(|(node, number)| Some(far_frame::Place::new(number, seen(node)?))).collect();
+        let seen = |node: NodeId| area(node).filter(|(r, _)| r.width >= 1.0 && r.height >= 1.0).map(|(r, fixed)| ([r.x, r.y, r.width, r.height], fixed));
+        let place = |(node, number)| seen(node).map(|(area, fixed)| far_frame::Place { fixed, ..far_frame::Place::new(number, area) });
+        let mut all: Vec<_> = far.into_iter().filter_map(place).collect();
         for (node, inner) in near {
-            if let Some(outer) = seen(node) {
-                all.extend(inner.into_iter().map(|place| place.within(outer)));
+            if let Some((outer, fixed)) = seen(node) {
+                all.extend(inner.into_iter().map(|place| far_frame::Place { fixed, ..place.within(outer) }));
             }
         }
         all.truncate(far_frame::MAX_FRAMES);

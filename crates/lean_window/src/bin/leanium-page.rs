@@ -19,12 +19,12 @@ use lean_ipc::control::{self, Control, FromBrowser, FromHelper, Role, Sent};
 use lean_ipc::far_frame::{Place, Word};
 use lean_ipc::favor::{Favor, Marks, Saved, MAX_SAVED};
 use lean_ipc::scene::{Head, News, Pixels, MAX_PIECE};
-use lean_ipc::still::{Down, Laid, Open, Up, Window, BUILD, MAX_HEIGHT, MAX_WIDTH};
+use lean_ipc::still::{Down, Laid, Open, Up, Window, BUILD, MAX_HEIGHT, MAX_WIDTH, PADS};
 use lean_ipc::want::{Got, Want};
 use lean_ipc::{Port, Receiver, SendError};
 use lean_layout::View;
 use lean_net::{Client, ClientConfig};
-use lean_paint::{Color, DecodedImages, DeviceRect, DisplayList, RasterAssets, Rasterizer, Rect};
+use lean_paint::{Color, DecodedImages, DeviceRect, DisplayList, RasterAssets, Rasterizer};
 use lean_shell::bars::Bar;
 use lean_shell::dialogs::{Answer, Dialogs};
 use lean_shell::far;
@@ -34,6 +34,7 @@ use lean_shell::Viewport;
 use lean_window::far_page::{cover, Rooms};
 use lean_window::favors::{self, File, Outgoing, Reads};
 use lean_window::hand;
+use lean_window::pads::Pads;
 use lean_window::resting::Resting;
 use lean_window::scene::{row_area, Geometry};
 use lean_window::tiles::TILE;
@@ -346,6 +347,7 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
         images,
         resting: Resting::default(),
         laid: None,
+        pads: Pads::default(),
         places: Vec::new(),
         marks: Marks::default(),
         bars: Vec::new(),
@@ -385,7 +387,7 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
             None => None,
         };
         let message = match message {
-            Some(other) if page.awaiting && !matches!(other.1, Down::Row(_) | Down::Shown) => {
+            Some(other) if page.awaiting && !matches!(other.1, Down::Row(_) | Down::Pad(_) | Down::Shown) => {
                 later.push_back(other);
                 continue;
             }
@@ -394,6 +396,10 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
         match message {
             Some((_, Down::Row(row))) => {
                 page.paint(row)?;
+                continue;
+            }
+            Some((_, Down::Pad(index))) => {
+                page.paint_pad(index)?;
                 continue;
             }
             Some((_, Down::Shown)) => page.awaiting = false,
@@ -413,6 +419,8 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
                     _ => page.visible,
                 };
                 let hides = matches!(act, Act::Visible(false));
+                // The browser has dropped the pictures.
+                page.unsent |= matches!(act, Act::Visible(true));
                 page.session.set_turn(number);
                 page.session.command(hand::command(act), Instant::now());
                 if hides {
@@ -481,6 +489,8 @@ struct Page<'a, 'p> {
     resting: Resting,
     /// The layout that was sent last.
     laid: Option<Laid>,
+    /// What does not scroll, as it was sent with that.
+    pads: Pads,
     /// Where frames were then that other processes show.
     places: Vec<Place>,
     /// What was sent last of what is drawn over the page.
@@ -538,13 +548,17 @@ impl Page<'_, '_> {
             self.session.refresh();
         }
         if self.session.has_drawn() || self.session.has_framed() {
-            self.session.take_canvas_damage();
-            self.session.take_framed();
+            let mut changed: Vec<_> = self.session.take_canvas_damage().into_iter().map(|(image, _)| image).collect();
+            changed.extend(self.session.take_framed());
+            self.pads.outdate(&changed);
             self.unsent = true;
         }
         self.unsent |= self.session.generation() != self.generation;
+        // What sticks but has to be painted with the page.
+        self.unsent |= self.visible && !self.awaiting && self.pads.have_moved(&self.session);
         if self.unsent && !self.awaiting && !more && (self.visible || self.laid.is_none()) {
-            let laid = measure(&self.session, self.window);
+            let mut laid = measure(&self.session, self.window);
+            laid.pads = self.pads.record(&self.session, viewport(self.window));
             self.generation = self.session.generation();
             (self.unsent, self.awaiting) = (false, true);
             let places = self.session.far_frames();
@@ -622,9 +636,15 @@ impl Page<'_, '_> {
     /// Paints a row of tiles in one piece and sends it.
     fn paint(&self, row: u32) -> Result<(), String> {
         match &self.laid {
-            Some(laid) => paint(&self.session, &self.rasterizer, self.window, laid, row, self.port),
+            Some(laid) => paint(&self.session, &self.rasterizer, self.window, (laid, &self.pads), row, self.port),
             None => Err("a row before there is a layout".into()),
         }
+    }
+
+    /// Paints something that does not scroll and sends it.
+    fn paint_pad(&self, index: u32) -> Result<(), String> {
+        let painted = self.pads.paint(&self.rasterizer, index);
+        send_picture(self.port, PADS + u64::from(index), painted)
     }
 }
 
@@ -639,11 +659,12 @@ fn measure(session: &PageSession<'_>, window: Window) -> Laid {
         background: color,
         title: session.title().to_owned(),
         window,
+        pads: Vec::new(),
     }
 }
 
 /// Paints a row of tiles in one piece and sends it.
-fn paint(session: &PageSession<'_>, rasterizer: &Rasterizer, window: Window, laid: &Laid, row: u32, port: &Port) -> Result<(), String> {
+fn paint(session: &PageSession<'_>, rasterizer: &Rasterizer, window: Window, (laid, pads): (&Laid, &Pads), row: u32, port: &Port) -> Result<(), String> {
     let about = u64::from(row) + 1;
     let (width, all) = laid.content;
     let height = all.saturating_sub(row.saturating_mul(TILE)).min(TILE);
@@ -651,12 +672,12 @@ fn paint(session: &PageSession<'_>, rasterizer: &Rasterizer, window: Window, lai
     let recorded = (height > 0).then(|| {
         let area = row_area(&geometry, row);
         // What fills the screen is fixed; the browser has the page at its top then.
-        let view = View { viewport: Rect::new(0.0, 0.0, window.width, window.height), clip: area, fixed: session.fills_screen() };
-        let has_far = session.far_frames().iter().any(|f| f.clip[1] < area.bottom() && f.clip[1] + f.clip[3] > area.y);
+        let view = View { viewport: pads.window(), clip: area, fixed: session.fills_screen() };
+        let has_far = session.far_frames().iter().any(|f| !f.fixed && f.clip[1] < area.bottom() && f.clip[1] + f.clip[3] > area.y);
         session.paint(|result, fonts, images| {
-            let mut list = result.display_view(fonts, &view);
+            let mut list = pads.without(result, fonts, &view);
             let white = has_far.then(|| {
-                let mut list = result.display_view(fonts, &view);
+                let mut list = pads.without(result, fonts, &view);
                 session.nest_frames_on_white(&mut list);
                 let assets = RasterAssets::new(&list, fonts, images);
                 (list, assets)
@@ -680,8 +701,12 @@ fn paint(session: &PageSession<'_>, rasterizer: &Rasterizer, window: Window, lai
         }
         Some(pixels)
     });
-    let Some(pixels) = pixels else { return send(port, about, Up::Picture(News::Nothing)) };
-    send(port, about, Up::Picture(News::Head(Head { size: (width, height), pixels: Pixels::Plain })))?;
+    send_picture(port, about, pixels.map(|pixels| ((width, height), pixels)))
+}
+
+fn send_picture(port: &Port, about: u64, picture: Option<((u32, u32), Vec<u8>)>) -> Result<(), String> {
+    let Some((size, pixels)) = picture else { return send(port, about, Up::Picture(News::Nothing)) };
+    send(port, about, Up::Picture(News::Head(Head { size, pixels: Pixels::Plain })))?;
     for piece in pixels.chunks(MAX_PIECE) {
         send(port, about, Up::Picture(News::Piece(piece.to_vec())))?;
     }

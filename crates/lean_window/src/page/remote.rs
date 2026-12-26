@@ -11,9 +11,9 @@
 //! one that is taken over before that never does, see `lean_shell::security`.
 //! WebSockets, decoders and loudspeakers are in `help`.
 //!
-//! What a page in a process of its own does not do yet: boxes that are fixed or
-//! stick, and answers that arrive in parts. What fills the
-//! screen is one of these boxes, so the page is scrolled to its top meanwhile.
+//! Boxes that are fixed or stick are pictures of their own, see `pads`. What fills
+//! the screen is painted with the rows, so the page is scrolled to its top meanwhile.
+//! What a page in a process of its own does not do yet: answers that arrive in parts.
 //! Boxes that scroll have their rows painted again for each step, as there are no
 //! layers here. Their scrollbars and the controls of players come with the marks
 //! (`lean_ipc::favor::Marks`) and the window draws them; what the pointer does to
@@ -79,7 +79,7 @@ use lean_ipc::favor::Favor;
 use lean_ipc::control::{greet_while, Control, FromBrowser, FromHelper, Role, Sent, Welcome, PROTOCOL};
 use lean_ipc::helper::Helper;
 use lean_ipc::scene::{News, Painting, Pixels};
-use lean_ipc::still::{Down, Laid, Open, Up, Window, BUILD, MAX_DATA};
+use lean_ipc::still::{Down, Laid, Open, Up, Window, BUILD, MAX_DATA, PADS};
 use lean_ipc::{Port, Receiver, SendError};
 use lean_paint::{FontContext, ImageStore, Sampling};
 
@@ -100,6 +100,7 @@ mod far;
 mod inlet;
 mod menu;
 mod order;
+mod pads;
 mod rest;
 
 /// The program, next to this one.
@@ -456,9 +457,19 @@ impl Process {
         if self.order.is_old() {
             return Ok(None);
         }
-        let about = u64::from(row) + 1;
-        self.send(about, Down::Row(row))?;
-        let (mut painting, mut whole) = (Painting::new((width, height)), WHOLE_ROW);
+        self.picture(u64::from(row) + 1, Down::Row(row), (width, height), Some(row))
+    }
+
+    /// The same for something that does not scroll. That is only asked for before the page
+    /// may send another layout.
+    fn pad(&mut self, index: u32, size: (u32, u32)) -> Result<Option<Vec<u8>>, String> {
+        self.picture(PADS + u64::from(index), Down::Pad(index), size, None)
+    }
+
+    /// Asks for a picture and waits for it.
+    fn picture(&mut self, about: u64, ask: Down, size: (u32, u32), row: Option<u32>) -> Result<Option<Vec<u8>>, String> {
+        self.send(about, ask)?;
+        let (mut painting, mut whole) = (Painting::new(size), WHOLE_ROW);
         let mut begun = false;
         loop {
             let (number, news) = match self.receive(ROW, &mut whole)? {
@@ -472,11 +483,11 @@ impl Process {
                 }
             };
             if number != about {
-                return Err("another row".into());
+                return Err("another picture".into());
             }
             let picture = match news {
                 News::Head(head) => {
-                    if !std::mem::replace(&mut begun, true) && self.order.is_of_next(row, head.size) {
+                    if !std::mem::replace(&mut begun, true) && row.is_some_and(|row| self.order.is_of_next(row, head.size)) {
                         painting = Painting::new(head.size);
                     }
                     painting.head(&head)
@@ -550,6 +561,8 @@ struct Remote<'a> {
     /// The rows of the scene that show some of these, as the page has painted them:
     /// seen through where the frame is.
     raw: BTreeMap<u32, Vec<u8>>,
+    /// What does not scroll with the page.
+    pads: pads::Pads,
     /// What is done while nobody looks at it.
     rest: rest::Rest,
 }
@@ -618,7 +631,6 @@ impl Remote<'_> {
         let viewport = Viewport { width: window.width, height: window.height, device_pixel_ratio: window.scale };
         let geometry = geometry(laid, viewport.device_pixel_ratio);
         let scene = Arc::new(Scene::after(&self.scene, geometry));
-        scene.put_layers(&[], None);
         self.raw.clear();
         let [_, r, g, b] = laid.background.to_be_bytes();
         self.far.ground = [r, g, b];
@@ -626,6 +638,7 @@ impl Remote<'_> {
             for row in view_rows(viewport, self.scroll.1) {
                 self.record(&scene, row)?;
             }
+            self.show_pads(&scene, &laid.pads)?;
         } else {
             // The first one, or it was sent before the page process knew.
             scene.clear();
@@ -954,6 +967,7 @@ pub(super) fn show(
         refreshes: to.refreshes,
         far,
         raw: BTreeMap::new(),
+        pads: pads::Pads::default(),
         rest: rest::Rest::new(visible),
     };
     let laid = remote.process.laid()?;

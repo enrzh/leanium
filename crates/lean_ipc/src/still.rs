@@ -9,6 +9,8 @@
 //! browser                               page process
 //!   Open, Data ... ------------------->   as many bytes as Open says
 //!            <------------------------   Laid, again when the page changes
+//!   Pad  ---- about PADS + index ---->   only before Shown, see `pad`
+//!            <------------------------   Head, Piece ... | Nothing
 //!   Shown --------------------------->   the next Laid may come
 //!   Row  ---- about row + 1 --------->
 //!            <------------------------   Head, Piece ... | Nothing
@@ -22,6 +24,7 @@ use crate::far_frame::Word;
 use crate::favor::{area_in, area_out, Area, Deed, Favor, Question, Reply, Saved, MAX_READ};
 use crate::frame::{Message, Rule};
 use crate::media;
+use crate::pad::{self, Pad};
 use crate::rest;
 use crate::scene::News;
 use crate::socket::{SocketAct, SocketNews};
@@ -43,6 +46,8 @@ pub const MAX_PAPER: usize = media::MAX_PAPER;
 pub const MAX_WIDTH: u32 = 8192;
 /// Highest page that is laid out, in device pixels.
 pub const MAX_HEIGHT: u32 = 1 << 24;
+/// The numbers of answers to [`Down::Pad`] begin here, after those of all rows.
+pub const PADS: u64 = 1 << 33;
 const MAX_URL: usize = 64 << 10;
 const MAX_TEXT: usize = 4096;
 const MAX_HEADERS: usize = 16;
@@ -61,6 +66,7 @@ const GOT: u16 = FIRST_OWN + 39;
 const PIECE_OF: u16 = FIRST_OWN + 40;
 const REFUSED: u16 = FIRST_OWN + 41;
 const FIND_LINK: u16 = FIRST_OWN + 42;
+const PAD: u16 = FIRST_OWN + 43;
 // 48 to 55 in both directions belong to `favor`.
 const DEED: u16 = FIRST_OWN + 48;
 const BYTES: u16 = FIRST_OWN + 49;
@@ -159,6 +165,8 @@ pub enum Down {
     Data(Vec<u8>),
     /// Paint this row of tiles; `about` is the row and one.
     Row(u32),
+    /// Paint this one of [`Laid::pads`]; `about` is [`PADS`] and the index.
+    Pad(u32),
     /// The window has another size.
     Resize(Window),
     /// The last [`Up::Laid`] is taken in.
@@ -202,6 +210,7 @@ impl Message for Down {
             Down::Open(_) => OPEN,
             Down::Data(_) => DATA,
             Down::Row(_) => ROW,
+            Down::Pad(_) => PAD,
             Down::Resize(_) => RESIZE,
             Down::Shown => SHOWN,
             Down::Act(_) => ACT,
@@ -245,7 +254,7 @@ impl Message for Down {
                 to.u32(o.length);
             }
             Down::Data(bytes) => to.bytes(bytes),
-            Down::Row(row) => to.u32(*row),
+            Down::Row(at) | Down::Pad(at) => to.u32(*at),
             Down::Resize(window) => window.write(to),
             Down::Shown => {}
             Down::Act(act) => act.write(to),
@@ -269,7 +278,7 @@ impl Message for Down {
         match kind {
             OPEN => Some(Rule::urgent(2 * MAX_URL + MAX_HEADERS * 2 * (MAX_HEADER + 4) + MAX_SANDBOXES * (MAX_TEXT + 4) + 256)),
             DATA => Some(Rule::bulk(MAX_DATA + 4)),
-            ROW => Some(Rule::urgent(4)),
+            ROW | PAD => Some(Rule::urgent(4)),
             RESIZE => Some(Rule::urgent(12)),
             SHOWN => Some(Rule::urgent(0)),
             ACT => Some(Rule::urgent(Act::MAX)),
@@ -312,6 +321,7 @@ impl Message for Down {
             })),
             DATA => from.bytes(MAX_DATA, "document").map(|b| Down::Data(b.to_vec())),
             ROW => from.u32().map(Down::Row),
+            PAD => from.u32().map(Down::Pad),
             RESIZE => Window::read(from).map(Down::Resize),
             SHOWN => Ok(Down::Shown),
             ACT => Act::read(from).map(Down::Act),
@@ -345,6 +355,8 @@ pub struct Laid {
     pub title: String,
     /// The window that it was laid out for.
     pub window: Window,
+    /// What does not scroll with the page, from below to above.
+    pub pads: Vec<Pad>,
 }
 
 /// From the page process.
@@ -426,6 +438,7 @@ impl Message for Up {
                 to.u32(l.background);
                 to.text(&l.title[..l.title.floor_char_boundary(MAX_TEXT)]);
                 l.window.write(to);
+                pad::write(&l.pads, to);
             }
             Up::Done { quiet } => to.bool(*quiet),
             Up::Tell(tell) => tell.write(to),
@@ -450,7 +463,7 @@ impl Message for Up {
 
     fn rule(kind: u16) -> Option<Rule> {
         match kind {
-            LAID => Some(Rule::urgent(MAX_TEXT + 32)),
+            LAID => Some(Rule::urgent(MAX_TEXT + 32 + pad::MAX)),
             DONE => Some(Rule::urgent(1)),
             TELL => Some(Rule::urgent(Tell::MAX)),
             ASK => Some(Rule::urgent(Question::MAX)),
@@ -482,7 +495,8 @@ impl Message for Up {
                 }
                 let background = from.u32()?;
                 let title = from.text(MAX_TEXT, "title")?.to_owned();
-                Ok(Up::Laid(Laid { content, background, title, window: Window::read(from)? }))
+                let window = Window::read(from)?;
+                Ok(Up::Laid(Laid { content, background, title, window, pads: pad::read(from, window)? }))
             }
             DONE => from.bool().map(|quiet| Up::Done { quiet }),
             TELL => Tell::read(from).map(Up::Tell),

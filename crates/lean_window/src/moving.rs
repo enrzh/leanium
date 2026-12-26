@@ -36,7 +36,7 @@ pub fn cost(area: Rect, scale: f32) -> usize {
 }
 
 /// The whole pixels around `area`, as those of its band.
-fn region(area: Rect, scale: f32) -> DeviceRect {
+pub(crate) fn region(area: Rect, scale: f32) -> DeviceRect {
     // Less than a hundredth of a pixel comes from rounding.
     let one = |from: f32, to: f32| {
         let start = (from * scale + 0.01).floor().clamp(-1e8, 1e8);

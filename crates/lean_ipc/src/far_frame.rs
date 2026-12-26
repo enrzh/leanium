@@ -98,19 +98,21 @@ pub struct Place {
     /// Outside of this it is not seen: the frames around it end there that the same
     /// process shows.
     pub clip: [f32; 4],
+    /// Both are in the window: the page does not scroll it.
+    pub fixed: bool,
 }
 
 impl Place {
     /// One that nothing cuts off.
     pub fn new(frame: u32, area: [f32; 4]) -> Place {
-        Place { frame, area, clip: area }
+        Place { frame, area, clip: area, fixed: false }
     }
 
     /// The same as seen from around the frame that it is in, which is at `outer`.
     #[must_use]
     pub fn within(self, outer: [f32; 4]) -> Place {
         let moved = |[x, y, width, height]: [f32; 4]| [x + outer[0], y + outer[1], width, height];
-        Place { frame: self.frame, area: moved(self.area), clip: overlap(moved(self.clip), outer) }
+        Place { area: moved(self.area), clip: overlap(moved(self.clip), outer), ..self }
     }
 }
 
@@ -527,6 +529,7 @@ impl Word {
                 to.list(&all, |to, place| {
                     to.u32(place.frame);
                     place.area.iter().chain(&place.clip).for_each(|v| to.f32(*v));
+                    to.bool(place.fixed);
                 });
             }
             Word::Open(opened) => {
@@ -622,6 +625,7 @@ impl Word {
                     frame: from.u32()?,
                     area: [from.f32()?, from.f32()?, from.f32()?, from.f32()?],
                     clip: [from.f32()?, from.f32()?, from.f32()?, from.f32()?],
+                    fixed: from.bool()?,
                 })
             })?),
             14 => Word::Open(Box::new(Opened::read(from)?)),

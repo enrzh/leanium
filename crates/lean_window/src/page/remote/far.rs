@@ -1003,13 +1003,20 @@ impl Far {
 
     /// What is below a part of the page, in the pixels of that. `part` is where it
     /// is: left, top, width and height.
-    fn under(&self, part: [i64; 4], scale: f32) -> Vec<Under<'_>> {
+    /// `fixed`: the part is one of the window, and only frames that do not scroll count;
+    /// else one of the page, with the others.
+    pub(super) fn under(&self, part: [i64; 4], scale: f32, fixed: bool) -> Vec<Under<'_>> {
         let [left, top, width, height] = part;
         let px = |v: f32| (v * scale).round() as i64;
         let rect = |[x, y, w, h]: [f32; 4]| [px(x).saturating_sub(left), px(y).saturating_sub(top), px(w), px(h)];
         let seen = |at: i64, size: i64, room: i64| at < room && at.saturating_add(size) > 0;
         // One that is in another lies below that, which has a hole there.
-        let mut all: Vec<(&Frame, nest::Whole)> = self.frames.iter().filter_map(|(n, f)| Some((f, self.whole(*n)?))).collect();
+        let mut all: Vec<(&Frame, nest::Whole)> = self
+            .frames
+            .iter()
+            .filter(|(n, _)| self.is_fixed(**n) == fixed)
+            .filter_map(|(n, f)| Some((f, self.whole_at(*n, (0.0, 0.0))?)))
+            .collect();
         all.sort_by_key(|(f, _)| f.depth);
         all.into_iter().filter_map(|(f, whole)| {
             let (area, clip) = (rect(whole.area), rect(whole.clip));
@@ -1062,12 +1069,16 @@ impl Remote<'_> {
     /// Puts the frames that look different into the rows that show them.
     fn compose_again(&mut self) -> bool {
         let changed = std::mem::take(&mut self.far.changed);
-        if changed.is_empty() || self.raw.is_empty() {
+        if changed.is_empty() {
             return false;
         }
+        let mut any = changed.iter().any(|n| self.far.is_fixed(*n)) && self.compose_pads();
+        if self.raw.is_empty() {
+            return any;
+        }
         let g = self.scene.geometry();
-        let areas: Vec<[f32; 4]> = changed.iter().filter_map(|n| Some(self.far.whole(*n)?.clip)).collect();
-        let (scene, mut any) = (self.scene.clone(), false);
+        let areas: Vec<[f32; 4]> = changed.iter().filter(|n| !self.far.is_fixed(**n)).filter_map(|n| Some(self.far.whole(*n)?.clip)).collect();
+        let scene = self.scene.clone();
         let rows: Vec<u32> = self.raw.keys().copied().collect();
         for row in rows {
             let (top, bottom) = ((row * TILE) as f32 / g.scale, (row.saturating_add(1).saturating_mul(TILE)) as f32 / g.scale);
@@ -1084,7 +1095,7 @@ impl Remote<'_> {
         let g = scene.geometry();
         let width = g.content.0;
         let height = rgba.len() as i64 / (i64::from(width) * 4).max(1);
-        for under in self.far.under([0, i64::from(row) * i64::from(TILE), width.into(), height], g.scale) {
+        for under in self.far.under([0, i64::from(row) * i64::from(TILE), width.into(), height], g.scale, false) {
             under.lay(&mut rgba, width);
         }
         // What else is behind a frame that is seen through is not known here.

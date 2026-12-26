@@ -562,3 +562,90 @@ fn the_user_saves_a_page_as_pdf() {
     // The page is as it was, and is still there.
     assert_eq!(t.eval("document.title"), "needles");
 }
+
+const STAYS: &str = "<title>-</title><style>body { height: 3000px } button { display: block }</style>
+<button style='position:fixed;left:0;top:0;width:600px;height:40px;background:#ff0000' onclick='document.title = `fixed ` + scrollY'></button>
+<div style='height:100px'></div>
+<div style='height:1000px;width:100px'><button style='position:sticky;top:50px;width:100px;height:30px;background:#0000ff' onclick='document.title = `sticky`'></button></div>
+<div style='position:absolute;left:300px;top:100px;width:100px;height:1000px'>
+<button style='position:sticky;top:50px;width:100px;height:30px;background:#00ff00'></button>
+<div style='position:absolute;left:0;top:0;width:10px;height:1000px;background:#ffff00;z-index:1'></div></div>";
+
+impl Bench {
+    /// Waits for a color at a point of the page.
+    fn colored(&mut self, (x, y): (usize, usize), color: u32) {
+        let at = (y + HEIGHT as usize) * SIZE.0 as usize + x;
+        let start = Instant::now();
+        while self.pixels[at] & 0xff_ffff != color {
+            assert!(start.elapsed() < Duration::from_secs(20), "{color:06x} at {x},{y}: {:06x}", self.pixels[at] & 0xff_ffff);
+            self.step();
+        }
+    }
+}
+
+#[test]
+fn what_is_fixed_or_sticks_stays_and_can_be_clicked() {
+    let (at, _) = serve(&[("/stays", STAYS)]);
+    let mut t = Bench::new("stays");
+    t.open(&format!("{at}/stays"));
+    t.colored((20, 20), 0xff_0000);
+    t.colored((20, 110), 0x00_00ff);
+    t.colored((350, 110), 0x00_ff00);
+    t.b.scroll_to(400.0, Instant::now());
+    t.colored((20, 20), 0xff_0000);
+    t.colored((20, 60), 0x00_00ff);
+    // Something is painted over this one, so it is painted with the page.
+    t.colored((350, 60), 0x00_ff00);
+    t.colored((303, 60), 0xff_ff00);
+    t.colored((350, 110), 0xff_ffff);
+    t.click(300.0, 20.0);
+    t.titled("fixed 400");
+    t.click(20.0, 60.0);
+    t.titled("sticky");
+    // Behind its box it goes on with the page.
+    t.b.scroll_to(1600.0, Instant::now());
+    t.colored((20, 20), 0xff_0000);
+    t.colored((20, 60), 0xff_ffff);
+}
+
+const DIALOG: &str = "<title>-</title><style>body { height: 3000px; background: #00ff00 } button { display: block; width: 100px; height: 50px; background: #0000ff }</style>
+<div id=d style='display:none;position:fixed;inset:0;background:#ff0000'><button onclick='d.style.display = `none`; document.title = `closed`'></button></div>";
+
+#[test]
+fn a_fixed_box_comes_and_goes() {
+    let (at, _) = serve(&[("/dialog", DIALOG)]);
+    let mut t = Bench::new("dialog");
+    t.open(&format!("{at}/dialog"));
+    t.b.scroll_to(700.0, Instant::now());
+    t.colored((300, 200), 0x00_ff00);
+    t.eval("d.style.display = 'block'; 0");
+    t.colored((300, 200), 0xff_0000);
+    t.colored((20, 20), 0x00_00ff);
+    // The same after the tab was away.
+    t.b.open_tab(&format!("{at}/dialog"), false, Instant::now());
+    t.colored((300, 200), 0x00_ff00);
+    t.b.select_tab(0, Instant::now());
+    t.pixels.fill(0);
+    t.colored((300, 200), 0xff_0000);
+    t.click(20.0, 20.0);
+    t.titled("closed");
+    t.colored((300, 200), 0x00_ff00);
+}
+
+const BOXES: &str = "<title>-</title><style>.b { width: 200px; height: 100px; overflow: auto } .b div { height: 100px }</style>
+<div class=b id=b onscroll='document.title = `top ` + b.scrollTop'><div style='background:#ff0000'></div><div style='background:#0000ff'></div></div>
+<div class=b id=f style='position:fixed;left:300px;top:0'><div style='background:#ff0000'></div><div style='background:#0000ff'></div></div>
+<div style='height:3000px'></div>";
+
+#[test]
+fn boxes_scroll_on_the_page_and_in_the_window() {
+    let (at, _) = serve(&[("/boxes", BOXES)]);
+    let mut t = Bench::new("boxes");
+    t.open(&format!("{at}/boxes"));
+    t.colored((20, 50), 0xff_0000);
+    t.colored((320, 50), 0xff_0000);
+    t.eval("b.scrollTop = 100; f.scrollTop = 100; 0");
+    t.titled("top 100");
+    t.colored((20, 50), 0x00_00ff);
+    t.colored((320, 50), 0x00_00ff);
+}

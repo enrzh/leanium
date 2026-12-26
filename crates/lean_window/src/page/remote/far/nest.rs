@@ -152,14 +152,39 @@ impl Far {
         false
     }
 
-    /// Where a frame is, if that is known.
+    /// Where a frame is on the page as that is scrolled now, if that is known.
     pub(super) fn whole(&self, number: u32) -> Option<Whole> {
+        self.whole_at(number, self.scroll)
+    }
+
+    /// The same for another scroll position. With that of the top, what does not scroll is
+    /// where the window has it.
+    pub(super) fn whole_at(&self, number: u32, scroll: (f32, f32)) -> Option<Whole> {
         let frame = self.frames.get(&number)?;
         let place = frame.place?;
         Some(match frame.parent {
-            Some(parent) => self.whole(parent)?.inner(place),
+            Some(parent) => self.whole_at(parent, scroll)?.inner(place),
+            None if place.fixed => {
+                let moved = |[x, y, width, height]: [f32; 4]| [x + scroll.0, y + scroll.1, width, height];
+                Whole::of(Place { area: moved(place.area), clip: moved(place.clip), ..place })
+            }
             None => Whole::of(place),
         })
+    }
+
+    /// Whether the page does not scroll it, itself or with what is around it.
+    pub(super) fn is_fixed(&self, number: u32) -> bool {
+        let Some(frame) = self.frames.get(&number) else { return false };
+        match frame.parent {
+            Some(parent) => self.is_fixed(parent),
+            None => frame.place.is_some_and(|p| p.fixed),
+        }
+    }
+
+    /// The page is scrolled. What is drawn over frames that stay goes along with them.
+    pub(super) fn scrolled(&mut self, to: (f32, f32)) {
+        self.marked |= self.scroll != to && self.frames.values().any(|f| f.place.is_some_and(|p| p.fixed));
+        self.scroll = to;
     }
 
     /// The page, or the frame `parent`, says where the far frames in it are.
@@ -407,9 +432,9 @@ mod tests {
         let hidden = outer.inner(Place::new(1, [0.0, 500.0, 10.0, 10.0]));
         assert!(hidden.clip[3] == 0.0 && !hidden.place((105.0, 555.0)).1);
         // A frame in between cuts off more, but nothing brings back what is cut off.
-        let cut = |clip| outer.inner(Place { frame: 1, area: [10.0, 10.0, 50.0, 50.0], clip }).clip;
+        let cut = |clip| outer.inner(Place { clip, ..Place::new(1, [10.0, 10.0, 50.0, 50.0]) }).clip;
         assert_eq!(cut([10.0, 10.0, 20.0, 5.0]), [110.0, 60.0, 20.0, 5.0]);
         assert_eq!(cut([-500.0, -500.0, 5000.0, 5000.0]), [110.0, 60.0, 50.0, 50.0]);
-        assert_eq!(Whole::of(Place { frame: 1, area: [0.0, 0.0, 9.0, 9.0], clip: [5.0, -5.0, 90.0, 90.0] }).clip, [5.0, 0.0, 4.0, 9.0]);
+        assert_eq!(Whole::of(Place { clip: [5.0, -5.0, 90.0, 90.0], ..Place::new(1, [0.0, 0.0, 9.0, 9.0]) }).clip, [5.0, 0.0, 4.0, 9.0]);
     }
 }
