@@ -1,0 +1,94 @@
+//! What a user meets with a page in a process of its own (`--page-processes`): where it
+//! begins, its icon, what is said when the process ends, and pages of any length.
+#![cfg(target_os = "macos")]
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use lean_window::{Browser, Options};
+
+const SIZE: (u32, u32) = (600, 400);
+
+type Asked = Arc<Mutex<Vec<String>>>;
+
+/// A server with these pages: path, type and body.
+fn serve(pages: Vec<(&'static str, &'static str, Vec<u8>)>, asked: Asked) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok);
+            let path = lines.next().unwrap_or_default().split(' ').nth(1).unwrap_or_default().to_owned();
+            lines.take_while(|l| !l.is_empty()).for_each(drop);
+            asked.lock().unwrap().push(path.clone());
+            let (status, kind, body) = pages.iter().find(|p| p.0 == path).map_or(("404 X", "text/plain", &[][..]), |p| ("200 OK", p.1, &p.2));
+            let _ = write!(stream, "HTTP/1.1 {status}\r\nconnection: close\r\ncache-control: no-store\r\ncontent-type: {kind}\r\ncontent-length: {}\r\n\r\n", body.len());
+            let _ = stream.write_all(body);
+        }
+    });
+    at
+}
+
+struct Bench {
+    b: Browser,
+    pixels: Vec<u32>,
+    wake: Receiver<()>,
+    at: String,
+    asked: Asked,
+}
+
+impl Bench {
+    fn new(pages: Vec<(&'static str, &'static str, Vec<u8>)>) -> Bench {
+        let asked = Asked::default();
+        let at = serve(pages, asked.clone());
+        let (tx, wake) = channel();
+        let waker = Arc::new(move || {
+            let _ = tx.send(());
+        });
+        let options = Options { page_processes: true, page_program: Some(env!("CARGO_BIN_EXE_leanium-page").into()), system_pressure: false, ..Options::default() };
+        Bench { b: Browser::new(options, SIZE, 1.0, waker), pixels: vec![0; (SIZE.0 * SIZE.1) as usize], wake, at, asked }
+    }
+
+    fn html(body: &str) -> Bench {
+        Bench::new(vec![("/", "text/html", format!("<!doctype html>{body}").into_bytes())])
+    }
+
+    fn step(&mut self) {
+        let _ = self.wake.recv_timeout(Duration::from_millis(5));
+        self.b.update(Instant::now());
+        if self.b.needs_frame() {
+            self.b.draw(&mut self.pixels, Instant::now());
+        }
+    }
+
+    fn until(&mut self, what: &str, mut done: impl FnMut(&mut Bench) -> bool) {
+        let start = Instant::now();
+        while !done(self) {
+            assert!(start.elapsed() < Duration::from_secs(20), "waiting for: {what}; {:?}, {}", self.b.title(), self.b.tabs_line());
+            self.step();
+        }
+    }
+
+    fn go(&mut self, path: &str) {
+        self.b.navigate(&format!("{}{path}", self.at), Instant::now());
+        self.step();
+        self.until(path, |t| t.b.complete() && !t.b.loading());
+    }
+
+    /// The colour in the middle of the window.
+    fn middle(&self) -> u32 {
+        self.pixels[(SIZE.1 / 2 * SIZE.0 + SIZE.0 / 2) as usize] & 0xff_ffff
+    }
+}
+
+#[test]
+fn a_page_begins_where_its_address_leads() {
+    let mut t = Bench::html("<style>body{margin:0}p{margin:0;height:3000px}</style><p>top</p><h2 id=part style='margin:0'>part</h2><p>end</p>");
+    t.go("/#part");
+    assert_eq!(t.b.scroll().0.1, 3000.0);
+    t.go("/#nothing");
+    assert_eq!(t.b.scroll().0.1, 0.0);
+}

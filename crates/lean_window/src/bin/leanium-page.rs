@@ -648,7 +648,8 @@ impl Page<'_, '_> {
         // What sticks but has to be painted with the page.
         self.unsent |= self.visible && !self.awaiting && self.pads.have_moved(&self.session);
         if self.unsent && !self.awaiting && !more && (self.visible || self.laid.is_none()) {
-            let mut laid = measure(&self.session, self.window);
+            let anchor = self.laid.is_none().then(|| self.anchor()).flatten();
+            let mut laid = Laid { anchor, ..measure(&self.session, self.window) };
             laid.pads = self.pads.record(&self.session, viewport(self.window));
             self.generation = self.session.generation();
             (self.unsent, self.awaiting) = (false, true);
@@ -718,6 +719,17 @@ impl Page<'_, '_> {
         Ok(())
     }
 
+    /// Where the address leads in the document.
+    fn anchor(&mut self) -> Option<f32> {
+        let found = self.session.anchor();
+        if !self.session.is_dirty() {
+            return found;
+        }
+        // It was in something that was closed.
+        self.session.refresh();
+        self.session.anchor()
+    }
+
     /// Drops what is only there to paint. The page itself has done so.
     fn hide(&self) {
         self.rasterizer.purge();
@@ -750,6 +762,7 @@ fn measure(session: &PageSession<'_>, window: Window) -> Laid {
         content: (px(size.0, window.width, MAX_WIDTH), px(size.1, window.height, MAX_HEIGHT)),
         background: color,
         title: session.title().to_owned(),
+        anchor: None,
         window,
         pads: Vec::new(),
     }

@@ -37,7 +37,7 @@ use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 25;
+pub const BUILD: u64 = 27;
 /// Longest piece of a document.
 pub const MAX_DATA: usize = 64 << 10;
 /// Longest document of a page, as long as one that is shown in the browser itself.
@@ -414,6 +414,9 @@ pub struct Laid {
     pub background: u32,
     /// Its title.
     pub title: String,
+    /// Where the fragment of its address leads, down from the top in CSS px. The browser
+    /// looks at the one of the first layout.
+    pub anchor: Option<f32>,
     /// The window that it was laid out for.
     pub window: Window,
     /// What does not scroll with the page, from below to above.
@@ -522,6 +525,7 @@ impl Message for Up {
                 to.u32(l.content.1);
                 to.u32(l.background);
                 to.text(&l.title[..l.title.floor_char_boundary(MAX_TEXT)]);
+                to.option(l.anchor, Writer::f32);
                 l.window.write(to);
                 pad::write(&l.pads, to);
             }
@@ -555,7 +559,7 @@ impl Message for Up {
 
     fn rule(kind: u16) -> Option<Rule> {
         match kind {
-            LAID => Some(Rule::urgent(MAX_TEXT + 32 + pad::MAX)),
+            LAID => Some(Rule::urgent(MAX_TEXT + 40 + pad::MAX)),
             DONE => Some(Rule::urgent(1)),
             TELL => Some(Rule::urgent(Tell::MAX)),
             ASK => Some(Rule::urgent(Question::MAX)),
@@ -595,8 +599,10 @@ impl Message for Up {
                 }
                 let background = from.u32()?;
                 let title = from.text(MAX_TEXT, "title")?.to_owned();
+                // Nobody is scrolled beyond the page, whatever this is.
+                let anchor = from.option(|from| from.f32())?.map(|y| y.max(0.0));
                 let window = Window::read(from)?;
-                Ok(Up::Laid(Laid { content, background, title, window, pads: pad::read(from, window)? }))
+                Ok(Up::Laid(Laid { content, background, title, anchor, window, pads: pad::read(from, window)? }))
             }
             DONE => from.bool().map(|quiet| Up::Done { quiet }),
             TELL => Tell::read(from).map(Up::Tell),

@@ -44,7 +44,7 @@ fn messages_arrive_as_sent() {
     there_and_back(Down::Row(9));
     there_and_back(Down::Pad(3));
     there_and_back(Down::Resize(window));
-    there_and_back(Up::Laid(Laid { content: (1600, 9000), background: 0xffffff, title: "t".into(), window, pads: vec![fixed(), sticky()] }));
+    there_and_back(Up::Laid(Laid { content: (1600, 9000), background: 0xffffff, title: "t".into(), anchor: Some(12.5), window, pads: vec![fixed(), sticky()] }));
     let headers = vec![("accept".to_owned(), "*/*".to_owned())];
     there_and_back(Up::Want(Want { url: "http://127.0.0.1/a".into(), headers: headers.clone(), body: vec![1], ..Want::default() }));
     there_and_back(Up::Want(Want { url: "http://127.0.0.1/a".into(), stream: true, outlives: true, ..Want::default() }));
@@ -127,7 +127,7 @@ fn sticky() -> Pad {
 fn parts_that_do_not_scroll_stay_in_the_window() {
     let laid = |pads: Vec<Pad>| {
         let window = Window { width: 800.0, height: 600.0, scale: 2.0 };
-        Up::Laid(Laid { content: (1600, 9000), background: 0, title: String::new(), window, pads })
+        Up::Laid(Laid { content: (1600, 9000), background: 0, title: String::new(), anchor: None, window, pads })
     };
     let read = |pads| hostile(&laid(pads), |_| {});
     assert!(read(vec![fixed(), sticky()]).is_ok());
@@ -150,7 +150,7 @@ fn parts_that_do_not_scroll_stay_in_the_window() {
 
 #[test]
 fn impossible_sizes_are_refused() {
-    let wide = Up::Laid(Laid { content: (1 << 20, 1), background: 0, title: String::new(), window: Window { width: 1.0, height: 1.0, scale: 1.0 }, pads: Vec::new() });
+    let wide = Up::Laid(Laid { content: (1 << 20, 1), background: 0, title: String::new(), anchor: None, window: Window { width: 1.0, height: 1.0, scale: 1.0 }, pads: Vec::new() });
     let (bytes, _) = frame::encode(0, &wide, 0).expect("fits");
     let mut frames = Frames::default();
     frames.push(&bytes, &mut Vec::new());

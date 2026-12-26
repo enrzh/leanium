@@ -722,7 +722,7 @@ impl Remote<'_> {
             background: 0xff00_0000 | laid.background,
             url: self.url.clone(),
             title: laid.title.clone(),
-            anchor: None,
+            anchor: laid.anchor,
             overlay: self.marks(),
             failed: false,
             time,
@@ -1044,6 +1044,8 @@ pub(super) fn show(
         rest: rest::Rest::new(visible),
     };
     let laid = remote.process.laid()?;
+    // Unless the user comes back to it, the window begins there.
+    remote.scroll.1 = laid.anchor.unwrap_or(0.0).min((laid.content.1 as f32 / viewport.device_pixel_ratio - viewport.height).max(0.0));
     let event = remote.show_layout(&laid, started.elapsed())?;
     post.send(PageEvent::Loaded);
     post.send(event);
