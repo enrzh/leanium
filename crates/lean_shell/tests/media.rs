@@ -44,7 +44,11 @@ fn run(html: &'static str) -> (String, usize) {
             let sound = head[..n].starts_with(b"GET /beep.wav ");
             let film = head[..n].starts_with(b"GET /red.mp4 ");
             let pieces = head[..n].starts_with(b"GET /both-frag.mp4 ");
-            let (kind, body) = if pieces {
+            let webm = head[..n].starts_with(b"GET /red.webm ");
+            let (kind, body) = if webm {
+                count.fetch_add(1, Ordering::SeqCst);
+                ("video/webm", include_bytes!("data/red.webm").to_vec())
+            } else if pieces {
                 ("video/mp4", include_bytes!("data/both-frag.mp4").to_vec())
             } else if film {
                 count.fetch_add(1, Ordering::SeqCst);
@@ -59,7 +63,7 @@ fn run(html: &'static str) -> (String, usize) {
             let head = String::from_utf8_lossy(&head[..n]).to_ascii_lowercase();
             let range = head
                 .split_once("\nrange: bytes=")
-                .filter(|_| film)
+                .filter(|_| film || webm)
                 .and_then(|(_, rest)| rest.lines().next()?.trim().split_once('-'))
                 .and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)));
             let (status, extra, part) = match range {
@@ -194,4 +198,42 @@ fn media_src_is_obeyed_by_a_media_source() {
         v.src = URL.createObjectURL(new MediaSource());
         </script>"#);
     assert_eq!(log, "error 4");
+}
+
+/// A machine without hardware for VP9 says so, and plays the sound of the file.
+#[test]
+fn webm_plays_where_the_machine_can() {
+    let (log, asked) = run(
+        r#"<!doctype html><p id=log></p><video id=v muted></video><script>
+        const note = (t) => { document.getElementById('log').textContent += t + ';' };
+        const film = document.getElementById('v');
+        const can = film.canPlayType('video/webm; codecs="vp9, opus"') === 'probably';
+        note('same ' + (MediaSource.isTypeSupported('video/webm; codecs="vp9, opus"') === can));
+        note('vp8 ' + MediaSource.isTypeSupported('video/webm; codecs="vp8"'));
+        const video = { contentType: 'video/webm; codecs="vp9"', width: 1280, height: 720, bitrate: 1e6, framerate: 30 };
+        navigator.mediaCapabilities.decodingInfo({ type: 'media-source', video }).then((i) => note('info ' + (i.supported === can)));
+        const v = can ? film : new Audio();
+        v.muted = true;
+        v.onloadedmetadata = () => note('size ' + (can ? v.videoWidth + 'x' + v.videoHeight : '128x64'));
+        v.onseeked = () => note('at ' + v.currentTime.toFixed(1));
+        let once = true;
+        v.onended = () => {
+          note('ended');
+          if (once) v.currentTime = 0.5;
+          once = false;
+        };
+        v.src = '/red.webm';
+        v.play().catch((e) => note(e.name));
+        </script>"#,
+    );
+    for part in [
+        "same true;",
+        "vp8 false;",
+        "info true;",
+        "size 128x64;",
+        "ended;",
+    ] {
+        assert!(log.contains(part), "{log}");
+    }
+    assert!(asked >= 1);
 }
