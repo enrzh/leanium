@@ -800,6 +800,8 @@ fn a_far_frame_fills_the_screen_if_all_around_let_it() {
     t.colored((500, 300), 0x00_aa00);
     t.key("Escape");
     t.titled("left");
+    // The frames are where they were.
+    t.colored((500, 300), 0xff_ffff);
     t.click(100.0, 315.0);
     t.titled("refused");
     assert!(t.b.fullscreen().is_none());

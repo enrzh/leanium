@@ -251,11 +251,12 @@ fn where_scripts_may_come_from() {
         ("worker-src blob:", BLOB, "ran", false),
         ("worker-src 'self'", DATA, "error", false),
         ("worker-src data:", DATA, "ran", false),
-        ("sandbox allow-scripts", "'/w.js'", "error", false),
+        // Its origin is like no other, so this is a script of somebody else.
+        ("sandbox allow-scripts", "'/w.js'", "SecurityError", false),
     ];
     for (policy, worker, wanted, asked) in cases {
         let headers = if policy.is_empty() { String::new() } else { format!("content-security-policy: {policy}") };
-        let page = shows(worker, "{}").replace("<script>", "<script nonce=a>");
+        let page = shows(worker, "{}").replace("<script>", "<script nonce=a>onerror = (m, u, l, c, e) => document.title = e.name;");
         let w = world(&headers, &page, |url| match url {
             "a.test/w.js" => js("postMessage('ran')"),
             "a.test/there" => Some((302, "location: /w.js".into(), String::new())),

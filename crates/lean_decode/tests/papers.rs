@@ -93,23 +93,26 @@ fn files_that_are_refused() {
 fn hunted<R>(f: impl FnOnce() -> R) -> R {
     let over = Arc::new(AtomicU32::new(0));
     let theirs = over.clone();
-    let hunter = std::thread::spawn(move || {
+    let hunt = move || {
         let own = std::process::id().to_string();
         while theirs.load(Ordering::Acquire) == 0 {
             let _ = Command::new("/usr/bin/pkill").args(["-9", "-P", &own, "-f", "leanium-decode papers"]).status();
             std::thread::sleep(Duration::from_millis(1));
         }
-    });
+    };
+    let hunters: Vec<_> = (0..8).map(|_| std::thread::spawn(hunt.clone())).collect();
     let result = f();
     over.store(1, Ordering::Release);
-    hunter.join().unwrap();
+    hunters.into_iter().for_each(|h| h.join().unwrap());
     result
 }
 
 #[test]
 fn a_file_that_ends_its_process_again_and_again_is_given_up() {
     let _alone = alone();
-    let paper = Paper::open(pdf(&[RED; 6], "")).unwrap();
+    // Else a page may be drawn before anybody has found its process.
+    let slow = format!("{RED}\n").repeat(20_000);
+    let paper = Paper::open(pdf(&[slow.as_str(); 6], "")).unwrap();
     let rung = Arc::new(AtomicU32::new(0));
     let theirs = rung.clone();
     paper.watch(move || {
