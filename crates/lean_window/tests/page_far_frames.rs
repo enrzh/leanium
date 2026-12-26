@@ -166,6 +166,25 @@ fn a_far_frame_is_seen_below_what_covers_it() {
     t.colored((40, 210), 0x00_00ff);
 }
 
+const MOVED: Pages = &[
+    ("/", "", "<title>-</title><body style='background:#00f'>
+        <iframe src='FAR/red' width=200 height=100 style='position:absolute;left:50%;top:150px;transform:translate(-50%,-50%)'></iframe>
+        <script>onmessage = (e) => document.title = e.data</script>"),
+    ("/red", "", "<body style='background:#f00'><script>onmousedown = (e) => parent.postMessage(`press ${e.clientX},${e.clientY}`, '*')</script>"),
+];
+
+#[test]
+fn a_far_frame_is_where_a_transform_moves_it() {
+    let mut t = Bench::open(MOVED);
+    let (left, top) = (SIZE.0 / 2 - 100, 100);
+    t.colored((left + 5, top + 5), 0xff_0000);
+    t.colored((left + 195, top + 95), 0xff_0000);
+    t.colored((left - 5, top + 5), 0x00_00ff);
+    t.colored((left + 205, top + 95), 0x00_00ff);
+    t.click(left as f32 + 30.0, top as f32 + 20.0);
+    t.titled("press 30,20");
+}
+
 const INPUT: Pages = &[
     ("/", "", "<title>-</title><div style='height:50px'></div><iframe id=f src='FAR/field' width=300 height=200></iframe>
         <script>onkeydown = () => document.title = 'heard'; onmessage = (e) => document.title = e.data</script>"),

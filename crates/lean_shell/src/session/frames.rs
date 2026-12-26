@@ -158,13 +158,25 @@ impl PageSession<'_> {
             let (rect, fixed) = self.rect_of(node)?;
             let v = self.view.borrow();
             let area = content_box(rect, v.styles.as_ref()?.get(node)?);
-            Some((area, fixed && !filled))
+            Some((self.led_aside(node, area), fixed && !filled))
         })
     }
 
     /// The same in the viewport, for a document that is in a frame itself.
     pub(crate) fn far_places(&self) -> Vec<far_frame::Place> {
-        self.far_at(|node| Some((self.frame_area(node)?, false)))
+        self.far_at(|node| Some((self.led_aside(node, self.frame_area(node)?), false)))
+    }
+
+    /// The area of a frame where the transforms of it and of all that is around it put it, if
+    /// these only move it (dialogs in the middle, slides). The browser cannot turn or scale
+    /// the picture of another process, so with others it stays where it is without them.
+    fn led_aside(&self, node: NodeId, area: Rect) -> Rect {
+        let v = self.view.borrow();
+        let Some(layout) = &v.layout else { return area };
+        let index = &mut *v.index.borrow_mut();
+        let Some(rect) = layout.node_rect_with(node, index) else { return area };
+        let (dx, dy) = aside(rect, layout.transformed(node, rect, index));
+        Rect::new(area.x + dx, area.y + dy, area.width, area.height)
     }
 
     /// `area` is what the frame of an element fills, and whether that is fixed.
@@ -583,5 +595,25 @@ impl PageSession<'_> {
     /// whether backwards.
     pub(crate) fn take_exit(&mut self) -> Option<(u64, bool)> {
         self.exit.take()
+    }
+}
+
+/// How far `to` is from `from`, if it is the same box somewhere else.
+fn aside(from: Rect, to: Rect) -> (f32, f32) {
+    let by = (to.x - from.x, to.y - from.y);
+    let is_moved = (to.width - from.width).abs() < 0.05 && (to.height - from.height).abs() < 0.05;
+    if is_moved && by.0.is_finite() && by.1.is_finite() { by } else { (0.0, 0.0) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_box_of_the_same_size_is_led_aside() {
+        let from = Rect::new(10.0, 20.0, 300.0, 200.0);
+        assert_eq!(aside(from, Rect::new(-140.0, 25.0, 300.0, 200.0)), (-150.0, 5.0));
+        assert_eq!(aside(from, Rect::new(0.0, 0.0, 150.0, 100.0)), (0.0, 0.0));
+        assert_eq!(aside(from, Rect::new(f32::NAN, 0.0, 300.0, 200.0)), (0.0, 0.0));
     }
 }
