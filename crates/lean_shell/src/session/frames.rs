@@ -375,9 +375,9 @@ impl PageSession<'_> {
         }
     }
 
-    /// Tab has led into the frame that has the focus now.
+    /// Tab has moved the focus, and leads on into the frame if that has it now.
     pub(super) fn tab_into_frame(&mut self, back: bool) {
-        if let Some(node) = self.input.focus {
+        if let Some(node) = self.input.focus.filter(|&f| self.frame(f).is_some()) {
             self.pass_turn(node);
             self.order(node, Order::Focus(back));
         }
