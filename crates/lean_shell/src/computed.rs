@@ -123,8 +123,7 @@ fn is_inset_sized(s: &ComputedStyle, side: usize) -> bool {
     if matches!(s.layout.display, Display::None | Display::Contents) {
         return false;
     }
-    let (own, other) = (insets(s)[side], insets(s)[across(side)]);
-    match own {
+    match insets(s)[side] {
         LengthOrAuto::Length(l) => is_relative(l) && has_basis(s, side),
         LengthOrAuto::Auto => match s.layout.position {
             Position::Relative => true,
