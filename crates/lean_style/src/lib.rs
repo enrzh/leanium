@@ -82,7 +82,7 @@ pub use animate::{
 pub use collect::{collect_sheets, SheetCache, SheetSet};
 pub use containers::ContainerSize;
 pub use counter_style::{CounterStyle, CounterSystem};
-pub use declarations::{supports_property, PAINT_PROPERTIES};
+pub use declarations::{supports_property, PAINT_PROPERTIES, SVG_GEOMETRY};
 pub use declared::{check_declaration, condition_text, DeclarationCheck};
 pub use dropped::DroppedCss;
 pub use easing::{Easing, StepPosition};

@@ -38,7 +38,15 @@ impl PageSession<'_> {
         let fonts = v.fonts.get_or_insert_with(FontContext::new);
         let layout = v.layout.as_ref()?;
         let visible = Rect::new(v.scroll.0, v.scroll.1, size.width, size.height);
-        self.engine.doc(|doc| layout.hit_test(doc, fonts, visible, Point::new(point.0, point.1)))
+        let mut hit = self.engine.doc(|doc| layout.hit_test(doc, fonts, visible, Point::new(point.0, point.1)))?;
+        self.engine.doc(|doc| {
+            if doc.tag(hit.node) == Some(a::SVG) {
+                if let Some(node) = v.look(doc, |p| p.svg_hits(hit.node, point).pop()).flatten() {
+                    hit.node = node;
+                }
+            }
+        });
+        Some(hit)
     }
 
     /// The box of an element, and whether it is relative to the viewport.

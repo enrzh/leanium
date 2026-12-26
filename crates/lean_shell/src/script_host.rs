@@ -1855,6 +1855,9 @@ impl JsHost for ShellHost {
     }
 
     fn computed_style(&mut self, view: &DomView, node: NodeId, property: &str) -> Option<String> {
+        if property.starts_with("-lean-svg ") || property == "-lean-bbox" {
+            return self.ask(view, |p| p.svg_query(node, property));
+        }
         let tracks = tracks(property);
         self.update(view, tracks.is_some());
         if let Some(rows) = tracks {

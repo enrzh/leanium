@@ -20,6 +20,7 @@ fn interfaces_are_what_their_objects_are_instances_of() {
             ("String(c) + Object.prototype.toString.call(v.querySelector('linearGradient'))", "[object SVGCircleElement][object SVGLinearGradientElement]"),
             ("[c instanceof SVGGeometryElement, c instanceof SVGGraphicsElement, c instanceof SVGElement, c instanceof Element, c instanceof HTMLElement, v instanceof SVGGeometryElement].join()",
              "true,true,true,true,false,false"),
+            ("const tr = v.createSVGTransform(), pt = v.createSVGPoint(); tr.setRotate(90, 2, 3); pt.x=4; pt.y=3; const tp=pt.matrixTransform(tr.matrix); [tr.type,Math.round(tp.x),Math.round(tp.y),pt.matrixTransform({e:2}).x].join()", "4,2,5,6"),
             ("[c.r.baseVal.value, c.cx.baseVal.value, v.viewBox.baseVal.height, typeof c.getBBox, typeof v.querySelector('path').getTotalLength].join()", "4,1.5,20,function,function"),
             ("const t = c.transform.baseVal; t.numberOfItems + ' ' + t.consolidate().matrix", "2 matrix(2, 0, 0, 2, 3, 4)"),
             ("document.createElementNS('http://www.w3.org/2000/svg', 'rect') instanceof SVGRectElement", "true"),

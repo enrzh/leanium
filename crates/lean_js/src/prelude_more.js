@@ -86,16 +86,50 @@
     });
     return { baseVal: list, animVal: list };
   };
+  const svgSplit = String.prototype.split;
+  const svgNumbers = (s) => listMap(apply(svgSplit, s, [' ']), Number);
+  const svgQuery = (el, q) => native.computed(el, '-lean-svg ' + q);
+  const svgMatrix = (el, q) => {
+    const s = svgQuery(el, q);
+    return s ? new (the('DOMMatrix'))(svgNumbers(s)) : null;
+  };
+  const svgPoint = (el, q) => {
+    const v = svgNumbers(svgQuery(el, q) ?? '0 0');
+    return new (the('DOMPoint'))(v[0], v[1]);
+  };
+  const svgHit = (el, kind, { x = 0, y = 0 } = {}) =>
+    svgQuery(el, `${kind} ${+x} ${+y}`) === 'true';
+  class SVGTransform {
+    type = 1;
+    angle = 0;
+    matrix = new (the('DOMMatrix'))();
+    #set(type, angle, m) {
+      this.type = type;
+      this.angle = angle;
+      for (const k of each(['a','b','c','d','e','f'])) this.matrix[k] = m[k];
+    }
+    setMatrix(m) { this.#set(1, 0, the('DOMMatrix').fromMatrix(m)); }
+    setTranslate(x, y) { this.#set(2, 0, new (the('DOMMatrix'))().translate(+x, +y)); }
+    setScale(x, y) { this.#set(3, 0, new (the('DOMMatrix'))().scale(+x, +y)); }
+    setRotate(a, x, y) {
+      this.#set(4, +a, new (the('DOMMatrix'))().translate(+x, +y).rotate(+a).translate(-x, -y));
+    }
+    setSkewX(a) { this.#set(5, +a, {a:1,b:0,c:Math.tan(a*Math.PI/180),d:1,e:0,f:0}); }
+    setSkewY(a) { this.#set(6, +a, {a:1,b:Math.tan(a*Math.PI/180),c:0,d:1,e:0,f:0}); }
+  }
+  constants(SVGTransform, 'SVG_TRANSFORM_UNKNOWN SVG_TRANSFORM_MATRIX SVG_TRANSFORM_TRANSLATE SVG_TRANSFORM_SCALE SVG_TRANSFORM_ROTATE SVG_TRANSFORM_SKEWX SVG_TRANSFORM_SKEWY');
+  tag(SVGTransform);
+  values.SVGTransform = SVGTransform;
   const box = 'x y width height';
   Object.assign(members, {
     SVGGraphicsElement(p) {
       define(p, {
         getBBox() {
           const box = native.computed(this, '-lean-bbox');
-          return box === undefined ? boxOf(this) : newRect(...each(listMap(box.split(' '), Number)));
+          return box === undefined ? boxOf(this) : newRect(...each(svgNumbers(box)));
         },
-        getCTM() { return null; },
-        getScreenCTM() { return null; },
+        getCTM() { return svgMatrix(this, 'ctm'); },
+        getScreenCTM() { return svgMatrix(this, 'screen'); },
         get transform() { return transformList(this); },
         get nearestViewportElement() { return this.ownerSVGElement; },
         get farthestViewportElement() { return this.ownerSVGElement?.farthestViewportElement ?? this.ownerSVGElement; },
@@ -103,10 +137,10 @@
     },
     SVGGeometryElement(p) {
       define(p, {
-        getTotalLength() { return 0; },
-        getPointAtLength() { return new (the('DOMPoint'))(); },
-        isPointInFill() { return false; },
-        isPointInStroke() { return false; },
+        getTotalLength() { return +(svgQuery(this, 'length') ?? 0); },
+        getPointAtLength(distance) { return svgPoint(this, 'point ' + (+distance)); },
+        isPointInFill(point) { return svgHit(this, 'fill', point); },
+        isPointInStroke(point) { return svgHit(this, 'stroke', point); },
       });
     },
     SVGSVGElement(p) {
@@ -119,6 +153,8 @@
         },
         createSVGPoint() { return new (the('DOMPoint'))(); },
         createSVGRect() { return newRect(); },
+        createSVGTransform() { return new SVGTransform(); },
+        createSVGTransformFromMatrix(m) { const t = new SVGTransform(); t.setMatrix(m); return t; },
         createSVGMatrix() { return new (the('DOMMatrix'))(); },
         getElementById(id) { return this.querySelector(`#${CSS.escape(id)}`); },
         get currentScale() { return 1; },
@@ -150,11 +186,19 @@
     SVGGradientElement(p) { define(p, { get gradientTransform() { return transformList(this, 'gradientTransform'); } }); },
     SVGTextContentElement(p) {
       define(p, {
-        getComputedTextLength() { return boxOf(this).width; },
-        getNumberOfChars() { return this.textContent.length; },
+        getComputedTextLength() {
+          return +(svgQuery(this, 'text length 0 4294967295') ?? boxOf(this).width);
+        },
+        getNumberOfChars() { return +(svgQuery(this, 'text count') ?? this.textContent.length); },
         getSubStringLength(at, count) {
-          const all = this.textContent.length;
-          return all === 0 ? 0 : boxOf(this).width * Math.min(count, all - at) / all;
+          const index = at >>> 0;
+          if (index >= this.getNumberOfChars()) throw new DOMException('No such character', 'IndexSizeError');
+          return +(svgQuery(this, `text length ${index} ${count >>> 0}`) ?? 0);
+        },
+        getStartPositionOfChar(at) {
+          const index = at >>> 0;
+          if (index >= this.getNumberOfChars()) throw new DOMException('No such character', 'IndexSizeError');
+          return svgPoint(this, 'text start ' + index);
         },
       });
     },

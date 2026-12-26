@@ -88,6 +88,7 @@ mod table;
 #[cfg(test)]
 mod tests;
 mod text;
+pub use text::request as font_request;
 #[cfg(test)]
 mod top_tests;
 mod trims;

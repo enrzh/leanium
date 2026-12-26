@@ -1173,7 +1173,7 @@
         this.z = z;
         this.w = w;
       }
-      matrixTransform(m) { return new (the('DOMMatrix'))(m).transformPoint(this); }
+      matrixTransform(m) { return the('DOMMatrix').fromMatrix(m).transformPoint(this); }
       toJSON() { return { ...this }; }
       static fromPoint(p) { return new this(p?.x, p?.y, p?.z, p?.w); }
     }
@@ -1223,7 +1223,7 @@
       static #of(m) { const r = new this(); r.#m = m; return r; }
       static get(matrix, i) { return matrix.#m[i]; }
       static put(matrix, i, v) { matrix.#m = matrix.#m.with(i, +v); }
-      static fromMatrix(m) { return new this(m instanceof DOMMatrix ? m : m && [m.a, m.b, m.c, m.d, m.e, m.f]); }
+      static fromMatrix(m) { return new this(m instanceof DOMMatrix ? m : m && [m.a ?? m.m11 ?? 1, m.b ?? m.m12 ?? 0, m.c ?? m.m21 ?? 0, m.d ?? m.m22 ?? 1, m.e ?? m.m41 ?? 0, m.f ?? m.m42 ?? 0]); }
       static fromFloat32Array(m) { return new this(m); }
       static fromFloat64Array(m) { return new this(m); }
       get is2D() { return listEvery([2, 3, 6, 7, 8, 9, 11, 14], (i) => !this.#m[i]) && this.#m[10] === 1 && this.#m[15] === 1; }

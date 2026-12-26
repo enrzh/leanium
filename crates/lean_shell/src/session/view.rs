@@ -1171,6 +1171,9 @@ impl JsHost for LiveHost {
     }
 
     fn computed_style(&mut self, dom: &DomView, node: NodeId, property: &str) -> Option<String> {
+        if property.starts_with("-lean-svg ") || property == "-lean-bbox" {
+            return self.ask(dom, |p| p.svg_query(node, property));
+        }
         let tracks = tracks(property);
         self.update(dom, tracks.is_some());
         if let Some(rows) = tracks {

@@ -549,7 +549,8 @@ fn shows(lang: &str) -> bool {
     first.len() > 1 && OWN_FORMS.split(' ').any(|l| l == first)
 }
 
-fn request(t: &TextStyle) -> FontRequest {
+/// Font selection shared by layout and inline SVG measurements.
+pub fn request(t: &TextStyle) -> FontRequest {
     use lean_style::FontFamily as F;
     let mut families: Vec<FontFamily> = t
         .font_family

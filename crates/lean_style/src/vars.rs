@@ -713,6 +713,7 @@ pub(crate) fn resolve(
         if v.as_ref() != base.and_then(|c| c.get(name)) {
             match registry.get(name) {
                 Some(r) if !r.inherits => local.push((r.name.clone(), v)),
+                _ if name.starts_with("--lean-svg-") => local.push((custom.0.clone(), v)),
                 _ => own.push((custom.0.clone(), v)),
             }
         }

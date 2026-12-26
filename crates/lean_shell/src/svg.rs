@@ -478,6 +478,15 @@ impl Writer<'_> {
                 }
             }
         }
+        let mut replaced = Vec::new();
+        if !root {
+            for property in ["cx", "cy", "r", "rx", "ry", "x", "y", "width", "height", "d"] {
+                if let Some(value) = crate::svg_parts::geometry(doc, self.styles, node, property) {
+                    self.attribute(property, &value);
+                    replaced.push(property);
+                }
+            }
+        }
         let moved = style.filter(|_| !root).and_then(matrix);
         if let Some(m) = &moved {
             self.attribute("transform", m);
@@ -486,7 +495,7 @@ impl Writer<'_> {
             let name = doc.atom_str(attr.name);
             // Scripts can set `xmlns` like any other attribute, and the root
             // has it. Twice would be no XML.
-            let skipped = name.starts_with("on")
+            let skipped = replaced.contains(&name) || name.starts_with("on")
                 || name == "xmlns"
                 || moved.is_some() && name == "transform"
                 || root && matches!(name, "width" | "height" | "x" | "y" | "transform")
@@ -906,6 +915,13 @@ mod tests {
         let out = serialize(&doc, &styles, svg, true, &Files::default(), &mut Shared::default()).unwrap();
         assert!(add(&ImageStore::new(1 << 20), out.0.clone()).is_some(), "{}", out.0);
         out
+    }
+
+    #[test]
+    fn geometry_overrides_presentation_attributes() {
+        let (xml, _) = draw("<style>rect{x:5px;width:7px}path{d:path('M0 0L5 6')}</style><svg><rect x=1 width=2 height=3 /><path d='M1 1'/></svg>");
+        assert!(xml.contains(r#"x="5px""#) && xml.contains(r#"width="7px""#), "{xml}");
+        assert!(xml.contains(r#"d="M0 0L5 6""#), "{xml}");
     }
 
     #[test]
