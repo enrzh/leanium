@@ -84,7 +84,7 @@
     // Does one thing. Returns whether there is more.
     internals.idbWork = () => {
       poked = false;
-      for (const [event, ...args] of each(lent.idbPoll(0))) listPush(jobs, () => onEvent[event](...each(args)));
+      for (const one of each(lent.idbPoll(0))) listPush(jobs, () => onEvent[one[0]](...each(listSlice(one, 1))));
       listShift(jobs)?.();
       return jobs.length > 0;
     };

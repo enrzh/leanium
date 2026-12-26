@@ -30,7 +30,7 @@
       #items = [];
       constructor(key) { guard(key); super(); }
       get length() { return this.#items.length; }
-      [Symbol.iterator]() { return this.#items.slice()[Symbol.iterator](); }
+      [Symbol.iterator]() { return listSlice(this.#items)[Symbol.iterator](); }
       static {
         setList = (list, items) => {
           const before = list.#items.length;
@@ -173,7 +173,7 @@
         need(arguments, 1);
         const m = this.#m;
         const b = stateOf(buffer);
-        if (!m.buffers.includes(b)) throw new DOMException('the buffer is not one of this MediaSource', 'NotFoundError');
+        if (listIndexOf(m.buffers, b) < 0) throw new DOMException('the buffer is not one of this MediaSource', 'NotFoundError');
         const { active } = b;
         if (b.updating) {
           fire(buffer, 'abort');

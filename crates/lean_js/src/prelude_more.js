@@ -426,7 +426,8 @@
       #access = 2;
       dropEffect = 'none'; effectAllowed = 'none';
       static {
-        internals.makeTransfer = ([access, allowed, effect, ...items]) => {
+        internals.makeTransfer = (told) => {
+          const [access, allowed, effect, ...items] = each(told);
           const t = new DataTransfer();
           t.effectAllowed = allowed;
           t.dropEffect = effect;

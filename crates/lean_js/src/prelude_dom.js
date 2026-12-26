@@ -2057,7 +2057,7 @@
         if (navigationUI !== undefined && !['auto', 'show', 'hide'].includes(`${navigationUI}`)) throw new TypeError(`'${navigationUI}' is not a kind of navigation UI`);
         const possible = element.isConnected && element.ownerDocument === document && element.localName !== 'dialog'
           && /^http:\/\/www\.w3\.org\/(?:1999\/xhtml|2000\/svg|1998\/Math\/MathML)$/.test(element.namespaceURI)
-          && !native.topLayer(0).includes(element) && rare(8).fullscreen(1);
+          && listIndexOf(native.topLayer(0), element) < 0 && rare(8).fullscreen(1);
         if (possible && rare(8).fullscreen(0) === element) return resolve();
         if (!possible) return refuse(element, reject);
         // The host may answer at once.
@@ -2590,7 +2590,9 @@
         const margins = listFlatMap([...each(this.#margin), ...each(this.#scrollMargin)], ({ 0: value, 1: unit }) => [value, unit === '%' ? 1 : 0]);
         if (rare(8).watchSight(this.#id, target, this.#root, margins, this.#thresholds)) {
           watching(this.#id, (list) => {
-            for (const [node, time, on, ratio, ...r] of each(list)) {
+            for (const one of each(list)) {
+              const { 0: node, 1: time, 2: on, 3: ratio } = one;
+              const r = listSlice(one, 4);
               const record = new IntersectionObserverEntry(only, node, time, on !== 0, ratio,
                 new DOMRectReadOnly(r[0], r[1], r[2], r[3]), new DOMRectReadOnly(r[4], r[5], r[6], r[7]),
                 new DOMRectReadOnly(r[8], r[9], r[10], r[11]));
@@ -4001,10 +4003,10 @@
       has: (face) => fontSet.has(face),
       forEach(callback, self) { fontSet.forEach((face) => { apply(callback, self, [face, face, fonts]); }); },
       get size() { return fontSet.size; },
-      entries: () => fontSet.entries(),
-      keys: () => fontSet.values(),
-      values: () => fontSet.values(),
-      [Symbol.iterator]: () => fontSet.values(),
+      entries: () => listMap([...each(fontSet)], (face) => [face, face]).values(),
+      keys: () => [...each(fontSet)].values(),
+      values: () => [...each(fontSet)].values(),
+      [Symbol.iterator]: () => [...each(fontSet)].values(),
     });
     return { FontFace, fonts };
   });

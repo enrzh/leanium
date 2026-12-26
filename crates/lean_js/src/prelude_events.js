@@ -92,7 +92,7 @@
     const { 0: MODAL, 1: AUTO, 2: MANUAL } = [1, 2, 3];
     const kindOf = (element) => {
       const top = native.topLayer(0);
-      const at = top.indexOf(element);
+      const at = listIndexOf(top, element);
       return at < 0 ? 0 : top[at + 1];
     };
     const autoPopovers = () => listFilter(native.topLayer(0), (_, i, all) => i % 2 === 0 && all[i + 1] === AUTO);

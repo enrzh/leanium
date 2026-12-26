@@ -718,7 +718,7 @@
           return all;
         },
         get length() { return optionsOf(this).length; },
-        set length(n) { for (const o of each(optionsOf(this).slice(n))) o.remove(); },
+        set length(n) { for (const o of each(listSlice(optionsOf(this), n))) o.remove(); },
         get selectedOptions() {
           const chosen = listFilter(optionsOf(this), (o) => ownAttr(o, 'selected') !== null);
           if (this.multiple) return chosen;

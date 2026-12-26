@@ -168,7 +168,8 @@
     const unpack = ({ 0: value, 1: specials }, ports) => {
       if (specials.length === 0) return value;
       const seen = new Map();
-      for (const [c, name, ...made] of each(specials)) {
+      for (const one of each(specials)) {
+        const [c, name, ...made] = each(one);
         seen.set(c, name === 'MessagePort' ? ports[made[0]] : portable[name][1](made));
       }
       return copier(IN, seen)(value);
