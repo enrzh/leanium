@@ -33,7 +33,8 @@ const NEAR: u64 = 96 << 10;
 /// earlier.
 const BEFORE: i64 = 100_000;
 const EARLIER: i64 = 2_000_000;
-/// Bytes that are looked through for a page, for a file that is none.
+/// Bytes that are looked through for a page, for a file that is none; and those that are
+/// summed for nothing, besides as many as were read.
 const MAX_LOST: u64 = 4 << 20;
 
 type Take<'a> = &'a mut dyn FnMut(Event) -> bool;
@@ -73,13 +74,14 @@ enum Found<'a> {
     Page(Page<'a>),
     /// There have to be more bytes first.
     More,
-    Nothing,
+    /// No page; so many bytes were summed to see that.
+    Nothing(usize),
 }
 
 fn page(data: &[u8]) -> Found<'_> {
     let here = data.len().min(MARK.len());
     if data.get(..here) != MARK.get(..here) || data.get(4).is_some_and(|v| *v != 0) {
-        return Found::Nothing;
+        return Found::Nothing(0);
     }
     let read = || {
         let head = data.get(..HEAD)?;
@@ -98,7 +100,7 @@ fn page(data: &[u8]) -> Found<'_> {
         sum << 8 ^ SUMS[usize::from((sum >> 24) as u8 ^ byte)]
     });
     if sum != word(22) {
-        return Found::Nothing;
+        return Found::Nothing(all.len());
     }
     let end = (u64::from(word(10)) << 32 | u64::from(word(6))) as i64;
     Found::Page(Page {
@@ -296,6 +298,8 @@ pub(crate) struct Parser {
     track: Option<Track>,
     /// Looks for the next page, and how many bytes that took so far.
     lost: Option<u64>,
+    /// How many more bytes may be summed for nothing.
+    credit: u64,
     /// When the stream that is played begins, after others.
     base: i64,
     /// Where its first page with sound is.
@@ -313,6 +317,7 @@ impl Parser {
             place: 0,
             track: None,
             lost: None,
+            credit: MAX_LOST,
             base: 0,
             first: None,
             places: BTreeMap::new(),
@@ -419,6 +424,7 @@ impl Parser {
                 Some(n) => {
                     at += n;
                     self.place = self.place.saturating_add(n as u64);
+                    self.credit = self.credit.saturating_add(n as u64);
                 }
                 None => break false,
             }
@@ -441,7 +447,8 @@ impl Parser {
                 self.page(page, take)?;
                 Some(len)
             }
-            Found::Nothing => {
+            Found::Nothing(summed) => {
+                self.credit = self.credit.checked_sub(summed as u64)?;
                 // A file begins with a page.
                 let lost = self.lost.or(self.track.is_some().then_some(0))?;
                 let next = (1..data.len()).find(|&at| {
@@ -644,6 +651,22 @@ mod tests {
         let end = parser.time().unwrap();
         assert!((end - 6_000_000).abs() < 2000, "{end}");
         assert!(heard.samples.windows(2).all(|p| p[1].0 >= p[0].0 - 20_000));
+    }
+
+    /// What only looks like a page costs time each time.
+    #[test]
+    fn false_pages_have_an_end() {
+        let mut mark = MARK.to_vec();
+        mark.resize(HEAD - 1, 0);
+        mark.resize(HEAD + 255, 255);
+        let bad = [OPUS, &mark.repeat(1000)].concat();
+        assert!((bad.len() as u64) < MAX_LOST);
+        assert!(!feed(&mut Parser::new(), &bad, bad.len(), &mut Heard::default()));
+        // One page that is damaged is no reason to stop.
+        let mut one = OPUS.to_vec();
+        let at = one.len() / 2;
+        one[at] ^= 0x55;
+        assert!(feed(&mut Parser::new(), &one, 700, &mut Heard::default()));
     }
 
     #[test]
