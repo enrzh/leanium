@@ -35,7 +35,7 @@ use super::fullscreen::Grant;
 use super::judge::Judge;
 use super::made::MadePage;
 use super::navigate::{Confinement, Initiator};
-use super::origin::Origin;
+use super::origin::{is_trustworthy, Origin};
 use super::page::PageSecurity;
 use crate::session::{Arrived, FormBody, Navigation, Reply, SessionOptions, Whole};
 
@@ -67,6 +67,12 @@ impl Embedder {
     /// How many documents are around the frame.
     pub fn depth(&self) -> usize {
         1 + self.judge.security.framing.as_ref().map_or(0, |f| f.hosts().count())
+    }
+
+    /// Whether all documents around the frame came over a safe connection.
+    pub fn is_safe(&self) -> bool {
+        let security = &self.judge.security;
+        is_trustworthy(&security.url) && security.framing.as_ref().is_none_or(|f| f.is_safe())
     }
 
     /// Whom the frame lets fill the screen: nobody if the document around it may not.

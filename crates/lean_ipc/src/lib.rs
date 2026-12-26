@@ -19,6 +19,7 @@
 //! - [`act`]: input on its way to a page, and what the page wants.
 //! - [`secret`]: passwords, which are wiped after use.
 //! - [`favor`]: what a page asks of the user, and the files it gets.
+//! - [`icon`]: the picture for its tab.
 //! - [`want`]: what a page without a network asks the browser for.
 //! - [`socket`]: its WebSockets.
 //! - [`frame_want`]: the documents of its frames.
@@ -48,6 +49,7 @@ pub mod favor;
 pub mod frame;
 pub mod frame_want;
 pub mod helper;
+pub mod icon;
 pub mod link;
 pub mod media;
 pub mod pad;

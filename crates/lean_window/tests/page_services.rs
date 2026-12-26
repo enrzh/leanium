@@ -16,7 +16,15 @@ const WORKER: &str = "
     news.onmessage = (e) => news.postMessage('worker heard ' + e.data);
     addEventListener('install', (e) => { skipWaiting(); e.waitUntil(caches.open('v1').then((c) => c.add('/kept'))) });
     addEventListener('activate', (e) => e.waitUntil(clients.claim()));
-    addEventListener('message', (e) => e.source.postMessage([e.data.text, new Uint8Array(e.data.buffer)[2], e.data.buffer.byteLength, e.source.url].join()));
+    let held;
+    addEventListener('message', (e) => {
+      if (!e.ports.length) return;
+      // It answers through the port, and with one of its own.
+      const own = new MessageChannel(), [port] = held = e.ports;
+      own.port1.onmessage = (m) => own.port1.postMessage('own ' + m.data);
+      port.onmessage = (m) => port.postMessage('back ' + m.data, m.data === 'more' ? [own.port2] : []);
+    });
+    addEventListener('message', (e) => e.ports.length || e.source.postMessage([e.data.text, new Uint8Array(e.data.buffer)[2], e.data.buffer.byteLength, e.source.url].join()));
     addEventListener('fetch', (e) => {
       const { pathname } = new URL(e.request.url);
       if (pathname === '/made') e.respondWith(e.request.text().then((t) => new Response('made of ' + t, { headers: { 'x-from': 'worker' } })));
@@ -161,6 +169,23 @@ fn messages_go_both_ways() {
     t.run(ask, &format!("\u{e4},3,4,{at}/"));
     let channel = "new Promise((ok) => { const c = new BroadcastChannel('news'); c.onmessage = (e) => ok(e.data); c.postMessage('x') })";
     t.run(channel, "worker heard x");
+}
+
+#[test]
+fn ports_lead_to_the_worker_and_back() {
+    let mut t = Bench::served();
+    // One message is sent before the worker has the port.
+    let ask = "new Promise((ok) => { const c = new MessageChannel(), all = [];
+        c.port1.onmessage = (e) => { all.push(e.data); if (e.ports[0]) { e.ports[0].onmessage = (m) => ok([...all, m.data].join()); e.ports[0].postMessage('x') } };
+        c.port1.postMessage('early');
+        navigator.serviceWorker.controller.postMessage({}, [c.port2]);
+        c.port1.postMessage('more') })";
+    t.run(ask, "back early,back more,own x");
+    // To a dedicated worker, which is in the process of the page.
+    let ask = "new Promise((ok) => { const c = new MessageChannel(), code = 'onmessage = (e) => e.ports[0].postMessage(`from ` + e.data)';
+        c.port1.onmessage = (e) => ok(e.data);
+        new Worker(URL.createObjectURL(new Blob([code]))).postMessage('there', [c.port2]) })";
+    t.run(ask, "from there");
 }
 
 #[test]

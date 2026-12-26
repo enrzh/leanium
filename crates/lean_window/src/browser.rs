@@ -59,6 +59,7 @@ mod asks;
 mod copy;
 mod dialogs;
 mod leave;
+mod lost;
 mod menu;
 mod passwords;
 mod permissions;
@@ -85,12 +86,6 @@ const LOADING_FRAME: Duration = Duration::from_millis(50);
 const HOVER_DELAY: Duration = Duration::from_millis(100);
 /// A page that wants to see the wheel first gets this long to answer.
 const WHEEL_PATIENCE: Duration = Duration::from_millis(150);
-/// What a tab says that does not load by itself after a crash.
-const ENDED: &str = "This page ended Leanium. Click to load it again.";
-const ASKS: &str = "Click to load this page again.";
-/// The same for one that cannot come back, see [`Tab::save`].
-const ENDED_LOST: &str = "This page ended Leanium. It cannot be opened again.";
-const LOST: &str = "This page cannot be opened again after a crash.";
 /// Scripts can open tabs for this long after a click or key press.
 const ACTIVATION: Duration = Duration::from_secs(5);
 /// Vertical distance of an arrow key press or wheel notch in CSS px.
@@ -252,7 +247,7 @@ struct Live {
     /// The entry of the list that Enter chooses, and the first one in sight.
     marked: (usize, usize),
     /// The picture for the tab.
-    icon: Option<Arc<[u8]>>,
+    icon: Option<ui::Icon>,
 }
 
 /// A page on its way. The current page stays visible until it can be shown.
@@ -340,6 +335,8 @@ struct Tab {
     rest: Option<Rest>,
     /// When that is loaded again.
     wake: Wake,
+    /// Whether the process of its page has ended.
+    stops: lost::Stops,
     /// What it looked like when it was left.
     picture: Option<Picture>,
     frozen: bool,
@@ -390,7 +387,7 @@ impl Tab {
         title.chars().take(100).collect()
     }
 
-    fn icon(&self) -> Option<Arc<[u8]>> {
+    fn icon(&self) -> Option<ui::Icon> {
         self.shown.as_ref().and_then(|s| s.live.icon.clone())
     }
 
@@ -537,6 +534,7 @@ impl Plan {
     /// Adds tiles of a layout. Returns the rows that the page has to record.
     fn add(&mut self, have: &Tiles, info: &LayoutInfo, tiles: &[(u32, u32)], place: Place) -> Vec<u32> {
         let mut rows = Vec::new();
+        info.scene.saw(tiles.iter().map(|t| t.1));
         for spot in info.scene.spots(tiles) {
             if !spot.fresh && rows.last() != Some(&spot.row) {
                 rows.push(spot.row);
@@ -555,7 +553,15 @@ impl Plan {
             });
             self.keep.insert(key);
             if self.seen.insert(key) && !useful {
-                self.jobs.extend(info.scene.job(key, self.packs || place == Place::Far));
+                let job = info.scene.job(key, self.packs || place == Place::Far);
+                if job.is_none() && there.is_none() {
+                    // Another layout may have what this tile is made of.
+                    self.seen.remove(&key);
+                    if info.scene.want(spot.row) && rows.last() != Some(&spot.row) {
+                        rows.push(spot.row);
+                    }
+                }
+                self.jobs.extend(job);
             }
         }
         rows
@@ -1059,6 +1065,7 @@ impl Browser {
         let state = |i: usize, t: &Tab| match (t.wake, t.waits()) {
             (Wake::Guilty, true) => "guilty",
             (_, true) if t.url().is_empty() => "lost",
+            (_, true) if t.stops == lost::Stops::Stays => "stopped",
             (_, true) => "asks",
             _ if i == self.active => "active",
             _ => t.state().name(),
@@ -1068,7 +1075,7 @@ impl Browser {
     }
 
     /// Has the thread of a page end the process, for tests: of the first page
-    /// whose address contains `text`. Returns false if there is none.
+    /// whose address contains `text`. If that is one of its own, only that one ends. Returns false if there is none.
     pub fn crash(&self, text: &str) -> bool {
         let shown = self.tabs.iter().filter(|t| t.url().contains(text)).find_map(|t| t.shown.as_ref());
         shown.inspect(|s| s.page.crash()).is_some()
@@ -1287,6 +1294,11 @@ impl Browser {
     /// Whether the current page is an error page.
     pub fn failed(&self) -> bool {
         self.shown().is_some_and(|s| s.info.failed)
+    }
+
+    /// Whether the active tab has a picture, for tests.
+    pub fn has_icon(&self) -> bool {
+        self.tab().is_some_and(|t| t.icon().is_some())
     }
 
     /// Text of the address bar.
@@ -2328,6 +2340,16 @@ impl Browser {
                 self.on_dialog(index, id, *question);
                 self.leave_waits(index, now);
             }
+            PageEvent::Icon(icon) => {
+                let live = match (&mut t.loading, &mut t.shown) {
+                    (Some(l), _) if from_loading => &mut l.live,
+                    (_, Some(s)) => &mut s.live,
+                    _ => return,
+                };
+                live.icon = icon.map(ui::Icon::Pixels);
+                self.toolbar_dirty = true;
+            }
+            PageEvent::Lost => self.on_lost(index, id, now),
             PageEvent::LinkRect(r) => self.found_link = Some(r),
             PageEvent::Frozen(frozen) if !active && !from_loading => {
                 t.frozen = frozen;
@@ -2370,7 +2392,7 @@ impl Browser {
         match update {
             Update::Listens(l) => live.listens = l,
             Update::Icon(icon) => {
-                live.icon = icon;
+                live.icon = icon.map(ui::Icon::File);
                 self.toolbar_dirty = true;
             }
             Update::Hover { cursor, link } => (live.cursor, live.link) = (Some(cursor), link),
@@ -2587,6 +2609,7 @@ impl Browser {
             page,
             initiator,
             kind,
+            wanted,
             info: Some(mut info),
             scroll,
             target,
@@ -2633,6 +2656,10 @@ impl Browser {
             }
         }
         t.rest = None;
+        t.wake = Wake::Shown;
+        if !matches!(kind, Kind::Reload | Kind::Replace) && !matches!(wanted, Wanted::No) {
+            t.stops = lost::Stops::None;
+        }
         t.frozen = false;
         t.set_memory(PageMemory::default());
         let asked = info.viewport;
@@ -2739,6 +2766,7 @@ impl Browser {
             }
             None => Vec::new(),
         };
+        let came = !new.is_empty();
         for (key, mut tile) in new {
             // It may have been asked for so long ago that nobody needs it.
             if !self.tiles.keep.contains(&key) {
@@ -2762,12 +2790,15 @@ impl Browser {
         let commit = loaded.is_some_and(|(i, scroll)| complete(i, scroll));
         let next = t.shown.as_ref().and_then(|s| Some((s.next.as_ref()?, s)));
         let adopt = next.is_some_and(|(n, s)| complete(n, s.scroll_after(n)));
+        // Pictures that all tiles are made of go, and make room for others.
+        let sheds = came && t.shown.as_ref().is_some_and(|s| s.info.scene.picture_bytes() + s.next.as_ref().map_or(0, |n| n.scene.picture_bytes()) > 0);
+        let sheds = sheds || came && loaded.is_some_and(|(i, _)| i.scene.picture_bytes() > 0);
         if commit {
             self.commit(self.active, now);
         } else if adopt {
             self.adopt_layout(self.active);
         }
-        if commit || adopt {
+        if commit || adopt || sheds {
             self.refresh_tiles();
         }
     }
@@ -2783,6 +2814,7 @@ impl Browser {
         let mut moving = std::mem::take(&mut self.tiles.moving);
         let have = &self.tiles;
         let mut plan = Plan { packs: self.packs, ..Plan::default() };
+        let mut wanted = Vec::new();
         if let Some(s) = &t.shown {
             let view = view_of(&s.info, s.scroll.offset(), area);
             plan.add_layers(have, &s.info);
@@ -2806,18 +2838,27 @@ impl Browser {
                 rows.extend(plan.add(have, newest, near, Place::Near));
                 rows.extend(plan.add(have, newest, far, Place::Far));
             }
-            s.page.want_rows(newest.layout, rows);
+            wanted.push((&s.page, newest.layout, rows));
         }
         if let Some(l) = &t.loading {
             if let Some(i) = &l.info {
                 plan.add_layers(have, i);
                 plan.add_moving(&mut moving, have, i, view_of(i, l.scroll, area));
                 let rows = plan.add(have, i, &visible(view_of(i, l.scroll, area), i.content_px), Place::Screen);
-                l.page.want_rows(i.layout, rows);
+                wanted.push((&l.page, i.layout, rows));
             }
         }
         self.shared.raster.want(plan.jobs, &plan.keep);
         let keep = plan.keep;
+        // What is painted needs no picture any more. That makes room for others.
+        let next = t.shown.as_ref().and_then(|s| s.next.as_deref());
+        let shown = t.shown.as_ref().map(|s| &*s.info);
+        for info in shown.into_iter().chain(next).chain(t.loading.as_ref().and_then(|l| l.info.as_deref())) {
+            info.scene.shed(|k| self.tiles.cache.contains(k) || !keep.contains(k));
+        }
+        for (page, layout, rows) in wanted {
+            page.want_rows(layout, rows);
+        }
         self.tiles.cache.retain(|k| keep.contains(k));
         self.tiles.layers.retain(|k, _| keep.contains(k));
         self.tiles.keep = keep;
@@ -3745,7 +3786,7 @@ impl Browser {
                 let title = t.title();
                 if i != active && t.waits_for_answer() { format!("\u{25cf} {title}") } else { title }
             }).collect();
-            let icons: Vec<Option<Arc<[u8]>>> = self.tabs.iter().map(Tab::icon).collect();
+            let icons: Vec<Option<ui::Icon>> = self.tabs.iter().map(Tab::icon).collect();
             let history = self.tab().map(|t| (t.history.position(), &t.history));
             let can = |d| history.is_some_and(|(at, h)| h.offset(at, d).is_some());
             let (back, forward) = (can(-1), can(1));
@@ -3785,13 +3826,7 @@ impl Browser {
             } else if t.shown.is_none() {
                 self.showing = Showing::Nothing;
                 if t.waits() {
-                    let note = match (t.wake == Wake::Guilty, t.url().is_empty()) {
-                        (true, false) => ENDED,
-                        (false, false) => ASKS,
-                        (true, true) => ENDED_LOST,
-                        (false, true) => LOST,
-                    };
-                    let (pixels, size) = self.toolbar.panel(&[note.into()], self.scale);
+                    let (pixels, size) = self.toolbar.panel(&[t.note().into()], self.scale);
                     let at = |room: i32, of: u32| (room - of as i32) / 2;
                     above.push(Above::new((area.x + at(area.w, size.0), area.y + at(area.h, size.1)), pixels, size.0));
                 }

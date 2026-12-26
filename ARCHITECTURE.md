@@ -167,7 +167,9 @@ anything (`lean_sys::fence`). What they send is checked and bounded by `lean_ipc
   browser (`lean_ipc::store`, `lean_shell::far::Keeper`): the process names a document by its
   number, and origin and partition come from the browser's record of that. Answers that are read as
   they come arrive in pieces, at most 1 MB ahead of the script (`lean_window/src/page/flows.rs`,
-  `streams.rs`). None of that is built yet. *Merged with wave38
+  `streams.rs`). The process starts while the document is fetched (`page/ahead.rs`). The browser holds pictures of rows only until
+  they are tiles, and asks again for rows that come into view (`scene.rs`). Icons are drawn in the page process
+  (`lean_ipc::icon`), and a page whose process has ended is loaded again by itself once (`browser/lost.rs`). None of that is built yet. *Merged with wave38
   and wave39, not built yet; nor is wave40.*
 - `leanium-decode` (`lean_decode`): AVIF, sound and H.264. Each film and each sound
   has a process of its own; pictures share one only within one site on pages

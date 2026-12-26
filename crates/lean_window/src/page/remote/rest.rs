@@ -61,7 +61,7 @@ impl Remote<'_> {
             (post.waker)();
         } else {
             self.scene.clear();
-            self.raw.clear();
+            self.rows = Rows::default();
             self.pads.clear(&self.images);
             lean_sys::release_free_memory();
         }

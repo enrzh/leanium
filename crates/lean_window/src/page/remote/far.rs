@@ -598,7 +598,11 @@ impl Far {
         let (program, instance, mailbox, dialogs) = (self.program.clone(), self.instance, self.mailbox.clone(), self.dialogs.clone());
         let (theirs, common, to) = (documents.clone(), self.common.clone(), self.started.0.clone());
         let bell = mailbox.clone();
-        launch((number, slot), to, bell, move || Process::start(program.as_deref(), instance, &mailbox, &dialogs, theirs, common)).map_err(told)?;
+        launch((number, slot), to, bell, move || {
+            let begun = start_program(program.as_deref(), instance, || !mailbox.lock().quit)?;
+            Process::start(begun, &mailbox, &dialogs, theirs, common)
+        })
+        .map_err(told)?;
         self.sites.push(Site { number, documents, port: None, told: Vec::new(), process: None, _slot: None });
         Ok(number)
     }
@@ -688,6 +692,7 @@ impl Far {
             referrer,
             me,
             depth: u8::try_from(frame.depth).unwrap_or(u8::MAX),
+            safe: frame.around.is_safe(),
             around: Vec::new(),
             window,
             dark: frame.dark.unwrap_or(self.dark),
@@ -1083,17 +1088,22 @@ impl Remote<'_> {
             return false;
         }
         let mut any = changed.iter().any(|n| self.far.is_fixed(*n)) && self.compose_pads();
-        if self.raw.is_empty() {
-            return any;
-        }
         let g = self.scene.geometry();
         let areas: Vec<[f32; 4]> = changed.iter().filter(|n| !self.far.is_fixed(**n)).filter_map(|n| Some(self.far.whole(*n)?.clip)).collect();
-        let scene = self.scene.clone();
-        let rows: Vec<u32> = self.raw.keys().copied().collect();
-        for row in rows {
+        let (scene, view) = (self.scene.clone(), view_rows(self.viewport, self.scroll.1));
+        let rows: Vec<(u32, bool)> = self.rows.0.iter().filter(|(_, p)| p.holes).map(|(row, p)| (*row, p.raw.is_some())).collect();
+        // The others are asked for anyway.
+        for (row, is_here) in rows.into_iter().filter(|r| scene.is_current(r.0)) {
             let (top, bottom) = ((row * TILE) as f32 / g.scale, (row.saturating_add(1).saturating_mul(TILE)) as f32 / g.scale);
-            if areas.iter().any(|a| a[1] < bottom && a[1] + a[3] > top) {
+            if !areas.iter().any(|a| a[1] < bottom && a[1] + a[3] > top) {
+                continue;
+            }
+            let bytes = g.content.0 as usize * TILE as usize * 4;
+            if is_here && scene.make_room(row, bytes, ROOM, &view) {
                 any |= self.compose(&scene, row).is_ok();
+            } else {
+                scene.forget(row);
+                any = true;
             }
         }
         any
@@ -1101,7 +1111,7 @@ impl Remote<'_> {
 
     /// Makes a row of what the page has painted and the far frames below that.
     pub(super) fn compose(&mut self, scene: &Scene, row: u32) -> Result<(), String> {
-        let Some(mut rgba) = self.raw.get(&row).cloned() else { return Ok(()) };
+        let Some(mut rgba) = self.rows.0.get(&row).and_then(|p| p.raw.clone()) else { return Ok(()) };
         let g = scene.geometry();
         let width = g.content.0;
         let height = rgba.len() as i64 / (i64::from(width) * 4).max(1);
@@ -1110,7 +1120,8 @@ impl Remote<'_> {
         }
         // What else is behind a frame that is seen through is not known here.
         ground(&mut rgba, self.far.ground);
-        self.put(scene, row, rgba)
+        let looks = scene::looks(&rgba, width);
+        self.put(scene, row, rgba, looks)
     }
 }
 

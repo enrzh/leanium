@@ -19,7 +19,7 @@ use crate::event_loop;
 use crate::events::Call;
 use crate::ffi;
 use crate::host::{FetchOptions, FetchRequest, FetchResponse, LogLevel, ResponseInfo, TrustedTypes};
-use crate::messages::{self, BroadcastGroup, Endpoint, Family, Mail, Mailbox, OnTheWay, Packet};
+use crate::messages::{self, BroadcastGroup, Endpoint, Family, Mail, Mailbox, Packet};
 use crate::modules::ModuleRequest;
 use crate::runtime::{JsConfig, JsRuntime, MemoryPressure};
 use crate::sockets::{SocketEvent, SocketOrder, Ticket};
@@ -28,7 +28,7 @@ use crate::streams::Piece;
 use crate::strings::{js_str, to_text};
 
 /// A message of script on its way from one runtime to another.
-pub struct Parcel(Packet);
+pub struct Parcel(pub(crate) Packet);
 
 impl std::fmt::Debug for Parcel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -37,33 +37,9 @@ impl std::fmt::Debug for Parcel {
 }
 
 impl Parcel {
-    /// The value and the buffers that move with it, for another process. Ports do not go
-    /// there: they close, and there are none in what arrives.
-    pub fn into_bytes(self) -> (Vec<u8>, Vec<Vec<u8>>) {
-        self.0.into_bytes()
-    }
-
     /// How much memory it counts for.
     pub fn bytes(&self) -> usize {
         self.0.bytes()
-    }
-}
-
-/// Counts what has come from another process and has not arrived at script.
-#[derive(Clone, Default)]
-pub struct ParcelRoom(Arc<OnTheWay>);
-
-impl std::fmt::Debug for ParcelRoom {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ParcelRoom").finish_non_exhaustive()
-    }
-}
-
-impl ParcelRoom {
-    /// The other side of [`Parcel::into_bytes`]. `None` if too much is on its way. The
-    /// bytes can be any: the runtime that reads them looks at them.
-    pub fn parcel(&self, data: Vec<u8>, buffers: Vec<Vec<u8>>) -> Option<Parcel> {
-        Packet::of_bytes(&self.0, data, buffers).map(Parcel)
     }
 }
 

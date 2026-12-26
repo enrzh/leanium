@@ -21,14 +21,15 @@ use lean_ipc::act::Act;
 use lean_ipc::control::{self, Control, FromBrowser, FromHelper, Role, Sent};
 use lean_ipc::far_frame::{Place, Word};
 use lean_ipc::favor::{Favor, Marks, Saved, MAX_SAVED};
-use lean_ipc::scene::{Head, News, Pixels, MAX_PIECE};
+use lean_ipc::icon::{self, Icon};
+use lean_ipc::scene::{self, Head, News, Pixels, MAX_PIECE};
 use lean_ipc::serve::Piece;
 use lean_ipc::still::{Down, Laid, Open, Up, Window, BUILD, MAX_HEIGHT, MAX_WIDTH, PADS};
 use lean_ipc::want::{Got, Want};
 use lean_ipc::{Port, Receiver, SendError};
 use lean_layout::View;
 use lean_net::{Client, ClientConfig};
-use lean_paint::{Color, DecodedImages, DeviceRect, DisplayList, RasterAssets, Rasterizer};
+use lean_paint::{Color, DecodedImages, DeviceRect, DisplayList, FontContext, ImageStore, RasterAssets, Rasterizer, Rect, Sampling};
 use lean_shell::bars::Bar;
 use lean_shell::dialogs::{Answer, Dialogs};
 use lean_shell::far;
@@ -46,6 +47,8 @@ use lean_window::tiles::TILE;
 
 /// How long the browser may not read.
 const PATIENCE: Duration = Duration::from_secs(10);
+/// What comes right after the greeting is there within this.
+const SOON: Duration = Duration::from_millis(3);
 /// Shortest time between two frames of an animation.
 const FRAME: Duration = Duration::from_micros(16_667);
 /// A page whose next timer is at least this far away counts as quiet.
@@ -250,7 +253,7 @@ fn serve() -> Result<(), String> {
         return Err("started without the settings for the allocator".into());
     }
     let (port, mut from) = lean_ipc::connect(socket, PATIENCE).map_err(told)?;
-    control::begin(&port, &mut from, BUILD, |welcome| {
+    let welcome = control::begin(&port, &mut from, BUILD, |welcome| {
         if welcome.role != Role::Page {
             return Err("this program only shows pages".into());
         }
@@ -280,10 +283,25 @@ fn serve() -> Result<(), String> {
     lean_shell::session::read_handed_through(move |file, start, into| {
         reads.read(file, start, into, |number, favor| send(&asks, number, Up::Favor(favor)).is_ok())
     });
-    let open = match messages.recv() {
+    // The process of a page is started before its document is there. The others hear at
+    // once what they are for.
+    let mut fonts = None;
+    let first = match messages.recv_timeout(SOON) {
+        Err(RecvTimeoutError::Timeout) if welcome.instance != 0 => {
+            fonts = Some(FontContext::new());
+            messages.recv().map_err(|_| ())
+        }
+        Err(RecvTimeoutError::Timeout) => messages.recv().map_err(|_| ()),
+        first => first.map_err(|_| ()),
+    };
+    let open = match first {
         Ok(Heard::Browser(_, Down::Open(open))) => open,
         // It is for frames of pages in other processes.
-        Ok(Heard::Browser(about, first @ Down::Far(_))) => return show_far((about, first), &port, (&messages, bell), dialogs, requests),
+        Ok(Heard::Browser(about, first @ Down::Far(_))) => {
+            // Each frame has its own.
+            drop(fonts);
+            return show_far((about, first), &port, (&messages, bell), dialogs, requests);
+        }
         Ok(Heard::Browser(_, Down::Work(piece))) => return work(piece, &port, &messages),
         Ok(Heard::Leave | Heard::End) => return Ok(()),
         Ok(_) => return Err("no document to begin with".into()),
@@ -302,7 +320,7 @@ fn serve() -> Result<(), String> {
             Err(_) => return Ok(()),
         }
     }
-    show(open, bytes, &port, (&messages, bell), dialogs, requests, &cancel)
+    show(open, bytes, &port, (&messages, bell), dialogs, requests, &cancel, fonts)
 }
 
 /// The scripts have been told that all is over. Whatever they still wanted to say is on its
@@ -389,7 +407,8 @@ fn show_far(first: (u64, Down), port: &Port, (messages, bell): (&Messages, mpsc:
     }
 }
 
-fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, mpsc::Sender<Heard>), dialogs: Dialogs, requests: Arc<Requests>, cancel: &Cancel) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)]
+fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, mpsc::Sender<Heard>), dialogs: Dialogs, requests: Arc<Requests>, cancel: &Cancel, fonts: Option<FontContext>) -> Result<(), String> {
     let window = open.window;
     let mut options = SessionOptions::default();
     options.load.viewport = viewport(window);
@@ -411,7 +430,7 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
     connect(&arrived.judge(), port, requests.clone());
     far::write_acts(hand::act);
     // Without one it has already ended.
-    let Some(mut session) = PageSession::open(&mut arrived, fragment.as_deref(), None, true, cancel) else { return Ok(()) };
+    let Some(mut session) = PageSession::open(&mut arrived, fragment.as_deref(), fonts, true, cancel) else { return Ok(()) };
     // One ring is enough until the page has heard it.
     let rung = Arc::new(AtomicBool::new(false));
     let ringing = rung.clone();
@@ -478,15 +497,15 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
             None => None,
         };
         let message = match message {
-            Some(other) if page.awaiting && !matches!(other.1, Down::Row(_) | Down::Pad(_) | Down::Shown) => {
+            Some(other) if page.awaiting && !matches!(other.1, Down::Row(..) | Down::Pad(_) | Down::Shown) => {
                 later.push_back(other);
                 continue;
             }
             other => other,
         };
         match message {
-            Some((_, Down::Row(row))) => {
-                page.paint(row)?;
+            Some((_, Down::Row(row, known))) => {
+                page.paint(row, known)?;
                 continue;
             }
             Some((_, Down::Pad(index))) => {
@@ -648,7 +667,8 @@ impl Page<'_, '_> {
         // What sticks but has to be painted with the page.
         self.unsent |= self.visible && !self.awaiting && self.pads.have_moved(&self.session);
         if self.unsent && !self.awaiting && !more && (self.visible || self.laid.is_none()) {
-            let mut laid = measure(&self.session, self.window);
+            let anchor = self.laid.is_none().then(|| self.anchor()).flatten();
+            let mut laid = Laid { anchor, ..measure(&self.session, self.window) };
             laid.pads = self.pads.record(&self.session, viewport(self.window));
             self.generation = self.session.generation();
             (self.unsent, self.awaiting) = (false, true);
@@ -668,6 +688,7 @@ impl Page<'_, '_> {
             send(self.port, self.command, Up::Favor(Favor::Marks(Marks { bars, ..marks.clone() })))?;
             (self.marks, self.bars) = (marks, overlay.bars);
         }
+        self.session.follow_icon();
         for update in self.session.take_updates() {
             match favors::outgoing(update) {
                 Outgoing::Favor(favor) => send(self.port, self.command, Up::Favor(favor))?,
@@ -675,6 +696,10 @@ impl Page<'_, '_> {
                 Outgoing::Other(Update::Access(tree)) => send(self.port, self.command, Up::Access(Arc::unwrap_or_clone(tree)))?,
                 Outgoing::Other(Update::Kept(turn, stays)) => send(self.port, 0, Up::Far(Word::Kept(turn, stays)))?,
                 Outgoing::Other(Update::Fullscreen(ask)) => send(self.port, 0, Up::Far(Word::Screen(screen_told(ask.as_ref()))))?,
+                Outgoing::Other(Update::Icon(file)) => {
+                    let icon = file.and_then(|file| self.session.paint(|_, fonts, _| small(&self.rasterizer, fonts, file)).flatten());
+                    send(self.port, self.command, Up::Icon(icon))?;
+                }
                 Outgoing::Other(Update::WheelBack { turn: 0, .. }) => {}
                 Outgoing::Other(Update::WheelBack { turn, .. }) => send(self.port, 0, Up::Far(Word::Unused(turn)))?,
                 Outgoing::Lost { name, by, large } => send(self.port, self.command, Up::Saved(Saved::Lost { name, by, large }))?,
@@ -718,6 +743,17 @@ impl Page<'_, '_> {
         Ok(())
     }
 
+    /// Where the address leads in the document.
+    fn anchor(&mut self) -> Option<f32> {
+        let found = self.session.anchor();
+        if !self.session.is_dirty() {
+            return found;
+        }
+        // It was in something that was closed.
+        self.session.refresh();
+        self.session.anchor()
+    }
+
     /// Drops what is only there to paint. The page itself has done so.
     fn hide(&self) {
         self.rasterizer.purge();
@@ -726,9 +762,9 @@ impl Page<'_, '_> {
     }
 
     /// Paints a row of tiles in one piece and sends it.
-    fn paint(&self, row: u32) -> Result<(), String> {
+    fn paint(&self, row: u32, known: Option<u64>) -> Result<(), String> {
         match &self.laid {
-            Some(laid) => paint(&self.session, &self.rasterizer, self.window, (laid, &self.pads), row, self.port),
+            Some(laid) => paint(&self.session, &self.rasterizer, self.window, (laid, &self.pads), (row, known), self.port),
             None => Err("a row before there is a layout".into()),
         }
     }
@@ -738,6 +774,19 @@ impl Page<'_, '_> {
         let painted = self.pads.paint(&self.rasterizer, index);
         send_picture(self.port, PADS + u64::from(index), painted)
     }
+}
+
+/// Decodes the picture for the tab and makes it as large as the browser wants it. How
+/// large the file and its picture are has been looked at when it came.
+fn small(rasterizer: &Rasterizer, fonts: &FontContext, file: Arc<[u8]>) -> Option<Icon> {
+    let images = ImageStore::new(0);
+    let id = images.add(file).ok()?;
+    let mut list = DisplayList::new();
+    list.image(id, Rect::new(0.0, 0.0, icon::SIDE as f32, icon::SIDE as f32), None, Sampling::default());
+    let assets = RasterAssets::new(&list, fonts, &images);
+    let region = DeviceRect { x: 0, y: 0, width: icon::SIDE, height: icon::SIDE };
+    let pixmap = rasterizer.render_region(&list, &assets, 1.0, Color::TRANSPARENT, region).ok()?;
+    Icon::new(pixmap.data().to_vec())
 }
 
 fn measure(session: &PageSession<'_>, window: Window) -> Laid {
@@ -750,13 +799,14 @@ fn measure(session: &PageSession<'_>, window: Window) -> Laid {
         content: (px(size.0, window.width, MAX_WIDTH), px(size.1, window.height, MAX_HEIGHT)),
         background: color,
         title: session.title().to_owned(),
+        anchor: None,
         window,
         pads: Vec::new(),
     }
 }
 
-/// Paints a row of tiles in one piece and sends it.
-fn paint(session: &PageSession<'_>, rasterizer: &Rasterizer, window: Window, (laid, pads): (&Laid, &Pads), row: u32, port: &Port) -> Result<(), String> {
+/// Paints a row of tiles in one piece and sends it, unless its look is `known`.
+fn paint(session: &PageSession<'_>, rasterizer: &Rasterizer, window: Window, (laid, pads): (&Laid, &Pads), (row, known): (u32, Option<u64>), port: &Port) -> Result<(), String> {
     let about = u64::from(row) + 1;
     let (width, all) = laid.content;
     let height = all.saturating_sub(row.saturating_mul(TILE)).min(TILE);
@@ -793,6 +843,9 @@ fn paint(session: &PageSession<'_>, rasterizer: &Rasterizer, window: Window, (la
         }
         Some(pixels)
     });
+    if known.is_some() && known == pixels.as_ref().map(|p| scene::look(&scene::looks(p, width))) {
+        return send(port, about, Up::Picture(News::Same));
+    }
     send_picture(port, about, pixels.map(|pixels| ((width, height), pixels)))
 }
 

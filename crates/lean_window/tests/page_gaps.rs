@@ -1,0 +1,264 @@
+//! What a user meets with a page in a process of its own (`--page-processes`): where it
+//! begins, its icon, what is said when the process ends, and pages of any length.
+#![cfg(target_os = "macos")]
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use lean_window::{Browser, Options};
+
+const SIZE: (u32, u32) = (600, 400);
+
+type Asked = Arc<Mutex<Vec<String>>>;
+
+/// A server with these pages: path, type and body.
+fn serve(pages: Vec<(&'static str, &'static str, Vec<u8>)>, asked: Asked) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok);
+            let path = lines.next().unwrap_or_default().split(' ').nth(1).unwrap_or_default().to_owned();
+            lines.take_while(|l| !l.is_empty()).for_each(drop);
+            asked.lock().unwrap().push(path.clone());
+            let (status, kind, body) = pages.iter().find(|p| path.split('?').next() == Some(p.0)).map_or(("404 X", "text/plain", &[][..]), |p| ("200 OK", p.1, &p.2));
+            let _ = write!(stream, "HTTP/1.1 {status}\r\nconnection: close\r\ncache-control: no-store\r\ncontent-type: {kind}\r\ncontent-length: {}\r\n\r\n", body.len());
+            let _ = stream.write_all(body);
+        }
+    });
+    at
+}
+
+struct Bench {
+    b: Browser,
+    pixels: Vec<u32>,
+    wake: Receiver<()>,
+    at: String,
+    asked: Asked,
+}
+
+impl Bench {
+    fn new(pages: Vec<(&'static str, &'static str, Vec<u8>)>) -> Bench {
+        Bench::with(pages, env!("CARGO_BIN_EXE_leanium-page").into())
+    }
+
+    fn with(pages: Vec<(&'static str, &'static str, Vec<u8>)>, program: PathBuf) -> Bench {
+        let asked = Asked::default();
+        let at = serve(pages, asked.clone());
+        let (tx, wake) = channel();
+        let waker = Arc::new(move || {
+            let _ = tx.send(());
+        });
+        let options = Options { page_processes: true, page_program: Some(program), system_pressure: false, ..Options::default() };
+        Bench { b: Browser::new(options, SIZE, 1.0, waker), pixels: vec![0; (SIZE.0 * SIZE.1) as usize], wake, at, asked }
+    }
+
+    fn html(body: &str) -> Bench {
+        Bench::new(vec![("/", "text/html", format!("<!doctype html>{body}").into_bytes())])
+    }
+
+    fn step(&mut self) {
+        let _ = self.wake.recv_timeout(Duration::from_millis(5));
+        self.b.update(Instant::now());
+        if self.b.needs_frame() {
+            self.b.draw(&mut self.pixels, Instant::now());
+        }
+    }
+
+    fn until(&mut self, what: &str, mut done: impl FnMut(&mut Bench) -> bool) {
+        let start = Instant::now();
+        while !done(self) {
+            assert!(start.elapsed() < Duration::from_secs(20), "waiting for: {what}; {:?}, {}", self.b.title(), self.b.tabs_line());
+            self.step();
+        }
+    }
+
+    fn go(&mut self, path: &str) {
+        self.b.navigate(&format!("{}{path}", self.at), Instant::now());
+        self.step();
+        self.until(path, |t| t.b.complete() && !t.b.loading());
+    }
+
+    /// The colour in the middle of the window.
+    fn middle(&self) -> u32 {
+        self.pixels[(SIZE.1 / 2 * SIZE.0 + SIZE.0 / 2) as usize] & 0xff_ffff
+    }
+}
+
+#[test]
+fn a_page_begins_where_its_address_leads() {
+    let mut t = Bench::html("<style>body{margin:0}p{margin:0;height:3000px}</style><p>top</p><h2 id=part style='margin:0'>part</h2><p>end</p>");
+    t.go("/#part");
+    assert_eq!(t.b.scroll().0.1, 3000.0);
+    t.go("/#nothing");
+    assert_eq!(t.b.scroll().0.1, 0.0);
+}
+
+/// A red picture, 2 by 2.
+const PICTURE: &[u8] = b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x02\x00\x00\x00\x02\x08\x02\x00\x00\x00\xfd\xd4\x9a\x73\x00\x00\x00\x10\x49\x44\x41\x54\x78\x9c\x63\xf8\xcf\xc0\x00\x44\x0c\x10\x0a\x00\x1f\xee\x03\xfd\x8b\x5f\x14\xd4\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82";
+
+#[test]
+fn a_tab_has_the_icon_of_its_page() {
+    let page = |icon: &str| format!("<!doctype html><title>t</title><link rel=icon href='{icon}'>text").into_bytes();
+    let mut t = Bench::new(vec![("/", "text/html", page("/icon")), ("/bad", "text/html", page("/broken")), ("/icon", "image/png", PICTURE.to_vec()), ("/broken", "image/png", b"no picture".to_vec())]);
+    t.go("/");
+    t.until("the icon", |t| t.b.has_icon());
+    t.go("/bad");
+    t.until("the file", |t| t.asked.lock().unwrap().iter().any(|p| p == "/broken"));
+    for _ in 0..50 {
+        t.step();
+    }
+    assert!(!t.b.has_icon());
+}
+
+#[test]
+fn a_page_whose_process_ends_is_loaded_again_once() {
+    let mut t = Bench::html("<title>t</title><style>body{margin:0;background:#123456}p{height:3000px}</style><p>text</p>");
+    t.go("/");
+    let count = |t: &Bench| t.asked.lock().unwrap().iter().filter(|p| *p == "/").count();
+    t.b.scroll_to(500.0, Instant::now());
+    t.until("the scroll", |t| t.b.scroll().0.1 == 500.0);
+    assert!(t.b.crash("/"));
+    // By itself, and to where it was.
+    t.until("the page again", |t| count(t) == 2 && t.b.complete() && !t.b.loading());
+    assert_eq!((t.b.scroll().0.1, t.middle()), (500.0, 0x123456));
+    assert!(t.b.crash("/"));
+    t.until("the note", |t| t.b.tabs_line().contains("stopped"));
+    for _ in 0..50 {
+        t.step();
+    }
+    assert_eq!((count(&t), t.b.loading()), (2, false));
+    // The button of the toolbar does it.
+    t.b.reload(false, Instant::now());
+    t.until("the page once more", |t| count(t) == 3 && t.b.complete() && !t.b.loading());
+    assert!(!t.b.tabs_line().contains("stopped"));
+    // Elsewhere it begins anew.
+    t.go("/?other");
+    assert!(t.b.crash("/?other"));
+    t.until("the other page again", |t| !t.b.tabs_line().contains("stopped") && t.b.complete() && !t.b.loading());
+}
+
+#[test]
+fn a_tab_in_the_background_waits_until_it_is_seen() {
+    let mut t = Bench::html("<title>t</title>text");
+    t.go("/");
+    t.b.open_tab("about:newtab", false, Instant::now());
+    t.until("the new tab", |t| t.b.complete() && !t.b.loading());
+    assert!(t.b.crash("127.0.0.1"));
+    for _ in 0..100 {
+        t.step();
+    }
+    assert_eq!(t.asked.lock().unwrap().iter().filter(|p| *p == "/").count(), 1);
+    t.b.select_tab(0, Instant::now());
+    t.step();
+    t.until("the page", |t| t.b.complete() && !t.b.loading());
+    assert_eq!(t.b.title(), "t");
+}
+
+#[test]
+fn a_page_is_as_long_as_it_is() {
+    // Pictures of all of it would be 480 MB.
+    let mut t = Bench::html("<title>t</title><style>body{margin:0}div{height:200000px;background:#abcdef}p{margin:0;height:400px;background:#123456}</style><div></div><p id=end></p>");
+    t.go("/");
+    let end = t.b.scroll().1.1;
+    assert!(end > 200_000.0 && t.middle() == 0xabcdef);
+    for (to, color) in [(end, 0x123456), (100_000.0, 0xabcdef), (end, 0x123456), (0.0, 0xabcdef)] {
+        t.b.scroll_to(to, Instant::now());
+        t.until("the rows there", |t| t.b.scroll().0.1 == to && t.b.complete());
+        t.step();
+        assert_eq!(t.middle(), color, "at {to}");
+    }
+}
+
+#[test]
+fn a_change_in_a_box_is_shown() {
+    let mut t = Bench::html("<title>t</title><style>body{margin:0}div{height:400px;overflow:auto}p{margin:0;height:400px;background:#abcdef}p+p{background:#123456}</style><div id=box><p></p><p></p></div>");
+    t.go("/");
+    assert_eq!(t.middle(), 0xabcdef);
+    // To and fro: rows that look as they did are not sent again, but shown.
+    for (to, color) in [(400, 0x123456), (0, 0xabcdef), (400, 0x123456)] {
+        t.b.eval(&format!("document.getElementById('box').scrollTop = {to}"));
+        t.until("the other half", |t| t.middle() == color);
+    }
+}
+
+/// The program for pages, and a file to which each one that starts adds its number.
+fn signed(name: &str) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (program, sign) = (dir.join("page"), dir.join("started"));
+    std::fs::write(&program, format!("#!/bin/sh\necho $$ >> '{}'\nexec '{}'\n", sign.display(), env!("CARGO_BIN_EXE_leanium-page"))).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (program, sign)
+}
+
+#[test]
+fn a_process_starts_while_its_document_is_fetched() {
+    let (program, sign) = signed("ahead");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = format!("http://127.0.0.1:{}/", listener.local_addr().unwrap().port());
+    let seen = sign.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let seen = seen.clone();
+            // A connection may be made ahead of time and say nothing.
+            std::thread::spawn(move || {
+                let lines = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok);
+                lines.take_while(|l| !l.is_empty()).for_each(drop);
+                // No answer before the process is there.
+                let end = Instant::now() + Duration::from_secs(10);
+                while !seen.exists() && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let title = if seen.exists() { "ahead" } else { "late" };
+                let body = format!("<!doctype html><title>{title}</title><p>text");
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: text/html\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+            });
+        }
+    });
+    let (tx, wake) = channel();
+    let waker = Arc::new(move || {
+        let _ = tx.send(());
+    });
+    let options = Options { page_processes: true, page_program: Some(program), system_pressure: false, ..Options::default() };
+    let mut t = Bench { b: Browser::new(options, SIZE, 1.0, waker), pixels: vec![0; (SIZE.0 * SIZE.1) as usize], wake, at, asked: Asked::default() };
+    t.go("");
+    assert_eq!(t.b.title(), "ahead");
+}
+
+#[test]
+fn a_process_without_a_page_ends() {
+    // Neither an error nor an answer without a page has any use for it.
+    let (program, sign) = signed("unused");
+    let mut t = Bench::with(vec![("/", "text/html", b"<!doctype html><title>t</title>".to_vec())], program);
+    let nothing = TcpListener::bind("127.0.0.1:0").unwrap();
+    let empty = format!("http://{}/", nothing.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in nothing.incoming().flatten() {
+            std::thread::spawn(move || {
+                let lines = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok);
+                lines.take_while(|l| !l.is_empty()).for_each(drop);
+                let _ = write!(stream, "HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n");
+            });
+        }
+    });
+    // Nobody listens there any more.
+    let closed = format!("http://{}/", TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap());
+    let started = || std::fs::read_to_string(&sign).unwrap_or_default().lines().map(str::to_owned).collect::<Vec<_>>();
+    let runs = |id: &str| Command::new("ps").args(["-p", id]).output().unwrap().status.success();
+    t.go("/");
+    assert_eq!(started().len(), 1);
+    t.b.navigate(&empty, Instant::now());
+    t.until("no page", |t| !t.b.loading());
+    assert_eq!(t.b.title(), "t");
+    t.b.navigate(&closed, Instant::now());
+    t.until("the error", |t| !t.b.loading() && t.b.complete() && t.b.title() != "t");
+    // One that was given up before it ran has not signed, so there may be fewer than three.
+    t.until("the end of all of them", |_| !started().iter().any(|id| runs(id)));
+}

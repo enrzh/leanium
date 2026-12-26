@@ -25,6 +25,7 @@ use crate::devices::{DecoderAct, DecoderNews, SpeakerAct, SpeakerNews};
 use crate::far_frame::Word;
 use crate::favor::{area_in, area_out, Area, Deed, Favor, Question, Reply, Saved, MAX_READ};
 use crate::frame::{Message, Rule};
+use crate::icon::{self, Icon};
 use crate::media;
 use crate::pad::{self, Pad};
 use crate::rest;
@@ -37,7 +38,7 @@ use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 25;
+pub const BUILD: u64 = 27;
 /// Longest piece of a document.
 pub const MAX_DATA: usize = 64 << 10;
 /// Longest document of a page, as long as one that is shown in the browser itself.
@@ -102,6 +103,7 @@ const CAST: u16 = FIRST_OWN + 67;
 // Of service workers, both ways.
 const SERVE: u16 = FIRST_OWN + 68;
 const WORK: u16 = FIRST_OWN + 69;
+const ICON: u16 = FIRST_OWN + 70;
 
 // What the browser does for a page aside from showing it, both ways the same:
 // 64 to 95, and from 96 the numbers of `media` as they are.
@@ -182,8 +184,9 @@ pub enum Down {
     Open(Open),
     /// The next bytes of the document.
     Data(Vec<u8>),
-    /// Paint this row of tiles; `about` is the row and one.
-    Row(u32),
+    /// Paint this row of tiles; `about` is the row and one. If it is known what it looked
+    /// like last (see [`crate::scene::look`]), that comes along.
+    Row(u32, Option<u64>),
     /// Paint this one of [`Laid::pads`]; `about` is [`PADS`] and the index.
     Pad(u32),
     /// The window has another size.
@@ -246,7 +249,7 @@ impl Message for Down {
         match self {
             Down::Open(_) => OPEN,
             Down::Data(_) => DATA,
-            Down::Row(_) => ROW,
+            Down::Row(..) => ROW,
             Down::Pad(_) => PAD,
             Down::Resize(_) => RESIZE,
             Down::Shown => SHOWN,
@@ -298,7 +301,11 @@ impl Message for Down {
                 to.u32(o.length);
             }
             Down::Data(bytes) => to.bytes(bytes),
-            Down::Row(at) | Down::Pad(at) => to.u32(*at),
+            Down::Row(at, look) => {
+                to.u32(*at);
+                to.option(*look, Writer::u64);
+            }
+            Down::Pad(at) => to.u32(*at),
             Down::Resize(window) => window.write(to),
             Down::Shown | Down::Done | Down::Bye => {}
             Down::Act(act) => act.write(to),
@@ -326,7 +333,8 @@ impl Message for Down {
         match kind {
             OPEN => Some(Rule::urgent(2 * MAX_URL + MAX_HEADERS * 2 * (MAX_HEADER + 4) + MAX_SANDBOXES * (MAX_TEXT + 4) + 256)),
             DATA => Some(Rule::bulk(MAX_DATA + 4)),
-            ROW | PAD => Some(Rule::urgent(4)),
+            ROW => Some(Rule::urgent(13)),
+            PAD => Some(Rule::urgent(4)),
             RESIZE => Some(Rule::urgent(12)),
             SHOWN => Some(Rule::urgent(0)),
             ACT => Some(Rule::urgent(Act::MAX)),
@@ -374,7 +382,7 @@ impl Message for Down {
                 length: from.u32()?,
             })),
             DATA => from.bytes(MAX_DATA, "document").map(|b| Down::Data(b.to_vec())),
-            ROW => from.u32().map(Down::Row),
+            ROW => Ok(Down::Row(from.u32()?, from.option(|from| from.u64())?)),
             PAD => from.u32().map(Down::Pad),
             RESIZE => Window::read(from).map(Down::Resize),
             SHOWN => Ok(Down::Shown),
@@ -414,6 +422,9 @@ pub struct Laid {
     pub background: u32,
     /// Its title.
     pub title: String,
+    /// Where the fragment of its address leads, down from the top in CSS px. The browser
+    /// looks at the one of the first layout.
+    pub anchor: Option<f32>,
     /// The window that it was laid out for.
     pub window: Window,
     /// What does not scroll with the page, from below to above.
@@ -425,7 +436,8 @@ pub struct Laid {
 pub enum Up {
     /// The document, or the same at another size, is laid out.
     Laid(Laid),
-    /// A picture of a row: [`News::Head`], [`News::Piece`] or [`News::Nothing`].
+    /// A picture of a row: [`News::Head`], [`News::Piece`], [`News::Nothing`] or
+    /// [`News::Same`].
     Picture(News),
     /// The message with the number in `about` is handled, and what came of it
     /// was sent before. `quiet`: nothing more will happen for a while.
@@ -480,6 +492,8 @@ pub enum Up {
     Serve(Serve),
     /// From the service worker that runs in this process.
     Work(Piece),
+    /// The picture for the tab from now on, `None` for none.
+    Icon(Option<Icon>),
 }
 
 impl Message for Up {
@@ -508,6 +522,7 @@ impl Message for Up {
             Up::Cast(_) => CAST,
             Up::Serve(_) => SERVE,
             Up::Work(_) => WORK,
+            Up::Icon(_) => ICON,
         }
     }
 
@@ -522,6 +537,7 @@ impl Message for Up {
                 to.u32(l.content.1);
                 to.u32(l.background);
                 to.text(&l.title[..l.title.floor_char_boundary(MAX_TEXT)]);
+                to.option(l.anchor, Writer::f32);
                 l.window.write(to);
                 pad::write(&l.pads, to);
             }
@@ -549,13 +565,14 @@ impl Message for Up {
             Up::Cast(cast) => cast.write(to),
             Up::Serve(serve) => serve.write(to),
             Up::Work(piece) => piece.write(to),
+            Up::Icon(icon) => to.option(icon.as_ref(), |to, icon| icon.write(to)),
             Up::Picture(news) => news.write(to),
         }
     }
 
     fn rule(kind: u16) -> Option<Rule> {
         match kind {
-            LAID => Some(Rule::urgent(MAX_TEXT + 32 + pad::MAX)),
+            LAID => Some(Rule::urgent(MAX_TEXT + 40 + pad::MAX)),
             DONE => Some(Rule::urgent(1)),
             TELL => Some(Rule::urgent(Tell::MAX)),
             ASK => Some(Rule::urgent(Question::MAX)),
@@ -579,9 +596,10 @@ impl Message for Up {
             CAST => Some(Rule::bulk(Cast::MAX)),
             SERVE => Some(Rule::bulk(Serve::MAX)),
             WORK => Some(Rule::bulk(Piece::MAX)),
+            ICON => Some(Rule::bulk(icon::BYTES + 5)),
             _ if MEDIA.contains(&kind) => media::Order::rule(kind),
             // Not a change: there are no looks here.
-            65..=67 => News::rule(kind),
+            65..=68 => News::rule(kind),
             _ => None,
         }
     }
@@ -595,8 +613,10 @@ impl Message for Up {
                 }
                 let background = from.u32()?;
                 let title = from.text(MAX_TEXT, "title")?.to_owned();
+                // Nobody is scrolled beyond the page, whatever this is.
+                let anchor = from.option(|from| from.f32())?.map(|y| y.max(0.0));
                 let window = Window::read(from)?;
-                Ok(Up::Laid(Laid { content, background, title, window, pads: pad::read(from, window)? }))
+                Ok(Up::Laid(Laid { content, background, title, anchor, window, pads: pad::read(from, window)? }))
             }
             DONE => from.bool().map(|quiet| Up::Done { quiet }),
             TELL => Tell::read(from).map(Up::Tell),
@@ -619,8 +639,9 @@ impl Message for Up {
             CAST => Cast::read(from).map(Up::Cast),
             SERVE => Serve::read(from).map(Up::Serve),
             WORK => Piece::read(from).map(Up::Work),
+            ICON => from.option(Icon::read).map(Up::Icon),
             _ if MEDIA.contains(&kind) => media::Order::read(kind, from).map(Up::Decode),
-            65..=67 => News::read(kind, from).map(Up::Picture),
+            65..=68 => News::read(kind, from).map(Up::Picture),
             _ => Err(Fault::Kind(kind)),
         }
     }

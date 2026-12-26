@@ -51,6 +51,7 @@ use crate::scene::{row_area, Band, Geometry, MovingLayer, Scene};
 use crate::threads::{Fonts, Threads};
 use crate::tiles::TILE;
 
+mod ahead;
 mod flows;
 mod help;
 mod remote;
@@ -179,6 +180,11 @@ pub enum PageEvent {
     /// Something for the browser to do, and the number of the command it
     /// answers.
     Update(u64, Update),
+    /// The picture for the tab, from a page in a process of its own: see
+    /// [`lean_ipc::icon::Icon`]. Others send [`Update::Icon`].
+    Icon(Option<Arc<[u8]>>),
+    /// The process of the page has ended, and nothing more comes from it.
+    Lost,
     /// Answer to [`PageHandle::find_link`].
     LinkRect(Option<Rect>),
     /// New memory figures.
@@ -491,7 +497,12 @@ fn run(
     post: Post,
     fonts: &mut Fonts,
 ) {
+    let ahead = (shared.page_processes && remote::wants(&to.url))
+        .then(|| ahead::Ahead::start(shared.page_program.clone(), post.id as u32, mailbox.clone(), shared.pages.clone()))
+        .flatten();
     let Some((mut arrived, mut failed)) = fetch(shared, to, storage.clone(), viewport, dialogs, &post) else { return };
+    // The page that explains an error is shown here, and stays.
+    let ahead = ahead.filter(|_| !failed);
     if cancel.is_cancelled() {
         return;
     }
@@ -500,7 +511,7 @@ fn run(
     // A page that script has made goes where that of its maker would.
     let address = if to.url.starts_with("blob:") { arrived.judge().url().to_owned() } else { to.url.clone() };
     if shared.page_processes && !failed && remote::wants(&address) {
-        match remote::show(shared, arrived, to, viewport, visible, forms.clone(), mailbox, cancel, dialogs, &post, fonts, storage.clone()) {
+        match remote::show(shared, arrived, to, viewport, visible, forms.clone(), mailbox, cancel, dialogs, &post, fonts, storage.clone(), ahead) {
             Ok(()) => return,
             Err(why) => {
                 // Never in this process instead. The page that says so is the
