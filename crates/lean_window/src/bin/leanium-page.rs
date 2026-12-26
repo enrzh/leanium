@@ -617,7 +617,8 @@ fn paint(session: &PageSession<'_>, rasterizer: &Rasterizer, window: Window, lai
     let geometry = Geometry { content: laid.content, scale: window.scale, shift: 0 };
     let recorded = (height > 0).then(|| {
         let area = row_area(&geometry, row);
-        let view = View { viewport: Rect::new(0.0, 0.0, window.width, window.height), clip: area, fixed: false };
+        // What fills the screen is fixed; the browser has the page at its top then.
+        let view = View { viewport: Rect::new(0.0, 0.0, window.width, window.height), clip: area, fixed: session.fills_screen() };
         let has_far = session.far_frames().iter().any(|f| f.clip[1] < area.bottom() && f.clip[1] + f.clip[3] > area.y);
         session.paint(|result, fonts, images| {
             let mut list = result.display_view(fonts, &view);

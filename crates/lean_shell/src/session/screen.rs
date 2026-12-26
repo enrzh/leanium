@@ -418,6 +418,11 @@ impl PageSession<'_> {
         self.answer_screen(FullscreenAnswer::Left);
     }
 
+    /// Whether an element fills the screen.
+    pub fn fills_screen(&self) -> bool {
+        self.view.borrow().screen.element().is_some()
+    }
+
     /// Whether the browser has to be told when this document ends.
     pub(crate) fn has_screen(&self) -> bool {
         self.view.borrow().screen.up

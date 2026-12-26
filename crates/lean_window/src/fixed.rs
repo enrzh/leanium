@@ -10,8 +10,8 @@
 //!
 //! The layer always lies on top of the page, whatever `z-index` says.
 
-use lean_layout::LayoutResult;
-use lean_paint::{Command, DisplayList, FontContext, Rect};
+use lean_layout::{LayoutResult, View};
+use lean_paint::{DisplayList, FontContext, Rect};
 use lean_shell::Viewport;
 
 use crate::tiles::PxRect;
@@ -44,7 +44,10 @@ pub fn record(
     let below = layout.content_size().height + 100_000.0;
     let area = Rect::new(0.0, below, viewport.width, viewport.height);
     let mut list = layout.display_list(fonts, area);
-    list.skip_commands(canvas_commands(&list, area));
+    // Without the fixed boxes there is only the canvas. How a command looks does not
+    // tell: a box may fill the window as well.
+    let canvas = layout.display_view(fonts, &View { viewport: area, clip: area, fixed: false });
+    list.skip_commands(canvas.commands().len());
     list.shrink_to_fit();
     Some((merge(boxes, scale, screen), list))
 }
@@ -79,30 +82,6 @@ fn merge(boxes: &[Rect], scale: f32, screen: PxRect) -> Vec<PxRect> {
         out.push(new);
     }
     out
-}
-
-/// Counts the commands at the start of a list that paint the canvas: those
-/// that fill the whole recorded area.
-fn canvas_commands(list: &DisplayList, area: Rect) -> usize {
-    let covers =
-        |r: &Rect| r.x <= 0.0 && r.y <= 0.0 && r.width >= area.width && r.height >= area.height;
-    let is_canvas = |c: &Command| match c {
-        Command::FillRect(r, _) => covers(r),
-        Command::TiledImage(i) => list
-            .tiled_images()
-            .get(*i as usize)
-            .is_some_and(|t| covers(&t.area)),
-        Command::Gradient(i) => list
-            .any_gradients()
-            .get(*i as usize)
-            .is_some_and(|g| covers(&g.area)),
-        Command::LinearGradient(i) => list
-            .gradients()
-            .get(*i as usize)
-            .is_some_and(|g| covers(&g.rect)),
-        _ => false,
-    };
-    list.commands().iter().take_while(|c| is_canvas(c)).count()
 }
 
 #[cfg(test)]
@@ -168,5 +147,18 @@ mod tests {
             .0
             .iter()
             .all(|p| *p == [0, 255, 0, 255]));
+    }
+
+    #[test]
+    fn a_box_that_fills_the_window_is_not_the_canvas() {
+        use lean_layout::{layout_document, NoImages, Size};
+        let markup = b"<!doctype html><body style='background:#00ff00'><div style='position:fixed;inset:0;background:#ff0000'></div>";
+        let doc = lean_dom::parse_html(markup, None);
+        let styles = lean_style::compute_styles(&doc, &lean_style::StyleContext::new(200.0, 100.0));
+        let fonts = FontContext::new();
+        let layout = layout_document(&doc, &styles, &fonts, &NoImages, Size::new(200.0, 100.0));
+        let viewport = Viewport { width: 200.0, height: 100.0, device_pixel_ratio: 1.0 };
+        let (parts, list) = record(&layout, &fonts, &[Rect::new(0.0, 0.0, 200.0, 100.0)], viewport).unwrap();
+        assert_eq!((parts.len(), list.commands().len()), (1, 1));
     }
 }
