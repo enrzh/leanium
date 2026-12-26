@@ -1702,6 +1702,7 @@ impl Browser {
         if self.keeper.take().is_some() {
             lean_sys::keep_crashes_quiet();
         }
+        self.take_back_copy();
         // A second call finds no tabs and writes nothing.
         self.write_session();
         self.tabs.clear();

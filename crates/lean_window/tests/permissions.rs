@@ -82,7 +82,7 @@ impl Bench {
         let options = Options {
             page_processes,
             page_program: page_processes.then(|| env!("CARGO_BIN_EXE_leanium-page").into()),
-            pasteboard: Some(Pasteboard { text: Arc::new(|| "copied".into()), put_picture: Arc::new(|_| false) }),
+            pasteboard: Some(Pasteboard { text: Arc::new(|| "copied".into()), put_picture: Arc::new(|_| false), put_secret: Arc::new(|_| false) }),
             notifier: Some(Notifier(Arc::new(show))),
             profile,
             ..Options::default()

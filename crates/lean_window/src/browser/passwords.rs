@@ -17,7 +17,6 @@ use lean_style::Url;
 
 use super::asks::{has_settled, Which, PATIENCE};
 use super::{menu, Above, Browser};
-use crate::clipboard;
 use crate::input::{Key, Mods};
 use crate::page::PageId;
 use crate::passwords::{allowed, Known};
@@ -484,18 +483,81 @@ impl Browser {
         let answer = self.passwords.asking.as_ref().and_then(|a| a.2.lock().unwrap_or_else(PoisonError::into_inner).take());
         if let Some((id, origin, yes)) = answer.and_then(|yes| self.passwords.asking.take().map(|a| (a.0, a.1, yes))) {
             let found = if yes { self.store().passwords.open(self.shared.client.profile(), id, &origin) } else { None };
-            if let Some((_, password)) = &found {
-                clipboard::write(password.expose());
+            let put = |p: &Secret| self.options.pasteboard.as_ref().is_some_and(|b| (b.put_secret)(p.expose()));
+            let copied = found.is_some_and(|(_, p)| put(&p));
+            if copied {
                 self.passwords.copied = Some((id, origin, now));
             }
-            self.tell(if found.is_some() { "Password copied for a minute".into() } else { "Not copied".into() });
+            self.tell(if copied { "Password copied for a minute".into() } else { "Not copied".into() });
         }
-        if let Some((id, origin, _)) = self.passwords.copied.take_if(|c| now >= c.2 + COPIED) {
-            // Only if nothing else was copied since.
-            let found = self.store().passwords.open(self.shared.client.profile(), id, &origin);
-            if found.is_some_and(|(_, p)| Secret::new(&clipboard::read()) == p) {
-                clipboard::clear();
+        if self.passwords.copied.as_ref().is_some_and(|c| now >= c.2 + COPIED) {
+            self.take_back_copy();
+        }
+    }
+
+    /// Takes a copied password off the clipboard, unless something else was copied since. Also
+    /// when the browser ends, as nobody would do it later.
+    pub(super) fn take_back_copy(&mut self) {
+        let Some((id, origin, _)) = self.passwords.copied.take() else { return };
+        let Some(board) = &self.options.pasteboard else { return };
+        let found = self.store().passwords.open(self.shared.client.profile(), id, &origin);
+        if found.is_some_and(|(_, p)| Secret::new(&(board.text)()) == p) {
+            (board.put_secret)("");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lean_net::{Profile, ProfileOptions};
+
+    use super::*;
+    use crate::clipboard::Pasteboard;
+    use crate::Options;
+
+    #[test]
+    fn a_copied_password_leaves_with_the_browser() {
+        let dir = std::env::temp_dir().join(format!("lean_window-copied-{}", std::process::id()));
+        for (other, late, left) in [(None, false, ""), (None, true, ""), (Some("mine"), false, "mine"), (Some("mine"), true, "mine")] {
+            let _ = std::fs::remove_dir_all(&dir);
+            // Not that of the user.
+            let board = Arc::new(Mutex::new(String::from("before")));
+            let (from, to) = (board.clone(), board.clone());
+            let pasteboard = Pasteboard {
+                text: Arc::new(move || from.lock().unwrap().clone()),
+                put_picture: Arc::new(|_| false),
+                put_secret: Arc::new(move |text| {
+                    *to.lock().unwrap() = text.to_owned();
+                    true
+                }),
+            };
+            let options = Options {
+                profile: Some(Profile::open_with_key(&dir, ProfileOptions::default(), [3; 32]).unwrap()),
+                pasteboard: Some(pasteboard),
+                authenticator: Some(Authenticator(Arc::new(|_| true))),
+                ..Options::default()
+            };
+            let mut b = Browser::new(options, (300, 200), 1.0, Arc::new(|| {}));
+            assert!(b.store().passwords.save(b.shared.client.profile(), "https://a.test", "me", &Secret::new("made up")));
+            let id = b.store().passwords.all()[0].id.to_string();
+            assert!(b.change_passwords("copy-password", &id));
+            let start = Instant::now();
+            while *board.lock().unwrap() == "before" {
+                assert!(start.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(2));
+                b.tend_copy(start);
             }
+            assert_eq!(*board.lock().unwrap(), "made up");
+            if let Some(other) = other {
+                *board.lock().unwrap() = other.to_owned();
+            }
+            if late {
+                b.tend_copy(start + COPIED);
+                assert_eq!(*board.lock().unwrap(), left);
+            }
+            drop(b);
+            assert_eq!(*board.lock().unwrap(), left);
         }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
