@@ -5,20 +5,24 @@
 //! in](crate::confine_page) gets none.
 //!
 //! The functions check every range themselves, so that no arguments make them read or write
-//! outside of a buffer or a picture. What they cannot check is the program: its text has to come
-//! from a translator that keeps every index within its array.
+//! outside of a buffer or a picture. What they cannot check is the program, so they take only a
+//! [`Linked`], which nothing but the translator in [`shader`](crate::shader) can make.
+//!
+//! Work and memory have limits, and all counts: each pass, copy and draw, and memory until the graphics
+//! processor is done with it, not only until it is dropped here. When enough has gathered it is handed
+//! over, and only a few of those works are under way. How long one takes is not known before; a page whose work
+//! fails or takes too long finds its [`Trouble`] noted, and gets no other [`Gpu`].
 //!
 //! All pictures begin with zeros. Buffers are only written by the processor and only read by the
 //! graphics processor; one that is still being read is replaced by a copy when it is written.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_void, CStr};
 use std::ptr;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use objc2::encode::{Encode, Encoding};
@@ -27,6 +31,8 @@ use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::{AnyClass, AnyObject};
 
 use crate::mac_app::{string, text_of};
+use crate::shader::Linked;
+use crate::Trouble;
 
 type Object = Retained<AnyObject>;
 
@@ -37,9 +43,23 @@ const MOST_ALL: usize = 1 << 30;
 const UNDER_WAY: u64 = 3;
 /// How long to wait for work. The system ends what takes too long after some seconds itself.
 const PATIENCE: Duration = Duration::from_secs(5);
-/// Bytes made, and draws, after which work is handed over: what is dropped lives until then.
+/// Bytes made, and steps, after which work is handed over: what is dropped lives until then. A draw is one
+/// step; what needs an encoder of its own is more.
 const FRESH: usize = 128 << 20;
-const DRAWS: usize = 4096;
+const STEPS: usize = 4096;
+const ENCODER: usize = 8;
+/// Every buffer and picture counts for so many bytes at least.
+const LEAST: usize = 4096;
+/// Words of shaders (see [`Linked::work`]) and pixels after which work is handed over, those that one draw
+/// may have, and those that vertices may have in a second. For fragments they are a guess: each pixel of the area
+/// once. A graphics processor does about 2^40 or 2^41 a second.
+const WORK: u64 = 1 << 37;
+const MOST_WORK: u64 = 1 << 40;
+const MOST_VERTEX_WORK: u64 = 1 << 41;
+/// Vertices or indices of one draw.
+const MOST_VERTICES: u32 = 1 << 24;
+/// Programs that are compiled at the same time.
+const COMPILERS: usize = 2;
 /// The longest side of a picture.
 pub const MAX_SIDE: u32 = 8192;
 /// The buffers for vertices begin here; the first one has the constants.
@@ -51,6 +71,7 @@ const RGBA8: usize = 70;
 const DEPTH_STENCIL: usize = 260;
 
 static FENCED: AtomicBool = AtomicBool::new(false);
+static ALLOWED: AtomicBool = AtomicBool::new(false);
 static ALL: AtomicUsize = AtomicUsize::new(0);
 
 /// This process gets no graphics processor from now on.
@@ -58,9 +79,14 @@ pub(crate) fn forbid() {
     FENCED.store(true, Ordering::Relaxed);
 }
 
-/// Whether [`Gpu::open`] has a chance. Loads nothing.
+/// Lets this process use the graphics processor, which it does not do by itself, unless it is fenced in.
+pub fn allow() {
+    ALLOWED.store(true, Ordering::Relaxed);
+}
+
+/// Whether [`Gpu::open`] has a chance: only after [`allow`]. Loads nothing.
 pub fn available() -> bool {
-    !FENCED.load(Ordering::Relaxed)
+    ALLOWED.load(Ordering::Relaxed) && !FENCED.load(Ordering::Relaxed)
 }
 
 macro_rules! plain {
@@ -82,51 +108,118 @@ plain!(Color4 { r: f64, g: f64, b: f64, a: f64 });
 plain!(View { x: f64, y: f64, w: f64, h: f64, near: f64, far: f64 });
 plain!(Cut { x: usize, y: usize, w: usize, h: usize });
 
-/// Bytes that count for the limits as long as this lives.
+/// Bytes that count for the limits as long as this lives, and then until the work that may use them is done.
 struct Held {
     bytes: usize,
-    own: Rc<Cell<usize>>,
+    own: Arc<Progress>,
 }
 
 impl Held {
-    fn new(bytes: usize, own: &Rc<Cell<usize>>) -> Option<Held> {
-        if own.get().checked_add(bytes)? > MOST {
+    fn new(bytes: usize, own: &Arc<Progress>) -> Option<Held> {
+        let mut state = own.lock();
+        state.release();
+        if state.bytes.checked_add(bytes)? > MOST {
             return None;
         }
         if ALL.fetch_add(bytes, Ordering::Relaxed).saturating_add(bytes) > MOST_ALL {
             ALL.fetch_sub(bytes, Ordering::Relaxed);
             return None;
         }
-        own.set(own.get() + bytes);
+        state.bytes += bytes;
+        drop(state);
         Some(Held { bytes, own: own.clone() })
     }
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.own.set(self.own.get().saturating_sub(self.bytes));
-        ALL.fetch_sub(self.bytes, Ordering::Relaxed);
+        let mut state = self.own.lock();
+        let now = state.now;
+        state.resting.push_back((now, self.bytes));
+        state.release();
     }
 }
 
-/// How far the work is.
+/// How far the work is, and the memory that it holds.
 #[derive(Default)]
 struct Progress {
-    state: Mutex<(u64, bool)>,
+    state: Mutex<State>,
     changed: Condvar,
+    /// Who hears of it if work fails.
+    troubles: Vec<Trouble>,
+}
+
+#[derive(Default)]
+struct State {
+    /// The last work that is done.
+    done: u64,
+    /// The one that is written now, or else the last one.
+    now: u64,
+    failed: bool,
+    /// Bytes that count, with those in `resting`.
+    bytes: usize,
+    /// Bytes that were dropped, each with the last work that may use them. The numbers only rise.
+    resting: VecDeque<(u64, usize)>,
+}
+
+impl State {
+    /// Gives up what no work uses any more.
+    fn release(&mut self) {
+        while let Some((number, bytes)) = self.resting.front().copied() {
+            if number > self.done {
+                return;
+            }
+            self.resting.pop_front();
+            self.bytes = self.bytes.saturating_sub(bytes);
+            ALL.fetch_sub(bytes, Ordering::Relaxed);
+        }
+    }
+}
+
+impl State {
+    /// Work after `sent` will never run.
+    fn drop_unsent(&mut self, sent: u64) {
+        self.now = sent;
+        self.resting.iter_mut().for_each(|r| r.0 = r.0.min(sent));
+        self.release();
+    }
 }
 
 impl Progress {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn done(&self) -> u64 {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner).0
+        self.lock().done
+    }
+
+    fn trouble(&self) {
+        self.troubles.iter().for_each(Trouble::note);
+    }
+
+    /// Work ended. Called on a thread of the system.
+    fn ended(&self, number: u64, well: bool) {
+        if !well {
+            self.trouble();
+        }
+        let mut state = self.lock();
+        state.done = state.done.max(number);
+        state.failed |= !well;
+        state.release();
+        self.changed.notify_all();
     }
 
     /// Waits until the work with this number is done. False if that takes too long or some work failed.
     fn wait(&self, number: u64) -> bool {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let (state, late) =
-            self.changed.wait_timeout_while(state, PATIENCE, |s| s.0 < number && !s.1).unwrap_or_else(PoisonError::into_inner);
-        !late.timed_out() && !state.1
+            self.changed.wait_timeout_while(self.lock(), PATIENCE, |s| s.done < number && !s.failed).unwrap_or_else(PoisonError::into_inner);
+        let failed = state.failed;
+        drop(state);
+        if late.timed_out() {
+            self.trouble();
+        }
+        !late.timed_out() && !failed
     }
 }
 
@@ -256,6 +349,7 @@ pub struct Program {
     fragment: Object,
     registers: [u32; 2],
     cubes: [Vec<bool>; 2],
+    work: [u64; 2],
 }
 
 /// Where one input of a vertex function comes from.
@@ -344,6 +438,7 @@ pub struct Pipeline {
     setup: Setup,
     registers: [u32; 2],
     cubes: [Vec<bool>; 2],
+    work: [u64; 2],
 }
 
 /// What is drawn on. Both have the same size, or the smaller one counts.
@@ -454,7 +549,7 @@ pub struct Draw<'a> {
 pub enum Refused {
     /// It reaches out of a buffer or a picture, or does not fit together.
     Wrong,
-    /// There is no memory, or it is over the limit.
+    /// There is no memory, or it is over the limit, or it is more work than one may ask for.
     Memory,
     /// Some work failed or took too long. Nothing works any more.
     Lost,
@@ -475,10 +570,15 @@ pub struct Gpu {
     progress: Arc<Progress>,
     /// The number of the last work handed over.
     sent: u64,
-    bytes: Rc<Cell<usize>>,
+    /// Since the last time that work was handed over: bytes made, steps, work.
     fresh: usize,
-    draws: usize,
+    steps: usize,
+    work: u64,
+    /// Work of vertices, and the second in which it was asked for.
+    vertices: (Instant, u64),
     lost: bool,
+    /// A program took too long to compile.
+    slow: bool,
 }
 
 /// `MTLCreateSystemDefaultDevice`, from the framework of the system.
@@ -521,9 +621,10 @@ fn at(list: &AnyObject, i: usize) -> Option<Object> {
 }
 
 impl Gpu {
-    /// Opens the graphics processor. `None` if there is none for this process.
-    pub fn open() -> Option<Gpu> {
-        if !available() {
+    /// Opens the graphics processor. `None` if there is none for this process, or if one of the `troubles` was
+    /// noted. They are if work fails here, also after this was dropped.
+    pub fn open(troubles: &[Trouble]) -> Option<Gpu> {
+        if !available() || troubles.iter().any(Trouble::is_noted) {
             return None;
         }
         autoreleasepool(|_| {
@@ -535,12 +636,14 @@ impl Gpu {
                 queue: queue?,
                 commands: None,
                 encoder: None,
-                progress: Arc::default(),
+                progress: Arc::new(Progress { troubles: troubles.to_vec(), ..Progress::default() }),
                 sent: 0,
-                bytes: Rc::default(),
                 fresh: 0,
-                draws: 0,
+                steps: 0,
+                work: 0,
+                vertices: (Instant::now(), 0),
                 lost: false,
+                slow: false,
             })
         })
     }
@@ -550,14 +653,14 @@ impl Gpu {
         self.lost
     }
 
-    /// Bytes of its buffers and pictures.
+    /// Bytes of its buffers and pictures, with those that were dropped but are still in use.
     pub fn bytes(&self) -> usize {
-        self.bytes.get()
+        self.progress.lock().bytes
     }
 
     /// Whether a buffer was made here, as only then the numbers of works mean the same.
     fn owns(&self, buffer: &Buffer) -> bool {
-        Rc::ptr_eq(&buffer.held.own, &self.bytes)
+        Arc::ptr_eq(&buffer.held.own, &self.progress)
     }
 
     // ----- work -----
@@ -573,6 +676,9 @@ impl Gpu {
         // that it waits.
         let commands: Option<Object> = unsafe { msg_send![&*self.queue, commandBuffer] };
         self.commands = commands.clone();
+        if commands.is_some() {
+            self.progress.lock().now = self.sent + 1;
+        }
         commands.ok_or(Refused::Memory)
     }
 
@@ -583,8 +689,20 @@ impl Gpu {
         }
     }
 
-    /// The encoder for copies.
-    fn copies(&mut self) -> Result<Object, Refused> {
+    /// Counts what is asked for next, before anything of it is written: steps, and words of shaders or pixels.
+    /// Hands over what there is if that is enough.
+    fn step(&mut self, steps: usize, work: u64) -> Result<(), Refused> {
+        if self.steps >= STEPS || self.work >= WORK {
+            self.hand_over()?;
+        }
+        self.steps = self.steps.saturating_add(steps);
+        self.work = self.work.saturating_add(work);
+        Ok(())
+    }
+
+    /// The encoder for copies of so many pixels.
+    fn copies(&mut self, pixels: usize) -> Result<Object, Refused> {
+        self.step(ENCODER, pixels as u64)?;
         if let Some(Encoder::Copy(encoder)) = &self.encoder {
             return Ok(encoder.clone());
         }
@@ -604,18 +722,14 @@ impl Gpu {
 
     fn hand_over(&mut self) -> Result<(), Refused> {
         self.end();
-        self.fresh = 0;
-        self.draws = 0;
+        (self.fresh, self.steps, self.work) = (0, 0, 0);
         let Some(commands) = self.commands.take() else { return if self.lost { Err(Refused::Lost) } else { Ok(()) } };
         self.sent += 1;
         let (number, progress) = (self.sent, self.progress.clone());
         let block = RcBlock::new(move |commands: *mut AnyObject| {
             // SAFETY: the system calls it with the commands, which have a status: 4 is done, 5 failed.
             let status: usize = if commands.is_null() { 5 } else { unsafe { msg_send![commands, status] } };
-            let mut state = progress.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.0 = state.0.max(number);
-            state.1 |= status != 4;
-            progress.changed.notify_all();
+            progress.ended(number, status == 4);
         });
         // SAFETY: the commands have no encoder open and were not handed over before. The block is copied
         // and called once, on another thread; all that it has can go there.
@@ -642,21 +756,30 @@ impl Gpu {
         self.wait_for(self.sent)
     }
 
-    /// Notes that memory was made.
-    fn made(&mut self, bytes: usize) -> Result<(), Refused> {
+    /// Counts memory that is to be made. If there is no room for it, waits until what was dropped is free.
+    fn hold(&mut self, bytes: usize) -> Result<Held, Refused> {
+        let bytes = bytes.max(LEAST);
         self.fresh = self.fresh.saturating_add(bytes);
         if self.fresh > FRESH {
-            self.hand_over()?;
+            self.flush()?;
         }
-        Ok(())
+        if let Some(held) = Held::new(bytes, &self.progress) {
+            return Ok(held);
+        }
+        if self.progress.lock().resting.is_empty() {
+            return Err(Refused::Memory);
+        }
+        self.finish()?;
+        Held::new(bytes, &self.progress).ok_or(Refused::Memory)
     }
 
     // ----- buffers -----
 
-    /// Memory that both processors see, with these bytes, or zeros for `Err`.
-    fn memory(&mut self, content: Result<&[u8], usize>) -> Result<Object, Refused> {
+    /// Memory that both processors see, with these bytes, or zeros for `Err`. Work that was asked for before may be
+    /// handed over; what asks for this memory has to come before the `Held` is dropped.
+    fn memory(&mut self, content: Result<&[u8], usize>) -> Result<(Object, Held), Refused> {
         let len = content.map_or_else(|n| n, <[u8]>::len).max(16);
-        self.made(len)?;
+        let held = self.hold(len)?;
         // SAFETY: a method of every device; the options say that both processors see it, and that no
         // one else follows who uses it. The length is not 0 and at most `MOST`.
         let made: Option<Object> = unsafe { msg_send![&*self.device, newBufferWithLength: len, options: 0usize] };
@@ -672,20 +795,18 @@ impl Gpu {
                 ptr::copy_nonoverlapping(bytes.as_ptr(), to.cast::<u8>(), bytes.len());
             }
         }
-        Ok(made)
+        Ok((made, held))
     }
 
     /// A buffer with zeros.
     pub fn buffer(&mut self, len: usize) -> Result<Buffer, Refused> {
-        let held = Held::new(len.max(16), &self.bytes).ok_or(Refused::Memory)?;
-        let object = autoreleasepool(|_| self.memory(Err(len)))?;
+        let (object, held) = autoreleasepool(|_| self.memory(Err(len)))?;
         Ok(Buffer { object, len, used: Cell::new(0), highest: RefCell::default(), held })
     }
 
     /// A buffer with these bytes.
     pub fn buffer_with(&mut self, bytes: &[u8]) -> Result<Buffer, Refused> {
-        let held = Held::new(bytes.len().max(16), &self.bytes).ok_or(Refused::Memory)?;
-        let object = autoreleasepool(|_| self.memory(Ok(bytes)))?;
+        let (object, held) = autoreleasepool(|_| self.memory(Ok(bytes)))?;
         Ok(Buffer { object, len: bytes.len(), used: Cell::new(0), highest: RefCell::default(), held })
     }
 
@@ -699,7 +820,7 @@ impl Gpu {
         }
         if buffer.used.get() > self.progress.done() {
             // What was asked for before must still see the old bytes.
-            buffer.object = autoreleasepool(|_| self.memory(Ok(buffer.bytes())))?;
+            (buffer.object, buffer.held) = autoreleasepool(|_| self.memory(Ok(buffer.bytes())))?;
             buffer.used.set(0);
         }
         buffer.highest.borrow_mut().clear();
@@ -727,9 +848,8 @@ impl Gpu {
         let faces = if kind == Kind::Cube { 6 } else { 1 };
         let one = |l: u32| (width >> l).max(1) as usize * (height >> l).max(1) as usize * if kind == Kind::Depth { 5 } else { 4 };
         let bytes = (0..levels).map(one).sum::<usize>() * faces as usize;
-        let held = Held::new(bytes, &self.bytes).ok_or(Refused::Memory)?;
+        let held = self.hold(bytes)?;
         autoreleasepool(|_| {
-            self.made(bytes)?;
             let descriptor = new(c"MTLTextureDescriptor").ok_or(Refused::Memory)?;
             let format = if kind == Kind::Depth { DEPTH_STENCIL } else { RGBA8 };
             // SAFETY: setters of the descriptor with numbers that they know: type 2 is flat, 5 a cube;
@@ -768,8 +888,8 @@ impl Gpu {
             return Err(Refused::Wrong);
         }
         autoreleasepool(|_| {
-            let from = self.memory(Ok(pixels))?;
-            let encoder = self.copies()?;
+            let (from, _held) = self.memory(Ok(pixels))?;
+            let encoder = self.copies(w * h)?;
             // SAFETY: the area is in the level and the buffer has all of its bytes, as was checked. The
             // commands keep both.
             unsafe {
@@ -799,7 +919,7 @@ impl Gpu {
             return Err(Refused::Wrong);
         }
         autoreleasepool(|_| {
-            let encoder = self.copies()?;
+            let encoder = self.copies(size.0 as usize * size.1 as usize)?;
             // SAFETY: both levels have the size that is copied, and are not the same.
             unsafe {
                 let () = msg_send![
@@ -828,7 +948,10 @@ impl Gpu {
             return Ok(());
         }
         autoreleasepool(|_| {
-            let encoder = self.copies()?;
+            // Each level is a pass of its own.
+            let faces = if texture.kind == Kind::Cube { 6 } else { 1 };
+            self.step(ENCODER * faces * texture.levels as usize, 0)?;
+            let encoder = self.copies(texture.width as usize * texture.height as usize * faces)?;
             // SAFETY: the picture has more than one level and a format that can be drawn on and smoothed.
             let () = unsafe { msg_send![&*encoder, generateMipmapsForTexture: &*texture.object] };
             Ok(())
@@ -842,10 +965,9 @@ impl Gpu {
             return Err(Refused::Wrong);
         }
         let len = w * h * 4;
-        let _held = Held::new(len, &self.bytes).ok_or(Refused::Memory)?;
         autoreleasepool(|_| {
-            let to = self.memory(Err(len))?;
-            let encoder = self.copies()?;
+            let (to, _held) = self.memory(Err(len))?;
+            let encoder = self.copies(w * h)?;
             // SAFETY: the area is in the level, and the buffer has room for all of it.
             unsafe {
                 let () = msg_send![
@@ -901,38 +1023,20 @@ impl Gpu {
 
     // ----- programs -----
 
-    /// Compiles a program for Metal with the functions `vs` and `fs`. `registers` are the constants of both,
-    /// each four floats; `cubes` says of each of their pictures whether it is a cube.
-    ///
-    /// The text must keep every index within its array: nothing else holds it there.
-    pub fn program(&mut self, source: &str, registers: [u32; 2], cubes: [Vec<bool>; 2]) -> Result<Program, String> {
+    /// Compiles a program, on another thread. The error is for `getProgramInfoLog`.
+    pub fn program(&mut self, linked: &Linked) -> Result<Program, String> {
+        let (registers, cubes, work) = (linked.registers(), linked.samplers().clone(), linked.work());
         if registers.iter().any(|r| *r == 0 || *r > 4096) || cubes.iter().any(|c| c.len() > 16) {
             return Err("the program is too large".into());
         }
-        autoreleasepool(|_| {
-            let options = new(c"MTLCompileOptions").ok_or("there is no compiler")?;
-            let source = string(source);
-            let mut error: *mut AnyObject = ptr::null_mut();
-            // SAFETY: setters that take a bool. The compiler takes a text, the options and a place for an
-            // error, which belongs to the pool around this.
-            let library: Option<Object> = unsafe {
-                // Numbers that are none must stay what they are, as the checks of indices rely on it.
-                let () = msg_send![&*options, setFastMathEnabled: false];
-                let () = msg_send![&*options, setPreserveInvariance: true];
-                msg_send![&*self.device, newLibraryWithSource: &*source, options: &*options, error: &mut error]
-            };
-            let Some(library) = library else { return Err(why(error)) };
-            let function = |name: &str| -> Result<Object, String> {
-                let name = string(name);
-                // SAFETY: a method of every library, which takes a text.
-                let found: Option<Object> = unsafe { msg_send![&*library, newFunctionWithName: &*name] };
-                found.ok_or_else(|| "the program has no entry".into())
-            };
-            Ok(Program { vertex: function("vs")?, fragment: function("fs")?, registers, cubes })
-        })
+        let (device, source) = (self.device.clone(), linked.source().to_owned());
+        // SAFETY: a device and the functions of a library may be used on any thread, one after the other or at
+        // the same time.
+        let (vertex, fragment) = unsafe { self.apart(move || functions(&device, &source)) }?;
+        Ok(Program { vertex, fragment, registers, cubes, work })
     }
 
-    /// Makes a program ready for drawing.
+    /// Makes a program ready for drawing, on another thread.
     pub fn pipeline(&mut self, program: &Program, setup: &Setup) -> Result<Pipeline, String> {
         let wrong = || "the vertices cannot be read in this way".to_owned();
         let mut seen = [false; 16];
@@ -947,60 +1051,43 @@ impl Gpu {
         if setup.blend.is_some_and(|b| b.color[0] > 4 || b.alpha[0] > 4 || b.color[1..].iter().chain(&b.alpha[1..]).any(|f| *f > 14)) {
             return Err(wrong());
         }
-        autoreleasepool(|_| {
-            let none = || "there is no memory".to_owned();
-            let d = new(c"MTLRenderPipelineDescriptor").ok_or_else(none)?;
-            let mut error: *mut AnyObject = ptr::null_mut();
-            // SAFETY: setters of descriptors with numbers that were checked: formats, steps (0 for the same
-            // everywhere, 1 for each vertex), factors and operations. There are 31 places for
-            // attributes and buffers, and at most 8 + 16 are in use.
-            let object: Option<Object> = unsafe {
-                let () = msg_send![&*d, setVertexFunction: &*program.vertex];
-                let () = msg_send![&*d, setFragmentFunction: &*program.fragment];
-                if !setup.inputs.is_empty() {
-                    let vertices = new(c"MTLVertexDescriptor").ok_or_else(none)?;
-                    let attributes: Object = msg_send![&*vertices, attributes];
-                    let layouts: Object = msg_send![&*vertices, layouts];
-                    for f in &setup.inputs {
-                        let location = f.location as usize;
-                        let buffer = FIRST_BUFFER + location;
-                        let attribute = at(&attributes, location).ok_or_else(none)?;
-                        let () = msg_send![&*attribute, setFormat: f.format.code().ok_or_else(wrong)?];
-                        let () = msg_send![&*attribute, setOffset: 0usize];
-                        let () = msg_send![&*attribute, setBufferIndex: buffer];
-                        let layout = at(&layouts, buffer).ok_or_else(none)?;
-                        let () = msg_send![&*layout, setStride: if f.stride == 0 { 16usize } else { f.stride as usize }];
-                        let () = msg_send![&*layout, setStepFunction: usize::from(f.stride != 0)];
-                        let () = msg_send![&*layout, setStepRate: usize::from(f.stride != 0)];
-                    }
-                    let () = msg_send![&*d, setVertexDescriptor: &*vertices];
-                }
-                if setup.has_color {
-                    let colors: Object = msg_send![&*d, colorAttachments];
-                    let color = at(&colors, 0).ok_or_else(none)?;
-                    let () = msg_send![&*color, setPixelFormat: RGBA8];
-                    let mask = setup.mask.iter().fold(0usize, |m, on| m << 1 | usize::from(*on));
-                    let () = msg_send![&*color, setWriteMask: mask];
-                    if let Some(b) = setup.blend {
-                        let n = |v: u8| usize::from(v);
-                        let () = msg_send![&*color, setBlendingEnabled: true];
-                        let () = msg_send![&*color, setRgbBlendOperation: n(b.color[0])];
-                        let () = msg_send![&*color, setSourceRGBBlendFactor: n(b.color[1])];
-                        let () = msg_send![&*color, setDestinationRGBBlendFactor: n(b.color[2])];
-                        let () = msg_send![&*color, setAlphaBlendOperation: n(b.alpha[0])];
-                        let () = msg_send![&*color, setSourceAlphaBlendFactor: n(b.alpha[1])];
-                        let () = msg_send![&*color, setDestinationAlphaBlendFactor: n(b.alpha[2])];
-                    }
-                }
-                if setup.has_depth {
-                    let () = msg_send![&*d, setDepthAttachmentPixelFormat: DEPTH_STENCIL];
-                    let () = msg_send![&*d, setStencilAttachmentPixelFormat: DEPTH_STENCIL];
-                }
-                msg_send![&*self.device, newRenderPipelineStateWithDescriptor: &*d, error: &mut error]
-            };
-            let Some(object) = object else { return Err(why(error)) };
-            Ok(Pipeline { object, setup: setup.clone(), registers: program.registers, cubes: program.cubes.clone() })
-        })
+        let (device, vertex, fragment, own) = (self.device.clone(), program.vertex.clone(), program.fragment.clone(), setup.clone());
+        // SAFETY: a device, functions and pipelines may be used on any thread, also at the same time.
+        let object = unsafe { self.apart(move || pipeline(&device, &vertex, &fragment, &own)) }?;
+        Ok(Pipeline { object, setup: setup.clone(), registers: program.registers, cubes: program.cubes.clone(), work: program.work })
+    }
+
+    /// Runs the compiler on a thread of its own, and gives up after a while. It cannot be stopped, so what takes
+    /// too long keeps its slot until it ends, and this page gets no other context.
+    ///
+    /// # Safety
+    /// `work` with all that it has, and what it returns, may be used and dropped on another thread.
+    unsafe fn apart<T: 'static>(&mut self, work: impl FnOnce() -> Result<T, String> + 'static) -> Result<T, String> {
+        let until = Instant::now() + PATIENCE;
+        if self.slow {
+            return Err("an earlier program took too long to compile".into());
+        }
+        let slot = Slot::take(until).ok_or("too many programs are being compiled")?;
+        let started = Instant::now();
+        let (to, from) = mpsc::sync_channel(1);
+        let work = Carry(work);
+        let run = move || {
+            let _slot = slot;
+            let work = work.open();
+            // Nobody may wait for it any more.
+            let _ = to.send(Carry(autoreleasepool(|_| work())));
+        };
+        std::thread::Builder::new().name("webgl-compiler".into()).spawn(run).map_err(|_| "there is no thread for the compiler")?;
+        // It gets some time even if the slot was not free for long.
+        let left = until.saturating_duration_since(started).max(PATIENCE / 5);
+        match from.recv_timeout(left) {
+            Ok(made) => made.open(),
+            Err(_) => {
+                self.slow = true;
+                self.progress.trouble();
+                Err("the program takes too long to compile".into())
+            }
+        }
     }
 
     /// What depth and stencil do: how to compare (0 never, 1 less, ... 7 always) and whether to write, and the
@@ -1044,7 +1131,8 @@ impl Gpu {
 
     /// Begins to draw on something. What is not cleared stays as it is.
     fn pass(&mut self, target: &Target, color: Option<[f64; 4]>, depth: Option<f64>, stencil: Option<u32>) -> Result<Object, Refused> {
-        target.size().ok_or(Refused::Wrong)?;
+        let (width, height) = target.size().ok_or(Refused::Wrong)?;
+        self.step(ENCODER, u64::from(width) * u64::from(height))?;
         self.end();
         let commands = self.commands()?;
         let class = class(c"MTLRenderPassDescriptor").ok_or(Refused::Memory)?;
@@ -1089,6 +1177,25 @@ impl Gpu {
             return Err(Refused::Wrong);
         }
         autoreleasepool(|_| self.pass(target, color, depth, stencil).map(drop))
+    }
+
+    /// The work of a draw on an area of so many pixels, as far as it can be known before, or an error if it is
+    /// too much. What it cannot know is how often each pixel is drawn.
+    fn judge(&mut self, d: &Draw, pixels: u64) -> Result<u64, Refused> {
+        let count = match d.vertices {
+            Vertices::Row { count, .. } | Vertices::Listed { count, .. } => count,
+        };
+        let vertices = d.pipeline.work[0].max(16).saturating_mul(count.into());
+        let work = vertices.saturating_add(d.pipeline.work[1].max(1).saturating_mul(pixels));
+        if self.vertices.0.elapsed() >= Duration::from_secs(1) {
+            self.vertices = (Instant::now(), 0);
+        }
+        let all = self.vertices.1.saturating_add(vertices);
+        if count > MOST_VERTICES || work > MOST_WORK || all > MOST_VERTEX_WORK {
+            return Err(Refused::Memory);
+        }
+        self.vertices.1 = all;
+        Ok(work)
     }
 
     /// Draws. Every vertex that is read has to be in its buffer.
@@ -1143,12 +1250,11 @@ impl Gpu {
         if vw <= 0.0 || vh <= 0.0 {
             return Ok(());
         }
+        let work = self.judge(d, u64::from(right - x) * u64::from(bottom - y))?;
         autoreleasepool(|_| {
-            if self.draws >= DRAWS {
-                self.hand_over()?;
-            }
+            self.step(1, 0)?;
             // Memory for constants may hand over what there is, so it comes first.
-            let mut long: [Option<Object>; 2] = [None, None];
+            let mut long: [Option<(Object, Held)>; 2] = [None, None];
             for (stage, long) in long.iter_mut().enumerate() {
                 if std::mem::size_of_val(d.constants[stage]) > INLINE {
                     let bytes: Vec<u8> = d.constants[stage].iter().flat_map(|v| v.to_ne_bytes()).collect();
@@ -1164,7 +1270,8 @@ impl Gpu {
                 None => self.pass(&d.target, None, None, None)?,
             };
             let e = &*encoder;
-            self.draws += 1;
+            // Only now, as the memory or the pass may have handed over what was before.
+            self.work = self.work.saturating_add(work);
             let now = self.sent + 1;
             // SAFETY: the encoder is open and draws on the target. The pipeline was made for such a target; all
             // that the program reads is bound: constants of the length that it knows, pictures of the right
@@ -1186,9 +1293,9 @@ impl Gpu {
                     let (at, len) = (short.as_ptr().cast::<c_void>(), std::mem::size_of_val(short));
                     match (stage, long) {
                         (0, None) => msg_send![e, setVertexBytes: at, length: len, atIndex: 0usize],
-                        (0, Some(b)) => msg_send![e, setVertexBuffer: &**b, offset: 0usize, atIndex: 0usize],
+                        (0, Some((b, _))) => msg_send![e, setVertexBuffer: &**b, offset: 0usize, atIndex: 0usize],
                         (_, None) => msg_send![e, setFragmentBytes: at, length: len, atIndex: 0usize],
-                        (_, Some(b)) => msg_send![e, setFragmentBuffer: &**b, offset: 0usize, atIndex: 0usize],
+                        (_, Some((b, _))) => msg_send![e, setFragmentBuffer: &**b, offset: 0usize, atIndex: 0usize],
                     }
                     for (i, (texture, sampler)) in d.textures[stage].iter().enumerate() {
                         if stage == 0 {
@@ -1235,10 +1342,136 @@ impl Gpu {
     }
 }
 
+/// Programs that are compiled at the same time, in the whole process.
+struct Slot;
+
+static COMPILING: Mutex<usize> = Mutex::new(0);
+static COMPILED: Condvar = Condvar::new();
+
+impl Slot {
+    fn take(until: Instant) -> Option<Slot> {
+        let taken = COMPILING.lock().unwrap_or_else(PoisonError::into_inner);
+        let left = until.saturating_duration_since(Instant::now());
+        let (mut taken, _) = COMPILED.wait_timeout_while(taken, left, |n| *n >= COMPILERS).unwrap_or_else(PoisonError::into_inner);
+        if *taken >= COMPILERS {
+            return None;
+        }
+        *taken += 1;
+        Some(Slot)
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut taken = COMPILING.lock().unwrap_or_else(PoisonError::into_inner);
+        *taken = taken.saturating_sub(1);
+        COMPILED.notify_one();
+    }
+}
+
+/// Something that goes to another thread.
+struct Carry<T>(T);
+
+// SAFETY: only `Gpu::apart` makes one, whose caller answers for what is in it.
+unsafe impl<T> Send for Carry<T> {}
+
+impl<T> Carry<T> {
+    /// Takes all of it, so that a closure has the whole and not only the part that cannot be sent.
+    fn open(self) -> T {
+        self.0
+    }
+}
+
+/// The functions `vs` and `fs` of a text.
+fn functions(device: &AnyObject, source: &str) -> Result<(Object, Object), String> {
+    let options = new(c"MTLCompileOptions").ok_or("there is no compiler")?;
+    let source = string(source);
+    let mut error: *mut AnyObject = ptr::null_mut();
+    // SAFETY: setters that take a bool. The compiler takes a text, the options and a place for an
+    // error, which belongs to the pool around this.
+    let library: Option<Object> = unsafe {
+        // Numbers that are none must stay what they are.
+        let () = msg_send![&*options, setFastMathEnabled: false];
+        let () = msg_send![&*options, setPreserveInvariance: true];
+        msg_send![device, newLibraryWithSource: &*source, options: &*options, error: &mut error]
+    };
+    let Some(library) = library else { return Err(why(error)) };
+    let function = |name: &str| -> Result<Object, String> {
+        let name = string(name);
+        // SAFETY: a method of every library, which takes a text.
+        let found: Option<Object> = unsafe { msg_send![&*library, newFunctionWithName: &*name] };
+        found.ok_or_else(|| "the program has no entry".into())
+    };
+    Ok((function("vs")?, function("fs")?))
+}
+
+/// A pipeline for a setup that was checked.
+fn pipeline(device: &AnyObject, vertex: &AnyObject, fragment: &AnyObject, setup: &Setup) -> Result<Object, String> {
+    let wrong = || "the vertices cannot be read in this way".to_owned();
+    let none = || "there is no memory".to_owned();
+    let d = new(c"MTLRenderPipelineDescriptor").ok_or_else(none)?;
+    let mut error: *mut AnyObject = ptr::null_mut();
+    // SAFETY: setters of descriptors with numbers that were checked: formats, steps (0 for the same
+    // everywhere, 1 for each vertex), factors and operations. There are 31 places for
+    // attributes and buffers, and at most 8 + 16 are in use.
+    let object: Option<Object> = unsafe {
+        let () = msg_send![&*d, setVertexFunction: vertex];
+        let () = msg_send![&*d, setFragmentFunction: fragment];
+        if !setup.inputs.is_empty() {
+            let vertices = new(c"MTLVertexDescriptor").ok_or_else(none)?;
+            let attributes: Object = msg_send![&*vertices, attributes];
+            let layouts: Object = msg_send![&*vertices, layouts];
+            for f in &setup.inputs {
+                let location = f.location as usize;
+                let buffer = FIRST_BUFFER + location;
+                let attribute = at(&attributes, location).ok_or_else(none)?;
+                let () = msg_send![&*attribute, setFormat: f.format.code().ok_or_else(wrong)?];
+                let () = msg_send![&*attribute, setOffset: 0usize];
+                let () = msg_send![&*attribute, setBufferIndex: buffer];
+                let layout = at(&layouts, buffer).ok_or_else(none)?;
+                let () = msg_send![&*layout, setStride: if f.stride == 0 { 16usize } else { f.stride as usize }];
+                let () = msg_send![&*layout, setStepFunction: usize::from(f.stride != 0)];
+                let () = msg_send![&*layout, setStepRate: usize::from(f.stride != 0)];
+            }
+            let () = msg_send![&*d, setVertexDescriptor: &*vertices];
+        }
+        if setup.has_color {
+            let colors: Object = msg_send![&*d, colorAttachments];
+            let color = at(&colors, 0).ok_or_else(none)?;
+            let () = msg_send![&*color, setPixelFormat: RGBA8];
+            let mask = setup.mask.iter().fold(0usize, |m, on| m << 1 | usize::from(*on));
+            let () = msg_send![&*color, setWriteMask: mask];
+            if let Some(b) = setup.blend {
+                let n = |v: u8| usize::from(v);
+                let () = msg_send![&*color, setBlendingEnabled: true];
+                let () = msg_send![&*color, setRgbBlendOperation: n(b.color[0])];
+                let () = msg_send![&*color, setSourceRGBBlendFactor: n(b.color[1])];
+                let () = msg_send![&*color, setDestinationRGBBlendFactor: n(b.color[2])];
+                let () = msg_send![&*color, setAlphaBlendOperation: n(b.alpha[0])];
+                let () = msg_send![&*color, setSourceAlphaBlendFactor: n(b.alpha[1])];
+                let () = msg_send![&*color, setDestinationAlphaBlendFactor: n(b.alpha[2])];
+            }
+        }
+        if setup.has_depth {
+            let () = msg_send![&*d, setDepthAttachmentPixelFormat: DEPTH_STENCIL];
+            let () = msg_send![&*d, setStencilAttachmentPixelFormat: DEPTH_STENCIL];
+        }
+        msg_send![device, newRenderPipelineStateWithDescriptor: &*d, error: &mut error]
+    };
+    object.ok_or_else(|| why(error))
+}
+
 impl Drop for Gpu {
     fn drop(&mut self) {
         // An encoder must not go while it is open.
         autoreleasepool(|_| self.end());
+        // What was not handed over never runs, so nothing waits for it.
+        self.progress.lock().drop_unsent(self.sent);
+        // A page that makes one after the other must not have more under way than with one. After a hang, which this
+        // finds, there is no other.
+        if !self.lost && !self.progress.troubles.iter().any(Trouble::is_noted) {
+            self.progress.wait(self.sent);
+        }
     }
 }
 
@@ -1251,5 +1484,117 @@ fn why(error: *mut AnyObject) -> String {
     unsafe {
         let text: Option<Object> = msg_send![error, localizedDescription];
         text.and_then(|t| text_of(&t)).unwrap_or_else(|| "the program cannot run here".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn progress(trouble: &Trouble) -> Arc<Progress> {
+        Arc::new(Progress { troubles: vec![trouble.clone()], ..Progress::default() })
+    }
+
+    /// `None` where there is no graphics processor, as on some machines that only build.
+    fn gpu(trouble: &Trouble) -> Option<Gpu> {
+        allow();
+        let made = Gpu::open(&[trouble.clone()]);
+        if made.is_none() {
+            eprintln!("there is no graphics processor: nothing was tested");
+        }
+        made
+    }
+
+    #[test]
+    fn memory_counts_until_no_work_uses_it() {
+        let progress = progress(&Trouble::default());
+        let (a, b) = (Held::new(1000, &progress).unwrap(), Held::new(500, &progress).unwrap());
+        drop(a);
+        assert_eq!(progress.lock().bytes, 500, "no work was there");
+        progress.lock().now = 2;
+        drop(b);
+        assert_eq!(progress.lock().bytes, 500);
+        progress.ended(1, true);
+        assert_eq!(progress.lock().bytes, 500);
+        progress.ended(2, true);
+        assert_eq!(progress.lock().bytes, 0);
+        assert!(Held::new(MOST + 1, &progress).is_none());
+        assert_eq!(progress.lock().bytes, 0);
+    }
+
+    #[test]
+    fn work_that_never_runs_holds_nothing() {
+        let progress = progress(&Trouble::default());
+        let held = Held::new(1000, &progress).unwrap();
+        progress.lock().now = 1;
+        drop(held);
+        progress.lock().drop_unsent(0);
+        assert_eq!(progress.lock().bytes, 0);
+    }
+
+    #[test]
+    fn trouble_is_noted_whoever_waits() {
+        let trouble = Trouble::default();
+        let progress = progress(&trouble);
+        progress.ended(1, true);
+        assert!(progress.wait(1) && !trouble.is_noted());
+        progress.ended(2, false);
+        assert!(trouble.is_noted() && !progress.wait(2));
+        allow();
+        assert!(Gpu::open(&[Trouble::default(), trouble]).is_none());
+    }
+
+    #[test]
+    fn many_small_steps_are_handed_over() {
+        let Some(mut gpu) = gpu(&Trouble::default()) else { return };
+        let texture = gpu.texture(Kind::Flat, 1, 1, 1).unwrap();
+        let target = Target { color: Some((&texture, Spot::default())), depth: None };
+        for _ in 0..STEPS {
+            gpu.clear(&target, Some([0.0; 4]), None, None).unwrap();
+        }
+        assert!(gpu.sent >= ENCODER as u64 - 1, "clears: {}", gpu.sent);
+        let before = gpu.sent;
+        for _ in 0..STEPS {
+            gpu.upload(&texture, Spot::default(), [0, 0, 1, 1], &[1; 4]).unwrap();
+        }
+        assert!(gpu.sent > before, "uploads");
+        assert!(gpu.bytes() <= (UNDER_WAY as usize + 2) * STEPS * LEAST);
+        gpu.finish().unwrap();
+        assert_eq!(gpu.bytes(), LEAST, "only the picture");
+    }
+
+    #[test]
+    fn dropped_memory_makes_room_when_it_is_free() {
+        let Some(mut gpu) = gpu(&Trouble::default()) else { return };
+        // Together far more than one may have.
+        for _ in 0..12 {
+            let texture = gpu.texture(Kind::Flat, 8192, 4096, 1).unwrap();
+            assert!(gpu.bytes() <= MOST);
+            drop(texture);
+        }
+        let _one = gpu.texture(Kind::Flat, 8192, 8192, 1).unwrap();
+        let _two = gpu.texture(Kind::Flat, 8192, 8192, 1).unwrap();
+        assert_eq!(gpu.texture(Kind::Flat, 8192, 8192, 1).err(), Some(Refused::Memory));
+        assert!(!gpu.is_lost());
+    }
+
+    #[test]
+    fn a_compiler_that_hangs_is_left_alone() {
+        let trouble = Trouble::default();
+        let Some(mut gpu) = gpu(&trouble) else { return };
+        let begun = Instant::now();
+        // SAFETY: it has nothing.
+        let made = unsafe {
+            gpu.apart(|| {
+                std::thread::sleep(PATIENCE * 2);
+                Ok(())
+            })
+        };
+        assert!(made.is_err() && begun.elapsed() < PATIENCE * 2);
+        assert!(trouble.is_noted());
+        // The next one does not even begin.
+        let begun = Instant::now();
+        assert!(gpu.program(&crate::shader::filler()).is_err());
+        assert!(begun.elapsed() < PATIENCE / 2);
     }
 }

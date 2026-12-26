@@ -19,6 +19,8 @@
 //!   a process may give bytes of a page to the decoders of [`aac`], [`audio`], [`papers`] and [`video`] and to [`decode_avif`];
 //!   all others go through `lean_decode`.
 //! - `metal` (macOS on Apple silicon) draws with the graphics processor, for WebGL.
+//! - [`shader`] translates the shaders of WebGL for it, on all systems. It has no `unsafe`, but `metal` relies on it.
+//! - [`Trouble`] remembers that work on the graphics processor has failed.
 //! - [`reduces_motion`] asks whether the user wants less motion.
 //! - [`tell_crashes`] sends a [`Crash`] through a pipe before a signal ends the
 //!   process, with the [`Job`] of the thread.
@@ -64,10 +66,12 @@ mod pasteboard;
 mod pressure;
 #[cfg(all(feature = "probe", target_os = "macos"))]
 pub mod probe;
+pub mod shader;
 mod spelling;
 #[cfg(target_os = "macos")]
 mod surface;
 mod thread_clock;
+mod trouble;
 pub mod video;
 mod watch;
 mod who;
@@ -94,6 +98,7 @@ pub use spelling::SpellChecker;
 #[cfg(target_os = "macos")]
 pub use surface::WindowSurface;
 pub use thread_clock::ThreadClock;
+pub use trouble::Trouble;
 pub use watch::PressureWatch;
 pub use who::authenticate;
 

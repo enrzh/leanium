@@ -4,7 +4,9 @@
 use super::glsl::{name_of, vec, Base, Stage, Type, BOOL, FLOAT};
 
 /// Goes before every shader. What Metal leaves open has a value here: sums of
-/// ints that are too large, division by zero, floats that fit no int.
+/// ints that are too large, division by zero, floats that fit no int. What is no number is found by its
+/// bits, and `at` holds an index within an array of `n` for every int, so that nothing here rests on
+/// what a compiler may take for granted.
 pub const PRELUDE: &str = r"#include <metal_stdlib>
 using namespace metal;
 struct Flat { texture2d<float> t; sampler s; };
@@ -15,8 +17,12 @@ static inline I sub(I a, I b) { return as_type<I>(as_type<U>(a) - as_type<U>(b))
 static inline I mul(I a, I b) { return as_type<I>(as_type<U>(a) * as_type<U>(b)); } \
 static inline I quot(I a, I b) { return select(a / select(b, I(1), (b == I(0)) || ((b == I(-1)) && (a == I(-2147483647 - 1)))), I(0), b == I(0)); }
 INTS(int, uint) INTS(int2, uint2) INTS(int3, uint3) INTS(int4, uint4)
-#define WHOLE(F, I) static inline I whole(F v) { return I(select(clamp(v, F(-2147483648.0f), F(2147483520.0f)), F(0.0f), isnan(v))); }
-WHOLE(float, int) WHOLE(float2, int2) WHOLE(float3, int3) WHOLE(float4, int4)
+#define WHOLE(F, I, U) static inline I whole(F v) { U b = as_type<U>(v); \
+  return I(clamp(as_type<F>(select(b, U(0u), (b & U(0x7fffffffu)) > U(0x7f800000u))), F(-2147483648.0f), F(2147483520.0f))); }
+WHOLE(float, int, uint) WHOLE(float2, int2, uint2) WHOLE(float3, int3, uint3) WHOLE(float4, int4, uint4)
+static inline uint at(int i, uint n) { return min(as_type<uint>(i), n - 1u); }
+static inline float2 proj(float3 p) { return p.xy / p.z; }
+static inline float2 proj(float4 p) { return p.xy / p.w; }
 static inline float2x2 fill2(float v) { return float2x2(float2(v), float2(v)); }
 static inline float3x3 fill3(float v) { return float3x3(float3(v), float3(v), float3(v)); }
 static inline float4x4 fill4(float v) { return float4x4(float4(v), float4(v), float4(v), float4(v)); }
@@ -154,10 +160,9 @@ fn texture(name: &str, types: &[Type], a: &[String], stage: Stage) -> Option<(Ty
     }
     let lod = name.ends_with("Lod");
     let (base, project) = match name.strip_suffix("Lod").unwrap_or(name) {
-        "texture2D" if at == vec(2) => (Base::Flat, ""),
-        "texture2DProj" if at == vec(3) => (Base::Flat, "z"),
-        "texture2DProj" if at == vec(4) => (Base::Flat, "w"),
-        "textureCube" if at == vec(3) => (Base::Cube, ""),
+        "texture2D" if at == vec(2) => (Base::Flat, false),
+        "texture2DProj" if at == vec(3) || at == vec(4) => (Base::Flat, true),
+        "textureCube" if at == vec(3) => (Base::Cube, false),
         _ => return None,
     };
     let more = types.get(2);
@@ -170,7 +175,7 @@ fn texture(name: &str, types: &[Type], a: &[String], stage: Stage) -> Option<(Ty
         return None;
     }
     let (s, p) = (&a[0], &a[1]);
-    let place = if project.is_empty() { p.clone() } else { format!("(({p}).xy / ({p}).{project})") };
+    let place = if project { format!("proj({p})") } else { p.clone() };
     let how = match a.get(2) {
         Some(level) if lod => format!(", level({level})"),
         Some(shift) => format!(", bias({shift})"),

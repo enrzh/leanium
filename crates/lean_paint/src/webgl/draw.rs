@@ -15,13 +15,6 @@ const MOST_INDICES: usize = 1 << 24;
 /// Bytes of attributes that are written anew for one draw, as Metal cannot read them as they are.
 const MOST_REWRITTEN: usize = 64 << 20;
 
-/// Fills all of a target with one color and one depth, for `clear` of a part.
-const FILLER: &str = "#include <metal_stdlib>\nusing namespace metal;\n\
-struct Out { float4 position [[position]]; };\n\
-vertex Out vs(uint i [[vertex_id]], constant float4* u [[buffer(0)]]) {\n\
-  Out out;\n  out.position = float4(i == 1 ? 3.0f : -1.0f, i == 2 ? 3.0f : -1.0f, u[0].x, 1.0f);\n  return out;\n}\n\
-fragment float4 fs(Out in [[stage_in]], constant float4* u [[buffer(0)]]) {\n  return u[0];\n}\n";
-
 /// The comparison of GL in the numbers of Metal.
 fn compare(func: u32) -> u8 {
     func.wrapping_sub(0x200).min(7) as u8
@@ -191,7 +184,7 @@ impl Context {
         }
         self.settle()?;
         if self.filler.is_none() {
-            self.filler = Some(self.gpu.program(FILLER, [1, 1], [Vec::new(), Vec::new()]).map_err(|_| OUT_OF_MEMORY)?);
+            self.filler = Some(self.gpu.program(&lean_sys::shader::filler()).map_err(|_| OUT_OF_MEMORY)?);
         }
         let surface = match self.s.frame {
             0 => None,
@@ -427,7 +420,7 @@ impl Context {
             let mut textures: [Vec<(&Texture, &lean_sys::metal::Sampler)>; 2] = [Vec::new(), Vec::new()];
             let mut kinds = [None; super::context::UNITS];
             for (stage, list) in textures.iter_mut().enumerate() {
-                for (unit, cube) in ready.units[stage].iter().zip(&ready.linked.samplers[stage]) {
+                for (unit, cube) in ready.units[stage].iter().zip(&ready.linked.samplers()[stage]) {
                     let kind = kinds.get_mut(*unit as usize).ok_or(INVALID_OPERATION)?;
                     if kind.replace(*cube).is_some_and(|k| k != *cube) {
                         return Err(INVALID_OPERATION);
@@ -532,7 +525,7 @@ impl Context {
     /// Brings all that the program reads to the graphics processor.
     fn settle_textures(&mut self) -> Outcome<()> {
         let Some(ready) = self.objects.programs.get(&self.s.program).and_then(|p| p.ready.as_ref()) else { return Ok(()) };
-        for (units, cubes) in ready.units.iter().zip(&ready.linked.samplers) {
+        for (units, cubes) in ready.units.iter().zip(ready.linked.samplers()) {
             for (unit, cube) in units.iter().zip(cubes) {
                 let place = usize::from(*cube);
                 let id = self.s.units.get(*unit as usize).ok_or(INVALID_OPERATION)?[place];

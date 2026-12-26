@@ -5,17 +5,19 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use lean_sys::metal::{DepthState, Gpu, Kind, Pipeline, Program, Refused, Sampler, Setup, Stencil, Target, Texture, MAX_SIDE};
+use lean_sys::shader::{link, translate, Base, Stage, LIMITS};
 
-use super::glsl::{Base, Stage, LIMITS};
 use super::names::*;
 use super::objects::*;
 use super::pixels::{self, Unpack};
-use super::{link, translate, Answer, Attributes, Call, Data};
+use super::{Answer, Attributes, Call, Data, Trouble};
 
 /// Texture units of both stages.
 pub const UNITS: usize = 32;
 /// Objects of one kind.
 const MOST_OBJECTS: usize = 1 << 16;
+/// The stack that `translate` wants.
+const STACK: usize = 16 << 20;
 /// Bytes of a shader.
 const MOST_SOURCE: usize = 1 << 20;
 /// Pictures that wait for the rest of their texture go to the graphics processor above this.
@@ -261,9 +263,11 @@ fn screen(gpu: &mut Gpu, has: Attributes, width: u32, height: u32) -> Result<Scr
 }
 
 impl Context {
-    /// Opens the graphics processor and makes a drawing buffer. `None` if there is no way to it, or no memory.
-    pub fn new(width: u32, height: u32, has: Attributes) -> Option<Context> {
-        let mut gpu = Gpu::open()?;
+    /// Opens the graphics processor and makes a drawing buffer. `None` if there is no way to it, or no memory, or
+    /// if one of the `troubles` was noted. They are when work of this context fails or takes too long, even if that
+    /// is found out only after it was dropped.
+    pub fn new(width: u32, height: u32, has: Attributes, troubles: &[Trouble]) -> Option<Context> {
+        let mut gpu = Gpu::open(troubles)?;
         let screen = screen(&mut gpu, has, width, height).ok()?;
         let (w, h) = screen.color.size();
         Some(Context {
@@ -551,7 +555,9 @@ impl Context {
                 let shader = self.shader(a.u(0))?;
                 let stage = if shader.kind == VERTEX_SHADER { Stage::Vertex } else { Stage::Fragment };
                 let known: &[&str] = if derivatives { &["GL_OES_standard_derivatives"] } else { &[] };
-                (shader.done, shader.log) = match translate(stage, &shader.source, known) {
+                // A page's thread may not have the stack for what is within each other in a shader.
+                let done = stacker::maybe_grow(STACK / 2, STACK, || translate(stage, &shader.source, known));
+                (shader.done, shader.log) = match done {
                     Ok(done) => (Some(Rc::new(done)), String::new()),
                     Err(log) => (None, log),
                 };
@@ -951,7 +957,7 @@ impl Context {
         let serial = self.links.wrapping_add(1);
         self.links = serial;
         let made = linked.and_then(|linked| {
-            let own = self.gpu.program(&linked.source, linked.registers, linked.samplers.clone())?;
+            let own = self.gpu.program(&linked)?;
             let mut locations = Vec::new();
             for (i, u) in linked.uniforms.iter().enumerate() {
                 locations.extend((0..u.ty.array.max(1)).map(|n| (i, n)));
@@ -960,8 +966,8 @@ impl Context {
                 serial,
                 program: own,
                 pipelines: HashMap::new(),
-                values: linked.registers.map(|r| vec![0.0; r as usize * 4]),
-                units: [vec![0; linked.samplers[0].len()], vec![0; linked.samplers[1].len()]],
+                values: linked.registers().map(|r| vec![0.0; r as usize * 4]),
+                units: [vec![0; linked.samplers()[0].len()], vec![0; linked.samplers()[1].len()]],
                 locations,
                 linked,
             })

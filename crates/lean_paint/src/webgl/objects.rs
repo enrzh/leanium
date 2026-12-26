@@ -5,9 +5,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use lean_sys::metal::{Blend, Buffer, Gpu, Kind, Pipeline, Program, Refused, Setup, Spot, Target, Texture};
+use lean_sys::shader::{Base, Linked, Shader, Type};
 
-use super::glsl::{Base, Shader, Type};
-use super::link::Linked;
 use super::names::*;
 use super::pixels::has_alpha;
 

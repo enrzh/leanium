@@ -1,22 +1,18 @@
 //! WebGL 1: the state machine that script talks to, and a translator for its shaders.
 //!
-//! Shaders come in GLSL ES 1.00 ([`translate`]), are put together ([`link`]) and leave as Metal text in
+//! Shaders come in GLSL ES 1.00, and [`lean_sys::shader`] makes text for Metal of them in
 //! which every index is held within its array. [`Context`] keeps the state of one context, checks every
-//! call, and draws with [`lean_sys::metal`]. It exists on macOS on Apple silicon; elsewhere
+//! call, and draws with `lean_sys::metal`. Nothing of that is there before [`allow`]. It exists on macOS on Apple silicon; elsewhere
 //! [`available`] is false and only the translator is there.
 //!
 //! Line 0 of every texture and of the drawing buffer is the lowest one, as GL has it.
 #![allow(missing_docs)]
 
-mod builtins;
 mod calls;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod context;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod draw;
-mod glsl;
-mod lex;
-mod link;
 pub mod names;
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 mod none;
@@ -32,10 +28,15 @@ pub use calls::{Call, CALLS};
 pub use context::Context;
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 pub use none::Context;
-pub use glsl::{translate, Shader, Stage};
-pub use link::{link, Linked};
+pub use lean_sys::Trouble;
 
-/// Whether contexts can be made here. Creates and loads nothing.
+/// Lets this process make contexts, as the user has to want it. Loads nothing.
+pub fn allow() {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    lean_sys::metal::allow();
+}
+
+/// Whether contexts can be made here: not before [`allow`], and not in processes that are fenced in. Creates and loads nothing.
 pub fn available() -> bool {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     return lean_sys::metal::available();

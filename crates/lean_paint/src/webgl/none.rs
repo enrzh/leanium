@@ -1,12 +1,12 @@
 //! Where there is no way to the graphics processor, there are no contexts.
 
-use super::{Answer, Attributes, Call, Data, Shown};
+use super::{Answer, Attributes, Call, Data, Shown, Trouble};
 
 /// A WebGL context. There is none here.
 pub enum Context {}
 
 impl Context {
-    pub fn new(_width: u32, _height: u32, _has: Attributes) -> Option<Context> {
+    pub fn new(_width: u32, _height: u32, _has: Attributes, _troubles: &[Trouble]) -> Option<Context> {
         None
     }
     pub fn size(&self) -> (u32, u32) {

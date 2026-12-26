@@ -11,9 +11,6 @@ use std::rc::Rc;
 use super::builtins::PRELUDE;
 use super::glsl::{Base, Port, Shader, Type, LIMITS};
 
-/// The first of the buffers for attributes. The one at 0 has the uniforms.
-pub const FIRST_BUFFER: u32 = 8;
-
 /// A uniform of a program.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Active {
@@ -32,17 +29,45 @@ pub struct Input {
     pub location: u32,
 }
 
-/// A program that can run.
+/// A program that can run. Only [`link`] and [`filler`] make one, so its text keeps to its arrays whoever has it.
 #[derive(Clone, Debug)]
 pub struct Linked {
-    /// For Metal. The functions are `vs` and `fs`.
-    pub source: String,
+    source: String,
+    registers: [u32; 2],
+    samplers: [Vec<bool>; 2],
+    work: [u64; 2],
     pub attributes: Vec<Input>,
     pub uniforms: Vec<Active>,
+}
+
+impl Linked {
+    /// For Metal. The functions are `vs` and `fs`.
+    pub fn source(&self) -> &str {
+        &self.source
+    }
     /// Registers of both shaders, at least one.
-    pub registers: [u32; 2],
+    pub fn registers(&self) -> [u32; 2] {
+        self.registers
+    }
     /// Whether each sampler of both shaders is a cube.
-    pub samplers: [Vec<bool>; 2],
+    pub fn samplers(&self) -> &[Vec<bool>; 2] {
+        &self.samplers
+    }
+    /// Words of the shader that one call of each goes through at most.
+    pub fn work(&self) -> [u64; 2] {
+        self.work
+    }
+}
+
+/// Fills all of a target with the color of the fragment shader's register, at the depth of the vertex shader's
+/// one. For clearing a part of it, with three vertices.
+pub fn filler() -> Linked {
+    const SOURCE: &str = "#include <metal_stdlib>\nusing namespace metal;\n\
+struct Out { float4 position [[position]]; };\n\
+vertex Out vs(uint i [[vertex_id]], constant float4* u [[buffer(0)]]) {\n\
+  Out out;\n  out.position = float4(i == 1 ? 3.0f : -1.0f, i == 2 ? 3.0f : -1.0f, u[0].x, 1.0f);\n  return out;\n}\n\
+fragment float4 fs(Out in [[stage_in]], constant float4* u [[buffer(0)]]) {\n  return u[0];\n}\n";
+    Linked { source: SOURCE.into(), registers: [1, 1], samplers: [Vec::new(), Vec::new()], work: [1, 1], attributes: Vec::new(), uniforms: Vec::new() }
 }
 
 fn slots(ty: Type) -> u32 {
@@ -210,5 +235,6 @@ pub fn link(vertex: &Shader, fragment: &Shader, wanted: &dyn Fn(&str) -> Option<
         uniforms,
         registers: [vertex.registers.max(1), fragment.registers.max(1)],
         samplers: [kinds(vertex), kinds(fragment)],
+        work: [vertex.work, fragment.work],
     })
 }
