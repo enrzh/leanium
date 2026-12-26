@@ -17,6 +17,8 @@ use super::{Answer, Attributes, Call, Data, Trouble};
 pub const UNITS: usize = 32;
 /// Objects of one kind.
 const MOST_OBJECTS: usize = 1 << 16;
+/// Bytes of the objects of all kinds together, without their content, which counts elsewhere.
+const MOST_OBJECT_BYTES: usize = 64 << 20;
 /// The stack that `translate` wants.
 const STACK: usize = 16 << 20;
 /// Shaders, and programs.
@@ -438,7 +440,10 @@ impl Context {
                 (UNPACK_ALIGNMENT | PACK_ALIGNMENT, _) => return Err(INVALID_VALUE),
                 (UNPACK_FLIP_Y, v) => s.unpack.flip = v != 0,
                 (UNPACK_PREMULTIPLY_ALPHA, v) => s.unpack.premultiply = v != 0,
-                (UNPACK_COLORSPACE_CONVERSION, v) => s.colorspace = v as u32,
+                (UNPACK_COLORSPACE_CONVERSION, v) => {
+                    check(matches!(v as u32, 0 | BROWSER_DEFAULT), INVALID_VALUE)?;
+                    s.colorspace = v as u32;
+                }
                 _ => return Err(INVALID_ENUM),
             },
             Call::polygonOffset => s.offset = [a.finite(0), a.finite(1)],
@@ -860,9 +865,16 @@ impl Context {
     fn create(&mut self, kind: u32, id: u32, what: u32) -> Outcome<()> {
         let o = &mut self.objects;
         check(id != 0, INVALID_VALUE)?;
-        let count = o.buffers.len().max(o.textures.len()).max(o.renders.len()).max(o.frames.len()).max(o.shaders.len()).max(o.programs.len());
-        check(count < MOST_OBJECTS, OUT_OF_MEMORY)?;
-        check(!matches!(kind, kind::SHADER | kind::PROGRAM) || o.shaders.len().max(o.programs.len()) < MOST_SHADERS, OUT_OF_MEMORY)?;
+        let (count, most) = match kind {
+            kind::BUFFER => (o.buffers.len(), MOST_OBJECTS),
+            kind::TEXTURE => (o.textures.len(), MOST_OBJECTS),
+            kind::RENDER => (o.renders.len(), MOST_OBJECTS),
+            kind::FRAME => (o.frames.len(), MOST_OBJECTS),
+            kind::SHADER => (o.shaders.len(), MOST_SHADERS),
+            kind::PROGRAM => (o.programs.len(), MOST_SHADERS),
+            _ => return Err(INVALID_ENUM),
+        };
+        check(count < most && o.bytes() < MOST_OBJECT_BYTES, OUT_OF_MEMORY)?;
         match kind {
             kind::BUFFER => drop(o.buffers.insert(id, BufferObject { target: 0, usage: STATIC_DRAW, data: None })),
             kind::TEXTURE => drop(o.textures.insert(id, Tex::new())),
@@ -1020,12 +1032,13 @@ impl Context {
     /// `uniform`: serial, location, whether they are integers, columns, rows, and the numbers if there is no data.
     fn uniform(&mut self, a: &Args, data: Data) -> Outcome<()> {
         let (integers, cols, rows) = (a.b(2), a.u(3), a.u(4));
-        let values: Vec<f32> = match &data {
-            Data::Bytes(b) if integers => b.chunks_exact(4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32).collect(),
-            Data::Bytes(b) => b.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect(),
-            _ => a.0.iter().skip(5).map(|v| *v as f32).collect(),
+        // The bits of integers or floats, as no float has room for all integers.
+        let values: Vec<u32> = match &data {
+            Data::Bytes(b) => b.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect(),
+            _ if integers => a.0.iter().skip(5).map(|v| (*v as i32) as u32).collect(),
+            _ => a.0.iter().skip(5).map(|v| (*v as f32).to_bits()).collect(),
         };
-        let one = (cols * rows) as usize;
+        let one = cols.checked_mul(rows).ok_or(INVALID_VALUE)? as usize;
         check((1..=16).contains(&one) && !values.is_empty() && values.len() % one == 0, INVALID_VALUE)?;
         let program = self.objects.programs.get_mut(&self.s.program).ok_or(INVALID_OPERATION)?;
         let ready = program.ready.as_mut().filter(|r| r.serial == a.u(0)).ok_or(INVALID_OPERATION)?;
@@ -1041,7 +1054,7 @@ impl Context {
         };
         check(fits, INVALID_OPERATION)?;
         if ty.is_sampler() {
-            check(values.iter().all(|v| (0.0..UNITS as f32).contains(v)), INVALID_VALUE)?;
+            check(values.iter().all(|v| (*v as usize) < UNITS), INVALID_VALUE)?;
         }
         let elements = values.chunks_exact(one).zip(first..ty.array.max(1));
         for (value, element) in elements {
@@ -1049,7 +1062,7 @@ impl Context {
                 let Some(at) = uniform.at[stage] else { continue };
                 if ty.is_sampler() {
                     if let Some(unit) = ready.units[stage].get_mut((at + element) as usize) {
-                        *unit = value[0] as u32;
+                        *unit = value[0];
                     }
                     continue;
                 }
@@ -1057,7 +1070,8 @@ impl Context {
                     let register = (at + element * cols) as usize + col;
                     let Some(to) = ready.values[stage].get_mut(register * 4..register * 4 + rows as usize) else { continue };
                     for (to, from) in to.iter_mut().zip(column) {
-                        *to = if ty.base == Base::Bool { f32::from(u8::from(*from != 0.0)) } else { *from };
+                        let is_set = if integers { *from != 0 } else { f32::from_bits(*from) != 0.0 };
+                        *to = if ty.base == Base::Bool { f32::from(u8::from(is_set)) } else { f32::from_bits(*from) };
                     }
                 }
             }
@@ -1314,7 +1328,7 @@ impl Ready {
         for col in 0..u32::from(ty.cols) {
             let register = (at + element * u32::from(ty.cols) + col) as usize;
             let values = self.values[stage].get(register * 4..register * 4 + usize::from(ty.rows))?;
-            out.extend(values.iter().map(|v| f64::from(*v)));
+            out.extend(values.iter().map(|v| if ty.base == Base::Int { f64::from(v.to_bits() as i32) } else { f64::from(*v) }));
         }
         Some(out)
     }

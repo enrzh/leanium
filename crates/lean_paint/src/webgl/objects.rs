@@ -271,6 +271,19 @@ pub struct Objects {
     pub programs: HashMap<u32, ProgramObject>,
 }
 
+impl Objects {
+    /// About what they take by themselves, each texture as if it had all of its images.
+    pub fn bytes(&self) -> usize {
+        const TEXTURE: usize = size_of::<Tex>() + 6 * 14 * size_of::<Option<Image>>();
+        self.buffers.len() * size_of::<BufferObject>()
+            + self.textures.len() * TEXTURE
+            + self.renders.len() * size_of::<Render>()
+            + self.frames.len() * size_of::<Frame>()
+            + self.shaders.len() * size_of::<ShaderObject>()
+            + self.programs.len() * size_of::<ProgramObject>()
+    }
+}
+
 /// The pictures behind a framebuffer.
 #[derive(Clone, Copy)]
 pub struct Surface<'a> {
