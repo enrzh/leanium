@@ -257,11 +257,8 @@ impl Canvases {
 
     /// Puts what a context has drawn on its canvas. False if the context is lost.
     pub fn webgl_show(&mut self, id: js::CanvasId) -> bool {
-        let (shown, works) = self.gl.show(id);
-        if let Some(shown) = shown {
-            self.store.replace(id.0, [0, 0, shown.width, shown.height], &shown.pixels, shown.premultiplied);
-            self.drawn = true;
-        }
+        let (shown, works) = self.gl.show(id, &mut self.store);
+        self.drawn |= shown;
         works
     }
 

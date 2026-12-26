@@ -62,6 +62,8 @@ const QUIET: Duration = Duration::from_millis(50);
 /// How long this process goes on after its page is over, at most. The browser does not wait
 /// longer either.
 const LAST_WORDS: Duration = Duration::from_millis(200);
+/// The argument that says pages have WebGL. The browser asks nobody but itself when one wants a context.
+const WEBGL: &str = "--webgl";
 const GLYPHS: usize = 1 << 20;
 const IMAGES: usize = 16 << 20;
 
@@ -136,6 +138,7 @@ fn read(mut from: Receiver, to: mpsc::Sender<Heard>, dialogs: Dialogs, requests:
                     break;
                 }
             }
+            Sent::Own(Down::Gl(news)) => far::hear_webgl(envelope.about, news, envelope.handles.into_iter().next()),
             Sent::Own(message) => {
                 let Some(message) = far::hear(envelope.about, message) else { continue };
                 if to.send(Heard::Browser(envelope.about, message)).is_err() {
@@ -383,13 +386,16 @@ fn connect(judge: &Judge, port: &Port, requests: Arc<Requests>) {
     });
     let line = port.clone();
     far::connect(move |about, message| send(&line, about, message).is_ok());
+    if std::env::args_os().any(|a| a == WEBGL) {
+        lean_shell::allow_webgl();
+    }
 }
 
 /// Without a profile; behind the fence it reaches nothing but `data:` URLs. What is on the web
 /// is asked of the browser, which also says the languages to servers: here they are what
-/// scripts find. They are the arguments of the program.
+/// scripts find. They are the arguments of the program, after [`WEBGL`] if that is there.
 fn client() -> Client {
-    let languages = std::env::args_os().skip(1).take(2).filter_map(|a| a.into_string().ok()).collect();
+    let languages = std::env::args_os().skip(1).filter(|a| a != WEBGL).take(2).filter_map(|a| a.into_string().ok()).collect();
     Client::new(ClientConfig { languages, ..ClientConfig::default() })
 }
 
@@ -608,7 +614,7 @@ fn show(open: Open, body: Supplied, port: &Port, (messages, bell): (&Messages, m
             }
             // About a frame that is gone.
             Some((_, Down::Far(_))) => {}
-            Some((_, Down::Socket(_) | Down::Decoder(_) | Down::Decoded(_) | Down::Speaker(_) | Down::Kept(_) | Down::Note(_) | Down::Cast(_) | Down::Serve(_) | Down::Work(_) | Down::Done | Down::Bye)) => {}
+            Some((_, Down::Socket(_) | Down::Decoder(_) | Down::Decoded(_) | Down::Speaker(_) | Down::Gl(_) | Down::Kept(_) | Down::Note(_) | Down::Cast(_) | Down::Serve(_) | Down::Work(_) | Down::Done | Down::Bye)) => {}
             None => {}
         }
         page.run(Instant::now());

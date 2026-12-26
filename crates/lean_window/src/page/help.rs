@@ -1,17 +1,18 @@
 //! What the browser does for a page in a process of its own that has no network,
 //! may start no other process and reaches no device, see `lean_shell::far`:
-//! WebSockets, decoders, loudspeakers, what documents keep, their channels and their
+//! WebSockets, decoders, loudspeakers, WebGL, what documents keep, their channels and their
 //! service workers. All of it is taken in by the thread that reads from the page process, and none of it makes that thread wait,
 //! except for the process itself, if that does not read answers about storage.
 //!
 //! So are the policies that a document sets with `<meta>`: a socket that it opens
 //! after that is judged by them, as are the requests that are made after it.
 
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use lean_ipc::still::{Down, Up};
 use lean_net::WsBudget;
-use lean_shell::far::{Attendant, Caster, Decoders, Heard, Keeper, Share, Speakers, Taken, MAX_SPEAKERS};
+use lean_shell::far::{Attendant, Caster, Decoders, Heard, Keeper, Painters, Share, Speakers, Taken, MAX_SPEAKERS};
 use lean_shell::security::Documents;
 use lean_shell::TabStorage;
 
@@ -89,18 +90,20 @@ pub(super) struct Help {
     attendant: Attendant,
     flows: Arc<Flows>,
     uploads: Arc<Uploads>,
+    painters: Painters,
 }
 
 impl Help {
     /// For the page with these documents. `flows` hears of its streams, and `uploads`
     /// gets the bodies of its requests. `tell` sends to its process and waits for
-    /// room; it returns `false` if that is gone.
-    pub fn new(documents: Arc<Documents>, common: Common, flows: Arc<Flows>, uploads: Arc<Uploads>, tell: impl Fn(u64, Down) -> bool + Clone + Send + Sync + 'static) -> Help {
+    /// room; it returns `false` if that is gone. So does `draw`, with an open file.
+    pub fn new(documents: Arc<Documents>, common: Common, flows: Arc<Flows>, uploads: Arc<Uploads>, tell: impl Fn(u64, Down) -> bool + Clone + Send + Sync + 'static, draw: impl Fn(u64, Down, Option<OwnedFd>) -> bool + Send + 'static) -> Help {
         let sockets = Sockets::new(documents.clone(), common.sockets, common.budget, tell.clone());
         let keeper = Keeper::new(documents.clone(), common.storage, tell.clone());
         let caster = Caster::new(documents.clone(), tell.clone());
         let attendant = Attendant::new(documents.clone(), tell.clone());
-        Help { documents, sockets, decoders: Decoders::new(tell.clone()), speakers: Speakers::new(common.speakers, tell), keeper, caster, attendant, flows, uploads }
+        let painters = Painters::new(documents.site_of_home(), move |about, news, file| draw(about, Down::Gl(news), file));
+        Help { painters, documents, sockets, decoders: Decoders::new(tell.clone()), speakers: Speakers::new(common.speakers, tell), keeper, caster, attendant, flows, uploads }
     }
 
     /// When the page was heard last.
@@ -117,6 +120,7 @@ impl Help {
             Up::Decoder(act) => self.decoders.act(about, act)?,
             Up::Decode(order) => self.decoders.order(about, order)?,
             Up::Speaker(act) => self.speakers.act(about, act)?,
+            Up::Gl(order) => self.painters.hear(about, order),
             Up::Keep(keep) => self.keeper.take(about, keep)?,
             Up::Query(query) => self.keeper.query(about, query)?,
             Up::Cast(cast) => self.caster.take(cast)?,

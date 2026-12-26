@@ -28,6 +28,8 @@ lean_js = { path = "../lean_js" }
 lean_mem = { path = "../lean_mem" }
 # The decoders of the system, in fenced processes.
 lean_decode = { path = "../lean_decode" }
+# WebGL, in another one.
+lean_gpu = { path = "../lean_gpu" }
 lean_sys = { path = "../lean_sys" }
 # Character encoding of style sheets (already in the tree through lean_dom).
 encoding_rs = "0.8.44"

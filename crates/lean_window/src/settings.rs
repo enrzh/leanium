@@ -177,7 +177,7 @@ impl Store {
              <p><input type=hidden name=page-processes value=off>\
              <label><input type=checkbox name=page-processes value=on{apart}> Each page in a process of its own, from the next start (experiment)</label></p>\
              <p><input type=hidden name=webgl value=off>\
-             <label><input type=checkbox name=webgl value=on{webgl}> WebGL (experimental), from the next start; not for pages in processes of their own</label></p>\
+             <label><input type=checkbox name=webgl value=on{webgl}> WebGL (experimental), from the next start</label></p>\
              <p><button>Save</button></p></form>{}{}</main>",
             field("Search engine", "search", s.search.as_deref(), "default; else https://host/?q=%s"),
             field("Start page", "start-page", s.start_page.as_deref(), "new tab"),

@@ -17,7 +17,7 @@
 `LEANIUM_BENCH_LEANIUM`, and start it with `--local-only`.
 
 `tools/make-app OUTDIR [--bin DIR]` makes `Leanium.app` (macOS, ad hoc signed, icon drawn by the script) from
-`leanium-window`, `leanium-watch`, `leanium-page` and `leanium-decode` of a release build. It installs and registers nothing.
+`leanium-window`, `leanium-watch`, `leanium-page`, `leanium-decode` and `leanium-gpu` of a release build. It installs and registers nothing.
 
 ## Before merging an engine branch
 

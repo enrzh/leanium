@@ -977,6 +977,16 @@ impl CanvasSurface {
     /// Like [`write`](Self::write), with colors that are premultiplied if `ready`.
     /// Those that are more than their alpha are cut down to it.
     pub fn replace(&mut self, area: [u32; 4], pixels: &[u8], ready: bool) {
+        let mut rows = pixels.chunks_exact((area[2] as usize).max(1) * 4);
+        self.fill(area, ready, |_, to| {
+            let from = rows.next().and_then(|row| row.get(..to.len()));
+            from.map(|from| to.copy_from_slice(from)).is_some()
+        });
+    }
+
+    /// The same with rows that `row` writes, the beginning of each as far as it is seen, from 0 on: so they are
+    /// copied once, wherever they are. It returns false when there are no more.
+    pub fn fill(&mut self, area: [u32; 4], ready: bool, mut row: impl FnMut(usize, &mut [u8]) -> bool) {
         let [x, y, w, h] = area.map(|v| v as usize);
         let (width, height) = self.size();
         let (width, height) = (width as usize, height as usize);
@@ -986,9 +996,11 @@ impl CanvasSurface {
         let seen = w.min(width - x);
         if let Some(live) = &mut self.live {
             let rows = live.data.chunks_exact_mut(width * 4).skip(y);
-            for (to, from) in rows.zip(pixels.chunks_exact(w * 4).take(h)) {
+            for (at, to) in rows.take(h).enumerate() {
                 let to = &mut to[x * 4..(x + seen) * 4];
-                to.copy_from_slice(&from[..seen * 4]);
+                if !row(at, to) {
+                    break;
+                }
                 if !ready {
                     premultiply(to);
                     continue;

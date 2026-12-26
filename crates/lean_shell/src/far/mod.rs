@@ -4,7 +4,7 @@
 //! process of the browser there is no [`line`], and everything is done on the
 //! spot.
 //!
-//! For the browser there is what answers: [`Decoders`], [`Speakers`] and, for cookies,
+//! For the browser there is what answers: [`Decoders`], [`Speakers`], [`Painters`] for WebGL and, for cookies,
 //! storage and databases, [`Keeper`], for channels [`Caster`], and for service workers
 //! [`Attendant`]; its sockets are in the window. A [`Share`] says how much a page may have of something.
 //!
@@ -29,6 +29,8 @@ use lean_ipc::act::Act;
 use lean_ipc::still::{Down, Up};
 
 pub use lean_decode::relay::Decoders;
+pub use lean_gpu::far::hear as hear_webgl;
+pub use lean_gpu::relay::Relay as Painters;
 pub use attendant::Attendant;
 pub use caster::Caster;
 pub use keeper::Keeper;
@@ -57,7 +59,9 @@ pub fn connect(send: impl Fn(u64, Up) -> bool + Send + Sync + 'static) {
     let same = send.clone();
     // One process has one browser.
     let _ = LINE.set(Line(Box::new(move |about, message| send(about, message))));
+    let gl = same.clone();
     lean_decode::far::connect(move |about, message| same(about, message));
+    lean_gpu::far::connect(move |about, order| gl(about, Up::Gl(order)));
     // Whether the page is heard is for the browser to say.
     crate::use_sound();
 }
@@ -76,6 +80,7 @@ pub(crate) fn line() -> Option<&'static Line> {
 /// The browser is gone. Script that waits for something it keeps goes on without.
 pub fn close() {
     keep::close();
+    lean_gpu::far::close();
     crate::frames::drop_homes();
 }
 
@@ -89,6 +94,7 @@ pub fn hear(about: u64, message: Down) -> Option<Down> {
         Down::Note(note) => keep::note(about, note),
         Down::Cast(heard) => casts::hear(about, heard),
         Down::Serve(piece) => guests::hear(about, piece),
+        Down::Gl(news) => lean_gpu::far::hear(about, news, None),
         // Of a frame that another process shows. In that one, it is for the caller.
         Down::Far(word) => {
             let number = u32::try_from(about).ok();

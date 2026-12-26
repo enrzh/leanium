@@ -189,7 +189,7 @@ fn main() -> ExitCode {
         }
     };
     if args.webgl {
-        lean_paint::webgl::allow();
+        lean_shell::allow_webgl();
     }
     let started = Instant::now();
     // It takes a moment, which nothing has to wait for this way.

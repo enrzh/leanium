@@ -316,7 +316,7 @@ impl JsHost for Blank {
     }
 
     fn draws_webgl(&mut self) -> bool {
-        self.legacy.is_some() && lean_paint::webgl::available()
+        self.legacy.is_some() && lean_gpu::available()
     }
 
     fn webgl_open(&mut self, id: CanvasId, width: u32, height: u32, attributes: GlAttributes) -> Option<[u32; 2]> {

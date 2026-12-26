@@ -30,6 +30,7 @@ reaches back. (`lean_mem` lists `lean_dom`, `lean_style`, `lean_layout` and
 | `lean_layout` | Box tree, block/inline/flex/grid/table/multicol layout, hit testing, incremental update, display list recording | `layout_document`, `LayoutResult::display_list`, `LayoutResult` update and hit-test methods | `lean_dom`, `lean_style`, `lean_paint`, `lean_sys` |
 | `lean_js` | V8 embedding: DOM and web-platform bindings, event loop, modules, workers, WebSocket, canvas commands, startup snapshots, code cache | `JsRuntime`, `JsConfig`, `JsHost` (what the runtime needs from its embedder) | `lean_dom`, `lean_sys`, `v8` |
 | `lean_decode` | AVIF, sound (files, AAC in packets) and H.264 by the decoders of the system, each in a fenced process (`leanium-decode`), with a share for each page (`seats.rs`); no fence, no medium | `decode_avif`, `audio::Decoder`, `aac::Decoder`, `video::Decoder`, `end_idle`, `memory` | `lean_ipc`, `lean_sys` |
+| `lean_gpu` | WebGL in one fenced process for all pages (`leanium-gpu`), and the way there from the browser and from page processes | `Context`, `relay::Relay`, `far`, `serve` | `lean_ipc`, `lean_paint`, `lean_sys` |
 | `lean_shell` | Page loading and the security model; the headless `leanium` binary; live page sessions | `PageLoader::load`, `capture`, `stats_json`, `security`, `session::PageSession`, `relieve` | all of the above except `lean_window` |
 | `lean_window` | The window: tabs, input, scrolling, tiles, raster threads, tab lifecycle; the `leanium-window`, `leanium-watch` and `leanium-page` binaries | `Browser`, `Options`, `TabState`, `script` | `lean_shell` and the crates under it |
 
@@ -131,7 +132,7 @@ The rules are the target; the notes say what the code does today.
 ### Processes
 
 By default all pages are in the process of the window, each on a thread of its
-own. Two kinds of helper process exist. Both have a socket to the browser as
+own. Three kinds of helper process exist. They have a socket to the browser as
 their only connection and put up a fence of the macOS sandbox before they take
 anything (`lean_sys::fence`). What they send is checked and bounded by `lean_ipc`.
 
@@ -179,6 +180,14 @@ anything (`lean_sys::fence`). What they send is checked and bounded by `lean_ipc
   nothing falls back to decoding in the process of the page. *Merged with
   wave37, not built yet*: in the last built state (0b04684b) these decoders run in
   the process that shows the page.
+- `leanium-gpu` (`lean_gpu`, only with WebGL): one for all pages, from the first context until some seconds after the last. It translates
+  shaders, keeps the state of all contexts and draws, each on a thread of its own. The device is opened before the fence, which
+  then leaves only the compiler service of the system (`lean_sys::confine_gpu`): no file, no network, no other process. Pages
+  of the browser's process and page processes, whose orders the browser passes on (`lean_gpu::relay`), go through one gate there (`own.rs`, `record.rs`):
+  it knows which objects a context has, and limits data and what is under way. Answers have to fit their questions (`office.rs`), else the process
+  ends, as it does when a context gives no sign of life for 12 seconds. Then all contexts are lost and the browser goes on.
+  Pictures come back in memory that both see (`lean_sys::Sheet`) and are copied once, into the canvas; an `IOSurface` would need
+  a Mach port, which the socket cannot carry. *Not built yet.*
 
 ### Tab lifecycle and pressure
 
@@ -291,15 +300,16 @@ MP4, `fmp4.rs` takes samples out of it, `mse.rs` keeps them within a limit, and
 `mse_play.rs` plays them. H.264 and AAC only. There is no WebM, no Opus, no VP8,
 VP9 or AV1 film, no HLS and no DRM.
 
-WebGL 1 is an experiment that is off (`--webgl`, or the box in the settings), and only for pages in
-the process of the browser on Apple silicon. `lean_sys/src/shader` makes text for Metal of shaders,
+WebGL 1 is an experiment that is off (`--webgl`, or the box in the settings), and only on
+Apple silicon. It runs in `leanium-gpu`, see above, never in the process of the browser or of a page. `lean_sys/src/shader` makes text for Metal of shaders,
 with limits on its size, its variables and its loops; only what it made reaches `lean_sys::metal`, which
 counts memory and work and compiles on threads of its own. `lean_paint/src/webgl` has the rules of GL.
-A site whose work hung or failed loses its contexts and gets no other until the browser ends.
+A site whose work hung or failed loses its contexts and gets no other until the browser ends. After three crashes or hangs
+within ten minutes nobody gets one.
 
 ## Not there yet
 
-WebGL by default and in page processes, service and shared workers, permission questions (full screen needs a
+WebGL by default, service and shared workers, permission questions (full screen needs a
 click, notifications are denied), page zoom, context menu, accessibility tree,
 spell check, password storage, DevTools, extensions, Linux and Windows builds (the
 repository records builds and tests on macOS only; `lean_sys` has Linux branches

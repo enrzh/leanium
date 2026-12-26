@@ -141,6 +141,8 @@ pub struct PageProgram {
     /// The languages that requests name, for `navigator.languages`. The browser makes the
     /// requests, so what a page process does with them changes no header.
     pub languages: Vec<String>,
+    /// Pages have WebGL. One that asks for it without gets nothing.
+    pub webgl: bool,
 }
 
 /// Called on another thread after it has posted events or tiles.

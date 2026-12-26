@@ -70,7 +70,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::atomic::AtomicUsize;
 use lean_ipc::want::{Want, MAX_PIECE, WINDOW};
@@ -235,7 +235,9 @@ pub(super) fn start_program(program: &PageProgram, instance: u32, wanted: impl F
         None => std::env::current_exe().map_err(told)?.with_file_name(PROGRAM),
     };
     let (said, errors) = std::io::pipe().map_err(told)?;
-    let (helper, socket) = Helper::start(&path, &program.languages, Some(errors.as_fd())).map_err(told)?;
+    let flag = program.webgl.then_some("--webgl");
+    let args: Vec<&str> = flag.into_iter().chain(program.languages.iter().map(String::as_str)).collect();
+    let (helper, socket) = Helper::start(&path, &args, Some(errors.as_fd())).map_err(told)?;
     // Else the pipe would not end with the process.
     drop(errors);
     let thread = std::thread::Builder::new().name("page errors".into()).stack_size(64 << 10);
@@ -297,7 +299,15 @@ impl Process {
         let (to, queue) = inlet::pipe(QUEUE, QUEUED);
         let theirs = mailbox.clone();
         let (tells, flows, uploads) = (port.clone(), Arc::new(Flows::default()), Arc::new(Uploads::default()));
-        let help = Help::new(documents.clone(), common.clone(), flows.clone(), uploads.clone(), move |about, message| send(&tells, about, message).is_ok());
+        let draws = port.clone();
+        let help = Help::new(
+            documents.clone(),
+            common.clone(),
+            flows.clone(),
+            uploads.clone(),
+            move |about, message| send(&tells, about, message).is_ok(),
+            move |about, message, file| send_with(&draws, about, message, file).is_ok(),
+        );
         let heard = help.heard();
         let thread = std::thread::Builder::new().name("page-ipc".into()).stack_size(512 << 10);
         // What it starts works for this page.
@@ -634,9 +644,15 @@ impl Process {
 }
 
 fn send(port: &Port, about: u64, message: Down) -> Result<(), String> {
+    send_with(port, about, message, None)
+}
+
+/// The same with an open file.
+fn send_with(port: &Port, about: u64, message: Down, file: Option<OwnedFd>) -> Result<(), String> {
     let message: FromBrowser<Down> = Sent::Own(message);
     loop {
-        match port.send(about, &message) {
+        let files = file.as_ref().map(OwnedFd::try_clone).transpose().map_err(told)?;
+        match port.send_with(about, &message, files.into_iter().collect()) {
             Err(SendError::Full) if port.flush(GREETING) => {}
             sent => return sent.map_err(told),
         }
@@ -879,7 +895,7 @@ impl Remote<'_> {
             Up::Picture(_) => return Err("a picture that nobody asked for".into()),
             // Answered where they arrive.
             Up::Ask(_) | Up::Want(_) | Up::Saved(_) | Up::Meta(..) => {}
-            Up::Socket(_) | Up::Decoder(_) | Up::Decode(_) | Up::Speaker(_) | Up::Keep(_) | Up::Query(_) | Up::Cast(_) | Up::Serve(_) | Up::Flow(_) | Up::Part(_) | Up::Work(_) => {}
+            Up::Socket(_) | Up::Decoder(_) | Up::Decode(_) | Up::Speaker(_) | Up::Gl(_) | Up::Keep(_) | Up::Query(_) | Up::Cast(_) | Up::Serve(_) | Up::Flow(_) | Up::Part(_) | Up::Work(_) => {}
             Up::Favor(favor) => {
                 if matches!(favor, Favor::Save { .. }) {
                     // The page has made these before, so the press is for one of them.

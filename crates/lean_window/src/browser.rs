@@ -178,8 +178,8 @@ pub struct Options {
     /// The program for them; without it `leanium-page` next to this one.
     pub page_program: Option<PathBuf>,
     /// Pages can draw with WebGL: an experiment that is off by default, as shaders of pages then reach the graphics
-    /// processor through this process. The settings can turn it on as well. For the whole program, until it
-    /// ends; page processes never have it.
+    /// processor, through a fenced process (`lean_gpu`). The settings can turn it on as well. For the whole program, until it
+    /// ends.
     pub webgl: bool,
     /// Come back after a crash.
     pub recovery: Option<Recovery>,
@@ -935,7 +935,7 @@ impl Browser {
         }
         options.webgl |= store.settings.webgl;
         if options.webgl {
-            lean_paint::webgl::allow();
+            lean_shell::allow_webgl();
         }
         let client = Client::new(ClientConfig {
             cache_budget_bytes: options.http_cache_bytes,
@@ -967,7 +967,7 @@ impl Browser {
             })
         });
         let raster = Raster::new(options.raster_threads, session.load.image_decoded_budget, waker.clone());
-        let page_program = PageProgram { path: options.page_program.clone(), languages: client.languages().to_vec() };
+        let page_program = PageProgram { path: options.page_program.clone(), languages: client.languages().to_vec(), webgl: options.webgl };
         let shared = Shared { client: Arc::new(client), threads: Threads::default(), raster, session, reduces_motion: AtomicBool::new(false), dark: AtomicBool::new(false), notifies: options.notifier.is_some(), page_processes: options.page_processes, page_program, pages: Arc::default(), store: Mutex::new(store) };
         if options.page_processes {
             crate::page::service_workers_apart(&shared.client, shared.page_program.clone());
