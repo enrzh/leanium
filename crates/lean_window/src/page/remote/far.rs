@@ -7,6 +7,7 @@
 //! |------------------------|-----------------------------------------------------|
 //! | page: input for a frame| the browser has just sent it that under this number, and the frame was there |
 //! | page: input for none  | the browser has just sent it that. Keys wait until it says so, see `keyboard` |
+//! | either: script gives a frame the keyboard | the document around it has that, and has not taken it out of another frame |
 //! | page: origins around   | that of the page and of far frames are known here; any other has to be of the site of the page |
 //! | frame: of a frame in it | as the page of its own, see `nest`                 |
 //! | either: a letter       | it is for the origin that the receiver has here, or for a site that its process may have |
@@ -813,6 +814,10 @@ impl Far {
                 Some(turn) => Word::Focus(turn, back),
                 None => return,
             },
+            Word::Take(turn) => match self.take(number, turn) {
+                Some(turn) => Word::Take(turn),
+                None => return,
+            },
             other => other,
         };
         let Some(frame) = self.frames.get_mut(&number) else { return };
@@ -824,7 +829,7 @@ impl Far {
             Word::Dark(on) => frame.dark = Some(*on),
             Word::Motion(on) => frame.motion = Some(*on),
             Word::Freeze => {}
-            Word::Focus(..) => {}
+            Word::Focus(..) | Word::Take(_) => {}
             Word::Blur => self.blur(number),
             // Nobody says these here.
             _ => return,

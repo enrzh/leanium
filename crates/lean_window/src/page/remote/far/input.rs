@@ -108,12 +108,7 @@ impl Far {
     pub(super) fn enter(&mut self, number: u32, turn: u64) -> Option<u64> {
         let (parent, open) = self.frames.get(&number).map(|f| (f.parent, f.open))?;
         if self.keyboard.is_at(turn, parent) {
-            if open {
-                self.keyboard.enter(Some(number));
-                self.keyboard.goes(Some(number));
-            } else {
-                self.settle(Some(number));
-            }
+            self.lead(number, open);
             return Some(turn);
         }
         // The keyboard is only for those who have it to pass on.
@@ -125,10 +120,38 @@ impl Far {
         Some(0)
     }
 
+    /// The input under way goes on in a frame.
+    fn lead(&mut self, number: u32, open: bool) {
+        if open {
+            self.keyboard.enter(Some(number));
+            self.keyboard.goes(Some(number));
+        } else {
+            self.settle(Some(number));
+        }
+    }
+
+    /// Script around a frame gives it the keyboard. As for [`enter`](Self::enter).
+    ///
+    /// A document may do that with the frames in it if the user has the keyboard there. It
+    /// may not hand on what was typed into another frame: it can take the keyboard out of
+    /// that, but then nobody else gets it before the user presses something.
+    pub(super) fn take(&mut self, number: u32, turn: u64) -> Option<u64> {
+        let (parent, open) = self.frames.get(&number).map(|f| (f.parent, f.open))?;
+        if self.keyboard.is_at(turn, parent) {
+            self.lead(number, open);
+            return Some(turn);
+        }
+        if turn != 0 || !self.keyboard.may_give(number, parent) {
+            return None;
+        }
+        self.keyboard.enter(Some(number));
+        Some(0)
+    }
+
     /// The document around a frame has taken the keyboard back.
     pub(super) fn blur(&mut self, number: u32) {
         if self.keyboard.focus().is_some_and(|f| self.is_within(f, number)) {
-            self.keyboard.enter(self.parent(number));
+            self.keyboard.take_out(number, self.parent(number));
         }
     }
 

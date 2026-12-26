@@ -253,6 +253,7 @@ fn words_about_far_frames() {
         Word::Shown(true),
         Word::Freeze,
         Word::Focus(7, true),
+        Word::Take(8),
         Word::Act(1 << 40, Act::Wheel { point: (1.0, 2.0), delta: (0.0, 3.0), mods: 0, notched: true }),
         Word::Wheel(8, (0.0, -3.0), true),
         Word::Kept(9, true),

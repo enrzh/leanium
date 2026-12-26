@@ -107,6 +107,8 @@ pub(crate) enum Order {
     /// The keyboard comes with Tab, and whether backwards; or it leaves.
     Focus(bool),
     Blur,
+    /// Script around the frame gives it the keyboard.
+    Take,
     Go(Box<Target>),
 }
 

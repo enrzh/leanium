@@ -155,7 +155,7 @@ impl FarPage {
     /// What the browser says of the frame.
     pub fn hear(&mut self, word: Word) {
         self.state = None;
-        if let Word::Focus(turn, _) = word {
+        if let Word::Focus(turn, _) | Word::Take(turn) = word {
             self.mail.order(Order::Turn(turn));
         }
         self.mail.order(match word {
@@ -168,6 +168,7 @@ impl FarPage {
             Word::Freeze => Order::Freeze,
             Word::Focus(_, back) => Order::Focus(back),
             Word::Blur => Order::Blur,
+            Word::Take(_) => Order::Take,
             Word::Choose(entry) => Order::Command(Command::Choose(entry.map(|e| e as usize))),
             // What becomes of its question, or that nothing fills the screen any more.
             Word::Screen(said) => match FullscreenAnswer::of(said) {

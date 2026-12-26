@@ -774,6 +774,7 @@ impl Page {
         match order {
             Order::Command(command) => {
                 self.focused |= matches!(command, Command::Mouse { kind: MouseKind::Down(_), .. } | Command::Key { down: true, .. });
+                self.session.hold_keyboard(self.focused);
                 if command.is_activation() {
                     self.touched = Some(now);
                 }
@@ -803,10 +804,17 @@ impl Page {
             Order::Turn(turn) => self.session.set_turn(turn),
             Order::Focus(back) => {
                 self.focused = true;
+                self.session.hold_keyboard(true);
                 self.session.enter(back);
+            }
+            Order::Take => {
+                self.focused = true;
+                self.session.hold_keyboard(true);
+                self.session.take_keyboard();
             }
             Order::Blur => {
                 self.focused = false;
+                self.session.hold_keyboard(false);
                 self.session.unfocus();
             }
             Order::Go(target) => self.lead(*target, state),

@@ -101,6 +101,13 @@ impl Bench {
         }
     }
 
+    /// So that what is on its way arrives.
+    fn steps(&mut self) {
+        for _ in 0..40 {
+            self.step();
+        }
+    }
+
     fn titled(&mut self, title: &str) {
         self.until(title, |t| t.b.title() == title);
     }
@@ -800,4 +807,46 @@ fn the_header_of_the_page_counts_for_far_frames() {
     t.colored((500, 300), 0x00_00ff);
     t.key("Escape");
     t.colored((500, 300), 0xff_ffff);
+}
+
+/// `one` and `two` are other sites, which say what they hear.
+const GIVEN: Pages = &[
+    ("/", "", "<title>-</title><input id=p style='width:200px;height:30px'><button id=b style='position:absolute;left:300px;top:0;width:50px;height:30px'></button>
+        <iframe id=one src='FAR/keys' width=300 height=100 style='position:absolute;left:0;top:50px'></iframe>
+        <iframe id=two src='THIRD/keys' width=300 height=100 style='position:absolute;left:0;top:150px'></iframe><script>
+        const heard = { one: '', two: '' };
+        onmessage = (e) => heard[e.source === one.contentWindow ? 'one' : 'two'] += e.data;
+        const all = () => `${p.value}|${heard.one}|${heard.two}`</script>"),
+    ("/keys", "", "<script>onkeydown = (e) => parent.postMessage(e.key, '*')</script>"),
+];
+
+#[test]
+fn script_gives_the_keyboard_to_a_far_frame() {
+    let mut t = Bench::open(GIVEN);
+    t.eval("one.focus(); 0");
+    t.steps();
+    t.key("a");
+    t.until("one", |t| t.eval("all()") == "|a|");
+    // Another one does not get what was typed into this.
+    t.eval("two.contentWindow.focus(); document.activeElement.id");
+    t.steps();
+    t.key("b");
+    t.steps();
+    assert_eq!(t.eval("all()"), "|a|");
+    // After a press in the page it does, also if the press is what script answers to.
+    t.eval("b.onmousedown = (e) => { e.preventDefault(); two.contentWindow.focus() }; 0");
+    t.click(320.0, 10.0);
+    t.key("c");
+    t.until("two", |t| t.eval("all()") == "|a|c");
+    // The page may have it back.
+    t.eval("p.focus(); 0");
+    t.steps();
+    t.key("d");
+    t.until("the page", |t| t.eval("all()") == "d|a|c");
+    // Tab from a field to the next one keeps nobody waiting.
+    t.click(20.0, 10.0);
+    t.key("Tab");
+    t.key("Tab");
+    t.key("e");
+    t.until("one", |t| t.eval("all()") == "d|ae|c");
 }

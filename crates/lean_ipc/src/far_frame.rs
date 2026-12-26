@@ -35,7 +35,7 @@
 //! The browser numbers what the user does ([`Down::Act`](crate::still::Down::Act), and
 //! `Act` here). A process that has a press or the Tab key says under the same number
 //! what became of it, once: that it was for a frame in another process (`Act`, or
-//! `Focus` with Tab), that the keyboard leaves the frame (`Out`), or none of these
+//! `Focus` with Tab, or `Take` by script), that the keyboard leaves the frame (`Out`), or none of these
 //! (`Kept`). Until then nobody is given the keys that come next. The number is 0 for
 //! what is about no such input.
 
@@ -236,6 +236,9 @@ pub enum Word {
     Freeze,
     /// The keyboard comes with the Tab key of this number, and whether backwards.
     Focus(u64, bool),
+    /// Script around the frame gives it the keyboard, maybe as what came of the press or key
+    /// of this number.
+    Take(u64),
     /// The keyboard leaves.
     Blur,
     /// Input, and its number. From the page around: what the browser has sent it under
@@ -570,6 +573,10 @@ impl Word {
                 to.u8(26);
                 screen.write(to);
             }
+            Word::Take(turn) => {
+                to.u8(27);
+                to.u64(*turn);
+            }
             // Of the other lane.
             Word::Picture(width, height) => {
                 to.u8(0);
@@ -633,6 +640,7 @@ impl Word {
                 Word::Wheel(turn, (from.f32()?, from.f32()?), notched)
             }
             26 => Word::Screen(Screen::read(from)?),
+            27 => Word::Take(from.u64()?),
             _ => return Err(Fault::Value("word")),
         })
     }

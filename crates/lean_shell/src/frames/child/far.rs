@@ -183,6 +183,7 @@ impl Birth {
                     Order::Turn(number) => turn = number,
                     Order::Focus(back) => line.say(Word::Focus(std::mem::take(&mut turn), back)),
                     Order::Blur => line.say(Word::Blur),
+                    Order::Take => line.say(Word::Take(std::mem::take(&mut turn))),
                     Order::Command(Command::Fullscreen(answer)) => line.say(Word::Screen(answer.into())),
                     Order::Command(command) => {
                         let turn = std::mem::take(&mut turn);
