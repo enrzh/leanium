@@ -246,13 +246,16 @@ pub fn watch_app(wake: Box<dyn Fn() + Send + Sync>) -> bool {
 /// An item of a menu: title, key, with Shift.
 type Item = (&'static str, char, bool);
 
-const MENUS: [(&str, &[Item]); 4] = [
+const MENUS: [(&str, &[Item]); 5] = [
     (
         "File",
         &[
             ("New Tab", 't', false),
+            ("Open File\u{2026}", 'o', false),
             ("Open Location\u{2026}", 'l', false),
             ("Close Tab", 'w', false),
+            ("Save Page\u{2026}", 's', false),
+            ("Print\u{2026}", 'p', false),
         ],
     ),
     (
@@ -264,6 +267,7 @@ const MENUS: [(&str, &[Item]); 4] = [
             ("Select All", 'a', false),
             ("Find\u{2026}", 'f', false),
             ("Find Next", 'g', false),
+            ("Find Previous", 'g', true),
         ],
     ),
     (
@@ -271,9 +275,28 @@ const MENUS: [(&str, &[Item]); 4] = [
         &[
             ("Reload Page", 'r', false),
             ("Reload From Origin", 'r', true),
+            ("Actual Size", '0', false),
+            ("Zoom In", '+', false),
+            ("Zoom Out", '-', false),
+            ("Downloads", 'j', true),
         ],
     ),
-    ("History", &[("Back", '[', false), ("Forward", ']', false)]),
+    (
+        "History",
+        &[
+            ("Back", '[', false),
+            ("Forward", ']', false),
+            ("Reopen Closed Tab", 't', true),
+            ("Show All History", 'y', false),
+        ],
+    ),
+    (
+        "Bookmarks",
+        &[
+            ("Bookmark This Page", 'd', false),
+            ("Show All Bookmarks", 'b', true),
+        ],
+    ),
 ];
 
 fn menu(title: &str) -> Retained<AnyObject> {
@@ -333,8 +356,42 @@ fn take_over_quit(bar: &AnyObject, delegate: &AnyObject) {
     }
 }
 
-/// Adds File, Edit, View, History and Window to the menu bar, which has the
-/// menu of the application with Quit already. Call it once, on the main thread,
+/// An item that comes back as [`AppEvent::Shortcut`].
+fn shortcut_item(&(name, key, shift): &Item, delegate: &AnyObject) -> Retained<AnyObject> {
+    let item = menu_item(name, Some(sel!(leaniumMenuItem:)), key.encode_utf8(&mut [0; 4]));
+    let mask = if shift { COMMAND_MASK | SHIFT_MASK } else { COMMAND_MASK };
+    let tag = key as isize + if shift { SHIFTED } else { 0 };
+    // SAFETY: setters of a menu item; the delegate, which the target does not
+    // own, lives as long as the application.
+    unsafe {
+        let _: () = msg_send![&*item, setKeyEquivalentModifierMask: mask];
+        let _: () = msg_send![&*item, setTag: tag];
+        let _: () = msg_send![&*item, setTarget: delegate];
+    }
+    item
+}
+
+/// Settings stand in the menu of the application, below About.
+fn add_settings(bar: &AnyObject, delegate: &AnyObject) {
+    let item = shortcut_item(&("Settings\u{2026}", ',', false), delegate);
+    // SAFETY: getters of live menu objects on the main thread; the index is that
+    // of an item, or the count.
+    unsafe {
+        let menus: isize = msg_send![bar, numberOfItems];
+        if menus < 1 {
+            return;
+        }
+        let holder: Option<Retained<AnyObject>> = msg_send![bar, itemAtIndex: 0isize];
+        let Some(holder) = holder else { return };
+        let list: Option<Retained<AnyObject>> = msg_send![&*holder, submenu];
+        let Some(list) = list else { return };
+        let count: isize = msg_send![&*list, numberOfItems];
+        let _: () = msg_send![&*list, insertItem: &*item, atIndex: count.min(1)];
+    }
+}
+
+/// Adds File, Edit, View, History, Bookmarks and Window to the menu bar, which has the
+/// menu of the application with Quit already and gets Settings there. Call it once, on the main thread,
 /// after [`watch_app`] and after the application has finished launching.
 pub fn add_menus() {
     if MainThreadMarker::new().is_none() {
@@ -348,25 +405,13 @@ pub fn add_menus() {
         return;
     };
     take_over_quit(&bar, &delegate);
+    add_settings(&bar, &delegate);
     for (title, items) in MENUS {
         let list = menu(title);
-        for &(name, key, shift) in items {
-            let action = Some(sel!(leaniumMenuItem:));
-            let item = menu_item(name, action, key.encode_utf8(&mut [0; 4]));
-            let mask = if shift {
-                COMMAND_MASK | SHIFT_MASK
-            } else {
-                COMMAND_MASK
-            };
-            let tag = key as isize + if shift { SHIFTED } else { 0 };
-            // SAFETY: setters of a menu item; the delegate, which the target
-            // does not own, lives as long as the application.
-            unsafe {
-                let _: () = msg_send![&*item, setKeyEquivalentModifierMask: mask];
-                let _: () = msg_send![&*item, setTag: tag];
-                let _: () = msg_send![&*item, setTarget: &*delegate];
-                let _: () = msg_send![&*list, addItem: &*item];
-            }
+        for item in items {
+            let item = shortcut_item(item, &delegate);
+            // SAFETY: a new item goes into a live menu, on the main thread.
+            let _: () = unsafe { msg_send![&*list, addItem: &*item] };
         }
         add_menu(&bar, &list, title);
     }
