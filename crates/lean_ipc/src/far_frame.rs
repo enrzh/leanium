@@ -149,6 +149,8 @@ pub struct Opened {
     pub me: u32,
     /// How many documents are around it.
     pub depth: u8,
+    /// All of those came over a safe connection, so it may have service workers if it did.
+    pub safe: bool,
     /// All documents of the page. The browser sends none here: they are those that it has
     /// told of [`EVERY_FRAME`] last.
     pub around: Vec<Near>,
@@ -357,6 +359,7 @@ impl Opened {
         to.text(if self.referrer.len() <= MAX_URL { &self.referrer } else { "" });
         to.u32(self.me);
         to.u8(self.depth);
+        to.bool(self.safe);
         write_near(to, &self.around);
         self.window.write(to);
         to.bool(self.dark);
@@ -376,6 +379,7 @@ impl Opened {
             referrer: text(from, MAX_URL)?,
             me: from.u32()?,
             depth: from.u8()?,
+            safe: from.bool()?,
             around: read_near(from)?,
             window: Window::read(from)?,
             dark: from.bool()?,

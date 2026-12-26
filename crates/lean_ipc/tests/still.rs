@@ -354,6 +354,7 @@ fn words_about_far_frames() {
         referrer: "http://a.test/".into(),
         me: 2,
         depth: 1,
+        safe: true,
         around: around.clone(),
         window,
         dark: true,

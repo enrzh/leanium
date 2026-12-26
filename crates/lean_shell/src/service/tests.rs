@@ -216,3 +216,17 @@ fn bodies_that_no_cache_has_go_after_a_restart() {
     assert!(has("new"));
     running.end();
 }
+
+/// In the process of a far frame the documents further out are not known.
+#[test]
+fn a_far_frame_in_an_unsafe_page_has_no_workers() {
+    let has = |around: Option<&str>, safe: bool| {
+        let embedding = Embedding::far(around, 3, &[], &Default::default()).in_safe_page(safe);
+        let frame = embedding.document(&url("https://a.test/"), &[], None);
+        let inner = Embedding::new(&frame, None).document(&url("https://a.test/inner"), &[], None);
+        assert_eq!(may_have(&frame), may_have(&inner));
+        may_have(&frame)
+    };
+    assert!(has(Some("https://b.test"), true) && has(None, true));
+    assert!(!has(Some("https://b.test"), false) && !has(None, false) && !has(Some("http://b.test"), true));
+}

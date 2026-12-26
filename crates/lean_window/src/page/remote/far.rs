@@ -688,6 +688,7 @@ impl Far {
             referrer,
             me,
             depth: u8::try_from(frame.depth).unwrap_or(u8::MAX),
+            safe: frame.around.is_safe(),
             around: Vec::new(),
             window,
             dark: frame.dark.unwrap_or(self.dark),

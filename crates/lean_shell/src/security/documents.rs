@@ -28,6 +28,7 @@ use lean_ipc::want::{Got, Meta, Want, MAX_HEAD, MAX_HEADER, MAX_HEADERS};
 use lean_net::CancelHandle;
 use lean_style::Url;
 
+use super::origin::is_trustworthy;
 use super::csp::Policy;
 use super::fetch::StreamPart;
 use super::frame::Embedding;
@@ -67,6 +68,12 @@ impl Embedder {
     /// How many documents are around the frame.
     pub fn depth(&self) -> usize {
         1 + self.judge.security.framing.as_ref().map_or(0, |f| f.hosts().count())
+    }
+
+    /// Whether all documents around the frame came over a safe connection.
+    pub fn is_safe(&self) -> bool {
+        let security = &self.judge.security;
+        is_trustworthy(&security.url) && security.framing.as_ref().is_none_or(|f| f.is_safe())
     }
 
     /// Whom the frame lets fill the screen: nobody if the document around it may not.

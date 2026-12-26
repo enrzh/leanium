@@ -250,7 +250,7 @@ fn fresh_id() -> u32 {
 fn is_eligible(url: &Url, framing: Option<&Framing>) -> bool {
     matches!(url.scheme(), "http" | "https")
         && is_trustworthy(url)
-        && framing.is_none_or(|f| f.hosts().all(is_trustworthy))
+        && framing.is_none_or(Framing::is_safe)
 }
 
 impl Part {
@@ -441,8 +441,8 @@ impl Drop for Guest {
     }
 }
 
-/// Whether script of a document finds service workers. In the process of a page less is
-/// known of what is around it, and the browser has the last word.
+/// Whether script of a document finds service workers. In the process of a page this goes
+/// by what the browser has said of what is around it, and the browser has the last word.
 pub(crate) fn may_have(page: &PageSecurity) -> bool {
     let (url, framing) = (page.url(), page.framing());
     page.origin().is_origin_of(url) && !page.origin().is_opaque() && is_eligible(url, framing.as_deref())

@@ -40,6 +40,9 @@ pub(crate) struct Framing {
     top: String,
     /// One of them is secure.
     secure: bool,
+    /// There is one that is not trustworthy and not known here: in the process of a far
+    /// frame, the browser says so.
+    unsafe_beyond: bool,
     space: AddressSpace,
     /// What the frame, and those around it, take away.
     sandbox: Vec<Policy>,
@@ -67,6 +70,12 @@ impl Embedding {
         self.by.url.clone()
     }
 
+    /// Whether what is around the document that is known here is safe, too.
+    pub(crate) fn in_safe_page(mut self, safe: bool) -> Embedding {
+        Arc::make_mut(&mut self.framing).unsafe_beyond = !safe;
+        self
+    }
+
     /// `document.referrer` of a frame with `srcdoc`.
     pub fn referrer(&self) -> String {
         self.by.referrer_policy().referer(&self.by.url, &self.by.url).unwrap_or_default()
@@ -87,6 +96,7 @@ impl Embedding {
                 foreign: false,
                 top: by.origin.site(),
                 secure: false,
+                unsafe_beyond: false,
                 space: by.space,
                 sandbox: Vec::new(),
             },
@@ -327,6 +337,11 @@ impl Framing {
     /// The URLs around, the innermost first.
     pub(crate) fn hosts(&self) -> impl Iterator<Item = &Url> {
         self.around.iter().map(|a| &a.url)
+    }
+
+    /// Whether all that is around is trustworthy.
+    pub(crate) fn is_safe(&self) -> bool {
+        !self.unsafe_beyond && self.hosts().all(is_trustworthy)
     }
 
     /// The one for a document of this origin, if it is a third party.

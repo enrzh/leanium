@@ -117,7 +117,7 @@ impl FarPage {
         let find = |id: u32| opened.around.iter().find(|n| n.id == id);
         let around = find(me).and_then(|n| n.around).and_then(find).or_else(|| find(TOP));
         let origin = around.and_then(|n| n.origin.clone().flatten());
-        let embedding = Embedding::far(origin.as_deref(), room, &opened.sandbox, &opened.fullscreen);
+        let embedding = Embedding::far(origin.as_deref(), room, &opened.sandbox, &opened.fullscreen).in_safe_page(opened.safe);
         let size = viewport(opened.window);
         options.load.viewport = size;
         options.load.load_images = opened.images;
