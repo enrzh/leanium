@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 use lean_dom::NodeId;
 use lean_js::BlobData;
 use lean_ipc::far_frame;
+use lean_ipc::turn::Turn;
 use lean_layout::HitResult;
-use lean_paint::Rect;
+use lean_paint::{Affine, Point, Rect};
 use lean_style::Url;
 
 use super::input::content_box;
@@ -158,39 +159,49 @@ impl PageSession<'_> {
             let (rect, fixed) = self.rect_of(node)?;
             let v = self.view.borrow();
             let area = content_box(rect, v.styles.as_ref()?.get(node)?);
-            Some((self.led_aside(node, area), fixed && !filled))
+            drop(v);
+            let (area, turn) = self.led_aside(node, area);
+            Some((area, turn, fixed && !filled))
         })
     }
 
     /// The same in the viewport, for a document that is in a frame itself.
     pub(crate) fn far_places(&self) -> Vec<far_frame::Place> {
-        self.far_at(|node| Some((self.led_aside(node, self.frame_area(node)?), false)))
+        self.far_at(|node| {
+            let (area, turn) = self.led_aside(node, self.frame_area(node)?);
+            Some((area, turn, false))
+        })
     }
 
-    /// The area of a frame where the transforms of it and of all that is around it put it, if
-    /// these only move it (dialogs in the middle, slides). The browser cannot turn or scale
-    /// the picture of another process, so with others it stays where it is without them.
-    fn led_aside(&self, node: NodeId, area: Rect) -> Rect {
+    /// Where the transforms of a frame and of all that is around it put its area: the top left
+    /// corner with its own size, and how it is scaled and turned around that. The shift
+    /// between the layout and what is seen is taken to be outside of all of them.
+    fn led_aside(&self, node: NodeId, area: Rect) -> (Rect, Option<Turn>) {
         let v = self.view.borrow();
-        let Some(layout) = &v.layout else { return area };
+        let (Some(layout), Some(style)) = (&v.layout, v.styles.as_ref().and_then(|s| s.get(node))) else { return (area, None) };
         let index = &mut *v.index.borrow_mut();
-        let Some(rect) = layout.node_rect_with(node, index) else { return area };
-        let (dx, dy) = aside(rect, layout.transformed(node, rect, index));
-        Rect::new(area.x + dx, area.y + dy, area.width, area.height)
+        let Some(rect) = layout.node_rect_with(node, index) else { return (area, None) };
+        match layout.transform_of(node, index) {
+            Some(all) => aside(area, content_box(rect, style), &all),
+            None => (area, None),
+        }
     }
 
-    /// `area` is what the frame of an element fills, and whether that is fixed.
-    fn far_at(&self, area: impl Fn(NodeId) -> Option<(Rect, bool)>) -> Vec<far_frame::Place> {
+    /// `area` is what the frame of an element fills, how that is turned, and whether it is
+    /// fixed.
+    fn far_at(&self, area: impl Fn(NodeId) -> Option<(Rect, Option<Turn>, bool)>) -> Vec<far_frame::Place> {
         let (far, near) = {
             let services = self.services.borrow();
             (services.frames.far(), services.frames.far_within())
         };
-        let seen = |node: NodeId| area(node).filter(|(r, _)| r.width >= 1.0 && r.height >= 1.0).map(|(r, fixed)| ([r.x, r.y, r.width, r.height], fixed));
-        let place = |(node, number)| seen(node).map(|(area, fixed)| far_frame::Place { fixed, ..far_frame::Place::new(number, area) });
-        let mut all: Vec<_> = far.into_iter().filter_map(place).collect();
+        let seen = |node: NodeId, number: u32| {
+            let (r, turn, fixed) = area(node).filter(|(r, ..)| r.width >= 1.0 && r.height >= 1.0)?;
+            Some(far_frame::Place { fixed, ..far_frame::Place::turned(number, [r.x, r.y, r.width, r.height], turn) })
+        };
+        let mut all: Vec<_> = far.into_iter().filter_map(|(node, number)| seen(node, number)).collect();
         for (node, inner) in near {
-            if let Some((outer, fixed)) = seen(node) {
-                all.extend(inner.into_iter().map(|place| far_frame::Place { fixed, ..place.within(outer) }));
+            if let Some(outer) = seen(node, 0) {
+                all.extend(inner.into_iter().map(|place| far_frame::Place { fixed: outer.fixed, ..place.within(&outer) }));
             }
         }
         all.truncate(far_frame::MAX_FRAMES);
@@ -598,11 +609,14 @@ impl PageSession<'_> {
     }
 }
 
-/// How far `to` is from `from`, if it is the same box somewhere else.
-fn aside(from: Rect, to: Rect) -> (f32, f32) {
-    let by = (to.x - from.x, to.y - from.y);
-    let is_moved = (to.width - from.width).abs() < 0.05 && (to.height - from.height).abs() < 0.05;
-    if is_moved && by.0.is_finite() && by.1.is_finite() { by } else { (0.0, 0.0) }
+/// Where `all` puts `area`, which the layout has at `own`.
+fn aside(area: Rect, own: Rect, all: &Affine) -> (Rect, Option<Turn>) {
+    let to = all.apply(Point::new(own.x, own.y));
+    let (x, y) = (area.x + to.x - own.x, area.y + to.y - own.y);
+    if ![x, y, all.a, all.b, all.c, all.d].iter().all(|v| v.is_finite()) {
+        return (area, None);
+    }
+    (Rect::new(x, y, area.width, area.height), Turn::new([all.a, all.b, all.c, all.d]))
 }
 
 #[cfg(test)]
@@ -610,10 +624,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_box_of_the_same_size_is_led_aside() {
-        let from = Rect::new(10.0, 20.0, 300.0, 200.0);
-        assert_eq!(aside(from, Rect::new(-140.0, 25.0, 300.0, 200.0)), (-150.0, 5.0));
-        assert_eq!(aside(from, Rect::new(0.0, 0.0, 150.0, 100.0)), (0.0, 0.0));
-        assert_eq!(aside(from, Rect::new(f32::NAN, 0.0, 300.0, 200.0)), (0.0, 0.0));
+    fn a_frame_is_where_its_transforms_put_it() {
+        // Scrolled by 5.
+        let (own, area) = (Rect::new(10.0, 20.0, 300.0, 200.0), Rect::new(10.0, 15.0, 300.0, 200.0));
+        assert_eq!(aside(area, own, &Affine::translate(-150.0, 5.0)), (Rect::new(-140.0, 20.0, 300.0, 200.0), None));
+        let half = aside(area, own, &Affine::scale(0.5, 0.5));
+        assert_eq!(half, (Rect::new(5.0, 5.0, 300.0, 200.0), Turn::new([0.5, 0.0, 0.0, 0.5])));
+        assert_eq!(aside(area, own, &Affine::scale(f32::NAN, 1.0)), (area, None));
     }
 }

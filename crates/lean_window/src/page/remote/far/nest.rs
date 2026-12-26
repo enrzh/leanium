@@ -18,42 +18,75 @@
 use std::ops::Range;
 
 use lean_ipc::far_frame::{block, overlap, Letter, EVERY_FRAME, MAX_SPOTS};
+use lean_ipc::turn::{around, back, led, Turn};
 
 use super::*;
 
 /// Most bytes of the names of all documents that one process tells of a frame, or of
 /// the page. All of them go to every other process.
 const MAX_NAMES: usize = 32 << 10;
+/// Most pixels of the picture of a frame that is more than one for one: the pictures of all
+/// frames of a page fit in what they may have.
+const MAX_DETAILED: f32 = 2_000_000.0;
 
 /// Of the numbers of documents, those of the page and its own frames.
 fn of_page() -> Range<u32> {
     1..block(0).map_or(1, |b| b.start)
 }
 
-/// Where a frame is on the page, and the part of that which is seen.
+/// How many pixels the pictures of a frame have for one of the screen, along each side. Only
+/// a few steps, as each is a new picture, which a frame that grows bit by bit would need all
+/// the time.
+fn detail(turn: Option<Turn>, size: Window) -> f32 {
+    let Some(turn) = turn else { return 1.0 };
+    let fits = |times: &f32| size.width * size.height * (size.scale * times).powi(2) <= MAX_DETAILED;
+    let wanted = [0.25, 0.5, 1.0, 2.0, 4.0].into_iter().find(|times| turn.grows() <= times * 1.05).unwrap_or(4.0);
+    let mut times = wanted;
+    while times > 1.0 && !fits(&times) {
+        times /= 2.0;
+    }
+    times
+}
+
+/// Where a frame is on the page, with its own size, how it is scaled and turned around its
+/// top left corner, and the box around the part of it which is seen.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Whole {
     pub area: [f32; 4],
+    pub turn: Option<Turn>,
     pub clip: [f32; 4],
 }
 
 impl Whole {
     /// Something in the page itself.
-    fn of(place: Place) -> Whole {
-        Whole { area: place.area, clip: overlap(place.area, place.clip) }
+    pub fn of(place: Place) -> Whole {
+        Whole { area: place.area, turn: place.turn, clip: overlap(around(place.turn, place.area), place.clip) }
     }
 
     /// Something in the frame.
-    fn inner(&self, place: Place) -> Whole {
-        let Place { area, clip, .. } = place.within(self.area);
-        Whole { area, clip: overlap(overlap(area, clip), self.clip) }
+    pub fn inner(&self, place: Place) -> Whole {
+        let outer = Place { frame: 0, area: self.area, turn: self.turn, clip: self.clip, fixed: false };
+        Whole::of(place.within(&outer))
+    }
+
+    /// The box on the page around something in the frame.
+    pub fn part(&self, [x, y, width, height]: [f32; 4]) -> [f32; 4] {
+        let (x, y) = led(self.turn, (x, y));
+        around(self.turn, [self.area[0] + x, self.area[1] + y, width, height])
     }
 
     /// Where a point of the page is in the frame, and whether it is seen there.
     pub fn place(&self, (x, y): (f32, f32)) -> ((f32, f32), bool) {
         let [left, top, width, height] = self.clip;
         let inside = x >= left && y >= top && x < left + width && y < top + height;
-        ((x - self.area[0], y - self.area[1]), inside)
+        let (x, y) = (x - self.area[0], y - self.area[1]);
+        if self.turn.is_none() {
+            return ((x, y), inside);
+        }
+        // The box around it is not all of it.
+        let Some([a, b, c, d]) = back(self.turn) else { return ((0.0, 0.0), false) };
+        let (x, y) = (a * x + c * y, b * x + d * y);
+        ((x, y), inside && x >= 0.0 && y >= 0.0 && x < self.area[2] && y < self.area[3])
     }
 
     /// Where a control of the frame is on the page, as far as the frame is seen there: of
@@ -64,12 +97,12 @@ impl Whole {
         if !(width > 0.0 && height > 0.0) {
             return None;
         }
+        let control = self.part(control);
         let along = |i: usize| {
             let (least, most) = (self.clip[i], self.clip[i] + self.clip[i + 2]);
             // Whatever the process says, the edges are numbers and in order.
             let held = |at: f32| at.max(least).min(most);
-            let start = self.area[i] + control[i];
-            let (from, to) = (held(start), held(start + control[i + 2]));
+            let (from, to) = (held(control[i]), held(control[i] + control[i + 2]));
             (from, (to - from).max(0.0))
         };
         let ((left, width), (top, height)) = (along(0), along(1));
@@ -190,8 +223,9 @@ impl Far {
     /// The page, or the frame `parent`, says where the far frames in it are.
     pub(super) fn places(&mut self, parent: Option<u32>, places: Vec<Place>) {
         let holder = parent.and_then(|p| self.frames.get(&p)).and_then(|f| f.site);
-        for frame in self.frames.values_mut().filter(|f| f.holder == holder && f.parent == parent) {
-            frame.place = None;
+        let mut before = BTreeMap::new();
+        for (number, frame) in self.frames.iter_mut().filter(|(_, f)| f.holder == holder && f.parent == parent) {
+            before.insert(*number, frame.place.take());
         }
         for place in places {
             let number = place.frame;
@@ -199,13 +233,29 @@ impl Far {
             if let Some(frame) = self.frames.get_mut(&number).filter(own) {
                 frame.place = Some(place);
                 // The layout may have been shown before this was heard.
-                self.changed.insert(number);
+                if before.insert(number, None) != Some(Some(place)) {
+                    self.changed.insert(number);
+                }
             }
         }
         self.marked = true;
         // They move with it.
         let inner: Vec<u32> = self.frames.iter().filter(|(_, f)| f.depth > 1).map(|(n, _)| *n).collect();
         self.changed.extend(inner);
+        self.look_closer();
+    }
+
+    /// Has frames that are scaled on the page make pictures for that.
+    pub(super) fn look_closer(&mut self) {
+        let numbers: Vec<u32> = self.frames.keys().copied().collect();
+        for number in numbers {
+            let turn = self.whole_at(number, (0.0, 0.0)).and_then(|w| w.turn);
+            let Some(frame) = self.frames.get_mut(&number) else { continue };
+            let detail = frame.size.map_or(1.0, |size| detail(turn, size));
+            if std::mem::replace(&mut frame.detail, detail) != detail {
+                self.say_to(number, Word::Detail(detail));
+            }
+        }
     }
 
     /// Ends what the process of a frame shows for it, with all that is in that.
@@ -225,7 +275,9 @@ impl Far {
             self.frames.remove(&inner);
         }
         if let Some(frame) = self.frames.get_mut(&number) {
-            frame.open = false;
+            // Its server need not go on.
+            (frame.open, frame.stream) = (false, None);
+            frame.printing = print::Printing::default();
             frame.inner.clear();
             frame.marks = Overlay::default();
             frame.recent.clear();
@@ -353,7 +405,8 @@ impl Far {
         let letter = Letter { from: writer, origin, ..letter };
         let any = letter.target == "*";
         if let Some(to) = self.frames.values().find(|f| f.me == Some(letter.to)) {
-            if any || letter.target == to.origin {
+            // An origin like no other is "" here, and nobody can name it.
+            if any || (!to.origin.is_empty() && letter.target == to.origin) {
                 self.say(to, Word::Letter(Box::new(letter)));
             }
         } else if let Some(to) = self.frames.values().find(|f| f.inner.iter().any(|n| n.id == letter.to)) {
@@ -408,7 +461,7 @@ mod tests {
 
     #[test]
     fn a_list_opens_at_its_frame() {
-        let seen = Whole { area: [100.0, 50.0, 200.0, 100.0], clip: [100.0, 50.0, 200.0, 80.0] };
+        let seen = Whole { area: [100.0, 50.0, 200.0, 100.0], turn: None, clip: [100.0, 50.0, 200.0, 80.0] };
         assert_eq!(seen.keep([10.0, 20.0, 60.0, 20.0]), Some([110.0, 70.0, 60.0, 20.0]));
         // Partly beyond the edge: the list opens right there.
         assert_eq!(seen.keep([10.0, 70.0, 60.0, 20.0]), Some([110.0, 120.0, 60.0, 10.0]));
@@ -424,9 +477,9 @@ mod tests {
 
     #[test]
     fn a_frame_is_seen_where_all_around_it_are() {
-        let outer = Whole { area: [100.0, 50.0, 200.0, 100.0], clip: [100.0, 50.0, 200.0, 100.0] };
+        let outer = Whole { area: [100.0, 50.0, 200.0, 100.0], turn: None, clip: [100.0, 50.0, 200.0, 100.0] };
         let inner = outer.inner(Place::new(1, [150.0, -20.0, 100.0, 60.0]));
-        assert_eq!(inner, Whole { area: [250.0, 30.0, 100.0, 60.0], clip: [250.0, 50.0, 50.0, 40.0] });
+        assert_eq!(inner, Whole { area: [250.0, 30.0, 100.0, 60.0], turn: None, clip: [250.0, 50.0, 50.0, 40.0] });
         assert_eq!(inner.place((260.0, 60.0)), ((10.0, 30.0), true));
         assert_eq!((inner.place((260.0, 40.0)).1, inner.place((310.0, 60.0)).1), (false, false));
         let hidden = outer.inner(Place::new(1, [0.0, 500.0, 10.0, 10.0]));
@@ -436,5 +489,33 @@ mod tests {
         assert_eq!(cut([10.0, 10.0, 20.0, 5.0]), [110.0, 60.0, 20.0, 5.0]);
         assert_eq!(cut([-500.0, -500.0, 5000.0, 5000.0]), [110.0, 60.0, 50.0, 50.0]);
         assert_eq!(Whole::of(Place { clip: [5.0, -5.0, 90.0, 90.0], ..Place::new(1, [0.0, 0.0, 9.0, 9.0]) }).clip, [5.0, 0.0, 4.0, 9.0]);
+    }
+
+    #[test]
+    fn a_turned_frame_is_hit_where_it_is_seen() {
+        // A quarter to the right, and twice as large: it goes down and to the left.
+        let turn = Turn::new([0.0, 2.0, -2.0, 0.0]);
+        let outer = Whole::of(Place::turned(1, [300.0, 50.0, 100.0, 60.0], turn));
+        assert_eq!(outer.clip, [180.0, 50.0, 120.0, 200.0]);
+        assert_eq!(outer.place((280.0, 70.0)), ((10.0, 10.0), true));
+        assert!(!outer.place((310.0, 70.0)).1);
+        let inner = outer.inner(Place::new(2, [20.0, 10.0, 30.0, 30.0]));
+        assert_eq!((inner.area, inner.turn, inner.clip), ([280.0, 90.0, 30.0, 30.0], turn, [220.0, 90.0, 60.0, 60.0]));
+        assert_eq!(outer.keep([20.0, 10.0, 30.0, 30.0]), Some([220.0, 90.0, 60.0, 60.0]));
+        // Askew the box around it is larger than it.
+        let askew = Whole::of(Place::turned(1, [100.0, 100.0, 100.0, 100.0], Turn::new([0.7, 0.7, -0.7, 0.7])));
+        assert!(askew.place((100.0, 150.0)).1 && !askew.place((40.0, 105.0)).1);
+        // On its edge there is nothing to hit.
+        assert!(!Whole::of(Place::turned(1, [0.0, 0.0, 9.0, 9.0], Turn::new([0.0, 0.0, 0.0, 1.0]))).place((0.0, 1.0)).1);
+    }
+
+    #[test]
+    fn a_large_frame_has_a_picture_for_that() {
+        let size = Window { width: 300.0, height: 200.0, scale: 2.0 };
+        let of = |by: f32, size: Window| detail(Turn::new([by, 0.0, 0.0, by]), size);
+        assert_eq!([0.1, 0.4, 0.9, 1.3, 2.0, 9.0].map(|by| of(by, size)), [0.25, 0.5, 1.0, 2.0, 2.0, 2.0]);
+        assert_eq!(detail(None, size), 1.0);
+        // Not if that is too much, and never less than it is by itself.
+        assert_eq!(of(3.0, Window { width: 3000.0, height: 2000.0, scale: 2.0 }), 1.0);
     }
 }

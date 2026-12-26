@@ -34,13 +34,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicU32;
 
 use lean_ipc::act::Act;
-use lean_ipc::far_frame::{block, Near, Opened, Place, State, Word, MAX_CHUNK, MAX_FRAMES};
+use lean_ipc::far_frame::{block, Near, Opened, Place, State, Word, MAX_FRAMES};
 use lean_shell::security::{Away, Embedder, Landed};
+use lean_shell::session::PageBody;
 
 pub(super) use input::{is_too_much, is_typed, overtakes};
 
 use super::*;
-use crate::far_page::{ground, Under};
+use crate::far_page::{ground, Lead, Under};
 
 mod favors;
 mod finds;
@@ -48,15 +49,20 @@ mod input;
 mod keyboard;
 mod nest;
 mod past;
+mod print;
 mod screen;
+mod turns;
 
-/// Most processes for frames of one page, and of all pages.
-const MAX_SITES: usize = 8;
+/// Most processes for frames of one page, and of all pages. See `turns` for what is above.
+const MAX_SITES: usize = 12;
 const MAX_PROCESSES: usize = 24;
 /// Most bytes of the pictures of all far frames of a page.
 const MAX_PICTURES: usize = 256 << 20;
-/// What a document counts at least while it waits, with its headers and its thread.
-const LEAST: usize = 256 << 10;
+/// What a document counts until it has ended: what waits of it between the server and the
+/// process, its headers and its thread.
+const WAITING: usize = (1 << 20) + (256 << 10);
+/// Most documents that still arrive for frames which are in the process around them now.
+const MAX_HOMES: usize = MAX_FRAMES;
 /// Far frames in far frames, as with frames in frames in one process.
 const MAX_DEPTH: usize = 4;
 /// Time for the page to do something about a frame that it was given.
@@ -125,7 +131,8 @@ impl To {
 
 /// Where the threads that fetch documents leave those for far frames. The thread of the
 /// page may wait for its process meanwhile and take none of them, so there are no more
-/// than the frames can show, and their bytes are counted with the answers for frames.
+/// than the frames can show, and what waits of their bytes is counted with the answers for
+/// frames. A server waits as long as nobody reads.
 struct Dock {
     landings: Mutex<Vec<Landing>>,
     /// The last number of a frame or a room. A process may have to do with both.
@@ -159,9 +166,8 @@ impl Dock {
         if !make_room(&mut *landings, |l| &l.to, &to) {
             return;
         }
-        let bytes = away.landed.as_ref().ok().map(|landed| landed.whole.bytes.len().max(LEAST));
-        let carried = bytes.and_then(|bytes| self.common.carry(bytes));
-        if bytes.is_some() && carried.is_none() {
+        let carried = if away.landed.is_ok() { self.common.carry(WAITING) } else { None };
+        if away.landed.is_ok() && carried.is_none() {
             away.landed = Err("too much is loaded at once".into());
         }
         landings.push(Landing { to, away, carried });
@@ -183,7 +189,8 @@ fn make_room<T>(all: &mut Vec<T>, of: impl Fn(&T) -> &To, to: &To) -> bool {
     !matches!(to, To::New(..)) || new < MAX_FRAMES
 }
 
-/// A process for the frames of one site.
+/// A process for the frames of one site. Those that a sandbox gives an origin like no other
+/// are in another one than the rest of the site.
 struct Site {
     number: u32,
     documents: Arc<Documents>,
@@ -232,12 +239,16 @@ struct Frame {
     /// What it is to show next, until the process takes it, and the room for that.
     landed: Option<Landed>,
     carried: Option<Taken>,
+    /// The bytes of what it shows, as long as they arrive.
+    stream: Option<coming::Coming>,
     /// Its process, its number there, and whether that has the document.
     site: Option<u32>,
     room: u32,
     open: bool,
     /// Nothing can be shown.
     failed: bool,
+    /// There is no process for it yet, see `turns`.
+    waits: bool,
     /// The origin of its document, empty for one like no other, and its number in
     /// the process.
     origin: String,
@@ -251,11 +262,17 @@ struct Frame {
     covered: bool,
     motion: Option<bool>,
     dark: Option<bool>,
+    /// How many pixels its pictures have for one of the screen.
+    detail: f32,
     /// Where it is on the page, or in the far frame around it.
     place: Option<Place>,
-    /// Width, height and pixels; and those that are on their way.
+    /// Width, height and pixels; and those that are on their way. No two pictures of the
+    /// page have the same serial number.
+    serial: u64,
     picture: Option<Image>,
     coming: Option<Image>,
+    /// One for paper.
+    printing: print::Printing,
     /// The documents in it, but for those in far frames; and what the page knows.
     inner: Vec<Near>,
     told_inner: Vec<Near>,
@@ -271,6 +288,8 @@ struct Frame {
     keys: VecDeque<(Key, Mods)>,
     copies: bool,
     pressed: Option<Instant>,
+    /// The user has pressed or typed something in it since it is there.
+    touched: bool,
     /// The secondary button has gone down in it, and it has not said what is there.
     menu: Option<Instant>,
     hover: Option<Update>,
@@ -281,6 +300,25 @@ struct Frame {
 }
 
 impl Frame {
+    /// For the page it has loaded, although there is nothing.
+    fn rest(&mut self) {
+        self.loads = self.loads.saturating_add(self.state.loads).max(1);
+        self.state = State { settled: true, ..State::default() };
+    }
+
+    /// Whether it is close to what the user sees.
+    fn is_seen(&self) -> bool {
+        self.shown && self.visible
+    }
+
+    /// Its picture is only here as long as it is close to what the user sees. The rows that
+    /// it is in stay as they are.
+    fn forget(&mut self) {
+        if !self.is_seen() {
+            self.picture = None;
+        }
+    }
+
     fn is_pressed(&self) -> bool {
         self.pressed.is_some_and(|at| at.elapsed() < ACTIVATION)
     }
@@ -312,6 +350,24 @@ fn room_for(others: usize, picture: Option<&Image>, coming: Option<&Image>) -> O
     fits(weight(None, coming)).then_some(false)
 }
 
+/// What a far frame shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Shows {
+    /// The picture with this serial number.
+    Picture(u64),
+    /// None yet, or none any more: whether it has failed.
+    Nothing(bool),
+}
+
+/// What of a frame is below a part of the page. If it is the same, so are the pixels.
+#[derive(Debug, PartialEq)]
+pub(super) struct Below {
+    shows: Shows,
+    area: [i64; 4],
+    clip: [i64; 4],
+    lead: Lead,
+}
+
 /// All far frames of a page.
 pub(super) struct Far {
     program: PageProgram,
@@ -332,6 +388,8 @@ pub(super) struct Far {
     last: u32,
     started: (mpsc::Sender<Started<Process>>, mpsc::Receiver<Started<Process>>),
     frames: BTreeMap<u32, Frame>,
+    /// Documents on their way to frames that are not far any more.
+    homes: Vec<(Arc<coming::Way>, coming::Coming)>,
     /// The documents of the page, as that tells.
     spots: Option<Vec<Near>>,
     /// They, or their origins, are others now.
@@ -352,6 +410,16 @@ pub(super) struct Far {
     scroll: (f32, f32),
     /// For the window.
     out: Vec<Update>,
+    /// The height of the window, and when a process had to go for another one.
+    pub(super) tall: f32,
+    parted: Option<Instant>,
+    /// The number of the last picture.
+    serial: u64,
+    /// What is printed; and the file, or none, for the page.
+    job: Option<print::Job>,
+    pub(super) file: Option<(String, Option<Vec<u8>>)>,
+    /// Frames may need larger or smaller pictures.
+    closer: bool,
     /// Frames that look different.
     changed: BTreeSet<u32>,
     /// What is drawn over them is not told yet.
@@ -366,6 +434,7 @@ impl Far {
         let dock = Arc::new(Dock { landings: Mutex::default(), last: AtomicU32::new(1), common: common.clone(), mailbox: mailbox.clone() });
         let to = dock.clone();
         process.documents.give_away(move |away| to.land(None, away));
+        turns::note(&mailbox);
         Far {
             program: program.clone(),
             instance,
@@ -382,6 +451,7 @@ impl Far {
             last: 0,
             started: mpsc::channel(),
             frames: BTreeMap::new(),
+            homes: Vec::new(),
             spots: None,
             moved: false,
             keyboard: keyboard::Keyboard::default(),
@@ -395,6 +465,12 @@ impl Far {
             pointer: ((0.0, 0.0), Mods::default()),
             scroll: (0.0, 0.0),
             out: Vec::new(),
+            tall: 0.0,
+            parted: None,
+            serial: 0,
+            job: None,
+            file: None,
+            closer: false,
             changed: BTreeSet::new(),
             marked: false,
             ground: [255; 3],
@@ -468,10 +544,12 @@ impl Far {
             born: Instant::now(),
             landed: None,
             carried: None,
+            stream: None,
             site: None,
             room: 0,
             open: false,
             failed: false,
+            waits: false,
             origin: away.origin,
             document: 0,
             loads: 0,
@@ -482,9 +560,12 @@ impl Far {
             covered: false,
             motion: None,
             dark: None,
+            detail: 1.0,
             place: None,
+            serial: 0,
             picture: None,
             coming: None,
+            printing: print::Printing::default(),
             inner: Vec::new(),
             told_inner: Vec::new(),
             marks: Overlay::default(),
@@ -496,6 +577,7 @@ impl Far {
             keys: VecDeque::new(),
             copies: false,
             pressed: None,
+            touched: false,
             menu: None,
             hover: None,
         };
@@ -554,41 +636,41 @@ impl Far {
         let Some((around, port)) = self.holder_of(number) else { return };
         let room = self.frames.get(&number).and_then(|f| f.parent).and_then(|p| self.frames.get(&p)).map(|p| p.room);
         let Some(document) = around.add(room, landed.judge.clone()) else { return self.fail(number, "too many documents") };
-        let (got, bytes) = landed.into_got(document);
+        let (got, body) = landed.into_got(document);
         self.leave(number, self.parent(number));
         self.quit(number);
         self.frames.remove(&number);
         self.moved = true;
-        let run = move || {
-            // Until all of it is sent.
-            let _carried = carried;
-            let about = u64::from(number);
-            // A page that is gone hears nothing of it.
-            let _ = send(&port, about, Down::Far(Word::Home(Box::new(got))))
-                .and_then(|()| bytes.chunks(MAX_CHUNK).try_for_each(|b| send(&port, about, Down::Far(Word::Bytes(b.to_vec())))));
-        };
-        let _ = std::thread::Builder::new().name("frame document".into()).stack_size(128 << 10).spawn(run);
-    }
-
-    /// Finds a process for what a frame is to show, or starts one.
-    fn settle(&mut self, number: u32, landed: Landed, carried: Option<Taken>) {
-        let known = self.sites.iter().find(|s| s.documents.is_of_home(&landed.judge)).map(|s| s.number);
-        let site = match known {
-            Some(site) => Ok(site),
-            None => self.start(landed.judge.clone()),
-        };
-        match site {
-            Ok(site) => {
-                if let Some(frame) = self.frames.get_mut(&number) {
-                    (frame.site, frame.landed, frame.carried, frame.failed) = (Some(site), Some(landed), carried, false);
-                }
-            }
-            Err(why) => self.fail(number, &why),
+        self.homes.retain(|(way, _)| way.is_going());
+        if self.homes.len() >= MAX_HOMES {
+            // The oldest has had its time.
+            self.homes.remove(0);
+        }
+        let way = Arc::new(coming::Way::default());
+        // A page that is gone hears nothing of it.
+        if let Ok(coming) = self.stream(Some(Word::Home(Box::new(got))), body, port, number, way.clone(), carried) {
+            self.homes.push((way, coming));
         }
     }
 
-    fn start(&mut self, judge: Judge) -> Result<u32, String> {
-        let slot = Slot::take().filter(|_| self.sites.len() < MAX_SITES).ok_or("too many processes for frames")?;
+    /// Hands a document to the process that shows it, as it comes from the server.
+    fn stream(&self, first: Option<Word>, body: PageBody, port: Port, about: u32, way: Arc<coming::Way>, carried: Option<Taken>) -> Result<coming::Coming, String> {
+        let about = u64::from(about);
+        coming::Coming::start(first.map(|word| (about, Down::Far(word))), body, port, way, self.mailbox.clone(), move |part| {
+            // Until all of it is sent.
+            let _ = &carried;
+            let word = match part {
+                coming::Part::Bytes(bytes) => Word::Bytes(bytes),
+                coming::Part::End(why) => Word::All(why),
+            };
+            (about, Down::Far(word))
+        })
+    }
+
+    /// Starts a process, and returns its number. `None` if there are too many.
+    fn start(&mut self, judge: Judge) -> Result<Option<u32>, String> {
+        let slot = if self.sites.len() < MAX_SITES { Slot::take() } else { None };
+        let Some(slot) = slot else { return Ok(None) };
         self.last = self.last.saturating_add(1);
         let number = self.last;
         let documents = Arc::new(Documents::new(judge));
@@ -603,7 +685,7 @@ impl Far {
         })
         .map_err(told)?;
         self.sites.push(Site { number, documents, port: None, told: Vec::new(), process: None, _slot: None });
-        Ok(number)
+        Ok(Some(number))
     }
 
     fn find(&self, site: u32, room: u32) -> Option<u32> {
@@ -624,19 +706,27 @@ impl Far {
     /// Nothing can be shown in a frame. The page lives on, and hears that it has
     /// loaded: no more is for it to know.
     fn fail(&mut self, number: u32, why: &str) {
-        self.quit(number);
         if !self.frames.contains_key(&number) {
-            return;
+            return self.quit(number);
         }
         eprintln!("leanium-window: a frame shows nothing: {why}");
+        if let Some(frame) = self.frames.get_mut(&number) {
+            (frame.failed, frame.waits) = (true, false);
+        }
+        self.empty(number);
+    }
+
+    /// Takes a frame out of its process.
+    fn empty(&mut self, number: u32) {
+        self.quit(number);
         // Nobody gets what is still typed into it.
         self.leave(number, Some(number));
         self.close(number);
         if let Some(frame) = self.frames.get_mut(&number) {
-            frame.loads = frame.loads.saturating_add(frame.state.loads).max(1);
-            frame.state = State { settled: true, ..State::default() };
-            (frame.failed, frame.open, frame.site) = (true, false, None);
+            frame.rest();
+            (frame.open, frame.site) = (false, None);
             (frame.landed, frame.carried, frame.picture, frame.coming) = (None, None, None, None);
+            frame.stream = None;
             self.changed.insert(number);
             let state = frame.sum();
             self.say_up(number, Word::State(state));
@@ -675,9 +765,9 @@ impl Far {
         let (Some(landed), Some(window), Some(me), Some(port)) = (frame.landed.take(), frame.size, frame.me, site.port.clone()) else {
             return Err("a frame that is not ready".into());
         };
-        let Landed { judge, whole, sandbox, referrer } = landed;
+        let Landed { judge, whole, body, sandbox, referrer, posted } = landed;
         let document = site.documents.add(Some(room), judge).ok_or("too many documents")?;
-        site.documents.embed(room, frame.around.clone());
+        site.documents.embed(room, frame.around.clone(), posted);
         (frame.room, frame.document, frame.open) = (room, document, true);
         let carried = frame.carried.take();
         let opened = Opened {
@@ -696,21 +786,18 @@ impl Far {
             window,
             dark: frame.dark.unwrap_or(self.dark),
             images: self.images,
-            length: u32::try_from(whole.bytes.len()).map_err(told)?,
         };
         let motion = frame.motion.map(Word::Motion);
-        let first = [Word::Open(Box::new(opened)), Word::Shown(frame.shown), Word::Visible(frame.visible), Word::Covered(frame.covered)];
+        let first = [Word::Open(Box::new(opened)), Word::Shown(frame.shown), Word::Visible(frame.visible), Word::Covered(frame.covered), Word::Detail(frame.detail)];
         for word in first.into_iter().chain(motion) {
             self.say_to(number, word);
         }
         self.seek_in(number);
-        let bytes = whole.bytes;
-        let run = move || {
-            let _carried = carried;
-            let mut pieces = bytes.chunks(MAX_CHUNK);
-            let _ = pieces.try_for_each(|b| send(&port, room.into(), Down::Far(Word::Bytes(b.to_vec()))));
-        };
-        std::thread::Builder::new().name("frame document".into()).stack_size(128 << 10).spawn(run).map(drop).map_err(told)
+        let stream = self.stream(None, body, port, room, Arc::default(), carried)?;
+        if let Some(frame) = self.frames.get_mut(&number) {
+            frame.stream = Some(stream);
+        }
+        Ok(())
     }
 
     /// Does what there is to do, and hears the processes of the frames.
@@ -733,6 +820,10 @@ impl Far {
                 Err(why) => self.give_up(number, &why),
             }
         }
+        if std::mem::take(&mut self.closer) {
+            self.look_closer();
+        }
+        self.take_turns();
         self.open_ready();
         let numbers: Vec<u32> = self.sites.iter().map(|s| s.number).collect();
         for number in numbers {
@@ -757,6 +848,7 @@ impl Far {
         if std::mem::take(&mut self.moved) {
             self.tell_around();
         }
+        self.step_print();
     }
 
     fn listen(&mut self, site: u32, process: &mut Process) -> Result<(), String> {
@@ -790,6 +882,7 @@ impl Far {
                 self.places(None, places);
             }
             Word::Around(spots) => self.page_has(spots),
+            Word::Picture(..) | Word::Pixels(_) if about == 0 => self.sheet(word),
             Word::Kept(turn, stays) => self.kept(None, turn, stays),
             word => {
                 if let Ok(number) = u32::try_from(about) {
@@ -849,9 +942,19 @@ impl Far {
         };
         let Some(frame) = self.frames.get_mut(&number) else { return };
         match &word {
-            Word::Size(window) => frame.size = Some(*window),
-            Word::Shown(on) => frame.shown = *on,
-            Word::Visible(on) => frame.visible = *on,
+            Word::Size(window) => {
+                // How large its pictures are depends on that, too.
+                self.closer |= frame.size != Some(*window);
+                frame.size = Some(*window);
+            }
+            Word::Shown(on) => {
+                frame.shown = *on;
+                frame.forget();
+            }
+            Word::Visible(on) => {
+                frame.visible = *on;
+                frame.forget();
+            }
             Word::Covered(on) => frame.covered = *on,
             Word::Dark(on) => frame.dark = Some(*on),
             Word::Motion(on) => frame.motion = Some(*on),
@@ -941,6 +1044,7 @@ impl Far {
                 }
                 None => self.say_to(number, Word::Choose(None)),
             },
+            Word::Printed(width, height) => self.printed(number, width, height)?,
             Word::Picture(width, height) => {
                 frame.coming = Some((width, height, Vec::new()));
                 // What the others have announced comes, too.
@@ -955,6 +1059,8 @@ impl Far {
                 }
             }
             Word::Pixels(bytes) => {
+                let Some(bytes) = self.print_pixels(number, bytes)? else { return Ok(()) };
+                let Some(frame) = self.frames.get_mut(&number) else { return Ok(()) };
                 let (width, height, mut all) = frame.coming.take().ok_or("pixels of no picture")?;
                 let length = width as usize * height as usize * 4;
                 if bytes.is_empty() || all.len() + bytes.len() > length {
@@ -964,8 +1070,12 @@ impl Far {
                 if all.len() < length {
                     frame.coming = Some((width, height, all));
                 } else {
-                    frame.picture = Some((width, height, all));
-                    self.changed.insert(number);
+                    // Its process has it, and says it again once it is needed.
+                    if frame.is_seen() {
+                        self.serial += 1;
+                        (frame.picture, frame.serial) = (Some((width, height, all)), self.serial);
+                        self.changed.insert(number);
+                    }
                     self.say_to(number, Word::Taken);
                 }
             }
@@ -1012,34 +1122,43 @@ impl Far {
     /// Whether nothing is about to change.
     pub(super) fn is_quiet(&self) -> bool {
         // One that nobody has claimed the page is still busy with, or never was.
-        self.dock.landings().is_empty() && self.frames.values().all(|f| f.me.is_none() || !f.state.busy)
+        self.job.is_none() && self.file.is_none() && self.dock.landings().is_empty() && self.frames.values().all(|f| f.me.is_none() || !f.state.busy)
     }
 
     /// What is below a part of the page, in the pixels of that. `part` is where it
     /// is: left, top, width and height.
     /// `fixed`: the part is one of the window, and only frames that do not scroll count;
     /// else one of the page, with the others.
-    pub(super) fn under(&self, part: [i64; 4], scale: f32, fixed: bool) -> Vec<Under<'_>> {
+    pub(super) fn under(&self, part: [i64; 4], scale: f32, fixed: bool) -> Vec<(Below, Under<'_>)> {
+        self.below(part, scale, |number, frame| {
+            if self.is_fixed(number) != fixed {
+                return None;
+            }
+            // What is not there yet is seen through, what will not come is grey.
+            let picture = frame.picture.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice()));
+            Some((picture.map_or(Shows::Nothing(frame.failed), |_| Shows::Picture(frame.serial)), self.whole_at(number, (0.0, 0.0))?, frame.size.unwrap_or(Window { width: 0.0, height: 0.0, scale: 1.0 }), picture.or((!frame.failed).then_some((0, 0, &[][..])))))
+        })
+    }
+
+    /// The same for frames of which `of` says where they are, how large by themselves, and
+    /// what they show.
+    fn below<'a>(&'a self, part: [i64; 4], scale: f32, of: impl Fn(u32, &'a Frame) -> Option<(Shows, nest::Whole, Window, Option<(u32, u32, &'a [u8])>)>) -> Vec<(Below, Under<'a>)> {
         let [left, top, width, height] = part;
         let px = |v: f32| (v * scale).round() as i64;
         let rect = |[x, y, w, h]: [f32; 4]| [px(x).saturating_sub(left), px(y).saturating_sub(top), px(w), px(h)];
         let seen = |at: i64, size: i64, room: i64| at < room && at.saturating_add(size) > 0;
         // One that is in another lies below that, which has a hole there.
-        let mut all: Vec<(&Frame, nest::Whole)> = self
-            .frames
-            .iter()
-            .filter(|(n, _)| self.is_fixed(**n) == fixed)
-            .filter_map(|(n, f)| Some((f, self.whole_at(*n, (0.0, 0.0))?)))
-            .collect();
-        all.sort_by_key(|(f, _)| f.depth);
-        all.into_iter().filter_map(|(f, whole)| {
+        let mut all: Vec<_> = self.frames.iter().filter_map(|(n, f)| Some((f.depth, of(*n, f)?))).collect();
+        all.sort_by_key(|(depth, _)| *depth);
+        all.into_iter().filter_map(|(_, (shows, whole, size, picture))| {
             let (area, clip) = (rect(whole.area), rect(whole.clip));
             if !seen(clip[0], clip[2], width) || !seen(clip[1], clip[3], height) {
                 return None;
             }
-            // What is not there yet is seen through, what will not come is grey.
-            let picture = f.picture.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice()));
-            Some(Under { area, clip, picture: picture.or((!f.failed).then_some((0, 0, &[][..]))) })
+            // Its picture is as large as the frame knows it is.
+            let size = [size.width * scale, size.height * scale];
+            let lead = Lead::of(whole.turn, [whole.area[0] * scale - left as f32, whole.area[1] * scale - top as f32], size);
+            Some((Below { shows, area, clip, lead }, Under { area, clip, lead, picture }))
         })
         .collect()
     }
@@ -1053,6 +1172,7 @@ pub(super) fn is_copy(key: &Key, mods: Mods) -> bool {
 impl Remote<'_> {
     /// Looks after the far frames of the page.
     pub(super) fn attend(&mut self, post: &Post) {
+        self.far.tall = self.viewport.height;
         self.far.step();
         self.far.follow_found((self.viewport.width, self.viewport.height));
         if !self.far.out.is_empty() {
@@ -1064,6 +1184,9 @@ impl Remote<'_> {
         }
         if std::mem::take(&mut self.far.marked) {
             post.send(PageEvent::Overlay(self.marks()));
+        }
+        if let Some((name, file)) = self.far.file.take() {
+            self.process.desk.printed(name, file);
         }
         if self.compose_again() {
             // Nothing else has the window draw once the new tiles are there.
@@ -1097,6 +1220,9 @@ impl Remote<'_> {
             if !areas.iter().any(|a| a[1] < bottom && a[1] + a[3] > top) {
                 continue;
             }
+            if self.is_below(&scene, row) {
+                continue;
+            }
             let bytes = g.content.0 as usize * TILE as usize * 4;
             if is_here && scene.make_room(row, bytes, ROOM, &view) {
                 any |= self.compose(&scene, row).is_ok();
@@ -1108,19 +1234,35 @@ impl Remote<'_> {
         any
     }
 
+    /// Whether what is below a row is what was put there last.
+    pub(super) fn is_below(&self, scene: &Scene, row: u32) -> bool {
+        let Some((last, ground)) = self.rows.0.get(&row).and_then(|p| p.below.as_ref()) else { return false };
+        let g = scene.geometry();
+        let height = g.content.1.saturating_sub(row.saturating_mul(TILE)).min(TILE);
+        let now = self.far.under([0, i64::from(row) * i64::from(TILE), g.content.0.into(), height.into()], g.scale, false);
+        *ground == self.far.ground && now.iter().map(|(what, _)| what).eq(last)
+    }
+
     /// Makes a row of what the page has painted and the far frames below that.
     pub(super) fn compose(&mut self, scene: &Scene, row: u32) -> Result<(), String> {
-        let Some(mut rgba) = self.rows.0.get(&row).and_then(|p| p.raw.clone()) else { return Ok(()) };
+        let Some(mut rgba) = self.rows.0.get(&row).and_then(|p| p.raw.as_ref()).map(packed::Packed::open) else { return Ok(()) };
         let g = scene.geometry();
         let width = g.content.0;
         let height = rgba.len() as i64 / (i64::from(width) * 4).max(1);
-        for under in self.far.under([0, i64::from(row) * i64::from(TILE), width.into(), height], g.scale, false) {
+        let mut below = Vec::new();
+        for (what, under) in self.far.under([0, i64::from(row) * i64::from(TILE), width.into(), height], g.scale, false) {
             under.lay(&mut rgba, width);
+            below.push(what);
         }
         // What else is behind a frame that is seen through is not known here.
         ground(&mut rgba, self.far.ground);
         let looks = scene::looks(&rgba, width);
-        self.put(scene, row, rgba, looks)
+        self.put(scene, row, rgba, looks)?;
+        // Only now: one that could not be put in is made again.
+        if let Some(painted) = self.rows.0.get_mut(&row) {
+            painted.below = Some((below, self.far.ground));
+        }
+        Ok(())
     }
 }
 

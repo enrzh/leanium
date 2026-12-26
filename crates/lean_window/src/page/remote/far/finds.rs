@@ -169,9 +169,9 @@ impl Far {
             over.found.append(&mut over.found_now);
         }
         for (number, frame) in self.frames.iter().filter(|(_, f)| f.open && f.shown) {
-            let Some(nest::Whole { area, clip }) = self.whole(*number) else { continue };
+            let Some(whole) = self.whole(*number) else { continue };
             let seen = |r: &Rect| {
-                let [x, y, width, height] = overlap([r.x + area[0], r.y + area[1], r.width, r.height], clip);
+                let [x, y, width, height] = overlap(whole.part([r.x, r.y, r.width, r.height]), whole.clip);
                 (width > 0.0 && height > 0.0).then_some(Rect::new(x, y, width, height))
             };
             over.found.extend(frame.marks.found.iter().filter_map(seen));
@@ -188,9 +188,9 @@ impl Far {
         }
         let Some(number) = self.finds.at else { return };
         let Some(mark) = self.frames.get(&number).and_then(|f| f.marks.found_now.first().copied()) else { return };
-        let Some(nest::Whole { area, .. }) = self.whole(number) else { return };
-        let (x, y) = (area[0] + mark.x, area[1] + mark.y);
-        let to = (within(self.scroll.0, view.0, x, mark.width), within(self.scroll.1, view.1, y, mark.height));
+        let Some(whole) = self.whole(number) else { return };
+        let [x, y, width, height] = whole.part([mark.x, mark.y, mark.width, mark.height]);
+        let to = (within(self.scroll.0, view.0, x, width), within(self.scroll.1, view.1, y, height));
         if to != self.scroll {
             self.out.push(Update::ScrollTo(to.0, to.1));
         }

@@ -57,12 +57,38 @@ impl Past {
 impl Far {
     /// A document has come for a frame: for the entry `at`, or for a new one.
     pub(super) fn remember(&mut self, number: u32, at: Option<usize>, landed: &Landed) {
-        let left = self.frames.get(&number).filter(|f| f.open).and_then(|f| {
-            let judge = self.site(f.site)?.documents.get_in(f.room, f.document)?;
-            Some(judge.url().to_owned())
-        });
+        let left = self.address(number);
         if let Some(frame) = self.frames.get_mut(&number) {
             frame.past.note(left, at, landed.whole.url.clone());
+        }
+    }
+
+    /// The address of the document that is in a frame.
+    fn address(&self, number: u32) -> Option<String> {
+        let frame = self.frames.get(&number).filter(|f| f.open)?;
+        let judge = self.site(frame.site)?.documents.get_in(frame.room, frame.document)?;
+        Some(judge.url().to_owned())
+    }
+
+    /// Keeps the address of what is in a frame, which will be empty for a while.
+    pub(super) fn keep_address(&mut self, number: u32) {
+        let address = self.address(number);
+        if let (Some(frame), Some(address)) = (self.frames.get_mut(&number), address) {
+            // An entry that is on its way comes too late.
+            frame.past.under_way = false;
+            if let Some(entry) = frame.past.urls.get_mut(frame.past.at) {
+                *entry = address;
+            }
+        }
+    }
+
+    /// Fetches what was in a frame that is empty.
+    pub(super) fn ask_again(&mut self, number: u32) {
+        let Some(frame) = self.frames.get(&number).filter(|f| !f.past.under_way) else { return };
+        let at = frame.past.at;
+        match frame.past.urls.get(at).cloned() {
+            Some(url) => self.fetch_entry(number, at, url),
+            None => self.fail(number, "its address is not known"),
         }
     }
 
@@ -74,7 +100,12 @@ impl Far {
             Ok(at) => (at, frame.past.urls[at].clone()),
             Err(beyond) => return self.say_up(number, Word::Travel(beyond)),
         };
+        self.fetch_entry(number, at, url);
+    }
+
+    fn fetch_entry(&mut self, number: u32, at: usize, url: String) {
         let Some(turn) = self.loading.take(1) else { return };
+        let Some(frame) = self.frames.get_mut(&number) else { return };
         let (around, dock) = (frame.around.clone(), self.dock.clone());
         frame.past.under_way = true;
         let run = move || {
@@ -103,6 +134,8 @@ impl Far {
                 self.remember(number, Some(at), landed);
                 self.show_next(number, away, carried);
             }
+            // There is nothing else to show.
+            Err(why) if frame.waits => self.fail(number, why),
             Err(why) => eprintln!("leanium-window: a frame does not go back: {why}"),
         }
     }

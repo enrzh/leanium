@@ -34,14 +34,14 @@
 //! process than the page, so script of the two cannot reach into each other's
 //! document. What a far frame does not do yet:
 //!
-//! * be turned or scaled by the page: it is drawn where its box is. For that, places would
-//!   need a matrix, and the browser would have to resample each picture. `opacity` works,
-//!   as the page paints that itself;
+//! * have scrollbars and controls of players while the page turns or scales it: the window
+//!   draws these, and only upright;
 //! * show what the page has painted behind it: where its document paints nothing, there
 //!   is the color of the page. The page would have to paint and send a third picture of
 //!   each row, without the frame;
 //! * send a form with files to another page;
-//! * be printed with the page: it stays white there;
+//! * be printed with its own style sheets for paper: it looks as on the screen, see
+//!   `remote/far/print.rs`;
 //! * lead other frames of the page than itself elsewhere;
 //! * find all of its history again: of each stay in another process there is the last
 //!   document, and the page's own buttons to go back do not go through frames.
@@ -86,7 +86,7 @@ use lean_ipc::still::{Down, Laid, Open, Up, Window, BUILD, MAX_DATA, PADS};
 use lean_ipc::{Port, Receiver, SendError};
 use lean_paint::{FontContext, ImageStore, Sampling};
 
-use lean_shell::far::{Share, Taken};
+use lean_shell::far::{Heard, Share, Taken};
 use lean_shell::session::{Key, Login, LoginField};
 use lean_shell::security::{Documents, Judge, StreamPart, Upload, WantsPermission};
 use lean_shell::session::Mods;
@@ -109,6 +109,7 @@ mod far;
 mod inlet;
 mod menu;
 mod order;
+mod packed;
 mod pads;
 mod patience;
 mod rest;
@@ -279,6 +280,8 @@ struct Process {
     arriving: Arc<coming::Way>,
     /// Of the page and all its frames.
     common: Common,
+    /// When it was heard last.
+    heard: Heard,
     /// What the page has asked the user for.
     desk: desk::Desk,
 }
@@ -295,6 +298,7 @@ impl Process {
         let theirs = mailbox.clone();
         let (tells, flows, uploads) = (port.clone(), Arc::new(Flows::default()), Arc::new(Uploads::default()));
         let help = Help::new(documents.clone(), common.clone(), flows.clone(), uploads.clone(), move |about, message| send(&tells, about, message).is_ok());
+        let heard = help.heard();
         let thread = std::thread::Builder::new().name("page-ipc".into()).stack_size(512 << 10);
         // What it starts works for this page.
         thread.spawn(lean_sys::same_job(move || read(from, to, theirs, help))).map_err(told)?;
@@ -317,6 +321,7 @@ impl Process {
             uploads,
             arriving: Arc::default(),
             common,
+            heard,
             desk: desk::Desk::default(),
         })
     }
@@ -654,13 +659,15 @@ struct Painted {
     /// Frames of other sites are seen through it.
     holes: bool,
     /// Its pixels, if it has such holes. Not all are kept.
-    raw: Option<Vec<u8>>,
+    raw: Option<packed::Packed>,
+    /// What was put below it last, and the color below that.
+    below: Option<(Vec<far::Below>, [u8; 3])>,
 }
 
 impl Rows {
     /// Bytes of what is kept.
     fn bytes(&self) -> usize {
-        self.0.values().filter_map(|p| p.raw.as_ref()).map(Vec::len).sum()
+        self.0.values().filter_map(|p| p.raw.as_ref()).map(packed::Packed::bytes).sum()
     }
 
     /// Keeps no more than [`ROOM`], those that are near the view.
@@ -670,7 +677,7 @@ impl Rows {
         while all > ROOM {
             let far = self.0.iter_mut().filter(|(_, p)| p.raw.is_some()).max_by_key(|(r, _)| gap(**r));
             let Some(raw) = far.and_then(|(_, p)| p.raw.take()) else { break };
-            all = all.saturating_sub(raw.len());
+            all = all.saturating_sub(raw.bytes());
         }
     }
 }
@@ -763,19 +770,21 @@ impl Remote<'_> {
             Some(Answer::Pixels(rgba)) => rgba,
             // What is below may be another picture.
             Some(Answer::Same) if holes => {
-                self.compose(scene, row)?;
+                if !self.is_below(scene, row) || !scene.keep(row, None) {
+                    self.compose(scene, row)?;
+                }
                 return Ok(true);
             }
             Some(Answer::Same) => return Ok(scene.keep(row, None)),
             None => return Ok(false),
         };
         let looks = scene::looks(&rgba, width);
-        let painted = Painted { look: scene::look(&looks), holes: false, raw: None };
+        let painted = Painted { look: scene::look(&looks), holes: false, raw: None, below: None };
         if rgba.chunks_exact(4).all(|p| p[3] == 255) {
             self.rows.0.insert(row, painted);
             self.put(scene, row, rgba, looks)?;
         } else {
-            self.rows.0.insert(row, Painted { holes: true, raw: Some(rgba), ..painted });
+            self.rows.0.insert(row, Painted { holes: true, raw: Some(packed::Packed::new(&rgba)), ..painted });
             self.compose(scene, row)?;
             self.rows.trim(&view);
         }
@@ -889,6 +898,10 @@ impl Remote<'_> {
                 }
             }
             Up::Far(Word::Screen(said)) if about == 0 => self.far.screen(None, said, &mut self.pressed),
+            Up::Far(Word::Sheets(sheets)) if about == 0 => {
+                let may = self.process.desk.is_printing() || self.process.documents.first().may_save();
+                self.far.print(*sheets, may);
+            }
             Up::Far(word) => self.far.from_page(about, word),
             Up::Rest(reply) => self.rested(reply, post),
             Up::Icon(icon) => post.send(PageEvent::Icon(icon.map(|i| i.into_pixels().into()))),
@@ -1124,7 +1137,10 @@ pub(super) fn show(
         images: shared.session.load.load_images,
         freeze_after: u32::try_from(shared.session.freeze_after.as_millis()).unwrap_or(u32::MAX),
     }))?;
-    let coming = coming::Coming::start(body, process.port.clone(), process.arriving.clone(), mailbox.clone())?;
+    let coming = coming::Coming::start(None, body, process.port.clone(), process.arriving.clone(), mailbox.clone(), |part| match part {
+        coming::Part::Bytes(bytes) => (0, Down::Data(bytes)),
+        coming::Part::End(why) => (0, Down::All(why)),
+    })?;
     let fonts = fonts.get_or_insert_with(FontContext::new);
     let scene = Arc::new(Scene::new(Geometry { content: (1, 1), scale: viewport.device_pixel_ratio, shift: 0 }));
     let mut remote = Remote {
@@ -1206,6 +1222,8 @@ pub(super) fn show(
         }
         let waits = remote.as_ref().and_then(|r| r.far.waits());
         let report = remote.as_mut().and_then(|r| r.report(post));
+        let prints = remote.as_ref().and_then(|r| r.far.print_waits());
+        let turns = remote.as_ref().and_then(|r| r.far.turn_waits());
         let (request, rows, ahead) = {
             let mut s = mailbox.lock();
             if s.quit {
@@ -1225,7 +1243,7 @@ pub(super) fn show(
             let has_next = if held.is_some() { ahead.is_some() } else { !s.requests.is_empty() };
             if !has_next && s.wanted.1.is_empty() && !s.news {
                 s.quiet = remote.as_ref().is_none_or(|r| r.quiet());
-                s = match held.into_iter().chain(report).min() {
+                s = match held.into_iter().chain(report).chain(prints).chain(turns).min() {
                     Some(until) => mailbox.wake.wait_timeout(s, until.saturating_duration_since(now)).unwrap_or_else(|e| e.into_inner()).0,
                     None => mailbox.wake.wait(s).unwrap_or_else(|e| e.into_inner()),
                 };

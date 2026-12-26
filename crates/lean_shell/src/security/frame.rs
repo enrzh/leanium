@@ -380,6 +380,14 @@ impl PageSecurity {
         self.partition().map_or_else(|| self.origin.site(), |p| p.key)
     }
 
+    /// The same as if no sandbox took its origin away: by its address. `None` for one that
+    /// tells of no site.
+    pub(super) fn site_of_address(&self) -> Option<String> {
+        let own = Some(Origin::of(self.url())).filter(|own| !own.is_opaque())?;
+        let partition = self.framing.as_ref().and_then(|f| f.partition(&own));
+        Some(partition.map_or_else(|| own.site(), |p| p.key))
+    }
+
     /// Puts the document into sandboxes, or under other policies.
     fn confine(&mut self, sandboxes: &[Policy]) {
         for s in sandboxes {

@@ -90,7 +90,8 @@ impl Far {
         self.mark_found(over);
         let rect = |[x, y, width, height]: [f32; 4]| Rect::new(x, y, width, height);
         for (number, frame) in self.frames.iter().filter(|(_, f)| f.open && f.shown) {
-            let Some(nest::Whole { area, clip }) = self.whole(*number) else { continue };
+            // The window cannot draw them turned or scaled.
+            let Some(nest::Whole { area, turn: None, clip }) = self.whole(*number) else { continue };
             let clip = rect(clip);
             let bars = frame.marks.bars.iter().map(|b| Bar { fixed: false, ..*b }.moved(area[0], area[1]).clipped(&clip));
             over.bars.extend(bars.filter(|b| b.clip.width > 0.0 && b.clip.height > 0.0));

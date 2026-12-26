@@ -21,7 +21,7 @@ use crate::controls::PlayerControls;
 use crate::options::Viewport;
 use crate::script_host::Bell;
 use crate::security::Origin;
-use crate::session::{screen_told, Arrived, Command, FullscreenAnswer, Navigation, SessionOptions, Update};
+use crate::session::{screen_told, Arrived, Command, FullscreenAnswer, Navigation, SessionOptions, Supplied, Update};
 
 /// What a far frame has to say.
 #[derive(Debug)]
@@ -97,7 +97,7 @@ fn received(letter: wire::Letter) -> Letter {
 }
 
 impl FarPage {
-    /// Shows a document whose bytes are here. `room` is the number of the frame in
+    /// Shows a document whose bytes come with `body`. `room` is the number of the frame in
     /// this process. `ring` is called on any thread when there is something to
     /// [`look`](Self::look) at; `write` takes the letters of its scripts.
     pub fn open(
@@ -105,7 +105,7 @@ impl FarPage {
         mut options: SessionOptions,
         room: u32,
         opened: Opened,
-        bytes: Vec<u8>,
+        body: Supplied,
         ring: Arc<dyn Fn() + Send + Sync>,
         write: impl Fn(wire::Letter) -> bool + Send + Sync + 'static,
     ) -> Result<FarPage, String> {
@@ -154,7 +154,7 @@ impl FarPage {
             shown: Some(Shown { document: opened.document, kind: opened.kind, referrer: opened.referrer }),
             ..Got::default()
         };
-        let arrived = Arrived::of_frame(client, got, bytes, options.clone(), &embedding)?;
+        let arrived = Arrived::of_frame_supply(client, got, body, options.clone(), &embedding)?;
         let target = Target { to: Navigation::to(opened.url), inline: None, maker: None, step: Step::New, embedding: embedding.clone() };
         let seat = Seat { group: group.clone(), me, document: 0, depth: usize::from(opened.depth.max(1)), name: group.name(me) };
         // The page is not here, so nobody is its guest.

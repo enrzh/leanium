@@ -46,7 +46,7 @@ fn object(out: &mut Vec<u8>, places: &mut Vec<usize>, dictionary: &str, stream: 
 
 /// The file with a sheet for each picture, which is as wide as the sheet and
 /// begins at its top. `None` if one of them cannot be used.
-pub(crate) fn of_pictures(pictures: &[Vec<u8>]) -> Option<Vec<u8>> {
+pub fn of_pictures(pictures: &[Vec<u8>]) -> Option<Vec<u8>> {
     let mut out = b"%PDF-1.4\n".to_vec();
     let mut places = Vec::new();
     // Objects 1 and 2, then three for each sheet.

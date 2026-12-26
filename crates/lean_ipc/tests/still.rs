@@ -364,6 +364,8 @@ fn decoders_and_loudspeakers() {
 fn words_about_far_frames() {
     use lean_ipc::act::Tell;
     use lean_ipc::far_frame::{block, Letter, Near, Opened, Place, Screen, State, Word, MAX_FRAMES, MAX_LETTER, MAX_PIXELS};
+    use lean_ipc::paper::Sheets;
+    use lean_ipc::turn::Turn;
     let window = Window { width: 300.0, height: 150.0, scale: 2.0 };
     let around = vec![
         Near { id: 0, around: None, name: String::new(), origin: Some(Some("http://a.test".into())) },
@@ -386,10 +388,10 @@ fn words_about_far_frames() {
         window,
         dark: true,
         images: true,
-        length: 3,
     };
     let letter = Letter { from: 2, to: 0, by: 1, origin: String::new(), target: "*".into(), port: Some("0>2.1".into()), text: "\"hi\"".into() };
     let state = State { document: 1, loads: 1, busy: true, scroll: (0.0, 5.0), most: (0.0, 9.0), ..State::default() };
+    let sheets = Sheets { name: "a.pdf".into(), scale: 1.5, all: vec![(0.0, 600, 1025)], places: vec![Place::new(1, [1.0, 2.0, 3.0, 4.0])] };
     for word in [
         Word::Size(window),
         Word::Shown(true),
@@ -403,7 +405,13 @@ fn words_about_far_frames() {
         Word::Around(around),
         Word::Close,
         Word::Claim(2),
-        Word::Places(vec![Place { frame: 1, area: [1.0, 2.0, 3.0, 4.0], clip: [1.0, 2.0, 2.0, 0.0], fixed: true }]),
+        Word::Places(vec![Place { frame: 1, area: [1.0, 2.0, 3.0, 4.0], clip: [1.0, 2.0, 2.0, 0.0], turn: Turn::new([0.0, 1.0, -1.0, 0.0]), fixed: true }]),
+        Word::Detail(2.0),
+        Word::Paper(1.5),
+        Word::Sheet(None),
+        Word::Sheet(Some((1, 2))),
+        Word::Printed(300, 150),
+        Word::Sheets(Box::new(sheets.clone())),
         Word::Open(Box::new(opened)),
         Word::Choose(Some(1)),
         Word::Taken,
@@ -420,6 +428,8 @@ fn words_about_far_frames() {
         Word::Origin(None),
         Word::Home(Box::default()),
         Word::Bytes(vec![1, 2, 3]),
+        Word::All(None),
+        Word::All(Some("broken off".into())),
         Word::Pixels(vec![0; 8]),
         Word::Letter(Box::new(letter.clone())),
     ] {
@@ -429,11 +439,21 @@ fn words_about_far_frames() {
     assert!(is_refused(&Up::Far(Word::Picture(0, 1))) && is_refused(&Up::Far(Word::Picture(MAX_PIXELS, 2))));
     let many = Word::Places(vec![Place::new(1, [0.0; 4]); MAX_FRAMES + 1]);
     assert!(matches!(hostile(&Up::Far(many), |_| {}), Ok(Up::Far(Word::Places(all))) if all.len() == MAX_FRAMES));
+    // Strips of a sheet, and none that it does not have.
+    assert_eq!([sheets.strip(0, 0), sheets.strip(0, 1), sheets.strip(0, 2), sheets.strip(1, 0), sheets.strip(0, u32::MAX)], [Some((600, 1024)), Some((600, 1)), None, None, None]);
+    for wrong in [Sheets { scale: 0.0, ..sheets.clone() }, Sheets { all: vec![(0.0, 1 << 16, 1 << 16)], ..sheets.clone() }] {
+        assert!(is_refused(&Up::Far(Word::Sheets(Box::new(wrong)))));
+    }
     // In a frame at 10,20 that is as large as what is seen of it.
-    let inner = Place::new(1, [50.0, -5.0, 100.0, 40.0]).within([10.0, 20.0, 80.0, 30.0]);
-    assert_eq!(inner, Place { frame: 1, area: [60.0, 15.0, 100.0, 40.0], clip: [60.0, 20.0, 30.0, 30.0], fixed: false });
-    assert_eq!(inner.within([100.0, 0.0, 200.0, 35.0]).clip, [160.0, 20.0, 30.0, 15.0]);
-    assert_eq!(inner.within([0.0, 0.0, 20.0, 20.0]).clip[2..], [0.0, 0.0]);
+    let inner = Place::new(1, [50.0, -5.0, 100.0, 40.0]).within(&Place::new(2, [10.0, 20.0, 80.0, 30.0]));
+    assert_eq!(inner, Place { frame: 1, area: [60.0, 15.0, 100.0, 40.0], clip: [60.0, 20.0, 30.0, 30.0], turn: None, fixed: false });
+    // One in a frame that is twice as large on the page.
+    let outer = Place::turned(2, [10.0, 20.0, 80.0, 30.0], Turn::new([2.0, 0.0, 0.0, 2.0]));
+    assert_eq!(outer.clip, [10.0, 20.0, 160.0, 60.0]);
+    let large = Place::new(1, [50.0, 5.0, 100.0, 40.0]).within(&outer);
+    assert_eq!((large.area, large.turn, large.clip), ([110.0, 30.0, 100.0, 40.0], outer.turn, [110.0, 30.0, 60.0, 50.0]));
+    assert_eq!(inner.within(&Place::new(3, [100.0, 0.0, 200.0, 35.0])).clip, [160.0, 20.0, 30.0, 15.0]);
+    assert_eq!(inner.within(&Place::new(3, [0.0, 0.0, 20.0, 20.0])).clip[2..], [0.0, 0.0]);
     let blocks: Vec<_> = (1..4).filter_map(block).collect();
     assert!(blocks.len() == 3 && blocks.windows(2).all(|b| b[0].end == b[1].start) && block(u32::MAX).is_none());
     assert!(letter.fits() && !Letter { text: "a".repeat(MAX_LETTER + 1), ..letter }.fits());

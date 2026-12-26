@@ -185,6 +185,45 @@ fn a_far_frame_is_where_a_transform_moves_it() {
     t.titled("press 30,20");
 }
 
+/// Half as large, a quarter to the right, and in a frame of the site of the page that is twice
+/// as large.
+const TURNED: Pages = &[
+    ("/", "", "<title>-</title><body style='background:#00f'>
+        <iframe src='FAR/halves' width=200 height=100 style='position:absolute;left:0;top:0;transform-origin:0 0;transform:scale(.5)'></iframe>
+        <iframe src='FAR/halves' width=200 height=100 style='position:absolute;left:300px;top:0;transform-origin:0 0;transform:rotate(90deg)'></iframe>
+        <iframe src='/near' width=100 height=50 style='position:absolute;left:350px;top:0;transform-origin:0 0;transform:scale(2)'></iframe>
+        <script>onmessage = (e) => document.title = e.data</script>"),
+    ("/near", "", "<iframe src='FAR/halves' width=200 height=100></iframe>"),
+    // The left half is red, the right one green.
+    ("/halves", "", "<body style='background:#f00'><div style='position:absolute;left:100px;top:0;width:100px;height:100px;background:#0f0'></div>
+        <script>onmousedown = (e) => top.postMessage(`press ${Math.round(e.clientX)},${Math.round(e.clientY)}`, '*')</script>"),
+];
+
+#[test]
+fn a_far_frame_is_scaled_and_turned() {
+    let mut t = Bench::open(TURNED);
+    // 100 by 50.
+    t.colored((25, 25), 0xff_0000);
+    t.colored((75, 25), 0x00_ff00);
+    t.colored((25, 60), 0x00_00ff);
+    t.click(30.0, 20.0);
+    t.titled("press 60,40");
+    // From 200 to 300, and 200 down.
+    t.colored((250, 50), 0xff_0000);
+    t.colored((250, 150), 0x00_ff00);
+    t.colored((190, 50), 0x00_00ff);
+    t.click(280.0, 60.0);
+    t.titled("press 60,20");
+    // The upper left quarter of it, as large as the whole.
+    t.colored((500, 80), 0xff_0000);
+    t.colored((540, 110), 0x00_00ff);
+    t.click(370.0, 40.0);
+    t.titled("press 10,20");
+    // It goes on moving.
+    t.eval("document.querySelector('iframe').style.transform = 'none'; 0");
+    t.colored((90, 90), 0xff_0000);
+}
+
 const INPUT: Pages = &[
     ("/", "", "<title>-</title><div style='height:50px'></div><iframe id=f src='FAR/field' width=300 height=200></iframe>
         <script>onkeydown = () => document.title = 'heard'; onmessage = (e) => document.title = e.data</script>"),
@@ -1030,4 +1069,235 @@ fn a_far_frame_stays_with_the_box_around_it() {
     t.colored((20, 220), 0xff_0000);
     t.click(120.0, 70.0);
     t.titled("click 20,20");
+}
+
+/// A far frame with one of a third site in it, and one that is out of sight.
+const PRINTED: Pages = &[
+    ("/", "", "<title>sheets</title><body style='background:#00f'><iframe src='FAR/red' width=300 height=200 style='margin:50px 0 0 20px'></iframe>
+        <iframe src='FAR/yellow' width=300 height=100 style='margin:1800px 0 200px 20px'></iframe>"),
+    ("/red", "", "<body style='background:#f00'><iframe src='THIRD/green' width=100 height=100 style='margin:50px'></iframe>"),
+    ("/green", "", "<body style='background:#0f0'>"),
+    ("/yellow", "", "<body style='background:#ff0'>"),
+];
+
+/// The pictures of a PDF file, one for each sheet, as pixels.
+fn sheets(pdf: &[u8]) -> Vec<lean_paint::Pixmap> {
+    let find = |from: usize, what: &[u8]| pdf[from..].windows(what.len()).position(|w| w == what).map(|at| from + at);
+    let number = |from: usize, what: &str| {
+        let at = find(from, what.as_bytes()).unwrap() + what.len();
+        pdf[at..].iter().take_while(|b| b.is_ascii_digit()).fold(0u32, |n, b| n * 10 + u32::from(b - b'0'))
+    };
+    let (mut all, mut at) = (Vec::new(), 0);
+    while let Some(image) = find(at, b"/Subtype /Image") {
+        let (width, height, length) = (number(image, "/Width "), number(image, "/Height "), number(image, "/Length ") as usize);
+        let from = find(image, b"stream\n").unwrap() + 7;
+        // What is in there is what a PNG file has.
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut chunk = |name: &[u8], data: &[u8]| {
+            png.extend((data.len() as u32).to_be_bytes());
+            let start = png.len();
+            png.extend([name, data].concat());
+            let sum = !png[start..].iter().fold(!0u32, |sum, b| (0..8).fold(sum ^ u32::from(*b), |s, _| (s >> 1) ^ (0xedb8_8320 & (s & 1).wrapping_neg())));
+            png.extend(sum.to_be_bytes());
+        };
+        let head = [&width.to_be_bytes()[..], &height.to_be_bytes(), &[8, 2, 0, 0, 0]].concat();
+        chunk(b"IHDR", &head);
+        chunk(b"IDAT", &pdf[from..from + length]);
+        chunk(b"IEND", &[]);
+        let images = lean_paint::ImageStore::new(0);
+        let id = images.add(png).unwrap();
+        let mut list = lean_paint::DisplayList::new();
+        list.image(id, lean_paint::Rect::new(0.0, 0.0, width as f32, height as f32), None, lean_paint::Sampling::Pixelated);
+        all.push(lean_paint::render(&list, &images, &lean_paint::FontContext::new(), width, height, 1.0, lean_paint::Color::WHITE).unwrap());
+        at = from + length;
+    }
+    all
+}
+
+#[test]
+fn far_frames_are_printed_with_the_page() {
+    let dir = std::env::temp_dir().join(format!("lean_window-far-print-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut t = Bench::with(PRINTED, Options { downloads: Some(dir.clone()), ..Options::default() });
+    t.colored((30, 60), 0xff_0000);
+    t.key("cmd+p");
+    let path = dir.join("sheets.pdf");
+    t.until("the file", |t| path.is_file() && t.b.downloads().running() == 0);
+    let sheets = sheets(&std::fs::read(&path).unwrap());
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(sheets.len() >= 2);
+    // One and a half pixels for each of the page, and hardly any at the edges is mixed.
+    let count = |color: [u8; 3]| sheets.iter().flat_map(|s| s.data().chunks(4)).filter(|p| p[..3] == color).count() as f32 / 2.25;
+    for (color, area) in [([255, 0, 0], 300.0 * 200.0 - 100.0 * 100.0), ([0, 255, 0], 100.0 * 100.0), ([255, 255, 0], 300.0 * 100.0)] {
+        let is = count(color);
+        assert!((is / area - 1.0f32).abs() < 0.05, "{color:?}: {is} instead of {area}");
+    }
+    // The page goes on, and so do its frames.
+    assert_eq!(t.eval("document.title"), "sheets");
+    t.colored((30, 60), 0xff_0000);
+}
+
+const AWAY: Pages = &[
+    ("/", "", "<title>-</title><body style='margin:0;height:9000px'><iframe src='FAR/red' style='border:0' width=300 height=200></iframe>
+        <div id=d style='position:absolute;left:0;top:0;width:50px;height:50px;background:#00f'></div>"),
+    ("/red", "", "<body style='background:#f00'>"),
+];
+
+const LAZY: Pages = &[
+    ("/", "", "<title>-</title><body style='margin:0;height:9000px'><iframe src='FAR/red' loading=lazy style='border:0;position:absolute;left:0;top:7000px' width=300 height=200></iframe>"),
+    ("/red", "", "<body style='background:#f00'>"),
+];
+
+#[test]
+fn a_lazy_far_frame_is_only_asked_for_once_it_is_near() {
+    let mut t = Bench::open(LAZY);
+    t.colored((250, 150), 0xff_ffff);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(t.eval("document.title"), "-");
+    assert!(t.sent.lock().unwrap().iter().all(|s| s.0 != "/red"));
+    t.eval("scrollTo(0, 7000); 0");
+    t.colored((250, 150), 0xff_0000);
+}
+
+#[test]
+fn a_far_frame_that_was_out_of_sight_is_seen_again() {
+    let mut t = Bench::open(AWAY);
+    t.colored((250, 150), 0xff_0000);
+    t.eval("scrollTo(0, 8000); 0");
+    t.colored((250, 150), 0xff_ffff);
+    // Its row is made anew, for which its picture is needed again.
+    t.eval("d.style.background = '#0f0'; 0");
+    t.eval("scrollTo(0, 0); 0");
+    t.colored((20, 20), 0x00_ff00);
+    t.colored((250, 150), 0xff_0000);
+}
+
+/// The processes of pages and frames that this one has.
+fn processes() -> usize {
+    let own = std::process::id().to_string();
+    let all = Command::new("/usr/bin/pgrep").args(["-P", &own, "leanium-page"]).output().unwrap();
+    String::from_utf8_lossy(&all.stdout).lines().count()
+}
+
+const BOXES: Pages = &[
+    ("/", "", "<title>-</title><iframe src='FAR/open'></iframe><script>
+        const heard = [];
+        onmessage = (e) => heard.push(`${e.origin === 'FAR' ? 'far' : e.origin} ${e.data}`);
+        const add = (path) => {
+            const f = document.createElement('iframe');
+            f.sandbox = 'allow-scripts';
+            f.src = 'FAR' + path;
+            document.body.append(f);
+        };</script>"),
+    ("/open", "", "<script>onmessage = () => {}; const c = new BroadcastChannel('c'); c.onmessage = (e) => parent.postMessage('heard ' + e.data, '*')</script>"),
+    ("/boxed", "", "<script>
+        const c = new BroadcastChannel('c'), can = [];
+        c.onmessage = (e) => parent.postMessage('heard ' + e.data, '*');
+        const may = (what, f) => { try { f(); can.push(what); } catch {} };
+        onmessage = (e) => {
+            if (typeof e.data !== 'number') return parent.postMessage('got ' + e.data + ' ' + e.origin, '*');
+            c.postMessage('cast');
+            const other = parent.frames[e.data];
+            may('document', () => other.document.title);
+            may('script', () => other.eval('1'));
+            may('storage', () => localStorage.length);
+            may('url', () => other.location.href);
+            other.postMessage('named', location.origin);
+            other.postMessage('named', 'FAR');
+            other.postMessage('any', '*');
+            parent.postMessage('can ' + can.join(), '*');
+        };</script>"),
+];
+
+#[test]
+fn sandboxed_frames_share_a_process_and_nothing_else() {
+    let mut t = Bench::open(BOXES);
+    t.steps();
+    let before = processes();
+    t.eval("add('/boxed'); add('/boxed'); 0");
+    t.until("the frames", |t| t.b.complete() && t.b.settled() && t.sent.lock().unwrap().iter().filter(|s| s.0 == "/boxed").count() == 2);
+    t.steps();
+    assert_eq!(processes(), before + 1, "not with the one that has an origin, but with each other");
+    t.eval("frames[1].postMessage(2, '*'); frames[2].postMessage(1, '*'); 0");
+    t.until("the answers", |t| t.eval("heard.length") == "4");
+    t.steps();
+    assert_eq!(t.eval("heard.sort().join('; ')"), "null can ; null can ; null got any null; null got any null");
+}
+
+const MANY: Pages = &[
+    ("/", "", "<title>-</title><body><script>
+        for (let n = 0; n < 14; n++) {
+            const f = document.createElement('iframe');
+            f.setAttribute('style', `position:absolute;left:0;top:${n * 2000}px;width:300px;height:200px`);
+            f.src = `http://s${n}.localhost:${location.port}/red`;
+            document.body.append(f);
+        }</script>"),
+    ("/red", "", "<body style='background:#f00'>"),
+];
+
+#[test]
+fn a_frame_that_the_user_looks_at_does_not_wait() {
+    // There are more sites than processes for them; the page has loaded all the same.
+    let mut t = Bench::open(MANY);
+    t.colored((250, 150), 0xff_0000);
+    for n in [13, 12, 6, 0] {
+        t.eval(&format!("scrollTo(0, {}); 0", n * 2000));
+        t.colored((250, 150), 0xff_0000);
+        assert_eq!(t.eval("scrollY"), (n * 2000).to_string());
+    }
+    // That of the page, one that may be ready for the next, and those that are ending.
+    t.until("no more processes than that", |_| processes() <= 14);
+}
+
+const NEEDED: Pages = &[
+    ("/", "", "<title>-</title><body><form id=form method=post target=posted></form><script>
+        const at = (n) => `http://s${n}.localhost:${location.port}`;
+        for (let n = 0; n < 14; n++) {
+            const f = document.createElement('iframe');
+            f.setAttribute('style', `position:absolute;left:0;top:${n * 2000}px;width:300px;height:200px`);
+            if (n === 1) f.name = 'posted'; else f.src = at(n) + '/red' + (n ? '' : '0');
+            document.body.append(f);
+        }
+        form.action = at(1) + '/post';
+        form.submit()</script>"),
+    ("/red0", "", "<body style='background:#f00'><script>onmousedown = () => document.body.style.background = '#0f0'</script>"),
+    ("/red", "", "<body style='background:#f00'><script>onmousedown = () => document.body.style.background = '#0f0'</script>"),
+    ("/post", "", "<body style='background:#ff0'>"),
+];
+
+#[test]
+fn a_frame_that_is_needed_keeps_its_process() {
+    let mut t = Bench::open(NEEDED);
+    let times = |t: &Bench, path: &str| t.sent.lock().unwrap().iter().filter(|s| s.0 == path).count();
+    t.colored((250, 150), 0xff_0000);
+    t.click(100.0, 100.0);
+    t.colored((250, 150), 0x00_ff00);
+    t.eval("scrollTo(0, 2000); 0");
+    t.colored((250, 150), 0xff_ff00);
+    // All others come and go meanwhile.
+    for n in (2..14).chain(2..14) {
+        t.eval(&format!("scrollTo(0, {}); 0", n * 2000));
+        t.colored((250, 150), 0xff_0000);
+    }
+    assert!(times(&t, "/red") > 12);
+    t.eval("scrollTo(0, 0); 0");
+    t.colored((250, 150), 0x00_ff00);
+    t.eval("scrollTo(0, 2000); 0");
+    t.colored((250, 150), 0xff_ff00);
+    assert_eq!((times(&t, "/red0"), times(&t, "/post")), (1, 1));
+    // With one more pressed in each of ten others nobody can go: the next one waits.
+    for n in 2..12 {
+        t.eval(&format!("scrollTo(0, {}); 0", n * 2000));
+        t.colored((250, 150), 0xff_0000);
+        t.click(100.0, 100.0);
+        t.colored((250, 150), 0x00_ff00);
+    }
+    t.eval("scrollTo(0, 24000); 0");
+    t.steps();
+    std::thread::sleep(Duration::from_secs(1));
+    t.steps();
+    t.colored((250, 150), 0xff_ffff);
+    // Until one is taken away.
+    t.eval("document.querySelector('iframe').remove(); 0");
+    t.colored((250, 150), 0xff_0000);
 }

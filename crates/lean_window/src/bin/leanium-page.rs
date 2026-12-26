@@ -36,7 +36,7 @@ use lean_shell::dialogs::{Answer, Dialogs};
 use lean_shell::far;
 use lean_shell::security::{Judge, Permission, Pieces};
 use lean_shell::session::{
-    screen_told, supply, Arrived, Cancel, Command, FullscreenAnswer, PageSession, SessionOptions, Supplied, Supply, Update, Whole,
+    screen_told, supply, Arrived, Cancel, Command, FullscreenAnswer, PageSession, SessionOptions, Sheets, Supplied, Supply, Update, Whole,
 };
 use lean_shell::Viewport;
 use lean_window::far_page::{cover, Rooms};
@@ -46,6 +46,7 @@ use lean_window::pads::Pads;
 use lean_window::repeat::Repeats;
 use lean_window::resting::Resting;
 use lean_window::scene::{row_area, Geometry};
+use lean_window::sheets;
 use lean_window::outbox::Outbox;
 use lean_window::streams::Streams;
 use lean_window::tiles::TILE;
@@ -483,6 +484,7 @@ fn show(open: Open, body: Supplied, port: &Port, (messages, bell): (&Messages, m
         pads: Pads::default(),
         repeats: Repeats::default(),
         places: Vec::new(),
+        sheets: None,
         marks: Marks::default(),
         bars: Vec::new(),
         generation: 0,
@@ -598,6 +600,10 @@ fn show(open: Open, body: Supplied, port: &Port, (messages, bell): (&Messages, m
                     page.session.command(Command::Fullscreen(answer), Instant::now());
                 }
             }
+            Some((0, Down::Far(Word::Sheet(at)))) => {
+                page.sheet(at)?;
+                continue;
+            }
             // About a frame that is gone.
             Some((_, Down::Far(_))) => {}
             Some((_, Down::Socket(_) | Down::Decoder(_) | Down::Decoded(_) | Down::Speaker(_) | Down::Kept(_) | Down::Note(_) | Down::Cast(_) | Down::Serve(_) | Down::Work(_) | Down::Done | Down::Bye)) => {}
@@ -634,6 +640,8 @@ struct Page<'a, 'p> {
     repeats: Repeats,
     /// Where frames were then that other processes show.
     places: Vec<Place>,
+    /// What is printed and is not all sent yet.
+    sheets: Option<Box<Sheets>>,
     /// What was sent last of what is drawn over the page.
     marks: Marks,
     /// The scrollbars that were sent with them.
@@ -755,6 +763,11 @@ impl Page<'_, '_> {
                 }
             }
         }
+        // One at a time.
+        if let Some(sheets) = self.session.take_sheets().filter(|_| self.sheets.is_none()) {
+            send(self.port, 0, Up::Far(Word::Sheets(Box::new(sheets::told(&sheets)))))?;
+            self.sheets = Some(sheets);
+        }
         let now = Instant::now();
         let quiet = !(self.visible && (self.unsent || self.session.is_dirty() || self.session.wants_animation())) && !self.session.is_fetching()
             && self.session.wake_at(now).is_none_or(|at| at > now + QUIET)
@@ -774,6 +787,16 @@ impl Page<'_, '_> {
             send(self.port, self.command, Up::Done { quiet })?;
         }
         Ok(())
+    }
+
+    /// Sends a strip of a sheet, or drops all of them.
+    fn sheet(&mut self, at: Option<(u32, u32)>) -> Result<(), String> {
+        let Some(at) = at else {
+            self.sheets = None;
+            return Ok(());
+        };
+        let Some(words) = self.sheets.as_ref().and_then(|s| sheets::strip(&self.rasterizer, s, at)) else { return Ok(()) };
+        words.into_iter().try_for_each(|word| send(self.port, 0, Up::Far(word)))
     }
 
     /// Where the address leads in the document.
@@ -845,11 +868,13 @@ fn paint(session: &PageSession<'_>, rasterizer: &Rasterizer, window: Window, (la
     let (width, all) = laid.content;
     let height = all.saturating_sub(row.saturating_mul(TILE)).min(TILE);
     let geometry = Geometry { content: laid.content, scale: window.scale, shift: 0 };
+    let mut has_holes = false;
     let recorded = (height > 0).then(|| {
         let area = row_area(&geometry, row);
         // What fills the screen is fixed; the browser has the page at its top then.
         let view = View { viewport: pads.window(), clip: area, fixed: session.fills_screen() };
         let has_far = session.far_frames().iter().any(|f| !f.fixed && f.clip[1] < area.bottom() && f.clip[1] + f.clip[3] > area.y);
+        has_holes = has_far;
         session.paint(|result, fonts, images| {
             let mut list = pads.without(result, fonts, &view);
             let white = has_far.then(|| {
@@ -863,10 +888,11 @@ fn paint(session: &PageSession<'_>, rasterizer: &Rasterizer, window: Window, (la
             (list, assets, white)
         })
     });
-    // One with holes for far frames is painted twice, so that is not looked at here.
-    let base = (width, height, window.scale, laid.background);
-    let plain = recorded.as_ref().and_then(Option::as_ref).filter(|(_, _, white)| white.is_none()).map(|(list, ..)| list);
-    if plain.zip(known).is_some_and(|(list, look)| repeats.is_same(row, base, list, look)) {
+    // One with holes for far frames differs only there from what is painted with white, so it
+    // is enough to know that there are any.
+    let base = (width, height, window.scale, laid.background | u32::from(has_holes) << 24);
+    let drawn = recorded.as_ref().and_then(Option::as_ref).map(|(list, ..)| list);
+    if drawn.zip(known).is_some_and(|(list, look)| repeats.is_same(row, base, list, look)) {
         return send(port, about, Up::Picture(News::Same));
     }
     let [_, r, g, b] = laid.background.to_be_bytes();
@@ -875,20 +901,18 @@ fn paint(session: &PageSession<'_>, rasterizer: &Rasterizer, window: Window, (la
         let pixmap = rasterizer.render_region(list, assets, window.scale, Color::rgb(r, g, b), region).ok()?;
         Some(pixmap.data().to_vec())
     };
-    let mut plain = None;
+    let mut drawn = None;
     let pixels = recorded.flatten().and_then(|(list, assets, white)| {
         let mut pixels = render(&list, &assets)?;
-        if white.is_none() {
-            plain = Some(list);
-        }
         if let Some((list, assets)) = white {
             // The browser has the rest of the picture.
             cover(&mut pixels, &render(&list, &assets)?);
         }
+        drawn = Some(list);
         Some(pixels)
     });
     let look = pixels.as_ref().map(|p| scene::look(&scene::looks(p, width)));
-    if let (Some(list), Some(look)) = (plain, look) {
+    if let (Some(list), Some(look)) = (drawn, look) {
         repeats.put(row, base, list, look);
     }
     if known.is_some() && known == look {

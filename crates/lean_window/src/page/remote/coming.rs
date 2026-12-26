@@ -1,7 +1,7 @@
-//! The document of a page on its way to the process that shows it. The browser has seen the
-//! head of the answer and knows that it is a page; from then on its bytes go over as they
-//! come, on a thread of their own, as the thread of the page answers meanwhile what the
-//! process asks for.
+//! The document of a page, or of a frame of another site, on its way to the process that
+//! shows it. The browser has seen the head of the answer and knows that it is a page; from
+//! then on its bytes go over as they come, on a thread of their own, as the thread of the page answers meanwhile what the
+//! process asks for. That of a frame waits until there is a process for it.
 //!
 //! What waits here has a limit: that of the connection, and [a little](PageBody::next_piece)
 //! that has come from the network. A process that does not read makes the server wait.
@@ -32,13 +32,22 @@ impl Way {
     }
 }
 
+/// What goes over.
+pub(super) enum Part {
+    Bytes(Vec<u8>),
+    /// That was all, or it has broken off for this reason.
+    End(Option<String>),
+}
+
 /// Ends the request when it is dropped, if the document is not all there by then.
 pub(super) struct Coming {
     cancel: CancelHandle,
 }
 
 impl Coming {
-    pub fn start(mut body: PageBody, port: Port, way: Arc<Way>, mailbox: Arc<Mailbox>) -> Result<Coming, String> {
+    /// `first` goes before the bytes, and `say` makes a message of each part, both with what
+    /// they are about.
+    pub fn start(first: Option<(u64, Down)>, mut body: PageBody, port: Port, way: Arc<Way>, mailbox: Arc<Mailbox>, say: impl Fn(Part) -> (u64, Down) + Send + 'static) -> Result<Coming, String> {
         let cancel = body.cancel_handle();
         let stop = cancel.clone();
         way.going.store(true, Ordering::Release);
@@ -50,12 +59,12 @@ impl Coming {
                 theirs.waits.store(false, Ordering::Release);
                 piece
             };
-            let mut is_there = true;
+            let mut is_there = first.is_none_or(|first| hand(&port, first, &stop));
             while let Some(bytes) = is_there.then(|| next(&mut body)).flatten() {
-                is_there = bytes.chunks(MAX_DATA).all(|piece| hand(&port, Down::Data(piece.to_vec()), &stop));
+                is_there = bytes.chunks(MAX_DATA).all(|piece| hand(&port, say(Part::Bytes(piece.to_vec())), &stop));
             }
             if is_there {
-                hand(&port, Down::All(body.end().err()), &stop);
+                hand(&port, say(Part::End(body.end().err())), &stop);
             }
             theirs.going.store(false, Ordering::Release);
             // The page may be quiet now.
@@ -80,13 +89,13 @@ impl Drop for Coming {
 }
 
 /// Waits for as long as the process does not read. `false` if it never will.
-fn hand(port: &Port, message: Down, stop: &CancelHandle) -> bool {
+fn hand(port: &Port, (about, message): (u64, Down), stop: &CancelHandle) -> bool {
     let message: FromBrowser<Down> = Sent::Own(message);
     loop {
         if stop.is_cancelled() {
             return false;
         }
-        match port.send(0, &message) {
+        match port.send(about, &message) {
             Err(SendError::Full) => {
                 port.flush(Duration::from_millis(100));
             }

@@ -15,6 +15,13 @@ impl Arrived {
         Ok((self.into_whole(max)?, referrer))
     }
 
+    /// The same at once, with the body to be read while it arrives.
+    pub(crate) fn into_framed_parts(self, max: usize) -> Result<(Whole, PageBody, String), String> {
+        let referrer = self.referrer.clone();
+        let (whole, body) = self.into_parts(max)?;
+        Ok((whole, body, referrer))
+    }
+
     /// In a page process: has the browser fetch the document of a frame, if it
     /// is on the web. Else `None`.
     pub(super) fn fetch_framed(
@@ -36,6 +43,20 @@ impl Arrived {
     /// In a page process: the document of a frame that the browser has fetched, or
     /// word that another process has it.
     pub(crate) fn of_frame(client: &Arc<Client>, got: Got, bytes: Vec<u8>, options: SessionOptions, frame: &Embedding) -> Result<Arrived, String> {
+        let kind = got.shown.as_ref().map_or(0, |shown| shown.kind);
+        let mut incoming = Incoming::of(bytes, whole::kind_of(kind));
+        incoming.check(got.charset.as_deref())?;
+        Self::of_frame_with(client, got, incoming, options, frame)
+    }
+
+    /// The same for one that is still arriving there. The browser has looked at how it
+    /// begins, as for a page.
+    pub(crate) fn of_frame_supply(client: &Arc<Client>, got: Got, body: Supplied, options: SessionOptions, frame: &Embedding) -> Result<Arrived, String> {
+        let kind = got.shown.as_ref().map_or(0, |shown| shown.kind);
+        Self::of_frame_with(client, got, Incoming::supplied(body, whole::kind_of(kind)), options, frame)
+    }
+
+    fn of_frame_with(client: &Arc<Client>, got: Got, incoming: Incoming, options: SessionOptions, frame: &Embedding) -> Result<Arrived, String> {
         let shown = got.shown.ok_or("this is not the document of a frame")?;
         let far = (shown.kind == FAR).then(|| Far { frame: shown.document, origin: Some(shown.referrer.clone()).filter(|o| !o.is_empty()) });
         let at = match &far {
@@ -44,8 +65,6 @@ impl Arrived {
             None => Url::parse(&got.final_url),
         };
         let at = at.map_err(|e| e.to_string())?;
-        let mut incoming = Incoming::of(bytes, whole::kind_of(shown.kind));
-        incoming.check(got.charset.as_deref())?;
         // Where it came from is for the browser to know.
         let security = frame.document(&at, &got.headers, Some(AddressSpace::Public));
         let security = if far.is_some() { security } else { security.numbered(shown.document) };

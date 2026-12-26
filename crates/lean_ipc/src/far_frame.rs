@@ -16,7 +16,7 @@
 //! ```text
 //! page around it              browser                process of the frame
 //!   Claim, Size, Shown ... ---->
-//!                                 Open, Bytes ... ------------->
+//!                                 Open, Bytes ... All --------->
 //!                                 Size, Shown, Focus ... ------>
 //!   Act (for that frame) ------>  Act, from its own list ------>
 //!   Kept, or               <------------------------------- Kept, Out
@@ -43,8 +43,10 @@ use crate::act::{Act, Tell, MAX_PASTE};
 use crate::favor::{Favor, List};
 use crate::frame::Rule;
 use crate::frame_want::{Lets, MAX_LET, MAX_LET_ORIGIN, MAX_SANDBOX, MAX_SANDBOXES};
+use crate::paper::Sheets;
 use crate::still::Window;
-use crate::want::{Got, MAX_GOT, MAX_HEAD, MAX_HEADER, MAX_HEADERS, MAX_SMALL, MAX_URL};
+use crate::turn::{around, both, led, Turn};
+use crate::want::{Got, MAX_GOT, MAX_HEAD, MAX_HEADER, MAX_HEADERS, MAX_REASON, MAX_SMALL, MAX_URL};
 use crate::wire::{Fault, Reader, Writer};
 
 /// Longest piece of a document or a picture.
@@ -93,8 +95,10 @@ pub struct Near {
 pub struct Place {
     /// Its number.
     pub frame: u32,
-    /// What its document fills.
+    /// What its document fills: where its top left corner is, and its own size.
     pub area: [f32; 4],
+    /// How it is scaled and turned around that corner.
+    pub turn: Option<Turn>,
     /// Outside of this it is not seen: the frames around it end there that the same
     /// process shows.
     pub clip: [f32; 4],
@@ -105,14 +109,22 @@ pub struct Place {
 impl Place {
     /// One that nothing cuts off.
     pub fn new(frame: u32, area: [f32; 4]) -> Place {
-        Place { frame, area, clip: area, fixed: false }
+        Place::turned(frame, area, None)
+    }
+
+    /// The same for one that is scaled or turned around its top left corner.
+    pub fn turned(frame: u32, area: [f32; 4], turn: Option<Turn>) -> Place {
+        Place { frame, area, turn, clip: around(turn, area), fixed: false }
     }
 
     /// The same as seen from around the frame that it is in, which is at `outer`.
     #[must_use]
-    pub fn within(self, outer: [f32; 4]) -> Place {
-        let moved = |[x, y, width, height]: [f32; 4]| [x + outer[0], y + outer[1], width, height];
-        Place { area: moved(self.area), clip: overlap(moved(self.clip), outer), ..self }
+    pub fn within(self, outer: &Place) -> Place {
+        let moved = |[x, y, width, height]: [f32; 4]| {
+            let (x, y) = led(outer.turn, (x, y));
+            [x + outer.area[0], y + outer.area[1], width, height]
+        };
+        Place { area: moved(self.area), turn: both(outer.turn, self.turn), clip: overlap(around(outer.turn, moved(self.clip)), outer.clip), ..self }
     }
 }
 
@@ -160,8 +172,6 @@ pub struct Opened {
     pub dark: bool,
     /// Pictures are loaded.
     pub images: bool,
-    /// Bytes that follow in [`Word::Bytes`].
-    pub length: u32,
 }
 
 /// How a frame is.
@@ -279,12 +289,22 @@ pub enum Word {
     Places(Vec<Place>),
 
     // From the browser to the frame.
-    /// The first word about a frame.
+    /// The first word about a frame. Its document follows as it comes from the server, in
+    /// [`Word::Bytes`] up to [`Word::All`].
     Open(Box<Opened>),
     /// An entry of the list was chosen, or none.
     Choose(Option<u32>),
     /// The last picture is taken in.
     Taken,
+    /// Its pictures have so many pixels for one of the screen, along each side: it is scaled
+    /// on the page.
+    Detail(f32),
+    /// The page is printed: one picture more, with so many pixels for a CSS pixel.
+    Paper(f32),
+
+    // From the browser to the page, about no frame, see [`crate::paper`].
+    /// The next strip of a sheet. With none the sheets are not needed any more.
+    Sheet(Option<(u32, u32)>),
 
     // From the frame, some of it also to the page around it.
     /// How it is.
@@ -301,12 +321,18 @@ pub enum Word {
     // From the browser to the page around it.
     /// It has a document of this origin now.
     Origin(Option<String>),
-    /// It has a document of the site of the page now, whose bytes follow.
+    /// It has a document of the site of the page now, which follows as after [`Word::Open`].
     Home(Box<Got>),
 
     // All that can wait.
+    /// The page, about no frame: it is laid out for paper.
+    Sheets(Box<Sheets>),
+    /// The picture for that has this size; the pixels follow.
+    Printed(u32, u32),
     /// Of a document.
     Bytes(Vec<u8>),
+    /// That was all of a document, or it has broken off for this reason.
+    All(Option<String>),
     /// Of a picture.
     Pixels(Vec<u8>),
     /// Script has written.
@@ -317,8 +343,41 @@ fn text(from: &mut Reader<'_>, max: usize) -> Result<String, Fault> {
     from.text(max, "text").map(str::to_owned)
 }
 
+fn read_size(from: &mut Reader<'_>) -> Result<(u32, u32), Fault> {
+    let (width, height) = (from.u32()?, from.u32()?);
+    let is_one = (1..=u64::from(MAX_PIXELS)).contains(&(u64::from(width) * u64::from(height)));
+    if is_one { Ok((width, height)) } else { Err(Fault::Value("size of a frame")) }
+}
+
 fn cut(text: &str, max: usize) -> &str {
     &text[..text.floor_char_boundary(max)]
+}
+
+fn four(from: &mut Reader<'_>) -> Result<[f32; 4], Fault> {
+    Ok([from.f32()?, from.f32()?, from.f32()?, from.f32()?])
+}
+
+pub(crate) fn write_places(to: &mut Writer, all: &[Place]) {
+    let all: Vec<_> = all.iter().take(MAX_FRAMES).collect();
+    to.list(&all, |to, place| {
+        to.u32(place.frame);
+        place.area.iter().chain(&place.clip).for_each(|v| to.f32(*v));
+        to.option(place.turn, |to, turn| turn.numbers().iter().for_each(|v| to.f32(*v)));
+        to.bool(place.fixed);
+    });
+}
+
+pub(crate) fn read_places(from: &mut Reader<'_>) -> Result<Vec<Place>, Fault> {
+    from.list(MAX_FRAMES, "frames", |from| {
+        Ok(Place {
+            frame: from.u32()?,
+            area: four(from)?,
+            clip: four(from)?,
+            // One that cannot be is none.
+            turn: from.option(four)?.and_then(Turn::new),
+            fixed: from.bool()?,
+        })
+    })
 }
 
 fn write_near(to: &mut Writer, all: &[Near]) {
@@ -364,7 +423,6 @@ impl Opened {
         self.window.write(to);
         to.bool(self.dark);
         to.bool(self.images);
-        to.u32(self.length);
     }
 
     fn read(from: &mut Reader<'_>) -> Result<Opened, Fault> {
@@ -384,7 +442,6 @@ impl Opened {
             window: Window::read(from)?,
             dark: from.bool()?,
             images: from.bool()?,
-            length: from.u32()?,
         })
     }
 }
@@ -475,7 +532,7 @@ impl Word {
     /// Whether it goes in the lane of what can wait. The order is only kept among
     /// those of one lane.
     pub(crate) fn is_bulk(&self) -> bool {
-        matches!(self, Word::Picture(..) | Word::Home(_) | Word::Bytes(_) | Word::Pixels(_) | Word::Letter(_))
+        matches!(self, Word::Picture(..) | Word::Home(_) | Word::Bytes(_) | Word::All(_) | Word::Sheets(_) | Word::Printed(..) | Word::Pixels(_) | Word::Letter(_))
     }
 
     /// For the urgent ones: the longest is input, a list or a form.
@@ -529,12 +586,7 @@ impl Word {
             }
             Word::Places(all) => {
                 to.u8(13);
-                let all: Vec<_> = all.iter().take(MAX_FRAMES).collect();
-                to.list(&all, |to, place| {
-                    to.u32(place.frame);
-                    place.area.iter().chain(&place.clip).for_each(|v| to.f32(*v));
-                    to.bool(place.fixed);
-                });
+                write_places(to, all);
             }
             Word::Open(opened) => {
                 to.u8(14);
@@ -584,7 +636,31 @@ impl Word {
                 to.u8(27);
                 to.u64(*turn);
             }
+            Word::Detail(times) => {
+                to.u8(28);
+                to.f32(*times);
+            }
+            Word::Paper(scale) => {
+                to.u8(29);
+                to.f32(*scale);
+            }
+            Word::Sheet(strip) => {
+                to.u8(30);
+                to.option(*strip, |to, (sheet, strip)| {
+                    to.u32(sheet);
+                    to.u32(strip);
+                });
+            }
             // Of the other lane.
+            Word::Printed(width, height) => {
+                to.u8(6);
+                to.u32(*width);
+                to.u32(*height);
+            }
+            Word::Sheets(sheets) => {
+                to.u8(7);
+                sheets.write(to);
+            }
             Word::Picture(width, height) => {
                 to.u8(0);
                 to.u32(*width);
@@ -606,6 +682,10 @@ impl Word {
                 to.u8(4);
                 letter.write(to);
             }
+            Word::All(why) => {
+                to.u8(5);
+                to.option(why.as_deref(), |to, why| to.text(cut(why, MAX_REASON)));
+            }
         }
     }
 
@@ -624,14 +704,7 @@ impl Word {
             10 => Word::Around(read_near(from)?),
             11 => Word::Close,
             12 => Word::Claim(from.u32()?),
-            13 => Word::Places(from.list(MAX_FRAMES, "frames", |from| {
-                Ok(Place {
-                    frame: from.u32()?,
-                    area: [from.f32()?, from.f32()?, from.f32()?, from.f32()?],
-                    clip: [from.f32()?, from.f32()?, from.f32()?, from.f32()?],
-                    fixed: from.bool()?,
-                })
-            })?),
+            13 => Word::Places(read_places(from)?),
             14 => Word::Open(Box::new(Opened::read(from)?)),
             15 => Word::Choose(from.option(Reader::u32)?),
             16 => Word::Taken,
@@ -649,6 +722,9 @@ impl Word {
             }
             26 => Word::Screen(Screen::read(from)?),
             27 => Word::Take(from.u64()?),
+            28 => Word::Detail(from.f32()?),
+            29 => Word::Paper(from.f32()?),
+            30 => Word::Sheet(from.option(|from| Ok((from.u32()?, from.u32()?)))?),
             _ => return Err(Fault::Value("word")),
         })
     }
@@ -656,17 +732,19 @@ impl Word {
     pub(crate) fn read_bulk(from: &mut Reader<'_>) -> Result<Word, Fault> {
         Ok(match from.u8()? {
             0 => {
-                let (width, height) = (from.u32()?, from.u32()?);
-                let area = u64::from(width) * u64::from(height);
-                if !(1..=u64::from(MAX_PIXELS)).contains(&area) {
-                    return Err(Fault::Value("size of a frame"));
-                }
+                let (width, height) = read_size(from)?;
                 Word::Picture(width, height)
             }
             1 => Word::Home(Box::new(Got::read(from)?)),
             2 => Word::Bytes(from.bytes(MAX_CHUNK, "document")?.to_vec()),
             3 => Word::Pixels(from.bytes(MAX_CHUNK, "picture")?.to_vec()),
             4 => Word::Letter(Box::new(Letter::read(from)?)),
+            5 => Word::All(from.option(|from| text(from, MAX_REASON))?),
+            6 => {
+                let (width, height) = read_size(from)?;
+                Word::Printed(width, height)
+            }
+            7 => Word::Sheets(Box::new(Sheets::read(from)?)),
             _ => return Err(Fault::Value("word")),
         })
     }

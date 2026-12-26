@@ -19,7 +19,7 @@ use crate::security::{Embedding, Origin, PageSecurity};
 use crate::session::{Arrived, Command, FullscreenAnswer, Key, Mods, MouseKind, Navigation, Overlay, PageSession, Reply, SessionOptions, Update};
 
 mod far;
-pub(crate) use far::{hear, near, spots, write_acts};
+pub(crate) use far::{drop_homes, hear, near, spots, write_acts};
 
 const FRAME: Duration = Duration::from_micros(16_667);
 /// A document waits this long for the size it is shown at.

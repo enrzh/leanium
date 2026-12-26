@@ -268,9 +268,24 @@ impl LayoutResult {
     /// with the transforms of the node and of everything around it: the box
     /// around the result.
     pub fn transformed(&self, node: NodeId, rect: Rect, index: &mut BoxIndex) -> Rect {
-        let Some(mut at) = self.boxes_of(node, index).first().copied() else {
+        let Some(all) = self.transform_of(node, index) else {
             return rect;
         };
+        let out = all.map_rect(&rect);
+        let finite = [out.x, out.y, out.width, out.height]
+            .iter()
+            .all(|v| v.is_finite());
+        if finite {
+            out
+        } else {
+            rect
+        }
+    }
+
+    /// What the transforms of a node and of everything around it do together to page
+    /// coordinates. `None` if there are none.
+    pub fn transform_of(&self, node: NodeId, index: &mut BoxIndex) -> Option<Affine> {
+        let mut at = self.boxes_of(node, index).first().copied()?;
         let mut all = Affine::IDENTITY;
         let mut turned = false;
         while at != NONE {
@@ -282,18 +297,7 @@ impl LayoutResult {
             }
             at = b.parent;
         }
-        if !turned {
-            return rect;
-        }
-        let out = all.map_rect(&rect);
-        let finite = [out.x, out.y, out.width, out.height]
-            .iter()
-            .all(|v| v.is_finite());
-        if finite {
-            out
-        } else {
-            rect
-        }
+        turned.then_some(all)
     }
 }
 
