@@ -159,3 +159,12 @@ fn commands_in_a_text_field() {
     let script = "RegExp.prototype.test = () => false; t.value = 'a\u{1f600}b'; t.setSelectionRange(3, 3); document.execCommand('delete'); t.value";
     assert_eq!(run(&mut js, script), "ab");
 }
+
+#[test]
+fn a_step_that_cannot_be_taken_back_leaves_the_caret() {
+    let mut js = page("<div id=h contenteditable><p>ab</p></div>");
+    run(&mut js, "t = h.firstChild.firstChild; s.collapse(t, 1); document.execCommand('insertParagraph'); 0");
+    let script = "t.data = ''; o = h.lastChild.firstChild; s.collapse(o, 1); was = h.innerHTML;
+        `${document.execCommand('undo')} ${h.innerHTML === was} ${s.focusNode === o} ${s.focusOffset}`";
+    assert_eq!(run(&mut js, script), "false true true 1");
+}

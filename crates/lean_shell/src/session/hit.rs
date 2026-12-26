@@ -18,6 +18,18 @@ use crate::places::{shift, Scrolls};
 /// Wheel events closer together than this belong to one movement.
 pub(super) const GESTURE: Duration = Duration::from_millis(200);
 
+fn is_in_line(display: Display) -> bool {
+    display.is_inline_level() || display == Display::Contents
+}
+
+/// What follows is in a line of its own, if there is something to be apart from.
+fn end_line(out: &mut String, ends: bool) {
+    if ends && !out.is_empty() && !out.ends_with('\n') {
+        out.truncate(out.trim_end_matches(' ').len());
+        out.push('\n');
+    }
+}
+
 /// Text that the user has selected on the page.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Selection {
@@ -525,6 +537,8 @@ impl PageSession<'_> {
             // What came first is known when the walk meets it.
             let mut open: Option<TextPosition> = None;
             let mut gap = false;
+            // What the last text is a line of.
+            let mut line = None;
             let mut done = false;
             walk_shown(doc, doc.root(), |n| {
                 if done {
@@ -535,7 +549,14 @@ impl PageSession<'_> {
                     if style.layout.display == Display::None {
                         return false;
                     }
-                    if !matches!(style.layout.display, Display::Inline | Display::Contents) || doc.tag(n) == Some(a::BR) {
+                    let is_seen = style.text.user_select != UserSelect::None && style.text.visibility == Visibility::Visible;
+                    if doc.tag(n) == Some(a::BR) {
+                        // One in front of what is selected is not.
+                        if open.is_some() && is_seen {
+                            end_line(&mut out, std::mem::take(&mut gap));
+                            out.push('\n');
+                        }
+                    } else if !is_in_line(style.layout.display) {
                         gap = true;
                     }
                     return true;
@@ -553,17 +574,18 @@ impl PageSession<'_> {
                 }
                 let style = doc.flat_parent(n).and_then(|p| styles.get(p));
                 if style.is_none_or(|s| s.text.user_select != UserSelect::None && s.text.visibility == Visibility::Visible) {
-                    if std::mem::take(&mut gap) && !out.is_empty() && !out.ends_with('\n') {
-                        out.truncate(out.trim_end_matches(' ').len());
-                        out.push('\n');
-                    }
+                    // Another block may have begun, or that of the last one ended.
+                    let own = |n: &NodeId| styles.get(*n).is_some_and(|s| !is_in_line(s.layout.display));
+                    let block = std::iter::successors(doc.flat_parent(n), |&n| doc.flat_parent(n)).find(own);
+                    gap |= std::mem::replace(&mut line, block) != block;
                     let folds = style.is_none_or(|s| {
                         matches!(s.text.white_space, lean_style::WhiteSpace::Normal | lean_style::WhiteSpace::Nowrap)
                     });
                     for c in text.get(start..end).unwrap_or("").chars() {
                         if !(folds && c.is_ascii_whitespace()) {
+                            end_line(&mut out, std::mem::take(&mut gap));
                             out.push(c);
-                        } else if !out.is_empty() && !out.ends_with([' ', '\n']) {
+                        } else if !gap && !out.is_empty() && !out.ends_with([' ', '\n']) {
                             out.push(' ');
                         }
                     }

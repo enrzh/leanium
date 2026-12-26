@@ -30,6 +30,8 @@ pub(in crate::session) struct Hosted {
     goal: Option<f32>,
     /// What an input method works on: the text, and where it is in that, in UTF-16.
     composing: Option<(NodeId, usize, usize)>,
+    /// What was there when it had last sent something.
+    composed: String,
     /// An input method works, also while there is nothing of it.
     composes: bool,
     /// Markup from the clipboard, while the key that pastes is handled.
@@ -544,7 +546,13 @@ impl PageSession<'_> {
         let host = self.host_now()?.node;
         let (at, keeps) = (self.chosen_in(host)?, self.keeps_space(host));
         let Engine::Still(d) = &mut self.engine else { return None };
-        let done = still(&mut self.input.hosted.still, &mut **d, at, keeps)?;
+        let Some(done) = still(&mut self.input.hosted.still, &mut **d, at, keeps) else {
+            // What it had done has been taken back, but the selection went along with that.
+            if d.selection().map(|s| (s.anchor, s.focus)) != Some(at) {
+                select_still(d, at);
+            }
+            return None;
+        };
         select_still(d, done.selected);
         // Nobody has written down what is different.
         (self.pending.all, self.pending.layout) = (true, true);
@@ -613,6 +621,10 @@ impl PageSession<'_> {
             return None;
         }
         let was = self.chosen_in(host)?;
+        if kind == "deleteByCut" && was.0 == was.1 {
+            // Not the letter in front of it.
+            return None;
+        }
         if let Some((step, back)) = deletes.filter(|d| was.0 == was.1 && d.0 == EditStep::Line) {
             let part = self.reach_in(host, step, back)?;
             if let Engine::Still(d) = &mut self.engine {
@@ -741,10 +753,19 @@ impl PageSession<'_> {
     }
 
     fn copy_host(&mut self, host: NodeId, cuts: bool) {
+        if !self.clipboard_event(host, if cuts { "cut" } else { "copy" }, None) {
+            return;
+        }
+        // Script may have selected something else for it. That is copied, as it is also what
+        // is cut.
+        let Some(host) = self.host_now().map(|h| h.node) else { return };
+        if self.is_dirty() {
+            self.refresh();
+        }
         self.mirror_host();
         let text = self.selected_text().unwrap_or_default();
         let html = self.chosen_in(host).map_or_else(String::new, |at| self.html_of(at.0, at.1));
-        if !self.clipboard_event(host, if cuts { "cut" } else { "copy" }, None) || (text.is_empty() && html.is_empty()) {
+        if text.is_empty() && html.is_empty() {
             return;
         }
         self.put_in_clipboard(text, html);
@@ -766,16 +787,29 @@ impl PageSession<'_> {
     }
 
     fn paste_in_host(&mut self, host: NodeId, text: String, html: Option<String>) {
-        let mut items = vec![("text/plain".to_owned(), text.clone())];
-        items.extend(html.clone().map(|h| ("text/html".to_owned(), h)));
-        let transfer = Transfer { items, ..Transfer::default() };
         if self.heard(&["paste"]) {
-            let event = TrustedEvent::new("paste", EventData::Clipboard(transfer.clone(), TransferAccess::Read));
+            let mut items = vec![("text/plain".to_owned(), text.clone())];
+            items.extend(html.clone().map(|h| ("text/html".to_owned(), h)));
+            let transfer = Transfer { items, ..Transfer::default() };
+            let event = TrustedEvent::new("paste", EventData::Clipboard(transfer, TransferAccess::Read));
             let out = self.stir(|js| js.dispatch(host.into(), &event)).unwrap_or_default();
             if out.default_prevented {
                 return self.show_host_caret();
             }
         }
+        self.insert_pasted(text, html);
+    }
+
+    /// Script may have led the keyboard elsewhere when it heard of it, as some do to
+    /// catch what is pasted: it goes there, as far as that takes it.
+    pub(super) fn insert_pasted(&mut self, text: String, html: Option<String>) {
+        let Some(host) = self.host_now() else {
+            return self.change_text("insertFromPaste", Some(&text), |t| t.insert(&text));
+        };
+        let (host, html) = (host.node, html.filter(|_| !host.plain));
+        let mut items = vec![("text/plain".to_owned(), text.clone())];
+        items.extend(html.clone().map(|h| ("text/html".to_owned(), h)));
+        let transfer = Transfer { items, ..Transfer::default() };
         let clean = html.map(|h| lean_dom::clean_html(&h, &|link| Url::parse(link).ok().map(|u| u.to_string())));
         let command = match clean.filter(|h| !h.trim().is_empty()) {
             Some(html) => EditCommand::Html(html),
@@ -810,10 +844,12 @@ impl PageSession<'_> {
         if self.host_now().map(|h| h.node) != Some(host) || !self.input.hosted.composes {
             return;
         }
-        let old = self.input.hosted.composing.take().filter(|&(node, _, to)| {
+        // Without what was sent before it goes where the caret is.
+        let old = self.input.hosted.composing.take().filter(|&(node, from, to)| {
             // The node may be gone, and its number that of another one.
+            let sent = &self.input.hosted.composed;
             self.host_of(node).is_some_and(|h| h.node == host)
-                && self.engine.doc(|d| connected(d, node) && d.text(node).is_some_and(|t| to_utf16(t, t.len()) >= to))
+                && self.engine.doc(|d| connected(d, node) && d.substring_data(node, from, to.saturating_sub(from)).is_ok_and(|t| t == *sent))
         });
         if let Some((node, from, to)) = old {
             let part = (Boundary::new(node, from), Boundary::new(node, to));
@@ -826,11 +862,15 @@ impl PageSession<'_> {
         let end = self.change_host("insertCompositionText", Some(text), None, &EditCommand::Compose(text.to_owned()));
         // Only if script has left it there.
         let end = end.map(|d| d.selected.1).filter(|e| self.chosen_in(host).is_some_and(|s| s.1 == *e));
-        if let Some(end) = end.filter(|_| !done) {
+        // An `input` listener may have ended it.
+        if let Some(end) = end.filter(|_| !done && self.input.hosted.composes) {
             let length = to_utf16(text, text.len());
-            let from = end.offset.saturating_sub(length);
-            if length > 0 && self.engine.doc(|d| d.is_text(end.node)) {
+            // With a line break in it, it is in more than one text.
+            let from = end.offset.checked_sub(length).filter(|_| length > 0 && !text.contains(['\n', '\r']));
+            let sent = from.and_then(|from| self.engine.doc(|d| d.substring_data(end.node, from, length).ok()));
+            if let (Some(from), Some(sent)) = (from, sent) {
                 self.input.hosted.composing = Some((end.node, from, end.offset));
+                self.input.hosted.composed = sent;
                 if let Some(caret) = caret.filter(|c| *c < text.len()) {
                     self.choose_in_page(collapsed(Boundary::new(end.node, from + to_utf16(text, caret))));
                 }

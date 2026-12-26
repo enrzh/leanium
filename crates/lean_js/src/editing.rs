@@ -114,6 +114,9 @@ fn change(
             if done.selected != at || done.changed {
                 state.select_points(Some(done.selected));
             }
+        } else if selected(&state.doc) != Some(at) {
+            // What it had done has been taken back, but the selection went along with that.
+            state.select_points(Some(at));
         }
         done
     };

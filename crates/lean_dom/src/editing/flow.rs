@@ -154,7 +154,7 @@ pub(crate) fn cluster_ahead(text: &str) -> usize {
     let mut last = first;
     for (i, c) in all.take(64) {
         let flags = is_flag(first) && is_flag(c) && i == first.len_utf8();
-        let lines = first == '\r' && c == '\n';
+        let lines = last == '\r' && c == '\n';
         let held = !is_space(last) && (joins(c) || last == '\u{200d}');
         if !flags && !lines && !held {
             return i;
