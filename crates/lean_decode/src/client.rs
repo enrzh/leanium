@@ -75,6 +75,10 @@ fn program() -> Option<PathBuf> {
         dir = dir.parent()?;
     } else if let Some(build) = dir.ancestors().nth(3).filter(|build| dir.ends_with("out") && build.ends_with("build")) {
         dir = build.parent()?;
+    } else if dir.ends_with("Contents/MacOS") {
+        // In an app it has a folder of its own. In that of the browser the system takes it for
+        // the app itself, and PDFKit registers that with a service which the fence keeps away.
+        return Some(dir.with_file_name("Helpers").join(PROGRAM));
     }
     Some(dir.join(PROGRAM))
 }

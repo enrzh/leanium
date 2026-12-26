@@ -24,6 +24,8 @@ ROOT = Path(__file__).resolve().parent.parent
 IDENTIFIER = "de.aiity.leanium"
 # The first is the program of the bundle, the others are its helpers.
 PROGRAMS = ["leanium-window", "leanium-watch", "leanium-page", "leanium-decode", "leanium-gpu"]
+# Not beside the others: see `program` in crates/lean_decode/src/client.rs.
+APART = {"leanium-decode": "Helpers"}
 
 
 def version():
@@ -162,10 +164,12 @@ def main():
         programs = new / "Contents/MacOS"
         resources = new / "Contents/Resources"
         programs.mkdir(parents=True)
+        places = {name: new / "Contents" / APART.get(name, "MacOS") / name for name in PROGRAMS}
         resources.mkdir()
         for name in PROGRAMS:
-            shutil.copyfile(args.bin / name, programs / name)
-            (programs / name).chmod(0o755)
+            places[name].parent.mkdir(exist_ok=True)
+            shutil.copyfile(args.bin / name, places[name])
+            places[name].chmod(0o755)
         with open(new / "Contents/Info.plist", "wb") as file:
             plistlib.dump(info(version()), file)
         make_icns(work, resources / "Leanium.icns")
@@ -173,7 +177,7 @@ def main():
         # leanium-page, leanium-decode and leanium-gpu fence themselves in and need no entitlement.
         sign = ["codesign", "--force", "--sign", "-"]
         for name in PROGRAMS[1:]:
-            subprocess.run(sign + [str(programs / name)], check=True)
+            subprocess.run(sign + [str(places[name])], check=True)
         subprocess.run(sign + [str(new)], check=True)
         subprocess.run(["codesign", "--verify", "--deep", "--strict", str(new)], check=True)
         if app.exists():
