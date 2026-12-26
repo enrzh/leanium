@@ -8,6 +8,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use lean_ipc::access::Touch;
 use lean_net::{OnLocked, Profile, ProfileOptions};
 use lean_window::input::{parse_key, Key, Mods};
 use lean_window::{Browser, Options, Placement, Wish};
@@ -348,4 +349,29 @@ fn private_windows_go_last_or_first() {
     t.key(0, "cmd+n");
     let o = t.grant(0);
     assert!(!t.all[o].is_private() && house.count() == 1 && dir.0.join("own-running").exists());
+}
+
+#[test]
+fn deleting_the_history_takes_closed_tabs_from_all_ordinary_windows() {
+    let ((site, _), dir) = (serve(), Dir::new("forget"));
+    let mut t = Bench::new(Options { profile: dir.profile(), ..Options::default() });
+    t.open(0, &format!("{site}/stays"));
+    t.open(0, &format!("{site}/closed"));
+    t.all[0].close_tab(1, Instant::now());
+    t.key(0, "cmd+shift+n");
+    let p = t.grant(0);
+    t.all[p].read_aloud(true);
+    t.open(p, "about:settings");
+    let button = |b: &Browser| b.reading().and_then(|r| r.find("Button", "Delete all")).map(|(id, _)| id);
+    t.until("the button", |all| button(&all[p]).is_some());
+    let id = button(&t.all[p]).unwrap();
+    assert!(t.all[p].reader_wants(id, Touch::Focus, Instant::now()));
+    t.settle();
+    t.key(p, "Enter");
+    let (key, mods) = parse_key("Enter").unwrap();
+    t.all[p].key_up(&key, mods);
+    t.until("it is deleted", |all| all[p].window_title().contains("History deleted"));
+    t.key(0, "cmd+shift+t");
+    assert!(t.all[0].take_wish().is_none() && t.all[0].window_title().contains("no closed tab"));
+    assert_eq!((t.all[0].tab_count().0, t.all[0].url()), (1, format!("{site}/stays").as_str()));
 }

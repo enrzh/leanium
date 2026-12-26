@@ -541,6 +541,18 @@ impl House {
         kept.session.clear();
     }
 
+    /// The same for the ordinary windows, whichever house this is; and what the last of them has
+    /// had, if all of them are closed, is not there after the next start.
+    pub(super) fn forget_all_closed(&self) {
+        let root = self.root();
+        root.forget_closed();
+        let kept = &mut *root.kept.borrow_mut();
+        kept.windows.retain(|w| w.open);
+        if kept.owns && kept.windows.is_empty() {
+            let _ = root.shared.client.profile().remove_own("session");
+        }
+    }
+
     /// Whether the user has to hear that files are arriving; once.
     pub(super) fn warns(&self, now: Instant) -> bool {
         let warned = &mut self.kept.borrow_mut().warned;

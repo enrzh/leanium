@@ -211,7 +211,8 @@ impl Browser {
         }
         if pairs.iter().any(|p| p.0 == "clear-history" && p.1 == "yes") {
             self.forget_visits();
-            self.forget_closed();
+            // It is that of the ordinary windows, from a private one too.
+            self.house.forget_all_closed();
             self.tell("History deleted".into());
             self.load(index, Navigation::to("about:settings"), Kind::Replace, now);
             return true;
