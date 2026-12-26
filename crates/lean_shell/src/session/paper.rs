@@ -189,6 +189,11 @@ impl PageSession<'_> {
         self.texts(|t| t.sheets.iter().position(|n| *n == node))?.map(|i| i as u32)
     }
 
+    /// Whether an element is a page of a file.
+    pub(super) fn is_sheet(&self, node: NodeId) -> bool {
+        self.sheet_at(node).is_some()
+    }
+
     /// Looks for the elements of the pages. The document has no scripts and is whole
     /// from the start, so they stay.
     fn know_sheets(&self) {

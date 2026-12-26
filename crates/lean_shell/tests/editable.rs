@@ -409,8 +409,9 @@ fn only_what_is_seen_is_copied() {
         assert_eq!(text.trim(), "abc");
         assert!(html.contains("<i") && html.contains("<u>c</u>") && !html.contains(['1', '2', '3']), "{html}");
     });
-    // The same on a page that cannot be edited.
-    with(&format!("<p style='margin:0;height:20px'>a{hidden}<u>c</u></p>"), |p| {
+    // The same on a page that cannot be edited. The letters are large, as the end of a line
+    // is looked for in steps of 48 pixels.
+    with(&format!("<p style='margin:0;font:100px/100px sans-serif'>a{hidden}<u>c</u></p>"), |p| {
         p.mouse(MouseKind::Down(0), 0.0, 10.0);
         p.mouse(MouseKind::Move, 590.0, 10.0);
         p.mouse(MouseKind::Up(0), 590.0, 10.0);
@@ -569,7 +570,7 @@ fn an_input_method_leaves_what_script_has_written() {
         send(p, "ha", false);
         assert!(p.eval("e.textContent").contains("ni"));
     });
-    with("<input id=i>", |p| {
+    with("<input id=i><script>0</script>", |p| {
         p.eval("i.focus(); 0");
         send(p, "ni", false);
         p.eval("i.value = 'xy'; i.setSelectionRange(2, 2); 0");
@@ -577,7 +578,7 @@ fn an_input_method_leaves_what_script_has_written() {
         assert_eq!(p.eval("i.value"), "xy\u{4f60}");
     });
     // What does not fit in between does not matter.
-    with("<input id=i maxlength=1>", |p| {
+    with("<input id=i maxlength=1><script>0</script>", |p| {
         p.eval("i.focus(); 0");
         send(p, "n", false);
         send(p, "ni", false);

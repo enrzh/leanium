@@ -331,8 +331,8 @@ fn text_is_found_selected_and_copied() {
         let chosen = s.overlay().selection;
         assert!(chosen.len() == 1 && (chosen[0].width - hello.width).abs() < 1.0, "{chosen:?}");
         assert_eq!(copied(s), "Hello");
-        // On to the second page.
-        mouse(s, MouseKind::Down(0), (end, y));
+        // On to the second page, from beside what is selected: that would be dragged.
+        mouse(s, MouseKind::Down(0), (hello.right() + 1.0, y));
         mouse(s, MouseKind::Move, (end, y + 400.0));
         mouse(s, MouseKind::Up(0), (end, y + 400.0));
         let text = copied(s);
@@ -433,8 +433,12 @@ fn matches_go_over_ends_and_all_can_be_selected() {
         s.command(Command::Find(String::new()), Instant::now());
         let mods = Mods { meta: cfg!(target_os = "macos"), ctrl: !cfg!(target_os = "macos"), ..Mods::default() };
         s.command(Command::Key { key: Key::Text("a".into()), mods, down: true, paste: None }, Instant::now());
-        live(s);
-        assert!(s.overlay().selection.len() >= 4);
+        // The words of a page are read when they are to be seen.
+        let start = Instant::now();
+        while s.overlay().selection.len() < 4 {
+            assert!(start.elapsed() < Duration::from_secs(20), "{:?}", s.overlay().selection);
+            live(s);
+        }
         let text = copied(s);
         assert!(text.starts_with("A long") && text.matches("page ends here").count() == 2, "{text:?}");
     });

@@ -856,7 +856,7 @@ mod tests {
         let c = client();
         let [at_once, later] = [(); 2].map(|()| document(&c, "http://a.test/", None));
         ask(&at_once, 1, AT, "at once", "classic", "for (;;);");
-        ask(&later, 1, AT, "later", "classic", "onconnect = () => { for (;;); }");
+        ask(&later, 1, AT, "later", "classic", "setTimeout(() => { for (;;); }, 50)");
         assert_eq!(hears(&later), ("shared-ran".into(), 1));
         assert_eq!(hears(&at_once), ("shared-error".into(), 1));
         assert_eq!(hears(&later), ("shared-error".into(), 1));

@@ -854,6 +854,7 @@ impl Loading {
 
     /// Sends for a style sheet, unless that was done already.
     fn want_sheet(&mut self, mut request: SubresourceRequest, real: bool, depth: usize, page: &Arc<PageSecurity>) {
+        request.accept = ACCEPT_CSS;
         let url = request.url.to_string();
         if let Some(known) = self.sheets.known.get(&url) {
             if known.real {
@@ -881,7 +882,6 @@ impl Loading {
         if !real {
             page.guess(&url);
         }
-        request.accept = ACCEPT_CSS;
         let job = Job {
             request: request.clone(),
             max_bytes: self.opts.max_stylesheet_bytes,

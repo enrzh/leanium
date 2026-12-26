@@ -105,6 +105,10 @@ impl PageSession<'_> {
             self.input.drags.begun = Some(Begun { node: target, what: What::Text(within), point });
             return true;
         }
+        // The pages of a file are pictures, but what is on them is selected.
+        if self.is_sheet(target) {
+            return false;
+        }
         let edits = self.host_of(target).is_some();
         let found = self.engine.doc(|d| {
             for n in std::iter::once(target).chain(around(d, target)) {

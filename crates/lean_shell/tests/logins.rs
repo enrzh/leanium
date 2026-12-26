@@ -381,19 +381,20 @@ fn a_new_password_goes_into_both_fields_and_is_sent() {
         let new = p.new_field().expect("a field");
         assert_eq!((new.rules.least, new.rules.most), (Some(8), Some(20)));
         assert_eq!((new.rules.pattern.as_str(), new.rules.rules.as_str()), (".{8,}", "required: digit"));
-        // The page has not heard of anything.
-        assert_eq!(p.eval("p.value + q.value + log"), "");
-        let fill = |field| Command::FillNew { field, password: Secret::new("made up") };
+        // The page has heard of the name that was left, and of nothing else.
+        assert_eq!(p.eval("p.value + q.value + log"), "change u");
+        p.eval("log.length = 0");
+        let fill = |field| Command::FillNew { field, password: Secret::new("made up 1") };
         p.send(fill(new.field.number + 1));
         assert_eq!(p.eval("p.value + q.value + log"), "");
         p.send(fill(new.field.number));
-        assert_eq!(p.eval("[p.value, q.value, log].join()"), "made up,made up,input p,change p,input q,change q");
+        assert_eq!(p.eval("[p.value, q.value, log].join()"), "made up 1,made up 1,input p,change p,input q,change q");
         assert_eq!(p.new_field(), None);
         p.eval("p.value = ''");
         p.send(fill(new.field.number));
         assert_eq!(p.eval("p.value"), "");
         p.eval("p.value = q.value");
         p.click(3);
-        assert_eq!(p.logins(), pair("me", "made up"));
+        assert_eq!(p.logins(), pair("me", "made up 1"));
     });
 }
