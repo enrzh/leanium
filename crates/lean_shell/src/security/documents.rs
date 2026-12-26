@@ -29,7 +29,7 @@ use lean_net::CancelHandle;
 use lean_style::Url;
 
 use super::csp::Policy;
-use super::fetch::StreamPart;
+use super::fetch::{StreamPart, Upload};
 use super::frame::Embedding;
 use super::fullscreen::Grant;
 use super::judge::Judge;
@@ -345,7 +345,12 @@ impl Documents {
     }
 
     /// Fetches what the page process wants, and returns what it may have.
-    pub fn fetch(&self, mut want: Want) -> Result<(Got, Vec<u8>), String> {
+    pub fn fetch(&self, want: Want) -> Result<(Got, Vec<u8>), String> {
+        self.fetch_with(want, None)
+    }
+
+    /// The same with a body that comes in pieces. The documents of frames have none.
+    pub fn fetch_with(&self, mut want: Want, upload: Option<Upload>) -> Result<(Got, Vec<u8>), String> {
         // A far frame goes on. What is around it is not in its process, so what that
         // allows is not for the process to say.
         if let Some(number) = want.document.checked_sub(EMBEDDER).filter(|_| want.document != UNKNOWN) {
@@ -357,18 +362,18 @@ impl Documents {
         let (judge, room) = self.get_with_room(want.document).ok_or("a request of a document that is gone")?;
         match want.frame.take() {
             Some(frame) => self.frame(&judge, room, want, frame, None),
-            None => judge.fetch(want),
+            None => judge.fetch_with(want, upload),
         }
     }
 
     /// The same for what script of a document reads while it arrives, see
     /// [`Judge::stream`].
-    pub fn stream(&self, want: Want, cancel: &CancelHandle, sink: &mut dyn FnMut(StreamPart) -> bool) -> Result<(), String> {
+    pub fn stream(&self, want: Want, upload: Option<Upload>, cancel: &CancelHandle, sink: &mut dyn FnMut(StreamPart) -> bool) -> Result<(), String> {
         if want.frame.is_some() {
             return Err("the document of a frame comes as a whole".into());
         }
         let judge = self.get(want.document).ok_or("a request of a document that is gone")?;
-        judge.stream(want, cancel, sink)
+        judge.stream(want, upload, cancel, sink)
     }
 
     /// Whether a document from there may be in the process.

@@ -12,6 +12,10 @@ use crate::wire::{Fault, Reader, Writer};
 pub const MAX_URL: usize = 64 << 10;
 /// Longest body that is sent along.
 pub const MAX_SENT: usize = 1 << 20;
+/// Longest body that is handed over in pieces.
+pub const MAX_UPLOAD: usize = 512 << 20;
+/// Longest of these pieces. There is one at a time.
+pub const MAX_PART: usize = 256 << 10;
 /// Longest body that comes back.
 pub const MAX_BODY_BACK: usize = 16 << 20;
 /// Longest piece of it.
@@ -48,6 +52,9 @@ pub struct Want {
     pub method: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// Bytes of a body that is too long to go along, else 0. The browser asks for its pieces
+    /// ([`crate::still::Down::Send`]).
+    pub length: u32,
     pub integrity: Vec<String>,
     pub nonce: String,
     pub parser_inserted: bool,
@@ -181,6 +188,7 @@ impl Want {
         to.text(&self.method);
         headers_out(to, &self.headers);
         to.bytes(&self.body);
+        to.u32(self.length);
         to.list(&self.integrity[..self.integrity.len().min(MAX_INTEGRITY)], |to, i| to.text(i));
         to.text(&self.nonce);
         to.bool(self.parser_inserted);
@@ -198,7 +206,7 @@ impl Want {
     }
 
     pub(crate) fn read(from: &mut Reader<'_>) -> Result<Want, Fault> {
-        Ok(Want {
+        let want = Want {
             url: text(from, MAX_URL)?,
             destination: from.u8()?,
             mode: from.u8()?,
@@ -206,6 +214,7 @@ impl Want {
             method: text(from, 64)?,
             headers: headers_in(from)?,
             body: from.bytes(MAX_SENT, "body")?.to_vec(),
+            length: from.u32()?,
             integrity: from.list(MAX_INTEGRITY, "integrity", |from| text(from, MAX_SMALL))?,
             nonce: text(from, MAX_SMALL)?,
             parser_inserted: from.bool()?,
@@ -220,7 +229,11 @@ impl Want {
             outlives: from.bool()?,
             document: from.u32()?,
             frame: from.option(Framed::read)?,
-        })
+        };
+        if want.length as usize > MAX_UPLOAD || (want.length > 0 && !want.body.is_empty()) {
+            return Err(Fault::Value("length of a body"));
+        }
+        Ok(want)
     }
 }
 

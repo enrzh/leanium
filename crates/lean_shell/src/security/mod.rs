@@ -88,7 +88,7 @@ fn has_trusted_types() -> bool {
 
 pub use csp::{CspSubject, CspUse, Policy};
 pub use fetch::{
-    fetch_subresource, Pieces, StreamPart, Credentials, Destination, RequestMode, SubresourceRequest, SubresourceResponse, Tainting,
+    fetch_subresource, Pieces, StreamPart, Upload, Credentials, Destination, RequestMode, SubresourceRequest, SubresourceResponse, Tainting,
 };
 pub use integrity::integrity_matches;
 pub use documents::{Away, Documents, Embedder, Landed};

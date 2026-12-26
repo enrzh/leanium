@@ -4,15 +4,33 @@
 //! process asks for.
 //!
 //! What waits here has a limit: that of the connection, and [a little](PageBody::next_piece)
-//! that has come from the network. A process that does not read makes the server wait, and
-//! one that does so for long is given up with its connection.
+//! that has come from the network. A process that does not read makes the server wait.
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use lean_net::CancelHandle;
 use lean_shell::session::PageBody;
 
 use super::*;
+
+/// How far that is, for the thread of the page.
+#[derive(Default)]
+pub(super) struct Way {
+    going: AtomicBool,
+    waits: AtomicBool,
+}
+
+impl Way {
+    /// More may come.
+    pub fn is_going(&self) -> bool {
+        self.going.load(Ordering::Acquire)
+    }
+
+    /// The process has all that the server has sent, so it need not have anything to show.
+    pub fn waits_for_server(&self) -> bool {
+        self.waits.load(Ordering::Acquire)
+    }
+}
 
 /// Ends the request when it is dropped, if the document is not all there by then.
 pub(super) struct Coming {
@@ -20,30 +38,32 @@ pub(super) struct Coming {
 }
 
 impl Coming {
-    /// `on` is set for as long as the document arrives.
-    pub fn start(mut body: PageBody, port: Port, on: Arc<AtomicBool>, mailbox: Arc<Mailbox>) -> Result<Coming, String> {
+    pub fn start(mut body: PageBody, port: Port, way: Arc<Way>, mailbox: Arc<Mailbox>) -> Result<Coming, String> {
         let cancel = body.cancel_handle();
         let stop = cancel.clone();
-        on.store(true, Ordering::Release);
-        let theirs = on.clone();
+        way.going.store(true, Ordering::Release);
+        let theirs = way.clone();
         let run = move || {
-            let whole = loop {
-                match body.next_piece() {
-                    Some(bytes) if bytes.chunks(MAX_DATA).all(|piece| send(&port, 0, Down::Data(piece.to_vec())).is_ok()) => {}
-                    // Nobody is there any more.
-                    Some(_) => break false,
-                    None => break true,
-                }
+            let next = |body: &mut PageBody| {
+                theirs.waits.store(true, Ordering::Release);
+                let piece = body.next_piece();
+                theirs.waits.store(false, Ordering::Release);
+                piece
             };
-            if whole && !stop.is_cancelled() {
-                let _ = send(&port, 0, Down::All(body.end().err()));
+            let mut is_there = true;
+            while let Some(bytes) = next(&mut body).filter(|_| is_there) {
+                is_there = bytes.chunks(MAX_DATA).all(|piece| hand(&port, Down::Data(piece.to_vec()), &stop));
             }
-            theirs.store(false, Ordering::Release);
+            if is_there {
+                hand(&port, Down::All(body.end().err()), &stop);
+            }
+            theirs.going.store(false, Ordering::Release);
+            // The page may be quiet now.
             mailbox.lock().news = true;
             mailbox.wake.notify_one();
         };
         let thread = std::thread::Builder::new().name("page document".into()).stack_size(128 << 10);
-        thread.spawn(lean_sys::same_job(run)).map_err(told).inspect_err(|_| on.store(false, Ordering::Release))?;
+        thread.spawn(lean_sys::same_job(run)).map_err(told).inspect_err(|_| way.going.store(false, Ordering::Release))?;
         Ok(Coming { cancel })
     }
 
@@ -56,5 +76,21 @@ impl Coming {
 impl Drop for Coming {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// Waits for as long as the process does not read. `false` if it never will.
+fn hand(port: &Port, message: Down, stop: &CancelHandle) -> bool {
+    let message: FromBrowser<Down> = Sent::Own(message);
+    loop {
+        if stop.is_cancelled() {
+            return false;
+        }
+        match port.send(0, &message) {
+            Err(SendError::Full) => {
+                port.flush(Duration::from_millis(100));
+            }
+            sent => return sent.is_ok(),
+        }
     }
 }

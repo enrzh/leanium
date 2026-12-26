@@ -34,7 +34,7 @@ use lean_paint::{Color, DecodedImages, DeviceRect, DisplayList, FontContext, Ima
 use lean_shell::bars::Bar;
 use lean_shell::dialogs::{Answer, Dialogs};
 use lean_shell::far;
-use lean_shell::security::{Judge, Permission};
+use lean_shell::security::{Judge, Permission, Pieces};
 use lean_shell::session::{
     screen_told, supply, Arrived, Cancel, Command, FullscreenAnswer, PageSession, SessionOptions, Supplied, Supply, Update, Whole,
 };
@@ -45,6 +45,7 @@ use lean_window::hand;
 use lean_window::pads::Pads;
 use lean_window::resting::Resting;
 use lean_window::scene::{row_area, Geometry};
+use lean_window::outbox::Outbox;
 use lean_window::streams::Streams;
 use lean_window::tiles::TILE;
 
@@ -91,7 +92,8 @@ enum Heard {
 type Messages = mpsc::Receiver<Heard>;
 
 /// Reads from the browser until it ends the page.
-fn read(mut from: Receiver, to: mpsc::Sender<Heard>, dialogs: Dialogs, requests: Arc<Requests>, reads: Arc<Reads>, cancel: Cancel, mut document: Supply) {
+#[allow(clippy::too_many_arguments)]
+fn read(mut from: Receiver, to: mpsc::Sender<Heard>, dialogs: Dialogs, requests: Arc<Requests>, reads: Arc<Reads>, cancel: Cancel, answers: Port, mut document: Supply) {
     while let Ok(Some(envelope)) = from.next::<FromBrowser<Down>>() {
         match envelope.message {
             Sent::Control(Control::Stop) => break,
@@ -115,6 +117,10 @@ fn read(mut from: Receiver, to: mpsc::Sender<Heard>, dialogs: Dialogs, requests:
                 if let Some(why) = requests.streams.end(envelope.about, Err(why)) {
                     requests.end(envelope.about, Err(why));
                 }
+            }
+            Sent::Own(Down::Send { from, length }) => {
+                let port = answers.clone();
+                requests.outbox.asked(envelope.about, from, length, move |about, up| send(&port, about, up).is_ok());
             }
             Sent::Own(Down::Done) => drop(requests.streams.end(envelope.about, Ok(()))),
             Sent::Own(Down::Bytes(bytes)) => reads.answer(envelope.about, bytes),
@@ -160,13 +166,15 @@ struct Requests {
     last: AtomicU64,
     /// Those whose answers are read while they arrive.
     streams: Arc<Streams>,
+    /// Bodies that are sent when the browser asks for them.
+    outbox: Arc<Outbox>,
     /// How many of those that outlive the page are at the browser.
     handed: AtomicUsize,
 }
 
 impl Requests {
     fn new() -> Requests {
-        Requests { open: Mutex::new(Some(HashMap::new())), last: AtomicU64::new(0), streams: Arc::default(), handed: AtomicUsize::new(0) }
+        Requests { open: Mutex::new(Some(HashMap::new())), last: AtomicU64::new(0), streams: Arc::default(), outbox: Arc::default(), handed: AtomicUsize::new(0) }
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<HashMap<u64, Request>>> {
@@ -179,8 +187,9 @@ impl Requests {
 
     /// Asks the browser and waits for the answer. It makes sure that there is
     /// one in the end, or ends the connection.
-    fn ask(&self, port: &Port, want: Want) -> Outcome {
+    fn ask(&self, port: &Port, mut want: Want) -> Outcome {
         let number = self.next();
+        let _held = self.outbox.hold(number, &mut want);
         let (done, answer) = mpsc::sync_channel(1);
         match self.lock().as_mut() {
             Some(open) => open.insert(number, Request { done, head: None, body: Vec::new() }),
@@ -285,9 +294,10 @@ fn serve() -> Result<(), String> {
     let bytes = reads.clone();
     let cancel = Cancel::default();
     let stop = cancel.clone();
+    let sends = port.clone();
     // Before the head is there it is not known what it is. The browser knows the limit for that.
     let (document, supplied) = supply(MAX_PAGE.max(MAX_PAPER));
-    thread.spawn(move || read(from, to, theirs, answers, bytes, stop, document)).map_err(told)?;
+    thread.spawn(move || read(from, to, theirs, answers, bytes, stop, sends, document)).map_err(told)?;
     let asks = port.clone();
     lean_shell::session::read_handed_through(move |file, start, into| {
         reads.read(file, start, into, |number, favor| send(&asks, number, Up::Favor(favor)).is_ok())
@@ -343,9 +353,16 @@ fn connect(judge: &Judge, port: &Port, requests: Arc<Requests>) {
     let (asks, same) = (port.clone(), requests.clone());
     judge.fetch_through(move |want| requests.ask(&asks, want));
     let asks = port.clone();
-    judge.stream_through(move |want, cancel| {
-        let port = asks.clone();
-        same.streams.ask(same.next(), want, cancel, move |about, up| send(&port, about, up).is_ok())
+    judge.stream_through(move |mut want, cancel| {
+        let (port, number) = (asks.clone(), same.next());
+        let held = same.outbox.hold(number, &mut want);
+        let (got, mut next) = same.streams.ask(number, want, cancel, move |about, up| send(&port, about, up).is_ok())?;
+        // The answer may begin before all of the body is sent.
+        let pieces: Pieces = Box::new(move || {
+            let _ = &held;
+            next()
+        });
+        Ok((got, pieces))
     });
     let tells = port.clone();
     judge.tell_policies(move |document, meta| {
@@ -564,7 +581,7 @@ fn show(open: Open, body: Supplied, port: &Port, (messages, bell): (&Messages, m
             }
             Some((_, Down::Open(_))) => return Err("a second document".into()),
             // Taken by the reading thread.
-            Some((_, Down::Data(_) | Down::All(_) | Down::Answer(_) | Down::Got(_) | Down::Piece(_) | Down::Refused(_) | Down::Bytes(_))) => {}
+            Some((_, Down::Data(_) | Down::All(_) | Down::Answer(_) | Down::Got(_) | Down::Piece(_) | Down::Refused(_) | Down::Bytes(_) | Down::Send { .. })) => {}
             Some((0, Down::Far(Word::Screen(said)))) => {
                 if let Some(answer) = FullscreenAnswer::of(said) {
                     page.answered = None;
@@ -669,7 +686,8 @@ impl Page<'_, '_> {
         // What sticks but has to be painted with the page.
         self.unsent |= self.visible && !self.awaiting && self.pads.have_moved(&self.session);
         if self.unsent && !self.awaiting && !more && (self.visible || self.laid.is_none()) {
-            let anchor = self.laid.is_none().then(|| self.anchor()).flatten();
+            // It may be further down in a document that is still arriving.
+            let anchor = (self.laid.is_none() || self.session.is_fetching()).then(|| self.anchor()).flatten();
             let mut laid = Laid { anchor, ..measure(&self.session, self.window) };
             laid.pads = self.pads.record(&self.session, viewport(self.window));
             self.generation = self.session.generation();

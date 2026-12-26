@@ -14,7 +14,7 @@ use lean_ipc::scene::{look, looks};
 use lean_ipc::socket::{SocketAct, SocketNews, MAX_PART};
 use lean_ipc::still::{Down, Laid, Open, Up, Window};
 use lean_ipc::store::{self, Change, Cookies, Keep, Kept, Note, Query};
-use lean_ipc::want::{Flow, Got, Meta, Want};
+use lean_ipc::want::{self, Flow, Got, Meta, Want, MAX_UPLOAD};
 use lean_ipc::{frame, Frames, Message};
 
 fn there_and_back<M: Message + PartialEq + std::fmt::Debug + Clone>(message: M) {
@@ -31,6 +31,14 @@ fn the_two_ends_have_numbers_of_their_own() {
     // Both have a kind of their own, and that of the answer is not that of `Down::Data`.
     assert_ne!(Down::Done.kind(), Up::Done { quiet: true }.kind());
     assert_ne!(Down::Done.kind(), Down::Data(Vec::new()).kind());
+}
+
+#[test]
+fn a_long_body_has_its_limits() {
+    assert!(frame::encode(1, &Up::Part(vec![0; want::MAX_PART + 1]), 0).is_err());
+    // Too long, or here already.
+    assert!(hostile(&Up::Want(Want { length: MAX_UPLOAD as u32 + 1, ..Want::default() }), |_| {}).is_err());
+    assert!(hostile(&Up::Want(Want { length: 1, body: vec![1], ..Want::default() }), |_| {}).is_err());
 }
 
 #[test]
@@ -60,6 +68,9 @@ fn messages_arrive_as_sent() {
     let headers = vec![("accept".to_owned(), "*/*".to_owned())];
     there_and_back(Up::Want(Want { url: "http://127.0.0.1/a".into(), headers: headers.clone(), body: vec![1], ..Want::default() }));
     there_and_back(Up::Want(Want { url: "http://127.0.0.1/a".into(), stream: true, outlives: true, ..Want::default() }));
+    there_and_back(Up::Want(Want { length: MAX_UPLOAD as u32, ..Want::default() }));
+    there_and_back(Down::Send { from: want::MAX_PART as u32, length: 7 });
+    there_and_back(Up::Part(vec![7; want::MAX_PART]));
     there_and_back(Up::Flow(Flow::Taken(u32::MAX)));
     there_and_back(Up::Flow(Flow::Stop));
     there_and_back(Down::Done);

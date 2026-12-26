@@ -43,6 +43,7 @@ mod import;
 pub mod input;
 mod keep;
 mod lifecycle;
+pub mod outbox;
 pub mod pads;
 mod passwords;
 pub mod offscreen;

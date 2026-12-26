@@ -66,7 +66,7 @@ impl Process {
 
     /// Makes a request whose answer nobody waits for.
     fn leave_behind(&self, want: Want, left: &mut usize) {
-        if !want.outlives || want.stream || *left >= MAX_LEFT || want.body.len() > MAX_LEFT_BYTES {
+        if !want.outlives || want.stream || want.length > 0 || *left >= MAX_LEFT || want.body.len() > MAX_LEFT_BYTES {
             return;
         }
         *left += 1;

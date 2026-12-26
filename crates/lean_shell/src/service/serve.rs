@@ -96,6 +96,15 @@ enum End {
     Reply(Reply),
 }
 
+/// Whether a service worker answers requests of a document, and may get a body of so many
+/// bytes. It may still leave one to the network.
+pub(crate) fn may_answer(page: &PageSecurity, bytes: usize) -> bool {
+    let Some(guest) = page.guest().filter(|_| bytes <= MAX_BODY) else { return false };
+    let state = lock(&guest.hub.state);
+    let seat = state.parts.get(&guest.place).and_then(|part| part.seats.iter().find(|s| s.id == guest.id));
+    seat.is_some_and(|seat| seat.controller.is_some())
+}
+
 /// Asks the service worker of a document. `None` leads to the network.
 ///
 /// # Errors
