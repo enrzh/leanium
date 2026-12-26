@@ -9,6 +9,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use lean_ipc::access::Touch;
 use lean_net::{OnLocked, Profile, ProfileOptions};
 use lean_window::input::{parse_key, Key, Mods};
 use lean_window::ui::HEIGHT;
@@ -438,14 +439,14 @@ fn an_answer_is_kept_until_it_is_taken_back() {
     t.open(&format!("{at}/"));
     t.click(CLIPBOARD);
     t.titled("1 NotAllowedError");
-    // The settings take it back: their last control is the button for that.
+    // The settings take it back.
     t.open("about:settings");
-    for key in ["Tab", "Tab", "Tab", "Tab", "Tab", "Tab", "Tab", "Enter"] {
-        let (k, m) = parse_key(key).unwrap();
-        t.b.key(&k, m, Instant::now());
-        t.b.key_up(&k, m);
-        t.step();
-    }
+    t.b.read_aloud(true);
+    let button = |t: &Bench| t.b.reading().and_then(|r| r.find("Button", "Reset")).map(|n| n.0);
+    t.until("the button", |t| button(t).is_some());
+    let id = button(&t).unwrap();
+    t.b.reader_wants(id, Touch::Press, Instant::now());
+    t.b.read_aloud(false);
     t.until("the settings again", |t| t.b.loading());
     t.until("the settings", |t| t.b.complete() && !t.b.loading());
     t.open(&format!("{at}/"));
