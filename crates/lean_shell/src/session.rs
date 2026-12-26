@@ -80,7 +80,7 @@ use lean_style::{Damage, Display, ElementStates, FontFace, StyleChange, StyleCon
 
 pub(crate) use driver::drive;
 pub use edit::{Motion, TextEdit};
-pub use files::PickedFile;
+pub use files::{PickedFile, FOR_HANDLE};
 pub use handed::read_handed_through;
 pub use forms::FormBody;
 pub use freeze::{FormValue, Hold};
@@ -357,7 +357,8 @@ pub enum Command {
     /// An entry of the list in [`Update::Popup`] was chosen, or the list was
     /// closed.
     Choose(Option<usize>),
-    /// The user has chosen files for [`Update::Files`], or none.
+    /// The user has chosen files for [`Update::Files`], or none. With [`FOR_HANDLE`] in the
+    /// number it is the one file that script wants to read by its handle.
     Files {
         /// Its number.
         ask: u64,
@@ -515,6 +516,8 @@ pub enum Update {
         ask: u64,
         /// Whether it may be more than one.
         multiple: bool,
+        /// It is to be a folder. The answer begins with that, and then come the files in it.
+        folder: bool,
     },
     /// A document wants to fill the screen. Each question gets an answer with
     /// [`Command::Fullscreen`]; it is up to the browser to look whether the user
@@ -2419,7 +2422,7 @@ impl<'a> PageSession<'a> {
                 self.compose(text, caret, done, acts);
             }
             Command::Choose(option) => self.choose(option),
-            Command::Files { ask, paths } => self.take_files(ask, paths.into_iter().map(PickedFile::new).collect()),
+            Command::Files { ask, paths } => self.take_files(ask, PickedFile::all_of(paths)),
             Command::Handed { ask, files } => self.take_files(ask, files),
             Command::Fullscreen(answer) => self.answer_screen(answer),
             Command::Scroll(x, y) => self.scrolled(x, y),

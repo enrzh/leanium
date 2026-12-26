@@ -783,6 +783,10 @@ fn btoa(scope: Scope, args: Args, mut rv: Ret) {
             "the string contains characters outside of the Latin1 range",
         );
     };
+    rv.set(js_str(scope, &base64_of(&bytes)).into());
+}
+
+pub(crate) fn base64_of(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let n = chunk.iter().fold(0u32, |n, &b| n << 8 | u32::from(b)) << (8 * (3 - chunk.len()));
@@ -794,7 +798,7 @@ fn btoa(scope: Scope, args: Args, mut rv: Ret) {
             }
         }
     }
-    rv.set(js_str(scope, &out).into());
+    out
 }
 
 /// Forgiving base64 decode of the Infra standard.

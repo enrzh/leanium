@@ -130,18 +130,28 @@ fn written(place: Option<Place>) -> String {
 /// The question of a page.
 pub(super) struct Question {
     pub(super) page: PageId,
-    number: u32,
-    kind: Kind,
-    origin: String,
+    pub(super) number: u32,
+    pub(super) kind: Kind,
+    pub(super) origin: String,
     pub(super) until: Instant,
     /// Since when it is in sight.
     pub(super) since: Option<Instant>,
+    /// For [`Kind::Files`]: the name of the file or folder, and the handle.
+    pub(super) about: Option<(String, String)>,
 }
 
 /// When notifications were shown lately, how many texts a page has copied since which click,
 /// which page keeps the screen on, with the number of its wish, and which wait for their place.
 #[derive(Default)]
 pub(super) struct State(Vec<Instant>, Option<(Instant, usize)>, Option<(PageId, u32)>, Vec<Search>);
+
+impl Question {
+    /// What the page wants, after its origin.
+    fn wants(&self) -> String {
+        let name = self.about.as_ref().map_or(String::new(), |a| format!(" \u{201c}{}\u{201d}", a.0));
+        format!("{}{name}", self.kind.wants())
+    }
+}
 
 /// What a page gets if the user has not decided.
 fn undecided(kind: Kind) -> Option<String> {
@@ -178,6 +188,10 @@ impl Browser {
                 }
                 Kind::Place
             }
+            PermissionAsk::Files(words) => {
+                let answer = if from_loading { Some(None) } else { self.heed_files(index, number, origin, words, now).map(Some) };
+                return answer.into_iter().for_each(|a| self.answer_wish(index, from_loading, number, a));
+            }
             PermissionAsk::StayAwake(on) => return self.stay_awake(index, from_loading, number, on),
             PermissionAsk::Notify { title, body } => {
                 let shown = self.notify(&origin, &title, &body, now);
@@ -206,7 +220,7 @@ impl Browser {
         }
         self.leave_fullscreen();
         if let Some(t) = self.tabs.get_mut(index) {
-            t.wish = Some(Question { page, number, kind, origin, until: now + PATIENCE, since: None });
+            t.wish = Some(Question { page, number, kind, origin, until: now + PATIENCE, since: None, about: None });
             self.toolbar_dirty = true;
         }
     }
@@ -309,7 +323,7 @@ impl Browser {
             (Kind::Notifications, true) => Some("granted".into()),
             (Kind::Notifications, false) => Some("denied".into()),
             // See `locate`.
-            (Kind::Clipboard, false) | (Kind::Place, _) => None,
+            (Kind::Clipboard, false) | (Kind::Place | Kind::Files, _) => None,
             (Kind::Clipboard, true) => {
                 let mut text = (self.options.pasteboard.as_ref()?.text)();
                 text.truncate(text.floor_char_boundary(MAX_PASTE));
@@ -351,12 +365,12 @@ impl Browser {
 
     /// The same for the bar.
     pub(super) fn wish_state(&self) -> Option<ui::WishState> {
-        self.wish().map(|q| ui::WishState { origin: q.origin.clone(), wants: q.kind.wants().into(), short: q.kind.short().into() })
+        self.wish().map(|q| ui::WishState { origin: q.origin.clone(), wants: q.wants(), short: q.kind.short().into() })
     }
 
     /// The question in sight as the user reads it, but for a long origin.
     pub fn permission_question(&self) -> Option<String> {
-        self.wish().map(|q| format!("{}{}", q.origin, q.kind.wants()))
+        self.wish().map(|q| format!("{}{}", q.origin, q.wants()))
     }
 
     /// Answers the question in sight, and keeps the answer. False if there is none.
@@ -366,6 +380,12 @@ impl Browser {
         }
         let Some(q) = self.tabs.get_mut(self.active).and_then(|t| t.wish.take()) else { return false };
         self.toolbar_dirty = true;
+        // That is for this file and this page only.
+        if let Some((_, handle)) = &q.about {
+            let answer = self.let_change(q.page, handle, allowed);
+            self.answer_wish(self.active, false, q.number, Some(answer));
+            return true;
+        }
         {
             let mut store = self.store();
             store.permissions.set(&q.origin, q.kind, allowed);
@@ -391,6 +411,7 @@ impl Browser {
     pub(super) fn tend_wishes(&mut self, now: Instant) {
         self.tend_screen();
         self.tend_searches(now);
+        self.tend_handles(now);
         for index in 0..self.tabs.len() {
             let Some(t) = self.tabs.get_mut(index) else { continue };
             let page = t.shown.as_ref().map(|s| s.page.id);

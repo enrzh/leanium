@@ -342,7 +342,7 @@ impl Partial {
 
 /// Has the system ask before it runs what is in the file.
 #[cfg(target_os = "macos")]
-fn mark(path: &Path) -> Result<(), String> {
+pub fn mark(path: &Path) -> Result<(), String> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     // Downloaded by an application, not looked at yet.
     let value = format!("0081;{now:08x};Leanium;");
@@ -355,6 +355,7 @@ fn mark(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn mark(_: &Path) -> Result<(), String> {
+/// Nothing is known about that here.
+pub fn mark(_: &Path) -> Result<(), String> {
     Ok(())
 }

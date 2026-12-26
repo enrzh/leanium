@@ -15,7 +15,7 @@ use lean_style::{Appearance, ComputedStyle, Cursor, Direction, Display, ElementS
 
 use super::clicked::Clicked;
 use super::edit::{from_utf16, to_utf16};
-use super::files::PickedFile;
+use super::files::{PickedFile, FOR_HANDLE};
 use super::forms::{self, Submission, TextKind};
 use super::hit::{Gesture, Selection, GESTURE};
 use super::order::{tab_order, Rules};
@@ -1113,13 +1113,19 @@ impl PageSession<'_> {
             return;
         }
         let ask = ASKS.fetch_add(1, Ordering::Relaxed);
-        let multiple = self.engine.doc(|d| d.attr_by_name(control, "multiple").is_some());
+        let (multiple, folder) = self.engine.doc(|d| {
+            let has = |name| d.attr_by_name(control, name).is_some();
+            (has("multiple"), has("webkitdirectory"))
+        });
         self.input.choosing = Some((ask, control));
-        self.updates.push(Update::Files { ask, multiple });
+        self.updates.push(Update::Files { ask, multiple: multiple || folder, folder });
     }
 
     /// Notes what the user has chosen, if this document has asked for it.
     pub(super) fn take_files(&mut self, ask: u64, mut files: Vec<PickedFile>) {
+        if ask & FOR_HANDLE != 0 {
+            return self.take_handled(ask, files.pop());
+        }
         if let Some((_, frame)) = self.input.files_frame.take_if(|f| f.0 == ask) {
             self.order(frame, Order::Command(Command::Handed { ask, files }));
             return;
@@ -1127,7 +1133,8 @@ impl PageSession<'_> {
         let Some((_, control)) = self.input.choosing.take_if(|c| c.0 == ask) else { return };
         let (is_file, multiple) = self.engine.doc(|d| {
             let is_file = connected(d, control) && forms::input_type(d, control).as_deref() == Some("file");
-            (is_file, is_file && d.attr_by_name(control, "multiple").is_some())
+            let many = |name| d.attr_by_name(control, name).is_some();
+            (is_file, is_file && (many("multiple") || many("webkitdirectory")))
         });
         // Nothing chosen leaves things as they are.
         if !is_file || files.is_empty() {
@@ -1145,6 +1152,18 @@ impl PageSession<'_> {
         self.fire_plain(control, "input", true);
         self.fire_plain(control, "change", true);
         self.judge(&[control]);
+    }
+
+    /// The file that script wants to read by its handle.
+    fn take_handled(&mut self, ask: u64, file: Option<PickedFile>) {
+        let Ok(number) = u32::try_from(ask & !FOR_HANDLE) else { return };
+        let told = file.filter(|f| f.stamp.is_some()).and_then(|file| {
+            let services = &mut *self.services.borrow_mut();
+            let lent = &mut services.frames.desk.borrow_mut().lent;
+            services.files.offer_once(lent, self.security.origin(), &file)
+        });
+        let answer = told.map_or("-NotFoundError".to_owned(), |f| format!("+{} {} {}\n{}", f.id, f.size, f.modified, f.mime));
+        self.stir(|js| js.permission_answered(number, Some(&answer)));
     }
 
     /// Notes the state of a control before it is changed for the first time.

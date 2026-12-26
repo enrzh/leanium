@@ -124,7 +124,7 @@ pub fn outgoing(update: Update) -> Outgoing {
             let small = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
             Some(Favor::Found { count: small(f.count), more: f.more, at: f.at.filter(|&at| at < f.count).map(small) })
         }
-        Update::Files { ask, multiple } => Some(Favor::Files { ask, multiple }),
+        Update::Files { ask, multiple, folder } => Some(Favor::Files { ask, multiple, folder }),
         Update::Navigate { to, new_tab, replace } if to.post.as_ref().is_some_and(|b| !b.files.is_empty()) => {
             let by = led_by(&to);
             to.post.and_then(|body| {

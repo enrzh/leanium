@@ -1786,6 +1786,10 @@ pub enum PermissionAsk {
     /// its accuracy, heading, speed and time in milliseconds, with a space between them and `-`
     /// for what is not known. It is empty if nothing is.
     Place,
+    /// Something about files and folders that the user has chosen, or is to choose now: the words of
+    /// `prelude_handles.js`, one on each line. The answer begins with `+`, or with `-` and the name
+    /// of an error.
+    Files(String),
     /// To show notifications. The answer is `granted`, `denied`, or `default` if the user
     /// has not decided.
     Notifications,
@@ -1801,7 +1805,12 @@ pub enum PermissionAsk {
 impl PermissionAsk {
     /// Whether it may be asked for although the user has not just done something.
     pub fn is_free(&self) -> bool {
-        matches!(self, PermissionAsk::Notify { .. } | PermissionAsk::StayAwake(_) | PermissionAsk::Place)
+        match self {
+            PermissionAsk::Notify { .. } | PermissionAsk::StayAwake(_) | PermissionAsk::Place => true,
+            // Only the dialogs need a click.
+            PermissionAsk::Files(text) => !matches!(text.split('\n').next(), Some("open" | "save" | "folder")),
+            _ => false,
+        }
     }
 }
 

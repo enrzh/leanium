@@ -25,9 +25,12 @@ pub(crate) enum Kind {
     Clipboard,
     Notifications,
     Place,
+    /// To change a file or a folder that he has chosen. The answer is not kept.
+    Files,
 }
 
 impl Kind {
+    /// Those whose answers are kept.
     const ALL: [Kind; 3] = [Kind::Clipboard, Kind::Notifications, Kind::Place];
 
     fn name(self) -> &'static str {
@@ -35,6 +38,7 @@ impl Kind {
             Kind::Clipboard => "clipboard",
             Kind::Notifications => "notifications",
             Kind::Place => "location",
+            Kind::Files => "files",
         }
     }
 
@@ -48,6 +52,7 @@ impl Kind {
             Kind::Clipboard => " wants to read the clipboard",
             Kind::Notifications => " wants to show notifications",
             Kind::Place => " wants to know where you are",
+            Kind::Files => " wants to change",
         }
     }
 
@@ -57,6 +62,7 @@ impl Kind {
             Kind::Clipboard => ": read clipboard?",
             Kind::Notifications => ": notifications?",
             Kind::Place => ": your location?",
+            Kind::Files => ": change file?",
         }
     }
 }

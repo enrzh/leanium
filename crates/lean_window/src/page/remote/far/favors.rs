@@ -52,12 +52,12 @@ impl Far {
                 }
                 Ok(())
             }
-            Up::Favor(Favor::Files { ask, multiple }) => {
+            Up::Favor(Favor::Files { ask, multiple, folder }) => {
                 let number = u32::try_from(about).ok().and_then(|room| self.find(site, room));
                 match number.and_then(|n| self.frames.get_mut(&n)).filter(|f| f.is_pressed()) {
                     Some(frame) => {
                         frame.pressed = None;
-                        self.out.push(process.ask_files(about, ask, multiple));
+                        self.out.push(process.ask_files(about, ask, (multiple, folder)));
                         Ok(())
                     }
                     None => process.send(about, Down::Deed(Deed::Files { ask, files: Vec::new() })),

@@ -33,6 +33,10 @@ const EACH: usize = 128;
 /// Files from this size on are kept once for all controls that have the same.
 const SHARED: usize = 4 << 10;
 
+/// In the number of [`Command::Files`](super::Command::Files): the rest is that of a
+/// [`PermissionAsk::Files`](lean_js::PermissionAsk::Files), whose answer this is.
+pub const FOR_HANDLE: u64 = 1 << 63;
+
 /// A file as it was when the user chose it. It can only be read as long as it
 /// is that one.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +47,8 @@ pub struct PickedFile {
     /// Another process has it under this number, see `handed.rs`. Then `path` is
     /// only its name.
     pub(super) number: Option<u64>,
+    /// The way to it from the folder that the user has chosen, and the name of that.
+    pub(super) within: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,7 +70,28 @@ impl PickedFile {
     /// The file as it is now.
     pub fn new(path: PathBuf) -> PickedFile {
         let stamp = fs::metadata(&path).ok().and_then(|m| Stamp::of(&m));
-        PickedFile { path, stamp, number: None }
+        PickedFile { path, stamp, number: None, within: None }
+    }
+
+    /// What the user has chosen. If the first is a folder, the others are in it.
+    pub fn all_of(mut paths: Vec<PathBuf>) -> Vec<PickedFile> {
+        if !paths.first().is_some_and(|p| p.is_dir()) {
+            return paths.into_iter().map(PickedFile::new).collect();
+        }
+        let folder = paths.remove(0);
+        let around = folder.parent().unwrap_or(&folder);
+        let inside = paths.into_iter().filter(|p| p.starts_with(&folder));
+        inside
+            .map(|path| {
+                let within = path.strip_prefix(around).ok().map(|p| p.to_string_lossy().into_owned());
+                PickedFile { within, ..PickedFile::new(path) }
+            })
+            .collect()
+    }
+
+    /// The way to it from the folder that the user has chosen, which it begins with.
+    pub fn within(&self) -> Option<&str> {
+        self.within.as_deref()
     }
 
     /// Where it is. Not for script.
@@ -278,12 +305,25 @@ impl Chosen {
                 id,
                 size: stamp.map_or(0, |s| s.size),
                 mime: known_type(&name).unwrap_or_default().to_owned(),
-                name,
+                name: file.within.clone().unwrap_or(name),
                 modified: since.map_or(0.0, |s| s.as_millis() as f64),
             });
             self.keep(lent, origin, id, file);
         }
         told
+    }
+
+    /// The same for one that script reads by its handle, maybe again and again.
+    pub fn offer_once(&mut self, lent: &mut Lent, origin: &Origin, file: &PickedFile) -> Option<ChosenFile> {
+        let known = self.picks.as_ref().and_then(|p| p.borrow().files.iter().find(|(_, f)| *f == file).map(|(id, _)| *id));
+        let mut told = self.offer(lent, origin, std::slice::from_ref(file)).pop()?;
+        if let Some(id) = known {
+            if let Some(picks) = &self.picks {
+                picks.borrow_mut().files.remove(&told.id);
+            }
+            told.id = id;
+        }
+        Some(told)
     }
 
     /// The file can be read under this number until the document ends.
@@ -311,7 +351,7 @@ impl Chosen {
                 }
                 InputFile::Made { name, mime, bytes } => match lent.made.put(name.clone(), mime, bytes) {
                     Some(made) => Held::Made(made),
-                    None => Held::Picked(PickedFile { path: name.into(), stamp: None, number: None }),
+                    None => Held::Picked(PickedFile { path: name.into(), stamp: None, number: None, within: None }),
                 },
             });
         }

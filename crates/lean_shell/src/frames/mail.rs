@@ -124,8 +124,8 @@ pub(crate) enum News {
     Popup(Option<Popup>),
     Menu(Box<Menu>),
     /// It wants files from the user: the number of the question, and whether it
-    /// may be several.
-    Files(u64, bool),
+    /// may be several, and a folder.
+    Files(u64, bool, bool),
     /// The document with this number wants to fill the screen, or does not any
     /// more.
     Fullscreen(u64, Option<FullscreenAsk>),

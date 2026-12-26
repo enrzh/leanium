@@ -254,7 +254,7 @@ impl FarPage {
                 News::Wheel(0, ..) => continue,
                 News::Wheel(turn, ..) => FarNews::Word(Word::Unused(turn)),
                 News::Open(to) => FarNews::Update(Update::Navigate { to, new_tab: true, replace: false }),
-                News::Files(ask, multiple) => FarNews::Update(Update::Files { ask, multiple }),
+                News::Files(ask, multiple, folder) => FarNews::Update(Update::Files { ask, multiple, folder }),
                 News::Save(what) => FarNews::Update(Update::Save(what)),
                 News::Found(found) => FarNews::Update(Update::Found(found)),
                 News::Outside(to, origin) => FarNews::Update(Update::Outside { to, origin }),

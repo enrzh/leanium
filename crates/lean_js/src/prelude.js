@@ -8,7 +8,7 @@
 // controls), prelude_html.js (interfaces per tag), prelude_net.js (URL, fetch,
 // encodings), prelude_more.js, prelude_work.js
 // (messages, workers), prelude_canvas.js, prelude_webgl.js, prelude_idb.js, prelude_events.js,
-// prelude_media.js, prelude_mse.js, prelude_frames.js, prelude_service.js, prelude_locks.js, prelude_audio.js, prelude_url_pattern.js, prelude_user.js, what `bootstrap.list` names, and
+// prelude_media.js, prelude_mse.js, prelude_frames.js, prelude_service.js, prelude_locks.js, prelude_audio.js, prelude_url_pattern.js, prelude_user.js, prelude_handles.js, what `bootstrap.list` names, and
 // prelude_end.js. Classes that not every page uses sit
 // behind `lazy` or `section`, so that a page pays only for those it touches.
 (function (native, window) {
@@ -46,7 +46,7 @@
   // holds is taken apart by `{ 0: a, 1: b }`, and lists of what is inside are
   // changed and searched with the functions below. A test looks for that:
   // `preludes_walk_nothing_by_the_iterator_of_the_page`.
-  const { startsWith, includes, indexOf, toLowerCase, slice: cut } = String.prototype;
+  const { startsWith, includes, indexOf, lastIndexOf, toLowerCase, slice: cut } = String.prototype;
   const arrayPrototype = Array.prototype;
   const { slice } = arrayPrototype;
   const { isArray } = Array;

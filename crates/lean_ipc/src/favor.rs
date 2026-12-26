@@ -16,7 +16,7 @@ pub const MAX_OPTIONS: usize = 10_000;
 const MAX_LABEL: usize = 1024;
 const MAX_LIST: usize = 1 << 20;
 /// Most files that are chosen at once, or sent with one form.
-pub const MAX_FILES: usize = 1000;
+pub const MAX_FILES: usize = 5000;
 /// Longest name of a file.
 pub const MAX_NAME: usize = 1024;
 /// Longest language in [`Favor::Family`].
@@ -128,7 +128,8 @@ pub struct PlayerMark {
 pub struct Picked {
     /// The browser's number for it.
     pub number: u64,
-    /// Its name, without the path.
+    /// Its name, without the path, or the way to it from the folder that he has chosen, which
+    /// begins with the name of that.
     pub name: String,
     /// Bytes; 0 if it cannot be read.
     pub size: u64,
@@ -166,6 +167,8 @@ pub enum Favor {
         ask: u64,
         /// It may be more than one.
         multiple: bool,
+        /// It is to be a folder with all that is in it.
+        folder: bool,
     },
     /// Bytes of a file. The answer has the same `about`.
     Read {
@@ -578,10 +581,11 @@ impl Favor {
                 to.u8(0);
                 to.option(list.as_ref(), |to, list| list.write(to));
             }
-            Favor::Files { ask, multiple } => {
+            Favor::Files { ask, multiple, folder } => {
                 to.u8(1);
                 to.u64(*ask);
                 to.bool(*multiple);
+                to.bool(*folder);
             }
             Favor::Read { file, start, length } => {
                 to.u8(2);
@@ -620,7 +624,7 @@ impl Favor {
     pub(crate) fn read(from: &mut Reader<'_>) -> Result<Favor, Fault> {
         Ok(match from.u8()? {
             0 => Favor::List(from.option(List::read)?),
-            1 => Favor::Files { ask: from.u64()?, multiple: from.bool()? },
+            1 => Favor::Files { ask: from.u64()?, multiple: from.bool()?, folder: from.bool()? },
             2 => {
                 let (file, start, length) = (from.u64()?, from.u64()?, from.u32()?);
                 if length as usize > MAX_READ {

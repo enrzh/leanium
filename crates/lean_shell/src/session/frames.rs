@@ -262,9 +262,9 @@ impl PageSession<'_> {
                     self.updates.push(Update::Menu(menu));
                 }
             }
-            News::Files(ask, multiple) => {
+            News::Files(ask, multiple, folder) => {
                 self.input.files_frame = Some((ask, node));
-                self.updates.push(Update::Files { ask, multiple });
+                self.updates.push(Update::Files { ask, multiple, folder });
             }
             News::Fullscreen(document, ask) => self.frame_screen(node, document, ask),
             News::FullscreenName(name) => self.frame_screen_name(node, name),

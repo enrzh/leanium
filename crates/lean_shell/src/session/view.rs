@@ -1324,6 +1324,7 @@ impl JsHost for LiveHost {
             // process may send is refused here too.
             let (writes, fits) = match &ask {
                 PermissionAsk::WriteClipboard(text) => (true, text.len() <= lean_ipc::act::MAX_PASTE),
+                PermissionAsk::Files(text) => (false, text.len() <= lean_ipc::act::MAX_PASTE),
                 _ => (false, true),
             };
             if !fits {

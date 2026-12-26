@@ -1304,6 +1304,16 @@
       releaseLock() { if (this.#writer.stream !== null) releaseWriter(this.#writer); }
       write(chunk = undefined) { return #writer in this ? this.#with(() => write(this.#writer, chunk)) : rejected(wrong('not a writer')); }
     }
+    // One chunk, as with a writer that is there only for that.
+    internals.writeOnce = (stream, chunk) => {
+      if (!isWritable(stream)) return rejected(wrong('not a WritableStream'));
+      const w = writable(stream);
+      if (w.writer !== null) return rejected(wrong('the stream is locked'));
+      const writer = newWriter(w);
+      const done = write(writer, chunk);
+      releaseWriter(writer);
+      return done;
+    };
     class WritableStreamDefaultController {
       #c;
       constructor(key = undefined, c = undefined) { guard(key); this.#c = c; }

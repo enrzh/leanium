@@ -438,7 +438,7 @@
     const ready = {};
     tag(Blob);
     class File extends Blob {
-      #name; #modified; #id;
+      #name; #modified; #id; #path = '';
       constructor(chunks, name, options = undefined) {
         need(arguments, 2);
         let read;
@@ -451,13 +451,14 @@
         if (!read) {
           fillBlob(this, options);
           this.#id = options.file?.[0];
+          this.#path = options.path ?? '';
         }
         this.#name = `${name}`;
         this.#modified = (read ? read.time : options.lastModified) ?? Math.floor(Date.now());
       }
       get name() { return this.#name; }
       get lastModified() { return this.#modified; }
-      get webkitRelativePath() { return this.#id, ''; }
+      get webkitRelativePath() { return this.#path; }
       static {
         // The host's number of a file that the user has chosen.
         internals.fileId = (f) => (#id in f ? f.#id : undefined);

@@ -50,6 +50,7 @@ use crate::zoom::Way;
 #[cfg(target_os = "macos")]
 pub use access::wanted;
 pub use access::Reading;
+pub use handles::FolderChooser;
 pub use passwords::{Answer, Authenticator};
 pub use permissions::{Keeper, Locator, Notifier};
 pub use drag::Outlet;
@@ -63,6 +64,7 @@ mod blocker;
 mod copy;
 mod dialogs;
 mod files;
+mod handles;
 mod drag;
 mod leave;
 mod list;
@@ -194,6 +196,8 @@ pub struct Options {
     pub downloads: Option<PathBuf>,
     /// Asks the user for files that a form is to send.
     pub chooser: Option<Chooser>,
+    /// The same for a folder.
+    pub folders: Option<FolderChooser>,
     /// Asks him where to save a file with his passwords. Without it none is written.
     pub saver: Option<Saver>,
     /// The clipboard, for pictures and for pages that may read it.
@@ -256,6 +260,7 @@ impl Default for Options {
             profile: None,
             downloads: None,
             chooser: None,
+            folders: None,
             saver: None,
             pasteboard: None,
             opener: None,
@@ -846,6 +851,8 @@ pub struct Browser {
     /// The picture that is to be copied.
     copy: copy::State,
     notices: permissions::State,
+    /// The files that pages have been given.
+    handles: handles::State,
     passwords: passwords::State,
     /// What someone reads who does not see the window.
     access: access::State,
@@ -1049,6 +1056,7 @@ impl Browser {
             menu: menu::State::default(),
             copy: copy::State::default(),
             notices: permissions::State::default(),
+            handles: handles::State::default(),
             passwords: passwords::State::default(),
             access: access::State::default(),
             spelling: spelling::State::default(),
@@ -1901,8 +1909,12 @@ impl Browser {
 
     /// Asks the user for files, if no other page does at the moment. That takes
     /// time, so it is not done here.
-    fn choose_files(&mut self, page: Option<PageId>, ask: u64, multiple: bool) {
-        let (Some(page), Some(chooser)) = (page, self.options.chooser.clone()) else { return };
+    fn choose_files(&mut self, page: Option<PageId>, ask: u64, multiple: bool, folder: bool) {
+        let Some(page) = page else { return };
+        let (chooser, folders) = (self.options.chooser.clone().filter(|_| !folder), self.options.folders.clone().filter(|_| folder));
+        if chooser.is_none() && folders.is_none() {
+            return;
+        }
         if self.choosing.as_ref().is_some_and(|c| Arc::strong_count(c) > 1) {
             return;
         }
@@ -1911,7 +1923,12 @@ impl Browser {
         self.choosing = Some(answer.clone());
         let waker = self.waker.clone();
         let _ = std::thread::Builder::new().name("chooser".into()).spawn(move || {
-            let paths = (chooser.0)(multiple);
+            let chosen = folders.and_then(|f| (f.0)("The page gets all files in this folder"));
+            let paths = match (chooser, chosen) {
+                (Some(chooser), _) => (chooser.0)(multiple),
+                (None, Some(folder)) => crate::handles::all_in(&folder, lean_ipc::favor::MAX_FILES),
+                _ => Vec::new(),
+            };
             *answer.lock().unwrap_or_else(|e| e.into_inner()) = Some((page, ask, paths));
             drop(answer);
             waker();
@@ -2621,11 +2638,11 @@ impl Browser {
                     self.open_menu(page, *what, now);
                 }
             }
-            Update::Files { ask, multiple } => {
+            Update::Files { ask, multiple, folder } => {
                 let shown = t.shown.as_mut().filter(|_| !from_loading && active);
                 // The click was for that.
                 let page = shown.map(|s| (s.touched = None, s.page.id).1);
-                self.choose_files(page, ask, multiple);
+                self.choose_files(page, ask, multiple, folder);
             }
             Update::Fullscreen(Some(ask)) => self.ask_fullscreen(index, from_loading, ask, now),
             Update::Fullscreen(None) => {

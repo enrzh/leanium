@@ -37,7 +37,7 @@ use lean_ipc::favor::{Ask, Deed, Favor, List, Picked, Post, Question, Reply, Sav
 use lean_ipc::frame_want::FIRST;
 use lean_shell::dialogs::DialogKind;
 use lean_shell::download::{Answer, Offer, Save};
-use lean_shell::session::{Found, PickedFile, Popup};
+use lean_shell::session::{Found, PickedFile, Popup, FOR_HANDLE};
 
 use super::*;
 use crate::favors::{self, MAX_FILE};
@@ -226,12 +226,25 @@ impl Desk {
         let most = if multiple { MAX_FILES } else { 1 };
         let room = MAX_KEPT.saturating_sub(self.files.len());
         let mut told = Vec::new();
-        for path in paths.iter().take(most.min(room)) {
-            let (number, file) = (next_id(), PickedFile::new(path.clone()));
-            told.push(Picked { number, name: file.name(), size: file.size().unwrap_or(0), modified: file.modified_ms() });
+        for file in PickedFile::all_of(paths.to_vec()).into_iter().take(most.min(room)) {
+            let number = next_id();
+            told.push(picked(number, &file));
             self.files.insert(number, file);
         }
         told
+    }
+
+    /// The one that the page wants to read by its handle, maybe not for the first time.
+    fn take_handled(&mut self, paths: &[std::path::PathBuf]) -> Vec<Picked> {
+        let Some(file) = paths.first().map(|p| PickedFile::new(p.clone())) else { return Vec::new() };
+        // One that is not there has no size, and is not for the page.
+        if file.size().is_err() {
+            return Vec::new();
+        }
+        match self.files.iter().find(|(_, f)| **f == file) {
+            Some((&number, _)) => vec![picked(number, &file)],
+            None => self.take(paths, false),
+        }
     }
 
     /// The same for files that he has dropped on it, which it can read from now on.
@@ -260,6 +273,12 @@ impl Desk {
     }
 }
 
+/// What the page is told of a file.
+fn picked(number: u64, file: &PickedFile) -> Picked {
+    let name = file.within().map_or_else(|| file.name(), str::to_owned);
+    Picked { number, name, size: file.size().unwrap_or(0), modified: file.modified_ms() }
+}
+
 /// A list as the window shows it. It covers nothing above or left of the page.
 pub(super) fn popup(list: List) -> Popup {
     let [x, y, width, height] = list.area;
@@ -274,10 +293,10 @@ pub(super) fn popup(list: List) -> Popup {
 impl Process {
     /// The page, or the far frame in the room `about`, wants files of the user. It only
     /// waits for the last ones.
-    pub(super) fn ask_files(&mut self, about: u64, theirs: u64, multiple: bool) -> Update {
+    pub(super) fn ask_files(&mut self, about: u64, theirs: u64, (multiple, folder): (bool, bool)) -> Update {
         let number = next_id();
         self.desk.asked = Some(Asked { number, theirs, about, multiple });
-        Update::Files { ask: number, multiple }
+        Update::Files { ask: number, multiple, folder }
     }
 
     /// The user has chosen files, if they were asked for from here. Returns what to say,
@@ -361,13 +380,13 @@ impl Remote<'_> {
                 self.process.send(self.passed, Down::Deed(Deed::Choose(None)))?;
                 return Ok(None);
             }
-            Favor::Files { ask, multiple } => {
+            Favor::Files { ask, multiple, folder } => {
                 if !self.is_pressed() {
                     self.process.send(self.passed, Down::Deed(Deed::Files { ask, files: Vec::new() }))?;
                     return Ok(None);
                 }
                 self.pressed = None;
-                self.process.ask_files(0, ask, multiple)
+                self.process.ask_files(0, ask, (multiple, folder))
             }
             Favor::Post(post) => {
                 let Some(update) = self.post(post) else { return Ok(None) };
@@ -447,6 +466,7 @@ impl Remote<'_> {
     pub(super) fn deed(&mut self, command: &Command) -> Option<Deed> {
         Some(match command {
             Command::Choose(entry) => Deed::Choose(entry.and_then(|e| u32::try_from(e).ok())),
+            Command::Files { ask, paths } if ask & FOR_HANDLE != 0 => Deed::Files { ask: *ask, files: self.process.desk.take_handled(paths) },
             Command::Files { ask, paths } => self.process.hand(*ask, paths)?.1,
             Command::Find(words) => Deed::Find(words.clone()),
             Command::FindNext { back } => Deed::FindNext { back: *back },
