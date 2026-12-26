@@ -676,3 +676,21 @@ fn selected_text_has_a_look() {
     assert!(all == plain && new && !p.out.choose_nothing());
     assert_eq!(hints(&p.paint()), before);
 }
+
+#[test]
+fn long_placeholders_end_with_dots() {
+    let ends = |css: &str, field: &str| {
+        let p = page(&format!("<style>input,textarea{{width:80px}} {css}</style>{field}"));
+        let dots = p.out.tree.frags.iter().any(|f| f.ellipsis != crate::boxes::Dots::No);
+        let id = p.out.tree.boxes.iter().position(|b| b.kind == crate::boxes::Kind::Control);
+        (dots, p.out.field_room(id.unwrap() as u32).is_some())
+    };
+    let long = "<input placeholder='what are you looking for in this shop'>";
+    assert_eq!(ends("", long), (false, true));
+    assert_eq!(ends("input{text-overflow:ellipsis}", long), (true, false));
+    assert_eq!(ends("::placeholder{text-overflow:ellipsis}", long), (true, false));
+    let css = "input,textarea{text-overflow:ellipsis}";
+    assert_eq!(ends(css, "<input placeholder=what>"), (false, false));
+    assert_eq!(ends(css, "<input value='what are you looking for in this shop'>"), (false, true));
+    assert!(!ends(css, "<textarea placeholder='what are you looking for in this shop'></textarea>").0);
+}

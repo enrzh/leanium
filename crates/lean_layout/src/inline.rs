@@ -457,6 +457,20 @@ impl Engine<'_> {
         out
     }
 
+    /// How the `::placeholder` in a control for one line ends where that does.
+    /// What the user has typed is never cut: it scrolls to the caret.
+    fn hint_cut(&self, control: u32) -> &TextOverflow {
+        let c = self.t.controls.get(self.t.b(control).aux as usize);
+        let c = c.filter(|c| c.hint != NONE && c.kind == ControlKind::Text);
+        let Some(hint) = c.and_then(|c| self.styles.get(c.hint as usize)) else {
+            return &TextOverflow::Clip;
+        };
+        match &hint.rare.text_overflow {
+            TextOverflow::Clip => &self.st(control).rare.text_overflow,
+            own => own,
+        }
+    }
+
     /// Whether each paragraph in a block has a direction of its own. What is
     /// inside of a control or beside blocks has no style for that itself.
     fn is_plaintext(&self, id: u32) -> bool {
@@ -1459,6 +1473,11 @@ impl Engine<'_> {
         } else {
             id
         };
+        let cut = match self.t.b(owner).kind {
+            Kind::Control => self.hint_cut(owner),
+            _ if self.t.b(owner).has(CLIP) => &self.st(owner).rare.text_overflow,
+            _ => &TextOverflow::Clip,
+        };
         // How many lines may come.
         let clamp = self.clamp.as_ref().map_or(u32::MAX, |c| c.left.max(1));
         let mut cx_lines = Lines {
@@ -1480,9 +1499,8 @@ impl Engine<'_> {
             },
             align: st.text.text_align,
             align_last: align_last(st),
-            ellipsis: self.t.b(owner).has(CLIP)
-                && self.st(owner).rare.text_overflow != TextOverflow::Clip,
-            dots: match &self.st(owner).rare.text_overflow {
+            ellipsis: *cut != TextOverflow::Clip,
+            dots: match cut {
                 TextOverflow::String(s) => Some(in_one_line(s)),
                 _ => None,
             },
