@@ -398,11 +398,11 @@
     tag(Clients);
 
     // Bodies that script may not see stay with the host. A cache keeps the name
-    // of one.
-    internals.keepVeil = (veil) => {
+    // of one, if there is room for it.
+    internals.keepVeil = async (veil) => {
       if (veil === undefined || veil === '') return '';
       const name = `k${the('crypto').randomUUID()}`;
-      tell('keep', 0, [`${veil}`, name]);
+      await ask('keep', `${veil}`, name);
       return name;
     };
     let registration = null;

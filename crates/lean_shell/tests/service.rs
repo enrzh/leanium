@@ -458,3 +458,24 @@ fn an_entry_that_cannot_be_replaced_keeps_its_body() {
         assert_eq!(times(&site, "get /get?1"), 0, "not from the server");
     });
 }
+
+#[test]
+fn a_cache_says_when_there_is_no_room_for_a_body() {
+    let (server, site) = serve();
+    let c = client(server, Profile::ephemeral());
+    on(&c, "http://a.localhost/", |t| {
+        t.register();
+        t.eval(ASKS);
+        // There is room for 64 MB in all.
+        site.lock().unwrap().files.insert("/big".into(), ("Content-Type: text/plain".into(), "x".repeat(25 << 20)));
+        assert_eq!(t.promised("await ask('/put?1')"), "done");
+        assert_eq!(t.promised("await ask('/put?2')"), "done");
+        assert_eq!(t.promised("await ask('/put?3')"), "QuotaExceededError");
+        // Also in place of another, which stays.
+        assert_eq!(t.promised("await ask('/put?1')"), "QuotaExceededError");
+        assert_eq!(t.promised("await ask('/get?1')"), "opaque");
+        assert_eq!(times(&site, "get /get?1"), 0, "not from the server");
+        assert_eq!(t.promised("await ask('/forget')"), "done");
+        assert_eq!(t.promised("await ask('/put?3')"), "done");
+    });
+}

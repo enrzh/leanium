@@ -204,12 +204,11 @@ impl Shelf {
         self.change(vec![StoreChange::Delete(key('r', scope)), StoreChange::Delete(key('w', scope))]);
     }
 
-    /// Keeps an answer that nobody may read. Without room it is lost, and
-    /// whoever asks for it later gets it from the network.
-    pub fn veil(&mut self, name: &str, veil: &Veil) {
+    /// Keeps an answer that nobody may read, if there is room for it.
+    pub fn veil(&mut self, name: &str, veil: &Veil) -> bool {
         let size = veil.body.len() as u64;
         if name.len() > 64 || self.veils.values().sum::<u64>().saturating_add(size) > MAX_VEILED || self.veils.len() >= 4096 {
-            return;
+            return false;
         }
         let status = veil.status.to_string();
         let headers = veil.headers.iter().flat_map(|(k, v)| [k.as_bytes(), v.as_bytes()]);
@@ -218,9 +217,11 @@ impl Shelf {
             StoreChange::Put(key('v', name), bytes),
             StoreChange::Put(key('z', name), size.to_le_bytes().to_vec()),
         ];
-        if self.change(changes) {
+        let kept = self.change(changes);
+        if kept {
             self.veils.insert(name.to_owned(), size);
         }
+        kept
     }
 
     pub fn veiled(&mut self, name: &str) -> Option<Veil> {
@@ -329,10 +330,10 @@ mod tests {
     fn veiled_answers_have_a_limit() {
         let mut shelf = Shelf { kept: Kept::Memory(BTreeMap::new()), veils: HashMap::new(), unsure: HashSet::new() };
         let veil = |n: usize| Veil { status: 200, url: "http://b.test/".into(), headers: vec![("a".into(), "b".into())], body: vec![7; n] };
-        shelf.veil("k1", &veil(3));
+        assert!(shelf.veil("k1", &veil(3)));
         let back = shelf.veiled("k1").unwrap();
         assert_eq!((back.status, back.body, back.headers.len()), (200, vec![7; 3], 1));
-        shelf.veil("k2", &veil(MAX_VEILED as usize));
+        assert!(!shelf.veil("k2", &veil(MAX_VEILED as usize)));
         assert!(shelf.veiled("k2").is_none());
         shelf.unveil("k1");
         assert!(shelf.veiled("k1").is_none());

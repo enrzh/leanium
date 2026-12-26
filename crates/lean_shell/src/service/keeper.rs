@@ -507,12 +507,17 @@ impl Running {
                 // One from a cache is copied.
                 let own = first.parse().ok().and_then(|id| self.veil(id));
                 let Some(hub) = hub.upgrade() else { return };
-                let state = &mut *lock(&hub.state);
-                let Some(part) = state.parts.get_mut(&self.place) else { return };
-                let found = own.or_else(|| part.shelf.veiled(first).map(Arc::new));
-                if let Some(veil) = found {
-                    part.shelf.veil(name, &veil);
-                }
+                let kept = {
+                    let state = &mut *lock(&hub.state);
+                    state.parts.get_mut(&self.place).is_some_and(|part| {
+                        let found = own.or_else(|| part.shelf.veiled(first).map(Arc::new));
+                        found.is_some_and(|veil| part.shelf.veil(name, &veil))
+                    })
+                };
+                self.send(match kept {
+                    true => ServiceNote::new("done", id, Vec::new()),
+                    false => ServiceNote::new("fail", id, vec!["QuotaExceededError".into(), "there is no room for the body of the response".into()]),
+                });
             }
             _ => {
                 if let Some(hub) = hub.upgrade() {

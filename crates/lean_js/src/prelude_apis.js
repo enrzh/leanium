@@ -701,12 +701,12 @@
         for (const r of all) if (r.method !== 'GET' || !/^https?:/.test(r.url)) throw new TypeError('only http requests with GET can be added');
         const responses = await Promise.all(all.map((r) => fetch(r.clone())));
         for (const r of responses) if (!r.ok) throw new TypeError('a request has failed');
-        await store(this.#id, await Promise.all(all.map((r, i) => itemOf(r, responses[i]))));
+        await store(this.#id, all.map((r, i) => itemOf(r, responses[i])));
       }
       async put(request, response) {
         request = requestOf(request);
         if (!isA('Response', response)) throw new TypeError('the value is not a Response');
-        await store(this.#id, [await itemOf(request, response)]);
+        await store(this.#id, [itemOf(request, response)]);
       }
       async delete(request, options) {
         const tx = await begin('items', 'readwrite');
@@ -734,7 +734,7 @@
         status: response.status, statusText: response.statusText, headers: [...response.headers], type: response.type,
         from: response.url, redirected: response.redirected,
         // Only a service worker can have the browser keep what nobody may read.
-        veil: response.type === 'opaque' ? internals.keepVeil?.(internals.veilOf(response)) ?? '' : '',
+        veil: response.type === 'opaque' ? await internals.keepVeil?.(internals.veilOf(response)) ?? '' : '',
         body: response.body === null ? null : await response.bytes(),
       };
     };
@@ -759,7 +759,21 @@
         };
       });
     };
-    const store = async (cache, list) => {
+    // Takes promises for the items. If not all of them can be stored, nothing
+    // changes, and what the browser has kept for them goes again.
+    const store = async (cache, made) => {
+      const results = await Promise.allSettled(made);
+      const list = results.filter((r) => r.status === 'fulfilled').map((r) => r.value);
+      try {
+        const bad = results.find((r) => r.status === 'rejected');
+        if (bad) throw bad.reason;
+        await replace(cache, list);
+      } catch (e) {
+        unveil(list);
+        throw e;
+      }
+    };
+    const replace = async (cache, list) => {
       const tx = await begin(['items', 'names'], 'readwrite');
       const items = tx.objectStore('items');
       const done = finished(tx);
