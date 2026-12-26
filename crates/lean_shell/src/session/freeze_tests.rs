@@ -302,3 +302,17 @@ fn forms_are_filled_in_again() {
     }
     with("<p>no form</p>", |s| assert_eq!(s.restore_form(kept.clone()), kept));
 }
+
+/// The song that rests in a tab behind goes on by a key of the keyboard.
+#[test]
+fn a_media_key_wakes_the_page() {
+    use lean_ipc::stage::Do;
+    with("<p>x</p><script>n=0;navigator.mediaSession.setActionHandler('play',()=>{setTimeout(()=>n++,0)})</script>", |s| {
+        assert!(freezes(s));
+        s.command(Command::Stage(Do::Shown), Instant::now());
+        assert!(s.is_frozen(), "nobody has pressed anything");
+        s.command(Command::Stage(Do::Play), Instant::now());
+        assert!(!s.is_frozen());
+        assert_eq!(eval(s, "document.visibilityState"), "hidden");
+    });
+}

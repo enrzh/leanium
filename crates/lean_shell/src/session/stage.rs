@@ -119,6 +119,12 @@ impl PageSession<'_> {
     /// Does what the user wants of what plays: what the page has for that, or else with the
     /// element.
     pub(super) fn work_stage(&mut self, what: Do) {
+        // The keys are still for a page that has stopped behind other tabs: it goes on, or what it
+        // plays would stand still. It stops again later, unless it is heard.
+        if self.frozen && what != Do::Shown {
+            self.hidden_since = Instant::now();
+            self.set_activity(self.hidden_activity());
+        }
         let plays = self.stage.told.as_ref().is_some_and(|t| t.0.plays);
         let what = match what {
             Do::Toggle if plays => Do::Pause,
