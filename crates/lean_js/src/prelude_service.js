@@ -288,18 +288,19 @@
     const reply = async (id, answer) => {
       let response;
       let body;
+      let parts;
       try {
         response = await answer;
         if (!isA('Response', response)) throw new TypeError('respondWith() was not given a Response');
         if (response.bodyUsed || internals.bodyOf(response).stream?.locked) throw new TypeError('the body of the response was used already');
         body = internals.bodyOf(response);
+        parts = internals.partsOf(response);
       } catch (e) {
         native.log(3, `the service worker has no answer: ${show(e)}`);
         return tell('refuse', id);
       }
-      const { status, statusText, type, url, redirected } = response;
-      tell('respond', id, [`${status}`, statusText, type, url, redirected ? '1' : '', `${internals.veilOf(response) ?? ''}`,
-        ...[...response.headers].flat()]);
+      tell('respond', id, parts);
+      const type = parts[2];
       if (type === 'opaque' || type === 'opaqueredirect' || type === 'error') return;
       try {
         if (!body.stream) {

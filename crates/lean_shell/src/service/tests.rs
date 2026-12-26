@@ -90,3 +90,17 @@ fn a_frame_stays_a_third_party_when_its_data_is_cleared() {
     guest.told(ServiceNote::new("list", 1, Vec::new()), &page).unwrap();
     assert_eq!(framing(), Some(true));
 }
+
+#[test]
+fn only_what_came_from_the_network_has_another_address() {
+    let c = client(Profile::ephemeral());
+    let page = PageSecurity::new(&url("https://a.test/"), &[], None);
+    let made = "onfetch = (e) => { const r = new Response('x'); Object.defineProperty(r, 'url', { value: 'https://b.test/' }); e.respondWith(r) }";
+    let (_, _, running) = run(&c, &page, made);
+    assert!(running.source(1).is_none());
+    let texts = ["https://a.test/x", "GET", "cors", "omit", "follow", "default", "", "", "", "", "", "", ""].map(str::to_owned);
+    let id = running.begin(ServiceNote::new("fetch", 0, texts.into()), true).unwrap();
+    let answer = running.answer(id, std::time::Instant::now() + Duration::from_secs(20), None).flatten().unwrap();
+    assert!(!answer.iter().any(|t| t.contains("b.test")), "{answer:?}");
+    running.end();
+}

@@ -878,8 +878,9 @@
     // For these, there is no body, whatever arrives.
     const noBody = [101, 103, 204, 205, 304];
     class Response extends Body {
-      // An opaque one has a name for what the host keeps of it.
-      #status; #statusText; #url; #type; #redirected; #headers; #veil;
+      // An opaque one has a name for what the host keeps of it; others from the
+      // network have the number of their request.
+      #status; #statusText; #url; #type; #redirected; #headers; #veil; #source;
       // `made` is for the engine: a finished body, headers and the rest.
       constructor(body, init, key, made) {
         if (key === only) {
@@ -891,6 +892,7 @@
           this.#redirected = made.redirected;
           this.#headers = made.headers;
           this.#veil = made.veil;
+          this.#source = made.source;
           return;
         }
         init = init ?? {};
@@ -911,10 +913,15 @@
         if (content.type && !this.#headers.has('content-type')) this.#headers.set('content-type', content.type);
       }
       static {
-        internals.received = (status, url, headers, bytes, type, redirected, text, veil) =>
+        internals.received = (status, url, headers, bytes, type, redirected, text, veil, source) =>
           new Response(noBody.includes(status) ? { bytes: null, type: null } : isA('ReadableStream', bytes) ? { stream: bytes, type: null } : { bytes, type: null }, null, only,
-            { status, url, type, redirected, veil, headers: internals.freeze(headers), statusText: text ?? (/^(data|blob):/.test(url) && status === 200 ? 'OK' : '') });
+            { status, url, type, redirected, veil, source, headers: internals.freeze(headers), statusText: text ?? (/^(data|blob):/.test(url) && status === 200 ? 'OK' : '') });
         internals.veilOf = (r) => r.#veil;
+        // What a service worker tells of an answer. Script can put properties of
+        // its own in front of the public ones. Where it came from is not among
+        // them: the host knows that by the number of the request, `source`.
+        internals.partsOf = (r) => [`${r.#status}`, r.#statusText, r.#type, `${r.#veil ?? ''}`, `${r.#source ?? ''}`, r.#redirected ? '1' : '',
+          ...[...r.#headers].flat()];
       }
       get status() { return this.#status; }
       get statusText() { return this.#statusText; }
@@ -927,7 +934,7 @@
         const headers = internals.headers(this.#headers, 'none');
         return new Response(internals.cloneBody(this), null, only, {
           status: this.#status, statusText: this.#statusText, url: this.#url, type: this.#type,
-          redirected: this.#redirected, veil: this.#veil, headers: this.#type === 'default' ? headers : internals.freeze(headers),
+          redirected: this.#redirected, veil: this.#veil, source: this.#source, headers: this.#type === 'default' ? headers : internals.freeze(headers),
         });
       }
       static json(data, init) {
@@ -1075,7 +1082,7 @@
             if (type === 'opaque') resolve(internals.received(0, '', headers, null, type, false, undefined, id));
             else if (type === 'opaqueredirect') {
               resolve(internals.received(0, beforeHash(request.url), headers, null, type, false));
-            } else resolve(internals.received(status, url, headers, data, type, redirected));
+            } else resolve(internals.received(status, url, headers, data, type, redirected, undefined, undefined, id));
           },
           failed: (why) => reject(new TypeError(`Failed to fetch: ${why}`)),
         });

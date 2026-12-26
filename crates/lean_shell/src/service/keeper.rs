@@ -40,6 +40,10 @@ const MAX_VEIL: usize = 32 << 20;
 const MAX_PIECES: usize = 4;
 pub(super) const MAX_SCRIPT: usize = 8 << 20;
 const MAX_SCRIPTS: usize = 200;
+/// Answers whose addresses are known. One that is forgotten counts as made by
+/// the worker.
+const MAX_SOURCES: usize = 1000;
+const MAX_SOURCES_BYTES: usize = 1 << 20;
 
 /// Something that the worker was told of, until it says that it is done.
 struct Event {
@@ -68,6 +72,16 @@ struct Desk {
     fetches: HashMap<u32, CancelHandle>,
     queue: VecDeque<(FetchRequest, FetchOptions)>,
     veils: VecDeque<(u32, Arc<Veil>)>,
+    /// Where the answers came from that it can read, by their requests.
+    sources: VecDeque<(u32, Source)>,
+}
+
+/// What an answer of the network is, whatever the worker says of it.
+#[derive(Clone)]
+pub(super) struct Source {
+    pub url: String,
+    pub tainting: Tainting,
+    pub redirected: bool,
 }
 
 impl Desk {
@@ -290,6 +304,23 @@ impl Running {
     /// An answer that nobody may read, by the number of the request.
     pub fn veil(&self, id: u32) -> Option<Arc<Veil>> {
         lock(&self.desk).veils.iter().find(|(i, _)| *i == id).map(|(_, veil)| veil.clone())
+    }
+
+    /// Where an answer came from that it could read, by the number of the
+    /// request. The worker chooses the number, so this can be another one of
+    /// its answers, but never something that it did not get.
+    pub fn source(&self, id: u32) -> Option<Source> {
+        lock(&self.desk).sources.iter().find(|(i, _)| *i == id).map(|(_, source)| source.clone())
+    }
+
+    fn note_source(&self, id: u32, source: Source) {
+        let sources = &mut lock(&self.desk).sources;
+        let mut size = source.url.len() + sources.iter().map(|(_, s)| s.url.len()).sum::<usize>();
+        sources.push_back((id, source));
+        while sources.len() > MAX_SOURCES || size > MAX_SOURCES_BYTES {
+            let Some((_, old)) = sources.pop_front() else { break };
+            size -= old.url.len();
+        }
     }
 
     // ----- what it reports -----
@@ -516,7 +547,9 @@ impl Running {
                     veil = Some(Veil { status: r.status, url: r.final_url, headers: r.headers, body: r.body });
                 }
                 Part::Head(response) => {
+                    let (tainting, redirected) = (response.tainting, response.redirected);
                     let r = response.filtered();
+                    self.note_source(id, Source { url: r.final_url.clone(), tainting, redirected });
                     begun = true;
                     let info = self.page.take_info(id);
                     let head = FetchResponse { status: r.status, url: r.final_url, headers: r.headers, body: Vec::new() };

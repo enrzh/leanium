@@ -261,9 +261,19 @@ fn exchange(
     let Some(id) = running.begin(note, true) else { return End::Passed };
     let arriving = Arriving { running: running.clone(), id, cancel: cancel.cloned(), patience: 3 * PATIENCE };
     let Some(Some(texts)) = running.answer(id, until.min(Instant::now() + PATIENCE), cancel) else { return End::Failed };
-    let [status, _, kind, from, redirected, veil, headers @ ..] = texts.as_slice() else { return End::Passed };
-    let (status, redirected) = (status.parse().unwrap_or(0), redirected == "1");
-    if !takes(kind, redirected, status) {
+    let [status, _, kind, veil, source, redirected, headers @ ..] = texts.as_slice() else { return End::Passed };
+    let status = status.parse().unwrap_or(0);
+    // Where it came from is on record here. What is not has been made by the
+    // worker, or was in a cache: it is from the address that was asked for.
+    let source = source.parse().ok().and_then(|id| running.source(id));
+    let mut redirected = redirected == "1";
+    let (mut from, mut tainting) = (url.to_string(), if kind == "cors" { Tainting::Cors } else { Tainting::Basic });
+    if let Some(source) = source {
+        (from, tainting) = (source.url, source.tainting);
+        redirected |= source.redirected;
+    }
+    let real = if kind != "opaque" && tainting == Tainting::Cors { "cors" } else { kind.as_str() };
+    if !takes(real, redirected, status) {
         return End::Failed;
     }
     if kind == "opaque" {
@@ -281,8 +291,6 @@ fn exchange(
         return End::Failed;
     }
     let headers: Vec<(String, String)> = headers.chunks_exact(2).map(|p| (p[0].to_ascii_lowercase(), p[1].clone())).collect();
-    let tainting = if kind == "cors" { Tainting::Cors } else { Tainting::Basic };
-    let from = if from.is_empty() { url.to_string() } else { from.clone() };
     End::Reply(Reply { head: head_of(status, from, headers, &[]), tainting, redirected, body: Body::Arriving(arriving) })
 }
 

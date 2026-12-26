@@ -104,6 +104,10 @@ impl Driver {
             self.minder.stopped.retain(|id| running.contains(id));
             let url = Url::parse(&response.final_url).ok().filter(|u| matches!(u.scheme(), "http" | "https"));
             if let Some(url) = url {
+                // It has the origin of the page that made it, whoever has answered.
+                if !self.security.origin().is_origin_of(&url) {
+                    return Err("the script came from another origin".into());
+                }
                 let own = PageSecurity::new(&url, &response.headers, None).beside(&self.security);
                 // A worker has the origin of its URL, and runs scripts or is
                 // none: so it does not start if either is taken from it.

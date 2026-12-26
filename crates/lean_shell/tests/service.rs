@@ -21,6 +21,12 @@ const WORKER: &str = "
       if (url.pathname === '/kept') e.respondWith(caches.match('/kept'));
       if (url.pathname === '/bad') e.respondWith(Promise.reject(new Error('no')));
       if (url.pathname === '/page/offline') e.respondWith(new Response('<!doctype html><title>offline</title>', { headers: { 'content-type': 'text/html' } }));
+      if (url.pathname === '/w.js') {
+        const r = new Response('postMessage([self.origin, location.origin].join())', { headers: { 'content-type': 'text/javascript' } });
+        for (const [name, value] of [['url', 'http://b.localhost/x.js'], ['type', 'basic'], ['redirected', true]]) Object.defineProperty(r, name, { value });
+        e.respondWith(r);
+      }
+      if (url.pathname === '/moved') e.respondWith(fetch('/secret?moved'));
       if (url.pathname === '/other') e.respondWith(fetch('http://b.localhost/secret', { mode: 'no-cors' }));
     });";
 
@@ -221,6 +227,20 @@ fn it_answers_for_its_pages() {
     assert_eq!(times(&site, "get /page/offline"), 0);
     // Not for others.
     assert_eq!(on(&c, "http://b.localhost/page/offline", |t| t.eval("document.title")), "online");
+}
+
+/// The address and the origin of an answer are not for the worker to say.
+#[test]
+fn an_answer_cannot_pretend_to_be_from_elsewhere() {
+    let (server, _) = serve();
+    let c = client(server, Profile::ephemeral());
+    on(&c, "http://a.localhost/", |t| {
+        t.register();
+        assert_eq!(t.promised("new Promise((yes) => { new Worker('/w.js').onmessage = (e) => yes(e.data) })"), "http://a.localhost,http://a.localhost");
+        assert_eq!(t.promised("(await fetch('/w.js')).url"), "http://a.localhost/w.js");
+        // One that is passed on has the address that it came from.
+        assert_eq!(t.promised("(await fetch('/moved')).url"), "http://a.localhost/secret?moved");
+    });
 }
 
 #[test]
