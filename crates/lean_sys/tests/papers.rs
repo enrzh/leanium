@@ -204,3 +204,43 @@ fn faces_are_pages_of_a_file() {
     assert!(paper.faces(&[face(121.0, "")]).is_none());
     assert!(paper.faces(&[Face { page: 1, ..face(120.0, "") }]).is_none());
 }
+
+/// PDFKit draws the fields. It must neither go to the net nor do anything else that the file wants done.
+#[test]
+fn drawing_and_reading_run_no_action() {
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/", server.local_addr().unwrap());
+    let picture = "0 g 0 0 50 40 re f";
+    let made = |with: bool| {
+        let act = |then: &str| match with {
+            true => format!(
+                "<< /S /Hide /T (a) /Next [<< /S /JavaScript /JS (this.getField\\('a'\\).display = display.hidden; app.launchURL\\('{url}js'\\);) >> \
+                 << /S /ResetForm >> << /S /URI /URI ({url}uri) >> << /S /SubmitForm /F << /FS /URL /F ({url}form) >> /Fields [4 0 R] >> {then}] >>"
+            ),
+            false => "<< >>".to_owned(),
+        };
+        let (one, more) = (act(""), act("<< /S /Launch /F (/bin/ls) >>"));
+        let on = |names: &str| names.split(' ').map(|n| format!("/{n} {one} ")).collect::<String>();
+        let objects = [
+            format!("<< /Type /Catalog /Pages 2 0 R /OpenAction {more} /AA << {} >> /AcroForm << /Fields [4 0 R] /CO [4 0 R] >> >>", on("WC WS DS WP DP")),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Annots [4 0 R] /AA << {} >> >>", on("O C")),
+            format!(
+                "<< /Type /Annot /Subtype /Widget /F 4 /T (a) /FT /Tx /V (kept) /DV (reset) /Rect [20 10 70 50] /AP << /N 5 0 R >> /A {one} /AA << {} >> >>",
+                on("E X D U Fo Bl PO PC PV PI K F V C")
+            ),
+            format!("<< /Type /XObject /Subtype /Form /BBox [0 0 50 40] /Length {} >>\nstream\n{picture}\nendstream", picture.len()),
+        ];
+        let paper = Paper::open(&file(&objects, "")).unwrap();
+        let all = Cut { page: (300.0, 200.0), corner: (0.0, 0.0), size: (300, 200) };
+        let first = paper.draw(0, &all).unwrap();
+        let text = paper.words(0).unwrap().text;
+        (first, text, paper.draw(0, &all).unwrap())
+    };
+    let (with, without) = (made(true), made(false));
+    assert_eq!(at(&with.0, 300, 30, 170), [0, 0, 0, 255]);
+    assert!(with.0[..] == without.0[..] && with.0[..] == with.2[..] && with.1 == without.1);
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    assert!(server.accept().is_err(), "somebody asked the server");
+}

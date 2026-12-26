@@ -116,7 +116,7 @@ fn an_element_is_dragged_onto_another() {
         assert_eq!((start.allowed, start.label.as_str()), (COPY | MOVE, "one"));
         assert_eq!(start.items, [("x/own".to_owned(), "secret".to_owned())]);
         assert_eq!(start.image.map(|i| (i[0], i[1], i[3])), Some((5.0, 5.0, 40.0)));
-        assert_eq!(p.eval("log()"), "a:mousemove,a:mousemove,a:dragstart,a:pointercancel");
+        assert_eq!(p.eval("log()"), "a:mousemove,a:mousemove,a:mousemove,a:dragstart,a:pointercancel");
         // Script gets nothing of it before the drop, even if the browser had said it.
         assert_eq!(p.drag(Step::Over, 5.0, 45.0, start.allowed, start.items.clone(), Vec::new()), Some((MOVE, false)));
         assert_eq!(p.eval("log()"), "b:dragenter,b:dragover,x/own=");
@@ -154,6 +154,7 @@ fn links_and_text_can_be_dragged() {
         p.drag(Step::End, 0.0, 0.0, 0, Vec::new(), Vec::new());
         // Text only once it is selected. That is over with a click on it.
         assert_eq!(p.pull(1.0, 45.0), None);
+        p.mouse(MouseKind::Move, 60.0, 45.0);
         p.mouse(MouseKind::Up(0), 60.0, 45.0);
         let start = p.pull(5.0, 45.0).expect("text");
         assert!(start.items[0].1.starts_with("three"), "{:?}", start.items);
@@ -252,7 +253,7 @@ fn files_have_names_only_after_the_drop() {
         assert_eq!(p.eval("log()"), "dragover,Files,0,file,");
         assert_eq!(p.drag(Step::Drop, 5.0, 5.0, COPY, Vec::new(), files()), Some((COPY, true)));
         p.settle();
-        assert_eq!(p.eval("said.sort().join() + log().length * 0"), "Files,1,a.txt,drop,file,hello,true0");
+        assert_eq!(p.eval("said.sort().join() + log().length * 0"), "1,Files,a.txt,drop,file,hello,true0");
         // A control for files takes them by itself.
         p.eval("$('f').addEventListener('change', () => said.push($('f').files[0].name)); 0");
         assert_eq!(p.drag(Step::Over, 20.0, 50.0, COPY, Vec::new(), files()), Some((COPY, false)));

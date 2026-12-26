@@ -32,7 +32,7 @@ const TOOLS: &str = "<script>
 
 fn with(html: &str, f: impl FnOnce(&mut Page)) {
     let client = Arc::new(Client::new(Default::default()));
-    let html = format!("<!doctype html><style>body {{ margin: 0; font: 16px/20px sans-serif }}</style>{html}");
+    let html = format!("<!doctype html><style>body, p {{ margin: 0; font: 16px/20px sans-serif }}</style>{html}");
     let coded: String = html.bytes().map(|b| format!("%{b:02x}")).collect();
     let mut options = SessionOptions::default();
     options.load.viewport = Viewport { width: 600.0, height: 400.0, device_pixel_ratio: 1.0 };
@@ -217,6 +217,8 @@ fn the_caret_moves() {
 #[test]
 fn the_pointer_selects() {
     editor("one two", |p| {
+        // Not the second one of a double click, which would select words.
+        p.now += Duration::from_secs(1);
         p.mouse(MouseKind::Down(0), 1.0, 10.0);
         p.mouse(MouseKind::Move, 500.0, 10.0);
         p.mouse(MouseKind::Up(0), 500.0, 10.0);
