@@ -7,7 +7,8 @@
 //! | the page says so         | it is in front and the primary button is down on it   |
 //! | files of another program | the system says that they are over the window         |
 //!
-//! It ends with the button, with Escape, and if another page is in front. Names of files stay
+//! It ends with the button, with Escape, and if another page is in front. Once it is dropped, the
+//! pointer and the keyboard are for the pages again, whether or not that has said what it did. Names of files stay
 //! here until they are dropped: before, a page hears of their types only.
 //!
 //! SEAM: the user sees the first words of what he drags, not the picture that `setDragImage`
@@ -82,7 +83,7 @@ impl State {
 
     /// The shape of the pointer.
     pub(super) fn cursor(&self) -> Option<Cursor> {
-        let g = self.going.as_ref()?;
+        let g = self.going.as_ref().filter(|g| g.dropped.is_none())?;
         Some(match g.effect {
             _ if !g.over => Cursor::Grabbing,
             COPY => Cursor::Copy,
@@ -107,6 +108,7 @@ impl Browser {
     /// A page says that the user drags something of it. `page` is the one in front, if that has
     /// said it.
     pub(super) fn begin_drag(&mut self, page: PageId, in_front: bool, start: Start, now: Instant) {
+        self.end_dropped();
         let held = in_front && self.pressed.is_some_and(|p| p.0 == 0) && self.asked().is_none() && !self.dragging.is_going();
         let Start { allowed, items, label, .. } = start;
         if !held {
@@ -168,8 +170,8 @@ impl Browser {
 
     /// The pointer has moved. Returns whether that was for a drag.
     pub(super) fn move_drag(&mut self, now: Instant) -> bool {
-        let Some(g) = &mut self.dragging.going else { return false };
-        if g.dropped.is_some() || g.outside.is_some() {
+        let Some(g) = self.dragging.going.as_mut().filter(|g| g.dropped.is_none()) else { return false };
+        if g.outside.is_some() {
             return true;
         }
         g.moved = true;
@@ -214,8 +216,8 @@ impl Browser {
 
     /// The button came up. Returns whether that was for a drag.
     pub(super) fn drop_drag(&mut self, now: Instant) -> bool {
-        let Some(g) = &self.dragging.going else { return false };
-        if g.dropped.is_some() || g.outside.is_some() {
+        let Some(g) = self.dragging.going.as_ref().filter(|g| g.dropped.is_none()) else { return false };
+        if g.outside.is_some() {
             return true;
         }
         self.go_on_dragging(now);
@@ -230,6 +232,13 @@ impl Browser {
             self.end_drag(0);
         }
         true
+    }
+
+    /// The next drag does not wait for what a page says of the last one.
+    fn end_dropped(&mut self) {
+        if self.dragging.going.as_ref().is_some_and(|g| g.dropped.is_some()) {
+            self.end_drag(0);
+        }
     }
 
     /// It is over. `effect` is what was done.
@@ -251,9 +260,9 @@ impl Browser {
     /// A key, or the end of one. Returns whether it was for a drag: until that has ended,
     /// nothing else happens with the keyboard.
     pub(super) fn drag_key(&mut self, key: &Key, mods: Mods, now: Instant) -> bool {
-        let Some(g) = &mut self.dragging.going else { return false };
+        let Some(g) = self.dragging.going.as_mut().filter(|g| g.dropped.is_none()) else { return false };
         g.mods = mods;
-        if *key == Key::Escape && g.dropped.is_none() && g.outside.is_none() {
+        if *key == Key::Escape && g.outside.is_none() {
             self.end_drag(0);
         } else {
             // What it does with Option held may be something else.
@@ -298,6 +307,7 @@ impl Browser {
     /// Files that the user drags out of another program are at this point of the window.
     pub fn files_over(&mut self, paths: &[PathBuf], at: (f32, f32), mods: Mods, now: Instant) {
         self.pointer = at;
+        self.end_dropped();
         if !self.dragging.is_going() {
             let Some(page) = self.shown().map(|s| s.page.id) else { return };
             // Folders are nothing that a page could read.
