@@ -302,6 +302,8 @@ pub enum Word {
     /// The page is printed, for the time with this number: one picture more, with so many
     /// pixels for a CSS pixel.
     Paper(u32, f32),
+    /// It gives back what it can make again; with `true` also what costs time.
+    Relieve(bool),
 
     // From the browser to the page, about no frame, see [`crate::paper`].
     /// The next strip of a sheet. With none the sheets are not needed any more.
@@ -653,6 +655,7 @@ impl Word {
                     to.u32(strip);
                 });
             }
+            Word::Relieve(critical) => flag(to, 31, *critical),
             // Of the other lane.
             Word::Printed(job, width, height) => {
                 to.u8(6);
@@ -728,6 +731,7 @@ impl Word {
             28 => Word::Detail(from.f32()?),
             29 => Word::Paper(from.u32()?, from.f32()?),
             30 => Word::Sheet(from.option(|from| Ok((from.u32()?, from.u32()?)))?),
+            31 => Word::Relieve(from.bool()?),
             _ => return Err(Fault::Value("word")),
         })
     }

@@ -48,6 +48,7 @@ use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, Document, NodeId};
 use lean_js::{BlobData, BlobMaker};
+use lean_mem::MemoryPressure;
 use lean_net::Client;
 use lean_style::Url;
 
@@ -958,6 +959,13 @@ impl Frames {
     pub fn freeze(&self) {
         for mail in self.list.iter().filter_map(|f| f.mail.as_ref()) {
             mail.order(Order::Freeze);
+        }
+    }
+
+    /// The same for memory that they can do without.
+    pub fn relieve(&self, pressure: MemoryPressure) {
+        for mail in self.list.iter().filter_map(|f| f.mail.as_ref()) {
+            mail.order(Order::Relieve(pressure));
         }
     }
 

@@ -433,6 +433,7 @@ fn words_about_far_frames() {
         Word::Places(vec![Place { frame: 1, area: [1.0, 2.0, 3.0, 4.0], clip: [1.0, 2.0, 2.0, 0.0], turn: Turn::new([0.0, 1.0, -1.0, 0.0]), fixed: true }]),
         Word::Detail(2.0),
         Word::Paper(2, 1.5),
+        Word::Relieve(true),
         Word::Sheet(None),
         Word::Sheet(Some((1, 2))),
         Word::Printed(2, 300, 150),

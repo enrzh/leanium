@@ -6,6 +6,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use lean_ipc::far_frame::Place;
+use lean_mem::MemoryPressure;
 use lean_net::CancelHandle;
 use lean_style::Cursor;
 
@@ -104,6 +105,8 @@ pub(crate) enum Order {
     DarkMode(bool),
     Freeze,
     ReduceMotion(bool),
+    /// It gives back what it can make again.
+    Relieve(MemoryPressure),
     /// The number of the input that comes next, see `PageSession::set_turn`.
     Turn(u64),
     /// The keyboard comes with Tab, and whether backwards; or it leaves.

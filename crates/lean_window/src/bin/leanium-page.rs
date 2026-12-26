@@ -24,13 +24,14 @@ use lean_ipc::far_frame::{Place, Word};
 use lean_ipc::favor::{Favor, Marks, Saved, MAX_SAVED};
 use lean_ipc::icon::{self, Icon};
 use lean_ipc::scene::{self, Head, News, Pixels, MAX_PIECE};
+use lean_ipc::rest::Order;
 use lean_ipc::serve::Piece;
 use lean_ipc::still::{Down, Laid, Open, Sharp, Up, Window, BUILD, MAX_HEIGHT, MAX_PAGE, MAX_PAPER, MAX_WIDTH, PADS, SHARPS};
 use lean_ipc::want::{Got, Want};
 use lean_ipc::{Port, Receiver, SendError};
 use lean_layout::View;
 use lean_net::{Client, ClientConfig};
-use lean_paint::{Color, DecodedImages, DeviceRect, DisplayList, FontContext, ImageStore, RasterAssets, Rasterizer, Rect, Sampling};
+use lean_paint::{Color, DeviceRect, DisplayList, FontContext, ImageStore, RasterAssets, Rasterizer, Rect, Sampling};
 use lean_shell::bars::Bar;
 use lean_shell::dialogs::{Answer, Dialogs};
 use lean_shell::far;
@@ -39,6 +40,7 @@ use lean_shell::session::{
     screen_told, supply, Arrived, Cancel, Command, FullscreenAnswer, PageSession, SessionOptions, Sheets, Supplied, Supply, Update, Whole,
 };
 use lean_shell::Viewport;
+use lean_window::brush::Brush;
 use lean_window::far_page::{cover, Rooms};
 use lean_window::favors::{self, File, Outgoing, Reads};
 use lean_window::hand;
@@ -64,8 +66,6 @@ const QUIET: Duration = Duration::from_millis(50);
 const LAST_WORDS: Duration = Duration::from_millis(200);
 /// The argument that says pages have WebGL. The browser asks nobody but itself when one wants a context.
 const WEBGL: &str = "--webgl";
-const GLYPHS: usize = 1 << 20;
-const IMAGES: usize = 16 << 20;
 
 fn main() -> ExitCode {
     match serve() {
@@ -428,12 +428,17 @@ fn show_far(first: (u64, Down), port: &Port, (messages, bell): (&Messages, mpsc:
     });
     let says = port.clone();
     let say = Arc::new(move |about, message| send(&says, about, message));
-    let rasterizer = Rasterizer::new(GLYPHS, DecodedImages::new(IMAGES));
-    let mut rooms = Rooms::new(client, dialogs, rasterizer, ring, say);
+    let mut rooms = Rooms::new(client, dialogs, ring, say);
     rooms.hear(first.0, first.1)?;
     loop {
         rooms.tell()?;
-        match messages.recv() {
+        let next = match rooms.due() {
+            Some(at) => messages.recv_timeout(at.saturating_duration_since(Instant::now())),
+            None => messages.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        rooms.rest();
+        match next {
+            Err(RecvTimeoutError::Timeout) => {}
             Ok(Heard::Browser(about, message)) => rooms.hear(about, message)?,
             Ok(Heard::Bell) => rung.store(false, Ordering::Release),
             Ok(Heard::Leave) => {
@@ -480,13 +485,11 @@ fn show(open: Open, body: Supplied, port: &Port, (messages, bell): (&Messages, m
     // nothing is painted before that is answered. One that a script opens while the
     // document is read comes before any picture, as in a page without a process.
     session.refresh();
-    let images = DecodedImages::new(IMAGES);
     let mut page = Page {
         session,
         port,
         window,
-        rasterizer: Rasterizer::new(GLYPHS, images.clone()),
-        images,
+        brush: Brush::default(),
         resting: Resting::default(),
         laid: None,
         pads: Pads::default(),
@@ -597,6 +600,9 @@ fn show(open: Open, body: Supplied, port: &Port, (messages, bell): (&Messages, m
                 page.answered = None;
             }
             Some((_, Down::Rest(order))) => {
+                if let Order::Relieve { critical } = order {
+                    page.brush.let_go(critical);
+                }
                 if let Some(reply) = page.resting.hear(&mut page.session, order) {
                     send(port, 0, Up::Rest(reply))?;
                 }
@@ -640,9 +646,7 @@ struct Page<'a, 'p> {
     session: PageSession<'p>,
     port: &'a Port,
     window: Window,
-    rasterizer: Rasterizer,
-    /// Those that it has decoded.
-    images: DecodedImages,
+    brush: Brush,
     resting: Resting,
     /// The layout that was sent last.
     laid: Option<Laid>,
@@ -684,7 +688,7 @@ impl Page<'_, '_> {
         }
         let timer = self.session.wake_at(now);
         let frame = (self.visible && self.session.wants_animation()).then_some(self.frame_at);
-        timer.into_iter().chain(frame).min()
+        timer.into_iter().chain(frame).chain(self.brush.due()).min()
     }
 
     /// Runs what is due. No script runs while the browser still asks for the rows of
@@ -693,6 +697,7 @@ impl Page<'_, '_> {
         if self.awaiting {
             return;
         }
+        self.brush.rest(now);
         if self.session.wake_at(now).is_some_and(|at| at <= now) {
             self.session.run(now);
         }
@@ -750,7 +755,7 @@ impl Page<'_, '_> {
                 Outgoing::Other(Update::Kept(turn, stays)) => send(self.port, 0, Up::Far(Word::Kept(turn, stays)))?,
                 Outgoing::Other(Update::Fullscreen(ask)) => send(self.port, 0, Up::Far(Word::Screen(screen_told(ask.as_ref()))))?,
                 Outgoing::Other(Update::Icon(file)) => {
-                    let icon = file.and_then(|file| self.session.paint(|_, fonts, _| small(&self.rasterizer, fonts, file)).flatten());
+                    let icon = file.and_then(|file| self.session.paint(|_, fonts, _| small(self.brush.take(), fonts, file)).flatten());
                     send(self.port, self.command, Up::Icon(icon))?;
                 }
                 Outgoing::Other(Update::WheelBack { turn: 0, .. }) => {}
@@ -807,7 +812,7 @@ impl Page<'_, '_> {
             self.sheets = None;
             return Ok(());
         };
-        let Some(words) = self.sheets.as_ref().and_then(|s| sheets::strip(&self.rasterizer, s, at)) else { return Ok(()) };
+        let Some(words) = self.sheets.as_ref().and_then(|s| sheets::strip(self.brush.take(), s, at)) else { return Ok(()) };
         words.into_iter().try_for_each(|word| send(self.port, 0, Up::Far(word)))
     }
 
@@ -825,22 +830,20 @@ impl Page<'_, '_> {
     /// Drops what is only there to paint. The page itself has done so.
     fn hide(&mut self) {
         self.repeats.clear();
-        self.rasterizer.purge();
-        self.images.trim(0);
-        lean_sys::release_free_memory();
+        self.brush.let_go(true);
     }
 
     /// Paints a row of tiles in one piece and sends it.
     fn paint(&mut self, row: u32, known: Option<u64>) -> Result<(), String> {
         match &self.laid {
-            Some(laid) => paint(&self.session, &self.rasterizer, self.window, (laid, &self.pads, &mut self.repeats), (row, known), self.port),
+            Some(laid) => paint(&self.session, self.brush.take(), self.window, (laid, &self.pads, &mut self.repeats), (row, known), self.port),
             None => Err("a row before there is a layout".into()),
         }
     }
 
     /// Paints something that does not scroll and sends it.
     fn paint_pad(&self, index: u32) -> Result<(), String> {
-        let painted = self.pads.paint(&self.rasterizer, index);
+        let painted = self.pads.paint(self.brush.take(), index);
         send_picture(self.port, PADS + u64::from(index), painted)
     }
 
@@ -848,7 +851,7 @@ impl Page<'_, '_> {
     fn paint_sharp(&self, part: Sharp) -> Result<(), String> {
         let region = DeviceRect { x: part.at.0, y: part.at.1, width: part.size.0, height: part.size.1 };
         let painted = match &self.laid {
-            Some(_) if part.fixed => self.pads.paint_sharp(&self.rasterizer, region, part.scale),
+            Some(_) if part.fixed => self.pads.paint_sharp(self.brush.take(), region, part.scale),
             Some(laid) => self.paint_magnified(laid, region, part.scale),
             None => None,
         };
@@ -876,7 +879,7 @@ impl Page<'_, '_> {
         })?;
         let [_, r, g, b] = laid.background.to_be_bytes();
         let own = DeviceRect { x: 0, y: 0, ..region };
-        let pixmap = self.rasterizer.render_region(&list, &assets, scale, Color::rgb(r, g, b), own).ok()?;
+        let pixmap = self.brush.take().render_region(&list, &assets, scale, Color::rgb(r, g, b), own).ok()?;
         Some(pixmap.data().to_vec())
     }
 }
