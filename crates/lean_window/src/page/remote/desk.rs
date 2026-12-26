@@ -11,7 +11,7 @@
 //! | saving bytes         | no sandbox forbids it, as for the one above        |
 //! | saving a PDF         | the user prints, or as for other bytes             |
 //! | results of a search  | the user searches the page                         |
-//! | dialogs of scripts   | no other is open, and no sandbox forbids it        |
+//! | dialogs of scripts   | no other is open, the document is of the origin of the page, and no sandbox forbids it |
 //! | the one before the page is left | the browser wants to leave it, and the user has used it |
 //!
 //! The origin and the sandbox are those of the document that asks, which may be in
@@ -230,8 +230,8 @@ impl Process {
     }
 
     /// Has the user answer a script of the page that waits for a dialog. Who asks
-    /// is what the browser knows of the document.
-    pub(super) fn consent(&mut self, question: Question) -> Result<(), String> {
+    /// is what the browser knows of the document; `top` is that of the page.
+    pub(super) fn consent(&mut self, question: Question, top: &Judge) -> Result<(), String> {
         if self.asking.load(Ordering::Acquire) > 0 {
             return Err("the page process asks again".into());
         }
@@ -239,7 +239,7 @@ impl Process {
         // It is the page that is left, whoever minds.
         let who = match question.ask {
             Ask::Leave => Some(self.documents.first()),
-            _ => self.documents.get(question.document).filter(|who| who.may_ask()),
+            _ => self.documents.get(question.document).filter(|who| who.may_ask(top)),
         };
         // Nobody that the browser knows, or one that may not.
         let Some(who) = who else { return self.send(0, Down::Answer(Reply { number, ..Reply::default() })) };

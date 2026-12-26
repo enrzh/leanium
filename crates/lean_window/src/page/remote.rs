@@ -329,7 +329,7 @@ impl Process {
         match message {
             // Whether these may is for `far` to say.
             other @ (_, Up::Ask(_) | Up::Saved(_)) if self.desk.is_strict => return Ok(Some(other)),
-            (_, Up::Ask(question)) => self.consent(question)?,
+            (_, Up::Ask(question)) => self.consent(question, &self.documents.first())?,
             (about, Up::Want(want)) => self.fetch(about, want)?,
             (about, Up::Favor(Favor::Read { file, start, length })) => self.read_file(about, file, start, length)?,
             (_, Up::Saved(saved)) => self.desk.save(saved)?,

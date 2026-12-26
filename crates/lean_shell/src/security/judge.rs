@@ -30,9 +30,10 @@ impl Judge {
         crate::dialogs::named(self.security.origin())
     }
 
-    /// Whether scripts may show dialogs.
-    pub fn may_ask(&self) -> bool {
-        !self.security.is_sandboxed("allow-modals")
+    /// Whether scripts may show dialogs, in a page whose own document is `top`. Those of
+    /// another origin may not speak for it.
+    pub fn may_ask(&self, top: &Judge) -> bool {
+        !self.security.is_sandboxed("allow-modals") && self.security.origin() == top.security.origin()
     }
 
     /// Its origin as script knows it, `null` for one like no other.

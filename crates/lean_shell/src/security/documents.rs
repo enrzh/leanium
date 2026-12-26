@@ -624,8 +624,27 @@ mod tests {
         assert!(all.first().security.policies().is_empty() && all.get(framed + 1).is_none());
         // Dialogs and files go by the sandbox of the document that wants them.
         let framed = all.get(framed).unwrap();
-        assert!(!framed.may_ask() && !framed.may_save() && framed.download("https://a.test/x", String::new()).is_none());
-        assert!(all.first().may_ask() && all.first().download("https://a.test/x", String::new()).is_some());
+        let top = all.first();
+        assert!(!framed.may_ask(&top) && !framed.may_save() && framed.download("https://a.test/x", String::new()).is_none());
+        assert!(top.may_ask(&top) && all.first().download("https://a.test/x", String::new()).is_some());
+    }
+
+    /// A frame of another origin does not speak for the page around it, whatever its
+    /// process says, and whether or not it is of the same site.
+    #[test]
+    fn only_the_origin_of_the_page_has_dialogs() {
+        let boxed = [("content-security-policy", "sandbox allow-scripts allow-modals")];
+        let first = |url: &str, headers: &[(&str, &str)]| documents(url, headers).first();
+        let top = first("https://a.test/", &[]);
+        assert!(top.may_ask(&top) && first("https://a.test/in", &[]).may_ask(&top));
+        for other in ["https://b.test/", "https://in.a.test/", "https://a.test:8/", "http://a.test/"] {
+            assert!(!first(other, &[]).may_ask(&top), "{other}");
+        }
+        assert!(!first("https://a.test/", &boxed).may_ask(&top));
+        // Origins like no other differ, though script knows both as `null`.
+        let top = first("https://a.test/", &boxed);
+        assert!(top.may_ask(&top.clone()) && !first("https://a.test/", &boxed).may_ask(&top));
+        assert!(!first("https://b.test/", &boxed).may_ask(&top));
     }
 
     #[test]
