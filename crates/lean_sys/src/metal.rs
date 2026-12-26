@@ -292,7 +292,7 @@ impl Progress {
             if rest.is_zero() {
                 return false;
             }
-            left = alone.map_or(PATIENCE / 10, |time| PATIENCE.saturating_sub(time)).clamp(Duration::from_millis(1), rest);
+            left = alone.map_or(PATIENCE / 10, |time| PATIENCE.saturating_sub(time)).max(Duration::from_millis(1)).min(rest);
         }
     }
 }
