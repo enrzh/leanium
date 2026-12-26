@@ -194,6 +194,8 @@ keywords! {
     FontKerning { Auto = "auto", Normal = "normal", None = "none", }
     /// `font-optical-sizing`.
     OpticalSizing { Auto = "auto", None = "none", }
+    /// `font-variant-alternates`, without what `@font-feature-values` names.
+    FontVariantAlternates { Normal = "normal", HistoricalForms = "historical-forms", }
     /// `font-variant-position`.
     FontVariantPosition { Normal = "normal", Sub = "sub", Super = "super", }
     /// `font-variant-emoji`.
@@ -330,8 +332,12 @@ keywords! {
     BackgroundBox { BorderBox = "border-box", PaddingBox = "padding-box", ContentBox = "content-box", Text = "text", }
     /// `font-style`.
     FontStyle { Normal = "normal", Italic = "italic", Oblique = "oblique", }
-    /// `font-variant-caps` (only small capitals are distinguished).
-    FontVariantCaps { Normal = "normal", SmallCaps = "small-caps" | "all-small-caps", }
+    /// `font-variant-caps`.
+    FontVariantCaps {
+        Normal = "normal", SmallCaps = "small-caps", AllSmallCaps = "all-small-caps",
+        PetiteCaps = "petite-caps", AllPetiteCaps = "all-petite-caps", Unicase = "unicase",
+        TitlingCaps = "titling-caps",
+    }
     /// `text-align`. The `Legacy*` values come from `<center>` and the `align`
     /// attribute of block elements: like `Left`/`Center`/`Right` for lines,
     /// and they also align block-level children (such as tables) in the

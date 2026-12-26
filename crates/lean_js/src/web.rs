@@ -1123,7 +1123,7 @@ static CSS_NAMES: &str = "\
     contain-intrinsic-height contain-intrinsic-inline-size contain-intrinsic-size \
     contain-intrinsic-width continue field-sizing font-language-override font-palette \
     font-synthesis-small-caps font-synthesis-style font-synthesis-weight \
-    font-variant-east-asian font-variant-emoji font-variant-position font-width \
+    font-variant-alternates font-variant-east-asian font-variant-emoji font-variant-position font-width \
     hanging-punctuation hyphenate-character hyphenate-limit-chars line-clamp mask-border \
     mask-border-mode mask-border-outset mask-border-repeat mask-border-slice \
     mask-border-source mask-border-width mask-clip mask-composite mask-origin mask-type \

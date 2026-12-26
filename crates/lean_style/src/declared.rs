@@ -534,6 +534,47 @@ impl Writer<'_> {
     }
 }
 
+/// The order in which the parts of `font-variant` are written.
+const VARIANTS: [&str; 37] = [
+    "common-ligatures",
+    "no-common-ligatures",
+    "discretionary-ligatures",
+    "no-discretionary-ligatures",
+    "historical-ligatures",
+    "no-historical-ligatures",
+    "contextual",
+    "no-contextual",
+    "small-caps",
+    "all-small-caps",
+    "petite-caps",
+    "all-petite-caps",
+    "unicase",
+    "titling-caps",
+    "historical-forms",
+    "lining-nums",
+    "oldstyle-nums",
+    "proportional-nums",
+    "tabular-nums",
+    "diagonal-fractions",
+    "stacked-fractions",
+    "ordinal",
+    "slashed-zero",
+    "jis78",
+    "jis83",
+    "jis90",
+    "jis04",
+    "simplified",
+    "traditional",
+    "full-width",
+    "proportional-width",
+    "ruby",
+    "sub",
+    "super",
+    "text",
+    "emoji",
+    "unicode",
+];
+
 /// Changes what is between the commas.
 fn by_layer(parts: Vec<String>, f: impl Fn(Vec<String>) -> Vec<String>) -> Vec<String> {
     let mut out = Vec::with_capacity(parts.len() + 1);
@@ -758,6 +799,19 @@ fn shorten(name: &str, mut parts: Vec<String>) -> String {
             let row = p.trim_matches('"').split_ascii_whitespace();
             *p = format!("\"{}\"", row.map(cell).collect::<Vec<_>>().join(" "));
         }
+    }
+    if name == "font-feature-settings" {
+        parts = by_layer(parts, |mut one| {
+            match one.get(1).map(|v| &**v) {
+                Some("1" | "on") => one.truncate(1),
+                Some("off") => one = vec![one.swap_remove(0), "0".into()],
+                _ => {}
+            }
+            one
+        });
+    }
+    if name.starts_with("font-variant") {
+        parts.sort_by_key(|p| VARIANTS.iter().position(|v| v == p));
     }
     if name == "grid-auto-flow" && parts.iter().any(|p| p == "dense") {
         let column = parts.iter().any(|p| p == "column");

@@ -83,13 +83,13 @@ shorthands! {
     ];
     Font "font" => [
         FontStyle, FontVariantCaps, FontWeight, FontStretch, FontSize, LineHeight, FontFamily,
-        FontVariantLigatures, FontVariantNumeric, FontVariantEastAsian, FontVariantPosition, FontVariantEmoji,
-        FontKerning, FontFeatureSettings, FontVariationSettings, FontSizeAdjust, FontLanguageOverride,
+        FontVariantLigatures, FontVariantAlternates, FontVariantNumeric, FontVariantEastAsian,
+        FontVariantPosition, FontVariantEmoji, FontKerning, FontFeatureSettings, FontVariationSettings, FontSizeAdjust, FontLanguageOverride,
         FontOpticalSizing,
     ];
     FontVariant "font-variant" => [
-        FontVariantLigatures, FontVariantCaps, FontVariantNumeric, FontVariantEastAsian, FontVariantPosition,
-        FontVariantEmoji,
+        FontVariantLigatures, FontVariantCaps, FontVariantAlternates, FontVariantNumeric,
+        FontVariantEastAsian, FontVariantPosition, FontVariantEmoji,
     ];
     TextEmphasis "text-emphasis" | "-webkit-text-emphasis" => [TextEmphasisStyle, TextEmphasisColor];
     TextStroke "-webkit-text-stroke" => [TextStrokeWidth, TextStrokeColor];
@@ -1037,7 +1037,7 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
         S::FontVariant => {
             let (mut ligatures, mut numeric) = (LigatureSet::NONE, NumericSet::NONE);
             let (mut asian, mut caps) = (EastAsianSet::NONE, None);
-            let (mut position, mut emoji) = (None, None);
+            let (mut position, mut emoji, mut forms) = (None, None, None);
             if !try_word(i, "normal") {
                 let mut any = false;
                 // `none` is about ligatures, and stands alone.
@@ -1047,6 +1047,7 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
                     || set(&mut caps, i, |i| p::font_variant_caps(i, cx))
                     || set(&mut position, i, |i| p::font_variant_position(i, cx))
                     || set(&mut emoji, i, |i| p::font_variant_emoji(i, cx))
+                    || set(&mut forms, i, |i| p::font_variant_alternates(i, cx))
                 {
                     if ligatures.has("none") {
                         if any {
@@ -1059,7 +1060,8 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
                 }
                 let normal = caps == Some(FontVariantCaps::Normal)
                     || position == Some(FontVariantPosition::Normal)
-                    || emoji == Some(FontVariantEmoji::Normal);
+                    || emoji == Some(FontVariantEmoji::Normal)
+                    || forms == Some(FontVariantAlternates::Normal);
                 if !any || normal {
                     return err();
                 }
@@ -1071,6 +1073,7 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
                 Value::FontVariantEastAsian(asian),
                 Value::FontVariantPosition(position.unwrap_or(FontVariantPosition::Normal)),
                 Value::FontVariantEmoji(emoji.unwrap_or(FontVariantEmoji::Normal)),
+                Value::FontVariantAlternates(forms.unwrap_or(FontVariantAlternates::Normal)),
             ]);
             Ok(())
         }
@@ -1523,7 +1526,11 @@ fn font(i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
             continue;
         }
         let _ = set(&mut style, i, |i| p::font_style(i, cx))
-            || set(&mut caps, i, |i| p::font_variant_caps(i, cx))
+            || set(&mut caps, i, |i| match try_word(i, "small-caps") {
+                // The others are newer than the shorthand.
+                true => Ok(FontVariantCaps::SmallCaps),
+                false => err(),
+            })
             || set(&mut weight, i, |i| p::font_weight(i, cx))
             || set(&mut stretch, i, |i| p::ident(i, p::font_stretch_keyword));
     }

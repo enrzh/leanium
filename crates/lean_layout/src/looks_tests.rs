@@ -76,6 +76,13 @@ fn later_properties_win() {
         *features("font-variant-east-asian:jis78 ruby;font-variant-ligatures:no-contextual"),
         [f(b"calt", 0), f(b"jp78", 1), f(b"ruby", 1)]
     );
+    // Small capitals are made, unless the page does not want that.
+    assert!(features("font-variant-caps:all-small-caps").is_empty());
+    assert_eq!(
+        *features("font-variant:all-small-caps historical-forms;font-synthesis:none"),
+        [f(b"c2sc", 1), f(b"hist", 1), f(b"smcp", 1)]
+    );
+    assert_eq!(*features("font-variant-caps:titling-caps"), [f(b"titl", 1)]);
 }
 
 #[test]

@@ -190,7 +190,7 @@ fn a_shorthand_sets_its_longhands() {
             ("one('offset', 'top right path(\"M 0 0 H 2\") 1px', 'offset-position', 'offset-rotate')", "right top path(\"M 0 0 H 2\") 1px|right top|auto"),
             ("one('-webkit-line-clamp', '3', 'max-lines', 'line-clamp')", "3|3|3 -webkit-legacy"),
             ("one('margin', 'inherit', 'margin-left') + one('gap', '1px 1px', 'column-gap')", "inherit|inherit1px|1px"),
-            ("s.cssText = ''; s.fontVariant = 'none'; [s.fontVariantLigatures, s.fontVariantCaps, s.length].join()", "none,normal,6"),
+            ("s.cssText = ''; s.fontVariant = 'none'; [s.fontVariantLigatures, s.fontVariantCaps, s.length].join()", "none,normal,7"),
         ],
     );
 }

@@ -4,8 +4,9 @@ use std::rc::Rc;
 
 use lean_paint::{Color, FontFeature, FontRequest, FontVariation};
 use lean_style::{
-    BackgroundBox, ComputedStyle, Contain, FineStyle, FontKerning, FontVariantPosition,
-    OpticalSizing, Overflow, TextStyle,
+    BackgroundBox, ComputedStyle, Contain, FineStyle, FontKerning, FontSynthesis,
+    FontVariantAlternates, FontVariantCaps, FontVariantPosition, OpticalSizing, Overflow,
+    TextStyle,
 };
 
 use crate::boxes::{BoxRec, Tree, NONE};
@@ -56,14 +57,33 @@ const EAST_ASIAN: &[(&str, &[u8])] = &[
 
 /// The features of a text, one of each tag and sorted by them; mostly none.
 pub fn features(t: &TextStyle) -> Box<[FontFeature]> {
+    let caps = caps(t);
     match t.fine.as_deref() {
-        Some(fine) => all_features(fine, t.letter_spacing != 0.0),
-        None => Box::default(),
+        Some(fine) => all_features(fine, caps, t.letter_spacing != 0.0),
+        None if caps.is_empty() => Box::default(),
+        None => all_features(&FineStyle::default(), caps, false),
+    }
+}
+
+/// The features for `font-variant-caps`. Small capitals are made from the large
+/// ones, as few fonts have them; those of the font itself are only used if the
+/// page does not want that.
+fn caps(t: &TextStyle) -> &'static [u8] {
+    let made = t.font_synthesis_small_caps == FontSynthesis::Auto;
+    match t.font_variant_caps {
+        FontVariantCaps::Normal => b"",
+        FontVariantCaps::TitlingCaps => b"titl+",
+        _ if made => b"",
+        FontVariantCaps::SmallCaps => b"smcp+",
+        FontVariantCaps::AllSmallCaps => b"c2sc+smcp+",
+        FontVariantCaps::PetiteCaps => b"pcap+",
+        FontVariantCaps::AllPetiteCaps => b"c2pc+pcap+",
+        FontVariantCaps::Unicase => b"unic+",
     }
 }
 
 /// What comes later wins (CSS Fonts 4 section 7.2).
-fn all_features(fine: &FineStyle, spaced: bool) -> Box<[FontFeature]> {
+fn all_features(fine: &FineStyle, caps: &[u8], spaced: bool) -> Box<[FontFeature]> {
     let mut out: Vec<FontFeature> = Vec::new();
     let mut set = |tag: [u8; 4], value: u32| {
         out.retain(|f| f.tag != tag);
@@ -87,6 +107,10 @@ fn all_features(fine: &FineStyle, spaced: bool) -> Box<[FontFeature]> {
         if !spaced {
             add(LIGATURES, &|w| ligatures.has(w));
         }
+    }
+    add(&[("", caps)], &|_| true);
+    if fine.font_variant_alternates == FontVariantAlternates::HistoricalForms {
+        add(&[("", b"hist+")], &|_| true);
     }
     let numbers = fine.font_variant_numeric;
     if !numbers.is_initial() {

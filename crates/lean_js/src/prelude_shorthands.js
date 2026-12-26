@@ -36,9 +36,9 @@
     const template = 'grid-template-rows grid-template-columns grid-template-areas';
     const variants = 'font-variant-numeric font-variant-east-asian font-variant-position font-variant-emoji';
     // `font-variant-caps` has another place in `font`.
-    add('font', 'font', `font-style font-variant-caps font-weight font-stretch font-size line-height font-family font-variant-ligatures ${variants}`
+    add('font', 'font', `font-style font-variant-caps font-weight font-stretch font-size line-height font-family font-variant-ligatures font-variant-alternates ${variants}`
       + ' font-kerning font-feature-settings font-variation-settings font-size-adjust font-language-override font-optical-sizing',
-    'normal|normal|normal|normal|medium|normal|serif|normal|normal|normal|normal|normal|auto|normal|normal|none|normal|auto');
+    'normal|normal|normal|normal|medium|normal|serif|normal|normal|normal|normal|normal|normal|auto|normal|normal|none|normal|auto');
     add('border', 'line', `${listMap(['top', 'right', 'bottom', 'left'], (side) => line(`border-${side}`)).join(' ')} ${image('border-image')}`,
       `${LINE}|${LINE}|${LINE}|${LINE}|none|100%|1|0|stretch`);
     add('animation', 'layers', 'animation-duration animation-timing-function animation-delay animation-iteration-count animation-direction'
@@ -51,7 +51,7 @@
       add(`border-${axis}`, 'line', `${line(`border-${axis}-start`)} ${line(`border-${axis}-end`)}`, `${LINE}|${LINE}`);
     }
     add('grid', 'grid', `${template} grid-auto-rows grid-auto-columns grid-auto-flow`, 'none|none|none|auto|auto|row');
-    add('font-variant', 'words', `font-variant-ligatures font-variant-caps ${variants}`, 'normal|normal|normal|normal|normal|normal');
+    add('font-variant', 'words', `font-variant-ligatures font-variant-caps font-variant-alternates ${variants}`, 'normal|normal|normal|normal|normal|normal|normal');
     add('mask-border', 'image', `${image('mask-border')} mask-border-mode`, 'none|0|auto|0|stretch|alpha');
     add('border-image', 'image', image('border-image'), 'none|100%|1|0|stretch');
     add('transition', 'layers', 'transition-property transition-duration transition-timing-function transition-delay transition-behavior', 'all|0s|ease|0s|normal');
@@ -575,7 +575,10 @@
       }
       case 'position': return v.join(' ');
       case 'words': return some(0).join(' ') || 'normal';
-      case 'font': return text(some(0, 4), v[5] === 'normal' ? v[4] : `${v[4]} / ${v[5]}`, v[6]);
+      case 'font':
+        // The others are newer than the shorthand.
+        if (v[1] !== 'normal' && v[1] !== 'small-caps') return '';
+        return text(some(0, 4), v[5] === 'normal' ? v[4] : `${v[4]} / ${v[5]}`, v[6]);
       case 'offset': {
         const start = v[1] === 'none' ? v[0] : text(some(0, 4));
         return v[4] === 'auto' ? start : `${start} / ${v[4]}`;

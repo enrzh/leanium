@@ -5760,3 +5760,64 @@ fn styles_of_pseudo_elements_on_request() {
         assert_eq!(of("i", "nothing", "color"), None);
     }
 }
+
+#[test]
+fn variants_of_fonts() {
+    for (property, value, said) in [
+        (
+            "font-variant",
+            "super slashed-zero small-caps",
+            Some("small-caps slashed-zero super"),
+        ),
+        (
+            "font-variant",
+            "historical-forms titling-caps",
+            Some("titling-caps historical-forms"),
+        ),
+        ("font-variant", "small-caps all-small-caps", None),
+        ("font-variant", "small-caps normal", None),
+        (
+            "font-variant-caps",
+            "All-Petite-Caps",
+            Some("all-petite-caps"),
+        ),
+        ("font-variant-alternates", "stylistic(a)", None),
+        (
+            "font-variant-numeric",
+            "slashed-zero tabular-nums",
+            Some("tabular-nums slashed-zero"),
+        ),
+        (
+            "font-feature-settings",
+            "'dlig' 1, \"smcp\" on, 'liga' off",
+            Some("\"dlig\", \"smcp\", \"liga\" 0"),
+        ),
+        ("font-feature-settings", "'swsh' 2", Some("\"swsh\" 2")),
+        ("font-kerning", "None", Some("none")),
+        ("font", "all-small-caps 1px a", None),
+        ("font", "small-caps 1px a", Some("small-caps 1px a")),
+    ] {
+        let want = said.map_or(DeclarationCheck::Invalid, |s| {
+            DeclarationCheck::Valid(s.into())
+        });
+        assert_eq!(
+            check_declaration(property, value),
+            want,
+            "{property}: {value}"
+        );
+    }
+    let s = inline("font-variant: unicase historical-forms ordinal; font-feature-settings: 'zero', 'aalt' 2, 'zero' off");
+    for (property, want) in [
+        ("font-variant", "unicase historical-forms ordinal"),
+        ("font-variant-caps", "unicase"),
+        ("font-variant-alternates", "historical-forms"),
+        ("font-feature-settings", "\"aalt\" 2, \"zero\" 0"),
+        ("font", ""),
+    ] {
+        assert_eq!(
+            property_value(&s, property).as_deref(),
+            Some(want),
+            "{property}"
+        );
+    }
+}

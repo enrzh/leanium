@@ -35,8 +35,8 @@ pub struct FontInfo {
     pub space: f32,
     pub letter_spacing: f32,
     pub word_spacing: f32,
-    /// Lowercase letters are shown as small capitals.
-    pub small_caps: bool,
+    /// Which letters are shown as small capitals.
+    pub small_caps: SmallCaps,
     pub letters: Letters,
     /// `line-height: normal`: lines also have room for fonts that stand in for
     /// the first one.
@@ -45,6 +45,40 @@ pub struct FontInfo {
     /// letters, and all of the above is about that. This is how far the
     /// baseline of the font is below.
     pub drop: f32,
+}
+
+/// Letters that are shown as small capitals.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SmallCaps {
+    #[default]
+    None,
+    Lower,
+    Upper,
+    All,
+}
+
+impl SmallCaps {
+    fn of(t: &TextStyle) -> Self {
+        if t.font_synthesis_small_caps != FontSynthesis::Auto {
+            return SmallCaps::None;
+        }
+        match t.font_variant_caps {
+            FontVariantCaps::Normal | FontVariantCaps::TitlingCaps => SmallCaps::None,
+            FontVariantCaps::SmallCaps | FontVariantCaps::PetiteCaps => SmallCaps::Lower,
+            FontVariantCaps::AllSmallCaps | FontVariantCaps::AllPetiteCaps => SmallCaps::All,
+            FontVariantCaps::Unicase => SmallCaps::Upper,
+        }
+    }
+
+    fn has(self, c: char) -> bool {
+        match self {
+            SmallCaps::None => false,
+            SmallCaps::Lower => c.is_lowercase(),
+            SmallCaps::Upper => c.is_uppercase(),
+            SmallCaps::All => c.is_lowercase() || c.is_uppercase(),
+        }
+    }
 }
 
 /// Size of small capitals.
@@ -60,7 +94,8 @@ impl FontInfo {
         let f = f32::to_bits;
         [
             i.request
-                | u32::from(i.small_caps) << 31
+                | (i.small_caps as u32 & 1) << 31
+                | (i.small_caps as u32 >> 1) << 27
                 | (i.letters as u32) << 29
                 | u32::from(i.grows) << 28,
             f(i.size),
@@ -328,8 +363,7 @@ impl TextCache {
             space: space + t.word_spacing,
             letter_spacing: t.letter_spacing,
             word_spacing: t.word_spacing,
-            small_caps: t.font_variant_caps == FontVariantCaps::SmallCaps
-                && t.font_synthesis_small_caps == FontSynthesis::Auto,
+            small_caps: SmallCaps::of(t),
             letters,
             grows: letters == Letters::Along && t.line_height == LineHeight::Normal,
             drop,
@@ -359,7 +393,7 @@ impl TextCache {
         text: &str,
         fonts: &FontContext,
     ) -> Vec<ShapedRun> {
-        if i.small_caps && text.chars().any(char::is_lowercase) {
+        if i.small_caps != SmallCaps::None && text.chars().any(|c| i.small_caps.has(c)) {
             return self.small_caps(i, rtl, text, fonts);
         }
         // The levels only disagree with the letters when `unicode-bidi` or a
@@ -386,7 +420,7 @@ impl TextCache {
         self.shape_as(i, i.size, rtl, text, fonts)
     }
 
-    /// Shapes lowercase letters as smaller capital ones.
+    /// Shapes some letters as smaller capital ones.
     fn small_caps(
         &self,
         i: &FontInfo,
@@ -398,8 +432,8 @@ impl TextCache {
         let mut at = 0;
         while at < text.len() {
             let rest = &text[at..];
-            let small = rest.starts_with(char::is_lowercase);
-            let end = rest.find(|c: char| c.is_lowercase() != small);
+            let small = rest.starts_with(|c| i.small_caps.has(c));
+            let end = rest.find(|c: char| i.small_caps.has(c) != small);
             let part = &rest[..end.unwrap_or(rest.len())];
             // Where each byte of the shaped text comes from.
             let (mut upper, mut from) = (String::new(), Vec::new());
