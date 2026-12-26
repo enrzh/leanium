@@ -71,6 +71,7 @@ fn file(path: &str) -> (&'static str, Vec<u8>) {
             "<< /Subtype /Widget /T (fixed) /FT /Tx /Ff 1 /Rect [20 70 280 100] /V (fixed) >>".into(),
             "<< /Subtype /Widget /T (two) /FT /Tx /Rect [20 10 280 60] >>".into(),
         ], "")),
+        "/strict-form.pdf" => ("content-security-policy: default-src 'none'", file("/form.pdf").1),
         "/text.pdf" => ("x-a: b", pdf(&[TEXT, MORE], "")),
         "/lines.pdf" => ("x-a: b", pdf(&[ENDS, GOES_ON, GOES_ON], "")),
         "/bill.pdf" => ("x-a: b", pdf(&[RED, BLUE], "")),
@@ -481,6 +482,25 @@ fn press_tab_type_and_print_a_filled_copy() {
         let revision = String::from_utf8_lossy(printed.strip_prefix(original.as_slice()).unwrap());
         assert!(revision.contains("/V <FEFF006100620063>"));
         assert!(revision.contains("/V <FEFF0044>"));
-        assert_eq!(saved(s).unwrap().2, printed);
+        let (name, _, copy) = saved(s).unwrap();
+        assert!(name == "form-filled.pdf" && copy.starts_with(&original));
+    });
+}
+
+#[test]
+fn the_browser_asks_before_values_are_lost() {
+    let _guard = alone();
+    // Its policy forbids styles, but not those of the browser.
+    visit(&format!("{}/strict-form.pdf", serve()), |s| {
+        for kind in [MouseKind::Move, MouseKind::Down(0), MouseKind::Up(0)] {
+            mouse(s, kind, (300.0, 150.0));
+        }
+        let unload = |all: Vec<Update>| all.into_iter().filter_map(|u| if let Update::Listens(l) = u { Some(l.unload) } else { None }).last();
+        assert_ne!(unload(live(s)), Some(true));
+        s.command(Command::Key { key: Key::Text("a".into()), mods: Mods::default(), down: true, paste: None }, Instant::now());
+        assert_eq!(unload(live(s)), Some(true));
+        s.command(Command::Print, Instant::now());
+        let printed = taken(live(s)).unwrap().2;
+        assert!(String::from_utf8_lossy(&printed).contains("/V <FEFF0061>"));
     });
 }

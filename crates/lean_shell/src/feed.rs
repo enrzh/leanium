@@ -80,6 +80,8 @@ pub(crate) struct Feed {
     open: Option<NodeId>,
     /// Script may create nodes too.
     pub scripted: bool,
+    /// The browser has written the document, for a PDF file: policies take no styles out.
+    own: bool,
     pub edits: Edits,
     /// Time spent parsing.
     pub time: Duration,
@@ -154,6 +156,7 @@ impl Feed {
             news: Vec::new(),
             open: None,
             scripted: false,
+            own: kind == Kind::Paper,
             edits: Edits::default(),
             time: Duration::ZERO,
         };
@@ -340,7 +343,7 @@ impl Feed {
         let before = Before::new(doc, self.scripted);
         swap(self.parser.document_mut(), doc);
         *doc = self.parser.finish();
-        let mut tail = Tail { news: self.news, open: self.open, edits: self.edits, scripted: self.scripted };
+        let mut tail = Tail { news: self.news, open: self.open, edits: self.edits, scripted: self.scripted, own: self.own };
         tail.look(doc, security, before);
         (doc.parse_report(), tail.news, tail.edits)
     }
@@ -356,6 +359,7 @@ impl Feed {
             open: self.open.take(),
             edits: std::mem::take(&mut self.edits),
             scripted: self.scripted,
+            own: self.own,
         };
         tail.look(doc, security, before);
         (self.news, self.open, self.edits) = (tail.news, tail.open, tail.edits);
@@ -370,6 +374,7 @@ struct Tail {
     open: Option<NodeId>,
     edits: Edits,
     scripted: bool,
+    own: bool,
 }
 
 impl Tail {
@@ -386,7 +391,7 @@ impl Tail {
             // The new policies count for what is there already.
             grown.sanitize(doc);
             *security = Arc::new(grown);
-        } else {
+        } else if !self.own {
             // Another `<html>` or `<body>` tag adds attributes to the element.
             let html = doc.document_element();
             let body = html.and_then(|h| doc.children(h).find(|c| doc.tag(*c) == Some(a::BODY)));

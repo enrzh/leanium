@@ -10,15 +10,67 @@ use super::*;
 use crate::download::Offer;
 use crate::paper_page;
 use crate::paper_text::{Chosen, Spot, Texts, Unit, SIGHT};
+use lean_ipc::media::fields::Kind;
 use lean_layout::HitResult;
 
 impl PageSession<'_> {
-    /// A supplied appearance is in the image. From first focus onwards
-    /// the native control shows the current value, including after blur.
-    pub(super) fn reveal_widget(&mut self, node: NodeId) {
-        if self.services.borrow().paper.is_none() {
+    /// Whether the user has changed something in the form of the file.
+    pub(super) fn paper_touched(&self) -> bool {
+        !self.defaults.is_empty() && self.services.borrow().paper.as_ref().and_then(|p| p.paper.as_ref()).is_some_and(|p| !p.fields().is_empty())
+    }
+
+    /// The same, if no copy has it.
+    pub(super) fn paper_unsaved(&self) -> bool {
+        if !self.paper_touched() {
+            return false;
+        }
+        let Some(values) = self.paper_values() else { return false };
+        let services = self.services.borrow();
+        let Some(viewer) = services.paper.as_ref() else { return false };
+        let changed = viewer.paper.as_ref().is_some_and(|p| p.fields().iter().zip(&values).any(|(f, value)| f.value != *value));
+        changed && viewer.saved.as_ref() != Some(&values)
+    }
+
+    /// The focus has moved in a file with a form.
+    pub(super) fn move_in_form(&mut self, from: Option<NodeId>, to: Option<NodeId>) {
+        let has_form = self.services.borrow().paper.as_ref().and_then(|p| p.paper.as_ref()).is_some_and(|p| !p.fields().is_empty());
+        if !has_form {
             return;
         }
+        if let Some(from) = from {
+            self.spread_value(from);
+        }
+        if let Some(to) = to {
+            self.reveal_field(to);
+        }
+    }
+
+    /// A field can be in several places of the file, and all of them show the same.
+    fn spread_value(&mut self, from: NodeId) {
+        let (value, others) = self.engine.doc(|d| {
+            let (kind, group) = (forms::text_kind(d, from), d.attr(from, a::NAME));
+            if kind.is_none() || group.is_none() {
+                return (String::new(), Vec::new());
+            }
+            let value = forms::value(d, from);
+            let same = |n: &NodeId| *n != from && d.attr(*n, a::NAME) == group && forms::text_kind(d, *n).is_some() && forms::value(d, *n) != value;
+            let others: Vec<_> = d.descendants(d.root()).filter(same).map(|n| (n, forms::text_kind(d, n) == Some(forms::TextKind::Area))).collect();
+            (value, others)
+        });
+        for (node, is_area) in others {
+            self.remember(node);
+            if is_area {
+                self.write_area(node, &value);
+            } else {
+                self.set_value(node, Some(&value));
+            }
+        }
+    }
+
+    /// What the file has in a field is in the picture of its page. From the first focus on the
+    /// control is seen instead, with all others of the same field.
+    pub(super) fn reveal_field(&mut self, node: NodeId) {
+        const CLEAR: &str = "opacity:0;";
         let changes = self.engine.doc(|d| {
             let group = d.attr(node, a::NAME);
             let mut changes = Vec::new();
@@ -26,8 +78,8 @@ impl PageSession<'_> {
                 if n != node && (group.is_none() || group != d.attr(n, a::NAME)) {
                     continue;
                 }
-                if let Some(style) = d.attr_by_name(n, "style").filter(|s| s.contains("opacity:0;")) {
-                    changes.push((n, style.replace("opacity:0;", "")));
+                if let Some(style) = d.attr_by_name(n, "style").filter(|s| s.contains(CLEAR)) {
+                    changes.push((n, style.replace(CLEAR, "")));
                 }
             }
             changes
@@ -37,34 +89,54 @@ impl PageSession<'_> {
         }
     }
 
-    /// The file that the document shows, to be saved. The browser has it already, so
-    /// it is not sent for again.
-    pub(super) fn paper_file(&self, touched: Option<Instant>) -> Option<Answer> {
+    /// What is in the fields of the form now, in their order. `None` if there is no form.
+    fn paper_values(&self) -> Option<Vec<String>> {
         let services = self.services.borrow();
-        let paper = services.paper.as_ref()?;
-        let Some(reader) = paper.paper.as_ref().filter(|p| !p.fields().is_empty()) else {
-            return Some(Answer::of(&paper.name, paper_page::MIME, paper.bytes.to_vec(), touched).made_in(&self.security));
-        };
-        let fields = reader.fields();
-        let values = self.engine.doc(|d| {
-            use lean_ipc::media::fields::Kind;
-            let mut values: Vec<_> = fields.iter().map(|f| f.value.clone()).collect();
+        let fields = services.paper.as_ref()?.paper.as_ref()?.fields();
+        if fields.is_empty() {
+            return None;
+        }
+        // Fields on pages that are not shown stay as they are.
+        let mut values: Vec<_> = fields.iter().map(|f| f.value.clone()).collect();
+        self.engine.doc(|d| {
             for n in d.descendants(d.root()) {
                 let Some(i) = d.attr(n, a::ID).and_then(|id| id.strip_prefix("widget")?.parse::<usize>().ok()) else { continue };
-                let Some(f) = fields.get(i).filter(|f| !f.locked) else { continue };
-                let Some(value) = values.get_mut(i) else { continue };
+                let (Some(f), Some(value)) = (fields.get(i).filter(|f| !f.locked), values.get_mut(i)) else { continue };
                 *value = match f.kind {
                     Kind::Check | Kind::Radio => u8::from(d.attr(n, a::CHECKED).is_some()).to_string(),
                     _ => forms::value(d, n),
                 };
             }
-            values
         });
-        let bytes = reader.filled(values)?;
-        let stem = paper.name.strip_suffix(".pdf").unwrap_or(&paper.name);
-        Some(Answer::of(&format!("{stem}-filled.pdf"), paper_page::MIME, bytes, touched).made_in(&self.security))
+        Some(values)
     }
 
+    /// The file that the document shows, to be saved. The browser has it already, so
+    /// it is not sent for again. If its form was filled in, a copy with that; `None` if that
+    /// cannot be made.
+    pub(super) fn paper_file(&self, touched: Option<Instant>) -> Option<Answer> {
+        let values = self.paper_values();
+        let services = self.services.borrow();
+        let viewer = services.paper.as_ref()?;
+        let (name, bytes) = match (values, &viewer.paper) {
+            (Some(values), Some(paper)) if paper.fields().iter().zip(&values).any(|(f, value)| f.value != *value) => {
+                let bytes = paper.filled(values)?;
+                (format!("{}-filled.pdf", viewer.name.strip_suffix(".pdf").unwrap_or(&viewer.name)), bytes)
+            }
+            _ => (viewer.name.clone(), viewer.bytes.to_vec()),
+        };
+        Some(Answer::of(&name, paper_page::MIME, bytes, touched).made_in(&self.security))
+    }
+
+    /// A copy with what is in the fields now goes to the downloads.
+    pub(super) fn paper_is_saved(&self) {
+        let values = self.paper_values();
+        if let Some(viewer) = self.services.borrow_mut().paper.as_mut() {
+            viewer.saved = values;
+        }
+    }
+
+    /// Says that a copy could not be made.
     pub(super) fn failed_copy(&mut self) {
         let line = self.engine.doc(|d| d.descendants(d.root()).find(|n| d.attr(*n, a::ID) == Some("copy-error")));
         if let Some(line) = line {
@@ -86,6 +158,7 @@ impl PageSession<'_> {
             return true;
         };
         if !self.sandboxed("allow-downloads") {
+            self.paper_is_saved();
             self.updates.push(Update::Save(Save::Take(Offer::from(file))));
         }
         true

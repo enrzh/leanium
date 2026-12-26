@@ -1144,6 +1144,10 @@ impl PageSession<'_> {
                 (value, d.attr(node, a::CHECKED).is_some(), d.attr(node, a::SELECTED).is_some())
             });
             self.defaults.push((node, state));
+            if self.paper_touched() {
+                self.reveal_field(node);
+                self.update_listens();
+            }
         }
     }
 
@@ -1266,9 +1270,6 @@ impl PageSession<'_> {
     pub(super) fn focus_moved(&mut self, to: Option<NodeId>) {
         let to = to.filter(|&n| self.engine.doc(|d| connected(d, n)));
         let old = std::mem::replace(&mut self.input.focus, to);
-        if let Some(node) = to {
-            self.reveal_widget(node);
-        }
         // Who it was is said afterwards, see `led_to`.
         self.input.led = false;
         if old != to {
@@ -1276,6 +1277,7 @@ impl PageSession<'_> {
             self.input.hosted.leave();
             self.focus_left(old);
             self.rewind_field();
+            self.move_in_form(old, to);
             (self.input.follows_caret, self.input.awaited) = (false, None);
         }
         let kind = to.and_then(|n| self.engine.doc(|d| forms::text_kind(d, n)));

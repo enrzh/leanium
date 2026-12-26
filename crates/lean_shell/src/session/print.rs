@@ -56,6 +56,7 @@ impl PageSession<'_> {
     pub(super) fn print(&mut self, touched: Option<Instant>) {
         // What is shown is a PDF file already.
         if let Some(file) = self.paper_file(touched) {
+            self.paper_is_saved();
             return self.updates.push(Update::Save(Save::Take(Offer::from(file))));
         }
         if self.services.borrow().paper.is_some() {

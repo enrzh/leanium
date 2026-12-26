@@ -168,7 +168,8 @@ impl PageSession<'_> {
         if self.services.borrow().frames.is_held() {
             return Some(Hold::Edited);
         }
-        if self.input.is_choosing() || !self.services.borrow().files.is_empty() {
+        // Its fields would not show what is put back into them.
+        if self.paper_touched() || self.input.is_choosing() || !self.services.borrow().files.is_empty() {
             return Some(Hold::Edited);
         }
         let edited = self.engine.doc(|doc| {
