@@ -3397,3 +3397,22 @@ fn lines_grow_with_fonts_that_stand_in() {
     let rtl = high("normal", "<span dir=rtl>\u{5d0} \u{6f22}</span>");
     assert!(rtl >= other, "{rtl}");
 }
+
+/// Margins that vanish where a column ends still count for the height of all.
+#[test]
+fn margins_count_for_the_height_of_columns() {
+    let p = "<p style='margin:16px 0'>";
+    for (inside, want) in [
+        (format!("{p}a</p>{p}b</p>"), 44.0),
+        (format!("{p}a</p>{p}b</p>{p}c</p>"), 62.0),
+        (format!("{p}a</p>"), 36.0),
+        (format!("{p}a<br>b</p>"), 56.0),
+        (format!("{p}a<br>b</p>{p}c</p>"), 56.0),
+        ("<div>a</div><div>b</div>".into(), 20.0),
+        ("<div>a</div><div style='margin-top:30px'>b</div>".into(), 35.0),
+        ("<div style='margin-bottom:50px'>a</div>".into(), 35.0),
+    ] {
+        let p = page(&format!("<div id=a style='columns:2'>{inside}</div>"));
+        assert_eq!(p.rect("a").height, want, "{inside}");
+    }
+}

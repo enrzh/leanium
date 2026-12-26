@@ -163,12 +163,20 @@ fn fill(pieces: &mut [Piece], from: f32, h: f32, step: f32, starts: &mut Vec<f32
     column + 1
 }
 
-/// The lowest height, up to `most`, at which the pieces fit into `n` columns.
-fn balance(pieces: &mut [Piece], from: f32, n: u32, most: f32, step: f32) -> f32 {
-    let total = pieces.last().map_or(0.0, |p| p.bottom) - from;
+/// The lowest height, up to `most`, at which the pieces from `from` to `end` fit
+/// into `n` columns, and what each column has at least.
+fn balance(
+    pieces: &mut [Piece],
+    (from, end): (f32, f32),
+    n: u32,
+    most: f32,
+    step: f32,
+) -> (f32, f32) {
+    // Also the margins at both ends, and those that vanish between columns.
+    let total = pieces.last().map_or(0.0, |p| p.bottom).max(end) - from;
     let (mut tallest, mut top) = (0.0f32, from);
-    for p in pieces.iter() {
-        if !p.glued || p.forced {
+    for (i, p) in pieces.iter().enumerate() {
+        if i > 0 && (!p.glued || p.forced) {
             top = p.top;
         }
         if !p.slice {
@@ -194,7 +202,7 @@ fn balance(pieces: &mut [Piece], from: f32, n: u32, most: f32, step: f32) -> f32
             low = middle;
         }
     }
-    high
+    (high, (total / n as f32).min(most))
 }
 
 /// For each piece the highest top of it and all that follow. It never gets
@@ -285,13 +293,14 @@ impl Engine<'_> {
         while at < pieces.len() {
             let end = pieces[at..].iter().position(|p| p.span);
             let end = end.map_or(pieces.len(), |i| at + i);
+            let until = pieces.get(end).map_or(fl.y, |p| p.top);
             let row = &mut pieces[at..end];
             if let Some(first) = row.first() {
                 let from = from.min(first.top);
                 let left = (room - y).max(1.0);
-                let high = match h {
-                    Some(_) if auto_fill => left,
-                    _ => balance(row, from, n, left, step),
+                let (high, least) = match h {
+                    Some(_) if auto_fill => (left, 0.0),
+                    _ => balance(row, (from, until), n, left, step),
                 };
                 let mut starts = Vec::new();
                 fill(row, from, high, step, &mut starts);
@@ -300,7 +309,7 @@ impl Engine<'_> {
                     true => high,
                     false => p.bottom + p.dy,
                 });
-                let used = used.fold(0.0, f32::max);
+                let used = used.fold(least.max(0.0), f32::max);
                 let end = row.iter().map(|p| p.bottom).fold(from, f32::max);
                 for p in row.iter_mut() {
                     p.dx += shift;
