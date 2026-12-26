@@ -16,7 +16,7 @@ use lean_js::{
 use lean_js::{ChosenFile, Databases, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsValue};
 use lean_net::Profile;
 use lean_js::{
-    BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, FontOrder, FoundFont, DomView, ElementLayout, FetchMode, FetchOptions, FetchRequest,
+    BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, GlAnswer, GlAttributes, GlData, ClipArea, CodeCache, CodeCacheKey, ContentCheck, FontOrder, FoundFont, DomView, ElementLayout, FetchMode, FetchOptions, FetchRequest,
     JsError, JsErrorKind, JsHost, LinkSheet, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, ServiceNote, SocketMessage, SocketRequest, Waker,
     WorkerRequest, WorkerScriptKind, TopLayerKind, TrustedTypes, UserState, WriteOutcome,
 };
@@ -1610,6 +1610,23 @@ impl JsHost for ShellHost {
 
     fn canvas_decode(&mut self, id: CanvasId, file: &[u8], max_pixels: usize) -> Option<(u32, u32)> {
         self.canvases.borrow_mut().decode(id, file, max_pixels)
+    }
+
+    fn draws_webgl(&mut self) -> bool {
+        lean_paint::webgl::available()
+    }
+
+    fn webgl_open(&mut self, id: CanvasId, width: u32, height: u32, attributes: GlAttributes) -> Option<[u32; 2]> {
+        let origin = self.security().origin().clone();
+        self.canvases.borrow_mut().webgl_open(id, width, height, attributes, &origin)
+    }
+
+    fn webgl(&mut self, id: CanvasId, call: u32, numbers: &[f64], data: GlData) -> GlAnswer {
+        self.canvases.borrow_mut().webgl(id, call, numbers, data)
+    }
+
+    fn webgl_show(&mut self, id: CanvasId) -> bool {
+        self.canvases.borrow_mut().webgl_show(id)
     }
 
     fn measure_text(&mut self, text: &str, font: &CanvasFont) -> Option<CanvasTextMetrics> {

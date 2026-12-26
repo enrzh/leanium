@@ -35,6 +35,8 @@ pub(crate) struct Settings {
     /// Pages in processes of their own; `None` as [`PAGE_PROCESSES`] says. Counts from
     /// the next start.
     pub page_processes: Option<bool>,
+    /// Pages can draw with WebGL. Counts from the next start.
+    pub webgl: bool,
 }
 
 impl Settings {
@@ -50,6 +52,9 @@ impl Settings {
         }
         if let Some(on) = self.page_processes {
             out.push_str(if on { "page-processes on\n" } else { "page-processes off\n" });
+        }
+        if self.webgl {
+            out.push_str("webgl on\n");
         }
         out.into_bytes()
     }
@@ -67,6 +72,7 @@ impl Settings {
                 "start-page" => s.start_page = Some(value.to_owned()),
                 "restore-tabs" => s.restore_tabs = value == "on",
                 "page-processes" => s.page_processes = as_switch(value),
+                "webgl" => s.webgl = value == "on",
                 _ => {}
             }
         }
@@ -162,6 +168,7 @@ impl Store {
         };
         let on = if s.restore_tabs { " checked" } else { "" };
         let apart = if s.page_processes.unwrap_or(PAGE_PROCESSES) { " checked" } else { "" };
+        let webgl = if s.webgl { " checked" } else { "" };
         data_url(&format!(
             "<!doctype html><meta charset=utf-8><title>Settings</title>{STYLE}<main><h1>Settings</h1>\
              <form method=get action=\"{FORM}\">{}{}\
@@ -169,6 +176,8 @@ impl Store {
              <label><input type=checkbox name=restore-tabs value=on{on}> Open the last tabs again</label></p>\
              <p><input type=hidden name=page-processes value=off>\
              <label><input type=checkbox name=page-processes value=on{apart}> Each page in a process of its own, from the next start (experiment)</label></p>\
+             <p><input type=hidden name=webgl value=off>\
+             <label><input type=checkbox name=webgl value=on{webgl}> WebGL (experimental), from the next start; not for pages in processes of their own</label></p>\
              <p><button>Save</button></p></form>{}{}</main>",
             field("Search engine", "search", s.search.as_deref(), "default; else https://host/?q=%s"),
             field("Start page", "start-page", s.start_page.as_deref(), "new tab"),
@@ -221,12 +230,29 @@ mod tests {
             start_page: Some("https://a.test/".into()),
             restore_tabs: true,
             page_processes: None,
+            webgl: true,
         };
         assert_eq!(Settings::parse(&s.to_bytes()), s);
         for on in [true, false] {
             let s = Settings { page_processes: Some(on), ..Settings::default() };
             assert_eq!(Settings::parse(&s.to_bytes()), s);
         }
+        assert!(!Settings::default().webgl && !Settings::parse(format!("{HEAD}\nwebgl off\n").as_bytes()).webgl);
         assert_eq!(Settings::parse(b"garbage\nrestore-tabs on"), Settings::default());
+    }
+
+    #[test]
+    fn the_box_for_webgl_shows_what_is_set() {
+        let mut store = Store::default();
+        let is_on = |s: &Store| {
+            let page = s.settings_page();
+            assert!(page.contains("webgl"));
+            // The address of the page has some characters as numbers.
+            let box_ = page.split("webgl").last().unwrap();
+            box_.split("WebGL").next().unwrap().contains("checked")
+        };
+        assert!(!is_on(&store));
+        store.settings.webgl = true;
+        assert!(is_on(&store));
     }
 }

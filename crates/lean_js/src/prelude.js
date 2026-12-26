@@ -7,7 +7,7 @@
 // prelude_text.js (`innerText`), prelude_inputs.js (values and selection of
 // controls), prelude_html.js (interfaces per tag), prelude_net.js (URL, fetch,
 // encodings), prelude_more.js, prelude_work.js
-// (messages, workers), prelude_canvas.js, prelude_idb.js, prelude_events.js,
+// (messages, workers), prelude_canvas.js, prelude_webgl.js, prelude_idb.js, prelude_events.js,
 // prelude_media.js, prelude_mse.js, prelude_frames.js, prelude_service.js, what `bootstrap.list` names, and
 // prelude_end.js. Classes that not every page uses sit
 // behind `lazy` or `section`, so that a page pays only for those it touches.

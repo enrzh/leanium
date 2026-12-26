@@ -11,6 +11,7 @@ use crate::animations::{
 };
 use crate::files::{ChosenFile, InputFile};
 use crate::canvas::{CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics};
+use crate::webgl::{GlAnswer, GlAttributes, GlData};
 use crate::codecache::{CodeCache, CodeCacheKey};
 use crate::databases::Databases;
 use crate::error::JsError;
@@ -1439,6 +1440,37 @@ pub trait JsHost {
     ) -> Option<(u32, u32)> {
         let _ = (id, file, max_pixels);
         None
+    }
+
+    /// Whether pages can have WebGL. While they cannot, `getContext('webgl')`
+    /// returns null, and its interfaces do not exist. Asked when a document
+    /// starts, so nothing should be loaded for it.
+    fn draws_webgl(&mut self) -> bool {
+        false
+    }
+
+    /// Makes a WebGL context for a canvas that was opened, or a new one after
+    /// the last was lost. Returns the size of its drawing buffer, or `None` if
+    /// there is none to be had. It goes with
+    /// [`canvas_close`](JsHost::canvas_close).
+    fn webgl_open(&mut self, id: CanvasId, width: u32, height: u32, attributes: GlAttributes) -> Option<[u32; 2]> {
+        let _ = (id, width, height, attributes);
+        None
+    }
+
+    /// Does what script asks of a context. `call` counts the names in
+    /// `prelude_webgl.js`. Nothing of it is checked yet but its types; what is
+    /// wrong is for `getError`.
+    fn webgl(&mut self, id: CanvasId, call: u32, numbers: &[f64], data: GlData) -> GlAnswer {
+        let _ = (id, call, numbers, data);
+        GlAnswer::None
+    }
+
+    /// Puts what a context has drawn on its canvas. Returns false if the
+    /// context is lost.
+    fn webgl_show(&mut self, id: CanvasId) -> bool {
+        let _ = id;
+        true
     }
 
     /// Measures a line of text. Without it, script gets an estimate.

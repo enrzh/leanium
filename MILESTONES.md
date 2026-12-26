@@ -104,7 +104,7 @@ Frames and canvas are drawn, too. Older reference sets still show them empty (`t
 | IndexedDB | done | `lean_shell/src/databases.rs`; `crates/lean_js/tests/idb.rs`, `crates/lean_shell/tests/databases.rs` |
 | Trusted types, `BroadcastChannel` | done | `crates/lean_shell/tests/{trusted_types,workers}.rs`, `crates/lean_js/tests/trusted.rs` |
 | HTTP/3 | partly | In `lean_net` behind the cargo feature `http3`, which is off by default; `crates/lean_net/tests/h3.rs` |
-| WebGL | open | `getContext('webgl')` returns null (`crates/lean_js/tests/canvas.rs`). |
+| WebGL | experiment, off by default | Without `--webgl` or the setting `getContext('webgl')` returns null (`crates/lean_shell/tests/webgl_off.rs`). With it: `crates/lean_shell/tests/webgl.rs`. |
 | Service workers, shared workers | partly | Service workers: `lean_shell/src/service.rs`. `SharedWorker` (`service/shared.rs`, `lean_shell/tests/shared_workers.rs`, `lean_window/tests/page_shared_workers.rs`): one for the documents of an origin in a partition, not for `data:` URLs and not from `about:` documents. |
 | DevTools protocol | later | No code. `--js-console` and `--stats` are the only inspection tools. Not a criterion, see "Scope". |
 | Extensions | later | No code. Not a criterion, see "Scope". |
@@ -159,7 +159,7 @@ Open:
 
 | Feature | State |
 |---|---|
-| WebGL, service and shared workers, other media formats, process isolation by default | See M4. |
+| WebGL by default, service and shared workers, other media formats, process isolation by default | See M4. |
 | Permission questions | Only for full screen (a click is needed) and for files. `Notification` is always denied. |
 | Page zoom | Cmd +, -, 0 from 25 to 500 %, kept by host; `lean_window/tests/zoom_menu.rs`, not built or run yet. No pinch zoom. Frames of other sites in page processes stop at 8 device pixels for each of the page. |
 | Context menu | Links, pictures, selected text, fields and the page itself; the same tests, not built or run yet. No copy of a picture itself, only of its address, and no menu in frames of other sites in page processes. |

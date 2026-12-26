@@ -154,6 +154,9 @@ fn confine(profile: &std::ffi::CStr) -> io::Result<()> {
         fn sandbox_free_error(error: *mut c_char);
     }
 
+    // The fence has no way to the graphics processor, so nobody shall try.
+    #[cfg(target_arch = "aarch64")]
+    crate::metal::forbid();
     let mut error = std::ptr::null_mut();
     // SAFETY: both pointers are valid during the call, and the text ends with 0.
     // It only changes what the system lets this process do.

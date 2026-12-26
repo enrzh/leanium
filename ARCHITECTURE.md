@@ -291,9 +291,15 @@ MP4, `fmp4.rs` takes samples out of it, `mse.rs` keeps them within a limit, and
 `mse_play.rs` plays them. H.264 and AAC only. There is no WebM, no Opus, no VP8,
 VP9 or AV1 film, no HLS and no DRM.
 
+WebGL 1 is an experiment that is off (`--webgl`, or the box in the settings), and only for pages in
+the process of the browser on Apple silicon. `lean_sys/src/shader` makes text for Metal of shaders,
+with limits on its size, its variables and its loops; only what it made reaches `lean_sys::metal`, which
+counts memory and work and compiles on threads of its own. `lean_paint/src/webgl` has the rules of GL.
+A site whose work hung or failed loses its contexts and gets no other until the browser ends.
+
 ## Not there yet
 
-WebGL, service and shared workers, permission questions (full screen needs a
+WebGL by default and in page processes, service and shared workers, permission questions (full screen needs a
 click, notifications are denied), page zoom, context menu, accessibility tree,
 spell check, password storage, DevTools, extensions, Linux and Windows builds (the
 repository records builds and tests on macOS only; `lean_sys` has Linux branches

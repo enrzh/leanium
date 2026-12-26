@@ -90,6 +90,7 @@ mod warm;
 mod watchdog;
 mod web_moves;
 mod web_storage;
+mod webgl;
 mod webm;
 
 pub use lean_js::use_lean_malloc;

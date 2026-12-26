@@ -18,7 +18,7 @@ const USAGE: &str =
                [--no-js] [--jitless] [--js-budget-ms N] [--js-console]
                [--screenshot-at load|settled] [--local-only]
                [--until-console TEXT] [--host-map NAME=IP]... [--ca-file PEM]
-               [--profile DIR] [--test-input] <url>
+               [--profile DIR] [--test-input] [--webgl] <url>
   <url> is an http(s) URL, a file path, or a file: or data: URL.
   --no-js         do not run scripts
   --jitless       run scripts without generating machine code
@@ -36,7 +36,8 @@ const USAGE: &str =
   --profile DIR   keep cookies and the HTTP cache in this directory, which is
                   made if it is not there; by default nothing is kept
   --test-input    for test suites only: show the page as a window does, and let
-                  its scripts click, type and scroll as its user could";
+                  its scripts click, type and scroll as its user could
+  --webgl         experiment: pages can draw with WebGL";
 
 struct Args {
     screenshot: Option<String>,
@@ -52,6 +53,7 @@ struct Args {
     ca_file: Option<String>,
     profile: Option<String>,
     test_input: bool,
+    webgl: bool,
     scripts: ScriptOptions,
     url: String,
 }
@@ -71,6 +73,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
         ca_file: None,
         profile: None,
         test_input: false,
+        webgl: false,
         scripts: ScriptOptions::default(),
         url: String::new(),
     };
@@ -111,6 +114,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--local-only" => a.local_only = true,
             "--profile" => a.profile = Some(value("--profile")?),
             "--test-input" => a.test_input = true,
+            "--webgl" => a.webgl = true,
             "--no-js" => a.scripts.enabled = false,
             "--jitless" => a.scripts.jitless = true,
             "--js-console" => a.scripts.console = true,
@@ -184,6 +188,9 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if args.webgl {
+        lean_paint::webgl::allow();
+    }
     let started = Instant::now();
     // It takes a moment, which nothing has to wait for this way.
     lean_paint::find_fonts();
