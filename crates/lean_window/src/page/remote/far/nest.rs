@@ -225,7 +225,8 @@ impl Far {
             self.frames.remove(&inner);
         }
         if let Some(frame) = self.frames.get_mut(&number) {
-            frame.open = false;
+            // Its server need not go on.
+            (frame.open, frame.stream) = (false, None);
             frame.inner.clear();
             frame.marks = Overlay::default();
             frame.recent.clear();

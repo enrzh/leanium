@@ -1123,7 +1123,10 @@ pub(super) fn show(
         images: shared.session.load.load_images,
         freeze_after: u32::try_from(shared.session.freeze_after.as_millis()).unwrap_or(u32::MAX),
     }))?;
-    let coming = coming::Coming::start(body, process.port.clone(), process.arriving.clone(), mailbox.clone())?;
+    let coming = coming::Coming::start(None, body, process.port.clone(), process.arriving.clone(), mailbox.clone(), |part| match part {
+        coming::Part::Bytes(bytes) => (0, Down::Data(bytes)),
+        coming::Part::End(why) => (0, Down::All(why)),
+    })?;
     let fonts = fonts.get_or_insert_with(FontContext::new);
     let scene = Arc::new(Scene::new(Geometry { content: (1, 1), scale: viewport.device_pixel_ratio, shift: 0 }));
     let mut remote = Remote {

@@ -386,7 +386,6 @@ fn words_about_far_frames() {
         window,
         dark: true,
         images: true,
-        length: 3,
     };
     let letter = Letter { from: 2, to: 0, by: 1, origin: String::new(), target: "*".into(), port: Some("0>2.1".into()), text: "\"hi\"".into() };
     let state = State { document: 1, loads: 1, busy: true, scroll: (0.0, 5.0), most: (0.0, 9.0), ..State::default() };
@@ -420,6 +419,8 @@ fn words_about_far_frames() {
         Word::Origin(None),
         Word::Home(Box::default()),
         Word::Bytes(vec![1, 2, 3]),
+        Word::All(None),
+        Word::All(Some("broken off".into())),
         Word::Pixels(vec![0; 8]),
         Word::Letter(Box::new(letter.clone())),
     ] {

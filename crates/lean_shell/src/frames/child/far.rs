@@ -16,7 +16,7 @@ use lean_paint::DisplayList;
 use super::*;
 use crate::frames::{Letter, Spot};
 use crate::script_host::Bell;
-use crate::session::{Far, FullscreenAsk};
+use crate::session::{supply, Far, FullscreenAsk, Supplied, Supply};
 
 /// Words that wait for a frame. The browser sends one letter for each that was
 /// written, so more than this is a frame that does not come to read.
@@ -25,11 +25,17 @@ const MAX_WORDS: usize = 4000;
 /// What the browser has said about a frame, and whom to wake for it.
 struct Inbox {
     words: VecDeque<Word>,
+    /// A document that is for this process after all, and the end where its bytes are read.
+    home: Option<(Got, Supplied)>,
     mail: Arc<Mailbox>,
 }
 
 /// Those of this process, by number.
 static ALL: Mutex<BTreeMap<u32, Inbox>> = Mutex::new(BTreeMap::new());
+
+/// The other end of these, also when the stand-in has made room for the document. The
+/// browser says of each when it is over.
+static HOMES: Mutex<BTreeMap<u32, Supply>> = Mutex::new(BTreeMap::new());
 
 /// How input is written, which only the window knows.
 static ACTS: OnceLock<fn(&Command) -> Option<Act>> = OnceLock::new();
@@ -46,10 +52,15 @@ pub(crate) fn write_acts(write: fn(&Command) -> Option<Act>) {
 /// The browser says something about a frame. Returns it if there is no stand-in
 /// for that here.
 pub(crate) fn hear(number: u32, word: Word) -> Option<Word> {
+    let word = take_bytes(number, word)?;
     let mail = {
         let mut all = all();
         let Some(inbox) = all.get_mut(&number) else { return Some(word) };
-        if inbox.words.len() < MAX_WORDS || !matches!(word, Word::Letter(_)) {
+        if let Word::Home(got) = word {
+            let (from, to) = supply(MAX_DOCUMENT);
+            homes().insert(number, from);
+            inbox.home = Some((*got, to));
+        } else if inbox.words.len() < MAX_WORDS || !matches!(word, Word::Letter(_)) {
             inbox.words.push_back(word);
         }
         inbox.mail.clone()
@@ -58,12 +69,38 @@ pub(crate) fn hear(number: u32, word: Word) -> Option<Word> {
     None
 }
 
+fn homes() -> MutexGuard<'static, BTreeMap<u32, Supply>> {
+    HOMES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Hands on the bytes of a document that has come home. Any other word is returned.
+fn take_bytes(number: u32, word: Word) -> Option<Word> {
+    let mut homes = homes();
+    match word {
+        Word::Bytes(bytes) => match homes.get_mut(&number) {
+            Some(home) => home.push(bytes),
+            None => return Some(Word::Bytes(bytes)),
+        },
+        Word::All(why) => match homes.remove(&number) {
+            Some(mut home) => home.end(why.map_or(Ok(()), Err)),
+            None => return Some(Word::All(why)),
+        },
+        other => return Some(other),
+    }
+    None
+}
+
+/// The browser is gone, and with it what still comes.
+pub(crate) fn drop_homes() {
+    homes().clear();
+}
+
 /// The connection to the other process. When it is dropped, that need not go on.
 struct Line(u32);
 
 impl Line {
     fn begin(number: u32, mail: &Arc<Mailbox>) -> Line {
-        all().insert(number, Inbox { words: VecDeque::new(), mail: mail.clone() });
+        all().insert(number, Inbox { words: VecDeque::new(), home: None, mail: mail.clone() });
         mail.set_far(Some(number));
         Line(number)
     }
@@ -75,6 +112,10 @@ impl Line {
 
     fn next(&self) -> Option<Word> {
         all().get_mut(&self.0)?.words.pop_front()
+    }
+
+    fn home(&self) -> Option<(Got, Supplied)> {
+        all().get_mut(&self.0)?.home.take()
     }
 }
 
@@ -113,13 +154,6 @@ pub(crate) fn spots(all: Vec<wire::Near>) -> Vec<Spot> {
     all.into_iter().map(|n| Spot { id: n.id, around: n.around, name: n.name, origin: n.origin }).collect()
 }
 
-/// What is under way from there.
-#[derive(Default)]
-struct Coming {
-    got: Option<Got>,
-    bytes: Vec<u8>,
-}
-
 impl Birth {
     /// Stands for a document in another process until something else is to be
     /// shown. Returns that, or `None` if the frame ends.
@@ -153,7 +187,6 @@ impl Birth {
 
         let (before, mut told) = (state.loads, wire::State { busy: true, ..wire::State::default() });
         let mut around = None;
-        let mut coming = Coming::default();
         // The number of the input that comes next.
         let mut turn = 0;
         let next = loop {
@@ -211,7 +244,6 @@ impl Birth {
                     }
                 }
             }
-            let mut home = None;
             while let Some(word) = line.next() {
                 match word {
                     Word::State(state) => told = state,
@@ -238,21 +270,13 @@ impl Birth {
                         let wire::Letter { from, to, origin, target, port, text, .. } = *letter;
                         group.post(to, Letter { from, origin, target, port, text });
                     }
-                    Word::Home(got) => coming = Coming { got: Some(*got), bytes: Vec::new() },
-                    Word::Bytes(bytes) if coming.got.is_some() && coming.bytes.len() + bytes.len() <= MAX_DOCUMENT => {
-                        coming.bytes.extend(bytes);
-                    }
                     // Nobody says these here.
                     _ => {}
                 }
-                if coming.got.as_ref().is_some_and(|got| coming.bytes.len() >= got.length as usize) {
-                    home = Some(std::mem::take(&mut coming));
-                    break;
-                }
             }
-            if let Some(Coming { got: Some(got), bytes }) = home {
+            if let Some((got, body)) = line.home() {
                 let to = Navigation::to(got.final_url.clone());
-                match Arrived::of_frame(&self.client, got, bytes, self.options.clone(), &target.embedding) {
+                match Arrived::of_frame_supply(&self.client, got, body, self.options.clone(), &target.embedding) {
                     Ok(arrived) => {
                         let target = Target { to, inline: None, maker: None, step: Step::New, embedding: target.embedding.clone() };
                         state.begin(&target);

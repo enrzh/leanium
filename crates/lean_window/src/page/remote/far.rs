@@ -34,8 +34,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicU32;
 
 use lean_ipc::act::Act;
-use lean_ipc::far_frame::{block, Near, Opened, Place, State, Word, MAX_CHUNK, MAX_FRAMES};
+use lean_ipc::far_frame::{block, Near, Opened, Place, State, Word, MAX_FRAMES};
 use lean_shell::security::{Away, Embedder, Landed};
+use lean_shell::session::PageBody;
 
 pub(super) use input::{is_too_much, is_typed, overtakes};
 
@@ -55,8 +56,11 @@ const MAX_SITES: usize = 8;
 const MAX_PROCESSES: usize = 24;
 /// Most bytes of the pictures of all far frames of a page.
 const MAX_PICTURES: usize = 256 << 20;
-/// What a document counts at least while it waits, with its headers and its thread.
-const LEAST: usize = 256 << 10;
+/// What a document counts until it has ended: what waits of it between the server and the
+/// process, its headers and its thread.
+const WAITING: usize = (1 << 20) + (256 << 10);
+/// Most documents that still arrive for frames which are in the process around them now.
+const MAX_HOMES: usize = MAX_FRAMES;
 /// Far frames in far frames, as with frames in frames in one process.
 const MAX_DEPTH: usize = 4;
 /// Time for the page to do something about a frame that it was given.
@@ -125,7 +129,8 @@ impl To {
 
 /// Where the threads that fetch documents leave those for far frames. The thread of the
 /// page may wait for its process meanwhile and take none of them, so there are no more
-/// than the frames can show, and their bytes are counted with the answers for frames.
+/// than the frames can show, and what waits of their bytes is counted with the answers for
+/// frames. A server waits as long as nobody reads.
 struct Dock {
     landings: Mutex<Vec<Landing>>,
     /// The last number of a frame or a room. A process may have to do with both.
@@ -159,9 +164,8 @@ impl Dock {
         if !make_room(&mut *landings, |l| &l.to, &to) {
             return;
         }
-        let bytes = away.landed.as_ref().ok().map(|landed| landed.whole.bytes.len().max(LEAST));
-        let carried = bytes.and_then(|bytes| self.common.carry(bytes));
-        if bytes.is_some() && carried.is_none() {
+        let carried = if away.landed.is_ok() { self.common.carry(WAITING) } else { None };
+        if away.landed.is_ok() && carried.is_none() {
             away.landed = Err("too much is loaded at once".into());
         }
         landings.push(Landing { to, away, carried });
@@ -232,6 +236,8 @@ struct Frame {
     /// What it is to show next, until the process takes it, and the room for that.
     landed: Option<Landed>,
     carried: Option<Taken>,
+    /// The bytes of what it shows, as long as they arrive.
+    stream: Option<coming::Coming>,
     /// Its process, its number there, and whether that has the document.
     site: Option<u32>,
     room: u32,
@@ -332,6 +338,8 @@ pub(super) struct Far {
     last: u32,
     started: (mpsc::Sender<Started<Process>>, mpsc::Receiver<Started<Process>>),
     frames: BTreeMap<u32, Frame>,
+    /// Documents on their way to frames that are not far any more.
+    homes: Vec<(Arc<coming::Way>, coming::Coming)>,
     /// The documents of the page, as that tells.
     spots: Option<Vec<Near>>,
     /// They, or their origins, are others now.
@@ -382,6 +390,7 @@ impl Far {
             last: 0,
             started: mpsc::channel(),
             frames: BTreeMap::new(),
+            homes: Vec::new(),
             spots: None,
             moved: false,
             keyboard: keyboard::Keyboard::default(),
@@ -468,6 +477,7 @@ impl Far {
             born: Instant::now(),
             landed: None,
             carried: None,
+            stream: None,
             site: None,
             room: 0,
             open: false,
@@ -554,20 +564,35 @@ impl Far {
         let Some((around, port)) = self.holder_of(number) else { return };
         let room = self.frames.get(&number).and_then(|f| f.parent).and_then(|p| self.frames.get(&p)).map(|p| p.room);
         let Some(document) = around.add(room, landed.judge.clone()) else { return self.fail(number, "too many documents") };
-        let (got, bytes) = landed.into_got(document);
+        let (got, body) = landed.into_got(document);
         self.leave(number, self.parent(number));
         self.quit(number);
         self.frames.remove(&number);
         self.moved = true;
-        let run = move || {
+        self.homes.retain(|(way, _)| way.is_going());
+        if self.homes.len() >= MAX_HOMES {
+            // The oldest has had its time.
+            self.homes.remove(0);
+        }
+        let way = Arc::new(coming::Way::default());
+        // A page that is gone hears nothing of it.
+        if let Ok(coming) = self.stream(Some(Word::Home(Box::new(got))), body, port, number, way.clone(), carried) {
+            self.homes.push((way, coming));
+        }
+    }
+
+    /// Hands a document to the process that shows it, as it comes from the server.
+    fn stream(&self, first: Option<Word>, body: PageBody, port: Port, about: u32, way: Arc<coming::Way>, carried: Option<Taken>) -> Result<coming::Coming, String> {
+        let about = u64::from(about);
+        coming::Coming::start(first.map(|word| (about, Down::Far(word))), body, port, way, self.mailbox.clone(), move |part| {
             // Until all of it is sent.
-            let _carried = carried;
-            let about = u64::from(number);
-            // A page that is gone hears nothing of it.
-            let _ = send(&port, about, Down::Far(Word::Home(Box::new(got))))
-                .and_then(|()| bytes.chunks(MAX_CHUNK).try_for_each(|b| send(&port, about, Down::Far(Word::Bytes(b.to_vec())))));
-        };
-        let _ = std::thread::Builder::new().name("frame document".into()).stack_size(128 << 10).spawn(run);
+            let _ = &carried;
+            let word = match part {
+                coming::Part::Bytes(bytes) => Word::Bytes(bytes),
+                coming::Part::End(why) => Word::All(why),
+            };
+            (about, Down::Far(word))
+        })
     }
 
     /// Finds a process for what a frame is to show, or starts one.
@@ -637,6 +662,7 @@ impl Far {
             frame.state = State { settled: true, ..State::default() };
             (frame.failed, frame.open, frame.site) = (true, false, None);
             (frame.landed, frame.carried, frame.picture, frame.coming) = (None, None, None, None);
+            frame.stream = None;
             self.changed.insert(number);
             let state = frame.sum();
             self.say_up(number, Word::State(state));
@@ -675,7 +701,7 @@ impl Far {
         let (Some(landed), Some(window), Some(me), Some(port)) = (frame.landed.take(), frame.size, frame.me, site.port.clone()) else {
             return Err("a frame that is not ready".into());
         };
-        let Landed { judge, whole, sandbox, referrer } = landed;
+        let Landed { judge, whole, body, sandbox, referrer } = landed;
         let document = site.documents.add(Some(room), judge).ok_or("too many documents")?;
         site.documents.embed(room, frame.around.clone());
         (frame.room, frame.document, frame.open) = (room, document, true);
@@ -696,7 +722,6 @@ impl Far {
             window,
             dark: frame.dark.unwrap_or(self.dark),
             images: self.images,
-            length: u32::try_from(whole.bytes.len()).map_err(told)?,
         };
         let motion = frame.motion.map(Word::Motion);
         let first = [Word::Open(Box::new(opened)), Word::Shown(frame.shown), Word::Visible(frame.visible), Word::Covered(frame.covered)];
@@ -704,13 +729,11 @@ impl Far {
             self.say_to(number, word);
         }
         self.seek_in(number);
-        let bytes = whole.bytes;
-        let run = move || {
-            let _carried = carried;
-            let mut pieces = bytes.chunks(MAX_CHUNK);
-            let _ = pieces.try_for_each(|b| send(&port, room.into(), Down::Far(Word::Bytes(b.to_vec()))));
-        };
-        std::thread::Builder::new().name("frame document".into()).stack_size(128 << 10).spawn(run).map(drop).map_err(told)
+        let stream = self.stream(None, body, port, room, Arc::default(), carried)?;
+        if let Some(frame) = self.frames.get_mut(&number) {
+            frame.stream = Some(stream);
+        }
+        Ok(())
     }
 
     /// Does what there is to do, and hears the processes of the frames.

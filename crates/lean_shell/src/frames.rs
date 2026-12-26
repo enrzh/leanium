@@ -58,7 +58,7 @@ pub(crate) use blank::{blank, Origin as BlankOrigin};
 pub(crate) use lead::{Asker, Lead, Whom};
 pub(crate) use mail::{Inline, Mailbox, News, Order, Picture, Status, Step, Target, Wish};
 
-pub(crate) use child::{hear, write_acts, LINE};
+pub(crate) use child::{drop_homes, hear, write_acts, LINE};
 use child::{Around, Birth, Leave, Near, State};
 use lead::Made;
 use windows::Desk;

@@ -24,13 +24,10 @@ use lean_shell::bars::Bar;
 use lean_shell::controls::PlayerControls;
 use lean_shell::dialogs::Dialogs;
 use lean_shell::far::{FarNews, FarPage, FarPicture};
-use lean_shell::session::{Command, Overlay, SessionOptions, Update};
+use lean_shell::session::{supply, Overlay, SessionOptions, Supply, Update};
 
 use crate::favors::{self, File, Outgoing};
 use crate::hand;
-
-/// Words that wait for a document that is still arriving.
-const MAX_EARLY: usize = 1000;
 
 /// Turns the picture `black` of a part of a page, with black where far frames are,
 /// into one without them: what is over them stays. `white` is the same part with white
@@ -112,9 +109,9 @@ type Send = Arc<dyn Fn(u64, Up) -> Result<(), String> + std::marker::Send + Sync
 
 /// One frame.
 struct Room {
-    /// Its document while that arrives.
-    opening: Option<(Opened, Vec<u8>)>,
-    early: Vec<Word>,
+    /// Where the bytes of its document go as long as that arrives.
+    supply: Option<Supply>,
+    /// `None` if it could not be shown.
     page: Option<FarPage>,
     window: Window,
     /// The browser has not taken in the last picture.
@@ -126,8 +123,6 @@ struct Room {
     bars: Vec<Bar>,
     players: Vec<PlayerControls>,
     found: [Vec<Rect>; 2],
-    /// What the user looks for, for a document that is still arriving.
-    sought: String,
 }
 
 /// All frames that this process shows, by the numbers that the browser gave them.
@@ -154,9 +149,6 @@ impl Rooms {
         if let Down::Deed(deed @ (Deed::Files { .. } | Deed::Find(_) | Deed::FindNext { .. })) = message {
             if let Some(room) = u32::try_from(about).ok().and_then(|n| self.all.get_mut(&n)) {
                 room.told = None;
-                if let Deed::Find(words) = &deed {
-                    room.sought.clone_from(words);
-                }
                 if let Some(page) = &mut room.page {
                     page.command(0, favors::command(deed));
                 }
@@ -169,7 +161,6 @@ impl Rooms {
             Word::Around(all) if number == EVERY_FRAME => {
                 for room in self.all.values_mut() {
                     room.told = None;
-                    // One that is still arriving gets them once it is there.
                     if let Some(page) = &mut room.page {
                         page.hear(Word::Around(all.clone()));
                     }
@@ -181,22 +172,19 @@ impl Rooms {
                 if self.all.contains_key(&number) || self.all.len() >= MAX_FRAMES {
                     return Err("a second document for a frame".into());
                 }
-                if opened.length as usize > MAX_DOCUMENT {
-                    return Err("the document is too large".into());
-                }
-                let window = opened.window;
-                let state = State { busy: true, ..State::default() };
-                let room = Room { opening: Some((*opened, Vec::new())), early: Vec::new(), page: None, window, awaiting: false, state, told: None, bars: Vec::new(), players: Vec::new(), found: Default::default(), sought: String::new() };
+                let room = self.begin(number, *opened);
                 self.all.insert(number, room);
-                self.begin(number)
+                Ok(())
             }
             Word::Bytes(bytes) => {
-                if let Some((opened, all)) = self.all.get_mut(&number).and_then(|r| r.opening.as_mut()) {
-                    if all.len() + bytes.len() > opened.length as usize {
-                        return Err("not the bytes of the document".into());
-                    }
-                    all.extend(bytes);
-                    return self.begin(number);
+                if let Some(supply) = self.all.get_mut(&number).and_then(|r| r.supply.as_mut()) {
+                    supply.push(bytes);
+                }
+                Ok(())
+            }
+            Word::All(why) => {
+                if let Some(mut supply) = self.all.get_mut(&number).and_then(|r| r.supply.take()) {
+                    supply.end(why.map_or(Ok(()), Err));
                 }
                 Ok(())
             }
@@ -214,10 +202,8 @@ impl Rooms {
                             room.window = *window;
                         }
                         room.told = None;
-                        match &mut room.page {
-                            Some(page) => obey(page, word),
-                            None if room.early.len() < MAX_EARLY => room.early.push(word),
-                            None => {}
+                        if let Some(page) = &mut room.page {
+                            obey(page, word);
                         }
                     }
                 }
@@ -226,30 +212,25 @@ impl Rooms {
         }
     }
 
-    /// Shows the document of a frame if all of it is here.
-    fn begin(&mut self, number: u32) -> Result<(), String> {
-        let Some(room) = self.all.get_mut(&number) else { return Ok(()) };
-        let whole = |(opened, bytes): &mut (Opened, Vec<u8>)| bytes.len() >= opened.length as usize;
-        let Some((mut opened, bytes)) = room.opening.take_if(whole) else { return Ok(()) };
+    /// Shows the document of a frame, whose bytes come after this.
+    fn begin(&mut self, number: u32, mut opened: Opened) -> Room {
+        let window = opened.window;
+        let state = State { busy: true, ..State::default() };
+        let mut room = Room { supply: None, page: None, window, awaiting: false, state, told: None, bars: Vec::new(), players: Vec::new(), found: Default::default() };
+        let (supply, body) = supply(MAX_DOCUMENT);
         opened.around.clone_from(&self.around);
         let mut options = SessionOptions::default();
         options.load.dialogs = self.dialogs.clone();
         let send = self.send.clone();
         let write = move |letter| send(u64::from(number), Up::Far(Word::Letter(Box::new(letter)))).is_ok();
-        match FarPage::open(&self.client, options, number, opened, bytes, self.ring.clone(), write) {
-            Ok(mut page) => {
-                room.early.drain(..).for_each(|word| obey(&mut page, word));
-                if !room.sought.is_empty() {
-                    page.command(0, Command::Find(room.sought.clone()));
-                }
-                room.page = Some(page);
-            }
+        match FarPage::open(&self.client, options, number, opened, body, self.ring.clone(), write) {
+            Ok(page) => (room.page, room.supply) = (Some(page), Some(supply)),
             Err(why) => {
                 eprintln!("leanium-page: a frame stays empty: {why}");
                 room.state = State { loads: 1, settled: true, ..State::default() };
             }
         }
-        Ok(())
+        room
     }
 
     /// Says what is new of the frames, and sends their pictures.

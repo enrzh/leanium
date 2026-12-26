@@ -16,7 +16,7 @@
 //! ```text
 //! page around it              browser                process of the frame
 //!   Claim, Size, Shown ... ---->
-//!                                 Open, Bytes ... ------------->
+//!                                 Open, Bytes ... All --------->
 //!                                 Size, Shown, Focus ... ------>
 //!   Act (for that frame) ------>  Act, from its own list ------>
 //!   Kept, or               <------------------------------- Kept, Out
@@ -44,7 +44,7 @@ use crate::favor::{Favor, List};
 use crate::frame::Rule;
 use crate::frame_want::{Lets, MAX_LET, MAX_LET_ORIGIN, MAX_SANDBOX, MAX_SANDBOXES};
 use crate::still::Window;
-use crate::want::{Got, MAX_GOT, MAX_HEAD, MAX_HEADER, MAX_HEADERS, MAX_SMALL, MAX_URL};
+use crate::want::{Got, MAX_GOT, MAX_HEAD, MAX_HEADER, MAX_HEADERS, MAX_REASON, MAX_SMALL, MAX_URL};
 use crate::wire::{Fault, Reader, Writer};
 
 /// Longest piece of a document or a picture.
@@ -160,8 +160,6 @@ pub struct Opened {
     pub dark: bool,
     /// Pictures are loaded.
     pub images: bool,
-    /// Bytes that follow in [`Word::Bytes`].
-    pub length: u32,
 }
 
 /// How a frame is.
@@ -279,7 +277,8 @@ pub enum Word {
     Places(Vec<Place>),
 
     // From the browser to the frame.
-    /// The first word about a frame.
+    /// The first word about a frame. Its document follows as it comes from the server, in
+    /// [`Word::Bytes`] up to [`Word::All`].
     Open(Box<Opened>),
     /// An entry of the list was chosen, or none.
     Choose(Option<u32>),
@@ -301,12 +300,14 @@ pub enum Word {
     // From the browser to the page around it.
     /// It has a document of this origin now.
     Origin(Option<String>),
-    /// It has a document of the site of the page now, whose bytes follow.
+    /// It has a document of the site of the page now, which follows as after [`Word::Open`].
     Home(Box<Got>),
 
     // All that can wait.
     /// Of a document.
     Bytes(Vec<u8>),
+    /// That was all of a document, or it has broken off for this reason.
+    All(Option<String>),
     /// Of a picture.
     Pixels(Vec<u8>),
     /// Script has written.
@@ -364,7 +365,6 @@ impl Opened {
         self.window.write(to);
         to.bool(self.dark);
         to.bool(self.images);
-        to.u32(self.length);
     }
 
     fn read(from: &mut Reader<'_>) -> Result<Opened, Fault> {
@@ -384,7 +384,6 @@ impl Opened {
             window: Window::read(from)?,
             dark: from.bool()?,
             images: from.bool()?,
-            length: from.u32()?,
         })
     }
 }
@@ -475,7 +474,7 @@ impl Word {
     /// Whether it goes in the lane of what can wait. The order is only kept among
     /// those of one lane.
     pub(crate) fn is_bulk(&self) -> bool {
-        matches!(self, Word::Picture(..) | Word::Home(_) | Word::Bytes(_) | Word::Pixels(_) | Word::Letter(_))
+        matches!(self, Word::Picture(..) | Word::Home(_) | Word::Bytes(_) | Word::All(_) | Word::Pixels(_) | Word::Letter(_))
     }
 
     /// For the urgent ones: the longest is input, a list or a form.
@@ -606,6 +605,10 @@ impl Word {
                 to.u8(4);
                 letter.write(to);
             }
+            Word::All(why) => {
+                to.u8(5);
+                to.option(why.as_deref(), |to, why| to.text(cut(why, MAX_REASON)));
+            }
         }
     }
 
@@ -667,6 +670,7 @@ impl Word {
             2 => Word::Bytes(from.bytes(MAX_CHUNK, "document")?.to_vec()),
             3 => Word::Pixels(from.bytes(MAX_CHUNK, "picture")?.to_vec()),
             4 => Word::Letter(Box::new(Letter::read(from)?)),
+            5 => Word::All(from.option(|from| text(from, MAX_REASON))?),
             _ => return Err(Fault::Value("word")),
         })
     }

@@ -76,6 +76,7 @@ pub(crate) fn line() -> Option<&'static Line> {
 /// The browser is gone. Script that waits for something it keeps goes on without.
 pub fn close() {
     keep::close();
+    crate::frames::drop_homes();
 }
 
 /// Takes what the browser says, if it is for what is asked for here; else it is

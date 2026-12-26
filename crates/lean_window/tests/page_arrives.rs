@@ -24,6 +24,15 @@ fn answer(mut stream: TcpStream, open: &Open) {
     let _ = match path.as_str() {
         "/more.js" => write!(stream, "{}document.title += ' script'", head("content-type: text/javascript")),
         "/led" => write!(stream, "HTTP/1.1 302 Found\r\nconnection: close\r\nlocation: /slow\r\ncontent-length: 0\r\n\r\n"),
+        // A frame of another site, and one that goes on to the site of the page.
+        "/far" | "/back" => {
+            let (port, to) = (stream.local_addr().unwrap().port(), if path == "/far" { "/slow" } else { "/leads" });
+            write!(stream, "{}<title>far</title><body style='margin:0'><iframe src='http://localhost:{port}{to}' width=400 height=300 style='border:0'></iframe>", head("content-type: text/html"))
+        }
+        "/leads" => {
+            let port = stream.local_addr().unwrap().port();
+            write!(stream, "{}<script>location = 'http://127.0.0.1:{port}/slow'</script>", head("content-type: text/html"))
+        }
         "/plain" => write!(stream, "{}<title>plain</title>", head("content-type: text/html")),
         _ => {
             // More is promised than comes.
@@ -104,6 +113,34 @@ impl Bench {
     fn ends(&self) {
         self.open.lock().unwrap().clear();
     }
+}
+
+/// The document of a frame of another site, wherever it is shown, comes as that of a page.
+#[test]
+fn a_far_frame_is_seen_before_its_last_byte() {
+    for path in ["/far", "/back"] {
+        let mut t = Bench::open(path);
+        let seen = |t: &Bench, color: u32| t.pixels.iter().filter(|p| **p & 0xff_ff_ff == color).count() > 400 * 100;
+        t.until("the first part", |t| seen(t, COLOR));
+        assert_eq!(t.open.lock().unwrap().len(), 1);
+        assert!(!t.b.settled());
+        t.goes_on("<script>document.body.style.background = '#654321'</script>");
+        t.until("the second part", |t| seen(t, 0x65_43_21));
+        assert!(!t.b.settled());
+        t.ends();
+        t.until("the end", |t| t.b.settled());
+    }
+}
+
+#[test]
+fn a_server_hears_that_a_far_frame_is_gone() {
+    let mut t = Bench::open("/far");
+    t.until("the first part", |t| t.pixels.iter().any(|p| *p & 0xff_ff_ff == COLOR));
+    t.b.eval("document.querySelector('iframe').remove(); 0");
+    let mut stream = t.open.lock().unwrap().pop().unwrap();
+    stream.set_nonblocking(true).unwrap();
+    // Nothing more is asked at this connection, so it can only end.
+    t.until("the end of the request", |_| !matches!(stream.read(&mut [0; 64]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
 }
 
 #[test]

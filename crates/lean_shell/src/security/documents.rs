@@ -37,7 +37,7 @@ use super::made::MadePage;
 use super::navigate::{Confinement, Initiator};
 use super::origin::{is_trustworthy, Origin};
 use super::page::PageSecurity;
-use crate::session::{Arrived, FormBody, Navigation, Reply, SessionOptions, Whole};
+use crate::session::{Arrived, FormBody, Navigation, PageBody, Reply, SessionOptions, Whole};
 
 /// Documents that are kept. The page does not say which of them are gone, so
 /// the oldest go, but for that of the tab.
@@ -100,9 +100,9 @@ impl Embedder {
 
 fn landed_of(arrived: Arrived, sandbox: Vec<String>) -> Result<Landed, String> {
     let judge = arrived.judge();
-    let (whole, referrer) = arrived.into_framed(MAX_DOCUMENT)?;
+    let (whole, body, referrer) = arrived.into_framed_parts(MAX_DOCUMENT)?;
     check_headers(&whole.headers)?;
-    Ok(Landed { judge, whole, sandbox, referrer })
+    Ok(Landed { judge, whole, body, sandbox, referrer })
 }
 
 /// A document of another site than the process that has asked for it.
@@ -121,12 +121,14 @@ pub struct Away {
     pub origin: String,
 }
 
-/// A document of another site that has arrived.
+/// A document of another site whose head has arrived.
 pub struct Landed {
     /// How it is judged.
     pub judge: Judge,
-    /// What the process gets that shows it.
+    /// What the process gets that shows it, without the bytes.
     pub whole: Whole,
+    /// They come after it. If nobody wants them, the request ends.
+    pub body: PageBody,
     /// What sandboxes allow it.
     pub sandbox: Vec<String>,
     /// Its `document.referrer`.
@@ -135,10 +137,9 @@ pub struct Landed {
 
 impl Landed {
     /// What the process with the page is sent of it if it is of that site after all.
-    /// `document` is its number there.
-    pub fn into_got(self, document: u32) -> (Got, Vec<u8>) {
-        let length = u32::try_from(self.whole.bytes.len()).unwrap_or(u32::MAX);
-        got_of(self.whole, self.referrer, document, length)
+    /// `document` is its number there. How long it is nobody knows yet.
+    pub fn into_got(self, document: u32) -> (Got, PageBody) {
+        (got_of(self.whole, self.referrer, document, 0).0, self.body)
     }
 }
 
