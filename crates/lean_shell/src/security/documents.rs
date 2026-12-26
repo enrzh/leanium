@@ -39,6 +39,8 @@ use crate::session::{Arrived, FormBody, Navigation, Reply, SessionOptions, Whole
 /// Documents that are kept. The page does not say which of them are gone, so
 /// the oldest go, but for that of the tab.
 const KEPT: usize = 512;
+/// Longest origin: 253 for the name of the host, and what is around that.
+const MAX_ORIGIN: usize = 280;
 
 /// What the browser knows of the documents of one page process.
 pub struct Documents {
@@ -219,7 +221,14 @@ impl Documents {
 
     /// Whether an origin, as text, is one of the site of this process.
     pub fn is_origin_of_home(&self, origin: &str) -> bool {
-        Url::parse(origin).is_ok_and(|url| self.is_home(&url))
+        self.origin_of_home(origin).is_some()
+    }
+
+    /// The same, and how that origin is written: a process may say an address instead,
+    /// with anything behind it. None is longer than a name on the network can be.
+    pub fn origin_of_home(&self, origin: &str) -> Option<String> {
+        let url = Url::parse(origin).ok().filter(|url| self.is_home(url))?;
+        Some(Origin::of(&url).to_string()).filter(|own| own.len() <= MAX_ORIGIN)
     }
 
     /// Whether a letter for the origin `target` may go to a document of the page with
@@ -574,6 +583,20 @@ mod tests {
             assert!(all.fetch(Want { document, ..frame("http://127.0.0.1:1/") }).is_ok());
         }
         assert_eq!(*asked.lock().unwrap(), [(None, Some(1)), (None, Some(2)), (None, None), (Some(2), Some(2))]);
+    }
+
+    #[test]
+    fn origins_are_told_as_they_are_written() {
+        let all = documents("https://a.test/", &[]);
+        let told = |origin: &str| all.origin_of_home(origin);
+        for own in ["https://a.test", "https://in.a.test", "https://a.test:8"] {
+            assert_eq!(told(own).as_deref(), Some(own));
+        }
+        let long = format!("https://x.a.test/{}", "a".repeat(4000));
+        assert_eq!(told(&long).as_deref(), Some("https://x.a.test"));
+        assert_eq!(told("https://user:secret@A.test:443/?q#f").as_deref(), Some("https://a.test"));
+        assert!(told(&format!("https://{}a.test", "a.".repeat(1500))).is_none());
+        assert!(told("https://b.test").is_none() && told("null").is_none() && told("").is_none());
     }
 
     #[test]

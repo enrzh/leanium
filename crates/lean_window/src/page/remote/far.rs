@@ -178,6 +178,8 @@ struct Site {
     documents: Arc<Documents>,
     /// Once it runs.
     port: Option<Port>,
+    /// What it knows of the documents of the page.
+    told: Vec<Near>,
     process: Option<Process>,
     /// After the process, which is gone by then.
     _slot: Option<Slot>,
@@ -243,8 +245,6 @@ struct Frame {
     /// Width, height and pixels; and those that are on their way.
     picture: Option<Image>,
     coming: Option<Image>,
-    /// What the process knows of the documents around it.
-    told: Vec<Near>,
     /// The documents in it, but for those in far frames; and what the page knows.
     inner: Vec<Near>,
     told_inner: Vec<Near>,
@@ -459,7 +459,6 @@ impl Far {
             place: None,
             picture: None,
             coming: None,
-            told: Vec::new(),
             inner: Vec::new(),
             told_inner: Vec::new(),
             marks: Overlay::default(),
@@ -566,7 +565,7 @@ impl Far {
         let (theirs, common, to) = (documents.clone(), self.common.clone(), self.started.0.clone());
         let bell = mailbox.clone();
         launch((number, slot), to, bell, move || Process::start(program.as_deref(), instance, &mailbox, &dialogs, theirs, common)).map_err(told)?;
-        self.sites.push(Site { number, documents, port: None, process: None, _slot: None });
+        self.sites.push(Site { number, documents, port: None, told: Vec::new(), process: None, _slot: None });
         Ok(number)
     }
 
@@ -625,11 +624,13 @@ impl Far {
     }
 
     fn open(&mut self, number: u32) -> Result<(), String> {
-        let around = self.around();
         let room = self.dock.number();
         if block(room).is_none() {
             return Err("too many frames so far".into());
         }
+        // Before the first word about the frame.
+        let (site, around) = (self.frames.get(&number).and_then(|f| f.site), self.around());
+        self.tell_site(site, &around);
         let frame = self.frames.get_mut(&number).ok_or("a frame that is gone")?;
         let site = self.sites.iter().find(|s| Some(s.number) == frame.site).ok_or("a process that is gone")?;
         let (Some(landed), Some(window), Some(me), Some(port)) = (frame.landed.take(), frame.size, frame.me, site.port.clone()) else {
@@ -639,7 +640,6 @@ impl Far {
         let document = site.documents.add(Some(room), judge).ok_or("too many documents")?;
         site.documents.embed(room, frame.around.clone());
         (frame.room, frame.document, frame.open) = (room, document, true);
-        frame.told = around.clone();
         let carried = frame.carried.take();
         let opened = Opened {
             document,
@@ -651,7 +651,7 @@ impl Far {
             referrer,
             me,
             depth: u8::try_from(frame.depth).unwrap_or(u8::MAX),
-            around,
+            around: Vec::new(),
             window,
             dark: frame.dark.unwrap_or(self.dark),
             images: self.images,

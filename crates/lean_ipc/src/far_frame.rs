@@ -43,6 +43,9 @@ pub const MAX_PIXELS: u32 = 16 << 20;
 pub const MAX_FRAMES: usize = 32;
 /// Most documents that a frame hears of.
 pub const MAX_SPOTS: usize = 256;
+/// What the browser tells a process with frames about all of them, by [`Word::Around`]:
+/// which documents there are. No frame has this number.
+pub const EVERY_FRAME: u32 = 0;
 const MAX_NAME: usize = 1024;
 const MAX_ORIGIN: usize = 4096;
 
@@ -128,7 +131,8 @@ pub struct Opened {
     pub me: u32,
     /// How many documents are around it.
     pub depth: u8,
-    /// All documents of the page.
+    /// All documents of the page. The browser sends none here: they are those that it has
+    /// told of [`EVERY_FRAME`] last.
     pub around: Vec<Near>,
     /// The size of the frame.
     pub window: Window,

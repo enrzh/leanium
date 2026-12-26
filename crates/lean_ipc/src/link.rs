@@ -112,6 +112,8 @@ impl From<io::Error> for LinkError {
 struct Packet {
     bytes: Vec<u8>,
     handles: Vec<OwnedFd>,
+    /// What it is about, if only the last such one matters.
+    latest: Option<u64>,
 }
 
 impl Packet {
@@ -225,24 +227,41 @@ impl Port {
 
     /// The same with open files, as many as the rule of the message says.
     pub fn send_with<M: Message>(&self, about: u64, message: &M, handles: Vec<OwnedFd>) -> Result<(), SendError> {
+        self.put(about, message, handles, None)
+    }
+
+    /// The same for something of which only the last word matters, all of it in each
+    /// message: if one about the same that was sent like this still waits, this one
+    /// takes its place. So they do not pile up however often they change. It has to be
+    /// one kind of message, and an urgent one.
+    pub fn send_latest<M: Message>(&self, about: u64, message: &M) -> Result<(), SendError> {
+        self.put(about, message, Vec::new(), Some(about))
+    }
+
+    fn put<M: Message>(&self, about: u64, message: &M, handles: Vec<OwnedFd>, latest: Option<u64>) -> Result<(), SendError> {
         let (bytes, lane) = encode(about, message, handles.len()).map_err(SendError::Fault)?;
         let shared = &self.0 .0;
-        let packet = Packet { bytes, handles };
+        let packet = Packet { bytes, handles, latest };
         let cost = packet.cost();
         let mut q = shared.lock();
         if q.over {
             return Err(SendError::Closed);
         }
+        let before = latest.and_then(|_| q.urgent.iter().position(|p| p.latest == latest));
+        let old = before.and_then(|at| q.urgent.get(at)).map_or(0, Packet::cost);
         match lane {
-            Lane::Urgent if q.waiting.0 + cost > ROOM.0 => {
+            Lane::Urgent if q.waiting.0 - old + cost > ROOM.0 => {
                 drop(q);
                 shared.close();
                 return Err(SendError::Full);
             }
             Lane::Bulk if q.waiting.1 + cost > ROOM.1 => return Err(SendError::Full),
             Lane::Urgent => {
-                q.waiting.0 += cost;
-                q.urgent.push_back(packet);
+                q.waiting.0 = q.waiting.0 - old + cost;
+                match before.and_then(|at| q.urgent.get_mut(at)) {
+                    Some(place) => *place = packet,
+                    None => q.urgent.push_back(packet),
+                }
             }
             Lane::Bulk => {
                 q.waiting.1 += cost;
