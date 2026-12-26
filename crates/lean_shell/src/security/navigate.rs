@@ -14,6 +14,7 @@ use crate::session::FormBody;
 use super::ahead::Ahead;
 use super::csp::Policy;
 use super::frame::Embedding;
+use super::made::{origin_at, MadePage};
 use super::origin::{Origin, ReferrerPolicy};
 
 /// A document that is silent for longer than this has ended.
@@ -44,6 +45,9 @@ pub struct Initiator {
     /// In the process of a page: the number by which the browser knows that
     /// document.
     pub document: Option<u32>,
+    /// What it has made itself, if that is where it leads to: a `blob:` address
+    /// stands for something only as long as somebody has it.
+    pub made: Option<MadePage>,
 }
 
 /// The sandbox of a tab that a sandboxed document has opened without
@@ -91,7 +95,7 @@ impl Initiator {
     /// still on no more private a network than the page in `space` that led
     /// there.
     pub fn again(url: Url, space: AddressSpace) -> Initiator {
-        Initiator { url, origin: Origin::opaque(), referrer_policy: ReferrerPolicy::NoReferrer, space, form: None, sandbox: Confinement::default(), may_save: true, rewritten: false, document: None }
+        Initiator { url, origin: Origin::opaque(), referrer_policy: ReferrerPolicy::NoReferrer, space, form: None, sandbox: Confinement::default(), may_save: true, rewritten: false, document: None, made: None }
     }
 }
 
@@ -135,9 +139,9 @@ pub(crate) fn fetch_document(
     sink: &mut dyn FnMut(Piece) -> bool,
 ) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
-    let from = initiator.map(|i| (Origin::of(&i.url), i));
+    let from = initiator.map(|i| (origin_at(&i.url), i));
     let web = |u: &Url| matches!(u.scheme(), "http" | "https");
-    if frame.is_none() && initiator.is_some_and(|i| web(&i.url) || i.url.scheme() == "data") && !web(url) && url.as_str() != "about:blank" && !(saves && url.scheme() == "data") {
+    if frame.is_none() && initiator.is_some_and(|i| web(&i.url) || matches!(i.url.scheme(), "data" | "blob")) && !web(url) && url.as_str() != "about:blank" && !(saves && url.scheme() == "data") {
         return Err(format!("a web page may not open {}: URLs", url.scheme()));
     }
     // Where others lead the frame is not for the page around it to know.

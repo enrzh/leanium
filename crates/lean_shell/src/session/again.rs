@@ -148,6 +148,8 @@ impl PageSession<'_> {
         }
         let url = match href.filter(|h| !h.is_empty()) {
             Some(href) => resolve_link(&self.page_url, &self.base, &href)?,
+            // One that script has made is the same again.
+            None if self.url.scheme() == "blob" => return None,
             None if matches!(self.page_url.scheme(), "http" | "https" | "file") => self.url.clone(),
             None => return None,
         };

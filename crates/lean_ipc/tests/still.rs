@@ -23,6 +23,7 @@ fn messages_arrive_as_sent() {
     let window = Window { width: 800.0, height: 600.0, scale: 2.0 };
     there_and_back(Down::Open(Open {
         url: "http://127.0.0.1/".into(),
+        made: Some("blob:http://127.0.0.1/1".into()),
         kind: 0,
         charset: Some("utf-8".into()),
         headers: vec![("content-security-policy".into(), "default-src 'none'".into())],
@@ -104,6 +105,14 @@ fn favors_and_deeds_arrive_as_sent() {
     there_and_back(Down::Deed(Deed::Print));
     there_and_back(Up::Favor(Favor::Save { url: "data:,a".into(), name: "a".into(), by: 3 }));
     there_and_back(Up::Saved(Saved::Head { name: "a".into(), mime: "text/plain".into(), length: 1, by: 3 }));
+    there_and_back(Up::Saved(Saved::Page {
+        url: "blob:http://127.0.0.1/1".into(),
+        mime: "text/html".into(),
+        length: 1,
+        by: 3,
+        new_tab: true,
+        replace: false,
+    }));
     there_and_back(Up::Saved(Saved::Piece(vec![1])));
     there_and_back(Up::Saved(Saved::Lost { name: "a".into(), by: 3, large: true }));
     assert!(hostile(&Up::Saved(Saved::Piece(Vec::new())), |_| {}).is_err());

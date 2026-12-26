@@ -847,11 +847,20 @@ impl PageSession<'_> {
             }
             return self.run_code(code, &clicked.target);
         }
+        if let Some(url) = clicked.blob().filter(|u| !new_tab && self.is_in_made(u) && self.goal(&clicked.target) == Goal::Here) {
+            return self.go_to_fragment(url.clone(), Some(link));
+        }
         if let (Some(url), Some(made)) = (clicked.blob(), made) {
-            // As with `location`: a frame shows what its own document has made. No other
-            // window can, and neither can the page itself.
-            if !new_tab && self.is_framed() && self.goal(&clicked.target) == Goal::Here && self.may_leave_for(url, link) {
-                self.lead_to_made(url.clone(), made, referrer);
+            // As with `location`: a tab or a frame shows what its own document has made, and
+            // so does a new tab. No other window does.
+            let goal = if new_tab { Goal::NewTab } else { self.goal(&clicked.target) };
+            if goal == Goal::NewTab {
+                self.go_to_made(url.clone(), Some(made), true, false, referrer);
+            } else if goal == Goal::Here && self.may_leave_for(url, link) {
+                match self.is_framed() {
+                    true => self.lead_to_made(url.clone(), made, referrer),
+                    false => self.go_to_made(url.clone(), Some(made), false, false, referrer),
+                }
             }
             return;
         }

@@ -29,7 +29,7 @@ use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 12;
+pub const BUILD: u64 = 13;
 /// Longest piece of a document.
 pub const MAX_DATA: usize = 64 << 10;
 /// Longest document.
@@ -115,8 +115,11 @@ impl Window {
 /// A document to show.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Open {
-    /// Its address after redirects.
+    /// Its address after redirects. Of a page that script has made, that of its maker,
+    /// whose origin it has.
     pub url: String,
+    /// The `blob:` address of such a page.
+    pub made: Option<String>,
     /// How it is parsed, as `lean_shell` numbers it.
     pub kind: u8,
     /// The encoding that the response named.
@@ -207,6 +210,7 @@ impl Message for Down {
         match self {
             Down::Open(o) => {
                 to.text(&o.url);
+                to.option(o.made.as_deref(), Writer::text);
                 to.u8(o.kind);
                 to.option(o.charset.as_deref(), Writer::text);
                 to.list(&o.headers, |to, (name, value)| {
@@ -241,7 +245,7 @@ impl Message for Down {
 
     fn rule(kind: u16) -> Option<Rule> {
         match kind {
-            OPEN => Some(Rule::urgent(MAX_URL + MAX_HEADERS * 2 * (MAX_HEADER + 4) + MAX_SANDBOXES * (MAX_TEXT + 4) + 256)),
+            OPEN => Some(Rule::urgent(2 * MAX_URL + MAX_HEADERS * 2 * (MAX_HEADER + 4) + MAX_SANDBOXES * (MAX_TEXT + 4) + 256)),
             DATA => Some(Rule::bulk(MAX_DATA + 4)),
             ROW => Some(Rule::urgent(4)),
             RESIZE => Some(Rule::urgent(12)),
@@ -269,6 +273,7 @@ impl Message for Down {
         match kind {
             OPEN => Ok(Down::Open(Open {
                 url: text(from, MAX_URL, "address")?,
+                made: from.option(|from| text(from, MAX_URL, "address"))?,
                 kind: from.u8()?,
                 charset: from.option(|from| text(from, MAX_TEXT, "charset"))?,
                 headers: from.list(MAX_HEADERS, "headers", |from| {

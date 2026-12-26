@@ -836,15 +836,17 @@ pub(super) fn show(
         return Ok(());
     }
     // The fragment is not sent to the server and may be missing after a redirect.
-    if let Some((_, fragment)) = to.url.split_once('#').filter(|_| !whole.url.contains('#')) {
-        whole.url = format!("{}#{fragment}", whole.url);
+    let address = whole.made.as_mut().unwrap_or(&mut whole.url);
+    if let Some((_, fragment)) = to.url.split_once('#').filter(|_| !address.contains('#')) {
+        *address = format!("{address}#{fragment}");
     }
-    let url = whole.url.clone();
+    let url = address.clone();
     let process = Process::start(shared.page_program.as_deref(), post.id as u32, mailbox, dialogs, Arc::new(Documents::new(judge)), Common::default())?;
     let far = far::Far::new(shared.page_program.as_deref(), post.id as u32, dialogs, &process, shared.dark.load(Ordering::Acquire), shared.session.load.load_images);
     let length = u32::try_from(whole.bytes.len()).map_err(told)?;
     process.send(0, Down::Open(Open {
         url: whole.url,
+        made: whole.made,
         kind: whole.kind,
         charset: whole.charset,
         headers: whole.headers,
@@ -923,7 +925,7 @@ pub(super) fn show(
         }
         if let Some(r) = remote.as_mut() {
             r.attend(post);
-            r.saved().into_iter().for_each(|save| post.send(PageEvent::Update(r.passed, Update::Save(save))));
+            r.saved().into_iter().for_each(|update| post.send(PageEvent::Update(r.passed, update)));
         }
         let waits = remote.as_ref().and_then(|r| r.far.waits());
         let (request, rows) = {

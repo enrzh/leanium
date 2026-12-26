@@ -525,7 +525,9 @@ impl PageSecurity {
 
     /// For a load that a link or script of this page starts.
     pub fn as_initiator(&self) -> Initiator {
-        Initiator { url: self.url.clone(), origin: self.origin.clone(), referrer_policy: self.referrer_policy, space: self.space, form: None, sandbox: self.tab.clone(), may_save: !self.is_sandboxed("allow-downloads"), rewritten: false, document: self.document }
+        // One that script has made is no address to name to others.
+        let url = self.made_url().unwrap_or(&self.url).clone();
+        Initiator { url, origin: self.origin.clone(), referrer_policy: self.referrer_policy, space: self.space, form: None, sandbox: self.tab.clone(), may_save: !self.is_sandboxed("allow-downloads"), rewritten: false, document: self.document, made: None }
     }
 
     /// For a load that a form of this page starts. The policies of the page

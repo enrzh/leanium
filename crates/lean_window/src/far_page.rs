@@ -334,7 +334,8 @@ fn said(update: Update) -> Vec<Up> {
             let pieces = bytes.chunks(MAX_SAVED).map(|piece| Saved::Piece(piece.to_vec()));
             std::iter::once(head).chain(pieces).map(Up::Saved).collect()
         }
-        Outgoing::Favor(_) | Outgoing::Nothing => Vec::new(),
+        // What a far frame has made does not get to a tab yet.
+        Outgoing::Favor(_) | Outgoing::Page(_) | Outgoing::Nothing => Vec::new(),
         Outgoing::Other(update) => hand::tell(update).map(|tell| Up::Far(Word::Tell(tell))).into_iter().collect(),
     }
 }

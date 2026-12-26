@@ -306,8 +306,8 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
     // Without a profile; behind the fence it reaches nothing but `data:` URLs.
     // What is on the web it asks the browser for.
     let client = Arc::new(Client::new(ClientConfig::default()));
-    let fragment = open.url.split_once('#').map(|(_, f)| f.to_owned());
-    let whole = Whole { url: open.url, kind: open.kind, charset: open.charset, headers: open.headers, sandbox: open.sandbox, bytes };
+    let fragment = open.made.as_ref().unwrap_or(&open.url).split_once('#').map(|(_, f)| f.to_owned());
+    let whole = Whole { url: open.url, made: open.made, kind: open.kind, charset: open.charset, headers: open.headers, sandbox: open.sandbox, bytes };
     let mut arrived = Arrived::from_whole(&client, whole, options)?;
     connect(&arrived.judge(), port, requests);
     far::write_acts(hand::act);
@@ -535,6 +535,11 @@ impl Page<'_, '_> {
                 Outgoing::Other(Update::Kept(turn, stays)) => send(self.port, 0, Up::Far(Word::Kept(turn, stays)))?,
                 Outgoing::Other(Update::WheelBack { turn, .. }) => send(self.port, 0, Up::Far(Word::Unused(turn)))?,
                 Outgoing::Lost { name, by, large } => send(self.port, self.command, Up::Saved(Saved::Lost { name, by, large }))?,
+                Outgoing::Page(page) => {
+                    for part in page.told() {
+                        send(self.port, self.command, Up::Saved(part))?;
+                    }
+                }
                 Outgoing::File(File { name, mime, bytes, by }) => {
                     let length = bytes.len() as u64;
                     send(self.port, self.command, Up::Saved(Saved::Head { name, mime, length, by }))?;

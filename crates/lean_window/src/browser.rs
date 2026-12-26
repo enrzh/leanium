@@ -375,12 +375,15 @@ impl Tab {
             (None, None) => (entry.map_or((0.0, 0.0), |e| e.scroll), entry.and_then(|e| e.initiator.as_ref()), false),
         };
         let space = led.map(|i| SPACES.iter().position(|s| *s == i.space && !i.sandbox.is_some()));
-        let url = if space == Some(None) { String::new() } else { self.url().to_owned() };
+        // What script has made is gone by then, and its address is nobody's business.
+        let made = self.url().starts_with("blob:");
+        let url = if made || space == Some(None) { String::new() } else { self.url().to_owned() };
+        let title = if made { String::new() } else { self.title() };
         let led = space.flatten().map(|s| s as u8);
         // Nobody sends a form twice without having been asked, or gets
         // something else in its place without a word.
         let wake = if posted { Wake::Asked } else { self.wake };
-        SavedTab { url, title: self.title(), scroll, pages: self.pages(), wake, led }
+        SavedTab { url, title, scroll, pages: self.pages(), wake, led }
     }
 
     /// A tab that has not loaded its page yet.
@@ -656,6 +659,10 @@ pub struct TabMemory {
 /// led to the address, if one did.
 /// `led` is who led there; a sandbox for the tab stays.
 fn again(url: String, space: Option<AddressSpace>, led: Option<&Initiator>, cache_mode: CacheMode) -> Navigation {
+    // What script has made is only there as long as somebody has it.
+    if let Some(by) = led.filter(|i| i.made.as_ref().is_some_and(|m| m.is_at(&url))) {
+        return Navigation { url, initiator: Some(by.clone()), cache_mode, ..Navigation::default() };
+    }
     let sandbox = led.map(|i| i.sandbox.clone()).unwrap_or_default();
     let target = parse_input_url(&url).ok().filter(|u| matches!(u.scheme(), "http" | "https") || sandbox.is_some());
     let initiator = target.zip(space).map(|(u, s)| Initiator { sandbox, ..Initiator::again(u, s) });
@@ -3363,7 +3370,13 @@ impl Browser {
             }
             Key::Enter => {
                 if !self.command(now) {
-                    if let Some(url) = interpret(self.meant(), &self.options.search_url) {
+                    if self.meant().starts_with("blob:") {
+                        // It is the page that is there, or nothing.
+                        if self.tab().is_some_and(|t| t.url() == self.meant()) {
+                            self.focused = false;
+                            self.reload(false, now);
+                        }
+                    } else if let Some(url) = interpret(self.meant(), &self.options.search_url) {
                         self.navigate(&url, now);
                     }
                 }

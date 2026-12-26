@@ -42,6 +42,7 @@ mod input;
 pub(crate) use input::content_box;
 mod keys;
 mod layers;
+mod made;
 mod moves;
 mod order;
 mod play;
@@ -605,9 +606,14 @@ impl Arrived {
         frame: Option<&Embedding>,
         cancel: lean_net::CancelHandle,
     ) -> Result<Reply, PageError> {
-        let url = parse_input_url(&to.url).map_err(PageError::InvalidUrl)?;
         options.load.initiator.clone_from(&to.initiator);
         options.refreshes = to.refreshes;
+        // The page need not hold on to what it was made of.
+        let made = options.load.initiator.as_mut().and_then(|by| by.made.take());
+        if frame.is_none() && made::is_made(&to.url) {
+            return Self::from_made(client, to, made, options);
+        }
+        let url = parse_input_url(&to.url).map_err(PageError::InvalidUrl)?;
         if to.cache_mode != CacheMode::Default {
             options.load.cache_mode = to.cache_mode;
         }
@@ -746,7 +752,7 @@ impl Arrived {
 
     /// The URL after redirects.
     pub fn url(&self) -> &str {
-        self.url.as_str()
+        self.security.made_url().unwrap_or(&self.url).as_str()
     }
 
     /// HTTP status (200 for files and data URLs).
@@ -1304,7 +1310,7 @@ impl<'a> PageSession<'a> {
             opened: false,
         }));
 
-        let mut current = Url::clone(&page_url);
+        let mut current = security.made_url().unwrap_or(&page_url).clone();
         if let Some(f) = fragment {
             current.set_fragment(Some(f));
         }
@@ -2500,6 +2506,8 @@ impl<'a> PageSession<'a> {
                         return self.go_to_fragment(url, None);
                     }
                     self.navigate(url, None, false, arg(1) == "1", None, false);
+                } else if let Some(url) = made::made_url(&arg(0)) {
+                    self.go_to_made(url, m.made, false, arg(1) == "1", None);
                 }
             }
             "open" => {
@@ -2511,6 +2519,8 @@ impl<'a> PageSession<'a> {
                 }
                 if let Some(url) = resolve_link(&self.page_url, &self.base, &arg(0)) {
                     self.navigate(url, None, true, false, None, false);
+                } else if let Some(url) = made::made_url(&arg(0)) {
+                    self.go_to_made(url, m.made, true, false, None);
                 }
             }
             "test input" => {
@@ -2533,7 +2543,7 @@ impl<'a> PageSession<'a> {
                 if text.len() > MOST_URL {
                     return self.security.warn("the address of a script is too long for the history: the one before stays".into());
                 }
-                let Some(url) = Url::parse(&text).ok().filter(|u| may_become(&self.page_url, u)) else { return };
+                let Some(url) = Url::parse(&text).ok().filter(|u| may_become(self.security.made_url().unwrap_or(&self.page_url), u)) else { return };
                 let push = m.kind == "push";
                 let entry = if push { self.last_entry + 1 } else { self.entry };
                 self.states.put(self.entry, entry, m.state);

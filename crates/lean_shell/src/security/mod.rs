@@ -10,6 +10,7 @@
 //! * `script`: answers for the script engine, and what script says about its
 //!   requests.
 //! * `navigate`: fetching the document.
+//! * `made`: documents that script has made and leads a tab to (`blob:`).
 //! * `frame`: documents in frames: who may embed whom, `sandbox`, third parties.
 //! * `fullscreen`: which documents may fill the screen (Permissions Policy).
 //! * `socket`: WebSockets.
@@ -64,6 +65,7 @@ mod frame;
 mod fullscreen;
 mod integrity;
 mod judge;
+mod made;
 mod meta;
 mod navigate;
 mod origin;
@@ -89,6 +91,7 @@ pub use fetch::{
 pub use integrity::integrity_matches;
 pub use documents::{Away, Documents, Embedder, Landed};
 pub use judge::Judge;
+pub use made::MadePage;
 pub use navigate::{Confinement, FormRules, Initiator};
 pub(crate) use csp::declared_type;
 pub(crate) use ahead::Ahead;

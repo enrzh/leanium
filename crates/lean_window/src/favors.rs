@@ -8,8 +8,8 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use lean_ipc::act::MAX_PASTE;
-use lean_ipc::favor::{Ask, Deed, Favor, List, Marks, PlayerMark, Post, Question, ScrollMark, MAX_NAME, MAX_READ};
+use lean_ipc::act::{MAX_PASTE, MAX_URL};
+use lean_ipc::favor::{Ask, Deed, Favor, List, Marks, PlayerMark, Post, Question, Saved, ScrollMark, MAX_NAME, MAX_READ, MAX_SAVED};
 use lean_ipc::frame_want::UNKNOWN;
 use lean_paint::{Rect, Scrollbar};
 use lean_shell::bars::Bar;
@@ -29,6 +29,8 @@ pub enum Outgoing {
     Favor(Favor),
     /// A file to be saved.
     File(File),
+    /// A page that a script has made, to which the tab or a new one is led.
+    Page(Page),
     /// One that cannot be sent, of which the user is told.
     Lost {
         /// What the page would call it.
@@ -54,6 +56,37 @@ pub struct File {
     pub bytes: Vec<u8>,
     /// The number of the document of the script.
     pub by: u32,
+}
+
+/// A page that a script has made.
+pub struct Page {
+    /// Its `blob:` address.
+    pub url: String,
+    /// Its content type.
+    pub mime: String,
+    /// All of it.
+    pub bytes: Vec<u8>,
+    /// The number of the document of the script.
+    pub by: u32,
+    /// It opens in a new tab.
+    pub new_tab: bool,
+    /// It takes the place of the page in the history.
+    pub replace: bool,
+}
+
+impl Page {
+    /// How the browser hears of it: the head, and the bytes after that.
+    pub fn told(self) -> impl Iterator<Item = Saved> {
+        let Page { url, mime, bytes, by, new_tab, replace } = self;
+        let head = Saved::Page { url, mime, length: bytes.len() as u64, by, new_tab, replace };
+        let mut from = 0;
+        let pieces = std::iter::from_fn(move || {
+            let piece = bytes.get(from..bytes.len().min(from + MAX_SAVED)).filter(|p| !p.is_empty())?.to_vec();
+            from += piece.len();
+            Some(Saved::Piece(piece))
+        });
+        std::iter::once(head).chain(pieces)
+    }
 }
 
 fn area(r: &Rect) -> [f32; 4] {
@@ -102,6 +135,15 @@ pub fn outgoing(update: Update) -> Outgoing {
                 let post = Post { url: to.url, kind: body.kind, body: body.bytes, files, new_tab, replace, by };
                 post.fits().then_some(Favor::Post(post))
             })
+        }
+        Update::Navigate { to, new_tab, replace } if to.initiator.as_ref().is_some_and(|by| by.made.is_some()) => {
+            let by = led_by(&to);
+            let made = to.initiator.and_then(|by| by.made);
+            let page = made.and_then(|made| Some((made.mime().to_owned(), made.bytes()?)));
+            return match page.filter(|p| p.1.len() <= MAX_FILE && to.url.len() <= MAX_URL) {
+                Some((mime, bytes)) => Outgoing::Page(Page { url: to.url, mime, bytes, by, new_tab, replace }),
+                None => Outgoing::Nothing,
+            };
         }
         other => return Outgoing::Other(other),
     };

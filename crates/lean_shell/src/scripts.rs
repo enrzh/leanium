@@ -590,7 +590,9 @@ impl Driver {
             let frame = js.page(|rt| js.windows().borrow_mut().settle(rt, seat.me, init));
             frame.map(|f| js.of(f)).map_err(|why| Box::new((why, Document::new())))
         } else if seat.me == TOP {
-            let made = JsRuntime::new_or_return(config, host, document, page_url.as_str());
+            // One that script has made has a URL of its own, which names its origin.
+            let url = security.made_url().unwrap_or(&page_url);
+            let made = JsRuntime::new_or_return(config, host, document, url.as_str());
             made.map(|js| Js::new(js, windows())).map_err(|failed| Box::new((failed.0.to_string(), failed.1)))
         } else {
             let opaque = security.origin().is_opaque();

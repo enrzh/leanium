@@ -11,7 +11,7 @@ use lean_dom::{atoms, Document, NodeId};
 use lean_js::{
     AnimationClock, AnimationComposite, AnimationInfo, AnimationKeyframe, AnimationNumber, AnimationRequest, AnimationTiming, CssValue,
 };
-use lean_js::{ChosenFile, Databases, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsValue, NavigationKind, NavigationRequest};
+use lean_js::{BlobData, ChosenFile, Databases, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsValue, NavigationKind, NavigationRequest};
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchOptions, FetchRequest, JsError,
     JsHost, LogLevel, MediaId, MediaRequest, MediaSupport, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, SourceAnswer, SourceOrder, TopLayerKind, TrustedTypes, UserState, Waker, WorkerRequest, WriteOutcome,
@@ -114,6 +114,8 @@ pub(crate) struct Message {
     pub state: Vec<u8>,
     /// The link that script has clicked.
     pub clicked: Option<Box<Clicked>>,
+    /// What is under the `blob:` URL that script leads to, as it was then.
+    pub made: Option<BlobData>,
 }
 
 pub(crate) struct View {
@@ -493,15 +495,27 @@ impl View {
 
     fn note(&mut self, kind: &str, args: Vec<String>, nodes: Vec<NodeId>) {
         if self.messages.len() < 1000 {
-            self.messages.push(Message { kind: kind.to_owned(), args, nodes, state: Vec::new(), clicked: None });
+            self.messages.push(Message { kind: kind.to_owned(), args, nodes, state: Vec::new(), clicked: None, made: None });
         }
     }
 
     /// Whether so many bytes more may wait for clicks to be followed.
     fn has_room_for(&self, more: usize) -> bool {
-        let all = self.messages.iter().filter_map(|m| m.clicked.as_deref());
-        let waits = all.fold(0, |sum: usize, c| sum.saturating_add(c.weight()));
+        let weight = |m: &Message| m.clicked.as_deref().map_or(0, Clicked::weight).saturating_add(m.made.as_ref().map_or(0, |b| b.bytes.len()));
+        let waits = self.messages.iter().fold(0, |sum: usize, m| sum.saturating_add(weight(m)));
         waits.saturating_add(more) <= MAX_WAITING
+    }
+
+    /// Script leads somewhere, perhaps to what it has made. That is not there if too much
+    /// waits already, but for a single one.
+    fn note_way(&mut self, kind: &str, args: Vec<String>, blob: Option<&BlobData>) {
+        let first = !self.messages.iter().any(|m| m.made.is_some());
+        let made = blob.filter(|b| first || self.has_room_for(b.bytes.len())).cloned();
+        let before = self.messages.len();
+        self.note(kind, args, Vec::new());
+        if let Some(new) = self.messages.get_mut(before) {
+            new.made = made;
+        }
     }
 
     /// The engine holds the blob that the last click on `node` leads to, if there is room.
@@ -572,7 +586,7 @@ impl LiveHost {
         let v = self.view.borrow();
         let page = &self.services.borrow().page.security;
         let told = v.messages.iter().rev().filter(|m| matches!(&*m.kind, "push" | "replace"));
-        let told = told.filter_map(|m| Url::parse(m.args.first()?).ok()).find(|u| super::may_become(page.url(), u));
+        let told = told.filter_map(|m| Url::parse(m.args.first()?).ok()).find(|u| super::may_become(page.made_url().unwrap_or(page.url()), u));
         told.or_else(|| v.url.clone()).unwrap_or_else(|| page.url().clone()).into()
     }
 
@@ -984,6 +998,7 @@ impl JsHost for LiveHost {
             nodes: element.into_iter().collect(),
             state: Vec::new(),
             clicked: None,
+            made: None,
         });
     }
 
@@ -1151,7 +1166,7 @@ impl JsHost for LiveHost {
                 return true;
             }
         }
-        self.view.borrow_mut().note(kind, vec![request.url.to_owned(), replace.to_owned()], Vec::new());
+        self.view.borrow_mut().note_way(kind, vec![request.url.to_owned(), replace.to_owned()], request.blob);
         true
     }
 
@@ -1197,6 +1212,11 @@ impl JsHost for LiveHost {
         if !url.is_empty() {
             self.view.borrow_mut().note("open", vec![url.to_owned()], Vec::new());
         }
+        true
+    }
+
+    fn open_made(&mut self, url: &str, _: &str, _: &str, blob: &BlobData) -> bool {
+        self.view.borrow_mut().note_way("open", vec![url.to_owned()], Some(blob));
         true
     }
 
