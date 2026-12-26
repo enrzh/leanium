@@ -252,6 +252,36 @@ fn the_caret_follows_the_pointer() {
     });
 }
 
+/// Spaces are characters, too, and two letters can share a glyph.
+#[test]
+fn what_is_typed_goes_where_the_caret_is_seen() {
+    let style = "font:20px Helvetica;padding:0;border:0;position:absolute;left:0;width:200px";
+    let page = format!(
+        "<style>#m{{font:20px Helvetica;position:absolute;top:300px;white-space:pre}}</style><input id=i style='{style};top:0;height:24px'>\
+        <textarea id=t style='{style};top:50px;height:120px'></textarea><span id=m></span><script>\
+        const wide = (text) => {{ m.textContent = text; return m.getBoundingClientRect().width }}</script>"
+    );
+    with(&page, |p| {
+        let mut wide = |p: &mut Page, text: &str| p.eval(&format!("wide({text:?})")).parse::<f32>().unwrap();
+        for (id, top, value, before, line) in [
+            ("i", 0.0, "a b c finest", "a b c fine", 0.0),
+            ("i", 0.0, "a b  c ", "a b  ", 0.0),
+            // One that is wrapped, an empty one, and one after it.
+            ("t", 50.0, "one two three four five six\n\nx y z", "si", 1.0),
+            ("t", 50.0, "one two three four five six\n\nx y z", "x y ", 3.0),
+        ] {
+            p.eval(&format!("{id}.value = {value:?}"));
+            let x = wide(p, before);
+            let high = 24.0;
+            p.click(x + 1.0, top + line * high + 8.0);
+            let caret = p.s.overlay().caret.unwrap();
+            assert!((caret.x - x).abs() < 1.5, "{before}: {caret:?}, want {x}");
+            p.type_text("|");
+            assert_eq!(p.eval(&format!("{id}.value")), value.replacen(before, &format!("{before}|"), 1));
+        }
+    });
+}
+
 #[test]
 fn the_caret_has_a_colour_of_its_own() {
     let html = "<style>input{color:rgb(1,2,3)}</style><input id=a><input id=b style='caret-color:rgba(255,0,0,.5)'>

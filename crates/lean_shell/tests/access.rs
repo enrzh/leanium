@@ -300,6 +300,22 @@ fn of_a_long_text_only_what_is_around_the_caret_is_told() {
     });
 }
 
+/// Below the word itself, also after spaces.
+#[test]
+fn a_word_is_where_it_is_seen() {
+    let page = "<style>*{font:20px Helvetica;margin:0;border:0;padding:0}</style><textarea id=t style='display:block;width:400px;height:100px'></textarea><span id=m style='white-space:pre'></span>";
+    with(page, |p| {
+        p.send(Command::Spell(true));
+        p.click((10.0, 10.0));
+        p.typed("a b c wrod");
+        let words = p.words();
+        let area = words.words.last().unwrap().areas[0];
+        let wide = |p: &mut Page, text: &str| p.eval(&format!("m.textContent = '{text}'; m.getBoundingClientRect().width")).parse::<f32>().unwrap();
+        let (from, long) = (wide(p, "a b c "), wide(p, "wrod"));
+        assert!((area[0] - from).abs() < 1.0 && (area[2] - long).abs() < 1.0, "{area:?}, want {from} {long}");
+    });
+}
+
 #[test]
 fn another_word_goes_where_the_caret_is() {
     with("<input id=i value='a wrod b' style='display:block;width:300px;height:30px'>", |p| {

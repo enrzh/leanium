@@ -1891,12 +1891,10 @@ impl PageSession<'_> {
         out
     }
 
-    /// Where each character of the edited field begins, taken from the glyphs
-    /// that layout paints there, and the area of the text.
-    /// SEAM: `lean_layout` knows this better.
+    /// Where each character of the edited field begins, and the area of the text.
     fn stops(&self) -> Option<(Vec<Stop>, Rect)> {
         let e = self.input.edit.as_ref()?;
-        let (rect, fixed) = self.rect_of(e.node)?;
+        let (rect, _) = self.rect_of(e.node)?;
         let v = self.view.borrow();
         let st = v.styles.as_ref()?.get(e.node)?.clone();
         let content = content_box(rect, &st);
@@ -1914,54 +1912,39 @@ impl PageSession<'_> {
         if text.is_empty() {
             return Some((vec![line(start, middle)], content));
         }
-        // The lines as painted: baseline, and the left end of every glyph.
-        let (at, size_now) = (if fixed { (0.0, 0.0) } else { v.scroll }, v.viewport());
-        // As the window shows it: what is around it may stick.
-        let view = lean_layout::View { viewport: Rect::new(at.0, at.1, size_now.width, size_now.height), clip: rect, fixed };
-        let list = v.layout.as_ref()?.display_view(v.fonts.as_ref()?, &view);
-        let mut rows: Vec<(f32, Vec<f32>, f32)> = Vec::new();
-        // The list may have more than the area it was made for, and outlines of
-        // letters as well as the letters.
-        let within = |r: &&lean_paint::TextRun| {
-            r.stroke == 0.0 && r.origin.x >= 0.0 && r.origin.x < rect.width && r.origin.y >= 0.0 && r.origin.y < rect.height + size
-        };
-        for run in list.text_runs().iter().filter(within) {
-            let (x, y) = (rect.x + run.origin.x, rect.y + run.origin.y);
-            let glyphs = list.glyphs(run).iter().map(|g| x + g.x);
-            match rows.last_mut().filter(|r| (r.0 - y).abs() < 1.0) {
-                Some(row) => {
-                    row.1.extend(glyphs);
-                    row.2 = x + run.width;
-                }
-                None => rows.push((y, glyphs.collect(), x + run.width)),
-            }
-        }
-        if let [first, second, ..] = &rows[..] {
-            pitch = (second.0 - first.0).abs().max(1.0);
-        }
         let mut stops = Vec::with_capacity(text.len() + 1);
-        let mut rows = rows.into_iter().peekable();
         let mut last = line(start, middle);
-        for (i, hard) in text.split('\n').enumerate() {
-            if i > 0 {
+        let (shown, rows) = v.layout.as_ref()?.field_lines(v.fonts.as_ref()?, e.node).unwrap_or_default();
+        if let [first, second, ..] = &rows[..] {
+            pitch = match (second.baseline - first.baseline).abs() {
+                same if same < 1.0 => pitch,
+                other => other,
+            };
+        }
+        let mut rows = rows.iter().filter(|r| !r.edges.is_empty()).peekable();
+        let mut row: Option<&lean_layout::FieldLine> = None;
+        // Where the characters of the value are in what is shown, which has as many: dots
+        // stand for those of a password.
+        let mut places = shown.char_indices().map(|c| c.0);
+        for c in text.chars() {
+            let at = places.next().unwrap_or(shown.len());
+            while let Some(next) = rows.next_if(|r| r.edges[0].0 <= at) {
+                row = Some(next);
+            }
+            let within = row.filter(|r| r.edges.last().is_some_and(|end| at < end.0));
+            if let Some(r) = within {
+                let x_at = |i: usize| rect.x + r.edges[i.min(r.edges.len() - 1)].1;
+                let i = r.edges.partition_point(|e| e.0 < at);
+                let middle = rect.y + r.baseline - 0.35 * size;
+                stops.push(line(x_at(i), middle));
+                last = line(x_at(i + 1), middle);
+            } else {
+                // White space at the end of a line that is wrapped, or the end of a line.
                 stops.push(last);
+            }
+            if c == '\n' {
                 last = Stop { x: start, top: last.top + pitch, ..last };
             }
-            let mut left = hard.chars().count();
-            while left > 0 {
-                let Some((base, glyphs, end)) = rows.next() else { break };
-                let middle = base - 0.35 * size;
-                // Fewer glyphs than characters: white space at the end of a
-                // wrapped line, or ligatures.
-                let n = glyphs.len().min(left);
-                stops.extend(glyphs[..n].iter().map(|&x| line(x, middle)));
-                left -= n;
-                last = line(end, middle);
-                if e.kind != TextKind::Area && rows.peek().is_none() {
-                    break;
-                }
-            }
-            stops.extend(std::iter::repeat_n(last, left));
         }
         stops.push(last);
         Some((stops, content))

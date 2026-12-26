@@ -110,6 +110,15 @@ impl Probe {
     }
 }
 
+/// A piece of a line in a form control.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FieldLine {
+    pub baseline: f32,
+    /// Where characters begin, in bytes of the text and in px, and the end of the last.
+    /// In the order of the text.
+    pub edges: Vec<(usize, f32)>,
+}
+
 /// An `<a>` or `<area>` with `href`.
 fn is_link(doc: &Document, n: NodeId) -> bool {
     matches!(doc.tag(n), Some(atoms::A | atoms::AREA)) && doc.attr(n, atoms::HREF).is_some()
@@ -693,6 +702,35 @@ impl LayoutResult {
                 at = t.b(at).next;
             }
         }
+    }
+
+    /// The text that a form control shows, and where the characters of its lines are, from
+    /// the top left corner of the control. `None` if it shows none, or if lines go down.
+    /// Of the lines below the control there is only the first: a text can be long.
+    pub fn field_lines(&self, fonts: &FontContext, node: NodeId) -> Option<(&str, Vec<FieldLine>)> {
+        let t = &self.tree;
+        let own = |b: &BoxRec| {
+            b.kind == Kind::Control && b.node as usize == node.index() && b.extra & crate::boxes::DEAD == 0
+        };
+        let control = t.boxes.iter().find(|b| own(b)).filter(|_| !t.turns)?;
+        let block = t.boxes.get(control.first as usize)?;
+        let text = t.boxes.get(block.first as usize).filter(|b| b.kind == Kind::Text)?;
+        let (start, stop) = self.text_range(block.first).filter(|_| text.next == NONE)?;
+        let ifc = t.ifcs.get(block.aux as usize)?;
+        let mut p = run(self, fonts, &View::of(Rect::new(0.0, 0.0, 0.0, 0.0)), None);
+        let mut out = Vec::new();
+        for l in t.lines.get(ifc.line_start as usize..ifc.line_end as usize)? {
+            for f in t.frags_of(l).iter().filter(|f| f.kind == FragKind::Text && f.id == block.first) {
+                let from = (f.a as usize).checked_sub(start)?;
+                let edges = p.ordered_edges(f).into_iter();
+                let edges = edges.map(|(at, x)| (from + at, block.x + f.x + x)).collect();
+                out.push(FieldLine { baseline: block.y + f.y, edges });
+            }
+            if block.y + l.y > control.h {
+                break;
+            }
+        }
+        Some((t.text.get(start..stop)?, out))
     }
 
     /// The text of a text box in `Tree::text`.
