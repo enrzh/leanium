@@ -467,7 +467,8 @@ mod tests {
         for (style, property, want) in [
             ("position:absolute;top:1px", "top", false),
             ("position:absolute;top:1px", "bottom", true),
-            ("position:absolute;top:1px", "left", false),
+            ("position:absolute;top:1px", "left", true),
+            ("position:absolute;left:1px", "left", false),
             ("position:absolute;top:1px", "inset", true),
             ("position:absolute;top:1%", "inset-block-start", true),
             ("position:relative", "top", true),

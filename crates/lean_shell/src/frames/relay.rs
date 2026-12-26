@@ -532,12 +532,12 @@ impl JsHost for Relay {
         self.0.borrow_mut().open_made(url, name, features, blob)
     }
 
-    fn field_edited(&mut self, field: NodeId, edit: FieldEdit) -> bool {
-        self.0.borrow_mut().field_edited(field, edit)
-    }
-
     fn submit_form(&mut self, view: &DomView, form: NodeId, submitter: Option<NodeId>) -> bool {
         self.0.borrow_mut().submit_form(view, form, submitter)
+    }
+
+    fn field_edited(&mut self, field: NodeId, edit: FieldEdit) -> bool {
+        self.0.borrow_mut().field_edited(field, edit)
     }
 
     fn now(&mut self) -> f64 {

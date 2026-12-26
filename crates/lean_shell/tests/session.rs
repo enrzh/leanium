@@ -2273,7 +2273,7 @@ fn computed_styles_of_pseudo_elements() {
 #[test]
 fn insets_of_a_box_that_has_none() {
     let page = "<style>body{margin:0}#o{position:relative;margin:7px;border:3px solid;padding:10px;width:200px;height:100px;overflow:auto}\
-        #a{position:absolute;margin:2px;width:20px;height:30px}</style><div id=o><p style='margin:0;height:300px'></p><i id=a></i></div>";
+        #a{position:absolute;margin:2px;width:20px;height:30px}</style><div id=o><p style='margin:0;height:300px'></p><i id=a></i></div><script>1</script>";
     with(page, |p| {
         p.eval("const c=()=>['top','right','bottom','left'].map((n)=>getComputedStyle(a)[n]).join()");
         let before = p.eval("c()");

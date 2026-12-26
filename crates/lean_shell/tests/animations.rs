@@ -152,7 +152,7 @@ fn animations_go_along_with_the_page() {
         #bar{position:fixed;top:0;height:10px;background:red;animation:grow linear;animation-timeline:scroll()}
         #box{margin-top:700px;width:50px;background:blue;height:100px}
         #box div{animation:in linear both;animation-timeline:view();animation-range:entry;position:absolute}
-        #end{height:900px}</style><div id=bar></div><div id=box><div id=in></div></div><div id=end></div>";
+        #end{height:900px}</style><div id=bar></div><div id=box><div id=in></div></div><div id=end></div><script>1</script>";
     with(html, |p| {
         // 1700 px in a window of 300.
         p.rests();
@@ -181,7 +181,7 @@ fn animations_go_along_with_a_box_and_with_what_passes_it() {
         #s{width:100px;height:100px;overflow:auto;scroll-timeline:--s;timeline-scope:--v} #p{height:200px}
         #v{height:50px;view-timeline:--v} #q{height:150px} #a,#b{animation-timeline:--s} #b{animation-range:50% 100%}
         #c{animation-timeline:--v;animation-range:contain} body{timeline-scope:--s}</style>
-        <div id=s><div class=m id=b></div><div class=m id=c></div><div id=p></div><div id=v></div><div id=q></div></div><div class=m id=a></div>";
+        <div id=s><div class=m id=b></div><div class=m id=c></div><div id=p></div><div id=v></div><div id=q></div></div><div class=m id=a></div><script>1</script>";
     with(html, |p| {
         // 410 px in 100. `v` begins at 210: all of it is seen from 160 to 210.
         p.eval("const all = () => [a, b, c].map((e) => Math.round(e.offsetWidth)).join()");

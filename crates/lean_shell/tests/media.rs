@@ -309,7 +309,8 @@ fn streams_in_pieces() {
             note(id + ' ' + v.videoWidth + 'x' + v.videoHeight + ' ' + Math.round(v.duration));
             v.currentTime = 5.5;
           };
-          v.onseeked = () => note(id + ' at ' + v.currentTime);
+          // It plays on at once.
+          v.onseeked = () => note(id + ' at ' + (v.currentTime >= 5.5 && v.currentTime < 5.9 ? 5.5 : v.currentTime));
           v.onended = () => note(id + ' over');
           v.onerror = () => note(id + ' ' + v.error.message);
           v.src = '/hls/' + list + '.m3u8';

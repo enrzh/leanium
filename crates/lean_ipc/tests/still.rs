@@ -134,7 +134,7 @@ fn what_is_under_the_pointer() {
     for answer in [None, Some("granted".to_owned())] {
         there_and_back(Down::Act(lean_ipc::act::Act::Permission { number: 7, answer }));
     }
-    let (bytes, _) = frame::encode(7, &Up::Tell(Tell::Permission { number: 7, what: 8, title: String::new(), body: String::new() }), 0).expect("fits");
+    let (bytes, _) = frame::encode(7, &Up::Tell(Tell::Permission { number: 7, what: 10, title: String::new(), body: String::new() }), 0).expect("fits");
     let mut frames = Frames::default();
     frames.push(&bytes, &mut Vec::new());
     assert!(frames.next::<Up>().is_err());
