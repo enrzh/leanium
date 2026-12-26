@@ -181,7 +181,7 @@
         startMessages() {
           const all = waiting;
           waiting = null;
-          if (all !== undefined) listEach(all, (message) => native.task(() => fire(message)));
+          if (all !== null) listEach(all, (message) => native.task(() => fire(message)));
         }
       }
       const fire = ({ 0: worker, 1: message }) => work().fireMessage(container, message, { origin: ownOrigin, source: workerOf(...each(worker)) });

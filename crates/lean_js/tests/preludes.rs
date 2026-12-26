@@ -13,6 +13,9 @@ use std::path::Path;
 const ALLOWED: &[(&str, &str)] = &[
     // A `Set` of the prelude's own, which has its own methods.
     ("prelude_dom.js", "fontSet.forEach("),
+    // The same for a `Map`: these run each time a style is set.
+    ("prelude_dom.js", "map.forEach(({ 0: value, 1: priority }, name)"),
+    ("prelude_shorthands.js", "map.forEach((_, name)"),
     // A list that the page has, of nodes that it has.
     ("prelude_more.js", "this.find((e) => isRadio(e) && e."),
 ];
