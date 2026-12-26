@@ -60,6 +60,7 @@ struct Asked {
     /// The far frame that it is about, by its room; 0 for the page.
     about: u64,
     multiple: bool,
+    folder: bool,
 }
 
 /// A file that the page has made.
@@ -221,12 +222,14 @@ impl Desk {
         }
     }
 
-    /// Takes files that the user has chosen, and says what the page may know.
-    fn take(&mut self, paths: &[std::path::PathBuf], multiple: bool) -> Vec<Picked> {
+    /// Takes files that the user has chosen, and says what the page may know. Of a `folder` that he
+    /// was asked for the first path is that of the folder, and the others are in it.
+    fn take(&mut self, paths: &[std::path::PathBuf], multiple: bool, folder: bool) -> Vec<Picked> {
         let most = if multiple { MAX_FILES } else { 1 };
         let room = MAX_KEPT.saturating_sub(self.files.len());
         let mut told = Vec::new();
-        for file in PickedFile::all_of(paths.to_vec()).into_iter().take(most.min(room)) {
+        let files = if folder { PickedFile::all_of(paths.to_vec()) } else { paths.iter().take(most).cloned().map(PickedFile::new).collect() };
+        for file in files.into_iter().take(most.min(room)) {
             let number = next_id();
             told.push(picked(number, &file));
             self.files.insert(number, file);
@@ -243,14 +246,14 @@ impl Desk {
         }
         match self.files.iter().find(|(_, f)| **f == file) {
             Some((&number, _)) => vec![picked(number, &file)],
-            None => self.take(paths, false),
+            None => self.take(paths, false, false),
         }
     }
 
     /// The same for files that he has dropped on it, which it can read from now on.
     pub(super) fn drop_files(&mut self, files: &[PickedFile]) -> Vec<PickedFile> {
         let paths: Vec<_> = files.iter().take(MAX_DROPPED).map(|f| f.path().to_owned()).collect();
-        let told = self.take(&paths, true).into_iter();
+        let told = self.take(&paths, true, false).into_iter();
         told.map(|f| PickedFile::handed(f.number, f.name, f.size, f.modified)).collect()
     }
 
@@ -295,7 +298,7 @@ impl Process {
     /// waits for the last ones.
     pub(super) fn ask_files(&mut self, about: u64, theirs: u64, (multiple, folder): (bool, bool)) -> Update {
         let number = next_id();
-        self.desk.asked = Some(Asked { number, theirs, about, multiple });
+        self.desk.asked = Some(Asked { number, theirs, about, multiple, folder });
         Update::Files { ask: number, multiple, folder }
     }
 
@@ -303,7 +306,7 @@ impl Process {
     /// and about which room.
     pub(super) fn hand(&mut self, ask: u64, paths: &[std::path::PathBuf]) -> Option<(u64, Deed)> {
         let asked = self.desk.asked.take_if(|a| a.number == ask)?;
-        Some((asked.about, Deed::Files { ask: asked.theirs, files: self.desk.take(paths, asked.multiple) }))
+        Some((asked.about, Deed::Files { ask: asked.theirs, files: self.desk.take(paths, asked.multiple, asked.folder) }))
     }
 
     /// The files of far frames that have arrived meanwhile, each for a press.
@@ -490,18 +493,33 @@ mod tests {
         let paths = [dir.join("a.txt"), dir.join("b.txt")];
         paths.iter().for_each(|p| std::fs::write(p, "0123456789").unwrap());
         let (mut desk, mut other) = (Desk::default(), Desk::default());
-        let told = desk.take(&paths, false);
+        let told = desk.take(&paths, false, false);
         assert_eq!(told.len(), 1, "it has asked for one");
         assert_eq!((told[0].name.as_str(), told[0].size), ("a.txt", 10));
         let number = told[0].number;
         assert_eq!(desk.bytes(number, 2, 3).as_deref(), Some(&b"234"[..]));
         assert_eq!((desk.bytes(number, 8, 3), desk.bytes(number, u64::MAX, 1), desk.bytes(number + 1, 0, 1)), (None, None, None));
         // The numbers of one page are nothing in another.
-        assert_eq!(other.take(&paths, true).len(), 2);
+        assert_eq!(other.take(&paths, true, false).len(), 2);
         assert_eq!(other.bytes(number, 0, 1), None);
         assert!(other.placed(&[(0, number)]).is_none() && desk.placed(&[(0, number), (3, number)]).is_some());
         std::fs::write(&paths[0], "something else").unwrap();
         assert_eq!(desk.bytes(number, 0, 1), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_among_other_things_is_only_one_of_them() {
+        let dir = std::env::temp_dir().join(format!("lean_window-desk-folder-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("in")).unwrap();
+        let paths = [dir.join("in"), dir.join("in/a.txt"), dir.join("b.txt")];
+        paths[1..].iter().for_each(|p| std::fs::write(p, "0123456789").unwrap());
+        let names = |told: Vec<Picked>| told.into_iter().map(|f| f.name).collect::<Vec<_>>();
+        let dropped: Vec<_> = paths.iter().cloned().map(PickedFile::new).collect();
+        let got = Desk::default().drop_files(&dropped);
+        assert_eq!(got.iter().map(PickedFile::name).collect::<Vec<_>>(), ["in", "a.txt", "b.txt"]);
+        // If it was asked for, it is what the others are in.
+        assert_eq!(names(Desk::default().take(&paths, true, true)), ["in/a.txt"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

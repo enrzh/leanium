@@ -1990,7 +1990,9 @@ impl Browser {
         let _ = std::thread::Builder::new().name("chooser".into()).spawn(move || {
             let chosen = folders.and_then(|f| (f.0)("The page gets all files in this folder"));
             let paths = match (chooser, chosen) {
-                (Some(chooser), _) => (chooser.0)(multiple),
+                // Some folders look like files, as programs do, and what follows one would be taken
+                // for what is in it.
+                (Some(chooser), _) => (chooser.0)(multiple).into_iter().filter(|p| !p.is_dir()).collect(),
                 (None, Some(folder)) => crate::handles::all_in(&folder, lean_ipc::favor::MAX_FILES, profile.as_deref()),
                 _ => Vec::new(),
             };
