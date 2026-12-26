@@ -32,6 +32,8 @@ use std::time::{Duration, Instant};
 
 mod access;
 mod caret;
+mod drag;
+pub(super) use drag::Drags;
 mod editable;
 mod pull;
 mod spelling;
@@ -206,6 +208,8 @@ pub(super) struct Input {
     spelling: spelling::Spelling,
     /// What is known of the element that the page can be edited in.
     pub(super) hosted: editable::Hosted,
+    /// What is dragged.
+    pub(super) drags: Drags,
 }
 
 impl Input {
@@ -503,6 +507,9 @@ impl PageSession<'_> {
             }
             _ => {}
         }
+        if kind == MouseKind::Move && self.begin_drag(point, mods) {
+            return;
+        }
         if self.mouse_in_frame(kind, hit, mods) {
             return;
         }
@@ -576,7 +583,8 @@ impl PageSession<'_> {
         }
         let had_popup = self.input.popup;
         let go = !self.point(PointerAction::Down, Some(target), button.into(), mods).default_prevented;
-        if go && button == 0 {
+        // Selected text may be dragged: it stays as it is until the button comes up again.
+        if go && button == 0 && !self.note_drag(hit, point, mods) {
             let to = {
                 let v = self.view.borrow();
                 let boxed = |n| v.styles.as_ref().is_none_or(|s| has_box(s, n));
@@ -604,7 +612,7 @@ impl PageSession<'_> {
             if self.input.edit.as_ref().map(|e| e.node) != to || to.is_none() {
                 // Links and controls are pressed, not selected.
                 let edits = self.is_pressed_to_edit(target);
-                let pressed = !edits && (hit.link_href_node.is_some() || self.engine.doc(|d| action_of(d, target)).is_some());
+                let pressed = !edits && (self.may_drag() || hit.link_href_node.is_some() || self.engine.doc(|d| action_of(d, target)).is_some());
                 // What is on the page of a file is selected there.
                 let pressed = self.choose_from(target, point, !pressed, mods.shift) || pressed;
                 let at = hit.text_offset.filter(|_| !pressed);
@@ -636,6 +644,7 @@ impl PageSession<'_> {
 
     fn released(&mut self, target: Option<NodeId>, button: u8, mods: Mods) {
         self.input.buttons &= ![1, 4, 2].get(button as usize).copied().unwrap_or(0);
+        self.end_press();
         self.input.selecting = false;
         self.input.pull = None;
         if std::mem::take(&mut self.input.selecting_page) && self.selection().is_none() {

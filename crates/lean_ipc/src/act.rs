@@ -7,7 +7,8 @@
 //! list, not from the page.
 
 use crate::access::{Touch, Words, MAX_WORD};
-use crate::favor::{area_in, area_out, Area};
+use crate::drag::{self, Drag, Start};
+use crate::favor::{area_in, area_out, Area, Picked};
 use crate::secret::{Secret, MAX_NAME, MAX_PASSWORD};
 use crate::wire::{Fault, Reader, Writer};
 
@@ -85,6 +86,8 @@ pub enum Act {
     /// The key that pastes went down, and the clipboard has markup as well. Both together are
     /// at most [`MAX_PASTE`] long.
     Paste { key: Key, mods: u8, text: String, html: String },
+    /// Something is dragged over the page or dropped there. Files come only with the drop.
+    Drag { drag: Drag, mods: Mods, files: Vec<Picked> },
 }
 
 /// What a page wants, or says.
@@ -156,6 +159,11 @@ pub enum Tell {
     LoginField(Option<Field>),
     /// The words of the field that the user has just edited, or that they are others now.
     Words(Option<Words>),
+    /// The user begins to drag something of the page.
+    Drag(Start),
+    /// What the document under a drag would do with it, in one bit of [`Drag::allowed`] or
+    /// none; and whether it was dropped there.
+    DragTold { effect: u8, dropped: bool },
 }
 
 /// A field that a saved login could go into.
@@ -306,6 +314,12 @@ impl Act {
                 // A part of it would be something else.
                 to.text(if html.len() <= MAX_PASTE - text.len() { html.as_str() } else { "" });
             }
+            Act::Drag { drag, mods, files } => {
+                to.u8(50);
+                drag.write(to);
+                to.u8(*mods);
+                drag::files_out(to, files);
+            }
         }
     }
 
@@ -345,6 +359,7 @@ impl Act {
                 let html = text(from, MAX_PASTE - words.len())?;
                 Act::Paste { key, mods, text: words, html }
             }
+            50 => Act::Drag { drag: Drag::read(from)?, mods: from.u8()?, files: drag::files_in(from)? },
             _ => return Err(Fault::Value("act")),
         })
     }
@@ -459,6 +474,15 @@ impl Tell {
                 to.u8(40);
                 to.option(words.as_ref(), |to, w| w.write(to));
             }
+            Tell::Drag(start) => {
+                to.u8(50);
+                start.write(to);
+            }
+            Tell::DragTold { effect, dropped } => {
+                to.u8(51);
+                to.u8(*effect);
+                to.bool(*dropped);
+            }
         }
     }
 
@@ -515,6 +539,8 @@ impl Tell {
             15 => Tell::Login { name: text(from, MAX_NAME)?, password: secret(from)? },
             16 => Tell::LoginField(from.option(|from| Ok(Field { number: from.u32()?, area: area_in(from)?, fixed: from.bool()?, led: from.bool()? }))?),
             40 => Tell::Words(from.option(Words::read)?),
+            50 => Tell::Drag(Start::read(from)?),
+            51 => Tell::DragTold { effect: from.u8()?, dropped: from.bool()? },
             _ => return Err(Fault::Value("what a page tells")),
         })
     }

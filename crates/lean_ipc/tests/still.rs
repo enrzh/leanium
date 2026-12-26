@@ -3,6 +3,7 @@
 use lean_ipc::access::{Node, Role, Touch, Tree, Words};
 use lean_ipc::act::{Act, Field, Key, Tell, MAX_PASTE};
 use lean_ipc::devices::{asked, question, DecoderAct, DecoderNews, Refusal, SpeakerAct, SpeakerNews};
+use lean_ipc::drag::{Drag, Start, Step, COPY, MOVE};
 use lean_ipc::favor::{Ask, Deed, Favor, List, Marks, Picked, PlayerMark, Post, Question, Reply, Saved, ScrollMark};
 use lean_ipc::frame_want::{Framed, Lets, Shown, MAX_LET, MAX_LET_ORIGIN, MAX_SANDBOXES, UNKNOWN};
 use lean_ipc::icon::{self, Icon};
@@ -592,4 +593,25 @@ fn what_documents_keep() {
     assert!(is_refused(&Up::Keep(Keep::Change { bytes: vec![0; store::MAX_PIECE + 1], last: true })));
     assert!(is_refused(&Up::Keep(Keep::SetCookie { document: 0, url: url(), cookie: "a".repeat(store::MAX_COOKIE + 1) })));
     assert!(is_refused(&Up::Keep(Keep::Cookie { document: 0, url: "a".repeat(store::MAX_URL + 1) })));
+}
+
+#[test]
+fn drags() {
+    let drag = |step| Drag {
+        step,
+        point: (1.5, -2.0),
+        allowed: COPY | MOVE,
+        effect: COPY,
+        items: vec![("text/plain".into(), "a".into()), ("x".into(), String::new())],
+        kinds: vec!["image/png".into(), String::new()],
+    };
+    for step in [Step::Over, Step::Leave, Step::Drop, Step::Going, Step::End] {
+        let files = vec![Picked { number: 7, name: "a.png".into(), size: 5, modified: Some(1) }];
+        there_and_back(Down::Act(Act::Drag { drag: drag(step), mods: 4, files }));
+    }
+    assert!(drag(Step::Over).hushed().items.iter().all(|i| i.1.is_empty()));
+    let start = Start { allowed: 15, items: vec![("text/plain".into(), "a".into())], label: "a".into(), image: Some([1.0, 2.0, 3.0, 4.0]) };
+    there_and_back(Up::Tell(Tell::Drag(start)));
+    there_and_back(Up::Tell(Tell::Drag(Start::default())));
+    there_and_back(Up::Tell(Tell::DragTold { effect: COPY, dropped: true }));
 }

@@ -7,7 +7,7 @@
 //! every event and may change all of it, so nothing is carried over one but the host, and
 //! that is asked for again.
 //!
-//! SEAM: text cannot be dragged.
+//! SEAM: dragged text only leaves its place if it stays in the same host.
 
 use lean_dom::{Boundary, EditCommand, EditStep, Edited, Editing, EditingHost, Seen, StaticRange};
 use lean_layout::TextPosition;
@@ -776,15 +776,63 @@ impl PageSession<'_> {
                 return self.show_host_caret();
             }
         }
-        let clean = html.map(|h| lean_dom::clean_html(&h, &|link| Url::parse(link).ok().map(|u| u.to_string())));
-        let command = match clean.filter(|h| !h.trim().is_empty()) {
-            Some(html) => EditCommand::Html(html),
-            None if text.is_empty() => return,
-            None => EditCommand::Text(text),
-        };
+        let Some(command) = put_in(text, html) else { return };
         self.pause_undo(host);
         self.change_host("insertFromPaste", None, Some(transfer), &command);
         self.pause_undo(host);
+    }
+
+    /// Puts what is dropped at a point there. With `moves` it is what is selected in the same
+    /// host, and is taken away where it was. Returns whether anything is different.
+    pub(super) fn drop_in_host(&mut self, target: NodeId, point: (f32, f32), text: String, transfer: Transfer, moves: bool) -> bool {
+        let to = self.focus_to_edit(target, None);
+        if to.is_some() {
+            self.input.by_key = false;
+            self.set_focus(to);
+            self.led_to(to);
+        }
+        let Some(EditingHost { node: host, plain, .. }) = self.host_now() else { return false };
+        let at = self.hit(point).and_then(|h| h.text_offset);
+        let Some(mut to) = self.place_at(host, target, at, point) else { return false };
+        let html = transfer.items.iter().find(|i| i.0 == "text/html" && !plain).map(|i| i.1.clone());
+        let Some(command) = put_in(text, html) else { return false };
+        self.end_host_composition();
+        self.pause_undo(host);
+        if let Some((from, till)) = self.chosen_in(host).filter(|s| moves && s.0 != s.1) {
+            let order = |a, b| self.engine.doc(|d| d.compare_boundaries(a, b)).unwrap_or(std::cmp::Ordering::Equal);
+            let (from, till) = if order(from, till).is_gt() { (till, from) } else { (from, till) };
+            if order(from, to).is_le() && order(to, till).is_le() {
+                // Where it is already.
+                return false;
+            }
+            let mark = self.in_document(|d| {
+                let range = d.create_range();
+                let _ = d.set_range_start(range, to).and_then(|()| d.set_range_end(range, to));
+                range
+            });
+            self.change_host("deleteByDrag", None, None, &EditCommand::Delete { step: EditStep::Char, back: true });
+            let now = mark.and_then(|range| {
+                self.in_document(|d| {
+                    let now = d.range(range);
+                    d.drop_range(range);
+                    now
+                })
+            });
+            let Some(now) = now.flatten().map(|r| r.start).filter(|b| self.host_of(b.node).is_some_and(|h| h.node == host)) else { return true };
+            to = now;
+        }
+        self.choose_in_page(collapsed(to));
+        self.change_host("insertFromDrop", None, Some(transfer), &command);
+        self.pause_undo(host);
+        true
+    }
+
+    /// Does something with the document that script does not hear of.
+    fn in_document<R>(&mut self, f: impl FnOnce(&mut Document) -> R) -> Option<R> {
+        match &mut self.engine {
+            Engine::Still(d) => Some(f(&mut **d)),
+            Engine::Live(_) => self.stir(|js| js.with_document_mut(f)),
+        }
     }
 
     // ----- an input method -----
@@ -869,6 +917,15 @@ impl PageSession<'_> {
         }
         let transfer = Transfer { items: vec![("text/plain".to_owned(), word.to_owned())], ..Transfer::default() };
         self.change_host("insertReplacementText", None, Some(transfer), &EditCommand::Text(word.to_owned()));
+    }
+}
+
+/// What puts text from elsewhere into a host: its markup, if there is any that does no harm.
+fn put_in(text: String, html: Option<String>) -> Option<EditCommand> {
+    let clean = html.map(|h| lean_dom::clean_html(&h, &|link| Url::parse(link).ok().map(|u| u.to_string())));
+    match clean.filter(|h| !h.trim().is_empty()) {
+        Some(html) => Some(EditCommand::Html(html)),
+        None => Some(text).filter(|t| !t.is_empty()).map(EditCommand::Text),
     }
 }
 

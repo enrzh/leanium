@@ -2,11 +2,12 @@
 //! the messages to a page process. Both processes use this.
 
 use lean_ipc::access::MAX_WORD;
+use lean_ipc::favor::Picked;
 use lean_ipc::act::{Act, Field, Key as WireKey, Tell, MAX_PASTE, MAX_TITLE, MAX_URL};
 use lean_ipc::frame_want::{FIRST, UNKNOWN};
 use lean_ipc::secret::{MAX_NAME, MAX_PASSWORD};
 use lean_shell::security::PermissionAsk;
-use lean_shell::session::{Command, Cursor, Key, Listens, Mods, MouseKind, Navigation, Update};
+use lean_shell::session::{Command, Cursor, Key, Listens, Mods, MouseKind, Navigation, PickedFile, Update};
 
 /// The number by which the browser knows the document that leads somewhere.
 pub(crate) fn led_by(to: &Navigation) -> u32 {
@@ -101,6 +102,11 @@ pub fn act(command: &Command) -> Option<Act> {
                 Act::Key { key, mods, down: true, paste: Some(text) }
             }
         }
+        // Only files that the page may know already have a number.
+        Command::Drag { drag, mods, files } => {
+            let told = |f: &PickedFile| Some(Picked { number: f.number()?, name: f.name(), size: f.size().unwrap_or(0), modified: f.modified_ms() });
+            Act::Drag { drag: (**drag).clone(), mods: bits(*mods), files: files.iter().filter_map(told).collect() }
+        }
         Command::Respell(word) if word.len() <= MAX_WORD => Act::Respell(word.clone()),
         _ => return None,
     })
@@ -142,6 +148,10 @@ pub fn command(act: Act) -> Command {
         Act::Spell(on) => Command::Spell(on),
         Act::Respell(word) => Command::Respell(word),
         Act::Paste { key, mods: m, text, html } => Command::Paste { key: key_in(key), mods: mods(m), text, html },
+        Act::Drag { drag, mods: m, files } => {
+            let files = files.into_iter().map(|f| PickedFile::handed(f.number, f.name, f.size, f.modified)).collect();
+            Command::Drag { drag: Box::new(drag), mods: mods(m), files }
+        }
     }
 }
 
@@ -202,6 +212,8 @@ pub fn tell(update: Update) -> Option<Tell> {
             Field { number: f.number, area: [f.rect.x, f.rect.y, f.rect.width, f.rect.height], fixed: f.fixed, led: f.led }
         })),
         Update::Words(words) => Tell::Words(words.map(|w| *w)),
+        Update::Drag(start) => Tell::Drag(*start),
+        Update::DragTold { effect, dropped } => Tell::DragTold { effect, dropped },
         // Files are not to be saved or sent from here.
         Update::Navigate { to, new_tab, replace } => {
             if to.download.is_some() || to.url.len() > MAX_URL {

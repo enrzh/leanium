@@ -211,6 +211,7 @@ impl Command {
         match self {
             Command::Mouse { kind, .. } => matches!(kind, MouseKind::Down(_)),
             Command::Paste { .. } => true,
+            Command::Drag { drag, .. } => drag.step == lean_ipc::drag::Step::Drop,
             Command::Key { key, down, .. } => *down && *key != Key::Escape && !key.is_modifier(),
             Command::Compose { acts, .. } => *acts,
             Command::Touch(_, touch) => *touch == Touch::Press,
@@ -429,6 +430,16 @@ pub enum Command {
         /// And as markup.
         html: String,
     },
+    /// Something is dragged over the page, or was dropped there: [`Update::DragTold`]. Or
+    /// what the page has said with [`Update::Drag`] goes on.
+    Drag {
+        /// What happens. Only with a drop there is data in it.
+        drag: Box<lean_ipc::drag::Drag>,
+        /// The modifiers held.
+        mods: Mods,
+        /// The files that are dropped.
+        files: Vec<PickedFile>,
+    },
 }
 
 /// What the page wants from the browser around it, or tells it.
@@ -545,6 +556,16 @@ pub enum Update {
     /// The words of the field that the user has just edited, after [`Command::Spell`], or
     /// that they are others now, or elsewhere.
     Words(Option<Box<Words>>),
+    /// The user begins to drag something of the page. The browser says with
+    /// [`Command::Drag`] how that goes on, and always that it has ended.
+    Drag(Box<lean_ipc::drag::Start>),
+    /// What the document under a drag would do with it.
+    DragTold {
+        /// In one bit, see [`lean_ipc::drag::Drag::allowed`]; 0 for nothing.
+        effect: u8,
+        /// It was dropped there, and this was done.
+        dropped: bool,
+    },
 }
 
 /// Input that a page listens to.
@@ -2351,6 +2372,7 @@ impl<'a> PageSession<'a> {
                 // It was for this one only.
                 self.input.hosted.hold_html(None);
             }
+            Command::Drag { drag, mods, files } => self.drag(drag, mods, files),
             Command::Compose { text, caret, done, acts } => {
                 self.compose(text, caret, done, acts);
             }

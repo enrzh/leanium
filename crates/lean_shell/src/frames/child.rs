@@ -913,6 +913,8 @@ impl Page {
                     Update::Copied(both) => self.mail.news(News::Copied(both)),
                     Update::Console(text) => self.mail.news(News::Console(text)),
                     Update::Found(found) => self.mail.news(News::Found(found)),
+                    Update::Drag(start) => self.mail.news(News::Drag(start)),
+                    Update::DragTold { effect, dropped } => self.mail.news(News::DragTold(effect, dropped)),
                     _ => {}
                 }
             }
