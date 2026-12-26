@@ -84,9 +84,11 @@ impl List {
         }
     }
 
-    /// The file is not what was written: it is written anew.
-    pub fn lose(&self) {
-        lock(&self.disk).last.clear();
+    /// What to call once somebody else has deleted the file, on whatever thread: it is written
+    /// anew then, whoever has written it in the meantime.
+    pub fn lost(&self) -> impl FnOnce() + Send + 'static {
+        let disk = self.disk.clone();
+        move || lock(&disk).last.clear()
     }
 
     /// Takes it out of the profile.
@@ -146,6 +148,22 @@ mod tests {
         assert!(profile.read_own(SESSION, 100).is_none());
         list.end(&profile, None);
         assert!(profile.read_own(SESSION, 100).is_none());
+    }
+
+    #[test]
+    fn what_was_written_while_all_is_deleted_is_written_again() {
+        let (profile, _dir) = profile("lost");
+        let (mut list, now) = (List::default(), Instant::now());
+        // Another window writes before the file is deleted, which it does not know of.
+        let lost = list.lost();
+        list.put(&profile, b"one".to_vec(), now);
+        wait_for(&profile, b"one");
+        drop(lock(&list.disk));
+        profile.remove_own(SESSION).unwrap();
+        assert_eq!(list.put(&profile, b"one".to_vec(), now + REST), None);
+        std::thread::spawn(lost).join().unwrap();
+        assert!(list.put(&profile, b"one".to_vec(), now + REST).is_some());
+        wait_for(&profile, b"one");
     }
 
     #[test]

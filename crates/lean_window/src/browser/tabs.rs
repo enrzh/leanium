@@ -102,8 +102,6 @@ impl Browser {
 
     pub(super) fn forget_closed(&mut self) {
         self.house.forget_closed();
-        self.row.look_at = Some(Instant::now() + LOOK);
-        self.row.looked = Some(Instant::now());
     }
 
     // ----- windows -----

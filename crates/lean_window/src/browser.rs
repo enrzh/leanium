@@ -1874,12 +1874,13 @@ impl Browser {
         }
         self.store().zooms.clear(self.shared.client.profile());
         self.store().permissions.clear(self.shared.client.profile());
-        let shared = self.shared.clone();
-        // The disk may be slow.
+        let (shared, lost) = (self.shared.clone(), self.house.list_lost());
+        // The disk may be slow. Other windows go on meanwhile, and write what they have.
         let _ = std::thread::Builder::new().name("clear".into()).spawn(move || {
             if let Err(e) = lean_shell::clear_data(&shared.client, ClearWhat::All, None) {
                 eprintln!("leanium-window: cannot delete browsing data: {e}");
             }
+            lost();
         });
     }
 

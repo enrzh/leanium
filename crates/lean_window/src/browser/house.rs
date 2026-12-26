@@ -538,10 +538,17 @@ impl House {
     }
 
     pub(super) fn forget_closed(&self) {
-        let kept = &mut *self.kept.borrow_mut();
-        kept.closed.clear();
-        // It is written anew once the old one is deleted.
-        kept.list.lose();
+        self.kept.borrow_mut().closed.clear();
+    }
+
+    /// To be called when the list in the profile has been deleted, so that it is written anew.
+    pub(super) fn list_lost(&self) -> impl FnOnce() + Send + 'static {
+        let (lost, waker) = (self.kept.borrow().list.lost(), self.waker.clone());
+        move || {
+            lost();
+            // Any window writes it for all.
+            waker();
+        }
     }
 
     /// The same for the ordinary windows, whichever house this is; and what the last of them has

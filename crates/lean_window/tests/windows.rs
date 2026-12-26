@@ -375,3 +375,26 @@ fn deleting_the_history_takes_closed_tabs_from_all_ordinary_windows() {
     assert!(t.all[0].take_wish().is_none() && t.all[0].window_title().contains("no closed tab"));
     assert_eq!((t.all[0].tab_count().0, t.all[0].url()), (1, format!("{site}/stays").as_str()));
 }
+
+#[test]
+fn deleting_all_data_leaves_the_list_of_open_windows() {
+    let ((site, _), dir) = (serve(), Dir::new("delete"));
+    let session = dir.0.join("own-session");
+    let there = |what: &str| std::fs::read(&session).is_ok_and(|b| b.windows(what.len()).any(|w| w == what.as_bytes()));
+    let mut t = Bench::new(Options { profile: dir.profile(), ..Options::default() });
+    t.open(0, &format!("{site}/first"));
+    t.open_window(Wish::to(&format!("{site}/other")));
+    t.settle();
+    t.until("both in the list", |_| there("/first") && there("/other"));
+    t.all[0].clear_data();
+    // The other window has something new just now.
+    t.open(1, &format!("{site}/later"));
+    t.until("the list as it is now", |_| ["/first", "/other", "/later"].iter().all(|w| there(w)));
+    // It is there once more when it is deleted without anything new.
+    t.all[0].clear_data();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(1) {
+        t.step();
+    }
+    t.until("the list again", |_| there("/first") && there("/later"));
+}
