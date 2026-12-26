@@ -7,6 +7,7 @@ use lean_shell::session::Navigation;
 use crate::bookmarks::{self, Bookmarks};
 use crate::pages::{data_url, escape, STYLE};
 use crate::recover::Saved;
+use crate::permissions::Permissions;
 use crate::zoom::Zooms;
 
 const HEAD: &str = "leanium-settings 1";
@@ -65,13 +66,14 @@ pub(crate) struct Store {
     pub settings: Settings,
     pub bookmarks: Bookmarks,
     pub zooms: Zooms,
+    pub permissions: Permissions,
 }
 
 impl Store {
     pub fn load(profile: &Profile) -> Store {
         let settings = profile.read_own("settings", MAX_FILE).map(|b| Settings::parse(&b));
         let marks = profile.read_own("bookmarks", bookmarks::MAX_FILE).map(|b| Bookmarks::parse(&b));
-        Store { settings: settings.unwrap_or_default(), bookmarks: marks.unwrap_or_default(), zooms: Zooms::load(profile) }
+        Store { settings: settings.unwrap_or_default(), bookmarks: marks.unwrap_or_default(), zooms: Zooms::load(profile), permissions: Permissions::load(profile) }
     }
 
     /// False if nothing is kept beyond this window.
@@ -132,9 +134,10 @@ impl Store {
              <form method=get action=\"{FORM}\">{}{}\
              <p><input type=hidden name=restore-tabs value=off>\
              <label><input type=checkbox name=restore-tabs value=on{on}> Open the last tabs again</label></p>\
-             <p><button>Save</button></p></form></main>",
+             <p><button>Save</button></p></form>{}</main>",
             field("Search engine", "search", s.search.as_deref(), "default; else https://host/?q=%s"),
             field("Start page", "start-page", s.start_page.as_deref(), "new tab"),
+            self.permissions.list(),
         ))
     }
 }

@@ -1542,6 +1542,22 @@ pub trait JsHost {
         false
     }
 
+    /// `Notification.permission`. The page may be told more by the answer to
+    /// [`ask_permission`](JsHost::ask_permission) later.
+    fn notifications(&mut self) -> Permission {
+        Permission::Denied
+    }
+
+    /// The page of a tab wants something that needs a word of the user. All but
+    /// [`PermissionAsk::Notify`] come after an activation by the user has been
+    /// used up. Returns whether there will be an answer, with
+    /// [`JsRuntime::permission_answered`](crate::JsRuntime::permission_answered)
+    /// and this number; if not, it is refused.
+    fn ask_permission(&mut self, number: u32, ask: PermissionAsk) -> bool {
+        let _ = (number, ask);
+        false
+    }
+
     /// `alert`, `confirm` and `prompt`: asks the user and returns only with the
     /// answer, so script waits. `Some(None)`: dismissed or refused;
     /// `Some(Some(text))`: accepted, with the text of a prompt. `None`: there is
@@ -1599,6 +1615,35 @@ pub trait JsHost {
     fn unix_time_origin(&mut self) -> Option<f64> {
         None
     }
+}
+
+/// Whether a page may do something.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Permission {
+    /// No.
+    #[default]
+    Denied,
+    /// The user has not been asked.
+    Ask,
+    /// Yes.
+    Granted,
+}
+
+/// What a page wants that needs a word of the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PermissionAsk {
+    /// The text on the clipboard. It is the answer.
+    ReadClipboard,
+    /// To show notifications. The answer is `granted`, `denied`, or `default` if the user
+    /// has not decided.
+    Notifications,
+    /// To show this one now. Any answer says that it is shown.
+    Notify {
+        /// Its title.
+        title: String,
+        /// Its text.
+        body: String,
+    },
 }
 
 /// What a function of the embedder has told: see [`JsHost::told`].

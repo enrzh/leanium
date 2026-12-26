@@ -153,7 +153,7 @@ impl Browser {
         }
         let mut all = true;
         for (key, value) in &pairs {
-            all &= self.set(key, value);
+            all &= self.forget_permission(key, value) || self.set(key, value);
         }
         if !all {
             self.tell("Not everything was a setting".into());

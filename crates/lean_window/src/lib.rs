@@ -47,6 +47,7 @@ pub mod offscreen;
 pub mod moving;
 pub mod page;
 pub mod pages;
+mod permissions;
 pub mod raster;
 pub mod recover;
 pub mod scene;
@@ -61,7 +62,7 @@ pub mod ui;
 pub mod urlbar;
 mod zoom;
 
-pub use browser::{Browser, Chooser, Options, NO_SEARCH};
+pub use browser::{Browser, Chooser, Notifier, Options, NO_SEARCH};
 pub use clipboard::Pasteboard;
 pub use keep::Recovery;
 pub use lifecycle::{Return, TabState};

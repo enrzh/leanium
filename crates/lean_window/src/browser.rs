@@ -47,10 +47,13 @@ use crate::ui::{self, Toolbar, Zone};
 use crate::urlbar::{interpret, written, LineEdit, Motion};
 use crate::zoom::Way;
 
+pub use permissions::Notifier;
+
 mod copy;
 mod dialogs;
 mod leave;
 mod menu;
+mod permissions;
 mod zoom;
 
 /// After this long without movement, tiles outside the view are dropped.
@@ -152,6 +155,8 @@ pub struct Options {
     pub chooser: Option<Chooser>,
     /// The clipboard, for pictures and for pages that may read it.
     pub pasteboard: Option<clipboard::Pasteboard>,
+    /// Shows notifications of pages that the user has allowed that; without it none may.
+    pub notifier: Option<Notifier>,
     /// The languages of the user, like `de-DE`: hosts in their scripts are shown in letters.
     pub languages: Vec<String>,
     /// Contact this machine only, for measurements.
@@ -188,6 +193,7 @@ impl Default for Options {
             downloads: None,
             chooser: None,
             pasteboard: None,
+            notifier: None,
             languages: Vec::new(),
             local_only: false,
             page_processes: false,
@@ -329,6 +335,8 @@ struct Tab {
     released: bool,
     /// It need not be asked again while the window is being closed.
     agreed: bool,
+    /// Its page wants something that needs a word of the user.
+    wish: Option<permissions::Question>,
 }
 
 impl Tab {
@@ -730,6 +738,7 @@ pub struct Browser {
     menu: menu::State,
     /// The picture that is to be copied.
     copy: copy::State,
+    notices: permissions::State,
     /// Has the tabs come back after a crash.
     keeper: Option<Keeper>,
     options: Options,
@@ -910,7 +919,7 @@ impl Browser {
         let raster = Raster::new(options.raster_threads, session.load.image_decoded_budget, waker.clone());
         // The browser would have to judge what comes from there.
         lean_shell::offer_service_workers(!options.page_processes);
-        let shared = Shared { client: Arc::new(client), threads: Threads::default(), raster, session, reduces_motion: AtomicBool::new(false), dark: AtomicBool::new(false), page_processes: options.page_processes, page_program: options.page_program.clone(), pages: Arc::default(), store: Mutex::new(store) };
+        let shared = Shared { client: Arc::new(client), threads: Threads::default(), raster, session, reduces_motion: AtomicBool::new(false), dark: AtomicBool::new(false), notifies: options.notifier.is_some(), page_processes: options.page_processes, page_program: options.page_program.clone(), pages: Arc::default(), store: Mutex::new(store) };
         let downloads = Downloads::new(options.downloads.clone(), shared.client.clone(), shared.session.clone(), waker.clone());
         let mut saved = std::mem::take(&mut options.saved);
         let keeper = options.recovery.take().map(|r| Keeper::new(r, std::mem::take(&mut saved.crashes)));
@@ -923,6 +932,7 @@ impl Browser {
             scripts: hosts::Scripts::of(&options.languages),
             menu: menu::State::default(),
             copy: copy::State::default(),
+            notices: permissions::State::default(),
             keeper,
             choosing: None,
             full: None,
@@ -1156,6 +1166,7 @@ impl Browser {
             self.keeper.as_ref().and_then(Keeper::wake_at),
             self.user.notice().map(|n| n.1),
             self.leave_at(),
+            self.wishes_at(),
         ]
         .into_iter()
         .flatten()
@@ -1344,7 +1355,7 @@ impl Browser {
     /// The shape of the pointer.
     pub fn cursor(&self) -> Cursor {
         match self.hover {
-            Some(Zone::UrlBar) => Cursor::Text,
+            Some(Zone::UrlBar) if self.wish_state().is_none() => Cursor::Text,
             Some(_) => Cursor::Default,
             None => self.shown().and_then(|s| s.live.cursor).unwrap_or(Cursor::Default),
         }
@@ -1702,6 +1713,7 @@ impl Browser {
     pub fn clear_data(&self) {
         // They tell where the user has been.
         self.store().zooms.clear(self.shared.client.profile());
+        self.store().permissions.clear(self.shared.client.profile());
         let shared = self.shared.clone();
         // The disk may be slow.
         let _ = std::thread::Builder::new().name("clear".into()).spawn(move || {
@@ -2017,6 +2029,7 @@ impl Browser {
         }
         self.tend_menu();
         self.tend_copies();
+        self.tend_wishes(now);
         if self.downloads.has_news() {
             self.listing &= !self.downloads.is_empty();
             self.toolbar_dirty = true;
@@ -2471,6 +2484,7 @@ impl Browser {
                 }
             }
             Update::Contains(yes) => self.contains = Some(yes),
+            Update::Permission(wish) => self.heed_wish(index, from_loading, *wish, now),
             Update::Leave(leave) if !from_loading => self.on_leave(index, leave, now),
             _ => {}
         }
@@ -2986,6 +3000,9 @@ impl Browser {
         }
         if let Some(row) = self.on_suggestion() {
             self.open_suggestion(row, now);
+            return true;
+        }
+        if self.press_wish(now) {
             return true;
         }
         let zone = self.zone_at(x, y);
@@ -3672,6 +3689,7 @@ impl Browser {
             let can = |d| history.is_some_and(|(at, h)| h.offset(at, d).is_some());
             let (back, forward) = (can(-1), can(1));
             let full = self.fullscreen().cloned();
+            let wish = self.wish_state();
             let state = ui::State {
                 tabs: &titles,
                 icons: &icons,
@@ -3686,6 +3704,7 @@ impl Browser {
                 downloads: !self.downloads.is_empty(),
                 full: full.as_ref(),
                 zoom: self.zoom_notice(),
+                wish: wish.as_ref(),
             };
             self.toolbar.draw(&state, w, self.scale);
         }

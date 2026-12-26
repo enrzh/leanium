@@ -29,7 +29,7 @@ use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 16;
+pub const BUILD: u64 = 19;
 /// Longest piece of a document.
 pub const MAX_DATA: usize = 64 << 10;
 /// Longest document.
@@ -136,6 +136,8 @@ pub struct Open {
     pub window: Window,
     /// The system is in dark mode.
     pub dark: bool,
+    /// Whether the page may show notifications: 0 no, 1 the user has not been asked, 2 yes.
+    pub notifications: u8,
     /// Pictures are loaded.
     pub images: bool,
     /// Bytes that follow in [`Down::Data`].
@@ -224,6 +226,7 @@ impl Message for Down {
                 to.list(&o.sandbox, |to, words| to.text(words));
                 o.window.write(to);
                 to.bool(o.dark);
+                to.u8(o.notifications);
                 to.bool(o.images);
                 to.u32(o.length);
             }
@@ -286,6 +289,7 @@ impl Message for Down {
                 sandbox: from.list(MAX_SANDBOXES, "sandboxes", |from| text(from, MAX_TEXT, "sandbox"))?,
                 window: Window::read(from)?,
                 dark: from.bool()?,
+                notifications: Some(from.u8()?).filter(|n| *n <= 2).ok_or(Fault::Value("notifications"))?,
                 images: from.bool()?,
                 length: from.u32()?,
             })),

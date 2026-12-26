@@ -85,7 +85,7 @@ use lean_paint::{FontContext, ImageStore, Sampling};
 
 use lean_shell::far::{Share, Taken};
 use lean_shell::session::Key;
-use lean_shell::security::{Documents, Judge};
+use lean_shell::security::{Documents, Judge, WantsPermission};
 use lean_shell::session::Mods;
 
 use inlet::{Backlog, Inlet, Outlet};
@@ -754,6 +754,12 @@ impl Remote<'_> {
             Tell::Leave(leave) => {
                 std::mem::take(&mut self.process.leaving).then_some(Update::Leave(leave || !self.process.used))?
             }
+            // Whether the user has done something is up to the window, which answers.
+            Tell::Permission { number, what, title, body } => {
+                let ask = hand::asked(what, title, body);
+                let origin = self.process.documents.first().asks_as(&ask)?;
+                Update::Permission(Box::new(WantsPermission { number, origin, ask }))
+            }
             Tell::Contains(yes) => {
                 self.searches = self.searches.checked_sub(1)?;
                 Update::Contains(yes)
@@ -862,6 +868,7 @@ pub(super) fn show(
     let started = Instant::now();
     let judge = arrived.judge();
     let most = arrived.most_bytes();
+    let notifications = arrived.notifications() as u8;
     let mut whole = arrived.into_whole(most)?;
     if cancel.is_cancelled() {
         return Ok(());
@@ -884,6 +891,7 @@ pub(super) fn show(
         sandbox: whole.sandbox,
         window: window(viewport),
         dark: shared.dark.load(Ordering::Acquire),
+        notifications,
         images: shared.session.load.load_images,
         length,
     }))?;

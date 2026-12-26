@@ -93,6 +93,28 @@ pub struct State<'a> {
     pub full: Option<&'a FullscreenName>,
     /// The size of the page in percent, for a moment after it has changed.
     pub zoom: Option<u32>,
+    /// A page wants something: the question is in place of the address.
+    pub wish: Option<&'a WishState>,
+}
+
+/// The question whether a page may do something.
+pub struct WishState {
+    /// Its origin.
+    pub origin: String,
+    /// The rest of the sentence.
+    pub wants: &'static str,
+}
+
+/// The answers to that, from where to where they are.
+fn wish_answers(width: f32) -> [(bool, &'static str, f32, f32); 2] {
+    let end = width - 12.0;
+    [(true, "Allow", end - 130.0, end - 68.0), (false, "Block", end - 62.0, end)]
+}
+
+/// The answer at a place in the address field: whether the page may. `width` is without what
+/// is right of the field.
+pub(crate) fn wish_answer_at(width: f32, x: f32) -> Option<bool> {
+    wish_answers(width).into_iter().find(|a| (a.2..a.3).contains(&x)).map(|a| a.0)
 }
 
 /// The search in the page.
@@ -415,6 +437,11 @@ impl Toolbar {
             self.centered(&mut l, "↓", 18.0, r, INK);
         }
         let field = Rect::new(URL_X, TABS + 5.0, (end - URL_X).max(0.0), 30.0);
+        if let Some(wish) = s.wish {
+            self.wish(&mut l, wish, field);
+            l.fill_rect(Rect::new(0.0, HEIGHT - 1.0, w, 1.0), STRIP);
+            return self.keep(&l, width, scale);
+        }
         let (edit, focused) = s.find.map_or((s.edit, s.focused), |f| (f.edit, f.focused));
         if focused {
             l.fill_rounded_rect(field, CornerRadii::uniform(15.0), ACCENT);
@@ -480,6 +507,25 @@ impl Toolbar {
         l.pop_clip();
         l.fill_rect(Rect::new(0.0, HEIGHT - 1.0, w, 1.0), STRIP);
         self.keep(&l, width, scale);
+    }
+
+    /// The question of a page. Neither answer stands out.
+    fn wish(&self, l: &mut DisplayList, wish: &WishState, field: Rect) {
+        l.fill_rounded_rect(field, CornerRadii::uniform(15.0), ACCENT);
+        let inner = Rect::new(field.x + 2.0, field.y + 2.0, (field.width - 4.0).max(0.0), 26.0);
+        l.fill_rounded_rect(inner, CornerRadii::uniform(13.0), SURFACE);
+        let answers = wish_answers(field.right() + 8.0);
+        let room = (answers[0].2 - 8.0 - field.x - 14.0).max(0.0);
+        // Without its end an origin says nothing.
+        let origin = self.end_of(&wish.origin, (room - self.width_of(wish.wants)).max(room / 2.0));
+        l.push_clip_rect(Rect::new(field.x + 13.0, field.y, room, field.height));
+        self.text(l, &format!("{origin}{}", wish.wants), TEXT, field.x + 14.0, field.y + 15.0, INK);
+        l.pop_clip();
+        for (_, label, from, to) in answers {
+            let r = Rect::new(from, field.y + 4.0, to - from, 22.0);
+            l.fill_rounded_rect(r, CornerRadii::uniform(11.0), FIELD);
+            self.centered(l, label, 12.0, r, INK);
+        }
     }
 
     /// The end of a host, as much as there is room for: that is what says who
@@ -713,6 +759,7 @@ mod tests {
             find: None,
             full: None,
             zoom: None,
+            wish: None,
         };
         t.draw(&state, 1600, 2.0);
         let (pixels, size) = (t.pixels().pixels, t.size());
@@ -723,5 +770,11 @@ mod tests {
         assert_eq!(t.offset_at(&edit, 700.0), edit.text().len());
         let x = URL_X + 14.0 + t.width_of("exam") + 1.0;
         assert_eq!(t.offset_at(&edit, x), 4);
+
+        let wish = WishState { origin: "https://a.test".into(), wants: " wants to read the clipboard" };
+        t.draw(&State { focused: false, wish: Some(&wish), ..state }, 1600, 2.0);
+        assert!(t.pixels().pixels.contains(&0xff1a_73e8), "outline");
+        let at = |x| wish_answer_at(800.0 - BUTTON, x);
+        assert_eq!([at(640.0), at(720.0), at(300.0)], [Some(true), Some(false), None]);
     }
 }

@@ -1,0 +1,117 @@
+//! What needs a word of the user: reading the clipboard, and notifications.
+
+#[macro_use]
+mod common;
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use common::check;
+use lean_js::{
+    FrameId, FrameInit, JsConfig, JsHost, JsRuntime, LogLevel, MouseFields, Permission, PermissionAsk, PointerAction, PointerFields, PointerInput,
+};
+
+/// Passes on what a page asks for.
+#[derive(Clone)]
+struct Host(Permission, Rc<RefCell<Vec<(u32, PermissionAsk)>>>);
+
+impl JsHost for Host {
+    no_trusted_types!();
+    fn log(&mut self, _: LogLevel, _: &str) {}
+    fn notifications(&mut self) -> Permission {
+        self.0
+    }
+    fn ask_permission(&mut self, number: u32, ask: PermissionAsk) -> bool {
+        self.1.borrow_mut().push((number, ask));
+        true
+    }
+}
+
+fn runtime(now: Permission) -> (JsRuntime, Host) {
+    let host = Host(now, Rc::default());
+    let doc = lean_dom::parse_html(b"<button id=b>x</button><iframe></iframe>", None);
+    let js = JsRuntime::new(JsConfig::default(), Box::new(host.clone()), doc, "https://example.com/").unwrap();
+    (js, host)
+}
+
+fn node(js: &JsRuntime, tag: &str) -> lean_dom::NodeId {
+    js.with_document(|d| d.descendants(d.root()).find(|&n| d.tag_name(n) == Some(tag)).unwrap())
+}
+
+fn click(js: &mut JsRuntime) {
+    let target = Some(node(js, "button"));
+    for (action, buttons) in [(PointerAction::Down, 1), (PointerAction::Up, 0)] {
+        js.pointer(&PointerInput { action, target, mouse: MouseFields { buttons, ..MouseFields::default() }, pointer: PointerFields::default() });
+    }
+}
+
+fn eval(js: &mut JsRuntime, source: &str) {
+    js.eval(source, "t.js").unwrap();
+    js.run_until_idle(Duration::from_millis(50));
+}
+
+const READ: &str = "said = []; read = () => { navigator.clipboard.readText().then((t) => said.push(t), (e) => said.push(e.name)) }; read()";
+
+#[test]
+fn the_clipboard_is_read_once_for_each_click() {
+    let (mut js, host) = runtime(Permission::Denied);
+    eval(&mut js, READ);
+    check(&mut js, &[("said.join()", "NotAllowedError")]);
+    assert!(host.1.borrow().is_empty());
+    click(&mut js);
+    eval(&mut js, "read(); read()");
+    let asked = std::mem::take(&mut *host.1.borrow_mut());
+    assert!(matches!(asked[..], [(_, PermissionAsk::ReadClipboard)]));
+    check(&mut js, &[("said.join()", "NotAllowedError,NotAllowedError")]);
+    js.permission_answered(asked[0].0, Some("text"));
+    // A second answer, and one that nobody waits for.
+    js.permission_answered(asked[0].0, Some("more"));
+    js.permission_answered(99, None);
+    check(&mut js, &[("said.join()", "NotAllowedError,NotAllowedError,text")]);
+    click(&mut js);
+    eval(&mut js, "read()");
+    let number = host.1.borrow()[0].0;
+    js.permission_answered(number, None);
+    check(&mut js, &[("said.at(-1)", "NotAllowedError")]);
+}
+
+#[test]
+fn a_frame_asks_for_nothing() {
+    let (mut js, host) = runtime(Permission::Granted);
+    let doc = lean_dom::parse_html(b"<p>x", None);
+    let init = FrameInit::new(Box::new(host.clone()), doc, "https://example.com/inner");
+    let at = node(&js, "iframe");
+    let id = js.create_frame(FrameId::MAIN, at, init).unwrap();
+    click(&mut js);
+    js.in_frame(id, |js| {
+        js.eval(READ, "t.js").unwrap();
+        js.eval("n = new Notification('x'); n.onshow = n.onerror = (e) => said.push(e.type)", "t.js").unwrap();
+    })
+    .unwrap();
+    js.run_until_idle(Duration::from_millis(50));
+    js.in_frame(id, |js| check(js, &[("said.sort().join()", "NotAllowedError,error"), ("Notification.permission", "denied")])).unwrap();
+    assert!(host.1.borrow().is_empty());
+}
+
+#[test]
+fn notifications_go_by_the_answer() {
+    let (mut js, host) = runtime(Permission::Ask);
+    let ask = "said = []; Notification.requestPermission((p) => said.push(p)).then((p) => said.push(p))";
+    let show = "n = new Notification('title', { body: 'text' }); n.onshow = n.onerror = (e) => said.push(e.type)";
+    eval(&mut js, ask);
+    check(&mut js, &[("said.join()", "default,default"), ("Notification.permission", "default")]);
+    eval(&mut js, show);
+    check(&mut js, &[("said.at(-1)", "error")]);
+    assert!(host.1.borrow().is_empty());
+    click(&mut js);
+    eval(&mut js, ask);
+    let number = host.1.borrow_mut().remove(0).0;
+    js.permission_answered(number, Some("granted"));
+    check(&mut js, &[("said.join()", "granted,granted"), ("Notification.permission", "granted")]);
+    eval(&mut js, show);
+    let (number, what) = host.1.borrow_mut().remove(0);
+    assert_eq!(what, PermissionAsk::Notify { title: "title".into(), body: "text".into() });
+    js.permission_answered(number, Some(""));
+    check(&mut js, &[("said.at(-1)", "show")]);
+}

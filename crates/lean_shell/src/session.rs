@@ -172,6 +172,9 @@ pub struct SessionOptions {
     /// `first-paint` and `first-contentful-paint` wait for that. Otherwise they
     /// are reported with the first layout.
     pub painted_is_told: bool,
+    /// Whether the page may show notifications. Set with the document, as it goes by the
+    /// origin; frames may not in any case.
+    pub notifications: lean_js::Permission,
 }
 
 impl Default for SessionOptions {
@@ -190,6 +193,7 @@ impl Default for SessionOptions {
             reduced_motion: false,
             dark: false,
             painted_is_told: false,
+            notifications: lean_js::Permission::Denied,
         }
     }
 }
@@ -380,6 +384,14 @@ pub enum Command {
     Leave,
     /// Asks whether the visible text contains this: [`Update::Contains`].
     Contains(String),
+    /// The answer to [`Update::Permission`], see [`lean_js::PermissionAsk`]. `None`:
+    /// refused.
+    Permission {
+        /// The number of the question.
+        number: u32,
+        /// What the page gets.
+        answer: Option<String>,
+    },
 }
 
 /// What the page wants from the browser around it, or tells it.
@@ -478,6 +490,10 @@ pub enum Update {
     Contains(bool),
     /// The answer to [`Command::Leave`]: whether the page may be left.
     Leave(bool),
+    /// The page wants something that needs a word of the user, just after he has done
+    /// something in it, or, with [`lean_js::PermissionAsk::Notify`], what he has agreed to.
+    /// The answer is [`Command::Permission`].
+    Permission(Box<crate::security::WantsPermission>),
 }
 
 /// Input that a page listens to.
@@ -1306,6 +1322,7 @@ impl<'a> PageSession<'a> {
             },
             scroll: (0.0, 0.0),
             messages: Vec::new(),
+            wants: Vec::new(),
             page_moved: false,
             glides: glide::Glides::new(visible),
             scrolled: Vec::new(),
@@ -2287,6 +2304,9 @@ impl<'a> PageSession<'a> {
                 let all = self.text();
                 self.updates.push(Update::Contains(all.contains(&text)));
             }
+            Command::Permission { number, answer } => {
+                self.stir(|js| js.permission_answered(number, answer.as_deref()));
+            }
             Command::Print => self.print(Some(now)),
             Command::Leave => {
                 let stays = self.asks_to_stay();
@@ -2428,6 +2448,8 @@ impl<'a> PageSession<'a> {
                 self.message(m);
             }
         }
+        let wants = std::mem::take(&mut self.view.borrow_mut().wants);
+        self.updates.extend(wants.into_iter().map(|w| Update::Permission(Box::new(w))));
         self.follow_iterations();
         if self.listens_now() != self.listens {
             self.update_listens();
