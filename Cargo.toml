@@ -24,6 +24,12 @@ lto = "thin"
 codegen-units = 4
 panic = "abort"
 
+# For tests: the same code without optimization across crates. Each file in `tests/` is a program of its own,
+# and linking 120 of them that way took longer than running them.
+[profile.tests]
+inherits = "release"
+lto = false
+
 # A copy with four `unwrap()` less that a web page reaches; see README.leanium.md there.
 [patch.crates-io]
 tiny-skia-path = { path = "third_party/tiny-skia-path" }
