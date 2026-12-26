@@ -51,6 +51,10 @@ fn messages_arrive_as_sent() {
     there_and_back(Up::Flow(Flow::Taken(u32::MAX)));
     there_and_back(Up::Flow(Flow::Stop));
     there_and_back(Down::Done);
+    there_and_back(Up::Done { quiet: true });
+    // Both have a kind of their own, and that of the answer is not that of `Down::Data`.
+    assert_ne!(Down::Done.kind(), Up::Done { quiet: true }.kind());
+    assert_ne!(Down::Done.kind(), Down::Data(Vec::new()).kind());
     there_and_back(Up::Meta(0, Meta::Policy("img-src 'none'".into())));
     there_and_back(Up::Meta(7, Meta::Referrer("no-referrer".into())));
     there_and_back(Down::Got(Got { status: 200, headers, charset: Some("utf-8".into()), length: 1, ..Got::default() }));
