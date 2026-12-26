@@ -52,6 +52,7 @@
 //! | `click-login NAME` | clicks it there |
 //! | `dialog accept`, `dialog dismiss`, `dialog stop` | answers it; `stop` dismisses and allows no more |
 //! | `read-aloud on\|off` | has the browser tell what is in the window, as to VoiceOver |
+//! | `check-words on\|off` | has the checker of the system look for wrong words in the field in use; without it a script has none |
 //! | `expect-part ROLE TEXT` | waits for a part of the window or page with this role (`*` for any) and a name or value that contains TEXT |
 //! | `press-part ROLE TEXT`, `focus-part ROLE TEXT` | the same, then presses it or gives it the keyboard as VoiceOver would |
 //! | `quit` | ends the script |
@@ -103,6 +104,7 @@ pub enum Command {
     CtrlClick(f32, f32),
     ExpectMenu(String),
     ReadAloud(bool),
+    CheckWords(bool),
     /// With what is done to it then.
     Part(String, String, Option<Touch>),
     Menu(String),
@@ -200,6 +202,11 @@ fn parse_line(line: &str) -> Option<Command> {
         "expect-menu" => Command::ExpectMenu(text()?),
         "menu" => Command::Menu(text()?),
         "read-aloud" => Command::ReadAloud(match rest {
+            "on" => true,
+            "off" => false,
+            _ => return None,
+        }),
+        "check-words" => Command::CheckWords(match rest {
             "on" => true,
             "off" => false,
             _ => return None,
@@ -518,6 +525,7 @@ impl Runner {
                 format!("over a link: {}", b.over_link()),
             )?,
             Command::ReadAloud(on) => b.read_aloud(*on),
+            Command::CheckWords(on) => b.set_checker(if *on { crate::Checker::of_system() } else { None }),
             Command::ExpectNoQuestion => match b.question_text() {
                 Some(text) => return Err(format!("there is a question: {text}")),
                 None => {}
