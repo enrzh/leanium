@@ -235,12 +235,20 @@ impl Track {
         by_number(&self.list, self.next)
     }
 
-    /// Goes to the piece for a time, or to the last one.
+    /// Goes to the piece for a time, or to the last one. One that takes no time is there, too.
     fn go(&mut self, at: i64) {
         let all = &self.list.pieces;
-        let found = all.iter().find(|p| p.end() > at).or(all.last());
+        let found = all.iter().find(|p| p.end() > at || p.start >= at).or(all.last());
         (self.next, self.end) = found.map_or((self.next, at), |p| (p.number, p.start));
         (self.fresh, self.tries, self.skipped, self.idle) = (true, 0, 0, 0);
+        // What it had read may have been dropped before anybody got it, and with it what the
+        // head says about the track.
+        self.parser = None;
+    }
+
+    /// Whether it may be anywhere: only a piece of it tells what time that is for the pictures.
+    fn is_unplaced(&self) -> bool {
+        self.fresh && !self.matched && !self.list.ends
     }
 
     fn is_over(&self) -> bool {
@@ -541,7 +549,9 @@ impl Work {
         let going = self.tracks.iter().enumerate().filter(|(_, t)| !t.is_over());
         // First the pictures: they say what time it is in a stretch.
         let first = self.tracks.first().is_some_and(|t| t.fresh && !t.is_over());
-        let Some((index, track)) = going.min_by_key(|(i, t)| (first && *i > 0, t.end)) else {
+        // Then sound that nobody knows the time of, else the pictures wait for it, and it for them.
+        let key = |i: usize, t: &Track| (first && i > 0, i == 0 || !t.is_unplaced(), t.end);
+        let Some((index, track)) = going.min_by_key(|(i, t)| key(*i, t)) else {
             return Job::End;
         };
         let goal = match plays {
@@ -602,6 +612,8 @@ impl Work {
     fn trouble(&mut self, index: usize) -> Result<(), Failure> {
         let track = &mut self.tracks[index];
         track.tries += 1;
+        // The head is read again: what it said is lost with the piece.
+        track.parser = None;
         if track.tries < TRIES {
             let shared = self.shared.clone();
             let s = shared.lock();
