@@ -149,6 +149,19 @@
   const objectUrls = new Map();
   // The workers that made some of them.
   const blobOwners = new Map();
+  // Blobs of links that script has clicked, until the host follows these, once the
+  // script is done: it may have taken the URL back by then.
+  const heldBlobs = new Map();
+  let lastHeld = 0;
+  const holdBlob = (url, target) => {
+    const known = beforeHash(url), blob = objectUrls.get(known);
+    if (!internals.isBlob(blob)) return;
+    // Nothing that is parsed as a URL looks like this.
+    const key = `blob:\n${++lastHeld}`;
+    if (tellHost('held', key, internals.blobSize(blob), target)) {
+      heldBlobs.set(key, { __proto__: null, blob, owner: blobOwners.get(known) });
+    }
+  };
   const forgetBlob = (url) => blobOwners.delete(url) && objectUrls.delete(url);
   section('URL webkitURL', () => {
     class URL {
@@ -325,6 +338,7 @@
       isFile: (v) => madeBy(v)?.ownFile(v) === true,
       // Not to be changed. Throws if a file cannot be read.
       blobBytes: (v) => madeBy(v).ownBytes(v),
+      blobSize: (v) => madeBy(v).ownSize(v),
     });
   }
   section('Blob File', () => {
@@ -383,6 +397,7 @@
           b.#type = type;
         };
         internals.ownBytes = (b) => b.#all();
+        internals.ownSize = (b) => (b.#file ? b.#file[2] : b.#bytes.length);
         internals.ownBlob = (b) => #bytes in b;
       }
       #part(from, size) {

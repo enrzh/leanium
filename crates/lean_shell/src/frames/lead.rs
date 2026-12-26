@@ -11,9 +11,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use lean_dom::NodeId;
+use lean_js::BlobData;
+use lean_style::Url;
 
 use super::group::TOP;
-use super::{Inline, Seat, Step};
+use super::{rules_of, Inline, Seat, Step};
 use crate::script_host::Services;
 use crate::security::PageSecurity;
 use crate::session::Navigation;
@@ -39,6 +41,14 @@ pub(crate) struct Lead {
     pub(super) by: Option<u64>,
     /// It is to a `blob:` URL.
     pub(super) made: Option<Made>,
+}
+
+impl Lead {
+    /// The same to what the document has made under a `blob:` URL.
+    pub fn to_made(self, services: &Services, url: Url, data: BlobData) -> Lead {
+        let maker = rules_of(services, &data).unwrap_or_else(|| services.page.security.clone());
+        Lead { made: Some(Made { maker, inline: Some(Arc::new(Inline::Blob(url, Arc::new(data)))) }), ..self }
+    }
 }
 
 /// What a document has made itself and leads its own frame to. By the standard

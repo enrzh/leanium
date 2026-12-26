@@ -600,6 +600,7 @@ const ASKS: Pages = &[
             a.href = URL.createObjectURL(new Blob([text]));
             document.body.append(a);
             a.click();
+            URL.revokeObjectURL(a.href);
         };
         save('unasked');
         const ask = confirm('unasked');

@@ -425,7 +425,7 @@ fn links_save_files() {
 fn one_link_saves_what_it_said_at_the_click() {
     const AGAIN: &str = "<title>again</title><div id=go style='width:200px;height:40px'>go</div><a id=k></a><script>
         go.onclick = () => {
-            k.href = URL.createObjectURL(new Blob(['one'])); k.download = '1.txt'; k.click();
+            k.href = URL.createObjectURL(new Blob(['one'])); k.download = '1.txt'; k.click(); URL.revokeObjectURL(k.href);
             k.href = '/data'; k.download = '2.txt'; k.click();
             k.removeAttribute('href');
         };</script>";

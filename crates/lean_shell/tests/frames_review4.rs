@@ -651,6 +651,36 @@ fn the_last_word_about_a_frame_counts() {
     }
 }
 
+/// A link leads where it did when script clicked it, though the script takes back the
+/// URL, or the base, right after that.
+#[test]
+fn a_link_counts_as_it_was_clicked() {
+    let (client, _) = serve(&framed("src=http://b.test/old"));
+    visit(&client, |p| {
+        p.until("heard.length", "1");
+        p.say(&format!("const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([{MADE:?}], {{ type: 'text/html' }}));
+            document.body.append(a); a.click(); URL.revokeObjectURL(a.href); a.removeAttribute('href')"));
+        p.until("heard.at(-1)", "http://b.test blob http://b.test blob: SecurityError");
+    });
+    let (client, _) = serve(&framed("src=http://a.test/old"));
+    visit(&client, |p| {
+        p.until("heard.length", "1");
+        p.eval("{ const base = document.createElement('base'), a = document.createElement('a'); base.href = 'http://a.test/in/'; a.href = 'x';
+            document.head.append(base); document.body.append(a); a.click(); base.remove() } 0");
+        p.live(100);
+        let to: Vec<&str> = p.updates.iter().filter_map(|u| match u {
+            Update::Navigate { to, .. } => Some(to.url.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(to, ["http://a.test/in/x"]);
+        // Relative to the URL that script has just given the document.
+        p.updates.clear();
+        p.eval("{ const a = document.createElement('a'); a.href = 'y'; document.body.append(a); history.pushState(0, '', '/deep/er'); a.click() } 0");
+        p.live(100);
+        assert!(p.updates.iter().any(|u| matches!(u, Update::Navigate { to, .. } if to.url == "http://a.test/deep/y")));
+    });
+}
+
 /// A `blob:` URL is a last word too, if it stands for something.
 #[test]
 fn a_blob_can_be_the_last_word() {

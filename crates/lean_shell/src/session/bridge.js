@@ -10,7 +10,7 @@
 // documents of its origin. So what is used after the start is taken here, and
 // what decides something does without methods of arrays, strings and regular
 // expressions, and without `[a, b] = list`. `href`, `navigate`,
-// `internals` and `native` are those of the prelude, and so are `Map` and
+// `holdBlob`, `internals` and `native` are those of the prelude, and so are `Map` and
 // `WeakMap`, which have methods of their own.
 (function (name, probe, seenAtFirst) {
   'use strict';
@@ -67,9 +67,14 @@
     return root;
   });
   // Clicks made by script follow links and submit forms too.
+  // The browser does that once the script is done, with what the link says now.
+  const follow = (target) => {
+    const blob = tellHost('activate', target);
+    if (blob !== undefined) holdBlob(blob, target);
+  };
   method(targets, 'dispatchEvent', function dispatchEvent(event) {
     const go = apply(send, this ?? window, [event]);
-    if (go && event.type === 'click') tellHost('activate', this);
+    if (go && event.type === 'click') follow(this);
     return go;
   });
   const click = window.HTMLElement.prototype.click;
@@ -78,7 +83,7 @@
     const kind = this.localName === 'input' && this.type;
     if (kind === 'checkbox' || kind === 'radio') return void apply(click, this, []);
     const event = new PointerEvent('click', { bubbles: true, cancelable: true, composed: true, view: window });
-    if (apply(send, this, [event])) tellHost('activate', this);
+    if (apply(send, this, [event])) follow(this);
   });
 
   // ----- navigation -----

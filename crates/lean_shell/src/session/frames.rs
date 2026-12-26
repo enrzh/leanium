@@ -4,6 +4,7 @@
 use std::time::{Duration, Instant};
 
 use lean_dom::NodeId;
+use lean_js::BlobData;
 use lean_ipc::far_frame;
 use lean_layout::HitResult;
 use lean_paint::Rect;
@@ -407,6 +408,15 @@ impl PageSession<'_> {
             lead.and_then(|l| services.frames.lead(l))
         };
         self.updates.extend(own.map(|(to, _)| Update::Navigate { to, new_tab: false, replace: false }));
+    }
+
+    /// Has the frame of this document show what script has made under a `blob:` URL.
+    pub(super) fn lead_to_made(&mut self, url: Url, data: BlobData, referrer: Option<ReferrerPolicy>) {
+        let to = self.navigation(url.clone(), None, referrer, false);
+        let services = self.services.borrow();
+        let lead = Asker::of(&services).lead(Whom::Window(services.frames.seat.me), to, Step::New, false);
+        // Only for a frame, and the page is none.
+        let _ = lead.and_then(|l| services.frames.lead(l.to_made(&services, url, data)));
     }
 
     /// Runs the script in an address that this document has, in the document that
