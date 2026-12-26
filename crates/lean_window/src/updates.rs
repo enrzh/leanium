@@ -586,6 +586,20 @@ mod tests {
         assert!(!kept.2.is_empty(), "what has come is kept");
     }
 
+    /// The version before this one may come back and read what this one has written, and the other
+    /// way round, see tools/UPDATES.md. So the file of the first release is read for ever, and lines
+    /// that nobody knows yet change nothing.
+    #[test]
+    fn the_version_before_can_read_it() {
+        let first = "leanium-updates-set 1\nlook on\nasked on\nmade 5\ntried 6\nfailed off\n";
+        for text in [first.to_owned(), format!("{first}colour green\nword\n"), first.replace("look on", "since 7\nlook on")] {
+            let s = State::parse(text.as_bytes());
+            assert_eq!((s.on, s.asked, s.made, s.tried, s.failed), (true, true, 5, 6, false), "{text}");
+        }
+        let now = State { on: true, asked: true, made: 5, tried: 6, ..State::default() }.to_bytes();
+        assert!(String::from_utf8(now).unwrap().starts_with(first), "what is new comes after what is known");
+    }
+
     #[test]
     fn a_question_that_is_out_of_sight_does_not_lapse() {
         let (mut q, whole, start) = (Question::default(), Duration::from_secs(120), Instant::now());

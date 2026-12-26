@@ -15,3 +15,11 @@ For each release:
 8. Upload the archives first and `updates.list` last. A version that is out is never changed; a bad one is taken out of the list at once (whoever has it waiting for the next start drops it with the next look) and followed by a higher one.
 9. Without a release, make and upload a new list before 90 days are over (step 7 again with the same app and `DIR`; the archive comes out the same). An old list counts for nothing, so that nobody can hold a version back.
 10. Try the first update with a copy of the app in a folder of your own and a list on a server of your own before anybody else gets it.
+
+## Rules for every version
+
+A new version that does not run well goes back to the one before, after it may have written to the profile. So:
+
+* What a version writes into the profile, the version before it must be able to read without losing anything: new lines or fields that the old one passes over, never another first line or another meaning. A format is changed in two releases: the first one reads both, the next one writes the new one.
+* The same holds for `step` and `refused` beside the app: the guard is a program of the old version and reads what the new one writes.
+* Whoever changes a format adds a file of the last release to its test, as `the_version_before_can_read_it` in `lean_window/src/updates.rs` has it.
