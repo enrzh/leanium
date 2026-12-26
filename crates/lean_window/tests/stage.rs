@@ -32,6 +32,17 @@ o.onclick = () => document.exitPictureInPicture().catch((e) => say(e.name));
 v.requestVideoFrameCallback(() => v.requestPictureInPicture().catch((e) => say(e.name)));
 </script>";
 
+/// Two films. The second one is wanted a moment after its click.
+const TWO: &str = "<!doctype html><title>-</title><style>*{margin:0;border:0}button,video{display:block;width:200px;height:50px}</style>
+<button id=b>one</button><button id=o>two</button><video id=v src=/red.mp4 muted loop autoplay></video><video id=w src=/red.mp4 muted loop autoplay></video>
+<script>
+const no = (e) => { document.title = e.name; };
+b.onclick = () => v.requestPictureInPicture().catch(no);
+o.onclick = () => setTimeout(() => w.requestPictureInPicture().catch(no), 300);
+let left = 2;
+for (const film of [v, w]) film.requestVideoFrameCallback(() => { if (--left === 0) document.title = 'ready'; });
+</script>";
+
 fn serve() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let at = format!("http://{}", listener.local_addr().unwrap());
@@ -41,6 +52,8 @@ fn serve() -> String {
             let n = stream.read(&mut head).unwrap_or(0);
             let (kind, body): (_, &[u8]) = if head[..n].starts_with(b"GET /red.mp4 ") {
                 ("video/mp4", include_bytes!("../../lean_shell/tests/data/red.mp4"))
+            } else if head[..n].starts_with(b"GET /two ") {
+                ("text/html", TWO.as_bytes())
             } else {
                 ("text/html", PAGE.as_bytes())
             };
@@ -186,5 +199,21 @@ fn a_film_in_a_small_window() {
         t.b.navigate("about:blank", Instant::now());
         t.until("nothing", |t| t.tools.film.lock().unwrap().is_none() && t.tools.playing.lock().unwrap().is_none());
         assert_eq!(*t.tools.told.lock().unwrap() == 0, private, "the system hears nothing of a private window");
+    }
+}
+
+#[test]
+fn a_second_wish_that_is_refused_ends_the_first() {
+    for page_processes in [false, true] {
+        let at = serve();
+        let mut t = Bench::new(page_processes, false);
+        t.open(&format!("{at}/two"));
+        t.titled("ready");
+        t.click(25.0);
+        t.until("the window", |t| t.tools.film.lock().unwrap().is_some());
+        // The page has the click for this, but the user is somewhere else when it asks.
+        t.click(75.0);
+        t.b.set_in_front(false);
+        t.until("the end of the window", |t| t.tools.film.lock().unwrap().is_none());
     }
 }

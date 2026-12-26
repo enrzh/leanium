@@ -283,11 +283,17 @@ impl Browser {
         let (front, since) = (index == self.active && self.in_front, self.in_front_since);
         let shown = self.tabs.get_mut(index).and_then(|t| t.shown.as_mut()).filter(|_| !from_loading && front);
         let touched = shown.and_then(|s| s.touched.take()).filter(|at| *at >= since && now.saturating_duration_since(*at) < ACTIVATION);
-        let (Some(stage), Some(page), Some(_)) = (stage, page, touched) else { return self.answer_wish(index, from_loading, number, None) };
+        let (Some(stage), Some(page)) = (stage, page) else { return self.answer_wish(index, from_loading, number, None) };
         {
             let mut list = stage.list();
-            // The one that is there makes room, and hears of it.
-            stage.close(&mut list, true);
+            // The one that is there makes room, and hears of it. If it is of the same page, that has
+            // given it up already, whatever comes of the new wish.
+            if touched.is_some() || list.small.as_ref().is_some_and(|s| s.page == page) {
+                stage.close(&mut list, true);
+            }
+            if touched.is_none() {
+                return self.answer_wish(index, from_loading, number, None);
+            }
             let site = origin.split_once("://").map_or(origin, |o| o.1).to_owned();
             list.small = Some(Small { page, number, site });
         }
