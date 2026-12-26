@@ -58,8 +58,7 @@ fn shot(options: &str, script: &str) -> Option<(String, Pixmap)> {
     let p = doc.descendants(doc.root()).find(|&n| doc.tag_name(n) == Some("p")).unwrap();
     let text = doc.text_content(p);
     if text == "none;" {
-        // On a machine that only builds there may be no graphics processor.
-        eprintln!("there is no graphics processor: nothing was tested");
+        assert!(!lean_paint::webgl::available(), "a context was expected");
         return None;
     }
     Some((text, Pixmap::decode_png(&c.png).unwrap()))

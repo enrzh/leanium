@@ -556,7 +556,7 @@ impl Context {
                 let stage = if shader.kind == VERTEX_SHADER { Stage::Vertex } else { Stage::Fragment };
                 let known: &[&str] = if derivatives { &["GL_OES_standard_derivatives"] } else { &[] };
                 // A page's thread may not have the stack for what is within each other in a shader.
-                let done = stacker::maybe_grow(STACK / 2, STACK, || translate(stage, &shader.source, known));
+                let done = stacker::maybe_grow(STACK, STACK + (1 << 20), || translate(stage, &shader.source, known));
                 (shader.done, shader.log) = match done {
                     Ok(done) => (Some(Rc::new(done)), String::new()),
                     Err(log) => (None, log),

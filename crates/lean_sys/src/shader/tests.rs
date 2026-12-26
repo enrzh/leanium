@@ -8,7 +8,7 @@ const FRAGMENT: &str = "precision mediump float; varying vec2 v; uniform sampler
 /// With the stack that the translator wants, which the threads of tests do not have.
 fn run(stage: Stage, source: &str) -> Result<Shader, String> {
     std::thread::scope(|s| {
-        let work = std::thread::Builder::new().stack_size(32 << 20).spawn_scoped(s, || translate(stage, source, &[]));
+        let work = std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(s, || translate(stage, source, &[]));
         work.unwrap().join().unwrap()
     })
 }
@@ -102,11 +102,14 @@ fn a_call_is_there_once() {
 #[test]
 fn the_result_does_not_grow_with_what_is_indexed() {
     // Each function has the one before in the index of a structure with many registers.
-    let mut source = String::from("struct S { vec4 a[255]; }; uniform S s[4]; int f0() { return 1; }\n");
-    let short = "S x = s[f0()];";
-    source += &format!("int f1() {{ {short} return int(x.a[0].x); }}\nvoid main() {{ gl_FragColor = vec4(float(f1())); }}");
-    let t = text(&source);
-    assert!(t.len() < 48 << 10, "{}", t.len());
+    let nested = |registers: u32| {
+        let mut source = format!("struct S {{ vec4 a[{registers}]; }}; uniform S s[4]; int f0() {{ return 1; }}\n");
+        for i in 1..12 {
+            source += &format!("int f{i}() {{ return int(s[f{0}()].a[f{0}()].x); }}\n", i - 1);
+        }
+        text(&(source + "void main() { gl_FragColor = vec4(float(f3())); }")).len()
+    };
+    assert!(nested(255) < nested(2) + 200, "{} {}", nested(255), nested(2));
     // The same uniform many times.
     let mut body = String::new();
     for _ in 0..100 {
