@@ -75,6 +75,7 @@ mod marks;
 mod menu;
 mod outside;
 mod passwords;
+mod luggage;
 mod permissions;
 mod pinch;
 mod print;
@@ -444,6 +445,8 @@ struct Tab {
     released: bool,
     /// It need not be asked again while the window is being closed.
     agreed: bool,
+    /// What its last window had for it, while it is on its way to another one.
+    luggage: Option<luggage::Luggage>,
     /// Its page wants something that needs a word of the user.
     wish: Option<permissions::Question>,
     /// It leads to another program.

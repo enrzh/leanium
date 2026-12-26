@@ -17,7 +17,7 @@
 //! | `end` swap, `drop` swap | it takes the place of the file, or not | |
 //!
 //! A handle is its number, `f` or `d`, and its name. The page never learns where anything is. The
-//! numbers are those of one page and end with it. Nothing leads out of what the user has chosen:
+//! numbers are those of one page, end with it, and are never given to another one. Nothing leads out of what the user has chosen:
 //! no link is followed, and names have no way in them. Places that belong to the system or to
 //! other programs cannot be chosen.
 
@@ -31,6 +31,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Most that one page knows at once.
 const MAX_KNOWN: usize = 100_000;
+/// So many numbers are kept for each page, more than that. Script can count to 2^53.
+const NUMBERS: u64 = 1 << 20;
 /// Most files that it writes at once, and the largest.
 const MAX_SWAPS: usize = 64;
 const MAX_SIZE: u64 = 16 << 30;
@@ -120,6 +122,9 @@ struct Known {
 #[derive(Debug, Default)]
 pub(crate) struct Shelf {
     home: Option<PathBuf>,
+    /// The number of the first one. No other shelf has the same numbers: whatever becomes of this
+    /// one, a handle never means a file that the user has chosen for something else.
+    first: u64,
     all: Vec<Known>,
     numbers: HashMap<PathBuf, usize>,
     /// What the user lets it change, with all that is inside.
@@ -129,7 +134,9 @@ pub(crate) struct Shelf {
 impl Shelf {
     /// An empty one, for a user whose home is there.
     pub fn new(home: Option<PathBuf>) -> Shelf {
-        Shelf { home: home.and_then(|h| h.canonicalize().ok()), ..Shelf::default() }
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let first = LAST.fetch_add(1, Ordering::Relaxed).saturating_mul(NUMBERS);
+        Shelf { home: home.and_then(|h| h.canonicalize().ok()), first, ..Shelf::default() }
     }
 
     /// The words for one that the page may know. `None` if it has too many.
@@ -145,11 +152,12 @@ impl Shelf {
             }
         };
         self.all.get_mut(number)?.is_folder = is_folder;
-        Some(format!("{number} {} {name}", if is_folder { 'd' } else { 'f' }))
+        Some(format!("{} {} {name}", self.first.saturating_add(number as u64), if is_folder { 'd' } else { 'f' }))
     }
 
     fn get(&self, number: &str) -> Result<Known, Fault> {
-        number.parse().ok().and_then(|n: usize| self.all.get(n)).cloned().ok_or(BROKEN)
+        let place = number.parse().ok().and_then(|n: u64| usize::try_from(n.checked_sub(self.first)?).ok());
+        place.and_then(|n| self.all.get(n)).cloned().ok_or(BROKEN)
     }
 
     fn may_change(&self, path: &Path) -> bool {
@@ -568,7 +576,7 @@ mod tests {
     #[test]
     fn a_folder_is_read_and_changed_only_as_the_user_says() {
         let dir = scratch("folder");
-        let shelf = Mutex::new(Shelf::new(Some(dir.join("nobody"))));
+        let shelf = Mutex::new(Shelf { first: 0, ..Shelf::new(Some(dir.join("nobody"))) });
         let mut worker = Worker::default();
         assert_eq!(said(lock(&shelf).choose(vec![dir.join("in")], Choice::Folder)), "0 d in");
         let mut ask = |words: &str| said(worker.work(&shelf, words));
@@ -599,7 +607,7 @@ mod tests {
     #[test]
     fn a_file_changes_only_in_the_end() {
         let dir = scratch("file");
-        let shelf = Mutex::new(Shelf::new(None));
+        let shelf = Mutex::new(Shelf { first: 0, ..Shelf::new(None) });
         let mut worker = Worker::default();
         assert_eq!(said(lock(&shelf).choose(vec![dir.join("in/a.txt")], Choice::Save)), "0 f a.txt");
         let ask = |worker: &mut Worker, words: &str| said(worker.work(&shelf, words));
@@ -619,6 +627,17 @@ mod tests {
         assert_eq!(said(lock(&shelf).choose(vec![dir.join("new.txt")], Choice::Save)), "1 f new.txt");
         assert!(dir.join("new.txt").exists());
         assert_eq!(said(lock(&shelf).choose(Vec::new(), Choice::Open)), "!AbortError");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn no_two_pages_have_the_same_numbers() {
+        let dir = scratch("numbers");
+        let (mut one, mut two) = (Shelf::new(None), Shelf::new(None));
+        let number = |shelf: &mut Shelf, name: &str| said(shelf.choose(vec![dir.join(name)], Choice::Open)).split(' ').next().unwrap().to_owned();
+        let (a, b) = (number(&mut one, "in/a.txt"), number(&mut two, "secret"));
+        assert!(a != b && one.about(&b).is_none() && two.about(&a).is_none());
+        assert_eq!((one.about(&a).unwrap().0, two.about(&b).unwrap().0), ("a.txt".into(), "secret".into()));
         fs::remove_dir_all(&dir).unwrap();
     }
 

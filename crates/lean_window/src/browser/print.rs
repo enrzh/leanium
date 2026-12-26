@@ -36,6 +36,17 @@ pub(super) struct State {
     ready: Option<Print>,
 }
 
+impl State {
+    /// Whether this page is to be printed, for another window.
+    pub(super) fn take_asked(&mut self, page: PageId) -> Option<(PageId, Instant)> {
+        self.asked.take_if(|a| a.0 == page)
+    }
+
+    pub(super) fn put_asked(&mut self, asked: (PageId, Instant)) {
+        self.asked = Some(asked);
+    }
+}
+
 impl Browser {
     /// Prints the page in front, or saves it as a PDF file where there is no dialog.
     pub(super) fn print_page(&mut self, now: Instant) {

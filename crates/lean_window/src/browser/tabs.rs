@@ -224,11 +224,14 @@ impl Browser {
                 self.enter_tab(now);
                 self.load(0, *to, super::Kind::New, now);
             }
-            What::Tabs(tabs, active) => {
+            What::Tabs(mut tabs, active) => {
                 self.active = active.min(tabs.len().saturating_sub(1));
-                self.tabs = tabs;
                 // They may come from another window.
-                self.tabs.iter().for_each(|t| t.tell(&self.inbox));
+                for t in &mut tabs {
+                    t.tell(&self.inbox);
+                    self.unpack(t);
+                }
+                self.tabs = tabs;
                 self.settle_row();
                 self.enter_tab(now);
             }
@@ -370,6 +373,7 @@ impl Browser {
     fn give_away(&mut self, tab: TabNumber, now: Instant) -> Option<Tab> {
         let index = self.tabs.iter().position(|t| t.number == tab)?;
         self.close_menu();
+        self.pack(index);
         let was_front = index == self.active;
         if was_front {
             self.leave_tab(now);
@@ -396,7 +400,7 @@ impl Browser {
             self.tell("Tabs stay in windows of their own kind, private or not".into());
             return false;
         }
-        let Some(tab) = self.give_away(thrown.tab, now) else { return false };
+        let Some(mut tab) = self.give_away(thrown.tab, now) else { return false };
         if self.tabs.is_empty() {
             self.quit = Quit::Now;
         }
@@ -405,6 +409,7 @@ impl Browser {
         to.close_menu();
         to.leave_tab(now);
         tab.tell(&to.inbox);
+        to.unpack(&mut tab);
         to.active = at.min(to.tabs.len());
         to.tabs.insert(to.active, tab);
         to.settle_row();

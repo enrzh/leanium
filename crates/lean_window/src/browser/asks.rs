@@ -41,7 +41,7 @@ impl Tab {
     }
 
     /// Since when a question is in sight.
-    fn since(&mut self, which: Which) -> Option<&mut Option<Instant>> {
+    pub(super) fn since(&mut self, which: Which) -> Option<&mut Option<Instant>> {
         match which {
             Which::Password => self.question.as_mut().map(|q| &mut q.since),
             Which::Permission => self.wish.as_mut().map(|q| &mut q.since),

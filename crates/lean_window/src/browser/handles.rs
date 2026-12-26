@@ -51,7 +51,7 @@ end run";
 }
 
 /// What one page has.
-struct Drawer {
+pub(super) struct Drawer {
     page: PageId,
     shelf: Arc<Mutex<Shelf>>,
     /// Orders for its thread, once there is one.
@@ -71,6 +71,17 @@ pub(super) struct State {
 }
 
 impl Browser {
+    /// What this page has, for another window.
+    pub(super) fn take_drawer(&mut self, page: PageId) -> Option<Drawer> {
+        let all = &mut self.handles.drawers;
+        all.iter().position(|d| d.page == page).map(|at| all.swap_remove(at))
+    }
+
+    /// That comes from another window, with all that is under way: the threads answer to it.
+    pub(super) fn put_drawer(&mut self, drawer: Drawer) {
+        self.handles.drawers.push(drawer);
+    }
+
     fn drawer(&mut self, page: PageId) -> &mut Drawer {
         let all = &mut self.handles.drawers;
         let at = all.iter().position(|d| d.page == page).unwrap_or_else(|| {

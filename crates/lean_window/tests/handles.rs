@@ -6,10 +6,10 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use lean_window::input::Mods;
+use lean_window::input::{parse_key, Mods};
 use lean_window::ui::HEIGHT;
 use lean_window::{Browser, Chooser, FolderChooser, Options, Saver};
 
@@ -59,6 +59,8 @@ struct Bench {
     pixels: Vec<u32>,
     wake: Receiver<()>,
     dir: PathBuf,
+    /// What the user chooses next.
+    next: Arc<Mutex<PathBuf>>,
 }
 
 impl Drop for Bench {
@@ -68,8 +70,8 @@ impl Drop for Bench {
 }
 
 impl Bench {
-    fn new(page_processes: bool) -> Bench {
-        let dir = std::env::temp_dir().join(format!("lean_window-files-{page_processes}-{}", std::process::id()));
+    fn new(name: &str, page_processes: bool) -> Bench {
+        let dir = std::env::temp_dir().join(format!("lean_window-files-{name}-{page_processes}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("in/deep")).unwrap();
         std::fs::write(dir.join("in/a.txt"), "one").unwrap();
@@ -78,16 +80,36 @@ impl Bench {
         let waker = Arc::new(move || {
             let _ = tx.send(());
         });
-        let (file, folder, new) = (dir.join("in/a.txt"), dir.join("in"), dir.clone());
+        let next = Arc::new(Mutex::new(dir.join("in/a.txt")));
+        let (file, folder, new) = (next.clone(), dir.join("in"), dir.clone());
         let options = Options {
             page_processes,
             page_program: page_processes.then(|| env!("CARGO_BIN_EXE_leanium-page").into()),
-            chooser: Some(Chooser(Arc::new(move |_| vec![file.clone()]))),
+            chooser: Some(Chooser(Arc::new(move |_| vec![file.lock().unwrap().clone()]))),
             saver: Some(Saver(Arc::new(move |name| Some(new.join(name))))),
             folders: Some(FolderChooser(Arc::new(move |_| Some(folder.clone())))),
+            windows: true,
             ..Options::default()
         };
-        Bench { b: Browser::new(options, SIZE, 1.0, waker), pixels: vec![0; (SIZE.0 * SIZE.1) as usize], wake, dir }
+        Bench { b: Browser::new(options, SIZE, 1.0, waker), pixels: vec![0; (SIZE.0 * SIZE.1) as usize], wake, dir, next }
+    }
+
+    /// The tab in front gets a window of its own, which is the one that is looked at from now on.
+    /// Returns the old one.
+    fn move_tab(&mut self) -> Browser {
+        let (key, mods) = parse_key("cmd+alt+t").unwrap();
+        self.b.key(&key, mods, Instant::now());
+        assert!(self.b.choose_menu("Move Tab to New Window", Instant::now()), "{:?}", self.b.menu());
+        let wish = self.b.take_wish().expect("a window");
+        let new = self.b.house().open(wish, SIZE, 1.0);
+        std::mem::replace(&mut self.b, new)
+    }
+
+    /// Opens a page in another tab.
+    fn open_beside(&mut self, url: &str) {
+        self.b.open_tab(url, false, Instant::now());
+        self.step();
+        self.until("the page", |t| t.b.complete() && !t.b.loading() && t.b.url() == url);
     }
 
     fn step(&mut self) {
@@ -135,7 +157,7 @@ impl Bench {
 fn a_page_has_the_files_that_the_user_gives_it() {
     for page_processes in [false, true] {
         let at = serve();
-        let mut t = Bench::new(page_processes);
+        let mut t = Bench::new("gives", page_processes);
         t.open(&format!("{at}/early"));
         t.titled("1 NotAllowedError");
         t.click(OPEN);
@@ -168,5 +190,40 @@ fn a_page_has_the_files_that_the_user_gives_it() {
         t.click(WRITE);
         t.titled("1 TypeError");
         assert_eq!(std::fs::read_dir(t.dir.join("in")).unwrap().count(), 3, "no file is left that was not written to its end");
+    }
+}
+
+#[test]
+fn files_go_along_to_another_window() {
+    for page_processes in [false, true] {
+        let at = serve();
+        let mut t = Bench::new("moves", page_processes);
+        t.open(&format!("{at}/early"));
+        t.open_beside(&format!("{at}/"));
+        t.click(OPEN);
+        t.titled("1 a.txt one prompt");
+        t.click(WRITE);
+        t.asked(&at, "a.txt");
+        assert!(t.b.answer_permission(true));
+        t.titled("2 one+more");
+        t.b.eval("globalThis.first = file; first.createWritable().then(async (w) => { globalThis.begun = w; await w.write('under way'); say('begun'); }); 0");
+        t.titled("3 begun");
+        let old = t.move_tab();
+        // What was begun there ends here.
+        t.b.eval("begun.close().then(() => say('closed'), (e) => say(e.name)); 0");
+        t.titled("4 closed");
+        assert_eq!(std::fs::read_to_string(t.dir.join("in/a.txt")).unwrap(), "under way");
+        // What is chosen here is not taken for what was chosen there.
+        *t.next.lock().unwrap() = t.dir.join("in/deep/b.txt");
+        t.click(OPEN);
+        t.titled("5 b.txt two prompt");
+        t.click(WRITE);
+        t.asked(&at, "b.txt");
+        assert!(t.b.answer_permission(true));
+        t.titled("6 two+more");
+        t.b.eval("put(first, '!').then(say, (e) => say(e.name)); 0");
+        t.titled("7 under way!");
+        assert_eq!(std::fs::read_to_string(t.dir.join("in/deep/b.txt")).unwrap(), "two+more");
+        drop(old);
     }
 }
