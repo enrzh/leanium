@@ -943,6 +943,7 @@
   // `around` is the way to the root for a target that is no node but has one.
   const dispatch = (target, event, trusted, I = internals, around = undefined) => {
     const type = event.type;
+    if (trusted && type === 'input' && target instanceof Element) userEdited.add(target);
     const name = onName(type);
     let nodes = native.eventPath(target, name);
     if (nodes === false) {

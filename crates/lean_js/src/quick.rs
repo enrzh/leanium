@@ -286,7 +286,7 @@ fn set_same(q: Quick, state: &State, old: &str) -> Answer {
     }
     // What an element loads is loaded again.
     let name = state.strings.known_atom(&q, &state.doc, q.arg(0)?)?;
-    (!crate::media::is_source(state.doc.tag(q.node()?), name)).then_some(())
+    (!state.clears_target(name, old) && !crate::media::is_source(state.doc.tag(q.node()?), name)).then_some(())
 }
 
 #[inline(always)]

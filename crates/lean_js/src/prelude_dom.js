@@ -1977,6 +1977,7 @@
       const of = referred?.get(e);
       if (of !== undefined) delete of[attribute];
     };
+    internals.clearTarget = none;
     const around = (e, other) => {
       const root = other.getRootNode();
       for (let r = e.getRootNode(); r; r = r.host?.getRootNode()) if (r === root) return true;
@@ -2000,9 +2001,15 @@
       of[attribute] = listMap(list, (x) => new WeakRef(x));
     };
     // For `popoverTargetElement` and `commandForElement` too.
-    internals.elementNamed = (e, attribute) => named(e, attribute)?.[0] ?? null;
+    internals.elementNamed = (e, attribute) => {
+      const id = ownAttr(e, attribute);
+      if (!id) return named(e, attribute)?.[0] ?? null;
+      const root = e.getRootNode();
+      if (root.nodeType !== 1) return root.getElementById?.(id) ?? null;
+      return root.id === id ? root : root.querySelector('#' + CSS.escape(id));
+    };
     internals.nameElement = (e, attribute, to) => {
-      if (to === null || to === undefined) dropAttr(e, attribute);
+      if (to === null || to === undefined) { none(e, attribute); dropAttr(e, attribute); }
       else refer(e, attribute, [to]);
     };
     let shown;
@@ -2183,22 +2190,23 @@
   const clicking = atWork(() => new Set());
   const clickOn = function () {
     const type = this.localName === 'input' ? this.type : '';
-    const old = this.checked;
+    const old = readControl(this, 'checked');
     const mixed = type === 'checkbox' && internals.isMixed(this);
     if (mixed) internals.setMixed(this, false);
-    if (type === 'checkbox') this.checked = !old;
-    if (type === 'radio') this.checked = true;
+    if (type === 'checkbox') writeControl(this, 'checked', !old);
+    if (type === 'radio') writeControl(this, 'checked', true);
     const event = new (the('PointerEvent'))('click', { bubbles: true, cancelable: true, composed: true });
     const kept = dispatch(this, event, false);
     if (type === 'checkbox' || type === 'radio') {
       if (!kept) {
-        this.checked = old;
+        writeControl(this, 'checked', old);
         if (mixed) internals.setMixed(this, true);
-      } else if (this.checked !== old) {
+      } else if (readControl(this, 'checked') !== old) {
         dispatch(this, new Event('input', { bubbles: true, composed: true }), true);
         dispatch(this, new Event('change', { bubbles: true }), true);
       }
     }
+    if (kept) internals.activateButton(this);
     if (kept && /^(?:color|date|datetime-local|file|month|time|week)$/.test(type)) rare(8).activation(2, this);
   };
   define(HTMLElement.prototype, {
@@ -2222,7 +2230,7 @@
     get innerText() { return renderedText(this); },
     set innerText(text) {
       if (apply(localNameOf, this, []) === 'script') return void rare(8).setScriptText(this, text, 'HTMLScriptElement innerText');
-      this.replaceChildren(textLines(text === null ? '' : text));
+      this.replaceChildren(textLines(text === null ? '' : text, this.ownerDocument));
     },
     get outerText() { return renderedText(this); },
     set outerText(text) { replaceByText(this, text); },
@@ -2807,6 +2815,12 @@
   // Called by native code: 0 connected, 1 disconnected, 2 attribute, 3 made as
   // a copy, 4 moved by `moveBefore`, 5 came from another document.
   const reactions = (element, kind, name, old, space) => {
+    if (kind === 2 && space === null && (name === 'popovertarget' || name === 'commandfor')) {
+      internals.clearTarget?.(element, name);
+    }
+    if (kind === 2 && space === null && apply(localNameOf, element, []) === 'input') {
+      inputAttributeChanged(element, name);
+    }
     const definition = definitionOf(element);
     if (definition === undefined) {
       if (kind === 2 && space === null && element.localName === 'canvas') canvasParts?.resized(element);

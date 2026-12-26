@@ -3,12 +3,12 @@
   // and `text-transform`. Not looked at: `::first-line` and `::first-letter`.
 
   // The text nodes and `<br>`s that setting `innerText` or `outerText` makes.
-  function textLines(text) {
-    const fragment = document.createDocumentFragment();
+  function textLines(text, owner) {
+    const fragment = owner.createDocumentFragment();
     const lines = `${text}`.split(/\r\n|\r|\n/);
     for (let i = 0; i < lines.length; i++) {
-      if (i) fragment.appendChild(document.createElement('br'));
-      if (lines[i]) fragment.appendChild(document.createTextNode(lines[i]));
+      if (i) fragment.appendChild(owner.createElement('br'));
+      if (lines[i]) fragment.appendChild(owner.createTextNode(lines[i]));
     }
     return fragment;
   }
@@ -18,8 +18,9 @@
     if (!parent) throw new DOMException('the element has no parent', 'NoModificationAllowedError');
     const next = element.nextSibling;
     const previous = element.previousSibling;
-    const fragment = textLines(text === null ? '' : text);
-    if (!fragment.firstChild) fragment.appendChild(document.createTextNode(''));
+    const owner = element.ownerDocument;
+    const fragment = textLines(text === null ? '' : text, owner);
+    if (!fragment.firstChild) fragment.appendChild(owner.createTextNode(''));
     element.replaceWith(fragment);
     const join = (node) => {
       const after = node?.nodeType === 3 ? node.nextSibling : null;
@@ -39,7 +40,11 @@
     const css = (element, name) => native.computed(element, name);
     // Not being rendered: all of the text, as it is in the tree.
     if (!root.isConnected) return root.textContent;
+    let childOfAncestor = null;
     for (let e = root; e; e = e.assignedSlot ?? e.parentElement ?? e.getRootNode().host) {
+      if (e !== root && (css(e, 'content-visibility') === 'hidden'
+        || (e.localName === 'details' && !e.open && childOfAncestor !== e.querySelector(':scope > summary')))) return root.textContent;
+      childOfAncestor = e;
       const display = css(e, 'display');
       if (display === undefined || display === 'none' || (e !== root && closed.test(e.localName))) return root.textContent;
     }
@@ -50,9 +55,10 @@
     let breaks = 0;
     let space = false;
     let start = true;
-    // Rows seen in the table, and cells seen in the row.
-    let rows = 0;
-    let cells = 0;
+    // A visible row or cell contributes a separator if another follows,
+    // even when that following box has hidden text.
+    let rows = false;
+    let cells = false;
     const flush = () => {
       if (breaks && out !== '') out += breaks === 2 ? '\n\n' : '\n';
       breaks = 0;
@@ -74,7 +80,10 @@
       const how = style.transform;
       if (how === 'uppercase' || how === 'lowercase') {
         const lang = style.element.closest('[lang]')?.getAttribute('lang');
-        if (lang && /^(?:tr|az|lt)\b/i.test(lang)) return how === 'uppercase' ? text.toLocaleUpperCase(lang) : text.toLocaleLowerCase(lang);
+        if (lang && /^(?:tr|az|lt)(?:-|$)/i.test(lang)) {
+          const language = apply(cut, lang, [0, 2]);
+          return how === 'uppercase' ? text.toLocaleUpperCase(language) : text.toLocaleLowerCase(language);
+        }
         return how === 'uppercase' ? text.toUpperCase() : text.toLowerCase();
       }
       if (how === 'capitalize' && wordStart) return text.replace(/[a-z\u00c0-\u024f\u0370-\u1fff]/i, (c) => c.toUpperCase());
@@ -128,11 +137,13 @@
         if (/^(?:defs|clipPath|mask|marker|pattern|symbol|title|desc|metadata|style|script)$/.test(name)) return;
         text = name === 'foreignObject' ? true : name === 'text' || (svgText === true && name !== 'svg') ? true : false;
       } else text = true;
+      if (css(element, 'content-visibility') === 'hidden') return;
       const details = element.localName === 'details' && !element.open;
+      const summary = details ? element.querySelector(':scope > summary') : null;
       const host = element.shadowRoot;
       // By the siblings, as an index into `childNodes` may count from the start.
       for (let child = element.lastChild; child; child = child.previousSibling) {
-        if (details && child !== element.querySelector(':scope > summary')) continue;
+        if (details && child !== summary) continue;
         if (host && !child.assignedSlot) continue;
         listPush(todo, { node: child, style, inSelect, svgText: text, end: null });
       }
@@ -159,8 +170,8 @@
       // The options of a `<select>` have no boxes of their own.
       if (inSelect && html && name === 'option') {
         block(1);
-        collapsed(node.text, item.style);
-        block(1);
+        listPush(todo, { end: () => block(1) });
+        enter(node, item.style, false, true);
         continue;
       }
       const display = css(node, 'display') ?? (node.namespaceURI === SVG ? 'inline' : 'none');
@@ -189,16 +200,18 @@
         }
       }
       if (display === 'table-row') {
-        if (rows++ && visible) hard('\n');
+        if (rows) hard('\n');
+        rows = visible;
         const outer = cells;
-        cells = 0;
+        cells = false;
         listPush(ends, () => { cells = outer; });
       } else if (display === 'table-cell') {
-        if (cells++ && visible) hard('\t');
+        if (cells) hard('\t');
+        cells = visible;
       } else if (display === 'table' || display === 'inline-table') {
         const outer = [rows, cells];
-        rows = 0;
-        cells = 0;
+        rows = false;
+        cells = false;
         listPush(ends, () => { rows = outer[0]; cells = outer[1]; });
       }
       // A box in a line that is one piece: spaces around it stay.

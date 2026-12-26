@@ -124,6 +124,10 @@ fn text_is_rtl(doc: &Document, id: NodeId) -> bool {
     if doc.tag(id) == Some(atoms::INPUT) {
         return doc.current_value(id).and_then(first) == Some(true);
     }
+    // What is typed into a <textarea>. Until then its text counts.
+    if let Some(typed) = doc.typed_value(id) {
+        return first(typed) == Some(true);
+    }
     let mut at = doc.first_child(id);
     while let Some(n) = at {
         let skip = match doc.is_element(n) {

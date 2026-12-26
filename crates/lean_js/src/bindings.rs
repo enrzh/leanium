@@ -2424,6 +2424,7 @@ fn set_attribute_of<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, own: bool) {
                 let same = state.doc.attr(node, name) == Some(value)
                     && !(name == atoms::STYLE && state.policy.on)
                     && !state.hears_of_attributes()
+                    && !state.clears_target(name, value)
                     && !value.contains('\u{FFFD}');
                 state.strings.same_attribute = same;
                 if same {

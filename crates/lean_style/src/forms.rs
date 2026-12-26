@@ -311,6 +311,9 @@ fn time(text: &str) -> Option<f64> {
 fn is_empty(doc: &Document, node: NodeId, tag: Option<Atom>) -> bool {
     match tag {
         Some(a::TEXTAREA) => {
+            if let Some(value) = doc.typed_value(node) {
+                return value.is_empty();
+            }
             // The text right in it; what scripts put in elements there is none.
             let mut all = doc.children(node);
             all.all(|n| !doc.is_text(n) || doc.text(n).is_none_or(str::is_empty))
@@ -437,7 +440,9 @@ fn is_valid(
             return step.is_none().then_some(true);
         }
         let step = step.and_then(number).filter(|s| *s > 0.0).unwrap_or(1.0);
-        let base = doc.attr(node, a::MIN).and_then(number).unwrap_or(0.0);
+        // Steps begin at `min`, else at the value of the markup.
+        let base = doc.attr(node, a::MIN).and_then(number);
+        let base = base.or_else(|| doc.attr(node, a::VALUE).and_then(number)).unwrap_or(0.0);
         let steps = (v - base) / step;
         return Some((steps - steps.round()).abs() < 1e-6 * steps.abs().max(1.0));
     }

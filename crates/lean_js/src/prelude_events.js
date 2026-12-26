@@ -277,21 +277,34 @@
 
     // A button for another element: does what it says.
     const activateButton = (button) => {
-      if (button.disabled || !/^(button|input)$/.test(button.localName)) return false;
+      if (!(button instanceof HTMLElement)) return false;
+      const name = apply(localNameOf, button, []);
+      if (name !== 'button' && name !== 'input') return false;
+      if (ownAttr(button, 'popovertarget') === null && ownAttr(button, 'commandfor') === null) return false;
+      if (apply(matches, button, [':disabled'])) return false;
+      if (button.form && apply(toLowerCase, ownAttr(button, 'type') ?? '', []) !== 'button') return false;
       // Of the inputs, only buttons are for this.
       if (button.localName === 'input' && !/^(button|reset|submit|image)$/.test(button.type)) return false;
       const target = internals.elementNamed(button, 'commandfor');
       if (target !== null && button.localName === 'button') {
-        const command = (ownAttr(button, 'command') ?? '').toLowerCase();
+        const command = buttonCommand(button);
         if (command === '') return true;
+        const custom = begins(command, '--');
+        const popover = /-popover$/.test(command);
+        const dialog = target instanceof HTMLElement && apply(localNameOf, target, []) === 'dialog';
+        // Only what the target knows is told of, unless it is a name of the page's own.
+        if (!custom && !(target instanceof HTMLElement && (dialog || popover || popoverKind(target) !== 0))) return true;
         const event = new (the('CommandEvent'))('command', { cancelable: true, composed: true, command, source: button });
-        if (!dispatch(target, event, true)) return true;
-        const dialog = target.localName === 'dialog';
-        const open = kindOf(target) > MODAL;
-        if (dialog && command === 'show-modal') { if (!target.open) target.showModal(); }
-        else if (dialog && command === 'close') closeDialog(target, ownAttr(button, 'value') ?? undefined);
-        else if (dialog && command === 'request-close') requestClose(target, ownAttr(button, 'value') ?? undefined);
-        else if (popoverKind(target) !== 0) {
+        if (!dispatch(target, event, true) || custom || !target.isConnected) return true;
+        const kind = kindOf(target);
+        const open = kind > MODAL;
+        const shown = dialog && ownAttr(target, 'open') !== null;
+        if (!popover) {
+          if (!dialog) return true;
+          if (command === 'show-modal') { if (!shown && kind === 0) showDialog(target, true); }
+          else if (command === 'close') closeDialog(target, ownAttr(button, 'value') ?? undefined);
+          else requestClose(target, ownAttr(button, 'value') ?? undefined);
+        } else if (popoverKind(target) !== 0 && !shown) {
           if (open && /^(toggle|hide)-popover$/.test(command)) hidePopover(target, true);
           else if (!open && /^(toggle|show)-popover$/.test(command)) showPopover(target, button);
         }
@@ -299,12 +312,14 @@
       }
       const popover = internals.elementNamed(button, 'popovertarget');
       if (popover === null || popoverKind(popover) === 0) return false;
-      const action = (ownAttr(button, 'popovertargetaction') ?? '').toLowerCase();
+      const action = apply(toLowerCase, ownAttr(button, 'popovertargetaction') ?? '', []);
       const open = kindOf(popover) > MODAL;
       if (open && action !== 'show') hidePopover(popover, true);
       else if (!open && action !== 'hide') showPopover(popover, button);
       return true;
     };
+
+    internals.activateButton = activateButton;
 
     // By the numbers of `Call` in events.rs.
     onHost = [

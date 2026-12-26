@@ -3288,6 +3288,10 @@ impl<'a> PageSession<'a> {
                 if doc.tag(n) == Some(a::INPUT) {
                     out.push_str(doc.current_value(n).unwrap_or(""));
                 }
+                if doc.tag(n) == Some(a::TEXTAREA) && doc.is_html_element(n) {
+                    out.push_str(&doc.textarea_value(n));
+                    return false;
+                }
                 true
             });
             out

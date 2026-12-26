@@ -1733,12 +1733,13 @@ fn global_of(scope: Scope, args: Args, mut rv: Ret) {
     }
 }
 
-/// `currentValue(input)`: what is in it, or `null`; see [`lean_dom::Document::current_value`].
+/// With a second argument, return only the dirty value, without falling back to markup.
 fn current_value(scope: Scope, args: Args, mut rv: Ret) {
     let Some(node) = node_arg(scope, args.get(0)) else { return rv.set_null() };
     let State { doc, strings, .. } = &mut *ffi::shared(scope).state.borrow_mut();
     match doc.typed_value(node) {
         Some(typed) => rv.set(js_str(scope, typed).into()),
+        None if args.length() > 1 => rv.set_null(),
         None => match strings.attr_value(scope, doc, node, lean_dom::atoms::VALUE) {
             Some(value) => rv.set(value.into()),
             None => rv.set_null(),
@@ -1757,7 +1758,11 @@ fn set_current_value(scope: Scope, args: Args, _rv: Ret) {
         return;
     }
     let before = state.doc.current_value(node).map(str::to_owned);
-    if state.doc.set_typed_value(node, text.as_deref()).is_ok() && state.doc.current_value(node) != before.as_deref() {
+    // The default of a <textarea> is its text, so there is nothing to compare with.
+    let area = state.doc.tag(node) == Some(lean_dom::atoms::TEXTAREA);
+    if state.doc.set_typed_value(node, text.as_deref()).is_ok()
+        && (area || state.doc.current_value(node) != before.as_deref())
+    {
         // Styles and the layout follow as if it was the attribute.
         state.record(crate::mutation::MutationRecord::Attribute { element: node, name: lean_dom::atoms::VALUE });
     }

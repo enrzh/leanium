@@ -1595,10 +1595,18 @@ impl Document {
         })
     }
 
-    /// Puts something into an `<input>`. With `None` the default counts again, as after a reset.
+    /// The current textarea text, falling back to direct text children while clean.
+    pub fn textarea_value(&self, id: NodeId) -> String {
+        self.typed_value(id).map_or_else(
+            || self.children(id).filter_map(|n| self.text(n)).collect(),
+            str::to_owned,
+        )
+    }
+
+    /// Puts something into an input or textarea. With `None` the default counts again, as after a reset.
     /// Logged as a change of the attribute `value`, since the same depends on both.
     pub fn set_typed_value(&mut self, id: NodeId, value: Option<&str>) -> Result<(), DomError> {
-        if self.tag(id) != Some(atoms::INPUT) || !self.is_html_element(id) {
+        if !matches!(self.tag(id), Some(atoms::INPUT | atoms::TEXTAREA)) || !self.is_html_element(id) {
             return Err(DomError::WrongKind);
         }
         match value {

@@ -992,7 +992,11 @@ impl State {
             State::Optional => field && !has(a::REQUIRED),
             State::Link => matches!(tag, Some(a::A | a::AREA)) && has(a::HREF),
             State::PlaceholderShown => {
-                has(a::PLACEHOLDER) && doc.current_value(el).unwrap_or("").is_empty()
+                has(a::PLACEHOLDER)
+                    && match tag {
+                        Some(a::TEXTAREA) => doc.textarea_value(el).is_empty(),
+                        _ => doc.current_value(el).unwrap_or("").is_empty(),
+                    }
             }
         }
     }

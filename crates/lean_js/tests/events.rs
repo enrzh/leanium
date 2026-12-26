@@ -697,6 +697,29 @@ fn commands() {
 }
 
 #[test]
+fn selection_change_queues_one_bubbling_select() {
+    let mut page = Page::new("<input id=x value=abcd>");
+    page.run("document.addEventListener('select', e => log.push([e.target.id, e.isTrusted, e.cancelable].join())); x.select(); x.select()");
+    assert_eq!(page.log(), "");
+    page.turn();
+    assert_eq!(page.log(), "x,true,false");
+}
+
+#[test]
+fn invoker_reflection_tracks_attribute_writes() {
+    let mut page = Page::new("<input type=button id=i><button id=b></button><div id=p popover></div>");
+    assert_eq!(page.run("const i = $('i'); i.popoverTargetElement = $('p'); i.popoverTargetAction = 'ShOw'; i.popoverTargetAction"), "show");
+    let input = page.id("i");
+    assert!(page.js.activate(input));
+    assert_eq!(page.js.top_layer().len(), 1);
+    assert_eq!(page.run("i.setAttribute('popovertarget', ''); i.popoverTargetElement === null"), "true");
+    assert_eq!(page.run("const b = $('b'); b.command = 'ClOsE'; const c = b.command; b.command = '--MyEvent'; c + b.command"), "close--MyEvent");
+    assert_eq!(page.run("b.commandForElement = $('p'); hear('p', 'command', e => e.command); b.click(); b.type"), "button");
+    assert_eq!(page.log(), "--MyEvent");
+    assert_eq!(page.run("b.command = 'other'; b.command"), "");
+}
+
+#[test]
 fn invoker_elements_and_closedby() {
     let mut page = Page::new("<button id=b>x</button><input id=i type=text popovertarget=p><div popover id=p>1</div><dialog id=d closedby=any>x</dialog><p id=o>out</p>");
     assert_eq!(
@@ -780,4 +803,19 @@ fn forms_of_custom_elements() {
         },
     };
     assert_eq!(state.entries, [text(Some("a"), "1"), file]);
+}
+
+/// Who hears `command`, and of what.
+#[test]
+fn commands_are_told_to_who_knows_them() {
+    let mut page = Page::new("<button id=b>x</button><div id=v></div><div id=p popover></div><dialog id=d></dialog><svg id=s></svg>");
+    page.run("for (const id of ['v', 'p', 'd', 's']) hear(id, 'command', (e) => `${id}:${e.command}`);
+        const press = (id, command) => { $('b').commandForElement = $(id); $('b').command = command; $('b').click(); }; 0");
+    page.run("for (const id of ['v', 's', 'p']) for (const c of ['close', 'show-popover', '--own', 'other']) press(id, c); 0");
+    assert_eq!(page.log(), "v:show-popover v:--own s:--own p:close p:show-popover p:--own");
+    assert_eq!(page.run("$('p').matches(':popover-open')"), "true");
+    // The method of the page is not asked, and nothing is thrown.
+    assert_eq!(page.run("$('d').showModal = () => log.push('page'); press('d', 'show-modal'); press('d', 'show-modal'); $('d').open"), "true");
+    assert_eq!(page.run("$('d').addEventListener('command', () => $('d').remove(), { once: true }); press('d', 'close'); $('d') === null"), "true");
+    assert_eq!(page.log(), "d:show-modal d:show-modal d:close");
 }

@@ -1130,12 +1130,12 @@ impl<'a> Invalidator<'a> {
         self.marks.mark(doc, node);
         self.renamed(node, name, old, new);
         // `dir` takes text out of the scan of an element around, or puts it
-        // back, and an input takes its direction from its value.
+        // back, and a control takes its direction from its value.
         if name.eq_ignore_ascii_case("dir") {
             if let Some(p) = doc.parent(node) {
                 self.direction(p);
             }
-        } else if doc.tag(node) == Some(a::INPUT)
+        } else if matches!(doc.tag(node), Some(a::INPUT | a::TEXTAREA))
             && (name.eq_ignore_ascii_case("value") || name.eq_ignore_ascii_case("type"))
         {
             if let Some(d) = self.deps.attrs.get("dir") {

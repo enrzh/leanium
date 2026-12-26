@@ -2478,3 +2478,19 @@ fn a_target_that_comes_late_is_scrolled_to() {
         assert_eq!(to, Vec::from_iter(want), "{tail} {moves}");
     }
 }
+
+/// What is typed into a textarea is no node of the page, but shows and can be found.
+#[test]
+fn what_is_typed_into_a_textarea_is_text_of_the_page() {
+    with("<form id=f><textarea id=t minlength=9>markup</textarea></form>", |p| {
+        assert!(p.shows("markup"));
+        p.click_on("#t");
+        p.type_text("zz");
+        assert_eq!(p.eval("[t.textContent, t.value.length, t.validity.tooShort].join()"), "markup,8,true");
+        assert!(p.shows("zz"));
+        // It is not of the user any more.
+        p.eval("f.reset()");
+        assert_eq!(p.eval("[t.value, t.validity.tooShort].join()"), "markup,false");
+        assert!(!p.shows("zz"));
+    });
+}
