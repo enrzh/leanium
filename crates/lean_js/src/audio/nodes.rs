@@ -11,7 +11,8 @@ pub(crate) const SILENCE: Block = [0.0; BLOCK];
 
 // ----- memory -----
 
-/// Bytes that all contexts of a document may hold for buffers and delays.
+/// Bytes that all contexts of a page, with its frames, may hold for buffers and delays, and for
+/// what offline ones compute.
 pub(crate) const MAX_HELD: usize = 512 << 20;
 
 /// What is taken of that until it is dropped.

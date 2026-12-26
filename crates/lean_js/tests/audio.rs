@@ -82,6 +82,20 @@ fn offline_contexts_compute_what_is_connected() {
 }
 
 #[test]
+fn offline_contexts_have_memory_together_and_wait_for_each_other() {
+    let (mut js, _) = open();
+    // 128 MiB each: four fit.
+    run(&mut js, "for (let i = 0; i < 6; i++) new OfflineAudioContext(1, 1 << 25, 48000).startRendering().then((b) => note(b.length), sorry)");
+    until(&mut js, "got.length === 2");
+    check(&mut js, &[("got.join()", "NotSupportedError,NotSupportedError")]);
+    // Many short ones come one after the other.
+    let (mut js, _) = open();
+    run(&mut js, "for (let i = 1; i <= 20; i++) render(i, 8000, () => {}).then((d) => note(d.length))");
+    until(&mut js, "got.length === 20");
+    check(&mut js, &[("got.reduce((a, b) => a + b)", "210")]);
+}
+
+#[test]
 fn events_and_errors_of_an_offline_context() {
     let (mut js, sounds) = open();
     run(&mut js, "var c = new OfflineAudioContext({ length: 128, sampleRate: 44100 }); c.oncomplete = (e) => note(e.renderedBuffer.length);

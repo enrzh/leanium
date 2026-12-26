@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::engine::{Engine, Order};
+use super::nodes::Held;
 use super::param::BLOCK;
 use super::{AudioHost, AudioOutput};
 
@@ -26,8 +27,8 @@ pub(crate) enum Word {
     Run(bool),
     /// The page is frozen, or not any more.
     Freeze(bool),
-    /// Computes so many frames as fast as it can, and ends.
-    Render(u64),
+    /// Computes so many frames as fast as it can, and ends. With the memory for them.
+    Render(u64, Held),
     /// A player has something again.
     Wake,
 }
@@ -36,8 +37,8 @@ pub(crate) enum Word {
 pub(crate) enum News {
     /// These sources are over.
     Ended(Vec<u32>),
-    /// Of [`Word::Render`]: the channels.
-    Rendered(Vec<Vec<f32>>),
+    /// Of [`Word::Render`]: the channels, and what they are counted with.
+    Rendered(Vec<Vec<f32>>, Held),
 }
 
 pub(crate) type Ear = Box<dyn Fn(News) + Send>;
@@ -115,7 +116,7 @@ pub(crate) fn run(words: &Receiver<Word>, mut engine: Engine, clock: &Clock, hos
                 Word::Run(on) => is_on = on,
                 Word::Freeze(on) => is_frozen = on,
                 Word::Wake => {}
-                Word::Render(frames) => return render(words, &mut engine, frames, ear),
+                Word::Render(frames, room) => return render(words, &mut engine, frames, room, ear),
             }
         }
         if !is_on || is_frozen {
@@ -177,9 +178,10 @@ fn step(way: &mut Way, engine: &mut Engine, host: &Arc<dyn AudioHost>) {
     }
 }
 
-fn render(words: &Receiver<Word>, engine: &mut Engine, frames: u64, ear: &Ear) {
+fn render(words: &Receiver<Word>, engine: &mut Engine, frames: u64, room: Held, ear: &Ear) {
     let mut out: Vec<Vec<f32>> = Vec::new();
-    let mut left = usize::try_from(frames).unwrap_or(0);
+    let all = usize::try_from(frames).unwrap_or(0);
+    let mut left = all;
     while left > 0 {
         for _ in 0..256.min(left.div_ceil(BLOCK)) {
             // Nobody waits for it any more. A single block may take long already.
@@ -187,7 +189,8 @@ fn render(words: &Receiver<Word>, engine: &mut Engine, frames: u64, ear: &Ear) {
                 return;
             }
             let channels = engine.run();
-            out.resize_with(channels.len(), Vec::new);
+            // At once, as growing lists take more than is counted.
+            out.resize_with(channels.len(), || Vec::with_capacity(all));
             let count = left.min(BLOCK);
             out.iter_mut().zip(channels).for_each(|(to, from)| to.extend_from_slice(&from[..count]));
             left -= count;
@@ -196,7 +199,7 @@ fn render(words: &Receiver<Word>, engine: &mut Engine, frames: u64, ear: &Ear) {
             ear(News::Ended(std::mem::take(&mut engine.ended)));
         }
     }
-    ear(News::Rendered(out));
+    ear(News::Rendered(out, room));
 }
 
 #[cfg(test)]
@@ -236,7 +239,7 @@ mod tests {
         engine.obey(Order::Node { id: 0, kind: kind::DESTINATION, extra: Extra { outputs: 1, ..Extra::default() }, params: Vec::new() });
         let ear: Ear = Box::new(move |_| say.send(()).unwrap());
         drop(to);
-        render(&words, &mut engine, 1 << 40, &ear);
+        render(&words, &mut engine, 1 << 40, Held::take(&Arc::default(), 1).unwrap(), &ear);
         assert_eq!((engine.frame, heard.try_recv().is_err()), (0, true));
     }
 

@@ -36,6 +36,8 @@ use crate::web::byte_array;
 /// Contexts of a document that are to be heard, and those that only compute.
 const MAX_LIVE: usize = 8;
 const MAX_OFFLINE: usize = 32;
+/// How many of those compute at once; the others wait for them.
+const MAX_RENDERS: usize = 4;
 /// Most samples that one of those computes, and that a buffer has.
 const MAX_SAMPLES: u64 = 1 << 26;
 /// Decodings that wait.
@@ -121,6 +123,7 @@ struct Context {
     waits: Option<(Receiver<Word>, Engine)>,
     clock: Arc<Clock>,
     rate: f64,
+    channels: usize,
     frames: u64,
     nodes: HashMap<u32, Node>,
     last: u32,
@@ -163,6 +166,9 @@ pub(crate) struct Audio {
     buffers: HashMap<u32, (Arc<Pcm>, Option<v8::Weak<v8::Object>>)>,
     last: u32,
     jobs: Arc<Mutex<Jobs>>,
+    /// Offline contexts that are to compute, with the memory for that, and how many do.
+    renders: VecDeque<(u32, Held)>,
+    rendering: usize,
 }
 
 impl Audio {
@@ -180,6 +186,28 @@ impl Audio {
             });
             if !lost.is_empty() {
                 context.order(Order::Lost(lost));
+            }
+        }
+    }
+
+    /// Has an offline context compute all it has, once there are not too many that do. `false`
+    /// if there is no memory for that.
+    fn render(&mut self, id: u32, mail: &Arc<Mailbox>) -> bool {
+        let Some(context) = self.contexts.get(&id) else { return false };
+        // `open` has checked how many samples that is.
+        let bytes = (context.frames as usize).saturating_mul(context.channels * 4);
+        let Some(room) = Held::take(&self.held, bytes) else { return false };
+        self.renders.push_back((id, room));
+        self.render_next(mail);
+        true
+    }
+
+    fn render_next(&mut self, mail: &Arc<Mailbox>) {
+        while self.rendering < MAX_RENDERS {
+            let Some((id, room)) = self.renders.pop_front() else { return };
+            let Some(context) = self.contexts.get_mut(&id) else { continue };
+            if context.begin(id, &self.host, mail) && context.words.send(Word::Render(context.frames, room)).is_ok() {
+                self.rendering += 1;
             }
         }
     }
@@ -273,7 +301,17 @@ fn with<T>(shared: &Shared, f: impl FnOnce(&mut Audio) -> T) -> T {
     let audio = players.audio.get_or_insert_with(|| {
         let host = shared.host.borrow_mut().audio_host().unwrap_or_else(|| Arc::new(Nobody));
         crate::frames::set_waker(shared);
-        Box::new(Audio { host, held: Arc::default(), contexts: HashMap::new(), buffers: HashMap::new(), last: 0, jobs: Arc::default() })
+        let held = shared.ports.borrow().family.sounds.clone();
+        Box::new(Audio {
+            host,
+            held,
+            contexts: HashMap::new(),
+            buffers: HashMap::new(),
+            last: 0,
+            jobs: Arc::default(),
+            renders: VecDeque::new(),
+            rendering: 0,
+        })
     });
     f(audio)
 }
@@ -303,7 +341,7 @@ fn open(scope: Scope, args: Args, mut rv: Ret) {
             let to = Arc::downgrade(&words_in);
             audio.host.opened(Box::new(move |on| to.upgrade().is_some_and(|to| to.send(Word::Freeze(on)).is_ok())));
         }
-        let context = Context { words: words_in, waits: Some((words, engine)), clock: Arc::default(), rate, frames, nodes: HashMap::new(), last: 0 };
+        let context = Context { words: words_in, waits: Some((words, engine)), clock: Arc::default(), rate, channels, frames, nodes: HashMap::new(), last: 0 };
         audio.contexts.insert(id, context);
         id
     });
@@ -414,10 +452,7 @@ fn act(scope: Scope, args: Args, mut rv: Ret) {
         }
         7 => return with(shared, |audio| drop(audio.contexts.remove(&id))),
         8 => {
-            let done = with(shared, |audio| {
-                let Audio { contexts, host, .. } = audio;
-                contexts.get_mut(&id).is_some_and(|c| c.begin(id, host, &shared.mail) && c.words.send(Word::Render(c.frames)).is_ok())
-            });
+            let done = with(shared, |audio| audio.render(id, &shared.mail));
             return rv.set_bool(done);
         }
         9 => {
@@ -589,9 +624,16 @@ pub(crate) fn deliver(scope: &mut v8::PinScope, mail: AudioMail) {
             let list: Vec<v8::Local<v8::Value>> = nodes.into_iter().map(|n| v8::Integer::new_from_unsigned(scope, n).into()).collect();
             (id, vec![v8::Integer::new(scope, 0).into(), v8::Array::new_with_elements(scope, &list).into()])
         }
-        AudioMail::News(id, News::Rendered(channels)) => {
-            with(ffi::shared(scope), |audio| drop(audio.contexts.remove(&id)));
-            let list: Vec<v8::Local<v8::Value>> = channels.iter().filter_map(|c| given(scope, c)).collect();
+        AudioMail::News(id, News::Rendered(channels, room)) => {
+            let shared = ffi::shared(scope);
+            with(shared, |audio| {
+                audio.contexts.remove(&id);
+                audio.rendering = audio.rendering.saturating_sub(1);
+                audio.render_next(&shared.mail);
+            });
+            // One after the other, so that only one is there twice.
+            let list: Vec<v8::Local<v8::Value>> = channels.into_iter().filter_map(|c| given(scope, &c)).collect();
+            drop(room);
             (id, vec![v8::Integer::new(scope, 1).into(), v8::Array::new_with_elements(scope, &list).into()])
         }
         AudioMail::Decoded(id, None) => (id, vec![v8::Integer::new(scope, 3).into()]),

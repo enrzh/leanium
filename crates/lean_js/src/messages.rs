@@ -244,6 +244,8 @@ pub(crate) struct Family {
     links: Mutex<Vec<Weak<Link>>>,
     /// By origin.
     databases: Mutex<HashMap<String, Arc<Databases>>>,
+    /// Bytes that Web Audio holds, see `audio::nodes::Held`.
+    pub sounds: Arc<AtomicUsize>,
 }
 
 impl Family {

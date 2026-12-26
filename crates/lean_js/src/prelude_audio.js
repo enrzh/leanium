@@ -721,7 +721,8 @@
       get length() { return need(contexts, this).frames; }
       async startRendering() {
         const c = need(contexts, this);
-        if (c.done !== null || !lent.audioDo(8, c.id)) fail('InvalidStateError', 'it has been started before');
+        if (c.done !== null) fail('InvalidStateError', 'it has been started before');
+        if (!lent.audioDo(8, c.id)) fail('NotSupportedError', 'there is no memory for so much sound');
         c.done = Promise.withResolvers();
         open.set(c.id, c);
         later(c, 'running');
