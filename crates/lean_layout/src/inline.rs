@@ -2208,6 +2208,8 @@ impl Engine<'_> {
                 let b = self.t.m(e.id);
                 let block = e.part == Part::Abs && !self.styles[b.style as usize].layout.from_line;
                 let x = match (s.rtl, block) {
+                    // Where the line would have it, were there more.
+                    (rtl, false) if e.part == Part::Abs => alone(cx.align_last, rtl, l, r),
                     (true, false) => r,
                     (false, false) => l,
                     (true, true) => cx.cx + cx.cw,
@@ -2738,6 +2740,19 @@ impl Entry {
         dy: 0.0,
         extra: 0.0,
     };
+}
+
+/// Where a line between `l` and `r` begins that has nothing on it.
+pub(crate) fn alone(align: TextAlign, rtl: bool, l: f32, r: f32) -> f32 {
+    match align {
+        TextAlign::Center | TextAlign::LegacyCenter => (l + r) / 2.0,
+        TextAlign::Left | TextAlign::LegacyLeft => l,
+        TextAlign::Right | TextAlign::LegacyRight => r,
+        TextAlign::End if rtl => l,
+        TextAlign::End => r,
+        _ if rtl => r,
+        _ => l,
+    }
 }
 
 /// Alignment of lines at the end of a paragraph.
