@@ -35,6 +35,8 @@ use crate::writing;
 
 /// One function; the parts share its scope. V8 reads the text, which has to be
 /// ASCII, from the executable instead of keeping a copy in each heap.
+// The check for ASCII walks through a megabyte.
+#[allow(long_running_const_eval)]
 pub(crate) static PRELUDE: v8::OneByteConst = v8::String::create_external_onebyte_const(
     concat!(
         include_str!("prelude.js"),

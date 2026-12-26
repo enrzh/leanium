@@ -17,7 +17,10 @@ fn page_in(attribute: &str, html: &str) -> Page {
     let all: Vec<_> = doc.descendants(doc.root()).collect();
     let host = *all.iter().find(|&&n| doc.attr_by_name(n, "id") == Some("h")).expect("host");
     let (mut from, mut to) = (None, None);
-    for n in all.into_iter().filter(|&n| doc.is_text(n)) {
+    for n in all {
+        if !doc.is_text(n) {
+            continue;
+        }
         while let Some((i, c)) = doc.text(n).and_then(|t| t.char_indices().find(|c| matches!(c.1, '[' | ']' | '|'))) {
             let text = doc.text(n).expect("text").to_owned();
             let at = text[..i].chars().map(char::len_utf16).sum();

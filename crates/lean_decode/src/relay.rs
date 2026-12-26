@@ -460,7 +460,7 @@ mod tests {
         w.asked(&Order::Paper(1));
         w.asked(&Order::Data(vec![1]));
         assert!(w.idle.is_none());
-        w.answered(&News::Sheets { all: 1, sizes: vec![(1.0, 1.0)] });
+        w.answered(&News::Sheets { all: 1, sizes: vec![(1.0, 1.0)], form: false });
         assert!(w.idle.is_some());
         w.asked(&Order::Sheet { number: 0, page: [0; 2], corner: [0; 2], size: [2, 1] });
         assert!(w.idle.is_none());

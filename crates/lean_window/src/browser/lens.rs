@@ -266,7 +266,7 @@ impl Lens {
         let mut marks = Vec::with_capacity(self.marks.len());
         self.gaps = plain(&mut Frame::marking(&mut marks, w, h), (w, h), tiles, info, seen);
         if self.size != (w, h) {
-            self.plain = PageVec::zeroed(w.max(0) as usize * h.max(0) as usize);
+            self.plain = PageVec::<u32>::zeroed(w.max(0) as usize * h.max(0) as usize);
             (self.size, self.marks) = ((w, h), Vec::new());
         }
         let parts = changes(&self.marks, &marks);

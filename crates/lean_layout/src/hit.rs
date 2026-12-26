@@ -113,6 +113,7 @@ impl Probe {
 /// A piece of a line in a form control.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FieldLine {
+    /// Where its baseline is.
     pub baseline: f32,
     /// How high the line is.
     pub height: f32,

@@ -49,7 +49,8 @@ pub fn forget_in_flow(styles: &mut [Rc<ComputedStyle>]) {
     for s in styles {
         let out = matches!(s.layout.position, Position::Absolute | Position::Fixed);
         if !out && s.has_anchor_functions() {
-            *s = Rc::new(s.with_anchors(None, &mut usize::MAX, &mut |_, _| None));
+            let mut left = usize::MAX;
+            *s = Rc::new(s.with_anchors(None, &mut left, &mut |_, _| None));
         }
     }
 }
