@@ -20,10 +20,15 @@ pub(crate) fn escape(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// Colours for a light system and a dark one. Controls keep the border that they have, by which
+/// they are drawn as such.
 pub(crate) const STYLE: &str =
     "<style>body{font:16px/1.5 system-ui,sans-serif;color:#333;background:#f7f7f8;margin:0}\
     main{max-width:560px;margin:96px auto;padding:0 24px}h1{font-size:24px;margin:0 0 12px}\
-    p{margin:0 0 12px;overflow-wrap:anywhere}small{color:#777}</style>";
+    p{margin:0 0 12px;overflow-wrap:anywhere}small{color:#666}\
+    @media (prefers-color-scheme:dark){body{color:#e8eaed;background:#202124}small{color:#9aa0a6}\
+    a:any-link{color:#8ab4f8}input:not([type=checkbox]),textarea,select,button{color:#e8eaed;background-color:#3c4043}\
+    ::placeholder{color:#bdc1c6}}</style>";
 
 /// The contents of `about:` pages.
 pub fn builtin(url: &str) -> Option<String> {
@@ -75,6 +80,39 @@ mod tests {
         let page = percent_decode(&error("https://x.test/<script>", "a & b <img>"));
         assert!(!page.contains("<script>") && !page.contains("<img>"));
         assert!(page.contains("a &amp; b"));
+    }
+
+    /// The value of a property in the first rule for `of` in a style.
+    fn color(css: &str, of: &str, name: &str) -> lean_paint::Color {
+        let rule = css.split('}').find_map(|r| r.rsplit_once('{').filter(|r| r.0.trim().ends_with(of))).unwrap_or_else(|| panic!("{of}")).1;
+        let value = rule.split(';').find_map(|d| d.trim().strip_prefix(name)?.strip_prefix(":#")).unwrap_or_else(|| panic!("{of} {name}"));
+        let digits: String = if value.len() == 3 { value.chars().flat_map(|c| [c, c]).collect() } else { value.to_owned() };
+        let [_, r, g, b] = u32::from_str_radix(&digits, 16).unwrap().to_be_bytes();
+        lean_paint::Color::rgb(r, g, b)
+    }
+
+    #[test]
+    fn own_pages_can_be_read_in_both_looks() {
+        let (light, dark) = STYLE.split_once("@media (prefers-color-scheme:dark){").unwrap();
+        let controls = "select,button";
+        let (page, night) = (color(light, "body", "background"), color(dark, "body", "background"));
+        let control = color(dark, controls, "background-color");
+        for (what, ink, ground) in [
+            ("text", color(light, "body", "color"), page),
+            ("small", color(light, "small", "color"), page),
+            ("link", lean_paint::Color::rgb(0, 0, 0xee), page),
+            ("dark text", color(dark, "body", "color"), night),
+            ("dark small", color(dark, "small", "color"), night),
+            ("dark link", color(dark, "a:any-link", "color"), night),
+            ("dark control", color(dark, controls, "color"), control),
+            ("dark hint", color(dark, "::placeholder", "color"), control),
+        ] {
+            let is = crate::colors::contrast(ink, ground);
+            assert!(is >= 4.5, "{what}: {is:.2}");
+        }
+        for page in [builtin("about:newtab").unwrap(), error("https://x.test/", "no")] {
+            assert!(percent_decode(&page).contains("prefers-color-scheme:dark"));
+        }
     }
 
     #[test]
