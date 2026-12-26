@@ -130,7 +130,8 @@ fn written(place: Option<Place>) -> String {
 /// The question of a page.
 pub(super) struct Question {
     pub(super) page: PageId,
-    number: u32,
+    /// Of all wishes that wait for the answer.
+    numbers: Vec<u32>,
     kind: Kind,
     origin: String,
     pub(super) until: Instant,
@@ -184,6 +185,14 @@ impl Browser {
                 return self.answer_wish(index, from_loading, number, shown.then(String::new));
             }
         };
+        // Who asks for the same again while the question is there gets the same answer. Each look
+        // at the clipboard needs a click of its own.
+        let tab = self.tabs.get_mut(index).filter(|_| !from_loading && kind != Kind::Clipboard);
+        if let Some((s, q)) = tab.and_then(|t| Some((t.shown.as_ref()?, t.wish.as_mut()?))) {
+            if q.page == s.page.id && q.kind == kind && q.origin == origin && q.numbers.len() < SEARCHES {
+                return q.numbers.push(number);
+            }
+        }
         let (front, since) = (index == self.active && self.in_front, self.in_front_since);
         let shown = self.tabs.get_mut(index).and_then(|t| t.shown.as_mut()).filter(|_| !from_loading);
         // What was clicked before the user went elsewhere does not count.
@@ -206,7 +215,7 @@ impl Browser {
         }
         self.leave_fullscreen();
         if let Some(t) = self.tabs.get_mut(index) {
-            t.wish = Some(Question { page, number, kind, origin, until: now + PATIENCE, since: None });
+            t.wish = Some(Question { page, numbers: vec![number], kind, origin, until: now + PATIENCE, since: None });
             self.toolbar_dirty = true;
         }
     }
@@ -380,11 +389,11 @@ impl Browser {
             store.permissions.keep(self.shared.client.profile());
         }
         if q.kind == Kind::Place && allowed {
-            self.locate(self.active, q.page, q.number, Instant::now());
+            q.numbers.iter().for_each(|number| self.locate(self.active, q.page, *number, Instant::now()));
             return true;
         }
         let answer = self.decided(q.kind, allowed);
-        self.answer_wish(self.active, false, q.number, answer);
+        q.numbers.iter().for_each(|number| self.answer_wish(self.active, false, *number, answer.clone()));
         true
     }
 
@@ -404,7 +413,7 @@ impl Browser {
             let Some(q) = t.wish.take_if(|q| now >= q.until || Some(q.page) != page) else { continue };
             self.toolbar_dirty = true;
             if Some(q.page) == page {
-                self.answer_wish(index, false, q.number, undecided(q.kind));
+                q.numbers.iter().for_each(|number| self.answer_wish(index, false, *number, undecided(q.kind)));
             }
         }
     }

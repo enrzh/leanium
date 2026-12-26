@@ -35,6 +35,8 @@ t.onclick = () => setTimeout(write, 6000, 'late');
 const stay = async () => { const it = await navigator.wakeLock.request(); say(`on ${it.type}`); it.onrelease = () => say(`over ${it.released}`); w.onclick = () => it.release(); };
 const place = () => navigator.geolocation.getCurrentPosition(({ coords }) => say(`at ${coords.latitude} ${coords.speed}`), (e) => say(`no ${e.code}`));
 if (location.pathname === '/place') { w.onclick = place; place(); }
+const watch = () => navigator.geolocation.watchPosition(({ coords }) => say(`seen ${coords.latitude}`), (e) => say(`lost ${e.code}`));
+if (location.pathname === '/both') w.onclick = () => { place(); watch(); };
 if (location.pathname === '/awake') stay().catch((e) => say(e.name));
 if (location.pathname === '/early') read();
 if (location.pathname === '/write') write('early');
@@ -284,6 +286,24 @@ fn a_page_knows_where_the_user_is_only_if_he_lets_it() {
         t.answer(false);
         t.titled("2 no 1");
         assert_eq!(*t.asked.lock().unwrap(), 2);
+    }
+}
+
+#[test]
+fn one_answer_is_for_all_who_ask_for_the_place() {
+    for page_processes in [false, true] {
+        let mut t = Bench::new(page_processes, None);
+        for (allow, last) in [(true, "2 seen 52.5"), (false, "2 lost 1")] {
+            let at = serve();
+            t.open(&format!("{at}/both"));
+            t.click(WRITE);
+            t.asked(&format!("{at} wants to know where you are"));
+            t.answer(allow);
+            t.titled(last);
+            assert_eq!(t.b.permission_question(), None);
+        }
+        // The system was asked once.
+        assert_eq!(*t.asked.lock().unwrap(), 1);
     }
 }
 
