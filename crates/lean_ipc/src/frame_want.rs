@@ -68,6 +68,8 @@ pub struct Shown {
     pub kind: u8,
     /// Its `document.referrer`.
     pub referrer: String,
+    /// The blocker of the user may hide something in it, see [`crate::still::Open::hides`].
+    pub hides: bool,
 }
 
 impl Lets {
@@ -107,9 +109,10 @@ impl Shown {
         to.u32(self.document);
         to.u8(self.kind);
         to.text(if self.referrer.len() <= MAX_URL { &self.referrer } else { "" });
+        to.bool(self.hides);
     }
 
     pub(crate) fn read(from: &mut Reader<'_>) -> Result<Shown, Fault> {
-        Ok(Shown { document: from.u32()?, kind: from.u8()?, referrer: from.text(MAX_URL, "referrer")?.to_owned() })
+        Ok(Shown { document: from.u32()?, kind: from.u8()?, referrer: from.text(MAX_URL, "referrer")?.to_owned(), hides: from.bool()? })
     }
 }

@@ -10,6 +10,7 @@
 //! for which names it is worth asking.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use lean_dom::Document;
@@ -31,6 +32,27 @@ enum From {
     Here(Arc<Blocker>),
     /// The browser, and the filter that it gave.
     Browser(Vec<u8>),
+}
+
+impl From {
+    /// `expects`: the browser has said that it is worth asking, see [`expect`].
+    fn of(profile: &Profile, is_apart: bool, expects: bool) -> Option<From> {
+        if is_apart {
+            expects.then(|| From::Browser(Vec::new()))
+        } else {
+            Blocker::working(profile).map(From::Here)
+        }
+    }
+}
+
+/// In a page process: something may be hidden in its documents.
+static EXPECTS: AtomicBool = AtomicBool::new(false);
+
+/// In a page process: the browser has said, with a document, whether something may be hidden in
+/// that and the next ones. All documents of a process are of the same page. If not, none of them
+/// asks.
+pub(crate) fn expect(hides: bool) {
+    EXPECTS.store(hides, Ordering::Release);
 }
 
 /// The sheet of one document.
@@ -71,8 +93,7 @@ pub(crate) fn answer(profile: &Profile, page: &PageSecurity, bytes: &[u8]) -> Ve
 impl Hiding {
     /// For a document of a client with this profile.
     pub fn new(profile: &Profile) -> Hiding {
-        let from = if crate::security::is_in_page_process() { Some(From::Browser(Vec::new())) } else { Blocker::working(profile).map(From::Here) };
-        Hiding { from, ..Hiding::default() }
+        Hiding { from: From::of(profile, crate::security::is_in_page_process(), EXPECTS.load(Ordering::Acquire)), ..Hiding::default() }
     }
 
     pub fn sheet(&self) -> &str {
@@ -189,6 +210,16 @@ mod tests {
         Blocker::of(client.profile()).leave_alone(["a.test".to_owned()]);
         assert_eq!(sheet_on("https://www.a.test/"), "");
         assert_eq!(sheet_on("https://q.test/"), ".ad-a{display:none!important}\n");
+    }
+
+    #[test]
+    fn nobody_asks_unless_told_to() {
+        let client = client("##.ad-a");
+        assert!(From::of(client.profile(), true, false).is_none());
+        assert!(matches!(From::of(client.profile(), true, true), Some(From::Browser(_))));
+        assert!(matches!(From::of(client.profile(), false, false), Some(From::Here(_))));
+        Blocker::of(client.profile()).end();
+        assert!(From::of(client.profile(), false, true).is_none());
     }
 
     #[test]

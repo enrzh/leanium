@@ -41,7 +41,7 @@ use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 52;
+pub const BUILD: u64 = 53;
 /// Longest piece of a document.
 pub const MAX_DATA: usize = 64 << 10;
 /// Longest document of a page, as long as one that is shown in the browser itself.
@@ -220,6 +220,8 @@ pub struct Open {
     pub images: bool,
     /// Milliseconds after which the page stops when nobody looks at it.
     pub freeze_after: u32,
+    /// The blocker of the user may hide something in the page. If not, it does not ask.
+    pub hides: bool,
 }
 
 /// From the browser.
@@ -363,6 +365,7 @@ impl Message for Down {
                 to.u8(o.notifications);
                 to.bool(o.images);
                 to.u32(o.freeze_after);
+                to.bool(o.hides);
             }
             Down::Data(bytes) => to.bytes(bytes),
             Down::Send { from, length } => {
@@ -456,6 +459,7 @@ impl Message for Down {
                 notifications: Some(from.u8()?).filter(|n| *n <= 2).ok_or(Fault::Value("notifications"))?,
                 images: from.bool()?,
                 freeze_after: from.u32()?,
+                hides: from.bool()?,
             })),
             DATA => from.bytes(MAX_DATA, "document").map(|b| Down::Data(b.to_vec())),
             SEND => Ok(Down::Send { from: from.u32()?, length: from.u32()? }),

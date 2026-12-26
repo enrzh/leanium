@@ -1193,7 +1193,7 @@ pub(super) fn show(
     // The browser waits for the end of it before it ends itself.
     let _open = shared.pages.clone();
     let judge = arrived.judge();
-    let tally = judge.tally();
+    let (tally, hides) = (judge.tally(), judge.hides());
     let most = arrived.most_bytes();
     let notifications = arrived.notifications() as u8;
     let (mut whole, body) = arrived.into_parts(most)?;
@@ -1226,6 +1226,7 @@ pub(super) fn show(
         notifications,
         images: shared.session.load.load_images,
         freeze_after: u32::try_from(shared.session.freeze_after.as_millis()).unwrap_or(u32::MAX),
+        hides,
     }))?;
     let coming = coming::Coming::start(None, body, process.port.clone(), process.arriving.clone(), mailbox.clone(), false, |part| match part {
         coming::Part::Bytes(bytes) => (0, Down::Data(bytes)),

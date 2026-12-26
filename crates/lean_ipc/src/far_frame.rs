@@ -174,6 +174,8 @@ pub struct Opened {
     pub less_motion: bool,
     /// Pictures are loaded.
     pub images: bool,
+    /// See [`crate::still::Open::hides`].
+    pub hides: bool,
 }
 
 /// How a frame is.
@@ -429,6 +431,7 @@ impl Opened {
         to.bool(self.dark);
         to.bool(self.less_motion);
         to.bool(self.images);
+        to.bool(self.hides);
     }
 
     fn read(from: &mut Reader<'_>) -> Result<Opened, Fault> {
@@ -449,6 +452,7 @@ impl Opened {
             dark: from.bool()?,
             less_motion: from.bool()?,
             images: from.bool()?,
+            hides: from.bool()?,
         })
     }
 }

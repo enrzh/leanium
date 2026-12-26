@@ -59,6 +59,7 @@ fn messages_arrive_as_sent() {
         notifications: 1,
         images: true,
         freeze_after: 30_000,
+        hides: true,
     }));
     there_and_back(Down::Data(vec![1, 2, 3]));
     there_and_back(Down::All(None));
@@ -90,7 +91,7 @@ fn messages_arrive_as_sent() {
     // The document of a frame.
     let frame = Framed { sandbox: vec!["allow-scripts".into(), String::new()], led_by: UNKNOWN, form: true, fullscreen: Lets { all: false, origins: vec!["http://b.test".into()] } };
     there_and_back(Up::Want(Want { document: 2, frame: Some(frame), ..Want::default() }));
-    there_and_back(Down::Got(Got { shown: Some(Shown { document: 3, kind: 2, referrer: "http://a.test/".into() }), ..Got::default() }));
+    there_and_back(Down::Got(Got { shown: Some(Shown { document: 3, kind: 2, referrer: "http://a.test/".into(), hides: true }), ..Got::default() }));
     let much = Framed { sandbox: vec![String::new(); MAX_SANDBOXES + 1], ..Framed::default() };
     assert!(is_refused(&Up::Want(Want { frame: Some(much), ..Want::default() })));
     // Too many origins, or too long ones, are left out.
@@ -422,6 +423,7 @@ fn words_about_far_frames() {
         dark: true,
         less_motion: true,
         images: true,
+        hides: true,
     };
     let letter = Letter { from: 2, to: 0, by: 1, origin: String::new(), target: "*".into(), port: Some("0>2.1".into()), text: "\"hi\"".into() };
     let state = State { document: 1, loads: 1, busy: true, scroll: (0.0, 5.0), most: (0.0, 9.0), ..State::default() };

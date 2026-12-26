@@ -15,7 +15,7 @@ mod hiding;
 mod rule;
 mod table;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use lean_net::{registrable_domain, Profile};
 use lean_style::Url;
 
-pub(crate) use hiding::{answer, Hiding};
+pub(crate) use hiding::{answer, expect, Hiding};
 pub use table::{Builder, Counts, Table, MAX_TABLE};
 
 use table::Asked;
@@ -106,6 +106,15 @@ struct State {
 /// The blocker of a profile. See the [module](self).
 #[derive(Default)]
 pub struct Blocker {
+    /// That of a private profile has the one of the ordinary profile.
+    core: Arc<Core>,
+    /// Sites that are switched in a private window, and whether it is off for them. Nobody else
+    /// hears of them, and they go with the profile.
+    own: Option<Mutex<HashMap<String, bool>>>,
+}
+
+#[derive(Default)]
+struct Core {
     on: AtomicBool,
     state: Mutex<State>,
     ready: Condvar,
@@ -117,24 +126,44 @@ impl Blocker {
         profile.companion(Blocker::default)
     }
 
+    /// Has a private profile follow that of the ordinary windows: the same switch, the same table
+    /// and the same sites that it is off for, except those of [`switch_here`](Self::switch_here).
+    /// Before anybody asks for the one of `private`.
+    pub fn follow(private: &Profile, home: &Profile) {
+        // One after the other, as nobody may ask for one while he makes one.
+        let core = Blocker::of(home).core.clone();
+        private.companion(|| Blocker { core, own: Some(Mutex::default()) });
+    }
+
+    /// Turns it off for the site of a page, or on again, in private windows only. False if this
+    /// is the blocker of ordinary ones, where it is for the owner to keep that.
+    pub fn switch_here(&self, url: &str) -> bool {
+        let Some(own) = &self.own else { return false };
+        if let Some(site) = site_of(url) {
+            let is_off = self.is_off_for(url);
+            own.lock().unwrap_or_else(PoisonError::into_inner).insert(site, !is_off);
+        }
+        true
+    }
+
     /// The same if it is there and on.
     pub(crate) fn working(profile: &Profile) -> Option<Arc<Blocker>> {
         profile.known_companion::<Blocker>().filter(|b| b.is_on())
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        self.core.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Whether the user has turned it on.
     pub fn is_on(&self) -> bool {
-        self.on.load(Ordering::Acquire)
+        self.core.on.load(Ordering::Acquire)
     }
 
     /// Turns it on: requests wait a moment for the table.
     pub fn begin(&self) {
         self.lock().since = Some(Instant::now());
-        self.on.store(true, Ordering::Release);
+        self.core.on.store(true, Ordering::Release);
     }
 
     /// Puts a table in place of the one before. `None` if there is none. `stamp` is for its
@@ -143,7 +172,7 @@ impl Blocker {
         let mut state = self.lock();
         state.number += 1;
         (state.table, state.stamp, state.since) = (table, Some(stamp), None);
-        self.ready.notify_all();
+        self.core.ready.notify_all();
     }
 
     /// What was given with the table that is in place.
@@ -158,11 +187,11 @@ impl Blocker {
 
     /// Turns it off and forgets the table.
     pub fn end(&self) {
-        self.on.store(false, Ordering::Release);
+        self.core.on.store(false, Ordering::Release);
         let mut state = self.lock();
         state.number += 1;
         (state.table, state.stamp, state.since) = (None, None, None);
-        self.ready.notify_all();
+        self.core.ready.notify_all();
     }
 
     /// Says for which [sites](site_of) it is off.
@@ -172,18 +201,28 @@ impl Blocker {
 
     /// Whether it does nothing on a page with this address.
     pub fn is_off_for(&self, url: &str) -> bool {
-        site_of(url).is_some_and(|s| self.lock().off.contains(&s))
+        site_of(url).is_some_and(|s| self.is_off(&self.lock(), &s))
+    }
+
+    fn is_off(&self, state: &State, site: &str) -> bool {
+        let own = self.own.as_ref().and_then(|own| own.lock().unwrap_or_else(PoisonError::into_inner).get(site).copied());
+        own.unwrap_or_else(|| state.off.contains(site))
+    }
+
+    /// Whether it is worth asking what is hidden on this page. Nobody waits for the table here.
+    pub(crate) fn may_hide(&self, page: &Tally) -> bool {
+        self.is_on() && matches!(page.top.scheme(), "http" | "https") && !self.is_off_for(page.top.as_str())
     }
 
     /// The table and its number, unless it is off for the page.
     fn table_for(&self, page: &Url) -> Option<(Arc<Table>, u64)> {
         let mut state = self.lock();
         while let Some(left) = state.since.and_then(|t| PATIENCE.checked_sub(t.elapsed())) {
-            state = self.ready.wait_timeout(state, left).unwrap_or_else(PoisonError::into_inner).0;
+            state = self.core.ready.wait_timeout(state, left).unwrap_or_else(PoisonError::into_inner).0;
         }
         let table = state.table.clone().filter(|_| self.is_on())?;
         let host = page.host_str().unwrap_or("");
-        let is_off = !state.off.is_empty() && state.off.contains(registrable_domain(host).unwrap_or(host));
+        let is_off = self.is_off(&state, registrable_domain(host).unwrap_or(host));
         (!is_off).then_some((table, state.number))
     }
 
@@ -228,5 +267,53 @@ impl Blocker {
     fn with<T>(&self, ask: impl FnOnce(&Table) -> T) -> Option<T> {
         let table = self.lock().table.clone()?;
         Some(ask(&table))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_private_profile_follows_the_ordinary_one_and_tells_it_nothing() {
+        let (home, private) = (Profile::ephemeral(), Profile::ephemeral());
+        let ordinary = Blocker::of(&home);
+        Blocker::follow(&private, &home);
+        let beside = Blocker::of(&private);
+        assert!(!beside.is_on());
+        ordinary.begin();
+        let mut b = Builder::default();
+        b.add("||ads.test^");
+        ordinary.set(b.build().map(Arc::new), 1);
+        ordinary.leave_alone(["off.test".to_owned()]);
+        assert!(beside.is_on() && beside.is_off_for("https://off.test/"));
+        let table = |b: &Blocker| b.lock().table.clone().unwrap();
+        assert!(Arc::ptr_eq(&table(&ordinary), &table(&beside)), "one table for both");
+        // What is switched there stays there, in both directions.
+        assert!(beside.switch_here("https://www.a.test/") && beside.switch_here("https://off.test/"));
+        assert!(beside.is_off_for("https://a.test/") && !beside.is_off_for("https://off.test/"));
+        assert!(!ordinary.is_off_for("https://a.test/") && ordinary.is_off_for("https://off.test/"));
+        assert!(!ordinary.switch_here("https://a.test/") && !ordinary.is_off_for("https://a.test/"));
+        let refuses = |b: &Blocker, page: &str| {
+            let url = |s: &str| Url::parse(s).unwrap();
+            b.refuses(&Tally::of(&url(page)), &url(page), &url("https://ads.test/x.js"), Kind::Script)
+        };
+        assert!(refuses(&ordinary, "https://a.test/") && !refuses(&beside, "https://a.test/") && refuses(&beside, "https://off.test/"));
+        // A later private one knows nothing of it.
+        let later = Profile::ephemeral();
+        Blocker::follow(&later, &home);
+        assert!(!Blocker::of(&later).is_off_for("https://a.test/"));
+        ordinary.end();
+        assert!(!beside.is_on());
+    }
+
+    #[test]
+    fn a_page_is_told_whether_to_ask() {
+        let blocker = Blocker::default();
+        let page = |url: &str| Tally::of(&Url::parse(url).unwrap());
+        assert!(!blocker.may_hide(&page("https://a.test/")));
+        blocker.begin();
+        blocker.leave_alone(["off.test".to_owned()]);
+        assert!(blocker.may_hide(&page("https://a.test/")) && !blocker.may_hide(&page("https://off.test/")) && !blocker.may_hide(&page("data:,")));
     }
 }

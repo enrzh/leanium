@@ -68,6 +68,17 @@ impl Judge {
     pub fn tally(&self) -> Arc<blocker::Tally> {
         self.security.tally.clone()
     }
+
+    /// Whether the blocker may hide something in this document. A page process is told, so that
+    /// it does not ask for nothing.
+    pub fn hides(&self) -> bool {
+        Blocker::working(self.client.profile()).is_some_and(|b| b.may_hide(&self.security.tally))
+    }
+
+    /// The same as it is told, in the process of the page.
+    pub fn expect_hiding(&self, hides: bool) {
+        blocker::expect(hides);
+    }
 }
 
 impl Documents {

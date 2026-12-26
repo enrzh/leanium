@@ -153,7 +153,7 @@ impl FarPage {
             headers: opened.headers,
             final_url: opened.url.clone(),
             charset: opened.charset,
-            shown: Some(Shown { document: opened.document, kind: opened.kind, referrer: opened.referrer }),
+            shown: Some(Shown { document: opened.document, kind: opened.kind, referrer: opened.referrer, hides: opened.hides }),
             ..Got::default()
         };
         let arrived = Arrived::of_frame_supply(client, got, body, options.clone(), &embedding)?;

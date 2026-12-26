@@ -142,12 +142,12 @@ impl Landed {
     /// What the process with the page is sent of it if it is of that site after all.
     /// `document` is its number there. How long it is nobody knows yet.
     pub fn into_got(self, document: u32) -> (Got, PageBody) {
-        (got_of(self.whole, self.referrer, document, 0).0, self.body)
+        (got_of(self.whole, self.referrer, self.judge.hides(), document, 0).0, self.body)
     }
 }
 
-fn got_of(whole: Whole, referrer: String, document: u32, length: u32) -> (Got, Vec<u8>) {
-    let shown = Some(Shown { document, kind: whole.kind, referrer });
+fn got_of(whole: Whole, referrer: String, hides: bool, document: u32, length: u32) -> (Got, Vec<u8>) {
+    let shown = Some(Shown { document, kind: whole.kind, referrer, hides });
     (Got { status: 200, headers: whole.headers, final_url: whole.url, charset: whole.charset, length, shown, ..Got::default() }, whole.bytes)
 }
 
@@ -427,7 +427,7 @@ impl Documents {
             // It is told of its end in another way.
             return Ok((Got { status: 204, ..Got::default() }, Vec::new()));
         }
-        let shown = Some(Shown { document: frame, kind: FAR, referrer: origin });
+        let shown = Some(Shown { document: frame, kind: FAR, referrer: origin, hides: self.first().hides() });
         Ok((Got { status: 200, final_url: asked.into(), shown, ..Got::default() }, Vec::new()))
     }
 
@@ -503,7 +503,7 @@ impl Documents {
                 all.posted.remove(&room);
             }
         }
-        Ok(got_of(whole, referrer, document, length))
+        Ok(got_of(whole, referrer, judge.hides(), document, length))
     }
 }
 

@@ -828,6 +828,7 @@ impl Far {
             return Err("a frame that is not ready".into());
         };
         let Landed { judge, whole, body, sandbox, referrer, posted } = landed;
+        let hides = judge.hides();
         let document = site.documents.add(Some(room), judge).ok_or("too many documents")?;
         site.documents.embed(room, frame.around.clone(), posted);
         (frame.room, frame.document, frame.open) = (room, document, true);
@@ -849,6 +850,7 @@ impl Far {
             dark: frame.dark.unwrap_or(self.dark),
             less_motion: frame.motion.unwrap_or(self.less_motion),
             images: self.images,
+            hides,
         };
         let first = [Word::Open(Box::new(opened)), Word::Shown(frame.shown), Word::Visible(frame.visible), Word::Covered(frame.covered), Word::Detail(frame.detail)];
         for word in first {

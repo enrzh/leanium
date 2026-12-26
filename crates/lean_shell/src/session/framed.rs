@@ -58,6 +58,7 @@ impl Arrived {
 
     fn of_frame_with(client: &Arc<Client>, got: Got, incoming: Incoming, options: SessionOptions, frame: &Embedding) -> Result<Arrived, String> {
         let shown = got.shown.ok_or("this is not the document of a frame")?;
+        crate::blocker::expect(shown.hides);
         let far = (shown.kind == FAR).then(|| Far { frame: shown.document, origin: Some(shown.referrer.clone()).filter(|o| !o.is_empty()) });
         let at = match &far {
             // It has no address that is known here, only an origin.
