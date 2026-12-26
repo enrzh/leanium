@@ -366,6 +366,65 @@ mod tests {
         }
     }
 
+    /// Of each group in `url/resources/IdnaTestV2.json` and `toascii.json` that
+    /// `idna` refuses; the URL standard does not decode what is ASCII.
+    #[test]
+    fn hosts_in_ascii_only_become_lower_case() {
+        for host in [
+            "xn--a", "XN--A.De", "xn--", "xn--0.pt", "xn--0.com", "xn--ls8h=", "xn--ASCII-", "xn--unicode-.org",
+            "xn--a.xn--zca", "xn--u-ccb", "xn--acom-0w1b", "xn--8i7caa", "a.b.xn--c-bcb.d", ".xn--ph4h", "xn--a.pt",
+            "xn--zn7c.com", "14.xn--7hb713l3v90n.-", "xn--1ch", "xn--0ug.xn--hdh", "xn--ab-j1t", "xn--1ug.example",
+            "xn--a-yoc", "xn--9ob.xn--4xa380e", "10.0.0.xN--pokxncvks", "r3---sn-4g5e6nez.a.test", "a_b.-c-.test",
+            // A number beside a name from right to left.
+            "123.xn--mgbh0fb.xn--wgbh1c",
+        ] {
+            let wanted = host.to_ascii_lowercase();
+            let url = parse(&format!("https://{host}/x"), None).expect(host);
+            assert_eq!(url.host_str(), Some(&*wanted), "{host}");
+            // What is read again is the same place, and so is what a setter or a link makes.
+            assert_eq!(Url::parse(url.as_str()).as_ref(), Ok(&url), "{host}");
+            assert_eq!(join(&url, &format!("//{host}/x")).as_ref(), Some(&url), "{host}");
+            let other = parse("https://a.test/x", None).unwrap();
+            assert_eq!(set(&other, "hostname", host).as_ref(), Some(&url), "{host}");
+        }
+        // Escaped or not, what would end the host or is no text does not get in.
+        for byte in (0..=b' ').chain(*b"#%/:<>?@[\\]^|\x7f") {
+            for host in [format!("xn--a%{byte:02X}b.test"), format!("a%{byte:02X}b.test")] {
+                assert_eq!(parse(&format!("https://{host}/x"), None), None, "{host}");
+            }
+        }
+        for host in ["xn---%-u4o.xn--gff52t", "xn--a.1", "xn--a\u{fffd}", "xn--a.b\u{fc}", "xn--ASCII-.\u{df}"] {
+            assert_eq!(parse(&format!("https://{host}/x"), None), None, "{host}");
+        }
+        for host in ["0x7F.1", "%30x7f.1", "\u{ff11}27.0.0.1"] {
+            let url = parse(&format!("https://{host}/x"), None).expect(host);
+            assert_eq!(url.host_str(), Some("127.0.0.1"), "{host}");
+        }
+    }
+
+    #[test]
+    fn names_as_people_write_them() {
+        for (host, wanted) in [
+            ("münchen.de", "xn--mnchen-3ya.de"),
+            ("straße.de", "xn--strae-oqa.de"),
+            ("中国.中国", "xn--fiqs8s.xn--fiqs8s"),
+            ("台灣.tw", "xn--kpry57d.tw"),
+            ("例え.テスト", "xn--r8jz45g.xn--zckzah"),
+            ("한국.한국", "xn--3e0b707e.xn--3e0b707e"),
+            ("пример.рф", "xn--e1afmkfd.xn--p1ai"),
+            ("مثال.مصر", "xn--mgbh0fb.xn--wgbh1c"),
+            ("ישראל.test", "xn--4dbrk0ce.test"),
+            ("ไทย.ไทย", "xn--o3cw4h.xn--o3cw4h"),
+            ("☕.example", "xn--53h.example"),
+            ("i❤.ws", "xn--i-7iq.ws"),
+            ("ελλάδα.gr", "xn--hxakic4aa.gr"),
+        ] {
+            let host_of = |host: &str| parse(&format!("https://{host}/"), None)?.host_str().map(str::to_owned);
+            assert_eq!(host_of(host).as_deref(), Some(wanted), "{host}");
+            assert_eq!(host_of(wanted).as_deref(), Some(wanted), "{host}");
+        }
+    }
+
     #[test]
     fn a_query_is_written_in_the_encoding_of_the_document() {
         let base = Url::parse("https://a.test/d/").unwrap();

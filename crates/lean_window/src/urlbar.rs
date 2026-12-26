@@ -158,6 +158,16 @@ mod tests {
     }
 
     #[test]
+    fn a_host_in_ascii_stays_what_it_is() {
+        // The second one would be "www" to somebody who decodes it.
+        for host in ["xn--a.com", "xn--8i7caa.com"] {
+            let url = format!("https://{host}/");
+            assert_eq!(interpret(&host.to_uppercase(), SEARCH).as_deref(), Some(&*url), "{host}");
+            assert_eq!(written(url.clone()), url);
+        }
+    }
+
+    #[test]
     fn what_is_handed_in_is_written_as_the_parser_does() {
         let is = |input: &str, want: &str| assert_eq!(written(input.into()), want, "{input}");
         is("https://\u{430}pple.com/x", "https://xn--pple-43d.com/x");

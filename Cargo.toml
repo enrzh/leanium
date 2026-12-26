@@ -27,3 +27,5 @@ panic = "abort"
 # A copy with four `unwrap()` less that a web page reaches; see README.leanium.md there.
 [patch.crates-io]
 tiny-skia-path = { path = "third_party/tiny-skia-path" }
+# A copy that takes a host in ASCII as the URL standard does; see README.leanium.md there.
+idna = { path = "third_party/idna" }
