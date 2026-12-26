@@ -98,6 +98,19 @@ impl Paper {
         cut.is_sound(u64::MAX).then(|| self.0.draw(page, cut)).flatten()
     }
 
+    /// Converts a widget rectangle to the same coordinates as the links.
+    pub fn widget(&self, page: usize, bounds: [f64; 4]) -> Option<[u16; 4]> {
+        self.0.widget(page, bounds)
+    }
+
+    /// Draws the normal appearances of widgets on top of the page.
+    pub fn annotated(&self, page: usize, cut: &Cut, widgets: &[[u16; 4]]) -> Option<PageVec<u8>> {
+        if !cut.is_sound(u64::MAX) {
+            return None;
+        }
+        self.0.annotated(page, cut, widgets)
+    }
+
     /// The text of a page and its links. `None` if it is damaged.
     pub fn words(&self, page: usize) -> Option<Words> {
         self.0.words(page)
@@ -127,6 +140,14 @@ mod imp {
             None
         }
 
+        pub fn widget(&self, _: usize, _: [f64; 4]) -> Option<[u16; 4]> {
+            None
+        }
+
+        pub fn annotated(&self, _: usize, _: &super::Cut, _: &[[u16; 4]]) -> Option<crate::PageVec<u8>> {
+            None
+        }
+
         pub fn words(&self, _: usize) -> Option<super::Words> {
             None
         }
@@ -146,6 +167,16 @@ mod imp {
     use std::ptr::{null, NonNull};
 
     type Ref = *const c_void;
+
+    // SAFETY: this opaque pointer is a CGContextRef, with the encoding
+    // of the pointer expected by PDFAnnotation.
+    #[repr(transparent)]
+    #[derive(Clone, Copy)]
+    struct Context(*mut c_void);
+
+    unsafe impl Encode for Context {
+        const ENCODING: Encoding = Encoding::Pointer(&Encoding::Struct("CGContext", &[]));
+    }
 
     /// A `CGRect`: the origin and the size.
     #[repr(C)]
@@ -344,6 +375,47 @@ mod imp {
         }
 
         pub fn draw(&self, page: usize, cut: &Cut) -> Option<PageVec<u8>> {
+            self.annotated(page, cut, &[])
+        }
+
+        pub fn widget(&self, page: usize, [x, y, right, top]: [f64; 4]) -> Option<[u16; 4]> {
+            let Place { seen, turns, .. } = self.place(page)?;
+            let whole = Cut { page: (1.0, 1.0), corner: (0.0, 0.0), size: (1, 1) };
+            let rect = Rect { x, y, width: right - x, height: top - y };
+            Some(part_of(&rect, &onto(&seen, turns, &whole))?.map(|v| (v * 65535.0).round() as u16))
+        }
+
+        fn appearances(&self, index: usize, context: Ref, widgets: &[[u16; 4]]) -> Option<()> {
+            let reader = self.reader()?;
+            // SAFETY: PDFDocument, PDFPage and NSArray are retained throughout.
+            // PDFAnnotation draws synchronously into our live bitmap context.
+            unsafe {
+                let pages: usize = msg_send![reader, pageCount];
+                if index >= pages {
+                    return None;
+                }
+                let sheet: Option<Retained<AnyObject>> = msg_send![reader, pageAtIndex: index];
+                let sheet = sheet?;
+                let all: Option<Retained<AnyObject>> = msg_send![&*sheet, annotations];
+                let all = all?;
+                let count: usize = msg_send![&*all, count];
+                for i in 0..count.min(1024) {
+                    let one: Retained<AnyObject> = msg_send![&*all, objectAtIndex: i];
+                    if short(msg_send![&*one, type], 8).as_deref() != Some("Widget") {
+                        continue;
+                    }
+                    let b: Rect = msg_send![&*one, bounds];
+                    let rect = self.widget(index, [b.x, b.y, b.x + b.width, b.y + b.height]);
+                    if rect.is_some_and(|r| widgets.contains(&r)) {
+                        let _: () = msg_send![&*one, drawWithBox: 1_isize, inContext: Context(context.cast_mut())];
+                    }
+                }
+            }
+            Some(())
+        }
+
+        pub fn annotated(&self, index: usize, cut: &Cut, widgets: &[[u16; 4]]) -> Option<PageVec<u8>> {
+            let page = index;
             objc2::rc::autoreleasepool(|_| {
                 let Place { page, seen, turns } = self.place(page)?;
                 let (across, down) = (cut.size.0 as usize, cut.size.1 as usize);
@@ -363,6 +435,9 @@ mod imp {
                     CGContextFillRect(context.get(), seen);
                     CGContextSetRGBFillColor(context.get(), 0.0, 0.0, 0.0, 1.0);
                     CGContextDrawPDFPage(context.get(), page);
+                    if !widgets.is_empty() {
+                        self.appearances(index, context.get(), widgets);
+                    }
                 }
                 Some(out)
             })

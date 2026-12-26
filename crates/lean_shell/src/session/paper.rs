@@ -13,12 +13,63 @@ use crate::paper_text::{Chosen, Spot, Texts, Unit, SIGHT};
 use lean_layout::HitResult;
 
 impl PageSession<'_> {
+    /// A supplied appearance is in the image. From first focus onwards
+    /// the native control shows the current value, including after blur.
+    pub(super) fn reveal_widget(&mut self, node: NodeId) {
+        if self.services.borrow().paper.is_none() {
+            return;
+        }
+        let changes = self.engine.doc(|d| {
+            let group = d.attr(node, a::NAME);
+            let mut changes = Vec::new();
+            for n in d.descendants(d.root()) {
+                if n != node && (group.is_none() || group != d.attr(n, a::NAME)) {
+                    continue;
+                }
+                if let Some(style) = d.attr_by_name(n, "style").filter(|s| s.contains("opacity:0;")) {
+                    changes.push((n, style.replace("opacity:0;", "")));
+                }
+            }
+            changes
+        });
+        for (n, style) in changes {
+            self.set_attr(n, "style", Some(&style));
+        }
+    }
+
     /// The file that the document shows, to be saved. The browser has it already, so
     /// it is not sent for again.
     pub(super) fn paper_file(&self, touched: Option<Instant>) -> Option<Answer> {
         let services = self.services.borrow();
         let paper = services.paper.as_ref()?;
-        Some(Answer::of(&paper.name, paper_page::MIME, paper.bytes.to_vec(), touched).made_in(&self.security))
+        let Some(reader) = paper.paper.as_ref().filter(|p| !p.fields().is_empty()) else {
+            return Some(Answer::of(&paper.name, paper_page::MIME, paper.bytes.to_vec(), touched).made_in(&self.security));
+        };
+        let fields = reader.fields();
+        let values = self.engine.doc(|d| {
+            use lean_ipc::media::fields::Kind;
+            let mut values: Vec<_> = fields.iter().map(|f| f.value.clone()).collect();
+            for n in d.descendants(d.root()) {
+                let Some(i) = d.attr(n, a::ID).and_then(|id| id.strip_prefix("widget")?.parse::<usize>().ok()) else { continue };
+                let Some(f) = fields.get(i).filter(|f| !f.locked) else { continue };
+                let Some(value) = values.get_mut(i) else { continue };
+                *value = match f.kind {
+                    Kind::Check | Kind::Radio => u8::from(d.attr(n, a::CHECKED).is_some()).to_string(),
+                    _ => forms::value(d, n),
+                };
+            }
+            values
+        });
+        let bytes = reader.filled(values)?;
+        let stem = paper.name.strip_suffix(".pdf").unwrap_or(&paper.name);
+        Some(Answer::of(&format!("{stem}-filled.pdf"), paper_page::MIME, bytes, touched).made_in(&self.security))
+    }
+
+    pub(super) fn failed_copy(&mut self) {
+        let line = self.engine.doc(|d| d.descendants(d.root()).find(|n| d.attr(*n, a::ID) == Some("copy-error")));
+        if let Some(line) = line {
+            self.set_attr(line, "hidden", None);
+        }
     }
 
     /// Whether a link is the one that saves the file.
@@ -27,7 +78,13 @@ impl PageSession<'_> {
             return false;
         }
         let touched = self.services.borrow().just_touched();
-        let Some(file) = self.paper_file(touched) else { return false };
+        let Some(file) = self.paper_file(touched) else {
+            if self.services.borrow().paper.is_none() {
+                return false;
+            }
+            self.failed_copy();
+            return true;
+        };
         if !self.sandboxed("allow-downloads") {
             self.updates.push(Update::Save(Save::Take(Offer::from(file))));
         }

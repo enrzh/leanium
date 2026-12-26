@@ -28,6 +28,8 @@ fn orders() -> Vec<Order> {
         Order::Forget(3),
         Order::Paper(77),
         Order::Sheet { number: 4, page: [1.5f32.to_bits(), 2f32.to_bits()], corner: [(-3f32).to_bits(), 0], size: [5, 6] },
+        Order::Fill(vec!["Å".into()]),
+        Order::Fields,
         Order::Words(4),
         Order::Data(vec![1, 2, 3]),
     ]
@@ -45,6 +47,8 @@ fn words(text: &str, boxes: &[[u16; 4]], address: &str) -> Words {
 fn news() -> Vec<News> {
     vec![
         News::Nothing,
+        News::Revision(vec![10, 32]),
+        News::Fields(vec![]),
         News::Done,
         News::Want { at: 5, length: 100 },
         News::Opened { rate: 44_100.0, channels: 2, frames: 88_200 },

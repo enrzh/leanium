@@ -1266,6 +1266,9 @@ impl PageSession<'_> {
     pub(super) fn focus_moved(&mut self, to: Option<NodeId>) {
         let to = to.filter(|&n| self.engine.doc(|d| connected(d, n)));
         let old = std::mem::replace(&mut self.input.focus, to);
+        if let Some(node) = to {
+            self.reveal_widget(node);
+        }
         // Who it was is said afterwards, see `led_to`.
         self.input.led = false;
         if old != to {

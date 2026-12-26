@@ -155,13 +155,12 @@ fn bound_memory() -> Result<(), String> {
     thread.spawn(look).map(drop).map_err(told)
 }
 
+mod acro;
+
 fn papers(mut link: Link, length: u32) -> Result<(), String> {
     let data = link.data(length)?;
     bound_memory()?;
-    let opened = Paper::open(&data);
-    // It has a copy.
-    drop(data);
-    let paper = match opened {
+    let paper = match Paper::open(&data) {
         Ok(paper) => paper,
         Err(Refused::Damaged) => return finish(&link),
         Err(Refused::Locked) => {
@@ -174,10 +173,22 @@ fn papers(mut link: Link, length: u32) -> Result<(), String> {
     // numbers.
     let size = |page| paper.size(page).filter(|s| s.0.max(s.1) <= MAX_SHEET_SIDE && s.0.min(s.1) > 0.0).unwrap_or((595.0, 842.0));
     let sizes: Vec<(f32, f32)> = (0..paper.count().min(MAX_SHEETS)).map(size).collect();
+    let form = acro::Form::read(&data, &paper);
+    drop(data);
+    let fields = form.as_ref().map(acro::Form::fields).unwrap_or_default();
     link.say(News::Sheets { all: u32::try_from(paper.count()).unwrap_or(u32::MAX), sizes })?;
     while let Some(order) = link.next()? {
         let (number, page, corner, size) = match order {
             Order::Sheet { number, page, corner, size } => (number, page, corner, size),
+            Order::Fill(values) => {
+                let revision = form.as_ref().and_then(|f| f.revision(&values));
+                link.say(revision.map_or(News::Nothing, News::Revision))?;
+                continue;
+            }
+            Order::Fields => {
+                link.say(News::Fields(fields.clone()))?;
+                continue;
+            }
             Order::Words(number) => {
                 link.say(paper.words(number as usize).map_or(News::Nothing, |words| News::Words(told_of(words))))?;
                 continue;
@@ -186,7 +197,8 @@ fn papers(mut link: Link, length: u32) -> Result<(), String> {
         };
         let both = |v: [u32; 2]| (f32::from_bits(v[0]), f32::from_bits(v[1]));
         let cut = Cut { page: both(page), corner: both(corner), size: (size[0], size[1]) };
-        match cut.is_sound(MAX_SHEET_AREA).then(|| paper.draw(number as usize, &cut)).flatten() {
+        let widgets: Vec<_> = fields.iter().filter(|f| f.page == number && f.painted).map(|f| f.rect).collect();
+        match cut.is_sound(MAX_SHEET_AREA).then(|| paper.annotated(number as usize, &cut, &widgets)).flatten() {
             Some(pixels) => link.pieces(&pixels)?,
             None => link.say(News::Nothing)?,
         }

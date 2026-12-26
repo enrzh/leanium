@@ -112,7 +112,7 @@ impl Work {
                 self.left = 0;
                 true
             }
-            News::Nothing | News::Done | News::Opened { .. } | News::Samples(_) | News::Sheets { .. } | News::Words(_) | News::Locked => self.file,
+            News::Nothing | News::Done | News::Opened { .. } | News::Samples(_) | News::Sheets { .. } | News::Revision(_) | News::Fields(_) | News::Words(_) | News::Locked => self.file,
             News::Want { .. } | News::Size(..) => false,
         };
         if done {
@@ -191,6 +191,7 @@ impl Check {
 fn weight(order: &Order) -> usize {
     EACH + match order {
         Order::Data(bytes) | Order::Bytes(bytes) | Order::Packets(_, bytes) | Order::Packet(bytes) => bytes.len(),
+        Order::Fill(values) => values.iter().map(|s| s.len() + 24).sum(),
         Order::Coded { config, .. } => config.len(),
         Order::Film { sps, pps, .. } => sps.iter().chain(pps).map(Vec::len).sum(),
         _ => 0,

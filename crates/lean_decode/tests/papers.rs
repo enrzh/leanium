@@ -29,6 +29,10 @@ fn pdf(pages: &[&str], trailer: &str) -> Arc<[u8]> {
         objects.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents {} 0 R {FONT} {more} >>", 4 + 2 * i));
         objects.push(format!("<< /Length {} >>\nstream\n{drawing}\nendstream", drawing.len()));
     }
+    objects_pdf(objects, trailer)
+}
+
+fn objects_pdf(objects: Vec<String>, trailer: &str) -> Arc<[u8]> {
     let (mut out, mut places) = ("%PDF-1.4\n".to_owned(), String::new());
     for (i, object) in objects.iter().enumerate() {
         places += &format!("{:010} 00000 n \n", out.len());
@@ -162,4 +166,76 @@ fn text_that_ends_its_process_does_not_keep_pages_from_being_drawn() {
     assert!(paper.words(4).is_none());
     assert_eq!((paper.failed(), paper.is_lost()), (0, false));
     assert!(color(&paper, 4).is_some());
+}
+
+fn form_file(kids: &str) -> Arc<[u8]> {
+    objects_pdf(vec![
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 6 0 R 7 0 R 8 0 R] /NeedAppearances true >> >>".into(),
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Annots [5 0 R 6 0 R 7 0 R 8 0 R] >>".into(),
+        format!("<< /T (code) /FT /Tx /Ff 16777218 /MaxLen 4 /V (AB) /Kids [{kids}] >>"),
+        "<< /Subtype /Widget /Parent 4 0 R /Rect [10 150 100 180] /AA << /K << /S /JavaScript /JS (forbidden) >> >> >>".into(),
+        "<< /Subtype /Widget /T (note) /FT /Tx /Ff 4097 /V (fixed) /Rect [10 100 100 140] >>".into(),
+        "<< /Subtype /Widget /T (ok) /FT /Btn /V /Yes /Rect [10 70 30 90] >>".into(),
+        "<< /Subtype /Widget /T (pick) /FT /Ch /Opt [(A) [(B) (Bee)]] /V (B) /Rect [10 30 100 60] >>".into(),
+    ], "")
+}
+
+#[test]
+fn fields_are_bounded_and_inherit_values() {
+    use lean_ipc::media::fields::Kind;
+    let _guard = alone();
+    let paper = Paper::open(form_file("5 0 R")).unwrap();
+    let fields = paper.fields();
+    assert_eq!(fields.len(), 4);
+    assert_eq!((&fields[0].kind, fields[0].value.as_str(), fields[0].max), (&Kind::Comb, "AB", 4));
+    assert!(fields[0].required && !fields[0].painted);
+    assert!(fields[1].locked && fields[1].kind == Kind::Lines);
+    assert_eq!(fields[2].value, "1");
+    assert_eq!(fields[3].kind, Kind::Choice(vec!["A".into(), "Bee".into()]));
+    assert_eq!(fields[3].value, "1");
+    assert!(Paper::open(form_file("4 0 R")).unwrap().fields().is_empty());
+}
+
+#[test]
+fn incremental_form_copy_reopens_and_keeps_the_original_prefix() {
+    let _guard = alone();
+    let original = form_file("5 0 R");
+    let paper = Paper::open(original.clone()).unwrap();
+    let mut values: Vec<_> = paper.fields().iter().map(|f| f.value.clone()).collect();
+    values[0] = "XX)(".into();
+    values[2] = "0".into();
+    values[3] = "0".into();
+    let copy = paper.filled(values.clone()).unwrap();
+    let suffix = String::from_utf8_lossy(copy.strip_prefix(original.as_ref()).unwrap());
+    assert!(suffix.contains("/Prev ") && suffix.contains("/AP ") && suffix.ends_with("%%EOF\n"));
+    let reopened = Paper::open(copy.into()).unwrap();
+    assert_eq!(reopened.fields().iter().map(|f| f.value.clone()).collect::<Vec<_>>(), values);
+    values[0] = "12345".into();
+    assert!(paper.filled(values.clone()).is_none());
+    values[0] = "ok".into();
+    values[1] = "changed".into();
+    assert!(paper.filled(values).is_none());
+}
+
+#[test]
+fn radio_widgets_share_a_value_and_get_separate_appearance_states() {
+    use lean_ipc::media::fields::Kind;
+    let _guard = alone();
+    let data = objects_pdf(vec![
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>".into(),
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Annots [5 0 R 6 0 R] >>".into(),
+        "<< /T (colour) /FT /Btn /Ff 32768 /V /Red /Kids [5 0 R 6 0 R] >>".into(),
+        "<< /Subtype /Widget /Parent 4 0 R /Rect [20 90 40 110] /AS /Red /AP << /N << /Red 7 0 R /Off 7 0 R >> >> >>".into(),
+        "<< /Subtype /Widget /Parent 4 0 R /Rect [60 90 80 110] /AS /Off /AP << /N << /Blue 7 0 R /Off 7 0 R >> >> >>".into(),
+        "<< /Subtype /Form /BBox [0 0 20 20] /Length 0 >>\nstream\n\nendstream".into(),
+    ], "");
+    let paper = Paper::open(data.clone()).unwrap();
+    let [red, blue] = paper.fields() else { panic!("two widgets expected") };
+    assert!(red.kind == Kind::Radio && red.group == blue.group && red.painted);
+    assert_eq!((red.value.as_str(), blue.value.as_str()), ("1", "0"));
+    let copy = paper.filled(vec!["0".into(), "1".into()]).unwrap();
+    let suffix = String::from_utf8_lossy(copy.strip_prefix(data.as_ref()).unwrap());
+    assert!(suffix.contains("/V /Blue") && suffix.contains("/AS /Off") && suffix.contains("/AS /Blue"));
 }

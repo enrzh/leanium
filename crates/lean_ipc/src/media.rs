@@ -37,6 +37,10 @@
 //!            <------------------------   Piece ... | Nothing
 //!   Words -------------------------->
 //!            <------------------------   Words | Nothing
+//!   Fields ------------------------->
+//!            <------------------------   Fields
+//!   Fill --------------------------->
+//!            <------------------------   Revision | Nothing
 //! ```
 //!
 //! How many bytes belong to `Data` is said before them. How many pixels a
@@ -47,7 +51,7 @@ use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 0x6465_636f_0006;
+pub const BUILD: u64 = 0x6465_636f_0007;
 /// Longest [`Order::Data`] and [`News::Piece`].
 pub const MAX_DATA: usize = 256 << 10;
 /// Longest file of a picture.
@@ -99,6 +103,12 @@ const PACKET: u16 = FIRST_OWN + 107;
 const PAPER: u16 = FIRST_OWN + 108;
 const SHEET: u16 = FIRST_OWN + 109;
 const CODED: u16 = FIRST_OWN + 110;
+/// Bounded AcroForm data.
+pub mod fields;
+const FILL: u16 = FIRST_OWN + 113;
+const REVISION: u16 = FIRST_OWN + 107;
+const FIELDS: u16 = FIRST_OWN + 112;
+const CONTROLS: u16 = FIRST_OWN + 106;
 const READ_SHEET: u16 = FIRST_OWN + 111;
 
 const NOTHING: u16 = FIRST_OWN + 96;
@@ -276,6 +286,10 @@ pub enum Order {
     },
     /// Read the text of one of its pages, counted from 0.
     Words(u32),
+    /// Passive fields in the open file.
+    Fields,
+    /// Values in widget order, with no user-supplied object numbers.
+    Fill(Vec<String>),
     /// Bytes of a picture, a frame or a PDF file.
     Data(Vec<u8>),
 }
@@ -301,6 +315,8 @@ impl Message for Order {
             Order::Forget(_) => FORGET,
             Order::Paper(_) => PAPER,
             Order::Sheet { .. } => SHEET,
+            Order::Fill(_) => FILL,
+            Order::Fields => FIELDS,
             Order::Words(_) => READ_SHEET,
             Order::Data(_) => DATA,
         }
@@ -308,6 +324,8 @@ impl Message for Order {
 
     fn write(&self, to: &mut Writer) {
         match self {
+            Order::Fill(values) => to.list(values, |w, v| w.text(v)),
+            Order::Fields => (),
             Order::Picture { width, height, most, length } => {
                 to.u32(*width);
                 to.u32(*height);
@@ -343,6 +361,8 @@ impl Message for Order {
 
     fn rule(kind: u16) -> Option<Rule> {
         Some(Rule::bulk(match kind {
+            FILL => fields::REVISION,
+            FIELDS => 0,
             PICTURE => 20,
             SOUND | SEEK | DRAW | FORGET => 8,
             READ | FRAME | PAPER | READ_SHEET => 4,
@@ -384,6 +404,8 @@ impl Message for Order {
                 let mut pair = || Ok::<_, Fault>([from.u32()?, from.u32()?]);
                 Order::Sheet { number, page: pair()?, corner: pair()?, size: pair()? }
             }
+            FILL => Order::Fill(from.list(fields::COUNT, "values", |r| Ok(r.text(fields::LENGTH * 4, "value")?.to_owned()))?),
+            FIELDS => Order::Fields,
             READ_SHEET => Order::Words(from.u32()?),
             DRAW => Order::Draw(from.u64()?),
             FORGET => Order::Forget(from.u64()?),
@@ -436,6 +458,10 @@ pub enum News {
     Locked,
     /// What is on the page.
     Words(Words),
+    /// The fields of the document in tab order.
+    Fields(Vec<fields::Field>),
+    /// Incremental update only.
+    Revision(Vec<u8>),
 }
 
 impl Message for News {
@@ -450,6 +476,8 @@ impl Message for News {
             News::Piece(_) => PIECE,
             News::Sheets { .. } => SHEETS,
             News::Locked => LOCKED,
+            News::Revision(_) => REVISION,
+            News::Fields(_) => CONTROLS,
             News::Words(_) => WORDS,
         }
     }
@@ -457,6 +485,8 @@ impl Message for News {
     fn write(&self, to: &mut Writer) {
         match self {
             News::Nothing | News::Done | News::Locked => {}
+            News::Revision(bytes) => to.bytes(bytes),
+            News::Fields(items) => to.list(items, |w, v| v.write(w)),
             News::Words(words) => words.write(to),
             News::Sheets { all, sizes } => {
                 to.u32(*all);
@@ -486,6 +516,8 @@ impl Message for News {
         Some(Rule::bulk(match kind {
             NOTHING | DONE | LOCKED => 0,
             SHEETS => 8 + 8 * MAX_SHEETS,
+            REVISION => 4 + fields::REVISION,
+            CONTROLS => fields::BUDGET,
             WORDS => 12 + 12 * MAX_LETTERS + MAX_LINKS * (13 + MAX_ADDRESS),
             WANT => 12,
             OPENED => 20,
@@ -501,6 +533,8 @@ impl Message for News {
             NOTHING => News::Nothing,
             DONE => News::Done,
             LOCKED => News::Locked,
+            REVISION => News::Revision(from.bytes(fields::REVISION, "revision")?.to_vec()),
+            CONTROLS => News::Fields(from.list(fields::COUNT, "fields", fields::Field::read)?),
             WORDS => News::Words(Words::read(from)?),
             SHEETS => {
                 let all = from.u32()?;

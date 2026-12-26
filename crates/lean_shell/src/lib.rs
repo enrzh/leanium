@@ -59,6 +59,7 @@ mod mse_play;
 mod open_files;
 mod options;
 mod page;
+mod paper_fields;
 mod paper_page;
 mod paper_text;
 mod past;

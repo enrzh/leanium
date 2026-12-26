@@ -59,6 +59,7 @@ pub struct Paper {
     bytes: Arc<[u8]>,
     slot: Arc<Mutex<Slot>>,
     all: u32,
+    fields: Vec<lean_ipc::media::fields::Field>,
     sizes: Vec<(f32, f32)>,
     /// Pages that are not drawn again.
     failed: Mutex<HashSet<u32>>,
@@ -89,10 +90,39 @@ fn open(bytes: &[u8]) -> Result<(Live, u32, Vec<(f32, f32)>), Refused> {
 impl Paper {
     /// Opens a file. Waits for that, some seconds at most.
     pub fn open(bytes: Arc<[u8]>) -> Result<Paper, Refused> {
-        let (live, all, sizes) = open(&bytes)?;
+        let (mut live, all, sizes) = open(&bytes)?;
+        live.ask();
+        let end = Instant::now() + READ;
+        let fields = match live.send(end, Order::Fields).and_then(|()| live.next(end)) {
+            Some(News::Fields(fields)) if fields.iter().all(|f| (f.page as usize) < sizes.len()) => fields,
+            _ => return Err(Refused::Lost),
+        };
         let slot = Arc::new(Mutex::new(Slot { live: Some(live), used: Some(Instant::now()) }));
         mind(&slot);
-        Ok(Paper { bytes, slot, all, sizes, failed: Mutex::default(), mute: Mutex::default(), strikes: AtomicU32::new(0), bell: OnceLock::new() })
+        Ok(Paper { bytes, slot, all, fields, sizes, failed: Mutex::default(), mute: Mutex::default(), strikes: AtomicU32::new(0), bell: OnceLock::new() })
+    }
+
+    /// Passive widgets, checked on receipt.
+    pub fn fields(&self) -> &[lean_ipc::media::fields::Field] {
+        &self.fields
+    }
+
+    /// Makes a copy by appending an update from the fenced reader.
+    pub fn filled(&self, values: Vec<String>) -> Option<Vec<u8>> {
+        use lean_ipc::media::fields::{LENGTH, REVISION};
+        if values.len() != self.fields.len() || values.iter().any(|s| s.len() > LENGTH * 4)
+            || values.iter().map(|s| s.len() + 4).sum::<usize>() + 4 > REVISION
+        {
+            return None;
+        }
+        let suffix = self.ask(lock(&self.slot), &Order::Fill(values), READ, |live, end| match live.next(end)? {
+            News::Revision(bytes) if !bytes.is_empty() => Some(Some(bytes)),
+            News::Nothing => Some(None),
+            _ => None,
+        }).ok()??;
+        let mut copy = self.bytes.to_vec();
+        copy.extend_from_slice(&suffix);
+        Some(copy)
     }
 
     /// The sizes of its pages as they are seen, in points. If it has very many
@@ -257,6 +287,7 @@ mod tests {
             bytes: Arc::from(&b""[..]),
             slot: Arc::new(Mutex::new(Slot { live: None, used: None })),
             all: 9,
+            fields: Vec::new(),
             sizes: vec![(10.0, 10.0); 9],
             failed: Mutex::default(),
             mute: Mutex::default(),

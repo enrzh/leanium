@@ -58,6 +58,10 @@ impl PageSession<'_> {
         if let Some(file) = self.paper_file(touched) {
             return self.updates.push(Update::Save(Save::Take(Offer::from(file))));
         }
+        if self.services.borrow().paper.is_some() {
+            self.failed_copy();
+            return;
+        }
         self.call("printing('beforeprint')");
         let (media, scroll) = {
             let v = self.view.borrow();
