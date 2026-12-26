@@ -109,12 +109,29 @@ fn login_of(d: &Document, node: NodeId) -> Option<(Option<NodeId>, NodeId)> {
     (node == password || name == Some(node)).then_some((name, password))
 }
 
-/// The field with the password that the user has with this site from now on: in a form to
-/// change it that is the new one.
+/// The field with the password that the user has with this site from now on. `None` if
+/// nobody can tell: also if he has repeated a new one and it is not the same.
 fn sent_in(d: &Document, all: &[NodeId]) -> Option<NodeId> {
-    let given = |n: &NodeId| is_password(d, *n) && !forms::value(d, *n).is_empty();
-    let new = all.iter().find(|n| given(n) && is_new(d, **n));
-    new.or_else(|| all.iter().rfind(|n| given(n))).copied()
+    // The same one twice is new. Of three the first is the old one.
+    let by_place = |of: &[NodeId]| {
+        let (new, repeated) = match *of {
+            [only] => return Some(only),
+            [new, repeated] | [_, new, repeated] => (new, repeated),
+            _ => return None,
+        };
+        (d.current_value(new) == d.current_value(repeated)).then_some(new)
+    };
+    let is_given = |n: NodeId| d.current_value(n).is_some_and(|v| !v.is_empty());
+    let all: Vec<NodeId> = all.iter().copied().filter(|&n| is_password(d, n) && !forms::is_disabled(d, n)).collect();
+    let given: Vec<NodeId> = all.iter().copied().filter(|&n| is_given(n)).collect();
+    // From the first that says it is new. One that is left empty there is a repetition that
+    // is not the same.
+    let is_old = |n: NodeId| is_for(d, n, |w| w == "current-password");
+    let new: Vec<NodeId> = all.iter().copied().skip_while(|&n| !is_new(d, n)).filter(|&n| !is_old(n)).collect();
+    if !new.iter().any(|&n| is_given(n)) || new.len() == 1 && given.len() > 2 {
+        return by_place(&given);
+    }
+    by_place(&new).filter(|&n| is_given(n))
 }
 
 impl PageSession<'_> {

@@ -111,6 +111,46 @@ fn a_form_to_change_it_tells_the_new_one() {
 }
 
 #[test]
+fn among_several_passwords_the_new_one_counts_if_it_is_repeated() {
+    const NEW: &str = "autocomplete=new-password";
+    const OLD: &str = "autocomplete=current-password";
+    // What each field says, what is typed into it, and what comes of it.
+    let cases: [(&[(&str, &str)], Option<&str>); 17] = [
+        (&[("", "one"), ("", "one")], Some("one")),
+        (&[("", "one"), ("", "oen")], None),
+        (&[("", "one"), ("", "")], Some("one")),
+        (&[("", "old"), ("", "one"), ("", "one")], Some("one")),
+        (&[("", "old"), ("", "one"), ("", "oen")], None),
+        (&[("", "old"), ("", "one"), ("", "")], None),
+        (&[("", "a"), ("", "b"), ("", "c"), ("", "c")], None),
+        (&[(OLD, "old"), (NEW, "one"), (NEW, "one")], Some("one")),
+        (&[(OLD, "old"), (NEW, "one"), (NEW, "oen")], None),
+        (&[(OLD, "old"), (NEW, "one"), (NEW, "")], None),
+        (&[(OLD, "old"), (NEW, ""), (NEW, "")], Some("old")),
+        (&[(OLD, "old"), (NEW, "one")], Some("one")),
+        (&[(NEW, "one"), (NEW, "one"), (OLD, "old")], Some("one")),
+        (&[(NEW, "old"), (NEW, "one"), (NEW, "one")], Some("one")),
+        (&[("", "old"), ("", "one"), (NEW, "oen")], None),
+        // What is disabled is not sent.
+        (&[("", "one"), ("disabled value=other", "")], Some("one")),
+        (&[("", "old"), ("", "one"), ("", "one"), ("disabled value=other", "")], Some("one")),
+    ];
+    for (fields, sent) in cases {
+        let html: String = fields.iter().map(|f| format!("<input type=password {}>", f.0)).collect();
+        with(&format!("<form action='https://a.test/in'><input name=u>{html}<button>go</button></form>"), |p| {
+            p.typed(0, "me");
+            for (line, (_, text)) in (1u8..).zip(fields) {
+                if !text.is_empty() {
+                    p.typed(line, text);
+                }
+            }
+            p.click(1 + fields.len() as u8);
+            assert_eq!(p.logins(), sent.map_or(Vec::new(), |s| pair("me", s)), "{fields:?}");
+        });
+    }
+}
+
+#[test]
 fn a_script_that_sends_it_takes_the_field_away() {
     let html = format!("{FORM}<script>document.forms[0].onsubmit = (e) => {{ e.preventDefault(); const f = e.target; p.value = ''; setTimeout(() => f.remove(), 0); }}</script>");
     with(&html, |p| {
