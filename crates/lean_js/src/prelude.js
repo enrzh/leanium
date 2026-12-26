@@ -1246,7 +1246,12 @@
       get appName() { return 'Netscape'; }
       get appCodeName() { return 'Mozilla'; }
       get product() { return 'Gecko'; }
-      get platform() { return ''; }
+      // The fixed names that go with the system in the User-Agent, which says no more.
+      get platform() {
+        if (userAgent.includes('Macintosh')) return 'MacIntel';
+        if (userAgent.includes('Windows')) return 'Win32';
+        return userAgent.includes('Linux') ? 'Linux x86_64' : '';
+      }
       get vendor() { return ''; }
       get language() { return languagesNow()[0]; }
       get languages() { return languagesNow(); }

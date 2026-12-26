@@ -544,8 +544,10 @@ fn start_framed(
     }
 }
 
-/// With the languages that the requests of the page name; without any it has its own.
+/// With the `User-Agent` and the languages that the requests of the page name; without any
+/// languages it has its own.
 pub(crate) fn speaking(config: JsConfig, languages: &[String]) -> JsConfig {
+    let config = JsConfig { user_agent: lean_net::user_agent(), ..config };
     if languages.is_empty() {
         return config;
     }
