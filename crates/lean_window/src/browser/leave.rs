@@ -63,8 +63,8 @@ impl Browser {
         self.quit == Quit::Now
     }
 
-    /// Whether files are arriving, or a page wants to be asked before the window closes, and may be: one that
-    /// the user has not used does not hold up the end of his session.
+    /// Whether the window should not just close: files are arriving, or a page wants to be asked
+    /// before, and may be. One that the user has not used does not hold up the end of his session.
     pub fn minds_quitting(&self) -> bool {
         self.quit != Quit::Now && (self.downloads.running() > 0 || self.tabs.iter().any(|t| t.shown.as_ref().is_some_and(|s| s.used && s.live.listens.unload)))
     }
