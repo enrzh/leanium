@@ -1025,6 +1025,8 @@ impl Remote<'_> {
                 std::mem::take(&mut self.process.leaving).then_some(Update::Leave(leave || !self.process.used))?
             }
             // Whether the user has done something is up to the window, which answers.
+            // Those numbers are for far frames.
+            Tell::Permission { number, .. } if far::asks::is_far(number) => return None,
             Tell::Permission { number, what, title, body } => {
                 let ask = hand::asked(what, title, body);
                 let origin = self.process.documents.first().asks_as(&ask)?;
@@ -1115,6 +1117,7 @@ impl Remote<'_> {
                 self.far.answer_screen(*answer);
                 return Ok(false);
             }
+            Command::Permission { number, answer } if self.far.answer_wish(*number, answer) => return Ok(false),
             Command::Drag { drag, mods, files } => {
                 self.far.drag((**drag).clone(), *mods, files);
                 if !self.drag_on(number)? {

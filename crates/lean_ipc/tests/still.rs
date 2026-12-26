@@ -6,7 +6,7 @@ use lean_ipc::devices::{asked, question, DecoderAct, DecoderNews, Refusal, Speak
 use lean_ipc::drag::{Drag, Start, Step, COPY, MOVE};
 use lean_ipc::favor::{Ask, Deed, Favor, List, Marks, Picked, PlayerMark, Post, Question, Reply, Saved, ScrollMark};
 use lean_ipc::fresh::{FieldRules, NewField};
-use lean_ipc::frame_want::{Framed, Lets, Shown, MAX_LET, MAX_LET_ORIGIN, MAX_SANDBOXES, UNKNOWN};
+use lean_ipc::frame_want::{Framed, Lent, Lets, Shown, MAX_LET, MAX_LET_ORIGIN, MAX_SANDBOXES, UNKNOWN};
 use lean_ipc::icon::{self, Icon};
 use lean_ipc::media;
 use lean_ipc::pad::{Axis, Moves, Pad, Shift, MAX_PADS};
@@ -89,17 +89,17 @@ fn messages_arrive_as_sent() {
     there_and_back(Up::Meta(7, Meta::Referrer("no-referrer".into())));
     there_and_back(Down::Got(Got { status: 200, headers, charset: Some("utf-8".into()), length: 1, ..Got::default() }));
     // The document of a frame.
-    let frame = Framed { sandbox: vec!["allow-scripts".into(), String::new()], led_by: UNKNOWN, form: true, fullscreen: Lets { all: false, origins: vec!["http://b.test".into()] } };
+    let frame = Framed { sandbox: vec!["allow-scripts".into(), String::new()], led_by: UNKNOWN, form: true, lent: Lent { wakes: Lets { all: false, origins: vec!["http://b.test".into()] }, places: Lets { all: true, origins: Vec::new() }, ..Lent::default() } };
     there_and_back(Up::Want(Want { document: 2, frame: Some(frame), ..Want::default() }));
     there_and_back(Down::Got(Got { shown: Some(Shown { document: 3, kind: 2, referrer: "http://a.test/".into(), hides: true }), ..Got::default() }));
     let much = Framed { sandbox: vec![String::new(); MAX_SANDBOXES + 1], ..Framed::default() };
     assert!(is_refused(&Up::Want(Want { frame: Some(much), ..Want::default() })));
     // Too many origins, or too long ones, are left out.
-    let much = Framed { fullscreen: Lets { all: false, origins: vec!["o".into(); MAX_LET + 1] }, ..Framed::default() };
-    let long = Framed { fullscreen: Lets { all: false, origins: vec!["o".repeat(MAX_LET_ORIGIN + 1)] }, ..Framed::default() };
+    let much = Framed { lent: Lent { fullscreen: Lets { all: false, origins: vec!["o".into(); MAX_LET + 1] }, ..Lent::default() }, ..Framed::default() };
+    let long = Framed { lent: Lent { fullscreen: Lets { all: false, origins: vec!["o".repeat(MAX_LET_ORIGIN + 1)] }, ..Lent::default() }, ..Framed::default() };
     for (frame, kept) in [(much, MAX_LET), (long, 0)] {
         let sent = hostile(&Up::Want(Want { frame: Some(frame), ..Want::default() }), |_| {});
-        assert!(matches!(sent, Ok(Up::Want(Want { frame: Some(f), .. })) if f.fullscreen.origins.len() == kept));
+        assert!(matches!(sent, Ok(Up::Want(Want { frame: Some(f), .. })) if f.lent.fullscreen.origins.len() == kept));
     }
     there_and_back(Down::Piece(vec![7]));
     there_and_back(Down::Refused("no".into()));
@@ -413,7 +413,7 @@ fn words_about_far_frames() {
         charset: None,
         headers: vec![("content-security-policy".into(), "default-src 'self'".into())],
         sandbox: vec!["allow-scripts".into()],
-        fullscreen: Lets { all: true, origins: Vec::new() },
+        lent: Lent { fullscreen: Lets { all: true, origins: Vec::new() }, ..Lent::default() },
         referrer: "http://a.test/".into(),
         me: 2,
         depth: 1,

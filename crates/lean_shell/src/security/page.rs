@@ -16,7 +16,7 @@ use super::ahead::Ahead;
 use super::csp::{CspSubject, CspUse, Policy};
 use super::fetch::{Destination, Preflights, SubresourceRequest};
 use super::frame::Framing;
-use super::fullscreen::{keeps, Fullscreen};
+use super::fullscreen::{keeps, Rights};
 use super::navigate::{Confinement, FormRules, Initiator};
 use super::origin::{Origin, ReferrerPolicy};
 use super::preloads::Preloads;
@@ -48,13 +48,10 @@ pub struct PageSecurity {
     pub(super) inner: Option<Arc<Inner>>,
     /// The sandbox of the tab, which is among the policies too.
     pub(super) tab: Confinement,
-    pub(super) fullscreen: Fullscreen,
+    /// What its headers and all around it let it do.
+    pub(super) rights: Rights,
     /// Its headers let it read the clipboard, if the user does, and write to it.
     clipboard: (bool, bool),
-    /// They let it keep the screen on.
-    wakes: bool,
-    /// They let it ask where the user is.
-    locates: bool,
     /// `content` of the `<meta>` policies already in `policies`.
     pub(super) seen_meta: Vec<String>,
     /// In the process of a page: the number by which the browser knows the
@@ -135,10 +132,8 @@ impl PageSecurity {
         let origin = if sandboxed { Origin::opaque() } else { Origin::of(url) };
         PageSecurity {
             url: url.clone(),
-            fullscreen: Fullscreen::new(&origin, headers),
+            rights: Rights::new(&origin, headers),
             clipboard: (keeps("clipboard-read", &origin, headers), keeps("clipboard-write", &origin, headers)),
-            wakes: keeps("screen-wake-lock", &origin, headers),
-            locates: keeps("geolocation", &origin, headers),
             origin,
             policies,
             referrer_policy,
@@ -186,7 +181,7 @@ impl PageSecurity {
 
     /// Whether elements of the document may fill the screen.
     pub(crate) fn allows_fullscreen(&self) -> bool {
-        self.fullscreen.allowed
+        self.rights.fullscreen.allowed
     }
 
     /// Whether the headers of the document let it read the clipboard, and write to it.
@@ -194,14 +189,14 @@ impl PageSecurity {
         self.clipboard
     }
 
-    /// Whether they let it keep the screen on.
+    /// Whether it may keep the screen on.
     pub(super) fn allows_waking(&self) -> bool {
-        self.wakes
+        self.rights.wakes.allowed
     }
 
-    /// Whether they let it ask where the user is.
+    /// Whether it may ask where the user is.
     pub(super) fn allows_place(&self) -> bool {
-        self.locates
+        self.rights.places.allowed
     }
 
     /// What to call the document in front of the user: its host as it is on the

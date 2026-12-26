@@ -24,6 +24,7 @@
 //! yet. `session/bridge.js` adds them; see there.
 
 mod again;
+mod asks;
 mod clicked;
 mod driver;
 mod edit;
@@ -2464,6 +2465,7 @@ impl<'a> PageSession<'a> {
                 let all = self.text();
                 self.updates.push(Update::Contains(all.contains(&text)));
             }
+            Command::Permission { number, answer } if self.answer_frame(number, &answer) => {}
             Command::Permission { number, answer } => {
                 self.stir(|js| js.permission_answered(number, answer.as_deref()));
             }

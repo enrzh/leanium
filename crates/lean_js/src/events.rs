@@ -1741,13 +1741,13 @@ fn fullscreen(scope: Scope, args: Args, mut rv: Ret) {
 /// text)`: puts that on the clipboard, for as long as an activation lasts; `(5, number)`: keeps
 /// the screen on, until there is an answer or `(6, number)`; `(7, number)`: asks where the user is; `(8, number,
 /// text, bytes)`: does something with files, and what is written goes behind the text. Whether there will
-/// be an answer. Only the document of the page may ask, as only that gets answers.
+/// be an answer. A document in a frame may only ask for the screen and the place.
 fn permission(scope: Scope, args: Args, mut rv: Ret) {
     let shared = ffi::shared(scope);
-    if !shared.place.is_main() || shared.inside.is_some() {
+    let what = args.get(0).uint32_value(scope).unwrap_or(0);
+    if !shared.place.is_main() && !(5..=7).contains(&what) || shared.inside.is_some() {
         return rv.set_int32(0);
     }
-    let what = args.get(0).uint32_value(scope).unwrap_or(0);
     if what == 0 {
         let now = shared.host.borrow_mut().notifications();
         return rv.set_int32(now as i32);

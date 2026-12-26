@@ -129,6 +129,8 @@ pub(super) struct Edit {
 /// The state of pointer and keyboard.
 #[derive(Default)]
 pub(super) struct Input {
+    /// What frames wait for.
+    pub(super) asks: super::asks::Asks,
     pub focus: Option<NodeId>,
     /// Where the user leads it right now. If it goes elsewhere, that is script.
     pub(super) wanted: Option<NodeId>,

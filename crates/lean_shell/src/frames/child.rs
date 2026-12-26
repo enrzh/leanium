@@ -911,6 +911,7 @@ impl Page {
                     Update::Fullscreen(ask) => self.mail.news(News::Fullscreen(self.number, ask)),
                     Update::FullscreenName(name) => self.mail.news(News::FullscreenName(name)),
                     Update::Files { ask, multiple, folder } => self.mail.news(News::Files(ask, multiple, folder)),
+                    Update::Permission(wish) => self.mail.news(News::Permission(self.number, wish)),
                     Update::Save(what) => self.mail.news(News::Save(what)),
                     Update::Clipboard(text) => self.mail.news(News::Clipboard(text)),
                     Update::Copied(both) => self.mail.news(News::Copied(both)),

@@ -131,6 +131,9 @@ pub(crate) enum News {
     Fullscreen(u64, Option<FullscreenAsk>),
     /// Another document in it does.
     FullscreenName(FullscreenName),
+    /// The document with this number would like something, see
+    /// [`Update::Permission`](crate::session::Update::Permission).
+    Permission(u64, Box<crate::security::WantsPermission>),
     Clipboard(String),
     /// The same with markup.
     Copied(Box<(String, String)>),

@@ -75,6 +75,7 @@ impl PageSession<'_> {
         if let Engine::Live(l) = &self.engine {
             crate::frames::adopt_filled(&self.services, l.js());
         }
+        self.follow_asks();
         if self.services.borrow().frames.is_empty() && !self.is_led_away() {
             return;
         }
@@ -267,6 +268,7 @@ impl PageSession<'_> {
                 self.updates.push(Update::Files { ask, multiple, folder });
             }
             News::Fullscreen(document, ask) => self.frame_screen(node, document, ask),
+            News::Permission(document, wish) => self.frame_asks(node, document, *wish),
             News::FullscreenName(name) => self.frame_screen_name(node, name),
             News::Clipboard(text) => self.updates.push(Update::Clipboard(text)),
             News::Copied(both) => self.updates.push(Update::Copied(both)),

@@ -275,7 +275,7 @@ impl PageSession<'_> {
 
     /// Whether an element is in the document, and still shows the document that
     /// has asked if it is a frame.
-    fn is_there(&self, node: NodeId, frame: Option<u64>) -> bool {
+    pub(super) fn is_there(&self, node: NodeId, frame: Option<u64>) -> bool {
         let same = frame.is_none() || self.services.borrow().frames.document(node) == frame;
         same && self.engine.doc(|d| d.is_connected(node))
     }

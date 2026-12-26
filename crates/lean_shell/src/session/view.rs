@@ -1317,7 +1317,8 @@ impl JsHost for LiveHost {
             let services = &mut *self.services.borrow_mut();
             // One thing for each click or key.
             let is_free = ask.is_free();
-            if services.frames.seat.me != TOP || !is_free && services.just_touched().is_none() {
+            let framed = matches!(ask, PermissionAsk::StayAwake(_) | PermissionAsk::Place);
+            if services.frames.seat.me != TOP && !framed || !is_free && services.just_touched().is_none() {
                 return false;
             }
             // Text can be copied for as long as the click lasts. What is longer than what a page

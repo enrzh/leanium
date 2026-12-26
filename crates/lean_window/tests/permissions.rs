@@ -24,7 +24,7 @@ const PAGE: &str = "<!doctype html><title>-</title><style>*{margin:0;border:0}bu
 <button id=c>clipboard</button><button id=n>notifications</button><button id=s>show</button><button id=t>late</button><button id=w>write</button>
 <script>
 let count = 0;
-const say = (what) => document.title = `${++count} ${what}`;
+const say = (what) => { document.title = `${++count} ${what}`; if (parent !== window) parent.postMessage(document.title, '*'); };
 const read = () => navigator.clipboard.readText().then(say, (e) => say(e.name));
 c.onclick = read;
 n.onclick = () => Notification.requestPermission().then(say);
@@ -42,6 +42,10 @@ if (location.pathname === '/long') w.onclick = () => write('x'.repeat((1 << 20) 
 if (location.pathname === '/many') w.onclick = async () => { for (let i = 0; i < 11; i++) await write(`${i}`); };
 </script>";
 
+/// A frame of another site, whose title is that of the page. `?` is its attribute and address.
+const AROUND: &str = "<!doctype html><title>-</title><style>*{margin:0;border:0}iframe{display:block;width:300px;height:250px}</style>
+<script>onmessage = (e) => document.title = e.data;</script><iframe ?></iframe>";
+
 /// Where the buttons are.
 const CLIPBOARD: f32 = 25.0;
 const NOTIFICATIONS: f32 = 75.0;
@@ -51,7 +55,8 @@ const WRITE: f32 = 210.0;
 
 fn serve() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let at = format!("http://{}", listener.local_addr().unwrap());
+    let port = listener.local_addr().unwrap().port();
+    let at = format!("http://127.0.0.1:{port}");
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
             let (mut got, mut chunk) = (Vec::new(), [0u8; 2048]);
@@ -68,7 +73,11 @@ fn serve() -> String {
                     _ => break,
                 }
             }
-            let body = if got.starts_with(b"GET /login ") { LOGIN } else { PAGE };
+            // `/around/place/geolocation`: which page is in the frame, and what that may do.
+            let line = String::from_utf8_lossy(&got).lines().next().unwrap_or_default().to_owned();
+            let around = line.strip_prefix("GET /around/").and_then(|l| l.split(' ').next()?.split_once('/'));
+            let around = around.map(|(page, allow)| AROUND.replace('?', &format!("allow='{allow}' src='http://localhost:{port}/{page}'")));
+            let body = around.as_deref().unwrap_or(if got.starts_with(b"GET /login ") { LOGIN } else { PAGE });
             let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
         }
     });
@@ -284,6 +293,54 @@ fn a_page_knows_where_the_user_is_only_if_he_lets_it() {
         t.answer(false);
         t.titled("2 no 1");
         assert_eq!(*t.asked.lock().unwrap(), 2);
+    }
+}
+
+#[test]
+fn a_frame_asks_in_the_name_of_the_page_that_lets_it() {
+    for page_processes in [false, true] {
+        let at = serve();
+        let mut t = Bench::new(page_processes, None);
+        t.open(&format!("{at}/around/place/camera"));
+        t.titled("1 no 1");
+        t.click(WRITE);
+        t.titled("2 no 1");
+        assert_eq!(t.b.permission_question(), None, "the page does not let it");
+        t.open(&format!("{at}/around/place/geolocation"));
+        t.titled("1 no 1");
+        assert_eq!(t.b.permission_question(), None);
+        t.click(WRITE);
+        t.asked(&format!("{at} wants to know where you are"));
+        t.answer(true);
+        t.titled("2 at 52.5 null");
+        assert_eq!(*t.asked.lock().unwrap(), 1);
+    }
+}
+
+#[test]
+fn a_frame_keeps_the_screen_on_while_it_is_there() {
+    for page_processes in [false, true] {
+        let at = serve();
+        let mut t = Bench::new(page_processes, None);
+        t.open(&format!("{at}/around/awake/geolocation"));
+        t.titled("1 NotAllowedError");
+        t.open(&format!("{at}/around/awake/screen-wake-lock"));
+        t.titled("1 on screen");
+        t.until("the screen", |t| *t.screen.lock().unwrap() == [true]);
+        // The page as well, which gives up first.
+        t.b.eval("navigator.wakeLock.request().then((l) => { document.title = 'both'; setTimeout(() => l.release().then(() => document.title = 'one'), 50) })");
+        t.titled("one");
+        for _ in 0..20 {
+            t.step();
+        }
+        assert_eq!(*t.screen.lock().unwrap(), [true]);
+        t.click(WRITE);
+        t.titled("2 over true");
+        t.until("the end", |t| *t.screen.lock().unwrap() == [true, false]);
+        t.open(&format!("{at}/around/awake/screen-wake-lock"));
+        t.until("the screen", |t| t.screen.lock().unwrap().len() == 3);
+        t.b.eval("document.querySelector('iframe').remove()");
+        t.until("the end", |t| *t.screen.lock().unwrap() == [true, false, true, false]);
     }
 }
 

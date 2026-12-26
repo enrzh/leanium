@@ -42,7 +42,7 @@
 use crate::act::{Act, Tell, MAX_PASTE};
 use crate::favor::{Favor, List};
 use crate::frame::Rule;
-use crate::frame_want::{Lets, MAX_LET, MAX_LET_ORIGIN, MAX_SANDBOX, MAX_SANDBOXES};
+use crate::frame_want::{Lent, MAX_SANDBOX, MAX_SANDBOXES};
 use crate::paper::Sheets;
 use crate::still::Window;
 use crate::turn::{around, both, led, Turn};
@@ -153,8 +153,8 @@ pub struct Opened {
     pub headers: Vec<(String, String)>,
     /// The sandboxes around it: what each allows.
     pub sandbox: Vec<String>,
-    /// Whom the frame lets fill the screen. The browser asks for itself.
-    pub fullscreen: Lets,
+    /// What the frame lets whom do. The browser asks for itself.
+    pub lent: Lent,
     /// Its `document.referrer`.
     pub referrer: String,
     /// The number of the frame on the page.
@@ -421,7 +421,7 @@ impl Opened {
             to.text(value);
         });
         to.list(&self.sandbox, |to, words| to.text(words));
-        self.fullscreen.write(to);
+        self.lent.write(to);
         to.text(if self.referrer.len() <= MAX_URL { &self.referrer } else { "" });
         to.u32(self.me);
         to.u8(self.depth);
@@ -442,7 +442,7 @@ impl Opened {
             charset: from.option(|from| text(from, MAX_SMALL))?,
             headers: from.list(MAX_HEADERS, "headers", |from| Ok((text(from, MAX_HEADER)?, text(from, MAX_HEADER)?)))?,
             sandbox: from.list(MAX_SANDBOXES, "sandboxes", |from| text(from, MAX_SANDBOX))?,
-            fullscreen: Lets::read(from)?,
+            lent: Lent::read(from)?,
             referrer: text(from, MAX_URL)?,
             me: from.u32()?,
             depth: from.u8()?,
@@ -552,7 +552,7 @@ impl Word {
             + MAX_SPOTS * (MAX_NAME + MAX_ORIGIN + 16)
             + 2 * (MAX_HEAD + MAX_URL)
             + MAX_SANDBOXES * (MAX_SANDBOX + 4)
-            + MAX_LET * (MAX_LET_ORIGIN + 4)
+            + Lent::MAX
             + (64 << 10),
     );
     /// For the others.

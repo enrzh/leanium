@@ -118,7 +118,7 @@ impl FarPage {
         let find = |id: u32| opened.around.iter().find(|n| n.id == id);
         let around = find(me).and_then(|n| n.around).and_then(find).or_else(|| find(TOP));
         let origin = around.and_then(|n| n.origin.clone().flatten());
-        let embedding = Embedding::far(origin.as_deref(), room, &opened.sandbox, &opened.fullscreen).in_safe_page(opened.safe);
+        let embedding = Embedding::far(origin.as_deref(), room, &opened.sandbox, &opened.lent).in_safe_page(opened.safe);
         let size = viewport(opened.window);
         options.load.viewport = size;
         options.load.load_images = opened.images;
@@ -255,6 +255,7 @@ impl FarPage {
                 News::Wheel(turn, ..) => FarNews::Word(Word::Unused(turn)),
                 News::Open(to) => FarNews::Update(Update::Navigate { to, new_tab: true, replace: false }),
                 News::Files(ask, multiple, folder) => FarNews::Update(Update::Files { ask, multiple, folder }),
+                News::Permission(_, wish) => FarNews::Update(Update::Permission(wish)),
                 News::Save(what) => FarNews::Update(Update::Save(what)),
                 News::Found(found) => FarNews::Update(Update::Found(found)),
                 News::Outside(to, origin) => FarNews::Update(Update::Outside { to, origin }),

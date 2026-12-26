@@ -33,6 +33,8 @@ const SEARCH: Duration = Duration::from_secs(60);
 const LOOK: Duration = Duration::from_millis(100);
 /// Most that one page asks at once.
 const SEARCHES: usize = 100;
+/// Most documents of one page that keep the screen on: it and those in its frames.
+const AWAKE: usize = 128;
 
 /// Shows a notification: the origin it is from, its title and its text. Called by the thread
 /// of the window, so it must not wait.
@@ -141,9 +143,9 @@ pub(super) struct Question {
 }
 
 /// When notifications were shown lately, how many texts a page has copied since which click,
-/// which page keeps the screen on, with the number of its wish, and which wait for their place.
+/// which page keeps the screen on, with the numbers of its wishes, and which wait for their place.
 #[derive(Default)]
-pub(super) struct State(Vec<Instant>, Option<(Instant, usize)>, Option<(PageId, u32)>, Vec<Search>);
+pub(super) struct State(Vec<Instant>, Option<(Instant, usize)>, Option<(PageId, Vec<u32>)>, Vec<Search>);
 
 impl Question {
     /// What the page wants, after its origin.
@@ -266,15 +268,25 @@ impl Browser {
         let shown = self.tabs.get(index).and_then(|t| t.shown.as_ref()).filter(|_| !from_loading && index == self.active);
         let page = shown.map(|s| s.page.id);
         if !on {
-            // Its own only.
-            if self.notices.2.is_some_and(|(own, first)| Some(own) == page && first == number) {
-                self.let_sleep();
+            // Its own only, and not as long as another document in it wants that.
+            if let Some((_, numbers)) = self.notices.2.as_mut().filter(|held| Some(held.0) == page) {
+                numbers.retain(|n| *n != number);
+                if numbers.is_empty() {
+                    self.let_sleep();
+                }
             }
             return;
         }
+        if let Some((_, numbers)) = self.notices.2.as_mut().filter(|held| Some(held.0) == page) {
+            if numbers.len() < AWAKE {
+                numbers.push(number);
+                return;
+            }
+            return self.answer_wish(index, from_loading, number, None);
+        }
         let keeps = page.is_some() && self.options.keeper.as_ref().is_some_and(|k| (k.0)(true));
         match page.filter(|_| keeps) {
-            Some(page) => self.notices.2 = Some((page, number)),
+            Some(page) => self.notices.2 = Some((page, vec![number])),
             None => self.answer_wish(index, from_loading, number, None),
         }
     }
@@ -289,13 +301,14 @@ impl Browser {
 
     /// Lets the screen go dark again if the page that has kept it on is not in front any more.
     fn tend_screen(&mut self) {
-        let Some((page, number)) = self.notices.2 else { return };
+        let Some(page) = self.notices.2.as_ref().map(|held| held.0) else { return };
         let of = |t: &super::Tab| t.shown.as_ref().is_some_and(|s| s.page.id == page);
         let at = self.tabs.iter().position(of);
         if at != Some(self.active) {
+            let numbers = self.notices.2.as_mut().map(|held| std::mem::take(&mut held.1)).unwrap_or_default();
             self.let_sleep();
             if let Some(index) = at {
-                self.answer_wish(index, false, number, None);
+                numbers.into_iter().for_each(|number| self.answer_wish(index, false, number, None));
             }
         }
     }

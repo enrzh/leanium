@@ -14,7 +14,8 @@
 //! * `navigate`: fetching the document.
 //! * `made`: documents that script has made and leads a tab to (`blob:`).
 //! * `frame`: documents in frames: who may embed whom, `sandbox`, third parties.
-//! * `fullscreen`: which documents may fill the screen (Permissions Policy).
+//! * `fullscreen`: which documents may fill the screen, keep it on, and ask where the user is
+//!   (Permissions Policy).
 //! * `socket`: WebSockets.
 //!
 //! # Requests ahead of time

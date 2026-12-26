@@ -11,14 +11,14 @@
 
 use std::sync::Arc;
 
-use lean_ipc::frame_want::Lets;
+use lean_ipc::frame_want::Lent;
 use lean_js::Sandbox;
 use lean_net::{AddressPolicy, AddressSpace, CookieContext, CookiePartition, Profile, Request, RequestCookies, Response};
 use lean_style::Url;
 
 use super::csp::{CspSubject, CspUse, Policy};
 use crate::blocker::Kind;
-use super::fullscreen::Grant;
+use super::fullscreen::Grants;
 use super::navigate::Confinement;
 use super::origin::{is_trustworthy, Origin};
 use super::page::{short, Inner, PageSecurity};
@@ -62,7 +62,7 @@ pub(crate) struct Embedding {
     /// The document that the frame is in.
     by: PageSecurity,
     pub framing: Arc<Framing>,
-    fullscreen: Grant,
+    grants: Grants,
 }
 
 impl Embedding {
@@ -112,27 +112,28 @@ impl Embedding {
             let flags: Vec<&str> = flags.split_ascii_whitespace().filter(known).collect();
             framing.sandbox.extend(Policy::parse(&format!("sandbox {}", flags.join(" ")), false, false));
         }
-        Embedding { by: by.clone(), framing: Arc::new(framing), fullscreen: Grant::Same }
+        Embedding { by: by.clone(), framing: Arc::new(framing), grants: Grants::default() }
     }
 
-    /// With what the frame says about filling the screen. `src` is what it is
+    /// With what the frame says about filling the screen, and about what else its `allow` can
+    /// name. `src` is what it is
     /// meant to show, `None` for a document that is in the page.
     pub fn with_fullscreen(mut self, allow: Option<&str>, allowfullscreen: bool, src: impl Fn() -> Option<Url>) -> Embedding {
         let own = &self.by.origin;
         let src = || Some(src().map_or_else(|| own.clone(), |u| Origin::of(&u)));
-        self.fullscreen = Grant::new(allow, allowfullscreen, own, src);
+        self.grants = Grants::new(allow, allowfullscreen, own, src);
         self
     }
 
     /// The same with what is known of that already.
-    pub(super) fn with_grant(self, fullscreen: Grant) -> Embedding {
-        Embedding { fullscreen, ..self }
+    pub(super) fn with_grants(self, grants: Grants) -> Embedding {
+        Embedding { grants, ..self }
     }
 
-    /// Whom the frame lets fill the screen, for the browser. Nobody, if the document that
-    /// it is in may not itself.
-    pub(super) fn lets(&self) -> Lets {
-        if self.by.allows_fullscreen() { self.fullscreen.lets(&self.by.origin) } else { Lets::default() }
+    /// What the frame lets whom do, for the browser. Nothing that the document that it is in
+    /// may not itself.
+    pub(super) fn lent(&self) -> Lent {
+        self.by.rights.hand_on(self.grants.lent(&self.by.origin))
     }
 
     /// The same frame for what `maker` has made (a `blob:` URL): that has the
@@ -155,11 +156,10 @@ impl Embedding {
         by.tally = self.by.tally.clone();
         let mut shown = by.twin();
         shown.confine(&self.framing.sandbox);
-        shown.fullscreen.enclose(&shown.origin, (&self.by.fullscreen, &self.by.origin), &self.fullscreen);
-        by.fullscreen.allowed = shown.fullscreen.allowed;
+        shown.rights.enclose(&shown.origin, (&self.by.rights, &self.by.origin), &self.grants);
+        by.rights.allow_as(&shown.rights);
         // That was all there is to ask, see `enclose`.
-        let fullscreen = Grant::new(Some("fullscreen *"), false, &by.origin, || None);
-        Embedding { by, framing: self.framing, fullscreen }
+        Embedding { by, framing: self.framing, grants: Grants::open() }
     }
 
     /// The same frame in these sandboxes too.
@@ -325,7 +325,7 @@ impl Embedding {
     fn enclose(&self, mut page: PageSecurity) -> PageSecurity {
         page.confine(&self.framing.sandbox);
         // Only now is the origin the real one.
-        page.fullscreen.enclose(&page.origin, (&self.by.fullscreen, &self.by.origin), &self.fullscreen);
+        page.rights.enclose(&page.origin, (&self.by.rights, &self.by.origin), &self.grants);
         page.tab = self.by.tab.clone();
         page.secure |= self.framing.secure;
         page.framing = Some(self.framing.clone());
