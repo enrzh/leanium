@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use lean_net::Profile;
 
-use crate::{clipboard, Authenticator, Notifier, Options, Pasteboard};
+use crate::{clipboard, Authenticator, Notifier, Opener, Options, Pasteboard};
 
 /// Says that a profile was made here, so that no other one is ever opened with this key.
 const MARK: &str = "stand-ins";
@@ -72,6 +72,14 @@ pub fn equip(options: &mut Options) {
         }),
     });
     options.notifier = Some(Notifier(Arc::new(|origin, title, body| eprintln!("stand-in: {origin} shows {title:?}: {body:?}"))));
+    options.opener = Some(Opener {
+        // Named by the scheme: which programs there are is the matter of this machine.
+        program: Arc::new(|url| lean_sys::outside_scheme(url).map(|scheme| format!("the program for {scheme}"))),
+        open: Arc::new(|url| {
+            eprintln!("stand-in: opened outside: {url}");
+            true
+        }),
+    });
     options.authenticator = Some(Authenticator(Arc::new(|reason| {
         eprintln!("stand-in: the user agrees to {reason}");
         true

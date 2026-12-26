@@ -99,6 +99,7 @@ fn what_cannot_be_is_refused() {
         News::Words(words("a", &[[0; 4]], "file:///etc/hosts")),
         News::Words(words("a", &[[0; 4]], "https://a/ b")),
         News::Words(words("a", &[[0; 4]], "mailto:a\nb")),
+        News::Words(words("a", &[[0; 4]], "file:///a")),
         News::Words(words("a", &[[0; 4]], "mailt")),
         News::Words(words("a", &[[0; 4]], "")),
     ] {

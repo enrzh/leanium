@@ -53,6 +53,7 @@ pub use access::Reading;
 pub use passwords::{Answer, Authenticator};
 pub use permissions::Notifier;
 pub use drag::Outlet;
+pub use outside::Opener;
 pub use spelling::{Checker, WhenChecked};
 
 mod access;
@@ -64,6 +65,7 @@ mod drag;
 mod leave;
 mod lost;
 mod menu;
+mod outside;
 mod passwords;
 mod permissions;
 mod spelling;
@@ -162,6 +164,8 @@ pub struct Options {
     pub chooser: Option<Chooser>,
     /// The clipboard, for pictures and for pages that may read it.
     pub pasteboard: Option<clipboard::Pasteboard>,
+    /// Opens what other programs are for, such as `mailto:`; without it nothing does.
+    pub opener: Option<Opener>,
     /// Shows notifications of pages that the user has allowed that; without it none may.
     pub notifier: Option<Notifier>,
     /// The languages of the user, like `de-DE`: hosts in their scripts are shown in letters,
@@ -210,6 +214,7 @@ impl Default for Options {
             downloads: None,
             chooser: None,
             pasteboard: None,
+            opener: None,
             notifier: None,
             languages: Vec::new(),
             authenticator: None,
@@ -363,6 +368,8 @@ struct Tab {
     agreed: bool,
     /// Its page wants something that needs a word of the user.
     wish: Option<permissions::Question>,
+    /// It leads to another program.
+    outside: outside::State,
     /// Whether to save the password that was sent here.
     question: Option<passwords::Question>,
 }
@@ -1229,6 +1236,7 @@ impl Browser {
             self.user.notice().map(|n| n.1),
             self.leave_at(),
             self.wishes_at(),
+            self.outside_at(),
             self.passwords_at(),
             self.reading_at(),
             self.spelling.wake_at(),
@@ -2113,6 +2121,7 @@ impl Browser {
         self.tend_copies();
         self.tend_passwords(now);
         self.tend_wishes(now);
+        self.tend_outside(now);
         self.tend_question(now);
         if self.downloads.has_news() {
             self.listing &= !self.downloads.is_empty();
@@ -2607,6 +2616,7 @@ impl Browser {
                 }
             }
             Update::Contains(yes) => self.contains = Some(yes),
+            Update::Outside { to, origin } => self.heed_outside(index, from_loading, origin, to.url, now),
             Update::Permission(wish) => self.heed_wish(index, from_loading, *wish, now),
             Update::Leave(leave) if !from_loading => self.on_leave(index, leave, now),
             _ => {}

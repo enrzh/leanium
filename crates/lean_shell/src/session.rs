@@ -46,6 +46,7 @@ mod layers;
 mod made;
 mod moves;
 mod order;
+mod outside;
 mod paper;
 mod play;
 mod presence;
@@ -559,6 +560,14 @@ pub enum Update {
     /// The user begins to drag something of the page. The browser says with
     /// [`Command::Drag`] how that goes on, and always that it has ended.
     Drag(Box<lean_ipc::drag::Start>),
+    /// The user follows a link that another program opens, such as `mailto:`, see
+    /// `lean_sys::outside_scheme`. Up to the browser, which asks him.
+    Outside {
+        /// The address, and which document leads there.
+        to: Box<Navigation>,
+        /// The origin of that, `null` for one like no other.
+        origin: String,
+    },
     /// What the document under a drag would do with it.
     DragTold {
         /// In one bit, see [`lean_ipc::drag::Drag::allowed`]; 0 for nothing.
@@ -2660,6 +2669,8 @@ impl<'a> PageSession<'a> {
                     self.navigate(url, None, false, arg(1) == "1", None, false);
                 } else if let Some(url) = made::made_url(&arg(0)) {
                     self.go_to_made(url, m.made, false, arg(1) == "1", None);
+                } else {
+                    self.lead_outside(Url::parse(&arg(0)).ok().as_ref());
                 }
             }
             "open" => {
@@ -2673,6 +2684,8 @@ impl<'a> PageSession<'a> {
                     self.navigate(url, None, true, false, None, false);
                 } else if let Some(url) = made::made_url(&arg(0)) {
                     self.go_to_made(url, m.made, true, false, None);
+                } else {
+                    return self.lead_outside(Url::parse(&arg(0)).ok().as_ref());
                 }
                 // It is used up, but the user has asked for this one, also if it is a file.
                 if let Some(Update::Navigate { to, new_tab: true, .. }) = self.updates.last_mut() {

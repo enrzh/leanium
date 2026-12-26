@@ -212,6 +212,7 @@ pub fn tell(update: Update) -> Option<Tell> {
             Field { number: f.number, area: [f.rect.x, f.rect.y, f.rect.width, f.rect.height], fixed: f.fixed, led: f.led }
         })),
         Update::Words(words) => Tell::Words(words.map(|w| *w)),
+        Update::Outside { to, .. } => Tell::Outside { by: led_by(&to), url: to.url },
         Update::Drag(start) => Tell::Drag(*start),
         Update::DragTold { effect, dropped } => Tell::DragTold { effect, dropped },
         // Files are not to be saved or sent from here.

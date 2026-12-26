@@ -1175,6 +1175,11 @@ impl Far {
                 }
                 Update::Menu(Box::new(menu::judged(documents, by, link, image, selected, field)))
             }
+            Tell::Outside { url, by } => {
+                let judge = documents.get_in(frame.room, by).filter(|j| j.may_open_tabs())?;
+                frame.pressed.take().filter(|at| at.elapsed() < ACTIVATION)?;
+                Update::Outside { to: Box::new(Navigation::to(url)), origin: judge.origin() }
+            }
             // Of a page, not of a frame.
             _ => return None,
         })

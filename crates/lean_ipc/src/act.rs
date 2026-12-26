@@ -164,6 +164,8 @@ pub enum Tell {
     /// What the document under a drag would do with it, in one bit of [`Drag::allowed`] or
     /// none; and whether it was dropped there.
     DragTold { effect: u8, dropped: bool },
+    /// The user follows a link that another program opens, in the document `by`.
+    Outside { url: String, by: u32 },
 }
 
 /// A field that a saved login could go into.
@@ -483,6 +485,11 @@ impl Tell {
                 to.u8(*effect);
                 to.bool(*dropped);
             }
+            Tell::Outside { url, by } => {
+                to.u8(52);
+                to.text(cut(url, MAX_URL));
+                to.u32(*by);
+            }
         }
     }
 
@@ -541,6 +548,7 @@ impl Tell {
             40 => Tell::Words(from.option(Words::read)?),
             50 => Tell::Drag(Start::read(from)?),
             51 => Tell::DragTold { effect: from.u8()?, dropped: from.bool()? },
+            52 => Tell::Outside { url: text(from, MAX_URL)?, by: from.u32()? },
             _ => return Err(Fault::Value("what a page tells")),
         })
     }

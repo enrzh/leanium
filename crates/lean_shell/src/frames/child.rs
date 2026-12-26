@@ -913,6 +913,12 @@ impl Page {
                     Update::Copied(both) => self.mail.news(News::Copied(both)),
                     Update::Console(text) => self.mail.news(News::Console(text)),
                     Update::Found(found) => self.mail.news(News::Found(found)),
+                    // As for a tab: it takes a click or a key in this frame.
+                    Update::Outside { to, origin } => {
+                        if self.touched.take().is_some_and(|at| at.elapsed() < ACTIVATION) {
+                            self.mail.news(News::Outside(to, origin));
+                        }
+                    }
                     Update::Drag(start) => self.mail.news(News::Drag(start)),
                     Update::DragTold { effect, dropped } => self.mail.news(News::DragTold(effect, dropped)),
                     _ => {}

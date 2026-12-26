@@ -46,7 +46,7 @@
 //! | `tabs FILE` | adds a line to FILE: the state of each tab and its address, the one in front marked by `*` |
 //! | `crash TEXT` | ends the process by a crash in the first page whose address contains TEXT |
 //! | `expect-dialog TEXT` | waits for a dialog of the page in front whose message contains TEXT |
-//! | `expect-question TEXT` | waits for a question in the bar that contains TEXT, such as `save the password of` or `wants to read the clipboard`; see `--stand-ins` |
+//! | `expect-question TEXT` | waits for a question in the bar that contains TEXT, such as `save the password of`, `wants to read the clipboard` or `wants to open`; see `--stand-ins` |
 //! | `expect-no-question` | fails if there is one |
 //! | `click-question LABEL` | clicks the button with this label in it: `Save`, `Update`, `Not now`, `Allow`, `Block` ... A click within half a second after the question came is not taken |
 //! | `expect-login NAME` | waits for the list of saved logins at a field, with this name |

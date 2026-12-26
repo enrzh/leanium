@@ -614,4 +614,5 @@ fn drags() {
     there_and_back(Up::Tell(Tell::Drag(start)));
     there_and_back(Up::Tell(Tell::Drag(Start::default())));
     there_and_back(Up::Tell(Tell::DragTold { effect: COPY, dropped: true }));
+    there_and_back(Up::Tell(Tell::Outside { url: "mailto:a@b.test".into(), by: 3 }));
 }

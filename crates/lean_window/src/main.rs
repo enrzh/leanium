@@ -236,6 +236,7 @@ fn parse_args() -> Result<Args, String> {
     if a.script.is_none() {
         a.options.chooser = lean_window::Chooser::of_system();
         a.options.notifier = lean_window::Notifier::of_system();
+        a.options.opener = Some(lean_window::Opener::of_system());
         a.options.pasteboard = Some(lean_window::Pasteboard::of_system());
         a.options.languages = lean_sys::languages();
         a.options.authenticator = lean_window::Authenticator::of_system();

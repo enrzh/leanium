@@ -292,6 +292,7 @@ impl PageSession<'_> {
             News::Travel(_) => {}
             // It was not asked.
             News::Found(_) => {}
+            News::Outside(to, origin) => self.updates.push(Update::Outside { to, origin }),
             News::Drag(start) => {
                 // The button comes up as the end of that.
                 self.input.frame_buttons = 0;

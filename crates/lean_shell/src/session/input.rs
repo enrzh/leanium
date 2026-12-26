@@ -935,7 +935,7 @@ impl PageSession<'_> {
             }
             return;
         }
-        let Some(url) = clicked.url.clone() else { return };
+        let Some(url) = clicked.url.clone() else { return self.lead_outside(clicked.whole.as_ref()) };
         let bare = |u: &Url| {
             let mut u = u.clone();
             u.set_fragment(None);

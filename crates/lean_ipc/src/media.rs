@@ -139,7 +139,7 @@ pub struct Link {
 /// Where a link leads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum To {
-    /// To an address with `http`, `https` or `mailto`.
+    /// To an address with `http` or `https`, or for another program.
     Web(String),
     /// To a page of the file, counted from 0. Whether there is such a page is not
     /// known here. If the file says a place on it, how far down that is: as in [`Area`].
@@ -151,10 +151,10 @@ fn area(from: &mut Reader<'_>) -> Result<Area, Fault> {
     if area[0] <= area[2] && area[1] <= area[3] { Ok(area) } else { Err(Fault::Value("place on a page")) }
 }
 
-/// Whether this can be the address of a link: no other scheme gets here.
+/// Whether this can be the address of a link: of the web, or what another program may open.
 fn is_web(address: &str) -> bool {
     let begins = |s: &str| address.get(..s.len()).is_some_and(|a| a.eq_ignore_ascii_case(s));
-    (begins("http://") || begins("https://") || begins("mailto:")) && address.bytes().all(|b| b.is_ascii_graphic())
+    (begins("http://") || begins("https://") || lean_sys::outside_scheme(address).is_some()) && address.bytes().all(|b| b.is_ascii_graphic())
 }
 
 impl Words {

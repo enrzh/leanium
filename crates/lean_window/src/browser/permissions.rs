@@ -198,7 +198,7 @@ impl Browser {
 
     /// The same for the bar.
     pub(super) fn wish_state(&self) -> Option<ui::WishState> {
-        self.wish().map(|q| ui::WishState { origin: q.origin.clone(), wants: q.kind.wants(), short: q.kind.short() })
+        self.wish().map(|q| ui::WishState { origin: q.origin.clone(), wants: q.kind.wants().into(), short: q.kind.short().into() })
     }
 
     /// The question in sight as the user reads it, but for a long origin.

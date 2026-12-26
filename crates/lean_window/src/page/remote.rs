@@ -996,6 +996,12 @@ impl Remote<'_> {
                 LoginField { origin, number: f.number, rect: Rect::new(x, y, width, height), fixed: f.fixed, led: f.led }
             })),
             Tell::Words(words) => Update::Words(words.map(Box::new)),
+            // The origin is that of the document that the browser gave out under the number.
+            Tell::Outside { url, by } => {
+                let judge = self.process.documents.get(by).filter(|j| j.may_open_tabs())?;
+                self.pressed.take().filter(|at| at.elapsed() < ACTIVATION)?;
+                Update::Outside { to: Box::new(Navigation::to(url)), origin: judge.origin() }
+            }
             // Only with the button down that went down on the page. The window looks once more.
             Tell::Drag(start) => self.far.drag_begins(None).then(|| Update::Drag(Box::new(start)))?,
             Tell::DragTold { effect, dropped } => self.far.drag_told(None, dropped).then_some(Update::DragTold { effect, dropped })?,
