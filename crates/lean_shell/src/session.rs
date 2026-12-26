@@ -1964,6 +1964,7 @@ impl<'a> PageSession<'a> {
                 .map(|r| r.y),
             None => decode(fragment, false).eq_ignore_ascii_case("top").then_some(0.0),
         })
+        .or_else(|| self.paper_place(fragment))
     }
 
     /// The origin and the policies of the document. Its

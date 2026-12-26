@@ -1470,6 +1470,9 @@ impl PageSession<'_> {
                 return true;
             }
         }
+        if self.input.edit.is_none() && mods.primary() && matches!(key, Key::Text(t) if t.eq_ignore_ascii_case("a")) && self.choose_paper() {
+            return true;
+        }
         let Some(focus) = self.input.focus else { return false };
         if self.input.edit.is_some() {
             return self.edit_key(key, mods, paste);

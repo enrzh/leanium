@@ -187,7 +187,7 @@ impl Paper {
         }
         let mut words = heard.ok()??;
         let count = self.sizes.len();
-        words.links.retain(|link| !matches!(link.to, To::Sheet(number) if number as usize >= count));
+        words.links.retain(|link| !matches!(link.to, To::Sheet(number, _) if number as usize >= count));
         Some(words)
     }
 

@@ -63,12 +63,13 @@ pub struct Words {
 }
 
 /// Where a link leads. All other actions are left out.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Goal {
-    /// To an address with `http` or `https`, as the file has it.
+    /// To an address with `http`, `https` or `mailto`, as the file has it.
     Web(String),
-    /// To a page of this file, counted from 0.
-    Page(usize),
+    /// To a page of this file, counted from 0, and to a place on it if the file says one:
+    /// how far down that is, between 0 and 1.
+    Page(usize, Option<f32>),
 }
 
 /// A PDF file that is open.
@@ -163,6 +164,19 @@ mod imp {
             "CGRect",
             &[Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]), Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING])],
         );
+    }
+
+    /// A `CGPoint`.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Point {
+        x: f64,
+        y: f64,
+    }
+
+    // SAFETY: a `CGPoint` is two `CGFloat`.
+    unsafe impl Encode for Point {
+        const ENCODING: Encoding = Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
     }
 
     /// An `NSRange`.
@@ -393,7 +407,10 @@ mod imp {
                 };
                 let mut out = Words::default();
                 read(&sheet, &to, &mut out);
-                out.links = links(reader, &sheet, &to);
+                out.links = links(reader, &sheet, &to, |page, at| {
+                    let Place { seen, turns, .. } = self.place(page)?;
+                    down(at, &seen, &onto(&seen, turns, &whole))
+                });
                 Some(out)
             })
         }
@@ -452,7 +469,8 @@ mod imp {
         (units.len() <= most).then(|| String::from_utf16(&units).ok()).flatten()
     }
 
-    fn links(reader: &AnyObject, sheet: &AnyObject, to: &Transform) -> Vec<([f32; 4], Goal)> {
+    /// The links of a page. `down` says how far down a point of a page is.
+    fn links(reader: &AnyObject, sheet: &AnyObject, to: &Transform, down: impl Fn(usize, Point) -> Option<f32>) -> Vec<([f32; 4], Goal)> {
         let mut out = Vec::new();
         // SAFETY: the methods of a `PDFPage`, an `NSArray`, a `PDFAnnotation`, an `NSURL`, a
         // `PDFDestination` and a `PDFDocument`, with the types that their headers say. No
@@ -471,7 +489,7 @@ mod imp {
                 let url: Option<Retained<AnyObject>> = msg_send![&*one, URL];
                 let address = url.and_then(|url| short(msg_send![&*url, absoluteString], MAX_ADDRESS));
                 if let Some(address) = address {
-                    let is_web = ["http://", "https://"].iter().any(|s| address.get(..s.len()).is_some_and(|a| a.eq_ignore_ascii_case(s)));
+                    let is_web = ["http://", "https://", "mailto:"].iter().any(|s| address.get(..s.len()).is_some_and(|a| a.eq_ignore_ascii_case(s)));
                     if is_web && address.bytes().all(|b| b.is_ascii_graphic()) {
                         out.push((place, Goal::Web(address)));
                     }
@@ -484,11 +502,26 @@ mod imp {
                 let number: usize = msg_send![reader, indexForPage: &*page];
                 let count: usize = msg_send![reader, pageCount];
                 if number < count {
-                    out.push((place, Goal::Page(number)));
+                    let at: Point = msg_send![&*goal, point];
+                    out.push((place, Goal::Page(number, down(number, at))));
                 }
             }
         }
         out
+    }
+
+    /// How far down a page a point is that a link names. `None` if it names none, and at the
+    /// ends of the page: a link to all of it names a corner.
+    fn down(at: Point, seen: &Rect, t: &Transform) -> Option<f32> {
+        // What is not said is a very large number.
+        let known = |v: f64| Some(v).filter(|v| v.is_finite() && v.abs() < 1e7);
+        let (x, y) = (known(at.x), known(at.y));
+        if x.is_none() && y.is_none() {
+            return None;
+        }
+        let (x, y) = (x.unwrap_or(seen.x), y.unwrap_or(seen.y + seen.height));
+        let down = 1.0 - (t.b * x + t.d * y + t.ty);
+        (down > 0.0 && down < 1.0).then_some(down as f32)
     }
 
     /// Where something of a page is seen: left, top, right, bottom. `None` if it is

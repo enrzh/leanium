@@ -47,7 +47,7 @@ use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 0x6465_636f_0005;
+pub const BUILD: u64 = 0x6465_636f_0006;
 /// Longest [`Order::Data`] and [`News::Piece`].
 pub const MAX_DATA: usize = 256 << 10;
 /// Longest file of a picture.
@@ -139,11 +139,11 @@ pub struct Link {
 /// Where a link leads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum To {
-    /// To an address with `http` or `https`.
+    /// To an address with `http`, `https` or `mailto`.
     Web(String),
     /// To a page of the file, counted from 0. Whether there is such a page is not
-    /// known here.
-    Sheet(u32),
+    /// known here. If the file says a place on it, how far down that is: as in [`Area`].
+    Sheet(u32, Option<u16>),
 }
 
 fn area(from: &mut Reader<'_>) -> Result<Area, Fault> {
@@ -154,7 +154,7 @@ fn area(from: &mut Reader<'_>) -> Result<Area, Fault> {
 /// Whether this can be the address of a link: no other scheme gets here.
 fn is_web(address: &str) -> bool {
     let begins = |s: &str| address.get(..s.len()).is_some_and(|a| a.eq_ignore_ascii_case(s));
-    (begins("http://") || begins("https://")) && address.bytes().all(|b| b.is_ascii_graphic())
+    (begins("http://") || begins("https://") || begins("mailto:")) && address.bytes().all(|b| b.is_ascii_graphic())
 }
 
 impl Words {
@@ -168,9 +168,11 @@ impl Words {
                     to.bool(true);
                     to.text(address);
                 }
-                To::Sheet(number) => {
+                To::Sheet(number, down) => {
                     to.bool(false);
                     to.u32(*number);
+                    to.bool(down.is_some());
+                    to.u16(down.unwrap_or(0));
                 }
             }
         });
@@ -186,7 +188,10 @@ impl Words {
             let area = area(from)?;
             let to = match from.bool()? {
                 true => To::Web(from.text(MAX_ADDRESS, "address")?.to_owned()),
-                false => To::Sheet(from.u32()?),
+                false => {
+                    let (number, has, down) = (from.u32()?, from.bool()?, from.u16()?);
+                    To::Sheet(number, has.then_some(down))
+                }
             };
             if matches!(&to, To::Web(address) if !is_web(address)) {
                 return Err(Fault::Value("address"));

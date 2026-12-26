@@ -39,7 +39,7 @@ fn link(address: &str, area: [u16; 4]) -> Link {
 
 /// With a link to a page and one to this address.
 fn words(text: &str, boxes: &[[u16; 4]], address: &str) -> Words {
-    Words { text: text.into(), boxes: boxes.to_vec(), links: vec![Link { area: [1; 4], to: To::Sheet(7) }, link(address, [1, 2, 3, 4])] }
+    Words { text: text.into(), boxes: boxes.to_vec(), links: vec![Link { area: [1; 4], to: To::Sheet(7, None) }, Link { area: [2; 4], to: To::Sheet(8, Some(9)) }, link(address, [1, 2, 3, 4])] }
 }
 
 fn news() -> Vec<News> {
@@ -54,6 +54,7 @@ fn news() -> Vec<News> {
         News::Piece(vec![9; 100]),
         News::Sheets { all: 9000, sizes: vec![(595.0, 842.5); MAX_SHEETS] },
         News::Locked,
+        News::Words(words("a", &[[0; 4]], "mailto:a@b.test?subject=c%20d")),
         News::Words(words("a\nä", &[[0, 0, 9, 9], [9, 0, 9, 9], [0, 9, u16::MAX, u16::MAX]], "https://a.test/?b")),
     ]
 }
@@ -97,6 +98,8 @@ fn what_cannot_be_is_refused() {
         News::Words(words("a", &[[0; 4]], "javascript:alert(1)")),
         News::Words(words("a", &[[0; 4]], "file:///etc/hosts")),
         News::Words(words("a", &[[0; 4]], "https://a/ b")),
+        News::Words(words("a", &[[0; 4]], "mailto:a\nb")),
+        News::Words(words("a", &[[0; 4]], "mailt")),
         News::Words(words("a", &[[0; 4]], "")),
     ] {
         assert!(one::<News>(&bytes(1, &m)).is_err(), "{m:?}");
