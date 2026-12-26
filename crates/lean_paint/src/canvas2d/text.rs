@@ -68,6 +68,7 @@ impl Font {
         Self {
             request: FontRequest::new(families(&style.families))
                 .with_weight(style.weight.clamp(1, 1000))
+                .with_width(style.stretch)
                 .with_italic(style.italic),
             style: style.clone(),
         }

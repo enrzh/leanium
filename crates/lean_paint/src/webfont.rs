@@ -266,6 +266,8 @@ pub struct FontFace {
     pub weight: (u16, u16),
     /// `font-style`.
     pub style: FontFaceStyle,
+    /// Range of `font-stretch` in tenths of a percent, see [`font_width`].
+    pub width: (u16, u16),
     /// `unicode-range` as first and last character of each range; empty for
     /// all characters. See [`parse_unicode_range`].
     pub unicode_range: Vec<(u32, u32)>,
@@ -277,9 +279,31 @@ impl FontFace {
         Self {
             family: family.into(),
             weight: (400, 400),
+            width: (NORMAL_WIDTH, NORMAL_WIDTH),
             style: FontFaceStyle::Normal,
             unicode_range: Vec::new(),
         }
+    }
+}
+
+/// [`font_width`] of 100%.
+pub(crate) const NORMAL_WIDTH: u16 = 1000;
+
+/// A `font-stretch` as a fraction (1 is normal) in the unit of [`FontFace::width`].
+pub fn font_width(fraction: f32) -> u16 {
+    (fraction * f32::from(NORMAL_WIDTH)).round() as u16
+}
+
+/// How well a range of widths fits, best first: the side, then the distance.
+/// Narrow text looks at narrower faces first, wide text at wider ones.
+pub fn width_rank((low, high): (u16, u16), width: u16) -> (u8, u16) {
+    let narrow = width <= NORMAL_WIDTH;
+    if low > width {
+        (if narrow { 2 } else { 1 }, low - width)
+    } else if high < width {
+        (if narrow { 1 } else { 2 }, width - high)
+    } else {
+        (0, 0)
     }
 }
 
@@ -319,6 +343,8 @@ pub(crate) struct WebFace {
     pub face: FontFace,
     /// Limits of the weight axis, if there is one.
     pub weight_axis: Option<(f32, f32)>,
+    /// Limits of the width axis.
+    pub width_axis: Option<(f32, f32)>,
     pub size_axis: Option<(f32, f32)>,
     /// Axis setting that slants the face, if it has one.
     pub slant: Option<([u8; 4], f32)>,
@@ -333,7 +359,7 @@ impl WebFace {
 
     /// Order of preference for a request (CSS Fonts 4 section 5.2); lowest
     /// first. Faces with equal ranks complement each other.
-    pub fn rank(&self, weight: u16, italic: bool) -> (u8, u8, u16) {
+    pub fn rank(&self, width: u16, weight: u16, italic: bool) -> ((u8, u16), u8, u8, u16) {
         use FontFaceStyle::*;
         let style = match (italic, self.face.style) {
             (true, Italic) | (false, Normal) => 0,
@@ -355,14 +381,19 @@ impl WebFace {
         } else {
             (if weight < 400 { 1 } else { 2 }, weight - high)
         };
-        (style, side, distance)
+        (width_rank(self.face.width, width), style, side, distance)
     }
 }
 
 /// The faces to use for a request, best first: all that share the best rank,
 /// with later rules before earlier ones.
-pub(crate) fn matching(faces: &[(u32, &WebFace)], weight: u16, italic: bool) -> Vec<u32> {
-    let rank = |f: &WebFace| f.rank(weight, italic);
+pub(crate) fn matching(
+    faces: &[(u32, &WebFace)],
+    width: u16,
+    weight: u16,
+    italic: bool,
+) -> Vec<u32> {
+    let rank = |f: &WebFace| f.rank(width, weight, italic);
     let Some(best) = faces.iter().map(|f| rank(f.1)).min() else {
         return Vec::new();
     };
@@ -460,6 +491,7 @@ mod tests {
                 ..FontFace::new("x")
             },
             weight_axis: None,
+            width_axis: None,
             size_axis: None,
             slant: None,
         };
@@ -469,7 +501,7 @@ mod tests {
                 .map(|w| make(*w, FontFaceStyle::Normal))
                 .collect();
             let list: Vec<_> = (0u32..).zip(&faces).collect();
-            have[matching(&list, want, false)[0] as usize]
+            have[matching(&list, 1000, want, false)[0] as usize]
         };
         assert_eq!(pick(&[300, 500, 700], 400), 500);
         assert_eq!(pick(&[300, 600], 400), 300);
@@ -484,8 +516,50 @@ mod tests {
             make(900, FontFaceStyle::Oblique),
         ];
         let list: Vec<_> = (0u32..).zip(&faces).collect();
-        assert_eq!(matching(&list, 400, true), [1]);
-        assert_eq!(matching(&list, 900, false), [0]);
-        assert_eq!(matching(&[], 400, true), []);
+        assert_eq!(matching(&list, 1000, 400, true), [1]);
+        assert_eq!(matching(&list, 1000, 900, false), [0]);
+        assert_eq!(matching(&[], 1000, 400, true), []);
+    }
+
+    #[test]
+    fn widths_are_matched_like_css() {
+        let pick = |have: &[(u16, u16)], want: f32| {
+            let want = font_width(want);
+            have.iter()
+                .min_by_key(|r| width_rank(**r, want))
+                .map(|r| r.0)
+        };
+        let one = |w: u16| (w, w);
+        assert_eq!(pick(&[one(750), one(1000), one(1250)], 1.0), Some(1000));
+        assert_eq!(pick(&[one(750), one(1250)], 1.0), Some(750));
+        assert_eq!(pick(&[one(1250), one(1500)], 0.75), Some(1250));
+        assert_eq!(pick(&[one(500), one(750), one(1000)], 0.875), Some(750));
+        assert_eq!(pick(&[one(1000), one(1500)], 1.25), Some(1500));
+        assert_eq!(pick(&[one(750), one(1000)], 1.25), Some(1000));
+        assert_eq!(pick(&[one(1000), (500, 900)], 0.625), Some(500));
+        assert_eq!(
+            (font_width(-1.0), font_width(f32::NAN), font_width(1e9)),
+            (0, 0, u16::MAX)
+        );
+        // Width comes before style.
+        let make = |width: u16, style| WebFace {
+            data: None,
+            face: FontFace {
+                width: one(width),
+                style,
+                ..FontFace::new("x")
+            },
+            weight_axis: None,
+            width_axis: None,
+            size_axis: None,
+            slant: None,
+        };
+        let faces = [
+            make(1000, FontFaceStyle::Normal),
+            make(750, FontFaceStyle::Italic),
+        ];
+        let list: Vec<_> = (0u32..).zip(&faces).collect();
+        assert_eq!(matching(&list, 750, 400, false), [1]);
+        assert_eq!(matching(&list, 1000, 400, true), [0]);
     }
 }

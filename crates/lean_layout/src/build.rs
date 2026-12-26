@@ -2235,13 +2235,14 @@ impl<'a> Builder<'a> {
         let i = self.ctx.len() - 1;
         let c = &self.ctx[i];
         if c.kind == Kind::Inline && c.id == NONE {
-            // Nothing inside, but its edges may take space.
+            // Nothing inside, but its edges may take space, and scripts ask
+            // where an element is or watch when it comes into view.
             let st = self.st(c.style);
             if c.split {
                 if has_edge(&st, false) {
                     self.place(Class::Inline);
                 }
-            } else if has_side_edges(&st) || c.node.is_some_and(|n| self.doc.id(n).is_some()) {
+            } else if has_side_edges(&st) || c.node.is_some() {
                 self.place(Class::Inline);
                 // `place` may have opened an anonymous block below.
             }

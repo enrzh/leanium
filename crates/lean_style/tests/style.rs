@@ -5612,3 +5612,11 @@ fn places_to_try() {
     // The style itself knows nothing of that.
     assert_eq!(s.layout.left, LengthOrAuto::Length(px(1.0)));
 }
+
+#[test]
+fn buttons_break_lines_as_what_is_around_them() {
+    let p = Page::new("<div style='white-space: nowrap'><button id=a>x</button><input id=b type=button></div><button id=c>x</button>");
+    assert_eq!(property_value(&p.style("a"), "white-space").unwrap(), "nowrap");
+    assert_eq!(property_value(&p.style("b"), "white-space").unwrap(), "pre");
+    assert_eq!(property_value(&p.style("c"), "white-space").unwrap(), "normal");
+}

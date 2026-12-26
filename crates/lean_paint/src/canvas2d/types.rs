@@ -214,6 +214,8 @@ pub struct CanvasFont {
     pub baseline: u8,
     /// Whether text runs from right to left.
     pub rtl: bool,
+    /// `font-stretch` as a fraction, 1 for normal.
+    pub stretch: f32,
 }
 
 impl Default for CanvasFont {
@@ -229,6 +231,7 @@ impl Default for CanvasFont {
             align: 0,
             baseline: 0,
             rtl: false,
+            stretch: 1.0,
         }
     }
 }

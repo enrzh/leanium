@@ -285,3 +285,48 @@ fn variable_faces_use_the_requested_weight() {
     let (thin, normal, black) = (ink(100), ink(400), ink(900));
     assert!(thin < normal && normal < black, "{thin} {normal} {black}");
 }
+
+#[test]
+fn variable_faces_use_the_requested_width() {
+    let Some(data) = read(&["/System/Library/Fonts/SFNS.ttf"]) else {
+        return;
+    };
+    let fonts = context();
+    let long = |family: &str, width: f32| {
+        let runs = fonts.shape("Width of a line", &named(family).with_width(width), 40.0);
+        runs.iter().map(|r| r.advance).sum::<f32>()
+    };
+    let face = FontFace {
+        width: (500, 1250),
+        ..FontFace::new("Var")
+    };
+    fonts.register_font_face(data.clone(), face).unwrap();
+    let (narrow, normal, wide) = (long("Var", 0.5), long("Var", 1.0), long("Var", 1.25));
+    assert!(narrow < normal && normal < wide, "{narrow} {normal} {wide}");
+    // Not beyond what the rule says.
+    assert_eq!((long("Var", 0.2), long("Var", 9.0)), (narrow, wide));
+    // A rule without a width is for the normal one.
+    fonts
+        .register_font_face(data, FontFace::new("Plain"))
+        .unwrap();
+    assert_eq!(long("Plain", 0.5), normal);
+}
+
+#[test]
+fn faces_of_the_system_are_chosen_by_width() {
+    let fonts = FontContext::new();
+    let request = named("Helvetica Neue").with_weight(700);
+    let long = |request: &FontRequest| {
+        let runs = fonts.shape("Width of a line", request, 40.0);
+        runs.iter().map(|r| r.advance).sum::<f32>()
+    };
+    if fonts
+        .primary_font(&request, 40.0)
+        .and_then(|f| fonts.family_name(f))
+        .as_deref()
+        != Some("Helvetica Neue")
+    {
+        return;
+    }
+    assert!(long(&request.clone().with_width(0.75)) < long(&request) * 0.9);
+}

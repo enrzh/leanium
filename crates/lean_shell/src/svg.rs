@@ -495,7 +495,10 @@ impl Writer<'_> {
         }
         for attr in doc.attrs(node) {
             let name = doc.atom_str(attr.name);
+            // Scripts can set `xmlns` like any other attribute, and the root
+            // has it. Twice would be no XML.
             let skipped = name.starts_with("on")
+                || name == "xmlns"
                 || moved.is_some() && name == "transform"
                 || root && matches!(name, "width" | "height" | "x" | "y" | "transform")
                 || !is_name(name);
@@ -1002,6 +1005,15 @@ mod tests {
              <foreignObject><div>x</div></foreignObject><style>.a > .b{fill:red}</style></svg>",
         );
         assert!(!text.contains("onload") && !text.contains("div"), "{text}");
+        // As scripts make drawings, without a namespace for the name.
+        let mut doc = lean_dom::parse_html(b"<svg><g><path d='M0 0h1v1z'/></g></svg>", None);
+        let parts: Vec<_> = doc.descendants(doc.root()).filter(|&n| doc.namespace(n) == Some(Namespace::Svg)).collect();
+        for &node in &parts {
+            doc.set_attr(node, "xmlns", "http://www.w3.org/2000/svg").unwrap();
+        }
+        let styles = lean_style::compute_styles(&doc, &StyleContext::new(400.0, 300.0));
+        let (text, _) = serialize(&doc, &styles, parts[0], true, &Files::default(), &mut Shared::default()).unwrap();
+        assert!(add(&ImageStore::new(1 << 20), text.clone()).is_some(), "{text}");
         let deep = format!("<svg>{}</svg>", "<g>".repeat(500));
         let doc = lean_dom::parse_html(deep.as_bytes(), None);
         let styles = lean_style::compute_styles(&doc, &StyleContext::new(400.0, 300.0));

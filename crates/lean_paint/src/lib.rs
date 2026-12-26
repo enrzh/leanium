@@ -148,4 +148,4 @@ pub use svg::{InlineSvg, IntrinsicSize};
 pub use canvas::recycle;
 pub use scratch::release_scratch;
 pub use tiny_skia::Pixmap;
-pub use webfont::{parse_unicode_range, unpack_font, FontError, FontFace, FontFaceStyle};
+pub use webfont::{font_width, parse_unicode_range, unpack_font, width_rank, FontError, FontFace, FontFaceStyle};

@@ -8,7 +8,7 @@ use crate::fonts::{FontBytes, FontContext, FontFamily, FontId, FontRequest, Inne
 use crate::svg::{parse, tree, with_stack};
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
-use usvg::{Font, FontData, FontKey, FontResolver, FontStyle};
+use usvg::{Font, FontData, FontKey, FontResolver, FontStretch, FontStyle};
 
 /// Text of one document, in bytes. The time to lay it out grows faster.
 const MAX_TEXT: usize = 1 << 16;
@@ -100,7 +100,19 @@ fn request(font: &Font) -> FontRequest {
         F::Monospace => FontFamily::from_css("monospace"),
         F::Named(name) => FontFamily::from_css(name),
     });
+    let width = match font.stretch() {
+        FontStretch::UltraCondensed => 0.5,
+        FontStretch::ExtraCondensed => 0.625,
+        FontStretch::Condensed => 0.75,
+        FontStretch::SemiCondensed => 0.875,
+        FontStretch::Normal => 1.0,
+        FontStretch::SemiExpanded => 1.125,
+        FontStretch::Expanded => 1.25,
+        FontStretch::ExtraExpanded => 1.5,
+        FontStretch::UltraExpanded => 2.0,
+    };
     FontRequest::new(families.collect::<Vec<_>>())
+        .with_width(width)
         .with_weight(font.weight())
         .with_italic(font.style() != FontStyle::Normal)
 }

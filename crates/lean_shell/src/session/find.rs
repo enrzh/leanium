@@ -532,7 +532,7 @@ impl Folded {
         };
         let alive = |n: NodeId| doc.is_alive(n);
         match *change {
-            Change::Style(_, Damage::Invisible) | Change::Named(_) => false,
+            Change::Style(_, Damage::Invisible) => false,
             Change::Style(n, _) if alive(n) => other(n),
             Change::Content(n) if alive(n) && doc.is_element(n) => {
                 // These show other things in them.
@@ -2006,7 +2006,7 @@ mod tests {
 
     #[test]
     fn what_is_heard_has_a_limit() {
-        let one = [Change::Named(NodeId::from_index(1).unwrap())];
+        let one = [Change::Content(NodeId::from_index(1).unwrap())];
         let mut heard = Heard::Off;
         heard.add(Some(&one));
         heard.add(None);

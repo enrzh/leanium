@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use lean_dom::{atoms as a, Document, NodeId, NodeKind};
 use lean_js::CanvasFont;
-use lean_paint::{FontContext, FontFaceStyle};
+use lean_paint::{font_width, width_rank, FontContext, FontFaceStyle};
 use lean_style::{
     ComputedStyle, Content, ContentItem, Display, FontFace, FontFamily, FontSource, FontStyle, StyleMap,
     TextTransform, Url,
@@ -161,8 +161,16 @@ fn slant(face: &FontFace) -> FontFaceStyle {
     }
 }
 
-/// How well a face fits, best first: slant, side of the weight, distance.
-fn rank(face: &FontFace, weight: u16, italic: bool) -> (u8, u8, u16) {
+/// Weight, whether it is slanted, and the width as `lean_paint` counts it.
+type Look = (u16, bool, u16);
+
+fn widths(face: &FontFace) -> (u16, u16) {
+    (font_width(face.stretch.0), font_width(face.stretch.1))
+}
+
+/// How well a face fits, best first: width, slant, side of the weight, distance.
+fn rank(face: &FontFace, (weight, italic, width): Look) -> ((u8, u16), u8, u8, u16) {
+    let width = width_rank(widths(face), width);
     let style = match (italic, slant(face)) {
         (true, FontFaceStyle::Italic) | (false, FontFaceStyle::Normal) => 0,
         (_, FontFaceStyle::Oblique) => 1,
@@ -176,19 +184,18 @@ fn rank(face: &FontFace, weight: u16, italic: bool) -> (u8, u8, u16) {
             400..=500 if low > 500 => 3,
             _ => 1,
         };
-        (style, side, low - weight)
+        (width, style, side, low - weight)
     } else if high < weight {
-        (style, if weight < 400 { 1 } else { 2 }, weight - high)
+        (width, style, if weight < 400 { 1 } else { 2 }, weight - high)
     } else {
-        (style, 0, 0)
+        (width, style, 0, 0)
     }
 }
 
 /// Text that asks for the same font.
 struct Use {
     families: Rc<ComputedStyle>,
-    weight: u16,
-    italic: bool,
+    look: Look,
     characters: Characters,
 }
 
@@ -214,12 +221,10 @@ pub(crate) fn needed(doc: &Document, styles: &StyleMap, roots: &[NodeId]) -> Vec
             if !t.font_family.iter().any(named) {
                 return None;
             }
-            let (weight, italic) = (t.font_weight, t.font_style != FontStyle::Normal);
-            let same = |u: &Use| {
-                (u.weight, u.italic) == (weight, italic) && u.families.text.font_family == t.font_family
-            };
+            let look = (t.font_weight, t.font_style != FontStyle::Normal, font_width(t.font_stretch));
+            let same = |u: &Use| u.look == look && u.families.text.font_family == t.font_family;
             Some(uses.iter().position(same).unwrap_or_else(|| {
-                uses.push(Use { families: style.clone(), weight, italic, characters: Characters::default() });
+                uses.push(Use { families: style.clone(), look, characters: Characters::default() });
                 uses.len() - 1
             }))
         });
@@ -258,7 +263,7 @@ pub(crate) fn needed(doc: &Document, styles: &StyleMap, roots: &[NodeId]) -> Vec
 
     let mut out = vec![false; faces.len()];
     for u in uses {
-        choose(faces, &families, &u.families.text.font_family, (u.weight, u.italic), u.characters, &mut out);
+        choose(faces, &families, &u.families.text.font_family, u.look, u.characters, &mut out);
     }
     (0..faces.len()).filter(|i| out[*i]).collect()
 }
@@ -279,7 +284,7 @@ pub(crate) fn needed_by(faces: &[FontFace], font: &CanvasFont, text: &str) -> Ve
     let mut characters = Characters::default();
     characters.add(text, TextTransform::None);
     let mut out = vec![false; faces.len()];
-    choose(faces, &by_family(faces), &names, (font.weight, font.italic), characters, &mut out);
+    choose(faces, &by_family(faces), &names, (font.weight, font.italic, font_width(font.stretch)), characters, &mut out);
     (0..faces.len()).filter(|i| out[*i]).collect()
 }
 
@@ -287,15 +292,7 @@ pub(crate) fn needed_by(faces: &[FontFace], font: &CanvasFont, text: &str) -> Ve
 fn by_family(faces: &[FontFace]) -> HashMap<String, Vec<usize>> {
     let mut families: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, face) in faces.iter().enumerate() {
-        // `lean_paint` knows no widths; of a family that has several, only
-        // the normal one is used.
         families.entry(face.family.trim().to_lowercase()).or_default().push(i);
-    }
-    for list in families.values_mut() {
-        let normal = |i: &usize| (faces[*i].stretch.0..=faces[*i].stretch.1).contains(&1.0);
-        if list.iter().any(normal) {
-            list.retain(normal);
-        }
     }
     families
 }
@@ -305,7 +302,7 @@ fn choose(
     faces: &[FontFace],
     families: &HashMap<String, Vec<usize>>,
     names: &[FontFamily],
-    (weight, italic): (u16, bool),
+    look: Look,
     mut characters: Characters,
     out: &mut [bool],
 ) {
@@ -316,8 +313,8 @@ fn choose(
             continue;
         };
         let Some(list) = families.get(&name.trim().to_lowercase()) else { continue };
-        let best = list.iter().map(|i| rank(&faces[*i], weight, italic)).min();
-        let group = || list.iter().filter(|i| Some(rank(&faces[**i], weight, italic)) == best);
+        let best = list.iter().map(|i| rank(&faces[*i], look)).min();
+        let group = || list.iter().filter(|i| Some(rank(&faces[**i], look)) == best);
         for &i in group() {
             out[i] |= characters.intersects(&faces[i].unicode_range);
         }
@@ -357,6 +354,7 @@ pub(crate) fn descriptors(face: &FontFace) -> lean_paint::FontFace {
     lean_paint::FontFace {
         family: face.family.trim().to_owned(),
         weight: face.weight,
+        width: widths(face),
         style: slant(face),
         unicode_range: face.unicode_range.clone(),
     }
@@ -475,6 +473,21 @@ mod tests {
         // 500 falls back to 400, 600 to 700.
         assert_eq!(needs(FACES, "<p style='font-family:A;font-weight:500'>x</p>"), [0]);
         assert_eq!(needs(FACES, "<p style='font-family:A;font-weight:600'>x</p>"), [1]);
+    }
+
+    #[test]
+    fn faces_by_width() {
+        let css = "@font-face{font-family:W;src:url(0)} \
+             @font-face{font-family:W;font-stretch:condensed;src:url(1)} \
+             @font-face{font-family:W;font-width:125% 150%;src:url(2)} \
+             @font-face{font-family:V;font-stretch:50% 200%;src:url(3)}";
+        assert_eq!(needs(css, "<p style='font-family:W'>x</p>"), [0]);
+        assert_eq!(needs(css, "<p style='font-family:W;font-stretch:75%'>x</p>"), [1]);
+        assert_eq!(needs(css, "<p style='font-family:W;font-stretch:50%'>x</p>"), [1]);
+        assert_eq!(needs(css, "<p style='font:condensed 700 20px W'>x</p>"), [1]);
+        assert_eq!(needs(css, "<p style='font-family:W;font-stretch:expanded'>x</p>"), [2]);
+        assert_eq!(needs(css, "<p style='font-family:W;font-stretch:110%'>x</p>"), [2]);
+        assert_eq!(needs(css, "<p style='font-family:V;font-stretch:condensed'>x</p>"), [3]);
     }
 
     #[test]

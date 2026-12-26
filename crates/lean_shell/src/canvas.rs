@@ -430,6 +430,7 @@ fn font(f: js::CanvasFont) -> paint::CanvasFont {
         align: f.align,
         baseline: f.baseline,
         rtl: f.rtl,
+        stretch: f.stretch,
     }
 }
 

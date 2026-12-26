@@ -246,6 +246,8 @@ pub struct CanvasFont {
     pub baseline: u8,
     /// Whether text runs from right to left.
     pub rtl: bool,
+    /// `font-stretch` as a fraction, 1 for normal.
+    pub stretch: f32,
 }
 
 impl Default for CanvasFont {
@@ -261,6 +263,7 @@ impl Default for CanvasFont {
             align: 0,
             baseline: 0,
             rtl: false,
+            stretch: 1.0,
         }
     }
 }
@@ -437,7 +440,7 @@ fn arity(code: u8) -> Option<usize> {
         code::COLOR | code::TEXT => 5,
         code::PATTERN => 10,
         code::SHADOW => 7,
-        code::FONT => 10,
+        code::FONT => 11,
         code::FILL_RECT | code::STROKE_RECT | code::CLEAR_RECT => 4,
         code::IMAGE => 10,
         _ => return path::path_arity(code),
@@ -807,7 +810,8 @@ fn gradient(numbers: &[f64]) -> Option<CanvasGradient> {
 }
 
 /// `n` without its first number: size, weight, italic, small capitals, letter
-/// and word spacing, alignment, baseline and direction.
+/// and word spacing, alignment, baseline, direction
+/// and width.
 fn font<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     families: Option<v8::Local<'s, v8::Value>>,
@@ -825,6 +829,7 @@ fn font<'s>(
         align: n[7] as u8,
         baseline: n[8] as u8,
         rtl: n[9] != 0.0,
+        stretch: n[10].clamp(0.0, 10.0) as f32,
     }
 }
 
@@ -1177,7 +1182,7 @@ fn measure<'s>(scope: &mut v8::PinScope<'s, '_>, args: Args<'s>, mut rv: Ret<'s>
         return;
     };
     let n = floats(args.get(1));
-    if n.len() < 10 {
+    if n.len() < 11 {
         return;
     }
     let font = font(scope, Some(args.get(2)), &n);
