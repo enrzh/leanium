@@ -10,7 +10,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::process::ExitCode;
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -46,6 +46,9 @@ const PATIENCE: Duration = Duration::from_secs(10);
 const FRAME: Duration = Duration::from_micros(16_667);
 /// A page whose next timer is at least this far away counts as quiet.
 const QUIET: Duration = Duration::from_millis(50);
+/// How long this process goes on after its page is over, at most. The browser does not wait
+/// longer either.
+const LAST_WORDS: Duration = Duration::from_millis(200);
 const GLYPHS: usize = 1 << 20;
 const IMAGES: usize = 16 << 20;
 
@@ -69,14 +72,16 @@ enum Heard {
     Browser(u64, Down),
     /// The bell of the page: something has come for its scripts.
     Bell,
-    /// The browser is gone, or wants the page to end.
+    /// The page is over, see [`Down::Bye`].
+    Leave,
+    /// The browser is gone, or wants the process to end.
     End,
 }
 
 type Messages = mpsc::Receiver<Heard>;
 
 /// Reads from the browser until it ends the page.
-fn read(mut from: Receiver, to: mpsc::Sender<Heard>, dialogs: Dialogs, requests: Arc<Requests>, reads: Arc<Reads>) {
+fn read(mut from: Receiver, to: mpsc::Sender<Heard>, dialogs: Dialogs, requests: Arc<Requests>, reads: Arc<Reads>, cancel: Cancel) {
     while let Ok(Some(envelope)) = from.next::<FromBrowser<Down>>() {
         match envelope.message {
             Sent::Control(Control::Stop) => break,
@@ -100,6 +105,14 @@ fn read(mut from: Receiver, to: mpsc::Sender<Heard>, dialogs: Dialogs, requests:
             }
             Sent::Own(Down::Done) => drop(requests.streams.end(envelope.about, Ok(()))),
             Sent::Own(Down::Bytes(bytes)) => reads.answer(envelope.about, bytes),
+            // Answers may still come: what a page says at last can depend on them.
+            Sent::Own(Down::Bye) => {
+                dialogs.close();
+                cancel.cancel();
+                if to.send(Heard::Leave).is_err() {
+                    break;
+                }
+            }
             Sent::Own(message) => {
                 let Some(message) = far::hear(envelope.about, message) else { continue };
                 if to.send(Heard::Browser(envelope.about, message)).is_err() {
@@ -133,11 +146,13 @@ struct Requests {
     last: AtomicU64,
     /// Those whose answers are read while they arrive.
     streams: Arc<Streams>,
+    /// How many of those that outlive the page are at the browser.
+    handed: AtomicUsize,
 }
 
 impl Requests {
     fn new() -> Requests {
-        Requests { open: Mutex::new(Some(HashMap::new())), last: AtomicU64::new(0), streams: Arc::default() }
+        Requests { open: Mutex::new(Some(HashMap::new())), last: AtomicU64::new(0), streams: Arc::default(), handed: AtomicUsize::new(0) }
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<HashMap<u64, Request>>> {
@@ -157,8 +172,12 @@ impl Requests {
             Some(open) => open.insert(number, Request { done, head: None, body: Vec::new() }),
             None => return Err("the browser is gone".into()),
         };
+        let outlives = usize::from(want.outlives);
         send(port, number, Up::Want(want))?;
-        answer.recv().unwrap_or_else(|_| Err("the browser is gone".into()))
+        self.handed.fetch_add(outlives, Ordering::AcqRel);
+        let answer = answer.recv();
+        self.handed.fetch_sub(outlives, Ordering::AcqRel);
+        answer.unwrap_or_else(|_| Err("the browser is gone".into()))
     }
 
     fn got(&self, number: u64, got: Got) {
@@ -250,7 +269,9 @@ fn serve() -> Result<(), String> {
     let bell = to.clone();
     let reads = Arc::new(Reads::default());
     let bytes = reads.clone();
-    thread.spawn(move || read(from, to, theirs, answers, bytes)).map_err(told)?;
+    let cancel = Cancel::default();
+    let stop = cancel.clone();
+    thread.spawn(move || read(from, to, theirs, answers, bytes, stop)).map_err(told)?;
     let asks = port.clone();
     lean_shell::session::read_handed_through(move |file, start, into| {
         reads.read(file, start, into, |number, favor| send(&asks, number, Up::Favor(favor)).is_ok())
@@ -259,7 +280,7 @@ fn serve() -> Result<(), String> {
         Ok(Heard::Browser(_, Down::Open(open))) => open,
         // It is for frames of pages in other processes.
         Ok(Heard::Browser(about, first @ Down::Far(_))) => return show_far((about, first), &port, (&messages, bell), dialogs, requests),
-        Ok(Heard::End) => return Ok(()),
+        Ok(Heard::Leave | Heard::End) => return Ok(()),
         Ok(_) => return Err("no document to begin with".into()),
         Err(_) => return Ok(()),
     };
@@ -270,13 +291,28 @@ fn serve() -> Result<(), String> {
     let mut bytes = Vec::with_capacity(length);
     while bytes.len() < length {
         match messages.recv() {
-            Ok(Heard::End) => return Ok(()),
+            Ok(Heard::Leave | Heard::End) => return Ok(()),
             Ok(Heard::Browser(_, Down::Data(data))) if !data.is_empty() && data.len() <= length - bytes.len() => bytes.extend_from_slice(&data),
             Ok(_) => return Err("not the bytes of the document".into()),
             Err(_) => return Ok(()),
         }
     }
-    show(open, bytes, &port, (&messages, bell), dialogs, requests)
+    show(open, bytes, &port, (&messages, bell), dialogs, requests, &cancel)
+}
+
+/// The scripts have been told that all is over. Whatever they still wanted to say is on its
+/// way after this, if it takes no longer than it may.
+fn see_off(port: &Port, requests: &Requests) {
+    let end = Instant::now() + LAST_WORDS;
+    // Frames have threads, and so have requests, which may not have asked yet. Nobody waits
+    // for the answers.
+    let busy = || far::far_pages() > 0 || lean_shell::left_behind() > requests.handed.load(Ordering::Acquire);
+    while busy() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    port.flush(end.saturating_duration_since(Instant::now()));
+    // Whatever this process has to clean up, the browser need not wait for that.
+    port.close();
 }
 
 fn viewport(window: Window) -> Viewport {
@@ -305,7 +341,7 @@ fn connect(judge: &Judge, port: &Port, requests: Arc<Requests>) {
 /// have threads of their own.
 fn show_far(first: (u64, Down), port: &Port, (messages, bell): (&Messages, mpsc::Sender<Heard>), dialogs: Dialogs, requests: Arc<Requests>) -> Result<(), String> {
     let client = Arc::new(Client::new(ClientConfig::default()));
-    connect(&Judge::of_nobody(&client)?, port, requests);
+    connect(&Judge::of_nobody(&client)?, port, requests.clone());
     // They can have far frames in turn.
     far::write_acts(hand::act);
     let rung = Arc::new(AtomicBool::new(false));
@@ -325,12 +361,17 @@ fn show_far(first: (u64, Down), port: &Port, (messages, bell): (&Messages, mpsc:
         match messages.recv() {
             Ok(Heard::Browser(about, message)) => rooms.hear(about, message)?,
             Ok(Heard::Bell) => rung.store(false, Ordering::Release),
+            Ok(Heard::Leave) => {
+                drop(rooms);
+                see_off(port, &requests);
+                return Ok(());
+            }
             Ok(Heard::End) | Err(_) => return Ok(()),
         }
     }
 }
 
-fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, mpsc::Sender<Heard>), dialogs: Dialogs, requests: Arc<Requests>) -> Result<(), String> {
+fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, mpsc::Sender<Heard>), dialogs: Dialogs, requests: Arc<Requests>, cancel: &Cancel) -> Result<(), String> {
     let window = open.window;
     let mut options = SessionOptions::default();
     options.load.viewport = viewport(window);
@@ -349,10 +390,10 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
     let fragment = open.made.as_ref().unwrap_or(&open.url).split_once('#').map(|(_, f)| f.to_owned());
     let whole = Whole { url: open.url, made: open.made, kind: open.kind, charset: open.charset, headers: open.headers, sandbox: open.sandbox, bytes };
     let mut arrived = Arrived::from_whole(&client, whole, options)?;
-    connect(&arrived.judge(), port, requests);
+    connect(&arrived.judge(), port, requests.clone());
     far::write_acts(hand::act);
-    let cancel = Cancel::default();
-    let mut session = PageSession::open(&mut arrived, fragment.as_deref(), None, true, &cancel).ok_or("cancelled")?;
+    // Without one it has already ended.
+    let Some(mut session) = PageSession::open(&mut arrived, fragment.as_deref(), None, true, cancel) else { return Ok(()) };
     // One ring is enough until the page has heard it.
     let rung = Arc::new(AtomicBool::new(false));
     let ringing = rung.clone();
@@ -409,6 +450,11 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
             Some(Heard::Bell) => {
                 rung.store(false, Ordering::Release);
                 None
+            }
+            Some(Heard::Leave) => {
+                page.session.close();
+                see_off(port, &requests);
+                break;
             }
             Some(Heard::End) => break,
             None => None,
@@ -488,7 +534,7 @@ fn show(open: Open, bytes: Vec<u8>, port: &Port, (messages, bell): (&Messages, m
             }
             // About a frame that is gone.
             Some((_, Down::Far(_))) => {}
-            Some((_, Down::Socket(_) | Down::Decoder(_) | Down::Decoded(_) | Down::Speaker(_) | Down::Kept(_) | Down::Note(_) | Down::Done)) => {}
+            Some((_, Down::Socket(_) | Down::Decoder(_) | Down::Decoded(_) | Down::Speaker(_) | Down::Kept(_) | Down::Note(_) | Down::Done | Down::Bye)) => {}
             None => {}
         }
         page.run(Instant::now());

@@ -31,13 +31,15 @@ pub fn left_behind() -> usize {
     LEFT_BEHIND.load(Ordering::Acquire)
 }
 
-/// Counts one of them.
-struct Left;
+/// Counts one of them, or something else that is worth that moment.
+pub struct Left(());
 
 impl Left {
-    fn new() -> Left {
+    /// From now on, until this is dropped.
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Left {
         LEFT_BEHIND.fetch_add(1, Ordering::AcqRel);
-        Left
+        Left(())
     }
 }
 

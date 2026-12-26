@@ -26,7 +26,7 @@ pub use lean_decode::relay::Decoders;
 pub use keeper::Keeper;
 pub use share::{Share, Taken};
 pub use speakers::{Speakers, MAX_SPEAKERS};
-pub use crate::frames::host::{FarNews, FarPage, FarPicture};
+pub use crate::frames::host::{far_pages, FarNews, FarPage, FarPicture};
 
 use crate::session::Command;
 

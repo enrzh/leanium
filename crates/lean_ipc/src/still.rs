@@ -35,7 +35,7 @@ use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 24;
+pub const BUILD: u64 = 25;
 /// Longest piece of a document.
 pub const MAX_DATA: usize = 64 << 10;
 /// Longest document of a page, as long as one that is shown in the browser itself.
@@ -94,6 +94,7 @@ const KEEP: u16 = FIRST_OWN + 61;
 const QUERY: u16 = FIRST_OWN + 62;
 const KEPT: u16 = FIRST_OWN + 61;
 const NOTE: u16 = FIRST_OWN + 62;
+const BYE: u16 = FIRST_OWN + 63;
 
 // What the browser does for a page aside from showing it, both ways the same:
 // 64 to 95, and from 96 the numbers of `media` as they are.
@@ -220,6 +221,9 @@ pub enum Down {
     Kept(Kept),
     /// The same, urgent.
     Note(Note),
+    /// The page is over, for whatever reason. Its scripts hear of it (`pagehide`), what it
+    /// has still to say comes, and then the process ends. The browser does not wait long.
+    Bye,
 }
 
 impl Message for Down {
@@ -248,6 +252,7 @@ impl Message for Down {
             Down::Rest(_) => REST,
             Down::Kept(_) => KEPT,
             Down::Note(_) => NOTE,
+            Down::Bye => BYE,
         }
     }
 
@@ -277,7 +282,7 @@ impl Message for Down {
             Down::Data(bytes) => to.bytes(bytes),
             Down::Row(at) | Down::Pad(at) => to.u32(*at),
             Down::Resize(window) => window.write(to),
-            Down::Shown | Down::Done => {}
+            Down::Shown | Down::Done | Down::Bye => {}
             Down::Act(act) => act.write(to),
             Down::Answer(reply) => reply.write(to),
             Down::Got(got) => got.write(to),
@@ -322,6 +327,7 @@ impl Message for Down {
             REST => Some(Rule::urgent(rest::MAX)),
             KEPT => Some(Rule::bulk(Kept::MAX)),
             NOTE => Some(Rule::urgent(Note::MAX)),
+            BYE => Some(Rule::urgent(0)),
             _ if MEDIA.contains(&kind) => media::News::rule(kind),
             _ => None,
         }
@@ -367,6 +373,7 @@ impl Message for Down {
             REST => rest::Order::read(from).map(Down::Rest),
             KEPT => Kept::read(from).map(Down::Kept),
             NOTE => Note::read(from).map(Down::Note),
+            BYE => Ok(Down::Bye),
             _ if MEDIA.contains(&kind) => media::News::read(kind, from).map(Down::Decoded),
             _ => Err(Fault::Kind(kind)),
         }

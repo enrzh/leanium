@@ -391,6 +391,7 @@ pub(super) fn through(
         timeout_ms: u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX),
         max_bytes: u32::try_from(max_bytes).unwrap_or(u32::MAX),
         stream: false,
+        outlives: request.destination == Destination::Connect && how.is_some_and(|how| how.unhurried),
         document,
         frame: None,
     };

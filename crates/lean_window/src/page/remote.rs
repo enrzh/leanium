@@ -62,6 +62,8 @@
 //! system says of its processes, not what they say themselves), `LinkRect`. A
 //! file to save is taken care of before this.
 //!
+//! When the page is over the process has a moment for its last words, see `remote/bye.rs`.
+//!
 //! Nothing that the other process sends is believed beyond its size. What it
 //! asks for is measured against what the browser has sent it.
 
@@ -97,6 +99,7 @@ use super::help::{Common, Help};
 use super::*;
 use crate::hand;
 
+mod bye;
 mod desk;
 mod far;
 mod inlet;
@@ -215,7 +218,7 @@ fn relay(mut from: impl Read, mut to: impl Write) {
 }
 
 struct Process {
-    /// Killed when this is dropped.
+    /// Killed when this is dropped, see `bye` for what comes before.
     helper: Helper,
     port: Port,
     /// How long [`Process::send`] waits for it to read.
@@ -415,6 +418,8 @@ impl Process {
         }
         let (documents, port, mailbox) = (self.documents.clone(), self.port.clone(), self.mailbox.clone());
         let common = self.common.clone();
+        // The browser waits a moment for it before it ends.
+        let left = want.outlives.then(lean_shell::Left::new);
         let spawned = std::thread::Builder::new().name("page-fetch".into()).spawn(move || {
             // A page that is gone hears nothing of it.
             let answer = documents.fetch(want);
@@ -426,6 +431,7 @@ impl Process {
                     .and_then(|()| body.chunks(MAX_PIECE).try_for_each(|piece| send(&port, about, Down::Piece(piece.to_vec())))),
                 Err(why) => send(&port, about, Down::Refused(why)),
             };
+            drop(left);
             // Before the bell: another one may wait for this place.
             drop(turn);
             mailbox.lock().news = true;
@@ -964,6 +970,8 @@ pub(super) fn show(
     storage: TabStorage,
 ) -> Result<(), String> {
     let started = Instant::now();
+    // The browser waits for the end of it before it ends itself.
+    let _open = shared.pages.clone();
     let judge = arrived.judge();
     let most = arrived.most_bytes();
     let notifications = arrived.notifications() as u8;

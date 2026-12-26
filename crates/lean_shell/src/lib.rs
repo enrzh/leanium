@@ -103,7 +103,7 @@ pub use render::{default_renderer, placeholder_renderer, RenderOutput, Renderer}
 pub use script_host::LayoutCost;
 pub use media::use_sound;
 pub use service::offer_service_workers;
-pub use scripts::{left_behind, ScriptReport, SettleReport, SettleRequest};
+pub use scripts::{left_behind, Left, ScriptReport, SettleReport, SettleRequest};
 pub use shadow::ScopeCounts;
 pub use stats::{stats_json, ProcessMemory, StatsInput};
 pub use web_storage::TabStorage;

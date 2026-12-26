@@ -65,7 +65,7 @@ use minder::Minder;
 #[path = "streams.rs"]
 mod streams;
 
-pub use streams::left_behind;
+pub use streams::{left_behind, Left};
 use streams::Streams;
 
 /// WebSockets.
