@@ -75,7 +75,7 @@ fn text(source: &str) -> String {
 
 /// How often the function of the shader that was the `n`th is called, apart from where it is made.
 fn calls(text: &str, n: u32) -> usize {
-    let own = text.split_once("namespace fx").unwrap().1;
+    let own = text.split_once("namespace fx").unwrap().1.split_once("\nstruct Out").unwrap().0;
     own.matches(&format!("f{n}(")).count() - 1
 }
 

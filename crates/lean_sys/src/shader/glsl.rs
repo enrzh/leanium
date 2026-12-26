@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Write;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use super::builtins;
 use super::lex::{fault, read, show, Fault, Source, Tok, Word};
@@ -169,7 +169,7 @@ pub struct Uniform {
 /// An attribute or a varying.
 #[derive(Clone, Debug)]
 pub struct Port {
-    pub name: Rc<str>,
+    pub name: Arc<str>,
     pub ty: Type,
     /// The member of `Shade`.
     pub member: String,
@@ -270,7 +270,7 @@ enum Way {
 }
 
 struct Function {
-    name: Rc<str>,
+    name: Arc<str>,
     result: Type,
     params: Vec<(Type, Way)>,
     has_body: bool,
@@ -284,7 +284,7 @@ struct Function {
 }
 
 struct Struct {
-    fields: Vec<(Rc<str>, Type)>,
+    fields: Vec<(Arc<str>, Type)>,
     /// Registers as a uniform, and depth.
     registers: u32,
     depth: u32,
@@ -308,9 +308,9 @@ struct Reader<'a> {
     source: &'a Source,
     at: usize,
     depth: usize,
-    scopes: Vec<HashMap<Rc<str>, Sym>>,
+    scopes: Vec<HashMap<Arc<str>, Sym>>,
     functions: Vec<Function>,
-    by_name: HashMap<Rc<str>, Vec<usize>>,
+    by_name: HashMap<Arc<str>, Vec<usize>>,
     structs: Vec<Struct>,
     numbers: u32,
     body: Option<Body>,
@@ -531,7 +531,7 @@ impl Reader<'_> {
     }
 
     /// A name for something new.
-    fn new_name(&mut self) -> Res<Rc<str>> {
+    fn new_name(&mut self) -> Res<Arc<str>> {
         let Tok::Name(name) = self.peek().clone() else {
             return self.fail(format!("'{}' : syntax error, a name is missing", show(self.peek())));
         };
@@ -566,7 +566,7 @@ impl Reader<'_> {
         self.scopes.iter().rev().find_map(|s| s.get(name))
     }
 
-    fn declare(&mut self, name: Rc<str>, sym: Sym) -> Res<()> {
+    fn declare(&mut self, name: Arc<str>, sym: Sym) -> Res<()> {
         let line = self.line();
         let is_top = self.scopes.len() <= 2;
         if is_top && self.by_name.contains_key(&name) {
@@ -629,7 +629,7 @@ impl Reader<'_> {
     fn read_struct(&mut self) -> Res<Type> {
         let name = if self.is("{") { None } else { Some(self.new_name()?) };
         self.want("{")?;
-        let (mut fields, mut code) = (Vec::<(Rc<str>, Type)>::new(), String::new());
+        let (mut fields, mut code) = (Vec::<(Arc<str>, Type)>::new(), String::new());
         let (mut registers, mut depth, mut bytes) = (0u32, 1, 0u64);
         while !self.take("}") {
             if self.is_word("struct") {
@@ -834,7 +834,7 @@ impl Reader<'_> {
             list.push((name, Sym::Var(Var { ty: INT, code, regs: None, place: Place::Fixed, known: Some(v.into()), link: Link::None })));
         }
         if let Some(outer) = self.scopes.first_mut() {
-            outer.extend(list.into_iter().map(|(n, s)| (Rc::from(n), s)));
+            outer.extend(list.into_iter().map(|(n, s)| (Arc::from(n), s)));
         }
         Ok(())
     }
@@ -1064,7 +1064,7 @@ impl Reader<'_> {
         }
         self.want("(")?;
         let mut params: Vec<(Type, Way)> = Vec::new();
-        let mut names: Vec<Option<Rc<str>>> = Vec::new();
+        let mut names: Vec<Option<Arc<str>>> = Vec::new();
         if self.is_word("void") && matches!(self.peek_at(1), Tok::Sign(")")) {
             self.next();
         }
@@ -1796,7 +1796,7 @@ impl Reader<'_> {
         }
     }
 
-    fn call(&mut self, name: &Rc<str>, line: u32) -> Res<Expr> {
+    fn call(&mut self, name: &Arc<str>, line: u32) -> Res<Expr> {
         self.want("(")?;
         let mut args = Vec::new();
         if self.is_word("void") && matches!(self.peek_at(1), Tok::Sign(")")) {

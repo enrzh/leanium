@@ -6,7 +6,7 @@
 //! lowest one, as GL has it; and depth goes from 0 to 1, not from -1.
 
 use std::fmt::Write;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use super::builtins::PRELUDE;
 use super::glsl::{Base, Port, Shader, Type, LIMITS};
@@ -24,7 +24,7 @@ pub struct Active {
 /// An attribute of a program.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Input {
-    pub name: Rc<str>,
+    pub name: Arc<str>,
     pub ty: Type,
     pub location: u32,
 }

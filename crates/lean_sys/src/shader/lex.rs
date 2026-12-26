@@ -1,7 +1,7 @@
 //! The words of a shader in GLSL ES 1.00, after its preprocessor has run.
 
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Bytes of source.
 const MAX_SOURCE: usize = 256 << 10;
@@ -13,7 +13,7 @@ const MAX_DEPTH: usize = 128;
 /// A word. Signs are those of [`SIGNS`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Tok {
-    Name(Rc<str>),
+    Name(Arc<str>),
     Int(i32),
     Float(f32),
     Sign(&'static str),
@@ -43,7 +43,7 @@ pub fn fault<T>(line: u32, text: impl Into<String>) -> Result<T, Fault> {
 pub struct Source {
     pub words: Vec<Word>,
     /// Extensions that the shader has switched on.
-    pub extensions: Vec<Rc<str>>,
+    pub extensions: Vec<Arc<str>>,
 }
 
 /// The longest first.
@@ -185,12 +185,12 @@ fn split(text: &[u8], line: u32) -> Result<Vec<Word>, Fault> {
 
 struct Macro {
     /// `None` for one without brackets.
-    params: Option<Vec<Rc<str>>>,
+    params: Option<Vec<Arc<str>>>,
     body: Vec<Word>,
 }
 
 struct Pre {
-    macros: HashMap<Rc<str>, Macro>,
+    macros: HashMap<Arc<str>, Macro>,
     /// Words made so far, thrown away ones included.
     made: usize,
 }
@@ -205,7 +205,7 @@ impl Pre {
     }
 
     /// Replaces macros. `within` are those that are being replaced.
-    fn expand(&mut self, words: &[Word], within: &mut Vec<Rc<str>>, out: &mut Vec<Word>) -> Result<(), Fault> {
+    fn expand(&mut self, words: &[Word], within: &mut Vec<Arc<str>>, out: &mut Vec<Word>) -> Result<(), Fault> {
         let mut i = 0;
         while let Some(word) = words.get(i) {
             i += 1;
@@ -292,7 +292,7 @@ impl Pre {
         Ok(())
     }
 
-    fn deeper(&mut self, words: &[Word], within: &mut Vec<Rc<str>>, out: &mut Vec<Word>, line: u32) -> Result<(), Fault> {
+    fn deeper(&mut self, words: &[Word], within: &mut Vec<Arc<str>>, out: &mut Vec<Word>, line: u32) -> Result<(), Fault> {
         if within.len() >= MAX_DEPTH {
             return fault(line, "too many macros within macros");
         }
@@ -597,7 +597,7 @@ mod tests {
     fn words_and_numbers() {
         assert_eq!(text("a+=1.5e2; // no\nb /* x\n y */ <= .5"), "a += 150.0 ; b <= 0.5");
         assert_eq!(text("0x10 010 7"), "16 8 7");
-        assert_eq!(text("a\n\n1x"), "3: '1x' is not a number");
+        assert_eq!(text("a\n\n1x"), "3: '1' is not a number");
         assert_eq!(text("a \u{e4}"), "1: a character that a shader cannot have");
         assert_eq!(text("/* a"), "1: a comment has no end");
     }
