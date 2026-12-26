@@ -116,6 +116,34 @@ fn a_tab_has_the_icon_of_its_page() {
     assert!(!t.b.has_icon());
 }
 
+/// With one process and with one for the page.
+#[test]
+fn an_icon_can_be_a_drawing() {
+    const DRAWING: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 8'><rect width='8' height='8' fill='red'/></svg>";
+    let page = |icon: &str| format!("<!doctype html><title>t</title><link rel=icon type=image/svg+xml href=\"{icon}\">text").into_bytes();
+    let data = format!("data:image/svg+xml,{}", DRAWING.replace('#', "%23"));
+    let pages = || vec![
+        ("/", "text/html", page("/icon.svg")), ("/bad", "text/html", page("/broken.svg")), ("/data", "text/html", page(&data)),
+        ("/icon.svg", "image/svg+xml", DRAWING.into()), ("/broken.svg", "image/svg+xml", b"<svg".to_vec()),
+    ];
+    for page_processes in [true, false] {
+        let mut t = Bench::new(pages());
+        if !page_processes {
+            let (tx, wake) = channel();
+            let waker = Arc::new(move || drop(tx.send(())));
+            let options = Options { page_processes, system_pressure: false, ..Options::default() };
+            (t.b, t.wake) = (Browser::new(options, SIZE, 1.0, waker), wake);
+        }
+        for path in ["/", "/data"] {
+            t.go(path);
+            t.until("the icon", |t| t.b.has_icon());
+            t.go("/bad");
+            t.until("the file", |t| t.asked.lock().unwrap().iter().any(|p| p == "/broken.svg"));
+            t.until("no icon", |t| !t.b.has_icon());
+        }
+    }
+}
+
 #[test]
 fn a_page_whose_process_ends_is_loaded_again_once() {
     let mut t = Bench::html("<title>t</title><style>body{margin:0;background:#123456}p{height:3000px}</style><p>text</p>");
