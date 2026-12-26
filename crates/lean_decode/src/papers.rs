@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+use lean_ipc::media::fields::{Field, Notes, BYTES, REVISION};
 use lean_ipc::media::{News, Order, To, Words, MAX_PAPER, MAX_SHEET_AREA};
 use lean_sys::papers::Cut;
 use lean_sys::{Decodes, PageVec};
@@ -59,7 +60,9 @@ pub struct Paper {
     bytes: Arc<[u8]>,
     slot: Arc<Mutex<Slot>>,
     all: u32,
-    fields: Vec<lean_ipc::media::fields::Field>,
+    /// The form, as it was told when the file was opened.
+    notes: Notes,
+    fields: Vec<Field>,
     sizes: Vec<(f32, f32)>,
     /// Pages that are not drawn again.
     failed: Mutex<HashSet<u32>>,
@@ -69,7 +72,11 @@ pub struct Paper {
     bell: OnceLock<Bell>,
 }
 
-fn open(bytes: &[u8]) -> Result<(Live, u32, Vec<(f32, f32)>), Refused> {
+/// What is told first: how many pages there are, the sizes of the first ones, and whether there
+/// is a form.
+type Told = (u32, Vec<(f32, f32)>, bool);
+
+fn open(bytes: &[u8]) -> Result<(Live, Told), Refused> {
     let length = u32::try_from(bytes.len()).ok().filter(|n| *n as usize <= MAX_PAPER).ok_or(Refused::Large)?;
     if length == 0 {
         return Err(Refused::Damaged);
@@ -79,7 +86,7 @@ fn open(bytes: &[u8]) -> Result<(Live, u32, Vec<(f32, f32)>), Refused> {
     live.ask();
     let sent = live.send(end, Order::Paper(length)).and_then(|()| live.data(end, bytes));
     match sent.and_then(|()| live.next(end)) {
-        Some(News::Sheets { all, sizes }) => Ok((live, all, sizes)),
+        Some(News::Sheets { all, sizes, form }) => Ok((live, (all, sizes, form))),
         Some(News::Locked) => Err(Refused::Locked),
         Some(News::Nothing) => Err(Refused::Damaged),
         // It has ended, takes too long, or has said something wrong.
@@ -90,39 +97,59 @@ fn open(bytes: &[u8]) -> Result<(Live, u32, Vec<(f32, f32)>), Refused> {
 impl Paper {
     /// Opens a file. Waits for that, some seconds at most.
     pub fn open(bytes: Arc<[u8]>) -> Result<Paper, Refused> {
-        let (mut live, all, sizes) = open(&bytes)?;
-        live.ask();
-        let end = Instant::now() + READ;
-        let fields = match live.send(end, Order::Fields).and_then(|()| live.next(end)) {
-            Some(News::Fields(fields)) if fields.iter().all(|f| (f.page as usize) < sizes.len()) => fields,
-            _ => return Err(Refused::Lost),
-        };
+        let (live, (all, sizes, form)) = open(&bytes)?;
         let slot = Arc::new(Mutex::new(Slot { live: Some(live), used: Some(Instant::now()) }));
         mind(&slot);
-        Ok(Paper { bytes, slot, all, fields, sizes, failed: Mutex::default(), mute: Mutex::default(), strikes: AtomicU32::new(0), bell: OnceLock::new() })
+        let (notes, fields) = (Notes::default(), Vec::new());
+        let mut paper =
+            Paper { bytes, slot, all, notes, fields, sizes, failed: Mutex::default(), mute: Mutex::default(), strikes: AtomicU32::new(0), bell: OnceLock::new() };
+        if form {
+            (paper.notes, paper.fields) = paper.read_form();
+        }
+        Ok(paper)
     }
 
-    /// Passive widgets, checked on receipt.
-    pub fn fields(&self) -> &[lean_ipc::media::fields::Field] {
+    /// Asks for the form. Without an answer the pages are shown all the same.
+    fn read_form(&self) -> (Notes, Vec<Field>) {
+        let told = self.ask(lock(&self.slot), &Order::Fields, READ, |live, end| match live.next(end)? {
+            News::Fields(notes, fields) => Some((notes, fields)),
+            _ => None,
+        });
+        // One that is on no page is a lie.
+        let sound = |told: &(Notes, Vec<Field>)| told.1.iter().all(|f| (f.page as usize) < self.sizes.len());
+        told.ok().filter(sound).unwrap_or((Notes { unread: true, ..Notes::default() }, Vec::new()))
+    }
+
+    /// The fields of its form that can be filled in, in the order in which one goes through them.
+    pub fn fields(&self) -> &[Field] {
         &self.fields
     }
 
-    /// Makes a copy by appending an update from the fenced reader.
+    /// What the user has to know of the form.
+    pub fn notes(&self) -> Notes {
+        self.notes
+    }
+
+    /// The file with other values, one for each of [`fields`](Self::fields). With those that it
+    /// has it is the file itself. Waits for that. `None` if it cannot be made; what the process
+    /// has made was read once more there, and has these values.
     pub fn filled(&self, values: Vec<String>) -> Option<Vec<u8>> {
-        use lean_ipc::media::fields::{LENGTH, REVISION};
-        if values.len() != self.fields.len() || values.iter().any(|s| s.len() > LENGTH * 4)
-            || values.iter().map(|s| s.len() + 4).sum::<usize>() + 4 > REVISION
-        {
+        if values.len() != self.fields.len() {
             return None;
         }
-        let suffix = self.ask(lock(&self.slot), &Order::Fill(values), READ, |live, end| match live.next(end)? {
+        if values.iter().zip(&self.fields).all(|(value, f)| *value == f.value) {
+            return Some(self.bytes.to_vec());
+        }
+        if values.iter().any(|s| s.len() > BYTES) || values.iter().map(|s| s.len() + 4).sum::<usize>() + 4 > REVISION {
+            return None;
+        }
+        let heard = self.ask(lock(&self.slot), &Order::Fill(values), DRAW, |live, end| match live.next(end)? {
             News::Revision(bytes) if !bytes.is_empty() => Some(Some(bytes)),
             News::Nothing => Some(None),
             _ => None,
-        }).ok()??;
-        let mut copy = self.bytes.to_vec();
-        copy.extend_from_slice(&suffix);
-        Some(copy)
+        });
+        let revision = heard.ok()??;
+        Some([&self.bytes[..], &revision[..]].concat())
     }
 
     /// The sizes of its pages as they are seen, in points. If it has very many
@@ -236,7 +263,7 @@ impl Paper {
             if slot.live.is_none() {
                 match open(&self.bytes) {
                     // The same file has the same pages, unless the process lies.
-                    Ok((live, _, sizes)) if sizes == self.sizes => {
+                    Ok((live, (_, sizes, _))) if sizes == self.sizes => {
                         slot.live = Some(live);
                         new = true;
                     }
@@ -287,6 +314,7 @@ mod tests {
             bytes: Arc::from(&b""[..]),
             slot: Arc::new(Mutex::new(Slot { live: None, used: None })),
             all: 9,
+            notes: Notes::default(),
             fields: Vec::new(),
             sizes: vec![(10.0, 10.0); 9],
             failed: Mutex::default(),

@@ -13,3 +13,5 @@ path = "src/bin/leanium-decode.rs"
 [dependencies]
 lean_ipc = { path = "../lean_ipc" }
 lean_sys = { path = "../lean_sys" }
+# Cross-reference and object streams of PDF files, in the fenced process. The version of lean_mem.
+miniz_oxide = { version = "0.9.1", features = ["simd"] }
