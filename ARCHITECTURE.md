@@ -14,7 +14,7 @@ MPL-2.0 is accepted for unmodified dependencies such as `cssparser`/`selectors`)
 
 ## Crates
 
-Twelve crates in one workspace. Dependencies point one way only; a crate never
+Fourteen crates in one workspace. Dependencies point one way only; a crate never
 reaches back. (`lean_mem` lists `lean_dom`, `lean_style`, `lean_layout` and
 `lean_paint` only as dev-dependencies, for tests.)
 
@@ -31,6 +31,7 @@ reaches back. (`lean_mem` lists `lean_dom`, `lean_style`, `lean_layout` and
 | `lean_js` | V8 embedding: DOM and web-platform bindings, event loop, modules, workers, WebSocket, canvas commands, startup snapshots, code cache | `JsRuntime`, `JsConfig`, `JsHost` (what the runtime needs from its embedder) | `lean_dom`, `lean_sys`, `v8` |
 | `lean_decode` | AVIF, sound (files, AAC in packets) and H.264 by the decoders of the system, each in a fenced process (`leanium-decode`), with a share for each page (`seats.rs`); no fence, no medium | `decode_avif`, `audio::Decoder`, `aac::Decoder`, `video::Decoder`, `end_idle`, `memory` | `lean_ipc`, `lean_sys` |
 | `lean_gpu` | WebGL in one fenced process for all pages (`leanium-gpu`), and the way there from the browser and from page processes | `Context`, `relay::Relay`, `far`, `serve` | `lean_ipc`, `lean_paint`, `lean_sys` |
+| `lean_update` | Newer versions of the app: the signed list, fetching, unpacking, code signature, the swap and the way back | `Source`, `look::Look`, `swap::begin`, `place::Room` | `lean_sys` |
 | `lean_shell` | Page loading and the security model; the headless `leanium` binary; live page sessions | `PageLoader::load`, `capture`, `stats_json`, `security`, `session::PageSession`, `relieve` | all of the above except `lean_window` |
 | `lean_window` | The window: tabs, input, scrolling, tiles, raster threads, tab lifecycle; the `leanium-window`, `leanium-watch` and `leanium-page` binaries | `Browser`, `Options`, `TabState`, `script` | `lean_shell` and the crates under it |
 
@@ -317,6 +318,17 @@ What a page may not do by itself goes through `PermissionAsk`: the page process 
 browser checks the origin and whether the tab is in front. The clipboard, notifications and the location need
 the word of the user, once for each site; only then is CoreLocation asked, in the browser (`lean_sys::locate`),
 which asks the user itself the first time. `navigator.wakeLock` needs no question and ends with the tab in front.
+
+## Updates
+
+*(Not built yet, and absent from every build without `LEANIUM_UPDATE_ADDRESS`, `LEANIUM_UPDATE_KEY` and
+`LEANIUM_UPDATE_TEAM`; what has to be done before the first one is in `tools/UPDATES.md`.)* The user is asked
+once whether Leanium may look for a newer version, once a day. The list of versions is signed (Ed25519), counts for a
+limited time, and none counts that is older than one seen before. The archive has to have the length and SHA-256 of the list, holds plain files and
+folders only, and the app in it the Developer ID of the team. It waits in a folder beside the app. The next
+window that starts while no other one holds the app (a shared lock on its `Info.plist`) exchanges the two by one
+rename, so that all programs change together, and becomes the new one. `leanium-watch` of the old app looks on:
+if the new version ends before it has run for ten seconds or was closed by the user, the old one comes back and that version is not tried again.
 
 ## Not there yet
 

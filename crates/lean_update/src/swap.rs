@@ -34,6 +34,9 @@ const MOST_STARTS: u64 = 3;
 /// The guard looks this often, and after a minute less so.
 const LOOK: Duration = Duration::from_millis(200);
 const LATER: Duration = Duration::from_secs(1);
+/// So often, and with such breaks, a window tries to get the shared lock.
+const HOLDS: u32 = 500;
+const HOLD: Duration = Duration::from_millis(10);
 
 /// What the swap needs of others.
 pub struct How<'a> {
@@ -151,10 +154,17 @@ pub enum Start {
     Leave(Again),
 }
 
+/// Holds the app as it is. A swap that is under way is over in a moment; if something else has the
+/// lock for longer, the window starts all the same.
 fn hold(app: &App) -> Option<File> {
     let file = File::open(app.sign()).ok()?;
-    file.lock_shared().ok()?;
-    Some(file)
+    for _ in 0..HOLDS {
+        if file.try_lock_shared().is_ok() {
+            return Some(file);
+        }
+        std::thread::sleep(HOLD);
+    }
+    None
 }
 
 /// The app for this process alone, if nobody runs it.

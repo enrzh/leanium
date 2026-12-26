@@ -881,6 +881,8 @@ pub struct Browser {
     down: Vec<(PageId, Key)>,
     /// The window has the keyboard.
     in_front: bool,
+    /// Whether Leanium may look for updates.
+    update_question: crate::updates::Question,
     /// Since when it has shown this tab without a break.
     in_front_since: Instant,
     downloads: Downloads,
@@ -994,6 +996,7 @@ impl Drop for Browser {
 
 mod house;
 mod tabs;
+mod updates;
 mod user;
 pub use house::{House, Wish};
 use house::What;
@@ -1062,6 +1065,7 @@ impl Browser {
             find: None,
             sought: String::new(),
             in_front: true,
+            update_question: Default::default(),
             in_front_since: Instant::now(),
             downloads: house.downloads(),
             listing: false,
@@ -1314,6 +1318,7 @@ impl Browser {
             self.leave_at(),
             self.wishes_at(),
             self.outside_at(),
+            self.updates_at(),
             self.passwords_at(),
             self.reading_at(),
             self.spelling.wake_at(),
@@ -2204,6 +2209,7 @@ impl Browser {
         self.keep_session(now);
         self.keep_visits(now);
         self.tend_blocker();
+        self.tend_updates();
     }
 
     fn advance(&mut self, now: Instant) {

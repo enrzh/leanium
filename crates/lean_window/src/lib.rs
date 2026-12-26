@@ -77,6 +77,7 @@ pub mod threads;
 pub mod tiles;
 mod transfer;
 pub mod ui;
+pub mod updates;
 pub mod urlbar;
 mod visits;
 mod zoom;

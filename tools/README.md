@@ -19,6 +19,8 @@
 `tools/make-app OUTDIR [--bin DIR]` makes `Leanium.app` (macOS, ad hoc signed, icon drawn by the script) from
 `leanium-window`, `leanium-watch`, `leanium-page`, `leanium-decode` and `leanium-gpu` of a release build. It installs and registers nothing.
 
+`tools/make-update` makes the archives and the signed list for the updater from finished apps; `UPDATES.md` has what is needed once.
+
 ## Before merging an engine branch
 
 ```sh

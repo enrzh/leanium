@@ -219,7 +219,7 @@ impl Browser {
         }
         let mut all = true;
         for (key, value) in &pairs {
-            all &= self.forget_permission(key, value) || self.change_passwords(key, value) || self.change_filters(key, value) || self.set(key, value);
+            all &= self.forget_permission(key, value) || self.change_passwords(key, value) || self.change_filters(key, value) || self.change_updates(key, value) || self.set(key, value);
         }
         if !all {
             self.tell("Not everything was a setting".into());

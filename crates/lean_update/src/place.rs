@@ -310,6 +310,20 @@ impl Room {
         Ok(())
     }
 
+    /// The user does not want the version that waits here, nor the rest of one that was arriving.
+    /// Nothing happens while a new version has yet to run well.
+    pub fn give_up(&self) {
+        let Ok(Some(_lock)) = self.lock() else { return };
+        if !matches!(self.state(), Some(State::Trying(_))) && self.end_step().is_ok() {
+            let _ = self.drop_other();
+            for file in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+                if file.file_name().to_string_lossy().starts_with("part-") {
+                    let _ = std::fs::remove_file(file.path());
+                }
+            }
+        }
+    }
+
     /// Makes an empty folder for a new app. The one that was there goes.
     pub(crate) fn clear(&self) -> io::Result<PathBuf> {
         self.end_step()?;
@@ -428,5 +442,14 @@ pub(crate) mod tests {
         std::fs::rename(room.other(), dir.join("away")).unwrap();
         make_app(&room.other(), Version([0, 0, 2]));
         assert_eq!(room.state(), None);
+        // He does not want it any more; but the old app stays while the new one is tried.
+        room.is_ready(Version([0, 0, 2])).unwrap();
+        std::fs::write(room.dir().join("part-1"), b"x").unwrap();
+        room.exchange().unwrap();
+        room.give_up();
+        assert!(room.other().exists() && room.state() == Some(State::Trying(Version([0, 0, 2]))));
+        room.exchange().unwrap();
+        room.give_up();
+        assert!(!room.other().exists() && room.state().is_none() && !room.dir().join("part-1").exists());
     }
 }

@@ -26,6 +26,8 @@ pub(super) enum Which {
     Permission,
     /// Whether to open another program.
     Outside,
+    /// Whether Leanium may look for updates. This one is of the window and not of a tab.
+    Updates,
 }
 
 impl Tab {
@@ -44,6 +46,7 @@ impl Tab {
             Which::Password => self.question.as_mut().map(|q| &mut q.since),
             Which::Permission => self.wish.as_mut().map(|q| &mut q.since),
             Which::Outside => self.outside.question.as_mut().map(|q| &mut q.since),
+            Which::Updates => None,
         }
     }
 }
@@ -52,7 +55,7 @@ impl Browser {
     /// The question in sight.
     pub(super) fn bar_question(&self) -> Option<Which> {
         let free = !self.focused && self.find.is_none() && self.fullscreen().is_none();
-        self.tab().filter(|_| free)?.first_question()
+        self.tab().filter(|_| free)?.first_question().or_else(|| self.asks_for_updates().then_some(Which::Updates))
     }
 
     /// The same for the bar.
@@ -61,6 +64,7 @@ impl Browser {
             Which::Password => self.password_state().map(ui::Asks::Password),
             Which::Permission => self.wish_state().map(ui::Asks::Permission),
             Which::Outside => self.outside_state().map(ui::Asks::Permission),
+            Which::Updates => Some(ui::Asks::Permission(self.updates_state())),
         }
     }
 
@@ -77,7 +81,7 @@ impl Browser {
     pub fn question_place(&self, label: &str) -> Option<(f32, f32)> {
         let update = match self.bar_question()? {
             Which::Password => Some(self.password_question()?.2),
-            Which::Permission | Which::Outside => None,
+            Which::Permission | Which::Outside | Which::Updates => None,
         };
         ui::answer_place(self.question_width(), update, label)
     }
@@ -95,6 +99,10 @@ impl Browser {
         let width = self.question_width();
         if self.zone_at(x, y) != Some(Zone::UrlBar) || x < ui::question_x(width) {
             return false;
+        }
+        if which == Which::Updates {
+            self.press_updates(width, x, now);
+            return true;
         }
         let since = self.tabs.get_mut(self.active).and_then(|t| t.since(which));
         let settled = since.as_ref().and_then(|s| **s).is_some_and(|s| has_settled(s, now));
@@ -120,6 +128,7 @@ impl Browser {
                         self.answer_outside(allowed);
                     }
                 }
+                Which::Updates => {}
             }
         }
         true
@@ -128,6 +137,7 @@ impl Browser {
     /// Notes since when the question is in sight. All others begin anew when they are.
     pub(super) fn tend_question(&mut self, now: Instant) {
         let (active, seen) = (self.active, self.bar_question());
+        self.tend_updates_question(seen, now);
         for (i, t) in self.tabs.iter_mut().enumerate() {
             for which in [Which::Password, Which::Permission, Which::Outside] {
                 let is_seen = i == active && seen == Some(which);

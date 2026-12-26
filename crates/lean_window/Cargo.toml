@@ -37,6 +37,7 @@ lean_paint = { path = "../lean_paint" }
 lean_shell = { path = "../lean_shell" }
 lean_style = { path = "../lean_style" }
 lean_sys = { path = "../lean_sys" }
+lean_update = { path = "../lean_update" }
 # Window creation and input (Apache-2.0).
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
 # Presents CPU pixels in a window (MIT OR Apache-2.0).

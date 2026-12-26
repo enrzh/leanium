@@ -17,6 +17,7 @@ use lean_shell::session::Cursor;
 use lean_window::script::{self, Runner, Step};
 use lean_window::scroll::Phase;
 use lean_window::recover::{Saved, ARGUMENT};
+use lean_window::updates::{self, Stay, Trial};
 use lean_window::{offscreen, Browser, House, Options, Placement, Recovery, Wish};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
@@ -223,6 +224,8 @@ fn parse_args() -> Result<Args, String> {
                 a.recovered = true;
                 continue;
             }
+            // Said by `updates::begin`, which looks for it itself.
+            updates::EXCHANGED => continue,
             "--help" | "-h" => return Err(String::new()),
             _ if arg.starts_with('-') => return Err(format!("unknown option {arg}")),
             _ => {
@@ -392,6 +395,9 @@ const CALM: Duration = Duration::from_millis(500);
 /// Another window is so many points right of and below the one in front.
 const STEP: f64 = 24.0;
 
+/// A new version that has shown something and goes on for this long is a good one.
+const PROBATION: Duration = Duration::from_secs(10);
+
 /// The settings of the system are looked at this often at most.
 const ASKING: Duration = Duration::from_secs(1);
 
@@ -454,6 +460,12 @@ struct App {
     house: Option<Rc<House>>,
     /// All of them are to be closed, one after the other as their pages agree.
     quitting: bool,
+    /// That is for a new version, and a window is to be there again.
+    restarts: bool,
+    /// This is a new version that has yet to run well.
+    trial: Option<Trial>,
+    /// When the first frame was drawn.
+    drawn: Option<Instant>,
     /// The one whose pages are asked about that.
     asks: Option<WindowId>,
     runner: Option<Runner>,
@@ -788,7 +800,7 @@ impl App {
                 self.asks = Some(o.window.id());
                 return false;
             }
-            (self.quitting, self.asks) = (false, None);
+            (self.quitting, self.restarts, self.asks) = (false, false, None);
             self.windows.iter_mut().for_each(|o| o.browser.stay_open());
             return false;
         }
@@ -821,6 +833,7 @@ impl App {
         o.browser.frame_done(started, Instant::now(), o.period);
         // Keep the beat of the display unless this frame was late.
         o.frame_due = (o.frame_due + o.period).max(started + o.period / 2);
+        self.drawn.get_or_insert(started);
         Ok(())
     }
 
@@ -870,6 +883,9 @@ impl App {
         }
         #[cfg(target_os = "macos")]
         lean_sys::ask_before_quitting(self.runner.is_none() && self.windows.iter().any(|o| o.browser.minds_quitting()));
+        if self.runner.is_none() && self.house.as_ref().is_some_and(|h| h.takes_restart()) {
+            (self.quitting, self.restarts) = (true, true);
+        }
         // All pages have agreed to the windows being closed.
         if self.quitting && self.may_quit(now) {
             el.exit();
@@ -880,8 +896,21 @@ impl App {
             // It has not said yet when it wants to be woken.
             wake = Some(now);
         }
+        if let Some(at) = self.drawn.filter(|_| self.trial.is_some()).map(|t| t + PROBATION) {
+            if now >= at {
+                self.runs_well();
+            } else {
+                wake = Some(wake.map_or(at, |w| w.min(at)));
+            }
+        }
         el.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
         Ok(())
+    }
+
+    /// The version before this one is not needed any more. It is much to delete.
+    fn runs_well(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        let trial = self.trial.take()?;
+        std::thread::Builder::new().name("updates".into()).spawn(move || trial.well()).ok()
     }
 
     fn fail(&mut self, el: &ActiveEventLoop, message: &str, code: u8) {
@@ -1245,11 +1274,23 @@ impl ApplicationHandler<Wake> for App {
         self.keep_place();
         if let Some(house) = &self.house {
             house.quit();
+            if self.restarts {
+                house.comes_again();
+            }
         }
         // The network and the disk may be slow; that need not be seen.
         self.windows.iter().for_each(|o| o.window.set_visible(false));
         // The list of tabs knows them in this order.
         self.windows.iter_mut().for_each(|o| o.browser.close());
+        // Who has seen something and ends it is content with the version.
+        if self.exit == 0 && self.drawn.is_some() {
+            if let Some(work) = self.runs_well() {
+                let _ = work.join();
+            }
+        }
+        if self.restarts {
+            updates::start_again(&self.args.again);
+        }
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
@@ -1276,6 +1317,14 @@ fn main() -> ExitCode {
         }
     };
     let mut args = args;
+    // Before anything is opened: it may go on as another version. It is held until the end.
+    let plain = args.script.is_none() && !args.clear_data && !args.clear_passwords;
+    let mut stay = updates::begin(plain, &args.again);
+    let trial = stay.as_mut().and_then(Stay::trial);
+    if trial.is_some() {
+        // If it crashes now, the old version comes back, and not this one.
+        args.options.recovery = None;
+    }
     if args.recovered {
         args.options.saved = Saved::receive(std::io::stdin().lock());
     }
@@ -1358,6 +1407,9 @@ fn main() -> ExitCode {
         windows: Vec::new(),
         house: None,
         quitting: false,
+        restarts: false,
+        trial,
+        drawn: None,
         asks: None,
         mods: Mods::default(),
         asked: None,
