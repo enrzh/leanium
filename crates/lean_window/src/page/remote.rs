@@ -803,7 +803,7 @@ impl Remote<'_> {
     }
 
     fn quiet(&self) -> bool {
-        self.idle && self.passed == self.echoed && self.process.loading.held() == 0 && self.far.is_quiet()
+        self.idle && self.passed == self.echoed && self.process.loading.held() == 0 && self.process.turns.is_empty() && self.far.is_quiet()
     }
 }
 
