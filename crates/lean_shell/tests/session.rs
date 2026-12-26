@@ -1615,6 +1615,9 @@ fn elements_from_a_point_are_those_on_top() {
         // Cut off, so nobody can click there.
         assert_eq!(p.eval("document.elementFromPoint(210,120).tagName"), "HTML");
         assert_eq!(p.eval("all(210,120)"), "HTML");
+        // Nor is it among those below another one.
+        assert_eq!(p.eval("d.style.cssText='visibility:visible;left:200px;height:400px';all(210,120)+' '+all(210,20)"), "d,HTML f,e,d,HTML");
+        p.eval("d.style.cssText='';0");
         assert_eq!(p.eval("b.style.zIndex=4;document.elementFromPoint(50,50).id"), "b");
         // The place is one in the window.
         assert_eq!(p.eval("e.style.top='1000px';document.body.style.height='3000px';scrollTo(0,990);all(210,20)"), "f,e,BODY,HTML");

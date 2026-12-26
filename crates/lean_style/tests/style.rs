@@ -1961,6 +1961,9 @@ fn media_queries() {
         "&%$",
         "(hover: none)",
         "(forced-colors: active)",
+        // Sites ask for Internet Explorer with it, and mean the rest of the rules for that.
+        "all and (-ms-high-contrast: none)",
+        "(-ms-high-contrast: active)",
     ] {
         assert!(!on(q), "{q}");
     }

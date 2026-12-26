@@ -1155,7 +1155,6 @@ const KEYWORDS: &[(&str, &str, &str)] = &[
     ("display-state", "fullscreen maximized minimized normal", "normal"),
     ("resizable", "false true", "true"),
     ("navigation-controls", "none back-button", "back-button"),
-    ("-ms-high-contrast", "none active", "none"),
 ];
 
 fn consume_unknown(input: &mut Parser) -> Condition {

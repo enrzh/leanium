@@ -550,8 +550,13 @@ impl Engine<'_> {
             };
             if b.has(ABS) {
                 let y = fl.inner_y();
-                let rtl = self.st(id).text.direction == Direction::Rtl;
-                let x = if rtl { cx + cw } else { cx };
+                let around = &self.st(id).text;
+                let rtl = around.direction == Direction::Rtl;
+                let align = match self.st(c).layout.from_line {
+                    true => around.text_align,
+                    false => TextAlign::Start,
+                };
+                let x = crate::inline::alone(align, rtl, cx, cx + cw);
                 let k = self.t.m(c);
                 (k.x, k.y) = (x - px, y);
             } else if b.has(FLOAT) {

@@ -3318,3 +3318,32 @@ fn sheets_end_between_lines() {
     assert_eq!(p.out.sheets(100.0, 2), [(0.0, 95.0), (95.0, 100.0)]);
     assert_eq!(p.out.sheets(50.0, 3), [(0.0, 40.0), (40.0, 50.0), (90.0, 50.0)]);
 }
+
+/// A picture of a film is put in the middle this way, with nothing else on the line.
+#[test]
+fn boxes_that_are_alone_on_a_line_start_where_it_is_aligned() {
+    let one = |style: &str, tag: &str, before: &str| {
+        let p = page(&format!(
+            "<div style='width:400px;{style}'>{before}<{tag} id=a style='position:absolute;width:40px;height:20px'></{tag}></div>"
+        ));
+        p.rect("a").x
+    };
+    let zero = one("", "span", "");
+    for (style, want) in [
+        ("text-align:center", 200.0),
+        ("text-align:right", 400.0),
+        ("text-align:end", 400.0),
+        ("text-align:left", 0.0),
+        ("text-align:justify", 0.0),
+        ("direction:rtl", 360.0),
+        ("direction:rtl;text-align:center", 160.0),
+        ("direction:rtl;text-align:end", -40.0),
+    ] {
+        for before in ["", "<b></b>"] {
+            assert_eq!(one(style, "span", before) - zero, want, "{style} {before}");
+        }
+        // One that is a block has its own line, over the whole width.
+        let block = if style.contains("rtl") { 360.0 } else { 0.0 };
+        assert_eq!(one(style, "p", "") - zero, block, "{style}");
+    }
+}

@@ -206,8 +206,12 @@ fn understood(want: Want) -> Result<(SubresourceRequest, FetchOptions), String> 
         Destination::Worker => request.mode = RequestMode::SameOrigin,
         _ => {}
     }
-    if destination == Destination::Style {
-        request.accept = "text/css,*/*;q=0.1";
+    // As if the page was here. Some servers refuse a picture to who does not say so.
+    match destination {
+        Destination::Style => request.accept = "text/css,*/*;q=0.1",
+        Destination::Image => request.accept = crate::images::accept_image(),
+        Destination::Font => request.accept = crate::fonts::ACCEPT_FONT,
+        _ => {}
     }
     request.integrity = want.integrity;
     request.nonce = want.nonce;
@@ -441,6 +445,35 @@ mod tests {
             headers.push(("Content-Type".to_owned(), kind.to_owned()));
         }
         Response { status, headers, body: body.to_vec(), final_url: "https://b.test/user/7".into(), mime: kind.to_owned(), charset: None }
+    }
+
+    /// A server for map tiles refuses pictures to who takes anything.
+    #[test]
+    fn the_browser_says_what_a_page_here_would_take() {
+        use std::io::{BufRead, BufReader, Write};
+        let all = [Destination::Image, Destination::Font, Destination::Style, Destination::Script];
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let home = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let server = std::thread::spawn(move || {
+            all.map(|_| {
+                let (mut stream, _) = listener.accept().unwrap();
+                let lines = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok);
+                let head: Vec<String> = lines.take_while(|l| !l.is_empty()).map(|l| l.to_ascii_lowercase()).collect();
+                stream.write_all(b"HTTP/1.1 204 X\r\nconnection: close\r\n\r\n").unwrap();
+                head.iter().find_map(|l| l.strip_prefix("accept: ").map(str::to_owned)).unwrap_or_default()
+            })
+        });
+        let judge = Judge {
+            security: PageSecurity::new(&home, &[], Some(lean_net::AddressSpace::Loopback)),
+            client: std::sync::Arc::new(Client::new(lean_net::ClientConfig::default())),
+        };
+        for to in all {
+            // What the page process says of it does not count.
+            let headers = vec![("Accept".to_owned(), "x/y".to_owned())];
+            let want = Want { url: home.to_string(), destination: code(&DESTINATIONS, &to), method: "GET".into(), headers, max_bytes: 9, timeout_ms: 5000, ..Want::default() };
+            judge.fetch(want).unwrap();
+        }
+        assert_eq!(server.join().unwrap(), [crate::images::accept_image(), crate::fonts::ACCEPT_FONT, "text/css,*/*;q=0.1", "*/*"]);
     }
 
     #[test]
