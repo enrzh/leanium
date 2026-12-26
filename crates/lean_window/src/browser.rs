@@ -342,6 +342,8 @@ struct Live {
     tally: Option<Arc<lean_shell::blocker::Tally>>,
     /// It is no page, but says why there is none.
     trouble: Option<Box<crate::trouble::Trouble>>,
+    /// What it plays already before it is shown.
+    playing: Option<lean_ipc::stage::Playing>,
 }
 
 /// A page on its way. The current page stays visible until it can be shown.
@@ -3048,6 +3050,11 @@ impl Browser {
         }
         if let Some(to) = self.tabs.get_mut(index).and_then(|t| t.later.take()) {
             self.refresh(index, to, false, now);
+        }
+        // It says so only once.
+        let playing = self.tabs.get_mut(index).and_then(|t| t.shown.as_mut()?.live.playing.take());
+        if playing.is_some() {
+            self.heed_playing(index, false, playing);
         }
         self.toolbar_dirty = true;
     }

@@ -217,3 +217,50 @@ fn a_second_wish_that_is_refused_ends_the_first() {
         t.until("the end of the window", |t| t.tools.film.lock().unwrap().is_none());
     }
 }
+
+/// Ten seconds of silence that count as sound.
+fn long_wav() -> Vec<u8> {
+    let data = 160_000u32;
+    let mut out = b"RIFF".to_vec();
+    out.extend((36 + data).to_le_bytes());
+    out.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    out.extend(8000u32.to_le_bytes());
+    out.extend(16_000u32.to_le_bytes());
+    out.extend(b"\x02\0\x10\0data");
+    out.extend(data.to_le_bytes());
+    out.resize(out.len() + data as usize, 0);
+    out
+}
+
+/// The song has begun long before the page can be seen, and nothing about it changes after that.
+#[test]
+fn what_plays_before_the_page_is_there() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut head = [0u8; 4096];
+                let n = stream.read(&mut head).unwrap_or(0);
+                let (kind, body) = if head[..n].starts_with(b"GET /long.wav ") {
+                    ("audio/wav", long_wav())
+                } else if head[..n].starts_with(b"GET /slow.css ") {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    ("text/css", Vec::new())
+                } else {
+                    let page = "<!doctype html><script>navigator.mediaSession.metadata = new MediaMetadata({ title: 'early' });
+                        const a = new Audio('/long.wav'); a.muted = true; a.play().then(() => { a.muted = false; });</script>
+                        <link rel=stylesheet href=/slow.css><p>x";
+                    ("text/html", page.into())
+                };
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+                let _ = stream.write_all(&body);
+            });
+        }
+    });
+    for page_processes in [false, true] {
+        let mut t = Bench::new(page_processes, false);
+        t.open(&format!("{at}/"));
+        t.until("the song", |t| t.tools.playing.lock().unwrap().as_ref().is_some_and(|p| p.plays && p.title == "early"));
+    }
+}

@@ -251,7 +251,14 @@ impl Browser {
 
     /// A page plays something, or nothing any more.
     pub(super) fn heed_playing(&mut self, index: usize, from_loading: bool, mut playing: Option<Playing>) {
-        let (Some(stage), Some(page)) = (self.options.stage.clone(), self.stage_page(index, from_loading)) else { return };
+        if from_loading {
+            // It has no place yet; it is told once it has.
+            if let Some(l) = self.tabs.get_mut(index).and_then(|t| t.loading.as_mut()) {
+                l.live.playing = playing;
+            }
+            return;
+        }
+        let (Some(stage), Some(page)) = (self.options.stage.clone(), self.stage_page(index, false)) else { return };
         if stage.list().small.as_ref().is_some_and(|s| s.page == page) {
             stage.tools.plays(playing.as_ref().is_some_and(|p| p.plays));
         }
