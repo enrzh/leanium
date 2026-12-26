@@ -393,6 +393,7 @@ fn run_mail(scope: &mut v8::PinScope, mail: Mail) {
             crate::scripts::settle(scope);
             crate::writing::go_on(scope);
         }
+        Mail::Platform => crate::platform::pump(scope),
         Mail::Frame => return,
     }
     checkpoint(scope);
