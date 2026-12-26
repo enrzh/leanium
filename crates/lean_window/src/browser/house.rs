@@ -23,6 +23,7 @@ use lean_net::{ClearWhat, Client, ClientConfig, Profile, ProfileMode};
 use lean_shell::blocker::Blocker;
 use lean_shell::session::{Navigation, SessionOptions};
 
+use super::list::{List, RUNS};
 use super::tabs::Closed;
 use super::{Browser, Options, Tab};
 use crate::downloads::Downloads;
@@ -36,8 +37,6 @@ use crate::threads::Threads;
 
 /// Times that tabs were closed, to be undone one by one.
 const MOST_CLOSED: usize = 25;
-/// The name of the mark that says that a browser runs.
-const RUNS: &str = "running";
 /// So long the user has to close all again although files are arriving.
 const SURE: Duration = Duration::from_secs(10);
 /// So long the pages of the last private window have to end before what they left is deleted.
@@ -119,8 +118,8 @@ struct Kept {
     owns: bool,
     /// The mark is there.
     runs: bool,
-    /// The list of tabs as it was written last.
-    session: Vec<u8>,
+    /// The list of tabs in the profile.
+    list: List,
     /// The user knows that files are arriving.
     warned: Option<Instant>,
     /// Has the tabs come back after a crash.
@@ -145,18 +144,18 @@ impl Kept {
         }
     }
 
-    fn write(&mut self, profile: &Profile) {
+    /// Has the list written, at once if this is the end. Returns when to look at it again.
+    fn write(&mut self, profile: &Profile, ends: bool, now: Instant) -> Option<Instant> {
         if !self.runs {
-            return;
+            return None;
         }
         let all = self.joined();
-        if all.tabs.is_empty() {
-            return;
+        let bytes = (!all.tabs.is_empty()).then(|| all.to_bytes());
+        if ends {
+            self.list.end(profile, bytes);
+            return None;
         }
-        let bytes = all.to_bytes();
-        if bytes != self.session && profile.write_own("session", &bytes).is_ok() {
-            self.session = bytes;
-        }
+        self.list.put(profile, bytes?, now)
     }
 
     fn keep(&mut self, closed: Closed) {
@@ -454,7 +453,10 @@ impl House {
             }
             kept.windows.iter_mut().filter(|w| w.id == window).for_each(|w| w.open = false);
         }
-        kept.write(self.shared.client.profile());
+        if kept.write(self.shared.client.profile(), !(goes_on && others), Instant::now()).is_some() {
+            // The others see to it.
+            (self.waker)();
+        }
         if goes_on {
             if !self.is_private() && !closed.tabs.is_empty() {
                 kept.keep(closed);
@@ -517,10 +519,11 @@ impl House {
         self.kept.borrow().runs
     }
 
-    pub(super) fn keep_session(&self, window: u64, saved: SavedWindow) {
+    /// Returns when to come again although nothing happens.
+    pub(super) fn keep_session(&self, window: u64, saved: SavedWindow, now: Instant) -> Option<Instant> {
         let kept = &mut *self.kept.borrow_mut();
         kept.put(window, saved);
-        kept.write(self.shared.client.profile());
+        kept.write(self.shared.client.profile(), false, now)
     }
 
     pub(super) fn keep_closed(&self, closed: Closed) {
@@ -538,7 +541,7 @@ impl House {
         let kept = &mut *self.kept.borrow_mut();
         kept.closed.clear();
         // It is written anew once the old one is deleted.
-        kept.session.clear();
+        kept.list.lose();
     }
 
     /// The same for the ordinary windows, whichever house this is; and what the last of them has
@@ -549,7 +552,7 @@ impl House {
         let kept = &mut *root.kept.borrow_mut();
         kept.windows.retain(|w| w.open);
         if kept.owns && kept.windows.is_empty() {
-            let _ = root.shared.client.profile().remove_own("session");
+            kept.list.remove(root.shared.client.profile());
         }
     }
 

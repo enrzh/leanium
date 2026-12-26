@@ -237,8 +237,8 @@ impl Browser {
             self.row.look_at = Some(at);
             return;
         }
-        (self.row.looked, self.row.look_at) = (Some(now), None);
-        self.house.keep_session(self.window, self.saved_window());
+        self.row.looked = Some(now);
+        self.row.look_at = self.house.keep_session(self.window, self.saved_window(), now);
     }
 
     pub(super) fn saved_window(&self) -> SavedWindow {

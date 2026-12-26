@@ -64,6 +64,7 @@ mod dialogs;
 mod files;
 mod drag;
 mod leave;
+mod list;
 mod lens;
 mod lost;
 mod menu;
