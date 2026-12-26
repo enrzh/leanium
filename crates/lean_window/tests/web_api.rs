@@ -91,3 +91,40 @@ fn there_is_no_touch_screen() {
         t.titled("true,false,true,false,false,0");
     }
 }
+
+#[test]
+fn servers_hear_the_languages_that_scripts_find() {
+    let page = "<!doctype html><link rel=stylesheet href=/a.css><script src=/a.js></script><script>
+        const worker = new Promise((r) => { new Worker('/w.js').onmessage = (e) => r(e.data); });
+        const frame = new Promise((r) => { onmessage = (e) => r(e.data); });
+        const other = document.createElement('iframe');
+        other.src = `http://localhost:${location.port}/frame`;
+        document.documentElement.append(other);
+        Promise.all([worker, frame, fetch('/data').then((r) => r.status)]).then((all) => { document.title = [navigator.languages, ...all].join(' '); });
+        </script>";
+    let script = "content-type: text/javascript\r\n";
+    let files = vec![
+        ("/", HTML, page.into()),
+        ("/a.css", "content-type: text/css\r\n", Vec::new()),
+        ("/a.js", script, Vec::new()),
+        ("/w.js", script, "postMessage(`${navigator.languages}`)".into()),
+        ("/frame", HTML, "<!doctype html><script>parent.postMessage(`${navigator.languages}`, '*')</script>".into()),
+        ("/data", "", Vec::new()),
+    ];
+    let (at, heads) = serve(files);
+    for page_processes in [false, true] {
+        for (languages, both, header) in [(vec!["de-DE", "en-GB", "fr"], "de-DE,en-GB", "de-DE,en-GB;q=0.9"), (vec![], "en-US,en", "en-US,en;q=0.9")] {
+            heads.lock().unwrap().clear();
+            let languages = languages.into_iter().map(str::to_owned).collect();
+            let mut t = Bench::new(page_processes, Options { languages, ..Options::default() });
+            t.open(&at);
+            t.titled(&format!("{both} {both} {both} 200"));
+            let heads = heads.lock().unwrap();
+            for path in ["/", "/a.css", "/a.js", "/w.js", "/frame", "/data"] {
+                let head = heads.iter().find(|h| h.starts_with(&format!("GET {path} "))).unwrap_or_else(|| panic!("no request for {path}"));
+                let said: Vec<&str> = head.lines().filter_map(|l| l.split_once(": ")).filter(|(k, _)| k.eq_ignore_ascii_case("accept-language")).map(|(_, v)| v).collect();
+                assert_eq!(said, [header], "{path}, {page_processes}");
+            }
+        }
+    }
+}

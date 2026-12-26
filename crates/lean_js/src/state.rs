@@ -253,7 +253,8 @@ pub(crate) struct State {
     /// `characterSet`: the name of the encoding the document came in.
     pub encoding: &'static str,
     pub user_agent: String,
-    pub language: String,
+    /// Those of the user, with commas.
+    pub languages: String,
     pub viewport: (u32, u32),
     pub device_pixel_ratio: f64,
     pub wrappers: WrapperTable,
@@ -467,7 +468,7 @@ impl State {
             ready_state: "loading",
             encoding: "UTF-8",
             user_agent: String::new(),
-            language: String::new(),
+            languages: String::new(),
             viewport: (0, 0),
             device_pixel_ratio: 1.0,
             wrappers: WrapperTable::default(),

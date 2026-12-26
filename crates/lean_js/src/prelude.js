@@ -59,8 +59,11 @@
   } = window;
   const document = window.document;
   // `let`: a runtime made from a snapshot sets them again in `configure`.
-  let [userAgent, language, startUrl, innerWidth, innerHeight, pixelRatio, workerPort, workerName, ownOrigin, takesSources, services] = native.environment();
+  let [userAgent, languages, startUrl, innerWidth, innerHeight, pixelRatio, workerPort, workerName, ownOrigin, takesSources, services] = native.environment();
   let inWorker = false;
+  // Always the same list; `configure` forgets it.
+  let languageList = null;
+  const languagesNow = () => languageList ??= Object.freeze(languages.split(','));
   // What V8 has put on the global object.
   const languageNames = ownKeys(window).filter((name) => typeof name === 'string'
     && !/^(HTML|SVG|Node|Document|Element$|EventTarget$|CharacterData$|Text$|Comment$|document$|\w+AnimationFrame$)/.test(name));
@@ -1245,8 +1248,8 @@
       get product() { return 'Gecko'; }
       get platform() { return ''; }
       get vendor() { return ''; }
-      get language() { return language; }
-      get languages() { return Object.freeze([language]); }
+      get language() { return languagesNow()[0]; }
+      get languages() { return languagesNow(); }
       get onLine() { return true; }
       get cookieEnabled() { return true; }
       get hardwareConcurrency() { return 1; }

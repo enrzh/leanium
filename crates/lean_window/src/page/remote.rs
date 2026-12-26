@@ -70,7 +70,6 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
-use std::path::Path;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::atomic::AtomicUsize;
 use lean_ipc::want::{Want, MAX_PIECE, WINDOW};
@@ -221,14 +220,13 @@ fn relay(mut from: impl Read, mut to: impl Write) {
 }
 
 /// Starts a program that shows pages, and greets it for as long as `wanted` says so.
-pub(super) fn start_program(program: Option<&Path>, instance: u32, wanted: impl Fn() -> bool) -> Result<Begun, String> {
-    let program = match program {
-        Some(program) => program.to_owned(),
+pub(super) fn start_program(program: &PageProgram, instance: u32, wanted: impl Fn() -> bool) -> Result<Begun, String> {
+    let path = match &program.path {
+        Some(path) => path.clone(),
         None => std::env::current_exe().map_err(told)?.with_file_name(PROGRAM),
     };
     let (said, errors) = std::io::pipe().map_err(told)?;
-    let none: &[&str] = &[];
-    let (helper, socket) = Helper::start(&program, none, Some(errors.as_fd())).map_err(told)?;
+    let (helper, socket) = Helper::start(&path, &program.languages, Some(errors.as_fd())).map_err(told)?;
     // Else the pipe would not end with the process.
     drop(errors);
     let thread = std::thread::Builder::new().name("page errors".into()).stack_size(64 << 10);
@@ -1064,10 +1062,10 @@ pub(super) fn show(
     let url = address.clone();
     let begun = match ahead {
         Some(ahead) => ahead.take()?,
-        None => start_program(shared.page_program.as_deref(), post.id as u32, || !mailbox.lock().quit)?,
+        None => start_program(&shared.page_program, post.id as u32, || !mailbox.lock().quit)?,
     };
     let process = Process::start(begun, mailbox, dialogs, Arc::new(Documents::new(judge)), Common::of_tab(storage))?;
-    let far = far::Far::new(shared.page_program.as_deref(), post.id as u32, dialogs, &process, shared.dark.load(Ordering::Acquire), shared.session.load.load_images);
+    let far = far::Far::new(&shared.page_program, post.id as u32, dialogs, &process, shared.dark.load(Ordering::Acquire), shared.session.load.load_images);
     let length = u32::try_from(whole.bytes.len()).map_err(told)?;
     process.send(0, Down::Open(Open {
         url: whole.url,

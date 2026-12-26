@@ -543,6 +543,14 @@ fn start_framed(
     }
 }
 
+/// With the languages that the requests of the page name; without any it has its own.
+pub(crate) fn speaking(config: JsConfig, languages: &[String]) -> JsConfig {
+    if languages.is_empty() {
+        return config;
+    }
+    JsConfig { languages: languages.to_vec(), ..config }
+}
+
 impl Driver {
     /// Starts the engine. It asks the host for the policies before anything of
     /// the page runs. A failure gives the document back.
@@ -563,6 +571,7 @@ impl Driver {
             device_pixel_ratio: f64::from(vp.device_pixel_ratio),
             ..JsConfig::default()
         };
+        let config = speaking(config, loading.languages());
         services.borrow_mut().bell.wake = loading.wake.clone();
         {
             let services = &mut *services.borrow_mut();

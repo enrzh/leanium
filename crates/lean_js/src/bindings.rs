@@ -3770,7 +3770,7 @@ fn environment(scope: Scope, _args: Args, mut rv: Ret) {
     let services = workers::service::kind(ffi::shared(scope));
     let values: [v8::Local<v8::Value>; 11] = [
         js_str(scope, &state.user_agent).into(),
-        js_str(scope, &state.language).into(),
+        js_str(scope, &state.languages).into(),
         js_str(scope, &state.url).into(),
         v8::Integer::new_from_unsigned(scope, state.viewport.0).into(),
         v8::Integer::new_from_unsigned(scope, state.viewport.1).into(),

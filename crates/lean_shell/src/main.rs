@@ -165,6 +165,8 @@ fn loader(args: &Args) -> Result<PageLoader, String> {
         // Else hardly a page of some sites is kept. The cookies are not.
         cache_set_cookie_responses: args.profile.is_some(),
         profile: Some(profile),
+        // Not those of whoever takes the picture: it is to look the same everywhere.
+        languages: vec!["en-US".into()],
         ..ClientConfig::default()
     };
     Ok(PageLoader::with_config(config).with_script_cookies(cookies))

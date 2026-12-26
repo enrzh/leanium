@@ -41,6 +41,8 @@ pub(super) struct Beginning {
     pub module: bool,
     pub source: WorkerSource,
     pub about: Vec<String>,
+    /// Those that requests name, see [`lean_net::Client::languages`].
+    pub languages: Vec<String>,
 }
 
 /// What the browser tells it.
@@ -127,6 +129,7 @@ impl Order {
                 to.bool(b.module);
                 write_source(to, &b.source);
                 to.list(&b.about, |to, t| to.text(t));
+                to.list(&b.languages, |to, t| to.text(t));
             }
             Order::Note(note) => {
                 to.u8(1);
@@ -179,6 +182,7 @@ impl Order {
                 module: from.bool()?,
                 source: read_source(from)?,
                 about: from.list(MAX_ABOUT, "texts", |from| text(from, MAX_URL))?,
+                languages: from.list(2, "languages", |from| text(from, 35))?,
             }),
             1 => match read_note(from, room)? {
                 Some(note) => Order::Note(note),
@@ -376,9 +380,9 @@ mod tests {
         let room = ParcelRoom::default();
         let back = |order: Order| Order::unpack(&order.pack(&room).unwrap().0, &room).unwrap().unwrap();
         let source = WorkerSource { url: "https://a.test/sw.js".into(), mime: "text/javascript".into(), source: "0".into(), allow_eval: true };
-        let begin = Beginning { jitless: true, module: false, source: source.clone(), about: vec!["1".into()] };
+        let begin = Beginning { jitless: true, module: false, source: source.clone(), about: vec!["1".into()], languages: vec!["de".into()] };
         let Order::Begin(b) = back(Order::Begin(begin)) else { panic!("something else") };
-        assert_eq!((b.jitless, b.module, b.source, b.about.len()), (true, false, source.clone(), 1));
+        assert_eq!((b.jitless, b.module, b.source, b.about.len(), b.languages), (true, false, source.clone(), 1, vec!["de".to_owned()]));
         let Order::Script(kind, _, Ok(found)) = back(Order::Script(WorkerScriptKind::Import, "u".into(), Ok(source.clone()))) else { panic!("something else") };
         assert_eq!((kind, found), (WorkerScriptKind::Import, source));
         let answer = FetchResponse { status: 200, url: "u".into(), headers: vec![("k".into(), "v".into())], body: vec![1] };

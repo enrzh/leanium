@@ -755,6 +755,7 @@ impl Client {
             partition: req.cache_partition.clone(),
             deflate: req.deflate,
             user_agent: self.config.user_agent.clone(),
+            languages: crate::languages::header(&self.config.languages),
         })
     }
 }
@@ -783,6 +784,8 @@ struct Plan {
     partition: Option<String>,
     deflate: bool,
     user_agent: String,
+    /// The value of `Accept-Language`.
+    languages: Option<String>,
 }
 
 struct WsEnv {
@@ -1028,13 +1031,17 @@ async fn serve(inner: &Arc<Inner>, plan: Plan, env: WsEnv) -> Result<Finish, Net
             req.push_str(&format!("Cookie: {c}\r\n"));
         }
     }
-    let mut has_ua = false;
+    let (mut has_ua, mut has_language) = (false, false);
     for (k, v) in &plan.headers {
         has_ua |= k.eq_ignore_ascii_case("user-agent");
+        has_language |= k.eq_ignore_ascii_case("accept-language");
         req.push_str(&format!("{k}: {v}\r\n"));
     }
     if !has_ua {
         req.push_str(&format!("User-Agent: {}\r\n", plan.user_agent.replace(['\r', '\n'], " ")));
+    }
+    if let Some(languages) = plan.languages.as_ref().filter(|_| !has_language) {
+        req.push_str(&format!("Accept-Language: {languages}\r\n"));
     }
     req.push_str("\r\n");
     match timeout_at(deadline, stream.write_all(req.as_bytes())).await {

@@ -169,7 +169,8 @@
   const configure = () => {
     hideSharedMemory();
     heard = create(null);
-    [userAgent, language, startUrl, innerWidth, innerHeight, pixelRatio, workerPort, workerName, ownOrigin, takesSources, services] = native.environment();
+    languageList = null;
+    [userAgent, languages, startUrl, innerWidth, innerHeight, pixelRatio, workerPort, workerName, ownOrigin, takesSources, services] = native.environment();
     href = startUrl;
     splitUrl();
     followClock();

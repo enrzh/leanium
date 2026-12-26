@@ -124,12 +124,22 @@ pub struct Shared {
     pub notifies: bool,
     /// Pages of `http` and `https` get a process of their own, see `remote`.
     pub page_processes: bool,
-    /// The program for them, if it is not next to this one.
-    pub page_program: Option<std::path::PathBuf>,
+    /// The program for them.
+    pub page_program: PageProgram,
     /// How many pages have not ended yet.
     pub pages: Arc<()>,
     /// Bookmarks and settings, for the pages that show them.
     pub(crate) store: Mutex<Store>,
+}
+
+/// The program for pages in processes of their own, and what all of them are told.
+#[derive(Clone, Debug, Default)]
+pub struct PageProgram {
+    /// Where it is, if not next to this one.
+    pub path: Option<std::path::PathBuf>,
+    /// The languages that requests name, for `navigator.languages`. The browser makes the
+    /// requests, so what a page process does with them changes no header.
+    pub languages: Vec<String>,
 }
 
 /// Called on another thread after it has posted events or tiles.

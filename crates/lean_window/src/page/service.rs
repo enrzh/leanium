@@ -6,7 +6,6 @@
 //! It may ask for no more than its databases and its channels, which go by the browser's
 //! record of the worker, like those of a page: no cookies, no storage areas, no requests.
 
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,18 +18,19 @@ use lean_shell::far::{Caster, Keeper};
 use lean_shell::{Reports, TabStorage, Workshop};
 
 use super::remote::start_program;
+use super::PageProgram;
 
 /// How often a wait looks whether the worker is to end.
 const LOOK: Duration = Duration::from_millis(50);
 
 /// From now on all service workers of the client's profile run in processes of their own,
 /// of this program or that next to this one.
-pub(crate) fn service_workers_apart(client: &Arc<Client>, program: Option<PathBuf>) {
-    lean_shell::service_workers_apart(client, Arc::new(move |workshop| run(program.as_deref(), workshop)));
+pub(crate) fn service_workers_apart(client: &Arc<Client>, program: PageProgram) {
+    lean_shell::service_workers_apart(client, Arc::new(move |workshop| run(&program, workshop)));
 }
 
 /// Until the worker is not wanted any more. The process is killed then.
-fn run(program: Option<&Path>, mut workshop: Workshop) -> Result<(), String> {
+fn run(program: &PageProgram, mut workshop: Workshop) -> Result<(), String> {
     let reports = workshop.reports().ok_or("nobody hears it")?;
     let (helper, port, from) = start_program(program, 0, || !workshop.is_over())?;
     let tells = port.clone();

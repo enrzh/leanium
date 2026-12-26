@@ -176,6 +176,9 @@ pub struct ClientConfig {
     pub user_agent: String,
     /// Default `Accept` header.
     pub accept: String,
+    /// The languages of the user, the first one first, like `de-DE`. Requests carry at most
+    /// two as `Accept-Language`, see [`Client::languages`]; none (default): no such header.
+    pub languages: Vec<String>,
     /// Allow `file:` URLs.
     pub allow_file: bool,
     /// Cache byte budget; `0` disables the cache. Default 16 MB.
@@ -263,6 +266,7 @@ impl Default for ClientConfig {
         ClientConfig {
             user_agent: format!("Mozilla/5.0 (compatible; Leanium/{}; +https://leanium.invalid)", env!("CARGO_PKG_VERSION")),
             accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8".to_string(),
+            languages: Vec::new(),
             allow_file: true,
             cache_budget_bytes: 16 * 1024 * 1024,
             default_timeout: Some(Duration::from_secs(30)),
@@ -807,7 +811,8 @@ pub struct Client {
 
 impl Client {
     /// Create a client.
-    pub fn new(config: ClientConfig) -> Client {
+    pub fn new(mut config: ClientConfig) -> Client {
+        config.languages = crate::languages::pick(&config.languages);
         let counters = Arc::new(Counters::default());
         let ucfg = ureq::Agent::config_builder()
             .http_status_as_error(false)
@@ -881,6 +886,12 @@ impl Client {
         }
         let reaper = Reaper::start(&net, config.idle_connection_timeout);
         Client { _reaper: Arc::new(reaper), agent, config, cache, profile, net, gate, spaces, swr_running: Arc::default(), preconnected: Arc::default(), ws_runtime: crate::ws::WsRuntimeCell::new() }
+    }
+
+    /// The languages that requests name, at most two of [`ClientConfig::languages`]. What a page
+    /// can ask for is to be the same.
+    pub fn languages(&self) -> &[String] {
+        &self.config.languages
     }
 
     /// The profile this client uses (a private in-memory one unless
@@ -1431,6 +1442,7 @@ impl Client {
         match name {
             "accept" => Some(self.config.accept.clone()),
             "accept-encoding" => Some(ACCEPT_ENCODING.to_string()),
+            "accept-language" => crate::languages::header(&self.config.languages),
             "user-agent" => Some(self.config.user_agent.clone()),
             "cookie" => self.cookies(req, url),
             "referer" => req.referrer.as_deref().and_then(|r| referrer_header(r, url)),
@@ -1768,6 +1780,9 @@ impl Client {
         }
         if !has("accept-encoding") {
             all.push(("Accept-Encoding".into(), ACCEPT_ENCODING.into()));
+        }
+        if !has("accept-language") {
+            all.extend(crate::languages::header(&self.config.languages).map(|v| ("Accept-Language".into(), v)));
         }
         match fetch.cache_mode {
             CacheMode::Reload | CacheMode::NoStore => {

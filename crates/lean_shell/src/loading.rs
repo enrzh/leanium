@@ -362,6 +362,11 @@ pub(crate) struct Start<'s> {
 }
 
 impl Loading {
+    /// Those that the requests of the page name.
+    pub fn languages(&self) -> &[String] {
+        self.client.languages()
+    }
+
     /// Begins to parse a document that arrives. For a page that is only
     /// captured, requests for images and fonts are kept in the [`Budget`];
     /// one that is `interactive` finds them in [`Loading::assets`].
