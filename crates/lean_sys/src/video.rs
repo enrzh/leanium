@@ -269,7 +269,8 @@ mod mac {
     impl Owned {
         /// `object` is null or a reference that the caller has to release.
         fn new(api: &'static Api, object: Ref) -> Option<Owned> {
-            (!object.is_null()).then_some(Owned { api, object })
+            // Not `then_some`: that would release nothing, which ends the process.
+            (!object.is_null()).then(|| Owned { api, object })
         }
     }
 
@@ -665,5 +666,26 @@ mod mac {
             unsafe { (api.unlock)(image, 1) };
             out
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    /// The hardware has a least size. What it refuses is told, and ends nothing.
+    #[test]
+    fn a_film_that_is_too_small_is_stuck() {
+        if !decodes(Codec::Vp9) {
+            return;
+        }
+        let mut film = Decoder::open(&Coding::Vp9, 64, 64).expect("opens");
+        assert!(!film.is_stuck());
+        assert!(film.decode(&[0x86]).is_none() && !film.is_stuck());
+        // The beginning of a key picture of 16 by 16.
+        assert!(film
+            .decode(&[0x82, 0x49, 0x83, 0x42, 0x00, 0x00, 0xf0, 0x00, 0xf0, 0x00])
+            .is_none());
+        assert!(film.is_stuck());
     }
 }
