@@ -199,13 +199,16 @@ impl PageSession<'_> {
             // Behind the letter in front of it, or in front of the one behind it.
             let (before, after) = (text.get(..offset)?, text.get(offset..)?);
             if let Some(c) = before.chars().next_back().filter(|c| *c != '\n') {
-                if let Some(r) = look(offset - c.len_utf8(), offset).last() {
-                    return Some(Rect::new(r.right(), r.y, 1.0, r.height));
+                let from = offset - c.len_utf8();
+                if let Some(r) = look(from, offset).last() {
+                    let x = if layout.goes_left(d, place(from)) { r.x } else { r.right() };
+                    return Some(Rect::new(x, r.y, 1.0, r.height));
                 }
             }
             if let Some(c) = after.chars().next().filter(|c| *c != '\n') {
                 if let Some(r) = look(offset, offset + c.len_utf8()).first() {
-                    return Some(Rect::new(r.x, r.y, 1.0, r.height));
+                    let x = if layout.goes_left(d, place(offset)) { r.right() } else { r.x };
+                    return Some(Rect::new(x, r.y, 1.0, r.height));
                 }
             }
             // On an empty line: so many below the last one that has something.

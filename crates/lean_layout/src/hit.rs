@@ -730,7 +730,10 @@ impl LayoutResult {
             for f in t.frags_of(l).iter().filter(|f| f.kind == FragKind::Text && f.id == block.first) {
                 let from = (f.a as usize).checked_sub(start)?;
                 let edges = match top + l.y + l.h < 0.0 || top + l.y > control.h {
-                    true => vec![(from, left + f.x), (from + f.b as usize, left + f.x + f.w)],
+                    true => {
+                        let (start, end) = if f.rtl { (f.w, 0.0) } else { (0.0, f.w) };
+                        vec![(from, left + f.x + start), (from + f.b as usize, left + f.x + end)]
+                    }
                     false => {
                         let edges = p.ordered_edges(f).into_iter();
                         edges.map(|(at, x)| (from + at, left + f.x + x)).collect()
@@ -739,7 +742,36 @@ impl LayoutResult {
                 out.push(FieldLine { baseline: top + f.y, height: l.h, edges });
             }
         }
+        // Pieces of a line that goes both ways are in the order in which they are seen.
+        out.sort_by_key(|l| l.edges.first().map_or(0, |e| e.0));
         Some((t.text.get(start..stop)?, out))
+    }
+
+    /// Whether the character at a place in a text is one of a piece that goes to the left.
+    pub fn goes_left(&self, doc: &Document, at: TextPosition) -> bool {
+        let t = &self.tree;
+        let mut left = false;
+        self.texts_until(|id| {
+            let b = *t.b(id);
+            if b.node != at.node.index() as u32 {
+                return false;
+            }
+            let found = (|| {
+                let (start, stop) = self.text_range(id)?;
+                let shown = t.text.get(start..stop)?;
+                let (from, piece) = self.piece(id, doc.text(at.node)?);
+                let all = pairs(shown, piece, &self.styles[b.style as usize]);
+                let i = all.partition_point(|p| from + p.1 <= at.offset).checked_sub(1)?;
+                let place = start + all.get(i)?.0;
+                let ifc = t.ifcs.get(t.boxes.get(t.frame_of(id) as usize)?.aux as usize)?;
+                let lines = t.lines.get(ifc.line_start as usize..ifc.line_end as usize)?;
+                let is_it = |f: &&crate::boxes::Frag| f.kind == FragKind::Text && f.id == id && (f.a as usize..(f.a + f.b) as usize).contains(&place);
+                lines.iter().flat_map(|l| t.frags_of(l)).find(is_it).map(|f| f.rtl)
+            })();
+            left = found == Some(true);
+            found.is_some()
+        });
+        left
     }
 
     /// The text of a text box in `Tree::text`.

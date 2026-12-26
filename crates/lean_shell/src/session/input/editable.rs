@@ -340,6 +340,16 @@ impl PageSession<'_> {
             let style = v.styles.as_ref()?.get(element)?;
             (content_box(around, style), (style.text.font_size * 1.25).clamp(1.0, 1000.0))
         };
+        // Where an empty line begins.
+        let side = {
+            let v = self.view.borrow();
+            let text = v.styles.as_ref().and_then(|s| s.get(element)).map(|s| (s.text.text_align, s.text.direction == Direction::Rtl));
+            match text {
+                Some((TextAlign::Center, _)) => inner.width / 2.0,
+                Some((TextAlign::Right, _) | (TextAlign::Start, true) | (TextAlign::End, false)) => inner.width - 1.0,
+                _ => 0.0,
+            }
+        };
         if let Some(b) = before {
             let last = self.engine.doc(|d| {
                 let place = text_beside(d, Boundary::new(d.parent(b)?, d.node_index(b) + 1), d.parent(b)?, true)?;
@@ -356,21 +366,12 @@ impl PageSession<'_> {
             if let Some(r) = last {
                 return Some(match breaks {
                     0 => r,
-                    n => Rect::new(inner.x, r.y + n.min(4096) as f32 * r.height, 1.0, r.height),
+                    n => Rect::new(inner.x + side, r.y + n.min(4096) as f32 * r.height, 1.0, r.height),
                 });
             }
         }
         // The first thing in it may be a picture.
-        let style_side = {
-            let v = self.view.borrow();
-            let align = v.styles.as_ref().and_then(|s| s.get(element)).map(|s| s.text.text_align);
-            match align {
-                Some(TextAlign::Center) => inner.width / 2.0,
-                Some(TextAlign::Right) => inner.width - 1.0,
-                _ => 0.0,
-            }
-        };
-        Some(Rect::new(inner.x + style_side, inner.y + breaks.min(4096) as f32 * height, 1.0, height))
+        Some(Rect::new(inner.x + side, inner.y + breaks.min(4096) as f32 * height, 1.0, height))
     }
 
     /// The caret of a host, and the lines below what is composed.
@@ -427,7 +428,8 @@ impl PageSession<'_> {
         // It is wrapped: the edge of the block shows where.
         let (dx, dy) = self.scroll_for(host);
         let (r, _) = self.rect_of(host)?;
-        let x = if back { r.x + 1.0 } else { r.right() - 2.0 } - dx;
+        let left = back != self.way_in_host(host, at).unwrap_or(false);
+        let x = if left { r.x + 1.0 } else { r.right() - 2.0 } - dx;
         let there = self.text_at((x, from.y + from.height / 2.0 - dy))?;
         let there = self.engine.doc(|d| boundary_of(d, there));
         self.host_of(there.node).filter(|h| h.node == host)?;
@@ -500,11 +502,28 @@ impl PageSession<'_> {
         let Some((anchor, focus)) = self.chosen_in(host) else { return true };
         let (design, keeps) = (self.is_design(), self.keeps_space(host));
         let goal = self.input.hosted.goal.take();
+        // The arrows go by sight where some of it goes to the left.
+        let left = *key == Key::Left;
+        let way = Some(()).filter(|()| matches!(key, Key::Left | Key::Right)).and_then(|()| self.way_in_host(host, focus));
+        let letter = |s: &Self, at: Boundary, back: bool| s.engine.doc(|d| lean_dom::step(d, at, EditStep::Char, back, design, keeps));
+        let back = match (way, step) {
+            (Some(_), Some(EditStep::Word)) => left != self.runs_left(host, focus, |at, back| letter(self, at, back)),
+            (Some(reads_left), _) => left != reads_left,
+            (None, _) => back,
+        };
         let to = match step {
             // Without Shift, the selection is left at the end that the key is for.
             Some(EditStep::Char) if anchor != focus && !mods.shift => {
                 let first = self.engine.doc(|d| d.compare_boundaries(anchor, focus)) != Some(std::cmp::Ordering::Greater);
-                Some(if first == back { anchor } else { focus })
+                let seen = way.and_then(|_| {
+                    let (a, b) = (self.caret_rect(host, anchor)?, self.caret_rect(host, focus)?);
+                    ((a.y - b.y).abs() < a.height / 2.0).then_some((a.x < b.x) == left)
+                });
+                Some(if seen.unwrap_or(first == back) { anchor } else { focus })
+            }
+            Some(EditStep::Char) if way.is_some() => {
+                let to = self.place_beside(host, focus, left, way == Some(true), |at, back| letter(self, at, back));
+                to.or_else(|| letter(self, focus, back))
             }
             Some(EditStep::Line) => self.line_end(host, focus, back).or_else(|| self.engine.doc(|d| lean_dom::step(d, focus, EditStep::Line, back, design, keeps))),
             Some(step) => self.engine.doc(|d| lean_dom::step(d, focus, step, back, design, keeps)),

@@ -11,7 +11,7 @@ use lean_js::{
 };
 use lean_layout::HitResult;
 use lean_paint::{Point, Rect};
-use lean_style::{Appearance, ComputedStyle, Cursor, Display, ElementState, LengthPercentage, StyleMap, TextAlign, TextTransform, Url};
+use lean_style::{Appearance, ComputedStyle, Cursor, Direction, Display, ElementState, LengthPercentage, StyleMap, TextAlign, TextTransform, Url};
 
 use super::clicked::Clicked;
 use super::edit::{from_utf16, to_utf16};
@@ -36,6 +36,8 @@ mod drag;
 pub(super) use drag::Drags;
 mod editable;
 mod pull;
+mod sight;
+use sight::lines;
 mod spelling;
 mod logins;
 pub use logins::{Login, LoginField};
@@ -120,23 +122,6 @@ pub(super) struct Edit {
     text: TextEdit,
     /// The value when it was last reported by a `change` event.
     reported: String,
-}
-
-/// The area of the characters `from..to`, one rectangle for each line.
-fn lines(stops: &[Stop], from: usize, to: usize, within: impl Fn(f32) -> f32) -> Vec<Rect> {
-    let mut out = Vec::new();
-    let mut start = stops[from];
-    let mut last = start;
-    for s in &stops[from + 1..=to.max(from)] {
-        if (s.top - start.top).abs() > 1.0 {
-            out.push(Rect::new(start.x, start.top, (within(last.x) - start.x).max(3.0), start.height));
-            start = *s;
-        }
-        last = *s;
-    }
-    let x = within(start.x);
-    out.push(Rect::new(x, start.top, (within(last.x) - x).max(0.0), start.height));
-    out
 }
 
 /// The state of pointer and keyboard.
@@ -331,6 +316,8 @@ pub(crate) fn content_box(r: Rect, st: &ComputedStyle) -> Rect {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Stop {
     x: f32,
+    /// Where the character ends: on the left, if the text goes there.
+    end: f32,
     top: f32,
     height: f32,
 }
@@ -1811,6 +1798,7 @@ impl PageSession<'_> {
                 self.change_text(kind, None, |t| t.delete(to));
                 return true;
             }
+            Key::Left | Key::Right if self.arrow_in_field(*key == Key::Left, mods) => return true,
             Key::Left => left,
             Key::Right => right,
             Key::Up if area && !line => Motion::Up,
@@ -2011,14 +1999,16 @@ impl PageSession<'_> {
         let st = v.styles.as_ref()?.get(e.node)?.clone();
         let content = content_box(rect, &st);
         let size = st.text.font_size;
-        let line = |x: f32, middle: f32| Stop { x, top: middle - 0.6 * size, height: 1.2 * size };
+        let line = |x: f32, middle: f32| Stop { x, end: x, top: middle - 0.6 * size, height: 1.2 * size };
         let area = e.kind == TextKind::Area;
         let moved = v.layout.as_ref().filter(|_| area).and_then(|l| l.field_scroll(e.node, &mut v.index.borrow_mut()));
         let moved = moved.map_or(Point::default(), |m| m.0);
         let middle = if area { content.y + 0.6 * size - moved.y } else { content.y + content.height / 2.0 };
         let align = match st.text.text_align {
             TextAlign::Center => 0.5,
-            TextAlign::Right | TextAlign::End => 1.0,
+            TextAlign::Right => 1.0,
+            TextAlign::Start if st.text.direction == Direction::Rtl => 1.0,
+            TextAlign::End if st.text.direction != Direction::Rtl => 1.0,
             _ => 0.0,
         };
         let start = content.x + align * content.width - moved.x;
@@ -2049,14 +2039,14 @@ impl PageSession<'_> {
                 let x_at = |i: usize| rect.x + r.edges[i.min(r.edges.len() - 1)].1;
                 let i = r.edges.partition_point(|e| e.0 < at);
                 let middle = rect.y + r.baseline - 0.35 * size;
-                stops.push(line(x_at(i), middle));
                 last = line(x_at(r.edges.partition_point(|e| e.0 < end)), middle);
+                stops.push(Stop { end: last.x, ..line(x_at(i), middle) });
             } else {
                 // White space at the end of a line that is wrapped, or the end of a line.
                 stops.push(last);
             }
             if c == '\n' {
-                last = Stop { x: start, top: last.top + pitch, ..last };
+                last = Stop { x: start, end: start, top: last.top + pitch, ..last };
             }
         }
         stops.push(last);

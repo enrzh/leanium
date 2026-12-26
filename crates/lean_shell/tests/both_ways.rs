@@ -1,0 +1,157 @@
+//! The caret in text that goes to the left, and in lines that go both ways.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use lean_net::Client;
+use lean_shell::session::{Arrived, Cancel, Command, Key, Mods, MouseKind, Navigation, PageSession, SessionOptions, Update};
+use lean_shell::Viewport;
+
+struct Page<'a> {
+    s: PageSession<'a>,
+    now: Instant,
+    updates: Vec<Update>,
+}
+
+const TOOLS: &str = "<script>
+    const f = document.querySelector('input,textarea'), e = document.querySelector('[contenteditable]');
+    const at = () => String(f ? (f.selectionDirection === 'backward' ? f.selectionStart : f.selectionEnd) : getSelection().focusOffset);
+    const put = (i) => { if (f) { f.focus(); f.setSelectionRange(i, i); } else { e.focus(); getSelection().collapse(e.firstChild, i); } };
+    </script>";
+
+fn with(html: &str, f: impl FnOnce(&mut Page)) {
+    let client = Arc::new(Client::new(Default::default()));
+    let html = format!("<!doctype html><style>body {{ margin: 0; font: 16px/20px sans-serif }} div {{ height: 40px }}</style>{html}{TOOLS}");
+    let coded: String = html.bytes().map(|b| format!("%{b:02x}")).collect();
+    let mut options = SessionOptions::default();
+    options.load.viewport = Viewport { width: 600.0, height: 400.0, device_pixel_ratio: 1.0 };
+    let to = Navigation::to(format!("data:text/html;charset=utf-8,{coded}"));
+    let mut arrived = Arrived::fetch(&client, &to, options).unwrap();
+    let s = PageSession::open(&mut arrived, None, None, true, &Cancel::default()).unwrap();
+    let mut page = Page { s, now: Instant::now(), updates: Vec::new() };
+    page.settle();
+    f(&mut page);
+}
+
+impl Page<'_> {
+    fn settle(&mut self) {
+        self.now = self.now.max(Instant::now());
+        for _ in 0..20 {
+            if self.s.wake_at(self.now).is_some_and(|t| t <= self.now) {
+                self.s.run(self.now);
+            }
+            self.s.animate();
+            self.s.refresh();
+        }
+        self.updates.extend(self.s.take_updates());
+    }
+
+    fn send(&mut self, c: Command) {
+        self.s.command(c, self.now);
+        self.settle();
+    }
+
+    fn mouse(&mut self, kind: MouseKind, x: f32, y: f32) {
+        self.send(Command::Mouse { kind, point: (x, y), mods: Mods::default() });
+    }
+
+    fn click(&mut self, x: f32, y: f32) {
+        self.now += Duration::from_secs(1);
+        self.mouse(MouseKind::Move, x, y);
+        self.mouse(MouseKind::Down(0), x, y);
+        self.mouse(MouseKind::Up(0), x, y);
+    }
+
+    fn key(&mut self, key: Key, shift: bool) {
+        let mods = Mods { shift, ..Mods::default() };
+        self.send(Command::Key { key: key.clone(), mods, down: true, paste: None });
+        self.send(Command::Key { key, mods, down: false, paste: None });
+    }
+
+    /// Where the caret is after each of so many presses.
+    fn walk(&mut self, key: Key, times: usize) -> Vec<String> {
+        (0..times).map(|_| {
+            self.key(key.clone(), false);
+            self.eval("at()")
+        }).collect()
+    }
+
+    fn caret(&mut self) -> f32 {
+        self.s.overlay().caret.expect("a caret").x
+    }
+
+    fn eval(&mut self, js: &str) -> String {
+        self.send(Command::Eval(js.into()));
+        let at = self.updates.iter().rposition(|u| matches!(u, Update::Evaluated(_))).unwrap();
+        match self.updates.remove(at) {
+            Update::Evaluated(Ok(v)) => v,
+            Update::Evaluated(Err(e)) => panic!("{js}: {e}"),
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// Three letters that go to the left.
+const LETTERS: &str = "\u{5d0}\u{5d1}\u{5d2}";
+const PLAIN: &str = "width:200px;height:30px;border:0;padding:0;margin:0;font:16px sans-serif";
+
+#[test]
+fn a_field_that_is_read_to_the_left() {
+    with(&format!("<input dir=rtl value={LETTERS} style='{PLAIN}'>"), |p| {
+        p.eval("put(0)");
+        let start = p.caret();
+        assert!(start > 190.0, "{start}");
+        assert_eq!(p.walk(Key::Left, 4), ["1", "2", "3", "3"]);
+        assert!(p.caret() < start - 10.0);
+        assert_eq!(p.walk(Key::Right, 4), ["2", "1", "0", "0"]);
+        assert_eq!((p.walk(Key::End, 1), p.walk(Key::Home, 1)), (vec!["3".to_owned()], vec!["0".to_owned()]));
+        // Beside the text, on the left and on the right.
+        p.click(5.0, 15.0);
+        assert_eq!(p.eval("at()"), "3");
+        p.click(198.0, 15.0);
+        assert_eq!(p.eval("at()"), "0");
+        // What is selected ends on the left; without Shift the caret stays at the side of the key.
+        p.key(Key::Left, true);
+        p.key(Key::Left, true);
+        assert_eq!(p.eval("f.selectionStart + ' ' + f.selectionEnd"), "0 2");
+        let marks = p.s.overlay().selection;
+        assert!(marks.len() == 1 && marks[0].width > 5.0 && marks[0].right() > 190.0, "{marks:?}");
+        p.key(Key::Right, false);
+        assert_eq!(p.eval("at()"), "0");
+    });
+}
+
+#[test]
+fn a_field_that_goes_both_ways() {
+    with(&format!("<input value='abc {LETTERS} de' style='{PLAIN}'>"), |p| {
+        p.eval("put(0)");
+        assert_eq!(p.walk(Key::Right, 10), ["1", "2", "3", "6", "5", "4", "8", "9", "10", "10"]);
+        p.eval("put(10)");
+        assert_eq!(p.walk(Key::Left, 3), ["9", "8", "7"]);
+        // From the middle of one piece to that of the other there are two marks.
+        p.eval("f.setSelectionRange(1, 5)");
+        assert_eq!(p.s.overlay().selection.len(), 2);
+        assert_eq!((p.walk(Key::Home, 1), p.walk(Key::End, 1)), (vec!["0".to_owned()], vec!["10".to_owned()]));
+    });
+}
+
+#[test]
+fn an_editor_that_is_read_to_the_left() {
+    with(&format!("<div contenteditable dir=rtl style='{PLAIN}'>{LETTERS}</div>"), |p| {
+        p.eval("put(0); 0");
+        let start = p.caret();
+        assert!(start > 190.0, "{start}");
+        assert_eq!(p.walk(Key::Left, 3), ["1", "2", "3"]);
+        assert!(p.caret() < start - 10.0);
+        assert_eq!(p.walk(Key::Right, 3), ["2", "1", "0"]);
+        assert_eq!((p.walk(Key::End, 1), p.walk(Key::Home, 1)), (vec!["3".to_owned()], vec!["0".to_owned()]));
+    });
+}
+
+#[test]
+fn an_editor_that_goes_both_ways() {
+    with(&format!("<div contenteditable style='{PLAIN}'>abc {LETTERS} de</div>"), |p| {
+        p.eval("put(0); 0");
+        assert_eq!(p.walk(Key::Right, 9), ["1", "2", "3", "4", "6", "5", "8", "9", "10"]);
+    });
+}
