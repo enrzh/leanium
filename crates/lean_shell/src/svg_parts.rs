@@ -474,11 +474,29 @@ mod tests {
                 query(Some(&fonts), doc, styles, find(id), question, |_| Some(drawing)).unwrap_or_default()
             };
             let at = |x: f32, y: f32| {
-                let all = hits(doc, styles, &fonts, find("s"), drawing, (x, y));
+                let all = hits(doc, styles, &fonts, find("s"), drawing, (x, y), true);
+                let top = hits(doc, styles, &fonts, find("s"), drawing, (x, y), false);
+                assert_eq!(top.last(), all.last());
                 all.into_iter().map(|n| doc.attr_by_name(n, "id").unwrap_or("").to_owned()).collect()
             };
             f(&ask, &at);
         });
+    }
+
+    /// The one on top is hit however many there are, and if it is too far down, the drawing is.
+    #[test]
+    fn what_is_on_top_of_many_is_hit() {
+        for (below, above, want) in [(MAX_PARTS + 10, 0, vec!["b"]), (0, MAX_PARTS + 10, vec![])] {
+            let many = |n: usize| "<rect id=a width=9 height=9 />".repeat(n);
+            // Those above the wanted one are somewhere else.
+            let html = format!("<svg id=s>{}<rect id=b width=9 height=9 /><g transform='translate(50 0)'>{}</g></svg>", many(below), many(above));
+            with(&html, |doc, styles, find| {
+                let place = ([0.0, 0.0, 1.0, 1.0], (200.0, 100.0));
+                let top = hits(doc, styles, &FontContext::new(), find("s"), place, (5.0, 5.0), false);
+                let top: Vec<_> = top.into_iter().filter_map(|n| doc.attr_by_name(n, "id")).collect();
+                assert_eq!(top, want);
+            });
+        }
     }
 
     #[test]

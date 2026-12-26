@@ -126,12 +126,12 @@ impl Places<'_> {
 
     /// The parts of a drawing at a point of the window, what is on top last.
     /// Nothing for other elements.
-    pub fn svg_hits(&self, node: NodeId, point: (f32, f32)) -> Vec<NodeId> {
+    pub fn svg_hits(&self, node: NodeId, point: (f32, f32), all: bool) -> Vec<NodeId> {
         if self.doc.tag(node) != Some(a::SVG) {
             return Vec::new();
         }
         let Some(place) = self.drawing(node) else { return Vec::new() };
-        svg_parts::hits(self.doc, self.styles, self.fonts, node, place, point)
+        svg_parts::hits(self.doc, self.styles, self.fonts, node, place, point, all)
     }
 
     /// See [`svg_parts::query`].
@@ -318,7 +318,7 @@ impl Places<'_> {
         let mut rest: Vec<NodeId> = self.doc.descendants(self.doc.root()).filter(|n| *n != top && self.doc.is_element(*n)).filter(is_there).collect();
         rest.push(top);
         // Inside of it, so on top of it.
-        rest.extend(self.svg_hits(top, (px, py)));
+        rest.extend(self.svg_hits(top, (px, py), true));
         rest.reverse();
         rest
     }

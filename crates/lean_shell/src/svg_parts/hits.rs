@@ -23,8 +23,8 @@ fn holds(r: &Rect, more: f32, p: Pair) -> bool {
     p.0 >= r.x - more && p.0 <= r.right() + more && p.1 >= r.y - more && p.1 <= r.bottom() + more
 }
 
-/// The elements at a point of the window, what is on top last. `place` is as
-/// for [`seen`](super::seen).
+/// The elements at a point of the window, what is on top last, or only that one. `place` is as
+/// for [`seen`](super::seen). In a drawing with too many parts those below are missing.
 pub(crate) fn hits(
     doc: &Document,
     styles: &StyleMap,
@@ -32,22 +32,29 @@ pub(crate) fn hits(
     svg: NodeId,
     ([x, y, sx, sy], size): ([f32; 4], (f32, f32)),
     point: Pair,
+    all: bool,
 ) -> Vec<NodeId> {
     let mut p = parts(doc, styles, svg, size);
     p.fonts = Some(fonts);
     let m = Affine::new(sx, 0.0, 0.0, sy, x, y).concat(&view(doc, svg, size));
     let mut found = Vec::new();
-    for n in doc.children(svg) {
-        p.probe(n, &m, point, 1, &mut found);
+    for n in downwards(doc, svg) {
+        p.probe(n, &m, point, 1, all, &mut found);
     }
+    found.reverse();
     found
+}
+
+/// The children of a node, what is on top first.
+fn downwards(doc: &Document, node: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+    std::iter::successors(doc.last_child(node), |&n| doc.prev_sibling(n))
 }
 
 impl Parts<'_> {
     /// Adds what is at a point of the window in an element, whose parent has
-    /// these units.
-    fn probe(&mut self, node: NodeId, outer: &Affine, at: Pair, depth: usize, found: &mut Vec<NodeId>) {
-        if self.left == 0 || depth > MAX_DEPTH {
+    /// these units, what is on top first. Unless `all` is wanted one is enough.
+    fn probe(&mut self, node: NodeId, outer: &Affine, at: Pair, depth: usize, all: bool, found: &mut Vec<NodeId>) {
+        if self.left == 0 || !all && !found.is_empty() || depth > MAX_DEPTH {
             return;
         }
         self.left -= 1;
@@ -69,8 +76,8 @@ impl Parts<'_> {
                         return;
                     }
                 }
-                for n in doc.children(node) {
-                    self.probe(n, &m, at, depth + 1, found);
+                for n in downwards(doc, node) {
+                    self.probe(n, &m, at, depth + 1, all, found);
                 }
             }
             "use" => {
@@ -80,11 +87,11 @@ impl Parts<'_> {
                 self.refs.push(r.target);
                 if let Some(size) = r.around {
                     self.around = size;
-                    for n in doc.children(r.target) {
-                        self.probe(n, &m, at, depth + 1, &mut inside);
+                    for n in downwards(doc, r.target) {
+                        self.probe(n, &m, at, depth + 1, false, &mut inside);
                     }
                 } else {
-                    self.probe(r.target, &m, at, depth + 1, &mut inside);
+                    self.probe(r.target, &m, at, depth + 1, false, &mut inside);
                 }
                 self.refs.pop();
                 self.around = around;

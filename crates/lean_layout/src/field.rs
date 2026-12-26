@@ -9,7 +9,9 @@ use lean_dom::NodeId;
 use lean_style::{Overflow, WhiteSpace};
 
 use crate::boxes::*;
+use crate::build::turned_content;
 use crate::places::BoxIndex;
+use crate::turn::Turn;
 use crate::{LayoutResult, Point, Rect, ScrollBox, Size};
 
 /// Less is not worth a scroll.
@@ -35,7 +37,10 @@ impl LayoutResult {
             ControlKind::TextArea => true,
             _ => return None,
         };
-        if t.turns || b.extra & DEAD != 0 {
+        // Other boxes with vertical lines do not matter, so `Tree::turns` says too much.
+        let turned = |id: u32| t.boxes.get(id as usize).is_some_and(|b| turned_content(b, &self.styles));
+        let around = Turn::around(self.styles.get(b.style as usize)?);
+        if around != Turn::None || turned(id) || turned(b.first) || b.extra & DEAD != 0 {
             return None;
         }
         let block = t.boxes.get(b.first as usize).filter(|k| k.has(INLINE_KIDS))?;

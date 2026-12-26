@@ -243,7 +243,8 @@
     const clean = inputValues().sanitize(element, type, current, ownAttr(element, 'value') ?? '');
     if (clean !== current) native.setCurrentValue(element, clean);
   };
-  const selectable = (e) => e.localName === 'textarea' || /^(?:text|search|url|tel|password)$/.test(e.type);
+  const lineTypes = { __proto__: null, text: true, search: true, url: true, tel: true, password: true };
+  const selectable = (e) => e.localName === 'textarea' || lineTypes[e.type] === true;
   const selectionOf = (e) => {
     const found = selections.get(e);
     if (found === undefined) return [0, 0, 'none'];
@@ -321,7 +322,7 @@
         to = end >>> 0;
       }
       mode = `${mode}`;
-      if (!/^(?:select|start|end|preserve)$/.test(mode)) throw new TypeError('there is no such selection mode');
+      if (mode !== 'select' && mode !== 'start' && mode !== 'end' && mode !== 'preserve') throw new TypeError('there is no such selection mode');
       if (from > to) throw new DOMException('the start is after the end', 'IndexSizeError');
       const old = readControl(this, 'value');
       from = Math.min(from, old.length);

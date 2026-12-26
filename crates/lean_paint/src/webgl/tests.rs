@@ -88,7 +88,8 @@ fn a_triangle_is_where_gl_has_it() {
     let shown = c.show().unwrap();
     assert_eq!((shown.width, shown.height), (8, 8));
     assert_eq!(shown.pixels[(6 * 8 + 1) * 4..][..4], [255, 0, 0, 255]);
-    assert_eq!(shown.pixels[(8 + 1) * 4..][..4], [255, 0, 0, 255], "the left edge");
+    // The one beside it is on the long side itself, which belongs to nobody here.
+    assert_eq!(shown.pixels[8 * 4..][..4], [255, 0, 0, 255], "the left edge");
     assert_eq!(shown.pixels[(8 + 6) * 4..][..4], [0; 4]);
     assert!(c.show().is_none());
     // It goes against the clock, so it is a front.

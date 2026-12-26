@@ -22,10 +22,11 @@
 
     const { charCodeAt } = String.prototype;
     const lower = (text) => apply(toLowerCase, text, []);
+    const isControl = (e, name) => e instanceof HTMLElement && e.localName === name;
     // The control with the focus, if it has text that can be selected.
     const field = () => {
       const e = native.focused(0);
-      return e !== null && (isA('HTMLTextAreaElement', e) || isA('HTMLInputElement', e)) && e.selectionStart !== null ? e : null;
+      return e !== null && (isControl(e, 'textarea') || isControl(e, 'input')) && e.selectionStart !== null ? e : null;
     };
     const told = (target, inputType, data) => dispatch(target, new (the('InputEvent'))('input', {
       bubbles: true, composed: true, inputType, data,
@@ -54,7 +55,7 @@
     const forFields = { __proto__: null, inserttext: true, selectall: true, delete: true, forwarddelete: true };
 
     // What is in there is never copied.
-    const isSecret = (e) => isA('HTMLInputElement', e) && lower(ownAttr(e, 'type') ?? '') === 'password';
+    const isSecret = (e) => isControl(e, 'input') && lower(ownAttr(e, 'type') ?? '') === 'password';
     const chosenText = () => {
       const e = field();
       if (e !== null) return apply(cut, e.value, [e.selectionStart, e.selectionEnd]);

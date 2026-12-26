@@ -231,9 +231,15 @@
       else Reflect.defineProperty(promise, 'constructor', setPrototypeOf(own, null));
     }
   };
+  // A promise that settles another one is asked by V8 later, when it calls its `then`.
+  // Then this stands for it.
+  const instead = (value) => (typeof value === 'object' && value !== null && !isPromiseUntouched() && getPrototypeOf(value) === promisePrototype
+    ? { __proto__: null, then: (done, failed) => { whenSettled(value, done, failed); } }
+    : value);
+  const passing = (f) => (typeof f === 'function' ? (value) => instead(f(value)) : f);
   const whenSettled = (promise, done, failed) => {
-    const run = () => apply(promiseThen, promise, [done, failed]);
     const isPlain = getPrototypeOf(promise) === promisePrototype && !Object.hasOwn(promise, 'constructor') && isPromiseUntouched();
+    const run = () => apply(promiseThen, promise, isPlain ? [done, failed] : [passing(done), passing(failed)]);
     // Without a constructor it is that of V8.
     return isPlain ? run() : withConstructor(promise, undefined, run);
   };

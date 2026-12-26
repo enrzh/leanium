@@ -58,7 +58,7 @@ impl PageSession<'_> {
             if doc.tag(hit.node) != Some(a::SVG) {
                 return;
             }
-            if let Some(node) = v.look(doc, |p| p.svg_hits(hit.node, point).pop()).flatten() {
+            if let Some(node) = v.look(doc, |p| p.svg_hits(hit.node, point, false).pop()).flatten() {
                 let is_link = |n: &NodeId| doc.tag(*n) == Some(a::A) && doc.attr(*n, a::HREF).is_some();
                 hit.node = node;
                 hit.link_href_node = std::iter::once(node).chain(doc.ancestors(node)).find(is_link).or(hit.link_href_node);

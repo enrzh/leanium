@@ -3163,6 +3163,10 @@ impl Browser {
             let row = self.popup_row();
             return self.choose(row);
         }
+        // Nobody presses what is not seen.
+        if self.is_covered() {
+            return;
+        }
         if button == 0 && self.press_bar(now) {
             return;
         }
@@ -3666,6 +3670,14 @@ impl Browser {
             }
             return;
         }
+        let (mut text, mut caret, mut done, mut acts) = (text, caret, done, acts);
+        if self.is_covered() {
+            // This is not for a page that is not seen; what was begun there is given up.
+            if self.composing.is_none() {
+                return;
+            }
+            (text, caret, done, acts) = ("", None, true, false);
+        }
         self.composing = (!done).then_some(None);
         if let Some(s) = self.shown_mut() {
             if acts {
@@ -3789,9 +3801,10 @@ impl Browser {
             }
             return;
         }
-        if key.is_modifier() && !s.live.listens.keys {
+        if key.is_modifier() && !s.live.listens.keys || self.is_covered() {
             return;
         }
+        let Some(s) = self.shown_mut() else { return };
         // Scrolling does not wait for a page that has no use for keys.
         // Whether it has a use for those of `accesskey` only it knows.
         let named = mods.ctrl && mods.alt && matches!(key, Key::Text(_));

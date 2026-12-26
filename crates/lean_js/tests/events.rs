@@ -725,7 +725,8 @@ fn commands() {
 fn selection_change_queues_one_bubbling_select() {
     let mut page = Page::new("<input id=x value=abcd>");
     page.run("document.addEventListener('select', e => log.push([e.target.id, e.isTrusted, e.cancelable].join())); x.select(); x.select()");
-    assert_eq!(page.log(), "");
+    // `Page::log` would let the event come.
+    assert_eq!(page.run("log.length + ''"), "0");
     page.turn();
     assert_eq!(page.log(), "x,true,false");
 }

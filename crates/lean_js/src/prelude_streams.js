@@ -29,7 +29,7 @@
     };
     const fulfil = (d, value) => {
       d.open = false;
-      d.resolve(value);
+      d.resolve(instead(value));
     };
     const refuse = (d, error) => {
       d.open = false;
@@ -57,7 +57,7 @@
       try {
         // A promise that the page gives is not taken itself, but waited for.
         const value = apply(f, object, args);
-        return new NativePromise((resolve) => resolve(value));
+        return new NativePromise((resolve) => resolve(instead(value)));
       } catch (e) {
         return rejected(e);
       }

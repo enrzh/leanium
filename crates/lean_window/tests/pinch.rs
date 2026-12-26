@@ -9,7 +9,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lean_window::input::Mods;
+use lean_window::input::{Key, Mods};
 use lean_window::scroll::Phase;
 use lean_window::ui::HEIGHT;
 use lean_window::{Browser, Options};
@@ -36,6 +36,11 @@ fn page(path: &str) -> &'static str {
              addEventListener('wheel', (e) => { if (e.ctrlKey) { e.preventDefault(); document.title = 'map ' + ++n + (e.deltaY < 0); } }, { passive: false });</script>"
         }
         "/still" => "<div style='touch-action:none'><p style='height:300px'>still</p></div>",
+        "/hears" => {
+            "<p tabindex=0>hears</p><script>for (const k of ['pointerdown', 'mousedown', 'mouseup', 'click', 'keydown', 'keyup', 'input'])
+             addEventListener(k, () => document.title = 'heard ' + k, true);</script>"
+        }
+        "/slow" => "<div id=d></div>",
         "/next" => "<p>next</p>",
         _ => "",
     }
@@ -45,6 +50,7 @@ fn serve() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let at = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
+        let mut slow = 0;
         for mut stream in listener.incoming().flatten() {
             let (mut got, mut chunk) = (Vec::new(), [0u8; 2048]);
             while !got.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -54,6 +60,11 @@ fn serve() -> String {
                 }
             }
             let path = String::from_utf8_lossy(&got).split(' ').nth(1).unwrap_or("").to_owned();
+            if path == "/slow" {
+                // The second time it takes a while.
+                std::thread::sleep(Duration::from_millis(1500 * slow));
+                slow = 1;
+            }
             let body = format!("{STYLE}{}", page(&path));
             let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
         }
@@ -240,6 +251,45 @@ fn a_page_follows_beyond_its_end_and_comes_back() {
         t.slide(0.0, 0.0, Phase::Ended);
         t.settle();
         assert_eq!(t.pixels[top] & 0x00ff_ffff, 0x00ff_0000);
+    });
+}
+
+/// The picture of a page that still loads is in front of the old one, which hears nothing then.
+#[test]
+fn a_page_that_is_not_seen_is_not_pressed() {
+    both("covered", |t, at| {
+        t.open(&format!("{at}/slow"));
+        t.until("the box", |t| t.red() == 5000);
+        t.settle();
+        t.open(&format!("{at}/hears"));
+        t.settle();
+        let press = |t: &mut Bench| {
+            t.click(50.0, 25.0, Mods::default());
+            t.b.key(&Key::Enter, Mods::default(), Instant::now());
+            t.b.key_up(&Key::Enter, Mods::default());
+            t.b.key(&Key::Text("a".into()), Mods::default(), Instant::now());
+            t.b.composed("b", Instant::now());
+        };
+        t.b.pointer_moved(300.0, HEIGHT + 100.0);
+        t.slide(0.0, 0.0, Phase::Began);
+        for _ in 0..12 {
+            t.slide(-30.0, 2.0, Phase::Moved);
+        }
+        press(t);
+        t.slide(0.0, 0.0, Phase::Ended);
+        let begun = Instant::now();
+        while begun.elapsed() < Duration::from_millis(800) {
+            press(t);
+            t.step();
+            assert!(t.b.url().ends_with("/hears") && t.b.title() == "-", "{} {}", t.b.url(), t.b.title());
+        }
+        assert_eq!(t.red(), 5000);
+        t.until("the page before", |t| t.b.url().ends_with("/slow") && t.b.complete() && !t.b.loading());
+        // And one that is seen does.
+        t.open(&format!("{at}/hears"));
+        t.settle();
+        press(t);
+        t.until("the keys", |t| t.b.title().starts_with("heard "));
     });
 }
 
