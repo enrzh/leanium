@@ -39,17 +39,17 @@ impl Browser {
 
     /// When it lapses.
     pub(super) fn updates_at(&self) -> Option<Instant> {
-        self.update_question.until.filter(|_| self.update_question.since.is_some())
+        self.update_question.until
     }
 
     /// Notes since when the question is in sight, and lets it lapse.
     pub(super) fn tend_updates_question(&mut self, seen: Option<Which>, now: Instant) {
         let is_seen = seen == Some(Which::Updates);
         if self.update_question.since.is_some() != is_seen {
-            self.update_question.since = is_seen.then_some(now);
+            self.update_question.show(is_seen, PATIENCE, now);
             self.toolbar_dirty = true;
         }
-        if is_seen && now >= *self.update_question.until.get_or_insert(now + PATIENCE) {
+        if is_seen && self.update_question.until.is_some_and(|until| now >= until) {
             self.answer_updates(false);
         }
     }

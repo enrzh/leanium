@@ -469,8 +469,22 @@ pub(crate) fn has_come_again(profile: &Profile) -> bool {
 pub(crate) struct Question {
     /// Since when it is.
     pub since: Option<Instant>,
-    /// When it lapses, which is a no.
+    /// When it lapses, which is a no. Only while it is in sight.
     pub until: Option<Instant>,
+    /// The time that it had left when it went out of sight.
+    pub left: Option<Duration>,
+}
+
+impl Question {
+    /// It is in sight now, or not. The time that the user does not see it is none to answer in.
+    pub fn show(&mut self, seen: bool, whole: Duration, now: Instant) {
+        self.since = seen.then_some(now);
+        if seen {
+            self.until = Some(now + self.left.take().unwrap_or(whole));
+        } else {
+            self.left = self.until.take().map(|until| until.saturating_duration_since(now));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -570,6 +584,17 @@ mod tests {
         let done = ask_over("http", Duration::from_millis(350), &Client::new(lean_net::ClientConfig::default()), &CancelHandle::new(), &url, 0, &mut kept);
         assert_eq!(done, Err("The server is too slow".into()));
         assert!(!kept.2.is_empty(), "what has come is kept");
+    }
+
+    #[test]
+    fn a_question_that_is_out_of_sight_does_not_lapse() {
+        let (mut q, whole, start) = (Question::default(), Duration::from_secs(120), Instant::now());
+        let at = |s: u64| start + Duration::from_secs(s);
+        q.show(true, whole, at(0));
+        q.show(false, whole, at(100));
+        assert_eq!((q.since, q.until), (None, None));
+        q.show(true, whole, at(5000));
+        assert_eq!((q.since, q.until), (Some(at(5000)), Some(at(5020))));
     }
 
     #[test]
