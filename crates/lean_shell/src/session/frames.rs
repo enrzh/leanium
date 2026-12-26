@@ -389,7 +389,7 @@ impl PageSession<'_> {
         }
     }
 
-    /// Tab has led into the frame that has the focus now.
+    /// Tab has moved the focus, and leads on into the frame if that has it now.
     pub(super) fn tab_into_frame(&mut self, back: bool) {
         // Else the number is not used up: the document keeps it.
         if let Some(node) = self.input.focus.filter(|&f| self.frame(f).is_some()) {

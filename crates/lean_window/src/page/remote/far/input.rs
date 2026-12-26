@@ -108,7 +108,7 @@ impl Far {
     }
 
     /// The input of this number has arrived in a frame, or in the page.
-    fn settle(&mut self, to: Option<u32>) {
+    fn settle_keys(&mut self, to: Option<u32>) {
         let last = self.last_sent();
         self.keyboard.settle(to, last);
     }
@@ -149,7 +149,7 @@ impl Far {
             self.keyboard.enter(Some(number));
             self.keyboard.goes(Some(number));
         } else {
-            self.settle(Some(number));
+            self.settle_keys(Some(number));
         }
     }
 
@@ -208,7 +208,7 @@ impl Far {
         }
         let inner = |f: &u32| who.is_none_or(|w| *f != w && self.is_within(*f, w));
         let had = self.keyboard.focus().filter(|_| stays).filter(inner);
-        self.settle(had.or(who));
+        self.settle_keys(had.or(who));
     }
 
     /// Takes what is for a frame and not for the page: the keyboard, if a frame has
@@ -316,7 +316,7 @@ impl Far {
             // be in the frame.
             Command::Key { .. } => {
                 if self.keyboard.is_at(turn, parent) {
-                    self.settle(Some(number));
+                    self.settle_keys(Some(number));
                 }
                 return;
             }
@@ -421,7 +421,7 @@ impl Far {
             if given.over.iter().any(|o| inner(o.0)) || self.keyboard.focus().is_some_and(inner) {
                 self.keyboard.goes(Some(number));
             } else {
-                self.settle(Some(number));
+                self.settle_keys(Some(number));
             }
         }
         if let Command::Mouse { point, .. } | Command::Wheel { point, .. } = &mut command {
