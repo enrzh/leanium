@@ -1793,6 +1793,9 @@ impl JsHost for ShellHost {
     fn databases(&mut self) -> Option<Arc<Databases>> {
         let services = self.services.borrow();
         let security = &services.page.security;
+        if crate::far::line().is_some() {
+            return Some(crate::far::databases::elsewhere(document_of(security)));
+        }
         let profile = services.profile.as_ref().filter(|_| !security.origin().is_opaque())?;
         Some(crate::databases::of(profile, &security.origin().to_string(), &security.cache_site()))
     }

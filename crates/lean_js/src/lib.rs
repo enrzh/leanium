@@ -83,6 +83,7 @@ mod collections;
 mod crypto;
 mod css_selectors;
 mod databases;
+mod desk;
 mod error;
 mod event_loop;
 mod events;
@@ -139,7 +140,11 @@ pub use canvas::{
 pub use canvas_path::{CanvasPath, PathVerb};
 pub use timing::{PerformanceRecord, RequestTiming};
 pub use codecache::{CodeCache, CodeCacheKey, CodeCacheStats};
-pub use databases::{DatabaseBackend, DatabaseStore, Databases, StoreChange, StoreError};
+pub use databases::{DatabaseBackend, DatabaseStore, Databases, Entry as DatabaseEntry, StoreChange, StoreError};
+pub use desk::{
+    DatabaseAnswer, DatabaseAsk, DatabaseDesk, DatabaseEnd, DatabaseEvent, DatabaseFail, DatabaseLine,
+    DatabaseSaid,
+};
 pub use error::{JsError, JsErrorKind};
 pub use event_loop::{Activity, IdleState, Pending};
 pub use events::{

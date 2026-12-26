@@ -9,6 +9,7 @@
 //!
 //! Documents and their files are asked for elsewhere, in `security::fetch`.
 
+pub(crate) mod databases;
 pub(crate) mod keep;
 mod keeper;
 mod share;

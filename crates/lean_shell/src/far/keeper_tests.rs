@@ -4,6 +4,7 @@ use lean_ipc::frame_want::{EMBEDDER, FIRST};
 use lean_net::{Client, ClientConfig};
 
 use super::*;
+use lean_js::{DatabaseAnswer, DatabaseAsk, DatabaseEvent, DatabaseFail, DatabaseSaid};
 use crate::security::{Embedding, PageSecurity};
 
 type Said = mpsc::Receiver<(u64, Down)>;
@@ -239,4 +240,170 @@ fn storage_takes_only_strings_in_json() {
     let (mut page, _said) = keeper(judge(&client, "https://a.test/", &[]), &TabStorage::default());
     let change = Change { ear: 1, url: "\"\"".into(), key: Some("1],[2".into()), ..Change::default() };
     assert!(page.take(0, Keep::Change { bytes: change.pack(), last: true }).is_err());
+}
+
+fn desk(keeper: &mut Keeper, desk: u64, document: u32) {
+    keeper.take(0, Keep::Desk { desk, document }).unwrap();
+}
+
+fn query(keeper: &mut Keeper, said: &Said, desk: u64, ask: DatabaseAsk) -> DatabaseAnswer {
+    send(keeper, 6, desk, &databases::pack(&ask).unwrap()).unwrap();
+    databases::unpack_answer(&answered(said, 6).expect("an answer")).unwrap()
+}
+
+fn send(keeper: &mut Keeper, about: u64, desk: u64, question: &[u8]) -> Result<(), String> {
+    let count = question.chunks(MAX_PIECE).count();
+    let mut pieces = question.chunks(MAX_PIECE).enumerate();
+    pieces.try_for_each(|(i, piece)| keeper.query(about, Query { desk, bytes: piece.to_vec(), last: i + 1 == count }))
+}
+
+/// Opens a database and returns the connection and, if it is new, the transaction.
+fn connect(keeper: &mut Keeper, said: &Said, desk: u64, version: Option<u64>) -> (u32, Option<u32>) {
+    query(keeper, said, desk, DatabaseAsk::Open { name: "d".into(), version }).unwrap();
+    let mut found = None;
+    for _ in 0..100 {
+        let Ok(DatabaseSaid::Events(events)) = query(keeper, said, desk, DatabaseAsk::Poll) else { panic!("no events") };
+        for event in events {
+            if let DatabaseEvent::Opened { connection, upgrade, .. } = event {
+                found = Some((connection, upgrade.map(|(_, id)| id)));
+            }
+        }
+        match found {
+            // Until the transaction may start.
+            Some((_, Some(id))) if query(keeper, said, desk, DatabaseAsk::Generator { transaction: id, store: 1, next: None }).is_err() => {}
+            Some(found) => return found,
+            None => {}
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("not opened");
+}
+
+fn names(keeper: &mut Keeper, said: &Said, desk: u64) -> usize {
+    match query(keeper, said, desk, DatabaseAsk::Names) {
+        Ok(DatabaseSaid::Names(all)) => all.len(),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn row(transaction: u32, value: Vec<u8>) -> DatabaseAsk {
+    DatabaseAsk::Put { transaction, store: 1, key: b"any\xFFbytes".to_vec(), value, entries: Vec::new(), add: false }
+}
+
+fn all(transaction: u32) -> DatabaseAsk {
+    DatabaseAsk::Scan { transaction, store: 1, index: 0, start: Vec::new(), end: vec![0xFF; 8], flags: 4, limit: 10 }
+}
+
+/// A database is that of the origin and site of the document, whatever else is said, and
+/// stays when the process goes.
+#[test]
+fn databases_are_those_of_the_document() {
+    let client = client();
+    let tab = TabStorage::default();
+    let (mut one, said) = keeper(judge(&client, "https://a.test/", &[]), &tab);
+    desk(&mut one, 1, FIRST);
+    let (_, upgrade) = connect(&mut one, &said, 1, Some(1));
+    let upgrade = upgrade.expect("it is new");
+    let large = vec![7; 5 * MAX_PIECE];
+    assert_eq!(query(&mut one, &said, 1, row(upgrade, large.clone())), Ok(DatabaseSaid::Nothing));
+    // Another document of the process knows nothing of that transaction.
+    desk(&mut one, 2, FIRST);
+    assert_eq!(query(&mut one, &said, 2, all(upgrade)), Err(DatabaseFail::Gone));
+    assert_eq!(query(&mut one, &said, 2, DatabaseAsk::Begin { connection: 1, stores: vec![1], writes: true }), Err(DatabaseFail::Closed));
+    // The last word of the process counts although it is gone then.
+    send(&mut one, 8, 1, &databases::pack(&DatabaseAsk::Commit { transaction: upgrade, durable: true }).unwrap()).unwrap();
+    drop(one);
+
+    let (mut two, said) = keeper(judge(&client, "https://a.test/other", &[]), &tab);
+    desk(&mut two, 1, FIRST);
+    let (connection, None) = connect(&mut two, &said, 1, None) else { panic!("it was lost") };
+    let Ok(DatabaseSaid::Number(id)) = query(&mut two, &said, 1, DatabaseAsk::Begin { connection, stores: vec![1], writes: false }) else { panic!("no transaction") };
+    query(&mut two, &said, 1, DatabaseAsk::Poll).unwrap();
+    assert_eq!(query(&mut two, &said, 1, all(id)), Ok(DatabaseSaid::Rows(vec![(b"any\xFFbytes".to_vec(), Some(large))])));
+    assert_eq!(query(&mut two, &said, 1, row(id, vec![1])), Err(DatabaseFail::Gone), "it only reads");
+
+    let page = judge(&client, "https://page.test/", &[]);
+    let security = Embedding::new(&page.security, None).document(&Url::parse("https://a.test/").unwrap(), &[], None);
+    let boxed = judge(&client, "https://a.test/", &[("content-security-policy", "sandbox allow-scripts")]);
+    for (other, known) in [(Judge { security, client: client.clone() }, true), (page, true), (boxed, false)] {
+        let (mut other, said) = keeper(other, &tab);
+        desk(&mut other, 1, FIRST);
+        if known {
+            assert_eq!(names(&mut other, &said, 1), 0);
+        } else {
+            assert!(query(&mut other, &said, 1, DatabaseAsk::Names).is_err());
+        }
+        for document in [FIRST + 1, EMBEDDER | 3, u32::MAX] {
+            desk(&mut other, 2, document);
+            assert!(query(&mut other, &said, 2, DatabaseAsk::Names).is_err());
+        }
+    }
+}
+
+#[test]
+fn a_process_that_goes_leaves_no_transaction() {
+    let client = client();
+    let page = || judge(&client, "https://a.test/", &[]);
+    let (mut one, said) = keeper(page(), &TabStorage::default());
+    desk(&mut one, 1, FIRST);
+    let (_, upgrade) = connect(&mut one, &said, 1, Some(1));
+    query(&mut one, &said, 1, row(upgrade.unwrap(), vec![1])).unwrap();
+    // The other one hears when it is its turn.
+    let (mut two, heard) = keeper(page(), &TabStorage::default());
+    desk(&mut two, 1, FIRST);
+    query(&mut two, &heard, 1, DatabaseAsk::Open { name: "d".into(), version: Some(1) }).unwrap();
+    query(&mut two, &heard, 1, DatabaseAsk::Poll).unwrap();
+    drop(one);
+    let rung = std::iter::from_fn(|| heard.recv_timeout(Duration::from_secs(10)).ok()).any(|said| matches!(said, (1, Down::Note(Note::Poll))));
+    assert!(rung, "nothing is said");
+    // It is new, as if the first one had never been.
+    assert!(connect(&mut two, &heard, 1, Some(2)).1.is_some());
+}
+
+#[test]
+fn questions_to_databases_have_an_order_and_an_end() {
+    let client = client();
+    let page = || keeper(judge(&client, "https://a.test/", &[]), &TabStorage::default());
+    let piece = |desk, last| Query { desk, bytes: vec![0; MAX_PIECE], last };
+    let (mut mixed, _said) = page();
+    mixed.query(1, piece(1, false)).unwrap();
+    assert!(mixed.query(2, piece(1, false)).is_err());
+    let (mut mixed, _said) = page();
+    mixed.query(1, piece(1, false)).unwrap();
+    assert!(mixed.query(1, piece(2, false)).is_err());
+    let (mut endless, _said) = page();
+    assert!((0..=MAX_QUERY / MAX_PIECE).any(|_| endless.query(1, piece(1, false)).is_err()));
+    let (mut wrong, _said) = page();
+    assert!(wrong.query(1, Query { desk: 1, bytes: vec![99; 5], last: true }).is_err());
+    assert!(wrong.query(2, Query { desk: 1, bytes: Vec::new(), last: true }).is_err());
+}
+
+/// All transactions of a process together hold no more than one may.
+#[test]
+fn a_process_holds_only_so_many_changes() {
+    let client = client();
+    let (mut page, said) = keeper(judge(&client, "https://a.test/", &[]), &TabStorage::default());
+    let text = "x".repeat(48 << 20);
+    let mut refused = false;
+    for id in 1..=8 {
+        desk(&mut page, id, FIRST);
+        query(&mut page, &said, id, DatabaseAsk::Open { name: format!("d{id}"), version: Some(1) }).unwrap();
+        let mut transaction = None;
+        while transaction.is_none() {
+            let Ok(DatabaseSaid::Events(events)) = query(&mut page, &said, id, DatabaseAsk::Poll) else { panic!("no events") };
+            transaction = events.iter().find_map(|e| match e {
+                DatabaseEvent::Opened { upgrade, .. } => upgrade.map(|(_, id)| id),
+                _ => None,
+            });
+        }
+        let ask = DatabaseAsk::Describe { transaction: transaction.unwrap(), text: text.clone() };
+        match query(&mut page, &said, id, ask) {
+            Ok(_) => assert!(!refused && id <= 5),
+            Err(fail) => {
+                assert_eq!(fail, DatabaseFail::Full);
+                refused = true;
+            }
+        }
+    }
+    assert!(refused);
 }

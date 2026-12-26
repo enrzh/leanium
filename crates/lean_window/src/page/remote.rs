@@ -9,11 +9,11 @@
 //! the tab or of a frame in it (`lean_shell::security::Documents`). That includes the
 //! policies from its `<meta>` elements, once the page process has told of them;
 //! one that is taken over before that never does, see `lean_shell::security`.
-//! WebSockets, decoders, loudspeakers, cookies and storage are in `help`.
+//! WebSockets, decoders, loudspeakers, cookies, storage and databases are in `help`.
 //!
 //! Boxes that are fixed or stick are pictures of their own, see `pads`. What fills
 //! the screen is painted with the rows, so the page is scrolled to its top meanwhile.
-//! What a page in a process of its own does not do yet: answers that arrive in parts.
+//! Answers that a page reads as they come arrive in parts, see `flows`.
 //! Boxes that scroll have their rows painted again for each step, as there are no
 //! layers here. Their scrollbars and the controls of players come with the marks
 //! (`lean_ipc::favor::Marks`) and the window draws them; what the pointer does to

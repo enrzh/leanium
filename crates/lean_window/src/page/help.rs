@@ -106,6 +106,7 @@ impl Help {
             Up::Decode(order) => self.decoders.order(about, order)?,
             Up::Speaker(act) => self.speakers.act(about, act)?,
             Up::Keep(keep) => self.keeper.take(about, keep)?,
+            Up::Query(query) => self.keeper.query(about, query)?,
             Up::Flow(word) => self.flows.hear(about, word),
             Up::Want(want) => {
                 // Before anything that is said of it.

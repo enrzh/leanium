@@ -561,12 +561,7 @@ impl JsRuntime {
         for shared in self.covered(false) {
             shared.queues.borrow_mut().set_activity(activity);
             shared.workers.borrow().set_activity(activity);
-            let idb = &mut *shared.idb.borrow_mut();
-            if activity == Activity::Frozen {
-                idb.detach();
-            } else {
-                idb.attach(&shared.mail);
-            }
+            shared.idb.borrow_mut().rest(activity == Activity::Frozen, &shared.mail);
         }
     }
 

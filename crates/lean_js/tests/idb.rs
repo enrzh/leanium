@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lean_js::{
-    DatabaseBackend, DatabaseStore, Databases, FrameId, FrameInit, JsConfig, JsError, JsHost,
+    DatabaseAnswer, DatabaseAsk, DatabaseBackend, DatabaseDesk, DatabaseEnd, DatabaseLine,
+    DatabaseStore, Databases, FrameId, FrameInit, JsConfig, JsError, JsHost,
     JsLimits, JsRuntime, LogLevel, StoreChange, StoreError, WorkerRequest,
 };
 
@@ -1042,6 +1043,69 @@ fn pages_share_databases() {
     // A page that is gone is in nobody's way.
     drop(a);
     assert_eq!(b.end(), "ok");
+}
+
+/// Databases that a page reaches as if they were in another process.
+struct Line(Arc<Databases>);
+
+impl DatabaseLine for Line {
+    fn begin(&self, ring: Arc<dyn Fn() + Send + Sync>) -> Option<Box<dyn DatabaseEnd>> {
+        let desk = DatabaseDesk::new(&self.0, JsLimits::default(), move || ring());
+        Some(Box::new(End(desk)))
+    }
+}
+
+struct End(DatabaseDesk);
+
+impl DatabaseEnd for End {
+    fn ask(&mut self, ask: DatabaseAsk) -> DatabaseAnswer {
+        self.0.ask(ask)
+    }
+}
+
+#[test]
+fn databases_may_be_elsewhere() {
+    let all = Databases::in_memory();
+    let far = || Databases::elsewhere(Arc::new(Line(all.clone())));
+    let (mut one, mut two) = (Page::on(&far()), Page::on(&far()));
+    one.check(
+        r#"
+        globalThis.db = await open('d', 1, (db) => db.createObjectStore('s').createIndex('i', 'v', { unique: true }));
+        const tx = db.transaction('s', 'readwrite');
+        for (let i = 0; i < 1000; i++) tx.objectStore('s').put({ v: i, text: 'x'.repeat(i) }, i);
+        same(await done(tx), 'complete');
+        const s = db.transaction('s', 'readwrite').objectStore('s');
+        same(await rejection(ask(s.put({ v: 7 }, 'other'))), 'ConstraintError');
+        db.onversionchange = (e) => { globalThis.asked = [e.oldVersion, e.newVersion].join(); db.close(); };
+        "#,
+    );
+    // The other one waits until this one has closed its connection.
+    two.start(
+        r#"
+        same(await indexedDB.databases(), [{ name: 'd', version: 1 }]);
+        const db = await open('d', 2, (db, tx) => tx.objectStore('s').put({ v: -1 }, 'new'));
+        const s = db.transaction('s').objectStore('s');
+        same(await ask(s.count()), 1001);
+        same((await ask(s.get(999))).text.length, 999);
+        same((await walk(s.index('i').openCursor(null, 'prev'), (c) => c.key)).slice(0, 2), [999, 998]);
+        same((await navigator.storage?.estimate())?.usage !== 0, true);
+        "#,
+    );
+    let end = Instant::now() + Duration::from_secs(20);
+    let out = loop {
+        one.step();
+        if let Some(out) = two.step() {
+            break out;
+        }
+        assert!(Instant::now() < end, "never ends");
+    };
+    assert_eq!(out, "ok");
+    assert_eq!(one.run("return asked"), "1,2");
+    // A page that goes undoes what is not over, and others go on.
+    two.start("const db = await open('d'); const s = db.transaction('s', 'readwrite').objectStore('s'); s.clear(); for (;;) await ask(s.count())");
+    two.step();
+    drop(two);
+    one.check("const db = await open('d'); same(await ask(db.transaction('s').objectStore('s').count()), 1001)");
 }
 
 #[test]

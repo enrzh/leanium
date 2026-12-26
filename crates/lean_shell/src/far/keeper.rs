@@ -12,17 +12,18 @@
 //! Cookies and storage areas are done on the thread that reads from the process, so
 //! that all of it is done before anything that the process says later: a page may write
 //! and go at once. Whatever would wait for something else has a thread of its own, which
-//! begins with the first need: news for the process.
+//! begins with the first need: news for the process, and databases ([`databases`]).
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use lean_ipc::still::Down;
-use lean_ipc::store::{Change, Cookies, Keep, Kept, Note, MAX_CHANGE, MAX_PIECE};
+use lean_ipc::store::{Change, Cookies, Keep, Kept, Note, Query, MAX_CHANGE, MAX_PIECE, MAX_QUERY};
 use lean_net::{registrable_domain, CookieWatch, MemoryCookieJar};
 use lean_style::Url;
 
+use super::databases::{self, Order};
 use crate::script_host::{whose, Bell};
 use crate::security::{Documents, Judge, ScriptContext};
 use crate::web_storage::{Ear, TabStorage, WebStorage};
@@ -33,7 +34,7 @@ const MAX_EARS: usize = 2048;
 
 /// Sends to the process, and waits for room if the message is not urgent. `false` if
 /// the process is gone.
-type Tell = Arc<dyn Fn(u64, Down) -> bool + Send + Sync>;
+pub(super) type Tell = Arc<dyn Fn(u64, Down) -> bool + Send + Sync>;
 
 /// Something for the thread.
 enum Job {
@@ -83,6 +84,11 @@ pub struct Keeper {
     /// The pieces of a change that have come.
     change: Vec<u8>,
     jobs: Option<mpsc::Sender<Job>>,
+    /// The number of the question to a database that is coming, who asks, and the pieces
+    /// that have come.
+    query: (u64, u64, Vec<u8>),
+    /// To the thread with the databases, and whether that has a question to answer.
+    desks: Option<(mpsc::Sender<Order>, Arc<AtomicBool>)>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -117,7 +123,7 @@ fn is_string(json: &str) -> bool {
 }
 
 /// Sends an answer in pieces.
-fn answer(tell: &Tell, about: u64, bytes: &[u8]) -> bool {
+pub(super) fn answer(tell: &Tell, about: u64, bytes: &[u8]) -> bool {
     in_pieces(bytes, |bytes, last| tell(about, Down::Kept(Kept::Part { bytes, last })))
 }
 
@@ -142,7 +148,7 @@ impl Keeper {
         static LAST: AtomicUsize = AtomicUsize::new(0);
         // 0 is that of the browser itself.
         let process = LAST.fetch_add(1, Ordering::Relaxed) + 1;
-        Keeper { documents, tab, tell: Arc::new(tell), process, cookies: None, ears: HashMap::new(), change: Vec::new(), jobs: None }
+        Keeper { documents, tab, tell: Arc::new(tell), process, cookies: None, ears: HashMap::new(), change: Vec::new(), jobs: None, query: (0, 0, Vec::new()), desks: None }
     }
 
     /// Does what the process wants. After an error it is not to be listened to any more.
@@ -201,9 +207,58 @@ impl Keeper {
             Keep::Sync => {
                 answer(&self.tell, about, &[]);
             }
-            Keep::Desk { .. } | Keep::Leave(_) => {}
+            Keep::Desk { desk, document } => {
+                // Without a known document there are none, and the questions are told so.
+                if let Some(judge) = self.documents.get(document).filter(|judge| !judge.security.origin().is_opaque()) {
+                    let (profile, origin) = (judge.client.profile().clone(), judge.security.origin().to_string());
+                    self.order(Order::Begin(desk, Box::new((profile, origin, judge.security.cache_site()))))?;
+                }
+            }
+            Keep::Leave(desk) => {
+                if self.desks.is_some() {
+                    self.order(Order::Leave(desk))?;
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Takes a piece of a question to a database. After an error the process is not to be
+    /// listened to any more: it asks one after the other.
+    pub fn query(&mut self, about: u64, query: Query) -> Result<(), String> {
+        let (number, desk, bytes) = &mut self.query;
+        if bytes.is_empty() {
+            (*number, *desk) = (about, query.desk);
+        }
+        if (*number, *desk) != (about, query.desk) || query.bytes.is_empty() {
+            return Err("questions to databases that are mixed up".into());
+        }
+        if bytes.len() + query.bytes.len() > MAX_QUERY {
+            return Err("too long a question to a database".into());
+        }
+        bytes.extend_from_slice(&query.bytes);
+        if !query.last {
+            return Ok(());
+        }
+        let ask = databases::unpack(&std::mem::take(bytes)).map_err(|fault| fault.to_string())?;
+        if self.desks.as_ref().is_some_and(|(_, busy)| busy.swap(true, Ordering::AcqRel)) {
+            return Err("two questions to databases at a time".into());
+        }
+        self.order(Order::Ask(about, query.desk, ask))
+    }
+
+    /// Leaves something to the thread with the databases, which may wait for the disk.
+    fn order(&mut self, order: Order) -> Result<(), String> {
+        if self.desks.is_none() {
+            let (orders, from) = mpsc::channel();
+            let (tell, busy) = (self.tell.clone(), Arc::new(AtomicBool::new(matches!(order, Order::Ask(..)))));
+            let done = busy.clone();
+            let thread = std::thread::Builder::new().name("page-databases".into());
+            thread.spawn(lean_sys::same_job(move || databases::work(&from, &done, &tell))).map_err(|e| e.to_string())?;
+            self.desks = Some((orders, busy));
+        }
+        let (orders, _) = self.desks.as_ref().ok_or("no thread for databases")?;
+        orders.send(order).map_err(|_| "the thread for databases is gone".to_owned())
     }
 
     /// The jar of the browser, and who hears of its changes.

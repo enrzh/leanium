@@ -33,7 +33,7 @@ fn serve(pages: Pages, sent: Sent) -> String {
                 let cookie = head.iter().find_map(|l| l.split_once(": ").filter(|h| h.0.eq_ignore_ascii_case("cookie")));
                 sent.lock().unwrap().push((path.clone(), cookie.map_or(String::new(), |c| c.1.to_owned())));
                 let (status, more, body) = pages.iter().find(|p| p.0 == path).map_or(("404 X", "", ""), |p| ("200 OK", p.1, p.2));
-                let body = body.replace("NEAR", &near).replace("FAR", &format!("http://localhost:{port}"));
+                let body = body.replace("TOOLS", TOOLS).replace("NEAR", &near).replace("FAR", &format!("http://localhost:{port}"));
                 let body = format!("<!doctype html>{body}");
                 let head = format!("HTTP/1.1 {status}\r\nconnection: close\r\ncontent-type: text/html; charset=utf-8\r\n{more}");
                 let _ = write!(stream, "{head}content-length: {}\r\n\r\n{body}", body.len());
@@ -208,4 +208,82 @@ fn storage_is_a_file_of_the_profile() {
     assert!(dir.join("databases").is_dir());
     drop(t);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What the pages below do with databases.
+const TOOLS: &str = "<script>
+    const ask = (r) => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
+    const open = (version) => {
+        const r = indexedDB.open('d', version);
+        r.onupgradeneeded = () => r.result.objectStoreNames.contains('s') || r.result.createObjectStore('s');
+        return ask(r);
+    };
+    const put = (db, key, value) => new Promise((ok, no) => {
+        const tx = db.transaction('s', 'readwrite');
+        tx.objectStore('s').put(value, key);
+        tx.oncomplete = () => ok('put');
+        tx.onabort = () => no(tx.error);
+    });
+    const get = (db, key) => ask(db.transaction('s').objectStore('s').get(key));
+    const show = (f) => f().then((v) => document.title = v, (e) => document.title = e.name + ': ' + e.message);</script>";
+
+const BASES: Pages = &[
+    ("/", "", "<title>-</title>TOOLS"),
+    ("/two", "", "<title>two</title>TOOLS"),
+    ("/frame", "", "<title>-</title>TOOLS<script>onmessage = (e) => document.title = e.data</script><iframe src='FAR/in'></iframe>"),
+    ("/in", "", "TOOLS<script>open().then(async (db) => {
+        const before = String(await get(db, 'who'));
+        await put(db, 'who', 'frame');
+        top.postMessage('frame ' + before + ' ' + await get(db, 'who'), '*');
+    }, (e) => top.postMessage(e.name, '*'))</script>"),
+    ("/worker", "", "<title>-</title>TOOLS<script>
+        const text = 'indexedDB.open(\"d\").onsuccess = (e) => { const r = e.target.result.transaction(\"s\").objectStore(\"s\").get(\"k\"); r.onsuccess = () => postMessage(\"worker \" + r.result); }';
+        new Worker(URL.createObjectURL(new Blob([text]))).onmessage = (e) => document.title = e.data</script>"),
+];
+
+#[test]
+fn databases_are_there_for_the_next_page_and_for_workers() {
+    let mut t = Bench::open(BASES, Options::default());
+    t.eval("show(async () => put(await open(1), 'k', 'v'.repeat(300000))); 0");
+    t.titled("put");
+    t.go("/two");
+    t.eval("show(async () => { const db = await open(); return (await get(db, 'k')).length + ' ' + await put(db, 'k', 'short'); }); 0");
+    t.titled("300000 put");
+    t.go("/worker");
+    t.titled("worker short");
+}
+
+#[test]
+fn another_tab_is_asked_to_close_its_database() {
+    let mut t = Bench::open(BASES, Options::default());
+    t.eval("show(async () => { const db = await open(1); db.onversionchange = (e) => { document.title = 'closed for ' + e.newVersion; db.close(); }; return 'open'; }); 0");
+    t.titled("open");
+    let two = format!("{}/two", t.at);
+    t.b.open_tab(&two, false, Instant::now());
+    t.titled("two");
+    t.until("the tab", |t| t.b.complete() && t.b.settled());
+    t.eval("show(async () => 'version ' + (await open(2)).version); 0");
+    t.titled("version 2");
+    t.b.select_tab(0, Instant::now());
+    t.titled("closed for 2");
+}
+
+#[test]
+fn a_far_frame_has_databases_of_its_own() {
+    let mut t = Bench::open(BASES, Options::default());
+    t.eval("show(async () => put(await open(1), 'who', 'page')); 0");
+    t.titled("put");
+    t.go("/frame");
+    t.titled("frame undefined frame");
+    t.go("/frame");
+    t.titled("frame frame frame");
+    // Neither that of the page nor that of the same site in a tab.
+    t.eval("show(async () => get(await open(), 'who')); 0");
+    t.titled("page");
+    let far = t.at.replace("127.0.0.1", "localhost") + "/two";
+    t.b.navigate(&far, Instant::now());
+    t.titled("two");
+    t.until("the page", |t| t.b.complete() && t.b.settled());
+    t.eval("show(async () => String(await get(await open(), 'who'))); 0");
+    t.titled("undefined");
 }
