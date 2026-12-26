@@ -115,7 +115,7 @@ fn watcher(dir: &Dir, window: &Path) -> Child {
 
 fn saved() -> Saved {
     let tab = |url: &str, page| SavedTab { url: url.into(), pages: [page, 0], ..SavedTab::default() };
-    Saved { tabs: vec![tab("http://a.test/", 5), tab("http://b.test/", 6)], active: 1, crashes: vec![] }
+    Saved { tabs: vec![tab("http://a.test/", 5), tab("http://b.test/", 6)], active: 1, ..Saved::default() }
 }
 
 #[test]

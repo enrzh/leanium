@@ -23,6 +23,18 @@ pub struct Placement {
     pub height: f64,
 }
 
+impl From<[f64; 4]> for Placement {
+    fn from([x, y, width, height]: [f64; 4]) -> Placement {
+        Placement { x, y, width, height }
+    }
+}
+
+impl From<Placement> for [f64; 4] {
+    fn from(p: Placement) -> [f64; 4] {
+        [p.x, p.y, p.width, p.height]
+    }
+}
+
 impl Placement {
     /// The one that was kept last.
     pub fn read(profile: &Profile) -> Option<Placement> {
@@ -42,8 +54,12 @@ impl Placement {
         let rest = std::str::from_utf8(bytes).ok()?.strip_prefix(HEAD)?;
         let all: Vec<f64> = rest.split_whitespace().map(|n| n.parse().ok().filter(|n: &f64| n.is_finite())).collect::<Option<_>>()?;
         let &[x, y, width, height] = &all[..] else { return None };
-        let good = (LEAST.0..=MOST).contains(&width) && (LEAST.1..=MOST).contains(&height);
-        good.then_some(Placement { x, y, width, height })
+        Some(Placement { x, y, width, height }).filter(Placement::is_good)
+    }
+
+    /// Whether it is of a size that comes back.
+    pub fn is_good(&self) -> bool {
+        (LEAST.0..=MOST).contains(&self.width) && (LEAST.1..=MOST).contains(&self.height)
     }
 
     /// Whether the user can take hold of the window there: a screen may be gone since. Those are
