@@ -264,7 +264,7 @@ pub struct ClientConfig {
 impl Default for ClientConfig {
     fn default() -> Self {
         ClientConfig {
-            user_agent: format!("Mozilla/5.0 (compatible; Leanium/{}; +https://leanium.invalid)", env!("CARGO_PKG_VERSION")),
+            user_agent: crate::agent::user_agent(),
             accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8".to_string(),
             languages: Vec::new(),
             allow_file: true,

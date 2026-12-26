@@ -191,3 +191,38 @@ fn scripts_bring_fonts() {
         t.titled("true,loading,loading,loaded,true,true,1,true,true,loaded,true,true");
     }
 }
+
+/// The same words on every Mac, for servers and for all scripts.
+#[test]
+fn the_system_is_named_as_in_every_browser() {
+    let page = "<!doctype html><script>const say = (n) => `${n.platform}|${n.userAgent}`;
+        const worker = new Promise((r) => { new Worker('/w.js').onmessage = (e) => r(e.data); });
+        const frame = new Promise((r) => { onmessage = (e) => r(e.data); });
+        const other = document.createElement('iframe');
+        other.src = `http://localhost:${location.port}/frame`;
+        document.documentElement.append(other);
+        Promise.all([worker, frame, fetch('/data').then(() => say(navigator))]).then((all) => {
+            document.title = all.every((s) => s === all[0]) && typeof navigator.userAgentData === 'undefined' ? all[0] : `different: ${all}`;
+        });</script>";
+    let files = vec![
+        ("/", HTML, page.into()),
+        ("/w.js", "content-type: text/javascript\r\n", "postMessage(`${navigator.platform}|${navigator.userAgent}`)".into()),
+        ("/frame", HTML, "<!doctype html><script>parent.postMessage(`${navigator.platform}|${navigator.userAgent}`, '*')</script>".into()),
+        ("/data", "", Vec::new()),
+    ];
+    let (at, heads) = serve(files);
+    let agent = lean_net::user_agent();
+    assert!(agent.starts_with("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7; compatible; Leanium/"), "{agent}");
+    for page_processes in [false, true] {
+        heads.lock().unwrap().clear();
+        let mut t = Bench::new(page_processes, Options::default());
+        t.open(&at);
+        t.titled(&format!("MacIntel|{agent}"));
+        let heads = heads.lock().unwrap();
+        for path in ["/", "/w.js", "/frame", "/data"] {
+            let head = heads.iter().find(|h| h.starts_with(&format!("GET {path} "))).unwrap_or_else(|| panic!("no request for {path}"));
+            let said: Vec<&str> = head.lines().filter_map(|l| l.split_once(": ")).filter(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v).collect();
+            assert_eq!(said, [agent.as_str()], "{path}, {page_processes}");
+        }
+    }
+}

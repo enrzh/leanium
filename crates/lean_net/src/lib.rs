@@ -297,6 +297,7 @@ mod h2guard;
 mod h3conn;
 #[cfg(feature = "http3")]
 mod h3guard;
+mod agent;
 mod languages;
 mod mime;
 mod pipe;
@@ -310,6 +311,7 @@ mod upload;
 mod ws;
 mod ws_budget;
 
+pub use agent::user_agent;
 pub use body::{SharedBody, SharedFetched};
 pub use address::{AddressPolicy, AddressSpace};
 pub use client::{IdleTimeout, Priority, CacheMode, CacheOutcome, Client, ClientConfig, CookieJar, Fetched, NetProtocol, RedirectMode, Request, RequestCookies, Response, MAX_REDIRECTS};
