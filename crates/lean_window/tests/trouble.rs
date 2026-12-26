@@ -82,16 +82,14 @@ impl Bench {
         self.b.key(&key, mods, Instant::now());
     }
 
+    /// What somebody hears who has the window read to him: the page runs no scripts.
     fn text(&mut self) -> String {
-        self.b.eval("document.body.textContent");
-        let start = Instant::now();
-        loop {
-            if let Some(said) = self.b.take_evaluated() {
-                return said.unwrap();
-            }
-            assert!(start.elapsed() < Duration::from_secs(20), "waiting for a script");
-            self.step();
-        }
+        self.b.read_aloud(true);
+        self.until("the page", |b| b.reading().is_some_and(|r| r.find("Button", "Try again").is_some()));
+        let all: Vec<String> = self.b.reading().into_iter().flat_map(|r| r.all()).map(|(_, n)| n.name.clone()).collect();
+        self.b.read_aloud(false);
+        self.settle();
+        all.join(" ")
     }
 
     /// Goes to a button of the page by keyboard, and presses it.

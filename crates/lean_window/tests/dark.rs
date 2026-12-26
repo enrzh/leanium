@@ -78,17 +78,9 @@ impl Bench {
         self.color(window, 590, 3)
     }
 
-    fn eval(&mut self, script: &str) -> String {
-        self.all[0].0.eval(script);
-        let start = Instant::now();
-        loop {
-            if let Some(said) = self.all[0].0.take_evaluated() {
-                return said.unwrap();
-            }
-            assert!(start.elapsed() < Duration::from_secs(20), "waiting for: {script}");
-            let _ = self.wake.recv_timeout(Duration::from_millis(5));
-            self.all[0].0.update(Instant::now());
-        }
+    /// What was written into the page is still there. It runs no scripts that could say so.
+    fn is_kept(&mut self) {
+        self.until("what was typed", |t| t.all[0].0.reading().is_some_and(|r| r.find("TextField", "typed").is_some()));
     }
 }
 
@@ -101,8 +93,13 @@ fn every_window_follows_the_system_and_no_page_is_loaded_again() {
     t.settle();
     assert_eq!([t.strip(0), t.strip(1), t.strip(2)], [STRIP[0], STRIP[0], PRIVATE[0]]);
     assert_eq!(t.color(0, 590, 390), OWN[0]);
-    t.eval("document.querySelector('[name=search]').value = 'typed'; 0");
-    t.settle();
+    t.all[0].0.read_aloud(true);
+    for name in ["Tab", "t", "y", "p", "e", "d"] {
+        let (key, mods) = parse_key(name).unwrap();
+        t.all[0].0.key(&key, mods, Instant::now());
+        t.settle();
+    }
+    t.is_kept();
 
     for (at, dark) in [(1, true), (0, false), (1, true)] {
         t.all.iter_mut().for_each(|w| w.0.set_dark_mode(dark));
@@ -112,7 +109,8 @@ fn every_window_follows_the_system_and_no_page_is_loaded_again() {
         assert_eq!([t.strip(0), t.strip(1), t.strip(2)], [STRIP[at], STRIP[at], PRIVATE[at]]);
         t.until("the page follows", |t| t.color(0, 590, 390) == OWN[at]);
         t.settle();
-        assert_eq!(t.eval("document.querySelector('[name=search]').value"), "typed");
+        t.is_kept();
+        t.settle();
         // Hearing the same again is no work.
         t.all.iter_mut().for_each(|w| w.0.set_dark_mode(dark));
         assert!(t.all.iter().all(|w| !w.0.needs_frame()));

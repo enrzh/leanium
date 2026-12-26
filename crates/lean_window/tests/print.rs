@@ -142,7 +142,8 @@ fn a_form_that_was_only_printed_is_not_saved() {
         until(&mut b, "the form again", &mut |b| b.dialog().is_none() && b.settled());
         assert!(b.url().ends_with("form.pdf"));
 
-        // A file is another matter.
+        // A file is another matter. Below the page, as a field has another menu.
+        b.pointer_moved(3.0, 490.0);
         b.secondary(true, Mods::default(), Instant::now());
         b.secondary(false, Mods::default(), Instant::now());
         until(&mut b, "the menu", &mut |b| b.menu().is_some());

@@ -368,6 +368,8 @@ struct Loading {
     /// History entries that scripts have made already: URL, number, and
     /// whether it is a new one.
     moves: Vec<(String, u32, bool)>,
+    /// What it wants of the user or the system before it is there.
+    wishes: Vec<lean_shell::security::WantsPermission>,
 }
 
 /// The page on screen.
@@ -1830,6 +1832,7 @@ impl Browser {
             scroll,
             live: Live::default(),
             moves: Vec::new(),
+            wishes: Vec::new(),
         });
         if visible {
             if let Some(l) = t.loading.as_ref().filter(|_| self.covered) {
@@ -2335,7 +2338,6 @@ impl Browser {
         self.tend_wishes(now);
         self.tend_stage();
         self.tend_outside(now);
-        self.tend_trouble(now);
         self.tend_sounds(now);
         self.tend_print();
         self.tend_question(now);
@@ -2408,6 +2410,8 @@ impl Browser {
             self.refresh_tiles();
         }
         self.collect_tiles(now);
+        // The pages that are ready are shown by now, with those that did not come.
+        self.tend_trouble(now);
         self.tend_cover(now);
         if covered && !self.is_covered() {
             // The page is seen again, and nothing else may wake the window for its list.
@@ -2957,6 +2961,7 @@ impl Browser {
             posted,
             mut live,
             moves,
+            wishes,
             ..
         }) = t.loading.take()
         else {
@@ -3055,6 +3060,9 @@ impl Browser {
         let playing = self.tabs.get_mut(index).and_then(|t| t.shown.as_mut()?.live.playing.take());
         if playing.is_some() {
             self.heed_playing(index, false, playing);
+        }
+        for wish in wishes {
+            self.heed_wish(index, false, wish, now);
         }
         self.toolbar_dirty = true;
     }

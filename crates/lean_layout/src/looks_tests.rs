@@ -691,6 +691,12 @@ fn long_placeholders_end_with_dots() {
     assert_eq!(ends("::placeholder{text-overflow:ellipsis}", long), (true, false));
     let css = "input,textarea{text-overflow:ellipsis}";
     assert_eq!(ends(css, "<input placeholder=what>"), (false, false));
-    assert_eq!(ends(css, "<input value='what are you looking for in this shop'>"), (false, true));
+    // What was typed as well, unless it is being edited: `:focus` says so.
+    let value = "<input value='what are you looking for in this shop'>";
+    assert_eq!(ends(css, value), (true, false));
+    assert_eq!(ends("input{text-overflow:clip}", value), (false, true));
+    let area = "<textarea>what_are_you_looking_for_in_this_shop</textarea>";
+    assert!(ends("textarea{text-overflow:'[...]';white-space:nowrap}", area).0);
+    assert!(!ends("div{text-overflow:ellipsis} textarea{white-space:nowrap}", area).0);
     assert!(!ends(css, "<textarea placeholder='what are you looking for in this shop'></textarea>").0);
 }

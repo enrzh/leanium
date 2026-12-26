@@ -812,7 +812,8 @@ mod tests {
         assert!((MAX_WORK..MAX_WORK + 200).contains(&work), "{work}");
         assert!(t.refuses(&asked(&fits)));
         // An exception that nobody has got to the end of may have held.
-        let t = table(&format!("/word/\n{}", rule("@@")));
+        // With a star, as it would be a regular expression without, which no table has.
+        let t = table(&format!("/word/*\n{}", rule("@@")));
         assert!(!t.refuses(&asked(&long)) && !t.refuses(&asked(&fits)));
         assert!(t.refuses(&asked("https://a.test/word/x")));
     }

@@ -94,6 +94,7 @@ struct Bench {
     all: Vec<Browser>,
     wake: Receiver<()>,
     pixels: Vec<u32>,
+    asked: u32,
 }
 
 impl Bench {
@@ -103,13 +104,15 @@ impl Bench {
             let _ = tx.send(());
         });
         let first = Browser::new(Options { windows: true, system_pressure: false, ..options }, (600, 400), 1.0, waker);
-        Bench { all: vec![first], wake, pixels: vec![0; 600 * 400] }
+        Bench { all: vec![first], wake, pixels: vec![0; 600 * 400], asked: 0 }
     }
 
     /// Opens what the user wishes for in this window. Returns the place of the new one.
     fn grant(&mut self, from: usize) -> usize {
         let wish = self.all[from].take_wish().expect("a window is wished for");
-        self.open_window(wish)
+        let at = self.open_window(wish);
+        self.settle();
+        at
     }
 
     fn open_window(&mut self, wish: Wish) -> usize {
@@ -169,9 +172,12 @@ impl Bench {
 
     /// The answer of a promise in the page in front, which that has as its title for a moment.
     fn ask(&mut self, at: usize, script: &str) -> String {
-        self.all[at].eval(&format!("document.title = '...'; Promise.resolve({script}).then((v) => document.title = 'is ' + v); 0"));
-        self.until(script, |all| all[at].title().starts_with("is "));
-        self.all[at].title()[3..].to_owned()
+        // The answer before this one may still be there.
+        self.asked += 1;
+        let start = format!("{} is:", self.asked);
+        self.all[at].eval(&format!("document.title = '...'; Promise.resolve({script}).then((v) => document.title = '{start}' + v); 0"));
+        self.until(script, |all| all[at].title().starts_with(&start));
+        self.all[at].title()[start.len()..].to_owned()
     }
 }
 

@@ -186,6 +186,13 @@ impl Shared {
 impl Browser {
     /// A page wants something. It gets an answer in any case.
     pub(super) fn heed_wish(&mut self, index: usize, from_loading: bool, wish: WantsPermission, now: Instant) {
+        // What needs no click is looked at when the page is there: many ask as they load.
+        if from_loading && matches!(wish.ask, PermissionAsk::Place | PermissionAsk::StayAwake(_)) {
+            let loading = self.tabs.get_mut(index).and_then(|t| t.loading.as_mut());
+            if let Some(l) = loading.filter(|l| l.wishes.len() < SEARCHES) {
+                return l.wishes.push(wish);
+            }
+        }
         let WantsPermission { number, origin, ask } = wish;
         let kind = match ask {
             PermissionAsk::WriteClipboard(text) => {
