@@ -1059,7 +1059,10 @@ pub(crate) fn clear(profile: &Profile, what: ClearWhat, site: Option<&str>) -> i
         let of = site.map(domain);
         let is_of = |origin: &str, top: &str| of.as_ref().is_none_or(|s| *s == domain(origin) || *s == domain(top));
         crate::service::clear(profile, &is_of);
-        storage(profile, None).clear(site)?;
+        let done = storage(profile, None).clear(site);
+        // And those that a page has found on the disk just before that.
+        crate::service::clear(profile, &is_of);
+        return done;
     }
     Ok(())
 }

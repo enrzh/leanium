@@ -4,8 +4,8 @@
 //! What belongs to an origin below a top-level site ([`Place`], the partition
 //! that databases have) is a [`Part`]: its registrations, the versions of their
 //! scripts, and the documents that are open ([`Guest`]). The [`Hub`] of a profile
-//! has all of them, behind one lock, which is never held while something runs or
-//! is fetched, nor while a message with ports is sent or dropped: a port that closes
+//! has all of them, behind one lock, which is never held while something runs, is fetched,
+//! or is read from or written to a file ([`Hub::open`], [`Later`]), nor while a message with ports is sent or dropped: a port that closes
 //! leads anywhere, also back to here. Texts may be sent, as only the [`Post`] or the
 //! desk of a worker is locked for them. `shelf` keeps scripts in the profile, `keeper` has the workers that
 //! run, `jobs` brings new versions in, and `serve` asks for answers.
@@ -49,7 +49,7 @@ use crate::script_host::Bell;
 use crate::security::{is_in_page_process, is_trustworthy, Framing, Origin, PageSecurity};
 use engine::Starter;
 use keeper::Running;
-use shelf::{Scripts, Shelf};
+use shelf::{Due, Scripts, Shelf};
 
 pub use engine::{work as work_as_service_worker, Reports, Starter as ServiceStarter, Workshop};
 pub(crate) use serve::{ask, ask_document, Asked, Reply};
@@ -199,7 +199,7 @@ struct Seat {
 
 /// What there is in a partition.
 struct Part {
-    shelf: Shelf,
+    shelf: Arc<Shelf>,
     registrations: Vec<Registration>,
     versions: HashMap<u32, Version>,
     seats: Vec<Seat>,
@@ -214,6 +214,9 @@ struct Part {
 #[derive(Default)]
 struct State {
     parts: HashMap<Place, Part>,
+    /// The shelves that somebody has, also of parts that are gone: there is never a second one
+    /// for the same files.
+    shelves: HashMap<Place, Weak<Shelf>>,
     running: Vec<Arc<Running>>,
     errands: errands::Errands,
     net: Weak<Client>,
@@ -229,6 +232,91 @@ struct Hub {
     turn: Condvar,
     /// There is an errand.
     call: Condvar,
+    due: Arc<Due>,
+}
+
+/// Writes down what was changed in a place, when it is dropped. To be made before the hub is
+/// locked, so that it is dropped after that is over.
+struct Later<'a>(&'a Hub, &'a Place);
+
+impl Drop for Later<'_> {
+    fn drop(&mut self) {
+        self.0.write_down(self.1);
+    }
+}
+
+impl Hub {
+    /// Writes down what was changed in a place. Not while the hub is locked.
+    fn write_down(&self, place: &Place) {
+        let due: Vec<Arc<Shelf>> = lock(&self.due).iter().filter(|s| s.place == *place).cloned().collect();
+        for shelf in due {
+            let written = shelf.settle();
+            lock(&self.due).retain(|s| !(Arc::ptr_eq(s, &shelf) && s.is_settled()));
+            if written.is_empty() {
+                continue;
+            }
+            let state = &mut *lock(&self.state);
+            let Some(part) = state.parts.get_mut(place).filter(|p| Arc::ptr_eq(&p.shelf, &shelf)) else { continue };
+            // From now on they are read when they are needed.
+            for (id, scripts) in &written {
+                if let Some(v) = part.versions.get_mut(id) {
+                    v.fresh.take_if(|fresh| Arc::ptr_eq(fresh, scripts));
+                }
+            }
+        }
+    }
+
+    fn shelf(&self, place: &Place) -> Option<Arc<Shelf>> {
+        lock(&self.state).parts.get(place).map(|p| p.shelf.clone())
+    }
+
+    /// Locks the hub, which has the part of a place then, for a document below `framing`: its
+    /// workers are third parties where that is one. What is kept is read before that.
+    fn open(&self, profile: &Profile, place: &Place, framing: Option<&Arc<Framing>>) -> MutexGuard<'_, State> {
+        loop {
+            let (shelf, count) = {
+                let mut state = lock(&self.state);
+                if let Some(part) = state.parts.get_mut(place) {
+                    if part.framing.is_none() {
+                        part.framing = framing.cloned();
+                    }
+                    return state;
+                }
+                let shelf = state.shelf(place, &self.due);
+                let count = shelf.count();
+                (shelf, count)
+            };
+            let (registrations, versions) = shelf.load(profile);
+            let mut state = lock(&self.state);
+            // Another thread may have been faster, or the user has removed the data meanwhile.
+            if !state.parts.contains_key(place) && !shelf.is_closed() && shelf.count() == count {
+                state.parts.insert(place.clone(), Part::new(shelf, registrations, versions, framing.cloned()));
+                return state;
+            }
+        }
+    }
+
+    /// Has the worker of a version run. Its script is read before, if nobody has it.
+    fn run(self: &Arc<Self>, place: &Place, version: u32) -> Result<Arc<Running>, String> {
+        let shelf = {
+            let state = &mut *lock(&self.state);
+            let part = state.parts.get(place).ok_or("the user has removed the data of the site")?;
+            let found = part.versions.get(&version).ok_or("there is no such worker")?;
+            // Held until it runs: the last worker that has it may end just now.
+            let held = found.fresh.clone().or_else(|| found.seen.upgrade());
+            let shelf = part.shelf.clone();
+            if held.is_some() || state.alive(place, version).is_some() {
+                return state.run(self, place, version, None);
+            }
+            shelf
+        };
+        let scripts = Arc::new(shelf.scripts(version).ok_or("its script is lost")?);
+        let state = &mut *lock(&self.state);
+        if let Some(v) = state.parts.get_mut(place).and_then(|p| p.versions.get_mut(&version)) {
+            v.seen = Arc::downgrade(&scripts);
+        }
+        state.run(self, place, version, None)
+    }
 }
 
 /// The hub of a profile. It ends with that, also if nobody opens a page after.
@@ -256,9 +344,7 @@ fn is_eligible(url: &Url, framing: Option<&Framing>) -> bool {
 }
 
 impl Part {
-    fn open(profile: &Profile, place: &Place) -> Part {
-        let mut shelf = Shelf::open(profile, &place.origin, &place.site);
-        let (registrations, versions) = shelf.load();
+    fn new(shelf: Arc<Shelf>, registrations: Vec<Registration>, versions: Vec<Version>, framing: Option<Arc<Framing>>) -> Part {
         Part {
             shelf,
             registrations,
@@ -267,7 +353,7 @@ impl Part {
             number: fresh_id(),
             queued: 0,
             group: None,
-            framing: None,
+            framing,
         }
     }
 
@@ -344,14 +430,14 @@ impl Part {
 }
 
 impl State {
-    /// The part of a place, for a document below `framing`: its workers are
-    /// third parties where that is one.
-    fn part(&mut self, profile: &Profile, place: &Place, framing: Option<&Arc<Framing>>) -> &mut Part {
-        let part = self.parts.entry(place.clone()).or_insert_with(|| Part::open(profile, place));
-        if part.framing.is_none() {
-            part.framing = framing.cloned();
+    fn shelf(&mut self, place: &Place, due: &Arc<Due>) -> Arc<Shelf> {
+        if let Some(shelf) = self.shelves.get(place).and_then(Weak::upgrade) {
+            return shelf;
         }
-        part
+        self.shelves.retain(|_, shelf| shelf.strong_count() > 0);
+        let shelf = Arc::new(Shelf::new(place.clone(), Arc::downgrade(due)));
+        self.shelves.insert(place.clone(), Arc::downgrade(&shelf));
+        shelf
     }
 
     /// Tells all documents and workers of a partition what a registration is
@@ -379,7 +465,8 @@ impl State {
     }
 
     /// Has the worker of a version run. One that is `new` is given with its
-    /// registration, which does not have it yet.
+    /// registration, which does not have it yet. Somebody has to have its scripts, see
+    /// [`Hub::run`].
     fn run(&mut self, hub: &Arc<Hub>, place: &Place, version: u32, new: Option<u32>) -> Result<Arc<Running>, String> {
         if let Some(running) = self.alive(place, version) {
             return Ok(running);
@@ -402,7 +489,7 @@ impl State {
         }
         let scripts = match found.fresh.clone().or_else(|| found.seen.upgrade()) {
             Some(scripts) => scripts,
-            None => Arc::new(part.shelf.scripts(version).ok_or("its script is lost")?),
+            None => return Err("its script is lost".to_owned()),
         };
         found.seen = Arc::downgrade(&scripts);
         let page = PageSecurity::of_service(&found.url, &found.headers, found.space, part.framing.clone());
@@ -435,7 +522,9 @@ impl Drop for Guest {
         let Some(part) = state.parts.get_mut(&self.place) else { return };
         part.seats.retain(|s| s.id != self.id);
         if part.is_empty() {
-            state.parts.remove(&self.place);
+            let gone = state.parts.remove(&self.place);
+            drop(state);
+            drop(gone);
             return;
         }
         drop(state);
@@ -480,9 +569,9 @@ pub(crate) fn welcome(client: &Arc<Client>, page: &PageSecurity, bare: bool) {
         url: url.clone(),
         post: Arc::default(),
     };
-    let stale = {
-        let state = &mut *lock(&hub.state);
-        let part = state.part(client.profile(), &place, framing.as_ref());
+    let stale = 'found: {
+        let mut state = hub.open(client.profile(), &place, framing.as_ref());
+        let Some(part) = state.parts.get_mut(&place) else { break 'found None };
         let found = part.matching(&url).map(|r| (r.id, r.slots[2], r.checked));
         part.seats.push(guest.seat(found.and_then(|(_, active, _)| active).filter(|_| !bare)));
         found.filter(|(.., checked)| checked.elapsed().map_or(true, |age| age > jobs::CHECK_EVERY)).map(|(id, ..)| id)
@@ -499,8 +588,19 @@ pub(crate) fn welcome(client: &Arc<Client>, page: &PageSecurity, bare: bool) {
 /// What is kept of them goes with the databases, after this.
 pub(crate) fn clear(profile: &Profile, is_of: &dyn Fn(&str, &str) -> bool) {
     let Some(hub) = profile.known_companion::<Hub>() else { return };
+    // Dropped without the lock.
+    let mut gone = Vec::new();
     let state = &mut *lock(&hub.state);
-    state.parts.retain(|place, _| !is_of(&place.origin, &place.site));
+    let places: Vec<Place> = state.parts.keys().filter(|place| is_of(&place.origin, &place.site)).cloned().collect();
+    gone.extend(places.iter().filter_map(|place| state.parts.remove(place)));
+    // Also those that are being read just now.
+    state.shelves.retain(|place, shelf| {
+        let stays = !is_of(&place.origin, &place.site);
+        if let Some(shelf) = shelf.upgrade().filter(|_| !stays) {
+            shelf.close();
+        }
+        stays
+    });
     for running in &state.running {
         if is_of(&running.place.origin, &running.place.site) {
             running.end();
@@ -553,9 +653,9 @@ impl Guest {
         let text = |i: usize| texts.get(i).map_or("", String::as_str);
         // Dropped after the lock.
         let net = lock(&self.hub.state).net.upgrade().ok_or("the browser is closing")?;
-        let mut state = lock(&self.hub.state);
         // The user may have removed all there was.
-        let part = state.part(net.profile(), &self.place, self.framing.as_ref());
+        let mut state = self.hub.open(net.profile(), &self.place, self.framing.as_ref());
+        let part = state.parts.get_mut(&self.place).ok_or("the browser is closing")?;
         if !part.seats.iter().any(|s| s.id == self.id) {
             part.seats.push(self.seat(None));
         }
@@ -596,11 +696,9 @@ impl Guest {
                 let Some(parcel) = parcel else { return Ok(String::new()) };
                 let from = part.seats.iter().find(|s| s.id == self.id).map(client_texts).unwrap_or_default();
                 // One that is redundant may still run.
-                let running = match state.alive(&self.place, version) {
-                    Some(running) => Ok(running),
-                    None => state.run(&self.hub, &self.place, version, None),
-                };
+                let running = state.alive(&self.place, version);
                 drop(state);
+                let running = running.map_or_else(|| self.hub.run(&self.place, version), Ok);
                 let note = ServiceNote { parcel: Some(parcel), ..ServiceNote::new("message", 0, from) };
                 match running {
                     Ok(running) => {
@@ -609,7 +707,11 @@ impl Guest {
                     Err(why) => page.warn(format!("a message to a service worker is lost: {why}")),
                 }
             }
-            "drop" => texts.iter().for_each(|name| part.shelf.unveil(name)),
+            "drop" => {
+                let shelf = part.shelf.clone();
+                drop(state);
+                shelf.unveil(&texts);
+            }
             _ => return Err("this is not for a page".into()),
         }
         Ok(String::new())
@@ -683,7 +785,11 @@ impl Hub {
                     other.begin(ServiceNote { parcel, ..ServiceNote::new("message", 0, Vec::new()) }, false);
                 }
             }
-            "drop" => texts.iter().for_each(|name| part.shelf.unveil(name)),
+            "drop" => {
+                let shelf = part.shelf.clone();
+                drop(state);
+                shelf.unveil(texts);
+            }
             "update" | "unregister" => {
                 drop(state);
                 self.wish(place, what, first, id, jobs::Whom::Worker(running.clone()));

@@ -50,8 +50,11 @@ impl Drop for Dir {
     }
 }
 
-fn shelf(profile: &Profile) -> Shelf {
-    Shelf::open(profile, "https://a.test", &PageSecurity::new(&url("https://a.test/"), &[], None).cache_site())
+fn shelf(profile: &Profile) -> Arc<Shelf> {
+    let site = PageSecurity::new(&url("https://a.test/"), &[], None).cache_site();
+    let shelf = Shelf::new(Place { origin: "https://a.test".into(), site }, Weak::new());
+    shelf.load(profile);
+    Arc::new(shelf)
 }
 
 /// Has a worker run for a page of `SITE`, as if it was installed.
@@ -228,21 +231,26 @@ fn an_active_version_and_one_that_waits_are_both_kept() {
     let dir = Dir::new("two-versions");
     {
         let profile = crate::open_profile(&dir.0, None).unwrap();
-        let mut shelf = shelf(&profile);
+        let shelf = shelf(&profile);
         let (one, two) = (version(5, Phase::Activated, "1"), version(6, Phase::Installed, "2"));
-        assert!(shelf.keep(&registration([None, None, Some(5)]), Some(&one), None, None));
-        assert!(shelf.keep(&registration([None, Some(6), Some(5)]), Some(&one), Some(&two), None));
+        shelf.keep(&registration([None, None, Some(5)]), Some(&one), None, None);
+        assert!(!shelf.is_settled());
+        assert_eq!(shelf.settle().iter().map(|w| w.0).collect::<Vec<_>>(), [5]);
+        assert!(shelf.is_settled());
+        shelf.keep(&registration([None, Some(6), Some(5)]), Some(&one), Some(&two), None);
+        assert_eq!(shelf.settle().iter().map(|w| w.0).collect::<Vec<_>>(), [5, 6]);
     }
     {
         let profile = crate::open_profile(&dir.0, None).unwrap();
-        let mut shelf = shelf(&profile);
-        let (registrations, versions) = shelf.load();
+        let shelf = shelf(&profile);
+        let (registrations, versions) = shelf.load(&profile);
         assert_eq!(registrations.iter().map(|r| r.slots).collect::<Vec<_>>(), [[None, Some(6), Some(5)]]);
         let phase = |id: u32| versions.iter().find(|v| v.id == id).map(|v| v.phase);
         assert_eq!((phase(5), phase(6)), (Some(Phase::Activated), Some(Phase::Installed)));
         assert!(shelf.scripts(5).is_some() && shelf.scripts(6).is_some());
         // The second one takes over.
-        assert!(shelf.keep(&registration([None, None, Some(6)]), Some(&version(6, Phase::Activating, "2")), None, Some(5)));
+        shelf.keep(&registration([None, None, Some(6)]), Some(&version(6, Phase::Activating, "2")), None, Some(5));
+        // Whoever reads finds what is still to be written.
         assert!(shelf.scripts(5).is_none());
     }
     // The browser has ended while it was being activated. That goes on when
@@ -290,6 +298,55 @@ fn bodies_that_no_cache_has_go_after_a_restart() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(has("new"));
+    running.end();
+}
+
+#[test]
+fn a_slow_disk_holds_up_only_who_needs_it() {
+    let c = client(Profile::ephemeral());
+    let page = PageSecurity::new(&url("https://a.test/"), &[], None);
+    let (hub, place, running) = run(&c, &page, "0");
+    let shelf = hub.shelf(&place).unwrap();
+    let busy = shelf.busy();
+    // The worker wants a copy of a body, and one that was just installed is written down.
+    let (theirs, to) = (running.clone(), Arc::downgrade(&hub));
+    let copies = std::thread::spawn(move || theirs.on_note(ServiceNote::new("keep", 7, vec!["old".into(), "new".into()]), &to));
+    let (theirs, at) = (hub.clone(), place.clone());
+    let writes = std::thread::spawn(move || {
+        let _later = Later(&theirs, &at);
+        let state = &mut *lock(&theirs.state);
+        let part = state.parts.get(&at).unwrap();
+        part.shelf.keep(&part.registrations[0], part.versions.get(&5), None, None);
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    // Meanwhile the hub is there for all others, and for the documents of this site.
+    // The page itself stays here, as its end waits for what is to be written.
+    let (theirs, same) = (c.clone(), page.clone());
+    in_time(move || {
+        welcome(&theirs, &PageSecurity::new(&url("https://b.test/"), &[], None), false);
+        same.guest().unwrap().told(ServiceNote::new("list", 1, Vec::new()), &same).unwrap();
+        drop(lock(&hub.state));
+    });
+    assert!(!copies.is_finished() && !writes.is_finished());
+    drop(busy);
+    copies.join().unwrap();
+    writes.join().unwrap();
+    assert!(shelf.is_settled() && shelf.scripts(5).is_some());
+    running.end();
+}
+
+#[test]
+fn what_is_read_while_the_user_removes_it_does_not_come_back() {
+    let c = client(Profile::ephemeral());
+    let page = PageSecurity::new(&url("https://a.test/"), &[], None);
+    let (hub, place, running) = run(&c, &page, "0");
+    let old = hub.shelf(&place).unwrap();
+    clear(c.profile(), &|_, _| true);
+    assert!(old.is_closed() && hub.shelf(&place).is_none());
+    let state = hub.open(c.profile(), &place, None);
+    let part = state.parts.get(&place).unwrap();
+    assert!(!Arc::ptr_eq(&part.shelf, &old) && part.registrations.is_empty());
+    drop(state);
     running.end();
 }
 
