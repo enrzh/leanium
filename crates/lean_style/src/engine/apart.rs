@@ -1,6 +1,6 @@
 //! Styles of pseudo-elements that a [`StyleMap`] does not keep, for scripts
-//! that ask: `::placeholder`, `::selection`, and `::marker` or `::backdrop` of
-//! elements that show none. Almost every page has a rule for `::selection`
+//! that ask: `::selection`, and `::marker`, `::placeholder` or `::backdrop` of
+//! elements that have none. Almost every page has a rule for `::selection`
 //! that applies to all of its elements, and almost nobody wants to know.
 
 use std::cell::RefCell;
@@ -13,7 +13,7 @@ use super::{
 };
 use crate::map::StyleMap;
 use crate::properties::{ComputedStyle, PropertyId};
-use crate::selector::PseudoElement;
+use crate::selector::{is_text_control, PseudoElement};
 use crate::{SheetSet, StyleContext};
 
 /// The answers since the styles changed last: the element, the pseudo-element
@@ -60,7 +60,8 @@ impl StyleMap {
             PseudoElement::After => return self.after(id).cloned(),
             PseudoElement::FirstLetter => return self.first_letter(id).cloned(),
             PseudoElement::FirstLine => return self.first_line(id).cloned(),
-            PseudoElement::Marker => self.marker(id),
+            PseudoElement::Marker if !is_text_control(doc, id) => self.marker(id),
+            PseudoElement::Placeholder => self.placeholder(doc, id),
             PseudoElement::Backdrop => self.backdrop(id),
             _ => None,
         };

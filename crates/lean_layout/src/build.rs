@@ -1431,6 +1431,7 @@ impl<'a> Builder<'a> {
                     rows: number(a::ROWS).unwrap_or(2.0).clamp(1.0, 1000.0),
                     measure: (0, 0),
                     value: 0.0,
+                    hint: NONE,
                 };
                 self.control(node, style, class, c, &text, gray);
             }
@@ -1452,6 +1453,7 @@ impl<'a> Builder<'a> {
                     rows: 0.0,
                     measure: (0, 0),
                     value,
+                    hint: NONE,
                 };
                 self.control(node, style, class, c, "", false);
             }
@@ -1553,6 +1555,7 @@ impl<'a> Builder<'a> {
             rows: 1.0,
             measure: (0, 0),
             value: 0.0,
+            hint: NONE,
         };
         let checked = f32::from(u8::from(attr(a::CHECKED).is_some()));
         match kind.as_str() {
@@ -1654,6 +1657,7 @@ impl<'a> Builder<'a> {
             rows: 1.0,
             measure,
             value: 0.0,
+            hint: NONE,
         };
         self.control(node, style, class, c, &label(chosen.or(first)), false);
     }
@@ -1663,16 +1667,35 @@ impl<'a> Builder<'a> {
         node: NodeId,
         style: u32,
         class: Class,
-        c: Control,
-        text: &str,
-        gray: bool,
+        mut c: Control,
+        mut text: &str,
+        is_hint: bool,
     ) {
+        let map = self.map;
+        let own = map.placeholder(self.doc, node).filter(|_| is_hint && !text.is_empty());
+        if let Some(st) = own {
+            c.hint = self.intern(st);
+            if st.layout.display == Display::None {
+                text = "";
+            }
+        }
         let i = push(&mut self.tree.controls, c);
         let id = self.leaf(Kind::Control, i, node, style, class);
         if id == NONE || text.is_empty() {
             return;
         }
-        let inner = self.derive(style, if gray { GRAY } else { BLOCK });
+        let (mut inner, mut lines) = (style, NONE);
+        if c.hint != NONE {
+            inner = self.adapt(c.hint, false);
+            if decorates(&self.styles[c.hint as usize]) {
+                let d = Deco {
+                    parent: NONE,
+                    style: c.hint,
+                };
+                lines = push(&mut self.tree.decos, d);
+            }
+        }
+        let inner = self.derive(inner, if c.hint != NONE { HINT } else { BLOCK });
         let mut rec = BoxRec::new(Kind::Block, inner, None);
         rec.parent = id;
         rec.flags |= BFC;
@@ -1681,7 +1704,7 @@ impl<'a> Builder<'a> {
         // A context of its own, so that it does not disturb the open ones.
         let outer = std::mem::take(&mut self.ctx);
         self.ctx.push(Ctx::new(child, inner, Kind::Block));
-        self.text_run(text, inner, NONE, None, None);
+        self.text_run(text, inner, lines, None, None);
         self.close_ctx();
         self.ctx = outer;
     }
@@ -2876,8 +2899,8 @@ const TABLE: u8 = 1;
 const ROW: u8 = 2;
 const CELL: u8 = 3;
 const INLINE: u8 = 4;
-/// Placeholder text.
-const GRAY: u8 = 5;
+/// What is in a control with a `::placeholder`, by the style of that.
+const HINT: u8 = 5;
 /// The triangle of a closed and of an open `<summary>`.
 const CLOSED: u8 = 6;
 const OPENED: u8 = 7;
@@ -3367,7 +3390,7 @@ pub fn is_plain(derived: &Derived, style: u32) -> bool {
     derived.contains_key(&(style, IS_PLAIN))
 }
 
-/// The style of an anonymous box, or of placeholder text.
+/// The style of an anonymous box, or of what is in a control.
 pub fn derive(
     styles: &mut Vec<Rc<ComputedStyle>>,
     derived: &mut Derived,
@@ -3400,6 +3423,7 @@ pub fn derive(
         return i;
     }
     let inside = Turn::inside(parent);
+    let opacity = parent.rare.opacity.clamp(0.0, 1.0);
     let mut st = parent.anonymous_child(match variant {
         CLOSED | OPENED | DISC | CIRCLE | SQUARE => Display::InlineBlock,
         TABLE => Display::Table,
@@ -3408,8 +3432,14 @@ pub fn derive(
         INLINE => Display::Inline,
         _ => Display::Block,
     });
-    if variant == GRAY {
-        Rc::make_mut(&mut st.text).color = Rgba::rgb(117, 117, 117);
+    // It is only text, so it can fade without a layer.
+    if variant == HINT && opacity < 1.0 {
+        let text = Rc::make_mut(&mut st.text);
+        text.color.a = (f32::from(text.color.a) * opacity).round() as u8;
+        if text.color.a == 0 {
+            // Neither lines nor shadows, whatever their colours are.
+            text.visibility = lean_style::Visibility::Hidden;
+        }
     }
     if inside != Turn::None {
         Rc::make_mut(&mut st.layout).turn = inside as u8;

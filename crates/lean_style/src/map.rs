@@ -274,6 +274,13 @@ impl StyleMap {
         self.at(self.pseudo(id)?.styles[2])
     }
 
+    /// The style of the `::placeholder` of an `<input>` or a `<textarea>`,
+    /// whether it is shown or not.
+    pub fn placeholder(&self, doc: &Document, id: NodeId) -> Option<&Rc<ComputedStyle>> {
+        // Where others have that of `::marker`.
+        self.marker(id).filter(|_| crate::selector::is_text_control(doc, id))
+    }
+
     /// The style of the `::backdrop` of an element in the top layer.
     pub fn backdrop(&self, id: NodeId) -> Option<&Rc<ComputedStyle>> {
         match self.has_seldom() {

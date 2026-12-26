@@ -1,10 +1,11 @@
 //! What few pages set about the look of text; see `looks.rs`.
 
+use lean_dom::NodeId;
 use lean_paint::{Color, Command, FontFeature, PositionedGlyph, Rect};
 use lean_style::StyleChange;
 
 use crate::random::Live;
-use crate::tests::{page, Page};
+use crate::tests::{fonts, page, Page};
 
 /// The width of a text with some style.
 fn width(style: &str, text: &str) -> f32 {
@@ -560,4 +561,74 @@ fn empty_parts_of_cloned_boxes_have_no_line() {
     let without = high("");
     assert_eq!(high("<b></b>"), without);
     assert!(high("<b>x</b>") > without + 5.0);
+}
+
+/// Size, colour, and whether there is a line, of all texts.
+fn hints(list: &lean_paint::DisplayList) -> Vec<(f32, [u8; 4], bool)> {
+    let all = list.text_runs().iter();
+    all.map(|r| {
+        let c = r.color;
+        (r.size, [c.r, c.g, c.b, c.a], list.decoration(r).is_some())
+    })
+    .collect()
+}
+
+#[test]
+fn placeholders_have_a_style() {
+    let of = |css: &str, field: &str| {
+        let style = format!("<style>input,textarea{{font-size:10px;color:blue}} {css}</style>");
+        hints(&page(&(style + field)).paint())
+    };
+    let (gray, blue) = ([117, 117, 117, 255], [0, 0, 255, 255]);
+    for field in ["<input placeholder=x>", "<textarea placeholder=x></textarea>"] {
+        assert_eq!(of("", field), [(10.0, gray, false)]);
+        let css = "::marker{color:lime} ::placeholder{color:red;font-size:2em;text-decoration:underline}";
+        assert_eq!(of(css, field), [(20.0, [255, 0, 0, 255], true)]);
+        let css = "::-webkit-input-placeholder{color:rgb(9,9,9);opacity:.5}";
+        assert_eq!(of(css, field), [(10.0, [9, 9, 9, 128], false)]);
+        for gone in ["opacity:0", "display:none", "visibility:hidden", "color:transparent"] {
+            let seen = of(&format!("::placeholder{{{gone}}}"), field);
+            assert!(seen.iter().all(|h| h.1[3] == 0), "{gone} {seen:?}");
+        }
+    }
+    let red = "::placeholder{color:red}";
+    assert_eq!(of(red, "<input placeholder=x value=y>"), [(10.0, blue, false)]);
+    assert_eq!(of(red, "<input type=button placeholder=x value=y>").len(), 1);
+    // Only of the element it is about.
+    let css = "li::placeholder,li::marker{color:red} .a::placeholder{color:lime}";
+    assert_eq!(of(css, "<input placeholder=x>"), [(10.0, gray, false)]);
+}
+
+/// Another look comes without anything else of the page, and goes with a value.
+#[test]
+fn placeholders_follow_the_rules() {
+    let html = "<!DOCTYPE html><style>input{font-size:10px;color:blue} .a::placeholder{color:red}\
+         .b::placeholder{opacity:.5;font-size:20px} .c{color:lime} .d::placeholder{display:none}</style>\
+         <input id=x size=9 placeholder=hint>";
+    let mut l = Live::new(html);
+    let root = l.doc.document_element().unwrap();
+    let is = |n: &NodeId| l.doc.tag(*n) == Some(lean_dom::atoms::INPUT);
+    let x = l.doc.descendants(root).find(is).unwrap();
+    let (gray, lime) = ([117, 117, 117, 255], [0, 255, 0, 255]);
+    let steps = [
+        ("class", "a", vec![(10.0, [255, 0, 0, 255], false)]),
+        ("class", "b", vec![(20.0, [117, 117, 117, 128], false)]),
+        ("class", "c", vec![(10.0, gray, false)]),
+        ("class", "d", vec![]),
+        ("class", "c", vec![(10.0, gray, false)]),
+        ("value", "v", vec![(10.0, lime, false)]),
+        ("class", "c a", vec![(10.0, lime, false)]),
+        ("value", "", vec![(10.0, [255, 0, 0, 255], false)]),
+        ("class", "", vec![(10.0, gray, false)]),
+    ];
+    for (name, value, want) in steps {
+        l.change(|doc| {
+            let c = StyleChange::attribute(doc, x, name);
+            doc.set_attr(x, name, value).unwrap();
+            vec![c]
+        });
+        assert_eq!(l.difference(), None, "{name}={value}");
+        let list = l.page.display_list(&fonts(), Rect::new(0.0, 0.0, 800.0, 600.0));
+        assert_eq!(hints(&list), want, "{name}={value}");
+    }
 }

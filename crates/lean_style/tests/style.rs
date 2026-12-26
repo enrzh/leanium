@@ -5874,3 +5874,31 @@ fn geometry_and_presentation_of_svg() {
     assert_eq!(style("b").layout.display, Display::None);
     assert_eq!(style("c").text.font_size, 16.0);
 }
+
+#[test]
+fn only_controls_with_text_have_a_placeholder() {
+    let doc = parse_html(
+        b"<!doctype html><style>::placeholder { color: teal; direction: rtl } ::marker { color: red }
+          input:focus::placeholder { color: lime }</style><input><textarea></textarea><li>x</li>",
+        Some("utf-8"),
+    );
+    let cx = StyleContext::new(1000.0, 500.0);
+    let sheets = collect_sheets(&doc, &cx);
+    let map = compute_styles(&doc, &cx, &sheets);
+    let node = |tag: &str| {
+        let mut all = doc.descendants(doc.root());
+        all.find(|&n| doc.tag_name(n) == Some(tag)).unwrap()
+    };
+    let color = |s: Option<&std::rc::Rc<ComputedStyle>>| property_value(s?, "color");
+    for tag in ["input", "textarea"] {
+        let style = map.placeholder(&doc, node(tag));
+        assert_eq!(color(style).as_deref(), Some("rgb(0, 128, 128)"));
+        assert_eq!(property_value(style.unwrap(), "direction").as_deref(), Some("ltr"));
+        // Which it does not show, but scripts may ask.
+        let marker = map.pseudo_style(&doc, &cx, &sheets, node(tag), "marker");
+        assert_eq!(color(marker.as_ref()).as_deref(), Some("rgb(255, 0, 0)"));
+        assert!(map.pseudo_style(&doc, &cx, &sheets, node(tag), "selection").is_none());
+    }
+    assert!(map.placeholder(&doc, node("li")).is_none());
+    assert_eq!(color(map.marker(node("li"))).as_deref(), Some("rgb(255, 0, 0)"));
+}

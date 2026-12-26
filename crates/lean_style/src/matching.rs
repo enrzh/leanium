@@ -21,7 +21,7 @@ use crate::hints::hint_key;
 use crate::map::PSEUDOS;
 use crate::rules::{AtomCache, FastMap, Rank, Rule, RuleSet};
 use crate::scope::{Shadows, CONTEXT, MAX_CONTEXTS, OWN, OWN_CONTEXT};
-use crate::selector::{ElementRef, Kids, PseudoElement, Selectors, Tree};
+use crate::selector::{is_text_control, ElementRef, Kids, PseudoElement, Selectors, Tree};
 use crate::within::{self, RootCache, Scopes, Within};
 
 /// Numbered lists of blocks in cascade order. Number 0 is the empty list.
@@ -278,7 +278,7 @@ impl<'a> Matcher<'a> {
             ranks: &mut self.ranks,
         };
         search.run(rules.for_any(self.attrs), &self.buckets, &rules.buckets);
-        if !rules.backdrop.is_empty() && self.tree.is_on_top(id) {
+        if !rules.backdrop.is_empty() && (self.tree.is_on_top(id) || is_text_control(self.tree.doc, id)) {
             search.run(&rules.backdrop, &[], &[]);
         }
     }
@@ -467,6 +467,13 @@ impl<const FLAT: bool> Search<'_, '_, FLAT> {
                         matches_if(all, rule, self.element, &mut rank, &mut cx)
                     };
                     if is_match {
+                        // They have the same list.
+                        if let Some(p @ (PseudoElement::Marker | PseudoElement::Placeholder)) = rule.pseudo {
+                            let ElementRef { tree, id } = self.element;
+                            if is_text_control(tree.doc, id) != (p == PseudoElement::Placeholder) {
+                                continue;
+                            }
+                        }
                         let list = match rule.pseudo {
                             None => 0,
                             Some(PseudoElement::Before) => 1,

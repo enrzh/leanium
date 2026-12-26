@@ -956,6 +956,7 @@ const FOUND_LATER: [u64; 39] = [
 
 /// For documents with a top layer.
 const BACKDROPS: &str = "<style>[style*=green]::backdrop{background:red;inset:10px} \
+    ::placeholder{font-size:20px;text-decoration:underline} [style*=color]::placeholder{opacity:.5;color:red} \
     [style*=opacity]::backdrop{display:none} b::backdrop{position:absolute;border:3px solid} \
     li:popover-open{display:list-item} [style*=float]{position:absolute}</style>";
 
