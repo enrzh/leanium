@@ -380,7 +380,9 @@ pub fn resolver(hosts: Vec<(String, std::net::IpAddr)>, only: bool) -> lean_net:
             return None;
         }
         let host = host.trim_start_matches('[').trim_end_matches(']');
-        let local = host.eq_ignore_ascii_case("localhost") || host.parse().is_ok_and(|ip: std::net::IpAddr| ip.is_loopback());
+        // All names below `localhost` are this machine for the network, too.
+        let name = host.to_ascii_lowercase();
+        let local = name == "localhost" || name.ends_with(".localhost") || host.parse().is_ok_and(|ip: std::net::IpAddr| ip.is_loopback());
         (!local).then(Vec::new)
     })
 }

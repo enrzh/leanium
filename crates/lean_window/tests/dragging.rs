@@ -60,21 +60,21 @@ fn things_are_dragged_and_dropped() {
     std::fs::write(&file, "words").unwrap();
     let file = file.display();
     let open = format!("open http://127.0.0.1:{port}/\nwait-loaded\nwait-idle\n");
-    let alone = "eval document.title = /top|outer/.test(document.title) ? 'leaked' : 'fine'\nexpect-title fine\n";
+    let alone = "eval document.title = /top|outer/.test(document.title) ? 'leaked' : 'fine'\nwait-idle\nexpect-title fine\n";
     let script = [
         // Into the place, into the field, and where nobody takes it.
         format!("{open}drag 20 90 20 170\nwait-idle\nexpect-title top drop=secret=false end=copy\n"),
         format!("{open}drag 20 90 100 134\nwait-idle\nexpect-title top insertFromDrop=secret end=copy\n"),
         format!("{open}drag 20 90 400 90\nwait-idle\nexpect-title end=none\n"),
         // The page around a frame does not get what is dropped there.
-        format!("{open}drag 20 90 20 260\nwait-idle\nexpect-title inner=secret=\nexpect-title end=copy\neval document.title.includes('top') && (document.title = 'told')\nexpect-title inner\n"),
+        format!("{open}drag 20 90 20 260\nwait-idle\nexpect-title inner=secret=\nexpect-title end=copy\neval document.title.includes('top') && (document.title = 'told')\nwait-idle\nexpect-title inner\n"),
         // Files.
         format!("{open}drop-file 20 170 {file}\nwait-idle\nexpect-title file=a b.txt=words\n"),
         format!("{open}drop-file 20 260 {file}\nwait-idle\nexpect-title inner=a b.txt=words\n"),
         // In a frame in a frame only that gets it, and beside it only the one around it.
         format!("{open}drop-file 20 340 {file}\nwait-idle\nexpect-title inner=a b.txt=words\n{alone}"),
         format!("{open}drag 20 90 20 340\nwait-idle\nexpect-title inner=secret=\n{alone}"),
-        format!("{open}drop-file 20 390 {file}\nwait-idle\nexpect-title outer=a b.txt=words\neval document.title = /top|inner/.test(document.title) ? 'leaked' : 'fine'\nexpect-title fine\n"),
+        format!("{open}drop-file 20 390 {file}\nwait-idle\nexpect-title outer=a b.txt=words\neval document.title = /top|inner/.test(document.title) ? 'leaked' : 'fine'\nwait-idle\nexpect-title fine\n"),
         "quit\n".to_owned(),
     ]
     .concat();
