@@ -909,6 +909,13 @@ pub trait JsHost {
         None
     }
 
+    /// How much larger an element is because of the `zoom` of it and of what is
+    /// around it: `offsetWidth` and the like are told without that.
+    fn zoom(&mut self, view: &DomView, node: NodeId) -> f64 {
+        let _ = (view, node);
+        1.0
+    }
+
     /// The next element that clips `node` because of its `overflow`,
     /// `clip-path` or paint containment, along the chain of containing blocks:
     /// a `position: fixed` element has none, and an absolutely positioned one

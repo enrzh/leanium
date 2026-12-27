@@ -1603,10 +1603,17 @@ impl Document {
         )
     }
 
-    /// Puts something into an input or textarea. With `None` the default counts again, as after a reset.
+    /// Whether a `<select>` that drops down shows nothing as long as no option is marked, as
+    /// after `selectedIndex = -1`. Otherwise that is its first one.
+    pub fn shows_no_option(&self, select: NodeId) -> bool {
+        self.tag(select) == Some(atoms::SELECT) && self.typed.contains_key(&select)
+    }
+
+    /// Puts something into an input or textarea; for a `<select>` see [`Self::shows_no_option`]. With `None` the default counts again, as after a reset.
     /// Logged as a change of the attribute `value`, since the same depends on both.
     pub fn set_typed_value(&mut self, id: NodeId, value: Option<&str>) -> Result<(), DomError> {
-        if !matches!(self.tag(id), Some(atoms::INPUT | atoms::TEXTAREA)) || !self.is_html_element(id) {
+        let takes = matches!(self.tag(id), Some(atoms::INPUT | atoms::TEXTAREA | atoms::SELECT));
+        if !takes || !self.is_html_element(id) {
             return Err(DomError::WrongKind);
         }
         match value {

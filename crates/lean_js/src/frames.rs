@@ -1759,7 +1759,7 @@ fn set_current_value(scope: Scope, args: Args, _rv: Ret) {
     }
     let before = state.doc.current_value(node).map(str::to_owned);
     // The default of a <textarea> is its text, so there is nothing to compare with.
-    let area = state.doc.tag(node) == Some(lean_dom::atoms::TEXTAREA);
+    let area = matches!(state.doc.tag(node), Some(lean_dom::atoms::TEXTAREA | lean_dom::atoms::SELECT));
     if state.doc.set_typed_value(node, text.as_deref()).is_ok()
         && (area || state.doc.current_value(node) != before.as_deref())
     {

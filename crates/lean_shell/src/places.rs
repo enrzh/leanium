@@ -251,6 +251,12 @@ impl Places<'_> {
         Some(((view.width, view.height), None))
     }
 
+    /// See [`JsHost::zoom`](lean_js::JsHost::zoom). Never nothing.
+    pub fn zoom(&self, node: NodeId) -> f64 {
+        let zoom = f64::from(self.layout.zoom_of(node, &mut self.index.borrow_mut()));
+        if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 }
+    }
+
     /// See [`JsHost::element_layout`](lean_js::JsHost::element_layout).
     pub fn layout_of(&self, node: NodeId) -> Option<ElementLayout> {
         let bounds = self.bounds(node)?;

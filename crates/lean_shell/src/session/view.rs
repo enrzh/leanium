@@ -1118,6 +1118,10 @@ impl JsHost for LiveHost {
         true
     }
 
+    fn zoom(&mut self, dom: &DomView, node: NodeId) -> f64 {
+        self.ask(dom, |p| Some(p.zoom(node))).unwrap_or(1.0)
+    }
+
     fn element_layout(&mut self, dom: &DomView, node: NodeId) -> Option<ElementLayout> {
         self.reveal(dom, node);
         self.ask(dom, |p| p.layout_of(node))

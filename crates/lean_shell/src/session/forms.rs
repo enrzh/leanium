@@ -211,11 +211,13 @@ fn option_value(doc: &Document, option: NodeId) -> String {
     }
 }
 
-/// The option a drop-down list shows: the last one selected, or the first.
+/// The option a drop-down list shows: the last one selected, or the first, unless script
+/// wants none.
 pub(crate) fn chosen(doc: &Document, select: NodeId) -> Option<NodeId> {
     let all = options(doc, select);
     let selected = all.iter().rev().find(|&&o| doc.attr(o, a::SELECTED).is_some());
-    selected.or_else(|| all.iter().find(|&&o| !is_disabled(doc, o))).copied()
+    let first = || all.iter().find(|&&o| !is_disabled(doc, o) && !doc.shows_no_option(select));
+    selected.or_else(first).copied()
 }
 
 /// The root of the tree a node is in: the document or a shadow root.

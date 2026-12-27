@@ -176,6 +176,10 @@ pub struct RestyleResult {
     /// element or its font size changed, or because the changes affect most of
     /// a large document, which is faster with several threads.
     pub full: bool,
+    /// Custom properties of elements that are not listed are different, which
+    /// nothing in the style sheets looks at there. Whoever reads them from the
+    /// styles has to look again.
+    pub silent: bool,
 }
 
 impl RestyleResult {
@@ -731,6 +735,7 @@ impl StyleMap {
             Err(before) => {
                 let mut all = self.restyle_whole(doc, cx, sheets);
                 all.merge(before);
+                all.silent = true;
                 return all;
             }
         };
@@ -745,6 +750,7 @@ impl StyleMap {
         // Something asks a container what nothing asked before.
         let mut all = self.restyle_with(doc, cx, sheets, &[], &asked);
         all.restyled += result.restyled;
+        all.silent |= result.silent;
         all.merge(result.changed);
         all
     }
@@ -808,6 +814,7 @@ impl StyleMap {
             changed: Vec::new(),
             restyled: self.elements,
             full: true,
+            silent: false,
         };
         for (i, &new) in self.index.iter().enumerate() {
             let Some(id) = NodeId::from_index(i).filter(|_| new != NONE) else {
@@ -1071,6 +1078,7 @@ impl StyleMap {
                     let found = self.shift_below(tree, styler, &mut marks, cur, change, &names);
                     if let Some(users) = found {
                         inner = Children::Marked;
+                        result.silent = true;
                         if users > 0 && !dense {
                             marks.links.sort_unstable();
                             // The links that are still to come have moved.

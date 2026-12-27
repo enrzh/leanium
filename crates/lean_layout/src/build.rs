@@ -1655,6 +1655,7 @@ impl<'a> Builder<'a> {
             value: 0.0,
             hint: NONE,
         };
+        let first = first.filter(|_| !doc.shows_no_option(node));
         self.control(node, style, class, c, &label(chosen.or(first)), false);
     }
 

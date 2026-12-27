@@ -505,6 +505,46 @@ fn lists() {
 
 /// Neither a control of that name nor a method of the page is in the way.
 #[test]
+fn a_list_can_show_nothing() {
+    let html = "<form id=f action='https://f.test/s'><input name=q value=1><select id=s name=s><option>One<option>Two</select></form>";
+    with(html, |p| {
+        assert!(p.shows("One"));
+        assert_eq!(p.eval("s.selectedIndex = -1; [s.value, s.selectedIndex, s.selectedOptions.length].join()"), ",-1,0");
+        assert!(!p.shows("One") && !p.shows("Two"));
+        p.eval("f.submit()");
+        assert_eq!(p.navigations(), [("https://f.test/s?q=1".into(), false)]);
+        // Until something is chosen, or the form is as it was.
+        assert_eq!(p.eval("s.selectedIndex = 1; s.value"), "Two");
+        assert!(p.shows("Two"));
+        assert_eq!(p.eval("s.selectedIndex = -1; f.reset(); s.value"), "One");
+        assert!(p.shows("One"));
+    });
+}
+
+#[test]
+fn sizes_are_told_without_zoom() {
+    let html = "<body style='margin:0'><div id=o style='zoom:2;position:relative'>\
+        <div id=a style='width:100px;height:40px;margin-left:10px;border:1px solid;overflow:auto'><p style='margin:0;height:300px'></div></div>";
+    with(html, |p| {
+        assert_eq!(p.eval("[a.offsetWidth, a.offsetHeight, a.offsetLeft, a.clientWidth, a.scrollHeight].join()"), "102,42,10,100,300");
+        assert_eq!(p.eval("[a.currentCSSZoom, document.body.currentCSSZoom, a.getBoundingClientRect().width].join()"), "2,1,204");
+        assert_eq!(p.eval("a.scrollTop = 30; a.scrollTop"), "30");
+        assert_eq!(p.eval("a.scrollTop = 9999; a.scrollTop"), "260");
+        assert_eq!(p.eval("document.createElement('p').currentCSSZoom"), "1");
+    });
+}
+
+#[test]
+fn drawings_follow_variables_in_attributes() {
+    let html = "<style>:root{--c:#f00}</style><p>x</p><svg id=s width=20 height=20><rect width=20 height=20 fill='var(--c)'/></svg>";
+    with(html, |p| {
+        let before = drawn(p);
+        p.eval("document.documentElement.style.setProperty('--c', '#00f')");
+        assert_ne!(drawn(p), before);
+    });
+}
+
+#[test]
 fn script_submits_a_form_with_a_control_named_submit() {
     let html = "<form id=f action='https://f.test/s'><input name=q value=1><button name=submit value=go id=b>go</button></form>\
         <form id=g action='https://g.test/s'><input name=q value=2></form><script>g.submit = () => document.title = 'own'</script>";

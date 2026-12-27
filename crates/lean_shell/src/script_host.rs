@@ -1770,6 +1770,10 @@ impl JsHost for ShellHost {
         true
     }
 
+    fn zoom(&mut self, view: &DomView, node: NodeId) -> f64 {
+        self.ask(view, |p| Some(p.zoom(node))).unwrap_or(1.0)
+    }
+
     fn element_layout(&mut self, view: &DomView, node: NodeId) -> Option<ElementLayout> {
         self.ask(view, |p| p.layout_of(node))
     }

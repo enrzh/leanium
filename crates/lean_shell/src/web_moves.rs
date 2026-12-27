@@ -91,7 +91,7 @@ impl Captured {
         self.events.append(&mut self.tick.events);
         let mut changed = std::mem::take(&mut self.tick.changed);
         changed.extend(self.tick.composited.drain(..).map(|c| (c.node, Damage::Repaint)));
-        let result = RestyleResult { changed, full: self.tick.full, ..Default::default() };
+        let result = RestyleResult { changed, full: self.tick.full, silent: self.tick.silent, ..Default::default() };
         for_layout(doc, styles, &[], &result, &[])
     }
 

@@ -606,6 +606,7 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add(s, natives, "elementsAt", elements_at);
     add(s, natives, "offset", offset);
     add(s, natives, "offsetSize", offset_size);
+    add(s, natives, "zoomOf", zoom_of);
     add(s, natives, "scrollTo", scroll_to);
     add(s, natives, "scrollIntoView", scroll_into_view);
 }
@@ -732,13 +733,16 @@ fn scroll_box(scope: Scope, args: Args, mut rv: Ret) {
         return;
     };
     let frame = args.get(1).is_true();
-    let found = ask(scope, |host, view| match frame {
-        true => host.scroll_frame(view, node),
-        false => host.scroll_box(view, node),
+    let found = ask(scope, |host, view| {
+        let found = match frame {
+            true => host.scroll_frame(view, node),
+            false => host.scroll_box(view, node),
+        };
+        Some((found?, node.map_or(1.0, |n| host.zoom(view, n))))
     });
-    if let Some(b) = found {
+    if let Some((b, zoom)) = found {
         let ([x, y], [w, h], [left, top, cw, ch]) = (b.offset, b.content, b.client);
-        let values = [x, y, w, h, left, top, cw, ch].map(|v| v8::Number::new(scope, v).into());
+        let values = [x, y, w, h, left, top, cw, ch].map(|v| v8::Number::new(scope, v / zoom).into());
         rv.set(v8::Array::new_with_elements(scope, &values).into());
     }
 }
@@ -924,7 +928,8 @@ fn offset(scope: Scope, args: Args, mut rv: Ret) {
             + host.scroll_frame(view, Some(parent)).map_or(0.0, |b| b.client[axis]);
         Some(own + scrolled - edge)
     });
-    rv.set_int32(value.unwrap_or(0.0).round() as i32);
+    let zoom = ask(scope, |host, view| host.zoom(view, node));
+    rv.set_int32((value.unwrap_or(0.0) / zoom).round() as i32);
 }
 
 /// `offsetSize(element, axis, content)`: `offsetWidth` for 0, `offsetHeight` for
@@ -942,7 +947,18 @@ fn offset_size(scope: Scope, args: Args, mut rv: Ret) {
         Some(b) => b.border_size[if b.vertical { 1 - axis } else { axis }],
         None => host.layout_rect(view, node).map_or(0.0, |r| r[2 + axis]),
     });
-    rv.set_int32(size.round() as i32);
+    let zoom = ask(scope, |host, view| host.zoom(view, node));
+    rv.set_int32((size / zoom).round() as i32);
+}
+
+/// `zoomOf(element)`: `currentCSSZoom`.
+fn zoom_of(scope: Scope, args: Args, mut rv: Ret) {
+    let zoom = match scroller(scope, &args) {
+        Some(Some(node)) => ask(scope, |host, view| host.zoom(view, node)),
+        _ => 1.0,
+    };
+    // It was worked out with less precision than it is told with.
+    rv.set_double((zoom * 1e5).round() / 1e5);
 }
 
 /// `scrollTo(element, x, y, behavior)`
@@ -953,7 +969,10 @@ fn scroll_to(scope: Scope, args: Args, _rv: Ret) {
     let to = [1, 2].map(|i| args.get(i).number_value(scope).unwrap_or(0.0));
     let how = behavior(args.get(3).uint32_value(scope));
     if to.iter().all(|v| v.is_finite()) {
-        ask(scope, |host, view| host.scroll_to(view, node, to, how));
+        ask(scope, |host, view| {
+            let zoom = node.map_or(1.0, |n| host.zoom(view, n));
+            host.scroll_to(view, node, to.map(|v| v * zoom), how)
+        });
     }
 }
 

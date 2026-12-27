@@ -1974,6 +1974,7 @@
     },
     get clientWidth() { return clientBox(this, 6) ?? (isViewport(this) ? innerWidth : Math.round(boxOf(this).width)); },
     get clientHeight() { return clientBox(this, 7) ?? (isViewport(this) ? innerHeight : Math.round(boxOf(this).height)); },
+    get currentCSSZoom() { return native.zoomOf(this); },
     get clientTop() { return clientBox(this, 5) ?? 0; },
     get clientLeft() { return clientBox(this, 4) ?? 0; },
     get scrollWidth() {

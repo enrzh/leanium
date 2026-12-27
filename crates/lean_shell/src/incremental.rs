@@ -181,8 +181,31 @@ pub(crate) fn for_layout(
         }
         !matches!(c, Change::Removed { .. }) || !own
     });
+    if result.silent {
+        drawings.extend(drawings_with_variables(doc));
+    }
     changes.extend(drawings.into_iter().map(Change::Content));
     Some(changes)
+}
+
+/// The drawings with `var()` in an attribute, which no style sheet knows of.
+fn drawings_with_variables(doc: &Document) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    let mut inside: Option<NodeId> = None;
+    let asks = |n: NodeId| {
+        // The long ones are shapes.
+        doc.is_element(n) && doc.attrs(n).any(|a| a.value.len() < 4096 && a.value.contains("var("))
+    };
+    for n in below(doc, doc.root()) {
+        if doc.tag(n) == Some(a::SVG) && doc.ancestors(n).all(|up| doc.tag(up) != Some(a::SVG)) {
+            inside = Some(n);
+        }
+        let Some(outer) = inside.filter(|_| doc.namespace(n) == Some(lean_dom::Namespace::Svg)) else { continue };
+        if out.last() != Some(&outer) && asks(n) {
+            out.push(outer);
+        }
+    }
+    out
 }
 
 /// What is known about the document that styles and layout belong to.

@@ -475,6 +475,10 @@ fn has_choice(doc: &Document, states: &ElementStates, select: NodeId) -> Option<
     let Some(first) = options().next() else {
         return Some(false);
     };
+    // Script wants none.
+    if chosen.is_none() && doc.shows_no_option(select) {
+        return Some(false);
+    }
     let chosen = chosen.unwrap_or(first);
     let is_empty = match doc.attr(chosen, a::VALUE) {
         Some(v) => v.is_empty(),

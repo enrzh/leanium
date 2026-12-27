@@ -233,6 +233,10 @@ impl JsHost for Blank {
         self.shell().is_some_and(|s| s.observes_layout())
     }
 
+    fn zoom(&mut self, view: &DomView, node: NodeId) -> f64 {
+        self.shell().map_or(1.0, |s| s.zoom(view, node))
+    }
+
     fn element_layout(&mut self, view: &DomView, node: NodeId) -> Option<ElementLayout> {
         self.shell()?.element_layout(view, node)
     }

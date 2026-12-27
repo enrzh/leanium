@@ -223,6 +223,8 @@ pub struct Tick {
     /// Everything was styled again, see
     /// [`RestyleResult::full`](crate::RestyleResult::full).
     pub full: bool,
+    /// See [`RestyleResult::silent`](crate::RestyleResult::silent).
+    pub silent: bool,
 }
 
 impl Tick {
@@ -2886,6 +2888,7 @@ impl StyleMap {
         if dirty || !changes.is_empty() {
             let result = self.restyle(doc, cx, sheets, changes);
             out.full = result.full;
+            out.silent = result.silent;
             if out.changed.is_empty() {
                 out.changed = result.changed;
             } else {

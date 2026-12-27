@@ -287,7 +287,7 @@
     const marked = select.querySelectorAll('option[selected]');
     if (select.multiple) return [...each(marked)];
     if (marked.length > 0) return [marked[marked.length - 1]];
-    if (unselected.has(select) || select.size > 1) return [];
+    if (native.currentValue(select, true) !== null || select.size > 1) return [];
     const first = listFind(optionsOf(select), (o) => !o.disabled && !o.parentNode.disabled);
     return first === undefined ? [] : [first];
   };
@@ -299,8 +299,8 @@
     at |= 0;
     const all = optionsOf(select);
     listEach(all, (o, i) => pick(o, i === at));
-    if (at < 0 || at >= all.length) unselected.add(select);
-    else unselected.delete(select);
+    // The document knows of it, for what is painted and sent.
+    native.setCurrentValue(select, at < 0 || at >= all.length ? '' : null);
   };
   const addOption = (select, option, before) => {
     if (before !== null && typeof before !== 'object') before = optionsOf(select)[before | 0] ?? null;
@@ -393,7 +393,7 @@
     const { localName } = e;
     if (localName === 'input') back(e);
     else if (localName === 'select') {
-      unselected.delete(e);
+      native.setCurrentValue(e, null);
       listEach(optionsOf(e), back);
     } else if (localName === 'output' && outputs.has(e)) {
       e.textContent = outputs.get(e);
@@ -1087,7 +1087,6 @@
     HTMLMapElement(p) { string(p, 'name'); },
   };
   const cellLines = 'align ch=char chOff=charoff vAlign';
-  const unselected = new WeakSet();
   const decorate = (name, proto) => {
     members[name]?.(proto);
     inheritStatics(proto);

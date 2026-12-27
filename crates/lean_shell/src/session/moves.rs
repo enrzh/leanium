@@ -340,7 +340,7 @@ impl View {
         m.changed();
         m.events.append(&mut m.tick.events);
         m.events.truncate(MAX_EVENTS);
-        let result = RestyleResult { changed: std::mem::take(&mut m.tick.changed), full: m.tick.full, ..Default::default() };
+        let result = RestyleResult { changed: std::mem::take(&mut m.tick.changed), full: m.tick.full, silent: m.tick.silent, ..Default::default() };
         let changes = for_layout(doc, styles, &[], &result, &[]);
         let layers = &mut m.layers;
         result.changed.iter().for_each(|c| layers.leave(c.0));
