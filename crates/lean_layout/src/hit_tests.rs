@@ -627,3 +627,38 @@ fn selections_in_text_to_the_left() {
     assert_eq!((first.1, last.0), (800.0, whole.0));
     assert!((first.0 - last.1).abs() < 0.01 && first.0 < 799.0);
 }
+
+/// The box of a text is the one around all of its letters.
+#[test]
+fn every_text_has_a_box() {
+    let p = page(
+        "<style>body{margin:0;font:16px/20px sans-serif}</style>\
+         <p style='width:90px'>one two one two <b>two</b> one</p><div dir=rtl>one &#1488;&#1489;</div>\
+         <table><tr><td>one<td>two one</table><div style='height:30px;overflow:auto'>one<br>two</div>\
+         <div style='writing-mode:vertical-rl'>one two one</div><p style='display:none'>gone</p>",
+    );
+    let boxes = p.out.text_boxes();
+    let mut texts = 0;
+    for n in p.doc.descendants(p.doc.root()) {
+        let Some(text) = p.doc.text(n).filter(|_| p.doc.is_text(n)) else {
+            continue;
+        };
+        let to = |offset| TextPosition { node: n, offset };
+        let want = p.out.selection_rects(&p.doc, &fonts(), to(0), to(text.len()));
+        let Some(got) = boxes.get(&(n.index() as u32)) else {
+            assert!(want.iter().all(|r| r.width < 0.5), "{text:?}: {want:?}");
+            continue;
+        };
+        texts += 1;
+        let around = |of: fn(&Rect) -> f32, pick: fn(f32, f32) -> f32| want.iter().map(of).reduce(pick).unwrap();
+        let edges = [
+            (got.x, around(|r| r.x, f32::min)),
+            (got.y, around(|r| r.y, f32::min)),
+            (got.right(), around(|r| r.right(), f32::max)),
+            (got.bottom(), around(|r| r.bottom(), f32::max)),
+        ];
+        // A space at the end of a line may count or not.
+        assert!(edges.iter().all(|(a, b)| (a - b).abs() < 6.0), "{text:?}: {got:?}, {want:?}");
+    }
+    assert!(texts >= 9, "{texts}");
+}

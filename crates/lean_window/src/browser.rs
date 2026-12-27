@@ -48,7 +48,7 @@ use crate::urlbar::{typed, written, LineEdit, Motion};
 use crate::zoom::Way;
 
 #[cfg(target_os = "macos")]
-pub use access::wanted;
+pub use access::{wanted, ReaderWish};
 pub use access::Reading;
 pub use handles::FolderChooser;
 pub use passwords::{Answer, Authenticator};

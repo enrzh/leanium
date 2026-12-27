@@ -91,6 +91,9 @@ pub enum Act {
     Access(bool),
     /// He does this with the node of this number.
     Touch(u32, Touch),
+    /// He writes this into the field of this number in place of what is there, or gives a slider
+    /// this value.
+    Enter { node: u32, text: String },
     /// The words of the edited field are checked, or not: [`Tell::Words`].
     Spell(bool),
     /// The user has chosen this for the word at the caret.
@@ -329,6 +332,12 @@ impl Act {
                 to.u32(*node);
                 touch.write(to);
             }
+            // One that is too long is not sent.
+            Act::Enter { node, text } => {
+                to.u8(75);
+                to.u32(*node);
+                to.text(cut(text, MAX_PASTE));
+            }
             Act::Spell(on) => {
                 to.u8(42);
                 to.bool(*on);
@@ -399,6 +408,7 @@ impl Act {
             60 => Act::FillNew { field: from.u32()?, password: secret(from)? },
             40 => Act::Access(from.bool()?),
             41 => Act::Touch(from.u32()?, Touch::read(from)?),
+            75 => Act::Enter { node: from.u32()?, text: text(from, MAX_PASTE)? },
             42 => Act::Spell(from.bool()?),
             43 => Act::Respell(text(from, MAX_WORD)?),
             44 => {

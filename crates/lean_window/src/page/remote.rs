@@ -1073,7 +1073,7 @@ impl Remote<'_> {
     fn note(&mut self, number: u64, command: &Command) {
         let presses = match command {
             Command::Mouse { kind: MouseKind::Down(_), .. } | Command::Compose { acts: true, .. } => true,
-            Command::Touch(_, Touch::Press) | Command::Respell(_) => true,
+            Command::Touch(_, Touch::Press | Touch::More | Touch::Less) | Command::Enter(..) | Command::Respell(_) => true,
             Command::Key { key, down: true, .. } | Command::Paste { key, .. } => *key != Key::Escape && !key.is_modifier(),
             _ => false,
         };

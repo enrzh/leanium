@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use lean_sys::{RowAction, TitleButtons, WindowReader};
 use lean_window::input::{Key, Mods};
-use lean_window::Browser;
+use lean_window::{Browser, ReaderWish};
 use winit::event_loop::EventLoopProxy;
 use winit::window::Window;
 
@@ -38,10 +38,10 @@ impl Reader {
         }
         browser.read_aloud(true);
         for request in self.0.take_wanted() {
-            if let Some((part, touch)) = lean_window::wanted(&request) {
-                if !browser.reader_wants(part, touch, now) {
-                    return false;
-                }
+            match lean_window::wanted(&request) {
+                Some((part, ReaderWish::Touch(touch))) if !browser.reader_wants(part, touch, now) => return false,
+                Some((part, ReaderWish::Enter(text))) => browser.reader_enters(part, &text, now),
+                _ => {}
             }
         }
         if let Some(reading) = browser.take_reading() {

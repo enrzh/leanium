@@ -28,6 +28,8 @@ const GAP: Duration = Duration::from_millis(120);
 const MOST: usize = 500;
 /// Most letters of a text of the window.
 const LETTERS: usize = 2000;
+/// Longest text that somebody can write into a field at once, in bytes.
+const MOST_ENTERED: usize = 1 << 20;
 
 // The numbers of what is in the window. Those of the page are [`PAGE`] with the page's own.
 const WINDOW: u64 = 1;
@@ -331,7 +333,7 @@ impl Browser {
         match &self.find {
             Some(f) => {
                 p.add(bar, ADDRESS, Role::SearchField, "Find in page", field);
-                p.set(true, state::FOCUSABLE | state::PRESSABLE);
+                p.set(true, state::FOCUSABLE | state::PRESSABLE | state::WRITABLE);
                 p.say(f.edit.text());
                 focus = f.focused.then_some(ADDRESS);
                 p.add(bar, STANDING, Role::Status, "", field);
@@ -342,7 +344,7 @@ impl Browser {
             }
             None => {
                 p.add(bar, ADDRESS, Role::TextField, "Address and search", field);
-                p.set(true, state::FOCUSABLE | state::PRESSABLE);
+                p.set(true, state::FOCUSABLE | state::PRESSABLE | state::WRITABLE);
                 p.say(self.edit.text());
                 focus = focus.or(self.focused.then_some(ADDRESS));
                 if let Some(says) = self.refusals_aloud().filter(|_| self.bar_question().is_none()) {
@@ -398,7 +400,7 @@ impl Browser {
         p.add(dialog, MESSAGE, Role::Text, d.message, d.all);
         if let Some((area, text)) = d.field {
             p.add(dialog, FIELD, Role::TextField, "Answer", area);
-            p.set(true, state::FOCUSABLE);
+            p.set(true, state::FOCUSABLE | state::WRITABLE);
             p.say(text);
         }
         if let Some((area, on)) = d.stop {
@@ -557,28 +559,80 @@ impl Browser {
         open
     }
 
-    fn touch_page(&mut self, number: u32, touch: Touch, now: Instant) {
+    /// Somebody who reads the window writes this into a field in place of what is there, or
+    /// gives a slider this value.
+    pub fn reader_enters(&mut self, id: u64, text: &str, now: Instant) {
+        if !self.access.on || text.len() > MOST_ENTERED {
+            return;
+        }
+        self.access.due = true;
+        self.access.next.get_or_insert(now);
+        if let Some(number) = id.checked_sub(PAGE).and_then(|n| u32::try_from(n).ok()) {
+            if self.is_page_read() {
+                self.leave_bars();
+                self.touch(now);
+                if let Some(s) = self.shown_mut() {
+                    s.acting = s.page.send(Command::Enter(number, text.to_owned()));
+                }
+            }
+            return;
+        }
+        match id {
+            FIELD => self.enter_in_dialog(text),
+            // They are not seen there.
+            ADDRESS if self.fullscreen().is_some() => {}
+            ADDRESS if self.find.is_some() => {
+                if let Some(f) = &mut self.find {
+                    f.edit.select_all();
+                    f.edit.insert(text);
+                    self.toolbar_dirty = true;
+                    self.look_for();
+                }
+            }
+            ADDRESS => {
+                self.close_menu();
+                self.focus_address();
+                self.edit.insert(text);
+                self.suggest();
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the page that was read out is the one that is seen, with nothing above it.
+    fn is_page_read(&self) -> bool {
         let front = self.shown().map(|s| s.page.id);
-        if front.is_none() || front != self.access.told || self.asked().is_some() || self.is_covered() {
+        front.is_some() && front == self.access.told && self.asked().is_none() && !self.is_covered()
+    }
+
+    /// The keyboard is no longer in what belongs to the window.
+    fn leave_bars(&mut self) {
+        self.close_menu();
+        self.choose(None);
+        if let Some(f) = &mut self.find {
+            self.toolbar_dirty |= std::mem::take(&mut f.focused);
+        }
+        if std::mem::take(&mut self.focused) {
+            self.sync_address();
+        }
+    }
+
+    fn touch_page(&mut self, number: u32, touch: Touch, now: Instant) {
+        if !self.is_page_read() {
             return;
         }
         if touch != Touch::Show {
-            self.close_menu();
-            self.choose(None);
-            if let Some(f) = &mut self.find {
-                self.toolbar_dirty |= std::mem::take(&mut f.focused);
-            }
-            if std::mem::take(&mut self.focused) {
-                self.sync_address();
-            }
+            self.leave_bars();
         }
-        match touch {
-            Touch::Press => self.touch(now),
-            _ => self.act(now),
+        let presses = matches!(touch, Touch::Press | Touch::More | Touch::Less);
+        if presses {
+            self.touch(now);
+        } else {
+            self.act(now);
         }
         if let Some(s) = self.shown_mut() {
             let sent = s.page.send(Command::Touch(number, touch));
-            if touch == Touch::Press {
+            if presses {
                 s.acting = sent;
             }
         }
@@ -611,7 +665,7 @@ impl Reading {
 mod for_system {
     use lean_ipc::access::{self, state, Role as Own, Touch};
     use lean_sys::accesskit::{
-        Action, ActionRequest, AriaCurrent, HasPopup, Invalid, Live, Node, NodeId, Rect, Role, Toggled, TreeId, TreeInfo, TreeUpdate,
+        Action, ActionData, ActionRequest, AriaCurrent, HasPopup, Invalid, Live, Node, NodeId, Rect, Role, Toggled, TreeId, TreeInfo, TreeUpdate,
     };
 
     use super::{Reading, PAGE, WINDOW};
@@ -771,6 +825,13 @@ mod for_system {
         if is(state::FOCUSABLE) {
             n.add_action(Action::Focus);
         }
+        if is(state::WRITABLE) {
+            n.add_action(Action::SetValue);
+        }
+        if is(state::ADJUSTABLE) {
+            n.add_action(Action::Increment);
+            n.add_action(Action::Decrement);
+        }
         n.add_action(Action::ScrollIntoView);
         n
     }
@@ -803,11 +864,16 @@ mod for_system {
             }
             if let Some(b) = &self.page {
                 let nodes = &b.tree.nodes;
-                for (own, list) in nodes.iter().zip(children(nodes, PAGE)) {
+                for (i, (own, list)) in nodes.iter().zip(children(nodes, PAGE)).enumerate() {
                     let (dx, dy) = if own.is(state::FIXED) { (0.0, 0.0) } else { b.scroll };
                     let (dx, dy) = (dx + b.aside.0, dy + b.aside.1);
                     let [x, y, w, h] = own.area;
                     let area = [(x - dx) * b.density, (y - dy) * b.density + self.top, w * b.density, h * b.density];
+                    // The page itself is where it is seen: what is below the bars.
+                    let area = match self.parts.first().filter(|_| i == 0).map(|window| window.area) {
+                        Some([_, _, w, h]) => [0.0, self.top, w * self.scale, (h * self.scale - self.top).max(0.0)],
+                        None => area,
+                    };
                     out.push((NodeId(PAGE | u64::from(own.id)), node(own, area, list)));
                 }
             }
@@ -818,17 +884,30 @@ mod for_system {
         }
     }
 
+    /// What somebody wants with a part.
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum ReaderWish {
+        /// See [`Browser::reader_wants`](super::Browser::reader_wants).
+        Touch(Touch),
+        /// See [`Browser::reader_enters`](super::Browser::reader_enters).
+        Enter(String),
+    }
+
     /// What of a part somebody wants, if it is something that the window knows.
-    pub fn wanted(request: &ActionRequest) -> Option<(u64, Touch)> {
-        let touch = match request.action {
-            Action::Click => Touch::Press,
-            Action::Focus => Touch::Focus,
-            Action::ScrollIntoView => Touch::Show,
+    pub fn wanted(request: &ActionRequest) -> Option<(u64, ReaderWish)> {
+        let what = match (request.action, &request.data) {
+            (Action::Click, _) => ReaderWish::Touch(Touch::Press),
+            (Action::Focus, _) => ReaderWish::Touch(Touch::Focus),
+            (Action::ScrollIntoView, _) => ReaderWish::Touch(Touch::Show),
+            (Action::Increment, _) => ReaderWish::Touch(Touch::More),
+            (Action::Decrement, _) => ReaderWish::Touch(Touch::Less),
+            (Action::SetValue, Some(ActionData::Value(text))) => ReaderWish::Enter(text.to_string()),
+            (Action::SetValue, Some(ActionData::NumericValue(value))) => ReaderWish::Enter(value.to_string()),
             _ => return None,
         };
-        (request.target_tree == TreeId::ROOT).then_some((request.target_node.0, touch))
+        (request.target_tree == TreeId::ROOT).then_some((request.target_node.0, what))
     }
 }
 
 #[cfg(target_os = "macos")]
-pub use for_system::wanted;
+pub use for_system::{wanted, ReaderWish};

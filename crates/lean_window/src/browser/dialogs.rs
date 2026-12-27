@@ -267,6 +267,15 @@ impl Browser {
         }
     }
 
+    /// Another text for the field of a prompt.
+    pub(super) fn enter_in_dialog(&mut self, text: &str) {
+        if let Some(a) = self.asked_mut().filter(|a| a.takes_text() && text.len() <= FIELD_BYTES) {
+            a.edit.select_all();
+            a.edit.insert(text);
+            self.dirty = true;
+        }
+    }
+
     /// The primary button went down in the page while something is asked.
     pub(super) fn click_dialog(&mut self) {
         let window = self.size.0 as f32 / self.scale;

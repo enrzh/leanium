@@ -221,7 +221,8 @@ impl Command {
             Command::Drag { drag, .. } => drag.step == lean_ipc::drag::Step::Drop,
             Command::Key { key, down, .. } => *down && *key != Key::Escape && !key.is_modifier(),
             Command::Compose { acts, .. } => *acts,
-            Command::Touch(_, touch) => *touch == Touch::Press,
+            Command::Touch(_, touch) => matches!(touch, Touch::Press | Touch::More | Touch::Less),
+            Command::Enter(..) => true,
             Command::Respell(_) => true,
             _ => false,
         }
@@ -448,6 +449,8 @@ pub enum Command {
     Access(bool),
     /// He does something with the node of this number.
     Touch(u32, Touch),
+    /// He writes this into the node of this number in place of what is there.
+    Enter(u32, String),
     /// The browser checks the words that the user types: [`Update::Words`].
     Spell(bool),
     /// The user has chosen this for the word at the caret.
@@ -2496,6 +2499,7 @@ impl<'a> PageSession<'a> {
             Command::FillNew { field, password } => self.fill_new(field, &password),
             Command::Access(on) => self.read_aloud(on),
             Command::Touch(node, touch) => self.touch_node(node, touch),
+            Command::Enter(node, text) => self.enter_text(node, &text),
             Command::Spell(on) => self.spell(on),
             Command::Respell(word) => self.respell(&word),
             Command::Stage(what) => self.work_stage(what),

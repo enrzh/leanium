@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
 use lean_ipc::access::{state, Touch};
+use lean_sys::accesskit::{Action, Role};
 use lean_window::input::{Key, Mods};
 use lean_window::ui::HEIGHT;
 use lean_window::{Browser, Checker, Options, WhenChecked};
@@ -136,6 +137,21 @@ fn the_window_and_the_page_can_be_read_and_used() {
         t.part("Button", "Done");
         t.wants("TextField", "Name", Touch::Focus);
         t.until("the focus", |t| t.b.title() == "typing" && t.b.reading().unwrap().focused().is_some_and(|f| f.1.name == "Name"));
+        // The page and its texts are somewhere, and a field can be filled.
+        let update = t.b.reading().unwrap().clone().update();
+        let bounds = |role: Role| update.nodes.iter().find(|n| n.1.role() == role).unwrap().1.bounds().unwrap();
+        let page = bounds(Role::RootWebArea);
+        assert_eq!((page.x0, page.y0, page.x1, page.y1), (0.0, f64::from(HEIGHT), f64::from(SIZE.0), f64::from(SIZE.1)));
+        for (id, node) in &update.nodes {
+            if node.role() == Role::Label {
+                let r = node.bounds().unwrap();
+                assert!(r.x1 - r.x0 > 1.0 && r.y1 - r.y0 > 1.0 && r.y0 >= page.y0, "{id:?} {node:?}");
+            }
+        }
+        let field = t.part("TextField", "Name");
+        assert!(update.nodes.iter().any(|n| n.0 .0 == field && n.1.supports_action(Action::SetValue)));
+        t.b.reader_enters(field, "Ada", Instant::now());
+        t.until("the text", |t| t.b.reading().unwrap().find("TextField", "Ada").is_some_and(|f| f.0 == field));
         t.wants("TextField", "Address", Touch::Press);
         t.until("the address", |t| t.b.reading().unwrap().focused().is_some_and(|f| f.1.name.starts_with("Address")));
         t.wants("Button", "New Tab", Touch::Press);
@@ -150,9 +166,20 @@ fn the_window_and_the_page_can_be_read_and_used() {
         t.until("the answer", |t| t.b.title() == "true");
         // What there is not.
         for id in [0, 77, u64::MAX, 1 << 32 | 0xffff_ffff] {
+            t.b.reader_enters(id, "x", Instant::now());
             assert!(t.b.reader_wants(id, Touch::Press, Instant::now()));
         }
     });
+}
+
+#[test]
+fn the_address_can_be_written() {
+    let mut t = Bench::new(false);
+    t.b.read_aloud(true);
+    t.b.open_tab("about:newtab", false, Instant::now());
+    let address = t.part("TextField", "");
+    t.b.reader_enters(address, "example.test/a", Instant::now());
+    t.until("the text", |t| t.b.reading().unwrap().focused().is_some_and(|f| f.1.value == "example.test/a"));
 }
 
 #[test]

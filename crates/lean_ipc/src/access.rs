@@ -252,6 +252,10 @@ pub mod state {
     pub const POPUP: u32 = 1 << 17;
     /// It is the current one of several.
     pub const CURRENT: u32 = 1 << 18;
+    /// Its text or value can be replaced: [`Act::Enter`](crate::act::Act::Enter).
+    pub const WRITABLE: u32 = 1 << 19;
+    /// Its value goes up and down.
+    pub const ADJUSTABLE: u32 = 1 << 20;
 }
 
 /// Whether changes in something are said aloud.
@@ -409,6 +413,10 @@ pub enum Touch {
     Focus,
     /// It is scrolled into view.
     Show,
+    /// Its value goes up a step.
+    More,
+    /// Its value goes down a step.
+    Less,
 }
 
 impl Touch {
@@ -421,6 +429,8 @@ impl Touch {
             0 => Ok(Touch::Press),
             1 => Ok(Touch::Focus),
             2 => Ok(Touch::Show),
+            3 => Ok(Touch::More),
+            4 => Ok(Touch::Less),
             _ => Err(Fault::Value("touch")),
         }
     }

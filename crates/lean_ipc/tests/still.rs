@@ -499,7 +499,7 @@ fn words_about_far_frames() {
 
 #[test]
 fn what_is_read_aloud_and_checked_arrives() {
-    for act in [Act::Access(true), Act::Touch(9, Touch::Press), Act::Touch(9, Touch::Show), Act::Spell(false), Act::Respell("word".into())] {
+    for act in [Act::Access(true), Act::Touch(9, Touch::Press), Act::Touch(9, Touch::Show), Act::Touch(9, Touch::More), Act::Touch(9, Touch::Less), Act::Enter { node: 9, text: "\u{e4}b\n".into() }, Act::Spell(false), Act::Respell("word".into())] {
         there_and_back(Down::Act(act));
     }
     let paste = |text: String, html: String| Act::Paste { key: Key { code: 0, f: 0, text: "v".into() }, mods: 8, text, html };

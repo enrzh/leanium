@@ -372,3 +372,96 @@ fn another_word_goes_where_the_caret_is() {
         assert_eq!(p.eval("i.value + '|' + i.title"), "a word b|insertReplacementText");
     });
 }
+
+/// Also the texts, which have no boxes of their own, and where something is scrolled.
+#[test]
+fn everything_that_is_read_is_somewhere() {
+    let page = "<style>*{margin:0;font:16px/20px Helvetica}</style><h1>Head</h1><p>one <b>two</b> three</p>
+        <div id=s style='height:40px;overflow:auto'><p>in</p><p style='height:200px'>below</p></div>";
+    with(page, |p| {
+        p.eval("s.scrollTop = 20; 1");
+        p.send(Command::Access(true));
+        let tree = p.tree();
+        let of = |text: &str| tree.nodes.iter().find(|n| n.role == Role::Text && n.name.trim() == text).unwrap().area;
+        for text in ["Head", "one", "two", "three", "in", "below"] {
+            let [x, _, w, h] = of(text);
+            assert!(x >= 0.0 && w > 5.0 && h > 5.0, "{text}: {:?}", of(text));
+        }
+        assert!(of("two")[0] >= of("one")[0] + of("one")[2] - 6.0);
+        assert_eq!((of("in")[1], of("below")[1]), (20.0, 40.0));
+    });
+}
+
+#[test]
+fn a_field_can_be_filled_by_who_reads() {
+    let page = "<input id=i value=old maxlength=6 aria-label=Name><textarea id=t aria-label=Text></textarea><input id=r value=no readonly aria-label=Fixed>
+        <input id=p type=password aria-label=Secret><div id=e contenteditable role=textbox aria-label=Free>some <b>text</b></div><script>
+        window.log = []; for (const n of ['beforeinput', 'input', 'change']) document.addEventListener(n, e => log.push(n + ':' + e.target.id + ':' + e.isTrusted), true)</script>";
+    with(page, |p| {
+        let enter = |p: &mut Page, id: u32, text: &str| p.send(Command::Enter(id, text.into()));
+        enter(p, 5, "nobody has asked");
+        p.send(Command::Access(true));
+        let tree = p.tree();
+        let id = |name: &str| named(&tree, name).id;
+        assert!(named(&tree, "Name").is(state::WRITABLE) && named(&tree, "Free").is(state::WRITABLE) && !named(&tree, "Fixed").is(state::WRITABLE));
+        enter(p, id("Name"), "longer than it may be");
+        assert_eq!(p.eval("i.value + '|' + log"), "longer|beforeinput:i:true,input:i:true");
+        enter(p, id("Text"), "two\nlines");
+        assert_eq!(p.eval("t.value + '|' + log[2] + '|' + document.activeElement.id"), "two\nlines|change:i:true|t");
+        enter(p, id("Fixed"), "yes");
+        assert_eq!(p.eval("r.value"), "no");
+        enter(p, id("Secret"), "word");
+        assert_eq!(p.eval("p.value"), "word");
+        enter(p, id("Free"), "new");
+        assert_eq!(p.eval("e.textContent"), "new");
+        for wrong in [0, 1, 7777, u32::MAX] {
+            enter(p, wrong, "x");
+        }
+        // The page may refuse it.
+        p.eval("i.addEventListener('beforeinput', e => e.preventDefault()); 1");
+        enter(p, id("Name"), "x");
+        assert_eq!(p.eval("i.value"), "longer");
+    });
+}
+
+#[test]
+fn a_slider_moves_with_the_pointer_the_keys_and_who_reads() {
+    let page = "<style>*{margin:0}</style><input id=s type=range min=0 max=10 aria-label=Loud style='display:block;width:216px;height:20px'>
+        <input id=n type=number step=0.1 value=0.2 style='display:block;width:216px;height:20px'><input id=d type=range disabled style='display:block;width:216px;height:20px'>
+        <script>window.log = []; for (const n of ['input', 'change']) document.addEventListener(n, e => log.push(n + e.target.value))</script>";
+    with(page, |p| {
+        let mouse = |p: &mut Page, kind, x: f32, y: f32| p.send(Command::Mouse { kind, point: (x, y), mods: Mods::default() });
+        let key = |p: &mut Page, key: Key| p.send(Command::Key { key, mods: Mods::default(), down: true, paste: None });
+        mouse(p, MouseKind::Move, 48.0, 10.0);
+        mouse(p, MouseKind::Down(0), 48.0, 10.0);
+        assert_eq!(p.eval("s.value + '|' + log"), "2|input2");
+        mouse(p, MouseKind::Move, 149.0, 10.0);
+        // Also far beside it.
+        mouse(p, MouseKind::Move, 900.0, 300.0);
+        mouse(p, MouseKind::Up(0), 900.0, 300.0);
+        assert_eq!(p.eval("log.join()"), "input2,input7,input10,change10");
+        mouse(p, MouseKind::Move, 48.0, 10.0);
+        assert_eq!(p.eval("s.value"), "10");
+        for (k, value) in [(Key::Left, "9"), (Key::Up, "10"), (Key::Up, "10"), (Key::Home, "0"), (Key::PageUp, "1"), (Key::End, "10")] {
+            key(p, k.clone());
+            assert_eq!(p.eval("s.value"), value, "{k:?}");
+        }
+        p.send(Command::Access(true));
+        let slider = named(&p.tree(), "Loud");
+        assert!(slider.is(state::WRITABLE) && slider.is(state::ADJUSTABLE));
+        p.send(Command::Touch(slider.id, Touch::Less));
+        assert_eq!(p.eval("s.value"), "9");
+        p.send(Command::Enter(slider.id, "3.4".into()));
+        assert_eq!(p.eval("s.value"), "3");
+        p.send(Command::Enter(slider.id, "NaN".into()));
+        assert_eq!(p.eval("s.value"), "3");
+        p.click((100.0, 50.0));
+        assert_eq!(p.eval("d.value"), "50");
+        p.eval("n.focus(); log.length = 0; 1");
+        key(p, Key::Up);
+        assert_eq!(p.eval("n.value + '|' + log"), "0.3|input0.3,change0.3");
+        key(p, Key::Down);
+        key(p, Key::Down);
+        assert_eq!(p.eval("n.value"), "0.1");
+    });
+}

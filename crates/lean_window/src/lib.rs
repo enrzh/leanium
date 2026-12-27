@@ -85,7 +85,7 @@ mod visits;
 mod zoom;
 
 #[cfg(target_os = "macos")]
-pub use browser::wanted;
+pub use browser::{wanted, ReaderWish};
 pub use browser::{Answer, Authenticator, Browser, Checker, Chooser, FolderChooser, House, Keeper, Locator, Network, Notifier, Opener, Options, Outlet, Print, Reading, Saver, Stage, StageTools, Thrown, WhenChecked, Wish, NO_SEARCH};
 pub use clipboard::{keep_inside, Pasteboard};
 pub use keep::Recovery;

@@ -1,11 +1,13 @@
 //! Where the boxes of elements are, for scripts that ask for many of them.
 
+use std::collections::{HashMap, HashSet};
+
 use lean_dom::{Document, NodeId};
 use lean_paint::{Affine, FontContext, Point, Rect};
 use lean_style::{AnimatedPart, Display, Float, Position, StyleMap};
 
 use crate::boxes::Tracks;
-use crate::boxes::{self, Kind, NONE};
+use crate::boxes::{self, FragKind, Kind, NONE};
 use crate::finish::page_transform;
 use crate::turn::{is_inner, Turn};
 use crate::{paint, LayoutResult, Size, View};
@@ -153,6 +155,44 @@ impl LayoutResult {
     /// The same for those who ask often.
     pub fn node_rect_with(&self, node: NodeId, index: &mut BoxIndex) -> Option<Rect> {
         self.around(self.boxes_of(node, index).into_iter())
+    }
+
+    /// Where the text of each node is, by the number of the node: the box around its pieces in
+    /// all lines, in page coordinates as [`node_rect`](Self::node_rect) has them. One walk over
+    /// all lines, without looking at a letter.
+    pub fn text_boxes(&self) -> HashMap<u32, Rect> {
+        let t = &self.tree;
+        let mut all: HashMap<u32, Rect> = HashMap::new();
+        let mut seen = HashSet::new();
+        for (id, b) in t.boxes.iter().enumerate() {
+            if b.kind != Kind::Text || b.node == 0 || b.extra & boxes::DEAD != 0 {
+                continue;
+            }
+            let block = t.frame_of(id as u32);
+            if block == NONE || !seen.insert(block) {
+                continue;
+            }
+            let lines = t.boxes.get(block as usize).and_then(|b| {
+                let ifc = t.ifcs.get(b.aux as usize)?;
+                t.lines.get(ifc.line_start as usize..ifc.line_end as usize)
+            });
+            // Where the block is has to be asked only once for each node.
+            let mut own: HashMap<u32, Rect> = HashMap::new();
+            for l in lines.unwrap_or(&[]) {
+                for f in t.frags_of(l).iter().filter(|f| f.kind == FragKind::Text) {
+                    let Some(b) = t.boxes.get(f.id as usize).filter(|b| b.node != 0) else {
+                        continue;
+                    };
+                    let r = Rect::new(f.x, l.y, f.w, l.h);
+                    own.entry(b.node).and_modify(|o| *o = join(*o, r)).or_insert(r);
+                }
+            }
+            for (node, r) in own {
+                let r = self.on_page(block, r, false);
+                all.entry(node).and_modify(|o| *o = join(*o, r)).or_insert(r);
+            }
+        }
+        all
     }
 
     /// What [`node_rect`](Self::node_rect) gives, with the blocks inside of an

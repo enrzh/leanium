@@ -972,6 +972,16 @@ impl PageSession<'_> {
         self.input.hosted.composes
     }
 
+    /// Another text for all that is in it.
+    pub(super) fn replace_host(&mut self, host: EditingHost, text: &str) {
+        self.mirror_host();
+        self.enter_host();
+        let keeps = self.keeps_space(host.node);
+        let all = self.engine.doc(|d| lean_dom::all_of(d, host.node, keeps));
+        self.choose_in_page(all);
+        self.replace_in_host(None, text);
+    }
+
     /// Another word for a part of a text.
     pub(super) fn replace_in_host(&mut self, part: Option<(TextPosition, TextPosition)>, word: &str) {
         if let Some((from, to)) = part {

@@ -590,7 +590,10 @@ impl<'a> Maker<'a> {
         );
         set(!off && !field && (acts || is_checked(role)), state::PRESSABLE);
         set(has("required") || self.is_true(node, "aria-required"), state::REQUIRED);
-        set(field && has("readonly") || self.is_true(node, "aria-readonly"), state::READ_ONLY);
+        let fixed = field && has("readonly") || self.is_true(node, "aria-readonly");
+        set(fixed, state::READ_ONLY);
+        set(!off && !fixed && (field || slider::is_slider(doc, node)), state::WRITABLE);
+        set(!off && !fixed && matches!(role, Role::Slider | Role::SpinButton) && forms::is_focusable(doc, node), state::ADJUSTABLE);
         set(says("aria-invalid").is_some_and(|v| v != "false"), state::INVALID);
         set(self.is_true(node, "aria-modal"), state::MODAL);
         set(self.is_true(node, "aria-busy"), state::BUSY);
@@ -758,9 +761,14 @@ impl PageSession<'_> {
         let usable = self.usable();
         let v = self.view.borrow();
         let (layout, styles) = (v.layout.as_ref()?, v.styles.as_ref()?);
+        // Texts have no boxes of their own, only pieces of lines.
+        let texts = layout.text_boxes();
         self.engine.doc(|doc| {
             let rect = |node: NodeId| {
-                let r = layout.node_rect_with(node, &mut v.index.borrow_mut())?;
+                let r = match doc.is_text(node) {
+                    true => *texts.get(&(node.index() as u32))?,
+                    false => layout.node_rect_with(node, &mut v.index.borrow_mut())?,
+                };
                 // A text is where the element around it is.
                 let carrier = if doc.is_text(node) { doc.flat_parent_element(node)? } else { node };
                 let ((mut dx, mut dy), fixed) = crate::places::shift(doc, styles, &v.scrolls, carrier);
@@ -776,16 +784,60 @@ impl PageSession<'_> {
         })
     }
 
-    /// Does what someone wants with an element of the tree, as if the user did it there.
-    pub(in crate::session) fn touch_node(&mut self, number: u32, touch: Touch) {
-        let Some(node) = NodeId::from_index(number as usize) else { return };
+    /// The element of this number, if someone who reads the page can come to it.
+    fn read_element(&self, number: u32) -> Option<NodeId> {
+        let node = NodeId::from_index(number as usize)?;
         let usable = self.usable();
         let there = self.engine.doc(|d| d.is_alive(node) && connected(d, node) && !is_blocked(d, usable.as_deref(), node));
         if !there || self.input.reading.is_none() {
-            return;
+            return None;
         }
         let element = self.engine.doc(|d| if d.is_element(node) { Some(node) } else { d.flat_parent_element(node) });
-        let Some(element) = element.filter(|&n| self.is_shown(n)) else { return };
+        element.filter(|&n| self.is_shown(n))
+    }
+
+    /// Someone writes this into a field in place of what is there, or gives a slider this
+    /// value. The page hears the same as if the user had typed it.
+    pub(in crate::session) fn enter_text(&mut self, number: u32, text: &str) {
+        let Some(element) = self.read_element(number) else { return };
+        if self.engine.doc(|d| slider::is_slider(d, element)) {
+            if let Some(value) = text.trim().parse().ok().filter(|v: &f64| v.is_finite()) {
+                self.slide_to(element, value);
+            }
+            return;
+        }
+        let writes = self.engine.doc(|d| {
+            forms::takes_text(d, element) && !forms::is_disabled(d, element) && d.attr_by_name(element, "readonly").is_none()
+        });
+        if !writes {
+            return;
+        }
+        self.set_focus(Some(element));
+        // Script may have moved it on.
+        if self.input.focus != Some(element) {
+            return;
+        }
+        self.led_to(Some(element));
+        self.sync_edit();
+        if let Some(host) = self.host_now() {
+            self.replace_host(host, text);
+            return;
+        }
+        if self.input.composing.is_some() || self.input.edit.as_ref().is_none_or(|e| e.node != element) {
+            return;
+        }
+        // As much of it as fits; more would be refused as a whole.
+        let most = self.engine.doc(|d| d.attr_by_name(element, "maxlength").and_then(|m| m.trim().parse::<usize>().ok()));
+        let text = &text[..most.map_or(text.len(), |most| from_utf16(text, most))];
+        self.change_text("insertReplacementText", Some(text), |t| {
+            t.select_all();
+            t.insert(text);
+        });
+    }
+
+    /// Does what someone wants with an element of the tree, as if the user did it there.
+    pub(in crate::session) fn touch_node(&mut self, number: u32, touch: Touch) {
+        let Some(element) = self.read_element(number) else { return };
         let focusable = self.engine.doc(|d| forms::is_focusable(d, element));
         match touch {
             Touch::Show => {
@@ -799,6 +851,16 @@ impl PageSession<'_> {
                 self.show = Some(element);
             }
             Touch::Focus => {}
+            Touch::More | Touch::Less if focusable => {
+                self.set_focus(Some(element));
+                if self.input.focus == Some(element) {
+                    // Sliders that a page has made itself know the arrow keys as well.
+                    let key = if touch == Touch::More { Key::Up } else { Key::Down };
+                    self.key(key.clone(), Mods::default(), true, None);
+                    self.key(key, Mods::default(), false, None);
+                }
+            }
+            Touch::More | Touch::Less => {}
             Touch::Press => {
                 if focusable {
                     self.set_focus(Some(element));

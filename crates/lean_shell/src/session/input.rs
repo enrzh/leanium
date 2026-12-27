@@ -39,6 +39,7 @@ mod editable;
 mod pull;
 mod sight;
 use sight::lines;
+mod slider;
 mod spelling;
 mod logins;
 pub use logins::{Login, LoginField, NewPassword};
@@ -158,6 +159,8 @@ pub(super) struct Input {
     buttons: u8,
     /// Text is being selected with the pointer.
     selecting: bool,
+    /// The slider that the pointer moves.
+    sliding: Option<slider::Sliding>,
     pub(super) clicks: u32,
     last_click: Option<(Instant, (f32, f32))>,
     popup: Option<NodeId>,
@@ -506,7 +509,7 @@ impl PageSession<'_> {
             }
             _ => {}
         }
-        if kind == MouseKind::Move && self.begin_drag(point, mods) {
+        if kind == MouseKind::Move && (self.slide_on() || self.begin_drag(point, mods)) {
             return;
         }
         if self.mouse_in_frame(kind, hit, mods) {
@@ -582,8 +585,9 @@ impl PageSession<'_> {
         }
         let had_popup = self.input.popup;
         let go = !self.point(PointerAction::Down, Some(target), button.into(), mods).default_prevented;
+        let slides = go && button == 0 && self.begin_slide(target);
         // Selected text may be dragged: it stays as it is until the button comes up again.
-        if go && button == 0 && !self.note_drag(hit, point, mods) {
+        if go && button == 0 && (slides || !self.note_drag(hit, point, mods)) {
             let to = {
                 let v = self.view.borrow();
                 let boxed = |n| v.styles.as_ref().is_none_or(|s| has_box(s, n));
@@ -629,6 +633,9 @@ impl PageSession<'_> {
             if let Some(select) = select.filter(|s| had_popup != Some(*s)) {
                 self.open_popup(select);
             }
+            if slides {
+                self.slide_on();
+            }
         }
         if button == 2 {
             if go {
@@ -656,6 +663,9 @@ impl PageSession<'_> {
         self.tell_pointed(None);
         let detail = self.input.clicks.max(1);
         let up = self.point(PointerAction::Up, target, button.into(), mods);
+        if button == 0 {
+            self.end_slide();
+        }
         let Some((down, _)) = self.input.pressed.take().filter(|p| p.1 == button) else { return };
         if self.bridge.is_some() && target == Some(down) {
             // What is beside a modal dialog is its backdrop, outside of it.
@@ -1537,6 +1547,9 @@ impl PageSession<'_> {
             return true;
         }
         let Some(focus) = self.input.focus else { return false };
+        if self.number_key(focus, key, mods) || self.slider_key(focus, key, mods) {
+            return true;
+        }
         if self.input.edit.is_some() {
             return self.edit_key(key, mods, paste);
         }
