@@ -36,20 +36,6 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Who hears what becomes of a connection; called from other threads.
 pub type Ear = Arc<dyn Fn(News) + Send + Sync>;
 
-/// How the process of a page, which cannot start another one, gets the words of a connection to
-/// the browser. The ear is called with what comes back.
-pub trait Route: Send + Sync {
-    /// Opens a connection there; `None` if that cannot be.
-    fn open(&self, ear: Ear) -> Option<Box<dyn Fn(Word) -> bool + Send + Sync>>;
-}
-
-static ROUTE: OnceLock<Box<dyn Route>> = OnceLock::new();
-
-/// All connections of this process go this way from now on.
-pub fn set_route(route: Box<dyn Route>) {
-    let _ = ROUTE.set(route);
-}
-
 fn program() -> Option<PathBuf> {
     let own = std::env::current_exe().ok()?.canonicalize().ok()?;
     let mut dir = own.parent()?;
@@ -209,28 +195,23 @@ pub struct Calls {
     process: Mutex<Weak<Process>>,
 }
 
-enum End {
-    Own { process: Arc<Process>, about: u64 },
-    Far(Box<dyn Fn(Word) -> bool + Send + Sync>),
+struct End {
+    process: Arc<Process>,
+    about: u64,
 }
 
 impl End {
     fn send(&self, order: Order) -> bool {
-        match self {
-            End::Own { process, about } => process.send(*about, order),
-            End::Far(send) => send(order.word()),
-        }
+        self.process.send(self.about, order)
     }
 }
 
 impl Drop for End {
     fn drop(&mut self) {
         self.send(Order::Close);
-        if let End::Own { process, about } = self {
-            let ear = lock(&process.ears).remove(about);
-            if let Some((_, kept)) = ear {
-                names::forget(&kept);
-            }
+        let ear = lock(&self.process.ears).remove(&self.about);
+        if let Some((_, kept)) = ear {
+            names::forget(&kept);
         }
     }
 }
@@ -245,28 +226,25 @@ pub struct Call {
 impl Calls {
     /// Opens a connection. `None` if there are too many, or no process.
     pub fn open(&self, relayed: bool, shown: bool, ear: Ear) -> Option<Call> {
-        let end = if let Some(route) = ROUTE.get() {
-            End::Far(route.open(ear)?)
-        } else {
-            let mut slot = lock(&self.process);
-            let process = match slot.upgrade().filter(|p| !p.is_gone()) {
-                Some(process) => process,
-                None => {
-                    let process = Process::start()?;
-                    *slot = Arc::downgrade(&process);
-                    process
-                }
-            };
-            let about = u64::from(process.last.fetch_add(1, Ordering::Relaxed)) + 1;
-            {
-                let mut ears = lock(&process.ears);
-                if ears.len() >= MAX_CALLS {
-                    return None;
-                }
-                ears.insert(about, (ear, Vec::new()));
+        let mut slot = lock(&self.process);
+        let process = match slot.upgrade().filter(|p| !p.is_gone()) {
+            Some(process) => process,
+            None => {
+                let process = Process::start()?;
+                *slot = Arc::downgrade(&process);
+                process
             }
-            End::Own { process, about }
         };
+        drop(slot);
+        let about = u64::from(process.last.fetch_add(1, Ordering::Relaxed)) + 1;
+        {
+            let mut ears = lock(&process.ears);
+            if ears.len() >= MAX_CALLS {
+                return None;
+            }
+            ears.insert(about, (ear, Vec::new()));
+        }
+        let end = End { process, about };
         let call = Call { end: Arc::new(end), lookups: Arc::default() };
         call.end.send(Order::Open { relayed, shown }).then_some(call)
     }
@@ -281,10 +259,6 @@ impl Call {
     /// Passes an order on. Names of hosts in it are looked up first, on a thread of their own.
     /// `false` if that cannot be: too much waits, or the process is gone.
     pub fn send(&self, order: Order) -> bool {
-        // The browser looks up.
-        if matches!(*self.end, End::Far(_)) {
-            return self.end.send(order);
-        }
         match order {
             Order::Named(all) if all.is_empty() => self.end.send(Order::Servers(Vec::new())),
             Order::Named(all) => self.later(move |end| {
