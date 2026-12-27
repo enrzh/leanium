@@ -740,6 +740,8 @@ struct Remote<'a> {
     evals: usize,
     /// The page was given something of an extension.
     extended: bool,
+    /// The developer tools read its console.
+    watched: bool,
     searches: usize,
     /// The window waits to hear where a link is.
     seeks_link: bool,
@@ -1022,6 +1024,7 @@ impl Remote<'_> {
                 self.evals = self.evals.checked_sub(1)?;
                 Update::Evaluated(result)
             }
+            Tell::Console(line) => self.watched.then_some(Update::Console(line))?,
             // Only from a page that was given something of an extension. What it may ask for is
             // up to the browser, see `ext::host`.
             Tell::Extension(text) => self.extended.then_some(Update::Extension(text))?,
@@ -1106,6 +1109,7 @@ impl Remote<'_> {
             Command::Leave => self.process.leaving = true,
             Command::Eval(_) => self.evals += 1,
             Command::Extension(_) => self.extended = true,
+            Command::Watch(on) => self.watched = *on,
             Command::Contains(_) => self.searches += 1,
             Command::Find(words) => {
                 self.finding = !words.is_empty();
@@ -1267,6 +1271,7 @@ pub(super) fn show(
         copies: false,
         evals: 0,
         extended,
+        watched: false,
         searches: 0,
         seeks_link: false,
         overlay: Overlay::default(),

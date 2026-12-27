@@ -507,6 +507,7 @@ fn show(open: Open, body: Supplied, port: &Port, (messages, bell): (&Messages, m
         unsent: true,
         awaiting: false,
         visible: true,
+        watched: false,
         command: 0,
         answered: None,
         frame_at: Instant::now(),
@@ -579,6 +580,9 @@ fn show(open: Open, body: Supplied, port: &Port, (messages, bell): (&Messages, m
                     Act::Visible(on) => *on,
                     _ => page.visible,
                 };
+                if let Act::Watch(on) = act {
+                    page.watched = on;
+                }
                 let hides = matches!(act, Act::Visible(false));
                 // The browser has dropped the pictures.
                 page.unsent |= matches!(act, Act::Visible(true));
@@ -675,6 +679,8 @@ struct Page<'a, 'p> {
     awaiting: bool,
     /// The tab is in front. Else nothing is sent to be shown.
     visible: bool,
+    /// Somebody reads its console.
+    watched: bool,
     /// The number of the last command.
     command: u64,
     /// Whether the last answer to it said the page is quiet; `None` if there
@@ -764,6 +770,7 @@ impl Page<'_, '_> {
                     let icon = file.and_then(|file| self.session.paint(|_, fonts, _| small(self.brush.take(), fonts, file)).flatten());
                     send(self.port, self.command, Up::Icon(icon))?;
                 }
+                Outgoing::Other(Update::Console(_)) if !self.watched => {}
                 Outgoing::Other(Update::WheelBack { turn: 0, .. }) => {}
                 Outgoing::Other(Update::WheelBack { turn, .. }) => send(self.port, 0, Up::Far(Word::Unused(turn)))?,
                 Outgoing::Lost { name, by, large } => send(self.port, self.command, Up::Saved(Saved::Lost { name, by, large }))?,

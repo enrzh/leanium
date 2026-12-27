@@ -415,6 +415,9 @@ pub enum Command {
     Eval(String),
     /// JSON for an extension in the page, see `world.js`.
     Extension(String),
+    /// Somebody reads [`Update::Console`], or not any more. A page in a process of its own
+    /// sends that only then; the session does the same in any case.
+    Watch(bool),
     /// The user looks for a text: [`Update::Found`]. With an empty one the
     /// search ends. The page learns nothing of it.
     Find(String),
@@ -2452,7 +2455,7 @@ impl<'a> PageSession<'a> {
         }
         self.before_login(&command, now);
         match command {
-            Command::ReduceMotion(_) | Command::Covered(_) | Command::DarkMode(_) => {}
+            Command::ReduceMotion(_) | Command::Covered(_) | Command::DarkMode(_) | Command::Watch(_) => {}
             Command::Mouse { kind, point, mods } => self.mouse(kind, point, mods, now),
             Command::Wheel { point, delta, mods, notched } => self.wheel(point, delta, mods, notched, now),
             Command::Key { key, mods, down, paste } => self.key(key, mods, down, paste),

@@ -819,6 +819,8 @@ pub struct Client {
     swr_running: Arc<Mutex<std::collections::HashSet<String>>>,
     /// Origins each page (partition) asked to preconnect to lately; see `preconnect_for`.
     preconnected: Arc<Mutex<HashMap<String, Vec<(String, Instant)>>>>,
+    /// For the developer tools.
+    pub(crate) watching: crate::watch::Watching,
     /// The thread of the WebSockets, started with the first one.
     pub(crate) ws_runtime: crate::ws::WsRuntimeCell,
 }
@@ -899,7 +901,7 @@ impl Client {
             }));
         }
         let reaper = Reaper::start(&net, config.idle_connection_timeout);
-        Client { _reaper: Arc::new(reaper), agent, config, cache, profile, net, gate, spaces, swr_running: Arc::default(), preconnected: Arc::default(), ws_runtime: crate::ws::WsRuntimeCell::new() }
+        Client { _reaper: Arc::new(reaper), agent, config, cache, profile, net, gate, spaces, swr_running: Arc::default(), preconnected: Arc::default(), watching: Default::default(), ws_runtime: crate::ws::WsRuntimeCell::new() }
     }
 
     /// The languages that requests name, at most two of [`ClientConfig::languages`]. What a page
@@ -1224,6 +1226,7 @@ impl Client {
         }
         let _scope = crate::ctl::Scope::enter(req.cancel.as_ref(), req.early_hints.as_ref());
         let r = self.fetch_scoped(req, sink);
+        self.watching.note(req, &r);
         // A read that was cut by `cancel()` fails in whatever way its transport reports it.
         match r {
             Err(_) if req.cancel.as_ref().is_some_and(|c| c.is_cancelled()) => Err(NetError::Cancelled),

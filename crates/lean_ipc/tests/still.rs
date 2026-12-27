@@ -64,6 +64,8 @@ fn messages_arrive_as_sent() {
     }));
     there_and_back(Down::Act(Act::Extension("{}".into())));
     there_and_back(Up::Tell(Tell::Extension("{}".into())));
+    there_and_back(Down::Act(Act::Watch(true)));
+    there_and_back(Up::Tell(Tell::Console("Log: a".into())));
     there_and_back(Down::Data(vec![1, 2, 3]));
     there_and_back(Down::All(None));
     there_and_back(Down::All(Some("cut off".into())));
