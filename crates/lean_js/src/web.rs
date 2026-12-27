@@ -450,8 +450,17 @@ fn markup_fragment<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, mut rv: Ret) {
         let state = &mut *shared.state.borrow_mut();
         let fragment: Result<NodeId, NotParsed> = with_str(scope, html, |html| {
             let context = [Some(at), state.doc.parent(at)].into_iter().flatten().find(|&n| state.doc.is_element(n));
-            let context = context.unwrap_or(state.doc.root());
-            let nodes = parse(shared, state, context, html, (true, false))?;
+            // What is put into the root is read as what is in a body, or it
+            // would come with a head and a body of its own.
+            let is_root = |&n: &NodeId| state.doc.tag(n) == Some(lean_dom::atoms::HTML) && state.doc.is_html_element(n) && !state.is_xml(n);
+            let body = context.filter(is_root).map(|_| state.doc.create_element("body"));
+            let context = body.or(context).unwrap_or(state.doc.root());
+            let nodes = parse(shared, state, context, html, (true, false));
+            if let Some(body) = body {
+                // Cannot fail: it was made above and has no parent.
+                let _ = state.doc.remove(body);
+            }
+            let nodes = nodes?;
             let fragment = state.doc.create_fragment();
             state.made_like(at, fragment);
             for n in nodes {

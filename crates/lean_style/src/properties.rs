@@ -587,6 +587,9 @@ longhands! {
         "outline-width" outline_width: f32 = 0.0, OutlineWidth, p::line_width;
         /// Outline line.
         "outline-style" outline_style: BorderStyle = BorderStyle::None, OutlineStyle, p::outline_style;
+        /// Whether the page has said how the outline is. The ring around what
+        /// has the focus is there only if it has not.
+        "-lean-own-outline" own_outline: bool = false, OwnOutline, internal;
         /// Outline colour.
         "outline-color" outline_color: Color = Color::Current, OutlineColor, p::color;
         /// Gap between border and outline.

@@ -2110,16 +2110,17 @@ impl PageSession<'_> {
         let Some(focus) = self.input.focus.or(host).filter(|_| !selects) else { return out };
         let Some((rect, fixed)) = self.rect_of(focus) else { return out };
         out.fixed = fixed;
-        // Controls that the page has styled show the focus themselves.
-        let native = {
+        // Controls that the page has styled show the focus themselves, and what
+        // has an outline from the page, or none, has that one.
+        let (native, own) = {
             let v = self.view.borrow();
             let style = v.styles.as_ref().and_then(|s| s.get(focus));
             out.ink = style.map_or([0; 3], |s| [s.text.color.r, s.text.color.g, s.text.color.b]);
             let own = style.and_then(|s| Some(s.text.fine.as_deref()?.caret_color?.resolve(s.text.color)));
             out.caret_ink = own.map_or([out.ink[0], out.ink[1], out.ink[2], 255], |c| [c.r, c.g, c.b, c.a]);
-            style.is_some_and(|s| s.rare.appearance != Appearance::None)
+            (style.is_some_and(|s| s.rare.appearance != Appearance::None), style.is_some_and(|s| s.rare.own_outline))
         };
-        if self.input.ring || (self.input.edit.is_some() && native) {
+        if !own && (self.input.ring || (self.input.edit.is_some() && native)) {
             out.ring = Some(rect);
         }
         if let Some(host) = host {

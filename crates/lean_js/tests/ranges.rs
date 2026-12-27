@@ -2,7 +2,7 @@
 //! tree only script sees.
 
 mod common;
-use common::page;
+use common::{check, page};
 use lean_dom::{Boundary, Document, RangeId};
 use lean_js::JsRuntime;
 
@@ -414,4 +414,23 @@ fn highlights_are_told() {
     assert_eq!(texts(&mut js), ["one: ", "three: "]);
     run(&mut js, "CSS.highlights.clear(); 0");
     assert!(js.highlights().is_empty());
+}
+
+/// How pages clean markup that is not theirs: it is parsed in a document that
+/// nobody sees, for a range around its body, and copied node by node.
+#[test]
+fn markup_read_in_a_document_without_a_window() {
+    let (mut js, _) = page("<body>");
+    check(
+        &mut js,
+        &[
+            ("var c = document.implementation.createHTMLDocument(''), r = c.createRange(); r.selectNode(c.body); r.startContainer === c.documentElement", "true"),
+            ("var f = r.createContextualFragment('a <b>x</b> c'); Array.from(f.childNodes, (n) => n.nodeName).join() + (f.ownerDocument === c)", "#text,B,#texttrue"),
+            ("r = document.createRange(); r.setStart(document.documentElement, 0); r.createContextualFragment('<td>x').firstChild.nodeName", "#text"),
+            // Its sheets have rules, and end with their element.
+            ("var s = c.createElement('style'); s.sheet", "null"),
+            ("c.head.append(s); s.sheet.insertRule('a { color: red }', 0); s.sheet.cssRules[0].selectorText + s.sheet.cssRules[0].style.color + (s.sheet.ownerNode === s) + c.styleSheets.length + document.styleSheets.length", "aredtrue10"),
+            ("s.remove(); s.sheet", "null"),
+        ],
+    );
 }

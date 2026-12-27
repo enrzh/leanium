@@ -338,6 +338,7 @@ pub(crate) fn damage_of(id: P, old: &ComputedStyle, new: &ComputedStyle) -> Dama
         | P::BoxShadow
         | P::OutlineWidth
         | P::OutlineStyle
+        | P::OwnOutline
         | P::OutlineColor
         | P::OutlineOffset
         | P::ObjectFit

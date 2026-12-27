@@ -922,7 +922,7 @@
       }
       get type() { return this.#off, 'text/css'; }
       get href() { return this.#owner?.localName === 'link' ? this.#owner.href : null; }
-      get ownerNode() { return this.#owner?.isConnected ? this.#owner : null; }
+      get ownerNode() { return this.#owner && inDocument(this.#owner) ? this.#owner : null; }
       get parentStyleSheet() { return this.#off, null; }
       get title() { return this.#owner?.title || null; }
       get media() {
@@ -1048,8 +1048,11 @@
     return classes;
   });
   const sheets = new WeakMap();
+  // Also in one without a window, whose nodes are not connected to native code.
+  // Its sheets have rules to read and to change, and style nothing.
+  const inDocument = (element) => element.isConnected || (inert.has(element.ownerDocument) && element.ownerDocument.contains(element));
   const sheetOf = (element) => {
-    if (!element.isConnected) return null;
+    if (!inDocument(element)) return null;
     let sheet = sheets.get(element);
     if (!sheet) sheets.set(element, (sheet = new (the('CSSStyleSheet'))(only, element)));
     return sheet;

@@ -1517,6 +1517,19 @@ fn the_focus_shows_when_the_keyboard_is_used() {
     });
 }
 
+/// The ring around it is ours only as long as the page says nothing of outlines.
+#[test]
+fn the_ring_of_the_focus_gives_way_to_the_page() {
+    let page = "<style>#b { outline: none } #c:focus { outline: 0 } #d { outline: 2px solid red } #e { outline-color: red }</style>\
+        <input id=a><input id=b><input id=c><input id=d><input id=e><textarea id=f style='outline-width:0'></textarea><script>0</script>";
+    with(page, |p| {
+        for (id, ring) in [("a", true), ("b", false), ("c", false), ("d", false), ("e", true), ("f", false), ("a", true)] {
+            p.click_on(&format!("#{id}"));
+            assert_eq!(p.s.overlay().ring.is_some(), ring, "{id}");
+        }
+    });
+}
+
 #[test]
 fn modifiers_are_keys_but_no_will() {
     with(&format!("{LOG}<script>onkeydown=onkeyup=e=>note(e.type,e.key,e.code,e.shiftKey)</script>"), |p| {

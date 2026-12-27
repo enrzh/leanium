@@ -317,6 +317,10 @@ impl Styler {
             cascade.undress(&mut style);
         }
         cascade.fix_line_widths(&mut style);
+        let by_page = |id| cascade.winner(id).is_some_and(|(m, _)| m.origin != Origin::UserAgent);
+        if by_page(P::OutlineStyle) || by_page(P::OutlineWidth) {
+            style.set(&Value::OwnOutline(true));
+        }
         adjust(&mut style, is_root, parent_style);
         let quirky = style.layout.quirky_margins;
         if quirky != 0 {
