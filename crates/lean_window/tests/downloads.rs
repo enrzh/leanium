@@ -140,6 +140,13 @@ fn answer(s: &mut TcpStream, path: &str, head: &str, body: &[u8]) {
                 }
             }
         }
+        // Half of it comes, and then nothing for a long time.
+        "/stuck" if !head.to_ascii_lowercase().contains("\nrange:") => {
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {BIG}\r\n{file}ETag: \"v1\"\r\nAccept-Ranges: bytes\r\n\r\n");
+            let _ = s.write_all(&big()[..BIG / 2]);
+            std::thread::sleep(Duration::from_secs(30));
+        }
+        "/stuck" => answer(s, "/broken", head, body),
         "/endless" => {
             let _ = write!(s, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 1000000000\r\n{file}\r\n");
             while s.write_all(&[7; 1000]).is_ok() {
@@ -557,6 +564,43 @@ fn the_list_and_what_is_not_whole_survive_a_restart() {
     assert!(t.rows().is_empty());
     start(&mut t, true);
     std::fs::remove_dir_all(place).unwrap();
+}
+
+/// What a program leaves behind that dies in the middle of a file: its profile and the file as
+/// they are at that moment. The next one lists it, and goes on.
+#[test]
+fn a_running_file_is_listed_after_a_crash() {
+    let ((base, asked), mut t) = (serve(), Bench::new("crash"));
+    let place = |name: &str| std::env::temp_dir().join(format!("lean_window-downloads-crash-{name}-{}", std::process::id()));
+    let (alive, dead) = (place("alive"), place("dead"));
+    let start = |t: &mut Bench, place: &PathBuf| {
+        let (tx, wake) = channel();
+        let options = Options { downloads: Some(t.dir.clone()), profile: Some(Profile::open(place).unwrap()), ..Options::default() };
+        t.b = Browser::new(options, SIZE, 1.0, Arc::new(move || drop(tx.send(()))));
+        t.wake = wake;
+    };
+    start(&mut t, &alive);
+    t.b.navigate(&format!("{base}/stuck"), Instant::now());
+    t.until("half of it", |b| b.downloads().rows().first().is_some_and(|r| r.part.is_some_and(|p| p > 0.49)));
+    t.step();
+    std::fs::create_dir_all(&dead).unwrap();
+    std::fs::copy(alive.join("own-downloads"), dead.join("own-downloads")).unwrap();
+    t.b.close();
+    t.b = Browser::new(Options::default(), SIZE, 1.0, Arc::new(|| {}));
+    start(&mut t, &dead);
+    let rows = t.rows();
+    assert_eq!((rows.len(), rows[0].name.as_str(), rows[0].state.as_str()), (1, "a.bin", "Interrupted"));
+    assert_eq!(rows[0].acts, [Act::Resume, Act::Remove]);
+    t.b.downloads().act(0, Act::Resume);
+    t.saved(1);
+    assert!(t.read("a.bin") == big());
+    assert_eq!(t.files(), ["a.bin"]);
+    assert_eq!(asked.lock().unwrap().iter().filter(|p| *p == "/stuck").count(), 2, "what was there is not fetched again");
+    t.b.close();
+    t.b = Browser::new(Options::default(), SIZE, 1.0, Arc::new(|| {}));
+    for place in [alive, dead] {
+        std::fs::remove_dir_all(place).unwrap();
+    }
 }
 
 #[test]

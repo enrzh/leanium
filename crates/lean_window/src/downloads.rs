@@ -7,7 +7,8 @@
 //! files from the web, as they have its mark.
 //!
 //! The list is kept in the profile, and so is what there is of a file that has not come
-//! whole. A private window has no profile and keeps neither.
+//! whole; one that still comes is on it as well, for the case that the program dies. A private
+//! window has no profile and keeps neither.
 //!
 //! A page may start one download for each click or key press. All others wait
 //! in the list until the user agrees.
@@ -20,14 +21,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use lean_net::{CancelHandle, Client, DownloadProgress, ProfileMode};
-use lean_shell::download::{Answer, Offer, Partial, Save, Stopped};
+use lean_shell::download::{Answer, Kept, Offer, Partial, Save, Stopped};
 use lean_shell::session::{Arrived, Navigation, Reply, SessionOptions};
 
 use crate::page::Waker;
 
 mod kept;
 
-use kept::Line;
+use kept::{Line, INTERRUPTED};
 
 /// Files at the same time.
 const MAX_RUNNING: usize = 8;
@@ -96,6 +97,8 @@ struct State {
     since: Instant,
     stage: Stage,
     cancel: CancelHandle,
+    /// How it could go on if the program died while it runs.
+    noted: Option<Kept>,
 }
 
 /// One entry.
@@ -189,7 +192,8 @@ impl List {
                 Stage::Done(path) => Some(Line::Done(s.name.clone(), path.clone())),
                 Stage::Failed(why) => Some(Line::Stopped(s.name.clone(), why.clone(), None)),
                 Stage::Stopped(why, partial) => Some(Line::Stopped(s.name.clone(), why.clone(), partial.as_ref().and_then(Partial::kept))),
-                Stage::Waiting(_) | Stage::Running(_) => None,
+                Stage::Running(_) => Some(Line::Running(s.name.clone(), s.noted.clone())),
+                Stage::Waiting(_) => None,
             }
         };
         self.items.iter().filter_map(line).collect()
@@ -222,7 +226,7 @@ impl Drop for List {
         }
         for i in &running {
             if let Stage::Stopped(why, _) = &mut i.lock().stage {
-                *why = "Interrupted".into();
+                *why = INTERRUPTED.into();
             }
         }
         // What could not be written before may be now.
@@ -266,8 +270,9 @@ impl Downloads {
             let (name, stage) = match line {
                 Line::Done(name, path) => (name, Stage::Done(path)),
                 Line::Stopped(name, why, kept) => (name, Stage::Stopped(why, kept.map(Partial::again))),
+                Line::Running(name, kept) => (name, Stage::Stopped(INTERRUPTED.into(), kept.map(|k| Partial::again(k.after_a_crash())))),
             };
-            Item(Arc::new(Mutex::new(State { number: at as u64 + 1, name, since: now, stage, cancel: CancelHandle::new() })))
+            Item(Arc::new(Mutex::new(State { number: at as u64 + 1, name, since: now, stage, cancel: CancelHandle::new(), noted: None })))
         };
         let items: Vec<Item> = kept::parse(&written, MAX_LISTED).into_iter().enumerate().map(item).collect();
         let list = List { last_number: items.len() as u64, items, moved: now, client: client.clone(), written, used: Vec::new() };
@@ -287,7 +292,7 @@ impl Downloads {
         let mut list = self.list.borrow_mut();
         list.last_number += 1;
         list.moved = Instant::now();
-        let item = Item(Arc::new(Mutex::new(State { number: list.last_number, name, since: list.moved, stage, cancel: CancelHandle::new() })));
+        let item = Item(Arc::new(Mutex::new(State { number: list.last_number, name, since: list.moved, stage, cancel: CancelHandle::new(), noted: None })));
         list.items.push(item.clone());
         item
     }
@@ -424,6 +429,7 @@ impl Downloads {
             _ => CancelHandle::new(),
         };
         let cancel = state.cancel.clone();
+        state.noted = None;
         drop(state);
         let (client, session, news, waker, theirs) =
             (self.client.clone(), self.session.clone(), self.news.clone(), self.waker.clone(), item.clone());
@@ -442,10 +448,15 @@ impl Downloads {
                 }
                 go
             };
+            let note = |kept: Kept| {
+                theirs.lock().noted = Some(kept);
+                news.fetch_add(1, Ordering::AcqRel);
+                waker();
+            };
             let done = match source {
-                Source::Partial(partial) => partial.go_on(&client, &dir, cancel, progress),
+                Source::Partial(partial) => partial.go_on(&client, &dir, cancel, note, progress),
                 Source::Save(Save::Take(offer)) => match offer.take() {
-                    Some(answer) => answer.save(&dir, progress),
+                    Some(answer) => answer.save(&dir, note, progress),
                     None => Err(Stopped { why: "it is gone".into(), partial: None }),
                 },
                 // It is on the list only, see `note`.
@@ -453,7 +464,7 @@ impl Downloads {
                 Source::Save(Save::Fetch(to)) => match Arrived::ask(&client, &to, session, cancel) {
                     Ok(Reply::File(answer)) => {
                         theirs.lock().name = answer.name().to_owned();
-                        answer.save(&dir, progress)
+                        answer.save(&dir, note, progress)
                     }
                     Ok(_) => Err(Stopped { why: "there is nothing to save".into(), partial: None }),
                     Err(e) => Err(Stopped { why: e.to_string(), partial: None }),

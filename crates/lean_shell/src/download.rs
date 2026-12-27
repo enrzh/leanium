@@ -217,18 +217,31 @@ impl Answer {
 
     /// Writes it to a new file in `dir`. `progress` hears of every piece, and
     /// ends it with `false`. Blocks until it is complete.
-    pub fn save(mut self, dir: &Path, mut progress: impl FnMut(&DownloadProgress) -> bool) -> Result<PathBuf, Stopped> {
+    ///
+    /// `note` hears once how it could go on if nobody could say so any more, because the program
+    /// has died: from what the file has by then, see [`Kept::after_a_crash`].
+    pub fn save(
+        mut self,
+        dir: &Path,
+        mut note: impl FnMut(Kept),
+        mut progress: impl FnMut(&DownloadProgress) -> bool,
+    ) -> Result<PathBuf, Stopped> {
         let stop = |why: String| Stopped { why, partial: None };
         let (part, file) = new_part(dir, &self.name).map_err(stop)?;
         let mut partial = Partial { name: self.name, part: Some(part), request: self.request, resume: None };
         let mut file = DownloadFile::new(file, &self.head, self.total);
         let mut go = progress(&file.progress());
         let mut why = None;
+        let mut noted = false;
         while go && why.is_none() {
             let Some(piece) = self.incoming.next_piece() else { break };
             match file.write(&piece) {
                 Ok(()) => go = progress(&file.progress()),
                 Err(e) => why = Some(e.to_string()),
+            }
+            if !std::mem::replace(&mut noted, true) {
+                partial.resume = file.resume_point();
+                partial.kept().into_iter().for_each(&mut note);
             }
         }
         let why = why.or_else(|| match self.incoming.end() {
@@ -284,6 +297,16 @@ pub struct Kept {
     pub cookies: u8,
     /// Where it can go on.
     pub resume: Option<ResumePoint>,
+}
+
+impl Kept {
+    /// What was noted while the file still came: all that has reached it by now is good, as it is
+    /// written from its beginning to its end.
+    pub fn after_a_crash(mut self) -> Kept {
+        let there = self.part.as_ref().and_then(|p| std::fs::symlink_metadata(p).ok()).filter(|m| m.is_file());
+        self.resume = self.resume.zip(there).map(|(r, m)| ResumePoint { received: m.len(), ..r });
+        self
+    }
 }
 
 /// Why a download has ended before its end.
@@ -379,6 +402,7 @@ impl Partial {
         client: &Client,
         dir: &Path,
         cancel: CancelHandle,
+        note: impl FnMut(Kept),
         progress: impl FnMut(&DownloadProgress) -> bool,
     ) -> Result<PathBuf, Stopped> {
         let Some(request) = self.request.clone() else {
@@ -391,6 +415,7 @@ impl Partial {
                 self.part.insert(part).clone()
             }
         };
+        self.kept().into_iter().for_each(note);
         let request = Request { cancel: Some(cancel), ..request };
         match client.download(&Download { request, path, resume: self.resume.take() }, progress) {
             Ok(_) => self.finish(dir),

@@ -18,13 +18,28 @@ pub(super) enum Line {
     Done(String, PathBuf),
     /// It is not, for this reason; and how it can go on.
     Stopped(String, String, Option<Kept>),
+    /// It was still coming when this was written; and how it can go on after that.
+    Running(String, Option<Kept>),
 }
+
+/// What is said of a file that did not come whole because the program ended.
+pub(super) const INTERRUPTED: &str = "Interrupted";
 
 pub(super) fn to_bytes(lines: &[Line]) -> Vec<u8> {
     let mut out = HEAD.to_owned();
     for line in lines {
         let number = |n: Option<u64>| n.map_or_else(String::new, |n| n.to_string());
+        let stopped;
+        let (kind, line) = match line {
+            Line::Running(name, kept) => {
+                stopped = Line::Stopped(name.clone(), INTERRUPTED.into(), kept.clone());
+                ("r", &stopped)
+            }
+            line => ("s", line),
+        };
         let parts = match line {
+            // It was made to one that has stopped.
+            Line::Running(..) => continue,
             Line::Done(name, path) => {
                 let Some(path) = path.to_str() else { continue };
                 vec!["d".to_owned(), name.clone(), path.to_owned()]
@@ -38,7 +53,7 @@ pub(super) fn to_bytes(lines: &[Line]) -> Vec<u8> {
                     _ => ("", None),
                 };
                 vec![
-                    "s".into(),
+                    kind.into(),
                     name.clone(),
                     why.clone(),
                     k.url.clone(),
@@ -80,13 +95,16 @@ fn line(line: &str) -> Option<Line> {
     match parts[..] {
         ["d", name, path] => Some(Line::Done(name.into(), whole(path)?)),
         ["f", name, why] => Some(Line::Stopped(name.into(), why.into(), None)),
-        ["s", name, why, url, referrer, space, cookies, part, received, validator, total] => {
+        [kind @ ("s" | "r"), name, why, url, referrer, space, cookies, part, received, validator, total] => {
             let part = whole(part);
             let resume = received.parse().ok().filter(|_| part.is_some() && !validator.is_empty());
             let resume = resume.map(|received| ResumePoint { received, validator: validator.into(), total: total.parse().ok() });
             let space = if space.is_empty() { None } else { Some(space.parse().ok()?) };
             let kept = Kept { name: name.into(), part, url: url.into(), referrer: some(referrer), space, cookies: cookies.parse().ok()?, resume };
-            Some(Line::Stopped(name.into(), why.into(), Some(kept)))
+            Some(match kind {
+                "r" => Line::Running(name.into(), Some(kept)),
+                _ => Line::Stopped(name.into(), why.into(), Some(kept)),
+            })
         }
         _ => None,
     }
@@ -110,13 +128,17 @@ mod tests {
         let bare = Kept { part: None, referrer: None, space: None, cookies: 0, resume: None, ..kept.clone() };
         let lines = [
             Line::Done("a.txt".into(), "/a/a.txt".into()),
-            Line::Stopped("b.bin".into(), "it is late".into(), Some(kept)),
+            Line::Stopped("b.bin".into(), "it is late".into(), Some(kept.clone())),
+            Line::Running("b.bin".into(), Some(kept)),
             Line::Stopped("b.bin".into(), String::new(), Some(bare)),
             Line::Stopped("c".into(), "HTTP 404".into(), None),
         ];
         let bytes = to_bytes(&lines);
         assert_eq!(parse(&bytes, 50), lines);
         assert_eq!(parse(&bytes, 1), lines[..1]);
+        // One that nobody could ask for again is only named.
+        let bare = to_bytes(&[Line::Running("c".into(), None)]);
+        assert_eq!(parse(&bare, 50), [Line::Stopped("c".into(), INTERRUPTED.into(), None)]);
         // Nothing gets a line of its own by its name.
         let odd = [Line::Stopped("a\nd\tx\t/etc/x".into(), String::new(), None)];
         assert!(parse(&to_bytes(&odd), 50).is_empty());
