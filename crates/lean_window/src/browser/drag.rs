@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 use lean_ipc::drag::{room_for, Drag, Start, Step, COPY, LINK, MAX_DROPPED, MAX_INSIDE, MOVE};
 use lean_ipc::favor::MAX_NAME;
 use lean_shell::session::{Command, Cursor, PickedFile};
+use lean_style::Url;
 use lean_sys::Outgoing;
 
 use super::{Above, Browser};
@@ -121,7 +122,7 @@ impl State {
 
 /// Whose page this is.
 fn origin_of(address: &str) -> Option<String> {
-    url::Url::parse(address).ok().map(|u| u.origin().ascii_serialization())
+    Url::parse(address).ok().map(|u| u.origin().ascii_serialization())
 }
 
 /// How far to scroll at these distances from the upper and the lower end.
