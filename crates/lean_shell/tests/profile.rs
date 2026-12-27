@@ -228,7 +228,18 @@ fn visit(server: SocketAddr, profile: Profile, url: &str) -> (usize, usize) {
 
 /// The files of the code caches in a profile, without the lists of what was seen.
 fn caches(dir: &Dir) -> Vec<PathBuf> {
-    let folders = std::fs::read_dir(dir.0.join("blobs")).into_iter().flatten().flatten();
+    let entries = std::fs::read_dir(dir.0.join("blobs")).into_iter().flatten().flatten();
+    let folders = entries.filter(|entry| {
+        // Retiring the old mixed namespace leaves an empty marker beside the shards.
+        let name = entry.file_name();
+        if let Some(hash) = name.to_string_lossy().strip_prefix(".retired-") {
+            assert!(hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert!(entry.file_type().unwrap().is_file());
+            assert_eq!(entry.metadata().unwrap().len(), 0);
+            return false;
+        }
+        true
+    });
     let files = folders.flat_map(|s| std::fs::read_dir(s.path()).unwrap().flatten().map(|f| f.path()));
     // The lists have a few entries of 8 bytes here.
     files.filter(|f| std::fs::metadata(f).unwrap().len() > 300).collect()
