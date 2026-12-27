@@ -604,6 +604,8 @@ fn what_documents_keep() {
         Keep::Sync,
         Keep::Desk { desk: 4, document: 2 },
         Keep::Leave(4),
+        Keep::Code { document: 2, key: std::array::from_fn(|i| i as u8) },
+        Keep::Made { document: 2, key: [7; 32], bytes: vec![1; store::MAX_PIECE], last: true },
     ] {
         there_and_back(Up::Keep(keep));
     }
