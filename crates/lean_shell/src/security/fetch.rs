@@ -145,6 +145,8 @@ pub struct SubresourceRequest {
     pub preload: Option<u64>,
     /// In the browser: the body, if the page process hands it over in pieces. `body` is empty then.
     pub upload: Option<Upload>,
+    /// The browser wants it for itself, as the icon of a tab: script hears nothing of it.
+    pub(crate) unseen: bool,
 }
 
 impl SubresourceRequest {
@@ -169,6 +171,7 @@ impl SubresourceRequest {
             of_sheet: matches!(destination, Destination::Style | Destination::Image | Destination::Font),
             preload: None,
             upload: None,
+            unseen: false,
         }
     }
 
@@ -682,7 +685,7 @@ fn ask(call: &Call, how: Option<&Carriage>, mut sink: Option<&mut dyn FnMut(Part
                     Some(response) => response,
                     None => {
                         let done = client.fetch_detailed(&req)?;
-                        if redirect_target(done.response.status, done.response.header("location"), &url).is_none() {
+                        if !request.unseen && redirect_target(done.response.status, done.response.header("location"), &url).is_none() {
                             let timed = timed.get() && allows_timing(&done.response, own, &own_name);
                             page.note_timing(request.url.as_str(), request.destination, began, &done, timed);
                         }
@@ -724,7 +727,9 @@ fn ask(call: &Call, how: Option<&Carriage>, mut sink: Option<&mut dyn FnMut(Part
                     (None, _) => return Err(Failure::Network("there was no answer".into())),
                     (Some(Ok(Verdict::Last { exposed, .. })), Ok(end)) => {
                         // All of it was passed on.
-                        page.note_timing(request.url.as_str(), request.destination, began, &end, timed.get());
+                        if !request.unseen {
+                            page.note_timing(request.url.as_str(), request.destination, began, &end, timed.get());
+                        }
                         return Ok(SubresourceResponse { response: end.response, tainting, redirected: redirects > 0, exposed });
                     }
                     (Some(Ok(v)), Ok(end)) => (end.response, v),

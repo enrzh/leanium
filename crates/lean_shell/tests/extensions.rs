@@ -33,14 +33,18 @@ fn run(page: &'static str, when: &str, code: &str, more: &[&str], done: impl Fn(
     let client = Arc::new(Client::new(Default::default()));
     let mut arrived = Arrived::fetch(&client, &Navigation::to(serve(page)), options).unwrap();
     let mut s = PageSession::open(&mut arrived, None, None, true, &Cancel::default()).unwrap();
+    let mut more = more.to_vec();
     let (end, mut told) = (Instant::now() + Duration::from_secs(5), Vec::new());
-    for text in more {
-        s.command(Command::Extension((*text).to_owned()), Instant::now());
-    }
     while Instant::now() < end {
         s.run(Instant::now());
         s.refresh();
         told.extend(s.take_updates());
+        // Nobody sends to a page before it has said that it listens.
+        if !extension(&told).is_empty() {
+            for text in more.drain(..) {
+                s.command(Command::Extension((*text).to_owned()), Instant::now());
+            }
+        }
         if done(&s, &told) {
             break;
         }

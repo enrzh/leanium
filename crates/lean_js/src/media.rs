@@ -574,6 +574,19 @@ impl JsRuntime {
     ///
     /// If there is no such function, or it throws.
     pub fn bootstrap(&mut self, name: &str, args: &[JsValue]) -> Result<JsValue, crate::JsError> {
+        self.bootstrap_then(name, args, false)
+    }
+
+    /// The same as a task of its own: what waits for a promise that it has settled runs at the end.
+    ///
+    /// # Errors
+    ///
+    /// As [`bootstrap`](Self::bootstrap).
+    pub fn bootstrap_task(&mut self, name: &str, args: &[JsValue]) -> Result<JsValue, crate::JsError> {
+        self.bootstrap_then(name, args, true)
+    }
+
+    fn bootstrap_then(&mut self, name: &str, args: &[JsValue], task: bool) -> Result<JsValue, crate::JsError> {
         if !crate::runtime::BOOTSTRAPS.contains(&name) {
             let why = format!("there is no bootstrap function '{name}'");
             return Err(crate::JsError::new(crate::JsErrorKind::Config, why));
@@ -592,10 +605,14 @@ impl JsRuntime {
                 .and_then(|hook| v8::Local::new(tc, hook).call(tc, this, &which))
                 .and_then(|f| v8::Local::<v8::Function>::try_from(f).ok())
                 .and_then(|f| f.call(tc, this, &list));
-            match result {
+            let result = match result {
                 Some(value) => Ok(crate::runtime::to_value(tc, value)),
                 None => Err(crate::event_loop::caught(tc).error),
+            };
+            if task {
+                crate::event_loop::checkpoint(tc);
             }
+            result
         })
     }
 }

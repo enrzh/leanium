@@ -26,7 +26,59 @@ fn questions() -> Vec<DatabaseAsk> {
         DatabaseAsk::Attach,
         DatabaseAsk::File(FileAsk { deed: FileDeed::Write, handle: 3, at: 1 << 40, count: 9, path: "a/ü".into(), more: vec![1, 0] }),
         DatabaseAsk::File(FileAsk { deed: FileDeed::Drop, handle: 0, at: 0, count: 0, path: String::new(), more: Vec::new() }),
+        DatabaseAsk::Many(vec![put(4, 1), put(4, 2)]),
     ]
+}
+
+fn put(transaction: u32, key: u8) -> DatabaseAsk {
+    DatabaseAsk::Put { transaction, store: 5, key: vec![key], value: vec![2; 30], entries: Vec::new(), add: false }
+}
+
+#[test]
+fn only_records_come_together() {
+    let nested = DatabaseAsk::Many(vec![DatabaseAsk::Many(vec![put(4, 1)])]);
+    assert!(unpack(&pack(&nested).unwrap()).is_err());
+    assert!(unpack(&pack(&DatabaseAsk::Many(vec![DatabaseAsk::Abort(4)])).unwrap()).is_err());
+}
+
+#[test]
+fn records_are_there_before_what_comes_after_them() {
+    let (mut c, mut seen) = (Collected::default(), Vec::new());
+    let mut ask = |ask| c.ask(ask, &mut |a| { seen.push(a); Ok(DatabaseSaid::Nothing) });
+    for key in [1, 2] {
+        ask(put(4, key)).unwrap();
+    }
+    // One that may be in the way of another waits for its answer.
+    let DatabaseAsk::Put { transaction, store, key, value, entries, .. } = put(4, 3) else { unreachable!() };
+    let add = DatabaseAsk::Put { transaction, store, key, value, entries, add: true };
+    ask(add.clone()).unwrap();
+    ask(put(4, 4)).unwrap();
+    ask(put(6, 5)).unwrap();
+    let commit = DatabaseAsk::Commit { transaction: 6, durable: false };
+    ask(commit.clone()).unwrap();
+    assert_eq!(seen, [DatabaseAsk::Many(vec![put(4, 1), put(4, 2)]), add, put(4, 4), put(6, 5), commit]);
+}
+
+#[test]
+fn a_transaction_without_room_ends_without_a_trace() {
+    let (mut c, mut seen) = (Collected::default(), Vec::new());
+    let mut ask = |ask| {
+        c.ask(ask, &mut |a| {
+            let fails = matches!(a, DatabaseAsk::Many(_));
+            seen.push(a);
+            if fails { Err(DatabaseFail::Full) } else { Ok(DatabaseSaid::Nothing) }
+        })
+    };
+    ask(put(4, 1)).unwrap();
+    ask(put(4, 2)).unwrap();
+    assert!(ask(DatabaseAsk::Poll).is_ok());
+    assert_eq!(ask(put(4, 3)), Err(DatabaseFail::Full));
+    assert_eq!(ask(DatabaseAsk::Commit { transaction: 4, durable: false }), Err(DatabaseFail::Full));
+    // The next one does not suffer.
+    assert!(ask(put(6, 1)).is_ok());
+    assert!(ask(DatabaseAsk::Commit { transaction: 6, durable: false }).is_ok());
+    assert_eq!(seen[2], DatabaseAsk::Abort(4));
+    assert_eq!(seen.len(), 5);
 }
 
 #[test]

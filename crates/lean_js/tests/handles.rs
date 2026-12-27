@@ -101,9 +101,9 @@ fn a_database_keeps_a_handle() {
     p.click();
     p.run("tell(showOpenFilePicker())");
     p.answer("open\n0", "+0 f a.txt");
-    // Only a database: a message or an entry of the history does not.
+    // A message to the page itself may have it, as in other browsers; an entry of the history may not.
     p.run("[a] = said[0]; said = []; for (const f of [() => structuredClone(a, { transfer: [new ArrayBuffer(1)] }), () => postMessage(a), () => history.pushState(a, '')]) try { f(); said.push('no') } catch (e) { said.push(e.name) }");
-    check(&mut p.0, &[("said.join()", "DataCloneError,DataCloneError,DataCloneError")]);
+    check(&mut p.0, &[("said.join()", "DataCloneError,no,DataCloneError")]);
     p.run(
         "said = []; tell(new Promise((done, fail) => { const r = indexedDB.open('d'); r.onerror = () => fail(r.error); r.onupgradeneeded = () => r.result.createObjectStore('s'); r.onsuccess = () => {
             const t = r.result.transaction('s', 'readwrite'); t.onabort = () => fail(t.error); const s = t.objectStore('s');

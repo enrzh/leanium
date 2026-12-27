@@ -462,7 +462,9 @@
           return into(found.value);
         }
         if (typeof v === 'function') return Reflect.get(Function.prototype, key, receiver);
-        if (!this.isNode() && guarded(() => page.has(v, key))) return guarded(() => into(page.get(v, key)));
+        // These two are properties of the node itself, and not of its interface.
+        const isWindow = key === 'defaultView' || key === 'contentWindow';
+        if ((isWindow || !this.isNode()) && guarded(() => page.has(v, key))) return guarded(() => into(page.get(v, key)));
         return Reflect.get(page.isException(v) ? Error.prototype : Object.prototype, key, receiver);
       }
 

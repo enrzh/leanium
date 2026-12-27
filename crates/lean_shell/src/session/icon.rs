@@ -95,7 +95,7 @@ impl PageSession<'_> {
         }
         self.view.borrow_mut().presence.icon.clone_from(&key);
         let request = key.as_deref().and_then(|k| Url::parse(k).ok());
-        let request = request.map(|u| SubresourceRequest { of_sheet: false, ..SubresourceRequest::new(u, Destination::Image) });
+        let request = request.map(|u| SubresourceRequest { of_sheet: false, unseen: true, ..SubresourceRequest::new(u, Destination::Image) });
         let (Some(key), Some(mut request)) = (key, request) else {
             self.updates.push(Update::Icon(None));
             return true;

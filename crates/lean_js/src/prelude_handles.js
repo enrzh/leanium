@@ -111,7 +111,8 @@
     };
     // Another one for the same.
     internals.handleAgain = (handle) => {
-      const its = factsOf(handle);
+      const its = facts.get(handle);
+      if (its === undefined) return undefined;
       const again = new (its.isFolder ? FileSystemDirectoryHandle : FileSystemFileHandle)(only);
       facts.set(again, its);
       return again;

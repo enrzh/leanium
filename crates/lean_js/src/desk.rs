@@ -167,6 +167,8 @@ pub enum DatabaseAsk {
     },
     /// Ends a transaction without a trace.
     Abort(u32),
+    /// Several [`DatabaseAsk::Put`], one after the other up to the first that fails.
+    Many(Vec<DatabaseAsk>),
     /// The page is frozen: takes the connections out that do nothing.
     Detach,
     /// It goes on: puts them back.
@@ -421,6 +423,12 @@ impl Desk {
             }
             DatabaseAsk::Abort(id) => {
                 self.end(id);
+                DatabaseSaid::Nothing
+            }
+            DatabaseAsk::Many(all) => {
+                for ask in all {
+                    self.ask(mail, ask)?;
+                }
                 DatabaseSaid::Nothing
             }
             DatabaseAsk::Detach => {

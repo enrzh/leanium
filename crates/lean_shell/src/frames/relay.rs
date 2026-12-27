@@ -208,16 +208,16 @@ impl JsHost for Relay {
         self.0.borrow_mut().element_at(view, x, y)
     }
 
-    fn scroll_frame(&mut self, view: &DomView, node: Option<NodeId>) -> Option<ScrollBox> {
-        self.0.borrow_mut().scroll_frame(view, node)
-    }
-
     fn clip_area(&mut self, view: &DomView, node: NodeId) -> Option<ClipArea> {
         self.0.borrow_mut().clip_area(view, node)
     }
 
     fn scroll_box(&mut self, view: &DomView, node: Option<NodeId>) -> Option<ScrollBox> {
         self.0.borrow_mut().scroll_box(view, node)
+    }
+
+    fn scroll_frame(&mut self, view: &DomView, node: Option<NodeId>) -> Option<ScrollBox> {
+        self.0.borrow_mut().scroll_frame(view, node)
     }
 
     fn scroll_to(&mut self, view: &DomView, node: Option<NodeId>, to: [f64; 2], behavior: ScrollBehavior) {
