@@ -57,6 +57,9 @@ fn same_origin_documents_reach_each_other() {
         &mut js,
         &[
             ("length", "1"),
+            ("inner.document.all !== document.all && inner.document.all instanceof inner.HTMLAllCollection", "true"),
+            ("inner.document.all('q') === inner.document.all.q && inner.document.all(0) === inner.document.documentElement && inner.document.all.p === undefined", "true"),
+            ("Object.getOwnPropertyDescriptor(Document.prototype, 'all').get.call(inner.document) === inner.document.all", "true"),
             ("frames[0].document.getElementById('q').textContent", "inside"),
             ("inner.document.body.children.length", "1"),
             ("inner === frames[0] && inner === window[0] && inner === f.contentWindow", "true"),

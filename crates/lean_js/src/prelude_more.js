@@ -23,10 +23,21 @@
     return cls;
   };
   lazy('StyleSheetList CSSRuleList FileList DataTransferItemList DOMRectList TouchList TextTrackList TextTrackCueList '
-    + 'HTMLOptionsCollection HTMLFormControlsCollection RadioNodeList DOMStringList PluginArray '
-    + 'MimeTypeArray SVGTransformList', listClass);
+    + 'HTMLOptionsCollection HTMLFormControlsCollection RadioNodeList DOMStringList SVGTransformList', listClass);
+  // No inline PDF viewer. Both legacy lists stay empty, even after refresh.
+  lazy('PluginArray MimeTypeArray', (name) => {
+    const cls = illegal(name);
+    define(cls.prototype, {
+      get length() { return 0; },
+      item(index) { need(arguments, 1); void (+index); return null; },
+      namedItem(key) { need(arguments, 1); void `${key}`; return null; },
+      [Symbol.iterator]: A.values,
+    });
+    if (name === 'PluginArray') define(cls.prototype, { refresh() {} });
+    return cls;
+  });
   // Those of the window. Their lists are native, so none is made with `asList`.
-  assign(values, { NodeList, HTMLCollection });
+  assign(values, { NodeList, HTMLCollection, HTMLAllCollection });
   const asList = (name, array) => setPrototypeOf(array, the(name).prototype);
 
   // Interfaces of objects that only the engine makes. `what` is the parent, if

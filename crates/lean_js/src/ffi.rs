@@ -11,6 +11,19 @@ use lean_dom::NodeId;
 
 use crate::state::{Alarm, Heap, Shared, State};
 
+/// V8 158 exposes the call handler in Rust but only exports this flag in C++.
+pub(crate) fn mark_undetectable(template: v8::Local<v8::ObjectTemplate>) {
+    unsafe extern "C" {
+        #[link_name = "_ZN2v814ObjectTemplate18MarkAsUndetectableEv"]
+        fn mark(this: *const c_void);
+    }
+    // SAFETY: this non-virtual, no-argument method takes only the implicit
+    // this pointer on the Itanium C++ ABI. As in v8's template bindings,
+    // &*template points to the live handle slot. The template is still being
+    // configured, with a call handler installed and no instances yet.
+    unsafe { mark(std::ptr::from_ref(&*template).cast()) }
+}
+
 /// Isolate data slot holding `*const Shared`.
 const SHARED_SLOT: u32 = 0;
 

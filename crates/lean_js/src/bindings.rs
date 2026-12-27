@@ -4,6 +4,8 @@
 //! the receiver before a callback runs, and the receiver's internal field
 //! gives the `NodeId` without a table lookup.
 
+mod all;
+
 use std::rc::Rc;
 
 use lean_dom::{atoms, DomError, Namespace, NodeId, NodeKind};
@@ -53,10 +55,11 @@ pub(crate) struct Templates {
     svg_element: v8::Global<v8::ObjectTemplate>,
     node_list: v8::Global<v8::ObjectTemplate>,
     html_collection: v8::Global<v8::ObjectTemplate>,
+    html_all: v8::Global<v8::ObjectTemplate>,
 }
 
 /// The interfaces exposed on `window`, in the order `Templates::new` makes them.
-const INTERFACE_NAMES: [&str; 15] = [
+const INTERFACE_NAMES: [&str; 16] = [
     "EventTarget",
     "Node",
     "Document",
@@ -70,6 +73,7 @@ const INTERFACE_NAMES: [&str; 15] = [
     "SVGElement",
     "NodeList",
     "HTMLCollection",
+    "HTMLAllCollection",
     "HTMLDocument",
     "ShadowRoot",
 ];
@@ -567,7 +571,12 @@ impl Templates {
 
         let node_list = collection(s, "NodeList");
         let html_collection = collection(s, "HTMLCollection");
-        html_collection.method(s, "namedItem", 1, named_item);
+        let html_all = collection(s, "HTMLAllCollection");
+        let instance = html_all.template.instance_template(s);
+        let caller = guarded(all::item);
+        snapshot::record_function(caller);
+        instance.set_call_as_function_handler(caller, None);
+        ffi::mark_undetectable(instance);
         snapshot::record_named_reading(
             crate::events::document_named,
             crate::events::document_named_query,
@@ -589,20 +598,23 @@ impl Templates {
             named_enumerator,
             named_definer,
         );
-        let flags = v8::PropertyHandlerFlags::NON_MASKING
-            | v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS;
-        let handler = v8::NamedPropertyHandlerConfiguration::new()
-            .getter(named_getter)
-            .setter(named_setter)
-            .query(named_query)
-            .deleter(named_deleter)
-            .enumerator(named_enumerator)
-            .definer(named_definer)
-            .flags(flags);
-        html_collection
-            .template
-            .instance_template(s)
-            .set_named_property_handler(handler);
+        for interface in [&html_collection, &html_all] {
+            let flags = v8::PropertyHandlerFlags::NON_MASKING
+                | v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS;
+            interface.method(s, "namedItem", 1, named_item);
+            let handler = v8::NamedPropertyHandlerConfiguration::new()
+                .getter(named_getter)
+                .setter(named_setter)
+                .query(named_query)
+                .deleter(named_deleter)
+                .enumerator(named_enumerator)
+                .definer(named_definer)
+                .flags(flags);
+            interface
+                .template
+                .instance_template(s)
+                .set_named_property_handler(handler);
+        }
 
         let natives = v8::ObjectTemplate::new(s);
         // Every object from a template has a field, see `ffi::is_wrapper`.
@@ -625,6 +637,7 @@ impl Templates {
             &svg_element,
             &node_list,
             &html_collection,
+            &html_all,
             &html_document,
             &shadow_root,
         ]
@@ -647,6 +660,7 @@ impl Templates {
             svg_element: svg_element.instance(s),
             node_list: node_list.instance(s),
             html_collection: html_collection.instance(s),
+            html_all: html_all.instance(s),
         }
     }
 
@@ -675,6 +689,7 @@ impl Templates {
             &self.svg_element,
             &self.node_list,
             &self.html_collection,
+            &self.html_all,
         );
     }
 
@@ -710,6 +725,7 @@ impl Templates {
             svg_element: get!(v8::ObjectTemplate),
             node_list: get!(v8::ObjectTemplate),
             html_collection: get!(v8::ObjectTemplate),
+            html_all: get!(v8::ObjectTemplate),
         })
     }
 
@@ -818,7 +834,11 @@ fn collection<'s>(scope: &v8::PinScope<'s, '_, ()>, name: &str) -> Interface<'s>
     let i = Interface::new(scope, name, None, collections::FIELDS);
     i.quick(quick::length)
         .getter(scope, "length", collection_length);
-    i.method(scope, "item", 1, collection_item);
+    if name == "HTMLAllCollection" {
+        i.method(scope, "item", 0, all::item);
+    } else {
+        i.method(scope, "item", 1, collection_item);
+    }
     snapshot::record_indexed(indexed_getter, indexed_query, indexed_enumerator);
     let handler = v8::IndexedPropertyHandlerConfiguration::new()
         .getter(indexed_getter)
@@ -2859,6 +2879,7 @@ fn new_collection<'s>(
     let t = ffi::shared(scope).templates.get()?;
     let template = match key.kind {
         Kind::ChildNodes | Kind::Static | Kind::Name => &t.node_list,
+        Kind::All => &t.html_all,
         _ => &t.html_collection,
     };
     let object = v8::Local::new(scope, template).new_instance(scope)?;
@@ -2982,7 +3003,7 @@ fn element_set(scope: Scope, args: Args, rv: Ret) {
     let Some(root) = node_arg(scope, args.get(0)) else {
         return;
     };
-    let kind = Kind::Set;
+    let kind = if arg == 7 { Kind::All } else { Kind::Set };
     return_collection_of(scope, args.get(0), rv, Key { root, kind, arg });
 }
 
@@ -3010,30 +3031,18 @@ fn collection_item(scope: Scope, args: Args, mut rv: Ret) {
     return_node(scope, &mut rv, state, node);
 }
 
-/// What a collection has under a name: the first element with this id, or HTML
-/// element with this name.
-fn entry_named(state: &mut State, key: Key, name: &str) -> Option<NodeId> {
-    if name.is_empty() {
-        return None;
-    }
-    let nodes = collections::with_nodes(state, key, <[NodeId]>::to_vec);
-    let doc = &state.doc;
-    nodes.into_iter().find(|&n| {
-        doc.attr(n, atoms::ID) == Some(name)
-            || doc.is_html_element(n) && doc.attr(n, atoms::NAME) == Some(name)
-    })
-}
-
-fn named_item(scope: Scope, args: Args, mut rv: Ret) {
-    let Some(key) = Key::load(args.this()) else {
-        return;
-    };
+fn named_item(scope: Scope, args: Args, rv: Ret) {
     let Some(name) = to_js_string(scope, args.get(0)) else {
         return;
     };
-    let state = &mut *ffi::shared(scope).state.borrow_mut();
-    let found = with_str(scope, name, |name| entry_named(state, key, name));
-    return_node(scope, &mut rv, state, found);
+    let Some(key) = Key::load(args.this()) else {
+        return;
+    };
+    let found = {
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        with_str(scope, name, |name| all::entry_named(state, key, name))
+    };
+    all::return_entry(scope, args.this(), name, found, rv);
 }
 
 /// Runs `f` with the element that the holder has under the name, if there is
@@ -3042,7 +3051,7 @@ fn with_entry(
     scope: &mut v8::PinScope,
     name: v8::Local<v8::Name>,
     args: &v8::PropertyCallbackArguments,
-    f: impl FnOnce(&mut v8::PinScope, NodeId),
+    f: impl FnOnce(&mut v8::PinScope, v8::Local<v8::String>, all::Entry),
 ) -> v8::Intercepted {
     crate::frames::about(scope, args.holder(), v8::Intercepted::kNo, |scope| {
         let Some(key) = Key::load(args.holder()) else {
@@ -3053,11 +3062,11 @@ fn with_entry(
         };
         let found = {
             let state = &mut *ffi::shared(scope).state.borrow_mut();
-            with_str(scope, name, |name| entry_named(state, key, name))
+            with_str(scope, name, |name| all::entry_named(state, key, name))
         };
         match found {
             Some(node) => {
-                f(scope, node);
+                f(scope, name, node);
                 v8::Intercepted::kYes
             }
             None => v8::Intercepted::kNo,
@@ -3074,15 +3083,9 @@ fn named_getter(
     if crate::events::has_real(scope, args.holder(), name) {
         return crate::events::real_value(scope, args.holder(), name, &mut rv);
     }
-    with_entry(scope, name, &args, |scope, node| {
-        let object = {
-            let state = &mut *ffi::shared(scope).state.borrow_mut();
-            wrap(scope, state, node)
-        };
+    with_entry(scope, name, &args, |scope, name, entry| {
+        all::return_entry(scope, args.holder(), name, Some(entry), rv);
         crate::html::complete(scope);
-        if let Some(object) = object {
-            rv.set(object.into());
-        }
     })
 }
 
@@ -3095,7 +3098,7 @@ fn named_query(
     if crate::events::has_real(scope, args.holder(), name) {
         return crate::events::real_attributes(scope, args.holder(), name, &mut rv);
     }
-    with_entry(scope, name, &args, |_, _| {
+    with_entry(scope, name, &args, |_, _, _| {
         let attributes = v8::PropertyAttribute::READ_ONLY | v8::PropertyAttribute::DONT_ENUM;
         rv.set_int32(attributes.as_u32() as i32);
     })
@@ -3117,7 +3120,9 @@ fn named_setter(
     mut rv: v8::ReturnValue<v8::Boolean>,
 ) -> v8::Intercepted {
     let throws = args.should_throw_on_error();
-    with_entry(scope, name, &args, |scope, _| refuse_change(scope, throws, &mut rv))
+    with_entry(scope, name, &args, |scope, _, _| {
+        refuse_change(scope, throws, &mut rv)
+    })
 }
 
 fn named_deleter(
@@ -3127,7 +3132,9 @@ fn named_deleter(
     mut rv: v8::ReturnValue<v8::Boolean>,
 ) -> v8::Intercepted {
     let throws = args.should_throw_on_error();
-    with_entry(scope, name, &args, |scope, _| refuse_change(scope, throws, &mut rv))
+    with_entry(scope, name, &args, |scope, _, _| {
+        refuse_change(scope, throws, &mut rv)
+    })
 }
 
 fn named_definer(
@@ -3138,7 +3145,9 @@ fn named_definer(
     mut rv: v8::ReturnValue<v8::Boolean>,
 ) -> v8::Intercepted {
     let throws = args.should_throw_on_error();
-    with_entry(scope, name, &args, |scope, _| refuse_change(scope, throws, &mut rv))
+    with_entry(scope, name, &args, |scope, _, _| {
+        refuse_change(scope, throws, &mut rv)
+    })
 }
 
 fn named_enumerator(
@@ -3152,21 +3161,22 @@ fn named_enumerator(
         };
         let names = {
             let state = &mut *ffi::shared(scope).state.borrow_mut();
-            let nodes = collections::with_nodes(state, key, <[NodeId]>::to_vec);
-            let doc = &state.doc;
-            let mut seen = std::collections::HashSet::new();
-            let mut names: Vec<v8::Local<v8::Value>> = Vec::new();
-            for n in nodes {
-                let name = doc.attr(n, atoms::NAME).filter(|_| doc.is_html_element(n));
-                for name in [doc.attr(n, atoms::ID), name].into_iter().flatten() {
-                    // Numbers are positions.
-                    let number = name.bytes().all(|b| b.is_ascii_digit());
-                    if !number && seen.insert(name) {
-                        names.push(js_str(scope, name).into());
+            collections::with_document_nodes(state, key, |doc, nodes| {
+                let mut seen = std::collections::HashSet::new();
+                let mut names: Vec<v8::Local<v8::Value>> = Vec::new();
+                for &n in nodes {
+                    let name = doc
+                        .attr(n, atoms::NAME)
+                        .filter(|_| collections::admits_name(doc, n, key.kind));
+                    for name in [doc.attr(n, atoms::ID), name].into_iter().flatten() {
+                        // Canonical indices are already handled by indexed_enumerator.
+                        if !name.is_empty() && all::index(name).is_none() && seen.insert(name) {
+                            names.push(js_str(scope, name).into());
+                        }
                     }
                 }
-            }
-            names
+                names
+            })
         };
         rv.set(v8::Array::new_with_elements(scope, &names));
     })

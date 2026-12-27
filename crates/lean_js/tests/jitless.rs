@@ -22,6 +22,7 @@ fn jitless_runs_and_modes_do_not_mix() {
             ("document.querySelector('#x').textContent", "1"),
             ("/a+b/.test('caab')", "true"),
             ("typeof WebAssembly", "undefined"),
+            ("typeof document.all === 'undefined' && !document.all && document.all !== undefined && document.all('x') === document.all[3]", "true"),
         ],
     );
     // V8's default of 984 KB allows more than 10,000 such frames.

@@ -111,6 +111,7 @@ fn collections_and_interfaces_come_from_the_snapshot() {
         &mut js,
         &[
             ("l.children.length + l.childNodes[1].tagName", "3LI"),
+            ("document.all instanceof HTMLAllCollection && document.all == null && document.all('l') === l && document.all.item(0) === document.documentElement", "true"),
             ("l.children[0] instanceof HTMLLIElement", "true"),
             (
                 "Object.getPrototypeOf(HTMLLIElement.prototype) === HTMLElement.prototype",

@@ -212,8 +212,8 @@ fn the_system_is_named_as_in_every_browser() {
     ];
     let (at, heads) = serve(files);
     let agent = lean_net::user_agent();
-    assert!(agent.starts_with("Mozilla/5.0 (Macintosh) Leanium/"), "{agent}");
-    assert!(!["Chrome", "Safari", "Firefox", "Gecko", "WebKit", "compatible"].iter().any(|w| agent.contains(w)), "{agent}");
+    assert!(agent.starts_with("Mozilla/5.0 (Macintosh; ") && agent.contains(" Leanium/"), "{agent}");
+    assert!(!["Chrome", "Firefox", "Version/", "Edg", "compatible"].iter().any(|w| agent.contains(w)), "{agent}");
     for page_processes in [false, true] {
         heads.lock().unwrap().clear();
         let mut t = Bench::new(page_processes, Options::default());

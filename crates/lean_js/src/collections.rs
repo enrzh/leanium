@@ -45,6 +45,10 @@ pub(crate) enum Kind {
     Set,
     /// HTML descendants with this `name`.
     Name,
+    /// All elements of a document, including foreign elements.
+    All,
+    /// Live HTMLCollection returned for multiple matches on document.all.
+    AllNamed,
 }
 
 /// HTML elements by their names and an attribute that they need.
@@ -72,6 +76,8 @@ impl Kind {
             6 => Kind::Type,
             7 => Kind::Set,
             8 => Kind::Name,
+            9 => Kind::All,
+            10 => Kind::AllNamed,
             _ => Kind::Static,
         }
     }
@@ -172,6 +178,7 @@ enum Wanted {
     TagNs(Option<Space>, Option<Name>),
     Set(&'static Set),
     Name(Rc<str>),
+    AllNamed(Rc<str>),
     Everything,
     Classes(Box<[Name]>),
     Nothing,
@@ -192,9 +199,41 @@ fn is_qualified(doc: &Document, n: NodeId, prefix: &str, name: &str) -> bool {
     name.split_once(':') == Some((prefix, local))
 }
 
+/// HTML's "all-named elements". Every element also participates by id.
+pub(crate) fn admits_name(doc: &Document, n: NodeId, kind: Kind) -> bool {
+    doc.is_html_element(n)
+        && (kind != Kind::All
+            || matches!(
+                doc.tag_name(n),
+                Some(
+                    "a" | "button"
+                        | "embed"
+                        | "form"
+                        | "frame"
+                        | "frameset"
+                        | "iframe"
+                        | "img"
+                        | "input"
+                        | "map"
+                        | "meta"
+                        | "object"
+                        | "select"
+                        | "textarea"
+                )
+            ))
+}
+
+pub(crate) fn matches_name(doc: &Document, n: NodeId, kind: Kind, name: &str) -> bool {
+    doc.attr(n, atoms::ID) == Some(name)
+        || doc.attr(n, atoms::NAME) == Some(name) && admits_name(doc, n, kind)
+}
+
 impl Wanted {
     /// Its names are still to be looked up.
     fn of(args: &[Rc<str>], key: Key) -> Wanted {
+        if key.kind == Kind::All {
+            return Wanted::Everything;
+        }
         if key.kind == Kind::Set {
             let set = SETS.get(key.arg as usize);
             return Wanted::Set(set.unwrap_or(&SETS[SETS.len() - 1]));
@@ -209,6 +248,7 @@ impl Wanted {
                 Wanted::Tag(Name::new(text), lower, key.kind == Kind::Tag)
             }
             Kind::Name => Wanted::Name(text.clone()),
+            Kind::AllNamed => Wanted::AllNamed(text.clone()),
             Kind::TagNs => {
                 let (space, name) = text.split_once(BETWEEN).unwrap_or_default();
                 let space = (space != "*").then(|| match Namespace::from_url(space) {
@@ -265,6 +305,7 @@ impl Wanted {
                         }
                     }
             }
+            Wanted::AllNamed(name) => doc.is_element(n) && matches_name(doc, n, Kind::All, name),
             Wanted::Name(name) => {
                 doc.is_html_element(n) && doc.attr(n, atoms::NAME) == Some(&**name)
             }
@@ -286,6 +327,7 @@ struct Snapshot {
     key: Key,
     tree_version: u64,
     class_version: u64,
+    name_version: u64,
     nodes: Ids,
     wanted: Wanted,
     seen: Seen,
@@ -297,7 +339,13 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn new(doc: &Document, args: &[Rc<str>], key: Key, index: &TreeIndex) -> Snapshot {
+    fn new(
+        doc: &Document,
+        args: &[Rc<str>],
+        key: Key,
+        index: &TreeIndex,
+        name_version: u64,
+    ) -> Snapshot {
         let seen = Seen::default();
         let mut wanted = Wanted::Nothing;
         let mut cost = 0;
@@ -307,7 +355,14 @@ impl Snapshot {
                 let children = doc.children(key.root);
                 children.filter(|&n| doc.is_element(n)).collect()
             }
-            Kind::Tag | Kind::Class | Kind::TagNs | Kind::Type | Kind::Set | Kind::Name => {
+            Kind::Tag
+            | Kind::Class
+            | Kind::TagNs
+            | Kind::Type
+            | Kind::Set
+            | Kind::Name
+            | Kind::All
+            | Kind::AllNamed => {
                 wanted = Wanted::of(args, key);
                 seen.look_up(doc, |f| wanted.each_name(f));
                 let all = doc.descendants(key.root).inspect(|_| cost += 1);
@@ -319,6 +374,7 @@ impl Snapshot {
             key,
             tree_version: index.tree_version,
             class_version: index.class_version,
+            name_version,
             nodes: Ids::new(nodes),
             wanted,
             seen,
@@ -347,9 +403,10 @@ impl Snapshot {
     }
 
     #[inline]
-    fn is_fresh(&self, key: Key, index: &TreeIndex) -> bool {
+    fn is_fresh(&self, key: Key, index: &TreeIndex, name_version: u64) -> bool {
         self.key == key
             && self.tree_version == index.tree_version
+            && (key.kind != Kind::AllNamed || self.name_version == name_version)
             && (key.kind != Kind::Class || self.class_version == index.class_version)
     }
 
@@ -830,17 +887,31 @@ pub(crate) fn ns_arg(state: &mut State, namespace: &str, name: &str) -> Option<u
 
 /// Runs `f` on the ids of a collection.
 pub(crate) fn with_nodes<R>(state: &mut State, key: Key, f: impl FnOnce(&[NodeId]) -> R) -> R {
+    with_document_nodes(state, key, |_, nodes| f(nodes))
+}
+
+/// Look up names without copying the entire collection for every property.
+pub(crate) fn with_document_nodes<R>(
+    state: &mut State,
+    key: Key,
+    f: impl FnOnce(&Document, &[NodeId]) -> R,
+) -> R {
     let State {
         doc,
         index,
         collections: c,
+        name_version,
         ..
     } = state;
     if key.kind == Kind::Static {
-        return f(c.lists.get(&key.arg).map_or(&[], |l| &l.nodes));
+        return f(doc, c.lists.get(&key.arg).map_or(&[], |l| &l.nodes));
     }
-    if let Some(hit) = c.snapshots.iter().find(|s| s.is_fresh(key, index)) {
-        return f(hit.read());
+    if let Some(hit) = c
+        .snapshots
+        .iter()
+        .find(|s| s.is_fresh(key, index, *name_version))
+    {
+        return f(doc, hit.read());
     }
     // Reuse the slot of an outdated snapshot of the same collection.
     let slot = match c.snapshots.iter().position(|s| s.key == key) {
@@ -850,13 +921,13 @@ pub(crate) fn with_nodes<R>(state: &mut State, key: Key, f: impl FnOnce(&[NodeId
             c.next_snapshot.min(c.snapshots.len())
         }
     };
-    let snapshot = Snapshot::new(doc, &c.args, key, index);
+    let snapshot = Snapshot::new(doc, &c.args, key, index, *name_version);
     if slot == c.snapshots.len() {
         c.snapshots.push(snapshot);
     } else {
         c.snapshots[slot] = snapshot;
     }
-    f(&c.snapshots[slot].nodes)
+    f(doc, &c.snapshots[slot].nodes)
 }
 
 /// Walks this far before a snapshot of the whole list is made instead.
@@ -977,7 +1048,7 @@ pub(crate) fn known_length(state: &State, key: Key) -> Option<usize> {
         _ => c
             .snapshots
             .iter()
-            .find(|s| s.is_fresh(key, &state.index))
+            .find(|s| s.is_fresh(key, &state.index, state.name_version))
             .map(|s| s.read().len()),
     }
 }

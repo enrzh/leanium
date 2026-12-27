@@ -321,7 +321,7 @@
   const { tellHost } = native;
   const {
     EventTarget, Node, Document, DocumentFragment, CharacterData, Text, Comment,
-    Element, HTMLElement, SVGElement, NodeList, HTMLCollection, DocumentType, ShadowRoot,
+    Element, HTMLElement, SVGElement, NodeList, HTMLCollection, HTMLAllCollection, DocumentType, ShadowRoot,
   } = window;
   const document = window.document;
   // `let`: a runtime made from a snapshot sets them again in `configure`.
@@ -1172,7 +1172,7 @@
   // ----- additions to the node interfaces -----
 
   for (const cls of each([EventTarget, Node, Document, DocumentFragment, DocumentType, CharacterData,
-    Text, Comment, Element, HTMLElement, SVGElement, NodeList, HTMLCollection, ShadowRoot])) tag(cls);
+    Text, Comment, Element, HTMLElement, SVGElement, NodeList, HTMLCollection, HTMLAllCollection, ShadowRoot])) tag(cls);
 
   const kinds = {
     ELEMENT_NODE: 1, ATTRIBUTE_NODE: 2, TEXT_NODE: 3, CDATA_SECTION_NODE: 4,
@@ -1203,6 +1203,7 @@
     forEach: A.forEach,
   });
   define(HTMLCollection.prototype, { [Symbol.iterator]: A.values });
+  define(HTMLAllCollection.prototype, { [Symbol.iterator]: A.values });
 
   // Nodes and strings, as accepted by append() and friends, as one node.
   const gather = (items) => {
@@ -1560,6 +1561,7 @@
   });
 
   section('Navigator', () => {
+    let plugins, mimeTypes;
     class Navigator {
       constructor(key) { guard(key); }
       get userAgent() { return userAgent; }
@@ -1584,8 +1586,8 @@
       get productSub() { return '20030107'; }
       get vendorSub() { return ''; }
       get doNotTrack() { return null; }
-      get plugins() { return asList('PluginArray', []); }
-      get mimeTypes() { return asList('MimeTypeArray', []); }
+      get plugins() { return plugins ??= as('PluginArray', {}); }
+      get mimeTypes() { return mimeTypes ??= as('MimeTypeArray', {}); }
       get userActivation() { the('UserActivation'); return values.userActivation; }
       get pdfViewerEnabled() { return false; }
       javaEnabled() { return false; }

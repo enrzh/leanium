@@ -3685,6 +3685,15 @@
   for (const name of each(['Event', 'UIEvent', 'MouseEvent'])) legacyEvents[`${name.toLowerCase()}s`] = name;
   legacyEvents.htmlevents = 'Event';
   legacyEvents.textevent = 'TextEvent';
+  // SameObject even after native cache eviction. Keep inert documents weak
+  // and use the owning realm's map for a borrowed getter across frames.
+  const allCollections = new WeakMap();
+  const documentAll = internals.documentAll = (doc) => {
+    const other = elsewhere(doc);
+    if (other !== undefined) return other.documentAll(doc);
+    if (!allCollections.has(doc)) allCollections.set(doc, rare(5).elementSet(doc, 7));
+    return allCollections.get(doc);
+  };
   // By the numbers in `collections.rs`.
   const list = (set) => ({
     get() { return rare(5).elementSet(this, set); },
@@ -3694,6 +3703,7 @@
   defineProperties(Document.prototype, {
     images: list(0), forms: list(1), links: list(2), scripts: list(3), embeds: list(4), plugins: list(4),
     anchors: list(5), applets: list(6),
+    all: { get() { return documentAll(this); }, enumerable: true, configurable: true },
   });
   const localNameOf = getOwnPropertyDescriptor(Element.prototype, 'localName').get;
   // `document.write`. The text is put together only here, so that what was
@@ -3770,7 +3780,19 @@
       const active = native.focused(0);
       return active === null ? this.body : native.retarget(active, document);
     },
-    get scrollingElement() { return this.documentElement; },
+    get scrollingElement() {
+      if (this.compatMode !== 'BackCompat') return this.documentElement;
+      const body = this.body;
+      if (!body || body.localName !== 'body') return null;
+      // CSSOM View: a potentially scrollable body has its own scroll box.
+      const scrollable = (el) => {
+        const display = native.computed(el, 'display');
+        const clips = (v) => v && v !== 'visible' && v !== 'clip';
+        return display !== 'none' && display !== 'contents'
+          && clips(native.computed(el, 'overflow-x')) && clips(native.computed(el, 'overflow-y'));
+      };
+      return !inert.has(this) && scrollable(body.parentElement) && scrollable(body) ? null : body;
+    },
     get dir() { return this.documentElement?.dir ?? ''; },
     set dir(v) { if (this.documentElement) putAttr(this.documentElement, 'dir', v); },
     get designMode() { return this === document && rare(7).edit(5) ? 'on' : 'off'; },
