@@ -56,6 +56,9 @@ pub(super) struct Orders {
     pub(super) ahead: HashMap<(String, bool), Ahead>,
 }
 
+/// Threads that fetch style sheets at a time.
+const SHEET_WORKERS: usize = 16;
+
 /// A request under way.
 struct Flight {
     url: Url,
@@ -890,7 +893,8 @@ impl Loading {
         let id = self.sheets.sent.len();
         self.sheets.sent.push(url.clone());
         let (client, budget, wake) = (&self.client, &self.budget, &self.wake);
-        let workers = self.opts.workers;
+        // Nothing is seen before the last of them is here.
+        let workers = self.opts.workers.max(SHEET_WORKERS);
         let fetcher = self.sheets.fetcher.get_or_insert_with(|| Fetcher::new(client, page, budget, workers, wake));
         fetcher.set_page(page);
         fetcher.submit(id, job);

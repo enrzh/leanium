@@ -1266,11 +1266,16 @@ impl PageSession<'_> {
         })
     }
 
+    /// Whether it is time for [`Self::meet_passage`].
+    pub(super) fn seeks_passage(&self) -> bool {
+        !self.passages.is_empty() && self.is_loaded() && !self.frozen && !self.frost.bare && self.frost.packed.is_none()
+    }
+
     /// Goes to the first passage that the link to this page is about, once the
     /// page is there. The page hears of nothing but of that. If the user has
     /// scrolled meanwhile, he stays there.
     pub(super) fn meet_passage(&mut self) {
-        if self.passages.is_empty() || !self.is_loaded() || self.frozen || self.frost.bare || self.frost.packed.is_some() {
+        if !self.seeks_passage() {
             return;
         }
         let wanted = std::mem::take(&mut self.passages);

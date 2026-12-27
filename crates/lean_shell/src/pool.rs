@@ -1,6 +1,7 @@
 //! A bounded pool of fetch threads.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, PoisonError};
@@ -42,13 +43,86 @@ impl Wake {
     }
 }
 
+/// Jobs in the order in which threads take them: what the first picture of a page needs most
+/// comes first, and of the same kind what was asked for first.
+struct Queue<T> {
+    jobs: Mutex<Waiting<T>>,
+    news: Condvar,
+    /// How many jobs that can wait may be out at a time.
+    slow: AtomicUsize,
+}
+
+struct Waiting<T> {
+    all: BTreeMap<(u8, u64), (T, Job, Arc<PageSecurity>)>,
+    last: u64,
+    /// How many of those that can wait are being worked on. They leave some threads free
+    /// for what cannot.
+    slow: usize,
+    /// No more will come.
+    closed: bool,
+}
+
+/// From this urgency on a job can wait, see [`Destination::urgency`].
+const SLOW: u8 = 3;
+
+impl<T> Queue<T> {
+    fn new() -> Queue<T> {
+        Queue { jobs: Mutex::new(Waiting { all: BTreeMap::new(), last: 0, slow: 0, closed: false }), news: Condvar::new(), slow: AtomicUsize::new(1) }
+    }
+
+    /// A third of so many threads is for what cannot wait.
+    fn share(&self, workers: usize) {
+        self.slow.store(workers - workers / 3, Ordering::Relaxed);
+        self.news.notify_all();
+    }
+
+    fn push(&self, job: (T, Job, Arc<PageSecurity>)) {
+        let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        jobs.last += 1;
+        let key = (job.1.request.destination.urgency(), jobs.last);
+        jobs.all.insert(key, job);
+        drop(jobs);
+        self.news.notify_one();
+    }
+
+    /// The next one, when there is one, and whether it can wait. `None` if none will
+    /// come. [`Self::done`] ends one that can wait.
+    fn pop(&self) -> Option<(T, Job, Arc<PageSecurity>, bool)> {
+        let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            let waits = jobs.all.first_key_value().map(|(k, _)| k.0 >= SLOW);
+            if waits.is_some_and(|waits| !waits || jobs.slow < self.slow.load(Ordering::Relaxed)) {
+                let ((urgency, _), (tag, job, page)) = jobs.all.pop_first()?;
+                let waits = urgency >= SLOW;
+                jobs.slow += usize::from(waits);
+                return Some((tag, job, page, waits));
+            }
+            if jobs.closed {
+                return None;
+            }
+            jobs = self.news.wait(jobs).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn done(&self) {
+        let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        jobs.slow = jobs.slow.saturating_sub(1);
+        drop(jobs);
+        self.news.notify_one();
+    }
+
+    fn close(&self) {
+        self.jobs.lock().unwrap_or_else(PoisonError::into_inner).closed = true;
+        self.news.notify_all();
+    }
+}
+
 type Fetched = Result<SubresourceResponse, String>;
 
 /// Fetch threads that outlive a single batch: results come back one by one,
 /// tagged, while the caller does other work.
 pub(crate) struct Fetcher<T, R = SubresourceResponse> {
-    /// `None` once it is over.
-    jobs: Option<mpsc::Sender<(T, Job, Arc<PageSecurity>)>>,
+    jobs: Arc<Queue<T>>,
     page: Arc<PageSecurity>,
     results: mpsc::Receiver<(T, Result<R, String>)>,
     /// For what no thread has done.
@@ -85,24 +159,25 @@ impl<T: Send + 'static, R: Send + 'static> Fetcher<T, R> {
         wake: &Wake,
         prepare: impl Fn(&Job, &PageSecurity, SubresourceResponse) -> Result<R, String> + Copy + Send + 'static,
     ) -> Self {
-        let (jobs, queue) = mpsc::channel::<(T, Job, Arc<PageSecurity>)>();
+        let jobs = Arc::new(Queue::new());
         let (tx, results) = mpsc::channel();
-        let queue = Arc::new(Mutex::new(queue));
+        let queue = jobs.clone();
         let (busy, over) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
         let (client, budget, theirs) = (client.clone(), budget.clone(), wake.clone());
         let (counter, end, failed) = (busy.clone(), over.clone(), tx.clone());
+        jobs.share(workers.max(1));
         let start = Box::new(move || {
             let (client, budget, queue, tx) = (client.clone(), budget.clone(), queue.clone(), tx.clone());
             let (wake, busy, over) = (theirs.clone(), counter.clone(), end.clone());
             threads::start("fetch", move || loop {
-                // The lock is held while waiting, which is fine: the others
-                // wait for the same thing.
-                let next = queue.lock().map(|q| q.recv());
-                let Ok(Ok((tag, job, page))) = next else { break };
+                let Some((tag, job, page, waits)) = queue.pop() else { break };
                 if over.load(Ordering::Relaxed) {
                     break;
                 }
                 let result = fetch_one(&client, &page, &job, &budget).and_then(|r| prepare(&job, &page, r));
+                if waits {
+                    queue.done();
+                }
                 busy.fetch_sub(1, Ordering::Relaxed);
                 if tx.send((tag, result)).is_err() {
                     break;
@@ -111,7 +186,7 @@ impl<T: Send + 'static, R: Send + 'static> Fetcher<T, R> {
             })
         });
         let (threads, workers) = (RefCell::default(), workers.max(1));
-        Fetcher { jobs: Some(jobs), page: page.clone(), results, failed, start, threads, workers, busy, over, wake: wake.clone() }
+        Fetcher { jobs, page: page.clone(), results, failed, start, threads, workers, busy, over, wake: wake.clone() }
     }
 
     /// Queues a request.
@@ -130,10 +205,7 @@ impl<T: Send + 'static, R: Send + 'static> Fetcher<T, R> {
                 }
             }
         }
-        // Cannot fail while the threads wait on the queue.
-        if let Some(jobs) = &self.jobs {
-            let _ = jobs.send((tag, job, self.page.clone()));
-        }
+        self.jobs.push((tag, job, self.page.clone()));
     }
 
     /// What later requests are checked against: scripts can add policies.
@@ -141,9 +213,10 @@ impl<T: Send + 'static, R: Send + 'static> Fetcher<T, R> {
         self.page = page.clone();
     }
 
-    /// How many threads there may be from now on.
+    /// How many threads there may be from now on, instead of those of the start.
     pub fn set_workers(&mut self, workers: usize) {
         self.workers = workers.max(1);
+        self.jobs.share(self.workers);
     }
 
     /// The next result, waiting at most `wait`. Returns early, with nothing,
@@ -163,7 +236,7 @@ impl<T: Send + 'static, R: Send + 'static> Fetcher<T, R> {
 impl<T, R> Drop for Fetcher<T, R> {
     fn drop(&mut self) {
         self.over.store(true, Ordering::Relaxed);
-        self.jobs = None;
+        self.jobs.close();
         if self.busy.load(Ordering::Relaxed) == 0 {
             for thread in self.threads.take() {
                 let _ = thread.join();
@@ -247,6 +320,23 @@ mod tests {
     use super::*;
     use crate::options::LoadOptions;
     use crate::security::Destination;
+
+    #[test]
+    fn what_is_seen_first_comes_first() {
+        let page = Arc::new(PageSecurity::new(&Url::parse("http://a.test/").unwrap(), &[], None));
+        let queue = Queue::new();
+        let kinds = [Destination::Image, Destination::Script, Destination::Font, Destination::Image, Destination::Style, Destination::Script];
+        for (i, kind) in kinds.into_iter().enumerate() {
+            let request = SubresourceRequest::new(Url::parse("http://a.test/x").unwrap(), kind);
+            queue.push((i, Job { request, max_bytes: 1, timeout: Duration::from_secs(1) }, page.clone()));
+        }
+        queue.close();
+        // One picture at a time.
+        let order: Vec<usize> = std::iter::from_fn(|| queue.pop()).map(|j| j.0).collect();
+        assert_eq!(order, [4, 2, 1, 5, 0]);
+        queue.done();
+        assert_eq!(queue.pop().map(|j| (j.0, j.3)), Some((3, true)));
+    }
 
     #[test]
     fn without_a_thread_a_request_fails() {

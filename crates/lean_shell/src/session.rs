@@ -134,14 +134,16 @@ const LOCKED: Duration = Duration::from_secs(5);
 /// Threads that fetch for a page that is loaded.
 const IDLE_WORKERS: usize = 2;
 /// Parallel requests for images and fonts.
-const ASSET_WORKERS: usize = 6;
+const ASSET_WORKERS: usize = 9;
 /// Fonts that arrive within this time are shown together.
 const FONT_ROUND: Duration = Duration::from_millis(100);
 /// Once there is something to show, the first frame waits this long for the
 /// rest of the document and the scripts in it, or this long if there is always
 /// something to do meanwhile.
-const FIRST_PATIENCE: Duration = Duration::from_millis(50);
+const FIRST_PATIENCE: Duration = Duration::from_millis(15);
 const BUSY_PATIENCE: Duration = Duration::from_millis(300);
+/// The first frame waits this long for fonts whose text may not be seen in another one.
+const FONT_PATIENCE: Duration = Duration::from_millis(100);
 /// The same if the URL names a place that is not there yet.
 const PLACE_PATIENCE: Duration = Duration::from_millis(2000);
 /// Time between two layouts of a document that is still arriving. It doubles
@@ -149,6 +151,7 @@ const PLACE_PATIENCE: Duration = Duration::from_millis(2000);
 /// than a tenth of the time.
 const PACE: (Duration, Duration) = (Duration::from_millis(100), Duration::from_millis(1000));
 
+#[doc(hidden)]
 /// How a live page behaves.
 #[derive(Clone, Debug)]
 pub struct SessionOptions {
@@ -210,7 +213,7 @@ impl Default for SessionOptions {
             load,
             hidden_interval: Duration::from_secs(1),
             freeze_after: Duration::from_secs(300),
-            image_patience: Duration::from_millis(100),
+            image_patience: Duration::from_millis(4),
             script_cookies: None,
             group: BroadcastGroup::default(),
             refreshes: 0,
@@ -1240,6 +1243,8 @@ struct Assets {
     /// The rules whose fonts were sent for.
     faces: Vec<FontFace>,
     fonts_in_flight: usize,
+    /// Rules whose text is not to be seen in another font for a moment.
+    held: std::collections::HashSet<usize>,
     /// Fonts that are here but not in use yet, and since when.
     fonts: Vec<PendingFont>,
     fonts_since: Option<Instant>,
@@ -1703,6 +1708,10 @@ impl<'a> PageSession<'a> {
         const WAIT: Duration = Duration::from_millis(10);
         // Since when there is something to show.
         let mut shows = None;
+        // Only deferred scripts are left, which may take their time.
+        let mut whole = false;
+        // Up to which arrival the style sheets have been read.
+        let mut read = 0;
         loop {
             let mut waiting = false;
             let done = if let Engine::Live(l) = &mut self.engine {
@@ -1732,10 +1741,17 @@ impl<'a> PageSession<'a> {
             }
             let Some(loading) = self.loading() else { continue };
             if loading.lacks_sheets() {
+                // Time to read those that are here.
+                let arrivals = self.services.borrow().arrivals;
+                if waiting && arrivals != read {
+                    read = arrivals;
+                    self.read_sheets();
+                }
                 continue;
             }
             let now = Instant::now();
-            let content = shows.is_some() || loading.is_parsed() || self.engine.doc(has_content);
+            let seen = self.engine.doc(has_content);
+            let content = shows.is_some() || loading.is_parsed() || seen;
             if !content || self.services.borrow().feed.as_ref().is_some_and(|f| f.in_style()) {
                 continue;
             }
@@ -1743,12 +1759,15 @@ impl<'a> PageSession<'a> {
             let place = self.url.fragment().is_some_and(|f| self.engine.doc(|d| fragment_target(d, f)).is_none());
             let patience = match () {
                 _ if place && !loading.is_parsed() => PLACE_PATIENCE,
+                // Deferred scripts are all that is missing.
+                _ if seen && loading.is_parsed() => Duration::ZERO,
                 _ if waiting => FIRST_PATIENCE,
                 _ => BUSY_PATIENCE,
             };
             // What is not here in time is dealt with in `run`, after the page
             // was shown.
             if since >= patience {
+                whole = seen && loading.is_parsed();
                 break;
             }
         }
@@ -1759,7 +1778,9 @@ impl<'a> PageSession<'a> {
             if live.only_deferred() {
                 live.run(|js| js.hide_unslotted());
             }
-            live.turn(SLICE, Instant::now());
+            if !whole {
+                live.turn(SLICE, Instant::now());
+            }
         }
         self.follow_security();
         self.send_assets();
@@ -1958,6 +1979,17 @@ impl<'a> PageSession<'a> {
         self.send_script_fonts();
     }
 
+    /// Reads the style sheets that are here already, while others are not.
+    fn read_sheets(&mut self) {
+        let services = &mut *self.services.borrow_mut();
+        let cx = &self.view.borrow().cx;
+        self.engine.view(|doc, _| {
+            if !too_deep(doc) {
+                services.refresh_sheets(cx, doc);
+            }
+        });
+    }
+
     /// What the network has brought for the document itself.
     fn follow_loading(&mut self, was_parsing: bool) {
         self.send_assets();
@@ -2005,13 +2037,20 @@ impl<'a> PageSession<'a> {
         let root = self.engine.doc(|d| d.root());
         self.find_assets(&[root]);
         self.tell_fonts();
-        let until = Instant::now() + self.options.image_patience;
-        while self.assets.in_flight > 0 && Instant::now() < until {
+        let (began, patience) = (Instant::now(), self.options.image_patience);
+        while self.assets.in_flight > 0 {
             if cancel.is_cancelled() {
                 return false;
             }
-            self.receive_assets(Duration::from_millis(10));
+            // Text in the wrong font is worse than a picture that comes later.
+            let most = if self.assets.held.is_empty() { patience } else { patience.max(FONT_PATIENCE) };
+            let left = most.saturating_sub(began.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            self.receive_assets(left.min(Duration::from_millis(5)));
         }
+        self.assets.held = Default::default();
         self.use_fonts(true);
         self.pending.images = false;
         self.refresh_now();
@@ -2141,7 +2180,7 @@ impl<'a> PageSession<'a> {
     /// Whether [`refresh`](Self::refresh) has work. While the document is
     /// arriving, not at every piece of it.
     pub fn is_dirty(&self) -> bool {
-        self.is_outdated() && !self.is_held(Instant::now())
+        (self.is_outdated() || self.seeks_passage()) && !self.is_held(Instant::now())
     }
 
     /// The next layout does not wait for more of the document.
@@ -3330,18 +3369,18 @@ impl<'a> PageSession<'a> {
         if self.options.painted_is_told {
             self.view.borrow_mut().presence.unpainted = Some(content);
         } else {
-            self.report_paint(content);
+            self.report_paint(content, Duration::ZERO);
         }
     }
 
     /// Makes the entries for what is shown, with or without content.
-    fn report_paint(&mut self, content: bool) {
+    fn report_paint(&mut self, content: bool, late: Duration) {
         let shown = self.view.borrow().shown;
         let Engine::Live(l) = &mut self.engine else { return };
         for contentful in [false, true] {
             if if contentful { content && !shown.1 } else { !shown.0 } {
                 l.run(|js| {
-                    let at = js.now();
+                    let at = (js.now() - late.as_secs_f64() * 1000.0).max(0.0);
                     js.record_performance(PerformanceRecord::Paint { contentful, at });
                 });
             }
@@ -3349,14 +3388,14 @@ impl<'a> PageSession<'a> {
         self.view.borrow_mut().shown = (true, content);
     }
 
-    /// The newest layout is on the screen. Returns whether scripts have heard
-    /// of that, after which there may be something to send.
-    pub fn painted(&mut self) -> bool {
+    /// The newest layout is on the screen, and has been for `late`, as a script may
+    /// have run meanwhile. Returns whether scripts have heard of that, after which there may be something to send.
+    pub fn painted(&mut self, late: Duration) -> bool {
         if !self.visible || self.frozen || self.is_covered() {
             return false;
         }
         let Some(content) = self.view.borrow_mut().presence.unpainted.take() else { return false };
-        self.report_paint(content);
+        self.report_paint(content, late);
         self.after_script();
         true
     }
@@ -3636,7 +3675,13 @@ impl<'a> PageSession<'a> {
         }
         for (asset, job) in jobs {
             let known = match &asset {
-                Asset::Font { rule, source, url } => self.assets.early.want(url, *rule, *source),
+                Asset::Font { rule, source, url } => {
+                    let shows_another = |f: &FontFace| matches!(&*f.display, "swap" | "fallback");
+                    if !self.assets.shown && self.assets.faces.get(*rule).is_some_and(|f| !shows_another(f)) {
+                        self.assets.held.insert(*rule);
+                    }
+                    self.assets.early.want(url, *rule, *source)
+                }
                 _ => Known::No,
             };
             match (known, asset) {
@@ -3769,6 +3814,7 @@ impl<'a> PageSession<'a> {
         self.assets.fonts_in_flight = self.assets.fonts_in_flight.saturating_sub(1);
         match result {
             Ok(data) => {
+                self.assets.held.remove(&rule);
                 let face = self.assets.faces[rule].clone();
                 // `optional` means: now or not on this visit.
                 if !(self.assets.shown && &*face.display == "optional") {
@@ -3778,8 +3824,9 @@ impl<'a> PageSession<'a> {
             }
             Err(_) => {
                 let next = font_job(&self.assets.faces, rule, source + 1, &self.options.load);
-                if let Some((asset, job)) = next {
-                    self.fetch(asset, job);
+                match next {
+                    Some((asset, job)) => self.fetch(asset, job),
+                    None => _ = self.assets.held.remove(&rule),
                 }
             }
         }

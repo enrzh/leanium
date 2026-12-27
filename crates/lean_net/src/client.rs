@@ -619,12 +619,24 @@ impl Drop for Reaper {
     }
 }
 
-/// Limits requests in flight per origin (scheme, host, port).
+/// Limits requests in flight per origin (scheme, host, port). Of those that wait, the most
+/// urgent goes first, and of these the one that came first.
 struct HostGate {
     limit: usize,
-    state: Mutex<HashMap<String, usize>>,
+    state: Mutex<HashMap<String, Turns>>,
     freed: Condvar,
 }
+
+#[derive(Default)]
+struct Turns {
+    running: usize,
+    /// Urgency and number.
+    waiting: std::collections::BTreeSet<(u8, u64)>,
+    last: u64,
+}
+
+/// Whoever has waited this long is not overtaken any more.
+const OVERTAKEN: Duration = Duration::from_secs(5);
 
 struct GateGuard<'a> {
     gate: &'a HostGate,
@@ -632,25 +644,45 @@ struct GateGuard<'a> {
 }
 
 impl HostGate {
-    fn acquire(&self, key: &str, deadline: Option<Instant>, counters: &Counters) -> Result<GateGuard<'_>, NetError> {
+    fn acquire(&self, key: &str, urgency: u8, deadline: Option<Instant>, counters: &Counters) -> Result<GateGuard<'_>, NetError> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let turns = st.entry(key.to_string()).or_default();
+        turns.last += 1;
+        let mut own = (urgency, turns.last);
+        turns.waiting.insert(own);
+        let came = Instant::now();
         loop {
-            let n = st.get(key).copied().unwrap_or(0);
-            if n < self.limit.max(1) {
-                st.insert(key.to_string(), n + 1);
-                counters.peak_host_concurrency.fetch_max(n as u64 + 1, Ordering::Relaxed);
+            let now = Instant::now();
+            // It is there for as long as something runs or waits.
+            let turns = st.entry(key.to_string()).or_default();
+            if own.0 != 0 && now.saturating_duration_since(came) >= OVERTAKEN {
+                turns.waiting.remove(&own);
+                own.0 = 0;
+                turns.waiting.insert(own);
+            }
+            if turns.running < self.limit.max(1) && turns.waiting.first().is_none_or(|w| *w == own) {
+                turns.waiting.remove(&own);
+                turns.running += 1;
+                counters.peak_host_concurrency.fetch_max(turns.running as u64, Ordering::Relaxed);
+                let more = turns.running < self.limit.max(1) && !turns.waiting.is_empty();
+                drop(st);
+                if more {
+                    self.freed.notify_all();
+                }
                 return Ok(GateGuard { gate: self, key: key.to_string() });
             }
-            st = match deadline {
-                None => self.freed.wait(st).unwrap_or_else(|e| e.into_inner()),
-                Some(d) => {
-                    let now = Instant::now();
-                    if now >= d {
-                        return Err(NetError::Timeout);
-                    }
-                    self.freed.wait_timeout(st, d - now).unwrap_or_else(|e| e.into_inner()).0
+            if deadline.is_some_and(|d| now >= d) {
+                turns.waiting.remove(&own);
+                if turns.running == 0 && turns.waiting.is_empty() {
+                    st.remove(key);
                 }
-            };
+                drop(st);
+                // Another may be the first now.
+                self.freed.notify_all();
+                return Err(NetError::Timeout);
+            }
+            let most = deadline.map_or(OVERTAKEN, |d| (d - now).min(OVERTAKEN));
+            st = self.freed.wait_timeout(st, most).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
 }
@@ -658,9 +690,9 @@ impl HostGate {
 impl Drop for GateGuard<'_> {
     fn drop(&mut self) {
         let mut st = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(n) = st.get_mut(&self.key) {
-            *n -= 1;
-            if *n == 0 {
+        if let Some(turns) = st.get_mut(&self.key) {
+            turns.running = turns.running.saturating_sub(1);
+            if turns.running == 0 && turns.waiting.is_empty() {
                 st.remove(&self.key);
             }
         }
@@ -1946,7 +1978,7 @@ impl Client {
             Some(w) => w,
             None => {
                 // At most `max_connections_per_host` requests per origin at a time.
-                slot = Some(self.gate.acquire(&origin, deadline, &self.net.counters)?);
+                slot = Some(self.gate.acquire(&origin, fetch.priority.urgency(), deadline, &self.net.counters)?);
                 let timeout = match deadline {
                     Some(d) => Some(d.saturating_duration_since(Instant::now()).max(Duration::from_millis(1))),
                     None => timeout,
@@ -2201,5 +2233,37 @@ mod tests {
         assert_eq!(resolve_mime(Some("bogus"), b"<html>", "/").0, "text/html");
         assert_eq!(resolve_mime(None, b"zz", "/a.css").0, "text/css");
         assert_eq!(resolve_mime(None, b"\x00\x01", "/a").0, "application/octet-stream");
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    #[test]
+    fn the_most_urgent_goes_first() {
+        let gate = HostGate { limit: 1, state: Mutex::default(), freed: Condvar::new() };
+        let counters = Counters::default();
+        let order = Mutex::new(Vec::new());
+        let first = gate.acquire("a", 3, None, &counters).unwrap();
+        std::thread::scope(|s| {
+            for (i, urgency) in [4, 2, 1, 2].into_iter().enumerate() {
+                let (gate, counters, order) = (&gate, &counters, &order);
+                s.spawn(move || {
+                    let _slot = gate.acquire("a", urgency, None, counters).unwrap();
+                    order.lock().unwrap().push(i);
+                });
+                while gate.state.lock().unwrap()["a"].waiting.len() <= i {
+                    std::thread::yield_now();
+                }
+            }
+            // One that gives up is in nobody's way, and other hosts do not wait.
+            let past = Some(Instant::now());
+            assert!(gate.acquire("a", 0, past, &counters).is_err());
+            assert!(gate.acquire("b", 6, past, &counters).is_ok());
+            drop(first);
+        });
+        assert_eq!(*order.lock().unwrap(), [2, 1, 3, 0]);
+        assert!(gate.state.lock().unwrap().is_empty());
     }
 }

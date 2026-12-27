@@ -2112,9 +2112,9 @@ fn a_spinner_turns_without_the_page() {
         assert_eq!(t.color(110.0, 210.0, 1.0), 0x00ff00);
     }
     assert!(ends[0] > 5 && ends[1] > 5, "{ends:?}");
-    // The one that goes below something stays on the page, which is laid out
-    // for that one only.
-    assert_ne!(t.b.layout_id(), layout);
+    // What the other one goes below is taken off the page, too, so that neither
+    // needs the page to be laid out.
+    assert_eq!(t.b.layout_id(), layout);
     t.click(330.0, HEIGHT + 15.0);
     t.until("removed", |b| b.title() == "gone");
     let quiet = Instant::now();

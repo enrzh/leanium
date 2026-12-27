@@ -265,8 +265,9 @@ struct State {
     /// Number of the last request sent, and of the last one done.
     sent: u64,
     done: u64,
-    /// The layout on screen.
+    /// The layout on screen, and since when.
     shown: u64,
+    shown_at: Option<Instant>,
     /// The page has nothing to do for a while.
     quiet: bool,
     /// Something was sent that the page has not looked at.
@@ -463,6 +464,7 @@ impl PageHandle {
         let mut s = self.mailbox.lock();
         if s.shown != layout {
             s.shown = layout;
+            s.shown_at = Some(Instant::now());
             s.news = true;
             drop(s);
             self.mailbox.wake.notify_one();
@@ -866,7 +868,7 @@ impl Worker<'_, '_> {
     fn serve(&mut self) {
         loop {
             let (now, ahead) = (Instant::now(), self.is_ahead());
-            let (request, rows, shown) = {
+            let (request, rows, shown, shown_at) = {
                 let mut s = self.mailbox.lock();
                 if s.quit {
                     return;
@@ -884,7 +886,7 @@ impl Worker<'_, '_> {
                         s.wanted.1.clear();
                     }
                 }
-                (request, rows, s.shown)
+                (request, rows, s.shown, s.shown_at)
             };
             if let Some((number, request)) = request {
                 self.acted = Instant::now();
@@ -893,7 +895,7 @@ impl Worker<'_, '_> {
             }
             let now = Instant::now();
             // What was sent last is on the screen.
-            if shown == self.laid.id && self.session.painted() {
+            if shown == self.laid.id && self.session.painted(shown_at.map_or(Duration::ZERO, |at| at.elapsed())) {
                 self.flush(false);
             }
             if self.session.follow_icon() {

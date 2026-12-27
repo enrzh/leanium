@@ -63,6 +63,16 @@ pub enum Destination {
 }
 
 impl Destination {
+    /// The smaller, the sooner a page needs it to be seen.
+    pub(crate) fn urgency(self) -> u8 {
+        match self {
+            Destination::Style => 0,
+            Destination::Font => 1,
+            Destination::Script | Destination::Module | Destination::Worker | Destination::WorkerImport | Destination::Connect => 2,
+            Destination::Image | Destination::Media | Destination::Object => 3,
+        }
+    }
+
     /// What is told to the server about how soon it is needed.
     fn priority(self) -> Priority {
         match self {
