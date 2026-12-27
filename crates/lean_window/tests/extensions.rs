@@ -166,6 +166,12 @@ fn pages_in_no_tab(page_processes: bool) {
     t.until("the letter", |b| b.panes().first().is_some_and(|p| p.2 == "has a"));
     assert!(t.b.key(&Key::Escape, Default::default(), Instant::now()));
     assert!(t.b.panes().is_empty());
+    // The last reading can still contain the first popup's button until the next update.
+    t.until("the popup to leave the reading", |b| {
+        b.reading().is_some_and(|r| {
+            r.find("Dialog", "Panes").is_none() && r.find("Button", "Beside").is_none()
+        })
+    });
 
     t.press("Open Panes");
     t.press("Beside");
