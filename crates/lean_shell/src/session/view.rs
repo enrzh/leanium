@@ -1131,6 +1131,14 @@ impl JsHost for LiveHost {
         self.ask(dom, |p| Some(p.elements_at(x, y)))
     }
 
+    fn element_at(&mut self, dom: &DomView, x: f64, y: f64) -> Option<Vec<NodeId>> {
+        self.ask(dom, |p| Some(p.element_at(x, y).into_iter().collect()))
+    }
+
+    fn scroll_frame(&mut self, dom: &DomView, node: Option<NodeId>) -> Option<ScrollBox> {
+        self.ask(dom, |p| p.scroll_frame(node))
+    }
+
     fn clip_area(&mut self, dom: &DomView, node: NodeId) -> Option<ClipArea> {
         self.ask(dom, |p| p.clip_area(node))
     }

@@ -928,6 +928,12 @@ pub trait JsHost {
         None
     }
 
+    /// Only the first of [`elements_at`](JsHost::elements_at) counts, for
+    /// `document.elementFromPoint`; what is below it need not be looked for.
+    fn element_at(&mut self, view: &DomView, x: f64, y: f64) -> Option<Vec<NodeId>> {
+        self.elements_at(view, x, y)
+    }
+
     /// How an element clips its content; `None` if it does not.
     fn clip_area(&mut self, view: &DomView, node: NodeId) -> Option<ClipArea> {
         let _ = (view, node);
@@ -940,6 +946,12 @@ pub trait JsHost {
     fn scroll_box(&mut self, view: &DomView, node: Option<NodeId>) -> Option<ScrollBox> {
         let _ = (view, node);
         None
+    }
+
+    /// The same if nobody asks for `content`, which may be anything then: to
+    /// measure that takes a look at everything in the element.
+    fn scroll_frame(&mut self, view: &DomView, node: Option<NodeId>) -> Option<ScrollBox> {
+        self.scroll_box(view, node)
     }
 
     /// Script scrolls an element, or the viewport, for `None`. The host limits

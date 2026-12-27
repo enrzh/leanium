@@ -180,12 +180,15 @@
       const id = ownAttr(this, 'form');
       return id ? this.getRootNode().getElementById?.(id) ?? null : this.closest('form');
     },
+  };
+  const labelled = {
     get labels() {
       const byId = this.id ? [...each(document.querySelectorAll(`label[for="${CSS.escape(this.id)}"]`))] : [];
       const around = this.closest('label');
       return native.nodeList(this, around && !byId.includes(around) ? [...each(byId), around] : byId);
     },
   };
+  define(formOf, labelled);
   // The controls of a form in the order of the tree, also those that are
   // elsewhere and name it.
   const controlsOf = (form) => {
@@ -258,7 +261,7 @@
   const initial = new WeakMap();
   const keep = (element, key, value) => {
     let all = initial.get(element);
-    if (all === undefined) initial.set(element, (all = {}));
+    if (all === undefined) initial.set(element, (all = { __proto__: null }));
     if (!(key in all)) all[key] = value;
   };
   const urlPart = (proto, names) => {
@@ -272,6 +275,152 @@
     }
   };
   const optionsOf = (select) => [...each(select.querySelectorAll('option'))];
+  const pick = (option, on) => {
+    const was = ownAttr(option, 'selected') !== null;
+    if (was === on) return;
+    keep(option, 'selected', was);
+    flipAttr(option, 'selected', on);
+  };
+  // What is chosen: of those that are marked the last one, unless there may be several. A list
+  // that drops down shows its first option if there is none.
+  const chosenOf = (select) => {
+    const marked = select.querySelectorAll('option[selected]');
+    if (select.multiple) return [...each(marked)];
+    if (marked.length > 0) return [marked[marked.length - 1]];
+    if (unselected.has(select) || select.size > 1) return [];
+    const first = listFind(optionsOf(select), (o) => !o.disabled && !o.parentNode.disabled);
+    return first === undefined ? [] : [first];
+  };
+  const chosenAt = (select) => {
+    const { 0: first } = chosenOf(select);
+    return first === undefined ? -1 : listIndexOf(optionsOf(select), first);
+  };
+  const chooseAt = (select, at) => {
+    at |= 0;
+    const all = optionsOf(select);
+    listEach(all, (o, i) => pick(o, i === at));
+    if (at < 0 || at >= all.length) unselected.add(select);
+    else unselected.delete(select);
+  };
+  const addOption = (select, option, before) => {
+    if (before !== null && typeof before !== 'object') before = optionsOf(select)[before | 0] ?? null;
+    (before?.parentNode ?? select).insertBefore(option, before);
+  };
+  // As many as there may be by a number.
+  const MOST_OPTIONS = 100000;
+  const resizeOptions = (select, n) => {
+    const all = optionsOf(select);
+    for (const o of each(listSlice(all, n))) o.remove();
+    if (n > MOST_OPTIONS) return;
+    for (let i = all.length; i < n; i++) select.appendChild(document.createElement('option'));
+  };
+  internals.setOptionAt = (select, at, option) => {
+    const now = optionsOf(select)[at];
+    if (option === null || option === undefined) {
+      now?.remove();
+    } else if (!(option instanceof HTMLElement) || apply(localNameOf, option, []) !== 'option') {
+      throw new TypeError('that is no <option>');
+    } else if (now !== undefined) {
+      if (now !== option) now.parentNode.replaceChild(option, now);
+    } else if (at < MOST_OPTIONS) {
+      resizeOptions(select, at);
+      select.appendChild(option);
+    }
+    return true;
+  };
+  // `select.options`: one list for each, which goes along with the document.
+  const optionLists = new WeakMap();
+  const optionList = (select) => {
+    let list = optionLists.get(select);
+    if (list !== undefined) return list;
+    const live = select.getElementsByTagName('option');
+    const isPlace = (key) => typeof key === 'string' && /^(?:0|[1-9]\d{0,8})$/.test(key);
+    const { get, set, has, deleteProperty, defineProperty: put, getOwnPropertyDescriptor: read, ownKeys } = Reflect;
+    const change = (target, key, value, self) => {
+      if (key === 'length') resizeOptions(select, value >>> 0);
+      else if (isPlace(key)) internals.setOptionAt(select, +key, value);
+      else return set(target, key, value, self);
+      return true;
+    };
+    list = new Proxy(asList('HTMLOptionsCollection', []), {
+      __proto__: null,
+      get: (target, key, self) => (key === 'length' ? live.length : isPlace(key) ? live[key] : get(target, key, self)),
+      set: change,
+      has: (target, key) => (isPlace(key) ? +key < live.length : has(target, key)),
+      deleteProperty: (target, key) => (isPlace(key) ? +key >= live.length : deleteProperty(target, key)),
+      defineProperty: (target, key, d) => (isPlace(key) ? 'value' in d && change(target, key, d.value) : put(target, key, d)),
+      getOwnPropertyDescriptor(target, key) {
+        if (key === 'length') return { __proto__: null, value: live.length, writable: true, enumerable: false, configurable: false };
+        if (!isPlace(key)) return read(target, key);
+        return +key < live.length ? { __proto__: null, value: live[key], writable: true, enumerable: true, configurable: true } : undefined;
+      },
+      ownKeys(target) {
+        const all = [];
+        for (let i = 0; i < live.length; i++) listPush(all, `${i}`);
+        for (const key of each(ownKeys(target))) listPush(all, key);
+        return all;
+      },
+    });
+    optionLists.set(select, list);
+    optionLists.set(list, select);
+    return list;
+  };
+  const selectOf = (list) => {
+    const select = optionLists.get(list);
+    if (select === undefined) throw new TypeError('that is not the list of a <select>');
+    return select;
+  };
+  internals.optionsMembers = {
+    add(option, before = null) { addOption(selectOf(this), option, before); },
+    remove(i) { optionsOf(selectOf(this))[i | 0]?.remove(); },
+    namedItem(name) {
+      name = `${name}`;
+      return (name && listFind([...each(this)], (o) => o.id === name || ownAttr(o, 'name') === name)) || null;
+    },
+    get selectedIndex() { return chosenAt(selectOf(this)); },
+    set selectedIndex(v) { chooseAt(selectOf(this), v); },
+  };
+  // What an <output> says without script, once that has given it a value.
+  const outputs = new WeakMap();
+  // A form is reset: as far as script or a click has changed them, controls are as in the markup.
+  internals.restoreControl = (e) => {
+    const back = (element) => {
+      const was = initial.get(element);
+      if (was === undefined) return;
+      initial.delete(element);
+      for (const key in was) flipAttr(element, key, was[key]);
+    };
+    const { localName } = e;
+    if (localName === 'input') back(e);
+    else if (localName === 'select') {
+      unselected.delete(e);
+      listEach(optionsOf(e), back);
+    } else if (localName === 'output' && outputs.has(e)) {
+      e.textContent = outputs.get(e);
+      outputs.delete(e);
+    }
+  };
+  // The user has clicked it, and it is changed already: `defaultChecked` is no longer what it is.
+  internals.clickedControl = (e) => {
+    if (!(e instanceof HTMLElement) || apply(localNameOf, e, []) !== 'input') return;
+    const { type } = e;
+    if (type === 'checkbox') keep(e, 'checked', ownAttr(e, 'checked') === null);
+    else if (type === 'radio') {
+      keep(e, 'checked', false);
+      if (!e.name) return;
+      const group = (e.form ?? document).querySelectorAll(`input[type=radio i][name="${CSS.escape(e.name)}"]`);
+      for (const other of each(group)) keep(other, 'checked', false);
+    }
+  };
+  // What a form with `method=dialog` does instead of sending something. Whether it is one.
+  internals.closesDialog = (form, by) => {
+    const method = (by && ownAttr(by, 'formmethod')) ?? ownAttr(form, 'method') ?? '';
+    if (apply(toLowerCase, method, []) !== 'dialog') return false;
+    const dialog = form.closest('dialog');
+    if (dialog !== null) apply(dialogMembers.close, dialog, [(by && ownAttr(by, 'value')) ?? undefined]);
+    return true;
+  };
+  internals.controlAt = (e, at) => (apply(localNameOf, e, []) === 'select' ? optionList(e) : controlsOf(e))[at];
   const rowMembers = {
     get rows() { return this.querySelectorAll(':scope > tr'); },
     insertRow(index = -1) {
@@ -502,16 +651,24 @@
       define(p, {
         get elements() {
           const all = controlsOf(this);
+          const named = new Map();
           for (const e of each(all)) {
             for (const name of each([ownAttr(e, 'name'), e.id])) {
-              if (name && !(name in all)) defineProperty(all, name, { value: controlNamed(all, name), configurable: true });
+              if (!name) continue;
+              const found = named.get(name);
+              if (found === undefined) named.set(name, [e]);
+              else if (listLast(found) !== e) listPush(found, e);
             }
+          }
+          for (const { 0: name, 1: found } of each(named)) {
+            if (name in all) continue;
+            defineProperty(all, name, { value: found.length < 2 ? found[0] : asList('RadioNodeList', found), configurable: true });
           }
           defineProperty(all, 'namedItem', { value: (name) => controlNamed(all, `${name}`) ?? null, configurable: true });
           return asList('HTMLFormControlsCollection', all);
         },
-        get length() { return this.elements.length; },
-        submit() { if (!native.submitForm(this, null)) native.log(3, 'form submission is not supported yet'); },
+        get length() { return controlsOf(this).length; },
+        submit() { if (!internals.closesDialog(this, null) && !native.submitForm(this, null)) native.log(3, 'form submission is not supported yet'); },
         requestSubmit(submitter = null) {
           if (submitter !== null && submitter !== undefined) {
             if (!/^(?:submit|image)$/.test(submitter.type)) throw new TypeError('the submitter is not a submit button');
@@ -520,7 +677,7 @@
           if (!this.noValidate && !submitter?.formNoValidate && !this.reportValidity()) return;
           const event = new (the('SubmitEvent'))('submit', { bubbles: true, cancelable: true, submitter });
           // A host may have put its own `submit` in the place of this one.
-          if (dispatch(this, event, true) && !native.submitForm(this, submitter)) this.submit();
+          if (dispatch(this, event, true) && !internals.closesDialog(this, submitter) && !native.submitForm(this, submitter)) this.submit();
         },
         reset() {
           if (!dispatch(this, new Event('reset', { bubbles: true, cancelable: true }), true)) return;
@@ -621,7 +778,11 @@
           if ((ownAttr(this, 'checked') !== null) !== !!v) flipAttr(this, 'checked', !!v);
         },
         get defaultChecked() { return initial.get(this)?.checked ?? ownAttr(this, 'checked') !== null; },
-        set defaultChecked(v) { flipAttr(this, 'checked', !!v); },
+        set defaultChecked(v) {
+          const was = initial.get(this);
+          if (was !== undefined && 'checked' in was) was.checked = !!v;
+          else flipAttr(this, 'checked', !!v);
+        },
         get indeterminate() { return internals.isMixed(this); },
         set indeterminate(v) { internals.setMixed(this, v); },
         get valueAsNumber() {
@@ -739,47 +900,20 @@
       define(p, {
         get type() { return this.multiple ? 'select-multiple' : 'select-one'; },
         showPicker() { validation().showPicker(this, false, false); },
-        get options() {
-          const all = optionsOf(this);
-          const select = this;
-          asList('HTMLOptionsCollection', all);
-          define(all, {
-            namedItem: (name) => select.namedItem(name),
-            add(option, before) { select.add(option, before); },
-            remove(i) { all[i]?.remove(); },
-            get selectedIndex() { return select.selectedIndex; },
-            set selectedIndex(v) { select.selectedIndex = v; },
-          });
-          return all;
-        },
+        get options() { return optionList(this); },
         get length() { return optionsOf(this).length; },
-        set length(n) {
-          n >>>= 0;
-          for (const o of each(listSlice(optionsOf(this), n))) o.remove();
+        set length(n) { resizeOptions(this, n >>> 0); },
+        get selectedOptions() { return asList('HTMLOptionsCollection', chosenOf(this)); },
+        get selectedIndex() { return chosenAt(this); },
+        set selectedIndex(v) { chooseAt(this, v); },
+        get value() { return chosenOf(this)[0]?.value ?? ''; },
+        set value(v) {
+          v = `${v}`;
+          chooseAt(this, listFindIndex(optionsOf(this), (o) => o.value === v));
         },
-        get selectedOptions() {
-          const chosen = listFilter(optionsOf(this), (o) => ownAttr(o, 'selected') !== null);
-          if (this.multiple) return chosen;
-          const one = listLast(chosen) ?? listFind(optionsOf(this), (o) => !o.disabled);
-          return one && !unselected.has(this) ? [one] : [];
-        },
-        get selectedIndex() {
-          const o = this.selectedOptions[0];
-          return o ? optionsOf(this).indexOf(o) : -1;
-        },
-        set selectedIndex(v) {
-          listEach(optionsOf(this), (o, i) => flipAttr(o, 'selected', i === v));
-          if (v < 0) unselected.add(this);
-          else unselected.delete(this);
-        },
-        get value() { return this.selectedOptions[0]?.value ?? ''; },
-        set value(v) { this.selectedIndex = listFindIndex(optionsOf(this), (o) => o.value === `${v}`); },
-        add(option, before = null) {
-          if (typeof before === 'number') before = optionsOf(this)[before] ?? null;
-          (before?.parentNode ?? this).insertBefore(option, before);
-        },
-        item(i) { return optionsOf(this)[i] ?? null; },
-        namedItem(name) { return listFind(optionsOf(this), (o) => o.id === name) ?? null; },
+        add(option, before = null) { addOption(this, option, before); },
+        item(i) { return optionsOf(this)[i >>> 0] ?? null; },
+        namedItem(name) { return apply(internals.optionsMembers.namedItem, optionList(this), [name]); },
         remove(i) {
           if (i === undefined) Element.prototype.remove.call(this);
           else optionsOf(this)[i]?.remove();
@@ -789,8 +923,14 @@
     },
     HTMLOptGroupElement(p) { string(p, 'label'); bool(p, 'disabled'); },
     HTMLOptionElement(p) {
-      bool(p, 'disabled defaultSelected=selected');
+      bool(p, 'disabled');
       define(p, {
+        get defaultSelected() { return initial.get(this)?.selected ?? ownAttr(this, 'selected') !== null; },
+        set defaultSelected(v) {
+          const was = initial.get(this);
+          if (was !== undefined && 'selected' in was) was.selected = !!v;
+          else flipAttr(this, 'selected', !!v);
+        },
         get text() { return this.textContent.trim().replace(/\s+/g, ' '); },
         set text(v) { this.textContent = v; },
         get value() { return ownAttr(this, 'value') ?? this.text; },
@@ -801,12 +941,12 @@
         get form() { return this.closest('form'); },
         get selected() {
           const select = this.closest('select');
-          return select ? select.selectedOptions.includes(this) : ownAttr(this, 'selected') !== null;
+          return select === null || select.multiple ? ownAttr(this, 'selected') !== null : chosenOf(select)[0] === this;
         },
         set selected(v) {
           const select = this.closest('select');
-          if (v && select && !select.multiple) select.selectedIndex = this.index;
-          else flipAttr(this, 'selected', !!v);
+          if (v && select && !select.multiple) chooseAt(select, this.index);
+          else pick(this, !!v);
         },
       });
     },
@@ -814,7 +954,18 @@
       string(p, 'name');
       tokenProperty(p, 'htmlFor', 'for');
       define(p, formOf);
-      accessor(p, 'value', function get() { return this.textContent; }, function set(v) { this.textContent = v; });
+      define(p, {
+        get value() { return this.textContent; },
+        set value(v) {
+          if (!outputs.has(this)) outputs.set(this, this.textContent);
+          this.textContent = v;
+        },
+        get defaultValue() { return outputs.get(this) ?? this.textContent; },
+        set defaultValue(v) {
+          if (outputs.has(this)) outputs.set(this, `${v}`);
+          else this.textContent = v;
+        },
+      });
     },
     HTMLFieldSetElement(p) {
       string(p, 'name');
@@ -823,6 +974,7 @@
       define(p, { get elements() { return this.querySelectorAll('button, fieldset, input, output, select, textarea'); } });
     },
     HTMLProgressElement(p) {
+      define(p, labelled);
       real(p, 'max', 1, 0);
       define(p, {
         get value() { return Math.min(Math.max(realOf(ownAttr(this, 'value')) || 0, 0), this.max); },
@@ -834,7 +986,7 @@
         get position() { return ownAttr(this, 'value') !== null ? Math.min(1, this.value / this.max) : -1; },
       });
     },
-    HTMLMeterElement(p) { real(p, 'value min low high optimum'); real(p, 'max', 1); },
+    HTMLMeterElement(p) { define(p, labelled); real(p, 'value min low high optimum'); real(p, 'max', 1); },
     HTMLDetailsElement(p) { bool(p, 'open'); string(p, 'name'); },
     HTMLDialogElement(p) {
       bool(p, 'open');
@@ -849,9 +1001,15 @@
         get tFoot() { return this.querySelector(':scope > tfoot'); },
         get tBodies() { return this.querySelectorAll(':scope > tbody'); },
         get rows() { return this.querySelectorAll(':scope > tr, :scope > * > tr'); },
-        createTHead() { return this.tHead ?? this.insertBefore(document.createElement('thead'), this.firstChild); },
+        createTHead() {
+          const after = () => this.querySelector(':scope > :not(caption, colgroup)');
+          return this.tHead ?? this.insertBefore(document.createElement('thead'), after());
+        },
         createTFoot() { return this.tFoot ?? this.appendChild(document.createElement('tfoot')); },
-        createTBody() { return this.appendChild(document.createElement('tbody')); },
+        createTBody() {
+          const last = listLast([...each(this.tBodies)]);
+          return this.insertBefore(document.createElement('tbody'), last?.nextSibling ?? null);
+        },
         createCaption() { return this.caption ?? this.insertBefore(document.createElement('caption'), this.firstChild); },
         insertRow(index = -1) {
           const body = listLast([...each(this.tBodies)]) ?? this.createTBody();

@@ -22,6 +22,9 @@ pub(crate) struct Used {
     /// For a box out of the flow: how far its border box is from the left and from the top of
     /// what it is positioned in.
     pub place: Option<(f32, f32)>,
+    /// Whether it is a block among others in the flow, where margins that are `auto`
+    /// take what `around` has left.
+    pub flows: bool,
 }
 
 fn px(v: f32) -> String {
@@ -182,7 +185,11 @@ pub(crate) fn tracks(property: &str) -> Option<bool> {
 
 /// Whether the value of a property depends on the layout.
 pub(crate) fn is_sized(s: &ComputedStyle, property: &str) -> bool {
-    let depends = |l: &LengthOrAuto| matches!(l, LengthOrAuto::Length(l) if is_relative(l));
+    let has_box = !matches!(s.layout.display, Display::None | Display::Contents | Display::Inline);
+    let depends = |l: &LengthOrAuto| match l {
+        LengthOrAuto::Length(l) => is_relative(l),
+        LengthOrAuto::Auto => has_box,
+    };
     match property {
         "width" | "height" => true,
         "transform" => {
@@ -241,8 +248,17 @@ fn used_value(s: &ComputedStyle, property: &str, used: Used, moves: bool) -> Opt
         _ => used.padding.map(|p| px(p[i])),
     };
     // Vertical margins refer to the width as well.
+    let left_over = |i: usize| -> Option<f32> {
+        let (around, size) = (used.around.filter(|_| used.flows)?, used.size?);
+        if i % 2 == 0 {
+            return Some(0.0);
+        }
+        // Both sides share it.
+        let free = around.0 - size.0;
+        Some(margins(s)[across(i)].resolve(around.0).map_or(free / 2.0, |other| free - other).max(0.0))
+    };
     let margin = |i: usize| match margins(s)[i] {
-        LengthOrAuto::Auto => Some("auto".into()),
+        LengthOrAuto::Auto => Some(left_over(i).map_or_else(|| "auto".into(), px)),
         LengthOrAuto::Length(LengthPercentage::Px(v)) => Some(px(*v)),
         LengthOrAuto::Length(l) => used.around.map(|a| px(l.resolve(a.0))),
     };
@@ -379,7 +395,7 @@ mod tests {
         }
     }
 
-    const BOX: Used = Used { size: Some((50.0, 20.0)), padding: None, around: Some((400.0, 200.0)), place: None };
+    const BOX: Used = Used { size: Some((50.0, 20.0)), padding: None, around: Some((400.0, 200.0)), place: None, flows: false };
     const ALL: &str = "top right bottom left";
 
     #[test]
@@ -406,6 +422,19 @@ mod tests {
                 resolves(&[(style(rest).as_str(), ALL, want)], BOX);
             }
         }
+    }
+
+    #[test]
+    fn margins_that_take_what_is_left() {
+        let all = "margin-top margin-right margin-bottom margin-left";
+        let cases = [
+            ("margin:auto", all, "0px | 175px | 0px | 175px"),
+            ("margin:1px 10% 2px auto", all, "1px | 40px | 2px | 310px"),
+            ("margin-right:auto;margin-left:500px", all, "0px | 0px | 0px | 500px"),
+        ];
+        resolves(&cases, Used { flows: true, ..BOX });
+        // In a flex container only layout knows.
+        resolves(&[("margin:auto", all, "auto | auto | auto | auto")], BOX);
     }
 
     #[test]

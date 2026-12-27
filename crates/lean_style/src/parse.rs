@@ -13,7 +13,7 @@ use url::Url;
 
 use crate::calc::{self, linear, Kind};
 pub(crate) use crate::color::{color, from_oklab, to_oklab};
-use crate::color::{Channels, Exact};
+use crate::color::{with_exact, Channels, Exact, Road};
 use crate::properties::TextStyle;
 use crate::space::{SpaceOp, Transforms};
 use crate::values::*;
@@ -1385,8 +1385,8 @@ pub(crate) fn image(input: &mut Parser, cx: &Cx) -> Res<BackgroundImage> {
     let name = input.expect_function()?.clone();
     let bare = name.trim_start_matches("-webkit-").to_ascii_lowercase();
     input.parse_nested_block(|i| match &*bare {
-        "linear-gradient" | "repeating-linear-gradient" if !name.starts_with('-') => {
-            let mut g = linear_gradient(i, cx)?;
+        "linear-gradient" | "repeating-linear-gradient" => {
+            let mut g = linear_gradient(i, cx, name.starts_with('-'))?;
             g.repeating = bare.starts_with('r');
             Ok(BackgroundImage::LinearGradient(Rc::new(g)))
         }
@@ -1417,12 +1417,23 @@ pub(crate) fn image(input: &mut Parser, cx: &Cx) -> Res<BackgroundImage> {
     })
 }
 
-fn linear_gradient(input: &mut Parser, cx: &Cx) -> Res<LinearGradient> {
+/// `old`: with `-webkit-` before it, where the side is that of the start and
+/// angles count from the right, against the clock.
+fn linear_gradient(input: &mut Parser, cx: &Cx, old: bool) -> Res<LinearGradient> {
+    let mut road = Road::default();
     let direction = input.try_parse(|i| -> Res<GradientDirection> {
+        if !old {
+            road = i.try_parse(Road::parse).unwrap_or_default();
+        }
+        let given = road != Road::default();
         let d = if let Ok(a) = i.try_parse(|i| angle(i, cx)) {
-            GradientDirection::Angle(a)
+            GradientDirection::Angle(if old { 90.0 - a } else { a })
+        } else if given && i.try_parse(|i| i.expect_comma()).is_ok() {
+            return Ok(GradientDirection::Angle(180.0));
         } else {
-            i.expect_ident_matching("to")?;
+            if !old {
+                i.expect_ident_matching("to")?;
+            }
             let (mut x, mut y) = (None, None);
             while let Some((horizontal, far)) = try_ident(i, |s| match () {
                 _ if s.eq_ignore_ascii_case("left") => Some((true, false)),
@@ -1432,7 +1443,7 @@ fn linear_gradient(input: &mut Parser, cx: &Cx) -> Res<LinearGradient> {
                 _ => None,
             }) {
                 let slot = if horizontal { &mut x } else { &mut y };
-                if slot.replace(far).is_some() {
+                if slot.replace(far != old).is_some() {
                     return err();
                 }
             }
@@ -1443,32 +1454,32 @@ fn linear_gradient(input: &mut Parser, cx: &Cx) -> Res<LinearGradient> {
                 (None, None) => return err(),
             }
         };
-        color_space(i);
+        if !old && !given {
+            road = i.try_parse(Road::parse).unwrap_or_default();
+        }
         i.expect_comma()?;
         Ok(d)
     });
+    if direction.is_err() {
+        road = Road::default();
+    }
     Ok(LinearGradient {
         direction: direction.unwrap_or(GradientDirection::Angle(180.0)),
-        stops: color_stops(input, cx, length_percentage)?,
+        stops: color_stops(input, cx, road, length_percentage)?,
         repeating: false,
     })
 }
 
-/// `in <color space> [<hue method> hue]`: accepted and ignored.
-fn color_space(input: &mut Parser) -> bool {
-    let whole = |i: &mut Parser| -> Res<()> {
-        i.expect_ident_matching("in")?;
-        let space = i.expect_ident_cloned()?;
-        let polar = ["hsl", "hwb", "lch", "oklch"];
-        if polar.iter().any(|p| space.eq_ignore_ascii_case(p)) {
-            let ways = ["shorter", "longer", "increasing", "decreasing"];
-            if ways.iter().any(|w| try_word(i, w)) {
-                i.expect_ident_matching("hue")?;
-            }
-        }
-        Ok(())
-    };
-    input.try_parse(whole).is_ok()
+/// Reads `in <color space> [<hue method> hue]` unless there was one, and tells
+/// whether it did.
+fn color_space(input: &mut Parser, road: &mut Road) -> bool {
+    if *road != Road::default() {
+        return false;
+    }
+    let read = input.try_parse(Road::parse);
+    let any = read.is_ok();
+    *road = read.unwrap_or_default();
+    any
 }
 
 fn radial_gradient(input: &mut Parser, cx: &Cx) -> Res<RadialGradient> {
@@ -1476,6 +1487,7 @@ fn radial_gradient(input: &mut Parser, cx: &Cx) -> Res<RadialGradient> {
     let mut size = None;
     let mut position = None;
     let mut lone = false;
+    let mut road = Road::default();
     let head = input.try_parse(|i| -> Res<()> {
         let mut any = false;
         loop {
@@ -1520,7 +1532,7 @@ fn radial_gradient(input: &mut Parser, cx: &Cx) -> Res<RadialGradient> {
                     continue;
                 }
             }
-            if color_space(i) {
+            if color_space(i, &mut road) {
                 any = true;
                 continue;
             }
@@ -1529,7 +1541,7 @@ fn radial_gradient(input: &mut Parser, cx: &Cx) -> Res<RadialGradient> {
         if try_word(i, "at") {
             position = Some(position_2d(i, cx)?);
             any = true;
-            color_space(i);
+            color_space(i, &mut road);
         }
         if !any {
             return err();
@@ -1538,6 +1550,7 @@ fn radial_gradient(input: &mut Parser, cx: &Cx) -> Res<RadialGradient> {
     });
     if head.is_err() {
         (shape, size, position, lone) = (None, None, None, false);
+        road = Road::default();
     }
     if lone && shape == Some(false) {
         return err();
@@ -1549,7 +1562,7 @@ fn radial_gradient(input: &mut Parser, cx: &Cx) -> Res<RadialGradient> {
         circle: lone || shape == Some(true),
         size: size.unwrap_or(RadialSize::FarthestCorner),
         position: position.unwrap_or(CENTER),
-        stops: color_stops(input, cx, length_percentage)?,
+        stops: color_stops(input, cx, road, length_percentage)?,
         repeating: false,
     })
 }
@@ -1561,8 +1574,9 @@ const CENTER: Position2D = Position2D {
 
 fn conic_gradient(input: &mut Parser, cx: &Cx) -> Res<ConicGradient> {
     let (mut from, mut position) = (0.0, None);
+    let mut road = Road::default();
     let head = input.try_parse(|i| -> Res<()> {
-        let mut any = color_space(i);
+        let mut any = color_space(i, &mut road);
         if try_word(i, "from") {
             from = angle(i, cx)?;
             any = true;
@@ -1571,13 +1585,14 @@ fn conic_gradient(input: &mut Parser, cx: &Cx) -> Res<ConicGradient> {
             position = Some(position_2d(i, cx)?);
             any = true;
         }
-        if !(color_space(i) || any) {
+        if !(color_space(i, &mut road) || any) {
             return err();
         }
         Ok(i.expect_comma()?)
     });
     if head.is_err() {
         (from, position) = (0.0, None);
+        road = Road::default();
     }
     let turn = |i: &mut Parser, _: &Cx| -> Res<LengthPercentage> {
         if let Ok(a) = i.try_parse(|i| angle(i, cx)) {
@@ -1588,7 +1603,7 @@ fn conic_gradient(input: &mut Parser, cx: &Cx) -> Res<ConicGradient> {
     Ok(ConicGradient {
         from,
         position: position.unwrap_or(CENTER),
-        stops: color_stops(input, cx, turn)?,
+        stops: color_stops(input, cx, road, turn)?,
         repeating: false,
     })
 }
@@ -1597,31 +1612,56 @@ fn conic_gradient(input: &mut Parser, cx: &Cx) -> Res<ConicGradient> {
 fn color_stops(
     input: &mut Parser,
     cx: &Cx,
+    road: Road,
     place: impl Fn(&mut Parser, &Cx) -> Res<LengthPercentage>,
 ) -> Res<Vec<ColorStop>> {
     let mut stops = Vec::new();
+    // The same colours with all that is known of them, and what is given for the
+    // middle of the way to the next one.
+    let (mut exact, mut hints) = (Vec::new(), Vec::new());
     loop {
-        if let Ok(color) = input.try_parse(|i| color(i, cx)) {
-            let position = input.try_parse(|i| place(i, cx)).ok();
-            let second = input.try_parse(|i| place(i, cx)).ok();
-            stops.push(ColorStop { color, position });
-            if second.is_some() {
-                stops.push(ColorStop {
-                    color,
-                    position: second,
-                });
+        let before = input.try_parse(|i| place(i, cx)).ok();
+        let second = before.as_ref().and_then(|_| input.try_parse(|i| place(i, cx)).ok());
+        if let Ok((color, known)) = input.try_parse(|i| with_exact(i, cx)) {
+            let (position, second) = match before {
+                Some(_) => (before, second),
+                None => {
+                    let first = input.try_parse(|i| place(i, cx)).ok();
+                    (first, input.try_parse(|i| place(i, cx)).ok())
+                }
+            };
+            let twice = second.is_some();
+            for position in [Some(position), twice.then_some(second)].into_iter().flatten() {
+                stops.push(ColorStop { color, position, blend: None });
+                exact.push(known);
+                hints.push(None);
             }
         } else {
-            // A midpoint hint: ignored, the transition stays linear.
-            place(input, cx)?;
+            // One between two colours.
+            match hints.last_mut() {
+                Some(h) if h.is_none() && before.is_some() && second.is_none() => *h = before,
+                _ => return err(),
+            }
         }
         if input.is_exhausted() {
             break;
         }
         input.expect_comma()?;
     }
-    if stops.len() < 2 {
+    if stops.len() < 2 || matches!(hints.last(), Some(Some(_))) {
         return err();
+    }
+    let text = road.text();
+    let road = road.settled(&exact);
+    let count = stops.len();
+    for (i, stop) in stops.iter_mut().enumerate() {
+        let hint = hints.get_mut(i).and_then(Option::take);
+        let ends = (exact.get(i).copied().flatten(), exact.get(i + 1).copied().flatten());
+        let colors = road.between(ends.0, ends.1, hint.is_some(), count);
+        let space = if i == 0 { text.as_str() } else { "" };
+        if hint.is_some() || !colors.is_empty() || !space.is_empty() {
+            stop.blend = Some(Rc::new(Blend { colors, hint, space: space.into() }));
+        }
     }
     Ok(stops)
 }

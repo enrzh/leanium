@@ -225,6 +225,7 @@
     for (const e of each(controlsOf(form))) {
       userEdited.delete(e);
       selections.delete(e);
+      internals.restoreControl(e);
     }
   };
   const inputAttributeChanged = (element, name) => {

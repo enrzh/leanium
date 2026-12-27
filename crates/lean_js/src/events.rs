@@ -782,6 +782,8 @@ pub(crate) enum Call {
     Font = 31,
     /// See `compiles.rs`.
     Compile = 32,
+    Indexed = 33,
+    SetIndexed = 34,
 }
 
 fn mouse_args<'a>(m: &MouseFields, out: &mut Vec<Arg<'a>>) {
@@ -1820,6 +1822,66 @@ pub(crate) fn form_control_query(
     rv: v8::ReturnValue<v8::Integer>,
 ) -> v8::Intercepted {
     is_named(scope, name, &args, rv, has_control)
+}
+
+/// Asks the prelude about `form[index]` or `select[index]`; `given` is what script puts there.
+fn at_index(
+    scope: &mut v8::PinScope,
+    holder: v8::Local<v8::Object>,
+    index: u32,
+    given: Option<v8::Local<v8::Value>>,
+    found: impl FnOnce(v8::Local<v8::Value>),
+) -> v8::Intercepted {
+    crate::frames::about(scope, holder, v8::Intercepted::kNo, |scope| {
+        let hook = ffi::shared(scope).state.borrow().hooks.host.clone();
+        let Some(hook) = hook else {
+            return v8::Intercepted::kNo;
+        };
+        let call = if given.is_some() { Call::SetIndexed } else { Call::Indexed };
+        let call = v8::Integer::new(scope, call as i32).into();
+        let place = v8::Integer::new_from_unsigned(scope, index).into();
+        let this: v8::Local<v8::Value> = v8::undefined(scope).into();
+        let hook = v8::Local::new(scope, &hook);
+        match hook.call(scope, this, &[call, holder.into(), place, given.unwrap_or(this)]) {
+            Some(value) if !value.is_undefined() => {
+                found(value);
+                v8::Intercepted::kYes
+            }
+            Some(_) => v8::Intercepted::kNo,
+            None => v8::Intercepted::kYes,
+        }
+    })
+}
+
+/// `form[0]` and `select[0]`
+pub(crate) fn control_at(
+    scope: &mut v8::PinScope,
+    index: u32,
+    args: v8::PropertyCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) -> v8::Intercepted {
+    at_index(scope, args.holder(), index, None, |value| rv.set(value))
+}
+
+/// `0 in form`
+pub(crate) fn control_at_query(
+    scope: &mut v8::PinScope,
+    index: u32,
+    args: v8::PropertyCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Integer>,
+) -> v8::Intercepted {
+    at_index(scope, args.holder(), index, None, |_| rv.set_int32(0))
+}
+
+/// `select[0] = option`
+pub(crate) fn set_option_at(
+    scope: &mut v8::PinScope,
+    index: u32,
+    value: v8::Local<v8::Value>,
+    args: v8::PropertyCallbackArguments,
+    _rv: v8::ReturnValue<v8::Boolean>,
+) -> v8::Intercepted {
+    at_index(scope, args.holder(), index, Some(value), |_| {})
 }
 
 /// `document[name]`, for what the document and its prototypes do not have.

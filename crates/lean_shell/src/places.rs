@@ -9,7 +9,7 @@ use lean_dom::{atoms as a, Document, NodeId};
 use lean_js::{ClipArea, ElementLayout, ScrollAlign, ScrollBox, ScrollIntoView};
 use lean_layout::{BoxIndex, LayoutResult};
 use lean_paint::{FontContext, Point, Rect};
-use lean_style::{ComputedStyle, Contain, Display, LengthOrAuto, Overflow, PointerEvents, Position, StyleMap, Visibility};
+use lean_style::{ComputedStyle, Contain, Display, Float, LengthOrAuto, Overflow, PointerEvents, Position, StyleMap, Visibility};
 
 use crate::computed::Used;
 use crate::shadow::around;
@@ -165,7 +165,24 @@ impl Places<'_> {
         let size = self.size(node);
         let own = self.layout.element_box(self.fonts, node, &mut self.index.borrow_mut());
         let around = size.and_then(|_| self.around(node));
-        Used { size, padding: own.map(|b| b.padding), around: around.map(|a| a.0), place: around.and_then(|a| self.place_in(node, a.1)) }
+        Used { size, padding: own.map(|b| b.padding), around: around.map(|a| a.0), place: around.and_then(|a| self.place_in(node, a.1)), flows: self.flows(node) }
+    }
+
+    /// See [`Used::flows`].
+    fn flows(&self, node: NodeId) -> bool {
+        let Some(l) = self.styles.get(node).map(|s| &s.layout) else { return false };
+        if l.float != Float::None || l.display.is_inline_level() || matches!(l.position, Position::Absolute | Position::Fixed) {
+            return false;
+        }
+        let mut next = self.doc.flat_parent_element(node);
+        while let Some(n) = next {
+            match self.styles.get(n).map(|s| s.layout.display) {
+                Some(Display::Contents) => next = self.doc.flat_parent_element(n),
+                Some(Display::Block | Display::InlineBlock | Display::FlowRoot | Display::ListItem | Display::TableCell) => return true,
+                _ => return false,
+            }
+        }
+        true
     }
 
     /// See [`Used::place`]. `by` is what [`around_in`](Self::around_in) says of that.
@@ -192,6 +209,7 @@ impl Places<'_> {
             padding: own.map(|b| b.padding),
             around: own.and_then(|_| self.around_in(style.layout.position, Some(node))).map(|a| a.0),
             place: None,
+            flows: false,
         }
     }
 
@@ -311,14 +329,29 @@ impl Places<'_> {
         true
     }
 
+    /// The one on top at a point of the window as for the pointer of the user.
+    fn top_at(&self, x: f32, y: f32) -> Option<NodeId> {
+        let size = self.layout.viewport();
+        let visible = Rect::new(self.scroll.0, self.scroll.1, size.width, size.height);
+        self.layout.hit_test(self.doc, self.fonts, visible, Point::new(x, y)).map(|h| h.node)
+    }
+
+    /// The first of [`elements_at`](Self::elements_at), without a look at the others.
+    pub fn element_at(&self, x: f64, y: f64) -> Option<NodeId> {
+        let (x, y) = (x as f32, y as f32);
+        let top = self.top_at(x, y)?;
+        if Some(top) == self.doc.document_element() {
+            return Some(top);
+        }
+        Some(self.svg_hits(top, (x, y), true).last().copied().unwrap_or(top))
+    }
+
     /// See [`JsHost::elements_at`](lean_js::JsHost::elements_at): the one on
     /// top as for the pointer of the user, and what else is there in the order
     /// of the document, the last one first.
     pub fn elements_at(&self, x: f64, y: f64) -> Vec<NodeId> {
-        let size = self.layout.viewport();
-        let visible = Rect::new(self.scroll.0, self.scroll.1, size.width, size.height);
         let (px, py) = (x as f32, y as f32);
-        let Some(top) = self.layout.hit_test(self.doc, self.fonts, visible, Point::new(px, py)).map(|h| h.node) else { return Vec::new() };
+        let Some(top) = self.top_at(px, py) else { return Vec::new() };
         let root = self.doc.document_element();
         // Nothing is on the page there: what has a place is cut off.
         if Some(top) == root {
@@ -355,6 +388,16 @@ impl Places<'_> {
 
     /// See [`JsHost::scroll_box`](lean_js::JsHost::scroll_box).
     pub fn scroll_box(&self, node: Option<NodeId>) -> Option<ScrollBox> {
+        self.scrolling(node, true)
+    }
+
+    /// See [`JsHost::scroll_frame`](lean_js::JsHost::scroll_frame).
+    pub fn scroll_frame(&self, node: Option<NodeId>) -> Option<ScrollBox> {
+        self.scrolling(node, false)
+    }
+
+    /// The content of what does not scroll is only measured with `measure`.
+    fn scrolling(&self, node: Option<NodeId>, measure: bool) -> Option<ScrollBox> {
         let Some(node) = node else {
             let (view, content) = (self.layout.viewport(), self.layout.content_size());
             return Some(ScrollBox {
@@ -374,7 +417,7 @@ impl Places<'_> {
             // What sticks out of it counts here, too.
             None => {
                 let index = &mut *self.index.borrow_mut();
-                let all = self.layout.overflow_size(node, index);
+                let all = if measure { self.layout.overflow_size(node, index) } else { None };
                 let all = all.map_or([0.0; 2], |s| [s.width, s.height].map(f64::from));
                 let (at, more) = self.layout.field_scroll(node, index).unwrap_or_default();
                 let more = [more.width, more.height].map(f64::from);

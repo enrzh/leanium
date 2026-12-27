@@ -1350,6 +1350,28 @@ fn gradients_and_inset_shadows() {
 }
 
 #[test]
+fn gradients_bend_at_the_middle_that_is_given() {
+    let p = page(
+        "<div style='width:100px;height:50px;background:linear-gradient(90deg,red,25%,blue)'></div>
+         <div style='width:100px;height:50px;background:linear-gradient(90deg in oklab,red 20px,blue 60px)'></div>
+         <div style='width:100px;height:50px;background:linear-gradient(90deg,red,0%,blue)'></div>",
+    );
+    let list = p.paint();
+    let g = list.any_gradients();
+    let stops = |i: usize| list.gradient_stops(&g[i]);
+    // Half of the way is where the hint says.
+    let near = |a: f32, b: f32| (a - b).abs() < 0.001;
+    assert_eq!(stops(0).len(), 17);
+    assert!(near(stops(0)[8].offset, 0.25), "{:?}", stops(0));
+    assert!(near(stops(1)[0].offset, 0.2) && near(stops(1)[8].offset, 0.4) && near(stops(1)[16].offset, 0.6));
+    // At the start it is the end of the way, and never anything that is no number.
+    for i in 0..3 {
+        assert!(stops(i).windows(2).all(|w| w[0].offset <= w[1].offset), "{:?}", stops(i));
+    }
+    assert!(near(stops(2)[15].offset, 0.0));
+}
+
+#[test]
 fn masked_icons_are_no_squares() {
     let style = "width:40px;height:40px;background:red;border:1px solid blue";
     let p = page(&format!(

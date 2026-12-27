@@ -431,16 +431,26 @@ fn counter_style(s: &ListStyleType) -> String {
 }
 
 fn stops(list: &[ColorStop], current: Rgba, turn: bool) -> String {
+    let place = |p: &LengthPercentage| match p {
+        LengthPercentage::Percent(f) if turn => format!("{}deg", number(f * 360.0)),
+        p => length(p),
+    };
     all(list, ", ", |s| {
-        let color = rgba(s.color.resolve(current));
-        match &s.position {
-            None => color,
-            Some(LengthPercentage::Percent(f)) if turn => {
-                format!("{color} {}deg", number(f * 360.0))
-            }
-            Some(p) => format!("{color} {}", length(p)),
+        let mut out = rgba(s.color.resolve(current));
+        if let Some(p) = &s.position {
+            out = format!("{out} {}", place(p));
+        }
+        match s.blend.as_ref().and_then(|b| b.hint.as_ref()) {
+            Some(hint) => format!("{out}, {}", place(hint)),
+            None => out,
         }
     })
+}
+
+/// The space that the colours of a gradient are mixed in, if it is written.
+fn space_of(list: &[ColorStop]) -> Option<String> {
+    let blend = list.first()?.blend.as_ref()?;
+    (!blend.space.is_empty()).then(|| blend.space.to_string())
 }
 
 /// An image. The colours are those of the element.
@@ -454,7 +464,7 @@ pub(crate) fn image(i: &BackgroundImage, current: Rgba) -> String {
         true => None,
         false => Some(format!("at {}", position(p))),
     };
-    let start = |parts: [Option<String>; 2]| {
+    let start = |parts: [Option<String>; 3]| {
         let parts: Vec<String> = parts.into_iter().flatten().collect();
         match parts.is_empty() {
             true => String::new(),
@@ -466,14 +476,15 @@ pub(crate) fn image(i: &BackgroundImage, current: Rgba) -> String {
         BackgroundImage::Url(u) => format!("url({})", string(u)),
         BackgroundImage::LinearGradient(g) => {
             let to = match g.direction {
-                GradientDirection::Angle(180.0) => String::new(),
-                GradientDirection::Angle(a) => format!("{}deg, ", number(a)),
-                GradientDirection::Corner(right, bottom) => format!(
-                    "to {} {}, ",
+                GradientDirection::Angle(180.0) => None,
+                GradientDirection::Angle(a) => Some(format!("{}deg", number(a))),
+                GradientDirection::Corner(right, bottom) => Some(format!(
+                    "to {} {}",
                     if right { "right" } else { "left" },
                     if bottom { "bottom" } else { "top" }
-                ),
+                )),
             };
+            let to = start([to, space_of(&g.stops), None]);
             let stops = stops(&g.stops, current, false);
             format!("{}{to}{stops})", kind(g.repeating, "linear"))
         }
@@ -489,13 +500,13 @@ pub(crate) fn image(i: &BackgroundImage, current: Rgba) -> String {
                 RadialSize::Radii(x, y) => format!("{} {}", length(x), length(y)),
             };
             let size = Some(size).filter(|s| !s.is_empty());
-            let start = start([size, at(&g.position)]);
+            let start = start([size, at(&g.position), space_of(&g.stops)]);
             let stops = stops(&g.stops, current, false);
             format!("{}{start}{stops})", kind(g.repeating, "radial"))
         }
         BackgroundImage::ConicGradient(g) => {
             let from = (g.from != 0.0).then(|| format!("from {}deg", number(g.from)));
-            let start = start([from, at(&g.position)]);
+            let start = start([from, at(&g.position), space_of(&g.stops)]);
             let stops = stops(&g.stops, current, true);
             format!("{}{start}{stops})", kind(g.repeating, "conic"))
         }

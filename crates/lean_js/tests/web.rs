@@ -632,6 +632,32 @@ fn select_length_is_an_unsigned_long() {
 }
 
 #[test]
+fn options_are_one_list_that_goes_along() {
+    let (mut js, host) = page(
+        "<form id=f><select id=s name=s><option>a<option value=2 selected>b<optgroup label=g><option id=c>c</optgroup></select><input type=checkbox id=k checked><output id=o>q</output></form><progress id=p></progress><label for=p>l</label>",
+    );
+    check(
+        &mut js,
+        &[
+            ("s = document.getElementById('s'); l = s.options; [l === s.options, l.length, l[1].value, s[2].id, 2 in s, 3 in s, s[3], l.selectedIndex, l.namedItem('c') === s[2]].join()", "true,3,2,c,true,false,,1,true"),
+            ("l.add(new Option('n')); l[l.length] = new Option('z'); s[0] = new Option('0'); [...l].map((e) => e.text).join('') + s.length", "0bcnz5"),
+            ("l.length = 7; const n = s.length; s.length = 3; s[2] = null; n + [...s].map((e) => e.text).join('')", "70b"),
+            ("s.length = 4e9; l.length + (() => { try { l[0] = 1 } catch (e) { return e.name } })()", "2TypeError"),
+            // What script chooses is no default.
+            ("s.selectedIndex = '0'; [s.value, l[1].defaultSelected, l[0].defaultSelected, s.selectedOptions.length, s.selectedOptions.item(0).text].join()", "0,true,false,1,0"),
+            ("k = document.getElementById('k'); o = document.getElementById('o'); k.checked = false; o.value = 'r'; [k.defaultChecked, o.defaultValue, o.value].join()", "true,q,r"),
+            ("document.getElementById('f').reset(); [s.value, k.checked, o.value].join()", "2,true,q"),
+            // Nothing is chosen, until something is marked.
+            ("s.selectedIndex = -1; const none = s.value + s.selectedIndex; l[0].setAttribute('selected', ''); none + s.selectedIndex", "-10"),
+            ("f = document.getElementById('f'); [f[0] === s, f[1] === k, 2 in f, 3 in f, f[3], f.length, f.elements.s === s].join()", "true,true,true,false,,3,true"),
+            ("document.getElementById('p').labels[0].textContent", "l"),
+            ("t = document.createElement('table'); t.innerHTML = '<caption></caption><colgroup></colgroup><tbody></tbody><tfoot></tfoot>'; t.createTHead(); t.createTBody(); [...t.children].map((e) => e.localName).join()", "caption,colgroup,thead,tbody,tbody,tfoot"),
+        ],
+    );
+    assert!(host.0.borrow().errors.is_empty());
+}
+
+#[test]
 fn page_sequences_use_their_own_iterators() {
     let (mut js, _host) = page("");
     check(

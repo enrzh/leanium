@@ -245,6 +245,10 @@ impl JsHost for Blank {
         self.shell()?.clip_area(view, node)
     }
 
+    fn scroll_frame(&mut self, view: &DomView, node: Option<NodeId>) -> Option<ScrollBox> {
+        self.shell()?.scroll_frame(view, node)
+    }
+
     fn scroll_box(&mut self, view: &DomView, node: Option<NodeId>) -> Option<ScrollBox> {
         self.shell()?.scroll_box(view, node)
     }

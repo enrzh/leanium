@@ -8,7 +8,7 @@ use lean_paint::{
 };
 use lean_style::{
     BackgroundBox, BackgroundImage, BackgroundRepeat, BackgroundSize, ColorStop, ComputedStyle,
-    ConicGradient, GradientDirection, ImageRendering, LengthOrAuto, LinearGradient, Position2D,
+    ConicGradient, GradientDirection, ImageRendering, LengthOrAuto, LengthPercentage, LinearGradient, Position2D,
     RadialGradient, RadialSize, RepeatMode,
 };
 
@@ -539,10 +539,14 @@ fn stops(list: &[ColorStop], len: f32, st: &ComputedStyle) -> Vec<GradientStop> 
         return Vec::new();
     }
     let len = len.max(0.001);
-    let mut at: Vec<Option<f32>> = list
-        .iter()
-        .map(|s| Some(finite(s.position.as_ref()?.resolve(len)) / len))
-        .collect();
+    // Those of the hints are among them.
+    let share = |p: &LengthPercentage| finite(p.resolve(len)) / len;
+    let hint = |s: &ColorStop| s.blend.as_ref()?.hint.as_ref().map(share);
+    let mut at: Vec<Option<f32>> = Vec::with_capacity(list.len());
+    for s in list {
+        at.push(s.position.as_ref().map(share));
+        at.extend(hint(s).map(Some));
+    }
     let n = at.len();
     at[0] = at[0].or(Some(0.0));
     at[n - 1] = at[n - 1].or(Some(1.0));
@@ -566,9 +570,24 @@ fn stops(list: &[ColorStop], len: f32, st: &ComputedStyle) -> Vec<GradientStop> 
         }
         i += 1;
     }
-    let stop = |(s, at): (&ColorStop, &Option<f32>)| GradientStop {
-        offset: at.unwrap_or(0.0),
-        color: color(s.color, st),
-    };
-    list.iter().zip(&at).map(stop).collect()
+    let mut places = at.iter().map(|v| v.unwrap_or(0.0)).peekable();
+    let mut out = Vec::with_capacity(n);
+    for s in list {
+        let from = places.next().unwrap_or(0.0);
+        out.push(GradientStop { offset: from, color: color(s.color, st) });
+        let Some(blend) = &s.blend else { continue };
+        let middle = blend.hint.as_ref().and_then(|_| places.next());
+        let way = places.peek().map_or(0.0, |to| to - from);
+        if way <= 0.0 {
+            continue;
+        }
+        // Where the half of the way is not in the middle, the way is bent.
+        let power = middle.map_or(1.0, |m| ((m - from) / way).clamp(0.0, 1.0).ln() / 0.5_f32.ln());
+        let steps = blend.colors.len() as f32 + 1.0;
+        for (i, c) in blend.colors.iter().enumerate() {
+            let t = ((i + 1) as f32 / steps).powf(power);
+            out.push(GradientStop { offset: from + way * t, color: color(*c, st) });
+        }
+    }
+    out
 }

@@ -25,6 +25,7 @@
     debug: print(0), log: print(1), info: print(2), warn: print(3), error: print(4),
     trace: print(0), dir: print(1), table: print(1), group: print(1), groupCollapsed: print(1),
     groupEnd() {}, time() {}, timeEnd() {}, timeLog() {}, count() {}, countReset() {}, clear() {},
+    dirxml: print(1), timeStamp() {}, profile() {}, profileEnd() {},
     assert(ok) { if (!ok) native.log(4, `Assertion failed: ${shown(arguments, 1)}`); },
   };
 
@@ -131,18 +132,21 @@
     get width() { return innerWidth; }, get height() { return innerHeight; },
     get availWidth() { return innerWidth; }, get availHeight() { return innerHeight; },
     colorDepth: 24, pixelDepth: 24, availLeft: 0, availTop: 0, isExtended: false,
-    orientation: as('ScreenOrientation', { type: 'landscape-primary', angle: 0, onchange: null, unlock() {} }),
+    orientation: as('ScreenOrientation', { type: 'landscape-primary', angle: 0, onchange: null, unlock() {},
+      async lock() { throw new DOMException('the window of a desktop does not turn', 'NotSupportedError'); } }),
   }), true);
   lazy('visualViewport', () => as('VisualViewport', {
     width: innerWidth, height: innerHeight, scale: 1, offsetLeft: 0, offsetTop: 0, pageLeft: 0, pageTop: 0,
     onresize: null, onscroll: null, onscrollend: null,
   }), true);
+  // Nobody else can answer for these.
+  const isLoopback = /^(?:(?:.+\.)?localhost\.?|127(?:\.\d+){3}|\[::1\])$/;
   // What depends on the page's URL and the embedder's settings. A context from
   // a snapshot is made without them and gets them from `configure`.
   const applyEnvironment = () => define(window, {
     innerWidth, innerHeight, outerWidth: innerWidth, outerHeight: innerHeight,
     devicePixelRatio: pixelRatio,
-    origin: ownOrigin, isSecureContext: parts.protocol !== 'http:',
+    origin: ownOrigin, isSecureContext: parts.protocol !== 'http:' || isLoopback.test(parts.hostname),
   });
   applyEnvironment();
   exposeCanvas();
@@ -256,6 +260,8 @@
           || internals.navigation.ask(arguments[2] ? 'replace' : 'push', name, { user: true, element, hash: false, same: false });
       }
       if (call === 15) return internals.formControl(name, arguments[2]);
+      if (call === 33) return internals.controlAt(name, arguments[2]);
+      if (call === 34) return internals.setOptionAt(name, arguments[2], arguments[3]);
       if (call === 16) {
         const name = arguments[2];
         const found = listFilter([...each(document.querySelectorAll('embed[name], form[name], iframe[name], img[name], object'))], (e) => {

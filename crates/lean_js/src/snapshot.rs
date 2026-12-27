@@ -66,6 +66,20 @@ pub(crate) fn record_indexed(
     });
 }
 
+/// The same for one that writes and names nothing.
+pub(crate) fn record_indexed_writing(
+    getter: impl v8::MapFnTo<v8::IndexedPropertyGetterCallback>,
+    query: impl v8::MapFnTo<v8::IndexedPropertyQueryCallback>,
+    setter: impl v8::MapFnTo<v8::IndexedPropertySetterCallback>,
+) {
+    let all = [
+        v8::ExternalReference { indexed_getter: getter.map_fn_to() },
+        v8::ExternalReference { indexed_query: query.map_fn_to() },
+        v8::ExternalReference { indexed_setter: setter.map_fn_to() },
+    ];
+    all.into_iter().for_each(record);
+}
+
 /// The same for one that only reads.
 pub(crate) fn record_named_reading(
     getter: impl v8::MapFnTo<v8::NamedPropertyGetterCallback>,

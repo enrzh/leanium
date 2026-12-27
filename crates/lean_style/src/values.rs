@@ -1598,6 +1598,29 @@ pub struct ColorStop {
     pub color: Color,
     /// Position on the gradient line, if given.
     pub position: Option<LengthPercentage>,
+    /// How it goes on to the next one, if not in a line through sRGB.
+    pub blend: Option<Rc<Blend>>,
+}
+
+/// The way from one colour of a gradient to the next.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Blend {
+    /// Colours at the same distance from each other between the two.
+    pub colors: Vec<Color>,
+    /// Where it is half way, if that is given.
+    pub hint: Option<LengthPercentage>,
+    /// The space as it was written, such as `in oklab`, or nothing. The first
+    /// stop has that of the gradient.
+    pub space: Box<str>,
+}
+
+impl ColorStop {
+    /// The heap bytes of a list of them.
+    fn bytes(list: &[ColorStop]) -> usize {
+        let blend = |b: &Rc<Blend>| 16 + size_of::<Blend>() + b.colors.len() * size_of::<Color>() + b.space.len();
+        let more: usize = list.iter().filter_map(|s| s.blend.as_ref()).map(blend).sum();
+        size_of_val(list) + more
+    }
 }
 
 /// `linear-gradient()`.
@@ -2105,13 +2128,13 @@ impl Field for BackgroundImage {
         match self {
             BackgroundImage::Url(u) => u.heap(),
             BackgroundImage::LinearGradient(g) => {
-                16 + size_of::<LinearGradient>() + g.stops.len() * size_of::<ColorStop>()
+                16 + size_of::<LinearGradient>() + ColorStop::bytes(&g.stops)
             }
             BackgroundImage::RadialGradient(g) => {
-                16 + size_of::<RadialGradient>() + g.stops.len() * size_of::<ColorStop>()
+                16 + size_of::<RadialGradient>() + ColorStop::bytes(&g.stops)
             }
             BackgroundImage::ConicGradient(g) => {
-                16 + size_of::<ConicGradient>() + g.stops.len() * size_of::<ColorStop>()
+                16 + size_of::<ConicGradient>() + ColorStop::bytes(&g.stops)
             }
             _ => 0,
         }
