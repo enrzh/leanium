@@ -231,6 +231,10 @@ impl Birth {
                     Order::Visible(on) => {
                         state.visible = on;
                         line.say(Word::Visible(on));
+                        // A page that has stopped has given up what its frames look like.
+                        if let Some(size) = state.size.filter(|_| on) {
+                            mail.show(boxes(size));
+                        }
                     }
                     Order::Covered(on) => line.say(Word::Covered(on)),
                     Order::DarkMode(on) => line.say(Word::Dark(on)),
