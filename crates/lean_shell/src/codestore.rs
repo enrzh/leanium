@@ -55,8 +55,14 @@ impl PageCode {
 
 /// The caches, and the lists of what was seen. Two namespaces, so that the lists
 /// are not driven out by the caches.
-const CODE: &str = "code";
-const SEEN: &str = "code-seen";
+const OWN: [&str; 2] = ["code-own", "code-seen"];
+/// Those that page processes have made: they go to such processes only, as the engine
+/// does not notice everything that is wrong with bytes made on purpose.
+const FAR: [&str; 2] = ["code-far", "code-far-seen"];
+/// Where both were before. Nothing is read from there.
+const MIXED: &str = "code";
+/// The name of a list.
+const LIST: &str = "code-seen";
 /// Bytes of one cache, of those of one site, and of all of a profile.
 const LIMITS: BlobLimits =
     BlobLimits { max_blob_bytes: 8 << 20, max_partition_bytes: 16 << 20, max_namespace_bytes: 64 << 20 };
@@ -70,6 +76,7 @@ const MARK: usize = 8;
 /// The code caches of one site, for as long as a page lives.
 pub(crate) struct SiteCode {
     profile: Profile,
+    spaces: [&'static str; 2],
     site: String,
     writes: bool,
     /// Names seen before, read when first needed, and those seen now.
@@ -82,24 +89,33 @@ pub(crate) struct SiteCode {
 impl SiteCode {
     /// `None` if the profile keeps nothing or the page belongs to no site.
     pub fn open(profile: &Profile, origin: &Origin) -> Option<SiteCode> {
+        Self::open_in(OWN, profile, origin)
+    }
+
+    /// The same for a page process.
+    pub fn open_far(profile: &Profile, origin: &Origin) -> Option<SiteCode> {
+        Self::open_in(FAR, profile, origin)
+    }
+
+    fn open_in(spaces: [&'static str; 2], profile: &Profile, origin: &Origin) -> Option<SiteCode> {
         if profile.mode() == ProfileMode::Ephemeral || origin.is_opaque() {
             return None;
         }
-        profile.blob_set_limits(CODE, LIMITS);
-        profile.blob_set_limits(SEEN, SEEN_LIMITS);
+        profile.blob_set_limits(spaces[0], LIMITS);
+        profile.blob_set_limits(spaces[1], SEEN_LIMITS);
         let writes = profile.mode() == ProfileMode::ReadWrite;
-        Some(SiteCode { profile: profile.clone(), site: origin.site(), writes, seen: None, new: Vec::new(), made: Vec::new() })
+        Some(SiteCode { profile: profile.clone(), spaces, site: origin.site(), writes, seen: None, new: Vec::new(), made: Vec::new() })
     }
 
     pub fn get(&mut self, key: &CodeCacheKey) -> CodeCache {
-        if let Some(bytes) = self.profile.blob_get(CODE, &self.site, &key.to_string()) {
+        if let Some(bytes) = self.profile.blob_get(self.spaces[0], &self.site, &key.to_string()) {
             return CodeCache::Bytes(bytes.into());
         }
         if !self.writes {
             return CodeCache::Skip;
         }
-        let (profile, site) = (&self.profile, &self.site);
-        let seen = self.seen.get_or_insert_with(|| profile.blob_get(SEEN, site, SEEN).unwrap_or_default());
+        let (profile, site, [_, list]) = (&self.profile, &self.site, self.spaces);
+        let seen = self.seen.get_or_insert_with(|| profile.blob_get(list, site, LIST).unwrap_or_default());
         let mark = &key.as_bytes()[..MARK];
         let has = |all: &[u8]| all.chunks_exact(MARK).any(|m| m == mark);
         if has(seen) {
@@ -121,7 +137,7 @@ impl SiteCode {
 
     /// [`save`](Self::save) on a thread of its own, so that nobody waits for the disk.
     pub fn save_later(&mut self) {
-        let part = SiteCode { profile: self.profile.clone(), site: self.site.clone(), writes: self.writes, seen: None, new: Vec::new(), made: std::mem::take(&mut self.made) };
+        let part = SiteCode { profile: self.profile.clone(), spaces: self.spaces, site: self.site.clone(), writes: self.writes, seen: None, new: Vec::new(), made: std::mem::take(&mut self.made) };
         // It writes when it is dropped, also if there is no thread.
         let _ = std::thread::Builder::new().name("page code".into()).stack_size(256 << 10).spawn(move || drop(part));
     }
@@ -129,20 +145,22 @@ impl SiteCode {
     /// Writes down what was made and seen since the last call. Errors are of no
     /// consequence.
     pub fn save(&mut self) {
+        let [code, list] = self.spaces;
         for (key, bytes) in self.made.drain(..) {
-            let _ = self.profile.blob_put(CODE, &self.site, &key, &bytes);
+            let _ = self.profile.blob_put(code, &self.site, &key, &bytes);
         }
         if self.new.is_empty() || !self.writes {
             return;
         }
         // Another page of the site may have added some meanwhile.
-        let mut all = self.profile.blob_get(SEEN, &self.site, SEEN).unwrap_or_default();
+        let mut all = self.profile.blob_get(list, &self.site, LIST).unwrap_or_default();
         all.truncate(all.len() / MARK * MARK);
         all.append(&mut self.new);
         all.drain(..all.len().saturating_sub(MARK * MAX_SEEN));
-        let _ = self.profile.blob_put(SEEN, &self.site, SEEN, &all);
+        let _ = self.profile.blob_put(list, &self.site, LIST, &all);
         self.seen = Some(all);
         // Where earlier versions of this module kept the caches.
+        self.profile.blob_remove_partition(MIXED, &self.site);
         if let Some(old) = self.profile.path().map(|p| p.join("code")).filter(|p| p.is_dir()) {
             let _ = fs::remove_dir_all(old);
         }
@@ -169,6 +187,6 @@ pub fn clear_data(client: &Client, what: ClearWhat, site: Option<&str>) -> Resul
 
 /// Bytes and number of the code caches in a profile.
 pub(crate) fn usage(profile: &Profile) -> (u64, usize) {
-    let usage = profile.blob_usage(Some(CODE));
-    (usage.allocated_bytes, usage.blobs)
+    let [own, far] = [OWN, FAR].map(|spaces| profile.blob_usage(Some(spaces[0])));
+    (own.allocated_bytes + far.allocated_bytes, own.blobs + far.blobs)
 }

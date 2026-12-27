@@ -590,6 +590,14 @@ fn a_script_seen_twice_is_kept_compiled_for_its_site_only() {
         assert!(start.elapsed() < Duration::from_secs(10), "it is not written");
         std::thread::sleep(Duration::from_millis(5));
     }
+    // A page in the process of the window does not get what such a process has made.
+    let page = judge(&client, "https://a.test/", &[]);
+    let (mut own, key) = (SiteCode::open(client.profile(), page.security.origin()).unwrap(), CodeCacheKey::of_bytes([1; 32]));
+    assert!(matches!(own.get(&key), CodeCache::Skip));
+    own.put(&key, b"our own".to_vec());
+    own.save();
+    assert!(matches!(own.get(&key), CodeCache::Bytes(b) if b[..] == *b"our own"));
+    assert!(compiled(&mut second, &said, 1).unwrap().ends_with(b"compiled"));
 
     let page = judge(&client, "https://b.test/", &[]);
     let (mut other, heard) = keeper(page, &tab);

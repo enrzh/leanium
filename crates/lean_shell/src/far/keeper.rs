@@ -385,7 +385,7 @@ impl Keeper {
         }
         let site = origin.site();
         let codes = self.codes.get_or_insert_with(|| {
-            Codes { site: site.clone(), code: SiteCode::open(judge.client.profile(), origin), coming: None, left: MAX_CODES }
+            Codes { site: site.clone(), code: SiteCode::open_far(judge.client.profile(), origin), coming: None, left: MAX_CODES }
         });
         (codes.site == site).then_some(codes)
     }
