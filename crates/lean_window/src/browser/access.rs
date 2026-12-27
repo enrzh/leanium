@@ -66,6 +66,8 @@ const POPUP: u64 = 52;
 const MARK: u64 = 0x1000;
 /// One for each button of an extension.
 const EXTENSION: u64 = 0x2000;
+/// Eight for each notification, by its own number.
+const CARDS: u64 = 0x3000;
 const ROWS: u64 = 0x1_0000;
 const ACTS: u64 = 0x2_0000;
 // Two for each tab, by its own number: its place may be that of another one by the time that
@@ -335,6 +337,13 @@ impl Browser {
         }
         if let Some(at) = self.open_list().and_then(|list| self.read_list(&mut p, list, w)) {
             focus = Some(at);
+        }
+        for card in self.cards_read() {
+            let id = CARDS + card.number % 0x200 * 8;
+            let group = p.add(0, id, Role::Alert, &card.name, card.area);
+            for (i, (name, area)) in (1..8).zip(card.parts) {
+                p.button(group, id + i, &name, area, true);
+            }
         }
         let mut asides = Vec::new();
         for (which, name, area, b, place) in self.panes_read() {

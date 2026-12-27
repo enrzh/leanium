@@ -19,6 +19,9 @@ use crate::downloads::{Act, Row};
 use crate::tiles::{new_id, to_argb, Image};
 use crate::urlbar::LineEdit;
 
+mod cards;
+pub(crate) use cards::{card_height, card_part, card_rect, CardPart, CardView, CARD};
+
 /// Height of the tab strip.
 pub const TABS: f32 = 34.0;
 /// Height of the toolbar below it.

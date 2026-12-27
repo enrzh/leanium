@@ -20,6 +20,7 @@ use crate::page::PageId;
 use crate::ui;
 use crate::urlbar::search_for;
 
+mod cards;
 mod files;
 mod marks;
 mod tab;
@@ -62,6 +63,8 @@ enum Deed {
     File(u64, Act),
     /// Shows the folder for them.
     Folder,
+    /// Something with a notification of an extension, by its number.
+    Card(u64, ui::CardPart),
     /// Something of an extension.
     Extension(Item, Under),
 }
@@ -414,6 +417,7 @@ impl Browser {
             Deed::Mark(deed) => self.do_to_mark(deed, now),
             Deed::File(number, act) => self.downloads.act_on(number, act),
             Deed::Folder => self.downloads.open_folder(),
+            Deed::Card(number, part) => self.act_on_card(number, part, now),
             Deed::Extension(item, under) => self.choose_extension(&item, &under, now),
         }
         true

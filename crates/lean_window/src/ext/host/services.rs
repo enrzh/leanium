@@ -8,7 +8,6 @@ use crate::ext::commands::Keys;
 const LOOKS: Duration = Duration::from_secs(15);
 /// He is not if he has done nothing for so long, if an extension does not say otherwise.
 const AWAY: f64 = 60.0;
-const MOST_TEXT: usize = 1000;
 
 /// The document out of sight. An extension has one at most.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -138,30 +137,6 @@ impl Host {
         self.lend(&e, &tab);
         let there = self.tab_for(&e, &tab);
         self.tell(&e, "commands.onCommand", vec![text(name), there], false, now);
-    }
-
-    // ----- notifications -----
-
-    pub(super) fn notices(&mut self, e: &Extension, name: &str, first: &Json, second: &Json) -> Called {
-        match name {
-            "notifications.create" => {
-                // The name may be left out.
-                let (id, info) = if first.text().is_some() { (first.text(), second) } else { (None, first) };
-                let of = |name: &str| info.get(name).and_then(Json::text).unwrap_or_default().chars().take(MOST_TEXT).collect::<String>();
-                if of("title").is_empty() && of("message").is_empty() {
-                    return Err("Some of the required properties are missing: type, iconUrl, title and message.".into());
-                }
-                self.last += 1;
-                let id = id.filter(|i| !i.is_empty() && i.len() <= 500).map_or_else(|| self.last.to_string(), str::to_owned);
-                self.orders.push_back(Order::Notice { name: e.manifest.name.clone(), title: of("title"), body: of("message") });
-                Ok(Came::Now(Json::Text(id)))
-            }
-            // The system has them, and does not tell what becomes of them.
-            "notifications.clear" | "notifications.update" => Ok(Came::Now(Json::Bool(false))),
-            "notifications.getAll" => Ok(Came::Now(object(Vec::new()))),
-            "notifications.getPermissionLevel" => Ok(Came::Now(text("granted"))),
-            _ => Err(format!("{name} is not there")),
-        }
     }
 
     // ----- whether the user is there -----

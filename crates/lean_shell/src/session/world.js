@@ -387,7 +387,10 @@
       };
     }
     if (has('notifications')) {
-      chrome.notifications = { onClicked: none(), onClosed: none(), onButtonClicked: none(), onPermissionLevelChanged: none() };
+      chrome.notifications = {
+        onClicked: event('notifications.onClicked'), onClosed: event('notifications.onClosed'), onButtonClicked: event('notifications.onButtonClicked'),
+        onPermissionLevelChanged: none(),
+      };
       for (const name of ['create', 'update', 'clear', 'getAll', 'getPermissionLevel']) chrome.notifications[name] = method('notifications.' + name);
     }
     if (has('offscreen')) {

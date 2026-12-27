@@ -51,8 +51,8 @@ pub enum Order {
     /// From now on requests are refused by the rules in these files of an extension, and by these
     /// that it has brought itself.
     Rules { extension: String, files: Vec<String>, rules: Vec<Json> },
-    /// A notification of the extension with this name.
-    Notice { name: String, title: String, body: String },
+    /// The user is to read this; it takes the place of one with the same name.
+    Notice(Notice),
     /// A new tab. The number is for [`Host::opened`].
     Open { url: String, front: bool, ask: u64 },
     /// A tab goes to this address.
@@ -183,6 +183,8 @@ struct State {
     panels: Panels,
     beside: Beside,
     rules: Rules,
+    /// Its notifications that the user has not closed yet, the oldest first.
+    notices: Vec<Notice>,
     /// The blocker has some of it.
     has_rules: bool,
     /// Seconds after which the user is away, and what was last said of that.
@@ -362,8 +364,8 @@ impl Host {
             Order::Panel { window, .. } => Some(*window),
             Order::Capture(snap) => Some(snap.window),
             Order::Go(tab, _) | Order::Front(tab) | Order::Close(tab) | Order::Reload(tab) => find(&|t| t.id == *tab),
-            Order::Open { .. } => Some(self.window),
-            Order::Start(..) | Order::End(_) | Order::Scripts(..) | Order::Give(..) | Order::StartBeside(..) | Order::Notice { .. } | Order::Rules { .. } => None,
+            Order::Open { .. } | Order::Notice(_) => Some(self.window),
+            Order::Start(..) | Order::End(_) | Order::Scripts(..) | Order::Give(..) | Order::StartBeside(..) | Order::Rules { .. } => None,
         }
     }
 
@@ -947,7 +949,7 @@ impl Host {
             _ if name.starts_with("windows.") => self.windows(e, from, tab, name, args),
             _ if name.starts_with("sidePanel.") && e.has("sidePanel") => self.panel(e, from.0, tab, name, &arg(0)),
             _ if name.starts_with("offscreen.") && e.has("offscreen") => self.offscreen(e, from, name, &arg(0), now),
-            _ if name.starts_with("notifications.") && e.has("notifications") => self.notices(e, name, &arg(0), &arg(1)),
+            _ if name.starts_with("notifications.") && e.has("notifications") => self.notices(e, name, &arg(0), &arg(1), now),
             _ if name.starts_with("declarativeNetRequest.") && e.has("declarativeNetRequest") => self.net_rules(e, name, &arg(0), now),
             _ if name.starts_with("idle.") && e.has("idle") => self.idle(e, name, &arg(0)),
             _ if name.starts_with("permissions.") => self.rights(e, from, tab, name, &arg(0), now),
@@ -1335,6 +1337,7 @@ fn same_site(a: &str, b: &str) -> bool {
 }
 
 mod logins;
+mod notices;
 mod panes;
 mod snaps;
 mod requests;
@@ -1346,6 +1349,7 @@ use services::Beside;
 mod frames;
 pub use panes::{Button, Pane};
 pub use logins::LoginAsk;
+pub use notices::{Notice, Said};
 use logins::Logins;
 pub use snaps::Snap;
 use panes::Panels;

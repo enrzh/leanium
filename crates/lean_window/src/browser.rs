@@ -79,6 +79,7 @@ mod lens;
 mod lost;
 mod marks;
 mod menu;
+mod notices;
 mod outside;
 mod panes;
 mod passwords;
@@ -918,6 +919,8 @@ pub struct Browser {
     dragging: drag::State,
     /// Pages of extensions that are in no tab.
     panes: panes::State,
+    /// Notifications of extensions.
+    cards: notices::State,
     /// Two fingers that make the page larger.
     pinch: pinch::State,
     /// What they do at the ends of the page.
@@ -1147,6 +1150,7 @@ impl Browser {
             spelling: spelling::State::default(),
             dragging: drag::State::default(),
             panes: panes::State::default(),
+            cards: notices::State::default(),
             pinch: pinch::State::default(),
             pulls: swipe::State::default(),
             choosing: None,
@@ -1426,6 +1430,7 @@ impl Browser {
             self.pinch_wakes(),
             self.cover_wakes(),
             self.panes.wake_at(now),
+            self.cards.wake_at(),
         ]
         .into_iter()
         .flatten()
@@ -3415,7 +3420,7 @@ impl Browser {
 
     /// Whether the pointer is over the page.
     fn in_page(&self) -> bool {
-        self.pointer.0 >= 0.0 && self.pointer.1 >= self.top() && self.in_list().is_none() && !self.is_covered() && !self.is_over_pane()
+        self.pointer.0 >= 0.0 && self.pointer.1 >= self.top() && self.in_list().is_none() && !self.is_covered() && !self.is_over_pane() && !self.is_over_card()
     }
 
     /// Tells the page what the pointer does.
@@ -3581,7 +3586,7 @@ impl Browser {
             self.open_suggestion(row, now);
             return true;
         }
-        if self.press_question(now) || self.press_offer(now) {
+        if self.press_card(now) || self.press_question(now) || self.press_offer(now) {
             return true;
         }
         let zone = self.zone_at(x, y);
@@ -4103,6 +4108,7 @@ impl Browser {
             // Alt writes another sign on a Mac.
             Key::Text(t) if mods.primary() && mods.alt && matches!(t.to_lowercase().as_str(), "b" | "\u{222b}") => self.open_marks_menu(0.0),
             Key::Text(t) if mods.primary() && mods.alt && matches!(t.to_lowercase().as_str(), "l" | "\u{ac}" | "@") => self.open_files_menu(),
+            Key::Text(t) if mods.primary() && mods.alt && matches!(t.to_lowercase().as_str(), "o" | "\u{f8}") => self.open_cards_menu(),
             Key::Text(t) if mods.primary() && mods.alt && matches!(t.to_lowercase().as_str(), "t" | "\u{2020}") => self.open_front_menu(),
             Key::Text(t) if mods.primary() && !mods.alt => match t.to_lowercase().as_str() {
                 "l" => self.focus_address(),
@@ -4462,6 +4468,7 @@ impl Browser {
         }
         above.extend(self.vault_picture());
         above.extend(self.offer_picture());
+        above.extend(self.card_pictures());
         above.extend(self.dialog_picture());
         above.extend(self.question_picture());
         above.extend(self.capture_picture());
@@ -4570,6 +4577,7 @@ impl Browser {
             && !self.loading()
             && !self.is_pulled()
             && self.panes.is_plain()
+            && self.cards.is_empty()
             && self.tab().is_some_and(|t| {
                 let whole = |s: &Shown| self.tiles.complete(&s.info, view_of(&s.info, s.scroll.offset(), area));
                 // Those that move are drawn in memory so far, and what is magnified.

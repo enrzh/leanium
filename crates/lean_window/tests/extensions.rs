@@ -231,3 +231,68 @@ fn an_extension_reads_a_page() {
 fn an_extension_reads_a_page_in_a_process() {
     read_a_page(true);
 }
+
+/// Answers at /done, and elsewhere only one who says that he is u with the password p.
+fn serve_to_u() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut asked = [0u8; 8192];
+            let n = stream.read(&mut asked).unwrap_or(0);
+            let asked = String::from_utf8_lossy(&asked[..n]).to_ascii_lowercase();
+            let (status, title) = if asked.starts_with("get /done") { ("201 X", "done") } else if asked.contains("authorization: basic dtpw") { ("200 OK", "in") } else { ("401 X", "out") };
+            let page = format!("<!doctype html><title>{title}</title><p>{title}</p>");
+            let _ = write!(stream, "HTTP/1.1 {status}\r\nwww-authenticate: Basic realm=\"r\"\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{page}", page.len());
+        }
+    });
+    at
+}
+
+/// The extension knows the password of a server, sees what came of the request, says so in a
+/// notification, and is told which button of that was clicked.
+fn signs_in(page_processes: bool) {
+    let manifest = r#"{ "manifest_version": 3, "name": "Keeper", "version": "1.0", "permissions": ["tabs", "webRequest", "webRequestAuthProvider", "notifications"],
+        "host_permissions": ["http://127.0.0.1/*"], "background": { "service_worker": "back.js" } }"#;
+    let back = "let from; const all = { urls: ['<all_urls>'] };
+        chrome.webRequest.onAuthRequired.addListener((d, done) => { setTimeout(() => done(d.realm === 'r' && !d.isProxy ? { authCredentials: { username: 'u', password: 'p' } } : {}), 20); }, all, ['asyncBlocking']);
+        chrome.webRequest.onCompleted.addListener((d) => {
+            if (d.type !== 'main_frame' || d.url.endsWith('/done')) return;
+            from = d.url;
+            chrome.notifications.create('n', { type: 'basic', iconUrl: 'i.png', title: 'Came ' + d.statusCode, message: 'in tab ' + (d.tabId > 0), buttons: [{ title: 'Go on' }], requireInteraction: true });
+        }, all);
+        chrome.notifications.onButtonClicked.addListener((id, i) => { if (id === 'n' && i === 0) chrome.tabs.create({ url: from + 'done' }); });";
+    let (mut t, dir) = bench("signs", page_processes, &[("manifest.json", manifest), ("back.js", back)]);
+    let url = serve_to_u();
+    t.go("about:settings", "Settings");
+    t.press("Choose a folder");
+    t.press("Allow, and turn on");
+    t.until("that it is on", |b| b.reading().is_some_and(|r| r.find("Button", "Turn off").is_some()));
+    // Its background has to listen first.
+    let start = Instant::now();
+    t.until("a while", |_| start.elapsed() > Duration::from_secs(1));
+    t.go(&url, "in");
+    t.until("the notification", |b| b.notices() == ["Keeper: Came 200: in tab true"]);
+    t.until("its button", |b| b.reading().is_some_and(|r| r.find("Alert", "Came 200").is_some() && r.find("Button", "Go on").is_some()));
+    // One that has just come up does not take a click, and the page does not get it.
+    let start = Instant::now();
+    t.until("a moment", |_| start.elapsed() > Duration::from_millis(600));
+    let (x, y) = t.b.notice_place("Go on").unwrap();
+    t.b.pointer_moved(x, y);
+    t.b.pointer_pressed(Default::default(), Instant::now());
+    t.b.pointer_released(false, Instant::now());
+    assert!(t.b.notices().is_empty());
+    t.until("the tab", |b| b.title() == "done");
+    drop(t);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_extension_signs_in_and_hears_of_its_notification() {
+    signs_in(false);
+}
+
+#[test]
+fn an_extension_signs_in_and_hears_of_its_notification_in_processes() {
+    signs_in(true);
+}

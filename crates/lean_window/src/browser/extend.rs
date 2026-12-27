@@ -46,6 +46,10 @@ impl State {
         State { host: RefCell::new(host), version: Default::default(), pages: RefCell::default(), inbox: Inbox::default(), watches: Default::default(), snaps: Default::default() }
     }
 
+    pub(super) fn host(&self) -> &RefCell<Host> {
+        &self.host
+    }
+
     /// The last window goes.
     fn end(&self) {
         for page in std::mem::take(&mut *self.pages.borrow_mut()) {
@@ -96,6 +100,7 @@ impl Browser {
         if self.is_pane() {
             return;
         }
+        self.tend_cards(now);
         if !self.uses_extensions() {
             return self.tend_buttons(Vec::new());
         }
@@ -230,6 +235,7 @@ impl Browser {
 
     /// The window is closed: nothing that an extension has stored is lost.
     pub(super) fn end_extensions(&mut self, last: bool) {
+        self.end_cards(Instant::now());
         let x = &self.house.extend;
         let kept = x.host.borrow_mut().unwritten(Instant::now(), true);
         self.keep_stored(kept);
@@ -402,9 +408,7 @@ impl Browser {
                 }
             }
             Order::Rules { extension, files, rules } => self.set_rules(extension, files, rules),
-            Order::Notice { name, title, body } => {
-                self.show_notice(&name, &title, &body, now);
-            }
+            Order::Notice(notice) => self.show_card(notice, now),
             Order::End(page) => {
                 self.house.extend.pages.borrow_mut().retain(|p| p.id != page);
                 self.house.extend.host.borrow_mut().gone(page);

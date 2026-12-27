@@ -469,7 +469,7 @@ fn keys_notices_and_the_user() {
     assert!(matches!(&s.h.take_orders(|_| true)[..], [Order::Popup { url, tab: 5, .. }] if url.ends_with("/p.html")));
 
     let (orders, said) = s.call("notifications.create", r#""a",{"type":"basic","title":"T","message":"M","iconUrl":"i"}"#);
-    assert!(orders == [Order::Notice { name: "keys".into(), title: "T".into(), body: "M".into() }] && said.contains(r#""value":"a""#));
+    assert!(matches!(&orders[..], [Order::Notice(n)] if (n.extension.as_str(), n.name.as_str(), n.id.as_str(), n.title.as_str(), n.body.as_str()) == (X, "keys", "a", "T", "M")) && said.contains(r#""value":"a""#));
     assert!(matches!(&s.call("sidePanel.open", "{}").0[..], [Order::Panel { url, window: 1, tab: None, .. }] if url.ends_with("/side.html")));
 
     s.h.sense = Some(|| (100.0, false));
@@ -624,4 +624,37 @@ fn a_server_is_told_a_name_by_who_may() {
     s.now += Duration::from_secs(21);
     s.h.tick(s.now);
     assert!(came.recv().is_err());
+}
+
+#[test]
+fn what_becomes_of_a_notification_is_told() {
+    let mut s = set(&extension("notes", r#","permissions":["notifications"]"#));
+    for name in ["onClicked", "onButtonClicked", "onClosed"] {
+        s.back(&format!(r#"{{"do":"listen","name":"notifications.{name}"}}"#));
+    }
+    let make = |s: &mut Set, id: &str| s.call("notifications.create", &format!(r#""{id}",{{"title":"T","message":"M","requireInteraction":true,"buttons":[{{"title":"Yes"}},{{"title":"No"}},{{"title":"More"}}]}}"#));
+    let (orders, _) = make(&mut s, "a");
+    assert!(matches!(&orders[..], [Order::Notice(n)] if n.stays && n.buttons == ["Yes", "No"]), "{orders:?}");
+    // Something is changed, and the rest stays.
+    let (orders, said) = s.call("notifications.update", r#""a",{"message":"N"}"#);
+    assert!(matches!(&orders[..], [Order::Notice(n)] if n.title == "T" && n.body == "N" && n.buttons.len() == 2) && said.contains(r#""value":true"#));
+    assert!(s.call("notifications.update", r#""b",{}"#).1.contains(r#""value":false"#));
+    assert!(s.call("notifications.getAll", "").1.contains(r#"{"a":true}"#));
+
+    s.h.notice_said(X, "a", Said::Button(1), s.now);
+    let sent = s.sent();
+    assert!(sent.len() == 2 && sent[0].1.contains(r#""name":"notifications.onButtonClicked","args":["a",1]"#) && sent[1].1.contains(r#""name":"notifications.onClosed","args":["a",true]"#), "{sent:?}");
+    // Only once.
+    s.h.notice_said(X, "a", Said::Clicked, s.now);
+    assert!(s.sent().is_empty() && !s.h.has_notice(X, "a"));
+    make(&mut s, "c");
+    s.h.notice_said(X, "c", Said::Clicked, s.now);
+    assert!(s.sent()[0].1.contains(r#""name":"notifications.onClicked","args":["c"]"#));
+    make(&mut s, "d");
+    let said = s.call("notifications.clear", r#""d""#).1;
+    assert!(said.contains(r#""value":true"#) && said.contains(r#""args":["d",false]"#), "{said}");
+    for i in 0..20 {
+        make(&mut s, &i.to_string());
+    }
+    assert!(!s.h.has_notice(X, "9") && s.h.has_notice(X, "10") && s.h.has_notice(X, "19"));
 }
