@@ -335,6 +335,46 @@ fn layout_on_demand() {
     assert_eq!(report(&page).layouts, 2);
 }
 
+/// Links tell when their style sheets are here, also those for paper, which many pages load so
+/// that nothing waits for them; and a link may become a style sheet later.
+#[test]
+fn events_of_linked_sheets() {
+    let html = r#"<!doctype html><link rel=stylesheet href=/plain.css onload="heard('plain')" onerror="heard('wrong')">
+        <link rel=stylesheet href=/paper.css media=print onload="this.media='all'; heard('paper')">
+        <link rel=preload as=style href=/late.css onload="this.onload = null; this.rel = 'stylesheet'; heard('late')">
+        <link rel=stylesheet href=/none.css onload="heard('wrong')" onerror="heard('none')">
+        <link rel=stylesheet href=/none2.css media=print onerror="heard('none2')">
+        <script>var all = []; function heard(what) { all.push(what); }</script>
+        <div id=a>x</div><p id=p></p><script>
+        const made = document.createElement('link');
+        Object.assign(made, { rel: 'stylesheet', href: '/made.css', onload: () => heard('made') });
+        document.head.append(made);
+        const empty = document.createElement('link');
+        empty.rel = 'stylesheet'; empty.onload = () => heard('empty');
+        document.head.append(empty); empty.href = '/empty.css';
+        addEventListener('load', () => setTimeout(() => {
+          const s = getComputedStyle(a);
+          p.textContent = [all.sort().join(' '), s.width, s.height, s.top, s.left, s.right, s.bottom].join(' ');
+        }, 300));
+        </script>"#;
+    let css = |path, text| route(path, "text/css", text);
+    let (page, hits) = load_with(
+        html,
+        vec![
+            css("/plain.css", "#a { position: absolute; width: 10px }"),
+            css("/paper.css", "#a { height: 20px }"),
+            css("/late.css", "#a { top: 3px }"),
+            css("/made.css", "#a { left: 4px }"),
+            css("/empty.css", "#a { bottom: 6px }"),
+        ],
+        &options(),
+    );
+    let said = text(&page, "p");
+    assert!(said.starts_with("empty late made none none2 paper plain 10px 20px 3px 4px "), "{said}");
+    assert!(said.ends_with(" 6px"), "{said}");
+    assert_eq!(hits.lock().unwrap().get("/plain.css"), Some(&1));
+}
+
 /// Script reads and changes the rules of a `<link>`, each element for itself.
 #[test]
 fn rules_of_linked_sheets() {

@@ -845,11 +845,51 @@ impl Driver {
         self.orders.send(tag, job, &self.security);
     }
 
+    /// Sends for the style sheet of a link that script has made or changed, or that is not for
+    /// this window.
+    fn send_for_sheet(&mut self, request: lean_js::ResourceRequest) {
+        let Some(url) = Url::parse(&request.url).ok().filter(|u| allowed(&self.page_url, u)) else {
+            self.answers.push_back(Answer::Resource(request.node, false));
+            return;
+        };
+        let security = &self.security;
+        let mut wanted = self
+            .js
+            .with_document(|doc| SubresourceRequest::of_element(url, Destination::Style, doc, request.node).with_nonce(security, doc, request.node));
+        wanted.parser_inserted = false;
+        let mut job = script_job(wanted, &self.opts);
+        if let Err(why) = self.security.allows_sheet(&job.request) {
+            // Not even one that is here. It stays for the element that was allowed to have it.
+            self.resource_error(request.url, ResourceKind::Stylesheet, why);
+            self.answers.push_back(Answer::Resource(request.node, false));
+            return;
+        }
+        let known = {
+            let services = &mut *self.services.borrow_mut();
+            if services.guessed.remove(&request.url) {
+                self.security.guessed(&request.url, false);
+                services.drop_sheet(&request.url);
+            }
+            services.css.get(&request.url).map(Option::is_some)
+        };
+        if let (Some(loaded), true) = (known, job.request.integrity.is_empty()) {
+            self.answers.push_back(Answer::Resource(request.node, loaded));
+            return;
+        }
+        job.request.accept = ACCEPT_CSS;
+        job.max_bytes = self.opts.max_stylesheet_bytes;
+        self.blocking += 1;
+        self.submit(Tag::Inserted(request), job);
+    }
+
     /// Sends the requests that scripts have made.
     fn collect(&mut self) {
         self.follow_policies();
         // First, so that a request for the same finds what the links have sent for.
         self.drain_mutations();
+        let requests = self.js.take_resource_requests();
+        let sheets = requests.iter().filter(|r| r.kind == lean_js::ResourceKind::Stylesheet);
+        self.links.made.extend(sheets.map(|r| r.node));
         self.mind_links();
         while let Some(entry) = self.services.borrow_mut().past.take_due() {
             self.answers.push_back(Answer::Travel(entry));
@@ -857,7 +897,11 @@ impl Driver {
         if !self.services.borrow().web.listens() && self.js.listening("storage") != Listening::No {
             self.services.borrow_mut().listen_to_storage();
         }
-        for request in self.js.take_resource_requests() {
+        for request in requests {
+            if request.kind == lean_js::ResourceKind::Stylesheet {
+                self.send_for_sheet(request);
+                continue;
+            }
             let url = Url::parse(&request.url).ok().filter(|u| allowed(&self.page_url, u));
             if request.kind == lean_js::ResourceKind::Module {
                 let script = if request.url.is_empty() {
@@ -889,37 +933,12 @@ impl Driver {
                 self.answers.push_back(Answer::Resource(request.node, false));
                 continue;
             };
-            let sheet = request.kind == lean_js::ResourceKind::Stylesheet;
             let security = &self.security;
-            let destination = if sheet { Destination::Style } else { Destination::Script };
             let mut wanted = self
                 .js
-                .with_document(|doc| SubresourceRequest::of_element(url, destination, doc, request.node).with_nonce(security, doc, request.node));
+                .with_document(|doc| SubresourceRequest::of_element(url, Destination::Script, doc, request.node).with_nonce(security, doc, request.node));
             wanted.parser_inserted = false;
-            let mut job = script_job(wanted, &self.opts);
-            if sheet {
-                if let Err(why) = self.security.allows_sheet(&job.request) {
-                    // Not even one that is here. It stays for the element that
-                    // was allowed to have it.
-                    self.resource_error(request.url, ResourceKind::Stylesheet, why);
-                    self.answers.push_back(Answer::Resource(request.node, false));
-                    continue;
-                }
-                let known = {
-                    let services = &mut *self.services.borrow_mut();
-                    if services.guessed.remove(&request.url) {
-                        self.security.guessed(&request.url, false);
-                        services.drop_sheet(&request.url);
-                    }
-                    services.css.get(&request.url).map(Option::is_some)
-                };
-                if let (Some(loaded), true) = (known, job.request.integrity.is_empty()) {
-                    self.answers.push_back(Answer::Resource(request.node, loaded));
-                    continue;
-                }
-                job.request.accept = ACCEPT_CSS;
-                job.max_bytes = self.opts.max_stylesheet_bytes;
-            }
+            let job = script_job(wanted, &self.opts);
             self.blocking += 1;
             self.submit(Tag::Inserted(request), job);
         }

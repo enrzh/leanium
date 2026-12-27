@@ -1,4 +1,4 @@
-//! `<link rel=preload>` and `<link rel=modulepreload>`, after "fetch and process the linked
+//! `<link rel=preload>`, `<link rel=modulepreload>` and the events of `<link rel=stylesheet>`, after "fetch and process the linked
 //! resource" of the HTML standard: what each asks for, and which of them hears how it ended.
 //!
 //! A child of `scripts`. [`Loading::look`](super::loading::Loading) comes to the links that the
@@ -18,10 +18,10 @@ use lean_style::MediaQueryList;
 const PRELOAD_PATIENCE: Patience = Patience::Until(Duration::from_millis(1500));
 
 /// Attributes that decide what a link asks for.
-const COUNTS: [&str; 8] = ["rel", "href", "as", "type", "media", "crossorigin", "imagesrcset", "imagesizes"];
+const COUNTS: [&str; 9] = ["rel", "href", "as", "type", "media", "disabled", "crossorigin", "imagesrcset", "imagesizes"];
 
-/// What makes it another request than before.
-type What = (Url, Destination, RequestMode, Credentials);
+/// What makes it another request than before. `true` for a style sheet that is used.
+type What = (Url, Destination, RequestMode, Credentials, bool);
 
 /// The links of a document.
 #[derive(Default)]
@@ -38,6 +38,12 @@ pub(crate) struct Links {
     waiting: Vec<(NodeId, u64, String)>,
     /// Those that know how it ended, before there is an engine to tell.
     pub told: Vec<(NodeId, bool)>,
+    /// Links that script has put into the document as style sheets: the engine has asked for
+    /// those itself.
+    pub made: HashSet<NodeId>,
+    /// Links whose style sheets nobody has sent for: their `media` does not fit, or script has
+    /// made style sheets of them later.
+    late: Vec<(NodeId, String)>,
 }
 
 /// Where a link is.
@@ -57,6 +63,8 @@ pub(super) enum Next {
     /// It is known already how it ends.
     Tell(bool),
     Send(Tag, Job),
+    /// It wants a style sheet, by this number.
+    Sheet(u64, SubresourceRequest),
 }
 
 enum Wish {
@@ -64,6 +72,8 @@ enum Wish {
     /// It asks for something that cannot be.
     Refused,
     Fetch(SubresourceRequest),
+    /// The style sheet that it is.
+    Sheet(SubresourceRequest),
 }
 
 /// What a `<link rel=preload>` for a picture fetches.
@@ -98,12 +108,26 @@ fn is_usable(destination: Destination, kind: &str) -> bool {
     }
 }
 
+/// The same for a style sheet. It is fetched whatever its `media`: many pages load theirs with
+/// `media=print onload="this.media='all'"`, so that nothing waits for them.
+fn sheet(doc: &Document, link: NodeId, alternate: bool, at: &Place) -> Wish {
+    if alternate || doc.attr(link, a::DISABLED).is_some() || !is_usable(Destination::Style, doc.attr(link, a::TYPE).unwrap_or("")) {
+        return Wish::Nothing;
+    }
+    let href = doc.attr(link, a::HREF).map(bare).filter(|h| !h.is_empty());
+    let Some(url) = href.and_then(|h| at.base.join(h).ok()) else { return Wish::Nothing };
+    let request = SubresourceRequest::of_element(url, Destination::Style, doc, link).with_nonce(at.security, doc, link);
+    Wish::Sheet(SubresourceRequest { accept: ACCEPT_CSS, ..request })
+}
+
 /// What a link asks for now.
 fn wish(doc: &Document, link: NodeId, at: &Place) -> Wish {
     let rel = doc.attr(link, a::REL).unwrap_or("");
     let has = |name: &str| rel.split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case(name));
     let module = has("modulepreload");
-    // A style sheet is loaded by itself, and has the same events.
+    if has("stylesheet") && at.scripting {
+        return sheet(doc, link, has("alternate"), at);
+    }
     if !(module || has("preload")) || has("stylesheet") {
         return Wish::Nothing;
     }
@@ -197,11 +221,12 @@ impl Links {
 
     /// Notes the links in what has changed in the document.
     pub fn follow(&mut self, doc: &Document, news: &Mutations) {
-        if !news.freed.is_empty() && !(self.asked.is_empty() && self.due.is_empty()) {
+        if !news.freed.is_empty() && !(self.asked.is_empty() && self.due.is_empty() && self.made.is_empty()) {
             // Others get their ids.
             for node in &news.freed {
                 self.asked.remove(node);
                 self.due.remove(node);
+                self.made.remove(node);
             }
             let due = &self.due;
             self.order.retain(|n| due.contains_key(n));
@@ -255,20 +280,25 @@ impl Links {
     pub(super) fn next(&mut self, doc: &Document, link: NodeId, again: bool, at: &Place) -> Next {
         // The parser and the changes of the document name the same link.
         self.due.remove(&link);
-        let request = match wish(doc, link, at) {
-            Wish::Fetch(request) => request,
+        let made = self.made.remove(&link);
+        let (request, is_sheet) = match wish(doc, link, at) {
+            Wish::Fetch(request) => (request, false),
+            Wish::Sheet(request) => (request, true),
             other => {
                 // It does not wait for what it wanted before.
                 self.asked.remove(&link);
                 return if matches!(other, Wish::Refused) { Next::Tell(false) } else { Next::Nothing };
             }
         };
-        let what = (request.url.clone(), request.destination, request.mode, request.credentials);
-        if !again && self.asked.get(&link).is_some_and(|(_, before)| *before == what) {
+        let what = (request.url.clone(), request.destination, request.mode, request.credentials, is_sheet);
+        if (!again || is_sheet) && self.asked.get(&link).is_some_and(|(_, before)| *before == what) {
             return Next::Nothing;
         }
         self.last += 1;
         self.asked.insert(link, (self.last, what));
+        if is_sheet {
+            return if made { Next::Nothing } else { Next::Sheet(self.last, request) };
+        }
         if request.destination == Destination::Module {
             match self.modules.get(request.url.as_str()) {
                 Some(Some(true)) => return Next::Tell(true),
@@ -290,6 +320,11 @@ impl Links {
         // Any answer will do, but a module has to be there.
         let module = matches!(what.1, Destination::Module | Destination::Worker);
         Some(result.as_ref().is_ok_and(|r| !module || (200..300).contains(&r.status())))
+    }
+
+    /// The style sheet of a link is to be sent for, with what scripts ask for.
+    pub(super) fn want_late(&mut self, link: NodeId, url: String) {
+        self.late.push((link, url));
     }
 
     /// Whether the link still wants what it has asked for with this number.
@@ -368,6 +403,9 @@ impl Driver {
 
     /// Sends for what new and changed links ask for.
     pub(super) fn mind_links(&mut self) {
+        for (node, url) in std::mem::take(&mut self.links.late) {
+            self.send_for_sheet(lean_js::ResourceRequest { node, kind: lean_js::ResourceKind::Stylesheet, url });
+        }
         // The parser may send for some of it first, see `look`.
         if self.parses || !self.links.has_due() {
             return;
@@ -391,6 +429,10 @@ impl Driver {
                 Next::Nothing => {}
                 Next::Tell(loaded) => self.answers.push_back(Answer::Resource(link, loaded)),
                 Next::Send(tag, job) => self.orders.send_preload(tag, job, &self.security),
+                Next::Sheet(_, request) => {
+                    let url = request.url.to_string();
+                    self.send_for_sheet(lean_js::ResourceRequest { node: link, kind: lean_js::ResourceKind::Stylesheet, url });
+                }
             }
         }
     }
@@ -409,6 +451,7 @@ mod tests {
         match wish(&doc, link, &at) {
             Wish::Nothing => "nothing".into(),
             Wish::Refused => "refused".into(),
+            Wish::Sheet(r) => format!("sheet {} {:?} {:?} {}", r.url.path(), r.mode, r.credentials, r.nonce),
             Wish::Fetch(r) => format!("{} {:?} {:?} {:?} {}", r.url.path(), r.destination, r.mode, r.credentials, r.nonce),
         }
     }
@@ -432,6 +475,10 @@ mod tests {
             ("modulepreload as=image href=a.js", "refused"),
             ("preload as=script href=blob:x", "refused"),
             ("preload as=script href=file:///x.js", "refused"),
+            ("stylesheet href=a.css media=print nonce=n", "sheet /dir/a.css NoCors Include n"),
+            ("'preload stylesheet' as=style href=a.css", "sheet /dir/a.css NoCors Include "),
+            ("'alternate stylesheet' href=a.css", "nothing"),
+            ("stylesheet href=a.css disabled", "nothing"),
             ("preload href=a.js", "nothing"),
             ("preload as=nonsense href=a.js", "nothing"),
             ("preload as=video href=a.mp4", "nothing"),
@@ -443,7 +490,6 @@ mod tests {
             ("preload as=font href=a type=font/woff2 crossorigin", "/dir/a Font Cors SameOrigin "),
             ("preload as=font href=a type=font/other crossorigin", "nothing"),
             ("preload as=style href=a.css media=print", "nothing"),
-            ("'preload stylesheet' as=style href=a.css", "nothing"),
             ("next href=a.js as=script", "nothing"),
         ] {
             assert_eq!(asks(&format!("<link rel={attributes}>")), want, "{attributes}");

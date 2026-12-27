@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use lean_dom::{atoms as a, Document, FlatChildren, NodeId, NodeKind};
 use lean_style::{
-    Align, BackgroundImage, BorderStyle, ComputedStyle, Contain, ContainerType, Content,
+    Align, Appearance, BackgroundImage, BorderStyle, ComputedStyle, Contain, ContainerType, Content,
     ContentItem, CounterStyle, CounterSystem, Direction, Display, Float, LengthOrAuto,
     LengthPercentage, ListStylePosition, ListStyleType, Overflow, Position, Quotes, Rgba, Size,
     StyleMap, TextStyle, TextTransform, VerticalAlign, WhiteSpace, WritingMode, ZIndex,
@@ -1416,6 +1416,7 @@ impl<'a> Builder<'a> {
                 }
                 self.replaced(node, style, class, r);
             }
+            a::INPUT if self.is_dressed(node, st) => return false,
             a::INPUT => self.input(node, style, class, deco),
             a::TEXTAREA => {
                 // Not what is in elements inside, which only scripts put there.
@@ -1538,6 +1539,15 @@ impl<'a> Builder<'a> {
         rec.aux = aux;
         rec.flags |= BFC;
         self.add(rec, class)
+    }
+
+    /// Whether this is a check box or radio button without its native look, to which the page
+    /// gives contents: tabs, switches and stars are made that way. It is a box like others.
+    fn is_dressed(&self, node: NodeId, st: &ComputedStyle) -> bool {
+        let kind = self.doc.attr(node, a::TYPE).unwrap_or("").trim();
+        st.rare.appearance == Appearance::None
+            && (kind.eq_ignore_ascii_case("checkbox") || kind.eq_ignore_ascii_case("radio"))
+            && (self.map.before(node).is_some() || self.map.after(node).is_some())
     }
 
     fn input(&mut self, node: NodeId, style: u32, class: Class, _deco: u32) {

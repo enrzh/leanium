@@ -282,8 +282,11 @@ struct Sheet {
     error: Option<String>,
     /// Whether there was an answer.
     answered: bool,
+    /// Whether it is a style sheet.
+    usable: bool,
     /// `<link rel=preload>`s that wait for it, with the numbers of their requests.
-    links: Vec<(NodeId, u64)>,
+    /// `true` for one that is this style sheet: it hears whether that can be used.
+    links: Vec<(NodeId, u64, bool)>,
 }
 
 /// The style sheets of the document. Their texts go to [`Services::css`].
@@ -667,12 +670,20 @@ impl Loading {
                     if let Some(sheet) = known.filter(|s| job.request.is_like(&s.request) && page.asks_no_more_than(&s.page)) {
                         match sheet.here {
                             true => self.links.told.push((link, sheet.answered)),
-                            false => sheet.links.push((link, *number)),
+                            false => sheet.links.push((link, *number, false)),
                         }
                         return;
                     }
                 }
                 orders.send_preload(tag, job, page);
+            }
+            Next::Sheet(number, request) => {
+                let known = self.sheets.known.get_mut(request.url.as_str());
+                match known.filter(|s| request.is_like(&s.request) && page.asks_no_more_than(&s.page)) {
+                    Some(sheet) if sheet.here => self.links.told.push((link, sheet.usable)),
+                    Some(sheet) => sheet.links.push((link, number, true)),
+                    None => self.links.want_late(link, request.url.to_string()),
+                }
             }
         }
     }
@@ -901,7 +912,7 @@ impl Loading {
         self.sheets.in_flight += 1;
         let links = self.sheets.known.get_mut(&url).map(|s| std::mem::take(&mut s.links)).unwrap_or_default();
         let sheet =
-            Sheet { request, page: page.clone(), id, here: false, real, depth, imports: Vec::new(), error: None, answered: false, links };
+            Sheet { request, page: page.clone(), id, here: false, real, depth, imports: Vec::new(), error: None, answered: false, usable: false, links };
         self.sheets.known.insert(url, sheet);
     }
 
@@ -928,11 +939,12 @@ impl Loading {
         let Some(sheet) = self.sheets.known.get_mut(&url).filter(|s| s.id == id) else { return };
         sheet.here = true;
         sheet.answered = result.is_ok();
-        let answered = sheet.answered;
-        self.landed.extend(sheet.links.drain(..).map(|(link, number)| (link, number, answered)));
         let (real, depth, page) = (sheet.real, sheet.depth, sheet.page.clone());
         let open = is_open(&result);
         let css = decode_css(&url, sheet_response(result, self.quirks));
+        sheet.usable = css.is_ok();
+        let (answered, usable) = (sheet.answered, sheet.usable);
+        self.landed.extend(sheet.links.drain(..).map(|(link, number, is_sheet)| (link, number, if is_sheet { usable } else { answered })));
         let mut imports = Vec::new();
         match &css {
             Ok(css) if depth < MAX_IMPORTS => {

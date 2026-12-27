@@ -2314,6 +2314,26 @@ fn details_and_summary() {
     assert!((front(&p) - 1.0594 * 16.0).abs() < 0.1, "{}", front(&p));
 }
 
+/// Menus are made of `<details>` whose contents have a `display` of their own.
+#[test]
+fn closed_details_hide_whatever_the_page_says() {
+    let p = page("<style>p { display: flex; position: absolute }</style><details><summary>more</summary><p id=p>x</details>");
+    assert!(p.out.node_rect(p.node("p")).is_none());
+}
+
+/// Tabs and switches: check boxes without their look, with a text or a knob from the page.
+#[test]
+fn contents_of_dressed_check_boxes() {
+    let p = page(
+        "<style>input { appearance: none; margin: 0; display: inline-flex; padding: 0 5px; border: 0 }
+         #a::after { content: attr(aria-label) } #b::before { content: ''; width: 30px; height: 12px }</style>
+         <input type=radio id=a aria-label=Preview><input type=checkbox id=b><input type=checkbox id=c>",
+    );
+    assert!(p.lines().iter().any(|l| l.contains("Preview")), "{:?}", p.lines());
+    assert!(p.rect("a").width > 40.0, "{:?}", p.rect("a"));
+    assert_eq!((p.rect("b").width, p.rect("b").height, p.rect("c").width), (40.0, 12.0, 10.0));
+}
+
 #[test]
 fn background_image_after_a_shorthand_without_one() {
     let p = page("<style>div{background:white top right no-repeat;background-size:25px auto}div{background-image:url(a-24x24r.png)}</style><div style='height:50px'>x");
