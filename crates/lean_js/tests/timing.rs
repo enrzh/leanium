@@ -71,6 +71,7 @@ fn entries_of_loading() {
         &[
             ("performance.now()", "100"),
             ("var n = performance.getEntriesByType('navigation')[0]; [n.name, n.responseStart, n.responseEnd, n.loadEventEnd, n.type, n instanceof PerformanceNavigationTiming, n instanceof PerformanceEntry].join()", "https://a.b/,50,90,0,navigate,true,true"),
+            ("!Object.hasOwn(n, 'loadEventEnd') && Object.getOwnPropertyDescriptor(PerformanceResourceTiming.prototype, 'responseStatus').get.call(n) === 200", "true"),
             ("performance.timing.responseStart - performance.timing.navigationStart", "50"),
             ("PerformanceObserver.supportedEntryTypes.join()", "largest-contentful-paint,mark,measure,navigation,paint,resource"),
             ("var log = []; new PerformanceObserver((l) => log.push(...l.getEntries().map((e) => e.entryType + ':' + e.name + '@' + e.startTime + '+' + e.duration))).observe({ entryTypes: ['navigation', 'resource', 'paint', 'largest-contentful-paint'] }); 0", "0"),
@@ -111,6 +112,8 @@ fn entries_of_loading() {
             ("[n.domInteractive, n.domContentLoadedEventStart, n.loadEventStart].join()", "200,200,300"),
             ("performance.timing.loadEventEnd - performance.timing.navigationStart", "300"),
             ("var l = performance.getEntriesByType('largest-contentful-paint')[0]; [l.element === h, l.id, l.size].join()", "true,h,77"),
+            ("!Object.hasOwn(l, 'element') && l.toJSON().paintTime === 160 && !('element' in l.toJSON())", "true"),
+            ("var paint = performance.getEntriesByType('paint')[0]; !Object.hasOwn(paint, 'paintTime') && paint.paintTime === 150", "true"),
             ("h.remove(); l.element", "null"),
             // Another origin's times stay hidden.
             ("var r = performance.getEntriesByName('https://c.d/x.js')[0]; [r.initiatorType, r.responseStart, r.responseStatus, r.toJSON().responseEnd].join()", "script,0,0,120"),

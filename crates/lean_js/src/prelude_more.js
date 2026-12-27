@@ -3,23 +3,32 @@
 
   // Lists that native code or the parts before make as arrays: with one of
   // these prototypes they pass for what a browser returns.
+  const { [iterator]: listIterator, map: arrayMap, filter: arrayFilter } = arrayPrototype;
   const listClass = (name) => {
-    const cls = illegal(name, Array);
-    define(cls.prototype, { item(i) { return this[i] ?? null; } });
+    const forms = name === 'HTMLOptionsCollection' || name === 'HTMLFormControlsCollection';
+    const parent = forms ? HTMLCollection : name === 'RadioNodeList' ? NodeList
+      : name === 'TextTrackList' ? EventTarget : undefined;
+    const cls = illegal(name, parent);
+    define(cls.prototype, { [iterator]: listIterator, item(i) { return this[i] ?? null; } });
+    // These are still backed by arrays, not native live collections.
+    if (forms) define(cls.prototype, {
+      map: arrayMap, filter: arrayFilter,
+      namedItem(key) { return listFind(this, (e) => e.id === key || e.name === key) ?? null; },
+    });
     if (name === 'RadioNodeList') {
       const isRadio = (e) => e.localName === 'input' && e.type === 'radio';
       define(cls.prototype, {
-        get value() { return this.find((e) => isRadio(e) && e.checked)?.value ?? ''; },
+        get value() { return listFind(this, (e) => isRadio(e) && e.checked)?.value ?? ''; },
         set value(v) {
-          const radio = this.find((e) => isRadio(e) && e.value === `${v}`);
+          const radio = listFind(this, (e) => isRadio(e) && e.value === `${v}`);
           if (radio) radio.checked = true;
         },
       });
     }
     if (name === 'HTMLOptionsCollection') define(cls.prototype, internals.optionsMembers);
-    if (name === 'DOMStringList') define(cls.prototype, { contains(s) { return this.includes(`${s}`); } });
-    // `map` and the like return plain arrays.
-    defineProperty(cls, Symbol.species, { value: Array });
+    if (name === 'DOMStringList') define(cls.prototype, { contains(s) { return listIndexOf(this, `${s}`) >= 0; } });
+    // `map` and `filter` return plain arrays.
+    if (forms) defineProperty(cls, Symbol.species, { __proto__: null, value: Array });
     return cls;
   };
   lazy('StyleSheetList CSSRuleList FileList DataTransferItemList DOMRectList TouchList TextTrackList TextTrackCueList '
@@ -44,14 +53,88 @@
   // that is not Object.
   values.EventTarget = EventTarget;
   for (const { 0: names, 1: parent } of each([
-    ['ResizeObserverEntry ResizeObserverSize IdleDeadline TimeRanges Touch '
-      + 'PerformanceEntry '
-      + 'PerformanceObserverEntryList PerformanceTiming PerformanceNavigation PerformanceServerTiming'],
-    ['Screen ScreenOrientation VisualViewport', 'EventTarget'],
-    ['PerformanceMeasure PerformanceResourceTiming PerformancePaintTiming '
-      + 'PerformanceLongTaskTiming PerformanceEventTiming LargestContentfulPaint LayoutShift', 'PerformanceEntry'],
-    ['PerformanceNavigationTiming', 'PerformanceResourceTiming'],
+    ['ResizeObserverSize IdleDeadline TimeRanges'],
+    ['PerformanceLongTaskTiming PerformanceEventTiming LayoutShift', 'PerformanceEntry'],
   ])) lazy(names, (name) => illegal(name, parent && the(parent)));
+
+  lazy('ResizeObserverEntry', (name) => illegal(name, null,
+    'target contentRect contentBoxSize borderBoxSize devicePixelContentBoxSize'));
+  lazy('Touch', () => {
+    class Touch {
+      constructor(init) {
+        const identifier = init?.identifier;
+        const target = init?.target;
+        if (identifier === undefined || target !== window && !native.nodeKind(target)
+            && !apply(isPrototypeOf, EventTarget.prototype, [target])) throw new InvocationError('Invalid touch');
+        saveRecord(this, 'Touch', {
+          identifier: identifier | 0, target,
+          screenX: +(init.screenX ?? 0), screenY: +(init.screenY ?? 0),
+          clientX: +(init.clientX ?? 0), clientY: +(init.clientY ?? 0),
+          pageX: +(init.pageX ?? 0), pageY: +(init.pageY ?? 0),
+          radiusX: +(init.radiusX ?? 0), radiusY: +(init.radiusY ?? 0),
+          rotationAngle: +(init.rotationAngle ?? 0), force: +(init.force ?? 0),
+        });
+      }
+    }
+    recordFields(Touch, 'identifier target screenX screenY clientX clientY pageX pageY radiusX radiusY rotationAngle force');
+    tag(Touch);
+    return Touch;
+  });
+
+  // Only install entry types for which the host supplies records.
+  const timingNames = 'navigationStart fetchStart domainLookupStart domainLookupEnd connectStart connectEnd '
+    + 'secureConnectionStart redirectStart redirectEnd unloadEventStart unloadEventEnd requestStart responseStart '
+    + 'responseEnd domLoading domInteractive domContentLoadedEventStart domContentLoadedEventEnd domComplete loadEventStart loadEventEnd';
+  lazy('PerformanceEntry PerformanceTiming PerformanceNavigation PerformanceServerTiming PerformanceMeasure '
+    + 'PerformanceResourceTiming PerformanceNavigationTiming PerformancePaintTiming LargestContentfulPaint', (name) => {
+    let parent, fields;
+    switch (name) {
+      case 'PerformanceEntry': fields = 'name entryType startTime duration'; break;
+      case 'PerformanceTiming': fields = timingNames; break;
+      case 'PerformanceNavigation': fields = 'type redirectCount'; break;
+      case 'PerformanceServerTiming': fields = 'name duration description'; break;
+      case 'PerformanceMeasure': return illegal(name, the('PerformanceEntry'), 'detail');
+      case 'PerformanceNavigationTiming':
+        parent = the('PerformanceResourceTiming');
+        fields = 'unloadEventStart unloadEventEnd domInteractive domContentLoadedEventStart domContentLoadedEventEnd '
+          + 'domComplete loadEventStart loadEventEnd type redirectCount activationStart';
+        break;
+      case 'PerformanceResourceTiming':
+        parent = the('PerformanceEntry');
+        fields = 'initiatorType nextHopProtocol workerStart redirectStart redirectEnd fetchStart domainLookupStart '
+          + 'domainLookupEnd connectStart connectEnd secureConnectionStart requestStart responseStart responseEnd '
+          + 'transferSize encodedBodySize decodedBodySize responseStatus serverTiming renderBlockingStatus';
+        break;
+      case 'LargestContentfulPaint':
+        parent = the('PerformanceEntry');
+        fields = 'renderTime loadTime size id url element paintTime';
+        break;
+      case 'PerformancePaintTiming': parent = the('PerformanceEntry'); fields = 'paintTime'; break;
+    }
+    const cls = illegal(name, parent, fields);
+    define(cls.prototype, { toJSON() {
+      const data = recordOf(this, name);
+      return { ...data };
+    } });
+    if (name === 'PerformanceNavigation') {
+      constants(cls, 'TYPE_NAVIGATE TYPE_RELOAD TYPE_BACK_FORWARD');
+      for (const target of each([cls, cls.prototype])) {
+        defineProperty(target, 'TYPE_RESERVED', { __proto__: null, value: 255, enumerable: true });
+      }
+    }
+    return cls;
+  });
+  lazy('PerformanceObserverEntryList', (name) => {
+    const cls = illegal(name);
+    define(cls.prototype, {
+      getEntries() { return copyOf(recordOf(this, name).entries); },
+      getEntriesByName(key, type = undefined) {
+        return listFilter(recordOf(this, name).entries, (e) => e.name === key && (type === undefined || e.entryType === type));
+      },
+      getEntriesByType(type) { return listFilter(recordOf(this, name).entries, (e) => e.entryType === type); },
+    });
+    return cls;
+  });
 
   lazy('PerformanceMark', () => {
     class PerformanceMark extends the('PerformanceEntry') {
@@ -61,27 +144,148 @@
         return internals.marked(name, options);
       }
     }
+    recordFields(PerformanceMark, 'detail');
     tag(PerformanceMark);
     return PerformanceMark;
   });
 
   // The elements of SVG. What layout knows is their box.
-  const lengths = (proto, list) => {
-    for (const name of each(list.split(' '))) {
+  // The same live pair survives attribute changes. Only elements whose
+  // attributes were read need a cache.
+  let svgValues;
+  const svgCache = (element) => {
+    let attributes = (svgValues ??= new WeakMap()).get(element);
+    if (!attributes) svgValues.set(element, attributes = create(null));
+    return attributes;
+  };
+  const svgAttribute = (element, name, kind) => {
+    const attributes = svgCache(element);
+    if (attributes[name]) return attributes[name];
+    if (kind === 'String' || kind === 'Number') return attributes[name] = makeRecord('SVGAnimated' + kind, { element, name });
+    const data = (readonly) => makeRecord('SVG' + kind, { element, name, readonly });
+    return attributes[name] = makeRecord('SVGAnimated' + kind, { baseVal: data(false), animVal: data(true) });
+  };
+  // Enumerations are numbered from one, with zero for unknown keywords.
+  lazy('SVGAnimatedEnumeration', (name) => {
+    const cls = illegal(name);
+    const read = (object) => {
+      const data = recordOf(object, name);
+      const text = ownAttr(data.element, data.name);
+      return text === null ? data.initial : listIndexOf(data.words, text) + 1;
+    };
+    define(cls.prototype, {
+      get baseVal() { return read(this); },
+      set baseVal(v) {
+        const data = recordOf(this, name);
+        const index = (v >>> 0) - 1;
+        if (index < 0 || index >= data.words.length) throw new InvocationError('Invalid SVG enumeration');
+        svgWrite(data, data.words[index]);
+      },
+      get animVal() { return read(this); },
+    });
+    return cls;
+  });
+  const svgEnum = (proto, name, tokens, initial = 1) => {
+    const words = apply(split, tokens, [' ']);
+    accessor(proto, name, function get() {
+      checkElement(this, svgSpace);
+      if (!apply(isPrototypeOf, proto, [this])) badReceiver();
+      const attributes = svgCache(this);
+      return attributes[name] ??= makeRecord('SVGAnimatedEnumeration', { element: this, name, words, initial });
+    });
+  };
+  const svgUnits = (p, name, initial) => svgEnum(p, name, 'userSpaceOnUse objectBoundingBox', initial);
+  const svgProperties = (proto, names, kind, local) => {
+    for (const name of each(apply(split, names, [' ']))) {
       accessor(proto, name, function get() {
-        const element = this;
-        const length = {
-          get value() { return parseFloat(ownAttr(element, name)) || 0; },
-          set value(v) { putAttr(element, name, v); },
-          get valueInSpecifiedUnits() { return length.value; },
-          get valueAsString() { return ownAttr(element, name) ?? '0'; },
-          set valueAsString(v) { putAttr(element, name, v); },
-          unitType: 1,
-        };
-        return { baseVal: length, animVal: length };
+        checkElement(this, svgSpace, local);
+        if (!local && !apply(isPrototypeOf, proto, [this])) badReceiver();
+        return svgAttribute(this, name, kind);
       });
     }
   };
+  const lengths = (proto, list, local) => svgProperties(proto, list, 'Length', local);
+  const viewAttributes = (proto, local) => {
+    svgProperties(proto, 'viewBox', 'Rect', local);
+    svgProperties(proto, 'preserveAspectRatio', 'PreserveAspectRatio', local);
+  };
+  const svgHref = (proto, local) => svgProperties(proto, 'href', 'String', local);
+  lazy('SVGAnimatedLength SVGAnimatedRect SVGAnimatedPreserveAspectRatio',
+    (name) => illegal(name, null, 'baseVal animVal'));
+  const svgFloat = window.parseFloat;
+  const svgWrite = (data, value) => {
+    if (data.readonly) throw new DOMException('read only', 'NoModificationAllowedError');
+    putAttr(data.element, data.name, value);
+  };
+  lazy('SVGAnimatedString SVGAnimatedNumber', (name) => {
+    const cls = illegal(name);
+    const string = name === 'SVGAnimatedString';
+    const read = (object) => {
+      const data = recordOf(object, name);
+      const text = ownAttr(data.element, data.name);
+      if (string) return text ?? (data.name === 'href'
+        ? native.attributeNS(data.element, 'http://www.w3.org/1999/xlink', 'href', 0) : null) ?? '';
+      if (text === null) return 0;
+      const value = svgFloat(text) || 0;
+      return data.name === 'offset' && apply(cut, text, [-1]) === '%' ? value / 100 : value;
+    };
+    define(cls.prototype, {
+      get baseVal() { return read(this); },
+      set baseVal(v) { svgWrite(recordOf(this, name), string ? v : +v); },
+      get animVal() { return read(this); },
+    });
+    return cls;
+  });
+  lazy('SVGLength', (name) => {
+    const cls = illegal(name);
+    const text = (data) => ownAttr(data.element, data.name) ?? '0';
+    const unit = (s) => apply(regexpExec, /(%|em|ex|px|cm|mm|in|pt|pc)\s*$/, [s])?.[1] ?? '';
+    const units = ['-', '', '%', 'em', 'ex', 'px', 'cm', 'mm', 'in', 'pt', 'pc'];
+    define(cls.prototype, {
+      get unitType() { return listIndexOf(units, unit(text(recordOf(this, name)))); },
+      get value() { return svgFloat(text(recordOf(this, name))) || 0; },
+      set value(v) { svgWrite(recordOf(this, name), +v); },
+      get valueInSpecifiedUnits() { return svgFloat(text(recordOf(this, name))) || 0; },
+      set valueInSpecifiedUnits(v) {
+        const data = recordOf(this, name);
+        svgWrite(data, +v + unit(text(data)));
+      },
+      get valueAsString() { return text(recordOf(this, name)); },
+      set valueAsString(v) { svgWrite(recordOf(this, name), v); },
+    });
+    return cls;
+  });
+  lazy('SVGRect SVGPreserveAspectRatio', (name) => {
+    const cls = illegal(name);
+    const rect = name === 'SVGRect';
+    const aligns = ['', 'none', 'xMinYMin', 'xMidYMin', 'xMaxYMin', 'xMinYMid', 'xMidYMid',
+      'xMaxYMid', 'xMinYMax', 'xMidYMax', 'xMaxYMax'];
+    const read = (data) => {
+      const s = ownAttr(data.element, data.name) ?? '';
+      if (rect) {
+        const m = apply(regexpExec, /^\s*([^,\s]+)[,\s]+([^,\s]+)[,\s]+([^,\s]+)[,\s]+([^,\s]+)\s*$/, [s]);
+        const v = m && [+m[1], +m[2], +m[3], +m[4]];
+        return v && listEvery(v, finiteSVG) ? v : [0, 0, 0, 0];
+      }
+      const m = apply(regexpExec, /^\s*(\w+)(?:\s+(meet|slice))?\s*$/, [s]);
+      const at = listIndexOf(aligns, m?.[1]);
+      return [at > 0 ? at : 6, m?.[2] === 'slice' ? 2 : 1];
+    };
+    listEach(rect ? ['x', 'y', 'width', 'height'] : ['align', 'meetOrSlice'], (key, i) => {
+      accessor(cls.prototype, key, function get() { return read(recordOf(this, name))[i]; }, function set(v) {
+        const data = recordOf(this, name);
+        const parts = read(data);
+        parts[i] = +v;
+        if (rect) svgWrite(data, `${parts[0]} ${parts[1]} ${parts[2]} ${parts[3]}`);
+        else {
+          if (!aligns[parts[0]] || (parts[1] !== 1 && parts[1] !== 2)) throw new InvocationError('Invalid ratio');
+          svgWrite(data, aligns[parts[0]] + (parts[1] === 2 ? ' slice' : ' meet'));
+        }
+      });
+    });
+    return cls;
+  });
+  const finiteSVG = Number.isFinite;
   // `transform` in the notation of the attribute, which has no units.
   const transformNames = ['', 'matrix', 'translate', 'scale', 'rotate', 'skewX', 'skewY'];
   // The text of a transform, and who wants to know when it is another one.
@@ -270,6 +474,7 @@
       });
     },
     SVGGeometryElement(p) {
+      svgProperties(p, 'pathLength', 'Number');
       define(p, {
         getTotalLength() { return +(svgQuery(this, 'length') ?? 0); },
         getPointAtLength(distance) {
@@ -284,13 +489,9 @@
       });
     },
     SVGSVGElement(p) {
-      lengths(p, box);
+      lengths(p, box, 'svg');
+      viewAttributes(p, 'svg');
       define(p, {
-        get viewBox() {
-          const v = listMap((ownAttr(this, 'viewBox') ?? '').trim().split(/[\s,]+/), Number);
-          const rect = v.length === 4 && !listSome(v, Number.isNaN) ? newRect(...each(v)) : newRect();
-          return { baseVal: rect, animVal: rect };
-        },
         createSVGPoint() { return newPoint(); },
         createSVGRect() { return newRect(); },
         createSVGTransform() { return newTransform(); },
@@ -306,25 +507,65 @@
       });
     },
     SVGAElement(p) {
+      svgHref(p, 'a');
       string(p, 'rel download hreflang type ping');
       keyword(p, 'referrerPolicy', policies);
       tokenProperty(p, 'relList', 'rel');
-      define(p, { get target() { return new (the('SVGAnimatedString'))(only, this, 'target'); } });
+      svgProperties(p, 'target', 'String', 'a');
     },
-    SVGCircleElement(p) { lengths(p, 'cx cy r'); },
-    SVGEllipseElement(p) { lengths(p, 'cx cy rx ry'); },
-    SVGRectElement(p) { lengths(p, `${box} rx ry`); },
-    SVGLineElement(p) { lengths(p, 'x1 y1 x2 y2'); },
-    SVGUseElement(p) { lengths(p, box); },
-    SVGImageElement(p) { lengths(p, box); keyword(p, 'crossOrigin', shares, null, 'anonymous'); },
-    SVGForeignObjectElement(p) { lengths(p, box); },
-    SVGMarkerElement(p) { lengths(p, 'refX refY markerWidth markerHeight'); },
-    SVGMaskElement(p) { lengths(p, box); },
-    SVGPatternElement(p) { lengths(p, box); },
-    SVGLinearGradientElement(p) { lengths(p, 'x1 y1 x2 y2'); },
-    SVGRadialGradientElement(p) { lengths(p, 'cx cy r fx fy fr'); },
-    SVGGradientElement(p) { define(p, { get gradientTransform() { return transformList(this, 'gradientTransform'); } }); },
+    SVGCircleElement(p) { lengths(p, 'cx cy r', 'circle'); },
+    SVGEllipseElement(p) { lengths(p, 'cx cy rx ry', 'ellipse'); },
+    SVGRectElement(p) { lengths(p, `${box} rx ry`, 'rect'); },
+    SVGLineElement(p) { lengths(p, 'x1 y1 x2 y2', 'line'); },
+    SVGUseElement(p) { lengths(p, box, 'use'); svgHref(p, 'use'); },
+    SVGImageElement(p) {
+      lengths(p, box, 'image');
+      svgHref(p, 'image');
+      svgProperties(p, 'preserveAspectRatio', 'PreserveAspectRatio', 'image');
+      keyword(p, 'crossOrigin', shares, null, 'anonymous');
+    },
+    SVGForeignObjectElement(p) { lengths(p, box, 'foreignObject'); },
+    SVGMarkerElement(p) { lengths(p, 'refX refY markerWidth markerHeight', 'marker'); viewAttributes(p, 'marker'); },
+    SVGClipPathElement(p) {
+      svgUnits(p, 'clipPathUnits', 1);
+      define(p, { get transform() { return transformList(checkElement(this, svgSpace, 'clipPath')); } });
+    },
+    SVGMaskElement(p) {
+      lengths(p, box, 'mask');
+      svgUnits(p, 'maskUnits', 2);
+      svgUnits(p, 'maskContentUnits', 1);
+    },
+    SVGPatternElement(p) {
+      lengths(p, box, 'pattern');
+      viewAttributes(p, 'pattern');
+      svgHref(p, 'pattern');
+      svgUnits(p, 'patternUnits', 2);
+      svgUnits(p, 'patternContentUnits', 1);
+      define(p, { get patternTransform() { return transformList(checkElement(this, svgSpace, 'pattern'), 'patternTransform'); } });
+    },
+    SVGLinearGradientElement(p) { lengths(p, 'x1 y1 x2 y2', 'linearGradient'); },
+    SVGRadialGradientElement(p) { lengths(p, 'cx cy r fx fy fr', 'radialGradient'); },
+    SVGViewElement(p) { viewAttributes(p, 'view'); },
+    SVGSymbolElement(p) { viewAttributes(p, 'symbol'); },
+    SVGFilterElement(p) {
+      lengths(p, box, 'filter');
+      svgHref(p, 'filter');
+      svgUnits(p, 'filterUnits', 2);
+      svgUnits(p, 'primitiveUnits', 1);
+    },
+    SVGStopElement(p) { svgProperties(p, 'offset', 'Number', 'stop'); },
+    SVGTextPathElement(p) { svgHref(p, 'textPath'); lengths(p, 'startOffset', 'textPath'); },
+    SVGGradientElement(p) {
+      svgHref(p);
+      svgUnits(p, 'gradientUnits', 2);
+      svgEnum(p, 'spreadMethod', 'pad reflect repeat');
+      constants(p.constructor, 'SVG_SPREADMETHOD_UNKNOWN SVG_SPREADMETHOD_PAD SVG_SPREADMETHOD_REFLECT SVG_SPREADMETHOD_REPEAT');
+      define(p, { get gradientTransform() { return transformList(this, 'gradientTransform'); } });
+    },
     SVGTextContentElement(p) {
+      lengths(p, 'textLength');
+      svgEnum(p, 'lengthAdjust', 'spacing spacingAndGlyphs');
+      constants(p.constructor, 'LENGTHADJUST_UNKNOWN LENGTHADJUST_SPACING LENGTHADJUST_SPACINGANDGLYPHS');
       define(p, {
         getComputedTextLength() {
           return +(svgQuery(this, 'text length 0 4294967295') ?? boxOf(this).width);
@@ -357,8 +598,12 @@
       string(p, 'type media title');
       accessor(p, 'sheet', function get() { return sheetOf(this); });
     },
-    SVGScriptElement(p) { string(p, 'type'); },
-    MathMLElement(p) { define(p, focusMembers); },
+    SVGScriptElement(p) { svgHref(p, 'script'); string(p, 'type'); },
+    MathMLElement(p) {
+      define(p, focusMembers);
+      inlineStyle(p, mathSpace);
+      defineHandlers([p], apply(split, native.handlerNames(), [' ']), (self) => checkElement(self, mathSpace));
+    },
   });
 
   // Text tracks: script finds the tracks of the markup, without their cues.
@@ -430,7 +675,7 @@
         asList('TextTrackList', list);
         define(list, {
           getTrackById: (id) => listFind(list, (t) => t.id === `${id}`) ?? null,
-          addEventListener() {}, removeEventListener() {}, onchange: null, onaddtrack: null, onremovetrack: null,
+          onchange: null, onaddtrack: null, onremovetrack: null,
         });
         return list;
       },
@@ -543,16 +788,17 @@
   });
   lazy('ImageData', () => {
     class ImageData {
-      constructor(a, b, c) {
+      constructor(a, b, c = undefined) {
         const given = typeof a === 'object';
         const { 0: width, 1: height } = given ? [b >>> 0, c === undefined ? a.length / 4 / b : c >>> 0] : [a >>> 0, b >>> 0];
         if (!width || !height || (given && a.length !== width * height * 4)) {
           throw new DOMException('the size does not fit', given ? 'InvalidStateError' : 'IndexSizeError');
         }
         const data = given ? a : new Uint8ClampedArray(width * height * 4);
-        define(this, { width, height, data, colorSpace: 'srgb' });
+        saveRecord(this, 'ImageData', { width, height, data, colorSpace: 'srgb', pixelFormat: 'rgba-unorm8' });
       }
     }
+    recordFields(ImageData, 'width height data colorSpace pixelFormat');
     tag(ImageData);
     return ImageData;
   });

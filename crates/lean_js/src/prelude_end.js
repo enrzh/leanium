@@ -124,16 +124,35 @@
     });
   }
   // The screen is what the page can see of it, and follows the window.
-  lazy('screen', () => as('Screen', {
+  lazy('Screen ScreenOrientation VisualViewport', (name) => {
+    const cls = illegal(name, EventTarget, name === 'VisualViewport'
+      ? 'width height scale offsetLeft offsetTop pageLeft pageTop'
+      : name === 'Screen' ? 'width height availWidth availHeight colorDepth pixelDepth availLeft availTop isExtended orientation'
+        : 'angle type');
+    const check = (self) => recordOf(self, name);
+    defineHandlers([cls.prototype], name === 'VisualViewport' ? ['resize', 'scroll', 'scrollend'] : ['change'], check);
+    if (name === 'ScreenOrientation') define(cls.prototype, {
+      unlock() { check(this); },
+      async lock(orientation) {
+        check(this);
+        throw new DOMException('the window of a desktop does not turn', 'NotSupportedError');
+      },
+    });
+    return cls;
+  });
+  let screenOrientation;
+  lazy('screen', () => makeRecord('Screen', {
     get width() { return innerWidth; }, get height() { return innerHeight; },
     get availWidth() { return innerWidth; }, get availHeight() { return innerHeight; },
     colorDepth: 24, pixelDepth: 24, availLeft: 0, availTop: 0, isExtended: false,
-    orientation: as('ScreenOrientation', { type: 'landscape-primary', angle: 0, onchange: null, unlock() {},
-      async lock() { throw new DOMException('the window of a desktop does not turn', 'NotSupportedError'); } }),
+    get orientation() { return screenOrientation ??= makeRecord('ScreenOrientation', { type: 'landscape-primary', angle: 0 }); },
   }), true);
-  lazy('visualViewport', () => as('VisualViewport', {
-    width: innerWidth, height: innerHeight, scale: 1, offsetLeft: 0, offsetTop: 0, pageLeft: 0, pageTop: 0,
-    onresize: null, onscroll: null, onscrollend: null,
+  lazy('visualViewport', () => makeRecord('VisualViewport', {
+    get width() { return innerWidth / this.scale; },
+    get height() { return innerHeight / this.scale; },
+    get pageLeft() { return (native.scrollBox(null)?.[0] ?? 0) + this.offsetLeft; },
+    get pageTop() { return (native.scrollBox(null)?.[1] ?? 0) + this.offsetTop; },
+    scale: 1, offsetLeft: 0, offsetTop: 0,
   }), true);
   // Nobody else can answer for these.
   const isLoopback = /^(?:(?:.+\.)?localhost\.?|127(?:\.\d+){3}|\[::1\])$/;
@@ -188,7 +207,7 @@
     if (!credentialsEnabled) {
       delete window.Credential;
       delete window.CredentialsContainer;
-    } else if (values.Navigator !== undefined) addCredentials(values.Navigator.prototype);
+    } else if (values.Navigator !== undefined) addSecureNavigator(values.Navigator.prototype);
     // Pages look whether it is there, and then go another way.
     if (!takesSources) for (const name of each(['MediaSource', 'SourceBuffer', 'SourceBufferList'])) delete window[name];
     defineProperty(window, 'window', { get: () => window, enumerable: true, configurable: false });

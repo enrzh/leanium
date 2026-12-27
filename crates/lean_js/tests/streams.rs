@@ -167,6 +167,23 @@ fn a_body_may_break_off() {
 }
 
 #[test]
+fn body_text_stream_decodes_request_and_response() {
+    let mut p = Page::new();
+    assert_eq!(
+        p.run(
+            "ReadableStream.prototype.pipeThrough = () => { throw Error('replaced') };
+             (async () => {
+               for (const body of [new Request('/r', {method:'POST', body:'first'}), new Response('second')]) {
+                 for await (const chunk of body.textStream()) log.push(chunk);
+                 log.push(body.bodyUsed);
+               }
+             })()"
+        ),
+        "first|true|second|true"
+    );
+}
+
+#[test]
 fn xhr_gets_the_whole() {
     let mut p = Page::new();
     let ask = "var x = new XMLHttpRequest(); x.open('GET', '/s'); x.onload = () => log.push(x.responseText); x.onerror = () => log.push('error'); x.send()";

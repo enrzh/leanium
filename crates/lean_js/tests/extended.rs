@@ -107,7 +107,7 @@ fn names_of_marks_and_sheets() {
             ("const m = new PerformanceMark('a', { startTime: 3 }); [m instanceof PerformanceMark, m.startTime, performance.getEntriesByName('a').length].join()", "true,3,0"),
             ("performance.mark('toString'); performance.measure('m', 'toString').entryType", "measure"),
             ("[() => performance.mark('navigationStart'), () => performance.measure('x', 'unheard'), () => performance.measure('x', 'unloadEventStart'), () => performance.mark('x', { startTime: -1 })].map((f) => { try { f(); return 'none' } catch (e) { return e.name } }).join()", "SyntaxError,SyntaxError,InvalidAccessError,TypeError"),
-            ("`${CSS} ${document.styleSheets[0].cssRules[0] instanceof CSSGroupingRule} ${CSSRule.length} ${CSSStyleDeclaration.length}`", "[object CSS] true 0 0"),
+            ("`${CSS} ${Object.getPrototypeOf(CSSStyleRule.prototype) === CSSRule.prototype && document.styleSheets[0].cssRules[0].cssRules.length === 0} ${CSSRule.length} ${CSSStyleDeclaration.length}`", "[object CSS] true 0 0"),
             ("try { new CSSStyleSheet().insertRule('@import \"a\"') } catch (e) { e.name }", "SyntaxError"),
             ("const s = new CSSStyleSheet(); s.replaceSync('@import \"a\"; b { top: 0 }'); s.cssRules.length", "1"),
         ],

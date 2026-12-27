@@ -272,10 +272,24 @@ fn script_hears_of_the_next_picture_if_it_asks() {
         js.run_animation_frame();
     };
     picture(&mut js, 0.0, 1);
+    assert_eq!(
+        run(
+            &mut js,
+            "var quality = v.getVideoPlaybackQuality(); quality.totalVideoFrames"
+        ),
+        "1"
+    );
     run(&mut js, "var seen = (now, m) => log.push([now === m.expectedDisplayTime, m.mediaTime, m.width, m.height, m.presentedFrames].join(' '));
         requestAnimationFrame(() => log.push('frame')); v.requestVideoFrameCallback(seen); v.cancelVideoFrameCallback(v.requestVideoFrameCallback(() => log.push('never')))");
     picture(&mut js, 0.5, 2);
     picture(&mut js, 1.0, 3);
+    assert_eq!(
+        run(
+            &mut js,
+            "[quality.totalVideoFrames, v.getVideoPlaybackQuality().totalVideoFrames].join()"
+        ),
+        "1,3"
+    );
     assert_eq!(log(&mut js), "true 0.5 640 400 2,frame");
 }
 

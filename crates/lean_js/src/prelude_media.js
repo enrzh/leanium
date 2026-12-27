@@ -441,7 +441,18 @@
     ];
     let nextFrame;
     let watched = 0;
+    const frameCount = (el) => {
+      checkElement(el, XHTML, 'video');
+      const id = stateOf(el).id;
+      return id ? rare(8).player(15, id) ?? 0 : 0;
+    };
     const videoMembers = {
+      getVideoPlaybackQuality() {
+        // The player reports presented pictures. It has no separate error counts.
+        return makeRecord('VideoPlaybackQuality', {
+          creationTime: native.now(), totalVideoFrames: frameCount(this), droppedVideoFrames: 0, corruptedVideoFrames: 0,
+        });
+      },
       requestPictureInPicture() { return small().enter(this); },
       requestVideoFrameCallback(callback) {
         const s = stateOf(this);
@@ -641,6 +652,8 @@
   extend('HTMLMediaElement', (p) => {
     define(p, media().members);
   });
+  lazy('VideoPlaybackQuality', (name) => illegal(name, null,
+    'creationTime totalVideoFrames droppedVideoFrames corruptedVideoFrames'));
   extend('HTMLVideoElement', (p) => {
     define(p, media().videoMembers);
     defineHandlers([p], ['enterpictureinpicture', 'leavepictureinpicture']);
