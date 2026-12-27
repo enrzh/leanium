@@ -2332,6 +2332,12 @@ fn contents_of_dressed_check_boxes() {
     assert!(p.lines().iter().any(|l| l.contains("Preview")), "{:?}", p.lines());
     assert!(p.rect("a").width > 40.0, "{:?}", p.rect("a"));
     assert_eq!((p.rect("b").width, p.rect("b").height, p.rect("c").width), (40.0, 12.0, 10.0));
+    let size = |p: &Page, id| (p.rect(id).width, p.rect(id).height);
+    // Those that have their look have its size, whatever the page says of `auto`.
+    let p = page("<style>#b { width: auto; height: auto } #c { appearance: none; width: 20px } #d { appearance: none; border: 1px solid; height: 6px }</style><input type=checkbox id=a><input type=checkbox id=b><input type=checkbox id=c><input type=radio id=d>");
+    assert_eq!((size(&p, "a"), size(&p, "b")), ((13.0, 13.0), (13.0, 13.0)));
+    assert_eq!(size(&p, "c"), (20.0, 0.0));
+    assert_eq!(size(&p, "d"), (2.0, 6.0));
 }
 
 #[test]

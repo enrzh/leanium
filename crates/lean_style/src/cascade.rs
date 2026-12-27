@@ -313,6 +313,9 @@ impl Styler {
         if rest.flow_sides != 0 {
             style.set(&Value::FlowSides(rest.flow_sides));
         }
+        if style.rare.appearance == Appearance::None {
+            cascade.undress(&mut style);
+        }
         cascade.fix_line_widths(&mut style);
         adjust(&mut style, is_root, parent_style);
         let quirky = style.layout.quirky_margins;
@@ -702,6 +705,32 @@ impl<'s> Cascade<'s> {
         matches!(self.winner(id),
             Some((_, Decl::Late(_, l))) if l.property == Property::Short(Shorthand::Font)
                 || is_of_font(id))
+    }
+
+    /// The size and the border of a check box are part of its look. When the
+    /// page takes that away, they go too, but for those that it has set.
+    fn undress(&self, s: &mut ComputedStyle) {
+        let ours = |m: &Matched| m.origin == Origin::UserAgent;
+        if self.winner(P::Appearance).is_none_or(|(m, _)| ours(&m)) {
+            return;
+        }
+        // Nothing else has this width from the browser's own sheet.
+        const LOOK: Value = Value::Width(Size::Length(LengthPercentage::Px(13.0)));
+        if !matches!(self.rollback(P::Width, ours), Some((_, Decl::Value(v))) if *v == LOOK) {
+            return;
+        }
+        for (id, value) in [
+            (P::Width, Value::Width(Size::Auto)),
+            (P::Height, Value::Height(Size::Auto)),
+            (P::BorderTopStyle, Value::BorderTopStyle(BorderStyle::None)),
+            (P::BorderRightStyle, Value::BorderRightStyle(BorderStyle::None)),
+            (P::BorderBottomStyle, Value::BorderBottomStyle(BorderStyle::None)),
+            (P::BorderLeftStyle, Value::BorderLeftStyle(BorderStyle::None)),
+        ] {
+            if self.winner(id).is_some_and(|(m, _)| ours(&m)) {
+                s.set(&value);
+            }
+        }
     }
 
     /// Line widths are 0 without a line. The initial width is `medium`, but

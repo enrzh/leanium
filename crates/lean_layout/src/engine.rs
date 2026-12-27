@@ -1252,6 +1252,11 @@ impl<'a> Engine<'a> {
         let Some(c) = self.t.controls.get(b.aux as usize).copied() else {
             return (0.0, 0.0);
         };
+        if matches!(c.kind, ControlKind::Check | ControlKind::Radio) {
+            // For `auto`; with the border, 13 pixels.
+            let size = if self.st(id).rare.appearance == Appearance::None { 0.0 } else { 11.0 };
+            return (size, size);
+        }
         let info = self.texts.index(b.style, self.styles, self.fonts);
         let font = self.font(b.style);
         let by_content = self.sized_by_content(id);
