@@ -4116,7 +4116,8 @@
         const id = n + ':' + key;
         let face = connected.get(id);
         const known = face !== undefined;
-        if (!known) face = new FontFace(family, '', { __proto__: null, style, weight, unicodeRange }, only);
+        if (known) connected.delete(id);
+        else face = new FontFace(family, '', { __proto__: null, style, weight, unicodeRange }, only);
         const s = stateOf(face);
         s.rule = rule;
         if (s.status !== status && s.status !== 'loaded' && s.status !== 'error') {
@@ -4130,6 +4131,13 @@
         next.set(id, face);
         byRule.set(rule, face);
         listPush(css, face);
+      }
+      // Only rules that disappeared are left in the old map.
+      for (const face of each(connected.values())) {
+        if (stateOf(face).status === 'loading') {
+          settle(face, false);
+          listPush(lost, face);
+        }
       }
       connected = next;
       transition();

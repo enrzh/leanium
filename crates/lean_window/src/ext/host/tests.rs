@@ -246,9 +246,9 @@ fn frames_have_numbers_and_rights_of_their_own() {
     s.back(r#"{"do":"call","n":5,"name":"scripting.executeScript","args":[{"target":{"tabId":5,"allFrames":true},"code":"1","world":"MAIN"}]}"#);
     let sent = s.sent();
     assert_eq!(sent.iter().map(|m| m.0).collect::<Vec<_>>(), [50, at(50, 2)]);
-    assert_eq!(sent[1].1, lean_shell::session::World::for_frame("https://f.test/x", &sent[0].1));
     assert!(sent[0].1.contains(r#""main":true"#));
     let n = Json::parse(&sent[0].1).unwrap().get("n").unwrap().number().unwrap();
+    assert_eq!(sent[1].1, lean_shell::session::World::for_frame("https://f.test/x", n as u64, X, &sent[0].1));
     let answer = format!(r#"{{"do":"answer","n":{n},"value":7}}"#);
     s.h.hear_in(50, &said(2, "https://f.test/x", &answer), now, 1e12);
     assert!(s.sent().is_empty());
@@ -256,6 +256,15 @@ fn frames_have_numbers_and_rights_of_their_own() {
     assert!(s.sent()[0].1.contains(r#"[{"frameId":0,"result":7},{"frameId":2,"result":7}]"#));
     s.back(r#"{"do":"call","n":6,"name":"scripting.executeScript","args":[{"target":{"tabId":5,"frameIds":[3]},"code":"1"}]}"#);
     assert!(s.sent()[0].1.contains("not allowed this site"));
+    s.back(r#"{"do":"call","n":8,"name":"scripting.executeScript","args":[{"target":{"tabId":5,"frameIds":[2]},"code":"1"}]}"#);
+    let sent = s.sent();
+    let text = sent[0].1.lines().next().unwrap().to_owned();
+    let mut refusal = lean_shell::session::FrameSaid { text, frame: 3, url: "https://other.test/".into(), ..Default::default() };
+    s.h.hear_in(50, &refusal, now, 1e12);
+    assert!(s.sent().is_empty());
+    refusal.frame = 2;
+    s.h.hear_in(50, &refusal, now, 1e12);
+    assert!(s.sent()[0].1.contains("frame document changed"));
     // One that is removed takes along what is in it, and nothing else.
     let inner = lean_shell::session::FrameSaid { parent: 2, ..said(4, "https://f.test/in", "") };
     s.h.hear_in(50, &inner, now, 1e12);

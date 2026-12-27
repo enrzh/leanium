@@ -408,13 +408,28 @@ impl BlobStore {
 
     // Do not build the index or hold up other writers for a whole scan.
     pub(super) fn retire(&self, namespace: &str) {
+        self.retire_batch(namespace, 65_536);
+    }
+
+    fn retire_batch(&self, namespace: &str, mut left: usize) {
         let marker = self.root.join(format!(".retired-{:016x}", self.hash(namespace, "", "")));
         if !self.root.symlink_metadata().is_ok_and(|m| m.is_dir()) || marker.exists() {
             return;
         }
-        let mut left = 65_536usize;
+        let cursor = marker.with_extension("next");
+        let start = cursor.symlink_metadata().ok().filter(|m| m.is_file())
+            .and_then(|_| super::fsutil::read_capped(&cursor, 1))
+            .and_then(|v| v.first().copied()).unwrap_or(0);
+        // Finish the shard we start. Directory order need not survive a
+        // deletion or restart, and a single large shard must make progress.
         let mut complete = true;
-        for shard in 0..256 {
+        for shard in start..=u8::MAX {
+            if left == 0 {
+                if complete {
+                    let _ = super::fsutil::atomic_write(&cursor, &[shard], false);
+                }
+                return;
+            }
             let dir = self.root.join(format!("{shard:02x}"));
             match dir.symlink_metadata() {
                 Ok(m) if m.is_dir() => {}
@@ -423,19 +438,14 @@ impl BlobStore {
             }
             let Ok(entries) = fs::read_dir(dir) else { return };
             for entry in entries {
-                if left == 0 {
-                    return;
-                }
-                left -= 1;
+                left = left.saturating_sub(1);
                 let Ok(entry) = entry else { return };
                 let path = entry.path();
                 if path.extension().is_none_or(|e| e != "b") || !entry.file_type().is_ok_and(|t| t.is_file()) {
                     continue;
                 }
-                let Some((head, _)) = self.head_of(&path) else {
-                    complete = false;
-                    continue;
-                };
+                // Damaged files cannot be attributed to this namespace.
+                let Some((head, _)) = self.head_of(&path) else { continue };
                 if head.ns != namespace {
                     continue;
                 }
@@ -451,8 +461,8 @@ impl BlobStore {
                 }
             }
         }
-        if complete {
-            let _ = File::create_new(marker);
+        if complete && File::create_new(marker).is_ok() {
+            let _ = fs::remove_file(cursor);
         }
     }
 
@@ -518,6 +528,27 @@ pub(crate) enum PutError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retirement_resumes_after_a_shard_with_bad_heads() {
+        let dir = std::env::temp_dir().join(format!("lean-net-retire-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let store = || BlobStore::new(&dir, 42, true, None);
+        let b = store();
+        let key = (0..100).map(|i| i.to_string()).find(|k| (1..255).contains(&(b.hash("old", "", k) >> 56))).unwrap();
+        b.put("old", "", &key, b"x").unwrap();
+        atomic_write_mkdir(&b.root.join("00/bad.b"), b"bad", false).unwrap();
+        b.retire_batch("old", 1);
+        assert!(b.get("old", "", &key).is_some());
+        store().retire_batch("old", 1);
+        assert!(b.get("old", "", &key).is_none());
+        atomic_write_mkdir(&b.root.join("ff/bad.b"), b"bad", false).unwrap();
+        store().retire("old");
+        b.put("old", "", &key, b"later").unwrap();
+        store().retire("old");
+        assert!(b.get("old", "", &key).is_some());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn names_of_removed_blobs_are_forgotten() {

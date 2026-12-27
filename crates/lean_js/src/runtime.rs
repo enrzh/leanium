@@ -1403,6 +1403,7 @@ impl JsRuntime {
         let old = self.clear_frame(&shared, init.document, &init.url);
         *shared.host.borrow_mut() = init.host;
         let base = above.state.borrow_mut().base_url().map(String::from);
+        shared.place.safe_ancestors.set(init.safe_ancestors);
         frames::settle_place(&above, &shared, init.origin, init.sandbox);
         shared.state.borrow_mut().inherited_base = init.base_url.or(base);
         if let Some(viewport) = init.viewport {

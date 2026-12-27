@@ -1523,7 +1523,7 @@ impl<'a> PageSession<'a> {
             scrolled: Vec::new(),
             journal: None,
             start: Default::default(),
-            index: RefCell::default(),
+            index: Default::default(),
             until: None,
             leaves_out: false,
             kept: Vec::new(),
@@ -2565,7 +2565,12 @@ impl<'a> PageSession<'a> {
                 self.updates.push(Update::Evaluated(result));
             }
             Command::Extension(text) => {
-                let Some(text) = World::delivered(text, self.security.url().as_str()) else { return };
+                let ready = self.options.world.is_some() && matches!(&self.engine, Engine::Live(l) if l.is_primed());
+                let text = match World::delivered(text, self.page_url.as_str(), ready) {
+                    Ok(text) => text,
+                    Err(request) if !request.is_empty() => return self.hear_world(request),
+                    Err(_) => return,
+                };
                 // Something new for a page that had no extension so far.
                 let begins = text.starts_with("{\"worlds\":");
                 if self.options.world.is_none() && !begins {
@@ -4098,6 +4103,7 @@ impl<'a> PageSession<'a> {
             _ => v.fonts = None,
         }
         v.old = None;
+        v.index.clear();
         v.images.store.purge_decoded();
         if let Some(l) = &mut v.layout {
             l.purge_caches();
@@ -4154,6 +4160,7 @@ impl<'a> PageSession<'a> {
                     layouts + styles + v.look.memory_usage()
                 };
                 let before = held(v);
+                v.index.clear();
                 if v.old.take().is_some() {
                     // What was painted last can no longer be compared.
                     v.edited = true;

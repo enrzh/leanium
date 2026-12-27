@@ -435,7 +435,7 @@ pub(crate) fn ahead(
 /// Which elements are near what is seen when nothing is scrolled, see
 /// [`Places::is_near`].
 fn near<'a>(doc: &'a Document, styles: &'a StyleMap, layout: &'a LayoutResult, fonts: &'a FontContext, margin: f32) -> impl Fn(NodeId) -> bool + 'a {
-    let (index, scrolls) = (RefCell::default(), HashMap::new());
+    let (index, scrolls) = (crate::places::Index::default(), HashMap::new());
     move |node| {
         let start = lean_paint::Point::new(0.0, 0.0);
         Places {

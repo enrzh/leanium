@@ -51,6 +51,24 @@ fn check_inside(js: &mut JsRuntime, id: FrameId, cases: &[(&str, &str)]) {
 }
 
 #[test]
+fn the_embedder_knows_ancestors_beyond_the_parent() {
+    let (mut js, _) = page("<iframe></iframe>");
+    let element = elements(&js, "iframe")[0];
+    let (mut child, _) = init(OTHER, "");
+    child.safe_ancestors = Some(false);
+    let id = js.create_frame(FrameId::MAIN, element, child).unwrap();
+    check_inside(&mut js, id, &[
+        ("isSecureContext", "false"),
+        ("typeof Credential", "undefined"),
+        ("location.ancestorOrigins[0]", "https://example.com:8080"),
+    ]);
+    let (mut child, _) = init(OTHER, "");
+    child.safe_ancestors = Some(true);
+    js.navigate_frame(id, child).unwrap();
+    check_inside(&mut js, id, &[("isSecureContext", "true")]);
+}
+
+#[test]
 fn builtin_text_across_frames() {
     let (mut js, id, _) = framed(HOME, "");
     inside(&mut js, id, "window.user = (x) => x + 1");
@@ -532,7 +550,7 @@ fn origins_of_documents_without_one() {
     check_inside(&mut js, a, &[("origin", "https://example.com:8080"), ("parent.document.URL.length > 0", "true"), ("new URL('x', document.baseURI).href", "https://example.com:8080/a/x")]);
     // Two opaque origins are not the same.
     check_inside(&mut js, b, &[("origin", "null"), ("try { parent[2].document } catch (e) { e.name }", "SecurityError"), ("try { parent.document } catch (e) { e.name }", "SecurityError")]);
-    check_inside(&mut js, c, &[("origin", "null"), ("location.href", HOME)]);
+    check_inside(&mut js, c, &[("origin", "null"), ("location.href", HOME), ("isSecureContext", "true"), ("typeof Credential", "function")]);
     run(&mut js, "onmessage = (e) => { window.from = e.origin }");
     inside(&mut js, b, "parent.postMessage(1, '*')");
     js.run_until_idle(std::time::Duration::from_secs(1));

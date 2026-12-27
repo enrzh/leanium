@@ -48,6 +48,49 @@ pub(crate) struct Block {
     pub area: Rect,
 }
 
+/// Keep the nested layout and its lookup index together. A use of the
+/// same element in a different viewport can resolve percentages differently.
+#[derive(Default)]
+pub(crate) struct Blocks(std::cell::RefCell<Option<Box<Cache>>>);
+
+#[derive(Default)]
+struct Cache {
+    entries: std::collections::HashMap<NodeId, std::rc::Rc<Measured>>,
+    bytes: usize,
+}
+
+pub(crate) struct Measured {
+    size: (f32, f32),
+    pub block: Block,
+    pub index: std::cell::RefCell<lean_layout::BoxIndex>,
+}
+
+impl Blocks {
+    pub fn get(&self, node: NodeId, r: Rect, make: impl FnOnce() -> Option<Block>) -> Option<std::rc::Rc<Measured>> {
+        let size = (r.width, r.height);
+        if let Some(cache) = self.0.borrow().as_ref() {
+            if let Some(old) = cache.entries.get(&node).filter(|m| m.size == size) {
+                return Some(old.clone());
+            }
+        }
+        let block = make()?;
+        let bytes = block.layout.memory_usage();
+        let measured = std::rc::Rc::new(Measured { size, block, index: Default::default() });
+        const LIMIT: usize = 16 << 20;
+        if bytes <= LIMIT {
+            let mut slot = self.0.borrow_mut();
+            let cache = slot.get_or_insert_with(Default::default);
+            if cache.entries.len() >= OBJECTS || cache.bytes > LIMIT - bytes {
+                cache.entries.clear();
+                cache.bytes = 0;
+            }
+            cache.bytes += bytes;
+            cache.entries.insert(node, measured.clone());
+        }
+        Some(measured)
+    }
+}
+
 pub(crate) fn block(
     doc: &Document,
     styles: &StyleMap,
@@ -317,13 +360,16 @@ mod tests {
                 .unwrap()
         };
         let place = ([10.0, 20.0, 1.0, 1.0], (100.0, 100.0));
-        let r = crate::svg_parts::seen(&NoImages, Some(&fonts), &doc, &styles, find("h"), |_| {
+        let mut index = crate::places::Index::default();
+        let blocks = &index.foreign;
+        let r = crate::svg_parts::seen(blocks, &NoImages, Some(&fonts), &doc, &styles, find("h"), |_| {
             Some(place)
         })
         .unwrap();
         assert_eq!([r.x, r.y, r.width, r.height], [40.0, 40.0, 30.0, 40.0]);
         let at = |x, y| {
             crate::svg_parts::hits(
+                blocks,
                 &doc,
                 &styles,
                 &NoImages,
@@ -335,8 +381,12 @@ mod tests {
             )
             .pop()
         };
+        let first = blocks.0.borrow().as_ref().unwrap().entries.values().next().unwrap().clone();
         assert_eq!(at(50.0, 60.0), Some(find("h")));
+        assert_eq!(std::rc::Rc::strong_count(&first), 2);
         assert_eq!(at(44.0, 46.0), Some(find("top")));
         assert_eq!(at(68.0, 60.0), None);
+        index.clear();
+        assert_eq!(std::rc::Rc::strong_count(&first), 1);
     }
 }

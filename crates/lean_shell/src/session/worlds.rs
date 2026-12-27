@@ -8,30 +8,34 @@ use super::*;
 use crate::frames::Order;
 
 impl World {
-    /// Keep the approved address with the injection through IPC and the frame mailbox.
-    /// Ordinary messages are JSON. Serialized URLs contain no literal newline.
-    pub fn for_frame(url: &str, text: &str) -> String {
-        format!("@{url}\n{text}")
+    /// Keep the approved load address and the request with the injection through
+    /// IPC and the frame mailbox. Neither extension IDs nor URLs contain newlines.
+    pub fn for_frame(url: &str, n: u64, extension: &str, text: &str) -> String {
+        format!("@{n}:{extension}\n{url}\n{text}")
     }
 
-    pub(super) fn delivered(mut text: String, url: &str) -> Option<String> {
-        if let Some(marked) = text.strip_prefix('@') {
-            let (approved, _) = marked.split_once('\n')?;
-            if approved != url {
-                return None;
+    // On refusal return just the request header. Never run the payload in a
+    // different document, even to produce the error reply.
+    pub(super) fn delivered(mut text: String, url: &str, ready: bool) -> Result<String, String> {
+        if text.starts_with('@') {
+            let Some((request, rest)) = text.split_once('\n') else { return Err(String::new()) };
+            let Some((approved, _)) = rest.split_once('\n') else { return Err(request.to_owned()) };
+            if !ready || approved != url {
+                return Err(request.to_owned());
             }
-            text.drain(..url.len() + 2);
+            text.drain(..request.len() + url.len() + 2);
         }
-        Some(text)
+        Ok(text)
     }
 }
 
 #[test]
 fn frame_injection_checks_the_address_at_delivery() {
     let words = r#"{"do":"inject"}"#;
-    let queued = World::for_frame("https://a.test/", words);
-    assert_eq!(World::delivered(queued.clone(), "https://b.test/"), None);
-    assert_eq!(World::delivered(queued, "https://a.test/").as_deref(), Some(words));
+    let queued = World::for_frame("https://a.test/", 7, "abc", words);
+    assert_eq!(World::delivered(queued.clone(), "https://b.test/", true), Err("@7:abc".into()));
+    assert_eq!(World::delivered(queued.clone(), "https://a.test/", false), Err("@7:abc".into()));
+    assert_eq!(World::delivered(queued, "https://a.test/", true).as_deref(), Ok(words));
 }
 
 /// What an extension in a frame says.
@@ -80,7 +84,7 @@ impl PageSession<'_> {
             parent: seat.group.around(seat.me).unwrap_or(0),
             document: document_of(&self.security).unwrap_or(0),
             gone: false,
-            url: self.security.url().as_str().to_owned(),
+            url: self.page_url.to_string(),
             text,
         }
     }

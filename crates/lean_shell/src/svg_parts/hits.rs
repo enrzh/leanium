@@ -26,6 +26,7 @@ fn holds(r: &Rect, more: f32, p: Pair) -> bool {
 /// The elements at a point of the window, what is on top last, or only that one. `place` is as
 /// for [`seen`](super::seen). In a drawing with too many parts those below are missing.
 pub(crate) fn hits(
+    blocks: &crate::svg::foreign::Blocks,
     doc: &Document,
     styles: &StyleMap,
     images: &dyn lean_layout::ImageResolver,
@@ -38,6 +39,7 @@ pub(crate) fn hits(
     let mut p = parts(doc, styles, svg, size);
     p.fonts = Some(fonts);
     p.images = images;
+    p.blocks = Some(blocks);
     let m = Affine::new(sx, 0.0, 0.0, sy, x, y).concat(&view(doc, svg, size));
     let mut found = Vec::new();
     for n in downwards(doc, svg) {
@@ -125,7 +127,8 @@ impl Parts<'_> {
                 }
                 self.blocks_left -= 1;
                 let Some(fonts) = self.fonts else { return };
-                let Some(block) = crate::svg::foreign::block(
+                let Some(blocks) = self.blocks else { return };
+                let Some(measured) = blocks.get(node, r, || crate::svg::foreign::block(
                     doc,
                     styles,
                     fonts,
@@ -133,10 +136,11 @@ impl Parts<'_> {
                     node,
                     r,
                     &mut self.left,
-                ) else {
+                )) else {
                     return;
                 };
                 let local = (p.0 - r.x, p.1 - r.y);
+                let block = &measured.block;
                 let area = block.area;
                 if !holds(&area, 0.0, local) {
                     return;

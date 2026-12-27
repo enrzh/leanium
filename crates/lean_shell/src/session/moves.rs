@@ -390,7 +390,7 @@ impl View {
                 moved.push((c.node, Damage::Repaint));
             }
         }
-        self.index.get_mut().clear();
+        self.index.clear();
         let result = RestyleResult { changed: moved, ..Default::default() };
         let moved = for_layout(doc, styles, &[], &result, &[]);
         changes.zip(moved)

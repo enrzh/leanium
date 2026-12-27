@@ -271,7 +271,7 @@ impl PageSession<'_> {
             self.services.borrow_mut().pack_sheets();
             let v = &mut *self.view.borrow_mut();
             (v.style_version, v.layout_version) = (None, None);
-            v.index.take();
+            v.index.clear();
             self.before = self.before.is_some().then(Before::default);
         }
     }
@@ -293,6 +293,7 @@ impl PageSession<'_> {
     fn strip(&mut self) {
         {
             let v = &mut *self.view.borrow_mut();
+            v.index.clear();
             (v.styles, v.layout, v.old) = (None, None, None);
         }
         self.pack_sheets();

@@ -20,7 +20,7 @@ use lean_js::{
     JsError, JsErrorKind, JsHost, LinkSheet, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, ServiceNote, SocketMessage, SocketRequest, Waker,
     WorkerRequest, WorkerScriptKind, TopLayerKind, TrustedTypes, UserState, WriteOutcome,
 };
-use lean_layout::{BoxIndex, LayoutResult, Size, Updated};
+use lean_layout::{LayoutResult, Size, Updated};
 use lean_mem::{Codec, CompressedStr, HotBlocks};
 use lean_paint::{unpack_font, FontContext, ImageStore, Point};
 use lean_style::{Adopted, ElementState, ElementStates, MediaQueryList, SheetCache, SheetSet, StyleChange, StyleContext, StyleMap, Url};
@@ -147,7 +147,7 @@ pub(crate) struct Boxes {
     style_version: u64,
     layout_version: u64,
     look: Look,
-    index: RefCell<BoxIndex>,
+    index: crate::places::Index,
 }
 
 impl Boxes {
@@ -701,6 +701,7 @@ impl Services {
                     let fonts = self.fonts.get_or_insert_with(FontContext::new);
                     if crate::fonts::register(fonts, &origin, &rule[0], &url, data) {
                         // Text has other sizes now.
+                        self.boxes.index.clear();
                         self.boxes.layout = None;
                         break;
                     }
@@ -919,7 +920,7 @@ impl Services {
             );
         }
         self.cost.containers += laid.elapsed();
-        boxes.index.get_mut().clear();
+        boxes.index.clear();
         boxes.layout_version = view.version;
         self.layouts += 1;
     }
@@ -1006,6 +1007,7 @@ impl Services {
         });
         if has_fonts {
             // They change every line.
+            self.boxes.index.clear();
             self.boxes.layout = None;
         }
         if self.boxes.layout.is_none() {
@@ -1223,7 +1225,7 @@ impl Scrolls for Services {
         }
         if let Some(layout) = &mut self.boxes.layout {
             layout.scroll_page(Point::new(self.scroll.0, self.scroll.1));
-            self.boxes.index.get_mut().clear();
+            self.boxes.index.clear();
         }
     }
 }
@@ -1966,6 +1968,7 @@ impl JsHost for ShellHost {
         };
         services.fonts = Some(fonts);
         // Every line can have another size.
+        services.boxes.index.clear();
         services.boxes.layout = None;
         (services.boxes.style_version, services.boxes.layout_version) = (u64::MAX, u64::MAX);
         Some(done)

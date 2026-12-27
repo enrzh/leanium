@@ -168,6 +168,8 @@ pub struct FrameInit {
     pub base_url: Option<String>,
     /// Whose origin it has.
     pub origin: FrameOrigin,
+    /// Trust of all ancestors, including those outside this runtime, if known.
+    pub safe_ancestors: Option<bool>,
     /// The restrictions of the `sandbox` attribute; those of the parent apply
     /// in any case.
     pub sandbox: Option<Sandbox>,
@@ -196,6 +198,7 @@ impl FrameInit {
                 FrameOrigin::Url
             },
             sandbox: None,
+            safe_ancestors: None,
             name: None,
             viewport: None,
             host,
@@ -254,6 +257,7 @@ pub(crate) struct Place {
     pub element: Option<NodeId>,
     pub name: RefCell<String>,
     pub sandbox: Cell<Option<Sandbox>>,
+    pub safe_ancestors: Cell<Option<bool>>,
     origin: RefCell<Option<Origin>>,
     /// Of a page: see [`JsConfig::opaque_origin`].
     pub opaque: Cell<bool>,
@@ -537,6 +541,7 @@ impl Frames {
             id,
             parent,
             element: Some(element),
+            safe_ancestors: Cell::new(init.safe_ancestors),
             name: RefCell::new(name),
             ..Place::default()
         };
@@ -1600,12 +1605,18 @@ fn frame_count(scope: Scope, args: Args, mut rv: Ret) {
 }
 
 /// `frameParent(id)`: the number of the parent; that of the page is its own.
-/// With a second argument, the origin of that ancestor if known locally.
+/// With true, the parent origin. With false, the embedder's verdict for all ancestors.
 fn frame_parent(scope: Scope, args: Args, mut rv: Ret) {
     let Some((frames, _)) = here(scope) else {
         return;
     };
     if let Some(found) = frame_arg(scope, &frames, args.get(0)) {
+        if args.get(1).is_false() {
+            if let Some(safe) = found.place.safe_ancestors.get() {
+                rv.set_bool(safe);
+            }
+            return;
+        }
         let above = frames.remotes.above().filter(|_| found.place.is_main());
         let parent = above.unwrap_or(found.place.parent);
         if args.get(1).is_true() {
