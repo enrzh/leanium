@@ -137,7 +137,7 @@ impl Orders {
         let what = match &tag {
             Tag::Script(_) => "script",
             Tag::Module(_) | Tag::Data(_) => "module",
-            Tag::Inserted(_) => "resource",
+            Tag::Inserted(_) | Tag::Import(..) => "resource",
             Tag::Ahead(..) => "guess",
             Tag::Worker(..) => "worker",
             Tag::Preload(..) => "preload",
@@ -1055,6 +1055,45 @@ pub(super) enum Phase {
 }
 
 impl Driver {
+    /// Links fetched outside the parser (including those for another viewport)
+    /// need their imports too. A resize reuses the cached parent sheet.
+    pub(super) fn driver_sheet(&mut self, url: String, depth: usize, result: Result<SubresourceResponse, String>) -> bool {
+        let quirks = self.js.with_document(|doc| doc.quirks_mode() == lean_dom::QuirksMode::Quirks);
+        let open = is_open(&result);
+        let css = decode_css(&url, sheet_response(result, quirks));
+        let imports = match &css {
+            Ok(css) if depth < MAX_IMPORTS => {
+                let base = Url::parse(css.final_url.as_deref().unwrap_or(&url)).ok();
+                imports_of(&css.text, base.as_ref(), quirks, &self.cx)
+            }
+            Ok(_) => Vec::new(),
+            Err(message) => {
+                self.resource_error(url.clone(), ResourceKind::Stylesheet, message.clone());
+                Vec::new()
+            }
+        };
+        let loaded = css.is_ok();
+        {
+            let mut services = self.services.borrow_mut();
+            services.put_sheet(url, css.ok(), open);
+            services.arrivals += 1;
+        }
+        for mut request in imports.iter().filter_map(|u| import_request(u)) {
+            if self.importing.len() >= self.opts.max_resources {
+                break;
+            }
+            let url = request.url.to_string();
+            if self.services.borrow().css.contains_key(&url) || !self.importing.insert(url.clone()) {
+                continue;
+            }
+            request.accept = ACCEPT_CSS;
+            let job = Job { request, max_bytes: self.opts.max_stylesheet_bytes, timeout: self.opts.request_timeout };
+            self.blocking += 1;
+            self.submit(Tag::Import(url, depth + 1), job);
+        }
+        loaded
+    }
+
     /// Prepares going through the document with
     /// [`step_document`](Self::step_document).
     pub(super) fn begin_document(&mut self, slice: Option<Duration>) -> Course {

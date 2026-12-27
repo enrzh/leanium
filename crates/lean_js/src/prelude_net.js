@@ -220,10 +220,11 @@
       toString() { return this.#parts[0]; }
       toJSON() { return this.#parts[0]; }
     }
+    // Let tag make these enumerable together with the class accessors so
+    // they also work when borrowed from a same-origin frame.
     listEach(URL_PARTS, (name, i) => defineProperty(URL.prototype, name, {
       get() { return internals.urlPart(this, i); },
       set: name === 'origin' ? undefined : function set(v) { internals.setUrlPart(this, name, `${v}`); },
-      enumerable: true,
       configurable: true,
     }));
     tag(URL);

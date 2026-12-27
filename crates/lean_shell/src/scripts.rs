@@ -253,6 +253,8 @@ pub(crate) enum Tag {
     Data(ModuleRequest),
     /// A script or style sheet that a script inserted.
     Inserted(lean_js::ResourceRequest),
+    /// An import of a sheet fetched by the driver, by URL and depth.
+    Import(String, usize),
     /// A script of a worker, by number of request and worker; whether it is the first.
     Worker(u32, u32, bool),
     /// A script or module that the parser has not reached, by URL.
@@ -453,6 +455,8 @@ struct Driver {
     inserted_modules: Vec<(ModuleScript, String)>,
     /// URLs of modules that did not arrive.
     lost_modules: HashSet<String>,
+    /// Imports in flight, shared by links without sharing their load events.
+    importing: HashSet<String>,
     links: Links,
     /// The parser has made elements that were not looked at, see [`Driver::look`].
     parses: bool,
@@ -688,6 +692,7 @@ impl Driver {
             module_requests: HashMap::new(),
             inserted_modules: Vec::new(),
             lost_modules: HashSet::new(),
+            importing: HashSet::new(),
             links,
             parses: false,
             answers,
@@ -1178,23 +1183,19 @@ impl Driver {
                 self.answers.push_back(Answer::Worker(id, source));
                 self.deliver();
             }
+            Tag::Import(url, depth) => {
+                self.blocking -= 1;
+                self.importing.remove(&url);
+                // A link with its own request (possibly with integrity) takes precedence.
+                if !self.services.borrow().css.contains_key(&url) {
+                    self.driver_sheet(url, depth, result);
+                }
+            }
             Tag::Inserted(request) => {
                 self.blocking -= 1;
                 let node = request.node;
                 let loaded = if request.kind == lean_js::ResourceKind::Stylesheet {
-                    let quirks = self
-                        .js
-                        .with_document(|doc| doc.quirks_mode() == lean_dom::QuirksMode::Quirks);
-                    let open = is_open(&result);
-                    let css = decode_css(&request.url, sheet_response(result, quirks));
-                    let loaded = css.is_ok();
-                    if let Err(message) = &css {
-                        self.resource_error(request.url.clone(), ResourceKind::Stylesheet, message.clone());
-                    }
-                    let services = &mut *self.services.borrow_mut();
-                    services.put_sheet(request.url, css.ok(), open);
-                    services.arrivals += 1;
-                    loaded
+                    self.driver_sheet(request.url, 0, result)
                 } else {
                     self.report.fetched += 1;
                     let result = decode_script(result);
