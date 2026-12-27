@@ -198,6 +198,11 @@ impl Documents {
         all.iter().for_each(|judge| judge.security.leave_services());
     }
 
+    /// Whether that is the number of the document of the tab, or of the first far frame.
+    pub fn is_first(&self, number: u32) -> bool {
+        number == FIRST
+    }
+
     /// The one with a number, unless it is long gone.
     pub fn get(&self, number: u32) -> Option<Arc<Judge>> {
         self.get_with_room(number).map(|(judge, _)| judge)

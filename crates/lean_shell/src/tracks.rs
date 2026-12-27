@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use lean_js::{AudioTap, MediaId, TrackDevice, TrackEar, TrackHost, TrackNews, TrackWish};
 use lean_sys::capture::{self, Caught, Fault, Kind, Picture, Running, Wish};
 
+use crate::far::studio::{FarSource, Studio};
 use crate::live_play::Live;
 use crate::web_audio::Tap;
 
@@ -41,6 +42,8 @@ enum Source {
     Device(Wish, #[allow(dead_code)] Running),
     /// Whoever has made it says what comes.
     Feed(Arc<Feed>),
+    /// The browser has it: this is the process of a page.
+    Far(FarSource),
 }
 
 #[derive(Default)]
@@ -108,12 +111,34 @@ impl Track {
             return sink.over(self.number);
         }
         lock(&self.sinks).push((key, sink));
+        self.look();
+    }
+
+    /// Has the browser send what it carries only while anyone wants it.
+    fn look(&self) {
+        if let Some(Source::Far(far)) = &*lock(&self.source) {
+            far.want(self.is_wanted());
+        }
+    }
+
+    /// The browser says something about it.
+    pub fn heed(self: &Arc<Self>, news: TrackNews) {
+        if let TrackNews::Size(width, height) = news {
+            lock(&self.shape).told = (width, height);
+        }
+        match news {
+            TrackNews::Failed(why) => fail(self, why),
+            TrackNews::Ended => self.end(true),
+            _ if self.is_over() => {}
+            news => (self.ear)(news),
+        }
     }
 
     pub fn detach(&self, key: u64) {
         let gone: Vec<_> = lock(&self.sinks).extract_if(.., |s| s.0 == key).collect();
         // Without the lock: it may be the last one.
         drop(gone);
+        self.look();
     }
 
     /// Whether anyone wants it.
@@ -274,6 +299,8 @@ pub(crate) struct Tracks {
     players: Mutex<BTreeMap<u32, Arc<Live>>>,
     job: OnceLock<u64>,
     origin: OnceLock<String>,
+    /// In the process of a page: where they are at the browser.
+    pub far: OnceLock<Option<Arc<Studio>>>,
 }
 
 impl Drop for Tracks {
@@ -351,8 +378,30 @@ fn spawn(work: impl FnOnce() + Send + 'static) -> bool {
 impl Tracks {
     /// Of a document of this origin, on the thread of its page.
     pub fn settle(&self, origin: &str) {
-        let _ = self.job.set(lean_sys::current_job());
+        self.settle_for(origin, lean_sys::current_job());
+    }
+
+    /// The same, with what the job may use; 0 may use nothing.
+    pub fn settle_for(&self, origin: &str, job: u64) {
+        let _ = self.job.set(job);
         let _ = self.origin.set(origin.to_owned());
+    }
+
+    /// What the user has allowed the page of these.
+    pub fn allowed(&self) -> capture::Live {
+        capture::allowed(self.job.get().copied().unwrap_or(0))
+    }
+
+    /// How many there are.
+    pub fn count(&self) -> usize {
+        lock(&self.all).len()
+    }
+
+    /// A track that the browser has.
+    pub fn far(&self, id: u32, is_sound: bool, source: FarSource, ear: TrackEar) {
+        let track = Track::new(is_sound, (0, 0, 0.0), ear);
+        track.take(Source::Far(source));
+        lock(&self.all).insert(id, track);
     }
 
     fn origin(&self) -> String {
@@ -361,7 +410,11 @@ impl Tracks {
 
     /// Whether a device is on.
     pub fn is_live(&self) -> bool {
-        lock(&self.all).values().any(|t| matches!(*lock(&t.source), Some(Source::Device(..))))
+        lock(&self.all).values().any(|t| match &*lock(&t.source) {
+            Some(Source::Device(..)) => true,
+            Some(Source::Far(far)) => far.is_device,
+            _ => false,
+        })
     }
 
     /// Whether anything is there that may come to an end by itself.
@@ -396,7 +449,7 @@ impl Tracks {
 
 impl TrackHost for Tracks {
     fn devices(&self, done: Box<dyn FnOnce(Vec<TrackDevice>) + Send>) {
-        let may = capture::allowed(self.job.get().copied().unwrap_or(0));
+        let may = self.allowed();
         let origin = self.origin();
         // A page that waits for it without end is no worse off than one that hears of nothing.
         spawn(move || {
@@ -456,7 +509,7 @@ impl TrackHost for Tracks {
         let source = match &*lock(&old.source) {
             Some(Source::Device(wish, _)) => Ok(wish.clone()),
             Some(Source::Feed(feed)) => Err(feed.clone()),
-            None => return false,
+            Some(Source::Far(_)) | None => return false,
         };
         let track = Track::new(old.is_sound, shape, ear);
         match source {

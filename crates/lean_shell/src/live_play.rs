@@ -1,6 +1,6 @@
 //! Plays the tracks of a `MediaStream`: the loop of a player that has no file and no clock but
 //! shows and says what comes at once. It sleeps while nothing does. Sound goes past it, from
-//! the thread that brings it to a [`Line`] of the system, or to Web Audio.
+//! the thread that brings it to a [`Loud`], or to Web Audio.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use lean_js::{MediaId, MediaReadiness, MediaUpdate};
-use lean_sys::capture::{Line, Picture};
+use lean_sys::capture::Picture;
 
+use crate::far::studio::Loud;
 use crate::film::Frame;
 use crate::media::{Command, Link, SOUND};
 use crate::tracks::{number, Sink, Track};
@@ -38,7 +39,7 @@ struct State {
     /// Of the film that is shown: the first one there is.
     film: Option<u64>,
     /// For each track that is heard, while it plays.
-    lines: BTreeMap<u64, Arc<Line>>,
+    lines: BTreeMap<u64, Arc<Loud>>,
     volume: f32,
     tap: Option<Arc<Tap>>,
     thread: Option<Sender<Command>>,
@@ -130,8 +131,8 @@ impl Live {
             let state = lock(&self.state);
             wanted.iter().copied().filter(|n| !state.lines.contains_key(n)).collect()
         };
-        let made: Vec<(u64, Arc<Line>)> = missing.into_iter().map(|n| (n, Arc::new(Line::open()))).collect();
-        let old: Vec<(u64, Arc<Line>)> = {
+        let made: Vec<(u64, Arc<Loud>)> = missing.into_iter().map(|n| (n, Arc::new(Loud::open()))).collect();
+        let old: Vec<(u64, Arc<Loud>)> = {
             let mut state = lock(&self.state);
             state.lines.extend(made);
             state.lines.extract_if(.., |n, _| !wanted.contains(n)).collect()

@@ -24,11 +24,40 @@ struct Slot {
     media: Arc<Media>,
 }
 
+/// A connection of which script has the end, here or at the browser.
+pub(crate) trait Ends: Send + Sync {
+    /// Ends it, and tells script that it is lost.
+    fn end(&self);
+}
+
+impl Ends for Slot {
+    fn end(&self) {
+        let call = lock(&self.call).take();
+        self.media.end();
+        if call.is_some() {
+            drop(call);
+            (self.ear)(lost());
+        }
+    }
+}
+
+/// What script hears of one that is gone.
+pub(crate) fn lost() -> CallWord {
+    given(News::Lost.word())
+}
+
+/// What script has said, if it may say that.
+pub(crate) fn order_of(word: CallWord) -> Option<Order> {
+    let CallWord { what, numbers, texts, bytes } = word;
+    // The first word of a connection is said in `Host::connect`.
+    Order::of(Word { what, numbers, texts, bytes }).filter(|o| o.is_for_script() && !matches!(o, Order::Open { .. }))
+}
+
 /// Those of a document. Nothing runs before the first one.
 #[derive(Default)]
 pub(crate) struct Calls {
     net: client::Calls,
-    slots: Mutex<Vec<Weak<Slot>>>,
+    slots: Mutex<Vec<Weak<dyn Ends>>>,
 }
 
 impl Calls {
@@ -40,18 +69,18 @@ impl Calls {
     /// Ends all: the page is frozen, and nobody would hear what comes. Script learns of it when it runs again.
     pub fn end(&self) {
         let slots = std::mem::take(&mut *lock(&self.slots));
-        for slot in slots.iter().filter_map(Weak::upgrade) {
-            let call = lock(&slot.call).take();
-            slot.media.end();
-            if call.is_some() {
-                drop(call);
-                (slot.ear)(given(News::Lost.word()));
-            }
-        }
+        slots.iter().filter_map(Weak::upgrade).for_each(|slot| slot.end());
+    }
+
+    /// This is one of them.
+    pub fn add(&self, slot: Weak<dyn Ends>) {
+        let mut slots = lock(&self.slots);
+        slots.retain(|slot| slot.strong_count() > 0);
+        slots.push(slot);
     }
 }
 
-fn given(word: Word) -> CallWord {
+pub(crate) fn given(word: Word) -> CallWord {
     let Word { what, numbers, texts, bytes } = word;
     CallWord { what, numbers, texts, bytes }
 }
@@ -60,7 +89,8 @@ fn is_for_script(news: &News) -> bool {
     !matches!(news, News::Frame(_) | News::WantKey(..) | News::Rate(_) | News::Name(..))
 }
 
-struct Line(Arc<Slot>, Arc<Tracks>);
+/// The end that script has.
+pub(crate) struct Line(Arc<Slot>, Arc<Tracks>);
 
 impl Drop for Line {
     fn drop(&mut self) {
@@ -84,10 +114,7 @@ impl CallLine for Line {
     }
 
     fn send(&self, word: CallWord) -> bool {
-        let CallWord { what, numbers, texts, bytes } = word;
-        // The first word of a connection is said below.
-        let order = Order::of(Word { what, numbers, texts, bytes }).filter(|o| o.is_for_script() && !matches!(o, Order::Open { .. }));
-        let Some(order) = order else { return false };
+        let Some(order) = order_of(word) else { return false };
         lock(&self.0.call).as_ref().is_some_and(|call| call.send(order))
     }
 }
@@ -106,6 +133,13 @@ pub fn calls_stay_home() {
 
 impl CallHost for Host {
     fn open(&self, relayed: bool, ear: CallEar) -> Option<Box<dyn CallLine>> {
+        Some(Box::new(self.connect(relayed, ear)?))
+    }
+}
+
+impl Host {
+    /// Opens a connection.
+    pub fn connect(&self, relayed: bool, ear: CallEar) -> Option<Line> {
         if has_proxy() {
             return None;
         }
@@ -115,7 +149,7 @@ impl CallHost for Host {
         let heard = media.clone();
         // Script sees the addresses of this machine only if the user lets it hear or see him: calls
         // in one network need them then, and it knows more of him anyway.
-        let shown = lean_sys::capture::allowed(lean_sys::current_job()).any();
+        let shown = self.tracks.allowed().any();
         let call = self.calls.net.open(relayed, shown, Arc::new(move |news| match news {
             News::Frame(frame) => heard.frame(frame),
             News::WantKey(mid, layer) => heard.want_key(&mid, &layer),
@@ -125,9 +159,8 @@ impl CallHost for Host {
         }))?;
         let slot = Arc::new(Slot { call: Mutex::new(Some(call)), ear, media });
         slot.media.connect(say_to(Arc::downgrade(&slot), |slot: &Slot, order| lock(&slot.call).as_ref().is_some_and(|call| call.send(order))));
-        let mut slots = lock(&self.calls.slots);
-        slots.retain(|slot| slot.strong_count() > 0);
-        slots.push(Arc::downgrade(&slot));
-        Some(Box::new(Line(slot, self.tracks.clone())))
+        let known: Weak<dyn Ends> = Arc::<Slot>::downgrade(&slot);
+        self.calls.add(known);
+        Some(Line(slot, self.tracks.clone()))
     }
 }

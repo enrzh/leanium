@@ -6,7 +6,7 @@
 //!
 //! For the browser there is what answers: [`Decoders`], [`Speakers`], [`Painters`] for WebGL and, for cookies,
 //! storage and databases, [`Keeper`], for channels [`Caster`], and for service workers
-//! [`Attendant`]; its sockets are in the window. A [`Share`] says how much a page may have of something.
+//! [`Attendant`]; [`Studios`] have its cameras, microphones and calls; its sockets are in the window. A [`Share`] says how much a page may have of something.
 //!
 //! Documents and their files are asked for elsewhere, in `security::fetch`.
 
@@ -22,6 +22,8 @@ mod share;
 pub(crate) mod socket;
 pub(crate) mod speaker;
 mod speakers;
+pub(crate) mod studio;
+mod studios;
 
 use std::sync::{Arc, OnceLock};
 
@@ -36,6 +38,8 @@ pub use caster::Caster;
 pub use keeper::Keeper;
 pub use share::{Share, Taken};
 pub use speakers::{Heard, Speakers, MAX_SPEAKERS};
+pub use studio::hear as hear_studio;
+pub use studios::Studios;
 pub use crate::frames::host::{far_pages, FarNews, FarPage, FarPicture};
 
 use crate::session::Command;

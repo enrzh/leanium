@@ -89,9 +89,7 @@ impl Browser {
     pub(super) fn heed_capture(&mut self, index: usize, number: u32, origin: String, wants: Live, now: Instant) {
         let front = index == self.active && self.in_front;
         let since = self.in_front_since;
-        // Page processes cannot have any yet.
-        let is_apart = self.shared.page_processes;
-        let Some(t) = self.tabs.get_mut(index).filter(|_| front && wants.any() && !is_apart) else {
+        let Some(t) = self.tabs.get_mut(index).filter(|_| front && wants.any()) else {
             return self.answer_wish(index, false, number, None);
         };
         let Some(s) = t.shown.as_mut() else { return };
@@ -135,8 +133,7 @@ impl Browser {
     /// a click on the page.
     pub(super) fn heed_sharing(&mut self, index: usize, number: u32, origin: String, now: Instant) {
         let (front, since) = (index == self.active && self.in_front, self.in_front_since);
-        let is_apart = self.shared.page_processes;
-        let shown = self.tabs.get_mut(index).and_then(|t| t.shown.as_mut()).filter(|_| front && !is_apart);
+        let shown = self.tabs.get_mut(index).and_then(|t| t.shown.as_mut()).filter(|_| front);
         let touched = |s: &mut super::Shown| s.touched.take().filter(|at| *at >= since && now.saturating_duration_since(*at) < ACTIVATION).is_some();
         let page = shown.and_then(|s| touched(s).then_some(s.page.id));
         if let Some(page) = page {

@@ -1493,12 +1493,19 @@ impl JsHost for ShellHost {
 
     fn track_host(&mut self) -> Option<Arc<dyn lean_js::TrackHost>> {
         let services = self.services.borrow();
+        if crate::far::line().is_some() {
+            return crate::far::studio::host(&services.tracks, &services.calls, &services.page.security).map(|host| host as Arc<dyn lean_js::TrackHost>);
+        }
         services.tracks.settle(&services.page.security.origin().to_string());
         Some(services.tracks.clone())
     }
 
     fn call_host(&mut self) -> Option<Arc<dyn lean_js::CallHost>> {
         let services = self.services.borrow();
+        if crate::far::line().is_some() {
+            return crate::far::studio::host(&services.tracks, &services.calls, &services.page.security).map(|host| host as Arc<dyn lean_js::CallHost>);
+        }
+        services.tracks.settle(&services.page.security.origin().to_string());
         Some(Arc::new(crate::calls::Host { calls: services.calls.clone(), tracks: services.tracks.clone() }))
     }
 

@@ -140,6 +140,7 @@ fn read(mut from: Receiver, to: mpsc::Sender<Heard>, dialogs: Dialogs, requests:
                 }
             }
             Sent::Own(Down::Gl(news)) => far::hear_webgl(envelope.about, news, envelope.handles.into_iter().next()),
+            Sent::Own(Down::Studio(news)) => far::hear_studio(envelope.about, news, envelope.handles.into_iter().next()),
             Sent::Own(message) => {
                 let Some(message) = far::hear(envelope.about, message) else { continue };
                 if to.send(Heard::Browser(envelope.about, message)).is_err() {
@@ -636,7 +637,7 @@ fn show(open: Open, body: Supplied, port: &Port, (messages, bell): (&Messages, m
             }
             // About a frame that is gone.
             Some((_, Down::Far(_))) => {}
-            Some((_, Down::Socket(_) | Down::Decoder(_) | Down::Decoded(_) | Down::Speaker(_) | Down::Gl(_) | Down::Kept(_) | Down::Note(_) | Down::Cast(_) | Down::Serve(_) | Down::Work(_) | Down::Done | Down::Bye)) => {}
+            Some((_, Down::Socket(_) | Down::Decoder(_) | Down::Decoded(_) | Down::Speaker(_) | Down::Studio(_) | Down::Gl(_) | Down::Kept(_) | Down::Note(_) | Down::Cast(_) | Down::Serve(_) | Down::Work(_) | Down::Done | Down::Bye)) => {}
             None => {}
         }
         page.run(Instant::now());

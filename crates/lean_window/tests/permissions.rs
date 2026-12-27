@@ -635,72 +635,73 @@ fn an_answer_is_kept_until_it_is_taken_back() {
 fn a_page_sees_the_user_only_if_he_lets_it() {
     lean_sys::capture::make_up();
     let at = serve();
-    let mut t = Bench::new(false, None);
-    t.open(&format!("{at}/see"));
-    t.asked(&format!("{at} wants to use your camera and microphone"));
-    assert_eq!(t.b.sounds(), [Sound::None]);
-    t.answer(true);
-    t.titled("1 sees Made-up camera");
-    t.until("the sign", |t| t.b.sounds() == [Sound::Both]);
-    // A player shows it; without the sound, which would be heard.
-    t.b.eval("const v = document.createElement('video'); v.srcObject = new MediaStream(seen.getVideoTracks()); v.onloadedmetadata = () => say(`shows ${v.videoWidth} ${v.duration}`); v.play()");
-    t.titled("2 shows 640 Infinity");
-    // It is on in another window too, and goes with the page.
-    t.open_beside("about:blank");
-    assert_eq!(t.b.sounds(), [Sound::Both, Sound::None]);
-    t.b.select_tab(0, Instant::now());
-    let old = t.move_tab();
-    t.until("the sign", |t| t.b.sounds() == [Sound::Both]);
-    drop(old);
-    t.step();
-    assert_eq!(t.b.sounds(), [Sound::Both]);
-    // Another page: it is off at once, and the site needs no question any more.
-    t.open(&format!("{at}/write"));
-    t.until("no sign", |t| t.b.sounds() == [Sound::None]);
-    t.open(&format!("{at}/see"));
-    t.titled("1 sees Made-up camera");
-    assert_eq!(t.b.permission_question(), None);
+    for page_processes in [false, true] {
+        let mut t = Bench::new(page_processes, None);
+        t.open(&format!("{at}/see"));
+        t.asked(&format!("{at} wants to use your camera and microphone"));
+        assert_eq!(t.b.sounds(), [Sound::None]);
+        t.answer(true);
+        t.titled("1 sees Made-up camera");
+        t.until("the sign", |t| t.b.sounds() == [Sound::Both]);
+        // A player shows it; without the sound, which would be heard.
+        t.b.eval("const v = document.createElement('video'); v.srcObject = new MediaStream(seen.getVideoTracks()); v.onloadedmetadata = () => say(`shows ${v.videoWidth} ${v.duration}`); v.play()");
+        t.titled("2 shows 640 Infinity");
+        // It is on in another window too, and goes with the page.
+        t.open_beside("about:blank");
+        assert_eq!(t.b.sounds(), [Sound::Both, Sound::None]);
+        t.b.select_tab(0, Instant::now());
+        let old = t.move_tab();
+        t.until("the sign", |t| t.b.sounds() == [Sound::Both]);
+        drop(old);
+        t.step();
+        assert_eq!(t.b.sounds(), [Sound::Both]);
+        // Another page: it is off at once, and the site needs no question any more.
+        t.open(&format!("{at}/write"));
+        t.until("no sign", |t| t.b.sounds() == [Sound::None]);
+        t.open(&format!("{at}/see"));
+        t.titled("1 sees Made-up camera");
+        assert_eq!(t.b.permission_question(), None);
+    }
 }
 
 #[test]
 fn the_sign_turns_the_camera_off() {
     lean_sys::capture::make_up();
     let at = serve();
-    let mut t = Bench::new(false, None);
-    t.open(&format!("{at}/see"));
-    t.asked(&format!("{at} wants to use your camera and microphone"));
-    t.answer(true);
-    t.titled("1 sees Made-up camera");
-    t.until("the sign", |t| t.b.sounds() == [Sound::Both]);
-    let sign = place_of(Zone::Sound(0), SIZE.0 as f32, Ends::default(), TabRow { tabs: 1, ..TabRow::default() }, false);
-    t.press(sign.x + sign.width / 2.0, sign.y + sign.height / 2.0);
-    t.titled("2 over");
-    t.until("no sign", |t| t.b.sounds() == [Sound::None]);
-    // By itself the page does not get it back, but with a click.
-    t.b.eval("see({ video: true })");
-    t.titled("3 NotAllowedError");
-    t.click(WRITE);
-    t.titled("4 sees Made-up camera");
-    t.until("the sign", |t| t.b.sounds() == [Sound::Camera]);
+    for page_processes in [false, true] {
+        let mut t = Bench::new(page_processes, None);
+        t.open(&format!("{at}/see"));
+        t.asked(&format!("{at} wants to use your camera and microphone"));
+        t.answer(true);
+        t.titled("1 sees Made-up camera");
+        t.until("the sign", |t| t.b.sounds() == [Sound::Both]);
+        let sign = place_of(Zone::Sound(0), SIZE.0 as f32, Ends::default(), TabRow { tabs: 1, ..TabRow::default() }, false);
+        t.press(sign.x + sign.width / 2.0, sign.y + sign.height / 2.0);
+        t.titled("2 over");
+        t.until("no sign", |t| t.b.sounds() == [Sound::None]);
+        // By itself the page does not get it back, but with a click.
+        t.b.eval("see({ video: true })");
+        t.titled("3 NotAllowedError");
+        t.click(WRITE);
+        t.titled("4 sees Made-up camera");
+        t.until("the sign", |t| t.b.sounds() == [Sound::Camera]);
+    }
 }
 
 #[test]
 fn a_page_that_is_refused_does_not_ask_again_by_itself() {
     lean_sys::capture::make_up();
     let at = serve();
-    let mut t = Bench::new(false, None);
-    t.open(&format!("{at}/see"));
-    t.asked(&format!("{at} wants to use your camera and microphone"));
-    t.answer(false);
-    t.titled("1 NotAllowedError");
-    t.click(WRITE);
-    t.titled("2 NotAllowedError");
-    assert_eq!((t.b.permission_question(), t.b.sounds()), (None, vec![Sound::None]));
-    // In a process of its own a page has none yet.
-    let mut t = Bench::new(true, None);
-    t.open(&format!("{at}/see"));
-    t.titled("1 NotAllowedError");
-    assert_eq!(t.b.permission_question(), None);
+    for page_processes in [false, true] {
+        let mut t = Bench::new(page_processes, None);
+        t.open(&format!("{at}/see"));
+        t.asked(&format!("{at} wants to use your camera and microphone"));
+        t.answer(false);
+        t.titled("1 NotAllowedError");
+        t.click(WRITE);
+        t.titled("2 NotAllowedError");
+        assert_eq!((t.b.permission_question(), t.b.sounds()), (None, vec![Sound::None]));
+    }
 }
 
 /// Needs `leanium-call` and `leanium-decode` beside the test.
@@ -708,12 +709,14 @@ fn a_page_that_is_refused_does_not_ask_again_by_itself() {
 fn a_call_carries_sound() {
     lean_sys::capture::make_up();
     let at = serve();
-    let mut t = Bench::new(false, None);
-    t.open(&format!("{at}/call"));
-    t.asked(&format!("{at} wants to use your microphone"));
-    t.answer(true);
-    t.titled("1 hears audio true");
-    t.until("the sign", |t| t.b.sounds() == [Sound::Microphone]);
+    for page_processes in [false, true] {
+        let mut t = Bench::new(page_processes, None);
+        t.open(&format!("{at}/call"));
+        t.asked(&format!("{at} wants to use your microphone"));
+        t.answer(true);
+        t.titled("1 hears audio true");
+        t.until("the sign", |t| t.b.sounds() == [Sound::Microphone]);
+    }
 }
 
 /// Needs the same.
@@ -721,11 +724,13 @@ fn a_call_carries_sound() {
 fn a_call_carries_pictures() {
     lean_sys::capture::make_up();
     let at = serve();
-    let mut t = Bench::new(false, None);
-    t.open(&format!("{at}/film"));
-    t.asked(&format!("{at} wants to use your camera"));
-    t.answer(true);
-    t.titled("1 sees video true");
+    for page_processes in [false, true] {
+        let mut t = Bench::new(page_processes, None);
+        t.open(&format!("{at}/film"));
+        t.asked(&format!("{at} wants to use your camera"));
+        t.answer(true);
+        t.titled("1 sees video true");
+    }
 }
 
 /// The picker of the system is made up here, as is what it gives.
@@ -733,17 +738,19 @@ fn a_call_carries_pictures() {
 fn the_screen_is_shared_after_a_click_with_a_sign() {
     lean_sys::capture::make_up();
     let at = serve();
-    let mut t = Bench::new(false, None);
-    t.open(&format!("{at}/share"));
-    t.titled("1 NotAllowedError");
-    assert_eq!(t.b.sounds(), [Sound::None]);
-    t.click(WRITE);
-    t.titled("2 shares Screen");
-    t.until("the sign", |t| t.b.sounds() == [Sound::Screen]);
-    let sign = place_of(Zone::Sound(0), SIZE.0 as f32, Ends::default(), TabRow { tabs: 1, ..TabRow::default() }, false);
-    t.press(sign.x + sign.width / 2.0, sign.y + sign.height / 2.0);
-    t.titled("3 over");
-    t.until("no sign", |t| t.b.sounds() == [Sound::None]);
-    t.b.eval("share()");
-    t.titled("4 NotAllowedError");
+    for page_processes in [false, true] {
+        let mut t = Bench::new(page_processes, None);
+        t.open(&format!("{at}/share"));
+        t.titled("1 NotAllowedError");
+        assert_eq!(t.b.sounds(), [Sound::None]);
+        t.click(WRITE);
+        t.titled("2 shares Screen");
+        t.until("the sign", |t| t.b.sounds() == [Sound::Screen]);
+        let sign = place_of(Zone::Sound(0), SIZE.0 as f32, Ends::default(), TabRow { tabs: 1, ..TabRow::default() }, false);
+        t.press(sign.x + sign.width / 2.0, sign.y + sign.height / 2.0);
+        t.titled("3 over");
+        t.until("no sign", |t| t.b.sounds() == [Sound::None]);
+        t.b.eval("share()");
+        t.titled("4 NotAllowedError");
+    }
 }
