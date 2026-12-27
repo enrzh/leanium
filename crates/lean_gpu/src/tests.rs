@@ -152,10 +152,9 @@ fn what_cannot_be_ends_the_process_and_nothing_else() {
         a.call(Call::fail, &[1282.0], Data::None);
         assert_eq!(error(&mut a), 1282.0);
         assert!(a.show().is_none() && a.call(Call::is, &[0.0, 1.0], Data::None) == Answer::None);
-        until(name, || {
-            b.call(Call::sync, &[], Data::None);
-            b.is_lost()
-        });
+        until(name, || b.poll_loss());
+        assert_eq!(error(&mut b), f64::from(crate::CONTEXT_LOST));
+        assert_eq!(error(&mut b), 0.0);
         // It was at work for one site only.
         assert!(a.had_trouble() && !b.had_trouble(), "{name}");
         assert!(open(&office, "a").is_none(), "{name}");
@@ -456,7 +455,7 @@ fn query_arguments_determine_the_reply() {
         assert!(accepts(call, &[], Reply::None));
         assert!(!accepts(call, &[], Reply::Number(0.0)));
     }
-    for call in [is, isEnabled] {
+    for call in [is, isEnabled, isContextLost] {
         assert!(accepts(call, &[], Reply::Bool(true)));
         assert!(!accepts(call, &[], Reply::Number(0.0)));
     }
@@ -486,6 +485,7 @@ fn query_arguments_determine_the_reply() {
     let list = |n| Reply::Numbers(vec![0.0; n]);
     for (call, args, n) in [
         (getUniformLocation, vec![], 2),
+        (contextInfo, vec![], 3),
         (getParameter, vec![VIEWPORT.into()], 4),
         (getParameter, vec![DEPTH_RANGE.into()], 2),
         (getVertexAttrib, vec![0.0, CURRENT_VERTEX_ATTRIB.into()], 5),

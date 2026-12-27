@@ -358,6 +358,9 @@ impl Context {
             // Another context of the site had trouble, or work failed since the last call.
             self.lose();
         }
+        if call == Call::isContextLost {
+            return Answer::Bool(self.lost);
+        }
         if call == Call::getError {
             return Answer::Number(if self.errors.is_empty() { NO_ERROR } else { self.errors.remove(0) }.into());
         }
@@ -402,6 +405,11 @@ impl Context {
         let s = &mut self.s;
         match call {
             Call::getError => {}
+            Call::contextInfo => {
+                // The drawing buffer, independent of the currently bound framebuffer.
+                let flags = [self.screen.many.is_some(), self.gpu.smooths_floats(), self.gpu.supports_bc()];
+                return Ok(Answer::Numbers(flags.map(|v| f64::from(u8::from(v))).to_vec()));
+            }
             Call::fail => return Err(a.u(0)),
             Call::resize => {
                 let (draws, reads) = (self.screen.draws, self.screen.reads);

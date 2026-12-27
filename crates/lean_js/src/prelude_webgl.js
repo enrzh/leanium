@@ -26,7 +26,7 @@
       + 'transformFeedbackVaryings getTransformFeedbackVarying bindBufferRange getIndexedParameter '
       + 'getUniformBlockIndex getUniformIndices getActiveUniforms getActiveUniformBlockParameter '
       + 'getActiveUniformBlockName uniformBlockBinding getFragDataLocation framebufferTextureLayer drawBuffers '
-      + 'readBuffer blitFramebuffer clearBuffer getInternalformatParameter').split(' '), (name, i) => { C[name] = i; });
+      + 'readBuffer blitFramebuffer clearBuffer getInternalformatParameter contextInfo isContextLost').split(' '), (name, i) => { C[name] = i; });
     // And those of its extensions.
     const E = create(null);
     listEach(('OES_standard_derivatives OES_element_index_uint OES_vertex_array_object ANGLE_instanced_arrays '
@@ -119,15 +119,30 @@
       lent.gl(s.id, code, null, ...each(numbers));
     };
     const fail = (s, error) => { run(s, C.fail, null, error); };
-    const lose = (s, restorable) => {
+    const restore = (s) => {
+      if (s.restoring) return;
+      s.restoring = true;
+      later(() => {
+        s.restoring = false;
+        // Opening again goes through the same site and crash limits as creation.
+        if (!s.restorable) return void lent.gl(s.id, C.fail, null, INVALID_OPERATION);
+        if (!open(s, s.canvas.width, s.canvas.height)) return;
+        s.restorable = false;
+        dispatch(s.canvas, new WebGLContextEvent('webglcontextrestored'), true);
+      });
+    };
+    const lose = (s, simulated) => {
       if (s.lost) return;
       s.lost = true;
+      s.size = [0, 0];
       s.restorable = false;
+      s.pendingLoss = true;
       drawn.delete(s);
       later(() => {
         const event = new WebGLContextEvent('webglcontextlost', { cancelable: true });
-        dispatch(s.canvas, event, true);
-        s.restorable = restorable && event.defaultPrevented;
+        s.restorable = !dispatch(s.canvas, event, true);
+        s.pendingLoss = false;
+        if (s.restorable && !simulated) restore(s);
       });
     };
     const show = (s) => {
@@ -138,11 +153,12 @@
     const open = (s, width, height) => {
       const a = s.attributes;
       const size = lent.glOpen(s.id, width, height, a.alpha, a.depth, a.stencil, a.premultipliedAlpha, a.preserveDrawingBuffer,
-        a.antialias, s.two);
+        a.antialias, s.two, a.failIfMajorPerformanceCaveat);
       if (size === undefined) return false;
       s.size = size;
       s.lost = false;
       s.life++;
+      s.info = null;
       s.objects = listMap(kinds, () => new Map());
       s.extensions = create(null);
       s.unpack = newUnpack();
@@ -151,6 +167,14 @@
       drawn.add(s);
       lent.glPending();
       return true;
+    };
+    // Sample buffers can change on resize. The other flags describe the Metal device.
+    const info = (s) => {
+      if (s.info === null) {
+        s.info = run(s, C.contextInfo, null);
+        if (s.info === null) lose(s, false);
+      }
+      return s.info;
     };
 
     // The number of an object for the host: 0 for null, -1 for one that it must not get.
@@ -374,6 +398,7 @@
         + 'COMPRESSED_RGBA_S3TC_DXT3_EXT 83f2 COMPRESSED_RGBA_S3TC_DXT5_EXT 83f3'),
       WEBGL_compressed_texture_s3tc_srgb: () => constants('COMPRESSED_SRGB_S3TC_DXT1_EXT 8c4c COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT 8c4d '
         + 'COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT 8c4e COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT 8c4f'),
+      WEBGL_debug_renderer_info: () => constants('UNMASKED_VENDOR_WEBGL 9245 UNMASKED_RENDERER_WEBGL 9246'),
       WEBGL_lose_context: (s) => ({
         loseContext() {
           if (s.lost) return void lent.gl(s.id, C.fail, null, INVALID_OPERATION);
@@ -381,12 +406,8 @@
           lose(s, true);
         },
         restoreContext() {
-          if (!s.lost || !s.restorable) return void lent.gl(s.id, C.fail, null, INVALID_OPERATION);
-          s.restorable = false;
-          later(() => {
-            if (!s.lost || !open(s, s.canvas.width, s.canvas.height)) return;
-            dispatch(s.canvas, new WebGLContextEvent('webglcontextrestored'), true);
-          });
+          if (!s.lost || !(s.pendingLoss || s.restorable)) return void lent.gl(s.id, C.fail, null, INVALID_OPERATION);
+          restore(s);
         },
       }),
     };
@@ -428,6 +449,16 @@
       EXT_color_buffer_float: ['EXT_float_blend'], WEBGL_color_buffer_float: ['EXT_float_blend'],
     };
     const known = (s) => (s.two ? newer : older);
+    const supported = (s, key) => {
+      switch (key) {
+        case 'OES_texture_float_linear': return info(s)?.[1] === 1;
+        case 'WEBGL_compressed_texture_s3tc':
+        case 'WEBGL_compressed_texture_s3tc_srgb':
+        case 'EXT_texture_compression_bptc':
+        case 'EXT_texture_compression_rgtc': return info(s)?.[2] === 1;
+        default: return true;
+      }
+    };
     // The formats of blocks that extensions bring, from the first to the last.
     const blocks = [
       ['WEBGL_compressed_texture_s3tc', 0x83f0, 0x83f3], ['WEBGL_compressed_texture_s3tc_srgb', 0x8c4c, 0x8c4f],
@@ -486,21 +517,26 @@
       get drawingBufferHeight() { return stateOf(this).size[1]; }
       getContextAttributes() {
         const s = stateOf(this);
-        return s.lost ? null : { ...s.attributes };
+        return s.lost || !info(s) ? null : { ...s.attributes, antialias: s.info[0] === 1 };
       }
-      isContextLost() { return stateOf(this).lost; }
+      isContextLost() {
+        const s = stateOf(this);
+        if (!s.lost && run(s, C.isContextLost, null)) lose(s, false);
+        return s.lost;
+      }
       getSupportedExtensions() {
         const s = stateOf(this);
-        return s.lost ? null : Object.keys(known(s));
+        if (s.lost || !info(s)) return null;
+        return listSort(listFilter(Object.keys(known(s)), (key) => supported(s, key)));
       }
       getExtension(name) {
         const s = stateOf(this);
         name = `${name}`.toLowerCase();
         const all = known(s);
         const key = listFind(Object.keys(all), (k) => k.toLowerCase() === name);
-        if (key === undefined || s.lost) return null;
+        if (key === undefined || s.lost || !supported(s, key)) return null;
         if (s.extensions[key]) return s.extensions[key];
-        run(s, C.extend, null, E[key]);
+        if (E[key] !== undefined) run(s, C.extend, null, E[key]);
         listEach(together[key] ?? [], (other) => { run(s, C.extend, null, E[other]); });
         return s.extensions[key] = all[key](s);
       }
@@ -571,6 +607,11 @@
         if (s.lost) return null;
         if (s.two && name in textsOfTwo) return textsOfTwo[name];
         if (name in texts) return texts[name];
+        if (name === 0x9245 || name === 0x9246) {
+          if (!s.extensions.WEBGL_debug_renderer_info) return fail(s, INVALID_ENUM), null;
+          // The only backend. Keep the exact device model private.
+          return name === 0x9245 ? 'Apple Inc.' : 'Apple GPU (Metal)';
+        }
         if (name === 0x86a3) return new Uint32Array(blockFormats(s)); // COMPRESSED_TEXTURE_FORMATS
         if (name === 0x8b8b && !s.two && !s.extensions.OES_standard_derivatives) return fail(s, INVALID_ENUM), null;
         const value = run(s, C.getParameter, null, name) ?? null;
@@ -1173,16 +1214,17 @@
       }
       deleteSync(sync) { drop(stateOf(this), SYNC, sync); }
       isSync(sync) { return is(stateOf(this), SYNC, sync); }
-      // Nobody waits here: a page asks again later.
-      clientWaitSync(sync, flags) {
+      clientWaitSync(sync, flags, timeout) {
+        if (arguments.length < 3) throw new TypeError('clientWaitSync requires three arguments');
         const s = stateOf(this);
         const id = idOf(s, sync, SYNC, true);
-        return (id > 0 ? run(s, C.clientWaitSync, null, id, flags >>> 0) : null) ?? 0x911d;
+        return (id > 0 ? run(s, C.clientWaitSync, null, id, flags >>> 0, size(timeout)) : null) ?? 0x911d;
       }
-      waitSync(sync, flags) {
+      waitSync(sync, flags, timeout) {
+        if (arguments.length < 3) throw new TypeError('waitSync requires three arguments');
         const s = stateOf(this);
-        // All is done in order anyway.
-        if (idOf(s, sync, SYNC, true) > 0 && flags >>> 0 !== 0) fail(s, INVALID_VALUE);
+        // One ordered queue per context, so a valid server wait needs no command.
+        if (idOf(s, sync, SYNC, true) > 0 && (flags >>> 0 !== 0 || size(timeout) !== -1)) fail(s, INVALID_VALUE);
       }
       getSyncParameter(sync, name) {
         const s = stateOf(this);
@@ -1339,7 +1381,7 @@
       + 'ANY_SAMPLES_PASSED 8c2f ANY_SAMPLES_PASSED_CONSERVATIVE 8d6a SAMPLER_BINDING 8919 RGB10_A2UI 906f INT_2_10_10_10_REV 8d9f '
       + 'TRANSFORM_FEEDBACK 8e22 TRANSFORM_FEEDBACK_PAUSED 8e23 TRANSFORM_FEEDBACK_ACTIVE 8e24 TRANSFORM_FEEDBACK_BINDING 8e25 '
       + 'TEXTURE_IMMUTABLE_FORMAT 912f MAX_ELEMENT_INDEX 8d6b TEXTURE_IMMUTABLE_LEVELS 82df MAX_CLIENT_WAIT_TIMEOUT_WEBGL 9247 '
-      + 'RGBA8 8058';
+      + 'RGBA8 8058 TIMEOUT_IGNORED -1';
     const define = (words, classes) => {
       for (let i = 0; i < words.length; i += 2) {
         const value = parseInt(words[i + 1], 16);
@@ -1364,11 +1406,12 @@
         const on = (name, otherwise) => { const v = options?.[name]; return v === undefined ? otherwise : !!v; };
         const attributes = {
           alpha: on('alpha', true), antialias: on('antialias', true), depth: on('depth', true), desynchronized: false,
-          failIfMajorPerformanceCaveat: false, powerPreference: 'default', premultipliedAlpha: on('premultipliedAlpha', true),
+          failIfMajorPerformanceCaveat: on('failIfMajorPerformanceCaveat', false), powerPreference: 'default', premultipliedAlpha: on('premultipliedAlpha', true),
           preserveDrawingBuffer: on('preserveDrawingBuffer', false), stencil: on('stencil', false),
         };
         const s = {
-          id: 0, canvas, two, attributes, lost: false, restorable: false, life: 0, size: [0, 0], objects: [], extensions: null, unpack: newUnpack(), pack: [0, 0, 0],
+          id: 0, canvas, two, attributes, info: null, lost: false, pendingLoss: false, restorable: false, restoring: false,
+          life: 0, size: [0, 0], objects: [], extensions: null, unpack: newUnpack(), pack: [0, 0, 0],
         };
         const context = new (two ? WebGL2RenderingContext : WebGLRenderingContext)(only, s);
         const { width, height } = canvas;
@@ -1382,10 +1425,18 @@
           // Brings what was drawn to where the canvas is read.
           present: () => show(s),
           // The picture was taken: what comes next begins with nothing, as it does anyway if nothing is kept.
-          leave() { if (attributes.preserveDrawingBuffer) run(s, C.resize, null, s.size[0], s.size[1]); },
+          leave() {
+            if (attributes.preserveDrawingBuffer) {
+              run(s, C.resize, null, s.size[0], s.size[1]);
+              s.info = null;
+            }
+          },
           resized(w, h) {
             const got = run(s, C.resize, null, w, h);
-            if (got !== null) s.size = got;
+            if (got !== null) {
+              s.size = got;
+              s.info = null;
+            }
             if (!s.lost) {
               drawn.add(s);
               lent.glPending();

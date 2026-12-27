@@ -74,6 +74,22 @@ fn color(p: &Pixmap, x: u32, y: u32) -> (u8, u8, u8) {
 }
 
 #[test]
+fn webgl_attributes_extensions_and_waits() {
+    let script = "say(g.getContextAttributes().failIfMajorPerformanceCaveat);
+        say(g.getParameter(0x9245) === null, g.getError() === g.INVALID_ENUM);
+        const x = g.getExtension('WEBGL_debug_renderer_info');
+        say(g.getSupportedExtensions().includes('WEBGL_debug_renderer_info'), g.getParameter(x.UNMASKED_VENDOR_WEBGL), g.getParameter(x.UNMASKED_RENDERER_WEBGL));
+        const f = g.fenceSync(g.SYNC_GPU_COMMANDS_COMPLETE, 0);
+        g.waitSync(f, 0, g.TIMEOUT_IGNORED); say(g.getError());
+        g.waitSync(f, 0, 1); say(g.getError() === g.INVALID_VALUE);
+        say(g.clientWaitSync(f, 0, 1) === g.WAIT_FAILED, g.getError() === g.INVALID_OPERATION);
+        c.width = 1620; c.height = 1620; say(g.getContextAttributes().antialias, g.getParameter(g.SAMPLE_BUFFERS));
+        c.width = 40; c.height = 40; say(g.getContextAttributes().antialias, g.getError());";
+    let Some((text, _)) = shot_of("webgl2", "{failIfMajorPerformanceCaveat:true}", script) else { return };
+    assert_eq!(text, "true;true,true;true,Apple Inc.,Apple GPU (Metal);0;true;true,true;false,0;true,0;");
+}
+
+#[test]
 fn a_triangle_is_in_the_page() {
     let script = "const p = program(V, F); points(-1, -1, 1, -1, -1, 1); g.uniform4f(g.getUniformLocation(p, 'color'), 1, 0, 0, 1);
         g.drawArrays(g.TRIANGLES, 0, 3); say(at(5, 5)); say(at(35, 35)); say(g.getError());

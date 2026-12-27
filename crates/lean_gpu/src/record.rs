@@ -65,7 +65,8 @@ pub(crate) fn shape(call: Call, numbers: &[f64], extra: &Extra, length: usize) -
         finish | fail => Empty,
         getError => Error,
         resize => Size([arg(0), arg(1)].map(|v| v.clamp(1, MAX_SIDE))),
-        is | isEnabled => Bool,
+        is | isEnabled | isContextLost => Bool,
+        contextInfo => List(3),
         getActiveAttrib | getActiveUniform | getTransformFeedbackVarying => Info,
         getShaderInfoLog | getProgramInfoLog | getShaderSource | getActiveUniformBlockName => Text,
         checkFramebufferStatus

@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::os::fd::OwnedFd;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::time::Duration;
 
 use lean_ipc::gl::{Extra, Look, News, Order, Reply, Step, FULL, MAX_DATA, MAX_INLINE, MAX_NUMBERS, MAX_PIECE, MAX_STEPS};
@@ -130,6 +130,19 @@ impl Context {
         self.lost || self.gone
     }
 
+    /// Picks up loss notifications even for a canvas that has stopped drawing.
+    /// No synchronous question is outstanding between calls.
+    pub fn poll_loss(&mut self) -> bool {
+        while !self.gone {
+            match self.news.try_recv() {
+                Ok(told) => drop(self.hear(told)),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => self.end(),
+            }
+        }
+        self.is_lost()
+    }
+
     /// Whether that was the fault of its site, or trouble with its work.
     pub fn had_trouble(&self) -> bool {
         self.trouble
@@ -211,9 +224,7 @@ impl Context {
 
     fn order(&mut self, order: Order) {
         // What has come in the meantime.
-        while let Ok(told) = self.news.try_recv() {
-            self.hear(told);
-        }
+        self.poll_loss();
         let cost = cost(&order);
         while !self.gone && self.waiting > 0 && self.waiting + cost > WINDOW {
             self.next();
