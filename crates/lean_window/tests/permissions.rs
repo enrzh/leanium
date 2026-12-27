@@ -41,6 +41,13 @@ if (location.pathname === '/both') { w.onclick = () => { place(); watch(); }; sa
 let seen;
 const see = (what) => navigator.mediaDevices.getUserMedia(what).then((s) => { seen = s; const [t] = s.getVideoTracks(); t.onended = () => say('over'); say(`sees ${t.label}`); }, (e) => say(e.name));
 if (location.pathname === '/see') { w.onclick = () => see({ video: true }); see({ video: true, audio: true }); }
+if (location.pathname === '/call') navigator.mediaDevices.getUserMedia({ audio: true }).then(async (s) => {
+  const a = new RTCPeerConnection(), b = new RTCPeerConnection();
+  for (const [from, to] of [[a, b], [b, a]]) from.onicecandidate = (e) => to.addIceCandidate(e.candidate);
+  b.ontrack = ({ track, streams }) => { track.onunmute = () => say(`hears ${track.kind} ${streams[0].id === s.id}`); track.onended = () => say('silence'); };
+  const sender = a.addTrack(s.getTracks()[0], s);
+  await a.setLocalDescription(); await b.setRemoteDescription(a.localDescription); await b.setLocalDescription(); await a.setRemoteDescription(b.localDescription);
+}).catch((e) => say(e));
 if (location.pathname === '/awake') stay().catch((e) => say(e.name));
 if (location.pathname === '/early') read();
 if (location.pathname === '/write') write('early');
@@ -685,4 +692,17 @@ fn a_page_that_is_refused_does_not_ask_again_by_itself() {
     t.open(&format!("{at}/see"));
     t.titled("1 NotAllowedError");
     assert_eq!(t.b.permission_question(), None);
+}
+
+/// Needs `leanium-call` and `leanium-decode` beside the test.
+#[test]
+fn a_call_carries_sound() {
+    lean_sys::capture::make_up();
+    let at = serve();
+    let mut t = Bench::new(false, None);
+    t.open(&format!("{at}/call"));
+    t.asked(&format!("{at} wants to use your microphone"));
+    t.answer(true);
+    t.titled("1 hears audio true");
+    t.until("the sign", |t| t.b.sounds() == [Sound::Microphone]);
 }

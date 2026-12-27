@@ -186,7 +186,9 @@ anything (`lean_sys::fence`). What they send is checked and bounded by `lean_ipc
   leaves it UDP and nothing else (`lean_sys::confine_call`): no TCP, no file, no name server, no other process. The browser looks up
   the names of servers and checks every word of script on the way there (`lean_call::words`). What script sees of an address
   of this machine is a random name ending in `.local`. In the browser, script reaches it by `lean_js::calls` and `lean_shell/src/calls.rs`;
-  a page process cannot start it yet, so pages there have no connections. *Not built yet.*
+  a page process cannot start it yet, so pages there have no connections. Sound does not touch script: `lean_shell/src/call_media.rs` makes
+  packets of Opus of a track with the encoder of the system (`lean_sys::aac::OpusEncoder`, only our own sound), and what comes goes through
+  `jitter.rs` to the fenced decoder and on to tracks. *Not built yet.*
 - Camera and microphone (not a process): `lean_sys::capture` has the devices, one thread for each that is on, and turns on nothing
   for a page (its `Job`) that the window has not allowed (`lean_window/src/browser/capture.rs`: the question, the sign on the tab,
   the end). `lean_shell/src/tracks.rs` carries what they give to players (`live_play.rs`) and Web Audio; script sees numbers

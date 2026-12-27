@@ -29,6 +29,7 @@
 mod arrive;
 pub mod bars;
 pub mod blocker;
+mod call_media;
 mod calls;
 mod canvas;
 mod clips;
@@ -48,6 +49,7 @@ mod fonts;
 mod frames;
 mod images;
 mod incremental;
+mod jitter;
 mod json;
 mod link_sheets;
 mod live_play;

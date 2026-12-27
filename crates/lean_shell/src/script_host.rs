@@ -1498,7 +1498,8 @@ impl JsHost for ShellHost {
     }
 
     fn call_host(&mut self) -> Option<Arc<dyn lean_js::CallHost>> {
-        Some(self.services.borrow().calls.clone())
+        let services = self.services.borrow();
+        Some(Arc::new(crate::calls::Host { calls: services.calls.clone(), tracks: services.tracks.clone() }))
     }
 
     fn media_tap(&mut self, id: MediaId) -> Option<Arc<dyn lean_js::AudioTap>> {

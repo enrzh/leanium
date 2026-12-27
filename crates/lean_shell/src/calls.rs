@@ -7,8 +7,11 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use lean_call::client::{self, Call};
 use lean_call::words::{News, Order};
 use lean_ipc::call::Word;
-use lean_js::{CallEar, CallHost, CallLine, CallWord};
+use lean_js::{CallEar, CallHost, CallLine, CallWire, CallWord, TrackEar};
 use lean_net::ProxyConfig;
+
+use crate::call_media::{say_to, Media};
+use crate::tracks::Tracks;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -18,6 +21,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Slot {
     call: Mutex<Option<Call>>,
     ear: Arc<CallEar>,
+    media: Arc<Media>,
 }
 
 /// Those of a document. Nothing runs before the first one.
@@ -38,6 +42,7 @@ impl Calls {
         let slots = std::mem::take(&mut *lock(&self.slots));
         for slot in slots.iter().filter_map(Weak::upgrade) {
             let call = lock(&slot.call).take();
+            slot.media.end();
             if call.is_some() {
                 drop(call);
                 (slot.ear)(given(News::Lost.word()));
@@ -55,9 +60,29 @@ fn is_for_script(news: &News) -> bool {
     !matches!(news, News::Frame(_) | News::WantKey(..) | News::Rate(_) | News::Name(..))
 }
 
-struct Line(Arc<Slot>);
+struct Line(Arc<Slot>, Arc<Tracks>);
+
+impl Drop for Line {
+    fn drop(&mut self) {
+        self.0.media.end();
+    }
+}
+
+/// The connections of a document, with its tracks.
+pub(crate) struct Host {
+    pub calls: Arc<Calls>,
+    pub tracks: Arc<Tracks>,
+}
 
 impl CallLine for Line {
+    fn receive(&self, line: u32, sound: bool, track: u32, ear: TrackEar) -> bool {
+        self.0.media.receive(&self.1, line, sound, track, ear)
+    }
+
+    fn wire(&self, wire: CallWire) {
+        self.0.media.wire(&self.1, wire);
+    }
+
     fn send(&self, word: CallWord) -> bool {
         let CallWord { what, numbers, texts, bytes } = word;
         // The first word of a connection is said below.
@@ -79,25 +104,28 @@ pub fn calls_stay_home() {
     lean_call::names::stay_home();
 }
 
-impl CallHost for Calls {
+impl CallHost for Host {
     fn open(&self, relayed: bool, ear: CallEar) -> Option<Box<dyn CallLine>> {
         if has_proxy() {
             return None;
         }
         let ear = Arc::new(ear);
         let hears = ear.clone();
+        let media = Arc::<Media>::default();
+        let heard = media.clone();
         // Script sees the addresses of this machine only if the user lets it hear or see him: calls
         // in one network need them then, and it knows more of him anyway.
         let shown = lean_sys::capture::allowed(lean_sys::current_job()).any();
-        let call = self.net.open(relayed, shown, Arc::new(move |news| {
-            if is_for_script(&news) {
-                hears(given(news.word()));
-            }
+        let call = self.calls.net.open(relayed, shown, Arc::new(move |news| match news {
+            News::Frame(frame) => heard.frame(frame),
+            news if is_for_script(&news) => hears(given(news.word())),
+            _ => {}
         }))?;
-        let slot = Arc::new(Slot { call: Mutex::new(Some(call)), ear });
-        let mut slots = lock(&self.slots);
+        let slot = Arc::new(Slot { call: Mutex::new(Some(call)), ear, media });
+        slot.media.connect(say_to(Arc::downgrade(&slot), |slot: &Slot, order| lock(&slot.call).as_ref().is_some_and(|call| call.send(order))));
+        let mut slots = lock(&self.calls.slots);
         slots.retain(|slot| slot.strong_count() > 0);
         slots.push(Arc::downgrade(&slot));
-        Some(Box::new(Line(slot)))
+        Some(Box::new(Line(slot, self.tracks.clone())))
     }
 }
