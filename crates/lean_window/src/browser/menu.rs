@@ -9,10 +9,12 @@ use lean_shell::download::Save;
 use lean_shell::session::{Command, Menu, Navigation};
 
 use super::access::TabNumber;
+use super::extend::under;
 use super::house::{What, Wish};
 use super::{Above, Browser, Kind, Tab};
 use crate::clipboard;
 use crate::downloads::Act;
+use crate::ext::host::{Item, Under};
 use crate::input::{Key, Mods};
 use crate::page::PageId;
 use crate::ui;
@@ -60,6 +62,8 @@ enum Deed {
     File(u64, Act),
     /// Shows the folder for them.
     Folder,
+    /// Something of an extension.
+    Extension(Item, Under),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -191,6 +195,7 @@ impl Browser {
         let can = |d| history.is_some_and(|(at, h)| h.offset(at, d).is_some());
         let guesses = self.guesses_there(page, at, &what.selected);
         let link = what.link.clone().filter(|_| self.options.windows);
+        let under = under(&what);
         let mut entries = entries(what, (can(-1), can(1)), guesses);
         let paper = entries.iter().position(|e| e.deed == Deed::SavePaper).filter(|_| self.options.prints);
         if let Some(at) = paper {
@@ -201,6 +206,8 @@ impl Browser {
             let at = entries.len().min(2);
             drop(entries.splice(at..at, windows_for(to, self.is_private())));
         }
+        let extensions = self.extension_entries(&under).into_iter();
+        entries.extend(extensions.map(|item| Entry { label: brief(&item.label), usable: true, deed: Deed::Extension(item, under.clone()) }));
         self.show_menu(About::Page(page), at, entries);
     }
 
@@ -407,6 +414,7 @@ impl Browser {
             Deed::Mark(deed) => self.do_to_mark(deed, now),
             Deed::File(number, act) => self.downloads.act_on(number, act),
             Deed::Folder => self.downloads.open_folder(),
+            Deed::Extension(item, under) => self.choose_extension(&item, &under, now),
         }
         true
     }

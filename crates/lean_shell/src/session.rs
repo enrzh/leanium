@@ -2493,12 +2493,18 @@ impl<'a> PageSession<'a> {
                 self.updates.push(Update::Evaluated(result));
             }
             Command::Extension(text) => {
-                if self.options.world.is_none() {
+                // Something new for a page that had no extension so far.
+                let begins = text.starts_with("{\"worlds\":");
+                if self.options.world.is_none() && !begins {
                     return;
                 }
+                if begins {
+                    Rc::make_mut(&mut self.options).world.get_or_insert_with(Arc::default);
+                }
+                let what = if begins { "begin" } else { "hear" };
                 if let Engine::Live(l) = &mut self.engine {
                     if l.is_primed() {
-                        let args = ["hear".to_owned(), text].map(lean_js::JsValue::String);
+                        let args = [what.to_owned(), text].map(lean_js::JsValue::String);
                         l.run(|js| js.bootstrap("world", &args).map(drop));
                     }
                 }

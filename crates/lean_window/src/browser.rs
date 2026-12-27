@@ -68,6 +68,7 @@ mod dialogs;
 mod files;
 mod handles;
 mod drag;
+mod extend;
 mod leave;
 mod list;
 mod lens;
@@ -1388,6 +1389,7 @@ impl Browser {
             self.trouble.wake_at(),
             self.sounds.wake_at(),
             self.updates_at(),
+            self.extensions_at(),
             self.passwords_at(),
             self.reading_at(),
             self.spelling.wake_at(),
@@ -1944,6 +1946,7 @@ impl Browser {
         self.let_sleep();
         // What its pages have not written to the end goes with them.
         self.handles = handles::State::default();
+        self.end_extensions(self.house.count() <= 1);
         if !self.leave_house() {
             // The others go on, and nobody waits for this one.
             return;
@@ -2301,6 +2304,7 @@ impl Browser {
         self.keep_session(now);
         self.keep_visits(now);
         self.tend_blocker();
+        self.tend_extensions(now);
         self.tend_marks(now);
         self.tend_updates();
     }
@@ -2671,7 +2675,13 @@ impl Browser {
 
     /// A page has something for the browser to do.
     fn on_update(&mut self, index: usize, from_loading: bool, command: u64, mut update: Update, now: Instant) {
+        if let Update::Extension(text) = &update {
+            return self.hear_extension(index, from_loading, text, now);
+        }
         if let Update::Navigate { to, .. } = &mut update {
+            if self.is_kept_from_extension(index, from_loading, &to.url) {
+                return;
+            }
             if self.from_trouble(index, from_loading, to, now) || self.from_marks(index, from_loading, to, now) || self.from_settings(index, from_loading, to, now) {
                 return;
             }

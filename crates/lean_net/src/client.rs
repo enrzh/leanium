@@ -259,7 +259,20 @@ pub struct ClientConfig {
     /// Tests only: resolves names instead of the system. Not cached. Production code leaves
     /// this empty.
     pub test_resolver: Option<TestResolver>,
+    /// Hosts that are here and not in the network, see [`OwnHosts`].
+    pub own_hosts: Option<OwnHosts>,
 }
+
+/// The type and the bytes of what is at an address of an own host; `None` if there is nothing.
+pub type OwnAnswer = Option<(String, Vec<u8>)>;
+
+/// Answers requests for hosts that are here, for the pages of extensions. `None` for all other
+/// addresses. Only pages of the same host can use what is there, or have it in a frame.
+#[derive(Clone)]
+pub struct OwnHosts(pub Arc<dyn Fn(&str) -> Option<OwnAnswer> + Send + Sync>);
+
+/// The policy for the pages of own hosts: scripts of their own only.
+const OWN_POLICY: &str = "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'; base-uri 'self'; frame-ancestors 'self'";
 
 impl Default for ClientConfig {
     fn default() -> Self {
@@ -293,6 +306,7 @@ impl Default for ClientConfig {
             test_root_certs: Vec::new(),
             test_address_spaces: Vec::new(),
             test_resolver: None,
+            own_hosts: None,
         }
     }
 }
@@ -1222,9 +1236,14 @@ impl Client {
             .map_err(|e| NetError::InvalidUrl(format!("{}: {e}", req.url)))?;
         let limit = req.max_response_bytes.unwrap_or(self.config.default_max_response_bytes);
         let mut timer = Timer::new();
-        if matches!(url.scheme(), "http" | "https") {
-            return self.fetch_http(req, url, limit, sink, &mut timer);
-        }
+        let own = if matches!(url.scheme(), "http" | "https") {
+            match self.config.own_hosts.as_ref().and_then(|o| (o.0)(url.as_str())) {
+                Some(answer) => Some(answer),
+                None => return self.fetch_http(req, url, limit, sink, &mut timer),
+            }
+        } else {
+            None
+        };
         let local = |(response, size): (Response, usize)| Fetched {
             decoded_bytes: size as u64,
             response,
@@ -1234,6 +1253,31 @@ impl Client {
             address_space: None,
             timing: timer.finish((0, size as u64, size as u64)),
         };
+        if let Some(answer) = own {
+            let status = if answer.is_some() { 200 } else { 404 };
+            let (kind, body) = answer.unwrap_or_else(|| ("text/plain".into(), Vec::new()));
+            if body.len() > limit {
+                return Err(NetError::TooLarge { limit });
+            }
+            let (mime, charset) = kind.split_once("; charset=").map_or((kind.as_str(), None), |(m, c)| (m, Some(c.to_owned())));
+            let header = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+            let r = Response {
+                status,
+                headers: vec![
+                    header("content-type", &kind),
+                    header("content-security-policy", OWN_POLICY),
+                    header("cross-origin-resource-policy", "same-origin"),
+                    header("x-content-type-options", "nosniff"),
+                    header("cache-control", "no-store"),
+                ],
+                body: Vec::new(),
+                final_url: url.to_string(),
+                mime: mime.to_owned(),
+                charset,
+            };
+            sink.whole(&r, None, &body)?;
+            return Ok(local((r, body.len())));
+        }
         match url.scheme() {
             "data" => {
                 let mut r = self.fetch_data(&url, limit)?;

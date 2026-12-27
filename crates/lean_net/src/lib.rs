@@ -314,7 +314,7 @@ mod ws_budget;
 pub use agent::user_agent;
 pub use body::{SharedBody, SharedFetched};
 pub use address::{AddressPolicy, AddressSpace};
-pub use client::{IdleTimeout, Priority, CacheMode, CacheOutcome, Client, ClientConfig, CookieJar, Fetched, NetProtocol, RedirectMode, Request, RequestCookies, Response, MAX_REDIRECTS};
+pub use client::{IdleTimeout, Priority, CacheMode, CacheOutcome, Client, ClientConfig, CookieJar, Fetched, NetProtocol, OwnAnswer, OwnHosts, RedirectMode, Request, RequestCookies, Response, MAX_REDIRECTS};
 pub use conn::{NetStats, TestResolver};
 pub use ctl::{CancelHandle, EarlyHints};
 pub use cookies::{is_public_suffix, registrable_domain, CookieContext, CookieInfo, CookiePartition, CookieWatch, MemoryCookieJar, SameSite};

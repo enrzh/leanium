@@ -1105,6 +1105,7 @@ impl Remote<'_> {
             }
             Command::Leave => self.process.leaving = true,
             Command::Eval(_) => self.evals += 1,
+            Command::Extension(_) => self.extended = true,
             Command::Contains(_) => self.searches += 1,
             Command::Find(words) => {
                 self.finding = !words.is_empty();

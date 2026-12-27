@@ -21,6 +21,9 @@ pub(super) enum Wanted {
     Bookmarks,
     /// A list for the blocker.
     Filters,
+    /// A `.zip` or `.crx` file with an extension, or the folder of one.
+    Extension,
+    ExtensionFolder,
     Export,
     /// To be shown in a tab.
     Page,
@@ -34,6 +37,7 @@ enum Chosen {
     Logins(Found),
     Bookmarks(String),
     Filters(PathBuf, String),
+    Extension(PathBuf),
     Export(PathBuf),
     Page(PathBuf),
 }
@@ -46,6 +50,7 @@ fn read(path: &Path, wanted: Wanted) -> Chosen {
         Wanted::Logins => transfer::read(path).map(Chosen::Logins),
         Wanted::Bookmarks => path.to_str().ok_or_else(|| "This name cannot be read".into()).and_then(import::read).map(Chosen::Bookmarks),
         Wanted::Filters => path.to_str().ok_or_else(|| "This name cannot be read".into()).and_then(import::read).map(|text| Chosen::Filters(path.to_owned(), text)),
+        Wanted::Extension | Wanted::ExtensionFolder => Ok(Chosen::Extension(path.to_owned())),
         Wanted::Export => Ok(Chosen::Export(path.to_owned())),
         Wanted::Page => Ok(Chosen::Page(path.to_owned())),
     };
@@ -59,7 +64,12 @@ impl Browser {
             return;
         }
         let (chooser, saver) = (self.options.chooser.clone(), self.options.saver.clone());
-        let there = if wanted == Wanted::Export { saver.is_some() } else { chooser.is_some() };
+        let folders = self.options.folders.clone();
+        let there = match wanted {
+            Wanted::Export => saver.is_some(),
+            Wanted::ExtensionFolder => folders.is_some(),
+            _ => chooser.is_some(),
+        };
         if !there {
             return self.tell("There is no dialog for files here".into());
         }
@@ -70,6 +80,7 @@ impl Browser {
         let _ = std::thread::Builder::new().name("chooser".into()).spawn(move || {
             let path = match wanted {
                 Wanted::Export => saver.and_then(|s| (s.0)(EXPORTED)),
+                Wanted::ExtensionFolder => folders.and_then(|f| (f.0)("The folder of the extension, with its manifest.json")),
                 _ => chooser.and_then(|c| (c.0)(false).into_iter().next()),
             };
             let chosen = path.map_or(Chosen::None, |p| read(&p, wanted));
@@ -89,6 +100,7 @@ impl Browser {
             Chosen::Logins(found) => self.preview(found),
             Chosen::Bookmarks(text) => self.import_text(&text),
             Chosen::Filters(path, text) => self.add_filters(&path, text, Instant::now()),
+            Chosen::Extension(path) => self.add_extension(&path, Instant::now()),
             Chosen::Export(path) => self.export_logins(&path),
             Chosen::Page(path) => match path.to_str().and_then(|p| interpret(p, &self.search_url())) {
                 Some(url) => self.open_tab(&url, false, Instant::now()),

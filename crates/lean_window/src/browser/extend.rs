@@ -1,0 +1,323 @@
+//! What a window does for extensions: it tells `ext::host` of its tabs and passes on what their
+//! pages say, and carries out what comes of that. The host is one for all windows of a house; the
+//! pages in the background belong to it as well, and each window looks after them.
+
+use std::cell::RefCell;
+use std::path::Path;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use lean_shell::session::{Command, Menu, Navigation, Update};
+use lean_shell::TabStorage;
+
+use super::files::Wanted;
+use super::{Browser, Kind};
+use crate::ext::host::{Host, Item, Order, Tab as Seen, Under};
+use crate::ext::installed::{owner, BACKGROUND, ZONE};
+use crate::ext::store::Extensions;
+use crate::page::{Inbox, PageEvent, PageHandle};
+
+/// What a house has of extensions.
+pub(super) struct State {
+    host: RefCell<Host>,
+    /// The version of the list that the host knows.
+    version: std::cell::Cell<u64>,
+    /// The pages in the background, and where their events come.
+    pages: RefCell<Vec<PageHandle>>,
+    inbox: Inbox,
+}
+
+impl State {
+    pub(super) fn new(private: bool) -> State {
+        State { host: RefCell::new(Host::new(private)), version: Default::default(), pages: RefCell::default(), inbox: Inbox::default() }
+    }
+
+    /// The last window goes.
+    fn end(&self) {
+        for page in std::mem::take(&mut *self.pages.borrow_mut()) {
+            self.host.borrow_mut().gone(page.id);
+        }
+    }
+}
+
+fn millis() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |t| t.as_secs_f64() * 1000.0)
+}
+
+/// What the menu was opened on, for the extensions.
+pub(super) fn under(what: &Menu) -> Under {
+    Under {
+        link: what.link.as_ref().map(|l| l.url.clone()),
+        image: what.image.as_ref().map(|i| i.url.clone()),
+        selected: what.selected.clone(),
+        field: what.field.is_some(),
+    }
+}
+
+impl Browser {
+    fn uses_extensions(&self) -> bool {
+        let e = &self.shared.extensions;
+        e.is_used() || self.house.extend.version.get() != 0 && !self.house.extend.host.borrow().is_idle()
+    }
+
+    fn tell_tabs(&self, now: Instant) {
+        let tabs = self.tabs.iter().enumerate().map(|(i, t)| Seen {
+            id: t.number.number(),
+            window: self.window,
+            pages: t.pages(),
+            url: t.shown.as_ref().map_or_else(|| t.url(), |s| s.info.url.as_str()).to_owned(),
+            title: t.title(),
+            active: i == self.active,
+            loading: t.loading.is_some(),
+            pinned: t.pinned,
+        });
+        self.house.extend.host.borrow_mut().set_tabs(self.window, self.in_front, tabs.collect(), now);
+    }
+
+    /// Does what is due for extensions. Costs a look at a number if there is none.
+    pub(super) fn tend_extensions(&mut self, now: Instant) {
+        if !self.uses_extensions() {
+            return;
+        }
+        let (house, all) = (self.house.clone(), self.shared.extensions.clone());
+        let x = &house.extend;
+        let profile = self.home_profile().clone();
+        if x.version.replace(all.version()) != all.version() {
+            x.host.borrow_mut().set_extensions(all.in_use(self.is_private()), now, |id| Extensions::stored(&profile, id));
+        }
+        self.tell_tabs(now);
+        self.hear_backgrounds(now);
+        x.host.borrow_mut().tick(now);
+        let kept = x.host.borrow_mut().unwritten(now, false);
+        self.keep_stored(kept);
+        // What they do may lead to more, but not without end.
+        for _ in 0..4 {
+            let orders = {
+                let mut host = x.host.borrow_mut();
+                host.orders_for(self.window, |w| house.has(w))
+            };
+            if orders.is_empty() {
+                break;
+            }
+            for order in orders {
+                self.carry_out(order, now);
+            }
+            self.tell_tabs(now);
+        }
+        if x.host.borrow().has_orders() {
+            // They are for another window.
+            (self.waker)();
+        }
+    }
+
+    /// A private window keeps nothing: what it changes is gone with the last one.
+    fn keep_stored(&self, all: Vec<(String, String)>) {
+        if self.is_private() {
+            return;
+        }
+        let mut lost = false;
+        for (id, text) in all {
+            lost |= self.home_profile().path().is_some() && self.home_profile().write_own(&id, text.as_bytes()).is_err();
+        }
+        if lost {
+            eprintln!("leanium: what an extension has stored could not be written");
+        }
+    }
+
+    /// The window is closed: nothing that an extension has stored is lost.
+    pub(super) fn end_extensions(&mut self, last: bool) {
+        let x = &self.house.extend;
+        let kept = x.host.borrow_mut().unwritten(Instant::now(), true);
+        self.keep_stored(kept);
+        x.host.borrow_mut().set_tabs(self.window, false, Vec::new(), Instant::now());
+        if last {
+            x.end();
+        }
+    }
+
+    pub(super) fn extensions_at(&self) -> Option<Instant> {
+        self.uses_extensions().then(|| self.house.extend.host.borrow().wake_at())?
+    }
+
+    fn hear_backgrounds(&mut self, now: Instant) {
+        let x = &self.house.extend;
+        let events = std::mem::take(&mut *x.inbox.lock().unwrap_or_else(|e| e.into_inner()));
+        for (page, event) in events {
+            if !x.pages.borrow().iter().any(|p| p.id == page) {
+                continue;
+            }
+            match event {
+                PageEvent::Update(_, Update::Extension(text)) => {
+                    let Some(url) = self.shared.extensions.address_of(page) else { continue };
+                    x.host.borrow_mut().hear(page, &url, &text, now, millis());
+                }
+                // Nobody sees it, so nobody can answer.
+                PageEvent::Dialog(q) => {
+                    if let Some(p) = x.pages.borrow().iter().find(|p| p.id == page) {
+                        p.answer(q.number, Default::default());
+                    }
+                }
+                PageEvent::Lost | PageEvent::NoPage(_) | PageEvent::Trouble(_) => {
+                    x.pages.borrow_mut().retain(|p| p.id != page);
+                    x.host.borrow_mut().gone(page);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A page of a tab has something of an extension.
+    pub(super) fn hear_extension(&mut self, index: usize, from_loading: bool, text: &str, now: Instant) {
+        let Some(t) = self.tabs.get(index) else { return };
+        let page = match (&t.loading, &t.shown) {
+            (Some(l), _) if from_loading => l.page.id,
+            (_, Some(s)) => s.page.id,
+            _ => return,
+        };
+        // Where the browser has loaded it from, whatever it calls itself since.
+        let noted = self.shared.extensions.address_of(page);
+        let Some(url) = noted.or_else(|| t.shown.as_ref().filter(|_| !from_loading).map(|s| s.info.url.clone())) else { return };
+        self.tell_tabs(now);
+        self.house.extend.host.borrow_mut().hear(page, &url, text, now, millis());
+    }
+
+    fn place(&self, tab: u64) -> Option<usize> {
+        self.tabs.iter().position(|t| t.number.number() == tab)
+    }
+
+    fn carry_out(&mut self, order: Order, now: Instant) {
+        match order {
+            Order::Send(page, text) => {
+                let command = Command::Extension(text);
+                let shown = self.tabs.iter().filter_map(|t| t.shown.as_ref().map(|s| &s.page));
+                let loading = self.tabs.iter().filter_map(|t| t.loading.as_ref().map(|l| &l.page));
+                if let Some(p) = shown.chain(loading).find(|p| p.id == page) {
+                    p.send(command);
+                } else if let Some(p) = self.house.extend.pages.borrow().iter().find(|p| p.id == page) {
+                    p.send(command);
+                }
+            }
+            Order::Start(id, url) => {
+                let viewport = self.viewport_for(&url);
+                let x = &self.house.extend;
+                // It counts as visible, or its timers would be slow.
+                let page = PageHandle::load(&self.shared, Navigation::to(url), TabStorage::default(), viewport, true, Vec::new(), &x.inbox, &self.waker);
+                x.host.borrow_mut().begun(&id, page.id, now);
+                x.pages.borrow_mut().push(page);
+            }
+            Order::End(page) => {
+                self.house.extend.pages.borrow_mut().retain(|p| p.id != page);
+                self.house.extend.host.borrow_mut().gone(page);
+            }
+            Order::Open { url, front, ask } => {
+                self.open_tab(&url, !front, now);
+                let at = if front { self.active } else { self.tabs.len().saturating_sub(1) };
+                let tab = self.tabs.get(at).map(|t| t.number.number());
+                self.tell_tabs(now);
+                self.house.extend.host.borrow_mut().opened(ask, tab);
+            }
+            Order::Go(tab, url) => {
+                if let Some(at) = self.place(tab) {
+                    self.load(at, Navigation::to(url), Kind::New, now);
+                }
+            }
+            Order::Front(tab) => {
+                if let Some(at) = self.place(tab) {
+                    self.select_tab(at, now);
+                }
+            }
+            Order::Close(tab) => {
+                if let Some(at) = self.place(tab) {
+                    if self.tabs.len() == 1 {
+                        // The window stays.
+                        self.open_tab("about:newtab", false, now);
+                    }
+                    let at = self.place(tab).unwrap_or(at);
+                    self.close_tab(at, now);
+                }
+            }
+            Order::Reload(tab) => {
+                if let Some(at) = self.place(tab) {
+                    self.reload_tab(at, false, now);
+                }
+            }
+        }
+    }
+
+    /// Only the user and the extension itself lead to its pages: others could have the user
+    /// click there on what he does not see. Nobody leads to the one in the background.
+    pub(super) fn is_kept_from_extension(&self, index: usize, from_loading: bool, to: &str) -> bool {
+        let Some(host) = to.strip_prefix("https://").or_else(|| to.strip_prefix("http://")) else { return false };
+        if !host.split(['/', '?', '#', ':']).next().is_some_and(|h| h.ends_with(ZONE)) {
+            return false;
+        }
+        let from = self.tabs.get(index).and_then(|t| match (&t.loading, &t.shown) {
+            (Some(l), _) if from_loading => Some(l.page.id),
+            (_, Some(s)) => Some(s.page.id),
+            _ => None,
+        });
+        let from = from.and_then(|p| self.shared.extensions.address_of(p));
+        let is_background = to.split(['?', '#']).next().is_some_and(|t| t.ends_with(&format!("/{BACKGROUND}")));
+        is_background || owner(to).is_none() || from.as_deref().and_then(owner) != owner(to)
+    }
+
+    // ----- the menu -----
+
+    pub(super) fn extension_entries(&self, under: &Under) -> Vec<Item> {
+        let Some(url) = self.shown().map(|s| s.info.url.clone()).filter(|_| self.shared.extensions.is_used()) else { return Vec::new() };
+        self.house.extend.host.borrow().menu(&url, under)
+    }
+
+    pub(super) fn choose_extension(&mut self, item: &Item, under: &Under, now: Instant) {
+        let Some(tab) = self.tab().map(|t| t.number.number()) else { return };
+        self.tell_tabs(now);
+        self.house.extend.host.borrow_mut().choose(item, tab, under, now);
+        self.tend_extensions(now);
+    }
+
+    // ----- the settings -----
+
+    /// Takes a form of `about:settings`. False if it is about something else.
+    pub(super) fn change_extensions(&mut self, pairs: &[(String, String)], now: Instant) -> bool {
+        let of = |name: &str| pairs.iter().find(|p| p.0 == name).map(|p| p.1.as_str()).unwrap_or_default();
+        let (what, id) = (of("extension"), of("extension-id"));
+        match what {
+            "" => return false,
+            "folder" => self.choose_file(Wanted::ExtensionFolder),
+            "file" => self.choose_file(Wanted::Extension),
+            "popup" | "options" => {
+                let all = self.shared.extensions.in_use(self.is_private());
+                let page = all.iter().find(|e| e.id == id).and_then(|e| {
+                    let page = if what == "popup" { &e.manifest.popup } else { &e.manifest.options };
+                    page.as_ref().map(|p| e.address(p))
+                });
+                match page {
+                    Some(url) => self.open_tab(&url, false, now),
+                    None => self.tell("It has no such page here".into()),
+                }
+            }
+            _ => {
+                let profile = self.home_profile().clone();
+                if what == "remove" || what == "off" {
+                    let kept = self.house.extend.host.borrow_mut().unwritten(now, true);
+                    self.keep_stored(kept);
+                }
+                let says = self.shared.extensions.change(&profile, what, id, of("extension-sites"));
+                self.tell(says.unwrap_or_else(|| "There is no such extension".into()));
+                self.tend_extensions(now);
+                // The other windows hear of it, too.
+                (self.waker)();
+            }
+        }
+        true
+    }
+
+    /// The user has chosen a folder or a file.
+    pub(super) fn add_extension(&mut self, path: &Path, now: Instant) {
+        let profile = self.home_profile().clone();
+        let says = self.shared.extensions.add(&profile, path).unwrap_or_else(|why| why);
+        self.tell(says);
+        if self.shown().is_some_and(|s| s.info.url == "about:settings") {
+            self.load(self.active, Navigation::to("about:settings"), Kind::Replace, now);
+        }
+    }
+}

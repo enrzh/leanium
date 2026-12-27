@@ -290,6 +290,10 @@ fn lead_on(response: &Response, next: Result<Url, String>, policy: ReferrerPolic
     if !matches!(next.scheme(), "http" | "https") {
         return Err(NetError::UnsupportedScheme(next.scheme().to_owned()).to_string());
     }
+    if next.host_str().is_some_and(|h| h.ends_with(".extension.invalid")) {
+        // Pages of extensions are not for sites to open.
+        return Err("the site leads to a page of an extension".into());
+    }
     Ok((next, response.header("referrer-policy").and_then(ReferrerPolicy::parse).unwrap_or(policy)))
 }
 

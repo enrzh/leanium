@@ -288,6 +288,8 @@
 
   if (what === 'own') {
     const config = JSON.parse(text);
+    // From then on it can hear of what has woken it.
+    window.addEventListener('load', () => { say(JSON.stringify({ do: 'ready', x: config.id })); });
     // `makeApi` finds it by its name.
     const { chrome, hear } = makeApi(say, log, config);
     internals.worlds = { __proto__: null, hear: (m) => { if (m.x === config.id) hear(m); } };

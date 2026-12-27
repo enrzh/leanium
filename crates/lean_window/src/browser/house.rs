@@ -19,14 +19,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use lean_net::{ClearWhat, Client, ClientConfig, Profile, ProfileMode};
+use lean_net::{ClearWhat, Client, ClientConfig, OwnHosts, Profile, ProfileMode};
 use lean_shell::blocker::Blocker;
 use lean_shell::session::{Navigation, SessionOptions};
 
+use super::extend::State;
 use super::list::{List, RUNS};
 use super::tabs::Closed;
 use super::{Browser, Options, Tab};
 use crate::downloads::Downloads;
+use crate::ext::store::Extensions;
 use crate::filters::Filters;
 use crate::keep::Keeper;
 use crate::page::{PageProgram, Shared, Waker};
@@ -220,6 +222,8 @@ pub struct House {
     stays: Cell<bool>,
     /// All windows are being closed, to be there again.
     quits: Cell<bool>,
+    /// What extensions do.
+    pub(super) extend: State,
 }
 
 impl House {
@@ -243,7 +247,14 @@ impl House {
     fn build(mut options: Options, waker: Waker, home: Option<Rc<House>>) -> Rc<House> {
         let profile = options.profile.clone().unwrap_or_else(Profile::ephemeral);
         let cookies = profile.cookie_jar();
-        let store = Store::load(&profile);
+        let mut store = Store::load(&profile);
+        let extensions = match &home {
+            // Those that the user allows in private windows.
+            Some(home) => home.shared.extensions.clone(),
+            None => Arc::new(Extensions::load(&profile, &options.languages)),
+        };
+        store.extensions = extensions.clone();
+        let extend = State::new(home.is_some());
         if let Some(on) = store.settings.page_processes.filter(|_| !options.page_processes_given) {
             options.page_processes = on;
         }
@@ -251,7 +262,9 @@ impl House {
         if options.webgl {
             lean_shell::allow_webgl();
         }
+        let (own, private) = (extensions.clone(), home.is_some());
         let client = Client::new(ClientConfig {
+            own_hosts: Some(OwnHosts(Arc::new(move |url| own.answer(url, private)))),
             cache_budget_bytes: options.http_cache_bytes,
             cookie_jar: Some(cookies.clone()),
             // Each idle connection holds 256 KB of buffers.
@@ -269,6 +282,7 @@ impl House {
         let page_program = PageProgram { path: options.page_program.clone(), languages: client.languages().to_vec(), webgl: options.webgl };
         let shared = Shared {
             client: Arc::new(client),
+            extensions,
             threads: Threads::default(),
             session,
             reduces_motion: AtomicBool::new(false),
@@ -302,6 +316,7 @@ impl House {
             private: RefCell::default(),
             stays: Cell::new(false),
             quits: Cell::new(false),
+            extend,
         })
     }
 

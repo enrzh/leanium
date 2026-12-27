@@ -78,6 +78,11 @@ impl Default for TabNumber {
 }
 
 impl TabNumber {
+    /// The number itself, for extensions.
+    pub(super) fn number(&self) -> u64 {
+        self.0
+    }
+
     /// The number of its button; those of its cross and its sign of sound are the next ones.
     /// Below [`PAGE`].
     fn part(&self) -> u64 {

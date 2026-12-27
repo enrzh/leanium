@@ -1,0 +1,249 @@
+//! What an extension says about itself in `manifest.json`: version 3 of the format only.
+
+use super::json::Json;
+use super::pattern::Pattern;
+
+/// Bytes of the file.
+pub const MAX_MANIFEST: usize = 1 << 20;
+/// Patterns, scripts and the like in one list.
+const MAX_LIST: usize = 500;
+
+/// When a content script runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum When {
+    /// Before any script of the page.
+    Start,
+    /// Once the document is read.
+    End,
+    /// The same, or a little later.
+    Idle,
+}
+
+impl When {
+    /// Reads `run_at`.
+    pub fn parse(text: Option<&str>) -> When {
+        match text {
+            Some("document_start") => When::Start,
+            Some("document_end") => When::End,
+            _ => When::Idle,
+        }
+    }
+
+    /// How the format has it.
+    pub fn name(self) -> &'static str {
+        match self {
+            When::Start => "document_start",
+            When::End => "document_end",
+            When::Idle => "document_idle",
+        }
+    }
+}
+
+/// Scripts and style sheets for pages.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContentScript {
+    /// The pages.
+    pub matches: Vec<Pattern>,
+    /// But not these.
+    pub excludes: Vec<Pattern>,
+    /// Files, in this order.
+    pub js: Vec<String>,
+    /// Style sheets.
+    pub css: Vec<String>,
+    /// When the scripts run.
+    pub when: When,
+}
+
+impl ContentScript {
+    /// Whether it is for this page.
+    pub fn is_for(&self, url: &str) -> bool {
+        self.matches.iter().any(|p| p.matches(url)) && !self.excludes.iter().any(|p| p.matches(url))
+    }
+}
+
+/// The manifest, as far as it is of use.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Manifest {
+    /// Its name, perhaps `__MSG_name__`.
+    pub name: String,
+    /// Its version.
+    pub version: String,
+    /// What it says that it does.
+    pub description: String,
+    /// The interfaces it wants and that there are here.
+    pub permissions: Vec<String>,
+    /// What it wants or has in vain, for the user.
+    pub missing: Vec<String>,
+    /// The sites it wants.
+    pub hosts: Vec<Pattern>,
+    /// Scripts for pages.
+    pub scripts: Vec<ContentScript>,
+    /// The script in the background, and whether it is a module.
+    pub background: Option<(String, bool)>,
+    /// The page of the button.
+    pub popup: Option<String>,
+    /// The page with its settings.
+    pub options: Option<String>,
+    /// The folder of the language that has all texts.
+    pub locale: Option<String>,
+    /// All of it, for `runtime.getManifest`.
+    pub whole: Json,
+}
+
+/// The name of a file in the package, if it can be one: no way leads out.
+pub fn file_name(text: &str) -> Option<String> {
+    let text = text.split(['?', '#']).next()?;
+    let text = text.strip_prefix("./").or_else(|| text.strip_prefix('/')).unwrap_or(text);
+    let plain = |p: &str| !p.is_empty() && !p.starts_with('.') && p.bytes().all(|b| (b' '..=b'~').contains(&b) && !matches!(b, b'\\' | b':' | b'%'));
+    (text.len() <= 240 && text.split('/').all(plain)).then(|| text.to_owned())
+}
+
+fn patterns(of: &Json, name: &str) -> Vec<Pattern> {
+    of.texts(name).iter().take(MAX_LIST).filter_map(|p| Pattern::parse(p)).collect()
+}
+
+fn files(of: &Json, name: &str) -> Result<Vec<String>, String> {
+    let all = of.texts(name);
+    if all.len() > MAX_LIST {
+        return Err(format!("there are too many files in {name}"));
+    }
+    all.iter().map(|f| file_name(f).ok_or_else(|| format!("{f} is no name of a file in it"))).collect()
+}
+
+fn short(text: Option<&Json>, most: usize) -> String {
+    text.and_then(Json::text).unwrap_or_default().chars().filter(|c| !c.is_control()).take(most).collect()
+}
+
+impl Manifest {
+    /// Reads the file. `works` are the permissions that there is something for.
+    ///
+    /// # Errors
+    ///
+    /// Says to the user why the extension cannot be used.
+    pub fn parse(text: &str, works: &[&str]) -> Result<Manifest, String> {
+        let whole = Some(text).filter(|t| t.len() <= MAX_MANIFEST).and_then(Json::parse_with_comments);
+        let whole = whole.filter(|w| matches!(w, Json::Object(_))).ok_or("manifest.json cannot be read")?;
+        if whole.get("manifest_version").and_then(Json::number) != Some(3.0) {
+            return Err("only extensions with manifest version 3 can be used".into());
+        }
+        let name = short(whole.get("name"), 100);
+        let version = short(whole.get("version"), 40);
+        if name.trim().is_empty() || version.is_empty() {
+            return Err("manifest.json has no name or version".into());
+        }
+        let wanted = whole.texts("permissions").into_iter().take(MAX_LIST).filter(|p| Pattern::parse(p).is_none());
+        let wanted = wanted.map(|p| p.chars().filter(|c| c.is_ascii_graphic()).take(60).collect::<String>());
+        let (permissions, mut missing): (Vec<String>, Vec<String>) = wanted.partition(|p| works.contains(&p.as_str()));
+        let mut scripts = Vec::new();
+        for script in whole.get("content_scripts").map(Json::items).unwrap_or_default().iter().take(MAX_LIST) {
+            // Nothing of an extension runs as if it was the page.
+            if script.get("world").and_then(Json::text) == Some("MAIN") {
+                missing.push("scripts in the world of the page".into());
+                continue;
+            }
+            if script.get("all_frames").is_some_and(Json::is_true) {
+                missing.push("scripts in frames".into());
+            }
+            scripts.push(ContentScript {
+                matches: patterns(script, "matches"),
+                excludes: patterns(script, "exclude_matches"),
+                js: files(script, "js")?,
+                css: files(script, "css")?,
+                when: When::parse(script.get("run_at").and_then(Json::text)),
+            });
+        }
+        missing.sort();
+        missing.dedup();
+        let one = |of: Option<&Json>| match of.and_then(Json::text).filter(|t| !t.is_empty()) {
+            Some(f) => file_name(f).map(Some).ok_or_else(|| format!("{f} is no name of a file in it")),
+            None => Ok(None),
+        };
+        let background = whole.get("background");
+        let is_module = background.and_then(|b| b.get("type")).and_then(Json::text) == Some("module");
+        let options = whole.get("options_ui").and_then(|o| o.get("page")).or_else(|| whole.get("options_page"));
+        Ok(Manifest {
+            name,
+            version,
+            description: short(whole.get("description"), 300),
+            permissions,
+            missing,
+            hosts: patterns(&whole, "host_permissions"),
+            scripts,
+            background: one(background.and_then(|b| b.get("service_worker")))?.map(|f| (f, is_module)),
+            popup: one(whole.get("action").and_then(|a| a.get("default_popup")))?,
+            options: one(options)?,
+            locale: whole.get("default_locale").and_then(Json::text).filter(|l| is_locale(l)).map(str::to_owned),
+            whole,
+        })
+    }
+
+    /// All sites that it is about, for the question to the user. `None` means every site.
+    pub fn sites(&self) -> Option<Vec<String>> {
+        let all = self.hosts.iter().chain(self.scripts.iter().flat_map(|s| &s.matches));
+        let mut sites = all.map(|p| p.site().map(str::to_owned)).collect::<Option<Vec<_>>>()?;
+        sites.sort();
+        sites.dedup();
+        Some(sites)
+    }
+}
+
+/// Whether it can be the name of a folder in `_locales`.
+pub fn is_locale(text: &str) -> bool {
+    !text.is_empty() && text.len() <= 20 && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Puts the texts of a language in the place of `__MSG_name__`.
+pub fn translate(text: &str, messages: &Json) -> String {
+    let Some(key) = text.strip_prefix("__MSG_").and_then(|t| t.strip_suffix("__")) else { return text.to_owned() };
+    let entry = messages.members().iter().find(|(name, _)| name.eq_ignore_ascii_case(key));
+    let found = entry.and_then(|(_, e)| e.get("message")?.text());
+    found.unwrap_or(key).chars().filter(|c| !c.is_control()).take(300).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WORKS: [&str; 2] = ["storage", "tabs"];
+
+    #[test]
+    fn a_manifest_is_read() {
+        let m = Manifest::parse(
+            r#"{ // of a test
+            "manifest_version": 3, "name": "__MSG_name__", "version": "1.2", "default_locale": "en",
+            "permissions": ["storage", "tabs", "nativeMessaging"], "host_permissions": ["https://*.a.test/*"],
+            "background": {"service_worker": "js/back.js", "type": "module"},
+            "action": {"default_popup": "/popup.html?x"}, "options_ui": {"page": "options.html"},
+            "content_scripts": [{"matches": ["*://b.test/*"], "exclude_matches": ["*://b.test/no*"], "js": ["a.js"], "css": ["a.css"], "run_at": "document_start"},
+                                {"matches": ["*://c.test/*"], "js": ["m.js"], "world": "MAIN"}]}"#,
+            &WORKS,
+        )
+        .unwrap();
+        assert_eq!((m.permissions.len(), m.missing.len(), m.missing[0].as_str()), (2, 2, "nativeMessaging"));
+        assert_eq!(m.background, Some(("js/back.js".into(), true)));
+        assert_eq!((m.popup.as_deref(), m.options.as_deref()), (Some("popup.html"), Some("options.html")));
+        assert_eq!(m.scripts.len(), 1);
+        assert!(m.scripts[0].is_for("http://b.test/yes") && !m.scripts[0].is_for("http://b.test/no1") && m.scripts[0].when == When::Start);
+        assert_eq!(m.sites(), Some(vec!["a.test".to_owned(), "b.test".to_owned()]));
+        let texts = Json::parse(r#"{"Name": {"message": "Test"}}"#).unwrap();
+        assert_eq!((translate(&m.name, &texts), translate("x", &texts)), ("Test".to_owned(), "x".to_owned()));
+    }
+
+    #[test]
+    fn what_cannot_be_used_says_why() {
+        for (text, why) in [
+            ("", "read"),
+            ("[]", "read"),
+            (r#"{"manifest_version": 2, "name": "a", "version": "1"}"#, "version 3"),
+            (r#"{"manifest_version": 3, "version": "1"}"#, "no name"),
+            (r#"{"manifest_version": 3, "name": "a", "version": "1", "background": {"service_worker": "../a.js"}}"#, "no name of a file"),
+            (r#"{"manifest_version": 3, "name": "a", "version": "1", "content_scripts": [{"js": ["a/../../b.js"]}]}"#, "no name of a file"),
+        ] {
+            let said = Manifest::parse(text, &WORKS).unwrap_err();
+            assert!(said.contains(why), "{said}");
+        }
+        assert_eq!(file_name("%2e%2e/x"), None);
+        let all = r#"{"manifest_version": 3, "name": "a", "version": "1", "host_permissions": ["<all_urls>"]}"#;
+        assert_eq!(Manifest::parse(all, &WORKS).unwrap().sites(), None);
+    }
+}
