@@ -10,8 +10,9 @@ use std::time::Duration;
 use lean_ipc::call::{Word, BUILD, MAX_CALLS};
 use lean_ipc::control::{greet, FromBrowser, FromHelper, Role, Sent, Welcome, PROTOCOL};
 use lean_ipc::helper::Helper;
-use lean_ipc::Port;
+use lean_ipc::{Port, SendError};
 
+use crate::streams::{Dial, Streams};
 use crate::words::{News, Order};
 use crate::{names, sdp};
 
@@ -77,7 +78,7 @@ enum Way {
 /// The process of a document.
 struct Process {
     way: Mutex<Way>,
-    ears: Mutex<HashMap<u64, (Ear, Vec<String>)>>,
+    ears: Mutex<HashMap<u64, (Ear, Vec<String>, Arc<Streams>)>>,
     last: AtomicU32,
     /// Its number, for whoever counts memory; 0 while there is none.
     id: AtomicU32,
@@ -141,23 +142,28 @@ impl Process {
         Ok(())
     }
 
-    fn hear(&self, about: u64, news: News) {
+    fn hear(self: &Arc<Self>, about: u64, news: News) {
         let ear = {
             let mut ears = lock(&self.ears);
             // It may speak of one that has just been closed.
-            let Some((ear, kept)) = ears.get_mut(&about) else { return };
-            match &news {
+            let Some((ear, kept, streams)) = ears.get_mut(&about) else { return };
+            match news {
+                News::Stream(number, bytes) => {
+                    let process = Arc::downgrade(self);
+                    let back = || Box::new(move |order| process.upgrade().is_some_and(|p| p.send_patiently(about, order))) as Box<dyn Fn(Order) -> bool + Send>;
+                    return streams.send(number, bytes, back);
+                }
                 News::Name(name, at) => {
-                    if kept.len() < MAX_NAMES && names::keep(name, at.ip()) {
-                        kept.push(name.clone());
+                    if kept.len() < MAX_NAMES && names::keep(&name, at.ip()) {
+                        kept.push(name);
                     }
                     return;
                 }
                 News::Lost => return,
-                _ => ear.clone(),
+                news => (ear.clone(), news),
             }
         };
-        ear(news);
+        (ear.0)(ear.1);
     }
 
     fn send(&self, about: u64, order: Order) -> bool {
@@ -175,10 +181,25 @@ impl Process {
         }
     }
 
+    /// The same, and waits for room.
+    fn send_patiently(&self, about: u64, order: Order) -> bool {
+        let port = match &*lock(&self.way) {
+            Way::Open(port) => port.clone(),
+            _ => return false,
+        };
+        let word: FromBrowser<Word> = Sent::Own(order.word());
+        loop {
+            match port.send(about, &word) {
+                Err(SendError::Full) if port.flush(GREETING) => {}
+                sent => return sent.is_ok(),
+            }
+        }
+    }
+
     fn over(&self) {
         *lock(&self.way) = Way::Gone;
         let ears = std::mem::take(&mut *lock(&self.ears));
-        for (ear, kept) in ears.into_values() {
+        for (ear, kept, _) in ears.into_values() {
             names::forget(&kept);
             ear(News::Lost);
         }
@@ -193,6 +214,7 @@ impl Process {
 #[derive(Default)]
 pub struct Calls {
     process: Mutex<Weak<Process>>,
+    dial: OnceLock<Dial>,
 }
 
 struct End {
@@ -210,7 +232,7 @@ impl Drop for End {
     fn drop(&mut self) {
         self.send(Order::Close);
         let ear = lock(&self.process.ears).remove(&self.about);
-        if let Some((_, kept)) = ear {
+        if let Some((_, kept, _)) = ear {
             names::forget(&kept);
         }
     }
@@ -221,9 +243,16 @@ pub struct Call {
     end: Arc<End>,
     /// Lookups under way.
     lookups: Arc<AtomicUsize>,
+    streams: Arc<Streams>,
 }
 
 impl Calls {
+    /// Servers that are reached by TCP or TLS are dialled with this, those of connections that are opened from now on. Without it
+    /// there are none.
+    pub fn dial_with(&self, dial: Dial) {
+        let _ = self.dial.set(dial);
+    }
+
     /// Opens a connection. `None` if there are too many, or no process.
     pub fn open(&self, relayed: bool, shown: bool, ear: Ear) -> Option<Call> {
         let mut slot = lock(&self.process);
@@ -236,16 +265,20 @@ impl Calls {
             }
         };
         drop(slot);
+        let streams = Arc::<Streams>::default();
+        if let Some(dial) = self.dial.get() {
+            let _ = streams.dial.set(dial.clone());
+        }
         let about = u64::from(process.last.fetch_add(1, Ordering::Relaxed)) + 1;
         {
             let mut ears = lock(&process.ears);
             if ears.len() >= MAX_CALLS {
                 return None;
             }
-            ears.insert(about, (ear, Vec::new()));
+            ears.insert(about, (ear, Vec::new(), streams.clone()));
         }
         let end = End { process, about };
-        let call = Call { end: Arc::new(end), lookups: Arc::default() };
+        let call = Call { end: Arc::new(end), lookups: Arc::default(), streams };
         call.end.send(Order::Open { relayed, shown }).then_some(call)
     }
 
@@ -261,9 +294,13 @@ impl Call {
     pub fn send(&self, order: Order) -> bool {
         match order {
             Order::Named(all) if all.is_empty() => self.end.send(Order::Servers(Vec::new())),
-            Order::Named(all) => self.later(move |end| {
-                end.send(Order::Servers(names::servers(all)));
-            }),
+            Order::Named(all) => {
+                let streams = self.streams.clone();
+                self.later(move |end| {
+                    streams.renew();
+                    end.send(Order::Servers(names::servers(all, |place| streams.name(place))));
+                })
+            }
             Order::Candidate(text) => self.candidates(vec![text]),
             Order::Remote { is_offer, text } => {
                 let (text, ways) = sdp::without_candidates(&text);

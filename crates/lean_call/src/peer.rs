@@ -23,7 +23,7 @@ use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 
 use crate::sdp::{self, Mids};
 use crate::turn::{Got, Turn};
-use crate::words::{Channel, Codec, Frame, Kind, Line, News, Order, Server, State, MAX_MESSAGE, MAX_PART};
+use crate::words::{Channel, Codec, Frame, Kind, Line, News, Order, Reach, Server, State, MAX_MESSAGE, MAX_PART};
 
 /// How long the browser may not read.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -297,7 +297,7 @@ impl Peer {
             let packet = buffer.get(..length).unwrap_or_default();
             let mut is_done = false;
             for i in 0..self.servers.len() {
-                let Some((_, server)) = self.servers.get_mut(i).filter(|s| s.0 == at && s.1.server == from) else { continue };
+                let Some((_, server)) = self.servers.get_mut(i).filter(|s| s.0 == at && s.1.server == Reach::Udp(from)) else { continue };
                 let got = server.receive(packet, now);
                 if got != Got::Nothing || !server.out.is_empty() {
                     is_done = true;
@@ -354,10 +354,34 @@ impl Peer {
     fn tell(&mut self, at: usize) {
         let Some((socket, server)) = self.servers.get_mut(at) else { return };
         let out = std::mem::take(&mut server.out);
-        if let Some(socket) = self.sockets.get(*socket) {
-            for bytes in out {
-                let _ = socket.udp.send_to(&bytes, server.server);
+        match server.server {
+            Reach::Stream(number) => out.into_iter().for_each(|bytes| {
+                self.voice.say(News::Stream(number, bytes));
+            }),
+            Reach::Udp(to) => {
+                if let Some(socket) = self.sockets.get(*socket) {
+                    for bytes in out {
+                        let _ = socket.udp.send_to(&bytes, to);
+                    }
+                }
             }
+        }
+    }
+
+    /// Bytes of a server that is reached by a stream, or none if that is over.
+    fn stream(&mut self, number: u32, bytes: Option<Vec<u8>>) {
+        let Some(at) = self.servers.iter().position(|s| s.1.server == Reach::Stream(number)) else { return };
+        let now = Instant::now();
+        let messages = bytes.and_then(|bytes| self.servers.get_mut(at)?.1.cut(&bytes));
+        let Some(messages) = messages else {
+            let Some((_, server)) = self.servers.get_mut(at).filter(|s| !s.1.is_over()) else { return };
+            let got = server.fail();
+            return self.got(at, got, now);
+        };
+        for message in messages {
+            let Some((_, server)) = self.servers.get_mut(at) else { return };
+            let got = server.receive(&message, now);
+            self.got(at, got, now);
         }
     }
 
@@ -529,6 +553,8 @@ impl Peer {
                     self.gather();
                 }
             }
+            Order::Stream(number, bytes) => self.stream(number, Some(bytes)),
+            Order::StreamOver(number) => self.stream(number, None),
             Order::Offer { restart, data, lines } => {
                 let news = self.offer(restart, data, &lines);
                 self.voice.say(news);
@@ -751,8 +777,13 @@ impl Peer {
             let now = Instant::now();
             for server in self.known.clone().unwrap_or_default() {
                 for (at, host) in hosts.iter().enumerate() {
-                    if host.is_ipv4() == server.at.is_ipv4() && !(self.relayed && server.login.is_none()) {
-                        self.servers.push((at, Turn::new(server.at, server.login.clone(), now)));
+                    let fits = match server.at {
+                        Reach::Udp(to) => host.is_ipv4() == to.is_ipv4() && !(self.relayed && server.login.is_none()),
+                        // Once, whatever this machine has.
+                        Reach::Stream(_) => at == 0,
+                    };
+                    if fits {
+                        self.servers.push((at, Turn::at(server.at, server.login.clone(), now)));
                         self.tell(self.servers.len() - 1);
                     }
                 }

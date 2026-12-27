@@ -1,4 +1,4 @@
-//! STUN and TURN towards a server (RFC 8489, 8656), by UDP: how this machine looks from outside, and
+//! STUN and TURN towards a server (RFC 8489, 8656), by UDP or a stream: how this machine looks from outside, and
 //! an address there whose packets the server passes on. Between the two sides of a call, STUN is
 //! the work of `str0m`.
 //!
@@ -11,6 +11,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use ring::hmac;
+
+use crate::words::Reach;
 
 const COOKIE: u32 = 0x2112_A442;
 const BINDING: u16 = 0x0001;
@@ -223,7 +225,7 @@ struct Asked {
 /// One server.
 pub struct Turn {
     /// Where it is.
-    pub server: SocketAddr,
+    pub server: Reach,
     /// What is to be sent to it.
     pub out: Vec<Vec<u8>>,
     login: Option<(String, String)>,
@@ -240,11 +242,18 @@ pub struct Turn {
     permitted: HashMap<IpAddr, Instant>,
     refresh: Option<Instant>,
     is_over: bool,
+    /// Of a stream: the beginning of a message.
+    part: Vec<u8>,
 }
 
 impl Turn {
     /// Asks the server at once. Without a login only how the socket looks from outside.
     pub fn new(server: SocketAddr, login: Option<(String, String)>, now: Instant) -> Turn {
+        Turn::at(Reach::Udp(server), login, now)
+    }
+
+    /// The same, wherever it is.
+    pub fn at(server: Reach, login: Option<(String, String)>, now: Instant) -> Turn {
         let login = login.filter(|l| l.0.len() <= 512);
         let mut turn = Turn {
             server,
@@ -258,6 +267,7 @@ impl Turn {
             permitted: HashMap::new(),
             refresh: None,
             is_over: false,
+            part: Vec::new(),
             login,
         };
         turn.ask(if turn.login.is_some() { What::Allocate } else { What::Binding }, now);
@@ -299,6 +309,24 @@ impl Turn {
         message.put(REALM, &self.realm);
         message.put(NONCE, &self.nonce);
         message.sign(key)
+    }
+
+    /// Cuts what has come by a stream into messages; the rest waits. `None` if it is nothing that such a server says.
+    pub fn cut(&mut self, bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
+        self.part.extend_from_slice(bytes);
+        let (mut all, mut at) = (Vec::new(), 0);
+        while let Some([a, _, c, d]) = self.part.get(at..at + 4) {
+            // The other kind has a channel, and none was asked for.
+            if a & 0xC0 != 0 {
+                return None;
+            }
+            let end = at + 20 + usize::from(u16::from_be_bytes([*c, *d]));
+            let Some(message) = self.part.get(at..end) else { break };
+            all.push(message.to_vec());
+            at = end;
+        }
+        self.part.drain(..at);
+        Some(all)
     }
 
     /// Something from the address of the server.
@@ -358,7 +386,8 @@ impl Turn {
         Got::Nothing
     }
 
-    fn fail(&mut self) -> Got {
+    /// It does not work any more.
+    pub fn fail(&mut self) -> Got {
         (self.is_over, self.relay, self.refresh) = (true, None, None);
         self.asked.clear();
         Got::Failed
@@ -433,7 +462,10 @@ impl Turn {
             }
             asked.next = now + AGAIN * 2u32.pow(asked.tries.min(TRIES));
             asked.tries += 1;
-            self.out.push(asked.bytes.clone());
+            // Nothing is lost on a stream, but the time for the answer is the same.
+            if matches!(self.server, Reach::Udp(_)) {
+                self.out.push(asked.bytes.clone());
+            }
         }
         self.asked.retain(|a| a.tries != u32::MAX);
         if lost { self.fail() } else { Got::Nothing }
@@ -592,6 +624,26 @@ mod tests {
             assert!(rounds < 10);
         }
         assert!(turn.is_over());
+    }
+
+    #[test]
+    fn a_stream_is_cut_into_messages() {
+        let now = Instant::now();
+        let mut turn = Turn::at(Reach::Stream(1), Some(("u".into(), "p".into())), now);
+        let mut one = Message::new(DATA, &[1; 12]);
+        one.put(PAYLOAD, b"abc");
+        let (one, two) = (one.0, Message::new(DATA, &[2; 12]).0);
+        let all = [&one[..], &two].concat();
+        for cut in 0..all.len() {
+            let mut got = turn.cut(&all[..cut]).unwrap();
+            got.extend(turn.cut(&all[cut..]).unwrap());
+            assert_eq!(got, [one.clone(), two.clone()]);
+        }
+        // It is asked once.
+        turn.out.clear();
+        assert_eq!(turn.tick(now + AGAIN), Got::Nothing);
+        assert!(turn.out.is_empty());
+        assert_eq!(turn.cut(b"HTTP/1.1 400"), None);
     }
 
     #[test]
