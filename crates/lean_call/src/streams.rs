@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
+use std::net::IpAddr;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError};
@@ -40,6 +41,9 @@ pub trait Stream: Send {
 /// Connects to a host and port, with TLS or without. May take as long as it takes.
 pub type Dial = Arc<dyn Fn(&str, u16, bool) -> Option<Box<dyn Stream>> + Send + Sync>;
 
+/// Whether a page may have something sent to this address.
+pub type Allows = Arc<dyn Fn(IpAddr) -> bool + Send + Sync>;
+
 /// Where a server is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Place {
@@ -57,6 +61,7 @@ enum State {
 #[derive(Default)]
 pub(crate) struct Streams {
     pub dial: OnceLock<Dial>,
+    pub allows: OnceLock<Allows>,
     all: Mutex<(u32, BTreeMap<u32, State>)>,
 }
 

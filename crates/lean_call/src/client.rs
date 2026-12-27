@@ -12,7 +12,7 @@ use lean_ipc::control::{greet, FromBrowser, FromHelper, Role, Sent, Welcome, PRO
 use lean_ipc::helper::Helper;
 use lean_ipc::{Port, SendError};
 
-use crate::streams::{Dial, Streams};
+use crate::streams::{Allows, Dial, Streams};
 use crate::words::{News, Order};
 use crate::{names, sdp};
 
@@ -215,6 +215,7 @@ impl Process {
 pub struct Calls {
     process: Mutex<Weak<Process>>,
     dial: OnceLock<Dial>,
+    allows: OnceLock<Allows>,
 }
 
 struct End {
@@ -253,6 +254,11 @@ impl Calls {
         let _ = self.dial.set(dial);
     }
 
+    /// Servers that are reached by UDP have to be at an address for which this is true. Without it all may be.
+    pub fn allow_only(&self, allows: Allows) {
+        let _ = self.allows.set(allows);
+    }
+
     /// Opens a connection. `None` if there are too many, or no process.
     pub fn open(&self, relayed: bool, shown: bool, ear: Ear) -> Option<Call> {
         let mut slot = lock(&self.process);
@@ -268,6 +274,9 @@ impl Calls {
         let streams = Arc::<Streams>::default();
         if let Some(dial) = self.dial.get() {
             let _ = streams.dial.set(dial.clone());
+        }
+        if let Some(allows) = self.allows.get() {
+            let _ = streams.allows.set(allows.clone());
         }
         let about = u64::from(process.last.fetch_add(1, Ordering::Relaxed)) + 1;
         {
@@ -298,7 +307,7 @@ impl Call {
                 let streams = self.streams.clone();
                 self.later(move |end| {
                     streams.renew();
-                    end.send(Order::Servers(names::servers(all, |place| streams.name(place))));
+                    end.send(Order::Servers(names::servers(all, |place| streams.name(place), |ip| streams.allows.get().is_none_or(|allows| allows(ip)))));
                 })
             }
             Order::Candidate(text) => self.candidates(vec![text]),

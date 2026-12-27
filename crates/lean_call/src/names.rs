@@ -131,8 +131,8 @@ fn is_fit(port: u16) -> bool {
 }
 
 /// Looks up the servers of a page: of each the first address of either kind. Those that are reached by a stream get a number from
-/// `stream`, and are looked up when they are dialled.
-pub(crate) fn servers(named: Vec<[String; 3]>, stream: impl Fn(Place) -> Option<u32>) -> Vec<Server> {
+/// `stream`, and are looked up when they are dialled. The others are left out unless the page `may` reach their address.
+pub(crate) fn servers(named: Vec<[String; 3]>, stream: impl Fn(Place) -> Option<u32>, may: impl Fn(IpAddr) -> bool) -> Vec<Server> {
     let mut all: Vec<Server> = Vec::new();
     for [url, user, password] in named {
         let Some((host, port, passes_on, by)) = address(&url) else { continue };
@@ -147,7 +147,7 @@ pub(crate) fn servers(named: Vec<[String; 3]>, stream: impl Fn(Place) -> Option<
             continue;
         }
         let Ok(found) = (host, port).to_socket_addrs() else { continue };
-        let found: Vec<SocketAddr> = found.collect();
+        let found: Vec<SocketAddr> = found.filter(|a| may(a.ip())).collect();
         for wants_four in [true, false] {
             let Some(at) = found.iter().find(|a| a.is_ipv4() == wants_four) else { continue };
             let server = Server { at: Reach::Udp(*at), login: passes_on.then(|| (user.clone(), password.clone())) };
@@ -173,8 +173,9 @@ mod tests {
         for bad in ["", "stun:", "http://a", "turns:a?transport=udp", "stun:a?transport=tcp", "turn:a?x", "stun:a:0", "stun:a:99999", "stun:[::1"] {
             assert_eq!(address(bad), None, "{bad}");
         }
-        let some = |url: &str| servers(vec![[url.into(), "u".into(), "p".into()]], |_| Some(7));
+        let some = |url: &str| servers(vec![[url.into(), "u".into(), "p".into()]], |_| Some(7), |ip| ip != "127.0.0.2".parse::<IpAddr>().unwrap());
         assert_eq!(some("turn:127.0.0.1:5")[0].at, Reach::Udp("127.0.0.1:5".parse().unwrap()));
+        assert!(some("stun:127.0.0.2:5000").is_empty() && some("turn:127.0.0.2:5000").is_empty());
         assert_eq!(some("turns:127.0.0.1:443")[0].at, Reach::Stream(7));
         assert!(some("turn:127.0.0.1:25?transport=tcp").is_empty());
     }

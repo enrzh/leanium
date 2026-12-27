@@ -65,7 +65,8 @@ pub(crate) struct Calls {
 }
 
 impl Calls {
-    /// Servers by TCP and TLS are reached with this client, for a document from this network.
+    /// Servers by TCP and TLS are reached with this client, for a document from this network, and those by UDP
+    /// only if a fetch of it could reach them, too.
     pub fn reach(&self, client: &Arc<Client>, space: AddressSpace) {
         let _ = self.reach.set((client.clone(), space));
     }
@@ -182,6 +183,8 @@ impl Host {
         let shown = self.tracks.allowed().any();
         if let Some((client, space)) = self.calls.reach.get() {
             let (client, policy) = (client.clone(), AddressPolicy::AtLeast(*space));
+            let own = policy;
+            self.calls.net.allow_only(Arc::new(move |ip| own.allows(AddressSpace::of(ip))));
             self.calls.net.dial_with(Arc::new(move |host, port, tls| {
                 client.stream(host, port, tls, policy).ok().map(|s| Box::new(Dialled(s)) as Box<dyn Stream>)
             }));
