@@ -187,6 +187,10 @@ anything (`lean_sys::fence`). What they send is checked and bounded by `lean_ipc
   the names of servers and checks every word of script on the way there (`lean_call::words`). What script sees of an address
   of this machine is a random name ending in `.local`. In the browser, script reaches it by `lean_js::calls` and `lean_shell/src/calls.rs`;
   a page process cannot start it yet, so pages there have no connections. *Not built yet.*
+- Camera and microphone (not a process): `lean_sys::capture` has the devices, one thread for each that is on, and turns on nothing
+  for a page (its `Job`) that the window has not allowed (`lean_window/src/browser/capture.rs`: the question, the sign on the tab,
+  the end). `lean_shell/src/tracks.rs` carries what they give to players (`live_play.rs`) and Web Audio; script sees numbers
+  (`lean_js::capture`). Tests make devices up (`capture::make_up`). Pages in page processes have none yet. *Not built yet.*
 - `leanium-gpu` (`lean_gpu`, only with WebGL): one for all pages, from the first context until some seconds after the last. It translates
   shaders, keeps the state of all contexts and draws, each on a thread of its own. The device is opened before the fence, which
   then leaves only the compiler service of the system (`lean_sys::confine_gpu`): no file, no network, no other process. Pages

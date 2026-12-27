@@ -300,6 +300,7 @@ impl House {
         };
         // A page that begins to be heard gets a sign on its tab.
         lean_sys::sound::watch(waker.clone());
+        lean_sys::capture::watch(waker.clone());
         if options.page_processes {
             crate::page::service_workers_apart(&shared.client, shared.page_program.clone());
         }

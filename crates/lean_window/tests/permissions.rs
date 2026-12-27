@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use lean_ipc::access::Touch;
 use lean_net::{OnLocked, Profile, ProfileOptions};
 use lean_window::input::{parse_key, Key, Mods};
-use lean_window::ui::HEIGHT;
+use lean_window::ui::{place_of, Ends, Sound, TabRow, Zone, HEIGHT};
 use lean_window::{Answer, Browser, Keeper, Locator, Notifier, Options, Pasteboard};
 
 const SIZE: (u32, u32) = (700, 300);
@@ -38,6 +38,9 @@ const place = () => navigator.geolocation.getCurrentPosition(({ coords }) => say
 if (location.pathname === '/place') { w.onclick = place; place(); }
 const watch = () => navigator.geolocation.watchPosition(({ coords }) => say(`seen ${coords.latitude}`), (e) => say(`lost ${e.code}`));
 if (location.pathname === '/both') { w.onclick = () => { place(); watch(); }; say('ready'); }
+let seen;
+const see = (what) => navigator.mediaDevices.getUserMedia(what).then((s) => { seen = s; const [t] = s.getVideoTracks(); t.onended = () => say('over'); say(`sees ${t.label}`); }, (e) => say(e.name));
+if (location.pathname === '/see') { w.onclick = () => see({ video: true }); see({ video: true, audio: true }); }
 if (location.pathname === '/awake') stay().catch((e) => say(e.name));
 if (location.pathname === '/early') read();
 if (location.pathname === '/write') write('early');
@@ -609,4 +612,77 @@ fn an_answer_is_kept_until_it_is_taken_back() {
     t.asked(&format!("{at} wants to read the clipboard"));
     drop(t);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The devices are made up.
+#[test]
+fn a_page_sees_the_user_only_if_he_lets_it() {
+    lean_sys::capture::make_up();
+    let at = serve();
+    let mut t = Bench::new(false, None);
+    t.open(&format!("{at}/see"));
+    t.asked(&format!("{at} wants to use your camera and microphone"));
+    assert_eq!(t.b.sounds(), [Sound::None]);
+    t.answer(true);
+    t.titled("1 sees Made-up camera");
+    t.until("the sign", |t| t.b.sounds() == [Sound::Both]);
+    // A player shows it; without the sound, which would be heard.
+    t.b.eval("const v = document.createElement('video'); v.srcObject = new MediaStream(seen.getVideoTracks()); v.onloadedmetadata = () => say(`shows ${v.videoWidth} ${v.duration}`); v.play()");
+    t.titled("2 shows 640 Infinity");
+    // It is on in another window too, and goes with the page.
+    t.open_beside("about:blank");
+    assert_eq!(t.b.sounds(), [Sound::Both, Sound::None]);
+    t.b.select_tab(0, Instant::now());
+    let old = t.move_tab();
+    t.until("the sign", |t| t.b.sounds() == [Sound::Both]);
+    drop(old);
+    t.step();
+    assert_eq!(t.b.sounds(), [Sound::Both]);
+    // Another page: it is off at once, and the site needs no question any more.
+    t.open(&format!("{at}/write"));
+    t.until("no sign", |t| t.b.sounds() == [Sound::None]);
+    t.open(&format!("{at}/see"));
+    t.titled("1 sees Made-up camera");
+    assert_eq!(t.b.permission_question(), None);
+}
+
+#[test]
+fn the_sign_turns_the_camera_off() {
+    lean_sys::capture::make_up();
+    let at = serve();
+    let mut t = Bench::new(false, None);
+    t.open(&format!("{at}/see"));
+    t.asked(&format!("{at} wants to use your camera and microphone"));
+    t.answer(true);
+    t.titled("1 sees Made-up camera");
+    t.until("the sign", |t| t.b.sounds() == [Sound::Both]);
+    let sign = place_of(Zone::Sound(0), SIZE.0 as f32, Ends::default(), TabRow { tabs: 1, ..TabRow::default() }, false);
+    t.press(sign.x + sign.width / 2.0, sign.y + sign.height / 2.0);
+    t.titled("2 over");
+    t.until("no sign", |t| t.b.sounds() == [Sound::None]);
+    // By itself the page does not get it back, but with a click.
+    t.b.eval("see({ video: true })");
+    t.titled("3 NotAllowedError");
+    t.click(WRITE);
+    t.titled("4 sees Made-up camera");
+    t.until("the sign", |t| t.b.sounds() == [Sound::Camera]);
+}
+
+#[test]
+fn a_page_that_is_refused_does_not_ask_again_by_itself() {
+    lean_sys::capture::make_up();
+    let at = serve();
+    let mut t = Bench::new(false, None);
+    t.open(&format!("{at}/see"));
+    t.asked(&format!("{at} wants to use your camera and microphone"));
+    t.answer(false);
+    t.titled("1 NotAllowedError");
+    t.click(WRITE);
+    t.titled("2 NotAllowedError");
+    assert_eq!((t.b.permission_question(), t.b.sounds()), (None, vec![Sound::None]));
+    // In a process of its own a page has none yet.
+    let mut t = Bench::new(true, None);
+    t.open(&format!("{at}/see"));
+    t.titled("1 NotAllowedError");
+    assert_eq!(t.b.permission_question(), None);
 }

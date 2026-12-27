@@ -49,7 +49,10 @@ impl Browser {
         self.sounds.until = None;
         for t in &mut self.tabs {
             let until = heard(t, now);
-            let sound = if t.muted {
+            // That one hides all others.
+            let sound = if let Some(sign) = super::capture::sign(t) {
+                sign
+            } else if t.muted {
                 Sound::Muted
             } else if until.is_some() {
                 Sound::On
@@ -57,7 +60,7 @@ impl Browser {
                 Sound::None
             };
             self.toolbar_dirty |= std::mem::replace(&mut t.sound, sound) != sound;
-            if sound == Sound::On {
+            if until.is_some() && !t.muted {
                 self.sounds.until = [self.sounds.until, until].into_iter().flatten().min();
             }
         }

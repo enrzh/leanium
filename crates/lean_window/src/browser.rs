@@ -63,6 +63,7 @@ mod access;
 mod asks;
 mod blink;
 mod blocker;
+mod capture;
 mod copy;
 mod dev;
 mod dialogs;
@@ -893,6 +894,7 @@ pub struct Browser {
     marks: marks::State,
     /// The pages that are silenced.
     sounds: sound::State,
+    captures: capture::State,
     /// What goes to the printer.
     print: print::State,
     /// The files that pages have been given.
@@ -1110,6 +1112,7 @@ impl Browser {
             trouble: trouble::State::default(),
             marks: marks::State::default(),
             sounds: sound::State::default(),
+            captures: capture::State::default(),
             print: print::State::default(),
             handles: handles::State::default(),
             staged: stage::State::default(),
@@ -3557,6 +3560,7 @@ impl Browser {
                 self.select_tab(i, now);
                 self.hold_tab();
             }
+            Some(Zone::Sound(i)) if self.tabs.get(i).is_some_and(|t| capture::is_capture(t.sound)) => self.end_capture(i, now),
             Some(Zone::Sound(i)) => self.mute_tab(i, now),
             Some(Zone::CloseTab(i)) => return self.close_tab(i, now),
             Some(Zone::NewTab) => self.open_tab("about:newtab", false, now),
@@ -4361,6 +4365,7 @@ impl Browser {
         above.extend(self.offer_picture());
         above.extend(self.dialog_picture());
         above.extend(self.question_picture());
+        above.extend(self.capture_picture());
         above.extend(self.menu_picture());
         above.extend(self.suggestions());
         above.extend(self.drag_picture());

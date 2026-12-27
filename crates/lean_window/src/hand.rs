@@ -186,6 +186,7 @@ pub(crate) fn asked(what: u8, title: String, body: String) -> PermissionAsk {
         // Which film it is only the page has to know.
         8 => PermissionAsk::Small(Some(NodeId::DOCUMENT)),
         9 => PermissionAsk::Small(None),
+        10..=13 => PermissionAsk::Capture { sound: what & 1 != 0, pictures: what >= 12 },
         _ => PermissionAsk::Notify { title, body },
     }
 }
@@ -241,6 +242,7 @@ pub fn tell(update: Update) -> Option<Tell> {
                 PermissionAsk::Files(text) => (7, String::new(), text),
                 PermissionAsk::Small(film) => (if film.is_some() { 8 } else { 9 }, String::new(), String::new()),
                 PermissionAsk::StayAwake(on) => (if on { 4 } else { 5 }, String::new(), String::new()),
+                PermissionAsk::Capture { sound, pictures } => (10 | u8::from(sound) | if pictures { 4 } else { 0 }, String::new(), String::new()),
             };
             Tell::Permission { number: wish.number, what, title, body }
         }

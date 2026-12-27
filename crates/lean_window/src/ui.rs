@@ -86,6 +86,12 @@ pub enum Sound {
     On,
     /// The user has silenced it.
     Muted,
+    /// It sees the user.
+    Camera,
+    /// It hears him.
+    Microphone,
+    /// Both.
+    Both,
 }
 
 /// The tabs in the row.
@@ -412,7 +418,7 @@ pub fn zone_at(width: f32, ends: Ends, row: impl Into<TabRow>, x: f32, y: f32) -
 
 /// Where a part of the bars is, for those who do not see it. `width` is that of the window,
 /// and `downloads` whether the button for them is there.
-pub(crate) fn place_of(zone: Zone, width: f32, ends: Ends, row: impl Into<TabRow>, downloads: bool) -> Rect {
+pub fn place_of(zone: Zone, width: f32, ends: Ends, row: impl Into<TabRow>, downloads: bool) -> Rect {
     let row = row.into();
     let tab = |i| ends.tab(width, row, i);
     let button = |i: f32| Rect::new(8.0 + i * BUTTON + 1.0, TABS + 5.0, 30.0, 30.0);
@@ -826,6 +832,24 @@ impl Toolbar {
 
     /// The sign of sound, with a line through it if it is silenced.
     fn note(&self, l: &mut DisplayList, at: Rect, sound: Sound, ink: Color) {
+        if matches!(sound, Sound::Camera | Sound::Microphone | Sound::Both) {
+            let red = Color::rgb(0xd9, 0x30, 0x25);
+            // Of the size of the sign.
+            let part = |x: f32, y: f32, w: f32, h: f32| Rect::new(at.x + x * at.width, at.y + y * at.height, w * at.width, h * at.height);
+            let (seen, heard) = (sound != Sound::Microphone, sound != Sound::Camera);
+            if seen {
+                let (left, wide) = if heard { (0.0, 0.42) } else { (0.12, 0.52) };
+                l.fill_rounded_rect(part(left, 0.3, wide, 0.4), CornerRadii::uniform(at.width * 0.08), red);
+                l.fill_rect(part(left + wide + 0.04, 0.38, 0.14, 0.24), red);
+            }
+            if heard {
+                let left = if seen { 0.72 } else { 0.38 };
+                l.fill_rounded_rect(part(left, 0.15, 0.24, 0.45), CornerRadii::uniform(at.width * 0.12), red);
+                l.fill_rect(part(left + 0.08, 0.6, 0.08, 0.2), red);
+                l.fill_rect(part(left, 0.78, 0.24, 0.08), red);
+            }
+            return;
+        }
         self.centered(l, "\u{266a}", at.height * 0.75, at, ink);
         if sound == Sound::Muted {
             l.fill_rect(Rect::new(at.x + 1.0, at.y + at.height / 2.0 - 1.0, at.width - 2.0, 2.0), ink);
@@ -1291,7 +1315,7 @@ mod tests {
         }
         let at = |x| wish_answer_at(800.0 - BUTTON, x);
         assert_eq!([at(640.0), at(720.0), at(300.0)], [Some(true), Some(false), None]);
-        for sounds in [[Sound::On, Sound::None], [Sound::Muted, Sound::None]] {
+        for sounds in [Sound::On, Sound::Muted, Sound::Camera, Sound::Microphone, Sound::Both].map(|s| [s, Sound::None]) {
             let before = t.pixels().pixels.to_vec();
             t.draw(&State { sounds: &sounds, ..state }, 1600, 2.0);
             assert!(t.pixels().pixels != before, "{sounds:?}");
