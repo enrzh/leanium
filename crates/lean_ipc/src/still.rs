@@ -192,6 +192,18 @@ impl Sharp {
     }
 }
 
+/// How the user has come to a document.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Came {
+    /// Its `document.referrer`.
+    pub referrer: String,
+    pub status: u16,
+    /// Milliseconds that its server took to answer.
+    pub waited: u32,
+    /// What follows `:~:` in the link, if that may lead to a passage of the text.
+    pub passage: Option<String>,
+}
+
 /// A document to show.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Open {
@@ -222,6 +234,7 @@ pub struct Open {
     pub freeze_after: u32,
     /// The blocker of the user may hide something in the page. If not, it does not ask.
     pub hides: bool,
+    pub came: Came,
 }
 
 /// From the browser.
@@ -366,6 +379,11 @@ impl Message for Down {
                 to.bool(o.images);
                 to.u32(o.freeze_after);
                 to.bool(o.hides);
+                let short = |text: &&str| text.len() <= MAX_TEXT;
+                to.text(Some(o.came.referrer.as_str()).filter(short).unwrap_or_default());
+                to.u16(o.came.status);
+                to.u32(o.came.waited);
+                to.option(o.came.passage.as_deref().filter(short), Writer::text);
             }
             Down::Data(bytes) => to.bytes(bytes),
             Down::Send { from, length } => {
@@ -405,7 +423,7 @@ impl Message for Down {
 
     fn rule(kind: u16) -> Option<Rule> {
         match kind {
-            OPEN => Some(Rule::urgent(2 * MAX_URL + MAX_HEADERS * 2 * (MAX_HEADER + 4) + MAX_SANDBOXES * (MAX_TEXT + 4) + 256)),
+            OPEN => Some(Rule::urgent(2 * MAX_URL + MAX_HEADERS * 2 * (MAX_HEADER + 4) + MAX_SANDBOXES * (MAX_TEXT + 4) + 2 * MAX_TEXT + 256)),
             // In one lane, so that the end comes last.
             DATA => Some(Rule::bulk(MAX_DATA + 4)),
             ALL => Some(Rule::bulk(MAX_REASON + 5)),
@@ -460,6 +478,12 @@ impl Message for Down {
                 images: from.bool()?,
                 freeze_after: from.u32()?,
                 hides: from.bool()?,
+                came: Came {
+                    referrer: text(from, MAX_TEXT, "referrer")?,
+                    status: from.u16()?,
+                    waited: from.u32()?,
+                    passage: from.option(|from| text(from, MAX_TEXT, "passage"))?,
+                },
             })),
             DATA => from.bytes(MAX_DATA, "document").map(|b| Down::Data(b.to_vec())),
             SEND => Ok(Down::Send { from: from.u32()?, length: from.u32()? }),

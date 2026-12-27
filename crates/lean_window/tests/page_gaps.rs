@@ -357,3 +357,37 @@ document.title = ['is', Intl.DateTimeFormat().resolvedOptions().timeZone, plays(
     t.go("/");
     t.until(&wanted, |t| t.b.title() == wanted);
 }
+
+const TIMED: &str = "<title>-</title><script src='/x.js'></script><script>
+onload = async () => {
+    await (await fetch('/data?1')).text();
+    setTimeout(() => {
+        const [page] = performance.getEntriesByType('navigation');
+        const parts = performance.getEntriesByType('resource');
+        const sound = (e) => e.startTime <= e.requestStart && e.requestStart <= e.responseStart && e.responseStart <= e.responseEnd && e.decodedBodySize > 0;
+        const names = parts.map((e) => e.initiatorType + ' ' + e.responseStatus + ' ' + sound(e)).join();
+        document.title = [page?.responseStatus, names, new URL(document.referrer || 'http://none/none').pathname].join(';');
+    }, 100);
+};</script>";
+
+#[test]
+fn a_page_knows_how_long_its_requests_took_and_who_led_to_it() {
+    let mut t = Bench::new(vec![
+        ("/", "text/html", b"<!doctype html><title>first</title><a id=a href='/two'>two</a>".to_vec()),
+        ("/two", "text/html", format!("<!doctype html>{TIMED}").into_bytes()),
+        ("/x.js", "text/javascript", b"window.x = 1".to_vec()),
+        ("/data", "text/plain", b"some words".to_vec()),
+    ]);
+    t.go("/");
+    t.b.eval("document.getElementById('a').click(); 0");
+    t.until("the times", |t| t.b.title() == "200;script 200 true,fetch 200 true;/");
+}
+
+#[test]
+fn a_link_to_a_passage_scrolls_to_it() {
+    let page = "<title>-</title><div style='height:5000px'></div><p>some rare words</p><div style='height:5000px'></div>\
+        <script>onscroll = () => document.title = scrollY > 4000 && scrollY < 5100 && !location.href.includes('rare') ? 'there' : 'no';</script>";
+    let mut t = Bench::html(page);
+    t.go("/#:~:text=rare%20words");
+    t.until("the passage", |t| t.b.title() == "there");
+}

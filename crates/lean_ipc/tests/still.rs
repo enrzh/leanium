@@ -14,9 +14,9 @@ use lean_ipc::rest::{self, Hold, State};
 use lean_ipc::secret::{Secret, MAX_PASSWORD};
 use lean_ipc::scene::{look, looks};
 use lean_ipc::socket::{SocketAct, SocketNews, MAX_PART};
-use lean_ipc::still::{Down, Laid, Open, Sharp, Up, Window};
+use lean_ipc::still::{Came, Down, Laid, Open, Sharp, Up, Window};
 use lean_ipc::store::{self, Change, Cookies, Keep, Kept, Note, Query};
-use lean_ipc::want::{self, Flow, Got, Meta, Want, MAX_UPLOAD};
+use lean_ipc::want::{self, Flow, Got, Meta, Timed, Want, MAX_UPLOAD};
 use lean_ipc::{frame, Frames, Message};
 
 fn there_and_back<M: Message + PartialEq + std::fmt::Debug + Clone>(message: M) {
@@ -60,6 +60,7 @@ fn messages_arrive_as_sent() {
         images: true,
         freeze_after: 30_000,
         hides: true,
+        came: Came { referrer: "http://a.test/".into(), status: 404, waited: 17, passage: Some("text=a%20b".into()) },
     }));
     there_and_back(Down::Data(vec![1, 2, 3]));
     there_and_back(Down::All(None));
@@ -91,6 +92,7 @@ fn messages_arrive_as_sent() {
     // The document of a frame.
     let frame = Framed { sandbox: vec!["allow-scripts".into(), String::new()], led_by: UNKNOWN, form: true, lent: Lent { wakes: Lets { all: false, origins: vec!["http://b.test".into()] }, places: Lets { all: true, origins: Vec::new() }, ..Lent::default() } };
     there_and_back(Up::Want(Want { document: 2, frame: Some(frame), ..Want::default() }));
+    there_and_back(Down::Got(Got { timed: Some(Timed { sent: 1, answered: u32::MAX, protocol: 2, sizes: [3, u64::MAX, 5], detailed: true }), ..Got::default() }));
     there_and_back(Down::Got(Got { shown: Some(Shown { document: 3, kind: 2, referrer: "http://a.test/".into(), hides: true }), ..Got::default() }));
     let much = Framed { sandbox: vec![String::new(); MAX_SANDBOXES + 1], ..Framed::default() };
     assert!(is_refused(&Up::Want(Want { frame: Some(much), ..Want::default() })));

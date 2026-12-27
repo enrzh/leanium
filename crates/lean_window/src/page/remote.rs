@@ -1204,6 +1204,7 @@ pub(super) fn show(
     let (tally, hides) = (judge.tally(), judge.hides());
     let most = arrived.most_bytes();
     let notifications = arrived.notifications() as u8;
+    let came = arrived.came(&to.url);
     let (mut whole, body) = arrived.into_parts(most)?;
     if cancel.is_cancelled() {
         return Ok(());
@@ -1235,6 +1236,7 @@ pub(super) fn show(
         images: shared.session.load.load_images,
         freeze_after: u32::try_from(shared.session.freeze_after.as_millis()).unwrap_or(u32::MAX),
         hides,
+        came,
     }))?;
     let coming = coming::Coming::start(None, body, process.port.clone(), process.arriving.clone(), mailbox.clone(), false, |part| match part {
         coming::Part::Bytes(bytes) => (0, Down::Data(bytes)),

@@ -141,6 +141,20 @@ impl Meta {
     }
 }
 
+/// How long a request took, for `performance`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Timed {
+    /// Microseconds from when the browser began until it was sent, and until the answer came.
+    pub sent: u32,
+    pub answered: u32,
+    /// The version of HTTP, as `lean_shell` numbers it.
+    pub protocol: u8,
+    /// Bytes on the wire, as sent, and decoded.
+    pub sizes: [u64; 3],
+    /// The document may know all that. If not, the rest is 0.
+    pub detailed: bool,
+}
+
 /// What came of a [`Want`], without the body.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Got {
@@ -157,6 +171,8 @@ pub struct Got {
     pub length: u32,
     /// It is the document of a frame.
     pub shown: Option<Shown>,
+    /// Not for a [`Want::stream`], whose end is not there yet, nor for a document.
+    pub timed: Option<Timed>,
 }
 
 fn text(from: &mut Reader<'_>, max: usize) -> Result<String, Fault> {
@@ -253,6 +269,13 @@ impl Got {
         to.list(&exposed, |to, e| to.text(e));
         to.u32(self.length);
         to.option(self.shown.as_ref(), |to, shown| shown.write(to));
+        to.option(self.timed, |to, timed| {
+            to.u32(timed.sent);
+            to.u32(timed.answered);
+            to.u8(timed.protocol);
+            timed.sizes.into_iter().for_each(|size| to.u64(size));
+            to.bool(timed.detailed);
+        });
     }
 
     pub(crate) fn read(from: &mut Reader<'_>) -> Result<Got, Fault> {
@@ -267,6 +290,9 @@ impl Got {
             exposed: from.list(MAX_HEADERS, "exposed", |from| text(from, 256))?,
             length: from.u32()?,
             shown: from.option(Shown::read)?,
+            timed: from.option(|from| {
+                Ok(Timed { sent: from.u32()?, answered: from.u32()?, protocol: from.u8()?, sizes: [from.u64()?, from.u64()?, from.u64()?], detailed: from.bool()? })
+            })?,
         })
     }
 }

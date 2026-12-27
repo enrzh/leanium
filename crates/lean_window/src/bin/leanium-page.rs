@@ -473,6 +473,7 @@ fn show(open: Open, body: Supplied, port: &Port, (messages, bell): (&Messages, m
     let fragment = open.made.as_ref().unwrap_or(&open.url).split_once('#').map(|(_, f)| f.to_owned());
     let whole = Whole { url: open.url, made: open.made, kind: open.kind, charset: open.charset, headers: open.headers, sandbox: open.sandbox, bytes: Vec::new() };
     let mut arrived = Arrived::from_supply(&client, whole, body, options)?;
+    arrived.set_came(open.came);
     let judge = arrived.judge();
     judge.expect_hiding(open.hides);
     connect(&judge, port, requests.clone());

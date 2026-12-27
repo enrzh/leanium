@@ -71,6 +71,9 @@ impl Arrived {
         let security = if far.is_some() { security } else { security.numbered(shown.document) };
         // It says so when the document goes, also if that never has a script.
         crate::far::guests::guest_of(&security);
+        if far.is_none() {
+            security.note_navigation(Instant::now(), got.status);
+        }
         Ok(Arrived {
             security,
             url: at,

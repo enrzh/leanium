@@ -104,7 +104,7 @@ impl Judge {
         let (request, options) = understood(want, upload)?;
         let destination = request.destination;
         // The page hears of refusals in its own process, not here.
-        let page = self.security.silent();
+        let (page, watch) = self.security.silent().watched();
         let done = run(&self.client, &page, &request, timeout, max, None, Some((options, true)))
             .map_err(|failure| failure.tell(&page, &request))?;
 
@@ -119,7 +119,8 @@ impl Judge {
         if response.body.len() > max {
             return Err("the response is too large".into());
         }
-        Ok(seen.got(response))
+        let (got, body) = seen.got(response);
+        Ok((Got { timed: watch.told(), ..got }, body))
     }
 
     /// The same for what script reads while it arrives. Every piece comes to `sink`; if
@@ -135,7 +136,8 @@ impl Judge {
         // This is kept here until all of it is there.
         let max = if checks_integrity(&request) { max.min(MAX_BODY_BACK) } else { max };
         let how = Carriage { cancel: cancel.clone(), patient: true, unhurried: false };
-        let page = self.security.silent();
+        // The process sees itself when it ends.
+        let (page, _) = self.security.silent().watched();
         let mut hidden = false;
         let parts: &mut dyn FnMut(Part) -> bool = &mut |part: Part| match part {
             Part::Head(done) => {
@@ -180,6 +182,7 @@ impl Seen {
             exposed: self.exposed,
             length: response.body.len() as u32,
             shown: None,
+            timed: None,
         };
         (got, response.body)
     }
@@ -364,6 +367,7 @@ pub(super) fn through(
     sink: Option<&mut dyn FnMut(Part) -> bool>,
 ) -> Result<SubresourceResponse, Failure> {
     let Some(ask) = BROKER.get() else { return refuse("there is no network") };
+    let began = Instant::now();
     // The browser judges by the document that it knows. One with another origin
     // must not borrow that.
     let Some(document) = page.document else {
@@ -441,14 +445,25 @@ pub(super) fn through(
         charset: got.charset,
     };
     let result = SubresourceResponse { response, tainting, redirected: got.redirected, exposed: got.exposed };
+    let head = Instant::now();
+    let note = |head, size| page.note_far_timing(request.url.as_str(), request.destination, began, got.timed, head, (&result.response, result.redirected, size));
+    if more.is_none() {
+        note(None, result.response.body.len());
+    }
     let unfollowed = options.redirect == FetchRedirect::Manual && tainting == Tainting::Opaque;
     page.note_response(request.destination, id, &result, &result.response.final_url, unfollowed);
     if let Some(sink) = sink {
         let mut wanted = sink(Part::Head(result.clone()));
-        let mut more = more;
+        let (mut more, mut size) = (more, 0_usize);
         while wanted {
-            let Some(piece) = more.as_mut().and_then(|next| next()) else { break };
-            wanted = sink(Part::Data(&piece.map_err(Failure::Network)?));
+            let Some(next) = &mut more else { break };
+            let Some(piece) = next() else {
+                note(Some(head), size);
+                break;
+            };
+            let piece = piece.map_err(Failure::Network)?;
+            size = size.saturating_add(piece.len());
+            wanted = sink(Part::Data(&piece));
         }
     }
     Ok(result)

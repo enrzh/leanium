@@ -2,10 +2,12 @@
 //! `performance.getEntriesByType('resource')` and `'navigation'`.
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
+use lean_ipc::want::Timed;
 use lean_js::{PerformanceRecord, RequestTiming};
-use lean_net::{Fetched, Response};
+use lean_net::{Fetched, NetProtocol, Response};
 
 use super::fetch::Destination;
 use super::origin::Origin;
@@ -56,6 +58,44 @@ pub(super) fn allows_timing(response: &Response, origin: &Origin, own: &str) -> 
     lean_style::Url::parse(&response.final_url).is_ok_and(|u| origin.is_origin_of(&u)) || names.any(|n| n == "*" || n == own)
 }
 
+/// The time of the one request that is made with this, for another process.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Watch(Arc<Mutex<Option<Timing>>>);
+
+/// By their numbers in [`Timed`].
+const PROTOCOLS: [NetProtocol; 4] = [NetProtocol::None, NetProtocol::Http1, NetProtocol::Http2, NetProtocol::Http3];
+
+impl Watch {
+    fn note(&self, timing: Timing) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(timing);
+    }
+
+    /// What the process of the document may know of it.
+    pub fn told(&self) -> Option<Timed> {
+        let timing = self.0.lock().unwrap_or_else(PoisonError::into_inner).take()?;
+        if !timing.detailed {
+            return Some(Timed::default());
+        }
+        let after = |t: Option<Instant>| t.map_or(0, |t| u32::try_from(t.saturating_duration_since(timing.start).as_micros()).unwrap_or(u32::MAX));
+        let protocol = PROTOCOLS.iter().position(|p| p.alpn() == timing.protocol).unwrap_or(0) as u8;
+        let sent = after(timing.request);
+        Some(Timed { sent, answered: after(timing.response).max(sent), protocol, sizes: timing.sizes, detailed: true })
+    }
+}
+
+fn initiator_of(to: Destination) -> &'static str {
+    match to {
+        Destination::Script | Destination::Module => "script",
+        Destination::Style => "link",
+        Destination::Image => "img",
+        Destination::Font => "css",
+        Destination::Media => "audio",
+        Destination::Object => "object",
+        Destination::Connect => "fetch",
+        Destination::Worker | Destination::WorkerImport => "other",
+    }
+}
+
 impl Timing {
     fn record(self, now: f64) -> RequestTiming {
         let at = |t: Instant| now - t.elapsed().as_secs_f64() * 1000.0;
@@ -79,20 +119,10 @@ impl Timing {
 impl PageSecurity {
     /// Notes a request that began at `start`, redirects included.
     pub(super) fn note_timing(&self, url: &str, to: Destination, start: Instant, done: &Fetched, detailed: bool) {
-        let initiator = match to {
-            Destination::Script | Destination::Module => "script",
-            Destination::Style => "link",
-            Destination::Image => "img",
-            Destination::Font => "css",
-            Destination::Media => "audio",
-            Destination::Object => "object",
-            Destination::Connect => "fetch",
-            Destination::Worker | Destination::WorkerImport => "other",
-        };
         let t = &done.timing;
         let timing = Timing {
             url: url.split('#').next().unwrap_or("").to_owned(),
-            initiator,
+            initiator: initiator_of(to),
             start,
             request: t.request_start,
             response: t.response_start,
@@ -102,6 +132,46 @@ impl PageSecurity {
             sizes: [t.transfer_size, t.encoded_body_size, t.decoded_body_size],
             detailed,
         };
+        match &self.watch {
+            Some(watch) => watch.note(timing),
+            None => self.note_done(url, timing),
+        }
+    }
+
+    /// The same document, for one request whose time is for its own process.
+    pub(super) fn watched(self) -> (PageSecurity, Watch) {
+        let watch = Watch::default();
+        (PageSecurity { watch: Some(watch.clone()), ..self }, watch)
+    }
+
+    /// In a page process: notes a request that the browser has made, all of which is here now.
+    /// `head` is when its head was here, if that came before.
+    pub(super) fn note_far_timing(&self, url: &str, to: Destination, start: Instant, timed: Option<Timed>, head: Option<Instant>, (response, redirected, size): (&Response, bool, usize)) {
+        let end = Instant::now();
+        // Without word from the browser it goes by the response.
+        let timed = timed.unwrap_or_else(|| {
+            let detailed = !redirected && allows_timing(response, self.origin(), &self.origin().to_string());
+            Timed { sizes: if detailed { [size as u64; 3] } else { [0; 3] }, detailed, ..Timed::default() }
+        });
+        // Nothing is later than the end.
+        let after = |micros: u32| start.checked_add(Duration::from_micros(micros.into())).map_or(end, |t| t.min(end));
+        let protocol = PROTOCOLS.get(usize::from(timed.protocol)).copied().unwrap_or(NetProtocol::None);
+        let timing = Timing {
+            url: url.split('#').next().unwrap_or("").to_owned(),
+            initiator: initiator_of(to),
+            start,
+            request: Some(after(timed.sent)),
+            response: Some(head.unwrap_or_else(|| after(timed.answered))),
+            end,
+            status: response.status,
+            protocol: protocol.alpn(),
+            sizes: timed.sizes,
+            detailed: timed.detailed,
+        };
+        self.note_done(url, timing);
+    }
+
+    fn note_done(&self, url: &str, timing: Timing) {
         let all = &mut *self.timings();
         match all.guesses.get_mut(url) {
             Some(guess) => *guess = Some(timing),
@@ -126,12 +196,17 @@ impl PageSecurity {
         }
     }
 
-    /// Notes the request for the document itself, whose head has just arrived.
     /// The status that the document came with.
     pub(super) fn status(&self) -> u16 {
         self.timings().navigation.as_ref().map_or(200, |n| n.status)
     }
 
+    /// How long ago the request for the document was made, in milliseconds.
+    pub(crate) fn waited(&self) -> u32 {
+        self.timings().navigation.as_ref().map_or(0, |n| u32::try_from(n.end.saturating_duration_since(n.start).as_millis()).unwrap_or(u32::MAX))
+    }
+
+    /// Notes the request for the document itself, whose head has just arrived.
     pub(crate) fn note_navigation(&self, start: Instant, status: u16) {
         let now = Instant::now();
         let navigation = Timing {
