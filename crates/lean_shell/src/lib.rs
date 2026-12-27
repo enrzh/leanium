@@ -30,6 +30,7 @@ mod arrive;
 pub mod bars;
 pub mod blocker;
 mod call_media;
+mod call_pictures;
 mod calls;
 mod canvas;
 mod clips;

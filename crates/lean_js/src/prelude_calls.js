@@ -255,9 +255,12 @@
 
     // ----- tracks -----
 
-    // What this browser sends and takes: sound, and nothing else yet.
-    const KINDS = { __proto__: null, audio: 0 };
-    const CODECS = { __proto__: null, audio: [{ mimeType: 'audio/opus', clockRate: 48000, channels: 2, sdpFmtpLine: 'minptime=10;useinbandfec=1' }], video: [] };
+    // What this browser sends and takes: sound, and pictures in what `lean_shell::call_pictures` makes and takes.
+    const KINDS = { __proto__: null, audio: 0, video: 0 };
+    const CODECS = { __proto__: null, audio: [{ mimeType: 'audio/opus', clockRate: 48000, channels: 2, sdpFmtpLine: 'minptime=10;useinbandfec=1' }], video: [
+      { mimeType: 'video/H264', clockRate: 90000, sdpFmtpLine: 'level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f' },
+      { mimeType: 'video/VP8', clockRate: 90000 },
+    ] };
     const MAX_LINES = 100;
     const senders = new WeakMap(), receivers = new WeakMap(), transceivers = new WeakMap();
     const media = () => (the('MediaStream'), internals.tracks);
@@ -728,6 +731,19 @@
       else if (isOffer) makeOffer(p, false, set, failed);
       else makeAnswer(p, set, failed);
     };
+    // Whether a description takes several qualities of a medium.
+    const takesLayers = (sdp, mid) => {
+      let isIt = false, takes = false;
+      for (const line of each(sdp.split('\n'))) {
+        const text = line.trim();
+        if (text.startsWith('m=')) {
+          if (isIt) return takes;
+          takes = false;
+        } else if (text === `a=mid:${mid}`) isIt = true;
+        else if (text.startsWith('a=simulcast:') && text.includes('recv')) takes = true;
+      }
+      return isIt && takes;
+    };
     const setRemote = (p, type, sdp, done, failed) => {
       const isOffer = type === 'offer';
       if (type === 'rollback' || type === 'pranswer') fail('NotSupportedError', `there is no ${type} of the other side`);
@@ -748,6 +764,13 @@
           p.pendingRemote = d;
           turn(p, 'have-remote-offer');
         } else {
+          for (const l of each(p.lines)) if (l.limits.length > 1 && l.mid !== null && !takesLayers(sdp, l.mid)) {
+            // Only one quality is taken: the best.
+            let best = l.limits[0];
+            for (const e of each(l.limits)) if ((e.scaleResolutionDownBy ?? 1) < (best.scaleResolutionDownBy ?? 1)) best = e;
+            const { rid, ...one } = best;
+            l.limits = [one];
+          }
           agree(p, p.pendingLocal, d);
         }
         if (p.signaling !== 'closed') heedAll(p, isOffer);
@@ -794,11 +817,15 @@
         return attempt(() => {
           const p = need(peers, this);
           const isOld = typeof options === 'function';
-          const { iceRestart, offerToReceiveAudio } = dictionary(isOld ? more : options, 'the options'), restart = !!iceRestart;
+          const { iceRestart, offerToReceiveAudio, offerToReceiveVideo } = dictionary(isOld ? more : options, 'the options'), restart = !!iceRestart;
           const promise = chain(p, (done, no) => {
             if (p.signaling !== 'stable' && p.signaling !== 'have-local-offer') wrongState(p);
-            // As older pages ask for sound.
-            if (offerToReceiveAudio && listFilter(p.lines, (l) => l.kind === 'audio' && !l.stopped).length === 0) newLine(p, 'audio', 'recvonly', null, [], [{ active: true }], false);
+            // As older pages ask for it.
+            const ask = (kind) => {
+              if (listFilter(p.lines, (l) => l.kind === kind && !l.stopped).length === 0) newLine(p, kind, 'recvonly', null, [], [{ active: true }], false);
+            };
+            if (offerToReceiveAudio) ask('audio');
+            if (offerToReceiveVideo) ask('video');
             makeOffer(p, restart, done, no);
           });
           return isOld ? orCalls(promise, options, failed) : promise;

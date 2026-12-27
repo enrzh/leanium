@@ -118,6 +118,8 @@ impl CallHost for Host {
         let shown = lean_sys::capture::allowed(lean_sys::current_job()).any();
         let call = self.calls.net.open(relayed, shown, Arc::new(move |news| match news {
             News::Frame(frame) => heard.frame(frame),
+            News::WantKey(mid, layer) => heard.want_key(&mid, &layer),
+            News::Rate(bits) => heard.rate(bits),
             news if is_for_script(&news) => hears(given(news.word())),
             _ => {}
         }))?;

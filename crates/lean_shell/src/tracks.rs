@@ -219,7 +219,7 @@ fn black((width, height): (u32, u32)) -> Picture {
 }
 
 /// The middle of a picture in another shape, made smaller; `None` if it has that size.
-fn shrunk(from: &Picture, (width, height): (u32, u32)) -> Option<Picture> {
+pub(crate) fn shrunk(from: &Picture, (width, height): (u32, u32)) -> Option<Picture> {
     if (from.width, from.height) == (width, height) || width == 0 || height == 0 {
         return None;
     }

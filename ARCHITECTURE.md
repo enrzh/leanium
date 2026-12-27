@@ -188,7 +188,8 @@ anything (`lean_sys::fence`). What they send is checked and bounded by `lean_ipc
   of this machine is a random name ending in `.local`. In the browser, script reaches it by `lean_js::calls` and `lean_shell/src/calls.rs`;
   a page process cannot start it yet, so pages there have no connections. Sound does not touch script: `lean_shell/src/call_media.rs` makes
   packets of Opus of a track with the encoder of the system (`lean_sys::aac::OpusEncoder`, only our own sound), and what comes goes through
-  `jitter.rs` to the fenced decoder and on to tracks. *Not built yet.*
+  `jitter.rs` to the fenced decoder and on to tracks. Pictures (`call_pictures.rs`) go out in H.264 of VideoToolbox (`lean_sys::encode`),
+  in up to three qualities as the network allows, and come in H.264 or VP8 through the same fenced decoder. *Not built yet.*
 - Camera and microphone (not a process): `lean_sys::capture` has the devices, one thread for each that is on, and turns on nothing
   for a page (its `Job`) that the window has not allowed (`lean_window/src/browser/capture.rs`: the question, the sign on the tab,
   the end). `lean_shell/src/tracks.rs` carries what they give to players (`live_play.rs`) and Web Audio; script sees numbers

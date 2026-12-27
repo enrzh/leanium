@@ -52,6 +52,7 @@ impl CallLine for Line {
             }
             // One that sends sound, and one that does not.
             5 if said.texts[0].contains("m=audio") => (self.ear)(word(2, &[1, 1, 1, 0], &["m0", "audio", "their-stream", "t"])),
+            5 if said.texts[0].contains("m=video") => (self.ear)(word(2, &[1, 0, 1, 0], &["m0", "video", "", ""])),
             5 if said.texts[0].contains("quiet") => (self.ear)(word(2, &[1, 0, 1, 0], &["m0", "audio", "", ""])),
             // An offer, or an answer.
             4 | 6 => (self.ear)(word(1, &[0], &[OFFER])),
@@ -254,6 +255,27 @@ fn sound_goes_both_ways() {
     assert_eq!(run(&mut js, "take()"), "recvonly,needed");
     run(&mut js, "var theirs = p.getReceivers()[0].track; p.close(); [theirs.readyState, t.readyState, p.getSenders().length].join()");
     assert_eq!(run(&mut js, "[theirs.readyState, t.readyState, p.getSenders().length].join()"), "ended,live,0");
+}
+
+#[test]
+fn pictures_in_several_qualities() {
+    let (mut js, net) = open();
+    let wire = |js: &mut JsRuntime, answer: &str| {
+        run(js, "var p = new RTCPeerConnection(); p.addTransceiver('video', { sendEncodings: [{ rid: 'l', scaleResolutionDownBy: 4 }, { rid: 'h', maxBitrate: 9e5 }] });
+            p.setLocalDescription().catch(sorry)");
+        rest(js);
+        run(js, &format!("p.setRemoteDescription({{ type: 'answer', sdp: '{answer}' }}).catch(sorry)"));
+        rest(js);
+        assert_eq!(run(js, "take()"), "");
+        net.wires.lock().unwrap().pop().unwrap()
+    };
+    let limits = |w: &lean_js::CallWire| w.limits.iter().map(|l| (l.name.clone(), l.scale, l.bits)).collect::<Vec<_>>();
+    let both = wire(&mut js, "m=video 9\\r\\na=mid:m0\\r\\na=simulcast:recv l;h\\r\\n");
+    assert_eq!(limits(&both), [("l".into(), 4.0, 0), ("h".into(), 1.0, 900_000)]);
+    // The other side does not know what that is.
+    let one = wire(&mut js, "m=video 9\\r\\na=mid:m0\\r\\n");
+    assert_eq!(limits(&one), [(String::new(), 1.0, 900_000)]);
+    assert_eq!(run(&mut js, "RTCRtpSender.getCapabilities('video').codecs.map((c) => c.mimeType).join()"), "video/H264,video/VP8");
 }
 
 #[test]

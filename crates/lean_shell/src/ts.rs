@@ -264,7 +264,7 @@ struct Film {
 }
 
 /// The units of a stream of H.264, without the marks between them.
-fn units(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub(crate) fn units(data: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mark = |from: usize| {
         let rest = data.get(from..)?;
         rest.windows(3).position(|w| w == [0, 0, 1]).map(|at| from + at)
@@ -427,7 +427,7 @@ impl Bits {
 
 /// Width and height of the pictures by a sequence parameter set (H.264,
 /// 7.3.2.1.1), as they are to be shown.
-fn size(sps: &[u8]) -> Option<(u32, u32)> {
+pub(crate) fn size(sps: &[u8]) -> Option<(u32, u32)> {
     let mut b = Bits::new(sps);
     let profile = b.take(8)?;
     b.take(16)?;

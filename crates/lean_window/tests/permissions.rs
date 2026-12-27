@@ -48,6 +48,13 @@ if (location.pathname === '/call') navigator.mediaDevices.getUserMedia({ audio: 
   const sender = a.addTrack(s.getTracks()[0], s);
   await a.setLocalDescription(); await b.setRemoteDescription(a.localDescription); await b.setLocalDescription(); await a.setRemoteDescription(b.localDescription);
 }).catch((e) => say(e));
+if (location.pathname === '/film') navigator.mediaDevices.getUserMedia({ video: true }).then(async (s) => {
+  const a = new RTCPeerConnection(), b = new RTCPeerConnection(), v = document.createElement('video');
+  for (const [from, to] of [[a, b], [b, a]]) from.onicecandidate = (e) => to.addIceCandidate(e.candidate);
+  b.ontrack = ({ track, streams }) => { v.muted = v.autoplay = true; v.srcObject = streams[0]; v.onresize = () => { v.onresize = null; say(`sees ${track.kind} ${v.videoWidth > v.videoHeight}`); }; };
+  a.addTransceiver(s.getTracks()[0], { streams: [s], sendEncodings: [{ rid: 'l', scaleResolutionDownBy: 4 }, { rid: 'h' }] });
+  await a.setLocalDescription(); await b.setRemoteDescription(a.localDescription); await b.setLocalDescription(); await a.setRemoteDescription(b.localDescription);
+}).catch((e) => say(e));
 if (location.pathname === '/awake') stay().catch((e) => say(e.name));
 if (location.pathname === '/early') read();
 if (location.pathname === '/write') write('early');
@@ -705,4 +712,16 @@ fn a_call_carries_sound() {
     t.answer(true);
     t.titled("1 hears audio true");
     t.until("the sign", |t| t.b.sounds() == [Sound::Microphone]);
+}
+
+/// Needs the same.
+#[test]
+fn a_call_carries_pictures() {
+    lean_sys::capture::make_up();
+    let at = serve();
+    let mut t = Bench::new(false, None);
+    t.open(&format!("{at}/film"));
+    t.asked(&format!("{at} wants to use your camera"));
+    t.answer(true);
+    t.titled("1 sees video true");
 }

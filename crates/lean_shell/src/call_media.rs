@@ -1,10 +1,11 @@
-//! Sound of a connection: from tracks through the encoder to the network, and from there through a
-//! [`Jitter`] and the fenced decoder to tracks. The process of the network packs and seals; here are
-//! whole packets of Opus. One thread takes care of what comes, for all media of a connection; it sleeps while
-//! nobody speaks. What is sent is made on the thread that brings it.
+//! The media of a connection. Pictures are in `call_pictures.rs`; here is the sound: from tracks through the encoder to
+//! the network, and from there through a [`Jitter`] and the fenced decoder to tracks. The process of the network packs
+//! and seals; here are whole packets of Opus. One thread takes care of what comes, for all media of a connection; it
+//! sleeps while nobody speaks. What is sent is made on the thread that brings it.
 
 use std::collections::BTreeMap;
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,7 @@ use lean_call::words::{Codec, Frame, Order, MAX_LINES, MAX_NAME};
 use lean_js::{CallLimit, CallWire, TrackEar};
 use lean_sys::aac::{self, Config, OpusEncoder};
 
+use crate::call_pictures::{desired, share, Show, Watch};
 use crate::jitter::{Jitter, Next, STEP};
 use crate::tracks::{number, Feed, Sink, Track, Tracks};
 
@@ -22,12 +24,14 @@ const TICK: Duration = Duration::from_millis(20);
 const REST: Duration = Duration::from_secs(30);
 /// A new decoder at most so often, if its process is lost.
 const AGAIN: Duration = Duration::from_secs(2);
+/// Bits in a second that the network carries before anything is known, as in `lean_call`.
+const START: u32 = 800_000;
 /// Bits in a second for a voice, if the page does not want less.
 const VOICE: u32 = 32_000;
 /// How Opus with one channel is described (RFC 7845, 5.1).
 const HEAD: &[u8] = b"OpusHead\x01\x01\0\0\x80\xbb\0\0\0\0\0";
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -41,8 +45,11 @@ struct Wire {
     receives: bool,
     feed: Arc<Feed>,
     talk: Arc<Talk>,
-    /// What is sent, with the number under which `talk` listens to it.
+    /// What is sent, with the number under which `talk` or `show` listens to it.
     source: Option<(u64, Arc<Track>)>,
+    show: Option<Arc<Show>>,
+    watch: Option<Watch>,
+    limits: Vec<CallLimit>,
 }
 
 impl Wire {
@@ -59,6 +66,9 @@ pub(crate) struct Media {
     wires: Mutex<BTreeMap<u32, Wire>>,
     say: Arc<OnceLock<Say>>,
     voices: Mutex<Option<SyncSender<Heard>>>,
+    /// Bits in a second that the network carries, as far as is known, and the share of each picture.
+    carries: AtomicU32,
+    share: Arc<AtomicU32>,
 }
 
 /// For the thread of the voices.
@@ -82,7 +92,7 @@ impl Media {
         let feed = Arc::<Feed>::default();
         tracks.feed(id, is_sound, &feed, ear);
         let talk = Arc::new(Talk { say: self.say.clone(), state: Mutex::default() });
-        wires.insert(line, Wire { mid: String::new(), is_sound, receives: false, feed, talk, source: None });
+        wires.insert(line, Wire { mid: String::new(), is_sound, receives: false, feed, talk, source: None, show: None, watch: None, limits: Vec::new() });
         true
     }
 
@@ -100,23 +110,77 @@ impl Media {
             self.hand(Heard::Stop(wanted.line));
         }
         wire.receives = wanted.receives;
-        wire.talk.settle(&wire.mid, wanted.limits);
+        if !wire.receives {
+            wire.watch = None;
+        }
+        wire.limits.clone_from(&wanted.limits);
+        if wire.is_sound {
+            wire.talk.settle(&wire.mid, wanted.limits);
+        } else {
+            if track.is_none() {
+                wire.leave();
+                wire.show = None;
+            } else if wire.show.is_none() {
+                wire.show = Show::start(self.say.clone(), self.share.clone()).map(Arc::new);
+            }
+            if let Some(show) = &wire.show {
+                show.settle(&wire.mid, wanted.limits);
+            }
+        }
         if wire.source.as_ref().map(|s| s.1.number) != track.as_ref().map(|t| t.number) {
             wire.leave();
             wire.source = track.map(|track| {
                 let key = number();
-                track.attach(key, wire.talk.clone());
+                match &wire.show {
+                    Some(show) => track.attach(key, show.clone()),
+                    None if track.is_sound => track.attach(key, wire.talk.clone()),
+                    None => {}
+                }
                 (key, track)
             });
+        }
+        let shown: Vec<u32> = wires.values().filter(|w| w.show.is_some()).map(|w| desired(&w.limits)).collect();
+        if let Some(say) = self.say.get().filter(|_| !shown.is_empty()) {
+            say(Order::Rate(shown.iter().fold(0, |a, b| a.saturating_add(*b))));
+        }
+        let carries = self.carries.load(Ordering::Relaxed);
+        self.share.store(share(if carries == 0 { START } else { carries }, shown.len()), Ordering::Relaxed);
+    }
+
+    /// The network says what it carries.
+    pub fn rate(&self, bits: u32) {
+        self.carries.store(bits, Ordering::Relaxed);
+        let count = lock(&self.wires).values().filter(|w| w.show.is_some()).count();
+        self.share.store(share(bits, count), Ordering::Relaxed);
+    }
+
+    /// The other side needs a picture that needs no other one.
+    pub fn want_key(&self, mid: &str, layer: &str) {
+        let show = lock(&self.wires).values().find(|w| w.mid == mid).and_then(|w| w.show.clone());
+        if let Some(show) = show {
+            show.want_key(layer);
         }
     }
 
     /// Something has come from the other side.
     pub fn frame(&self, frame: Frame) {
-        let found = lock(&self.wires).iter().find(|w| w.1.receives && w.1.mid == frame.mid).map(|(line, w)| (*line, w.is_sound, w.feed.clone()));
-        let Some((line, is_sound, feed)) = found else { return };
-        if is_sound && frame.codec == Codec::Opus {
-            self.hand(Heard::Packet(line, feed, frame));
+        let mut wires = lock(&self.wires);
+        let Some((line, wire)) = wires.iter_mut().find(|w| w.1.receives && w.1.mid == frame.mid) else { return };
+        let (line, feed) = (*line, wire.feed.clone());
+        match frame.codec {
+            Codec::Opus if wire.is_sound => {
+                drop(wires);
+                self.hand(Heard::Packet(line, feed, frame));
+            }
+            Codec::H264 | Codec::Vp8 if !wire.is_sound => {
+                if wire.watch.is_none() {
+                    wire.watch = Watch::start(feed, self.say.clone());
+                }
+                if !wire.watch.as_mut().is_some_and(|w| w.put(frame)) {
+                    wire.watch = None;
+                }
+            }
+            _ => {}
         }
     }
 
