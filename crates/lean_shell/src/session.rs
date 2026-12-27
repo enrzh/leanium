@@ -434,6 +434,8 @@ pub enum Command {
     /// The user looks for a text: [`Update::Found`]. With an empty one the
     /// search ends. The page learns nothing of it.
     Find(String),
+    /// Read the selection for Find, without a copy event.
+    FindSelection,
     /// Goes to the next match, or the one before: opens what it is in, after a
     /// `beforematch`, and scrolls there.
     FindNext {
@@ -613,6 +615,8 @@ pub enum Update {
     Evaluated(Result<String, String>),
     /// How the search of the user stands, also when the page has changed.
     Found(Found),
+    /// Answer to the user's request to use the selection for Find.
+    FindSelection(String),
     /// The answer to [`Command::Contains`].
     Contains(bool),
     /// The answer to [`Command::Block`]: where that is in the window.
@@ -1339,6 +1343,7 @@ pub struct PageSession<'a> {
     late_target: bool,
     /// The user looks for text.
     search: Option<find::Search>,
+    last_match: Option<(std::sync::Arc<str>, usize)>,
     framed: bool,
     /// What the link to this page is about, until the page is there, and where
     /// that is until the user does something.
@@ -1570,6 +1575,7 @@ impl<'a> PageSession<'a> {
             met: false,
             late_target: false,
             search: None,
+            last_match: None,
             framed: *framed,
             passages,
             passage: None,
@@ -2589,6 +2595,10 @@ impl<'a> PageSession<'a> {
                 self.after_script();
             }
             Command::ExtensionIn { frame, text } => self.tell_frame(frame, text),
+            Command::FindSelection => {
+                let text = self.selection_for_find();
+                self.updates.push(Update::FindSelection(text));
+            }
             Command::Find(what) => self.find(&what),
             Command::FindNext { back } => self.find_next(back),
             Command::Look { scale, left, top } => {

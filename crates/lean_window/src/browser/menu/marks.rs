@@ -83,7 +83,20 @@ impl Browser {
     }
 
     pub(in crate::browser) fn open_star_menu(&mut self, url: String) {
-        let entries = vec![entry("Edit Bookmark", MarkDeed::Edit(url.clone())), entry("Remove Bookmark", MarkDeed::Remove(url)), entry("All Bookmarks", MarkDeed::All)];
+        let (edit, remove, all) = if self.home_store().german {
+            (
+                "Lesezeichen bearbeiten",
+                "Lesezeichen entfernen",
+                "Alle Lesezeichen",
+            )
+        } else {
+            ("Edit Bookmark", "Remove Bookmark", "All Bookmarks")
+        };
+        let entries = vec![
+            entry(edit, MarkDeed::Edit(url.clone())),
+            entry(remove, MarkDeed::Remove(url)),
+            entry(all, MarkDeed::All),
+        ];
         self.take_keyboard();
         self.show_menu(About::Window, (self.size.0 as f32 / self.scale, self.top()), entries);
     }

@@ -260,3 +260,24 @@ fn releases_go_where_the_press_went() {
 fn nothing_is_searched_elsewhere_by_default() {
     assert!(Options::default().search_url.starts_with("http://127.0.0.1:"));
 }
+
+#[test]
+fn selection_then_next_resumes_after_escape() {
+    let url = serve(vec![(
+        "/",
+        "<input value=needle><p>needle needle needle</p><script>document.title='ready'</script>"
+            .into(),
+    )]);
+    let mut t = Bench::at(&(url + "/"));
+    t.click(10.0, HEIGHT + 8.0);
+    t.primary("a", false);
+    t.primary("e", false);
+    t.primary("g", false);
+    t.finds(3, Some(0));
+    t.key("Escape");
+    t.primary("g", false);
+    t.finds(3, Some(1));
+    t.key("Escape");
+    t.primary("g", true);
+    t.finds(3, Some(0));
+}

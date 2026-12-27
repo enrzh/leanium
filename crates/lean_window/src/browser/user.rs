@@ -32,6 +32,8 @@ pub(super) struct State {
     at: Option<usize>,
     /// The text they were found for.
     typed: String,
+    #[cfg(target_os = "macos")]
+    requested_default: bool,
     notice: Option<(String, Instant)>,
     /// What was written in the address bar for the user, and where it leads.
     whole: Option<(String, String)>,
@@ -52,6 +54,10 @@ impl State {
 
     pub(super) fn keeps_at(&self) -> Option<Instant> {
         self.keep_at
+    }
+
+    pub(super) fn chosen(&self) -> Option<String> {
+        self.found.get(self.at?).map(|pair| pair.0.clone())
     }
 
     /// Where this text leads if it was completed.
@@ -90,16 +96,15 @@ impl Browser {
         self.user.notice = Some((text, Instant::now() + NOTICE));
     }
 
-    /// Keeps the page as a bookmark, or removes the one there is.
+    /// Keeps the page as a bookmark, or offers to edit the one there is.
     pub(super) fn bookmark_page(&mut self) {
         let Some((url, title)) = self.shown().map(|s| (s.info.url.clone(), s.info.title.clone())) else { return };
+        if self.home_store().bookmarks.contains(&url) {
+            return self.open_star_menu(url);
+        }
         let (done, kept) = {
             let mut store = self.home_store();
-            let done = if store.bookmarks.remove(&url) {
-                Some("Bookmark removed")
-            } else {
-                store.bookmarks.add(&url, &title, "").then_some("Bookmark added")
-            };
+            let done = store.bookmarks.add(&url, &title, "").then_some("Bookmark added");
             (done, done.is_none() || store.keep_bookmarks(self.home_profile()))
         };
         let note = if kept { "" } else { " (until this window closes)" };
@@ -147,6 +152,14 @@ impl Browser {
                     }
                     good
                 }
+                "default-zoom" => {
+                    let Some(percent) = crate::zoom::percent(value) else {
+                        return false;
+                    };
+                    store.settings.default_zoom = Some(percent);
+                    (self.waker)();
+                    true
+                }
                 "restore-tabs" if matches!(value, "on" | "off") => {
                     store.settings.restore_tabs = value == "on";
                     true
@@ -175,11 +188,31 @@ impl Browser {
             self.tell("That is no setting".into());
             return false;
         };
+        if key == "default-zoom" {
+            self.default_zoom = crate::zoom::percent(value);
+        }
         if key == "search" && !value.is_empty() {
             self.options.search_url = value.to_owned();
         }
         self.tell(if kept { "Setting saved".into() } else { "Set until this window closes".into() });
         true
+    }
+
+    /// Consumed only by an interactive window.
+    #[cfg(target_os = "macos")]
+    pub fn take_default_request(&mut self) -> bool {
+        std::mem::take(&mut self.user.requested_default)
+    }
+
+    /// Check again when returning from System Settings or an AppKit prompt.
+    #[cfg(target_os = "macos")]
+    pub fn refresh_default_browser(&mut self, now: Instant) {
+        if self.url() == "about:settings"
+            && !self.loading()
+            && lean_sys::default_browser() != self.home_store().default_browser
+        {
+            self.reload(false, now);
+        }
     }
 
     /// Takes the form of `about:settings`. Only the page that the window has
@@ -193,6 +226,17 @@ impl Browser {
             t.shown.as_ref().is_some_and(|s| s.info.url == "about:settings") && t.history.current().is_some_and(|e| e.initiator.is_none())
         });
         let Some(url) = Url::parse(&to.url).ok().filter(|_| ours) else { return false };
+        #[cfg(target_os = "macos")]
+        if to.url == format!("{FORM}?default-browser=yes") {
+            if index == self.active
+                && self.in_front
+                && to.initiator.as_ref().is_some_and(|i| i.form.is_some())
+                && self.home_store().default_browser == Some(false)
+            {
+                self.user.requested_default = true;
+            }
+            return true;
+        }
         let mut pairs: Vec<(String, String)> = Vec::new();
         for (key, value) in url.query_pairs().take(16) {
             // The checkbox comes after what says that it is off.
@@ -461,4 +505,13 @@ impl Browser {
 
 fn seconds() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO).as_secs()
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn the_address_bar_cannot_request_a_default_browser_change() {
+    let mut b = Browser::new(Default::default(), (600, 400), 1.0, std::sync::Arc::new(|| {}));
+    b.home_store().default_browser = Some(false);
+    assert!(!b.set("default-browser", "yes"));
+    assert!(!b.take_default_request());
 }

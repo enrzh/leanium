@@ -19,6 +19,13 @@ use objc2::{class, ffi, msg_send, sel, MainThreadMarker};
 pub enum AppEvent {
     /// An `http`, `https` or `file` URL to open.
     Open(String),
+    /// Show the bookmark manager.
+    Bookmarks,
+    /// The system answered the request for a default browser.
+    DefaultAnswered {
+        /// HTTPS succeeded and HTTP may still need registration.
+        check_http: bool,
+    },
     /// A menu item: the shortcut with the Command key that means the same.
     Shortcut {
         /// The key.
@@ -39,6 +46,7 @@ const LONGEST_URL: usize = 64 * 1024;
 const SHIFTED: isize = 1 << 24;
 /// The tag of Quit.
 const QUIT: isize = 1 << 25;
+const BOOKMARKS: isize = QUIT + 1;
 
 const SHIFT_MASK: usize = 1 << 17;
 const COMMAND_MASK: usize = 1 << 20;
@@ -110,6 +118,9 @@ fn accepted(url: &str) -> bool {
 }
 
 fn shortcut_of(tag: isize) -> Option<AppEvent> {
+    if tag == BOOKMARKS {
+        return Some(AppEvent::Bookmarks);
+    }
     if tag == QUIT {
         return Some(AppEvent::Quit);
     }
@@ -287,6 +298,9 @@ pub fn watch_app(wake: Box<dyn Fn() + Send + Sync>) -> bool {
     added
 }
 
+mod handlers;
+pub use handlers::{default_browser, request_default_browser};
+
 /// An item of a menu: title, key, with Shift.
 type Item = (&'static str, char, bool);
 
@@ -315,6 +329,7 @@ const MENUS: [(&str, &[Item]); 5] = [
             ("Paste", 'v', false),
             ("Select All", 'a', false),
             ("Find\u{2026}", 'f', false),
+            ("Use Selection for Find", 'e', false),
             ("Find Next", 'g', false),
             ("Find Previous", 'g', true),
         ],
@@ -327,6 +342,7 @@ const MENUS: [(&str, &[Item]); 5] = [
             ("Actual Size", '0', false),
             ("Zoom In", '+', false),
             ("Zoom Out", '-', false),
+            ("Toggle Toolbar in Full Screen", 'f', true),
             ("Downloads", 'j', true),
         ],
     ),
@@ -343,7 +359,8 @@ const MENUS: [(&str, &[Item]); 5] = [
         "Bookmarks",
         &[
             ("Bookmark This Page", 'd', false),
-            ("Show All Bookmarks", 'b', true),
+            ("Bookmark All Tabs", 'd', true),
+            ("Toggle Bookmarks Bar", 'b', true),
         ],
     ),
 ];
@@ -455,12 +472,55 @@ pub fn add_menus() {
     };
     take_over_quit(&bar, &delegate);
     add_settings(&bar, &delegate);
-    for (title, items) in MENUS {
+    let german = crate::languages().first().is_some_and(|s| {
+        s.split(['-', '_'])
+            .next()
+            .is_some_and(|l| l.eq_ignore_ascii_case("de"))
+    });
+    let local = |en: &'static str, de: &'static str| if german { de } else { en };
+    for (kind, items) in MENUS {
+        let title = match kind {
+            "View" => local(kind, "Darstellung"),
+            "Bookmarks" => local(kind, "Lesezeichen"),
+            _ => kind,
+        };
         let list = menu(title);
-        for item in items {
-            let item = shortcut_item(item, &delegate);
+        for &(name, key, shift) in items {
+            let name = match (key, shift) {
+                ('f', true) => local(name, "Symbolleiste im Vollbild ein-/ausblenden"),
+                ('e', false) => local(name, "Auswahl für Suche übernehmen"),
+                ('d', true) => local(name, "Lesezeichen für alle Tabs erstellen"),
+                ('b', true) => local(name, "Lesezeichenleiste ein-/ausblenden"),
+                _ => name,
+            };
+            let item = shortcut_item(&(name, key, shift), &delegate);
             // SAFETY: a new item goes into a live menu, on the main thread.
             let _: () = unsafe { msg_send![&*list, addItem: &*item] };
+        }
+        if kind == "View" {
+            let full = menu_item(
+                local("Toggle Full Screen", "Vollbild ein-/ausschalten"),
+                Some(sel!(toggleFullScreen:)),
+                "f",
+            );
+            // SAFETY: standard responder action sent to the key window, Control-Command-F.
+            unsafe {
+                let _: () =
+                    msg_send![&*full, setKeyEquivalentModifierMask: COMMAND_MASK | (1usize << 18)];
+                let _: () = msg_send![&*list, addItem: &*full];
+            }
+        }
+        if kind == "Bookmarks" {
+            let manager = shortcut_item(
+                &(local("Bookmark Manager", "Lesezeichenmanager"), 'b', false),
+                &delegate,
+            );
+            // SAFETY: same target as other shortcuts, with Option-Command-B.
+            unsafe {
+                let _: () = msg_send![&*manager, setKeyEquivalentModifierMask: COMMAND_MASK | (1usize << 19)];
+                let _: () = msg_send![&*manager, setTag: BOOKMARKS];
+                let _: () = msg_send![&*list, addItem: &*manager];
+            }
         }
         add_menu(&bar, &list, title);
     }
@@ -503,6 +563,10 @@ mod tests {
                 shift: false
             })
         );
+        assert_eq!(shortcut_of(BOOKMARKS), Some(AppEvent::Bookmarks));
+        assert!(MENUS
+            .iter()
+            .any(|(title, items)| *title == "View" && items.iter().any(|i| i.1 == 'f' && i.2)));
         assert_eq!(shortcut_of(QUIT), Some(AppEvent::Quit));
         assert_eq!(shortcut_of(0xd800), None);
     }

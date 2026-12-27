@@ -80,7 +80,7 @@ usage: leanium-window [OPTIONS] [URL]
 
 Cmd+N opens another window, Cmd+Shift+N a private one: that knows nothing of
 the others and keeps nothing.
-In the address bar: Cmd+D (Ctrl+D) keeps a bookmark or removes it,
+In the address bar: Cmd+D (Ctrl+D) keeps a bookmark or offers to edit it,
 about:history lists the pages that were seen, about:bookmarks lists them, about:bookmarks?import=FILE reads an exported
 bookmarks file, about:settings shows the settings,
 about:passwords the saved passwords. Cmd++, Cmd+- and Cmd+0
@@ -844,6 +844,27 @@ impl App {
     fn serve(&mut self, el: &ActiveEventLoop, now: Instant) {
         for event in lean_sys::take_app_events() {
             match event {
+                lean_sys::AppEvent::Bookmarks => {
+                    if let Some(o) = self.windows.last_mut() {
+                        o.browser.key(
+                            &Key::Text("b".into()),
+                            Mods {
+                                meta: true,
+                                alt: true,
+                                ..Mods::default()
+                            },
+                            now,
+                        );
+                    }
+                }
+                lean_sys::AppEvent::DefaultAnswered { check_http } => {
+                    if !cfg!(test) && check_http && self.runner.is_none() {
+                        lean_sys::request_default_browser(true);
+                    }
+                    for o in &mut self.windows {
+                        o.browser.refresh_default_browser(now);
+                    }
+                }
                 lean_sys::AppEvent::Open(url) => {
                     // Other programs know nothing of private windows, so what they open is not for those.
                     let Some(house) = self.house.clone() else { continue };
@@ -1043,6 +1064,7 @@ impl Open {
         let down = mac::room_for_menus(&self.browser, &self.window, self.down);
         if down != self.down && self.surface.as_mut().is_some_and(|s| s.move_down(down)) {
             self.down = down;
+            self.browser.reveal_toolbar(down > 0.0, Instant::now());
         }
     }
 
@@ -1055,6 +1077,14 @@ impl Open {
         // A moving page is advanced once per frame.
         if !o.browser.moving() || now >= o.frame_due {
             o.browser.update(now);
+        }
+        #[cfg(target_os = "macos")]
+        if !cfg!(test)
+            && o.browser.take_default_request()
+            && app.runner.is_none()
+            && o.window.has_focus()
+        {
+            lean_sys::request_default_browser(false);
         }
         #[cfg(target_os = "macos")]
         if o.reader.as_mut().is_some_and(|r| !r.serve(&mut o.browser, now)) {
@@ -1134,6 +1164,7 @@ impl Open {
         }
         // The user can leave with the window as well.
         let there = o.window.fullscreen().is_some();
+        o.browser.set_window_fullscreen(there, now);
         if matches!(o.full, Full::There | Full::Was) && !there {
             o.browser.leave_fullscreen();
         }
@@ -1330,6 +1361,10 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::CloseRequested => keep = !b.may_close(now),
             WindowEvent::Focused(on) => {
                 b.set_in_front(on);
+                #[cfg(target_os = "macos")]
+                if on {
+                    b.refresh_default_browser(now);
+                }
                 #[cfg(target_os = "macos")]
                 if let Some(r) = &mut o.reader {
                     r.set_focused(on);

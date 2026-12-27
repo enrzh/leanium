@@ -39,6 +39,7 @@ pub(crate) struct Settings {
     /// Opened when the window starts without anything else to show.
     pub start_page: Option<String>,
     pub restore_tabs: bool,
+    pub default_zoom: Option<u16>,
     /// Pages in processes of their own; `None` as [`PAGE_PROCESSES`] says. Counts from
     /// the next start.
     pub page_processes: Option<bool>,
@@ -55,6 +56,9 @@ impl Settings {
             if let Some(v) = value {
                 out.push_str(&format!("{key} {v}\n"));
             }
+        }
+        if let Some(percent) = self.default_zoom {
+            out.push_str(&format!("default-zoom {percent}\n"));
         }
         if self.restore_tabs {
             out.push_str("restore-tabs on\n");
@@ -82,6 +86,7 @@ impl Settings {
             match key {
                 "search" => s.search = Some(value.to_owned()).filter(|v| v.contains("%s")),
                 "start-page" => s.start_page = Some(value.to_owned()),
+                "default-zoom" => s.default_zoom = crate::zoom::percent(value),
                 "restore-tabs" => s.restore_tabs = value == "on",
                 "page-processes" => s.page_processes = as_switch(value),
                 "webgl" => s.webgl = value == "on",
@@ -105,6 +110,8 @@ fn as_switch(value: &str) -> Option<bool> {
 #[derive(Default)]
 pub(crate) struct Store {
     pub settings: Settings,
+    pub german: bool,
+    pub default_browser: Option<bool>,
     pub bookmarks: Bookmarks,
     pub visits: Visits,
     pub zooms: Zooms,
@@ -137,6 +144,8 @@ impl Store {
         let marks = profile.read_own("bookmarks", bookmarks::MAX_FILE).map(|b| Bookmarks::parse(&b));
         Store {
             settings: settings.unwrap_or_default(),
+            german: false,
+            default_browser: None,
             bookmarks: marks.unwrap_or_default(),
             visits: Visits::load(profile),
             zooms: Zooms::load(profile),
@@ -191,6 +200,30 @@ impl Store {
         }
     }
 
+    fn browser_section(&self) -> String {
+        let (yes, no, button, unavailable) = if self.german {
+            (
+                "Leanium ist der Standardbrowser.",
+                "Leanium ist nicht der Standardbrowser.",
+                "Als Standardbrowser festlegen",
+                "Standardbrowser nicht verfügbar.",
+            )
+        } else {
+            (
+                "Leanium is your default browser.",
+                "Leanium is not your default browser.",
+                "Make default",
+                "Default browser unavailable.",
+            )
+        };
+        match self.default_browser {
+            Some(true) => format!("<p>{yes}</p>"),
+            Some(false) => format!("<form method=get action=\"{FORM}\"><p>{no} <button name=default-browser value=yes>{button}</button></p></form>"),
+            None if cfg!(target_os = "macos") => format!("<p>{unavailable}</p>"),
+            None => String::new(),
+        }
+    }
+
     fn settings_page(&self) -> String {
         let s = &self.settings;
         let field = |label: &str, name: &str, value: Option<&str>, hint: &str| {
@@ -200,13 +233,28 @@ impl Store {
                 escape(hint)
             )
         };
+        let label = if self.german {
+            "Standardzoom"
+        } else {
+            "Default zoom"
+        };
+        let mut zoom = format!("<p><label>{label} <select name=default-zoom>");
+        for step in crate::zoom::STEPS {
+            let selected = if step == s.default_zoom.unwrap_or(crate::zoom::USUAL) {
+                " selected"
+            } else {
+                ""
+            };
+            zoom.push_str(&format!("<option value={step}{selected}>{step}%</option>"));
+        }
+        zoom.push_str("</select></label></p>");
         let on = if s.restore_tabs { " checked" } else { "" };
         let apart = if s.page_processes.unwrap_or(PAGE_PROCESSES) { " checked" } else { "" };
         let webgl = if s.webgl { " checked" } else { "" };
         let bar = if s.bookmark_bar { " checked" } else { "" };
         data_url(&format!(
             "<!doctype html><meta charset=utf-8><title>Settings</title>{STYLE}<main><h1>Settings</h1>\
-             <form method=get action=\"{FORM}\">{}{}\
+             <form method=get action=\"{FORM}\">{}{}{zoom}\
              <p><input type=hidden name=restore-tabs value=off>\
              <label><input type=checkbox name=restore-tabs value=on{on}> Open the last tabs again</label></p>\
              <p><input type=hidden name=bookmark-bar value=off>\
@@ -218,7 +266,7 @@ impl Store {
              <p><button>Save</button></p></form>{}{}</main>",
             field("Search engine", "search", s.search.as_deref(), "default; else https://host/?q=%s"),
             field("Start page", "start-page", s.start_page.as_deref(), "new tab"),
-            self.permissions.list(),
+            self.browser_section() + &self.permissions.list(),
             self.updates.as_ref().map(|u| u.section()).unwrap_or_default() + &self.filters.section() + &self.extensions.section() + &self.password_list() + &self.bookmark_list() + &self.visit_list(),
         ))
     }
@@ -267,11 +315,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_non_default_installation_offers_the_button() {
+        let mut store = Store::default();
+        for german in [true, false] {
+            store.german = german;
+            for state in [None, Some(true), Some(false)] {
+                store.default_browser = state;
+                let html = store.browser_section();
+                assert_eq!(html.contains("name=default-browser"), state == Some(false));
+                if state.is_some() {
+                    assert!(html.contains(if german {
+                        "Standardbrowser"
+                    } else {
+                        "default browser"
+                    }));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn settings_come_back() {
         let s = Settings {
             search: Some("https://s.test/?q=%s".into()),
             start_page: Some("https://a.test/".into()),
             restore_tabs: true,
+            default_zoom: Some(125),
             page_processes: None,
             webgl: true,
             bookmark_bar: true,

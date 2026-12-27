@@ -97,6 +97,12 @@ impl Bench {
         self.click((r.x + 4.0 - dx) * by, (r.y + r.height / 2.0 - dy) * by + self.b.top());
     }
 
+    fn marks_menu(&mut self) {
+        self.b.pointer_moved(590.0, HEIGHT + 14.0);
+        self.b.secondary(true, Mods::default(), Instant::now());
+        self.b.secondary(false, Mods::default(), Instant::now());
+    }
+
     fn menu(&self) -> Vec<String> {
         self.b.menu().expect("a menu").into_iter().map(|e| e.0).collect()
     }
@@ -131,9 +137,10 @@ fn the_bar_is_there_when_the_user_wants_it() {
     t.key("cmd+d");
     let high = t.b.page_area().h;
     assert_eq!(t.b.top(), HEIGHT);
-    t.key("cmd+alt+b");
-    assert_eq!(t.menu(), ["one", "All Bookmarks", "Show Bookmark Bar"]);
-    assert!(t.b.choose_menu("Show Bookmark Bar", Instant::now()));
+    t.key("cmd+d");
+    assert_eq!(t.menu()[0], "Edit Bookmark");
+    t.key("escape");
+    t.key("cmd+shift+b");
     t.settle();
     assert_eq!((t.b.top(), t.b.page_area().h), (HEIGHT + MARKS, high - MARKS as i32));
 
@@ -162,8 +169,7 @@ fn bookmarks_are_put_in_order_by_dragging() {
         t.open(&format!("{site}/{page}"));
         t.key("cmd+d");
     }
-    t.key("cmd+alt+b");
-    assert!(t.b.choose_menu("Show Bookmark Bar", Instant::now()));
+    t.key("cmd+shift+b");
     t.settle();
     let y = HEIGHT + 14.0;
     let drag = |t: &mut Bench, from: f32, to: (f32, f32), escape: bool| {
@@ -180,7 +186,7 @@ fn bookmarks_are_put_in_order_by_dragging() {
         t.step();
     };
     let order = |t: &mut Bench| {
-        t.key("cmd+alt+b");
+        t.marks_menu();
         let all = t.menu()[..3].join(" ");
         t.key("escape");
         all
@@ -219,15 +225,17 @@ fn a_bookmark_is_changed_and_removed_in_the_list() {
     t.key("enter");
     t.until("the list", |b| b.title() == "Bookmarks");
     t.settle();
-    t.key("cmd+alt+b");
+    t.key("cmd+shift+b");
+    t.settle();
+    t.marks_menu();
     assert_eq!(t.menu()[0], "w \u{25b8}");
     assert!(t.b.choose_menu("w", Instant::now()));
     assert_eq!(t.menu()[0], "onex");
     t.key("escape");
     t.link("Remove");
     t.settle();
-    t.key("cmd+alt+b");
-    assert_eq!(t.menu(), ["All Bookmarks", "Show Bookmark Bar"]);
+    t.marks_menu();
+    assert_eq!(t.menu(), ["All Bookmarks", "Hide Bookmark Bar"]);
 }
 
 #[test]
@@ -240,4 +248,25 @@ fn a_page_cannot_change_bookmarks() {
     t.b.navigate("https://settings.leanium.invalid/?remove-bookmark=x&bookmark-bar=on", Instant::now());
     t.step();
     assert_eq!(t.b.top(), HEIGHT);
+}
+
+#[test]
+fn shortcuts_save_tabs_together_and_show_the_manager() {
+    let site = serve();
+    let mut t = Bench::new(Options::default());
+    for name in ["one", "two", "three", "four"] {
+        t.b.open_tab(&format!("{site}/{name}"), false, Instant::now());
+        t.settle();
+    }
+    t.key("cmd+shift+d");
+    t.key("cmd+shift+b");
+    t.settle();
+    t.click(20.0, HEIGHT + 14.0);
+    assert_eq!(t.menu(), ["one", "two", "three", "four", "All Bookmarks"]);
+    t.key("escape");
+    t.key("cmd+shift+b");
+    t.settle();
+    assert_eq!(t.b.top(), HEIGHT);
+    t.key("cmd+alt+b");
+    t.until("manager", |b| b.title() == "Bookmarks");
 }
