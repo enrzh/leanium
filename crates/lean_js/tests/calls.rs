@@ -76,7 +76,7 @@ fn open() -> (JsRuntime, Arc<Net>) {
     let net = Arc::<Net>::default();
     let doc = lean_dom::parse_html(b"<p>", None);
     let mut js = JsRuntime::new(JsConfig::default(), Box::new(Host(net.clone())), doc, "https://example.com/").unwrap();
-    run(&mut js, "var got = [], note = (v) => { got.push(v) }, sorry = (e) => { got.push(e.name) }, take = () => { const all = got.join(); got = []; return all };");
+    run(&mut js, "var got = [], note = (v) => { got[got.length] = v }, sorry = (e) => note(e.name), take = () => { const all = got.join(); got = []; return all };");
     (js, net)
 }
 
@@ -187,17 +187,17 @@ fn one_who_answers() {
 fn nonsense_is_refused_and_costs_nothing() {
     let (mut js, net) = open();
     check(&mut js, &[
-        ("var name = (f) => { try { f(); return 'ok' } catch (e) { return e.name } }; name(() => RTCPeerConnection())", "TypeError"),
-        ("name(() => new RTCPeerConnection({ iceServers: [{ urls: 'http://a' }] }))", "SyntaxError"),
-        ("name(() => new RTCPeerConnection({ iceServers: [{ urls: 'turn:a' }] }))", "InvalidAccessError"),
-        ("name(() => new RTCPeerConnection({ iceTransportPolicy: 'none' }))", "TypeError"),
-        ("name(() => new RTCDataChannel())", "TypeError"),
-        ("name(() => new RTCIceCandidate({ candidate: '' }))", "TypeError"),
-        ("name(() => new RTCSessionDescription({ type: 'x' }))", "TypeError"),
+        ("var nameOf = (f) => { try { f(); return 'ok' } catch (e) { return e.name } }; nameOf(() => RTCPeerConnection())", "TypeError"),
+        ("nameOf(() => new RTCPeerConnection({ iceServers: [{ urls: 'http://a' }] }))", "SyntaxError"),
+        ("nameOf(() => new RTCPeerConnection({ iceServers: [{ urls: 'turn:a' }] }))", "InvalidAccessError"),
+        ("nameOf(() => new RTCPeerConnection({ iceTransportPolicy: 'none' }))", "TypeError"),
+        ("nameOf(() => new RTCDataChannel())", "TypeError"),
+        ("nameOf(() => new RTCIceCandidate({ candidate: '' }))", "TypeError"),
+        ("nameOf(() => new RTCSessionDescription({ type: 'x' }))", "TypeError"),
         ("new RTCIceCandidate({ candidate: 'candidate:7 1 UDP 5 1.2.3.4 9 typ srflx raddr 0.0.0.0 rport 0', sdpMid: 'a' }).relatedAddress", "0.0.0.0"),
-        ("name(() => new RTCPeerConnection().createDataChannel('a', { negotiated: true }))", "TypeError"),
-        ("name(() => new RTCPeerConnection().createDataChannel('a', { maxRetransmits: 1, maxPacketLifeTime: 1 }))", "TypeError"),
-        ("name(() => RTCPeerConnection.prototype.close.call({}))", "TypeError"),
+        ("nameOf(() => new RTCPeerConnection().createDataChannel('a', { negotiated: true }))", "TypeError"),
+        ("nameOf(() => new RTCPeerConnection().createDataChannel('a', { maxRetransmits: 1, maxPacketLifeTime: 1 }))", "TypeError"),
+        ("nameOf(() => RTCPeerConnection.prototype.close.call({}))", "TypeError"),
         ("'addTrack' in RTCPeerConnection.prototype", "false"),
         ("[new RTCPeerConnection().localDescription, new RTCPeerConnection().getSenders().length].join()", ",0"),
     ]);

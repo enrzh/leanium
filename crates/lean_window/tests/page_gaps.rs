@@ -373,7 +373,7 @@ onload = async () => {
 #[test]
 fn a_page_knows_how_long_its_requests_took_and_who_led_to_it() {
     let mut t = Bench::new(vec![
-        ("/", "text/html", b"<!doctype html><title>first</title><a id=a href='/two'>two</a>".to_vec()),
+        ("/", "text/html", b"<!doctype html><title>first</title><a id=a href='/two'>two</a><script>0</script>".to_vec()),
         ("/two", "text/html", format!("<!doctype html>{TIMED}").into_bytes()),
         ("/x.js", "text/javascript", b"window.x = 1".to_vec()),
         ("/data", "text/plain", b"some words".to_vec()),
