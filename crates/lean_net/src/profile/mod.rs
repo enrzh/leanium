@@ -300,6 +300,7 @@ enum Kind {
 }
 
 enum Job {
+    Retire(&'static str),
     Store(Box<StoreJob>),
     Refresh { partition: Option<String>, url: String, asked: Validators, not_modified: Vec<(String, String)> },
     Dirty(Kind),
@@ -777,6 +778,16 @@ impl Profile {
         self.st().blobs.as_ref().is_some_and(|b| b.remove(namespace, partition, key))
     }
 
+    /// Schedules one bounded migration per writable profile on its writer thread.
+    pub fn retire_blob_namespace(&self, namespace: &'static str) {
+        let st = self.st();
+        if let Some(store) = st.blobs.as_ref().filter(|_| st.mode == ProfileMode::ReadWrite) {
+            store.retirement.call_once(|| {
+                st.send(Job::Retire(namespace));
+            });
+        }
+    }
+
     /// Removes all blobs of one partition of a namespace; returns how many.
     pub fn blob_remove_partition(&self, namespace: &str, partition: &str) -> usize {
         self.st().blobs.as_ref().map_or(0, |b| b.remove_partition(namespace, partition))
@@ -1070,6 +1081,11 @@ fn writer(st: Arc<State>, rx: Receiver<Job>) {
         let mut ack = None;
         match job {
             None => {}
+            Some(Job::Retire(namespace)) => {
+                if let Some(store) = &st.blobs {
+                    store.retire(namespace);
+                }
+            }
             Some(Job::Store(j)) => {
                 let late = lock(&st.store_deadline).is_some_and(|t| t <= now);
                 if late {

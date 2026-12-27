@@ -218,6 +218,7 @@ pub(crate) struct Services {
     /// how long the page is not finished without the answer. The last one says
     /// whether they outlive the page.
     pub requests: Vec<(FetchRequest, Patience, bool)>,
+    pub xhr: Option<crate::scripts::sync_xhr::Loader>,
     /// Those that script does not want any more.
     pub aborted: Vec<u32>,
     /// What script does with WebSockets.
@@ -606,6 +607,7 @@ impl Services {
             failure: None,
             notes: Vec::new(),
             requests: Vec::new(),
+            xhr: None,
             aborted: Vec::new(),
             sockets: Vec::new(),
             media: Vec::new(),
@@ -1409,6 +1411,11 @@ impl JsHost for ShellHost {
         self.security().note_options(&mut request, options)?;
         self.services.borrow_mut().requests.push((request, patience, keepalive));
         Ok(())
+    }
+
+    fn fetch_sync(&mut self, request: FetchRequest, options: FetchOptions, timeout: std::time::Duration) -> Result<lean_js::FetchResponse, &'static str> {
+        let services = self.services.borrow();
+        services.xhr.as_ref().ok_or("NetworkError")?.send(&services.page.security, request, options, timeout)
     }
 
     fn abort_fetch(&mut self, id: u32) {

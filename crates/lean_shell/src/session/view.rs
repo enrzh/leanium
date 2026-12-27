@@ -762,6 +762,10 @@ impl JsHost for LiveHost {
         self.shell.fetch_with(request, options)
     }
 
+    fn fetch_sync(&mut self, request: FetchRequest, options: FetchOptions, timeout: std::time::Duration) -> Result<lean_js::FetchResponse, &'static str> {
+        self.shell.fetch_sync(request, options, timeout)
+    }
+
     fn abort_fetch(&mut self, id: u32) {
         self.shell.abort_fetch(id)
     }

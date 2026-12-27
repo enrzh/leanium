@@ -47,6 +47,9 @@
   // holds is taken apart by `{ 0: a, 1: b }`, and lists of what is inside are
   // changed and searched with the functions below. A test looks for that:
   // `preludes_walk_nothing_by_the_iterator_of_the_page`.
+  const { charCodeAt: unitAt, trim: trimText } = String.prototype;
+  const { ArrayBuffer: CallBuffer, Uint8Array: CallBytes } = window;
+  const { isView: bufferView } = CallBuffer;
   const { startsWith, includes, indexOf, lastIndexOf, toLowerCase, split, slice: cut } = String.prototype;
   const arrayPrototype = Array.prototype;
   const { slice } = arrayPrototype;
@@ -259,7 +262,7 @@
   };
   Promise.reject = (error) => apply(promiseReject, NativePromise, [error]);
   Promise.withResolvers = () => {
-    const d = {};
+    const d = create(null);
     d.promise = new NativePromise((resolve, reject) => { d.resolve = resolve; d.reject = reject; });
     return d;
   };
@@ -290,6 +293,8 @@
   });
   // Collections with methods of their own. What a page gets is a `PageMap`.
   const { Map: PageMap, Set: PageSet } = window;
+  // A stats report hands page iterators to script, never our private Steps.
+  const { entries: pageMapEntries, keys: pageMapKeys, values: pageMapValues } = PageMap.prototype;
   const keepOwn = (Base) => {
     const Own = class extends Base {};
     for (const key of each(ownKeys(Base.prototype))) {

@@ -72,6 +72,9 @@ use minder::Minder;
 #[path = "streams.rs"]
 mod streams;
 
+#[path = "sync_xhr.rs"]
+pub(crate) mod sync_xhr;
+
 pub use streams::{left_behind, Left};
 use streams::Streams;
 
@@ -666,6 +669,9 @@ impl Driver {
         let answers = links.told.drain(..).map(|(link, loaded)| Answer::Resource(link, loaded)).collect();
         let import_maps = std::mem::take(&mut loading.import_maps);
         let bell = services.borrow().bell.clone();
+        services.borrow_mut().xhr = Some(sync_xhr::Loader {
+            client: orders.client.clone(), budget: orders.budget.clone(), page_url: page_url.clone(), opts: opts.clone(),
+        });
         let streams = Streams::new(&orders.client, &orders.budget, bell, opts.workers, !clock.skips());
         let cx = loading.context().clone();
         let mut d = Driver {

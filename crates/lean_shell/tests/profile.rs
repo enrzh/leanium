@@ -326,3 +326,19 @@ fn live_pages_keep_compiled_scripts_when_they_rest() {
     visit(Duration::from_millis(3300));
     assert_eq!(caches(&dir).len(), 1);
 }
+
+#[test]
+fn mixed_code_of_unvisited_sites_is_retired() {
+    let (server, _) = serve();
+    let dir = Dir::new("mixed");
+    let profile = open(&dir);
+    for space in ["code", "code-own", "code-far", "code-seen"] {
+        profile.blob_put(space, "b.test", "old", b"data").unwrap();
+    }
+    visit(server, profile.clone(), "http://a.test/big");
+    profile.flush();
+    assert_eq!(profile.blob_usage(Some("code")).blobs, 0);
+    for space in ["code-own", "code-far", "code-seen"] {
+        assert!(profile.blob_get(space, "b.test", "old").is_some());
+    }
+}

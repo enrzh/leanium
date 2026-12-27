@@ -704,3 +704,16 @@ fn script_mutes_before_or_after_src() {
         assert_eq!(host.commands(), "0 volume 0,0 play");
     }
 }
+
+#[test]
+fn encoding_does_not_infer_support_from_playback() {
+    let (mut js, _) = player("<audio></audio>");
+    log(&mut js);
+    run(&mut js, r#"
+        const caps = navigator.mediaCapabilities;
+        caps.encodingInfo({ type: 'record', audio: { contentType: 'audio/mp4' } })
+          .then(i => log.push([i.supported, i.smooth, i.powerEfficient].join('/')))
+          .then(() => caps.encodingInfo({ type: 'record' })).catch(e => log.push(e.name));
+    "#);
+    assert!(log(&mut js).ends_with("false/false/false,TypeError"));
+}

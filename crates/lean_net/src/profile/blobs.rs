@@ -144,6 +144,7 @@ struct Head {
 }
 
 pub(crate) struct BlobStore {
+    pub(super) retirement: std::sync::Once,
     root: PathBuf,
     salt: u64,
     writable: bool,
@@ -173,7 +174,7 @@ fn decode_head(d: &[u8]) -> Option<Head> {
 
 impl BlobStore {
     pub(crate) fn new(dir: &Path, salt: u64, writable: bool, seal: Option<Arc<Seal>>) -> BlobStore {
-        BlobStore { root: dir.join("blobs"), salt, writable, seal, limits: Mutex::new(HashMap::new()), idx: Mutex::new(None), wlock: Mutex::new(()) }
+        BlobStore { retirement: std::sync::Once::new(), root: dir.join("blobs"), salt, writable, seal, limits: Mutex::new(HashMap::new()), idx: Mutex::new(None), wlock: Mutex::new(()) }
     }
 
     pub(crate) fn set_limits(&self, ns: &str, l: BlobLimits) {
@@ -403,6 +404,56 @@ impl BlobStore {
         let mut g = lock(&self.idx);
         self.index(&mut g).map.remove(&hash);
         fs::remove_file(self.path(hash)).is_ok()
+    }
+
+    // Do not build the index or hold up other writers for a whole scan.
+    pub(super) fn retire(&self, namespace: &str) {
+        let marker = self.root.join(format!(".retired-{:016x}", self.hash(namespace, "", "")));
+        if !self.root.symlink_metadata().is_ok_and(|m| m.is_dir()) || marker.exists() {
+            return;
+        }
+        let mut left = 65_536usize;
+        let mut complete = true;
+        for shard in 0..256 {
+            let dir = self.root.join(format!("{shard:02x}"));
+            match dir.symlink_metadata() {
+                Ok(m) if m.is_dir() => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                _ => return,
+            }
+            let Ok(entries) = fs::read_dir(dir) else { return };
+            for entry in entries {
+                if left == 0 {
+                    return;
+                }
+                left -= 1;
+                let Ok(entry) = entry else { return };
+                let path = entry.path();
+                if path.extension().is_none_or(|e| e != "b") || !entry.file_type().is_ok_and(|t| t.is_file()) {
+                    continue;
+                }
+                let Some((head, _)) = self.head_of(&path) else {
+                    complete = false;
+                    continue;
+                };
+                if head.ns != namespace {
+                    continue;
+                }
+                let hash = self.hash(namespace, &head.partition, &head.key);
+                let _w = lock(&self.wlock);
+                if self.path(hash) == path && self.head_of(&path).is_some_and(|(h, _)| h.ns == namespace) {
+                    if fs::remove_file(path).is_err() {
+                        complete = false;
+                    } else if let Some(idx) = lock(&self.idx).as_mut() {
+                        idx.map.remove(&hash);
+                        idx.forget_names();
+                    }
+                }
+            }
+        }
+        if complete {
+            let _ = File::create_new(marker);
+        }
     }
 
     /// Removes every blob of a partition within a namespace; returns how many.

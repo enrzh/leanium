@@ -542,7 +542,7 @@ pub enum DialogKind {
 /// Services the embedder provides to scripts.
 ///
 /// Methods are called while the runtime is on the stack; they must return
-/// quickly, except [`dialog`](JsHost::dialog), and cannot call back into it.
+/// quickly, except [`dialog`](JsHost::dialog) and [`fetch_sync`](JsHost::fetch_sync), and cannot call back into it.
 pub trait JsHost {
     /// Starts a request. Return `Ok(())` and later call
     /// [`JsRuntime::complete_fetch`](crate::JsRuntime::complete_fetch), or
@@ -558,6 +558,13 @@ pub trait JsHost {
     fn fetch_with(&mut self, request: FetchRequest, options: FetchOptions) -> Result<(), String> {
         let _ = options;
         self.fetch(request)
+    }
+
+    /// Synchronous XHR. Return only a filtered response, within the given time.
+    /// Errors are DOM exception names.
+    fn fetch_sync(&mut self, request: FetchRequest, options: FetchOptions, timeout: std::time::Duration) -> Result<FetchResponse, &'static str> {
+        let _ = (request, options, timeout);
+        Err("NetworkError")
     }
 
     /// Script does not want the answer to a request any more, or not the rest

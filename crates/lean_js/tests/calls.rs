@@ -363,3 +363,18 @@ fn nonsense_is_refused_and_costs_nothing() {
     rest(&mut js);
     assert_eq!(run(&mut js, "got[0] + got.length"), "have-local-offer1");
 }
+
+#[test]
+fn candidates_use_kept_methods_and_private_parts() {
+    let (mut js, _) = open();
+    let got = run(&mut js, r#"
+        const Candidate = RTCIceCandidate, Peer = RTCPeerConnection;
+        const fail = () => { throw Error('intercepted') };
+        String.prototype.split = String.prototype.slice = String.prototype.toLowerCase = String.prototype.indexOf = fail;
+        Object.defineProperty(Object.prototype, 'parts', { get: fail });
+        new Peer({ iceServers: [{ urls: 'STUN:a.example' }] });
+        const c = new Candidate({ candidate: 'candidate:7 1 UDP 5 1.2.3.4 9 typ host', sdpMid: 'a' });
+        c.foundation + c.protocol + new Candidate({ sdpMid: 'a' }).foundation
+    "#);
+    assert_eq!(got, "7udpnull");
+}

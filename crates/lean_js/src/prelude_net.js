@@ -1165,7 +1165,13 @@
       #status = 0; #finalUrl = ''; #received = null; #bytes = null; #cached; #document; #mime = null;
       #upload = new XMLHttpRequestUpload();
       #credentials = false; #sent = false;
-      timeout = 0;
+      #timeout = 0;
+      get timeout() { return this.#timeout; }
+      set timeout(value) {
+        const ms = value >>> 0;
+        if (!this.#async && !inWorker) throw new DOMException('a synchronous document request has no timeout setting', 'InvalidAccessError');
+        this.#timeout = ms;
+      }
       get withCredentials() { return this.#credentials; }
       set withCredentials(v) {
         if (this.#state > 1 || this.#sent) throw new DOMException('the request was sent already', 'InvalidStateError');
@@ -1180,7 +1186,12 @@
       set responseType(v) {
         // A `document` is no sink of trusted types: its markup comes from a
         // URL, even if that is a blob of script's own text.
-        if (['', 'arraybuffer', 'blob', 'json', 'text'].includes(v) || (v === 'document' && !inWorker)) this.#type = v;
+        v = `${v}`;
+        if (v === 'document' && inWorker) return;
+        if (listIndexOf(['', 'arraybuffer', 'blob', 'json', 'text', 'document'], v) < 0) return;
+        if (this.#state >= 3) throw new DOMException('the response has begun', 'InvalidStateError');
+        if (!this.#async && !inWorker) throw new DOMException('a synchronous document request must use the default response', 'InvalidAccessError');
+        this.#type = v;
       }
       #event(type, loaded = 0) {
         const event = type === 'readystatechange' ? new Event(type)
@@ -1198,6 +1209,10 @@
         if (FORBIDDEN_METHOD.test(method)) throw new DOMException(`the method '${method}' is not allowed`, 'SecurityError');
         const resolved = native.resolve(`${url}`);
         if (resolved === null) throw new DOMException('the URL is invalid', 'SyntaxError');
+        if (!async && !inWorker && (this.#timeout || this.#type)) throw new DOMException('invalid synchronous request settings', 'InvalidAccessError');
+        if (this.#sent) forgetFetch(this.#id);
+        clearTimeout(this.#timer);
+        this.#finalUrl = '';
         this.#run++;
         this.#sent = false;
         this.#method = normalMethod(method);
@@ -1224,14 +1239,12 @@
       }
       send(data = null) {
         if (this.#state !== 1 || this.#sent) throw new DOMException('the request is not open', 'InvalidStateError');
-        if (!this.#async) {
-          native.log(3, 'synchronous XMLHttpRequest is not supported');
-          throw new DOMException('synchronous requests are not supported', 'NetworkError');
-        }
         const run = ++this.#run;
         const body = makeBody(this.#method === 'GET' || this.#method === 'HEAD' ? null : data);
         if (body.type && !this.#headers.has('content-type')) this.#headers.set('content-type', body.type);
+        if (run !== this.#run) return;
         this.#sent = true;
+        if (!this.#async) return this.#sync(body.bytes);
         this.#event('loadstart');
         if (run !== this.#run) return;
         if (this.timeout > 0) this.#timer = setTimeout(() => run === this.#run && this.#fail('timeout'), this.timeout);
@@ -1255,6 +1268,30 @@
           },
           failed: () => run === this.#run && this.#fail('error'),
         });
+      }
+      #sync(bytes) {
+        const blob = objectUrls.get(beforeHash(this.#url));
+        // The sixth argument requests a bounded wait. Always CORS, with
+        // credentials only for the same origin unless explicitly requested.
+        const result = blob === undefined
+          ? native.fetch(this.#url, this.#method, listFlat([...each(this.#headers)]), bytes,
+            [0, this.#credentials ? 2 : 0, 0, 0, '', undefined, '', 0], this.#timeout)
+          : [200, this.#url, ['content-type', blob.type, 'content-length', blob.size], internals.blobBytes(blob)];
+        this.#sent = false;
+        if (typeof result === 'string') {
+          this.#state = 4;
+          throw new DOMException('synchronous request failed', result === 'TimeoutError' ? result : 'NetworkError');
+        }
+        const { 0: status, 1: url, 2: flat, 3: data } = result;
+        this.#status = status;
+        this.#finalUrl = beforeHash(url);
+        this.#received = internals.headers(undefined, 'response');
+        for (let i = 0; i < flat.length; i += 2) this.#received.append(flat[i], flat[i + 1]);
+        this.#bytes = data;
+        this.#cached = this.#document = undefined;
+        this.#to(4);
+        this.#event('load', data.length);
+        this.#event('loadend', data.length);
       }
       #fail(type) {
         this.#run++;

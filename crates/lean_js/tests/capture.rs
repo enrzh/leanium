@@ -243,3 +243,22 @@ fn a_page_cannot_answer_for_the_user() {
     assert_eq!(run(&mut js, "take() + forged"), "NotAllowedError,NotAllowedError,NotAllowedError1");
     assert!(!room.said().contains("open"));
 }
+
+#[test]
+fn cloned_tracks_have_private_watchers() {
+    let (mut js, _) = open();
+    run(&mut js, "var stream; Object.defineProperty(Object.prototype, 'resolve', { get() { throw Error('resolve') } });
+        md.getUserMedia({ audio: true }).then(s => stream = s)");
+    rest(&mut js);
+    answer(&mut js, 1, true);
+    let got = run(&mut js, r#"
+        const fail = () => { throw Error('intercepted') };
+        Array.prototype.includes = MediaStreamTrack.prototype.clone = fail;
+        Object.defineProperty(Object.prototype, 'over', { get: fail });
+        const copy = stream.clone(), t = copy.getTracks()[0];
+        t.contentHint = 'speech';
+        t.stop();
+        [t.contentHint, stream.active, copy.active].join()
+    "#);
+    assert_eq!(got, "speech,true,false");
+}

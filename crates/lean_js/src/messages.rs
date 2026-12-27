@@ -203,11 +203,16 @@ impl Mailbox {
 
     /// Sleeps until mail has come for which `take` returns something, and
     /// removes that; the rest stays. `None` if the runtime has to stop.
-    pub fn wait_for<T>(&self, mut pick: impl FnMut(&mut Mail) -> Option<T>) -> Option<T> {
+    pub fn wait_for<T>(&self, pick: impl FnMut(&mut Mail) -> Option<T>) -> Option<T> {
+        self.wait_until(None, pick)
+    }
+
+    /// As above, with an absolute deadline shared by all parts of an answer.
+    pub fn wait_until<T>(&self, until: Option<std::time::Instant>, mut pick: impl FnMut(&mut Mail) -> Option<T>) -> Option<T> {
         let mut inbox = lock(&self.inbox);
         let mut seen = 0;
         loop {
-            if self.is_stopped() {
+            if self.is_stopped() || until.is_some_and(|end| std::time::Instant::now() >= end) {
                 return None;
             }
             while seen < inbox.queue.len() {
@@ -218,10 +223,12 @@ impl Mailbox {
                 }
                 seen += 1;
             }
-            inbox = self
-                .arrived
-                .wait(inbox)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inbox = if let Some(end) = until {
+                let left = end.checked_duration_since(std::time::Instant::now())?;
+                self.arrived.wait_timeout(inbox, left).unwrap_or_else(std::sync::PoisonError::into_inner).0
+            } else {
+                self.arrived.wait(inbox).unwrap_or_else(std::sync::PoisonError::into_inner)
+            };
         }
     }
 }
