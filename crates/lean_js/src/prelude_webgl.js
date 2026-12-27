@@ -160,6 +160,7 @@
       s.life++;
       s.info = null;
       s.objects = listMap(kinds, () => new Map());
+      s.live = listMap(kinds, () => 0);
       s.extensions = create(null);
       s.unpack = newUnpack();
       s.pack = [0, 0, 0];
@@ -193,12 +194,17 @@
     };
     let last = 0;
     const make = (s, kind, what = 0) => {
+      if (s.lost) return null;
+      // Match the live and retained name limits in lean_gpu::record, even when
+      // creation is queued and script never checks getError().
+      if (last >= 0xffffffff || s.live[kind] >= (stays(kind) ? 1024 : 65536)
+        || (stays(kind) && s.objects[kind].size >= 1 << 20)) return fail(s, 0x505), null;
       const made = new kinds[kind](only);
       const id = ++last;
       inner.set(made, { s, life: s.life, kind, id, deleted: false });
-      if (s.lost) return made;
       run(s, C.create, null, kind, id, what);
       s.objects[kind].set(id, made);
+      s.live[kind]++;
       return made;
     };
     const drop = (s, kind, value) => {
@@ -208,6 +214,7 @@
       if (o.s !== s || o.life !== s.life) return fail(s, INVALID_OPERATION);
       if (o.deleted) return;
       o.deleted = true;
+      s.live[kind]--;
       run(s, C.remove, null, kind, o.id);
       // Those that are in use can still be asked for.
       if (!stays(kind)) s.objects[kind].delete(o.id);
@@ -1411,7 +1418,7 @@
         };
         const s = {
           id: 0, canvas, two, attributes, info: null, lost: false, pendingLoss: false, restorable: false, restoring: false,
-          life: 0, size: [0, 0], objects: [], extensions: null, unpack: newUnpack(), pack: [0, 0, 0],
+          life: 0, size: [0, 0], objects: [], live: [], extensions: null, unpack: newUnpack(), pack: [0, 0, 0],
         };
         const context = new (two ? WebGL2RenderingContext : WebGLRenderingContext)(only, s);
         const { width, height } = canvas;
@@ -1424,23 +1431,19 @@
           two,
           // Brings what was drawn to where the canvas is read.
           present: () => show(s),
-          // The picture was taken: what comes next begins with nothing, as it does anyway if nothing is kept.
+          // Transfer takes the drawing buffer immediately, even before the page is painted.
           leave() {
-            if (attributes.preserveDrawingBuffer) {
-              run(s, C.resize, null, s.size[0], s.size[1]);
-              s.info = null;
-            }
+            if (run(s, C.resize, null, s.size[0], s.size[1]) === null) lose(s, false);
+            s.info = null;
           },
           resized(w, h) {
             const got = run(s, C.resize, null, w, h);
-            if (got !== null) {
-              s.size = got;
-              s.info = null;
-            }
-            if (!s.lost) {
-              drawn.add(s);
-              lent.glPending();
-            }
+            // A failed allocation leaves the old drawing buffer in the helper.
+            if (got === null) return lose(s, false);
+            s.size = got;
+            s.info = null;
+            drawn.add(s);
+            lent.glPending();
           },
         };
       },

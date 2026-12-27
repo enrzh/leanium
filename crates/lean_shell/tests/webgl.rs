@@ -8,8 +8,8 @@ use std::net::TcpListener;
 use lean_paint::{Color, FontContext, Pixmap};
 use lean_shell::{capture, default_renderer, style, CaptureOptions, LoadOptions, PageLoader, Viewport};
 
-/// Serves one page to all who ask.
-fn serve(html: String) -> String {
+/// Serves one resource to all who ask.
+fn serve(headers: &'static str, body: Vec<u8>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://127.0.0.1:{}/", listener.local_addr().unwrap().port());
     std::thread::spawn(move || {
@@ -22,9 +22,9 @@ fn serve(html: String) -> String {
                     Ok(n) => buf.extend_from_slice(&chunk[..n]),
                 }
             }
-            let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", html.len());
+            let head = format!("HTTP/1.1 200 OK\r\n{headers}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
             let _ = stream.write_all(head.as_bytes());
-            let _ = stream.write_all(html.as_bytes());
+            let _ = stream.write_all(&body);
         }
     });
     origin
@@ -53,7 +53,8 @@ fn shot_of(kind: &str, options: &str, script: &str) -> Option<(String, Pixmap)> 
          </script>"
     );
     let viewport = Viewport { width: 100.0, height: 100.0, device_pixel_ratio: 1.0 };
-    let page = PageLoader::new().load(&serve(html), &LoadOptions { viewport, ..LoadOptions::default() }).unwrap();
+    let url = serve("Content-Type: text/html", html.into_bytes());
+    let page = PageLoader::new().load(&url, &LoadOptions { viewport, ..LoadOptions::default() }).unwrap();
     let mut fonts = FontContext::new();
     let mut styles = style(&page, viewport);
     let opts = CaptureOptions { viewport, full_page: false, background: Color::WHITE };
@@ -238,4 +239,117 @@ fn a_canvas_can_be_drawn_on_from_the_same_page() {
     let Some((text, picture)) = shot("{}", script) else { return };
     assert_eq!(text, "1,true,0,40;");
     assert_eq!(color(&picture, 5, 34), (255, 0, 0));
+}
+
+#[test]
+fn texture_uploads_require_a_readable_picture() {
+    let mut image = Pixmap::new(2, 2).unwrap();
+    for pixel in image.data_mut().chunks_exact_mut(4) {
+        pixel.copy_from_slice(&[200, 30, 10, 255]);
+    }
+    // Same response in both cases. The header alone cannot make a no-CORS load readable.
+    let url = serve("Content-Type: image/png\r\nAccess-Control-Allow-Origin: *", lean_paint::encode_png(&image));
+    let script = r#"
+        const i = new Image(), target = g.TEXTURE_2D, rgba = g.RGBA, byte = g.UNSIGNED_BYTE;
+        const t = g.createTexture();
+        g.bindTexture(target, t);
+        g.texImage2D(target, 0, rgba, 2, 2, 0, rgba, byte, null);
+        g.bindFramebuffer(g.FRAMEBUFFER, g.createFramebuffer());
+        g.framebufferTexture2D(g.FRAMEBUFFER, g.COLOR_ATTACHMENT0, target, t, 0);
+        const attempt = f => { try { f(); return 'ok'; } catch (e) { return e.name; } };
+        const upload = source => say(
+            attempt(() => g.texImage2D(target, 0, rgba, rgba, byte, source)),
+            attempt(() => g.texSubImage2D(target, 0, 0, 0, rgba, byte, source)),
+            at(0, 0), g.getError());
+        i.onload = async () => {
+            upload(i);
+            const flat = new OffscreenCanvas(2, 2);
+            flat.getContext('2d').drawImage(i, 0, 0);
+            upload(flat);
+            const bitmap = await createImageBitmap(flat);
+            upload(bitmap);
+            const w = new Worker(URL.createObjectURL(new Blob(['onmessage = () => {}'])));
+            say(attempt(() => w.postMessage(bitmap)), attempt(() => w.postMessage(bitmap, [bitmap])), bitmap.width);
+            w.terminate();
+        };
+        ATTRIBUTE
+        i.src = 'PICTURE';
+    "#;
+    for (attribute, result, worker) in [
+        ("", "SecurityError,SecurityError,0,0,0,0,0;", "SecurityError,SecurityError,2;"),
+        ("i.crossOrigin = 'anonymous';", "ok,ok,200,30,10,255,0;", "ok,ok,0;"),
+    ] {
+        let source = script.replace("ATTRIBUTE", attribute).replace("PICTURE", &url);
+        let Some((text, _)) = shot("{}", &source) else { return };
+        assert_eq!(text, result.repeat(3) + worker);
+    }
+}
+
+#[test]
+fn fresh_and_replaced_storage_reads_as_zero() {
+    let script = r#"
+        const bytes = new Uint8Array(64), target = g.ARRAY_BUFFER;
+        const check = () => say(bytes.every(b => b === 0), g.getError());
+        const read = () => {
+            bytes.fill(123);
+            g.readPixels(0, 0, 4, 4, g.RGBA, g.UNSIGNED_BYTE, bytes);
+            check();
+        };
+        read();
+        g.clearColor(1, 0, 0, 1);
+        g.clear(g.COLOR_BUFFER_BIT);
+        say(at(0, 0));
+        c.width = 40;
+        read();
+        for (let i = 0; i < 2; i++) {
+            const b = g.createBuffer();
+            g.bindBuffer(target, b);
+            for (let j = 0; j < 2; j++) {
+                g.bufferData(target, bytes.length, g.STATIC_DRAW);
+                bytes.fill(123);
+                g.getBufferSubData(target, 0, bytes);
+                check();
+                g.bufferSubData(target, 0, bytes.fill(255));
+            }
+            g.deleteBuffer(b);
+        }
+        const t = g.createTexture();
+        g.bindTexture(g.TEXTURE_2D, t);
+        g.bindFramebuffer(g.FRAMEBUFFER, g.createFramebuffer());
+        g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, 4, 4, 0, g.RGBA, g.UNSIGNED_BYTE, bytes.fill(255));
+        g.framebufferTexture2D(g.FRAMEBUFFER, g.COLOR_ATTACHMENT0, g.TEXTURE_2D, t, 0);
+        say(at(0, 0));
+        g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, 4, 4, 0, g.RGBA, g.UNSIGNED_BYTE, null);
+        read();
+        const r = g.createRenderbuffer();
+        g.bindRenderbuffer(g.RENDERBUFFER, r);
+        g.renderbufferStorage(g.RENDERBUFFER, g.RGBA8, 4, 4);
+        g.framebufferRenderbuffer(g.FRAMEBUFFER, g.COLOR_ATTACHMENT0, g.RENDERBUFFER, r);
+        read();
+        g.clear(g.COLOR_BUFFER_BIT);
+        say(at(0, 0));
+        g.renderbufferStorage(g.RENDERBUFFER, g.RGBA8, 4, 4);
+        read();
+    "#;
+    let Some((text, _)) = shot_of("webgl2", "{preserveDrawingBuffer:true}", script) else { return };
+    assert_eq!(text, format!("true,0;255,0,0,255;{}255,255,255,255;true,0;true,0;255,0,0,255;true,0;", "true,0;".repeat(5)));
+}
+
+#[test]
+fn transfer_takes_the_pixels_before_the_first_paint() {
+    let script = r#"
+        for (const preserveDrawingBuffer of [false, true]) {
+            const f = new OffscreenCanvas(4, 4), o = f.getContext('webgl', {preserveDrawingBuffer});
+            o.clearColor(1, 0, 0, 1);
+            o.clear(o.COLOR_BUFFER_BIT);
+            const first = f.transferToImageBitmap();
+            const p = new Uint8Array(4).fill(123);
+            o.readPixels(0, 0, 1, 1, o.RGBA, o.UNSIGNED_BYTE, p);
+            const x = new OffscreenCanvas(4, 4).getContext('2d');
+            x.drawImage(first, 0, 0);
+            say(x.getImageData(0, 0, 1, 1).data, p, o.getError(), o.isContextLost());
+        }
+    "#;
+    let Some((text, _)) = shot("{}", script) else { return };
+    assert_eq!(text, "255,0,0,255,0,0,0,0,0,false;".repeat(2));
 }

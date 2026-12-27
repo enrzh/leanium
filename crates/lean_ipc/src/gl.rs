@@ -439,3 +439,6 @@ impl Message for News {
         }
     }
 }
+
+#[cfg(test)]
+mod random;

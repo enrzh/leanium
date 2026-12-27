@@ -252,8 +252,8 @@ fn named(call: Call) -> &'static [(usize, u32)] {
 #[derive(Default)]
 pub(crate) struct Record {
     known: [HashSet<u32>; KINDS],
-    /// How many of them are not deleted.
-    live: [usize; KINDS],
+    /// Only shaders and programs need a separate set of live names.
+    live: [HashSet<u32>; 2],
 }
 
 impl Record {
@@ -264,26 +264,28 @@ impl Record {
         match call {
             Call::create => {
                 let (kind, id) = (number(0), number(1));
-                let (Some(known), Some(live)) = (self.known.get_mut(kind as usize), self.live.get_mut(kind as usize)) else { return Err(INVALID_VALUE) };
+                let Some(known) = self.known.get_mut(kind as usize) else { return Err(INVALID_VALUE) };
                 if id == 0 || known.contains(&id) {
                     return Err(INVALID_VALUE);
                 }
-                let (most, all) = if stays(kind) { (MOST_SHADERS, MOST_KNOWN) } else { (MOST, MOST) };
-                if *live >= most || known.len() >= all {
+                if stays(kind) {
+                    let live = &mut self.live[(kind - SHADER) as usize];
+                    if live.len() >= MOST_SHADERS || known.len() >= MOST_KNOWN {
+                        return Err(OUT_OF_MEMORY);
+                    }
+                    live.insert(id);
+                } else if known.len() >= MOST {
                     return Err(OUT_OF_MEMORY);
                 }
                 known.insert(id);
-                *live += 1;
             }
             Call::remove => {
                 let (kind, id) = (number(0), number(1));
-                let (Some(known), Some(live)) = (self.known.get_mut(kind as usize), self.live.get_mut(kind as usize)) else { return Err(INVALID_VALUE) };
-                let there = if stays(kind) { known.contains(&id) } else { known.remove(&id) };
+                let Some(known) = self.known.get_mut(kind as usize) else { return Err(INVALID_VALUE) };
+                let there = if stays(kind) { self.live[(kind - SHADER) as usize].remove(&id) } else { known.remove(&id) };
                 if !there {
                     return Err(INVALID_OPERATION);
                 }
-                // A page that deletes a shader twice only gets a limit that is checked again behind the fence.
-                *live = live.saturating_sub(1);
             }
             Call::getBufferSubData if number(2) as usize > MAX_DATA => return Err(OUT_OF_MEMORY),
             Call::readPixels if asks(call, &step.numbers) && matches!(step.extra, Extra::None | Extra::Text(_)) => return Err(INVALID_VALUE),
@@ -299,3 +301,6 @@ impl Record {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod random;

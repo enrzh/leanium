@@ -41,6 +41,10 @@ impl JsHost for Host {
     fn draws_canvas(&mut self) -> bool {
         true
     }
+    // Loaded, with the default image_is_readable (false).
+    fn image_size(&mut self, _: NodeId) -> Option<(u32, u32)> {
+        Some((2, 2))
+    }
     fn canvas_open(&mut self, _: CanvasId, _: Option<NodeId>, _: u32, _: u32) -> bool {
         true
     }
@@ -310,4 +314,59 @@ fn sync_timeouts_are_not_truncated_to_32_bits() {
     assert_eq!(n.calls.len(), 3);
     assert_eq!(n.calls[0].1[2], 4294967296.0);
     assert!(n.calls[1..].iter().all(|c| c.0 == number("fail") && c.1 == [1281.0]));
+}
+
+#[test]
+fn opaque_pixels_never_reach_the_gl_host() {
+    let (mut js, host) = start();
+    let result = run(
+        &mut js,
+        "var g = c.getContext('webgl2'), i = new Image(), flat = new OffscreenCanvas(2, 2);
+         flat.getContext('2d').drawImage(i, 0, 0);
+         var bitmap = flat.transferToImageBitmap();
+         var probe = f => { try { f(); return 'sent'; } catch (e) { return e.name; } };
+         var t = g.TEXTURE_3D, r = g.RGBA, u = g.UNSIGNED_BYTE;
+         [probe(() => g.texImage2D(g.TEXTURE_2D, 0, r, r, u, i)),
+          probe(() => g.texSubImage2D(g.TEXTURE_2D, 0, 0, 0, 1, 1, r, u, bitmap)),
+          probe(() => g.texImage3D(t, 0, r, 1, 1, 1, 0, r, u, bitmap)),
+          probe(() => g.texSubImage3D(t, 0, 0, 0, 0, 1, 1, 1, r, u, i))].join()",
+    );
+    assert_eq!(result, ["SecurityError"; 4].join(","));
+    assert!(host.0.borrow().calls.is_empty());
+}
+
+#[test]
+fn queued_creations_are_bounded_before_the_host_answers() {
+    let (mut js, host) = start();
+    check(
+        &mut js,
+        &[
+            ("var g = c.getContext('webgl'), p = g.createProgram(); for (let i = 1; i < 1024; i++) g.createProgram(); g.createProgram()", "null"),
+            ("g.deleteProgram(p); g.deleteProgram(p); g.createProgram() instanceof WebGLProgram", "true"),
+            ("g.createProgram()", "null"),
+        ],
+    );
+    let notes = host.0.borrow();
+    let (create, fail) = (number("create"), number("fail"));
+    assert_eq!(notes.calls.iter().filter(|c| c.0 == create).count(), 1025);
+    assert_eq!(notes.calls.iter().filter(|c| c.0 == fail && c.1 == [1285.0]).count(), 2);
+}
+
+#[test]
+fn failed_drawing_buffer_replacement_blocks_old_pixels() {
+    // This host returns null for resize. Neither resizing nor transferring can
+    // leave the previous drawing buffer available for readPixels.
+    for replace in ["f.width = 4", "f.transferToImageBitmap()"] {
+        let (mut js, host) = start();
+        let script = format!(
+            "var f = new OffscreenCanvas(4, 4), g = f.getContext('webgl');
+             g.clear(g.COLOR_BUFFER_BIT); {replace};
+             g.readPixels(0, 0, 1, 1, g.RGBA, g.UNSIGNED_BYTE, new Uint8Array(4));
+             g.isContextLost() && g.createBuffer() === null"
+        );
+        assert_eq!(run(&mut js, &script), "true");
+        let notes = host.0.borrow();
+        assert!(notes.calls.iter().any(|c| c.0 == number("resize")));
+        assert!(!notes.calls.iter().any(|c| c.0 == number("readPixels")));
+    }
 }

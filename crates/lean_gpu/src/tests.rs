@@ -378,6 +378,7 @@ fn a_page_process_that_breaks_the_rules_loses_the_context() {
         ("nothing sent", vec![Order::Steps(vec![long.clone()])]),
         ("not all sent", vec![Order::Long(5), Order::Data(vec![1; 4]), Order::Steps(vec![long.clone()])]),
         ("more than announced", vec![Order::Long(5), Order::Data(vec![1; 6])]),
+        ("restart", vec![Order::Long(2), Order::Data(vec![1]), Order::Long(1)]),
         ("too long", vec![Order::Long(u32::MAX)]),
         ("twice", vec![Order::Long(1), Order::Data(vec![1]), Order::Steps(vec![long.clone(), long])]),
     ];
@@ -418,12 +419,13 @@ fn a_context_has_so_much_under_way_and_no_more() {
     });
     let (mut relay, news) = page(&office);
     opened(&mut relay, &news, 1);
-    for number in 2..40 {
-        relay.hear(about(1, number), if number % 2 == 0 { Order::Long(1 << 20) } else { Order::Data(vec![0; 1 << 20]) });
+    relay.hear(about(1, 2), Order::Long(64 << 20));
+    for number in 3..23 {
+        relay.hear(about(1, number), Order::Data(vec![0; 1 << 20]));
     }
     assert!(news.recv_timeout(SOON).is_err());
-    for number in 40..200 {
-        relay.hear(about(1, number), if number % 2 == 0 { Order::Long(1 << 20) } else { Order::Data(vec![0; 1 << 20]) });
+    for number in 23..44 {
+        relay.hear(about(1, number), Order::Data(vec![0; 1 << 20]));
     }
     assert_eq!(news.recv_timeout(LATE).unwrap().2, News::Closed(false));
 }
@@ -652,4 +654,47 @@ fn helper_failure_during_growth_releases_both_pictures() {
     c.call(Call::resize, &[128.0, 128.0], Data::None);
     assert!(c.show().is_none() && c.is_lost());
     assert_eq!((office.pictures(), c.bytes()), (0, 0));
+}
+
+#[test]
+fn random_upload_fragments_are_consumed_once_even_on_gl_error() {
+    // The peer also checks that the gate and the helper agree on where each upload ends.
+    let pending = AtomicUsize::new(0);
+    let (office, _) = office(times(), move |port, about, order| {
+        match &order {
+            Order::Long(n) => assert_eq!(pending.swap(*n as usize + 1, Ordering::SeqCst), 0),
+            Order::Data(bytes) => assert!(pending.fetch_sub(bytes.len(), Ordering::SeqCst) > bytes.len()),
+            Order::Steps(steps) => {
+                assert_eq!(pending.swap(0, Ordering::SeqCst), 1);
+                assert!(matches!(steps.as_slice(), [Step { extra: Extra::Sent, .. }]));
+            }
+            _ => {}
+        }
+        good(port, about, order)
+    });
+    let (mut relay, news) = page(&office);
+    opened(&mut relay, &news, 1);
+    let mut seed = 0x7ab5_2019u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed
+    };
+    let mut number = 1;
+    let mut send = |order| {
+        number += 1;
+        relay.hear(about(1, number), order);
+        assert_eq!(news.recv_timeout(LATE).unwrap(), (1, number, News::Done(5), false));
+    };
+    for _ in 0..64 {
+        let mut left = 1 + next() % 4096;
+        send(Order::Long(left));
+        while left > 0 {
+            let count = 1 + next() % left;
+            send(Order::Data(vec![next() as u8; count as usize]));
+            left -= count;
+        }
+        // No shader exists, so shaderSource becomes fail.
+        let call = if next() & 1 == 0 { Call::bufferData } else { Call::shaderSource };
+        send(Order::Steps(vec![Step { extra: Extra::Sent, ..step(call, &[1.0]) }]));
+    }
 }

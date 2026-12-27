@@ -357,6 +357,13 @@ pub(crate) struct Canvases {
 }
 
 impl Canvases {
+    // Zero means no canvas. Reusing an id could give an old bitmap the
+    // pixels and origin flag of a different surface.
+    fn next_id(&mut self) -> Option<CanvasId> {
+        self.last = self.last.checked_add(1)?;
+        Some(CanvasId(self.last))
+    }
+
     fn get(&mut self, id: u32) -> Option<&mut Surface> {
         // Ids ascend.
         let at = self.list.binary_search_by_key(&id, |s| s.id.0).ok()?;
@@ -976,10 +983,8 @@ fn open(scope: Scope, args: Args, mut rv: Ret) {
             return throw_dom(scope, "QuotaExceededError", "too many canvases");
         }
     }
-    let id = {
-        let canvases = &mut shared.state.borrow_mut().canvases;
-        canvases.last += 1;
-        CanvasId(canvases.last)
+    let Some(id) = shared.state.borrow_mut().canvases.next_id() else {
+        return;
     };
     crate::media::tell_freed(shared);
     let opened = shared
@@ -1351,6 +1356,17 @@ fn png(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canvas_ids_never_wrap() {
+        let mut canvases = Canvases {
+            last: u32::MAX - 1,
+            ..Default::default()
+        };
+        assert_eq!(canvases.next_id(), Some(CanvasId(u32::MAX)));
+        assert_eq!(canvases.next_id(), None);
+        assert_eq!(canvases.next_id(), None);
+    }
 
     #[test]
     fn a_png_has_the_right_sums() {

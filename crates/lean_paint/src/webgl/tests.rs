@@ -16,6 +16,19 @@ fn context() -> Option<Context> {
     made
 }
 
+#[test]
+fn failed_clear_does_not_make_a_presented_buffer_readable() {
+    allow();
+    let trouble = Trouble::default();
+    let Some(mut c) = Context::new(8, 8, ALL, &[trouble.clone()]) else { return };
+    assert!(c.show().is_some());
+    c.painted();
+    // Force the clear to fail without exhausting GPU memory.
+    trouble.note();
+    assert!(c.settle_read().is_err());
+    assert!(c.settle_read().is_err());
+}
+
 pub fn say(c: &mut Context, call: Call, numbers: &[u32]) -> Answer {
     let numbers: Vec<f64> = numbers.iter().map(|n| f64::from(*n)).collect();
     c.call(call, &numbers, Data::None)

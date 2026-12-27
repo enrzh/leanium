@@ -45,7 +45,7 @@ impl Own {
             Order::Open { .. } | Order::Memory(_) | Order::Close => return Err(Wrong),
             Order::Long(length) => {
                 let length = *length as usize;
-                if !(1..=MAX_DATA).contains(&length) {
+                if self.long.is_some() || !(1..=MAX_DATA).contains(&length) {
                     return Err(Wrong);
                 }
                 self.long = Some((length, 0));
@@ -98,7 +98,9 @@ impl Own {
         match self.record.check(call, step) {
             Ok(()) => Ok((call, length)),
             Err(error) => {
-                *step = Step { call: Call::fail as u16, numbers: vec![error.into()], extra: Extra::None };
+                // The helper must consume the pending bytes even for a rejected call.
+                let extra = if matches!(step.extra, Extra::Sent) { Extra::Sent } else { Extra::None };
+                *step = Step { call: Call::fail as u16, numbers: vec![error.into()], extra };
                 Ok((Call::fail, 0))
             }
         }
