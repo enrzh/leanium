@@ -57,6 +57,7 @@
         transfer = init[last] = internals.makeTransfer(init[last]);
       }
       const event = new (the(entry[0]))(type, init);
+      if (type === 'click') internals.clickedControl(target);
       if (kind === 11) internals.keepRanges(event, init.targetRanges);
       const go = dispatch(target, event, true);
       return transfer === undefined ? go : [go, ...each(internals.endTransfer(transfer))];
@@ -85,6 +86,18 @@
         toggles.delete(element);
         dispatch(element, new (the('ToggleEvent'))('toggle', { oldState: openness(entry[0]), newState: openness(entry[1]) }), true);
       });
+    };
+    // Script has written or removed `open` of a <details>, which `was` open or not. Of those
+    // with the same name only one is.
+    internals.detailsChanged = (details, was) => {
+      const open = ownAttr(details, 'open') !== null;
+      if (open === was) return;
+      queueToggle(details, open);
+      const name = ownAttr(details, 'name') ?? '';
+      if (!open || name === '') return;
+      for (const other of each(details.getRootNode().querySelectorAll('details[open][name]'))) {
+        if (other !== details && ownAttr(other, 'name') === name) dropAttr(other, 'open');
+      }
     };
     const beforeToggle = (element, open) => dispatch(element, new (the('ToggleEvent'))('beforetoggle', {
       cancelable: open, oldState: openness(!open), newState: openness(open),

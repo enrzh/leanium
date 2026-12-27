@@ -1127,7 +1127,19 @@ impl State {
                 .reactions
                 .push_back(Reaction::Attribute(el, name, old, None));
         }
+        if ns == Namespace::None && name == atoms::OPEN && self.is_plain_details(el) {
+            // Tells whether it is another state, and closes others.
+            let old = self.doc.attr(el, name).map(str::to_owned);
+            self.index.reactions.push_back(Reaction::Attribute(el, name, old, None));
+        }
         self.tell_of(el, ns, name, ns.url());
+    }
+
+    /// A `<details>` of which `tell_of` does not tell the prelude.
+    fn is_plain_details(&self, el: NodeId) -> bool {
+        self.doc.tag(el) == Some(atoms::DETAILS)
+            && self.doc.is_html_element(el)
+            && !self.index.custom.contains(&atoms::DETAILS)
     }
 
     /// Whether the prelude has to hear of an attribute of a button or an input: writing one

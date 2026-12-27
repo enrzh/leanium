@@ -2845,6 +2845,9 @@
     if (kind === 2 && space === null && apply(localNameOf, element, []) === 'input') {
       inputAttributeChanged(element, name);
     }
+    if (kind === 2 && space === null && name === 'open' && apply(localNameOf, element, []) === 'details') {
+      internals.detailsChanged(element, old !== null);
+    }
     const definition = definitionOf(element);
     if (definition === undefined) {
       if (kind === 2 && space === null && element.localName === 'canvas') canvasParts?.resized(element);

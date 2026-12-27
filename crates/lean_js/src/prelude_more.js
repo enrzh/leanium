@@ -16,6 +16,7 @@
         },
       });
     }
+    if (name === 'HTMLOptionsCollection') define(cls.prototype, internals.optionsMembers);
     if (name === 'DOMStringList') define(cls.prototype, { contains(s) { return this.includes(`${s}`); } });
     // `map` and the like return plain arrays.
     defineProperty(cls, Symbol.species, { value: Array });

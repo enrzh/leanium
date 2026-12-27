@@ -108,6 +108,7 @@
   const request = F.requestSubmit;
   let submitter = null;
   method(F, 'submit', function submit() {
+    if (internals.closesDialog(this, submitter)) return;
     tellHost('submit', this, submitter);
   });
   // A control of the form can have the name of one of these.

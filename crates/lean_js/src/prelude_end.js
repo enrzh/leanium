@@ -256,6 +256,8 @@
           || internals.navigation.ask(arguments[2] ? 'replace' : 'push', name, { user: true, element, hash: false, same: false });
       }
       if (call === 15) return internals.formControl(name, arguments[2]);
+      if (call === 33) return internals.controlAt(name, arguments[2]);
+      if (call === 34) return internals.setOptionAt(name, arguments[2], arguments[3]);
       if (call === 16) {
         const name = arguments[2];
         const found = listFilter([...each(document.querySelectorAll('embed[name], form[name], iframe[name], img[name], object'))], (e) => {

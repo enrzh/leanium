@@ -652,6 +652,30 @@ fn modal_dialogs() {
 }
 
 #[test]
+fn details_tell_when_script_opens_them() {
+    let mut page = Page::new("<details id=a name=n>1</details><details id=b name=n>2</details><details id=c>3</details>");
+    page.run("for (const i of ['a', 'b', 'c']) hear(i, 'toggle', (e) => e.target.id + e.oldState + e.newState)");
+    page.run("$('a').open = true; $('a').open = true; $('c').setAttribute('open', 'x'); $('c').setAttribute('open', 'y')");
+    assert_eq!(page.log(), "aclosedopen cclosedopen");
+    page.run("$('b').open = true");
+    assert_eq!(page.run("[$('a').open, $('b').open, $('c').open].join()"), "false,true,true");
+    assert_eq!(page.log(), "bclosedopen aopenclosed");
+}
+
+#[test]
+fn a_form_closes_its_dialog() {
+    let mut page = Page::new(
+        "<dialog id=d><form id=f method=dialog><button id=b value=yes>x</button></form></dialog><form id=g><button id=h formmethod=dialog>y</button></form>",
+    );
+    page.run("$('d').showModal(); $('f').requestSubmit($('b'))");
+    assert_eq!(page.run("[$('d').open, $('d').returnValue].join()"), "false,yes");
+    page.run("$('d').showModal(); $('f').addEventListener('submit', (e) => e.preventDefault(), { once: true }); $('f').requestSubmit()");
+    assert_eq!(page.run("$('d').open"), "true");
+    page.run("$('f').submit(); $('g').requestSubmit($('h'))");
+    assert_eq!(page.run("[$('d').open, $('d').returnValue].join()"), "false,yes");
+}
+
+#[test]
 fn popovers() {
     let mut page = Page::new(
         "<button id=b popovertarget=p>x</button><div popover id=p>1<button id=c popovertarget=q popovertargetaction=show>y</button></div>

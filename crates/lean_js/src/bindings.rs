@@ -576,6 +576,11 @@ impl Templates {
             crate::events::form_control,
             crate::events::form_control_query,
         );
+        snapshot::record_indexed_writing(
+            crate::events::control_at,
+            crate::events::control_at_query,
+            crate::events::set_option_at,
+        );
         snapshot::record_named(
             named_getter,
             named_setter,
@@ -779,6 +784,17 @@ impl Templates {
                         | v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS,
                 );
             instance.set_named_property_handler(handler);
+            let handler = v8::IndexedPropertyHandlerConfiguration::new()
+                .getter(crate::events::control_at)
+                .query(crate::events::control_at_query);
+            instance.set_indexed_property_handler(handler);
+        }
+        if name == "HTMLSelectElement" {
+            let handler = v8::IndexedPropertyHandlerConfiguration::new()
+                .getter(crate::events::control_at)
+                .setter(crate::events::set_option_at)
+                .query(crate::events::control_at_query);
+            instance.set_indexed_property_handler(handler);
         }
         (
             v8::Global::new(scope, template),
