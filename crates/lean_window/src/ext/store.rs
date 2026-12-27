@@ -472,6 +472,10 @@ fn says(permissions: &[String], sites: Option<Vec<String>>) -> Vec<String> {
             "tabs" => Some("see the address and the title of all tabs".into()),
             "activeTab" => Some("read and change the page in front when you choose the extension in the menu".into()),
             "contextMenus" => Some("add entries to the menu of the secondary button".into()),
+            "notifications" => Some("show notifications".into()),
+            "clipboardRead" => Some("read what you have copied, at any time".into()),
+            "clipboardWrite" => Some("change what you have copied, at any time".into()),
+            "idle" => Some("know whether you are using the computer".into()),
             "storage" => Some("keep data of its own in the profile".into()),
             _ => None,
         });

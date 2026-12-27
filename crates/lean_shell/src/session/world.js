@@ -207,7 +207,8 @@
       openOptionsPage: method('runtime.openOptionsPage'),
       setUninstallURL: async () => {},
       getPlatformInfo: async () => ({ os: 'mac', arch: 'arm64', nacl_arch: 'arm' }),
-      getContexts: async () => [],
+      getContexts: method('runtime.getContexts'),
+      ContextType: { TAB: 'TAB', POPUP: 'POPUP', BACKGROUND: 'BACKGROUND', OFFSCREEN_DOCUMENT: 'OFFSCREEN_DOCUMENT', SIDE_PANEL: 'SIDE_PANEL' },
       reload: method('runtime.reload'),
       OnInstalledReason: { INSTALL: 'install', UPDATE: 'update', CHROME_UPDATE: 'chrome_update' },
     });
@@ -230,11 +231,21 @@
     };
     chrome.windows = {
       WINDOW_ID_NONE: -1, WINDOW_ID_CURRENT: -2,
-      getCurrent: async () => ({ id: 1, focused: true, type: 'normal' }), get: async () => ({ id: 1, focused: true, type: 'normal' }),
-      getAll: async () => [{ id: 1, focused: true, type: 'normal' }], getLastFocused: async () => ({ id: 1, focused: true, type: 'normal' }),
-      update: async () => ({ id: 1 }), create: async ({ url } = {}) => ({ id: 1, tabs: [await chrome.tabs.create({ url })] }),
-      onFocusChanged: none(), onRemoved: none(), onCreated: none(),
+      onFocusChanged: event('windows.onFocusChanged'), onRemoved: event('windows.onRemoved'), onCreated: event('windows.onCreated'), onBoundsChanged: none(),
     };
+    for (const name of ['get', 'getCurrent', 'getLastFocused', 'getAll', 'create', 'update', 'remove']) chrome.windows[name] = method('windows.' + name);
+    chrome.commands = { getAll: method('commands.getAll'), onCommand: event('commands.onCommand') };
+    chrome.management = {
+      getSelf: (back) => {
+        const { name, version, description = '', permissions = [], host_permissions: hosts = [] } = runtime.getManifest();
+        const self = { id: config.id, name, version, description, enabled: true, installType: 'normal', type: 'extension', mayDisable: true, permissions, hostPermissions: hosts };
+        if (typeof back === 'function') back(self);
+        return Promise.resolve(self);
+      },
+    };
+    // Each page sees itself: another one may be in another process.
+    chrome.extension.getViews = ({ type } = {}) => (config.back === true || (type !== undefined && type !== 'tab') ? [] : [window]);
+    chrome.extension.getBackgroundPage = () => (config.back === true ? window : null);
     const quiet = async () => {};
     chrome.action = {
       setBadgeText: method('action.setBadgeText'), setTitle: method('action.setTitle'), setPopup: method('action.setPopup'),
@@ -267,6 +278,30 @@
         insertCSS: method('scripting.insertCSS'), removeCSS: method('scripting.removeCSS'),
         registerContentScripts: method('scripting.registerContentScripts'), updateContentScripts: method('scripting.updateContentScripts'),
         getRegisteredContentScripts: method('scripting.getRegisteredContentScripts'), unregisterContentScripts: method('scripting.unregisterContentScripts'),
+      };
+    }
+    if (has('idle')) {
+      chrome.idle = {
+        queryState: method('idle.queryState'), setDetectionInterval: method('idle.setDetectionInterval'), onStateChanged: event('idle.onStateChanged'),
+        IdleState: { ACTIVE: 'active', IDLE: 'idle', LOCKED: 'locked' },
+      };
+    }
+    if (has('notifications')) {
+      chrome.notifications = { onClicked: none(), onClosed: none(), onButtonClicked: none(), onPermissionLevelChanged: none() };
+      for (const name of ['create', 'update', 'clear', 'getAll', 'getPermissionLevel']) chrome.notifications[name] = method('notifications.' + name);
+    }
+    if (has('offscreen')) {
+      const reasons = ['TESTING', 'AUDIO_PLAYBACK', 'IFRAME_SCRIPTING', 'DOM_SCRAPING', 'BLOBS', 'DOM_PARSER', 'USER_MEDIA', 'DISPLAY_MEDIA', 'WEB_RTC',
+        'CLIPBOARD', 'LOCAL_STORAGE', 'WORKERS', 'BATTERY_STATUS', 'MATCH_MEDIA', 'GEOLOCATION'];
+      chrome.offscreen = {
+        Reason: Object.fromEntries(reasons.map((r) => [r, r])),
+        createDocument: method('offscreen.createDocument'), closeDocument: method('offscreen.closeDocument'), hasDocument: method('offscreen.hasDocument'),
+      };
+    }
+    if (has('sidePanel')) {
+      chrome.sidePanel = {
+        open: method('sidePanel.open'), setOptions: method('sidePanel.setOptions'), getOptions: method('sidePanel.getOptions'),
+        setPanelBehavior: quiet, getPanelBehavior: async () => ({ openPanelOnActionClick: false }),
       };
     }
     if (has('alarms')) {

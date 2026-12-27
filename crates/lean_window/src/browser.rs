@@ -3836,6 +3836,9 @@ impl Browser {
             self.leave_fullscreen();
             return open;
         }
+        if !again && self.extension_key(key, mods, now) {
+            return true;
+        }
         if self.finds() {
             self.find_key(key, mods, now);
         } else if self.focused {

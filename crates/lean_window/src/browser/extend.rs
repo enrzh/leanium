@@ -6,16 +6,19 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use lean_shell::session::{Command, FrameSaid, Menu, Navigation, Update};
+use lean_ipc::act::MAX_PASTE;
+use lean_shell::security::PermissionAsk;
+use lean_shell::session::{Command, FrameSaid, Key, Menu, Mods, Navigation, Update};
 use lean_shell::TabStorage;
 
 use super::files::Wanted;
 use super::permissions::More;
 use super::{Browser, Kind};
+use crate::ext::commands::Keys;
 use crate::ext::host::{frame_of, top, Host, Item, Order, Tab as Seen, Under};
 use crate::ext::installed::{owner, BACKGROUND, ZONE};
 use crate::ext::store::Extensions;
-use crate::page::{Inbox, PageEvent, PageHandle};
+use crate::page::{Inbox, PageEvent, PageHandle, PageId};
 
 /// What a house has of extensions.
 pub(super) struct State {
@@ -29,7 +32,9 @@ pub(super) struct State {
 
 impl State {
     pub(super) fn new(private: bool) -> State {
-        State { host: RefCell::new(Host::new(private)), version: Default::default(), pages: RefCell::default(), inbox: Inbox::default() }
+        let mut host = Host::new(private);
+        host.sense = Some(lean_sys::user_idle);
+        State { host: RefCell::new(host), version: Default::default(), pages: RefCell::default(), inbox: Inbox::default() }
     }
 
     /// The last window goes.
@@ -169,6 +174,15 @@ impl Browser {
                     let Some(url) = self.shared.extensions.address_of(page) else { continue };
                     x.host.borrow_mut().hear(page, &url, &text, now, millis());
                 }
+                PageEvent::Update(_, Update::Clipboard(text)) => {
+                    self.clipboard_for(page, PermissionAsk::WriteClipboard(text));
+                }
+                PageEvent::Update(_, Update::Permission(wish)) => {
+                    let answer = self.clipboard_for(page, wish.ask);
+                    if let Some(p) = x.pages.borrow().iter().find(|p| p.id == page) {
+                        p.send(Command::Permission { number: wish.number, answer });
+                    }
+                }
                 // Nobody sees it, so nobody can answer.
                 PageEvent::Dialog(q) => {
                     if let Some(p) = x.pages.borrow().iter().find(|p| p.id == page) {
@@ -182,6 +196,51 @@ impl Browser {
                 _ => {}
             }
         }
+    }
+
+    /// A page of an extension that is out of sight wants to copy or to read what was copied. It has
+    /// no clicks, but the user may have allowed that to the extension. It gets nothing else.
+    fn clipboard_for(&self, page: PageId, ask: PermissionAsk) -> Option<String> {
+        let url = self.shared.extensions.address_of(page)?;
+        let e = self.shared.extensions.in_use(self.is_private()).into_iter().find(|e| owner(&url) == Some(&e.id))?;
+        let board = self.options.pasteboard.as_ref()?;
+        match ask {
+            PermissionAsk::WriteClipboard(text) if e.has("clipboardWrite") && text.len() <= MAX_PASTE => (board.put_text)(&text).then(String::new),
+            PermissionAsk::ReadClipboard if e.has("clipboardRead") => {
+                let mut text = (board.text)();
+                text.truncate(text.floor_char_boundary(MAX_PASTE));
+                Some(text)
+            }
+            _ => None,
+        }
+    }
+
+    /// Keys that the browser does not use itself may be those of an extension. True if they are.
+    pub(super) fn extension_key(&mut self, key: &Key, mods: Mods, now: Instant) -> bool {
+        if !(mods.ctrl || mods.alt || mods.meta) || !self.uses_extensions() || self.in_field() {
+            return false;
+        }
+        let name = match key {
+            Key::Text(t) => t.to_lowercase(),
+            Key::F(n) => format!("f{n}"),
+            Key::Left => "left".into(),
+            Key::Right => "right".into(),
+            Key::Up => "up".into(),
+            Key::Down => "down".into(),
+            Key::Home => "home".into(),
+            Key::End => "end".into(),
+            Key::PageUp => "pageup".into(),
+            Key::PageDown => "pagedown".into(),
+            Key::Delete => "delete".into(),
+            _ => return false,
+        };
+        let pressed = Keys { ctrl: mods.ctrl, alt: mods.alt, shift: mods.shift, meta: mods.meta, key: name };
+        let found = self.house.extend.host.borrow().command(&pressed);
+        let Some(((extension, name), tab)) = found.zip(self.tab().map(|t| t.number.number())) else { return false };
+        self.tell_tabs(now);
+        self.house.extend.host.borrow_mut().run_command(&extension, &name, tab, now);
+        self.tend_extensions(now);
+        true
     }
 
     /// A page of a tab has something of an extension.
@@ -247,6 +306,17 @@ impl Browser {
                 x.host.borrow_mut().begun(&id, page.id, now);
                 x.pages.borrow_mut().push(page);
             }
+            Order::StartBeside(id, url) => {
+                let viewport = self.viewport_for(&url);
+                let x = &self.house.extend;
+                let page = PageHandle::load(&self.shared, Navigation::to(url), TabStorage::default(), viewport, true, Vec::new(), &x.inbox, &self.waker);
+                if x.host.borrow_mut().begun_beside(&id, page.id) {
+                    x.pages.borrow_mut().push(page);
+                }
+            }
+            Order::Notice { name, title, body } => {
+                self.show_notice(&name, &title, &body, now);
+            }
             Order::End(page) => {
                 self.house.extend.pages.borrow_mut().retain(|p| p.id != page);
                 self.house.extend.host.borrow_mut().gone(page);
@@ -256,7 +326,7 @@ impl Browser {
                 let at = if front { self.active } else { self.tabs.len().saturating_sub(1) };
                 let tab = self.tabs.get(at).map(|t| t.number.number());
                 self.tell_tabs(now);
-                self.house.extend.host.borrow_mut().opened(ask, tab);
+                self.house.extend.host.borrow_mut().opened(ask, tab, now);
             }
             Order::Go(tab, url) => {
                 if let Some(at) = self.place(tab) {

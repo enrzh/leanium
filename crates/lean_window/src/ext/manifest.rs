@@ -1,5 +1,6 @@
 //! What an extension says about itself in `manifest.json`: version 3 of the format only.
 
+use super::commands::{self, Command};
 use super::json::Json;
 use super::pattern::Pattern;
 
@@ -126,6 +127,10 @@ pub struct Manifest {
     pub scripts: Vec<ContentScript>,
     /// The script in the background, and whether it is a module.
     pub background: Option<(String, bool)>,
+    /// Keys that it wants to be told of.
+    pub commands: Vec<Command>,
+    /// The page beside the others.
+    pub panel: Option<String>,
     /// The page of the button.
     pub popup: Option<String>,
     /// The page with its settings.
@@ -214,6 +219,8 @@ impl Manifest {
             optional,
             scripts,
             background: one(background.and_then(|b| b.get("service_worker")))?.map(|f| (f, is_module)),
+            commands: commands::parse(&whole, cfg!(target_os = "macos")),
+            panel: one(whole.get("side_panel").and_then(|p| p.get("default_path")))?,
             popup: one(whole.get("action").and_then(|a| a.get("default_popup")))?,
             options: one(options)?,
             locale: whole.get("default_locale").and_then(Json::text).filter(|l| is_locale(l)).map(str::to_owned),

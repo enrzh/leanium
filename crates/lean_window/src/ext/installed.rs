@@ -11,7 +11,10 @@ use super::manifest::{file_name, is_locale, translate, ContentScript, Manifest, 
 use super::pattern::{fits, Pattern};
 
 /// The permissions that there is something for.
-pub const WORKS: [&str; 8] = ["storage", "unlimitedStorage", "tabs", "activeTab", "scripting", "alarms", "contextMenus", "webNavigation"];
+pub const WORKS: [&str; 14] = [
+    "storage", "unlimitedStorage", "tabs", "activeTab", "scripting", "alarms", "contextMenus", "webNavigation",
+    "idle", "notifications", "offscreen", "sidePanel", "clipboardRead", "clipboardWrite",
+];
 /// Where the hosts of extensions are. The name leads nowhere outside.
 pub const ZONE: &str = ".extension.invalid";
 /// The document around the script in the background.

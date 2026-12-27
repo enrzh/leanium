@@ -44,8 +44,12 @@ pub enum Order {
     Send(PageId, String),
     /// The page in the background of an extension is to begin at this address.
     Start(String, String),
+    /// The same for the document out of sight, see [`Host::begun_beside`].
+    StartBeside(String, String),
     /// It ends.
     End(PageId),
+    /// A notification of the extension with this name.
+    Notice { name: String, title: String, body: String },
     /// A new tab. The number is for [`Host::opened`].
     Open { url: String, front: bool, ask: u64 },
     /// A tab goes to this address.
@@ -161,6 +165,12 @@ struct State {
     badge: String,
     /// Tabs where the user has used it, and the address there: `activeTab`.
     lent: Vec<(u64, String)>,
+    /// The page beside the others, if script has chosen another one.
+    panel: Option<String>,
+    beside: Beside,
+    /// Seconds after which the user is away, and what was last said of that.
+    away: Option<f64>,
+    presence: &'static str,
 }
 
 struct Asked {
@@ -223,6 +233,14 @@ pub struct Host {
     /// The user is asked for these rights: the number of the question.
     asking: Option<(u64, Vec<String>)>,
     ports: BTreeMap<String, Port>,
+    /// Tabs that extensions take for windows, questions that wait for one, and the window in front.
+    popups: BTreeSet<u64>,
+    making: BTreeSet<u64>,
+    focus: Option<f64>,
+    /// How many seconds the user has done nothing, and whether the screen is locked.
+    pub sense: Option<fn() -> (f64, bool)>,
+    /// When that was asked last to tell of it.
+    looked: Option<Instant>,
     last: u64,
     orders: VecDeque<Order>,
     private: bool,
@@ -243,6 +261,7 @@ impl Host {
     pub fn set_extensions(&mut self, all: Vec<Arc<Extension>>, now: Instant, mut stored: impl FnMut(&str) -> Option<String>) {
         for gone in self.extensions.iter().filter(|e| !all.iter().any(|a| a.id == e.id)) {
             let Some(state) = self.states.remove(&gone.id) else { continue };
+            self.orders.extend(state.beside.page().map(Order::End));
             if let Back::Starting(page, _) | Back::Awake(page, _) = state.back {
                 self.orders.push_back(Order::End(page));
             }
@@ -309,7 +328,7 @@ impl Host {
             Order::Send(page, _) | Order::Ask { page, .. } => find(&|t| t.pages.contains(&top(*page))),
             Order::Go(tab, _) | Order::Front(tab) | Order::Close(tab) | Order::Reload(tab) => find(&|t| t.id == *tab),
             Order::Open { .. } => Some(self.window),
-            Order::Start(..) | Order::End(_) | Order::Scripts(..) | Order::Give(..) => None,
+            Order::Start(..) | Order::End(_) | Order::Scripts(..) | Order::Give(..) | Order::StartBeside(..) | Order::Notice { .. } => None,
         }
     }
 
@@ -341,6 +360,15 @@ impl Host {
                 s.waits.clear();
             }
         }
+        if let Some(id) = self.states.iter().find(|(_, s)| s.beside.page() == Some(page)).map(|(id, _)| id.clone()) {
+            // The number is of nobody now.
+            let was = self.states.get_mut(&id).map(|s| std::mem::take(&mut s.beside));
+            if let Some(Beside::Starting(_, n, ..)) = was {
+                if let Some(Asked { from: Some(from), .. }) = self.asked.remove(&n) {
+                    self.reply(&id, from, Err("the document could not be loaded".into()));
+                }
+            }
+        }
         self.heeds.retain(|(p, _), _| *p != page);
         let ports: Vec<String> = self.ports.iter().filter(|(_, p)| p.from == page || p.to.contains(&page)).map(|(id, _)| id.clone()).collect();
         for id in ports {
@@ -363,6 +391,7 @@ impl Host {
             return;
         }
         let gone: Vec<PageId> = before.iter().flat_map(|t| t.pages).filter(|p| *p != 0 && !tabs.iter().any(|t| t.pages.contains(p))).collect();
+        let windows = self.windows_before();
         self.tabs.retain(|t| t.window != window);
         self.tabs.extend(tabs.iter().cloned());
         if let Some(front) = tabs.iter().find(|t| t.active && owner(&t.url).is_none()) {
@@ -406,13 +435,14 @@ impl Host {
                 self.tell_way(page, &["webNavigation.onDOMContentLoaded", "webNavigation.onCompleted"], now, millis());
             }
             if t.active && old.is_none_or(|o| !o.active) {
-                self.tell_tabs("tabs.onActivated", now, |_, _| Some(vec![object(vec![("tabId", number(t.id)), ("windowId", number(1))])]));
+                self.tell_tabs("tabs.onActivated", now, |h, _| Some(vec![object(vec![("tabId", number(t.id)), ("windowId", Json::Number(h.window_number(t)))])]));
             }
         }
         for b in before.iter().filter(|b| !tabs.iter().any(|t| t.id == b.id)) {
-            let info = object(vec![("windowId", number(1)), ("isWindowClosing", Json::Bool(false))]);
+            let info = object(vec![("windowId", Json::Number(self.window_number(b))), ("isWindowClosing", Json::Bool(tabs.is_empty()))]);
             self.tell_tabs("tabs.onRemoved", now, |_, _| Some(vec![number(b.id), info.clone()]));
         }
+        self.tell_windows(&windows, now);
     }
 
     fn tell_tabs(&mut self, name: &str, now: Instant, args: impl Fn(&Host, &Extension) -> Option<Vec<Json>>) {
@@ -434,7 +464,7 @@ impl Host {
     }
 
     fn is_front(&self, tab: &Tab) -> bool {
-        self.fronts.get(&tab.window) == Some(&tab.id)
+        self.popups.contains(&tab.id) || self.fronts.get(&tab.window) == Some(&tab.id)
     }
 
     fn tab_for(&self, e: &Extension, tab: &Tab) -> Json {
@@ -443,8 +473,7 @@ impl Host {
         let mut all = vec![
             ("id", Json::Number(tab.id as f64)),
             ("index", Json::Number(index as f64)),
-            // Extensions are told of one window only.
-            ("windowId", Json::Number(1.0)),
+            ("windowId", Json::Number(self.window_number(tab))),
             ("active", front.clone()),
             ("highlighted", front),
             ("pinned", Json::Bool(tab.pinned)),
@@ -496,6 +525,9 @@ impl Host {
     }
 
     fn is_own(&self, extension: &str, page: PageId) -> bool {
+        if self.is_beside(extension, page) {
+            return true;
+        }
         match self.frames.get(&page) {
             Some(frame) => owner(&frame.url) == Some(extension),
             None => frame_of(page) == 0 && self.tabs.iter().any(|t| t.pages.contains(&page) && owner(&t.url) == Some(extension)),
@@ -563,6 +595,7 @@ impl Host {
                     self.send(page, words);
                 }
             }
+            "ready" => self.beside_ready_if(&e.id, page),
             "listen" if name.len() <= 100 => {
                 let known = if is_back {
                     self.states.get_mut(&e.id).map(|s| &mut s.heeds)
@@ -853,6 +886,16 @@ impl Host {
             }
             // Only the user opens it.
             "action.openPopup" => Err("the popup opens with a click only".into()),
+            "runtime.getContexts" => Ok(Came::Now(self.contexts(e, &arg(0)))),
+            "commands.getAll" => {
+                let told = |c: &crate::ext::commands::Command| object(vec![("name", text(&c.name)), ("description", text(&c.description)), ("shortcut", text(if c.keys.is_some() { &c.shortcut } else { "" }))]);
+                Ok(Came::Now(Json::List(e.manifest.commands.iter().map(told).collect())))
+            }
+            _ if name.starts_with("windows.") => self.windows(e, from, tab, name, args),
+            _ if name.starts_with("sidePanel.") && e.has("sidePanel") => self.panel(e, name, &arg(0)),
+            _ if name.starts_with("offscreen.") && e.has("offscreen") => self.offscreen(e, from, name, &arg(0), now),
+            _ if name.starts_with("notifications.") && e.has("notifications") => self.notices(e, name, &arg(0), &arg(1)),
+            _ if name.starts_with("idle.") && e.has("idle") => self.idle(e, name, &arg(0)),
             _ if name.starts_with("permissions.") => self.rights(e, from, tab, name, &arg(0), now),
             _ if name.starts_with("scripting.") && e.has("scripting") => self.scripting(e, from, name, &arg(0)),
             _ if name.starts_with("webNavigation.") && e.has("webNavigation") => self.ways(e, name, &arg(0)).map(Came::Now),
@@ -888,8 +931,10 @@ impl Host {
         let fits_tab = |t: &&Tab| {
             is("active", self.is_front(t))
                 && is("highlighted", self.is_front(t))
-                && is("currentWindow", t.window == self.window)
-                && is("lastFocusedWindow", t.window == self.window)
+                && is("currentWindow", self.window_number(t) == self.window as f64)
+                && is("lastFocusedWindow", self.window_number(t) == self.window as f64)
+                && what.get("windowId").is_none_or(|w| self.meant_window(Some(w), None) == self.window_number(t))
+                && what.get("windowType").and_then(Json::text).is_none_or(|k| k == if self.popups.contains(&t.id) { "popup" } else { "normal" })
                 && is("pinned", t.pinned)
                 && what.get("status").and_then(Json::text).is_none_or(|s| s == if t.loading { "loading" } else { "complete" })
                 && what.get("title").and_then(Json::text).is_none_or(|p| self.sees(e, t) && fits(p, &t.title))
@@ -899,10 +944,11 @@ impl Host {
     }
 
     /// The tab that was asked for is there, or not.
-    pub fn opened(&mut self, ask: u64, tab: Option<u64>) {
+    pub fn opened(&mut self, ask: u64, tab: Option<u64>, now: Instant) {
+        let is_window = self.making.remove(&ask);
         let Some(asked) = self.asked.remove(&ask) else { return };
         let Some((from, e)) = asked.from.zip(self.extensions.iter().find(|e| e.id == asked.extension).cloned()) else { return };
-        let found = tab.and_then(|id| self.tabs.iter().find(|t| t.id == id)).map(|t| self.tab_for(&e, t));
+        let found = if is_window { self.window_opened(&e, tab, now) } else { tab.and_then(|id| self.tabs.iter().find(|t| t.id == id)).map(|t| self.tab_for(&e, t)) };
         self.reply(&e.id, from, found.ok_or_else(|| "there was no room for a tab".into()));
     }
 
@@ -1114,17 +1160,22 @@ impl Host {
         out
     }
 
-    /// The user has chosen such an entry on the page of a tab. That lends the page to the
-    /// extension until the tab is on another site.
-    pub fn choose(&mut self, item: &Item, tab: u64, under: &Under, now: Instant) {
-        let Some(e) = self.extensions.iter().find(|e| e.id == item.extension).cloned() else { return };
-        let Some(tab) = self.tabs.iter().find(|t| t.id == tab).cloned() else { return };
+    /// The user has used the extension on this tab: `activeTab`.
+    fn lend(&mut self, e: &Extension, tab: &Tab) {
         let Some(s) = self.states.get_mut(&e.id) else { return };
         s.lent.retain(|l| l.0 != tab.id);
         if e.is_let_to(&tab.url) {
             s.lent.push((tab.id, tab.url.clone()));
         }
-        let popup = s.popup.clone().or_else(|| e.manifest.popup.clone()).filter(|p| !p.is_empty());
+    }
+
+    /// The user has chosen such an entry on the page of a tab. That lends the page to the
+    /// extension until the tab is on another site.
+    pub fn choose(&mut self, item: &Item, tab: u64, under: &Under, now: Instant) {
+        let Some(e) = self.extensions.iter().find(|e| e.id == item.extension).cloned() else { return };
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tab).cloned() else { return };
+        self.lend(&e, &tab);
+        let popup = self.popup_of(&e);
         let there = self.tab_for(&e, &tab);
         match (&item.id, popup) {
             (None, Some(popup)) => self.orders.push_back(Order::Open { url: e.address(&popup), front: true, ask: 0 }),
@@ -1145,6 +1196,9 @@ impl Host {
 
     /// Rings the alarms that are due, and lets pages in the background sleep.
     pub fn tick(&mut self, now: Instant) {
+        self.look_for_user(now);
+        let late: Vec<String> = self.states.iter().filter(|(_, s)| s.beside.until().is_some_and(|at| at <= now)).map(|(id, _)| id.clone()).collect();
+        late.iter().for_each(|id| self.end_beside(id, "the document did not come"));
         for e in self.extensions.clone() {
             let Some(s) = self.states.get_mut(&e.id) else { continue };
             let mut rung = Vec::new();
@@ -1186,9 +1240,9 @@ impl Host {
                 Back::Starting(_, since) => Some(since + BEGINS),
                 _ => None,
             };
-            s.alarms.iter().map(|a| a.at).chain(back).chain(s.unwritten).min()
+            s.alarms.iter().map(|a| a.at).chain(back).chain(s.unwritten).chain(s.beside.until()).min()
         };
-        self.states.values().filter_map(of).min()
+        self.states.values().filter_map(of).chain(self.looks_at()).min()
     }
 }
 
@@ -1204,6 +1258,9 @@ fn same_site(a: &str, b: &str) -> bool {
 }
 
 mod rights;
+mod services;
+mod windows;
+use services::Beside;
 mod frames;
 pub use frames::{at, frame_of, top};
 use frames::{is_in, Framed};

@@ -452,10 +452,12 @@ impl Browser {
 
     /// Shows a notification if the user has allowed that. Returns whether it is shown.
     fn notify(&mut self, origin: &str, title: &str, body: &str, now: Instant) -> bool {
+        self.store().permissions.of(origin, Kind::Notifications) == Permission::Granted && self.show_notice(origin, title, body, now)
+    }
+
+    /// The same for whoever may do that anyway. Not without end.
+    pub(super) fn show_notice(&mut self, origin: &str, title: &str, body: &str, now: Instant) -> bool {
         let Some(notifier) = self.options.notifier.clone() else { return false };
-        if self.store().permissions.of(origin, Kind::Notifications) != Permission::Granted {
-            return false;
-        }
         self.notices.0.retain(|at| now.saturating_duration_since(*at) < NOTICES_PER);
         if self.notices.0.len() >= NOTICES {
             return false;

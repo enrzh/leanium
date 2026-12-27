@@ -324,3 +324,102 @@ fn a_private_window_gives_no_rights() {
     let orders = format!("{:?}", h.take_orders(|_| true));
     assert!(orders.contains("private") && !orders.contains("Ask"), "{orders}");
 }
+
+impl Set {
+    /// What comes of a call from the background.
+    fn call(&mut self, name: &str, args: &str) -> (Vec<Order>, String) {
+        self.back(&format!(r#"{{"do":"call","n":9,"name":"{name}","args":[{args}]}}"#));
+        let (sent, others): (Vec<Order>, Vec<Order>) = self.h.take_orders(|_| true).into_iter().partition(|o| matches!(o, Order::Send(99, _)));
+        (others, sent.into_iter().map(|o| if let Order::Send(_, t) = o { t } else { String::new() }).collect::<Vec<_>>().join("\n"))
+    }
+}
+
+const SERVICES: &str = r#","permissions":["tabs","idle","notifications","offscreen","sidePanel","activeTab"],"side_panel":{"default_path":"side.html"},
+    "commands":{"_execute_action":{"suggested_key":"Alt+Y"},"fill":{"suggested_key":"Alt+Shift+L","description":"Fills"}}"#;
+
+#[test]
+fn a_window_of_an_extension_is_a_tab() {
+    let mut s = set(&extension("windows", SERVICES));
+    let (orders, _) = s.call("windows.create", r#"{"url":"p.html?x","type":"popup"}"#);
+    let [Order::Open { url, front: true, ask }] = &orders[..] else { panic!("{orders:?}") };
+    let tab = |id, page, url: &str, active| Tab { id, window: 1, pages: [page, 0], url: url.into(), active, ..Tab::default() };
+    s.h.set_tabs(1, true, vec![tab(5, 50, "https://a.test/x", false), tab(8, 80, url, true)], s.now);
+    s.h.opened(*ask, Some(8), s.now);
+    assert!(s.sent().iter().any(|(_, t)| t.contains(r#""id":1000000008"#) && t.contains("popup") && t.contains("tabs")));
+    let (_, all) = s.call("windows.getAll", "{}");
+    assert!(all.contains(r#""id":1,"#) && all.contains("1000000008"), "{all}");
+    // The page of the user is still the one in front of his window.
+    let (_, found) = s.call("tabs.query", r#"{"active":true,"currentWindow":true}"#);
+    assert!(found.contains("a.test") && !found.contains("p.html"), "{found}");
+    assert!(s.call("tabs.query", r#"{"windowId":1000000008}"#).1.contains("p.html"));
+    assert!(s.call("runtime.getContexts", r#"{"contextTypes":["TAB"]}"#).1.contains("p.html"));
+    // It closes its own, and not that of the user.
+    assert!(s.call("windows.remove", "1").1.contains("error"));
+    assert_eq!(s.call("windows.remove", "1000000008").0, [Order::Close(8)]);
+}
+
+#[test]
+fn one_document_is_out_of_sight() {
+    let mut s = set(&extension("beside", SERVICES));
+    let page = format!("https://{X}.extension.invalid/off.html");
+    assert!(s.call("offscreen.createDocument", r#"{"url":"https://a.test/"}"#).1.contains("error"));
+    let (orders, said) = s.call("offscreen.createDocument", r#"{"url":"off.html"}"#);
+    assert!(orders == [Order::StartBeside(X.into(), page.clone())] && said.is_empty());
+    assert!(s.call("offscreen.createDocument", r#"{"url":"off.html"}"#).1.contains("single"));
+    assert!(s.h.begun_beside(X, 77) && !s.h.begun_beside(X, 78));
+    s.say(77, &page, r#"{"do":"listen","name":"runtime.onMessage"}"#);
+    s.say(77, &page, r#"{"do":"ready"}"#);
+    assert!(s.sent()[0].1.contains("value"));
+    assert!(s.call("runtime.getContexts", r#"{"contextTypes":["OFFSCREEN_DOCUMENT"]}"#).1.contains("off.html"));
+    // It hears messages as every page of the extension does.
+    assert!(matches!(&s.call("runtime.sendMessage", "1").0[..], [Order::Send(77, _)]));
+    assert_eq!(s.call("offscreen.closeDocument", "").0, [Order::End(77)]);
+    assert!(s.call("offscreen.hasDocument", "").1.contains("false"));
+    // One that does not come does not keep the extension waiting.
+    s.call("offscreen.createDocument", r#"{"url":"off.html"}"#);
+    s.now += BEGINS;
+    s.back(r#"{"do":"none","n":1}"#);
+    s.h.tick(s.now);
+    assert!(s.sent().iter().any(|(_, t)| t.contains("did not come")));
+}
+
+#[test]
+fn keys_notices_and_the_user() {
+    use crate::ext::commands::Keys;
+    let mut s = set(&extension("keys", SERVICES));
+    s.back(r#"{"do":"listen","name":"commands.onCommand"}"#);
+    let keys = |shift, key: &str| Keys { alt: true, shift, key: key.into(), ..Keys::default() };
+    assert_eq!(s.h.command(&keys(false, "l")), None);
+    let (id, name) = s.h.command(&keys(true, "l")).unwrap();
+    s.h.run_command(&id, &name, 5, s.now);
+    assert!(s.sent()[0].1.contains(r#""name":"commands.onCommand","args":["fill",{"id":5"#));
+    // The keys lend the page, as a click does.
+    assert!(s.h.is_lent(&s.h.extensions[0], &s.h.tabs[0]));
+    let (id, name) = s.h.command(&keys(false, "y")).unwrap();
+    s.h.run_command(&id, &name, 5, s.now);
+    assert!(matches!(&s.h.take_orders(|_| true)[..], [Order::Open { url, .. }] if url.ends_with("/p.html")));
+
+    let (orders, said) = s.call("notifications.create", r#""a",{"type":"basic","title":"T","message":"M","iconUrl":"i"}"#);
+    assert!(orders == [Order::Notice { name: "keys".into(), title: "T".into(), body: "M".into() }] && said.contains(r#""value":"a""#));
+    assert!(matches!(&s.call("sidePanel.open", "{}").0[..], [Order::Open { url, .. }] if url.ends_with("/side.html")));
+
+    s.h.sense = Some(|| (100.0, false));
+    assert!(s.call("idle.queryState", "60").1.contains("idle") && s.call("idle.queryState", "120").1.contains("active"));
+    s.back(r#"{"do":"listen","name":"idle.onStateChanged"}"#);
+    s.h.tick(s.now);
+    assert!(s.sent()[0].1.contains(r#""args":["idle"]"#));
+    s.h.sense = Some(|| (0.0, true));
+    s.now += Duration::from_secs(15);
+    assert!(s.h.wake_at().is_some_and(|at| at <= s.now));
+    s.h.tick(s.now);
+    assert!(s.sent()[0].1.contains(r#""args":["locked"]"#));
+}
+
+#[test]
+fn nothing_works_that_was_not_allowed() {
+    let mut s = set(&extension("bare", ""));
+    for name in ["offscreen.createDocument", "notifications.create", "idle.queryState", "sidePanel.open", "scripting.executeScript", "alarms.create", "webNavigation.getAllFrames", "contextMenus.create", "storage.local.get"] {
+        let (orders, said) = s.call(name, r#"{"url":"off.html","title":"t","id":"a","tabId":5}"#);
+        assert!(orders.is_empty() && said.contains("error"), "{name}: {orders:?} {said}");
+    }
+}
