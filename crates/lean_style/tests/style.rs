@@ -2090,6 +2090,11 @@ fn imports_links_and_urls() {
     let cx = StyleContext::new(1000.0, 500.0)
         .with_base_url("https://other.org/")
         .with_loader(&loader);
+    // A part of a page that was put into the body has its own base with it.
+    let part = "<!doctype html><p id=p><div><base href='https://e.com/css/x'><base href='/no/'>\
+                <link rel=stylesheet href=main.css></div>";
+    assert_eq!(Page::with(part, &cx).style("p").text.color, GREEN);
+    log.borrow_mut().clear();
     let s = Page::with(html, &cx).style("p");
     assert_eq!(s.text.color, GREEN);
     assert_eq!(s.border_width().top, 1.0);

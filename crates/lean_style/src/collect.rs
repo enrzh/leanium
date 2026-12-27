@@ -166,12 +166,16 @@ pub fn collect_sheets(doc: &Document, cx: &StyleContext) -> SheetSet {
 /// `<base href>` against the document's URL.
 fn document_base(doc: &Document, url: Option<&Url>) -> Option<Rc<Url>> {
     let root = doc.document_element()?;
+    let href_of = |n: NodeId| {
+        let is_base = doc.tag(n) == Some(a::BASE) && doc.is_html_element(n);
+        doc.attr(n, a::HREF).filter(|_| is_base)
+    };
+    // The first one counts wherever it is. Parts of pages that are put in by script bring theirs
+    // along to the body.
     let head = doc.children(root).find(|&n| doc.tag(n) == Some(a::HEAD));
-    let href = head.and_then(|h| {
-        doc.children(h)
-            .filter(|&n| doc.tag(n) == Some(a::BASE))
-            .find_map(|n| doc.attr(n, a::HREF))
-    });
+    let href = head
+        .and_then(|h| doc.children(h).find_map(href_of))
+        .or_else(|| doc.descendants(root).find_map(href_of));
     let joined = match (href, url) {
         (Some(h), Some(u)) => u.join(h).ok(),
         (Some(h), None) => Url::parse(h).ok(),
