@@ -1744,7 +1744,7 @@ fn fullscreen(scope: Scope, args: Args, mut rv: Ret) {
 /// the screen on, until there is an answer or `(6, number)`; `(7, number)`: asks where the user is; `(8, number,
 /// text, bytes)`: does something with files, and what is written goes behind the text; `(9, number, film)`:
 /// shows that in a small window, after an activation has been used up, until there is an answer or
-/// `(10, number)`. Whether there will be an answer. A document in a frame may only ask for the screen and
+/// `(10, number)`; `(11, number, sound, pictures)`: asks for microphones and cameras. Whether there will be an answer. A document in a frame may only ask for the screen and
 /// the place.
 fn permission(scope: Scope, args: Args, mut rv: Ret) {
     let shared = ffi::shared(scope);
@@ -1777,6 +1777,7 @@ fn permission(scope: Scope, args: Args, mut rv: Ret) {
             PermissionAsk::Small(Some(film))
         }
         10 => PermissionAsk::Small(None),
+        11 => PermissionAsk::Capture { sound: args.get(2).is_true(), pictures: args.get(3).is_true() },
         4 => {
             let Some(text) = to_text(scope, args.get(2)) else { return };
             PermissionAsk::WriteClipboard(text)

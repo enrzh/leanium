@@ -78,6 +78,7 @@ mod canvas;
 mod canvas_color;
 mod canvas_path;
 mod calls;
+mod capture;
 mod codecache;
 mod collect;
 mod collections;
@@ -180,6 +181,7 @@ pub use media::{
 };
 pub use audio::{AudioClip, AudioHost, AudioOutput, AudioTap};
 pub use calls::{CallEar, CallHost, CallLine, CallWord};
+pub use capture::{TrackDevice, TrackEar, TrackHost, TrackNews, TrackWish};
 pub use locks::{LockAnswer, LockBook, LockEar};
 pub use messages::{BroadcastGroup, BroadcastLine, CastEar, Waker};
 pub use modules::{ModuleRequest, ModuleScript, ModuleSource, ModuleType};

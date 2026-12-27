@@ -391,6 +391,7 @@ fn run_mail(scope: &mut v8::PinScope, mail: Mail) {
         Mail::Broadcast(id, data) => messages::deliver_broadcast(scope, id, &data),
         Mail::Audio(mail) => crate::audio::deliver(scope, mail),
         Mail::Call(mail) => crate::calls::deliver(scope, mail),
+        Mail::Track(mail) => crate::capture::deliver(scope, mail),
         Mail::Lock(answer) => crate::locks::deliver(scope, answer),
         Mail::Report(worker, report) => workers::on_report(scope, worker, report),
         Mail::Order(order) => workers::on_order(scope, order),

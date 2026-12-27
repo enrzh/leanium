@@ -61,6 +61,8 @@ pub(crate) enum Mail {
     Audio(crate::audio::AudioMail),
     /// Of a connection between pages, see `calls`.
     Call(crate::calls::CallMail),
+    /// Of a track, see `capture`.
+    Track(crate::capture::TrackMail),
     /// To a worker.
     Order(Order),
     /// To the page: there is something for one of its frames.
@@ -872,6 +874,8 @@ pub(crate) enum Event {
     Audio = 11,
     /// See `calls`.
     Call = 12,
+    /// See `capture`.
+    Track = 13,
 }
 
 /// Calls the hook `receive`; returns whether it answered `true`.

@@ -1,0 +1,194 @@
+//! `getUserMedia`, streams and tracks against a host that plays the devices and the user.
+
+#[macro_use]
+mod common;
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use common::{check, run};
+use lean_js::{
+    AudioTap, JsConfig, JsError, JsHost, JsRuntime, LogLevel, MediaId, PermissionAsk, TrackDevice, TrackEar, TrackHost, TrackNews,
+    TrackWish,
+};
+
+#[derive(Default)]
+struct Room {
+    said: Mutex<Vec<String>>,
+    ears: Mutex<BTreeMap<u32, Arc<TrackEar>>>,
+}
+
+impl Room {
+    fn say(&self, what: String) {
+        self.said.lock().unwrap().push(what);
+    }
+
+    fn tell(&self, id: u32, news: TrackNews) {
+        let ear = self.ears.lock().unwrap().get(&id).cloned();
+        ear.expect("a track")(news);
+    }
+
+    fn said(&self) -> String {
+        std::mem::take(&mut *self.said.lock().unwrap()).join(" ")
+    }
+}
+
+fn device(sound: bool, id: &str) -> TrackDevice {
+    TrackDevice { sound, id: id.into(), label: format!("label of {id}"), group: "g".into() }
+}
+
+struct Way(Arc<Room>);
+
+impl TrackHost for Way {
+    fn devices(&self, done: Box<dyn FnOnce(Vec<TrackDevice>) + Send>) {
+        done(vec![device(true, "mic"), device(false, "cam")]);
+    }
+    fn open(&self, id: u32, wish: TrackWish, ear: TrackEar) -> bool {
+        self.0.say(format!("open {id} {} {:?} {} {:?} {}", wish.sound, wish.device, wish.is_exact, wish.shape, wish.clean));
+        self.0.ears.lock().unwrap().insert(id, Arc::new(ear));
+        if wish.is_exact {
+            self.0.tell(id, TrackNews::Failed("OverconstrainedError"));
+            return true;
+        }
+        self.0.tell(id, TrackNews::Open(device(wish.sound, if wish.sound { "mic" } else { "cam" })));
+        if !wish.sound {
+            self.0.tell(id, TrackNews::Size(640, 480));
+        }
+        true
+    }
+    fn copy(&self, from: u32, to: u32, ear: TrackEar) -> bool {
+        self.0.say(format!("copy {from} {to}"));
+        self.0.ears.lock().unwrap().insert(to, Arc::new(ear));
+        true
+    }
+    fn enable(&self, id: u32, on: bool) {
+        self.0.say(format!("enable {id} {on}"));
+    }
+    fn shape(&self, id: u32, shape: (u32, u32, f64)) {
+        self.0.say(format!("shape {id} {shape:?}"));
+    }
+    fn stop(&self, id: u32) {
+        self.0.say(format!("stop {id}"));
+    }
+    fn play(&self, _: MediaId, tracks: Vec<u32>) {
+        self.0.say(format!("play {tracks:?}"));
+    }
+    fn tap(&self, _: u32) -> Option<Arc<dyn AudioTap>> {
+        None
+    }
+}
+
+struct Host(Arc<Room>);
+
+impl JsHost for Host {
+    no_trusted_types!();
+    fn log(&mut self, _: LogLevel, _: &str) {}
+    fn uncaught(&mut self, error: &JsError) {
+        panic!("{error}");
+    }
+    fn now(&mut self) -> f64 {
+        0.0
+    }
+    fn track_host(&mut self) -> Option<Arc<dyn TrackHost>> {
+        Some(Arc::new(Way(self.0.clone())))
+    }
+    fn ask_permission(&mut self, _: u32, ask: PermissionAsk) -> bool {
+        self.0.say(format!("{ask:?}"));
+        true
+    }
+}
+
+fn open() -> (JsRuntime, Arc<Room>) {
+    let room = Arc::<Room>::default();
+    let doc = lean_dom::parse_html(b"<p>", None);
+    let mut js = JsRuntime::new(JsConfig::default(), Box::new(Host(room.clone())), doc, "https://example.com/").unwrap();
+    run(&mut js, "var got = [], note = (v) => { got.push(v) }, sorry = (e) => { got.push(e.name) }, take = () => { const all = got.join(); got = []; return all }, md = navigator.mediaDevices;");
+    (js, room)
+}
+
+fn rest(js: &mut JsRuntime) {
+    for _ in 0..5 {
+        js.run_until_idle(Duration::from_millis(100));
+    }
+}
+
+/// Answers the wish with this number.
+fn answer(js: &mut JsRuntime, number: u32, yes: bool) {
+    js.permission_answered(number, yes.then_some(""));
+    rest(js);
+}
+
+#[test]
+fn a_page_gets_tracks_after_the_yes() {
+    let (mut js, room) = open();
+    run(&mut js, "var s; md.getUserMedia({ audio: true, video: { width: 320, height: { ideal: 240 } } }).then((v) => { s = v; note('yes') }, sorry)");
+    rest(&mut js);
+    assert_eq!(room.said(), "Capture { sound: true, pictures: true }", "nothing is opened before that");
+    answer(&mut js, 1, true);
+    assert_eq!(run(&mut js, "take()"), "yes");
+    let said = room.said();
+    assert!(said.contains("(320, 240, 30.0)"), "{said}");
+    check(&mut js, &[
+        ("s instanceof MediaStream && s.active && s.getTracks().length === 2", "true"),
+        ("var a = s.getAudioTracks()[0], v = s.getVideoTracks()[0]; [a.kind, a.label, a.readyState, v.getSettings().deviceId].join()", "audio,label of mic,live,cam"),
+        ("[v.getSettings().width, v.getSettings().height].join()", "640,480"),
+        ("a.enabled = false; a.enabled", "false"),
+        ("var c = v.clone(); c.id !== v.id && c.readyState", "live"),
+        ("v.onended = () => note('ended'); v.stop(); v.readyState + s.active", "endedtrue"),
+        ("a.stop(); s.active", "false"),
+        ("s.removeTrack(v); s.getTracks().length", "1"),
+        ("s.addTrack(c); s.active && s.getTrackById(c.id) === c", "true"),
+    ]);
+    rest(&mut js);
+    assert_eq!(run(&mut js, "take()"), "", "script has stopped it itself");
+    let said = room.said();
+    assert!(said.contains("enable 1 false") && said.contains("copy 2 3") && said.contains("stop 2"), "{said}");
+    run(&mut js, "c.onended = () => note('gone'); c.onmute = () => note('mute')");
+    room.tell(3, TrackNews::Muted(true));
+    room.tell(3, TrackNews::Ended);
+    rest(&mut js);
+    assert_eq!(run(&mut js, "take() + c.readyState + s.active"), "mute,goneendedfalse");
+}
+
+#[test]
+fn a_page_is_refused() {
+    let (mut js, room) = open();
+    run(&mut js, "md.getUserMedia({ audio: true }).then(note, sorry)");
+    rest(&mut js);
+    answer(&mut js, 1, false);
+    assert_eq!((run(&mut js, "take()"), room.said()), ("NotAllowedError".into(), "Capture { sound: true, pictures: false }".into()));
+    run(&mut js, "md.getUserMedia({}).then(note, sorry); md.getUserMedia().then(note, sorry)");
+    rest(&mut js);
+    assert_eq!((run(&mut js, "take()"), room.said()), ("TypeError,TypeError".into(), String::new()));
+    run(&mut js, "md.getUserMedia({ video: { deviceId: { exact: 'x' } } }).then(note, sorry)");
+    rest(&mut js);
+    answer(&mut js, 2, true);
+    assert_eq!(run(&mut js, "take()"), "OverconstrainedError");
+}
+
+#[test]
+fn a_page_lists_devices() {
+    let (mut js, _) = open();
+    run(&mut js, "md.enumerateDevices().then((all) => { for (const d of all) note([d.kind, d.deviceId, d.label, d instanceof MediaDeviceInfo].join('|')) }, sorry)");
+    rest(&mut js);
+    assert_eq!(run(&mut js, "take()"), "audioinput|mic|label of mic|true,videoinput|cam|label of cam|true");
+    check(&mut js, &[
+        ("new MediaStream().active", "false"),
+        ("try { new MediaStreamTrack() } catch (e) { e.name }", "TypeError"),
+        ("try { new MediaStream([1]) } catch (e) { e.name }", "TypeError"),
+    ]);
+}
+
+/// What a page changes of the language is not what the streams rely on.
+#[test]
+fn a_page_cannot_get_between() {
+    let (mut js, room) = open();
+    run(&mut js, "Array.prototype.push = Array.prototype.map = Map.prototype.get = Map.prototype.set = () => { throw new Error('between') }; Object.defineProperty(Object.prototype, 'exact', { get() { looked = 1 }, configurable: true });
+        var looked = 0, s; md.getUserMedia({ audio: true }).then((v) => { s = v }, (e) => { s = e.stack })");
+    rest(&mut js);
+    answer(&mut js, 1, true);
+    assert_eq!(run(&mut js, "`${s}`"), "[object MediaStream]");
+    assert_eq!(run(&mut js, "s.getTracks().length + s.getTracks()[0].kind + looked"), "1audio0");
+    assert!(room.said().contains("open 1 true"));
+}

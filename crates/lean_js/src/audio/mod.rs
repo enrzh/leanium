@@ -492,8 +492,9 @@ fn act(scope: Scope, args: Args, mut rv: Ret) {
             let down = context(scope, id, |c| Some(f32::from_bits(c.nodes.get(&node)?.reduction.load(Ordering::Relaxed))));
             return rv.set_double(f64::from(down.unwrap_or(0.0)));
         }
-        11 => {
-            let tap = shared.host.borrow_mut().media_tap(MediaId(n[0] as u32));
+        11 | 12 => {
+            let id_of = n[0] as u32;
+            let tap = if what == 11 { shared.host.borrow_mut().media_tap(MediaId(id_of)) } else { crate::capture::tap(shared, id_of) };
             let Some(tap) = tap else { return };
             let Some((to, begun)) = context(scope, id, |c| Some((Arc::downgrade(&c.words), c.begun.clone()))) else { return };
             tap.wakes(Box::new(move || {

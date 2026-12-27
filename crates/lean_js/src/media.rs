@@ -111,6 +111,9 @@ pub struct MediaRequest {
     /// Nothing is loaded: script feeds it through a `MediaSource`, see
     /// [`JsHost::media_source`](crate::JsHost::media_source).
     pub feeds: bool,
+    /// Nothing is loaded either: it plays the tracks that
+    /// [`TrackHost::play`](crate::TrackHost::play) names.
+    pub live: bool,
 }
 
 /// How a `SourceBuffer` takes what is appended.
@@ -345,6 +348,8 @@ pub(crate) struct Players {
     pub audio: Option<Box<crate::audio::Audio>>,
     /// With the first `RTCPeerConnection` that does something.
     pub calls: Option<Box<crate::calls::Calls>>,
+    /// With the first look at the devices.
+    pub tracks: Option<Box<crate::capture::Tracks>>,
 }
 
 /// Ends all. The host is told, as it lives on when a document is replaced.
@@ -693,7 +698,7 @@ fn open(scope: Scope, args: Args, mut rv: Ret) {
                 maker: BlobMaker::Document,
             })
         }
-        Err(_) if args.get(6).is_true() => None,
+        Err(_) if args.get(6).is_true() || args.get(7).is_true() => None,
         Err(_) => blob_of(scope, &url),
     };
     let feeds = args.get(6).is_true();
@@ -723,6 +728,7 @@ fn open(scope: Scope, args: Args, mut rv: Ret) {
         cross_origin: cross_origin.map(str::to_owned),
         preload,
         feeds,
+        live: args.get(7).is_true(),
     };
     if shared.host.borrow_mut().media_open(&state.view(), request) {
         let element = v8::Weak::new(scope, element);
