@@ -50,6 +50,7 @@ pub mod aac;
 mod access;
 mod alone;
 pub mod audio;
+pub mod capture;
 mod cipher;
 mod coding;
 mod crash;
