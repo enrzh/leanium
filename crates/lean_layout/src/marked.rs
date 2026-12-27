@@ -1,7 +1,7 @@
 //! Parts of the text that script has marked, painted as `::highlight()` says. They may lie over
 //! each other, and what is selected lies over all of them.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use lean_dom::{Document, NodeId};
@@ -120,6 +120,7 @@ impl LayoutResult {
                 room = left;
                 of.entry(n.index() as u32).or_default().extend(&open);
                 if let Some(over) = ends.get(&n) {
+                    let over: HashSet<&u32> = over.iter().collect();
                     open.retain(|i| !over.contains(i));
                 }
             }
