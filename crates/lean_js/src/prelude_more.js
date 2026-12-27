@@ -880,13 +880,17 @@
 
   // ----- crypto.subtle -----
 
-  // Digests, HMAC, AES-GCM and the check of ECDSA signatures. Everything is
+  // Digests, HMAC, AES, PBKDF2, HKDF and the check of ECDSA signatures. Everything is
   // computed at once; the promises are for the look of it.
   const makeCrypto = () => {
     const lent = native.part(3);
     const HASHES = ['SHA-1', 'SHA-256', 'SHA-384', 'SHA-512'];
     const CURVES = ['P-256', 'P-384'];
-    const USAGES = { HMAC: ['sign', 'verify'], 'AES-GCM': ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'], ECDSA: ['verify'] };
+    const USAGES = { HMAC: ['sign', 'verify'], 'AES-GCM': ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'],
+      'AES-CBC': ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'], 'AES-CTR': ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'],
+      PBKDF2: ['deriveBits', 'deriveKey'], HKDF: ['deriveBits', 'deriveKey'], ECDSA: ['verify'] };
+    const CIPHERS = ['AES-GCM', 'AES-CBC', 'AES-CTR'];
+    const SECRETS = ['PBKDF2', 'HKDF'];
     // What comes before the point in a SubjectPublicKeyInfo, by curve.
     const SPKI = ['3059301306072a8648ce3d020106082a8648ce3d030107034200', '3076301006072a8648ce3d020106052b81040022036200'];
     const fail = (name, message) => { throw new DOMException(message, name); };
@@ -954,6 +958,10 @@
     };
     const makeSecret = (name, algorithm, bytes, extractable, usages) => {
       if (usages.length === 0) fail('SyntaxError', 'the key has no usages');
+      if (SECRETS.includes(name)) {
+        if (extractable) fail('SyntaxError', 'what keys are made of is not extractable');
+        return new CryptoKey(only, 'secret', false, { name }, usages, bytes);
+      }
       const length = bytes.length * 8;
       if (name === 'HMAC') {
         if (length === 0) fail('DataError', 'the key is empty');
@@ -971,6 +979,45 @@
       const more = algorithm.additionalData === undefined ? new Uint8Array() : input(algorithm.additionalData);
       const bytes = keyFor(key, 'AES-GCM', encrypt ? 'encrypt' : 'decrypt');
       return (lent.aesGcm(encrypt, bytes, iv, input(data), more) ?? fail('OperationError', 'the message is not authentic')).buffer;
+    };
+
+    const cipher = (encrypt, algorithm, key, data) => {
+      const name = nameOf(CIPHERS, algorithm, 'algorithm');
+      if (name === 'AES-GCM') return gcm(encrypt, algorithm, key, data);
+      const start = input(name === 'AES-CBC' ? algorithm.iv : algorithm.counter);
+      const count = name === 'AES-CBC' ? 0 : Number(algorithm.length);
+      if (start.length !== 16 || (name === 'AES-CTR' && !(Number.isInteger(count) && count > 0 && count <= 128))) {
+        fail('OperationError', 'the vector or the counter does not fit');
+      }
+      const bytes = keyFor(key, name, encrypt ? 'encrypt' : 'decrypt');
+      return (lent.aes(encrypt, bytes, start, count, input(data)) ?? fail('OperationError', 'the message does not fit')).buffer;
+    };
+    // PBKDF2 (RFC 8018) and HKDF (RFC 5869).
+    const derive = (algorithm, key, usage, bits) => {
+      const name = nameOf(SECRETS, algorithm, 'algorithm');
+      const secret = keyFor(key, name, usage);
+      const hash = hashOf(algorithm.hash);
+      const salt = input(algorithm.salt);
+      if (!Number.isInteger(bits / 8) || bits < 0 || bits > 1 << 20) fail('OperationError', 'the length does not fit');
+      const size = bits / 8;
+      if (name === 'PBKDF2') {
+        const rounds = Number(algorithm.iterations);
+        if (!Number.isInteger(rounds) || rounds < 1 || rounds > 0xffffffff) fail('OperationError', 'the number of iterations does not fit');
+        return lent.pbkdf2(hash, secret, salt, rounds, size) ?? fail('OperationError', 'there are too many iterations');
+      }
+      const info = input(algorithm.info);
+      const step = [20, 32, 48, 64][hash];
+      if (size > 255 * step) fail('OperationError', 'the length does not fit');
+      const drawn = lent.hmac(hash, salt.length ? salt : new Uint8Array(step), secret);
+      const all = [];
+      let last = new Uint8Array();
+      for (let i = 1; (i - 1) * step < size; i++) all[i - 1] = last = lent.hmac(hash, drawn, joinBytes([last, info, Uint8Array.of(i)]));
+      return joinBytes(all).slice(0, size);
+    };
+    const lengthOf = (name, algorithm) => {
+      const bits = Number(algorithm.length ?? (name === 'HMAC' ? [512, 512, 1024, 1024][hashOf(algorithm.hash)] : 0));
+      if (!Number.isInteger(bits / 8) || bits <= 0 || bits > 65536) fail('OperationError', 'a key cannot have this length');
+      return bits;
     };
 
     class SubtleCrypto {
@@ -1017,7 +1064,7 @@
           return { kty: 'EC', crv: namedCurve, x: toBase64Url(bytes.subarray(1, middle)), y: toBase64Url(bytes.subarray(middle)), ...common };
         }
         if (format === 'jwk') {
-          return { kty: 'oct', k: toBase64Url(bytes), alg: name === 'HMAC' ? `HS${hash.name.slice(4)}` : `A${length}GCM`, ...common };
+          return { kty: 'oct', k: toBase64Url(bytes), alg: name === 'HMAC' ? `HS${hash.name.slice(4)}` : `A${length}${name.slice(4)}`, ...common };
         }
         if (format === 'spki' && name === 'ECDSA') {
           const head = SPKI[CURVES.indexOf(namedCurve)].match(/../g);
@@ -1026,11 +1073,19 @@
         return fail('NotSupportedError', `the format '${format}' is not supported`);
       }
       async generateKey(algorithm, extractable, usages) {
-        const name = nameOf(['HMAC', 'AES-GCM'], algorithm, 'algorithm');
+        const name = nameOf(['HMAC', ...each(CIPHERS)], algorithm, 'algorithm');
         const all = usagesOf(name, usages);
-        const bits = algorithm.length ?? (name === 'HMAC' ? [512, 512, 1024, 1024][hashOf(algorithm.hash)] : 0);
-        if (!Number.isInteger(bits / 8) || bits <= 0 || bits > 65536) fail('OperationError', 'a key cannot have this length');
-        return makeSecret(name, algorithm, rare(8).random(bits / 8), extractable, all);
+        return makeSecret(name, algorithm, rare(8).random(lengthOf(name, algorithm) / 8), extractable, all);
+      }
+      async deriveBits(algorithm, key, length = null) {
+        if (length === null) fail('OperationError', 'the length is missing');
+        return derive(algorithm, key, 'deriveBits', Number(length)).buffer;
+      }
+      async deriveKey(algorithm, key, wanted, extractable, usages) {
+        const name = nameOf(['HMAC', ...each(CIPHERS), ...each(SECRETS)], wanted, 'algorithm');
+        const all = usagesOf(name, usages);
+        const bits = SECRETS.includes(name) ? 256 : lengthOf(name, wanted);
+        return makeSecret(name, wanted, derive(algorithm, key, 'deriveKey', bits), extractable, all);
       }
       async sign(algorithm, key, data) {
         nameOf(['HMAC'], algorithm, 'algorithm');
@@ -1051,16 +1106,14 @@
         return different === 0;
       }
       async encrypt(algorithm, key, data) {
-        nameOf(['AES-GCM'], algorithm, 'algorithm');
-        return gcm(true, algorithm, key, data);
+        return cipher(true, algorithm, key, data);
       }
       async decrypt(algorithm, key, data) {
-        nameOf(['AES-GCM'], algorithm, 'algorithm');
-        return gcm(false, algorithm, key, data);
+        return cipher(false, algorithm, key, data);
       }
     }
     const missing = (name) => ({ async [name]() { fail('NotSupportedError', `${name}() is not supported`); } });
-    for (const name of each(['deriveBits', 'deriveKey', 'wrapKey', 'unwrapKey'])) define(SubtleCrypto.prototype, missing(name));
+    for (const name of each(['wrapKey', 'unwrapKey'])) define(SubtleCrypto.prototype, missing(name));
     tag(SubtleCrypto);
     return { CryptoKey, SubtleCrypto, subtle: new SubtleCrypto(only) };
   };

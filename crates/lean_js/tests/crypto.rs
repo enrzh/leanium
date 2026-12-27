@@ -42,6 +42,23 @@ fn known_answers() {
           const c = await S.encrypt(p, k, un('d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39'));
           return [hex(c), hex(await S.decrypt(p, k, c)).slice(0, 8)]",
          "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e0915bc94fbc3221a5db94fae95ae7121a47,d9313225"),
+        // NIST SP 800-38A, F.2.1 and F.5.1
+        ("const k = await S.importKey('raw', un('2b7e151628aed2a6abf7158809cf4f3c'), 'AES-CBC', true, ['encrypt', 'decrypt']); const p = { name: 'AES-CBC', iv: un('000102030405060708090a0b0c0d0e0f') };
+          const c = await S.encrypt(p, k, un('6bc1bee22e409f96e93d7e117393172a')); const bad = new Uint8Array(c.slice(0)); bad[15] ^= 1;
+          return [hex(c).slice(0, 32), c.byteLength, hex(await S.decrypt(p, k, c)), await S.decrypt(p, k, bad).catch((e) => e.name), await S.decrypt(p, k, c.slice(1)).catch((e) => e.name), (await S.exportKey('jwk', k)).alg]",
+         "7649abac8119b246cee98e9b12e9197d,32,6bc1bee22e409f96e93d7e117393172a,OperationError,OperationError,A128CBC"),
+        ("const k = await S.importKey('raw', un('2b7e151628aed2a6abf7158809cf4f3c'), 'AES-CTR', false, ['encrypt', 'decrypt']); const p = { name: 'AES-CTR', length: 64, counter: un('f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff') };
+          const c = await S.encrypt(p, k, un('6bc1bee22e409f96e93d7e117393172aae2d8a57')); return [hex(c), hex(await S.decrypt(p, k, c)), await S.encrypt({ ...p, length: 1 }, k, new Uint8Array(33)).catch((e) => e.name)]",
+         "874d6191b620e3261bef6864990db6ce9806f66b,6bc1bee22e409f96e93d7e117393172aae2d8a57,OperationError"),
+        // RFC 6070 and the same with SHA-256
+        ("const k = await S.importKey('raw', text('password'), 'PBKDF2', false, ['deriveBits', 'deriveKey']); const d = (hash, iterations, bits) => S.deriveBits({ name: 'PBKDF2', hash, salt: text('salt'), iterations }, k, bits);
+          const key = await S.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt: text('salt'), iterations: 1 }, k, { name: 'AES-GCM', length: 256 }, true, ['encrypt']);
+          return [hex(await d('SHA-1', 2, 160)), hex(await d('SHA-256', 1, 256)), hex(await S.exportKey('raw', key)).slice(0, 8), await d('SHA-1', 0, 160).catch((e) => e.name), await d('SHA-1', 4e9, 160).catch((e) => e.name)]",
+         "ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957,120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b,120fb6cf,OperationError,OperationError"),
+        // RFC 5869, case 1
+        ("const k = await S.importKey('raw', un('0b'.repeat(22)), 'HKDF', false, ['deriveBits']);
+          return hex(await S.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: un('000102030405060708090a0b0c'), info: un('f0f1f2f3f4f5f6f7f8f9') }, k, 336))",
+         "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"),
         // RFC 6979, P-256 with SHA-256
         ("const k = await S.importKey('raw', un('0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299'), { name: 'ECDSA', namedCurve: 'P-256' }, true, ['verify']);
           const sig = un('efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8');
