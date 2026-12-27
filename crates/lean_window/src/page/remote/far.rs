@@ -298,6 +298,8 @@ struct Frame {
     pressed: Option<Instant>,
     /// When the user has last pressed or typed something in the document that is there.
     touched: Option<Instant>,
+    /// It has had letters with others, who may count on what its script knows.
+    wrote: bool,
     /// The secondary button has gone down in it, and it has not said what is there.
     menu: Option<Instant>,
     hover: Option<Update>,
@@ -638,6 +640,7 @@ impl Far {
             copies: false,
             pressed: None,
             touched: None,
+            wrote: false,
             menu: None,
             hover: None,
         };
@@ -789,7 +792,7 @@ impl Far {
         self.close(number);
         if let Some(frame) = self.frames.get_mut(&number) {
             frame.rest();
-            (frame.open, frame.site) = (false, None);
+            (frame.open, frame.site, frame.wrote) = (false, None, false);
             (frame.landed, frame.carried, frame.picture, frame.coming) = (None, None, None, None);
             frame.stream = None;
             self.changed.insert(number);

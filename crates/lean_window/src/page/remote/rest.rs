@@ -109,6 +109,10 @@ impl Remote<'_> {
             Reply::Frozen(frozen) => {
                 // A page that is seen does not stop, whatever its process says.
                 if !self.rest.visible {
+                    if frozen {
+                        self.far.in_view = false;
+                        self.far.rest();
+                    }
                     post.send(PageEvent::Frozen(frozen));
                 }
             }

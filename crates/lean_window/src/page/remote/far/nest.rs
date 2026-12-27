@@ -410,6 +410,13 @@ impl Far {
         let origin = by.map_or_else(|| "null".into(), |by| by.origin());
         let letter = Letter { from: writer, origin, ..letter };
         let any = letter.target == "*";
+        let is_for = |f: &Frame| f.me == Some(letter.to) || f.inner.iter().any(|n| n.id == letter.to);
+        let to = self.frames.iter().find(|(_, f)| is_for(f)).map(|(n, _)| *n);
+        for number in from.into_iter().chain(to) {
+            if let Some(frame) = self.frames.get_mut(&number) {
+                frame.wrote = true;
+            }
+        }
         if let Some(to) = self.frames.values().find(|f| f.me == Some(letter.to)) {
             // An origin like no other is "" here, and nobody can name it.
             if any || (!to.origin.is_empty() && letter.target == to.origin) {

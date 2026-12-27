@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use lean_window::input::{parse_key, Key, Mods};
 use lean_window::ui::HEIGHT;
-use lean_window::{Browser, Chooser, Options};
+use lean_window::{Browser, Chooser, Options, TabState};
 
 const SIZE: (u32, u32) = (600, 400);
 
@@ -1296,6 +1296,37 @@ fn tabs_in_the_background_do_not_hold_all_processes() {
     // Nobody has used any of these frames, but all of them are answers to forms.
     t.b.open_tab(&format!("{at}one"), false, Instant::now());
     t.colored((250, 150), 0xff_0000);
+}
+
+const RESTS: Pages = &[
+    ("/", "", "<title>-</title><body style='margin:0'><iframe src='FAR/red' width=300 height=200></iframe>
+        <script>onmessage = () => document.title = 'heard'</script><iframe src='THIRD/writes' width=300 height=50></iframe>
+        <script>const f = document.createElement('iframe'); f.width = f.height = 0; f.src = `http://hidden.localhost:${location.port}/red`; document.body.append(f)</script>"),
+    ("/red", "", "<body style='background:#f00'>"),
+    ("/writes", "", "<script>parent.postMessage(1, '*')</script>"),
+    ("/other", "", "<title>other</title>"),
+];
+
+/// Those that have written to somebody or cannot be seen stay, as they may be needed.
+#[test]
+fn a_tab_that_has_stopped_ends_the_processes_of_its_frames() {
+    let mut t = Bench::open(RESTS);
+    t.titled("heard");
+    t.colored((250, 150), 0xff_0000);
+    let at = t.eval("location.href");
+    t.b.open_tab(&format!("{at}other"), false, Instant::now());
+    t.titled("other");
+    // Two pages and three frames.
+    t.until("all processes", |_| processes() == 5);
+    t.steps();
+    assert_eq!(processes(), 5);
+    t.b.retire(TabState::Frozen);
+    t.until("one has ended", |_| processes() == 4);
+    t.steps();
+    assert_eq!(processes(), 4);
+    t.b.select_tab(0, Instant::now());
+    t.colored((250, 150), 0xff_0000);
+    assert_eq!(processes(), 5);
 }
 
 const NEEDED: Pages = &[
