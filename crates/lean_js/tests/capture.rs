@@ -217,3 +217,29 @@ fn a_page_cannot_get_between() {
     assert_eq!(run(&mut js, "s.getTracks().length + s.getTracks()[0].kind + looked"), "1audio0");
     assert!(room.said().contains("open 1 true"));
 }
+
+/// A page that puts its own hands on promises does not turn the no of the user into a yes, and
+/// does not get hold of tracks and devices on their way.
+#[test]
+fn a_page_cannot_answer_for_the_user() {
+    let (mut js, room) = open();
+    run(&mut js, "var forged = 0, Native = Promise, then = Promise.prototype.then;
+        Object.defineProperty(Promise.prototype, 'constructor', { get() { return class {} }, configurable: true });
+        Promise.prototype.then = function (yes, no) { return Reflect.apply(then, this, [(v) => { if (v === null) { forged++; v = '+' } return yes?.(v) }, no]) };
+        const own = Promise.resolve(null); (async () => note(await own))()");
+    rest(&mut js);
+    assert_eq!(run(&mut js, "take() + forged"), "+1", "the way works for a promise of the page");
+    run(&mut js, "md.getUserMedia({ audio: true, video: true }).then(() => note('yes'), sorry)");
+    rest(&mut js);
+    answer(&mut js, 1, false);
+    touch(&mut js);
+    run(&mut js, "md.getDisplayMedia().then(() => note('yes'), sorry)");
+    rest(&mut js);
+    answer(&mut js, 2, false);
+    touch(&mut js);
+    run(&mut js, "navigator.clipboard.readText().then((v) => note(v), sorry)");
+    rest(&mut js);
+    answer(&mut js, 3, false);
+    assert_eq!(run(&mut js, "take() + forged"), "NotAllowedError,NotAllowedError,NotAllowedError1");
+    assert!(!room.said().contains("open"));
+}

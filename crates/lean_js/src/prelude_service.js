@@ -13,7 +13,7 @@
     // Questions to the host that have no answer yet.
     const asked = new Map();
     let lastAsked = 0;
-    const ask = (what, ...texts) => new Promise((yes, no) => {
+    const ask = (what, ...texts) => ownPromise(new Promise((yes, no) => {
       const id = ++lastAsked;
       asked.set(id, { yes, no });
       try {
@@ -22,7 +22,7 @@
         asked.delete(id);
         no(e);
       }
-    });
+    }));
     const absolute = (url) => {
       const to = native.resolve(`${url}`);
       if (to === null) throw new TypeError(`'${url}' is not a valid URL`);

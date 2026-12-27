@@ -136,7 +136,7 @@ impl Live {
         }
     }
 
-    fn has(self, kind: Kind) -> bool {
+    pub fn has(self, kind: Kind) -> bool {
         match kind {
             Kind::Camera => self.camera,
             Kind::Microphone => self.microphone,

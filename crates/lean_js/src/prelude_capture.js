@@ -98,8 +98,8 @@
         ? { echoCancellation: clean, noiseSuppression: clean, autoGainControl: clean, sampleRate: 48000, sampleSize: 16, channelCount: 1, latency: 0.01 }
         : screen ? { width: 0, height: 0, frameRate: rate, aspectRatio: 1, displaySurface: 'monitor', logicalSurface: true, cursor: 'always' }
           : { width, height, frameRate: rate, aspectRatio: width / height };
-      live.set(id, { id, name: newId(), sound, label: '', settings, wish, state: 'live', enabled: true, muted: false, hint: '', object: null, resolve, reject });
-      return promise;
+      live.set(id, { __proto__: null, id, name: newId(), sound, label: '', settings, wish, state: 'live', enabled: true, muted: false, hint: '', object: null, resolve, reject });
+      return ownPromise(promise);
     };
 
     // ----- tracks -----
@@ -289,7 +289,7 @@
       isStream: (object) => streams.has(object),
       nameOf: (object) => streams.get(object)?.name,
       make: (id, sound, label) => made({
-        id, name: newId(), sound, label, settings: {}, wish: create(null), state: 'live', enabled: true, muted: false, hint: '', object: null,
+        __proto__: null, id, name: newId(), sound, label, settings: {}, wish: create(null), state: 'live', enabled: true, muted: false, hint: '', object: null,
       }),
       stream(name, list) {
         const stream = new MediaStream();
@@ -366,7 +366,7 @@
         const number = lent.trackDevices();
         if (number === 0) return [];
         asked.set(number, resolve);
-        const all = await promise;
+        const all = await ownPromise(promise);
         const list = [];
         for (let i = 0; i + 3 < all.length; i += 4) {
           const info = new InputDeviceInfo(only);

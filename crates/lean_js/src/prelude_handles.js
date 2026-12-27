@@ -58,8 +58,9 @@
       const { 0: name, 1: why = 'the browser cannot do this' } = parted(rest, ':');
       throw new DOMException(why, name);
     };
-    const ask = async (text, bytes = undefined) => {
-      while (busy >= MOST) await new Promise((go) => { listPush(waiting, go); });
+    const ask = (text, bytes = undefined) => ownPromise(askNow(text, bytes));
+    const askNow = async (text, bytes) => {
+      while (busy >= MOST) await ownPromise(new Promise((go) => { listPush(waiting, go); }));
       busy++;
       try {
         return heard(await permissions().ask(8, text, bytes));
@@ -77,7 +78,8 @@
       return handle;
     };
     // What a number is to be had for: one from a database has none before it is used.
-    const idOf = async (handle) => {
+    const idOf = (handle) => ownPromise(idNow(handle));
+    const idNow = async (handle) => {
       const its = factsOf(handle);
       if (its.id === '') {
         const line = await ask(`take\n${its.token}`);

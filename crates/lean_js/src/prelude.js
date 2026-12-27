@@ -245,6 +245,9 @@
     // Without a constructor it is that of V8.
     return isPlain ? run() : withConstructor(promise, undefined, run);
   };
+  // For a promise that no page gets: so `await` does not ask the page what to do with it, which
+  // could put in an answer of its own.
+  const ownPromise = (promise) => defineProperty(promise, 'constructor', { __proto__: null, value: NativePromise, configurable: true });
   const { resolve: promiseResolve, reject: promiseReject } = NativePromise;
   const Promise = function (run) { return new NativePromise(run); };
   defineProperty(Promise, 'prototype', { __proto__: null, value: NativePromise.prototype });

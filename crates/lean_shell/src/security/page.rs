@@ -203,6 +203,15 @@ impl PageSecurity {
         self.capture
     }
 
+    /// What the document may turn on at all, once the user has said yes: nothing in a frame, for
+    /// which nobody asks the user.
+    pub(crate) fn devices(&self) -> lean_sys::capture::Live {
+        match self.framing {
+            Some(_) => lean_sys::capture::Live::default(),
+            None => lean_sys::capture::Live { microphone: self.capture.0, camera: self.capture.1, screen: self.shares },
+        }
+    }
+
     /// Whether they let it see what the user chooses of the screen.
     pub(super) fn allows_sharing(&self) -> bool {
         self.shares

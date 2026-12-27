@@ -489,13 +489,13 @@
       notifications: () => said ?? ['denied', 'default', 'granted'][rare(8).permission(0)] ?? 'denied',
       learn(answer) { if (answer === 'granted' || answer === 'denied') said = answer; },
       // By the numbers in events.rs. The answer is `null` if it is refused.
-      ask: (what, ...more) => new Promise((resolve) => {
+      ask: (what, ...more) => ownPromise(new Promise((resolve) => {
         const id = ++last;
         waiting.set(id, resolve);
         if (rare(8).permission(what, id, ...each(more))) return;
         waiting.delete(id);
         resolve(null);
-      }),
+      })),
       // The same for what lasts: its number, or 0. It is `over` when the answer comes.
       hold(what, over, node) {
         const id = ++last;

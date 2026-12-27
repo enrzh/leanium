@@ -299,6 +299,8 @@ pub(crate) struct Tracks {
     players: Mutex<BTreeMap<u32, Arc<Live>>>,
     job: OnceLock<u64>,
     origin: OnceLock<String>,
+    /// What the document may use of that at all.
+    limit: OnceLock<capture::Live>,
     /// In the process of a page: where they are at the browser.
     pub far: OnceLock<Option<Arc<Studio>>>,
 }
@@ -376,9 +378,12 @@ fn spawn(work: impl FnOnce() + Send + 'static) -> bool {
 }
 
 impl Tracks {
-    /// Of a document of this origin, on the thread of its page.
-    pub fn settle(&self, origin: &str) {
-        self.settle_for(origin, lean_sys::current_job());
+    /// Of a document of this origin, on the thread of its page. The user has said yes to the
+    /// page of the tab, and only as far as its headers go: a frame has the same job, but whoever
+    /// is in it was not asked about.
+    pub fn settle(&self, origin: &str, limit: capture::Live) {
+        let _ = self.limit.set(limit);
+        self.settle_for(origin, if limit.any() { lean_sys::current_job() } else { 0 });
     }
 
     /// The same, with what the job may use; 0 may use nothing.
@@ -389,7 +394,17 @@ impl Tracks {
 
     /// What the user has allowed the page of these.
     pub fn allowed(&self) -> capture::Live {
-        capture::allowed(self.job.get().copied().unwrap_or(0))
+        let all = capture::allowed(self.job.get().copied().unwrap_or(0));
+        let limit = self.limit.get().copied().unwrap_or(capture::Live { camera: true, microphone: true, screen: true });
+        capture::Live { camera: all.camera && limit.camera, microphone: all.microphone && limit.microphone, screen: all.screen && limit.screen }
+    }
+
+    /// Whether a document may turn such a device on. [`capture::open`] asks only what the job may,
+    /// which is that of all documents of the tab.
+    fn may_open(&self, kind: Kind) -> bool {
+        // The screen is allowed for one time, which `capture` counts.
+        let limit = self.limit.get().is_none_or(|l| l.has(kind));
+        limit && self.job.get().is_some_and(|job| *job != 0) && (kind == Kind::Screen || self.allowed().has(kind))
     }
 
     /// How many there are.
@@ -476,14 +491,18 @@ impl TrackHost for Tracks {
         let track = Track::new(wish.sound, shape, ear);
         lock(&self.all).insert(id, track.clone());
         let origin = self.origin();
+        let kind = if wish.screen { Kind::Screen } else if wish.sound { Kind::Microphone } else { Kind::Camera };
+        let may = self.may_open(kind);
         let started = spawn(move || {
+            if !may {
+                return fail(&track, "NotAllowedError");
+            }
             if wish.screen {
                 // A name of its own, as the user chooses each time.
                 let device = capture::Device { kind: Kind::Screen, id: format!("screen {}", track.number), label: "Screen".into() };
                 let own = Wish { kind: Kind::Screen, device: Some(device.id.clone()), size, clean: false };
                 return begin(&track, own, known(&origin, &device));
             }
-            let kind = if wish.sound { Kind::Microphone } else { Kind::Camera };
             let of_kind: Vec<capture::Device> = capture::devices().into_iter().filter(|d| d.kind == kind).collect();
             let chosen = of_kind.iter().find(|d| !wish.device.is_empty() && disguised(&origin, &d.id) == wish.device);
             if chosen.is_none() && wish.is_exact {
@@ -654,13 +673,43 @@ mod tests {
         assert_eq!(disguised("https://a.test", "x").len(), 64);
     }
 
+    const ALL: capture::Live = capture::Live { camera: true, microphone: true, screen: true };
+
+    /// A frame has the job of its tab. What the user has allowed the page there is not for it, nor is
+    /// more for a page than its headers let it have.
+    #[test]
+    fn a_yes_is_for_the_page_of_the_tab_alone() {
+        const JOB: u64 = 0xfeed_2002;
+        capture::make_up();
+        let _job = lean_sys::Job::begin(JOB);
+        capture::allow(JOB, ALL);
+        for (limit, sound, camera) in [(capture::Live::default(), false, false), (capture::Live { microphone: true, ..Default::default() }, true, false), (ALL, true, true)] {
+            let tracks = Tracks::default();
+            tracks.settle("https://a.test", limit);
+            let (tell, told) = channel();
+            tracks.devices(Box::new(move |all| drop(tell.send(all))));
+            let all = told.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(all.iter().all(|d| d.label.is_empty() != if d.sound { sound } else { camera }), "{limit:?} {all:?}");
+            for (is_sound, screen, may) in [(true, false, sound), (false, false, camera), (false, true, limit.screen)] {
+                let (tell, told) = channel();
+                let tell = Mutex::new(tell);
+                let wish = TrackWish { sound: is_sound, screen, device: String::new(), is_exact: false, shape: (160, 120, 0.0), clean: true };
+                assert!(tracks.open(1, wish, Box::new(move |n| drop(lock(&tell).send(n)))));
+                let first = told.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_eq!(first == TrackNews::Failed("NotAllowedError"), !may, "{limit:?} {is_sound} {screen} {first:?}");
+                tracks.stop(1);
+            }
+        }
+        capture::end(JOB);
+    }
+
     #[test]
     fn a_page_gets_devices_only_after_the_yes() {
         const JOB: u64 = 0xfeed_2001;
         capture::make_up();
         let _job = lean_sys::Job::begin(JOB);
         let tracks = Tracks::default();
-        tracks.settle("https://a.test");
+        tracks.settle("https://a.test", ALL);
         let list = || {
             let (tell, told) = channel();
             tracks.devices(Box::new(move |all| drop(tell.send(all))));

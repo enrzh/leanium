@@ -1496,7 +1496,7 @@ impl JsHost for ShellHost {
         if crate::far::line().is_some() {
             return crate::far::studio::host(&services.tracks, &services.calls, &services.page.security).map(|host| host as Arc<dyn lean_js::TrackHost>);
         }
-        services.tracks.settle(&services.page.security.origin().to_string());
+        services.tracks.settle(&services.page.security.origin().to_string(), services.page.security.devices());
         Some(services.tracks.clone())
     }
 
@@ -1505,7 +1505,7 @@ impl JsHost for ShellHost {
         if crate::far::line().is_some() {
             return crate::far::studio::host(&services.tracks, &services.calls, &services.page.security).map(|host| host as Arc<dyn lean_js::CallHost>);
         }
-        services.tracks.settle(&services.page.security.origin().to_string());
+        services.tracks.settle(&services.page.security.origin().to_string(), services.page.security.devices());
         Some(Arc::new(crate::calls::Host { calls: services.calls.clone(), tracks: services.tracks.clone() }))
     }
 
