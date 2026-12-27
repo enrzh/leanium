@@ -11,7 +11,7 @@ use lean_sys::Sheet;
 
 use crate::office::{Office, LONGEST};
 use crate::own::Own;
-use crate::record::{asks, size_of};
+use crate::record::{asks, size_of, wants};
 use crate::{available, cost, far, CONTEXT_LOST, INVALID_VALUE, OUT_OF_MEMORY};
 
 /// What may be under way before this waits, see [`cost`].
@@ -168,10 +168,10 @@ impl Context {
             };
             Step { call: call as u16, numbers: numbers.to_vec(), extra }
         };
-        if asks(call) {
+        if asks(call, numbers) {
             self.flush();
             self.order(Order::Ask(step));
-            return self.answer(call, size);
+            return self.answer(call, wants(call, numbers, size).unwrap_or(0));
         }
         self.held += step.size();
         self.steps.push(step);

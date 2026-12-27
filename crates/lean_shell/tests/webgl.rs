@@ -32,11 +32,15 @@ fn serve(html: String) -> String {
 
 /// Runs a script with a context `g` of the canvas `c`, and helpers. Returns the text that it says, and the picture.
 fn shot(options: &str, script: &str) -> Option<(String, Pixmap)> {
+    shot_of("webgl", options, script)
+}
+
+fn shot_of(kind: &str, options: &str, script: &str) -> Option<(String, Pixmap)> {
     lean_shell::allow_webgl();
     let html = format!(
         "<!doctype html><style>body{{margin:0;background:#00f}}canvas{{display:block}}</style><canvas id=c width=40 height=40></canvas><p></p><script>
          const say = (...v) => {{ document.querySelector('p').textContent += v.join() + ';'; }};
-         const g = c.getContext('webgl', {options});
+         const g = c.getContext('{kind}', {options});
          const shader = (type, text) => {{ const s = g.createShader(type); g.shaderSource(s, text); g.compileShader(s); return s; }};
          const program = (v, f) => {{ const p = g.createProgram(); g.attachShader(p, shader(g.VERTEX_SHADER, v)); g.attachShader(p, shader(g.FRAGMENT_SHADER, f)); g.linkProgram(p);
            if (!g.getProgramParameter(p, g.LINK_STATUS)) say(g.getProgramInfoLog(p)); g.useProgram(p); return p; }};
@@ -114,9 +118,46 @@ fn textures_come_from_nothing_and_from_canvases() {
     assert_eq!(text, "true,0,0,0,0;10,20,30,255;0,0,0,0;10,20,30,255;0;");
 }
 
+/// What large libraries do for each picture: blocks, vertex arrays, instances, a picture with many samples that is brought together, and a
+/// pass over it.
+#[test]
+fn a_scene_of_the_newer_version() {
+    let script = "const H = '#version 300 es\\nprecision highp float; precision highp int;\\n';
+        const scene = program(H + `layout(std140) uniform Camera { mat4 view; vec4 tint; }; layout(location = 0) in vec2 at; layout(location = 1) in float move;
+            flat out int n; void main() { n = gl_InstanceID; gl_Position = view * vec4(at + vec2(move, 0.0), 0.0, 1.0); }`,
+          H + `layout(std140) uniform Camera { mat4 view; vec4 tint; }; flat in int n; layout(location = 0) out vec4 a; layout(location = 1) out vec4 b;
+            void main() { a = n == 0 ? tint : vec4(0.0, 0.0, 1.0, 1.0); b = vec4(1.0); }`);
+        const over = program(H + 'out vec2 uv; void main() { uv = vec2(gl_VertexID == 1 ? 2.0 : 0.0, gl_VertexID == 2 ? 2.0 : 0.0); gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0); }',
+          H + 'uniform highp sampler2DArray maps; in vec2 uv; out vec4 c; void main() { c = texture(maps, vec3(uv, 1.0)); }');
+        const block = g.createBuffer(); g.bindBufferBase(g.UNIFORM_BUFFER, 2, block);
+        g.bufferData(g.UNIFORM_BUFFER, new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 0.5, 0, 1]), g.DYNAMIC_DRAW);
+        g.uniformBlockBinding(scene, g.getUniformBlockIndex(scene, 'Camera'), 2);
+        const array = g.createVertexArray(); g.bindVertexArray(array);
+        points(-1, -1, 0, -1, -1, 1, 0, -1, -1, 1, 0, 1);
+        g.bindBuffer(g.ARRAY_BUFFER, g.createBuffer()); g.bufferData(g.ARRAY_BUFFER, new Uint8Array([0, 1]), g.STATIC_DRAW);
+        g.enableVertexAttribArray(1); g.vertexAttribPointer(1, 1, g.UNSIGNED_BYTE, false, 0, 0); g.vertexAttribDivisor(1, 1); g.bindVertexArray(null);
+        const maps = g.createTexture(); g.bindTexture(g.TEXTURE_2D_ARRAY, maps); g.texStorage3D(g.TEXTURE_2D_ARRAY, 1, g.RGBA8, 40, 40, 2);
+        g.texParameteri(g.TEXTURE_2D_ARRAY, g.TEXTURE_MIN_FILTER, g.LINEAR);
+        const many = g.createFramebuffer(), one = g.createFramebuffer(); g.bindFramebuffer(g.FRAMEBUFFER, many);
+        for (const i of [0, 1]) { g.bindRenderbuffer(g.RENDERBUFFER, g.createRenderbuffer()); g.renderbufferStorageMultisample(g.RENDERBUFFER, 4, g.RGBA8, 40, 40);
+          g.framebufferRenderbuffer(g.FRAMEBUFFER, g.COLOR_ATTACHMENT0 + i, g.RENDERBUFFER, g.getParameter(g.RENDERBUFFER_BINDING)); }
+        g.drawBuffers([g.COLOR_ATTACHMENT0, g.COLOR_ATTACHMENT1]); say(g.checkFramebufferStatus(g.FRAMEBUFFER) === g.FRAMEBUFFER_COMPLETE);
+        g.clearBufferfv(g.COLOR, 0, [0, 0, 0, 0]); g.useProgram(scene); g.bindVertexArray(array); g.drawArraysInstanced(g.TRIANGLES, 0, 6, 2); g.bindVertexArray(null);
+        g.bindFramebuffer(g.FRAMEBUFFER, one); g.framebufferTextureLayer(g.FRAMEBUFFER, g.COLOR_ATTACHMENT0, maps, 0, 1);
+        g.bindFramebuffer(g.READ_FRAMEBUFFER, many); g.blitFramebuffer(0, 0, 40, 40, 0, 0, 40, 40, g.COLOR_BUFFER_BIT, g.NEAREST);
+        g.bindFramebuffer(g.FRAMEBUFFER, null); g.useProgram(over); g.drawArrays(g.TRIANGLES, 0, 3); say(g.getError());
+        g.bindBuffer(g.PIXEL_PACK_BUFFER, g.createBuffer()); g.bufferData(g.PIXEL_PACK_BUFFER, 4, g.STREAM_READ);
+        g.readPixels(5, 5, 1, 1, g.RGBA, g.UNSIGNED_BYTE, 0); const got = new Uint8Array(6); g.getBufferSubData(g.PIXEL_PACK_BUFFER, 0, got, 1, 4); say(got);
+        g.bindBuffer(g.PIXEL_PACK_BUFFER, null); say(at(35, 35)); say(g.getError(), g.getParameter(g.MAX_SAMPLES), g.getContextAttributes().antialias);";
+    let Some((text, picture)) = shot_of("webgl2", "{}", script) else { return };
+    assert_eq!(text, "true;0;0,255,128,0,255,0;0,0,255,255;0,4,true;");
+    assert_eq!((color(&picture, 5, 5), color(&picture, 35, 35)), ((255, 128, 0), (0, 0, 255)));
+}
+
 /// The prelude and the engine count the calls in the same way.
 #[test]
 fn calls_have_the_same_numbers() {
     let text = include_str!("../../lean_js/src/prelude_webgl.js").replace("'\n      + '", "");
     assert!(text.contains(&format!("('{}').split(' ')", lean_paint::webgl::CALLS.join(" "))));
+    assert!(text.contains(&format!("('{}'", lean_paint::webgl::EXTENSIONS.join(" "))));
 }

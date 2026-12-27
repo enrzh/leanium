@@ -941,13 +941,13 @@
 
     const contextOf = (canvas, type, options, Context) => {
       type = `${type}`;
-      const wantsGL = drawsWebGL && Context === CanvasRenderingContext2D && (type === 'webgl' || type === 'experimental-webgl');
+      const wantsGL = drawsWebGL && Context === CanvasRenderingContext2D && (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl');
       if (type !== '2d' && !wantsGL) return null;
       const known = contexts.get(canvas);
       // `present` is there with WebGL. A canvas has one kind of context.
-      if (known !== undefined) return wantsGL === (known.present !== undefined) ? known.context : null;
+      if (known !== undefined) return wantsGL === (known.present !== undefined) && known.two === (wantsGL ? type === 'webgl2' : undefined) ? known.context : null;
       if (wantsGL) {
-        const made = webgl().open(canvas, options);
+        const made = webgl().open(canvas, options, type === 'webgl2');
         if (made === null) return null;
         contexts.set(canvas, made);
         return made.context;
@@ -1076,6 +1076,7 @@
     // Asks only whether there is a way: nothing is opened before the first context.
     drawsWebGL = native.drawsWebGL();
     if (!drawsWebGL) return;
-    lazy('WebGLRenderingContext WebGLObject WebGLBuffer WebGLTexture WebGLRenderbuffer WebGLFramebuffer WebGLShader WebGLProgram '
+    lazy('WebGLRenderingContext WebGL2RenderingContext WebGLVertexArrayObject WebGLSampler WebGLQuery WebGLSync WebGLTransformFeedback '
+      + 'WebGLObject WebGLBuffer WebGLTexture WebGLRenderbuffer WebGLFramebuffer WebGLShader WebGLProgram '
       + 'WebGLUniformLocation WebGLActiveInfo WebGLShaderPrecisionFormat WebGLContextEvent', (name) => webgl().interfaces[name]);
   };
