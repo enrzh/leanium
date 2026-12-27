@@ -21,7 +21,7 @@ use crate::matching::{Lists, Matcher, MIN_NODES, SAFE_HAS_DEPTH};
 use crate::properties::{ComputedStyle, PropertyId as P};
 use crate::rules::FastMap;
 use crate::scope::{Loose, Roots, Shadows, MAX_CONTEXTS, NO_SCOPE};
-use crate::selector::{for_each_below, Kids, Tree};
+use crate::selector::{for_each_below, parent_element, Kids, Tree};
 use crate::state::{moved, ElementState};
 use crate::values::*;
 use crate::vars::Differences;
@@ -167,7 +167,8 @@ pub struct RestyleResult {
     /// The elements whose style, or that of a pseudo-element, is different
     /// now, and those with another place in the top layer. New elements are [`Damage::Relayout`]; removed ones are
     /// not listed. With container queries, a few may be listed that are
-    /// as before.
+    /// as before. Elements for which only custom properties of the root or the
+    /// body are different, which they do not look at, may be left out.
     pub changed: Vec<(NodeId, Damage)>,
     /// How many elements were matched again.
     pub restyled: usize,
@@ -964,6 +965,8 @@ impl StyleMap {
 
         let mut open: Vec<Frame> = Vec::new();
         let mut cur = root;
+        // How often to try the short way for custom properties.
+        let mut tries = 3;
         loop {
             let (parent, was, why, around) = match open.last() {
                 Some(f) => (Some(f.style), f.was, f.why, f.hidden),
@@ -1055,6 +1058,35 @@ impl StyleMap {
                     let flips = hidden.0 != hidden.1 && styler.has_motion;
                     if flips && inner != Children::New {
                         inner = Children::Inherit;
+                    }
+                }
+                if inner == Children::Shift && old != NONE && open.len() < 3 && tries > 0 {
+                    tries -= 1;
+                    let set = |i: u32| {
+                        let s = styler.styles.get(i as usize);
+                        s.and_then(|s| s.custom.as_ref())
+                    };
+                    let names = differences.between(set(was.element), set(style));
+                    let change = (was.element, style);
+                    let found = self.shift_below(tree, styler, &mut marks, cur, change, &names);
+                    if let Some(users) = found {
+                        inner = Children::Marked;
+                        if users > 0 && !dense {
+                            marks.links.sort_unstable();
+                            // The links that are still to come have moved.
+                            let mut inner = cur;
+                            for f in open.iter_mut().rev() {
+                                let Some(p) = parent_element(doc, tree.flat, inner) else {
+                                    break;
+                                };
+                                if let Next::Links(start, end) = &mut f.kids {
+                                    let at = (p.index() as u32, inner.index() as u32);
+                                    *start = marks.links.partition_point(|l| *l <= at);
+                                    *end = marks.links.partition_point(|l| l.0 <= at.0);
+                                }
+                                inner = p;
+                            }
+                        }
                     }
                 }
                 if cx.skip_hidden {

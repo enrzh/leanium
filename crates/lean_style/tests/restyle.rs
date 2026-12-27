@@ -471,6 +471,17 @@ fn alike(a: Option<&Rc<ComputedStyle>>, b: Option<&Rc<ComputedStyle>>) -> bool {
     }
 }
 
+/// The same but for custom properties.
+fn shown_alike(a: Option<&Rc<ComputedStyle>>, b: Option<&Rc<ComputedStyle>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            a.text == b.text && a.layout == b.layout && a.visual == b.visual && a.rare == b.rare
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /// The lines of the debug output that differ.
 fn difference(a: Option<&Rc<ComputedStyle>>, b: Option<&Rc<ComputedStyle>>) -> String {
     let (a, b) = (format!("{a:#?}"), format!("{b:#?}"));
@@ -720,7 +731,11 @@ fn run(seed: u64, steps: usize, quirks: bool, skip_hidden: bool) -> (usize, usiz
                 let is = listed.contains_key(&n);
                 let asks = css.contains("cq") || css.contains("@container");
                 let raised = top_before.contains(&n) && map.top_layer().contains(&n);
-                assert!(differs == is || is && (asks || raised), "{n:?} {what}");
+                // Below the top of the page, custom properties that nothing
+                // looks at change without a word.
+                let silent = was.is_some_and(|w| (0..5).all(|i| shown_alike(w[i].as_ref(), now[i].as_ref())));
+                let fine = differs == is || is && (asks || raised) || silent && !is;
+                assert!(fine, "{n:?} {what}");
             }
             if let (Some(Some(a)), Some(b), Some(d)) = (was.map(|w| &w[0]), &now[0], listed.get(&n))
             {
@@ -1057,6 +1072,42 @@ fn variables_only_reach_those_that_use_them() {
     );
     // Those that declare it themselves.
     assert_eq!(p.set(html, "style", "--own: 5px").restyled, 302);
+}
+
+#[test]
+fn variables_at_the_top_change_styles_and_not_elements() {
+    let list = "<p class=plain><b style='--own: 1'></b><i></i></p>".repeat(300);
+    let css = "
+        .plain { color: red; transition: color 1s }
+        i::before { content: 'x'; color: var(--before) }
+        .late { width: var(--used); --made: calc(var(--used) * 2) }
+        .late b { height: var(--made) }";
+    let late = "<div class=late><p><b></b></p></div>";
+    let mut p = Counted::new(css, &format!("<div>{late}{list}{late}</div>"));
+    let html = p.doc.document_element().unwrap();
+    let body = p.doc.descendants(html).find(|n| p.doc.tag_name(*n) == Some("body")).unwrap();
+    for top in [html, body, html, body] {
+        for i in 0..3 {
+            let r = p.set(top, "style", &format!("--nobody: {i}px"));
+            assert!(r.restyled == 1 || i == 0 && r.restyled <= 5, "{}", r.restyled);
+            // Not even listed, but known to those who ask.
+            assert!(r.changed.len() <= 1 || i == 0, "{}", r.changed.len());
+            let b = p.map.get(p.doc.descendants(body).last().unwrap()).unwrap();
+            assert_eq!(b.custom_property("--nobody"), Some(&*format!("{i}px")));
+        }
+        for i in 1..4 {
+            // The top, the two that ask, and what asks for what they make.
+            let r = p.set(top, "style", &format!("--used: {i}px"));
+            assert!(r.restyled <= 5, "{}", r.restyled);
+            let r = p.set(top, "style", &format!("--used: {i}px; --more: 1"));
+            assert_eq!(r.restyled, 1);
+        }
+    }
+    // Many ask.
+    let r = p.set(html, "style", "--before: blue");
+    assert!(r.restyled >= 300);
+    p.set(html, "style", "");
+    p.set(body, "style", "");
 }
 
 #[test]

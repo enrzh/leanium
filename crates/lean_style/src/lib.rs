@@ -59,6 +59,7 @@ mod scoped;
 mod selector;
 mod serialize;
 mod short_text;
+mod shift;
 mod shorthands;
 mod slots;
 mod space;

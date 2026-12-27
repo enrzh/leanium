@@ -936,7 +936,7 @@ impl Pools {
 }
 
 /// The addresses of a style's groups.
-fn groups(s: &ComputedStyle) -> [usize; 5] {
+pub(crate) fn groups(s: &ComputedStyle) -> [usize; 5] {
     [
         Rc::as_ptr(&s.text) as usize,
         Rc::as_ptr(&s.layout) as usize,
@@ -1868,7 +1868,7 @@ impl Styler {
         Some(Styled { element, pseudo })
     }
 
-    fn shift_one(&mut self, style: u32, from: u32, to: u32, names: &Names) -> Option<u32> {
+    pub fn shift_one(&mut self, style: u32, from: u32, to: u32, names: &Names) -> Option<u32> {
         if from == to {
             return Some(style);
         }
