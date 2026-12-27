@@ -82,6 +82,12 @@ impl PageSession<'_> {
         if self.frozen || self.is_gone() || self.is_parsing() || !self.options.load.load_images {
             return false;
         }
+        // Asked for with every frame.
+        let at = self.known_version();
+        if at.is_some() && self.view.borrow().presence.icon_at == at {
+            return false;
+        }
+        self.view.borrow_mut().presence.icon_at = at;
         let href = self.engine.doc(declared);
         let url = match href {
             Some(h) => self.base.join(&h).ok(),

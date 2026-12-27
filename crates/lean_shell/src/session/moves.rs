@@ -21,7 +21,6 @@ use super::{Engine, PageSession, Probe};
 use crate::clock::Clock;
 use crate::incremental::for_layout;
 use crate::places::{shift, Places};
-use crate::script_host::too_deep;
 use crate::shadow::{around, Sheets};
 use crate::timelines::Scopes;
 use crate::web_moves::Scripted;
@@ -457,7 +456,7 @@ impl PageSession<'_> {
 
     /// Moves what is animated to the time of this frame.
     pub(super) fn move_on(&mut self, now: Instant) {
-        if self.moves_at().is_none_or(|t| t > now) || self.engine.doc(too_deep) {
+        if self.moves_at().is_none_or(|t| t > now) || self.is_too_deep() {
             return;
         }
         if matches!(self.engine, Engine::Live(_)) && !self.view.borrow().look.is_kept() {
@@ -480,7 +479,7 @@ impl PageSession<'_> {
     /// it. Returns whether something is to be laid out or painted again for that.
     pub(super) fn follow_layout(&mut self) -> bool {
         let rests = !self.visible || self.parked || self.frozen || self.is_gone();
-        if rests || self.view.borrow().is_paused() || !self.view.borrow().is_undriven() || self.engine.doc(too_deep) {
+        if rests || self.view.borrow().is_paused() || !self.view.borrow().is_undriven() || self.is_too_deep() {
             return false;
         }
         let before = {

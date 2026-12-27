@@ -3241,7 +3241,7 @@ impl<'a> PageSession<'a> {
         let version = if self.view.borrow().computed { self.version(Probe::Gather) } else { None };
         let pending = std::mem::take(&mut self.pending);
         self.keep_relevant();
-        let possible = !self.engine.doc(too_deep);
+        let possible = !self.is_too_deep();
         if possible {
             let scripted = self.view.borrow().computed;
             let full = pending.all || pending.layout || self.view.borrow().layout.is_none();

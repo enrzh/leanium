@@ -4,7 +4,8 @@
 
 use lean_style::ColorScheme;
 
-use super::PageSession;
+use super::{Engine, PageSession};
+use crate::script_host::too_deep;
 
 pub(crate) fn scheme(dark: bool) -> ColorScheme {
     if dark { ColorScheme::Dark } else { ColorScheme::Light }
@@ -18,9 +19,36 @@ pub(crate) struct Presence {
     pub unpainted: Option<bool>,
     /// The icon that was sent for last.
     pub icon: Option<String>,
+    /// The version of the document in which that was looked up.
+    pub icon_at: Option<u64>,
+    /// The version of a document that is known not to be too deep.
+    pub shallow_at: Option<u64>,
 }
 
 impl PageSession<'_> {
+    /// A number that grows with every change of the document. `None` while
+    /// others than scripts may change it.
+    pub(super) fn known_version(&self) -> Option<u64> {
+        match &self.engine {
+            Engine::Live(l) if !self.is_parsing() => l.js().with_view(|dom| dom.version),
+            _ => None,
+        }
+    }
+
+    /// Whether the document is too deep to be laid out. Looks at all of it, but
+    /// only once for each version.
+    pub(super) fn is_too_deep(&self) -> bool {
+        let at = self.known_version();
+        if at.is_some() && self.view.borrow().presence.shallow_at == at {
+            return false;
+        }
+        let deep = self.engine.doc(too_deep);
+        if !deep {
+            self.view.borrow_mut().presence.shallow_at = at;
+        }
+        deep
+    }
+
     pub(crate) fn is_covered(&self) -> bool {
         self.view.borrow().presence.covered
     }
