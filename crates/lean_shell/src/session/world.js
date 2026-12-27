@@ -175,8 +175,18 @@
         if (a === undefined || a === null) throw undefined;
         return { authCredentials: { username: String(a.username), password: String(a.password) } };
       });
-      for (const one of asked) one.catch((e) => { if (e !== undefined) log(String(e?.stack ?? e)); });
-      Promise.any(asked).then((value) => send({ do: 'login', n, value }), () => send({ do: 'login', n }));
+      // The prelude's Promise has no any(). Only the first answer counts,
+      // and the browser must also hear when nobody has one.
+      let left = asked.length;
+      if (!left) send({ do: 'login', n });
+      for (const one of asked) one.then((value) => {
+        if (!left) return;
+        left = 0;
+        send({ do: 'login', n, value });
+      }, (e) => {
+        if (left && --left === 0) send({ do: 'login', n });
+        if (e !== undefined) log(String(e?.stack ?? e));
+      });
     };
     // An answer to a message may come later: from a promise, or through the
     // function that the listener has got.

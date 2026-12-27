@@ -143,7 +143,7 @@ fn an_extension_shows_its_page_in_another_in_processes() {
 fn pages_in_no_tab(page_processes: bool) {
     let manifest = r#"{ "manifest_version": 3, "name": "Panes", "version": "1.0", "permissions": ["sidePanel"],
         "action": { "default_popup": "pop.html", "default_title": "Open Panes" }, "side_panel": { "default_path": "side.html" } }"#;
-    let pop = "<!doctype html><title>pop</title><style>body { margin: 0; width: 300px } input, button { display: block; height: 60px }</style><input aria-label=Word autofocus><button id=o>Beside</button><script src=pop.js></script>";
+    let pop = "<!doctype html><title>pop</title><style>body { margin: 0; width: 300px } input, button { display: block; box-sizing: border-box; height: 60px }</style><input aria-label=Word autofocus><button id=o>Beside</button><script src=pop.js></script>";
     let script = "document.querySelector('input').addEventListener('input', (e) => { document.title = 'has ' + e.target.value; });
         document.querySelector('#o').addEventListener('click', () => chrome.windows.getCurrent().then((w) => chrome.sidePanel.open({ windowId: w.id })));";
     let all = [("manifest.json", manifest), ("pop.html", pop), ("pop.js", script), ("side.html", "<!doctype html><title>side</title><p>beside the page</p>")];

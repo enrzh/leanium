@@ -712,7 +712,9 @@ impl Driver {
         }
         d.hooks = hooks;
         d.tell_encoding();
-        if !is_guest {
+        // A guest with extension scripts needs its context even if the frame
+        // has no page scripts and nobody looks into it before DOMContentLoaded.
+        if !is_guest || d.hooks.iter().any(|(name, _)| *name == "world") {
             d.prime();
         }
         for map in &import_maps {
