@@ -67,6 +67,8 @@ mod languages;
 pub mod metal;
 #[cfg(target_os = "macos")]
 mod mac_app;
+#[cfg(target_os = "macos")]
+mod menu_bar;
 mod motion;
 mod network;
 mod opener;
@@ -125,6 +127,8 @@ pub use spelling::SpellChecker;
 #[cfg(target_os = "macos")]
 pub use surface::WindowSurface;
 pub use thread_clock::ThreadClock;
+#[cfg(target_os = "macos")]
+pub use menu_bar::covered_by_menu_bar;
 #[cfg(target_os = "macos")]
 pub use title_row::{click_count, double_click_action, keep_no_state, RowAction, TitleButtons};
 pub use place::{locate, Place};

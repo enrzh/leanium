@@ -45,6 +45,8 @@ pub struct WindowSurface {
     /// The layer of the view, and ours in it.
     root: Retained<CALayer>,
     layer: Retained<CALayer>,
+    /// So many points it is below its place.
+    down: f64,
     ring: Ring,
 }
 
@@ -154,7 +156,7 @@ impl WindowSurface {
         // Whatever stands where the alpha would be is not looked at.
         layer.setOpaque(true);
         root.addSublayer(&layer);
-        Ok(WindowSurface { root, layer, ring: Ring::default() })
+        Ok(WindowSurface { root, layer, down: 0.0, ring: Ring::default() })
     }
 
     /// The window has this many pixels from the next frame on.
@@ -175,10 +177,8 @@ impl WindowSurface {
         let Some(surface) = self.ring.show() else { return };
         CATransaction::begin();
         CATransaction::setDisableActions(true);
-        let (bounds, scale) = (self.root.bounds(), self.root.contentsScale());
-        if self.layer.frame() != bounds {
-            self.layer.setFrame(bounds);
-        }
+        let scale = self.root.contentsScale();
+        self.place();
         if self.layer.contentsScale() != scale {
             self.layer.setContentsScale(scale);
         }
@@ -189,6 +189,27 @@ impl WindowSurface {
             self.layer.setContents(Some(&*object.cast::<AnyObject>()));
         }
         CATransaction::commit();
+    }
+
+    /// Puts the layer where it belongs.
+    fn place(&self) {
+        let mut area = self.root.bounds();
+        area.origin.y += if self.root.contentsAreFlipped() { self.down } else { -self.down };
+        if self.layer.frame() != area {
+            self.layer.setFrame(area);
+        }
+    }
+
+    /// Shows all of it so many points further down, at once and without a new frame. What is
+    /// then below the window cannot be seen.
+    pub fn move_down(&mut self, points: f64) {
+        if self.down != points {
+            self.down = points;
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            self.place();
+            CATransaction::commit();
+        }
     }
 
     /// The window is calm or hidden: gives back all that is not on screen.

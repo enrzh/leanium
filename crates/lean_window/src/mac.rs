@@ -64,6 +64,18 @@ pub fn fit_row(browser: &mut Browser, window: &Window, buttons: Option<&TitleBut
     browser.set_title_row(Some((left as f32 * by, right as f32 * by)));
 }
 
+/// How many points the window shows everything further down, so that the menu bar does not cover
+/// the tabs. A page that fills the screen has none, and stays where it is.
+pub fn room_for_menus(browser: &Browser, window: &Window, was: f64) -> f64 {
+    if window.fullscreen().is_none() || browser.fullscreen().is_some() || !window.has_focus() {
+        return 0.0;
+    }
+    let by = window.scale_factor();
+    let rows = f64::from(browser.page_area().y) / by;
+    // On whole pixels.
+    (lean_sys::covered_by_menu_bar(window, was, rows) * by).ceil() / by
+}
+
 /// The primary button went down on a free place of the row: it moves the window, and twice does
 /// what the user has set in the system.
 pub fn press_row(window: &Window) {

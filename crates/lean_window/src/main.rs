@@ -385,6 +385,18 @@ impl Surface {
         }
     }
 
+    /// Shows everything so many points further down. Returns whether it can.
+    #[cfg(target_os = "macos")]
+    fn move_down(&mut self, points: f64) -> bool {
+        match self {
+            Surface::Shared(s) => {
+                s.move_down(points);
+                true
+            }
+            Surface::Copied(_) => false,
+        }
+    }
+
     /// Nothing has been drawn for a while, or the window cannot be seen.
     fn rest(&mut self) {
         #[cfg(target_os = "macos")]
@@ -441,6 +453,8 @@ struct Open {
     /// Tells of Escape as long as it does.
     #[cfg(target_os = "macos")]
     watch: Option<lean_sys::EscapeWatch>,
+    /// Everything is shown so many points further down, below the bars of the system.
+    down: f64,
     cursor: CursorIcon,
     /// Files of other programs over the window.
     drops: drops::Drops,
@@ -708,6 +722,7 @@ impl App {
             full: Full::No,
             #[cfg(target_os = "macos")]
             watch: None,
+            down: 0.0,
             cursor: CursorIcon::Default,
             drops: drops::Drops::default(),
             caret: None,
@@ -1007,12 +1022,21 @@ impl Open {
         self.window.focus_window();
     }
 
+    /// In full screen the menu bar comes when the pointer is at the top.
+    #[cfg(target_os = "macos")]
+    fn make_room(&mut self) {
+        let down = mac::room_for_menus(&self.browser, &self.window, self.down);
+        if down != self.down && self.surface.as_mut().is_some_and(|s| s.move_down(down)) {
+            self.down = down;
+        }
+    }
+
     /// Handles everything that is due in this window. Returns whether it stays, and when to come
     /// again.
     fn tick(&mut self, app: &mut Around) -> Result<(bool, Option<Instant>), String> {
         let o = self;
         let mut now = Instant::now();
-        let hovering = o.drops.serve(&mut o.browser, &o.window, scale_of(&o.window, app.args.scale), app.mods, now);
+        let hovering = o.drops.serve(&mut o.browser, &o.window, scale_of(&o.window, app.args.scale), o.down, app.mods, now);
         // A moving page is advanced once per frame.
         if !o.browser.moving() || now >= o.frame_due {
             o.browser.update(now);
@@ -1056,6 +1080,10 @@ impl Open {
             if !lean_sys::print_sheets(&o.window, &title, sizes, Box::new(move |sheet, size| sheets.draw(sheet, size))) {
                 o.browser.print_failed();
             }
+        }
+        #[cfg(target_os = "macos")]
+        if o.down > 0.0 && o.browser.fullscreen().is_some() {
+            o.make_room();
         }
         #[cfg(target_os = "macos")]
         mac::fit_row(&mut o.browser, &o.window, o.buttons.as_ref(), scale_of(&o.window, app.args.scale));
@@ -1112,7 +1140,7 @@ impl Open {
             if let Some(r) = caret {
                 // The window can have another scale than the display.
                 let by = f64::from(scale_of(&o.window, app.args.scale)) / o.window.scale_factor();
-                let at = LogicalPosition::new(f64::from(r.x) * by, f64::from(r.y) * by);
+                let at = LogicalPosition::new(f64::from(r.x) * by, f64::from(r.y) * by + o.down);
                 o.window.set_ime_cursor_area(at, LogicalSize::new(f64::from(r.width) * by, f64::from(r.height) * by));
             }
             o.caret = caret;
@@ -1227,6 +1255,12 @@ impl ApplicationHandler<Wake> for App {
             }
         }
         let Some(o) = self.windows.iter_mut().find(|o| o.window.id() == id) else { return };
+        #[cfg(target_os = "macos")]
+        if self.runner.is_none()
+            && matches!(event, WindowEvent::CursorMoved { .. } | WindowEvent::CursorLeft { .. } | WindowEvent::Focused(_) | WindowEvent::Resized(_))
+        {
+            o.make_room();
+        }
         let b = &mut o.browser;
         let now = Instant::now();
         let scale = scale_of(&o.window, forced);
@@ -1306,7 +1340,8 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::Ime(Ime::Preedit(text, caret)) => b.compose(&text, caret.map(|c| c.1), now),
             WindowEvent::Ime(Ime::Commit(text)) => b.composed(&text, now),
             WindowEvent::CursorMoved { position, .. } => {
-                b.pointer_moved(position.x as f32 / scale, position.y as f32 / scale);
+                let y = position.y - o.down * o.window.scale_factor();
+                b.pointer_moved(position.x as f32 / scale, y as f32 / scale);
             }
             WindowEvent::CursorLeft { .. } => b.pointer_left(),
             WindowEvent::MouseInput { state, button, .. } => match (button, state) {

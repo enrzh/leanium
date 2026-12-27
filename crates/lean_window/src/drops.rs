@@ -35,9 +35,9 @@ impl Drops {
         self.left = true;
     }
 
-    /// Tells the browser where they are, once all of them are named. Returns when to look
-    /// again.
-    pub fn serve(&mut self, browser: &mut Browser, window: &Window, scale: f32, mods: Mods, now: Instant) -> Option<Instant> {
+    /// Tells the browser where they are, once all of them are named. The window shows
+    /// everything `down` points further down. Returns when to look again.
+    pub fn serve(&mut self, browser: &mut Browser, window: &Window, scale: f32, down: f64, mods: Mods, now: Instant) -> Option<Instant> {
         if self.over.is_empty() && self.dropped.is_empty() {
             self.left = false;
             return None;
@@ -49,7 +49,7 @@ impl Drops {
         let place: Option<(f64, f64)> = None;
         let place = place.unwrap_or((-1.0, -1.0));
         let by = window.scale_factor() / f64::from(scale);
-        let at = ((place.0 * by) as f32, (place.1 * by) as f32);
+        let at = ((place.0 * by) as f32, ((place.1 - down) * by) as f32);
         if !self.dropped.is_empty() {
             browser.files_dropped(&self.dropped, at, mods, now);
             *self = Drops::default();
