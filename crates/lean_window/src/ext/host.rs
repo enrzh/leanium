@@ -48,6 +48,9 @@ pub enum Order {
     StartBeside(String, String),
     /// It ends.
     End(PageId),
+    /// From now on requests are refused by the rules in these files of an extension, and by these
+    /// that it has brought itself.
+    Rules { extension: String, files: Vec<String>, rules: Vec<Json> },
     /// A notification of the extension with this name.
     Notice { name: String, title: String, body: String },
     /// A new tab. The number is for [`Host::opened`].
@@ -170,6 +173,9 @@ struct State {
     /// The page beside the others, if script has chosen another one.
     panel: Option<String>,
     beside: Beside,
+    rules: Rules,
+    /// The blocker has some of it.
+    has_rules: bool,
     /// Seconds after which the user is away, and what was last said of that.
     away: Option<f64>,
     presence: &'static str,
@@ -264,6 +270,9 @@ impl Host {
         for gone in self.extensions.iter().filter(|e| !all.iter().any(|a| a.id == e.id)) {
             let Some(state) = self.states.remove(&gone.id) else { continue };
             self.orders.extend(state.beside.page().map(Order::End));
+            if state.has_rules {
+                self.orders.push_back(Order::Rules { extension: gone.id.clone(), files: Vec::new(), rules: Vec::new() });
+            }
             if let Back::Starting(page, _) | Back::Awake(page, _) = state.back {
                 self.orders.push_back(Order::End(page));
             }
@@ -275,6 +284,9 @@ impl Host {
         for e in self.extensions.clone() {
             if let Some(old) = before.iter().find(|b| b.id == e.id && b.granted != e.granted) {
                 self.tell_rights(old, &e, now);
+                self.tell_rules(&e);
+            } else if before.iter().any(|b| b.id == e.id && b.sites != e.sites) {
+                self.tell_rules(&e);
             }
             if self.states.contains_key(&e.id) {
                 continue;
@@ -289,8 +301,10 @@ impl Host {
                     area.insert(key.clone(), (value.clone(), key.len() + value.write().len(), value.count()));
                 }
             }
+            state.rules = Rules::read(kept.as_ref().and_then(|k| k.get("rules")));
             state.unwritten = is_new.then(|| now + WRITES);
             self.states.insert(e.id.clone(), state);
+            self.tell_rules(&e);
             // It runs once, so that it is known what it listens to.
             self.tell_back(&e, event(&e.id, "runtime.onStartup", Vec::new(), None), now);
             if is_new {
@@ -330,7 +344,7 @@ impl Host {
             Order::Send(page, _) | Order::Ask { page, .. } => find(&|t| t.pages.contains(&top(*page))),
             Order::Go(tab, _) | Order::Front(tab) | Order::Close(tab) | Order::Reload(tab) => find(&|t| t.id == *tab),
             Order::Open { .. } => Some(self.window),
-            Order::Start(..) | Order::End(_) | Order::Scripts(..) | Order::Give(..) | Order::StartBeside(..) | Order::Notice { .. } => None,
+            Order::Start(..) | Order::End(_) | Order::Scripts(..) | Order::Give(..) | Order::StartBeside(..) | Order::Notice { .. } | Order::Rules { .. } => None,
         }
     }
 
@@ -897,6 +911,7 @@ impl Host {
             _ if name.starts_with("sidePanel.") && e.has("sidePanel") => self.panel(e, name, &arg(0)),
             _ if name.starts_with("offscreen.") && e.has("offscreen") => self.offscreen(e, from, name, &arg(0), now),
             _ if name.starts_with("notifications.") && e.has("notifications") => self.notices(e, name, &arg(0), &arg(1)),
+            _ if name.starts_with("declarativeNetRequest.") && e.has("declarativeNetRequest") => self.net_rules(e, name, &arg(0), now),
             _ if name.starts_with("idle.") && e.has("idle") => self.idle(e, name, &arg(0)),
             _ if name.starts_with("permissions.") => self.rights(e, from, tab, name, &arg(0), now),
             _ if name.starts_with("scripting.") && e.has("scripting") => self.scripting(e, from, name, &arg(0)),
@@ -1060,7 +1075,9 @@ impl Host {
         for (id, s) in &mut self.states {
             if s.unwritten.take_if(|at| all || *at <= now).is_some() {
                 let area = |a: &Area| Json::Object(a.iter().map(|(n, v)| (n.clone(), v.0.clone())).collect());
-                out.push((id.clone(), object(vec![("local", area(&s.areas[0])), ("sync", area(&s.areas[1]))]).write()));
+                let mut all = vec![("local", area(&s.areas[0])), ("sync", area(&s.areas[1]))];
+                all.extend(s.rules.kept().map(|r| ("rules", r)));
+                out.push((id.clone(), object(all).write()));
             }
         }
         out
@@ -1278,9 +1295,11 @@ fn same_site(a: &str, b: &str) -> bool {
     a[..start(a)] == b[..start(b)]
 }
 
+mod requests;
 mod rights;
 mod services;
 mod windows;
+use requests::Rules;
 use services::Beside;
 mod frames;
 pub use frames::{at, frame_of, top};

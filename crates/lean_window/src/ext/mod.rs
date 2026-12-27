@@ -9,4 +9,5 @@ pub mod installed;
 pub mod json;
 pub mod manifest;
 pub mod pattern;
+pub mod rules;
 pub(crate) mod store;

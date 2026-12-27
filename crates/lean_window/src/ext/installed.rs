@@ -11,7 +11,8 @@ use super::manifest::{file_name, is_locale, translate, ContentScript, Manifest, 
 use super::pattern::{fits, Pattern};
 
 /// The permissions that there is something for.
-pub const WORKS: [&str; 14] = [
+pub const WORKS: [&str; 16] = [
+    "webRequest", "declarativeNetRequest",
     "storage", "unlimitedStorage", "tabs", "activeTab", "scripting", "alarms", "contextMenus", "webNavigation",
     "idle", "notifications", "offscreen", "sidePanel", "clipboardRead", "clipboardWrite",
 ];

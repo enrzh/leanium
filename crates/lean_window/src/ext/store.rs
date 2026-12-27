@@ -3,12 +3,13 @@
 //! The list is the file `extensions` of the profile. Nothing is fetched: an extension is a folder
 //! that the user has chosen, or a `.zip` or `.crx` file of which the profile keeps a copy.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lean_net::{OwnAnswer, Profile};
+use lean_shell::blocker::Sight;
 use lean_shell::session::World;
 use lean_update::package;
 
@@ -24,6 +25,8 @@ const LIST: &str = "extensions";
 const MAX_LIST: usize = 1 << 20;
 /// Longest file with what an extension has stored.
 const MAX_STORED: usize = 160 << 20;
+/// Requests that wait to be told. The first ones go.
+const MAX_SEEN: usize = 2000;
 /// Most extensions.
 const MOST: usize = 50;
 /// The folder in the profile for the copies.
@@ -48,6 +51,8 @@ pub struct Extensions {
     version: AtomicU64,
     /// How many are on.
     on: AtomicU64,
+    /// Requests that nobody has been told of yet, in ordinary windows and in private ones.
+    seen: Mutex<[VecDeque<Sight>; 2]>,
     languages: Vec<String>,
 }
 
@@ -214,6 +219,22 @@ impl Extensions {
     /// An extension has these scripts for pages from now on, besides those of its manifest.
     pub fn set_added(&self, id: &str, private: bool, scripts: Vec<ContentScript>) {
         self.lock().added.insert((id.to_owned(), private), Arc::new(scripts));
+    }
+
+    /// A page has asked for something. True if whoever looks at that has to be woken.
+    pub fn saw(&self, sight: Sight, private: bool) -> bool {
+        let mut all = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let all = &mut all[usize::from(private)];
+        if all.len() >= MAX_SEEN {
+            all.pop_front();
+        }
+        all.push_back(sight);
+        all.len() == 1
+    }
+
+    /// What was seen since the last time.
+    pub fn take_seen(&self, private: bool) -> VecDeque<Sight> {
+        std::mem::take(&mut self.seen.lock().unwrap_or_else(PoisonError::into_inner)[usize::from(private)])
     }
 
     /// Where that page is, as the browser has loaded it.
@@ -475,6 +496,8 @@ fn says(permissions: &[String], sites: Option<Vec<String>>) -> Vec<String> {
             "notifications" => Some("show notifications".into()),
             "clipboardRead" => Some("read what you have copied, at any time".into()),
             "clipboardWrite" => Some("change what you have copied, at any time".into()),
+            "webRequest" => Some("see what the pages of its sites load".into()),
+            "declarativeNetRequest" => Some("keep pages from loading what it does not want".into()),
             "idle" => Some("know whether you are using the computer".into()),
             "storage" => Some("keep data of its own in the profile".into()),
             _ => None,

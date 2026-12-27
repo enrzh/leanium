@@ -16,7 +16,8 @@ use lean_style::Url;
 
 use super::fetch::Destination;
 use super::{Documents, Judge, PageSecurity};
-use crate::blocker::{self, Blocker, Kind};
+use super::page::is_of_extension;
+use crate::blocker::{self, Blocker, Kind, Seen};
 use std::sync::Arc;
 
 /// The destination of a [`Want`] that is no request, but asks what is hidden in a document.
@@ -50,14 +51,24 @@ impl PageSecurity {
     /// Whether a rule refuses a request of this document. Nobody is told.
     pub(super) fn is_blocked(&self, profile: &Profile, url: &Url, kind: Kind) -> bool {
         matches!(url.scheme(), "http" | "https" | "ws" | "wss")
-            && Blocker::working(profile).is_some_and(|b| b.refuses(&self.tally, self.party(), url, kind))
+            && (Blocker::working(profile).is_some_and(|b| b.refuses(&self.tally, self.party(), url, kind)) || self.is_refused_too(profile, url, kind))
+    }
+
+    /// The same for the rules of extensions. They have no say about the pages and files of extensions.
+    fn is_refused_too(&self, profile: &Profile, url: &Url, kind: Kind) -> bool {
+        !is_of_extension(url) && !is_of_extension(self.party()) && profile.known_companion::<Blocker>().is_some_and(|b| b.refuses_too(&self.tally, self.party(), url, kind))
+    }
+
+    /// Tells an extension that looks at requests of this one.
+    pub(super) fn begin_request(&self, profile: &Profile, url: &Url, kind: Kind, method: &str) -> Seen {
+        Seen::begin(profile, &self.tally, self.party(), url, kind, method)
     }
 
     /// The same for a request that is about to be made: it is counted for the page.
     pub(super) fn check_blocker(&self, profile: &Profile, url: &Url, kind: Kind) -> Result<(), String> {
         if self.is_blocked(profile, url, kind) {
             self.tally.add(url);
-            return Err("refused by a filter list of the user".into());
+            return Err("refused by a filter list of the user, or by an extension".into());
         }
         Ok(())
     }

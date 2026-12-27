@@ -37,7 +37,7 @@ use lean_paint::{DeviceRect, DisplayList, RasterAssets, Rect};
 use lean_shell::session::{
     Arrived, Cancel, Command, FormValue, Hold, MouseKind, Navigation, Overlay, PageSession, Reply, SessionMemory, SessionOptions, Update,
 };
-use lean_shell::blocker::Tally;
+use lean_shell::blocker::{Blocker, Tally};
 use lean_shell::dialogs::{Answer, Dialogs, Question};
 use lean_shell::download::Offer;
 use lean_shell::security::{Permission, PermissionAsk};
@@ -617,6 +617,11 @@ fn run(
     let ahead = ahead.filter(|_| !failed);
     if cancel.is_cancelled() {
         return;
+    }
+    arrived.judge().tally().set_page(post.id);
+    if !failed && shared.extensions.is_used() {
+        let method = if to.post.is_some() { "POST" } else { "GET" };
+        Blocker::of(shared.client.profile()).tell_of_page(post.id, arrived.url(), method, Some(200));
     }
     let asks_as = arrived.judge().asks_as(&PermissionAsk::Notifications);
     arrived.set_notifications(asks_as.map_or(Permission::Denied, |origin| shared.notifications(&origin)));

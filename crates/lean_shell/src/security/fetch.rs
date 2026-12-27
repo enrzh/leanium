@@ -549,6 +549,7 @@ fn ask(call: &Call, how: Option<&Carriage>, mut sink: Option<&mut dyn FnMut(Part
 
     let asked = url.clone();
     let mut unfollowed = false;
+    let mut seen = page.begin_request(client.profile(), &url, request.destination.kind(how.is_some_and(|how| how.unhurried)), &method);
     let (response, exposed) = loop {
         // A file of an extension is for its own pages, and for those of others that it names.
         let lent = is_of_extension(&url) && !own.is_origin_of(&url);
@@ -605,6 +606,7 @@ fn ask(call: &Call, how: Option<&Carriage>, mut sink: Option<&mut dyn FnMut(Part
                 referrer: referrer.as_ref(), cancel: how.map(|how| &how.cancel),
             };
             if let Some(reply) = crate::service::ask(page, &asked).map_err(Failure::Network)? {
+                seen.ends(200);
                 return served::check(page, request, id, reply, &url, max_bytes, sink);
             }
         }
@@ -753,6 +755,7 @@ fn ask(call: &Call, how: Option<&Carriage>, mut sink: Option<&mut dyn FnMut(Part
                         if !request.unseen {
                             page.note_timing(request.url.as_str(), request.destination, began, &end, timed.get());
                         }
+                        seen.ends(end.response.status);
                         return Ok(SubresourceResponse { response: end.response, tainting, redirected: redirects > 0, exposed });
                     }
                     (Some(Ok(v)), Ok(end)) => (end.response, v),
@@ -784,6 +787,7 @@ fn ask(call: &Call, how: Option<&Carriage>, mut sink: Option<&mut dyn FnMut(Part
             return refuse("redirected to a URL with a user name or password");
         }
         let status = response.status;
+        seen.leads(&next, status);
         if (matches!(status, 301 | 302) && method == "POST")
             || (status == 303 && !matches!(method.as_str(), "GET" | "HEAD"))
         {
@@ -805,6 +809,7 @@ fn ask(call: &Call, how: Option<&Carriage>, mut sink: Option<&mut dyn FnMut(Part
         }
         url = next;
     };
+    seen.ends(response.status);
     let result = SubresourceResponse { response, tainting, redirected: redirects > 0, exposed };
     complete(page, request, id, result, unfollowed, sink)
 }

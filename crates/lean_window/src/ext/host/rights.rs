@@ -96,6 +96,7 @@ impl Host {
             *place = new.clone();
         }
         self.tell_rights(&old, &new, now);
+        self.tell_rules(&new);
     }
 
     /// Tells an extension how its rights have changed.

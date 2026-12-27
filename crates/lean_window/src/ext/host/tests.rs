@@ -455,3 +455,53 @@ fn style_sheets_have_the_texts() {
     (e.locale, e.messages) = ("he".into(), Json::parse(r#"{"name":{"message":"N"}}"#).unwrap());
     assert_eq!(e.answer("/a.css").unwrap().1, b"a { x: right N __MSG_none__ __MSG_b }");
 }
+
+#[test]
+fn requests_are_seen_by_who_may_see_both_sides() {
+    use lean_shell::blocker::{Sight, Step};
+    let mut s = set(&extension("sees", r#","permissions":["webRequest"],"host_permissions":["https://a.test/*","https://c.test/*"]"#));
+    assert!(!s.h.looks_at_requests());
+    s.back(r#"{"do":"listen","name":"webRequest.onCompleted"}"#);
+    assert!(s.h.looks_at_requests());
+    let sight = |by: &str, url: &str, step| Sight { number: 3, page: 50, by: by.into(), url: url.into(), kind: "xmlhttprequest", method: "POST".into(), step };
+    let now = s.now;
+    for (by, url) in [("https://a.test/x", "https://b.test/"), ("https://b.test/", "https://a.test/"), ("https://b.test/", "https://b.test/")] {
+        s.h.saw(&sight(by, url, Step::Ends(200)), now, 0.0);
+    }
+    s.h.saw(&sight("https://a.test/x", "https://c.test/", Step::Begins), now, 0.0);
+    assert!(s.sent().is_empty());
+    s.h.saw(&sight("https://a.test/x", "https://c.test/", Step::Ends(201)), now, 0.0);
+    let sent = s.sent();
+    assert!(sent.len() == 1 && ["\"statusCode\":201", "\"tabId\":5", "\"requestId\":\"3\"", "\"initiator\":\"https://a.test\""].iter().all(|t| sent[0].1.contains(t)), "{sent:?}");
+}
+
+#[test]
+fn rules_go_to_the_blocker_and_are_kept() {
+    let more = r#","permissions":["declarativeNetRequest"],"declarative_net_request":{"rule_resources":[{"id":"one","enabled":true,"path":"one.json"},{"id":"two","enabled":false,"path":"two.json"}]}"#;
+    let e = extension("rules", more);
+    let mut h = Host::new(false);
+    h.set_extensions(vec![e.clone()], Instant::now(), |_| Some("{}".into()));
+    let first = h.take_orders(|o| matches!(o, Order::Rules { .. }));
+    assert_eq!(first, [Order::Rules { extension: X.into(), files: vec!["one.json".into()], rules: Vec::new() }]);
+    h.set_extensions(Vec::new(), Instant::now(), |_| None);
+    assert!(h.take_orders(|_| true).contains(&Order::Rules { extension: X.into(), files: Vec::new(), rules: Vec::new() }));
+
+    let mut s = Set { h: Host::new(false), now: Instant::now() };
+    s.h.set_extensions(vec![e.clone()], s.now, |_| Some("{}".into()));
+    s.h.begun(X, 99, s.now);
+    s.back(r#"{"do":"ready"}"#);
+    s.h.take_orders(|_| true);
+    let (orders, _) = s.call("declarativeNetRequest.updateEnabledRulesets", r#"{"enableRulesetIds":["two"],"disableRulesetIds":["one"]}"#);
+    assert!(matches!(&orders[..], [Order::Rules { files, .. }] if files == &["two.json"]));
+    let rule = r#"{"id":4,"action":{"type":"block"},"condition":{"urlFilter":"||ads.test^"}}"#;
+    let (orders, _) = s.call("declarativeNetRequest.updateDynamicRules", &format!(r#"{{"addRules":[{rule}]}}"#));
+    assert!(matches!(&orders[..], [Order::Rules { rules, .. }] if rules.len() == 1));
+    assert!(s.call("declarativeNetRequest.updateDynamicRules", &format!(r#"{{"addRules":[{rule}]}}"#)).1.contains("unique"));
+    let (orders, said) = s.call("declarativeNetRequest.updateSessionRules", r#"{"addRules":[{"id":1,"action":{"type":"redirect"},"condition":{}}]}"#);
+    assert!(orders.is_empty() && said.contains("not there"));
+    // They are there again the next time.
+    let kept = s.h.unwritten(s.now, true).swap_remove(0).1;
+    let mut later = Host::new(false);
+    later.set_extensions(vec![e], s.now, |_| Some(kept.clone()));
+    assert!(later.take_orders(|_| true).iter().any(|o| matches!(o, Order::Rules { files, rules, .. } if files == &["two.json"] && rules.len() == 1)), "{kept}");
+}

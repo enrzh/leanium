@@ -468,12 +468,17 @@ impl Documents {
         };
         // Here, so that no process is started for it.
         judge.security.check_blocker(judge.client.profile(), &url, Kind::Frame)?;
+        let mut seen = judge.security.begin_request(judge.client.profile(), &url, Kind::Frame, if post.is_some() { "POST" } else { "GET" });
         let (asked, posted) = (url.clone(), post.is_some());
         let around = Embedder { judge: judge.clone(), sandbox: frame.sandbox, lent: frame.lent };
         let initiator = self.initiator(frame.led_by, frame.form || post.is_some()).ok_or("led by a document that is gone")?;
         let to = Navigation { url: url.into(), post, initiator: Some(initiator), ..Navigation::default() };
         let options = SessionOptions::default();
         let reply = Arrived::fetch_for(&judge.client, &to, options, Some(&embedding), CancelHandle::new());
+        if reply.is_ok() {
+            // Which status it was is not known here.
+            seen.ends(200);
+        }
         let arrived = match reply {
             Ok(Reply::Page(arrived)) if self.is_home(arrived.security().url()) && (from.is_none() || self.first().may_share(&arrived.judge())) => *arrived,
             // What came of it is not for the page to know: whether the user is

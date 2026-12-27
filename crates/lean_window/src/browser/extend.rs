@@ -4,9 +4,12 @@
 
 use std::cell::RefCell;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use lean_ipc::act::MAX_PASTE;
+use lean_shell::blocker::{Added, Blocker, Builder, Watch};
 use lean_shell::security::PermissionAsk;
 use lean_shell::session::{Command, FrameSaid, Key, Menu, Mods, Navigation, Update};
 use lean_shell::TabStorage;
@@ -17,6 +20,8 @@ use super::{Browser, Kind};
 use crate::ext::commands::Keys;
 use crate::ext::host::{frame_of, top, Host, Item, Order, Tab as Seen, Under};
 use crate::ext::installed::{owner, BACKGROUND, ZONE};
+use crate::ext::json::Json;
+use crate::ext::rules::{list, Rule, MAX_RULES};
 use crate::ext::store::Extensions;
 use crate::page::{Inbox, PageEvent, PageHandle, PageId};
 
@@ -28,13 +33,15 @@ pub(super) struct State {
     /// The pages in the background, and where their events come.
     pages: RefCell<Vec<PageHandle>>,
     inbox: Inbox,
+    /// Requests of pages are looked at for an extension.
+    watches: std::cell::Cell<bool>,
 }
 
 impl State {
     pub(super) fn new(private: bool) -> State {
         let mut host = Host::new(private);
         host.sense = Some(lean_sys::user_idle);
-        State { host: RefCell::new(host), version: Default::default(), pages: RefCell::default(), inbox: Inbox::default() }
+        State { host: RefCell::new(host), version: Default::default(), pages: RefCell::default(), inbox: Inbox::default(), watches: Default::default() }
     }
 
     /// The last window goes.
@@ -89,6 +96,7 @@ impl Browser {
         self.look_at_list(now);
         self.tell_tabs(now);
         self.hear_backgrounds(now);
+        self.look_at_requests(now);
         x.host.borrow_mut().tick(now);
         let kept = x.host.borrow_mut().unwritten(now, false);
         self.keep_stored(kept);
@@ -117,6 +125,57 @@ impl Browser {
         let (x, all, profile) = (&self.house.extend, &self.shared.extensions, self.home_profile());
         if x.version.replace(all.version()) != all.version() {
             x.host.borrow_mut().set_extensions(all.in_use(self.is_private()), now, |id| Extensions::stored(profile, id));
+        }
+    }
+
+    /// Tells extensions what pages have asked for, as long as one listens.
+    fn look_at_requests(&self, now: Instant) {
+        let (x, private) = (&self.house.extend, self.is_private());
+        let wants = x.host.borrow().looks_at_requests();
+        if x.watches.replace(wants) != wants {
+            let (all, waker) = (self.shared.extensions.clone(), self.waker.clone());
+            let watch: Watch = Arc::new(move |sight| {
+                if all.saw(sight, private) {
+                    waker();
+                }
+            });
+            Blocker::of(self.shared.client.profile()).set_watch(wants.then_some(watch));
+        }
+        for sight in self.shared.extensions.take_seen(private) {
+            x.host.borrow_mut().saw(&sight, now, millis());
+        }
+    }
+
+    /// Has the blocker take the rules of an extension. There may be many, so another thread reads them.
+    fn set_rules(&self, id: String, files: Vec<String>, rules: Vec<Json>) {
+        static LAST: AtomicU64 = AtomicU64::new(1);
+        let number = LAST.fetch_add(1, Ordering::Relaxed);
+        let blocker = Blocker::of(self.shared.client.profile());
+        let e = self.shared.extensions.in_use(self.is_private()).into_iter().find(|e| e.id == id);
+        let Some(e) = e.filter(|_| !files.is_empty() || !rules.is_empty()) else {
+            return blocker.set_added(Added { owner: id, number, table: None, sites: None });
+        };
+        let read = move || {
+            let mut all: Vec<Rule> = rules.iter().filter_map(|r| Rule::parse(r).ok()).collect();
+            let mut left = 0;
+            for file in files {
+                let there = e.file(&file).and_then(|b| Json::parse_with_comments(&String::from_utf8(b).ok()?));
+                for rule in there.as_ref().map(Json::items).unwrap_or_default() {
+                    match Rule::parse(rule) {
+                        Ok(rule) if all.len() < MAX_RULES => all.push(rule),
+                        _ => left += 1,
+                    }
+                }
+            }
+            if left > 0 {
+                eprintln!("leanium: {left} rules of the extension {} cannot be used", e.manifest.name);
+            }
+            let mut builder = Builder::default();
+            builder.add(&list(&all));
+            blocker.set_added(Added { owner: id, number, table: builder.build().map(Arc::new), sites: e.sites.clone() });
+        };
+        if let Err(e) = std::thread::Builder::new().name("extension rules".into()).spawn(read) {
+            eprintln!("leanium: the rules of an extension cannot be read: {e}");
         }
     }
 
@@ -314,6 +373,7 @@ impl Browser {
                     x.pages.borrow_mut().push(page);
                 }
             }
+            Order::Rules { extension, files, rules } => self.set_rules(extension, files, rules),
             Order::Notice { name, title, body } => {
                 self.show_notice(&name, &title, &body, now);
             }

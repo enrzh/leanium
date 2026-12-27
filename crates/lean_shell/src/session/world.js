@@ -293,6 +293,49 @@
         getRegisteredContentScripts: method('scripting.getRegisteredContentScripts'), unregisterContentScripts: method('scripting.unregisterContentScripts'),
       };
     }
+    // The browser tells of all requests that the extension may see; what a listener wants of them
+    // is chosen here.
+    if (has('webRequest')) {
+      const pattern = (p) => {
+        if (p === '<all_urls>') return /^(https?|wss?):/;
+        const [, scheme, host, path] = /^(\*|[a-z]+):\/\/([^/]*)(\/.*)$/.exec(p) ?? [];
+        if (path === undefined) throw new Error(p + ' is no pattern for addresses');
+        const plain = (t) => t.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
+        const place = host === '*' ? '[^/]+' : host.startsWith('*.') ? '([^/]+\\.)?' + plain(host.slice(2)) : plain(host);
+        return new RegExp('^' + (scheme === '*' ? '(https?|wss?)' : scheme) + '://' + place + (host.includes(':') ? '' : '(:\\d+)?') + plain(path).replace(/\*/g, '.*') + '$');
+      };
+      const requests = (name) => {
+        const all = event('webRequest.' + name);
+        const own = new Map();
+        return {
+          addListener(f, { urls = ['<all_urls>'], types, tabId } = {}, extra = []) {
+            if (extra.includes('blocking')) throw new Error('You do not have permission to use blocking webRequest listeners.');
+            const patterns = urls.map(pattern);
+            const heard = (d) => {
+              if ((types === undefined || types.includes(d.type)) && (tabId === undefined || tabId === -1 || tabId === d.tabId) && patterns.some((p) => p.test(d.url))) f(d);
+            };
+            all.removeListener(own.get(f));
+            own.set(f, heard);
+            all.addListener(heard);
+          },
+          removeListener(f) { all.removeListener(own.get(f)); own.delete(f); },
+          hasListener: (f) => own.has(f), hasListeners: () => own.size > 0,
+        };
+      };
+      chrome.webRequest = { MAX_HANDLER_BEHAVIOR_CHANGED_CALLS_PER_10_MINUTES: 20, handlerBehaviorChanged: quiet };
+      for (const name of ['onBeforeRequest', 'onBeforeRedirect', 'onResponseStarted', 'onCompleted', 'onErrorOccurred']) chrome.webRequest[name] = requests(name);
+      for (const name of ['onBeforeSendHeaders', 'onSendHeaders', 'onHeadersReceived', 'onAuthRequired']) chrome.webRequest[name] = none();
+    }
+    if (has('declarativeNetRequest')) {
+      chrome.declarativeNetRequest = {
+        DYNAMIC_RULESET_ID: '_dynamic', SESSION_RULESET_ID: '_session', MAX_NUMBER_OF_DYNAMIC_RULES: 5000, MAX_NUMBER_OF_SESSION_RULES: 5000,
+        RuleActionType: { BLOCK: 'block', ALLOW: 'allow', ALLOW_ALL_REQUESTS: 'allowAllRequests', REDIRECT: 'redirect', MODIFY_HEADERS: 'modifyHeaders', UPGRADE_SCHEME: 'upgradeScheme' },
+        setExtensionActionOptions: quiet,
+      };
+      for (const name of ['getEnabledRulesets', 'updateEnabledRulesets', 'getDynamicRules', 'getSessionRules', 'updateDynamicRules', 'updateSessionRules', 'isRegexSupported']) {
+        chrome.declarativeNetRequest[name] = method('declarativeNetRequest.' + name);
+      }
+    }
     if (has('idle')) {
       chrome.idle = {
         queryState: method('idle.queryState'), setDetectionInterval: method('idle.setDetectionInterval'), onStateChanged: event('idle.onStateChanged'),
