@@ -161,3 +161,20 @@ fn calls_have_the_same_numbers() {
     assert!(text.contains(&format!("('{}').split(' ')", lean_paint::webgl::CALLS.join(" "))));
     assert!(text.contains(&format!("('{}'", lean_paint::webgl::EXTENSIONS.join(" "))));
 }
+
+/// Frames that are taken away, shown elsewhere and written to files.
+#[test]
+fn a_canvas_without_an_element_gives_its_pictures() {
+    let script = "const f = new OffscreenCanvas(40, 40), o = f.getContext('webgl2', { preserveDrawingBuffer: true, antialias: false }), s = document.createElement('canvas');
+        document.body.prepend(s); s.width = s.height = 40; s.style.display = 'block';
+        const r = s.getContext('bitmaprenderer'), x = document.createElement('canvas').getContext('2d');
+        const pixel = (from) => { x.clearRect(0, 0, 99, 99); x.drawImage(from, 0, 0); return x.getImageData(2, 2, 1, 1).data; };
+        o.clearColor(1, 0, 0, 1); o.clear(o.COLOR_BUFFER_BIT); const first = f.transferToImageBitmap(); say(first.width, pixel(first)); say(pixel(f));
+        o.enable(o.SCISSOR_TEST); o.scissor(0, 0, 9, 9); o.clearColor(0, 1, 0, 1); o.clear(o.COLOR_BUFFER_BIT); say(pixel(f));
+        r.transferFromImageBitmap(first); say(first.width, pixel(s)); f.width = 20; say(o.drawingBufferWidth, o.getError(), pixel(f));
+        const u = document.createElement('canvas').getContext('webgl'); u.clearColor(0, 0, 0.5, 0.5); u.clear(u.COLOR_BUFFER_BIT); const url = u.canvas.toDataURL();
+        say(url.startsWith('data:image/png;base64,') && url.length > 100, pixel(u.canvas));";
+    let Some((text, picture)) = shot("{}", script) else { return };
+    assert_eq!(text, "40,255,0,0,255;0,0,0,0;0,0,0,0;0,255,0,0,255;20,0,0,0,0,0;true,0,0,255,128;");
+    assert_eq!(color(&picture, 5, 34), (255, 0, 0));
+}

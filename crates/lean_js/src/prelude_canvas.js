@@ -939,11 +939,45 @@
 
     // ----- canvases -----
 
+    // Empties a canvas and gives it this size, or what there is room for.
+    const fit = (c, width, height) => {
+      flush();
+      const size = lent.canvasFits(c.id, width, height);
+      put2(c.id, RESET, size[0], size[1]);
+      flush();
+      return size;
+    };
+    // Shows pictures that were made elsewhere.
+    class ImageBitmapRenderingContext {
+      #c;
+      constructor(key, canvas) {
+        illegalKey(key);
+        const id = lent.canvasOpen(this, canvas instanceof Element ? canvas : null, canvas.width, canvas.height);
+        this.#c = { id, canvas, context: this, shows: true };
+        if (id !== 0) contexts.set(canvas, this.#c);
+      }
+      get canvas() { return this.#c.canvas; }
+      transferFromImageBitmap(bitmap) {
+        const c = this.#c;
+        if (bitmap === null || bitmap === undefined) return void fit(c, c.canvas.width, c.canvas.height);
+        const image = bitmapOf(bitmap);
+        if (image === undefined) throw new TypeError("parameter 1 is not of type 'ImageBitmap'");
+        if (image.id === 0) throw new DOMException('the bitmap has been closed', 'InvalidStateError');
+        const { width, height } = image;
+        const { 0: w, 1: h } = fit(c, width, height);
+        putImage(c.id, image, 0, 0, width, height, 0, 0, w, h);
+        apply(close, bitmap, []);
+      }
+    }
+    tag(ImageBitmapRenderingContext);
+    const { close } = ImageBitmap.prototype;
     const contextOf = (canvas, type, options, Context) => {
       type = `${type}`;
-      const wantsGL = drawsWebGL && Context === CanvasRenderingContext2D && (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl');
-      if (type !== '2d' && !wantsGL) return null;
+      const wantsGL = drawsWebGL && (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl');
+      const shows = type === 'bitmaprenderer';
+      if (type !== '2d' && !wantsGL && !shows) return null;
       const known = contexts.get(canvas);
+      if (known !== undefined && (shows || known.shows)) return shows && known.shows ? known.context : null;
       // `present` is there with WebGL. A canvas has one kind of context.
       if (known !== undefined) return wantsGL === (known.present !== undefined) && known.two === (wantsGL ? type === 'webgl2' : undefined) ? known.context : null;
       if (wantsGL) {
@@ -951,6 +985,10 @@
         if (made === null) return null;
         contexts.set(canvas, made);
         return made.context;
+      }
+      if (shows) {
+        const context = new ImageBitmapRenderingContext(only, canvas);
+        return contexts.has(canvas) ? context : null;
       }
       const context = new Context(only, canvas, options);
       const c = of(context);
@@ -995,9 +1033,16 @@
         const c = contexts.get(this);
         if (c === undefined) throw new DOMException('the canvas has no context', 'InvalidStateError');
         const { width, height } = this;
+        flush();
+        c.present?.();
         const bitmap = new ImageBitmap(only, (owner) => ({
           element: null, id: copyOf(owner, { element: null, id: c.id }, 0, 0, width, height, width, height, false), width, height,
         }));
+        if (c.present !== undefined || c.shows) {
+          fit(c, width, height);
+          c.leave?.();
+          return bitmap;
+        }
         // The state stays; only the pixels go.
         ready(c);
         put(c.id, SAVE);
@@ -1011,12 +1056,9 @@
     const resized = (canvas) => {
       const c = contexts.get(canvas);
       if (c === undefined) return;
-      if (c.present === undefined) return reset(c);
-      flush();
-      const { 0: width, 1: height } = lent.canvasFits(c.id, canvas.width, canvas.height);
-      put2(c.id, RESET, width, height);
-      flush();
-      c.resized(width, height);
+      if (c.present === undefined && !c.shows) return reset(c);
+      const { 0: width, 1: height } = fit(c, canvas.width, canvas.height);
+      c.resized?.(width, height);
     };
     // The pixels of a picture as RGBA, for textures; null if it is not there yet.
     const pixelsOf = (source) => {
@@ -1042,7 +1084,7 @@
     };
     return {
       CanvasRenderingContext2D, OffscreenCanvasRenderingContext2D, CanvasGradient, CanvasPattern, Path2D, TextMetrics,
-      ImageBitmap, OffscreenCanvas, createImageBitmap, flush, leaves, resized, pixelsOf, parseFont,
+      ImageBitmap, ImageBitmapRenderingContext, OffscreenCanvas, createImageBitmap, flush, leaves, resized, pixelsOf, parseFont,
       getContext: (canvas, type, options) => contextOf(canvas, type, options, CanvasRenderingContext2D),
       toDataURL(canvas, type, quality) {
         const file = encoded(canvas, type, quality);
@@ -1072,7 +1114,7 @@
     drawsCanvas = native.drawsCanvas();
     if (!drawsCanvas) return;
     lazy('CanvasRenderingContext2D OffscreenCanvasRenderingContext2D CanvasGradient CanvasPattern Path2D TextMetrics '
-      + 'ImageBitmap OffscreenCanvas createImageBitmap', (name) => canvas2d()[name]);
+      + 'ImageBitmap ImageBitmapRenderingContext OffscreenCanvas createImageBitmap', (name) => canvas2d()[name]);
     // Asks only whether there is a way: nothing is opened before the first context.
     drawsWebGL = native.drawsWebGL();
     if (!drawsWebGL) return;

@@ -1372,7 +1372,7 @@
         };
         const context = new (two ? WebGL2RenderingContext : WebGLRenderingContext)(only, s);
         const { width, height } = canvas;
-        s.id = lent.canvasOpen(context, canvas, width, height);
+        s.id = lent.canvasOpen(context, canvas instanceof Element ? canvas : null, width, height);
         if (s.id === 0) return null;
         if (!open(s, width, height)) return null;
         return {
@@ -1381,6 +1381,8 @@
           two,
           // Brings what was drawn to where the canvas is read.
           present: () => show(s),
+          // The picture was taken: what comes next begins with nothing, as it does anyway if nothing is kept.
+          leave() { if (attributes.preserveDrawingBuffer) run(s, C.resize, null, s.size[0], s.size[1]); },
           resized(w, h) {
             const got = run(s, C.resize, null, w, h);
             if (got !== null) s.size = got;
