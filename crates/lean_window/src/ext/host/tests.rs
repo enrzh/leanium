@@ -166,6 +166,11 @@ fn what_is_stored_can_be_read_again() {
     // Nor is a file written over that cannot be read, or the extension told that it is new.
     let mut broken = begin(r#"{"local":"#);
     assert!(broken.unwritten(s.now, true).is_empty());
+    // It is set aside before the first new value is written, and once only.
+    broken.states.get_mut(X).unwrap().unwritten = Some(s.now);
+    assert_eq!(broken.unwritten(s.now, true).len(), 1);
+    assert!(broken.take_damaged(X) && !broken.take_damaged(X));
+    assert!(!again.take_damaged(X));
     let mut new = Host::new(false);
     new.set_extensions(vec![e.clone()], s.now, |_| None);
     assert_eq!(new.unwritten(s.now, true).len(), 1);

@@ -138,6 +138,8 @@ struct State {
     /// `local`, `sync` and `session`.
     areas: [Area; 3],
     unwritten: Option<Instant>,
+    /// What there was could not be read, and is still where the next is written to.
+    is_damaged: bool,
     back: Back,
     /// What the page in the background listens to, also while it sleeps.
     heeds: BTreeSet<String>,
@@ -244,6 +246,7 @@ impl Host {
             // What is there and cannot be read is not written over.
             let is_new = kept.is_none();
             let kept = kept.and_then(|t| Json::parse_own(&t, 2 * MAX_KEPT + 3));
+            state.is_damaged = !is_new && kept.is_none();
             for (area, name) in state.areas.iter_mut().zip(AREAS).take(2) {
                 for (key, value) in kept.iter().filter_map(|k| k.get(name)).flat_map(Json::members) {
                     area.insert(key.clone(), (value.clone(), key.len() + value.write().len(), value.count()));
@@ -944,11 +947,13 @@ impl Host {
                 let Json::Object(new) = arg else { return Err("an object is needed".into()) };
                 let new: Vec<(String, Json, usize)> = new.into_iter().map(|(n, v)| (n.len() + v.write().len(), n, v)).map(|(size, n, v)| (n, v, size)).collect();
                 let most = if e.has("unlimitedStorage") { MAX_AREA.1 } else { MAX_AREA.0 };
-                let kept: usize = there.iter().filter(|(n, _)| !new.iter().any(|w| w.0 == **n)).map(|(_, v)| v.1).sum();
+                let names: BTreeSet<&str> = new.iter().map(|w| w.0.as_str()).collect();
+                let stays: Vec<(usize, usize)> = there.iter().filter(|(n, _)| !names.contains(n.as_str())).map(|(_, v)| (v.1, v.2)).collect();
+                let kept: usize = stays.iter().map(|s| s.0).sum();
                 if new.iter().fold(kept, |sum, w| sum.saturating_add(w.2)) > most {
                     return Err("QUOTA_BYTES quota exceeded".into());
                 }
-                let kept: usize = there.iter().filter(|(n, _)| !new.iter().any(|w| w.0 == **n)).map(|(_, v)| v.2).sum();
+                let kept: usize = stays.iter().map(|s| s.1).sum();
                 if at < 2 && new.iter().fold(kept, |sum, w| sum.saturating_add(w.1.count())) > MAX_KEPT {
                     return Err("QUOTA_BYTES quota exceeded: too many values".into());
                 }
@@ -984,6 +989,19 @@ impl Host {
         self.tell(e, "storage.onChanged", vec![told.clone(), text(area)], at < 2, now);
         self.tell(e, &format!("storage.{area}.onChanged"), vec![told], at < 2, now);
         Ok(Json::Null)
+    }
+
+    /// Whether what is kept of this one could not be read, and has to be set aside before anything is
+    /// written. Says so once.
+    pub fn take_damaged(&mut self, id: &str) -> bool {
+        self.states.get_mut(id).is_some_and(|s| std::mem::take(&mut s.is_damaged))
+    }
+
+    /// It could not be set aside.
+    pub fn still_damaged(&mut self, id: &str) {
+        if let Some(s) = self.states.get_mut(id) {
+            s.is_damaged = true;
+        }
     }
 
     /// What is to be written now: the extension, and the text for it. `all` if this is the end.

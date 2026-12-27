@@ -115,8 +115,15 @@ impl Browser {
             return;
         }
         let mut lost = false;
-        for (id, text) in all {
-            lost |= self.home_profile().path().is_some() && self.home_profile().write_own(&id, text.as_bytes()).is_err();
+        let profile = self.home_profile();
+        for (id, text) in all.into_iter().filter(|_| profile.path().is_some()) {
+            if self.house.extend.host.borrow_mut().take_damaged(&id) && profile.set_aside_own(&id).is_err() {
+                // Better nothing new than nothing old.
+                self.house.extend.host.borrow_mut().still_damaged(&id);
+                lost = true;
+                continue;
+            }
+            lost |= profile.write_own(&id, text.as_bytes()).is_err();
         }
         if lost {
             eprintln!("leanium: what an extension has stored could not be written");
