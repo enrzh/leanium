@@ -31,9 +31,15 @@ impl Helper {
     /// have to start itself again for, no other open files, and `errors` as the
     /// place for what it prints.
     pub fn start<S: AsRef<OsStr>>(program: &Path, args: &[S], errors: Option<BorrowedFd<'_>>) -> io::Result<(Helper, UnixStream)> {
+        Helper::start_with(program, args, &[], errors)
+    }
+
+    /// [`start`](Self::start) with these variables more.
+    pub fn start_with<S: AsRef<OsStr>>(program: &Path, args: &[S], more: &[(&str, &str)], errors: Option<BorrowedFd<'_>>) -> io::Result<(Helper, UnixStream)> {
         let (ours, theirs) = UnixStream::pair()?;
         let args: Vec<&OsStr> = args.iter().map(AsRef::as_ref).collect();
-        let process = lean_sys::start_alone(program, &args, lean_sys::ALLOCATOR_ENV, theirs.as_fd(), errors)?;
+        let variables = [lean_sys::ALLOCATOR_ENV, more].concat();
+        let process = lean_sys::start_alone(program, &args, &variables, theirs.as_fd(), errors)?;
         // Our copy of the other end closes here, or nobody would hear that the
         // process is gone.
         Ok((Helper(process), ours))

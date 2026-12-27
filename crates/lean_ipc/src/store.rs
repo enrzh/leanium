@@ -85,7 +85,36 @@ pub enum Keep {
     },
     /// It is gone. What it had begun is undone.
     Leave(u64),
+    /// What is kept of a script of the document, so that it need not be compiled again. The
+    /// answer is [`CODE_NO`], [`CODE_WANTED`], or [`CODE_IS`] with the bytes after it;
+    /// [`Kept::No`] if nothing is ever kept for this document.
+    Code {
+        /// The document.
+        document: u32,
+        /// The script and the engine.
+        key: [u8; 32],
+    },
+    /// A piece of that, to be kept. All pieces of one come one after the other.
+    Made {
+        /// The document.
+        document: u32,
+        /// As with [`Keep::Code`].
+        key: [u8; 32],
+        /// The next bytes.
+        bytes: Vec<u8>,
+        /// It is complete with these.
+        last: bool,
+    },
 }
+
+/// The first byte of an answer to [`Keep::Code`]: there is nothing yet.
+pub const CODE_NO: u8 = 0;
+/// The same, and it is worth keeping.
+pub const CODE_WANTED: u8 = 1;
+/// It follows.
+pub const CODE_IS: u8 = 2;
+/// Longest of what is kept of one script.
+pub const MAX_CODE: usize = 8 << 20;
 
 /// A piece of a question to a database; `about` is the number of the question. There is
 /// one at a time.
@@ -163,6 +192,14 @@ fn area(from: &mut Reader<'_>) -> Result<u8, Fault> {
 
 fn text(from: &mut Reader<'_>, max: usize, what: &'static str) -> Result<String, Fault> {
     from.text(max, what).map(str::to_owned)
+}
+
+fn key(from: &mut Reader<'_>) -> Result<[u8; 32], Fault> {
+    let mut key = [0; 32];
+    for byte in &mut key {
+        *byte = from.u8()?;
+    }
+    Ok(key)
 }
 
 fn piece(from: &mut Reader<'_>) -> Result<Vec<u8>, Fault> {
@@ -258,6 +295,18 @@ impl Keep {
                 to.u8(7);
                 to.u64(*desk);
             }
+            Keep::Code { document, key } => {
+                to.u8(8);
+                to.u32(*document);
+                key.iter().for_each(|b| to.u8(*b));
+            }
+            Keep::Made { document, key, bytes, last } => {
+                to.u8(9);
+                to.u32(*document);
+                key.iter().for_each(|b| to.u8(*b));
+                to.bytes(bytes);
+                to.bool(*last);
+            }
         }
     }
 
@@ -275,6 +324,8 @@ impl Keep {
             5 => Keep::Sync,
             6 => Keep::Desk { desk: from.u64()?, document: from.u32()? },
             7 => Keep::Leave(from.u64()?),
+            8 => Keep::Code { document: from.u32()?, key: key(from)? },
+            9 => Keep::Made { document: from.u32()?, key: key(from)?, bytes: piece(from)?, last: from.bool()? },
             _ => return Err(Fault::Value("what is kept")),
         })
     }

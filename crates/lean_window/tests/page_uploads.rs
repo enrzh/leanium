@@ -56,6 +56,11 @@ fn answer(mut stream: TcpStream, script: &str, cut: &AtomicUsize) {
         return;
     }
     let (status, more, text) = match path.as_str() {
+        // What a form sends as text begins with a name, and its lines end in another way.
+        "/form" => {
+            let is_right = body.len() == LENGTH + 4 && body.starts_with(b"a=") && body[2..].iter().take(LENGTH).all(|b| *b == b'x');
+            ("200 OK", "content-type: text/html", format!("<title>said {}</title>", if is_right { "right".into() } else { format!("{} bytes", body.len()) }))
+        }
         "/" => ("200 OK", "content-type: text/html", PAGE.replace("LENGTH", &LENGTH.to_string()).replace("SCRIPT", script)),
         "/moved" => ("307 Moved", "location: /take", String::new()),
         "/other" => ("303 Other", "location: /take", String::new()),
@@ -116,6 +121,15 @@ fn it_goes_along_where_a_redirect_leads() {
     // This kind of redirect wants the answer only.
     let (title, _) = run("const r = await fetch('/other', { method: 'POST', body: bytes }); say('said ' + await r.text());");
     assert_eq!(title, "said 0 bytes");
+}
+
+/// It is too long for one message to the browser, which makes the request.
+#[test]
+fn a_long_form_leads_the_page_elsewhere() {
+    let (title, _) = run("const f = document.createElement('form'), t = document.createElement('textarea');
+        [f.method, f.action, f.enctype, t.name, t.value] = ['post', '/form', 'text/plain', 'a', 'x'.repeat(bytes.length)];
+        f.append(t); document.documentElement.append(f); f.submit();");
+    assert_eq!(title, "said right");
 }
 
 /// The page is not the one that has to wait for it, and the server hears of the end.

@@ -242,6 +242,14 @@ pub enum Saved {
         /// It takes the place of the page in the history.
         replace: bool,
     },
+    /// The same for a form that is too long for a [`Favor::Post`]: its body follows. The
+    /// one in here is empty.
+    Form {
+        /// The form, with the places of its files in the body that follows.
+        post: Post,
+        /// How many bytes follow.
+        length: u32,
+    },
     /// The next bytes, not none.
     Piece(Vec<u8>),
     /// A file that is not sent, instead of its head. The user is told.
@@ -277,6 +285,11 @@ impl Saved {
                 to.bool(*new_tab);
                 to.bool(*replace);
             }
+            Saved::Form { post, length } => {
+                to.u8(4);
+                to.u32(*length);
+                post.write(to);
+            }
             Saved::Piece(bytes) => {
                 to.u8(1);
                 to.bytes(bytes);
@@ -306,6 +319,14 @@ impl Saved {
                 new_tab: from.bool()?,
                 replace: from.bool()?,
             },
+            4 => {
+                let length = from.u32()?;
+                let post = Post::read(from, Some(length))?;
+                if !post.body.is_empty() {
+                    return Err(Fault::Value("form"));
+                }
+                Saved::Form { post, length }
+            }
             _ => return Err(Fault::Value("saved")),
         })
     }
@@ -542,7 +563,12 @@ impl List {
 impl Post {
     /// Whether all of it can be sent.
     pub fn fits(&self) -> bool {
-        self.url.len() <= MAX_URL && self.kind.len() <= MAX_TITLE && self.body.len() <= MAX_PASTE && self.files.len() <= MAX_FILES
+        self.fits_without_body() && self.body.len() <= MAX_PASTE
+    }
+
+    /// Whether it can be sent if the body goes by itself, see [`Saved::Form`].
+    pub fn fits_without_body(&self) -> bool {
+        self.url.len() <= MAX_URL && self.kind.len() <= MAX_TITLE && self.files.len() <= MAX_FILES
     }
 
     fn write(&self, to: &mut Writer) {
@@ -558,14 +584,16 @@ impl Post {
         to.u32(self.by);
     }
 
-    fn read(from: &mut Reader<'_>) -> Result<Post, Fault> {
+    /// `length`: that of the body, if it comes by itself.
+    fn read(from: &mut Reader<'_>, length: Option<u32>) -> Result<Post, Fault> {
         let (url, kind) = (text(from, MAX_URL)?, text(from, MAX_TITLE)?);
         let body = from.bytes(MAX_PASTE, "form")?.to_vec();
+        let length = length.map_or(body.len(), |l| l as usize);
         let mut last = 0;
         let files = from.list(MAX_FILES, "files", |from| {
             let (at, number) = (from.u32()?, from.u64()?);
             // The body is cut at these places, one after the other.
-            if at < std::mem::replace(&mut last, at) || at as usize > body.len() {
+            if at < std::mem::replace(&mut last, at) || at as usize > length {
                 return Err(Fault::Value("place of a file"));
             }
             Ok((at, number))
@@ -635,7 +663,7 @@ impl Favor {
                 }
                 Favor::Read { file, start, length }
             }
-            3 => Favor::Post(Post::read(from)?),
+            3 => Favor::Post(Post::read(from, None)?),
             4 => Favor::Save { url: text(from, MAX_PASTE)?, name: text(from, MAX_NAME)?, by: from.u32()? },
             5 => Favor::Marks(Marks::read(from)?),
             6 => {

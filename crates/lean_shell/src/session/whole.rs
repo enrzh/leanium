@@ -1,6 +1,8 @@
 //! A document as bytes, to hand it from the process that has fetched it to the
 //! one that shows it.
 
+use lean_ipc::still::Came;
+
 use super::*;
 
 /// Headers of a response that restrict the page.
@@ -117,6 +119,23 @@ impl Arrived {
     /// What the browser judges by when another process shows the document.
     pub fn judge(&self) -> crate::security::Judge {
         crate::security::Judge { security: self.security.clone(), client: self.client.clone() }
+    }
+
+    /// How the user has come here by the link `asked`, for the process that shows it.
+    pub fn came(&self, asked: &str) -> Came {
+        let passage = asked.split_once('#').and_then(|(_, fragment)| find::split_directive(fragment).1).filter(|_| self.may_seek);
+        Came { referrer: self.referrer.clone(), status: self.status, waited: self.security.waited(), passage: passage.map(str::to_owned) }
+    }
+
+    /// In that process.
+    pub fn set_came(&mut self, came: Came) {
+        let now = Instant::now();
+        let began = now.checked_sub(Duration::from_millis(came.waited.into())).unwrap_or(now);
+        self.security.note_navigation(began, came.status);
+        (self.referrer, self.status) = (came.referrer, came.status);
+        if let Some(directive) = came.passage {
+            (self.may_seek, self.passages) = (true, find::passages(&directive));
+        }
     }
 
     /// Whether the page may show notifications: what the browser knows of its origin.

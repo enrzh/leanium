@@ -21,7 +21,7 @@ use super::navigate::{Confinement, FormRules, Initiator};
 use super::origin::{Origin, ReferrerPolicy};
 use super::preloads::Preloads;
 use super::script::ScriptTables;
-use super::timing::Timings;
+use super::timing::{Timings, Watch};
 
 /// Warnings kept per page.
 const MAX_WARNINGS: usize = 200;
@@ -62,6 +62,8 @@ pub struct PageSecurity {
     /// Who it is to the blocker, if its own address does not say so: see
     /// [`party`](Self::party).
     pub(super) party: Option<Url>,
+    /// Where the time of a request goes that is for another process.
+    pub(super) watch: Option<Watch>,
     shared: Arc<Shared>,
 }
 
@@ -148,6 +150,7 @@ impl PageSecurity {
             document: None,
             tally: Arc::new(Tally::of(url)),
             party: None,
+            watch: None,
             shared: Arc::default(),
         }
     }

@@ -102,24 +102,22 @@ mod page {
         result.unwrap_or_else(|e| format!("failed: {e}"))
     }
 
-    /// Everything but fonts, the font service and machine code is closed.
+    /// Everything but fonts, two facts about films and machine code is closed.
     fn profile(home: &str) -> String {
         let home = home.replace('\\', "\\\\").replace('"', "\\\"");
         format!(
             r#"(version 1)
 (deny default)
-(allow process-info* (target self))
 (allow signal (target self))
 (allow sysctl-read
   (sysctl-name "hw.pagesize") (sysctl-name "hw.pagesize_compat") (sysctl-name "hw.ncpu") (sysctl-name "hw.memsize")
   (sysctl-name-prefix "hw.optional.arm."))
-(allow file-read*
-  (literal "/") (literal "/dev/null") (literal "/dev/random") (literal "/dev/urandom")
-  (subpath "/System/Library") (subpath "/usr/lib") (subpath "/usr/share")
-  (subpath "/private/var/db/timezone")
-  (subpath "/Library/Fonts") (subpath "{home}/Library/Fonts"))
-(allow file-map-executable (subpath "/System/Library") (subpath "/usr/lib"))
-(allow mach-lookup (global-name "com.apple.fonts") (global-name "com.apple.FontObjectsServer"))
+(allow file-read-data file-read-metadata
+  (literal "/dev/urandom") (literal "/System/Library/CoreServices/SystemVersion.plist")
+  (subpath "/System/Library/Video")
+  (subpath "/System/Library/Fonts") (subpath "/Library/Fonts") (subpath "{home}/Library/Fonts")
+  (literal "/System/Library/AssetsV2")
+  (regex #"^/System/Library/AssetsV2/com_apple_MobileAsset_Font[0-9]+(/|$)"))
 (allow dynamic-code-generation)
 "#
         )
@@ -192,14 +190,13 @@ mod page {
         ]
     }
 
-    /// Whether font files can be read, and what the font service says.
+    /// Whether font files can be read. The browser asks the font service.
     fn fonts() -> String {
         let read = |name: &str| fs::File::open(name).and_then(|mut f| f.read_exact(&mut [0; 4])).is_ok();
         let files = fs::read_dir("/System/Library/Fonts").map_or(0, |d| {
             d.flatten().filter(|e| e.path().is_file() && read(&e.path().to_string_lossy())).count()
         });
-        let service = lean_sys::fallback_font("\u{6F22}", None);
-        format!("{files} files, for a Chinese sign {}", service.as_deref().unwrap_or("nothing"))
+        format!("{files} files")
     }
 }
 

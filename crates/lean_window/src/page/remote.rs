@@ -39,7 +39,6 @@
 //! * show what the page has painted behind it: where its document paints nothing, there
 //!   is the color of the page. The page would have to paint and send a third picture of
 //!   each row, without the frame;
-//! * send a form with files to another page;
 //! * be printed with its own style sheets for paper: it looks as on the screen, see
 //!   `remote/far/print.rs`;
 //! * lead other frames of the page than itself elsewhere;
@@ -239,7 +238,10 @@ pub(super) fn start_program(program: &PageProgram, instance: u32, wanted: impl F
     let (said, errors) = std::io::pipe().map_err(told)?;
     let flag = program.webgl.then_some("--webgl");
     let args: Vec<&str> = flag.into_iter().chain(program.languages.iter().map(String::as_str)).collect();
-    let (helper, socket) = Helper::start(&path, &args, Some(errors.as_fd())).map_err(told)?;
+    // Behind its fence it cannot look itself. Script may know it in any case.
+    let zone = lean_sys::time_zone();
+    let zone: Vec<_> = zone.iter().map(|name| ("TZ", name.as_str())).collect();
+    let (helper, socket) = Helper::start_with(&path, &args, &zone, Some(errors.as_fd())).map_err(told)?;
     // Else the pipe would not end with the process.
     drop(errors);
     let thread = std::thread::Builder::new().name("page errors".into()).stack_size(64 << 10);
@@ -1202,6 +1204,7 @@ pub(super) fn show(
     let (tally, hides) = (judge.tally(), judge.hides());
     let most = arrived.most_bytes();
     let notifications = arrived.notifications() as u8;
+    let came = arrived.came(&to.url);
     let (mut whole, body) = arrived.into_parts(most)?;
     if cancel.is_cancelled() {
         return Ok(());
@@ -1233,6 +1236,7 @@ pub(super) fn show(
         images: shared.session.load.load_images,
         freeze_after: u32::try_from(shared.session.freeze_after.as_millis()).unwrap_or(u32::MAX),
         hides,
+        came,
     }))?;
     let coming = coming::Coming::start(None, body, process.port.clone(), process.arriving.clone(), mailbox.clone(), false, |part| match part {
         coming::Part::Bytes(bytes) => (0, Down::Data(bytes)),

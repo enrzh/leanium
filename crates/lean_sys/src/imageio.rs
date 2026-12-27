@@ -4,11 +4,11 @@
 
 use crate::PageVec;
 
-/// Whether the system reads AVIF. Asked once, on first use. `false` on systems
-/// other than macOS.
+/// Whether the system reads AVIF: macOS does from 13 on. Every page asks, and only what
+/// decodes has to start ImageIO, which takes 160 KB of each process.
 pub fn reads_avif() -> bool {
     static READS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *READS.get_or_init(imp::reads_avif)
+    *READS.get_or_init(|| crate::aac::macos().is_some_and(|v| v >= 13))
 }
 
 /// The first picture of an AVIF file, turned and cut as the file says, drawn
@@ -25,10 +25,6 @@ pub fn decode_avif(data: &[u8], width: u32, height: u32, most: u64) -> Option<Pa
 
 #[cfg(not(target_os = "macos"))]
 mod imp {
-    pub fn reads_avif() -> bool {
-        false
-    }
-
     pub fn decode_avif(_: &[u8], _: u32, _: u32, _: u64) -> Option<crate::PageVec<u8>> {
         None
     }
@@ -42,6 +38,7 @@ mod imp {
 
     type Ref = *const c_void;
 
+    #[cfg(test)]
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct Range {
@@ -80,7 +77,9 @@ mod imp {
         static kCFTypeDictionaryValueCallBacks: Callbacks;
         fn CFRelease(object: Ref);
         fn CFEqual(one: Ref, other: Ref) -> u8;
+        #[cfg(test)]
         fn CFArrayGetCount(array: Ref) -> isize;
+        #[cfg(test)]
         fn CFArrayContainsValue(array: Ref, range: Range, value: Ref) -> u8;
         fn CFDataCreate(allocator: Ref, bytes: *const u8, len: isize) -> Ref;
         fn CFStringCreateWithBytes(allocator: Ref, bytes: *const u8, len: isize, encoding: u32, external: u8) -> Ref;
@@ -105,6 +104,7 @@ mod imp {
         static kCGImageSourceThumbnailMaxPixelSize: Ref;
         static kCGImagePropertyPixelWidth: Ref;
         static kCGImagePropertyPixelHeight: Ref;
+        #[cfg(test)]
         fn CGImageSourceCopyTypeIdentifiers() -> Ref;
         fn CGImageSourceCreateWithData(data: Ref, options: Ref) -> Ref;
         fn CGImageSourceGetType(source: Ref) -> Ref;
@@ -177,6 +177,8 @@ mod imp {
         }
     }
 
+    /// What the system says itself.
+    #[cfg(test)]
     pub fn reads_avif() -> bool {
         objc2::rc::autoreleasepool(|_| {
             let Some(avif) = avif_type() else {
@@ -268,5 +270,13 @@ mod imp {
             CGContextDrawImage(context.get(), all, image.get());
         }
         Some(out)
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    #[test]
+    fn the_version_says_what_the_system_says() {
+        assert_eq!(super::reads_avif(), super::imp::reads_avif());
     }
 }

@@ -8,6 +8,7 @@
 //! | the numbers of its own   | they name nothing but what it has opened itself      |
 //! | keys, values             | they are strings in JSON, as others read them; script of that origin could have written them. The area has its limit |
 //! | cookies                  | script of that origin could have set them. The jar has its limit |
+//! | compiled scripts         | they go to no other site, nor to frames of this one on pages of another. A process that was taken over can leave there what takes over the next one of its site, which has nothing that it had not itself. [`MAX_CODES`] for each process, and the cache has its limit |
 //!
 //! Cookies and storage areas are done on the thread that reads from the process, so
 //! that all of it is done before anything that the process says later: a page may write
@@ -20,12 +21,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 
 use lean_ipc::still::Down;
-use lean_ipc::store::{Change, Cookies, Keep, Kept, Note, Query, MAX_CHANGE, MAX_PIECE, MAX_QUERY};
+use lean_ipc::store::{Change, Cookies, Keep, Kept, Note, Query, CODE_IS, CODE_NO, CODE_WANTED, MAX_CHANGE, MAX_CODE, MAX_PIECE, MAX_QUERY};
+use lean_js::{CodeCache, CodeCacheKey};
 use lean_net::{registrable_domain, CookieWatch, MemoryCookieJar};
 use lean_style::Url;
 
 use super::databases::{self, Order};
 use super::{Share, Taken};
+use crate::codestore::SiteCode;
 use crate::script_host::{whose, Bell};
 use crate::security::{Documents, Judge, ScriptContext};
 use crate::web_storage::{Ear, TabStorage, WebStorage};
@@ -37,6 +40,9 @@ const MAX_EARS: usize = 2048;
 /// the documents read the area again.
 const MAX_NEWS: usize = 32 << 20;
 const MAX_ALL_NEWS: usize = 256 << 20;
+
+/// Bytes of compiled scripts that one process may have kept.
+const MAX_CODES: usize = 32 << 20;
 
 static ALL_NEWS: LazyLock<Share> = LazyLock::new(|| Share::new(MAX_ALL_NEWS));
 
@@ -150,6 +156,17 @@ struct Coming {
     is_refused: bool,
 }
 
+/// The compiled scripts of the site of the process.
+struct Codes {
+    site: String,
+    /// `None` if nothing is kept.
+    code: Option<SiteCode>,
+    /// The one of which pieces have come.
+    coming: Option<([u8; 32], Vec<u8>)>,
+    /// How much more it may send.
+    left: usize,
+}
+
 /// What the browser keeps for one page process.
 pub struct Keeper {
     documents: Arc<Documents>,
@@ -168,6 +185,7 @@ pub struct Keeper {
     query: Coming,
     /// To the thread with the databases, and whether that has a question to answer.
     desks: Option<(mpsc::SyncSender<Order>, Arc<AtomicBool>)>,
+    codes: Option<Codes>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -228,7 +246,7 @@ impl Keeper {
         static LAST: AtomicUsize = AtomicUsize::new(0);
         // 0 is that of the browser itself.
         let process = LAST.fetch_add(1, Ordering::Relaxed) + 1;
-        Keeper { documents, tab, tell: Arc::new(tell), process, cookies: None, ears: HashMap::new(), change: Vec::new(), bells: None, room: ALL_NEWS.part(MAX_NEWS), query: Coming::default(), desks: None }
+        Keeper { documents, tab, tell: Arc::new(tell), process, cookies: None, ears: HashMap::new(), change: Vec::new(), bells: None, room: ALL_NEWS.part(MAX_NEWS), query: Coming::default(), desks: None, codes: None }
     }
 
     /// Does what the process wants. After an error it is not to be listened to any more.
@@ -306,6 +324,21 @@ impl Keeper {
                     self.order(Order::Leave(desk))?;
                 }
             }
+            // From the disk, as with one process, where script waits for it as well.
+            Keep::Code { document, key } => {
+                let found = self.codes(document).and_then(|c| c.code.as_mut()).map(|code| code.get(&CodeCacheKey::of_bytes(key)));
+                match found {
+                    None => (self.tell)(about, Down::Kept(Kept::No)),
+                    Some(CodeCache::Skip) => answer(&self.tell, about, &[CODE_NO]),
+                    Some(CodeCache::Wanted) => answer(&self.tell, about, &[CODE_WANTED]),
+                    Some(CodeCache::Bytes(bytes)) => answer(&self.tell, about, &[&[CODE_IS][..], &bytes[..]].concat()),
+                };
+            }
+            Keep::Made { document, key, bytes, last } => {
+                if let Some(codes) = self.codes(document) {
+                    codes.take(key, &bytes, last)?;
+                }
+            }
         }
         Ok(())
     }
@@ -340,6 +373,21 @@ impl Keeper {
             return Err("two questions to databases at a time".into());
         }
         self.order(Order::Ask(about, query.desk, ask, room))
+    }
+
+    /// The compiled scripts of a document: those of the site of the first one that has asked. All
+    /// that may have some are of one site. `None` for a frame on a page of another site.
+    fn codes(&mut self, document: u32) -> Option<&mut Codes> {
+        let judge = self.documents.get(document)?;
+        let origin = judge.security.origin();
+        if judge.security.is_third_party() || origin.is_opaque() {
+            return None;
+        }
+        let site = origin.site();
+        let codes = self.codes.get_or_insert_with(|| {
+            Codes { site: site.clone(), code: SiteCode::open(judge.client.profile(), origin), coming: None, left: MAX_CODES }
+        });
+        (codes.site == site).then_some(codes)
     }
 
     /// Leaves something to the thread with the databases, which may wait for the disk. If it
@@ -408,6 +456,31 @@ impl Keeper {
         thread.spawn(lean_sys::same_job(move || work(&theirs, &tell))).map_err(|e| e.to_string())?;
         self.bells = Some(Ringer(bells.clone()));
         Ok(bells)
+    }
+}
+
+impl Codes {
+    /// Takes a piece of a compiled script, and has it written when it is complete.
+    fn take(&mut self, key: [u8; 32], bytes: &[u8], last: bool) -> Result<(), String> {
+        let (of, all) = self.coming.get_or_insert_with(|| (key, Vec::new()));
+        if *of != key || all.len().saturating_add(bytes.len()) > MAX_CODE {
+            return Err("compiled scripts that are mixed up".into());
+        }
+        // What is too much is read and not kept.
+        match self.left.checked_sub(bytes.len()).filter(|_| self.code.is_some()) {
+            Some(left) => {
+                self.left = left;
+                all.extend_from_slice(bytes);
+            }
+            None => (self.left, *all) = (0, Vec::new()),
+        }
+        if let Some((_, all)) = last.then(|| self.coming.take()).flatten() {
+            if let Some(code) = self.code.as_mut().filter(|_| self.left > 0 && !all.is_empty()) {
+                code.put(&CodeCacheKey::of_bytes(key), all);
+                code.save_later();
+            }
+        }
+        Ok(())
     }
 }
 

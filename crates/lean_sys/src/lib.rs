@@ -96,6 +96,7 @@ mod trouble;
 pub mod video;
 mod watch;
 mod who;
+mod zone;
 #[cfg(target_os = "macos")]
 pub use access::{accesskit, WindowReader};
 pub use alone::{start_alone, Process};
@@ -132,6 +133,7 @@ pub use menu_bar::covered_by_menu_bar;
 #[cfg(target_os = "macos")]
 pub use title_row::{click_count, double_click_action, keep_no_state, RowAction, TitleButtons};
 pub use place::{locate, Place};
+pub use zone::time_zone;
 pub use power::keep_screen_on;
 #[cfg(target_os = "macos")]
 pub use print::{print_sheets, DrawSheet};

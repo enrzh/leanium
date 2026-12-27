@@ -141,7 +141,8 @@ anything (`lean_sys::fence`). What they send is checked and bounded by `lean_ipc
   its scripts, layout and raster of one page. It has no network, no profile
   and no cookies. The browser fetches for it and applies the rules of the
   security layer itself (`lean_ipc::want`, `lean_window::page::remote`). The browser also
-  asks the font service of the system for it (`lean_paint::ask_through`), and it links no
+  asks the font service of the system for it (`lean_paint::ask_through`), names the time zone (`TZ`), which
+  the process cannot look up behind its fence, and keeps its compiled scripts (`lean_shell::far::Keeper`). It links no
   AppKit (`lean_window/build.rs`): each would cost memory in every process. It has the
   connections of WebSockets, starts the decoders and opens the loudspeakers for it
   (`lean_window::page::help`, `lean_shell::far`), and asks the user: lists, files,
@@ -156,9 +157,8 @@ anything (`lean_sys::fence`). What they send is checked and bounded by `lean_ipc
   the page, up to four deep (`remote/far/nest.rs`). Whether it may fill the screen is judged in the
   browser for all that is around it, and Esc needs no process (`remote/far/screen.rs`). A page shares its limits for requests, sockets,
   loudspeakers and decoders with these frames. Scrollbars of boxes and the
-  controls of players go to the window as marks (`lean_ipc::favor::Marks`). What
-  does not work there yet: frames of another site inside of a frame of the same one
-  (they stay empty), and in those of another site printing. Fixed and sticky boxes are pictures of their own
+  controls of players go to the window as marks (`lean_ipc::favor::Marks`). When a tab in the background
+  has stopped, the processes of its frames end if nothing is lost with them (`remote/far/turns.rs`). Fixed and sticky boxes are pictures of their own
   (`pads.rs`, `lean_ipc::pad`, `remote/pads.rs`), which become the layers of the scene. The list is at the top
   of `remote.rs`. Whether pages get processes is said by `--page-processes` or
   `--one-process`, else by the settings, else by `PAGE_PROCESSES` in

@@ -21,6 +21,38 @@ use lean_net::{BlobLimits, ClearWhat, Client, Profile, ProfileError, ProfileMode
 
 use crate::security::Origin;
 
+/// Where a document has its code caches.
+pub(crate) enum PageCode {
+    /// Here.
+    Own(SiteCode),
+    /// This is a page process, and the browser has them. It knows the document by this number.
+    Far(u32),
+}
+
+impl PageCode {
+    /// `None` if the document has none and wants none, now and later.
+    pub fn get(&mut self, key: &CodeCacheKey) -> Option<CodeCache> {
+        match self {
+            PageCode::Own(site) => Some(site.get(key)),
+            PageCode::Far(document) => crate::far::keep::code(*document, key),
+        }
+    }
+
+    pub fn put(&mut self, key: &CodeCacheKey, bytes: Vec<u8>) {
+        match self {
+            PageCode::Own(site) => site.put(key, bytes),
+            PageCode::Far(document) => crate::far::keep::put_code(*document, key, &bytes),
+        }
+    }
+
+    /// Writes down what was made. The browser does that by itself.
+    pub fn save(&mut self) {
+        if let PageCode::Own(site) = self {
+            site.save();
+        }
+    }
+}
+
 /// The caches, and the lists of what was seen. Two namespaces, so that the lists
 /// are not driven out by the caches.
 const CODE: &str = "code";
@@ -85,6 +117,13 @@ impl SiteCode {
         if self.writes && len <= LIMITS.max_blob_bytes && held + len <= LIMITS.max_partition_bytes {
             self.made.push((key.to_string(), bytes));
         }
+    }
+
+    /// [`save`](Self::save) on a thread of its own, so that nobody waits for the disk.
+    pub fn save_later(&mut self) {
+        let part = SiteCode { profile: self.profile.clone(), site: self.site.clone(), writes: self.writes, seen: None, new: Vec::new(), made: std::mem::take(&mut self.made) };
+        // It writes when it is dropped, also if there is no thread.
+        let _ = std::thread::Builder::new().name("page code".into()).stack_size(256 << 10).spawn(move || drop(part));
     }
 
     /// Writes down what was made and seen since the last call. Errors are of no

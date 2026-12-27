@@ -104,7 +104,7 @@ use crate::fonts;
 use crate::canvas::SharedCanvases;
 use crate::images::{self, asset_fetcher, font_job, image_job, Asset, AssetFetcher, Body};
 use crate::incremental::{for_layout, Look, MANY_CHANGES};
-use crate::codestore::SiteCode;
+use crate::codestore::{PageCode, SiteCode};
 use crate::options::{Budget, LoadOptions, Viewport};
 use crate::page::{PageError, PendingFont, ResourceError};
 use crate::paper_text::Texts;
@@ -117,7 +117,7 @@ use crate::scripts::live::Live;
 use crate::scripts::loading::{Advance, Loading, Start};
 use crate::scripts::{DriverInput, Step};
 use crate::security::{
-    Ahead, Embedding, Initiator, PageSecurity, Policy, ReferrerPolicy, ScriptContext, SubresourceRequest,
+    document_of, Ahead, Embedding, Initiator, PageSecurity, Policy, ReferrerPolicy, ScriptContext, SubresourceRequest,
 };
 use crate::shadow::{above, around, below, is_connected as connected, walk_shown};
 use crate::svg::Drawings;
@@ -1419,7 +1419,11 @@ impl<'a> PageSession<'a> {
             services.canvases = drawn;
         }
         services.group = if third { seat.group.strangers.clone() } else { options.group.clone() };
-        services.code = SiteCode::open(client.profile(), security.origin()).filter(|_| !third);
+        services.code = match document_of(&security).filter(|_| crate::far::line().is_some()) {
+            _ if third || security.origin().is_opaque() => None,
+            Some(document) => Some(PageCode::Far(document)),
+            None => SiteCode::open(client.profile(), security.origin()).map(PageCode::Own),
+        };
         services.profile = Some(client.profile().clone());
         services.hiding = crate::blocker::Hiding::new(client.profile());
         services.frames.seat = seat.clone();

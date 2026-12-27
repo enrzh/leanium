@@ -403,6 +403,8 @@ fn client() -> Client {
 /// Runs a service worker until the browser ends this process. The worker asks for nothing
 /// here: its requests are reports.
 fn work(first: Piece, port: &Port, messages: &Messages) -> Result<(), String> {
+    // It shows no text, and behind the fence the system does not answer.
+    lean_paint::ask_through(|_, _| None);
     let line = port.clone();
     far::connect(move |about, message| send(&line, about, message).is_ok());
     let says = port.clone();
@@ -471,6 +473,7 @@ fn show(open: Open, body: Supplied, port: &Port, (messages, bell): (&Messages, m
     let fragment = open.made.as_ref().unwrap_or(&open.url).split_once('#').map(|(_, f)| f.to_owned());
     let whole = Whole { url: open.url, made: open.made, kind: open.kind, charset: open.charset, headers: open.headers, sandbox: open.sandbox, bytes: Vec::new() };
     let mut arrived = Arrived::from_supply(&client, whole, body, options)?;
+    arrived.set_came(open.came);
     let judge = arrived.judge();
     judge.expect_hiding(open.hides);
     connect(&judge, port, requests.clone());
@@ -768,6 +771,11 @@ impl Page<'_, '_> {
                 Outgoing::Lost { name, by, large } => send(self.port, self.command, Up::Saved(Saved::Lost { name, by, large }))?,
                 Outgoing::Page(page) => {
                     for part in page.told() {
+                        send(self.port, self.command, Up::Saved(part))?;
+                    }
+                }
+                Outgoing::Form(post) => {
+                    for part in favors::form_told(post) {
                         send(self.port, self.command, Up::Saved(part))?;
                     }
                 }

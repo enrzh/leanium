@@ -11,7 +11,8 @@ use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use lean_ipc::still::Up;
-use lean_ipc::store::{Change, Cookies, Keep, Kept, Note, Query, MAX_CHANGE, MAX_COOKIE, MAX_PIECE, MAX_QUERY, MAX_URL, WINDOW};
+use lean_ipc::store::{Change, Cookies, Keep, Kept, Note, Query, CODE_IS, CODE_NO, CODE_WANTED, MAX_CHANGE, MAX_CODE, MAX_COOKIE, MAX_PIECE, MAX_QUERY, MAX_URL, WINDOW};
+use lean_js::{CodeCache, CodeCacheKey};
 
 use super::{line, Line};
 use crate::web_storage::Ear;
@@ -191,6 +192,33 @@ pub(crate) fn set_cookie(document: u32, url: &str, cookie: &str) {
     }
     let size = url.len() + cookie.len();
     tell(line, &mut unheard, Keep::SetCookie { document, url: url.to_owned(), cookie: cookie.to_owned() }, size);
+}
+
+/// What the browser keeps of a script, so that it need not be compiled. `None` if it never
+/// keeps anything for this document, or is gone.
+pub(crate) fn code(document: u32, key: &CodeCacheKey) -> Option<CodeCache> {
+    let line = line()?;
+    let answer = ask(|number| line.send(number, Up::Keep(Keep::Code { document, key: *key.as_bytes() })))?;
+    match answer.split_first()? {
+        (&CODE_IS, bytes) => Some(CodeCache::Bytes(bytes.into())),
+        (&CODE_WANTED, _) => Some(CodeCache::Wanted),
+        (&CODE_NO, _) => Some(CodeCache::Skip),
+        _ => None,
+    }
+}
+
+/// Has the browser keep that.
+pub(crate) fn put_code(document: u32, key: &CodeCacheKey, bytes: &[u8]) {
+    let Some(line) = line().filter(|_| !bytes.is_empty() && bytes.len() <= MAX_CODE) else { return };
+    // Held for all pieces, so that no other thread sends some of its own in between.
+    let mut unheard = lock(&UNHEARD);
+    let mut pieces = bytes.chunks(MAX_PIECE).peekable();
+    while let Some(piece) = pieces.next() {
+        let made = Keep::Made { document, key: *key.as_bytes(), bytes: piece.to_vec(), last: pieces.peek().is_none() };
+        if !tell(line, &mut unheard, made, piece.len()) {
+            return;
+        }
+    }
 }
 
 /// The two storage areas of a document.

@@ -51,11 +51,13 @@ impl Codec {
 /// cannot ask the sound service.
 pub fn decodes_vorbis() -> bool {
     static KNOWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *KNOWN.get_or_init(|| {
-        let told = "/System/Library/CoreServices/SystemVersion.plist";
-        cfg!(target_os = "macos")
-            && std::fs::read_to_string(told).is_ok_and(|t| major(&t).is_some_and(|v| v >= 27))
-    })
+    *KNOWN.get_or_init(|| macos().is_some_and(|v| v >= 27))
+}
+
+/// The version of macOS, the first number of it.
+pub(crate) fn macos() -> Option<u32> {
+    let told = "/System/Library/CoreServices/SystemVersion.plist";
+    std::fs::read_to_string(told).ok().filter(|_| cfg!(target_os = "macos")).and_then(|t| major(&t))
 }
 
 /// The first number of the version of the system.

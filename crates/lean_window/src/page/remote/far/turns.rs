@@ -15,6 +15,9 @@
 //! Script can post forms and play sounds, so for another tab a page in the background keeps
 //! only [`KEPT`] such processes: first those that the user has used, the last one longest. If
 //! that is not enough for the tab in view it is fewer after some time, and at last none.
+//!
+//! When a tab in the background has stopped, the processes of its frames end as well, see
+//! [`Far::rest`]: each costs some megabytes, and most are of advertisements.
 
 use std::cmp::Reverse;
 use std::sync::Weak;
@@ -236,6 +239,23 @@ impl Far {
         if let Some(site) = site {
             self.put_away(site);
         }
+    }
+
+    /// The page has stopped, and nobody looks at it. Ends each process with nothing to lose
+    /// whose frames the user will see again, which has them fetched: one that is nowhere on
+    /// the page is there for its script. So may be one that has had letters with others.
+    pub(in crate::page::remote) fn rest(&mut self) {
+        if self.in_view || self.job.is_some() {
+            return;
+        }
+        let is_box = |number: u32| self.whole(number).is_some_and(|w| w.bounds()[2] > 1.0 && w.bounds()[3] > 1.0);
+        let may = |number: u32| is_box(number) && self.loss(number).is_none() && !self.frames.iter().any(|(n, f)| f.wrote && self.is_within(*n, number));
+        let ends = |site: &Site| {
+            let mut own = self.frames.iter().filter(|(_, f)| f.site == Some(site.number)).peekable();
+            own.peek().is_some() && own.all(|(n, f)| f.open && may(*n))
+        };
+        let gone: Vec<u32> = self.sites.iter().filter(|s| ends(s)).map(|s| s.number).collect();
+        gone.into_iter().for_each(|site| self.put_away(site));
     }
 
     /// The process with the least to lose, if there are more than so many that have something.

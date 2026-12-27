@@ -540,3 +540,100 @@ fn orders_for_databases_wait() {
     assert!(answered(&said, 6).is_some());
     assert_eq!(names(&mut page, &said, 1), 0);
 }
+
+/// A profile on the disk that is gone afterwards.
+struct Shelf(std::path::PathBuf);
+
+impl Shelf {
+    fn new(name: &str) -> Shelf {
+        Shelf(std::env::temp_dir().join(format!("leanium-codes-{name}-{}", std::process::id())))
+    }
+
+    fn client(&self) -> Arc<Client> {
+        let profile = Some(lean_net::Profile::open(&self.0).unwrap());
+        Arc::new(Client::new(ClientConfig { profile, ..ClientConfig::default() }))
+    }
+}
+
+impl Drop for Shelf {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// What a process hears of a compiled script of its first document.
+fn compiled(keeper: &mut Keeper, said: &Said, key: u8) -> Option<Vec<u8>> {
+    keeper.take(9, Keep::Code { document: FIRST, key: [key; 32] }).unwrap();
+    answered(said, 9)
+}
+
+fn made(key: u8, bytes: &[u8], last: bool) -> Keep {
+    Keep::Made { document: FIRST, key: [key; 32], bytes: bytes.to_vec(), last }
+}
+
+#[test]
+fn a_script_seen_twice_is_kept_compiled_for_its_site_only() {
+    let dir = Shelf::new("twice");
+    let client = dir.client();
+    let tab = TabStorage::default();
+    {
+        let (mut first, said) = keeper(judge(&client, "https://a.test/", &[]), &tab);
+        assert_eq!(compiled(&mut first, &said, 1), Some(vec![CODE_NO]));
+    }
+    let (mut second, said) = keeper(judge(&client, "https://www.a.test/x", &[]), &tab);
+    assert_eq!(compiled(&mut second, &said, 1), Some(vec![CODE_WANTED]));
+    second.take(0, made(1, b"com", false)).unwrap();
+    second.take(0, made(1, b"piled", true)).unwrap();
+    // A thread writes it.
+    let start = std::time::Instant::now();
+    while compiled(&mut second, &said, 1).unwrap() != [&[CODE_IS][..], b"compiled"].concat() {
+        assert!(start.elapsed() < Duration::from_secs(10), "it is not written");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let page = judge(&client, "https://b.test/", &[]);
+    let (mut other, heard) = keeper(page, &tab);
+    assert_eq!(compiled(&mut other, &heard, 1), Some(vec![CODE_NO]));
+    // Neither a frame of the site on a page of another one nor a box has any.
+    let page = judge(&client, "https://b.test/", &[]);
+    let security = Embedding::new(&page.security, None).document(&Url::parse("https://a.test/").unwrap(), &[], None);
+    let boxed = judge(&client, "https://a.test/", &[("content-security-policy", "sandbox allow-scripts")]);
+    for none in [Judge { security, client: client.clone() }, boxed] {
+        let (mut none, heard) = keeper(none, &tab);
+        assert_eq!(compiled(&mut none, &heard, 1), None);
+        none.take(0, made(1, b"theirs", true)).unwrap();
+    }
+    assert!(compiled(&mut second, &said, 1).unwrap().ends_with(b"compiled"));
+}
+
+#[test]
+fn a_private_window_keeps_no_compiled_scripts() {
+    let (mut keeper, said) = keeper(judge(&client(), "https://a.test/", &[]), &TabStorage::default());
+    assert_eq!(compiled(&mut keeper, &said, 1), None);
+    keeper.take(0, made(1, b"x", true)).unwrap();
+    assert_eq!(compiled(&mut keeper, &said, 1), None);
+}
+
+#[test]
+fn compiled_scripts_have_a_limit() {
+    let dir = Shelf::new("limit");
+    let client = dir.client();
+    let new = || keeper(judge(&client, "https://a.test/", &[]), &TabStorage::default());
+    let (mut mixed, _said) = new();
+    mixed.take(0, made(1, b"x", false)).unwrap();
+    assert!(mixed.take(0, made(2, b"x", true)).is_err());
+    let (mut long, _said) = new();
+    let piece = vec![7; MAX_PIECE];
+    let fit = MAX_CODE / MAX_PIECE;
+    for _ in 0..fit {
+        long.take(0, made(1, &piece, false)).unwrap();
+    }
+    assert!(long.take(0, made(1, &piece, false)).is_err());
+
+    // More than all of it is read, and not kept.
+    let mut codes = Codes { site: "a.test".into(), code: SiteCode::open(client.profile(), judge(&client, "https://a.test/", &[]).security.origin()), coming: None, left: 3 };
+    codes.take([1; 32], b"four", true).unwrap();
+    assert!(codes.left == 0 && codes.coming.is_none());
+    codes.take([1; 32], b"x", false).unwrap();
+    assert!(codes.coming.as_ref().is_some_and(|(_, all)| all.is_empty()));
+}

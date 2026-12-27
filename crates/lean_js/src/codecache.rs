@@ -29,6 +29,11 @@ impl CodeCacheKey {
         CodeCacheKey(hash.finalize().into())
     }
 
+    /// The key with these bytes, as another process has named it.
+    pub fn of_bytes(bytes: [u8; 32]) -> CodeCacheKey {
+        CodeCacheKey(bytes)
+    }
+
     /// The bytes of the key.
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
