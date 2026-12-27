@@ -88,7 +88,7 @@ fn text_is_put_on_the_clipboard_after_a_click() {
     eval(
         &mut js,
         "said = []; say(c.writeText('a')); say(c.write([new ClipboardItem({ 'text/plain': Promise.resolve('b') })]));
-         say(c.write([new ClipboardItem({ 'text/html': 'c' })])); say(c.writeText())",
+         say(c.write([new ClipboardItem({ 'text/xml': 'c' })])); say(c.writeText())",
     );
     let asked = std::mem::take(&mut *host.1.borrow_mut());
     let texts: Vec<_> = asked.iter().map(|(_, what)| what.clone()).collect();
@@ -239,4 +239,42 @@ fn a_film_for_the_small_window() {
         ("v.onenterpictureinpicture", "null"),
     ]);
     assert!(host.1.borrow().is_empty());
+}
+
+#[test]
+fn rich_clipboard_uses_one_activation_and_one_grant() {
+    let (mut js, host) = runtime(Permission::Denied);
+    eval(
+        &mut js,
+        "c = navigator.clipboard; result = ''; read = () => c.read().then(async ([item]) => {
+        result = [item.types.join(), await (await item.getType('text/html')).text(),
+                  (await (await item.getType('image/png')).bytes()).join()].join('|');
+    }, e => result = e.name); read()",
+    );
+    check(&mut js, &[
+        ("result", "NotAllowedError"),
+        ("['text/plain','text/html','image/png','image/jpeg'].map(ClipboardItem.supports).join()", "true,true,true,false"),
+    ]);
+    assert!(host.1.borrow().is_empty());
+    click(&mut js);
+    eval(&mut js, "result = ''; c.write([new ClipboardItem({
+        'text/plain': Promise.resolve('Hi'), 'text/html': Promise.resolve(new Blob(['<b>Hi</b>'], {type:'text/html'})),
+        'image/png': Promise.resolve(new Blob([new Uint8Array([0,255])], {type:'image/png'}))
+    })]).then(() => result = 'written', e => result = e.name)");
+    let (id, ask) = host.1.borrow_mut().remove(0);
+    let data = "SGk=\nPGI+SGk8L2I+\nAP8=";
+    assert_eq!(ask, PermissionAsk::WriteRich(data.into()));
+    js.permission_answered(id, Some(""));
+    check(&mut js, &[("result", "written")]);
+    eval(&mut js, "read(); read()");
+    let (id, ask) = host.1.borrow_mut().remove(0);
+    assert_eq!(ask, PermissionAsk::ReadRich);
+    assert!(host.1.borrow().is_empty());
+    check(&mut js, &[("result", "NotAllowedError")]);
+    js.permission_answered(id, Some(data));
+    eval(&mut js, "0");
+    check(
+        &mut js,
+        &[("result", "text/plain,text/html,image/png|<b>Hi</b>|0,255")],
+    );
 }

@@ -956,6 +956,7 @@
   });
   section('Clipboard ClipboardItem', () => {
     const Blob = the('Blob');
+    const formats = ['text/plain', 'text/html', 'image/png'];
     class ClipboardItem {
       #items = new Map(); #style;
       constructor(items, { presentationStyle = 'unspecified' } = {}) {
@@ -968,9 +969,9 @@
       async getType(type) {
         if (!this.#items.has(type = `${type}`)) throw new DOMException(`the item has no ${type}`, 'NotFoundError');
         const data = await this.#items.get(type);
-        return data instanceof Blob ? data : new Blob(each([`${data}`]), { type });
+        return internals.isBlob(data) ? data : new Blob(each([`${data}`]), { type });
       }
-      static supports(type) { return `${type}`.toLowerCase() === 'text/plain'; }
+      static supports(type) { return listIndexOf(formats, `${type}`.toLowerCase()) >= 0; }
     }
     tag(ClipboardItem);
     const refused = () => new DOMException('the page may not use the clipboard', 'NotAllowedError');
@@ -985,13 +986,35 @@
         if (await permissions().ask(4, `${text}`) === null) throw refused();
       }
       async write(items) {
-        items = [...each(pageSequence(items))];
-        if (items.length !== 1 || !(items[0] instanceof ClipboardItem) || !items[0].types.includes('text/plain')) throw refused();
-        await this.writeText(await (await items[0].getType('text/plain')).text());
+        let item;
+        for (const candidate of each(pageSequence(items))) {
+          if (item !== undefined || !(candidate instanceof ClipboardItem)) throw refused();
+          item = candidate;
+        }
+        if (item === undefined) return;
+        const types = item.types;
+        for (const type of each(types)) if (listIndexOf(formats, type) < 0) throw refused();
+        const parts = [undefined, undefined, undefined];
+        for (const type of each(types)) {
+          const blob = await item.getType(type);
+          if (!internals.isBlob(blob) || (blob.type && apply(split, blob.type, [';', 1])[0] !== type)) throw refused();
+          if (internals.blobSize(blob) > (type === 'image/png' ? 3 : 1) * 1048576) throw refused();
+          if (types.length === 1 && type === 'text/plain') return this.writeText(await blob.text());
+          parts[listIndexOf(formats, type)] = internals.blobBytes(blob);
+        }
+        if (await permissions().ask(17, ...each(parts)) === null) throw refused();
       }
       async read() {
-        const text = await this.readText();
-        return [new ClipboardItem({ 'text/plain': new Blob(each([text]), { type: 'text/plain' }) })];
+        const answer = await permissions().ask(16);
+        if (answer === null) throw refused();
+        const parts = apply(split, answer, ['\n']);
+        const data = Object.create(null);
+        for (let i = 0; i < formats.length; i++) {
+          if (parts[i] === '-') continue;
+          const type = formats[i];
+          data[type] = new Blob(only, { __proto__: null, bytes: rare(8).atob(parts[i], true), type });
+        }
+        return Object.keys(data).length ? [new ClipboardItem(data)] : [];
       }
       async readText() {
         const text = await permissions().ask(1);
@@ -1024,6 +1047,10 @@
           let i = 4;
           for (; i < 4 + files * 5; i += 5) {
             const { 0: id, 1: name, 2: size, 3: type, 4: lastModified } = listSlice(told, i, i + 5);
+            if (access === 1 && typeof id === 'object' && id !== null) {
+              listPush(list, new (the('File'))(only, name, { __proto__: null, bytes: id, type }));
+              continue;
+            }
             // What is in a folder comes as the way to it, and the page sees the folder.
             const end = apply(indexOf, name, ['/']);
             if (access === 0 || end <= 0) {

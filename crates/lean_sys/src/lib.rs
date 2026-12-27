@@ -126,7 +126,7 @@ pub use mac_app::{add_menus, ask_before_quitting, ask_early, has_url_to_open, ta
 pub use motion::reduces_motion;
 pub use network::{has_network, NetworkWatch};
 pub use opener::{open_outside, outside_scheme, program_for, MAX_OUTSIDE};
-pub use pasteboard::{copy_html, copy_png, copy_secret, pasted_html};
+pub use pasteboard::{copy_formats, pasted_formats, PasteFormats, copy_html, copy_png, copy_secret, pasted_html};
 pub use pages::{page_size, PageString, PageVec, HEAP_LIMIT};
 pub use pressure::{OsPressure, OsPressureConfig, PressureLevel};
 pub use sheet::{Sheet, SheetPen, MAX_SHEET};

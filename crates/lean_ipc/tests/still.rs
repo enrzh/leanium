@@ -141,7 +141,9 @@ fn what_is_under_the_pointer() {
     there_and_back(Up::Tell(Tell::Permission { number: 7, what: 2, title: "t".into(), body: "b".into() }));
     let text = "x".repeat(lean_ipc::act::MAX_PASTE);
     there_and_back(Up::Tell(Tell::Permission { number: 7, what: 3, title: String::new(), body: text }));
-    for answer in [None, Some("granted".to_owned())] {
+    let item = "a".repeat(lean_ipc::act::MAX_RICH);
+    there_and_back(Up::Tell(Tell::Permission { number: 7, what: 19, title: String::new(), body: item.clone() }));
+    for answer in [None, Some("granted".to_owned()), Some(item)] {
         there_and_back(Down::Act(lean_ipc::act::Act::Permission { number: 7, answer }));
     }
     let (bytes, _) = frame::encode(7, &Up::Tell(Tell::Permission { number: 7, what: 99, title: String::new(), body: String::new() }), 0).expect("fits");
@@ -519,7 +521,10 @@ fn what_is_read_aloud_and_checked_arrives() {
     for act in [Act::Access(true), Act::Touch(9, Touch::Press), Act::Touch(9, Touch::Show), Act::Touch(9, Touch::More), Act::Touch(9, Touch::Less), Act::Enter { node: 9, text: "\u{e4}b\n".into() }, Act::Spell(false), Act::Respell("word".into())] {
         there_and_back(Down::Act(act));
     }
-    let paste = |text: String, html: String| Act::Paste { key: Key { code: 0, f: 0, text: "v".into() }, mods: 8, text, html };
+    let paste = |text: String, html: String| Act::Paste { key: Key { code: 0, f: 0, text: "v".into() }, mods: 8, text, html, files: Vec::new() };
+    let mut image = paste(String::new(), String::new());
+    if let Act::Paste { files, .. } = &mut image { files.push(("image.png".into(), vec![0xff; MAX_PASTE + 1].into())); }
+    there_and_back(Down::Act(image));
     there_and_back(Down::Act(paste("a".into(), "<b>a</b>".into())));
     // Both are as long as one may be.
     there_and_back(Down::Act(paste("a".repeat(MAX_PASTE - 1), "b".into())));

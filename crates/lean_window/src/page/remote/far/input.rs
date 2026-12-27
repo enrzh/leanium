@@ -79,7 +79,7 @@ pub(in crate::page::remote) fn overtakes(requests: &VecDeque<(u64, Request)>) ->
 pub(in crate::page::remote) fn is_too_much(requests: &VecDeque<(u64, Request)>) -> bool {
     let bytes = |(_, request): &(u64, Request)| match request {
         Request::Session(Command::Key { paste: Some(text), .. } | Command::Compose { text, .. }) => text.len(),
-        Request::Session(Command::Paste { text, html, .. }) => text.len().saturating_add(html.len()),
+        Request::Session(Command::Paste { text, html, files, .. }) => files.iter().fold(text.len().saturating_add(html.len()), |n, (name, data)| n.saturating_add(name.len()).saturating_add(data.len())),
         _ => 0,
     };
     requests.len() > MAX_WAITING || requests.iter().map(bytes).fold(0, usize::saturating_add) > MAX_PASTED
@@ -486,7 +486,7 @@ mod tests {
         let many: VecDeque<_> = (0..=MAX_WAITING).map(|_| key(0)).collect();
         let rich = |html: usize| {
             let (text, html) = ("a".repeat(MAX_PASTED), "a".repeat(html));
-            (1, Request::Session(Command::Paste { key: Key::Text("v".into()), mods: Mods::default(), text, html }))
+            (1, Request::Session(Command::Paste { key: Key::Text("v".into()), mods: Mods::default(), text, html, files: Vec::new() }))
         };
         assert!(is_typed(Some(&rich(0))) && !is_too_much(&[rich(0)].into()) && is_too_much(&[rich(1)].into()));
         assert!(!is_too_much(&few) && is_too_much(&much) && is_too_much(&many));

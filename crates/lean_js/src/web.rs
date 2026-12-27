@@ -859,6 +859,12 @@ fn atob(scope: Scope, args: Args, mut rv: Ret) {
             "the string to be decoded is not correctly encoded",
         );
     };
+    if args.get(1).is_true() {
+        if let Some(array) = byte_array(scope, bytes) {
+            rv.set(array.into());
+        }
+        return;
+    }
     let made = v8::String::new_from_one_byte(scope, &bytes, v8::NewStringType::Normal);
     if let Some(text) = made {
         rv.set(text.into());

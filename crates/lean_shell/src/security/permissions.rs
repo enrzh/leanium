@@ -32,8 +32,8 @@ impl PageSecurity {
         }
         let (reads, writes) = self.allows_clipboard();
         let allowed = match ask {
-            PermissionAsk::ReadClipboard => reads,
-            PermissionAsk::WriteClipboard(_) => writes,
+            PermissionAsk::ReadClipboard | PermissionAsk::ReadRich => reads,
+            PermissionAsk::WriteClipboard(_) | PermissionAsk::WriteRich(_) => writes,
             PermissionAsk::StayAwake(_) => self.allows_waking(),
             PermissionAsk::Place => self.allows_place(),
             PermissionAsk::Capture { sound, pictures } => {
@@ -79,6 +79,7 @@ mod tests {
         let of = |url: &str, headers: &[(&str, &str)]| {
             let headers: Vec<(String, String)> = headers.iter().map(|h| (h.0.to_owned(), h.1.to_owned())).collect();
             let page = PageSecurity::new(&lean_style::Url::parse(url).unwrap(), &headers, None);
+            assert_eq!(page.asks_as(&PermissionAsk::ReadClipboard), page.asks_as(&PermissionAsk::ReadRich));
             (page.asks_as(&PermissionAsk::ReadClipboard).is_some(), page.asks_as(&PermissionAsk::Notifications).is_some())
         };
         for url in ["https://a.test/x", "http://127.0.0.1:8080/", "http://a.localhost/"] {
@@ -93,6 +94,7 @@ mod tests {
         for (value, may) in [("clipboard-read=()", true), ("clipboard-write=()", false)] {
             let headers = [("Permissions-Policy".to_owned(), value.to_owned())];
             let page = PageSecurity::new(&lean_style::Url::parse("https://a.test/").unwrap(), &headers, None);
+            assert_eq!(page.asks_as(&PermissionAsk::WriteRich(String::new())).is_some(), may, "{value}");
             assert_eq!(page.asks_as(&PermissionAsk::WriteClipboard(String::new())).is_some(), may, "{value}");
         }
         let headers = [("Permissions-Policy".to_owned(), "camera=(), microphone=(self), display-capture=()".to_owned())];

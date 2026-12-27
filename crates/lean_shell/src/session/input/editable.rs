@@ -36,6 +36,7 @@ pub(in crate::session) struct Hosted {
     composes: bool,
     /// Markup from the clipboard, while the key that pastes is handled.
     html: Option<String>,
+    pub(in crate::session) files: Vec<lean_ipc::act::PastedFile>,
 }
 
 impl Hosted {
@@ -687,8 +688,7 @@ impl PageSession<'_> {
     // ----- keys -----
 
     /// What a key does in a host. Returns whether it did anything.
-    pub(super) fn host_key(&mut self, key: &Key, mods: Mods, paste: Option<String>) -> bool {
-        let html = self.input.hosted.take_html();
+    pub(super) fn host_key(&mut self, key: &Key, mods: Mods) -> bool {
         let Some(host) = self.host_now() else { return false };
         self.enter_host();
         let (plain, host) = (host.plain, host.node);
@@ -702,10 +702,6 @@ impl PageSession<'_> {
                 }
                 "c" => self.copy_host(host, false),
                 "x" => self.copy_host(host, true),
-                "v" => {
-                    let html = html.filter(|_| !mods.shift && !plain);
-                    self.paste_in_host(host, paste.unwrap_or_default(), html);
-                }
                 "z" if mods.shift => self.command_host(host, "redo", "historyRedo"),
                 "z" => self.command_host(host, "undo", "historyUndo"),
                 "y" if !cfg!(target_os = "macos") => self.command_host(host, "redo", "historyRedo"),
@@ -772,7 +768,7 @@ impl PageSession<'_> {
     }
 
     fn copy_host(&mut self, host: NodeId, cuts: bool) {
-        if !self.clipboard_event(host, if cuts { "cut" } else { "copy" }, None) {
+        if !self.clipboard_event(host, if cuts { "cut" } else { "copy" }) {
             return;
         }
         // Script may have selected something else for it. That is copied, as it is also what
@@ -805,31 +801,61 @@ impl PageSession<'_> {
         }
     }
 
-    fn paste_in_host(&mut self, host: NodeId, text: String, html: Option<String>) {
+    pub(super) fn paste_at(&mut self, target: NodeId, text: String, html: Option<String>) {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        self.enter_host();
+        let files = std::mem::take(&mut self.input.hosted.files);
+        let mut transfer = Transfer::default();
+        for (name, bytes) in files {
+            let mime = crate::session::forms::known_type(&name).unwrap_or_default();
+            transfer.pasted.push((name, mime.to_owned(), bytes));
+        }
+        if !text.is_empty() || (transfer.pasted.is_empty() && html.is_none()) {
+            transfer.items.push(("text/plain".into(), text.clone()));
+        }
+        transfer
+            .items
+            .extend(html.clone().map(|h| ("text/html".into(), h)));
         if self.heard(&["paste"]) {
-            let mut items = vec![("text/plain".to_owned(), text.clone())];
-            items.extend(html.clone().map(|h| ("text/html".to_owned(), h)));
-            let transfer = Transfer { items, ..Transfer::default() };
-            let event = TrustedEvent::new("paste", EventData::Clipboard(transfer, TransferAccess::Read));
-            let out = self.stir(|js| js.dispatch(host.into(), &event)).unwrap_or_default();
+            let event = TrustedEvent::new(
+                "paste",
+                EventData::Clipboard(transfer.clone(), TransferAccess::Read),
+            );
+            let out = self
+                .stir(|js| js.dispatch(target.into(), &event))
+                .unwrap_or_default();
             if out.default_prevented {
-                return self.show_host_caret();
+                if self.host_now().is_some() {
+                    self.show_host_caret();
+                }
+                return;
             }
         }
-        self.insert_pasted(text, html);
-    }
-
-    /// Script may have led the keyboard elsewhere when it heard of it, as some do to
-    /// catch what is pasted: it goes there, as far as that takes it.
-    pub(super) fn insert_pasted(&mut self, text: String, html: Option<String>) {
+        // A listener can move the focus. Only a rich editor can take a picture.
         let Some(host) = self.host_now() else {
-            return self.change_text("insertFromPaste", Some(&text), |t| t.insert(&text));
+            if !text.is_empty() {
+                self.change_text("insertFromPaste", Some(&text), |t| t.insert(&text));
+            }
+            return;
         };
-        let (host, html) = (host.node, html.filter(|_| !host.plain));
-        let mut items = vec![("text/plain".to_owned(), text.clone())];
-        items.extend(html.clone().map(|h| ("text/html".to_owned(), h)));
-        let transfer = Transfer { items, ..Transfer::default() };
-        let Some(command) = put_in(text, html) else { return };
+        let (host, plain) = (host.node, host.plain);
+        let command = put_in(text, html.filter(|_| !plain)).or_else(|| {
+            if plain {
+                return None;
+            }
+            let (_, mime, bytes) = transfer.pasted.first()?;
+            if !matches!(
+                mime.as_str(),
+                "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+            ) {
+                return None;
+            }
+            Some(EditCommand::Html(format!(
+                r#"<img src="data:{mime};base64,{}">"#,
+                STANDARD.encode(bytes)
+            )))
+        });
+        let Some(command) = command else { return };
         self.pause_undo(host);
         self.change_host("insertFromPaste", None, Some(transfer), &command);
         self.pause_undo(host);

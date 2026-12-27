@@ -33,6 +33,7 @@ mod call_media;
 mod call_pictures;
 mod calls;
 mod canvas;
+pub mod clipboard;
 mod clips;
 mod clock;
 mod codecs;

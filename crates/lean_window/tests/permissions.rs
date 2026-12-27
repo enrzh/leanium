@@ -59,6 +59,12 @@ if (location.pathname === '/film') navigator.mediaDevices.getUserMedia({ video: 
 }).catch((e) => say(e));
 if (location.pathname === '/awake') stay().catch((e) => say(e.name));
 if (location.pathname === '/early') read();
+if (location.pathname === '/rich') {
+  c.onclick = () => navigator.clipboard.read().then(async ([item]) => say(await (await item.getType('text/html')).text()), e => say(e.name));
+  w.onclick = () => navigator.clipboard.write([new ClipboardItem({'text/plain':'Hi', 'text/html':Promise.resolve('<b onclick=bad()>Hi</b>')})])
+    .then(() => say('written'), e => say(e.name));
+  c.onclick();
+}
 if (location.pathname === '/write') write('early');
 if (location.pathname === '/long') w.onclick = () => write('x'.repeat((1 << 20) + 1));
 if (location.pathname === '/many') w.onclick = async () => { for (let i = 0; i < 11; i++) await write(`${i}`); };
@@ -159,7 +165,21 @@ impl Bench {
             locator: Some(Locator(Arc::new(find))),
             page_processes,
             page_program: page_processes.then(|| env!("CARGO_BIN_EXE_leanium-page").into()),
-            pasteboard: Some(Pasteboard { text: Arc::new(|| "copied".into()), put_text: Arc::new(copy), put_picture: Arc::new(|_| false), put_secret: Arc::new(|_| false) }),
+            pasteboard: Some(Pasteboard {
+                formats: Some(|_| {
+                    Some(lean_sys::PasteFormats {
+                        html: Some("<b onclick=bad()>Hi</b><script>bad()</script>".into()),
+                        ..Default::default()
+                    })
+                }),
+                put_formats: Some(|item| {
+                    item.text.as_deref() == Some("Hi") && item.html.as_deref() == Some("<b>Hi</b>")
+                }),
+                text: Arc::new(|| "copied".into()),
+                put_text: Arc::new(copy),
+                put_picture: Arc::new(|_| false),
+                put_secret: Arc::new(|_| false),
+            }),
             notifier: Some(Notifier(Arc::new(show))),
             profile,
             windows: true,
@@ -270,6 +290,29 @@ fn a_page_reads_the_clipboard_only_if_the_user_lets_it() {
         t.click(CLIPBOARD);
         t.titled("2 NotAllowedError");
         assert_eq!(t.b.permission_question(), None);
+    }
+}
+
+#[test]
+fn rich_clipboard_waits_for_permission_and_cleans_both_ways() {
+    for processes in [false, true] {
+        let at = serve();
+        let mut t = Bench::new(processes, None);
+        t.open(&format!("{at}/rich"));
+        t.titled("1 NotAllowedError");
+        t.click(WRITE);
+        t.titled("2 written");
+        t.click(CLIPBOARD);
+        t.asked(&format!("{at} wants to read the clipboard"));
+        t.answer(true);
+        t.titled("3 <b>Hi</b>");
+        let other = serve();
+        t.open(&format!("{other}/rich"));
+        t.titled("1 NotAllowedError");
+        t.click(CLIPBOARD);
+        t.asked(&format!("{other} wants to read the clipboard"));
+        t.answer(false);
+        t.titled("2 NotAllowedError");
     }
 }
 

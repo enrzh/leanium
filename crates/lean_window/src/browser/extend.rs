@@ -303,7 +303,8 @@ impl Browser {
         let e = self.shared.extensions.in_use(self.is_private()).into_iter().find(|e| owner(&url) == Some(&e.id))?;
         let board = self.options.pasteboard.as_ref()?;
         match ask {
-            PermissionAsk::WriteClipboard(text) if e.has("clipboardWrite") && text.len() <= MAX_PASTE => (board.put_text)(&text).then(String::new),
+            PermissionAsk::WriteClipboard(_) | PermissionAsk::WriteRich(_) if e.has("clipboardWrite") => board.copy(&ask).then(String::new),
+            PermissionAsk::ReadRich if e.has("clipboardRead") => board.read_item(),
             PermissionAsk::ReadClipboard if e.has("clipboardRead") => {
                 let mut text = (board.text)();
                 text.truncate(text.floor_char_boundary(MAX_PASTE));

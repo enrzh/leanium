@@ -135,6 +135,7 @@ pub(super) struct Question {
     pub(super) page: PageId,
     /// Of all wishes that wait for the answer.
     pub(super) numbers: Vec<u32>,
+    pub(super) rich: bool,
     pub(super) kind: Kind,
     pub(super) origin: String,
     pub(super) until: Instant,
@@ -214,12 +215,13 @@ impl Browser {
             }
         }
         let WantsPermission { number, origin, ask } = wish;
+        let rich = matches!(ask, PermissionAsk::ReadRich);
         let kind = match ask {
-            PermissionAsk::WriteClipboard(text) => {
-                let copied = !from_loading && self.copy_for(index, &text, now);
+            PermissionAsk::WriteClipboard(_) | PermissionAsk::WriteRich(_) => {
+                let copied = !from_loading && self.copy_for(index, &ask, now);
                 return self.answer_wish(index, from_loading, number, copied.then(String::new));
             }
-            PermissionAsk::ReadClipboard => Kind::Clipboard,
+            PermissionAsk::ReadClipboard | PermissionAsk::ReadRich => Kind::Clipboard,
             PermissionAsk::Notifications => Kind::Notifications,
             PermissionAsk::Place => {
                 // What the user has decided holds without a click, but only in front.
@@ -269,7 +271,7 @@ impl Browser {
             _ => self.store().permissions.of(&origin, kind),
         };
         if may != Permission::Ask {
-            let answer = self.decided(kind, may == Permission::Granted);
+            let answer = self.decided(kind, may == Permission::Granted, rich);
             return self.answer_wish(index, false, number, answer);
         }
         let waits = self.tabs.get(index).and_then(|t| t.wish.as_ref()).is_some_and(|q| q.page == page);
@@ -278,7 +280,17 @@ impl Browser {
         }
         self.leave_fullscreen();
         if let Some(t) = self.tabs.get_mut(index) {
-            t.wish = Some(Question { page, numbers: vec![number], kind, origin, until: now + PATIENCE, since: None, about: None, more: None });
+            t.wish = Some(Question {
+                page,
+                numbers: vec![number],
+                rich,
+                kind,
+                origin,
+                until: now + PATIENCE,
+                since: None,
+                about: None,
+                more: None,
+            });
             self.toolbar_dirty = true;
         }
     }
@@ -297,7 +309,17 @@ impl Browser {
         }
         self.leave_fullscreen();
         if let Some(t) = self.tabs.get_mut(index) {
-            t.wish = Some(Question { page: over, numbers: Vec::new(), kind: Kind::Extension, origin: name, until: now + PATIENCE, since: None, about: None, more: Some(more) });
+            t.wish = Some(Question {
+                rich: false,
+                page: over,
+                numbers: Vec::new(),
+                kind: Kind::Extension,
+                origin: name,
+                until: now + PATIENCE,
+                since: None,
+                about: None,
+                more: Some(more),
+            });
             self.toolbar_dirty = true;
         }
         true
@@ -418,8 +440,8 @@ impl Browser {
     /// Puts text of the page in front on the clipboard, if the user has just done something
     /// there and is still at it. That is known here, whatever a page process says, and is not
     /// used up: many pages copy more than once, or do something else as well.
-    pub(super) fn copy_for(&mut self, index: usize, text: &str, now: Instant) -> bool {
-        if index != self.active || !self.in_front || self.in_field() || text.len() > MAX_PASTE {
+    pub(super) fn copy_for(&mut self, index: usize, ask: &PermissionAsk, now: Instant) -> bool {
+        if index != self.active || !self.in_front || self.in_field() {
             return false;
         }
         let touched = self.tabs.get(index).and_then(|t| t.shown.as_ref()).and_then(|s| s.touched);
@@ -429,16 +451,20 @@ impl Browser {
             return false;
         }
         self.notices.1 = Some((at, copies + 1));
-        self.options.pasteboard.as_ref().is_some_and(|b| (b.put_text)(text))
+        self.options
+            .pasteboard
+            .as_ref()
+            .is_some_and(|b| b.copy(ask))
     }
 
     /// What the page gets for what the user says.
-    fn decided(&self, kind: Kind, allowed: bool) -> Option<String> {
+    fn decided(&self, kind: Kind, allowed: bool, rich: bool) -> Option<String> {
         match (kind, allowed) {
             (Kind::Notifications, true) => Some("granted".into()),
             (Kind::Notifications, false) => Some("denied".into()),
             // See `locate`.
             (Kind::Clipboard, false) | (Kind::Place | Kind::Files | Kind::Extension | Kind::Camera | Kind::Microphone | Kind::CameraAndMicrophone, _) => None,
+            (Kind::Clipboard, true) if rich => self.options.pasteboard.as_ref()?.read_item(),
             (Kind::Clipboard, true) => {
                 let mut text = (self.options.pasteboard.as_ref()?.text)();
                 text.truncate(text.floor_char_boundary(MAX_PASTE));
@@ -537,7 +563,7 @@ impl Browser {
             q.numbers.iter().for_each(|number| self.locate(self.active, q.page, *number, Instant::now()));
             return true;
         }
-        let answer = self.decided(q.kind, allowed);
+        let answer = self.decided(q.kind, allowed, q.rich);
         q.numbers.iter().for_each(|number| self.answer_wish(self.active, false, *number, answer.clone()));
         true
     }

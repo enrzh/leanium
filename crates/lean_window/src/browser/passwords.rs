@@ -658,6 +658,8 @@ mod tests {
             let board = Arc::new(Mutex::new(String::from("before")));
             let (from, to) = (board.clone(), board.clone());
             let pasteboard = Pasteboard {
+                formats: None,
+                put_formats: None,
                 text: Arc::new(move || from.lock().unwrap().clone()),
                 put_text: Arc::new(|_| false),
                 put_picture: Arc::new(|_| false),

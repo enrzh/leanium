@@ -85,11 +85,13 @@ pub fn equip(options: &mut Options) {
     clipboard::keep_inside();
     options.local_only = true;
     options.pasteboard = Some(Pasteboard {
+        formats: Some(clipboard::formats),
+        put_formats: Some(clipboard::put_formats),
         text: Arc::new(clipboard::read),
         put_text: Arc::new(clipboard::put_text),
         put_picture: Arc::new(|png| {
             eprintln!("stand-in: a picture of {} bytes is copied", png.len());
-            true
+            clipboard::put_picture(png)
         }),
         put_secret: Arc::new(|text| {
             eprintln!("stand-in: a password is {}", if text.is_empty() { "taken back" } else { "copied" });
