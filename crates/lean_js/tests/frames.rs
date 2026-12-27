@@ -1202,3 +1202,17 @@ fn nodes_of_two_documents_are_equal() {
         ("document.implementation.createDocumentType('a', 'b', 'c').isEqualNode(w.document.implementation.createDocumentType('a', 'b', 'c'))", "true"),
     ]);
 }
+
+/// V8 ends a collection that has begun before the isolate goes, and finds the contexts of the
+/// frames then. Nothing may be called for them that is gone already.
+#[test]
+fn a_page_with_frames_may_end_in_the_middle_of_a_collection() {
+    for i in 0..40 {
+        let (mut js, id, _) = framed(HOME, "<p id=q>inside</p>");
+        inside(&mut js, id, "var here = 1; here");
+        js.drop_frame(id);
+        // Marking begins at some size and takes some steps.
+        let fill = format!("var all = []; for (let i = 0; i < {}; i++) all.push({{ a: [i, {{}}], b: 'x' + i }}); all.length > 0", 40_000 + i * 9_000);
+        assert_eq!(run(&mut js, &fill), "true");
+    }
+}

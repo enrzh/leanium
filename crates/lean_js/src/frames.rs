@@ -649,6 +649,9 @@ pub(crate) fn mark(
 
 fn set_number(scope: &v8::PinScope<'_, '_, ()>, context: v8::Local<v8::Context>, number: i32) {
     context.set_embedder_data(FRAME_DATA, v8::Integer::new(scope, number).into());
+    // The binding makes a place for data of its own with it, which it frees when the isolate goes,
+    // before V8 ends a collection that would have told it of the end of the context.
+    context.clear_all_slots();
 }
 
 fn secure(scope: &v8::PinScope<'_, '_, ()>, context: v8::Local<v8::Context>, shared: &Shared) {
