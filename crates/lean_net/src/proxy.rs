@@ -331,6 +331,11 @@ impl ProxyConfig {
         ProxyConfig::default()
     }
 
+    /// Whether there is none at all, not even one that cannot be used.
+    pub fn is_direct(&self) -> bool {
+        self.http == Choice::Direct && self.https == Choice::Direct
+    }
+
     /// `no_proxy` lists what is reached directly, separated by commas, semicolons or spaces:
     /// `example.com` (with everything below it; `.example.com` and `*.example.com` mean the same),
     /// `10.0.0.0/8`, `169.254/16`, `192.168.1.7`, `[fe80::]/10`, `192.168.*`, `<local>` (names

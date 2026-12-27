@@ -42,6 +42,8 @@ pub enum Role {
     Media,
     /// Draws for WebGL with the graphics processor, see [`gl`](crate::gl).
     Gpu,
+    /// Has the network of video calls, see [`call`](crate::call).
+    Call,
 }
 
 impl Role {
@@ -50,6 +52,7 @@ impl Role {
             Role::Page => 1,
             Role::Media => 2,
             Role::Gpu => 3,
+            Role::Call => 4,
         });
     }
 
@@ -58,6 +61,7 @@ impl Role {
             1 => Ok(Role::Page),
             2 => Ok(Role::Media),
             3 => Ok(Role::Gpu),
+            4 => Ok(Role::Call),
             _ => Err(Fault::Value("role")),
         }
     }

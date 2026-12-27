@@ -63,6 +63,7 @@ pub(crate) static PRELUDE: v8::OneByteConst = v8::String::create_external_onebyt
         include_str!("prelude_service.js"),
         include_str!("prelude_locks.js"),
         include_str!("prelude_audio.js"),
+        include_str!("prelude_calls.js"),
         include_str!("prelude_url_pattern.js"),
         include_str!("prelude_user.js"),
         include_str!("prelude_handles.js"),
@@ -602,7 +603,7 @@ impl JsRuntime {
             sum.timers += queues.timers_within(end, within_ms) + workers.timers(within);
             sum.frames += queues.frames.len();
             sum.workers += workers.busy();
-            sum.sockets += shared.sockets.borrow().len();
+            sum.sockets += shared.sockets.borrow().len() + shared.players.borrow().calls.as_ref().map_or(0, |calls| calls.len());
             // All documents of a page have the same count.
             sum.locks = sum.locks.max(shared.ports.borrow().family.locks.load(Ordering::Relaxed));
         }

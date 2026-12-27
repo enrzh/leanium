@@ -428,6 +428,7 @@ impl Live {
         if activity == Activity::Frozen {
             self.d.end_sockets();
             self.d.end_streams();
+            self.d.services.borrow().calls.end();
             // They would go on, and nobody would look after them.
             if !self.d.guest {
                 self.stop_busy(Duration::ZERO, "the page was frozen");

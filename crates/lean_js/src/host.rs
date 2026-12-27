@@ -1337,6 +1337,12 @@ pub trait JsHost {
         None
     }
 
+    /// The network for `RTCPeerConnection`, asked for once by each document that uses it.
+    /// Without, no connection can be made.
+    fn call_host(&mut self) -> Option<std::sync::Arc<dyn crate::CallHost>> {
+        None
+    }
+
     /// The sound of a player goes to an `AudioContext` from now on, and no longer to a
     /// loudspeaker.
     fn media_tap(&mut self, id: MediaId) -> Option<std::sync::Arc<dyn crate::AudioTap>> {

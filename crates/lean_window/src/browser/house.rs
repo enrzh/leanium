@@ -251,6 +251,9 @@ impl House {
         if options.webgl {
             lean_shell::allow_webgl();
         }
+        if options.local_only {
+            lean_shell::calls_stay_home();
+        }
         let client = Client::new(ClientConfig {
             cache_budget_bytes: options.http_cache_bytes,
             cookie_jar: Some(cookies.clone()),

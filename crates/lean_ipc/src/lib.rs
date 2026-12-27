@@ -28,6 +28,7 @@
 //! - [`cast`]: their `BroadcastChannel`s.
 //! - [`devices`]: its decoders and loudspeakers.
 //! - [`media`]: files and pictures for the decoders of the system.
+//! - [`call`]: video calls, for the process that has their network.
 //! - [`gl`]: WebGL, for the process that has the graphics processor.
 //! - [`helper`]: starts and ends the process.
 //!
@@ -43,6 +44,7 @@
 
 pub mod access;
 pub mod act;
+pub mod call;
 pub mod cast;
 pub mod control;
 pub mod devices;

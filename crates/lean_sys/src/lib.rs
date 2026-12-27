@@ -94,6 +94,7 @@ mod print;
 mod title_row;
 mod trouble;
 pub mod video;
+mod wait;
 mod watch;
 mod who;
 mod zone;
@@ -105,7 +106,7 @@ pub use crash::{close_inherited, current_job, keep_crashes_quiet, same_job, tell
 #[cfg(target_os = "macos")]
 pub use escape::{watch_escape, EscapeWatch};
 pub use exchange::exchange;
-pub use fence::{confine_decoder, confine_gpu, confine_page, Decodes};
+pub use fence::{confine_call, confine_decoder, confine_gpu, confine_page, Decodes};
 pub use fonts::{fallback_font, font_families};
 pub use frozen::{Arena, Freeze, Frozen, FrozenArenas, ThawError};
 pub use handles::{receive_with_handles, send_with_handles, widen_socket, MAX_HANDLES};
@@ -139,6 +140,7 @@ pub use power::keep_screen_on;
 pub use print::{print_sheets, DrawSheet};
 pub use stage::{close_small, show_playing, show_small, small_plays, take_stage_keys, NowPlaying, StageKey};
 pub use trouble::Trouble;
+pub use wait::wait_readable;
 pub use watch::PressureWatch;
 pub use who::authenticate;
 

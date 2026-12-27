@@ -30,6 +30,7 @@ reaches back. (`lean_mem` lists `lean_dom`, `lean_style`, `lean_layout` and
 | `lean_layout` | Box tree, block/inline/flex/grid/table/multicol layout, hit testing, incremental update, display list recording | `layout_document`, `LayoutResult::display_list`, `LayoutResult` update and hit-test methods | `lean_dom`, `lean_style`, `lean_paint`, `lean_sys` |
 | `lean_js` | V8 embedding: DOM and web-platform bindings, event loop, modules, workers, WebSocket, canvas commands, startup snapshots, code cache | `JsRuntime`, `JsConfig`, `JsHost` (what the runtime needs from its embedder) | `lean_dom`, `lean_sys`, `v8` |
 | `lean_decode` | AVIF, sound (files, AAC in packets) and H.264 by the decoders of the system, each in a fenced process (`leanium-decode`), with a share for each page (`seats.rs`); no fence, no medium | `decode_avif`, `audio::Decoder`, `aac::Decoder`, `video::Decoder`, `end_idle`, `memory` | `lean_ipc`, `lean_sys` |
+| `lean_call` | The network of `RTCPeerConnection` in one fenced process for each document that has a connection (`leanium-call`): ICE, STUN and TURN, DTLS, data channels, by `str0m` | `client::Calls`, `words::{Order, News}`, `serve` | `lean_ipc`, `lean_sys`, `str0m` |
 | `lean_gpu` | WebGL in one fenced process for all pages (`leanium-gpu`), and the way there from the browser and from page processes | `Context`, `relay::Relay`, `far`, `serve` | `lean_ipc`, `lean_paint`, `lean_sys` |
 | `lean_update` | Newer versions of the app: the signed list, fetching, unpacking, code signature, the swap and the way back | `Source`, `look::Look`, `swap::begin`, `place::Room` | `lean_sys` |
 | `lean_shell` | Page loading and the security model; the headless `leanium` binary; live page sessions | `PageLoader::load`, `capture`, `stats_json`, `security`, `session::PageSession`, `relieve` | all of the above except `lean_window` |
@@ -181,6 +182,11 @@ anything (`lean_sys::fence`). What they send is checked and bounded by `lean_ipc
   nothing falls back to decoding in the process of the page. *Merged with
   wave37, not built yet*: in the last built state (0b04684b) these decoders run in
   the process that shows the page.
+- `leanium-call` (`lean_call`, only with `RTCPeerConnection`): one for a document, from its first connection to its last. Its fence
+  leaves it UDP and nothing else (`lean_sys::confine_call`): no TCP, no file, no name server, no other process. The browser looks up
+  the names of servers and checks every word of script on the way there (`lean_call::words`). What script sees of an address
+  of this machine is a random name ending in `.local`. In the browser, script reaches it by `lean_js::calls` and `lean_shell/src/calls.rs`;
+  a page process cannot start it yet, so pages there have no connections. *Not built yet.*
 - `leanium-gpu` (`lean_gpu`, only with WebGL): one for all pages, from the first context until some seconds after the last. It translates
   shaders, keeps the state of all contexts and draws, each on a thread of its own. The device is opened before the fence, which
   then leaves only the compiler service of the system (`lean_sys::confine_gpu`): no file, no network, no other process. Pages

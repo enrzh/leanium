@@ -160,6 +160,9 @@ fn loader(args: &Args) -> Result<PageLoader, String> {
         eprintln!("leanium: note: another process uses the profile, so nothing is written to it");
     }
     let cookies = profile.cookie_jar();
+    if args.local_only {
+        lean_shell::calls_stay_home();
+    }
     let config = ClientConfig {
         // Each URL is fetched once per page, see `PageLoader::new`.
         cache_budget_bytes: 0,
