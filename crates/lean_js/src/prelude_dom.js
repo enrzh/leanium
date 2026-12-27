@@ -726,8 +726,11 @@
       },
       findRule(key) { return listFindLast(rulesOf(of(this)), (r) => r.keyText === keyframe(`${key}`)) ?? null; },
       deleteRule(key) {
-        const i = rulesOf(of(this)).lastIndexOf(this.findRule(key));
-        if (i >= 0) remove(rulesOf(of(this)), i), changed(of(this));
+        const s = of(this);
+        const rules = rulesOf(s);
+        // findRule already selects the last matching rule by key.
+        const i = listIndexOf(rules, this.findRule(key));
+        if (i >= 0) remove(rules, i), changed(s);
       },
     });
     const descriptor = (rule, name) => parseDeclarations(of(rule).body).get(name)?.[0];
@@ -2262,13 +2265,8 @@
   };
   // A borrowed style getter must use the element's own style cache and host.
   internals.inlineStyle = (element, space) => styleOf(checkElement(element, space));
-  const styleFor = (element, space) => {
-    if (native.nodeKind(element) === 1) {
-      if (apply(elementNamespace, element, []) !== space) badReceiver();
-      return styleOf(element);
-    }
-    return native.kinOf(0, element)?.internals.inlineStyle(element, space) ?? badReceiver();
-  };
+  const styleFor = (element, space) =>
+    (native.kinOf(0, element)?.internals ?? internals).inlineStyle(element, space);
   const inlineStyle = (proto, space) => define(proto, {
     get style() { return styleFor(this, space); },
     set style(v) { styleFor(this, space).cssText = v; },
