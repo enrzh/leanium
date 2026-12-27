@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 
 use lean_ipc::devices::{asked, question};
-use lean_ipc::gl::{News, Order};
+use lean_ipc::gl::{News, Order, Reply};
 
 use crate::office::Office;
 use crate::own::Own;
@@ -18,6 +18,8 @@ use crate::{available, cost, MOST};
 
 /// What may wait for the thread. A page in order has less: 8 contexts with 16 MB, and an answer.
 const MOST_WAITING: usize = 224 << 20;
+const TOTAL_WAITING: usize = 256 << 20;
+static TOTAL: AtomicUsize = AtomicUsize::new(0);
 
 enum Item {
     Order(u64, Order),
@@ -27,29 +29,58 @@ enum Item {
 
 /// Bytes that news count.
 fn weight(news: &News) -> usize {
-    1024 + if let News::Piece(bytes) = news { bytes.len() } else { 0 }
+    1024 + match news {
+        News::Piece(bytes) => bytes.len(),
+        News::Answer(Reply::Text(s) | Reply::Info(s, _, _)) => s.len(),
+        News::Answer(Reply::Numbers(v)) => v.len() * 8,
+        _ => 0,
+    }
 }
 
 /// Sends news to the page, with the file that belongs to some. May wait, and says whether the connection is there.
 type Tell = Box<dyn Fn(u64, News, Option<OwnedFd>) -> bool + Send>;
 
 struct Queue {
-    to: Sender<Item>,
-    waiting: AtomicUsize,
+    to: Sender<(Item, Option<Charge>)>,
+    waiting: Arc<AtomicUsize>,
     /// The page has sent too much at once.
     flooded: AtomicBool,
 }
 
+/// Held through delivery. A failed send or an abandoned receiver drops the charge too.
+struct Charge {
+    waiting: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+fn reserve(counter: &AtomicUsize, bytes: usize, limit: usize) -> bool {
+    counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(bytes).filter(|&n| n <= limit)).is_ok()
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.waiting.fetch_sub(self.bytes, Ordering::Relaxed);
+        TOTAL.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
 impl Queue {
     fn put(&self, item: Item, bytes: usize) {
-        if self.waiting.fetch_add(bytes, Ordering::Relaxed).saturating_add(bytes) > MOST_WAITING {
-            self.flooded.store(true, Ordering::Relaxed);
-        }
         if self.flooded.load(Ordering::Relaxed) {
-            // The thread finds out with the next item, and there is one.
             return;
         }
-        let _ = self.to.send(item);
+        if reserve(&self.waiting, bytes, MOST_WAITING) {
+            if reserve(&TOTAL, bytes, TOTAL_WAITING) {
+                let charge = Charge { waiting: self.waiting.clone(), bytes };
+                let _ = self.to.send((item, Some(charge)));
+                return;
+            }
+            self.waiting.fetch_sub(bytes, Ordering::Relaxed);
+        }
+        // Another page may have filled the shared budget while this desk was asleep.
+        if !self.flooded.swap(true, Ordering::Relaxed) {
+            let _ = self.to.send((Item::End, None));
+        }
     }
 }
 
@@ -83,7 +114,7 @@ impl Relay {
             }
             let Some(tell) = self.tell.take() else { return };
             let (to, items) = mpsc::channel();
-            let queue = Arc::new(Queue { to, waiting: AtomicUsize::new(0), flooded: AtomicBool::new(false) });
+            let queue = Arc::new(Queue { to, waiting: Arc::default(), flooded: AtomicBool::new(false) });
             let (site, shared) = (self.site.clone(), queue.clone());
             let office = self.office.clone().unwrap_or_else(Office::get);
             let run = move || Desk { office, site, tell, list: HashMap::new(), queue: shared }.run(&items);
@@ -102,7 +133,7 @@ impl Relay {
 impl Drop for Relay {
     fn drop(&mut self) {
         if let Some(queue) = &self.queue {
-            let _ = queue.to.send(Item::End);
+            let _ = queue.to.send((Item::End, None));
         }
     }
 }
@@ -117,18 +148,14 @@ struct Desk {
 }
 
 impl Desk {
-    fn run(mut self, items: &Receiver<Item>) {
-        while let Ok(item) = items.recv() {
+    fn run(mut self, items: &Receiver<(Item, Option<Charge>)>) {
+        while let Ok((item, _charge)) = items.recv() {
             if self.queue.flooded.load(Ordering::Relaxed) {
                 break;
             }
             let there = match item {
-                Item::Order(about, order) => {
-                    self.queue.waiting.fetch_sub(cost(&order), Ordering::Relaxed);
-                    self.order(about, order)
-                }
+                Item::Order(about, order) => self.order(about, order),
                 Item::News(id, number, news, file) => {
-                    self.queue.waiting.fetch_sub(weight(&news), Ordering::Relaxed);
                     if !self.list.contains_key(&id) {
                         // The last words of one that the page has closed, or lost.
                         continue;
@@ -189,5 +216,37 @@ impl Desk {
                 Some(Ok(())) | None => true,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replies_count_the_payload_and_abandoned_items_return_space() {
+        let (to, items) = mpsc::channel();
+        let queue = Queue { to, waiting: Arc::default(), flooded: AtomicBool::new(false) };
+        for (reply, size) in [(Reply::Numbers(vec![1.0; 17]), 17 * 8), (Reply::Text("text".into()), 4), (Reply::Info("name".into(), 1, 0), 4)] {
+            let news = News::Answer(reply);
+            assert_eq!(weight(&news), 1024 + size);
+            queue.put(Item::News(1, 2, news, None), 1024 + size);
+        }
+        assert!(queue.waiting.load(Ordering::Relaxed) > 3072);
+        drop(items);
+        queue.put(Item::Order(1, Order::Show), 1024);
+        assert_eq!(queue.waiting.load(Ordering::Relaxed), 0);
+        queue.put(Item::Order(1, Order::Show), MOST_WAITING + 1);
+        assert!(queue.flooded.load(Ordering::Relaxed));
+        assert_eq!(queue.waiting.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_full_shared_queue_cannot_wrap_or_take_another_charge() {
+        let used = AtomicUsize::new(TOTAL_WAITING - 1);
+        assert!(reserve(&used, 1, TOTAL_WAITING));
+        assert!(!reserve(&used, 1, TOTAL_WAITING));
+        assert!(!reserve(&used, usize::MAX, TOTAL_WAITING));
+        assert_eq!(used.load(Ordering::Relaxed), TOTAL_WAITING);
     }
 }

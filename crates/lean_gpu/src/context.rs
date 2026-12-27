@@ -314,6 +314,7 @@ impl Context {
         if !std::mem::replace(&mut self.gone, true) {
             self.errors = vec![CONTEXT_LOST];
             self.steps = Vec::new();
+            self.sheet = None;
             (self.held, self.bytes, self.waiting) = (0, 0, 0);
         }
     }

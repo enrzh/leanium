@@ -4,7 +4,7 @@ use lean_ipc::gl::{Extra, Look, Order, Step, MAX_DATA, MAX_NUMBERS};
 use lean_paint::webgl::Call;
 
 use crate::office::{Office, Tell, Want};
-use crate::record::{asks, wants, Record};
+use crate::record::{asks, shape, Record};
 
 /// A number that no order has, so that there is one for the end.
 const LAST: u64 = u32::MAX as u64;
@@ -69,10 +69,7 @@ impl Own {
             }
             Order::Ask(step) => {
                 let (call, length) = self.look(step)?;
-                if !asks(call, &step.numbers) && call != Call::fail {
-                    return Err(Wrong);
-                }
-                Want::Answer { call, bytes: wants(call, &step.numbers, length), got: 0 }
+                Want::Answer { shape: shape(call, &step.numbers, &step.extra, length).ok_or(Wrong)?, got: 0 }
             }
             Order::Show => {
                 self.office.make_room(self.id, number);
