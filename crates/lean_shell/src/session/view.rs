@@ -1479,6 +1479,10 @@ impl JsHost for LiveHost {
         self.shell.canvas_decode(id, file, max_pixels)
     }
 
+    fn worker_canvases(&mut self) -> Option<lean_js::WorkerCanvases> {
+        self.shell.worker_canvases()
+    }
+
     fn draws_webgl(&mut self) -> bool {
         self.shell.draws_webgl()
     }

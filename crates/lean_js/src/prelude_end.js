@@ -238,6 +238,7 @@
       if (image !== undefined) return canvasParts?.leaves(image);
       canvasParts?.flush();
       webglParts?.flush();
+      canvasParts?.sendFrames();
     },
     (kind, ...more) => {
       recorded(kind, ...each(more));

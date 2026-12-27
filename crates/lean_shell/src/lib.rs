@@ -103,6 +103,7 @@ mod web_audio;
 mod web_moves;
 mod web_storage;
 mod webgl;
+mod worker_canvas;
 mod webm;
 
 pub use lean_js::use_lean_malloc;

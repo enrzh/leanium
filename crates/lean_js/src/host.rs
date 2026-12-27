@@ -11,6 +11,7 @@ use crate::animations::{
 };
 use crate::files::{ChosenFile, InputFile};
 use crate::canvas::{CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics};
+use crate::worker_canvas::WorkerCanvases;
 use crate::webgl::{GlAnswer, GlAttributes, GlData};
 use crate::codecache::{CodeCache, CodeCacheKey};
 use crate::databases::Databases;
@@ -1454,6 +1455,11 @@ pub trait JsHost {
         max_pixels: usize,
     ) -> Option<(u32, u32)> {
         let _ = (id, file, max_pixels);
+        None
+    }
+
+    /// What a worker that starts now draws with, if it can have canvases.
+    fn worker_canvases(&mut self) -> Option<WorkerCanvases> {
         None
     }
 

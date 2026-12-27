@@ -102,7 +102,9 @@ fn open(scope: Scope, args: Args, mut rv: Ret) {
 /// `glShow(id)`: puts what was drawn on the canvas. False if the context is lost.
 fn show(scope: Scope, args: Args, mut rv: Ret) {
     let id = CanvasId(args.get(0).uint32_value(scope).unwrap_or(0));
-    rv.set_bool(ffi::shared(scope).host.borrow_mut().webgl_show(id));
+    let shared = ffi::shared(scope);
+    shared.state.borrow_mut().canvases.mark(id.0);
+    rv.set_bool(shared.host.borrow_mut().webgl_show(id));
 }
 
 /// `gl(id, call, data, ...numbers)`

@@ -1,5 +1,6 @@
   // ===== prelude_canvas.js: canvas 2D =====
 
+  const { requestAnimationFrame: nextFrame } = window;
   // Few pages draw, so all of it is made on first use.
   const makeCanvas = () => {
     const lent = native.part(1);
@@ -945,7 +946,13 @@
       const size = lent.canvasFits(c.id, width, height);
       put2(c.id, RESET, size[0], size[1]);
       flush();
+      c.is = [width, height];
       return size;
+    };
+    // The same, but boxes are not laid out anew if it has that size.
+    const empty = (c, width, height) => {
+      if (c.is === undefined || c.is[0] !== width || c.is[1] !== height) fit(c, width, height);
+      else put4(c.id, CLEAR_RECT, 0, 0, width, height);
     };
     // Shows pictures that were made elsewhere.
     class ImageBitmapRenderingContext {
@@ -964,19 +971,21 @@
         if (image === undefined) throw new TypeError("parameter 1 is not of type 'ImageBitmap'");
         if (image.id === 0) throw new DOMException('the bitmap has been closed', 'InvalidStateError');
         const { width, height } = image;
-        const { 0: w, 1: h } = fit(c, width, height);
-        putImage(c.id, image, 0, 0, width, height, 0, 0, w, h);
+        empty(c, width, height);
+        putImage(c.id, image, 0, 0, width, height, 0, 0, width, height);
         apply(close, bitmap, []);
       }
     }
     tag(ImageBitmapRenderingContext);
     const { close } = ImageBitmap.prototype;
+    const awayError = () => new DOMException('the canvas was handed to script elsewhere', 'InvalidStateError');
     const contextOf = (canvas, type, options, Context) => {
       type = `${type}`;
       const wantsGL = drawsWebGL && (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl');
       const shows = type === 'bitmaprenderer';
       if (type !== '2d' && !wantsGL && !shows) return null;
       const known = contexts.get(canvas);
+      if (known?.away) throw awayError();
       if (known !== undefined && (shows || known.shows)) return shows && known.shows ? known.context : null;
       // `present` is there with WebGL. A canvas has one kind of context.
       if (known !== undefined) return wantsGL === (known.present !== undefined) && known.two === (wantsGL ? type === 'webgl2' : undefined) ? known.context : null;
@@ -1009,8 +1018,84 @@
       return lent.canvasEncode(id, type, quality);
     };
     const blobOf = (file) => (file === undefined ? null : new (the('Blob'))(only, { bytes: file[1], type: file[0] }));
+    // Canvases without an element whose pictures an element shows. Script may have them in a worker, with a pipe between, see
+    // prelude_work.js: a frame goes there as [width, height, pixels], and an answer comes when it was shown. The next
+    // waits for that, so a page that is not seen has nobody draw.
+    const links = new Map();
+    let isOffscreen, partsOf, leave;
+    let onFree = null;
+    const sendFrame = (canvas, link) => {
+      const c = contexts.get(canvas);
+      if (c === undefined) return;
+      const { pipe } = link;
+      const { width, height } = canvas;
+      if (pipe.id === 0) {
+        if (pipe.other === null || !pipe.other.show(c.id, width, height, null)) links.delete(canvas);
+        return;
+      }
+      if (link.busy) {
+        link.late = true;
+        return;
+      }
+      const data = lent.canvasRead(c.id, 0, 0, width, height) ?? null;
+      link.busy = true;
+      work().send(pipe, [width, height, data], data === null ? [] : [data.buffer]);
+    };
+    const linkTo = (canvas, pipe) => {
+      const link = { pipe, busy: false, late: false };
+      links.set(canvas, link);
+      pipe.hear = (message) => {
+        link.busy = false;
+        if (message === null) links.delete(canvas);
+        else if (link.late) {
+          link.late = false;
+          sendFrame(canvas, link);
+        }
+        onFree?.();
+      };
+      work().startPipe(pipe);
+      return canvas;
+    };
+    const handOver = (element) => {
+      if (contexts.has(element)) throw new DOMException('the canvas has a context already', 'InvalidStateError');
+      const { width, height } = element;
+      new ImageBitmapRenderingContext(only, element);
+      const c = contexts.get(element);
+      if (c === undefined) throw new DOMException('there is no canvas', 'InvalidStateError');
+      c.away = true;
+      const { 0: near, 1: far } = work().twoPipes();
+      // The pipe must not keep the element.
+      const weak = new WeakRef(element);
+      near.show = (id, w, h, data) => {
+        const shown = weak.deref();
+        if (shown === undefined) {
+          work().closePipe(near);
+          return false;
+        }
+        const own = contexts.get(shown);
+        if (ownAttr(shown, 'width') !== `${w}`) putAttr(shown, 'width', `${w}`);
+        if (ownAttr(shown, 'height') !== `${h}`) putAttr(shown, 'height', `${h}`);
+        empty(own, w, h);
+        if (id !== 0) putImage(own.id, { element: null, id }, 0, 0, w, h, 0, 0, w, h);
+        flush();
+        if (data !== null) lent.canvasWrite(own.id, data, w, 0, 0, 0, 0, w, h);
+        return true;
+      };
+      near.hear = (message) => {
+        if (message === null || !near.show(0, ...each(message.data))) return;
+        nextFrame(() => work().send(near, 0, []));
+      };
+      work().startPipe(near);
+      return linkTo(new OffscreenCanvas(width, height), far);
+    };
+    const bitmapFrom = (width, height, data) => new ImageBitmap(only, (owner) => {
+      const id = lent.canvasOpen(owner, null, width, height);
+      if (id === 0) throw new DOMException('there is no canvas', 'InvalidStateError');
+      if (data !== null) lent.canvasWrite(id, data, width, 0, 0, 0, 0, width, height);
+      return { element: null, id, width, height };
+    });
     class OffscreenCanvas extends EventTarget {
-      #width; #height;
+      #width; #height; #gone = false;
       constructor(width, height) {
         super();
         [this.#width, this.#height] = each(listMap([width, height], (v) => {
@@ -1023,7 +1108,24 @@
       set width(v) { this.#width = Math.max(0, Math.trunc(Number(v)) || 0); resized(this); }
       get height() { return this.#height; }
       set height(v) { this.#height = Math.max(0, Math.trunc(Number(v)) || 0); resized(this); }
-      getContext(type, options) { return contextOf(this, type, options, OffscreenCanvasRenderingContext2D); }
+      static {
+        isOffscreen = (v) => typeof v === 'object' && v !== null && #gone in v;
+        // Its size and the pipe to its element, for the one that takes its place.
+        partsOf = (canvas) => {
+          if (canvas.#gone) throw new DOMException('an OffscreenCanvas has been transferred already', 'DataCloneError');
+          if (contexts.has(canvas)) throw new DOMException('an OffscreenCanvas with a context cannot be transferred', 'InvalidStateError');
+          return [canvas.#width, canvas.#height, links.get(canvas)?.pipe ?? null];
+        };
+        leave = (canvas) => {
+          links.delete(canvas);
+          canvas.#gone = true;
+          canvas.#width = canvas.#height = 0;
+        };
+      }
+      getContext(type, options) {
+        if (this.#gone) throw awayError();
+        return contextOf(this, type, options, OffscreenCanvasRenderingContext2D);
+      }
       async convertToBlob(options) {
         const blob = blobOf(encoded(this, options?.type, options?.quality));
         if (blob === null) throw sizeError('the canvas is empty');
@@ -1056,6 +1158,7 @@
     const resized = (canvas) => {
       const c = contexts.get(canvas);
       if (c === undefined) return;
+      if (c.away) return;
       if (c.present === undefined && !c.shows) return reset(c);
       const { 0: width, 1: height } = fit(c, canvas.width, canvas.height);
       c.resized?.(width, height);
@@ -1085,6 +1188,45 @@
     return {
       CanvasRenderingContext2D, OffscreenCanvasRenderingContext2D, CanvasGradient, CanvasPattern, Path2D, TextMetrics,
       ImageBitmap, ImageBitmapRenderingContext, OffscreenCanvas, createImageBitmap, flush, leaves, resized, pixelsOf, parseFont,
+      handOver,
+      // For messages. Pixels are those that script gets.
+      isBitmap: (v) => bitmapOf(v) !== undefined,
+      bitmapParts(bitmap) {
+        const { id, width, height } = bitmapOf(bitmap);
+        if (id === 0) throw new DOMException('an ImageBitmap has been closed', 'DataCloneError');
+        flush();
+        return [width, height, lent.canvasRead(id, 0, 0, width, height) ?? null];
+      },
+      closeBitmap: (bitmap) => apply(close, bitmap, []),
+      bitmapFrom,
+      isOffscreen: (v) => isOffscreen(v),
+      canvasParts: (canvas) => partsOf(canvas),
+      leaveCanvas: (canvas) => leave(canvas),
+      canvasFrom(width, height, pipe) {
+        const canvas = new OffscreenCanvas(width, height);
+        return pipe === null ? canvas : linkTo(canvas, pipe);
+      },
+      // At the end of a task: elements get what was drawn for them.
+      sendFrames() {
+        if (links.size === 0) return;
+        for (const { 0: canvas, 1: link } of each([...each(links)])) {
+          const c = contexts.get(canvas);
+          if (c !== undefined && lent.canvasFresh(c.id)) sendFrame(canvas, link);
+        }
+      },
+      // Whether a frame is on its way. `then` is called when none is any more.
+      isBusy(then) {
+        for (const { 1: link } of each(links)) {
+          if (link.busy) {
+            onFree = () => {
+              onFree = null;
+              then();
+            };
+            return true;
+          }
+        }
+        return false;
+      },
       getContext: (canvas, type, options) => contextOf(canvas, type, options, CanvasRenderingContext2D),
       toDataURL(canvas, type, quality) {
         const file = encoded(canvas, type, quality);

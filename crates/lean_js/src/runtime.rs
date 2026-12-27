@@ -609,6 +609,11 @@ impl JsRuntime {
         sum
     }
 
+    /// Gives back the canvases that script has lost, for who has no frames.
+    pub(crate) fn sweep_canvases(&mut self) {
+        crate::canvas::sweep(&self.shared);
+    }
+
     /// Runs the `requestAnimationFrame` callbacks. Call it once per frame,
     /// before style and layout. If one is interrupted, the rest of the page's
     /// waits for the next frame.

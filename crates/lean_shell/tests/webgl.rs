@@ -178,3 +178,48 @@ fn a_canvas_without_an_element_gives_its_pictures() {
     assert_eq!(text, "40,255,0,0,255;0,0,0,0;0,0,0,0;0,255,0,0,255;20,0,0,0,0,0;true,0,0,255,128;");
     assert_eq!(color(&picture, 5, 34), (255, 0, 0));
 }
+
+/// A worker draws for a `<canvas>` and makes pictures, with both kinds of context.
+#[test]
+fn a_worker_draws_for_the_page() {
+    let script = r#"const source = `onmessage = ({ data, ports }) => {
+          const { canvas, bitmap } = data, seen = [ports.length, canvas.width, typeof document, typeof HTMLCanvasElement, bitmap.width];
+          const o = canvas.getContext('webgl2'); let n = 0;
+          const flat = new OffscreenCanvas(8, 8), x = flat.getContext('2d'); x.drawImage(bitmap, 0, 0); seen.push(x.getImageData(1, 1, 1, 1).data.join('.'));
+          x.fillStyle = 'lime'; x.fillRect(0, 0, 8, 8); seen.push(x.measureText('word').width > 5);
+          const frame = (time) => {
+            o.clearColor(n / 3, 0, 0, 1); o.clear(o.COLOR_BUFFER_BIT); n++;
+            if (n < 4) return requestAnimationFrame(frame);
+            canvas.width = 20; o.clearColor(1, 1, 0, 1); o.clear(o.COLOR_BUFFER_BIT);
+            const made = flat.transferToImageBitmap();
+            setTimeout(() => requestAnimationFrame(() => postMessage({ seen: [...seen, o.getError(), time > 0].join(), made }, [made])), 50);
+          };
+          requestAnimationFrame(frame);
+        }`;
+        const shown = document.createElement('canvas'); shown.width = shown.height = 40; shown.style.cssText = 'display:block;width:40px;height:40px'; document.body.prepend(shown);
+        const away = shown.transferControlToOffscreen();
+        const errors = [() => shown.getContext('2d'), () => shown.transferControlToOffscreen()].map((f) => { try { f(); } catch (e) { return e.name; } });
+        const small = document.createElement('canvas'); small.width = small.height = 4; small.getContext('2d').fillRect(0, 0, 4, 4);
+        const w = new Worker(URL.createObjectURL(new Blob([source])));
+        createImageBitmap(small).then((bitmap) => {
+          w.postMessage({ canvas: away, bitmap }, [away, bitmap]);
+          try { away.getContext('2d'); } catch (e) { errors.push(e.name); }
+          say(away.width, bitmap.width, ...errors);
+        });
+        w.onerror = (e) => say(e.message);
+        w.onmessage = ({ data: { seen, made } }) => { const x = small.getContext('2d'); x.drawImage(made, 0, 0); say(seen, shown.width, x.getImageData(1, 1, 1, 1).data.join('.')); };"#;
+    let Some((text, picture)) = shot("{}", script) else { return };
+    assert_eq!(text, "0,0,InvalidStateError,InvalidStateError,InvalidStateError;0,40,undefined,undefined,4,0.0.0.255,true,0,true,20,0.255.0.255;");
+    assert_eq!(color(&picture, 5, 34), (255, 255, 0));
+}
+
+/// An `OffscreenCanvas` that stays with the page shows what it has at the end of a task.
+#[test]
+fn a_canvas_can_be_drawn_on_from_the_same_page() {
+    let script = "const s = document.createElement('canvas'); s.width = s.height = 40; s.style.display = 'block'; document.body.prepend(s);
+        const x = structuredClone(s.transferControlToOffscreen === undefined ? 0 : { a: 1 }).a; const o = s.transferControlToOffscreen(), t = structuredClone(o, { transfer: [o] });
+        const p = t.getContext('2d'); p.fillStyle = 'red'; p.fillRect(0, 0, 40, 40); say(x, t instanceof OffscreenCanvas, o.width, t.width);";
+    let Some((text, picture)) = shot("{}", script) else { return };
+    assert_eq!(text, "1,true,0,40;");
+    assert_eq!(color(&picture, 5, 34), (255, 0, 0));
+}

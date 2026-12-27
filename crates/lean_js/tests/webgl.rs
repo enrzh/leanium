@@ -191,10 +191,17 @@ fn the_newer_version_has_more_calls() {
 
 #[test]
 fn a_context_can_be_lost_and_come_back() {
+    for (canvas, kind) in [("c", "webgl"), ("c", "webgl2"), ("new OffscreenCanvas(8, 4)", "webgl2")] {
+        lost_and_back(canvas, kind);
+    }
+}
+
+fn lost_and_back(canvas: &str, kind: &str) {
     let (mut js, host) = start();
+    run(&mut js, &format!("var c = {canvas}, kind = '{kind}'; 0"));
     run(
         &mut js,
-        "var g = c.getContext('webgl'), seen = [];
+        "var g = c.getContext(kind), b = g.createBuffer(), seen = [];
          c.addEventListener('webglcontextlost', (e) => { seen.push(e.type, e instanceof WebGLContextEvent); e.preventDefault(); });
          c.addEventListener('webglcontextrestored', (e) => seen.push(e.type, g.isContextLost()));
          var x = g.getExtension('WEBGL_lose_context'); x.loseContext(); 0",
@@ -203,7 +210,7 @@ fn a_context_can_be_lost_and_come_back() {
     check(&mut js, &[("seen.join()", "webglcontextlost,true"), ("g.isContextLost() + ',' + g.getParameter(1)", "true,null")]);
     run(&mut js, "seen = []; x.restoreContext(); 0");
     js.run_until_idle(Duration::from_secs(1));
-    check(&mut js, &[("seen.join()", "webglcontextrestored,false")]);
+    check(&mut js, &[("seen.join()", "webglcontextrestored,false"), ("g.isBuffer(b) + ',' + (g.getExtension('WEBGL_lose_context') === x)", "false,false")]);
     // The host loses it.
     host.0.borrow_mut().lost = true;
     run(&mut js, "seen = []; g.clear(g.COLOR_BUFFER_BIT); 0");
