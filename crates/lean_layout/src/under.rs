@@ -1,0 +1,226 @@
+//! Boxes that are fixed to the viewport, and what of the page is painted over them.
+//!
+//! A window shows most of them as a picture on top of the page, which stays where it is
+//! while the page scrolls. That is wrong for one that something of the page is painted over,
+//! such as a picture behind everything: it has to be painted with the page, again for each
+//! scroll position. [`LayoutResult::settle_fixed`] finds out which these are.
+
+use std::collections::HashSet;
+
+use lean_paint::{DisplayList, FontContext, Ink, Rect};
+use lean_style::Position;
+
+use crate::apart::each_drawn;
+use crate::boxes::*;
+use crate::paint::{self, Painter};
+use crate::{LayoutResult, StickAxis, StickyBox, View};
+
+/// Which boxes that are fixed to the viewport are painted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pins {
+    All,
+    None,
+    /// Those that something of the page covers.
+    Under,
+    /// The others.
+    Over,
+}
+
+/// Of a page with more of them it is not asked first whether it is worth a closer look.
+const MOST: usize = 64;
+
+impl Painter<'_> {
+    /// Whether to paint this box, which is fixed to the viewport.
+    pub fn paints_pin(&self, id: u32) -> bool {
+        match self.pins {
+            Pins::All => true,
+            Pins::None => false,
+            Pins::Under => self.r.moves.under.borrow().contains(&id),
+            Pins::Over => !self.r.moves.under.borrow().contains(&id),
+        }
+    }
+
+    /// Whether anything can be painted over a fixed box, by the order of the layers alone.
+    fn may_cover_pins(&self) -> bool {
+        let pins: Vec<&Layer> = self.t.layers.iter().filter(|l| self.pinned(l.id)).collect();
+        if pins.len() > MOST {
+            return true;
+        }
+        pins.into_iter().any(|l| {
+            let mut l = *l;
+            loop {
+                // The text around it comes after it.
+                if l.z < 0 {
+                    return true;
+                }
+                let after = self.layers(l.owner).iter().skip_while(|k| k.id != l.id).skip(1);
+                if after.into_iter().any(|k| !self.pinned(k.id) && !self.is_unseen(k)) {
+                    return true;
+                }
+                match self.t.layers.iter().find(|k| k.id == l.owner && k.owner != l.owner) {
+                    Some(k) if !self.pinned(k.id) => l = *k,
+                    _ => return false,
+                }
+            }
+        })
+    }
+}
+
+fn overlap(a: &Rect, b: &Rect) -> bool {
+    // Boxes that only touch may share a part of a pixel.
+    let by = 0.5;
+    a.x + by < b.right() && b.x + by < a.right() && a.y + by < b.bottom() && b.y + by < a.bottom()
+}
+
+impl LayoutResult {
+    fn has_fixed(&self) -> bool {
+        !self.tree.layers.is_empty() && self.styles.iter().any(|s| s.layout.position == Position::Fixed)
+    }
+
+    /// The boxes that something of the page is painted over, in a window at `viewport`.
+    fn covered_pins(&self, fonts: &FontContext, viewport: Rect) -> HashSet<u32> {
+        let mut out = HashSet::new();
+        if !self.has_fixed() {
+            return out;
+        }
+        let mut p = paint::painter(self, fonts, &View::of(viewport), None);
+        if !p.may_cover_pins() {
+            return out;
+        }
+        p.marks_pins = true;
+        p.draw();
+        let list = std::mem::take(&mut p.list);
+        drop(p);
+        let mut drawn: Vec<(Option<u32>, Rect)> = Vec::new();
+        each_drawn(&list, &mut Ink::new(fonts), |_, _| true, |_, pin, r| drawn.push((pin, r)));
+        // From the last one: what is above a box counts if it is painted with the page.
+        let mut above: Vec<Rect> = Vec::new();
+        let mut end = drawn.len();
+        while end > 0 {
+            let pin = drawn[end - 1].0;
+            let start = drawn[..end].iter().rposition(|d| d.0 != pin).map_or(0, |i| i + 1);
+            let part = &drawn[start..end];
+            let below = match pin {
+                None => true,
+                Some(id) => {
+                    out.contains(&id) || part.iter().any(|(_, r)| above.iter().any(|a| overlap(a, r)))
+                }
+            };
+            if below {
+                above.extend(part.iter().map(|d| d.1));
+                out.extend(pin);
+            }
+            end = start;
+        }
+        out
+    }
+
+    /// Finds out which boxes that are fixed to the viewport something of the page is painted
+    /// over while the window is at `viewport`. From then on views without fixed boxes have these,
+    /// and [`display_fixed`](Self::display_fixed) has the others. Returns whether they are
+    /// others than before. Costs next to nothing if the order of the layers rules it out.
+    pub fn settle_fixed(&self, fonts: &FontContext, viewport: Rect) -> bool {
+        let new = self.covered_pins(fonts, viewport);
+        let mut old = self.moves.under.borrow_mut();
+        let differs = *old != new;
+        *old = new;
+        differs
+    }
+
+    /// Whether [`settle_fixed`](Self::settle_fixed) would find others now.
+    pub fn unsettles_fixed(&self, fonts: &FontContext, viewport: Rect) -> bool {
+        let new = self.covered_pins(fonts, viewport);
+        *self.moves.under.borrow() != new
+    }
+
+    /// Records the boxes that are fixed to the viewport and lie on top of the page, without the
+    /// page, in the coordinates of a window of this size.
+    pub fn display_fixed(&self, fonts: &FontContext, width: f32, height: f32) -> DisplayList {
+        // Only they are in a window far below the page, after the canvas.
+        let area = Rect::new(0.0, self.content_size().height + 100_000.0, width, height);
+        let record = |pins: Pins| {
+            let mut p = paint::painter(self, fonts, &View::of(area), None);
+            p.pins = pins;
+            p.draw();
+            std::mem::take(&mut p.list)
+        };
+        let mut list = record(Pins::Over);
+        // How a command looks does not tell which are of the canvas: a box may fill the window as well.
+        list.skip_commands(record(Pins::None).commands().len());
+        list.shrink_to_fit();
+        list
+    }
+
+    /// The place of those that are painted with the page: like a sticky box, they are somewhere
+    /// else on it after scrolling.
+    pub(crate) fn under_place(&self, viewport: Rect) -> Option<StickyBox> {
+        let axis = |at: f32, size: f32| StickAxis { at, size, start: None, end: None, hold: (at, at + size) };
+        (!self.moves.under.borrow().is_empty()).then(|| StickyBox {
+            part: None,
+            rect: viewport,
+            top: viewport.y,
+            bottom: viewport.bottom(),
+            axes: Some([axis(viewport.x, viewport.width), axis(viewport.y, viewport.height)]),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lean_paint::{Color, Command};
+
+    use super::*;
+    use crate::tests::{fonts, page};
+
+    const RED: Color = Color::rgb(255, 0, 0);
+
+    /// Whether the red box is on the page, and whether it is on top of it.
+    fn places(html: &str, scroll: f32) -> (bool, bool) {
+        let p = page(html);
+        let window = Rect::new(0.0, scroll, 800.0, 600.0);
+        p.out.settle_fixed(&fonts(), window);
+        let red = |l: &DisplayList| l.commands().iter().any(|c| matches!(c, Command::FillRect(_, c) if *c == RED));
+        let view = View { viewport: window, clip: window, fixed: false };
+        (red(&p.out.display_view(&fonts(), &view)), red(&p.out.display_fixed(&fonts(), 800.0, 600.0)))
+    }
+
+    #[test]
+    fn a_fixed_box_is_on_the_page_only_if_something_is_over_it() {
+        const TOP: (bool, bool) = (false, true);
+        const PAGE: (bool, bool) = (true, false);
+        let all = "position:fixed;inset:0;background:#ff0000";
+        let bar = "position:fixed;top:0;left:0;width:800px;height:50px;background:#ff0000";
+        let text = "<div style='height:3000px'>text</div>";
+        assert_eq!(places(&format!("<div style='{all}'></div>{text}"), 0.0), TOP);
+        // Pictures behind the page.
+        assert_eq!(places(&format!("<div style='{all};z-index:-1'></div>{text}"), 0.0), PAGE);
+        assert_eq!(places(&format!("<div style='{all}'></div><div style='position:relative'>{text}</div>"), 0.0), PAGE);
+        // Inside of a stacking context below another one.
+        let nested = format!("<div style='position:relative;z-index:1'><div style='{all}'></div></div><div style='position:relative;z-index:2'>{text}</div>");
+        assert_eq!(places(&nested, 0.0), PAGE);
+        // Nothing can be seen of what is over it.
+        assert_eq!(places(&format!("<div style='{bar}'></div>{text}<div style='position:absolute;top:0;width:9px;height:9px'></div>"), 0.0), TOP);
+        // Only at some places of the page.
+        let late = format!("<div style='{bar}'></div>{text}<div style='position:absolute;top:1000px;width:90px;height:90px;background:blue'></div>");
+        assert_eq!(places(&late, 0.0), TOP);
+        assert_eq!(places(&late, 1000.0), PAGE);
+        assert_eq!(places(&late, 2000.0), TOP);
+    }
+
+    #[test]
+    fn a_fixed_box_under_one_on_the_page_is_there_as_well() {
+        // Blue is under the picture, and that under the text.
+        let p = page(
+            "<div style='position:fixed;inset:0;background:blue'></div><div style='position:fixed;inset:0;background:#ff0000'></div>\
+             <div style='position:relative'>text</div><div style='position:fixed;top:300px;width:9px;height:9px;background:lime'></div>",
+        );
+        let window = Rect::new(0.0, 0.0, 800.0, 600.0);
+        assert!(p.out.settle_fixed(&fonts(), window));
+        assert!(!p.out.settle_fixed(&fonts(), window) && !p.out.unsettles_fixed(&fonts(), window));
+        let fills = |l: &DisplayList| l.commands().iter().filter(|c| matches!(c, Command::FillRect(..))).count();
+        let view = View { viewport: window, clip: window, fixed: false };
+        assert_eq!((fills(&p.out.display_view(&fonts(), &view)), fills(&p.out.display_fixed(&fonts(), 800.0, 600.0))), (2, 1));
+        // It goes with the window.
+        assert_eq!(p.out.sticky_boxes(&fonts(), window).len(), 1);
+    }
+}

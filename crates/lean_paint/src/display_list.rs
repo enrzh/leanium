@@ -1350,6 +1350,46 @@ impl DisplayList {
         })
     }
 
+    /// Where the list may paint: a rectangle for each command that draws, in the
+    /// coordinates of the list, cut by the clips around it.
+    pub fn drawn_areas(&self) -> Vec<Rect> {
+        let reach = self.filter_reach();
+        let (mut ts, mut stack) = (Affine::IDENTITY, Vec::new());
+        let mut clips: Vec<Option<Rect>> = Vec::new();
+        let mut out = Vec::new();
+        let cut = |r: Rect, by: &Rect| {
+            Rect::from_edges(r.x.max(by.x), r.y.max(by.y), r.right().min(by.right()), r.bottom().min(by.bottom()))
+        };
+        for command in self.packed() {
+            let clip = match command {
+                Command::PushClipRect(r) => Some(Some(r)),
+                Command::PushClipRoundedRect(at) => Some(Some(self.stream.rect(at))),
+                Command::PushClipPath(_) => Some(None),
+                _ => None,
+            };
+            let around = clips.last().copied().flatten();
+            if let Some(clip) = clip {
+                let clip = clip.map(|r| ts.map_rect(&r));
+                clips.push(match (clip, around) {
+                    (Some(r), Some(by)) => Some(cut(r, &by)),
+                    (one, other) => one.or(other),
+                });
+            } else if let Command::PopClip = command {
+                clips.pop();
+            } else if let Some(r) = self.bounds(&command) {
+                // What a filter spreads is cut by the clips around the filter only,
+                // so there the clip counts with that much more.
+                let r = ts.map_rect(&r).inflate(reach);
+                let r = around.map_or(r, |by| cut(r, &by.inflate(reach)));
+                if !r.is_empty() && (r.x + r.y + r.width + r.height).is_finite() {
+                    out.push(r);
+                }
+            }
+            self.follow(&command, &mut ts, &mut stack);
+        }
+        out
+    }
+
     /// Which of some rectangles this list and `other` may paint differently.
     ///
     /// Finer than [`changed_area`](Self::changed_area) if things far from each

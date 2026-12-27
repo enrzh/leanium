@@ -1259,10 +1259,16 @@ impl Worker<'_, '_> {
     /// shows it.
     fn moved(&self) -> bool {
         let laid = &self.laid;
-        if !self.visible || self.is_ahead() || laid.scroll == self.session.scroll() || laid.stuck(&laid.sticky).next().is_none() {
+        if !self.visible || self.is_ahead() || laid.scroll == self.session.scroll() {
             return false;
         }
         let window = self.window();
+        if !laid.boxes.is_empty() && self.session.paint(|result, fonts, _| result.unsettles_fixed(fonts, window)) == Some(true) {
+            return true;
+        }
+        if laid.stuck(&laid.sticky).next().is_none() {
+            return false;
+        }
         let now = self.session.paint(|result, fonts, _| result.sticky_boxes(fonts, window));
         let seen = |b: &StickyBox| b.top < window.bottom() && b.bottom > window.y;
         let now = now.unwrap_or_default();
@@ -1313,6 +1319,7 @@ impl Worker<'_, '_> {
                 shift: 0,
             };
             let c = result.canvas_color();
+            let flips = !boxes.is_empty() && result.settle_fixed(fonts, window);
             let sticky = result.sticky_boxes(fonts, window);
             let info = LayoutInfo {
                 layout: next_id(),
@@ -1328,9 +1335,9 @@ impl Worker<'_, '_> {
                 failed: self.failed,
                 time: self.spent,
             };
-            (info, sticky)
+            (info, sticky, flips)
         });
-        let Some((mut info, sticky)) = sent else { return };
+        let Some((mut info, sticky, flips)) = sent else { return };
         let old = std::mem::replace(
             &mut self.laid,
             Laid {
@@ -1348,12 +1355,18 @@ impl Worker<'_, '_> {
             self.laid.apart = old.apart;
             let laid = &self.laid;
             let pairs = laid.stuck(&old.sticky).zip(laid.stuck(&laid.sticky)).filter(|(a, b)| a != b);
-            let except = pairs.flat_map(|(a, b)| [(a.top, a.bottom), (b.top, b.bottom)]).collect();
+            let mut except: Vec<(f32, f32)> = pairs.flat_map(|(a, b)| [(a.top, a.bottom), (b.top, b.bottom)]).collect();
+            if flips {
+                // A fixed box has come to the page, or left it.
+                except.extend([old.scroll.1, window.y].map(|y| (y, y + viewport.height)));
+            }
             self.laid.same = Some(Same { scene: old.scene, except });
         }
         if self.visible {
-            if !same {
+            if !same || flips {
                 self.record_layers();
+            }
+            if !same {
                 self.record_moving(false);
             }
             let view = self.view();

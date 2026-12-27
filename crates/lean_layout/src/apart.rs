@@ -141,10 +141,10 @@ const MOST_LIFTED: usize = 16;
 const LIFTED_SIDE: f32 = 512.0;
 const LIFTED_BOXES: usize = 64;
 /// A place in a list is marked with an empty clip at this height.
-const MARK: f32 = -8_388_608.0;
+pub(crate) const MARK: f32 = -8_388_608.0;
 /// The heights of those where a layer begins and ends.
-const BEGINS: f32 = 1.0;
-const ENDS: f32 = 2.0;
+pub(crate) const BEGINS: f32 = 1.0;
+pub(crate) const ENDS: f32 = 2.0;
 /// The reach of a layer that has been moved is not known any more.
 const FAR: f32 = 1e7;
 
@@ -169,6 +169,8 @@ pub struct Moves {
     own: HashSet<u32>,
     /// Something moved since the reach of everything was found.
     moved: Cell<bool>,
+    /// The fixed boxes that are painted with the page; see `under`.
+    pub(crate) under: RefCell<HashSet<u32>>,
 }
 
 impl Moves {
@@ -179,6 +181,7 @@ impl Moves {
     /// The boxes are about to change. Returns whether something moved.
     pub fn forget(&mut self) -> bool {
         self.places.get_mut().clear();
+        self.under.get_mut().clear();
         self.moved.take()
     }
 
@@ -373,7 +376,7 @@ fn covered(list: &DisplayList, command: &Command, ink: &mut Ink) -> Option<Rect>
 /// What a list draws: calls `f` with the number of marks before it, the
 /// innermost layer around it if those are marked, and the area, after clips
 /// and transforms.
-fn each_drawn(
+pub(crate) fn each_drawn(
     list: &DisplayList,
     ink: &mut Ink,
     near: impl Fn(usize, &Rect) -> bool,

@@ -12,7 +12,7 @@ use lean_style::{
     Position, SkipInk, TextDecorationStyle, Visibility,
 };
 
-use crate::apart::{Around, Parting, Stays};
+use crate::apart::{Around, Parting, Stays, BEGINS, ENDS, MARK};
 use crate::background::average;
 use crate::boxes::*;
 use crate::engine::{deep, finite, Edges};
@@ -22,6 +22,7 @@ use crate::looks;
 use crate::paint_box::{clip_area, color, inner_radii, intersect, radii, rounded, Ends, WHOLE};
 use crate::text::{FontInfo, TextCache};
 use crate::turn::{is_inner, Letters, Turn};
+use crate::under::Pins;
 use crate::words::{gaps, is_wide, until_gap};
 use crate::{LayoutResult, StickAxis, StickyBox, View};
 
@@ -69,8 +70,10 @@ pub struct Painter<'a> {
     pub origin: Point,
     /// The viewport in the list's coordinates.
     pub port: Rect,
-    /// Paint boxes that are fixed to the viewport.
-    fixed: bool,
+    /// Which boxes that are fixed to the viewport to paint.
+    pub(crate) pins: Pins,
+    /// It is marked where one of these begins and ends.
+    pub(crate) marks_pins: bool,
     /// Nesting of transforms.
     pub turned: u32,
     /// What to record in lists of their own, if anything.
@@ -175,7 +178,8 @@ pub fn painter<'a>(
             port.width,
             port.height,
         ),
-        fixed: view.fixed,
+        pins: if view.fixed { Pins::All } else { Pins::Under },
+        marks_pins: false,
         turned: 0,
         apart: None,
         ride: None,
@@ -565,7 +569,7 @@ impl<'a> Painter<'a> {
     // ----- layers -----
 
     /// The layers that belong to a stacking context.
-    fn layers(&self, owner: u32) -> &'a [Layer] {
+    pub(crate) fn layers(&self, owner: u32) -> &'a [Layer] {
         let all = &self.t.layers;
         let start = all.partition_point(|l| l.owner < owner);
         let end = all.partition_point(|l| l.owner <= owner);
@@ -575,6 +579,17 @@ impl<'a> Painter<'a> {
     /// Paints a positioned box or stacking context; `x`, `y` is the corner of
     /// its owner.
     fn layer(&mut self, l: &Layer, x: f32, y: f32) {
+        // What is inside of a fixed box goes with it.
+        let (pins, marks) = (self.pins, self.marks_pins);
+        self.layer_at(l, x, y);
+        if marks && !self.marks_pins {
+            self.list.push_clip_rect(Rect::new(l.id as f32, MARK, 0.0, ENDS));
+            self.list.pop_clip();
+        }
+        (self.pins, self.marks_pins) = (pins, marks);
+    }
+
+    fn layer_at(&mut self, l: &Layer, x: f32, y: f32) {
         let id = l.id;
         if self.leaves_out(id) || self.is_unseen(l) {
             return;
@@ -599,8 +614,13 @@ impl<'a> Painter<'a> {
         let b = *self.t.b(id);
         let around = self.apart.as_ref().map(|a| a.around);
         let (x, y) = if self.pinned(id) {
-            if !self.fixed {
+            if !self.paints_pin(id) {
                 return;
+            }
+            self.pins = Pins::All;
+            if std::mem::take(&mut self.marks_pins) {
+                self.list.push_clip_rect(Rect::new(id as f32, MARK, 0.0, BEGINS));
+                self.list.pop_clip();
             }
             if let Some(a) = &mut self.apart {
                 a.fix();
@@ -823,7 +843,7 @@ impl<'a> Painter<'a> {
 
     /// Whether `position-visibility` hides a layer, or something between it and
     /// its stacking context.
-    fn is_unseen(&self, l: &Layer) -> bool {
+    pub(crate) fn is_unseen(&self, l: &Layer) -> bool {
         let unseen = &self.t.ties.unseen;
         let mut at = l.id;
         while !unseen.is_empty() && at != NONE && at != l.owner {
@@ -1148,7 +1168,7 @@ impl<'a> Painter<'a> {
     }
 
     /// Fixed to the viewport, not to a transformed ancestor.
-    fn pinned(&self, id: u32) -> bool {
+    pub(crate) fn pinned(&self, id: u32) -> bool {
         if self.st(id).layout.position != Position::Fixed {
             return false;
         }

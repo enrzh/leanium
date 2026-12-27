@@ -5,12 +5,12 @@
 //!
 //! * For page tiles the area starts [`SHIFT`] px to the left of the page.
 //!   Fixed boxes land there, and the tile is cut out of the rest.
-//! * For the fixed layer the area lies far below the page. Only fixed boxes
-//!   are in it, after the background of the canvas, which is skipped.
+//! * The fixed layer is recorded by [`LayoutResult::display_fixed`].
 //!
-//! The layer always lies on top of the page, whatever `z-index` says.
+//! The layer lies on top of the page. A box that something of the page is painted over
+//! is not in it but in the rows of the page, see [`LayoutResult::settle_fixed`].
 
-use lean_layout::{LayoutResult, View};
+use lean_layout::LayoutResult;
 use lean_paint::{DisplayList, FontContext, Rect};
 use lean_shell::Viewport;
 
@@ -20,11 +20,14 @@ use crate::tiles::PxRect;
 /// keeps the coordinates of the page exact.
 pub const SHIFT: f32 = 8192.0;
 
-/// Room around a box for its shadow and overflowing content.
+/// Room around what is painted, so that things near each other are in one picture.
 const MARGIN: f32 = 24.0;
+/// If there are more pictures than this, one is made of all.
+const MOST: usize = 32;
 
-/// Records the fixed boxes. Returns the device rectangles of the viewport that
-/// they are in, which do not overlap, and the list for all of them.
+/// Records the fixed boxes, if there are any. Returns the device rectangles of the viewport
+/// that they and all in them are painted in, also what hangs out of them as a menu does or
+/// was moved by a transform. They do not overlap; the list is for all of them.
 pub fn record(
     layout: &LayoutResult,
     fonts: &FontContext,
@@ -41,15 +44,9 @@ pub fn record(
         (viewport.width * scale).round() as i32,
         (viewport.height * scale).round() as i32,
     );
-    let below = layout.content_size().height + 100_000.0;
-    let area = Rect::new(0.0, below, viewport.width, viewport.height);
-    let mut list = layout.display_list(fonts, area);
-    // Without the fixed boxes there is only the canvas. How a command looks does not
-    // tell: a box may fill the window as well.
-    let canvas = layout.display_view(fonts, &View { viewport: area, clip: area, fixed: false });
-    list.skip_commands(canvas.commands().len());
-    list.shrink_to_fit();
-    Some((merge(boxes, scale, screen), list))
+    let list = layout.display_fixed(fonts, viewport.width, viewport.height);
+    let parts = merge(&list.drawn_areas(), scale, screen);
+    (!parts.is_empty()).then_some((parts, list))
 }
 
 /// Device rectangles that cover the boxes, joined until none overlap.
@@ -80,6 +77,11 @@ fn merge(boxes: &[Rect], scale: f32, screen: PxRect) -> Vec<PxRect> {
             );
         }
         out.push(new);
+        if out.len() > MOST {
+            let (l, t) = out.iter().fold((i32::MAX, i32::MAX), |(l, t), o| (l.min(o.x), t.min(o.y)));
+            let (r, b) = out.iter().fold((l, t), |(r, b), o| (r.max(o.x + o.w), b.max(o.y + o.h)));
+            out = vec![PxRect::new(l, t, r - l, b - t)];
+        }
     }
     out
 }
@@ -147,6 +149,33 @@ mod tests {
             .0
             .iter()
             .all(|p| *p == [0, 255, 0, 255]));
+    }
+
+    #[test]
+    fn pictures_reach_as_far_as_what_is_painted() {
+        use lean_layout::{layout_document, NoImages, Size};
+        let parts = |markup: &str| {
+            let doc = lean_dom::parse_html(format!("<!doctype html><body>{markup}").as_bytes(), None);
+            let styles = lean_style::compute_styles(&doc, &lean_style::StyleContext::new(1000.0, 800.0));
+            let fonts = FontContext::new();
+            let layout = layout_document(&doc, &styles, &fonts, &NoImages, Size::new(1000.0, 800.0));
+            let viewport = Viewport { width: 1000.0, height: 800.0, device_pixel_ratio: 1.0 };
+            record(&layout, &fonts, &[Rect::new(0.0, 0.0, 1.0, 1.0)], viewport).map(|r| r.0)
+        };
+        // In the middle by a transform, as many headers are.
+        let middle = parts("<div style='position:fixed;top:0;left:50%;width:800px;height:50px;transform:translateX(-50%);background:red'></div>");
+        assert_eq!(middle, Some(vec![PxRect::new(76, 0, 848, 74)]));
+        // A menu that hangs out of its header, and the same cut off.
+        let menu = |more: &str| {
+            parts(&format!(
+                "<div style='position:fixed;top:0;left:0;width:1000px;height:50px;background:red;{more}'>\
+                 <div style='position:absolute;top:50px;left:100px;width:200px;height:300px;background:blue'></div></div>"
+            ))
+        };
+        assert_eq!(menu(""), Some(vec![PxRect::new(0, 0, 1000, 374)]));
+        assert_eq!(menu("overflow:hidden"), Some(vec![PxRect::new(0, 0, 1000, 74)]));
+        // Nothing is kept for what cannot be seen.
+        assert_eq!(parts("<div style='position:fixed;inset:0'></div>"), None);
     }
 
     #[test]

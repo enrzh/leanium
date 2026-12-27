@@ -98,6 +98,7 @@ pub use text::request as font_request;
 mod top_tests;
 mod trims;
 mod turn;
+mod under;
 mod update;
 mod words;
 
@@ -549,8 +550,10 @@ impl LayoutResult {
     /// layout. Costs next to nothing if there are none.
     pub fn sticky_boxes(&self, fonts: &FontContext, viewport: Rect) -> Vec<StickyBox> {
         let sticky = |s: &Rc<ComputedStyle>| s.layout.position == lean_style::Position::Sticky;
+        // Fixed boxes with something over them are painted with the page, too.
+        let under = self.under_place(viewport);
         if self.tree.layers.is_empty() || !self.styles.iter().any(sticky) {
-            return Vec::new();
+            return under.into_iter().collect();
         }
         let view = View {
             viewport,
@@ -558,7 +561,7 @@ impl LayoutResult {
             fixed: false,
         };
         let all = paint::painter(self, fonts, &view, None).sticky_boxes();
-        all.into_iter().map(|b| b.1).collect()
+        all.into_iter().map(|b| b.1).chain(under).collect()
     }
 
     /// The colour behind the page: the root or body background over white.

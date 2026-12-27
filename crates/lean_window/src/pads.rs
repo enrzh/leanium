@@ -88,10 +88,16 @@ impl Pads {
     /// Whether one that is painted with the page and can be seen is somewhere else now.
     pub fn have_moved(&self, session: &PageSession<'_>) -> bool {
         let (x, y) = session.scroll();
-        if (x, y) == (self.window.x, self.window.y) || self.stuck(&self.sticky).next().is_none() {
+        if (x, y) == (self.window.x, self.window.y) {
             return false;
         }
         let window = Rect { x, y, ..self.window };
+        if session.paint(|result, fonts, _| result.unsettles_fixed(fonts, window)) == Some(true) {
+            return true;
+        }
+        if self.stuck(&self.sticky).next().is_none() {
+            return false;
+        }
         let now = session.paint(|result, fonts, _| result.sticky_boxes(fonts, window)).unwrap_or_default();
         let seen = |b: &StickyBox| b.top < window.bottom() && b.bottom > window.y;
         let mut pairs = self.stuck(&self.sticky).zip(self.stuck(&now));
@@ -111,6 +117,8 @@ impl Pads {
             return Vec::new();
         }
         (self.window.x, self.window.y) = session.scroll();
+        let window = self.window;
+        session.paint(|result, fonts, _| result.settle_fixed(fonts, window));
         let scale = viewport.device_pixel_ratio;
         let far = session.far_frames();
         let mut all = self.record_moving(session, scale, &far);
