@@ -113,6 +113,8 @@ struct Peer {
     queued: usize,
     next: Instant,
     up: bool,
+    /// The other side has told of a way. Before that there is nothing to try, whatever `str0m` says.
+    tried: bool,
     over: bool,
     last: Option<PeerStats>,
     sent: Vec<MediaEgressStats>,
@@ -220,6 +222,7 @@ pub(crate) fn run(voice: Voice, orders: &Receiver<Order>, mut wake: UnixStream) 
         queued: 0,
         next: now + LONG,
         up: false,
+        tried: false,
         over: false,
         last: None,
         sent: Vec::new(),
@@ -423,6 +426,7 @@ impl Peer {
                 self.silent = (state == IceConnectionState::Disconnected).then(Instant::now);
                 let state = match state {
                     IceConnectionState::New => return,
+                    IceConnectionState::Checking if !self.tried => return,
                     IceConnectionState::Checking => State::Checking,
                     IceConnectionState::Disconnected => State::Disconnected,
                     // Else there are no keys yet.
@@ -553,6 +557,9 @@ impl Peer {
             Order::Candidate(text) => {
                 if let Ok(way) = Candidate::from_sdp_string(&text) {
                     self.rtc.add_remote_candidate(way);
+                    if !std::mem::replace(&mut self.tried, true) && !self.up {
+                        self.voice.say(News::State(State::Checking));
+                    }
                     self.settle(true);
                 }
             }
