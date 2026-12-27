@@ -738,6 +738,7 @@ fn exact(input: &mut Parser, cx: &Cx, depth: u32) -> Res<Option<Exact>> {
 fn known(input: &mut Parser, cx: &Cx, depth: u32) -> Res<Exact> {
     Ok(exact(input, cx, depth)?.unwrap_or_else(|| {
         cx.dependent.set(true);
+        cx.uses_current.set(true);
         Exact::of(cx.current)
     }))
 }

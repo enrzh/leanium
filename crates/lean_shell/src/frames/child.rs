@@ -253,6 +253,7 @@ impl Near {
 /// What stays from one document to the next.
 pub(super) struct State {
     size: Option<Viewport>,
+    embedder_dark: bool,
     shown: bool,
     visible: bool,
     loads: u32,
@@ -375,13 +376,14 @@ impl State {
 
 impl Default for State {
     fn default() -> Self {
-        State { size: None, shown: true, visible: true, loads: 0, settled: false, going: None, past: Vec::new(), at: 0, inline: None, left: Vec::new(), next: 0, entries: 0 }
+        State { size: None, embedder_dark: false, shown: true, visible: true, loads: 0, settled: false, going: None, past: Vec::new(), at: 0, inline: None, left: Vec::new(), next: 0, entries: 0 }
     }
 }
 
 /// What was recorded last.
 #[derive(Default)]
 struct Painted {
+    embedder_dark: bool,
     picture: Option<Picture>,
     /// The part of the document that is in the list.
     area: Rect,
@@ -558,6 +560,7 @@ impl Birth {
                 match order {
                     Order::Go(target) => state.lead(*target),
                     Order::Size(size) => state.size = Some(size),
+                    Order::EmbedderDark(on) => state.embedder_dark = on,
                     Order::Shown(on) => state.shown = on,
                     Order::Visible(on) => state.visible = on,
                     // Nothing here has a use for it.
@@ -721,7 +724,7 @@ impl Page {
             if at.0 > most.0 || at.1 > most.1 {
                 self.scroll_to(at.0, at.1);
             }
-            self.paint();
+            self.paint(state.embedder_dark);
         }
         // While it is being left, nobody hears that it was loaded; if it stays
         // after all, they do then.
@@ -789,6 +792,7 @@ impl Page {
                 self.session.command(Command::Resize(size), now);
             }
             Order::ReduceMotion(on) => self.session.command(Command::ReduceMotion(on), now),
+            Order::EmbedderDark(on) => state.embedder_dark = on,
             Order::DarkMode(on) => self.session.command(Command::DarkMode(on), now),
             Order::Covered(on) => self.session.command(Command::Covered(on), now),
             Order::Shown(on) => {
@@ -985,7 +989,7 @@ impl Page {
 
     /// Records the document if anything looks different, and sends that. What
     /// has only been scrolled within the recorded part is sent as it is.
-    fn paint(&mut self) {
+    fn paint(&mut self, embedder_dark: bool) {
         // Before the picture, which leaves room for them.
         let places = self.session.far_places();
         let has_far = !places.is_empty();
@@ -1002,14 +1006,14 @@ impl Page {
         let area = Rect::new(0.0, 0.0, self.session.viewport().width, self.session.viewport().height);
         let still = |p: PlayerControls| if p.fixed { PlayerControls { fixed: false, ..p } } else { p.moved(-dx, -dy) };
         let players = std::mem::take(&mut overlay.players).into_iter().map(still).filter(|p| p.is_within(&area)).collect();
-        self.paint_with(overlay, has_far);
+        self.paint_with(overlay, has_far, embedder_dark);
         self.mail.set_players(players);
         self.mail.set_found(found);
         // After the picture, so that both are seen at once.
         self.mail.set_bars(bars);
     }
 
-    fn paint_with(&mut self, mut overlay: Overlay, has_far: bool) {
+    fn paint_with(&mut self, mut overlay: Overlay, has_far: bool, embedder_dark: bool) {
         if !self.focused {
             // With `autofocus`, for example.
             (overlay.caret, overlay.ring) = (None, None);
@@ -1022,7 +1026,7 @@ impl Page {
         let drawn = self.session.has_drawn() && !self.session.take_canvas_damage().is_empty() || framed;
         let old = &self.painted;
         let moved = old.scroll != scroll;
-        let known = !drawn && (old.generation, old.size) == (generation, size) && old.overlay == overlay;
+        let known = !drawn && old.embedder_dark == embedder_dark && (old.generation, old.size) == (generation, size) && old.overlay == overlay;
         if let Some(p) = old.picture.as_ref().filter(|_| known) {
             if !moved {
                 return;
@@ -1048,7 +1052,7 @@ impl Page {
                 Rect::new(window.x, top, v.width, (window.bottom() + v.height).min(end) - top)
             };
             let draw = |white: bool| {
-                let mut list = layout.display_list(fonts, area);
+                let mut list = layout.frame_display_list(fonts, area, embedder_dark);
                 if white {
                     session.nest_frames_on_white(&mut list);
                 } else {
@@ -1097,7 +1101,7 @@ impl Page {
         if !still {
             self.mail.show(picture.clone());
         }
-        self.painted = Painted { picture: Some(picture), area, bound, size, generation, scroll, overlay };
+        self.painted = Painted { embedder_dark, picture: Some(picture), area, bound, size, generation, scroll, overlay };
     }
 }
 

@@ -271,6 +271,7 @@ struct Frame {
     covered: bool,
     motion: Option<bool>,
     dark: Option<bool>,
+    embedder_dark: bool,
     /// How many pixels its pictures have for one of the screen.
     detail: f32,
     /// Where it is on the page, or in the far frame around it.
@@ -623,6 +624,7 @@ impl Far {
             covered: false,
             motion: None,
             dark: None,
+            embedder_dark: false,
             detail: 1.0,
             place: None,
             serial: 0,
@@ -859,7 +861,7 @@ impl Far {
             images: self.images,
             hides,
         };
-        let first = [Word::Open(Box::new(opened)), Word::Shown(frame.shown), Word::Visible(frame.visible), Word::Covered(frame.covered), Word::Detail(frame.detail)];
+        let first = [Word::Open(Box::new(opened)), Word::EmbedderDark(frame.embedder_dark), Word::Shown(frame.shown), Word::Visible(frame.visible), Word::Covered(frame.covered), Word::Detail(frame.detail)];
         for word in first {
             self.say_to(number, word);
         }
@@ -1033,6 +1035,7 @@ impl Far {
             }
             Word::Covered(on) => frame.covered = *on,
             Word::Dark(on) => frame.dark = Some(*on),
+            Word::EmbedderDark(on) => frame.embedder_dark = *on,
             Word::Motion(on) => frame.motion = Some(*on),
             Word::Freeze => {}
             Word::Focus(..) | Word::Take(_) => {}

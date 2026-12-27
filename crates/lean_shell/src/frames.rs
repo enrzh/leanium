@@ -114,6 +114,7 @@ pub(crate) struct Place {
     /// CSS px, and device pixels for each.
     pub size: (f32, f32),
     pub ratio: f32,
+    pub embedder_dark: bool,
     /// Close enough for one that is lazy.
     pub near: bool,
     /// Close enough to be painted.
@@ -144,6 +145,7 @@ struct Frame {
     /// Its document, if that is a guest.
     near: Option<Box<Near>>,
     size: Option<Viewport>,
+    embedder_dark: bool,
     shown: bool,
     status: Status,
     /// No session for what script writes into its empty document.
@@ -367,6 +369,7 @@ impl Frames {
                         thread: None,
                         near: None,
                         size: None,
+                        embedder_dark: false,
                         shown: false,
                         status: Status::default(),
                         refused: false,
@@ -564,6 +567,7 @@ impl Frames {
         // Before the next one asks how much there is.
         group.keep(f.id, &mail, target.inline.as_ref().map_or(0, |i| i.bytes()), Vec::new());
         if let Some(size) = f.size {
+            mail.order(Order::EmbedderDark(f.embedder_dark));
             mail.order(Order::Size(size));
             mail.order(Order::Shown(f.shown));
         }
@@ -752,6 +756,12 @@ impl Frames {
             let size = Viewport { width: at.size.0.max(1.0), height: at.size.1.max(1.0), device_pixel_ratio: at.ratio };
             // Until it knows its place a frame takes itself to be seen.
             let is_first = f.size.is_none();
+            if f.embedder_dark != at.embedder_dark {
+                f.embedder_dark = at.embedder_dark;
+                if let Some(mail) = &f.mail {
+                    mail.order(Order::EmbedderDark(at.embedder_dark));
+                }
+            }
             if f.size != Some(size) {
                 f.size = Some(size);
                 if let Some(mail) = &f.mail {

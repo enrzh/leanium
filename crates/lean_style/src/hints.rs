@@ -249,7 +249,7 @@ impl HintContext {
             let cx = Default::default();
             let url = crate::parse::Cx::probe(&self.env, &cx).url(url);
             b.push(Value::BackgroundImage(
-                vec![BackgroundImage::Url(url)].into(),
+                vec![BackgroundImage::Url(url, 1.0)].into(),
             ));
         }
         let color = match tag {

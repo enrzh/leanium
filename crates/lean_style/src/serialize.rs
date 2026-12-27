@@ -473,7 +473,7 @@ pub(crate) fn image(i: &BackgroundImage, current: Rgba) -> String {
     };
     match i {
         BackgroundImage::None | BackgroundImage::Unsupported => "none".into(),
-        BackgroundImage::Url(u) => format!("url({})", string(u)),
+        BackgroundImage::Url(u, _) => format!("url({})", string(u)),
         BackgroundImage::LinearGradient(g) => {
             let to = match g.direction {
                 GradientDirection::Angle(180.0) => None,

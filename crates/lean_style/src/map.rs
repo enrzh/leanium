@@ -44,7 +44,7 @@ pub struct StyleMap {
     pub(crate) top: Box<[NodeId]>,
     /// See [`StyleContext::scrollbar_room`](crate::StyleContext).
     pub(crate) scrollbar_room: f32,
-    pub(crate) font_faces: Vec<FontFace>,
+    pub(crate) font_faces: Rc<Vec<FontFace>>,
     pub(crate) counter_styles: List<CounterStyle>,
     pub(crate) elements: usize,
     pub(crate) root: Option<NodeId>,
@@ -347,6 +347,11 @@ impl StyleMap {
     /// The `@font-face` rules in effect.
     pub fn font_faces(&self) -> &[FontFace] {
         &self.font_faces
+    }
+
+    /// The active rules, shared with layout until a sheet or condition changes.
+    pub fn font_face_snapshot(&self) -> Rc<Vec<FontFace>> {
+        self.font_faces.clone()
     }
 
     /// The `@counter-style` rules in effect; the last one with a name counts.

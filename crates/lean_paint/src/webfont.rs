@@ -273,6 +273,10 @@ impl FaceMetrics {
         }
     }
 
+    pub(crate) fn overrides_ascent_or_descent(self) -> bool {
+        self.0[1] != 0 || self.0[2] != 0
+    }
+
     pub(crate) fn size(self, size: f32) -> f32 {
         crate::fonts::clean_size(self.value(0, size, size))
     }

@@ -226,7 +226,8 @@ impl PageSession<'_> {
                 return Place { ratio, ..Place::default() };
             };
             let within = |by: f32| r.bottom() > -by && r.y < size.height + by;
-            Place { size: (r.width, r.height), ratio, near: within(far), shown: within(size.height) }
+            let embedder_dark = self.view.borrow().styles.as_ref().and_then(|s| s.get(node)).is_some_and(|s| s.fine().color_scheme.used_dark());
+            Place { size: (r.width, r.height), ratio, embedder_dark, near: within(far), shown: within(size.height) }
         };
         let places: Vec<(NodeId, Place)> = {
             let nodes = self.services.borrow().frames.nodes();

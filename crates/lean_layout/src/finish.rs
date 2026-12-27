@@ -16,7 +16,9 @@ use crate::Size;
 /// The background behind the page.
 #[derive(Clone, Copy, Debug)]
 pub struct Canvas {
-    /// Over white.
+    /// The root's used colour scheme.
+    pub dark: bool,
+    /// Over the base colour for that scheme.
     pub color: Color,
     /// The box whose background covers the canvas instead of itself.
     pub source: u32,
@@ -762,13 +764,15 @@ pub fn canvas(t: &mut Tree, styles: &[Rc<ComputedStyle>], root: u32, body: u32) 
                 ((u32::from(v) * a + u32::from(base) * (255 - a) + 127) / 255) as u8
             };
             return Canvas {
+                dark,
                 color: Color::rgb(over(c.r), over(c.g), over(c.b)),
                 source: id,
             };
         }
     }
     Canvas {
+        dark,
         color: Color::rgb(base, base, base),
-        source: if dark { root } else { NONE },
+        source: NONE,
     }
 }

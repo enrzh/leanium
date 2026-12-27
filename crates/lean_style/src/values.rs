@@ -1517,8 +1517,8 @@ pub struct BackgroundRepeat {
 pub enum BackgroundImage {
     /// `none`.
     None,
-    /// An absolute URL.
-    Url(Rc<str>),
+    /// An absolute URL and its resolution in dots per CSS pixel.
+    Url(Rc<str>, f32),
     /// `linear-gradient()` and `repeating-linear-gradient()`.
     LinearGradient(Rc<LinearGradient>),
     /// `radial-gradient()` and `repeating-radial-gradient()`.
@@ -2122,13 +2122,14 @@ impl Field for Rc<ClipPath> {
 impl Field for BackgroundImage {
     fn feed<H: Hasher>(&self, h: &mut H) {
         discriminant(self).hash(h);
-        if let BackgroundImage::Url(u) = self {
-            u.feed(h)
+        if let BackgroundImage::Url(u, density) = self {
+            u.feed(h);
+            density.feed(h)
         }
     }
     fn heap(&self) -> usize {
         match self {
-            BackgroundImage::Url(u) => u.heap(),
+            BackgroundImage::Url(u, _) => u.heap(),
             BackgroundImage::LinearGradient(g) => {
                 16 + size_of::<LinearGradient>() + ColorStop::bytes(&g.stops)
             }

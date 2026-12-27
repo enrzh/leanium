@@ -302,6 +302,7 @@ impl Styler {
             rest.apply(P::Color, &mut style);
         }
         rest.values.current = style.text.color;
+        rest.values.uses_current.set(false);
         let mut parts = false;
         for &id in &cascade.touched {
             match id {
@@ -324,6 +325,9 @@ impl Styler {
             rest.apply(P::MaskPositionX, &mut style);
             rest.apply(P::MaskPositionY, &mut style);
             rest.apply(P::BaselineShift, &mut style);
+        }
+        if rest.values.uses_current.get() {
+            style.set(&Value::UsesCurrent(true));
         }
         if rest.flow_sides != 0 {
             style.set(&Value::FlowSides(rest.flow_sides));
@@ -1099,6 +1103,9 @@ impl<'c, 's> Resolver<'c, 's> {
         };
         let mut values = Vec::new();
         let result = parse_property(late.property, text, &cx, &mut values);
+        if cx.uses_current.get() {
+            self.values.uses_current.set(true);
+        }
         if cx.measures.get() {
             self.values.measures.set(true);
         }

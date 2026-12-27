@@ -165,7 +165,8 @@ pub enum Damage {
 #[derive(Clone, Debug, Default)]
 pub struct RestyleResult {
     /// The elements whose style, or that of a pseudo-element, is different
-    /// now, and those with another place in the top layer. New elements are [`Damage::Relayout`]; removed ones are
+    /// now, those with another place in the top layer, and the root when font
+    /// rules change. New elements are [`Damage::Relayout`]; removed ones are
     /// not listed. With container queries, a few may be listed that are
     /// as before. Elements for which only custom properties of the root or the
     /// body are different, which they do not look at, may be left out.
@@ -251,6 +252,7 @@ pub(crate) fn damage_of(id: P, old: &ComputedStyle, new: &ComputedStyle) -> Dama
         | P::Scroll
         | P::Motion
         | P::ModernColors
+        | P::UsesCurrent
         | P::FlowSides
         | P::ExactColors
         | P::ExactText
@@ -487,7 +489,9 @@ impl StyleMap {
             true => None,
             false => Some(std::mem::replace(&mut self.top, top.into())),
         };
+        let faces = self.font_face_snapshot();
         let mut result = self.restyle_with(doc, cx, sheets, changes, &[]);
+        self.check_faces(faces, &mut result);
         // The place in the top layer is not in the styles.
         let moved = old.map_or(Vec::new(), |old| moved(&old, top));
         if !moved.is_empty() {
@@ -496,6 +500,17 @@ impl StyleMap {
             result.merge(before);
         }
         result
+    }
+
+    // Even when every computed style is unchanged, the shell must visit layout.
+    fn check_faces(&mut self, faces: Rc<Vec<crate::FontFace>>, result: &mut RestyleResult) {
+        if !Rc::ptr_eq(&faces, &self.font_faces) {
+            if faces == self.font_faces {
+                self.font_faces = faces;
+            } else if let Some(root) = self.root {
+                result.merge(vec![(root, Damage::Relayout)]);
+            }
+        }
     }
 
     /// Whether an element is a container for queries about its size, or was
@@ -586,8 +601,8 @@ impl StyleMap {
             if !flipped {
                 self.engine = None;
             }
-            self.font_faces = sheets.font_faces(cx);
-            self.font_faces
+            self.font_faces = Rc::new(sheets.font_faces(cx));
+            Rc::make_mut(&mut self.font_faces)
                 .extend(scoped.into_iter().flat_map(|s| s.font_faces(cx)));
             self.counter_styles = counter_styles(cx, sheets, scoped);
         }
@@ -620,8 +635,8 @@ impl StyleMap {
             return self.restyle_whole(doc, cx, sheets);
         }
         if let (Some(scoped), false) = (scoped, moved.is_empty()) {
-            self.font_faces = sheets.font_faces(cx);
-            self.font_faces.extend(scoped.font_faces(cx));
+            self.font_faces = Rc::new(sheets.font_faces(cx));
+            Rc::make_mut(&mut self.font_faces).extend(scoped.font_faces(cx));
             self.counter_styles = counter_styles(cx, sheets, Some(scoped));
         }
         if let Some(scoped) = scoped {
@@ -778,7 +793,9 @@ impl StyleMap {
         self.conceal();
         self.forget_strangers(doc);
         self.engine = None;
+        let faces = self.font_face_snapshot();
         let mut result = self.restyle_whole(doc, cx, sheets);
+        self.check_faces(faces, &mut result);
         let moved = moved(&old, top).into_iter();
         let shown = moved.filter(|n| self.style_index(*n).is_some());
         result.merge(shown.map(|n| (n, Damage::Repaint)).collect());

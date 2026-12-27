@@ -197,6 +197,7 @@ impl FarPage {
         }
         self.mail.order(match word {
             Word::Size(window) => Order::Size(viewport(window)),
+            Word::EmbedderDark(on) => Order::EmbedderDark(on),
             Word::Shown(on) => Order::Shown(on),
             Word::Visible(on) => Order::Visible(on),
             Word::Covered(on) => Order::Covered(on),

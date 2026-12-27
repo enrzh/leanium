@@ -44,6 +44,7 @@ impl StyleMap {
             pseudo: self.pseudo.clone(),
             top: self.top.clone(),
             scrollbar_room: self.scrollbar_room,
+            font_faces: self.font_face_snapshot(),
             counter_styles: self.counter_styles.clone(),
             elements: self.elements,
             root: self.root,
@@ -283,7 +284,7 @@ zoom_parts! {
         BackgroundImage::LinearGradient(g) => g.zoom(z),
         BackgroundImage::RadialGradient(g) => g.zoom(z),
         BackgroundImage::ConicGradient(g) => g.zoom(z),
-        BackgroundImage::None | BackgroundImage::Url(_) | BackgroundImage::Unsupported => {}
+        BackgroundImage::None | BackgroundImage::Url(_, _) | BackgroundImage::Unsupported => {}
     };
     TransformOp: v, z => match v {
         TransformOp::Translate(x, y) => { x.zoom(z); y.zoom(z) }

@@ -1677,7 +1677,7 @@ fn backgrounds() {
     assert_eq!(v.background_color, Color::Rgba(RED));
     assert_eq!(
         v.background_image[0],
-        BackgroundImage::Url("https://e.com/d/a.png".into())
+        BackgroundImage::Url("https://e.com/d/a.png".into(), 1.0)
     );
     assert_eq!(v.background_image.len(), 2);
     assert_eq!(v.background_repeat[0].x, RepeatMode::NoRepeat);
@@ -1758,6 +1758,10 @@ fn radial_and_conic_gradients() {
     let pct = LengthPercentage::Percent;
     let old = layer(
         "-webkit-gradient(linear,left top,left bottom,from(red),color-stop(50%,green),to(blue))",
+    );
+    assert_eq!(
+        old,
+        layer("-webkit-gradient(linear,0 0,0 100%,from(red),color-stop(50%,green),to(blue))")
     );
     assert!(matches!(old, Some(BackgroundImage::LinearGradient(g))
         if g.direction == GradientDirection::Angle(180.0) && g.stops[1].position == Some(pct(0.5))));
@@ -1856,7 +1860,7 @@ fn gradients_name_the_space_and_the_middle() {
 fn masks_and_other_late_additions() {
     let s = inline("-webkit-mask: url(a.svg) center / contain no-repeat content-box");
     let r = &s.rare;
-    assert!(matches!(&r.mask_image[0], BackgroundImage::Url(u) if u.ends_with("a.svg")));
+    assert!(matches!(&r.mask_image[0], BackgroundImage::Url(u, _) if u.ends_with("a.svg")));
     assert_eq!(r.mask_repeat[0].x, RepeatMode::NoRepeat);
     assert_eq!(r.mask_position[0].y, LengthPercentage::Percent(0.5));
     assert_eq!(r.mask_size[0], BackgroundSize::Contain);
@@ -2112,7 +2116,7 @@ fn imports_links_and_urls() {
     );
     assert_eq!(
         s.visual.background_image[0],
-        BackgroundImage::Url("https://e.com/css/i.png".into())
+        BackgroundImage::Url("https://e.com/css/i.png".into(), 1.0)
     );
     assert_eq!(
         *log.borrow(),
@@ -2652,7 +2656,7 @@ fn math_functions() {
 #[test]
 fn data_urls_keep_their_white_space() {
     let p = sheet("#x { background-image: url('data:image/svg+xml,<svg \\\n\twidth=\"1\">') }");
-    let want = BackgroundImage::Url("data:image/svg+xml,<svg %09width=\"1\">".into());
+    let want = BackgroundImage::Url("data:image/svg+xml,<svg %09width=\"1\">".into(), 1.0);
     assert_eq!(p.style("x").visual.background_image[..], [want]);
 }
 
@@ -5315,7 +5319,7 @@ fn addresses_are_trimmed_as_the_url_standard_says() {
     let image = |url: &str| {
         let cx = StyleContext::new(100.0, 100.0).with_base_url("https://e.com/");
         let html = format!("<!doctype html><p id=p style='background: url(\"{url}\")'>");
-        let BackgroundImage::Url(u) =
+        let BackgroundImage::Url(u, _) =
             Page::with(&html, &cx).style("p").visual.background_image[0].clone()
         else {
             panic!("no image");
@@ -6073,27 +6077,28 @@ fn dark_system_colors() {
 fn image_set_density_type_and_cursor() {
     let html = "<!doctype html><div style='background-image:image-set(url(bad) type(\"image/unknown\") 1x,
         url(big) 3x, url(small) 1x, url(mid) 192dpi type(\"image/png\"));cursor:image-set(url(a) 1x) 1 2,pointer'>";
-    for (ratio, want) in [(1.0, "small"), (1.5, "mid"), (4.0, "big")] {
+    for (ratio, want, density) in [(1.0, "small", 1.0), (1.5, "mid", 2.0), (4.0, "big", 3.0)] {
         let mut cx = StyleContext::new(500.0, 500.0);
         cx.device_pixel_ratio = ratio;
         let s = Page::with(html, &cx).style("div");
         assert!(
-            matches!(&s.visual.background_image[0], BackgroundImage::Url(u) if u.ends_with(want))
+            matches!(&s.visual.background_image[0], BackgroundImage::Url(u, d) if u.ends_with(want) && *d == density)
         );
         assert_eq!(s.text.cursor, Cursor::Pointer);
     }
 }
 
 #[test]
-fn mask_axes_and_legacy_flex_aliases() {
+fn mask_axes_and_legacy_box_properties_leave_flex_alone() {
     let s = inline(
         "mask-position-x:9px;mask-position:1px 2px;-webkit-mask-position-y:4px;
-        -webkit-box-pack:justify;-webkit-box-align:center;-webkit-box-flex:3",
+        display:flex;justify-content:center;align-items:stretch;flex-grow:2;
+        -webkit-box-pack:end;-webkit-box-pack:justify;-webkit-box-align:center;-webkit-box-flex:3",
     );
     let r = &s.rare;
     assert_eq!(r.mask_position[0].x, PX(1.0));
     assert_eq!(r.mask_position[0].y, PX(4.0));
-    assert_eq!(r.justify_content, Align::SpaceBetween);
-    assert_eq!(r.align_items, Align::Center);
-    assert_eq!(r.flex_grow, 3.0);
+    assert_eq!(r.justify_content, Align::Center);
+    assert_eq!(r.align_items, Align::Stretch);
+    assert_eq!(r.flex_grow, 2.0);
 }

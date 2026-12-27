@@ -137,7 +137,7 @@ impl Painter<'_> {
         let corners = CornerRadii::ZERO;
         let mut shapes: Vec<Option<(Shape, bool)>> = Vec::new();
         for image in m.mask_image.iter() {
-            if let BackgroundImage::Url(url) = image {
+            if let BackgroundImage::Url(url, _) = image {
                 // `<mask>` elements are not supported.
                 if url.contains('#') && !self.r.images.contains_key(url) {
                     return false;
@@ -158,12 +158,13 @@ impl Painter<'_> {
                     repeat: nth(&m.mask_repeat, i),
                 };
                 let picture = match image {
-                    BackgroundImage::Url(url) => self.r.images.get(url),
+                    BackgroundImage::Url(url, _) => self.r.images.get(url),
                     _ => None,
                 };
-                let known = picture.is_some() || !matches!(image, BackgroundImage::Url(_));
+                let known = picture.is_some() || !matches!(image, BackgroundImage::Url(_, _));
                 let origin = area(nth(&m.mask_origin, i));
-                let t = tiling(&l, picture.map(|p| zoomed(st, p.1)), origin).filter(|_| known);
+                let t = tiling(&l, picture.map(|p| natural_size(st, l.image, p.1)), origin)
+                    .filter(|_| known);
                 let composite = match nth(&m.mask_composite, i) {
                     Some(lean_style::MaskComposite::Subtract) => MaskComposite::Subtract,
                     Some(lean_style::MaskComposite::Intersect) => MaskComposite::Intersect,
@@ -235,7 +236,7 @@ impl Painter<'_> {
     /// Gradient masks (soft edges) are ignored.
     pub fn mask(&mut self, st: &ComputedStyle, r: Rect, e: &Edges, corners: CornerRadii) -> bool {
         let m = &st.rare;
-        let is_url = |i: &BackgroundImage| matches!(i, BackgroundImage::Url(_));
+        let is_url = |i: &BackgroundImage| matches!(i, BackgroundImage::Url(_, _));
         if !m.mask_image.iter().any(is_url) {
             return false;
         }
@@ -294,7 +295,7 @@ impl Painter<'_> {
             return;
         }
         let picture = match l.image {
-            BackgroundImage::Url(url) => match self.r.images.get(url) {
+            BackgroundImage::Url(url, _) => match self.r.images.get(url) {
                 Some(p) => Some(*p),
                 None => return,
             },
@@ -303,7 +304,7 @@ impl Painter<'_> {
             | BackgroundImage::ConicGradient(_) => None,
             _ => return,
         };
-        let natural = picture.map(|p| zoomed(st, p.1));
+        let natural = picture.map(|p| natural_size(st, l.image, p.1));
         let picture = picture.map(|p| p.0);
         let Some(t) = tiling(l, natural, area) else {
             return;
@@ -366,9 +367,13 @@ impl Painter<'_> {
     }
 }
 
-/// The size of a picture in an element with `zoom`.
-fn zoomed(st: &ComputedStyle, size: IntrinsicSize) -> IntrinsicSize {
-    match st.extra().zoom {
+/// Density belongs to the layer, since another layer can use the same URL.
+fn natural_size(st: &ComputedStyle, image: &BackgroundImage, size: IntrinsicSize) -> IntrinsicSize {
+    let density = match image {
+        BackgroundImage::Url(_, d) => *d,
+        _ => 1.0,
+    };
+    match st.extra().zoom / density {
         1.0 => size,
         z => IntrinsicSize {
             width: size.width.map(|v| v * z),
