@@ -1722,6 +1722,9 @@ fn quotes_follow_depth_language_and_style() {
     let deep = "<p style=\"quotes:'<' '>' '(' ')'\"><q>a<q>b<q>c</q></q></q>";
     assert_eq!(text(deep), "<a(b(c))>");
     assert_eq!(text("<p style='quotes:none'><q>a</q>"), "a");
+    // Switches of bahn.de have such a one to be there at all.
+    let stray = "<style>p::before{content:close-quote}</style><p>a<p><q>b</q>";
+    assert_eq!(text(stray), "a\u{201C}b\u{201D}");
 }
 
 #[test]

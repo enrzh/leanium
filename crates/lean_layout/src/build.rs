@@ -2480,8 +2480,13 @@ impl<'a> Builder<'a> {
                 q
             }
             ContentItem::CloseQuote => {
+                // Without one that is open there is none to close.
+                let any = !self.quotes.is_empty();
                 self.close_quote(node);
-                self.quote(node, style, 1)
+                match any {
+                    true => self.quote(node, style, 1),
+                    false => "".into(),
+                }
             }
             ContentItem::NoOpenQuote => {
                 self.quotes.push(node);
