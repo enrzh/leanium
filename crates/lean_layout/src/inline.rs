@@ -806,7 +806,8 @@ impl Engine<'_> {
                 breaks.push((i, forced));
             }
         };
-        crate::breaks::find(text, &mut add, &mut s.simple);
+        let atoms = s.items.iter().filter(|k| k.is == Is::Atom).map(|k| k.off);
+        crate::breaks::find(text, atoms, &mut add, &mut s.simple);
         self.space_breaks(text, s);
         if !text.is_ascii() {
             let mut more = Vec::new();
@@ -1572,31 +1573,6 @@ impl Engine<'_> {
                     take_extras(&s.extras, &mut extra_at, start, false);
                 }
                 (p, used, trail) = (start, s.cloned(start).1, 0.0);
-            }
-            // Look one piece ahead from a space. Keep the ordinary break
-            // if the pair would overflow even on a fresh line.
-            if start < p && self.t.text.as_bytes().get((base + p - 1) as usize) == Some(&b' ') {
-                if let Some(&(q, false)) = s.breaks.get(i) {
-                    let end = s.breaks.get(i + 1).map_or(len, |b| b.0);
-                    let left = self.t.text.get((base + p) as usize..(base + q) as usize);
-                    let right = self.t.text.get((base + q) as usize..(base + end) as usize);
-                    if left
-                        .zip(right)
-                        .is_some_and(|(a, b)| crate::breaks::attached(a, b, !s.atoms.is_empty()))
-                    {
-                        let mut at = extra_at;
-                        let edges = take_extras(&s.extras, &mut at, end, end == len).0;
-                        let pair = s.width(p, self.trimmed(base, p, end, s))
-                            + edges
-                            + s.cloned(p).1
-                            + s.cloned(end).0;
-                        if pair <= (r - l).min(measure) + EPS {
-                            i += 1;
-                        } else {
-                            most = most.min(pair);
-                        }
-                    }
-                }
             }
             let last = i == s.breaks.len();
             let (q, forced) = s.breaks.get(i).copied().unwrap_or((len, false));
