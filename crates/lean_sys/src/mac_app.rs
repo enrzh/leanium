@@ -6,7 +6,7 @@
 //! the three methods needed are added to its class instead of replacing it.
 
 use std::collections::VecDeque;
-use std::ffi::{c_char, CStr};
+use std::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -126,6 +126,43 @@ pub(crate) fn string(text: &str) -> Retained<AnyObject> {
         let empty: Allocated<AnyObject> = msg_send![class!(NSString), alloc];
         msg_send![empty, initWithBytes: text.as_ptr().cast::<std::ffi::c_void>(), length: text.len(), encoding: UTF8]
     }
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    #[allow(clippy::too_many_arguments)]
+    fn CFUserNotificationDisplayAlert(
+        timeout: f64,
+        flags: usize,
+        icon: *const c_void,
+        sound: *const c_void,
+        localization: *const c_void,
+        header: *const c_void,
+        message: *const c_void,
+        default: *const c_void,
+        alternate: *const c_void,
+        other: *const c_void,
+        response: *mut usize,
+    ) -> i32;
+}
+
+/// Asks the user something before there is a window, and waits for the answer.
+/// The first button is the one that Return presses. Returns whether it was the
+/// second.
+pub fn ask_early(title: &str, text: &str, buttons: [&str; 2]) -> bool {
+    const CAUTION: usize = 2;
+    const ALTERNATE: usize = 1;
+    let texts = [title, text, buttons[0], buttons[1]].map(string);
+    let [title, text, first, second] = texts.each_ref().map(|t| Retained::as_ptr(t).cast::<c_void>());
+    let none = std::ptr::null();
+    let mut answer = 0;
+    // SAFETY: an `NSString` is a `CFString`, and these live until the end of
+    // this function; everything else may be null. The answer goes into a live
+    // variable of the size of `CFOptionFlags`.
+    let failed = unsafe {
+        CFUserNotificationDisplayAlert(0.0, CAUTION, none, none, none, title, text, first, second, none, &mut answer)
+    };
+    failed == 0 && answer & 3 == ALTERNATE
 }
 
 /// The text of an `NSString` that is not too long to be a URL.
