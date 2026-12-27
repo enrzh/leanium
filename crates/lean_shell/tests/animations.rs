@@ -704,12 +704,55 @@ fn some_that_move_stay_on_the_page() {
         ("<div style='transform:scale(2)'><div class=spin></div></div>", 0),
         ("<style>@keyframes wide{to{width:90px}}</style><div style='height:9px;animation:wide 1s infinite'></div>", 0),
         ("<style>@keyframes fade{to{opacity:0}}</style><p style='animation:fade 1s infinite'>text</p>", 1),
+        // What style sheets put there moves like an element,
+        ("<style>#a{position:relative} #a::before{content:'';position:absolute;width:9px;height:9px;animation:spin 1s infinite}</style><p id=a>text</p>", 1),
+        ("<style>#a::after{content:'x';display:inline-block;animation:spin 1s infinite}</style><p id=a>text</p>", 1),
+        // but not in what is transformed, or if it is not known how long it is.
+        ("<style>#a{transform:scale(2)} #a::before{content:'';position:absolute;width:9px;height:9px;animation:spin 1s infinite}</style><p id=a>text</p>", 0),
+        ("<style>#a::before{content:attr(id);display:block;width:9px;height:9px;animation:spin 1s infinite}</style><p id=a>text</p>", 0),
     ] {
         with(&format!("{LOG}<style>{SPIN}</style>{body}"), |p| {
             p.run(100);
             assert_eq!(p.s.may_be_apart().len(), count, "{body}");
         });
     }
+}
+
+/// A dot of a style sheet that pulses for ever: the window moves it, and nothing
+/// goes on when it is a little out of sight.
+#[test]
+fn a_dot_that_pulses_is_moved_by_the_window() {
+    let html = format!(
+        "{LOG}<style>body{{margin:0}} @keyframes pulse{{0%{{transform:scale(0);opacity:0}}50%{{transform:scale(.1);opacity:.3}}100%{{transform:scale(1);opacity:0}}}}
+        #a{{position:relative;margin-left:100px;width:50px;height:50px}} #a::before{{content:'';display:block;position:absolute;width:36px;height:36px;top:-18px;left:-18px;border-radius:50%;background:blue;opacity:0;animation:pulse .5s ease-out infinite}}
+        #a::after{{content:'';position:absolute;width:12px;height:12px;top:-6px;left:-6px;background:blue}} #gap{{height:100px}} #far{{height:3000px}}</style>
+        <div id=gap></div><div id=a><b>x</b></div><div id=far></div>"
+    );
+    with(&html, |p| {
+        p.until("the offer", |p| p.s.may_be_apart().len() == 1);
+        let own = p.s.may_be_apart()[0];
+        assert_eq!(own.part, lean_style::AnimatedPart::Before);
+        let r = own.reach;
+        assert!(r.x > 70.0 && r.x <= 82.0 && r.y > 70.0 && r.y <= 82.0 && r.right() >= 118.0 && r.right() < 130.0, "{r:?}");
+        p.s.set_apart([(own.node, own.part)]);
+        let generation = p.s.generation();
+        p.s.take_moved();
+        let mut places = Vec::new();
+        for _ in 0..10 {
+            p.run(20);
+            places.extend(p.s.take_moved());
+        }
+        assert!(places.len() > 5 && places.windows(2).any(|w| w[0].matrix != w[1].matrix), "{places:?}");
+        assert_eq!(p.s.generation(), generation, "nothing else has changed");
+        p.s.set_apart([]);
+        p.send(Command::Scroll(0.0, 400.0));
+        p.run(50);
+        p.rests();
+        p.send(Command::Scroll(0.0, 0.0));
+        p.frames = 0;
+        p.run(200);
+        assert!(p.frames > 5, "{}", p.frames);
+    });
 }
 
 /// `animate()` asks for no style: a change that is taken back starts nothing.

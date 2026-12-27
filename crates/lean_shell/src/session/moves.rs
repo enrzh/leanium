@@ -14,7 +14,7 @@ use lean_layout::Change;
 use lean_paint::Rect;
 use lean_style::{AnimatedPart, AnimationEvent, Damage, RestyleResult, StyleContext, StyleMap, Tick};
 
-use super::layers::Layers;
+use super::layers::{style_of, Layers};
 use super::play::room_around;
 use super::view::{bring_up, View};
 use super::{Engine, PageSession, Probe};
@@ -264,18 +264,26 @@ impl View {
         let filtered: f32 = own.map(|s| room_around(s)).sum();
         let mut r = spot.rect;
         let size = self.viewport();
+        let parts = [AnimatedPart::Before, AnimatedPart::After];
+        // If only those that style sheets put there move, it is known where they are.
+        let alone = !styles.is_animated(node, AnimatedPart::Element) && !styles.is_animated(node, AnimatedPart::Backdrop);
+        let known = alone.then(|| self.parts_reach(styles, node, spot)).flatten();
         // Those inside, and those that style sheets put there, may stick out.
         let mut room = EDGE + filtered;
-        if doc.children(node).any(|c| doc.is_element(c)) || styles.before(node).is_some() || styles.after(node).is_some() {
+        if let Some(all) = known {
+            r = all;
+        } else if doc.children(node).any(|c| doc.is_element(c)) || styles.before(node).is_some() || styles.after(node).is_some() {
             room += size.width.max(size.height);
         }
-        if spot.node == node {
+        if known.is_some() {
+            // That is all of it.
+        } else if spot.node == node {
             let own = (r.width, r.height);
             // Wherever its transforms bring it.
             let Some(reach) = styles.reach(node, AnimatedPart::Element, own) else { return true };
             r = Rect::new(r.x + reach.left, r.y + reach.top, reach.right - reach.left, reach.bottom - reach.top);
-            for (part, has) in [(AnimatedPart::Before, styles.before(node)), (AnimatedPart::After, styles.after(node))] {
-                if has.is_some() {
+            for part in parts {
+                if style_of(styles, (node, part)).is_some() {
                     let Some(reach) = styles.reach(node, part, own) else { return true };
                     let far = [-reach.left, -reach.top, reach.right - own.0, reach.bottom - own.1];
                     room = far.into_iter().fold(room, f32::max);
@@ -293,6 +301,26 @@ impl View {
             (r.x, r.y) = (r.x + dx - self.scroll.0, r.y + dy - self.scroll.1);
         }
         r.right() > -room && r.bottom() > -room && r.x < size.width + room && r.y < size.height + room
+    }
+
+    /// All that the animated ones of `::before` and `::after` may touch. `None` if that
+    /// is not known.
+    fn parts_reach(&self, styles: &StyleMap, node: NodeId, spot: Spot) -> Option<Rect> {
+        if styles.get(node).is_none_or(|s| s.is_transformed()) {
+            return None;
+        }
+        let mut out: Option<Rect> = None;
+        for part in [AnimatedPart::Before, AnimatedPart::After] {
+            if !styles.is_animated(node, part) {
+                continue;
+            }
+            let r = self.reach_of_part(styles, (node, part), spot)?;
+            out = Some(out.map_or(r, |o| {
+                let (x, y) = (o.x.min(r.x), o.y.min(r.y));
+                Rect::new(x, y, o.right().max(r.right()) - x, o.bottom().max(r.bottom()) - y)
+            }));
+        }
+        out
     }
 
     pub(super) fn spot_of(&self, doc: &Document, styles: &StyleMap, node: NodeId) -> Option<Spot> {

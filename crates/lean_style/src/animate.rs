@@ -3316,6 +3316,14 @@ impl StyleMap {
         }
     }
 
+    /// Whether a part of an element has animations or transitions of its own,
+    /// also ended ones.
+    pub fn is_animated(&self, node: NodeId, part: AnimatedPart) -> bool {
+        let place = AnimatedPart::ALL.iter().position(|p| *p == part);
+        let all = self.animations.as_ref().zip(place);
+        all.is_some_and(|(a, p)| a.targets.contains_key(&Key::of(node, p)))
+    }
+
     /// Where a box of an element, or of a pseudo-element of it, can be with
     /// all that its animations do to `translate`, `rotate`, `scale`,
     /// `transform` and `transform-origin`, now, later and before they start

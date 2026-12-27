@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use lean_dom::{atoms as a, Document, NodeId};
 use lean_layout::{Apart, LayoutResult};
 use lean_paint::{Affine, Rect};
-use lean_style::{AnimatedPart, ComputedStyle, Composited, Position, StyleMap};
+use lean_style::{AnimatedPart, ComputedStyle, Composited, Content, ContentItem, Position, StyleMap};
 
 use super::moves::Spot;
 use super::play::room_around;
@@ -74,7 +74,7 @@ impl Layers {
     }
 }
 
-fn style_of(styles: &StyleMap, (node, part): Piece) -> Option<&std::rc::Rc<ComputedStyle>> {
+pub(super) fn style_of(styles: &StyleMap, (node, part): Piece) -> Option<&std::rc::Rc<ComputedStyle>> {
     match part {
         AnimatedPart::Element => styles.get(node),
         AnimatedPart::Before => styles.before(node),
@@ -88,7 +88,10 @@ impl View {
     /// All that an element may touch while it is animated.
     fn reach_of(&self, doc: &Document, styles: &StyleMap, piece: Piece, spot: Spot) -> Option<Rect> {
         let (node, part) = piece;
-        let rect = Some(spot.rect).filter(|_| spot.node == node && part == AnimatedPart::Element)?;
+        if part != AnimatedPart::Element {
+            return self.reach_of_part(styles, piece, spot);
+        }
+        let rect = Some(spot.rect).filter(|_| spot.node == node)?;
         let own = (rect.width, rect.height);
         let to = styles.reach(node, part, own)?;
         // What is inside may stick out, and shadows do.
@@ -129,6 +132,57 @@ impl View {
         [all.x, all.y, all.width, all.height].iter().all(|v| v.is_finite()).then_some(all)
     }
 
+    /// Where the box of a `::before` or `::after` is, as [`Spot`] has it.
+    pub(super) fn part_spot(&self, styles: &StyleMap, (node, part): Piece, spot: Spot) -> Option<Rect> {
+        if spot.node != node || !matches!(part, AnimatedPart::Before | AnimatedPart::After) {
+            return None;
+        }
+        let own = styles.get(node)?;
+        let layout = self.layout.as_ref()?;
+        let base = layout.node_rect_with(node, &mut self.index.borrow_mut())?;
+        let (mut dx, mut dy) = (spot.rect.x - base.x, spot.rect.y - base.y);
+        match style_of(styles, (node, part))?.layout.position {
+            Position::Fixed => return None,
+            // It belongs to something further out, and may not scroll with the element.
+            Position::Absolute if own.layout.position == Position::Static && !own.holds_fixed() => {
+                if (dx, dy) != (0.0, 0.0) {
+                    return None;
+                }
+            }
+            _ => {
+                if let Some(p) = self.scrolls.get(&node) {
+                    (dx, dy) = (dx - p.x, dy - p.y);
+                }
+            }
+        }
+        let r = layout.part_rect(node, part)?;
+        Some(Rect::new(r.x + dx, r.y + dy, r.width, r.height))
+    }
+
+    /// The same for one of those.
+    pub(super) fn reach_of_part(&self, styles: &StyleMap, piece: Piece, spot: Spot) -> Option<Rect> {
+        let rect = self.part_spot(styles, piece, spot)?;
+        let own = (rect.width, rect.height);
+        let to = styles.reach(piece.0, piece.1, own)?;
+        let style = style_of(styles, piece)?;
+        // Words may be longer than the box. How long others are is not known.
+        let mut letters = 0;
+        if let Content::Items(items) = &style.rare.content {
+            for i in items.iter() {
+                match i {
+                    ContentItem::String(s) => letters += s.chars().count(),
+                    _ => return None,
+                }
+            }
+        }
+        let out = room_around(style) + letters as f32 * 2.0 * style.text.font_size;
+        let (w, h) = (to.right - to.left, to.bottom - to.top);
+        let grown = (w.hypot(h) / own.0.hypot(own.1).max(1.0)).max(1.0);
+        let room = out * grown * std::f32::consts::SQRT_2 + 4.0 * grown;
+        let all = Rect::new(rect.x + to.left - room, rect.y + to.top - room, w + 2.0 * room, h + 2.0 * room);
+        [all.x, all.y, all.width, all.height].iter().all(|v| v.is_finite()).then_some(all)
+    }
+
     fn may_be_apart(&mut self, doc: &Document) -> Vec<Apart> {
         let mut light = std::mem::take(&mut self.moves.layers.light);
         let mut out = Vec::new();
@@ -139,7 +193,8 @@ impl View {
                 // The page would have to be moved within what is around it, or
                 // with what sticks.
                 let carries = |s: &std::rc::Rc<ComputedStyle>| s.is_transformed() || s.layout.position == Position::Sticky;
-                if around(doc, piece.0).filter_map(|n| styles.get(n)).any(carries) {
+                let own = (piece.1 != AnimatedPart::Element).then_some(piece.0);
+                if own.into_iter().chain(around(doc, piece.0)).filter_map(|n| styles.get(n)).any(carries) {
                     continue;
                 }
                 let Some(spot) = self.spot_of(doc, styles, piece.0) else { continue };
