@@ -264,7 +264,12 @@ zoom_parts! {
     Position2D: v, z => { v.x.zoom(z); v.y.zoom(z) };
     BackgroundSize: v, z => if let BackgroundSize::Size(w, h) = v { w.zoom(z); h.zoom(z) };
     Shadow: v, z => [&mut v.x, &mut v.y, &mut v.blur, &mut v.spread].into_iter().for_each(|l| l.zoom(z));
-    ColorStop: v, z => v.position.zoom(z);
+    ColorStop: v, z => {
+        v.position.zoom(z);
+        if let Some(b) = v.blend.as_mut().filter(|b| b.hint.is_some()) {
+            Rc::make_mut(b).hint.zoom(z);
+        }
+    };
     RadialSize: v, z => if let RadialSize::Radii(a, b) = v { a.zoom(z); b.zoom(z) };
     LinearGradient: v, z => v.stops.iter_mut().for_each(|s| s.zoom(z));
     RadialGradient: v, z => {

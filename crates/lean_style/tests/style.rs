@@ -1699,7 +1699,8 @@ fn backgrounds() {
         g.stops[1],
         ColorStop {
             color: Color::Rgba(BLUE),
-            position: Some(LengthPercentage::Percent(0.5))
+            position: Some(LengthPercentage::Percent(0.5)),
+            blend: None
         }
     );
     let pos = |v: &str| {
@@ -1785,6 +1786,59 @@ fn radial_and_conic_gradients() {
         "radial-gradient(ellipse 3px, red, blue)",
         "conic-gradient(red 3px, blue)",
         "conic-gradient(from 3px, red, blue)",
+    ] {
+        assert_eq!(layer(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn gradients_name_the_space_and_the_middle() {
+    let layer = |v: &str| {
+        let s = inline(&format!("background-image: {v}"));
+        s.visual.background_image.first().cloned()
+    };
+    let linear = |v: &str| match layer(v) {
+        Some(BackgroundImage::LinearGradient(g)) => (*g).clone(),
+        other => panic!("{v}: {other:?}"),
+    };
+    let between = |g: &LinearGradient| g.stops[0].blend.as_ref().map_or(0, |b| b.colors.len());
+    // A line in sRGB is left to painting.
+    for plain in ["red, blue", "in srgb, red, blue", "in oklab, red, red"] {
+        assert_eq!(between(&linear(&format!("linear-gradient({plain})"))), 0, "{plain}");
+    }
+    let g = linear("linear-gradient(in oklab, red, blue)");
+    assert_eq!((g.direction, between(&g)), (GradientDirection::Angle(180.0), 15));
+    let Color::Rgba(c) = g.stops[0].blend.as_ref().unwrap().colors[7] else { panic!() };
+    for (is, wanted) in [(c.r, 140_i32), (c.g, 83), (c.b, 162)] {
+        assert!((i32::from(is) - wanted).abs() <= 1, "{c:?}");
+    }
+    // The space comes before or after the direction, and by itself with new colours.
+    for v in ["in oklch longer hue to right", "to right in oklch longer hue"] {
+        let g = linear(&format!("linear-gradient({v}, red, red)"));
+        assert_eq!((g.direction, between(&g)), (GradientDirection::Angle(90.0), 31), "{v}");
+    }
+    assert_eq!(between(&linear("linear-gradient(oklch(.6 .2 20), blue)")), 15);
+    // The middle of the way, and positions before the colour.
+    let g = linear("linear-gradient(red, 20%, blue 80%)");
+    assert_eq!((g.stops.len(), between(&g)), (2, 15));
+    assert_eq!(g.stops[0].blend.as_ref().unwrap().hint, Some(LengthPercentage::Percent(0.2)));
+    assert_eq!(linear("linear-gradient(10% red, blue)").stops[0].position, Some(LengthPercentage::Percent(0.1)));
+    // The old one names the side where it starts.
+    assert_eq!(linear("-webkit-linear-gradient(top, red, blue)").direction, GradientDirection::Angle(180.0));
+    assert_eq!(linear("-webkit-linear-gradient(left, red, blue)").direction, GradientDirection::Angle(90.0));
+    assert_eq!(linear("-webkit-linear-gradient(0deg, red, blue)").direction, GradientDirection::Angle(90.0));
+    // Many colours do not become more than there may be.
+    let many = vec!["red, blue"; 2000].join(",");
+    let g = linear(&format!("linear-gradient(in oklab, {many})"));
+    assert_eq!((g.stops.len(), between(&g)), (4000, 0));
+    for bad in [
+        "linear-gradient(red, 20%)",
+        "linear-gradient(20%, red, blue)",
+        "linear-gradient(red, 20%, 30%, blue)",
+        "linear-gradient(in nowhere, red, blue)",
+        "linear-gradient(in srgb longer hue, red, blue)",
+        "linear-gradient(in oklab to right in oklab, red, blue)",
+        "-webkit-linear-gradient(to top, red, blue)",
     ] {
         assert_eq!(layer(bad), None, "{bad}");
     }

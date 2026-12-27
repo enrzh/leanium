@@ -1160,6 +1160,87 @@ fn mix(mut x: Exact, mut y: Exact, t: f64, way: &str) -> Exact {
     }
 }
 
+/// The way between the colours of a gradient: `in <space> [<way> hue]`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Road {
+    /// `None` if nothing is written: sRGB, or Oklab if one of the colours is
+    /// not written as in CSS Color 3.
+    space: Option<Space>,
+    way: String,
+}
+
+/// Steps between two colours: along a line, and around the circle of hues.
+const STEPS: (usize, usize) = (16, 32);
+/// Colours in between for all of a gradient.
+const MAX_BETWEEN: usize = 1024;
+
+impl Road {
+    pub fn parse(i: &mut Parser) -> Res<Road> {
+        i.expect_ident_matching("in")?;
+        let space = ident(i, Space::of_mix)?;
+        let mut way = String::new();
+        if space.hue().is_some() {
+            let known = ["shorter", "longer", "increasing", "decreasing"];
+            let one = |s: &str| known.iter().find(|k| s.eq_ignore_ascii_case(k)).copied();
+            if let Some(w) = try_ident(i, one) {
+                i.expect_ident_matching("hue")?;
+                way.push_str(w);
+            }
+        }
+        Ok(Road { space: Some(space), way })
+    }
+
+    /// As it is written, empty for none.
+    pub fn text(&self) -> String {
+        match self.space {
+            None => String::new(),
+            Some(s) if matches!(&*self.way, "" | "shorter") => format!("in {}", s.name()),
+            Some(s) => format!("in {} {} hue", s.name(), self.way),
+        }
+    }
+
+    /// The way that is taken between these colours.
+    pub fn settled(mut self, all: &[Option<Exact>]) -> Road {
+        if self.space.is_none() && all.iter().flatten().any(|c| !c.is_legacy()) {
+            self.space = Some(Space::Oklab);
+        }
+        self
+    }
+
+    /// Colours at the same distance from each other between two, without them.
+    /// None where a line in sRGB does, which painting draws by itself, unless
+    /// it is `bent`; and none if a colour is only known later. `count` is that
+    /// of the colours of the gradient.
+    pub fn between(&self, a: Option<Exact>, b: Option<Exact>, bent: bool, count: usize) -> Vec<Color> {
+        let (Some(a), Some(b)) = (a, b) else {
+            return Vec::new();
+        };
+        let space = self.space.unwrap_or(Space::Rgb);
+        let around = space.hue().is_some();
+        let is_line = space == Space::Rgb && !bent;
+        if is_line || a.rgba() == b.rgba() && !(around && self.way == "longer") {
+            return Vec::new();
+        }
+        let steps = if around { STEPS.1 } else { STEPS.0 };
+        let steps = steps.min(MAX_BETWEEN / count.max(1));
+        let (a, b) = (a.to(space), b.to(space));
+        (1..steps)
+            .map(|i| Color::Rgba(mix(a, b, i as f64 / steps as f64, &self.way).rgba()))
+            .collect()
+    }
+}
+
+/// A colour with all that is known of it; `None` is `currentcolor`.
+pub(crate) fn with_exact(input: &mut Parser, cx: &Cx) -> Res<(Color, Option<Exact>)> {
+    let start = input.state();
+    let c = color(input, cx)?;
+    let end = input.state();
+    input.reset(&start);
+    let known = exact(input, cx, 0)?;
+    input.reset(&end);
+    Ok((c, known))
+}
+
 /// Moves the second hue so that going from `a` to it takes the right way
 /// around the circle.
 fn fix_hue(a: f64, b: f64, way: &str) -> f64 {
