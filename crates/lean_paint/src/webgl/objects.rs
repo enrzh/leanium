@@ -4,8 +4,8 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use lean_sys::metal::{Blend, Buffer, Gpu, Kind, Pipeline, Program, Refused, Setup, Spot, Target, Texture};
-use lean_sys::shader::{Base, Linked, Sampler, Shader, Type};
+use lean_sys::metal::{Blend, Buffer, Gpu, Pipeline, Program, Refused, Setup, Spot, Target, Texture, COLORS};
+use lean_sys::shader::{Base, Form, Linked, Sampler, Shader, Type};
 
 use super::names::*;
 use super::pixels::has_alpha;
@@ -68,6 +68,13 @@ pub fn blank(format: u32) -> [f64; 4] {
     [0.0, 0.0, 0.0, if has_alpha(format) { 0.0 } else { 1.0 }]
 }
 
+/// What `Gpu::clear` takes to fill the first color only.
+pub fn only(color: Option<[f64; 4]>) -> [Option<[f64; 4]>; COLORS] {
+    let mut all = [None; COLORS];
+    all[0] = color;
+    all
+}
+
 fn levels_of((w, h): (u32, u32)) -> u32 {
     32 - w.max(h).max(1).leading_zeros()
 }
@@ -119,7 +126,7 @@ impl Tex {
         let levels = if shrinks { levels_of(base) } else { 1 };
         let is_new = self.store.as_ref().is_none_or(|s| s.size() != base || s.levels() < levels);
         if is_new {
-            let kind = if cube { Kind::Cube } else { Kind::Flat };
+            let kind = if cube { Form::Cube } else { Form::Flat };
             let made = gpu.texture(kind, base.0, base.1, levels)?;
             let old = self.store.take();
             for (face, list) in self.images.iter_mut().enumerate() {
@@ -128,7 +135,7 @@ impl Tex {
                     let at = Spot { level: level as u32, face: face as u32 };
                     let fits = image.size == level_of(base, level as u32) && (level as u32) < levels;
                     // What does not fit any more is lost, which only strange uses of levels can see.
-                    let copied = fits && old.as_ref().is_some_and(|old| gpu.copy(old, at, &made, at).is_ok());
+                    let copied = fits && old.as_ref().is_some_and(|old| gpu.copy(old, at, [0, 0, image.size.0, image.size.1], &made, at, [0, 0]).is_ok());
                     if !copied {
                         image.place = Place::Zero;
                     }
@@ -144,8 +151,8 @@ impl Tex {
                 let at = Spot { level, face: face as u32 };
                 match &image.place {
                     Place::Store => continue,
-                    Place::Zero => gpu.clear(&Target { color: Some((store, at)), depth: None }, Some(blank(image.format)), None, None)?,
-                    Place::Memory(w) => gpu.upload(store, at, [0, 0, image.size.0, image.size.1], &w.bytes)?,
+                    Place::Zero => gpu.clear(&Target::color(store, at), &only(Some(blank(image.format))), None, None)?,
+                    Place::Memory(w) => gpu.upload(store, at, [0, 0, image.size.0, image.size.1], 1, &w.bytes)?,
                 }
                 image.place = Place::Store;
             }
@@ -257,7 +264,7 @@ pub struct BufferObject {
 
 impl BufferObject {
     pub fn size(&self) -> usize {
-        self.data.as_ref().map_or(0, |d| d.bytes().len())
+        self.data.as_ref().map_or(0, |d| d.len())
     }
 }
 
@@ -322,12 +329,12 @@ impl Objects {
             Attached::Texture(id, face) => {
                 let texture = self.textures.get(&id).ok_or(bad)?;
                 let image = texture.image(face as usize, 0).filter(|i| matches!(i.format, RGB | RGBA) && matches!(i.place, Place::Store)).ok_or(bad)?;
-                out.target.color = Some((texture.store().ok_or(bad)?, Spot { level: 0, face }));
+                out.target.colors[0] = Some((texture.store().ok_or(bad)?, Spot { level: 0, face }));
                 (out.size, out.format, out.texture) = (image.size, Some(image.format), Some(id));
             }
             Attached::Render(id) => {
                 let render = self.renders.get(&id).filter(|r| matches!(r.format, RGBA4 | RGB5_A1 | RGB565)).ok_or(bad)?;
-                out.target.color = Some((render.store.as_ref().ok_or(bad)?, Spot::default()));
+                out.target.colors[0] = Some((render.store.as_ref().ok_or(bad)?, Spot::default()));
                 (out.size, out.format) = (render.size, Some(render.format));
             }
         }
@@ -338,14 +345,14 @@ impl Objects {
                 Attached::Texture(..) => return Err(bad),
             };
             let render = self.renders.get(&id).filter(|r| r.format == format).ok_or(bad)?;
-            out.target.depth = Some(render.store.as_ref().ok_or(bad)?);
+            out.target.depth = Some((render.store.as_ref().ok_or(bad)?, Spot::default()));
             (out.depth, out.stencil) = (d, s);
             if out.format.is_some() && out.size != render.size {
                 return Err(FRAMEBUFFER_INCOMPLETE_DIMENSIONS);
             }
             out.size = render.size;
         }
-        if out.target.color.is_none() && out.target.depth.is_none() {
+        if out.target.colors[0].is_none() && out.target.depth.is_none() {
             return Err(FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT);
         }
         Ok(out)

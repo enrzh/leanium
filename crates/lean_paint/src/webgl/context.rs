@@ -4,8 +4,8 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use lean_sys::metal::{DepthState, Gpu, Kind, Pipeline, Program, Refused, Sampler, Setup, Stencil, Target, Texture, MAX_SIDE};
-use lean_sys::shader::{link, translate, Base, Stage, Wanted, LIMITS};
+use lean_sys::metal::{DepthState, Gpu, Pipeline, Pixels, Plan, Program, Refused, Sampler, Setup, Spot, Stencil, Target, Texture, MAX_SIDE};
+use lean_sys::shader::{link, translate, Base, Form, Stage, Wanted, LIMITS};
 
 use super::names::*;
 use super::objects::*;
@@ -186,6 +186,12 @@ pub struct Screen {
     pub depth: Option<Texture>,
 }
 
+impl Screen {
+    pub fn target(&self) -> Target<'_> {
+        Target { depth: self.depth.as_ref().map(|d| (d, Spot::default())), ..Target::color(&self.color, Spot::default()) }
+    }
+}
+
 /// How a depth state is made: comparison, writing, stencil.
 pub type DepthKey = (u8, bool, Option<[Stencil; 2]>);
 
@@ -263,11 +269,11 @@ fn is_func(v: u32) -> bool {
 
 fn screen(gpu: &mut Gpu, has: Attributes, width: u32, height: u32) -> Result<Screen, Refused> {
     let (w, h) = (width.clamp(1, MAX_SIDE), height.clamp(1, MAX_SIDE));
-    let color = gpu.texture(Kind::Flat, w, h, 1)?;
+    let color = gpu.texture(Form::Flat, w, h, 1)?;
     if !has.alpha {
-        gpu.clear(&Target { color: Some((&color, Default::default())), depth: None }, Some([0.0, 0.0, 0.0, 1.0]), None, None)?;
+        gpu.clear(&Target::color(&color, Spot::default()), &only(Some([0.0, 0.0, 0.0, 1.0])), None, None)?;
     }
-    let depth = if has.depth || has.stencil { Some(gpu.texture(Kind::Depth, w, h, 1)?) } else { None };
+    let depth = if has.depth || has.stencil { Some(gpu.make(&Plan::flat(Pixels::Depth32FStencil8, w, h))?) } else { None };
     Ok(Screen { color, depth })
 }
 
@@ -779,10 +785,10 @@ impl Context {
                 let render = self.objects.renders.get_mut(&s.render).ok_or(INVALID_OPERATION)?;
                 (render.format, render.size, render.store) = (format, size, None);
                 if w > 0 && h > 0 {
-                    let kind = if is_color { Kind::Flat } else { Kind::Depth };
-                    let store = gpu.texture(kind, size.0, size.1, 1).map_err(refused)?;
+                    let pixels = if is_color { Pixels::Rgba8 } else { Pixels::Depth32FStencil8 };
+                    let store = gpu.make(&Plan::flat(pixels, size.0, size.1)).map_err(refused)?;
                     if format == RGB565 {
-                        gpu.clear(&Target { color: Some((&store, Default::default())), depth: None }, Some(blank(format)), None, None).map_err(refused)?;
+                        gpu.clear(&Target::color(&store, Spot::default()), &only(Some(blank(format))), None, None).map_err(refused)?;
                     }
                     render.store = Some(store);
                 }
@@ -1158,8 +1164,8 @@ impl Context {
         let image = texture.image(face, level).ok_or(INVALID_OPERATION)?;
         if matches!(image.place, Place::Store) {
             let store = texture.store().ok_or(INVALID_OPERATION)?;
-            let at = lean_sys::metal::Spot { level, face: face as u32 };
-            return self.gpu.upload(store, at, area, pixels).map_err(refused);
+            let at = Spot { level, face: face as u32 };
+            return self.gpu.upload(store, at, area, 1, pixels).map_err(refused);
         }
         // It does not fit the others yet.
         let image = texture.image_mut(face, level).ok_or(INVALID_OPERATION)?;

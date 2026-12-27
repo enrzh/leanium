@@ -3,14 +3,14 @@
 use std::os::fd::OwnedFd;
 
 use lean_sys::metal::{
-    Buffer, Draw, Fetch, Format, Kind, Number, Setup, Shape, Shared, Source, Spot, Stencil, Target, Texture, Vertices,
+    Blend, Buffer, Color, Draw, Fetch, Format, Number, Reading, Setup, Shape, Shared, Source, Spot, Stencil, Target, Texture, Vertices, COLORS,
 };
 
 use lean_sys::shader::Form;
 
 use super::context::{refused, Attrib, Context, Outcome, Side, PROGRAM};
 use super::names::*;
-use super::objects::{blend, Surface};
+use super::objects::{blend, only, Surface};
 use super::pixels::has_alpha;
 use super::Shown;
 
@@ -138,6 +138,11 @@ fn rewrite(a: &Attrib, bytes: &[u8], count: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// How the colors of a target are written.
+fn colors(target: &Target, blend: Option<Blend>, mask: [bool; 4]) -> [Option<Color>; COLORS] {
+    target.colors.map(|c| c.map(|(t, _)| Color { pixels: t.plan().pixels, blend, mask }))
+}
+
 /// What a draw takes its vertices from, before it is known which attributes it needs.
 enum Wanted {
     Row { first: u32, count: u32 },
@@ -153,9 +158,9 @@ impl Context {
             return Ok(());
         }
         let color = [0.0, 0.0, 0.0, if self.has.alpha { 0.0 } else { 1.0 }];
-        let target = Target { color: Some((&self.screen.color, Spot::default())), depth: self.screen.depth.as_ref() };
+        let target = self.screen.target();
         let depth = self.screen.depth.is_some();
-        self.gpu.clear(&target, Some(color), depth.then_some(1.0), depth.then_some(0)).map_err(refused)
+        self.gpu.clear(&target, &only(Some(color)), depth.then_some(1.0), depth.then_some(0)).map_err(refused)
     }
 
     /// Makes ready what is drawn on.
@@ -173,7 +178,7 @@ impl Context {
             return self.objects.surface(self.s.frame).map_err(|_| INVALID_FRAMEBUFFER_OPERATION);
         }
         Ok(Surface {
-            target: Target { color: Some((&self.screen.color, Spot::default())), depth: self.screen.depth.as_ref() },
+            target: self.screen.target(),
             size: self.size(),
             format: Some(if self.has.alpha { RGBA } else { RGB }),
             depth: self.has.depth,
@@ -199,8 +204,7 @@ impl Context {
         let (target, size, format, depth, stencil) = match &surface {
             Some(f) => (f.target, f.size, f.format, f.depth, f.stencil),
             None => {
-                let target = Target { color: Some((&self.screen.color, Spot::default())), depth: self.screen.depth.as_ref() };
-                (target, self.screen.color.size(), Some(if self.has.alpha { RGBA } else { RGB }), self.has.depth, self.has.stencil)
+                (self.screen.target(), self.screen.color.size(), Some(if self.has.alpha { RGBA } else { RGB }), self.has.depth, self.has.stencil)
             }
         };
         let alpha = format.is_some_and(has_alpha);
@@ -221,14 +225,14 @@ impl Context {
         let whole = area == [0, 0, size.0, size.1] && (!color_on || mask == [true; 4]) && (!stencil_on || write == 0xff);
         if whole {
             let color = color_on.then(|| color.map(f64::from));
-            gpu.clear(&target, color, depth_on.then_some(f64::from(s.clear_depth)), stencil_on.then_some(value)).map_err(refused)?;
+            gpu.clear(&target, &only(color), depth_on.then_some(f64::from(s.clear_depth)), stencil_on.then_some(value)).map_err(refused)?;
         } else {
             let setup = Setup {
                 inputs: Vec::new(),
-                blend: None,
-                mask: if color_on { mask } else { [false; 4] },
-                has_color: target.color.is_some(),
-                has_depth: target.depth.is_some(),
+                colors: colors(&target, None, if color_on { mask } else { [false; 4] }),
+                depth: target.depth.map(|d| d.0.plan().pixels),
+                samples: 1,
+                captures: false,
             };
             if !self.fillers.contains_key(&setup) {
                 let program = self.filler.as_ref().ok_or(OUT_OF_MEMORY)?;
@@ -245,6 +249,7 @@ impl Context {
                 depth: &state,
                 sources: &[],
                 constants: [&near, &color],
+                blocks: [&[], &[]],
                 textures: [&[], &[]],
                 viewport: [0.0, 0.0, f64::from(size.0), f64::from(size.1), 0.0, 1.0],
                 scissor: area,
@@ -255,6 +260,7 @@ impl Context {
                 bias: [0.0; 2],
                 shape: Shape::Triangles,
                 vertices: Vertices::Row { first: 0, count: 3 },
+                instances: 1,
             })
             .map_err(refused)?;
         }
@@ -313,7 +319,7 @@ impl Context {
         let bytes = offset.checked_add(count.saturating_mul(size)).and_then(|end| data.bytes().get(offset..end)).ok_or(INVALID_OPERATION)?;
         let highest = match size {
             1 => bytes.iter().max().map(|b| u32::from(*b)),
-            _ => data.highest(offset, count, size == 4),
+            _ => data.highest(offset, count, size == 4, false),
         }
         .ok_or(INVALID_OPERATION)?;
         // In strips, Metal takes the highest index for an end.
@@ -364,7 +370,7 @@ impl Context {
             let s = &self.s;
             let surface = if s.frame == 0 {
                 Surface {
-                    target: Target { color: Some((&self.screen.color, Spot::default())), depth: self.screen.depth.as_ref() },
+                    target: self.screen.target(),
                     size: screen_size,
                     format: Some(if has.alpha { RGBA } else { RGB }),
                     depth: has.depth,
@@ -384,7 +390,7 @@ impl Context {
             for input in &ready.linked.attributes {
                 for location in input.location..input.location + u32::from(input.ty.cols) {
                     let a = s.attribs.get(location as usize).ok_or(INVALID_OPERATION)?;
-                    let mut fetch = Fetch { location, format: Format { number: Number::Float, count: 4 }, stride: 0 };
+                    let mut fetch = Fetch { location, format: Format { number: Number::Float, count: 4 }, stride: 0, every: 0 };
                     if a.enabled {
                         let data = self.objects.buffers.get(&a.buffer).and_then(|b| b.data.as_ref()).ok_or(INVALID_OPERATION)?;
                         let size = width_of(a);
@@ -411,7 +417,7 @@ impl Context {
             for fetch in &inputs {
                 let a = s.attribs.get(fetch.location as usize).ok_or(INVALID_OPERATION)?;
                 sources.push(if !a.enabled {
-                    Source::Value(a.value)
+                    Source::Value(a.value.map(f32::to_bits))
                 } else if let Some((_, own)) = rewritten.iter().find(|r| r.0 == fetch.location) {
                     Source::Buffer(own, 0)
                 } else {
@@ -448,10 +454,10 @@ impl Context {
             let alpha = surface.format.is_some_and(has_alpha);
             let setup = Setup {
                 inputs,
-                blend: s.blend.then(|| blend(s.equations, s.functions)),
-                mask: [s.mask[0], s.mask[1], s.mask[2], s.mask[3] && alpha],
-                has_color: surface.target.color.is_some(),
-                has_depth: surface.target.depth.is_some(),
+                colors: colors(&surface.target, s.blend.then(|| blend(s.equations, s.functions)), [s.mask[0], s.mask[1], s.mask[2], s.mask[3] && alpha]),
+                depth: surface.target.depth.map(|d| d.0.plan().pixels),
+                samples: 1,
+                captures: false,
             };
             if !ready.pipelines.contains_key(&setup) {
                 if ready.pipelines.len() >= 256 {
@@ -516,6 +522,7 @@ impl Context {
                 depth: self.depths.get(&key).ok_or(OUT_OF_MEMORY)?,
                 sources: &sources,
                 constants: [&ready.values[0], &ready.values[1]],
+                blocks: [&[], &[]],
                 textures: [&textures[0], &textures[1]],
                 viewport: [far_out(x), far_out(y), f64::from(w), f64::from(h), f64::from(s.depth_range[0]), f64::from(s.depth_range[1])],
                 scissor: if s.scissor_test { within(s.scissor, size) } else { [0, 0, size.0, size.1] },
@@ -527,6 +534,7 @@ impl Context {
                 bias: if s.offset_fill && is_filled { [s.offset[1], s.offset[0]] } else { [0.0; 2] },
                 shape,
                 vertices,
+                instances: 1,
             })
             .map_err(refused)
         })();
@@ -549,11 +557,11 @@ impl Context {
                     texture.settle(&mut self.gpu).map_err(refused)?;
                     key = [texture.min, texture.mag, texture.wrap[0], texture.wrap[1]];
                 } else if self.black[place].is_none() {
-                    let kind = if *cube { Kind::Cube } else { Kind::Flat };
+                    let kind = if *cube { Form::Cube } else { Form::Flat };
                     let black = self.gpu.texture(kind, 1, 1, 1).map_err(refused)?;
                     for face in 0..if *cube { 6 } else { 1 } {
-                        let target = Target { color: Some((&black, Spot { level: 0, face })), depth: None };
-                        self.gpu.clear(&target, Some([0.0, 0.0, 0.0, 1.0]), None, None).map_err(refused)?;
+                        let target = Target::color(&black, Spot { level: 0, face });
+                        self.gpu.clear(&target, &only(Some([0.0, 0.0, 0.0, 1.0])), None, None).map_err(refused)?;
                     }
                     self.black[place] = Some(black);
                 }
@@ -571,7 +579,7 @@ impl Context {
                         MIRRORED_REPEAT => 3,
                         _ => 0,
                     };
-                    let made = self.gpu.sampler(shrunk, u8::from(key[1] == LINEAR), between, [wrap(key[2]), wrap(key[3])]);
+                    let made = self.gpu.sampler(&Reading::plain(shrunk, u8::from(key[1] == LINEAR), between, [wrap(key[2]), wrap(key[3]), 0]));
                     self.samplers.insert(key, made.map_err(refused)?);
                 }
             }
@@ -585,7 +593,7 @@ impl Context {
         self.settle()?;
         let (size, format, at) = {
             let surface = self.surface()?;
-            (surface.size, surface.format.ok_or(INVALID_OPERATION)?, surface.target.color.map_or(Spot::default(), |c| c.1))
+            (surface.size, surface.format.ok_or(INVALID_OPERATION)?, surface.target.colors[0].map_or(Spot::default(), |c| c.1))
         };
         let [x, y, w, h] = within(area, size);
         if w == 0 || h == 0 {
@@ -593,7 +601,7 @@ impl Context {
         }
         let store = match self.s.frame {
             0 => &self.screen.color,
-            id => self.objects.surface(id).ok().and_then(|f| f.target.color).ok_or(INVALID_FRAMEBUFFER_OPERATION)?.0,
+            id => self.objects.surface(id).ok().and_then(|f| f.target.colors[0]).ok_or(INVALID_FRAMEBUFFER_OPERATION)?.0,
         };
         let pixels = self.gpu.read(store, at, [x, y, w, h]).map_err(refused)?;
         // Not negative, as the part begins within.
