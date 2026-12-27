@@ -280,6 +280,7 @@
         return undefined;
       },
       isStream: (object) => streams.has(object),
+      nameOf: (object) => streams.get(object)?.name,
       make: (id, sound, label) => made({
         id, name: newId(), sound, label, settings: {}, wish: create(null), state: 'live', enabled: true, muted: false, hint: '', object: null,
       }),
