@@ -1,10 +1,10 @@
 //! What is under the pointer in a drawing. Layout knows it as one picture.
 //!
-//! SEAM: percentages in an inner `<svg>` refer to the outer one, and clips that
-//! are not in the attribute `clip-path`, and masks, let everything through.
+//! SEAM: percentages in an inner `<svg>` refer to the outer one, and clips from
+//! external sheets and masks let everything through.
 
 use lean_dom::{Document, NodeId};
-use lean_paint::{Affine, FontContext, Rect};
+use lean_paint::{Affine, FontContext, Point, Rect};
 use lean_style::{Display, Overflow, PointerEvents as P, StyleMap, Visibility};
 
 use super::{is_store, is_svg, paint_value, parts, view, Parts, MAX_DEPTH};
@@ -28,6 +28,7 @@ fn holds(r: &Rect, more: f32, p: Pair) -> bool {
 pub(crate) fn hits(
     doc: &Document,
     styles: &StyleMap,
+    images: &dyn lean_layout::ImageResolver,
     fonts: &FontContext,
     svg: NodeId,
     ([x, y, sx, sy], size): ([f32; 4], (f32, f32)),
@@ -36,6 +37,7 @@ pub(crate) fn hits(
 ) -> Vec<NodeId> {
     let mut p = parts(doc, styles, svg, size);
     p.fonts = Some(fonts);
+    p.images = images;
     let m = Affine::new(sx, 0.0, 0.0, sy, x, y).concat(&view(doc, svg, size));
     let mut found = Vec::new();
     for n in downwards(doc, svg) {
@@ -107,6 +109,48 @@ impl Parts<'_> {
                     }
                 }
             }
+            "foreignObject" => {
+                let Some(r) = self.own(node, depth) else {
+                    return;
+                };
+                let inside = holds(&r, 0.0, p);
+                if !inside
+                    && style.layout.overflow_x != Overflow::Visible
+                    && style.layout.overflow_y != Overflow::Visible
+                {
+                    return;
+                }
+                if self.blocks_left == 0 {
+                    return;
+                }
+                self.blocks_left -= 1;
+                let Some(fonts) = self.fonts else { return };
+                let Some(block) = crate::svg::foreign::block(
+                    doc,
+                    styles,
+                    fonts,
+                    self.images,
+                    node,
+                    r,
+                    &mut self.left,
+                ) else {
+                    return;
+                };
+                let local = (p.0 - r.x, p.1 - r.y);
+                let area = block.area;
+                if !holds(&area, 0.0, local) {
+                    return;
+                }
+                let point = Point::new(local.0 - area.x, local.1 - area.y);
+                if let Some(hit) = block.layout.hit_test(doc, fonts, area, point) {
+                    if hit.node != node && doc.ancestors(hit.node).any(|n| n == node) {
+                        found.push(hit.node);
+                    }
+                }
+                if inside && self.takes_boxes(node) && (all || found.is_empty()) {
+                    found.push(node);
+                }
+            }
             "image" => {
                 if self.takes_boxes(node) && self.own(node, depth).is_some_and(|r| holds(&r, 0.0, p)) {
                     found.push(node);
@@ -161,7 +205,16 @@ impl Parts<'_> {
     /// Whether the `clip-path` of an element hides a point in its own units.
     fn is_cut_off(&mut self, node: NodeId, p: Pair) -> bool {
         let doc = self.doc;
-        let link = doc.attr_by_name(node, "clip-path").and_then(|v| v.trim().strip_prefix("url("));
+        let inline = doc.attr_by_name(node, "style").and_then(|style| {
+            style
+                .split(';')
+                .filter_map(|s| s.split_once(':'))
+                .rfind(|(k, _)| k.trim().eq_ignore_ascii_case("clip-path"))
+        });
+        let value = inline
+            .map(|(_, v)| v)
+            .or_else(|| doc.attr_by_name(node, "clip-path"));
+        let link = value.and_then(|v| v.trim().strip_prefix("url("));
         let Some(link) = link.and_then(|v| v.strip_suffix(')')) else { return false };
         let id = link.trim().trim_matches(['"', '\'']).strip_prefix('#');
         let Some(clip) = id.and_then(|id| self.find(node, id)) else { return false };

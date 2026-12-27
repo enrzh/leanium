@@ -21,6 +21,7 @@ pub(crate) struct Places<'a> {
     pub styles: &'a StyleMap,
     pub layout: &'a LayoutResult,
     pub fonts: &'a FontContext,
+    pub images: &'a dyn lean_layout::ImageResolver,
     pub index: &'a RefCell<BoxIndex>,
     /// How far the page is scrolled, and its elements.
     pub scroll: (f32, f32),
@@ -119,7 +120,16 @@ impl Places<'_> {
 
     /// See [`JsHost::layout_rect`](lean_js::JsHost::layout_rect).
     pub fn bounds(&self, node: NodeId) -> Option<[f64; 4]> {
-        let part = || svg_parts::seen(Some(self.fonts), self.doc, self.styles, node, |svg| self.drawing(svg));
+        let part = || {
+            svg_parts::seen(
+                self.images,
+                Some(self.fonts),
+                self.doc,
+                self.styles,
+                node,
+                |svg| self.drawing(svg),
+            )
+        };
         let r = self.rect(node).or_else(part)?;
         Some([r.x, r.y, r.width, r.height].map(f64::from))
     }
@@ -131,7 +141,7 @@ impl Places<'_> {
             return Vec::new();
         }
         let Some(place) = self.drawing(node) else { return Vec::new() };
-        svg_parts::hits(self.doc, self.styles, self.fonts, node, place, point, all)
+        svg_parts::hits(self.doc, self.styles, self.images, self.fonts, node, place, point, all)
     }
 
     /// See [`svg_parts::query`].

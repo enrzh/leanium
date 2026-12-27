@@ -248,7 +248,18 @@ impl View {
         let (index, scroll, start, scrolls) = (&self.index, self.scroll, self.start, &self.scrolls);
         let mut scopes = Scopes::default();
         let moved = styles.drive(|styles, node, line| {
-            Places { doc, styles, layout, fonts, index, scroll, start, scrolls }.along(node, line, &mut scopes)
+            Places {
+                doc,
+                styles,
+                layout,
+                fonts,
+                images: &lean_layout::NoImages,
+                index,
+                scroll,
+                start,
+                scrolls,
+            }
+            .along(node, line, &mut scopes)
         });
         self.moves.changed();
         moved

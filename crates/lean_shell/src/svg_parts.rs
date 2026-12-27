@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::hash::BuildHasher;
 
 use lean_dom::{Document, Namespace, NodeId};
+use lean_layout::{ImageResolver, NoImages};
 use lean_paint::{svg_path_bounds, Affine, FontContext, Rect};
 use lean_style::{Display, Rgba, StyleMap, PAINT_PROPERTIES};
 
@@ -124,6 +125,8 @@ struct Parts<'a> {
     left: usize,
     /// Without them, texts have no box.
     fonts: Option<&'a FontContext>,
+    images: &'a dyn ImageResolver,
+    blocks_left: usize,
     /// What the instances around the element show.
     refs: Vec<NodeId>,
     /// The elements with an id, once someone has asked.
@@ -261,32 +264,82 @@ fn outermost(doc: &Document, node: NodeId) -> Option<NodeId> {
 
 fn parts<'a>(doc: &'a Document, styles: &'a StyleMap, svg: NodeId, size: (f32, f32)) -> Parts<'a> {
     let around = view_box(doc, svg).map_or(size, |v| (v[2], v[3]));
-    Parts { doc, styles, around, left: MAX_PARTS, fonts: None, refs: Vec::new(), ids: None }
+    in_view(doc, styles, around)
+}
+
+fn in_view<'a>(doc: &'a Document, styles: &'a StyleMap, around: (f32, f32)) -> Parts<'a> {
+    Parts {
+        doc,
+        styles,
+        around,
+        left: MAX_PARTS,
+        fonts: None,
+        images: &NoImages,
+        blocks_left: 64,
+        refs: Vec::new(),
+        ids: None,
+    }
+}
+
+/// The same geometry as for SVG shape queries, in the writer's viewport.
+pub(crate) fn foreign_box(
+    doc: &Document,
+    styles: &StyleMap,
+    node: NodeId,
+    around: (f32, f32),
+) -> Option<Rect> {
+    in_view(doc, styles, around).own(node, 0)
 }
 
 /// Where a part of a drawing is, for `getBoundingClientRect`. `place` tells
 /// where the content box of the `<svg>` begins, how much larger it is shown than
 /// it is, and its size.
 pub(crate) fn seen(
+    images: &dyn ImageResolver,
     fonts: Option<&FontContext>,
     doc: &Document,
     styles: &StyleMap,
     node: NodeId,
     place: impl FnOnce(NodeId) -> Option<([f32; 4], (f32, f32))>,
 ) -> Option<Rect> {
+    let target = node;
+    let node = if is_svg(doc, node) {
+        node
+    } else {
+        doc.ancestors(node)
+            .find(|n| is_svg(doc, *n))
+            .filter(|n| doc.tag_name(*n) == Some("foreignObject"))?
+    };
     let svg = outermost(doc, node)?;
     let ([x, y, sx, sy], size) = place(svg)?;
     let mut p = parts(doc, styles, svg, size);
     p.fonts = fonts;
     let mut all = Affine::IDENTITY;
-    for n in std::iter::once(node).chain(doc.ancestors(node)).take_while(|n| *n != svg) {
+    for (depth, n) in std::iter::once(node)
+        .chain(doc.ancestors(node))
+        .take_while(|n| *n != svg)
+        .enumerate()
+    {
+        if depth >= MAX_DEPTH {
+            return None;
+        }
         let hidden = styles.get(n).is_none_or(|s| s.layout.display == Display::None);
         if hidden || doc.tag_name(n).is_none_or(is_store) {
             return None;
         }
         all = p.placed(n).concat(&all);
     }
-    let own = p.own(node, 0)?;
+    let mut own = p.own(node, 0)?;
+    if target != node {
+        let fonts = fonts?;
+        let block = crate::svg::foreign::block(doc, styles, fonts, images, node, own, &mut p.left)?;
+        let mut index = lean_layout::BoxIndex::default();
+        let r = block
+            .layout
+            .element_rect(doc, styles, fonts, target, &mut index)?;
+        let r = block.layout.transformed(target, r, &mut index);
+        own = Rect::new(own.x + r.x, own.y + r.y, r.width, r.height);
+    }
     let from = Affine::new(sx, 0.0, 0.0, sy, x, y).concat(&view(doc, svg, size));
     Some(from.concat(&all).map_rect(&own))
 }
@@ -476,12 +529,15 @@ mod tests {
                 ("e", [65.0, 25.0, 0.0, 0.0]),
                 ("pc", [65.0, 25.0, 50.0, 10.0]),
             ] {
-                let r = seen(None, doc, styles, find(id), place).unwrap();
+                let r = seen(&NoImages, None, doc, styles, find(id), place).unwrap();
                 let got = [r.x, r.y, r.width, r.height];
                 assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.02), "{id}: {got:?}");
             }
             for id in ["dr", "t", "s"] {
-                assert!(seen(None, doc, styles, find(id), place).is_none(), "{id}");
+                assert!(
+                    seen(&NoImages, None, doc, styles, find(id), place).is_none(),
+                    "{id}"
+                );
             }
             assert_eq!(own_box(doc, styles, find("r")).unwrap(), "1 2 20 10");
             assert_eq!(own_box(doc, styles, find("dr")).unwrap(), "0 0 5 5");
@@ -493,7 +549,10 @@ mod tests {
     fn views_are_cut_or_fit() {
         let html = "<svg id=s viewBox='5 5 20 10' preserveAspectRatio='xMinYMax slice'><rect id=q x=5 y=5 width=10 height=10 /></svg>";
         with(html, |doc, styles, find| {
-            let r = seen(None, doc, styles, find("q"), |_| Some(([300.0, 20.0, 1.0, 1.0], (50.0, 50.0)))).unwrap();
+            let r = seen(&NoImages, None, doc, styles, find("q"), |_| {
+                Some(([300.0, 20.0, 1.0, 1.0], (50.0, 50.0)))
+            })
+            .unwrap();
             assert_eq!([r.x, r.y, r.width, r.height], [300.0, 20.0, 50.0, 50.0]);
         });
     }
@@ -507,8 +566,26 @@ mod tests {
                 query(Some(&fonts), doc, styles, find(id), question, |_| Some(drawing)).unwrap_or_default()
             };
             let at = |x: f32, y: f32| {
-                let all = hits(doc, styles, &fonts, find("s"), drawing, (x, y), true);
-                let top = hits(doc, styles, &fonts, find("s"), drawing, (x, y), false);
+                let all = hits(
+                    doc,
+                    styles,
+                    &NoImages,
+                    &fonts,
+                    find("s"),
+                    drawing,
+                    (x, y),
+                    true,
+                );
+                let top = hits(
+                    doc,
+                    styles,
+                    &NoImages,
+                    &fonts,
+                    find("s"),
+                    drawing,
+                    (x, y),
+                    false,
+                );
                 assert_eq!(top.last(), all.last());
                 all.into_iter().map(|n| doc.attr_by_name(n, "id").unwrap_or("").to_owned()).collect()
             };
@@ -525,7 +602,7 @@ mod tests {
             let html = format!("<svg id=s>{}<rect id=b width=9 height=9 /><g transform='translate(50 0)'>{}</g></svg>", many(below), many(above));
             with(&html, |doc, styles, find| {
                 let place = ([0.0, 0.0, 1.0, 1.0], (200.0, 100.0));
-                let top = hits(doc, styles, &FontContext::new(), find("s"), place, (5.0, 5.0), false);
+                let top = hits(doc, styles, &NoImages, &FontContext::new(), find("s"), place, (5.0, 5.0), false);
                 let top: Vec<_> = top.into_iter().filter_map(|n| doc.attr_by_name(n, "id")).collect();
                 assert_eq!(top, want);
             });

@@ -1161,10 +1161,29 @@ impl ShellHost {
     }
 }
 
+// A geometry query inside a drawing can use pictures already here. Unlike
+// Shown it must not register another request while answering the query.
+impl lean_layout::ImageResolver for Pictures {
+    fn element_image(&self, _: &Document, node: NodeId) -> Option<lean_layout::ResolvedImage> {
+        let (w, h) = self.size(node)?;
+        Some(lean_layout::ResolvedImage {
+            id: self.here(node)?.id,
+            size: Size::new(w as f32, h as f32),
+        })
+    }
+
+    fn url_image(&self, url: &str) -> Option<lean_layout::ResolvedImage> {
+        self.by_url
+            .get(url)
+            .map(|i| crate::render::resolved(i, 1.0))
+    }
+}
+
 impl Scrolls for Services {
     fn look<R>(&self, doc: &Document, f: impl FnOnce(&Places) -> R) -> Option<R> {
         Some(f(&Places {
             doc,
+            images: &self.pictures,
             styles: self.boxes.styles.as_ref()?,
             layout: self.boxes.layout.as_ref()?,
             fonts: self.fonts.as_ref()?,

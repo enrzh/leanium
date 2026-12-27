@@ -456,6 +456,50 @@ pub(crate) fn build_boxes(
     skips: skip::Skips,
 ) -> LayoutResult {
     let built = build::build(doc, styles, images, skips);
+    from_boxes(doc, styles, viewport, built)
+}
+
+/// Lay out the contents of an embedded block on a transparent surface.
+/// Coordinates are local to the block. The result is for painting and
+/// geometry queries only, and must be rebuilt when the subtree changes.
+pub fn layout_block(
+    doc: &Document,
+    styles: &StyleMap,
+    fonts: &FontContext,
+    images: &dyn ImageResolver,
+    node: NodeId,
+    viewport: Size,
+) -> LayoutResult {
+    let viewport = clean(viewport);
+    let built = build::build_tree(
+        doc,
+        styles,
+        images,
+        Default::default(),
+        Some((node, viewport.height)),
+    );
+    let mut page = from_boxes(doc, styles, viewport, built);
+    engine::Engine::new(
+        &mut page.tree,
+        &page.styles,
+        page.texts.get_mut(),
+        fonts,
+        viewport,
+        doc.quirks_mode(),
+    )
+    .run();
+    page.content = finish::finish(&mut page.tree, &page.styles, viewport, false);
+    page.canvas.color = Color::TRANSPARENT;
+    page.follow(false);
+    page
+}
+
+fn from_boxes(
+    doc: &Document,
+    styles: &StyleMap,
+    viewport: Size,
+    built: build::Built,
+) -> LayoutResult {
     let mut tree = built.tree;
     if doc.quirks_mode() == lean_dom::QuirksMode::Quirks {
         (tree.root, tree.body) = (built.root, built.body);

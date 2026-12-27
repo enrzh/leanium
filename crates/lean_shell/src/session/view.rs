@@ -87,7 +87,14 @@ struct Resolver<'a>(&'a Images, &'a StyleMap, &'a FontContext);
 impl lean_layout::ImageResolver for Resolver<'_> {
     fn element_image(&self, doc: &Document, element: NodeId) -> Option<ResolvedImage> {
         if doc.tag(element) == Some(atoms::SVG) {
-            return self.0.drawings.borrow_mut().picture(doc, self.1, &self.0.store, self.2, element);
+            return self.0.drawings.borrow_mut().picture(
+                doc,
+                self.1,
+                &self.0.store,
+                self.2,
+                element,
+                self,
+            );
         }
         if matches!(doc.tag(element), Some(atoms::CANVAS | atoms::IFRAME)) {
             return self.0.canvases.borrow().picture(doc, element);
@@ -704,6 +711,7 @@ impl Scrolls for View {
     fn look<R>(&self, doc: &Document, f: impl FnOnce(&Places) -> R) -> Option<R> {
         Some(f(&Places {
             doc,
+            images: &Resolver(&self.images, self.styles.as_ref()?, self.fonts.as_ref()?),
             styles: self.styles.as_ref()?,
             layout: self.layout.as_ref()?,
             fonts: self.fonts.as_ref()?,
