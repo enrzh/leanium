@@ -2,8 +2,8 @@
 //! around this process.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
-use lean_sys::metal::{Gpu, Kind, Spot, Target};
-use lean_sys::shader::{link, translate, Stage};
+use lean_sys::metal::{Gpu, Spot, Target, COLORS};
+use lean_sys::shader::{link, translate, Form, Stage, Wanted};
 use lean_sys::{Sheet, Trouble};
 
 #[test]
@@ -22,11 +22,11 @@ fn the_fence_lets_the_graphics_processor_through_and_nothing_else() {
     // On a thread, as contexts are, with room for the translator.
     let work = || {
         let mut gpu = Gpu::open(&[Trouble::default()]).unwrap();
-        let vertex = translate(Stage::Vertex, "attribute vec4 at; void main() { gl_Position = at; }", &[]).unwrap();
-        let fragment = translate(Stage::Fragment, "void main() { gl_FragColor = vec4(1.0); }", &[]).unwrap();
-        gpu.program(&link(&vertex, &fragment, &|_| None).unwrap()).map(drop).unwrap();
-        let texture = gpu.texture(Kind::Flat, 64, 64, 7).unwrap();
-        gpu.clear(&Target { color: Some((&texture, Spot::default())), depth: None }, Some([1.0, 0.0, 0.0, 1.0]), None, None).unwrap();
+        let vertex = translate(Stage::Vertex, "attribute vec4 at; void main() { gl_Position = at; }", &[], 100).unwrap();
+        let fragment = translate(Stage::Fragment, "void main() { gl_FragColor = vec4(1.0); }", &[], 100).unwrap();
+        gpu.program(&link(&vertex, &fragment, &|_| None, Wanted::default()).unwrap()).map(drop).unwrap();
+        let texture = gpu.texture(Form::Flat, 64, 64, 7).unwrap();
+        gpu.clear(&Target::color(&texture, Spot::default()), &[Some([1.0, 0.0, 0.0, 1.0]); COLORS], None, None).unwrap();
         gpu.shrink(&texture).unwrap();
         // This process makes it here; in ours the browser does.
         texture.size()

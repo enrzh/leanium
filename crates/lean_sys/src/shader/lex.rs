@@ -1,4 +1,4 @@
-//! The words of a shader in GLSL ES 1.00, after its preprocessor has run.
+//! The words of a shader in GLSL ES 1.00 or 3.00, after its preprocessor has run.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -17,6 +17,8 @@ const MAX_DEPTH: usize = 128;
 pub enum Tok {
     Name(Arc<str>),
     Int(i32),
+    /// Only in GLSL ES 3.00.
+    Uint(u32),
     Float(f32),
     Sign(&'static str),
     End,
@@ -44,6 +46,8 @@ pub fn fault<T>(line: u32, text: impl Into<String>) -> Result<T, Fault> {
 #[derive(Debug, Default)]
 pub struct Source {
     pub words: Vec<Word>,
+    /// 100 or 300.
+    pub version: u16,
     /// Extensions that the shader has switched on.
     pub extensions: Vec<Arc<str>>,
 }
@@ -114,7 +118,7 @@ fn is_name(c: u8) -> bool {
 }
 
 /// The words of one line.
-fn split(text: &[u8], line: u32) -> Result<Vec<Word>, Fault> {
+fn split(text: &[u8], line: u32, es3: bool) -> Result<Vec<Word>, Fault> {
     let mut out = Vec::new();
     let mut i = 0;
     let at = |i: usize| text.get(i).copied().unwrap_or(0);
@@ -145,6 +149,8 @@ fn split(text: &[u8], line: u32) -> Result<Vec<Word>, Fault> {
             }
             let word = std::str::from_utf8(text.get(start..i).unwrap_or_default()).unwrap_or_default();
             let bad = || Fault { line, text: format!("'{word}' is not a number") };
+            let unsigned = es3 && !float && matches!(at(i), b'u' | b'U');
+            i += usize::from(unsigned || es3 && float && matches!(at(i), b'f' | b'F'));
             if is_name(at(i)) {
                 return Err(bad());
             }
@@ -158,8 +164,9 @@ fn split(text: &[u8], line: u32) -> Result<Vec<Word>, Fault> {
                 } else {
                     word.parse::<u32>()
                 };
+                let value = value.map_err(|_| bad())?;
                 // Larger ones keep their bits.
-                Tok::Int(value.map_err(|_| bad())? as i32)
+                if unsigned { Tok::Uint(value) } else { Tok::Int(value as i32) }
             }
         } else if is_name(c) {
             while is_name(at(i)) {
@@ -425,6 +432,7 @@ impl Sum<'_> {
         self.at += 1;
         match tok {
             Some(Tok::Int(v)) => Ok(v.into()),
+            Some(Tok::Uint(v)) => Ok((v as i32).into()),
             Some(Tok::Sign("-")) => Ok(self.one(depth + 1)?.wrapping_neg()),
             Some(Tok::Sign("+")) => self.one(depth + 1),
             Some(Tok::Sign("!")) => Ok((self.one(depth + 1)? == 0).into()),
@@ -454,8 +462,8 @@ struct Branch {
     last: bool,
 }
 
-/// Reads a shader. `known` are the extensions that the context has switched on.
-pub fn read(source: &str, known: &[&str]) -> Result<Source, Fault> {
+/// Reads a shader. `known` are the extensions that the context has switched on, `newest` is the highest version that it takes.
+pub fn read(source: &str, known: &[&str], newest: u16) -> Result<Source, Fault> {
     if source.len() > MAX_SOURCE {
         return fault(0, "the shader is too long");
     }
@@ -468,7 +476,7 @@ pub fn read(source: &str, known: &[&str]) -> Result<Source, Fault> {
     for name in known {
         pre.macros.insert((*name).into(), number(1));
     }
-    let mut out = Source::default();
+    let mut out = Source { version: 100, ..Source::default() };
     let mut branches: Vec<Branch> = Vec::new();
     // Lines without a `#`, as the arguments of a macro can go over several.
     let mut waiting: Vec<Word> = Vec::new();
@@ -479,7 +487,7 @@ pub fn read(source: &str, known: &[&str]) -> Result<Source, Fault> {
         let is_order = row.iter().find(|c| **c != b' ') == Some(&b'#');
         if !is_order {
             if on {
-                let words = split(row, line)?;
+                let words = split(row, line, out.version == 300)?;
                 first &= words.is_empty();
                 pre.count(words.len(), line)?;
                 waiting.extend(words);
@@ -487,7 +495,7 @@ pub fn read(source: &str, known: &[&str]) -> Result<Source, Fault> {
             continue;
         }
         pre.expand(&std::mem::take(&mut waiting), &mut Vec::new(), &mut out.words)?;
-        let words = match split(row, line) {
+        let words = match split(row, line, out.version == 300) {
             Ok(words) => words,
             Err(e) if on => return Err(e),
             // What is left out need not make sense.
@@ -577,9 +585,16 @@ pub fn read(source: &str, known: &[&str]) -> Result<Source, Fault> {
             }
             "pragma" | "line" => {}
             "version" => {
-                if !is_first || rest.first().map(|w| &w.tok) != Some(&Tok::Int(100)) {
-                    return fault(line, "only '#version 100' at the very start is supported");
+                let version = match rest {
+                    [Word { tok: Tok::Int(100), .. }] => 100,
+                    [Word { tok: Tok::Int(300), .. }, Word { tok: Tok::Name(es), .. }] if &**es == "es" => 300,
+                    _ => 0,
+                };
+                if !is_first || version == 0 || version > newest {
+                    return fault(line, "this version is not supported, or it does not stand at the very start");
                 }
+                out.version = version;
+                pre.macros.insert("__VERSION__".into(), number(version.into()));
             }
             "extension" => {
                 let name = name()?;
@@ -612,6 +627,7 @@ pub fn show(tok: &Tok) -> String {
     match tok {
         Tok::Name(n) => n.to_string(),
         Tok::Int(v) => v.to_string(),
+        Tok::Uint(v) => format!("{v}u"),
         Tok::Float(v) => format!("{v:?}"),
         Tok::Sign(s) => (*s).to_owned(),
         Tok::End => "the end of the shader".to_owned(),
@@ -623,7 +639,7 @@ mod tests {
     use super::*;
 
     fn text(source: &str) -> String {
-        match read(source, &["GL_OES_standard_derivatives"]) {
+        match read(source, &["GL_OES_standard_derivatives"], 300) {
             Ok(s) => s.words[..s.words.len() - 1].iter().map(|w| show(&w.tok)).collect::<Vec<_>>().join(" "),
             Err(e) => format!("{}: {}", e.line, e.text),
         }
@@ -636,6 +652,16 @@ mod tests {
         assert_eq!(text("a\n\n1x"), "3: '1' is not a number");
         assert_eq!(text("a \u{e4}"), "1: a character that a shader cannot have");
         assert_eq!(text("/* a"), "1: a comment has no end");
+    }
+
+    #[test]
+    fn the_newer_version_has_more_numbers() {
+        assert_eq!(text("#version 300 es\n1u 0xffffffffu 1.5f __VERSION__"), "1u 4294967295u 1.5 300");
+        assert_eq!(text("1u"), "1: '1' is not a number");
+        let old = "1: this version is not supported, or it does not stand at the very start";
+        assert_eq!(text("#version 300"), old);
+        assert_eq!(text("#version 310 es"), old);
+        assert_eq!(read("#version 300 es\n", &[], 100).unwrap_err().text, &old[3..]);
     }
 
     #[test]

@@ -28,7 +28,7 @@ use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 1;
+pub const BUILD: u64 = 2;
 /// Numbers of a call.
 pub const MAX_NUMBERS: usize = 16;
 /// Bytes or text that a step has itself.
@@ -43,8 +43,8 @@ pub const MAX_PIECE: usize = 1 << 20;
 pub const MAX_DATA: usize = 64 << 20;
 /// Longest side of a drawing buffer.
 pub const MAX_SIDE: u32 = 8192;
-/// Numbers of an answer.
-pub const MAX_ANSWER: usize = 64;
+/// Numbers of an answer: a program can have so many uniforms.
+pub const MAX_ANSWER: usize = 4096;
 /// Longest text of an answer.
 pub const MAX_TEXT: usize = 256 << 10;
 
@@ -81,21 +81,25 @@ pub struct Look {
     pub stencil: bool,
     pub premultiplied: bool,
     pub preserve: bool,
+    /// Edges are smooth.
+    pub smooth: bool,
+    /// It is one of WebGL 2.
+    pub is_two: bool,
 }
 
 impl Look {
     fn write(self, to: &mut Writer) {
-        let all = [self.alpha, self.depth, self.stencil, self.premultiplied, self.preserve];
+        let all = [self.alpha, self.depth, self.stencil, self.premultiplied, self.preserve, self.smooth, self.is_two];
         to.u8(all.iter().rev().fold(0, |bits, on| bits << 1 | u8::from(*on)));
     }
 
     fn read(from: &mut Reader<'_>) -> Result<Look, Fault> {
         let bits = from.u8()?;
-        if bits >= 1 << 5 {
+        if bits >= 1 << 7 {
             return Err(Fault::Value("attributes of a context"));
         }
         let on = |i: u32| bits >> i & 1 == 1;
-        Ok(Look { alpha: on(0), depth: on(1), stencil: on(2), premultiplied: on(3), preserve: on(4) })
+        Ok(Look { alpha: on(0), depth: on(1), stencil: on(2), premultiplied: on(3), preserve: on(4), smooth: on(5), is_two: on(6) })
     }
 }
 

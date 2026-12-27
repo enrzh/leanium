@@ -456,6 +456,10 @@ impl JsHost for Relay {
         self.0.borrow_mut().canvas_decode(id, file, max_pixels)
     }
 
+    fn worker_canvases(&mut self) -> Option<lean_js::WorkerCanvases> {
+        self.0.borrow_mut().worker_canvases()
+    }
+
     fn draws_webgl(&mut self) -> bool {
         self.0.borrow_mut().draws_webgl()
     }

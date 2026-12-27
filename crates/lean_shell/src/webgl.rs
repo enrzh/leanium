@@ -32,7 +32,8 @@ impl Contexts {
         if !lean_gpu::available() || self.trouble || self.list.len() >= MOST {
             return None;
         }
-        let look = Look { alpha: a.alpha, depth: a.depth, stencil: a.stencil, premultiplied: a.premultiplied, preserve: a.preserve };
+        let js::GlAttributes { alpha, depth, stencil, premultiplied, preserve, smooth, is_two } = a;
+        let look = Look { alpha, depth, stencil, premultiplied, preserve, smooth, is_two };
         let context = Context::open(width, height, look, &site_of(origin))?;
         let (width, height) = context.size();
         self.list.insert(id.0, context);

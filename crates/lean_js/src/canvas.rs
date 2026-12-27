@@ -335,6 +335,8 @@ struct Surface {
     outline: Outline,
     transform: Matrix,
     saved: Vec<Matrix>,
+    /// Was drawn on since `canvasFresh` asked.
+    fresh: bool,
 }
 
 impl Surface {
@@ -359,6 +361,13 @@ impl Canvases {
         // Ids ascend.
         let at = self.list.binary_search_by_key(&id, |s| s.id.0).ok()?;
         self.list.get_mut(at)
+    }
+
+    /// It was drawn on.
+    pub fn mark(&mut self, id: u32) {
+        if let Some(surface) = self.get(id) {
+            surface.fresh = true;
+        }
     }
 
     fn total(&self) -> usize {
@@ -534,7 +543,8 @@ impl Drawing<'_> {
         }
         let commands = std::mem::take(&mut self.batch);
         // The size may have changed with a command among these.
-        if self.canvases.get(self.current).is_some() {
+        if let Some(surface) = self.canvases.get(self.current) {
+            surface.fresh = true;
             let host = &mut *ffi::shared(scope).host.borrow_mut();
             host.canvas_draw(CanvasId(self.current), commands);
         }
@@ -845,6 +855,7 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add(s, natives, "canvasPending", pending);
     add(s, natives, "canvasFlush", flush);
     add(s, natives, "canvasFits", fits);
+    add(s, natives, "canvasFresh", fresh);
     add(s, natives, "canvasRead", read);
     add(s, natives, "canvasWrite", write);
     add(s, natives, "canvasEncode", encode);
@@ -941,6 +952,13 @@ fn fits(scope: Scope, args: Args, mut rv: Ret) {
     rv.set(v8::Array::new_with_elements(scope, &values).into());
 }
 
+/// `canvasFresh(id)`: whether it was drawn on since the last call.
+fn fresh(scope: Scope, args: Args, mut rv: Ret) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0);
+    let canvases = &mut ffi::shared(scope).state.borrow_mut().canvases;
+    rv.set_bool(canvases.get(id).is_some_and(|s| std::mem::take(&mut s.fresh)));
+}
+
 /// `canvasOpen(owner, element, width, height)`: the number of a new canvas
 /// that lives as long as `owner`, or 0.
 fn open(scope: Scope, args: Args, mut rv: Ret) {
@@ -980,6 +998,7 @@ fn open(scope: Scope, args: Args, mut rv: Ret) {
         outline: Outline::default(),
         transform: IDENTITY,
         saved: Vec::new(),
+        fresh: true,
     });
     rv.set_uint32(id.0);
 }
@@ -1086,7 +1105,12 @@ fn write(scope: Scope, args: Args, _rv: Ret) {
         return;
     };
     let shared = ffi::shared(scope);
-    let size = shared.state.borrow_mut().canvases.get(id).map(|s| s.size);
+    let size = {
+        let canvases = &mut shared.state.borrow_mut().canvases;
+        canvases.pending = true;
+        canvases.mark(id);
+        canvases.get(id).map(|s| s.size)
+    };
     let part = size.and_then(|size| on_canvas([x + dx, y + dy, dw, dh], size));
     let Some(part) = part else { return };
     let mut bytes = vec![0; view.byte_length()];

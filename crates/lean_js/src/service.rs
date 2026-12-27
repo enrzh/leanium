@@ -195,6 +195,7 @@ impl ServiceWorker {
             trusted: TrustedTypes::Free,
             service: true,
             shared,
+            canvases: None,
         };
         let stack = crate::platform::stack_size() + (3 << 20);
         let thread = std::thread::Builder::new().name("service worker".to_owned()).stack_size(stack);

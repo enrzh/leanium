@@ -217,7 +217,7 @@ fn nothing_happens_before_there_is_a_context() {
     check(
         &mut js,
         &[
-            ("[c.width, c.height, c.getContext('webgl'), c.getContext('webgl2'), c.getContext('bitmaprenderer')].join()", "8,4,,,"),
+            ("[c.width, c.height, c.getContext('webgl'), c.getContext('webgl2'), c.getContext('webgpu')].join()", "8,4,,,"),
             ("c.width = 9; c.setAttribute('height', 'x'); [c.width, c.height, c.outerHTML].join()", "9,150,<canvas id=\"c\" width=\"9\" height=\"x\"></canvas>"),
             ("c.width = -5; c.height = 4; c.width", "300"),
         ],

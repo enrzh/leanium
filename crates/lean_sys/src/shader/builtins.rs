@@ -1,7 +1,7 @@
 //! The functions that GLSL ES 1.00 has by itself, and what goes with them in
 //! the language of Metal.
 
-use super::glsl::{name_of, vec, Base, Stage, Type, BOOL, FLOAT};
+use super::glsl::{name_of, vec, Base, Sampler, Stage, Type, BOOL, FLOAT};
 
 /// Goes before every shader. What Metal leaves open has a value here: sums of
 /// ints that are too large, division by zero, floats that fit no int. What is no number is found by its
@@ -9,38 +9,29 @@ use super::glsl::{name_of, vec, Base, Stage, Type, BOOL, FLOAT};
 /// what a compiler may take for granted.
 pub const PRELUDE: &str = r"#include <metal_stdlib>
 using namespace metal;
-struct Flat { texture2d<float> t; sampler s; };
-struct Cube { texturecube<float> t; sampler s; };
+template <typename T> struct FlatOf { texture2d<T> t; sampler s; };
+template <typename T> struct CubeOf { texturecube<T> t; sampler s; };
+typedef FlatOf<float> Flat;
+typedef CubeOf<float> Cube;
 #define INTS(I, U) \
 static inline I add(I a, I b) { return as_type<I>(as_type<U>(a) + as_type<U>(b)); } \
 static inline I sub(I a, I b) { return as_type<I>(as_type<U>(a) - as_type<U>(b)); } \
 static inline I mul(I a, I b) { return as_type<I>(as_type<U>(a) * as_type<U>(b)); } \
 static inline I quot(I a, I b) { return select(a / select(b, I(1), (b == I(0)) || ((b == I(-1)) && (a == I(-2147483647 - 1)))), I(0), b == I(0)); }
 INTS(int, uint) INTS(int2, uint2) INTS(int3, uint3) INTS(int4, uint4)
-#define WHOLE(F, I, U) static inline I whole(F v) { U b = as_type<U>(v); \
+#define WHOLE(F, I, U) \
+static inline I whole(F v) { U b = as_type<U>(v); \
   return I(clamp(as_type<F>(select(b, U(0u), (b & U(0x7fffffffu)) > U(0x7f800000u))), F(-2147483648.0f), F(2147483520.0f))); }
 WHOLE(float, int, uint) WHOLE(float2, int2, uint2) WHOLE(float3, int3, uint3) WHOLE(float4, int4, uint4)
-static inline float4 look(Flat s, float2 p) { return s.t.sample(s.s, p); }
-static inline float4 look(Flat s, float2 p, bias v) { return s.t.sample(s.s, p, v); }
-static inline float4 look(Flat s, float2 p, level v) { return s.t.sample(s.s, p, v); }
-static inline float4 look(Cube s, float3 p) { return s.t.sample(s.s, p); }
-static inline float4 look(Cube s, float3 p, bias v) { return s.t.sample(s.s, p, v); }
-static inline float4 look(Cube s, float3 p, level v) { return s.t.sample(s.s, p, v); }
+template <typename T, typename... A> static inline vec<T, 4> look(FlatOf<T> s, float2 p, A... a) { return s.t.sample(s.s, p, a...); }
+template <typename T, typename... A> static inline vec<T, 4> look(CubeOf<T> s, float3 p, A... a) { return s.t.sample(s.s, p, a...); }
 static inline uint at(int i, uint n) { return min(as_type<uint>(i), n - 1u); }
 static inline float2 proj(float3 p) { return p.xy / p.z; }
 static inline float2 proj(float4 p) { return p.xy / p.w; }
-static inline float2x2 fill2(float v) { return float2x2(float2(v), float2(v)); }
-static inline float3x3 fill3(float v) { return float3x3(float3(v), float3(v), float3(v)); }
-static inline float4x4 fill4(float v) { return float4x4(float4(v), float4(v), float4(v), float4(v)); }
-static inline float2x2 quot(float2x2 a, float2x2 b) { return float2x2(a[0] / b[0], a[1] / b[1]); }
-static inline float3x3 quot(float3x3 a, float3x3 b) { return float3x3(a[0] / b[0], a[1] / b[1], a[2] / b[2]); }
-static inline float4x4 quot(float4x4 a, float4x4 b) { return float4x4(a[0] / b[0], a[1] / b[1], a[2] / b[2], a[3] / b[3]); }
-static inline float2x2 times(float2x2 a, float2x2 b) { return float2x2(a[0] * b[0], a[1] * b[1]); }
-static inline float3x3 times(float3x3 a, float3x3 b) { return float3x3(a[0] * b[0], a[1] * b[1], a[2] * b[2]); }
-static inline float4x4 times(float4x4 a, float4x4 b) { return float4x4(a[0] * b[0], a[1] * b[1], a[2] * b[2], a[3] * b[3]); }
-static inline bool same(float2x2 a, float2x2 b) { return all(a[0] == b[0]) && all(a[1] == b[1]); }
-static inline bool same(float3x3 a, float3x3 b) { return all(a[0] == b[0]) && all(a[1] == b[1]) && all(a[2] == b[2]); }
-static inline bool same(float4x4 a, float4x4 b) { return all(a[0] == b[0]) && all(a[1] == b[1]) && all(a[2] == b[2]) && all(a[3] == b[3]); }
+template <typename M> static inline M fill(float v) { M m; for (int i = 0; i < int(sizeof(M) / sizeof(m[0])); i++) m[i] = v; return m; }
+template <int C, int R> static inline matrix<float, C, R> quot(matrix<float, C, R> a, matrix<float, C, R> b) { for (int i = 0; i < C; i++) a[i] = a[i] / b[i]; return a; }
+template <int C, int R> static inline matrix<float, C, R> times(matrix<float, C, R> a, matrix<float, C, R> b) { for (int i = 0; i < C; i++) a[i] = a[i] * b[i]; return a; }
+template <int C, int R> static inline bool same(matrix<float, C, R> a, matrix<float, C, R> b) { bool s = true; for (int i = 0; i < C; i++) s = s && all(a[i] == b[i]); return s; }
 template <typename T> static inline T modulo(T a, T b) { return a - b * floor(a / b); }
 static inline float facing(float n, float i, float r) { return i * r < 0.0f ? n : -n; }
 static inline float mirror(float i, float n) { return i - 2.0f * n * i * n; }
@@ -59,18 +50,18 @@ impl Once {
     pub fn new(text: String) -> Once {
         Once(text)
     }
-    fn text(self) -> String {
+    pub(super) fn text(self) -> String {
         self.0
     }
     /// As a value of type `to`.
-    fn wide(self, from: Type, to: Type) -> String {
+    pub(super) fn wide(self, from: Type, to: Type) -> String {
         if from == to { self.0 } else { format!("{}({})", name_of(to), self.0) }
     }
 }
 
 /// The result of calling `name` with arguments of these types and texts, or
 /// `None` if there is no such function.
-pub fn call(name: &str, types: &[Type], args: Vec<Once>, stage: Stage, derivatives: bool) -> Option<(Type, String)> {
+pub fn call(name: &str, types: &[Type], args: Vec<Once>, stage: Stage, derivatives: bool, es3: bool) -> Option<(Type, String)> {
     if args.len() != types.len() || args.len() > 3 {
         return None;
     }
@@ -177,7 +168,8 @@ pub fn call(name: &str, types: &[Type], args: Vec<Once>, stage: Stage, derivativ
             _ => {}
         }
     }
-    texture(name, types, [x, y, z], stage)
+    // The newer version has others.
+    if es3 { None } else { texture(name, types, [x, y, z], stage) }
 }
 
 fn texture(name: &str, types: &[Type], [s, p, z]: [Once; 3], stage: Stage) -> Option<(Type, String)> {
@@ -187,14 +179,14 @@ fn texture(name: &str, types: &[Type], [s, p, z]: [Once; 3], stage: Stage) -> Op
     }
     let lod = name.ends_with("Lod");
     let (base, project) = match name.strip_suffix("Lod").unwrap_or(name) {
-        "texture2D" if at == vec(2) => (Base::Flat, false),
-        "texture2DProj" if at == vec(3) || at == vec(4) => (Base::Flat, true),
-        "textureCube" if at == vec(3) => (Base::Cube, false),
+        "texture2D" if at == vec(2) => (Sampler::FLAT, false),
+        "texture2DProj" if at == vec(3) || at == vec(4) => (Sampler::FLAT, true),
+        "textureCube" if at == vec(3) => (Sampler::CUBE, false),
         _ => return None,
     };
     let more = types.get(2);
     let vertex = stage == Stage::Vertex;
-    if base != sampler.base || types.len() > 3 || more.is_some_and(|t| *t != FLOAT) {
+    if Base::Sampler(base) != sampler.base || types.len() > 3 || more.is_some_and(|t| *t != FLOAT) {
         return None;
     }
     // Only vertex shaders name the level, only the others shift it.

@@ -638,6 +638,10 @@
           if (drawsCanvas) canvas2d().toBlob(this, callback, type, quality);
           else later(() => callback(null));
         },
+        transferControlToOffscreen() {
+          if (!drawsCanvas) throw new DOMException('there are no canvases', 'NotSupportedError');
+          return canvas2d().handOver(this);
+        },
       });
     },
     HTMLFormElement(p) {

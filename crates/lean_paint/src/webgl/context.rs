@@ -4,14 +4,17 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use lean_sys::metal::{DepthState, Gpu, Kind, Pipeline, Program, Refused, Sampler, Setup, Stencil, Target, Texture, MAX_SIDE};
-use lean_sys::shader::{link, translate, Base, Stage, LIMITS};
+use lean_sys::metal::{DepthState, Gpu, Reading, Refused, Sampler, Stencil, Texture, COLORS, MAX_SIDE};
+use lean_sys::shader::{link, translate, Base, Stage, Wanted, LIMITS};
 
+use super::formats::{self, Rights};
+use super::frames::{Screen, Tools};
+use super::more::BLOCKS;
 use super::names::*;
 use super::objects::*;
 use super::pixels::{self, Unpack};
 use super::texts::Texts;
-use super::{Answer, Attributes, Call, Data, Trouble};
+use super::{Answer, Attributes, Call, Data, Extension, Trouble};
 
 /// Texture units of both stages.
 pub const UNITS: usize = 32;
@@ -20,15 +23,13 @@ const MOST_OBJECTS: usize = 1 << 16;
 /// Bytes of the objects of all kinds together, without their content, which counts elsewhere.
 const MOST_OBJECT_BYTES: usize = 64 << 20;
 /// The stack that `translate` wants.
-const STACK: usize = 16 << 20;
+pub const STACK: usize = 16 << 20;
 /// Shaders, and programs.
 const MOST_SHADERS: usize = 1024;
 /// Bytes of a shader. The translator takes no more.
 const MOST_SOURCE: usize = 256 << 10;
 /// Bytes that a program or a pipeline counts for besides its text. This is a guess, as the system does not say.
 pub const PROGRAM: usize = 16 << 10;
-/// Pictures that wait for the rest of their texture go to the graphics processor above this.
-const MANY_WAITING: usize = 32 << 20;
 
 /// A number of GL for what went wrong.
 pub type Outcome<T = Answer> = Result<T, u32>;
@@ -49,6 +50,11 @@ mod kind {
     pub const FRAME: u32 = 3;
     pub const SHADER: u32 = 4;
     pub const PROGRAM: u32 = 5;
+    pub const ARRAY: u32 = 6;
+    pub const SAMPLER: u32 = 7;
+    pub const QUERY: u32 = 8;
+    pub const SYNC: u32 = 9;
+    pub const FEEDBACK: u32 = 10;
 }
 
 /// A vertex attribute.
@@ -61,7 +67,29 @@ pub struct Attrib {
     pub normalized: bool,
     pub stride: u32,
     pub offset: usize,
-    pub value: [f32; 4],
+    /// Whether they stay whole numbers.
+    pub whole: bool,
+    /// After how many instances there is a new one, or 0 for one with each vertex.
+    pub every: u32,
+    /// The bits of the value that there is without a buffer, and what they are.
+    pub value: [u32; 4],
+    pub value_base: Base,
+}
+
+impl Attrib {
+    pub const NEW: Attrib = Attrib {
+        enabled: false,
+        buffer: 0,
+        size: 4,
+        kind: FLOAT,
+        normalized: false,
+        stride: 0,
+        offset: 0,
+        whole: false,
+        every: 0,
+        value: [0, 0, 0, 1f32.to_bits()],
+        value_base: Base::Float,
+    };
 }
 
 /// One side of the stencil test.
@@ -104,15 +132,27 @@ pub struct State {
     pub viewport: [i32; 4],
     pub sides: [Side; 2],
     pub hints: [u32; 2],
-    pub pack: u32,
+    pub pack: Unpack,
     pub unpack: Unpack,
     pub colorspace: u32,
     pub unit: usize,
-    /// For each unit the flat texture and the cube.
-    pub units: [[u32; 2]; UNITS],
-    /// `ARRAY_BUFFER` and `ELEMENT_ARRAY_BUFFER`.
-    pub buffers: [u32; 2],
+    /// For each unit the flat texture, the cube, the one with layers and the solid one.
+    pub units: [[u32; 4]; UNITS],
+    pub samplers: [u32; UNITS],
+    /// By `Context::buffer_target`.
+    pub buffers: [u32; 8],
+    pub blocks: [Bound; BLOCKS],
+    pub discard: bool,
+    /// That for samples and that for what is written, while they count.
+    pub queries: [u32; 2],
+    /// The transform feedback that is bound, and all about it.
+    pub feedback: u32,
+    pub feedback_state: Feedback,
+    /// The vertex array that is bound. What it has is in `attribs` and `buffers`.
+    pub array: u32,
+    /// For drawing and for reading.
     pub frame: u32,
+    pub read_frame: u32,
     pub render: u32,
     pub program: u32,
     pub attribs: [Attrib; LIMITS.attributes as usize],
@@ -121,7 +161,6 @@ pub struct State {
 impl State {
     fn new(width: i32, height: i32) -> State {
         let side = Side { func: 0x207, reference: 0, mask: !0, ops: [KEEP; 3], write: !0 };
-        let attrib = Attrib { enabled: false, buffer: 0, size: 4, kind: FLOAT, normalized: false, stride: 0, offset: 0, value: [0.0, 0.0, 0.0, 1.0] };
         State {
             blend: false,
             cull: false,
@@ -151,20 +190,28 @@ impl State {
             viewport: [0, 0, width, height],
             sides: [side; 2],
             hints: [DONT_CARE; 2],
-            pack: 4,
-            unpack: Unpack { alignment: 4, flip: false, premultiply: false },
+            pack: Unpack::PLAIN,
+            unpack: Unpack::PLAIN,
             colorspace: BROWSER_DEFAULT,
             unit: 0,
-            units: [[0; 2]; UNITS],
-            buffers: [0; 2],
+            units: [[0; 4]; UNITS],
+            samplers: [0; UNITS],
+            buffers: [0; 8],
+            blocks: [Bound::default(); BLOCKS],
+            discard: false,
+            queries: [0; 2],
+            feedback: 0,
+            feedback_state: Feedback::default(),
+            array: 0,
             frame: 0,
+            read_frame: 0,
             render: 0,
             program: 0,
-            attribs: [attrib; LIMITS.attributes as usize],
+            attribs: [Attrib::NEW; LIMITS.attributes as usize],
         }
     }
 
-    fn capability(&mut self, name: u32) -> Option<&mut bool> {
+    fn capability(&mut self, name: u32, is_two: bool) -> Option<&mut bool> {
         Some(match name {
             BLEND => &mut self.blend,
             CULL_FACE => &mut self.cull,
@@ -175,15 +222,10 @@ impl State {
             SAMPLE_COVERAGE => &mut self.coverage,
             SCISSOR_TEST => &mut self.scissor_test,
             STENCIL_TEST => &mut self.stencil_test,
+            RASTERIZER_DISCARD if is_two => &mut self.discard,
             _ => return None,
         })
     }
-}
-
-/// The drawing buffer.
-pub struct Screen {
-    pub color: Texture,
-    pub depth: Option<Texture>,
 }
 
 /// How a depth state is made: comparison, writing, stencil.
@@ -200,48 +242,48 @@ pub struct Context {
     pub(super) drawn: bool,
     /// The screen was seen, so that the next one begins empty.
     pub(super) seen: bool,
-    pub(super) samplers: HashMap<[u32; 4], Sampler>,
+    pub(super) samplers: HashMap<Reading, Sampler>,
     pub(super) depths: HashMap<DepthKey, DepthState>,
-    /// What textures that are not complete look like: a flat one and a cube.
-    pub(super) black: [Option<Texture>; 2],
-    /// Fills a part of a target, see `clear`.
-    pub(super) filler: Option<Program>,
-    pub(super) fillers: HashMap<Setup, Pipeline>,
+    /// What textures that are not complete look like, for each way to read them.
+    pub(super) black: HashMap<lean_sys::shader::Sampler, Texture>,
+    pub(super) tools: Tools,
+    /// A bit for each [`Extension`] that the page has asked for.
+    extensions: u32,
     errors: Vec<u32>,
     lost: bool,
     links: u32,
-    waiting: Rc<Cell<usize>>,
+    pub(super) waiting: Rc<Cell<usize>>,
     /// What shaders and programs take.
     pub(super) texts: Texts,
 }
 
 /// The numbers of a call.
-struct Args<'a>(&'a [f64]);
+pub struct Args<'a>(pub &'a [f64]);
 
 impl Args<'_> {
-    fn f(&self, i: usize) -> f64 {
+    pub fn f(&self, i: usize) -> f64 {
         self.0.get(i).copied().unwrap_or(0.0)
     }
     /// An enum, a number of an object or a mask.
-    fn u(&self, i: usize) -> u32 {
+    pub fn u(&self, i: usize) -> u32 {
         self.f(i) as u32
     }
-    fn i(&self, i: usize) -> i32 {
+    pub fn i(&self, i: usize) -> i32 {
         self.f(i) as i32
     }
-    fn b(&self, i: usize) -> bool {
+    pub fn b(&self, i: usize) -> bool {
         self.f(i) != 0.0
     }
-    fn unit(&self, i: usize) -> f32 {
+    pub fn unit(&self, i: usize) -> f32 {
         let v = self.f(i) as f32;
         if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) }
     }
-    fn finite(&self, i: usize) -> f32 {
+    pub fn finite(&self, i: usize) -> f32 {
         let v = self.f(i) as f32;
         if v.is_finite() { v } else { 0.0 }
     }
     /// A size, which must not be negative.
-    fn size(&self, i: usize) -> Outcome<usize> {
+    pub fn size(&self, i: usize) -> Outcome<usize> {
         let v = self.f(i);
         if v >= 0.0 { Ok(v as usize) } else { Err(INVALID_VALUE) }
     }
@@ -253,22 +295,12 @@ fn number(v: impl Into<f64>) -> Outcome {
     Ok(Answer::Number(v.into()))
 }
 
-fn check(ok: bool, error: u32) -> Outcome<()> {
+pub fn check(ok: bool, error: u32) -> Outcome<()> {
     if ok { Ok(()) } else { Err(error) }
 }
 
 fn is_func(v: u32) -> bool {
     (0x200..=0x207).contains(&v)
-}
-
-fn screen(gpu: &mut Gpu, has: Attributes, width: u32, height: u32) -> Result<Screen, Refused> {
-    let (w, h) = (width.clamp(1, MAX_SIDE), height.clamp(1, MAX_SIDE));
-    let color = gpu.texture(Kind::Flat, w, h, 1)?;
-    if !has.alpha {
-        gpu.clear(&Target { color: Some((&color, Default::default())), depth: None }, Some([0.0, 0.0, 0.0, 1.0]), None, None)?;
-    }
-    let depth = if has.depth || has.stencil { Some(gpu.texture(Kind::Depth, w, h, 1)?) } else { None };
-    Ok(Screen { color, depth })
 }
 
 impl Context {
@@ -277,7 +309,7 @@ impl Context {
     /// is found out only after it was dropped.
     pub fn new(width: u32, height: u32, has: Attributes, troubles: &[Trouble]) -> Option<Context> {
         let mut gpu = Gpu::open(troubles)?;
-        let screen = screen(&mut gpu, has, width, height).ok()?;
+        let screen = Screen::new(&mut gpu, has, width, height).ok()?;
         let (w, h) = screen.color.size();
         Some(Context {
             gpu,
@@ -289,9 +321,9 @@ impl Context {
             seen: false,
             samplers: HashMap::new(),
             depths: HashMap::new(),
-            black: [None, None],
-            filler: None,
-            fillers: HashMap::new(),
+            black: HashMap::new(),
+            tools: Tools::default(),
+            extensions: 0,
             errors: Vec::new(),
             lost: false,
             links: 0,
@@ -308,6 +340,11 @@ impl Context {
     /// Whether the context is of no use any more.
     pub fn is_lost(&self) -> bool {
         self.lost || self.gpu.is_lost()
+    }
+
+    /// What the page may use.
+    pub(super) fn rights(&self) -> Rights {
+        Rights { is_two: self.has.is_two, extensions: self.extensions }
     }
 
     /// Bytes that it holds.
@@ -356,16 +393,20 @@ impl Context {
         self.errors = vec![CONTEXT_LOST];
         // Its memory goes with it, but for the screen.
         self.objects = Objects::default();
-        self.fillers.clear();
+        self.tools = Tools::default();
+        self.s = State::new(0, 0);
     }
 
     fn run(&mut self, call: Call, a: &Args, data: Data) -> Outcome {
+        let rights = self.rights();
         let s = &mut self.s;
         match call {
             Call::getError => {}
             Call::fail => return Err(a.u(0)),
             Call::resize => {
-                self.screen = screen(&mut self.gpu, self.has, a.u(0), a.u(1)).map_err(refused)?;
+                let (draws, reads) = (self.screen.draws, self.screen.reads);
+                self.screen = Screen::new(&mut self.gpu, self.has, a.u(0), a.u(1)).map_err(refused)?;
+                (self.screen.draws, self.screen.reads) = (draws, reads);
                 (self.drawn, self.seen) = (true, false);
                 let (w, h) = self.size();
                 return Ok(Answer::Numbers(vec![w.into(), h.into()]));
@@ -373,8 +414,12 @@ impl Context {
             Call::sync => self.gpu.flush().map_err(refused)?,
             Call::finish => self.gpu.finish().map_err(refused)?,
             Call::lose => self.lose(),
+            Call::extend => {
+                check(a.u(0) < super::EXTENSIONS.len() as u32, INVALID_ENUM)?;
+                self.extensions |= 1 << a.u(0);
+            }
             Call::create => self.create(a.u(0), a.u(1), a.u(2))?,
-            Call::remove => self.remove(a.u(0), a.u(1)),
+            Call::remove => self.remove(a.u(0), a.u(1))?,
             Call::is => return Ok(Answer::Bool(self.is(a.u(0), a.u(1)))),
 
             // ----- state -----
@@ -385,13 +430,14 @@ impl Context {
             }
             Call::blendColor => s.blend_color = [0, 1, 2, 3].map(|i| a.unit(i)),
             Call::blendEquation => {
-                let known = |v| matches!(v, FUNC_ADD | FUNC_SUBTRACT | FUNC_REVERSE_SUBTRACT);
+                let more = rights.is_two || rights.has(Extension::EXT_blend_minmax);
+                let known = |v| matches!(v, FUNC_ADD | FUNC_SUBTRACT | FUNC_REVERSE_SUBTRACT) || more && matches!(v, MIN | MAX);
                 check(known(a.u(0)) && known(a.u(1)), INVALID_ENUM)?;
                 s.equations = [a.u(0), a.u(1)];
             }
             Call::blendFunc => {
                 let f = [0, 1, 2, 3].map(|i| a.u(i));
-                let known = |v: u32, source: bool| matches!(v, 0 | 1 | 0x300..=0x307 | CONSTANT_COLOR..=ONE_MINUS_CONSTANT_ALPHA) || (source && v == SRC_ALPHA_SATURATE);
+                let known = |v: u32, source: bool| matches!(v, 0 | 1 | 0x300..=0x307 | CONSTANT_COLOR..=ONE_MINUS_CONSTANT_ALPHA) || ((source || rights.is_two) && v == SRC_ALPHA_SATURATE);
                 check(known(f[0], true) && known(f[1], false) && known(f[2], true) && known(f[3], false), INVALID_ENUM)?;
                 let color = |v| matches!(v, 0x8001 | 0x8002);
                 let alpha = |v| matches!(v, 0x8003 | 0x8004);
@@ -415,8 +461,8 @@ impl Context {
                 check(a.f(0) <= a.f(1), INVALID_OPERATION)?;
                 s.depth_range = [a.unit(0), a.unit(1)];
             }
-            Call::enable => *s.capability(a.u(0)).ok_or(INVALID_ENUM)? = a.b(1),
-            Call::isEnabled => return s.capability(a.u(0)).map(|v| Answer::Bool(*v)).ok_or(INVALID_ENUM),
+            Call::enable => *s.capability(a.u(0), rights.is_two).ok_or(INVALID_ENUM)? = a.b(1),
+            Call::isEnabled => return s.capability(a.u(0), rights.is_two).map(|v| Answer::Bool(*v)).ok_or(INVALID_ENUM),
             Call::frontFace => {
                 check(matches!(a.u(0), CW | CCW), INVALID_ENUM)?;
                 s.front_face = a.u(0);
@@ -436,13 +482,28 @@ impl Context {
             }
             Call::pixelStorei => match (a.u(0), a.i(1)) {
                 (UNPACK_ALIGNMENT, v @ (1 | 2 | 4 | 8)) => s.unpack.alignment = v as u32,
-                (PACK_ALIGNMENT, v @ (1 | 2 | 4 | 8)) => s.pack = v as u32,
+                (PACK_ALIGNMENT, v @ (1 | 2 | 4 | 8)) => s.pack.alignment = v as u32,
                 (UNPACK_ALIGNMENT | PACK_ALIGNMENT, _) => return Err(INVALID_VALUE),
                 (UNPACK_FLIP_Y, v) => s.unpack.flip = v != 0,
                 (UNPACK_PREMULTIPLY_ALPHA, v) => s.unpack.premultiply = v != 0,
                 (UNPACK_COLORSPACE_CONVERSION, v) => {
                     check(matches!(v as u32, 0 | BROWSER_DEFAULT), INVALID_VALUE)?;
                     s.colorspace = v as u32;
+                }
+                (name, v) if rights.is_two => {
+                    let place = match name {
+                        UNPACK_ROW_LENGTH => &mut s.unpack.row,
+                        UNPACK_IMAGE_HEIGHT => &mut s.unpack.rows,
+                        UNPACK_SKIP_PIXELS => &mut s.unpack.skip[0],
+                        UNPACK_SKIP_ROWS => &mut s.unpack.skip[1],
+                        UNPACK_SKIP_IMAGES => &mut s.unpack.skip[2],
+                        PACK_ROW_LENGTH => &mut s.pack.row,
+                        PACK_SKIP_PIXELS => &mut s.pack.skip[0],
+                        PACK_SKIP_ROWS => &mut s.pack.skip[1],
+                        _ => return Err(INVALID_ENUM),
+                    };
+                    check(v >= 0, INVALID_VALUE)?;
+                    *place = v as u32;
                 }
                 _ => return Err(INVALID_ENUM),
             },
@@ -480,46 +541,11 @@ impl Context {
             Call::getParameter => return self.parameter(a.u(0)),
 
             // ----- buffers and attributes -----
-            Call::bindBuffer => {
-                let (target, id) = (a.u(0), a.u(1));
-                let place = buffer_target(target)?;
-                if id != 0 {
-                    let buffer = self.objects.buffers.get_mut(&id).ok_or(INVALID_OPERATION)?;
-                    check(buffer.target == 0 || buffer.target == target, INVALID_OPERATION)?;
-                    buffer.target = target;
-                }
-                s.buffers[place] = id;
-            }
-            Call::bufferData => {
-                let place = buffer_target(a.u(0))?;
-                check(matches!(a.u(1), STREAM_DRAW | STATIC_DRAW | DYNAMIC_DRAW), INVALID_ENUM)?;
-                let len = a.size(2)?;
-                let id = s.buffers[place];
-                let gpu = &mut self.gpu;
-                let buffer = self.objects.buffers.get_mut(&id).ok_or(INVALID_OPERATION)?;
-                // The memory of the old one can be used again.
-                buffer.data = None;
-                buffer.usage = a.u(1);
-                buffer.data = Some(
-                    match &data {
-                        Data::Bytes(bytes) => gpu.buffer_with(bytes),
-                        _ => gpu.buffer(len),
-                    }
-                    .map_err(refused)?,
-                );
-            }
-            Call::bufferSubData => {
-                let id = s.buffers[buffer_target(a.u(0))?];
-                let offset = a.size(1)?;
-                let buffer = self.objects.buffers.get_mut(&id).ok_or(INVALID_OPERATION)?;
-                let Data::Bytes(bytes) = &data else { return Err(INVALID_VALUE) };
-                check(offset.checked_add(bytes.len()).is_some_and(|end| end <= buffer.size()), INVALID_VALUE)?;
-                if let Some(own) = &mut buffer.data {
-                    self.gpu.write(own, offset, bytes).map_err(refused)?;
-                }
-            }
+            Call::bindBuffer => self.bind_buffer(a.u(0), a.u(1))?,
+            Call::bufferData => self.buffer_data(a, &data)?,
+            Call::bufferSubData => self.buffer_part(a, &data)?,
             Call::getBufferParameter => {
-                let id = s.buffers[buffer_target(a.u(0))?];
+                let id = self.s.buffers[self.buffer_target(a.u(0))?];
                 let buffer = self.objects.buffers.get(&id).ok_or(INVALID_OPERATION)?;
                 return match a.u(1) {
                     BUFFER_SIZE => number(buffer.size() as f64),
@@ -529,36 +555,18 @@ impl Context {
             }
             Call::vertexAttribArray => s.attribs.get_mut(a.u(0) as usize).ok_or(INVALID_VALUE)?.enabled = a.b(1),
             Call::vertexAttrib => {
-                s.attribs.get_mut(a.u(0) as usize).ok_or(INVALID_VALUE)?.value = [1, 2, 3, 4].map(|i| a.f(i) as f32);
-            }
-            Call::vertexAttribPointer => {
+                // The kind of the numbers comes last: 0 for floats, 1 and 2 for whole ones.
+                let base = [Base::Float, Base::Int, Base::Uint][a.u(5).min(2) as usize];
                 let attrib = s.attribs.get_mut(a.u(0) as usize).ok_or(INVALID_VALUE)?;
-                let (size, kind, stride, offset) = (a.i(1), a.u(2), a.i(4), a.f(5));
-                check((1..=4).contains(&size) && (0..=255).contains(&stride) && offset >= 0.0, INVALID_VALUE)?;
-                let one = match kind {
-                    BYTE | UNSIGNED_BYTE => 1,
-                    SHORT | UNSIGNED_SHORT => 2,
-                    FLOAT => 4,
-                    _ => return Err(INVALID_ENUM),
-                };
-                let offset = offset as usize;
-                check(stride % one == 0 && offset % one as usize == 0, INVALID_OPERATION)?;
-                check(s.buffers[0] != 0 || offset == 0, INVALID_OPERATION)?;
-                *attrib = Attrib { buffer: s.buffers[0], size: size as u32, kind, normalized: a.b(3), stride: stride as u32, offset, ..*attrib };
+                attrib.value_base = base;
+                attrib.value = [1, 2, 3, 4].map(|i| match base {
+                    Base::Int => a.i(i) as u32,
+                    Base::Uint => a.u(i),
+                    _ => (a.f(i) as f32).to_bits(),
+                });
             }
-            Call::getVertexAttrib => {
-                let attrib = s.attribs.get(a.u(0) as usize).ok_or(INVALID_VALUE)?;
-                return match a.u(1) {
-                    VERTEX_ATTRIB_ARRAY_BUFFER_BINDING => number(attrib.buffer),
-                    VERTEX_ATTRIB_ARRAY_ENABLED => Ok(Answer::Bool(attrib.enabled)),
-                    VERTEX_ATTRIB_ARRAY_SIZE => number(attrib.size),
-                    VERTEX_ATTRIB_ARRAY_STRIDE => number(attrib.stride),
-                    VERTEX_ATTRIB_ARRAY_TYPE => number(attrib.kind),
-                    VERTEX_ATTRIB_ARRAY_NORMALIZED => Ok(Answer::Bool(attrib.normalized)),
-                    CURRENT_VERTEX_ATTRIB => Ok(Answer::Numbers(attrib.value.map(f64::from).to_vec())),
-                    _ => Err(INVALID_ENUM),
-                };
-            }
+            Call::vertexAttribPointer => self.attribute(a)?,
+            Call::getVertexAttrib => return self.attribute_value(a.u(0) as usize, a.u(1)),
             Call::getVertexAttribOffset => return number(s.attribs.get(a.u(0) as usize).ok_or(INVALID_VALUE)?.offset as f64),
 
             // ----- shaders and programs -----
@@ -575,15 +583,24 @@ impl Context {
                 check(shader.shares[0].is_some(), OUT_OF_MEMORY)?;
             }
             Call::compileShader => {
-                let derivatives = a.b(1);
+                let newest = if rights.is_two { 300 } else { 100 };
+                let known: Vec<&str> = [
+                    (Extension::OES_standard_derivatives, "GL_OES_standard_derivatives"),
+                    (Extension::EXT_shader_texture_lod, "GL_EXT_shader_texture_lod"),
+                    (Extension::WEBGL_draw_buffers, "GL_EXT_draw_buffers"),
+                    (Extension::EXT_frag_depth, "GL_EXT_frag_depth"),
+                ]
+                .iter()
+                .filter(|e| rights.has(e.0))
+                .map(|e| e.1)
+                .collect();
                 let texts = self.texts.clone();
                 let shader = self.shader(a.u(0))?;
                 // What it was before may still be a part of a program, so that has a share of its own.
                 (shader.done, shader.shares[1]) = (None, None);
                 let stage = if shader.kind == VERTEX_SHADER { Stage::Vertex } else { Stage::Fragment };
-                let known: &[&str] = if derivatives { &["GL_OES_standard_derivatives"] } else { &[] };
                 // A page's thread may not have the stack for what is within each other in a shader.
-                let done = stacker::maybe_grow(STACK, STACK + (1 << 20), || translate(stage, &shader.source, known));
+                let done = stacker::maybe_grow(STACK, STACK + (1 << 20), || translate(stage, &shader.source, &known, newest));
                 (shader.done, shader.log) = match done {
                     Ok(done) => (Some(Rc::new(done)), String::new()),
                     Err(log) => (None, log),
@@ -638,6 +655,8 @@ impl Context {
             }
             Call::useProgram => {
                 let id = a.u(0);
+                let state = &self.s.feedback_state;
+                check(state.active.is_none() || state.paused, INVALID_OPERATION)?;
                 if id != 0 {
                     check(self.program(id)?.linked, INVALID_OPERATION)?;
                 }
@@ -646,14 +665,18 @@ impl Context {
             }
             Call::getProgramParameter => {
                 let program = self.program(a.u(0))?;
-                let linked = program.ready.as_ref().map(|r| &r.linked);
+                let ready = program.ready.as_ref();
+                let linked = ready.map(|r| &r.linked);
                 return match a.u(1) {
                     DELETE_STATUS => Ok(Answer::Bool(program.deleted)),
                     LINK_STATUS => Ok(Answer::Bool(program.linked)),
                     VALIDATE_STATUS => Ok(Answer::Bool(program.valid)),
                     ATTACHED_SHADERS => number(program.shaders.len() as f64),
                     ACTIVE_ATTRIBUTES => number(linked.map_or(0, |l| l.attributes.len()) as f64),
-                    ACTIVE_UNIFORMS => number(linked.map_or(0, |l| l.uniforms.len()) as f64),
+                    ACTIVE_UNIFORMS => number(ready.map_or(0, |r| r.actives.len()) as f64),
+                    ACTIVE_UNIFORM_BLOCKS if rights.is_two => number(linked.map_or(0, |l| l.groups().len()) as f64),
+                    TRANSFORM_FEEDBACK_VARYINGS if rights.is_two => number(linked.map_or(0, |l| l.captures().len()) as f64),
+                    TRANSFORM_FEEDBACK_BUFFER_MODE if rights.is_two => number(if program.writes.1 { SEPARATE_ATTRIBS } else { INTERLEAVED_ATTRIBS }),
                     _ => Err(INVALID_ENUM),
                 };
             }
@@ -664,16 +687,19 @@ impl Context {
                 return Ok(Answer::Info(input.name.to_string(), 1, type_name(input.ty)));
             }
             Call::getActiveUniform => {
-                let uniform = self.program(a.u(0))?.ready.as_ref().and_then(|r| r.linked.uniforms.get(a.u(1) as usize));
+                let uniform = self.program(a.u(0))?.ready.as_ref().and_then(|r| r.actives.get(a.u(1) as usize));
                 let uniform = uniform.ok_or(INVALID_VALUE)?;
-                let end = if uniform.ty.array > 0 { "[0]" } else { "" };
-                return Ok(Answer::Info(format!("{}{end}", uniform.name), uniform.ty.array.max(1), type_name(uniform.ty)));
+                return Ok(Answer::Info(uniform.name.clone(), uniform.size, uniform.kind));
             }
             Call::getAttribLocation => {
                 let Data::Text(name) = data else { return Err(INVALID_VALUE) };
                 let ready = self.ready(a.u(0))?;
                 let input = ready.linked.attributes.iter().find(|i| *i.name == *name);
                 return number(input.map_or(-1, |i| i.location as i32));
+            }
+            Call::getFragDataLocation => {
+                let Data::Text(name) = data else { return Err(INVALID_VALUE) };
+                return number(self.ready(a.u(0))?.outputs.iter().find(|o| *o.0 == *name).map_or(-1, |o| o.1 as i32));
             }
             Call::getUniformLocation => {
                 let Data::Text(name) = data else { return Err(INVALID_VALUE) };
@@ -690,74 +716,33 @@ impl Context {
 
             // ----- textures -----
             Call::bindTexture => {
-                let place = texture_target(a.u(0))?;
+                let form = self.texture_form(a.u(0))?;
                 let id = a.u(1);
                 if id != 0 {
                     let texture = self.objects.textures.get_mut(&id).ok_or(INVALID_OPERATION)?;
-                    check(texture.cube.is_none_or(|c| c == (place == 1)), INVALID_OPERATION)?;
-                    texture.cube = Some(place == 1);
+                    check(texture.form.is_none_or(|f| f == form), INVALID_OPERATION)?;
+                    if texture.form.is_none() {
+                        texture.form = Some(form);
+                    }
                 }
-                s.units[s.unit][place] = id;
+                self.s.units[self.s.unit][super::textures::place_of(form)] = id;
             }
-            Call::texParameter => {
-                let (name, value) = (a.u(1), a.u(2));
-                let texture = self.texture(texture_target(a.u(0))?)?;
-                let wraps = matches!(value, REPEAT | CLAMP_TO_EDGE | MIRRORED_REPEAT);
-                match name {
-                    TEXTURE_MIN_FILTER if matches!(value, NEAREST | LINEAR | NEAREST_MIPMAP_NEAREST..=LINEAR_MIPMAP_LINEAR) => texture.min = value,
-                    TEXTURE_MAG_FILTER if matches!(value, NEAREST | LINEAR) => texture.mag = value,
-                    TEXTURE_WRAP_S if wraps => texture.wrap[0] = value,
-                    TEXTURE_WRAP_T if wraps => texture.wrap[1] = value,
-                    _ => return Err(INVALID_ENUM),
-                }
-            }
-            Call::getTexParameter => {
-                let texture = self.texture(texture_target(a.u(0))?)?;
-                return number(match a.u(1) {
-                    TEXTURE_MIN_FILTER => texture.min,
-                    TEXTURE_MAG_FILTER => texture.mag,
-                    TEXTURE_WRAP_S => texture.wrap[0],
-                    TEXTURE_WRAP_T => texture.wrap[1],
-                    _ => return Err(INVALID_ENUM),
-                });
-            }
-            Call::texImage2D => self.tex_image(a, data)?,
-            Call::texSubImage2D => self.tex_sub_image(a, data)?,
-            Call::copyTexImage2D => {
-                let (target, level, format) = (a.u(0), a.i(1), a.u(2));
-                let (w, h) = image_size(target, level, a.i(5), a.i(6))?;
-                check(a.i(7) == 0, INVALID_VALUE)?;
-                let pixels = self.copied(format, [a.i(3), a.i(4)], w, h)?;
-                self.put_image(target, level as u32, Image { size: (w, h), format, place: self.memory(pixels)? })?;
-            }
-            Call::copyTexSubImage2D => {
-                let (target, level) = (a.u(0), a.i(1));
-                let (face, w, h, format) = self.sub_area(target, level, a.i(2), a.i(3), a.i(6), a.i(7))?;
-                let pixels = self.copied(format, [a.i(4), a.i(5)], w, h)?;
-                self.patch(target, face, level as u32, [a.i(2) as u32, a.i(3) as u32, w, h], &pixels)?;
-            }
-            Call::generateMipmap => {
-                let place = texture_target(a.u(0))?;
-                let id = s.units[s.unit][place];
-                let texture = self.objects.textures.get_mut(&id).ok_or(INVALID_OPERATION)?;
-                let base = texture.image(0, 0).ok_or(INVALID_OPERATION)?;
-                let (size, format) = (base.size, base.format);
-                check(size.0.is_power_of_two() && size.1.is_power_of_two(), INVALID_OPERATION)?;
-                let same = |f| texture.image(f, 0).is_some_and(|i| i.size == size && i.format == format);
-                check(place == 0 || (size.0 == size.1 && (0..6).all(same)), INVALID_OPERATION)?;
-                texture.shrink(&mut self.gpu).map_err(refused)?;
-            }
+            Call::getTexParameter => return self.texture_value(a.u(0), a.u(1)),
+            Call::texParameter
+            | Call::texImage2D
+            | Call::texImage3D
+            | Call::texSubImage2D
+            | Call::texSubImage3D
+            | Call::texStorage
+            | Call::compressedTexImage
+            | Call::compressedTexSubImage
+            | Call::copyTexImage2D
+            | Call::copyTexSubImage2D
+            | Call::copyTexSubImage3D
+            | Call::generateMipmap => self.run_texture(call, a, data)?,
 
             // ----- framebuffers -----
-            Call::bindFramebuffer => {
-                check(a.u(0) == FRAMEBUFFER, INVALID_ENUM)?;
-                let id = a.u(1);
-                check(id == 0 || self.objects.frames.contains_key(&id), INVALID_OPERATION)?;
-                s.frame = id;
-                if let Some(frame) = self.objects.frames.get_mut(&id) {
-                    frame.bound = true;
-                }
-            }
+            Call::bindFramebuffer => self.bind_frame(a.u(0), a.u(1))?,
             Call::bindRenderbuffer => {
                 check(a.u(0) == RENDERBUFFER, INVALID_ENUM)?;
                 let id = a.u(1);
@@ -767,95 +752,26 @@ impl Context {
                     render.bound = true;
                 }
             }
-            Call::renderbufferStorage => {
-                check(a.u(0) == RENDERBUFFER, INVALID_ENUM)?;
-                let (format, w, h) = (a.u(1), a.i(2), a.i(3));
-                let is_color = matches!(format, RGBA4 | RGB5_A1 | RGB565);
-                check(is_color || matches!(format, DEPTH_COMPONENT16 | STENCIL_INDEX8 | DEPTH_STENCIL), INVALID_ENUM)?;
-                let most = MAX_SIDE as i32;
-                check((0..=most).contains(&w) && (0..=most).contains(&h), INVALID_VALUE)?;
-                let size = (w as u32, h as u32);
-                let gpu = &mut self.gpu;
-                let render = self.objects.renders.get_mut(&s.render).ok_or(INVALID_OPERATION)?;
-                (render.format, render.size, render.store) = (format, size, None);
-                if w > 0 && h > 0 {
-                    let kind = if is_color { Kind::Flat } else { Kind::Depth };
-                    let store = gpu.texture(kind, size.0, size.1, 1).map_err(refused)?;
-                    if format == RGB565 {
-                        gpu.clear(&Target { color: Some((&store, Default::default())), depth: None }, Some(blank(format)), None, None).map_err(refused)?;
-                    }
-                    render.store = Some(store);
-                }
-            }
-            Call::getRenderbufferParameter => {
-                check(a.u(0) == RENDERBUFFER, INVALID_ENUM)?;
-                let render = self.objects.renders.get(&s.render).ok_or(INVALID_OPERATION)?;
-                let (color, alpha) = (matches!(render.format, RGBA4 | RGB5_A1 | RGB565), matches!(render.format, RGBA4 | RGB5_A1));
-                let bits = |on: bool, n: u32| if on { n } else { 0 };
-                return number(match a.u(1) {
-                    RENDERBUFFER_WIDTH => render.size.0,
-                    RENDERBUFFER_HEIGHT => render.size.1,
-                    RENDERBUFFER_INTERNAL_FORMAT => render.format,
-                    RENDERBUFFER_RED_SIZE | RENDERBUFFER_GREEN_SIZE | RENDERBUFFER_BLUE_SIZE => bits(color, 8),
-                    RENDERBUFFER_ALPHA_SIZE => bits(alpha, 8),
-                    RENDERBUFFER_DEPTH_SIZE => bits(matches!(render.format, DEPTH_COMPONENT16 | DEPTH_STENCIL), 24),
-                    RENDERBUFFER_STENCIL_SIZE => bits(matches!(render.format, STENCIL_INDEX8 | DEPTH_STENCIL), 8),
-                    _ => return Err(INVALID_ENUM),
-                });
-            }
-            Call::framebufferRenderbuffer => {
-                check(a.u(0) == FRAMEBUFFER && a.u(2) == RENDERBUFFER, INVALID_ENUM)?;
-                let (place, id) = (attachment(a.u(1))?, a.u(3));
-                check(id == 0 || self.objects.renders.contains_key(&id), INVALID_OPERATION)?;
-                let frame = self.objects.frames.get_mut(&s.frame).ok_or(INVALID_OPERATION)?;
-                frame.parts[place] = if id == 0 { Attached::None } else { Attached::Render(id) };
-            }
-            Call::framebufferTexture2D => {
-                check(a.u(0) == FRAMEBUFFER, INVALID_ENUM)?;
-                let (place, id) = (attachment(a.u(1))?, a.u(3));
-                let (cube, face) = image_target(a.u(2))?;
-                check(a.i(4) == 0, INVALID_VALUE)?;
-                if id != 0 {
-                    let texture = self.objects.textures.get(&id).ok_or(INVALID_OPERATION)?;
-                    check(texture.cube == Some(cube), INVALID_OPERATION)?;
-                }
-                let frame = self.objects.frames.get_mut(&s.frame).ok_or(INVALID_OPERATION)?;
-                frame.parts[place] = if id == 0 { Attached::None } else { Attached::Texture(id, face as u32) };
-            }
-            Call::checkFramebufferStatus => {
-                check(a.u(0) == FRAMEBUFFER, INVALID_ENUM)?;
-                let id = s.frame;
-                if id == 0 {
-                    return number(FRAMEBUFFER_COMPLETE);
-                }
-                self.objects.settle_frame(id, &mut self.gpu).map_err(refused)?;
-                return number(self.objects.surface(id).err().unwrap_or(FRAMEBUFFER_COMPLETE));
-            }
-            Call::getFramebufferAttachmentParameter => {
-                check(a.u(0) == FRAMEBUFFER, INVALID_ENUM)?;
-                let place = attachment(a.u(1))?;
-                let frame = self.objects.frames.get(&s.frame).ok_or(INVALID_OPERATION)?;
-                return number(match (a.u(2), frame.parts[place]) {
-                    (ATTACHMENT_OBJECT_TYPE, Attached::None) => 0,
-                    (ATTACHMENT_OBJECT_TYPE, Attached::Texture(..)) => TEXTURE,
-                    (ATTACHMENT_OBJECT_TYPE, Attached::Render(_)) => RENDERBUFFER,
-                    (ATTACHMENT_OBJECT_NAME, Attached::Texture(id, _) | Attached::Render(id)) => id,
-                    (ATTACHMENT_TEXTURE_LEVEL, Attached::Texture(..)) => 0,
-                    (ATTACHMENT_TEXTURE_CUBE_MAP_FACE, Attached::Texture(id, face)) => {
-                        let cube = self.objects.textures.get(&id).is_some_and(|t| t.cube == Some(true));
-                        if cube { TEXTURE_CUBE_MAP_POSITIVE_X + face } else { 0 }
-                    }
-                    _ => return Err(INVALID_ENUM),
-                });
-            }
+            Call::renderbufferStorage => self.storage(a)?,
+            Call::getRenderbufferParameter => return self.render_value(a.u(0), a.u(1)),
+            Call::framebufferRenderbuffer => self.attach_render(a)?,
+            Call::framebufferTexture2D => self.attach_texture(a)?,
+            Call::checkFramebufferStatus => return self.frame_status(a.u(0)).and_then(number),
+            Call::getFramebufferAttachmentParameter => return self.frame_value(a),
 
             Call::clear => self.clear(a.u(0))?,
-            Call::drawArrays => self.draw_arrays(a.u(0), a.i(1), a.i(2))?,
-            Call::drawElements => self.draw_elements(a.u(0), a.i(1), a.u(2), a.f(3))?,
+            // The number of instances comes last, or there is one.
+            Call::drawArrays => self.draw_arrays(a.u(0), a.i(1), a.i(2), if a.0.len() > 3 { a.i(3) } else { 1 })?,
+            Call::drawElements => self.draw_elements(a.u(0), a.i(1), a.u(2), a.f(3), if a.0.len() > 4 { a.i(4) } else { 1 })?,
             Call::readPixels => {
-                let Data::Bytes(into) = data else { return Err(INVALID_VALUE) };
-                return self.read_pixels([a.i(0), a.i(1), a.i(2), a.i(3)], a.u(4), a.u(5), into).map(Answer::Bytes);
+                let into = match data {
+                    Data::Bytes(into) => Some(into),
+                    _ if a.u(6) == 2 => None,
+                    _ => return Err(INVALID_VALUE),
+                };
+                return Ok(self.read_pixels(a, into)?.map_or(Answer::None, Answer::Bytes));
             }
+            _ => return self.run_more(call, a, data),
         }
         DONE
     }
@@ -872,29 +788,55 @@ impl Context {
             kind::FRAME => (o.frames.len(), MOST_OBJECTS),
             kind::SHADER => (o.shaders.len(), MOST_SHADERS),
             kind::PROGRAM => (o.programs.len(), MOST_SHADERS),
+            kind::ARRAY => (o.arrays.len(), MOST_OBJECTS),
+            kind::SAMPLER => (o.samplers.len(), MOST_OBJECTS),
+            kind::QUERY => (o.queries.len(), MOST_OBJECTS),
+            kind::SYNC => (o.syncs.len(), MOST_OBJECTS),
+            kind::FEEDBACK => (o.feedbacks.len(), MOST_OBJECTS),
             _ => return Err(INVALID_ENUM),
         };
         check(count < most && o.bytes() < MOST_OBJECT_BYTES, OUT_OF_MEMORY)?;
         match kind {
-            kind::BUFFER => drop(o.buffers.insert(id, BufferObject { target: 0, usage: STATIC_DRAW, data: None })),
+            kind::BUFFER => drop(o.buffers.insert(id, BufferObject { target: 0, usage: STATIC_DRAW, data: None, rewritten: Vec::new() })),
             kind::TEXTURE => drop(o.textures.insert(id, Tex::new())),
-            kind::RENDER => drop(o.renders.insert(id, Render { format: RGBA4, size: (0, 0), store: None, bound: false })),
-            kind::FRAME => drop(o.frames.insert(id, Frame { parts: [Attached::None; 4], bound: false })),
+            kind::RENDER => drop(o.renders.insert(id, Render { format: formats::first(), size: (0, 0), samples: 1, store: None, bound: false })),
+            kind::FRAME => drop(o.frames.insert(id, Frame::new())),
             kind::SHADER => {
                 check(matches!(what, VERTEX_SHADER | FRAGMENT_SHADER), INVALID_ENUM)?;
                 o.shaders.insert(id, ShaderObject { kind: what, source: String::new(), done: None, shares: [None, None], log: String::new(), deleted: false });
             }
             kind::PROGRAM => drop(o.programs.insert(id, ProgramObject::default())),
+            kind::ARRAY => {
+                let empty = Array { attribs: [Attrib::NEW; LIMITS.attributes as usize], elements: 0, bound: false };
+                o.arrays.insert(id, Box::new(empty));
+            }
+            kind::SAMPLER => drop(o.samplers.insert(id, Look::NEW)),
+            kind::QUERY => drop(o.queries.insert(id, QueryObject::default())),
+            kind::SYNC => drop(o.syncs.insert(id, self.gpu.mark())),
+            kind::FEEDBACK => drop(o.feedbacks.insert(id, Feedback::default())),
             _ => return Err(INVALID_ENUM),
         }
         Ok(())
     }
 
-    fn remove(&mut self, kind: u32, id: u32) {
-        let (o, s) = (&mut self.objects, &mut self.s);
+    fn remove(&mut self, kind: u32, id: u32) -> Outcome<()> {
         if id == 0 {
-            return;
+            return Ok(());
         }
+        match kind {
+            // What is in use by itself first gives way.
+            kind::ARRAY if self.s.array == id => drop(self.run_more(Call::bindVertexArray, &Args(&[]), Data::None)?),
+            kind::FEEDBACK if self.s.feedback == id => {
+                check(self.s.feedback_state.active.is_none(), INVALID_OPERATION)?;
+                self.run_more(Call::bindTransformFeedback, &Args(&[TRANSFORM_FEEDBACK.into(), 0.0]), Data::None)?;
+            }
+            kind::QUERY if self.s.queries.contains(&id) => {
+                let target = self.objects.queries.get(&id).map_or(0, |q| q.target);
+                self.run_more(Call::endQuery, &Args(&[target.into()]), Data::None)?;
+            }
+            _ => {}
+        }
+        let (o, s) = (&mut self.objects, &mut self.s);
         let mut detach = |what: &dyn Fn(Attached) -> bool| {
             for frame in o.frames.values_mut() {
                 for part in frame.parts.iter_mut().filter(|p| what(**p)) {
@@ -905,12 +847,12 @@ impl Context {
         match kind {
             kind::BUFFER => {
                 o.buffers.remove(&id);
-                for bound in s.buffers.iter_mut().chain(s.attribs.iter_mut().map(|a| &mut a.buffer)).filter(|b| **b == id) {
+                for bound in s.buffers.iter_mut().chain(s.attribs.iter_mut().map(|a| &mut a.buffer)).chain(s.blocks.iter_mut().chain(&mut s.feedback_state.buffers).map(|b| &mut b.buffer)).filter(|b| **b == id) {
                     *bound = 0;
                 }
             }
             kind::TEXTURE => {
-                detach(&|p| matches!(p, Attached::Texture(t, _) if t == id));
+                detach(&|p| matches!(p, Attached::Texture(t, ..) if t == id));
                 o.textures.remove(&id);
                 for bound in s.units.iter_mut().flatten().filter(|t| **t == id) {
                     *bound = 0;
@@ -925,8 +867,8 @@ impl Context {
             }
             kind::FRAME => {
                 o.frames.remove(&id);
-                if s.frame == id {
-                    s.frame = 0;
+                for bound in [&mut s.frame, &mut s.read_frame].into_iter().filter(|b| **b == id) {
+                    *bound = 0;
                 }
             }
             kind::SHADER => {
@@ -941,8 +883,19 @@ impl Context {
                 }
                 self.sweep();
             }
+            kind::ARRAY => drop(o.arrays.remove(&id)),
+            kind::SAMPLER => {
+                o.samplers.remove(&id);
+                for bound in s.samplers.iter_mut().filter(|b| **b == id) {
+                    *bound = 0;
+                }
+            }
+            kind::QUERY => drop(o.queries.remove(&id)),
+            kind::SYNC => drop(o.syncs.remove(&id)),
+            kind::FEEDBACK => drop(o.feedbacks.remove(&id)),
             _ => {}
         }
+        Ok(())
     }
 
     /// Drops the programs and shaders that were deleted and are not in use any more.
@@ -961,11 +914,16 @@ impl Context {
         let o = &self.objects;
         match kind {
             kind::BUFFER => o.buffers.get(&id).is_some_and(|b| b.target != 0),
-            kind::TEXTURE => o.textures.get(&id).is_some_and(|t| t.cube.is_some()),
+            kind::TEXTURE => o.textures.get(&id).is_some_and(|t| t.form.is_some()),
             kind::RENDER => o.renders.get(&id).is_some_and(|r| r.bound),
             kind::FRAME => o.frames.get(&id).is_some_and(|f| f.bound),
             kind::SHADER => o.shaders.get(&id).is_some_and(|s| !s.deleted),
             kind::PROGRAM => o.programs.get(&id).is_some_and(|p| !p.deleted),
+            kind::ARRAY => id != 0 && (id == self.s.array || o.arrays.get(&id).is_some_and(|a| a.bound)),
+            kind::SAMPLER => o.samplers.contains_key(&id),
+            kind::QUERY => o.queries.get(&id).is_some_and(|q| q.target != 0),
+            kind::SYNC => o.syncs.contains_key(&id),
+            kind::FEEDBACK => id != 0 && (id == self.s.feedback || o.feedbacks.get(&id).is_some_and(|f| f.bound)),
             _ => false,
         }
     }
@@ -974,12 +932,12 @@ impl Context {
         self.objects.shaders.get_mut(&id).ok_or(INVALID_VALUE)
     }
 
-    fn program(&mut self, id: u32) -> Outcome<&mut ProgramObject> {
+    pub(super) fn program(&mut self, id: u32) -> Outcome<&mut ProgramObject> {
         self.objects.programs.get_mut(&id).ok_or(INVALID_VALUE)
     }
 
     /// A program that was linked.
-    fn ready(&mut self, id: u32) -> Outcome<&mut Ready> {
+    pub(super) fn ready(&mut self, id: u32) -> Outcome<&mut Ready> {
         let program = self.program(id)?;
         check(program.linked, INVALID_OPERATION)?;
         program.ready.as_mut().ok_or(INVALID_OPERATION)
@@ -987,19 +945,25 @@ impl Context {
 
     fn link_program(&mut self, id: u32) -> Outcome<()> {
         let program = self.objects.programs.get(&id).ok_or(INVALID_VALUE)?;
+        let state = &self.s.feedback_state;
+        check(state.active.is_none_or(|a| a.1 != id), INVALID_OPERATION)?;
+        let wanted = Wanted { names: &program.writes.0, apart: program.writes.1 };
         let of = |kind| {
             let mut own = program.shaders.iter().filter_map(|s| self.objects.shaders.get(s));
             own.find(|s| s.kind == kind).and_then(|s| s.done.clone())
         };
-        let linked = match (of(VERTEX_SHADER), of(FRAGMENT_SHADER)) {
-            (Some(v), Some(f)) => link(&v, &f, &|name| program.wanted.get(name).map(|w| w.0)),
+        let (vertex, fragment) = (of(VERTEX_SHADER), of(FRAGMENT_SHADER));
+        let outputs = fragment.as_ref().map(|f| f.colors()).unwrap_or_default();
+        let linked = match (vertex, fragment) {
+            (Some(v), Some(f)) => link(&v, &f, &|name| program.wanted.get(name).map(|w| w.0), wanted),
             _ => Err("a vertex shader and a fragment shader have to be attached and compiled".into()),
         };
         let serial = self.links.wrapping_add(1);
         self.links = serial;
         let made = linked.and_then(|linked| {
             // The text, what the compiler makes of it, the names and the values.
-            let names: usize = linked.uniforms.iter().map(|u| u.name.len() + 64).sum();
+            let actives = actives(&linked);
+            let names: usize = actives.iter().map(|u| u.name.len() * 2 + 128).sum();
             let values: usize = linked.registers().iter().map(|r| *r as usize * 16).sum();
             let share = self.texts.count(linked.source().len() * 2 + PROGRAM + names + values).ok_or("there is no memory for more programs")?;
             let own = self.gpu.program(&linked)?;
@@ -1014,6 +978,9 @@ impl Context {
                 values: linked.registers().map(|r| vec![0.0; r as usize * 4]),
                 units: [vec![0; linked.samplers()[0].len()], vec![0; linked.samplers()[1].len()]],
                 locations,
+                actives,
+                outputs,
+                bindings: vec![0; linked.groups().len()],
                 linked,
                 share,
                 pipeline_shares: Vec::new(),
@@ -1029,12 +996,13 @@ impl Context {
         Ok(())
     }
 
-    /// `uniform`: serial, location, whether they are integers, columns, rows, and the numbers if there is no data.
+    /// `uniform`: serial, location, the kind (0 for floats, 1 and 2 for whole numbers), columns, rows, and the numbers if there is no data.
     fn uniform(&mut self, a: &Args, data: Data) -> Outcome<()> {
         let (integers, cols, rows) = (a.b(2), a.u(3), a.u(4));
         // The bits of integers or floats, as no float has room for all integers.
         let values: Vec<u32> = match &data {
             Data::Bytes(b) => b.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect(),
+            _ if a.u(2) == 2 => a.0.iter().skip(5).map(|v| *v as u32).collect(),
             _ if integers => a.0.iter().skip(5).map(|v| (*v as i32) as u32).collect(),
             _ => a.0.iter().skip(5).map(|v| (*v as f32).to_bits()).collect(),
         };
@@ -1050,7 +1018,8 @@ impl Context {
         let fits = match ty.base {
             Base::Bool => true,
             Base::Float => !integers,
-            _ => integers,
+            Base::Uint => a.u(2) == 2,
+            _ => a.u(2) == 1,
         };
         check(fits, INVALID_OPERATION)?;
         if ty.is_sampler() {
@@ -1079,124 +1048,12 @@ impl Context {
         Ok(())
     }
 
-    // ----- textures -----
-
-    /// The texture that is bound to the active unit.
-    fn texture(&mut self, place: usize) -> Outcome<&mut Tex> {
-        let id = self.s.units[self.s.unit][place];
-        self.objects.textures.get_mut(&id).ok_or(INVALID_OPERATION)
-    }
-
-    fn memory(&self, pixels: Vec<u8>) -> Outcome<Place> {
-        Waiting::new(pixels, &self.waiting).map(Place::Memory).ok_or(OUT_OF_MEMORY)
-    }
-
-    fn put_image(&mut self, target: u32, level: u32, image: Image) -> Outcome<()> {
-        let (cube, face) = image_target(target)?;
-        let many = self.waiting.get() > MANY_WAITING;
-        let id = self.s.units[self.s.unit][usize::from(cube)];
-        let texture = self.objects.textures.get_mut(&id).ok_or(INVALID_OPERATION)?;
-        texture.set_image(face, level, image);
-        if many {
-            texture.settle(&mut self.gpu).map_err(refused)?;
-        }
-        Ok(())
-    }
-
-    /// target, level, internal format, width, height, border, format, type, whether the data is a whole picture
-    fn tex_image(&mut self, a: &Args, data: Data) -> Outcome<()> {
-        let (target, level, format, kind) = (a.u(0), a.i(1), a.u(6), a.u(7));
-        let (w, h) = image_size(target, level, a.i(3), a.i(4))?;
-        check(a.i(5) == 0, INVALID_VALUE)?;
-        check_format(format, kind)?;
-        check(a.u(2) == format, INVALID_OPERATION)?;
-        let (cube, _) = image_target(target)?;
-        self.texture(usize::from(cube))?;
-        let place = match &data {
-            Data::Bytes(bytes) => {
-                let pixels = pixels::unpack(format, kind, w, h, bytes, self.s.unpack, a.b(8)).ok_or(INVALID_OPERATION)?;
-                self.memory(pixels)?
-            }
-            _ => Place::Zero,
-        };
-        self.put_image(target, level as u32, Image { size: (w, h), format, place })
-    }
-
-    /// The face, size and format that a part of an image has.
-    fn sub_area(&mut self, target: u32, level: i32, x: i32, y: i32, w: i32, h: i32) -> Outcome<(usize, u32, u32, u32)> {
-        let (cube, face) = image_target(target)?;
-        check(x >= 0 && y >= 0, INVALID_VALUE)?;
-        check((0..=MAX_SIDE.ilog2() as i32).contains(&level) && w >= 0 && h >= 0, INVALID_VALUE)?;
-        let image = self.texture(usize::from(cube))?.image(face, level as u32).ok_or(INVALID_OPERATION)?;
-        let fits = |at: i32, len: i32, side: u32| i64::from(at) + i64::from(len) <= i64::from(side);
-        check(fits(x, w, image.size.0) && fits(y, h, image.size.1), INVALID_VALUE)?;
-        Ok((face, w as u32, h as u32, image.format))
-    }
-
-    /// target, level, x, y, width, height, format, type, whether the data is a whole picture
-    fn tex_sub_image(&mut self, a: &Args, data: Data) -> Outcome<()> {
-        let (target, level, format, kind) = (a.u(0), a.i(1), a.u(6), a.u(7));
-        check_format(format, kind)?;
-        let (face, w, h, own) = self.sub_area(target, level, a.i(2), a.i(3), a.i(4), a.i(5))?;
-        check(own == format, INVALID_OPERATION)?;
-        let Data::Bytes(bytes) = &data else { return Err(INVALID_VALUE) };
-        let pixels = pixels::unpack(format, kind, w, h, bytes, self.s.unpack, a.b(8)).ok_or(INVALID_OPERATION)?;
-        self.patch(target, face, level as u32, [a.i(2) as u32, a.i(3) as u32, w, h], &pixels)
-    }
-
-    /// Replaces a part of an image that is known to have it.
-    fn patch(&mut self, target: u32, face: usize, level: u32, area: [u32; 4], pixels: &[u8]) -> Outcome<()> {
-        let [x, y, w, h] = area;
-        if w == 0 || h == 0 {
-            return Ok(());
-        }
-        let (cube, _) = image_target(target)?;
-        let id = self.s.units[self.s.unit][usize::from(cube)];
-        let waiting = self.waiting.clone();
-        let texture = self.objects.textures.get_mut(&id).ok_or(INVALID_OPERATION)?;
-        texture.settle(&mut self.gpu).map_err(refused)?;
-        let image = texture.image(face, level).ok_or(INVALID_OPERATION)?;
-        if matches!(image.place, Place::Store) {
-            let store = texture.store().ok_or(INVALID_OPERATION)?;
-            let at = lean_sys::metal::Spot { level, face: face as u32 };
-            return self.gpu.upload(store, at, area, pixels).map_err(refused);
-        }
-        // It does not fit the others yet.
-        let image = texture.image_mut(face, level).ok_or(INVALID_OPERATION)?;
-        let (width, height) = (image.size.0 as usize, image.size.1 as usize);
-        if matches!(image.place, Place::Zero) {
-            let one = blank(image.format).map(|v| (v * 255.0) as u8);
-            image.place = Place::Memory(Waiting::new(one.repeat(width * height), &waiting).ok_or(OUT_OF_MEMORY)?);
-        }
-        if let Place::Memory(memory) = &mut image.place {
-            let rows = memory.bytes.chunks_exact_mut(width * 4).skip(y as usize);
-            for (to, from) in rows.zip(pixels.chunks_exact(w as usize * 4)) {
-                if let Some(to) = to.get_mut(x as usize * 4..(x + w) as usize * 4) {
-                    to.copy_from_slice(from);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Pixels of the framebuffer for a texture. Those outside of it are zero.
-    fn copied(&mut self, format: u32, at: [i32; 2], w: u32, h: u32) -> Outcome<Vec<u8>> {
-        check(matches!(format, ALPHA | RGB | RGBA | LUMINANCE | LUMINANCE_ALPHA), INVALID_ENUM)?;
-        let mut pixels = vec![0; w as usize * h as usize * 4];
-        let from = self.read_area([at[0], at[1], w as i32, h as i32], &mut pixels, w as usize * 4)?;
-        check(pixels::has_alpha(from) || !pixels::has_alpha(format), INVALID_OPERATION)?;
-        for p in pixels.chunks_exact_mut(4) {
-            let c = pixels::reduce(format, [p[0], p[1], p[2], p[3]]);
-            p.copy_from_slice(&c);
-        }
-        Ok(pixels)
-    }
-
     // ----- getParameter -----
 
     fn parameter(&mut self, name: u32) -> Outcome {
+        let rights = self.rights();
         let s = &mut self.s;
-        if let Some(on) = s.capability(name) {
+        if let Some(on) = s.capability(name, rights.is_two) {
             return Ok(Answer::Bool(*on));
         }
         let list = |v: &[f64]| Ok(Answer::Numbers(v.to_vec()));
@@ -1248,8 +1105,11 @@ impl Context {
             FRONT_FACE => return number(s.front_face),
             GENERATE_MIPMAP_HINT => return number(s.hints[0]),
             FRAGMENT_SHADER_DERIVATIVE_HINT => return number(s.hints[1]),
-            IMPLEMENTATION_COLOR_READ_FORMAT => return number(RGBA),
-            IMPLEMENTATION_COLOR_READ_TYPE => return number(UNSIGNED_BYTE),
+            IMPLEMENTATION_COLOR_READ_FORMAT | IMPLEMENTATION_COLOR_READ_TYPE => {
+                self.settle_read()?;
+                let near = pixels::reads(self.read_surface()?.read.ok_or(INVALID_OPERATION)?.2)[1];
+                return number(if name == IMPLEMENTATION_COLOR_READ_FORMAT { near.0 } else { near.1 });
+            }
             LINE_WIDTH => return number(s.line_width),
             MAX_COMBINED_TEXTURE_IMAGE_UNITS => return number(UNITS as u32),
             MAX_TEXTURE_IMAGE_UNITS | MAX_VERTEX_TEXTURE_IMAGE_UNITS => return number(LIMITS.textures),
@@ -1258,14 +1118,24 @@ impl Context {
             MAX_VARYING_VECTORS => return number(LIMITS.varyings),
             MAX_VERTEX_ATTRIBS => return number(LIMITS.attributes),
             MAX_VIEWPORT_DIMS => return ints(&[MAX_SIDE as i32; 2]),
-            PACK_ALIGNMENT => return number(s.pack),
+            PACK_ALIGNMENT => return number(s.pack.alignment),
+            VERTEX_ARRAY_BINDING => return number(s.array),
+            MAX_COLOR_ATTACHMENTS | MAX_DRAW_BUFFERS => return number(COLORS as u32),
+            MAX_TEXTURE_MAX_ANISOTROPY if rights.has(Extension::EXT_texture_filter_anisotropic) => return number(16u32),
+            COMPRESSED_TEXTURE_FORMATS => return Ok(Answer::Numbers(rights.all_packed().into_iter().map(f64::from).collect())),
+            DRAW_BUFFER0..=0x882c => {
+                let at = (name - DRAW_BUFFER0) as usize;
+                return number(match self.objects.frames.get(&s.frame) {
+                    None => if at == 0 && self.screen.draws { BACK } else { 0 },
+                    Some(f) => if f.draws[at] { COLOR_ATTACHMENT0 + at as u32 } else { 0 },
+                });
+            }
             UNPACK_ALIGNMENT => return number(s.unpack.alignment),
             UNPACK_FLIP_Y => return Ok(Answer::Bool(s.unpack.flip)),
             UNPACK_PREMULTIPLY_ALPHA => return Ok(Answer::Bool(s.unpack.premultiply)),
             UNPACK_COLORSPACE_CONVERSION => return number(s.colorspace),
             POLYGON_OFFSET_FACTOR => return number(s.offset[0]),
             POLYGON_OFFSET_UNITS => return number(s.offset[1]),
-            SAMPLE_BUFFERS | SAMPLES => return number(0u32),
             SAMPLE_COVERAGE_VALUE => return number(s.coverage_value.0),
             SAMPLE_COVERAGE_INVERT => return Ok(Answer::Bool(s.coverage_value.1)),
             SCISSOR_BOX => return ints(&s.scissor),
@@ -1274,27 +1144,52 @@ impl Context {
             SUBPIXEL_BITS => return number(8u32),
             TEXTURE_BINDING_2D => return number(s.units[s.unit][0]),
             TEXTURE_BINDING_CUBE_MAP => return number(s.units[s.unit][1]),
-            RED_BITS | GREEN_BITS | BLUE_BITS | ALPHA_BITS | DEPTH_BITS | STENCIL_BITS => {}
+            RED_BITS | GREEN_BITS | BLUE_BITS | ALPHA_BITS | DEPTH_BITS | STENCIL_BITS | SAMPLE_BUFFERS | SAMPLES => {}
+            _ if rights.is_two => return self.parameter_two(name),
             _ => return Err(INVALID_ENUM),
         }
         // Of what is drawn on now.
-        let (color, alpha, depth, stencil) = if s.frame == 0 {
-            (true, self.has.alpha, self.has.depth, self.has.stencil)
-        } else {
-            self.objects.settle_frame(s.frame, &mut self.gpu).map_err(refused)?;
-            match self.objects.surface(s.frame) {
-                Ok(f) => (f.format.is_some(), f.format.is_some_and(pixels::has_alpha), f.depth, f.stencil),
-                Err(_) => (false, false, false, false),
-            }
-        };
-        let bits = |on: bool, n: u32| number(if on { n } else { 0 });
-        match name {
-            ALPHA_BITS => bits(alpha, 8),
-            DEPTH_BITS => bits(depth, 24),
-            STENCIL_BITS => bits(stencil, 8),
-            _ => bits(color, 8),
-        }
+        self.objects.settle_frame(s.frame, &mut self.gpu).map_err(refused)?;
+        let Ok(f) = super::frames::surface(&self.objects, &self.screen, self.s.frame, rights) else { return number(0u32) };
+        let color = f.formats.iter().flatten().next().map_or([0; 6], |f| f.bits());
+        let deep = f.depth_format.map_or([0, 0, 0, 0, 24, 8], |f| f.bits());
+        number(match name {
+            SAMPLES => if f.samples > 1 { f.samples } else { 0 },
+            SAMPLE_BUFFERS => u32::from(f.samples > 1),
+            DEPTH_BITS => if f.depth { deep[4] } else { 0 },
+            STENCIL_BITS => if f.stencil { deep[5] } else { 0 },
+            RED_BITS..=ALPHA_BITS => color[(name - RED_BITS) as usize],
+            _ => 0,
+        })
     }
+}
+
+/// All uniforms as script counts them.
+fn actives(linked: &lean_sys::shader::Linked) -> Vec<Active> {
+    let name = |name: &str, array: u32| if array > 0 { format!("{name}[0]") } else { name.to_string() };
+    let free = linked.uniforms.iter().map(|u| Active {
+        name: name(&u.name, u.ty.array),
+        kind: type_name(u.ty),
+        size: u.ty.array.max(1),
+        block: -1,
+        offset: -1,
+        array: -1,
+        matrix: -1,
+        by_rows: false,
+    });
+    let in_blocks = linked.groups().iter().enumerate().flat_map(|(i, g)| {
+        g.members.iter().map(move |m| Active {
+            name: name(&m.name, m.ty.array),
+            kind: type_name(m.ty),
+            size: m.ty.array.max(1),
+            block: i as i32,
+            offset: m.offset as i32,
+            array: m.array_stride as i32,
+            matrix: m.matrix_stride as i32,
+            by_rows: m.rows,
+        })
+    });
+    free.chain(in_blocks).collect()
 }
 
 impl Ready {
@@ -1328,7 +1223,11 @@ impl Ready {
         for col in 0..u32::from(ty.cols) {
             let register = (at + element * u32::from(ty.cols) + col) as usize;
             let values = self.values[stage].get(register * 4..register * 4 + usize::from(ty.rows))?;
-            out.extend(values.iter().map(|v| if ty.base == Base::Int { f64::from(v.to_bits() as i32) } else { f64::from(*v) }));
+            out.extend(values.iter().map(|v| match ty.base {
+                Base::Int => f64::from(v.to_bits() as i32),
+                Base::Uint => f64::from(v.to_bits()),
+                _ => f64::from(*v),
+            }));
         }
         Some(out)
     }
@@ -1340,57 +1239,6 @@ fn sides(all: &mut [Side; 2], face: u32) -> Outcome<&mut [Side]> {
         FRONT => Ok(&mut all[..1]),
         BACK => Ok(&mut all[1..]),
         FRONT_AND_BACK => Ok(&mut all[..]),
-        _ => Err(INVALID_ENUM),
-    }
-}
-
-fn buffer_target(target: u32) -> Outcome<usize> {
-    match target {
-        ARRAY_BUFFER => Ok(0),
-        ELEMENT_ARRAY_BUFFER => Ok(1),
-        _ => Err(INVALID_ENUM),
-    }
-}
-
-fn texture_target(target: u32) -> Outcome<usize> {
-    match target {
-        TEXTURE_2D => Ok(0),
-        TEXTURE_CUBE_MAP => Ok(1),
-        _ => Err(INVALID_ENUM),
-    }
-}
-
-/// Whether it is a cube, and the face.
-fn image_target(target: u32) -> Outcome<(bool, usize)> {
-    match target {
-        TEXTURE_2D => Ok((false, 0)),
-        TEXTURE_CUBE_MAP_POSITIVE_X..=TEXTURE_CUBE_MAP_NEGATIVE_Z => Ok((true, (target - TEXTURE_CUBE_MAP_POSITIVE_X) as usize)),
-        _ => Err(INVALID_ENUM),
-    }
-}
-
-/// Checks a level and the size of an image in it.
-fn image_size(target: u32, level: i32, w: i32, h: i32) -> Outcome<(u32, u32)> {
-    let (cube, _) = image_target(target)?;
-    check((0..=MAX_SIDE.ilog2() as i32).contains(&level), INVALID_VALUE)?;
-    let most = (MAX_SIDE >> level) as i32;
-    check((0..=most).contains(&w) && (0..=most).contains(&h) && (!cube || w == h), INVALID_VALUE)?;
-    check(level == 0 || [w, h].iter().all(|v| *v == 0 || (*v as u32).is_power_of_two()), INVALID_VALUE)?;
-    Ok((w as u32, h as u32))
-}
-
-fn check_format(format: u32, kind: u32) -> Outcome<()> {
-    check(matches!(format, ALPHA | RGB | RGBA | LUMINANCE | LUMINANCE_ALPHA), INVALID_ENUM)?;
-    check(matches!(kind, UNSIGNED_BYTE | UNSIGNED_SHORT_4_4_4_4 | UNSIGNED_SHORT_5_5_5_1 | UNSIGNED_SHORT_5_6_5), INVALID_ENUM)?;
-    check(pixels::size_of(format, kind).is_some(), INVALID_OPERATION)
-}
-
-fn attachment(name: u32) -> Outcome<usize> {
-    match name {
-        COLOR_ATTACHMENT0 => Ok(0),
-        DEPTH_ATTACHMENT => Ok(1),
-        STENCIL_ATTACHMENT => Ok(2),
-        DEPTH_STENCIL_ATTACHMENT => Ok(3),
         _ => Err(INVALID_ENUM),
     }
 }

@@ -101,7 +101,7 @@ impl Desk {
 
     /// Returns when the context is closed or the browser is gone.
     fn run(mut self, size: [u32; 2], look: Look, trouble: &Trouble, jobs: &Receiver<Job>) -> Option<()> {
-        let has = Attributes { alpha: look.alpha, depth: look.depth, stencil: look.stencil, premultiplied: look.premultiplied, preserve: look.preserve };
+        let has = Attributes { alpha: look.alpha, depth: look.depth, stencil: look.stencil, premultiplied: look.premultiplied, preserve: look.preserve, smooth: look.smooth, is_two: look.is_two };
         let Some(mut context) = Context::new(size[0], size[1], has, std::slice::from_ref(trouble)) else { return self.say(News::Refused) };
         let (width, height) = context.size();
         self.say(News::Opened([width, height]))?;

@@ -329,6 +329,10 @@ impl JsHost for Blank {
         self.shell.as_mut()?.canvas_decode(id, file, max_pixels)
     }
 
+    fn worker_canvases(&mut self) -> Option<lean_js::WorkerCanvases> {
+        self.shell.as_mut()?.worker_canvases()
+    }
+
     fn draws_webgl(&mut self) -> bool {
         self.legacy.is_some() && lean_gpu::available()
     }

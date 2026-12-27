@@ -104,7 +104,7 @@ fn what_cannot_be_is_refused() {
     assert!(encode(1, &Order::Show, 1).is_err() && encode(1, &News::Memory(1), 0).is_err());
     // An attribute that there is none of.
     let mut open = bytes(1, &orders()[0]);
-    open[lean_ipc::frame::HEAD + 8] = 1 << 5;
+    open[lean_ipc::frame::HEAD + 8] = 1 << 7;
     assert!(one::<Order>(&open, 0).is_err());
 }
 

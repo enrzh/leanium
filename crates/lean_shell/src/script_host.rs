@@ -1666,6 +1666,10 @@ impl JsHost for ShellHost {
         self.canvases.borrow_mut().decode(id, file, max_pixels)
     }
 
+    fn worker_canvases(&mut self) -> Option<lean_js::WorkerCanvases> {
+        Some(crate::worker_canvas::of(self.security().origin().clone()))
+    }
+
     fn draws_webgl(&mut self) -> bool {
         lean_gpu::available()
     }

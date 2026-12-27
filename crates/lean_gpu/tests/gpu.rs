@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use lean_gpu::{Context, Look};
 use lean_paint::webgl::{Answer, Call, Data};
 
-const LOOK: Look = Look { alpha: true, depth: true, stencil: false, premultiplied: true, preserve: false };
+const LOOK: Look = Look { alpha: true, depth: true, stencil: false, premultiplied: true, preserve: false, smooth: false, is_two: false };
 const VERTEX: &str = "attribute vec2 at; void main() { gl_Position = vec4(at, 0.0, 1.0); }";
 const FRAGMENT: &str = "precision mediump float; uniform vec4 color; void main() { gl_FragColor = color; }";
 

@@ -104,7 +104,7 @@ Frames and canvas are drawn, too. Older reference sets still show them empty (`t
 | IndexedDB | done | `lean_shell/src/databases.rs`; `crates/lean_js/tests/idb.rs`, `crates/lean_shell/tests/databases.rs` |
 | Trusted types, `BroadcastChannel` | done | `crates/lean_shell/tests/{trusted_types,workers}.rs`, `crates/lean_js/tests/trusted.rs` |
 | HTTP/3 | partly | In `lean_net` behind the cargo feature `http3`, which is off by default; `crates/lean_net/tests/h3.rs` |
-| WebGL | experiment, off by default | Without `--webgl` or the setting `getContext('webgl')` returns null (`crates/lean_shell/tests/webgl_off.rs`). With it `leanium-gpu` draws, a fenced process (`lean_gpu`, not built yet), also for page processes: `crates/lean_gpu/tests/gpu.rs`, `crates/lean_shell/tests/webgl.rs`, `crates/lean_window/tests/page_webgl.rs`. |
+| WebGL | experiment, off by default | Without `--webgl` or the setting `getContext('webgl')` returns null (`crates/lean_shell/tests/webgl_off.rs`). With it `leanium-gpu` draws both versions, also for `OffscreenCanvas` and in workers, a fenced process (`lean_gpu`, not built yet), also for page processes: `crates/lean_gpu/tests/gpu.rs`, `crates/lean_shell/tests/webgl.rs`, `crates/lean_window/tests/page_webgl.rs`. |
 | Service workers, shared workers | partly | Service workers: `lean_shell/src/service.rs`. `SharedWorker` (`service/shared.rs`, `lean_shell/tests/shared_workers.rs`, `lean_window/tests/page_shared_workers.rs`): one for the documents of an origin in a partition, not for `data:` URLs and not from `about:` documents. |
 | DevTools protocol | later | No code. `--js-console` and `--stats` are the only inspection tools. Not a criterion, see "Scope". |
 | Extensions | later | No code. Not a criterion, see "Scope". |

@@ -1,5 +1,6 @@
   // ===== prelude_work.js: structured clones, message ports, workers =====
 
+  const { setTimeout: inTime } = window;
   // Few pages use any of this, so all of it is made on first use.
   const makeWork = () => {
     // ----- structured clones -----
@@ -30,6 +31,7 @@
       FileSystemFileHandle: handles,
       FileSystemDirectoryHandle: handles,
       ImageData: [(i) => [i.data, i.width, i.height], (p) => new (the('ImageData'))(...each(p))],
+      ImageBitmap: [(b) => canvas2d().bitmapParts(b), (p) => canvas2d().bitmapFrom(...each(p))],
     };
     const interfaceOf = (v) => {
       for (let p = getPrototypeOf(v); p !== null && p !== objectPrototype; p = getPrototypeOf(p)) {
@@ -159,6 +161,8 @@
       const out = { size: 0, specials: [], buffers: [], keeps };
       const seen = new Map();
       const ports = [];
+      // What is taken from script once all could be copied.
+      const after = [];
       for (const t of each(transfer)) {
         if (typeof t === 'object' && t !== null && seen.has(t)) throw cloneError('an object is transferred twice');
         if (native.kind(t) === BUFFER) {
@@ -171,17 +175,42 @@
           seen.set(t, c);
           listPush(out.specials, [c, 'MessagePort', ports.length]);
           listPush(ports, t);
+        } else if (canvasParts?.isBitmap(t)) {
+          const c = {};
+          const { 0: width, 1: height, 2: data } = canvasParts.bitmapParts(t);
+          seen.set(t, c);
+          if (data !== null) listPush(out.buffers, data.buffer);
+          listPush(out.specials, [c, 'ImageBitmap', width, height, data]);
+          listPush(after, () => canvasParts.closeBitmap(t));
+        } else if (canvasParts?.isOffscreen(t)) {
+          const c = {};
+          const { 0: width, 1: height, 2: pipe } = canvasParts.canvasParts(t);
+          seen.set(t, c);
+          listPush(out.specials, [c, 'OffscreenCanvas', width, height, pipe === null ? -1 : ports.length]);
+          if (pipe !== null) listPush(ports, new MessagePort(only, pipe));
+          listPush(after, () => canvasParts.leaveCanvas(t));
         } else throw cloneError('a value in the list cannot be transferred');
       }
-      return { plain: [copier(OUT, seen, out)(value), out.specials], buffers: out.buffers, ports };
+      const plain = [copier(OUT, seen, out)(value), out.specials];
+      listEach(after, (f) => f());
+      return { plain, buffers: out.buffers, ports };
     };
-    const unpack = ({ 0: value, 1: specials }, ports) => {
+    // Takes the pipes of canvases out of `ports`, as script gets those. The canvases go into `moved`.
+    const unpack = ({ 0: value, 1: specials }, ports, moved = []) => {
       if (specials.length === 0) return value;
       const seen = new Map();
+      const pipes = [];
       for (const one of each(specials)) {
         const [c, name, ...made] = each(one);
-        seen.set(c, name === 'MessagePort' ? ports[made[0]] : portable[name][1](made));
+        if (name === 'OffscreenCanvas') {
+          const port = made[2] < 0 ? null : ports[made[2]];
+          if (port !== null) listPush(pipes, port);
+          const canvas = canvas2d().canvasFrom(made[0], made[1], port === null ? null : internals.takePipe(port));
+          listPush(moved, canvas);
+          seen.set(c, canvas);
+        } else seen.set(c, name === 'MessagePort' ? ports[made[0]] : portable[name][1](made));
       }
+      for (const port of each(pipes)) listSplice(ports, listIndexOf(ports, port), 1);
       return copier(IN, seen)(value);
     };
     const isPrimitive = (v) => v === null || (typeof v !== 'object' && typeof v !== 'function' && typeof v !== 'symbol');
@@ -191,7 +220,8 @@
       const packed = pack(value, transfer);
       const plain = native.clone(packed.plain, packed.buffers);
       const ports = listMap(packed.ports, (port) => new MessagePort(only, internals.takePipe(port)));
-      return { data: unpack(plain, ports), ports };
+      const moved = [];
+      return { data: unpack(plain, ports, moved), ports, moved };
     };
     const structuredClone = {
       structuredClone(value, options) {
@@ -205,15 +235,17 @@
     // What is behind a port and stays when the port is transferred within the
     // runtime. Two that belong together know each other as `other`. Once one of
     // them goes to another thread, both have a native port instead: `id`.
-    const newPipe = (target, id = 0) => ({ target, id, other: null, queue: [], started: false, closed: false });
+    const newPipe = (target, id = 0) => ({ target, id, other: null, queue: [], started: false, closed: false, hear: null, show: null });
+    // `hear` is there if it is not for script: it gets the messages, and null when the other end is closed.
     // The pipes with a native port.
     const remote = new Map();
     const fireMessage = (target, message, more) => {
       const ports = freeze([...each(message.ports)]);
       dispatch(target, new (the('MessageEvent'))('message', { ...more, data: message.data, ports }), true);
     };
+    const tell = (pipe, message) => (pipe.hear === null ? fireMessage(pipe.target, message) : pipe.hear(message));
     const deliverNext = (pipe) => {
-      if (pipe.started && pipe.queue.length !== 0) fireMessage(pipe.target, listShift(pipe.queue));
+      if (pipe.started && pipe.queue.length !== 0) tell(pipe, listShift(pipe.queue));
     };
     const enqueue = (pipe, message) => {
       if (pipe.started) native.task(deliverNext, pipe);
@@ -255,7 +287,7 @@
       });
       listEach(ends, (end, i) => {
         if (end === null || end.closed) return;
-        for (const { data, ports } of each(listSplice(end.queue, 0))) sendRemote(ids[1 - i], data, ports);
+        for (const { data, ports, moved = [] } of each(listSplice(end.queue, 0))) sendRemote(ids[1 - i], data, listConcat(ports, moved));
       });
       return pipe.id;
     };
@@ -291,6 +323,7 @@
     const fireClose = (pipe) => {
       if (pipe.closed) return;
       pipe.other = null;
+      if (pipe.hear !== null) return pipe.hear(null);
       if (internals.isPort(pipe.target)) dispatch(pipe.target, new Event('close'), true);
     };
 
@@ -310,6 +343,7 @@
           const pipe = port.#pipe;
           port.#pipe = null;
           pipe.started = false;
+          pipe.hear = null;
           return pipe;
         };
       }
@@ -514,12 +548,12 @@
           const ports = portsOf(args[1]);
           const message = { data: unpack(args[0], ports), ports };
           // It may have been transferred within the runtime meanwhile.
-          if (pipe.started) fireMessage(pipe.target, message);
+          if (pipe.started) tell(pipe, message);
           else listPush(pipe.queue, message);
           return;
         }
         case 1:
-          if (pipe) dispatch(pipe.target, new (the('MessageEvent'))('messageerror'), true);
+          if (pipe && pipe.hear === null) dispatch(pipe.target, new (the('MessageEvent'))('messageerror'), true);
           return;
         case 2:
           remote.delete(id);
@@ -578,7 +612,11 @@
       + 'IDBVersionChangeEvent DOMStringList Observable Subscriber '
       + 'Scheduler scheduler TaskController TaskSignal TaskPriorityChangeEvent TrustedHTML TrustedScript TrustedScriptURL '
       + 'TrustedTypePolicy TrustedTypePolicyFactory trustedTypes Cache CacheStorage caches LockManager Lock StorageManager '
-      + 'FileSystemHandle FileSystemFileHandle FileSystemDirectoryHandle FileSystemWritableFileStream';
+      + 'FileSystemHandle FileSystemFileHandle FileSystemDirectoryHandle FileSystemWritableFileStream '
+      + 'OffscreenCanvas OffscreenCanvasRenderingContext2D CanvasGradient CanvasPattern Path2D TextMetrics ImageBitmap '
+      + 'ImageBitmapRenderingContext createImageBitmap WebGLRenderingContext WebGL2RenderingContext WebGLObject WebGLBuffer '
+      + 'WebGLTexture WebGLRenderbuffer WebGLFramebuffer WebGLShader WebGLProgram WebGLVertexArrayObject WebGLSampler WebGLQuery '
+      + 'WebGLSync WebGLTransformFeedback WebGLUniformLocation WebGLActiveInfo WebGLShaderPrecisionFormat WebGLContextEvent';
     const enterWorker = (port, name) => {
       const keep = new Set(each(workerNames.split(' ')));
       for (const key of each(languageNames)) keep.add(key);
@@ -643,7 +681,41 @@
         defineHandlers([window], ['connect']);
         return void expose('name', name);
       }
+      // Frames as the display has them, or, while one is on its way to an element, when it was shown.
+      const FRAME = 1000 / 60;
+      let frames = new Map();
+      let lastFrame = 0;
+      let isDue = false;
+      const runFrame = (list, id, time) => {
+        const f = list.get(id);
+        list.delete(id);
+        f?.(time);
+      };
+      const running = [];
+      const tick = () => {
+        if (canvasParts?.isBusy(tick)) return;
+        isDue = false;
+        const list = frames;
+        frames = new Map();
+        running[0] = list;
+        const time = native.now();
+        for (const { 0: id } of each([...each(list)])) native.task(() => runFrame(list, id, time));
+      };
+      const pictures = !drawsCanvas ? {} : {
+        requestAnimationFrame(callback) {
+          frames.set(++lastFrame, callbackArg(callback));
+          if (!isDue) inTime(tick, FRAME - native.now() % FRAME);
+          isDue = true;
+          return lastFrame;
+        },
+        cancelAnimationFrame(id) {
+          id = Number(id);
+          frames.delete(id);
+          running[0]?.delete(id);
+        },
+      };
       setPrototypeOf(window, make('DedicatedWorkerGlobalScope', setPrototypeOf({
+        ...pictures,
         postMessage(data, options) {
           if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
           post(pipe, data, options);
@@ -654,7 +726,14 @@
     };
     return {
       structuredClone, MessagePort, MessageChannel, makeBroadcastChannel, makeWorker, makeSharedWorker,
-      clone, pack, unpack, postTo, transferOf, fireMessage, receive, enterWorker, outgoing, incoming, sharedNote,
+      clone, pack, unpack, postTo, transferOf, fireMessage, receive, enterWorker, outgoing, incoming, sharedNote, startPipe, closePipe,
+      send: (pipe, data, transfer) => post(pipe, data, transfer),
+      twoPipes() {
+        const { 0: a, 1: b } = [newPipe(null), newPipe(null)];
+        a.other = b;
+        b.other = a;
+        return [a, b];
+      },
     };
   };
   let workParts;

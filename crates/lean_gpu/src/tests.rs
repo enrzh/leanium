@@ -14,7 +14,7 @@ use lean_paint::webgl::{Answer, Call, Data};
 use crate::context::Context;
 use crate::office::{Begun, Office, Times, MOST_DEATHS};
 use crate::own::Own;
-use crate::record::{asks, fits, Record};
+use crate::record::{asks, fits, wants, Record};
 use crate::relay::Relay;
 use crate::{INVALID_OPERATION, INVALID_VALUE, OUT_OF_MEMORY};
 
@@ -270,7 +270,7 @@ fn a_context_has_only_its_own_objects() {
     assert_eq!(check(Call::create, &[0.0, 7.0]), Ok(()));
     assert_eq!(check(Call::create, &[0.0, 7.0]), Err(INVALID_VALUE));
     assert_eq!(check(Call::create, &[0.0, 0.0]), Err(INVALID_VALUE));
-    assert_eq!(check(Call::create, &[6.0, 8.0]), Err(INVALID_VALUE));
+    assert_eq!(check(Call::create, &[4e9, 8.0]), Err(INVALID_VALUE));
     assert_eq!(check(Call::bindBuffer, &[1.0, 7.0]), Ok(()));
     assert_eq!(check(Call::bindBuffer, &[1.0, 0.0]), Ok(()));
     // Of another kind.
@@ -290,6 +290,15 @@ fn a_context_has_only_its_own_objects() {
     }
     assert_eq!(check(Call::create, &[4.0, 5000.0]), Err(OUT_OF_MEMORY));
     assert_eq!(check(Call::readPixels, &[]), Err(INVALID_VALUE));
+    assert_eq!(check(Call::readPixels, &[0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 2.0]), Ok(()));
+    for (kind, call, numbers) in [(6.0, Call::bindVertexArray, [7.0, 0.0]), (7.0, Call::bindSampler, [0.0, 7.0]), (8.0, Call::getQueryParameter, [7.0, 0.0]), (10.0, Call::bindTransformFeedback, [0.0, 7.0])] {
+        assert_eq!(check(call, &numbers), Err(INVALID_OPERATION));
+        assert_eq!(check(Call::create, &[kind, 7.0]), Ok(()));
+        assert_eq!(check(call, &numbers), Ok(()));
+        assert_eq!(check(Call::remove, &[kind, 7.0]), Ok(()));
+        assert_eq!(check(call, &numbers), Err(INVALID_OPERATION));
+    }
+    assert_eq!(check(Call::create, &[11.0, 7.0]), Err(INVALID_VALUE));
 }
 
 #[test]
@@ -301,7 +310,14 @@ fn answers_have_the_type_of_their_question() {
     let size = |w: f64, h: f64| fits(Call::resize, &Reply::Numbers(vec![w, h]), None, 0);
     assert!(size(1.0, 8192.0) && !size(0.0, 1.0) && !size(1.0, 8193.0) && !size(f64::NAN, 1.0));
     // Each call of a page is of one kind.
-    assert!(asks(Call::getAttachedShaders) && !asks(Call::drawArrays) && !asks(Call::fail));
+    assert!(asks(Call::getAttachedShaders, &[]) && !asks(Call::drawArrays, &[]) && !asks(Call::fail, &[]));
+    let calls = (0..).map_while(Call::new);
+    let silent: Vec<Call> = calls.filter(|c| format!("{c:?}").starts_with("get") && !asks(*c, &[])).collect();
+    assert!(silent.is_empty(), "{silent:?}");
+    // Pixels that stay in the process are not waited for.
+    assert!(asks(Call::readPixels, &[0.0; 6]) && !asks(Call::readPixels, &[0.0, 0.0, 1.0, 1.0, 6408.0, 5121.0, 2.0, 0.0]));
+    assert_eq!(wants(Call::getBufferSubData, &[34962.0, 0.0, 8.0], 0), Some(8));
+    assert_eq!(wants(Call::getBufferSubData, &[34962.0, 0.0, f64::INFINITY], 0), Some(lean_ipc::gl::MAX_DATA));
 }
 
 /// A page, as the browser sees it, and what it gets.

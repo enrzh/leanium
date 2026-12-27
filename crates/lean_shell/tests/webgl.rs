@@ -32,11 +32,15 @@ fn serve(html: String) -> String {
 
 /// Runs a script with a context `g` of the canvas `c`, and helpers. Returns the text that it says, and the picture.
 fn shot(options: &str, script: &str) -> Option<(String, Pixmap)> {
+    shot_of("webgl", options, script)
+}
+
+fn shot_of(kind: &str, options: &str, script: &str) -> Option<(String, Pixmap)> {
     lean_shell::allow_webgl();
     let html = format!(
         "<!doctype html><style>body{{margin:0;background:#00f}}canvas{{display:block}}</style><canvas id=c width=40 height=40></canvas><p></p><script>
          const say = (...v) => {{ document.querySelector('p').textContent += v.join() + ';'; }};
-         const g = c.getContext('webgl', {options});
+         const g = c.getContext('{kind}', {options});
          const shader = (type, text) => {{ const s = g.createShader(type); g.shaderSource(s, text); g.compileShader(s); return s; }};
          const program = (v, f) => {{ const p = g.createProgram(); g.attachShader(p, shader(g.VERTEX_SHADER, v)); g.attachShader(p, shader(g.FRAGMENT_SHADER, f)); g.linkProgram(p);
            if (!g.getProgramParameter(p, g.LINK_STATUS)) say(g.getProgramInfoLog(p)); g.useProgram(p); return p; }};
@@ -114,9 +118,108 @@ fn textures_come_from_nothing_and_from_canvases() {
     assert_eq!(text, "true,0,0,0,0;10,20,30,255;0,0,0,0;10,20,30,255;0;");
 }
 
+/// What large libraries do for each picture: blocks, vertex arrays, instances, a picture with many samples that is brought together, and a
+/// pass over it.
+#[test]
+fn a_scene_of_the_newer_version() {
+    let script = "const H = '#version 300 es\\nprecision highp float; precision highp int;\\n';
+        const scene = program(H + `layout(std140) uniform Camera { mat4 view; vec4 tint; }; layout(location = 0) in vec2 at; layout(location = 1) in float move;
+            flat out int n; void main() { n = gl_InstanceID; gl_Position = view * vec4(at + vec2(move, 0.0), 0.0, 1.0); }`,
+          H + `layout(std140) uniform Camera { mat4 view; vec4 tint; }; flat in int n; layout(location = 0) out vec4 a; layout(location = 1) out vec4 b;
+            void main() { a = n == 0 ? tint : vec4(0.0, 0.0, 1.0, 1.0); b = vec4(1.0); }`);
+        const over = program(H + 'out vec2 uv; void main() { uv = vec2(gl_VertexID == 1 ? 2.0 : 0.0, gl_VertexID == 2 ? 2.0 : 0.0); gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0); }',
+          H + 'uniform highp sampler2DArray maps; in vec2 uv; out vec4 c; void main() { c = texture(maps, vec3(uv, 1.0)); }');
+        const block = g.createBuffer(); g.bindBufferBase(g.UNIFORM_BUFFER, 2, block);
+        g.bufferData(g.UNIFORM_BUFFER, new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 0.5, 0, 1]), g.DYNAMIC_DRAW);
+        g.uniformBlockBinding(scene, g.getUniformBlockIndex(scene, 'Camera'), 2);
+        const array = g.createVertexArray(); g.bindVertexArray(array);
+        points(-1, -1, 0, -1, -1, 1, 0, -1, -1, 1, 0, 1);
+        g.bindBuffer(g.ARRAY_BUFFER, g.createBuffer()); g.bufferData(g.ARRAY_BUFFER, new Uint8Array([0, 1]), g.STATIC_DRAW);
+        g.enableVertexAttribArray(1); g.vertexAttribPointer(1, 1, g.UNSIGNED_BYTE, false, 0, 0); g.vertexAttribDivisor(1, 1); g.bindVertexArray(null);
+        const maps = g.createTexture(); g.bindTexture(g.TEXTURE_2D_ARRAY, maps); g.texStorage3D(g.TEXTURE_2D_ARRAY, 1, g.RGBA8, 40, 40, 2);
+        g.texParameteri(g.TEXTURE_2D_ARRAY, g.TEXTURE_MIN_FILTER, g.LINEAR);
+        const many = g.createFramebuffer(), one = g.createFramebuffer(); g.bindFramebuffer(g.FRAMEBUFFER, many);
+        for (const i of [0, 1]) { g.bindRenderbuffer(g.RENDERBUFFER, g.createRenderbuffer()); g.renderbufferStorageMultisample(g.RENDERBUFFER, 4, g.RGBA8, 40, 40);
+          g.framebufferRenderbuffer(g.FRAMEBUFFER, g.COLOR_ATTACHMENT0 + i, g.RENDERBUFFER, g.getParameter(g.RENDERBUFFER_BINDING)); }
+        g.drawBuffers([g.COLOR_ATTACHMENT0, g.COLOR_ATTACHMENT1]); say(g.checkFramebufferStatus(g.FRAMEBUFFER) === g.FRAMEBUFFER_COMPLETE);
+        g.clearBufferfv(g.COLOR, 0, [0, 0, 0, 0]); g.useProgram(scene); g.bindVertexArray(array); g.drawArraysInstanced(g.TRIANGLES, 0, 6, 2); g.bindVertexArray(null);
+        g.bindFramebuffer(g.FRAMEBUFFER, one); g.framebufferTextureLayer(g.FRAMEBUFFER, g.COLOR_ATTACHMENT0, maps, 0, 1);
+        g.bindFramebuffer(g.READ_FRAMEBUFFER, many); g.blitFramebuffer(0, 0, 40, 40, 0, 0, 40, 40, g.COLOR_BUFFER_BIT, g.NEAREST);
+        g.bindFramebuffer(g.FRAMEBUFFER, null); g.useProgram(over); g.drawArrays(g.TRIANGLES, 0, 3); say(g.getError());
+        g.bindBuffer(g.PIXEL_PACK_BUFFER, g.createBuffer()); g.bufferData(g.PIXEL_PACK_BUFFER, 4, g.STREAM_READ);
+        g.readPixels(5, 5, 1, 1, g.RGBA, g.UNSIGNED_BYTE, 0); const got = new Uint8Array(6); g.getBufferSubData(g.PIXEL_PACK_BUFFER, 0, got, 1, 4); say(got);
+        g.bindBuffer(g.PIXEL_PACK_BUFFER, null); say(at(35, 35)); say(g.getError(), g.getParameter(g.MAX_SAMPLES), g.getContextAttributes().antialias);";
+    let Some((text, picture)) = shot_of("webgl2", "{}", script) else { return };
+    assert_eq!(text, "true;0;0,255,128,0,255,0;0,0,255,255;0,4,true;");
+    assert_eq!((color(&picture, 5, 5), color(&picture, 35, 35)), ((255, 128, 0), (0, 0, 255)));
+}
+
 /// The prelude and the engine count the calls in the same way.
 #[test]
 fn calls_have_the_same_numbers() {
     let text = include_str!("../../lean_js/src/prelude_webgl.js").replace("'\n      + '", "");
     assert!(text.contains(&format!("('{}').split(' ')", lean_paint::webgl::CALLS.join(" "))));
+    assert!(text.contains(&format!("('{}'", lean_paint::webgl::EXTENSIONS.join(" "))));
+}
+
+/// Frames that are taken away, shown elsewhere and written to files.
+#[test]
+fn a_canvas_without_an_element_gives_its_pictures() {
+    let script = "const f = new OffscreenCanvas(40, 40), o = f.getContext('webgl2', { preserveDrawingBuffer: true, antialias: false }), s = document.createElement('canvas');
+        document.body.prepend(s); s.width = s.height = 40; s.style.display = 'block';
+        const r = s.getContext('bitmaprenderer'), x = document.createElement('canvas').getContext('2d');
+        const pixel = (from) => { x.clearRect(0, 0, 99, 99); x.drawImage(from, 0, 0); return x.getImageData(2, 2, 1, 1).data; };
+        o.clearColor(1, 0, 0, 1); o.clear(o.COLOR_BUFFER_BIT); const first = f.transferToImageBitmap(); say(first.width, pixel(first)); say(pixel(f));
+        o.enable(o.SCISSOR_TEST); o.scissor(0, 0, 9, 9); o.clearColor(0, 1, 0, 1); o.clear(o.COLOR_BUFFER_BIT); say(pixel(f));
+        r.transferFromImageBitmap(first); say(first.width, pixel(s)); f.width = 20; say(o.drawingBufferWidth, o.getError(), pixel(f));
+        const u = document.createElement('canvas').getContext('webgl'); u.clearColor(0, 0, 0.5, 0.5); u.clear(u.COLOR_BUFFER_BIT); const url = u.canvas.toDataURL();
+        say(url.startsWith('data:image/png;base64,') && url.length > 100, pixel(u.canvas));";
+    let Some((text, picture)) = shot("{}", script) else { return };
+    assert_eq!(text, "40,255,0,0,255;0,0,0,0;0,0,0,0;0,255,0,0,255;20,0,0,0,0,0;true,0,0,255,128;");
+    assert_eq!(color(&picture, 5, 34), (255, 0, 0));
+}
+
+/// A worker draws for a `<canvas>` and makes pictures, with both kinds of context.
+#[test]
+fn a_worker_draws_for_the_page() {
+    let script = r#"const source = `onmessage = ({ data, ports }) => {
+          const { canvas, bitmap } = data, seen = [ports.length, canvas.width, typeof document, typeof HTMLCanvasElement, bitmap.width];
+          const o = canvas.getContext('webgl2'); let n = 0;
+          const flat = new OffscreenCanvas(8, 8), x = flat.getContext('2d'); x.drawImage(bitmap, 0, 0); seen.push(x.getImageData(1, 1, 1, 1).data.join('.'));
+          x.fillStyle = 'lime'; x.fillRect(0, 0, 8, 8); seen.push(x.measureText('word').width > 5);
+          const frame = (time) => {
+            o.clearColor(n / 3, 0, 0, 1); o.clear(o.COLOR_BUFFER_BIT); n++;
+            if (n < 4) return requestAnimationFrame(frame);
+            canvas.width = 20; o.clearColor(1, 1, 0, 1); o.clear(o.COLOR_BUFFER_BIT);
+            const made = flat.transferToImageBitmap();
+            setTimeout(() => requestAnimationFrame(() => postMessage({ seen: [...seen, o.getError(), time > 0].join(), made }, [made])), 50);
+          };
+          requestAnimationFrame(frame);
+        }`;
+        const shown = document.createElement('canvas'); shown.width = shown.height = 40; shown.style.cssText = 'display:block;width:40px;height:40px'; document.body.prepend(shown);
+        const away = shown.transferControlToOffscreen();
+        const errors = [() => shown.getContext('2d'), () => shown.transferControlToOffscreen()].map((f) => { try { f(); } catch (e) { return e.name; } });
+        const small = document.createElement('canvas'); small.width = small.height = 4; small.getContext('2d').fillRect(0, 0, 4, 4);
+        const w = new Worker(URL.createObjectURL(new Blob([source])));
+        createImageBitmap(small).then((bitmap) => {
+          w.postMessage({ canvas: away, bitmap }, [away, bitmap]);
+          try { away.getContext('2d'); } catch (e) { errors.push(e.name); }
+          say(away.width, bitmap.width, ...errors);
+        });
+        w.onerror = (e) => say(e.message);
+        w.onmessage = ({ data: { seen, made } }) => { const x = small.getContext('2d'); x.drawImage(made, 0, 0); say(seen, shown.width, x.getImageData(1, 1, 1, 1).data.join('.')); };"#;
+    let Some((text, picture)) = shot("{}", script) else { return };
+    assert_eq!(text, "0,0,InvalidStateError,InvalidStateError,InvalidStateError;0,40,undefined,undefined,4,0.0.0.255,true,0,true,20,0.255.0.255;");
+    assert_eq!(color(&picture, 5, 34), (255, 255, 0));
+}
+
+/// An `OffscreenCanvas` that stays with the page shows what it has at the end of a task.
+#[test]
+fn a_canvas_can_be_drawn_on_from_the_same_page() {
+    let script = "const s = document.createElement('canvas'); s.width = s.height = 40; s.style.display = 'block'; document.body.prepend(s);
+        const x = structuredClone(s.transferControlToOffscreen === undefined ? 0 : { a: 1 }).a; const o = s.transferControlToOffscreen(), t = structuredClone(o, { transfer: [o] });
+        const p = t.getContext('2d'); p.fillStyle = 'red'; p.fillRect(0, 0, 40, 40); say(x, t instanceof OffscreenCanvas, o.width, t.width);";
+    let Some((text, picture)) = shot("{}", script) else { return };
+    assert_eq!(text, "1,true,0,40;");
+    assert_eq!(color(&picture, 5, 34), (255, 0, 0));
 }

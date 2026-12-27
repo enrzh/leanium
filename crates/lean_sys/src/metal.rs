@@ -23,6 +23,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_void, CStr};
 use std::os::fd::OwnedFd;
 use std::ptr;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -34,9 +35,12 @@ use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::{AnyClass, AnyObject};
 
 use crate::mac_app::{string, text_of};
-use crate::shader::Linked;
+use crate::shader::{self, block_slot, Base, Form, Linked, Stage, CAPTURE_SLOTS};
 use crate::sheet::{imp::Map, MAX_SHEET, SHEET_PAGE};
 use crate::Trouble;
+
+mod pixels;
+pub use pixels::Pixels;
 
 type Object = Retained<AnyObject>;
 
@@ -74,8 +78,16 @@ const FIRST_BUFFER: usize = 8;
 /// Constants up to here need no buffer.
 const INLINE: usize = 4096;
 
-const RGBA8: usize = 70;
-const DEPTH_STENCIL: usize = 260;
+/// Colors that one can draw at once, and the bytes that a pixel of all may have.
+pub const COLORS: usize = 8;
+const MOST_COLOR: u32 = 64;
+/// Vertices of one draw with all of its instances.
+const MOST_INSTANCED: u64 = 1 << 28;
+/// Layers of a picture, and the longest side of a solid one.
+pub const MAX_LAYERS: u32 = 2048;
+pub const MAX_SOLID: u32 = 2048;
+/// Places in the buffer of a [`Query`], one for each pass.
+const PLACES: usize = 512;
 
 static FENCED: AtomicBool = AtomicBool::new(false);
 static ALLOWED: AtomicBool = AtomicBool::new(false);
@@ -115,11 +127,12 @@ macro_rules! plain {
         }
     };
 }
-// `MTLOrigin` and `MTLSize`, `MTLClearColor`, `MTLViewport`, `MTLScissorRect`
+// `MTLOrigin` and `MTLSize`, `MTLClearColor`, `MTLViewport`, `MTLScissorRect`, `NSRange`
 plain!(Three { x: usize, y: usize, z: usize });
 plain!(Color4 { r: f64, g: f64, b: f64, a: f64 });
 plain!(View { x: f64, y: f64, w: f64, h: f64, near: f64, far: f64 });
 plain!(Cut { x: usize, y: usize, w: usize, h: usize });
+plain!(Range { at: usize, len: usize });
 
 /// Bytes that count for the limits as long as this lives, and then until the work that may use them is done.
 struct Held {
@@ -311,21 +324,32 @@ impl Progress {
 pub struct Buffer {
     object: Object,
     len: usize,
-    /// The last work that reads it.
+    /// The last work that uses it, and the last that writes to it.
     used: Cell<u64>,
-    /// The highest index in a part of it: offset, count, whether they have 32 bits.
-    highest: RefCell<HashMap<(usize, usize, bool), u32>>,
+    written: Cell<u64>,
+    /// The highest index in a part of it: offset, count, whether they have 32 bits and whether the last number means a cut.
+    highest: RefCell<HashMap<(usize, usize, bool, bool), Option<u32>>>,
     held: Held,
 }
 
 impl Buffer {
-    /// Its bytes.
+    /// How many bytes it has.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether it has none.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Its bytes. There are none while the graphics processor may still write to it; see [`Gpu::settle`].
     pub fn bytes(&self) -> &[u8] {
-        if self.len == 0 {
+        if self.len == 0 || self.written.get() > self.held.own.done() {
             return &[];
         }
         // SAFETY: shared memory of at least `len` bytes that were all set when it was made. It is
-        // only written by `Gpu::write`, which wants it for itself alone.
+        // only written by `Gpu::write` and `Gpu::capture`, which want it for themselves alone, and by work that is done.
         unsafe {
             let at: *mut c_void = msg_send![&*self.object, contents];
             if at.is_null() {
@@ -336,77 +360,179 @@ impl Buffer {
     }
 
     /// The highest of `count` indices from byte `offset` on, or `None` if they are not all in it.
-    /// They have 32 bits if `wide`, or else 16.
-    pub fn highest(&self, offset: usize, count: usize, wide: bool) -> Option<u32> {
-        let key = (offset, count, wide);
+    /// They have 32 bits if `wide`, or else 16. With `cuts` the last number is no index; if there is no other, it is 0.
+    pub fn highest(&self, offset: usize, count: usize, wide: bool, cuts: bool) -> Option<u32> {
+        let key = (offset, count, wide, cuts);
         if let Some(known) = self.highest.borrow().get(&key) {
-            return Some(*known);
+            return *known;
         }
         let size = if wide { 4 } else { 2 };
         let part = self.bytes().get(offset..offset.checked_add(count.checked_mul(size)?)?)?;
         let most = if wide {
-            part.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).max()
+            part.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).filter(|i| !cuts || *i != u32::MAX).max()
         } else {
-            part.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).max().map(u32::from)
-        }?;
+            part.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).filter(|i| !cuts || *i != u16::MAX).max().map(u32::from)
+        };
+        let most = most.or((cuts && count > 0).then_some(0));
         let mut known = self.highest.borrow_mut();
         if known.len() >= 1024 {
             known.clear();
         }
         known.insert(key, most);
-        Some(most)
+        most
     }
 }
 
 /// What a [`Texture`] is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    /// Red, green, blue and alpha with 8 bits each.
-    Flat,
-    /// Six of them.
-    Cube,
-    /// Depth with 32 bits, and 8 bits of stencil. It cannot be read by programs.
-    Depth,
+#[allow(missing_docs)]
+pub struct Plan {
+    pub form: Form,
+    pub pixels: Pixels,
+    pub width: u32,
+    pub height: u32,
+    /// Layers of [`Form::Layers`], the third side of [`Form::Solid`], or 1.
+    pub deep: u32,
+    pub levels: u32,
+    /// Places in each pixel that are drawn: 1, 2 or 4. With more than one it can only be drawn on.
+    pub samples: u32,
+}
+
+impl Plan {
+    /// A flat one with one level.
+    pub fn flat(pixels: Pixels, width: u32, height: u32) -> Plan {
+        Plan { form: Form::Flat, pixels, width, height, deep: 1, levels: 1, samples: 1 }
+    }
+
+    /// Width, height and slices of a level.
+    fn level(&self, level: u32) -> Option<[u32; 3]> {
+        let side = |v: u32| v.checked_shr(level).unwrap_or(0).max(1);
+        let slices = match self.form {
+            Form::Flat => 1,
+            Form::Cube => 6,
+            Form::Layers => self.deep,
+            Form::Solid => side(self.deep),
+        };
+        (level < self.levels).then(|| [side(self.width), side(self.height), slices])
+    }
+
+    /// Whether there can be one, and its bytes.
+    fn bytes(&self) -> Option<usize> {
+        let Plan { form, pixels, width, height, deep, levels, samples } = *self;
+        let side = if form == Form::Solid { MAX_SOLID } else { MAX_SIDE };
+        let third = match form {
+            Form::Layers => MAX_LAYERS,
+            Form::Solid => MAX_SOLID,
+            _ => 1,
+        };
+        let longest = width.max(height).max(if form == Form::Solid { deep } else { 1 });
+        let sides = (1..=side).contains(&width) && (1..=side).contains(&height) && (1..=third).contains(&deep);
+        if !sides || !(1..=32 - longest.leading_zeros()).contains(&levels) || form == Form::Cube && width != height {
+            return None;
+        }
+        let many = samples != 1;
+        if many && (!matches!(samples, 2 | 4) || form != Form::Flat || levels != 1 || !(pixels.draws() || pixels.has_depth())) {
+            return None;
+        }
+        // Solid ones cannot have depths, nor most of the blocks.
+        if form == Form::Solid && (pixels.has_depth() || pixels.is_packed()) {
+            return None;
+        }
+        let one = |l: u32| self.level(l).map_or(0, |[w, h, d]| pixels.size(w, h).saturating_mul(d as usize));
+        Some((0..levels).fold(0usize, |all, l| all.saturating_add(one(l))).saturating_mul(samples as usize))
+    }
 }
 
 /// A picture that the graphics processor has. Line 0 is where `t` is 0.
 pub struct Texture {
     object: Object,
-    kind: Kind,
-    width: u32,
-    height: u32,
-    levels: u32,
-    _held: Held,
+    plan: Plan,
+    // All parts of one have the same memory.
+    held: Rc<Held>,
 }
 
 impl Texture {
     /// Width and height of the largest level.
     pub fn size(&self) -> (u32, u32) {
-        (self.width, self.height)
+        (self.plan.width, self.plan.height)
     }
     /// How many levels there are.
     pub fn levels(&self) -> u32 {
-        self.levels
+        self.plan.levels
+    }
+    /// All about it.
+    pub fn plan(&self) -> Plan {
+        self.plan
     }
 
-    fn level(&self, level: u32) -> Option<(u32, u32)> {
-        (level < self.levels).then(|| ((self.width >> level).max(1), (self.height >> level).max(1)))
+    /// Whether a sampler of a program can read it.
+    fn fits(&self, s: shader::Sampler) -> bool {
+        let kind = match s.reads {
+            shader::Reads::Shadow => self.plan.pixels.has_depth(),
+            shader::Reads::Float => self.plan.pixels.base() == Base::Float,
+            shader::Reads::Int => self.plan.pixels.base() == Base::Int,
+            shader::Reads::Uint => self.plan.pixels.base() == Base::Uint,
+        };
+        kind && self.plan.form == s.form && self.plan.samples == 1
     }
 
     /// Whether an area of a level is in it, and not empty.
-    fn has(&self, at: Spot, [x, y, w, h]: [u32; 4]) -> bool {
+    fn has(&self, at: Spot, area: [u32; 4]) -> bool {
+        self.has_all(at, area, 1)
+    }
+
+    /// The same for so many slices from the first one on.
+    fn has_all(&self, at: Spot, [x, y, w, h]: [u32; 4], deep: u32) -> bool {
         let within = |v: u32, len: u32, side: u32| len > 0 && v.checked_add(len).is_some_and(|end| end <= side);
-        at.face < if self.kind == Kind::Cube { 6 } else { 1 } && self.level(at.level).is_some_and(|s| within(x, w, s.0) && within(y, h, s.1))
+        self.plan.level(at.level).is_some_and(|s| within(x, w, s[0]) && within(y, h, s[1]) && within(at.face, deep, s[2]))
+    }
+
+    /// Whether an area begins and ends with blocks, or at the edge.
+    fn has_blocks(&self, at: Spot, [x, y, w, h]: [u32; 4]) -> bool {
+        let (wide, high) = self.plan.pixels.block();
+        let ends = |from: u32, len: u32, block: u32, side: u32| from % block == 0 && (len % block == 0 || from.saturating_add(len) == side);
+        self.plan.level(at.level).is_some_and(|s| ends(x, w, wide, s[0]) && ends(y, h, high, s[1]))
+    }
+
+    /// The slice and the plane of Metal: a solid picture has only one slice.
+    fn slice(&self, at: Spot) -> (usize, usize) {
+        if self.plan.form == Form::Solid { (0, at.face as usize) } else { (at.face as usize, 0) }
     }
 }
 
-/// A level and a side of a cube.
+/// A level, and a side of a cube, a layer, or how far in a solid picture.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Spot {
     /// 0 for the largest.
     pub level: u32,
-    /// 0 for what is no cube.
+    /// 0 for what is flat.
     pub face: u32,
+}
+
+/// How to read pictures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Reading {
+    /// 0 for the nearest pixel and 1 for smooth, where the picture is smaller than it was, and where it is larger.
+    pub shrunk: u8,
+    /// See above.
+    pub grown: u8,
+    /// Between levels: 0 for the largest only, 1 for the nearest and 2 for smooth.
+    pub between: u8,
+    /// In each direction: 0 the edge, 2 again, 3 mirrored.
+    pub wrap: [u8; 3],
+    /// The bits of the first and of the last level, as floats.
+    pub levels: [u32; 2],
+    /// For depths, whether they pass: 0 never, 1 less, ... 7 always.
+    pub compare: Option<u8>,
+    /// How many places it may read where it is seen from the side, 1 to 16.
+    pub tilt: u8,
+}
+
+impl Reading {
+    /// Without anything special.
+    pub fn plain(shrunk: u8, grown: u8, between: u8, wrap: [u8; 3]) -> Reading {
+        Reading { shrunk, grown, between, wrap, levels: [0f32.to_bits(), 1000f32.to_bits()], compare: None, tilt: 1 }
+    }
 }
 
 /// How pictures are read. The numbers are those of the system.
@@ -431,8 +557,20 @@ pub struct Stencil {
 pub struct Program {
     vertex: Object,
     fragment: Object,
+    /// What writes vertices into buffers.
+    capture: Option<Object>,
+    outputs: Vec<Option<Base>>,
+    needs: Rc<Needs>,
+}
+
+/// What has to be there when a program runs.
+struct Needs {
     registers: [u32; 2],
-    cubes: [Vec<bool>; 2],
+    samplers: [Vec<shader::Sampler>; 2],
+    /// The bytes of each block, in the order of their numbers.
+    blocks: [Vec<u32>; 2],
+    /// Words for a vertex in each of the buffers that it writes.
+    strides: Vec<u32>,
     work: [u64; 2],
 }
 
@@ -443,11 +581,13 @@ pub struct Fetch {
     pub location: u32,
     /// How the numbers are written.
     pub format: Format,
-    /// Bytes from one vertex to the next, a multiple of 4. 0 for the same value everywhere, which must be four floats.
+    /// Bytes from one vertex to the next, a multiple of 4. 0 for the same value everywhere, which must be four numbers of 32 bits.
     pub stride: u32,
+    /// 0 for a new one with each vertex, or after how many instances there is a new one.
+    pub every: u32,
 }
 
-/// Up to four numbers that become floats.
+/// Up to four numbers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Format {
     /// What each of them is.
@@ -456,24 +596,35 @@ pub struct Format {
     pub count: u8,
 }
 
-/// The integers become -1 to 1, or 0 to 1.
+/// The integers become -1 to 1, or 0 to 1, but the `Whole` ones stay what they are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[allow(missing_docs)]
 pub enum Number {
     Float,
+    Half,
     I8,
     U8,
     I16,
     U16,
+    /// Three of 10 bits and one of 2 in 32 bits. There are always four.
+    I10,
+    U10,
+    WholeI8,
+    WholeU8,
+    WholeI16,
+    WholeU16,
+    WholeI32,
+    WholeU32,
 }
 
 impl Format {
     /// Bytes for one vertex.
     pub fn bytes(self) -> u32 {
         let one = match self.number {
-            Number::Float => 4,
-            Number::I8 | Number::U8 => 1,
-            Number::I16 | Number::U16 => 2,
+            Number::I10 | Number::U10 => return 4,
+            Number::Float | Number::WholeI32 | Number::WholeU32 => 4,
+            Number::I8 | Number::U8 | Number::WholeI8 | Number::WholeU8 => 1,
+            Number::Half | Number::I16 | Number::U16 | Number::WholeI16 | Number::WholeU16 => 2,
         };
         one * u32::from(self.count)
     }
@@ -481,7 +632,16 @@ impl Format {
     /// `MTLVertexFormat`
     fn code(self) -> Option<usize> {
         let (one, two) = match self.number {
+            Number::I10 => return (self.count == 4).then_some(40),
+            Number::U10 => return (self.count == 4).then_some(41),
             Number::Float => (28, 29),
+            Number::Half => (53, 25),
+            Number::WholeU8 => (45, 1),
+            Number::WholeI8 => (46, 4),
+            Number::WholeU16 => (49, 13),
+            Number::WholeI16 => (50, 16),
+            Number::WholeI32 => (32, 33),
+            Number::WholeU32 => (36, 37),
             Number::U8 => (47, 7),
             Number::I8 => (48, 10),
             Number::U16 => (51, 19),
@@ -504,74 +664,90 @@ pub struct Blend {
     pub alpha: [u8; 3],
 }
 
+/// How a color is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[allow(missing_docs)]
+pub struct Color {
+    pub pixels: Pixels,
+    pub blend: Option<Blend>,
+    /// Red, green, blue, alpha.
+    pub mask: [bool; 4],
+}
+
 /// What a [`Pipeline`] is made for.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[allow(missing_docs)]
 pub struct Setup {
     pub inputs: Vec<Fetch>,
-    pub blend: Option<Blend>,
-    /// Red, green, blue, alpha.
-    pub mask: [bool; 4],
-    pub has_color: bool,
-    pub has_depth: bool,
+    pub colors: [Option<Color>; COLORS],
+    pub depth: Option<Pixels>,
+    pub samples: u32,
+    /// Writes vertices into buffers and draws nothing. Then there are no colors and no depth.
+    pub captures: bool,
 }
 
 /// A program with the way its vertices are read and its colors are written.
 pub struct Pipeline {
     object: Object,
     setup: Setup,
-    registers: [u32; 2],
-    cubes: [Vec<bool>; 2],
-    work: [u64; 2],
+    needs: Rc<Needs>,
 }
 
-/// What is drawn on. Both have the same size, or the smaller one counts.
+/// What is drawn on. All have the same size, or the smallest one counts, and the same number of samples.
 #[derive(Clone, Copy, Default)]
 pub struct Target<'a> {
-    /// A picture that is not [`Kind::Depth`].
-    pub color: Option<(&'a Texture, Spot)>,
-    /// One that is.
-    pub depth: Option<&'a Texture>,
+    /// Pictures that one can draw colors on.
+    pub colors: [Option<(&'a Texture, Spot)>; COLORS],
+    /// One with depths.
+    pub depth: Option<(&'a Texture, Spot)>,
 }
 
-impl Target<'_> {
-    /// Width and height, if that is something to draw on.
-    fn size(&self) -> Option<(u32, u32)> {
-        let color = match self.color {
-            Some((t, at)) => {
-                if t.kind == Kind::Depth || !t.has(at, [0, 0, 1, 1]) {
-                    return None;
-                }
-                t.level(at.level)
-            }
-            None => None,
-        };
-        let depth = match self.depth {
-            Some(t) if t.kind != Kind::Depth => return None,
-            Some(t) => Some(t.size()),
-            None => None,
-        };
-        match (color, depth) {
-            (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.min(b.1))),
-            (a, b) => a.or(b),
+impl<'a> Target<'a> {
+    /// One color only.
+    pub fn color(texture: &'a Texture, at: Spot) -> Target<'a> {
+        Target::default().with_color(texture, at)
+    }
+    fn with_color(mut self, texture: &'a Texture, at: Spot) -> Target<'a> {
+        self.colors[0] = Some((texture, at));
+        self
+    }
+
+    /// Width, height and samples, if that is something to draw on.
+    pub fn size(&self) -> Option<(u32, u32, u32)> {
+        let mut all: Option<(u32, u32, u32)> = None;
+        let mut bytes = 0;
+        for (i, (t, at)) in self.colors.iter().flatten().chain(&self.depth).enumerate() {
+            let is_depth = i == self.colors.iter().flatten().count();
+            let fits = if is_depth { t.plan.pixels.has_depth() } else { t.plan.pixels.draws() };
+            let [w, h, _] = t.plan.level(at.level).filter(|_| fits && t.has(*at, [0, 0, 1, 1]))?;
+            bytes += if is_depth { 0 } else { t.plan.pixels.bytes() };
+            all = Some(match all {
+                Some((_, _, samples)) if samples != t.plan.samples => return None,
+                Some((a, b, samples)) => (a.min(w), b.min(h), samples),
+                None => (w, h, t.plan.samples),
+            });
         }
+        // No picture may be there twice.
+        let list = || self.colors.iter().flatten().map(|(t, at)| (Retained::as_ptr(&t.object), *at));
+        let twice = list().enumerate().any(|(i, one)| list().take(i).any(|o| o == one));
+        all.filter(|_| !twice && bytes <= MOST_COLOR)
     }
 
     fn key(&self) -> Key {
-        let address = |t: &Texture| Retained::as_ptr(&t.object) as usize;
-        (self.color.map(|(t, at)| (address(t), at)), self.depth.map(address))
+        let address = |t: &Option<(&Texture, Spot)>| t.map(|(t, at)| (Retained::as_ptr(&t.object) as usize, at));
+        (self.colors.each_ref().map(address), address(&self.depth))
     }
 }
 
-type Key = (Option<(usize, Spot)>, Option<usize>);
+type Key = ([Option<(usize, Spot)>; COLORS], Option<(usize, Spot)>);
 
 /// Where the numbers of an input are.
 #[derive(Clone, Copy)]
 pub enum Source<'a> {
     /// From this byte on, a multiple of 4.
     Buffer(&'a Buffer, usize),
-    /// For all vertices.
-    Value([f32; 4]),
+    /// For all vertices: the bits of four numbers.
+    Value([u32; 4]),
 }
 
 /// What the vertices make.
@@ -606,6 +782,8 @@ pub struct Draw<'a> {
     pub sources: &'a [Source<'a>],
     /// For the vertex and the fragment function.
     pub constants: [&'a [f32]; 2],
+    /// Likewise, a buffer for each block, from this byte on, a multiple of 256.
+    pub blocks: [&'a [(&'a Buffer, usize)]; 2],
     /// Likewise, one for each that the program has.
     pub textures: [&'a [(&'a Texture, &'a Sampler)]; 2],
     /// x, y, width, height, the depth of what is near and of what is far.
@@ -626,6 +804,8 @@ pub struct Draw<'a> {
     pub shape: Shape,
     /// Which.
     pub vertices: Vertices<'a>,
+    /// How often.
+    pub instances: u32,
 }
 
 /// Why something was not done.
@@ -637,6 +817,15 @@ pub enum Refused {
     Memory,
     /// Some work failed or took too long. Nothing works any more.
     Lost,
+}
+
+/// Whether anything of what was drawn was seen.
+pub struct Query {
+    buffer: Buffer,
+    /// Passes that it had.
+    passes: usize,
+    /// The last work that writes to it.
+    last: u64,
 }
 
 enum Encoder {
@@ -678,6 +867,8 @@ pub struct Gpu {
     work: u64,
     /// Work of vertices, and the second in which it was asked for.
     vertices: (Instant, u64),
+    /// The query that is open: its buffer, the passes that it had, and the last work with one.
+    watch: Option<(Object, usize, u64)>,
     lost: bool,
 }
 
@@ -761,6 +952,7 @@ impl Gpu {
                 steps: 0,
                 work: 0,
                 vertices: (Instant::now(), 0),
+                watch: None,
                 lost: false,
             })
         })
@@ -930,13 +1122,24 @@ impl Gpu {
     /// A buffer with zeros.
     pub fn buffer(&mut self, len: usize) -> Result<Buffer, Refused> {
         let (object, held) = autoreleasepool(|_| self.memory(Err(len)))?;
-        Ok(Buffer { object, len, used: Cell::new(0), highest: RefCell::default(), held })
+        Ok(Buffer { object, len, used: Cell::new(0), written: Cell::new(0), highest: RefCell::default(), held })
     }
 
     /// A buffer with these bytes.
     pub fn buffer_with(&mut self, bytes: &[u8]) -> Result<Buffer, Refused> {
         let (object, held) = autoreleasepool(|_| self.memory(Ok(bytes)))?;
-        Ok(Buffer { object, len: bytes.len(), used: Cell::new(0), highest: RefCell::default(), held })
+        Ok(Buffer { object, len: bytes.len(), used: Cell::new(0), written: Cell::new(0), highest: RefCell::default(), held })
+    }
+
+    /// Waits until the graphics processor no longer writes to a buffer, so that it has bytes.
+    pub fn settle(&mut self, buffer: &Buffer) -> Result<(), Refused> {
+        if !self.owns(buffer) {
+            return Err(Refused::Wrong);
+        }
+        if buffer.written.get() <= self.progress.done() {
+            return Ok(());
+        }
+        if buffer.written.get() > self.sent { self.finish() } else { self.wait_for(buffer.written.get()) }
     }
 
     /// Replaces a part of a buffer.
@@ -947,6 +1150,7 @@ impl Gpu {
         if bytes.is_empty() {
             return Ok(());
         }
+        self.settle(buffer)?;
         if buffer.used.get() > self.progress.done() {
             // What was asked for before must still see the old bytes.
             (buffer.object, buffer.held) = autoreleasepool(|_| self.memory(Ok(buffer.bytes())))?;
@@ -967,133 +1171,244 @@ impl Gpu {
 
     // ----- pictures -----
 
+    /// A picture with 8 bits for each of red, green, blue and alpha.
+    pub fn texture(&mut self, form: Form, width: u32, height: u32, levels: u32) -> Result<Texture, Refused> {
+        self.make(&Plan { form, levels, ..Plan::flat(Pixels::Rgba8, width, height) })
+    }
+
     /// A picture with zeros in all of its levels, and with a depth of 1 if it is for depth.
-    pub fn texture(&mut self, kind: Kind, width: u32, height: u32, levels: u32) -> Result<Texture, Refused> {
-        let most = 32 - width.max(height).leading_zeros();
-        let fits = (1..=MAX_SIDE).contains(&width) && (1..=MAX_SIDE).contains(&height) && (1..=most).contains(&levels);
-        if !fits || (kind == Kind::Cube && width != height) || (kind == Kind::Depth && levels != 1) {
-            return Err(Refused::Wrong);
-        }
-        let faces = if kind == Kind::Cube { 6 } else { 1 };
-        let one = |l: u32| (width >> l).max(1) as usize * (height >> l).max(1) as usize * if kind == Kind::Depth { 5 } else { 4 };
-        let bytes = (0..levels).map(one).sum::<usize>() * faces as usize;
+    pub fn make(&mut self, plan: &Plan) -> Result<Texture, Refused> {
+        let bytes = plan.bytes().ok_or(Refused::Wrong)?;
         let held = self.hold(bytes)?;
+        let draws = plan.pixels.draws() || plan.pixels.has_depth();
         autoreleasepool(|_| {
             let descriptor = new(c"MTLTextureDescriptor").ok_or(Refused::Memory)?;
-            let format = if kind == Kind::Depth { DEPTH_STENCIL } else { RGBA8 };
-            // SAFETY: setters of the descriptor with numbers that they know: type 2 is flat, 5 a cube;
+            let kind = match plan.form {
+                Form::Flat if plan.samples > 1 => 4usize,
+                Form::Flat => 2,
+                Form::Cube => 5,
+                Form::Layers => 3,
+                Form::Solid => 7,
+            };
+            let (deep, layers) = if plan.form == Form::Solid { (plan.deep, 1) } else { (1, plan.deep) };
+            // SAFETY: setters of the descriptor with numbers that they know, for a picture that there can be;
             // storage 2 is for the graphics processor alone; usage 1 and 4 are reading and drawing on.
             let object: Option<Object> = unsafe {
                 let d = &*descriptor;
-                let () = msg_send![d, setTextureType: if kind == Kind::Cube { 5usize } else { 2usize }];
-                let () = msg_send![d, setPixelFormat: format];
-                let () = msg_send![d, setWidth: width as usize];
-                let () = msg_send![d, setHeight: height as usize];
-                let () = msg_send![d, setMipmapLevelCount: levels as usize];
+                let () = msg_send![d, setTextureType: kind];
+                let () = msg_send![d, setPixelFormat: plan.pixels.code()];
+                let () = msg_send![d, setWidth: plan.width as usize];
+                let () = msg_send![d, setHeight: plan.height as usize];
+                let () = msg_send![d, setDepth: deep as usize];
+                let () = msg_send![d, setArrayLength: layers as usize];
+                let () = msg_send![d, setMipmapLevelCount: plan.levels as usize];
+                let () = msg_send![d, setSampleCount: plan.samples as usize];
                 let () = msg_send![d, setStorageMode: 2usize];
-                let () = msg_send![d, setUsage: 5usize];
+                let () = msg_send![d, setUsage: if draws { 5usize } else { 1usize }];
                 msg_send![&*self.device, newTextureWithDescriptor: d]
             };
-            let texture = Texture { object: object.ok_or(Refused::Memory)?, kind, width, height, levels, _held: held };
-            // What was in the memory before is not for anyone to see.
-            for level in 0..levels {
-                for face in 0..faces {
-                    let target = match kind {
-                        Kind::Depth => Target { color: None, depth: Some(&texture) },
-                        _ => Target { color: Some((&texture, Spot { level, face })), depth: None },
-                    };
-                    self.pass(&target, Some([0.0; 4]), Some(1.0), Some(0))?;
+            let texture = Texture { object: object.ok_or(Refused::Memory)?, plan: *plan, held: Rc::new(held) };
+            // What was in the memory before is not for anyone to see. A pass is the fastest, but it is for one slice.
+            let slices = plan.level(0).map_or(1, |s| s[2]);
+            if draws && (slices <= 6 || plan.pixels.has_depth()) {
+                for level in 0..plan.levels {
+                    for face in 0..plan.level(level).map_or(0, |s| s[2]) {
+                        let at = Some((&texture, Spot { level, face }));
+                        let mut target = Target::default();
+                        if plan.pixels.has_depth() {
+                            target.depth = at;
+                        } else {
+                            target.colors[0] = at;
+                        }
+                        self.pass(&target, &[Some([0.0; 4]); COLORS], Some(1.0), Some(0))?;
+                    }
+                }
+                self.end();
+                return Ok(texture);
+            }
+            let [w, h, _] = plan.level(0).unwrap_or([1; 3]);
+            let (zeros, _held) = self.memory(Err(plan.pixels.size(w, h)))?;
+            for level in 0..plan.levels {
+                let [w, h, deep] = plan.level(level).unwrap_or([1; 3]);
+                for face in 0..deep {
+                    self.put(&zeros, &texture, Spot { level, face }, [0, 0, w, h], 1)?;
                 }
             }
-            self.end();
             Ok(texture)
         })
     }
 
-    /// Replaces an area (x, y, width, height) with RGBA, line by line.
-    pub fn upload(&mut self, texture: &Texture, at: Spot, area: [u32; 4], pixels: &[u8]) -> Result<(), Refused> {
-        let [x, y, w, h] = area.map(|v| v as usize);
-        if texture.kind == Kind::Depth || !texture.has(at, area) || pixels.len() != w * h * 4 {
+    /// Some levels of a picture, and one slice of it if that is given, which then is flat. It is the same memory.
+    pub fn part(&self, texture: &Texture, levels: std::ops::Range<u32>, face: Option<u32>) -> Result<Texture, Refused> {
+        let plan = texture.plan;
+        let [width, height, slices] = plan.level(levels.start).ok_or(Refused::Wrong)?;
+        let is_solid = plan.form == Form::Solid;
+        if levels.end > plan.levels || levels.is_empty() || plan.samples != 1 || face.is_some_and(|f| f >= slices || is_solid) {
+            return Err(Refused::Wrong);
+        }
+        let form = if face.is_some() { Form::Flat } else { plan.form };
+        let deep = match form {
+            Form::Layers | Form::Solid => slices,
+            _ => 1,
+        };
+        let kind = match form {
+            Form::Flat => 2usize,
+            Form::Cube => 5,
+            Form::Layers => 3,
+            Form::Solid => 7,
+        };
+        let (at, len) = match face {
+            Some(face) => (face as usize, 1),
+            None if is_solid => (0, 1),
+            None => (0, slices as usize),
+        };
+        // SAFETY: the picture has these levels and slices, and the kind fits what it is.
+        let object: Option<Object> = autoreleasepool(|_| unsafe {
+            msg_send![
+                &*texture.object,
+                newTextureViewWithPixelFormat: plan.pixels.code(),
+                textureType: kind,
+                levels: Range { at: levels.start as usize, len: levels.len() },
+                slices: Range { at, len }
+            ]
+        });
+        let plan = Plan { form, width, height, deep, levels: levels.end - levels.start, ..plan };
+        Ok(Texture { object: object.ok_or(Refused::Memory)?, plan, held: texture.held.clone() })
+    }
+
+    /// Replaces an area (x, y, width, height) of so many slices, line by line, from the bytes of its pixels.
+    pub fn upload(&mut self, texture: &Texture, at: Spot, area: [u32; 4], deep: u32, pixels: &[u8]) -> Result<(), Refused> {
+        let plan = texture.plan;
+        let fits = texture.has_all(at, area, deep) && texture.has_blocks(at, area) && plan.samples == 1 && !plan.pixels.has_stencil();
+        if !fits || pixels.len() != plan.pixels.size(area[2], area[3]).saturating_mul(deep as usize) {
             return Err(Refused::Wrong);
         }
         autoreleasepool(|_| {
             let (from, _held) = self.memory(Ok(pixels))?;
-            let encoder = self.copies(w * h)?;
+            self.put(&from, texture, at, area, deep)
+        })
+    }
+
+    /// Copies from memory that has all the bytes of the area, which was checked.
+    fn put(&mut self, from: &AnyObject, texture: &Texture, at: Spot, area: [u32; 4], deep: u32) -> Result<(), Refused> {
+        let [x, y, w, h] = area.map(|v| v as usize);
+        let (line, lines) = texture.plan.pixels.lines(area[2], area[3]);
+        let is_solid = texture.plan.form == Form::Solid;
+        let (times, thick) = if is_solid { (1, deep as usize) } else { (deep, 1) };
+        for i in 0..times {
+            let encoder = self.copies((w * h).saturating_mul(thick))?;
+            let (slice, z) = texture.slice(Spot { face: at.face + i, ..at });
             // SAFETY: the area is in the level and the buffer has all of its bytes, as was checked. The
             // commands keep both.
             unsafe {
                 let () = msg_send![
                     &*encoder,
-                    copyFromBuffer: &*from,
-                    sourceOffset: 0usize,
-                    sourceBytesPerRow: w * 4,
-                    sourceBytesPerImage: w * h * 4,
-                    sourceSize: Three { x: w, y: h, z: 1 },
+                    copyFromBuffer: from,
+                    sourceOffset: line * lines * i as usize,
+                    sourceBytesPerRow: line,
+                    sourceBytesPerImage: line * lines,
+                    sourceSize: Three { x: w, y: h, z: thick },
                     toTexture: &*texture.object,
-                    destinationSlice: at.face as usize,
+                    destinationSlice: slice,
                     destinationLevel: at.level as usize,
-                    destinationOrigin: Three { x, y, z: 0 }
+                    destinationOrigin: Three { x, y, z }
                 ];
             }
-            Ok(())
-        })
+        }
+        Ok(())
     }
 
-    /// Copies a whole level to one of the same size in another picture.
-    pub fn copy(&mut self, from: &Texture, at: Spot, to: &Texture, there: Spot) -> Result<(), Refused> {
-        let size = from.level(at.level).ok_or(Refused::Wrong)?;
-        let area = [0, 0, size.0, size.1];
-        let depth = from.kind == Kind::Depth || to.kind == Kind::Depth;
-        if depth || !from.has(at, area) || !to.has(there, area) || to.level(there.level) != Some(size) || ptr::eq(from, to) {
+    /// Copies an area to a place in another picture with the same pixels, or in another slice or level of the same one.
+    pub fn copy(&mut self, from: &Texture, at: Spot, area: [u32; 4], to: &Texture, there: Spot, place: [u32; 2]) -> Result<(), Refused> {
+        let goal = [place[0], place[1], area[2], area[3]];
+        let same = from.plan.pixels == to.plan.pixels && from.plan.samples == to.plan.samples;
+        let twice = Retained::as_ptr(&from.object) == Retained::as_ptr(&to.object) && at == there;
+        let blocks = from.has_blocks(at, area) && to.has_blocks(there, goal);
+        // Those with more samples or with depths can only be copied as a whole.
+        let whole = |t: &Texture, at: Spot, a: [u32; 4]| t.plan.level(at.level).is_some_and(|s| a == [0, 0, s[0], s[1]]);
+        let parts = from.plan.samples == 1 && !from.plan.pixels.has_depth() || whole(from, at, area) && whole(to, there, goal);
+        if !same || twice || !blocks || !parts || !from.has(at, area) || !to.has(there, goal) {
             return Err(Refused::Wrong);
         }
         autoreleasepool(|_| {
-            let encoder = self.copies(size.0 as usize * size.1 as usize)?;
-            // SAFETY: both levels have the size that is copied, and are not the same.
+            let [x, y, w, h] = area.map(|v| v as usize);
+            let encoder = self.copies(w * h)?;
+            let ((slice, z), (slice_there, z_there)) = (from.slice(at), to.slice(there));
+            // SAFETY: both areas are in their levels, have the same pixels and are not the same.
             unsafe {
                 let () = msg_send![
                     &*encoder,
                     copyFromTexture: &*from.object,
-                    sourceSlice: at.face as usize,
+                    sourceSlice: slice,
                     sourceLevel: at.level as usize,
-                    sourceOrigin: Three { x: 0, y: 0, z: 0 },
-                    sourceSize: Three { x: size.0 as usize, y: size.1 as usize, z: 1 },
+                    sourceOrigin: Three { x, y, z },
+                    sourceSize: Three { x: w, y: h, z: 1 },
                     toTexture: &*to.object,
-                    destinationSlice: there.face as usize,
+                    destinationSlice: slice_there,
                     destinationLevel: there.level as usize,
-                    destinationOrigin: Three { x: 0, y: 0, z: 0 }
+                    destinationOrigin: Three { x: place[0] as usize, y: place[1] as usize, z: z_there }
                 ];
             }
             Ok(())
         })
     }
 
+    /// Whether floats of 32 bits can be read smoothly.
+    pub fn smooths_floats(&self) -> bool {
+        // SAFETY: a property of every device.
+        unsafe { msg_send![&*self.device, supports32BitFloatFiltering] }
+    }
+
     /// Makes the smaller levels from the largest.
     pub fn shrink(&mut self, texture: &Texture) -> Result<(), Refused> {
-        if texture.kind == Kind::Depth {
+        let pixels = texture.plan.pixels;
+        if !pixels.draws() || !pixels.smooths(self.smooths_floats()) || texture.plan.samples != 1 {
             return Err(Refused::Wrong);
         }
-        if texture.levels == 1 {
+        if texture.plan.levels == 1 {
             return Ok(());
         }
         autoreleasepool(|_| {
             // Each level is a pass of its own.
-            let faces = if texture.kind == Kind::Cube { 6 } else { 1 };
-            self.step(ENCODER * faces * texture.levels as usize, 0)?;
-            let encoder = self.copies(texture.width as usize * texture.height as usize * faces)?;
+            let [w, h, slices] = texture.plan.level(0).unwrap_or([1; 3]).map(|v| v as usize);
+            self.step(ENCODER.saturating_mul(slices.min(64)) * texture.plan.levels as usize, 0)?;
+            let encoder = self.copies((w * h).saturating_mul(slices))?;
             // SAFETY: the picture has more than one level and a format that can be drawn on and smoothed.
             let () = unsafe { msg_send![&*encoder, generateMipmapsForTexture: &*texture.object] };
             Ok(())
         })
     }
 
-    /// Reads an area (x, y, width, height) as RGBA, line by line, and waits for it.
-    pub fn read(&mut self, texture: &Texture, at: Spot, area: [u32; 4]) -> Result<Vec<u8>, Refused> {
-        let [x, y, w, h] = area.map(|v| v as usize);
-        if texture.kind == Kind::Depth || !texture.has(at, area) {
+    /// Makes one sample of the many that each pixel of `from` has. Both have the same size and pixels, which are no whole numbers.
+    pub fn resolve(&mut self, from: &Texture, to: &Texture, there: Spot) -> Result<(), Refused> {
+        let (a, b) = (from.plan, to.plan);
+        let size = b.level(there.level).ok_or(Refused::Wrong)?;
+        let fits = a.samples > 1 && b.samples == 1 && a.pixels == b.pixels && a.pixels.base() == Base::Float;
+        if !fits || [a.width, a.height] != size[..2] || !to.has(there, [0, 0, 1, 1]) {
             return Err(Refused::Wrong);
         }
-        let len = w * h * 4;
+        let mut target = Target::default();
+        if a.pixels.has_depth() {
+            target.depth = Some((from, Spot::default()));
+        } else {
+            target.colors[0] = Some((from, Spot::default()));
+        }
+        autoreleasepool(|_| {
+            self.pass_to(&target, &[None; COLORS], None, None, Some((to, there)))?;
+            self.end();
+            Ok(())
+        })
+    }
+
+    /// Reads an area (x, y, width, height), line by line, as the bytes of its pixels, and waits for it.
+    pub fn read(&mut self, texture: &Texture, at: Spot, area: [u32; 4]) -> Result<Vec<u8>, Refused> {
+        let [x, y, w, h] = area.map(|v| v as usize);
+        let pixels = texture.plan.pixels;
+        if pixels.has_depth() || pixels.is_packed() || texture.plan.samples != 1 || !texture.has(at, area) {
+            return Err(Refused::Wrong);
+        }
+        let len = pixels.size(area[2], area[3]);
+        let (slice, z) = texture.slice(at);
         autoreleasepool(|_| {
             let (to, _held) = self.memory(Err(len))?;
             let encoder = self.copies(w * h)?;
@@ -1102,13 +1417,13 @@ impl Gpu {
                 let () = msg_send![
                     &*encoder,
                     copyFromTexture: &*texture.object,
-                    sourceSlice: at.face as usize,
+                    sourceSlice: slice,
                     sourceLevel: at.level as usize,
-                    sourceOrigin: Three { x, y, z: 0 },
+                    sourceOrigin: Three { x, y, z },
                     sourceSize: Three { x: w, y: h, z: 1 },
                     toBuffer: &*to,
                     destinationOffset: 0usize,
-                    destinationBytesPerRow: w * 4,
+                    destinationBytesPerRow: len / h,
                     destinationBytesPerImage: len
                 ];
             }
@@ -1143,8 +1458,9 @@ impl Gpu {
 
     /// Writes the largest level of a flat picture to such memory as RGBA, line by line, and waits for it.
     pub fn show(&mut self, texture: &Texture, to: &Shared) -> Result<(), Refused> {
-        let (w, h) = (texture.width as usize, texture.height as usize);
-        if texture.kind != Kind::Flat || to.memory.as_ref().is_none_or(|m| m.len < w * h * 4) {
+        let Plan { form, pixels, samples, width, height, .. } = texture.plan;
+        let (w, h) = (width as usize, height as usize);
+        if form != Form::Flat || pixels != Pixels::Rgba8 || samples != 1 || to.memory.as_ref().is_none_or(|m| m.len < w * h * 4) {
             return Err(Refused::Wrong);
         }
         autoreleasepool(|_| {
@@ -1172,12 +1488,12 @@ impl Gpu {
         })
     }
 
-    /// How to read pictures. `shrunk` and `grown` are 0 for the nearest and 1 for smooth, `between` levels 0 for
-    /// the largest level only, 1 for the nearest and 2 for smooth. `wrap` is for both directions: 0 the edge,
-    /// 2 again, 3 mirrored.
-    pub fn sampler(&mut self, shrunk: u8, grown: u8, between: u8, wrap: [u8; 2]) -> Result<Sampler, Refused> {
-        let known = |v: u8| matches!(v, 0 | 2 | 3);
-        if shrunk > 1 || grown > 1 || between > 2 || !known(wrap[0]) || !known(wrap[1]) {
+    /// Something that reads pictures.
+    pub fn sampler(&mut self, how: &Reading) -> Result<Sampler, Refused> {
+        let known = |v: &u8| matches!(v, 0 | 2 | 3);
+        let levels = how.levels.map(f32::from_bits);
+        let fits = how.shrunk <= 1 && how.grown <= 1 && how.between <= 2 && how.wrap.iter().all(known) && how.compare.is_none_or(|c| c <= 7);
+        if !fits || !(1..=16).contains(&how.tilt) || !levels.iter().all(|l| (0.0..=1000.0).contains(l)) || levels[0] > levels[1] {
             return Err(Refused::Wrong);
         }
         autoreleasepool(|_| {
@@ -1185,11 +1501,18 @@ impl Gpu {
             // SAFETY: setters of the descriptor with numbers that they know.
             let object: Option<Object> = unsafe {
                 let d = &*descriptor;
-                let () = msg_send![d, setMinFilter: usize::from(shrunk)];
-                let () = msg_send![d, setMagFilter: usize::from(grown)];
-                let () = msg_send![d, setMipFilter: usize::from(between)];
-                let () = msg_send![d, setSAddressMode: usize::from(wrap[0])];
-                let () = msg_send![d, setTAddressMode: usize::from(wrap[1])];
+                let () = msg_send![d, setMinFilter: usize::from(how.shrunk)];
+                let () = msg_send![d, setMagFilter: usize::from(how.grown)];
+                let () = msg_send![d, setMipFilter: usize::from(how.between)];
+                let () = msg_send![d, setSAddressMode: usize::from(how.wrap[0])];
+                let () = msg_send![d, setTAddressMode: usize::from(how.wrap[1])];
+                let () = msg_send![d, setRAddressMode: usize::from(how.wrap[2])];
+                let () = msg_send![d, setLodMinClamp: levels[0]];
+                let () = msg_send![d, setLodMaxClamp: levels[1]];
+                let () = msg_send![d, setMaxAnisotropy: usize::from(how.tilt)];
+                if let Some(compare) = how.compare {
+                    let () = msg_send![d, setCompareFunction: usize::from(compare)];
+                }
                 msg_send![&*self.device, newSamplerStateWithDescriptor: d]
             };
             object.map(Sampler).ok_or(Refused::Memory)
@@ -1200,15 +1523,28 @@ impl Gpu {
 
     /// Compiles a program, on another thread. The error is for `getProgramInfoLog`.
     pub fn program(&mut self, linked: &Linked) -> Result<Program, String> {
-        let (registers, cubes, work) = (linked.registers(), linked.samplers().clone(), linked.work());
-        if registers.iter().any(|r| *r == 0 || *r > 4096) || cubes.iter().any(|c| c.len() > 16) {
+        let mut blocks = [Vec::new(), Vec::new()];
+        for group in linked.groups() {
+            for (list, at) in blocks.iter_mut().zip(group.at) {
+                if let Some(at) = at.map(|at| at as usize) {
+                    list.resize(list.len().max(at + 1), 0);
+                    list[at] = group.size;
+                }
+            }
+        }
+        let (registers, samplers, work) = (linked.registers(), linked.samplers().clone(), linked.work());
+        let strides = linked.strides().to_vec();
+        if registers.iter().any(|r| *r == 0 || *r > 4096) || samplers.iter().any(|c| c.len() > 16) || blocks.iter().any(|b| b.len() > 12) {
             return Err("the program is too large".into());
         }
         let (device, source) = (self.device.clone(), linked.source().to_owned());
         // SAFETY: a device and the functions of a library may be used on any thread, one after the other or at
         // the same time.
-        let (vertex, fragment) = unsafe { self.apart(move || functions(&device, &source)) }?;
-        Ok(Program { vertex, fragment, registers, cubes, work })
+        let captures = !strides.is_empty();
+        // SAFETY: as above.
+        let (vertex, fragment, capture) = unsafe { self.apart(move || functions(&device, &source, captures)) }?;
+        let needs = Rc::new(Needs { registers, samplers, blocks, strides, work });
+        Ok(Program { vertex, fragment, capture, outputs: linked.outputs().to_vec(), needs })
     }
 
     /// Makes a program ready for drawing, on another thread.
@@ -1217,19 +1553,39 @@ impl Gpu {
         let mut seen = [false; 16];
         for f in &setup.inputs {
             let place = seen.get_mut(f.location as usize).ok_or_else(wrong)?;
-            let constant = f.stride == 0 && f.format == Format { number: Number::Float, count: 4 };
+            let wide = matches!(f.format.number, Number::Float | Number::WholeI32 | Number::WholeU32) && f.format.count == 4;
+            let constant = f.stride == 0 && wide && f.every == 0;
             let stepped = f.stride % 4 == 0 && f.stride <= 2048 && f.stride >= f.format.bytes();
             if std::mem::replace(place, true) || f.format.code().is_none() || !(constant || stepped) {
                 return Err(wrong());
             }
         }
-        if setup.blend.is_some_and(|b| b.color[0] > 4 || b.alpha[0] > 4 || b.color[1..].iter().chain(&b.alpha[1..]).any(|f| *f > 14)) {
+        let mut own = setup.clone();
+        for (i, color) in own.colors.iter_mut().enumerate() {
+            let Some(color) = color else { continue };
+            let known = |b: Blend| b.color[0] <= 4 && b.alpha[0] <= 4 && !b.color[1..].iter().chain(&b.alpha[1..]).any(|f| *f > 14);
+            if color.blend.is_some_and(|b| !known(b)) || !color.pixels.draws() {
+                return Err(wrong());
+            }
+            match program.outputs.get(i).copied().flatten() {
+                Some(base) if base != color.pixels.base() => return Err("the program writes another kind of number than the picture has".into()),
+                Some(_) => {}
+                // What the program does not write has no value.
+                None => color.mask = [false; 4],
+            }
+            if !color.pixels.mixes() {
+                color.blend = None;
+            }
+        }
+        let fits = setup.depth.is_none_or(Pixels::has_depth) && matches!(setup.samples, 1 | 2 | 4);
+        if !fits || setup.captures && (setup.depth.is_some() || setup.colors.iter().any(Option::is_some)) {
             return Err(wrong());
         }
-        let (device, vertex, fragment, own) = (self.device.clone(), program.vertex.clone(), program.fragment.clone(), setup.clone());
+        let vertex = if setup.captures { program.capture.clone().ok_or_else(wrong)? } else { program.vertex.clone() };
+        let (device, fragment) = (self.device.clone(), program.fragment.clone());
         // SAFETY: a device, functions and pipelines may be used on any thread, also at the same time.
         let object = unsafe { self.apart(move || pipeline(&device, &vertex, &fragment, &own)) }?;
-        Ok(Pipeline { object, setup: setup.clone(), registers: program.registers, cubes: program.cubes.clone(), work: program.work })
+        Ok(Pipeline { object, setup: setup.clone(), needs: program.needs.clone() })
     }
 
     /// Runs the compiler on a thread of its own, and gives up after a while. It cannot be stopped, so what takes
@@ -1310,53 +1666,133 @@ impl Gpu {
     // ----- drawing -----
 
     /// Begins to draw on something. What is not cleared stays as it is.
-    fn pass(&mut self, target: &Target, color: Option<[f64; 4]>, depth: Option<f64>, stencil: Option<u32>) -> Result<Object, Refused> {
-        let (width, height) = target.size().ok_or(Refused::Wrong)?;
-        self.step(ENCODER, u64::from(width) * u64::from(height))?;
+    fn pass(&mut self, target: &Target, colors: &[Option<[f64; 4]>; COLORS], depth: Option<f64>, stencil: Option<u32>) -> Result<Object, Refused> {
+        self.pass_to(target, colors, depth, stencil, None)
+    }
+
+    /// The same. With `into`, the only picture of the target is written there with one sample at the end.
+    fn pass_to(
+        &mut self,
+        target: &Target,
+        clears: &[Option<[f64; 4]>; COLORS],
+        depth: Option<f64>,
+        stencil: Option<u32>,
+        into: Option<(&Texture, Spot)>,
+    ) -> Result<Object, Refused> {
+        let (width, height, samples) = target.size().ok_or(Refused::Wrong)?;
+        let drawn = target.colors.iter().flatten().count().max(1) as u64;
+        self.step(ENCODER, u64::from(width) * u64::from(height) * u64::from(samples) * drawn)?;
         self.end();
         let commands = self.commands()?;
         let class = class(c"MTLRenderPassDescriptor").ok_or(Refused::Memory)?;
         let action = |clears: bool| if clears { 2usize } else { 1usize };
-        // SAFETY: setters of the descriptor with a picture that can be drawn on, a level and a side that it has,
-        // and numbers that they know: 1 is to load and to store, 2 to clear. The commands keep the pictures.
+        let now = self.sent + 1;
+        // SAFETY: setters of the descriptor with pictures that can be drawn on, levels and slices that they have,
+        // and numbers that they know: 1 is to load and to store, 2 to clear, 3 to store both. The commands keep the pictures.
         let encoder: Option<Object> = unsafe {
             let d: Object = msg_send![class, renderPassDescriptor];
-            if let Some((texture, spot)) = target.color {
-                let colors: Object = msg_send![&*d, colorAttachments];
-                let a = at(&colors, 0).ok_or(Refused::Memory)?;
-                let () = msg_send![&*a, setTexture: &*texture.object];
-                let () = msg_send![&*a, setLevel: spot.level as usize];
-                let () = msg_send![&*a, setSlice: spot.face as usize];
-                let () = msg_send![&*a, setLoadAction: action(color.is_some())];
-                let () = msg_send![&*a, setStoreAction: 1usize];
-                let [r, g, b, alpha] = color.unwrap_or_default();
+            let place = |a: &AnyObject, (texture, spot): (&Texture, Spot)| {
+                let (slice, plane) = texture.slice(spot);
+                let () = msg_send![a, setTexture: &*texture.object];
+                let () = msg_send![a, setLevel: spot.level as usize];
+                let () = msg_send![a, setSlice: slice];
+                let () = msg_send![a, setDepthPlane: plane];
+                let () = msg_send![a, setStoreAction: 1usize];
+                if let Some((texture, spot)) = into {
+                    let (slice, plane) = texture.slice(spot);
+                    let () = msg_send![a, setResolveTexture: &*texture.object];
+                    let () = msg_send![a, setResolveLevel: spot.level as usize];
+                    let () = msg_send![a, setResolveSlice: slice];
+                    let () = msg_send![a, setResolveDepthPlane: plane];
+                    let () = msg_send![a, setStoreAction: 3usize];
+                }
+            };
+            let colors: Object = msg_send![&*d, colorAttachments];
+            for (i, (color, clear)) in target.colors.iter().zip(clears).enumerate() {
+                let Some(color) = color else { continue };
+                let a = at(&colors, i).ok_or(Refused::Memory)?;
+                place(&a, *color);
+                let () = msg_send![&*a, setLoadAction: action(clear.is_some())];
+                let [r, g, b, alpha] = clear.unwrap_or_default();
                 let () = msg_send![&*a, setClearColor: Color4 { r, g, b, a: alpha }];
             }
-            if let Some(texture) = target.depth {
+            if let Some(picture) = target.depth {
                 let a: Object = msg_send![&*d, depthAttachment];
-                let () = msg_send![&*a, setTexture: &*texture.object];
+                place(&a, picture);
                 let () = msg_send![&*a, setLoadAction: action(depth.is_some())];
-                let () = msg_send![&*a, setStoreAction: 1usize];
                 let () = msg_send![&*a, setClearDepth: depth.unwrap_or(1.0).clamp(0.0, 1.0)];
-                let a: Object = msg_send![&*d, stencilAttachment];
-                let () = msg_send![&*a, setTexture: &*texture.object];
-                let () = msg_send![&*a, setLoadAction: action(stencil.is_some())];
-                let () = msg_send![&*a, setStoreAction: 1usize];
-                let () = msg_send![&*a, setClearStencil: stencil.unwrap_or(0) & 0xff];
+                if picture.0.plan.pixels.has_stencil() {
+                    let a: Object = msg_send![&*d, stencilAttachment];
+                    place(&a, picture);
+                    let () = msg_send![&*a, setLoadAction: action(stencil.is_some())];
+                    let () = msg_send![&*a, setClearStencil: stencil.unwrap_or(0) & 0xff];
+                }
+            }
+            if let Some((buffer, passes, last)) = self.watch.as_mut().filter(|_| into.is_none()) {
+                let () = msg_send![&*d, setVisibilityResultBuffer: &**buffer];
+                *passes += 1;
+                *last = now;
             }
             msg_send![&*commands, renderCommandEncoderWithDescriptor: &*d]
         };
         let encoder = encoder.ok_or(Refused::Memory)?;
         self.encoder = Some(Encoder::Draw(encoder.clone(), target.key()));
+        if let Some((_, passes, _)) = self.watch.as_ref().filter(|w| into.is_none() && w.1 <= PLACES) {
+            // SAFETY: the pass has the buffer, which has 8 bytes at each place. 1 is to say only whether.
+            let () = unsafe { msg_send![&*encoder, setVisibilityResultMode: 1usize, offset: (passes - 1) * 8] };
+        }
         Ok(encoder)
     }
 
-    /// Fills all of a target: with a color, a depth from 0 to 1, a stencil value.
-    pub fn clear(&mut self, target: &Target, color: Option<[f64; 4]>, depth: Option<f64>, stencil: Option<u32>) -> Result<(), Refused> {
-        if color.iter().flatten().chain(&depth).any(|v| !v.is_finite()) {
+    /// Something that finds out whether anything is seen.
+    pub fn query(&mut self) -> Result<Query, Refused> {
+        Ok(Query { buffer: self.buffer(PLACES * 8)?, passes: 0, last: 0 })
+    }
+
+    /// Looks at what is drawn from now on. The query must not have been used before, and there is one at a time.
+    pub fn begin(&mut self, query: &Query) -> Result<(), Refused> {
+        if self.watch.is_some() || query.last != 0 || query.passes != 0 || !self.owns(&query.buffer) {
             return Err(Refused::Wrong);
         }
-        autoreleasepool(|_| self.pass(target, color, depth, stencil).map(drop))
+        self.end();
+        self.watch = Some((query.buffer.object.clone(), 0, 0));
+        Ok(())
+    }
+
+    /// Ends what [`begin`](Self::begin) has begun with the same query.
+    pub fn stop(&mut self, query: &mut Query) {
+        let Some((buffer, passes, last)) = self.watch.take() else { return };
+        self.end();
+        if Retained::as_ptr(&buffer) == Retained::as_ptr(&query.buffer.object) {
+            (query.passes, query.last) = (passes, last);
+            query.buffer.used.set(last);
+            query.buffer.written.set(last);
+        }
+    }
+
+    /// What a query found, if its work is done.
+    pub fn answer(&self, query: &Query) -> Option<bool> {
+        let is_done = self.owns(&query.buffer) && query.last <= self.progress.done();
+        // With too many passes it is not known, and what may be seen counts as seen.
+        is_done.then(|| query.passes > PLACES || query.buffer.bytes().iter().any(|b| *b != 0))
+    }
+
+    /// The number of the work that has all that was asked for so far, for [`is_done`](Self::is_done).
+    pub fn mark(&self) -> u64 {
+        self.sent + u64::from(self.commands.is_some())
+    }
+
+    /// Whether the work with this number is done.
+    pub fn is_done(&self, number: u64) -> bool {
+        self.progress.done() >= number
+    }
+
+    /// Fills all of a target: with colors, a depth from 0 to 1, a stencil value.
+    pub fn clear(&mut self, target: &Target, colors: &[Option<[f64; 4]>; COLORS], depth: Option<f64>, stencil: Option<u32>) -> Result<(), Refused> {
+        if colors.iter().flatten().flatten().chain(&depth).any(|v| !v.is_finite()) {
+            return Err(Refused::Wrong);
+        }
+        autoreleasepool(|_| self.pass(target, colors, depth, stencil).map(drop))
     }
 
     /// The work of a draw on an area of so many pixels, as far as it can be known before, or an error if it is
@@ -1365,8 +1801,13 @@ impl Gpu {
         let count = match d.vertices {
             Vertices::Row { count, .. } | Vertices::Listed { count, .. } => count,
         };
-        let vertices = d.pipeline.work[0].max(16).saturating_mul(count.into());
-        let work = vertices.saturating_add(d.pipeline.work[1].max(1).saturating_mul(pixels));
+        let all = u64::from(count).saturating_mul(d.instances.into());
+        let own = d.pipeline.needs.work;
+        let vertices = own[0].max(16).saturating_mul(all);
+        let work = vertices.saturating_add(own[1].max(1).saturating_mul(pixels));
+        if all > MOST_INSTANCED {
+            return Err(Refused::Memory);
+        }
         if self.vertices.0.elapsed() >= Duration::from_secs(1) {
             self.vertices = (Instant::now(), 0);
         }
@@ -1380,16 +1821,39 @@ impl Gpu {
 
     /// Draws. Every vertex that is read has to be in its buffer.
     pub fn draw(&mut self, d: &Draw) -> Result<(), Refused> {
-        let setup = &d.pipeline.setup;
-        let (width, height) = d.target.size().ok_or(Refused::Wrong)?;
-        let fits = setup.has_color == d.target.color.is_some() && setup.has_depth == d.target.depth.is_some() && setup.inputs.len() == d.sources.len();
-        if !fits || d.cull > 2 {
+        self.run(d, None)
+    }
+
+    /// Writes what the vertices make into the buffer `to`, from byte `at` on, a multiple of 4, and at most `len` bytes. It is
+    /// the one with the number `which` of those that the program writes. The pipeline is one that captures, and there is no target.
+    pub fn capture(&mut self, d: &Draw, which: u32, to: &mut Buffer, at: usize, len: usize) -> Result<(), Refused> {
+        let fits = at % 4 == 0 && at.checked_add(len).is_some_and(|end| end <= to.len) && self.owns(to);
+        if !fits || d.pipeline.needs.strides.len() <= which as usize {
             return Err(Refused::Wrong);
         }
+        self.run(d, Some((which, to, at, len)))
+    }
+
+    fn run(&mut self, d: &Draw, capture: Option<(u32, &mut Buffer, usize, usize)>) -> Result<(), Refused> {
+        let (setup, needs) = (&d.pipeline.setup, &d.pipeline.needs);
+        let is_empty = d.target.colors.iter().all(Option::is_none) && d.target.depth.is_none();
+        let (width, height, samples) = if capture.is_some() && is_empty { (1, 1, 1) } else { d.target.size().ok_or(Refused::Wrong)? };
+        let pixels = |t: &Option<(&Texture, Spot)>| t.map(|t| t.0.plan.pixels);
+        let colors = setup.colors.iter().zip(&d.target.colors).all(|(a, b)| a.map(|c| c.pixels) == pixels(b));
+        let fits = colors && setup.depth == pixels(&d.target.depth) && setup.samples == samples && setup.inputs.len() == d.sources.len();
+        if !fits || d.cull > 2 || setup.captures != capture.is_some() {
+            return Err(Refused::Wrong);
+        }
+        if d.instances == 0 {
+            return Ok(());
+        }
         for stage in 0..2 {
-            let (own, cubes) = (d.textures[stage], &d.pipeline.cubes[stage]);
-            let kinds = own.len() == cubes.len() && own.iter().zip(cubes).all(|(t, cube)| t.0.kind == if *cube { Kind::Cube } else { Kind::Flat });
-            if !kinds || d.constants[stage].len() != d.pipeline.registers[stage] as usize * 4 {
+            let (own, samplers) = (d.textures[stage], &needs.samplers[stage]);
+            let kinds = own.len() == samplers.len() && own.iter().zip(samplers).all(|(t, s)| t.0.fits(*s));
+            let (blocks, sizes) = (d.blocks[stage], &needs.blocks[stage]);
+            let reaches = |(b, at): &(&Buffer, usize), size: &u32| at % 256 == 0 && at.saturating_add(*size as usize) <= b.len;
+            let blocks = blocks.len() == sizes.len() && blocks.iter().zip(sizes).all(|(b, size)| self.owns(b.0) && reaches(b, size));
+            if !kinds || !blocks || d.constants[stage].len() != needs.registers[stage] as usize * 4 {
                 return Err(Refused::Wrong);
             }
         }
@@ -1401,13 +1865,17 @@ impl Gpu {
                 if offset % if wide { 4 } else { 2 } != 0 || !self.owns(buffer) {
                     return Err(Refused::Wrong);
                 }
-                buffer.highest(offset, count as usize, wide).ok_or(Refused::Wrong)?
+                self.settle(buffer)?;
+                // Only strips are cut at the last number.
+                let cuts = matches!(d.shape, Shape::LineStrip | Shape::TriangleStrip);
+                buffer.highest(offset, count as usize, wide, cuts).ok_or(Refused::Wrong)?
             }
         };
         for (fetch, source) in setup.inputs.iter().zip(d.sources) {
             let ok = match source {
                 Source::Value(_) => fetch.stride == 0,
                 Source::Buffer(buffer, offset) => {
+                    let last = if fetch.every > 0 { (d.instances - 1) / fetch.every } else { last };
                     let end = u64::from(last) * u64::from(fetch.stride) + u64::from(fetch.format.bytes()) + (*offset).min(MOST) as u64;
                     self.owns(buffer) && fetch.stride != 0 && offset % 4 == 0 && *offset <= buffer.len && end <= buffer.len as u64
                 }
@@ -1430,7 +1898,7 @@ impl Gpu {
         if vw <= 0.0 || vh <= 0.0 {
             return Ok(());
         }
-        let work = self.judge(d, u64::from(right - x) * u64::from(bottom - y))?;
+        let work = self.judge(d, u64::from(right - x) * u64::from(bottom - y) * u64::from(samples))?;
         autoreleasepool(|_| {
             self.step(1, 0)?;
             // Memory for constants may hand over what there is, so it comes first.
@@ -1442,12 +1910,13 @@ impl Gpu {
                 }
             }
             let open = match &self.encoder {
-                Some(Encoder::Draw(encoder, key)) if *key == d.target.key() => Some(encoder.clone()),
+                Some(Encoder::Draw(encoder, key)) if *key == d.target.key() && capture.is_none() => Some(encoder.clone()),
                 _ => None,
             };
             let encoder = match open {
                 Some(encoder) => encoder,
-                None => self.pass(&d.target, None, None, None)?,
+                None if capture.is_some() => self.empty_pass()?,
+                None => self.pass(&d.target, &[None; COLORS], None, None)?,
             };
             let e = &*encoder;
             // Only now, as the memory or the pass may have handed over what was before.
@@ -1477,6 +1946,16 @@ impl Gpu {
                         (_, None) => msg_send![e, setFragmentBytes: at, length: len, atIndex: 0usize],
                         (_, Some((b, _))) => msg_send![e, setFragmentBuffer: &**b, offset: 0usize, atIndex: 0usize],
                     }
+                    let own = if stage == 0 { Stage::Vertex } else { Stage::Fragment };
+                    for (i, (buffer, offset)) in d.blocks[stage].iter().enumerate() {
+                        buffer.used.set(now);
+                        let place = block_slot(own, i as u32) as usize;
+                        if stage == 0 {
+                            let () = msg_send![e, setVertexBuffer: &*buffer.object, offset: *offset, atIndex: place];
+                        } else {
+                            let () = msg_send![e, setFragmentBuffer: &*buffer.object, offset: *offset, atIndex: place];
+                        }
+                    }
                     for (i, (texture, sampler)) in d.textures[stage].iter().enumerate() {
                         if stage == 0 {
                             let () = msg_send![e, setVertexTexture: &*texture.object, atIndex: i];
@@ -1499,10 +1978,25 @@ impl Gpu {
                         }
                     }
                 }
-                let shape = d.shape as usize;
+                if let Some((which, to, at, len)) = &capture {
+                    let (first, count) = match d.vertices {
+                        Vertices::Row { first, count } => (first, count),
+                        Vertices::Listed { count, .. } => (0, count),
+                    };
+                    // The program writes nothing after the last of these.
+                    let what: [u32; 4] = [first, count, *which, u32::try_from(len / 4).unwrap_or(0)];
+                    let [how, place] = CAPTURE_SLOTS.map(|s| s as usize);
+                    let () = msg_send![e, setVertexBytes: what.as_ptr().cast::<c_void>(), length: 16usize, atIndex: how];
+                    let () = msg_send![e, setVertexBuffer: &*to.object, offset: *at, atIndex: place];
+                    to.used.set(now);
+                    to.written.set(now);
+                    to.highest.borrow_mut().clear();
+                }
+                let (shape, instances) = (d.shape as usize, d.instances as usize);
                 match d.vertices {
                     Vertices::Row { first, count } => {
-                        let () = msg_send![e, drawPrimitives: shape, vertexStart: first as usize, vertexCount: count as usize];
+                        let () =
+                            msg_send![e, drawPrimitives: shape, vertexStart: first as usize, vertexCount: count as usize, instanceCount: instances];
                     }
                     Vertices::Listed { buffer, offset, count, wide } => {
                         buffer.used.set(now);
@@ -1512,13 +2006,37 @@ impl Gpu {
                             indexCount: count as usize,
                             indexType: usize::from(wide),
                             indexBuffer: &*buffer.object,
-                            indexBufferOffset: offset
+                            indexBufferOffset: offset,
+                            instanceCount: instances
                         ];
                     }
                 }
             }
+            if capture.is_some() {
+                // What comes next may read it.
+                self.end();
+            }
             Ok(())
         })
+    }
+
+    /// A pass that draws on nothing.
+    fn empty_pass(&mut self) -> Result<Object, Refused> {
+        self.step(ENCODER, 1)?;
+        self.end();
+        let commands = self.commands()?;
+        let class = class(c"MTLRenderPassDescriptor").ok_or(Refused::Memory)?;
+        // SAFETY: a pass without pictures needs a size and a number of samples.
+        let encoder: Option<Object> = unsafe {
+            let d: Object = msg_send![class, renderPassDescriptor];
+            let () = msg_send![&*d, setRenderTargetWidth: 1usize];
+            let () = msg_send![&*d, setRenderTargetHeight: 1usize];
+            let () = msg_send![&*d, setDefaultRasterSampleCount: 1usize];
+            msg_send![&*commands, renderCommandEncoderWithDescriptor: &*d]
+        };
+        let encoder = encoder.ok_or(Refused::Memory)?;
+        self.encoder = Some(Encoder::Draw(encoder.clone(), Target::default().key()));
+        Ok(encoder)
     }
 }
 
@@ -1594,8 +2112,8 @@ impl<T> Carry<T> {
     }
 }
 
-/// The functions `vs` and `fs` of a text.
-fn functions(device: &AnyObject, source: &str) -> Result<(Object, Object), String> {
+/// The functions `vs` and `fs` of a text, and `tf` if it captures.
+fn functions(device: &AnyObject, source: &str, captures: bool) -> Result<(Object, Object, Option<Object>), String> {
     let options = new(c"MTLCompileOptions").ok_or("there is no compiler")?;
     let source = string(source);
     let mut error: *mut AnyObject = ptr::null_mut();
@@ -1614,7 +2132,7 @@ fn functions(device: &AnyObject, source: &str) -> Result<(Object, Object), Strin
         let found: Option<Object> = unsafe { msg_send![&*library, newFunctionWithName: &*name] };
         found.ok_or_else(|| "the program has no entry".into())
     };
-    Ok((function("vs")?, function("fs")?))
+    Ok((function("vs")?, function("fs")?, if captures { Some(function("tf")?) } else { None }))
 }
 
 /// A pipeline for a setup that was checked.
@@ -1624,11 +2142,16 @@ fn pipeline(device: &AnyObject, vertex: &AnyObject, fragment: &AnyObject, setup:
     let d = new(c"MTLRenderPipelineDescriptor").ok_or_else(none)?;
     let mut error: *mut AnyObject = ptr::null_mut();
     // SAFETY: setters of descriptors with numbers that were checked: formats, steps (0 for the same
-    // everywhere, 1 for each vertex), factors and operations. There are 31 places for
+    // everywhere, 1 for each vertex, 2 for instances), factors and operations. There are 31 places for
     // attributes and buffers, and at most 8 + 16 are in use.
     let object: Option<Object> = unsafe {
         let () = msg_send![&*d, setVertexFunction: vertex];
-        let () = msg_send![&*d, setFragmentFunction: fragment];
+        if setup.captures {
+            let () = msg_send![&*d, setRasterizationEnabled: false];
+        } else {
+            let () = msg_send![&*d, setFragmentFunction: fragment];
+        }
+        let () = msg_send![&*d, setRasterSampleCount: setup.samples as usize];
         if !setup.inputs.is_empty() {
             let vertices = new(c"MTLVertexDescriptor").ok_or_else(none)?;
             let attributes: Object = msg_send![&*vertices, attributes];
@@ -1642,18 +2165,24 @@ fn pipeline(device: &AnyObject, vertex: &AnyObject, fragment: &AnyObject, setup:
                 let () = msg_send![&*attribute, setBufferIndex: buffer];
                 let layout = at(&layouts, buffer).ok_or_else(none)?;
                 let () = msg_send![&*layout, setStride: if f.stride == 0 { 16usize } else { f.stride as usize }];
-                let () = msg_send![&*layout, setStepFunction: usize::from(f.stride != 0)];
-                let () = msg_send![&*layout, setStepRate: usize::from(f.stride != 0)];
+                let (step, rate) = match (f.stride, f.every) {
+                    (0, _) => (0usize, 0usize),
+                    (_, 0) => (1, 1),
+                    (_, n) => (2, n as usize),
+                };
+                let () = msg_send![&*layout, setStepFunction: step];
+                let () = msg_send![&*layout, setStepRate: rate];
             }
             let () = msg_send![&*d, setVertexDescriptor: &*vertices];
         }
-        if setup.has_color {
-            let colors: Object = msg_send![&*d, colorAttachments];
-            let color = at(&colors, 0).ok_or_else(none)?;
-            let () = msg_send![&*color, setPixelFormat: RGBA8];
-            let mask = setup.mask.iter().fold(0usize, |m, on| m << 1 | usize::from(*on));
+        let colors: Object = msg_send![&*d, colorAttachments];
+        for (i, one) in setup.colors.iter().enumerate() {
+            let Some(one) = one else { continue };
+            let color = at(&colors, i).ok_or_else(none)?;
+            let () = msg_send![&*color, setPixelFormat: one.pixels.code()];
+            let mask = one.mask.iter().fold(0usize, |m, on| m << 1 | usize::from(*on));
             let () = msg_send![&*color, setWriteMask: mask];
-            if let Some(b) = setup.blend {
+            if let Some(b) = one.blend {
                 let n = |v: u8| usize::from(v);
                 let () = msg_send![&*color, setBlendingEnabled: true];
                 let () = msg_send![&*color, setRgbBlendOperation: n(b.color[0])];
@@ -1664,9 +2193,11 @@ fn pipeline(device: &AnyObject, vertex: &AnyObject, fragment: &AnyObject, setup:
                 let () = msg_send![&*color, setDestinationAlphaBlendFactor: n(b.alpha[2])];
             }
         }
-        if setup.has_depth {
-            let () = msg_send![&*d, setDepthAttachmentPixelFormat: DEPTH_STENCIL];
-            let () = msg_send![&*d, setStencilAttachmentPixelFormat: DEPTH_STENCIL];
+        if let Some(pixels) = setup.depth {
+            let () = msg_send![&*d, setDepthAttachmentPixelFormat: pixels.code()];
+            if pixels.has_stencil() {
+                let () = msg_send![&*d, setStencilAttachmentPixelFormat: pixels.code()];
+            }
         }
         msg_send![device, newRenderPipelineStateWithDescriptor: &*d, error: &mut error]
     };
@@ -1722,6 +2253,8 @@ fn why(error: *mut AnyObject) -> String {
     }
 }
 
+#[cfg(test)]
+mod drawing;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1782,15 +2315,15 @@ mod tests {
     #[test]
     fn many_small_steps_are_handed_over() {
         let Some(mut gpu) = gpu(&Trouble::default()) else { return };
-        let texture = gpu.texture(Kind::Flat, 1, 1, 1).unwrap();
-        let target = Target { color: Some((&texture, Spot::default())), depth: None };
+        let texture = gpu.texture(Form::Flat, 1, 1, 1).unwrap();
+        let target = Target::color(&texture, Spot::default());
         for _ in 0..STEPS {
-            gpu.clear(&target, Some([0.0; 4]), None, None).unwrap();
+            gpu.clear(&target, &[Some([0.0; 4]); COLORS], None, None).unwrap();
         }
         assert!(gpu.sent >= ENCODER as u64 - 1, "clears: {}", gpu.sent);
         let before = gpu.sent;
         for _ in 0..STEPS {
-            gpu.upload(&texture, Spot::default(), [0, 0, 1, 1], &[1; 4]).unwrap();
+            gpu.upload(&texture, Spot::default(), [0, 0, 1, 1], 1, &[1; 4]).unwrap();
         }
         assert!(gpu.sent > before, "uploads");
         assert!(gpu.bytes() <= (UNDER_WAY as usize + 2) * STEPS * LEAST);
@@ -1803,13 +2336,13 @@ mod tests {
         let Some(mut gpu) = gpu(&Trouble::default()) else { return };
         // Together far more than one may have.
         for _ in 0..12 {
-            let texture = gpu.texture(Kind::Flat, 8192, 4096, 1).unwrap();
+            let texture = gpu.texture(Form::Flat, 8192, 4096, 1).unwrap();
             assert!(gpu.bytes() <= MOST);
             drop(texture);
         }
-        let _one = gpu.texture(Kind::Flat, 8192, 8192, 1).unwrap();
-        let _two = gpu.texture(Kind::Flat, 8192, 8192, 1).unwrap();
-        assert_eq!(gpu.texture(Kind::Flat, 8192, 8192, 1).err(), Some(Refused::Memory));
+        let _one = gpu.texture(Form::Flat, 8192, 8192, 1).unwrap();
+        let _two = gpu.texture(Form::Flat, 8192, 8192, 1).unwrap();
+        assert_eq!(gpu.texture(Form::Flat, 8192, 8192, 1).err(), Some(Refused::Memory));
         assert!(!gpu.is_lost());
     }
 
@@ -1852,7 +2385,7 @@ mod tests {
     }
 
     /// Those that take slots or hang come one after the other, as there are few in the process.
-    static SLOTS: Mutex<()> = Mutex::new(());
+    pub(super) static SLOTS: Mutex<()> = Mutex::new(());
 
     #[test]
     fn a_site_has_one_compiler_at_a_time() {
@@ -1896,15 +2429,15 @@ mod tests {
         let Some(mut one) = gpu(&site) else { return };
         let mut two = Gpu::open(&[Trouble::default(), site.clone()]).unwrap();
         let mut other = Gpu::open(&[Trouble::default(), others]).unwrap();
-        let texture = two.texture(Kind::Flat, 4, 4, 1).unwrap();
-        two.clear(&Target { color: Some((&texture, Spot::default())), depth: None }, Some([0.0; 4]), None, None).unwrap();
+        let texture = two.texture(Form::Flat, 4, 4, 1).unwrap();
+        two.clear(&Target::color(&texture, Spot::default()), &[Some([0.0; 4]); COLORS], None, None).unwrap();
         let sent = two.sent;
         // As if work of the first one had hung.
         one.progress.ended(1, false, true);
         assert!(one.is_lost() && two.is_lost() && !other.is_lost());
         assert_eq!(two.flush(), Err(Refused::Lost));
         assert_eq!(two.sent, sent, "nothing was handed over");
-        assert_eq!(two.clear(&Target { color: Some((&texture, Spot::default())), depth: None }, None, None, None), Err(Refused::Lost));
+        assert_eq!(two.clear(&Target::color(&texture, Spot::default()), &[None; COLORS], None, None), Err(Refused::Lost));
         assert!(two.program(&crate::shader::filler()).is_err());
         assert_eq!(one.finish(), Err(Refused::Lost));
         other.finish().unwrap();

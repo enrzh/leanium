@@ -14,8 +14,9 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use lean_dom::Document;
+use lean_dom::{Document, NodeId};
 
+use crate::canvas::{CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics};
 use crate::codecache::{self, CodeCache, CodeCacheKey};
 use crate::error::{JsError, JsErrorKind};
 use crate::event_loop::{self, Activity, IdleState};
@@ -31,6 +32,8 @@ use crate::runtime::{JsConfig, JsRuntime, MemoryPressure};
 use crate::sockets::{self, SocketEvent, SocketMessage, SocketOrder, SocketRequest, Ticket};
 use crate::state::Shared;
 use crate::streams::Piece;
+use crate::webgl::{GlAnswer, GlAttributes, GlData};
+use crate::worker_canvas::{Canvases, WorkerCanvases};
 
 #[path = "service.rs"]
 pub(crate) mod service;
@@ -587,6 +590,7 @@ struct Luggage {
     trusted: TrustedTypes,
     service: bool,
     shared: bool,
+    canvases: Option<WorkerCanvases>,
 }
 
 fn start(
@@ -600,6 +604,9 @@ fn start(
     config.max_old_space = Some(shared.limits.worker_heap);
     config.semi_space = Some(config.semi_space.unwrap_or(1 << 20).min(1 << 20));
     config.max_array_buffers = config.max_array_buffers.min(shared.limits.worker_heap * 2);
+    // They are not counted with those of the page.
+    config.limits.canvas_total_pixels /= 4;
+    config.limits.canvases /= 4;
     let gone = || "the worker has ended".to_owned();
     let worker = workers.running.get_mut(&id).ok_or_else(gone)?;
     // The host is not borrowed: `worker_script` has returned.
@@ -615,6 +622,7 @@ fn start(
             ports.group.insert(given.unwrap_or_default()).clone()
         }
     };
+    let canvases = shared.host.borrow_mut().worker_canvases();
     worker.who = Some(who(id, &source.url));
     let luggage = Luggage {
         handle: worker.handle.clone(),
@@ -633,6 +641,7 @@ fn start(
         trusted,
         service: false,
         shared: false,
+        canvases,
     };
     // V8 measures its limit from where the isolate is made; the rest is for
     // native code below that. Only what is touched takes memory.
@@ -1042,6 +1051,7 @@ struct WorkerHost {
     unix_origin: Option<f64>,
     group: Option<BroadcastGroup>,
     trusted: TrustedTypes,
+    canvases: Canvases,
 }
 
 impl WorkerHost {
@@ -1186,6 +1196,51 @@ impl JsHost for WorkerHost {
     fn unix_time_origin(&mut self) -> Option<f64> {
         self.unix_origin
     }
+    fn draws_canvas(&mut self) -> bool {
+        self.canvases.is_there()
+    }
+    fn canvas_open(&mut self, id: CanvasId, _: Option<NodeId>, width: u32, height: u32) -> bool {
+        self.canvases.host().is_some_and(|h| h.canvas_open(id, width, height))
+    }
+    fn canvas_draw(&mut self, id: CanvasId, commands: Vec<CanvasCommand>) {
+        if let Some(host) = self.canvases.host() {
+            host.canvas_draw(id, commands);
+        }
+    }
+    fn canvas_close(&mut self, id: CanvasId) {
+        if let Some(host) = self.canvases.host() {
+            host.canvas_close(id);
+        }
+    }
+    fn canvas_read(&mut self, id: CanvasId, area: [u32; 4]) -> Option<Vec<u8>> {
+        self.canvases.host()?.canvas_read(id, area)
+    }
+    fn canvas_write(&mut self, id: CanvasId, area: [u32; 4], pixels: &[u8]) {
+        if let Some(host) = self.canvases.host() {
+            host.canvas_write(id, area, pixels);
+        }
+    }
+    fn canvas_encode(&mut self, id: CanvasId, kind: &str, quality: Option<f64>) -> Option<(String, Vec<u8>)> {
+        self.canvases.host()?.canvas_encode(id, kind, quality)
+    }
+    fn canvas_decode(&mut self, id: CanvasId, file: &[u8], max_pixels: usize) -> Option<(u32, u32)> {
+        self.canvases.host()?.canvas_decode(id, file, max_pixels)
+    }
+    fn measure_text(&mut self, text: &str, font: &CanvasFont) -> Option<CanvasTextMetrics> {
+        self.canvases.host()?.measure_text(text, font)
+    }
+    fn draws_webgl(&mut self) -> bool {
+        self.canvases.has_webgl()
+    }
+    fn webgl_open(&mut self, id: CanvasId, width: u32, height: u32, attributes: GlAttributes) -> Option<[u32; 2]> {
+        self.canvases.host()?.webgl_open(id, width, height, attributes)
+    }
+    fn webgl(&mut self, id: CanvasId, call: u32, numbers: &[f64], data: GlData) -> GlAnswer {
+        self.canvases.host().map_or(GlAnswer::None, |h| h.webgl(id, call, numbers, data))
+    }
+    fn webgl_show(&mut self, id: CanvasId) -> bool {
+        self.canvases.host().is_some_and(|h| h.webgl_show(id))
+    }
 }
 
 /// The thread of a worker.
@@ -1235,6 +1290,7 @@ fn live(luggage: Luggage) -> Result<(), JsError> {
         unix_origin: luggage.unix_origin,
         group: luggage.group,
         trusted: luggage.trusted,
+        canvases: Canvases::new(luggage.canvases),
     };
     let mut js = JsRuntime::for_worker(
         luggage.config,
@@ -1304,6 +1360,7 @@ fn live(luggage: Luggage) -> Result<(), JsError> {
             }
             IdleState::Idle => None,
         };
+        js.sweep_canvases();
         // It has closed itself: whoever started it is to know now, not when something comes.
         if ended() {
             break;
