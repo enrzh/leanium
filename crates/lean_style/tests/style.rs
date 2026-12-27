@@ -3073,6 +3073,7 @@ fn values_as_scripts_see_them() {
         ("text-underline-offset", "0.25em", "4px"),
         ("-webkit-text-stroke", "2px red", "2px rgb(255, 0, 0)"),
         ("-webkit-text-fill-color", "currentcolor", "rgb(0, 0, 0)"),
+        ("-webkit-text-security", "disc", "disc"),
         ("touch-action", "pan-y pan-x", "pan-x pan-y"),
         ("resize", "vertical", "vertical"),
         ("perspective", "2em", "32px"),

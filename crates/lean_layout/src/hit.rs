@@ -254,7 +254,7 @@ pub(crate) fn pairs(shown: &str, source: &str, st: &ComputedStyle) -> Vec<(usize
         out.push((i, at(rest)));
         let mut chars = rest.chars();
         if let Some(s) = chars.next() {
-            if s != c && st.text.text_transform != TextTransform::None {
+            if s != c && crate::shown_case(st) != TextTransform::None {
                 more = s.to_uppercase().count() - 1;
             }
         }

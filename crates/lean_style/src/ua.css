@@ -128,7 +128,7 @@ dialog:popover-open { display: block }
 [popover] { position: fixed; inset: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: .25em; overflow: auto; background: Canvas; color: CanvasText }
 /* The top layer. */
 dialog:modal, [popover]:popover-open { -lean-overlay: 1 !important }
-::placeholder { color: rgb(117, 117, 117); direction: inherit !important; writing-mode: inherit !important; text-orientation: inherit !important }
+::placeholder { color: rgb(117, 117, 117); -webkit-text-security: none; direction: inherit !important; writing-mode: inherit !important; text-orientation: inherit !important }
 ::backdrop { display: block; position: fixed; inset: 0; -lean-overlay: 1 !important }
 dialog::backdrop { background: rgba(0, 0, 0, .1) }
 [popover]:popover-open::backdrop { pointer-events: none !important; background: transparent }

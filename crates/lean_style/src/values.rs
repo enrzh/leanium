@@ -207,6 +207,8 @@ keywords! {
     }
     /// `-webkit-font-smoothing`.
     FontSmoothing { Auto = "auto", None = "none", Antialiased = "antialiased", SubpixelAntialiased = "subpixel-antialiased", }
+    /// `-webkit-text-security`.
+    TextSecurity { None = "none", Disc = "disc", Circle = "circle", Square = "square", }
     /// `print-color-adjust`.
     PrintColorAdjust { Economy = "economy", Exact = "exact", }
     /// `forced-color-adjust`.

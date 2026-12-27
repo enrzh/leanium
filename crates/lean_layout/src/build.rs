@@ -1812,9 +1812,13 @@ impl<'a> Builder<'a> {
         let Some(buf) = self.buf() else { return NONE };
         let start = buf.text.len();
         let changed;
-        let text = match st.text_transform {
-            TextTransform::None => text,
-            t => {
+        let text = match (letters::mask(&self.styles[style as usize]), st.text_transform) {
+            (Some(mask), _) => {
+                changed = letters::masked(text, mask, !collapses(ws));
+                &changed
+            }
+            (None, TextTransform::None) => text,
+            (None, t) => {
                 let before = before.or(buf.text.chars().next_back());
                 let lang = st.lang.as_ref().map_or("", |l| l);
                 changed = letters::transform(text, t, before, lang, !collapses(ws));
@@ -3066,6 +3070,7 @@ pub fn same_boxes(a: &ComputedStyle, b: &ComputedStyle) -> bool {
         && s.white_space == t.white_space
         && s.text_transform == t.text_transform
         && (s.lang == t.lang || s.text_transform == TextTransform::None)
+        && letters::mask(a) == letters::mask(b)
         && s.quotes == t.quotes
         && s.writing_mode == t.writing_mode
         && s.border_collapse == t.border_collapse

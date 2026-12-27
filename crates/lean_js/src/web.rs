@@ -1117,7 +1117,7 @@ static CSS_NAMES: &str = "\
     -webkit-appearance -webkit-backdrop-filter -webkit-box-orient -webkit-box-shadow \
     -webkit-font-smoothing -webkit-line-clamp -webkit-mask -webkit-mask-image \
     -webkit-overflow-scrolling -webkit-tap-highlight-color -webkit-text-fill-color \
-    -webkit-text-size-adjust -webkit-text-stroke -webkit-transform -webkit-transition \
+    -webkit-text-security -webkit-text-size-adjust -webkit-text-stroke -webkit-transform -webkit-transition \
     -webkit-user-select \
     animation-range animation-range-end animation-range-start baseline-source block-ellipsis \
     border-block-end-color border-block-end-style border-block-end-width \

@@ -230,6 +230,9 @@ pub(crate) fn needed(doc: &Document, styles: &StyleMap, roots: &[NodeId]) -> Vec
         });
         if let Some(i) = slot {
             uses[i].characters.add(text, style.text.text_transform);
+            if let Some(mask) = lean_layout::mask(style) {
+                uses[i].characters.insert(mask);
+            }
         }
     };
     let mut look = |node: NodeId, style: Option<&Rc<ComputedStyle>>| {

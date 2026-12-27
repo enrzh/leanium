@@ -2188,7 +2188,7 @@ impl PageSession<'_> {
         let mut row: Option<&lean_layout::FieldLine> = None;
         // Where the characters of the value are in what is shown. `text-transform` can make
         // several of one, or none; a dot stands for each of a password.
-        let case = if e.kind == TextKind::Password { TextTransform::None } else { st.text.text_transform };
+        let case = if e.kind == TextKind::Password { TextTransform::None } else { lean_layout::shown_case(st) };
         let lang = st.text.lang.as_ref().map_or("", |l| l);
         let mut lengths = lean_layout::shown_lengths(text, case, lang);
         let (mut rest, mut end) = (shown.chars(), 0);

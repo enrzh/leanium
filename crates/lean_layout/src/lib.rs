@@ -114,7 +114,7 @@ use lean_style::{
 pub use apart::{Apart, Moving, Split, Stays};
 pub use hit::{FieldLine, HitResult, ScrollBox, TextPosition};
 pub use lean_paint::{Point, Rect};
-pub use letters::shown_lengths;
+pub use letters::{mask, shown_case, shown_lengths};
 pub use marked::Mark;
 pub use places::{BoxIndex, ElementBox};
 pub use skip::layout_near;

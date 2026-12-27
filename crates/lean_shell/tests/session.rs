@@ -258,6 +258,11 @@ fn the_caret_is_right_in_a_text_of_another_length() {
             p.type_text("|");
             assert_eq!(p.eval("i.value"), value.replacen(before, &format!("{before}|"), 1));
         }
+        p.eval("i.blur(); i.type = 'text'; i.lang = 'de'; i.style.webkitTextSecurity = 'disc'; i.value = 'ßß ab'; 1");
+        let x = p.eval("wide('\u{2022}\u{2022}\u{2022}')").parse::<f32>().unwrap();
+        p.click(x + 1.0, 8.0);
+        p.type_text("|");
+        assert_eq!(p.eval("const it = i.value; i.style.webkitTextSecurity = ''; it"), "ßß |ab");
         // The selection is as long as what is seen.
         p.eval("i.blur(); i.type = 'text'; i.lang = 'de'; i.style.textTransform = 'uppercase'; i.value = 'aßb'; 1");
         p.eval("i.focus(); 1");

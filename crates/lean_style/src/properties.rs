@@ -711,6 +711,8 @@ longhands! {
         "-webkit-tap-highlight-color" tap_highlight_color: Color = Color::TRANSPARENT, TapHighlightColor, p::color;
         /// How the edges of letters are drawn.
         "-webkit-font-smoothing" font_smoothing: FontSmoothing = FontSmoothing::Auto, FontSmoothing, p::font_smoothing;
+        /// What is shown for each character, so that nobody can read along.
+        "-webkit-text-security" text_security: TextSecurity = TextSecurity::None, TextSecurity, p::text_security;
     }
 
     ;

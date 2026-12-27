@@ -1,6 +1,6 @@
 //! `text-transform`, and characters that are shown as others.
 
-use lean_style::TextTransform;
+use lean_style::{ComputedStyle, TextSecurity, TextTransform};
 
 /// Half-width katakana from U+FF61 on in full width.
 const KATAKANA: &str = "。「」、・ヲァィゥェォャュョッーアイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン\u{3099}\u{309A}";
@@ -69,6 +69,31 @@ pub fn shown_lengths<'a>(
             _ => 1,
         }
     })
+}
+
+/// What is shown for each character if `-webkit-text-security` hides them.
+pub fn mask(st: &ComputedStyle) -> Option<char> {
+    match st.fine().text_security {
+        TextSecurity::None => None,
+        TextSecurity::Disc => Some('\u{2022}'),
+        TextSecurity::Circle => Some('\u{25E6}'),
+        TextSecurity::Square => Some('\u{25A0}'),
+    }
+}
+
+/// The `text-transform` that shows: none if there is a [`mask`].
+pub fn shown_case(st: &ComputedStyle) -> TextTransform {
+    match mask(st) {
+        None => st.text.text_transform,
+        Some(_) => TextTransform::None,
+    }
+}
+
+/// The text with a mask. White space stays as it is where it collapses or ends a line, so
+/// that there is still one character for each.
+pub fn masked(text: &str, mask: char, spaces: bool) -> String {
+    let stays = |c: char| c == '\n' || (!spaces && matches!(c, ' ' | '\t' | '\r' | '\x0C'));
+    text.chars().map(|c| if stays(c) { c } else { mask }).collect()
 }
 
 /// Whether `lang` is a language or a variety of it.

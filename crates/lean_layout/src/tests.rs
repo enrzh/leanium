@@ -844,6 +844,17 @@ fn text_transform_and_generated_content() {
     assert_eq!(p.lines(), ["<1>STRASSE!"]);
 }
 
+#[test]
+fn text_that_is_hidden_from_others() {
+    let p = raw(
+        "<!DOCTYPE html><style>div{-webkit-text-security:disc;text-transform:uppercase}</style>
+         <body><div>stra\u{df}e  1</div><div style='white-space:pre;-webkit-text-security:square'>a b</div>
+         <div><b style='-webkit-text-security:none'>x</b><i style='-webkit-text-security:circle'>y</i></div>",
+    );
+    let dots = "\u{2022}".repeat(6) + " \u{2022}";
+    assert_eq!(p.lines(), [dots.as_str(), "\u{25A0}\u{25A0}\u{25A0}", "X\u{25E6}"]);
+}
+
 // ----- floats -----
 
 #[test]

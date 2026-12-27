@@ -325,6 +325,7 @@ keyword_parsers! {
     line_break: LineBreak, font_kerning: FontKerning, optical_sizing: OpticalSizing,
     font_variant_alternates: FontVariantAlternates,
     font_variant_position: FontVariantPosition, font_variant_emoji: FontVariantEmoji, font_smoothing: FontSmoothing,
+    text_security: TextSecurity,
     print_color_adjust: PrintColorAdjust, forced_color_adjust: ForcedColorAdjust, interpolate_size: InterpolateSize,
     text_box_trim: TextBoxTrim, resize: Resize, overflow_anchor: OverflowAnchor, field_sizing: FieldSizing,
     backface_visibility: BackfaceVisibility, transform_style: TransformStyle, transform_box: TransformBox,
