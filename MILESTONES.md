@@ -107,7 +107,7 @@ Frames and canvas are drawn, too. Older reference sets still show them empty (`t
 | WebGL | experiment, off by default | Without `--webgl` or the setting `getContext('webgl')` returns null (`crates/lean_shell/tests/webgl_off.rs`). With it `leanium-gpu` draws both versions, also for `OffscreenCanvas` and in workers, a fenced process (`lean_gpu`, not built yet), also for page processes: `crates/lean_gpu/tests/gpu.rs`, `crates/lean_shell/tests/webgl.rs`, `crates/lean_window/tests/page_webgl.rs`. |
 | Service workers, shared workers | partly | Service workers: `lean_shell/src/service.rs`. `SharedWorker` (`service/shared.rs`, `lean_shell/tests/shared_workers.rs`, `lean_window/tests/page_shared_workers.rs`): one for the documents of an origin in a partition, not for `data:` URLs and not from `about:` documents. |
 | DevTools protocol | later | No code. `--js-console` and `--stats` are the only inspection tools. Not a criterion, see "Scope". |
-| Extensions | later | No code. Not a criterion, see "Scope". |
+| Extensions | partly, not built | Manifest version 3 from a folder or a file, off until allowed: `lean_window/src/ext`, see "Extensions" in `ARCHITECTURE.md`; `crates/lean_shell/tests/extensions.rs`, `crates/lean_window/tests/extensions.rs`. Popup, side panel, `captureVisibleTab`, `onAuthRequired`, clicks on notifications, shortcuts by the key and kept scripts are written but not built. No `nativeMessaging`, no store. Not a criterion, see "Scope". |
 | Process isolation | partly | `leanium-window --page-processes`, an experiment that is off by default: a page in a fenced process without network and profile (`leanium-page`, `lean_ipc`; `crates/lean_window/tests/page_{process,ui,sockets,media,frames}.rs`). Frames of other sites have processes of their own. Cookies for scripts, storage, databases and answers in parts and also last words, `BroadcastChannel` and service workers are written but not built (`page_{storage,streams,ends,services}.rs`), as are long pages, icons and what a crashed page says (`page_gaps.rs`), see "Processes" in `ARCHITECTURE.md`. By default all pages share one process. |
 | web-platform-tests in CI | partly | `tools/lt wpt` runs and compares them (`tools/wpt/README.md`; first results in `tools/wpt/BASELINE.md`). There is no CI configuration. |
 
@@ -115,7 +115,7 @@ Frames and canvas are drawn, too. Older reference sets still show them empty (`t
 
 Leanium is a whole browser, engine and window together. Not decided by Enrico,
 but **assumed here**: settings, bookmarks and password storage belong to it, of
-which password storage is open; DevTools and extensions come later and are not a criterion.
+which password storage is open; DevTools and extensions are not a criterion.
 
 ## Criteria for the whole browser
 
@@ -170,7 +170,8 @@ Open:
 | Password storage | Saved in encrypted profiles after a question in the bar, offered on the same origin, filled after a click or a key; `lean_window/tests/passwords.rs`, not built or run yet. New ones are made for a field that wants one, from the system's random numbers; `about:passwords` lists, shows, copies, changes and deletes them, marks weak and reused ones, reads the CSV files of Chrome, Safari, Firefox and Bitwarden and writes one; `lean_window/tests/vault.rs`, not built or run yet either. Not in frames. |
 | GPU compositing | An experiment, see M3. |
 | Linux and Windows builds | No build or test elsewhere than macOS is recorded. `lean_sys` has Linux branches for memory and pressure, the window has Linux and Windows data-directory paths; the window clipboard and the allocator switch are macOS code. |
-| DevTools, extensions | No code; later, see "Scope". |
+| DevTools | See "Scope". |
+| Extensions | Written in part, see M4: no `nativeMessaging`, no store, no updates of them. |
 
 ## How to verify
 
