@@ -114,5 +114,5 @@ pub(crate) use navigate::{fetch_document, Piece};
 pub use origin::{Origin, ReferrerPolicy};
 pub(crate) use page::element_nonce;
 pub use page::PageSecurity;
-pub use permissions::{Permission, PermissionAsk, WantsPermission};
+pub use permissions::{Permission, PermissionAsk, WantsPermission, POINTER_HELD};
 pub(crate) use script::ScriptContext;

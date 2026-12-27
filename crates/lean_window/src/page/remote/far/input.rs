@@ -270,6 +270,8 @@ impl Far {
     /// Notes what the page is sent of the user.
     pub(in crate::page::remote) fn note(&mut self, number: u64, command: &Command) {
         let (point, kind) = match command {
+            // It is no place, and the page in front holds the pointer.
+            Command::Mouse { kind: MouseKind::Push, .. } => return,
             Command::Mouse { kind, point, mods } => {
                 self.pointer = (*point, *mods);
                 (*point, Some(*kind))
@@ -282,7 +284,7 @@ impl Far {
             _ => return,
         };
         let press = match kind {
-            Some(MouseKind::Move | MouseKind::Leave) => return,
+            Some(MouseKind::Move | MouseKind::Leave | MouseKind::Push) => return,
             Some(MouseKind::Down(button)) => {
                 self.downs.retain(|d| d.0 != button);
                 self.downs.push((button, number));

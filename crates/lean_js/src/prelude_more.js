@@ -481,7 +481,8 @@
     let said;
     internals.permissionAnswered = (id, answer) => {
       const settle = waiting.get(id);
-      waiting.delete(id);
+      // The pointer is held from now on, and the next answer says that it is over.
+      if (answer !== '\x01held') waiting.delete(id);
       settle?.(answer);
     };
     return {

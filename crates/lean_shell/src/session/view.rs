@@ -1343,15 +1343,15 @@ impl JsHost for LiveHost {
             }
             // Text can be copied for as long as the click lasts. What is longer than what a page
             // process may send is refused here too.
-            let (writes, fits) = match &ask {
-                PermissionAsk::WriteClipboard(text) => (true, text.len() <= lean_ipc::act::MAX_PASTE),
-                PermissionAsk::Files(text) => (false, text.len() <= lean_ipc::act::MAX_PASTE),
-                _ => (false, true),
+            let (spares, fits) = match &ask {
+                PermissionAsk::WriteClipboard(text) => (ask.spares_click(), text.len() <= lean_ipc::act::MAX_PASTE),
+                PermissionAsk::Files(text) | PermissionAsk::Share(text) => (false, text.len() <= lean_ipc::act::MAX_PASTE),
+                _ => (ask.spares_click(), true),
             };
             if !fits {
                 return false;
             }
-            if !is_free && !writes {
+            if !is_free && !spares {
                 services.touched = None;
             }
             services.page.security.asks_as(&ask)

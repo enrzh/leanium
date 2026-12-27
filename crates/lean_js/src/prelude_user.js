@@ -1,5 +1,82 @@
 
-  // ===== prelude_user.js: the screen that stays on, and where the user is =====
+  // ===== prelude_user.js: the screen that stays on, the pointer that is held, what the user
+  // hands on, and where he is =====
+
+  // The browser keeps the pointer in place and out of sight, until the page or the user has
+  // enough of it. While it does, all that the mouse does is for one element.
+  const pointerLock = () => pointerLock.made ??= (() => {
+    let element = null;
+    let number = 0;
+    const fire = (type) => native.task(() => dispatch(document, new Event(type, { bubbles: true, composed: true }), true));
+    const refused = (name, text) => {
+      fire('pointerlockerror');
+      return new DOMException(text, name);
+    };
+    const enter = (target, options, resolve, reject) => {
+      if (options?.unadjustedMovement) return reject(refused('NotSupportedError', 'the system tells no movement without its acceleration'));
+      if (!target.isConnected || target.ownerDocument !== document) return reject(refused('WrongDocumentError', 'the element is not in this document'));
+      if (target === element) {
+        fire('pointerlockchange');
+        return resolve();
+      }
+      let begun = false;
+      const id = permissions().hold(12, (answer) => {
+        if (answer !== null) {
+          begun = true;
+          (element = target, number = id);
+          fire('pointerlockchange');
+          return resolve();
+        }
+        if (!begun) return reject(refused('NotAllowedError', 'the user has to ask for it'));
+        // Another element may have it by now.
+        if (number !== id) return undefined;
+        (element = null, number = 0);
+        return fire('pointerlockchange');
+      }, target);
+      return id === 0 ? reject(refused('NotAllowedError', 'the user has to ask for it')) : undefined;
+    };
+    return {
+      element: () => element,
+      enter: (target, options) => new Promise((resolve, reject) => { enter(target, options, resolve, reject); }),
+      leave() {
+        if (element === null) return;
+        permissions().drop(number);
+        rare(8).permission(13, number);
+        (element = null, number = 0);
+        fire('pointerlockchange');
+      },
+    };
+  })();
+
+  // `navigator.share`: the menu of the system with the programs that take something.
+  const sharing = () => sharing.made ??= (() => {
+    let busy = false;
+    // `[title, address, text]`, or what is wrong with it.
+    const read = (data) => {
+      const { files, text, title, url } = data ?? {};
+      if (title === undefined && text === undefined && url === undefined && files === undefined) return 'there is nothing to share';
+      if (files?.length > 0) return 'files cannot be shared';
+      let address = '';
+      if (url !== undefined) {
+        try { address = new (the('URL'))(`${url}`, document.baseURI).href; } catch { return 'the address is not valid'; }
+        if (!/^https?:/.test(address)) return 'the address is not one of the web';
+      }
+      return [`${title ?? ''}`.replace(/[\r\n]+/g, ' '), address, `${text ?? ''}`];
+    };
+    return {
+      fits: (data) => typeof read(data) !== 'string',
+      async share(data) {
+        if (busy) throw new DOMException('something is being shared', 'InvalidStateError');
+        const all = read(data);
+        if (typeof all === 'string') throw new TypeError(all);
+        busy = true;
+        const answer = await permissions().ask(11, `${all[0]}\n${all[1]}\n${all[2]}`);
+        busy = false;
+        if (answer === null) throw new DOMException('the user has to ask for it', 'NotAllowedError');
+        if (answer !== '+') throw new DOMException('nothing was chosen', 'AbortError');
+      },
+    };
+  })();
 
   section('WakeLock WakeLockSentinel', () => {
     // Those that are held. The browser knows of one for all, by its number.

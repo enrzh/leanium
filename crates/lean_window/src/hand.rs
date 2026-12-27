@@ -71,6 +71,7 @@ pub fn act(command: &Command) -> Option<Act> {
                 MouseKind::Leave => (1, 0),
                 MouseKind::Down(button) => (2, button),
                 MouseKind::Up(button) => (3, button),
+                MouseKind::Push => (4, 0),
             };
             Act::Mouse { kind, button, point: *point, mods: bits(*mods) }
         }
@@ -129,6 +130,7 @@ pub fn command(act: Act) -> Command {
                 0 => MouseKind::Move,
                 2 => MouseKind::Down(button),
                 3 => MouseKind::Up(button),
+                4 => MouseKind::Push,
                 _ => MouseKind::Leave,
             };
             Command::Mouse { kind, point, mods: mods(m) }
@@ -181,6 +183,9 @@ pub(crate) fn asked(what: u8, title: String, body: String) -> PermissionAsk {
         // Which film it is only the page has to know.
         8 => PermissionAsk::Small(Some(NodeId::DOCUMENT)),
         9 => PermissionAsk::Small(None),
+        10 => PermissionAsk::Share(body),
+        11 => PermissionAsk::Pointer(Some(NodeId::DOCUMENT)),
+        12 => PermissionAsk::Pointer(None),
         _ => PermissionAsk::Notify { title, body },
     }
 }
@@ -233,6 +238,8 @@ pub fn tell(update: Update) -> Option<Tell> {
                 PermissionAsk::Place => (6, String::new(), String::new()),
                 PermissionAsk::Files(text) => (7, String::new(), text),
                 PermissionAsk::Small(film) => (if film.is_some() { 8 } else { 9 }, String::new(), String::new()),
+                PermissionAsk::Share(text) => (10, String::new(), text),
+                PermissionAsk::Pointer(element) => (if element.is_some() { 11 } else { 12 }, String::new(), String::new()),
                 PermissionAsk::StayAwake(on) => (if on { 4 } else { 5 }, String::new(), String::new()),
             };
             Tell::Permission { number: wish.number, what, title, body }

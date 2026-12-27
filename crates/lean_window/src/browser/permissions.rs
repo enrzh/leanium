@@ -216,6 +216,8 @@ impl Browser {
                 let answer = if from_loading { Some(None) } else { self.heed_files(index, number, origin, words, now).map(Some) };
                 return answer.into_iter().for_each(|a| self.answer_wish(index, from_loading, number, a));
             }
+            PermissionAsk::Pointer(element) => return self.heed_pointer(index, from_loading, number, element.is_some(), now),
+            PermissionAsk::Share(words) => return self.heed_share(index, from_loading, number, &words, now),
             PermissionAsk::Small(film) => return self.heed_small(index, from_loading, number, &origin, film.is_some(), now),
             PermissionAsk::StayAwake(on) => return self.stay_awake(index, from_loading, number, on),
             PermissionAsk::Notify { title, body } => {

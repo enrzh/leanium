@@ -7,7 +7,7 @@
 //! all around let it (see `fullscreen`). The user is asked in the name of the page then, which
 //! has let the frame do that.
 
-pub use lean_js::{Permission, PermissionAsk};
+pub use lean_js::{Permission, PermissionAsk, POINTER_HELD};
 
 use super::{Judge, PageSecurity};
 
@@ -32,6 +32,7 @@ impl PageSecurity {
             PermissionAsk::StayAwake(_) => self.allows_waking(),
             PermissionAsk::Place => self.allows_place(),
             PermissionAsk::Notifications | PermissionAsk::Notify { .. } | PermissionAsk::Files(_) | PermissionAsk::Small(_) => true,
+            PermissionAsk::Pointer(_) | PermissionAsk::Share(_) => true,
         };
         let url = lean_style::Url::parse(&self.origin().to_string()).ok()?;
         let web = matches!(url.scheme(), "http" | "https") && super::is_trustworthy(&url);

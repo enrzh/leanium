@@ -67,6 +67,8 @@ mod copy;
 mod dialogs;
 mod files;
 mod handles;
+mod held;
+pub use held::Share;
 mod drag;
 mod leave;
 mod list;
@@ -205,6 +207,9 @@ pub struct Options {
     /// Whoever has the window shows a print dialog, see [`Browser::take_print`]. Without it a page
     /// that is printed is saved as a PDF file.
     pub prints: bool,
+    /// The same for the menu with the programs that something can be handed to, see
+    /// [`Browser::take_share`]. Without it nothing is.
+    pub shares: bool,
     /// Opens a file that was saved, if the user wants that; without it none is opened.
     pub file_opener: Option<FileOpener>,
     /// Asks the user for files that a form is to send.
@@ -278,6 +283,7 @@ impl Default for Options {
             downloads: None,
             file_opener: None,
             prints: false,
+            shares: false,
             chooser: None,
             folders: None,
             saver: None,
@@ -885,6 +891,8 @@ pub struct Browser {
     /// The picture that is to be copied.
     copy: copy::State,
     notices: permissions::State,
+    /// The pointer that a page holds, and what one hands on.
+    held: held::State,
     /// Pages that did not come.
     trouble: trouble::State,
     /// The bookmark bar.
@@ -1104,6 +1112,7 @@ impl Browser {
             menu: menu::State::default(),
             copy: copy::State::default(),
             notices: permissions::State::default(),
+            held: held::State::default(),
             trouble: trouble::State::default(),
             marks: marks::State::default(),
             sounds: sound::State::default(),
@@ -2134,12 +2143,14 @@ impl Browser {
         if !on {
             // The releases go to others.
             self.down.clear();
+            self.release_pointer();
         }
     }
 
     /// Nothing fills the screen any more. The page is told, not asked, and
     /// needs a new click to begin again.
     pub fn leave_fullscreen(&mut self) {
+        self.release_pointer();
         let Some((page, _)) = self.full.take() else { return };
         self.toolbar_dirty = true;
         if let Some(s) = self.tabs.iter_mut().filter_map(|t| t.shown.as_mut()).find(|s| s.page.id == page) {
@@ -2341,6 +2352,7 @@ impl Browser {
         self.tend_outside(now);
         self.tend_sounds(now);
         self.tend_print();
+        self.tend_share();
         self.tend_question(now);
         if self.downloads.has_news() {
             self.listing &= !self.downloads.is_empty();
@@ -3260,6 +3272,10 @@ impl Browser {
 
     /// The pointer moved to a point of the window (CSS px).
     pub fn pointer_moved(&mut self, x: f32, y: f32) {
+        // It stands still, whatever the system says; see [`Self::pointer_pushed`].
+        if self.holds_pointer() {
+            return;
+        }
         self.pointer = (x, y);
         if self.move_drag(Instant::now()) || self.point_at_menu() {
             return;
@@ -3782,7 +3798,7 @@ impl Browser {
             return true;
         }
         // The page does not see this one, so it cannot keep the user in.
-        if *key == Key::Escape && (self.is_escaping(again, now) || self.fullscreen().is_some()) {
+        if *key == Key::Escape && (self.is_escaping(again, now) || self.fullscreen().is_some() || self.holds_pointer()) {
             self.escaped = Some(now);
             self.escape();
             return true;

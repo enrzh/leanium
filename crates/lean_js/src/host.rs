@@ -1831,6 +1831,15 @@ pub enum PermissionAsk {
     /// one, not any more, with the number of the first. The answer comes when it is over, and at once if
     /// it is refused.
     Small(Option<NodeId>),
+    /// To keep the pointer where it is and out of sight from now on, so that this element hears
+    /// how far the user moves the mouse, or, without one, not any more, with the number of the first.
+    /// The first answer is [`POINTER_HELD`], the next one comes when it is over; there is only
+    /// that if it is refused.
+    Pointer(Option<NodeId>),
+    /// To hand something to another program that the user chooses: the title, the address and the
+    /// text, with a line for each of the first two. The answer is `+`, or `-` if he has
+    /// chosen none.
+    Share(String),
     /// To know where the user is. The answer has the latitude, longitude, accuracy, altitude and
     /// its accuracy, heading, speed and time in milliseconds, with a space between them and `-`
     /// for what is not known. It is empty if nothing is.
@@ -1851,11 +1860,19 @@ pub enum PermissionAsk {
     },
 }
 
+/// The answer to [`PermissionAsk::Pointer`] when it begins.
+pub const POINTER_HELD: &str = "\u{1}held";
+
 impl PermissionAsk {
+    /// Whether it leaves the last click for something else, such as filling the screen too.
+    pub fn spares_click(&self) -> bool {
+        matches!(self, PermissionAsk::WriteClipboard(_) | PermissionAsk::Pointer(_))
+    }
+
     /// Whether it may be asked for although the user has not just done something.
     pub fn is_free(&self) -> bool {
         match self {
-            PermissionAsk::Notify { .. } | PermissionAsk::StayAwake(_) | PermissionAsk::Place | PermissionAsk::Small(None) => true,
+            PermissionAsk::Notify { .. } | PermissionAsk::StayAwake(_) | PermissionAsk::Place | PermissionAsk::Small(None) | PermissionAsk::Pointer(None) => true,
             // Only the dialogs need a click.
             PermissionAsk::Files(text) => !matches!(text.split('\n').next(), Some("open" | "save" | "folder")),
             _ => false,

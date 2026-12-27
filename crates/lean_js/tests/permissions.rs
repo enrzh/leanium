@@ -103,6 +103,58 @@ fn text_is_put_on_the_clipboard_after_a_click() {
 }
 
 #[test]
+fn an_element_holds_the_pointer() {
+    let (mut js, host) = runtime(Permission::Denied);
+    let begin = "said = []; b = document.getElementById('b'); hold = () => b.requestPointerLock().then(() => said.push('held'), (e) => said.push(e.name));
+        for (const t of ['change', 'error']) document[`onpointerlock${t}`] = () => said.push(t + (document.pointerLockElement?.id ?? '')); hold()";
+    eval(&mut js, begin);
+    check(&mut js, &[("said.sort().join()", "NotAllowedError,error")]);
+    assert!(host.1.borrow().is_empty());
+    click(&mut js);
+    eval(&mut js, "said = []; hold()");
+    let (number, what) = host.1.borrow_mut().remove(0);
+    assert_eq!(what, PermissionAsk::Pointer(Some(node(&js, "button"))));
+    check(&mut js, &[("said.join() + document.pointerLockElement", "null")]);
+    js.permission_answered(number, Some(lean_js::POINTER_HELD));
+    js.run_until_idle(Duration::from_millis(50));
+    check(&mut js, &[("said.sort().join()", "changeb,held"), ("document.pointerLockElement === b", "true")]);
+    // The user has enough of it.
+    js.permission_answered(number, None);
+    js.run_until_idle(Duration::from_millis(50));
+    check(&mut js, &[("said.at(-1)", "change"), ("document.pointerLockElement", "null")]);
+    // Script has, and the click still counts for something else.
+    click(&mut js);
+    eval(&mut js, "said = []; hold()");
+    let number = host.1.borrow_mut().remove(0).0;
+    js.permission_answered(number, Some(lean_js::POINTER_HELD));
+    eval(&mut js, "document.exitPointerLock(); document.exitPointerLock()");
+    assert_eq!(std::mem::take(&mut *host.1.borrow_mut()), [(number, PermissionAsk::Pointer(None))]);
+    js.permission_answered(number, None);
+    check(&mut js, &[("said.sort().join()", "change,change,held"), ("document.pointerLockElement", "null")]);
+    eval(&mut js, "said = []; document.createElement('p').requestPointerLock().catch((e) => said.push(e.name)); b.requestPointerLock({ unadjustedMovement: true }).catch((e) => said.push(e.name))");
+    check(&mut js, &[("said.filter((s) => s !== 'error').join()", "WrongDocumentError,NotSupportedError")]);
+}
+
+#[test]
+fn something_is_handed_to_another_program() {
+    let (mut js, host) = runtime(Permission::Denied);
+    let begin = "said = []; share = (d) => navigator.share(d).then(() => said.push('done'), (e) => said.push(e.name)); share({ title: 'a' }); share({}); share({ url: 'mailto:x' })";
+    eval(&mut js, begin);
+    check(&mut js, &[
+        ("said.sort().join()", "InvalidStateError,InvalidStateError,NotAllowedError"),
+        ("[{}, undefined, { url: '/x' }, { text: '' }, { url: 'file:///x' }, { files: [1] }].map((d) => navigator.canShare(d)).join()", "false,false,true,true,false,false"),
+    ]);
+    for (answer, name) in [(Some("+"), "done"), (Some("-"), "AbortError"), (None, "NotAllowedError")] {
+        click(&mut js);
+        eval(&mut js, "said = []; share({ title: 'a\\nb', text: 'c\\nd', url: 'x?y' })");
+        let (number, what) = host.1.borrow_mut().remove(0);
+        assert_eq!(what, PermissionAsk::Share("a b\nhttps://example.com/x?y\nc\nd".into()));
+        js.permission_answered(number, answer);
+        check(&mut js, &[("said.join()", name)]);
+    }
+}
+
+#[test]
 fn a_frame_asks_for_the_screen_and_the_place_alone() {
     let (mut js, host) = runtime(Permission::Granted);
     let doc = lean_dom::parse_html(b"<p>x", None);

@@ -36,6 +36,7 @@ mod caret;
 mod drag;
 pub(super) use drag::Drags;
 mod editable;
+mod held;
 mod pull;
 mod sight;
 use sight::lines;
@@ -74,6 +75,8 @@ pub enum MouseKind {
     Down(u8),
     /// A button went up.
     Up(u8),
+    /// The mouse was moved while a page holds the pointer: the point is how far.
+    Push,
 }
 
 /// The list of a `<select>`.
@@ -208,6 +211,8 @@ pub(super) struct Input {
     pub(super) hosted: editable::Hosted,
     /// What is dragged.
     pub(super) drags: Drags,
+    /// The element that holds the pointer.
+    pub(super) hold: held::Hold,
 }
 
 impl Input {
@@ -467,6 +472,9 @@ impl PageSession<'_> {
         // Positions have to be those of the document as it is now.
         if self.is_dirty() {
             self.refresh();
+        }
+        if self.mouse_held(kind, point, mods) {
+            return;
         }
         let old = std::mem::replace(&mut self.input.point, point);
         let moved = old != point;

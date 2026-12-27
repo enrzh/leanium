@@ -21,12 +21,12 @@ use lean_window::updates::{self, Stay, Trial};
 use lean_window::{offscreen, Browser, House, Options, Placement, Recovery, Thrown, Wish};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
-use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, StartCause, TouchPhase, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, Ime, MouseButton, MouseScrollDelta, StartCause, TouchPhase, WindowEvent};
 use winit::event_loop::{
     ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy, OwnedDisplayHandle,
 };
 use winit::keyboard::{Key as WinitKey, NamedKey, PhysicalKey};
-use winit::window::{CursorIcon, Fullscreen, Theme, Window, WindowId};
+use winit::window::{CursorGrabMode, CursorIcon, Fullscreen, Theme, Window, WindowId};
 
 #[cfg(target_os = "macos")]
 mod mac;
@@ -263,6 +263,7 @@ fn parse_args() -> Result<Args, String> {
     }
     a.options.windows = a.script.is_none();
     a.options.prints = cfg!(target_os = "macos") && a.script.is_none();
+    a.options.shares = a.options.prints;
     a.options.private = a.incognito;
     if a.script.is_some() {
         // Whoever works at this computer has something else on it.
@@ -456,6 +457,8 @@ struct Open {
     /// Everything is shown so many points further down, below the bars of the system.
     down: f64,
     cursor: CursorIcon,
+    /// A page holds the pointer: it is out of sight, and does not move.
+    holds: bool,
     /// Files of other programs over the window.
     drops: drops::Drops,
     /// The caret, while there is one and input methods may compose text.
@@ -724,6 +727,7 @@ impl App {
             watch: None,
             down: 0.0,
             cursor: CursorIcon::Default,
+            holds: false,
             drops: drops::Drops::default(),
             caret: None,
             period,
@@ -820,6 +824,11 @@ impl App {
         if let Some(at) = self.windows.iter().position(|o| o.window.id() == id) {
             let mut o = self.windows.remove(at);
             o.window.set_visible(false);
+            if o.holds {
+                // It would stand still for all other programs, too.
+                let _ = o.window.set_cursor_grab(CursorGrabMode::None);
+                o.window.set_cursor_visible(true);
+            }
             o.browser.close();
         }
     }
@@ -1082,6 +1091,21 @@ impl Open {
             }
         }
         #[cfg(target_os = "macos")]
+        if let Some(share) = o.browser.take_share() {
+            // The window can have another scale than the display.
+            let by = f64::from(scale_of(&o.window, app.args.scale)) / o.window.scale_factor();
+            let at = (f64::from(share.at.0) * by, f64::from(share.at.1) * by + o.down);
+            let text = if share.text.is_empty() { &share.title } else { &share.text };
+            let (done, proxy) = (share.done.clone(), app.proxy.clone());
+            let tell = move |chosen| {
+                *done.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(chosen);
+                let _ = proxy.send_event(Wake);
+            };
+            if !lean_sys::share(&o.window, at, text, &share.url, Box::new(tell.clone())) {
+                tell(false);
+            }
+        }
+        #[cfg(target_os = "macos")]
         if o.down > 0.0 && o.browser.fullscreen().is_some() {
             o.make_room();
         }
@@ -1149,6 +1173,17 @@ impl Open {
         if cursor != o.cursor {
             o.window.set_cursor(cursor);
             o.cursor = cursor;
+        }
+        // A script never takes the pointer.
+        let holds = app.runner.is_none() && o.browser.holds_pointer();
+        if holds != o.holds {
+            let grab = if holds { CursorGrabMode::Locked } else { CursorGrabMode::None };
+            if o.window.set_cursor_grab(grab).is_ok() || !holds {
+                o.window.set_cursor_visible(!holds);
+                o.holds = holds;
+            } else {
+                o.browser.leave_fullscreen();
+            }
         }
         if o.browser.needs_frame() {
             if now >= o.frame_due {
@@ -1235,6 +1270,16 @@ impl ApplicationHandler<Wake> for App {
     fn new_events(&mut self, _: &ActiveEventLoop, _: StartCause) {}
 
     fn user_event(&mut self, _: &ActiveEventLoop, _: Wake) {}
+
+    /// The system tells of the mouse twice: this is how far it was moved, also when the pointer
+    /// stays where it is.
+    fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
+        if let DeviceEvent::MouseMotion { delta } = event {
+            if let Some(o) = self.windows.iter_mut().find(|o| o.holds) {
+                o.browser.pointer_pushed(delta);
+            }
+        }
+    }
 
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         if let WindowEvent::RedrawRequested = event {

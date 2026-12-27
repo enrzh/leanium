@@ -1777,6 +1777,15 @@ fn permission(scope: Scope, args: Args, mut rv: Ret) {
             PermissionAsk::Small(Some(film))
         }
         10 => PermissionAsk::Small(None),
+        11 => {
+            let Some(text) = to_text(scope, args.get(2)) else { return };
+            PermissionAsk::Share(text)
+        }
+        12 => {
+            let Some(element) = node_arg(scope, args.get(2)) else { return };
+            PermissionAsk::Pointer(Some(element))
+        }
+        13 => PermissionAsk::Pointer(None),
         4 => {
             let Some(text) = to_text(scope, args.get(2)) else { return };
             PermissionAsk::WriteClipboard(text)
@@ -1791,7 +1800,7 @@ fn permission(scope: Scope, args: Args, mut rv: Ret) {
         if !shared.state.borrow().live.activation(now).1 {
             return rv.set_bool(false);
         }
-        if !matches!(ask, PermissionAsk::WriteClipboard(_)) {
+        if !ask.spares_click() {
             crate::frames::use_activation(&shared);
         }
     }

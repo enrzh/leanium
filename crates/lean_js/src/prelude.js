@@ -1105,7 +1105,7 @@
     defineHandlers([HTMLElement.prototype, SVGElement.prototype, Document.prototype, window], handlerNames);
     defineHandlers([window], listFilter([...each(windowEvents)], (type) => !handlerNames.includes(type)));
   }
-  defineHandlers([Document.prototype], ['readystatechange', 'visibilitychange']);
+  defineHandlers([Document.prototype], ['readystatechange', 'visibilitychange', 'pointerlockchange', 'pointerlockerror']);
   defineHandlers([Document.prototype, Element.prototype], ['fullscreenchange', 'fullscreenerror']);
 
   section('AbortSignal AbortController', () => {
@@ -1592,6 +1592,8 @@
       get wakeLock() { the('WakeLock'); return values.wakeLock; }
       get permissions() { the('Permissions'); return values.permissions; }
       get storage() { the('StorageManager'); return values.storageManager; }
+      canShare(data = undefined) { return sharing().fits(data); }
+      share(data = undefined) { return sharing().share(data); }
       sendBeacon(url, data = null) { return net().beacon(url, data); }
       vibrate() { return false; }
     }

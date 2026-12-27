@@ -364,9 +364,18 @@ impl PageHandle {
         *address = inbox.clone();
     }
 
-    fn request(&self, request: Request) -> u64 {
+    fn request(&self, mut request: Request) -> u64 {
         let mut s = self.mailbox.lock();
         s.news = true;
+        // How far the mouse was moved adds up.
+        if let Request::Session(Command::Mouse { kind: MouseKind::Push, point, mods }) = &mut request {
+            if let Some((_, Request::Session(Command::Mouse { kind: MouseKind::Push, point: old, mods: with }))) = s.requests.back() {
+                if with == mods {
+                    *point = (point.0 + old.0, point.1 + old.1);
+                    s.requests.pop_back();
+                }
+            }
+        }
         if let Request::Session(new) = &request {
             // Only the latest of these counts, if nothing happened between.
             let moves = |c: &Command| matches!(c, Command::Mouse { kind: MouseKind::Move, .. });

@@ -2012,7 +2012,7 @@
     attachShadow(init) { return attachShadow(this, init); },
     get assignedSlot() { return native.assignedSlot(this); },
     requestFullscreen(options = undefined) { return fullscreen().enter(this, options); },
-    requestPointerLock() {},
+    requestPointerLock(options = undefined) { return pointerLock().enter(this, options); },
   });
   reflect.string(Element.prototype, 'slot');
   tokenProperty(Element.prototype, 'part', 'part');
@@ -2117,12 +2117,12 @@
 
   // ----- fullscreen -----
 
-  const fullscreenIn = (root) => {
-    const now = rare(8).fullscreen(0);
+  const seenIn = (now, root) => {
     if (now === null || !now.isConnected) return null;
     const seen = native.retarget(now, root);
     return seen.getRootNode() === root ? seen : null;
   };
+  const fullscreenIn = (root) => seenIn(rare(8).fullscreen(0), root);
   const fullscreen = () => fullscreen.made ??= (() => {
     // Promises until the host says what has become of it: `[element or null, resolve, reject]`.
     let waiting = [];
@@ -2460,7 +2460,7 @@
     get adoptedStyleSheets() { return adoptedBy(this).proxy; },
     set adoptedStyleSheets(v) { adoptedBy(this).replace(v); },
     get fullscreenElement() { return fullscreenIn(this); },
-    get pointerLockElement() { return null; },
+    get pointerLockElement() { return seenIn(pointerLock.made?.element() ?? null, this); },
     elementFromPoint(x, y) { return elementsAt(this, x, y, true)[0] ?? null; },
     elementsFromPoint(x, y) { return elementsAt(this, x, y, false); },
     getSelection: () => getSelection(),
@@ -3759,11 +3759,11 @@
     get visibilityState() { return inert.has(this) ? 'hidden' : 'visible'; },
     get hidden() { return inert.has(this); },
     get fullscreenElement() { return fullscreenIn(this); },
+    get pointerLockElement() { return seenIn(pointerLock.made?.element() ?? null, this); },
     get fullscreenEnabled() { return this === document && rare(8).fullscreen(1); },
     // Made with the first film that goes there.
     get pictureInPictureElement() { return this === document ? internals.small?.film() ?? null : null; },
     get pictureInPictureEnabled() { return this === document; },
-    get pointerLockElement() { return null; },
     get activeElement() {
       if (inert.has(this)) return null;
       const active = native.focused(0);
@@ -3892,6 +3892,7 @@
     queryCommandSupported(name) { return rare(7).edit(7, `${name}`); },
     queryCommandEnabled(name) { return this === document && internals.canCommand(`${name}`); },
     exitFullscreen() { return fullscreen().leave(this); },
+    exitPointerLock() { if (this === document) pointerLock.made?.leave(); },
     async exitPictureInPicture() {
       the('PictureInPictureWindow');
       return internals.small.leave();

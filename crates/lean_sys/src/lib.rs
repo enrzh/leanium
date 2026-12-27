@@ -79,6 +79,8 @@ mod pressure;
 #[cfg(all(feature = "probe", target_os = "macos"))]
 pub mod probe;
 pub mod shader;
+#[cfg(target_os = "macos")]
+mod share;
 mod sheet;
 pub mod sound;
 mod spelling;
@@ -138,6 +140,8 @@ pub use zone::time_zone;
 pub use power::keep_screen_on;
 #[cfg(target_os = "macos")]
 pub use print::{print_sheets, DrawSheet};
+#[cfg(target_os = "macos")]
+pub use share::{share, Chosen};
 pub use stage::{close_small, show_playing, show_small, small_plays, take_stage_keys, NowPlaying, StageKey};
 pub use trouble::Trouble;
 pub use wait::wait_readable;

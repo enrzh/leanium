@@ -2496,6 +2496,7 @@ impl<'a> PageSession<'a> {
             Command::Permission { number, answer } if self.answer_frame(number, &answer) => {}
             Command::Permission { number, answer } => {
                 self.end_small(number);
+                self.hold_pointer(number, answer.as_deref());
                 self.stir(|js| js.permission_answered(number, answer.as_deref()));
             }
             Command::Print { keep } => self.print(Some(now), keep),
@@ -2654,6 +2655,7 @@ impl<'a> PageSession<'a> {
         let wants = std::mem::take(&mut self.view.borrow_mut().wants);
         for wish in wants {
             self.note_small(&wish);
+            self.note_pointer(&wish);
             self.updates.push(Update::Permission(Box::new(wish)));
         }
         self.follow_sheets();

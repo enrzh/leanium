@@ -27,11 +27,12 @@ pub const MAX_NOTICE: usize = 1024;
 /// Those of [`Tell::Permission`] with a long text.
 const COPIES: u8 = 3;
 const FILES: u8 = 7;
+const SHARE: u8 = 10;
 /// How many it is for, see `hand.rs` in `lean_window`.
-const ASKS: u8 = 10;
+const ASKS: u8 = 13;
 
 fn longest(what: u8) -> usize {
-    if matches!(what, COPIES | FILES) { MAX_PASTE } else { MAX_NOTICE }
+    if matches!(what, COPIES | FILES | SHARE) { MAX_PASTE } else { MAX_NOTICE }
 }
 
 /// Shift, control, alt and meta, one bit each.
