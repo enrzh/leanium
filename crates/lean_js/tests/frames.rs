@@ -51,6 +51,34 @@ fn check_inside(js: &mut JsRuntime, id: FrameId, cases: &[(&str, &str)]) {
 }
 
 #[test]
+fn builtin_text_across_frames() {
+    let (mut js, id, _) = framed(HOME, "");
+    inside(&mut js, id, "window.user = (x) => x + 1");
+    check(
+        &mut js,
+        &[
+            ("String(inner.Event)", "function Event() { [native code] }"),
+            (
+                "inner.Function.prototype.toString.call(URL)",
+                "function URL() { [native code] }",
+            ),
+            (
+                "Function.prototype.toString.call(inner.user)",
+                "(x) => x + 1",
+            ),
+            (
+                "Object.getOwnPropertyDescriptor(inner, 'self').get() === inner",
+                "true",
+            ),
+            (
+                "Object.getOwnPropertyDescriptor(inner, 'navigator').get() === inner.navigator",
+                "true",
+            ),
+        ],
+    );
+}
+
+#[test]
 fn same_origin_documents_reach_each_other() {
     let (mut js, id, _) = framed(HOME, "<p id=q class=x>inside</p>");
     check(

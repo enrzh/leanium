@@ -1181,6 +1181,23 @@ fn typing_stays_cheap_for_pages_with_scripts() {
     });
 }
 
+#[test]
+fn builtin_text_and_window_attributes_in_the_bridge() {
+    with("<script>const widthGetter = Object.getOwnPropertyDescriptor(window, 'innerWidth').get</script>", |p| {
+        assert_eq!(p.eval("String(print)"), "function print() { [native code] }");
+        assert_eq!(
+            p.eval("String(Object.getOwnPropertyDescriptor(Document.prototype, 'hidden').get)"),
+            "function get hidden() { [native code] }"
+        );
+        p.eval("window.outerWidth = 17");
+        p.send(Command::Resize(Viewport { width: 413.0, height: 400.0, device_pixel_ratio: 1.0 }));
+        assert_eq!(
+            p.eval("[widthGetter(), innerWidth, outerWidth, Object.getOwnPropertyDescriptor(window, 'innerWidth').get === widthGetter].join()"),
+            "413,413,17,true"
+        );
+    });
+}
+
 /// Sheets for another window are fetched when it has that size.
 #[test]
 fn media_sheets_after_a_resize() {

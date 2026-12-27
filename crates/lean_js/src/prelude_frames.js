@@ -192,6 +192,11 @@
           const copy = { ...d, configurable: true };
           if ('value' in copy) copy.value = same(peer, key);
           else if (key === 'window') copy.get = () => view;
+          else if ((key === 'self' || key === 'frames') && d.get) {
+            copy.get = getOwnPropertyDescriptor({
+              get [key]() { return mapped(apply(d.get, this, [])); },
+            }, key).get;
+          }
           return copy;
         },
         defineProperty(_, key, d) {

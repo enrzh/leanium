@@ -79,11 +79,7 @@
     return answer;
   };
   define(window, {
-    window, self: window, frames: window,
-    fetch,
-    screenX: 0, screenY: 0, screenLeft: 0, screenTop: 0,
-    crossOriginIsolated: false,
-    opener: null, status: '',
+    window, fetch,
     getComputedStyle, getSelection, CSS,
     matchMedia: (media) => new (the('MediaQueryList'))(only, `${media}`),
     scrollTo(...args) { scroll(null, false, args); },
@@ -141,14 +137,23 @@
   }), true);
   // Nobody else can answer for these.
   const isLoopback = /^(?:(?:.+\.)?localhost\.?|127(?:\.\d+){3}|\[::1\])$/;
-  // What depends on the page's URL and the embedder's settings. A context from
-  // a snapshot is made without them and gets them from `configure`.
-  const applyEnvironment = () => define(window, {
-    innerWidth, innerHeight, outerWidth: innerWidth, outerHeight: innerHeight,
-    devicePixelRatio: pixelRatio,
-    origin: ownOrigin, isSecureContext: parts.protocol !== 'http:' || isLoopback.test(parts.hostname),
+  let secureContext = false;
+  // Read the bindings updated by configure and by the shell on resize.
+  const replaceable = {
+    get self() { return window; }, get frames() { return window; },
+    get opener() { return null; }, get status() { return ''; },
+    get screenX() { return 0; }, get screenY() { return 0; },
+    get screenLeft() { return 0; }, get screenTop() { return 0; },
+    get innerWidth() { return innerWidth; }, get innerHeight() { return innerHeight; },
+    get outerWidth() { return innerWidth; }, get outerHeight() { return innerHeight; },
+    get devicePixelRatio() { return pixelRatio; },
+    get origin() { return ownOrigin; },
+  };
+  for (const name of each(ownKeys(replaceable))) windowAttribute(name, true, replaceable);
+  define(window, {
+    get crossOriginIsolated() { return false; },
+    get isSecureContext() { return secureContext; },
   });
-  applyEnvironment();
   exposeCanvas();
   // Threads that share memory make a clock of any precision. Without
   // cross-origin isolation, which there is not, the constructor is hidden. V8
@@ -163,15 +168,17 @@
   // for a snapshot, which has no URL, stays open for both.
   const finish = () => {
     settle();
-    if (workerPort !== undefined) return work().enterWorker(workerPort, workerName);
+    if (workerPort !== undefined) {
+      secureContext = parts.protocol !== 'http:' || isLoopback.test(parts.hostname);
+      return work().enterWorker(workerPort, workerName);
+    }
     settleServices();
     const trustedOrigin = (origin) => {
       if (begins(origin, 'https:')) return true;
       return begins(origin, 'http:') && isLoopback.test(native.url(origin)?.[5] ?? '');
     };
-    credentialsEnabled = (parts.protocol === 'file:' || trustedOrigin(ownOrigin)) &&
+    secureContext = credentialsEnabled = (parts.protocol === 'file:' || trustedOrigin(ownOrigin)) &&
       listEvery(ancestorOrigins(), trustedOrigin);
-    defineProperty(window, 'isSecureContext', { value: credentialsEnabled });
     if (!credentialsEnabled) {
       delete window.Credential;
       delete window.CredentialsContainer;
@@ -193,7 +200,6 @@
     followClock();
     resetTiming();
     forgetSteps();
-    applyEnvironment();
     exposeCanvas();
     finish();
   };

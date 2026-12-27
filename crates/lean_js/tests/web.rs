@@ -472,6 +472,63 @@ fn microtasks_see_the_current_script() {
 }
 
 #[test]
+fn builtin_text_preserves_page_source() {
+    let (mut js, _) = page("");
+    let result = js.eval(
+        r#"(() => {
+          const text = Function.prototype.toString;
+          function pageFn( x ) { /* keep */ return x }
+          const bound = pageFn.bind(null);
+          Object.defineProperty(pageFn, 'name', { get() { throw 1 } });
+          const getter = Object.getOwnPropertyDescriptor;
+          const proxy = new Proxy(pageFn, { get() { throw 2 } });
+          Reflect.apply = Object.defineProperty = () => { throw 3 };
+          try { text.call(null); return false } catch (e) { if (!(e instanceof TypeError)) return false }
+          return text.call(pageFn) === 'function pageFn( x ) { /* keep */ return x }'
+            && text.call(proxy) === 'function () { [native code] }'
+            && text.call(bound) === 'function () { [native code] }'
+            && text.call(text) === 'function toString() { [native code] }'
+            && text.call(Event.prototype.preventDefault) === 'function preventDefault() { [native code] }'
+            && text.call(getter(Event.prototype, 'type').get) === 'function get type() { [native code] }'
+            && text.call(getter(window, 'screen').set) === 'function set screen() { [native code] }'
+            && String(AbortController) === 'function AbortController() { [native code] }';
+        })()"#,
+        "lean_js:prelude",
+    );
+    assert_eq!(result.unwrap().to_string(), "true");
+}
+
+#[test]
+fn window_attributes_keep_their_getters_until_replaced() {
+    let (mut js, _) = page("");
+    let result = run(
+        &mut js,
+        r#"(() => {
+          const own = Object.getOwnPropertyDescriptor;
+          const readOnly = 'customElements history navigator isSecureContext crossOriginIsolated trustedTypes crypto indexedDB localStorage sessionStorage cookieStore caches';
+          const replaceable = 'navigation locationbar menubar personalbar scrollbars statusbar toolbar status opener origin screen innerWidth innerHeight visualViewport screenX screenY outerWidth outerHeight devicePixelRatio clientInformation screenLeft screenTop scheduler performance frames self';
+          for (const list of [readOnly, replaceable]) for (const key of list.split(' ')) {
+            const d = own(window, key);
+            if (!d?.enumerable || !d.configurable || 'value' in d || d.get?.name !== 'get ' + key) return key;
+            const original = d.get.call(undefined);
+            if (original !== window[key] || own(window, key).get !== d.get) return key + ' read';
+            if (list === readOnly) {
+              if (d.set !== undefined || Reflect.set(window, key, 42)) return key + ' readonly';
+            } else {
+              if (d.set?.name !== 'set ' + key) return key + ' setter';
+              window[key] = 42;
+              const after = own(window, key);
+              if (!after.writable || !after.enumerable || !after.configurable ||
+                  after.value !== 42 || d.get() !== original) return key + ' replace';
+            }
+          }
+          return 'ok';
+        })()"#,
+    );
+    assert_eq!(result, "ok");
+}
+
+#[test]
 fn globals_made_on_first_use_look_like_the_others() {
     let (mut js, _host) = page("<p>x");
     check(
@@ -482,8 +539,8 @@ fn globals_made_on_first_use_look_like_the_others() {
                 "function,true,false,true",
             ),
             (
-                "const n = Object.getOwnPropertyDescriptor(window, 'navigator'); [typeof n.value, n.enumerable].join()",
-                "object,true",
+                "const n = Object.getOwnPropertyDescriptor(window, 'navigator'); [typeof n.get, n.set, n.enumerable, n.get() === navigator].join()",
+                "function,,true,true",
             ),
             ("'Blob' in window && Object.keys(window).includes('localStorage')", "true"),
             // What the page puts there stays, and the engine keeps its own.

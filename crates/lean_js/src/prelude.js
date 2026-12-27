@@ -59,6 +59,17 @@
   const asText = String;
   // The source of a function, for `world.js`.
   const { toString: functionText } = window.Function.prototype;
+  // Keep the original for world.js and for everything outside this script.
+  // A strict method preserves the receiver (including null) and cannot be constructed.
+  defineProperty(window.Function.prototype, 'toString', { __proto__: null, value: {
+    toString() {
+      if (typeof this === 'function') {
+        const name = rare(9).preludeName(this);
+        if (name !== undefined) return `function ${name}() { [native code] }`;
+      }
+      return apply(functionText, this, []);
+    },
+  }.toString });
   const begins = (text, start) => apply(startsWith, text, [start]);
   const beforeHash = (url) => {
     const at = apply(indexOf, url, ['#']);
@@ -349,10 +360,32 @@
   const values = create(null);
   const makers = create(null);
   const the = (name) => values[name] ?? (values[name] = makers[name](name));
+  // Keep the accessor on first read. Only assignment to a replaceable
+  // attribute makes a data property, leaving the original getter usable.
+  const windowAttribute = (name, replaceable, members) => {
+    const d = getOwnPropertyDescriptor(members ?? { get [name]() { return the(name); } }, name);
+    if (replaceable) d.set = getOwnPropertyDescriptor({
+      set [name](value) {
+        defineProperty(window, name, { __proto__: null, value, writable: true, enumerable: true, configurable: true });
+      },
+    }, name).set;
+    defineProperty(window, name, setPrototypeOf(d, null));
+  };
   const lazy = (names, make, visible = false) => {
     for (const name of each(names.split(' '))) {
       makers[name] = make;
-      native.provide(name, visible);
+      switch (name) {
+        case 'navigator': case 'customElements': case 'history': case 'crypto': case 'trustedTypes':
+        case 'localStorage': case 'sessionStorage': case 'indexedDB': case 'cookieStore': case 'caches':
+          windowAttribute(name, false);
+          break;
+        case 'navigation': case 'screen': case 'visualViewport': case 'clientInformation':
+        case 'locationbar': case 'menubar': case 'personalbar': case 'scrollbars': case 'statusbar': case 'toolbar':
+        case 'scheduler': case 'performance':
+          windowAttribute(name, true);
+          break;
+        default: native.provide(name, visible);
+      }
     }
   };
   // Several that are made together, by a function that returns them all. Most
