@@ -916,6 +916,7 @@ impl Page {
                     Update::Clipboard(text) => self.mail.news(News::Clipboard(text)),
                     Update::Copied(both) => self.mail.news(News::Copied(both)),
                     Update::Console(text) => self.mail.news(News::Console(text)),
+                    Update::ExtensionIn(said) => self.mail.news(News::Extension(said)),
                     Update::Found(found) => self.mail.news(News::Found(found)),
                     // As for a tab: it takes a click or a key in this frame.
                     Update::Outside { to, origin } => {

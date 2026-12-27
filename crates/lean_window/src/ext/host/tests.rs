@@ -129,6 +129,74 @@ fn a_click_lends_the_page() {
     assert!(sent.len() == 2 && sent[0].1.starts_with("{\"worlds\"") && sent[1].1.contains("inject"), "{sent:?}");
 }
 
+fn said(frame: u32, url: &str, words: &str) -> lean_shell::session::FrameSaid {
+    let text = if words.is_empty() { String::new() } else { format!(r#"{{"x":"{X}",{}"#, &words[1..]) };
+    lean_shell::session::FrameSaid { frame, url: url.into(), text, ..Default::default() }
+}
+
+#[test]
+fn frames_have_numbers_and_rights_of_their_own() {
+    let more = r#","permissions":["scripting","webNavigation"],"host_permissions":["https://a.test/*","https://f.test/*"],"content_scripts":[{"matches":["https://a.test/*","https://f.test/*"],"js":["b.js"],"all_frames":true}]"#;
+    let mut s = set(&extension("frames", more));
+    let now = s.now;
+    for (frame, url) in [(2, "https://f.test/x"), (3, "https://other.test/")] {
+        s.h.hear_in(50, &said(frame, url, ""), now, 1e12);
+    }
+    s.sent();
+    // It is known who speaks.
+    s.h.hear_in(50, &said(2, "https://f.test/x", r#"{"do":"call","n":1,"name":"runtime.sendMessage","args":[1]}"#), now, 1e12);
+    let sent = s.sent();
+    assert!(sent[0].1.contains(r#""frameId":2"#) && sent[0].1.contains("https://f.test/x"), "{sent:?}");
+    // Not with the address of another document, and not where it was not let.
+    s.h.hear_in(50, &said(2, "https://a.test/", r#"{"do":"call","n":1,"name":"runtime.sendMessage","args":[1]}"#), now, 1e12);
+    s.h.hear_in(50, &said(3, "https://other.test/", r#"{"do":"call","n":1,"name":"runtime.sendMessage","args":[1]}"#), now, 1e12);
+    assert!(s.sent().is_empty());
+    s.back(r#"{"do":"call","n":2,"name":"webNavigation.getAllFrames","args":[{"tabId":5}]}"#);
+    let sent = s.sent();
+    assert!(sent[0].1.contains(r#""frameId":0"#) && sent[0].1.contains(r#""frameId":2"#) && !sent[0].1.contains("other.test"), "{sent:?}");
+    // A message for one frame gets nowhere else.
+    s.page(r#"{"do":"listen","name":"runtime.onMessage"}"#);
+    s.h.hear_in(50, &said(2, "https://f.test/x", r#"{"do":"listen","name":"runtime.onMessage"}"#), now, 1e12);
+    s.back(r#"{"do":"call","n":3,"name":"tabs.sendMessage","args":[5,"m",{"frameId":2}]}"#);
+    assert_eq!(s.sent().iter().map(|m| m.0).collect::<Vec<_>>(), [at(50, 2)]);
+    s.back(r#"{"do":"call","n":4,"name":"tabs.sendMessage","args":[5,"m",{"frameId":7}]}"#);
+    assert!(s.sent()[0].1.contains("Receiving end does not exist"));
+    // Scripts in all frames that it may see, with one answer for each.
+    s.back(r#"{"do":"call","n":5,"name":"scripting.executeScript","args":[{"target":{"tabId":5,"allFrames":true},"code":"1","world":"MAIN"}]}"#);
+    let sent = s.sent();
+    assert_eq!(sent.iter().map(|m| m.0).collect::<Vec<_>>(), [50, at(50, 2)]);
+    assert!(sent[0].1.contains(r#""main":true"#));
+    let n = Json::parse(&sent[0].1).unwrap().get("n").unwrap().number().unwrap();
+    let answer = format!(r#"{{"do":"answer","n":{n},"value":7}}"#);
+    s.h.hear_in(50, &said(2, "https://f.test/x", &answer), now, 1e12);
+    assert!(s.sent().is_empty());
+    s.page(&answer);
+    assert!(s.sent()[0].1.contains(r#"[{"frameId":0,"result":7},{"frameId":2,"result":7}]"#));
+    s.back(r#"{"do":"call","n":6,"name":"scripting.executeScript","args":[{"target":{"tabId":5,"frameIds":[3]},"code":"1"}]}"#);
+    assert!(s.sent()[0].1.contains("not allowed this site"));
+    // With the page, all of them go.
+    s.h.gone(50);
+    assert!(s.h.frames.is_empty() && s.h.heeds.is_empty());
+}
+
+#[test]
+fn scripts_can_be_added() {
+    let mut s = set(&extension("added", r#","permissions":["scripting"],"host_permissions":["https://a.test/*"]"#));
+    let call = |n: u32, name: &str, args: &str| format!(r#"{{"do":"call","n":{n},"name":"scripting.{name}","args":[{args}]}}"#);
+    s.back(&call(1, "registerContentScripts", r#"[{"id":"one","matches":["https://a.test/*"],"js":["b.js"],"allFrames":true,"world":"MAIN","runAt":"document_start"}]"#));
+    let orders = s.h.take_orders(|_| true);
+    let Some(Order::Scripts(_, all)) = orders.iter().find(|o| matches!(o, Order::Scripts(..))) else { panic!("{orders:?}") };
+    assert!(all.len() == 1 && all[0].main && all[0].frames);
+    s.back(&call(2, "registerContentScripts", r#"[{"id":"one","matches":["https://a.test/*"],"js":["b.js"]}]"#));
+    assert!(s.sent()[0].1.contains("Duplicate"));
+    s.back(&call(3, "registerContentScripts", r#"[{"id":"two","matches":["https://a.test/*"],"js":["none.js"]}]"#));
+    assert!(s.sent()[0].1.contains("Could not load"));
+    s.back(&call(4, "getRegisteredContentScripts", ""));
+    assert!(s.sent()[0].1.contains(r#""id":"one""#));
+    s.back(&call(5, "unregisterContentScripts", r#"{"ids":["one"]}"#));
+    assert!(s.h.take_orders(|_| true).contains(&Order::Scripts(X.to_owned(), Vec::new())));
+}
+
 #[test]
 fn a_port_ends_with_its_page() {
     let mut s = set(&extension("p", ALL));

@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::json::Json;
-use super::manifest::{file_name, is_locale, translate, Manifest, When, MAX_MANIFEST};
+use super::manifest::{file_name, is_locale, translate, ContentScript, Manifest, Place, MAX_MANIFEST};
 
 /// The permissions that there is something for.
-pub const WORKS: [&str; 7] = ["storage", "unlimitedStorage", "tabs", "activeTab", "scripting", "alarms", "contextMenus"];
+pub const WORKS: [&str; 8] = ["storage", "unlimitedStorage", "tabs", "activeTab", "scripting", "alarms", "contextMenus", "webNavigation"];
 /// Where the hosts of extensions are. The name leads nowhere outside.
 pub const ZONE: &str = ".extension.invalid";
 /// The document around the script in the background.
@@ -119,6 +119,11 @@ impl Extension {
         self.is_let_to(url) && self.manifest.scripts.iter().any(|s| s.is_for(url)) || self.has("scripting") && self.may_see(url)
     }
 
+    /// The same for a document in a frame. One where it can put a script later counts.
+    pub fn is_at(&self, url: &str, place: Place) -> bool {
+        self.is_let_to(url) && self.manifest.scripts.iter().any(|s| s.is_at(url, place)) || self.has("scripting") && self.may_see(url)
+    }
+
     /// A file of it.
     pub fn file(&self, name: &str) -> Option<Vec<u8>> {
         read_in(&self.dir, &file_name(name)?, MAX_FILE)
@@ -164,15 +169,17 @@ impl Extension {
         Json::Object(config).write()
     }
 
-    /// What a page gets that it may be in.
-    pub fn for_page(&self, url: &str, private: bool) -> Json {
+    /// What a document gets that it may be in. `more` are scripts that it has added itself.
+    pub fn for_page(&self, url: &str, private: bool, place: Place, more: &[ContentScript]) -> Json {
         let read = |name: &String| self.file(name).map(|b| String::from_utf8_lossy(&b).into_owned());
         let (mut css, mut scripts) = (Vec::new(), Vec::new());
-        for script in self.manifest.scripts.iter().filter(|s| self.is_let_to(url) && s.is_for(url)) {
+        // Those that it has added need the right to the site, too.
+        let more = more.iter().filter(|_| self.has("scripting") && self.may_see(url));
+        for script in self.manifest.scripts.iter().chain(more).filter(|s| self.is_let_to(url) && s.is_at(url, place)) {
             css.extend(script.css.iter().filter_map(read).map(Json::Text));
             let files = script.js.iter().filter_map(|name| Some(code(name, read(name)?))).collect();
-            let when = match script.when { When::Start | When::End | When::Idle => script.when.name() };
-            scripts.push(Json::Object(vec![("when".into(), Json::Text(when.into())), ("files".into(), Json::List(files))]));
+            let when = Json::Text(script.when.name().into());
+            scripts.push(Json::Object(vec![("when".into(), when), ("main".into(), Json::Bool(script.main)), ("files".into(), Json::List(files))]));
         }
         let mut config = self.config(private);
         config.push(("css".into(), Json::List(css)));

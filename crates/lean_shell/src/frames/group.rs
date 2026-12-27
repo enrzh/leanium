@@ -316,6 +316,11 @@ impl Group {
         self.lock().members.get(&id).map(|m| m.name.clone()).unwrap_or_default()
     }
 
+    /// Of a document in a frame that this process looks after.
+    pub fn mail(&self, id: u32) -> Option<Arc<Mailbox>> {
+        self.lock().members.get(&id).and_then(|m| m.mail.clone())
+    }
+
     pub fn set_mail(&self, id: u32, mail: Arc<Mailbox>) {
         if let Some(m) = self.lock().members.get_mut(&id) {
             m.mail = Some(mail);

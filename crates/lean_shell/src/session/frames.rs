@@ -303,6 +303,7 @@ impl PageSession<'_> {
             }
             News::DragTold(effect, dropped) => self.updates.push(Update::DragTold { effect, dropped }),
             News::Console(text) => self.updates.push(Update::Console(text)),
+            News::Extension(said) => self.updates.push(Update::ExtensionIn(said)),
         }
     }
 

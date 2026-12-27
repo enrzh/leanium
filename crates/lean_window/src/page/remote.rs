@@ -87,7 +87,7 @@ use lean_ipc::{Port, Receiver, SendError};
 use lean_paint::{FontContext, ImageStore, Sampling};
 
 use lean_shell::far::{Heard, Share, Taken};
-use lean_shell::session::{Key, Login, LoginField, NewPassword};
+use lean_shell::session::{FrameSaid, Key, Login, LoginField, NewPassword};
 use lean_shell::security::{Documents, Judge, StreamPart, Upload, WantsPermission};
 use lean_shell::session::Mods;
 
@@ -1030,6 +1030,14 @@ impl Remote<'_> {
             // Only from a page that was given something of an extension. What it may ask for is
             // up to the browser, see `ext::host`.
             Tell::Extension(text) => self.extended.then_some(Update::Extension(text))?,
+            // Its far frames speak for themselves, see `far::Far::weigh`.
+            Tell::ExtensionIn { frame, parent, document, gone, text } => {
+                if frame == 0 || self.far.is_far(frame) {
+                    return None;
+                }
+                let url = if gone { String::new() } else { self.process.documents.get_near(document)?.url().to_owned() };
+                Update::ExtensionIn(Box::new(FrameSaid { frame, parent, document, gone, url, text }))
+            }
             // A page that the user has not used cannot keep him.
             Tell::Leave(leave) => {
                 std::mem::take(&mut self.process.leaving).then_some(Update::Leave(leave || !self.process.used))?
@@ -1139,6 +1147,7 @@ impl Remote<'_> {
                     return Ok(false);
                 }
             }
+            Command::ExtensionIn { frame, text } if self.far.tell_world(*frame, text) => return Ok(false),
             // It is in a far frame.
             Command::FindNext { back } if self.far.seek_next(*back) => return Ok(false),
             // The page does not see what is typed into a frame of another site.

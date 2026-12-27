@@ -21,6 +21,8 @@ use std::sync::Arc;
 
 /// The destination of a [`Want`] that is no request, but asks what is hidden in a document.
 pub(super) const HIDING: u8 = 0xff;
+/// The same for what extensions have for the document of a frame.
+const WORLD: u8 = 0xfe;
 
 impl Destination {
     /// What rules call it. `last` is for what goes on without the page.
@@ -72,6 +74,15 @@ impl PageSecurity {
     pub(crate) fn ask_for_hiding(&self, question: Vec<u8>) -> Option<Vec<u8>> {
         super::fetch::ask_plainly(Want { document: super::document_of(self)?, destination: HIDING, body: question, ..Want::default() }).filter(|a| !a.is_empty())
     }
+
+    /// What extensions have for this document of a frame, see [`lean_net::OwnWorlds`]. For a
+    /// page process.
+    pub(crate) fn ask_for_world(&self, inline: bool) -> Option<(bool, String)> {
+        let want = Want { document: super::document_of(self)?, destination: WORLD, body: vec![u8::from(inline)], ..Want::default() };
+        let mut answer = super::fetch::ask_plainly(want).filter(|a| !a.is_empty())?;
+        let own = answer.remove(0) == 1;
+        Some((own, String::from_utf8(answer).ok()?))
+    }
 }
 
 impl Judge {
@@ -101,6 +112,17 @@ impl Documents {
         }
         let judge = self.get(want.document);
         Some(judge.map(|j| blocker::answer(j.client.profile(), &j.security, &want.body)).unwrap_or_default())
+    }
+
+    /// The same if it asks what extensions have for one of them. The address is that which the
+    /// browser has loaded.
+    pub fn world(&self, want: &Want) -> Option<Vec<u8>> {
+        if want.destination != WORLD || want.frame.is_some() {
+            return None;
+        }
+        let inline = want.body.first() == Some(&1);
+        let found = self.get(want.document).and_then(|j| j.client.world_of(j.security.url().as_str(), inline));
+        Some(found.map(|(own, text)| [&[u8::from(own)], text.as_bytes()].concat()).unwrap_or_default())
     }
 }
 

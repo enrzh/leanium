@@ -263,6 +263,8 @@ pub struct ClientConfig {
     pub own_hosts: Option<OwnHosts>,
     /// Which other hosts the pages of those may read, see [`OwnReach`].
     pub own_reach: Option<OwnReach>,
+    /// What they add to the documents of frames, see [`OwnWorlds`].
+    pub own_worlds: Option<OwnWorlds>,
 }
 
 /// The type and the bytes of what is at an address of an own host; `None` if there is nothing.
@@ -277,6 +279,14 @@ pub struct OwnHosts(pub Arc<dyn Fn(&str) -> Option<OwnAnswer> + Send + Sync>);
 /// if it was their own. The user has allowed it, so the server is not asked.
 #[derive(Clone)]
 pub struct OwnReach(pub Arc<dyn Fn(&str, &str) -> bool + Send + Sync>);
+
+/// What there is for the document of a frame at this address, or, if the second is true, for one
+/// that the document at this address has made itself: whether it is a page of an own host, and a
+/// text for its scripts. The network has nothing to do with it; it is here as all frames have
+/// the client.
+#[derive(Clone)]
+#[allow(clippy::type_complexity)]
+pub struct OwnWorlds(pub Arc<dyn Fn(&str, bool) -> Option<(bool, String)> + Send + Sync>);
 
 /// The policy for the pages of own hosts: scripts of their own only.
 const OWN_POLICY: &str = "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'; base-uri 'self'; frame-ancestors 'self'";
@@ -315,6 +325,7 @@ impl Default for ClientConfig {
             test_resolver: None,
             own_hosts: None,
             own_reach: None,
+            own_worlds: None,
         }
     }
 }
@@ -1278,6 +1289,11 @@ impl Client {
     /// See [`OwnReach`]. The answer holds for this one request.
     pub fn reaches(&self, origin: &str, url: &str) -> bool {
         self.config.own_reach.as_ref().is_some_and(|r| (r.0)(origin, url))
+    }
+
+    /// See [`OwnWorlds`].
+    pub fn world_of(&self, url: &str, inline: bool) -> Option<(bool, String)> {
+        self.config.own_worlds.as_ref().and_then(|w| (w.0)(url, inline))
     }
 
     fn fetch_scoped(&self, req: &Request, sink: &mut Sink<'_>) -> Result<Fetched, NetError> {

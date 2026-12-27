@@ -6,12 +6,12 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use lean_shell::session::{Command, Menu, Navigation, Update};
+use lean_shell::session::{Command, FrameSaid, Menu, Navigation, Update};
 use lean_shell::TabStorage;
 
 use super::files::Wanted;
 use super::{Browser, Kind};
-use crate::ext::host::{Host, Item, Order, Tab as Seen, Under};
+use crate::ext::host::{frame_of, top, Host, Item, Order, Tab as Seen, Under};
 use crate::ext::installed::{owner, BACKGROUND, ZONE};
 use crate::ext::store::Extensions;
 use crate::page::{Inbox, PageEvent, PageHandle};
@@ -180,14 +180,29 @@ impl Browser {
         self.house.extend.host.borrow_mut().hear(page, &url, text, now, millis());
     }
 
+    /// The same from a frame of it. The address is that of the document that the browser has
+    /// loaded there, see `page::remote`.
+    pub(super) fn hear_extension_in(&mut self, index: usize, from_loading: bool, said: &FrameSaid, now: Instant) {
+        let Some(t) = self.tabs.get(index).filter(|_| self.shared.extensions.is_used()) else { return };
+        let page = match (&t.loading, &t.shown) {
+            (Some(l), _) if from_loading => l.page.id,
+            (_, Some(s)) => s.page.id,
+            _ => return,
+        };
+        self.tell_tabs(now);
+        self.house.extend.host.borrow_mut().hear_in(page, said, now, millis());
+    }
+
     fn place(&self, tab: u64) -> Option<usize> {
         self.tabs.iter().position(|t| t.number.number() == tab)
     }
 
     fn carry_out(&mut self, order: Order, now: Instant) {
         match order {
-            Order::Send(page, text) => {
-                let command = Command::Extension(text);
+            Order::Scripts(id, all) => self.shared.extensions.set_added(&id, self.is_private(), all),
+            Order::Send(document, text) => {
+                let (page, frame) = (top(document), frame_of(document));
+                let command = if frame == 0 { Command::Extension(text) } else { Command::ExtensionIn { frame, text } };
                 let shown = self.tabs.iter().filter_map(|t| t.shown.as_ref().map(|s| &s.page));
                 let loading = self.tabs.iter().filter_map(|t| t.loading.as_ref().map(|l| &l.page));
                 if let Some(p) = shown.chain(loading).find(|p| p.id == page) {

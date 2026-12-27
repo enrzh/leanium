@@ -217,6 +217,11 @@ impl Documents {
         all.framed.get(&number).map(|kept| (kept.judge.clone(), kept.room))
     }
 
+    /// The one with a number, if it is in the process of the page.
+    pub fn get_near(&self, number: u32) -> Option<Arc<Judge>> {
+        self.get_with_room(number).filter(|(_, room)| room.is_none()).map(|(judge, _)| judge)
+    }
+
     /// The one with a number, if it was given out for this far frame, or for one in it
     /// that is of this process, too; and all that the frame takes away is taken from it.
     /// The process has other frames, and may say that a document of one of those speaks.

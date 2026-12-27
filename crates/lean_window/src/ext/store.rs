@@ -14,7 +14,7 @@ use lean_update::package;
 
 use super::installed::{is_id, joined, owner, Extension, ZONE};
 use super::json::Json;
-use super::manifest::Manifest;
+use super::manifest::{ContentScript, Manifest, Place};
 use crate::pages::escape;
 use crate::settings::FORM;
 
@@ -35,6 +35,8 @@ struct Inner {
     broken: Vec<(Json, String)>,
     /// Where a page with something of an extension is, by its number.
     pages: BTreeMap<u64, String>,
+    /// Scripts that extensions have added since they run, in private windows or the others.
+    added: BTreeMap<(String, bool), Arc<Vec<ContentScript>>>,
 }
 
 /// See the module.
@@ -165,17 +167,42 @@ impl Extensions {
                 let url = url.split(['?', '#']).next()?;
                 World { own: true, text: self.find(id, private)?.for_own(url, private) }
             }
-            None => {
-                let all = self.in_use(private).into_iter().filter(|e| e.is_for(url));
-                let (text, left_out) = joined(all.map(|e| (e.manifest.name.clone(), e.for_page(url, private))).collect());
-                for name in left_out {
-                    eprintln!("leanium: the scripts of the extension {name} are too long for a page");
-                }
-                World { own: false, text: text? }
-            }
+            None => World { own: false, text: self.scripts_for(url, private, Place::Page)? },
         };
         self.lock().pages.insert(page, url.to_owned());
         Some((world, Noted(self.clone(), page)))
+    }
+
+    /// What the document of a frame gets, and whether it is a page of an extension. `inline`: the
+    /// one at the address has made it.
+    pub fn world_in_frame(&self, url: &str, inline: bool, private: bool) -> Option<(bool, String)> {
+        if !self.is_used() {
+            return None;
+        }
+        match owner(url) {
+            // Such a one can reach into the page of the extension that has made it.
+            Some(_) if inline => None,
+            Some(id) => Some((true, self.find(id, private)?.for_own(url.split(['?', '#']).next()?, private))),
+            None => Some((false, self.scripts_for(url, private, if inline { Place::Made } else { Place::Frame })?)),
+        }
+    }
+
+    fn scripts_for(&self, url: &str, private: bool, place: Place) -> Option<String> {
+        let all = self.in_use(private).into_iter().filter(|e| e.is_at(url, place));
+        let of = |e: Arc<Extension>| {
+            let added = self.lock().added.get(&(e.id.clone(), private)).cloned().unwrap_or_default();
+            (e.manifest.name.clone(), e.for_page(url, private, place, &added))
+        };
+        let (text, left_out) = joined(all.map(of).collect());
+        for name in left_out {
+            eprintln!("leanium: the scripts of the extension {name} are too long for a page");
+        }
+        text
+    }
+
+    /// An extension has these scripts for pages from now on, besides those of its manifest.
+    pub fn set_added(&self, id: &str, private: bool, scripts: Vec<ContentScript>) {
+        self.lock().added.insert((id.to_owned(), private), Arc::new(scripts));
     }
 
     /// Where that page is, as the browser has loaded it.

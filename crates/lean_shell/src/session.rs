@@ -58,8 +58,10 @@ mod stage;
 mod states;
 mod undo;
 pub(crate) mod view;
+mod worlds;
 mod whole;
 pub use whole::{PageBody, Whole};
+pub use worlds::FrameSaid;
 pub use crate::arrive::{supply, Supplied, Supply};
 
 use std::cell::RefCell;
@@ -419,6 +421,13 @@ pub enum Command {
     Eval(String),
     /// JSON for an extension in the page, see `world.js`.
     Extension(String),
+    /// The same for the document of a frame, by its number, see [`FrameSaid`].
+    ExtensionIn {
+        /// Its number.
+        frame: u32,
+        /// JSON.
+        text: String,
+    },
     /// Somebody reads [`Update::Console`], or not any more. A page in a process of its own
     /// sends that only then; the session does the same in any case.
     Watch(bool),
@@ -598,6 +607,8 @@ pub enum Update {
     /// JSON from an extension in the page, see `world.js`. Whoever controls the page's process
     /// can send any.
     Extension(String),
+    /// The same from a frame.
+    ExtensionIn(Box<FrameSaid>),
     /// The answer to [`Command::Eval`]: the value, or the error.
     Evaluated(Result<String, String>),
     /// How the search of the user stands, also when the page has changed.
@@ -1416,7 +1427,11 @@ impl<'a> PageSession<'a> {
     ) -> Option<PageSession<'a>> {
         let started = Instant::now();
         let Arrived { url, body, security, options, client, errors, seat, referrer, framed, may_seek, passages, .. } = arrived;
-        let (page_url, options) = (Rc::new(url.clone()), Rc::new(options.clone()));
+        let mut options = options.clone();
+        if *framed {
+            options.world = worlds::of_frame(client, security);
+        }
+        let (page_url, options) = (Rc::new(url.clone()), Rc::new(options));
         let opts = &options.load;
         let (incoming, charset) = body.take()?;
         let endless = LoadOptions {
@@ -1819,7 +1834,7 @@ impl<'a> PageSession<'a> {
     fn has_players(&self) -> bool {
         !self.no_engine
             && self.loading.as_ref().is_some_and(|l| l.runs_scripts())
-            && (self.options.world.is_some() && !self.framed
+            && (self.options.world.is_some()
                 || self.engine.doc(|d| {
                     d.descendants(d.root())
                         .any(|n| crate::controls::is_wanted(d, n))
@@ -1839,6 +1854,11 @@ impl<'a> PageSession<'a> {
             Engine::Still(doc) => std::mem::take(&mut **doc),
             Engine::Live(_) => return,
         };
+        if self.framed && self.options.world.is_some() {
+            // Before anything that they say.
+            let begun = self.frame_said(String::new());
+            self.updates.push(Update::ExtensionIn(Box::new(begun)));
+        }
         let (services, view) = (&self.services, &self.view);
         let opts = Rc::new(self.options.load.clone());
         let clock = Clock::real();
@@ -1857,7 +1877,7 @@ impl<'a> PageSession<'a> {
         if self.inputs.is_some() {
             hooks.push(("test_input", Vec::new()));
         }
-        if let Some(world) = self.options.world.as_ref().filter(|_| !self.framed && around.is_none()) {
+        if let Some(world) = &self.options.world {
             let what = if world.own { "own" } else { "begin" };
             hooks.push(("world", vec![text(what), text(&world.text)]));
         }
@@ -2562,6 +2582,7 @@ impl<'a> PageSession<'a> {
                 }
                 self.after_script();
             }
+            Command::ExtensionIn { frame, text } => self.tell_frame(frame, text),
             Command::Find(what) => self.find(&what),
             Command::FindNext { back } => self.find_next(back),
             Command::Look { scale, left, top } => {
@@ -2806,7 +2827,7 @@ impl<'a> PageSession<'a> {
                     self.print(touched, true);
                 }
             }
-            "world" => self.updates.push(Update::Extension(arg(0))),
+            "world" => self.hear_world(arg(0)),
             "focus" => self.focus_told(node),
             "activate" => {
                 if let Some(n) = node {

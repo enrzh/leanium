@@ -216,11 +216,12 @@
       remove: method('tabs.remove'), reload: method('tabs.reload'), getCurrent: method('tabs.getCurrent'),
       sendMessage(tab, message, ...rest) {
         const back = rest.find((r) => typeof r === 'function');
-        return method('tabs.sendMessage')(tab, message ?? null, back);
+        const options = rest.find((r) => typeof r === 'object' && r !== null) ?? {};
+        return method('tabs.sendMessage')(tab, message ?? null, options, back);
       },
       connect(tab, info) {
         const id = config.key + ':t' + ++ports;
-        send({ do: 'connect', port: id, name: String(info?.name ?? ''), tab });
+        send({ do: 'connect', port: id, name: String(info?.name ?? ''), tab, frame: info?.frameId });
         return makePort(id, String(info?.name ?? ''));
       },
       onUpdated: event('tabs.onUpdated'), onActivated: event('tabs.onActivated'), onRemoved: event('tabs.onRemoved'),
@@ -245,6 +246,11 @@
       contains: method('permissions.contains'), getAll: method('permissions.getAll'),
       request: async () => false, remove: async () => false, onAdded: none(), onRemoved: none(),
     };
+    if (has('webNavigation')) {
+      chrome.webNavigation = { getFrame: method('webNavigation.getFrame'), getAllFrames: method('webNavigation.getAllFrames') };
+      for (const name of ['onBeforeNavigate', 'onCommitted', 'onDOMContentLoaded', 'onCompleted']) chrome.webNavigation[name] = event('webNavigation.' + name);
+      for (const name of ['onErrorOccurred', 'onCreatedNavigationTarget', 'onHistoryStateUpdated', 'onReferenceFragmentUpdated', 'onTabReplaced']) chrome.webNavigation[name] = none();
+    }
     if (has('scripting')) {
       const script = method('scripting.executeScript');
       chrome.scripting = {
@@ -253,9 +259,9 @@
           const code = typeof func === 'function' ? '(' + Function.prototype.toString.call(func) + ')(...' + JSON.stringify(args) + ')' : undefined;
           return script({ ...rest, code }, back);
         },
-        insertCSS: method('scripting.insertCSS'), removeCSS: quiet,
-        registerContentScripts: async () => { throw new Error('scripts cannot be registered here yet'); },
-        getRegisteredContentScripts: async () => [], unregisterContentScripts: quiet,
+        insertCSS: method('scripting.insertCSS'), removeCSS: method('scripting.removeCSS'),
+        registerContentScripts: method('scripting.registerContentScripts'), updateContentScripts: method('scripting.updateContentScripts'),
+        getRegisteredContentScripts: method('scripting.getRegisteredContentScripts'), unregisterContentScripts: method('scripting.unregisterContentScripts'),
       };
     }
     if (has('alarms')) {
@@ -573,16 +579,26 @@
     own('chrome', chrome);
     own('browser', chrome);
 
+    // The sheets that are there, by their text.
+    const sheets = new Map();
     const style = (css) => {
       const sheet = new G.CSSStyleSheet();
       sheet.replaceSync(css);
+      sheets.set(css, sheet);
       G.document.adoptedStyleSheets = [...G.document.adoptedStyleSheets, sheet];
     };
-    const runAll = (list) => {
+    const unstyle = (css) => {
+      const sheet = sheets.get(css);
+      if (sheet === undefined || !sheets.delete(css)) return;
+      G.document.adoptedStyleSheets = [...G.document.adoptedStyleSheets].filter((s) => s !== sheet);
+    };
+    // With `main` they are scripts of the page: they see its variables, and nothing of here.
+    const runAll = (list, main) => {
       let result;
       for (const { name, code } of list) {
+        const source = code + '\n//# sourceURL=' + config.base + name;
         try {
-          result = page.run(code + '\n//# sourceURL=' + config.base + name, hear);
+          result = main === true ? guarded(() => into(page.runThere(source))) : page.run(source, hear);
         } catch (e) {
           page.log(describe(e));
           throw e;
@@ -607,16 +623,16 @@
     };
     const attempt = (f) => { try { f(); } catch { /* It was written down. */ } };
     whenRoot(() => { for (const css of config.css ?? []) attempt(() => style(css)); });
-    for (const { when, files } of config.scripts ?? []) {
-      (when === 'document_start' ? whenRoot : whenRead)(() => attempt(() => runAll(files)));
+    for (const { when, files, main } of config.scripts ?? []) {
+      (when === 'document_start' ? whenRoot : whenRead)(() => attempt(() => runAll(files, main)));
     }
     return (line) => {
       const m = JSON.parse(line);
       if (m.do !== 'inject') return hear(m);
       const answer = (more) => page.say(JSON.stringify({ do: 'answer', n: m.n, x: config.id, ...more }));
       try {
-        for (const css of m.css ?? []) style(css);
-        const result = runAll(m.files ?? []);
+        for (const css of m.css ?? []) (m.off === true ? unstyle : style)(css);
+        const result = runAll(m.files ?? [], m.main);
         if (typeof result?.then === 'function') result.then((value) => answer({ value: value ?? null }), (e) => answer({ error: String(e?.message ?? e) }));
         else answer({ value: result ?? null });
       } catch (e) {
@@ -781,6 +797,7 @@
       keys: (v) => ownKeys(v),
       remove: (v, key) => deleteProperty(v, key),
       run: (code, inWorld) => native.world(code, inWorld),
+      runThere: (code) => native.world(code, true),
     };
   };
 

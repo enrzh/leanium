@@ -5,7 +5,7 @@ use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lean_net::Client;
+use lean_net::{Client, ClientConfig, OwnWorlds};
 use lean_shell::session::{Arrived, Cancel, Command, Navigation, PageSession, SessionOptions, Update, World};
 
 /// Serves `page` for any path.
@@ -51,6 +51,60 @@ fn run(page: &'static str, when: &str, code: &str, more: &[&str], done: impl Fn(
         std::thread::sleep(Duration::from_millis(2));
     }
     (s.title().to_owned(), told)
+}
+
+#[test]
+fn a_script_of_the_page_sees_its_variables_and_no_interfaces() {
+    let world = r#"{"worlds":[{"id":"abc","key":"k1","base":"https://abc.extension.invalid/","manifest":{"name":"T"},"messages":{},"locale":"en","private":false,"css":[],"scripts":[
+        {"when":"document_end","main":true,"files":[{"name":"m.js","code":"document.title = [secret, typeof chrome, typeof browser].join();"}]}]}]}"#;
+    let options = SessionOptions { world: Some(Arc::new(World { own: false, text: world.into() })), ..SessionOptions::default() };
+    let client = Arc::new(Client::new(Default::default()));
+    let mut arrived = Arrived::fetch(&client, &Navigation::to(serve("<title>-</title><script>var secret = 5;</script>")), options).unwrap();
+    let mut s = PageSession::open(&mut arrived, None, None, true, &Cancel::default()).unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while s.title() == "-" && Instant::now() < end {
+        s.run(Instant::now());
+        s.refresh();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(s.title(), "5,undefined,undefined");
+}
+
+#[test]
+fn a_script_in_a_frame_is_heard_and_told() {
+    // The page itself has nothing, and a frame that it has made is told apart from one with an address.
+    let worlds = OwnWorlds(Arc::new(|_, inline| {
+        let code = r#"chrome.runtime.onMessage.addListener((m, s, answer) => { answer(document.body.textContent.trim() + m); }); chrome.runtime.sendMessage('here');"#;
+        let world = format!(r#"{{"worlds":[{{"id":"abc","key":"k1","base":"https://abc.extension.invalid/","manifest":{{"name":"T"}},"messages":{{}},"locale":"en","private":false,"css":[],"scripts":[{{"when":"document_end","files":[{{"name":"a.js","code":{code:?}}}]}}]}}]}}"#);
+        inline.then_some((false, world))
+    }));
+    let client = Arc::new(Client::new(ClientConfig { own_worlds: Some(worlds), ..ClientConfig::default() }));
+    let mut arrived = Arrived::fetch(&client, &Navigation::to(serve("<p>x</p><iframe srcdoc='<p>inner'></iframe>")), SessionOptions::default()).unwrap();
+    let mut s = PageSession::open(&mut arrived, None, None, true, &Cancel::default()).unwrap();
+    let (end, mut told, mut asked) = (Instant::now() + Duration::from_secs(5), Vec::new(), false);
+    let texts = |told: &[Update]| -> Vec<(u32, String)> { told.iter().filter_map(|u| if let Update::ExtensionIn(s) = u { Some((s.frame, s.text.clone())) } else { None }).collect() };
+    while Instant::now() < end {
+        s.run(Instant::now());
+        s.refresh();
+        told.extend(s.take_updates());
+        let all = texts(&told);
+        if let Some((frame, _)) = all.iter().find(|(_, t)| !asked && t.contains("here")) {
+            asked = true;
+            let text = r#"{"x":"abc","do":"event","name":"runtime.onMessage","args":["!",{"id":"abc"}],"n":7}"#.to_owned();
+            s.command(Command::ExtensionIn { frame: *frame, text }, Instant::now());
+            // Nobody is there.
+            s.command(Command::ExtensionIn { frame: 999, text: "{}".into() }, Instant::now());
+        }
+        if all.iter().any(|(_, t)| t.contains("inner!")) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let all = texts(&told);
+    assert!(all[0].0 != 0 && all[0].1.is_empty(), "first that there is one: {all:?}");
+    assert!(all.iter().any(|(f, t)| *f == all[0].0 && t.contains("inner!")), "{all:?}");
+    assert!(told.iter().any(|u| matches!(u, Update::ExtensionIn(s) if s.frame == 999 && s.gone)));
+    assert!(extension(&told).is_empty(), "nothing in the page itself");
 }
 
 fn extension(told: &[Update]) -> Vec<&str> {

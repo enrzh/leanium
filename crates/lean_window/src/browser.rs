@@ -2699,6 +2699,9 @@ impl Browser {
         if let Update::Extension(text) = &update {
             return self.hear_extension(index, from_loading, text, now);
         }
+        if let Update::ExtensionIn(said) = &update {
+            return self.hear_extension_in(index, from_loading, said, now);
+        }
         if let Update::Navigate { to, .. } = &mut update {
             if self.is_kept_from_extension(index, from_loading, &to.url) {
                 return;

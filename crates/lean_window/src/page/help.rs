@@ -138,7 +138,7 @@ impl Help {
             Up::Part(piece) => self.uploads.hear(about, piece)?,
             Up::Want(want) => {
                 // Styles wait for it, so it does not wait behind requests.
-                if let Some(answer) = self.documents.hiding(&want) {
+                if let Some(answer) = self.documents.hiding(&want).or_else(|| self.documents.world(&want)) {
                     let head = Got { length: answer.len() as u32, ..Got::default() };
                     let _ = (self.tell)(about, Down::Got(head)) && answer.chunks(MAX_PIECE).all(|piece| (self.tell)(about, Down::Piece(piece.to_vec())));
                     return Ok(None);
