@@ -2,13 +2,15 @@
 //! fenced process for each document that has a connection. Words of script are read here before
 //! they go on, and only news that is for script goes back.
 
+use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use lean_call::client::{self, Call};
+use lean_call::streams::Stream;
 use lean_call::words::{News, Order};
 use lean_ipc::call::Word;
 use lean_js::{CallEar, CallHost, CallLine, CallWire, CallWord, TrackEar};
-use lean_net::ProxyConfig;
+use lean_net::{AddressPolicy, AddressSpace, ByteStream, Client, ProxyConfig};
 
 use crate::call_media::{say_to, Media};
 use crate::tracks::Tracks;
@@ -57,10 +59,17 @@ pub(crate) fn order_of(word: CallWord) -> Option<Order> {
 #[derive(Default)]
 pub(crate) struct Calls {
     net: client::Calls,
+    /// What dials servers by TCP and TLS, for a document that came from there.
+    reach: OnceLock<(Arc<Client>, AddressSpace)>,
     slots: Mutex<Vec<Weak<dyn Ends>>>,
 }
 
 impl Calls {
+    /// Servers by TCP and TLS are reached with this client, for a document from this network.
+    pub fn reach(&self, client: &Arc<Client>, space: AddressSpace) {
+        let _ = self.reach.set((client.clone(), space));
+    }
+
     /// Whether there is a connection.
     pub fn is_open(&self) -> bool {
         lock(&self.slots).iter().any(|slot| slot.strong_count() > 0)
@@ -86,11 +95,32 @@ pub(crate) fn given(word: Word) -> CallWord {
 }
 
 fn is_for_script(news: &News) -> bool {
-    !matches!(news, News::Frame(_) | News::WantKey(..) | News::Rate(_) | News::Name(..))
+    !matches!(news, News::Frame(_) | News::WantKey(..) | News::Rate(_) | News::Name(..) | News::Stream(..))
 }
 
 /// The end that script has.
 pub(crate) struct Line(Arc<Slot>, Arc<Tracks>);
+
+/// A connection to a server that passes on.
+struct Dialled(ByteStream);
+
+impl Stream for Dialled {
+    fn read(&mut self) -> Option<Vec<u8>> {
+        self.0.read().ok()
+    }
+
+    fn send(&mut self, bytes: &[u8]) -> bool {
+        self.0.send(bytes).is_ok()
+    }
+
+    fn is_waiting(&self) -> bool {
+        self.0.is_waiting()
+    }
+
+    fn file(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
 
 impl Drop for Line {
     fn drop(&mut self) {
@@ -150,6 +180,12 @@ impl Host {
         // Script sees the addresses of this machine only if the user lets it hear or see him: calls
         // in one network need them then, and it knows more of him anyway.
         let shown = self.tracks.allowed().any();
+        if let Some((client, space)) = self.calls.reach.get() {
+            let (client, policy) = (client.clone(), AddressPolicy::AtLeast(*space));
+            self.calls.net.dial_with(Arc::new(move |host, port, tls| {
+                client.stream(host, port, tls, policy).ok().map(|s| Box::new(Dialled(s)) as Box<dyn Stream>)
+            }));
+        }
         let call = self.calls.net.open(relayed, shown, Arc::new(move |news| match news {
             News::Frame(frame) => heard.frame(frame),
             News::WantKey(mid, layer) => heard.want_key(&mid, &layer),

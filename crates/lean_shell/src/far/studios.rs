@@ -264,10 +264,15 @@ impl Studios {
         }
         // One that is gone can have connections still, as it could a moment ago.
         let may = !self.is_frame && self.documents.is_first(document);
-        let origin = self.documents.get(document).map(|judge| judge.origin()).unwrap_or_default();
+        let judge = self.documents.get(document);
+        let origin = judge.as_ref().map(|judge| judge.origin()).unwrap_or_default();
         let tracks = Arc::<Tracks>::default();
         tracks.settle_for(&origin, if may { lean_sys::current_job() } else { 0 });
-        let host = Host { calls: Arc::<Calls>::default(), tracks };
+        let calls = Arc::<Calls>::default();
+        if let Some(judge) = judge {
+            calls.reach(&judge.client, judge.space());
+        }
+        let host = Host { calls, tracks };
         self.all.insert(about, Studio { may, host, calls: BTreeMap::new(), wanted: BTreeMap::new(), lists: Arc::default() });
         Ok(())
     }

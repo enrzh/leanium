@@ -1446,6 +1446,7 @@ impl<'a> PageSession<'a> {
             None => SiteCode::open(client.profile(), security.origin()).map(PageCode::Own),
         };
         services.profile = Some(client.profile().clone());
+        services.calls.reach(client, security.space());
         services.hiding = crate::blocker::Hiding::new(client.profile());
         services.frames.seat = seat.clone();
         services.frames.launch = Some(Launch { client: client.clone(), options: (*options).clone() });

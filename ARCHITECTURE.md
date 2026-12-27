@@ -183,7 +183,8 @@ anything (`lean_sys::fence`). What they send is checked and bounded by `lean_ipc
   wave37, not built yet*: in the last built state (0b04684b) these decoders run in
   the process that shows the page.
 - `leanium-call` (`lean_call`, only with `RTCPeerConnection`): one for a document, from its first connection to its last. Its fence
-  leaves it UDP and nothing else (`lean_sys::confine_call`): no TCP, no file, no name server, no other process. The browser looks up
+  leaves it UDP and nothing else (`lean_sys::confine_call`): no TCP, no file, no name server, no other process. Servers (TURN) by TCP and TLS are
+  dialled by the browser, which carries bytes without a look (`lean_call::streams`, `lean_net::ByteStream`). The browser looks up
   the names of servers and checks every word of script on the way there (`lean_call::words`). What script sees of an address
   of this machine is a random name ending in `.local`. In the browser, script reaches it by `lean_js::calls` and `lean_shell/src/calls.rs`;
   for a page process it is the browser that has it, see below. Sound does not touch script: `lean_shell/src/call_media.rs` makes
