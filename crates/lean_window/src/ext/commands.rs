@@ -18,6 +18,9 @@ pub struct Keys {
     pub meta: bool,
     /// What the other key writes in small letters, or its name such as `left`.
     pub key: String,
+    /// Of pressed ones: the letter or digit that the key at this place writes on an American
+    /// keyboard. That is where a key has its digit also if it writes that with Shift only.
+    pub place: Option<char>,
 }
 
 impl Keys {
@@ -43,11 +46,12 @@ impl Keys {
         (!out.key.is_empty() && (out.ctrl || out.alt || out.meta)).then_some(out)
     }
 
-    /// Whether the user has pressed these. With Shift a digit may come as the sign above it, on an
-    /// American keyboard.
+    /// Whether the user has pressed these. It is the key that counts, not what it writes with
+    /// Shift or Option: a digit is a key of the upper row wherever its sign is, and a letter is
+    /// where an American keyboard has it if this one has other letters, such as Greek ones.
     pub fn are(&self, pressed: &Keys) -> bool {
-        let above = |digit: &str| digit.parse::<usize>().ok().and_then(|d| ")!@#$%^&*(".get(d..=d));
-        let key = self.key == pressed.key || self.shift && above(&self.key) == Some(&pressed.key);
+        let place = pressed.place.filter(|p| p.is_ascii_digit() || !pressed.key.is_ascii());
+        let key = self.key == pressed.key || place.is_some_and(|p| self.key.chars().eq([p]));
         key && (self.ctrl, self.alt, self.shift, self.meta) == (pressed.ctrl, pressed.alt, pressed.shift, pressed.meta)
     }
 }
@@ -89,11 +93,17 @@ mod tests {
     fn keys_are_read_and_known() {
         let all = Json::parse(r#"{"commands":{"_execute_action":{"suggested_key":{"default":"Ctrl+Shift+Y","mac":"Command+Shift+U"}},"b":{"suggested_key":"Ctrl+Shift+9"},"c":{"suggested_key":{"default":"Shift+A"}},"d":{}}}"#).unwrap();
         let of = |mac| parse(&all, mac).into_iter().map(|c| c.keys).collect::<Vec<_>>();
-        let keys = |ctrl, shift, meta, key: &str| Keys { ctrl, shift, meta, key: key.into(), alt: false };
+        let keys = |ctrl, shift, meta, key: &str| Keys { ctrl, shift, meta, key: key.into(), alt: false, place: None };
         assert_eq!(of(true), [Some(keys(false, true, true, "u")), Some(keys(false, true, true, "9")), None, None]);
         assert_eq!(of(false)[0], Some(keys(true, true, false, "y")));
         let nine = of(true).swap_remove(1).unwrap();
-        assert!(nine.are(&keys(false, true, true, "(")) && nine.are(&nine) && !nine.are(&keys(false, false, true, "9")) && !nine.are(&keys(false, true, true, ")")));
+        assert!(nine.are(&nine) && !nine.are(&keys(false, false, true, "9")) && !nine.are(&keys(false, true, true, "(")));
+        // The key of the nine writes something else on a French keyboard, and with Shift on all.
+        let at = |place, key: &str| Keys { place: Some(place), ..keys(false, true, true, key) };
+        assert!(nine.are(&at('9', "\u{e7}")) && nine.are(&at('9', "(")) && !nine.are(&at('8', "(")));
+        // A letter counts by what is on the key, if that is a letter that the shortcut can have.
+        let u = of(true).swap_remove(0).unwrap();
+        assert!(u.are(&at('u', "\u{3b8}")) && u.are(&at('f', "u")) && !u.are(&at('u', "g")));
         assert!(Keys::parse("Ctrl+A+B", true).is_none() && Keys::parse("Ctrl", true).is_none());
     }
 }

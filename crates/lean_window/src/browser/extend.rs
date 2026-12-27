@@ -25,6 +25,9 @@ use crate::ext::rules::{list, Rule, MAX_RULES};
 use crate::ext::store::Extensions;
 use crate::page::{Inbox, PageEvent, PageHandle, PageId};
 
+/// What a key writes with nothing held, and what the one at its place writes on an American keyboard.
+pub(super) type Bare = (Option<String>, Option<char>);
+
 /// What a house has of extensions.
 pub(super) struct State {
     host: RefCell<Host>,
@@ -304,12 +307,13 @@ impl Browser {
     }
 
     /// Keys that the browser does not use itself may be those of an extension. True if they are.
-    pub(super) fn extension_key(&mut self, key: &Key, mods: Mods, now: Instant) -> bool {
+    /// The second is the key by itself, if that is known.
+    pub(super) fn extension_key(&mut self, key: &Key, (bare, place): Bare, mods: Mods, now: Instant) -> bool {
         if self.is_pane() || !(mods.ctrl || mods.alt || mods.meta) || !self.uses_extensions() || self.in_field() {
             return false;
         }
         let name = match key {
-            Key::Text(t) => t.to_lowercase(),
+            Key::Text(t) => bare.as_deref().unwrap_or(t).to_lowercase(),
             Key::F(n) => format!("f{n}"),
             Key::Left => "left".into(),
             Key::Right => "right".into(),
@@ -322,7 +326,7 @@ impl Browser {
             Key::Delete => "delete".into(),
             _ => return false,
         };
-        let pressed = Keys { ctrl: mods.ctrl, alt: mods.alt, shift: mods.shift, meta: mods.meta, key: name };
+        let pressed = Keys { ctrl: mods.ctrl, alt: mods.alt, shift: mods.shift, meta: mods.meta, key: name, place };
         let found = self.house.extend.host.borrow().command(&pressed);
         let Some(((extension, name), tab)) = found.zip(self.tab().map(|t| t.number.number())) else { return false };
         self.tell_tabs(now);

@@ -921,6 +921,8 @@ pub struct Browser {
     panes: panes::State,
     /// Notifications of extensions.
     cards: notices::State,
+    /// The key that comes next, by itself.
+    bare: extend::Bare,
     /// Two fingers that make the page larger.
     pinch: pinch::State,
     /// What they do at the ends of the page.
@@ -1151,6 +1153,7 @@ impl Browser {
             dragging: drag::State::default(),
             panes: panes::State::default(),
             cards: notices::State::default(),
+            bare: Default::default(),
             pinch: pinch::State::default(),
             pulls: swipe::State::default(),
             choosing: None,
@@ -3863,6 +3866,20 @@ impl Browser {
         self.toolbar_dirty = true;
     }
 
+    /// Says of the key that comes next what it writes with nothing held, and what the one at its
+    /// place writes on an American keyboard: shortcuts of extensions go by that.
+    pub fn name_key(&mut self, bare: Option<String>, place: Option<char>) {
+        self.bare = (bare, place);
+    }
+
+    /// Keys that write nothing yet, such as an accent: they can only be a shortcut.
+    pub fn silent_key(&mut self, mods: Mods, now: Instant) {
+        let bare = std::mem::take(&mut self.bare);
+        if let Some(t) = bare.0.clone() {
+            self.extension_key(&Key::Text(t), bare, mods, now);
+        }
+    }
+
     /// A key press. Returns false if the last tab was closed.
     pub fn key(&mut self, key: &Key, mods: Mods, now: Instant) -> bool {
         self.press_key(key, mods, false, now)
@@ -3876,6 +3893,7 @@ impl Browser {
     }
 
     fn press_key(&mut self, key: &Key, mods: Mods, again: bool, now: Instant) -> bool {
+        let bare = std::mem::take(&mut self.bare);
         self.input_at.get_or_insert(now);
         if !again {
             // The release may have gone elsewhere.
@@ -3897,7 +3915,7 @@ impl Browser {
             self.leave_fullscreen();
             return open;
         }
-        if !again && self.extension_key(key, mods, now) {
+        if !again && self.extension_key(key, bare, mods, now) {
             return true;
         }
         if self.finds() {
