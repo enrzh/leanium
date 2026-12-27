@@ -109,6 +109,10 @@ pub enum Act {
     Block(f32, f32),
     /// What the user wants of what plays.
     Stage(Do),
+    /// JSON for an extension in the page.
+    Extension(String),
+    /// The developer tools show what the page writes to its console, or not any more.
+    Watch(bool),
 }
 
 /// What a page wants, or says.
@@ -195,6 +199,10 @@ pub enum Tell {
     Playing(Option<Playing>),
     /// The next picture of the film in the small window.
     Film(Film),
+    /// JSON from an extension in the page.
+    Extension(String),
+    /// A line of the console, while that is shown.
+    Console(String),
 }
 
 /// A field that a saved login could go into.
@@ -376,6 +384,14 @@ impl Act {
                 to.u8(70);
                 what.write(to);
             }
+            Act::Extension(words) => {
+                to.u8(80);
+                to.text(cut(words, MAX_PASTE));
+            }
+            Act::Watch(on) => {
+                to.u8(81);
+                to.bool(*on);
+            }
         }
     }
 
@@ -427,6 +443,8 @@ impl Act {
                 Act::Block(x, y)
             }
             70 => Act::Stage(Do::read(from)?),
+            80 => Act::Extension(text(from, MAX_PASTE)?),
+            81 => Act::Watch(from.bool()?),
             _ => return Err(Fault::Value("act")),
         })
     }
@@ -571,6 +589,14 @@ impl Tell {
                 to.u8(45);
                 to.option(area.as_ref(), area_out);
             }
+            Tell::Extension(words) => {
+                to.u8(80);
+                to.text(cut(words, MAX_PASTE));
+            }
+            Tell::Console(line) => {
+                to.u8(81);
+                to.text(cut(line, MAX_TITLE));
+            }
         }
     }
 
@@ -634,6 +660,8 @@ impl Tell {
             45 => Tell::Block(from.option(area_in)?),
             70 => Tell::Playing(from.option(Playing::read)?),
             71 => Tell::Film(Film::read(from)?),
+            80 => Tell::Extension(text(from, MAX_PASTE)?),
+            81 => Tell::Console(text(from, MAX_TITLE)?),
             _ => return Err(Fault::Value("what a page tells")),
         })
     }

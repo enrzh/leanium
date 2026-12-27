@@ -1,0 +1,260 @@
+//! An extension that is there: its folder, what it wants, and what the user has allowed.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::json::Json;
+use super::manifest::{file_name, is_locale, translate, Manifest, When, MAX_MANIFEST};
+
+/// The permissions that there is something for.
+pub const WORKS: [&str; 7] = ["storage", "unlimitedStorage", "tabs", "activeTab", "scripting", "alarms", "contextMenus"];
+/// Where the hosts of extensions are. The name leads nowhere outside.
+pub const ZONE: &str = ".extension.invalid";
+/// The document around the script in the background.
+pub const BACKGROUND: &str = "_background";
+/// Longest file of an extension.
+const MAX_FILE: u64 = 16 << 20;
+/// Longest text that a page gets of all its extensions; `lean_ipc::still::MAX_WORLD` is as much.
+const MAX_WORLD: usize = 3 << 20;
+
+/// The extension that an address belongs to.
+pub fn owner(url: &str) -> Option<&str> {
+    let host = url.strip_prefix("https://")?;
+    let host = &host[..host.find(['/', '?', '#']).unwrap_or(host.len())];
+    host.strip_suffix(ZONE).filter(|id| is_id(id))
+}
+
+/// Whether it can be the name of an extension: 32 letters from a to p.
+pub fn is_id(text: &str) -> bool {
+    text.len() == 32 && text.bytes().all(|b| (b'a'..=b'p').contains(&b))
+}
+
+/// The host of a web address, without its port.
+fn host_of(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+    let rest = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let rest = rest.rsplit_once('@').map_or(rest, |(_, h)| h);
+    Some(rest.rsplit_once(':').filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit())).map_or(rest, |(h, _)| h))
+}
+
+/// See the module.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Extension {
+    /// Its name in addresses.
+    pub id: String,
+    /// Its files.
+    pub dir: PathBuf,
+    /// The folder is a copy in the profile, which goes with it.
+    pub copied: bool,
+    /// The user has turned it on.
+    pub on: bool,
+    /// Also in private windows.
+    pub private: bool,
+    /// The only sites where it may be; `None` for all that it wants.
+    pub sites: Option<Vec<String>>,
+    /// What it wanted when the user has allowed it.
+    pub allowed: Vec<String>,
+    /// What it says of itself.
+    pub manifest: Manifest,
+    /// Its texts in the language of the user.
+    pub messages: Json,
+    /// That language.
+    pub locale: String,
+}
+
+impl Extension {
+    /// Reads what is in the folder. It is off.
+    ///
+    /// # Errors
+    ///
+    /// Says to the user why it cannot be used.
+    pub fn read(id: String, dir: &Path, languages: &[String]) -> Result<Extension, String> {
+        let dir = dir.canonicalize().map_err(|_| "the folder is not there")?;
+        let text = read_in(&dir, "manifest.json", MAX_MANIFEST as u64).and_then(|b| String::from_utf8(b).ok());
+        let mut manifest = Manifest::parse(&text.ok_or("there is no manifest.json in the folder")?, &WORKS)?;
+        let (messages, locale) = texts(&dir, &manifest, languages);
+        manifest.name = translate(&manifest.name, &messages);
+        manifest.description = translate(&manifest.description, &messages);
+        Ok(Extension { id, dir, copied: false, on: false, private: false, sites: None, allowed: Vec::new(), manifest, messages, locale })
+    }
+
+    /// Everything that it may do if the user lets it.
+    pub fn wants(&self) -> Vec<String> {
+        let m = &self.manifest;
+        let mut all = m.permissions.clone();
+        all.extend(m.whole.texts("host_permissions"));
+        for script in m.whole.get("content_scripts").map(Json::items).unwrap_or_default() {
+            all.extend(script.texts("matches"));
+        }
+        all.sort();
+        all.dedup();
+        all
+    }
+
+    /// Whether it wants nothing that it did not want when the user has allowed it.
+    pub fn is_as_allowed(&self) -> bool {
+        self.wants().iter().all(|w| self.allowed.contains(w))
+    }
+
+    /// Whether it has this interface.
+    pub fn has(&self, permission: &str) -> bool {
+        self.manifest.permissions.iter().any(|p| p == permission)
+    }
+
+    /// Whether the user lets it be on this site at all.
+    pub fn is_let_to(&self, url: &str) -> bool {
+        let Some(host) = host_of(url) else { return false };
+        let below = |site: &str| host == site || host.strip_suffix(site).is_some_and(|h| h.ends_with('.'));
+        self.sites.as_ref().is_none_or(|all| all.iter().any(|s| below(s)))
+    }
+
+    /// Whether it may look into this page without having been asked to by a click.
+    pub fn may_see(&self, url: &str) -> bool {
+        self.is_let_to(url) && self.manifest.hosts.iter().any(|p| p.matches(url))
+    }
+
+    /// Whether it has anything to do with this page.
+    pub fn is_for(&self, url: &str) -> bool {
+        self.is_let_to(url) && self.manifest.scripts.iter().any(|s| s.is_for(url)) || self.has("scripting") && self.may_see(url)
+    }
+
+    /// A file of it.
+    pub fn file(&self, name: &str) -> Option<Vec<u8>> {
+        read_in(&self.dir, &file_name(name)?, MAX_FILE)
+    }
+
+    /// The address of one of its files.
+    pub fn address(&self, name: &str) -> String {
+        format!("https://{}{ZONE}/{name}", self.id)
+    }
+
+    /// The answer to a request for one of its files: the type, and the bytes.
+    pub fn answer(&self, path: &str) -> Option<(&'static str, Vec<u8>)> {
+        let path = path.strip_prefix('/')?;
+        if path == BACKGROUND {
+            let (script, module) = self.manifest.background.as_ref()?;
+            let kind = if *module { " type=module" } else { "" };
+            // The name has no quote or bracket that would end the attribute.
+            let script = script.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
+            return Some(("text/html; charset=utf-8", format!("<!doctype html><script src=\"/{script}\"{kind}></script>").into_bytes()));
+        }
+        Some((kind_of(path), self.file(path)?))
+    }
+
+    fn config(&self, private: bool) -> Vec<(String, Json)> {
+        static LAST: AtomicU64 = AtomicU64::new(1);
+        let text = |t: &str| Json::Text(t.to_owned());
+        vec![
+            ("id".into(), text(&self.id)),
+            ("key".into(), Json::Text(LAST.fetch_add(1, Ordering::Relaxed).to_string())),
+            ("base".into(), Json::Text(self.address(""))),
+            ("manifest".into(), self.manifest.whole.clone()),
+            ("messages".into(), self.messages.clone()),
+            ("locale".into(), text(&self.locale)),
+            ("private".into(), Json::Bool(private)),
+        ]
+    }
+
+    /// What a page of the extension itself gets.
+    pub fn for_own(&self, url: &str, private: bool) -> String {
+        let mut config = self.config(private);
+        config.push(("own".into(), Json::Bool(true)));
+        config.push(("back".into(), Json::Bool(url == self.address(BACKGROUND))));
+        Json::Object(config).write()
+    }
+
+    /// What a page gets that it may be in.
+    pub fn for_page(&self, url: &str, private: bool) -> Json {
+        let read = |name: &String| self.file(name).map(|b| String::from_utf8_lossy(&b).into_owned());
+        let (mut css, mut scripts) = (Vec::new(), Vec::new());
+        for script in self.manifest.scripts.iter().filter(|s| self.is_let_to(url) && s.is_for(url)) {
+            css.extend(script.css.iter().filter_map(read).map(Json::Text));
+            let files = script.js.iter().filter_map(|name| Some(code(name, read(name)?))).collect();
+            let when = match script.when { When::Start | When::End | When::Idle => script.when.name() };
+            scripts.push(Json::Object(vec![("when".into(), Json::Text(when.into())), ("files".into(), Json::List(files))]));
+        }
+        let mut config = self.config(private);
+        config.push(("css".into(), Json::List(css)));
+        config.push(("scripts".into(), Json::List(scripts)));
+        Json::Object(config)
+    }
+}
+
+/// A script for `world.js`.
+pub fn code(name: &str, code: String) -> Json {
+    Json::Object(vec![("name".into(), Json::Text(name.to_owned())), ("code".into(), Json::Text(code))])
+}
+
+/// Puts what several extensions have for a page together. Those for which there is no room are
+/// left out, and named.
+pub fn joined(all: Vec<(String, Json)>) -> (Option<String>, Vec<String>) {
+    let (mut text, mut left_out) = (String::new(), Vec::new());
+    for (name, config) in all {
+        let config = config.write();
+        if text.len() + config.len() + 20 > MAX_WORLD {
+            left_out.push(name);
+            continue;
+        }
+        text.push_str(if text.is_empty() { "" } else { "," });
+        text.push_str(&config);
+    }
+    ((!text.is_empty()).then(|| format!("{{\"worlds\":[{text}]}}")), left_out)
+}
+
+/// A file in a folder, and in no other place that a link leads to.
+fn read_in(dir: &Path, name: &str, most: u64) -> Option<Vec<u8>> {
+    let path = dir.join(name).canonicalize().ok().filter(|p| p.starts_with(dir))?;
+    let file = std::fs::File::open(path).ok()?;
+    let there = file.metadata().ok().filter(|m| m.is_file() && m.len() <= most)?;
+    let mut bytes = Vec::with_capacity(there.len() as usize);
+    file.take(most + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= most).then_some(bytes)
+}
+
+/// The texts of an extension: those of its own language, and over them those of the user's.
+fn texts(dir: &Path, manifest: &Manifest, languages: &[String]) -> (Json, String) {
+    let Some(first) = &manifest.locale else { return (Json::Object(Vec::new()), "en".into()) };
+    let read = |locale: &str| {
+        let bytes = read_in(dir, &format!("_locales/{locale}/messages.json"), 2 << 20)?;
+        Json::parse_with_comments(&String::from_utf8(bytes).ok()?).filter(|j| matches!(j, Json::Object(_)))
+    };
+    let mut all = read(first).map(|j| j.members().to_vec()).unwrap_or_default();
+    let wanted = languages.first().map(|l| l.replace('-', "_")).filter(|l| is_locale(l));
+    let short = wanted.as_ref().and_then(|l| l.split('_').next()).map(str::to_owned);
+    for locale in wanted.into_iter().chain(short) {
+        if locale == *first {
+            return (Json::Object(all), locale);
+        }
+        if let Some(more) = read(&locale) {
+            // The last one of a name counts, in script as here.
+            let names: std::collections::HashSet<&str> = more.members().iter().map(|(n, _)| n.as_str()).collect();
+            all.retain(|(n, _)| !names.contains(n.as_str()));
+            all.extend(more.members().iter().cloned());
+            return (Json::Object(all), locale);
+        }
+    }
+    (Json::Object(all), first.clone())
+}
+
+fn kind_of(path: &str) -> &'static str {
+    let end = path.rsplit_once('.').map_or("", |(_, e)| e).to_ascii_lowercase();
+    match end.as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" | "map" => "application/json",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ttf" => "font/ttf",
+        "wasm" => "application/wasm",
+        "txt" | "md" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}

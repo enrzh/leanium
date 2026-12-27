@@ -82,7 +82,7 @@ use lean_ipc::favor::Favor;
 use lean_ipc::control::{greet_while, Control, FromBrowser, FromHelper, Role, Sent, Welcome, PROTOCOL};
 use lean_ipc::helper::Helper;
 use lean_ipc::scene::{self, News, Painting, Pixels};
-use lean_ipc::still::{Down, Laid, Open, Up, Window, BUILD, MAX_DATA, PADS, SHARPS};
+use lean_ipc::still::{Down, Laid, Open, Up, Window, BUILD, MAX_DATA, MAX_WORLD, PADS, SHARPS};
 use lean_ipc::{Port, Receiver, SendError};
 use lean_paint::{FontContext, ImageStore, Sampling};
 
@@ -740,6 +740,10 @@ struct Remote<'a> {
     wheels: VecDeque<(u64, (f32, f32), bool)>,
     copies: bool,
     evals: usize,
+    /// The page was given something of an extension.
+    extended: bool,
+    /// The developer tools read its console.
+    watched: bool,
     searches: usize,
     /// The window waits to hear where a link is.
     seeks_link: bool,
@@ -1022,6 +1026,10 @@ impl Remote<'_> {
                 self.evals = self.evals.checked_sub(1)?;
                 Update::Evaluated(result)
             }
+            Tell::Console(line) => self.watched.then_some(Update::Console(line))?,
+            // Only from a page that was given something of an extension. What it may ask for is
+            // up to the browser, see `ext::host`.
+            Tell::Extension(text) => self.extended.then_some(Update::Extension(text))?,
             // A page that the user has not used cannot keep him.
             Tell::Leave(leave) => {
                 std::mem::take(&mut self.process.leaving).then_some(Update::Leave(leave || !self.process.used))?
@@ -1102,6 +1110,8 @@ impl Remote<'_> {
             }
             Command::Leave => self.process.leaving = true,
             Command::Eval(_) => self.evals += 1,
+            Command::Extension(_) => self.extended = true,
+            Command::Watch(on) => self.watched = *on,
             Command::Contains(_) => self.searches += 1,
             Command::Find(words) => {
                 self.finding = !words.is_empty();
@@ -1205,6 +1215,8 @@ pub(super) fn show(
     let most = arrived.most_bytes();
     let notifications = arrived.notifications() as u8;
     let came = arrived.came(&to.url);
+    let world = arrived.world().map(|w| (w.own, w.text.clone())).filter(|(_, text)| text.len() <= MAX_WORLD);
+    let extended = world.is_some();
     let (mut whole, body) = arrived.into_parts(most)?;
     if cancel.is_cancelled() {
         return Ok(());
@@ -1237,6 +1249,7 @@ pub(super) fn show(
         freeze_after: u32::try_from(shared.session.freeze_after.as_millis()).unwrap_or(u32::MAX),
         hides,
         came,
+        world,
     }))?;
     let coming = coming::Coming::start(None, body, process.port.clone(), process.arriving.clone(), mailbox.clone(), false, |part| match part {
         coming::Part::Bytes(bytes) => (0, Down::Data(bytes)),
@@ -1261,6 +1274,8 @@ pub(super) fn show(
         wheels: VecDeque::new(),
         copies: false,
         evals: 0,
+        extended,
+        watched: false,
         searches: 0,
         seeks_link: false,
         overlay: Overlay::default(),

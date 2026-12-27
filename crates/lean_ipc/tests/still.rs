@@ -61,7 +61,12 @@ fn messages_arrive_as_sent() {
         freeze_after: 30_000,
         hides: true,
         came: Came { referrer: "http://a.test/".into(), status: 404, waited: 17, passage: Some("text=a%20b".into()) },
+        world: Some((true, "{}".into())),
     }));
+    there_and_back(Down::Act(Act::Extension("{}".into())));
+    there_and_back(Up::Tell(Tell::Extension("{}".into())));
+    there_and_back(Down::Act(Act::Watch(true)));
+    there_and_back(Up::Tell(Tell::Console("Log: a".into())));
     there_and_back(Down::Data(vec![1, 2, 3]));
     there_and_back(Down::All(None));
     there_and_back(Down::All(Some("cut off".into())));

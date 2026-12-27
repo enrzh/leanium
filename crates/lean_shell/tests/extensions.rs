@@ -1,0 +1,89 @@
+//! The scripts of extensions in a page: a world of their own, and what they ask for.
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use lean_net::Client;
+use lean_shell::session::{Arrived, Cancel, Command, Navigation, PageSession, SessionOptions, Update, World};
+
+/// Serves `page` for any path.
+fn serve(page: &'static str) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}/", listener.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let (mut head, mut byte) = (Vec::new(), [0]);
+            while !head.ends_with(b"\r\n\r\n") && matches!(stream.read(&mut byte), Ok(1)) {
+                head.push(byte[0]);
+            }
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
+        }
+    });
+    url
+}
+
+/// Runs a page with a script of an extension at a time until `done`, and says what it has told.
+fn run(page: &'static str, when: &str, code: &str, more: &[&str], done: impl Fn(&PageSession, &[Update]) -> bool) -> (String, Vec<Update>) {
+    let world = format!(
+        r#"{{"worlds":[{{"id":"abc","key":"k1","base":"https://abc.extension.invalid/","manifest":{{"name":"T"}},"messages":{{}},"locale":"en","private":false,"css":[],"scripts":[{{"when":"document_{when}","files":[{{"name":"a.js","code":{code:?}}}]}}]}}]}}"#
+    );
+    let options = SessionOptions { world: Some(Arc::new(World { own: false, text: world })), ..SessionOptions::default() };
+    let client = Arc::new(Client::new(Default::default()));
+    let mut arrived = Arrived::fetch(&client, &Navigation::to(serve(page)), options).unwrap();
+    let mut s = PageSession::open(&mut arrived, None, None, true, &Cancel::default()).unwrap();
+    let (end, mut told) = (Instant::now() + Duration::from_secs(5), Vec::new());
+    for text in more {
+        s.command(Command::Extension((*text).to_owned()), Instant::now());
+    }
+    while Instant::now() < end {
+        s.run(Instant::now());
+        s.refresh();
+        told.extend(s.take_updates());
+        if done(&s, &told) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    (s.title().to_owned(), told)
+}
+
+fn extension(told: &[Update]) -> Vec<&str> {
+    told.iter().filter_map(|u| if let Update::Extension(text) = u { Some(&**text) } else { None }).collect()
+}
+
+#[test]
+fn a_script_sees_the_page_but_not_its_variables() {
+    let page = "<title>-</title><p id=a>text</p><script>var secret = 1; Element.prototype.remove = null;</script>";
+    let code = "document.title = [typeof secret, document.getElementById('a').textContent, typeof Element.prototype.remove, document.defaultView === window].join();";
+    let (title, _) = run(page, "end", code, &[], |s, _| s.title() != "-");
+    assert_eq!(title, "undefined,text,function,true");
+}
+
+#[test]
+fn a_page_without_scripts_has_the_extension_too() {
+    let (title, _) = run("<title>-</title><p>x", "idle", "document.title = 'seen'", &[], |s, _| s.title() != "-");
+    assert_eq!(title, "seen");
+}
+
+#[test]
+fn the_page_sees_nothing_of_the_script() {
+    let page = "<title>-</title><script>
+        let seen = typeof chrome + typeof mine;
+        addEventListener('unhandledrejection', () => { seen += 'rejection'; });
+        addEventListener('error', () => { seen += 'error'; });
+        setTimeout(() => { document.title = seen; }, 200);
+    </script>";
+    let code = "var mine = 1; Promise.reject(new Error('own')); (async () => { throw {}; })(); document.addEventListener('x', () => { throw mine; }); document.dispatchEvent(new Event('x'));";
+    let (title, _) = run(page, "start", code, &[], |s, _| s.title() != "-");
+    assert_eq!(title, "undefinedundefined");
+}
+
+#[test]
+fn messages_go_both_ways() {
+    let code = "chrome.runtime.onMessage.addListener((m, sender, answer) => { document.title = m.word; answer('heard'); });";
+    let message = r#"{"x":"abc","do":"event","name":"runtime.onMessage","args":[{"word":"hello"},{"id":"abc"}],"n":7}"#;
+    let (title, told) = run("<title>-</title><p>x", "start", code, &[message], |_, told| extension(told).iter().any(|t| t.contains("heard")));
+    assert_eq!(title, "hello", "{:?}", extension(&told));
+}

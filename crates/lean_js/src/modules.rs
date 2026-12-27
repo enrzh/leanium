@@ -607,6 +607,13 @@ pub(crate) fn on_dynamic_import<'s, 'i>(
 ) -> Option<v8::Local<'s, v8::Promise>> {
     let resolver = v8::PromiseResolver::new(scope)?;
     let promise = resolver.get_promise(scope);
+    if crate::frames::in_world(scope) {
+        // The module would run in the page.
+        let why = js_str(scope, "content scripts cannot import modules");
+        let error = v8::Exception::type_error(scope, why);
+        resolver.reject(scope, error);
+        return Some(promise);
+    }
     crate::frames::at_home(scope, |scope| {
         let kind = type_of(scope, attributes, 2);
         import(scope, resolver, options, referrer, (specifier, kind));

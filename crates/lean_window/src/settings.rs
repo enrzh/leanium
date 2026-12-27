@@ -7,6 +7,7 @@ use lean_net::Profile;
 use lean_shell::session::Navigation;
 
 use crate::bookmarks::{self, Bookmarks};
+use crate::ext::store::Extensions;
 use crate::filters::Filters;
 use crate::pages::{data_url, escape, STYLE};
 use crate::passwords::Passwords;
@@ -111,6 +112,7 @@ pub(crate) struct Store {
     pub shelved: Shelved,
     pub passwords: Passwords,
     pub filters: Arc<Filters>,
+    pub extensions: Arc<Extensions>,
     /// None if this program cannot have any.
     pub updates: Option<Arc<Updates>>,
 }
@@ -142,6 +144,8 @@ impl Store {
             shelved: Shelved::load(profile),
             passwords: Passwords::load(profile),
             filters: Filters::of(profile),
+            // The house puts them there, as they need the languages of the user.
+            extensions: Arc::default(),
             updates: Updates::of(profile),
         }
     }
@@ -215,7 +219,7 @@ impl Store {
             field("Search engine", "search", s.search.as_deref(), "default; else https://host/?q=%s"),
             field("Start page", "start-page", s.start_page.as_deref(), "new tab"),
             self.permissions.list(),
-            self.updates.as_ref().map(|u| u.section()).unwrap_or_default() + &self.filters.section() + &self.password_list() + &self.bookmark_list() + &self.visit_list(),
+            self.updates.as_ref().map(|u| u.section()).unwrap_or_default() + &self.filters.section() + &self.extensions.section() + &self.password_list() + &self.bookmark_list() + &self.visit_list(),
         ))
     }
 

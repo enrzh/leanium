@@ -41,13 +41,15 @@ use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 70;
+pub const BUILD: u64 = 80;
 /// Longest piece of a document.
 pub const MAX_DATA: usize = 64 << 10;
 /// Longest document of a page, as long as one that is shown in the browser itself.
 pub const MAX_PAGE: usize = 32 << 20;
 /// Longest one of a frame, which comes in one answer.
 pub const MAX_DOCUMENT: usize = 8 << 20;
+/// Longest text about the extensions of a page.
+pub const MAX_WORLD: usize = 3 << 20;
 /// Longest PDF file.
 pub const MAX_PAPER: usize = media::MAX_PAPER;
 /// Widest page that is painted, in device pixels.
@@ -235,6 +237,8 @@ pub struct Open {
     /// The blocker of the user may hide something in the page. If not, it does not ask.
     pub hides: bool,
     pub came: Came,
+    /// What extensions have to do with it: whether it is a page of one, and the JSON for it.
+    pub world: Option<(bool, String)>,
 }
 
 /// From the browser.
@@ -384,6 +388,10 @@ impl Message for Down {
                 to.u16(o.came.status);
                 to.u32(o.came.waited);
                 to.option(o.came.passage.as_deref().filter(short), Writer::text);
+                to.option(o.world.as_ref().filter(|(_, text)| text.len() <= MAX_WORLD), |to, (own, text)| {
+                    to.bool(*own);
+                    to.text(text);
+                });
             }
             Down::Data(bytes) => to.bytes(bytes),
             Down::Send { from, length } => {
@@ -423,7 +431,7 @@ impl Message for Down {
 
     fn rule(kind: u16) -> Option<Rule> {
         match kind {
-            OPEN => Some(Rule::urgent(2 * MAX_URL + MAX_HEADERS * 2 * (MAX_HEADER + 4) + MAX_SANDBOXES * (MAX_TEXT + 4) + 2 * MAX_TEXT + 256)),
+            OPEN => Some(Rule::urgent(2 * MAX_URL + MAX_HEADERS * 2 * (MAX_HEADER + 4) + MAX_SANDBOXES * (MAX_TEXT + 4) + 2 * MAX_TEXT + MAX_WORLD + 262)),
             // In one lane, so that the end comes last.
             DATA => Some(Rule::bulk(MAX_DATA + 4)),
             ALL => Some(Rule::bulk(MAX_REASON + 5)),
@@ -484,6 +492,7 @@ impl Message for Down {
                     waited: from.u32()?,
                     passage: from.option(|from| text(from, MAX_TEXT, "passage"))?,
                 },
+                world: from.option(|from| Ok((from.bool()?, text(from, MAX_WORLD, "extensions")?)))?,
             })),
             DATA => from.bytes(MAX_DATA, "document").map(|b| Down::Data(b.to_vec())),
             SEND => Ok(Down::Send { from: from.u32()?, length: from.u32()? }),

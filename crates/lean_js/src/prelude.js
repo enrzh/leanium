@@ -53,6 +53,8 @@
   const { iterator } = Symbol;
   const { stringify } = JSON;
   const asText = String;
+  // The source of a function, for `world.js`.
+  const { toString: functionText } = window.Function.prototype;
   const begins = (text, start) => apply(startsWith, text, [start]);
   const beforeHash = (url) => {
     const at = apply(indexOf, url, ['#']);

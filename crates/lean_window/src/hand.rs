@@ -85,6 +85,9 @@ pub fn act(command: &Command) -> Option<Act> {
         Command::ReduceMotion(on) => Act::ReduceMotion(*on),
         Command::Covered(on) => Act::Covered(*on),
         Command::Eval(source) => Act::Eval(source.clone()),
+        Command::Watch(on) => Act::Watch(*on),
+        // A part of it would be of no use.
+        Command::Extension(text) if text.len() <= MAX_PASTE => Act::Extension(text.clone()),
         Command::Contains(what) => Act::Contains(what.clone()),
         Command::Leave => Act::Leave,
         Command::Travel { url, state } => Act::Travel { url: url.clone(), state: *state },
@@ -146,6 +149,8 @@ pub fn command(act: Act) -> Command {
         Act::ReduceMotion(on) => Command::ReduceMotion(on),
         Act::Covered(on) => Command::Covered(on),
         Act::Eval(source) => Command::Eval(source),
+        Act::Extension(text) => Command::Extension(text),
+        Act::Watch(on) => Command::Watch(on),
         Act::Contains(what) => Command::Contains(what),
         Act::Leave => Command::Leave,
         Act::Travel { url, state } => Command::Travel { url, state },
@@ -221,6 +226,8 @@ pub fn tell(update: Update) -> Option<Tell> {
             Tell::Menu { link: url(menu.link), image: url(menu.image), selected: menu.selected, field: menu.field, by }
         }
         Update::Evaluated(result) => Tell::Evaluated(result),
+        Update::Console(line) => Tell::Console(line),
+        Update::Extension(text) if text.len() <= MAX_PASTE => Tell::Extension(text),
         Update::Contains(yes) => Tell::Contains(yes),
         Update::Block(area) => Tell::Block(area.map(|r| [r.x, r.y, r.width, r.height])),
         Update::Leave(yes) => Tell::Leave(yes),

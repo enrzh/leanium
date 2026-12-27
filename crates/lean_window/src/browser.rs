@@ -64,10 +64,12 @@ mod asks;
 mod blink;
 mod blocker;
 mod copy;
+mod dev;
 mod dialogs;
 mod files;
 mod handles;
 mod drag;
+mod extend;
 mod leave;
 mod list;
 mod lens;
@@ -1002,6 +1004,7 @@ pub struct Browser {
     input_at: Option<Instant>,
     panel_on: bool,
     panel: Option<Panel>,
+    dev: dev::State,
     found_link: Option<Option<Rect>>,
     evaluated: Option<Result<String, String>>,
     contains: Option<bool>,
@@ -1178,6 +1181,7 @@ impl Browser {
             input_at: None,
             panel_on: false,
             panel: None,
+            dev: dev::State::default(),
             found_link: None,
             evaluated: None,
             contains: None,
@@ -1388,6 +1392,7 @@ impl Browser {
             self.trouble.wake_at(),
             self.sounds.wake_at(),
             self.updates_at(),
+            self.extensions_at(),
             self.passwords_at(),
             self.reading_at(),
             self.spelling.wake_at(),
@@ -1944,6 +1949,8 @@ impl Browser {
         self.let_sleep();
         // What its pages have not written to the end goes with them.
         self.handles = handles::State::default();
+        self.end_dev();
+        self.end_extensions(self.house.count() <= 1);
         if !self.leave_house() {
             // The others go on, and nobody waits for this one.
             return;
@@ -2302,6 +2309,8 @@ impl Browser {
         self.keep_session(now);
         self.keep_visits(now);
         self.tend_blocker();
+        self.tend_extensions(now);
+        self.tend_dev(now);
         self.tend_marks(now);
         self.tend_updates();
     }
@@ -2672,7 +2681,13 @@ impl Browser {
 
     /// A page has something for the browser to do.
     fn on_update(&mut self, index: usize, from_loading: bool, command: u64, mut update: Update, now: Instant) {
+        if let Update::Extension(text) = &update {
+            return self.hear_extension(index, from_loading, text, now);
+        }
         if let Update::Navigate { to, .. } = &mut update {
+            if self.is_kept_from_extension(index, from_loading, &to.url) {
+                return;
+            }
             if self.from_trouble(index, from_loading, to, now) || self.from_marks(index, from_loading, to, now) || self.from_settings(index, from_loading, to, now) {
                 return;
             }
@@ -2890,7 +2905,13 @@ impl Browser {
                     }
                 }
             }
+            Update::Evaluated(result) if active && !from_loading => {
+                if let Some(result) = self.heed_evaluated(result) {
+                    self.evaluated = Some(result);
+                }
+            }
             Update::Evaluated(result) => self.evaluated = Some(result),
+            Update::Console(text) if active => self.heed_console(&text),
             Update::Found(found) => {
                 let page = t.shown.as_ref().filter(|_| !from_loading).map(|s| s.page.id);
                 if let Some(f) = self.find.as_mut().filter(|f| Some(f.page) == page) {
@@ -3563,6 +3584,7 @@ impl Browser {
             Some(Zone::UrlBar) if self.press_refusals(x, now) => {}
             Some(Zone::UrlBar) => self.focus_address(),
             None if self.press_vault(now) => {}
+            None if self.in_page() && self.press_dev() => {}
             // As on every Mac. Elsewhere Control opens links in new tabs.
             None if y >= self.top() && mods.ctrl && cfg!(target_os = "macos") => {
                 self.menu.by_control = true;
@@ -3797,6 +3819,8 @@ impl Browser {
             self.edit_key(key, mods, now);
         } else if self.asked().is_some() {
             self.dialog_key(key, mods, again);
+        } else if self.dev_has_keys() {
+            self.dev_key(key, mods);
         } else if !self.vault_key(key, mods, again, now) {
             self.page_key(key, mods, now);
         }
@@ -3897,6 +3921,12 @@ impl Browser {
             }
             return;
         }
+        if self.dev_has_keys() {
+            if done {
+                self.dev_text(text);
+            }
+            return;
+        }
         if self.vault_text(text, done) {
             return;
         }
@@ -3950,11 +3980,7 @@ impl Browser {
         let editing = self.in_field() || self.shown().is_some_and(|s| s.live.listens.editing);
         match key {
             Key::F(5) => self.reload(mods.shift || mods.ctrl, now),
-            Key::F(12) => {
-                self.panel_on = !self.panel_on;
-                self.panel = None;
-                self.dirty = true;
-            }
+            Key::F(12) => self.switch_panel(mods.shift, now),
             // It cannot be undone, so it takes two.
             Key::Backspace if mods.primary() && mods.shift => match self.clear_until.take() {
                 Some(_) => {
@@ -4539,6 +4565,9 @@ impl Browser {
     }
 
     fn panel_lines(&self) -> Vec<String> {
+        if let Some(lines) = self.dev_lines() {
+            return lines;
+        }
         let mb = |b: usize| b as f64 / f64::from(1 << 20);
         let memory = lean_sys::memory();
         let footprint = memory.footprint_bytes.unwrap_or(memory.resident_bytes) as usize;

@@ -34,6 +34,7 @@ pub mod brush;
 mod clipboard;
 mod colors;
 pub mod downloads;
+pub mod ext;
 pub mod far_page;
 pub mod favors;
 mod filters;
