@@ -106,7 +106,7 @@ fn joined(mut a: Side, mut b: Side, lines: Vec<Line>, look: impl Fn(&str)) -> (S
     }
     let back = told.iter().filter(|t| t.kind != "application").map(|t| {
         let kind = if t.kind == "video" { Kind::Video } else { Kind::Audio };
-        Line { mid: t.mid.clone(), kind, sends: false, receives: true, stream: String::new(), track: String::new(), layers: Vec::new() }
+        Line { codecs: vec![], mid: t.mid.clone(), kind, sends: false, receives: true, stream: String::new(), track: String::new(), layers: Vec::new() }
     });
     b.call.send(Order::Answer(back.collect()));
     let answer = b.text();
@@ -167,7 +167,7 @@ fn two_pages_send_each_other_messages() {
 #[test]
 fn frames_arrive_whole() {
     for layers in [vec![], vec!["l".to_owned(), "h".to_owned()]] {
-        let line = Line { mid: String::new(), kind: Kind::Video, sends: true, receives: false, stream: "s".into(), track: "t".into(), layers: layers.clone() };
+        let line = Line { codecs: vec![Codec::H264], mid: String::new(), kind: Kind::Video, sends: true, receives: false, stream: "s".into(), track: "t".into(), layers: layers.clone() };
         let (a, mut b) = with_lines(true, vec![line]);
         let names = if layers.is_empty() { vec![String::new()] } else { layers };
         let mid = |side: &Side| side.kept.iter().find_map(|n| if let News::Told(all) = n { all.iter().find(|t| t.kind == "video").map(|t| t.mid.clone()) } else { None });
@@ -375,4 +375,37 @@ fn a_server_passes_on_by_tcp_where_nothing_else_works() {
     c.call.send(Order::Offer { restart: false, data: true, lines: Vec::new() });
     c.text();
     assert!(c.ways().is_empty());
+}
+
+#[test]
+fn each_peer_can_order_the_video_payloads() {
+    let (mut a, mut b) = (side(true), side(true));
+    let video = |mid, codecs| Line {
+        mid, kind: Kind::Video, sends: true, receives: true, stream: "s".into(), track: "t".into(), layers: vec![], codecs,
+    };
+    let first = |sdp: &str, codec: &str| {
+        let line = sdp.lines().find(|line| line.starts_with("m=video ")).unwrap();
+        let pt = line.split_ascii_whitespace().nth(3).unwrap();
+        let prefix = format!("a=rtpmap:{pt} {codec}/");
+        assert!(sdp.lines().any(|line| line.starts_with(&prefix)), "{sdp}");
+    };
+    let lines = vec![video(String::new(), vec![Codec::Vp8, Codec::H264])];
+    a.call.send(Order::Offer { restart: false, data: false, lines });
+    let offer = a.text();
+    first(&offer, "VP8");
+    b.call.send(Order::Remote { is_offer: true, text: offer });
+    let mid = b.until("video", |n| match n {
+        News::Told(all) => all.iter().find(|t| t.kind == "video").map(|t| t.mid.clone()),
+        News::Failed(why) => panic!("{why}"),
+        _ => None,
+    });
+    b.call.send(Order::Answer(vec![video(mid, vec![Codec::H264, Codec::Vp8])]));
+    let answer = b.text();
+    first(&answer, "H264");
+    a.call.send(Order::Remote { is_offer: false, text: answer });
+    a.until("answer", |n| match n {
+        News::Told(_) => Some(()),
+        News::Failed(why) => panic!("{why}"),
+        _ => None,
+    });
 }

@@ -887,3 +887,12 @@ fn commands_are_told_to_who_knows_them() {
     assert_eq!(page.run("$('d').addEventListener('command', () => $('d').remove(), { once: true }); press('d', 'close'); $('d') === null"), "true");
     assert_eq!(page.log(), "d:show-modal d:show-modal d:close");
 }
+
+#[test]
+fn hints_replace_hints_above_an_auto_menu() {
+    let mut page = Page::new("<div popover id=m></div><div popover=hint id=a></div><div popover=hint id=b></div>");
+    page.run("$('m').showPopover(); $('a').showPopover(); $('b').showPopover()");
+    assert_eq!(page.run("['m','a','b'].map(id => $(id).matches(':popover-open')).join()"), "true,false,true");
+    assert!(page.js.close_request());
+    assert_eq!(page.run("$('m').matches(':popover-open') && !$('b').matches(':popover-open')"), "true");
+}

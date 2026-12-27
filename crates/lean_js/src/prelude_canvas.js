@@ -27,7 +27,7 @@
       others = [];
       lent.canvasFlush(buffer, count, list);
     };
-    // Starts an operation. The caller adds its numbers, at most twelve, and
+    // Starts an operation. The caller adds its numbers, at most thirteen, and
     // must have converted them before, as that can run script.
     const put = (id, code) => {
       if (at > SIZE - 16 || others.length > 1000) flush();
@@ -458,6 +458,7 @@
     const composites = ('source-over source-in source-out source-atop destination-over destination-in destination-out '
       + 'destination-atop lighter copy xor multiply screen overlay darken lighten color-dodge color-burn hard-light '
       + 'soft-light difference exclusion hue saturation color luminosity').split(' ');
+    const variants = ['normal', 'small-caps', 'all-small-caps', 'petite-caps', 'all-petite-caps', 'unicase', 'titling-caps'];
     const caps = ['butt', 'round', 'square'];
     const joins = ['miter', 'round', 'bevel'];
     const qualities = ['low', 'medium', 'high'];
@@ -481,8 +482,10 @@
       const { font, letterSpacing, wordSpacing, align, baseline, direction } = c.s;
       const rtl = direction === 'rtl'
         || (direction === 'inherit' && c.element !== null && native.computed(c.element, 'direction') === 'rtl');
-      return [0, font.size, font.weight, font.italic ? 1 : 0, font.smallCaps ? 1 : 0,
-        parseSpacing(letterSpacing, font.size), parseSpacing(wordSpacing, font.size), align, baseline, rtl ? 1 : 0, widths.get(c.s.stretch)];
+      return [0, font.size, font.weight, font.italic ? 1 : 0, listIndexOf(variants, c.s.caps),
+        parseSpacing(letterSpacing, font.size), parseSpacing(wordSpacing, font.size), align, baseline, rtl ? 1 : 0, widths.get(c.s.stretch),
+        +(c.s.kerning === 'normal' || (c.s.kerning === 'auto' && c.s.rendering !== 'optimizeSpeed')),
+        +(c.s.rendering !== 'optimizeSpeed')];
     };
     const move = (c) => {
       const s = c.s;
@@ -782,10 +785,12 @@
       set font(v) {
         const c = this.#c;
         v = `${v}`;
-        if (v === c.s.font.text) return;
+        if (v === c.s.font.text && c.s.stretch === c.s.font.stretch
+          && c.s.caps === (c.s.font.smallCaps ? 'small-caps' : 'normal')) return;
         const font = parseFont(v, c.element);
         if (font === null) return;
         c.s.font = font;
+        c.s.caps = font.smallCaps ? 'small-caps' : 'normal';
         c.s.stretch = font.stretch;
         c.dirty |= LETTERED;
       }
@@ -812,7 +817,12 @@
         this.#c.dirty |= LETTERED;
       }
       get fontKerning() { return this.#c.s.kerning; }
-      set fontKerning(v) { this.#c.s.kerning = `${v}`; }
+      set fontKerning(v) {
+        v = `${v}`;
+        if (!/^(auto|normal|none)$/.test(v)) return;
+        this.#c.s.kerning = v;
+        this.#c.dirty |= LETTERED;
+      }
       get fontStretch() { return this.#c.s.stretch; }
       set fontStretch(v) {
         if (!widths.has(`${v}`)) return;
@@ -820,9 +830,19 @@
         this.#c.dirty |= LETTERED;
       }
       get fontVariantCaps() { return this.#c.s.caps; }
-      set fontVariantCaps(v) { this.#c.s.caps = `${v}`; }
+      set fontVariantCaps(v) {
+        v = `${v}`;
+        if (listIndexOf(variants, v) < 0) return;
+        this.#c.s.caps = v;
+        this.#c.dirty |= LETTERED;
+      }
       get textRendering() { return this.#c.s.rendering; }
-      set textRendering(v) { this.#c.s.rendering = `${v}`; }
+      set textRendering(v) {
+        v = `${v}`;
+        if (!/^(auto|optimizeSpeed|optimizeLegibility|geometricPrecision)$/.test(v)) return;
+        this.#c.s.rendering = v;
+        this.#c.dirty |= LETTERED;
+      }
       fillText(text, x, y, max) { drawText(this.#c, text, x, y, max, 0); }
       strokeText(text, x, y, max) { drawText(this.#c, text, x, y, max, 1); }
       measureText(text) {

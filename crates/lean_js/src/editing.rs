@@ -16,6 +16,8 @@ use crate::strings::{js_str, to_text};
 use lean_dom::{Boundary, Document, EditCommand, EditTree, Edited, EditingHost, NodeId, Seen};
 use std::cell::Cell;
 
+mod motion;
+
 /// The document of a page, with the rules for what gets into it.
 struct Page<'a> {
     shared: &'a Shared,
@@ -301,6 +303,7 @@ fn edit(scope: Scope, args: Args, mut rv: Ret) {
             let on = args.get(1).is_true();
             shared.state.borrow_mut().editing.design = on;
         }
+        14 => rv.set_bool(motion::modify(shared, &text(scope, 1), &text(scope, 2), &text(scope, 3))),
         7 => rv.set_bool(lean_dom::is_editing_command(&text(scope, 1))),
         8 => {
             let host = {

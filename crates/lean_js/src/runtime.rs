@@ -1823,6 +1823,7 @@ pub(crate) fn clear(scope: &mut v8::PinScope, document: Document, url: &str) -> 
     crate::compiles::end(shared);
     shared.queues.borrow_mut().clear();
     end_messages(shared);
+    shared.online.set(lean_sys::has_network());
     crate::media::clear(shared);
     let state = &mut *shared.state.borrow_mut();
     for wrapper in state.wrappers.drain() {
@@ -1978,6 +1979,15 @@ pub(crate) fn shared_parts(
         interfaces: RefCell::default(),
         modules: RefCell::default(),
         caches: RefCell::default(),
+        _network: {
+            let weak = Arc::downgrade(&mail);
+            lean_sys::NetworkWatch::new(move || {
+                if let Some(mail) = weak.upgrade() {
+                    mail.push(crate::messages::Mail::Network(lean_sys::has_network()));
+                }
+            })
+        },
+        online: Cell::new(lean_sys::has_network()),
         mail,
         ports: RefCell::new(Ports::new(family)),
         workers: RefCell::new(Workers::new(config)),

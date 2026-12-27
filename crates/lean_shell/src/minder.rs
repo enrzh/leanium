@@ -173,7 +173,7 @@ impl Driver {
             return;
         }
         let own = self.js.memory_usage();
-        if own.heap_total + own.external + theirs > self.opts.scripts.max_heap {
+        if own.heap_total + own.external + theirs > self.opts.scripts.buffer_limit() {
             let live = workers.iter().filter(|w| !self.minder.stopped.contains(&w.id()));
             if let Some(largest) = live.max_by_key(|w| w.heap()) {
                 self.stop_worker(largest, "the page and its workers use too much memory");

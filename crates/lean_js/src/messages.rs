@@ -49,6 +49,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Something for a runtime to look at.
 pub(crate) enum Mail {
+    /// A system network change, also delivered to sleeping workers.
+    Network(bool),
     /// There is a message for this port, or its other end is gone.
     Port(u32),
     /// A message on a broadcast channel.

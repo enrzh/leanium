@@ -744,33 +744,49 @@
     };
     const known = (type, from) => (from === 'file' ? rare(8).player(2, type) === 2 : rare(8).player(13, type));
     // Whether it can be played, and whether without effort.
-    const judge = (config) => {
+    const rtp = (kind, content, sending) => {
+      the('RTCRtpSender');
+      return internals.rtpSupports(kind, apply(toLowerCase, apply(trimText, apply(split, content, [';', 1])[0], []), []), sending);
+    };
+    const judge = (config, sending = false) => {
       const from = `${config?.type}`;
       if (!['file', 'media-source', 'webrtc'].includes(from)) throw new TypeError(`'${from}' is not a valid type of decoding`);
       const { video, audio } = config;
       const { 0: film, 1: sound } = [read(video, 'video'), read(audio, 'audio')];
       if (film === null && sound === null) throw new TypeError('the configuration has neither video nor audio');
-      let { 0: good, 1: easy } = [from !== 'webrtc' && (config.keySystemConfiguration ?? null) === null, true];
+      const call = from === 'webrtc';
+      let { 0: good, 1: easy } = [(config.keySystemConfiguration ?? null) === null, true];
       if (film !== null) {
         const { 0: width, 1: height, 2: rate } = [positive(video.width), positive(video.height), positive(video.framerate)];
         const area = width * height;
         good &&= width <= 8192 && height <= 8192 && area <= 4096 * 2304 && rate <= 240
           && (video.hdrMetadataType ?? null) === null
           && (video.colorGamut ?? 'srgb') === 'srgb' && (video.transferFunction ?? 'srgb') === 'srgb'
-          && known(film, from);
-        easy = area * rate <= 3840 * 2160 * 30;
+          && (call ? rtp('video', film, sending) : known(film, from));
+        if (call) {
+          good &&= Number.isInteger(width) && Number.isInteger(height) && rate <= 120;
+          // VideoToolbox accepts even sides from 32 to 4096 (lean_sys::encode).
+          if (sending) good &&= listEvery([width, height], n => n >= 32 && n <= 4096 && n % 2 === 0);
+          easy = area * rate <= 1920 * 1080 * 60;
+        } else easy = area * rate <= 3840 * 2160 * 30;
       }
-      if (sound !== null) good &&= known(sound, from);
-      return [good, good && easy];
+      if (sound !== null) good &&= call ? rtp('audio', sound, sending)
+        && [1, 2].includes(Number(audio.channels ?? 2))
+        && [8000, 12000, 16000, 24000, 48000].includes(Number(audio.samplerate ?? 48000)) : known(sound, from);
+      const software = call && film !== null && /^\s*video\/vp8\b/i.test(film);
+      return [good, good && easy, good && easy && !software];
     };
     class MediaCapabilities {
       constructor(key) { guard(key); }
       async decodingInfo(configuration) {
-        const { 0: supported, 1: smooth } = judge(configuration);
-        return { supported, smooth, powerEfficient: smooth, keySystemAccess: null, configuration };
+        const { 0: supported, 1: smooth, 2: powerEfficient } = judge(configuration);
+        return { supported, smooth, powerEfficient, keySystemAccess: null, configuration };
       }
-      // Nothing is encoded here.
       async encodingInfo(configuration) {
+        if (configuration?.type === 'webrtc') {
+          const { 0: supported, 1: smooth, 2: powerEfficient } = judge(configuration, true);
+          return { supported, smooth, powerEfficient, configuration };
+        }
         const { video, audio } = configuration ?? {};
         if (read(video, 'video') === null && read(audio, 'audio') === null) {
           throw new TypeError('the configuration has neither video nor audio');

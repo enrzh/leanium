@@ -42,7 +42,7 @@ fn a_memory_grows_as_far_as_there_is_room() {
         ("attempt(() => m.grow(2000))", "RangeError"),
         ("m.buffer.byteLength / 65536", "101"),
         ("m.grow(100)", "101"),
-        // More than one may have in any page.
+        // More than this page may have.
         ("attempt(() => new WebAssembly.Memory({ initial: 8193 })) !== 'ok'", "true"),
         ("attempt(() => new WebAssembly.Memory({ initial: 1, maximum: 65536 }))", "ok"),
     ]);
@@ -57,5 +57,20 @@ fn buffers_that_grow_count() {
         ("attempt(() => b.resize(5e7))", "ok"),
         ("attempt(() => new ArrayBuffer(3e7))", "RangeError"),
         ("b.resize(1e6); attempt(() => new ArrayBuffer(3e7))", "ok"),
+    ]);
+}
+
+#[test]
+fn large_memory_grows_only_within_the_shared_budget() {
+    let config = JsConfig { max_array_buffers: 1 << 30, ..JsConfig::default() };
+    let mut js = page_with(config, "").0;
+    js.eval(TRY, "").unwrap();
+    // Reserve without touching the pages.
+    check(&mut js, &[
+        ("m = new WebAssembly.Memory({initial:1, maximum:65536}); m.grow(12287)", "1"),
+        ("m.grow(4096)", "12288"),
+        ("m.buffer.byteLength", "1073741824"),
+        ("attempt(() => m.grow(1))", "RangeError"),
+        ("attempt(() => new ArrayBuffer(65536))", "RangeError"),
     ]);
 }

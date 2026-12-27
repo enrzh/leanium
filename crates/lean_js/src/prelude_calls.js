@@ -257,9 +257,9 @@
 
     // What this browser sends and takes: sound, and pictures in what `lean_shell::call_pictures` makes and takes.
     const KINDS = { __proto__: null, audio: 0, video: 0 };
-    const CODECS = { __proto__: null, audio: [{ mimeType: 'audio/opus', clockRate: 48000, channels: 2, sdpFmtpLine: 'minptime=10;useinbandfec=1' }], video: [
-      { mimeType: 'video/H264', clockRate: 90000, sdpFmtpLine: 'level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f' },
-      { mimeType: 'video/VP8', clockRate: 90000 },
+    const CODECS = { __proto__: null, audio: [{ __proto__: null, mimeType: 'audio/opus', clockRate: 48000, channels: 2, sdpFmtpLine: 'minptime=10;useinbandfec=1' }], video: [
+      { __proto__: null, mimeType: 'video/H264', clockRate: 90000, sdpFmtpLine: 'level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f' },
+      { __proto__: null, mimeType: 'video/VP8', clockRate: 90000 },
     ] };
     const MAX_LINES = 100;
     const senders = new WeakMap(), receivers = new WeakMap(), transceivers = new WeakMap();
@@ -281,8 +281,12 @@
       if (t === undefined) throw new TypeError('this is no MediaStreamTrack');
       return t;
     };
-    const capabilitiesOf = (kind) => {
-      const known = CODECS[`${kind}`];
+    // call_pictures can decode VP8, but the only video encoder is H.264.
+    const available = (kind, sending) => sending && kind === 'video' ? [CODECS.video[0]] : CODECS[kind];
+    internals.rtpSupports = (kind, type, sending) =>
+      listSome(available(kind, sending), c => apply(toLowerCase, c.mimeType, []) === type);
+    const capabilitiesOf = (kind, sending = false) => {
+      const known = available(asText(kind), sending);
       return known === undefined ? null : { codecs: listMap(known, (c) => ({ ...c })), headerExtensions: [] };
     };
     const limitsOf = (given) => {
@@ -338,7 +342,7 @@
         const l = need(senders, this);
         l.transaction = newUuid();
         return {
-          transactionId: l.transaction, encodings: listMap(l.limits, (e) => ({ ...e })), codecs: capabilitiesOf(l.kind).codecs, headerExtensions: [],
+          transactionId: l.transaction, encodings: listMap(l.limits, (e) => ({ ...e })), codecs: capabilitiesOf(l.kind, true).codecs, headerExtensions: [],
           rtcp: { cname: '', reducedSize: true }, degradationPreference: 'balanced',
         };
       }
@@ -363,7 +367,7 @@
         if (l.peer.chain.length === 0) look(l.peer);
       }
       getStats() { return statsOf(need(senders, this).peer); }
-      static getCapabilities(kind) { return capabilitiesOf(kind); }
+      static getCapabilities(kind) { return capabilitiesOf(kind, true); }
     }
     tag(RTCRtpSender);
     class RTCRtpReceiver {
@@ -399,8 +403,17 @@
         if (l.peer.chain.length === 0) look(l.peer);
       }
       setCodecPreferences(codecs) {
-        need(transceivers, this);
-        for (const codec of each(pageSequence(codecs))) dictionary(codec, 'a codec');
+        const l = need(transceivers, this), ordered = [];
+        for (const value of each(pageSequence(codecs))) {
+          const { mimeType, clockRate, channels, sdpFmtpLine } = dictionary(value, 'a codec');
+          if (mimeType === undefined || clockRate === undefined) throw new TypeError('missing codec type or clock rate');
+          const type = apply(toLowerCase, asText(mimeType), []), rate = +clockRate;
+          const codec = listFind(CODECS[l.kind], c => apply(toLowerCase, c.mimeType, []) === type
+            && c.clockRate === rate && c.channels === channels && (c.sdpFmtpLine ?? '') === (sdpFmtpLine ?? ''));
+          if (!codec) fail('InvalidModificationError', 'unsupported codec');
+          if (listIndexOf(ordered, codec) < 0) listPush(ordered, codec);
+        }
+        l.codecs = ordered;
       }
     }
     tag(RTCRtpTransceiver);
@@ -521,6 +534,14 @@
     const addLine = (numbers, texts, l, mid, out, back) => {
       const layers = l.kind === 'video' && l.limits.length > 1 ? l.limits : [];
       listAdd(numbers, l.kind === 'video' ? 1 : 0, out, back, layers.length);
+      if (l.kind === 'video') {
+        const codecs = out && !back ? available('video', true) : l.codecs?.length ? l.codecs : CODECS.video;
+        if (out && l.codecs?.length && listIndexOf(l.codecs, CODECS.video[0]) < 0) {
+          fail('InvalidModificationError', 'none of the preferred codecs can send video');
+        }
+        listPush(numbers, codecs.length);
+        for (const c of each(codecs)) listPush(numbers, c === CODECS.video[0] ? 2 : 1);
+      }
       listAdd(texts, mid, firstStream(l) ?? '', l.name);
       for (const e of each(layers)) listPush(texts, e.rid);
     };
@@ -653,6 +674,7 @@
           continue;
         }
         listAdd(numbers, medium.kind === 'video' ? 1 : 0, 0, 0, 0);
+        if (medium.kind === 'video') listPush(numbers, 0);
         listAdd(texts, medium.mid, '', '');
       }
       ask(p, ANSWER, numbers, texts, (made) => {

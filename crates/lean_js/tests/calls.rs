@@ -275,7 +275,8 @@ fn pictures_in_several_qualities() {
     // The other side does not know what that is.
     let one = wire(&mut js, "m=video 9\\r\\na=mid:m0\\r\\n");
     assert_eq!(limits(&one), [(String::new(), 1.0, 900_000)]);
-    assert_eq!(run(&mut js, "RTCRtpSender.getCapabilities('video').codecs.map((c) => c.mimeType).join()"), "video/H264,video/VP8");
+    assert_eq!(run(&mut js, "RTCRtpSender.getCapabilities('video').codecs.map((c) => c.mimeType).join()"), "video/H264");
+    assert_eq!(run(&mut js, "RTCRtpReceiver.getCapabilities('video').codecs.map(c => c.mimeType).join()"), "video/H264,video/VP8");
 }
 
 #[test]
@@ -377,4 +378,15 @@ fn candidates_use_kept_methods_and_private_parts() {
         c.foundation + c.protocol + new Candidate({ sdpMid: 'a' }).foundation
     "#);
     assert_eq!(got, "7udpnull");
+}
+
+#[test]
+fn video_preferences_are_copied_and_validated() {
+    let (mut js, net) = open();
+    run(&mut js, "var p = new RTCPeerConnection(), v = p.addTransceiver('video', {direction:'recvonly'}), codecs = RTCRtpReceiver.getCapabilities('video').codecs.reverse(); v.setCodecPreferences(codecs); codecs.reverse()");
+    assert_eq!(run(&mut js, "try { v.setCodecPreferences(RTCRtpSender.getCapabilities('audio').codecs) } catch(e) { e.name }"), "InvalidModificationError");
+    run(&mut js, "p.createOffer().catch(sorry)");
+    rest(&mut js);
+    let said = net.said.lock().unwrap();
+    assert_eq!(said.iter().find(|w| w.what == 4).unwrap().numbers, [0, 0, 1, 1, 0, 1, 0, 2, 1, 2]);
 }

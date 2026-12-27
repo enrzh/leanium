@@ -201,6 +201,14 @@ pub struct CanvasFont {
     pub italic: bool,
     /// Small capitals.
     pub small_caps: bool,
+    /// Reduce uppercase letters too.
+    pub all_small_caps: bool,
+    /// OpenType tags for petite, unicase and titling capitals.
+    pub caps_features: &'static [[u8; 4]],
+    /// Enable pair kerning.
+    pub kerning: bool,
+    /// Enable standard ligatures.
+    pub ligatures: bool,
     /// The value of `font-family`, as in CSS.
     pub families: Box<str>,
     /// Added after each letter, in px.
@@ -225,6 +233,10 @@ impl Default for CanvasFont {
             weight: 400,
             italic: false,
             small_caps: false,
+            all_small_caps: false,
+            caps_features: &[],
+            kerning: true,
+            ligatures: true,
             families: "sans-serif".into(),
             letter_spacing: 0.0,
             word_spacing: 0.0,

@@ -735,3 +735,12 @@ fn hostile_drawing() {
         host.0.borrow().errors
     );
 }
+
+#[test]
+fn shaping_changes_refresh_the_canvas_font() {
+    let (mut js, host) = start();
+    let all = host.after(&mut js, "x.fontKerning='none'; x.fontVariantCaps='small-caps'; x.fillText('a',1,2); x.textRendering='optimizeSpeed'; x.fontKerning='normal'; x.fillText('AV',3,4)");
+    let [C::Font(a), C::Text { .. }, C::Font(b), C::Text { .. }] = &all[..] else { panic!("{all:?}") };
+    assert!(a.small_caps && !a.kerning && a.ligatures);
+    assert!(b.small_caps && b.kerning && !b.ligatures);
+}
