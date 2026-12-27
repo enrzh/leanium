@@ -29,6 +29,13 @@ const COVER: &str = "<div style='position:absolute;top:60px;left:0;width:200px;h
 /// A click keeps the page busy for longer than something dropped waits.
 const BUSY: &str = "<script>d.onclick = () => { const t = Date.now(); while (Date.now() - t < 4000); say('done'); };</script>";
 
+/// Says what is in a folder that it gets, and reads one of the files.
+const FOLDER: &str = "<!doctype html><title>-</title><body style='height:300px'><script>\
+    addEventListener('dragover', (e) => e.preventDefault());\
+    addEventListener('drop', (e) => { e.preventDefault(); const all = e.dataTransfer.items, folder = all[0].webkitGetAsEntry();\
+      folder.createReader().readEntries((inside) => { const names = inside.map((x) => x.name + (x.isDirectory ? '/' : '')).join();\
+        folder.getFile('deep/c.txt', {}, (x) => x.file(async (f) => { document.title = [all.length, folder.name, names, f.webkitRelativePath, await f.text()].join(' '); })); }); });</script>";
+
 fn serve() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -47,6 +54,7 @@ fn serve() -> String {
                 "/frame" => FRAME.to_owned(),
                 "/cover" => page(COVER),
                 "/busy" => page(BUSY),
+                "/folder" => FOLDER.to_owned(),
                 _ => page(""),
             };
             let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
@@ -155,6 +163,24 @@ fn a_page_gets_nothing_that_was_dropped_in_the_area_of_a_frame() {
     t.dropped(20.0, 100.0);
     t.dropped(20.0, 30.0);
     t.titled("- page=1");
+}
+
+/// The page gets what is in a folder, but nothing hidden, and no way to where it is.
+#[test]
+fn a_folder_is_dropped_with_what_is_in_it() {
+    for page_processes in [false, true] {
+        let mut t = Bench::new("folder", page_processes);
+        t.open(&format!("{}/folder", serve()));
+        t.settle();
+        let folder = t.dir.join("in");
+        std::fs::create_dir_all(folder.join("deep")).unwrap();
+        for (name, text) in [("a.txt", "a"), (".hidden", "no"), ("deep/c.txt", "words")] {
+            std::fs::write(folder.join(name), text).unwrap();
+        }
+        t.b.files_dropped(&[folder], (20.0, 40.0 + HEIGHT), Mods::default(), Instant::now());
+        t.until("the end of the drag", |t| !t.b.is_dragging());
+        t.titled("1 in a.txt,deep/ in/deep/c.txt words");
+    }
 }
 
 /// It does not answer in time: nobody gets it, and the window goes on.

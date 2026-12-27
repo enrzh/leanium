@@ -32,7 +32,7 @@
 
 use std::collections::HashMap;
 
-use lean_ipc::drag::MAX_DROPPED;
+use lean_ipc::drag::MAX_INSIDE;
 use lean_ipc::favor::{Ask, Deed, Favor, List, Picked, Post, Question, Reply, Saved, MAX_FILES};
 use lean_ipc::frame_want::FIRST;
 use lean_shell::dialogs::DialogKind;
@@ -226,9 +226,14 @@ impl Desk {
     /// was asked for the first path is that of the folder, and the others are in it.
     fn take(&mut self, paths: &[std::path::PathBuf], multiple: bool, folder: bool) -> Vec<Picked> {
         let most = if multiple { MAX_FILES } else { 1 };
+        let files = if folder { PickedFile::all_of(paths.to_vec()) } else { paths.iter().take(most).cloned().map(PickedFile::new).collect() };
+        self.tell(files, most)
+    }
+
+    /// The page can read these from now on, as far as there is room.
+    fn tell(&mut self, files: Vec<PickedFile>, most: usize) -> Vec<Picked> {
         let room = MAX_KEPT.saturating_sub(self.files.len());
         let mut told = Vec::new();
-        let files = if folder { PickedFile::all_of(paths.to_vec()) } else { paths.iter().take(most).cloned().map(PickedFile::new).collect() };
         for file in files.into_iter().take(most.min(room)) {
             let number = next_id();
             told.push(picked(number, &file));
@@ -256,8 +261,7 @@ impl Desk {
 
     /// The same for files that he has dropped on it, which it can read from now on.
     pub(super) fn drop_files(&mut self, files: &[PickedFile]) -> Vec<PickedFile> {
-        let paths: Vec<_> = files.iter().take(MAX_DROPPED).map(|f| f.path().to_owned()).collect();
-        let told = self.take(&paths, true, false).into_iter();
+        let told = self.tell(files.to_vec(), MAX_INSIDE).into_iter();
         told.map(|f| PickedFile::handed(f.number, f.name, f.size, f.modified)).collect()
     }
 

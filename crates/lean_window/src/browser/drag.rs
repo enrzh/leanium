@@ -7,6 +7,9 @@
 //! | the page says so         | it is in front and the primary button is down on it   |
 //! | files of another program | the system says that they are over the window         |
 //!
+//! Of a folder the page gets all files in it that are not hidden, as with a field for folders. They
+//! are looked for when it is dropped, on a thread, and the page hears of the drop after that.
+//!
 //! It ends with the button, with Escape, and if another page is in front. Once it is dropped, the
 //! pointer and the keyboard are for the pages again, whether or not that has said what it did. Names of files stay
 //! here until they are dropped: before, a page hears of their types only.
@@ -17,12 +20,13 @@
 //! names. Files that the page has no use for are not opened. What was dragged out of the window
 //! cannot come back in.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use lean_ipc::drag::{Drag, Start, Step, COPY, LINK, MAX_DROPPED, MOVE};
+use lean_ipc::drag::{room_for, Drag, Start, Step, COPY, LINK, MAX_DROPPED, MAX_INSIDE, MOVE};
+use lean_ipc::favor::MAX_NAME;
 use lean_shell::session::{Command, Cursor, PickedFile};
 use lean_sys::Outgoing;
 
@@ -46,12 +50,26 @@ const PATIENCE: Duration = Duration::from_secs(5);
 /// works; then it says later what was done, on any thread.
 pub type Outlet = Rc<dyn Fn(&Outgoing, u8, Box<dyn FnOnce(u8) + Send>) -> bool>;
 
+/// What was in the folders, once that is known.
+type Found = Arc<Mutex<Option<Vec<PickedFile>>>>;
+
+/// Folders that were dropped are looked through.
+struct Search {
+    found: Found,
+    /// Where and when it was dropped, and on a page of whom.
+    at: (f32, f32),
+    since: Instant,
+    origin: Option<String>,
+}
+
 /// The drag that goes on.
 struct Going {
     page: PageId,
     /// What is in it, for the drop.
     drag: Drag,
     files: Vec<PickedFile>,
+    folders: Vec<PathBuf>,
+    search: Option<Search>,
     label: String,
     /// It has begun on the page.
     own: bool,
@@ -78,7 +96,7 @@ impl State {
     /// When there is something to do that nobody wakes the window for.
     pub(super) fn wake_at(&self) -> Option<Instant> {
         let g = self.going.as_ref().filter(|g| g.outside.is_none())?;
-        Some(match g.dropped {
+        Some(match g.dropped.or(g.search.as_ref().map(|s| s.since)) {
             Some(at) => at + PATIENCE,
             None => g.told + if g.moved { OFTEN } else { RESTS },
         })
@@ -90,7 +108,7 @@ impl State {
 
     /// The shape of the pointer.
     pub(super) fn cursor(&self) -> Option<Cursor> {
-        let g = self.going.as_ref().filter(|g| g.dropped.is_none())?;
+        let g = self.going.as_ref().filter(|g| g.dropped.is_none() && g.search.is_none())?;
         Some(match g.effect {
             _ if !g.over => Cursor::Grabbing,
             COPY => Cursor::Copy,
@@ -99,6 +117,11 @@ impl State {
             _ => Cursor::NoDrop,
         })
     }
+}
+
+/// Whose page this is.
+fn origin_of(address: &str) -> Option<String> {
+    url::Url::parse(address).ok().map(|u| u.origin().ascii_serialization())
 }
 
 /// How far to scroll at these distances from the upper and the lower end.
@@ -134,6 +157,8 @@ impl Browser {
             page,
             drag: Drag { allowed, items, ..Drag::default() },
             files: Vec::new(),
+            folders: Vec::new(),
+            search: None,
             label,
             own: true,
             mods,
@@ -187,6 +212,10 @@ impl Browser {
         let Some(g) = self.dragging.going.as_mut().filter(|g| g.dropped.is_none()) else { return false };
         if g.outside.is_some() {
             return true;
+        }
+        // It has been let go of already.
+        if g.search.is_some() {
+            return false;
         }
         g.moved = true;
         let due = now >= g.told + OFTEN;
@@ -253,8 +282,13 @@ impl Browser {
 
     /// The button came up. Returns whether that was for a drag.
     pub(super) fn drop_drag(&mut self, now: Instant) -> bool {
-        let Some(g) = self.dragging.going.as_ref().filter(|g| g.dropped.is_none()) else { return false };
+        let Some(g) = self.dragging.going.as_mut().filter(|g| g.dropped.is_none() && g.search.is_none()) else { return false };
         if g.outside.is_some() {
+            return true;
+        }
+        let folders = std::mem::take(&mut g.folders);
+        if !folders.is_empty() {
+            self.look_into(folders, now);
             return true;
         }
         self.go_on_dragging(now);
@@ -271,9 +305,63 @@ impl Browser {
         true
     }
 
-    /// The next drag does not wait for what a page says of the last one.
+    /// Looks for the files in what was dropped, which may be many.
+    fn look_into(&mut self, folders: Vec<PathBuf>, now: Instant) {
+        let found = Found::default();
+        let (there, waker) = (found.clone(), self.waker.clone());
+        let profile = self.home_profile().path().map(Path::to_owned);
+        let begun = std::thread::Builder::new().name("dropped".into()).spawn(move || {
+            let mut all = Vec::new();
+            for folder in folders {
+                let paths = crate::handles::all_in(&folder, MAX_INSIDE.saturating_sub(all.len()), profile.as_deref());
+                let inside = PickedFile::all_of(paths).into_iter();
+                all.extend(inside.filter(|f| f.within().is_some_and(|w| w.len() <= MAX_NAME)));
+            }
+            *there.lock().unwrap_or_else(PoisonError::into_inner) = Some(all);
+            waker();
+        });
+        if begun.is_err() {
+            return self.end_drag(0);
+        }
+        let (at, origin) = (self.pointer, origin_of(self.url()));
+        if let Some(g) = &mut self.dragging.going {
+            g.search = Some(Search { found, at, since: now, origin });
+        }
+        self.dirty = true;
+    }
+
+    /// Goes on with the drop once that is known. Returns whether there was something to wait for.
+    fn heed_search(&mut self, now: Instant) -> bool {
+        let origin = origin_of(self.url());
+        let Some(g) = &mut self.dragging.going else { return false };
+        let Some(search) = &g.search else { return false };
+        // Another site may be there by now, which the user has not given it to.
+        let (at, late) = (search.at, now >= search.since + PATIENCE || search.origin != origin);
+        if late {
+            self.end_drag(0);
+            return true;
+        }
+        let Some(mut inside) = search.found.lock().unwrap_or_else(PoisonError::into_inner).take() else {
+            return true;
+        };
+        g.search = None;
+        g.files.append(&mut inside);
+        let named = |f: &PickedFile| f.within().map_or_else(|| f.name().len(), str::len);
+        g.files.truncate(room_for(g.files.iter().map(named)));
+        if g.files.is_empty() {
+            self.end_drag(0);
+            return true;
+        }
+        // The pointer may be somewhere else by now.
+        let pointer = std::mem::replace(&mut self.pointer, at);
+        self.drop_drag(now);
+        self.pointer = pointer;
+        true
+    }
+
+    /// The next drag does not wait for what a page says of the last one, or for what was in that.
     fn end_dropped(&mut self) {
-        if self.dragging.going.as_ref().is_some_and(|g| g.dropped.is_some()) {
+        if self.dragging.going.as_ref().is_some_and(|g| g.dropped.is_some() || g.search.is_some()) {
             self.end_drag(0);
         }
     }
@@ -326,6 +414,10 @@ impl Browser {
         if Some(g.page) != front {
             return self.end_drag(0);
         }
+        if self.heed_search(now) {
+            return;
+        }
+        let Some(g) = &self.dragging.going else { return };
         if let Some(said) = &g.outside {
             let done = said.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(done) = done {
@@ -350,16 +442,25 @@ impl Browser {
         self.end_dropped();
         if !self.dragging.is_going() {
             let Some(page) = self.shown().map(|s| s.page.id) else { return };
-            // Folders are nothing that a page could read.
-            let files: Vec<PickedFile> = paths.iter().take(MAX_DROPPED).filter(|p| p.is_file()).cloned().map(PickedFile::new).collect();
-            if files.is_empty() {
+            let (mut files, mut folders) = (Vec::new(), Vec::new());
+            for path in paths.iter().take(MAX_DROPPED) {
+                if path.is_dir() {
+                    folders.push(path.clone());
+                } else if path.is_file() {
+                    files.push(PickedFile::new(path.clone()));
+                }
+            }
+            if files.is_empty() && folders.is_empty() {
                 return;
             }
-            let kinds = files.iter().map(|f| f.kind().to_owned()).collect();
+            // That of a folder is empty.
+            let kinds = files.iter().map(|f| f.kind().to_owned()).chain(folders.iter().map(|_| String::new())).collect();
             self.dragging.going = Some(Box::new(Going {
                 page,
                 drag: Drag { allowed: COPY | LINK | MOVE, kinds, ..Drag::default() },
                 files,
+                folders,
+                search: None,
                 label: String::new(),
                 own: false,
                 mods,
@@ -380,7 +481,7 @@ impl Browser {
 
     /// They are not over the window any more.
     pub fn files_left(&mut self) {
-        if self.dragging.going.as_ref().is_some_and(|g| !g.own && g.dropped.is_none()) {
+        if self.dragging.going.as_ref().is_some_and(|g| !g.own && g.dropped.is_none() && g.search.is_none()) {
             self.end_drag(0);
         }
     }

@@ -110,7 +110,7 @@ pub fn act(command: &Command) -> Option<Act> {
         }
         // Only files that the page may know already have a number.
         Command::Drag { drag, mods, files } => {
-            let told = |f: &PickedFile| Some(Picked { number: f.number()?, name: f.name(), size: f.size().unwrap_or(0), modified: f.modified_ms() });
+            let told = |f: &PickedFile| Some(Picked { number: f.number()?, name: f.within().map_or_else(|| f.name(), str::to_owned), size: f.size().unwrap_or(0), modified: f.modified_ms() });
             Act::Drag { drag: (**drag).clone(), mods: bits(*mods), files: files.iter().filter_map(told).collect() }
         }
         Command::Look { scale, left, top } => Act::Look { scale: *scale, left: *left, top: *top },

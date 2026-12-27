@@ -543,8 +543,33 @@
     tag(ImageData);
     return ImageData;
   });
-  // What `webkitGetAsEntry` gives. There are no folders.
-  section('FileSystem FileSystemEntry FileSystemFileEntry', () => {
+  // The files that stand for folders which were dropped, with the ways to what is in them.
+  const droppedFolders = new WeakMap();
+  // What `webkitGetAsEntry` gives. A folder is known by the files that are in it: a branch has its
+  // name, the way to it, and by their names the branches and files below it.
+  section('FileSystem FileSystemEntry FileSystemFileEntry FileSystemDirectoryEntry FileSystemDirectoryReader', () => {
+    // So many at once.
+    const SOME = 100;
+    const branchOf = (name, up) => ({ name, up, way: `${up === null ? '' : up.way}/${name}`, below: new Map() });
+    const grown = new WeakMap();
+    const treeOf = (folder, files) => {
+      let root = grown.get(folder);
+      if (root !== undefined) return root;
+      root = branchOf(folder.name, null);
+      for (const { 0: path, 1: file } of each(files)) {
+        const parts = apply(split, path, ['/']);
+        let at = root;
+        for (let i = 1; i < parts.length - 1; i++) {
+          let next = at.below.get(parts[i]);
+          if (next === undefined) at.below.set(parts[i], next = branchOf(parts[i], at));
+          at = next;
+        }
+        at.below.set(parts[parts.length - 1], file);
+      }
+      grown.set(folder, root);
+      return root;
+    };
+    const entryOf = (it, up) => (internals.isFile(it) ? new FileSystemFileEntry(only, it, up) : new FileSystemDirectoryEntry(only, it));
     class FileSystem {
       constructor(key) { guard(key); }
       get name() { return 'dropped'; }
@@ -552,31 +577,99 @@
     tag(FileSystem);
     let system;
     class FileSystemEntry {
-      #name;
-      constructor(key, name) {
+      #name; #up;
+      constructor(key, name, up) {
         guard(key);
         this.#name = name;
+        this.#up = up;
       }
-      get isFile() { return true; }
+      get isFile() { return false; }
       get isDirectory() { return false; }
       get name() { return this.#name; }
-      get fullPath() { return `/${this.#name}`; }
+      get fullPath() { return `${this.#up === null ? '' : this.#up.way}/${this.#name}`; }
       get filesystem() { return system ??= new FileSystem(only); }
+      getParent(callback) {
+        if (callback === undefined || callback === null) return;
+        callback = callbackArg(callback);
+        // What was dropped is not in anything that the page knows.
+        later(() => callback(this.#up === null ? this : entryOf(this.#up)));
+      }
     }
     tag(FileSystemEntry);
     class FileSystemFileEntry extends FileSystemEntry {
       #file;
-      constructor(key, file) {
-        super(key, file?.name);
+      constructor(key, file, up = null) {
+        super(key, file?.name, up);
         this.#file = file;
       }
+      get isFile() { return true; }
       file(callback) {
         callback = callbackArg(callback);
         later(() => callback(this.#file));
       }
     }
     tag(FileSystemFileEntry);
-    return { FileSystem, FileSystemEntry, FileSystemFileEntry };
+    class FileSystemDirectoryReader {
+      #left;
+      constructor(key, left) {
+        guard(key);
+        this.#left = left;
+      }
+      // An empty list is the end.
+      readEntries(callback) {
+        callback = callbackArg(callback);
+        const some = listSplice(this.#left, 0, SOME);
+        later(() => callback(listMap(some, ({ 0: it, 1: up }) => entryOf(it, up))));
+      }
+    }
+    tag(FileSystemDirectoryReader);
+    class FileSystemDirectoryEntry extends FileSystemEntry {
+      #branch;
+      constructor(key, branch) {
+        super(key, branch?.name, branch?.up);
+        this.#branch = branch;
+      }
+      get isDirectory() { return true; }
+      createReader() {
+        const branch = this.#branch;
+        return new FileSystemDirectoryReader(only, listMap([...each(branch.below.values())], (it) => [it, branch]));
+      }
+      #find(path, folder, done, failed) {
+        path = path === undefined || path === null ? '' : `${path}`;
+        done = done === undefined || done === null ? null : callbackArg(done);
+        failed = failed === undefined || failed === null ? null : callbackArg(failed);
+        let it = this.#branch;
+        let up = it.up;
+        if (begins(path, '/')) {
+          while (it.up !== null) it = it.up;
+          // The way begins with the name of what was dropped.
+          up = null;
+          const root = `/${it.name}`;
+          path = path === root ? '' : begins(path, `${root}/`) ? apply(cut, path, [root.length + 1]) : '\0';
+        }
+        for (const part of each(apply(split, path, ['/']))) {
+          if (part === '' || part === '.') continue;
+          if (part === '..') {
+            if (it !== undefined) it = internals.isFile(it) ? undefined : it.up ?? it;
+          } else {
+            up = it;
+            it = it === undefined || internals.isFile(it) ? undefined : it.below.get(part);
+          }
+        }
+        const why = it === undefined ? 'NotFoundError' : internals.isFile(it) === folder ? 'TypeMismatchError' : null;
+        if (why !== null) {
+          if (failed !== null) later(() => failed(new DOMException('there is no such entry', why)));
+        } else if (done !== null) later(() => done(entryOf(it, up)));
+      }
+      getFile(path, options, done, failed) { this.#find(path, false, done, failed); }
+      getDirectory(path, options, done, failed) { this.#find(path, true, done, failed); }
+    }
+    tag(FileSystemDirectoryEntry);
+    internals.entryFor = (file) => {
+      const files = droppedFolders.get(file);
+      return files === undefined ? new FileSystemFileEntry(only, file) : entryOf(treeOf(file, files));
+    };
+    return { FileSystem, FileSystemEntry, FileSystemFileEntry, FileSystemDirectoryEntry, FileSystemDirectoryReader };
   });
   lazy('DataTransferItem', () => {
     class DataTransferItem {
@@ -594,7 +687,9 @@
       getAsFile() { return this.#file === true ? null : this.#file; }
       webkitGetAsEntry() {
         const file = this.getAsFile();
-        return file && new (the('FileSystemFileEntry'))(only, file);
+        if (file === null) return null;
+        the('FileSystemEntry');
+        return internals.entryFor(file);
       }
     }
     tag(DataTransferItem);
@@ -666,10 +761,26 @@
           t.#allowed = allowed;
           t.#effect = effect;
           const list = [];
+          const around = new Map();
           let i = 4;
           for (; i < 4 + files * 5; i += 5) {
             const { 0: id, 1: name, 2: size, 3: type, 4: lastModified } = listSlice(told, i, i + 5);
-            listPush(list, access === 0 ? { type } : new (the('File'))(only, name, { file: [id, 0, size], type, lastModified }));
+            // What is in a folder comes as the way to it, and the page sees the folder.
+            const end = apply(indexOf, name, ['/']);
+            if (access === 0 || end <= 0) {
+              listPush(list, access === 0 ? { type } : new (the('File'))(only, name, { file: [id, 0, size], type, lastModified }));
+              continue;
+            }
+            const folder = apply(cut, name, [0, end]);
+            let inside = around.get(folder);
+            if (inside === undefined) {
+              around.set(folder, inside = []);
+              const stand = new (the('File'))([], folder);
+              droppedFolders.set(stand, inside);
+              listPush(list, stand);
+            }
+            const last = apply(cut, name, [apply(lastIndexOf, name, ['/']) + 1]);
+            listPush(inside, [name, new (the('File'))(only, last, { file: [id, 0, size], type, lastModified, path: name })]);
           }
           if (list.length) t.#setFiles(list);
           for (; i < told.length; i += 2) t.#data.set(told[i], told[i + 1]);

@@ -439,12 +439,19 @@ impl PageSession<'_> {
     }
 
     /// Does what the browser does with it. Returns whether there was anything to do.
-    fn drop_itself(&mut self, target: NodeId, point: (f32, f32), load: Transfer, files: Vec<PickedFile>, moves: bool) -> bool {
+    fn drop_itself(&mut self, target: NodeId, point: (f32, f32), load: Transfer, mut files: Vec<PickedFile>, moves: bool) -> bool {
         if !self.engine.doc(|d| d.is_alive(target) && connected(d, target)) {
             return false;
         }
         let Some(taker) = self.taker_of(target, !files.is_empty()) else { return false };
         if !files.is_empty() {
+            // Only a field for folders takes what is in one.
+            if self.engine.doc(|d| d.attr_by_name(taker, "webkitdirectory").is_none()) {
+                files.retain(|f| f.within().is_none());
+            }
+            if files.is_empty() {
+                return false;
+            }
             let ask = ASKS.fetch_add(1, Ordering::Relaxed);
             self.input.choosing = Some((ask, taker));
             self.take_files(ask, files);

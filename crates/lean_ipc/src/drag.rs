@@ -12,14 +12,17 @@ use crate::wire::{Fault, Reader, Writer};
 pub const MAX_ITEMS: usize = 64;
 /// Longest name of a kind.
 pub const MAX_KIND: usize = 256;
-/// Most files in one drag.
+/// Most files and folders in one drag.
 pub const MAX_DROPPED: usize = 256;
+/// The same with all files that are in the folders, and the bytes of all their names.
+pub const MAX_INSIDE: usize = 3000;
+pub const MAX_NAMES: usize = 200_000;
 /// Most bytes of all data in one drag.
 pub const MAX_DATA: usize = MAX_PASTE / 2;
 /// Longest message.
-pub const MAX: usize = MAX_DATA + MAX_ITEMS * (MAX_KIND + 16) + MAX_DROPPED * (MAX_NAME + MAX_KIND + 64) + MAX_TITLE + 256;
+pub const MAX: usize = MAX_DATA + MAX_ITEMS * (MAX_KIND + 16) + MAX_DROPPED * (MAX_KIND + 8) + MAX_INSIDE * 48 + MAX_NAMES + MAX_TITLE + 256;
 
-const _: () = assert!(MAX <= MAX_PASTE && MAX_DROPPED <= MAX_FILES);
+const _: () = assert!(MAX <= MAX_PASTE && MAX_INSIDE <= MAX_FILES && MAX_DROPPED * 512 <= MAX_NAMES);
 
 /// `copy`, one bit of [`Drag::allowed`].
 pub const COPY: u8 = 1;
@@ -173,8 +176,15 @@ impl Start {
     }
 }
 
+/// How many of the files with names of these lengths can go with one drop.
+pub fn room_for(names: impl Iterator<Item = usize>) -> usize {
+    let mut room = MAX_NAMES;
+    let fits = |length: &usize| room.checked_sub((*length).min(MAX_NAME)).map(|left| room = left).is_some();
+    names.take(MAX_INSIDE).take_while(fits).count()
+}
+
 pub(crate) fn files_out(to: &mut Writer, files: &[Picked]) {
-    to.list(&files[..files.len().min(MAX_DROPPED)], |to, f| {
+    to.list(&files[..room_for(files.iter().map(|f| f.name.len()))], |to, f| {
         to.u64(f.number);
         to.text(cut(&f.name, MAX_NAME));
         to.u64(f.size);
@@ -183,8 +193,10 @@ pub(crate) fn files_out(to: &mut Writer, files: &[Picked]) {
 }
 
 pub(crate) fn files_in(from: &mut Reader<'_>) -> Result<Vec<Picked>, Fault> {
-    from.list(MAX_DROPPED, "files", |from| {
-        let (number, name) = (from.u64()?, from.text(MAX_NAME, "name")?.to_owned());
+    let mut room = MAX_NAMES;
+    from.list(MAX_INSIDE, "files", |from| {
+        let (number, name) = (from.u64()?, from.text(MAX_NAME.min(room), "name")?.to_owned());
+        room -= name.len();
         Ok(Picked { number, name, size: from.u64()?, modified: from.option(Reader::u64)? })
     })
 }
@@ -199,6 +211,14 @@ mod tests {
             assert_eq!(effects_name(effects(name)), *name);
         }
         assert_eq!((effects("copyLink"), effects("rubbish"), effects_name(255)), (COPY | LINK, 0, "uninitialized"));
+    }
+
+    #[test]
+    fn what_is_in_folders_has_an_end_too() {
+        assert_eq!(room_for(std::iter::repeat_n(3, 10)), 10);
+        assert_eq!(room_for(std::iter::repeat_n(3, MAX_INSIDE + 10)), MAX_INSIDE);
+        assert_eq!(room_for(std::iter::repeat(1000)), MAX_NAMES / 1000);
+        assert_eq!(room_for(std::iter::repeat(usize::MAX)), MAX_NAMES / MAX_NAME);
     }
 
     #[test]

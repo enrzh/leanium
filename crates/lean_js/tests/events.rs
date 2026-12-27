@@ -604,6 +604,24 @@ fn dropped_files() {
     let after = fire(&mut page, "drop", files, TransferAccess::Read);
     assert_eq!(page.log(), "drop Files 1 a.txt 1 file text/plain 9 /a.txt");
     assert_eq!(after.files, [file]);
+    let inside = |id, name: &str| ChosenFile { id, name: name.into(), size: 1, mime: String::new(), modified: 1.0 };
+    let folder = Transfer { files: vec![inside(6, "in/a.txt"), inside(7, "b.txt"), inside(8, "in/deep/c.txt")], ..Transfer::default() };
+    page.run(
+        "$('a').addEventListener('drop', (e) => {
+           const t = e.dataTransfer, folder = t.items[0].webkitGetAsEntry(), reader = folder.createReader();
+           log.push([...t.files].map((f) => f.name), folder.isDirectory, folder.isFile, t.items[1].webkitGetAsEntry().isFile);
+           reader.readEntries((all) => { log.push(all.map((x) => x.fullPath + x.isFile)); reader.readEntries((rest) => log.push(rest.length)); });
+           folder.getFile('deep/c.txt', {}, (x) => { x.file((f) => log.push(f.webkitRelativePath, f.name)); x.getParent((up) => log.push(up.fullPath)); });
+           folder.getDirectory('/in/a.txt', {}, () => log.push('no'), (e) => log.push(e.name));
+           folder.getFile('../../x', {}, () => log.push('no'), (e) => log.push(e.name));
+         }, { once: true }); log.length = 0",
+    );
+    fire(&mut page, "drop", folder, TransferAccess::Read);
+    page.turn();
+    let said = page.log();
+    for part in ["in,b.txt true false true", "/in/a.txttrue,/in/deepfalse", "in/deep/c.txt c.txt", "/in/deep", "TypeMismatchError", "NotFoundError"] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
     let start = fire(&mut page, "dragstart", Transfer::default(), TransferAccess::Write);
     assert_eq!((start.effect_allowed.as_str(), start.drop_effect.as_str()), ("uninitialized", "none"));
     assert_eq!(start.image, Some((page.id("i"), 3.0, 4.0)));

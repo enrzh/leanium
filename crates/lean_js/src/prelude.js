@@ -46,7 +46,7 @@
   // holds is taken apart by `{ 0: a, 1: b }`, and lists of what is inside are
   // changed and searched with the functions below. A test looks for that:
   // `preludes_walk_nothing_by_the_iterator_of_the_page`.
-  const { startsWith, includes, indexOf, lastIndexOf, toLowerCase, slice: cut } = String.prototype;
+  const { startsWith, includes, indexOf, lastIndexOf, toLowerCase, split, slice: cut } = String.prototype;
   const arrayPrototype = Array.prototype;
   const { slice } = arrayPrototype;
   const { isArray } = Array;
