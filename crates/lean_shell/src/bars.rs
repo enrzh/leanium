@@ -103,12 +103,22 @@ pub(crate) fn bar_style(
             u32::from_be_bytes([c.r, c.g, c.b, c.a])
         })
     });
-    let hide = pseudo.is_some_and(|p| {
-        p.layout.display == Display::None || p.layout.width.resolve(100.0) == Some(0.0)
-    });
+    let hide = |vertical: bool| {
+        width == ScrollbarWidth::None
+            || width == ScrollbarWidth::Auto
+                && colors.is_none()
+                && pseudo.is_some_and(|p| {
+                    let size = if vertical {
+                        &p.layout.width
+                    } else {
+                        &p.layout.height
+                    };
+                    p.layout.display == Display::None || size.resolve(100.0) == Some(0.0)
+                })
+    };
     BarStyle {
-        hidden: width == ScrollbarWidth::None
-            || width == ScrollbarWidth::Auto && colors.is_none() && hide,
+        hide_vertical: hide(true),
+        hide_horizontal: hide(false),
         thin: width == ScrollbarWidth::Thin,
         colors,
     }
@@ -116,7 +126,8 @@ pub(crate) fn bar_style(
 
 impl Scrolled {
     fn shape(&self, vertical: bool) -> Option<Scrollbar> {
-        if self.style.hidden {
+        let style = self.style;
+        if (vertical && style.hide_vertical) || (!vertical && style.hide_horizontal) {
             return None;
         }
         let (content, offset, way) = match vertical {
@@ -124,7 +135,7 @@ impl Scrolled {
             false => (self.content.0, self.offset.0, self.ways.0),
         };
         let mut shape = Scrollbar::new(self.area, vertical, content, offset);
-        shape.both = self.ways.0 && self.ways.1;
+        shape.both = self.ways.0 && self.ways.1 && !style.hide_horizontal && !style.hide_vertical;
         shape.dark = self.dark;
         shape.thin = self.style.thin;
         shape.thumb().filter(|_| way).map(|_| shape)
@@ -300,11 +311,16 @@ mod tests {
 
     #[test]
     fn css_controls_overlay_bars() {
-        for (css, hidden) in [
-            ("div{scrollbar-width:none}", true),
-            ("div::-webkit-scrollbar{display:none}", true),
-            ("div::-webkit-scrollbar{width:0}", true),
-            ("div{scrollbar-width:thin;scrollbar-color:red blue}", false),
+        for (css, vertical, horizontal) in [
+            ("div{scrollbar-width:none}", true, true),
+            ("div::-webkit-scrollbar{display:none}", true, true),
+            ("div::-webkit-scrollbar{width:0}", true, false),
+            ("div::-webkit-scrollbar{height:0}", false, true),
+            (
+                "div{scrollbar-width:thin;scrollbar-color:red blue}",
+                false,
+                false,
+            ),
         ] {
             let html = format!("<!doctype html><style>{css}</style><div></div>");
             let doc = lean_dom::parse_html(html.as_bytes(), None);
@@ -316,8 +332,11 @@ mod tests {
                 lean_style::compute_styles(&doc, &lean_style::StyleContext::new(800.0, 600.0));
             let mut s = long(0.0);
             s.style = bar_style(map.get(id).unwrap(), map.scrollbar(id).map(|p| &**p));
-            assert_eq!(s.shape(true).is_none(), hidden, "{css}");
-            if !hidden {
+            s.content.0 = 400.0;
+            s.ways.0 = true;
+            assert_eq!(s.shape(true).is_none(), vertical, "{css}");
+            assert_eq!(s.shape(false).is_none(), horizontal, "{css}");
+            if !vertical && !horizontal {
                 assert!(s.shape(true).unwrap().thin);
                 assert_eq!(s.style.colors, Some([0xff0000ff, 0x0000ffff]));
             }

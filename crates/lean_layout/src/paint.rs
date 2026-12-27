@@ -26,6 +26,25 @@ use crate::under::Pins;
 use crate::words::{gaps, is_wide, until_gap};
 use crate::{LayoutResult, StickAxis, StickyBox, View};
 
+// Grouping properties require a flat image of the descendants.
+fn preserves_depth(st: &ComputedStyle) -> bool {
+    use lean_style::{BlendMode, Contain, Effect, Overflow, TransformStyle};
+    let r = &st.rare;
+    st.extra().transform_style == TransformStyle::Preserve3d
+        && [st.layout.overflow_x, st.layout.overflow_y]
+            .iter()
+            .all(|o| matches!(o, Overflow::Visible | Overflow::Clip))
+        && r.opacity == 1.0
+        && r.filter.is_empty()
+        && r.backdrop_filter.is_empty()
+        && st.extra().clip.is_none()
+        && r.clip_path.is_none()
+        && r.isolation == Effect::None
+        && r.mask_image.is_empty()
+        && r.mix_blend_mode == BlendMode::Normal
+        && !st.contains().has(Contain::PAINT)
+}
+
 /// Lines are looked up by position; glyphs may stick out by this much.
 const LINE_SLACK: f32 = 64.0;
 
@@ -296,8 +315,11 @@ impl<'a> Painter<'a> {
 
     /// Used border and padding widths.
     pub fn edges(&self, id: u32) -> Edges {
+        self.style_edges(id, self.st(id), None)
+    }
+
+    pub(super) fn style_edges(&self, id: u32, st: &ComputedStyle, width: Option<f32>) -> Edges {
         let b = self.t.b(id);
-        let st = self.st(id);
         if matches!(
             b.kind,
             Kind::Row | Kind::RowGroup | Kind::Column | Kind::ColumnGroup
@@ -317,7 +339,7 @@ impl<'a> Painter<'a> {
         let p = st.padding();
         let all = [p.top, p.right, p.bottom, p.left];
         let basis = if all.iter().any(|v| v.has_percent()) {
-            self.containing_width(id)
+            width.unwrap_or_else(|| self.containing_width(id))
         } else {
             0.0
         };
@@ -600,28 +622,38 @@ impl<'a> Painter<'a> {
         (self.pins, self.marks_pins) = (pins, marks);
     }
 
-    // The third column is the transformed Z axis. Carry it through
-    // preserve-3d parents before projecting onto the screen.
+    // The sign of inverse(m)[2,2] is that of its cofactor times det(m).
+    // Expand along row 2, keeping the perspective row in the minors.
     fn faces_away(&self, mut id: u32) -> bool {
-        let mut axis = [0.0_f64, 0.0, 1.0, 0.0];
+        let mut m = [0.0_f64; 16];
+        for i in [0, 5, 10, 15] {
+            m[i] = 1.0;
+        }
         loop {
             let b = self.t.b(id);
             let st = self.st(id);
             if st.is_transformed() {
-                let m = st.matrix(b.w, b.h);
-                axis = std::array::from_fn(|row| {
+                let t = st.matrix(b.w, b.h);
+                m = std::array::from_fn(|i| {
                     (0..4)
-                        .map(|col| f64::from(m[col * 4 + row]) * axis[col])
+                        .map(|k| f64::from(t[4 * k + i % 4]) * m[i / 4 * 4 + k])
                         .sum()
                 });
             }
             id = b.parent;
-            if id == NONE
-                || self.st(id).extra().transform_style != lean_style::TransformStyle::Preserve3d
-            {
-                return axis[2] < -1e-7;
+            if id == NONE || !preserves_depth(self.st(id)) {
+                break;
             }
         }
+        let minor = |a: usize, b: usize, c: usize| {
+            m[a] * (m[b + 1] * m[c + 3] - m[b + 3] * m[c + 1])
+                - m[b] * (m[a + 1] * m[c + 3] - m[a + 3] * m[c + 1])
+                + m[c] * (m[a + 1] * m[b + 3] - m[a + 3] * m[b + 1])
+        };
+        let z = minor(0, 4, 12);
+        let det =
+            m[2] * minor(4, 8, 12) - m[6] * minor(0, 8, 12) + m[10] * z - m[14] * minor(0, 4, 8);
+        z * det < 0.0
     }
 
     fn layer_at(&mut self, l: &Layer, x: f32, y: f32) {

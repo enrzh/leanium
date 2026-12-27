@@ -1171,8 +1171,8 @@ impl PageSession<'_> {
             files.truncate(1);
         }
         self.tidy_files();
-        // Layout sees only the name. The files themselves stay with the host.
-        self.set_value(control, files.first().map(PickedFile::name).as_deref());
+        // Layout sees only a label. The files themselves stay with the host.
+        self.set_value(control, PickedFile::label(&files).as_deref());
         {
             let services = &mut *self.services.borrow_mut();
             let lent = &mut services.frames.desk.borrow_mut().lent;

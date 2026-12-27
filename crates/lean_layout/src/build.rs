@@ -2753,7 +2753,7 @@ impl<'a> Builder<'a> {
         let image = t
             .list_style_image
             .as_ref()
-            .and_then(|u| self.images.url_image(u));
+            .and_then(|u| self.images.url_image(u).map(|i| (i, u.density())));
         let content = own.map(|st| st.rare.content.clone());
         let ink = match own {
             Some(st) => {
@@ -2789,8 +2789,9 @@ impl<'a> Builder<'a> {
             }
             text = Some(s);
             MarkerKind::Disc
-        } else if let (Some(i), false) = (image, inside) {
-            let (w, h) = (i.size.width, i.size.height);
+        } else if let (Some((i, density)), false) = (image, inside) {
+            let scale = |v: f32| (v / density).clamp(0.0, 100000.0);
+            let (w, h) = (scale(i.size.width), scale(i.size.height));
             match Turn::of(self.flow()) {
                 Turn::None => MarkerKind::Image(i.id, w, h),
                 _ => MarkerKind::Image(i.id, h, w),

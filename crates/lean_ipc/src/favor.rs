@@ -81,8 +81,10 @@ pub struct Marks {
 /// CSS of overlay scrollbars, with unpremultiplied RGBA colours.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BarStyle {
-    /// Scroll without a bar.
-    pub hidden: bool,
+    /// Suppress the vertical scrollbar.
+    pub hide_vertical: bool,
+    /// Suppress the horizontal scrollbar.
+    pub hide_horizontal: bool,
     /// Use a narrower thumb and track.
     pub thin: bool,
     /// Thumb and track, or the system colours.
@@ -91,7 +93,8 @@ pub struct BarStyle {
 
 impl BarStyle {
     pub(crate) fn write(&self, to: &mut Writer) {
-        to.bool(self.hidden);
+        to.bool(self.hide_vertical);
+        to.bool(self.hide_horizontal);
         to.bool(self.thin);
         to.option(self.colors, |to, [thumb, track]| {
             to.u32(thumb);
@@ -101,7 +104,8 @@ impl BarStyle {
 
     pub(crate) fn read(from: &mut Reader<'_>) -> Result<Self, Fault> {
         Ok(Self {
-            hidden: from.bool()?,
+            hide_vertical: from.bool()?,
+            hide_horizontal: from.bool()?,
             thin: from.bool()?,
             colors: from.option(|from| Ok([from.u32()?, from.u32()?]))?,
         })
