@@ -117,6 +117,24 @@ impl Pattern {
         scheme && self.port.is_none_or(|p| p == a.port.unwrap_or(usual)) && self.takes_host(a.host) && fits(&self.path, a.path)
     }
 
+    /// The same for an origin with a slash, whatever way the pattern names.
+    pub fn matches_origin(&self, origin: &str) -> bool {
+        Pattern { path: "/*".into(), ..self.clone() }.matches(origin)
+    }
+
+    /// Whether this means all that the other one does.
+    pub fn covers(&self, other: &Pattern) -> bool {
+        let scheme = self.scheme == Scheme::Web || self.scheme == other.scheme;
+        let host = match (&self.host, &other.host) {
+            (Host::Any, _) => true,
+            (Host::Below(all), Host::One(h) | Host::Below(h)) => h.strip_suffix(all.as_str()).is_some_and(|before| before.is_empty() || before.ends_with('.')),
+            (Host::One(all), Host::One(h)) => all == h,
+            _ => false,
+        };
+        // The rights to a site do not depend on the way.
+        scheme && host && (self.port.is_none() || self.port == other.port)
+    }
+
     fn takes_host(&self, host: &str) -> bool {
         match &self.host {
             Host::Any => true,
@@ -155,6 +173,15 @@ mod tests {
         for bad in ["", "*", "a.test", "https://a.test", "https://*a.test/*", "https://a.*/*", "file:///*", "https:///x", "https://a.test:x/*", "*://*./*"] {
             assert_eq!(Pattern::parse(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn one_means_more_than_another() {
+        let covers = |a: &str, b: &str| Pattern::parse(a).unwrap().covers(&Pattern::parse(b).unwrap());
+        assert!(covers("<all_urls>", "http://a.test/*") && covers("*://*.a.test/*", "https://b.a.test/x") && covers("https://a.test/*", "https://a.test/*"));
+        assert!(!covers("https://*/*", "http://a.test/*") && !covers("https://*/*", "*://a.test/*") && !covers("https://a.test/*", "https://*.a.test/*"));
+        assert!(!covers("https://*.a.test/*", "https://ba.test/*") && !covers("https://a.test:81/*", "https://a.test/*"));
+        assert!(Pattern::parse("https://a.test/x").unwrap().matches_origin("https://a.test/"));
     }
 
     #[test]

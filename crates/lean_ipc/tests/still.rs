@@ -65,6 +65,8 @@ fn messages_arrive_as_sent() {
     }));
     there_and_back(Down::Act(Act::Extension("{}".into())));
     there_and_back(Up::Tell(Tell::Extension("{}".into())));
+    there_and_back(Down::Act(Act::ExtensionIn { frame: 3, text: "{}".into() }));
+    there_and_back(Up::Tell(Tell::ExtensionIn { frame: 1 << 30, parent: 2, document: 7, gone: true, text: "{}".into() }));
     there_and_back(Down::Act(Act::Watch(true)));
     there_and_back(Up::Tell(Tell::Console("Log: a".into())));
     there_and_back(Down::Data(vec![1, 2, 3]));

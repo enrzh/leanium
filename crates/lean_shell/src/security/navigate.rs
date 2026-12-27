@@ -9,6 +9,7 @@ use lean_net::{
 };
 use lean_style::Url;
 
+use crate::blocker::Seen;
 use crate::session::FormBody;
 
 use super::ahead::Ahead;
@@ -125,7 +126,8 @@ pub(crate) enum Piece<'a> {
 /// The document goes to `sink` while it arrives: first its head, then the
 /// pieces of its body. `false` from there ends the request. It has to see to it
 /// that a page has an end, as a file may be of any size. `saves` says that no page
-/// is wanted; `served`, that service workers may answer.
+/// is wanted; `served`, that service workers may answer. `page` is the number of the page that the
+/// document is to be, for those who look at requests; zero if it is none.
 pub(crate) fn fetch_document(
     client: &Arc<Client>,
     url: &Url,
@@ -137,6 +139,7 @@ pub(crate) fn fetch_document(
     cancel: &CancelHandle,
     ahead: &Ahead,
     served: bool,
+    page: u64,
     sink: &mut dyn FnMut(Piece) -> bool,
 ) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
@@ -153,6 +156,8 @@ pub(crate) fn fetch_document(
     let mut cross_site = false;
     let mut tainted_origin = false;
     let mut before: Option<Origin> = None;
+    let method = if post.is_some() { "POST" } else { "GET" };
+    let mut seen: Option<Seen> = None;
     for hop in 0..=MAX_REDIRECTS {
         // All that follows is about where the request really goes. In a frame, the
         // page around it has a say before that.
@@ -169,6 +174,11 @@ pub(crate) fn fetch_document(
             }
         }
         cross_site |= from.as_ref().is_some_and(|(origin, _)| !origin.same_site(&Origin::of(&current)));
+        // Dropped before the end it says that nothing came.
+        let seen = seen.get_or_insert_with(|| match frame {
+            Some(frame) => frame.begin_request(client.profile(), &current, method),
+            None => Seen::begin_page(client.profile(), page, &current, method),
+        });
         if served && post.is_none() && !saves && cache_mode != CacheMode::Reload {
             let until = deadline;
             if let Some(answer) = crate::service::ask_document(client, &current, frame, initiator, cancel, until) {
@@ -176,13 +186,15 @@ pub(crate) fn fetch_document(
                 if let Some(next) = redirect_target(reply.head.status, reply.head.header("location"), &current) {
                     // The next one passes the checks above, and may have a worker too.
                     let (next, now) = lead_on(&reply.head, next, policy)?;
+                    seen.leads(&next, reply.head.status);
                     before = Some(Origin::of(&current));
                     (current, policy) = (next, now);
                     continue;
                 }
-                if let Some(frame) = frame {
+                if let Some(frame) = frame.filter(|f| !f.is_lent(client, &current)) {
                     frame.accepts(&current, &reply.head)?;
                 }
+                seen.ends(reply.head.status);
                 let request = Request::get(current.as_str());
                 let head = Piece::Head { response: reply.head, space: Some(space), total: None, request };
                 let mut wanted = sink(head);
@@ -205,6 +217,7 @@ pub(crate) fn fetch_document(
             request.early_hints = Some(ahead.listen(client, &current, frame.is_none().then_some(cache_mode)));
         }
         request.redirects = RedirectMode::Manual;
+        request.login = seen.login();
         request.addresses = initiator.map_or(AddressPolicy::Any, |i| AddressPolicy::AtLeast(i.space));
         // Its own top-level site. The copy fetched for a link on another site
         // may be without `SameSite=Strict` cookies.
@@ -244,6 +257,7 @@ pub(crate) fn fetch_document(
         let leads_on = std::cell::Cell::new(false);
         let sink = std::cell::RefCell::new(&mut *sink);
         let unwanted = std::cell::RefCell::new(None);
+        let watched = std::cell::RefCell::new(&mut *seen);
         let on_head = |head: &Response, space: Option<AddressSpace>, total: Option<u64>| {
             leads_on.set(redirect_target(head.status, head.header("location"), &current).is_some());
             if leads_on.get() {
@@ -251,17 +265,18 @@ pub(crate) fn fetch_document(
             }
             // The client may have learned a moment ago that the host wants https.
             let answered = Url::parse(&head.final_url).unwrap_or_else(|_| current.clone());
-            if let Some(Err(why)) = frame.map(|f| f.accepts(&answered, head)) {
+            if let Some(Err(why)) = frame.filter(|f| !f.is_lent(client, &answered)).map(|f| f.accepts(&answered, head)) {
                 unwanted.replace(Some(why));
                 return false;
             }
+            watched.borrow_mut().ends(head.status);
             let mut head = head.clone();
             if let Ok(mut last) = Url::parse(&head.final_url) {
                 last.set_fragment(current.fragment());
                 head.final_url = last.into();
             }
             // For going on with a file: for the URL and the rules of this answer.
-            let again = Request { cancel: None, early_hints: None, timeout: None, ..request.clone() };
+            let again = Request { cancel: None, early_hints: None, login: None, timeout: None, ..request.clone() };
             (sink.borrow_mut())(Piece::Head { response: head, space, total, request: again })
         };
         let on_data = |data: &[u8]| leads_on.get() || (sink.borrow_mut())(Piece::Data(data));
@@ -274,6 +289,7 @@ pub(crate) fn fetch_document(
             return Ok(());
         };
         let (next, now) = lead_on(&response, next, policy)?;
+        seen.leads(&next, response.status);
         if matches!(response.status, 301..=303) {
             post = None;
         }

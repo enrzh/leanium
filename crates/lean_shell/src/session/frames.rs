@@ -75,6 +75,7 @@ impl PageSession<'_> {
         if let Engine::Live(l) = &self.engine {
             crate::frames::adopt_filled(&self.services, l.js());
         }
+        self.tell_lost();
         self.follow_asks();
         if self.services.borrow().frames.is_empty() && !self.is_led_away() {
             return;
@@ -139,6 +140,7 @@ impl PageSession<'_> {
     pub(super) fn has_frame_news(&self) -> bool {
         let stale = self.services.borrow().frames.stale;
         let others = matches!(&self.engine, Engine::Live(l) if l.has_other_windows());
+        let stale = stale || !self.services.borrow().frames.lost.is_empty();
         stale || others || self.services.borrow().frames.has_mail() || self.is_led_away()
     }
 
@@ -303,6 +305,7 @@ impl PageSession<'_> {
             }
             News::DragTold(effect, dropped) => self.updates.push(Update::DragTold { effect, dropped }),
             News::Console(text) => self.updates.push(Update::Console(text)),
+            News::Extension(said) => self.updates.push(Update::ExtensionIn(said)),
         }
     }
 

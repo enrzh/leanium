@@ -13,15 +13,15 @@ use std::sync::Arc;
 
 use lean_ipc::frame_want::Lent;
 use lean_js::Sandbox;
-use lean_net::{AddressPolicy, AddressSpace, CookieContext, CookiePartition, Profile, Request, RequestCookies, Response};
+use lean_net::{AddressPolicy, AddressSpace, Client, CookieContext, CookiePartition, Profile, Request, RequestCookies, Response};
 use lean_style::Url;
 
 use super::csp::{CspSubject, CspUse, Policy};
-use crate::blocker::Kind;
+use crate::blocker::{Kind, Seen};
 use super::fullscreen::Grants;
 use super::navigate::Confinement;
 use super::origin::{is_trustworthy, Origin};
-use super::page::{short, Inner, PageSecurity};
+use super::page::{is_of_extension, short, Inner, PageSecurity};
 
 /// A document around another one.
 #[derive(Clone, Debug)]
@@ -236,6 +236,12 @@ impl Embedding {
         self.by.check_blocker(profile, url, Kind::Frame)
     }
 
+    /// Whether this is a page of an extension that it lets the document around show. Then what is
+    /// around that has no say.
+    pub(super) fn is_lent(&self, client: &Client, url: &Url) -> bool {
+        is_of_extension(url) && self.framing.around.first().is_some_and(|a| client.lends(&a.origin.to_string(), url.as_str()))
+    }
+
     /// Whether the document wants to be shown there. `X-Frame-Options` only
     /// counts without `frame-ancestors`.
     pub(super) fn accepts(&self, url: &Url, head: &Response) -> Result<(), String> {
@@ -277,6 +283,11 @@ impl Embedding {
             ref all => !all.iter().any(|o| matches!(*o, "deny" | "sameorigin" | "allowall")),
         };
         if ok { Ok(()) } else { refused("it does not want to be shown there (X-Frame-Options)".into()) }
+    }
+
+    /// Tells an extension that looks at requests of this one.
+    pub(super) fn begin_request(&self, profile: &Profile, url: &Url, method: &str) -> Seen {
+        self.by.begin_request(profile, url, Kind::Frame, method)
     }
 
     /// Fills in what the request may contact, and cookies and cache if the

@@ -418,6 +418,25 @@ impl Browser {
         true
     }
 
+    /// Takes a tab that a part of this window has opened, see `panes`.
+    pub(super) fn take_tab_of(&mut self, from: &mut Browser, tab: TabNumber, now: Instant) {
+        let was_front = from.tab().is_some_and(|t| t.number == tab);
+        let Some(mut tab) = from.give_away(tab, now) else { return };
+        self.close_menu();
+        tab.tell(&self.inbox);
+        self.unpack(&mut tab);
+        if was_front {
+            self.leave_tab(now);
+            self.active = self.tabs.len();
+        }
+        self.tabs.push(tab);
+        self.settle_row();
+        if was_front {
+            self.enter_tab(now);
+        }
+        (self.dirty, self.toolbar_dirty) = (true, true);
+    }
+
     /// A window for a tab that was let go of where there is none. `None` if it is the only one
     /// here, which has a window already.
     pub fn part_with(&mut self, thrown: &Thrown, place: Option<Placement>, now: Instant) -> Option<Wish> {

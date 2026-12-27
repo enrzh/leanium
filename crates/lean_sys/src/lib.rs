@@ -63,6 +63,7 @@ mod fence;
 mod fonts;
 mod frozen;
 mod handles;
+mod idle;
 mod imageio;
 mod languages;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -113,6 +114,7 @@ pub use exchange::exchange;
 pub use fence::{confine_call, confine_decoder, confine_gpu, confine_page, Decodes};
 pub use fonts::{fallback_font, font_families};
 pub use frozen::{Arena, Freeze, Frozen, FrozenArenas, ThawError};
+pub use idle::user_idle;
 pub use handles::{receive_with_handles, send_with_handles, widen_socket, MAX_HANDLES};
 pub use imageio::{decode_avif, reads_avif};
 pub use dragging::{Outgoing, OUT_COPY, OUT_LINK};

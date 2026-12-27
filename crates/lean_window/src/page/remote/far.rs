@@ -56,6 +56,7 @@ mod past;
 mod print;
 mod screen;
 mod turns;
+mod worlds;
 
 /// Most processes for frames of one page, and of all pages. See `turns` for what is above.
 const MAX_SITES: usize = 12;
@@ -1171,6 +1172,7 @@ impl Far {
             // Only with the button down that went down in it.
             Tell::Drag(start) => return self.drag_begins(Some(number)).then(|| Update::Drag(Box::new(start))),
             Tell::Permission { number: asked, what, title, body } => return self.wish(number, documents, asked, hand::asked(what, title, body)),
+            Tell::ExtensionIn { frame, parent, document, gone, text } => return self.world_said(number, documents, FrameSaid { frame, parent, document, gone, url: String::new(), text }),
             Tell::DragTold { effect, dropped } => return self.drag_told(Some(number), dropped).then_some(Update::DragTold { effect, dropped }),
             _ => {}
         }

@@ -18,7 +18,7 @@ use super::integrity::{integrity_matches, parse_integrity};
 use super::navigate::redirect_target;
 use super::origin::{is_trustworthy, Origin, ReferrerPolicy};
 use super::timing::allows_timing;
-use super::page::{element_nonce, short, PageSecurity};
+use super::page::{element_nonce, is_of_extension, short, PageSecurity};
 use super::preloads::Claim;
 use crate::service::Asked;
 
@@ -549,8 +549,20 @@ fn ask(call: &Call, how: Option<&Carriage>, mut sink: Option<&mut dyn FnMut(Part
 
     let asked = url.clone();
     let mut unfollowed = false;
+    let mut seen = page.begin_request(client.profile(), &url, request.destination.kind(how.is_some_and(|how| how.unhurried)), &method);
     let (response, exposed) = loop {
-        upgrade(client, page, &mut url, request.destination)?;
+        // A file of an extension is for its own pages, and for those of others that it names.
+        let lent = is_of_extension(&url) && !own.is_origin_of(&url);
+        if lent && (redirects > 0 || !is_lent(client, page, &url)) {
+            return refuse("the extension does not let this page have the file");
+        }
+        // Asked for each address that a redirect leads to: only what is allowed counts as its own.
+        let granted = is_granted(client, page, request, &url);
+        if granted {
+            url = client.profile().hsts_upgrade(&url).unwrap_or(url);
+        } else {
+            upgrade(client, page, &mut url, request.destination)?;
+        }
         let subject = subject_of(request, (redirects > 0).then_some(&asked));
         page.check_url(request.destination.csp(), &url, subject).map_err(Failure::Refused)?;
         let last = how.is_some_and(|how| how.unhurried);
@@ -572,7 +584,7 @@ fn ask(call: &Call, how: Option<&Carriage>, mut sink: Option<&mut dyn FnMut(Part
                 if !same && has_credentials(&url) {
                     return refuse("the URL contains a user name or password");
                 }
-                if !(same && tainting == Tainting::Basic) {
+                if !((same || granted || lent) && tainting == Tainting::Basic) {
                     tainting = match request.mode {
                         RequestMode::SameOrigin => return refuse("the resource is on another origin"),
                         RequestMode::NoCors => Tainting::Opaque,
@@ -594,6 +606,7 @@ fn ask(call: &Call, how: Option<&Carriage>, mut sink: Option<&mut dyn FnMut(Part
                 referrer: referrer.as_ref(), cancel: how.map(|how| &how.cancel),
             };
             if let Some(reply) = crate::service::ask(page, &asked).map_err(Failure::Network)? {
+                seen.ends(200);
                 return served::check(page, request, id, reply, &url, max_bytes, sink);
             }
         }
@@ -609,11 +622,12 @@ fn ask(call: &Call, how: Option<&Carriage>, mut sink: Option<&mut dyn FnMut(Part
         let origin = if tainted_origin { "null".to_owned() } else { own.to_string() };
         let include = match request.credentials {
             Credentials::Omit => false,
-            Credentials::SameOrigin => tainting == Tainting::Basic,
+            Credentials::SameOrigin => tainting == Tainting::Basic && own.is_origin_of(&url),
             Credentials::Include => true,
         };
-        cross_site |= !own.same_site(&Origin::of(&url));
-        let referer = referrer.as_ref().and_then(|r| referrer_policy.referer(r, &url));
+        // For a server that the user has let an extension read, it asks like the user himself.
+        cross_site |= !granted && !own.same_site(&Origin::of(&url));
+        let referer = referrer.as_ref().filter(|_| !page.is_of_extension()).and_then(|r| referrer_policy.referer(r, &url));
         let cors = tainting == Tainting::Cors;
         if cors {
             let call = Preflight { url: &url, origin: &origin, method: &method, headers: &headers, include };
@@ -636,6 +650,7 @@ fn ask(call: &Call, how: Option<&Carriage>, mut sink: Option<&mut dyn FnMut(Part
         req.body.clone_from(&body);
         req.body_stream = upload.as_ref().map(Upload::body);
         req.redirects = RedirectMode::Manual;
+        req.login = seen.login();
         req.cookies = match (include, cross_site) {
             (false, _) => RequestCookies::Omit,
             (true, false) => RequestCookies::Send(CookieContext::SameSite),
@@ -644,7 +659,8 @@ fn ask(call: &Call, how: Option<&Carriage>, mut sink: Option<&mut dyn FnMut(Part
         if let Some(third) = page.partition() {
             third.apply(&mut req);
         }
-        req.addresses = AddressPolicy::AtLeast(page.space);
+        // The server of a password manager may be at home.
+        req.addresses = if granted { AddressPolicy::Any } else { AddressPolicy::AtLeast(page.space) };
         // A copy fetched for one site, origin or credentials mode is not for another.
         let partition = partition(page, cors.then_some(origin.as_str()), include);
         req.cache_partition = Some(partition.clone());
@@ -740,6 +756,7 @@ fn ask(call: &Call, how: Option<&Carriage>, mut sink: Option<&mut dyn FnMut(Part
                         if !request.unseen {
                             page.note_timing(request.url.as_str(), request.destination, began, &end, timed.get());
                         }
+                        seen.ends(end.response.status);
                         return Ok(SubresourceResponse { response: end.response, tainting, redirected: redirects > 0, exposed });
                     }
                     (Some(Ok(v)), Ok(end)) => (end.response, v),
@@ -764,11 +781,14 @@ fn ask(call: &Call, how: Option<&Carriage>, mut sink: Option<&mut dyn FnMut(Part
             return refuse(format!("redirected to a {}: URL", next.scheme()));
         }
         // What goes along is decided by where it really goes.
-        upgrade(client, page, &mut next, request.destination)?;
+        if !is_granted(client, page, request, &next) {
+            upgrade(client, page, &mut next, request.destination)?;
+        }
         if has_credentials(&next) && (cors || (request.mode == RequestMode::Cors && !own.is_origin_of(&next))) {
             return refuse("redirected to a URL with a user name or password");
         }
         let status = response.status;
+        seen.leads(&next, status);
         if (matches!(status, 301 | 302) && method == "POST")
             || (status == 303 && !matches!(method.as_str(), "GET" | "HEAD"))
         {
@@ -790,8 +810,25 @@ fn ask(call: &Call, how: Option<&Carriage>, mut sink: Option<&mut dyn FnMut(Part
         }
         url = next;
     };
+    seen.ends(response.status);
     let result = SubresourceResponse { response, tainting, redirected: redirects > 0, exposed };
     complete(page, request, id, result, unfollowed, sink)
+}
+
+/// Whether the user has let the extension whose page this is read what is at `url`. Only what script
+/// asks for with `fetch` counts, and only in the browser: a page process knows of no permissions.
+fn is_granted(client: &Client, page: &PageSecurity, request: &SubresourceRequest, url: &Url) -> bool {
+    request.destination == Destination::Connect
+        && request.mode == RequestMode::Cors
+        && page.is_of_extension()
+        && matches!(url.scheme(), "http" | "https")
+        && client.reaches(&page.origin.to_string(), url.as_str())
+}
+
+/// Whether a file of an extension is for this page, which has another origin: the extension names
+/// it, or it is one of its own that a sandbox has taken the origin from.
+fn is_lent(client: &Client, page: &PageSecurity, url: &Url) -> bool {
+    is_of_extension(&page.url) && page.url.host_str() == url.host_str() || client.lends(&page.origin.to_string(), url.as_str())
 }
 
 /// The checks of an answer that is here as a whole, before anybody gets it.
@@ -858,6 +895,8 @@ fn upgrade(client: &Client, page: &PageSecurity, url: &mut Url, destination: Des
             return refuse("mixed content: the page is secure, the resource is not");
         }
         page.warn(format!("{}: fetched over https instead of http", short(url.as_str())));
+    } else if mixed && destination == Destination::Connect && page.is_of_extension() && broker::installed() {
+        // The browser knows what the extension may read, and refuses the rest.
     } else if mixed {
         return refuse("mixed content: the page is secure, the resource is not");
     } else if let Some(secure) = client.profile().hsts_upgrade(url) {

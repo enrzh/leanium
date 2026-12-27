@@ -87,6 +87,9 @@ pub struct LoadOptions {
     /// Who answers `alert`, `confirm` and `prompt`. Nobody by default: scripts
     /// then go on at once.
     pub dialogs: Dialogs,
+    /// The number that the browser knows the page by, for those who look at requests; zero if it
+    /// has none.
+    pub page: u64,
 }
 
 impl LoadOptions {
@@ -177,6 +180,7 @@ impl Default for LoadOptions {
             cache_mode: CacheMode::Default,
             tab: TabStorage::default(),
             dialogs: Dialogs::default(),
+            page: 0,
         }
     }
 }

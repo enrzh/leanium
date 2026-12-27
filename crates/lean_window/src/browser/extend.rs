@@ -4,17 +4,29 @@
 
 use std::cell::RefCell;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use lean_shell::session::{Command, Menu, Navigation, Update};
+use lean_ipc::act::MAX_PASTE;
+use lean_shell::blocker::{Added, Blocker, Builder, Watch};
+use lean_shell::security::PermissionAsk;
+use lean_shell::session::{Command, FrameSaid, Key, Menu, Mods, Navigation, Update};
 use lean_shell::TabStorage;
 
 use super::files::Wanted;
+use super::permissions::More;
 use super::{Browser, Kind};
-use crate::ext::host::{Host, Item, Order, Tab as Seen, Under};
+use crate::ext::commands::Keys;
+use crate::ext::host::{frame_of, top, Host, Item, Order, Tab as Seen, Under};
 use crate::ext::installed::{owner, BACKGROUND, ZONE};
+use crate::ext::json::Json;
+use crate::ext::rules::{list, Rule, MAX_RULES};
 use crate::ext::store::Extensions;
-use crate::page::{Inbox, PageEvent, PageHandle};
+use crate::page::{Inbox, PageEvent, PageHandle, PageId};
+
+/// What a key writes with nothing held, and what the one at its place writes on an American keyboard.
+pub(super) type Bare = (Option<String>, Option<char>);
 
 /// What a house has of extensions.
 pub(super) struct State {
@@ -24,11 +36,21 @@ pub(super) struct State {
     /// The pages in the background, and where their events come.
     pages: RefCell<Vec<PageHandle>>,
     inbox: Inbox,
+    /// Requests of pages are looked at for an extension.
+    watches: std::cell::Cell<bool>,
+    /// Pictures of pages that extensions wait for.
+    snaps: super::snaps::Snaps,
 }
 
 impl State {
     pub(super) fn new(private: bool) -> State {
-        State { host: RefCell::new(Host::new(private)), version: Default::default(), pages: RefCell::default(), inbox: Inbox::default() }
+        let mut host = Host::new(private);
+        host.sense = Some(lean_sys::user_idle);
+        State { host: RefCell::new(host), version: Default::default(), pages: RefCell::default(), inbox: Inbox::default(), watches: Default::default(), snaps: Default::default() }
+    }
+
+    pub(super) fn host(&self) -> &RefCell<Host> {
+        &self.host
     }
 
     /// The last window goes.
@@ -60,6 +82,9 @@ impl Browser {
     }
 
     fn tell_tabs(&self, now: Instant) {
+        if self.is_pane() {
+            return;
+        }
         let tabs = self.tabs.iter().enumerate().map(|(i, t)| Seen {
             id: t.number.number(),
             window: self.window,
@@ -75,17 +100,23 @@ impl Browser {
 
     /// Does what is due for extensions. Costs a look at a number if there is none.
     pub(super) fn tend_extensions(&mut self, now: Instant) {
-        if !self.uses_extensions() {
+        if self.is_pane() {
             return;
         }
-        let (house, all) = (self.house.clone(), self.shared.extensions.clone());
-        let x = &house.extend;
-        let profile = self.home_profile().clone();
-        if x.version.replace(all.version()) != all.version() {
-            x.host.borrow_mut().set_extensions(all.in_use(self.is_private()), now, |id| Extensions::stored(&profile, id));
+        self.tend_cards(now);
+        if !self.uses_extensions() {
+            return self.tend_buttons(Vec::new());
         }
+        let house = self.house.clone();
+        let x = &house.extend;
+        self.look_at_list(now);
         self.tell_tabs(now);
         self.hear_backgrounds(now);
+        self.look_at_requests(now);
+        let snaps = std::mem::take(&mut *x.snaps.lock().unwrap_or_else(|e| e.into_inner()));
+        for (ask, picture) in snaps {
+            x.host.borrow_mut().captured(ask, picture);
+        }
         x.host.borrow_mut().tick(now);
         let kept = x.host.borrow_mut().unwritten(now, false);
         self.keep_stored(kept);
@@ -103,10 +134,92 @@ impl Browser {
             }
             self.tell_tabs(now);
         }
+        let buttons = x.host.borrow().buttons();
+        self.tend_buttons(buttons);
         if x.host.borrow().has_orders() {
             // They are for another window.
             (self.waker)();
         }
+    }
+
+    /// Tells the host which extensions there are, if that has changed.
+    fn look_at_list(&self, now: Instant) {
+        let (x, all, profile) = (&self.house.extend, &self.shared.extensions, self.home_profile());
+        if x.version.replace(all.version()) != all.version() {
+            x.host.borrow_mut().set_extensions(all.in_use(self.is_private()), now, |id| Extensions::stored(profile, id));
+        }
+    }
+
+    /// Tells extensions what pages have asked for, as long as one listens.
+    fn look_at_requests(&self, now: Instant) {
+        let (x, private) = (&self.house.extend, self.is_private());
+        let wants = x.host.borrow().looks_at_requests();
+        if x.watches.replace(wants) != wants {
+            let (all, waker) = (self.shared.extensions.clone(), self.waker.clone());
+            let watch: Watch = Arc::new(move |sight| {
+                if all.saw(sight, private) {
+                    waker();
+                }
+            });
+            Blocker::of(self.shared.client.profile()).set_watch(wants.then_some(watch));
+        }
+        for sight in self.shared.extensions.take_seen(private) {
+            x.host.borrow_mut().saw(&sight, now, millis());
+        }
+        for ask in self.shared.extensions.take_logins(private) {
+            x.host.borrow_mut().asks_login(ask, now, millis());
+        }
+    }
+
+    /// Has the blocker take the rules of an extension. There may be many, so another thread reads them.
+    fn set_rules(&self, id: String, files: Vec<String>, rules: Vec<Json>) {
+        static LAST: AtomicU64 = AtomicU64::new(1);
+        let number = LAST.fetch_add(1, Ordering::Relaxed);
+        let blocker = Blocker::of(self.shared.client.profile());
+        let e = self.shared.extensions.in_use(self.is_private()).into_iter().find(|e| e.id == id);
+        let Some(e) = e.filter(|_| !files.is_empty() || !rules.is_empty()) else {
+            return blocker.set_added(Added { owner: id, number, table: None, sites: None });
+        };
+        let read = move || {
+            let mut all: Vec<Rule> = rules.iter().filter_map(|r| Rule::parse(r).ok()).collect();
+            let mut left = 0;
+            for file in files {
+                let there = e.file(&file).and_then(|b| Json::parse_with_comments(&String::from_utf8(b).ok()?));
+                for rule in there.as_ref().map(Json::items).unwrap_or_default() {
+                    match Rule::parse(rule) {
+                        Ok(rule) if all.len() < MAX_RULES => all.push(rule),
+                        _ => left += 1,
+                    }
+                }
+            }
+            if left > 0 {
+                eprintln!("leanium: {left} rules of the extension {} cannot be used", e.manifest.name);
+            }
+            let mut builder = Builder::default();
+            builder.add(&list(&all));
+            blocker.set_added(Added { owner: id, number, table: builder.build().map(Arc::new), sites: e.sites.clone() });
+        };
+        if let Err(e) = std::thread::Builder::new().name("extension rules".into()).spawn(read) {
+            eprintln!("leanium: the rules of an extension cannot be read: {e}");
+        }
+    }
+
+    /// The user has said whether an extension may have the rights that it has asked for.
+    pub(super) fn give_rights(&mut self, more: &More, allowed: bool) {
+        let now = Instant::now();
+        let has = self.shared.extensions.in_use(self.is_private()).into_iter().find(|e| e.id == more.extension);
+        if let Some(e) = has.as_ref().filter(|_| allowed && !self.is_private()) {
+            let all: Vec<String> = e.granted.iter().chain(&more.wants).cloned().collect();
+            self.shared.extensions.set_granted(self.home_profile(), &e.id, &all);
+            self.look_at_list(now);
+        }
+        self.house.extend.host.borrow_mut().answered(more.ask, allowed && has.is_some() && !self.is_private());
+        (self.waker)();
+    }
+
+    /// The pages of extensions that are in this window but in no tab.
+    pub(super) fn tell_host_of_panes(&self, all: Vec<crate::ext::host::Pane>) {
+        self.house.extend.host.borrow_mut().set_panes(self.window, all);
     }
 
     /// A private window keeps nothing: what it changes is gone with the last one.
@@ -132,9 +245,11 @@ impl Browser {
 
     /// The window is closed: nothing that an extension has stored is lost.
     pub(super) fn end_extensions(&mut self, last: bool) {
+        self.end_cards(Instant::now());
         let x = &self.house.extend;
         let kept = x.host.borrow_mut().unwritten(Instant::now(), true);
         self.keep_stored(kept);
+        x.host.borrow_mut().set_panes(self.window, Vec::new());
         x.host.borrow_mut().set_tabs(self.window, false, Vec::new(), Instant::now());
         if last {
             x.end();
@@ -157,6 +272,15 @@ impl Browser {
                     let Some(url) = self.shared.extensions.address_of(page) else { continue };
                     x.host.borrow_mut().hear(page, &url, &text, now, millis());
                 }
+                PageEvent::Update(_, Update::Clipboard(text)) => {
+                    self.clipboard_for(page, PermissionAsk::WriteClipboard(text));
+                }
+                PageEvent::Update(_, Update::Permission(wish)) => {
+                    let answer = self.clipboard_for(page, wish.ask);
+                    if let Some(p) = x.pages.borrow().iter().find(|p| p.id == page) {
+                        p.send(Command::Permission { number: wish.number, answer });
+                    }
+                }
                 // Nobody sees it, so nobody can answer.
                 PageEvent::Dialog(q) => {
                     if let Some(p) = x.pages.borrow().iter().find(|p| p.id == page) {
@@ -172,8 +296,57 @@ impl Browser {
         }
     }
 
+    /// A page of an extension that is out of sight wants to copy or to read what was copied. It has
+    /// no clicks, but the user may have allowed that to the extension. It gets nothing else.
+    pub(super) fn clipboard_for(&self, page: PageId, ask: PermissionAsk) -> Option<String> {
+        let url = self.shared.extensions.address_of(page)?;
+        let e = self.shared.extensions.in_use(self.is_private()).into_iter().find(|e| owner(&url) == Some(&e.id))?;
+        let board = self.options.pasteboard.as_ref()?;
+        match ask {
+            PermissionAsk::WriteClipboard(text) if e.has("clipboardWrite") && text.len() <= MAX_PASTE => (board.put_text)(&text).then(String::new),
+            PermissionAsk::ReadClipboard if e.has("clipboardRead") => {
+                let mut text = (board.text)();
+                text.truncate(text.floor_char_boundary(MAX_PASTE));
+                Some(text)
+            }
+            _ => None,
+        }
+    }
+
+    /// Keys that the browser does not use itself may be those of an extension. True if they are.
+    /// The second is the key by itself, if that is known.
+    pub(super) fn extension_key(&mut self, key: &Key, (bare, place): Bare, mods: Mods, now: Instant) -> bool {
+        if self.is_pane() || !(mods.ctrl || mods.alt || mods.meta) || !self.uses_extensions() || self.in_field() {
+            return false;
+        }
+        let name = match key {
+            Key::Text(t) => bare.as_deref().unwrap_or(t).to_lowercase(),
+            Key::F(n) => format!("f{n}"),
+            Key::Left => "left".into(),
+            Key::Right => "right".into(),
+            Key::Up => "up".into(),
+            Key::Down => "down".into(),
+            Key::Home => "home".into(),
+            Key::End => "end".into(),
+            Key::PageUp => "pageup".into(),
+            Key::PageDown => "pagedown".into(),
+            Key::Delete => "delete".into(),
+            _ => return false,
+        };
+        let pressed = Keys { ctrl: mods.ctrl, alt: mods.alt, shift: mods.shift, meta: mods.meta, key: name, place };
+        let found = self.house.extend.host.borrow().command(&pressed);
+        let Some(((extension, name), tab)) = found.zip(self.tab().map(|t| t.number.number())) else { return false };
+        self.tell_tabs(now);
+        self.house.extend.host.borrow_mut().run_command(&extension, &name, tab, now);
+        self.tend_extensions(now);
+        true
+    }
+
     /// A page of a tab has something of an extension.
     pub(super) fn hear_extension(&mut self, index: usize, from_loading: bool, text: &str, now: Instant) {
+        if self.hear_size(text) {
+            return;
+        }
         let Some(t) = self.tabs.get(index) else { return };
         let page = match (&t.loading, &t.shown) {
             (Some(l), _) if from_loading => l.page.id,
@@ -187,17 +360,43 @@ impl Browser {
         self.house.extend.host.borrow_mut().hear(page, &url, text, now, millis());
     }
 
+    /// The same from a frame of it. The address is that of the document that the browser has
+    /// loaded there, see `page::remote`.
+    pub(super) fn hear_extension_in(&mut self, index: usize, from_loading: bool, said: &FrameSaid, now: Instant) {
+        let Some(t) = self.tabs.get(index).filter(|_| self.shared.extensions.is_used()) else { return };
+        let page = match (&t.loading, &t.shown) {
+            (Some(l), _) if from_loading => l.page.id,
+            (_, Some(s)) => s.page.id,
+            _ => return,
+        };
+        self.tell_tabs(now);
+        self.house.extend.host.borrow_mut().hear_in(page, said, now, millis());
+    }
+
     fn place(&self, tab: u64) -> Option<usize> {
         self.tabs.iter().position(|t| t.number.number() == tab)
     }
 
     fn carry_out(&mut self, order: Order, now: Instant) {
         match order {
-            Order::Send(page, text) => {
-                let command = Command::Extension(text);
+            Order::Ask { page, extension, wants, ask } => {
+                let name = self.shared.extensions.in_use(self.is_private()).into_iter().find(|e| e.id == extension).map(|e| e.manifest.name.clone());
+                let more = More { extension, wants, ask };
+                if !name.is_some_and(|name| self.ask_for_rights(page, name, more, now)) {
+                    self.house.extend.host.borrow_mut().answered(ask, false);
+                }
+            }
+            Order::Give(id, all) if !self.is_private() => self.shared.extensions.set_granted(self.home_profile(), &id, &all),
+            Order::Give(..) => {}
+            Order::Scripts(id, all) => self.shared.extensions.set_added(&id, self.is_private(), all),
+            Order::Send(document, text) => {
+                let (page, frame) = (top(document), frame_of(document));
+                let command = if frame == 0 { Command::Extension(text) } else { Command::ExtensionIn { frame, text } };
                 let shown = self.tabs.iter().filter_map(|t| t.shown.as_ref().map(|s| &s.page));
                 let loading = self.tabs.iter().filter_map(|t| t.loading.as_ref().map(|l| &l.page));
                 if let Some(p) = shown.chain(loading).find(|p| p.id == page) {
+                    p.send(command);
+                } else if let Some(p) = self.panes.page(page) {
                     p.send(command);
                 } else if let Some(p) = self.house.extend.pages.borrow().iter().find(|p| p.id == page) {
                     p.send(command);
@@ -211,6 +410,16 @@ impl Browser {
                 x.host.borrow_mut().begun(&id, page.id, now);
                 x.pages.borrow_mut().push(page);
             }
+            Order::StartBeside(id, url) => {
+                let viewport = self.viewport_for(&url);
+                let x = &self.house.extend;
+                let page = PageHandle::load(&self.shared, Navigation::to(url), TabStorage::default(), viewport, true, Vec::new(), &x.inbox, &self.waker);
+                if x.host.borrow_mut().begun_beside(&id, page.id) {
+                    x.pages.borrow_mut().push(page);
+                }
+            }
+            Order::Rules { extension, files, rules } => self.set_rules(extension, files, rules),
+            Order::Notice(notice) => self.show_card(notice, now),
             Order::End(page) => {
                 self.house.extend.pages.borrow_mut().retain(|p| p.id != page);
                 self.house.extend.host.borrow_mut().gone(page);
@@ -220,8 +429,16 @@ impl Browser {
                 let at = if front { self.active } else { self.tabs.len().saturating_sub(1) };
                 let tab = self.tabs.get(at).map(|t| t.number.number());
                 self.tell_tabs(now);
-                self.house.extend.host.borrow_mut().opened(ask, tab);
+                self.house.extend.host.borrow_mut().opened(ask, tab, now);
             }
+            Order::Popup { extension, url, tab } => self.open_popup(&extension, &url, tab, now),
+            Order::Panel { extension, url, window, tab } if window == self.window => self.open_beside(&extension, &url, tab, now),
+            Order::Panel { .. } => {}
+            Order::Capture(snap) => {
+                let to = self.house.extend.snaps.clone();
+                self.capture_page(snap, &to, now);
+            }
+            Order::Dismiss(page) => self.dismiss_page(page),
             Order::Go(tab, url) => {
                 if let Some(at) = self.place(tab) {
                     self.load(at, Navigation::to(url), Kind::New, now);
@@ -270,7 +487,7 @@ impl Browser {
     // ----- the menu -----
 
     pub(super) fn extension_entries(&self, under: &Under) -> Vec<Item> {
-        let Some(url) = self.shown().map(|s| s.info.url.clone()).filter(|_| self.shared.extensions.is_used()) else { return Vec::new() };
+        let Some(url) = self.shown().map(|s| s.info.url.clone()).filter(|_| self.shared.extensions.is_used() && !self.is_pane()) else { return Vec::new() };
         self.house.extend.host.borrow().menu(&url, under)
     }
 
@@ -291,11 +508,14 @@ impl Browser {
             "" => return false,
             "folder" => self.choose_file(Wanted::ExtensionFolder),
             "file" => self.choose_file(Wanted::Extension),
-            "popup" | "options" => {
+            "popup" => {
+                let item = Item { extension: id.to_owned(), id: None, label: String::new() };
+                self.choose_extension(&item, &Under::default(), now);
+            }
+            "options" => {
                 let all = self.shared.extensions.in_use(self.is_private());
                 let page = all.iter().find(|e| e.id == id).and_then(|e| {
-                    let page = if what == "popup" { &e.manifest.popup } else { &e.manifest.options };
-                    page.as_ref().map(|p| e.address(p))
+                    e.manifest.options.as_ref().map(|p| e.address(p))
                 });
                 match page {
                     Some(url) => self.open_tab(&url, false, now),

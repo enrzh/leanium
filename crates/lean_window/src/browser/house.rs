@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use lean_net::{ClearWhat, Client, ClientConfig, OwnHosts, Profile, ProfileMode};
+use lean_net::{ClearWhat, Client, ClientConfig, OwnHosts, OwnLends, OwnLogins, OwnReach, OwnWorlds, Profile, ProfileMode};
 use lean_shell::blocker::Blocker;
 use lean_shell::session::{Navigation, SessionOptions};
 
@@ -266,7 +266,13 @@ impl House {
             lean_shell::calls_stay_home();
         }
         let (own, private) = (extensions.clone(), home.is_some());
+        let (reach, worlds, lends) = (extensions.clone(), extensions.clone(), extensions.clone());
+        let (logins, wakes) = (extensions.clone(), waker.clone());
         let client = Client::new(ClientConfig {
+            own_logins: Some(OwnLogins(Arc::new(move |asked, wait, over| logins.login(asked, private, wait, over, &*wakes)))),
+            own_reach: Some(OwnReach(Arc::new(move |page, url| reach.reaches(page, url, private)))),
+            own_lends: Some(OwnLends(Arc::new(move |page, url| lends.lends(page, url, private)))),
+            own_worlds: Some(OwnWorlds(Arc::new(move |url, inline| worlds.world_in_frame(url, inline, private)))),
             own_hosts: Some(OwnHosts(Arc::new(move |url| own.answer(url, private)))),
             cache_budget_bytes: options.http_cache_bytes,
             cookie_jar: Some(cookies.clone()),

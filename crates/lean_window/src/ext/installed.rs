@@ -4,15 +4,24 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use lean_net::OWN_POLICY;
+
 use super::json::Json;
-use super::manifest::{file_name, is_locale, translate, Manifest, When, MAX_MANIFEST};
+use super::manifest::{file_name, is_locale, translate, ContentScript, Manifest, Place, MAX_MANIFEST};
+use super::pattern::{fits, Pattern};
 
 /// The permissions that there is something for.
-pub const WORKS: [&str; 7] = ["storage", "unlimitedStorage", "tabs", "activeTab", "scripting", "alarms", "contextMenus"];
+pub const WORKS: [&str; 17] = [
+    "webRequest", "webRequestAuthProvider", "declarativeNetRequest",
+    "storage", "unlimitedStorage", "tabs", "activeTab", "scripting", "alarms", "contextMenus", "webNavigation",
+    "idle", "notifications", "offscreen", "sidePanel", "clipboardRead", "clipboardWrite",
+];
 /// Where the hosts of extensions are. The name leads nowhere outside.
 pub const ZONE: &str = ".extension.invalid";
 /// The document around the script in the background.
 pub const BACKGROUND: &str = "_background";
+/// Rights that the user has given one later.
+pub const MAX_GRANTED: usize = 200;
 /// Longest file of an extension.
 const MAX_FILE: u64 = 16 << 20;
 /// Longest text that a page gets of all its extensions; `lean_ipc::still::MAX_WORLD` is as much.
@@ -55,6 +64,10 @@ pub struct Extension {
     pub sites: Option<Vec<String>>,
     /// What it wanted when the user has allowed it.
     pub allowed: Vec<String>,
+    /// What the user has allowed since then, when it has asked, and the sites among that.
+    pub granted: Vec<String>,
+    /// See [`granted`](Self::granted).
+    pub granted_hosts: Vec<Pattern>,
     /// What it says of itself.
     pub manifest: Manifest,
     /// Its texts in the language of the user.
@@ -76,7 +89,7 @@ impl Extension {
         let (messages, locale) = texts(&dir, &manifest, languages);
         manifest.name = translate(&manifest.name, &messages);
         manifest.description = translate(&manifest.description, &messages);
-        Ok(Extension { id, dir, copied: false, on: false, private: false, sites: None, allowed: Vec::new(), manifest, messages, locale })
+        Ok(Extension { id, dir, copied: false, on: false, private: false, sites: None, allowed: Vec::new(), granted: Vec::new(), granted_hosts: Vec::new(), manifest, messages, locale })
     }
 
     /// Everything that it may do if the user lets it.
@@ -99,24 +112,71 @@ impl Extension {
 
     /// Whether it has this interface.
     pub fn has(&self, permission: &str) -> bool {
-        self.manifest.permissions.iter().any(|p| p == permission)
+        self.manifest.permissions.iter().chain(&self.granted).any(|p| p == permission)
+    }
+
+    /// Whether it may know of a request to `url` that the document at `by` makes: only with the
+    /// right to both. `by` is empty for the document of a tab.
+    pub fn sees_request(&self, url: &str, by: &str) -> bool {
+        let sees = |url: &str| self.may_see(url) || owner(url) == Some(&self.id);
+        self.has("webRequest") && sees(url) && (by.is_empty() || sees(by))
+    }
+
+    /// Whether it may say a name and a password for one.
+    pub fn answers_logins(&self, url: &str, by: &str) -> bool {
+        self.has("webRequestAuthProvider") && self.sees_request(url, by)
+    }
+
+    /// Whether it may ask the user for this, an interface or a pattern for sites.
+    pub fn offers(&self, right: &str) -> bool {
+        let (names, sites) = &self.manifest.optional;
+        match Pattern::parse(right) {
+            Some(p) => sites.iter().any(|s| s.covers(&p)),
+            None => names.iter().any(|n| n == right),
+        }
+    }
+
+    /// Whether it has the right to all sites of a pattern.
+    pub fn covers(&self, sites: &str) -> bool {
+        self.sites.is_none() && Pattern::parse(sites).is_some_and(|p| self.manifest.hosts.iter().chain(&self.granted_hosts).any(|h| h.covers(&p)))
+    }
+
+    /// The user lets it have these besides what is in its manifest. What it does not offer there,
+    /// perhaps not any more, does not count.
+    pub fn set_granted(&mut self, all: &[String]) {
+        self.granted.clear();
+        for one in all.iter().take(MAX_GRANTED) {
+            if self.offers(one) && !self.granted.contains(one) {
+                self.granted.push(one.clone());
+            }
+        }
+        self.granted_hosts = self.granted.iter().filter_map(|p| Pattern::parse(p)).collect();
     }
 
     /// Whether the user lets it be on this site at all.
     pub fn is_let_to(&self, url: &str) -> bool {
         let Some(host) = host_of(url) else { return false };
+        // A grant for web sites never includes another extension's pages.
+        if host.ends_with(ZONE) {
+            return false;
+        }
         let below = |site: &str| host == site || host.strip_suffix(site).is_some_and(|h| h.ends_with('.'));
         self.sites.as_ref().is_none_or(|all| all.iter().any(|s| below(s)))
     }
 
     /// Whether it may look into this page without having been asked to by a click.
     pub fn may_see(&self, url: &str) -> bool {
-        self.is_let_to(url) && self.manifest.hosts.iter().any(|p| p.matches(url))
+        self.is_let_to(url) && self.manifest.hosts.iter().chain(&self.granted_hosts).any(|p| p.matches(url))
     }
 
     /// Whether it has anything to do with this page.
     pub fn is_for(&self, url: &str) -> bool {
         self.is_let_to(url) && self.manifest.scripts.iter().any(|s| s.is_for(url)) || self.has("scripting") && self.may_see(url)
+    }
+
+    /// The same for a document in a frame. One where it can put a script later counts.
+    pub fn is_at(&self, url: &str, place: Place) -> bool {
+        self.is_let_to(url) && self.manifest.scripts.iter().any(|s| s.is_at(url, place)) || self.has("scripting") && self.may_see(url)
     }
 
     /// A file of it.
@@ -129,17 +189,89 @@ impl Extension {
         format!("https://{}{ZONE}/{name}", self.id)
     }
 
-    /// The answer to a request for one of its files: the type, and the bytes.
-    pub fn answer(&self, path: &str) -> Option<(&'static str, Vec<u8>)> {
+    /// The answer to a request for one of its files: the type, the bytes, and its policies.
+    pub fn answer(&self, path: &str) -> Option<(&'static str, Vec<u8>, Option<String>)> {
         let path = path.strip_prefix('/')?;
         if path == BACKGROUND {
             let (script, module) = self.manifest.background.as_ref()?;
             let kind = if *module { " type=module" } else { "" };
             // The name has no quote or bracket that would end the attribute.
             let script = script.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
-            return Some(("text/html; charset=utf-8", format!("<!doctype html><script src=\"/{script}\"{kind}></script>").into_bytes()));
+            return Some(("text/html; charset=utf-8", format!("<!doctype html><script src=\"/{script}\"{kind}></script>").into_bytes(), self.policy(path)));
         }
-        Some((kind_of(path), self.file(path)?))
+        let mut file = self.file(path)?;
+        if path.ends_with(".css") {
+            file = self.with_texts(&String::from_utf8_lossy(&file)).into_bytes();
+        }
+        Some((kind_of(path), file, self.policy(path)))
+    }
+
+    /// A style sheet with the texts of the language in place of `__MSG_name__`.
+    fn with_texts(&self, css: &str) -> String {
+        let is_right = ["ar", "fa", "he", "iw", "ur", "yi"].contains(&self.locale.split('_').next().unwrap_or_default());
+        let (start, end) = if is_right { ("right", "left") } else { ("left", "right") };
+        let mut parts = css.split("__MSG_");
+        let mut out = parts.next().unwrap_or_default().to_owned();
+        for part in parts {
+            let found = part.split_once("__").and_then(|(name, rest)| {
+                let text = match name {
+                    "@@extension_id" => self.id.clone(),
+                    "@@ui_locale" => self.locale.clone(),
+                    "@@bidi_dir" => if is_right { "rtl" } else { "ltr" }.into(),
+                    "@@bidi_reversed_dir" => if is_right { "ltr" } else { "rtl" }.into(),
+                    "@@bidi_start_edge" => start.into(),
+                    "@@bidi_end_edge" => end.into(),
+                    _ => {
+                        let (_, entry) = self.messages.members().iter().find(|(n, _)| n.eq_ignore_ascii_case(name))?;
+                        entry.get("message")?.text()?.to_owned()
+                    }
+                };
+                Some((text, rest))
+            });
+            match found {
+                Some((text, rest)) => {
+                    out.push_str(&text);
+                    out.push_str(rest);
+                }
+                None => {
+                    out.push_str("__MSG_");
+                    out.push_str(part);
+                }
+            }
+        }
+        out
+    }
+
+    /// The policies of one of its pages. It can only forbid itself more than all have to: but a
+    /// page in a sandbox, which has no interfaces and an origin like no other, has its own.
+    fn policy(&self, path: &str) -> Option<String> {
+        const BOXED: &str = "sandbox allow-scripts allow-forms allow-popups allow-modals; script-src 'self' 'unsafe-inline' 'unsafe-eval'; child-src 'self'";
+        let own = |name: &str| {
+            let all = self.manifest.whole.get("content_security_policy")?.get(name)?.text()?;
+            Some(all.chars().filter(|c| (' '..='~').contains(c) && *c != ',').take(4000).collect::<String>())
+        };
+        if !self.manifest.boxed.iter().any(|p| fits(p, path)) {
+            return own("extension_pages").map(|more| format!("{OWN_POLICY}, {more}"));
+        }
+        // It is one only if the words say so.
+        let is_boxed = |p: &String| {
+            let words = p.split(';').map(|d| d.trim().to_ascii_lowercase()).find(|d| d.split(' ').next() == Some("sandbox"));
+            words.is_some_and(|w| !w.contains("allow-same-origin") && !w.contains("allow-top-navigation"))
+        };
+        Some(format!("{}, frame-ancestors 'self'", own("sandbox").filter(is_boxed).unwrap_or_else(|| BOXED.into())))
+    }
+
+    /// Whether the page at this address of it is in a sandbox.
+    pub fn is_boxed(&self, url: &str) -> bool {
+        let path = url.split(['?', '#']).next().unwrap_or_default().splitn(4, '/').nth(3).unwrap_or_default();
+        self.manifest.boxed.iter().any(|p| fits(p, path))
+    }
+
+    /// Whether pages with this origin may have the file at this address: `web_accessible_resources`.
+    pub fn lends(&self, origin: &str, url: &str) -> bool {
+        let path = url.split(['?', '#']).next().unwrap_or_default().splitn(4, '/').nth(3).unwrap_or_default();
+        let page = format!("{origin}/");
+        self.manifest.lent.iter().any(|(files, pages)| files.iter().any(|f| fits(f, path)) && pages.iter().any(|p| p.matches_origin(&page)))
     }
 
     fn config(&self, private: bool) -> Vec<(String, Json)> {
@@ -160,19 +292,22 @@ impl Extension {
     pub fn for_own(&self, url: &str, private: bool) -> String {
         let mut config = self.config(private);
         config.push(("own".into(), Json::Bool(true)));
+        config.push(("granted".into(), Json::List(self.granted.iter().cloned().map(Json::Text).collect())));
         config.push(("back".into(), Json::Bool(url == self.address(BACKGROUND))));
         Json::Object(config).write()
     }
 
-    /// What a page gets that it may be in.
-    pub fn for_page(&self, url: &str, private: bool) -> Json {
+    /// What a document gets that it may be in. `more` are scripts that it has added itself.
+    pub fn for_page(&self, url: &str, private: bool, place: Place, more: &[ContentScript]) -> Json {
         let read = |name: &String| self.file(name).map(|b| String::from_utf8_lossy(&b).into_owned());
         let (mut css, mut scripts) = (Vec::new(), Vec::new());
-        for script in self.manifest.scripts.iter().filter(|s| self.is_let_to(url) && s.is_for(url)) {
-            css.extend(script.css.iter().filter_map(read).map(Json::Text));
+        // Those that it has added need the right to the site, too.
+        let more = more.iter().filter(|_| self.has("scripting") && self.may_see(url));
+        for script in self.manifest.scripts.iter().chain(more).filter(|s| self.is_let_to(url) && s.is_at(url, place)) {
+            css.extend(script.css.iter().filter_map(read).map(|t| Json::Text(self.with_texts(&t))));
             let files = script.js.iter().filter_map(|name| Some(code(name, read(name)?))).collect();
-            let when = match script.when { When::Start | When::End | When::Idle => script.when.name() };
-            scripts.push(Json::Object(vec![("when".into(), Json::Text(when.into())), ("files".into(), Json::List(files))]));
+            let when = Json::Text(script.when.name().into());
+            scripts.push(Json::Object(vec![("when".into(), when), ("main".into(), Json::Bool(script.main)), ("files".into(), Json::List(files))]));
         }
         let mut config = self.config(private);
         config.push(("css".into(), Json::List(css)));

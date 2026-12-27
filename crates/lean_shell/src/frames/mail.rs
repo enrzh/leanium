@@ -155,6 +155,8 @@ pub(crate) enum News {
     /// Something to be saved.
     Save(Save),
     Console(String),
+    /// See [`Update::ExtensionIn`](crate::session::Update::ExtensionIn).
+    Extension(Box<crate::session::FrameSaid>),
     /// What the user looks for. Only a far frame is asked.
     Found(Found),
     /// See [`Update::Outside`](crate::session::Update::Outside).

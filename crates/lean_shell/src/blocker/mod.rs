@@ -11,6 +11,7 @@
 //! Rules can refuse and hide, nothing else: they lead nowhere and run nothing. What the user opens
 //! in a tab is never asked about.
 
+mod added;
 mod hiding;
 mod rule;
 mod table;
@@ -23,6 +24,8 @@ use std::time::{Duration, Instant};
 use lean_net::{registrable_domain, Profile};
 use lean_style::Url;
 
+pub use added::{Added, Sight, Step, Watch};
+pub(crate) use added::Seen;
 pub(crate) use hiding::{answer, expect, Hiding};
 pub use table::{Builder, Counts, Table, MAX_TABLE};
 
@@ -65,6 +68,8 @@ pub struct Tally {
     refused: Mutex<HashSet<u32>>,
     /// What exceptions say of the page, with the number of the table that said so above it.
     says: AtomicU64,
+    /// See [`Tally::set_page`].
+    page: AtomicU64,
 }
 
 /// Nobody wants to know more.
@@ -75,7 +80,7 @@ const KNOWN: u64 = 1 << 15;
 
 impl Tally {
     pub(crate) fn of(page: &Url) -> Tally {
-        Tally { top: page.clone(), refused: Mutex::default(), says: AtomicU64::new(0) }
+        Tally { top: page.clone(), refused: Mutex::default(), says: AtomicU64::new(0), page: AtomicU64::new(0) }
     }
 
     /// How many files, each counted once.
@@ -112,6 +117,12 @@ pub struct Blocker {
     /// Sites that are switched in a private window, and whether it is off for them. Nobody else
     /// hears of them, and they go with the profile.
     own: Option<Mutex<HashMap<String, bool>>>,
+    /// Rules of extensions, and whether there are any. Private windows have others.
+    added: Mutex<Arc<Vec<Added>>>,
+    has_added: AtomicBool,
+    /// Who looks at the requests, and whether anybody does.
+    watch: Mutex<Option<Watch>>,
+    is_watched: AtomicBool,
 }
 
 #[derive(Default)]
@@ -133,7 +144,7 @@ impl Blocker {
     pub fn follow(private: &Profile, home: &Profile) {
         // One after the other, as nobody may ask for one while he makes one.
         let core = Blocker::of(home).core.clone();
-        private.companion(|| Blocker { core, own: Some(Mutex::default()) });
+        private.companion(|| Blocker { core, own: Some(Mutex::default()), ..Blocker::default() });
     }
 
     /// Turns it off for the site of a page, or on again, in private windows only. False if this
@@ -244,11 +255,7 @@ impl Blocker {
         if Self::of_page(&table, number, page) & rule::DOCUMENT != 0 {
             return false;
         }
-        let (own, other) = (by.host_str().unwrap_or(""), url.host_str().unwrap_or(""));
-        let third = own != other && registrable_domain(own).is_none_or(|s| registrable_domain(other) != Some(s));
-        let address = url.as_str();
-        let address = address.split_once('#').map_or(address, |(a, _)| a);
-        table.refuses(&Asked { url: address, by: own, third, kind: kind as u16 })
+        asked(by, url, kind, |asked| table.refuses(asked))
     }
 
     /// Style rules for a document: those for its site if it is the `first` question, and the
@@ -269,6 +276,15 @@ impl Blocker {
         let table = self.lock().table.clone()?;
         Some(ask(&table))
     }
+}
+
+/// Asks something about a request as a table wants to have it.
+fn asked<T>(by: &Url, url: &Url, kind: Kind, ask: impl FnOnce(&Asked) -> T) -> T {
+    let (own, other) = (by.host_str().unwrap_or(""), url.host_str().unwrap_or(""));
+    let third = own != other && registrable_domain(own).is_none_or(|s| registrable_domain(other) != Some(s));
+    let address = url.as_str();
+    let address = address.split_once('#').map_or(address, |(a, _)| a);
+    ask(&Asked { url: address, by: own, third, kind: kind as u16 })
 }
 
 #[cfg(test)]

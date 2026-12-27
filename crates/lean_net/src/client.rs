@@ -22,6 +22,7 @@ use crate::decode::{read_chunks, read_pages, wrap_decoders, Between, SNIFF};
 use crate::mime::{parse_content_type, sniff_mime};
 use crate::conn::literal_space;
 use crate::doh::{Doh, DohConfig};
+use crate::login::{self, Challenge, LoginFor, OwnLogins};
 use crate::proxy::ProxyConfig;
 use crate::upload::UploadBody;
 use crate::timing::{Marks, Recorder, ResourceTiming, Timer};
@@ -261,18 +262,45 @@ pub struct ClientConfig {
     pub test_resolver: Option<TestResolver>,
     /// Hosts that are here and not in the network, see [`OwnHosts`].
     pub own_hosts: Option<OwnHosts>,
+    /// Which other hosts the pages of those may read, see [`OwnReach`].
+    pub own_reach: Option<OwnReach>,
+    /// Which of their files are for others, see [`OwnLends`].
+    pub own_lends: Option<OwnLends>,
+    /// What they add to the documents of frames, see [`OwnWorlds`].
+    pub own_worlds: Option<OwnWorlds>,
+    /// Who is asked for the name and the password that a server wants, see [`OwnLogins`].
+    pub own_logins: Option<OwnLogins>,
 }
 
-/// The type and the bytes of what is at an address of an own host; `None` if there is nothing.
-pub type OwnAnswer = Option<(String, Vec<u8>)>;
+/// The type and the bytes of what is at an address of an own host, and its policies if they are
+/// others than [`OWN_POLICY`]; `None` if there is nothing.
+pub type OwnAnswer = Option<(String, Vec<u8>, Option<String>)>;
 
 /// Answers requests for hosts that are here, for the pages of extensions. `None` for all other
 /// addresses. Only pages of the same host can use what is there, or have it in a frame.
 #[derive(Clone)]
 pub struct OwnHosts(pub Arc<dyn Fn(&str) -> Option<OwnAnswer> + Send + Sync>);
 
+/// Whether pages of an own host, given its origin, may read what is at an address of the web as
+/// if it was their own. The user has allowed it, so the server is not asked.
+#[derive(Clone)]
+pub struct OwnReach(pub Arc<dyn Fn(&str, &str) -> bool + Send + Sync>);
+
+/// Whether a page of the web, given its origin, may have what is at an address of an own host: load
+/// it, read it and show it in a frame.
+#[derive(Clone)]
+pub struct OwnLends(pub Arc<dyn Fn(&str, &str) -> bool + Send + Sync>);
+
+/// What there is for the document of a frame at this address, or, if the second is true, for one
+/// that the document at this address has made itself: whether it is a page of an own host, and a
+/// text for its scripts. The network has nothing to do with it; it is here as all frames have
+/// the client.
+#[derive(Clone)]
+#[allow(clippy::type_complexity)]
+pub struct OwnWorlds(pub Arc<dyn Fn(&str, bool) -> Option<(bool, String)> + Send + Sync>);
+
 /// The policy for the pages of own hosts: scripts of their own only.
-const OWN_POLICY: &str = "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'; base-uri 'self'; frame-ancestors 'self'";
+pub const OWN_POLICY: &str = "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'; base-uri 'self'; frame-ancestors 'self'";
 
 impl Default for ClientConfig {
     fn default() -> Self {
@@ -307,6 +335,10 @@ impl Default for ClientConfig {
             test_address_spaces: Vec::new(),
             test_resolver: None,
             own_hosts: None,
+            own_reach: None,
+            own_lends: None,
+            own_worlds: None,
+            own_logins: None,
         }
     }
 }
@@ -362,6 +394,8 @@ pub struct Request {
     pub cancel: Option<CancelHandle>,
     /// Told about `103 Early Hints` while the final response is still being prepared. See [`EarlyHints`].
     pub early_hints: Option<EarlyHints>,
+    /// The server may be told a name and a password, if [`ClientConfig::own_logins`] knows them.
+    pub login: Option<LoginFor>,
     /// What the request is for; sent as an RFC 9218 `priority` header on HTTP/2. Default: nothing sent.
     pub priority: Priority,
 }
@@ -448,6 +482,7 @@ impl Request {
             idle_timeout: IdleTimeout::Default,
             cancel: None,
             early_hints: None,
+            login: None,
             priority: Priority::Default,
         }
     }
@@ -1267,6 +1302,21 @@ impl Client {
         }
     }
 
+    /// See [`OwnReach`]. The answer holds for this one request.
+    pub fn reaches(&self, origin: &str, url: &str) -> bool {
+        self.config.own_reach.as_ref().is_some_and(|r| (r.0)(origin, url))
+    }
+
+    /// See [`OwnLends`].
+    pub fn lends(&self, origin: &str, url: &str) -> bool {
+        self.config.own_lends.as_ref().is_some_and(|l| (l.0)(origin, url))
+    }
+
+    /// See [`OwnWorlds`].
+    pub fn world_of(&self, url: &str, inline: bool) -> Option<(bool, String)> {
+        self.config.own_worlds.as_ref().and_then(|w| (w.0)(url, inline))
+    }
+
     fn fetch_scoped(&self, req: &Request, sink: &mut Sink<'_>) -> Result<Fetched, NetError> {
         let url = Url::parse(&req.url)
             .map_err(|e| NetError::InvalidUrl(format!("{}: {e}", req.url)))?;
@@ -1291,7 +1341,7 @@ impl Client {
         };
         if let Some(answer) = own {
             let status = if answer.is_some() { 200 } else { 404 };
-            let (kind, body) = answer.unwrap_or_else(|| ("text/plain".into(), Vec::new()));
+            let (kind, body, policy) = answer.unwrap_or_else(|| ("text/plain".into(), Vec::new(), None));
             if body.len() > limit {
                 return Err(NetError::TooLarge { limit });
             }
@@ -1301,7 +1351,7 @@ impl Client {
                 status,
                 headers: vec![
                     header("content-type", &kind),
-                    header("content-security-policy", OWN_POLICY),
+                    header("content-security-policy", policy.as_deref().unwrap_or(OWN_POLICY)),
                     header("cross-origin-resource-policy", "same-origin"),
                     header("x-content-type-options", "nosniff"),
                     header("cache-control", "no-store"),
@@ -1542,6 +1592,27 @@ impl Client {
         cookie_view(req).get(&self.config.cookie_jar, url)
     }
 
+    /// What `Authorization` has to say for a server that has refused a request without it, if
+    /// somebody here knows that. Waits for the answer, but not until it is too late to use it.
+    #[allow(clippy::too_many_arguments)]
+    fn login_for(&self, req: &Request, url: &Url, method: &str, body: HopBody<'_>, head: &Response, refused: u32, deadline: Option<Instant>) -> Option<String> {
+        let (request, asked) = (req.login.as_ref()?, self.config.own_logins.as_ref()?);
+        // Not what a proxy wants (407), and nothing for a request that has its own, or that is to
+        // go without all that says who the user is. What was streamed cannot be sent again.
+        let own = refused == 0 && req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
+        if head.status != 401 || own || refused >= login::MAX_TRIES || req.cookies == RequestCookies::Omit || matches!(body, HopBody::Stream(_)) {
+            return None;
+        }
+        let realm = login::basic_realm(head)?;
+        let left = deadline.map_or(login::MAX_WAIT, |d| d.saturating_duration_since(Instant::now()).saturating_sub(Duration::from_secs(1)));
+        let mut at = url.clone();
+        at.set_fragment(None);
+        let (_, _) = (at.set_username(""), at.set_password(None));
+        let challenge = Challenge { request: request.clone(), url: at.into(), method: method.to_owned(), realm, refused };
+        let came = (asked.0)(&challenge, left.min(login::MAX_WAIT), &crate::ctl::cancelled)?;
+        login::authorization(&came)
+    }
+
     fn fetch_http(&self, req: &Request, start: Url, limit: usize, sink: &mut Sink<'_>, timer: &mut Timer) -> Result<Fetched, NetError> {
         // HSTS: a known host is never contacted over plain http (also the cache key is the https one).
         let upgraded = self.profile.hsts_upgrade(&start);
@@ -1645,6 +1716,8 @@ impl Client {
         let mut visited: HashMap<String, u8> = HashMap::new();
         let mut wire_bytes = 0u64;
         let mut protocol;
+        // How often a name and a password were sent.
+        let mut logins = 0;
 
         loop {
             let hop_timeout = match deadline {
@@ -1756,9 +1829,17 @@ impl Client {
                     continue;
                 }
             }
+            if let Some(value) = self.login_for(req, &url, &method, body, &hop.head, logins, deadline) {
+                logins += 1;
+                // It goes no further than to this origin, see above.
+                headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+                headers.push(("Authorization".into(), value));
+                stale = None;
+                continue;
+            }
             // Final response. What the caches may take is decided by its head.
             let allow_sc = self.config.cache_set_cookie_responses;
-            let policy = if cacheable_req && mode.stores() && status == 200 { policy_with(&hop.head.headers, SystemTime::now(), allow_sc) } else { None };
+            let policy = if cacheable_req && logins == 0 && mode.stores() && status == 200 { policy_with(&hop.head.headers, SystemTime::now(), allow_sc) } else { None };
             let room = policy.map_or(0, |_| (if req.disk_cache { self.profile.disk_limit(hop.space) } else { 0 }).max(self.config.cache_budget_bytes / 2));
             // The body is kept for the cache (what fits `room`) and for the caller when it wants the
             // pages (`sink.keep`). It is sized from `Content-Length` (only for a body that is not

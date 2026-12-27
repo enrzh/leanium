@@ -18,6 +18,7 @@ use lean_sys::Place;
 
 use super::asks::{Which, PATIENCE};
 use super::{Above, Browser, ACTIVATION};
+use crate::ext::store::means_of;
 use crate::page::{PageId, Shared};
 use crate::permissions::{wants_to_change, wants_to_change_short, wants_to_see, wants_to_see_short, Kind};
 use crate::ui;
@@ -141,6 +142,17 @@ pub(super) struct Question {
     pub(super) since: Option<Instant>,
     /// For [`Kind::Files`].
     pub(super) about: Option<About>,
+    /// For [`Kind::Extension`].
+    pub(super) more: Option<More>,
+}
+
+/// The rights that an extension asks for.
+pub(super) struct More {
+    /// Its name in addresses.
+    pub(super) extension: String,
+    pub(super) wants: Vec<String>,
+    /// The number of the question for `ext::host`.
+    pub(super) ask: u64,
 }
 
 /// The file or folder that a question is about.
@@ -161,6 +173,9 @@ pub(super) struct State(Vec<Instant>, Option<(Instant, usize)>, Option<(PageId, 
 impl Question {
     /// What the page wants, after its origin.
     fn wants(&self) -> String {
+        if let Some(more) = &self.more {
+            return format!(" also wants to {}", means_of(&more.wants).join("; "));
+        }
         self.about.as_ref().map_or_else(|| self.kind.wants().to_owned(), |a| if a.sees { wants_to_see(&a.name, a.is_folder) } else { wants_to_change(&a.name, a.is_folder) })
     }
 
@@ -188,6 +203,9 @@ impl Shared {
 impl Browser {
     /// A page wants something. It gets an answer in any case.
     pub(super) fn heed_wish(&mut self, index: usize, from_loading: bool, wish: WantsPermission, now: Instant) {
+        if self.is_pane() {
+            return self.heed_wish_of_pane(index, from_loading, wish, now);
+        }
         // What needs no click is looked at when the page is there: many ask as they load.
         if from_loading && matches!(wish.ask, PermissionAsk::Place | PermissionAsk::StayAwake(_) | PermissionAsk::Capture { .. }) {
             let loading = self.tabs.get_mut(index).and_then(|t| t.loading.as_mut());
@@ -260,9 +278,29 @@ impl Browser {
         }
         self.leave_fullscreen();
         if let Some(t) = self.tabs.get_mut(index) {
-            t.wish = Some(Question { page, numbers: vec![number], kind, origin, until: now + PATIENCE, since: None, about: None });
+            t.wish = Some(Question { page, numbers: vec![number], kind, origin, until: now + PATIENCE, since: None, about: None, more: None });
             self.toolbar_dirty = true;
         }
+    }
+
+    /// Asks the user whether an extension may have more rights, on a page of it that he has just
+    /// used. The question is over the tab in front if that page is in none. False if he is not asked.
+    pub(super) fn ask_for_rights(&mut self, page: PageId, name: String, more: More, now: Instant) -> bool {
+        let index = self.active;
+        let beside = self.panes.page(page).is_some();
+        let Some(over) = self.tabs.get(index).filter(|t| t.wish.is_none()).and_then(|t| t.shown.as_ref()).map(|s| s.page.id) else { return false };
+        if !beside && over != page || !self.in_front {
+            return false;
+        }
+        if !(if beside { self.pane_was_used(page, now) } else { self.just_used(index, now) }) {
+            return false;
+        }
+        self.leave_fullscreen();
+        if let Some(t) = self.tabs.get_mut(index) {
+            t.wish = Some(Question { page: over, numbers: Vec::new(), kind: Kind::Extension, origin: name, until: now + PATIENCE, since: None, about: None, more: Some(more) });
+            self.toolbar_dirty = true;
+        }
+        true
     }
 
     /// Finds out where the user is, for a page that may know.
@@ -380,7 +418,7 @@ impl Browser {
     /// Puts text of the page in front on the clipboard, if the user has just done something
     /// there and is still at it. That is known here, whatever a page process says, and is not
     /// used up: many pages copy more than once, or do something else as well.
-    fn copy_for(&mut self, index: usize, text: &str, now: Instant) -> bool {
+    pub(super) fn copy_for(&mut self, index: usize, text: &str, now: Instant) -> bool {
         if index != self.active || !self.in_front || self.in_field() || text.len() > MAX_PASTE {
             return false;
         }
@@ -400,7 +438,7 @@ impl Browser {
             (Kind::Notifications, true) => Some("granted".into()),
             (Kind::Notifications, false) => Some("denied".into()),
             // See `locate`.
-            (Kind::Clipboard, false) | (Kind::Place | Kind::Files | Kind::Camera | Kind::Microphone | Kind::CameraAndMicrophone, _) => None,
+            (Kind::Clipboard, false) | (Kind::Place | Kind::Files | Kind::Extension | Kind::Camera | Kind::Microphone | Kind::CameraAndMicrophone, _) => None,
             (Kind::Clipboard, true) => {
                 let mut text = (self.options.pasteboard.as_ref()?.text)();
                 text.truncate(text.floor_char_boundary(MAX_PASTE));
@@ -421,10 +459,13 @@ impl Browser {
 
     /// Shows a notification if the user has allowed that. Returns whether it is shown.
     fn notify(&mut self, origin: &str, title: &str, body: &str, now: Instant) -> bool {
+        let granted = self.store().permissions.of(origin, Kind::Notifications) == Permission::Granted;
+        granted && self.show_notice(origin, title, body, now)
+    }
+
+    /// The same for whoever may do that anyway. Not without end.
+    pub(super) fn show_notice(&mut self, origin: &str, title: &str, body: &str, now: Instant) -> bool {
         let Some(notifier) = self.options.notifier.clone() else { return false };
-        if self.store().permissions.of(origin, Kind::Notifications) != Permission::Granted {
-            return false;
-        }
         self.notices.0.retain(|at| now.saturating_duration_since(*at) < NOTICES_PER);
         if self.notices.0.len() >= NOTICES {
             return false;
@@ -448,7 +489,7 @@ impl Browser {
     /// The question about a file or folder once more, below the bar, in as many lines as it needs:
     /// in a narrow window there is no room in the bar to say what is given away.
     pub(super) fn question_picture(&self) -> Option<Above> {
-        let q = self.wish().filter(|q| q.about.is_some())?;
+        let q = self.wish().filter(|q| q.about.is_some() || q.more.is_some())?;
         let (width, gap) = (self.size.0 as f32 / self.scale, 12.0);
         // The panel has a margin of its own.
         let room = (width - 2.0 * gap - 20.0).clamp(40.0, 420.0);
@@ -472,6 +513,10 @@ impl Browser {
         }
         let Some(q) = self.tabs.get_mut(self.active).and_then(|t| t.wish.take()) else { return false };
         self.toolbar_dirty = true;
+        if let Some(more) = &q.more {
+            self.give_rights(more, allowed);
+            return true;
+        }
         // That is for this file and this page only.
         if let Some(about) = &q.about {
             let answer = self.let_have(q.page, about, allowed);
@@ -514,6 +559,9 @@ impl Browser {
             let page = t.shown.as_ref().map(|s| s.page.id);
             let Some(q) = t.wish.take_if(|q| now >= q.until || Some(q.page) != page) else { continue };
             self.toolbar_dirty = true;
+            if let Some(more) = &q.more {
+                self.give_rights(more, false);
+            }
             if Some(q.page) == page {
                 q.numbers.iter().for_each(|number| self.answer_wish(index, false, *number, undecided(q.kind)));
             }

@@ -10,12 +10,13 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::installed::{code, owner, Extension, BACKGROUND};
+use super::installed::{owner, Extension, BACKGROUND};
 use super::json::Json;
-use super::manifest::file_name;
+use super::manifest::{file_name, ContentScript};
 use super::pattern::{fits, Pattern};
 
-/// A page of a window, by the number that its events have.
+/// A document of a window: the number that the events of its page have, and that of the frame
+/// above it, see [`at`]. The page itself is just its number.
 pub type PageId = u64;
 
 /// The page in the background ends when nothing has happened in it for so long.
@@ -43,8 +44,15 @@ pub enum Order {
     Send(PageId, String),
     /// The page in the background of an extension is to begin at this address.
     Start(String, String),
+    /// The same for the document out of sight, see [`Host::begun_beside`].
+    StartBeside(String, String),
     /// It ends.
     End(PageId),
+    /// From now on requests are refused by the rules in these files of an extension, and by these
+    /// that it has brought itself.
+    Rules { extension: String, files: Vec<String>, rules: Vec<Json> },
+    /// The user is to read this; it takes the place of one with the same name.
+    Notice(Notice),
     /// A new tab. The number is for [`Host::opened`].
     Open { url: String, front: bool, ask: u64 },
     /// A tab goes to this address.
@@ -53,8 +61,23 @@ pub enum Order {
     Front(u64),
     /// It is closed.
     Close(u64),
+    /// The page of a button opens below that, over the tab that the user is at.
+    Popup { extension: String, url: String, tab: u64 },
+    /// A page opens beside the tabs of a window; with a tab, as long as that is in front.
+    Panel { extension: String, url: String, window: u64, tab: Option<u64> },
+    /// Such a page closes.
+    Dismiss(PageId),
+    /// A picture of the page in front, for [`Host::captured`].
+    Capture(Snap),
     /// It is loaded anew.
     Reload(u64),
+    /// Pages that come get these scripts of an extension, besides those of its manifest.
+    Scripts(String, Vec<ContentScript>),
+    /// The user is asked on this page whether an extension may have these rights, too. The number
+    /// is for [`Host::answered`].
+    Ask { page: PageId, extension: String, wants: Vec<String>, ask: u64 },
+    /// An extension has given rights back. It keeps these besides those of its manifest.
+    Give(String, Vec<String>),
 }
 
 /// A tab as extensions see it.
@@ -137,6 +160,8 @@ type Area = BTreeMap<String, (Json, usize, usize)>;
 struct State {
     /// `local`, `sync` and `session`.
     areas: [Area; 3],
+    /// Whether scripts in pages have the area, if the extension has said so.
+    open: [Option<bool>; 3],
     unwritten: Option<Instant>,
     /// What there was could not be read, and is still where the next is written to.
     is_damaged: bool,
@@ -147,12 +172,28 @@ struct State {
     waits: Vec<String>,
     alarms: Vec<Alarm>,
     entries: Vec<Entry>,
+    /// Scripts for pages that it has added while it runs, as it has described them.
+    added: Vec<(String, Json, ContentScript)>,
     /// The page of the button, if script has chosen another one.
     popup: Option<String>,
     title: Option<String>,
     badge: String,
     /// Tabs where the user has used it, and the address there: `activeTab`.
     lent: Vec<(u64, String)>,
+    /// The picture of the button, if script has chosen another one.
+    icon: Option<String>,
+    panels: Panels,
+    beside: Beside,
+    rules: Rules,
+    /// Its notifications that the user has not closed yet, the oldest first.
+    notices: Vec<Notice>,
+    /// The blocker has some of it.
+    has_rules: bool,
+    /// Seconds after which the user is away, and what was last said of that.
+    away: Option<f64>,
+    presence: &'static str,
+    /// When it has had a picture of a page last.
+    snapped: Option<Instant>,
 }
 
 struct Asked {
@@ -161,8 +202,10 @@ struct Asked {
     from: Option<(PageId, f64)>,
     /// Who has not said anything yet.
     left: Vec<PageId>,
-    /// The answer is that of a script that was put into a page.
+    /// The answers are those of a script that was put into documents,
     is_script: bool,
+    /// and these are there.
+    results: Vec<Json>,
 }
 
 struct Port {
@@ -203,14 +246,30 @@ pub struct Host {
     /// What the pages listen to, by extension.
     heeds: BTreeMap<(PageId, String), BTreeSet<String>>,
     tabs: Vec<Tab>,
+    /// Their pages that are in none.
+    panes: Vec<Pane>,
+    /// Documents in frames that have something of an extension.
+    frames: BTreeMap<PageId, Framed>,
     /// The tab in front of each window that shows no page of an extension.
     fronts: BTreeMap<u64, u64>,
     /// The window that was used last.
     window: u64,
     asked: BTreeMap<u64, Asked>,
+    /// The user is asked for these rights: the number of the question.
+    asking: Option<(u64, Vec<String>)>,
     ports: BTreeMap<String, Port>,
+    /// Tabs that extensions take for windows, questions that wait for one, and the window in front.
+    popups: BTreeSet<u64>,
+    making: BTreeSet<u64>,
+    focus: Option<f64>,
+    /// How many seconds the user has done nothing, and whether the screen is locked.
+    pub sense: Option<fn() -> (f64, bool)>,
+    /// When that was asked last to tell of it.
+    looked: Option<Instant>,
     last: u64,
     orders: VecDeque<Order>,
+    /// Servers that want a name and a password.
+    logins: Logins,
     private: bool,
 }
 
@@ -229,6 +288,10 @@ impl Host {
     pub fn set_extensions(&mut self, all: Vec<Arc<Extension>>, now: Instant, mut stored: impl FnMut(&str) -> Option<String>) {
         for gone in self.extensions.iter().filter(|e| !all.iter().any(|a| a.id == e.id)) {
             let Some(state) = self.states.remove(&gone.id) else { continue };
+            self.orders.extend(state.beside.page().map(Order::End));
+            if state.has_rules {
+                self.orders.push_back(Order::Rules { extension: gone.id.clone(), files: Vec::new(), rules: Vec::new() });
+            }
             if let Back::Starting(page, _) | Back::Awake(page, _) = state.back {
                 self.orders.push_back(Order::End(page));
             }
@@ -236,8 +299,14 @@ impl Host {
             self.ports.retain(|_, p| p.extension != gone.id);
             self.asked.retain(|_, a| a.extension != gone.id);
         }
-        self.extensions = all;
+        let before = std::mem::replace(&mut self.extensions, all);
         for e in self.extensions.clone() {
+            if let Some(old) = before.iter().find(|b| b.id == e.id && b.granted != e.granted) {
+                self.tell_rights(old, &e, now);
+                self.tell_rules(&e);
+            } else if before.iter().any(|b| b.id == e.id && b.sites != e.sites) {
+                self.tell_rules(&e);
+            }
             if self.states.contains_key(&e.id) {
                 continue;
             }
@@ -245,15 +314,20 @@ impl Host {
             let kept = stored(&e.id);
             // What is there and cannot be read is not written over.
             let is_new = kept.is_none();
-            let kept = kept.and_then(|t| Json::parse_own(&t, 2 * MAX_KEPT + 3));
+            let kept = kept.and_then(|t| Json::parse_own(&t, 3 * MAX_KEPT));
             state.is_damaged = !is_new && kept.is_none();
             for (area, name) in state.areas.iter_mut().zip(AREAS).take(2) {
                 for (key, value) in kept.iter().filter_map(|k| k.get(name)).flat_map(Json::members) {
                     area.insert(key.clone(), (value.clone(), key.len() + value.write().len(), value.count()));
                 }
             }
+            state.rules = Rules::read(kept.as_ref().and_then(|k| k.get("rules")));
             state.unwritten = is_new.then(|| now + WRITES);
             self.states.insert(e.id.clone(), state);
+            self.tell_rules(&e);
+            if let Some(scripts) = kept.as_ref().and_then(|k| k.get("scripts")) {
+                self.restore_scripts(&e, scripts);
+            }
             // It runs once, so that it is known what it listens to.
             self.tell_back(&e, event(&e.id, "runtime.onStartup", Vec::new(), None), now);
             if is_new {
@@ -290,10 +364,14 @@ impl Host {
     pub fn window_of(&self, order: &Order) -> Option<u64> {
         let find = |f: &dyn Fn(&Tab) -> bool| self.tabs.iter().find(|t| f(t)).map(|t| t.window);
         match order {
-            Order::Send(page, _) => find(&|t| t.pages.contains(page)),
+            Order::Send(page, _) | Order::Ask { page, .. } => find(&|t| t.pages.contains(&top(*page))).or_else(|| self.pane(*page).map(|p| p.window)),
+            Order::Dismiss(page) => self.pane(*page).map(|p| p.window),
+            Order::Popup { tab, .. } => find(&|t| t.id == *tab),
+            Order::Panel { window, .. } => Some(*window),
+            Order::Capture(snap) => Some(snap.window),
             Order::Go(tab, _) | Order::Front(tab) | Order::Close(tab) | Order::Reload(tab) => find(&|t| t.id == *tab),
-            Order::Open { .. } => Some(self.window),
-            Order::Start(..) | Order::End(_) => None,
+            Order::Open { .. } | Order::Notice(_) => Some(self.window),
+            Order::Start(..) | Order::End(_) | Order::Scripts(..) | Order::Give(..) | Order::StartBeside(..) | Order::Rules { .. } => None,
         }
     }
 
@@ -311,12 +389,27 @@ impl Host {
         }
     }
 
-    /// A page is gone.
+    /// A page is gone, with all that is in it.
     pub fn gone(&mut self, page: PageId) {
+        self.frames_of(page).into_iter().for_each(|f| self.gone_alone(f));
+        self.gone_alone(page);
+    }
+
+    fn gone_alone(&mut self, page: PageId) {
+        self.frames.remove(&page);
         for s in self.states.values_mut() {
             if matches!(s.back, Back::Starting(p, _) | Back::Awake(p, _) if p == page) {
                 s.back = Back::None;
                 s.waits.clear();
+            }
+        }
+        if let Some(id) = self.states.iter().find(|(_, s)| s.beside.page() == Some(page)).map(|(id, _)| id.clone()) {
+            // The number is of nobody now.
+            let was = self.states.get_mut(&id).map(|s| std::mem::take(&mut s.beside));
+            if let Some(Beside::Starting(_, n, ..)) = was {
+                if let Some(Asked { from: Some(from), .. }) = self.asked.remove(&n) {
+                    self.reply(&id, from, Err("the document could not be loaded".into()));
+                }
             }
         }
         self.heeds.retain(|(p, _), _| *p != page);
@@ -341,6 +434,7 @@ impl Host {
             return;
         }
         let gone: Vec<PageId> = before.iter().flat_map(|t| t.pages).filter(|p| *p != 0 && !tabs.iter().any(|t| t.pages.contains(p))).collect();
+        let windows = self.windows_before();
         self.tabs.retain(|t| t.window != window);
         self.tabs.extend(tabs.iter().cloned());
         if let Some(front) = tabs.iter().find(|t| t.active && owner(&t.url).is_none()) {
@@ -376,14 +470,22 @@ impl Host {
                     (!change.is_empty()).then(|| vec![number(t.id), object(change), h.tab_for(e, t)])
                 });
             }
+            let page = t.pages.into_iter().find(|p| *p != 0).unwrap_or(0);
+            if old.is_none_or(|o| o.url != t.url || !o.loading && t.loading) {
+                self.tell_way(page, &["webNavigation.onBeforeNavigate", "webNavigation.onCommitted"], now, millis());
+            }
+            if !t.loading && old.is_none_or(|o| o.loading || o.url != t.url) {
+                self.tell_way(page, &["webNavigation.onDOMContentLoaded", "webNavigation.onCompleted"], now, millis());
+            }
             if t.active && old.is_none_or(|o| !o.active) {
-                self.tell_tabs("tabs.onActivated", now, |_, _| Some(vec![object(vec![("tabId", number(t.id)), ("windowId", number(1))])]));
+                self.tell_tabs("tabs.onActivated", now, |h, _| Some(vec![object(vec![("tabId", number(t.id)), ("windowId", Json::Number(h.window_number(t)))])]));
             }
         }
         for b in before.iter().filter(|b| !tabs.iter().any(|t| t.id == b.id)) {
-            let info = object(vec![("windowId", number(1)), ("isWindowClosing", Json::Bool(false))]);
+            let info = object(vec![("windowId", Json::Number(self.window_number(b))), ("isWindowClosing", Json::Bool(tabs.is_empty()))]);
             self.tell_tabs("tabs.onRemoved", now, |_, _| Some(vec![number(b.id), info.clone()]));
         }
+        self.tell_windows(&windows, now);
     }
 
     fn tell_tabs(&mut self, name: &str, now: Instant, args: impl Fn(&Host, &Extension) -> Option<Vec<Json>>) {
@@ -396,7 +498,7 @@ impl Host {
 
     /// Whether the user has used the extension on the page in this tab.
     fn is_lent(&self, e: &Extension, tab: &Tab) -> bool {
-        e.has("activeTab") && self.states.get(&e.id).is_some_and(|s| s.lent.iter().any(|l| l.0 == tab.id))
+        e.has("activeTab") && e.is_let_to(&tab.url) && self.states.get(&e.id).is_some_and(|s| s.lent.iter().any(|l| l.0 == tab.id))
     }
 
     /// Whether it may know what is in the tab.
@@ -405,7 +507,7 @@ impl Host {
     }
 
     fn is_front(&self, tab: &Tab) -> bool {
-        self.fronts.get(&tab.window) == Some(&tab.id)
+        self.popups.contains(&tab.id) || self.fronts.get(&tab.window) == Some(&tab.id)
     }
 
     fn tab_for(&self, e: &Extension, tab: &Tab) -> Json {
@@ -414,8 +516,7 @@ impl Host {
         let mut all = vec![
             ("id", Json::Number(tab.id as f64)),
             ("index", Json::Number(index as f64)),
-            // Extensions are told of one window only.
-            ("windowId", Json::Number(1.0)),
+            ("windowId", Json::Number(self.window_number(tab))),
             ("active", front.clone()),
             ("highlighted", front),
             ("pinned", Json::Bool(tab.pinned)),
@@ -467,7 +568,13 @@ impl Host {
     }
 
     fn is_own(&self, extension: &str, page: PageId) -> bool {
-        self.tabs.iter().any(|t| t.pages.contains(&page) && owner(&t.url) == Some(extension))
+        if self.is_beside(extension, page) || self.panes.iter().any(|p| p.page == page && p.extension == extension) {
+            return true;
+        }
+        match self.frames.get(&page) {
+            Some(frame) => owner(&frame.url) == Some(extension),
+            None => frame_of(page) == 0 && self.tabs.iter().any(|t| t.pages.contains(&page) && owner(&t.url) == Some(extension)),
+        }
     }
 
     fn back_heeds(&self, extension: &str, name: &str) -> bool {
@@ -509,9 +616,14 @@ impl Host {
         let Some(m) = Json::parse(words) else { return };
         let Some(e) = m.get("x").and_then(Json::text).and_then(|x| self.extensions.iter().find(|e| e.id == x)).cloned() else { return };
         let own = owner(url) == Some(&e.id);
-        let tab = self.tabs.iter().find(|t| t.pages.contains(&page)).cloned();
+        if own && e.is_boxed(url) {
+            return;
+        }
+        let tab = self.tabs.iter().find(|t| t.pages.contains(&top(page))).cloned();
         // It is in this page only if it was let in.
-        if !own && !e.is_for(url) && !tab.as_ref().is_some_and(|t| self.is_lent(&e, t)) {
+        let lent = |t: &Tab| self.is_lent(&e, t) && same_site(url, &t.url);
+        let place = if frame_of(page) == 0 { super::manifest::Place::Page } else { super::manifest::Place::Frame };
+        if !own && !e.is_at(url, place) && !tab.as_ref().is_some_and(lent) {
             return;
         }
         let is_back = self.is_back(page);
@@ -528,6 +640,12 @@ impl Host {
                 s.back = Back::Awake(page, now);
                 for words in std::mem::take(&mut s.waits) {
                     self.send(page, words);
+                }
+            }
+            "ready" => self.beside_ready_if(&e.id, page),
+            "login" if own => {
+                if let Some(n) = n.filter(|n| *n >= 0.0) {
+                    self.login_said(&e.id, n as u64, m.get("value"), now);
                 }
             }
             "listen" if name.len() <= 100 => {
@@ -557,12 +675,14 @@ impl Host {
                 if m.get("do").and_then(Json::text) == Some("none") {
                     return self.no_answer(n, page);
                 }
-                let Some(asked) = self.asked.remove(&n) else { return };
                 let came = match m.get("error").and_then(Json::text) {
                     Some(why) => Err(why.to_owned()),
                     None => Ok(m.get("value").cloned().unwrap_or(Json::Null)),
                 };
-                let came = came.map(|v| if asked.is_script { Json::List(vec![object(vec![("frameId", Json::Number(0.0)), ("result", v)])]) } else { v });
+                if self.asked.get(&n).is_some_and(|a| a.is_script) {
+                    return self.script_ends(n, page, came);
+                }
+                let Some(asked) = self.asked.remove(&n) else { return };
                 if let Some(from) = asked.from {
                     self.reply(&e.id, from, came);
                 }
@@ -609,19 +729,24 @@ impl Host {
 
     fn no_answer(&mut self, n: u64, page: PageId) {
         let Some(asked) = self.asked.get_mut(&n) else { return };
+        if asked.is_script {
+            return self.script_ends(n, page, Err("the page is gone".into()));
+        }
         asked.left.retain(|p| *p != page);
         if !asked.left.is_empty() {
             return;
         }
         let Some(asked) = self.asked.remove(&n) else { return };
         if let Some(from) = asked.from {
-            self.reply(&asked.extension, from, if asked.is_script { Err("the page is gone".into()) } else { Ok(Json::Null) });
+            self.reply(&asked.extension, from, Ok(Json::Null));
         }
     }
 
     /// Who speaks, for the listener.
-    fn sender(&self, e: &Extension, url: &str, tab: Option<&Tab>) -> Json {
-        let mut all = vec![("id", text(&e.id)), ("url", text(url)), ("frameId", Json::Number(0.0))];
+    fn sender(&self, e: &Extension, page: PageId, url: &str, tab: Option<&Tab>) -> Json {
+        let mut all = vec![("id", text(&e.id)), ("url", text(url))];
+        // The one in the background is in no tab, and so has no frames.
+        all.extend(tab.map(|_| ("frameId", Json::Number(f64::from(frame_of(page))))));
         let origin = url.match_indices('/').nth(2).map_or(url, |(at, _)| &url[..at]);
         all.push(("origin", text(origin)));
         all.extend(tab.map(|t| ("tab", self.tab_for(e, t))));
@@ -650,7 +775,8 @@ impl Host {
         let mut back = None;
         if let Some(target) = m.get("tab") {
             let there = target.number().and_then(|n| self.tabs.iter().find(|t| t.id as f64 == n)).map(|t| t.pages).filter(|_| own);
-            to = there.map(|pages| self.listeners(&e.id, name, false).into_iter().filter(|p| pages.contains(p)).collect()).unwrap_or_default();
+            let frame = m.get("frame").and_then(Json::number);
+            to = there.map(|pages| self.listeners(&e.id, name, false).into_iter().filter(|p| is_in(*p, pages, frame)).collect()).unwrap_or_default();
         } else {
             to = self.listeners(&e.id, name, true);
             back = self.back_for(e, name);
@@ -658,7 +784,7 @@ impl Host {
         to.retain(|p| *p != page);
         back = back.filter(|b| *b != Some(page));
         let mut open = vec![("do", text("connect")), ("x", text(&e.id)), ("port", text(&id)), ("name", m.get("name").cloned().unwrap_or(text("")))];
-        open.push(("sender", self.sender(e, url, tab)));
+        open.push(("sender", self.sender(e, page, url, tab)));
         let open = object(open).write();
         for page in &to {
             self.send(*page, open.clone());
@@ -688,14 +814,14 @@ impl Host {
             return Err("too many messages wait for an answer".into());
         }
         self.last += 1;
-        self.asked.insert(self.last, Asked { extension: extension.to_owned(), from, left, is_script });
+        self.asked.insert(self.last, Asked { extension: extension.to_owned(), from, left, is_script, results: Vec::new() });
         Ok(self.last)
     }
 
-    fn message(&mut self, e: &Extension, from: (PageId, f64), sender: Json, to: Option<[PageId; 2]>, value: Json, now: Instant) -> Called {
+    fn message(&mut self, e: &Extension, from: (PageId, f64), sender: Json, to: Option<([PageId; 2], Option<f64>)>, value: Json, now: Instant) -> Called {
         let name = "runtime.onMessage";
         let mut pages = self.listeners(&e.id, name, to.is_none());
-        pages.retain(|p| *p != from.0 && to.is_none_or(|t| t.contains(p)));
+        pages.retain(|p| *p != from.0 && to.is_none_or(|(pages, frame)| is_in(*p, pages, frame)));
         let back = if to.is_none() { self.back_for(e, name).filter(|b| *b != Some(from.0)) } else { None };
         if pages.is_empty() && back.is_none() {
             return Err("Could not establish connection. Receiving end does not exist.".into());
@@ -721,7 +847,7 @@ impl Host {
         }
         match name {
             "runtime.sendMessage" => {
-                let sender = self.sender(e, url, tab);
+                let sender = self.sender(e, from.0, url, tab);
                 return self.message(e, from, sender, None, arg(0), now);
             }
             "runtime.nobody" => return Err("Could not establish connection. Receiving end does not exist.".into()),
@@ -782,6 +908,11 @@ impl Host {
                 let which = arg(0);
                 let all = if let Json::List(all) = &which { all.as_slice() } else { std::slice::from_ref(&which) };
                 for one in all.iter().take(100) {
+                    if let Some(p) = self.pane(from.0).filter(|_| one.number() == Some(-1.0)) {
+                        let page = p.page;
+                        self.orders.push_back(Order::Dismiss(page));
+                        continue;
+                    }
                     let t = meant(self, Some(one))?;
                     self.orders.push_back(Order::Close(t.id));
                 }
@@ -792,10 +923,19 @@ impl Host {
                 self.orders.push_back(Order::Reload(t.id));
                 done
             }
+            "tabs.captureVisibleTab" => self.capture(e, from, tab, args, now),
             "tabs.sendMessage" => {
                 let t = meant(self, args.first())?;
-                let sender = self.sender(e, url, tab);
-                self.message(e, from, sender, Some(t.pages), arg(1), now)
+                let sender = self.sender(e, from.0, url, tab);
+                let frame = arg(2).get("frameId").and_then(Json::number);
+                self.message(e, from, sender, Some((t.pages, frame)), arg(1), now)
+            }
+            "action.setIcon" => {
+                let path = arg(0).get("path").and_then(panes::picture_of).ok_or("this is no file of the extension")?;
+                if let Some(s) = self.states.get_mut(&e.id) {
+                    s.icon = Some(path);
+                }
+                done
             }
             "action.setBadgeText" | "action.setTitle" | "action.setPopup" => {
                 let info = arg(0);
@@ -811,16 +951,20 @@ impl Host {
             }
             // Only the user opens it.
             "action.openPopup" => Err("the popup opens with a click only".into()),
-            "permissions.contains" => {
-                let info = arg(0);
-                let yes = info.texts("permissions").iter().all(|p| e.has(p)) && info.texts("origins").iter().all(|o| e.sites.is_none() && e.manifest.whole.texts("host_permissions").iter().any(|h| h == o || h == "<all_urls>"));
-                Ok(Came::Now(Json::Bool(yes)))
+            "runtime.getContexts" => Ok(Came::Now(self.contexts(e, &arg(0)))),
+            "commands.getAll" => {
+                let told = |c: &crate::ext::commands::Command| object(vec![("name", text(&c.name)), ("description", text(&c.description)), ("shortcut", text(if c.keys.is_some() { &c.shortcut } else { "" }))]);
+                Ok(Came::Now(Json::List(e.manifest.commands.iter().map(told).collect())))
             }
-            "permissions.getAll" => {
-                let list = |all: Vec<String>| Json::List(all.into_iter().map(Json::Text).collect());
-                Ok(Came::Now(object(vec![("permissions", list(e.manifest.permissions.clone())), ("origins", list(e.manifest.whole.texts("host_permissions")))])))
-            }
-            "scripting.executeScript" | "scripting.insertCSS" if e.has("scripting") => self.inject(e, from, &arg(0), name == "scripting.insertCSS"),
+            _ if name.starts_with("windows.") => self.windows(e, from, tab, name, args),
+            _ if name.starts_with("sidePanel.") && e.has("sidePanel") => self.panel(e, from.0, tab, name, &arg(0)),
+            _ if name.starts_with("offscreen.") && e.has("offscreen") => self.offscreen(e, from, name, &arg(0), now),
+            _ if name.starts_with("notifications.") && e.has("notifications") => self.notices(e, name, &arg(0), &arg(1), now),
+            _ if name.starts_with("declarativeNetRequest.") && e.has("declarativeNetRequest") => self.net_rules(e, name, &arg(0), now),
+            _ if name.starts_with("idle.") && e.has("idle") => self.idle(e, name, &arg(0)),
+            _ if name.starts_with("permissions.") => self.rights(e, from, tab, name, &arg(0), now),
+            _ if name.starts_with("scripting.") && e.has("scripting") => self.scripting(e, from, name, &arg(0), now),
+            _ if name.starts_with("webNavigation.") && e.has("webNavigation") => self.ways(e, name, &arg(0)).map(Came::Now),
             _ if name.starts_with("alarms.") && e.has("alarms") => self.alarm(e, name, &arg(0), &arg(1), now, ms).map(Came::Now),
             _ if name.starts_with("contextMenus.") && e.has("contextMenus") => self.change_menu(e, name, &arg(0), &arg(1)).map(|()| Came::Now(Json::Null)),
             _ => Err(format!("{name} is not there, or was not allowed")),
@@ -853,8 +997,10 @@ impl Host {
         let fits_tab = |t: &&Tab| {
             is("active", self.is_front(t))
                 && is("highlighted", self.is_front(t))
-                && is("currentWindow", t.window == self.window)
-                && is("lastFocusedWindow", t.window == self.window)
+                && is("currentWindow", self.window_number(t) == self.window as f64)
+                && is("lastFocusedWindow", self.window_number(t) == self.window as f64)
+                && what.get("windowId").is_none_or(|w| self.meant_window(Some(w), None) == self.window_number(t))
+                && what.get("windowType").and_then(Json::text).is_none_or(|k| k == if self.popups.contains(&t.id) { "popup" } else { "normal" })
                 && is("pinned", t.pinned)
                 && what.get("status").and_then(Json::text).is_none_or(|s| s == if t.loading { "loading" } else { "complete" })
                 && what.get("title").and_then(Json::text).is_none_or(|p| self.sees(e, t) && fits(p, &t.title))
@@ -863,48 +1009,12 @@ impl Host {
         self.tabs.iter().filter(fits_tab).cloned().collect()
     }
 
-    fn inject(&mut self, e: &Extension, from: (PageId, f64), info: &Json, is_css: bool) -> Called {
-        let target = info.get("target").and_then(|t| t.get("tabId")).and_then(Json::number);
-        let tab = self.tabs.iter().find(|t| Some(t.id as f64) == target).cloned().ok_or("No tab with that id.")?;
-        let lent = self.is_lent(e, &tab);
-        if !e.may_see(&tab.url) && !lent {
-            return Err("Cannot access contents of the page. The extension was not allowed this site.".into());
-        }
-        if info.get("world").and_then(Json::text) == Some("MAIN") {
-            return Err("scripts cannot run in the world of the page here".into());
-        }
-        let page = tab.pages.into_iter().find(|p| *p != 0).ok_or("the page is not there yet")?;
-        let mut all = Vec::new();
-        for name in info.texts("files").iter().take(100) {
-            let bytes = e.file(name).ok_or_else(|| format!("Could not load file: '{name}'."))?;
-            all.push((name.clone(), String::from_utf8_lossy(&bytes).into_owned()));
-        }
-        let given = info.get(if is_css { "css" } else { "code" }).and_then(Json::text);
-        all.extend(given.map(|t| (String::new(), t.to_owned())));
-        if all.is_empty() {
-            return Err("there is nothing to put into the page".into());
-        }
-        if !e.is_for(&tab.url) {
-            // It is not in the page yet.
-            let (text, _) = super::installed::joined(vec![(String::new(), e.for_page(&tab.url, self.private))]);
-            self.send(page, text.unwrap_or_default());
-        }
-        let n = self.ask(&e.id, Some(from), vec![page], !is_css)?;
-        let list = if is_css { all.into_iter().map(|(_, t)| Json::Text(t)).collect() } else { all.into_iter().map(|(name, t)| code(&name, t)).collect() };
-        let words = object(vec![("do", text("inject")), ("x", text(&e.id)), ("n", Json::Number(n as f64)), (if is_css { "css" } else { "files" }, Json::List(list))]).write();
-        if words.len() > MAX_TEXT {
-            self.asked.remove(&n);
-            return Err("the script is too long to be put into a page later".into());
-        }
-        self.send(page, words);
-        Ok(Came::Later)
-    }
-
     /// The tab that was asked for is there, or not.
-    pub fn opened(&mut self, ask: u64, tab: Option<u64>) {
+    pub fn opened(&mut self, ask: u64, tab: Option<u64>, now: Instant) {
+        let is_window = self.making.remove(&ask);
         let Some(asked) = self.asked.remove(&ask) else { return };
         let Some((from, e)) = asked.from.zip(self.extensions.iter().find(|e| e.id == asked.extension).cloned()) else { return };
-        let found = tab.and_then(|id| self.tabs.iter().find(|t| t.id == id)).map(|t| self.tab_for(&e, t));
+        let found = if is_window { self.window_opened(&e, tab, now) } else { tab.and_then(|id| self.tabs.iter().find(|t| t.id == id)).map(|t| self.tab_for(&e, t)) };
         self.reply(&e.id, from, found.ok_or_else(|| "there was no room for a tab".into()));
     }
 
@@ -914,11 +1024,30 @@ impl Host {
         if !e.has("storage") {
             return Err("the extension has no storage".into());
         }
+        if area == "managed" {
+            // Nobody manages this browser.
+            return match (what, &arg) {
+                ("get", Json::Object(all)) => Ok(Json::Object(all.clone())),
+                ("get", _) => Ok(Json::Object(Vec::new())),
+                ("getBytesInUse", _) => Ok(Json::Number(0.0)),
+                _ => Err("This is a read-only store.".into()),
+            };
+        }
         let at = AREAS.iter().position(|a| *a == area).ok_or("there is no such storage")?;
-        if at == 2 && !own {
+        let Some(state) = self.states.get_mut(&e.id) else { return Err("the extension is off".into()) };
+        // What is in `session` is for the extension alone at first.
+        let open = state.open[at].unwrap_or(at != 2);
+        if !own && (!open || what == "setAccessLevel") {
             return Err("Access to storage is not allowed from this context.".into());
         }
-        let Some(state) = self.states.get_mut(&e.id) else { return Err("the extension is off".into()) };
+        if what == "setAccessLevel" {
+            state.open[at] = Some(match arg.get("accessLevel").and_then(Json::text) {
+                Some("TRUSTED_CONTEXTS") => false,
+                Some("TRUSTED_AND_UNTRUSTED_CONTEXTS") => true,
+                _ => return Err("there is no such access level".into()),
+            });
+            return Ok(Json::Null);
+        }
         let there = &mut state.areas[at];
         // Names, and what counts without a value.
         let names: Option<Vec<(String, Option<Json>)>> = match arg.clone() {
@@ -986,8 +1115,8 @@ impl Host {
             (name, object(sides))
         });
         let told = Json::Object(told.collect());
-        self.tell(e, "storage.onChanged", vec![told.clone(), text(area)], at < 2, now);
-        self.tell(e, &format!("storage.{area}.onChanged"), vec![told], at < 2, now);
+        self.tell(e, "storage.onChanged", vec![told.clone(), text(area)], open, now);
+        self.tell(e, &format!("storage.{area}.onChanged"), vec![told], open, now);
         Ok(Json::Null)
     }
 
@@ -1010,7 +1139,11 @@ impl Host {
         for (id, s) in &mut self.states {
             if s.unwritten.take_if(|at| all || *at <= now).is_some() {
                 let area = |a: &Area| Json::Object(a.iter().map(|(n, v)| (n.clone(), v.0.clone())).collect());
-                out.push((id.clone(), object(vec![("local", area(&s.areas[0])), ("sync", area(&s.areas[1]))]).write()));
+                let mut all = vec![("local", area(&s.areas[0])), ("sync", area(&s.areas[1]))];
+                all.extend(s.rules.kept().map(|r| ("rules", r)));
+                let version = self.extensions.iter().find(|e| e.id == *id).map_or("", |e| &e.manifest.version);
+                all.extend(frames::kept_scripts(&s.added, version).map(|k| ("scripts", k)));
+                out.push((id.clone(), object(all).write()));
             }
         }
         out
@@ -1131,20 +1264,29 @@ impl Host {
         out
     }
 
+    /// The user has used the extension on this tab: `activeTab`.
+    fn lend(&mut self, e: &Extension, tab: &Tab) {
+        let Some(s) = self.states.get_mut(&e.id) else { return };
+        s.lent.retain(|l| l.0 != tab.id);
+        if e.has("activeTab") && e.is_let_to(&tab.url) {
+            s.lent.push((tab.id, tab.url.clone()));
+        }
+    }
+
     /// The user has chosen such an entry on the page of a tab. That lends the page to the
     /// extension until the tab is on another site.
     pub fn choose(&mut self, item: &Item, tab: u64, under: &Under, now: Instant) {
         let Some(e) = self.extensions.iter().find(|e| e.id == item.extension).cloned() else { return };
-        let Some(tab) = self.tabs.iter().find(|t| t.id == tab).cloned() else { return };
-        let Some(s) = self.states.get_mut(&e.id) else { return };
-        s.lent.retain(|l| l.0 != tab.id);
-        if e.is_let_to(&tab.url) {
-            s.lent.push((tab.id, tab.url.clone()));
+        if item.id.is_some() && !e.has("contextMenus") {
+            return;
         }
-        let popup = s.popup.clone().or_else(|| e.manifest.popup.clone()).filter(|p| !p.is_empty());
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tab).cloned() else { return };
+        self.lend(&e, &tab);
+        let popup = self.popup_of(&e);
         let there = self.tab_for(&e, &tab);
         match (&item.id, popup) {
-            (None, Some(popup)) => self.orders.push_back(Order::Open { url: e.address(&popup), front: true, ask: 0 }),
+            (None, Some(popup)) => self.orders.push_back(Order::Popup { extension: e.id.clone(), url: e.address(&popup), tab: tab.id }),
+            (None, None) if self.button_for_panel(&e, &tab) => {}
             (None, None) => self.tell(&e, "action.onClicked", vec![there], false, now),
             (Some(id), _) => {
                 let mut info = vec![("menuItemId", text(id)), ("pageUrl", text(&tab.url)), ("editable", Json::Bool(under.field)), ("frameId", Json::Number(0.0))];
@@ -1162,6 +1304,10 @@ impl Host {
 
     /// Rings the alarms that are due, and lets pages in the background sleep.
     pub fn tick(&mut self, now: Instant) {
+        self.look_for_user(now);
+        self.logins.tick(now);
+        let late: Vec<String> = self.states.iter().filter(|(_, s)| s.beside.until().is_some_and(|at| at <= now)).map(|(id, _)| id.clone()).collect();
+        late.iter().for_each(|id| self.end_beside(id, "the document did not come"));
         for e in self.extensions.clone() {
             let Some(s) = self.states.get_mut(&e.id) else { continue };
             let mut rung = Vec::new();
@@ -1180,7 +1326,7 @@ impl Host {
                 Back::Starting(page, since) if now.saturating_duration_since(since) >= BEGINS => Some(page),
                 _ => None,
             };
-            let busy = |p: PageId| self.ports.values().any(|o| o.from == p || o.to.contains(&p)) || self.asked.values().any(|a| a.left.contains(&p));
+            let busy = |p: PageId| self.ports.values().any(|o| o.from == p || o.to.contains(&p)) || self.asked.values().any(|a| a.left.contains(&p)) || self.logins.waits_for(&e.id);
             match end {
                 Some(page) if matches!(s.back, Back::Awake(..)) && busy(page) => s.back = Back::Awake(page, now),
                 Some(page) => {
@@ -1203,10 +1349,15 @@ impl Host {
                 Back::Starting(_, since) => Some(since + BEGINS),
                 _ => None,
             };
-            s.alarms.iter().map(|a| a.at).chain(back).chain(s.unwritten).min()
+            s.alarms.iter().map(|a| a.at).chain(back).chain(s.unwritten).chain(s.beside.until()).min()
         };
-        self.states.values().filter_map(of).min()
+        self.states.values().filter_map(of).chain(self.looks_at()).min()
     }
+}
+
+/// Milliseconds since 1970.
+fn millis() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |t| t.as_secs_f64() * 1000.0)
 }
 
 /// Whether two addresses are of one scheme and host.
@@ -1214,6 +1365,26 @@ fn same_site(a: &str, b: &str) -> bool {
     let start = |u: &str| u.match_indices('/').nth(2).map_or(u.len(), |(at, _)| at);
     a[..start(a)] == b[..start(b)]
 }
+
+mod logins;
+mod notices;
+mod panes;
+mod snaps;
+mod requests;
+mod rights;
+mod services;
+mod windows;
+use requests::Rules;
+use services::Beside;
+mod frames;
+pub use panes::{Button, Pane};
+pub use logins::LoginAsk;
+pub use notices::{Notice, Said};
+use logins::Logins;
+pub use snaps::Snap;
+use panes::Panels;
+pub use frames::{at, frame_of, top};
+use frames::{is_in, Framed};
 
 #[cfg(test)]
 mod tests;

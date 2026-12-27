@@ -1443,9 +1443,17 @@ pub(crate) fn from_world(scope: &mut v8::PinScope, object: v8::Local<v8::Object>
 
 /// `world(source)`: runs a script in a new context that has nothing but the language, and
 /// returns its value. Nothing leads there from the page but what the caller lets out. With
-/// an object of such a world as well, the script runs in the global scope of that one.
+/// an object of such a world as well, the script runs in the global scope of that one, and with
+/// `true` in that of the page, whatever its policies say of `eval`.
 fn world(scope: Scope, args: Args, mut rv: Ret) {
     let Ok(source) = v8::Local::<v8::String>::try_from(args.get(0)) else { return };
+    if args.get(1).is_true() {
+        // An error is that of the caller.
+        if let Some(value) = v8::Script::compile(scope, source, None).and_then(|script| script.run(scope)) {
+            rv.set(value);
+        }
+        return;
+    }
     let shared = ffi::shared(scope);
     let context = match v8::Local::<v8::Object>::try_from(args.get(1)) {
         Ok(inside) => inside.get_creation_context(scope),

@@ -25,7 +25,7 @@ use winit::event::{DeviceEvent, DeviceId, ElementState, Ime, MouseButton, MouseS
 use winit::event_loop::{
     ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy, OwnedDisplayHandle,
 };
-use winit::keyboard::{Key as WinitKey, NamedKey, PhysicalKey};
+use winit::keyboard::{Key as WinitKey, KeyCode, NamedKey, PhysicalKey};
 use winit::window::{CursorGrabMode, CursorIcon, Fullscreen, Theme, Window, WindowId};
 
 #[cfg(target_os = "macos")]
@@ -1227,6 +1227,16 @@ fn bare_key(event: &winit::event::KeyEvent) -> Option<Key> {
     }
 }
 
+/// What the key at this place writes on an American keyboard, if that is a letter or a digit.
+fn place_of(key: PhysicalKey) -> Option<char> {
+    let PhysicalKey::Code(code) = key else { return None };
+    // `KeyA` and `Digit1`.
+    let name = format!("{code:?}");
+    let sign = name.strip_prefix("Key").or_else(|| name.strip_prefix("Digit"))?;
+    let mut signs = sign.chars();
+    signs.next().filter(|_| signs.next().is_none()).map(|c| c.to_ascii_lowercase())
+}
+
 fn key_of(key: &WinitKey) -> Option<Key> {
     Some(match key {
         WinitKey::Character(c) => Key::Text(c.to_string()),
@@ -1369,9 +1379,18 @@ impl ApplicationHandler<Wake> for App {
                 if let (Some(k), ElementState::Pressed) = (&key, event.state) {
                     self.held.insert(event.physical_key, k.clone());
                 }
+                if event.state == ElementState::Pressed {
+                    let bare = match bare_key(&event) {
+                        Some(Key::Text(t)) => Some(t),
+                        // With Option it writes another space.
+                        _ => (event.physical_key == PhysicalKey::Code(KeyCode::Space)).then(|| " ".to_owned()),
+                    };
+                    b.name_key(bare, place_of(event.physical_key));
+                }
                 match (key, event.state) {
                     (Some(k), ElementState::Pressed) if event.repeat || is_synthetic => keep = b.key_again(&k, self.mods, now),
                     (Some(k), ElementState::Pressed) => keep = b.key(&k, self.mods, now),
+                    (None, ElementState::Pressed) if !event.repeat && !is_synthetic => b.silent_key(self.mods, now),
                     (Some(k), ElementState::Released) => {
                         let pressed = self.held.remove(&event.physical_key);
                         b.release(pressed.as_ref().unwrap_or(&k), &k, self.mods);

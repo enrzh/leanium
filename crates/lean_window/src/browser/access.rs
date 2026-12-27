@@ -17,7 +17,7 @@ use lean_ipc::access::{state, Live, Node, Role, Touch, Tree};
 use lean_paint::Rect;
 use lean_shell::session::Command;
 
-use super::{vault, zoom, Browser};
+use super::{panes, vault, zoom, Browser};
 use crate::input::Mods;
 use crate::page::PageId;
 use crate::ui::{self, Zone};
@@ -59,14 +59,34 @@ const CANCEL: u64 = 34;
 const OK: u64 = 35;
 const FOLDER: u64 = 36;
 const LIST: u64 = 40;
+const BESIDE: u64 = 50;
+const END_BESIDE: u64 = 51;
+const POPUP: u64 = 52;
 /// One for each entry of the bookmark bar, which has not so many.
 const MARK: u64 = 0x1000;
+/// One for each button of an extension.
+const EXTENSION: u64 = 0x2000;
+/// Eight for each notification, by its own number.
+const CARDS: u64 = 0x3000;
 const ROWS: u64 = 0x1_0000;
 const ACTS: u64 = 0x2_0000;
 // Two for each tab, by its own number: its place may be that of another one by the time that
 // somebody presses it.
 const TABS: u64 = 0x3_0000;
 const PAGE: u64 = 1 << 32;
+// The same for the pages that are in no tab.
+const IN_POPUP: u64 = 2 << 32;
+const IN_BESIDE: u64 = 3 << 32;
+
+/// Which of those has a number, and the number in it as a window of its own has it.
+fn in_pane(id: u64) -> Option<(panes::Which, u64)> {
+    let which = match id & !0xffff_ffff {
+        IN_POPUP => panes::Which::Popup,
+        IN_BESIDE => panes::Which::Beside,
+        _ => return None,
+    };
+    Some((which, PAGE | id & 0xffff_ffff))
+}
 
 /// A number for each tab that there ever was.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +136,17 @@ struct Below {
     aside: (f32, f32),
 }
 
+/// A page that is in no tab.
+#[derive(Clone, Debug)]
+struct Aside {
+    /// What its numbers begin with, and the number of the part that it is in.
+    base: u64,
+    part: u64,
+    below: Below,
+    /// Where it is in the window (device px).
+    area: [f32; 4],
+}
+
 /// All that is in the window at a moment.
 #[derive(Clone, Debug)]
 pub struct Reading {
@@ -123,6 +154,7 @@ pub struct Reading {
     /// The numbers in [`Node::id`] are the own ones.
     parts: Vec<Node>,
     page: Option<Below>,
+    panes: Vec<Aside>,
     /// The number of the one with the keyboard.
     focus: u64,
     /// Device pixels for each CSS px of the window, and above the page.
@@ -132,8 +164,10 @@ pub struct Reading {
 
 impl PartialEq for Reading {
     fn eq(&self, other: &Reading) -> bool {
-        let below = |r: &Reading| r.page.as_ref().map(|b| (b.page, b.number, b.scroll, b.density, b.aside));
-        self.focus == other.focus && self.scale == other.scale && self.top == other.top && below(self) == below(other) && self.parts == other.parts
+        let of = |b: &Below| (b.page, b.number, b.scroll, b.density, b.aside);
+        let below = |r: &Reading| r.page.as_ref().map(of);
+        let panes = self.panes.iter().map(|p| (p.base, p.area, of(&p.below))).eq(other.panes.iter().map(|p| (p.base, p.area, of(&p.below))));
+        panes && self.focus == other.focus && self.scale == other.scale && self.top == other.top && below(self) == below(other) && self.parts == other.parts
     }
 }
 
@@ -202,6 +236,19 @@ impl Browser {
         self.access = State { on, next: on.then(Instant::now), due: on, ..State::default() };
         if let Some(s) = self.tabs.iter().filter_map(|t| t.shown.as_ref()).find(|s| !on && Some(s.page.id) == told) {
             s.page.send(Command::Access(false));
+        }
+        self.panes.browsers().for_each(|b| b.read_aloud(on));
+    }
+
+    pub(super) fn is_read(&self) -> bool {
+        self.access.on
+    }
+
+    /// Something that is told has changed beside the page.
+    pub(super) fn read_again(&mut self, now: Instant) {
+        if self.access.on {
+            self.access.due = true;
+            self.access.next.get_or_insert(now);
         }
     }
 
@@ -291,6 +338,31 @@ impl Browser {
         if let Some(at) = self.open_list().and_then(|list| self.read_list(&mut p, list, w)) {
             focus = Some(at);
         }
+        for card in self.cards_read() {
+            let id = CARDS + card.number % 0x200 * 8;
+            let group = p.add(0, id, Role::Alert, &card.name, card.area);
+            for (i, (name, area)) in (1..8).zip(card.parts) {
+                p.button(group, id + i, &name, area, true);
+            }
+        }
+        let mut asides = Vec::new();
+        for (which, name, area, b, place) in self.panes_read() {
+            let (id, base) = match which {
+                panes::Which::Popup => (POPUP, IN_POPUP),
+                panes::Which::Beside => (BESIDE, IN_BESIDE),
+            };
+            let part = p.add(0, id, if which == panes::Which::Popup { Role::Dialog } else { Role::Complementary }, &name, area);
+            if which == panes::Which::Beside {
+                p.button(part, END_BESIDE, &format!("Close {name}"), self.cross_of_beside(), true);
+            }
+            let last = b.access.last.as_ref();
+            if self.panes.keys == Some(which) && !self.in_field() && focus.is_none() {
+                focus = Some(last.map(|r| r.focus).filter(|f| f & PAGE != 0).map_or(id, |f| base | f & 0xffff_ffff));
+            }
+            if let Some(below) = last.and_then(|r| r.page.clone()) {
+                asides.push(Aside { base, part: id, below, area: [place.x as f32, place.y as f32, place.w as f32, place.h as f32] });
+            }
+        }
         let look = self.look();
         // What is below the list of passwords is empty.
         let page = self.shown().filter(|_| vault.is_none()).and_then(|s| {
@@ -299,14 +371,17 @@ impl Browser {
         });
         let in_page = page.as_ref().and_then(|b| b.tree.focus.or(b.tree.nodes.first().map(|n| n.id)));
         let focus = focus.or(in_page.map(|id| PAGE | u64::from(id))).unwrap_or(WINDOW);
-        Reading { parts: p.0, page, focus, scale: self.scale, top: self.toolbar_px() as f32 }
+        Reading { parts: p.0, page, panes: asides, focus, scale: self.scale, top: self.toolbar_px() as f32 }
     }
 
     /// The tabs and the bar below them. Returns what of it has the keyboard.
     fn read_bars(&self, p: &mut Parts, w: f32) -> Option<u64> {
         let downloads = !self.downloads.is_empty();
         let row = self.tab_row();
-        let place = |zone| ui::place_of(zone, w, self.ends, row, downloads);
+        let right = self.right_room();
+        // The address ends where the buttons begin.
+        let shorter = right - if downloads { ui::BUTTON } else { 0.0 };
+        let place = |zone| ui::place_of(zone, if matches!(zone, Zone::UrlBar | Zone::Star) { w - shorter } else { w }, self.ends, row, downloads);
         let strip = p.add(0, STRIP, Role::TabList, "Tabs", Rect::new(0.0, 0.0, w, ui::HEIGHT - 40.0));
         for (i, t) in self.tabs.iter().enumerate().take(MOST) {
             let (title, id) = (t.title(), t.number.part());
@@ -338,7 +413,7 @@ impl Browser {
         p.button(bar, FORWARD, "Forward", place(Zone::Forward), can(1));
         p.button(bar, RELOAD, if self.loading() { "Stop" } else { "Reload" }, place(Zone::Reload), true);
         let field = place(Zone::UrlBar);
-        let width = w - if downloads { ui::BUTTON } else { 0.0 };
+        let width = w - right;
         let mut focus = None;
         match &self.find {
             Some(f) => {
@@ -385,6 +460,11 @@ impl Browser {
                     }
                 }
             }
+        }
+        for (i, (name, area, opens, is_open)) in self.buttons_read().into_iter().enumerate() {
+            p.button(bar, EXTENSION + i as u64, &name, area, true);
+            p.set(opens, state::EXPANDABLE);
+            p.set(opens && is_open, state::EXPANDED);
         }
         if downloads {
             p.button(bar, DOWNLOADS, "Downloads", place(Zone::Downloads), true);
@@ -442,7 +522,7 @@ impl Browser {
             List::Suggestions => {
                 let (rows, marked) = self.suggestion_rows()?;
                 let height = rows.len() as f32 * ui::ROW;
-                (Rect::new(ui::URL_X, self.top(), (w - 8.0 - ui::URL_X).max(0.0), height), rows.into_iter().map(|r| (r, true)).collect(), marked, 0)
+                (Rect::new(ui::URL_X, self.top(), (w - self.right_room() - 8.0 - ui::URL_X).max(0.0), height), rows.into_iter().map(|r| (r, true)).collect(), marked, 0)
             }
             List::Logins => {
                 let (names, place) = self.password_offer()?;
@@ -511,6 +591,12 @@ impl Browser {
         }
         self.access.due = true;
         self.access.next.get_or_insert(now);
+        if let Some((which, id)) = in_pane(id) {
+            if let Some(b) = self.read_pane(which, touch != Touch::Show) {
+                b.reader_wants(id, touch, now);
+            }
+            return true;
+        }
         if let Some(number) = id.checked_sub(PAGE).and_then(|n| u32::try_from(n).ok()) {
             self.touch_page(number, touch, now);
             return true;
@@ -577,6 +663,12 @@ impl Browser {
         }
         self.access.due = true;
         self.access.next.get_or_insert(now);
+        if let Some((which, id)) = in_pane(id) {
+            if let Some(b) = self.read_pane(which, true) {
+                b.reader_enters(id, text, now);
+            }
+            return;
+        }
         if let Some(number) = id.checked_sub(PAGE).and_then(|n| u32::try_from(n).ok()) {
             if self.is_page_read() {
                 self.leave_bars();
@@ -616,7 +708,7 @@ impl Browser {
     }
 
     /// The keyboard is no longer in what belongs to the window.
-    fn leave_bars(&mut self) {
+    pub(super) fn leave_bars(&mut self) {
         self.close_menu();
         self.choose(None);
         if let Some(f) = &mut self.find {
@@ -654,7 +746,8 @@ impl Reading {
     /// those of the window.
     pub fn all(&self) -> impl Iterator<Item = (u64, &Node)> {
         let page = self.page.iter().flat_map(|b| &b.tree.nodes).map(|n| (PAGE | u64::from(n.id), n));
-        self.parts.iter().map(|n| (u64::from(n.id), n)).chain(page)
+        let panes = self.panes.iter().flat_map(|p| p.below.tree.nodes.iter().map(|n| (p.base | u64::from(n.id), n)));
+        self.parts.iter().map(|n| (u64::from(n.id), n)).chain(page).chain(panes)
     }
 
     /// The first part with this role, as [`Role`] has its name, and a name or value that
@@ -857,6 +950,19 @@ mod for_system {
         all
     }
 
+    /// What is in a page, whose numbers begin with `base`, at `at` in the window (device px).
+    fn page_nodes(out: &mut Vec<(NodeId, Node)>, b: &super::Below, base: u64, at: [f32; 4]) {
+        let nodes = &b.tree.nodes;
+        for (i, (own, list)) in nodes.iter().zip(children(nodes, base)).enumerate() {
+            let (dx, dy) = if own.is(state::FIXED) { (0.0, 0.0) } else { b.scroll };
+            let (dx, dy) = (dx + b.aside.0, dy + b.aside.1);
+            let [x, y, w, h] = own.area;
+            // The page itself is where it is seen.
+            let area = if i == 0 { at } else { [(x - dx) * b.density + at[0], (y - dy) * b.density + at[1], w * b.density, h * b.density] };
+            out.push((NodeId(base | u64::from(own.id)), node(own, area, list)));
+        }
+    }
+
     impl Reading {
         /// All of it for the system.
         pub fn update(&self) -> TreeUpdate {
@@ -864,6 +970,12 @@ mod for_system {
             let mut lists = children(&self.parts, 0);
             if let (Some(root), Some(list)) = (self.page.as_ref().and_then(|b| b.tree.nodes.first()), lists.first_mut()) {
                 list.push(NodeId(PAGE | u64::from(root.id)));
+            }
+            for p in &self.panes {
+                let list = self.parts.iter().position(|n| u64::from(n.id) == p.part).and_then(|i| lists.get_mut(i));
+                if let Some((root, list)) = p.below.tree.nodes.first().zip(list) {
+                    list.push(NodeId(p.base | u64::from(root.id)));
+                }
             }
             for (i, (own, list)) in self.parts.iter().zip(lists).enumerate() {
                 let mut n = node(own, own.area.map(|v| v * self.scale), list);
@@ -873,19 +985,12 @@ mod for_system {
                 out.push((NodeId(u64::from(own.id)), n));
             }
             if let Some(b) = &self.page {
-                let nodes = &b.tree.nodes;
-                for (i, (own, list)) in nodes.iter().zip(children(nodes, PAGE)).enumerate() {
-                    let (dx, dy) = if own.is(state::FIXED) { (0.0, 0.0) } else { b.scroll };
-                    let (dx, dy) = (dx + b.aside.0, dy + b.aside.1);
-                    let [x, y, w, h] = own.area;
-                    let area = [(x - dx) * b.density, (y - dy) * b.density + self.top, w * b.density, h * b.density];
-                    // The page itself is where it is seen: what is below the bars.
-                    let area = match self.parts.first().filter(|_| i == 0).map(|window| window.area) {
-                        Some([_, _, w, h]) => [0.0, self.top, w * self.scale, (h * self.scale - self.top).max(0.0)],
-                        None => area,
-                    };
-                    out.push((NodeId(PAGE | u64::from(own.id)), node(own, area, list)));
-                }
+                // It has what is below the bars.
+                let [_, _, w, h] = self.parts.first().map(|window| window.area).unwrap_or_default();
+                page_nodes(&mut out, b, PAGE, [0.0, self.top, w * self.scale, (h * self.scale - self.top).max(0.0)]);
+            }
+            for p in &self.panes {
+                page_nodes(&mut out, &p.below, p.base, p.area);
             }
             // It has to be one of them, and each has to be there once: `accesskit` ends the
             // program otherwise. Trees of pages are checked for that where they arrive.

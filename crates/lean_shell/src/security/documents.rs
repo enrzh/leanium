@@ -217,6 +217,11 @@ impl Documents {
         all.framed.get(&number).map(|kept| (kept.judge.clone(), kept.room))
     }
 
+    /// The one with a number, if it is in the process of the page.
+    pub fn get_near(&self, number: u32) -> Option<Arc<Judge>> {
+        self.get_with_room(number).filter(|(_, room)| room.is_none()).map(|(judge, _)| judge)
+    }
+
     /// The one with a number, if it was given out for this far frame, or for one in it
     /// that is of this process, too; and all that the frame takes away is taken from it.
     /// The process has other frames, and may say that a document of one of those speaks.
@@ -468,8 +473,7 @@ impl Documents {
         let initiator = self.initiator(frame.led_by, frame.form || post.is_some()).ok_or("led by a document that is gone")?;
         let to = Navigation { url: url.into(), post, initiator: Some(initiator), ..Navigation::default() };
         let options = SessionOptions::default();
-        let reply = Arrived::fetch_for(&judge.client, &to, options, Some(&embedding), CancelHandle::new());
-        let arrived = match reply {
+        let arrived = match Arrived::fetch_for(&judge.client, &to, options, Some(&embedding), CancelHandle::new()) {
             Ok(Reply::Page(arrived)) if self.is_home(arrived.security().url()) && (from.is_none() || self.first().may_share(&arrived.judge())) => *arrived,
             // What came of it is not for the page to know: whether the user is
             // signed in there, for instance.
@@ -564,6 +568,14 @@ mod tests {
         let headers: Vec<_> = headers.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
         let client = Arc::new(lean_net::Client::new(lean_net::ClientConfig::default()));
         Documents::new(Judge { security: PageSecurity::new(&Url::parse(page).unwrap(), &headers, None), client })
+    }
+
+    #[test]
+    fn a_sandbox_cannot_speak_for_an_extension() {
+        let url = "https://abcdefghijklmnopabcdefghijklmnop.extension.invalid/page";
+        assert_eq!(documents(url, &[]).first().world_url(), Some(url));
+        let boxed = documents(url, &[("content-security-policy", "sandbox allow-scripts")]);
+        assert!(boxed.first().world_url().is_none());
     }
 
     #[test]

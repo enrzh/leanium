@@ -71,6 +71,8 @@ struct Member {
     /// Another process has its document, and it is known only by what is said of it.
     /// The stand-in for a far frame is not one of these.
     foreign: bool,
+    /// The browser knows of a document in it that extensions are in.
+    world: bool,
     /// Letters to those of them that are in this one.
     passing: Vec<(u32, Letter)>,
 }
@@ -233,16 +235,33 @@ impl Group {
         id
     }
 
-    /// Removes a frame with all that is in it.
-    pub fn remove(&self, id: u32) {
+    /// Removes a frame with all that is in it. Returns those of them that the browser knows as
+    /// frames with extensions.
+    pub fn remove(&self, id: u32) -> Vec<u32> {
         let mut tree = self.lock();
         let mut open = vec![id];
+        let mut known = Vec::new();
         while let Some(id) = open.pop() {
             if let Some(m) = tree.members.remove(&id) {
+                known.extend(m.world.then_some(id));
                 open.extend(m.children);
             }
         }
         self.stir(tree, None);
+        known
+    }
+
+    /// The browser hears now that extensions are in the document of this frame.
+    pub fn has_world(&self, id: u32) {
+        if let Some(m) = self.lock().members.get_mut(&id) {
+            m.world = true;
+        }
+    }
+
+    /// The document of this frame makes room for another one. Returns whether the browser has
+    /// heard of extensions in it.
+    pub fn takes_world(&self, id: u32) -> bool {
+        self.lock().members.get_mut(&id).is_some_and(|m| std::mem::take(&mut m.world))
     }
 
     /// The frames of a document, in order. `document` is its number.
@@ -314,6 +333,11 @@ impl Group {
 
     pub fn name(&self, id: u32) -> String {
         self.lock().members.get(&id).map(|m| m.name.clone()).unwrap_or_default()
+    }
+
+    /// Of a document in a frame that this process looks after.
+    pub fn mail(&self, id: u32) -> Option<Arc<Mailbox>> {
+        self.lock().members.get(&id).and_then(|m| m.mail.clone())
     }
 
     pub fn set_mail(&self, id: u32, mail: Arc<Mailbox>) {
@@ -567,7 +591,10 @@ mod tests {
         assert_eq!(g.version(), before);
         assert_eq!((g.around(inner), g.around(a), g.around(TOP)), (Some(a), Some(TOP), Some(TOP)));
         assert_eq!((g.named(TOP, "a"), g.named(TOP, "x"), g.find(TOP, "x")), (Some(a), None, Some(inner)));
-        g.remove(a);
+        g.has_world(inner);
+        g.has_world(b);
+        assert!(g.takes_world(b) && !g.takes_world(b));
+        assert_eq!(g.remove(a), [inner]);
         assert_eq!(ids(inner, &[]), [TOP]);
         assert_eq!(ids(TOP, &[]), [TOP, b]);
         assert!(g.version() > before);

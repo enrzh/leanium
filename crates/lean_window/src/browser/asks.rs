@@ -88,7 +88,7 @@ impl Browser {
 
     /// The width that the question has, without what is right of it.
     fn question_width(&self) -> f32 {
-        self.size.0 as f32 / self.scale - if self.downloads.is_empty() { 0.0 } else { ui::BUTTON }
+        self.size.0 as f32 / self.scale - self.right_room()
     }
 
     /// The primary button went down. Returns whether that was for the question; the address

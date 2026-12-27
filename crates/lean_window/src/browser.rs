@@ -79,12 +79,15 @@ mod lens;
 mod lost;
 mod marks;
 mod menu;
+mod notices;
 mod outside;
+mod panes;
 mod passwords;
 mod luggage;
 mod permissions;
 mod pinch;
 mod print;
+mod snaps;
 mod sound;
 mod spelling;
 mod stage;
@@ -914,6 +917,12 @@ pub struct Browser {
     /// Words that are written wrong.
     spelling: spelling::State,
     dragging: drag::State,
+    /// Pages of extensions that are in no tab.
+    panes: panes::State,
+    /// Notifications of extensions.
+    cards: notices::State,
+    /// The key that comes next, by itself.
+    bare: extend::Bare,
     /// Two fingers that make the page larger.
     pinch: pinch::State,
     /// What they do at the ends of the page.
@@ -1089,6 +1098,20 @@ impl Browser {
 
     /// One more window of a house.
     fn in_house(house: Rc<House>, what: What, size: (u32, u32), scale: f32) -> Browser {
+        let window = house.enter();
+        let mut b = Browser::raw(house, window, false);
+        b.toolbar.colors = colors::of(b.dark);
+        let bar = b.home_store().settings.bookmark_bar;
+        b.marks.on = bar;
+        b.set_size(size, scale);
+        b.tend_marks(Instant::now());
+        b.furnish(what, Instant::now());
+        b
+    }
+
+    /// One that shows nothing yet. `is_part` says that it is only a part of this window, see
+    /// `panes`.
+    fn raw(house: Rc<House>, window: u64, is_part: bool) -> Browser {
         let (shared, waker, options) = (house.shared.clone(), house.waker(), house.options().clone());
         let pressure = OsPressure::new(OsPressureConfig {
             moderate_footprint: options.memory_budget.map(|b| b / 100 * 85),
@@ -1097,7 +1120,7 @@ impl Browser {
             ..OsPressureConfig::default()
         });
         let alarmed = Arc::new(AtomicBool::new(false));
-        let watch = options.system_pressure.then(|| {
+        let watch = (options.system_pressure && !is_part).then(|| {
             let (news, wake) = (alarmed.clone(), waker.clone());
             PressureWatch::new(&OsPressureConfig::default(), move |_| {
                 news.store(true, Ordering::Release);
@@ -1106,10 +1129,9 @@ impl Browser {
         });
         // The threads of a pool come and go with its work, so one that rests has none.
         let raster = Raster::new(options.raster_threads, shared.session.load.image_decoded_budget, waker.clone());
-        let window = house.enter();
         let motion = shared.reduces_motion.load(Ordering::Acquire);
         let dark = shared.dark.load(Ordering::Acquire);
-        let mut b = Browser {
+        Browser {
             user: user::State::default(),
             row: tabs::State::default(),
             window,
@@ -1129,6 +1151,9 @@ impl Browser {
             access: access::State::default(),
             spelling: spelling::State::default(),
             dragging: drag::State::default(),
+            panes: panes::State::default(),
+            cards: notices::State::default(),
+            bare: Default::default(),
             pinch: pinch::State::default(),
             pulls: swipe::State::default(),
             choosing: None,
@@ -1214,14 +1239,7 @@ impl Browser {
             settling: None,
             settles: Vec::new(),
             stats: FrameStats::default(),
-        };
-        b.toolbar.colors = colors::of(b.dark);
-        let bar = b.home_store().settings.bookmark_bar;
-        b.marks.on = bar;
-        b.set_size(size, scale);
-        b.tend_marks(Instant::now());
-        b.furnish(what, Instant::now());
-        b
+        }
     }
 
     /// What it shares with the other windows of its profile, and the way to more of them.
@@ -1300,13 +1318,13 @@ impl Browser {
         (self.top() * self.scale).round() as i32
     }
 
-    /// The part of the window below the toolbar, in device pixels.
+    /// The part of the window below the toolbar that the page of the tab has, in device pixels.
     pub fn page_area(&self) -> PxRect {
         let top = self.toolbar_px();
         PxRect::new(
             0,
             top,
-            self.size.0 as i32,
+            (self.size.0 as i32 - self.panes.room()).max(1),
             (self.size.1 as i32 - top).max(1),
         )
     }
@@ -1315,12 +1333,12 @@ impl Browser {
 
     /// Whether something changed since the last frame.
     pub fn needs_frame(&self) -> bool {
-        self.dirty || self.toolbar_dirty
+        self.dirty || self.toolbar_dirty || self.panes.needs_frame()
     }
 
     /// Whether the page is moving, so that frames are needed one after another.
     pub fn moving(&self) -> bool {
-        self.glides() || self.pulls_back() || self.shown().is_some_and(|s| s.scroll.moving())
+        self.glides() || self.pulls_back() || self.shown().is_some_and(|s| s.scroll.moving()) || self.panes.moving()
     }
 
     /// How often the page was moved, which is once per frame.
@@ -1345,6 +1363,7 @@ impl Browser {
                 p.send(Command::ReduceMotion(on));
             }
         }
+        self.panes.browsers().for_each(|b| b.set_reduced_motion(on));
     }
 
     /// Whether the system is in dark mode. The window follows with the next frame, and all
@@ -1363,6 +1382,7 @@ impl Browser {
                 p.send(Command::DarkMode(on));
             }
         }
+        self.panes.browsers().for_each(|b| b.set_dark_mode(on));
     }
 
     /// The window is minimized or covered by others, or not any more. The page
@@ -1377,6 +1397,7 @@ impl Browser {
                 p.send(Command::Covered(on));
             }
         }
+        self.panes.browsers().for_each(|b| b.set_covered(on));
     }
 
     /// When [`update`](Self::update) should run even without input.
@@ -1411,6 +1432,8 @@ impl Browser {
             self.dragging.wake_at(),
             self.pinch_wakes(),
             self.cover_wakes(),
+            self.panes.wake_at(now),
+            self.cards.wake_at(),
         ]
         .into_iter()
         .flatten()
@@ -1455,6 +1478,7 @@ impl Browser {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .is_empty()
+            && self.panes.settled()
     }
 
     /// The scenes that the active tab shows, or will show.
@@ -1609,7 +1633,7 @@ impl Browser {
 
     /// The shape of the pointer.
     pub fn cursor(&self) -> Cursor {
-        if let Some(cursor) = self.dragging.cursor() {
+        if let Some(cursor) = self.dragging.cursor().or_else(|| self.pane_cursor()) {
             return cursor;
         }
         if self.row.is_out() {
@@ -1952,6 +1976,11 @@ impl Browser {
     /// Closes all tabs before the process ends. Their pages may send a last
     /// message, for which there is a moment. Blocks.
     pub fn close(&mut self) {
+        self.panes.close();
+        if self.is_pane() {
+            // The window goes on.
+            return self.tabs.clear();
+        }
         // The second time there is nothing left to do.
         if !self.house.has(self.window) {
             return;
@@ -2145,6 +2174,7 @@ impl Browser {
     /// to fill the screen.
     pub fn set_in_front(&mut self, on: bool) {
         self.in_front = on;
+        self.panes.browsers().for_each(|b| b.set_in_front(on));
         if on {
             self.house.to_front(self.window);
         }
@@ -2175,7 +2205,7 @@ impl Browser {
     /// in the page it was in.
     fn ask_fullscreen(&mut self, index: usize, from_loading: bool, ask: FullscreenAsk, now: Instant) {
         let chooses = self.choosing.as_ref().is_some_and(|c| Arc::strong_count(c) > 1);
-        let free = index == self.active && self.in_front && !self.in_field() && !chooses;
+        let free = index == self.active && self.in_front && !self.in_field() && !chooses && !self.is_pane();
         let Some(t) = self.tabs.get_mut(index) else { return };
         let quiet = t.loading.is_none();
         if from_loading {
@@ -2226,19 +2256,20 @@ impl Browser {
 
     /// What of the toolbar is at a point.
     fn zone_at(&self, x: f32, y: f32) -> Option<Zone> {
-        if self.fullscreen().is_some() {
+        if self.fullscreen().is_some() || self.is_pane() {
             return None;
         }
         if self.in_marks(y) {
             return self.mark_at(x, y);
         }
         let width = self.size.0 as f32 / self.scale;
-        // The button for the downloads is at the end of the lower bar only.
-        let button = if self.downloads.is_empty() || y < ui::TABS { 0.0 } else { ui::BUTTON };
+        // The buttons for the downloads and of extensions are at the end of the lower bar only.
+        let button = if y < ui::TABS { 0.0 } else { self.right_room() };
         let on_star = |zone: &Zone| *zone == Zone::UrlBar && x >= width - button - 8.0 - self.star_room();
         ui::zone_at(width - button, self.ends, self.tab_row(), x, y)
             .map(|zone| if on_star(&zone) { Zone::Star } else { self.on_sound(zone, x) })
             .or_else(|| (!self.downloads.is_empty() && ui::on_downloads(width, x, y)).then_some(Zone::Downloads))
+            .or_else(|| self.button_at(x, y))
     }
 
     /// The strip of tabs is the bar of the window, whose buttons take so much of it (CSS px) at
@@ -2319,6 +2350,10 @@ impl Browser {
     /// Handles what pages reported and every timer that is due.
     pub fn update(&mut self, now: Instant) {
         self.advance(now);
+        if self.is_pane() {
+            return;
+        }
+        self.tend_panes(now);
         self.house.look(self.window, now, self.tabs.iter().map(Tab::pages), || self.saved_window());
         self.keep_session(now);
         self.keep_visits(now);
@@ -2474,6 +2509,11 @@ impl Browser {
     /// Looks after the memory: discards tabs that were not used for long, and
     /// takes one step if memory is short.
     fn tend(&mut self, now: Instant) {
+        if self.is_pane() {
+            // The window looks after the memory of all.
+            self.tend_at = now + self.options.discard_after.max(TEND_TOLD);
+            return;
+        }
         // Nobody tells of a budget that is used up.
         let told = self.watch.is_some() && self.options.memory_budget.is_none();
         self.tend_at = now + if told { TEND_TOLD.min(self.options.discard_after.max(TEND)) } else { TEND };
@@ -2699,7 +2739,11 @@ impl Browser {
         if let Update::Extension(text) = &update {
             return self.hear_extension(index, from_loading, text, now);
         }
-        if let Update::Navigate { to, .. } = &mut update {
+        if let Update::ExtensionIn(said) = &update {
+            return self.hear_extension_in(index, from_loading, said, now);
+        }
+        if let Update::Navigate { to, new_tab, .. } = &mut update {
+            *new_tab |= self.leaves_pane(&to.url);
             if self.is_kept_from_extension(index, from_loading, &to.url) {
                 return;
             }
@@ -3297,7 +3341,7 @@ impl Browser {
     /// The pointer moved to a point of the window (CSS px).
     pub fn pointer_moved(&mut self, x: f32, y: f32) {
         // It stands still, whatever the system says; see [`Self::pointer_pushed`].
-        if self.holds_pointer() {
+        if self.holds_pointer() || self.point_at_panes(x, y) {
             return;
         }
         self.pointer = (x, y);
@@ -3356,6 +3400,7 @@ impl Browser {
         if self.bars.is_dragging() || self.pressed.is_some() || self.dragging.is_going() || self.row.is_held() || self.marks.is_held() {
             return;
         }
+        self.point_at_panes(-1.0, -1.0);
         self.pointer = (-1.0, -1.0);
         self.hover_at = None;
         self.point_at_bars(Instant::now());
@@ -3378,7 +3423,7 @@ impl Browser {
 
     /// Whether the pointer is over the page.
     fn in_page(&self) -> bool {
-        self.pointer.0 >= 0.0 && self.pointer.1 >= self.top() && self.in_list().is_none() && !self.is_covered()
+        self.pointer.0 >= 0.0 && self.pointer.1 >= self.top() && self.in_list().is_none() && !self.is_covered() && !self.is_over_pane() && !self.is_over_card()
     }
 
     /// Tells the page what the pointer does.
@@ -3444,8 +3489,14 @@ impl Browser {
 
     /// The secondary button went down, or up.
     pub fn secondary(&mut self, down: bool, mods: Mods, now: Instant) {
+        if !down && self.release_in_pane(|b| b.secondary(false, mods, now)) {
+            return;
+        }
         if down {
             self.close_menu();
+            if self.press_pane_with(|b| b.secondary(true, mods, now)) {
+                return;
+            }
             if let Some(Zone::Tab(i) | Zone::Sound(i) | Zone::CloseTab(i)) = self.zone_at(self.pointer.0, self.pointer.1) {
                 return self.open_tab_menu(i);
             }
@@ -3486,7 +3537,7 @@ impl Browser {
     fn popup_rect(&self) -> Option<(Rect, usize)> {
         let s = self.shown()?;
         let p = s.live.popup.as_ref()?;
-        let (w, h) = (self.size.0 as f32 / self.scale, self.size.1 as f32 / self.scale);
+        let (w, h) = (self.page_area().w as f32 / self.scale, self.size.1 as f32 / self.scale);
         let at = self.on_screen(p.rect, p.fixed);
         let (left, top, wide, high) = (at.x, at.y, at.width, at.height);
         let below = h - top - high;
@@ -3526,7 +3577,7 @@ impl Browser {
     /// The primary button went down. Returns false if the last tab was closed.
     pub fn pointer_pressed(&mut self, mods: Mods, now: Instant) -> bool {
         self.input_at.get_or_insert(now);
-        if self.press_menu(now) {
+        if self.press_menu(now) || self.press_panes(mods, now) {
             return true;
         }
         let (x, y) = self.pointer;
@@ -3538,7 +3589,7 @@ impl Browser {
             self.open_suggestion(row, now);
             return true;
         }
-        if self.press_question(now) || self.press_offer(now) {
+        if self.press_card(now) || self.press_question(now) || self.press_offer(now) {
             return true;
         }
         let zone = self.zone_at(x, y);
@@ -3567,6 +3618,7 @@ impl Browser {
         match zone {
             Some(Zone::Downloads) => self.toggle_list(),
             Some(Zone::Star) => self.press_star(),
+            Some(Zone::Extension(i)) => self.press_button(i, now),
             Some(Zone::Mark(_) | Zone::MoreMarks) if mods.ctrl && cfg!(target_os = "macos") => self.secondary(true, mods, now),
             Some(Zone::Mark(i)) => self.hold_mark(i, mods.primary()),
             Some(Zone::MoreMarks) => self.open_rest_menu(),
@@ -3585,7 +3637,7 @@ impl Browser {
             Some(Zone::Reload) if self.loading() => self.stop(),
             Some(Zone::Reload) => self.reload(mods.shift, now),
             Some(Zone::UrlBar) if self.find.is_some() => {
-                let width = self.size.0 as f32 / self.scale - if self.downloads.is_empty() { 0.0 } else { ui::BUTTON };
+                let width = self.size.0 as f32 / self.scale - self.right_room();
                 if ui::on_end_of_find(width, x, y) {
                     self.end_find();
                 } else if let Some(f) = &mut self.find {
@@ -3619,6 +3671,9 @@ impl Browser {
     /// The primary or middle button went up. `new_tab` is for the middle
     /// button and for the shortcut modifier.
     pub fn pointer_released(&mut self, new_tab: bool, now: Instant) {
+        if self.release_in_pane(|b| b.pointer_released(new_tab, now)) {
+            return;
+        }
         self.selecting = false;
         self.let_go_of_tab();
         if self.let_go_of_mark(now) {
@@ -3660,6 +3715,9 @@ impl Browser {
     /// The middle button went down.
     pub fn middle_pressed(&mut self, now: Instant) {
         self.close_menu();
+        if self.press_pane_with(|b| b.middle_pressed(now)) {
+            return;
+        }
         let zone = self.zone_at(self.pointer.0, self.pointer.1);
         if let Some(Zone::Tab(i) | Zone::Sound(i) | Zone::CloseTab(i)) = zone {
             if !self.close_tab(i, now) {
@@ -3674,11 +3732,17 @@ impl Browser {
 
     /// Trackpad movement in CSS px; positive is further down the page.
     pub fn scroll_pixels(&mut self, dx: f32, dy: f32, now: Instant) {
+        if let Some(b) = self.pane_over() {
+            return b.scroll_pixels(dx, dy, now);
+        }
         self.wheel((dx, dy), false, now);
     }
 
     /// Wheel notches; positive is further down the page.
     pub fn scroll_lines(&mut self, dx: f32, dy: f32, now: Instant) {
+        if let Some(b) = self.pane_over() {
+            return b.scroll_lines(dx, dy, now);
+        }
         self.wheel((dx * LINE, dy * LINE), true, now);
     }
 
@@ -3802,6 +3866,20 @@ impl Browser {
         self.toolbar_dirty = true;
     }
 
+    /// Says of the key that comes next what it writes with nothing held, and what the one at its
+    /// place writes on an American keyboard: shortcuts of extensions go by that.
+    pub fn name_key(&mut self, bare: Option<String>, place: Option<char>) {
+        self.bare = (bare, place);
+    }
+
+    /// Keys that write nothing yet, such as an accent: they can only be a shortcut.
+    pub fn silent_key(&mut self, mods: Mods, now: Instant) {
+        let bare = std::mem::take(&mut self.bare);
+        if let Some(t) = bare.0.clone() {
+            self.extension_key(&Key::Text(t), bare, mods, now);
+        }
+    }
+
     /// A key press. Returns false if the last tab was closed.
     pub fn key(&mut self, key: &Key, mods: Mods, now: Instant) -> bool {
         self.press_key(key, mods, false, now)
@@ -3815,6 +3893,7 @@ impl Browser {
     }
 
     fn press_key(&mut self, key: &Key, mods: Mods, again: bool, now: Instant) -> bool {
+        let bare = std::mem::take(&mut self.bare);
         self.input_at.get_or_insert(now);
         if !again {
             // The release may have gone elsewhere.
@@ -3822,6 +3901,9 @@ impl Browser {
         }
         if self.tab_key(key) || self.mark_key(key) || self.drag_key(key, mods, now) || self.menu_key(key, mods, now) || self.offer_key(key, mods, again, now) {
             return true;
+        }
+        if let Some(open) = self.pane_key(key, mods, again, now) {
+            return open;
         }
         // The page does not see this one, so it cannot keep the user in.
         if *key == Key::Escape && (self.is_escaping(again, now) || self.fullscreen().is_some() || self.holds_pointer()) {
@@ -3832,6 +3914,9 @@ impl Browser {
         if let Some(open) = self.shortcut(key, mods, now) {
             self.leave_fullscreen();
             return open;
+        }
+        if !again && self.extension_key(key, bare, mods, now) {
+            return true;
         }
         if self.finds() {
             self.find_key(key, mods, now);
@@ -3884,6 +3969,9 @@ impl Browser {
     /// The same for a key that may have been another one when it was pressed, as
     /// Shift was down then.
     pub fn release(&mut self, pressed: &Key, key: &Key, mods: Mods) {
+        if let Some(b) = self.pane_with_keys() {
+            return b.release(pressed, key, mods);
+        }
         if key.is_modifier() {
             self.drag_key(key, mods, Instant::now());
         }
@@ -3900,12 +3988,18 @@ impl Browser {
 
     /// Whether typed text goes into a field, so that an input method is of use.
     pub fn takes_text(&self) -> bool {
+        if let Some(takes) = self.pane_takes_text() {
+            return takes;
+        }
         self.in_field() || self.vault_takes_text() || self.asked().is_some_and(|a| a.takes_text()) || self.shown().is_some_and(|s| s.live.listens.editing)
     }
 
     /// Where the caret is in the window (CSS px), for the list of an input
     /// method. It is the pointer if nobody knows.
     pub fn caret(&self) -> Rect {
+        if let Some(caret) = self.pane_caret() {
+            return caret;
+        }
         let over = self.shown().filter(|_| !self.in_field()).map(|s| &s.live.overlay);
         match over.and_then(|o| Some((o.caret?, o.fixed))) {
             Some((r, fixed)) => self.on_screen(r, fixed),
@@ -3917,6 +4011,9 @@ impl Browser {
     /// `caret` is a place in it in bytes. With an empty text it gives up,
     /// unless [`composed`](Self::composed) comes right after that.
     pub fn compose(&mut self, text: &str, caret: Option<usize>, now: Instant) {
+        if let Some(b) = self.pane_with_keys() {
+            return b.compose(text, caret, now);
+        }
         self.input_at.get_or_insert(now);
         if text.is_empty() {
             // `preedit` stays, as the same text may follow for good.
@@ -3929,6 +4026,9 @@ impl Browser {
 
     /// The input method is done, and this is the text.
     pub fn composed(&mut self, text: &str, now: Instant) {
+        if let Some(b) = self.pane_with_keys() {
+            return b.composed(text, now);
+        }
         self.input_at.get_or_insert(now);
         self.uncomposed = false;
         self.send_text(text, None, true, now);
@@ -3995,6 +4095,9 @@ impl Browser {
 
     /// Keys that work everywhere. `None` if the key is none of them.
     fn shortcut(&mut self, key: &Key, mods: Mods, now: Instant) -> Option<bool> {
+        if self.is_pane() {
+            return None;
+        }
         let count = self.tabs.len().max(1);
         // In a text field these move by words.
         let editing = self.in_field() || self.shown().is_some_and(|s| s.live.listens.editing);
@@ -4023,6 +4126,7 @@ impl Browser {
             // Alt writes another sign on a Mac.
             Key::Text(t) if mods.primary() && mods.alt && matches!(t.to_lowercase().as_str(), "b" | "\u{222b}") => self.open_marks_menu(0.0),
             Key::Text(t) if mods.primary() && mods.alt && matches!(t.to_lowercase().as_str(), "l" | "\u{ac}" | "@") => self.open_files_menu(),
+            Key::Text(t) if mods.primary() && mods.alt && matches!(t.to_lowercase().as_str(), "o" | "\u{f8}") => self.open_cards_menu(),
             Key::Text(t) if mods.primary() && mods.alt && matches!(t.to_lowercase().as_str(), "t" | "\u{2020}") => self.open_front_menu(),
             Key::Text(t) if mods.primary() && !mods.alt => match t.to_lowercase().as_str() {
                 "l" => self.focus_address(),
@@ -4310,7 +4414,8 @@ impl Browser {
     /// that lie above the page.
     fn prepare(&mut self, now: Instant) -> Vec<Above> {
         let w = self.size.0;
-        if std::mem::take(&mut self.toolbar_dirty) {
+        self.draw_panes(now);
+        if std::mem::take(&mut self.toolbar_dirty) && !self.is_pane() {
             // A tab behind that waits for an answer says so.
             let active = self.active;
             let titles: Vec<String> = self.tabs.iter().enumerate().map(|(i, t)| {
@@ -4324,6 +4429,7 @@ impl Browser {
             let (back, forward) = (can(-1), can(1));
             let full = self.fullscreen().cloned();
             let asks = self.question_state();
+            let extensions = self.buttons_state();
             let state = ui::State {
                 ends: self.ends,
                 tabs: &titles,
@@ -4339,6 +4445,7 @@ impl Browser {
                 find: self.find.as_ref().map(|f| ui::FindState { edit: &f.edit, focused: f.focused, found: f.found }),
                 hover: self.hover,
                 downloads: !self.downloads.is_empty(),
+                extensions: &extensions,
                 full: full.as_ref(),
                 zoom: self.zoom_notice(),
                 private: self.is_private(),
@@ -4379,6 +4486,7 @@ impl Browser {
         }
         above.extend(self.vault_picture());
         above.extend(self.offer_picture());
+        above.extend(self.card_pictures());
         above.extend(self.dialog_picture());
         above.extend(self.question_picture());
         above.extend(self.capture_picture());
@@ -4433,9 +4541,17 @@ impl Browser {
             }
             _ => f.fill(at, bounds, blank),
         }
+        if self.panes.is_hidden() {
+            // Only the page is wanted.
+            return gaps;
+        }
         self.draw_beside(f);
+        self.paint_panes(f);
         for a in above {
-            a.draw(f, area);
+            a.draw(f, self.below_bars());
+        }
+        if self.is_pane() {
+            return gaps;
         }
         f.copy(0, 0, self.toolbar.pixels(), bounds);
         if let Some(l) = self.tab().and_then(|t| t.loading.as_ref()) {
@@ -4478,6 +4594,8 @@ impl Browser {
             && gpu.has_toolbar()
             && !self.loading()
             && !self.is_pulled()
+            && self.panes.is_plain()
+            && self.cards.is_empty()
             && self.tab().is_some_and(|t| {
                 let whole = |s: &Shown| self.tiles.complete(&s.info, view_of(&s.info, s.scroll.offset(), area));
                 // Those that move are drawn in memory so far, and what is magnified.

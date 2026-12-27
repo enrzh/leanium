@@ -112,6 +112,8 @@ pub enum Act {
     Stage(Do),
     /// JSON for an extension in the page.
     Extension(String),
+    /// The same for the document of a frame.
+    ExtensionIn { frame: u32, text: String },
     /// The developer tools show what the page writes to its console, or not any more.
     Watch(bool),
 }
@@ -202,6 +204,9 @@ pub enum Tell {
     Film(Film),
     /// JSON from an extension in the page.
     Extension(String),
+    /// The same from the document of a frame, which is in `parent`. `gone`: there is none, or
+    /// nothing of an extension in it.
+    ExtensionIn { frame: u32, parent: u32, document: u32, gone: bool, text: String },
     /// A line of the console, while that is shown.
     Console(String),
 }
@@ -389,6 +394,11 @@ impl Act {
                 to.u8(80);
                 to.text(cut(words, MAX_PASTE));
             }
+            Act::ExtensionIn { frame, text } => {
+                to.u8(82);
+                to.u32(*frame);
+                to.text(cut(text, MAX_PASTE));
+            }
             Act::Watch(on) => {
                 to.u8(81);
                 to.bool(*on);
@@ -446,6 +456,7 @@ impl Act {
             70 => Act::Stage(Do::read(from)?),
             80 => Act::Extension(text(from, MAX_PASTE)?),
             81 => Act::Watch(from.bool()?),
+            82 => Act::ExtensionIn { frame: from.u32()?, text: text(from, MAX_PASTE)? },
             _ => return Err(Fault::Value("act")),
         })
     }
@@ -594,6 +605,14 @@ impl Tell {
                 to.u8(80);
                 to.text(cut(words, MAX_PASTE));
             }
+            Tell::ExtensionIn { frame, parent, document, gone, text } => {
+                to.u8(82);
+                to.u32(*frame);
+                to.u32(*parent);
+                to.u32(*document);
+                to.bool(*gone);
+                to.text(cut(text, MAX_PASTE));
+            }
             Tell::Console(line) => {
                 to.u8(81);
                 to.text(cut(line, MAX_TITLE));
@@ -663,6 +682,7 @@ impl Tell {
             71 => Tell::Film(Film::read(from)?),
             80 => Tell::Extension(text(from, MAX_PASTE)?),
             81 => Tell::Console(text(from, MAX_TITLE)?),
+            82 => Tell::ExtensionIn { frame: from.u32()?, parent: from.u32()?, document: from.u32()?, gone: from.bool()?, text: text(from, MAX_PASTE)? },
             _ => return Err(Fault::Value("what a page tells")),
         })
     }

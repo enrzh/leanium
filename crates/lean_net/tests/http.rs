@@ -3,7 +3,7 @@ mod common;
 use common::*;
 use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
 use flate2::Compression;
-use lean_net::{AddressPolicy, Client, ClientConfig, NetError, Request};
+use lean_net::{AddressPolicy, Client, ClientConfig, LoginFor, NetError, OwnLogins, Request, RequestCookies};
 use std::io::Write;
 use std::time::Duration;
 
@@ -575,4 +575,39 @@ fn a_redirect_loop_is_cut_after_the_third_visit_but_a_login_bounce_is_fine() {
     assert_eq!(c.fetch(&Request::get(srv.url("/self"))), Err(NetError::TooManyRedirects));
     // /login-start is visited twice (before and after the cookie): not a loop.
     assert_eq!(c.fetch(&Request::get(srv.url("/login-start"))).unwrap().body, b"in");
+}
+
+/// A server is told a name and a password if somebody here knows them, a proxy never.
+#[test]
+fn a_server_that_wants_a_name() {
+    let srv = serve(|r| match (r.path.as_str(), r.header("authorization")) {
+        ("/proxy", _) => http(407, &[("Proxy-Authenticate", "Basic realm=p"), ("WWW-Authenticate", "Basic realm=p")], b"p"),
+        // bob:yes
+        (_, Some("Basic Ym9iOnllcw==")) => http(200, &[("Cache-Control", "max-age=1000")], b"in"),
+        ("/digest", _) => http(401, &[("WWW-Authenticate", "Digest realm=d")], b"no"),
+        _ => http(401, &[("WWW-Authenticate", "Negotiate, Basic realm=\"a, b\"")], b"no"),
+    });
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let own = asked.clone();
+    let knows = OwnLogins(std::sync::Arc::new(move |c, left, over| {
+        assert!(!over() && left > Duration::from_secs(1) && c.request.number == 7);
+        own.lock().unwrap().push((c.realm.clone(), c.refused));
+        // Wrong the first time, and always for one address.
+        let right = c.refused > 0 && !c.url.ends_with("/never");
+        Some(("bob".into(), if right { "yes".into() } else { "no".into() }))
+    }));
+    let c = Client::new(ClientConfig { own_logins: Some(knows), ..ClientConfig::default() });
+    let get = |path: &str| Request { login: Some(LoginFor { number: 7, page: 1, by: String::new(), kind: "document" }), ..Request::get(srv.url(path)) };
+    let done = c.fetch(&get("/x")).unwrap();
+    assert_eq!((done.status, &done.body[..]), (200, &b"in"[..]));
+    assert_eq!(std::mem::take(&mut *asked.lock().unwrap()), [("a, b".to_owned(), 0), ("a, b".to_owned(), 1)]);
+    // Nothing of that is kept for one who does not say so.
+    assert_eq!(c.fetch(&Request::get(srv.url("/x"))).unwrap().status, 401);
+    assert_eq!(c.fetch(&Request { cookies: RequestCookies::Omit, ..get("/x") }).unwrap().status, 401);
+    assert_eq!(c.fetch(&Request { headers: vec![("Authorization".into(), "Bearer x".into())], ..get("/x") }).unwrap().status, 401);
+    assert_eq!(c.fetch(&get("/proxy")).unwrap().status, 407);
+    assert_eq!(c.fetch(&get("/digest")).unwrap().status, 401);
+    assert!(asked.lock().unwrap().is_empty());
+    assert_eq!(c.fetch(&get("/never")).unwrap().status, 401);
+    assert_eq!(asked.lock().unwrap().len(), 3);
 }

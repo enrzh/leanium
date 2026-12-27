@@ -106,19 +106,32 @@
       get: method('storage.' + name + '.get'), set: method('storage.' + name + '.set'),
       remove: method('storage.' + name + '.remove'), clear: method('storage.' + name + '.clear'),
       getBytesInUse: method('storage.' + name + '.getBytesInUse'),
-      setAccessLevel: async () => {},
+      setAccessLevel: method('storage.' + name + '.setAccessLevel'),
       onChanged: event('storage.' + name + '.onChanged'),
       QUOTA_BYTES: 10485760,
     });
-    const message = (key, values = []) => {
-      const all = config.messages ?? {};
-      const entry = all[Object.keys(all).find((k) => k.toLowerCase() === String(key).toLowerCase())];
-      if (entry === undefined) return { '@@extension_id': config.id, '@@ui_locale': config.locale ?? 'en', '@@bidi_dir': 'ltr' }[key] ?? '';
-      const list = Array.isArray(values) ? values : [values];
-      return String(entry.message ?? '').replace(/\$(\w+)\$/g, (all, name) => {
-        const found = Object.keys(entry.placeholders ?? {}).find((k) => k.toLowerCase() === name.toLowerCase());
-        return found === undefined ? all : String(entry.placeholders[found].content ?? '');
-      }).replace(/\$(\d)/g, (_, n) => String(list[n - 1] ?? '')).replace(/\$\$/g, '$');
+    const locale = String(config.locale ?? 'en');
+    const isRight = /^(ar|fa|he|iw|ur|yi)(_|$)/.test(locale);
+    const known = {
+      '@@extension_id': config.id, '@@ui_locale': locale, '@@bidi_dir': isRight ? 'rtl' : 'ltr', '@@bidi_reversed_dir': isRight ? 'ltr' : 'rtl',
+      '@@bidi_start_edge': isRight ? 'right' : 'left', '@@bidi_end_edge': isRight ? 'left' : 'right',
+    };
+    // The names count without their case. Some extensions have thousands.
+    let texts;
+    const message = (key, values) => {
+      if (texts === undefined) texts = new Map(Object.entries(config.messages ?? {}).map(([name, entry]) => [name.toLowerCase(), entry]));
+      const entry = texts.get(String(key).toLowerCase());
+      if (entry === undefined) return Object.hasOwn(known, key) ? known[key] : '';
+      const list = (Array.isArray(values) ? values : values === undefined || values === null ? [] : [values]).map(String);
+      if (list.length > 9) return undefined;
+      const holders = new Map(Object.entries(entry.placeholders ?? {}).map(([name, holder]) => [name.toLowerCase(), String(holder?.content ?? '')]));
+      // What was put in is not looked at again: it may be what somebody has typed.
+      const numbers = (part) => part.replace(/\$(\$+|\d)/g, (_, what) => (what[0] === '$' ? what : list[what - 1] ?? ''));
+      return String(entry.message ?? '').replace(/\$([\w@]+)\$|\$(\$+|\d)/g, (all, name, other) => {
+        if (name === undefined) return numbers('$' + other);
+        const holder = holders.get(name.toLowerCase());
+        return holder === undefined ? all : numbers(holder);
+      });
     };
     const runtime = {
       id: config.id,
@@ -145,14 +158,26 @@
     };
     const chrome = {
       runtime,
-      storage: { local: area('local'), sync: area('sync'), session: area('session'), onChanged: event('storage.onChanged') },
-      i18n: { getMessage: message, getUILanguage: () => config.locale ?? 'en', getAcceptLanguages: async () => [config.locale ?? 'en'] },
+      storage: { local: area('local'), sync: area('sync'), session: area('session'), managed: area('managed'), AccessLevel: { TRUSTED_CONTEXTS: 'TRUSTED_CONTEXTS', TRUSTED_AND_UNTRUSTED_CONTEXTS: 'TRUSTED_AND_UNTRUSTED_CONTEXTS' }, onChanged: event('storage.onChanged') },
+      i18n: { getMessage: message, getUILanguage: () => locale.replace(/_/g, '-'), getAcceptLanguages: (back) => { const all = [locale.replace(/_/g, '-')]; if (typeof back === 'function') back(all); return Promise.resolve(all); } },
       extension: { getURL: runtime.getURL, inIncognitoContext: config.private === true },
     };
+    const logins = new Map();
     if (config.own === true) {
-      const has = (name) => (config.manifest.permissions ?? []).includes(name);
-      assignOwn(chrome, runtime, { method, event, has, config, send, makePort, call });
+      const rights = new Set([...config.manifest.permissions ?? [], ...config.granted ?? []]);
+      assignOwn(chrome, runtime, { method, event, rights, config, send, makePort, call, logins });
     }
+    // The first who knows a name and a password counts, or who says that there is none.
+    const login = (n, details) => {
+      const asked = [...logins.values()].map(async (f) => {
+        const { authCredentials: a, cancel } = (await f(details)) ?? {};
+        if (cancel === true) return { cancel };
+        if (a === undefined || a === null) throw undefined;
+        return { authCredentials: { username: String(a.username), password: String(a.password) } };
+      });
+      for (const one of asked) one.catch((e) => { if (e !== undefined) log(String(e?.stack ?? e)); });
+      Promise.any(asked).then((value) => send({ do: 'login', n, value }), () => send({ do: 'login', n }));
+    };
     // An answer to a message may come later: from a promise, or through the
     // function that the listener has got.
     const answer = (n, args) => {
@@ -176,6 +201,12 @@
       }
     };
     const hear = (m) => {
+      if (m.do === 'part') {
+        // The beginning of a long text; the rest is the result.
+        const w = waiting.get(m.n);
+        if (w) (w.parts ??= []).push(m.value);
+        return;
+      }
       if (m.do === 'result') {
         const w = waiting.get(m.n);
         waiting.delete(m.n);
@@ -192,13 +223,15 @@
         if (p !== undefined) fire(p.own.said, [m.value, p.port]);
       } else if (m.do === 'close') {
         ports.get(m.port)?.end();
+      } else if (m.do === 'login') {
+        login(m.n, m.value);
       }
     };
     return { chrome, hear };
   };
 
   // What only the pages of the extension itself have.
-  const assignOwn = function (chrome, runtime, { method, event, has, send, makePort, config }) {
+  const assignOwn = function (chrome, runtime, { method, event, rights, send, makePort, config, logins }) {
     const none = () => event('none');
     let ports = 0;
     Object.assign(runtime, {
@@ -207,20 +240,23 @@
       openOptionsPage: method('runtime.openOptionsPage'),
       setUninstallURL: async () => {},
       getPlatformInfo: async () => ({ os: 'mac', arch: 'arm64', nacl_arch: 'arm' }),
-      getContexts: async () => [],
+      getContexts: method('runtime.getContexts'),
+      ContextType: { TAB: 'TAB', POPUP: 'POPUP', BACKGROUND: 'BACKGROUND', OFFSCREEN_DOCUMENT: 'OFFSCREEN_DOCUMENT', SIDE_PANEL: 'SIDE_PANEL' },
       reload: method('runtime.reload'),
       OnInstalledReason: { INSTALL: 'install', UPDATE: 'update', CHROME_UPDATE: 'chrome_update' },
     });
     chrome.tabs = {
       query: method('tabs.query'), get: method('tabs.get'), create: method('tabs.create'), update: method('tabs.update'),
       remove: method('tabs.remove'), reload: method('tabs.reload'), getCurrent: method('tabs.getCurrent'),
+      captureVisibleTab: method('tabs.captureVisibleTab'), MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND: 2,
       sendMessage(tab, message, ...rest) {
         const back = rest.find((r) => typeof r === 'function');
-        return method('tabs.sendMessage')(tab, message ?? null, back);
+        const options = rest.find((r) => typeof r === 'object' && r !== null) ?? {};
+        return method('tabs.sendMessage')(tab, message ?? null, options, back);
       },
       connect(tab, info) {
         const id = config.key + ':t' + ++ports;
-        send({ do: 'connect', port: id, name: String(info?.name ?? ''), tab });
+        send({ do: 'connect', port: id, name: String(info?.name ?? ''), tab, frame: info?.frameId });
         return makePort(id, String(info?.name ?? ''));
       },
       onUpdated: event('tabs.onUpdated'), onActivated: event('tabs.onActivated'), onRemoved: event('tabs.onRemoved'),
@@ -229,22 +265,44 @@
     };
     chrome.windows = {
       WINDOW_ID_NONE: -1, WINDOW_ID_CURRENT: -2,
-      getCurrent: async () => ({ id: 1, focused: true, type: 'normal' }), get: async () => ({ id: 1, focused: true, type: 'normal' }),
-      getAll: async () => [{ id: 1, focused: true, type: 'normal' }], getLastFocused: async () => ({ id: 1, focused: true, type: 'normal' }),
-      update: async () => ({ id: 1 }), create: async ({ url } = {}) => ({ id: 1, tabs: [await chrome.tabs.create({ url })] }),
-      onFocusChanged: none(), onRemoved: none(), onCreated: none(),
+      onFocusChanged: event('windows.onFocusChanged'), onRemoved: event('windows.onRemoved'), onCreated: event('windows.onCreated'), onBoundsChanged: none(),
     };
+    for (const name of ['get', 'getCurrent', 'getLastFocused', 'getAll', 'create', 'update', 'remove']) chrome.windows[name] = method('windows.' + name);
+    chrome.commands = { getAll: method('commands.getAll'), onCommand: event('commands.onCommand') };
+    chrome.management = {
+      getSelf: (back) => {
+        const { name, version, description = '', permissions = [], host_permissions: hosts = [] } = runtime.getManifest();
+        const self = { id: config.id, name, version, description, enabled: true, installType: 'normal', type: 'extension', mayDisable: true, permissions, hostPermissions: hosts };
+        if (typeof back === 'function') back(self);
+        return Promise.resolve(self);
+      },
+    };
+    // Each page sees itself: another one may be in another process.
+    chrome.extension.getViews = ({ type } = {}) => (config.back === true || (type !== undefined && type !== 'tab') ? [] : [window]);
+    chrome.extension.getBackgroundPage = () => (config.back === true ? window : null);
     const quiet = async () => {};
     chrome.action = {
       setBadgeText: method('action.setBadgeText'), setTitle: method('action.setTitle'), setPopup: method('action.setPopup'),
-      setIcon: quiet, setBadgeBackgroundColor: quiet, setBadgeTextColor: quiet, enable: quiet, disable: quiet,
+      // Only a file of the extension: what it has drawn itself stays unseen.
+      setIcon: (info, back) => (info?.path === undefined ? quiet(back) : method('action.setIcon')({ path: info.path }, back)),
+      setBadgeBackgroundColor: quiet, setBadgeTextColor: quiet, enable: quiet, disable: quiet,
       getBadgeText: async () => '', getTitle: async () => '', isEnabled: async () => true, openPopup: method('action.openPopup'),
       onClicked: event('action.onClicked'),
     };
     chrome.permissions = {
       contains: method('permissions.contains'), getAll: method('permissions.getAll'),
-      request: async () => false, remove: async () => false, onAdded: none(), onRemoved: none(),
+      request: method('permissions.request'), remove: method('permissions.remove'),
+      onAdded: event('permissions.onAdded'), onRemoved: event('permissions.onRemoved'),
     };
+    // With the first call it gets what it has a right to, and more when the user gives it more.
+    // What it loses stays, but the browser does nothing for it any more.
+    const has = (name) => rights.has(name) && chrome[name] === undefined;
+    const fill = () => {
+    if (has('webNavigation')) {
+      chrome.webNavigation = { getFrame: method('webNavigation.getFrame'), getAllFrames: method('webNavigation.getAllFrames') };
+      for (const name of ['onBeforeNavigate', 'onCommitted', 'onDOMContentLoaded', 'onCompleted']) chrome.webNavigation[name] = event('webNavigation.' + name);
+      for (const name of ['onErrorOccurred', 'onCreatedNavigationTarget', 'onHistoryStateUpdated', 'onReferenceFragmentUpdated', 'onTabReplaced']) chrome.webNavigation[name] = none();
+    }
     if (has('scripting')) {
       const script = method('scripting.executeScript');
       chrome.scripting = {
@@ -253,9 +311,100 @@
           const code = typeof func === 'function' ? '(' + Function.prototype.toString.call(func) + ')(...' + JSON.stringify(args) + ')' : undefined;
           return script({ ...rest, code }, back);
         },
-        insertCSS: method('scripting.insertCSS'), removeCSS: quiet,
-        registerContentScripts: async () => { throw new Error('scripts cannot be registered here yet'); },
-        getRegisteredContentScripts: async () => [], unregisterContentScripts: quiet,
+        insertCSS: method('scripting.insertCSS'), removeCSS: method('scripting.removeCSS'),
+        registerContentScripts: method('scripting.registerContentScripts'), updateContentScripts: method('scripting.updateContentScripts'),
+        getRegisteredContentScripts: method('scripting.getRegisteredContentScripts'), unregisterContentScripts: method('scripting.unregisterContentScripts'),
+      };
+    }
+    // The browser tells of all requests that the extension may see; what a listener wants of them
+    // is chosen here.
+    if (has('webRequest')) {
+      const pattern = (p) => {
+        if (p === '<all_urls>') return /^(https?|wss?):/;
+        const [, scheme, host, path] = /^(\*|[a-z]+):\/\/([^/]*)(\/.*)$/.exec(p) ?? [];
+        if (path === undefined) throw new Error(p + ' is no pattern for addresses');
+        const plain = (t) => t.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
+        const place = host === '*' ? '[^/]+' : host.startsWith('*.') ? '([^/]+\\.)?' + plain(host.slice(2)) : plain(host);
+        return new RegExp('^' + (scheme === '*' ? '(https?|wss?)' : scheme) + '://' + place + (host.includes(':') ? '' : '(:\\d+)?') + plain(path).replace(/\*/g, '.*') + '$');
+      };
+      const chosen = ({ urls = ['<all_urls>'], types, tabId } = {}) => {
+        const patterns = urls.map(pattern);
+        return (d) => (types === undefined || types.includes(d.type)) && (tabId === undefined || tabId === -1 || tabId === d.tabId) && patterns.some((p) => p.test(d.url));
+      };
+      const requests = (name) => {
+        const all = event('webRequest.' + name);
+        const own = new Map();
+        return {
+          addListener(f, filter, extra = []) {
+            if (extra.includes('blocking')) throw new Error('You do not have permission to use blocking webRequest listeners.');
+            const fits = chosen(filter);
+            const heard = (d) => { if (fits(d)) f(d); };
+            all.removeListener(own.get(f));
+            own.set(f, heard);
+            all.addListener(heard);
+          },
+          removeListener(f) { all.removeListener(own.get(f)); own.delete(f); },
+          hasListener: (f) => own.has(f), hasListeners: () => own.size > 0,
+        };
+      };
+      chrome.webRequest = { MAX_HANDLER_BEHAVIOR_CHANGED_CALLS_PER_10_MINUTES: 20, handlerBehaviorChanged: quiet };
+      for (const name of ['onBeforeRequest', 'onBeforeRedirect', 'onResponseStarted', 'onCompleted', 'onErrorOccurred']) chrome.webRequest[name] = requests(name);
+      for (const name of ['onBeforeSendHeaders', 'onSendHeaders', 'onHeadersReceived']) chrome.webRequest[name] = none();
+      // A server wants a name and a password. The browser waits for all who listen, but not for ever.
+      const all = event('webRequest.onAuthRequired');
+      chrome.webRequest.onAuthRequired = {
+        addListener(f, filter, extra = []) {
+          const later = extra.includes('asyncBlocking');
+          const says = later || extra.includes('blocking');
+          if (says && !has('webRequestAuthProvider')) throw new Error('You do not have permission to use blocking webRequest listeners. The permission webRequestAuthProvider is needed.');
+          const fits = chosen(filter);
+          all.addListener(f);
+          logins.set(f, (d) => {
+            if (!fits(d)) return undefined;
+            if (later) return new Promise((done) => { f(d, done); });
+            const said = f(d);
+            return says ? said : undefined;
+          });
+        },
+        removeListener(f) { all.removeListener(f); logins.delete(f); },
+        hasListener: (f) => logins.has(f), hasListeners: () => logins.size > 0,
+      };
+    }
+    if (has('declarativeNetRequest')) {
+      chrome.declarativeNetRequest = {
+        DYNAMIC_RULESET_ID: '_dynamic', SESSION_RULESET_ID: '_session', MAX_NUMBER_OF_DYNAMIC_RULES: 5000, MAX_NUMBER_OF_SESSION_RULES: 5000,
+        RuleActionType: { BLOCK: 'block', ALLOW: 'allow', ALLOW_ALL_REQUESTS: 'allowAllRequests', REDIRECT: 'redirect', MODIFY_HEADERS: 'modifyHeaders', UPGRADE_SCHEME: 'upgradeScheme' },
+        setExtensionActionOptions: quiet,
+      };
+      for (const name of ['getEnabledRulesets', 'updateEnabledRulesets', 'getDynamicRules', 'getSessionRules', 'updateDynamicRules', 'updateSessionRules', 'isRegexSupported']) {
+        chrome.declarativeNetRequest[name] = method('declarativeNetRequest.' + name);
+      }
+    }
+    if (has('idle')) {
+      chrome.idle = {
+        queryState: method('idle.queryState'), setDetectionInterval: method('idle.setDetectionInterval'), onStateChanged: event('idle.onStateChanged'),
+        IdleState: { ACTIVE: 'active', IDLE: 'idle', LOCKED: 'locked' },
+      };
+    }
+    if (has('notifications')) {
+      chrome.notifications = {
+        onClicked: event('notifications.onClicked'), onClosed: event('notifications.onClosed'), onButtonClicked: event('notifications.onButtonClicked'),
+        onPermissionLevelChanged: none(),
+      };
+      for (const name of ['create', 'update', 'clear', 'getAll', 'getPermissionLevel']) chrome.notifications[name] = method('notifications.' + name);
+    }
+    if (has('offscreen')) {
+      const reasons = ['TESTING', 'AUDIO_PLAYBACK', 'IFRAME_SCRIPTING', 'DOM_SCRAPING', 'BLOBS', 'DOM_PARSER', 'USER_MEDIA', 'DISPLAY_MEDIA', 'WEB_RTC',
+        'CLIPBOARD', 'LOCAL_STORAGE', 'WORKERS', 'BATTERY_STATUS', 'MATCH_MEDIA', 'GEOLOCATION'];
+      chrome.offscreen = {
+        Reason: Object.fromEntries(reasons.map((r) => [r, r])),
+        createDocument: method('offscreen.createDocument'), closeDocument: method('offscreen.closeDocument'), hasDocument: method('offscreen.hasDocument'),
+      };
+    }
+    if (has('sidePanel')) {
+      chrome.sidePanel = {
+        open: method('sidePanel.open'), setOptions: method('sidePanel.setOptions'), getOptions: method('sidePanel.getOptions'),
+        setPanelBehavior: method('sidePanel.setPanelBehavior'), getPanelBehavior: method('sidePanel.getPanelBehavior'),
       };
     }
     if (has('alarms')) {
@@ -279,6 +428,14 @@
         ContextType: { ALL: 'all', PAGE: 'page', SELECTION: 'selection', LINK: 'link', EDITABLE: 'editable', IMAGE: 'image' },
       };
     }
+    };
+    fill();
+    if (config.manifest.optional_permissions?.length > 0) {
+      chrome.permissions.onAdded.addListener(({ permissions = [] }) => {
+        for (const name of permissions) rights.add(name);
+        fill();
+      });
+    }
   };
 
   const say = (line) => { tellHost('world', line); };
@@ -292,7 +449,32 @@
     window.addEventListener('load', () => { say(JSON.stringify({ do: 'ready', x: config.id })); });
     // `makeApi` finds it by its name.
     const { chrome, hear } = makeApi(say, log, config);
-    internals.worlds = { __proto__: null, hear: (m) => { if (m.x === config.id) hear(m); } };
+    // A page below a button is as large as what is in it. It says so each time that this changes.
+    let said = '';
+    const measure = () => {
+      const root = document.documentElement;
+      if (root === null) return;
+      const { style } = root;
+      const had = root.hasAttribute('style');
+      const [width, priority] = [style.getPropertyValue('width'), style.getPropertyPriority('width')];
+      style.setProperty('width', 'max-content', 'important');
+      const w = Math.min(Math.max(Math.ceil(root.getBoundingClientRect().width), 25), 800);
+      style.setProperty('width', w + 'px', 'important');
+      const h = Math.min(Math.max(Math.ceil(root.getBoundingClientRect().height), 25), 600);
+      if (width === '') style.removeProperty('width');
+      else style.setProperty('width', width, priority);
+      if (!had) root.removeAttribute('style');
+      const line = JSON.stringify({ do: 'size', x: config.id, w, h });
+      if (line !== said) say(said = line);
+    };
+    let watch;
+    const beginMeasuring = () => {
+      if (watch !== undefined) return;
+      watch = new ResizeObserver(measure);
+      for (const part of [document.documentElement, document.body]) if (part !== null) watch.observe(part);
+      measure();
+    };
+    internals.worlds = { __proto__: null, hear: (m) => { if (m.x !== config.id) return; if (m.do === 'measure') beginMeasuring(); else hear(m); } };
     for (const name of ['chrome', 'browser']) {
       Object.defineProperty(window, name, { __proto__: null, value: chrome, writable: true, configurable: true, enumerable: true });
     }
@@ -573,16 +755,26 @@
     own('chrome', chrome);
     own('browser', chrome);
 
+    // The sheets that are there, by their text.
+    const sheets = new Map();
     const style = (css) => {
       const sheet = new G.CSSStyleSheet();
       sheet.replaceSync(css);
+      sheets.set(css, sheet);
       G.document.adoptedStyleSheets = [...G.document.adoptedStyleSheets, sheet];
     };
-    const runAll = (list) => {
+    const unstyle = (css) => {
+      const sheet = sheets.get(css);
+      if (sheet === undefined || !sheets.delete(css)) return;
+      G.document.adoptedStyleSheets = [...G.document.adoptedStyleSheets].filter((s) => s !== sheet);
+    };
+    // With `main` they are scripts of the page: they see its variables, and nothing of here.
+    const runAll = (list, main) => {
       let result;
       for (const { name, code } of list) {
+        const source = code + '\n//# sourceURL=' + config.base + name;
         try {
-          result = page.run(code + '\n//# sourceURL=' + config.base + name, hear);
+          result = main === true ? guarded(() => into(page.runThere(source))) : page.run(source, hear);
         } catch (e) {
           page.log(describe(e));
           throw e;
@@ -607,16 +799,16 @@
     };
     const attempt = (f) => { try { f(); } catch { /* It was written down. */ } };
     whenRoot(() => { for (const css of config.css ?? []) attempt(() => style(css)); });
-    for (const { when, files } of config.scripts ?? []) {
-      (when === 'document_start' ? whenRoot : whenRead)(() => attempt(() => runAll(files)));
+    for (const { when, files, main } of config.scripts ?? []) {
+      (when === 'document_start' ? whenRoot : whenRead)(() => attempt(() => runAll(files, main)));
     }
     return (line) => {
       const m = JSON.parse(line);
       if (m.do !== 'inject') return hear(m);
       const answer = (more) => page.say(JSON.stringify({ do: 'answer', n: m.n, x: config.id, ...more }));
       try {
-        for (const css of m.css ?? []) style(css);
-        const result = runAll(m.files ?? []);
+        for (const css of m.css ?? []) (m.off === true ? unstyle : style)(css);
+        const result = runAll(m.files ?? [], m.main);
         if (typeof result?.then === 'function') result.then((value) => answer({ value: value ?? null }), (e) => answer({ error: String(e?.message ?? e) }));
         else answer({ value: result ?? null });
       } catch (e) {
@@ -781,6 +973,7 @@
       keys: (v) => ownKeys(v),
       remove: (v, key) => deleteProperty(v, key),
       run: (code, inWorld) => native.world(code, inWorld),
+      runThere: (code) => native.world(code, true),
     };
   };
 

@@ -16,11 +16,14 @@ use lean_style::Url;
 
 use super::fetch::Destination;
 use super::{Documents, Judge, PageSecurity};
-use crate::blocker::{self, Blocker, Kind};
+use super::page::is_of_extension;
+use crate::blocker::{self, Blocker, Kind, Seen};
 use std::sync::Arc;
 
 /// The destination of a [`Want`] that is no request, but asks what is hidden in a document.
 pub(super) const HIDING: u8 = 0xff;
+/// The same for what extensions have for the document of a frame.
+const WORLD: u8 = 0xfe;
 
 impl Destination {
     /// What rules call it. `last` is for what goes on without the page.
@@ -48,14 +51,24 @@ impl PageSecurity {
     /// Whether a rule refuses a request of this document. Nobody is told.
     pub(super) fn is_blocked(&self, profile: &Profile, url: &Url, kind: Kind) -> bool {
         matches!(url.scheme(), "http" | "https" | "ws" | "wss")
-            && Blocker::working(profile).is_some_and(|b| b.refuses(&self.tally, self.party(), url, kind))
+            && (Blocker::working(profile).is_some_and(|b| b.refuses(&self.tally, self.party(), url, kind)) || self.is_refused_too(profile, url, kind))
+    }
+
+    /// The same for the rules of extensions. They have no say about the pages and files of extensions.
+    fn is_refused_too(&self, profile: &Profile, url: &Url, kind: Kind) -> bool {
+        !is_of_extension(url) && !is_of_extension(self.party()) && profile.known_companion::<Blocker>().is_some_and(|b| b.refuses_too(&self.tally, self.party(), url, kind))
+    }
+
+    /// Tells an extension that looks at requests of this one.
+    pub(super) fn begin_request(&self, profile: &Profile, url: &Url, kind: Kind, method: &str) -> Seen {
+        Seen::begin(profile, &self.tally, self.party(), url, kind, method)
     }
 
     /// The same for a request that is about to be made: it is counted for the page.
     pub(super) fn check_blocker(&self, profile: &Profile, url: &Url, kind: Kind) -> Result<(), String> {
         if self.is_blocked(profile, url, kind) {
             self.tally.add(url);
-            return Err("refused by a filter list of the user".into());
+            return Err("refused by a filter list of the user, or by an extension".into());
         }
         Ok(())
     }
@@ -72,9 +85,25 @@ impl PageSecurity {
     pub(crate) fn ask_for_hiding(&self, question: Vec<u8>) -> Option<Vec<u8>> {
         super::fetch::ask_plainly(Want { document: super::document_of(self)?, destination: HIDING, body: question, ..Want::default() }).filter(|a| !a.is_empty())
     }
+
+    /// What extensions have for this document of a frame, see [`lean_net::OwnWorlds`]. For a
+    /// page process.
+    pub(crate) fn ask_for_world(&self, inline: bool) -> Option<(bool, String)> {
+        let want = Want { document: super::document_of(self)?, destination: WORLD, body: vec![u8::from(inline)], ..Want::default() };
+        let mut answer = super::fetch::ask_plainly(want).filter(|a| !a.is_empty())?;
+        let own = answer.remove(0) == 1;
+        Some((own, String::from_utf8(answer).ok()?))
+    }
 }
 
 impl Judge {
+    /// The browser's address for extension messages. A sandboxed extension
+    /// document with an opaque origin cannot speak for its extension.
+    pub fn world_url(&self) -> Option<&str> {
+        let url = self.security.url();
+        (!is_of_extension(url) || self.security.origin().is_origin_of(url)).then_some(url.as_str())
+    }
+
     /// What the blocker has refused on the page.
     pub fn tally(&self) -> Arc<blocker::Tally> {
         self.security.tally.clone()
@@ -101,6 +130,17 @@ impl Documents {
         }
         let judge = self.get(want.document);
         Some(judge.map(|j| blocker::answer(j.client.profile(), &j.security, &want.body)).unwrap_or_default())
+    }
+
+    /// The same if it asks what extensions have for one of them. The address is that which the
+    /// browser has loaded.
+    pub fn world(&self, want: &Want) -> Option<Vec<u8>> {
+        if want.destination != WORLD || want.frame.is_some() {
+            return None;
+        }
+        let inline = want.body.first() == Some(&1);
+        let found = self.get(want.document).and_then(|j| j.client.world_of(j.world_url()?, inline));
+        Some(found.map(|(own, text)| [&[u8::from(own)], text.as_bytes()].concat()).unwrap_or_default())
     }
 }
 

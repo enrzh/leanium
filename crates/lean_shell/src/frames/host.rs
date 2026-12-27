@@ -22,7 +22,7 @@ use crate::controls::PlayerControls;
 use crate::options::Viewport;
 use crate::script_host::Bell;
 use crate::security::Origin;
-use crate::session::{screen_told, Arrived, Command, FullscreenAnswer, Navigation, SessionOptions, Supplied, Update};
+use crate::session::{screen_told, Arrived, Command, FrameSaid, FullscreenAnswer, Navigation, SessionOptions, Supplied, Update};
 
 /// What a far frame has to say.
 #[derive(Debug)]
@@ -177,6 +177,12 @@ impl FarPage {
     pub fn command(&mut self, turn: u64, command: Command) {
         // The browser waits to hear that it is at rest again.
         self.state = None;
+        if let Command::ExtensionIn { frame, text } = command {
+            if !self.group.tell_world(frame, text) {
+                self.mail.news(News::Extension(Box::new(FrameSaid::gone(frame))));
+            }
+            return;
+        }
         if turn != 0 {
             self.mail.order(Order::Turn(turn));
         }
@@ -258,6 +264,7 @@ impl FarPage {
                 News::Permission(_, wish) => FarNews::Update(Update::Permission(wish)),
                 News::Save(what) => FarNews::Update(Update::Save(what)),
                 News::Found(found) => FarNews::Update(Update::Found(found)),
+                News::Extension(said) => FarNews::Update(Update::ExtensionIn(said)),
                 News::Outside(to, origin) => FarNews::Update(Update::Outside { to, origin }),
                 News::Drag(start) => FarNews::Update(Update::Drag(start)),
                 News::DragTold(effect, dropped) => FarNews::Update(Update::DragTold { effect, dropped }),

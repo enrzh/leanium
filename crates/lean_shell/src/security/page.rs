@@ -103,6 +103,11 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Whether an address is that of a file of an extension. Such names lead nowhere outside.
+pub(crate) fn is_of_extension(url: &Url) -> bool {
+    url.scheme() == "https" && url.host_str().is_some_and(|h| h.ends_with(".extension.invalid"))
+}
+
 /// A host as it is on the wire, with its port.
 fn host(u: &Url) -> Option<String> {
     let host = u.host_str().filter(|h| !h.is_empty())?;
@@ -159,6 +164,11 @@ impl PageSecurity {
             watch: None,
             shared: Arc::default(),
         }
+    }
+
+    /// Whether it is a page of an extension, or in one with its origin.
+    pub(crate) fn is_of_extension(&self) -> bool {
+        !self.origin.is_opaque() && is_of_extension(&self.url)
     }
 
     /// The base for relative URLs in `doc`, unless the policies forbid it to set
@@ -486,6 +496,11 @@ impl PageSecurity {
     }
 
     pub(super) fn check_url(&self, kind: CspUse, url: &Url, subject: CspSubject) -> Result<(), String> {
+        // A page has no say about what extensions put into it. Whether this one lends the file is
+        // asked where that comes from.
+        if is_of_extension(url) && !self.origin.is_origin_of(url) {
+            return Ok(());
+        }
         let mut blocked = Ok(());
         for policy in &self.policies {
             if let Err(directive) = policy.allows_url(kind, url, &self.origin, subject) {

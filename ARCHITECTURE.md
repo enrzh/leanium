@@ -307,6 +307,30 @@ Merged with wave37 and *not built yet*:
 - With `--page-processes`, a page process gets the sandbox of its tab (9790efb7)
   and of opaque responses only what they are for (4528362d).
 
+## Extensions
+
+Written, with small tests of single parts run; not built or tried as a whole. An extension with manifest version 3 comes from a folder
+or a file that the user picks in `about:settings`. It is off until the user has read and allowed what it may do.
+
+- `lean_window::ext` reads and keeps them. `ext::host::Host` holds what they ask for and hear, and knows no
+  window: it takes JSON that pages have sent, weighs each word, as page processes are not trusted, and gives back
+  `Order`s, which `browser/extend.rs` carries out. Ordinary windows share one host and private ones another; an
+  extension is in private windows only if the user lets it.
+- Script (`lean_shell/src/session/world.js`) has the interfaces in a world of its own in pages and frames. The
+  browser says which document speaks and what address it has, not the page. A right that is not granted does not work.
+- The background is a hidden page that ends after 30 seconds of rest and wakes for what it listens to.
+- The popup below the button and the side panel are pages in the window (`browser/panes.rs`), notifications are cards on
+  the page (`browser/notices.rs`), as the system does not tell of clicks on its own.
+- Requests: `lean_shell::blocker` refuses by `declarativeNetRequest` rules and tells `webRequest` what it saw.
+  Blocking is there only for `onAuthRequired` (`lean_net::login`): Basic, on allowed hosts, never for a proxy.
+- Shortcuts go by the key, and by its place where the keyboard has other letters.
+- Kept in the profile: storage, rules, registered scripts, and what the user has allowed.
+
+Rights that work: `storage`, `unlimitedStorage`, `tabs`, `activeTab`, `scripting`, `alarms`, `contextMenus`,
+`webNavigation`, `webRequest`, `webRequestAuthProvider`, `declarativeNetRequest`, `idle`, `notifications`,
+`offscreen`, `sidePanel`, `clipboardRead`, `clipboardWrite`. The settings name others that an extension wants. Not there:
+`nativeMessaging`, a store and updates of extensions, Digest logins, and logins for WebSockets.
+
 ## Media
 
 `<video>`, `<audio>` and `new Audio()` play on macOS (`lean_shell::media`): MP3, AAC,
@@ -368,7 +392,7 @@ if the new version crashes or is killed before it has run for ten seconds, the o
 
 WebGL by default, service and shared workers, permission questions (full screen needs a
 click, notifications are denied), page zoom, context menu, accessibility tree,
-spell check, DevTools, extensions, Linux and Windows builds (the
+spell check, DevTools, Linux and Windows builds (the
 repository records builds and tests on macOS only; `lean_sys` has Linux branches
 for memory and pressure, the window has Linux and Windows data-directory paths,
 the clipboard and the allocator switch are macOS code), pages in processes of

@@ -43,7 +43,7 @@ impl Browser {
     /// A click in the address bar. Returns whether it was on the count: then the blocker is off
     /// for this site, or on again, and the page is loaded anew.
     pub(super) fn press_refusals(&mut self, x: f32, now: Instant) -> bool {
-        let width = self.size.0 as f32 / self.scale - if self.downloads.is_empty() { 0.0 } else { ui::BUTTON };
+        let width = self.size.0 as f32 / self.scale - self.right_room();
         let free = !self.focused && self.find.is_none() && self.zoom_notice().is_none() && self.bar_question().is_none();
         if !free || self.refused.is_none() || !ui::on_refusals(width - self.star_room(), x) {
             return false;

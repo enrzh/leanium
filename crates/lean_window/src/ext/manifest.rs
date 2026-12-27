@@ -1,5 +1,6 @@
 //! What an extension says about itself in `manifest.json`: version 3 of the format only.
 
+use super::commands::{self, Command};
 use super::json::Json;
 use super::pattern::Pattern;
 
@@ -52,9 +53,53 @@ pub struct ContentScript {
     pub css: Vec<String>,
     /// When the scripts run.
     pub when: When,
+    /// Also in frames,
+    pub frames: bool,
+    /// and in those that a page has made itself, such as `about:blank`.
+    pub blank: bool,
+    /// As scripts of the page, which see its variables and have no interfaces of extensions.
+    pub main: bool,
+}
+
+/// Where a document is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// It is the page.
+    Page,
+    /// It is in a frame.
+    Frame,
+    /// The same, and it is one that the document at the address has made itself.
+    Made,
 }
 
 impl ContentScript {
+    /// Reads an entry of `content_scripts`. `matches`, `exclude` and the like have the names
+    /// of the manifest, or those of `scripting.registerContentScripts`.
+    pub fn parse(script: &Json, names: [&str; 5]) -> Result<ContentScript, String> {
+        let [excludes, frames, blank, fallback, when] = names;
+        let is = |name: &str| script.get(name).is_some_and(Json::is_true);
+        Ok(ContentScript {
+            matches: patterns(script, "matches"),
+            excludes: patterns(script, excludes),
+            js: files(script, "js")?,
+            css: files(script, "css")?,
+            when: When::parse(script.get(when).and_then(Json::text)),
+            frames: is(frames),
+            blank: is(blank) || is(fallback),
+            main: script.get("world").and_then(Json::text) == Some("MAIN"),
+        })
+    }
+
+    /// Whether it is for this document.
+    pub fn is_at(&self, url: &str, place: Place) -> bool {
+        let there = match place {
+            Place::Page => true,
+            Place::Frame => self.frames,
+            Place::Made => self.frames && self.blank,
+        };
+        there && self.is_for(url)
+    }
+
     /// Whether it is for this page.
     pub fn is_for(&self, url: &str) -> bool {
         self.matches.iter().any(|p| p.matches(url)) && !self.excludes.iter().any(|p| p.matches(url))
@@ -76,16 +121,26 @@ pub struct Manifest {
     pub missing: Vec<String>,
     /// The sites it wants.
     pub hosts: Vec<Pattern>,
+    /// The interfaces and the sites that it may ask the user for while it runs.
+    pub optional: (Vec<String>, Vec<Pattern>),
     /// Scripts for pages.
     pub scripts: Vec<ContentScript>,
     /// The script in the background, and whether it is a module.
     pub background: Option<(String, bool)>,
+    /// Keys that it wants to be told of.
+    pub commands: Vec<Command>,
+    /// The page beside the others.
+    pub panel: Option<String>,
     /// The page of the button.
     pub popup: Option<String>,
     /// The page with its settings.
     pub options: Option<String>,
     /// The folder of the language that has all texts.
     pub locale: Option<String>,
+    /// Files that pages of these sites may have. A star stands for anything.
+    pub lent: Vec<(Vec<String>, Vec<Pattern>)>,
+    /// Its pages that are in a sandbox.
+    pub boxed: Vec<String>,
     /// All of it, for `runtime.getManifest`.
     pub whole: Json,
 }
@@ -134,23 +189,11 @@ impl Manifest {
         let wanted = whole.texts("permissions").into_iter().take(MAX_LIST).filter(|p| Pattern::parse(p).is_none());
         let wanted = wanted.map(|p| p.chars().filter(|c| c.is_ascii_graphic()).take(60).collect::<String>());
         let (permissions, mut missing): (Vec<String>, Vec<String>) = wanted.partition(|p| works.contains(&p.as_str()));
+        let optional = whole.texts("optional_permissions").into_iter().take(MAX_LIST).filter(|p| works.contains(&p.as_str()) && !permissions.contains(p)).collect();
+        let optional = (optional, patterns(&whole, "optional_host_permissions"));
         let mut scripts = Vec::new();
         for script in whole.get("content_scripts").map(Json::items).unwrap_or_default().iter().take(MAX_LIST) {
-            // Nothing of an extension runs as if it was the page.
-            if script.get("world").and_then(Json::text) == Some("MAIN") {
-                missing.push("scripts in the world of the page".into());
-                continue;
-            }
-            if script.get("all_frames").is_some_and(Json::is_true) {
-                missing.push("scripts in frames".into());
-            }
-            scripts.push(ContentScript {
-                matches: patterns(script, "matches"),
-                excludes: patterns(script, "exclude_matches"),
-                js: files(script, "js")?,
-                css: files(script, "css")?,
-                when: When::parse(script.get("run_at").and_then(Json::text)),
-            });
+            scripts.push(ContentScript::parse(script, ["exclude_matches", "all_frames", "match_about_blank", "match_origin_as_fallback", "run_at"])?);
         }
         missing.sort();
         missing.dedup();
@@ -158,6 +201,11 @@ impl Manifest {
             Some(f) => file_name(f).map(Some).ok_or_else(|| format!("{f} is no name of a file in it")),
             None => Ok(None),
         };
+        // With or without a slash.
+        let paths = |of: &Json, name: &str| of.texts(name).iter().take(MAX_LIST).map(|p| p.trim_start_matches('/').to_owned()).collect::<Vec<_>>();
+        let lent = whole.get("web_accessible_resources").map(Json::items).unwrap_or_default().iter().take(MAX_LIST);
+        let lent = lent.map(|l| (paths(l, "resources"), patterns(l, "matches"))).collect();
+        let boxed = whole.get("sandbox").map(|s| paths(s, "pages")).unwrap_or_default();
         let background = whole.get("background");
         let is_module = background.and_then(|b| b.get("type")).and_then(Json::text) == Some("module");
         let options = whole.get("options_ui").and_then(|o| o.get("page")).or_else(|| whole.get("options_page"));
@@ -168,11 +216,16 @@ impl Manifest {
             permissions,
             missing,
             hosts: patterns(&whole, "host_permissions"),
+            optional,
             scripts,
             background: one(background.and_then(|b| b.get("service_worker")))?.map(|f| (f, is_module)),
+            commands: commands::parse(&whole, cfg!(target_os = "macos")),
+            panel: one(whole.get("side_panel").and_then(|p| p.get("default_path")))?,
             popup: one(whole.get("action").and_then(|a| a.get("default_popup")))?,
             options: one(options)?,
             locale: whole.get("default_locale").and_then(Json::text).filter(|l| is_locale(l)).map(str::to_owned),
+            lent,
+            boxed,
             whole,
         })
     }
@@ -215,16 +268,19 @@ mod tests {
             "background": {"service_worker": "js/back.js", "type": "module"},
             "action": {"default_popup": "/popup.html?x"}, "options_ui": {"page": "options.html"},
             "content_scripts": [{"matches": ["*://b.test/*"], "exclude_matches": ["*://b.test/no*"], "js": ["a.js"], "css": ["a.css"], "run_at": "document_start"},
-                                {"matches": ["*://c.test/*"], "js": ["m.js"], "world": "MAIN"}]}"#,
+                                {"matches": ["*://c.test/*"], "js": ["m.js"], "world": "MAIN", "all_frames": true}]}"#,
             &WORKS,
         )
         .unwrap();
-        assert_eq!((m.permissions.len(), m.missing.len(), m.missing[0].as_str()), (2, 2, "nativeMessaging"));
+        assert_eq!((m.permissions.len(), m.missing.len(), m.missing[0].as_str()), (2, 1, "nativeMessaging"));
         assert_eq!(m.background, Some(("js/back.js".into(), true)));
         assert_eq!((m.popup.as_deref(), m.options.as_deref()), (Some("popup.html"), Some("options.html")));
-        assert_eq!(m.scripts.len(), 1);
+        assert_eq!(m.scripts.len(), 2);
+        let main = &m.scripts[1];
+        assert!(main.main && main.is_at("http://c.test/", Place::Frame) && !main.is_at("http://c.test/", Place::Made));
+        assert!(!m.scripts[0].main && m.scripts[0].is_at("http://b.test/", Place::Page) && !m.scripts[0].is_at("http://b.test/", Place::Frame));
         assert!(m.scripts[0].is_for("http://b.test/yes") && !m.scripts[0].is_for("http://b.test/no1") && m.scripts[0].when == When::Start);
-        assert_eq!(m.sites(), Some(vec!["a.test".to_owned(), "b.test".to_owned()]));
+        assert_eq!(m.sites(), Some(vec!["a.test".to_owned(), "b.test".to_owned(), "c.test".to_owned()]));
         let texts = Json::parse(r#"{"Name": {"message": "Test"}}"#).unwrap();
         assert_eq!((translate(&m.name, &texts), translate("x", &texts)), ("Test".to_owned(), "x".to_owned()));
     }

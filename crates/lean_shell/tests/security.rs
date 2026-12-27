@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use lean_dom::atoms;
-use lean_net::{AddressSpace, Client, ClientConfig, CookieContext, CookieJar, MemoryCookieJar};
+use lean_net::{AddressSpace, Client, ClientConfig, CookieContext, CookieJar, MemoryCookieJar, OwnHosts, OwnLends, OwnReach};
 use lean_shell::security::{
     fetch_subresource, Credentials, Destination, Initiator, PageSecurity, RequestMode,
     SubresourceRequest, SubresourceResponse, Tainting,
@@ -1246,5 +1246,75 @@ fn a_guess_stays_for_its_element() {
         });
         let title = title(&w.load("http://a.test/"));
         assert!(title.contains(inserted) && title.matches("7px").count() == 2, "{policy}: {title}");
+    }
+}
+
+/// Pages of an extension read what the user has let it read, without asking the server.
+#[test]
+fn an_extension_reads_only_what_it_may() {
+    let w = world(|r| match r.url.split('/').next_back() {
+        Some("on") => (302, "location: http://free.test/there".into(), Vec::new()),
+        Some("away") => (302, "location: http://other.test/there".into(), Vec::new()),
+        _ => reply("set-cookie: own=1", "secret"),
+    });
+    let own = format!("https://{}.extension.invalid", "a".repeat(32));
+    let mine = own.clone();
+    let reach = OwnReach(Arc::new(move |origin, url| origin == mine && (url.starts_with("http://free.test/") || url.starts_with("http://inside.test/"))));
+    let client = Client::new(ClientConfig { own_reach: Some(reach), ..w.config() });
+    let ask = |page: &PageSecurity, url: &str, mode: RequestMode| {
+        let mut request = SubresourceRequest::new(u(url), Destination::Connect);
+        (request.mode, request.method, request.headers) = (mode, "PUT".into(), vec![("x-own".into(), "1".into())]);
+        get(&client, page, &request)
+    };
+    let extension = page(&format!("{own}/_background"), &[]);
+    // Also over http, and in the network at home.
+    for url in ["http://free.test/x", "http://inside.test/x", "http://free.test/on"] {
+        let got = ask(&extension, url, RequestMode::Cors).unwrap();
+        assert_eq!(got.tainting, Tainting::Basic, "{url}");
+        let got = got.filtered();
+        assert_eq!(got.body, b"secret");
+        assert!(got.header("set-cookie").is_none());
+    }
+    let seen = w.outside.take();
+    assert!(seen.iter().all(|r| r.method == "PUT" && r.header("referer").is_none()), "{seen:?}");
+    // A site that was not allowed, also after a redirect; other pages; another extension; and one
+    // of its pages in a sandbox.
+    for url in ["http://other.test/x", "https://other.test/x", "http://free.test/away"] {
+        assert!(ask(&extension, url, RequestMode::Cors).is_err(), "{url}");
+    }
+    assert!(w.outside.urls().iter().all(|r| !r.contains("other.test")));
+    let other = format!("https://{}.extension.invalid/x", "b".repeat(32));
+    let boxed = format!("{own}/x");
+    let cases: [(&str, &[(&str, &str)]); 3] = [("https://a.test/", &[]), (&other, &[]), (&boxed, &[("content-security-policy", "sandbox allow-scripts")])];
+    for (url, headers) in cases {
+        assert!(ask(&page(url, headers), "http://free.test/x", RequestMode::Cors).is_err(), "{url}");
+    }
+    assert!(ask(&extension, "http://free.test/x", RequestMode::SameOrigin).is_err());
+}
+
+/// Files of an extension are for the pages that it names, whatever their policies say.
+#[test]
+fn an_extension_lends_only_what_it_names() {
+    let w = world(|_| (302, format!("location: https://{}.extension.invalid/lent.js", "a".repeat(32)), Vec::new()));
+    let own = format!("https://{}.extension.invalid", "a".repeat(32));
+    let hosts = OwnHosts(Arc::new(|url| url.contains(".extension.invalid/").then(|| Some(("text/javascript".into(), b"1".to_vec(), None)))));
+    let lends = OwnLends(Arc::new(|origin, url| origin == "https://a.test" && url.ends_with("/lent.js")));
+    let client = Client::new(ClientConfig { own_hosts: Some(hosts), own_lends: Some(lends), ..w.config() });
+    let ask = |page: &PageSecurity, url: &str, destination: Destination, mode: RequestMode| {
+        let mut request = SubresourceRequest::new(u(url), destination);
+        request.mode = mode;
+        get(&client, page, &request)
+    };
+    let strict = page("https://a.test/", &[("content-security-policy", "default-src 'none'")]);
+    let (lent, kept) = (format!("{own}/lent.js"), format!("{own}/kept.js"));
+    for (destination, mode) in [(Destination::Script, RequestMode::NoCors), (Destination::Connect, RequestMode::Cors)] {
+        assert_eq!(ask(&strict, &lent, destination, mode).unwrap().tainting, Tainting::Basic);
+        assert!(ask(&strict, &kept, destination, mode).is_err());
+        assert!(ask(&page("https://b.test/", &[]), &lent, destination, mode).is_err());
+        // No server leads there.
+        assert!(ask(&page("https://a.test/", &[]), "https://a.test/on", destination, mode).is_err());
+        // Its own pages have all of it, also those in a sandbox.
+        assert!(ask(&page(&format!("{own}/x"), &[]), &kept, destination, mode).is_ok());
+        assert!(ask(&page(&format!("{own}/x"), &[("content-security-policy", "sandbox allow-scripts")]), &kept, destination, mode).is_ok());
     }
 }

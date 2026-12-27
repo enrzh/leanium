@@ -310,8 +310,7 @@ impl Browser {
 
     /// Width of the list in CSS px.
     fn list_width(&self) -> f32 {
-        let button = if self.downloads.is_empty() { 0.0 } else { ui::BUTTON };
-        (self.size.0 as f32 / self.scale - button - 8.0 - ui::URL_X).max(0.0)
+        (self.size.0 as f32 / self.scale - self.right_room() - 8.0 - ui::URL_X).max(0.0)
     }
 
     /// The suggestion under the pointer.
@@ -409,6 +408,9 @@ impl Browser {
     }
 
     fn note_page(&mut self, index: usize, note: impl FnOnce(&mut Visits, &str, &str) -> bool) {
+        if self.is_pane() {
+            return;
+        }
         // What is seen in a private window is noted nowhere, not even for itself.
         let shown = self.tabs.get(index).and_then(|t| t.shown.as_ref()).filter(|s| !s.info.failed && !self.is_private());
         let Some(s) = shown else { return };

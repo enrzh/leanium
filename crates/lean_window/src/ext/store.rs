@@ -3,18 +3,22 @@
 //! The list is the file `extensions` of the profile. Nothing is fetched: an extension is a folder
 //! that the user has chosen, or a `.zip` or `.crx` file of which the profile keeps a copy.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
-use lean_net::{OwnAnswer, Profile};
+use lean_net::{Challenge, OwnAnswer, Profile};
+use lean_shell::blocker::Sight;
 use lean_shell::session::World;
 use lean_update::package;
 
+use super::host::LoginAsk;
 use super::installed::{is_id, joined, owner, Extension, ZONE};
 use super::json::Json;
-use super::manifest::Manifest;
+use super::manifest::{ContentScript, Manifest, Place};
+use super::pattern::Pattern;
 use crate::pages::escape;
 use crate::settings::FORM;
 
@@ -23,6 +27,10 @@ const LIST: &str = "extensions";
 const MAX_LIST: usize = 1 << 20;
 /// Longest file with what an extension has stored.
 const MAX_STORED: usize = 160 << 20;
+/// Requests that wait to be told. The first ones go.
+const MAX_SEEN: usize = 2000;
+/// Requests that wait for a name and a password.
+const MAX_LOGINS: usize = 100;
 /// Most extensions.
 const MOST: usize = 50;
 /// The folder in the profile for the copies.
@@ -35,6 +43,8 @@ struct Inner {
     broken: Vec<(Json, String)>,
     /// Where a page with something of an extension is, by its number.
     pages: BTreeMap<u64, String>,
+    /// Scripts that extensions have added since they run, in private windows or the others.
+    added: BTreeMap<(String, bool), Arc<Vec<ContentScript>>>,
 }
 
 /// See the module.
@@ -45,6 +55,10 @@ pub struct Extensions {
     version: AtomicU64,
     /// How many are on.
     on: AtomicU64,
+    /// Requests that nobody has been told of yet, in ordinary windows and in private ones.
+    seen: Mutex<[VecDeque<Sight>; 2]>,
+    /// The same for servers that want a name and a password.
+    logins: Mutex<[Vec<LoginAsk>; 2]>,
     languages: Vec<String>,
 }
 
@@ -90,6 +104,8 @@ impl Extensions {
             match Extension::read(of("id").to_owned(), Path::new(of("dir")), languages) {
                 Ok(e) => {
                     let sites = line.get("sites").filter(|s| matches!(s, Json::List(_))).map(|_| line.texts("sites"));
+                    let mut e = e;
+                    e.set_granted(&line.texts("granted"));
                     let mut e = Extension { copied: is("copied"), private: is("private"), sites, allowed: line.texts("allowed"), ..e };
                     // A new version in the folder that wants more has to be allowed again.
                     e.on = is("on") && e.is_as_allowed();
@@ -145,7 +161,18 @@ impl Extensions {
             let path = url.splitn(4, '/').nth(3).unwrap_or_default();
             e.answer(&format!("/{}", path.split(['?', '#']).next()?))
         });
-        Some(found.map(|(kind, body)| (kind.to_owned(), body)))
+        Some(found.map(|(kind, body, policy)| (kind.to_owned(), body, policy)))
+    }
+
+    /// Whether pages of an extension, given their origin, may read what is at an address of the web
+    /// without asking its server: the user has allowed that site.
+    pub fn reaches(&self, origin: &str, url: &str, private: bool) -> bool {
+        self.is_used() && owner(url).is_none() && owner(origin).and_then(|id| self.find(id, private)).is_some_and(|e| e.may_see(url))
+    }
+
+    /// Whether a page with this origin may have the file of an extension at this address.
+    pub fn lends(&self, origin: &str, url: &str, private: bool) -> bool {
+        self.is_used() && owner(url).and_then(|id| self.find(id, private)).is_some_and(|e| e.lends(origin, url))
     }
 
     /// What a page at this address gets of the extensions. Reads their files, so this is for the
@@ -157,19 +184,95 @@ impl Extensions {
         let world = match owner(url) {
             Some(id) => {
                 let url = url.split(['?', '#']).next()?;
-                World { own: true, text: self.find(id, private)?.for_own(url, private) }
+                World { own: true, text: self.find(id, private).filter(|e| !e.is_boxed(url))?.for_own(url, private) }
             }
-            None => {
-                let all = self.in_use(private).into_iter().filter(|e| e.is_for(url));
-                let (text, left_out) = joined(all.map(|e| (e.manifest.name.clone(), e.for_page(url, private))).collect());
-                for name in left_out {
-                    eprintln!("leanium: the scripts of the extension {name} are too long for a page");
-                }
-                World { own: false, text: text? }
-            }
+            None => World { own: false, text: self.scripts_for(url, private, Place::Page)? },
         };
         self.lock().pages.insert(page, url.to_owned());
         Some((world, Noted(self.clone(), page)))
+    }
+
+    /// What the document of a frame gets, and whether it is a page of an extension. `inline`: the
+    /// one at the address has made it.
+    pub fn world_in_frame(&self, url: &str, inline: bool, private: bool) -> Option<(bool, String)> {
+        if !self.is_used() {
+            return None;
+        }
+        match owner(url) {
+            // Such a one can reach into the page of the extension that has made it.
+            Some(_) if inline => None,
+            Some(id) => {
+                let url = url.split(['?', '#']).next()?;
+                Some((true, self.find(id, private).filter(|e| !e.is_boxed(url))?.for_own(url, private)))
+            }
+            None => Some((false, self.scripts_for(url, private, if inline { Place::Made } else { Place::Frame })?)),
+        }
+    }
+
+    fn scripts_for(&self, url: &str, private: bool, place: Place) -> Option<String> {
+        let all = self.in_use(private).into_iter().filter(|e| e.is_at(url, place));
+        let of = |e: Arc<Extension>| {
+            let added = self.lock().added.get(&(e.id.clone(), private)).cloned().unwrap_or_default();
+            (e.manifest.name.clone(), e.for_page(url, private, place, &added))
+        };
+        let (text, left_out) = joined(all.map(of).collect());
+        for name in left_out {
+            eprintln!("leanium: the scripts of the extension {name} are too long for a page");
+        }
+        text
+    }
+
+    /// An extension has these scripts for pages from now on, besides those of its manifest.
+    pub fn set_added(&self, id: &str, private: bool, scripts: Vec<ContentScript>) {
+        self.lock().added.insert((id.to_owned(), private), Arc::new(scripts));
+    }
+
+    /// A page has asked for something. True if whoever looks at that has to be woken.
+    pub fn saw(&self, sight: Sight, private: bool) -> bool {
+        let mut all = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let all = &mut all[usize::from(private)];
+        if all.len() >= MAX_SEEN {
+            all.pop_front();
+        }
+        all.push_back(sight);
+        all.len() == 1
+    }
+
+    /// What was seen since the last time.
+    pub fn take_seen(&self, private: bool) -> VecDeque<Sight> {
+        std::mem::take(&mut self.seen.lock().unwrap_or_else(PoisonError::into_inner)[usize::from(private)])
+    }
+
+    /// The name and the password that an extension knows for a server. The thread of the request
+    /// waits here; `wake` has the one of the windows look for the question.
+    pub fn login(&self, asked: &Challenge, private: bool, wait: Duration, over: &dyn Fn() -> bool, wake: &dyn Fn()) -> Option<(String, String)> {
+        if !self.in_use(private).iter().any(|e| e.answers_logins(&asked.url, &asked.request.by)) {
+            return None;
+        }
+        let (reply, came) = mpsc::channel();
+        {
+            let mut all = self.logins.lock().unwrap_or_else(PoisonError::into_inner);
+            let all = &mut all[usize::from(private)];
+            if all.len() >= MAX_LOGINS {
+                return None;
+            }
+            all.push(LoginAsk { challenge: asked.clone(), reply });
+        }
+        wake();
+        let until = Instant::now() + wait;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            match came.recv_timeout(left.min(Duration::from_millis(100))) {
+                Ok(answer) => return Some(answer),
+                Err(mpsc::RecvTimeoutError::Timeout) if !left.is_zero() && !over() => {}
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// Those that have been asked since the last time.
+    pub fn take_logins(&self, private: bool) -> Vec<LoginAsk> {
+        std::mem::take(&mut self.logins.lock().unwrap_or_else(PoisonError::into_inner)[usize::from(private)])
     }
 
     /// Where that page is, as the browser has loaded it.
@@ -192,6 +295,7 @@ impl Extensions {
                 ("private".into(), Json::Bool(e.private)),
                 ("sites".into(), e.sites.as_deref().map_or(Json::Null, list)),
                 ("allowed".into(), list(&e.allowed)),
+                ("granted".into(), list(&e.granted)),
             ])
         });
         let lines = lines.chain(inner.broken.iter().map(|b| b.0.clone())).collect();
@@ -280,6 +384,10 @@ impl Extensions {
                 (e.on, e.allowed) = (true, e.wants());
                 format!("{name} is on. Pages that are open get it when they are loaded again")
             }
+            "forget" => {
+                e.set_granted(&[]);
+                format!("{name} has only what it wanted from the start")
+            }
             "off" => {
                 e.on = false;
                 format!("{name} is off")
@@ -304,6 +412,14 @@ impl Extensions {
         Some(says)
     }
 
+    /// An extension has these rights from now on, besides those of its manifest.
+    pub fn set_granted(&self, profile: &Profile, id: &str, all: &[String]) {
+        if let Some(e) = self.lock().all.iter_mut().find(|e| e.id == id) {
+            Arc::make_mut(e).set_granted(all);
+        }
+        self.save(profile);
+    }
+
     /// What an extension has stored: nothing that can be read if there is something else.
     pub fn stored(profile: &Profile, id: &str) -> Option<String> {
         let text = profile.read_own(id, MAX_STORED).and_then(|t| String::from_utf8(t).ok());
@@ -320,7 +436,8 @@ impl Extensions {
         for e in &inner.all {
             let m = &e.manifest;
             out.push_str(&format!("<h3>{} {}</h3><p>{}</p>", escape(&m.name), escape(&m.version), escape(&m.description)));
-            let does: String = means(m).iter().map(|w| format!("<li>{}", escape(w))).collect();
+            let later = says(&e.granted.iter().filter(|g| Pattern::parse(g).is_none()).cloned().collect::<Vec<_>>(), sites_of(&e.granted));
+            let does: String = means(m).iter().chain(&later).map(|w| format!("<li>{}", escape(w))).collect();
             if e.on {
                 out.push_str(&format!("<p>It is on. It may:</p><ul>{does}</ul>{}", button("off", &e.id, "Turn off")));
             } else {
@@ -328,6 +445,9 @@ impl Extensions {
             }
             out.push_str(&button("private", &e.id, if e.private { "Turn off in private windows" } else { "Allow in private windows" }));
             out.push_str(&button("remove", &e.id, "Remove"));
+            if !e.granted.is_empty() {
+                out.push_str(&button("forget", &e.id, "Take back what it has asked for later"));
+            }
             if e.on {
                 for (page, label) in [(&m.popup, "popup"), (&m.options, "options")] {
                     if page.is_some() {
@@ -376,25 +496,51 @@ fn key_of(manifest: &Manifest) -> Option<Vec<u8>> {
     (!out.is_empty()).then_some(out)
 }
 
+/// The sites that patterns among these rights mean; `None` is all.
+fn sites_of(rights: &[String]) -> Option<Vec<String>> {
+    rights.iter().filter_map(|r| Pattern::parse(r)).map(|p| p.site().map(str::to_owned)).collect()
+}
+
+/// What the user allows if an extension gets these rights, in plain words.
+pub fn means_of(rights: &[String]) -> Vec<String> {
+    let names: Vec<String> = rights.iter().filter(|r| Pattern::parse(r).is_none()).cloned().collect();
+    let mut out = says(&names, sites_of(rights));
+    // Nothing is given away without a word.
+    out.extend(names.iter().filter(|n| says(std::slice::from_ref(n), Some(Vec::new())).is_empty()).map(|n| format!("use \u{201c}{n}\u{201d}")));
+    out
+}
+
 /// What the user allows, in plain words.
 fn means(m: &Manifest) -> Vec<String> {
+    let mut out = says(&m.permissions, m.sites());
+    if m.background.is_some() {
+        out.push("run in the background when something happens that it waits for".into());
+    }
+    out
+}
+
+fn says(permissions: &[String], sites: Option<Vec<String>>) -> Vec<String> {
     let mut out = Vec::new();
-    match m.sites() {
+    match sites {
         None => out.push("read and change everything on every site you visit, also what you type there".into()),
         Some(sites) if !sites.is_empty() => out.push(format!("read and change everything on {}, also what you type there", sites.join(", "))),
         Some(_) => {}
     }
-    for p in &m.permissions {
+    for p in permissions {
         out.extend(match p.as_str() {
             "tabs" => Some("see the address and the title of all tabs".into()),
             "activeTab" => Some("read and change the page in front when you choose the extension in the menu".into()),
             "contextMenus" => Some("add entries to the menu of the secondary button".into()),
+            "notifications" => Some("show notifications".into()),
+            "clipboardRead" => Some("read what you have copied, at any time".into()),
+            "clipboardWrite" => Some("change what you have copied, at any time".into()),
+            "webRequest" => Some("see what the pages of its sites load".into()),
+            "webRequestAuthProvider" => Some("sign in to its sites when they ask for a name and a password".into()),
+            "declarativeNetRequest" => Some("keep pages from loading what it does not want".into()),
+            "idle" => Some("know whether you are using the computer".into()),
             "storage" => Some("keep data of its own in the profile".into()),
             _ => None,
         });
-    }
-    if m.background.is_some() {
-        out.push("run in the background when something happens that it waits for".into());
     }
     out
 }

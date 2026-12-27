@@ -631,6 +631,10 @@ impl Page {
         if self.session.has_screen() {
             self.mail.news(News::Fullscreen(self.number, None));
         }
+        // If the frame goes as well, the document around it says so.
+        if !matches!(after, After::End) && self.seat.group.takes_world(self.seat.me) {
+            self.mail.news(News::Extension(Box::new(crate::session::FrameSaid::gone(self.seat.me))));
+        }
         self.mail.set_document(0);
         self.mail.set_places(Vec::new());
         self.session.close();
@@ -916,6 +920,7 @@ impl Page {
                     Update::Clipboard(text) => self.mail.news(News::Clipboard(text)),
                     Update::Copied(both) => self.mail.news(News::Copied(both)),
                     Update::Console(text) => self.mail.news(News::Console(text)),
+                    Update::ExtensionIn(said) => self.mail.news(News::Extension(said)),
                     Update::Found(found) => self.mail.news(News::Found(found)),
                     // As for a tab: it takes a click or a key in this frame.
                     Update::Outside { to, origin } => {
