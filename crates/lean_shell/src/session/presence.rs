@@ -2,6 +2,8 @@
 //! in the back is told by [`Command::Visible`](super::Command::Visible); here
 //! is what else there is.
 
+use std::time::Instant;
+
 use lean_style::ColorScheme;
 
 use super::{Engine, PageSession};
@@ -16,7 +18,8 @@ pub(crate) struct Presence {
     /// The window is minimized, or others cover all of it.
     pub covered: bool,
     /// A layout waits to be painted, with or without content.
-    pub unpainted: Option<bool>,
+    /// and since when: scripts may have changed the document of a layout that is on the screen already.
+    pub unpainted: Option<(bool, Instant)>,
     /// The icon that was sent for last.
     pub icon: Option<String>,
     /// The version of the document in which that was looked up.

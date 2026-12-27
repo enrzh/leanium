@@ -211,6 +211,8 @@ struct Shared {
     api: &'static Api,
     unit: Handle,
     tell: Option<Tell>,
+    /// What `PLAYS` is while this one plays the lines. With two of them each would get a part.
+    turn: u64,
     /// Only for the thread that brings the sound.
     room: UnsafeCell<Vec<f32>>,
 }
@@ -235,9 +237,17 @@ unsafe extern "C" fn heard(data: *mut c_void, flags: *mut u32, at: *const c_void
 }
 
 /// The loudspeaker wants something.
-unsafe extern "C" fn wanted(_: *mut c_void, _: *mut u32, _: *const c_void, _: u32, frames: u32, list: *mut BufferList) -> Status {
+unsafe extern "C" fn wanted(data: *mut c_void, _: *mut u32, _: *const c_void, _: u32, frames: u32, list: *mut BufferList) -> Status {
+    // SAFETY: `data` is what the unit has given, which lives until it has stopped.
+    let turn = unsafe { &*data.cast::<Shared>() }.turn;
     // SAFETY: that is what the system gives.
-    unsafe { play(frames, list, mix) }
+    unsafe {
+        play(frames, list, |into| {
+            if PLAYS.load(Ordering::Acquire) == turn {
+                mix(into);
+            }
+        })
+    }
 }
 
 /// The same for a unit that is only there to hear.
@@ -296,6 +306,9 @@ impl Unit {
     /// A new one of this kind, which does nothing yet.
     fn new(kind: &[u8; 4], tell: Option<Tell>) -> Result<Unit, Fault> {
         static NUMBER: AtomicU64 = AtomicU64::new(1);
+        let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+        // A loudspeaker alone plays while no microphone does.
+        let turn = if tell.is_some() { number } else { 0 };
         let api = api().ok_or(Fault::Missing)?;
         let description = Description { kind: code(b"auou"), subtype: code(kind), maker: code(b"appl"), flags: 0, mask: 0 };
         let mut unit = null_mut();
@@ -310,8 +323,8 @@ impl Unit {
         if status != 0 || unit.is_null() {
             return Err(Fault::Busy);
         }
-        let shared = Box::into_raw(Box::new(Shared { api, unit, tell, room: UnsafeCell::new(vec![0.0; MOST as usize]) }));
-        Ok(Unit { shared, number: NUMBER.fetch_add(1, Ordering::Relaxed) })
+        let shared = Box::into_raw(Box::new(Shared { api, unit, tell, turn, room: UnsafeCell::new(vec![0.0; MOST as usize]) }));
+        Ok(Unit { shared, number })
     }
 
     /// Has it begin.
@@ -328,7 +341,7 @@ impl Unit {
     /// The loudspeaker that the user has chosen, for the lines.
     pub fn output() -> Option<Unit> {
         let own = Unit::new(b"def ", None).ok()?;
-        let done = own.set(8, 1, 0, &FORMAT) && own.set(14, 0, 0, &MOST) && own.set(23, 1, 0, &Callback { call: wanted, data: null_mut() });
+        let done = own.set(8, 1, 0, &FORMAT) && own.set(14, 0, 0, &MOST) && own.set(23, 1, 0, &Callback { call: wanted, data: own.shared.cast() });
         (done && own.begin()).then_some(own)
     }
 
@@ -346,7 +359,7 @@ impl Unit {
             && own.set(8, 1, 0, &FORMAT)
             && own.set(14, 0, 0, &MOST)
             && own.set(2005, 0, 0, &Callback { call: heard, data: own.shared.cast() })
-            && own.set(23, 1, 0, &Callback { call: if wish.clean { wanted } else { silent }, data: null_mut() })
+            && own.set(23, 1, 0, &Callback { call: if wish.clean { wanted } else { silent }, data: own.shared.cast() })
             && own.set(2100, 0, 1, &u32::from(!wish.clean));
         // Other programs stay as loud as they can; older systems do not know this.
         own.set(2108, 0, 1, &Ducking { advanced: 0, level: 10 });

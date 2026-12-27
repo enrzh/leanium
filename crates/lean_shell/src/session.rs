@@ -3367,7 +3367,7 @@ impl<'a> PageSession<'a> {
             })
         });
         if self.options.painted_is_told {
-            self.view.borrow_mut().presence.unpainted = Some(content);
+            self.view.borrow_mut().presence.unpainted = Some((content, Instant::now()));
         } else {
             self.report_paint(content, Duration::ZERO);
         }
@@ -3394,8 +3394,8 @@ impl<'a> PageSession<'a> {
         if !self.visible || self.frozen || self.is_covered() {
             return false;
         }
-        let Some(content) = self.view.borrow_mut().presence.unpainted.take() else { return false };
-        self.report_paint(content, late);
+        let Some((content, since)) = self.view.borrow_mut().presence.unpainted.take() else { return false };
+        self.report_paint(content, late.min(since.elapsed()));
         self.after_script();
         true
     }
