@@ -127,6 +127,8 @@ fn config() -> str0m::RtcConfig {
         .enable_h264(true)
         .enable_vp9(true)
         .enable_bwe(Some(Bitrate::kbps(800)))
+        // A voice cannot wait for what is lost: the browser puts packets in order itself.
+        .set_reordering_size_audio(3)
         .set_stats_interval(Some(Duration::from_secs(1)))
         // Room for some of the longest messages, or one would never fit.
         .set_sctp_max_buffered_amount(4 * MAX_MESSAGE)
