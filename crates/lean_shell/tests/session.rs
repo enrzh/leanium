@@ -2292,6 +2292,38 @@ fn a_pattern_without_an_end() {
     });
 }
 
+/// Keys scroll what was clicked last, also if that is gone.
+#[test]
+fn keys_scroll_what_was_clicked() {
+    let page = "<style>body{margin:0}.s{overflow:auto;height:200px}.t{height:3000px}</style>\
+        <div class=s id=o><div class=s id=i><p id=p style='margin:0'>text</p><div class=t></div></div><div class=t></div></div><div class=t></div>";
+    with(page, |p| {
+        let moved = |p: &mut Page| {
+            p.key(Key::Down);
+            p.eval("now = [o.scrollTop > 0, i.scrollTop > 0].join(); o.scrollTop = i.scrollTop = 0; now")
+        };
+        let to_page = |p: &mut Page| p.updates.drain(..).any(|u| matches!(u, Update::KeyDefault(..)));
+        assert_eq!(moved(p), "false,false");
+        assert!(to_page(p));
+        p.click(10.0, 10.0);
+        assert_eq!(moved(p), "false,true");
+        assert!(!to_page(p));
+        p.eval("p.remove(); 0");
+        assert_eq!(moved(p), "false,true");
+        p.eval("i.remove(); 0");
+        assert_eq!(p.eval("i.isConnected"), "false");
+        p.key(Key::Down);
+        assert_eq!(p.eval("o.scrollTop > 0"), "true");
+        // Beside all of them it is the page again.
+        p.eval("o.scrollTop = 0; 0");
+        p.click(10.0, 300.0);
+        p.updates.clear();
+        p.key(Key::Down);
+        assert_eq!(p.eval("o.scrollTop"), "0");
+        assert!(to_page(p));
+    });
+}
+
 /// The mouse is for the element that holds the pointer, as long as the browser says so.
 #[test]
 fn an_element_that_holds_the_pointer_hears_of_the_mouse() {

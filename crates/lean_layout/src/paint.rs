@@ -384,10 +384,10 @@ impl<'a> Painter<'a> {
             }
         }
         let (area, by) = shape;
-        if let Some(p) = &mut self.probe {
-            return p.enter(area);
-        }
         let round = inner_radii(corners, by);
+        if let Some(p) = &mut self.probe {
+            return p.enter_round(area, &round);
+        }
         if let Some(a) = &mut self.apart {
             a.enter(area, round.is_zero());
         }
@@ -491,7 +491,7 @@ impl<'a> Painter<'a> {
             },
         };
         match &mut self.probe {
-            Some(p) => p.enter(area),
+            Some(p) => p.enter_round(area, &round),
             None => {
                 self.list.push_clip_rounded_rect(area, round);
             }

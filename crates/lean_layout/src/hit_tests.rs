@@ -514,6 +514,30 @@ fn one_direction_can_be_clipped_alone() {
 }
 
 #[test]
+fn round_corners_are_not_hit() {
+    let p = page(
+        "<style>body{margin:0}.o{width:100px;height:100px;border-radius:50%}</style><div id=w>
+         <div class=o style='overflow:hidden'><div id=a style='height:100px'></div></div>
+         <div class=o id=b></div><div class=o><div id=c style='height:100px'></div></div>
+         <div class=o id=d style='box-sizing:border-box;border:20px solid;border-radius:0 40px 0 0;overflow:hidden'><p id=e>x</p></div></div>",
+    );
+    for (x, y, want) in [
+        (27.0, 95.0, "w"),
+        (32.0, 90.0, "a"),
+        (50.0, 1.0, "a"),
+        (5.0, 105.0, "w"),
+        (50.0, 101.0, "b"),
+        // What is in it is only cut off by `overflow`.
+        (5.0, 205.0, "c"),
+        (1.0, 301.0, "d"),
+        (98.0, 302.0, "w"),
+        (90.0, 315.0, "d"),
+    ] {
+        assert_eq!(id_at(&p, x, y), want, "{x} {y}");
+    }
+}
+
+#[test]
 fn the_room_beside_a_block_belongs_to_the_link_around_it() {
     let p = page(
         "<style>body{margin:0}</style><div id=o style='padding:0 9px;width:200px'><a id=a href=x>\

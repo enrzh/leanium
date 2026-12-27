@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 
 use lean_dom::{atoms, Document, NodeId};
-use lean_paint::{Affine, FontContext, Point, Rect};
+use lean_paint::{Affine, CornerRadii, FontContext, Point, Rect};
 use lean_style::{ComputedStyle, Cursor, Overflow, PointerEvents, TextTransform, UserSelect};
 
 use crate::boxes::*;
@@ -17,6 +17,7 @@ use crate::build::collapses;
 use crate::finish::scrolls;
 use crate::nodes::Nodes;
 use crate::paint::{run, Painter};
+use crate::paint_box::radii;
 use crate::turn::{is_inner, Turn};
 use crate::{LayoutResult, Size, View};
 
@@ -108,6 +109,10 @@ impl Probe {
         self.clips.push(!path.contains(self.point));
     }
 
+    pub fn enter_round(&mut self, area: Rect, round: &CornerRadii) {
+        self.clips.push(!holds(area, self.point) || in_corner(area, round, self.point));
+    }
+
     pub fn leave(&mut self) {
         self.clips.pop();
     }
@@ -134,6 +139,20 @@ fn holds(r: Rect, p: Point) -> bool {
     p.x >= r.x && p.y >= r.y && p.x < r.right() && p.y < r.bottom()
 }
 
+/// Whether a point of a rectangle is cut off by one of its round corners.
+fn in_corner(r: Rect, round: &CornerRadii, p: Point) -> bool {
+    let beyond = |(rx, ry): (f32, f32), x: f32, y: f32| {
+        // How far from the corner, in parts of the radius.
+        let (x, y) = (1.0 - x / rx, 1.0 - y / ry);
+        rx > 0.0 && ry > 0.0 && x > 0.0 && y > 0.0 && x * x + y * y > 1.0
+    };
+    let (left, top, right, bottom) = (p.x - r.x, p.y - r.y, r.right() - p.x, r.bottom() - p.y);
+    beyond(round.top_left, left, top)
+        || beyond(round.top_right, right, top)
+        || beyond(round.bottom_right, right, bottom)
+        || beyond(round.bottom_left, left, bottom)
+}
+
 /// The point that `m` moves to `p`.
 pub fn undo(m: &Affine, p: Point) -> Option<Point> {
     let det = m.a * m.d - m.b * m.c;
@@ -152,6 +171,14 @@ impl Painter<'_> {
             p.hit = Some((id, text));
             p.at = p.point;
             p.corner = Point::new(r.x, r.y);
+        }
+    }
+
+    /// The same for a box, whose round corners are not a part of it.
+    pub fn touch_box(&mut self, id: u32, r: Rect) {
+        let Some(p) = &self.probe else { return };
+        if holds(r, p.point) && !in_corner(r, &radii(self.st(id), r), p.point) {
+            self.touch(id, r, None);
         }
     }
 

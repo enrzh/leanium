@@ -169,7 +169,7 @@ impl Painter<'_> {
             _ => r,
         };
         if self.probe.is_some() {
-            return self.touch(id, r, None);
+            return self.touch_box(id, r);
         }
         // The border of a fieldset starts at the middle of its legend.
         let mut top = 0.0;

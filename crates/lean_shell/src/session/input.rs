@@ -166,6 +166,9 @@ pub(super) struct Input {
     sliding: Option<slider::Sliding>,
     pub(super) clicks: u32,
     last_click: Option<(Instant, (f32, f32))>,
+    /// What can be scrolled around the place that was clicked last, innermost first: keys move
+    /// it as long as nothing has the focus.
+    pressed_in: Vec<NodeId>,
     popup: Option<NodeId>,
     /// The control that waits for files, and the number of the question.
     choosing: Option<(u64, NodeId)>,
@@ -589,6 +592,7 @@ impl PageSession<'_> {
         self.input.last_click = Some((now, point));
         self.input.pressed = Some((target, button));
         if button == 0 {
+            self.input.pressed_in = self.scrollers(target).iter().map(|b| b.node).take(16).collect();
             let changes = self.engine.doc(|d| self.view.borrow_mut().states.set_active(d, Some(target)));
             self.restated(changes);
             self.tell_pointed(Some(target));
@@ -1474,7 +1478,14 @@ impl PageSession<'_> {
             }
         }
         self.key_typed(&key);
-        if !self.key_default(&key, mods, paste) && !self.key_inside(target, &key, mods, Instant::now()) {
+        if self.key_default(&key, mods, paste) {
+            return;
+        }
+        let clicked = match self.input.focus {
+            None => self.engine.doc(|d| self.input.pressed_in.iter().copied().find(|&n| connected(d, n))),
+            Some(_) => None,
+        };
+        if !self.key_inside(clicked.unwrap_or(target), &key, mods, Instant::now()) {
             self.updates.push(Update::KeyDefault(key, mods));
         }
     }
